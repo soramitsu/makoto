@@ -41,7 +41,7 @@ first fit had been used without measuring it. The search spent that
 call on a partial fit at 128, so the third fully measured center came
 at 132. It beat the preceding center and held the record.
 
-The [new review](../../../../crates/makoto-learn/src/minimize/block.rs)
+The [new review](../../../../selfhost/learn/early.mkt)
 requires a new low in the last eight calls before the switch and
 equally sparse responses in both batches. It waits for three measured
 full centers and checks their progress as described above. It reuses
@@ -49,7 +49,7 @@ the best measured point and the existing balanced 64-batch sign cycle.
 No extra evaluations are needed. Both runs strictly improved the
 incumbent on **every call from 149 through 2,048**, with 148 ties beforehand.
 See the [algorithm](../../../../docs/learn-minimize.md) and
-[boundary tests](../../../../crates/makoto-learn/src/minimize/tests.rs).
+[boundary tests](../../../../selfhost/learn/early.mkt).
 
 ## Rejected alternatives
 
@@ -99,12 +99,16 @@ remains held out. The extensions do not contribute to the success totals.
 
 ### Time to return
 
-The [stopping benchmark](../target_time.sh) passes the 50% ceiling
-to the [native optimizer](../plateau/target.rs). It measures the full
-call including model destruction. The [first](target.csv.gz) and
-[second](target-repeat.csv.gz) runs each warm both versions, then
-alternate the order for 16 pairs per problem. The table shows the
-median time for each version and the median of the updated/previous
+The archived experiment passed the 50% ceiling to the Rust optimizer.
+The [timing script](../target_time.sh) now collects new measurements
+with the [Makoto solver](../coco/solver.mkt) and
+`--study twins --previous sweep --current twins`.
+
+The benchmark timed the full call including model destruction.
+The [first](target.csv.gz) and [second](target-repeat.csv.gz) runs
+each warmed both versions, then alternated the order for 16 pairs
+per problem. The table shows the median time for each version and
+the median of the updated/previous
 ratios within pairs. The intervals use a 95% sign test over repeats.
 
 | Instance | Previous ms | Updated ms | Faster pairs / 32 | Median ratio | 95% interval |
@@ -127,7 +131,7 @@ gain comes from ending the search sooner.
 
 ### Optimizer overhead
 
-The [implementation](../../../../crates/makoto-learn/src/minimize/block.rs)
+The [permutation cache](../../../../selfhost/learn/blocks.mkt)
 stores initial permutations as 16-bit indices. It can retain six sizes
 through 1,024 axes and one larger size through 2,048 in the same 16 KiB
 per-thread index budget. Nearby sizes now reuse the shuffle. A hit
@@ -136,9 +140,12 @@ also combines span differences in one reduction when checking whether
 a projection can use word-sized offsets. Full-width boxes and fixed
 axes remain supported.
 
-The [native test](../overhead.rs) verifies proposed inputs and costs
-before timing. Recorded costs isolate optimizer work. A second workload
-includes a live shifted quadratic. Each adjacent pair times five searches
+The table reports the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark verified proposed inputs and costs before timing.
+Recorded costs isolated optimizer work. A second workload included
+a live shifted quadratic. Each adjacent pair times five searches
 per version. There are 2,880 pairs per cell for repeated dimensions and
 1,440 for each changing-dimension workload. The table reports median
 updated/previous ratios. Lower is faster.
@@ -170,7 +177,7 @@ and [6](overhead-6.csv.gz). See neighboring sizes [1](vary.csv.gz),
 [2](vary-repeat.csv.gz), [3](vary-3.csv.gz) and forced evictions
 [1](cold.csv.gz), [2](cold-repeat.csv.gz), [3](cold-3.csv.gz).
 
-The [input check](../check_inputs.rs) feeds the same sequence of
+The [input check](../check_inputs.mkt) feeds the same sequence of
 recorded costs to both versions. It compares each proposal, including
 the coordinates of fixed axes, and checks the evaluation count on
 boxes spanning the 48-bit, 64-bit and full 128-bit limits. This
@@ -245,57 +252,42 @@ fixed and 214 scaled targets and tied on all 471,040 best values.
 
 ## Reproduce
 
-Start in `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
-needs Kamotsu, gzip and shell utilities. Live replay uses Rust and the
-[pinned dependencies](../requirements.txt). It checks the first changed
-batch on both recovered cases, every best cost through 2,048 calls
-and the previous search on 2347 through 4,096 calls. The original
-environment used Python 3.12.16 and rustc 1.95.0 on an Apple M2 Ultra.
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`sweep` and `twins`.
 
 ```sh
 ./study.sh twins
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-unset PYTHONPATH
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -p1 < ridge6/previous.patch
-patch -d "$src" -p1 < bend8/previous.patch
-patch -d "$src" -p1 < trough7/previous.patch
-patch -d "$src" -p1 < horizon5/previous.patch
-patch -d "$src" -p1 < range14/previous.patch
-patch -d "$src" -p1 < reconsider/previous.patch
-patch -d "$src" -p1 < crossing/previous.patch
-patch -d "$src" -p1 < fourlate/previous.patch
-patch -d "$src" -p1 < ninth/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -p1 < twins/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R twins sweep "$runner/"
-"$runner/study.sh" twins --replay "$old"
+./study.sh twins --replay sweep
+./overhead.sh --previous sweep --check-inputs
 ```
 
-For the input control, run
-`"$runner/overhead.sh" --previous "$old" --check-inputs`
-in the same environment so it uses both restored versions.
-To regenerate all 37 trial files and replay them, run
-`bash twins/reproduce.sh`. The [script](reproduce.sh) stages both optimizer
-sources and the rejected pilots in a temporary tree. The archived
-experiments shared a busy host and many ran concurrently. The script
-schedules experiments sequentially, so absolute times may vary.
-The [reverse patch](previous.patch) restores
-the [previous optimizer](../sweep/README.md).
+Live replay checks the first changed batch on both recovered cases,
+every best cost through 2,048 calls and the previous search on 2347
+through 4,096 calls. The original environment used Python 3.12.16
+and rustc 1.95.0 on an Apple M2 Ultra.
 
-| Optimizer source | SHA-256 |
+Run [`bash twins/reproduce.sh`](reproduce.sh) in the same environment.
+It launches batches sequentially and audits the results in a new
+temporary directory.
+
+The 37 trial files include the `twins-early` and `twins-broad` pilots
+against `sweep`. The archived experiments shared a busy host and
+many ran concurrently, so absolute times may vary.
+
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Both versions of minimize.rs | `bd879cf743a5529b39a37952eed5b3eb4e3f7b378e824294c58078aa83044676` |
 | Previous minimize/block.rs | `8ca69bf59b169d11f8795b2ff35a22e8c6e54323ba4190a519a944f29f10d581` |

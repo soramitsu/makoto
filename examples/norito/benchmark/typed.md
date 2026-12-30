@@ -1,6 +1,73 @@
 # Typed Norito String frames
 
-The runner includes the public benchmark contracts and selects Makoto’s native `makoto-linear/3` proof profile. Building and running the benchmark works without installing Lean or Elan. Repeated builds can reuse witnesses from `target/norito-benchmark-evidence` after the native checker replays them against the regenerated goals. Use `--norito PATH` to select a library checkout. The `--archived-compiler` option reconstructs the historical benchmark with its original manifest and compiler.
+## Self-hosted measurements
+
+Use a [bootstrapped seed](../../../selfhost/README.md#start-without-rust),
+Python 3 and Clang. Run from the repository root. The [launcher](typed.py)
+uses the [pinned package sources](../../../selfhost/norito-pinned). Use
+`--seed PATH` to supply a different bootstrap compiler.
+
+```sh
+bench=examples/norito/benchmark/typed.py
+python3 -IB "$bench" --source-check
+python3 -IB "$bench" --controls-only --check
+python3 -IB "$bench" --source-utf8 --samples 2 --mib 1
+work=$(mktemp -d)
+python3 -IB "$bench" --prevalidated-sweep --samples 2 --mib 1 \
+  --save-binary "$work/strings" > "$work/standard.log"
+python3 -IB "$bench" --run-binary "$work/strings" --samples 2 --mib 1 \
+  --prevalidated-sweep short > "$work/short.log"
+```
+
+The [String driver](string_workload.mkt) compares raw writes, writes
+from a retained `Text` and borrowed reads with an
+[independent compact codec](typed_reference.mkt). Both implementations
+reuse fixed-size output buffers. The driver checks every byte, the borrowed
+offset, a separately owned decode, tail preservation, invalid UTF-8,
+truncation, checksum failures and both sides of the 65,535-byte Text bound.
+Each sweep rotates sixteen strings per size and script. The short and
+standard sweeps cover 18 and 26 cases. `--controls-only` runs all 704 inputs
+without timing. `--check` adds ASan and UBSan. See also the
+[Receipt driver](typed_batch.md).
+
+`--source-check` runs the [client](typed.mkt) and unmodified package tests
+with the client's [contracts](typed.spec.mkt). The seed recognizes the
+entry point without the companion's bare main declaration. The timed
+build [stages](typed_client.py) the same client as an imported module.
+To avoid repeated prefix checks and the recursive model depth bound on
+large inputs, temporary copies of the package use explicit
+[copy, backpatch, UTF-8 and CRC bindings](typed_kernel.mkt).
+`--source-utf8` repeats the workload with a Makoto loop over the package's
+UTF-8 block predicate. The reference always uses the standard library's
+scalar UTF-8 validator and an independent CRC table. These measurements
+include seed runtime checks and cannot establish native release speed.
+
+The [sweep checker](../../../formal/native/timings/src/main.mkt) recognizes
+the new `Reference` columns. It records `"reference":"makoto"` and names
+the time of the second implementation `reference_ns_per_frame`. Use
+`--record-all` to retain losses. Archived Rust timing reports retain
+their original fields. Run the checker regression with
+`sh formal/native/timings/test.sh --seed target/selfhost/makoto-seed`.
+
+For the migration check, the new driver also ran against the archived
+Makoto adapter object from the signed-source `89fda356` comparison and a
+fresh build of its generated C. Both matched the archived sizes, iteration
+counts and checksums on both clocks across all 44 sweep cases. The short
+sweep used one MiB and the standard sweep used four MiB. The rebuilt
+object differed in the SDK and deployment target fields of
+`LC_BUILD_VERSION` (27.3 here, 27.2 in the archive). This comparison
+does not reproduce the signed binary or renew its proof qualification.
+
+## Package compiler and signed sources
+
+The seed performs runtime checks. For a release, supply the matching package
+compiler with `--makotoc PATH --release`. This separate mode still calls
+`emit-core` and `emit-c --release` with the benchmark contracts and
+`makoto-linear/3`. A rejection stops the build. `--save-core` saves the
+client's Core. The driver and reference still use the seed. The optional
+`--archived-compiler` selects the earlier client without the companion
+contracts. Replaying an old image identity requires that exact archived
+executable, Core and log.
 
 The signed benchmark sources use Norito `00df9543`, SHA-2 `cd075577` and
 SIMD UTF-8 `09845600`. Put the corresponding `norito`, `sha2` and `simdutf8`
@@ -19,14 +86,7 @@ left `main::encode_text#s9.postcondition.1`,
 `main::@example3#d.example.2` and `main::@example4#d.example.2` open.
 `emit-c --release` returned 1 with no C output.
 
-Run the historical cross-language benchmark from the Makoto repository with an adjacent Iroha checkout.
-
-```sh
-cargo build --release --locked -p makotoc
-python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito-conformance --makotoc target/release/makotoc --samples 31 --mib 8
-python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito-conformance --makotoc target/release/makotoc --processes 7 --samples 31 --mib 4 --prevalidated-sweep
-python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito-conformance --makotoc target/release/makotoc --samples 9 --mib 4 --source-utf8
-```
+## Historical cross-language measurements
 
 The benchmark encodes Rust `String` root frames with the default compact layout (minor 0, flag 2), including the length prefix, UTF-8 text and CRC64-XZ. Both readers validate the complete frame and return a borrow into its bytes. The corpus rotates through 16 text values per size and script mix. Values contain a varying transaction reference and a repeated settlement memo. The multilingual memo includes Latin accents, Japanese characters and a four-byte currency emoji. Strings of 64 and 4,096 UTF-8 bytes occupy 105 and 4,138 wire bytes respectively.
 
@@ -99,43 +159,69 @@ The three-call library (`25b4ccf4…6e268cb`) invokes `encoder::start`, `encoder
 
 A separate three-call measurement added 512, 2,048, 3,072, 6,144 and 8,192 bytes. Three fresh processes each ran twelve triplets per case with Rust, the qualified public library and an experimental Makoto copy variant in all six possible orders. The two Makoto implementations used the same input and output addresses. Counting the qualified image alone, contiguous placement won 25/36 CPU case medians (0.75×–2.39×) and 25/36 elapsed medians. Individual allocation won 23/36 CPU case medians (0.66×–2.38×) and 24/36 elapsed medians. Both placements lost in both corpora at 3,072, 4,096 and 6,144 bytes. The qualification archive retains the observations in `public-copy-experiments-25b4ccf4/qualified-base-vs-rust.csv`.
 
-### Reproducing the timings and linked proof
+### Replaying the libraries and checking the measurements
 
-Run from the Makoto repository root with the signed-source qualification archive and the matching Iroha checkout. These runs used Iroha `89227f74182d469837296ccf2ff4a7c2b44abbef`, `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, crate source SHA-256 `c31d97c4…ab796c`, and SIMD-enabled release rlib SHA-256 `31dc87c1…9d926`. The fixed-schema driver checks all four identities and fails if the rebuilt adapter differs from the expected SHA-256. [Rust identity checks](rust_reference.sh)
+The table above records the historical comparison with Iroha `89227f74`.
+The current [Makoto driver](prevalidated.mkt) uses the [independent Compact
+encoder](typed_reference.mkt) for both shared-library comparisons. Each
+side prepares sixteen owned strings before timing and reuses fixed slices.
+The launcher checks alternate schemas, invalid alignment, short buffers,
+retained inputs and the final destination. The `reference_` CSV columns
+record the independent encoder. New measurements have their own reference
+identity and cannot be combined with the historical Rust measurements.
+
+Use a [bootstrapped seed](../../../selfhost/README.md#start-without-rust),
+Clang, Python 3.12 and the signed-source qualification archive on Darwin
+ARM64. The `strict.json` receipt supplies the two original Core identities.
+The commands below reuse the archived images. They do not rebuild the
+library or regenerate proofs.
 
 ```sh
 s=target/norito-native/source-migration-candidate/signed-source
 exe_dir="$s/prevalidated-signed-shift-q0Sj95eK"
 pub="$s/public-string-boundaries-25b4ccf4"
-suite="$s/fixed-prevalidated-89fda356"
-rlib=../iroha/target/cargo-fast/norito-conformance/release/libnorito.rlib
+proof="$s/prepared-onecall-89fda356/prepared-library.json"
 out=$(mktemp -d "${TMPDIR:-/tmp}/norito-prepared.XXXXXXXX")
-
-python3 examples/norito/benchmark/typed.py --run-binary "$exe_dir/prevalidated" \
-  --prevalidated-sweep short --processes 5 --samples 15 --mib 1 > "$out/short.log"
-python3 examples/norito/benchmark/typed.py --run-binary "$exe_dir/prevalidated" \
-  --prevalidated-sweep standard --processes 7 --samples 31 --mib 4 > "$out/standard.log"
 
 for placement in contiguous individual; do
   case "$placement" in
     contiguous) processes=5; pairs=11 ;;
     individual) processes=3; pairs=9 ;;
   esac
-  python3 examples/norito/benchmark/public_prevalidated.py --placement "$placement" \
+  python3.12 -IB examples/norito/benchmark/public_prevalidated.py --placement "$placement" \
     --image "$pub/release/library.dylib" --core "$pub/library.core.json" --build "$pub/release/build.json" \
-    --rust-reference "$exe_dir/strict.json" --iroha ../iroha --rlib "$rlib" \
     --processes "$processes" --pairs "$pairs" --out "$out/three-$placement"
 done
 
-export KAMOTSU_EVIDENCE_CACHE="$PWD/$suite/evidence"
-python3 -B examples/norito/benchmark/fixed_prevalidated.py \
-  --norito "$s/native-source-release/norito" --makotoc "$s/release-uuid-portable-85/makotoc" \
+python3.12 -IB examples/norito/benchmark/fixed_prevalidated.py \
+  --prepared-proof "$proof" \
   --public-image "$pub/release/library.dylib" --public-core "$pub/library.core.json" \
-  --public-build "$pub/release/build.json" --reference "$exe_dir/strict.json" --iroha ../iroha --rlib "$rlib" \
+  --public-build "$pub/release/build.json" --reference "$exe_dir/strict.json" \
   --three-call-receipt "$out/three-contiguous/report.json" \
   --image-sha256 89fda356e9b4b4023e5466e8fd419c618189f2f8f8c44aef0f2fb825f5b20418 \
   --processes 5 --pairs 7 --out "$out/fixed"
+
+sh formal/native/release/prepared_library_timings.sh --seed target/selfhost/makoto-seed \
+  --proof "$proof" --timings "$out/fixed/fixed-prevalidated.json" \
+  --out "$out/verified-timings.json"
+sh formal/native/release/prepared_timings/test.sh --seed target/selfhost/makoto-seed
 ```
+
+With `--check` on both launchers, ASan and UBSan instrument the callers.
+The measurement checker binds the driver inputs, CRC source and both
+reference identities, checks the raw samples and replays the summaries.
+The three runs matched the 1,430 contiguous, 702 individual and 910
+fixed-schema archived rows on case order, input lengths, output capacities,
+operation counts and checksum sums. Their timing values are host-specific.
+
+### Rebuilding and qualifying the fixed adapter
+
+For a new build replace `--prepared-proof "$proof"` with
+`--norito "$s/native-source-release/norito" --makotoc "$compiler"` using the
+matching installed package compiler. The driver requires the pinned image
+digest and both canonical Core identities. A changed build fails before
+timing. To qualify a newly selected image, run the independent verifier
+against that image and the exact sources used to build it.
 
 The fixed-schema driver saves the timed library, raw paired CSVs and the compiled benchmark in the directory named by `fixed-prevalidated.json`. To prove that exact library, pass it to `prepared_library.sh --image`. The verifier replays the signed source Ofuda, checks the consumer during both Core and release-C emission, and compares its relinked library byte-for-byte with the supplied image. It checks the three C exports and models the prepared encoder’s frame bytes, checksum and termination with valid disjoint ABI loans, defined nonwrapping addresses and a returning Darwin `bzero`. The link uses `cc -dynamiclib -Wl,-no_fixup_chains -Wl,-install_name,@rpath/libnorito_onecall.dylib` with the verified consumer’s `bridge.o`. [Native adapter verifier](../../../formal/native/release/prepared_adapter/README.md)
 
@@ -147,13 +233,12 @@ sh formal/native/release/prepared_library.sh --package "$s/native-source-release
   --ofuda "$source_dir/norito.ofuda" --core "$source_dir/norito.core" \
   --image "$out/fixed/$run/adapter/libnorito_qualified.dylib" --out "$out/fixed-native-proof"
 
-# Use a Kamotsu built from the current checkout for the measurement reader.
-formal/native/release/prepared_library_timings.sh \
+sh formal/native/release/prepared_library_timings.sh --seed target/selfhost/makoto-seed \
   --proof "$out/fixed-native-proof/prepared-library.json" \
   --timings "$out/fixed/fixed-prevalidated.json" \
   --out "$out/fixed-native-proof/verified-timings.json"
-formal/native/release/prepared_timings/test.sh
-python3 examples/norito/benchmark/test_fixed_prevalidated.py
+sh formal/native/release/prepared_timings/test.sh --seed target/selfhost/makoto-seed
+python3.12 -B examples/norito/benchmark/test_fixed_prevalidated.py
 formal/native/benchmark_result_tests.sh
 ```
 
@@ -217,12 +302,15 @@ On the M4 Max, Makoto used less thread CPU time and less elapsed time in every p
 
 Makoto won 6,990 of 6,992 individual thread CPU pairs and 6,567 of 6,992 elapsed pairs. Elapsed measurements include scheduling delays on this shared host. The release build reproduced the natively checked executable byte for byte, with SHA-256 `aa1ac21d6aefc920517bb39c8489666a7c9772abdecb7debb424494e494e6e42`. The executable comparison covered 332,028 instruction bytes, 14 file-backed sections and 92 loader bindings. [Benchmark and reporting method](../../../formal/native/timings/src/main.mkt) · [Executable-equivalence checker](../../../formal/native/release/benchmark_equivalence.sh)
 
-To reproduce both sweeps with one executable, run the following from the Makoto repo with the selected Norito revision in `libraries/norito`. The runner records the compiler and Rust library hashes in the first log.
+To exercise the same two workloads with the current Makoto driver, set
+`compiler` to the matching package compiler and use the selected Norito
+revision in `libraries/norito`. The new reference changes the executable
+identity and the meaning of the comparison column.
 
 ```sh
 work=target/norito-prevalidated
 mkdir -p "$work"
-python3 examples/norito/benchmark/typed.py --release --iroha ../iroha --target-slot norito-conformance \
+python3 examples/norito/benchmark/typed.py --release --makotoc "$compiler" \
   --prevalidated-sweep short --processes 5 --samples 15 --mib 1 \
   --save-binary "$work/prevalidated" --save-core "$work/benchmark.core.json" > "$work/short.log"
 python3 examples/norito/benchmark/typed.py --run-binary "$work/prevalidated" \
@@ -250,12 +338,11 @@ On the M4 Max, the release executable produced identical wire bytes and beat Rus
 
 The short-string sweep covers 0, 1, 2, 7, 8, 15, 16, 31, 32 and 63 UTF-8 bytes. It uses ASCII at every size and includes non-ASCII text at each size from two bytes. In five fresh processes with 15 alternating samples per case, Makoto had the lower median on both clocks in all 90 comparisons. The median CPU speedup across processes ranged from **2.95× to 4.72×** across the 18 cases. Makoto won 1,350 of 1,350 CPU pairs and 1,326 of 1,350 elapsed pairs. The empty string produced a 41-byte frame. Each empty-string sample encoded 1,048,576 frames, the same iteration count as the one-byte case.
 
+For the earlier linked proof, use the archived executable, benchmark Core
+and both logs together under `$work`. The historical results depend on
+the exact image that produced the logs.
+
 ```sh
-python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito-conformance \
-  --archived-compiler "$compiler" --release --processes 5 --samples 15 --mib 1 \
-  --prevalidated-sweep short --save-binary "$work/prevalidated" --save-core "$work/benchmark.core.json" > "$work/short.log"
-python3 examples/norito/benchmark/typed.py --run-binary "$work/prevalidated" \
-  --prevalidated-sweep --processes 7 --samples 31 --mib 4 > "$work/standard.log"
 formal/native/release/benchmark.sh --image "$work/prevalidated" \
   --core "$work/release-verified/$archive/build/library.core.json" \
   --benchmark-core "$work/benchmark.core.json" --log "$work/standard.log" \

@@ -4,7 +4,6 @@ use std::binary64::div;
 use std::bytes::append;
 use std::bytes::append_decimal;
 use std::bytes::find;
-use std::csv;
 use std::decimal::argument;
 use std::decimal::parse_u64;
 use std::float_parse::parse;
@@ -21,23 +20,31 @@ const ONE: u64 = 0x3ff0000000000000;
 fn input(path: &[u8]) -> Vec<u8>
     uses alloc, fs
 {
-    match read(&path, 67108864) {
+    let data = match read(&path, 67108864) {
         Ok(raw) => raw,
-        Err(_) => vec_new(),
-    }
+        Err(_) => { let v: Vec<u8> = vec_new(); return v; },
+    };
+    data
 }
 
 fn document(raw: &[u8]) -> Vec<u8>
     uses alloc
 {
-    match compact(&raw) {
+    let data = match compact(&raw) {
         Some(doc) => doc,
-        None => vec_new(),
-    }
+        None => { let v: Vec<u8> = vec_new(); return v; },
+    };
+    data
 }
 
+// Compare whole inputs once. Using a substring search for multi-MiB Core
+// repeats the searcher's prefix invariant at each byte in checked builds.
 fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() > 0 && a.len() == b.len() && find(&a, &b, 0) == 0
+    if a.len() == 0 || a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return false; }
+    }
+    true
 }
 
 fn integer(data: &[u8]) -> u64 {
@@ -91,11 +98,26 @@ fn size(i: usize) -> u64 {
     if i < 26 { values[i / 2] } else { u64::MAX }
 }
 
-fn row(data: &[u8], process: usize, pairs: usize, rows: &mut [[u64; 4]], start: usize) -> usize {
-    let mut v = [0u64; 12];
+// Each operation adds byte 31 of the frame. The 16-string rotation and
+// operation counts are identical in the archived one-call and both public
+// runs. Order these by size(), ASCII then multilingual.
+fn guard(i: usize) -> u64 {
+    let sums = [
+        22250000u64, 22250000, 14171875, 30812500, 30687500, 16062500,
+        25297376, 25191780, 29884516, 24431897, 22873228, 35377896,
+        16577424, 33154848, 32666327, 32666321, 16312672, 12596936,
+        4241362, 4241362, 1033718, 1033718, 260096, 260614, 54784, 59392,
+    ];
+    if i < 26 { sums[i] } else { 0 }
+}
+
+// Four adjacent binary64 values per sample, reference then client for
+// each clock. The seed supports flat word vectors and borrowed slices.
+fn row(data: &[u8], process: usize, pairs: usize, rows: &mut [u64], start: usize, native: bool) -> usize {
+    let mut v = [0u64; 13];
     let mut pos = start;
     for i in 0usize..13 {
-        let cell = match csv::field(&data, pos) {
+        let cell = match std::csv::field(&data, pos) {
             Some(c) => c,
             None => {
                 return 0;
@@ -120,7 +142,7 @@ fn row(data: &[u8], process: usize, pairs: usize, rows: &mut [[u64; 4]], start: 
                 return 0;
             }
             v[i] = if first { 0u64 } else { 1u64 };
-        } else if i < 8 {
+        } else if i < 8 || (i == 12 && native) {
             v[i] = integer(&data[cell.start..cell.end]);
             if v[i] == u64::MAX {
                 return 0;
@@ -156,37 +178,39 @@ fn row(data: &[u8], process: usize, pairs: usize, rows: &mut [[u64; 4]], start: 
     }
     for i in 0usize..26 {
         if size(i) == n && (i % 2) as u64 == v[4] {
-            let slot = i *% pairs +% v[1] as usize;
-            if slot >= rows.len() {
+            if native && v[12] != guard(i) { return 0; }
+            let slot = (i *% pairs +% v[1] as usize) *% 4;
+            if slot >= rows.len() || rows.len() - slot < 4 {
                 return 0;
             }
-            let prior = rows[slot];
-            if prior[0] != 0 {
+            if rows[slot] != 0 {
                 return 0;
             }
-            rows[slot] = [v[8], v[9], v[10], v[11]];
+            for k in 0usize..4 { rows[slot + k] = v[8 + k]; }
             return pos;
         }
     }
     0
 }
 
-fn samples(data: &[u8], process: usize, pairs: usize, rows: &mut [[u64; 4]]) -> bool {
-    let header = b"process,pair,rust_first,bytes,corpus,frame_length,output_capacity,operations,rust_cpu_ns,makoto_cpu_ns,rust_wall_ns,makoto_wall_ns,guard_sum";
+fn samples(data: &[u8], process: usize, pairs: usize, rows: &mut [u64], native: bool) -> bool {
+    let modern = b"process,pair,reference_first,bytes,corpus,frame_length,output_capacity,operations,reference_cpu_ns,makoto_cpu_ns,reference_wall_ns,makoto_wall_ns,guard_sum";
+    let archived = b"process,pair,rust_first,bytes,corpus,frame_length,output_capacity,operations,rust_cpu_ns,makoto_cpu_ns,rust_wall_ns,makoto_wall_ns,guard_sum";
     let nl = find(&data, b"\n", 0);
     if nl == 0 || nl >= data.len() {
         return false;
     }
     let n = if data[nl - 1] == 13 { nl - 1 } else { nl };
-    if !same(&data[0..n], &header) {
+    let matches = if native { same(&data[0..n], &modern) } else { same(&data[0..n], &archived) };
+    if !matches || rows.len() % 4 != 0 {
         return false;
     }
     let mut pos = nl + 1;
-    for i in 0usize..rows.len() {
+    for i in 0usize..(rows.len() / 4) {
         if pos >= data.len() {
             return false;
         }
-        let next = row(&data, process, pairs, &mut rows, pos);
+        let next = row(&data, process, pairs, &mut rows, pos, native);
         if next <= pos || next > data.len() {
             return false;
         }
@@ -287,12 +311,13 @@ fn record(totals: &mut [u64; 8], ratio: u64, offset: usize) -> bool {
 fn metric(
     doc: &[u8],
     obj: usize,
-    rows: &[[u64; 4]],
+    rows: &[u64],
     pairs: usize,
     processes: usize,
     case_id: usize,
     clock: usize,
     metric_id: usize,
+    native: bool,
     totals: &mut [u64; 8],
 ) -> bool
     uses alloc
@@ -314,13 +339,12 @@ fn metric(
     for proc in 0usize..processes {
         let start = values.len();
         for j in 0usize..pairs {
-            let ix = (proc * 26 + case_id) *% pairs +% j;
-            if ix >= rows.len() {
+            let ix = ((proc * 26 + case_id) *% pairs +% j) *% 4 +% (clock * 2);
+            if ix >= rows.len() || rows.len() - ix < 2 {
                 return false;
             }
-            let sample = rows[ix];
-            let r = sample[clock * 2];
-            let m = sample[clock * 2 + 1];
+            let r = rows[ix];
+            let m = rows[ix + 1];
             let v = if metric_id == 0 { r } else if metric_id == 1 { m } else { fraction(r, m) };
             if v == 0 {
                 return false;
@@ -357,6 +381,7 @@ fn metric(
     }
     let all = median(&mut values);
     if metric_id == 0 {
+        if native { return expected(&doc, obj, b"reference_ns", all); }
         return expected(&doc, obj, b"rust_ns", all);
     }
     if metric_id == 1 {
@@ -390,7 +415,7 @@ fn clock_entry(doc: &[u8], obj: usize, clock: usize) -> usize {
     if clock == 0 { field(&doc, obj, b"cpu") } else { field(&doc, obj, b"wall") }
 }
 
-fn route(doc: &[u8], route_pos: usize, directory: &[u8], processes: usize) -> bool
+fn route(doc: &[u8], route_pos: usize, directory: &[u8], processes: usize, native: bool) -> bool
     uses alloc, fs
 {
     let p = count(&doc, route_pos, b"pairs_per_process");
@@ -409,11 +434,12 @@ fn route(doc: &[u8], route_pos: usize, directory: &[u8], processes: usize) -> bo
         return false;
     }
     let pairs = p as usize;
-    let n = processes *% pairs *% 26;
-    if n > 2000000 {
+    let sample_count = processes *% pairs *% 26;
+    if sample_count > 2000000 {
         return false;
     }
-    let mut rows: Vec<[u64; 4]> = vec_new();
+    let n = sample_count * 4;
+    let mut rows: Vec<u64> = vec_new();
     let room = vec_try_reserve(&mut rows, n);
     if !room {
         return false;
@@ -424,7 +450,7 @@ fn route(doc: &[u8], route_pos: usize, directory: &[u8], processes: usize) -> bo
         if rows.len() >= n {
             return false;
         }
-        vec_push(&mut rows, [0u64; 4]);
+        vec_push(&mut rows, 0u64);
     }
     for proc in 0usize..processes {
         let mut name: Vec<u8> = vec_new();
@@ -442,12 +468,12 @@ fn route(doc: &[u8], route_pos: usize, directory: &[u8], processes: usize) -> bo
         if !digest(&doc, files, &name, &hash) {
             return false;
         }
-        let start = proc * 26 *% pairs;
-        let stop = (proc + 1) * 26 *% pairs;
+        let start = proc * 26 *% pairs *% 4;
+        let stop = (proc + 1) * 26 *% pairs *% 4;
         if start >= stop || stop > rows.len() {
             return false;
         }
-        let ok = samples(&data, proc, pairs, &mut rows[start..stop]);
+        let ok = samples(&data, proc, pairs, &mut rows[start..stop], native);
         if !ok {
             return false;
         }
@@ -468,7 +494,7 @@ fn route(doc: &[u8], route_pos: usize, directory: &[u8], processes: usize) -> bo
             }
             let obj = clock_entry(&doc, row_pos, clock);
             for k in 0usize..3 {
-                let ok = metric(&doc, obj, &rows, pairs, processes, id, clock, k, &mut totals);
+                let ok = metric(&doc, obj, &rows, pairs, processes, id, clock, k, native, &mut totals);
                 if !ok {
                     return false;
                 }
@@ -557,13 +583,106 @@ fn claims(evidence: &[u8], timed: &[u8], image: &[u8]) -> bool {
         )
 }
 
-fn identities(evidence: &[u8], timed: &[u8]) -> bool
+// The tooling writes plain ASCII member names. Do not allow a duplicate
+// or escaped key to hide a second reference or a different sample list.
+fn plain_keys(doc: &[u8]) -> bool {
+    if doc.len() < 2 || doc[0] != 123 { return false; }
+    let mut pos = 1usize;
+    while pos < doc.len()
+        decreases doc.len() - pos
+    {
+        let m = match std::json::member(&doc, pos) {
+            Some(member) => member,
+            None => { return false; },
+        };
+        if m.next <= pos || m.next >= doc.len() || m.value <= pos + 2 || m.value >= doc.len() {
+            return false;
+        }
+        for i in pos + 1..m.value - 2 {
+            if doc[i] == 92 { return false; }
+        }
+        if field(&doc, 0, &doc[pos + 1..m.value - 2]) != m.value { return false; }
+        if doc[m.next] == 125 { return m.next == doc.len() - 1; }
+        pos = m.next;
+    }
+    false
+}
+
+fn lower_digest(doc: &[u8], obj: usize, key: &[u8]) -> bool {
+    let p = field(&doc, obj, &key);
+    let stop = end(&doc, p);
+    if stop <= p || stop > doc.len() || stop - p != 66 || doc[p] != 34 { return false; }
+    for i in p + 1..stop - 1 {
+        let c = doc[i];
+        if !(48 <= c && c <= 57) && !(97 <= c && c <= 102) { return false; }
+    }
+    true
+}
+
+// The historical receipt still identifies both Core programs. For a
+// self-hosted measurement the original three-call run supplies the other
+// reference identity and the list of public sample digests.
+fn reference_matches(timed: &[u8], reference: &[u8], native: bool) -> bool
+    uses alloc, fs
+{
+    let archived = field(&timed, 0, b"rust_reference");
+    if !plain_keys(&timed) { return false; }
+    if !native {
+        return equal(&timed, archived, &reference, field(&reference, 0, b"rust_reference"));
+    }
+    let obj = field(&timed, 0, b"makoto_reference");
+    let driver = input(b"driver.input");
+    let crc = input(b"crc_reference.mkt");
+    let driver_hash = hex(&driver);
+    let crc_hash = hex(&crc);
+    if archived != timed.len() || members(&timed, obj) != 4
+        || !is_value(&timed, field(&timed, obj, b"kind"), b"\"makoto\"")
+        || !lower_digest(&timed, obj, b"seed_sha256")
+        || driver.len() == 0 || !digest(&timed, obj, b"driver_input_sha256", &driver_hash)
+        || crc.len() == 0 || !digest(&timed, obj, b"crc_source_sha256", &crc_hash) {
+        return false;
+    }
+    let raw = input(b"three-call/original-report.json");
+    let hash = hex(&raw);
+    let report = document(&raw);
+    let three = field(&timed, 0, b"three_call");
+    let files = field(&timed, three, b"files");
+    let processes = count(&timed, three, b"processes");
+    let samples = field(&report, 0, b"samples");
+    let checked = field(&timed, 0, b"sanitized");
+    if processes == 0 || processes > 1000000 || samples >= report.len() || report[samples] != 91
+        || !digest(&timed, 0, b"three_call_receipt_sha256", &hash)
+        || !plain_keys(&report) || field(&report, 0, b"rust_reference") < report.len()
+        || !(is_value(&timed, checked, b"true") || is_value(&timed, checked, b"false"))
+        || !equal(&timed, checked, &report, field(&report, 0, b"sanitized"))
+        || !equal(&timed, obj, &report, field(&report, 0, b"makoto_reference"))
+        || !equal(&timed, field(&timed, 0, b"public_image_sha256"), &report, field(&report, 0, b"image_sha256"))
+        || !equal(&timed, field(&timed, 0, b"public_build_sha256"), &report, field(&report, 0, b"native_build_receipt_sha256"))
+        || processes != count(&report, 0, b"processes")
+        || count(&timed, three, b"pairs_per_process") != count(&report, 0, b"pairs_per_process") {
+        return false;
+    }
+    for proc in 0usize..processes as usize {
+        let mut name: Vec<u8> = vec_new();
+        let prefix = append(&mut name, b"process-");
+        let id = append_decimal(&mut name, proc as u64);
+        let suffix = append(&mut name, b".csv");
+        let sample = item(&report, samples, proc);
+        if !prefix || !id || !suffix
+            || !equal(&timed, field(&timed, files, &name), &report, field(&report, sample, b"sha256")) {
+            return false;
+        }
+    }
+    item(&report, samples, processes as usize) == report.len()
+}
+
+fn identities(evidence: &[u8], timed: &[u8], native: bool) -> bool
     uses alloc, fs
 {
     let encoder = field(&evidence, 0, b"encoder");
     let raw = input(b"reference");
     let reference = document(&raw);
-    let rust = field(&reference, 0, b"benchmark_program");
+    let program_info = field(&reference, 0, b"benchmark_program");
     let build_raw = input(b"public");
     let build = document(&build_raw);
     let program = input(b"program");
@@ -583,9 +702,9 @@ fn identities(evidence: &[u8], timed: &[u8]) -> bool
     let source = field(&evidence, 0, b"source_ofuda");
     matches_core(&evidence, field(&evidence, encoder, b"benchmark_core"), &id)
         && matches_core(&timed, field(&timed, 0, b"benchmark_core"), &id)
-        && matches_core(&reference, field(&reference, rust, b"benchmark_core"), &id)
+        && matches_core(&reference, field(&reference, program_info, b"benchmark_core"), &id)
         && matches_core(&evidence, field(&evidence, encoder, b"library_core"), &lib)
-        && matches_core(&reference, field(&reference, rust, b"library_core"), &lib)
+        && matches_core(&reference, field(&reference, program_info, b"library_core"), &lib)
         && matches_core(&build, field(&build, 0, b"canonical_core"), &lib)
         && equal(&evidence, source, &timed, field(&timed, 0, b"public_signed_source"))
         && equal(&evidence, source, &build, field(&build, 0, b"source_certificate"))
@@ -595,12 +714,7 @@ fn identities(evidence: &[u8], timed: &[u8]) -> bool
             &timed,
             field(&timed, 0, b"compiler_sha256"),
         )
-        && equal(
-            &timed,
-            field(&timed, 0, b"rust_reference"),
-            &reference,
-            field(&reference, 0, b"rust_reference"),
-        )
+        && reference_matches(&timed, &reference, native)
         && digest(&timed, 0, b"public_build_sha256", &build_hash)
         && digest(&build, 0, b"image_sha256", &public_hash)
         && digest(&timed, 0, b"public_image_sha256", &public_hash)
@@ -643,15 +757,16 @@ fn main() -> u8
         eprint_bytes(b"incomplete encoder proof or mismatched library\n");
         return 1;
     }
-    let valid = identities(&evidence, &timed);
+    let native = field(&timed, 0, b"makoto_reference") < timed.len();
+    let valid = identities(&evidence, &timed, native);
     if !valid {
         eprint_bytes(b"consumer Core, signed build or timing driver mismatch\n");
         return 1;
     }
     let one = field(&timed, 0, b"one_call");
     let three = field(&timed, 0, b"three_call");
-    let ok = route(&timed, one, b"one-call/", first);
-    let other_ok = route(&timed, three, b"three-call/", second);
+    let ok = route(&timed, one, b"one-call/", first, native);
+    let other_ok = route(&timed, three, b"three-call/", second, native);
     if !ok || !other_ok {
         eprint_bytes(b"raw samples differ from timing receipt\n");
         return 1;
@@ -666,8 +781,15 @@ fn main() -> u8
     emit(&timed, field(&timed, 0, b"benchmark_core"));
     print_str(",\"source_ofuda\":");
     emit(&evidence, field(&evidence, 0, b"source_ofuda"));
-    print_str(",\"rust\":");
-    emit(&timed, field(&timed, 0, b"rust_reference"));
+    if native {
+        print_str(",\"makoto_reference\":");
+        emit(&timed, field(&timed, 0, b"makoto_reference"));
+        print_str(",\"sanitized\":");
+        emit(&timed, field(&timed, 0, b"sanitized"));
+    } else {
+        print_str(",\"rust\":");
+        emit(&timed, field(&timed, 0, b"rust_reference"));
+    }
     print_str(",\"partitions\":10,\"measurements\":{\"one_call\":");
     emit(&timed, field(&timed, one, b"clocks"));
     print_str(",\"three_call\":");

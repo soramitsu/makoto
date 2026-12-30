@@ -1,0 +1,66 @@
+// The two typed workloads share the same TX-00 through TX-15 prefixes.
+// Fill exactly the requested byte length without splitting a UTF-8 scalar.
+fn repeat(out: &mut [u8], words: &[u8]) {
+    let n = out.len();
+    let mut end = n;
+    while end > 0 && (words[end % words.len()] & 192) == 128
+        decreases end
+    {
+        end -= 1;
+    }
+    for i in 0usize..end { out[i] = words[i % words.len()]; }
+    for i in end..n { out[i] = 32; }
+}
+
+pub fn fill(out: &mut [u8], id: usize, mixed: bool) {
+    assert id < 16;
+    let n = out.len();
+    if n == 0 { return; }
+    let mut start = 1usize;
+    if n >= 64 {
+        out[0] = 84;
+        out[1] = 88;
+        out[2] = 45;
+        out[3] = 48 + ((id / 10) as u8);
+        out[4] = 48 + ((id % 10) as u8);
+        out[5] = 32;
+        start = 6;
+    } else {
+        if mixed {
+            if n == 1 { out[0] = 32; return; }
+            let initials = b"éßαЖ";
+            let at = 2 * (id % 4);
+            out[0] = initials[at];
+            out[1] = initials[at+1];
+            start = 2;
+        } else {
+            out[0] = 65 + (id as u8);
+        }
+    }
+    if mixed {
+        repeat(&mut out[start..n], b"Référence de règlement / 東京支店 / 💴 ");
+    } else {
+        repeat(&mut out[start..n], b"Settlement reference / Tokyo branch / JPY ");
+    }
+}
+
+// The seed evaluates quantified prefix invariants on each iteration.
+// The workloads compare the complete wire bytes in a single pass.
+pub fn same(a: &[u8], b: &[u8]) {
+    assert a.len() == b.len();
+    for i in 0usize..a.len() { assert a[i] == b[i]; }
+}
+
+#[test]
+fn prefixes_and_padding() {
+    let mut value = [0u8; 64];
+    fill(&mut value, 0, true);
+    assert value == b"TX-00 Référence de règlement / 東京支店 / 💴 Référenc";
+    fill(&mut value, 15, false);
+    assert value == b"TX-15 Settlement reference / Tokyo branch / JPY Settlement refer";
+    let mut short = [0u8; 4];
+    fill(&mut short, 7, true);
+    assert short == b"ЖR ";
+    fill(&mut short, 2, false);
+    assert short == b"CSet";
+}

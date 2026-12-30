@@ -6,7 +6,7 @@ here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 archives=$here
 if [ -d "$here/archives" ]; then archives=$here/archives; fi
 usage() {
-    echo 'usage: diagnose.sh --previous|--adaptive|--walsh|--ray|--projected|--recovery|--blended|--retraced SOURCE' >&2
+    echo 'usage: diagnose.sh --previous|--adaptive|--walsh|--ray|--projected|--recovery|--blended|--retraced POLICY' >&2
     exit "${1:-2}"
 }
 case ${1:-} in -h|--help) usage 0 2>&1 ;; esac
@@ -22,7 +22,8 @@ case $1 in
     --retraced) mode=28 ;;
     *) usage ;;
 esac
-solver=$(CDPATH='' cd "$2" && pwd -P)
+solver=$2
+if [ -f "$solver/minimize.rs" ]; then solver=$(CDPATH='' cd "$solver" && pwd -P); fi
 trace_build
 cd "$tmp"
 : > C
@@ -53,16 +54,19 @@ else
     cp A B
 fi
 "$driver" 14 "$mode" > tasks
-coco_compile "$here" "$tmp" "$kamotsu"
+coco_compile "$here" "$tmp"
 if [ "$mode" = 21 ]; then
-    mkdir baseline
-    git -C "$here" show 5d3738a7:crates/makoto-learn/src/minimize.rs > baseline/minimize.rs
-    coco_solver "$here" "$tmp" previous "$tmp/baseline" >&2
+    coco_solver "$here" "$tmp" previous line >&2
     capture previous tasks left
 elif [ "$mode" -ge 24 ]; then
     coco_solver "$here" "$tmp" previous "$solver" >&2
     capture previous tasks left
-    solver=$source_dir
+    case $mode in
+        24|28) solver=review ;;
+        25) solver=recovery ;;
+        26) solver=blended ;;
+        27) solver=retraced ;;
+    esac
 else
     : > left
 fi

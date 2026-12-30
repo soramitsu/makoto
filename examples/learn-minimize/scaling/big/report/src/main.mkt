@@ -12,12 +12,14 @@ const INPUTS: usize = 3;
 const ENDLESS: usize = 4;
 const MISS: u64 = u64::MAX;
 
+#[derive(Copy)]
 struct Family {
     start: usize,
     end: usize,
     unbounded: bool,
 }
 
+#[derive(Copy)]
 struct Trial {
     endless: bool,
     family: usize,
@@ -26,7 +28,9 @@ struct Trial {
     instance: u64,
     method: usize,
     calls: u64,
-    hits: [u64; 3],
+    pct: u64,
+    millionth: u64,
+    exact: u64,
     // Binary64 ordering keys. For an unbounded family the value is
     // the bit depth of the best cost instead of the remaining log gap.
     value: i128,
@@ -34,6 +38,7 @@ struct Trial {
     flagged: bool,
 }
 
+#[derive(Copy)]
 struct Instance {
     family: usize,
     bits: u64,
@@ -254,7 +259,7 @@ fn trial(data: &[u8], c: &[usize; 26], names: &mut Vec<Family>) -> Option<Trial>
         instance: case_id,
         method: solver,
         calls: calls,
-        hits: hits,
+        pct: hits[0], millionth: hits[1], exact: hits[2],
         value: value,
         ms: ms,
         flagged: flagged,
@@ -285,7 +290,9 @@ fn register(item: &Trial, cases: &mut Vec<Instance>) -> bool
             if (cases[i].methods & bit) != 0 {
                 return false;
             }
-            cases[i].methods = cases[i].methods | bit;
+            let mut previous = cases[i];
+            previous.methods = previous.methods | bit;
+            cases[i] = previous;
             return true;
         }
     }
@@ -306,10 +313,11 @@ fn register(item: &Trial, cases: &mut Vec<Instance>) -> bool
     true
 }
 
+#[derive(Copy)]
 struct Report {
     budget: u64,
     instances: usize,
-    active: [bool; 6],
+    methods: u64,
 }
 
 fn read_trials(data: &[u8], rows: &mut Vec<Trial>, names: &mut Vec<Family>) -> Option<Report>
@@ -319,7 +327,6 @@ fn read_trials(data: &[u8], rows: &mut Vec<Trial>, names: &mut Vec<Family>) -> O
     let mut cells = [0usize; 26];
     let mut pos = header(&data, &mut order)?;
     let mut cases: Vec<Instance> = vec_new();
-    let mut active = [false; 6];
     let mut budget = 0u64;
     let mut mask = 0u64;
     while pos < data.len()
@@ -339,7 +346,6 @@ fn read_trials(data: &[u8], rows: &mut Vec<Trial>, names: &mut Vec<Family>) -> O
         if !valid || item.method >= 6 {
             return None;
         }
-        active[item.method] = true;
         mask = mask | (1u64 <<% (item.method as u32));
         if item.calls > budget {
             budget = item.calls;
@@ -358,17 +364,36 @@ fn read_trials(data: &[u8], rows: &mut Vec<Trial>, names: &mut Vec<Family>) -> O
             return None;
         }
     }
-    Some(Report { budget: budget, instances: cases.len(), active: active })
+    Some(Report { budget: budget, instances: cases.len(), methods: mask })
 }
 
 // Zero bits or dimensions and a missing family are wildcards. Retain
 // the input order of groups except in the sorted unbounded table.
+#[derive(Copy)]
 struct Group {
     kind: usize,
     family: usize,
     bits: u64,
     dimensions: u64,
-    slots: [usize; 6],
+    first: usize,
+    methods: u64,
+}
+
+fn active(methods: u64, index: usize) -> bool {
+    index < 6 && (methods & (1u64 <<% (index as u32))) != 0
+}
+
+// Each group stores one summary per active method in method order.
+fn positions(group: &Group) -> [usize; 6] {
+    let mut slots = [usize::MAX; 6];
+    let mut pos = group.first;
+    for i in 0usize..6 {
+        if active(group.methods, i) {
+            slots[i] = pos;
+            pos += 1;
+        }
+    }
+    slots
 }
 
 fn member(row: &Trial, key: &Group) -> bool {
@@ -386,15 +411,16 @@ fn include(groups: &mut Vec<Group>, kind: usize, item: &Trial) -> bool
     }
     let mut pos = groups.len();
     for i in 0usize..groups.len() {
-        if groups[i].kind != kind {
+        let group = groups[i];
+        if group.kind != kind {
             continue;
         }
-        if member(&item, &groups[i]) {
+        if member(&item, &group) {
             return true;
         }
         if kind == ENDLESS
-            && (item.bits < groups[i].bits
-                || (item.bits == groups[i].bits && item.dimensions < groups[i].dimensions)) {
+            && (item.bits < group.bits
+                || (item.bits == group.bits && item.dimensions < group.dimensions)) {
             pos = i;
             break;
         }
@@ -413,7 +439,7 @@ fn include(groups: &mut Vec<Group>, kind: usize, item: &Trial) -> bool
     let mut i = groups.len();
     vec_push(
         &mut groups,
-        Group { kind: kind, family: family, bits: bits, dimensions: dims, slots: [usize::MAX; 6] },
+        Group { kind: kind, family: family, bits: bits, dimensions: dims, first: 0, methods: 0 },
     );
     while i > pos
         decreases i
@@ -421,8 +447,7 @@ fn include(groups: &mut Vec<Group>, kind: usize, item: &Trial) -> bool
         if i >= groups.len() {
             return false;
         }
-        groups[i].bits = groups[i - 1].bits;
-        groups[i].dimensions = groups[i - 1].dimensions;
+        groups[i] = groups[i - 1];
         i -= 1;
     }
     if pos >= groups.len() {
@@ -433,12 +458,17 @@ fn include(groups: &mut Vec<Group>, kind: usize, item: &Trial) -> bool
         family: family,
         bits: bits,
         dimensions: dims,
-        slots: [usize::MAX; 6],
+        first: 0, methods: 0,
     };
     true
 }
 
-fn insert(values: &mut Vec<i128>, x: i128) -> bool
+#[derive(Copy)]
+struct Sample {
+    key: i128,
+}
+
+fn insert(values: &mut Vec<Sample>, x: i128) -> bool
     uses alloc
 {
     let room = vec_try_reserve(&mut values, 1);
@@ -446,7 +476,8 @@ fn insert(values: &mut Vec<i128>, x: i128) -> bool
         return false;
     }
     let mut i = values.len();
-    vec_push(&mut values, x);
+    let entry = Sample { key: x };
+    vec_push(&mut values, entry);
     while i > 0
         decreases i
     {
@@ -454,7 +485,7 @@ fn insert(values: &mut Vec<i128>, x: i128) -> bool
             return false;
         }
         let y = values[i - 1];
-        if y <= x {
+        if y.key <= x {
             break;
         }
         values[i] = y;
@@ -463,10 +494,11 @@ fn insert(values: &mut Vec<i128>, x: i128) -> bool
     if i >= values.len() {
         return false;
     }
-    values[i] = x;
+    values[i] = entry;
     true
 }
 
+#[derive(Copy)]
 struct Cell {
     percent: u64,
     middle: u64,
@@ -475,7 +507,7 @@ struct Cell {
 
 // Misses sort after every observed hit. The denominator for both
 // percentiles is the whole cohort, including these censored trials.
-fn cell(values: &[i128]) -> Option<Cell> {
+fn cell(values: &[Sample]) -> Option<Cell> {
     let n = values.len();
     if n == 0 || n > usize::MAX / 100 {
         return None;
@@ -487,7 +519,7 @@ fn cell(values: &[i128]) -> Option<Cell> {
         if hits > n {
             return None;
         }
-        if values[hits - 1] != (MISS as i128) {
+        if values[hits - 1].key != (MISS as i128) {
             break;
         }
         hits -= 1;
@@ -509,11 +541,20 @@ fn cell(values: &[i128]) -> Option<Cell> {
     if a >= n || b >= n {
         return None;
     }
-    Some(Cell { percent: rounded as u64, middle: values[a] as% u64, high: values[b] as% u64 })
+    Some(Cell { percent: rounded as u64, middle: values[a].key as% u64, high: values[b].key as% u64 })
 }
 
+#[derive(Copy)]
 struct Summary {
-    levels: [Cell; 3],
+    pct_percent: u64,
+    pct_middle: u64,
+    pct_high: u64,
+    millionth_percent: u64,
+    millionth_middle: u64,
+    millionth_high: u64,
+    exact_percent: u64,
+    exact_middle: u64,
+    exact_high: u64,
     value: i128,
     time: u64,
     flagged: usize,
@@ -523,28 +564,28 @@ struct Summary {
 fn summarize(rows: &[Trial], key: &Group, method: usize) -> Option<Summary>
     uses alloc
 {
-    let mut first: Vec<i128> = vec_new();
-    let mut second: Vec<i128> = vec_new();
-    let mut exact: Vec<i128> = vec_new();
-    let mut gap: Vec<i128> = vec_new();
-    let mut times: Vec<i128> = vec_new();
+    let mut first: Vec<Sample> = vec_new();
+    let mut second: Vec<Sample> = vec_new();
+    let mut exact: Vec<Sample> = vec_new();
+    let mut gap: Vec<Sample> = vec_new();
+    let mut times: Vec<Sample> = vec_new();
     let mut flagged = 0usize;
     for i in 0usize..rows.len()
         invariant flagged <= i
     {
-        if rows[i].method != method || !member(&rows[i], &key) {
+        let row = rows[i];
+        if row.method != method || !member(&row, &key) {
             continue;
         }
-        let hits = rows[i].hits;
-        let a = insert(&mut first, hits[0] as i128);
-        let b = insert(&mut second, hits[1] as i128);
-        let c = insert(&mut exact, hits[2] as i128);
-        let g = insert(&mut gap, rows[i].value);
-        let t = insert(&mut times, rows[i].ms);
+        let a = insert(&mut first, row.pct as i128);
+        let b = insert(&mut second, row.millionth as i128);
+        let c = insert(&mut exact, row.exact as i128);
+        let g = insert(&mut gap, row.value);
+        let t = insert(&mut times, row.ms);
         if !a || !b || !c || !g || !t {
             return None;
         }
-        if rows[i].flagged {
+        if row.flagged {
             flagged += 1;
         }
     }
@@ -554,16 +595,22 @@ fn summarize(rows: &[Trial], key: &Group, method: usize) -> Option<Summary>
     }
     let low = (n - 1) / 2;
     let high = n / 2;
-    let value = number::median(gap[low], gap[high], 1)?;
+    let value = number::median(gap[low].key, gap[high].key, 1)?;
     let scale = if key.kind == ENDLESS { 10u64 } else { 100u64 };
-    let ms = number::median(times[low], times[high], scale)?;
+    let ms = number::median(times[low].key, times[high].key, scale)?;
     if ms < 0 || ms > u64::MAX as i128 {
         return None;
     }
     let a = cell(&first)?;
     let b = cell(&second)?;
     let c = cell(&exact)?;
-    Some(Summary { levels: [a, b, c], value: value, time: ms as u64, flagged: flagged, count: n })
+    let summary = Summary {
+        pct_percent: a.percent, pct_middle: a.middle, pct_high: a.high,
+        millionth_percent: b.percent, millionth_middle: b.middle, millionth_high: b.high,
+        exact_percent: c.percent, exact_middle: c.middle, exact_high: c.high,
+        value: value, time: ms as u64, flagged: flagged, count: n,
+    };
+    Some(summary)
 }
 
 fn aggregate(
@@ -576,7 +623,8 @@ fn aggregate(
 {
     for kind in 0usize..5 {
         for i in 0usize..rows.len() {
-            let ok = include(&mut groups, kind, &rows[i]);
+            let row = rows[i];
+            let ok = include(&mut groups, kind, &row);
             if !ok {
                 return false;
             }
@@ -586,15 +634,18 @@ fn aggregate(
         if k >= groups.len() {
             return false;
         }
-        let mut slots = [usize::MAX; 6];
+        let mut entry = groups[k];
+        entry.first = summaries.len();
+        entry.methods = report.methods;
+        groups[k] = entry;
         for m in 0usize..6 {
-            if !report.active[m] {
+            if !active(report.methods, m) {
                 continue;
             }
             if k >= groups.len() {
                 return false;
             }
-            let item = match summarize(&rows, &groups[k], m) {
+            let item = match summarize(&rows, &entry, m) {
                 Some(s) => s,
                 None => {
                     return false;
@@ -604,13 +655,11 @@ fn aggregate(
             if !room {
                 return false;
             }
-            slots[m] = summaries.len();
             vec_push(&mut summaries, item);
         }
         if k >= groups.len() {
             return false;
         }
-        groups[k].slots = slots;
     }
     true
 }
@@ -656,16 +705,16 @@ fn rank(value: u64)
     }
 }
 
-fn print_cell(value: &Cell)
+fn print_cell(percent: u64, middle: u64, high: u64)
     uses io
 {
-    print_uint(value.percent);
+    print_uint(percent);
     print_str("%");
-    if value.middle != 0 {
+    if middle != 0 {
         print_str(", ");
-        rank(value.middle);
+        rank(middle);
         print_str(", ");
-        rank(value.high);
+        rank(high);
     }
 }
 
@@ -673,9 +722,9 @@ fn print_threshold(item: &Summary, level: usize)
     uses io
 {
     if level == 0 {
-        print_cell(&item.levels[0]);
+        print_cell(item.pct_percent, item.pct_middle, item.pct_high);
     } else {
-        print_cell(&item.levels[2]);
+        print_cell(item.exact_percent, item.exact_middle, item.exact_high);
     }
 }
 
@@ -798,10 +847,12 @@ fn table_values(item: &Summary, endless: bool) -> bool
         print_str("/");
         print_uint(item.count as u64);
     } else {
-        for i in 0usize..3 {
-            divider();
-            print_cell(&item.levels[i]);
-        }
+        divider();
+        print_cell(item.pct_percent, item.pct_middle, item.pct_high);
+        divider();
+        print_cell(item.millionth_percent, item.millionth_middle, item.millionth_high);
+        divider();
+        print_cell(item.exact_percent, item.exact_middle, item.exact_high);
         divider();
         if item.value == -0x7ff0000000000000i128 {
             print_str("0");
@@ -824,14 +875,15 @@ fn table(data: &[u8], names: &[Family], groups: &[Group], stats: &[Summary], kin
     }
     let mut first = true;
     for i in 0usize..groups.len() {
-        if groups[i].kind != kind {
+        let group = groups[i];
+        if group.kind != kind {
             continue;
         }
         if kind == ENDLESS && first {
             table_heading(kind);
         }
         first = false;
-        let slots = groups[i].slots;
+        let slots = positions(&group);
         for m in 0usize..6 {
             let index = slots[m];
             if index == usize::MAX {
@@ -840,13 +892,14 @@ fn table(data: &[u8], names: &[Family], groups: &[Group], stats: &[Summary], kin
             if index >= stats.len() {
                 return false;
             }
-            let ok = group_label(&data, &names, &groups[i]);
+            let ok = group_label(&data, &names, &group);
             if !ok {
                 return false;
             }
             divider();
             name(m);
-            let written = table_values(&stats[index], kind == ENDLESS);
+            let summary = stats[index];
+            let written = table_values(&summary, kind == ENDLESS);
             if !written {
                 return false;
             }
@@ -859,7 +912,7 @@ fn shown(kind: usize, method: usize, level: usize) -> bool {
     method != 0 || kind == FAMILY || ((kind == BITS || kind == INPUTS) && level == 0)
 }
 
-fn wide_heading(kind: usize, active: &[bool; 6])
+fn wide_heading(kind: usize, methods: u64)
     uses io
 {
     println();
@@ -895,7 +948,7 @@ fn wide_heading(kind: usize, active: &[bool; 6])
         }
         for level in 0usize..2 {
             for m in 0usize..6 {
-                if active[m] && shown(kind, m, level) {
+                if active(methods, m) && shown(kind, m, level) {
                     divider();
                     if line == 0 {
                         name(m);
@@ -912,7 +965,7 @@ fn wide_heading(kind: usize, active: &[bool; 6])
         }
         if kind == BITS || kind == INPUTS {
             for m in 1usize..3 {
-                if active[m] {
+                if active(methods, m) {
                     divider();
                     if line == 0 {
                         name(m);
@@ -933,35 +986,37 @@ fn wide(
     groups: &[Group],
     stats: &[Summary],
     kind: usize,
-    active: &[bool; 6],
+    methods: u64,
 ) -> bool
     uses io
 {
-    wide_heading(kind, &active);
+    wide_heading(kind, methods);
     for i in 0usize..groups.len() {
-        if groups[i].kind != kind {
+        let group = groups[i];
+        if group.kind != kind {
             continue;
         }
-        let ok = group_label(&data, &names, &groups[i]);
+        let ok = group_label(&data, &names, &group);
         if !ok {
             return false;
         }
-        let slots = groups[i].slots;
+        let slots = positions(&group);
         for level in 0usize..2 {
             for m in 0usize..6 {
-                if active[m] && shown(kind, m, level) {
+                if active(methods, m) && shown(kind, m, level) {
                     let index = slots[m];
                     if index >= stats.len() {
                         return false;
                     }
                     divider();
-                    print_threshold(&stats[index], level);
+                    let summary = stats[index];
+                    print_threshold(&summary, level);
                 }
             }
         }
         if kind == BITS || kind == INPUTS {
             for m in 1usize..3 {
-                if active[m] {
+                if active(methods, m) {
                     let index = slots[m];
                     if index >= stats.len() {
                         return false;
@@ -988,12 +1043,13 @@ fn guides(data: &[u8], names: &[Family], groups: &[Group], stats: &[Summary]) ->
     print_str("| --- | --- | ---: | ---: | ---: | ---: |");
     println();
     for i in 0usize..groups.len() {
-        if groups[i].kind != FAMILY {
+        let group = groups[i];
+        if group.kind != FAMILY {
             continue;
         }
-        let slots = groups[i].slots;
+        let slots = positions(&group);
         for level in 0usize..2 {
-            let ok = group_label(&data, &names, &groups[i]);
+            let ok = group_label(&data, &names, &group);
             if !ok {
                 return false;
             }
@@ -1011,7 +1067,8 @@ fn guides(data: &[u8], names: &[Family], groups: &[Group], stats: &[Summary]) ->
                     return false;
                 }
                 divider();
-                print_threshold(&stats[index], level);
+                let summary = stats[index];
+                print_threshold(&summary, level);
             }
             end_row();
         }
@@ -1042,16 +1099,16 @@ fn render(
     if !family {
         return false;
     }
-    let active = report.active;
-    if active[3] {
+    let methods = report.methods;
+    if active(methods, 3) {
         let ok = guides(&data, &names, &groups, &stats);
         if !ok {
             return false;
         }
-    } else if active[0] || active[1] {
+    } else if active(methods, 0) || active(methods, 1) {
         for kind in 0usize..4 {
-            if active[0] || kind == FAMILY_INPUTS {
-                let ok = wide(&data, &names, &groups, &stats, kind, &active);
+            if active(methods, 0) || kind == FAMILY_INPUTS {
+                let ok = wide(&data, &names, &groups, &stats, kind, methods);
                 if !ok {
                     return false;
                 }

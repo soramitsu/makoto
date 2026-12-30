@@ -1,0 +1,107 @@
+// Uniform sampling without replacement. A lazy Fisher-Yates shuffle stores
+// only the slots displaced by earlier draws in an open-addressed table.
+pub struct Draws {
+    keys: Vec<usize>,
+    values: Vec<usize>,
+    last: usize,
+    state: u64,
+}
+
+pub fn mix(state: u64) -> u64 {
+    let a = (state ^ (state >> 30)) *% 0xbf58476d1ce4e5b9;
+    let b = (a ^ (a >> 27)) *% 0x94d049bb133111eb;
+    b ^ (b >> 31)
+}
+
+// Slots for at most n entries, never more than half full.
+pub fn table(n: usize) -> Vec<usize> uses alloc {
+    let mut size = 16usize;
+    while size / 2 < n { size = size * 2; }
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, size);
+    for i in 0usize..size { vec_push(&mut out, 0usize); }
+    out
+}
+
+// Find the slot holding key+1, or the empty slot where it belongs.
+pub fn locate(keys: &[usize], key: usize) -> usize {
+    let mask = keys.len() - 1;
+    let mut slot = (((key as u64) *% 0x9e3779b97f4a7c15) >> 20) as usize & mask;
+    while keys[slot] != 0 && keys[slot] != key + 1 { slot = (slot + 1) & mask; }
+    slot
+}
+
+pub fn new(len: usize, count: usize, seed: u64) -> Draws uses alloc {
+    assert count <= len;
+    let keys = table(count);
+    let values = table(count);
+    Draws { keys: keys, values: values, last: len, state: seed }
+}
+
+// Reject the excess 2^64 mod n words before reducing.
+pub fn below(d: &mut Draws, n: usize) -> usize {
+    let size = n as u64;
+    let skip = (0u64 -% size) % size;
+    let mut word = 0u64;
+    let mut again = true;
+    while again {
+        d.state = d.state +% 0x9e3779b97f4a7c15;
+        word = mix(d.state);
+        again = word < skip;
+    }
+    (word % size) as usize
+}
+
+pub fn next(d: &mut Draws) -> usize {
+    let left = d.last;
+    assert left > 0;
+    let j = below(&mut d, left);
+    let last = left - 1;
+    d.last = last;
+    let from = locate(&d.keys, last);
+    let tail = if d.keys[from] == 0 { last } else { d.values[from] };
+    if j == last { return tail; }
+    // Slots past last are never read again, so their entries can stay.
+    let at = locate(&d.keys, j);
+    let found = if d.keys[at] == 0 { j } else { d.values[at] };
+    d.keys[at] = j + 1;
+    d.values[at] = tail;
+    found
+}
+
+#[test]
+fn draws_match_a_dense_shuffle() uses alloc {
+    for len in 1usize..70 {
+        let mut d = new(len, len, len as u64);
+        let mut control = new(len, len, len as u64);
+        let mut slots: Vec<usize> = vec_new();
+        assert vec_try_reserve(&mut slots, len);
+        for i in 0usize..len { vec_push(&mut slots, i); }
+        for i in 0usize..len {
+            let last = len - 1 - i;
+            let j = below(&mut control, last + 1);
+            let expected = slots[j];
+            slots[j] = slots[last];
+            assert next(&mut d) == expected;
+        }
+    }
+}
+
+// Just above 2^63 nearly half of all words fall in the excess.
+#[test]
+fn excess_words_are_redrawn() uses alloc {
+    let n = 9223372036854775809usize;
+    let mut d = new(1, 1, 5);
+    let mut state = 5u64;
+    let mut dropped = 0usize;
+    for i in 0usize..64 {
+        let mut word = 0u64;
+        while word < 9223372036854775807 {
+            state = state +% 0x9e3779b97f4a7c15;
+            word = mix(state);
+            if word < 9223372036854775807 { dropped += 1; }
+        }
+        assert below(&mut d, n) as u64 == if word < n as u64 { word } else { word - n as u64 };
+    }
+    assert dropped > 16;
+}

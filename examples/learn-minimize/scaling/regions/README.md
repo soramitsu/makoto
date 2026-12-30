@@ -308,7 +308,7 @@ Each case hides the zero at a random input. Errors are taken as fractions
 of each span and combined in floating point, so formulas are comparable
 across widths. Costs scale by 2⁹⁰ and round down. The first call is the
 upper midpoint, and the ceilings are 1/2, 1/10 and 1/100 of its cost.
-The [source](../../../../crates/makoto-learn/examples/minimize/landscapes.rs)
+The [source](../../../../crates/makoto-learn/examples/minimize/landscapes.mkt)
 defines every formula in a few lines.
 
 | Set | Formulas | Bounds | Axes |
@@ -346,23 +346,40 @@ runs against the original reports, including their rounding.
 ./summary/check.sh
 ```
 
-Run the current solver from the repository root.
+Build the [Makoto solver](../../../../selfhost/learn/minimize.mkt)
+from the repository root with the [self-hosted seed](../../../../selfhost/README.md).
 
 ```sh
 work=$(mktemp -d)
-cargo run --release --locked --offline -p makoto-learn --example minimize -- --landscapes > "$work/current.csv"
+sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize"
+sh selfhost/learn/curves.sh "$work/minimize" > "$work/current.csv"
 cut -d, -f1-12 "$work/current.csv" |
     cmp - <(gzip -dc examples/learn-minimize/scaling/regions/landscapes.csv.gz)
-cargo run --release --locked --offline -p makoto-learn --example minimize -- --ranges |
+"$work/minimize" --ranges |
     cmp - <(gzip -dc examples/learn-minimize/scaling/regions/ranges.csv.gz)
 ```
 
-[`bash regions/reproduce.sh`](reproduce.sh) rebuilds both solvers, repeats
-every measurement here and compares the counts with the archives. It needs
-the Python environment from the [ridge6 study](../ridge6/README.md#reproduce).
-[`previous.patch`](previous.patch) turns the current sources into the
-previous solver. The older studies apply it first, so their scripts still
-rebuild the versions they describe.
+From `examples/learn-minimize/scaling`, run
+[`bash regions/reproduce.sh --solver-only`](reproduce.sh) to check both
+policies offline. The [curve launcher](../../../../selfhost/learn/curves.sh)
+assigns consecutive cases to up to eight processes and joins them in order.
+Running `"$work/minimize" --landscapes` directly produces the same CSV
+serially. Timed searches always run serially.
+The [previous policy](previous.mkt) keeps the original
+cycle of line searches and resumes interrupted block passes. The
+[paired timer](timing.mkt) checks the same cases and call counts as the
+archive. Wall and thread CPU times are new measurements on each machine.
+Set `MAKOTO_SEED` to select another self-hosted executable.
+
+With the Python environment from the [ridge6 study](../ridge6/README.md#reproduce),
+run `sh overhead.sh --previous regions/previous.mkt --check-inputs --movable 288`.
+The [callback adapter](../coco/solver.mkt) records the costs. The
+[comparison](../check_inputs.mkt) checks each proposal in order. Omit
+`--solver-only` from the reproduction command for the full study with the
+package readers and COCO. Earlier historical studies still apply
+[`previous.patch`](previous.patch) to the original sources.
+
+### Historical source identities
 
 | Source | SHA-256 |
 | --- | --- |
@@ -376,4 +393,4 @@ The archived runs used an earlier text of the updated `minimize.rs`, with
 hash `ce628505b7e86e9b7ad8e92a5f60e34fa47f8c8fe2279363c8b11ecb6b68aa98`.
 It chose the opening points with `if let` match guards, which Rust 1.94
 does not accept. Both texts measure the same points. The previous solver
-uses those guards too, so rebuilding it needs Rust 1.95 or later.
+used those guards too. The Makoto comparison uses neither text as a build input.

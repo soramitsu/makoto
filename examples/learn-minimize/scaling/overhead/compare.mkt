@@ -1,0 +1,63 @@
+// The live check builds this entry point with slot.mkt. Every named slot
+// is compared to the same ordinary search, so both sides of each pair must
+// also agree. Keep a separate permutation cache per slot across dimensions.
+fn compare(revisions: &[usize], variants: &[usize], words: &[u64]) -> bool uses alloc, io {
+    if revisions.len() != variants.len() || revisions.len() == 0 { return false; }
+    let mut caches: Vec<u64> = vec_new();
+    let mut expected: Vec<u64> = vec_new();
+    let mut actual: Vec<u64> = vec_new();
+    let cap = 256usize*756;
+    if !vec_try_reserve(&mut expected, cap) || !vec_try_reserve(&mut actual, cap)
+        || !vec_try_reserve(&mut caches, revisions.len()*4160) { return false; }
+    for i in 0usize..cap {
+        vec_push(&mut expected, 0u64);
+        vec_push(&mut actual, 0u64);
+    }
+    for i in 0usize..revisions.len()*4160 { vec_push(&mut caches, 0u64); }
+    let mut ordinary = [0u64; 4160];
+    let budgets = [64usize, 128, 256];
+    for mode in 0usize..5 {
+        for group in 0usize..4 {
+            let base = if group < 2 { 320usize } else { 640usize };
+            for i in 0usize..sizes(mode) {
+                let d = dimension(base, mode, i);
+                let shift = if group%2 == 1 { i+1 } else { 0usize };
+                let start = (group/2)*2560+(i%5)*512;
+                let size = 256*(d+2);
+                if !run_at(-11, REFERENCE, d, 256, shift, &words[start..start+512],
+                           &mut ordinary, &mut expected[0..size]) { return false; }
+                for p in 0usize..revisions.len() {
+                    for b in 0usize..3 {
+                        let n = budgets[b]*(d+2);
+                        if !run_at((revisions[p] as i64)-14, variants[p], d, budgets[b], shift,
+                                   &words[start..start+512], &mut caches[p*4160..(p+1)*4160],
+                                   &mut actual[0..n]) { return false; }
+                        for j in 0usize..n {
+                            if actual[j] != expected[j] {
+                                print_str("Difference at profile ");
+                                print_uint((p+1) as u64);
+                                print_str(", dimension ");
+                                print_uint(d as u64);
+                                print_str(", call ");
+                                print_uint((j/(d+2)+1) as u64);
+                                println();
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn main() -> u8 uses alloc, io {
+    let mut words = [0u64; 5120];
+    if !read_costs(&mut words) { return 1; }
+    // PROFILES
+    if !compare(&revisions, &variants, &words) { return 1; }
+    print_uint(revisions.len() as u64);
+    print_str(" timing profiles matched the ordinary solver\n");
+    0
+}

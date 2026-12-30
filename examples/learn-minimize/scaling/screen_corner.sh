@@ -4,7 +4,7 @@ set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 . "$here/trace/build.sh"
 previous='' workers=6 out='' selected=''
-usage='usage: screen_corner.sh --selected FILE | --previous SOURCE --out FILE [--workers N]'
+usage='usage: screen_corner.sh --selected FILE | --previous POLICY --out FILE [--workers N]'
 case ${1:-} in -h|--help) echo "$usage"; exit 0 ;; esac
 while [ "$#" -gt 1 ]; do
     case $1 in
@@ -27,7 +27,7 @@ fi
 [ -n "$previous" ] && [ -n "$out" ] && [ "$workers" -gt 0 ] ||
     { echo "$usage" >&2; exit 2; }
 trace_build
-coco_compile "$here" "$tmp" "$kamotsu"
+coco_compile "$here" "$tmp"
 coco_solver "$here" "$tmp" previous "$previous"
 reserve "$out"
 printf '%s\r\n' 'instance,midpoint,initial,spread,probe,peak,joint,early_min,early_max,recent_min,recent_max' > "$out"

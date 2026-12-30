@@ -1,7 +1,7 @@
 import ValidatorBridgeJoinNestedCases
-import ValidatorBridgeJoinDepth
+import ValidatorBridgeJoinOuter
 
-/-! Emit the nested exits after validating the complete statement tree.
+/-! Emit each entry and every exit after validating the complete statement tree.
     The site and depth identify each position independently of the
     projected state. -/
 open Makoto.S1 Schema Raw Raw.Full HostLive ValidatorBridge.Flow Joins.Interprocedural
@@ -30,8 +30,8 @@ private def controls : IO Unit := do
     let p := Joins.Cases.examplePkg edit
     let f := Joins.Cases.exampleFn edit
     let a := Static.action p f
-    Joins.Nested.collect p f a a n (Joins.Cases.code edit)
-  let some rows := run 0 32 | fail "missing loop"
+    Joins.Nested.review p f a a n (Joins.Cases.code edit)
+  let some (_,rows) := run 0 32 | fail "missing loop"
   unless rows.map Prod.fst == [(0,0),(3,4),(3,5),(2,3),(1,2),(2,7),(2,8),(1,6),(0,1),(0,9)] do
     fail "wrong nested traversal"
   if (run 0 1).isSome then fail "accepted exhausted traversal"
@@ -43,6 +43,16 @@ private def controls : IO Unit := do
   let p := Entry.Cases.pkg f
   let some (x::xs) := f.body | fail "missing branch"
   let a := Static.action p f
+  -- Isolate the ghost guard with a synthetic transfer. The unfiltered
+  -- report succeeds at either depth. Only the outer binding survives
+  -- projection to the two older reports.
+  let g := Entry.Cases.stmt 1 (.Ghost (.Let 1 Joins.Cases.rank))
+  let inner := Entry.Cases.stmt 0 (.If (.Copy 0) [g] []) :: xs
+  let act : Joins.Action := fun k s =>
+    match k with | .Ghost _ => some ⟨some s,[]⟩ | _ => a k s
+  unless (Joins.Nested.review p f act act 32 (g::xs)).isSome &&
+      (Joins.Nested.report p f act act 32 inner).isSome &&
+      (Joins.Nested.review p f act act 32 inner).isNone do fail "missed a nested ghost binding"
   let b : Joins.Action := fun k s =>
     (a k s).map fun out => match k with
       | .Let 1 _ => {out with next := out.next.map fun u => {u with whole := u.whole.set 1 false}}
@@ -52,13 +62,19 @@ private def controls : IO Unit := do
   let some right := arm b | fail "missing altered arm"
   unless left.next.isSome && decide (left.next = right.next ∧ left.exits = right.exits) do
     fail "mutation affected the parent"
-  unless (Joins.Nested.collect p f a a 32 (x::xs)).isSome &&
-      (Joins.Nested.collect p f b b 32 (x::xs)).isSome &&
-      (Joins.Nested.collect p f a b 32 (x::xs)).isNone do
+  unless (Joins.Nested.review p f a a 32 (x::xs)).isSome &&
+      (Joins.Nested.review p f b b 32 (x::xs)).isSome &&
+      (Joins.Nested.review p f a b 32 (x::xs)).isNone do
     fail "missed the changed nested state"
 
-def main (paths : List String) : IO Unit := do
+def main (args : List String) : IO Unit := do
   controls
+  let (reports, paths) := match args with
+    | "--project" :: outer :: service :: ordered :: rest => (some (outer,service,ordered),rest)
+    | _ => (none,args)
+  let mut ordinaryRows := ""
+  let mut serviceRows := ""
+  let mut orderedRows := ""
   for path in paths do
     let some name := (System.FilePath.mk path).fileStem | fail "missing name"
     let bs := (← IO.FS.readBinFile path).data.toList
@@ -77,14 +93,35 @@ def main (paths : List String) : IO Unit := do
     for i in ids do
       let some f := p.fns[i]? | fail "missing slot"
       let some code := f.body | fail "missing body"
-      let result := if slots.contains i then
-          Joins.Nested.collect p f (route.action p f) (Joins.Nested.marked p f route) 256 code
+      let (raw,marked) := if slots.contains i then
+          (route.action p f,Joins.Nested.marked p f route)
         else
-          Joins.Nested.collect p f (Service.externals p f false) (Service.externals p f true) 256 code
-      let some events := result | fail s!"unmatched walk {name} {i}"
+          (Service.externals p f false,Service.externals p f true)
+      if slots.contains i && !Calls.declared p f then fail "missing declaration"
+      let some (entryState,events) := Joins.Nested.review p f raw marked 256 code |
+        fail s!"unmatched walk {name} {i}"
       let outer := events.filter fun e => e.1.1 == 0
       unless outer.map (·.1.2) == code.map (·.site) do fail "missing outer statement"
+      let row := fun (n : Nat) (post : Json) =>
+        (Json.arr #[toJson name,toJson i,toJson n,post]).compress ++ "\n"
+      let mut projected := row 0 (fields entryState)
+      orderedRows := orderedRows ++
+        (Json.arr #[toJson name,toJson i,toJson 0,Json.null,fields entryState]).compress ++ "\n"
+      let mut index := 0
       for ((depth,site),post) in events do
-        if depth != 0 then
-          IO.println (Json.arr #[toJson name,toJson i,toJson depth,toJson site,toJson (post.map fields)]).compress
+        let state := toJson (post.map fields)
+        let line := (Json.arr #[toJson name,toJson i,toJson depth,toJson site,state]).compress
+        orderedRows := orderedRows ++ line ++ "\n"
+        if depth == 0 then
+          index := index + 1
+          projected := projected ++ row index state
+        else IO.println line
+      if slots.contains i then ordinaryRows := ordinaryRows ++ projected
+      else serviceRows := serviceRows ++ projected
     (← IO.getStdout).flush
+  if let some (regular,service,ordered) := reports then
+    unless (← IO.FS.readBinFile regular) == ordinaryRows.toUTF8 do
+      fail "changed outer report"
+    unless (← IO.FS.readBinFile service) == serviceRows.toUTF8 do
+      fail "changed service report"
+    IO.FS.writeBinFile ordered orderedRows.toUTF8

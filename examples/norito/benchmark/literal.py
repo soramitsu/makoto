@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compare public Norito literal formatting and parsing across Makoto and Rust."""
+"""Measure Norito text literals with the self-hosted Makoto compiler."""
 import argparse
-import hashlib
-import json
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,83 +11,124 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-sys.dont_write_bytecode = True
-sys.path.insert(0, str(HERE.parent / "conformance"))
-from compare import MAKOTO, cargo_artifact, run, write_probe_manifest
+sys.path.insert(0, str(HERE))
+from strict_scalar import (FLAGS, ROOT, SANITIZE, SEED, SELFHOST, bind, bind_clocks,
+                           bind_observe, run)
+
+KERNELS = ROOT / "crates/makoto-cgen/src"
+CATALOG = SELFHOST / "norito-pinned"
+# All 64 tag, body and checksum spellings, independently reproduced with
+# CRC-16/IBM-3740 over the UTF-8 prefix including the colon.
+VECTORS = "1bfcb7e36f34456e6c7e5b19ab74eaa6015e14ae4d6e7dfb0b57f545f041ab4a"
+PINNED = {
+    "literal.mkt": "281e944f9b9366588a997c1573608329ae1e647629d3cd418c98ee5edc5d09e5",
+    "literal.spec.mkt": "9213a886a0aaa162bb477062797c2aabee30eb44cc6467a504989896adc27ee8",
+    "simdutf8.spec.mkt": "f112bff6a70de91f4b5e8afc1ade064609512358391a6e171ac470961be9f325",
+}
+
+
+def group_recursion(local):
+    # Only the two model recurrences change. Preserve every executable
+    # function, loop invariant, precondition and postcondition.
+    blocks = (HERE / "literal_blocks.spec.mkt").read_text()
+    crc, ascii_step = blocks.split("// --- simdutf8.spec.mkt ---\n")
+    literal = local / "literal.spec.mkt"
+    text = literal.read_text()
+    literal.write_text(text[:text.index("spec fn crc(")] + crc
+                       + text[text.index("spec fn hex_digit("):])
+    utf8 = local / "simdutf8.spec.mkt"
+    text = utf8.read_text()
+    step = "walk(data, at + 1, end)"
+    if text.count(step) != 1:
+        raise RuntimeError("changed ASCII recursion site")
+    utf8.write_text(ascii_step + "\n" + text.replace(
+        step, "walk(data, at + ascii_step(data, at, end), end)"))
+
+
+def build_source(tmp, seed, source_check):
+    local = tmp / "local"
+    local.mkdir()
+    for name in ("literal_workload", "hooks", "timing", "literal_kernel"):
+        shutil.copyfile(HERE / f"{name}.mkt", local / f"{name}.mkt")
+    shutil.copyfile(HERE / "literal.mkt", local / "client.mkt")
+    shutil.copyfile(HERE.parent / "conformance/reference_literals.mkt", local / "reference_literals.mkt")
+    for name, package in (("literal", "norito"), ("payload", "norito"), ("simdutf8", "simdutf8")):
+        for path in (CATALOG / package / "src").glob(f"{name}.*mkt"):
+            shutil.copyfile(path, local / path.name)
+    for name, digest in PINNED.items():
+        if sha256((local / name).read_bytes()).hexdigest() != digest:
+            raise RuntimeError(f"changed {name}, review literal benchmark controls")
+    if source_check:
+        group_recursion(local)
+    source = subprocess.check_output([
+        "sh", SELFHOST / "maintainer/reference-input.sh", local / "literal_workload.mkt", tmp / "src",
+        "bytes", "decimal", "utf8", "--", "hooks", "timing", "literal_kernel",
+        "reference_literals", "literal", "payload", "simdutf8", "client",
+    ])
+    program = bind_observe(bind_clocks(subprocess.check_output([seed], input=source).decode()))
+    program = bind(program, "native_valid", r"m_bool @\(m_slice v_data\)",
+                   "    return !v_data.len || mk_utf8_valid(v_data.data, v_data.len);")
+    program = bind(program, "accelerated", r"m_bool @\(void\)", "    return mk_ccitt_available;")
+    program = bind(program, "native_crc", r"m_u16 @\(m_slice v_data\)",
+                   "    return mk_crc16_ccitt(v_data.data, v_data.len);")
+    # Include the existing kernels once, after the generated runtime headers.
+    marker = "\n#include <stdint.h>\n"
+    if program.count(marker) != 1:
+        raise RuntimeError("unexpected generated runtime includes")
+    headers = ('#include <stddef.h>\n#include <string.h>\n#include "crc16.c"\n#include "utf8.c"\n'
+               '_Static_assert(mk_ccitt_available == EXPECT_NATIVE, "wrong CRC selection");\n')
+    (tmp / "driver.c").write_text(program.replace(marker, marker + headers))
+
+
+def check_vectors(cmd, mode, *worker):
+    vectors = subprocess.check_output([*cmd, "vectors", *worker], cwd=cmd[0].parent)
+    if len(vectors) != 133728 or sha256(vectors).hexdigest() != VECTORS:
+        raise RuntimeError(f"changed {mode} Norito literal vectors")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--iroha", type=Path, default=MAKOTO.parent / "iroha")
-    parser.add_argument("--target-slot", help="use an existing named Iroha build lane")
-    parser.add_argument("--makotoc", type=Path, help="use a particular compiler executable")
-    parser.add_argument("--source-crc", action="store_true",
-                        help="also time the checked source CRC loop in the same generated C")
+    parser.add_argument("--seed", type=Path, default=SEED)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--source-crc", action="store_true",
+                       help="also time the bitwise Makoto CRC loop with the same native UTF-8 kernel")
+    modes.add_argument("--source-check", action="store_true",
+                       help="exercise the public API on all sizes with grouped specification recursion")
     parser.add_argument("--samples", type=int, default=15)
     parser.add_argument("--mib", type=int, default=2, help="MiB of body bytes per timed sample")
+    parser.add_argument("--check", action="store_true", help="run with ASan and UBSan")
     args = parser.parse_args()
     if not (1 <= args.samples <= 1000 and 1 <= args.mib <= 1024):
-        parser.error("samples must be in 1..1000 and MiB must be in 1..1024")
-    iroha = args.iroha.resolve()
-    cargo = [iroha / "scripts/cargo_fast.sh", "--stable-local-metadata", "--incremental"]
-    if args.target_slot:
-        cargo.extend(["--target-slot", args.target_slot])
-    lib = cargo_artifact(iroha, cargo + ["--", "build", "--release", "--locked", "-p", "norito",
-                                         "--lib"], "norito", features={"simd-accel": True})
-    deps = lib.parent if lib.parent.name == "deps" else lib.parent / "deps"
-    compiler = args.makotoc.resolve() if args.makotoc else cargo_artifact(
-        MAKOTO, ["cargo", "build", "--release", "--locked", "-p", "makotoc"], "makotoc", binary=True)
-    with compiler.open("rb") as exe:
-        print("makotoc SHA-256", hashlib.file_digest(exe, "sha256").hexdigest(), flush=True)
-    print(run(["cc", "--version"], stdout=subprocess.PIPE).stdout.splitlines()[0], flush=True)
-    print(run(["rustc", "--version"], cwd=iroha, stdout=subprocess.PIPE).stdout.strip(), flush=True)
-    with tempfile.TemporaryDirectory(prefix="norito-literal-") as directory:
-        tmp = Path(directory)
-        # Cargo can republish a lane's rlib during this run. Both linked binaries use this copy.
-        reference = tmp / lib.name
-        shutil.copyfile(lib, reference)
-        with reference.open("rb") as archive:
-            print("Rust Norito rlib SHA-256", hashlib.file_digest(archive, "sha256").hexdigest(), flush=True)
-        print("Iroha HEAD", run(["git", "rev-parse", "HEAD"], cwd=iroha,
-                                 stdout=subprocess.PIPE).stdout.strip(), flush=True)
-        print("Iroha Norito working tree against HEAD", flush=True)
-        run(["git", "status", "--short", "--untracked-files=all", "--", "crates/norito"], cwd=iroha)
-        (tmp / "src").mkdir()
-        write_probe_manifest(tmp)
-        shutil.copyfile(HERE / "literal.mkt", tmp / "src/main.mkt")
-        core = json.loads(run([compiler, "emit-core"], cwd=tmp, stdout=subprocess.PIPE).stdout)
-        ids = {fn["name"]["name"]: i for i, fn in enumerate(core["fns"])
-               if fn["name"]["module"] == "main"}
-        generated = run([compiler, "emit-c"], cwd=tmp, stdout=subprocess.PIPE).stdout
-        if args.source_crc and not all(marker in generated for marker in (
-                "if (mk_ccitt_available &&", "return mk_crc16_ccitt(", "#ifdef MK_CCITT_TEST_SOURCE")):
-            raise RuntimeError("selected compiler did not emit the switchable CRC-16 call")
-        adapter = f"""
-size_t benchmark_format(uint8_t *out, size_t cap, const uint8_t *tag, size_t ntag,
-                        const uint8_t *body, size_t nbody) {{
-    mk_slice_uint8_t dst = {{out, cap}}, t = {{(uint8_t *)tag, ntag}}, b = {{(uint8_t *)body, nbody}};
-    return mk_fn{ids['format_literal']}(&dst, &t, &b);
-}}
-uint64_t benchmark_parse(const uint8_t *tag, size_t ntag, const uint8_t *data, size_t len) {{
-    mk_slice_uint8_t t = {{(uint8_t *)tag, ntag}}, src = {{(uint8_t *)data, len}};
-    return mk_fn{ids['parse_literal']}(&t, &src);
-}}
-"""
-        (tmp / "bridge.c").write_text("#define main makoto_package_main\n" + generated +
-                                      "\n#undef main\n" + adapter)
-        cc = ["cc", "-std=c11", "-O3", "-fwrapv", "-fno-strict-aliasing", "-fno-builtin",
-              "-D_FORTIFY_SOURCE=0", "-c"]
-        run(cc + [HERE / "clock.c", "-o", "clock.o"], cwd=tmp)
+        parser.error("samples must be in 1..1000 and MiB in 1..1024")
+    seed = args.seed.resolve(strict=True)
+    print(run(["cc", "--version"], capture_output=True).stdout.splitlines()[0], flush=True)
+    print("Makoto seed SHA-256", sha256(seed.read_bytes()).hexdigest(), flush=True)
+    flags = SANITIZE if args.check else []
+    if args.check:
+        print("Sanitized run, timings include instrumentation", flush=True)
+    with tempfile.TemporaryDirectory(prefix="norito-literal-") as scratch:
+        tmp = Path(scratch).resolve()
+        build_source(tmp, seed, args.source_check)
+        run(["cc", *FLAGS, *flags, "-c", HERE / "clock.c", "-o", "clock.o"], cwd=tmp)
         for mode in (["automatic", "source"] if args.source_crc else ["automatic"]):
-            extra = ["-DMK_CCITT_TEST_SOURCE"] if mode == "source" else []
-            run(cc + extra + ["bridge.c", "-o", "bridge.o"], cwd=tmp)
-            binary = tmp / "benchmark"
-            run(["rustc", "--edition=2024", "-C", "opt-level=3", HERE / "literal.rs",
-                 "--extern", f"norito={reference}", "-L", f"dependency={deps}",
-                 "-C", f"link-arg={tmp / 'bridge.o'}", "-C", f"link-arg={tmp / 'clock.o'}",
-                 "-o", binary], cwd=iroha)
+            extra = ["-DEXPECT_NATIVE=1"]
+            if mode == "source":
+                extra = ["-DMK_CCITT_TEST_SOURCE", "-DEXPECT_NATIVE=0"]
+            cc = ["cc", *FLAGS, *flags, *extra, "-I", KERNELS, "driver.c", "clock.o"]
+            run([*cc, "-DMAKOTO_TEST", "-o", "tests"], cwd=tmp)
+            run([tmp / "tests"], cwd=tmp)
+            run([*cc, "-o", "benchmark"], cwd=tmp)
+            cmd = [tmp / "benchmark", str(args.samples), str(args.mib)]
+            if args.source_check:
+                # Rechecking each prefix in the public CRC loop is quadratic.
+                # Only untimed validations can run concurrently.
+                with ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, 8)) as pool:
+                    list(pool.map(lambda i: check_vectors(cmd, mode, str(i)), range(16)))
+                print("Public literal API passed all 64 inputs with grouped specification recursion")
+                return
+            check_vectors(cmd, mode)
             print("CRC-16 selection", mode, flush=True)
-            run([binary, str(args.samples), str(args.mib)])
+            run(cmd, cwd=tmp)
 
 
 if __name__ == "__main__":

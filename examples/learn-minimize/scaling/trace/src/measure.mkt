@@ -1,0 +1,102 @@
+// Shared by the live COCO recorder and the archived path comparisons.
+use std::binary64::sub;
+use std::binary64::div;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::little_endian::load16;
+use std::little_endian::load32;
+use std::little_endian::load64;
+
+const SIGN: u64 = 0x8000000000000000;
+const INF: u64 = 0x7ff0000000000000;
+const ONE: u64 = 0x3ff0000000000000;
+
+pub fn finite(bits: u64) -> bool {
+    (bits & 0x7fffffffffffffff) < INF
+}
+
+pub fn less(a: u64, b: u64) -> bool {
+    if (a | b) & 0x7fffffffffffffff == 0 {
+        return false;
+    }
+    if a >= SIGN { a > b } else { b < SIGN && a < b }
+}
+
+// Match NumPy minimum.accumulate and the benchmark's binary64 division.
+pub fn progress(
+    data: &[u8],
+    stride: usize,
+    cap: usize,
+    opt: u64,
+    gaps: &mut [u64; 4096],
+    hits: &mut [u64; 3],
+) -> Option<u64> {
+    if cap == 0 || cap > 4096 || (stride != 8 && stride != 16) || data.len() < stride * cap {
+        return None;
+    }
+    let mut best = load64(&data, 0);
+    if !finite(best) || !finite(opt) || !less(opt, best) {
+        return None;
+    }
+    let denom = sub(best, opt)?;
+    let targets = [0x3fe0000000000000u64, 0x3fb999999999999a, 0x3f847ae147ae147b];
+    let mut gap = ONE;
+    for i in 0usize..cap {
+        if i >= 4096 || stride > 16 {
+            return None;
+        }
+        let v = load64(&data, i * stride);
+        if !finite(v) {
+            return None;
+        }
+        if !less(best, v) {
+            best = v;
+            let distance = sub(best, opt)?;
+            let normalized = div(distance, denom)?;
+            gap = normalized;
+        }
+        gaps[i] = gap;
+        for j in 0usize..3 {
+            if hits[j] == 0 && !less(targets[j], gap) {
+                hits[j] = (i + 1) as u64;
+            }
+        }
+    }
+    Some(best)
+}
+
+// np.save writes a one-dimensional little-endian float64 vector. Check the
+// entire header so a conflicting second dtype or shape cannot pass.
+pub fn payload(raw: &[u8], cap: usize) -> Option<usize> uses alloc {
+    if cap == 0 || cap > 4096 || raw.len() < 10 || !equal(&raw[0..6], b"\x93NUMPY") || raw[7] != 0 {
+        return None;
+    }
+    let mut start = 10usize;
+    let mut len = load16(&raw, 8) as usize;
+    if raw[6] == 2 || raw[6] == 3 {
+        if raw.len() < 12 { return None; }
+        start = 12;
+        len = load32(&raw, 8) as usize;
+    } else if raw[6] != 1 {
+        return None;
+    }
+    if len == 0 || len > 65536 || start > 12 { return None; }
+    let end = start + len;
+    // Older files use 16-byte alignment, newer files use 64 bytes.
+    if end > raw.len() || raw.len()-end != cap*8 || end%16 != 0 || raw[end-1] != 10 {
+        return None;
+    }
+    let mut header: Vec<u8> = vec_new();
+    let prefix = append(&mut header, b"{'descr': '<f8', 'fortran_order': False, 'shape': (");
+    let size = append_decimal(&mut header, cap as u64);
+    let suffix = append(&mut header, b",), }");
+    if !prefix || !size || !suffix || header.len() >= len
+        || !equal(&raw[start..start+header.len()], &header) {
+        return None;
+    }
+    for i in start+header.len()..end-1 {
+        if raw[i] != 32 { return None; }
+    }
+    Some(end)
+}

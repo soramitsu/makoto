@@ -51,7 +51,7 @@ optimum to set and score the target.
 
 ## The seven 640D cases
 
-The [search rules](../../../../crates/makoto-learn/src/minimize/block.rs)
+The [search rules](../../../../selfhost/learn/early.mkt)
 reuse measured points and the existing 16-probe schedule. No extra
 evaluations are reserved for deciding when to change direction.
 
@@ -72,7 +72,7 @@ evaluations are reserved for deciding when to change direction.
   keeps the record fourth center after confirming the third center
   strictly beat its probes, the partial fit improved on it and the
   full fourth fit improved again. The strict comparison protects
-  [an existing test](../../../../crates/makoto-learn/src/minimize/tests.rs)
+  [an existing test](../../../../selfhost/learn/early.mkt)
   where the third center ties its probe.
 * **20648** had no probe below the midpoint in the first three
   batches, even as its second and third fitted centers set records.
@@ -157,10 +157,14 @@ all 1,815,040 best costs and all recorded target counts matched.
 
 ## Time to return
 
-We called the [Rust minimizer](../plateau/target.rs) with live COCO
-measurements, a 50% target and a 1,024-call cap. Each case had a
-warm-up followed by [24 timed pairs](target.csv.gz) with alternating
-order. The previous solver exhausted the cap on all eight. Total
+The archived timings used Rust. The [timing script](../target_time.sh)
+now collects new measurements with the [Makoto solver](../coco/solver.mkt)
+and `--study bend8 --previous trough7 --current bend8`.
+
+We used live COCO measurements, a 50% target and a 1,024-call cap.
+Each case had a warm-up followed by [24 timed pairs](target.csv.gz)
+with alternating order. The previous solver exhausted the cap on
+all eight. Total
 calls for one pass fell from 8,192 to 5,857. Median time fell on
 every case.
 
@@ -189,7 +193,7 @@ had slowed by 0.9%, then by 1.8% on repeat. We separated the cost
 of generating candidate inputs from the time spent evaluating
 Weierstrass.
 
-The new [probe code](../../../../crates/makoto-learn/src/minimize/block.rs)
+The [probe code](../../../../selfhost/learn/projection.mkt)
 uses the existing packed representation on eligible equal-span boxes.
 At the original midpoint, every coordinate has the same high and
 low endpoint. We compute both once. For the key that identifies an
@@ -201,13 +205,18 @@ uses two words. Outside the fast path the previous arithmetic applies.
 
 The loop still selects eight coordinates at a time. Both closures
 capture the probe row mask by value. The
-[integer checks](../check_inputs.rs) matched 869,120 proposals over
+[integer checks](../check_inputs.mkt) matched 869,120 proposals over
 uneven dimensions, fixed coordinates, mixed widths, packing limits
 and the full unsigned 128-bit range.
 
-The [native harness](../overhead.rs) verifies the input and cost on
-every call before timing. It replays stored costs from Weierstrass
-instances 11–15, then measures a live shifted quadratic in Rust.
+The archived timings used Rust. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+For the code generation control, `--single-unit` now enables link-time
+optimization of the generated C.
+
+The benchmark verified the input and cost on every call before timing.
+It replayed stored costs from Weierstrass instances 11–15, then
+measured a live shifted quadratic.
 Each repetition uses 2,400 searches per version per cell, alternating
 the order in groups of five. The primary comparison uses three
 repetitions in each of [two](overhead-normal-1.csv.gz)
@@ -296,54 +305,61 @@ objective evaluations as well as search time.
 
 ## Reproduce
 
-From `examples/learn-minimize/scaling`, check the compressed measurements
-without COCO or a Rust build.
+### Path replay and isolated timings
 
-```sh
-./study.sh bend8
-```
-
-To re-evaluate the eight changed paths, restore both solvers in a
-temporary directory. The replay checks the first changed input,
-the center, the radius and the balance of the next 16 probes. It also
-checks every best cost and first hit against the live runs.
+From `examples/learn-minimize/scaling`, follow the
+[Makoto setup](../studies/README.md#historical-path-replay) and select
+`trough7` as the previous policy. To reuse measured cost vectors,
+add `--cache DIR` to the path command. The [timing commands](../studies/README.md#isolated-timings)
+use live COCO costs.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -m venv "$work/venv"
-. "$work/venv/bin/activate"
-python -m pip install -r requirements.txt
-./test_scaling.sh --live
-unset PYTHONPATH
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner/plateau"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -F0 -p1 < ridge6/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -F0 -p1 < bend8/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R bend8 trough7 horizon5 range14 reconsider crossing "$runner/"
-cp plateau/target.rs "$runner/plateau/"
-"$runner/study.sh" bend8 --replay "$old"
-"$runner/overhead.sh" --previous "$old" --check-inputs
+./reconsider_paths.sh --study bend8 --previous trough7 --out "$work/paths.csv"
+gzip -dc bend8/paths.csv.gz | cmp - "$work/paths.csv"
+./bend8_isolate.sh --prior horizon5 --previous trough7 --out "$work/isolated.csv"
 ```
 
+### Archive checks and live experiments
+
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`trough7` and `bend8`.
+
+```sh
+./study.sh bend8
+work=$(mktemp -d)
+python3.12 -m venv "$work/venv"
+. "$work/venv/bin/activate"
+unset PYTHONPATH
+python -m pip install -r requirements.txt
+./test_scaling.sh --live
+./study.sh bend8 --replay trough7
+./overhead.sh --previous trough7 --check-inputs
+```
+
+Live replay checks the first changed input on the eight changed paths,
+the center, the radius and the balance of the next 16 probes. It also
+checks every best cost and first hit against the live runs.
+
 To regenerate all 80 CSVs, run [`bash bend8/reproduce.sh`](reproduce.sh)
-in that environment. It restores [this version](../ridge6/previous.patch),
-the [previous solver](previous.patch) and the older reference in
-temporary storage. It regenerates all 7,800 reference histories
+in that environment. It compares `bend8` with `trough7`.
+The Makoto benchmark selects `horizon5` as the older reference and
+`bend8-policy`, `bend8-eight`, `bend8-four` and `bend8-move` for the
+diagnostic runs. The script regenerates all 7,800 reference histories
 with COCO. The archived runs used validated cost histories
 and ran independent workloads concurrently, including two groups of
 four cases for time to target. They used Python 3.12.16 and Rust
 1.95.0 on a shared Apple M2 Ultra. Absolute timings vary with host
 load, execution order and how the code is compiled.
 
-| Source | SHA-256 |
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Both versions of `minimize.rs` | `ef3b278dbd6080f34ff462ad791c7fb4e774c424abe0874934eb2085360ca21e` |
 | Previous `minimize/block.rs` | `9163067df5f771de557128200faec5cec63b9a10d446d5c951e783589584acfb` |

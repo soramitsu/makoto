@@ -3,8 +3,8 @@
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 . "$here/trace/build.sh"
-previous='' candidate=$source_dir workers=2 out=''
-usage='usage: screen.sh --previous SOURCE [--candidate SOURCE] --out FILE [--workers N]'
+previous='' candidate=review workers=2 out=''
+usage='usage: screen.sh --previous POLICY [--candidate POLICY] --out FILE [--workers N]'
 case ${1:-} in -h|--help) echo "$usage"; exit 0 ;; esac
 while [ "$#" -gt 1 ]; do
     case $1 in
@@ -19,7 +19,7 @@ done
 [ "$#" -eq 0 ] && [ -n "$previous" ] && [ -n "$out" ] && [ "$workers" -gt 0 ] ||
     { echo "$usage" >&2; exit 2; }
 trace_build
-coco_compile "$here" "$tmp" "$kamotsu"
+coco_compile "$here" "$tmp"
 coco_solver "$here" "$tmp" previous "$previous"
 coco_solver "$here" "$tmp" current "$candidate"
 reserve "$out"

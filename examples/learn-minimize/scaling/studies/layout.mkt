@@ -1,0 +1,227 @@
+// The seed cannot store the study reader's Vec<Measurement>. Keep the
+// same three elapsed times and three execution positions in flat rows.
+mod stats;
+use std::binary64::from_u64;
+use std::binary64::div;
+use std::bytes::equal;
+use std::csv::field;
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::mt19937::seed;
+use std::mt19937::shuffle;
+use std::statistics::median_bits;
+
+const CYCLES: usize = 240;
+const WIDTH: usize = 6;
+
+fn order(index: u32) -> [usize; 3] {
+    if index == 0 { return [0, 1, 2]; }
+    if index == 1 { return [0, 2, 1]; }
+    if index == 2 { return [1, 0, 2]; }
+    if index == 3 { return [1, 2, 0]; }
+    if index == 4 { return [2, 0, 1]; }
+    return [2, 1, 0];
+}
+
+fn name(i: usize) uses io {
+    if i == 0 { print_str("prior"); }
+    else if i == 1 { print_str("previous"); }
+    else { print_str("current"); }
+}
+
+fn names(index: u32) uses io {
+    let permutation = order(index);
+    for j in 0usize..3 {
+        if j != 0 { print_str(" "); }
+        name(permutation[j]);
+    }
+}
+
+fn row(data: &[u8], start: usize, index: u32, rows: &mut Vec<u64>) -> Option<usize> uses alloc {
+    let permutation = order(index);
+    let mut position = [0u64; 3];
+    let mut pos = start;
+    for k in 0usize..3 {
+        let id = permutation[k];
+        position[id] = k as u64;
+        let n = if id == 0 { 5usize } else { if id == 1 { 8usize } else { 7usize } };
+        if pos >= data.len() || data.len()-pos <= n { return None; }
+        if (id == 0 && !equal(&data[pos..pos+n], b"prior"))
+            || (id == 1 && !equal(&data[pos..pos+n], b"previous"))
+            || (id == 2 && !equal(&data[pos..pos+n], b"current")) { return None; }
+        pos += n;
+        let sep = if k == 2 { 44u8 } else { 32u8 };
+        if data[pos] != sep { return None; }
+        pos += 1;
+    }
+    for k in 0usize..3 {
+        let cell = field(&data, pos)?;
+        if cell.last != (k == 2) { return None; }
+        let v = parse_u64(&data[cell.start..cell.end])?;
+        if v == 0 { return None; }
+        vec_push(&mut rows, v);
+        pos = cell.next;
+    }
+    for k in 0usize..3 { vec_push(&mut rows, position[k]); }
+    Some(pos)
+}
+
+// Restart the shuffle stream for each fresh process. Execution order
+// within each process is independent of the initial library load order.
+fn schedule(data: &[u8], start: usize, audit: bool, rows: &mut Vec<u64>) -> Option<usize> uses io, alloc {
+    let mut stream = [0u32; 624];
+    seed(&mut stream, 0);
+    let mut cursor = [0usize];
+    let mut group = [0u32, 1, 2, 3, 4, 5];
+    let mut pos = start;
+    if audit {
+        let header = b"order,prior,previous,current\n";
+        if pos > data.len() || data.len()-pos < header.len() { return None; }
+        if !equal(&data[pos..pos+header.len()], &header) { return None; }
+        pos += header.len();
+        if !vec_try_reserve(&mut rows, CYCLES*6*WIDTH) { return None; }
+    }
+    for cycle in 0usize..CYCLES {
+        if !shuffle(&mut stream, &mut cursor, &mut group) { return None; }
+        for j in 0usize..6 {
+            if audit {
+                let next = row(&data, pos, group[j], &mut rows);
+                pos = next?;
+            } else {
+                names(group[j]);
+                println();
+            }
+        }
+    }
+    Some(pos)
+}
+
+// when=0 uses every pair. 1 and 2 condition on which solver ran first.
+fn statistic(rows: &[u64], i: usize, j: usize, when: usize) -> Option<u64> uses alloc {
+    let mut samples: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut samples, rows.len()/WIDTH) { return None; }
+    for k in 0usize..rows.len()/WIDTH {
+        let pos = k*WIDTH;
+        if when == 0 || ((when == 1) == (rows[pos+3+i] < rows[pos+3+j])) {
+            let value = from_u64(rows[pos+i]);
+            let sample = if i == j { value } else { div(value, from_u64(rows[pos+j]))? };
+            vec_push(&mut samples, sample);
+        }
+    }
+    let median = median_bits(&mut samples);
+    let m = median?;
+    if i == j { div(m, from_u64(5000)) } else { Some(m) }
+}
+
+fn show(value: u64, places: usize) uses io {
+    if !stats::write(value, places, 0, 0) { print_str("overflow"); }
+}
+
+fn report(rows: &[u64], count: usize) -> Option<bool> uses alloc, io {
+    if count == 6 {
+        let lines = CYCLES*6*WIDTH;
+        for i in 0usize..count {
+            print_str("Load order ");
+            print_uint((i+1) as u64);
+            print_str(" ");
+            names(i as u32);
+            print_str(" ");
+            let ratio = statistic(&rows[i*lines..(i+1)*lines], 2, 1, 0)?;
+            show(ratio, 4);
+            println();
+        }
+        print_str("All six load orders ");
+        print_uint((rows.len()/WIDTH) as u64);
+        print_str(" ");
+        let ratio = statistic(&rows, 2, 1, 0)?;
+        show(ratio, 4);
+        println();
+        return Some(true);
+    }
+    print_str("Isolated builds 1440 groups of five, median microseconds per search\n");
+    for i in 0usize..3 {
+        name(i);
+        print_str(" ");
+        let value = statistic(&rows, i, i, 0)?;
+        show(value, 3);
+        println();
+    }
+    for i in 1usize..3 {
+        for j in 0usize..i {
+            name(i);
+            print_str(" / ");
+            name(j);
+            for k in 0usize..3 {
+                if k == 1 { print_str(" earlier / later"); }
+                print_str(" ");
+                let value = statistic(&rows, i, j, k)?;
+                show(value, 4);
+            }
+            println();
+        }
+    }
+    Some(true)
+}
+
+fn run() -> Option<bool> uses env, fs, io, alloc {
+    let mode = argument(1, 2)?;
+    let mut rows: Vec<u64> = vec_new();
+    let mut path = [0u8; 4096];
+    if mode == 1 {
+        let id = argument(2, 5)?;
+        if os_arg(3, &mut path) != -2 { return None; }
+        names(id as u32);
+        println();
+        let done = schedule(b"", 0, false, &mut rows);
+        let end = done?;
+        return Some(end == 0);
+    }
+    if mode != 2 || os_arg(4, &mut path) != -2 { return None; }
+    let groups = argument(3, 6)?;
+    let count = groups as usize;
+    if count != 1 && count != 6 { return None; }
+    let n = os_arg(2, &mut path);
+    if n <= 0 { return None; }
+    let data = match std::fs::read(&path[0..n as usize], 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    let mut pos = 0usize;
+    for i in 0usize..count {
+        let next = schedule(&data, pos, true, &mut rows);
+        pos = next?;
+    }
+    if pos != data.len() || rows.len() != count*CYCLES*6*WIDTH { return None; }
+    report(&rows, count)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    if run() == Some(true) { return 0; }
+    eprint_bytes(b"invalid study inputs or measurements\n");
+    1
+}
+
+#[test]
+fn positions_and_times() uses alloc {
+    let mut rows: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut rows, WIDTH);
+    // Library identity fixes the time columns even when execution starts
+    // with current. The first shuffle block begins with permutation four.
+    let data = b"current prior previous,20,10,30\n";
+    assert row(&data, 0, 4, &mut rows) == Some(data.len());
+    assert rows.len() == WIDTH;
+    assert rows[0] == 20 && rows[1] == 10 && rows[2] == 30;
+    assert rows[3] == 1 && rows[4] == 2 && rows[5] == 0;
+    assert statistic(&rows, 2, 1, 1) == Some(from_u64(3));
+    assert statistic(&rows, 2, 1, 2) == None;
+}
+
+#[test]
+fn reject_invalid_measurements() uses alloc {
+    let mut rows: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut rows, 4*WIDTH);
+    assert row(b"prior previous current,1,2,3\n", 0, 4, &mut rows) == None;
+    assert row(b"current prior previous,1,2,0\n", 0, 4, &mut rows) == None;
+    assert row(b"current prior previous,1,2\n", 0, 4, &mut rows) == None;
+    assert row(b"current prior previous,1,2,3,4\n", 0, 4, &mut rows) == None;
+}

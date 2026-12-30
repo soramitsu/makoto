@@ -1154,7 +1154,9 @@ uses an explicit ceiling and checks its measurements against an
 untargeted search. A miss costs the full 256 calls.
 
 ```sh
-cargo run --release --locked --offline -p makoto-learn --example minimize -- --ranges |
+work=$(mktemp -d)
+sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize"
+"$work/minimize" --ranges |
     examples/learn-minimize/scaling/ranges.sh -
 ```
 
@@ -1173,16 +1175,19 @@ solver on 970 and uniform random search on 346. The report lists where
 the new search does worse.
 
 ```sh
-cargo run --release --locked --offline -p makoto-learn --example minimize -- --landscapes > landscapes.csv
+work=$(mktemp -d)
+sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize"
+"$work/minimize" --landscapes > landscapes.csv
 ```
 
 ## Arbitrary-precision benchmark
 
-The [benchmark](../crates/makoto-learn/examples/minimize_big.rs) compares
+The [benchmark](../crates/makoto-learn/examples/minimize_big.mkt) compares
 three searches with 256 calls each. *Random* samples uniformly between two
-bounds and picks a random scale for open sides. *Previous* is a verbatim
-copy of the arbitrary-precision search that the current one replaced.
-*Current* is the search described above.
+bounds and picks a random scale for open sides. *Previous* runs an
+[independent port of the earlier search](../crates/makoto-learn/examples/minimize_big/legacy.mkt).
+*Current* uses the [joint search](../selfhost/learn/big/joint.mkt)
+described above.
 
 There are 5,796 instances with a minimum, 12 for each family, dimension and
 width. The widths are 8, 64, 128, 256, 1,024, 4,096 and 16,384 bits. Domains
@@ -1545,9 +1550,54 @@ Rows with several features use the same ranking as before.
 
 ### Reproduce these tables
 
-The archived trials are in `examples/learn-minimize/scaling/big`. Build
-Kamotsu from this checkout for the [Makoto report reader](../examples/learn-minimize/scaling/big/report/src/main.mkt).
-It takes plain or gzipped CSV files up to 64 MiB each after decompression.
+The [Makoto report reader](../examples/learn-minimize/scaling/big/report/src/main.mkt)
+uses the self-hosted seed and a C11 compiler. It takes plain or gzipped
+CSV files up to 64 MiB each after decompression. With no arguments it
+reads the published trials, guides and pools in the scaling archive.
+
+```sh
+PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot
+examples/learn-minimize/scaling/big_trials.sh
+sh examples/learn-minimize/scaling/big/report/check.sh
+```
+
+For an existing seed, set `MAKOTO_SEED` to its absolute path or pass
+`--seed PATH` to `big_trials.sh`. The [trial launcher](../examples/learn-minimize/scaling/minimize_big.sh)
+uses the same seed. It runs one process per trial to release temporary
+large integers between searches. Start with a small selection. The
+widest instances can take substantial time and memory per worker.
+
+```sh
+scale=examples/learn-minimize/scaling
+"$scale/minimize_big.sh" --bits 8 --dims 1 --families quadratic --case 0 --csv
+sh "$scale/big/check.sh"
+```
+
+To regenerate the complete studies, choose a worker count that fits
+the available memory. Compare the first 12 fields by family, width,
+dimension, case and method. Search times depend on the machine and build.
+
+```sh
+scale=examples/learn-minimize/scaling
+minimize_big() {
+    "$scale/minimize_big.sh" --csv --jobs "${JOBS:-1}" "$@"
+}
+minimize_big > trials.csv
+minimize_big --methods model,guided,unrelated,opposite --bits 64,1024 > guides.csv
+minimize_big --pool 2000 --budget 64 --bits 64,1024 --dims 1,3 > pools.csv
+for study in trials guides pools
+do
+    sh "$scale/big/archive.sh" --compare "$study" "$study.csv"
+done
+"$scale/big_trials.sh" trials.csv
+```
+
+Run `sh examples/learn-minimize/scaling/big/archive.sh` to check the
+published grids and the shared model results offline. Add `--full` to run
+and compare all three studies directly, or `--full pools` for just one.
+
+### Separate Kamotsu experiments
+
 The [fitted guide experiment](../examples/learn-minimize/scaling/big/fitted/src/main.mkt)
 uses OpenSSL to hash each text seed. Makoto regenerates the training
 samples and checks each reported observation against the objective.
@@ -1555,22 +1605,12 @@ The [report reader](../examples/learn-minimize/scaling/big/fitted_summary/src/ma
 accounts for training hits and falls back to the exact search when no
 guide fitted.
 
+These experiments still require the legacy Kamotsu and Makotoc
+executables on the tool path.
+
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
-export PATH="${CARGO_TARGET_DIR:-$PWD/target}/release:$PATH"
-examples/learn-minimize/scaling/big_trials.sh
+k=$(command -v kamotsu)
 examples/learn-minimize/scaling/fitted.sh --summary
-
-minimize_big() {
-    cargo run --release --locked --offline -p makoto-learn \
-        --example minimize_big -- --csv "$@"
-}
-minimize_big > trials.csv
-minimize_big --methods model,guided,unrelated,opposite --bits 64,1024 > guides.csv
-minimize_big --pool 2000 --budget 64 --bits 64,1024 --dims 1,3 > pools.csv
-examples/learn-minimize/scaling/big_trials.sh trials.csv
-
-k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
 examples/learn-minimize/scaling/fitted.sh "$k" > fitted.csv
 examples/learn-minimize/scaling/big.sh "$k"
 ```
@@ -1588,18 +1628,23 @@ produce enough distinct rows.
 
 ## Results under a 64-call budget
 
-Run the [benchmark](../crates/makoto-learn/examples/minimize.rs) from the
-repository root.
+Run the [Makoto benchmark](../crates/makoto-learn/examples/minimize.mkt)
+from the repository root. The [self-hosted solver](../selfhost/learn/minimize.mkt)
+proposes a point, then the benchmark records the measured cost and checks
+the stopping rule. Only measured points can win. Use the
+[bootstrap instructions](../selfhost/README.md) to build the seed first.
 
 ```sh
-cargo run --release --locked --offline -p makoto-learn --example minimize
+work=$(mktemp -d)
+sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize"
+"$work/minimize"
 ```
 
 Each family uses 64 reproducible shifts after one warm-up. Uniform random
 search with replacement uses the same hidden shifts and the same budget.
 Each method stops on its first hit. A miss costs 64 calls in the mean.
 The benchmark also prints hits by 8 and 32 calls and median elapsed
-nanoseconds per search, including the cheap Rust objective. It excludes
+nanoseconds per search, including the cheap Makoto objective. It excludes
 compilation, proof replay, interpreter overhead and post-run assertions.
 
 | Problem and acceptance criterion | Hits by 16, Learn / random | Hits by 64, Learn / random | Mean calls, Learn / random |

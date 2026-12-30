@@ -1,0 +1,53 @@
+// Independent serial reference. A scalar key is broadcast. A second input
+// supplies one mask per word. Each block uses the same 65,535-word limit as
+// the compiler's public entry point.
+fn block(out: &mut [u64], input: &[u64], keys: &[u64], shift: u32) {
+    for i in 0usize..out.len() {
+        let key = if keys.len() == 1 { keys[0] } else { keys[i] };
+        let mut word = input[i] ^ key;
+        for round in 0usize..4 {
+            word = (word ^ (word >> shift)) *% 0xbf58476d1ce4e5b9;
+            word = (word ^ (word >> 27)) *% 0x94d049bb133111eb;
+            word ^= word >> 31;
+        }
+        out[i] = word;
+    }
+}
+
+fn reference(out: &mut [u64], input: &[u64], keys: &[u64], shift: u32)
+    requires out.len() == input.len()
+    requires keys.len() == 1 || keys.len() == out.len()
+    requires shift < 64
+{
+    let mut at = 0usize;
+    while at < out.len()
+        decreases out.len() - at
+    {
+        let stop = if out.len() - at < 65535 { out.len() } else { at + 65535 };
+        if keys.len() == 1 {
+            block(&mut out[at..stop], &input[at..stop], &keys, shift);
+        } else {
+            block(&mut out[at..stop], &input[at..stop], &keys[at..stop], shift);
+        }
+        at = stop;
+    }
+}
+
+#[test]
+fn known_results() {
+    // Independently computed using full-width products reduced modulo 2^64.
+    let input = [0u64, 1, u64::MAX, 0x8000000000000000];
+    let keys = [5u64, 12, u64::MAX, 0x7fffffffffffffff];
+    let scalar = [5u64];
+    let mut out = [0u64; 4];
+    reference(&mut out, &input, &scalar, 30);
+    assert out == [0xbcfa1b936147a3f8u64, 0x9e96666de775109b, 0xcc3da40c45976821, 0x88165e549eaed756];
+    reference(&mut out, &input, &keys, 30);
+    assert out == [0xbcfa1b936147a3f8u64, 0xdfd1be1a583ee7b7, 0, 0x093671a35a825908];
+    reference(&mut out, &input, &keys, 63);
+    assert out == [0xcd4879e2c5c891fbu64, 0x4d89a5cf65882eaf, 0, 0xda2758626325974a];
+    reference(&mut out, &input, &scalar, 0);
+    assert out == [0u64; 4];
+}
+
+fn main() {}

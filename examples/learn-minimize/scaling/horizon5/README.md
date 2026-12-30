@@ -69,7 +69,7 @@ from 48.95% to 56.97%. At [4,096](extension640.csv.gz) it rose from
 We checked [all 6,600 earlier cases](paths.csv.gz) at 320D and 640D,
 instances 1–2900 and 20001–20400. We validated cached cost sequences
 against the earlier checkpoints, final best and first hit times.
-The [replay](../reconsider/path.rs) feeds the two searches identical
+The [replay](../reconsider/path.mkt) feeds the two searches identical
 costs only while their exact inputs match. All 6,595 earlier successes
 matched throughout. We ran both solvers live on all five divergences.
 
@@ -107,8 +107,12 @@ the updated best cost was lower 18,727 times and higher zero times.
 
 ## Time to return
 
-We timed [the Rust API](../plateau/target.rs) with a real ceiling and
-live COCO callbacks. The baseline exhausted its budget on each case.
+The archived timings used Rust. The [timing script](../target_time.sh)
+now collects new measurements with the [Makoto solver](../coco/solver.mkt)
+and `--study horizon5 --previous range14 --current horizon5`.
+
+We timed the call with a real ceiling and live COCO callbacks.
+The baseline exhausted its budget on each case.
 One pass cost 5,120 evaluations before and 3,990 after. If allowed to
 continue, the previous version first hit at a mean of 1,060 calls,
 compared with 798 after the change.
@@ -138,11 +142,16 @@ a 64-bit machine this costs 1.5 KiB more index space than the old
 buckets and links. At 256 it saves 2 KiB. The table doubles on demand
 at half load. No allocation depends on the box volume.
 
-The [native harness](../overhead.rs) verifies identical inputs and
-costs at all tested budgets before timing. Replay uses five measured
-Weierstrass cost streams per dimension from instances 11–15. The
-other workload evaluates a shifted quadratic in Rust. We alternate
-versions and reverse which Rust module holds each version. Each
+The archived timings used Rust. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+For the code generation control, `--single-unit` now enables link-time
+optimization of the generated C.
+
+The benchmark verified identical inputs and costs at all tested
+budgets before timing. Replay used five measured Weierstrass cost
+streams per dimension from instances 11–15. The other workload
+evaluated a shifted quadratic. We alternated versions and
+reversed which Rust module held each version. Each
 file contains 2,400 searches per version per cell. We used three
 files per module order for the two primary comparisons, two for
 the others. Each ratio is the median of paired batch ratios.
@@ -220,51 +229,58 @@ third-party solvers.
 
 ## Reproduce
 
-Run from `examples/learn-minimize/scaling`. The first command checks
-the archive with Kamotsu, gzip and shell utilities. The remaining commands
-install [the pinned packages](../requirements.txt) and restore both
-solver versions in a temporary directory. Use Rust 1.95.0.
-The [audit](../study.sh) with `--replay` reruns the five cases
-through 4,096 calls, checks each incumbent and reconstructs the
-center, radius and balanced signs at the first changed batch.
+### Path replay
+
+From `examples/learn-minimize/scaling`, follow the
+[Makoto setup](../studies/README.md#historical-path-replay) and select
+`range14` as the previous policy. To reuse measured cost vectors,
+add `--cache DIR` to the path command.
+
+```sh
+work=$(mktemp -d)
+./reconsider_paths.sh --study horizon5 --previous range14 --out "$work/paths.csv"
+gzip -dc horizon5/paths.csv.gz | cmp - "$work/paths.csv"
+```
+
+### Archive checks and live experiments
+
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`range14` and `horizon5`.
 
 ```sh
 ./study.sh horizon5
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-unset PYTHONPATH
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner/plateau"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -F0 -p1 < ridge6/previous.patch
-patch -d "$src" -F0 -p1 < bend8/previous.patch
-patch -d "$src" -F0 -p1 < trough7/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -F0 -p1 < horizon5/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R horizon5 range14 reconsider crossing "$runner/"
-cp plateau/target.rs "$runner/plateau/"
-"$runner/study.sh" horizon5 --replay "$old"
-"$runner/overhead.sh" --previous "$old" --check-inputs
+./study.sh horizon5 --replay range14
+./overhead.sh --previous range14 --check-inputs
 ```
+
+The archived study used Rust 1.95.0. Live replay reruns the five
+cases through 4,096 calls, checks each incumbent and reconstructs
+the center, radius and balanced signs at the first changed batch.
 
 The separate integer control matched all 869,120 proposals. Run
 `bash horizon5/reproduce.sh` to regenerate all 68 CSVs. The
-[script](reproduce.sh) restores [this version](../trough7/previous.patch),
-the two reference versions and three table variants in temporary
-storage. It recaptures the earlier costs from COCO. The archived run
-reused validated histories and ran independent workloads concurrently.
+[script](reproduce.sh) compares `horizon5` with `range14` and the earlier
+`reconsider` policy. It selects
+`horizon5-chains`, `horizon5-quarter` and `horizon5-uncapped` for the
+Makoto table comparisons. It recaptures the earlier costs from COCO.
+The archived run reused validated histories and ran independent
+workloads concurrently.
 Timing will vary with the host and build.
 
-| Source | SHA-256 |
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Updated `minimize.rs` | `ef3b278dbd6080f34ff462ad791c7fb4e774c424abe0874934eb2085360ca21e` |
 | Updated `minimize/block.rs` | `8194c196fb5351d13d5af13928ab00b5f6cde71125207cf248cd8261849cdcd5` |

@@ -1,0 +1,325 @@
+// First hits at fixed fractions of the midpoint cost. The optimum is zero
+// in every case. Each charged run must reproduce the untargeted trace up
+// through its first hit, or the whole trace when the target is missed.
+const CAP: usize = 256;
+const CASES: usize = 64;
+const DISTANCE: usize = 0;
+const WELLS: usize = 1;
+const NEEDLE: usize = 2;
+const RIDGE: usize = 3;
+const TERRACES: usize = 4;
+const WELLS8: usize = 5;
+
+pub fn print_number(value: u128) uses io {
+    let mut digits = [0u8; 39];
+    let mut pos = digits.len();
+    let mut n = value;
+    while pos > 0
+        decreases pos
+    {
+        pos -= 1;
+        digits[pos] = 48 + ((n % 10) as u8);
+        n = n / 10;
+        if n == 0 { break; }
+    }
+    print_bytes(&digits[pos..39]);
+}
+
+fn mask(bits: u32) -> u128 {
+    if bits == 0 { 0u128 } else { u128::MAX >> (128-bits) }
+}
+
+// Draw low then high words at every resolution. A pinned coordinate
+// consumes no randomness. Keep the high bits of the same full-width draw.
+fn draw(rng: &mut [u64], bits: &[u32], out: &mut [u64]) {
+    for j in 0usize..bits.len() {
+        let mut x = 0u128;
+        if bits[j] != 0 {
+            let low = history::word(&mut rng);
+            let high = history::word(&mut rng);
+            let all = (low as u128) | ((high as u128) << 64);
+            x = all >> (128-bits[j]);
+        }
+        point::set(&mut out, j, x);
+    }
+}
+
+// Four circular wells with increasing penalties, including the wrap from
+// max to zero. max is a low-bit mask and can be the full u128 range.
+pub fn wells(x: u128, center: u128, max: u128) -> u128 {
+    let phase = (x -% center) & max;
+    let quarter = max / 4 + 1;
+    let mut best = u128::MAX;
+    for i in 0usize..4 {
+        let d = history::gap(phase, (i as u128) * quarter);
+        let wrapped = (0u128 -% d) & max;
+        let distance = if d < wrapped { d } else { wrapped };
+        let value = distance + (i as u128) * (quarter / 32);
+        if value < best { best = value; }
+    }
+    best
+}
+
+// Units of 2^-120 of the axis width leave room for eight distances and
+// seven weighted contrasts. A ninth pinned coordinate has no contribution.
+fn units(distance: u128, bits: u32) -> u128 {
+    (distance << (128-bits)) >> 8
+}
+
+fn score(family: usize, bits: &[u32], spans: &[u128], center: &[u64], x: &[u64]) -> u128 {
+    assert x.len() == spans.len()*2;
+    for j in 0usize..spans.len() { assert point::get(&x, j) <= spans[j]; }
+    if family < RIDGE {
+        let a = point::get(&x, 0);
+        let b = point::get(&center, 0);
+        if family == DISTANCE { return history::gap(a, b); }
+        if family == WELLS { return wells(a, b, spans[0]); }
+        return if a == b { 0u128 } else { 1u128 };
+    }
+    let mut total = 0u128;
+    let mut previous = 0u128;
+    let mut negative = false;
+    for j in 0usize..8 {
+        let a = point::get(&x, j);
+        let b = point::get(&center, j);
+        if family == WELLS8 {
+            total += units(wells(a, b, spans[j]), bits[j]);
+        } else {
+            let d = units(history::gap(a, b), bits[j]);
+            if family == TERRACES {
+                total += d >> 116;
+            } else {
+                total += d;
+                if j > 0 {
+                    let bend = if (a < b) == negative { history::gap(previous, d) } else { previous + d };
+                    total += 8 * bend;
+                }
+                previous = d;
+                negative = a < b;
+            }
+        }
+    }
+    total
+}
+
+struct Trial { calls: usize, best: u128 }
+
+fn random_trial(family: usize, bits: &[u32], spans: &[u128], center: &[u64],
+                instance: usize, initial: u128, ceiling: u128) -> Trial {
+    // Charge the same midpoint, then sample with replacement. Reset each
+    // time so that hitting one ceiling early never shifts any later draws.
+    let mut rng = [0x6d616b6f746fu64 ^ (instance as u64)];
+    let mut x = [0u64; 18];
+    let mut best = initial;
+    let mut calls = 1usize;
+    while calls < CAP && best > ceiling
+        decreases CAP - calls
+    {
+        draw(&mut rng, &bits, &mut x);
+        let value = score(family, &bits, &spans, &center, &x[0..2*bits.len()]);
+        if value < best { best = value; }
+        calls += 1;
+    }
+    Trial { calls: calls, best: best }
+}
+
+fn charged(family: usize, bits: &[u32], spans: &[u128], center: &[u64], ceiling: u128,
+           trace: &[u128], values: &[u128]) -> Trial uses alloc {
+    let width = spans.len();
+    let mut m = minimize::new(&spans);
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut points, CAP*width);
+    assert vec_try_reserve(&mut costs, CAP);
+    let mut x = [0u64; 18];
+    let mut reason = 0usize;
+    for i in 0usize..CAP {
+        assert minimize::next(&mut m, &spans, &points, &costs, &mut x[0..2*width]);
+        let cost = score(family, &bits, &spans, &center, &x[0..2*width]);
+        assert i < values.len() && cost == values[i];
+        for j in 0usize..width {
+            let v = point::get(&x, j);
+            assert v == trace[i*width+j];
+            vec_push(&mut points, v);
+        }
+        vec_push(&mut costs, cost);
+        reason = minimize::stop(cost, i+1, CAP, Some(ceiling));
+        if reason != 0 { break; }
+    }
+    // Compute the expected first hit and first minimum directly from the
+    // independent trace, without using the solver's stopping rule.
+    let mut expected = 0usize;
+    let mut calls = CAP;
+    let mut hit = false;
+    for i in 0usize..values.len() {
+        if values[i] < values[expected] { expected = i; }
+        if values[i] <= ceiling {
+            calls = i + 1;
+            hit = true;
+            break;
+        }
+    }
+    assert costs.len() == calls;
+    assert (hit && reason == 1) || (!hit && reason == 3);
+    let winner = schedule::winner(&costs);
+    assert winner == expected && costs[winner] == values[expected];
+    for j in 0usize..width { assert points[winner*width+j] == trace[expected*width+j]; }
+    Trial { calls: calls, best: costs[winner] }
+}
+
+fn report(family: usize, bits: &[u32], instance: usize, random: bool, target: u64,
+          initial: u128, ceiling: u128, trial: &Trial) uses io {
+    if family == DISTANCE { print_str("distance"); }
+    if family == WELLS { print_str("wells"); }
+    if family == NEEDLE { print_str("needle"); }
+    if family == RIDGE { print_str("ridge8"); }
+    if family == TERRACES { print_str("terraces8"); }
+    if family == WELLS8 { print_str("wells8"); }
+    print_str(",");
+    if bits.len() == 9 { print_str("mixed"); } else { print_uint(bits[0] as u64); }
+    print_str(",");
+    print_uint(instance as u64);
+    if random { print_str(",Random,"); } else { print_str(",Makoto,"); }
+    print_uint(target);
+    print_str(",");
+    print_number(initial);
+    print_str(",");
+    print_number(ceiling);
+    print_str(",");
+    print_uint(CAP as u64);
+    print_str(",");
+    print_uint(trial.calls as u64);
+    print_str(",");
+    if trial.best <= ceiling { print_uint(trial.calls as u64); }
+    print_str(",");
+    print_number(trial.best);
+    println();
+}
+
+// Check uniqueness independently of the solver's visited index.
+fn fresh(points: &[u128], x: &[u64], width: usize) -> bool {
+    for i in 0usize..points.len()/width {
+        let mut same = true;
+        for j in 0usize..width {
+            if points[i*width+j] != point::get(&x, j) {
+                same = false;
+                break;
+            }
+        }
+        if same { return false; }
+    }
+    true
+}
+
+fn study(family: usize, bits: &[u32]) uses alloc, io {
+    let width = bits.len();
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, width);
+    let mut midpoint = [0u64; 18];
+    for j in 0usize..width {
+        let max = mask(bits[j]);
+        vec_push(&mut spans, max);
+        point::set(&mut midpoint, j, max/2 + max%2);
+    }
+    let mut shifts = [42u64];
+    let mut center = [0u64; 18];
+    for instance in 1usize..CASES+1 {
+        draw(&mut shifts, &bits, &mut center);
+        assert score(family, &bits, &spans, &center, &center[0..2*width]) == 0;
+        let initial = score(family, &bits, &spans, &center, &midpoint[0..2*width]);
+        assert initial > 0;
+
+        let mut m = minimize::new(&spans);
+        let mut points: Vec<u128> = vec_new();
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut points, CAP*width);
+        assert vec_try_reserve(&mut costs, CAP);
+        let mut x = [0u64; 18];
+        for i in 0usize..CAP {
+            assert minimize::next(&mut m, &spans, &points, &costs, &mut x[0..2*width]);
+            assert fresh(&points, &x, width);
+            if i == 0 { assert x == midpoint; }
+            let cost = score(family, &bits, &spans, &center, &x[0..2*width]);
+            for j in 0usize..width { vec_push(&mut points, point::get(&x, j)); }
+            vec_push(&mut costs, cost);
+            if minimize::stop(cost, i+1, CAP, None) != 0 { break; }
+        }
+        let targets = [50u64, 90, 99];
+        let divisors = [2u128, 10, 100];
+        for i in 0usize..3 {
+            let ceiling = initial / divisors[i];
+            let run = charged(family, &bits, &spans, &center, ceiling, &points, &costs);
+            let random = random_trial(family, &bits, &spans, &center, instance, initial, ceiling);
+            report(family, &bits, instance, false, targets[i], initial, ceiling, &run);
+            report(family, &bits, instance, true, targets[i], initial, ceiling, &random);
+        }
+    }
+}
+
+pub fn run() uses alloc, io {
+    print_str("family,bits,instance,solver,target_pct,initial,at_most,budget,calls,first_hit,best\n");
+    let sizes = [8u32, 16, 32, 48, 64, 128];
+    for i in 0usize..6 {
+        let mut axes = [0u32; 8];
+        for j in 0usize..8 { axes[j] = sizes[i]; }
+        for family in DISTANCE..RIDGE { study(family, &axes[0..1]); }
+        for family in RIDGE..WELLS8+1 { study(family, &axes); }
+    }
+    let mixed = [8u32, 16, 32, 48, 64, 65, 96, 128, 0];
+    for family in RIDGE..WELLS8+1 { study(family, &mixed); }
+}
+
+#[test]
+fn paired_draws_skip_pinned_axes() {
+    let mut full = [42u64];
+    let mut mixed = [42u64];
+    let a = [128u32; 3];
+    let b = [8u32, 0, 64, 128];
+    let mut x = [0u64; 6];
+    let mut y = [0u64; 8];
+    for i in 0usize..CASES {
+        draw(&mut full, &a, &mut x);
+        draw(&mut mixed, &b, &mut y);
+        assert point::get(&y, 0) == point::get(&x, 0) >> 120;
+        assert point::get(&y, 1) == 0;
+        assert point::get(&y, 2) == point::get(&x, 1) >> 64;
+        assert point::get(&y, 3) == point::get(&x, 2);
+    }
+}
+
+#[test]
+fn full_width_wrap_and_scaling() {
+    let max = u128::MAX;
+    assert wells(max, max, max) == 0;
+    assert wells(max, 0, max) == 1;
+    assert wells(0, max, max) == 1;
+    assert wells(1u128 << 126, 0, max) == 1u128 << 121;
+    assert units(max, 128) == (1u128 << 120) - 1;
+    assert units(1u128 << 127, 128) == units(128, 8);
+}
+
+#[test]
+fn first_distance_trial() uses alloc {
+    // The first eight-bit instance has center 40 and midpoint cost 88.
+    // The half-cost run stops at zero, while the 90% run needs the fit.
+    let bits = [8u32];
+    let center = [40u64, 0];
+    let mut trace: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut trace, 4);
+    assert vec_try_reserve(&mut costs, 4);
+    let inputs = [128u128, 0, 255, 40];
+    let values = [88u128, 40, 215, 0];
+    for i in 0usize..4 {
+        vec_push(&mut trace, inputs[i]);
+        vec_push(&mut costs, values[i]);
+    }
+    assert fresh(&trace[0..3], &center, 1);
+    assert !fresh(&trace, &center, 1);
+    let half = charged(DISTANCE, &bits, &trace[2..3], &center, 44, &trace, &costs);
+    assert half.calls == 2 && half.best == 40;
+    let strict = charged(DISTANCE, &bits, &trace[2..3], &center, 8, &trace, &costs);
+    assert strict.calls == 4 && strict.best == 0;
+    let random = random_trial(DISTANCE, &bits, &trace[2..3], &center, 1, 88, 8);
+    assert random.calls == 25 && random.best == 4;
+}

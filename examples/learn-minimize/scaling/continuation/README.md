@@ -172,7 +172,9 @@ Sphere [first](sphere.csv.gz), [repeat](sphere-repeat.csv.gz) and
 
 ### Native wall time
 
-The [Rust harness](../overhead.rs) checks exact agreement of proposals
+The archived results below used Rust. For fresh measurements use the
+[paired timing commands](../studies/README.md#paired-timings).
+The [Makoto harness](../overhead/measure.mkt) checks exact agreement of proposals
 and values through 256 calls for ten recorded cost sequences and ten
 shifted quadratics before timing. The replay measures search overhead.
 The quadratic includes live objective evaluation. We ran two processes,
@@ -229,9 +231,10 @@ problems, with 70 fixed and 77 scaled hits for both versions.
 ## Reproduce
 
 Run from `examples/learn-minimize/scaling`. The archive check uses
-Kamotsu, gzip and shell utilities. Live runs used Python 3.12, rustc 1.95.0,
-the [pinned packages](../requirements.txt) and a shared Apple M2 Ultra.
-The [reverse patch](previous.patch) reconstructs the previous optimizer.
+Kamotsu, gzip and shell utilities. For live runs, build the
+[self-hosted compiler](../../../../selfhost/README.md) or set `MAKOTO_SEED`
+to its absolute path. Use C11, C++17, Python 3.12 with development headers
+and the [pinned packages](../requirements.txt).
 
 ```sh
 ./study.sh continuation
@@ -240,38 +243,7 @@ python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-# Restore the optimizer measured here in a disposable tree.
-tree="$work/tree"
-src="$tree/crates/makoto-learn/src"
-mkdir -p "$src/minimize" "$tree/examples/learn-minimize"
-cp -R . "$tree/examples/learn-minimize/scaling"
-./stage-results.sh "$tree/examples/learn-minimize/scaling"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -p1 < ridge6/previous.patch
-patch -d "$src" -p1 < bend8/previous.patch
-patch -d "$src" -p1 < trough7/previous.patch
-patch -d "$src" -p1 < horizon5/previous.patch
-patch -d "$src" -p1 < range14/previous.patch
-patch -d "$src" -p1 < reconsider/previous.patch
-patch -d "$src" -p1 < crossing/previous.patch
-patch -d "$src" -p1 < fourlate/previous.patch
-patch -d "$src" -p1 < ninth/previous.patch
-patch -d "$src" -p1 < twins/previous.patch
-patch -d "$src" -p1 < sweep/previous.patch
-patch -d "$src" -p1 < rescue/previous.patch
-patch -d "$src" -p1 < rebound/previous.patch
-patch -d "$src" -p1 < recall/previous.patch
-patch -d "$src" -p1 < turns/previous.patch
-patch -d "$src" -p1 < plateau/previous.patch
-patch -d "$src" -p1 < stalls/previous.patch
-cd "$tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$old/minimize"
-cp ../../../crates/makoto-learn/src/minimize.rs "$old/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$old/minimize/"
-patch -d "$old" -p1 < continuation/previous.patch
+old=wide
 ./study.sh continuation --replay "$old"
 ```
 
@@ -284,27 +256,27 @@ To regenerate all trials continue in the same shell with fresh output
 paths. The comparison accepts both CSV and compressed CSV.
 
 ```sh
-./benchmark.sh --workers 4 --out "$work/fixed.csv"
-./benchmark.sh --workers 4 --scaled --out "$work/scaled.csv"
-./benchmark.sh --workers 1 --instances 10 --out "$work/serial.csv"
-./paired.sh --previous "$old" --workers 4 --repeats 4 --out "$work/main.csv"
-./paired.sh --previous "$old" --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1 550) --out "$work/weier-a.csv"
-./paired.sh --previous "$old" --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 551 1100) --out "$work/weier-b.csv"
-./paired.sh --previous "$old" --workers 4 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1101 1150) --out "$work/fresh.csv"
-./paired.sh --previous "$old" --workers 3 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1151 1200) --out "$work/extra.csv"
-./paired.sh --previous "$old" --workers 3 --scaled --dimensions 320 640 --functions 19 24 --instances $(seq 66 85) --out "$work/family.csv"
-./paired.sh --previous "$old" --workers 1 --repeats 8 --dimensions 320 --functions 16 --instances 975 981 --out "$work/replay320.csv"
-./paired.sh --previous "$old" --workers 1 --repeats 8 --dimensions 640 --functions 16 --instances 513 601 646 651 719 739 767 796 823 834 843 856 863 879 889 891 893 896 943 944 1073 1098 --out "$work/replay640.csv"
+./benchmark.sh --policy continuation --workers 4 --out "$work/fixed.csv"
+./benchmark.sh --policy continuation --workers 4 --scaled --out "$work/scaled.csv"
+./benchmark.sh --policy continuation --workers 1 --instances 10 --out "$work/serial.csv"
+./paired.sh --previous "$old" --current continuation --workers 4 --repeats 4 --out "$work/main.csv"
+./paired.sh --previous "$old" --current continuation --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1 550) --out "$work/weier-a.csv"
+./paired.sh --previous "$old" --current continuation --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 551 1100) --out "$work/weier-b.csv"
+./paired.sh --previous "$old" --current continuation --workers 4 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1101 1150) --out "$work/fresh.csv"
+./paired.sh --previous "$old" --current continuation --workers 3 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1151 1200) --out "$work/extra.csv"
+./paired.sh --previous "$old" --current continuation --workers 3 --scaled --dimensions 320 640 --functions 19 24 --instances $(seq 66 85) --out "$work/family.csv"
+./paired.sh --previous "$old" --current continuation --workers 1 --repeats 8 --dimensions 320 --functions 16 --instances 975 981 --out "$work/replay320.csv"
+./paired.sh --previous "$old" --current continuation --workers 1 --repeats 8 --dimensions 640 --functions 16 --instances 513 601 646 651 719 739 767 796 823 834 843 856 863 879 889 891 893 896 943 944 1073 1098 --out "$work/replay640.csv"
 for suffix in "" "-repeat"
 do
-    ./paired.sh --previous "$old" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 1101 1150) --out "$work/short$suffix.csv"
-    ./paired.sh --previous "$old" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1101 1150) --out "$work/sphere$suffix.csv"
+    ./paired.sh --previous "$old" --current continuation --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 1101 1150) --out "$work/short$suffix.csv"
+    ./paired.sh --previous "$old" --current continuation --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1101 1150) --out "$work/sphere$suffix.csv"
 done
-./paired.sh --previous "$old" --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 1151 1200) --out "$work/short-extra.csv"
-./paired.sh --previous "$old" --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1151 1200) --out "$work/sphere-extra.csv"
+./paired.sh --previous "$old" --current continuation --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 1151 1200) --out "$work/short-extra.csv"
+./paired.sh --previous "$old" --current continuation --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1151 1200) --out "$work/sphere-extra.csv"
 for suffix in "" "-repeat" "-3" "-4" "-5" "-6"
 do
-    ./overhead.sh --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
+    ./overhead.sh --previous wide --current continuation --short-batches --out "$work/overhead$suffix.csv"
 done
 ./study.sh continuation "$work" --replay "$old"
 ```

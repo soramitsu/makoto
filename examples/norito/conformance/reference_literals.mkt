@@ -18,8 +18,10 @@ fn checksum(prefix: &[u8]) -> u16 {
     crc
 }
 
-fn format(tag: &[u8], body: &[u8], out: &mut Vec<u8>) uses alloc {
-    assert valid(&tag) && valid(&body);
+// The benchmark supplies a UTF-8 tag. Raw inputs still need validation
+// inside the timed operation. A prevalidated input has already passed it.
+pub fn encode(tag: &[u8], body: &[u8], raw: bool, out: &mut Vec<u8>) -> bool uses alloc {
+    if out.len() != 0 || (raw && !valid(&body)) { return false; }
     assert append(&mut out, &tag);
     assert append(&mut out, b":");
     assert append(&mut out, &body);
@@ -31,10 +33,16 @@ fn format(tag: &[u8], body: &[u8], out: &mut Vec<u8>) uses alloc {
         let shift = ((3 - i) * 4) as u32;
         vec_push(&mut out, digits[((crc >> shift) & 15) as usize]);
     }
+    true
 }
 
-pub fn accepts(tag: &[u8], text: &[u8]) -> bool {
-    if text.len() <= tag.len() + 6 || !valid(&text) { return false; }
+fn format(tag: &[u8], body: &[u8], out: &mut Vec<u8>) uses alloc {
+    assert valid(&tag);
+    assert encode(&tag, &body, true, &mut out);
+}
+
+fn matches(tag: &[u8], text: &[u8], raw: bool) -> bool {
+    if text.len() <= 6 || tag.len() >= text.len() - 6 || (raw && !valid(&text)) { return false; }
     let end = text.len() - 5;
     if text[tag.len()] != 58 || text[end] != 35 { return false; }
     if !equal(&text[0..tag.len()], &tag) { return false; }
@@ -47,6 +55,46 @@ pub fn accepts(tag: &[u8], text: &[u8]) -> bool {
         else { return false; }
     }
     claimed == checksum(&text[0..end])
+}
+
+pub fn accepts(tag: &[u8], text: &[u8]) -> bool {
+    matches(&tag, &text, true)
+}
+
+// Pack the borrowed body offsets for the benchmark. Both offsets must fit
+// in 32 bits. A valid body is nonempty and starts after the colon.
+pub fn parse(tag: &[u8], text: &[u8], raw: bool) -> u64 {
+    if !matches(&tag, &text, raw) { return 0; }
+    let end = text.len() - 5;
+    if end > 4294967295 { return 0; }
+    ((tag.len() + 1) as u64) << 32 | (end as u64)
+}
+
+#[test]
+fn literal_borrowed_range() uses alloc {
+    for mode in 0usize..2 {
+        let raw = mode == 0;
+        let mut text: Vec<u8> = vec_new();
+        assert encode(b"印", b"東京💴#é: ", raw, &mut text);
+        assert equal(&text, b"印:東京💴#é: #91FB");
+        assert parse(b"印", &text, raw) == 0x0000000400000013;
+        assert parse(b"x", b"x:6#+1FE", raw) == 0;
+        assert parse(b"x", b"x:6#01fe", raw) == 0;
+        assert parse(b"x", b"x:6#01FF", raw) == 0;
+        assert parse(b"x", b"x:#0BE6", raw) == 0;
+    }
+}
+
+#[test]
+fn literal_refusals() uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    assert !encode(b"x", b"\xff", true, &mut text);
+    assert text.len() == 0;
+    // Correct checksum for this byte sequence, but the body is invalid UTF-8.
+    assert parse(b"x", b"x:\xff#499B", true) == 0;
+    assert encode(b"x", b"6", true, &mut text);
+    assert !encode(b"x", b"7", true, &mut text);
+    assert equal(&text, b"x:6#01FE");
 }
 
 fn sample(tag: &mut Vec<u8>, body: &mut Vec<u8>, name: &[u8], value: &[u8]) uses alloc {

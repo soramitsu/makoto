@@ -1,0 +1,138 @@
+// Alternate current and previous on every round. Charge each objective
+// separately on the actual points from the timed call, in the same order.
+mod real;
+mod point;
+mod history;
+mod line;
+mod blocks;
+mod regions;
+mod schedule;
+mod early;
+mod later;
+mod projection;
+mod minimize;
+mod previous;
+mod prior;
+
+// Bound by the example builder to the seed's POSIX clock implementation
+// with CLOCK_THREAD_CPUTIME_ID. Reject an unbound timing driver.
+fn thread_ns() -> i64 uses time {
+    assert false;
+    0
+}
+
+fn cost(x: &[u128], center: &[u128]) -> u128 {
+    let mut sum = 1u128;
+    for i in 0usize..center.len() {
+        let d = schedule::difference(x[i], center[i]) >> 32;
+        let ripple = d % 0x08000000;
+        sum += (d >> 8)*(d >> 8) + (ripple << 16);
+    }
+    sum
+}
+
+fn sample(bounds: &[u128], center: &[u128], budget: usize, instance: usize,
+          repeat: usize, current: bool) uses alloc, io, time {
+    let d = bounds.len();
+    let start = os_steady_ns();
+    let before = thread_ns();
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    let mut out = [0u64; 640];
+    assert vec_try_reserve(&mut points, budget*d);
+    assert vec_try_reserve(&mut costs, budget);
+    if current {
+        let mut m = minimize::new(&bounds);
+        for i in 0usize..budget {
+            if !minimize::next(&mut m, &bounds, &points, &costs, &mut out[0..2*d]) { break; }
+            for j in 0usize..d { vec_push(&mut points, point::get(&out, j)); }
+            vec_push(&mut costs, cost(&points[i*d..i*d+d], &center));
+        }
+    } else {
+        let mut m = prior::new(&bounds);
+        for i in 0usize..budget {
+            if !prior::next(&mut m, &bounds, &points, &costs, &mut out[0..2*d]) { break; }
+            for j in 0usize..d { vec_push(&mut points, point::get(&out, j)); }
+            vec_push(&mut costs, cost(&points[i*d..i*d+d], &center));
+        }
+    }
+    let used = thread_ns()-before;
+    let wall = os_steady_ns()-start;
+    assert before >= 0 && start >= 0 && used >= 0 && wall >= 0;
+    assert costs.len() == budget;
+    let mut expected = 0u128;
+    for i in 0usize..costs.len() { expected = expected +% costs[i]; }
+    let mut sum = 0u128;
+    let begin = thread_ns();
+    for i in 0usize..costs.len() {
+        sum = sum +% cost(&points[i*d..i*d+d], &center);
+    }
+    let objective = thread_ns()-begin;
+    assert begin >= 0 && objective >= 0 && sum == expected;
+    if repeat == 0 { return; }
+    print_uint(d as u64);
+    print_str(",");
+    print_uint(budget as u64);
+    print_str(",");
+    print_uint(instance as u64);
+    print_str(",");
+    print_uint(repeat as u64);
+    if current { print_str(",current,"); } else { print_str(",previous,"); }
+    print_uint(costs.len() as u64);
+    print_str(",");
+    print_uint(wall as u64);
+    print_str(",");
+    print_uint(used as u64);
+    print_str(",");
+    print_uint(objective as u64);
+    println();
+}
+
+fn repeats() -> Option<usize> uses env {
+    let mut arg = [0u8; 32];
+    let n = os_arg(1, &mut arg);
+    if n == -2 { return Some(9usize); }
+    if n <= 0 { return None; }
+    let mut value = 0usize;
+    for i in 0usize..n as usize {
+        if i == 0 && arg[i] == 43 && n > 1 { continue; }
+        if arg[i] < 48 || arg[i] > 57 { return None; }
+        let digit = (arg[i]-48) as usize;
+        if value > (usize::MAX-digit)/10 { return None; }
+        value = value*10+digit;
+    }
+    Some(value)
+}
+
+fn main() -> u8 uses alloc, io, env, time {
+    let mut count = 0usize;
+    match repeats() {
+        Some(n) => { count = n; },
+        None => { eprint_bytes(b"usage: timing [repeats]\n"); return 2; },
+    }
+    let mut rng = [42u64];
+    let dimensions = [2usize, 4, 8, 16, 32, 64, 128, 256, 320];
+    let budgets = [64usize, 256, 1024];
+    print_str("axes,budget,instance,repeat,version,calls,wall_ns,cpu_ns,objective_cpu_ns\n");
+    for i in 0usize..dimensions.len() {
+        let d = dimensions[i];
+        let mut bounds: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut bounds, d);
+        for j in 0usize..d { vec_push(&mut bounds, u64::MAX as u128); }
+        for k in 0usize..budgets.len() {
+            for instance in 1usize..4 {
+                let mut center: Vec<u128> = vec_new();
+                assert vec_try_reserve(&mut center, d);
+                for j in 0usize..d { vec_push(&mut center, history::word(&mut rng) as u128); }
+                let mut repeat = 0usize;
+                while true {
+                    sample(&bounds, &center, budgets[k], instance, repeat, repeat%2 == 1);
+                    sample(&bounds, &center, budgets[k], instance, repeat, repeat%2 == 0);
+                    if repeat == count { break; }
+                    repeat += 1;
+                }
+            }
+        }
+    }
+    0
+}

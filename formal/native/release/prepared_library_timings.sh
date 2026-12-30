@@ -3,9 +3,9 @@
 # directory. Never execute the archived benchmark or load either dylib.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
-proof='' timing='' out='' kamotsu=${KAMOTSU:-kamotsu}
+proof='' timing='' out='' mode='' compiler=''
 usage() {
-    echo "usage: $0 --proof FILE --timings FILE --out FILE [--kamotsu PATH]"
+    echo "usage: $0 --proof FILE --timings FILE --out FILE [--seed PATH | --kamotsu PATH]"
     exit "$1"
 }
 while [ "$#" -gt 0 ]; do
@@ -15,7 +15,10 @@ while [ "$#" -gt 0 ]; do
         --proof) proof=$2 ;;
         --timings) timing=$2 ;;
         --out) out=$2 ;;
-        --kamotsu) kamotsu=$2 ;;
+        --seed|--kamotsu)
+            [ -z "$mode" ] || usage 2 >&2
+            mode=$1
+            compiler=$2 ;;
         *) usage 2 >&2 ;;
     esac
     shift 2
@@ -58,11 +61,15 @@ inventory() {
 }
 one=$(inventory one-call)
 three=$(inventory three-call)
-cp -R "$here/prepared_timings/Kamotsu.toml" "$here/prepared_timings/src" "$tmp/"
-"$kamotsu" --package "$tmp" build >&2
+if jq -e 'has("makoto_reference")' "$tmp/timing" >/dev/null; then
+    cp "$run/three-call/original-report.json" "$tmp/three-call/"
+    cp "$run/driver.input" "$run/crc_reference.mkt" "$tmp/"
+fi
+if [ -n "$mode" ]; then set -- "$mode" "$compiler"; fi
+sh "$here/prepared_timings/build.sh" "$tmp" "$@" >&2
 [ ! -d "$out" ] || exit 1
 pending=$(mktemp "$out.XXXXXXXX")
-(cd "$tmp" && ./target/debug/prepared_timings "$one" "$three") > "$pending"
+(cd "$tmp" && ./check "$one" "$three") > "$pending"
 mv -f "$pending" "$out"
 pending=
 jq -r '.image_sha256' "$out"

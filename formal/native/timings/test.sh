@@ -6,9 +6,21 @@ here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/timing-tests.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cp -R "$here/src" "$here/Kamotsu.toml" "$tmp/"
-"${KAMOTSU:-kamotsu}" --package "$tmp" build
-check=$tmp/target/debug/check_timings
+if [ "$#" -eq 2 ] && [ "$1" = --seed ]; then
+    root=$(CDPATH='' cd "$here/../../.." && pwd)
+    sh "$root/selfhost/maintainer/reference-input.sh" "$here/src/main.mkt" "$tmp/src" \
+        bytes decimal fs sha256 utf8 -- > "$tmp/input"
+    "$2" < "$tmp/input" > "$tmp/check.c"
+    check=$tmp/check_timings
+    "${CC:-cc}" -std=c11 -O2 -fwrapv -fno-strict-aliasing "$tmp/check.c" -o "$check"
+elif [ "$#" -eq 0 ]; then
+    cp -R "$here/src" "$here/Kamotsu.toml" "$tmp/"
+    "${KAMOTSU:-kamotsu}" --package "$tmp" build
+    check=$tmp/target/debug/check_timings
+else
+    echo "usage: $0 [--seed PATH]" >&2
+    exit 2
+fi
 cd "$tmp"
 printf 'timing report test' > image
 digest=$(shasum -a 256 < image | cut -d ' ' -f 1)
@@ -103,6 +115,56 @@ jq -e '.processes == 3 and .cases_faster_by_median_process_speedup == {"thread":
 accept two --sweep short --record-all
 jq -e '.processes == 2 and .cases_faster_by_median_process_speedup == {"thread":18,"elapsed":17}
     and .elapsed_speedup_range == [1,2] and .paired_wins == {"thread":108,"elapsed":106}' report >/dev/null
+
+# Include the complete column labels from each generation of the driver.
+table() {
+    head -n 1 "$1"
+    echo " bytes iterations   clock Makoto(ns/op) $2(ns/op) Makoto(ns/B) $2(ns/B)    ratio Makoto-wins paired-saved-ns sum"
+    tail -n +2 "$1"
+}
+sed '3s/10 20/20 20/' small > tied
+for label in Rust Reference; do
+    table tied "$label" > "$label"
+    cat identity "$label" > labeled
+    reject labeled --sweep short
+    grep -q 'did not win' error
+    accept labeled --sweep short --record-all
+    if [ "$label" = Rust ]; then
+        jq -e '(has("reference") | not) and (has("medians_tied_or_faster_in_reference") | not)
+            and .medians_tied_or_faster_in_rust[0].rust_ns_per_frame == 20' report >/dev/null
+    else
+        jq -e '.reference == "makoto" and (has("medians_tied_or_faster_in_rust") | not)
+            and .medians_tied_or_faster_in_reference == [
+            {"process":1,"text":"ASCII","bytes":0,"clock":"elapsed",
+             "makoto_ns_per_frame":20,"reference_ns_per_frame":20}]' report >/dev/null
+    fi
+done
+{ cat identity; table large Reference; } > labeled
+accept labeled
+jq -e '.reference == "makoto" and .cases == 26 and .medians_tied_or_faster_in_reference == []' report >/dev/null
+for edit in '3p' '3s,Reference(ns/B),Rust(ns/B),' '3s,Reference(ns/op),Rust(ns/op),' \
+    '3s/Reference/Unknown/g' '3s/$/ extra/' '3s/clock/wrong/'
+do
+    sed "$edit" labeled > broken
+    reject broken --record-all
+done
+paired() {
+    cat identity
+    echo 'Benchmark process 1 of 2'
+    cat "$1"
+    echo 'Benchmark process 2 of 2'
+    cat "$2"
+}
+paired Reference Reference > labeled
+accept labeled --sweep short --record-all
+jq -e '.reference == "makoto" and .processes == 2
+    and (.medians_tied_or_faster_in_reference | length) == 2' report >/dev/null
+for other in Rust small; do
+    paired Reference "$other" > broken
+    reject broken --sweep short --record-all
+    paired "$other" Reference > broken
+    reject broken --sweep short --record-all
+done
 
 for edit in '4s/1048576/1/' '5s/100$/99/' '4s/100$/267386881/' \
     '1s/.$/x/' '1p' '2p' '2s/1 MiB/0 MiB/' '2s/3 alternating/0 alternating/' \

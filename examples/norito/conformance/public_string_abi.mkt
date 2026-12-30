@@ -1,0 +1,189 @@
+// Check the public Compact String writer at every archived size and
+// alignment. The reference receives the original text, never the snapshot.
+mod aligned_string;
+mod writer_api;
+use std::bytes::copy;
+
+fn buffer(n: usize, byte: u8) -> Vec<u8> uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut data, n);
+    for i in 0usize..n { vec_push(&mut data, byte); }
+    data
+}
+
+fn corpus(n: usize, cycle: &[u8]) -> Vec<u8> uses alloc {
+    let mut data = buffer(n, 32);
+    // Leave spaces instead of splitting a UTF-8 scalar at the boundary.
+    let mut end = n;
+    while end > 0 && (cycle[end % cycle.len()] & 192) == 128
+        decreases end
+    { end -= 1; }
+    for i in 0usize..end { data[i] = cycle[i % cycle.len()]; }
+    data
+}
+
+fn same(actual: &[u8], expected: &[u8]) {
+    assert actual.len() == expected.len();
+    for i in 0usize..expected.len() { assert actual[i] == expected[i]; }
+}
+
+fn untouched(data: &[u8], byte: u8) {
+    for i in 0usize..data.len() { assert data[i] == byte; }
+}
+
+fn guarded(block: &[u8], offset: usize, expected: &[u8], byte: u8) {
+    let end = offset + expected.len();
+    untouched(&block[0..offset], byte);
+    same(&block[offset..end], &expected);
+    untouched(&block[end..block.len()], byte);
+}
+
+fn check(frame: &[u8], alignment: usize, capacity: usize, base: usize,
+         byte: u8, success: bool) uses alloc {
+    let start = (40 + alignment - 1) / alignment * alignment;
+    let end = base + capacity;
+    let mut block = buffer(end + 37, byte);
+    let schema = aligned_string::schema();
+    assert writer_api::start(alignment);
+    assert writer_api::pos() == start;
+    assert writer_api::write(&mut block[base..end]) == success;
+    if success {
+        // The writer only owns the payload until the frame is sealed.
+        assert writer_api::pos() == frame.len();
+        guarded(&block, base + start, &frame[start..frame.len()], byte);
+    } else {
+        assert writer_api::pos() == start;
+        untouched(&block, byte);
+    }
+    let cursor = writer_api::seal(&mut block[base..end], &schema);
+    if success {
+        assert cursor == frame.len();
+        guarded(&block, base, &frame, byte);
+    } else {
+        assert cursor == 0;
+        untouched(&block, byte);
+    }
+}
+
+fn reject(input: &[u8], before: &[u8], length: usize, after: &mut [u8]) {
+    assert !writer_api::assign(&input);
+    assert writer_api::snapshot(&mut after) == length;
+    // The tail of the previous Text must also survive the failed assignment.
+    same(&after, &before);
+}
+
+fn refusals(snapshot: &mut [u8]) uses alloc {
+    let original = b"preserved/東京";
+    let mut before = buffer(65535, 0);
+    writer_api::empty();
+    assert writer_api::assign(&original);
+    assert writer_api::snapshot(&mut before) == original.len();
+    same(&before[0..original.len()], &original);
+    let long = buffer(65536, 120);
+    reject(b"\xf0\x80\x80\x80", &before, original.len(), &mut snapshot);
+    reject(b"\xc3", &before, original.len(), &mut snapshot);
+    reject(&long, &before, original.len(), &mut snapshot);
+
+    let alignments = [0usize, 3, 6];
+    let mut block = [0xa7u8; 256];
+    let hash = [0u8; 16];
+    for i in 0usize..alignments.len() {
+        assert !writer_api::start(alignments[i]);
+        assert writer_api::pos() == 0;
+        assert !writer_api::write(&mut block);
+        untouched(&block, 0xa7);
+        assert writer_api::seal(&mut block, &hash) == 0;
+        untouched(&block, 0xa7);
+    }
+
+    assert writer_api::start(8);
+    assert writer_api::pos() == 40;
+    assert writer_api::write(&mut block);
+    let mut frame = [0u8; 256];
+    let n = aligned_string::encode(&mut frame, &original, 1, 8);
+    assert n > 40 && writer_api::pos() == n;
+    guarded(&block, 40, &frame[40..n], 0xa7);
+    assert writer_api::seal(&mut block, &hash[0..15]) == 0;
+    guarded(&block, 40, &frame[40..n], 0xa7);
+}
+
+fn field(value: usize) uses io {
+    print_str(",");
+    print_uint(value as u64);
+}
+
+fn record(n: usize, multi: bool, alignment: usize, frame: &[u8]) uses io {
+    let start = (40 + alignment - 1) / alignment * alignment;
+    print_uint(n as u64);
+    if multi { print_str(",multilingual"); } else { print_str(",ASCII"); }
+    field(alignment);
+    field(start - 40);
+    field(frame.len() - start - n);
+    field(frame.len() - start);
+    field(frame.len());
+    print_str(",");
+    // The checksum is little endian on the wire, big endian in the CSV.
+    let digits = b"0123456789abcdef";
+    let mut hex = [0u8; 16];
+    for i in 0usize..8 {
+        let byte = frame[38-i];
+        hex[2*i] = digits[(byte >> 4) as usize];
+        hex[2*i+1] = digits[(byte & 15) as usize];
+    }
+    print_bytes(&hex);
+    println();
+}
+
+fn exercise(original: &[u8], multi: bool, snapshot: &mut [u8]) uses alloc, io {
+    let n = original.len();
+    let mut text = match copy(&original) {
+        Some(bytes) => bytes,
+        None => { assert false; return; }
+    };
+    writer_api::empty();
+    assert writer_api::snapshot(&mut snapshot) == 0;
+    assert writer_api::assign(&text);
+    assert writer_api::snapshot(&mut snapshot) == n;
+    same(&snapshot[0..n], &original);
+    // Force the writer to read its owned copy after the source is overwritten.
+    for i in 0usize..n { text[i] = 120; }
+
+    let alignments = [1usize, 8, 16, 32, 64, 128];
+    let mut frame = buffer(128 + 3 + n, 0);
+    for i in 0usize..alignments.len() {
+        let a = alignments[i];
+        let size = aligned_string::encode(&mut frame, &original, 1, a);
+        assert size > 0;
+        let base = 37 + (n + a) % 17;
+        check(&frame[0..size], a, size, base, 0xa5, true);
+        check(&frame[0..size], a, size + 19, base + 1, 0x5a, true);
+        check(&frame[0..size], a, size - 1, base + 2, 0xce, false);
+        record(n, multi, a, &frame[0..size]);
+    }
+    untouched(&text, 120);
+}
+
+fn boundary(n: usize) -> bool {
+    if n <= 544 || n >= 65530 { return true; }
+    // Three neighbors on either side of each boundary. A Compact frame
+    // with 65,492 bytes of text occupies exactly 65,535 bytes at alignment 8.
+    let centers = [768usize, 1024, 4096, 16383, 16384, 65492];
+    for i in 0usize..centers.len() {
+        if centers[i] - 3 <= n && n <= centers[i] + 3 { return true; }
+    }
+    false
+}
+
+fn main() uses alloc, io {
+    let mut snapshot = buffer(65535, 0);
+    refusals(&mut snapshot);
+    print_str("bytes,corpus,alignment,padding,prefix_bytes,payload_bytes,returned_cursor,crc64_xz\n");
+    for n in 0usize..65536 {
+        if boundary(n) {
+            let ascii = corpus(n, b"Settlement #A109. ");
+            exercise(&ascii, false, &mut snapshot);
+            let multi = corpus(n, b"é東京💴àA");
+            exercise(&multi, true, &mut snapshot);
+        }
+    }
+}

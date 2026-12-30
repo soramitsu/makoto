@@ -1,0 +1,214 @@
+// Compare the entire proposal stream before running a timing study.
+// Earlier policies may differ on small boxes. The optional argument
+// selects a minimum number of movable axes, including for mixed boxes.
+mod real;
+mod point;
+mod history;
+mod line;
+mod blocks;
+mod regions;
+mod schedule;
+mod early;
+mod later;
+mod projection;
+mod minimize;
+mod previous;
+mod prior;
+
+const BUDGET: usize = 512;
+const LENGTH: usize = 256;
+const ROWS: usize = 10;
+const MAX_DIMENSION: usize = 2049;
+// Each archived comparison advances one wide-box revision. The final
+// pair changes only the small-box policy, selected by the build.
+const PREVIOUS: i64 = 6;
+
+fn minimum(text: &[u8]) -> Option<usize> {
+    if text.len() == 0 { return None; }
+    let mut value = 0usize;
+    for i in 0usize..text.len() {
+        if i == 0 && text[i] == 43 && text.len() > 1 { continue; }
+        if text[i] < 48 || text[i] > 57 { return None; }
+        value = value*10 + ((text[i]-48) as usize);
+        if value > MAX_DIMENSION { return None; }
+    }
+    Some(value)
+}
+
+fn argument() -> Option<usize> uses env {
+    let mut text = [0u8; 32];
+    if os_arg(2, &mut text) != -2 { return None; }
+    let n = os_arg(1, &mut text);
+    if n == -2 { return Some(1usize); }
+    if n <= 0 { return None; }
+    minimum(&text[0..n as usize])
+}
+
+fn decode(data: &[u8], index: usize) -> u128 {
+    let mut cost = 0u128;
+    for i in 0usize..16 {
+        let byte = data[16*index+i];
+        cost = cost | ((byte as u128) << (8*(i as u32)));
+    }
+    cost
+}
+
+// Compute the expected length independently of either implementation.
+// Only the small binary boxes can exhaust the domain before the budget.
+fn limit(spans: &[u128], stream: &[u128]) -> usize {
+    let mut n = 1usize;
+    for j in 0usize..spans.len() {
+        if spans[j] >= BUDGET as u128 {
+            n = BUDGET;
+            break;
+        }
+        n *= (spans[j] as usize)+1;
+        if n >= BUDGET {
+            n = BUDGET;
+            break;
+        }
+    }
+    for i in 0usize..stream.len() {
+        if i >= n { break; }
+        if stream[i] == 0 { return i+1; }
+    }
+    n
+}
+
+fn check(spans: &[u128], stream: &[u128]) -> Option<usize> uses alloc {
+    let d = spans.len();
+    if d == 0 || d > MAX_DIMENSION || stream.len() != LENGTH { return None; }
+    let expected = limit(&spans, &stream);
+    let mut reference = prior::new_at(&spans, PREVIOUS);
+    let mut rows: Vec<u128> = vec_new();
+    let mut values: Vec<u128> = vec_new();
+    if !vec_try_reserve(&mut rows, expected*d) || !vec_try_reserve(&mut values, expected) { return None; }
+    let mut out = [0u64; 4098];
+    for i in 0usize..BUDGET {
+        if !prior::next(&mut reference, &spans, &rows, &values, &mut out[0..2*d]) { break; }
+        if i >= expected { return None; }
+        for j in 0usize..d {
+            let x = point::get(&out, j);
+            if x > spans[j] { return None; }
+            vec_push(&mut rows, x);
+        }
+        let cost = stream[i % LENGTH];
+        vec_push(&mut values, cost);
+        if prior::stop(cost, i+1, BUDGET, None) != 0 { break; }
+    }
+    if values.len() != expected { return None; }
+
+    // The current solver owns its own history. Return a recorded cost
+    // only after every coordinate of the proposed point has matched.
+    let next = if PREVIOUS == 6 { PREVIOUS } else { PREVIOUS + 1 };
+    let mut current = minimize::new_at(&spans, next);
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    if !vec_try_reserve(&mut points, expected*d) || !vec_try_reserve(&mut costs, expected) { return None; }
+    let mut proposal = [0u64; 4098];
+    for i in 0usize..BUDGET {
+        if !minimize::next(&mut current, &spans, &points, &costs, &mut proposal[0..2*d]) { break; }
+        if i >= values.len() { return None; }
+        for j in 0usize..d {
+            let x = point::get(&proposal, j);
+            if x != rows[i*d+j] { return None; }
+            vec_push(&mut points, x);
+        }
+        let cost = values[i];
+        vec_push(&mut costs, cost);
+        if minimize::stop(cost, i+1, BUDGET, None) != 0 { break; }
+    }
+    if costs.len() != values.len() { return None; }
+    Some(costs.len())
+}
+
+fn compare(data: &[u8], least: usize) -> Option<usize> uses alloc {
+    if data.len() != 16*ROWS*LENGTH || least > MAX_DIMENSION { return None; }
+    let mut costs: Vec<u128> = vec_new();
+    if !vec_try_reserve(&mut costs, ROWS*LENGTH) { return None; }
+    for i in 0usize..ROWS*LENGTH { vec_push(&mut costs, decode(&data, i)); }
+    let dimensions = [7usize, 8, 9, 288, 289, 320, 511, 512, 513, 639, 640,
+                      641, 879, 967, 968, 1025, 2047, 2048, 2049];
+    let word = u64::MAX as u128;
+    let grid = 1u128 << 48;
+    let sizes = [1u128, 15, grid-1, grid, grid+1, word, word+1, u128::MAX];
+    let mut count = 0usize;
+    for k in 0usize..dimensions.len() {
+        let d = dimensions[k];
+        if d < least { continue; }
+        let mut mixed: Vec<u128> = vec_new();
+        if !vec_try_reserve(&mut mixed, d) { return None; }
+        let mut movable = 0usize;
+        for j in 0usize..d {
+            let mut max = 0u128;
+            if j % 7 != 0 {
+                max = if j % 2 == 0 { u128::MAX } else { 13u128 };
+                movable += 1;
+            }
+            vec_push(&mut mixed, max);
+        }
+        for row in 0usize..ROWS {
+            let start = row*LENGTH;
+            if movable >= least {
+                let n = check(&mixed, &costs[start..start+LENGTH])?;
+                count += n;
+            }
+            for i in 0usize..sizes.len() {
+                let mut spans: Vec<u128> = vec_new();
+                if !vec_try_reserve(&mut spans, d) { return None; }
+                for j in 0usize..d { vec_push(&mut spans, sizes[i]); }
+                let n = check(&spans, &costs[start..start+LENGTH])?;
+                count += n;
+            }
+        }
+    }
+    if count == 0 { return None; }
+    Some(count)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let least = match argument() {
+        Some(value) => value,
+        None => { eprint_bytes(b"usage: check_inputs [minimum-movable-axes]\n"); return 2; },
+    };
+    let data = match std::fs::read(b"costs.bin", 16*ROWS*LENGTH) {
+        Ok(bytes) => bytes,
+        Err(_) => { eprint_bytes(b"unable to read bounded costs.bin\n"); return 1; },
+    };
+    if data.len() != 16*ROWS*LENGTH {
+        eprint_bytes(b"expected ten rows of 256 little-endian u128 costs\n");
+        return 1;
+    }
+    match compare(&data, least) {
+        Some(n) => { print_uint(n as u64); print_str(" identical proposals\n"); 0 },
+        None => { eprint_bytes(b"proposal stream or evaluation count mismatch\n"); 1 },
+    }
+}
+
+#[test]
+fn accepted_dimensions_and_cost_words() {
+    assert minimum(b"+288") == Some(288usize);
+    assert minimum(b"2049") == Some(MAX_DIMENSION);
+    assert minimum(b"2050") == None;
+    assert minimum(b"-1") == None;
+    assert minimum(b"") == None;
+    let data = [3u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 128];
+    assert decode(&data, 0) == (1u128 << 127) + (1u128 << 64) + 3;
+}
+
+#[test]
+fn domain_and_cost_limits() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 9);
+    assert vec_try_reserve(&mut costs, LENGTH);
+    for i in 0usize..9 { vec_push(&mut spans, 1u128); }
+    for i in 0usize..LENGTH { vec_push(&mut costs, 3u128); }
+    assert limit(&spans[0..7], &costs) == 128;
+    assert limit(&spans[0..8], &costs) == 256;
+    assert limit(&spans, &costs) == BUDGET;
+    costs[2] = 0;
+    assert check(&spans[0..0], &costs) == None;
+    assert check(&spans, &costs[0..255]) == None;
+    assert check(&spans, &costs) == Some(3usize);
+}

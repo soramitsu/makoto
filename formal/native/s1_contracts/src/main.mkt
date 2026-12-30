@@ -127,10 +127,10 @@ struct Table {
     items: Vec<Receipt>,
 }
 
-fn empty(defined: bool) -> Table uses alloc {
+fn empty(defined: bool) -> Option<Table> uses alloc {
     let counts: Vec<usize> = vec_new();
     let items: Vec<Receipt> = vec_new();
-    Table { defined:defined, counts:counts, items:items }
+    Some(Table { defined:defined, counts:counts, items:items })
 }
 
 fn bind(raw: &[u8], base: &[u8], id: &[u8], goal: &[u8]) -> Option<()> uses alloc {
@@ -150,13 +150,14 @@ fn receipts(name: &[u8], doc: &[u8], packet: &[u8], archive: &[u8]) -> Option<Ta
     let dir = directory(&archive)?;
     let goals = rows(&packet,0,b"obligations")?;
     let mut seen = pool();
-    let mut table = empty(false);
+    let mut counts: Vec<usize> = vec_new();
+    let mut items: Vec<Receipt> = vec_new();
     for j in 0usize..size(&functions) {
-        let room = vec_try_reserve(&mut table.counts,1);
+        let room = vec_try_reserve(&mut counts,1);
         if !room { return None; }
-        vec_push(&mut table.counts,0usize);
+        vec_push(&mut counts,0usize);
     }
-    if goals.len() == 0 { return Some(table); }
+    if goals.len() == 0 { return Some(Table { defined:false, counts:counts, items:items }); }
     let base = text(&packet,0,b"base")?;
     let mut remaining = 268435456usize;
     for i in 0usize..goals.len() {
@@ -186,15 +187,15 @@ fn receipts(name: &[u8], doc: &[u8], packet: &[u8], archive: &[u8]) -> Option<Ta
             None => {},
         }
         let slot = locate(&functions,&id[0..split])?;
-        if slot >= table.counts.len() { return None; }
-        let col = table.counts[slot];
+        if slot >= counts.len() { return None; }
+        let col = counts[slot];
         if col == usize::MAX { return None; }
-        table.counts[slot] = col+1;
-        let room = vec_try_reserve(&mut table.items,1);
+        counts[slot] = col+1;
+        let room = vec_try_reserve(&mut items,1);
         if !room { return None; }
-        vec_push(&mut table.items,Receipt { row:slot, column:col, bytes:raw });
+        vec_push(&mut items,Receipt { row:slot, column:col, bytes:raw });
     }
-    Some(table)
+    Some(Table { defined:false, counts:counts, items:items })
 }
 
 fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
@@ -210,6 +211,13 @@ fn file(dir: &[u8], name: &[u8], data: &[u8], check: bool) -> Option<()> uses al
         match write_new(&target,&data) { Ok(_) => {}, Err(_) => { return None; }, }
     }
     Some(())
+}
+
+fn stage_receipt(dir: &[u8], name: &[u8], items: &[Receipt], i: usize, check: bool)
+    -> Option<()> uses alloc, fs
+{
+    if i >= items.len() { return None; }
+    file(&dir,&name,&items[i].bytes,check)
 }
 
 fn stage(dir: &[u8], raw: &[u8], table: &Table, check: bool) -> Option<()> uses alloc, fs {
@@ -241,7 +249,7 @@ fn stage(dir: &[u8], raw: &[u8], table: &Table, check: bool) -> Option<()> uses 
         number(&mut out,table.items[i].column as u64);
         put(&mut out,b".cert");
         let label = finish(out)?;
-        file(&dir,&label,&table.items[i].bytes,check)?;
+        stage_receipt(&dir,&label,&table.items,i,check)?;
     }
     Some(())
 }
@@ -259,12 +267,12 @@ fn windows(name: &[u8]) -> bool {
 }
 
 fn prepare(name: &[u8], raw: &[u8], packet: &[u8]) -> Option<Table> uses alloc, fs, env {
-    if service(&name) { return Some(empty(false)); }
+    if service(&name) { return empty(false); }
     if !windows(&name) { return None; }
     let doc = document(&raw)?;
     let specs = rows(&doc,0,b"spec_fns")?;
     let lemmas = rows(&doc,0,b"lemmas")?;
-    if specs.len() != 0 || lemmas.len() != 0 { return Some(empty(true)); }
+    if specs.len() != 0 || lemmas.len() != 0 { return empty(true); }
     let archive = read_argument(5,536870912)?;
     receipts(&name,&doc,&packet,&archive)
 }
@@ -300,8 +308,10 @@ fn suite(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
         let t = string(&doc,fields[0])?;
         let b = string(&doc,fields[1])?;
         if i == 0 {
-            target = t;
-            build = b;
+            let copied = std::bytes::append(&mut target,&t);
+            if !copied { return None; }
+            let appended = std::bytes::append(&mut build,&b);
+            if !appended { return None; }
         } else {
             if !equal(&target,&t) || !equal(&build,&b) { return None; }
         }
@@ -331,14 +341,14 @@ fn suite(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
 
 // Collect every addressed object for the independent receipt reader.
 // Use only decoded lower-case content addresses as destination names.
-struct Addressed {
-    key: Vec<u8>,
-    raw: Vec<u8>,
-}
+// Give each owned byte vector its own slot for the bootstrap compiler.
+// Reserve both slots before appending a key and its body at the same index.
+struct Blob { bytes: Vec<u8> }
 
 struct Bundle {
     packet: Vec<u8>,
-    bodies: Vec<Addressed>,
+    keys: Vec<Blob>,
+    bodies: Vec<Blob>,
 }
 
 fn collect(name: &[u8], archive: &[u8]) -> Option<Bundle> uses alloc {
@@ -346,11 +356,13 @@ fn collect(name: &[u8], archive: &[u8]) -> Option<Bundle> uses alloc {
     let member_name = concat(&name,b".ofuda")?;
     let raw = extract(&archive,&dir,&member_name,67108864)?;
     let packet = document(&raw)?;
-    let pkg = text(&packet,field(&packet,0,b"package")?,b"name")?;
+    let package_at = field(&packet,0,b"package")?;
+    let pkg = text(&packet,package_at,b"name")?;
     if !equal(&name,&pkg) { return None; }
     let goals = rows(&packet,0,b"obligations")?;
     let prefix = concat(&name,b".evidence/")?;
-    let mut data: Vec<Addressed> = vec_new();
+    let mut keys: Vec<Blob> = vec_new();
+    let mut data: Vec<Blob> = vec_new();
     let mut seen = pool();
     let mut remaining = 268435456usize;
     for i in 0usize..goals.len() {
@@ -364,21 +376,34 @@ fn collect(name: &[u8], archive: &[u8]) -> Option<Bundle> uses alloc {
         remaining -= bytes.len();
         let room = vec_try_reserve(&mut data,1);
         if !room { return None; }
-        vec_push(&mut data,Addressed { key:key, raw:bytes });
+        let more = vec_try_reserve(&mut keys,1);
+        if !more { return None; }
+        vec_push(&mut keys,Blob { bytes:key });
+        vec_push(&mut data,Blob { bytes:bytes });
     }
-    Some(Bundle { packet:raw, bodies:data })
+    Some(Bundle { packet:raw, keys:keys, bodies:data })
 }
 
 fn unpack(name: &[u8], archive: &[u8], dest: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     if !service(&name) { return None; }
     let bundle = collect(&name,&archive)?;
+    write_archive(&dest,&bundle)?;
+    copy(&bundle.packet)
+}
+
+fn write_archive(dest: &[u8], bundle: &Bundle) -> Option<()> uses alloc,fs {
+    write_bundle(&dest,&bundle.keys,&bundle.bodies)
+}
+
+fn write_bundle(dest: &[u8], keys: &[Blob], bodies: &[Blob]) -> Option<()> uses alloc,fs {
+    if keys.len() != bodies.len() { return None; }
     let listed = match names(&dest,0) { Ok(v) => v, Err(_) => { return None; }, };
     if listed.len() != 0 { return None; }
-    for i in 0usize..bundle.bodies.len() {
-        if i >= bundle.bodies.len() { return None; }
-        file(&dest,&bundle.bodies[i].key,&bundle.bodies[i].raw,false)?;
+    for i in 0usize..bodies.len() {
+        if i >= bodies.len() || i >= keys.len() { return None; }
+        file(&dest,&keys[i].bytes,&bodies[i].bytes,false)?;
     }
-    copy(&bundle.packet)
+    Some(())
 }
 
 fn same_field(doc: &[u8], pos: usize, key: &[u8], want: &[u8]) -> Option<()> uses alloc {
@@ -389,10 +414,17 @@ fn same_field(doc: &[u8], pos: usize, key: &[u8], want: &[u8]) -> Option<()> use
 // Include service, declaration and example receipts in the same order as
 // their observed Ukehi questions. No slot numbering from the function-only
 // table is used here. Compare all source identities before writing a file.
-fn ordered(name: &[u8], raw: &[u8], observer: &[u8], bundle: &Bundle, dest: &[u8], check: bool)
+fn publish(name: &[u8], raw: &[u8], observer: &[u8], bundle: &Bundle, dest: &[u8], check: bool)
     -> Option<Vec<u8>> uses alloc,fs
 {
-    let packet = document(&bundle.packet)?;
+    ordered(&name,&raw,&observer,&bundle.packet,&bundle.bodies,&dest,check)
+}
+
+fn ordered(name: &[u8], raw: &[u8], observer: &[u8], ofuda: &[u8],
+           bodies: &[Blob], dest: &[u8], check: bool)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let packet = document(&ofuda)?;
     let seen = document(&observer)?;
     let tools = field(&packet,0,b"toolchain")?;
     let release = text(&packet,0,b"core")?;
@@ -402,17 +434,20 @@ fn ordered(name: &[u8], raw: &[u8], observer: &[u8], bundle: &Bundle, dest: &[u8
     same_field(&seen,0,b"core",&core)?;
     let definitions = text(&packet,0,b"definitions")?;
     let prelude = text(&packet,tools,b"prelude")?;
-    let version = unsigned(&packet,field(&packet,tools,b"ukehi_rules")?)?;
+    let version_at = field(&packet,tools,b"ukehi_rules")?;
+    let version = unsigned(&packet,version_at)?;
     same_field(&seen,0,b"definitions",&definitions)?;
     same_field(&seen,0,b"prelude",&prelude)?;
-    if version != unsigned(&seen,field(&seen,0,b"rules")?)? { return None; }
+    let rules_at = field(&seen,0,b"rules")?;
+    let rules = unsigned(&seen,rules_at)?;
+    if version != rules { return None; }
     let asks = rows(&seen,0,b"goals")?;
     let obligations = rows(&packet,0,b"obligations")?;
-    if asks.len() == 0 || asks.len() != obligations.len() || asks.len() != bundle.bodies.len() { return None; }
+    if asks.len() == 0 || asks.len() != obligations.len() || asks.len() != bodies.len() { return None; }
     let base = text(&packet,0,b"base")?;
     let mut ids = pool();
     for i in 0usize..asks.len() {
-        if i >= asks.len() || i >= obligations.len() || i >= bundle.bodies.len() { return None; }
+        if i >= asks.len() || i >= obligations.len() || i >= bodies.len() { return None; }
         let ask = asks[i];
         let pos = obligations[i];
         let id = text(&packet,pos,b"id")?;
@@ -427,28 +462,30 @@ fn ordered(name: &[u8], raw: &[u8], observer: &[u8], bundle: &Bundle, dest: &[u8
         let deps = rows(&packet,pos,b"depends_on")?;
         same_field(&packet,pos,b"status",b"proved")?;
         if axioms.len() != 0 || deps.len() != 0 { return None; }
-        bind(&bundle.bodies[i].raw,&base,&id,&goal)?;
+        bind(&bodies[i].bytes,&base,&id,&goal)?;
     }
     let tag = identity(&packet)?;
     if asks.len() > usize::MAX-1 { return None; }
     let limit = if check { asks.len()+1 } else { 0usize };
     let listed = match names(&dest,limit) { Ok(v) => v, Err(_) => { return None; }, };
     if listed.len() != limit { return None; }
-    file(&dest,b"ofuda",&bundle.packet,check)?;
-    for i in 0usize..bundle.bodies.len() {
-        if i >= bundle.bodies.len() { return None; }
+    file(&dest,b"ofuda",&ofuda,check)?;
+    for i in 0usize..bodies.len() {
+        if i >= bodies.len() { return None; }
         let mut out = writer();
         number(&mut out,i as u64);
         put(&mut out,b".cert");
         let path = finish(out)?;
-        file(&dest,&path,&bundle.bodies[i].raw,check)?;
+        file(&dest,&path,&bodies[i].bytes,check)?;
     }
     Some(tag)
 }
 
 fn identity(packet: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let target = text(&packet,field(&packet,0,b"codegen")?,b"target")?;
-    let build = text(&packet,field(&packet,0,b"toolchain")?,b"build")?;
+    let codegen = field(&packet,0,b"codegen")?;
+    let target = text(&packet,codegen,b"target")?;
+    let tools = field(&packet,0,b"toolchain")?;
+    let build = text(&packet,tools,b"build")?;
     let t = encode(&target)?;
     let b = encode(&build)?;
     let mut out = writer();
@@ -486,7 +523,7 @@ fn run() -> Option<Vec<u8>> uses alloc, env, fs {
         let archive = read_argument(5,536870912)?;
         let dest = path_argument(6)?;
         let bundle = collect(&name,&archive)?;
-        return ordered(&name,&raw,&observer,&bundle,&dest,equal(&mode,b"verify-ordered"));
+        return publish(&name,&raw,&observer,&bundle,&dest,equal(&mode,b"verify-ordered"));
     }
     let check = equal(&mode,b"verify");
     if !arity(6) || (!check && !equal(&mode,b"stage")) { return None; }

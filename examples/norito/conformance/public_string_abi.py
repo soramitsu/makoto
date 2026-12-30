@@ -1,4 +1,4 @@
-"""Compare public Makoto entry calls with Rust's Norito String encoder on Darwin ARM64."""
+"""Compare public Makoto entry calls with an independent Makoto String encoder on Darwin ARM64."""
 
 import argparse
 import csv
@@ -11,10 +11,27 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "benchmark"))
+from strict_scalar import SANITIZE, SEED, SELFHOST, bind
+
+# Both original 7,044-case comparisons at Iroha 89227f74 have this digest.
+ARCHIVE = "be446dc149de46366ed4124d06971e5be5a69fcb134fcaedd41b8239d3f84db8"
 
 
 def sha(data):
     return sha256(data).hexdigest()
+
+
+def write_json(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temp:
+        name = Path(temp.name)
+        try:
+            json.dump(value, temp, indent=2, sort_keys=True)
+            temp.write("\n")
+            temp.close()
+            name.replace(path)
+        finally:
+            name.unlink(missing_ok=True)
 
 
 ENTRIES = ("text::empty", "text::assign", "text::length", "encoder::start", "encoder::write_text", "encoder::seal")
@@ -91,54 +108,98 @@ def boundary_rows(csv_file):
     return len(sizes), len(rows)
 
 
-def run_replay(script, description, entries, validate, summarize):
-    parser = argparse.ArgumentParser(description=description)
-    for key in ("image", "core", "build", "rust-reference", "iroha", "rlib", "out"):
+def writer_entries(ids):
+    if len(ids) != len(ENTRIES):
+        raise ValueError("unexpected writer entry count")
+    return "-DWRITER_CORE_ENTRIES=" + ",".join(map(str, ids))
+
+
+def writer_program(stage, seed):
+    source = subprocess.check_output([
+        "sh", SELFHOST / "maintainer/reference-input.sh", HERE / "public_string_abi.mkt", stage / "src",
+        "bytes", "crc64_xz", "leb128", "little_endian", "utf8", "--", "aligned_string", "writer_api",
+    ])
+    program = subprocess.check_output([seed], input=source).decode()
+    program = bind(program, "empty", r"void @\(void\)", """
+    extern void abi_empty(void);
+    abi_empty();
+""")
+    program = bind(program, "assign", r"m_bool @\(m_slice v_input\)", """
+    extern _Bool abi_assign(const uint8_t *, size_t);
+    return abi_assign(v_input.data, v_input.len);
+""")
+    program = bind(program, "snapshot", r"m_usize @\(m_bytes v_out\)", """
+    extern size_t abi_snapshot(uint8_t *, size_t);
+    return abi_snapshot(v_out.data, v_out.len);
+""")
+    program = bind(program, "start", r"m_bool @\(m_usize v_alignment\)", """
+    extern _Bool abi_start(size_t);
+    return abi_start(v_alignment);
+""")
+    program = bind(program, "pos", r"m_usize @\(void\)", """
+    extern size_t abi_pos(void);
+    return abi_pos();
+""")
+    program = bind(program, "write", r"m_bool @\(m_bytes v_out\)", """
+    extern _Bool abi_write(uint8_t *, size_t);
+    return abi_write(v_out.data, v_out.len);
+""")
+    program = bind(program, "seal", r"m_usize @\(m_bytes v_out, m_slice v_schema\)", """
+    extern size_t abi_seal(uint8_t *, size_t, const uint8_t *, size_t);
+    return abi_seal(v_out.data, v_out.len, v_schema.data, v_schema.len);
+""")
+    (stage / "driver.c").write_text(program)
+    return sha(source)
+
+
+def run_replay():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("image", "core", "build", "out"):
         parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--seed", type=Path, default=SEED)
+    parser.add_argument("--check", action="store_true", help="instrument the caller with ASan and UBSan")
     args = parser.parse_args()
     if sys.platform != "darwin" or platform.machine() != "arm64":
         parser.error("the library ABI is Darwin ARM64")
-    reference = json.loads(args.rust_reference.read_bytes())["rust_reference"]
-    build = json.loads(args.build.read_bytes())
+    receipt = args.build.read_bytes()
+    build = json.loads(receipt)
     core = args.core.read_bytes()
-    ids = entry_indices(core, build, entries, validate)
-    rustc = subprocess.check_output(["rustc", "--version"], cwd=args.iroha, text=True).strip()
-    if sha(args.rlib.read_bytes()) != reference["rlib_sha256"] or rustc != "rustc " + reference["rustc"]:
-        raise ValueError("Rust library or toolchain differs from its benchmark receipt")
+    ids = entry_indices(core, build)
     library = args.image.read_bytes()
     if sha(library) != build["image_sha256"]:
         raise ValueError("native library differs from its build receipt")
-    deps = args.rlib.resolve().parent
-    if deps.name != "deps":
-        deps /= "deps"
-    driver = script.with_suffix(".rs")
+    seed = args.seed.resolve(strict=True)
     args.out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
         stage = Path(tmp).resolve()
         # Load the exact authenticated bytes even if a concurrent build replaces the input.
-        candidate = stage / "library.dylib"
-        candidate.write_bytes(library)
+        (stage / "library.dylib").write_bytes(library)
+        adapter = (HERE / "writer_abi.c").read_bytes()
+        (stage / "writer_abi.c").write_bytes(adapter)
+        driver_input = writer_program(stage, seed)
         exe = stage / "public-abi-check"
-        subprocess.run(["rustc", "--edition=2024", "-O", driver,
-                        "--extern", f"norito={args.rlib.resolve()}", "-L", f"dependency={deps}", "-o", exe],
-                       cwd=args.iroha, check=True)
+        flags = SANITIZE if args.check else []
+        subprocess.run(["cc", "-std=c11", "-O2", "-fno-strict-aliasing", "-fwrapv", "-Werror=return-type",
+                        *flags, writer_entries(ids), "driver.c", "writer_abi.c", "-o", exe], cwd=stage, check=True)
         observations = stage / "observations.csv"
-        with observations.open("w") as rows:
-            subprocess.run([exe, candidate, *map(str, ids)], stdout=rows, check=True)
-        metrics = summarize(observations)
+        with observations.open("wb") as rows:
+            subprocess.run([exe], cwd=stage, stdout=rows, check=True)
+        metrics = writer_summary(observations)
         csv_sha = sha(observations.read_bytes())
+        if csv_sha != ARCHIVE:
+            raise ValueError("writer observations differ from the archived comparison")
         csv_name = f"observations-{csv_sha}.csv"
         observations.replace(args.out / csv_name)
-        report = {
+        write_json(args.out / "report.json", {
             "image_sha256": sha(library), "core_sha256": sha(core), "canonical_core": build["canonical_core"],
-            "native_build_receipt_sha256": sha(args.build.read_bytes()), "core_entries": dict(zip(entries, ids)),
-            "rust_reference": reference, "rust_reference_receipt_sha256": sha(args.rust_reference.read_bytes()),
-            "driver_sha256": sha(driver.read_bytes()), "replay_sha256": sha(script.read_bytes()),
-            "shared_runner_sha256": sha(Path(__file__).read_bytes()),
+            "native_build_receipt_sha256": sha(receipt), "core_entries": dict(zip(ENTRIES, ids)),
+            "reference": "aligned_string.mkt", "archived_observations_sha256": ARCHIVE,
+            "driver_input_sha256": driver_input, "adapter_sha256": sha(adapter), "sanitized": args.check,
+            "seed_sha256": sha(seed.read_bytes()), "executable_sha256": sha(exe.read_bytes()),
+            "driver_sha256": sha((HERE / "public_string_abi.mkt").read_bytes()),
+            "replay_sha256": sha(Path(__file__).read_bytes()),
             "observations": csv_name, "observations_sha256": csv_sha, **metrics,
-        }
-        (stage / "report.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
-        (stage / "report.json").replace(args.out / "report.json")
+        })
     return metrics
 
 
@@ -152,7 +213,7 @@ def writer_summary(observations):
 
 
 def main():
-    result = run_replay(Path(__file__).resolve(), __doc__, ENTRIES, check_abi, writer_summary)
+    result = run_replay()
     print(f"{result['cases']} public ABI cases passed across {result['text_lengths']} string lengths")
 
 

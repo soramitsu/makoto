@@ -1,0 +1,274 @@
+// Integer-valued polynomials of degree at most six have integral divided
+// differences after multiplying by 6!. Keep a common positive denominator.
+#[derive(Copy)]
+pub struct Knot {
+    pub t: BigInt,
+    pub y: BigInt,
+}
+
+#[derive(Copy)]
+pub struct Curve {
+    origin: BigInt,
+    den: BigInt,
+    order: usize,
+    constant: BigInt,
+    linear: BigInt,
+    square: BigInt,
+    cubic: BigInt,
+    fourth: BigInt,
+    fifth: BigInt,
+    sixth: BigInt,
+    pub recognized: bool,
+    pub verified: bool,
+}
+
+#[derive(Copy)]
+pub struct Local {
+    pub slope: BigInt,
+    pub bend: BigInt,
+    pub den: BigInt,
+    pub valid: bool,
+}
+
+pub fn new() -> Curve {
+    Curve { origin: 0, den: 1, order: 0, constant: 0, linear: 0, square: 0, cubic: 0,
+        fourth: 0, fifth: 0, sixth: 0, recognized: false, verified: false }
+}
+
+pub fn degree(c: &Curve) -> usize { c.order }
+
+fn term(c: &Curve, k: usize) -> BigInt {
+    if k == 0 { return c.constant; }
+    if k == 1 { return c.linear; }
+    if k == 2 { return c.square; }
+    if k == 3 { return c.cubic; }
+    if k == 4 { return c.fourth; }
+    if k == 5 { return c.fifth; }
+    assert k == 6;
+    c.sixth
+}
+
+fn put(c: &mut Curve, k: usize, x: BigInt) {
+    if k == 0 { c.constant = x; }
+    else if k == 1 { c.linear = x; }
+    else if k == 2 { c.square = x; }
+    else if k == 3 { c.cubic = x; }
+    else if k == 4 { c.fourth = x; }
+    else if k == 5 { c.fifth = x; }
+    else { assert k == 6; c.sixth = x; }
+}
+
+// Round to the nearest integer, resolving ties toward positive infinity.
+pub fn round(n: BigInt, d: BigInt) -> BigInt {
+    assert d != 0;
+    let den = domain::abs(d);
+    let twice = if d < 0 { -n * 2 + den } else { n * 2 + den };
+    let q = quotient::divide(twice, 2*den);
+    if twice < q * 2 * den { q - 1 } else { q }
+}
+
+pub fn parabola(c: &mut Curve, left: Knot, mid: Knot, right: Knot) {
+    let l = mid.t - left.t;
+    let r = right.t - mid.t;
+    assert l > 0 && r > 0;
+    let a = left.y - mid.y;
+    let b = right.y - mid.y;
+    c.origin = mid.t;
+    c.order = 2;
+    c.den = l * r * (l + r);
+    c.constant = mid.y * c.den;
+    c.linear = b * l * l - a * r * r;
+    c.square = a * r + b * l;
+    c.recognized = false;
+    c.verified = false;
+}
+
+// Walk out from the best knot. Stop at the first nonintegral row or
+// after two extra measurements agree with the lower-degree polynomial.
+pub fn recognize(c: &mut Curve, knots: &[Knot], b: usize) -> bool uses alloc {
+    if b >= knots.len() { return false; }
+    let mut used = [0usize; 8];
+    let mut diag: Vec<BigInt> = vec_new();
+    let mut terms: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut diag, 8) || !vec_try_reserve(&mut terms, 8) { return false; }
+    for i in 0usize..8 {
+        let zero: BigInt = 0;
+        vec_push(&mut diag, zero);
+        vec_push(&mut terms, zero);
+    }
+    let mut l = b;
+    let mut r = b + 1;
+    let mut n = 1usize;
+    let mut evidence = 0usize;
+    let mut order = 0usize;
+    used[0] = b;
+    diag[0] = knots[b].y * 720;
+    terms[0] = diag[0];
+    while n < 8 && (l > 0 || r < knots.len())
+        decreases 8 - n
+    {
+        let left = l > 0 && (r == knots.len() || knots[b].t - knots[l-1].t <= knots[r].t - knots[b].t);
+        let i = if left { l-1 } else { r };
+        let mut exact = true;
+        let mut weight = 0usize;
+        let mut value = knots[i].y * 720;
+        for k in 0usize..n {
+            let width = knots[i].t - knots[used[n-1-k]].t;
+            if width == 0 { return false; }
+            let rise = value - diag[k];
+            diag[k] = value;
+            value = quotient::divide(rise, width);
+            if value * width != rise {
+                exact = false;
+                break;
+            }
+            if k > 0 { weight += domain::bits(width); }
+        }
+        if !exact { break; }
+        if left { l -= 1; } else { r += 1; }
+        used[n] = i;
+        terms[n] = value;
+        diag[n] = value;
+        if value != 0 { order = n; }
+        evidence = weight;
+        n += 1;
+        if n > 3 && order + 2 < n { break; }
+    }
+    if n < 3 || order > 6 { return false; }
+    c.origin = knots[b].t;
+    c.order = order;
+    c.den = 720;
+    c.recognized = evidence > 24;
+    c.verified = order + 2 <= n;
+    // Expand the Newton form around the best knot.
+    for k in 0usize..order+1 { put(&mut c, k, 0); }
+    for j in 0usize..order+1 {
+        let k = order-j;
+        let root = knots[used[k]].t - c.origin;
+        for i in 0usize..order+1 {
+            let power = order-i;
+            let carry = if power == 0 { terms[k] } else { term(&c, power-1) };
+            let value = carry - term(&c, power) * root;
+            put(&mut c, power, value);
+        }
+    }
+    true
+}
+
+pub fn rebase(c: &mut Curve, origin: BigInt) {
+    let delta = origin - c.origin;
+    let n = c.order;
+    for i in 0usize..n {
+        for j in 0usize..n-i {
+            let k = n - 1 - j;
+            let value = term(&c, k) + term(&c, k+1) * delta;
+            put(&mut c, k, value);
+        }
+    }
+    c.origin = origin;
+}
+
+// Horner evaluation of the requested derivative, scaled by c.den.
+fn evaluate(c: &Curve, u: BigInt, derivative: usize) -> BigInt {
+    let mut y: BigInt = 0;
+    if derivative > c.order { return y; }
+    for i in 0usize..c.order+1-derivative {
+        let k = c.order-i;
+        let mut factor = 1usize;
+        for j in 0usize..derivative { factor *= k-j; }
+        y = y*u + term(&c,k) * (factor as BigInt);
+    }
+    y
+}
+
+pub fn at(c: &Curve, t: BigInt) -> BigInt {
+    round(evaluate(&c, t-c.origin, 0), c.den)
+}
+
+pub fn local(c: &Curve, t: BigInt) -> Local {
+    let u = t-c.origin;
+    Local { slope: evaluate(&c,u,1), bend: evaluate(&c,u,2), den: c.den, valid: true }
+}
+
+pub fn minimizer(c: &Curve) -> Option<BigInt> {
+    let d = c.order;
+    if d < 2 { return None; }
+    if d == 2 {
+        if c.square <= 0 { return None; }
+        return Some(c.origin + round(-c.linear, 2*c.square));
+    }
+    // Newton steps on the ratio of first and second derivatives also
+    // converge at repeated roots. Compare both starts and both neighbors.
+    let mean = round(-term(&c,d-1), term(&c,d) * (d as BigInt));
+    let mut best: BigInt = 0;
+    let mut low: BigInt = 0;
+    for start in 0usize..2 {
+        let mut u: BigInt = if start == 0 { 0 } else { mean };
+        for k in 0usize..64 {
+            let f = evaluate(&c,u,1);
+            let g = evaluate(&c,u,2);
+            let h = evaluate(&c,u,3);
+            let den = g*g - f*h;
+            if den == 0 || f == 0 { break; }
+            let step = round(f*g, den);
+            if step == 0 { break; }
+            u -= step;
+        }
+        for j in 0usize..3 {
+            let v = if j == 0 { u-1 } else if j == 1 { u+1 } else { u };
+            let y = evaluate(&c,v,0);
+            if (start == 0 && j == 0) || y < low { low = y; best = v; }
+        }
+    }
+    if low < c.constant || (low == c.constant && best == 0 && c.linear == 0) {
+        return Some(c.origin + best);
+    }
+    None
+}
+
+pub fn miss(predicted: BigInt, actual: BigInt, spread: BigInt) -> i64 {
+    if predicted == actual { return -1099511627776; }
+    let denom = if spread < 1 { 1usize } else { domain::bits(spread) };
+    (domain::bits(predicted-actual) as i64) - (denom as i64)
+}
+
+#[test]
+fn signed_rounding() {
+    assert round(7,2) == 4 && round(-7,2) == -3;
+    assert round(7,-2) == -3 && round(-9,4) == -2 && round(0,-3) == 0;
+    assert miss(80,80,0) == -1099511627776 && miss(0,8,2) == 2;
+}
+
+#[test]
+fn integral_differences() uses alloc {
+    let one: BigInt = 1;
+    let center = one << 700;
+    let mut c = new();
+    for kind in 0usize..3 {
+        let mut line: Vec<Knot> = vec_new();
+        assert vec_try_reserve(&mut line,6);
+        for j in 0usize..6 {
+            let mut t: BigInt = (j as BigInt) - 2;
+            if j == 0 { t = -(one << 500); }
+            if j == 4 { t = 3; }
+            if j == 5 { t = one << 300; }
+            let p = (t-center)*(t-center);
+            let mut y = p*5 + 3;
+            if kind == 1 { y = p*p*5 + 3; }
+            if kind == 2 { y = domain::abs(t-2)*7 + domain::abs(t%5); }
+            let k = Knot { t: t, y: y };
+            vec_push(&mut line,k);
+        }
+        if kind == 2 {
+            assert !recognize(&mut c,&line,2) || !c.recognized;
+        } else {
+            assert recognize(&mut c,&line,5) && c.recognized && c.verified;
+            assert degree(&c) == 2+kind*2;
+            assert minimizer(&c) == Some(center);
+            assert at(&c,center) == 3;
+            rebase(&mut c,center);
+            let model = local(&c,center);
+            assert model.slope == 0 && at(&c,center+1) == 8;
+        }
+    }
+}

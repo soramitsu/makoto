@@ -1,27 +1,30 @@
 #!/bin/sh
 # The checked Makoto planner drives the COCO recorder. Keep compilation,
-# proposal assertions and the paired Rust timer outside the binding host.
+# proposal assertions and the paired timer outside the binding host.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+if [ -d "$here/archives" ]; then here=$(CDPATH='' cd "$here/archives" && pwd -P); fi
 usage() {
-    echo "usage: $0 --previous DIR (--out FILE | --check-inputs) [--movable N] [--short-batches] [--reverse-layout] [--vary-dimensions | --collide-dimensions | --evict-dimensions | --overflow-dimensions] [--single-unit] [--kamotsu PATH]"
-    echo "       $0 --previous DIR --prepare DIR [--reverse-layout] [--kamotsu PATH]"
+    echo "usage: $0 --previous POLICY [--current POLICY] --out FILE [--short-batches] [--reverse-layout] [--vary-dimensions | --collide-dimensions | --evict-dimensions | --overflow-dimensions] [--single-unit]"
+    echo "       $0 --previous POLICY --check-inputs [--movable N]"
+    echo "       $0 --previous POLICY --prepare DIR"
+    echo "Timing defaults to the next policy from retraced through ridge6. See studies/README.md for diagnostics."
     exit "$1"
 }
-previous='' mode='' out='' movable=1 short=0 reverse=0 unit=0 dim=0
-kamotsu=${KAMOTSU:-kamotsu}
+previous='' current='' mode='' out='' movable=1 short=0 reverse=0 unit=0 dim=0
 while [ "$#" -gt 0 ]; do
     opt=$1
     shift
     case $opt in
         --help|-h) usage 0 ;;
-        --previous|--out|--prepare|--movable|--kamotsu)
+        --previous|--current|--out|--prepare|--movable|--kamotsu)
             [ -n "${1:-}" ] || usage 2 >&2
             case $opt in
                 --previous) previous=$1 ;;
+                --current) current=$1 ;;
                 --out|--prepare) [ -z "$mode" ] || usage 2 >&2; mode=$opt; out=$1 ;;
                 --movable) movable=$1 ;;
-                --kamotsu) kamotsu=$1 ;;
+                --kamotsu) echo "using the self-hosted MAKOTO_SEED, ignoring --kamotsu" >&2 ;;
             esac
             shift ;;
         --check-inputs) [ -z "$mode" ] || usage 2 >&2; mode=$opt ;;
@@ -41,7 +44,9 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$previous" ] && [ -n "$mode" ] || usage 2 >&2
 case $movable in ''|*[!0-9]*) usage 2 >&2 ;; esac
-if [ "$mode" = --check-inputs ] && [ "$short$reverse$unit$dim" != 0000 ]; then usage 2 >&2; fi
+if [ "$mode" != --out ] && [ "$short$reverse$unit$dim$current" != 0000 ]; then usage 2 >&2; fi
+if [ "$mode" != --check-inputs ] && [ "$movable" != 1 ]; then usage 2 >&2; fi
+if [ "$mode" = --prepare ] && [ ! -d "$out" ]; then usage 2 >&2; fi
 if [ "$mode" = --out ] && { [ -e "$out" ] || [ -L "$out" ]; }; then
     echo "refusing to overwrite $out" >&2
     exit 1
@@ -50,53 +55,37 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/optimizer-overhead.XXXXXXXX")
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-mkdir "$tmp/pkg"
-cp -R "$here/overhead/Kamotsu.toml" "$here/overhead/src" "$tmp/pkg/"
-"$kamotsu" --package "$tmp/pkg" build >&2
-driver=$tmp/pkg/target/debug/optimizer_overhead
-"$driver" 0 > "$tmp/plan"
-if [ -z "${MAKOTO_SCALE_RESULTS:-}" ]; then
-    "$here/build-results.sh" "$tmp" "$kamotsu"
-    export MAKOTO_SCALE_RESULTS="$tmp/scale_results"
-fi
-. "$here/coco/build.sh"
-coco_compile "$here" "$tmp" "$kamotsu"
-coco_solver "$here" "$tmp" record "$previous"
-"$tmp/coco-record" record "$tmp/record/learn.so" < "$tmp/plan" > "$tmp/packets"
-"$driver" 1 < "$tmp/packets" > "$tmp/costs.bin"
-# The isolated-load studies also use this setup with a third solver.
-work=$tmp
-if [ "$mode" = --prepare ]; then
-    work=$out
-    [ ! -e "$work/costs.bin" ] && [ ! -L "$work/costs.bin" ] || exit 1
-    cp "$tmp/costs.bin" "$work/"
-fi
-current=$here/../../../crates/makoto-learn/src
-mkdir "$work/current" "$work/previous"
-if [ "$reverse" = 1 ]; then
-    coco_stage "$previous" "$work/current"
-    coco_stage "$current" "$work/previous"
+seed=${MAKOTO_SEED:-$here/../../../target/selfhost/makoto-seed}
+learn=$here/../../../selfhost/learn
+builder=$here/overhead/build.sh
+if [ "$previous" -ef "$here/regions/previous.mkt" ]; then previous=ridge6; fi
+if [ "$mode" = --out ]; then
+    profile=$(sh "$builder" profile "$previous")
+    set -- $profile
+    nominal=$3
+    if [ -z "$current" ]; then current=$(sh "$builder" name "$(($1+1))"); fi
+    sh "$builder" profile "$current" > /dev/null
 else
-    coco_stage "$previous" "$work/previous"
-    coco_stage "$current" "$work/current"
+    revision=$(sh "$here/historical.sh" revision "$previous")
+    nominal=$previous
 fi
-case $mode in
-    --prepare) exit 0 ;;
-    --check-inputs)
-        cp "$here/check_inputs.rs" "$tmp/"
-        (cd "$tmp" && rustc --edition=2021 -O check_inputs.rs && ./check_inputs "$movable") > "$tmp/check"
-        "$driver" 3 "$tmp/check"
-        exit 0 ;;
-esac
-set --
-if [ "$short" = 1 ]; then set -- --cfg short_batches; fi
-if [ "$unit" = 1 ]; then set -- "$@" -C codegen-units=1; fi
-case $dim in
-    1) set -- "$@" --cfg vary_dimensions ;;
-    2) set -- "$@" --cfg collide_dimensions ;;
-    3) set -- "$@" --cfg evict_dimensions ;;
-    4) set -- "$@" --cfg overflow_dimensions ;;
-esac
-cp "$here/overhead.rs" "$tmp/"
-(cd "$tmp" && rustc --edition=2021 -O "$@" overhead.rs && ./overhead) > "$tmp/timings"
-"$driver" 2 "$tmp/timings" "$out" "$short" "$dim" "$reverse"
+if [ "$mode" = --prepare ]; then
+    sh "$here/historical.sh" costs "$nominal" "$out/costs.bin"
+    exit 0
+fi
+sh "$learn/build.sh" "$seed" "$tmp/pack" pack
+. "$here/coco/build.sh"
+coco_costs "$here" "$tmp" "$seed" "$nominal"
+if [ "$mode" = --check-inputs ]; then
+    sh "$learn/build.sh" "$seed" "$tmp/compare" check-inputs "$revision"
+    (cd "$tmp" && ./compare "$movable") > "$tmp/check"
+    "$tmp/pack" 3 "$tmp/check"
+    exit 0
+fi
+if [ "$reverse" = 1 ]; then
+    sh "$builder" "$seed" "$tmp/timer" "$current" "$previous" "$unit"
+else
+    sh "$builder" "$seed" "$tmp/timer" "$previous" "$current" "$unit"
+fi
+"$tmp/timer/measure" "$short" "$dim" 0 < "$tmp/costs.bin" > "$tmp/timings"
+"$tmp/pack" 2 "$tmp/timings" "$out" "$short" "$dim" "$reverse"

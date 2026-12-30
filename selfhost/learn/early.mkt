@@ -1,0 +1,761 @@
+// Decisions at the end of a complete group of sixteen random probes.
+// The 64-call switch may have skipped a fitted center or inserted a
+// provisional measurement. Only a switch to balanced probes needs a draw.
+use schedule::Plan;
+use schedule::broad;
+use schedule::low;
+use schedule::high;
+use schedule::higher;
+use schedule::lower;
+use schedule::gap;
+use schedule::peak;
+use schedule::midpoint;
+use schedule::below;
+use schedule::center;
+use schedule::between;
+use schedule::cycle;
+use schedule::delayed;
+use schedule::regroup;
+use schedule::recovery;
+use schedule::wide_half;
+use schedule::long_cycle;
+use schedule::half_cycle;
+
+use schedule::STALLS;
+use schedule::PLATEAU;
+use schedule::TURNS;
+use schedule::RECALL;
+use schedule::SWEEP;
+use schedule::TWINS;
+use schedule::FOURLATE;
+use schedule::CROSSING;
+use schedule::RANGE14;
+use schedule::HORIZON5;
+use schedule::TROUGH7;
+use schedule::BEND8;
+use schedule::RIDGE6;
+
+fn review(p: &mut Plan, c: &[u128], best: usize) -> usize {
+    let start = p.start;
+    let n = c.len();
+    let m = n - start;
+    let mid = c[0];
+    let first = low(&c[start..start+16]);
+    let support = below(&c[start..start+16], mid);
+    let fit = c[n-1];
+    if p.batch == 1 {
+        if p.revision >= RIDGE6 && first > fit && fit > mid && best >= start-16 && best < start && mid == low(&c[0..3])
+            && low(&c[11..13]) > higher(c[1], c[2]) {
+            center(&mut p, best);
+            return regroup();
+        }
+        if p.revision >= TROUGH7 && first > mid && fit < mid && best >= start-16 && fit > midpoint(mid, c[best]) {
+            if p.revision >= BEND8 && best+1 == start {
+                between(&mut p, n-1, best);
+                return regroup();
+            }
+            let initial = low(&c[0..3]);
+            let joint = low(&c[11..13]);
+            if (p.pilot == schedule::TROUGH_PILOT || fit < joint)
+                && peak(&c[3..11], initial) < gap(initial, joint) {
+                center(&mut p, best);
+                return cycle(50, 125, 64);
+            }
+        }
+        let wins = below(&c[start..start+16], fit);
+        if first > mid && lower(c[1], c[2]) < mid && best >= 13 && wins > 0 && wins < 4 {
+            between(&mut p, 0, best);
+            return regroup();
+        }
+        return 0;
+    }
+    let prior = low(&c[0..start]);
+    if p.batch == 2 {
+        if m != 34 || first <= mid || c[start+16] <= mid || fit >= mid || below(&c[13..start], mid) >= 16 {
+            return 0;
+        }
+        let lo = low(&c[start+17..start+33]);
+        let count = below(&c[start+17..start+33], mid);
+        if lo >= prior || count > 4 { return 0; }
+        if best+1 == n { return regroup(); }
+        if fit <= lo || count < 3 { return 0; }
+        between(&mut p, n-1, best);
+        return cycle(45, 140, 64);
+    }
+    if p.revision >= BEND8 && p.batch == 6 && m == 102 && first > mid && c[start+16] > mid
+        && low(&c[start+17..start+33]) > mid && low(&c[start+34..start+50]) > mid
+        && c[start+33] < prior && c[start+50] < c[start+33] && fit > c[start+84] {
+        center(&mut p, best);
+        return delayed();
+    }
+    let mut expected = m;
+    if p.blend != 0 { expected += 1; }
+    if p.revision >= TROUGH7 && p.preview { expected += 1; }
+    if first <= prior || first >= mid || expected != p.batch * 17 { return 0; }
+    let second = low(&c[start+16..start+32]);
+    let second_wins = below(&c[start+16..start+32], mid);
+    if p.batch == 6 {
+        let fourth = n - 35;
+        let preview = fourth - 4;
+        if p.revision >= TROUGH7 && p.blend == 0 && support == 1 && second < prior && c[fourth] < fit
+            && c[preview] < low(&c[start..preview]) && c[preview] < low(&c[preview+1..fourth+1]) {
+            between(&mut p, n-1, best);
+            return delayed();
+        }
+        if first < second && support+second_wins <= 8 && c[fourth] > higher(c[fourth-18], c[preview])
+            && fit < first && fit > prior && fit - prior < mid - first { return cycle(45, 140, 64); }
+        return 0;
+    }
+    if p.blend != 0 { return 0; }
+    let u = c[start+32];
+    let v = c[start+49];
+    let third = low(&c[start+33..start+49]);
+    let third_wins = below(&c[start+33..start+49], mid);
+    if p.revision >= BEND8 && p.batch == 4 && second > first && support <= 2 && second_wins == support
+        && u < prior && v < u && v < third && c[127] < v && fit < c[127] && best+1 == n {
+        return delayed();
+    }
+    if second >= first { return 0; }
+    if p.revision >= TROUGH7 && prior < second && support <= 2 && second_wins == support {
+        if p.batch == 3 && third > second && u < mid && v > mid { return wide_half(); }
+        if p.batch == 12 && u < second && v > u && best+1 == n { return delayed(); }
+    }
+    if p.batch == 3 {
+        if p.revision >= BEND8 && support < 4 && second < prior && u > prior && v < prior
+            && second_wins > support && third_wins > second_wins {
+            if third_wins <= 4 && third < second && third < v { return long_cycle(); }
+            if second < v && v < third { return recovery(); }
+        }
+        return 0;
+    }
+    if p.revision >= TROUGH7 && p.batch == 16 && best+18 == n && support >= 8 && second > prior && third > second
+        && (p.pilot == schedule::TROUGH_PILOT || (v < u && c[start+67] < v))
+        && low(&c[start+50..start+67]) > third { return wide_half(); }
+    if third >= second || u >= first { return 0; }
+    if p.batch == 4 {
+        if prior < third && prior < u && u < second && v < prior && support < 8
+            && support < second_wins && third_wins < second_wins && c[127] < v && best+1 == n {
+            return delayed();
+        }
+    } else if third < prior && support < 4 && second_wins < 8 {
+        if p.batch == 12 {
+            if u > prior && v > first && best+52 <= n { return delayed(); }
+        } else if support == 1 && second < prior && v < third && best+1 == n { return delayed(); }
+    }
+    0
+}
+
+fn pair(p: &mut Plan, c: &[u128], best: usize) -> usize {
+    let start = p.start;
+    let last = c.len()-1;
+    let lo = low(&c[last-16..last]);
+    let support = below(&c[start..start+16], c[0]);
+    let extra = below(&c[last-16..last], c[0]);
+    if p.revision >= RIDGE6 && p.preview && best < start && c[last] < lo {
+        let first = low(&c[start..start+16]);
+        if support >= 2 && extra > 2*support && extra < 8 && first > midpoint(c[0], c[best]) && c[last] > first {
+            center(&mut p, best);
+            return delayed();
+        }
+    }
+    if p.revision == TWINS && p.pilot == schedule::EARLY && support <= 1 && support == extra && c[last] < c[0] {
+        let recent = schedule::winner(&c[0..start]);
+        if recent >= start-8 && lower(low(&c[start..start+16]), lo) > higher(c[recent], c[last]) {
+            between(&mut p, last, best);
+            return regroup();
+        }
+    }
+    if c[last] <= lo { return 0; }
+    if broad(&p, TURNS) || p.pilot == schedule::TURNS_FIRST {
+        if support+extra > 2 { return 0; }
+        let wide = support+extra == 0 && (p.pilot == schedule::BROAD || low(&c[start..c.len()]) > c[0]);
+        if !wide && p.pilot == schedule::TURNS_FIRST && (best < last-16 || c[last] >= c[0]) { return 0; }
+        if !p.preview { between(&mut p, last, best); }
+        return if wide { cycle(45, 125, 32) } else { half_cycle() };
+    }
+    if support+extra == 0 && low(&c[start..c.len()]) > c[0] {
+        center(&mut p, best);
+        return long_cycle();
+    }
+    if support+extra != 2 || best < last-16 || c[last] >= c[0] { return 0; }
+    if !p.preview { between(&mut p, last, best); }
+    half_cycle()
+}
+
+fn rising(p: &mut Plan, c: &[u128], best: usize) -> usize {
+    let start = p.start;
+    if p.revision < TWINS || p.blend != 0 || c.len() != start + p.batch*17 { return 0; }
+    let count = below(&c[start..start+16], c[0]);
+    let provisional = p.batch == 4;
+    if count > 1 || provisional != (count != 0) { return 0; }
+    let i = if provisional { start+32 } else { start+33 };
+    let j = i+17;
+    let trial = broad(&p, TWINS);
+    let wins = below(&c[i-16..i], c[0]);
+    if c[i] >= c[0] || c[j] >= c[i] || wins > 1 || (!trial && wins != count)
+        || (provisional && c[c.len()-1] >= c[j]) || low(&c[j-16..j]) <= c[j] { return 0; }
+    let prior = if trial { low(&c[0..start]) } else { low(&c[start-8..start]) };
+    if (!trial && low(&c[0..start-8]) <= prior)
+        || lower(low(&c[start..start+16]), low(&c[i-16..i])) <= higher(prior, c[i]) { return 0; }
+    center(&mut p, best);
+    long_cycle()
+}
+
+fn winning(p: &mut Plan, c: &[u128], best: usize, probe: usize) -> usize {
+    if p.blend != 0 || best != 127 || probe != 128 { return 0; }
+    let s = p.start;
+    let prior = low(&c[0..s]);
+    let first = low(&c[s..s+16]);
+    if first >= c[0] || first <= prior { return 0; }
+    let second = low(&c[s+16..s+32]);
+    let third = low(&c[s+33..s+49]);
+    let u = c[s+32];
+    let v = c[s+49];
+    let last = c[c.len()-1];
+    if p.revision >= RIDGE6 && last < u && u < prior && prior < v && v < second && second < third {
+        between(&mut p, best, c.len()-1);
+        return delayed();
+    }
+    if last < second && second < v && v < u && u < prior && u < third {
+        center(&mut p, best);
+        return cycle(40, 120, 16);
+    }
+    0
+}
+
+fn sparse(p: &mut Plan, c: &[u128], best: usize) -> usize {
+    let s = p.start;
+    let last = c.len()-1;
+    let wins = below(&c[s..s+16], c[0]);
+    if wins == 0 || wins >= 4 { return 0; }
+    let a = low(&c[s..s+16]);
+    let provisional = a > low(&c[0..s]);
+    let i = if provisional { s+32 } else { s+33 };
+    let j = if p.blend != 0 { i+16 } else { i+17 };
+    let b = low(&c[i-16..i]);
+    let third = low(&c[j-16..j]);
+    if c[j] <= third { return 0; }
+    if b <= a {
+        if p.revision >= FOURLATE && p.blend != 0 && provisional && best < s
+            && b < a && c[j] < b && c[last] > c[j] {
+            between(&mut p, last, best);
+            return regroup();
+        }
+        return 0;
+    }
+    if broad(&p, PLATEAU) {
+        if p.blend != 0 { return recovery(); }
+        if provisional { between(&mut p, last, best); }
+        return regroup();
+    }
+    if p.blend != 0 {
+        if provisional && b > c[0] {
+            if best < s { return recovery(); }
+            if p.revision >= HORIZON5 && c[j] < a && best == last { return half_cycle(); }
+        }
+        return 0;
+    }
+    if c[i] <= b || c[i] <= c[j] { return 0; }
+    if provisional {
+        if third <= b || best >= s { return 0; }
+        between(&mut p, last, best);
+    } else if c[i] <= c[s+16] || best != last { return 0; }
+    regroup()
+}
+
+fn confirm(p: &Plan, c: &[u128], best: usize) -> usize {
+    let s = p.start;
+    if best+1 != c.len() || c.len() != s + p.batch*17 { return 0; }
+    let previous = best - 17;
+    if low(&c[0..previous]) <= c[previous] { return 0; }
+    let value = low(&c[s..s+16]);
+    if below(&c[s..s+16], c[0]) == 1 && low(&c[0..s]) > value
+        && (p.pilot == schedule::CROSSING_LOOSE || low(&c[s+17..s+33]) > value) {
+        return delayed();
+    }
+    0
+}
+
+fn preview(p: &Plan, c: &[u128], best: usize, half: usize) -> usize {
+    let batch = p.batch;
+    let earlier = p.revision == FOURLATE && p.pilot == schedule::EARLY;
+    let eighth = if earlier { batch == 4 } else { p.revision >= FOURLATE && batch == 8 };
+    let extended = p.revision >= RECALL && batch == half+4;
+    if !eighth && batch != 6 && batch != half && !extended { return 0; }
+    let s = p.start;
+    let prior = low(&c[0..s]);
+    let mid = c[0];
+    let first = low(&c[s..s+16]);
+    if first >= mid || first <= prior { return 0; }
+    let second = low(&c[s+16..s+32]);
+    let third = low(&c[s+33..s+49]);
+    let u = c[s+32];
+    let v = c[s+49];
+    if batch == 6 {
+        if best < s && u < lower(lower(first, second), third)
+            && v > higher(higher(first, second), third) { return regroup(); }
+        return 0;
+    }
+    let wins = below(&c[s..s+16], mid);
+    let b = below(&c[s+16..s+32], mid);
+    let k = below(&c[s+33..s+49], mid);
+    if eighth {
+        if c.len() == s + batch*17 && (earlier || best+1 == c.len()) && wins < 4 && k < b
+            && second < lower(first, third) && u < second && u > prior && v < prior {
+            return if earlier { delayed() } else { half_cycle() };
+        }
+        return 0;
+    }
+    if u >= mid || v >= mid || wins >= 8 { return 0; }
+    let initial = low(&c[0..3]);
+    let strong = gap(initial, low(&c[11..13])) > peak(&c[3..11], initial);
+    if extended {
+        if !strong || best+1 != c.len() || k < b { return 0; }
+        let trial = broad(&p, RECALL);
+        if (wins == 1 || (trial && wins < 4)) && v < lower(lower(prior, u), lower(second, third)) {
+            return cycle(30, 120, 16);
+        }
+        if third > second && (trial || u > midpoint(mid, second)) && v > first { return cycle(40, 125, 64); }
+        return 0;
+    }
+    if v >= u || wins >= 4 { return 0; }
+    if !strong {
+        if p.revision < STALLS { return 0; }
+        if broad(&p, STALLS) { return regroup(); }
+        for i in 0usize..3 {
+            let j = c.len()-1-i*17;
+            if c[j] <= c[j-17] { return 0; }
+        }
+        return regroup();
+    }
+    if (second > first && k < 8 && v > prior) || (third > second && b > 8) { return regroup(); }
+    0
+}
+
+fn fit(p: &Plan, c: &[u128]) -> usize {
+    let j = c.len()-1;
+    let i = j-17;
+    let s = p.start;
+    let a = low(&c[s..s+16]);
+    let b = low(&c[i-16..i]);
+    let third = low(&c[j-16..j]);
+    if third >= b || b >= a || c[j] <= third { return 0; }
+    let prior = low(&c[0..s]);
+    if c[i] < prior {
+        if c[j] > c[i] && c[j] > low(&c[0..i])
+            && (p.pilot == schedule::SCREENING || c[j] > midpoint(c[0], lower(c[i], third))) { return 2; }
+    } else if p.revision >= schedule::WIDE && a < c[0] && third < prior && below(&c[i-16..i], c[0]) <= 4 {
+        if schedule::times(c[0]-third, 2) < high(&c[13..s]) - low(&c[13..s]) { return 1; }
+    }
+    0
+}
+
+// A change to balanced directions consumes exactly one new sign seed.
+// The caller handles that draw, including at cycle boundaries.
+pub fn update(p: &mut Plan, c: &[u128], best: usize, dimension: usize, probe: usize) -> bool {
+    if p.revision < schedule::REVIEW { return false; }
+    let batch = p.batch;
+    if p.mode == 0 {
+        let mut mode = 0usize;
+        if batch == 2 && p.revision >= TURNS && p.blend == 0 { mode = pair(&mut p, &c, best); }
+        if batch == 3 { mode = rising(&mut p, &c, best); }
+        if batch == 4 && p.revision >= PLATEAU {
+            mode = sparse(&mut p, &c, best);
+            if mode == 0 && p.revision >= SWEEP { mode = winning(&mut p, &c, best, probe); }
+            if mode == 0 { mode = rising(&mut p, &c, best); }
+        }
+        if mode != 0 { p.mode = mode; return true; }
+        if batch == 3 && p.blend == 0 { p.mode = fit(&p, &c); }
+    }
+    if p.mode == 1 && !p.preview {
+        between(&mut p, c.len()-1, best);
+        p.mode = regroup();
+        return true;
+    }
+    if p.mode == 2 && batch == 12 { p.mode = regroup(); return true; }
+    if p.mode != 0 || p.revision < schedule::CONTINUATION { return false; }
+    if p.blend == 0 {
+        let half = (dimension+31)/32;
+        let mode = if p.revision >= CROSSING && batch == (half+1)/2 { confirm(&p, &c, best) }
+                   else { preview(&p, &c, best, half) };
+        if mode != 0 { p.mode = mode; return true; }
+    }
+    if p.revision < RANGE14 { return false; }
+    if (batch == 1 && p.revision >= HORIZON5) || (batch == 3 && p.revision >= TROUGH7)
+        || batch == 2 || batch == 4 || batch == 6 || batch == 12 || batch == 16 {
+        p.mode = review(&mut p, &c, best);
+        return p.mode != 0;
+    }
+    false
+}
+
+#[test]
+fn review_conflicts_and_wide_previews() uses alloc {
+    let mut c: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 268);
+    for i in 0usize..268 { vec_push(&mut c, 100u128); }
+    c[14] = 150;
+    c[20] = 95;
+    c[64] = 99;
+    c[81] = 98;
+    c[97] = 90;
+    c[98] = 97;
+    c[114] = 102;
+    let mut p = schedule::new();
+    p.start = 64;
+    p.batch = 3;
+    p.revision = schedule::RETRACED;
+    assert !update(&mut p, &c[0..115], 97, 640, 0) && p.mode == 0;
+    p.revision = schedule::REVIEW;
+    assert !update(&mut p, &c[0..115], 97, 640, 0) && p.mode == 2;
+    p.batch = 11;
+    assert !update(&mut p, &c[0..251], 97, 640, 0);
+    p.batch = 12;
+    assert update(&mut p, &c, 97, 640, 0) && p.mode == regroup();
+
+    // A weak gain by the third probe is a different trigger. Wait for
+    // the pending preview before moving to the halfway point.
+    c[97] = 96;
+    c[98] = 92;
+    p.batch = 3;
+    p.mode = 0;
+    p.preview = true;
+    assert !update(&mut p, &c[0..115], 98, 640, 0) && p.mode == 0;
+    p.revision = schedule::WIDE;
+    assert !update(&mut p, &c[0..115], 98, 640, 0) && p.mode == 1;
+    p.batch = 4;
+    p.preview = false;
+    assert update(&mut p, &c[0..133], 98, 640, 0);
+    assert p.mode == regroup() && p.left == 132 && p.right == 98;
+}
+
+// Replay the same measured rows under all study policies. A zero
+// decision leaves both the stored center and the sign stream untouched.
+// A threshold of 7 expects the original center in every revision.
+// Rows use zero-based indices. The box midpoint occupies row zero.
+fn check_switch(c: &[u128], batch: usize, preview: bool, blend: usize,
+                since: i64, mode: usize, left: usize, right: usize) {
+    let best = schedule::winner(&c);
+    let count = (RIDGE6 - schedule::CONTINUATION + 1) as usize;
+    for offset in 0usize..count {
+        let revision = (offset as i64) + schedule::CONTINUATION;
+        let mut p = schedule::new();
+        p.start = 64;
+        p.batch = batch;
+        p.preview = preview;
+        p.blend = blend;
+        p.revision = revision;
+        center(&mut p, c.len()-1);
+        let changed = update(&mut p, &c, best, 576, 128);
+        if revision >= since {
+            assert changed && p.mode == mode;
+            assert p.left == left && p.right == right;
+        } else {
+            assert !changed && p.mode == 0;
+            assert p.left == c.len()-1 && p.right == c.len()-1;
+        }
+    }
+}
+
+#[test]
+fn provisional_fits_recover_at_half_width_or_four_batches_later() uses alloc {
+    let mut c: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 438);
+    for i in 0usize..438 { vec_push(&mut c, 1005u128); }
+    c[0] = 1000;
+    c[60] = 970;
+    c[64] = 985;
+    c[80] = 990;
+    c[96] = 995;
+    c[97] = 995;
+    c[113] = 990;
+    // Stalls requires four strictly worsening fits after a weak joint step.
+    c[318] = 974;
+    c[335] = 978;
+    c[352] = 980;
+    c[369] = 989;
+    check_switch(&c[0..370], 18, false, 0, -10, cycle(35, 120, 16), 369, 369);
+    c[369] = 980;
+    check_switch(&c[0..370], 18, false, 0, 7, 0, 0, 0);
+
+    // Recall gives a strong step four more batches to set a record.
+    c[11] = 990;
+    c[113] = 960;
+    c[437] = 950;
+    check_switch(&c, 22, false, 0, -7, cycle(30, 120, 16), 437, 437);
+    c[437] = 960;
+    check_switch(&c, 22, false, 0, 7, 0, 0, 0);
+    c[437] = 950;
+    c[113] = 991;
+    c[96] = 996;
+    check_switch(&c, 22, false, 0, -7, cycle(40, 125, 64), 437, 437);
+    c[96] = 995;
+    check_switch(&c, 22, false, 0, 7, 0, 0, 0);
+}
+
+#[test]
+fn sparse_probes_revisit_the_pair_then_the_fourth_fit() uses alloc {
+    let mut c: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 132);
+    for i in 0usize..132 { vec_push(&mut c, 1005u128); }
+    c[0] = 1000;
+    c[60] = 970;
+    c[97] = 1006;
+    check_switch(&c[0..98], 2, false, 0, -8, cycle(35, 140, 64), 60, 60);
+    c[96] = 1000;
+    check_switch(&c[0..98], 2, false, 0, 7, 0, 0, 0);
+
+    c[64] = 985;
+    c[80] = 990;
+    c[96] = 1004;
+    c[97] = 995;
+    c[113] = 999;
+    c[131] = 993;
+    check_switch(&c, 4, false, 0, -9, cycle(35, 120, 16), 131, 60);
+    c[113] = 995;
+    check_switch(&c, 4, false, 0, 7, 0, 0, 0);
+
+    // Call 128 must be the extra preview, not a regular probe.
+    c[80] = 960;
+    c[96] = 968;
+    c[97] = 972;
+    c[113] = 963;
+    c[127] = 951;
+    c[131] = 954;
+    check_switch(&c, 4, false, 0, -4, cycle(40, 120, 16), 127, 127);
+    let mut p = schedule::new();
+    p.start = 64;
+    p.batch = 4;
+    p.revision = -4;
+    assert !update(&mut p, &c, 127, 576, 127);
+}
+
+#[test]
+fn twins_tracks_the_third_fit_with_or_without_a_preview() uses alloc {
+    let mut c: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 132);
+    for i in 0usize..132 { vec_push(&mut c, 1005u128); }
+    c[0] = 1000;
+    c[60] = 980;
+    c[97] = 993;
+    c[114] = 989;
+    check_switch(&c[0..115], 3, false, 0, -3, cycle(35, 140, 64), 60, 60);
+    c[55] = 980;
+    check_switch(&c[0..115], 3, false, 0, 7, 0, 0, 0);
+
+    // One probe in each batch beats the midpoint. The first fit is
+    // deferred and the last full fit must improve on its predecessor.
+    c[55] = 1005;
+    c[64] = 999;
+    c[80] = 998;
+    c[96] = 995;
+    c[113] = 983;
+    c[131] = 979;
+    check_switch(&c, 4, false, 0, -3, cycle(35, 140, 64), 131, 131);
+    c[131] = 983;
+    check_switch(&c, 4, false, 0, 7, 0, 0, 0);
+}
+
+#[test]
+fn fourlate_distinguishes_deferred_and_measured_centers() uses alloc {
+    let mut c: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 200);
+    for i in 0usize..200 { vec_push(&mut c, 1005u128); }
+    c[0] = 1000;
+    c[60] = 980;
+    c[64] = 995;
+    c[65] = 996;
+    c[80] = 990;
+    c[96] = 984;
+    c[112] = 986;
+    c[130] = 989;
+    check_switch(&c[0..131], 4, false, 56, -1, cycle(35, 120, 16), 130, 60);
+    c[130] = 986;
+    check_switch(&c[0..131], 4, false, 56, 7, 0, 0, 0);
+
+    c[81] = 992;
+    c[97] = 993;
+    c[112] = 1005;
+    c[113] = 975;
+    c[199] = 970;
+    check_switch(&c, 8, false, 0, -1, cycle(35, 125, 32), 199, 199);
+    c[113] = 980;
+    check_switch(&c, 8, false, 0, 7, 0, 0, 0);
+}
+
+#[test]
+fn crossing_confirms_consecutive_records_at_the_quarter_review() uses alloc {
+    let mut c: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 217);
+    for i in 0usize..217 { vec_push(&mut c, 1005u128); }
+    c[0] = 1000;
+    c[60] = 980;
+    c[64] = 979;
+    c[199] = 978;
+    c[216] = 977;
+    check_switch(&c, 9, false, 0, 0, cycle(40, 120, 64), 216, 216);
+    c[81] = 979;
+    check_switch(&c, 9, false, 0, 7, 0, 0, 0);
+}
+
+#[test]
+fn first_batch_uses_the_record_and_strict_gain_thresholds() uses alloc {
+    let mut c: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 81);
+    for i in 0usize..81 { vec_push(&mut c, 1005u128); }
+    c[0] = 1000;
+    for i in 1usize..11 { c[i] = 1001; }
+    c[50] = 980;
+    c[80] = 1002;
+    check_switch(&c, 1, false, 0, 6, cycle(35, 120, 16), 50, 50);
+    c[11] = 1001;
+    check_switch(&c, 1, false, 0, 7, 0, 0, 0);
+    c[1] = 990;
+    c[64] = 1001;
+    check_switch(&c, 1, false, 0, 3, cycle(35, 120, 16), 0, 50);
+    c[1] = 1001;
+    c[11] = 998;
+    c[80] = 992;
+    check_switch(&c, 1, false, 0, 4, cycle(50, 125, 64), 50, 50);
+    c[80] = 990;
+    check_switch(&c, 1, false, 0, 7, 0, 0, 0);
+    c[11] = 1005;
+    c[50] = 1005;
+    c[63] = 980;
+    c[80] = 996;
+    check_switch(&c, 1, false, 0, 5, cycle(35, 120, 16), 80, 63);
+}
+
+#[test]
+fn distinguish_a_record_fit_from_a_deferred_center() uses alloc {
+    let mut c: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 131);
+    for i in 0usize..131 { vec_push(&mut c, 1005u128); }
+    c[0] = 1000;
+    c[37] = 980;
+    c[81] = 975;
+    c[97] = 970;
+    check_switch(&c[0..98], 2, false, 0, 2, cycle(35, 120, 16), 97, 97);
+    c[81] = 980;
+    check_switch(&c[0..98], 2, false, 0, 7, 0, 0, 0);
+    c[81] = 1005;
+    c[97] = 1005;
+    c[64] = 995;
+    c[96] = 985;
+    c[112] = 990;
+    c[130] = 970;
+    check_switch(&c, 4, false, 56, 3, cycle(35, 125, 32), 130, 130);
+
+    // A skipped first center puts the second fit at row 96. Support must
+    // more than double to justify moving back to the local winner.
+    c[37] = 960;
+    c[64] = 986;
+    c[65] = 986;
+    for i in 80usize..85 { c[i] = 990; }
+    c[96] = 988;
+    check_switch(&c[0..97], 2, true, 0, 6, cycle(40, 120, 64), 37, 37);
+    c[84] = 1000;
+    check_switch(&c[0..97], 2, true, 0, 7, 0, 0, 0);
+}
+
+#[test]
+fn preview_reviews_observe_ties_and_the_order_of_probe_winners() uses alloc {
+    let mut c: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 132);
+    for i in 0usize..132 { vec_push(&mut c, 1005u128); }
+    c[0] = 1000;
+    c[50] = 980;
+    c[64] = 995;
+    c[65] = 995;
+    c[80] = 990;
+    c[81] = 990;
+    c[96] = 997;
+    c[97] = 991;
+    c[113] = 1004;
+    check_switch(&c[0..114], 3, true, 0, 4, cycle(40, 140, 32), 113, 113);
+    c[113] = 1000;
+    check_switch(&c[0..114], 3, true, 0, 7, 0, 0, 0);
+    for i in 80usize..83 { c[i] = 970; }
+    c[96] = 985;
+    for i in 97usize..101 { c[i] = 966; }
+    c[113] = 969;
+    check_switch(&c[0..114], 3, true, 0, 5, cycle(35, 140, 64), 113, 113);
+    c[113] = 966;
+    check_switch(&c[0..114], 3, true, 0, 7, 0, 0, 0);
+    for i in 97usize..101 { c[i] = 978; }
+    c[113] = 975;
+    check_switch(&c[0..114], 3, true, 0, 5, cycle(45, 140, 16), 113, 113);
+
+    c[64] = 994;
+    c[65] = 994;
+    c[80] = 995;
+    c[81] = 995;
+    c[82] = 1005;
+    c[96] = 977;
+    c[127] = 972;
+    c[131] = 969;
+    check_switch(&c, 4, false, 0, 5, cycle(40, 120, 64), 131, 131);
+    c[127] = 975;
+    check_switch(&c, 4, false, 0, 7, 0, 0, 0);
+
+    for i in 80usize..84 { c[i] = 990; }
+    for i in 97usize..106 { c[i] = 992; }
+    c[96] = 975;
+    c[113] = 985;
+    c[127] = 955;
+    c[131] = 962;
+    check_switch(&c, 4, false, 0, 6, cycle(40, 120, 64), 127, 131);
+    c[97] = 990;
+    check_switch(&c, 4, false, 0, 7, 0, 0, 0);
+}
+
+#[test]
+fn stalled_centers_recheck_measured_improvements() uses alloc {
+    let mut c: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 336);
+    for i in 0usize..336 { vec_push(&mut c, 1005u128); }
+    c[0] = 1000;
+    c[53] = 980;
+    c[97] = 975;
+    c[114] = 970;
+    c[148] = 960;
+    c[165] = 965;
+    check_switch(&c[0..166], 6, false, 0, 5, cycle(40, 120, 64), 148, 148);
+    c[165] = 960;
+    check_switch(&c[0..166], 6, false, 0, 7, 0, 0, 0);
+    c[64] = 997;
+    c[80] = 975;
+    c[81] = 990;
+    c[127] = 965;
+    c[131] = 970;
+    c[148] = 1005;
+    c[155] = 960;
+    c[165] = 975;
+    check_switch(&c[0..166], 6, false, 0, 4, cycle(40, 120, 64), 165, 155);
+    c[128] = 965;
+    check_switch(&c[0..166], 6, false, 0, 7, 0, 0, 0);
+    for i in 64usize..166 { c[i] = 1005; }
+    c[64] = 995;
+    c[65] = 995;
+    c[80] = 990;
+    c[81] = 990;
+    c[96] = 984;
+    c[97] = 982;
+    c[113] = 987;
+    c[148] = 970;
+    c[267] = 960;
+    check_switch(&c[0..268], 12, false, 0, 4, cycle(40, 120, 64), 267, 267);
+    c[267] = 970;
+    check_switch(&c[0..268], 12, false, 0, 7, 0, 0, 0);
+    for i in 64usize..73 { c[i] = 995; }
+    for i in 80usize..92 { c[i] = 985; }
+    c[96] = 997;
+    c[97] = 991;
+    c[113] = 994;
+    c[114] = 993;
+    c[131] = 992;
+    c[318] = 960;
+    check_switch(&c, 16, false, 0, 4, cycle(40, 140, 32), 335, 335);
+    c[131] = 994;
+    check_switch(&c, 16, false, 0, 7, 0, 0, 0);
+}

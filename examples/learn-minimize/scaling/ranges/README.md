@@ -13,20 +13,20 @@ a guarantee for arbitrary functions.
 
 ## Reproduce
 
-Run from the repository root. The first command checks out the solver
-that produced this archive. The [Rust example](../../../../crates/makoto-learn/examples/minimize/ranges.rs)
-calls the production [minimizer](../../../../crates/makoto-learn/src/minimize.rs).
+Run from the repository root with a [self-hosted seed](../../../../selfhost/README.md).
+The [Makoto example](../../../../crates/makoto-learn/examples/minimize/ranges.mkt)
+uses the [earlier policy](../regions/previous.mkt) for this archive.
+Omit `previous` to run the current solver against `regions/ranges.csv.gz`.
 The [Makoto reader](src/main.mkt) needs a current `kamotsu` and `gzip`. To check
 the [archived trials](trials.csv.gz) alone, run the last command.
 
 ```sh
 work=$(mktemp -d)
-git worktree add --detach "$work/makoto" f477f622
-(cd "$work/makoto" && cargo run --release --locked --offline -p makoto-learn --example minimize -- --ranges) > "$work/trials.csv"
+sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize" previous
+"$work/minimize" --ranges > "$work/trials.csv"
 gzip -dc examples/learn-minimize/scaling/ranges/trials.csv.gz | cmp - "$work/trials.csv"
 sh examples/learn-minimize/scaling/ranges.sh "$work/trials.csv"
 sh examples/learn-minimize/scaling/ranges.sh
-git worktree remove "$work/makoto"
 ```
 
 The two runs on aarch64-apple-darwin with rustc 1.95.0 produced identical
@@ -37,7 +37,7 @@ can be compared directly. Search proposals use floating point internally,
 so check for differences on other toolchains or architectures.
 
 ```sh
-cargo test --release --locked --offline -p makoto-learn --example minimize
+sh selfhost/learn/check.sh target/selfhost/makoto-seed
 (cd examples/learn-minimize/scaling && ./summary/check.sh)
 ```
 

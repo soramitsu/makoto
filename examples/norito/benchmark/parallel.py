@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time an automatically scheduled Makoto map against its serial kernel and optimized Rust."""
+"""Compare a scheduled Makoto map with the same serial loop and an independent Makoto reference."""
 import argparse
 import array
 import ctypes
@@ -10,14 +10,17 @@ import re
 import platform
 import statistics
 import subprocess
-import sys
 import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
-sys.dont_write_bytecode = True
-sys.path.insert(0, str(HERE.parent / "conformance"))
-from compare import MAKOTO, cargo_artifact, run, write_probe_manifest
+ROOT = HERE.parents[2]
+SEED = ROOT / "target/selfhost/makoto-seed"
+
+
+def run(args, **kwargs):
+    return subprocess.run(args, check=True, text=True, **kwargs)
+
 
 # Count unique workers on a separate, untimed invocation. Every callback owns
 # one slot, and dispatch_apply_f joins before the caller reads the slots.
@@ -67,6 +70,31 @@ BRIDGE = r"""
 #define PAIR_CAPTURES NULL
 #define SEED_CAPTURES keys
 #endif
+#if MAKOTO_EXPLICIT_MAP
+#define MAP_ENTRY explicit_map
+// The ABI below is shared with the existing synchronous dispatcher. Bind
+// disjoint destination ranges to the seed's own contract-checked loop.
+static void seed_range(void *dst, const void *src, size_t first, size_t count,
+                       const uint64_t *args) {
+    m_mut out = {(uint64_t *)dst + first, count};
+#if PAIR
+    const uint64_t *const *inputs = src;
+    m_words input = {inputs[0] + first, count}, keys = {inputs[1] + first, count};
+#if RUNTIME_SHIFT
+    uint32_t shift = (uint32_t)args[0];
+#endif
+#else
+    m_words input = {(const uint64_t *)src + first, count};
+    uint64_t keys = args[0];
+#if RUNTIME_SHIFT
+    uint32_t shift = (uint32_t)args[1];
+#endif
+#endif
+    SCALE(out, input, keys SHIFT_ARG);
+}
+#else
+#define MAP_ENTRY automatic
+#endif
 int set_benchmark_qos(void) {
 #if defined(__APPLE__)
     return pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
@@ -74,9 +102,19 @@ int set_benchmark_qos(void) {
     return 0;
 #endif
 }
-void automatic(uint64_t *d, uint64_t *s, size_t n, uint64_t *keys SHIFT_PARAM) {
+void MAP_ENTRY(uint64_t *d, uint64_t *s, size_t n, uint64_t *keys SHIFT_PARAM) {
     while (n) {
         size_t len = n < 65535 ? n : 65535;
+#if MAKOTO_EXPLICIT_MAP
+        // A 4,096-word grain uses the backend's ordinary small-map fallback.
+#if PAIR
+        const uint64_t *inputs[] = {s, keys};
+        mk_parallel_apply(d, inputs, len, 4096, PAIR_CAPTURES, seed_range);
+        keys += len;
+#else
+        mk_parallel_apply(d, s, len, 4096, SEED_CAPTURES, seed_range);
+#endif
+#else
         mk_slice_uint64_t out = {d, len}, input = {s, len};
 #if PAIR
         mk_slice_uint64_t key = {keys, len};
@@ -84,6 +122,7 @@ void automatic(uint64_t *d, uint64_t *s, size_t n, uint64_t *keys SHIFT_PARAM) {
         keys += len;
 #else
         SCALE(&out, &input, *keys SHIFT_ARG);
+#endif
 #endif
         d += len; s += len; n -= len;
     }
@@ -105,46 +144,26 @@ unsigned count_workers(uint64_t *d, uint64_t *s, size_t n, uint64_t *keys SHIFT_
 #if defined(__APPLE__)
     workers = 1;
     record = 1;
-    automatic(d, s, n, keys SHIFT_ARG);
+    MAP_ENTRY(d, s, n, keys SHIFT_ARG);
     record = 0;
     return workers;
 #else
-    automatic(d, s, n, keys SHIFT_ARG);
+    MAP_ENTRY(d, s, n, keys SHIFT_ARG);
     return 1;
 #endif
 }
 """
 
-RUST = r"""
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_map(d: *mut u64, s: *const u64, n: usize, keys: *const u64,
-                                  #[cfg(runtime_shift)] shift: u32) {
-    let out = unsafe { std::slice::from_raw_parts_mut(d, n) };
-    let input = unsafe { std::slice::from_raw_parts(s, n) };
-    #[cfg(pair)]
-    let mut keys = unsafe { std::slice::from_raw_parts(keys, n) }.chunks(65535);
-    for (dest, source) in out.chunks_mut(65535).zip(input.chunks(65535)) {
-        #[cfg(pair)]
-        let factors = keys.next().unwrap().iter().copied();
-        #[cfg(not(pair))]
-        let factors = std::iter::repeat(unsafe { *keys });
-        mix(dest, source, factors, #[cfg(runtime_shift)] shift);
-    }
-}
-#[inline(never)]
-fn mix(out: &mut [u64], input: &[u64], factors: impl Iterator<Item = u64>,
-       #[cfg(runtime_shift)] shift: u32) {
-    #[cfg(not(runtime_shift))]
-    let shift = 30;
-    for ((dst, src), factor) in out.iter_mut().zip(input).zip(factors) {
-        let mut x = *src ^ factor;
-        for _ in 0..4 {
-            x = (x ^ (x >> shift)).wrapping_mul(0xbf58476d1ce4e5b9);
-            x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-            x ^= x >> 31;
-        }
-        *dst = x;
-    }
+REFERENCE = r"""
+void reference_map(uint64_t *d, const uint64_t *s, size_t n, const uint64_t *keys
+#if RUNTIME_SHIFT
+                   , uint32_t shift
+#endif
+                   ) {
+#if !RUNTIME_SHIFT
+    uint32_t shift = 30;
+#endif
+    REFERENCE((m_mut){d, n}, (m_words){s, n}, (m_words){keys, PAIR ? n : 1}, shift);
 }
 """
 
@@ -152,7 +171,15 @@ fn mix(out: &mut [u64], input: &[u64], factors: impl Iterator<Item = u64>,
 def write_map_package(tmp, pair, prove_result, runtime_shift):
     src = tmp / "src"
     src.mkdir(parents=True)
-    write_probe_manifest(tmp, use_norito=False, proof_profile="makoto-linear/3")
+    # Share the exact manifest with the independent lane audit.
+    manifest = (ROOT / "formal/lean/audit/parallel/probe/manifest.toml").read_bytes()
+    if b'proof_profile = "makoto-linear/3"' not in manifest.splitlines():
+        raise RuntimeError("unexpected map proof profile")
+    (tmp / "Kamotsu.toml").write_bytes(manifest)
+    (src / "main.mkt").write_text(map_source(pair, prove_result, runtime_shift))
+
+
+def map_source(pair, prove_result, runtime_shift):
     source = (HERE / "map.mkt").read_text()
     if runtime_shift:
         if source.count("seed: u64)") != 1 or source.count(">> 30") != 4:
@@ -191,10 +218,38 @@ def write_map_package(tmp, pair, prove_result, runtime_shift):
             spec = spec.replace(") -> u64 {", ", shift: u32) -> u64\n    requires shift < 64\n{")
             spec = spec.replace(">> 30", ">> shift").replace(calls + ")" * 4, calls + ", shift)" * 4)
         source = spec + "\n" + source
-    (src / "main.mkt").write_text(source)
+    return source
 
 
-def benchmark(tmp, compiler, n, samples, pair, native_cpu=False, prove_result=False, runtime_shift=False):
+def seed_function(code, name, parameters):
+    # Match exactly one definition and its matching declaration. Fail
+    # closed if the seed changes the generated calling convention.
+    signature = rf"^void (f_[0-9]+_{name})\({re.escape(parameters)}\)"
+    found = re.findall(signature + r"([;]| \{)$", code, re.M)
+    if len(found) != 2 or found[0][1] != ";" or found[1] != (found[0][0], " {"):
+        raise RuntimeError(f"unexpected {name} ABI in self-hosted output")
+    return found[0][0]
+
+
+def build_reference(tmp, seed, flags):
+    code = run([seed], input=(HERE / "map_reference.mkt").read_text(), stdout=subprocess.PIPE).stdout
+    entry = seed_function(code, "reference", "m_mut v_out, m_words v_input, m_words v_keys, m_u32 v_shift")
+    (tmp / "reference.c").write_text(code + REFERENCE.replace("REFERENCE", entry))
+    run([*flags, "-DMAKOTO_TEST", "reference.c", "-o", "tests"], cwd=tmp)
+    run([tmp / "tests"], cwd=tmp)
+    run([*flags, "-shared", "reference.c", "-o", "reference.so"], cwd=tmp)
+
+
+def seed_map(seed, pair, runtime_shift):
+    source = map_source(pair, False, runtime_shift)
+    code = run([seed], input=source, stdout=subprocess.PIPE).stdout
+    params = "m_mut v_out, m_words v_input, " + ("m_words v_keys" if pair else "m_u64 v_seed")
+    entry = seed_function(code, "mix", params + (", m_u32 v_shift" if runtime_shift else ""))
+    dispatcher = (ROOT / "crates/makoto-cgen/src/parallel.c").read_text()
+    return code + PROBE + dispatcher + BRIDGE.replace("SCALE", entry).replace("KERNEL", "seed_range")
+
+
+def scheduled_map(tmp, compiler, pair, prove_result, runtime_shift):
     write_map_package(tmp, pair, prove_result, runtime_shift)
     core = json.loads(run([compiler, "emit-core"], cwd=tmp, stdout=subprocess.PIPE).stdout)
     ident = next(i for i, f in enumerate(core["fns"]) if f["name"]["name"] == "mix")
@@ -205,23 +260,31 @@ def benchmark(tmp, compiler, n, samples, pair, native_cpu=False, prove_result=Fa
     dispatch = re.search(rf"mk_parallel_apply\(out, in, count, \d+, args, {match[1]}_chunk\);", code)
     if dispatch is None:
         raise RuntimeError("compiler did not emit dispatch for the mixing kernel")
-    (tmp / "map.c").write_text(PROBE + code + BRIDGE.replace("SCALE", f"mk_fn{ident}").replace("KERNEL", f"{match[1]}_chunk"))
-    (tmp / "map.rs").write_text(RUST)
+    return PROBE + code + BRIDGE.replace("SCALE", f"mk_fn{ident}").replace("KERNEL", f"{match[1]}_chunk")
+
+
+def benchmark(tmp, compiler, n, samples, pair, native_cpu=False, prove_result=False, runtime_shift=False, seed=SEED):
+    if prove_result and compiler is None:
+        raise ValueError("result proof requires --makotoc")
     arch = "-mcpu=native" if platform.machine() in ("arm64", "aarch64") else "-march=native"
-    run(["cc", *([arch] if native_cpu else []), f"-DPAIR={int(pair)}", f"-DRUNTIME_SHIFT={int(runtime_shift)}",
-         "-std=c11", "-O3", "-fno-builtin", "-fno-strict-aliasing", "-fwrapv", "-fPIC", "-shared",
-         "map.c", "-o", "map.so"], cwd=tmp)
-    run(["rustc", *(["-C", "target-cpu=native"] if native_cpu else []),
-         *(["--cfg", "pair"] if pair else []), *(["--cfg", "runtime_shift"] if runtime_shift else []),
-         "--edition=2024", "--crate-type=cdylib", "-C", "opt-level=3", "map.rs",
-         "-o", "rust-map.so"], cwd=tmp)
+    flags = ["cc", *([arch] if native_cpu else []), f"-DPAIR={int(pair)}", f"-DRUNTIME_SHIFT={int(runtime_shift)}",
+             "-std=c11", "-O3", "-fno-builtin", "-fno-strict-aliasing", "-fwrapv", "-fPIC",
+             "-Werror=return-type", "-Werror=incompatible-pointer-types"]
+    build_reference(tmp, seed, flags)
+    if compiler is None:
+        code = seed_map(seed, pair, runtime_shift)
+    else:
+        code = scheduled_map(tmp, compiler, pair, prove_result, runtime_shift)
+    (tmp / "map.c").write_text(code)
+    run([*flags, f"-DMAKOTO_EXPLICIT_MAP={int(compiler is None)}", "-shared", "map.c", "-o", "map.so"], cwd=tmp)
     native = ctypes.CDLL(str(tmp / "map.so"))
-    rust = ctypes.CDLL(str(tmp / "rust-map.so"))
+    independent = ctypes.CDLL(str(tmp / "reference.so"))
     native.set_benchmark_qos.argtypes = []
     native.set_benchmark_qos.restype = ctypes.c_int
     if native.set_benchmark_qos() != 0:
         raise RuntimeError("could not set a common user-initiated QoS")
-    functions = [native.automatic, native.serial, rust.rust_map]
+    entry = native.explicit_map if compiler is None else native.automatic
+    functions = [entry, native.serial, independent.reference_map]
     ptr = ctypes.POINTER(ctypes.c_uint64)
     for f in [*functions, native.count_workers]:
         f.argtypes = [ptr, ptr, ctypes.c_size_t, ptr] + ([ctypes.c_uint32] if runtime_shift else [])
@@ -234,7 +297,14 @@ def benchmark(tmp, compiler, n, samples, pair, native_cpu=False, prove_result=Fa
     keys = array.array("Q", range(5, 5 + 7 * n, 7)) if pair else array.array("Q", [5])
     key_buf = (ctypes.c_uint64 * len(keys)).from_buffer(keys)
     args = (buf.from_buffer(output), buf.from_buffer(words), n, key_buf)
-    workers = native.count_workers(*args, *((30,) if runtime_shift else ()))
+    probe_args = (*args, 30) if runtime_shift else args
+    independent.reference_map(*probe_args)
+    expected = output.tobytes()
+    ctypes.memset(args[0], 0xa5, len(expected))
+    workers = native.count_workers(*probe_args)
+    if output.tobytes() != expected:
+        raise RuntimeError("worker probe differs from the independent reference")
+    del expected
     rows = [[], [], []]
     cpu_rows = [[], [], []]
     active_cores = [[], [], []]
@@ -253,6 +323,8 @@ def benchmark(tmp, compiler, n, samples, pair, native_cpu=False, prove_result=Fa
             orders = [(0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)]
             rng.shuffle(orders)
         for ix in orders.pop():
+            # Distinct fill bytes expose missed stores even at shift zero.
+            ctypes.memset(args[0], (sample + ix + 1) & 255, n * 8)
             cpu_start = time.process_time_ns()
             start = time.perf_counter_ns()
             functions[ix](*sample_args)
@@ -262,21 +334,24 @@ def benchmark(tmp, compiler, n, samples, pair, native_cpu=False, prove_result=Fa
             if reference is None:
                 reference = observed
             elif observed != reference:
-                raise RuntimeError("Makoto and Rust mixing outputs differ")
-            # Poison before the next runner so a skipped store cannot pass.
-            ctypes.memset(args[0], sample & 255, len(observed))
+                raise RuntimeError(f"map outputs differ at sample {sample}")
             if sample:
                 rows[ix].append(elapsed)
                 cpu_rows[ix].append(cpu_elapsed)
                 active_cores[ix].append(cpu_elapsed / elapsed)
     results = [statistics.median(row) / 1e6 for row in rows]
     print("Two input slices" if pair else "One input slice and a scalar seed")
+    if compiler is None:
+        label = "explicit schedule" if platform.system() == "Darwin" else "serial fallback"
+        print(f"Self-hosted runtime checks, {label}, 4,096-word grain")
+    else:
+        label = "Makoto automatic"
     if prove_result:
         print("Compiler replayed the exact pointwise result contract before C emission")
     if runtime_shift:
         print(f"Compared {min(samples + 1, len(shifts))} distinct runtime shift counts, including 0 and 63")
     if native_cpu:
-        print(f"Host tuning enabled for both compilers ({arch}, -C target-cpu=native)")
+        print(f"Host tuning for both Makoto builds ({arch})")
     print(f"{platform.machine()} {platform.system()}, {n} u64 elements ({n * 8 / (1 << 20):g} MiB per buffer), "
           f"{samples} samples, untimed probe peak worker count {workers}")
     if platform.system() == "Darwin":
@@ -286,12 +361,12 @@ def benchmark(tmp, compiler, n, samples, pair, native_cpu=False, prove_result=Fa
         ordered = sorted(t / 1e6 for t in row)
         q = len(ordered) - 1
         return f"{statistics.median(ordered):.3f} [{ordered[q // 4]:.3f}, {ordered[3 * q // 4]:.3f}]"
-    for name, elapsed, cpu in zip(["Makoto automatic", "same kernel serial", "optimized Rust"], rows, cpu_rows):
+    for name, elapsed, cpu in zip([label, "same kernel serial", "Makoto reference"], rows, cpu_rows):
         print(f"{name:18} wall {interval(elapsed)}   CPU {interval(cpu)}")
     utilization = [statistics.median(row) for row in active_cores]
-    print(f"Median process CPU / elapsed: Makoto automatic {utilization[0]:.2f}, "
-          f"same kernel serial {utilization[1]:.2f}, Rust {utilization[2]:.2f}")
-    print(f"Serial/automatic {results[1] / results[0]:.2f}x, Rust/automatic {results[2] / results[0]:.2f}x")
+    print(f"Median process CPU / elapsed for {label} {utilization[0]:.2f}, "
+          f"same kernel serial {utilization[1]:.2f}, reference {utilization[2]:.2f}")
+    print(f"Serial / {label} {results[1] / results[0]:.2f}x, reference / {label} {results[2] / results[0]:.2f}x")
 
 
 def main():
@@ -304,8 +379,9 @@ def main():
                         help="prove the exact pointwise mixing result with the embedded checker")
     parser.add_argument("--runtime-shift", action="store_true",
                         help="vary the first shift in every round across in-range u32 counts")
-    parser.add_argument("--makotoc", type=Path, help="benchmark a specific compiler executable")
-    parser.add_argument("--native-cpu", action="store_true", help="tune both C and Rust for the host CPU")
+    parser.add_argument("--seed", type=Path, default=SEED, help="self-hosted compiler for the map and reference")
+    parser.add_argument("--makotoc", type=Path, help="check compiler scheduling and use its emitted kernel")
+    parser.add_argument("--native-cpu", action="store_true", help="tune both builds for the host CPU")
     parser.add_argument("--samples", type=int, default=11)
     args = parser.parse_args()
     if not 1 <= args.mib <= 256 or not 1 <= args.samples <= 1000:
@@ -313,10 +389,13 @@ def main():
     if args.elements is not None and not 1 <= args.elements <= 65535:
         parser.error("--elements must be in 1..65535")
     n = args.elements if args.elements is not None else args.mib * (1 << 17)
-    compiler = args.makotoc.resolve() if args.makotoc else cargo_artifact(
-        MAKOTO, ["cargo", "build", "--locked", "-p", "makotoc"], "makotoc", binary=True)
+    if args.prove_result and not args.makotoc:
+        parser.error("--prove-result requires an explicit --makotoc compiler")
+    compiler = args.makotoc.resolve(strict=True) if args.makotoc else None
+    seed = args.seed.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="makoto-parallel-map-") as tmp:
-        benchmark(Path(tmp), compiler, n, args.samples, args.pair, args.native_cpu, args.prove_result, args.runtime_shift)
+        benchmark(Path(tmp), compiler, n, args.samples, args.pair, args.native_cpu,
+                  args.prove_result, args.runtime_shift, seed)
 
 
 if __name__ == "__main__":

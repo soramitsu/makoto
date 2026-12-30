@@ -1,0 +1,63 @@
+// Part of the timed minimize module. Construct the ordinary search state
+// with the selected first permutation, duplicate table and probe layout.
+pub fn timed(spans: &[u128], revision: i64, budget: usize, kind: usize, groups: bool,
+             ways: usize, deferred: bool, timing: usize, cache: &mut [u64]) -> Search uses alloc {
+    if timing == 0 { return new_at(&spans, revision); }
+    let mut projection = projection::new();
+    // Only the short timing studies use the three older layouts. Their
+    // recorded and live controls agree with Continuation through call 256.
+    projection.plan.revision = revision;
+    projection.timing = timing;
+    let mut axes = blocks::timed_blocks(&spans, ways, deferred, &mut cache);
+    if revision < -11 {
+        // Continuation first reused the active list as the shuffle buffer.
+        let mut copy: Vec<usize> = vec_new();
+        assert vec_try_reserve(&mut copy, axes.axes.len());
+        for i in 0usize..axes.axes.len() { vec_push(&mut copy, axes.axes[i]); }
+        axes.axes = copy;
+    }
+    axes.timing = timing;
+    let mut rng: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut rng, 1);
+    vec_push(&mut rng, 0x6d616b6f746fu64);
+    let mut slots: Vec<usize> = vec_new();
+    index::initialize(&mut slots, budget, kind, groups, index::initial(revision, budget));
+    Search { best: 0, high: 0, width: spans.len(), requested: 0, blocks: axes,
+             regions: regions::new(), projection: projection, rng: rng, slots: slots, cursor: vec_new() }
+}
+
+// The first d odd weights sum to d squared. Each opening point of the
+// timing box has a single coordinate value repeated across all axes.
+pub fn opening(m: &mut Search, call: usize, weight: u128, maximum: u128) {
+    m.projection.has_key = call < 3;
+    if call == 0 { m.projection.key = (maximum/2 + maximum%2)*weight; }
+    else if call == 1 { m.projection.key = 0; }
+    else if call == 2 { m.projection.key = maximum*weight; }
+}
+
+pub fn key_matches(m: &Search, x: &[u64]) -> bool {
+    !m.projection.has_key || history::weighted(&x) == m.projection.key
+}
+
+#[test]
+fn opening_keys_end_before_the_first_probe() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 320);
+    assert vec_try_reserve(&mut rows, 1280);
+    assert vec_try_reserve(&mut costs, 4);
+    for i in 0usize..320 { vec_push(&mut spans, 0xffffffffffffu128); }
+    let mut cache = [0u64; 4160];
+    let mut x = [0u64; 640];
+    let plain = timed(&spans, -11, 64, index::HALF, false, 0, false, 0, &mut cache);
+    assert plain.slots.len() == 0 && !plain.projection.has_key;
+    let mut m = timed(&spans, -13, 64, index::KEY_MAP, false, 0, false, 64, &mut cache);
+    for i in 0usize..4 {
+        opening(&mut m, i, 102400, 0xffffffffffff);
+        assert next(&mut m, &spans, &rows, &costs, &mut x);
+        assert m.projection.has_key == (i < 3) && key_matches(&m, &x);
+        for j in 0usize..320 { vec_push(&mut rows, point::get(&x, j)); }
+        vec_push(&mut costs, 1000u128);
+    }
+}

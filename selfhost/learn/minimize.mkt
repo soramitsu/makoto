@@ -1,0 +1,184 @@
+// Ask for one integer box point at a time. The caller owns the measured
+// history, so a failed objective never publishes a partial observation.
+use blocks::Blocks;
+use regions::Regions;
+use projection::Work;
+
+// Inspect each accepted measurement before asking for another one.
+// The target takes priority over the lower bound, even on the last call.
+pub fn stop(cost: u128, calls: usize, budget: usize, ceiling: Option<u128>) -> usize {
+    match ceiling {
+        Some(limit) => { if cost <= limit { return 1; } },
+        None => {},
+    }
+    if cost == 0 { return 2; }
+    if calls >= budget { return 3; }
+    0
+}
+
+#[test]
+fn terminal_measurement() {
+    assert stop(0, 1, 1, Some(0u128)) == 1;
+    assert stop(0, 1, 1, None) == 2;
+    assert stop(1, 1, 1, Some(0u128)) == 3;
+    assert stop(2, 1, 2, None) == 0;
+}
+
+pub struct Search {
+    pub best: usize,
+    pub high: u128,
+    width: usize,
+    requested: usize,
+    blocks: Blocks,
+    regions: Regions,
+    projection: Work,
+    rng: Vec<u64>,
+    slots: Vec<usize>,
+    cursor: Vec<u64>,
+}
+
+pub fn new(spans: &[u128]) -> Search uses alloc {
+    new_at(&spans, 6)
+}
+
+// Crossing is the baseline for the six archived path comparisons.
+// Earlier revisions start with the original line search, including the
+// review of conflicting fits between Retraced and Wide.
+// The regional policy for smaller boxes is selected by the build.
+pub fn new_at(spans: &[u128], revision: i64) -> Search uses alloc {
+    assert revision >= schedule::LINE && revision <= schedule::RIDGE6;
+    let mut projection = projection::new();
+    projection.plan.revision = revision;
+    let mut rng: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut rng, 1);
+    vec_push(&mut rng, 0x6d616b6f746fu64);
+    Search { best: 0, high: 0, width: spans.len(), requested: 0,
+             blocks: blocks::new_at(&spans, revision), regions: regions::new(),
+             projection: projection, rng: rng, slots: vec_new(), cursor: vec_new() }
+}
+
+// Experimental policies can only be selected before measuring the first point.
+pub fn set_pilot(m: &mut Search, pilot: usize) {
+    assert m.requested == 0 && pilot <= schedule::UNCONDITIONAL;
+    m.projection.plan.pilot = pilot;
+}
+
+fn candidate(m: &mut Search, spans: &[u128], points: &[u128], c: &[u128], out: &mut [u64]) -> bool uses alloc {
+    let n = c.len();
+    if n < 3 {
+        for j in 0usize..spans.len() {
+            let mut v = 0u128;
+            if n == 0 { v = spans[j]/2 + spans[j]%2; }
+            if n == 2 { v = spans[j]; }
+            point::set(&mut out, j, v);
+        }
+        return true;
+    }
+    if m.projection.plan.revision == schedule::LINE {
+        return line::baseline(&spans, &points, &c, m.best, &m.blocks.axes, &mut out);
+    }
+    let count = blocks::count(&m.blocks);
+    if count == 1 {
+        if n % 8 == 0 { return false; }
+        return line::next(&spans, &points, &c, m.best, m.blocks.axes[0], &mut out);
+    }
+    if count < 288 {
+        return regions::next(&mut m.regions, &mut m.blocks, &spans, &points, &c,
+                             m.best, &mut m.rng, &m.slots, &mut out);
+    }
+    if m.projection.plan.start == 0 && blocks::eligible(&m.blocks) {
+        schedule::consider(&mut m.projection.plan, &c, count, m.best);
+    }
+    if n == 256 && m.projection.plan.start == 384 && count > 512 {
+        later::review_wait(&mut m.projection.plan, &c, m.best);
+    }
+    if m.projection.plan.start != 0 && m.projection.plan.start <= n {
+        return projection::next(&mut m.projection, &m.blocks.axes, &spans, &points, &c,
+                                m.best, &mut m.rng, &m.slots, &mut out);
+    }
+    blocks::next(&mut m.blocks, &spans, &points, &c, m.best, &mut m.rng, &m.slots, &mut out)
+}
+
+// The first unmeasured point in coordinate order is the last fallback.
+// The cursor advances at most once per distinct observation, including
+// on a full-width axis where computing the box volume would overflow.
+fn unused(m: &mut Search, spans: &[u128], points: &[u128], out: &mut [u64]) -> bool uses alloc {
+    if m.cursor.len() == 0 {
+        assert vec_try_reserve(&mut m.cursor, out.len());
+        for i in 0usize..out.len() { vec_push(&mut m.cursor, 0u64); }
+    }
+    while !history::insert(&points, &mut m.slots, &m.cursor) {
+        let mut j = 0usize;
+        while j < spans.len() && point::get(&m.cursor, j) == spans[j] { j += 1; }
+        if j == spans.len() { return false; }
+        for i in 0usize..j { point::set(&mut m.cursor, i, 0); }
+        let next = point::get(&m.cursor, j)+1;
+        point::set(&mut m.cursor, j, next);
+    }
+    for i in 0usize..out.len() { out[i] = m.cursor[i]; }
+    true
+}
+
+fn propose(m: &mut Search, spans: &[u128], points: &[u128], c: &[u128], out: &mut [u64]) -> bool uses alloc {
+    if candidate(&mut m, &spans, &points, &c, &mut out) && history::insert(&points, &mut m.slots, &out) {
+        return true;
+    }
+    // An alternative cannot be used to fit an incomplete batch.
+    let mut alternative = true;
+    if m.projection.plan.revision != schedule::LINE && regions::uses_blocks(blocks::count(&m.blocks)) {
+        if projection::reset(&mut m.projection) {
+            let previous_pass = blocks::reopen(&mut m.blocks, 0);
+        } else { blocks::restart(&mut m.blocks); }
+        history::perturb(&spans, &points, m.best, &mut m.rng, false, &mut out);
+    } else {
+        alternative = history::explore_at(&spans, &points, &c, m.best, m.high, &mut m.rng, &mut out,
+                                          m.projection.plan.revision == schedule::LINE);
+    }
+    if alternative && history::insert(&points, &mut m.slots, &out) { return true; }
+    unused(&mut m, &spans, &points, &mut out)
+}
+
+// Supply the original spans throughout. Append one complete row and one
+// cost after each successful call. Keep the first minimum on a tie.
+pub fn next(m: &mut Search, spans: &[u128], points: &[u128], costs: &[u128], out: &mut [u64]) -> bool uses alloc {
+    let d = m.width;
+    let n = costs.len();
+    if d == 0 || d != spans.len() || out.len()/2 != d || out.len()%2 != 0 || n != m.requested
+        || points.len()/d != n || points.len()%d != 0 { return false; }
+    if n > 0 {
+        if costs[n-1] < costs[m.best] { m.best = n-1; }
+        m.high = schedule::higher(m.high, costs[n-1]);
+        if costs[n-1] == 0 || blocks::count(&m.blocks) == 0 { return false; }
+    }
+    if !propose(&mut m, &spans, &points, &costs, &mut out) { return false; }
+    m.requested += 1;
+    true
+}
+
+#[test]
+fn all_points_once() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 3);
+    vec_push(&mut spans, 1u128);
+    vec_push(&mut spans, 0u128);
+    vec_push(&mut spans, 2u128);
+    let mut m = new(&spans);
+    let mut out = [0u64; 6];
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    let mut used = [false; 6];
+    for i in 0usize..6 {
+        assert next(&mut m, &spans, &points, &costs, &mut out);
+        assert !next(&mut m, &spans, &points, &costs, &mut out);
+        assert point::get(&out, 1) == 0;
+        let at = (point::get(&out, 0)*3 + point::get(&out, 2)) as usize;
+        assert !used[at];
+        used[at] = true;
+        assert vec_try_reserve(&mut points, 3);
+        for j in 0usize..3 { vec_push(&mut points, point::get(&out, j)); }
+        assert vec_try_reserve(&mut costs, 1);
+        vec_push(&mut costs, if i == 0 { 10u128 } else { 1u128 });
+    }
+    assert !next(&mut m, &spans, &points, &costs, &mut out);
+    assert m.best == 1 && m.high == 10;
+}

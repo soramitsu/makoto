@@ -1,0 +1,61 @@
+// Portable CRC64-XZ reference for the Norito benchmarks. As in Iroha's
+// slicing-by-16 fallback, row k is a byte followed by k zero bytes.
+// Build the table once before sampling. No rows come from the kernel under test.
+pub fn init(table: &mut [u64; 4096]) {
+    for byte in 0usize..256 {
+        let mut crc = byte as u64;
+        for bit in 0usize..8 {
+            if (crc & 1) != 0 { crc = (crc >> 1) ^ 0xc96c5795d7870f42; }
+            else { crc = crc >> 1; }
+        }
+        table[byte] = crc;
+    }
+    for i in 256usize..4096 {
+        let prev = table[i - 256];
+        table[i] = (prev >> 8) ^ table[(prev & 255) as usize];
+    }
+}
+
+pub fn checksum(data: &[u8], table: &[u64; 4096]) -> u64 {
+    let mut state = u64::MAX;
+    let blocks = data.len() / 16;
+    for block in 0usize..blocks {
+        let p = block * 16;
+        // A single end check covers all sixteen checked byte loads.
+        if p + 15 >= data.len() { break; }
+        // Look up the eight independent bytes before mixing the previous
+        // register into the first eight bytes in little-endian order.
+        state = table[data[p+15] as usize]
+            ^ table[256 + (data[p+14] as usize)]
+            ^ table[512 + (data[p+13] as usize)]
+            ^ table[768 + (data[p+12] as usize)]
+            ^ table[1024 + (data[p+11] as usize)]
+            ^ table[1280 + (data[p+10] as usize)]
+            ^ table[1536 + (data[p+9] as usize)]
+            ^ table[1792 + (data[p+8] as usize)]
+            ^ table[2048 + ((data[p+7] ^ ((state >> 56) as u8)) as usize)]
+            ^ table[2304 + ((data[p+6] ^ (((state >> 48) & 255) as u8)) as usize)]
+            ^ table[2560 + ((data[p+5] ^ (((state >> 40) & 255) as u8)) as usize)]
+            ^ table[2816 + ((data[p+4] ^ (((state >> 32) & 255) as u8)) as usize)]
+            ^ table[3072 + ((data[p+3] ^ (((state >> 24) & 255) as u8)) as usize)]
+            ^ table[3328 + ((data[p+2] ^ (((state >> 16) & 255) as u8)) as usize)]
+            ^ table[3584 + ((data[p+1] ^ (((state >> 8) & 255) as u8)) as usize)]
+            ^ table[3840 + ((data[p] ^ ((state & 255) as u8)) as usize)];
+    }
+    let mut tail = blocks * 16;
+    if tail + 7 < data.len() {
+        state = table[1792 + ((data[tail] ^ ((state & 255) as u8)) as usize)]
+            ^ table[1536 + ((data[tail+1] ^ (((state >> 8) & 255) as u8)) as usize)]
+            ^ table[1280 + ((data[tail+2] ^ (((state >> 16) & 255) as u8)) as usize)]
+            ^ table[1024 + ((data[tail+3] ^ (((state >> 24) & 255) as u8)) as usize)]
+            ^ table[768 + ((data[tail+4] ^ (((state >> 32) & 255) as u8)) as usize)]
+            ^ table[512 + ((data[tail+5] ^ (((state >> 40) & 255) as u8)) as usize)]
+            ^ table[256 + ((data[tail+6] ^ (((state >> 48) & 255) as u8)) as usize)]
+            ^ table[(data[tail+7] ^ ((state >> 56) as u8)) as usize];
+        tail += 8;
+    }
+    for i in tail..data.len() {
+        state = (state >> 8) ^ table[(data[i] ^ ((state & 255) as u8)) as usize];
+    }
+    !state
+}

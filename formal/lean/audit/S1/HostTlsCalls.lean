@@ -74,8 +74,9 @@ theorem caller (bundle : Bundle p) (reader : TlsRows.Caller p g body rows)
   have sat : satisfies p i args input obs w b n limit (Sequence.promises args) := by
     apply functionIff.mp
     apply condition (bound := cost) selected inside idx block good depth
-    · exact Reader.checks selected six idx (HostQuestions.Fixed.extendAgrees p obs base) plan
-        (fun _ => initial good (SignRows.requires direct pre)) bundle.tls reader decl ready depth
+    · obtain ⟨helper,checked⟩ := Reader.fromTls bundle.tls reader decl ready
+      exact Reader.checks selected six idx (HostQuestions.Fixed.extendAgrees p obs base) plan
+        (fun _ => initial good (SignRows.requires direct pre)) helper checked depth
     · intro total
       obtain ⟨room,steps,time⟩ := enough total
       exact ⟨⟨96,larger (by omega) scan⟩,steps,time⟩

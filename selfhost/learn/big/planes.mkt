@@ -1,0 +1,366 @@
+// Upper envelope of tangent planes to a convex objective. Store each
+// plane in a flat row with d coordinates, the value and d slopes.
+use domain::Axis;
+use domain::abs;
+use domain::bits;
+use curve::round;
+use run::Run;
+
+fn below(p: &[BigInt], x: &[BigInt]) -> BigInt {
+    let d = x.len();
+    let mut y = p[d];
+    for j in 0usize..d { y += p[d+1+j]*(x[j]-p[j]); }
+    y
+}
+
+// Minimize the largest plane over the box with the dual simplex method.
+// Tableau entries share a positive denominator. The last row holds the
+// objective. The last column holds the constants.
+fn lowest(planes: &[BigInt], lo: &[BigInt], hi: &[BigInt],
+          x: &mut [BigInt]) -> Option<BigInt> uses alloc {
+    let d = lo.len();
+    let width = 2*d+1;
+    if d == 0 || hi.len() != d || x.len() != d || planes.len() == 0
+        || planes.len() % width != 0 { return None; }
+    let count = planes.len()/width;
+    let n = d+count-1;
+    let stride = d+2;
+    let cost = n*stride;
+    let mut table: Vec<BigInt> = vec_new();
+    let mut basic: Vec<usize> = vec_new();
+    let mut free: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut table,(n+1)*stride);
+    assert vec_try_reserve(&mut basic,n) && vec_try_reserve(&mut free,d+1);
+    for i in 0usize..(n+1)*stride { vec_push(&mut table,0); }
+    // The first plane's best corner is the origin. The free variables
+    // are distances inward from that corner and the first plane's slack.
+    for j in 0usize..d {
+        let g = planes[d+1+j];
+        x[j] = if g < 0 { hi[j] } else { lo[j] };
+        table[cost+j] = abs(g);
+        table[j*stride+j] = -1;
+        table[j*stride+d+1] = hi[j]-lo[j];
+        vec_push(&mut basic,d+1+j);
+        vec_push(&mut free,j);
+    }
+    vec_push(&mut free,d);
+    let base = below(&planes,&x);
+    table[cost+d] = 1;
+    table[cost+d+1] = base;
+    for i in 1usize..count {
+        let start = i*width;
+        let row = (d+i-1)*stride;
+        for j in 0usize..d {
+            let g = planes[start+d+1+j];
+            let inward = if planes[d+1+j] < 0 { -g } else { g };
+            table[row+j] = table[cost+j]-inward;
+        }
+        table[row+d] = 1;
+        table[row+d+1] = base-below(&planes[start..start+width],&x);
+        vec_push(&mut basic,2*d+i);
+    }
+    let mut den: BigInt = 1;
+    for turn in 0usize..64*(d+1) {
+        let mut leaving = 0usize;
+        for i in 1usize..n {
+            if table[i*stride+d+1] < table[leaving*stride+d+1] { leaving = i; }
+        }
+        let r = leaving*stride;
+        if table[r+d+1] >= 0 {
+            for i in 0usize..n {
+                let j = basic[i];
+                if j < d {
+                    let step = round(table[i*stride+d+1],den);
+                    if planes[d+j+1] < 0 { x[j] -= step; } else { x[j] += step; }
+                }
+            }
+            let bound = table[cost+d+1];
+            let q = quotient::divide(bound,den);
+            if bound > q*den { return Some(q+1); }
+            return Some(q);
+        }
+        let mut s = usize::MAX;
+        for j in 0usize..d+1 {
+            if table[r+j] <= 0 { continue; }
+            if s == usize::MAX { s = j; continue; }
+            let a = table[cost+j]*table[r+s];
+            let b = table[cost+s]*table[r+j];
+            if a < b || (a == b && free[j] < free[s]) { s = j; }
+        }
+        if s == usize::MAX { return None; }
+        let pivot = table[r+s];
+        for i in 0usize..n+1 {
+            if i == leaving { continue; }
+            let row = i*stride;
+            let factor = table[row+s];
+            if factor == 0 && pivot == den { continue; }
+            for j in 0usize..stride {
+                if j != s {
+                    table[row+j] = quotient::divide(table[row+j]*pivot-factor*table[r+j],den);
+                }
+            }
+        }
+        for j in 0usize..stride {
+            if j != s { table[r+j] = -table[r+j]; }
+        }
+        table[r+s] = den;
+        den = pivot;
+        let was = basic[leaving];
+        basic[leaving] = free[s];
+        free[s] = was;
+    }
+    None
+}
+
+// Move a few units away from the sampled point before taking unit
+// differences. At a ridge the two sides may otherwise mix.
+fn tangent(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, center: &[BigInt],
+            axes: &[usize], plane: &mut [BigInt]) -> Option<bool> uses alloc, time, io {
+    let d = axes.len();
+    let mut x: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut x,r.d);
+    for j in 0usize..r.d { vec_push(&mut x,center[j]); }
+    for i in 0usize..d {
+        let j = axes[i];
+        let limit = run::range(&r,&bounds,j);
+        let offset = (run::word(&mut r)%61+3) as BigInt;
+        let t = if x[j]+offset < limit.hi { x[j]+offset } else { x[j]-offset };
+        x[j] = domain::clamp(&limit,t);
+        plane[i] = x[j];
+    }
+    let k = run::probe(&mut r,&bounds,&mut obs,&x)?;
+    let y = run::value(&r,&obs,k);
+    plane[d] = y;
+    for i in 0usize..d {
+        let j = axes[i];
+        let limit = run::range(&r,&bounds,j);
+        let up = x[j] < limit.hi;
+        if up { x[j] += 1; } else { x[j] -= 1; }
+        let step = run::probe(&mut r,&bounds,&mut obs,&x)?;
+        let rise = run::value(&r,&obs,step)-y;
+        plane[d+1+i] = if up { rise } else { -rise };
+        x[j] = plane[i];
+    }
+    Some(true)
+}
+
+// Check the second difference on the steepest axis, choosing the last
+// one on ties. A missing second sample at a bound is inconclusive.
+fn straight(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, origin: &[BigInt],
+            axes: &[usize], plane: &[BigInt]) -> Option<bool> uses alloc, time, io {
+    let d = axes.len();
+    let mut steep = 0usize;
+    for i in 1usize..d {
+        if abs(plane[d+1+i]) >= abs(plane[d+1+steep]) { steep = i; }
+    }
+    let j = axes[steep];
+    let limit = run::range(&r,&bounds,j);
+    let up = plane[steep] < limit.hi;
+    let t = if up { plane[steep]+2 } else { plane[steep]-2 };
+    if (bounds[j].lower && t < bounds[j].lo) || (bounds[j].upper && t > bounds[j].hi) {
+        return Some(true);
+    }
+    let mut x: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut x,r.d);
+    for h in 0usize..r.d { vec_push(&mut x,origin[h]); }
+    for i in 0usize..d { x[axes[i]] = plane[i]; }
+    x[j] = t;
+    let k = run::probe(&mut r,&bounds,&mut obs,&x)?;
+    let expected = plane[d]+plane[d+1+steep]*(t-plane[steep]);
+    Some(run::value(&r,&obs,k) == expected)
+}
+
+// Old planes already passed all checks through 'checked'. Only the
+// newly added tangent needs to be compared to the entire history.
+fn retain(r: &Run, obs: &[BigInt], axes: &[usize], origin: &[BigInt], checked: usize,
+          data: &mut [BigInt]) -> usize uses alloc {
+    let d = axes.len();
+    let width = 2*d+1;
+    let count = data.len()/width;
+    let mut fixed: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut fixed,r.d);
+    for j in 0usize..r.d {
+        let mut active = false;
+        for i in 0usize..d { if axes[i] == j { active = true; break; } }
+        if !active { vec_push(&mut fixed,j); }
+    }
+    let mut kept = 0usize;
+    for h in 0usize..count {
+        let start = if h+1 == count { 0usize } else { checked };
+        let row = h*width;
+        let mut valid = true;
+        for k in start..r.calls {
+            let mut related = true;
+            for m in 0usize..fixed.len() {
+                let j = fixed[m];
+                if run::input(&r,&obs,k,j) != origin[j] { related = false; break; }
+            }
+            if !related { continue; }
+            let mut pred = data[row+d];
+            for i in 0usize..d {
+                let delta = run::input(&r,&obs,k,axes[i])-data[row+i];
+                pred += data[row+d+1+i]*delta;
+            }
+            if pred > run::value(&r,&obs,k) { valid = false; break; }
+        }
+        if valid {
+            if kept < h {
+                for i in 0usize..width { data[kept*width+i] = data[row+i]; }
+            }
+            kept += 1;
+        }
+    }
+    kept
+}
+
+fn near(data: &[BigInt], x: &[BigInt]) -> bool {
+    let d = x.len();
+    let width = d*2+1;
+    for k in 0usize..data.len()/width {
+        let mut close = true;
+        for i in 0usize..d {
+            if abs(x[i]-data[k*width+i]) >= 128 { close = false; break; }
+        }
+        if close { return true; }
+    }
+    false
+}
+
+// Return true only when an actual measurement reaches the inferred
+// bound away from an artificial box edge. None propagates a stopped run.
+pub fn planes(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize,
+              axes: &[usize], offsets: &[BigInt]) -> Option<bool> uses alloc, time, io {
+    let d = axes.len();
+    if d == 0 || d > r.d || d != offsets.len() { return Some(false); }
+    let width = 2*d+1;
+    let mut origin: Vec<BigInt> = vec_new();
+    run::point(&r,&obs,r.best,&mut origin);
+    let mut center: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut center,r.d);
+    for j in 0usize..r.d { vec_push(&mut center,origin[j]); }
+    let mut lo: Vec<BigInt> = vec_new();
+    let mut hi: Vec<BigInt> = vec_new();
+    let mut x: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut lo,d) && vec_try_reserve(&mut hi,d);
+    assert vec_try_reserve(&mut x,d);
+    let mut radius: BigInt = 0;
+    for i in 0usize..d {
+        let gap = abs(offsets[i]);
+        if gap > radius { radius = gap; }
+        vec_push(&mut lo,0);
+        vec_push(&mut hi,0);
+        vec_push(&mut x,0);
+    }
+    radius += 1;
+    let mut data: Vec<BigInt> = vec_new();
+    let mut misses = 0usize;
+    let mut count = 0usize;
+    let mut checked = 0usize;
+    for turn in 0usize..8*d {
+        let start = count*width;
+        let end = start+width;
+        if data.len() < end {
+            assert vec_try_reserve(&mut data,width);
+            for j in 0usize..width { vec_push(&mut data,0); }
+        }
+        tangent(&mut r,&bounds,&mut obs,&center,&axes,&mut data[start..end])?;
+        if turn == 0 && !straight(&mut r,&bounds,&mut obs,&origin,&axes,&data[0..end])? {
+            newton::newton(&mut r,&bounds,&mut obs,from,&axes)?;
+            return Some(false);
+        }
+        let prior = count+1;
+        count = retain(&r,&obs,&axes,&origin,checked,&mut data[0..end]);
+        checked = r.calls;
+        misses += prior-count;
+        if misses > 2 { return Some(false); }
+        if count < prior { continue; }
+        let mut grow = 4u32;
+        while true {
+            for i in 0usize..d {
+                let j = axes[i];
+                let limit = run::range(&r,&bounds,j);
+                let a = origin[j]-radius;
+                let b = origin[j]+radius;
+                lo[i] = if a > limit.lo { a } else { limit.lo };
+                hi[i] = if b < limit.hi { b } else { limit.hi };
+            }
+            let bound = match lowest(&data[0..end],&lo,&hi,&mut x) {
+                Some(v) => v,
+                None => { return Some(false); },
+            };
+            let mut edge = false;
+            for i in 0usize..d {
+                let j = axes[i];
+                if (x[i] == lo[i] && (!bounds[j].lower || lo[i] != bounds[j].lo))
+                    || (x[i] == hi[i] && (!bounds[j].upper || hi[i] != bounds[j].hi)) {
+                    edge = true;
+                }
+                center[j] = x[i];
+            }
+            if edge && count > d && bits(radius) <= run::reach(&r) {
+                radius <<= grow;
+                if grow < 4096 { grow *= 2; }
+                continue;
+            }
+            if !edge && run::value(&r,&obs,r.best) <= bound { return Some(true); }
+            break;
+        }
+        if near(&data[0..end],&x) {
+            if run::known(&r,&obs,&center) != None { return Some(false); }
+            run::probe(&mut r,&bounds,&mut obs,&center)?;
+        }
+    }
+    Some(false)
+}
+
+fn height(planes: &[BigInt], x: &[BigInt]) -> BigInt {
+    let mut y = below(&planes,&x);
+    for i in 1usize..planes.len()/5 {
+        let z = below(&planes[i*5..i*5+5],&x);
+        if z > y { y = z; }
+    }
+    y
+}
+
+#[test]
+fn envelopes_match_direct_search() uses alloc {
+    let mut state = 5u64;
+    let mut x: Vec<BigInt> = vec_new();
+    let mut lo: Vec<BigInt> = vec_new();
+    let mut hi: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut x,2);
+    assert vec_try_reserve(&mut lo,2) && vec_try_reserve(&mut hi,2);
+    for j in 0usize..2 {
+        vec_push(&mut x,0);
+        vec_push(&mut lo,-6);
+        vec_push(&mut hi,6);
+    }
+    for trial in 0usize..200 {
+        let mut planes: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut planes,35);
+        let spans = [6u64,6,50,4,4];
+        for i in 0usize..1+trial%7 {
+            for j in 0usize..5 {
+                state = state *% 6364136223846793005 +% 1442695040888963407;
+                let n = spans[j];
+                let small = (((state >> 33) % (2*n+1)) as BigInt)-(n as BigInt);
+                vec_push(&mut planes,small);
+            }
+        }
+        let bound = match lowest(&planes,&lo,&hi,&mut x) {
+            Some(y) => y,
+            None => { assert false; return; },
+        };
+        let modeled = height(&planes,&x);
+        let mut best = modeled;
+        for a in 0usize..13 {
+            x[0] = (a as BigInt)-6;
+            for b in 0usize..13 {
+                x[1] = (b as BigInt)-6;
+                let y = height(&planes,&x);
+                if y < best { best = y; }
+            }
+        }
+        assert bound <= best && modeled <= bound+4 && best <= bound+4;
+    }
+}

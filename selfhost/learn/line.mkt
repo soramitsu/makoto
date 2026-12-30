@@ -1,0 +1,271 @@
+// Ordered one-axis fit for integer boxes. Keep indices into the original
+// observations so full-width coordinates and costs remain exact.
+
+fn on_line(points: &[u128], width: usize, base: usize, row: usize, axis: usize) -> bool {
+    let offset = row * width;
+    for j in 0usize..width {
+        if j != axis && points[base+j] != points[offset+j] { return false; }
+    }
+    true
+}
+
+// Fit through the incumbent and its immediate left and right neighbors.
+// Convert differences rather than forming the absolute floating position.
+fn parabola(left: u128, right: u128, best: u128, dl: u128, dr: u128) -> Option<u128> {
+    let a = best - left;
+    let b = right - best;
+    let l = real::div(real::mag(dl), real::mag(a));
+    let r = real::div(real::mag(dr), real::mag(b));
+    let total = real::add(l, r);
+    if total == 0 { return None; }
+    let top = real::sub(real::mul(l, real::mag(b)), real::mul(r, real::mag(a)));
+    let shift = real::round(real::div(top, real::add(total, total)));
+    let step = real::trunc(real::abs(shift));
+    if step > 0 {
+        if real::lt(shift, 0) {
+            if step < a { return Some(best - step); }
+        } else {
+            if step < b { return Some(best + step); }
+        }
+    }
+    None
+}
+
+fn propose(rows: &[usize], points: &[u128], costs: &[u128], axis: usize,
+           width: usize, max: u128, best: usize) -> Option<u128> {
+    if points[rows[0]*width+axis] > 0 { return Some(0); }
+    if points[rows[rows.len()-1]*width+axis] < max { return Some(max); }
+    let low = costs[best];
+    if rows.len() > 3 && rows.len() % 2 == 0 {
+        for i in 1usize..rows.len()-1 {
+            if rows[i] == best {
+                let l = rows[i-1];
+                let r = rows[i+1];
+                match parabola(points[l*width+axis], points[r*width+axis], points[best*width+axis],
+                               costs[l] - low, costs[r] - low) {
+                    Some(x) => { return Some(x); },
+                    None => {},
+                }
+                break;
+            }
+        }
+    }
+
+    // Use the largest ceil(|dy|/dx) as the rate. When all slopes are
+    // shallow, divide by the smallest integer reciprocal instead. Then
+    // (|dy| / k) * scale fits within the gap, even at full width.
+    let mut k = 1u128;
+    let mut scale = 1u128;
+    let mut nonflat = false;
+    for i in 1usize..rows.len() {
+        let l = rows[i-1];
+        let r = rows[i];
+        let dx = points[r*width+axis] - points[l*width+axis];
+        let dy = history::gap(costs[l], costs[r]);
+        if dy != 0 {
+            let rate = (dy - 1) / dx + 1;
+            if rate > k { k = rate; }
+            let reciprocal = dx / dy;
+            if !nonflat || reciprocal < scale { scale = reciprocal; }
+            nonflat = true;
+        }
+    }
+    if k > 1 { scale = 1; }
+
+    let mut chosen = false;
+    let mut top = 0u64;
+    let mut candidate = 0u128;
+    for i in 1usize..rows.len() {
+        let l = rows[i-1];
+        let r = rows[i];
+        let a = points[l*width+axis];
+        let b = points[r*width+axis];
+        let dx = b - a;
+        if dx > 1 {
+            let y = costs[l];
+            let z = costs[r];
+            let near = if y < z { y } else { z };
+            let step = (dx - history::gap(y, z) / k * scale) / 2;
+            let slope = real::div(real::mag(near - low), real::mag(k));
+            let score = real::sub(real::mag(step), real::mul(slope, real::mag(scale)));
+            if !chosen || real::gt(score, top) {
+                chosen = true;
+                top = score;
+                if step == 0 {
+                    candidate = a + dx / 2;
+                } else {
+                    candidate = if y < z { a + step } else { b - step };
+                }
+            }
+        }
+    }
+    if chosen { Some(candidate) } else { None }
+}
+
+pub fn next(spans: &[u128], points: &[u128], costs: &[u128], best: usize,
+            j: usize, out: &mut [u64]) -> bool {
+    // At most 64 recent measurements and one older incumbent.
+    let mut rows = [0usize; 65];
+    fit(&spans, &points, &costs, best, j, history::window(costs.len()), &mut rows, &mut out)
+}
+
+// Before block search every movable coordinate received up to three
+// turns. The opening measurements and exploration turns skip the cycle.
+fn baseline_axis(spans: &[u128], axes: &[usize], count: usize) -> usize {
+    let mut total = 0usize;
+    for i in 0usize..axes.len() { total += schedule::lower(spans[axes[i]], 3) as usize; }
+    let mut turn = (count - 3 - count/8) % total;
+    for i in 0usize..axes.len() {
+        let width = schedule::lower(spans[axes[i]], 3) as usize;
+        if turn < width { return axes[i]; }
+        turn -= width;
+    }
+    assert false;
+    0
+}
+
+pub fn baseline(spans: &[u128], points: &[u128], costs: &[u128], best: usize,
+                axes: &[usize], out: &mut [u64]) -> bool uses alloc {
+    let n = costs.len();
+    if n < 3 || n%8 == 0 || axes.len() == 0 { return false; }
+    let j = baseline_axis(&spans, &axes, n);
+    if n <= 64 { return next(&spans, &points, &costs, best, j, &mut out); }
+    let mut rows: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut rows, n);
+    for i in 0usize..n { vec_push(&mut rows, 0usize); }
+    fit(&spans, &points, &costs, best, j, 0, &mut rows, &mut out)
+}
+
+fn fit(spans: &[u128], points: &[u128], costs: &[u128], best: usize, j: usize,
+       start: usize, rows: &mut [usize], out: &mut [u64]) -> bool {
+    let width = spans.len();
+    // Filter before sorting so a measurement on a different line never enters.
+    let mut count = 0usize;
+    if best < start {
+        rows[0] = best;
+        count = 1;
+    }
+    for row in start..costs.len() {
+        if on_line(&points, width, best*width, row, j) {
+            let x = points[row*width+j];
+            let mut at = count;
+            while at > 0 && x < points[rows[at-1]*width+j]
+                decreases at
+            {
+                rows[at] = rows[at-1];
+                at -= 1;
+            }
+            rows[at] = row;
+            count += 1;
+        }
+    }
+    let x = match propose(&rows[0..count], &points, &costs, j, width, spans[j], best) {
+        Some(value) => value,
+        None => { return false; },
+    };
+    point::copy(&points, best, &mut out);
+    point::set(&mut out, j, x);
+    true
+}
+
+#[test]
+fn full_width_shift() uses alloc {
+    let mid = 1u128 << 127;
+    let centers = [1u128, (1u128 << 75) + 13, mid-1, u128::MAX-61];
+    let mut points: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut points, 3);
+    vec_push(&mut points, mid);
+    vec_push(&mut points, 0u128);
+    vec_push(&mut points, u128::MAX);
+    let mut x = [0u64; 2];
+    for i in 0usize..4 {
+        let mut best = 0usize;
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs, 3);
+        for j in 0usize..3 {
+            vec_push(&mut costs, history::gap(points[j], centers[i]));
+            if costs[j] < costs[best] { best = j; }
+        }
+        assert next(&points[2..3], &points, &costs, best, 0, &mut x);
+        assert point::get(&x, 0) == centers[i];
+    }
+}
+
+#[test]
+fn shallow_slopes_with_pinned_fields() uses alloc {
+    let center = (1u128 << 124) + 900000;
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 3);
+    vec_push(&mut spans, 0u128);
+    vec_push(&mut spans, u128::MAX);
+    vec_push(&mut spans, 0u128);
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut points, 18);
+    assert vec_try_reserve(&mut costs, 6);
+    let mut x = [0u64; 6];
+    point::set(&mut x, 1, 1u128 << 127);
+    let mut best = 0usize;
+    for i in 0usize..6 {
+        if i > 0 { assert next(&spans, &points, &costs, best, 1, &mut x); }
+        assert point::get(&x, 0) == 0 && point::get(&x, 2) == 0;
+        for j in 0usize..3 { vec_push(&mut points, point::get(&x, j)); }
+        vec_push(&mut costs, history::gap(point::get(&x, 1), center) / 100);
+        if costs[i] < costs[best] { best = i; }
+        if costs[best] <= 1 { break; }
+    }
+    assert costs[best] <= 1;
+    assert !next(&spans, &points, &costs, best, 0, &mut x);
+}
+
+#[test]
+fn retain_older_incumbent_in_full_window() uses alloc {
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut rows, 67);
+    assert vec_try_reserve(&mut costs, 67);
+    for j in 0usize..67 {
+        vec_push(&mut rows, j as u128);
+        vec_push(&mut costs, 1u128);
+    }
+    // Only 0 and 3..66 contribute, so there is a single gap. A caller
+    // checks any proposal against the complete visited table.
+    let mut x = [0u64; 2];
+    assert next(&rows[66..67], &rows, &costs, 0, 0, &mut x);
+    assert point::get(&x, 0) == 2;
+    // The line baseline still knows that every point has been measured.
+    let axes = [0usize];
+    assert !baseline(&rows[66..67], &rows, &costs, 0, &axes, &mut x);
+}
+
+#[test]
+fn original_cycle_skips_pinned_axes_and_exploration() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 4);
+    vec_push(&mut spans, 1u128);
+    vec_push(&mut spans, 0u128);
+    vec_push(&mut spans, 2u128);
+    vec_push(&mut spans, u128::MAX);
+    let axes = [0usize, 2, 3];
+    let counts = [3usize, 4, 5, 6, 7, 9, 10];
+    let expected = [0usize, 2, 2, 3, 3, 3, 0];
+    for i in 0usize..counts.len() {
+        assert baseline_axis(&spans, &axes, counts[i]) == expected[i];
+    }
+}
+
+#[test]
+fn fit_only_matching_rows() uses alloc {
+    assert parabola(0, 4, 2, 6, 2) == Some(3u128);
+    assert parabola(0, 4, 2, 2, 6) == Some(1u128);
+    assert parabola(0, 4, 2, 0, 0) == None;
+    // (x-5)^2 along the second coordinate. A row from the other line
+    // lies at the exact minimum and must not enter the four-knot fit.
+    let values = [1u128, 20, 0, 4, 1, 5, 0, 10, 0, 20, 0, 0, 1, 2, 25, 225, 25];
+    let mut data: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut data, 17);
+    for i in 0usize..17 { vec_push(&mut data, values[i]); }
+    let mut x = [0u64; 4];
+    assert next(&data[0..2], &data[2..12], &data[12..17], 0, 1, &mut x);
+    assert x == [0u64, 0, 5, 0];
+}

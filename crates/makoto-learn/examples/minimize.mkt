@@ -1,0 +1,168 @@
+// Compare both policies on the same 64 shifts after one warm-up. Keep
+// objective calls in the timed interval and all consistency checks outside.
+mod real;
+mod point;
+mod history;
+mod line;
+mod blocks;
+mod regions;
+mod schedule;
+mod early;
+mod later;
+mod projection;
+mod minimize;
+mod ranges;
+mod landscapes;
+
+const CASES: usize = 64;
+const BUDGET: usize = 64;
+const WORD: u128 = 4294967295;
+
+fn draw(rng: &mut [u64], span: u128) -> u128 {
+    let low = history::word(&mut rng) as u128;
+    if span <= u64::MAX as u128 { return low & span; }
+    (low | ((history::word(&mut rng) as u128) << 64)) & span
+}
+
+fn cost(family: usize, x: &[u128], center: &[u128]) -> u128 {
+    if family == 0 { return schedule::difference(x[0], center[0]); }
+    if family == 1 {
+        let mut value = 0u128;
+        for j in 0usize..3 { value += schedule::difference(x[j], center[j]); }
+        return value;
+    }
+    if family == 2 {
+        let sum = schedule::difference(x[0]+x[1], center[0]+center[1]);
+        let diff = schedule::difference(x[0]+center[1], center[0]+x[1]);
+        return sum*sum + 4*diff*diff;
+    }
+    if family == 3 { return ranges::wells(x[0], center[0], WORD); }
+    if x[0] == center[0] { 0 } else { 1 }
+}
+
+fn record(hits: &mut [usize], times: &mut [u64], at: usize, calls: usize, hit: bool, elapsed: i64) {
+    assert calls >= 1 && calls <= BUDGET && (hit || calls == BUDGET);
+    assert elapsed >= 0;
+    for i in 0usize..4 {
+        if hit && calls <= (8usize << (i as u32)) { hits[i] += 1; }
+    }
+    hits[4] += calls;
+    let mut i = at;
+    while i > 0 && times[i-1] > elapsed as u64 {
+        times[i] = times[i-1];
+        i -= 1;
+    }
+    times[i] = elapsed as u64;
+}
+
+fn report(family: usize, adaptive: bool, threshold: u128, hits: &[usize], times: &[u64]) uses io {
+    if family == 0 { print_str("distance128"); }
+    else if family == 1 { print_str("l1_3d"); }
+    else if family == 2 { print_str("rotated_2d"); }
+    else if family == 3 { print_str("wells"); }
+    else { print_str("needle"); }
+    if adaptive { print_str(",adaptive,"); } else { print_str(",random,"); }
+    ranges::print_number(threshold);
+    print_str(",64,");
+    for i in 0usize..4 { print_uint(hits[i] as u64); print_str(","); }
+    let scaled = hits[4] * 100;
+    let mut cents = scaled / CASES;
+    let rest = scaled % CASES;
+    if rest > CASES/2 || (rest == CASES/2 && cents%2 == 1) { cents += 1; }
+    print_uint((cents/100) as u64);
+    print_str(".");
+    if cents%100 < 10 { print_str("0"); }
+    print_uint((cents%100) as u64);
+    print_str(",");
+    print_uint((times[31]+times[32])/2);
+    println();
+}
+
+fn compare(family: usize, d: usize, span: u128, threshold: u128) uses alloc, time, io {
+    let mut shifts = [42u64];
+    let mut adaptive = [0usize; 5];
+    let mut random = [0usize; 5];
+    let mut search_ns = [0u64; 64];
+    let mut draw_ns = [0u64; 64];
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, d);
+    for i in 0usize..d { vec_push(&mut spans, span); }
+    for trial in 0usize..CASES+1 {
+        let mut center: Vec<u128> = vec_new();
+        let mut x: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut center, d) && vec_try_reserve(&mut x, d);
+        for i in 0usize..d {
+            vec_push(&mut center, draw(&mut shifts, span));
+            vec_push(&mut x, 0u128);
+        }
+        let mut rng = [0x6d616b6f746fu64 ^ (trial as u64)];
+        let mut best = u128::MAX;
+        let start = os_steady_ns();
+        let mut m = minimize::new(&spans);
+        let mut points: Vec<u128> = vec_new();
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut points, BUDGET*d);
+        assert vec_try_reserve(&mut costs, BUDGET);
+        let mut out = [0u64; 6];
+        for i in 0usize..BUDGET {
+            if !minimize::next(&mut m, &spans, &points, &costs, &mut out[0..2*d]) { break; }
+            for j in 0usize..d { vec_push(&mut points, point::get(&out, j)); }
+            let value = cost(family, &points[i*d..i*d+d], &center);
+            vec_push(&mut costs, value);
+            best = schedule::lower(best, value);
+            if minimize::stop(value, i+1, BUDGET, Some(threshold)) != 0 { break; }
+        }
+        let elapsed = os_steady_ns()-start;
+        let winner = schedule::winner(&costs);
+        assert costs[winner] == best && points.len() == costs.len()*d;
+        assert cost(family, &points[winner*d..winner*d+d], &center) == best;
+        if trial > 0 {
+            record(&mut adaptive, &mut search_ns, trial-1, costs.len(), best <= threshold, elapsed);
+        }
+        let mut calls = 0usize;
+        best = u128::MAX;
+        let before = os_steady_ns();
+        while calls < BUDGET && best > threshold {
+            for j in 0usize..d { x[j] = draw(&mut rng, span); }
+            best = schedule::lower(best, cost(family, &x, &center));
+            calls += 1;
+        }
+        let duration = os_steady_ns()-before;
+        if trial > 0 { record(&mut random, &mut draw_ns, trial-1, calls, best <= threshold, duration); }
+    }
+    report(family, true, threshold, &adaptive, &search_ns);
+    report(family, false, threshold, &random, &draw_ns);
+}
+
+fn arg(i: usize, expected: &[u8]) -> bool uses env {
+    let mut buf = [0u8; 32];
+    if os_arg(i, &mut buf) != expected.len() as i64 { return false; }
+    for j in 0usize..expected.len() { if buf[j] != expected[j] { return false; } }
+    true
+}
+
+fn main() -> u8 uses env, io, time, alloc {
+    let mut buf = [0u8; 32];
+    if os_arg(1, &mut buf) != -2 {
+        let single = os_arg(2, &mut buf) == -2;
+        if single && arg(1, b"--ranges") { ranges::run(); return 0; }
+        if arg(1, b"--landscapes") && (single || (arg(2, b"--times") && os_arg(3, &mut buf) == -2)) {
+            landscapes::run(!single, 8);
+            return 0;
+        }
+        if arg(1, b"--landscapes") && arg(2, b"--part") && os_arg(4, &mut buf) == -2
+            && os_arg(3, &mut buf) == 1 && buf[0] >= 48 && buf[0] <= 55 {
+            landscapes::run(false, (buf[0]-48) as usize);
+            return 0;
+        }
+        eprint_bytes(b"usage: minimize [--ranges | --landscapes [--times | --part 0..7]]\n");
+        return 2;
+    }
+    print_str("family,policy,at_most,cases,hits_8,hits_16,hits_32,hits_64,mean_calls,median_ns\n");
+    compare(0, 1, u128::MAX, 1u128 << 108);
+    compare(1, 3, WORD, 1u128 << 27);
+    compare(2, 2, WORD, 1u128 << 55);
+    compare(3, 1, WORD, 1u128 << 23);
+    compare(4, 1, WORD, 0);
+    0
+}

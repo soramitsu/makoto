@@ -1,0 +1,878 @@
+// The benchmark owns all objective parameters. Only the inclusive bounds,
+// charged inputs and measured costs cross the solver boundary.
+use real::abs;
+use real::add;
+use real::div;
+use real::f;
+use real::frac;
+use real::gt;
+use real::lt;
+use real::mag;
+use real::mul;
+use real::neg;
+use real::sqrt;
+use real::sub;
+use real::trunc;
+use history::word;
+
+const CAP: usize = 1024;
+const HALF: u64 = 0x3fe0000000000000;
+const ONE: u64 = 0x3ff0000000000000;
+const TWO: u64 = 0x4000000000000000;
+const FOUR: u64 = 0x4010000000000000;
+
+enum Family {
+    Sphere, Valley, Ridge, Wells, Ripple, RotatedRipple, Bend, Decoy, Steps,
+    Cliff, Sparse, Pairs, Absolute, Needle, Chebyshev, Ladder, Lunar, Groove,
+    Checker, Product, Saddle, Lock, Ring, Hash, Balance, Moguls, Shelf,
+    Craters, Cusp, Fence, Weave, Braid
+}
+
+enum Space { U8, U16, U32, U64, U128, Odd, Pin, Signed }
+enum Set { Tuning, Unseen, Signed, Fresh }
+
+struct Case {
+    group: Set,
+    family: Family,
+    space: Space,
+    axes: usize,
+    instance: usize,
+}
+
+fn family(i: usize) -> Family {
+    match i {
+        0 => Family::Sphere, 1 => Family::Valley, 2 => Family::Ridge, 3 => Family::Wells,
+        4 => Family::Ripple, 5 => Family::RotatedRipple, 6 => Family::Bend, 7 => Family::Decoy,
+        8 => Family::Steps, 9 => Family::Cliff, 10 => Family::Sparse, 11 => Family::Pairs,
+        12 => Family::Absolute, 13 => Family::Needle, 14 => Family::Chebyshev, 15 => Family::Ladder,
+        16 => Family::Lunar, 17 => Family::Groove, 18 => Family::Checker, 19 => Family::Product,
+        20 => Family::Saddle, 21 => Family::Lock, 22 => Family::Ring, 23 => Family::Hash,
+        24 => Family::Balance, 25 => Family::Moguls, 26 => Family::Shelf, 27 => Family::Craters,
+        28 => Family::Cusp, 29 => Family::Fence, 30 => Family::Weave, _ => Family::Braid,
+    }
+}
+
+fn space(group: Set, i: usize) -> Space {
+    if group == Set::Signed { return Space::Signed; }
+    if group == Set::Tuning {
+        return match i { 0 => Space::U32, 1 => Space::Odd, _ => Space::Pin };
+    }
+    if group == Set::Fresh {
+        return match i {
+            0 => Space::U8, 1 => Space::U32, 2 => Space::U128,
+            3 => Space::Odd, 4 => Space::Pin, _ => Space::Signed,
+        };
+    }
+    match i {
+        0 => Space::U8, 1 => Space::U16, 2 => Space::U32, 3 => Space::U64,
+        4 => Space::U128, 5 => Space::Odd, _ => Space::Pin,
+    }
+}
+
+fn seed(group: Set) -> u64 {
+    match group {
+        Set::Tuning => 7000000u64, Set::Unseen => 90000000u64,
+        Set::Signed => 123000000u64, Set::Fresh => 311000000u64,
+    }
+}
+
+fn unit(rng: &mut [u64]) -> u64 {
+    div(mag((word(&mut rng) >> 11) as u128), 0x4340000000000000)
+}
+
+// Draw both words for every coordinate, including pinned coordinates.
+fn below(rng: &mut [u64], maximum: u128) -> u128 {
+    let lo = word(&mut rng) as u128;
+    let pair = lo | ((word(&mut rng) as u128) << 64);
+    if maximum == u128::MAX { pair } else { pair % (maximum + 1) }
+}
+
+fn square(x: u64) -> u64 { mul(x, x) }
+
+fn norm2(z: &[u64]) -> u64 {
+    let mut total = 0u64;
+    for j in 0usize..z.len() { total = add(total, square(z[j])); }
+    total
+}
+
+fn direction(rng: &mut [u64], d: usize) -> Vec<u64> uses alloc {
+    let mut v: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut v, d);
+    for i in 0usize..d {
+        let a = unit(&mut rng);
+        let b = unit(&mut rng);
+        let c = unit(&mut rng);
+        vec_push(&mut v, sub(add(add(a, b), c), 0x3ff8000000000000));
+    }
+    let norm = sqrt(norm2(&v));
+    for j in 0usize..d { v[j] = div(v[j], norm); }
+    v
+}
+
+fn mask(bits: u32) -> u128 { u128::MAX >> (128 - bits) }
+
+fn maximum(kind: Space, j: usize, rng: &mut [u64]) -> u128 {
+    if kind == Space::Odd {
+        let top = 1u128 << (3 + ((word(&mut rng) % 124) as u32));
+        return top + below(&mut rng, top-1);
+    }
+    if kind == Space::Pin {
+        return match j%4 { 0 => 1000u128, 1 => mask(32), 2 => 1u128 << 53, _ => mask(64) };
+    }
+    if kind == Space::Signed { return mask(8u32 << ((j%5) as u32)); }
+    let bits = match kind {
+        Space::U8 => 8u32, Space::U16 => 16u32, Space::U32 => 32u32,
+        Space::U64 => 64u32, _ => 128u32,
+    };
+    mask(bits)
+}
+
+fn signed(x: u128, maximum: u128) -> i128 {
+    (x -% (maximum/2 + 1)) as% i128
+}
+
+struct Problem {
+    center: Vec<u64>,
+    scale: Vec<u64>,
+    u: Vec<u64>,
+    w: Vec<u64>,
+    order: Vec<usize>,
+    bowls: Vec<u64>,
+    salt: u64,
+    family: Family,
+    signed: bool,
+}
+
+fn problem(c: &Case, spans: &[u128], rng: &mut [u64]) -> Problem uses alloc {
+    let d = c.axes;
+    let mut center: Vec<u64> = vec_new();
+    let mut scale: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut center, 2*spans.len());
+    assert vec_try_reserve(&mut scale, spans.len());
+    for j in 0usize..spans.len() {
+        let x = below(&mut rng, spans[j]);
+        vec_push(&mut center, x as% u64);
+        vec_push(&mut center, (x >> 64) as u64);
+        vec_push(&mut scale, mag(spans[j]));
+    }
+    let u = direction(&mut rng, d);
+    let w = direction(&mut rng, d);
+    let mut order: Vec<usize> = vec_new();
+    let mut bowls: Vec<u64> = vec_new();
+    let mut salt = 0u64;
+    if c.family == Family::Pairs {
+        assert vec_try_reserve(&mut order, d);
+        for j in 0usize..d { vec_push(&mut order, j); }
+        for k in 1usize..d {
+            let j = d-k;
+            let pos = (word(&mut rng) as usize) % (j+1);
+            let saved = order[j];
+            order[j] = order[pos];
+            order[pos] = saved;
+        }
+    }
+    if c.family == Family::Hash { salt = word(&mut rng); }
+    if c.family == Family::Craters {
+        assert vec_try_reserve(&mut bowls, 6*(d+2));
+        // Six decoys with their own center, curvature and floor.
+        for i in 0usize..6 {
+            for j in 0usize..d {
+                let at = sub(mul(frac(8, 5), unit(&mut rng)), frac(4, 5));
+                vec_push(&mut bowls, at);
+            }
+            vec_push(&mut bowls, add(HALF, mul(f(3), unit(&mut rng))));
+            vec_push(&mut bowls, add(frac(1, 50), mul(frac(1, 10), unit(&mut rng))));
+        }
+    }
+    Problem { center: center, scale: scale, u: u, w: w, order: order, bowls: bowls,
+              salt: salt, family: c.family, signed: c.space == Space::Signed }
+}
+
+fn fraction(t: u64) -> u64 {
+    let a = abs(t);
+    let part = sub(a, mag(trunc(a)));
+    if lt(t, 0) && part != 0 { sub(ONE, part) } else { part }
+}
+
+fn wave(t: u64) -> u64 {
+    let x = fraction(t);
+    square(mul(mul(FOUR, x), sub(ONE, x)))
+}
+
+fn tent(t: u64) -> u64 {
+    let x = fraction(t);
+    mul(TWO, real::min(x, sub(ONE, x)))
+}
+
+fn dot(z: &[u64], v: &[u64]) -> u64 {
+    let mut total = 0u64;
+    for i in 0usize..z.len() { total = add(total, mul(z[i], v[i])); }
+    total
+}
+
+fn reflect(z: &mut [u64], v: &[u64]) {
+    let twice = mul(TWO, dot(&z, &v));
+    for i in 0usize..z.len() { z[i] = sub(z[i], mul(twice, v[i])); }
+}
+
+fn distance(z: &[u64], v: &[u64], shift: u64) -> u64 {
+    let mut total = 0u64;
+    for i in 0usize..z.len() {
+        let center = if v[i] >> 63 == 0 { shift } else { neg(shift) };
+        total = add(total, square(sub(z[i], center)));
+    }
+    total
+}
+
+fn total_abs(z: &[u64]) -> u64 {
+    let mut total = 0u64;
+    for i in 0usize..z.len() { total = add(total, abs(z[i])); }
+    total
+}
+
+// Keep each multiplication and sum in the objective's prescribed order.
+// This includes left-associated products in the narrow valley and saddle.
+fn tuning(p: &Problem, z: &mut [u64]) -> u64 {
+    let kind = p.family;
+    let d = z.len();
+    let n = f(d);
+    let mut total = 0u64;
+    if kind == Family::Sphere { return norm2(&z); }
+    if kind == Family::Absolute {
+        for j in 0usize..d { total = add(total, mul(abs(z[j]), f(1 + j%5))); }
+    } else if kind == Family::Valley {
+        reflect(&mut z, &p.u);
+        reflect(&mut z, &p.w);
+        let width = real::max(ONE, sub(n, ONE));
+        let k = f(999);
+        for j in 0usize..d {
+            let t = div(f(j), width);
+            let weight = add(ONE, mul(k, mul(square(t), t)));
+            total = add(total, mul(square(z[j]), weight));
+        }
+    } else if kind == Family::Ridge {
+        for j in 1usize..d { total = add(total, abs(sub(z[j-1], z[j]))); }
+        total = add(total_abs(&z), mul(f(8), total));
+    } else if kind == Family::Wells {
+        for j in 0usize..d {
+            let x = fraction(z[j]);
+            let mut closest = ONE;
+            for i in 0usize..4 {
+                let gap = abs(sub(x, div(f(i), FOUR)));
+                let value = add(real::min(gap, sub(ONE, gap)), frac(i, 128));
+                closest = real::min(closest, value);
+            }
+            total = add(total, closest);
+        }
+    } else if kind == Family::Ripple || kind == Family::RotatedRipple {
+        if kind == Family::RotatedRipple { reflect(&mut z, &p.u); }
+        let height = frac(1, 20);
+        let rate = f(5);
+        for j in 0usize..d {
+            total = add(total, add(square(z[j]), mul(height, wave(mul(rate, z[j])))));
+        }
+    } else if kind == Family::Bend {
+        let k = f(100);
+        for j in 1usize..d {
+            let a = add(ONE, mul(TWO, z[j-1]));
+            let b = add(ONE, mul(TWO, z[j]));
+            let gap = sub(b, square(a));
+            total = add(total, add(mul(mul(k, gap), gap), square(sub(a, ONE))));
+        }
+    } else if kind == Family::Decoy {
+        let near = div(mul(norm2(&z), f(6)), n);
+        let far = distance(&z, &p.u, frac(3, 5));
+        total = real::min(near, add(frac(2, 25), div(far, n)));
+    } else if kind == Family::Steps {
+        reflect(&mut z, &p.u);
+        let rate = f(8);
+        for j in 0usize..d { total = add(total, square(mag(trunc(mul(rate, abs(z[j])))))); }
+    } else if kind == Family::Cliff {
+        let toll = if lt(dot(&z, &p.u), 0) { div(n, FOUR) } else { 0u64 };
+        total = add(total_abs(&z), toll);
+    } else if kind == Family::Sparse {
+        let mut sum = 0u64;
+        for j in 0usize..3 {
+            if j >= d { break; }
+            let a = z[(j*7+1)%d];
+            total = add(total, add(square(a), mul(frac(3, 100), wave(mul(FOUR, a)))));
+            sum = add(sum, a);
+        }
+        total = add(total, mul(FOUR, square(sum)));
+    } else if kind == Family::Pairs {
+        let height = frac(1, 10);
+        for j in 0usize..(d+1)/2 {
+            let a = z[p.order[2*j]];
+            if 2*j+1 == d {
+                total = add(total, abs(a));
+            } else {
+                let b = z[p.order[2*j+1]];
+                let gap = sub(a, b);
+                let base = add(mul(abs(add(a, b)), f(6)), mul(abs(gap), HALF));
+                total = add(total, add(base, mul(height, wave(mul(f(3), gap)))));
+            }
+        }
+    } else {
+        assert kind == Family::Needle;
+        for j in 0usize..d { if abs(z[j]) != 0 { return ONE; } }
+    }
+    total
+}
+
+fn unseen(p: &Problem, z: &mut [u64]) -> u64 {
+    let d = z.len();
+    let n = f(d);
+    let kind = p.family;
+    let mut total = 0u64;
+    if kind == Family::Chebyshev {
+        for j in 0usize..d { total = real::max(total, abs(z[j])); }
+    } else if kind == Family::Ladder {
+        let scale = frac(37, 100);
+        let weight = frac(3, 5);
+        for j in 0usize..d {
+            let k = add(f(2 + j%4), mul(scale, f(j%3)));
+            total = add(total, add(mul(weight, abs(z[j])), div(tent(mul(k, z[j])), FOUR)));
+        }
+    } else if kind == Family::Lunar {
+        let height = frac(1, 25);
+        let rate = f(6);
+        for j in 0usize..d { total = add(total, mul(height, tent(mul(rate, z[j])))); }
+        let far = distance(&z, &p.w, HALF);
+        let decoy = add(mul(far, frac(4, 5)), mul(frac(3, 50), n));
+        total = add(total, real::min(mul(norm2(&z), FOUR), decoy));
+    } else if kind == Family::Groove {
+        reflect(&mut z, &p.u);
+        let h = z[0];
+        let center = mul(mul(HALF, h), h);
+        let k = f(5);
+        for j in 1usize..d { total = add(total, mul(k, abs(sub(z[j], center)))); }
+        total = add(total, abs(h));
+    } else if kind == Family::Checker {
+        let mut odd = false;
+        let k = f(6);
+        for j in 0usize..d {
+            let x = add(mul(z[j], k), HALF);
+            let raw = trunc(abs(x));
+            if raw%2 != 0 { odd = !odd; }
+            if lt(x, 0) && abs(x) != mag(raw) { odd = !odd; }
+        }
+        let toll = if odd { mul(frac(3, 100), n) } else { 0u64 };
+        total = add(norm2(&z), toll);
+    } else if kind == Family::Product {
+        let root = sqrt(n);
+        let k = f(6);
+        let mut product = ONE;
+        for j in 0usize..d {
+            let ridge = div(mul(mul(k, z[j]), z[j]), root);
+            product = mul(product, div(ONE, add(ONE, ridge)));
+        }
+        total = sub(ONE, product);
+    } else if kind == Family::Saddle {
+        reflect(&mut z, &p.w);
+        reflect(&mut z, &p.u);
+        let mut sum = 0u64;
+        let scale = f(30);
+        for j in 0usize..d {
+            let a = z[j];
+            let k = f(1 + (j%6)*8);
+            let quartic = mul(mul(mul(mul(scale, a), a), a), a);
+            total = add(total, add(mul(mul(k, a), a), quartic));
+            sum = add(sum, a);
+        }
+        total = add(total, mul(mul(f(10), sum), sum));
+    } else if kind == Family::Lock {
+        let threshold = frac(3, 25);
+        for j in 0usize..d {
+            let gap = abs(z[j]);
+            if !lt(gap, threshold) { return add(f(d-j), gap); }
+            total = add(total, gap);
+        }
+        total = div(total, n);
+    } else if kind == Family::Ring {
+        let radius = frac(2, 5);
+        for j in 0usize..d { total = add(total, square(sub(z[j], mul(radius, p.u[j])))); }
+        total = add(mul(f(6), abs(sub(sqrt(total), radius))), sqrt(norm2(&z)));
+    } else {
+        assert kind == Family::Hash;
+        let mut rng = [p.salt];
+        let mut sum = 0u64;
+        let mut nonzero = false;
+        for j in 0usize..d {
+            if abs(z[j]) != 0 { nonzero = true; }
+            rng[0] = rng[0] ^ z[j];
+            sum = sum ^ word(&mut rng);
+        }
+        if nonzero { total = add(HALF, div(mag((sum >> 12) as u128), 0x4330000000000000)); }
+    }
+    total
+}
+
+fn fresh(p: &Problem, z: &mut [u64]) -> u64 {
+    let d = z.len();
+    let n = f(d);
+    let kind = p.family;
+    let mut total = 0u64;
+    if kind == Family::Balance {
+        total = add(mul(f(12), abs(dot(&z, &p.u))), div(total_abs(&z), n));
+    } else if kind == Family::Moguls {
+        let mut bumps = ONE;
+        let height = frac(7, 10);
+        for j in 0usize..d { bumps = mul(bumps, sub(ONE, mul(height, wave(mul(FOUR, z[j]))))); }
+        total = add(mul(TWO, norm2(&z)), mul(frac(2, 5), sub(ONE, bumps)));
+    } else if kind == Family::Shelf {
+        let mut highest = 0u64;
+        let mut second = 0u64;
+        for j in 0usize..d {
+            let a = abs(z[j]);
+            if gt(a, highest) { second = highest; highest = a; }
+            else { second = real::max(second, a); }
+        }
+        let level = mag(trunc(mul(f(7), highest)));
+        let next = mag(trunc(mul(f(7), second)));
+        total = add(add(level, mul(HALF, next)), mul(frac(1, 10), add(highest, second)));
+    } else if kind == Family::Craters {
+        total = div(mul(TWO, norm2(&z)), n);
+        for i in 0usize..6 {
+            let base = i*(d+2);
+            let mut r = 0u64;
+            for j in 0usize..d { r = add(r, square(sub(z[j], p.bowls[base+j]))); }
+            let decoy = add(div(mul(p.bowls[base+d], r), n), p.bowls[base+d+1]);
+            total = real::min(total, decoy);
+        }
+    } else if kind == Family::Cusp {
+        reflect(&mut z, &p.w);
+        for j in 0usize..d { total = add(total, sqrt(abs(z[j]))); }
+    } else if kind == Family::Fence {
+        let mut broken = 0usize;
+        let limit = frac(3, 20);
+        for j in 1usize..d { if gt(sub(z[j-1], z[j]), limit) { broken += 1; } }
+        total = add(total_abs(&z), mul(HALF, f(broken)));
+    } else if kind == Family::Weave {
+        for j in 0usize..d {
+            let shift = mul(mul(TWO, z[(j+1)%d]), z[(j+2)%d]);
+            total = add(total, square(add(z[j], shift)));
+        }
+        total = add(total, mul(frac(1, 50), norm2(&z)));
+    } else {
+        assert kind == Family::Braid;
+        let k = f(3);
+        for j in 1usize..d { total = add(total, tent(mul(k, add(z[j-1], z[j])))); }
+        total = add(mul(frac(3, 10), total), total_abs(&z));
+    }
+    total
+}
+
+fn cost(p: &Problem, spans: &[u128], x: &[u64]) -> u128 {
+    let mut z = [0u64; 128];
+    let mut d = 0usize;
+    for j in 0usize..spans.len() {
+        if spans[j] == 0 { continue; }
+        let at = point::get(&x, j);
+        let center = point::get(&p.center, j);
+        let mut diff = 0u64;
+        if p.signed {
+            let a = signed(at, spans[j]);
+            let b = signed(center, spans[j]);
+            diff = if a < b { neg(mag((b as% u128) -% (a as% u128))) }
+                   else { mag((a as% u128) -% (b as% u128)) };
+        } else {
+            diff = real::delta(at, center);
+        }
+        z[d] = div(diff, p.scale[j]);
+        d += 1;
+    }
+    assert d == p.u.len();
+    let kind = p.family;
+    let mut value = 0u64;
+    if kind == Family::Balance || kind == Family::Moguls || kind == Family::Shelf ||
+       kind == Family::Craters || kind == Family::Cusp || kind == Family::Fence ||
+       kind == Family::Weave || kind == Family::Braid {
+        value = fresh(&p, &mut z[0..d]);
+    } else if kind == Family::Chebyshev || kind == Family::Ladder || kind == Family::Lunar ||
+       kind == Family::Groove || kind == Family::Checker || kind == Family::Product ||
+       kind == Family::Saddle || kind == Family::Lock || kind == Family::Ring || kind == Family::Hash {
+        value = unseen(&p, &mut z[0..d]);
+    } else {
+        value = tuning(&p, &mut z[0..d]);
+    }
+    trunc(mul(value, 0x4590000000000000))
+}
+
+// The summary has an exact integer prefix followed by the running minimum
+// as a fraction of the first measurement in scientific notation.
+fn number(out: &mut Vec<u8>, value: u128) uses alloc {
+    let mut data = [0u8; 39];
+    let mut n = value;
+    let mut start = data.len();
+    for i in 0usize..39 {
+        start -= 1;
+        data[start] = 48 + ((n%10) as u8);
+        n = n/10;
+        if n == 0 { break; }
+    }
+    vec_extend_from_slice(&mut out, &data[start..39]);
+}
+
+fn ratio(out: &mut Vec<u8>, cost: u128, first: u128) uses alloc {
+    if cost == 0 { vec_extend_from_slice(&mut out, b"0.000e0"); return; }
+    // Multiply the exact binary significand by ten until there are four
+    // whole digits. Its largest possible shift is 180 for a u128 ratio.
+    let bits = div(mag(cost), mag(first));
+    let shift = 1075 - ((bits >> 52) as u32);
+    let mut lo = ((bits & 0xfffffffffffff) | 0x10000000000000) as u128;
+    let mut hi = 0u128;
+    let mut exponent = 0usize;
+    let mut digits = 0u128;
+    for i in 1usize..44 {
+        lo *= 10;
+        hi = hi*10 + (lo >> 64);
+        lo = lo & (u64::MAX as u128);
+        digits = if shift >= 64 { hi >> (shift-64) }
+                 else { (hi << (64-shift)) | (lo >> shift) };
+        if digits >= 1000 {
+            exponent = i-3;
+            break;
+        }
+    }
+    assert digits >= 1000 && digits < 10000;
+    // Round once, to nearest with ties to even. A carry changes the exponent.
+    let word = if shift > 64 { hi } else { lo };
+    let width = if shift > 64 { shift-64 } else { shift };
+    let rem = word & ((1u128 << width)-1);
+    let half = 1u128 << (width-1);
+    let sticky = shift > 64 && lo != 0;
+    if rem > half || (rem == half && (sticky || digits%2 == 1)) { digits += 1; }
+    if digits == 10000 { digits = 1000; exponent -= 1; }
+    vec_push(&mut out, 48u8 + ((digits/1000) as u8));
+    vec_push(&mut out, 46u8);
+    vec_push(&mut out, 48u8 + ((digits/100%10) as u8));
+    vec_push(&mut out, 48u8 + ((digits/10%10) as u8));
+    vec_push(&mut out, 48u8 + ((digits%10) as u8));
+    vec_push(&mut out, 101u8);
+    if exponent > 0 { vec_push(&mut out, 45u8); }
+    number(&mut out, exponent as u128);
+}
+
+fn summary(costs: &[u128]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut out, 128 + 18*costs.len());
+    let initial = costs[0];
+    let mut best = u128::MAX;
+    let targets = [initial/2, initial/10, initial/100];
+    let mut at = [0usize; 3];
+    for i in 0usize..costs.len() {
+        if costs[i] < best { best = costs[i]; }
+        for k in 0usize..3 {
+            if at[k] == 0 && costs[i] <= targets[k] { at[k] = i+1; }
+        }
+    }
+    number(&mut out, costs.len() as u128);
+    vec_push(&mut out, 44u8);
+    number(&mut out, initial);
+    vec_push(&mut out, 44u8);
+    number(&mut out, best);
+    for k in 0usize..3 {
+        vec_push(&mut out, 44u8);
+        if at[k] != 0 { number(&mut out, at[k] as u128); }
+    }
+    vec_push(&mut out, 44u8);
+    best = u128::MAX;
+    for i in 0usize..costs.len() {
+        if costs[i] < best {
+            if best != u128::MAX { vec_push(&mut out, 32u8); }
+            best = costs[i];
+            number(&mut out, (i+1) as u128);
+            vec_push(&mut out, 58u8);
+            ratio(&mut out, best, initial);
+        }
+    }
+    out
+}
+
+fn prefix(c: &Case) uses io {
+    match c.group {
+        Set::Tuning => print_bytes(b"tuning,"), Set::Unseen => print_bytes(b"unseen,"),
+        Set::Signed => print_bytes(b"signed,"), Set::Fresh => print_bytes(b"fresh,"),
+    }
+    match c.family {
+        Family::Sphere => print_bytes(b"sphere,"), Family::Valley => print_bytes(b"valley,"),
+        Family::Ridge => print_bytes(b"ridge,"), Family::Wells => print_bytes(b"wells,"),
+        Family::Ripple => print_bytes(b"ripple,"), Family::RotatedRipple => print_bytes(b"rripple,"),
+        Family::Bend => print_bytes(b"bend,"), Family::Decoy => print_bytes(b"decoy,"),
+        Family::Steps => print_bytes(b"steps,"), Family::Cliff => print_bytes(b"cliff,"),
+        Family::Sparse => print_bytes(b"sparse,"), Family::Pairs => print_bytes(b"pairs,"),
+        Family::Absolute => print_bytes(b"abs,"), Family::Needle => print_bytes(b"needle,"),
+        Family::Chebyshev => print_bytes(b"chebyshev,"), Family::Ladder => print_bytes(b"ladder,"),
+        Family::Lunar => print_bytes(b"lunar,"), Family::Groove => print_bytes(b"groove,"),
+        Family::Checker => print_bytes(b"checker,"), Family::Product => print_bytes(b"product,"),
+        Family::Saddle => print_bytes(b"saddle,"), Family::Lock => print_bytes(b"lock,"),
+        Family::Ring => print_bytes(b"ring,"), Family::Hash => print_bytes(b"hash,"),
+        Family::Balance => print_bytes(b"balance,"), Family::Moguls => print_bytes(b"moguls,"),
+        Family::Shelf => print_bytes(b"shelf,"), Family::Craters => print_bytes(b"craters,"),
+        Family::Cusp => print_bytes(b"cusp,"), Family::Fence => print_bytes(b"fence,"),
+        Family::Weave => print_bytes(b"weave,"), Family::Braid => print_bytes(b"braid,"),
+    }
+    match c.space {
+        Space::U8 => print_bytes(b"u8,"), Space::U16 => print_bytes(b"u16,"),
+        Space::U32 => print_bytes(b"u32,"), Space::U64 => print_bytes(b"u64,"),
+        Space::U128 => print_bytes(b"u128,"), Space::Odd => print_bytes(b"odd,"),
+        Space::Pin => print_bytes(b"pin,"), Space::Signed => print_bytes(b"signed,"),
+    }
+    print_uint(c.axes as u64);
+    print_bytes(b",");
+    print_uint((c.instance+1) as u64);
+    print_bytes(b",");
+}
+
+fn start(c: &Case) -> u64 {
+    let i = c.instance as u64;
+    let n = c.axes as u64;
+    if c.group == Set::Tuning { return seed(c.group) + i*1009 + n; }
+    (seed(c.group) + i*7919 + n) ^ 0x5eed0ff5e7
+}
+
+// The dimension in the report counts only movable coordinates.
+fn bounds(c: &Case, rng: &mut [u64], packed: &mut [u64]) -> usize {
+    let mut width = 0usize;
+    for j in 0usize..c.axes {
+        point::set(&mut packed, width, maximum(c.space, j, &mut rng));
+        width += 1;
+        if c.space == Space::Pin && j%3 == 0 {
+            point::set(&mut packed, width, 0);
+            width += 1;
+        }
+    }
+    width
+}
+
+fn midpoint(spans: &[u128], x: &mut [u64]) {
+    for j in 0usize..spans.len() { point::set(&mut x, j, spans[j]/2 + spans[j]%2); }
+}
+
+fn trial(c: &Case, times: bool) uses alloc, io, time {
+    let mut rng = [start(&c)];
+    let mut packed = [0u64; 342];
+    let width = bounds(&c, &mut rng, &mut packed);
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, width);
+    for j in 0usize..width { vec_push(&mut spans, point::get(&packed, j)); }
+    let p = problem(&c, &spans, &mut rng);
+    // A short search may start and finish on the same clock tick. The
+    // paired timing reader requires a positive measured interval. Repeat
+    // the complete deterministic search instead of rounding up a zero.
+    for retry in 0usize..64 {
+        if measure(&c, &p, &spans, times) { return; }
+    }
+    assert false;
+}
+
+fn measure(c: &Case, p: &Problem, spans: &[u128], times: bool) -> bool uses alloc, io, time {
+    let width = spans.len();
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, 2*width);
+    for j in 0usize..2*width { vec_push(&mut out, 0u64); }
+    let mut ceiling: Option<u128> = None;
+    let mut before = 0i64;
+    if times {
+        midpoint(&spans, &mut out);
+        ceiling = Some(cost(&p, &spans, &out)/10);
+        before = os_steady_ns();
+        assert before >= 0;
+    }
+    let mut search = minimize::new(&spans);
+    let mut inputs: Vec<u128> = vec_new();
+    let mut adaptive: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut inputs, width*CAP);
+    assert vec_try_reserve(&mut adaptive, CAP);
+    for i in 0usize..CAP {
+        if !minimize::next(&mut search, &spans, &inputs, &adaptive, &mut out) { break; }
+        let value = cost(&p, &spans, &out);
+        for j in 0usize..width { vec_push(&mut inputs, point::get(&out, j)); }
+        vec_push(&mut adaptive, value);
+        if minimize::stop(value, i+1, CAP, ceiling) != 0 { break; }
+    }
+    if times {
+        let finish = os_steady_ns();
+        assert finish >= before;
+        if finish == before { return false; }
+        prefix(&c);
+        print_uint(adaptive.len() as u64);
+        print_bytes(b",");
+        print_int(finish-before);
+        println();
+        return true;
+    }
+    if adaptive[0] == 0 { return true; }
+    // Give random search the same charged midpoint, followed by independent
+    // draws with replacement, even after a zero.
+    let mut rng = [!(seed(c.group) + (c.instance as u64)) ^ ((c.axes as u64) << 32)];
+    point::copy(&inputs, 0, &mut out);
+    let mut random: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut random, CAP);
+    for i in 0usize..CAP {
+        vec_push(&mut random, cost(&p, &spans, &out));
+        for j in 0usize..width { point::set(&mut out, j, below(&mut rng, spans[j])); }
+    }
+    let a = summary(&adaptive);
+    let b = summary(&random);
+    prefix(&c);
+    print_bytes(b"Makoto,");
+    print_bytes(&a);
+    println();
+    prefix(&c);
+    print_bytes(b"Random,");
+    print_bytes(&b);
+    println();
+    true
+}
+
+fn group(index: usize) -> Set {
+    match index { 0 => Set::Tuning, 1 => Set::Unseen, 2 => Set::Signed, _ => Set::Fresh }
+}
+
+fn first_family(group: Set) -> usize {
+    match group { Set::Unseen => 14usize, Set::Fresh => 24usize, _ => 0usize }
+}
+
+fn end_family(group: Set) -> usize {
+    match group { Set::Tuning => 14usize, Set::Fresh => 32usize, _ => 24usize }
+}
+
+fn spaces(group: Set) -> usize {
+    match group { Set::Tuning => 3usize, Set::Unseen => 7usize, Set::Signed => 1usize, Set::Fresh => 6usize }
+}
+
+fn axes(group: Set, i: usize) -> usize {
+    let tuning = [2usize, 4, 6, 8, 12, 24, 48, 96];
+    let unseen = [2usize, 3, 5, 8, 10, 16, 32, 64, 128];
+    let signed = [3usize, 7, 14, 28, 56];
+    let fresh = [2usize, 3, 4, 6, 9, 13, 20, 40, 100];
+    match group { Set::Tuning => tuning[i], Set::Unseen => unseen[i],
+                  Set::Signed => signed[i], Set::Fresh => fresh[i] }
+}
+
+// Part eight selects the complete stream. The offline comparison can
+// distribute contiguous ranges to workers and concatenate in case order.
+pub fn run(times: bool, part: usize) uses alloc, io, time {
+    assert part <= 8 && (!times || part == 8);
+    if times { print_bytes(b"set,family,space,axes,instance,calls,ns\n"); }
+    else if part == 8 || part == 0 {
+        print_bytes(b"set,family,space,axes,instance,solver,calls,initial,best,n50,n90,n99,curve\n");
+    }
+    let mut ordinal = 0usize;
+    for index in 0usize..4 {
+        let g = group(index);
+        if times && g == Set::Tuning { continue; }
+        let counts = [8usize, 9, 5, 9];
+        let instances = if g == Set::Signed { 4usize } else { 3usize };
+        for k in first_family(g)..end_family(g) {
+            for a in 0usize..counts[index] {
+                for s in 0usize..spaces(g) {
+                    for i in 0usize..instances {
+                        let worker = ordinal*8/4674;
+                        ordinal += 1;
+                        if part != 8 && part != worker { continue; }
+                        let c = Case { group: g, family: family(k), space: space(g, s),
+                                       axes: axes(g, a), instance: i };
+                        trial(&c, times);
+                    }
+                }
+            }
+        }
+    }
+    assert ordinal == (if times { 3666usize } else { 4674usize });
+}
+
+#[test]
+fn signed_offsets_cover_each_type_in_order() {
+    let widths = [8u32, 64, 128];
+    for j in 0usize..3 {
+        let maximum = mask(widths[j]);
+        let high = (maximum/2) as i128;
+        assert signed(0, maximum) == -1i128-high;
+        assert signed(maximum/2+1, maximum) == 0;
+        assert signed(maximum, maximum) == high;
+    }
+}
+
+#[test]
+fn signed_costs_and_trials_equal_their_ordered_offsets() uses alloc {
+    let c = Case { group: Set::Signed, family: Family::Ripple, space: Space::Signed, axes: 7, instance: 0 };
+    let mut rng = [start(&c)];
+    let mut packed = [0u64; 14];
+    let width = bounds(&c, &mut rng, &mut packed);
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, width);
+    for j in 0usize..width { vec_push(&mut spans, point::get(&packed, j)); }
+    let mut p = problem(&c, &spans, &mut rng);
+    let mut direct = minimize::new(&spans);
+    let mut offsets = minimize::new(&spans);
+    let mut a = [0u64; 14];
+    let mut b = [0u64; 14];
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut points, 200*width);
+    assert vec_try_reserve(&mut costs, 200);
+    for i in 0usize..200 {
+        assert minimize::next(&mut direct, &spans, &points, &costs, &mut a);
+        assert minimize::next(&mut offsets, &spans, &points, &costs, &mut b);
+        assert a == b;
+        p.signed = true;
+        let value = cost(&p, &spans, &a);
+        p.signed = false;
+        assert value == cost(&p, &spans, &b);
+        vec_push(&mut costs, value);
+        for j in 0usize..width { vec_push(&mut points, point::get(&a, j)); }
+        if value == 0 { break; }
+    }
+}
+
+#[test]
+fn every_problem_has_a_hidden_zero_and_a_costly_start() uses alloc {
+    for index in 0usize..4 {
+        let g = group(index);
+        for k in first_family(g)..end_family(g) {
+            for s in 0usize..spaces(g) {
+                let c = Case { group: g, family: family(k), space: space(g, s), axes: 5, instance: 1 };
+                let mut rng = [start(&c)];
+                let mut packed = [0u64; 14];
+                let width = bounds(&c, &mut rng, &mut packed);
+                let mut spans: Vec<u128> = vec_new();
+                assert vec_try_reserve(&mut spans, width);
+                for j in 0usize..width { vec_push(&mut spans, point::get(&packed, j)); }
+                let p = problem(&c, &spans, &mut rng);
+                midpoint(&spans, &mut packed);
+                let first = cost(&p, &spans, &packed);
+                // The shell radius can round by one part in 2^52.
+                assert first > 0 && cost(&p, &spans, &p.center) <= first >> 40;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_summary_counts_the_first_inclusive_hit() uses alloc {
+    let values = [100u128, 120, 50, 60, 1];
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut costs, 5);
+    for i in 0usize..5 { vec_push(&mut costs, values[i]); }
+    let actual = summary(&costs);
+    let expected = b"5,100,1,3,5,5,1:1.000e0 3:5.000e-1 5:1.000e-2";
+    assert actual.len() == expected.len();
+    for i in 0usize..expected.len() { assert actual[i] == expected[i]; }
+}
+
+#[test]
+fn curves_round_ties_to_even_and_keep_the_full_exponent() uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut out, 80);
+    ratio(&mut out, 0, 9);
+    ratio(&mut out, 1, u128::MAX);
+    ratio(&mut out, 1, 32);
+    ratio(&mut out, 1, 128);
+    ratio(&mut out, 3, 128);
+    ratio(&mut out, 99999, 100000);
+    let expected = b"0.000e02.939e-393.125e-27.812e-32.344e-21.000e0";
+    assert out.len() == expected.len();
+    for i in 0usize..expected.len() { assert out[i] == expected[i]; }
+}

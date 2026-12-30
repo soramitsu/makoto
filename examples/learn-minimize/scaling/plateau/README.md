@@ -16,7 +16,7 @@ closed 50% on call 455 and 77.45% by call 4,096.
 
 The four cases came from the [previous study](../stalls/README.md).
 We used their trajectories to develop the new checks and select
-existing probe scales. The [optimizer](../../../../crates/makoto-learn/src/minimize/block.rs)
+existing probe scales. The [optimizer](../../../../selfhost/learn/schedule.mkt)
 uses the search history and input ranges. It receives no instance
 numbers, function names or benchmark optima. Changing the budget
 preserves the prefix of the search.
@@ -121,12 +121,16 @@ when the cost is satisfactory.
 
 ### Did returning the model cost much of the saving?
 
-We also passed an explicit cost ceiling to the [native API](target.rs)
-and timed the complete call in a [separate experiment](../target_time.sh).
+The archived experiment passed an explicit cost ceiling to the Rust
+optimizer and timed the complete call. The [timing script](../target_time.sh)
+now runs the [Makoto solver](../coco/solver.mkt) with
+`--study plateau --previous stalls --current plateau`. Live reruns
+produce new measurements.
+
 The [Makoto driver](../timing/src/main.mkt) schedules the pairs, computes
 the ceiling and checks the charged calls, return value and first hit
-against the replay. The live adapter connects both Rust solvers to COCO.
-With `kamotsu` on PATH, run `sh ../target_time.sh --archive target.csv.gz`
+against the replay. With the self-hosted seed available, run
+`sh ../target_time.sh --archive target.csv.gz`
 from this directory to check the saved timings and report median return
 times, ratios and faster pairs. Run `sh ../timing/check.sh` to check all
 16 archived study schedules and 32 timing reports without installing COCO.
@@ -220,9 +224,12 @@ for each row, without a variable index into the pair. Mixed or larger
 spans retain the full-width path. Observations, costs and keys remain
 128-bit values.
 
-The [native harness](../overhead.rs) replays ten recorded Weierstrass
-cost streams and evaluates ten live shifted quadratics. Before timing
-it checks identical proposals and costs through call 256. We pooled
+The table reports the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark replayed ten recorded Weierstrass cost streams and
+evaluated ten live shifted quadratics. Before timing it checked
+identical proposals and costs through call 256. We pooled
 [six](overhead.csv.gz) [runs](overhead-repeat.csv.gz)
 ([3](overhead-3.csv.gz), [4](overhead-4.csv.gz), [5](overhead-5.csv.gz),
 [6](overhead-6.csv.gz)). Each entry is the median updated-to-previous
@@ -321,58 +328,39 @@ scaled hits on each version.
 
 ## Reproduce
 
-Start in `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
-uses Kamotsu, gzip and shell utilities. Live measurements used Python 3.12,
-rustc 1.95.0 and the [pinned dependencies](../requirements.txt).
-The [reverse patch](previous.patch) restores the baseline optimizer
-from the version measured here.
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`stalls` and `plateau`.
 
 ```sh
 ./study.sh plateau
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-# Restore the optimizer and its baseline in a disposable tree.
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -p1 < ridge6/previous.patch
-patch -d "$src" -p1 < bend8/previous.patch
-patch -d "$src" -p1 < trough7/previous.patch
-patch -d "$src" -p1 < horizon5/previous.patch
-patch -d "$src" -p1 < range14/previous.patch
-patch -d "$src" -p1 < reconsider/previous.patch
-patch -d "$src" -p1 < crossing/previous.patch
-patch -d "$src" -p1 < fourlate/previous.patch
-patch -d "$src" -p1 < ninth/previous.patch
-patch -d "$src" -p1 < twins/previous.patch
-patch -d "$src" -p1 < sweep/previous.patch
-patch -d "$src" -p1 < rescue/previous.patch
-patch -d "$src" -p1 < rebound/previous.patch
-patch -d "$src" -p1 < recall/previous.patch
-patch -d "$src" -p1 < turns/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -p1 < plateau/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R plateau stalls "$runner/"
-"$runner/study.sh" plateau --replay "$old"
+./study.sh plateau --replay stalls
 ```
 
-| Optimizer source | SHA-256 |
+The original measurements used Python 3.12 and rustc 1.95.0.
+
+Run [`bash plateau/reproduce.sh`](reproduce.sh) in the same environment.
+It launches batches sequentially and audits the results in a new
+temporary directory.
+
+The script runs both broader switches with `plateau-broad`.
+Some archived studies ran concurrently, so host load and absolute
+times will differ.
+
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Both versions of minimize.rs | `1fc66f31810c51936a649c1a13fe37b7c4c403713c8b06b3e0754cc698b923cf` |
 | Previous minimize/block.rs | `262530daea8f0e9d81e2d0e07031ec21e115c63a5f0caf6595ea4c0578b9e23d` |
 | Updated minimize/block.rs | `d6ca0ff16cd2dff94a8529d0497effc2f4f57a5545ae89da5fb3d06088dc4d37` |
-
-To regenerate all trials, run `bash plateau/reproduce.sh` from the same
-directory and environment. The [script](reproduce.sh) stages both optimizer
-versions and the two broader experimental rules in a temporary directory.
-It runs the studies sequentially. Some of the archived studies ran
-concurrently, so load and absolute times will differ.

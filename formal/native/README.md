@@ -10,16 +10,20 @@ The Darwin build retains a deterministic linker UUID, sets the install name to `
 
 On Darwin arm64, use the compiler and Kamotsu build that produced the Ofuda, the signed library checkout, Apple Clang, Python 3.11 or newer, and the Lean toolchain pinned by the repository. Build the Lean libraries with `(cd formal/lean && lake build Makoto Makoto.Crc64Fold Makoto.NativeLoops Makoto.SourceAudit Makoto.Utf8Pairs)`. The [Norito source verification guide](https://github.com/soramitsu/makoto-norito/blob/00df954352c51397df1f71b945fa8a89d22876c5/README.md) gives the commands for producing the certificate and Core artifact.
 
-Run the following at the Makoto repository root. Set `compiler` and `kamotsu` to the archived executables for the certificate you are reproducing.
+Run the following at the Makoto repository root. Set `compiler` and
+`kamotsu` to the archived executables for the certificate you are
+reproducing. Set `benchmarks` to the directory containing the original
+String benchmark images, Core and logs for this qualification. The
+[current driver](../../examples/norito/benchmark/typed.md) uses an
+independent Makoto reference. Its executable and comparison timings have
+a different identity.
 
 ```sh
 work=target/norito-native
 compiler=/path/to/archived/makotoc
 kamotsu=/path/to/archived/kamotsu
 sh formal/native/linked_library.sh --compiler "$compiler" --out "$work/rebuild"
-python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito-conformance \
-  --archived-compiler "$compiler" --processes 7 --samples 31 --mib 4 --prevalidated-sweep \
-  --save-binary "$work/string-benchmark" 2>&1 | tee "$work/string.log"
+cp "$benchmarks/string-benchmark" "$benchmarks/string.log" "$work/"
 sh formal/native/norito.sh verify --compiler "$compiler" --kamotsu "$kamotsu" \
   --image "$work/rebuild/library.dylib" --benchmark-image "$work/string-benchmark" \
   --benchmark-log "$work/string.log" --require-entries --out "$work/verified"
@@ -363,11 +367,8 @@ formal/native/reconciliation/replay/test.sh
 The separately linked release benchmark inlines the prefix write. Its native verifier checks all 64-bit input sizes, capacities and alignments, then checks eight success partitions and both rejection paths against the exact timed executable. It follows the actual stores of each compact-prefix byte, all header fields and the final CRC, and verifies the hardware CRC-and-copy helper. Every admitted path returns. Successful encodes execute at most 299 caller instructions and one or two terminating CRC calls. Rejections take at most 110 caller instructions and make no CRC calls. These counts exclude time inside Darwin’s padding call. The build log identifies both the linked image and the benchmark program’s Core. Regenerating the native preflight proposition from that program yields the same proposition as the signed library Core. The optimized benchmark executable has SHA-256 `aa1ac21d6aefc920517bb39c8489666a7c9772abdecb7debb424494e494e6e42`. Its CRC helper has 974 instruction words and nine proved loops. The separately linked library has 984 helper words and nine proved loops. The ordinary signed-source build reproduced every byte of that executable. In the repeat run, median thread CPU speedups across the 44 size-and-text cases were 3.20×–4.54× for 0–63 bytes and 1.48×–3.49× for 64–65,492 bytes. Makoto won all 272 process/case comparisons on both CPU and elapsed time. The preceding run of the same binary won all 272 on CPU and 268 on elapsed time. [Measurement details](../../examples/norito/benchmark/typed.md#release-mode-prevalidated-strings)
 
 ```sh
-python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito-conformance \
-  --archived-compiler "$compiler" --release --processes 7 --samples 31 --mib 4 --prevalidated-sweep \
-  --save-binary "$work/release-string-benchmark" --save-core "$work/benchmark.core.json" 2>&1 | tee "$work/release-string.log"
-python3 examples/norito/benchmark/typed.py --run-binary "$work/release-string-benchmark" \
-  --prevalidated-sweep short --processes 5 --samples 15 --mib 1 > "$work/short-string.log"
+cp "$benchmarks/release-string-benchmark" "$benchmarks/benchmark.core.json" \
+  "$benchmarks/release-string.log" "$benchmarks/short-string.log" "$work/"
 formal/native/release/benchmark.sh --image "$work/release-string-benchmark" \
   --core "$core" --benchmark-core "$work/benchmark.core.json" \
   --log "$work/release-string.log" --short-log "$work/short-string.log" \
@@ -379,12 +380,14 @@ formal/native/release/benchmark.sh --image "$work/release-string-benchmark" \
 The dynamic-library benchmark exercises a C entry that supplies a 16-byte schema to the same proved Makoto program as the executable. Its linker emits distinct ARM64 bytes. The library checker rebuilds the shared object, resolves the exported address in the Mach-O export trie, loads it through dyld and checks the complete encoder on those bytes. The source replay binds the signed package to the emitted Core. Both emission steps replay the consumer’s 2,838 obligations. A separate receipt compares the timed and proved libraries byte for byte and recomputes the paired measurements from their original CSV files. [Library checker](release/prepared_adapter/README.md) · [Measurement binding](release/prepared_timings/src/main.mkt) · [Build and timing commands](../../examples/norito/benchmark/typed.md#prepared-string-entry-points-on-darwin-arm64)
 
 ```sh
-formal/native/release/prepared_library_timings.sh --kamotsu "$kamotsu" \
+sh formal/native/release/prepared_library_timings.sh --seed target/selfhost/makoto-seed \
   --proof "$proofs/prepared-library.json" --timings "$timings/fixed-prevalidated.json" \
   --out "$proofs/verified-timings.json"
 ```
 
-In this command, `proofs` and `timings` name the output directories from the library checker and fixed-schema timing driver. The launcher uses `jq` and a current Kamotsu to stage the receipts and build the Makoto reader. It reads both libraries as data. The reader checks every process and pair across 26 cases for each route. It divides each pair of binary64 times before taking the median and preserves ties and losses. Run `KAMOTSU="$kamotsu" formal/native/release/prepared_timings/test.sh` for a disposable fixture and negative controls.
+In this command, `proofs` and `timings` name the output directories from the library checker and fixed-schema timing driver. The launcher uses `jq` and the seed to stage the receipts and build the Makoto reader. Use `--kamotsu PATH` for a package build. It reads both libraries as data. The reader checks every process and pair across 26 cases for each route. It divides each pair of binary64 times before taking the median and preserves ties and losses.
+
+The self-hosted runs bind the same Makoto driver input, CRC source and seed identity to the two measurements. The checker verifies each guard sum and the original three-call report alongside the fixed-schema receipt. Historical Rust measurements keep their own reference identity and columns. Mixing the two formats fails. Run `sh formal/native/release/prepared_timings/test.sh --seed target/selfhost/makoto-seed` for disposable fixtures and negative controls.
 
 Speedups are measured properties of the selected host, corpus and call interface. The native proof establishes the returned length, frame bytes, checksum, memory effects and termination throughout its ABI domain.
 

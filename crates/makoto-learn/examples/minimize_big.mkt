@@ -1,0 +1,194 @@
+mod real;
+mod domain;
+mod quotient;
+mod curve;
+mod line;
+mod pool;
+mod families;
+mod score;
+mod legacy;
+mod run;
+mod solve;
+mod newton;
+mod planes;
+mod motion;
+mod wander;
+mod joint;
+
+use domain::Axis;
+use families::Random;
+use std::decimal::argument;
+
+fn random(r: &mut Random, a: &Axis) -> BigInt {
+    if a.lower && a.upper { return families::uniform(&mut r, a.lo, a.hi); }
+    let power = families::within(&mut r, 0, 15);
+    let n = families::within(&mut r, 0, 1i64 << (power as u32));
+    let x = families::below(&mut r, n as usize);
+    if a.lower { return a.lo+x; }
+    if a.upper { return a.hi-x; }
+    families::sign(&mut r, x)
+}
+
+// Candidate rows use the finite side wherever one is available. Draw
+// both the pool and the search from the same independently seeded stream.
+fn candidates(r: &mut Random, bounds: &[Axis], bits: usize, count: usize,
+              rows: &mut Vec<BigInt>) -> bool uses alloc {
+    if count == 0 { return true; }
+    if count > usize::MAX / bounds.len() || !vec_try_reserve(&mut rows,count*bounds.len()) {
+        return false;
+    }
+    let one: BigInt = 1;
+    let reach = one << ((bits+1) as u32);
+    for i in 0usize..count {
+        for j in 0usize..bounds.len() {
+            let a = bounds[j];
+            let lo = if a.lower { a.lo } else if a.upper { a.hi-reach } else { -reach };
+            let hi = if a.upper { a.hi } else if a.lower { a.lo+reach } else { reach };
+            let x = families::uniform(&mut r,lo,hi);
+            vec_push(&mut rows,x);
+        }
+    }
+    true
+}
+
+fn execute() -> Option<u64> uses time, io, alloc, env {
+    let set = argument(1,4)?;
+    let family_arg = argument(2,15)?;
+    let family = family_arg as usize;
+    let bits_arg = argument(3,2147483646)?;
+    let bits = bits_arg as usize;
+    let d_arg = argument(4,u64::MAX)?;
+    let d = d_arg as usize;
+    let case_arg = argument(5,u64::MAX)?;
+    let case = case_arg as usize;
+    let method_arg = argument(6,5)?;
+    let method = method_arg as usize;
+    let budget_arg = argument(7,u64::MAX)?;
+    let budget = budget_arg as usize;
+    let size_arg = argument(8,u64::MAX)?;
+    let size = size_arg as usize;
+    let trace_arg = argument(9,1)?;
+    let trace = trace_arg == 1;
+    let raw_arg = argument(10,1)?;
+    let raw = raw_arg == 1;
+    let mut extra = [0u8;1];
+    if os_arg(11,&mut extra) != -2 || set == 0 || d == 0 || bits == 0 || budget == 0
+        || (d == 1 && ((family >= 5 && family <= 8) || family >= 14)) {
+        return None;
+    }
+    let mut bounds: Vec<Axis> = vec_new();
+    let mut data: Vec<BigInt> = vec_new();
+    let mut center: Vec<BigInt> = vec_new();
+    let mut x: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut center,d) || !vec_try_reserve(&mut x,d) { return None; }
+    let inst = families::instance(set,family,bits,d,case,&mut bounds,&mut data);
+    if bounds.len() != d { return None; }
+    for j in 0usize..d {
+        let a = bounds[j];
+        let z = domain::origin(&a);
+        vec_push(&mut center,z);
+        vec_push(&mut x,z);
+    }
+    let mut rng = Random { state: families::seed(!set,family,bits,d,case) };
+    let mut rows: Vec<BigInt> = vec_new();
+    if !candidates(&mut rng,&bounds,bits,size,&mut rows) { return None; }
+    let mut first = families::objective(&inst,&data,&center);
+    let mut optimum = inst.optimum;
+    for i in 0usize..size {
+        let y = families::objective(&inst,&data,&rows[i*d..(i+1)*d]);
+        if i == 0 { first = y; }
+        if i == 0 || y < optimum { optimum = y; }
+    }
+    let mut trial = score::new(first,optimum,size != 0 || !inst.endless,trace);
+    if trace {
+        families::print_name(family);
+        print_str(" "); print_uint(bits as u64);
+        print_str(" bits, "); print_uint(d as u64);
+        print_str(" coordinates, case "); print_uint(case as u64);
+        print_str(", "); score::method(method); println();
+    }
+    let start = os_steady_ns();
+    let mut escaped = false;
+    let mut costs: Vec<BigInt> = vec_new();
+    let mut points: Vec<BigInt> = vec_new();
+    if method == 0 {
+        for i in 0usize..budget {
+            if size > 0 && i >= size { break; }
+            for j in 0usize..d {
+                let a = bounds[j];
+                x[j] = if size > 0 { rows[i*d+j] } else { random(&mut rng,&a) };
+            }
+            let y = score::measure(&mut trial,&inst,&bounds,&data,&x,&mut center);
+            if trial.exact != 0 { break; }
+        }
+    } else if size > 0 {
+        let mut ids: Vec<usize> = vec_new();
+        let prev_len = if method == 1 { rows.len() } else { 0usize };
+        let mut prior_pool = legacy::new_pool(&rows[0..prev_len], d);
+        let mut current = pool::new(&rows[prev_len..rows.len()], d);
+        for i in 0usize..budget {
+            if i >= size { break; }
+            let j = if method == 1 { legacy::pool(&mut prior_pool,&rows,d,&ids,&costs,trial.best) }
+                    else { pool::next(&mut current,&rows,&ids,&costs,trial.best) };
+            if j >= size { return None; }
+            let y = score::measure(&mut trial,&inst,&bounds,&data,&rows[j*d..(j+1)*d],&mut center);
+            if trial.exact != 0 { break; }
+            if !vec_try_reserve(&mut ids,1) || !vec_try_reserve(&mut costs,1) { return None; }
+            vec_push(&mut ids,j);
+            vec_push(&mut costs,y);
+        }
+    } else if method == 1 {
+        let mut reference = legacy::new(&bounds);
+        for i in 0usize..budget {
+            if !legacy::next(&mut reference,&bounds,&points,&costs,trial.best,&mut x) { break; }
+            let y = score::measure(&mut trial,&inst,&bounds,&data,&x,&mut center);
+            if trial.exact != 0 { break; }
+            if !vec_try_reserve(&mut points,d) || !vec_try_reserve(&mut costs,1) { return None; }
+            for j in 0usize..d { vec_push(&mut points,x[j]); }
+            vec_push(&mut costs,y);
+        }
+    } else {
+        let length = data.len();
+        let mut other = inst;
+        if method == 3 || method == 4 {
+            let width = if bits > 6 { bits-6 } else { 1usize };
+            if !vec_try_reserve(&mut data,d) { return None; }
+            for j in 0usize..d {
+                let magnitude = families::below(&mut rng,width);
+                let shift = families::sign(&mut rng,magnitude);
+                vec_push(&mut data,shift);
+            }
+        }
+        if method == 4 {
+            let mut unused: Vec<Axis> = vec_new();
+            let mut alt: Vec<BigInt> = vec_new();
+            other = families::instance(!set,family,bits,d,case,&mut unused,&mut alt);
+            if !vec_try_reserve(&mut data,alt.len()) { return None; }
+            for i in 0usize..alt.len() { vec_push(&mut data,alt[i]); }
+        }
+        let source = score::Source { trial: trial, inst: inst, other: other, method: method,
+                                     inputs: d, length: length, prefix: data.len() };
+        let mut search = run::new(source,&bounds,budget,0);
+        let halt = joint::explore(&mut search,&bounds,&mut data,&center);
+        let measured = search.source;
+        trial = measured.trial;
+        assert trial.calls == search.calls;
+        escaped = trial.exact == 0 && run::descent(&search,&bounds,&data);
+    }
+    let stop = os_steady_ns();
+    if trial.calls == 0 || start < 0 || stop < start { return None; }
+    families::print_name(family);
+    print_str(","); print_uint(bits as u64);
+    print_str(","); print_uint(d as u64);
+    print_str(","); print_uint(case as u64);
+    print_str(","); score::method(method); print_str(",");
+    score::emit(&trial,stop-start,escaped,raw);
+    Some(0)
+}
+
+fn main() -> u8 uses env, time, io, alloc {
+    match execute() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"invalid or incomplete arbitrary-precision trial\n"); 2 },
+    }
+}

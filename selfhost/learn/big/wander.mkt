@@ -1,0 +1,201 @@
+// Periodically explore away from the measured minima, then descend from
+// that point on a fresh line. The guide uses a separate random stream.
+use run::Run;
+use domain::Axis;
+use curve::Knot;
+use line::Line;
+
+// Stable ties preserve the order of discovery. Only adjacent wells with
+// the same coordinate after sorting are combined.
+fn rank(wells: &mut [Knot]) -> usize {
+    for i in 1usize..wells.len() {
+        let x = wells[i];
+        let mut j = i;
+        while j > 0 && x.y < wells[j-1].y
+            decreases j
+        {
+            wells[j] = wells[j-1];
+            j -= 1;
+        }
+        wells[j] = x;
+    }
+    let mut n = 0usize;
+    for i in 0usize..wells.len() {
+        if n == 0 || wells[i].t != wells[n-1].t {
+            wells[n] = wells[i];
+            n += 1;
+            if n == 6 { break; }
+        }
+    }
+    n
+}
+
+#[derive(Copy)]
+struct Scale {
+    far: usize,
+    positive: usize,
+    negative: usize,
+}
+
+// The guide compares many leaps on the same unchanged line.
+fn scale(k: &[Knot]) -> Scale {
+    let low = k[line::best(&k)].y;
+    // Knots are sorted. Inspect only the two endpoints and the closest
+    // off-level knot on each side. Repeated bit counts on a long flat
+    // line would allocate shifted copies of every large coordinate.
+    let left = domain::bits(k[0].t);
+    let right = domain::bits(k[k.len()-1].t);
+    let far = if left > right { left } else { right };
+    let mut positive = 1usize;
+    let mut neg = k.len();
+    for i in 0usize..k.len() {
+        if k[i].y == low { continue; }
+        if k[i].t > 0 {
+            positive = domain::bits(k[i].t);
+            break;
+        }
+        neg = i;
+    }
+    let negative = if neg == k.len() { 1usize } else { domain::bits(k[neg].t) };
+    Scale { far: far, positive: positive, negative: negative }
+}
+
+fn turn(t: BigInt, up: bool) -> BigInt { if up { t } else { -t } }
+
+fn leap(r: &mut Run, k: &[Knot], wells: &[Knot], n: usize, s: &Scale, round: usize) -> BigInt {
+    let up = (run::word(&mut r) & 1) == 0;
+    if round % 8 == 7 { return turn(1BigInt << ((s.far+1) as u32), up); }
+    let mut from = 0BigInt;
+    if n > 1 && (run::word(&mut r) & 1) == 0 {
+        let a = run::word(&mut r) % (n as u64);
+        let b = run::word(&mut r) % (n as u64);
+        from = wells[a as usize].t - wells[b as usize].t;
+    } else {
+        let i = run::word(&mut r) % (k.len() as u64);
+        from = k[i as usize].t;
+    }
+    let mut t = turn(domain::abs(from), up);
+    if (run::word(&mut r) & 1) == 0 {
+        let factor = run::word(&mut r) % 448 + 64;
+        t = (t * (factor as BigInt)) >> 8;
+    }
+    // Very short leaps would remain on the level around the origin.
+    let near = if up { s.positive } else { s.negative };
+    if domain::bits(t)+4 < near {
+        // This branch requires 5 <= near <= far.
+        let width = s.far+5-near;
+        let shift = near-4 + ((run::word(&mut r) % (width as u64)) as usize);
+        let factor = run::word(&mut r) % 256 + 256;
+        t = turn(((factor as BigInt) << (shift as u32)) >> 9, up);
+    }
+    t
+}
+
+fn limits(r: &Run, bounds: &[Axis], obs: &[BigInt], base: usize, j: usize) -> Axis {
+    let a = run::range(&r, &bounds, j);
+    let x = run::input(&r, &obs, base, j);
+    Axis { lo: a.lo-x, hi: a.hi-x, lower: true, upper: true }
+}
+
+fn sample(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, base: usize,
+          j: usize, t: BigInt) -> Option<usize> uses alloc, time, io {
+    let mut x: Vec<BigInt> = vec_new();
+    run::point(&r, &obs, base, &mut x);
+    x[j] = x[j]+t;
+    run::probe(&mut r, &bounds, &mut obs, &x)
+}
+
+fn hop(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, base: usize,
+       j: usize, l: &mut Line, k: &mut Vec<Knot>, t: BigInt) -> Option<Knot> uses alloc, time, io {
+    let mut local = line::new();
+    local.level = run::value(&r, &obs, r.best)-1;
+    let start = sample(&mut r, &bounds, &mut obs, base, j, t)?;
+    let value = run::value(&r, &obs, start);
+    line::record(&mut l, &mut k, t, value);
+    let mut shown: Vec<Knot> = vec_new();
+    assert vec_try_reserve(&mut shown, 9);
+    vec_push(&mut shown, Knot { t: 0, y: value });
+    for step in 0usize..8 {
+        if step == 2 && line::is_flat(&shown) { break; }
+        let a = limits(&r, &bounds, &obs, start, j);
+        let u = match line::next(&mut local, &shown, a.lo, a.hi) {
+            Some(v) => v,
+            None => { break; },
+        };
+        let i = sample(&mut r, &bounds, &mut obs, start, j, u)?;
+        let y = run::value(&r, &obs, i);
+        line::record(&mut l, &mut k, t+u, y);
+        line::record(&mut local, &mut shown, u, y);
+    }
+    let low = shown[line::best(&shown)];
+    Some(Knot { t: t+low.t, y: low.y })
+}
+
+// Return the length of the retained prefix of wells, including a new well
+// if measured. Every eighth round doubles the scale and leaves prior wells
+// in discovery order. None propagates a halt during the descent.
+pub fn wander(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, base: usize,
+              j: usize, l: &mut Line, k: &mut Vec<Knot>, wells: &mut Vec<Knot>,
+              round: usize) -> Option<usize> uses alloc, time, io {
+    let a = limits(&r, &bounds, &obs, base, j);
+    let s = scale(&k);
+    let n = if round % 8 == 7 { wells.len() } else { rank(&mut wells) };
+    let mut t = domain::clamp(&a, leap(&mut r, &k, &wells, n, &s, round));
+    let mut ranked = false;
+    if round % 2 == 1 && r.guided && r.doubt < 2 {
+        let mut best: Vec<BigInt> = vec_new();
+        run::point(&r, &obs, r.best, &mut best);
+        let mut low = run::consult(&r, &obs, &best);
+        let mut other = t;
+        let mut x: Vec<BigInt> = vec_new();
+        run::point(&r, &obs, base, &mut x);
+        let origin = x[j];
+        for i in 0usize..16 {
+            if line::at(&k,other) == None {
+                x[j] = origin+other;
+                let y = run::consult(&r, &obs, &x);
+                if y < low { low = y; t = other; ranked = true; }
+            }
+            let stream = r.rng;
+            r.rng = r.spare;
+            other = domain::clamp(&a, leap(&mut r, &k, &wells, n, &s, round));
+            r.spare = r.rng;
+            r.rng = stream;
+        }
+    }
+    if line::at(&k,t) != None { return Some(n); }
+    let before = r.best;
+    let well = hop(&mut r, &bounds, &mut obs, base, j, &mut l, &mut k, t)?;
+    if n < wells.len() {
+        wells[n] = well;
+    } else {
+        assert vec_try_reserve(&mut wells, 1);
+        vec_push(&mut wells, well);
+    }
+    if ranked { r.doubt = if r.best == before { r.doubt+1 } else { 0usize }; }
+    Some(n+1)
+}
+
+#[test]
+fn well_order_and_levels() uses alloc {
+    let mut w: Vec<Knot> = vec_new();
+    assert vec_try_reserve(&mut w, 9);
+    vec_push(&mut w, Knot { t: 8, y: -1 });
+    vec_push(&mut w, Knot { t: 8, y: -2 });
+    vec_push(&mut w, Knot { t: 7, y: -1 });
+    vec_push(&mut w, Knot { t: 8, y: -1 });
+    for i in 0usize..5 { vec_push(&mut w, Knot { t: i as BigInt, y: 1 }); }
+    assert rank(&mut w) == 6;
+    assert w[0].t == 8 && w[0].y == -2;
+    assert w[1].t == 7 && w[2].t == 8 && w[5].t == 2;
+}
+
+#[test]
+fn scale_uses_the_nearest_off_level_on_each_side() {
+    let k = [Knot {t: -17, y: 9}, Knot {t: -4, y: 1}, Knot {t: 0, y: 3},
+             Knot {t: 1, y: 2}, Knot {t: 13, y: 7}];
+    let s = scale(&k);
+    assert s.far == 5 && s.negative == 0 && s.positive == 1;
+    let flat = scale(&k[1..2]);
+    assert flat.far == 3 && flat.negative == 1 && flat.positive == 1;
+}

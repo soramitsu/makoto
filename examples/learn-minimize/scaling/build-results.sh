@@ -1,14 +1,19 @@
 #!/bin/sh
-# Stage both packages in a private tree so a run never rewrites their locks.
+# Compile only the shortest-decimal formatter needed from serde_json.
 set -eu
-here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
-pkg=$1/examples/learn-minimize/scaling/results
-lib=$1/libraries/serde_json
-mkdir -p "$pkg" "$lib"
-cp -R "$here/results/src" "$here/results/Kamotsu.toml" "$pkg/"
-mkdir -p "$lib/src"
-# Only the pure shortest-decimal formatter is required by this driver.
-cp "$here"/../../../libraries/serde_json/src/json_float*.mkt "$lib/src/"
-sed 's/^modules = .*/modules = ["json_float"]/' "$here/../../../libraries/serde_json/Kamotsu.toml" > "$lib/Kamotsu.toml"
-"${2:-kamotsu}" --package "$pkg" build >&2
-cp "$pkg/target/debug/scale_results" "$1/scale_results"
+here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+if [ -d "$here/archives" ]; then here=$(CDPATH='' cd "$here/archives" && pwd -P); fi
+root=$(CDPATH='' cd "$here/../../.." && pwd -P)
+seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+tmp=${1:?expected a private output directory}
+mkdir "$tmp/results-src"
+cp "$root"/libraries/serde_json/src/json_float*.mkt "$tmp/results-src/"
+{
+    echo 'mod json_float;'
+    cat "$here/results/src/main.mkt"
+} > "$tmp/results-src/main.mkt"
+sh "$root/selfhost/maintainer/reference-input.sh" "$tmp/results-src/main.mkt" "$tmp/results-frame" \
+    binary_io binary64 bytes decimal sha256 fs mt19937 -- json_float > "$tmp/results.input"
+"$seed" < "$tmp/results.input" > "$tmp/results.c"
+"${CC:-cc}" -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type \
+    "$tmp/results.c" -o "$tmp/scale_results"

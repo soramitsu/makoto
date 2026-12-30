@@ -1526,7 +1526,7 @@ midpoint and four opposite pairs. If all nine labels agree, it uses
 [a learned sequence](../crates/makoto-learn/src/radial/queries/cover.rs)
 to look for a thin band. At training time, each new point maximizes the
 number of remaining synthetic bands on which it would change the answer.
-An unchanged answer removes those bands. The [trainer](../crates/makoto-learn/examples/radial_cover.rs)
+An unchanged answer removes those bands. The [trainer](../selfhost/learn/radial/cover.mkt)
 also accounts for the initial probes falling inside a band. All equal
 histories follow the same sequence, so training runs offline. The first
 different answer immediately returns control to the usual fitting rules.
@@ -1599,15 +1599,16 @@ Rebuild the sequence from synthetic examples and compare it with the
 checked-in table from the workspace root.
 
 ```sh
-cargo run --release --locked -p makoto-learn --example radial_cover -- --subunit \
-    | cmp - crates/makoto-learn/src/radial/queries/subunit/order.rs
+work="$(mktemp -d)"
+sh selfhost/learn/radial/build.sh target/selfhost/makoto-seed "$work/cover" cover
+"$work/cover" --subunit | cmp - selfhost/learn/radial/order.mkt
 ```
 
 ### Search for clipped or intact thin bands
 
 Use `--architecture radial --probe-prior clipped --probes 4096` on the same
 complete grid for a mix of intact rings and rings crossing one edge.
-The [trainer](../crates/makoto-learn/examples/radial_first.rs) samples
+The [trainer](../selfhost/learn/radial/first.mkt) samples
 integer radius parts from 32 through 119 and a mix of quarter and odd
 sixteenth phases. It adds fresh simulated rings consistent with the
 constant readings after probes 1,024, 2,048 and 3,072. The search uses
@@ -1621,9 +1622,8 @@ still cannot exclude all hidden bands. The policy in `validation.probes`
 is `radial-clipped-v1`. The shift is null and `--probe-shift` is unavailable.
 
 ```sh
-cargo run --release --locked -p makoto-learn --example radial_first -- \
-    1572864 97073 0 50 rust refresh \
-    | cmp - crates/makoto-learn/src/radial/queries/subunit/clipped.rs
+sh selfhost/learn/radial/build.sh target/selfhost/makoto-seed "$work/first" first
+"$work/first" 1572864 97073 0 50 table refresh | cmp - selfhost/learn/radial/clipped.mkt
 ```
 
 ## Train on variable-sized arguments

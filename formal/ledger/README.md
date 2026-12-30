@@ -1,8 +1,13 @@
 # Proof-obligation ledger
 
-Edit [ledger.toml](ledger.toml) and use Kamotsu from this checkout. From
-the repository root, run the first command to publish the updated page.
-The second checks the committed page and runs the refusal controls.
+Build the self-hosted Makoto tools once from the repository root with
+`PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot`. The ledger scripts
+look for `makoto-package` in `target/selfhost`. Set `BIN` to use a different
+tool directory.
+
+After editing [ledger.toml](ledger.toml), run the first command below to
+publish the updated page. The second checks the committed page and runs
+the refusal controls.
 
 ```sh
 formal/ledger/ledger.sh --write

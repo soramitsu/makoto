@@ -1,0 +1,465 @@
+// Fit joint curvature only from measured points. A failed fit returns
+// Some(false). A halted objective always propagates None to the caller.
+use run::Run;
+use domain::Axis;
+use domain::abs;
+use curve::Knot;
+use curve::Local;
+
+fn lower(a: BigInt, b: BigInt) -> BigInt { if a < b { a } else { b } }
+fn higher(a: BigInt, b: BigInt) -> BigInt { if a > b { a } else { b } }
+
+fn zeros(values: &mut Vec<BigInt>, n: usize) uses alloc {
+    assert vec_try_reserve(&mut values, n);
+    for i in 0usize..n { vec_push(&mut values, 0BigInt); }
+}
+
+fn limits(r: &Run, bounds: &[Axis], obs: &[BigInt], from: usize, j: usize) -> Axis {
+    let a = run::range(&r, &bounds, j);
+    let x = run::input(&r, &obs, from, j);
+    Axis { lo: a.lo-x, hi: a.hi-x, lower: true, upper: true }
+}
+
+fn legal(a: &Axis, t: BigInt) -> bool { a.lo <= t && t <= a.hi }
+
+fn one(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize,
+       j: usize, t: BigInt) -> Option<BigInt> uses alloc, time, io {
+    let mut x: Vec<BigInt> = vec_new();
+    run::point(&r, &obs, from, &mut x);
+    x[j] = x[j] + t;
+    let k = run::probe(&mut r, &bounds, &mut obs, &x)?;
+    Some(run::value(&r, &obs, k) - run::value(&r, &obs, from))
+}
+
+fn both(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize,
+        i: usize, a: BigInt, j: usize, b: BigInt) -> Option<BigInt> uses alloc, time, io {
+    let mut x: Vec<BigInt> = vec_new();
+    run::point(&r, &obs, from, &mut x);
+    x[i] = x[i] + a;
+    x[j] = x[j] + b;
+    let k = run::probe(&mut r, &bounds, &mut obs, &x)?;
+    Some(run::value(&r, &obs, k) - run::value(&r, &obs, from))
+}
+
+// Solve in units of the measured offsets, then round the displacement
+// only after converting it back to grid coordinates.
+fn fitted(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize, axes: &[usize],
+          offsets: &[BigInt], m: &[BigInt], rhs: &[BigInt]) -> Option<bool> uses alloc, time, io {
+    let mut solution: Vec<BigInt> = vec_new();
+    zeros(&mut solution, axes.len());
+    let det = match solve::positive(&m, &rhs, &mut solution) {
+        Some(v) => v,
+        None => { return Some(false); },
+    };
+    let mut x: Vec<BigInt> = vec_new();
+    run::point(&r, &obs, from, &mut x);
+    for i in 0usize..axes.len() {
+        let j = axes[i];
+        x[j] = x[j] + curve::round(solution[i]*offsets[i], det);
+    }
+    run::admit(&r, &bounds, &mut x);
+    let measured = run::probe(&mut r, &bounds, &mut obs, &x)?;
+    Some(true)
+}
+
+// Use the corner residual for the last mixed partial. All other pairs
+// receive exactly one measurement, in the same order as the axes.
+pub fn quadratic(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize,
+                 axes: &[usize], knots: &[Knot], starts: &[usize], locals: &[Local],
+                 offsets: &[BigInt], gap: BigInt) -> Option<bool> uses alloc, time, io {
+    let d = axes.len();
+    for i in 0usize..d { if offsets[i] == 0 { return Some(false); } }
+    let base = run::value(&r, &obs, from);
+    let mut rises: Vec<BigInt> = vec_new();
+    let mut m: Vec<BigInt> = vec_new();
+    let mut rhs: Vec<BigInt> = vec_new();
+    zeros(&mut m, d*d);
+    zeros(&mut rhs, d);
+    assert vec_try_reserve(&mut rises, d);
+    for i in 0usize..d {
+        for k in starts[i]..starts[i+1] {
+            if knots[k].t == offsets[i] {
+                vec_push(&mut rises, knots[k].y-base);
+                break;
+            }
+        }
+        assert rises.len() == i+1;
+    }
+    let mut left = gap;
+    for i in 0usize..d {
+        for j in i+1..d {
+            let mut mixed = left;
+            if i+2 != d || j+1 != d {
+                let rise = both(&mut r, &bounds, &mut obs, from, axes[i], offsets[i], axes[j], offsets[j])?;
+                mixed = rise-rises[i]-rises[j];
+            }
+            left -= mixed;
+            m[i*d+j] = mixed;
+            m[j*d+i] = mixed;
+        }
+    }
+    for i in 0usize..d {
+        let fit = locals[i];
+        if !fit.valid { return Some(false); }
+        for j in 0usize..d { m[i*d+j] = m[i*d+j] * fit.den; }
+        m[i*d+i] = fit.bend * offsets[i] * offsets[i];
+        rhs[i] = -fit.slope * offsets[i];
+    }
+    fitted(&mut r, &bounds, &mut obs, from, &axes, &offsets, &m, &rhs)
+}
+
+#[derive(Copy)]
+struct Parabola {
+    far: BigInt,
+    rise: BigInt,
+    other: BigInt,
+    slope: BigInt,
+    bend: BigInt,
+    den: BigInt,
+}
+
+// The measured rise is (slope*t + bend*t*t)/den. A zero bend marks
+// an unavailable or nonconvex fit, distinct from a halted search.
+fn parabola(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize,
+            j: usize, knots: &[Knot], reach: BigInt) -> Option<Parabola> uses alloc, time, io {
+    let missing = Parabola { far: 0, rise: 0, other: 0, slope: 0, bend: 0, den: 1 };
+    let limits = limits(&r, &bounds, &obs, from, j);
+    let base = run::value(&r, &obs, from);
+    // Keep the first two largest magnitudes, preserving knot order for ties.
+    let mut first = knots.len();
+    let mut second = knots.len();
+    for k in 0usize..knots.len() {
+        if domain::bits(knots[k].y-base) <= 16 { continue; }
+        if first == knots.len() || abs(knots[k].t) > abs(knots[first].t) {
+            second = first;
+            first = k;
+        } else if second == knots.len() || abs(knots[k].t) > abs(knots[second].t) {
+            second = k;
+        }
+    }
+    let mut t = 0BigInt;
+    let mut y = 0BigInt;
+    if first != knots.len() {
+        t = knots[first].t;
+        y = knots[first].y - base;
+    } else {
+        t = if -limits.lo > limits.hi { higher(limits.lo,-reach) } else { lower(limits.hi,reach) };
+        if t == 0 { return Some(missing); }
+        y = one(&mut r, &bounds, &mut obs, from, j, t)?;
+    }
+    let mut s = 0BigInt;
+    let mut z = 0BigInt;
+    if second != knots.len() {
+        s = knots[second].t;
+        z = knots[second].y - base;
+    } else {
+        s = if legal(&limits,-t) { -t } else { t >> 1 };
+        if s == 0 { return Some(missing); }
+        z = one(&mut r, &bounds, &mut obs, from, j, s)?;
+    }
+    if s == t { return Some(missing); }
+    let mut den = s*t*(s-t);
+    let mut slope = y*s*s - z*t*t;
+    let mut bend = z*t - y*s;
+    if den < 0 {
+        den = -den;
+        slope = -slope;
+        bend = -bend;
+    }
+    if bend <= 0 { return Some(missing); }
+    Some(Parabola { far: t, rise: y, other: s, slope: slope, bend: bend, den: den })
+}
+
+fn apart(p: &Parabola, t: BigInt) -> bool {
+    let width = abs(p.far);
+    abs(t)*8 >= width && abs(t-p.far)*8 >= width && abs(t-p.other)*8 >= width
+}
+
+fn check_fit(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize,
+             j: usize, p: &Parabola) -> Option<bool> uses alloc, time, io {
+    let a = limits(&r, &bounds, &obs, from, j);
+    let vertex = curve::round(-p.slope,p.bend*2);
+    let half = p.far >> 1;
+    for k in 0usize..4 {
+        let t = if k == 0 { vertex } else if k == 1 { half } else if k == 2 { -half } else { p.far >> 2 };
+        if legal(&a,t) && apart(&p,t) {
+            let rise = curve::round((p.slope + p.bend*t)*t, p.den);
+            let observed = one(&mut r, &bounds, &mut obs, from, j, t)?;
+            let error = abs(observed-rise);
+            return Some(domain::bits(rise) >= 5 && (error << 8) <= abs(rise));
+        }
+    }
+    Some(false)
+}
+
+fn fit(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize, axes: &[usize],
+       knots: &[Knot], starts: &[usize]) -> Option<bool> uses alloc, time, io {
+    let d = axes.len();
+    let mut reach = 0BigInt;
+    for k in starts[0]..starts[d] { reach = higher(reach, abs(knots[k].t)); }
+    let mut bends: Vec<Parabola> = vec_new();
+    let mut offsets: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut bends, d);
+    assert vec_try_reserve(&mut offsets, d);
+    for i in 0usize..d {
+        let p = parabola(&mut r, &bounds, &mut obs, from, axes[i], &knots[starts[i]..starts[i+1]], reach)?;
+        if p.bend == 0 { return Some(false); }
+        if i < 2 {
+            let accepted = check_fit(&mut r, &bounds, &mut obs, from, axes[i], &p)?;
+            if !accepted { return Some(false); }
+        }
+        vec_push(&mut bends, p);
+        vec_push(&mut offsets, p.far);
+    }
+    let mut m: Vec<BigInt> = vec_new();
+    let mut rhs: Vec<BigInt> = vec_new();
+    zeros(&mut m, d*d);
+    zeros(&mut rhs, d);
+    for i in 0usize..d {
+        for j in i+1..d {
+            let rise = both(&mut r, &bounds, &mut obs, from, axes[i], offsets[i], axes[j], offsets[j])?;
+            let mixed = rise - bends[i].rise - bends[j].rise;
+            m[i*d+j] = mixed;
+            m[j*d+i] = mixed;
+        }
+    }
+    for i in 0usize..d {
+        let p = bends[i];
+        for j in 0usize..d { m[i*d+j] = m[i*d+j]*p.den; }
+        m[i*d+i] = p.bend*p.far*p.far*2;
+        rhs[i] = -p.slope*p.far;
+    }
+    fitted(&mut r, &bounds, &mut obs, from, &axes, &offsets, &m, &rhs)
+}
+
+pub fn bowl(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize,
+            axes: &[usize], knots: &[Knot], starts: &[usize]) -> Option<bool> uses alloc, time, io {
+    if r.calls < r.doubtful { return Some(false); }
+    let first = r.best;
+    let ok = fit(&mut r, &bounds, &mut obs, from, &axes, &knots, &starts)?;
+    if !ok {
+        r.doubtful = 2*r.calls;
+        return Some(false);
+    }
+    if r.best != first {
+        let improved = broad(&mut r, &bounds, &mut obs, from, &axes)?;
+    }
+    Some(r.best != first)
+}
+
+#[derive(Copy)]
+struct Side {
+    direction: BigInt,
+    near: BigInt,
+    other: BigInt,
+    symmetric: bool,
+}
+
+// Derivatives in units of the probe spans, multiplied by twelve. At a
+// boundary use two steps on one side. In the interior the fine stencil
+// also cancels cubic and quartic terms in the separate coordinates.
+fn derivatives(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize,
+               axes: &[usize], pairs: &mut [usize], fine: bool, wide: bool,
+               spans: &[BigInt], m: &mut [BigInt], rhs: &mut [BigInt]) -> Option<bool> uses alloc, time, io {
+    let d = axes.len();
+    let mut sides: Vec<Side> = vec_new();
+    assert vec_try_reserve(&mut sides, d);
+    for i in 0usize..d {
+        let j = axes[i];
+        let a = limits(&r, &bounds, &obs, from, j);
+        let sign = if legal(&a, spans[i]) { 1BigInt } else { -1BigInt };
+        let step = spans[i]*sign;
+        let near = one(&mut r, &bounds, &mut obs, from, j, step)?;
+        if legal(&a, -step) {
+            let other = one(&mut r, &bounds, &mut obs, from, j, -step)?;
+            let mut slope = (near-other)*6;
+            let mut bend = (near+other)*12;
+            if fine && legal(&a, step*2) && legal(&a, -step*2) {
+                let far = one(&mut r, &bounds, &mut obs, from, j, step*2)?;
+                let back = one(&mut r, &bounds, &mut obs, from, j, -step*2)?;
+                slope = (near-other)*8 - (far-back);
+                bend = (near+other)*16 - (far+back);
+            }
+            rhs[i] = -slope*sign;
+            m[i*d+i] = bend;
+            vec_push(&mut sides, Side { direction: sign, near: near, other: other, symmetric: true });
+        } else if legal(&a, step*2) {
+            let far = one(&mut r, &bounds, &mut obs, from, j, step*2)?;
+            let bend = far-near*2;
+            rhs[i] = (bend*6 - near*12)*sign;
+            m[i*d+i] = bend*12;
+            vec_push(&mut sides, Side { direction: sign, near: near, other: 0, symmetric: false });
+        } else {
+            return Some(false);
+        }
+    }
+    for i in 0usize..d {
+        for j in i+1..d {
+            if pairs[i*d+j] == 0 { continue; }
+            let a = sides[i];
+            let b = sides[j];
+            let u = spans[i]*a.direction;
+            let v = spans[j]*b.direction;
+            let rise = both(&mut r, &bounds, &mut obs, from, axes[i], u, axes[j], v)?;
+            let mut twist = (rise-a.near-b.near)*12;
+            if fine && a.symmetric && b.symmetric {
+                let back = both(&mut r, &bounds, &mut obs, from, axes[i], -u, axes[j], -v)?;
+                twist = (twist + (back-a.other-b.other)*12)/2;
+            }
+            // A wide span can show an apparent interaction from rounding.
+            // Once separated, omit this pair from later iterations.
+            if twist == 0 || (wide && ((twist*twist) << 40) < abs(m[i*d+i]*m[j*d+j])) {
+                pairs[i*d+j] = 0;
+                continue;
+            }
+            if a.direction != b.direction { twist = -twist; }
+            m[i*d+j] = twist;
+            m[j*d+i] = twist;
+        }
+    }
+    Some(true)
+}
+
+fn interactions(d: usize) -> Vec<usize> uses alloc {
+    let mut pairs: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut pairs, d*d);
+    for k in 0usize..d*d { vec_push(&mut pairs, 1usize); }
+    pairs
+}
+
+// Estimate differences over the region still in question. Shrink the
+// next span with the last move, leaving room for a one-sided stencil.
+pub fn broad(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, start: usize,
+             axes: &[usize]) -> Option<bool> uses alloc, time, io {
+    let first = r.best;
+    let d = axes.len();
+    let mut pairs = interactions(d);
+    let mut spans: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut spans, d);
+    for i in 0usize..d {
+        let j = axes[i];
+        let span = run::input(&r, &obs, first, j) - run::input(&r, &obs, start, j);
+        vec_push(&mut spans, span);
+    }
+    for iteration in 0usize..12 {
+        let from = r.best;
+        let mut bits = 0usize;
+        for i in 0usize..d {
+            let a = limits(&r, &bounds, &obs, from, axes[i]);
+            let room = higher(-a.lo, a.hi) >> 1;
+            spans[i] = lower((abs(spans[i]) >> 2)+1, higher(room,1));
+            let width = domain::bits(spans[i]);
+            if width > bits { bits = width; }
+        }
+        let mut m: Vec<BigInt> = vec_new();
+        let mut rhs: Vec<BigInt> = vec_new();
+        let mut step: Vec<BigInt> = vec_new();
+        zeros(&mut m, d*d);
+        zeros(&mut rhs, d);
+        zeros(&mut step, d);
+        let ready = derivatives(&mut r, &bounds, &mut obs, from, &axes, &mut pairs,
+                                false, true, &spans, &mut m, &mut rhs)?;
+        if !ready { break; }
+        let shift = bits as u32;
+        for i in 0usize..d { rhs[i] = rhs[i] << shift; }
+        if !solve::nearest(&m, &rhs, true, &mut step) && !solve::damped(&m, &rhs, &mut step) {
+            break;
+        }
+        let mut x: Vec<BigInt> = vec_new();
+        run::point(&r, &obs, from, &mut x);
+        let scale = 1BigInt << shift;
+        for i in 0usize..d {
+            spans[i] = curve::round(step[i]*spans[i], scale);
+            let j = axes[i];
+            x[j] = x[j] + spans[i];
+        }
+        run::admit(&r, &bounds, &mut x);
+        let measured = run::probe(&mut r, &bounds, &mut obs, &x)?;
+        if r.best == from { break; }
+    }
+    Some(r.best != first)
+}
+
+const DONE: usize = 0;
+const MIXED: usize = 1;
+const BLURRED: usize = 2;
+
+fn descend(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, axes: &[usize],
+           damped: bool) -> Option<usize> uses alloc, time, io {
+    let d = axes.len();
+    let start = r.best;
+    let mut from = start;
+    let mut pairs = interactions(d);
+    let mut uphill = 0usize;
+    let mut mixed = false;
+    let mut spans: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut spans, d);
+    for i in 0usize..d { vec_push(&mut spans, 1BigInt); }
+    for iteration in 0usize..24 {
+        let mut m: Vec<BigInt> = vec_new();
+        let mut rhs: Vec<BigInt> = vec_new();
+        let mut step: Vec<BigInt> = vec_new();
+        zeros(&mut m, d*d);
+        zeros(&mut rhs, d);
+        zeros(&mut step, d);
+        let ready = derivatives(&mut r, &bounds, &mut obs, from, &axes, &mut pairs,
+                                !damped, false, &spans, &mut m, &mut rhs)?;
+        if !ready { break; }
+        if damped {
+            let mut blurred = true;
+            for i in 0usize..d {
+                if abs(m[i*d+i]) > 36 { blurred = false; break; }
+            }
+            if blurred { return Some(BLURRED); }
+        }
+        let definite = solve::nearest(&m, &rhs, true, &mut step);
+        if !definite {
+            mixed = true;
+            let ok = if damped { solve::damped(&m, &rhs, &mut step) }
+                else { solve::nearest(&m, &rhs, false, &mut step) };
+            if !ok { break; }
+        }
+        let mut x: Vec<BigInt> = vec_new();
+        run::point(&r, &obs, from, &mut x);
+        for i in 0usize..d {
+            let j = axes[i];
+            x[j] = x[j] + step[i];
+        }
+        run::admit(&r, &bounds, &mut x);
+        let before = r.best;
+        let next = run::probe(&mut r, &bounds, &mut obs, &x)?;
+        if next == from {
+            if definite && from == r.best { return Some(DONE); }
+            return Some(MIXED);
+        }
+        if r.best == before {
+            uphill += 1;
+            if uphill > 2 {
+                if damped && r.best == start { return Some(BLURRED); }
+                break;
+            }
+        } else { uphill = 0; }
+        from = next;
+    }
+    if mixed { Some(MIXED) } else { Some(DONE) }
+}
+
+pub fn newton(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, start: usize,
+              axes: &[usize]) -> Option<bool> uses alloc, time, io {
+    let outcome = descend(&mut r, &bounds, &mut obs, &axes, true)?;
+    if outcome == MIXED {
+        let fine = descend(&mut r, &bounds, &mut obs, &axes, false)?;
+    } else if outcome == BLURRED {
+        let improved = broad(&mut r, &bounds, &mut obs, start, &axes)?;
+    }
+    Some(true)
+}
+
+#[test]
+fn validating_points_must_be_separated_from_all_three_samples() {
+    let width = 1BigInt << 300;
+    let p = Parabola { far: -width*8, rise: 0, other: width*6, slope: 0, bend: 1, den: 1 };
+    assert apart(&p, -width*7) && !apart(&p, -width*7-1);
+    assert apart(&p, width) && !apart(&p, width-1);
+    assert apart(&p, width*5) && !apart(&p, width*5+1);
+}

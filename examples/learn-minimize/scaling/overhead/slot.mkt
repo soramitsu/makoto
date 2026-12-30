@@ -1,0 +1,160 @@
+// Each compilation unit owns one version of the solver. Its caller owns
+// the permutation cache across searches and supplies the 256 measured costs.
+mod real;
+mod point;
+mod history;
+mod line;
+mod blocks;
+mod regions;
+mod schedule;
+mod early;
+mod later;
+mod projection;
+mod index;
+mod minimize;
+
+const REVISION: i64 = 6;
+const NORMAL: usize = 0;
+const SEARCH: usize = 1;
+const TABLE: usize = 2;
+const CACHE: usize = 3;
+const INITIAL: usize = 4;
+const FLAT: usize = 5;
+const COPY: usize = 6;
+const GENERAL: usize = 7;
+const BOTH: usize = 8;
+const CHAINS: usize = 9;
+const QUARTER: usize = 10;
+const UNCAPPED: usize = 11;
+const WIDE: usize = 12;
+const PRIOR_MASK: usize = 13;
+const EIGHT: usize = 14;
+const FOUR: usize = 15;
+const MOVE: usize = 16;
+const EAGER: usize = 17;
+const AXES: usize = 18;
+const REFERENCE: usize = 19;
+const MAX: u128 = 0xffffffffffff;
+
+fn variant() -> usize { NORMAL }
+
+fn table(r: i64, v: usize) -> usize {
+    if r < -12 { return index::KEY_MAP; }
+    if r < -1 || v == SEARCH { return index::HALF; }
+    if r < 0 || v == INITIAL { return index::QUARTER; }
+    if r < 3 || v == CHAINS { return index::LINKS; }
+    if v == QUARTER { return index::OPEN_FOUR; }
+    if v == UNCAPPED { return index::UNCAPPED; }
+    index::OPEN_EIGHT
+}
+
+fn cache_slots(r: i64, v: usize) -> usize {
+    if r < -6 { return 0; }
+    if r == -6 { return 1; }
+    if r < -3 { return 2; }
+    if r == -3 { return 6; }
+    if (r < 0 && v != CACHE) || v == INITIAL { return 7; }
+    12
+}
+
+// The three group layouts, two conversions and two clipping strategies
+// are exact alternatives. The preflight checks their computed inputs.
+fn preparation(r: i64, v: usize) -> usize {
+    if v == REFERENCE { return 0; }
+    let mut flags = 64usize;
+    if (r == 1 && v != FLAT) || v == COPY || v == BOTH { flags += 1; }
+    if (r >= 5 && v != PRIOR_MASK) || v == MOVE { flags += 2; }
+    if r >= 5 && v != PRIOR_MASK && v != EIGHT && v != FOUR { flags += 4; }
+    if v == FOUR { flags += 8; }
+    if r == 6 && v != AXES && v != EAGER { flags += 16; }
+    if r >= 4 && v != WIDE { flags += 32; }
+    flags
+}
+
+fn quadratic(x: &[u64], shift: usize) -> u128 {
+    let d = x.len()/2;
+    let mut sum = 1u128;
+    for j in 0usize..d {
+        let center = ((j+shift*d+1) as u128 * 0x9e3779b97f4a) & MAX;
+        let difference = history::gap(point::get(&x, j), center);
+        sum += (1+(j%7) as u128)*difference*difference;
+    }
+    sum
+}
+
+// A zero shift replays observations. Other shifts number the live problems
+// from one. Each trace row holds all Q48 coordinates and both cost words.
+// With an empty trace the solver performs the same work without copying it.
+fn run_slot(d: usize, budget: usize, shift: usize, costs: &[u64], cache: &mut [u64],
+            trace: &mut [u64]) -> bool uses alloc {
+    run_at(REVISION, variant(), d, budget, shift, &costs, &mut cache, &mut trace)
+}
+
+fn run_at(r: i64, v: usize, d: usize, budget: usize, shift: usize, costs: &[u64],
+          cache: &mut [u64], trace: &mut [u64]) -> bool uses alloc {
+    if d < 320 || d > 754 || (budget != 64 && budget != 128 && budget != 256)
+        || shift > 20 || costs.len() != 512 || cache.len() != 4160
+        || (trace.len() != 0 && trace.len() != budget*(d+2)) { return false; }
+    let policy = if v == TABLE { -2i64 } else { r };
+    let groups = r >= 2 && v != GENERAL && v != BOTH;
+    let deferred = r == 6 && v != EAGER;
+    let mut spans: Vec<u128> = vec_new();
+    let mut rows: Vec<u128> = vec_new();
+    let mut values: Vec<u128> = vec_new();
+    // The flat coordinate store replaces separate point allocations.
+    // Grow the per-row metadata without recopying the wide inputs.
+    let capacity = index::initial(r, budget);
+    if !vec_try_reserve(&mut spans, d) || !vec_try_reserve(&mut rows, d*budget)
+        || !vec_try_reserve(&mut values, capacity) { return false; }
+    for i in 0usize..d { vec_push(&mut spans, MAX); }
+    let mut m = minimize::timed(&spans, policy, budget, table(r, v), groups, cache_slots(r, v),
+                                deferred, preparation(r, v), &mut cache);
+    let mut x = [0u64; 1508];
+    let opening = v != REFERENCE && r >= -13;
+    let weight = (d as u128)*(d as u128);
+    for i in 0usize..budget {
+        if opening && i <= 3 { minimize::opening(&mut m, i, weight, MAX); }
+        if !minimize::next(&mut m, &spans, &rows, &values, &mut x[0..2*d]) { return false; }
+        let cost = if shift == 0 { point::get(&costs, i) } else { quadratic(&x[0..2*d], shift-1) };
+        for j in 0usize..d { vec_push(&mut rows, point::get(&x, j)); }
+        if i == capacity && !vec_try_reserve(&mut values, budget-capacity) { return false; }
+        vec_push(&mut values, cost);
+        if trace.len() != 0 {
+            if !minimize::key_matches(&m, &x[0..2*d]) { return false; }
+            let start = i*(d+2);
+            for j in 0usize..d {
+                if x[2*j+1] != 0 || x[2*j] > 0xffffffffffff { return false; }
+                trace[start+j] = x[2*j];
+            }
+            trace[start+d] = cost as% u64;
+            trace[start+d+1] = (cost >> 64) as u64;
+        }
+        if minimize::stop(cost, i+1, budget, None) != 0 { break; }
+    }
+    values.len() == budget
+}
+
+fn main() {}
+
+#[test]
+fn quadratic_controls() {
+    // Nine coordinates cross the seven-weight cycle. The last shift is
+    // used only when overflowing both permutation caches.
+    let x = [2u64, 0, 5, 0, 281474976710655, 0, 1, 0, 0, 0, 4, 0, 2, 0, 0, 0, 7, 0];
+    assert quadratic(&x, 0) == (29068097497u128 << 64) + 16042553189748552224u128;
+    assert quadratic(&x, 19) == (29871342463u128 << 64) + 13844111073426433040u128;
+}
+
+#[test]
+fn choices() {
+    assert preparation(-11, REFERENCE) == 0;
+    assert table(-14, NORMAL) == index::KEY_MAP && table(-13, NORMAL) == index::KEY_MAP;
+    assert table(-12, NORMAL) == index::HALF && table(-11, NORMAL) == index::HALF;
+    assert index::initial(-12, 256) == 128 && index::initial(-11, 256) == 256;
+    assert table(-1, SEARCH) == index::HALF && table(-1, TABLE) == index::QUARTER;
+    assert cache_slots(-1, CACHE) == 12 && cache_slots(0, INITIAL) == 7;
+    assert preparation(1, NORMAL) == 65 && preparation(1, FLAT) == 64;
+    assert preparation(4, WIDE) == 64 && preparation(4, MOVE) == 98;
+    assert preparation(5, FOUR) == 106 && preparation(5, EIGHT) == 98;
+    assert preparation(6, AXES) == 102 && preparation(6, EAGER) == 102;
+}

@@ -2,9 +2,9 @@
 # Build a single scorer for all selected historical study batches.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
-study=reconsider workers=4 previous='' out='' kamotsu=${KAMOTSU:-kamotsu}
+study=reconsider workers=4 previous='' out=''
 usage() {
-    echo "usage: $0 --previous DIR --out DIR [--study NAME] [--workers N] [--kamotsu PATH] [BATCH ...]"
+    echo "usage: $0 --previous POLICY --out DIR [--study NAME] [--workers N] [BATCH ...]"
     exit "$1"
 }
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/study-trials.XXXXXXXX")
@@ -21,7 +21,7 @@ while [ "$#" -gt 0 ]; do
                 --out) out=$2 ;;
                 --study) study=$2 ;;
                 --workers) workers=$2 ;;
-                --kamotsu) kamotsu=$2 ;;
+                --kamotsu) echo "using the self-hosted MAKOTO_SEED, ignoring --kamotsu" >&2 ;;
             esac
             shift ;;
         ''|*[!a-zA-Z0-9_]* ) usage 2 >&2 ;;
@@ -36,7 +36,7 @@ if [ ! -s "$tmp/names" ]; then
     awk -v s="$study" '$1==s {print $2}' "$specs" > "$tmp/names"
 fi
 [ -s "$tmp/names" ] || usage 2 >&2
-"$here/build-results.sh" "$tmp" "$kamotsu"
+"$here/build-results.sh" "$tmp"
 export MAKOTO_SCALE_RESULTS="$tmp/scale_results"
 while read -r name; do
     [ ! -e "$tmp/$name.plan" ] && [ ! -e "$out/$name.csv" ] || exit 1
@@ -45,4 +45,4 @@ while read -r name; do
     "$MAKOTO_SCALE_RESULTS" 8 "$repeats" "$scaled" "$cap" "$ds" "$fs" "$ids" > "$tmp/$name.plan"
 done < "$tmp/names"
 mkdir -p "$out"
-sh "$here/coco/run.sh" --studies "$tmp" "$previous" normal "$workers" "$out" "$kamotsu"
+sh "$here/coco/run.sh" --studies "$tmp" "$previous" normal "$workers" "$out" "$study"

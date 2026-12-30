@@ -5,9 +5,25 @@ here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/scale-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-"$here/build-results.sh" "$tmp" "${KAMOTSU:-kamotsu}"
+"$here/build-results.sh" "$tmp"
+. "$here/coco/build.sh"
+coco_plan "$here" "$tmp" bench
 cd "$tmp"
 driver=./scale_results
+# Check the six-solver plan against the published cases. The archived
+# CSV sorts solvers by name, so compare the shuffled order separately.
+export LC_ALL=C
+./bench_plan 1 20,40,80,160,320,640 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24 11,12,13,14,15 > schedule
+awk 'NR>1 {print $1,$2,$3,$4,$5}' schedule | sort > cases
+gzip -dc "$here/scaled.csv.gz" | awk -F, '$5=="Makoto" {print $1,$2,$3,$4,$6}' | sort > expected
+cmp expected cases
+./bench_plan 1 20,640 1 11 | sed 's/ *$//' > short
+diff - short <<'EXPECTED'
+20 1 15 2000115 1024 2 5 1 4 0 3
+640 1 11 64000111 2048 4 1 0 5 3 2
+20 1 11 2000111 64 1 0 2 3 4 5
+EXPECTED
+if ./bench_plan 1 640 25 11 > /dev/null; then exit 1; fi
 refuse() {
     if "$driver" "$@" > /dev/null 2>&1; then
         echo "unexpected success for $*" >&2

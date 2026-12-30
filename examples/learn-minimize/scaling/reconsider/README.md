@@ -25,7 +25,7 @@ full budget. The first-hit column includes hits from longer runs.
 
 ## What held the search back
 
-The [optimizer](../../../../crates/makoto-learn/src/minimize/block.rs)
+The [optimizer](../../../../selfhost/learn/later.mkt)
 chooses when to probe many coordinates together. It estimates the
 scale P from the largest absolute difference on calls 4–11 from
 the best cost of the first three calls. A record is a new low. The
@@ -112,6 +112,10 @@ separate problem from 640D 20187.
 
 ## Time to return
 
+The archived timings used Rust. The [timing script](../target_time.sh)
+now collects new measurements with the [Makoto solver](../coco/solver.mkt)
+and `--study reconsider --previous crossing --current reconsider`.
+
 [Two](target.csv.gz) [blocks](target-repeat.csv.gz) each warmed up
 both builds and alternated their order in 12 pairs per case.
 The clock stopped on actual return at the first hit or 1,024 calls.
@@ -146,11 +150,14 @@ The implementation computes default steps with word arithmetic where
 the span fits. It clips signed shifts directly when the entire span
 fits in a positive signed word. It copies each group of eight
 coordinates into a reserved vector when constructing tagged probes.
-The [input control](../check_inputs.rs) matched all 869,120 proposals
+The [input control](../check_inputs.mkt) matched all 869,120 proposals
 across mixed, tiny, single-word and full-width spans.
 
-The [native benchmark](../overhead.rs) checks inputs and costs, then
-times the search on recorded costs or with a live shifted quadratic.
+The table reports the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark checked inputs and costs, then timed the search on
+recorded costs or with a live shifted quadratic.
 Each cell has four runs of 2,400 searches per build, two in each Rust
 module order. We alternated build order every five searches for
 fixed sizes and after a pass over the sizes for varying dimensions.
@@ -216,36 +223,38 @@ the other 23 functions. Both builds hit 196 fixed and 206 scaled targets.
 
 ## Reproduce
 
-Run from `examples/learn-minimize/scaling`. The [audit](../study.sh)
-checks the archived measurements with Kamotsu, gzip and shell utilities.
+### Path replay
+
+From `examples/learn-minimize/scaling`, follow the
+[Makoto setup](../studies/README.md#historical-path-replay) and select
+`crossing` as the previous policy. To reuse measured cost vectors,
+add `--cache DIR` to the path command.
+
+```sh
+work=$(mktemp -d)
+./reconsider_paths.sh --study reconsider --previous crossing --out "$work/paths.csv"
+gzip -dc reconsider/paths.csv.gz | cmp - "$work/paths.csv"
+```
+
+### Archive checks and live experiments
+
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`crossing` and `reconsider`.
 
 ```sh
 ./study.sh reconsider
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-unset PYTHONPATH
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -F0 -p1 < ridge6/previous.patch
-patch -d "$src" -F0 -p1 < bend8/previous.patch
-patch -d "$src" -F0 -p1 < trough7/previous.patch
-patch -d "$src" -F0 -p1 < horizon5/previous.patch
-patch -d "$src" -F0 -p1 < range14/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -F0 -p1 < reconsider/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R reconsider crossing "$runner/"
-"$runner/study.sh" reconsider --replay "$old"
-"$runner/overhead.sh" --previous "$old" --check-inputs
+./study.sh reconsider --replay crossing
+./overhead.sh --previous crossing --check-inputs
 ```
 
 The live replay rebuilds both versions, reconstructs the decision
@@ -256,7 +265,7 @@ six cases through 4,096 calls.
 For the 5,800 earlier problems, [the recorder](../reconsider_paths.sh)
 checks the old cost sequence against the previous archive and records
 a [digest and first differing call](paths.csv.gz) for each case. The
-[Rust comparison](path.rs) regenerates the old inputs and compares
+[Makoto comparison](path.mkt) regenerates the old inputs and compares
 the new inputs coordinate by coordinate. It stops before assigning
 a recorded cost to a different point. Identical paths have identical
 costs on these deterministic objectives. We ran both versions against
@@ -267,14 +276,19 @@ when checking the history. Path comparison does not measure wall time.
 
 Run `bash reconsider/reproduce.sh` from the same directory with the
 environment active to generate all 46 data files in temporary storage.
-The [script](reproduce.sh) captures previous costs live. During development
-we cached the previous costs to reuse them across builds. Native timings
-used the same executable for repeated runs of each layout. The script
-rebuilds it from the same frozen sources. These measurements used
+The [script](reproduce.sh) selects `crossing` and `reconsider`,
+including the separate `reconsider-broad` pilot. It captures previous
+costs live. During development we cached the previous costs to reuse them across builds. The original
+timings used the same executable for repeated runs of each layout.
+The script now rebuilds the Makoto benchmark per file, including the
+`reconsider-flat` control. The archived measurements used
 Python 3.12.16 and rustc 1.95.0 on an Apple M2 Ultra. Jobs overlapped on
 a heavily loaded shared host. The script schedules the studies sequentially.
 
-| Optimizer source | SHA-256 |
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Both minimize.rs | `07acc3d79d0bff0ac986936365cbe21da754db9e6facb7867ea34709b4f87a11` |
 | Previous minimize/block.rs | `f3de981a614d6b3063a9e34550605fc207525c89303c8b590c5b004758541f2e` |

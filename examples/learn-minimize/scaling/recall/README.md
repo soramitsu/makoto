@@ -22,7 +22,7 @@ at 12,265 positions and tied at the other 4,119.
 
 These problems were the remaining misses from the
 [previous study](../turns/README.md). We used their traces to choose
-the conditions and step sizes below. The [optimizer](../../../../crates/makoto-learn/src/minimize/block.rs)
+the conditions and step sizes below. The [optimizer](../../../../selfhost/learn/later.mkt)
 sees the box and observed costs. Only the benchmark uses the instance
 number and the optimum to calculate a hit. A hit closes at least half
 the gap from the initial midpoint to that optimum.
@@ -127,9 +127,13 @@ to 628.992 calls. With the scaled budget they fell from 629.537 to
 
 ## Wall time to return
 
-The [timing driver](../target_time.sh) passes a cost ceiling to the
-[native API](../plateau/target.rs) and verifies the exact evaluation
-count at return. Timing includes the COCO objective, Python callback
+The archived experiment passed a cost ceiling to the Rust optimizer.
+The [timing script](../target_time.sh) now collects new measurements
+with the [Makoto solver](../coco/solver.mkt) and
+`--study recall --previous turns --current recall`.
+
+The driver verifies the exact evaluation count at return.
+Timing includes the COCO objective, Python callback
 and model destruction. Each of the [first](target.csv.gz) and
 [second](target-repeat.csv.gz) blocks warmed up both versions and
 alternated order over 16 adjacent pairs per case. Times in milliseconds
@@ -172,9 +176,12 @@ For equal spans that fit a machine word, each row selects coordinates
 in groups of eight with a scalar remainder. This changes neither the
 allowed coordinate range nor the sequence of proposals.
 
-The [native benchmark](../overhead.rs) checks identical points and
-costs for 256 calls on ten recorded cost streams and ten live shifted
-quadratics. Each measurement covers five searches. Each cell is
+The table reports the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark checked identical points and costs for 256 calls on ten
+recorded cost streams and ten live shifted quadratics.
+Each measurement covers five searches. Each cell is
 the median of 2,880 paired ratios across [six](overhead.csv.gz)
 [runs](overhead-repeat.csv.gz) ([3](overhead-3.csv.gz),
 [4](overhead-4.csv.gz), [5](overhead-5.csv.gz), [6](overhead-6.csv.gz)).
@@ -264,58 +271,41 @@ matched all 122,880 best values, with 70 of 80 fixed hits and
 
 ## Reproduce
 
-Start in `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
-uses Kamotsu, gzip and shell utilities. To verify the actual trajectories,
-build both solvers from source with the [pinned packages](../requirements.txt).
-The live replay reconstructs the first changed batch from the common
-history, checks that each axis has eight steps in each direction and
-compares every incumbent. These runs used Python 3.12.16 and rustc 1.95.0
-on an Apple M2 Ultra.
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`turns` and `recall`.
 
 ```sh
 ./study.sh recall
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-# Restore both versions in a temporary source tree.
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -p1 < ridge6/previous.patch
-patch -d "$src" -p1 < bend8/previous.patch
-patch -d "$src" -p1 < trough7/previous.patch
-patch -d "$src" -p1 < horizon5/previous.patch
-patch -d "$src" -p1 < range14/previous.patch
-patch -d "$src" -p1 < reconsider/previous.patch
-patch -d "$src" -p1 < crossing/previous.patch
-patch -d "$src" -p1 < fourlate/previous.patch
-patch -d "$src" -p1 < ninth/previous.patch
-patch -d "$src" -p1 < twins/previous.patch
-patch -d "$src" -p1 < sweep/previous.patch
-patch -d "$src" -p1 < rescue/previous.patch
-patch -d "$src" -p1 < rebound/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -p1 < recall/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R recall turns "$runner/"
-"$runner/study.sh" recall --replay "$old"
+./study.sh recall --replay turns
 ```
 
-The [reverse patch](previous.patch) restores the optimizer measured by
-the preceding study. To regenerate the trials, run
-`bash recall/reproduce.sh` in the same environment. The [script](reproduce.sh)
-copies the source to a temporary tree and builds each candidate separately.
-It runs the studies sequentially. The archived studies ran concurrently
-on a shared machine, so absolute timings can vary substantially.
+Live replay reconstructs the first changed batch from the common
+history, checks that each axis has eight steps in each direction and
+compares every incumbent. The archived runs used Python 3.12.16
+and rustc 1.95.0 on an Apple M2 Ultra.
 
-| Optimizer source | SHA-256 |
+Run [`bash recall/reproduce.sh`](reproduce.sh) in the same environment.
+It launches batches sequentially and audits the results in a new
+temporary directory.
+
+The script also runs the `recall-broad` pilot against `turns`.
+The archived studies ran concurrently on a shared machine, so
+absolute timings can vary substantially.
+
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Previous minimize.rs | `1fc66f31810c51936a649c1a13fe37b7c4c403713c8b06b3e0754cc698b923cf` |
 | Previous minimize/block.rs | `c748ec659fdc53b36dce0875e3696b836dcba5af1d85e48a68bcc9586f331a41` |

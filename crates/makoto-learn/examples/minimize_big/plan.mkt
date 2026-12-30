@@ -1,0 +1,568 @@
+// Parse the public benchmark flags, schedule the widest cases first and
+// restore the user's order with each job's original ordinal. The launcher
+// handles the worker processes. Only this module interprets their results.
+mod real;
+mod domain;
+mod quotient;
+mod families;
+mod score;
+use std::binary64::from_u64;
+use std::big_endian::store_uint;
+use std::byte_index::Key;
+use std::bytes::equal;
+use std::csv::field;
+use std::decimal::parse_u64;
+use std::statistics::sort_u64;
+
+const FAMILY: usize = 0;
+const WIDTH: usize = 1;
+const DIM: usize = 2;
+const METHOD: usize = 3;
+const GROUP: usize = 4;
+const SET: usize = 5;
+const BUDGET: usize = 6;
+const CASES: usize = 7;
+const ONLY: usize = 8;
+const JOBS: usize = 9;
+const POOL: usize = 10;
+const CSV: usize = 11;
+const TRACE: usize = 12;
+
+fn help() uses io {
+    print_str("options:\n");
+    print_str("  --set tune|seen|seen-too|holdout\n");
+    print_str("                        choose the random instances (default holdout)\n");
+    print_str("  --families A,B        default all\n");
+    print_str("  --bits A,B            default 8,64,128,256,1024,4096,16384\n");
+    print_str("  --dims A,B            default 1,2,3,5,8\n");
+    print_str("  --methods A,B         random, lines (the previous search) and model (the current one),\n");
+    print_str("                        or model with a guide: guided, unrelated, opposite\n");
+    print_str("  --pool N              search N random candidates instead of the whole domain\n");
+    print_str("  --budget N            calls per search (default 256)\n");
+    print_str("  --cases N             instances per family, width and dimension (default 12)\n");
+    print_str("  --case N              only this instance\n");
+    print_str("  --by family,bits,dims columns that split the table (default family)\n");
+    print_str("  --jobs N              parallel searches (default 8)\n");
+    print_str("  --csv                 print every search instead\n");
+    print_str("  --trace               also print every call: improvement, log2 of the gap and\n");
+    print_str("                        log2 of the move from the best input. Use --jobs 1\n");
+}
+
+fn flag(text: &[u8]) -> Option<usize> {
+    if equal(&text, b"--families") { return Some(FAMILY); }
+    if equal(&text, b"--bits") { return Some(WIDTH); }
+    if equal(&text, b"--dims") { return Some(DIM); }
+    if equal(&text, b"--methods") { return Some(METHOD); }
+    if equal(&text, b"--by") { return Some(GROUP); }
+    if equal(&text, b"--set") { return Some(SET); }
+    if equal(&text, b"--budget") { return Some(BUDGET); }
+    if equal(&text, b"--cases") { return Some(CASES); }
+    if equal(&text, b"--case") { return Some(ONLY); }
+    if equal(&text, b"--jobs") { return Some(JOBS); }
+    if equal(&text, b"--pool") { return Some(POOL); }
+    if equal(&text, b"--csv") { return Some(CSV); }
+    if equal(&text, b"--trace") { return Some(TRACE); }
+    None
+}
+
+fn argument(text: &[u8], kind: usize) -> Option<usize> {
+    if kind == FAMILY {
+        for i in 0usize..16 { if families::matches(i, &text) { return Some(i); } }
+        return None;
+    }
+    if kind == METHOD {
+        if equal(&text, b"random") { return Some(0); }
+        if equal(&text, b"lines") { return Some(1); }
+        if equal(&text, b"model") { return Some(2); }
+        if equal(&text, b"guided") { return Some(3); }
+        if equal(&text, b"unrelated") { return Some(4); }
+        if equal(&text, b"opposite") { return Some(5); }
+        return None;
+    }
+    if kind == GROUP {
+        if equal(&text, b"family") { return Some(FAMILY); }
+        if equal(&text, b"bits") { return Some(WIDTH); }
+        if equal(&text, b"dims") { return Some(DIM); }
+        return None;
+    }
+    if kind == SET {
+        if equal(&text, b"tune") { return Some(1); }
+        if equal(&text, b"seen") { return Some(2); }
+        if equal(&text, b"seen-too") { return Some(3); }
+        if equal(&text, b"holdout") { return Some(4); }
+        return None;
+    }
+    let n = parse_u64(&text)?;
+    if n > (usize::MAX as u64) || (n == 0 && kind != ONLY && kind != CASES) { return None; }
+    if kind == WIDTH && n > 2147483646 { return None; }
+    Some(n as usize)
+}
+
+fn selection(text: &[u8], kind: usize) -> Option<Vec<usize>> uses alloc {
+    let mut values: Vec<usize> = vec_new();
+    let mut start = 0usize;
+    for i in 0usize..text.len()+1 {
+        if i == text.len() || text[i] == 44 {
+            let value = argument(&text[start..i], kind)?;
+            if !vec_try_reserve(&mut values, 1) { return None; }
+            vec_push(&mut values, value);
+            start = i+1;
+        }
+    }
+    Some(values)
+}
+
+fn load(index: usize, kind: usize) -> Option<Vec<usize>> uses env, alloc {
+    if index == 0 {
+        if kind == WIDTH { return selection(b"8,64,128,256,1024,4096,16384", WIDTH); }
+        if kind == DIM { return selection(b"1,2,3,5,8", DIM); }
+        if kind == GROUP { return selection(b"family", GROUP); }
+        let n = if kind == FAMILY { 16usize } else { 3usize };
+        let mut values: Vec<usize> = vec_new();
+        if !vec_try_reserve(&mut values, n) { return None; }
+        for i in 0usize..n { vec_push(&mut values, i); }
+        return Some(values);
+    }
+    let mut text = [0u8; 16384];
+    let n = os_arg(index, &mut text);
+    if n <= 0 { return None; }
+    selection(&text[0..n as usize], kind)
+}
+
+fn scalar(index: usize, kind: usize, fallback: usize) -> Option<usize> uses env {
+    if index == 0 { return Some(fallback); }
+    let mut text = [0u8; 64];
+    let n = os_arg(index, &mut text);
+    if n <= 0 { return None; }
+    argument(&text[0..n as usize], kind)
+}
+
+fn column(kind: usize) uses io {
+    if kind == FAMILY { print_str("family"); }
+    else if kind == WIDTH { print_str("bits"); }
+    else { print_str("dims"); }
+}
+
+fn number(value: usize) uses io {
+    print_uint(value as u64);
+    print_str(" ");
+}
+
+#[derive(Copy)]
+struct Batch { first: usize, family: usize, bits: usize, d: usize }
+
+fn interacts(f: usize) -> bool { (f >= 5 && f <= 8) || f >= 14 }
+
+fn allowed(f: usize, bits: usize, d: usize, pool: usize, budget: usize, odd: bool) -> bool {
+    if bits == 0 || bits > 2147483646 || d == 0 || budget == 0 { return false; }
+    if f == 9 && odd && bits < 4 { return false; }
+    if f == 10 && bits < 5 { return false; }
+    if f == 15 && bits < 2 { return false; }
+    // The seeded row matrix, pool and proposal history are flat arrays.
+    // Account for the seed's 32-byte BigInt slots before multiplying.
+    let limit = usize::MAX/32;
+    if d > limit/12 || pool > limit/d || budget > limit/d || bits > usize::MAX/d { return false; }
+    if (f == 5 || f >= 14) && d+3 > limit/d { return false; }
+    true
+}
+
+fn add_key(data: &mut Vec<u8>, keys: &mut Vec<Key>, key: &[u8], value: usize) -> bool uses alloc {
+    let start = data.len();
+    if !std::bytes::append(&mut data, &key) || !vec_try_reserve(&mut keys, 1) { return false; }
+    vec_push(&mut keys, Key { start: start, end: data.len(), value: value });
+    true
+}
+
+fn plan() -> Option<bool> uses env, alloc, io {
+    let mut arg = [0usize; 13];
+    let mut index = 2usize;
+    let mut text = [0u8; 32];
+    while index < usize::MAX
+        decreases usize::MAX-index
+    {
+        let n = os_arg(index, &mut text);
+        if n == -2 { break; }
+        if n <= 0 { return None; }
+        if equal(&text[0..n as usize], b"--help") || equal(&text[0..n as usize], b"-h") { help(); return Some(true); }
+        let kind = flag(&text[0..n as usize])?;
+        if kind == TRACE || kind == CSV { arg[kind] = 1; }
+        else {
+            index += 1;
+            arg[kind] = index;
+        }
+        index += 1;
+    }
+    let families = load(arg[FAMILY], FAMILY)?;
+    let widths = load(arg[WIDTH], WIDTH)?;
+    let dims = load(arg[DIM], DIM)?;
+    let methods = load(arg[METHOD], METHOD)?;
+    let columns = load(arg[GROUP], GROUP)?;
+    let set = scalar(arg[SET], SET, 4)?;
+    let jobs = scalar(arg[JOBS], JOBS, 8)?;
+    let budget = scalar(arg[BUDGET], BUDGET, 256)?;
+    let pool = scalar(arg[POOL], POOL, 0)?;
+    let first = scalar(arg[ONLY], ONLY, 0)?;
+    let cases = scalar(arg[CASES], CASES, 12)?;
+    let count = if arg[ONLY] == 0 { cases } else { 1usize };
+    if first > usize::MAX-count || methods.len() == 0 || count > usize::MAX/methods.len() { return None; }
+    let size = count*methods.len();
+    let mut ordinal = 0usize;
+    let mut batches: Vec<Batch> = vec_new();
+    let mut data: Vec<u8> = vec_new();
+    let mut keys: Vec<Key> = vec_new();
+    for i in 0usize..families.len() {
+        let f = families[i];
+        for j in 0usize..widths.len() {
+            let bits = widths[j];
+            for k in 0usize..dims.len() {
+                let d = dims[k];
+                if d == 1 && interacts(f) { continue; }
+                if !allowed(f, bits, d, pool, budget, count > 1 || first%2 == 1) { return None; }
+                if size > usize::MAX-ordinal || !vec_try_reserve(&mut batches, 1) { return None; }
+                let mut key = [0u8; 16];
+                let priority = usize::MAX - bits*d;
+                if !store_uint(&mut key,0,8,priority as u128) || !store_uint(&mut key,8,8,ordinal as u128)
+                    || !add_key(&mut data, &mut keys, &key, batches.len()) { return None; }
+                vec_push(&mut batches, Batch { first: ordinal, family: f, bits: bits, d: d });
+                ordinal += size;
+            }
+        }
+    }
+    if !std::byte_index::sort(&data, &mut keys) { return None; }
+    number(jobs);
+    for i in 0usize..columns.len() {
+        if i > 0 { print_str(","); }
+        column(columns[i]);
+    }
+    print_str(" ");
+    number(budget);
+    print_uint(arg[CSV] as u64);
+    println();
+    for k in 0usize..keys.len() {
+        let batch = batches[keys[k].value];
+        let mut pos = batch.first;
+        for c in first..first+count {
+            for j in 0usize..methods.len() {
+                number(pos);
+                number(set);
+                number(batch.family);
+                number(batch.bits);
+                number(batch.d);
+                number(c);
+                number(methods[j]);
+                number(budget);
+                number(pool);
+                number(arg[TRACE]);
+                print_uint((1-arg[CSV]) as u64);
+                println();
+                pos += 1;
+            }
+        }
+    }
+    Some(true)
+}
+
+const MISS: u64 = u64::MAX;
+const SIGN: u64 = 0x8000000000000000;
+const INF: u64 = 0x7ff0000000000000;
+
+#[derive(Copy)]
+struct Trial {
+    family: usize,
+    bits: usize,
+    d: usize,
+    method: usize,
+    pct: u64,
+    millionth: u64,
+    exact: u64,
+    gap: u64,
+    depth: u64,
+    escaped: bool,
+    nanos: u64,
+}
+
+fn hit(text: &[u8], calls: u64) -> Option<u64> {
+    if text.len() == 0 { return Some(MISS); }
+    let n = parse_u64(&text)?;
+    if n == 0 || n > calls { return None; }
+    Some(n)
+}
+
+fn trial(data: &[u8], cells: &[usize; 26], budget: usize) -> Option<Trial> {
+    let f = argument(&data[cells[0]..cells[1]], FAMILY)?;
+    let bits = argument(&data[cells[2]..cells[3]], WIDTH)?;
+    let d = argument(&data[cells[4]..cells[5]], DIM)?;
+    let id = argument(&data[cells[6]..cells[7]], ONLY)?;
+    if (d == 1 && interacts(f)) || !allowed(f, bits, d, 0, budget, id%2 == 1) { return None; }
+    let method = argument(&data[cells[8]..cells[9]], METHOD)?;
+    let calls = parse_u64(&data[cells[10]..cells[11]])?;
+    if calls == 0 || calls > budget as u64 { return None; }
+    let pct = hit(&data[cells[12]..cells[13]], calls)?;
+    let millionth = hit(&data[cells[14]..cells[15]], calls)?;
+    let exact = hit(&data[cells[16]..cells[17]], calls)?;
+    if pct > millionth || millionth > exact || (exact != MISS && exact != calls) { return None; }
+    let gap = parse_u64(&data[cells[18]..cells[19]])?;
+    if (gap == score::NEG_INF) != (exact != MISS) { return None; }
+    if gap == score::NAN {
+        if f != 12 || pct != MISS { return None; }
+    } else if real::abs(gap) != INF && real::abs(gap) >= 0x4330000000000000 {
+        return None;
+    }
+    // Store the sentinel -1 as zero so an unsigned sort retains its rank.
+    let mut depth = 0u64;
+    if !equal(&data[cells[20]..cells[21]], b"-1") {
+        depth = parse_u64(&data[cells[20]..cells[21]])?;
+        if depth == 0 { return None; }
+    }
+    let escaped = equal(&data[cells[22]..cells[23]], b"true");
+    if !escaped && !equal(&data[cells[22]..cells[23]], b"false") { return None; }
+    let nanos = parse_u64(&data[cells[24]..cells[25]])?;
+    Some(Trial { family: f, bits: bits, d: d, method: method, pct: pct,
+        millionth: millionth, exact: exact, gap: gap, depth: depth, escaped: escaped, nanos: nanos })
+}
+
+fn rank(t: &Trial, kind: usize) -> usize {
+    if kind == FAMILY { return t.family; }
+    if kind == WIDTH { return t.bits; }
+    t.d
+}
+
+// Encode numeric ranks in the requested order. A repeated grouping
+// column adds a label but cannot change a tie on the preceding columns.
+fn group(t: &Trial, columns: &[usize], out: &mut [u8; 32]) -> bool {
+    let mut used = [false; 3];
+    let mut offset = 0usize;
+    for i in 0usize..columns.len() {
+        let kind = columns[i];
+        if !used[kind] {
+            if !store_uint(&mut out, offset, 8, rank(&t, kind) as u128) { return false; }
+            used[kind] = true;
+            offset += 8;
+        }
+    }
+    store_uint(&mut out, offset, 8, t.method as u128)
+}
+
+fn collect(data: &[u8], columns: &[usize], budget: usize, rows: &mut Vec<Trial>,
+           labels: &mut Vec<u8>, keys: &mut Vec<Key>) -> Option<bool> uses alloc {
+    let mut separate = false;
+    for i in 0usize..columns.len() { if columns[i] == FAMILY { separate = true; } }
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len()-pos
+    {
+        let start = pos;
+        let mut cells = [0usize; 26];
+        for i in 0usize..13 {
+            let cell = field(&data, pos)?;
+            if cell.last != (i == 12) { return None; }
+            cells[2*i] = cell.start;
+            cells[2*i+1] = cell.end;
+            pos = cell.next;
+        }
+        if pos <= start || pos > data.len() { return None; }
+        let t = trial(&data, &cells, budget)?;
+        if !separate && t.gap == score::NAN { continue; }
+        let mut bytes = [0u8; 32];
+        if !group(&t, &columns, &mut bytes)
+            || !add_key(&mut labels, &mut keys, &bytes, rows.len())
+            || !vec_try_reserve(&mut rows, 1) { return None; }
+        vec_push(&mut rows, t);
+    }
+    if !std::byte_index::sort(&labels, &mut keys) { return None; }
+    Some(true)
+}
+
+fn quantile(n: u64, budget: usize) uses io {
+    if n == MISS { print_str(">"); print_uint(budget as u64); }
+    else { print_uint(n); }
+}
+
+fn threshold(rows: &[Trial], keys: &[Key], start: usize, values: &mut [u64], budget: usize, level: usize) uses io {
+    let n = values.len();
+    let mut hits = 0usize;
+    for i in 0usize..n {
+        let t = rows[keys[start+i].value];
+        let value = if level == 0 { t.pct } else if level == 1 { t.millionth } else { t.exact };
+        if value != MISS { hits += 1; }
+        values[i] = value;
+    }
+    sort_u64(&mut values);
+    print_str(" ");
+    score::fixed(real::div(real::f(100*hits), real::f(n)), 0, 0);
+    print_str("%, ");
+    // Nearest ranks ceil(n/2), ceil(9n/10) in the full list, including misses.
+    quantile(values[(n-1)/2], budget);
+    print_str(", ");
+    quantile(values[n-1-n/10], budget);
+    print_str(" |");
+}
+
+fn describe(rows: &[Trial], keys: &[Key], start: usize, values: &mut [u64], columns: &[usize], budget: usize) uses io {
+    let n = values.len();
+    let first = rows[keys[start].value];
+    for i in 0usize..columns.len() {
+        print_str("| ");
+        let kind = columns[i];
+        if kind == FAMILY { families::print_name(first.family); print_str(" "); }
+        else { number(rank(&first, kind)); }
+    }
+    print_str("| ");
+    score::method(first.method);
+    print_str(" |");
+    if first.gap == score::NAN {
+        let mut flagged = 0usize;
+        for i in 0usize..n {
+            let t = rows[keys[start+i].value];
+            values[i] = t.depth;
+            if t.escaped { flagged += 1; }
+        }
+        sort_u64(&mut values);
+        print_str("best has ");
+        if values[n/2] == 0 { print_str("-1"); } else { print_uint(values[n/2]); }
+        print_str(" bits (median), flagged ");
+        print_uint(flagged as u64);
+        print_str("/");
+        print_uint(n as u64);
+        print_str(" |||");
+    } else {
+        for i in 0usize..3 { threshold(&rows, &keys, start, &mut values, budget, i); }
+        // IEEE total order, including the two zeros. This median and
+        // the duration median select the upper middle observation.
+        for i in 0usize..n {
+            let x = rows[keys[start+i].value].gap;
+            values[i] = if x >= SIGN { u64::MAX-x } else { x+SIGN };
+        }
+        sort_u64(&mut values);
+        let y = values[n/2];
+        let mid = if y < SIGN { u64::MAX-y } else { y-SIGN };
+        if mid == score::NEG_INF { print_str(" 0 |"); }
+        else if mid == INF { print_str(" 2^inf |"); }
+        else { print_str(" 2^"); score::fixed(mid, 0, 0); print_str(" |"); }
+    }
+    for i in 0usize..n { values[i] = rows[keys[start+i].value].nanos; }
+    sort_u64(&mut values);
+    let time = values[n/2];
+    let seconds = real::add(from_u64(time/1000000000),
+        real::div(from_u64(time%1000000000), real::f(1000000000)));
+    print_str(" ");
+    score::fixed(real::mul(seconds, real::f(1000)), 2, 0);
+    print_str(" |\n");
+}
+
+fn report(data: &[u8], columns: &[usize], budget: usize) -> Option<bool> uses alloc, io {
+    let mut rows: Vec<Trial> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut keys: Vec<Key> = vec_new();
+    let ok = collect(&data, &columns, budget, &mut rows, &mut labels, &mut keys)?;
+    if !ok { return None; }
+    let mut values: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut values, keys.len()) { return None; }
+    for i in 0usize..keys.len() {
+        vec_push(&mut values, 0);
+        if i > 0 {
+            if equal(&labels[keys[i-1].start..keys[i-1].end], &labels[keys[i].start..keys[i].end])
+                && (rows[keys[i-1].value].gap == score::NAN) != (rows[keys[i].value].gap == score::NAN) {
+                return None;
+            }
+        }
+    }
+    print_str("Hits, median calls and 90th percentile calls within ");
+    number(budget);
+    print_str("calls.\n\n");
+    for i in 0usize..columns.len() { print_str("| "); column(columns[i]); print_str(" "); }
+    print_str("| search | 1% | 1e-6 | exact | median gap left | search ms |\n|");
+    for i in 0usize..columns.len()+6 { print_str(" --- |"); }
+    println();
+    let mut start = 0usize;
+    while start < keys.len()
+        decreases keys.len()-start
+    {
+        let mut end = start+1;
+        while end < keys.len()
+            decreases keys.len()-end
+        {
+            if !equal(&labels[keys[start].start..keys[start].end], &labels[keys[end].start..keys[end].end]) { break; }
+            end += 1;
+        }
+        describe(&rows, &keys, start, &mut values[0..end-start], &columns, budget);
+        start = end;
+    }
+    Some(true)
+}
+
+fn summary() -> Option<bool> uses env, fs, io, alloc {
+    let mut path = [0u8; 4096];
+    let mut extra = [0u8; 1];
+    let n = os_arg(2, &mut path);
+    if n <= 0 || os_arg(5, &mut extra) != -2 { return None; }
+    let columns = load(3, GROUP)?;
+    let budget = scalar(4, BUDGET, 0)?;
+    let data = match std::fs::read(&path[0..n as usize], usize::MAX) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    report(&data, &columns, budget)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    let mut mode = [0u8; 16];
+    let n = os_arg(1, &mut mode);
+    if n > 0 {
+        if equal(&mode[0..n as usize], b"plan") {
+            if plan() == Some(true) { return 0; }
+            eprint_bytes(b"Invalid benchmark options. Use --help for the supported flags.\n");
+            return 2;
+        }
+        if equal(&mode[0..n as usize], b"summary") {
+            if summary() == Some(true) { return 0; }
+            eprint_bytes(b"Invalid benchmark summary arguments or results.\n");
+            return 2;
+        }
+    }
+    eprint_bytes(b"usage: plan plan [OPTIONS] | plan summary FILE BY BUDGET\n");
+    2
+}
+
+#[test]
+fn known_flags_and_valid_shape() {
+    assert flag(b"--families") == Some(FAMILY);
+    assert argument(b"waves", FAMILY) == Some(4);
+    assert argument(b"seen-too", SET) == Some(3);
+    assert argument(b"unrelated", METHOD) == Some(4);
+    assert argument(b"unknown", METHOD) == None;
+    assert argument(b"budget", GROUP) == None;
+    assert argument(b"0", CASES) == Some(0);
+    assert argument(b"0", BUDGET) == None && argument(b"0", JOBS) == None;
+    assert argument(b"2147483647", WIDTH) == None;
+    assert argument(b"18446744073709551616", POOL) == None;
+    assert allowed(0, 16384, 8, 2000, 256, true);
+    assert !allowed(0, 8, 8, usize::MAX, 256, false);
+    assert !allowed(14, 8, usize::MAX/64, 0, 1, false);
+    assert !allowed(9, 3, 1, 0, 1, true) && !allowed(10, 4, 2, 0, 1, false);
+    let mut skipped = 0usize;
+    for f in 0usize..16 { if interacts(f) { skipped += 1; } }
+    assert skipped == 6;
+}
+
+fn rows_in_fixture(data: &[u8], kind: usize) -> Option<usize> uses alloc {
+    let columns = [kind];
+    let mut rows: Vec<Trial> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut keys: Vec<Key> = vec_new();
+    let ok = collect(&data, &columns, 256, &mut rows, &mut labels, &mut keys)?;
+    assert ok && rows.len() == keys.len();
+    Some(keys.len())
+}
+
+#[test]
+fn summary_validates_hits_and_separates_endless_costs() uses alloc {
+    assert rows_in_fixture(b"quadratic,8,1,0,lines,4,4,4,4,18442240474082181120,-1,false,900\n", FAMILY) == Some(1);
+    assert rows_in_fixture(b"unbounded,8,1,0,model,256,,,,9221120237041090560,18,true,300\n", DIM) == Some(0);
+    assert rows_in_fixture(b"unbounded,8,1,0,model,256,,,,9221120237041090560,18,true,300\n", FAMILY) == Some(1);
+    assert rows_in_fixture(b"quadratic,8,1,0,random,256,,,,9221120237041090560,18,true,300\n", FAMILY) == None;
+    assert rows_in_fixture(b"quadratic,8,1,0,random,256,,,2,18442240474082181120,-1,false,20\n", FAMILY) == None;
+    assert rows_in_fixture(b"quadratic,8,1,0,random,256,101,1,,0,-1,false,20\n", FAMILY) == None;
+    assert rows_in_fixture(b"quadratic,8,1,0,other,256,,,,0,-1,false,20\n", FAMILY) == None;
+    assert rows_in_fixture(b"quadratic,8,1,0,random,256,,,,0,-1,false\n", FAMILY) == None;
+}

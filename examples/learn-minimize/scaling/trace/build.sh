@@ -1,33 +1,32 @@
 # shellcheck shell=sh
 # Source this file with "here" set to the absolute scaling directory.
-# Keep private package locks, generated solver sources and COCO state off-tree.
 . "${here:?}/coco/build.sh"
-# The launchers select the working solver or a historical source tree.
-# shellcheck disable=SC2034
-source_dir=$here/../../../crates/makoto-learn/src
-kamotsu=${KAMOTSU:-kamotsu}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/scale-trace.XXXXXXXX")
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
 trace_build() {
-    if [ -n "${MAKOTO_SCALE_TRACE:-}" ]; then
+    if [ "${1:-}" = --tests ]; then
+        set -- -DMAKOTO_TEST
+    elif [ -n "${MAKOTO_SCALE_TRACE:-}" ]; then
         driver=$MAKOTO_SCALE_TRACE
         case $driver in /*) ;; *) driver=$PWD/$driver ;; esac
         [ -x "$driver" ] || exit 1
         return
     fi
-    kamotsu=$(command -v "$kamotsu")
-    case $kamotsu in /*) ;; *) kamotsu=$PWD/$kamotsu ;; esac
-    pkg=$tmp/examples/learn-minimize/scaling/trace
-    lib=$tmp/libraries/serde_json
-    mkdir -p "$pkg" "$lib/src"
-    cp -R "$here/trace/src" "$here/trace/Kamotsu.toml" "$pkg/"
-    cp "$here"/../../../libraries/serde_json/src/json_float*.mkt "$lib/src/"
-    sed 's/^modules = .*/modules = ["json_float"]/' "$here/../../../libraries/serde_json/Kamotsu.toml" > "$lib/Kamotsu.toml"
-    "$kamotsu" --package "$pkg" build >&2
-    driver=$pkg/target/debug/scale_trace
+    root=$(CDPATH='' cd "$here/../../.." && pwd -P)
+    seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+    mkdir "$tmp/trace"
+    cp "$here"/trace/src/*.mkt "$root"/libraries/serde_json/src/json_float*.mkt "$tmp/trace/"
+    { echo 'mod json_float;'; cat "$here/trace/src/main.mkt"; } > "$tmp/trace/main.mkt"
+    sh "$root/selfhost/maintainer/reference-input.sh" "$tmp/trace/main.mkt" "$tmp/src" \
+        binary64 bytes csv decimal float_parse fs little_endian sha256 -- \
+        json_float display measure probes > "$tmp/trace.input"
+    "$seed" < "$tmp/trace.input" > "$tmp/trace.c"
+    driver=$tmp/scale_trace
+    "${CC:-cc}" -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type "$@" \
+        "$tmp/trace.c" -o "$driver"
 }
 
 unpack() {

@@ -1,19 +1,19 @@
 #!/bin/sh
 # Regression checks for the COCO domain planner and foreign callback.
 set -eu
+case "$#:${1:-}" in 0:|1:--paired|1:--benchmark) ;; *) exit 2 ;; esac
 here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
+if [ -d "$here/archives" ]; then here=$(CDPATH='' cd "$here/archives" && pwd -P); fi
 . "$here/coco/build.sh"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/coco-test.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-kamotsu=${KAMOTSU:-kamotsu}
 if [ -z "${MAKOTO_SCALE_RESULTS:-}" ]; then
-    "$here/build-results.sh" "$tmp" "$kamotsu"
+    "$here/build-results.sh" "$tmp"
     MAKOTO_SCALE_RESULTS=$tmp/scale_results
 fi
-cp -R "$here/coco/src" "$here/coco/Kamotsu.toml" "$tmp/"
-"$kamotsu" --package "$tmp" build >&2
-plan=$tmp/target/debug/coco_plan
+coco_plan "$here" "$tmp" coco
+plan=$tmp/coco_plan
 
 # Split every 500 identifiers, sort and deduplicate. A small dimension
 # selects bbob instead of bbob-largescale.
@@ -60,3 +60,37 @@ if "$MAKOTO_SCALE_RESULTS" 2 5 < "$tmp/short" >/dev/null 2>&1; then
     exit 1
 fi
 echo "COCO suites, worker order, Q48, budget and threshold checks passed"
+
+if [ "${1:-}" = --paired ]; then
+    # Exercise both workers and preserve the order of the archived pairs.
+    # The regional baseline and current search both use the Makoto adapter.
+    sh "$here/paired.sh" --previous "$here/regions/previous.mkt" --workers 2 \
+        --dimensions 20 --functions 1 --instances 11 12 --out "$tmp/paired.csv"
+    columns=1-10,12-17,19,21,23-26
+    gzip -dc "$here/regions/coco.csv.gz" | \
+        awk -F, 'NR==1 || ($1==20 && $2==1 && ($3==11 || $3==12))' | \
+        cut -d, -f"$columns" > "$tmp/reference"
+    [ "$(wc -l < "$tmp/reference")" -eq 5 ]
+    cut -d, -f"$columns" "$tmp/paired.csv" | cmp - "$tmp/reference"
+    sh "$here/paired.sh" --previous ridge6 --current current --legacy-previous --workers 2 \
+        --dimensions 20 --functions 1 --instances 11 12 --out "$tmp/grid.csv"
+    cut -d, -f"$columns" "$tmp/grid.csv" | cmp - "$tmp/reference"
+    echo "Regional COCO pairs match on all non-time fields"
+fi
+
+if [ "${1:-}" = --benchmark ]; then
+    # The cross-solver runner uses a different plan and result shape from pairs.
+    sh "$here/benchmark.sh" --policy review --workers 2 --dimensions 20 \
+        --functions 9 15 --instances 11 --out "$tmp/smoke.csv"
+    awk -F, 'NR>1 { seen[$2,$5]++ }
+        END { if (NR!=13) exit 1
+              for (row in seen) if (seen[row]!=1) exit 1 }' "$tmp/smoke.csv"
+    benchmark_rows() {
+        awk -F, '$1==20 && ($2==9 || $2==15) && $3==11 && $5=="Makoto"' |
+            cut -d, -f1-10,12-17,19,21 | LC_ALL=C sort
+    }
+    gzip -dc "$here/trials.csv.gz" | benchmark_rows > "$tmp/reference"
+    [ "$(wc -l < "$tmp/reference")" -eq 2 ]
+    benchmark_rows < "$tmp/smoke.csv" | cmp - "$tmp/reference"
+    echo "Review matches all non-time fields in the six-solver run"
+fi

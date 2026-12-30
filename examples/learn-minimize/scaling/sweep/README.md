@@ -13,7 +13,7 @@ problems, the gain was much smaller at one evaluation per search on average.
 The target closes half the gap between the initial midpoint cost and
 COCO's known optimum on BBOB large-scale function 16. The search sees
 the box, measured costs and, for early return, a cost ceiling. The
-[optimizer](../../../../crates/makoto-learn/src/minimize/block.rs)
+[optimizer](../../../../selfhost/learn/schedule.mkt)
 receives no benchmark identifier or known optimum.
 
 | D | Instance | First hit | Gap closed at 1,024, previous → updated | At 4,096 | First changed input | First lower best cost |
@@ -89,7 +89,7 @@ previous fitted centers had lost to the best probe of the second
 batch. Every third-batch probe lost to the second center. Once the
 full fourth fit beat the second batch's best probe, the update kept
 the even better preview and changed directions around it. The
-[tests](../../../../crates/makoto-learn/src/minimize/tests.rs) also
+[tests](../../../../selfhost/learn/projection.mkt) also
 cover a flat partial fit that skips the preview. An ordinary probe on
 call 128 cannot trigger this rule.
 
@@ -155,8 +155,12 @@ every best value on both cases.
 
 ### Time to return on the 14 misses
 
-The [target bridge](../plateau/target.rs) passes a ceiling to the
-optimizer and exits on success or after 1,024 evaluations. The
+The archived experiment passed a ceiling to the Rust optimizer.
+The [timing script](../target_time.sh) now collects new measurements
+with the [Makoto solver](../coco/solver.mkt) and
+`--study sweep --previous rescue --current sweep`.
+
+The optimizer exited on success or after 1,024 evaluations. The
 [first block](target.csv.gz) and [second block](target-repeat.csv.gz)
 each ran 16 adjacent pairs per case after warming both versions,
 alternating order. Rows show separate median milliseconds and the
@@ -203,9 +207,12 @@ the first hit or scaled cap was effectively unchanged at 1.0021
 
 ### Native optimizer time
 
-The [Rust benchmark](../overhead.rs) checks the proposals before
-timing five searches per pair. Recorded costs isolate the optimizer.
-A shifted quadratic includes a live Rust objective. There were 2,880
+The tables report the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark checked the proposals before timing five searches
+per pair. Recorded costs isolated the optimizer. A shifted
+quadratic included a live objective. There were 2,880
 pairs per cell at a repeated dimension and 1,440 with changing
 dimensions. Each value is the median updated/previous time ratio.
 
@@ -304,56 +311,44 @@ tied on all 122,880 best values with 70 fixed and 77 scaled hits.
 
 ## Reproduce
 
-Start in `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
-uses Kamotsu, gzip and shell utilities. Live replay needs Rust and the
-[pinned dependencies](../requirements.txt). It checks the first changed
-batch and every best value on all 19 improved trajectories, including
-the four extensions through 4,096 calls. Measurements used Python
-3.12.16 and rustc 1.95.0 on an Apple M2 Ultra.
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`rescue` and `sweep`.
 
 ```sh
 ./study.sh sweep
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-unset PYTHONPATH
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -p1 < ridge6/previous.patch
-patch -d "$src" -p1 < bend8/previous.patch
-patch -d "$src" -p1 < trough7/previous.patch
-patch -d "$src" -p1 < horizon5/previous.patch
-patch -d "$src" -p1 < range14/previous.patch
-patch -d "$src" -p1 < reconsider/previous.patch
-patch -d "$src" -p1 < crossing/previous.patch
-patch -d "$src" -p1 < fourlate/previous.patch
-patch -d "$src" -p1 < ninth/previous.patch
-patch -d "$src" -p1 < twins/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -p1 < sweep/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R sweep rescue "$runner/"
-"$runner/study.sh" sweep --replay "$old"
+./study.sh sweep --replay rescue
 ```
 
-The [reverse patch](previous.patch) restores the [previous version](../rescue/README.md).
-Run `bash sweep/reproduce.sh` in the same environment to regenerate
-the 36 trial files and replay them. The [script](reproduce.sh) stages
-the sources and runs each experiment sequentially. The archived runs
-shared a busy host, most ran concurrently and several used multiple
-workers. Expect absolute timings to vary. The [paired runner](../paired.sh)
-splits long instance selections into COCO suites of at most 500 and
-looks up each problem by its original identifier.
+Live replay checks the first changed batch and every best value on
+all 19 improved trajectories, including the four extensions through
+4,096 calls. The archived runs used Python 3.12.16 and rustc 1.95.0
+on an Apple M2 Ultra.
 
-| Optimizer source | SHA-256 |
+Run [`bash sweep/reproduce.sh`](reproduce.sh) in the same environment.
+It launches batches sequentially and audits the results in a new
+temporary directory.
+
+The 36 trial files include the `sweep-broad` pilot against `rescue`.
+The archived runs shared a busy host. Most ran concurrently and
+several used multiple workers. Expect absolute timings to vary.
+The [paired runner](../paired.sh) splits long instance selections
+into COCO suites of at most 500 and looks up each problem by its
+original identifier.
+
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Both versions of minimize.rs | `bd879cf743a5529b39a37952eed5b3eb4e3f7b378e824294c58078aa83044676` |
 | Previous minimize/block.rs | `dccb25bece4a48d30c6682e376f5246b6cca0bc349941301cf7dbef1965a866e` |

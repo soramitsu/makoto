@@ -1,5 +1,16 @@
+// The single-threaded loader calls each library once before timing. Its
+// private cache holds the 640D rows and an initialization word.
+#ifdef MAKOTO_REPLAY
+#define main makoto_entry
+#include <generated.c>
+#undef main
+
+__attribute__((visibility("default"))) uint64_t time_replay(void) {
+    static m_u64 cache[2 * 5 * 256 + 1];
+    return MAKOTO_REPLAY((m_mut){cache, sizeof cache / sizeof cache[0]});
+}
+#else
 // The Makoto planner supplies the load order followed by the call orders.
-// Rust's time_replay measures a group internally. No I/O is timed.
 #include <dlfcn.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -32,10 +43,11 @@ int main(void) {
                 }
             } else {
                 times[i] = fn[i]();
+                if (!times[i]) return 1;
             }
         }
         if (load) {
-            for (int i = 0; i < 3; i++) fn[i]();
+            for (int i = 0; i < 3; i++) if (!fn[i]()) return 1;
             puts("order,prior,previous,current");
             load = 0;
         } else {
@@ -45,3 +57,4 @@ int main(void) {
     }
     return load || ferror(stdin) || fflush(stdout) != 0;
 }
+#endif

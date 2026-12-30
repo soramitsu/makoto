@@ -1,0 +1,242 @@
+// The same objective wrapper and stopping rule serve every method. The
+// search receives only the observation, never the known minimum.
+use domain::Axis;
+use families::Instance;
+
+pub const NEG_INF: u64 = 0xfff0000000000000;
+pub const NAN: u64 = 0x7ff8000000000000;
+
+// Match the study's leading-60-bit conversion. Successive squarings of
+// a Q63 significand extract the fractional bits of its base-two logarithm.
+pub fn log2(value: BigInt) -> u64 {
+    let n = domain::bits(value);
+    if n == 0 { return NEG_INF; }
+    let shift = if n > 60 { n-60 } else { 0usize };
+    let top = (domain::abs(value) >> (shift as u32)) as u64;
+    let word = std::binary64::from_u64(top);
+    let exp = (word >> 52) - 1023;
+    let mut x = (((word & 0xfffffffffffff) | 0x10000000000000) as u128) << 11;
+    let mut fraction = 0u64;
+    for i in 0usize..60 {
+        x = (x*x) >> 63;
+        fraction <<= 1;
+        if x >= (1u128 << 64) { x >>= 1; fraction += 1; }
+    }
+    let scaled = ((exp as u128) << 60) + (fraction as u128);
+    let leading = real::div(real::mag(scaled), real::mag(1u128 << 60));
+    real::add(leading, real::f(shift))
+}
+
+pub fn method(id: usize) uses io {
+    if id == 0 { print_str("random"); }
+    else if id == 1 { print_str("lines"); }
+    else if id == 2 { print_str("model"); }
+    else if id == 3 { print_str("guided"); }
+    else if id == 4 { print_str("unrelated"); }
+    else { assert id == 5; print_str("opposite"); }
+}
+
+fn pad(n: u64, width: usize) uses io {
+    let mut value = n;
+    let mut size = 1usize;
+    while value >= 10
+        decreases value
+    {
+        value /= 10;
+        size += 1;
+    }
+    if size < width {
+        for i in size..width { print_str(" "); }
+    }
+}
+
+// Round the exact significand once, with ties to even.
+pub fn fixed(bits: u64, decimals: usize, width: usize) uses io {
+    if bits == NEG_INF {
+        if width > 4 { for i in 4usize..width { print_str(" "); } }
+        print_str("-inf");
+        return;
+    }
+    if bits == NAN { print_str("NaN"); return; }
+    let scale = if decimals == 2 { 100u64 } else if decimals == 1 { 10u64 } else { 1u64 };
+    let mag = real::abs(bits);
+    let power = mag >> 52;
+    let mut units = 0u64;
+    if power >= 1012 {
+        assert power < 1075;
+        let div = 1u64 << ((1075-power) as u32);
+        let value = ((mag & 0xfffffffffffff) | 0x10000000000000) * scale;
+        units = value / div;
+        let rem = value % div;
+        if rem > div/2 || (rem == div/2 && units%2 == 1) { units += 1; }
+    }
+    let negative = bits != mag;
+    let sign = if negative { 1usize } else { 0usize };
+    let extra = if decimals > 0 { decimals+1+sign } else { sign };
+    if width > extra { pad(units/scale, width-extra); }
+    if negative { print_str("-"); }
+    print_uint(units/scale);
+    if decimals > 0 {
+        print_str(".");
+        if decimals == 2 && units%scale < 10 { print_str("0"); }
+        print_uint(units%scale);
+    }
+}
+
+#[derive(Copy)]
+pub struct Trial {
+    pub finite: bool,
+    pub first: BigInt,
+    pub optimum: BigInt,
+    limit1: BigInt,
+    limit2: BigInt,
+    pub calls: usize,
+    pub best: usize,
+    pub low: BigInt,
+    hit1: usize,
+    hit2: usize,
+    pub exact: usize,
+    trace: bool,
+    pub elapsed: i64,
+}
+
+pub fn new(first: BigInt, optimum: BigInt, finite: bool, trace: bool) -> Trial {
+    assert !finite || first >= optimum;
+    let gap = first - optimum;
+    Trial { finite: finite, first: first, optimum: optimum, limit1: optimum+gap/100,
+        limit2: optimum+gap/1000000, calls: 0, best: 0, low: 0, hit1: 0, hit2: 0, exact: 0,
+        trace: trace, elapsed: 0 }
+}
+
+pub fn measure(t: &mut Trial, inst: &Instance, bounds: &[Axis], data: &[BigInt],
+               x: &[BigInt], center: &mut [BigInt]) -> BigInt uses time, io, alloc {
+    let begin = os_steady_ns();
+    assert begin >= 0 && x.len() == bounds.len();
+    for j in 0usize..x.len() {
+        assert (!bounds[j].lower || bounds[j].lo <= x[j]) && (!bounds[j].upper || bounds[j].hi >= x[j]);
+    }
+    let y = families::objective(&inst,&data,&x);
+    let improved = t.calls == 0 || y < t.low;
+    t.calls += 1;
+    if t.trace {
+        pad(t.calls as u64,4);
+        print_uint(t.calls as u64);
+        if improved { print_str(" * "); } else { print_str("   "); }
+        let gap = if t.finite { y-t.optimum } else { y };
+        fixed(log2(gap),2,9);
+        print_str("  [");
+        for j in 0usize..x.len() {
+            if j > 0 { print_str(" "); }
+            let delta = x[j]-center[j];
+            if delta < 0 { print_str("-"); } else { print_str("+"); }
+            fixed(log2(delta),1,0);
+            if improved { center[j] = x[j]; }
+        }
+        print_str("]\n");
+    }
+    if improved {
+        t.low = y;
+        t.best = t.calls-1;
+        if t.finite {
+            assert y >= t.optimum;
+            if t.hit1 == 0 && y <= t.limit1 { t.hit1 = t.calls; }
+            if t.hit2 == 0 && y <= t.limit2 { t.hit2 = t.calls; }
+            if y == t.optimum { t.exact = t.calls; }
+        }
+    }
+    let end = os_steady_ns();
+    assert end >= begin;
+    t.elapsed += end-begin;
+    y
+}
+
+fn hit(n: usize) uses io {
+    if n != 0 { print_uint(n as u64); }
+    print_str(",");
+}
+
+pub fn gap(t: &Trial) -> u64 {
+    if !t.finite { return NAN; }
+    if t.low == t.optimum { return NEG_INF; }
+    let left = log2(t.low-t.optimum);
+    let initial = log2(t.first-t.optimum);
+    if initial == NEG_INF { return 0x7ff0000000000000; }
+    real::sub(left,initial)
+}
+
+pub fn emit(t: &Trial, duration: i64, escaped: bool, raw: bool) uses io {
+    assert t.calls > 0 && duration >= t.elapsed;
+    print_uint(t.calls as u64);
+    print_str(",");
+    hit(t.hit1);
+    hit(t.hit2);
+    hit(t.exact);
+    let left = gap(&t);
+    if raw { print_uint(left); }
+    else if left == 0x7ff0000000000000 { print_str("inf"); }
+    else { fixed(left,1,0); }
+    print_str(",");
+    if t.low < 0 { print_uint(domain::bits(t.low) as u64); } else { print_str("-1"); }
+    if escaped { print_str(",true,"); } else { print_str(",false,"); }
+    let nanos = (duration-t.elapsed) as u64;
+    if raw { print_uint(nanos); } else { print_uint(nanos/1000); }
+    println();
+}
+
+// Immutable coefficients are stored before the first observation. Keep
+// the displaced and unrelated guides out of the true objective's budget.
+#[derive(Copy)]
+pub struct Source {
+    pub trial: Trial,
+    pub inst: Instance,
+    pub other: Instance,
+    pub method: usize,
+    pub inputs: usize,
+    pub length: usize,
+    pub prefix: usize,
+}
+
+pub fn predict(s: &Source, data: &[BigInt], x: &[BigInt]) -> BigInt uses alloc {
+    if s.method == 3 {
+        let mut shifted: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut shifted,x.len());
+        for j in 0usize..x.len() { vec_push(&mut shifted,x[j]+data[s.length+j]); }
+        let inst = s.inst;
+        return families::objective(&inst,&data[0..s.length],&shifted);
+    }
+    if s.method == 4 {
+        let other = s.other;
+        return families::objective(&other,&data[s.length+s.inputs..s.prefix],&x);
+    }
+    assert s.method == 5;
+    let inst = s.inst;
+    -families::objective(&inst,&data[0..s.length],&x)
+}
+
+pub fn observe(s: &mut Source, bounds: &[Axis], data: &[BigInt],
+               x: &[BigInt], best: usize) -> BigInt uses time, io, alloc {
+    let mut center: Vec<BigInt> = vec_new();
+    let mut t = s.trial;
+    if t.trace {
+        assert vec_try_reserve(&mut center,x.len());
+        let start = s.prefix + (s.inputs+1)*best;
+        for j in 0usize..x.len() {
+            let a = bounds[j];
+            let c = if t.calls == 0 { domain::origin(&a) } else { data[start+j] };
+            vec_push(&mut center,c);
+        }
+    }
+    let inst = s.inst;
+    let y = measure(&mut t,&inst,&bounds,&data[0..s.length],&x,&mut center);
+    s.trial = t;
+    y
+}
+
+#[test]
+fn logarithm_powers() {
+    let one: BigInt = 1;
+    assert log2(0) == NEG_INF && log2(-1) == 0;
+    assert log2(one << 16384) == real::f(16384);
+    assert log2(3) == 0x3ff95c01a39fbd68;
+    assert log2(-(one << 704)) == real::f(704);
+}

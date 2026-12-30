@@ -1,0 +1,57 @@
+// Probabilities for uniform draws without replacement, as integers in units
+// of 2^-64. Miss rates round up, so no hit rate is ever overstated.
+pub const ONE: u128 = 18446744073709551616;
+
+fn shrink(miss: u128, numerator: usize, denominator: usize) -> u128 {
+    let d = denominator as u128;
+    (miss * numerator as u128 + d - 1) / d
+}
+
+// Enough draws to reach the top `fraction` percent with `confidence`
+// percent. Each draw misses with probability at most 1 - fraction.
+pub fn rank_budget(len: usize, fraction: usize, confidence: usize) -> usize {
+    assert len > 0 && fraction > 0 && fraction <= 100 && confidence > 0 && confidence <= 100;
+    if confidence <= fraction { return 1; }
+    let mut miss = ONE;
+    let mut draws = 0usize;
+    while draws < len && miss * 100 > ONE * (100 - confidence) as u128 {
+        miss = shrink(miss, 100 - fraction, 100);
+        draws += 1;
+    }
+    draws
+}
+
+// C(n-k, b) / C(n, b), the chance that b draws miss all k of n positions.
+// Exchanging k and b leaves the ratio unchanged.
+pub fn miss(n: usize, k: usize, b: usize) -> u128 {
+    assert k <= n && b <= n;
+    if b > n - k { return 0; }
+    let terms = if k < b { k } else { b };
+    let removed = if k < b { b } else { k };
+    let mut rate = ONE;
+    for i in 0usize..terms { rate = shrink(rate, n - removed - i, n - i); }
+    rate
+}
+
+pub fn hits(n: usize, k: usize, budget: usize, percent: usize) -> bool {
+    let b = if budget < n { budget } else { n };
+    miss(n, k, b) * 100 <= ONE * (100 - percent) as u128
+}
+
+// Round value / unit to `places` decimals, halves up.
+pub fn rounded(value: u128, unit: u128, places: usize) -> u64 {
+    let mut scale = 1u128;
+    for i in 0usize..places { scale = scale * 10; }
+    ((2 * value * scale + unit) / (2 * unit)) as u64
+}
+
+pub fn decimal(units: u64, places: usize) uses io {
+    let mut scale = 1u64;
+    for i in 0usize..places { scale = scale * 10; }
+    print_uint(units / scale);
+    if places > 0 { print_str("."); }
+    while scale > 1 {
+        scale = scale / 10;
+        print_uint(units / scale % 10);
+    }
+}

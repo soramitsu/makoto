@@ -1,0 +1,78 @@
+// Comparison policy before regional search. See previous.patch for the
+// original differences. Wide projections are shared by both policies.
+use blocks::Blocks;
+
+pub struct Regions {
+    turn: usize,
+    axes: Vec<usize>,
+    pass: usize,
+    end: usize,
+    stream: u64,
+    anchor: usize,
+    resumed: bool,
+}
+
+pub fn uses_blocks(count: usize) -> bool { count >= 8 }
+
+pub fn new() -> Regions uses alloc {
+    Regions { turn: 0, axes: vec_new(), pass: 0, end: 0, stream: 0, anchor: 0, resumed: false }
+}
+
+// Cycle once per unit of span, capped at three turns per axis. The eighth
+// measurement is reserved for exploration and does not advance the cycle.
+fn axis(r: &mut Regions, axes: &[usize], spans: &[u128]) -> usize {
+    let mut total = 0usize;
+    let mut j = 0usize;
+    for i in 0usize..axes.len() {
+        if total <= r.turn { j = axes[i]; }
+        total += schedule::lower(spans[axes[i]], 3) as usize;
+    }
+    r.turn = (r.turn+1)%total;
+    j
+}
+
+pub fn next(r: &mut Regions, b: &mut Blocks, spans: &[u128], points: &[u128], costs: &[u128],
+            best: usize, rng: &mut [u64], slots: &[usize], out: &mut [u64]) -> bool uses alloc {
+    let n = costs.len();
+    let count = b.axes.len();
+    if !uses_blocks(count) {
+        if n%8 == 0 { return false; }
+        let j = axis(&mut r, &b.axes, &spans);
+        return line::next(&spans, &points, &costs, best, j, &mut out);
+    }
+    let mut home = best;
+    let delay = if count/3 > 16 { count/3 } else { 16usize };
+    if r.resumed {
+        if costs[n-1] < costs[r.anchor] { r.anchor = n-1; }
+        home = r.anchor;
+    } else if r.axes.len() > 0 && n >= 16*delay {
+        blocks::resume(&mut b, &r.axes, r.pass, r.end);
+        rng[0] = r.stream;
+        home = r.anchor;
+        r.resumed = true;
+    }
+    if blocks::review_group(&mut b, &costs, home) {
+        assert r.axes.len() == 0;
+        assert vec_try_reserve(&mut r.axes, count);
+        for i in 0usize..count { vec_push(&mut r.axes, b.axes[i]); }
+        r.pass = blocks::pass(&b);
+        r.end = blocks::end(&b);
+        r.stream = rng[0];
+        r.anchor = home;
+    }
+    blocks::reviewed(&mut b, &spans, &points, &costs, home, &mut rng, &slots, &mut out)
+}
+
+#[test]
+fn short_cycle() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 4);
+    vec_push(&mut spans, 1u128);
+    vec_push(&mut spans, 0u128);
+    vec_push(&mut spans, 2u128);
+    vec_push(&mut spans, u128::MAX);
+    let axes = [0usize, 2, 3];
+    let expected = [0usize, 2, 2, 3, 3, 3, 0];
+    let mut r = new();
+    for i in 0usize..expected.len() { assert axis(&mut r, &axes, &spans) == expected[i]; }
+}

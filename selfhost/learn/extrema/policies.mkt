@@ -1,0 +1,148 @@
+// Compare policies on paired trials and print one CSV row per recording and
+// policy. Generation and exhaustive scoring stay outside the timer, and no
+// search sees the optimum. policies [TRIALS], 65 by default.
+mod recordings;
+mod draws;
+mod search;
+mod bounded;
+mod chance;
+use search::Policy;
+
+const BOUNDED: usize = 0;
+const REFINED: usize = 1;
+const UNIFORM: usize = 2;
+const POLICIES: usize = 3;
+// Totals for each recording and policy.
+const CALLS: usize = 0;
+const GAP: usize = 1;
+const EXACT: usize = 2;
+const CERTIFIED: usize = 3;
+const TOP: usize = 4;
+const FIELDS: usize = 5;
+
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0u64); }
+    out
+}
+
+// Print total / trials with the given number of decimals.
+fn mean(total: u64, scale: u64, trials: usize, places: usize) uses io {
+    print_str(",");
+    chance::decimal(chance::rounded((total * scale) as u128, trials as u128, places), places);
+}
+
+fn sort(times: &mut [u64], start: usize, count: usize) {
+    for i in 1usize..count {
+        let x = times[start + i];
+        let mut j = i;
+        while j > 0 && times[start + j - 1] > x {
+            times[start + j] = times[start + j - 1];
+            j -= 1;
+        }
+        times[start + j] = x;
+    }
+}
+
+fn compare(len: usize, trials: usize, budget: usize, minimum: bool) uses alloc, io, time {
+    let mut stats = zeros(recordings::SERIES * POLICIES * FIELDS);
+    let mut times = zeros(recordings::SERIES * POLICIES * trials);
+    let mut trace: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut trace, budget);
+    for i in 0usize..budget { vec_push(&mut trace, 0usize); }
+    for trial in 0usize..trials {
+        let rows = recordings::suite(len, 42 + trial as u64);
+        for c in 0usize..recordings::SERIES {
+            let base = c * len;
+            let mut optimum = 0u64;
+            for t in 0usize..len {
+                let s = search::score(minimum, rows[base + t]);
+                if s > optimum { optimum = s; }
+            }
+            let change = recordings::max_change(c);
+            for kind in 0usize..POLICIES {
+                if kind != BOUNDED || change > 0 {
+                    let uniform = if kind == REFINED { budget * 3 / 4 } else { budget };
+                    let p = Policy { minimum: minimum, uniform: uniform, budget: budget,
+                        threshold: search::NO_THRESHOLD, seed: trial as u64 };
+                    let start = os_steady_ns();
+                    let r = if kind == BOUNDED {
+                        bounded::run(&rows, base, len, minimum, budget, change, 0, &mut trace)
+                    } else { search::run(&rows, base, len, p, &mut trace) };
+                    let elapsed = os_steady_ns() - start;
+
+                    let gap = optimum - r.score;
+                    assert r.stop != search::CONTRADICTION && r.calls <= budget && gap <= r.gap;
+                    assert r.score == search::score(minimum, rows[base + r.time]);
+                    // Count ties favorably, like a rank target.
+                    let mut better = 0usize;
+                    for t in 0usize..len {
+                        if search::score(minimum, rows[base + t]) > r.score { better += 1; }
+                    }
+                    let at = (c * POLICIES + kind) * FIELDS;
+                    stats[at + CALLS] += r.calls as u64;
+                    stats[at + GAP] += gap;
+                    if gap == 0 { stats[at + EXACT] += 1; }
+                    if r.gap == 0 { stats[at + CERTIFIED] += 1; }
+                    if better < (len + 99) / 100 { stats[at + TOP] += 1; }
+                    times[(c * POLICIES + kind) * trials + trial] = elapsed as u64;
+                }
+            }
+        }
+    }
+
+    // Recordings in alphabetical order.
+    let order = [recordings::BURSTS, recordings::GATES, recordings::NOISE, recordings::TIDES, recordings::TRANSIT];
+    for i in 0usize..recordings::SERIES {
+        let c = order[i];
+        for kind in 0usize..POLICIES {
+            if kind != BOUNDED || recordings::max_change(c) > 0 {
+                recordings::name(c);
+                print_str(",");
+                print_uint(len as u64);
+                if minimum { print_str(",Min,"); } else { print_str(",Max,"); }
+                print_uint(budget as u64);
+                if kind == BOUNDED { print_str(",bounded,"); }
+                else if kind == REFINED { print_str(",refined,"); }
+                else { print_str(",uniform,"); }
+                print_uint(trials as u64);
+                let at = (c * POLICIES + kind) * FIELDS;
+                mean(stats[at + CALLS], 1, trials, 2);
+                mean(stats[at + GAP], 1, trials, 3);
+                mean(stats[at + EXACT], 100, trials, 2);
+                mean(stats[at + CERTIFIED], 100, trials, 2);
+                mean(stats[at + TOP], 100, trials, 2);
+                let first = (c * POLICIES + kind) * trials;
+                sort(&mut times, first, trials);
+                print_str(",");
+                print_uint(times[first + trials / 2]);
+                print_str("\n");
+            }
+        }
+    }
+}
+
+fn main() -> u8 uses alloc, env, io, time {
+    let mut word = [0u8; 16];
+    let n = os_arg(1, &mut word);
+    let mut trials = 65usize;
+    if n != -2 {
+        trials = 0;
+        if n > 0 && n <= 4 {
+            for i in 0usize..n as usize {
+                if word[i] < 48 || word[i] > 57 { trials = 10000; }
+                else if trials < 10000 { trials = 10 * trials + (word[i] - 48) as usize; }
+            }
+        }
+    }
+    if trials == 0 || trials > 9999 || os_arg(2, &mut word) != -2 {
+        eprint_bytes(b"usage: policies [TRIALS]\n");
+        return 2;
+    }
+    print_str("recording,len,direction,budget,policy,trials,mean_calls,mean_gap,exact_pct,certified_exact_pct,rank_hit_pct,median_ns\n");
+    for size in 0usize..2 { for side in 0usize..2 { for cap in 0usize..2 {
+        compare(if size == 0 { 4096 } else { 65536 }, trials, if cap == 0 { 64 } else { 512 }, side == 0);
+    } } }
+    0
+}

@@ -1,10 +1,14 @@
 #!/bin/sh
-# Build a private copy for the CLI and for imported timing analyses.
+# Keep the same private executable path for the archive and study readers.
 set -eu
-here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
-tmp=$1
-cp -R "$here/src" "$here/Kamotsu.toml" "$tmp/"
-if ! "${KAMOTSU:-kamotsu}" --package "$tmp" build > "$tmp/build.log" 2>&1; then
-    tail -50 "$tmp/build.log" >&2
-    exit 1
-fi
+here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
+if [ -d "$here/archives" ]; then here=$(CDPATH='' cd "$here/archives" && pwd -P); fi
+root=$(CDPATH='' cd "$here/../../.." && pwd -P)
+seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+tmp=${1:?expected a private output directory}
+mkdir -p "$tmp/target/debug"
+sh "$root/selfhost/maintainer/reference-input.sh" "$here/timing/src/main.mkt" "$tmp/timing-src" \
+    binary_io bytes binary64 csv decimal float_parse fs -- returns > "$tmp/timing.input"
+"$seed" < "$tmp/timing.input" > "$tmp/timing.c"
+"${CC:-cc}" -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type \
+    "$tmp/timing.c" -o "$tmp/target/debug/target_time"

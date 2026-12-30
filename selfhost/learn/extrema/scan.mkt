@@ -1,0 +1,69 @@
+// Sequential scans for sustained signals. Feed scores in time order.
+
+// The highest score among the last `width` readings. The queue keeps scores
+// in nonincreasing order, so the earliest tied reading stays in front.
+pub struct Peak {
+    times: Vec<usize>,
+    scores: Vec<u64>,
+    width: usize,
+    next: usize,
+    head: usize,
+    tail: usize,
+}
+
+pub fn peak(width: usize) -> Peak uses alloc {
+    assert width > 0;
+    let times = draws::table(width);
+    let mut scores: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut scores, times.len());
+    for i in 0usize..times.len() { vec_push(&mut scores, 0u64); }
+    Peak { times: times, scores: scores, width: width, next: 0, head: 0, tail: 0 }
+}
+
+pub fn push(p: &mut Peak, score: u64) {
+    // The table size is a power of two larger than the window.
+    let mask = p.times.len() - 1;
+    let time = p.next;
+    if p.head < p.tail && p.times[p.head & mask] + p.width <= time { p.head += 1; }
+    while p.head < p.tail && p.scores[(p.tail - 1) & mask] < score { p.tail -= 1; }
+    let slot = p.tail & mask;
+    p.times[slot] = time;
+    p.scores[slot] = score;
+    p.tail += 1;
+    p.next = time + 1;
+}
+
+pub fn time(p: &Peak) -> usize { p.times[p.head & (p.times.len() - 1)] }
+pub fn score(p: &Peak) -> u64 { p.scores[p.head & (p.times.len() - 1)] }
+
+// A maximal run of scores at or above a cutoff, over start..end.
+#[derive(Copy)]
+pub struct Run {
+    pub start: usize,
+    pub end: usize,
+    pub time: usize,
+    pub score: u64,
+    // Sum of distances above the cutoff.
+    pub excess: u128,
+}
+
+// The first run that starts at or after `from`. Its start is `len` when no
+// later score reaches the cutoff.
+pub fn run(rows: &[u64], base: usize, len: usize, minimum: bool, cutoff: u64, from: usize) -> Run {
+    let mut r = Run { start: from, end: from, time: from, score: 0, excess: 0 };
+    while r.start < len && search::score(minimum, rows[base + r.start]) < cutoff { r.start += 1; }
+    r.end = r.start;
+    r.time = r.start;
+    let mut inside = r.end < len;
+    while inside {
+        let s = search::score(minimum, rows[base + r.end]);
+        inside = s >= cutoff;
+        if inside {
+            if r.end == r.start || s > r.score { r.time = r.end; r.score = s; }
+            r.excess += (s - cutoff) as u128;
+            r.end += 1;
+            inside = r.end < len;
+        }
+    }
+    r
+}

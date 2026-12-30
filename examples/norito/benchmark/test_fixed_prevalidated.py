@@ -3,9 +3,11 @@ import csv
 import json
 import shutil
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixed_prevalidated import SIZES, import_three_call, sha, summarize
 
 
@@ -63,6 +65,41 @@ class PreparedTimings(unittest.TestCase):
         report = summarize([self.path],3)['clocks']['cpu']
         self.assertEqual((report['pair_wins'],report['pair_ties'],report['pair_losses']),(26,26,26))
         self.assertEqual((report['median_wins'],report['median_ties'],report['median_losses']),(0,26,0))
+
+    def test_self_hosted_report_binds_both_callers(self):
+        work = self.path.parent
+        image = work/'image'
+        image.write_bytes(b'public image')
+        reference = dict(kind='makoto', seed_sha256='a'*64, driver_input_sha256='b'*64, crc_source_sha256='c'*64)
+        self.rows = [{key.replace('rust_', 'reference_'): value for key, value in row.items()}
+                     for row in self.rows]
+        self.write()
+        report = dict(makoto_reference=reference, image_sha256=sha(image), native_build_receipt_sha256='d'*64,
+                      processes=1, pairs_per_process=3, sanitized=False,
+                      samples=[dict(filename=self.path.name, sha256=sha(self.path))])
+        path = work/'report.json'
+
+        def replay(name, **changes):
+            stage = work/name
+            stage.mkdir()
+            path.write_text(json.dumps(dict(report, **changes)))
+            return import_three_call(path, reference, image, stage, public_build='d'*64)
+
+        result = replay('valid')
+        cpu = result['cases']['128:multilingual']['cpu']
+        self.assertEqual(cpu['reference_ns'], 1)
+        self.assertNotIn('rust_ns', cpu)
+        with self.assertRaisesRegex(ValueError, 'reference'):
+            replay('changed', makoto_reference=dict(reference, seed_sha256='e'*64))
+        with self.assertRaisesRegex(ValueError, 'reference'):
+            replay('mixed', rust_reference={})
+        with self.assertRaisesRegex(ValueError, 'instrumentation'):
+            replay('sanitized', sanitized=True)
+        with self.assertRaisesRegex(ValueError, 'public build'):
+            replay('build', native_build_receipt_sha256='f'*64)
+        self.path.write_text(self.path.read_text().replace('reference_', 'rust_'))
+        with self.assertRaisesRegex(ValueError, 'mixed timing'):
+            replay('header', samples=[dict(filename=self.path.name, sha256=sha(self.path))])
 
     def test_duplicate_cannot_replace_an_unfavorable_pair(self):
         self.rows[0] = dict(self.rows[2])

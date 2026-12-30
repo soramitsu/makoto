@@ -29,16 +29,15 @@ theorem slotIff : slot goals p next i ↔ slot Bound.verified p next i := by
     exact propext Bound.exactCheck
   rw [same]
 
-theorem subsetSlot (checked : Subset.check p keep = true) (proofs : Subset.AllGoals p keep)
+/-- The allocation transfer depends only on package correctness for
+    the projected program. Its bodies may use different proof rules. -/
+theorem projectedSlot (layout : wide p = wide (Subset.program p keep))
+    (correct : Raw.Full.Goal.Package.Correct (Subset.program p keep))
     (hosts : Machine.VC.NoHostBodies p = true) (heap : Bridge.declarations p = true)
     (selected : keep i = true) : slot goals p next i := by
   intro f code fn body args good pre input
-  have settled := Subset.settled checked proofs
-  simp only [Subset.check,Bool.and_eq_true,beq_iff_eq] at checked
-  obtain ⟨⟨⟨layout,accepted⟩,levels⟩,_⟩ := checked
   have req := (Requires.withLayout (p := p) (q := Subset.program p keep) rfl layout f args).mp pre
-  have proof := Raw.Full.Goal.Package.correctOfSettled accepted levels settled
-    i f code args input (Subset.kept fn selected) body (Subset.admissible good) req
+  have proof := correct i f code args input (Subset.kept fn selected) body (Subset.admissible good) req
   have ext := Subset.extension p keep
   constructor
   · intro b depth obs w
@@ -60,5 +59,14 @@ theorem subsetSlot (checked : Subset.check p keep = true) (proofs : Subset.AllGo
       simp [Raw.rank,Raw.charge,Raw.bill,Raw.cost,Raw.start,Bound.threshold] <;> omega)
     rw [Calls.Extend.enter ext ran]
     exact (Promises.withLayout (p := p) (q := Subset.program p keep) rfl layout f args _ _).mpr post
+
+theorem subsetSlot (checked : Subset.check p keep = true) (proofs : Subset.AllGoals p keep)
+    (hosts : Machine.VC.NoHostBodies p = true) (heap : Bridge.declarations p = true)
+    (selected : keep i = true) : slot goals p next i := by
+  have settled := Subset.settled checked proofs
+  simp only [Subset.check,Bool.and_eq_true,beq_iff_eq] at checked
+  obtain ⟨⟨⟨layout,accepted⟩,levels⟩,_⟩ := checked
+  exact projectedSlot layout (Raw.Full.Goal.Package.correctOfSettled accepted levels settled)
+    hosts heap selected
 
 end Makoto.S1.HostReserve.VC.Package

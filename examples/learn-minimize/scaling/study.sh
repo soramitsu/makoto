@@ -31,7 +31,10 @@ done
 source_dir=${source_dir:-$archives/$study}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-if [ -z "${STUDY_DRIVER:-}" ]; then
+if [ "$mode" = 3 ] && [ -z "${STUDY_DRIVER:-}" ]; then
+    sh "$here/historical.sh" traces "$tmp/traces"
+    STUDY_DRIVER=$tmp/traces
+elif [ -z "${STUDY_DRIVER:-}" ]; then
     sh "$here/studies/build.sh" "$tmp/build"
     STUDY_DRIVER=$tmp/build/target/debug/study_report
 fi

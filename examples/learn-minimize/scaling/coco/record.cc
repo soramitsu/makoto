@@ -98,6 +98,8 @@ static void serve(Host &host, FILE *output, int argc, char **argv) {
         require(argc == 6, "jobs DIR LIB_A LIB_B|- RUNTIME");
         std::string runtime = argv[5];
         host.libraries.emplace_back(host.api, argv[3], runtime == "retraced" || runtime == "--previous-runtime");
+        if (runtime == "--legacy-previous")
+            require(host.libraries.front().legacy, "previous solver requires the integer grid ABI");
         if (std::string(argv[4]) != "-") host.libraries.emplace_back(host.api, argv[4]);
     } else if (target) {
         require(argc == 4, "target PREVIOUS CURRENT");
