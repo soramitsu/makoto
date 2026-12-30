@@ -1,7 +1,7 @@
 # Primitive requests on early decoder paths
 
 The [Makoto reader](src/main.mkt) checks the provenance of 24 IT reads and
-12 five-bit scans. The [host](../operand_proofs.py) opens the pinned
+12 five-bit scans. The [host](../operand_proofs.sh) opens the pinned
 predecessors, checks the native trial observations and supplies independent
 Sail and C projections. Run [the full packet commands](../inner-primitive.md)
 with `--run-primitive` to replay those inputs.

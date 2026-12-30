@@ -294,7 +294,7 @@ run_proof() {
 run_proof graph "${inputs[@]}"
 python3.12 -OBS "$d/effect_graph.py" --run-values "${inputs[@]}" \
   --graph "$out/graph" --lean-bin "$leanbin" --out "$out/values"
-python3.12 -OBS "$d/operand_proofs.py" --run-bindings --arm "$arm" --values "$out/values" \
+sh "$d/operand_proofs.sh" --run-bindings --arm "$arm" --values "$out/values" \
   --lean-bin "$leanbin" --out "$out/bindings"
 python3.12 -OBS "$d/effect_graph.py" --run-runtime "${inputs[@]}" \
   --values "$out/values" --lean-bin "$leanbin" --out "$out/runtime"
@@ -302,9 +302,9 @@ python3.12 -OBS "$d/effect_graph.py" --run-widths "${inputs[@]}" \
   --values "$out/values" --runtime "$out/runtime" --lean-bin "$leanbin" --out "$out/widths"
 python3.12 -OBS "$d/effect_graph.py" --run-ranges "${inputs[@]}" \
   --values "$out/values" --runtime "$out/runtime" --lean-bin "$leanbin" --out "$out/ranges"
-python3.12 -OBS "$d/operand_proofs.py" --run-execution --out "$out/execution" --lean-bin "$leanbin" \
+sh "$d/operand_proofs.sh" --run-execution --out "$out/execution" --lean-bin "$leanbin" \
   --inner "$inner" --values "$out/values" --jobs 4
-python3.12 -OBS "$d/operand_proofs.py" --run-lookup --out "$out/lookup" --lean-bin "$leanbin" \
+sh "$d/operand_proofs.sh" --run-lookup --out "$out/lookup" --lean-bin "$leanbin" \
   --inner "$inner" --values "$out/values" --execution "$out/execution" --jobs 4
 ```
 

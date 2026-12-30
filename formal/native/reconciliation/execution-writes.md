@@ -1,6 +1,6 @@
 # Last writes at Arm execution entry
 
-[The packet host](operand_proofs.py) reopens the pinned Sail definitions,
+[The packet host](operand_proofs.sh) reopens the pinned Sail definitions,
 repaired C, dispatch slices, call signatures and [operand histories](execution-operands.md).
 It selects every `writes` root in the [remaining argument list](operand_inventory/src/main.mkt).
 There are 2,810 positions at 1,446 static calls in 984 decoders, with
@@ -142,9 +142,9 @@ ulimit -S -s 65520
 packet="$base/qualification-sail-20261221"
 arm="$base/qualification-dispatch-20261221/arm64"
 root="$base/qualification-retry-20261221"
-python3.12 -OBS operand_proofs.py --run-writes --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-writes --packet "$packet" --arm "$arm" \
   --root "$root" --out "$out" --lean-bin "$leanbin"
-python3.12 -OBS operand_proofs.py --run-writes --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-writes --packet "$packet" --arm "$arm" \
   --root "$root" --archive "$out"
 ```
 

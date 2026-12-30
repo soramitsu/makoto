@@ -169,7 +169,7 @@ PYTHON=python3.12 sh "$d/concrete_supplement.sh" "$@" \
   --replay "$work/replay" --out "$work/supplement"
 PYTHON=python3.12 sh "$d/concrete_replay.sh" --run-arguments --packet "$packet" --arm "$arm" \
   --switch "$switch" --z3 "$z3" --replay "$work/replay" --out "$work/arguments"
-python3.12 -OBS "$d/operand_proofs.py" --interaction --lean-bin "$leanbin" --out "$work/interaction"
+sh "$d/operand_proofs.sh" --interaction --lean-bin "$leanbin" --out "$work/interaction"
 PYTHON=python3.12 sh "$d/concrete_replay.sh" --run-ram --memory "$work/replay/c-memory.txt" \
   --lean-bin "$leanbin" --out "$work/ram"
 ```

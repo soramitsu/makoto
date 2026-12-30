@@ -15,7 +15,7 @@ bounds for each `.oracle` expression. The final partition checks that
 exactly one earlier ticket covers each call and that 11,063 calls need
 no additional condition.
 
-The [archive host](../operand_proofs.py) authenticates the parent modules
+The [archive host](../operand_proofs.sh) authenticates the parent modules
 and checks the Lean logs and final report. Use a matching Kamotsu and
 makotoc on PATH. The stages use `--run-plain`, `--run-guarded`,
 `--run-builtin`, [the reply stage](../inner-replies.md) with

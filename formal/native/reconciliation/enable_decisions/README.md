@@ -2,7 +2,7 @@
 
 [The native reader](src/main.mkt) executes the Sail and generated C helper
 trees for `CheckSVEEnabled` and its four Boolean controls. The
-[host](../operand_proofs.py) runs this reader after checking the
+[host](../operand_proofs.sh) runs this reader after checking the
 [register and exception boundary](../enable_boundary/README.md).
 
 Pass files containing the field map, EL3 cases, Sail functions and C
