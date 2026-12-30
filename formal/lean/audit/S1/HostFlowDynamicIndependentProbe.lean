@@ -1,4 +1,4 @@
-import HostFlowDynamicIndependent
+import HostMixedShutdownJointRestartCore
 import Lean.Data.Json
 
 /-! Exercise source replay from released Core and ordinal proof files.
@@ -38,6 +38,13 @@ def main (args : List String) : IO Unit := do
     unless p.package == name && claims.length == count &&
         ids == (if name == "echo" then [10] else []) &&
         (ids.isEmpty || Coverage.Transcript.entryShape p) do bad s!"{name} plan mismatch"
+    if ids == [10] then
+      unless Coverage.Transcript.Startup.check p && CellStep.Mutex.Accept.Continuous.Duration.layout p &&
+          CellStep.Mutex.Accept.Continuous.Duration.clearEntry p do bad "listener and worker layout"
+      if Coverage.Transcript.entryShape {p with entry := none} ||
+          Coverage.Transcript.Startup.check {p with fns := p.fns.take 10} ||
+          CellStep.Mutex.Accept.Continuous.Duration.clearEntry {p with fns := p.fns.take 14} then
+        bad "accepted a missing entry, listener or worker"
     let g :: _ := claims | bad "no public claims"
     let raw :: _ := rows | bad "no public witnesses"
     let test := Split.Plan.Generated.rowsPass p profile base

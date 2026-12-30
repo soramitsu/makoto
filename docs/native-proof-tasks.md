@@ -38484,6 +38484,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   [Restart safety](../formal/lean/audit/S1/HostMixedShutdownJointRestartRuntime.lean)
   reduces repeated parks to the first drain boundary and the
   original handoff checks.
+* [The semantic partition](../formal/lean/audit/S1/HostFlowDynamicSelected.lean)
+  reduces correctness to the runtime rows of the discovered tasks
+  under the generated public claims. The direct replay probe also
+  checked Echo startup and worker layout on both Windows releases.
+  Removing the entry, listener or worker failed the corresponding
+  check. [The zero-cursor reduction](../formal/lean/audit/S1/HostFlowDynamicZero.lean)
+  keeps every budget, observation, oracle and host reply stream.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38523,8 +38530,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 13,703 declarations and 3,579 named conclusions
-in 1,149 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 13,713 declarations and 3,586 named conclusions
+in 1,153 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

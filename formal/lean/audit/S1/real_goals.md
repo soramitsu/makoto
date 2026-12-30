@@ -5348,6 +5348,21 @@ and accounts for worker notifications. Establishing the first
 park invariant and readiness for every input, and covering the
 other host observations, remain separate obligations.
 
+[The semantic partition](HostFlowDynamicSelected.lean) works for
+any accepted list of task entries. Once the public claims hold,
+the package conclusion is equivalent to runtime validity for
+just those entries. Each body outside the list is proved directly
+from the checked groups. The task rows retain their resource and
+termination clauses. They need no particular ranking method.
+
+For the listener, [the zero-cursor theorem](HostFlowDynamicZero.lean)
+and [the restart rule](HostMixedShutdownJointRestartCore.lean)
+apply to the generated goals or directly to witness bytes. The
+only program checks beyond discovery are the entry and startup
+checks for the zero-cursor reduction, plus the layout and worker
+checks for restarts. The outstanding runtime duties still include
+arbitrary host tapes and observations.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
