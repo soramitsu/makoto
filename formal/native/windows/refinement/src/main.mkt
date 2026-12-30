@@ -6,7 +6,8 @@ use std::json::field;
 use std::json_value::string;
 use std::json_value::array_offsets;
 
-fn push(rows: &mut Vec<Vec<u8>>, name: Vec<u8>) -> Option<()> uses alloc {
+fn push(rows: &mut Vec<Vec<u8>>, stem: &[u8], suffix: &[u8]) -> Option<()> uses alloc {
+    let name = concat(&stem,&suffix)?;
     let room = vec_try_reserve(&mut rows,1);
     if !room { return None; }
     vec_push(&mut rows,name);
@@ -20,11 +21,11 @@ fn inventory(root: &[u8], signed: bool) -> Option<()> uses alloc,fs {
     for i in 0usize..items.len() {
         if i >= items.len() { return None; }
         let name = string(&names,items[i])?;
-        push(&mut files,concat(&name,b".exe")?)?;
-        push(&mut files,concat(&name,b".ofuda")?)?;
-        push(&mut files,concat(&name,b".json")?)?;
+        push(&mut files,&name,b".exe")?;
+        push(&mut files,&name,b".ofuda")?;
+        push(&mut files,&name,b".json")?;
     }
-    if signed { push(&mut files,std::bytes::copy(b"provenance.json")?)?; }
+    if signed { push(&mut files,b"provenance",b".json")?; }
     if !std::file_tree::exact(&root,&files) { return None; }
     Some(())
 }
@@ -40,7 +41,9 @@ fn model(d: &[u8], root: &[u8]) -> Option<()> uses alloc,fs,io {
         let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
         let raw = match std::file_snapshot::read(&path,16777216) { Ok(data) => data, Err(_) => { return None; }, };
         let actual = std::sha256::hex(&raw);
-        let ok = match string(&d,field(&d,hashes,&name)) { Some(pin) => equal(&pin,&actual), None => false, };
+        let mut ok = false;
+        let recorded = string(&d,field(&d,hashes,&name));
+        match recorded { Some(pin) => { ok = equal(&pin,&actual); }, None => {}, }
         if !ok {
             eprint_bytes(&name);
             eprint_bytes(b" differs from the refinement report\n");
