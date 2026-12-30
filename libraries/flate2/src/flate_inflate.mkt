@@ -73,17 +73,17 @@ fn bits(r: &mut Reader, input: &[u8], n: u32) -> i64
     value as i64
 }
 
-// Decode one symbol. `short` is indexed by the next 9 input bits and holds
-// `16 * symbol + length` for a code of at most 9 bits, or 0 when the code is longer, is
-// unused, or was not entered. Zero, and the last two bytes of the input, are left to
-// `decode_bits`, which alone decides what is refused.
-fn decode(r: &mut Reader, input: &[u8], h: &Huffman, short: &[u16; 512]) -> i64
+// Decode one symbol. When `indexed`, `short` is indexed by the next 9 input bits and holds
+// `16 * symbol + length` for a code of at most 9 bits, or 0 when the code is longer or
+// unused. Zero, and the last two bytes of the input, are left to `decode_bits`, which
+// alone decides what is refused.
+fn decode(r: &mut Reader, input: &[u8], h: &Huffman, indexed: bool, short: &[u16; 512]) -> i64
     requires r.cnt < 8 && r.pos <= input.len()
     ensures r.cnt < 8 && old(r).pos <= r.pos && r.pos <= input.len()
     ensures 8 * r.pos - r.cnt >= 8 * old(r).pos - old(r).cnt
     ensures result == E_TRUNCATED || result == E_FORMAT || (0 <= result && result < 65536)
 {
-    if input.len() - r.pos >= 2 {
+    if indexed && input.len() - r.pos >= 2 {
         let next: u64 = ((input[r.pos] as u64) <<% r.cnt) | ((input[r.pos + 1] as u64) <<% (r.cnt + 8));
         let ahead: u64 = r.buf | next;
         let entry: u16 = short[(ahead % 512) as usize];
@@ -301,7 +301,8 @@ fn codes(r: &mut Reader, input: &[u8], out: &mut [u8], o: usize, lencode: &Huffm
 {
     let mut lentable: [u16; 512] = [0u16; 512];
     let mut disttable: [u16; 512] = [0u16; 512];
-    if input.len() - r.pos >= INDEX_FROM {
+    let indexed: bool = input.len() - r.pos >= INDEX_FROM;
+    if indexed {
         index_codes(&mut lentable, &lencode);
         index_codes(&mut disttable, &distcode);
     }
@@ -312,7 +313,7 @@ fn codes(r: &mut Reader, input: &[u8], out: &mut [u8], o: usize, lencode: &Huffm
         invariant 8 * r.pos - r.cnt >= 8 * old(r).pos - old(r).cnt
         decreases out.len() - at
     {
-        let symbol: i64 = decode(&mut r, &input, &lencode, &lentable);
+        let symbol: i64 = decode(&mut r, &input, &lencode, indexed, &lentable);
         if symbol < 0 {
             return symbol;
         }
@@ -338,7 +339,7 @@ fn codes(r: &mut Reader, input: &[u8], out: &mut [u8], o: usize, lencode: &Huffm
                 return more;
             }
             let len: usize = (LENGTH_BASE[li] as usize) + (more as usize);
-            let ds: i64 = decode(&mut r, &input, &distcode, &disttable);
+            let ds: i64 = decode(&mut r, &input, &distcode, indexed, &disttable);
             if ds < 0 {
                 return ds;
             }
