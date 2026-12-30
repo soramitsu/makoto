@@ -77,7 +77,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
-MAKOTOC = "/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/makotoc"
+MAKOTOC = os.environ.get("MAKOTOC", "/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/makotoc")
 TARGET = "arm64-apple-macos14.0"
 
 # Public function -> the recursive entry that must carry all of its secret work.
@@ -1392,7 +1392,7 @@ MUTATIONS = [
     ("branch on a secret limb in the inversion (sc_invert_mont)", "p256::sc_invert_mont",
      "if (v0.data[2] >> 63) { mk_ct_probe = 4; }", "secret-branch"),
     ("table read at a secret window (mul_ct)", "p256::mul_ct",
-     "mk_ct_probe = v1->data[v0.data[0] & 15].f0.data[0];", "secret-address"),
+     "{ static volatile uint64_t box[16]; mk_ct_probe = box[v0.data[0] & 15]; }", "secret-address"),
     ("branch on a coordinate in the field multiply (fe_mul)", "p256::fe_mul",
      "if (v0.data[0] == v1.data[0]) { mk_ct_probe = 5; }", "secret-branch"),
     ("branch on a secret limb in load_be's result (load_be)", "p256::load_be",

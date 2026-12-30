@@ -14,19 +14,26 @@ trap 'exit 1' HUP INT TERM
 digest() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -d ' ' -f 1
 }
-# Print the lines inside the generated regions, or with keep=1 all others.
+# Print the lines inside the generated regions whose first line matches a
+# pattern, or with keep=1 all the lines outside them.
 regions() {
-    awk -v keep="$1" '
+    awk -v keep="$1" -v first="$2" '
         inside && (/^\];$/ || /^\/\/ GENERATED .*: end$/) { inside = 0 }
         inside != keep { print }
-        /^const G_TABLE: / || /^\/\/ GENERATED .*: begin$/ { inside = 1 }
+        $0 ~ first { inside = 1 }
     ' "$source"
 }
-regions 0 > "$work/generated"
-regions 1 > "$work/blank.in"
+regions 0 '^const G_TABLE: |^// GENERATED .*: begin$' > "$work/generated"
+regions 0 '^const G_HIGH: ' > "$work/high"
+regions 1 '^const G_(TABLE|HIGH): |^// GENERATED .*: begin$' > "$work/blank.in"
 # The retired Python generator wrote these 514 lines.
 test "$(wc -l < "$work/generated")" -eq 514
 test "$(digest < "$work/generated")" = 64e4f55a861c4bb451a5687f2ed2f241b811a3754d9a36396c36e22068ece875
+
+# It did not write the multiples of 2^64 G, 2^128 G and 2^192 G. This digest
+# pins this generator's own output. The conformance suite checks the values.
+test "$(wc -l < "$work/high")" -eq 240
+test "$(digest < "$work/high")" = ea212bf1c9711e4e9d98b4c855a74537580c4001ee68937430b460d41b703d29
 
 cp "$source" "$work/same.in"
 # Damage one constant, one carry and one exponent step.
@@ -62,4 +69,4 @@ for file in "$work"/*.in "$work"/*.bad; do
     pids="$pids $!"
 done
 for pid in $pids; do wait "$pid"; done
-echo "P-256 generator reproduced all four regions and refused six malformed sources."
+echo "P-256 generator reproduced all five regions and refused six malformed sources."

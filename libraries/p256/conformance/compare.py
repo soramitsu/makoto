@@ -468,6 +468,30 @@ def build(rng, ossl, n_keys, n_msgs, n_scalars):
             args = "%s %s %s %s" % (hx(qb), hx(digest_e), hx(b32(rv)), hx(b32(target_s)))
             c.add("edge/chosen s", "V " + args, "1")
             c.add("edge/low-s boundary", "L " + args, "1" if target_s <= N // 2 else "0")
+    # Verification adds multiples of G and of Q with formulas that must notice equal and
+    # opposite points. With Q a small multiple of G and small u1 and u2 such sums occur at
+    # every stage; s = r / u2 and z = u1 s give the chosen pair.
+    small = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, N - 1, N - 2, N - 3, N - 5, N - 16]
+    for dv in [1, 2, 3, 5, 7, 15, 16, 17, 31, N - 1, N - 2, N - 3, N - 15, N - 16]:
+        qb = ref.sec1_uncompressed(ref.scalar_mult(dv, ref.G))
+        for u1 in small:
+            for u2 in small[1:]:
+                total = (u1 + u2 * dv) % N
+                rv = ref.scalar_mult(total, ref.G)[0] % N if total else rng.randrange(1, N)
+                sv = rv * ref.inv(u2, N) % N
+                digest_e = b32(u1 * sv % N)
+                c.add("exceptional/" + ("sum" if total else "identity"),
+                      "V %s %s %s %s" % (hx(qb), hx(digest_e), hx(b32(rv)), hx(b32(sv))), "1" if total else "0")
+                if total:
+                    c.add("exceptional/other r", "V %s %s %s %s" % (hx(qb), hx(digest_e), hx(b32(rv % (N - 1) + 1)), hx(b32(sv))), "0")
+    # Signing adds the four quarters of k with complete formulas: k whose quarters are
+    # equal, zero or full.
+    quarters = [0, 1, 2, 15, 16, 2**60, 2**63, 2**64 - 1]
+    for _ in range(120):
+        kv = sum(rng.choice(quarters) << (64 * i) for i in range(4)) % N
+        if kv:
+            c.add("exceptional/quarters", "P " + hx(b32(kv)),
+                  "1 " + ref.sec1_uncompressed(ref.scalar_mult(kv, ref.G)).hex())
     # digest zero: u1 = 0
     d0, pub0 = keys[0]
     k0 = rng.randrange(1, N)
