@@ -21,13 +21,18 @@ native=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 prepared=_makoto_encode_prepared
 public=_makoto_13norito_string_7strings_encode
 
+# Bash 3.2 ends a script with status 0 when a fatal shell error runs an EXIT
+# trap. Only a run that reaches its end may report success.
+finished=
 # A worker of --public-replay shares the parent's private directory.
 if [ "${1:-}" = --public-case ]; then
     work=$2
 else
     work=$(mktemp -d "${TMPDIR:-/tmp}/encoder-frame.XXXXXXXX")
     # MAKOTO_KEEP_WORK=1 leaves the goals, proofs and logs for inspection.
-    if [ -z "${MAKOTO_KEEP_WORK:-}" ]; then trap 'rm -rf "$work"' EXIT; fi
+    if [ -z "${MAKOTO_KEEP_WORK:-}" ]; then
+        trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
+    fi
     trap 'exit 1' HUP INT TERM
     work=$(CDPATH='' cd "$work" && pwd -P)
 fi
@@ -457,7 +462,7 @@ case ${1:-} in
         shift
         while [ "$#" -gt 0 ]; do
             case $1 in
-                -h|--help) usage; exit 0 ;;
+                -h|--help) usage; finished=yes; exit 0 ;;
                 --release) release=true; shift; continue ;;
                 --mutations) mutations=true; shift; continue ;;
             esac
@@ -508,3 +513,4 @@ case ${1:-} in
             spaced <"$work/report"
         fi ;;
 esac
+finished=yes
