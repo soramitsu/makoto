@@ -479,7 +479,7 @@ if [ "$1" = --qualify ]; then
     # Kamotsu just independently verified this exact immutable generation.
     identity=$(basename "$(readlink "$pkg/target/release")")
     "$work/makoto-integrity" "$release.ofuda" "$identity" "$release" "$release.evidence" "$pkg"
-    "$work/makoto-derive" replay "$release.ofuda" "$identity" "$release" "$release.evidence" "$pkg"
+    "$work/makoto-derive" replay-complete-v36 "$release.ofuda" "$identity" "$release" "$release.evidence" "$pkg"
 fi
 
 mv "$work/seed.c" "$out/makoto-seed.c"

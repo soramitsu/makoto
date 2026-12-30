@@ -1840,7 +1840,8 @@ using the installed tool. `KAMOTSU` selects a specific executable.
 `sh selfhost/bootstrap.sh --qualify` additionally runs interpreter and
 checked native examples, a local unreviewed release, independent verification
 with the package policy, a locked rebuild, the Makoto integrity check and
-strict source regeneration with direct witness replay.
+strict source regeneration with `replay-complete-v36`. Every stored witness
+must replay, including thin witnesses that require sparse premise selection.
 It compares executable and Ofuda bytes in a disposable package. Keep the
 installed compiler unchanged throughout.
 
