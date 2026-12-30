@@ -6208,6 +6208,19 @@ to the loop or reaches the socket close with no worker. The
 cells to be used and neither to be destroyed. This covers the first
 checked reply and the parent running through these instructions.
 
+[The continuous replay](HostTypedDetachWhole.lean) takes one
+budget for that whole window. At the setup depth or above, every
+step limit below 66 gives a step fault. At 66 and above it reaches
+the same live continuation. [Budget extension](HostTypedDetachBudget.lean)
+also preserves arbitrary cooperative runs that avoided both
+resource traps. [The constructor proof](HostTypedDetachOpening.lean)
+starts at the statistics constructor and supplies the launch state
+or an early exit on either allocation denial. [The paired rule](HostTypedDetachWindows.lean)
+uses unique decoding to connect that proof with the residual
+entry in the two-target check. The additional launch check is only
+needed for a nonempty residual. It covers this first reply and the
+specified scheduling choices, leaving later worker turns separate.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

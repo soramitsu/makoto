@@ -39052,6 +39052,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   task targets and rejected changes to rights, clone, detach and
   the encoded program. It uses the checked setup with two cells
   allocated, resuming the live cut before the budget fault.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedDetachBudgetProbe.lean" /tmp/windows-pair/inputs`.
+  [The continuous Echo replay](../formal/lean/audit/S1/HostTypedDetachBudgetProbe.lean)
+  checked 528 short clocks and 32 adequate clocks across the two
+  cursors, both launch outcomes and two depths. Repeat with
+  [HostTypedDetachWindowsProbe.lean](../formal/lean/audit/S1/HostTypedDetachWindowsProbe.lean)
+  for the regenerated 233 questions and entry 10. Three incorrect
+  residuals, a different program and truncated bytes must fail.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -39091,8 +39098,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 30,598 declarations and 5,862 named conclusions
-in 2,102 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 30,630 declarations and 5,871 named conclusions
+in 2,106 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
