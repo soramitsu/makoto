@@ -43360,6 +43360,17 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   heap proofs and incorrect route selections failed. The source proof
   retains Echo's driver and budget restrictions. It does not supply a
   verification rule for every v2 package.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostGrantedCoreProbe.lean" /tmp/windows-pair/inputs`
+  and repeat with `HostProjectedAppliedProbe.lean` and
+  `DataArithmeticSpliceProbe.lean`. [Echo handoff](../formal/lean/audit/S1/HostGrantedCoreAll.lean)
+  checked four allocation pairs against 16 trace decisions, two slices
+  and two renewal minima. Zero depth failed to hand off.
+  [Applied specifications](../formal/lean/audit/S1/HostProjectedAppliedPackage.lean)
+  added six functions, bringing coverage of the 14 ordinary packages
+  to 20 of 23 bodies with postconditions and 49 of 52 clauses.
+  Seven returns and seven fuel limits passed. Six declaration changes
+  and four observer edits failed. [Guarded arithmetic](../formal/lean/audit/S1/DataArithmeticGuarded.lean)
+  closed ten more direct positions across four regenerated packages.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43399,8 +43410,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 45,174 declarations and 8,222 named conclusions
-in 2,834 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 45,379 declarations and 8,270 named conclusions
+in 2,857 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

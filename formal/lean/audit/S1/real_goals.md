@@ -7014,6 +7014,27 @@ sequence typing premise. The actual claim and its hypotheses must
 still hold at every original typed valuation. These checks concern the
 accepted program class. The rules for arbitrary v2 Core remain open.
 
+[Echo on the source bytes](HostGrantedCoreAll.lean) now obtains
+positive depth from the actual handoff. At every reachable running
+pool the checked service has a next step. An exit is reachable or
+there is a weakly fair continuation. This includes refusal and does
+not require a funding assumption. With both grants, sufficient depth
+and no cap, [the stronger result](HostGrantedCoreFair.lean) excludes
+exit and supplies such a continuation with both heap accounts at every
+cut. The proofs quantify over supported slices from 19 upwards, the
+renewal minimum, policy and input tape.
+
+[Postcondition calls](HostProjectedAppliedPackage.lean) use the
+arguments and returned store. Generated duties supply the guards.
+The interpreted definition must have a defined body and the call must
+respect the recursive domain and rank. Six further ordinary functions
+qualify. The remaining three use Option matches in Divrem and Search.
+
+[Guarded arithmetic](DataArithmeticGuarded.lean) proves the remaining
+ten direct positions in Files, Crypto, Pair and Octet, including reads
+outside updated regions. The four checks use the regenerated packet
+and compare the previous open positions before solving them.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks
