@@ -1,4 +1,4 @@
-import HostFlowDynamicPairRows
+import HostFlowDynamicChainRows
 
 /-! Search for ordinary parts independently. The proof rechecks the
     complete part against the original package and first-choice rows.
@@ -82,6 +82,17 @@ private def forwarding (p : Schema.Program) (f : Schema.Func) : IO Unit := do
     let edit := {f with body := some [{call with kind := .Call none target args []},ret]}
     if Goal.Package.Counter.Forward.inspect p edit then bad "changed forwarded argument"
 
+private def chainControls (p : Schema.Program) (i : Nat) (path : List Nat) : IO Unit := do
+  let some f := p.fns[i]? | bad "missing root"
+  let some j := path.getLast? | bad "missing leaf"
+  let some g := p.fns[j]? | bad "missing leaf function"
+  if Split.Chain.inspect p i path.dropLast || Split.Chain.inspect p i (path.set 0 i) then
+    bad "truncated or cyclic chain"
+  let changed := {p with fns := p.fns.set j {g with params := g.params.dropLast}}
+  if Split.Chain.inspect changed i path then bad "lost terminal parameter"
+  let moved := {p with fns := p.fns ++ [{f with name := ⟨"other","start"⟩}]}
+  unless Split.Chain.inspect moved p.fns.length path do bad "refused moved root"
+
 private def countdown (p : Schema.Program) (i : Nat) : IO Unit := do
   let some f := p.fns[i]? | bad "missing loop body"
   let some [first,loop,ret] := f.body | bad "changed sender"
@@ -100,6 +111,7 @@ def main (args : List String) : IO Unit := do
   let mut localGoals := 0
   let mut callGoals := 0
   let mut pairGoals := 0
+  let mut chainGoals := 0
   for name in ["files","gate","crypto","tls","echo"] do
     let bs := (← IO.FS.readBinFile (dir ++ "/" ++ name ++ ".json")).data.toList
     let observer := (← IO.FS.readBinFile (dir ++ "/" ++ name ++ ".ukehi")).data.toList
@@ -154,12 +166,28 @@ def main (args : List String) : IO Unit := do
       if Split.Pairs.check changed group.contains then bad "dropped a pair instruction"
       if [15,16].contains i && Split.Pairs.check p (group.erase i).contains then bad "dropped a dependency"
       pairGoals := pairGoals + qs.length
-    let alloc := selected.filter (Split.CallsToLeaf.pending p joint)
-    let task := (remaining p selected).filter (Split.CallsToLeaf.pending p joint)
+    let paths : Split.Chain.Paths := match name with
+      | "files" => [(6,[5]),(7,[6,5])]
+      | "crypto" => [(5,[6,7]),(6,[7]),(8,[5,6,7])]
+      | _ => []
+    unless Split.Chain.checked p paths do bad "rejected call chain"
+    let roots := Split.Chain.roots paths
+    let all := joint ++ [roots]
+    for (i,path) in paths do
+      let some f := p.fns[i]? | bad "missing root"
+      let some qs := HostQuestions.walk p f none | bad "missing questions"
+      unless Split.CallsToLeaf.pending p joint i && !Split.CallsToLeaf.pending p all i &&
+          matchesRow t i (qs.mergeSort Obligation.before) do bad "lost root questions"
+      let justRoot := joint ++ [[i]]
+      for j in path do
+        if Split.CallsToLeaf.pending p joint j != Split.CallsToLeaf.pending p justRoot j then
+          bad "root proof discharged a callee"
+      chainGoals := chainGoals + qs.length
+      chainControls p i path
+    let alloc := selected.filter (Split.CallsToLeaf.pending p all)
+    let task := (remaining p selected).filter (Split.CallsToLeaf.pending p all)
     let expected := match name with
-      | "files" => [6,7]
       | "gate" => [5,6]
-      | "crypto" => [5,6,8]
       | "tls" => [7,8,9]
       | _ => []
     unless alloc == expected do bad "unexpected allocation duties"
@@ -173,13 +201,13 @@ def main (args : List String) : IO Unit := do
             !Split.openAt p parts i do bad "lost ordinary row"
       else if Split.valid p ((i::kept)::parts) then bad "accepted unsupported addition"
     unless kept.length + raw.length + matched.length + callers.length + extra.length +
-        alloc.length + task.length == ids.length do
+        roots.length + alloc.length + task.length == ids.length do
       bad "wrong partition"
     let count := (t.functions.filterMap (fun (i,qs) => if kept.contains i then some qs.length else none)).sum
     questions := questions + count
     ordinary := ordinary + kept.length
     selectedRest := selectedRest + alloc.length
-    IO.println s!"{name} ordinary {kept} ({count} goals), shared {raw}, local host {matched}, callers {callers}, pairs {extra}, allocation {alloc}, mixed {task}"
+    IO.println s!"{name} ordinary {kept} ({count} goals), shared {raw}, local host {matched}, callers {callers}, pairs {extra}, roots {roots}, allocation {alloc}, mixed {task}"
     (← IO.getStdout).flush
   unless ordinary == 10 && questions == 131 && localGoals == 31 &&
-      callGoals == 8 && pairGoals == 23 && selectedRest == 10 do bad "changed reduction"
+      callGoals == 8 && pairGoals == 23 && chainGoals == 29 && selectedRest == 5 do bad "changed reduction"

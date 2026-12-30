@@ -2194,8 +2194,25 @@ The probe matched all 23 pair questions for Echo slots 13, 15,
 root, dropping the first instruction of each body and removing
 either dependency of the test all failed.
 [The residual proof](HostFlowDynamicPairRows.lean) reduces Echo
-to the parent task at every cursor. The other packages retain ten
-allocation duties in total.
+to the parent task at every cursor.
+
+[The chain rule](HostFlowDynamicChain.lean) composes an arbitrary
+number of nullary intermediate calls with either a single-value
+helper or a host wrapper with three shared inputs and one mutable
+output slice. Each intermediate body can issue host requests and
+call its child repeatedly. Each walk must agree with the chosen
+questions in order, even if ordinary generation takes precedence.
+[The root proof](HostFlowDynamicChainRun.lean) chooses its time
+and depth bounds before the first observation.
+
+[The reduction](HostFlowDynamicChainRows.lean) checks each root
+separately. The structural probe matched the 11 questions of
+Files slots 6 and 7 and the 18 questions of Crypto slots 5, 6
+and 8. All five moved roots passed. For each root, truncating
+the path, making the first edge cyclic or removing a terminal
+parameter failed. Both residual lists are empty for Files and
+Crypto. The other packages retain five allocation duties and
+one parent task.
 
 [Closed host selections](HostFlowDynamicSelection.lean) covered
 68 of the 74 bodies, including 39 ordinary and 29 service bodies.
@@ -4929,6 +4946,22 @@ are unchanged for fixed final and fallback drivers. A read can
 still fail its path or source checks. The service still owes those
 fallback actions, the two successor schedules and the obligations
 at other observations.
+
+[The zero-cap transfer](HostMixedCapacityUncapped.lean) lifts
+a checked loop read back to PC 17. Seven discovery positions and
+six ticks precede the header, without consuming a host reply.
+[The two-frame receipt](HostMixedShallowResidual.lean) retains
+the original frame test at this boundary.
+
+[The scheduler rule](HostMixedCapacityOutcomes.lean) uses the
+single-parent table and its unused next task identifier through
+every retry. At a slice of at least 48 it reduces scheduler safety
+to fallback actions and the first turns after a fork. A refusal
+leaves only the parent. With a grant, at least one job must be able
+to proceed and every possible transition of each job must be safe.
+[For local steps](HostMixedFirstTogether.lean), selecting each
+job once in either order gives the same table. This still leaves
+the schedules that select one job repeatedly.
 
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64

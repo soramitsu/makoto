@@ -1,5 +1,7 @@
 import HostMixedCapacityRoutes
 import HostCellOptionResumed
+import HostMixedCapacityOutcomes
+import HostMixedFirstTogether
 
 /-! Use the actual handoff, then follow denied and successful
     accepts at both capacity choices. Check both scheduler
@@ -113,7 +115,20 @@ def main (files : List String) : IO Unit := do
           let some running := Tasks.Selection.select m fork 2 {} | bad "worker turn"
           let some (.live 14 w) := running.tasks.read 2 | bad "worker entry"
           unless w.ctrl.ticks == 1 && w.ctrl.live.fid == 7 do bad "worker call"
+          let some left := Tasks.Selection.select m back 2 {} | bad "parent then worker"
+          let some right := Tasks.Selection.select m running 1 {} | bad "worker then parent"
+          for result in [left,right] do
+            let some (.live 10 p') := result.tasks.read 1 | bad "joint parent"
+            let some (.live 14 w') := result.tasks.read 2 | bad "joint worker"
+            unless result.tasks.next == 3 && result.cells.next == 3 &&
+                p'.ctrl.ticks == resumed.ctrl.ticks && w'.ctrl.ticks == w.ctrl.ticks &&
+                p'.ctrl.live.fid == 10 && w'.ctrl.live.fid == 7 &&
+                (store p').locals == (store resumed).locals &&
+                (store w').locals == (store w).locals &&
+                Tasks.Selection.readCell result 2 .atomic 3 == some (EchoCounter.word 0)
+              do bad "joint table"
+            unless (Tasks.Selection.select m result 3 {}).isNone do bad "third task"
         chosen := chosen+1
   unless late == 40 do bad "late controls"
   unless (waiting,negatives,chosen) == (12,102,48) do bad "counts"
-  IO.println "Echo routes checked 12 waiter turns, 102 retries, 24 sockets and 48 fork outcomes. Verified 48 parent returns and 24 worker entries with 40 late controls. Rejected 12 short waiter turns and retained fallback on 126 short reads and 24 short launches."
+  IO.println "Echo routes checked 12 waiter turns, 102 retries, 24 sockets and 48 fork outcomes. Verified 48 parent returns and 24 worker entries with 40 late controls. Compared 48 two-turn schedules and rejected 48 absent tasks. Rejected 12 short waiter turns and retained fallback on 126 short reads and 24 short launches."

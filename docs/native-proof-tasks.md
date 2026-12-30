@@ -38028,8 +38028,19 @@ regression test uses a checked trace.
 matched 23 questions at Echo slots 13, 15, 16 and 18. Four operand
 changes, four dropped instructions and two missing dependencies
 failed. **Echo slot 10** at every cursor is the only remaining Echo
-duty here. The **10 allocation rows** at one cursor are Files 6 and
-7, Gate 5 and 6, Crypto 5, 6 and 8, and TLS 7, 8 and 9.
+duty here. This left ten allocation rows in the other packages.
+
+[The call chain proof](../formal/lean/audit/S1/HostFlowDynamicChain.lean)
+allows any number of nullary intermediate functions above a
+scalar helper or a host wrapper with an exclusive output slice.
+[Root execution](../formal/lean/audit/S1/HostFlowDynamicChainRun.lean)
+uses a common budget for all observations. The probe matched 29
+questions at Files slots 6 and 7 and Crypto slots 5, 6 and 8.
+It accepted five relocated roots and rejected 15 changes to the
+paths and terminal parameters.
+[The remaining duties](../formal/lean/audit/S1/HostFlowDynamicChainRows.lean)
+are **five allocation rows** at one cursor, Gate 5 and 6 and
+TLS 7, 8 and 9, plus **Echo slot 10** at every cursor.
 
 The [ordinary rule](../formal/lean/audit/S1/HostFlowDynamicRegular.lean)
 derives [uniform execution](../formal/lean/audit/S1/HostFlowDynamicExecution.lean)
@@ -38067,6 +38078,7 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedCounterProbe HostMixedCounterRenewProbe HostMixedWrapRenewProbe HostMixedCounterConfiguredProbe \
     HostMixedListenMinimumProbe HostMixedCapacityProbe HostMixedCapacityRoutesProbe \
     HostMixedShallowConfiguredProbe HostMixedCapacityBudgetProbe \
+    HostMixedShallowRoutesProbe HostMixedCapacityUncappedProbe \
     HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe \
     HostWorkerSharedFrameProbe HostWorkerSharedParserProbe; do
@@ -38169,6 +38181,17 @@ done
   A 48-tick slice covers any discovered path at the same depth.
   An accepted launch costs five ticks. Failed path and source
   checks retain the original fallback action.
+* [The two-frame receipt](../formal/lean/audit/S1/HostMixedShallowResidual.lean)
+  retains the frame test and every retry path. The probe checked
+  51 retries, twelve accepted sockets and 24 fork outcomes. Three
+  reads that needed a third frame failed. [The uncapped prefix](../formal/lean/audit/S1/HostMixedCapacityUncapped.lean)
+  transferred eight loop witnesses and rejected 16 short scans.
+* [The first task choices](../formal/lean/audit/S1/HostMixedCapacityOutcomes.lean)
+  keep both possible first turns after a successful fork. With
+  two local steps the full tables agree in either order. The
+  routes probe checked 48 two-turn schedules and refused 48
+  absent task selections. Later scheduling, fallback and the
+  other observations remain open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38208,8 +38231,8 @@ done
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 11,042 declarations and 2,764 named conclusions
-in 850 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 11,154 declarations and 2,801 named conclusions
+in 862 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
