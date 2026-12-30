@@ -1,0 +1,403 @@
+#!/bin/sh
+# Repeat recorded native executions with the repaired update_fbits and
+# count its calls.
+#
+# Every program, input and expected output comes from the recorded packet.
+# Only sail.c in the link changes. Each set runs on the candidate, on a copy
+# that counts the calls and on a wrong body that has to be noticed.
+set -eu
+here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
+sets='integrated/trials integrated/policy-trials integrated/float-trials integrated/memory integrated/retail
+closure/execution closure/storage closure/vector closure/atomic concrete/replay concrete/supplement concrete/scalar
+concrete/vector'
+usage() {
+    echo 'usage: runtime_replay.sh --evidence DIR --gmp DIR --out DIR --set NAME [--set NAME]... [--temp DIR]'
+    printf 'sets: %s\n' "$sets"
+}
+# The links are large. --temp holds all temporary files.
+previous=
+for word in "$@"; do
+    [ "$previous" != --temp ] || export TMPDIR="$word"
+    case $word in --temp=*) export TMPDIR="${word#*=}" ;; esac
+    previous=$word
+done
+# shellcheck source=closure_host.sh
+. "$here/closure_host.sh"
+names=
+count=$#
+while [ "$count" -gt 0 ]; do
+    name=
+    case $1 in
+        --help|-h) usage; finished=yes; exit 0 ;;
+        --set) [ "$count" -gt 1 ] || misuse 'argument --set: expected one argument'
+            name=$2; shift; count=$((count-1)) ;;
+        --set=*) name=${1#*=} ;;
+        *) set -- "$@" "$1" ;;
+    esac
+    shift
+    count=$((count-1))
+    [ -n "$name" ] || continue
+    case " $(printf %s "$sets" | tr '\n' ' ') " in *" $name "*) ;; *) misuse "argument --set: invalid choice: '$name'" ;; esac
+    names="$names $name"
+done
+opt_evidence='' opt_gmp='' opt_out='' opt_temp='' opt_archive=''
+host_options 'evidence gmp out temp set' '' 'evidence gmp out set' "$@" ${names:+"--set=$names"}
+evidence=$(CDPATH='' cd -- "$opt_evidence" && pwd -P)
+opt_gmp=$(CDPATH='' cd -- "$opt_gmp" && pwd -P)
+mkdir -p -- "$opt_out"
+opt_out=$(CDPATH='' cd -- "$opt_out" && pwd -P)
+opt_packet=$evidence/qualification-sail-20261221
+opt_arm=$evidence/qualification-dispatch-20261221/arm64
+opt_effects=$evidence/qualification-effects-20261221
+opt_concrete=$evidence/qualification-concrete-20261222
+opt_build=$evidence/armv9-policy-20261222
+closure=$evidence/qualification-closure-20261222
+joint=$evidence/qualification-integrated-20261222
+runtimes=$work/runtimes
+kept=$work/kept
+runtime_plans=$here/runtime_sources
+scalar=$(proof_value "$here/scalar_selection/profile.json" /report)
+
+runs() { proof_reader runtime_runs; "$reader" "$@"; }
+
+# same LABEL RECORDED OBSERVED
+same() { runs same "$1" "$2" "$3" >/dev/null || exit 1; }
+
+library() { for file in "$1"/lib/*; do echo "$(sha "$file") ${file##*/}"; done; }
+
+# Both pinned builds, and the runtimes of the set.
+laboratory() {
+    mkdir "$work/first" "$runtimes" "$kept"
+    joint_stage combined "$opt_packet" "$opt_arm" "$work/first"
+    joint_verify combined "$evidence/armv9-integrated-20261222" "$work/first"
+    cp "$work/first/lib/sail.c" "$runtimes/original.c"
+    library "$work/first" >"$work/library"
+    rm -r "${work:?}/first"
+    proof_reader runtime_sources
+    "$reader" apply "$runtime_plans/repair.json" repair "$runtimes/original.c" >"$runtimes/candidate.c" 2>/dev/null ||
+        proof_die 'single bit primitive changed'
+    [ "$(sha "$runtimes/candidate.c")" = "$(proof_value "$runtime_plans/repair.json" /pins/sail.c)" ] ||
+        proof_die 'different candidate'
+    for name in counted broken inverted; do
+        proof_call "$runtimes/$name.c" runtime_sources apply "$runtime_plans/replay.json" "$name" \
+            "$runtimes/candidate.c"
+    done
+}
+
+# Each link of a recorded driver takes sail.c from the current runtime. The
+# caller has compared the recorded one.
+variant=
+joint_link_trial() {
+    folder=$(CDPATH='' cd -- "$1" && pwd -P)
+    output=$3
+    gmp=$2
+    shift 3
+    cp "$runtimes/$variant.c" "$folder/sail.c"
+    sources=$(jq -r '.sources|join(" ")' "$here/joint_build/profile.json")
+    # The source names contain no spaces.
+    # shellcheck disable=SC2086
+    (cd "$folder" && /usr/bin/clang -Wl,-reproducible -O0 -DHAVE_SETCONFIG -I "$gmp/include" "$@" \
+        trial.c $sources armv9.o -L "$gmp/lib" -lgmp -lz -o "$output") >"$work/tmp/link" 2>&1 ||
+        proof_die "trial link failed $(tail -c 500 "$work/tmp/link")"
+    echo "$folder/$output"
+}
+
+# recorded FOLDER PIN NAME...: files of a pinned report, in $kept.
+recorded() {
+    from=$1
+    take "$1/report.json" "$work/report" 1048576 "$2"
+    shift 2
+    for name in "$@"; do
+        take "$from/$name" "$kept/$name" 67108864 "$(proof_value "$work/report" "/files/$name")"
+    done
+}
+
+# launch FOLDER PROGRAM INPUT [ARGUMENT] runs a program. Its status is in
+# `code`, with a signal as a negative number.
+launch() {
+    place=$1
+    program=$2
+    input=$3
+    shift 3
+    code=0
+    # The shell reports a signal with a process number. Only the program's
+    # own diagnostics count.
+    {
+        (cd "$place" && ulimit -t 900 && exec "$program" "$@") <"$input" >"$work/tmp/stdout" 2>"$work/tmp/stderr" ||
+            code=$?
+    } 2>/dev/null
+    [ "$code" -le 128 ] || code=$((128-code))
+}
+
+quiet() { [ "$code" = 0 ] && [ ! -s "$work/tmp/stderr" ] && [ ! -s "$work/tmp/stdout" ]; }
+
+# attempt VARIANT RUN: the status is in `status`, the reason of a failure in
+# $work/reason and the counters in $work/counts.
+attempt() {
+    variant=$1
+    head -c 4096 /dev/zero >"$work/page"
+    rm -rf "${work:?}/links" "${work:?}/result"
+    # errexit has to hold within the run.
+    set +e
+    (
+        set -e
+        export RUNTIME_REPLAY_COUNTS="$work/page"
+        "$2"
+    ) 2>"$work/reason"
+    status=$?
+    set -e
+    runs counts "$work/page" >"$work/counts" || exit 1
+}
+
+wrong() {
+    attempt "$1" "$2"
+    if [ "$status" = 0 ]; then echo '{"detected":false,"reason":""}'
+    else jq -nc --rawfile reason "$work/reason" '{detected:true,reason:($reason|sub("\n$";"")|.[:240])}'; fi
+}
+
+# variants LABEL RUN: the row of one set with the facts in $work/facts.
+variants() {
+    attempt candidate "$2"
+    [ "$status" = 0 ] || proof_die "$(cat "$work/reason")"
+    [ "$(jq add "$work/counts")" = 0 ] || proof_die 'uncounted build wrote counts'
+    mv "$work/result" "$work/first.json"
+    attempt counted "$2"
+    [ "$status" = 0 ] || proof_die "$(cat "$work/reason")"
+    cmp -s "$work/result" "$work/first.json" || proof_die 'counting changed the result'
+    mv "$work/counts" "$work/counted.json"
+    [ "$(jq .processes "$work/counted.json")" -gt 0 ] || proof_die 'counting build did not start'
+    wrong broken "$2" >"$work/broken.json"
+    printf '{}\n' >"$work/inverted.json"
+    # On zero words the first wrong body is right when the bit is zero.
+    if [ "$(jq .calls "$work/counted.json")" != 0 ] && [ "$(jq .detected "$work/broken.json")" = false ]; then
+        wrong inverted "$2" >"$work/tmp/inverted"
+        jq -c '{inverted:.}' "$work/tmp/inverted" >"$work/inverted.json"
+    fi
+    jq -nacS --arg label "$1" --slurpfile result "$work/first.json" --slurpfile counts "$work/counted.json" \
+        --slurpfile broken "$work/broken.json" --slurpfile inverted "$work/inverted.json" --slurpfile facts "$work/facts" \
+        '{($label):({result:$result[0],update_fbits:$counts[0],broken:$broken[0]}+$inverted[0]+$facts[0])}' \
+        >"$work/set.json"
+}
+
+# facts JQ [ARGUMENT]...
+facts() { filter=$1; shift; jq -nc "$@" "$filter" >"$work/facts"; }
+
+# One process, one input stream and one complete output stream.
+whole() {
+    program=$(concrete_link "$opt_gmp" "$whole_driver" "$whole_name") || exit 1
+    launch "${program%/*}" "$program" "$whole_input"
+    if [ "$code" != 0 ] || [ -s "$work/tmp/stderr" ]; then
+        proof_die "$whole_name exit status $code after $(($(wc -c <"$work/tmp/stdout"))) bytes $(
+            runs bytes "$work/tmp/stderr" 120)"
+    fi
+    same "$whole_name" "$whole_output" "$work/tmp/stdout"
+    jq -nc --arg output "$(sha "$work/tmp/stdout")" --argjson bytes "$(($(wc -c <"$work/tmp/stdout")))" \
+        '{bytes:$bytes,output:$output}' >"$work/result"
+}
+
+# Direct calls with the complete register bank and byte traffic.
+sequence() {
+    compiled
+    [ "$(cat "$work/native")" = "$(proof_value "$work/report" /native)" ] ||
+        proof_die 'register bank differs from the pinned digest'
+    same 'byte traffic' "$kept/native.txt" "$data/native.txt"
+    size=$(($(wc -c <"$work/plain")))
+    reduced
+    same 'initial bank' "$kept/seeds.txt" "$data/seeds.txt"
+    same 'register changes' "$kept/bank.txt" "$data/bank.txt"
+    jq -nc --arg bank "$(cat "$work/native")" --argjson bytes "$size" --arg traffic "$(sha "$data/native.txt")" \
+        '{bank:$bank,bytes:$bytes,traffic:$traffic}' >"$work/result"
+}
+
+sequences() {
+    [ "$(sha "$work/driver.c")" = "$(proof_value "$work/report" /driver)" ] &&
+        [ "$(sha "$work/inputs")" = "$(proof_value "$work/report" /inputs)" ] ||
+        proof_die 'recorded sequence inputs'
+    # shellcheck disable=SC2016
+    facts '{inputs:$inputs,cases:$cases}' --arg inputs "$(sha "$work/inputs")" \
+        --argjson cases "$(jq '.[0]|length' "$work/requests.json")"
+    variants 'policy object' sequence
+}
+
+direct() {
+    program=$(concrete_link "$opt_gmp" "$1" direct) || exit 1
+    launch "${program%/*}" "$program" "$2" plain
+    quiet || proof_die "direct exit status $code"
+    take "${program%/*}/plain" "$work/tmp/bank" 67108864
+    same 'direct bank' "$3" "$work/tmp/bank"
+}
+
+# traffic DRIVER REQUESTS PLAIN TARGETS OUT captures the memory of rts.c.
+traffic() {
+    folder=$work/links/traffic
+    mkdir -p "$folder"
+    cp "$stage"/lib/* "$stage/armv9.o" "$folder/"
+    concrete_observer "$folder/rts.c"
+    cp "$1" "$folder/trial.c"
+    program=$(joint_link_trial "$folder" "$opt_gmp" trial) || exit 1
+    launch "$folder" "$program" "$2" memory.log
+    [ "$code" = 0 ] || proof_die "exit status $code"
+    [ ! -s "$work/tmp/stderr" ] || proof_die 'traffic diagnostics'
+    take "$folder/memory.log" "$work/tmp/bank" 67108864
+    same 'observed bank' "$3" "$work/tmp/bank"
+    printf %s "$4" >"$work/tmp/targets"
+    proof_call "$5" ram_trials gather "$2" "$3" "$work/tmp/stdout" "$work/tmp/targets"
+}
+
+# The recorder includes the complete model. Its object does not depend on
+# sail.c.
+recorder() {
+    folder=$work/recorder
+    mkdir "$folder"
+    cp "$stage"/lib/*.h "$folder/"
+    cat "$stage/armv9.c" "$work/probes.c" >"$folder/merged.c"
+    (cd "$folder" && /usr/bin/clang -I "$opt_gmp/include" -DHAVE_SETCONFIG -O0 -w -Dmain=armv9main -c merged.c) ||
+        proof_die 'recorder compilation failed'
+}
+
+replayed_run() {
+    direct "$work/direct.c" "$data/cases.bin" "$kept/direct.log"
+    folder=$work/links/direct
+    cp "$work/recorder/merged.o" "$folder/"
+    sources=$(jq -r '.sources|join(" ")' "$here/joint_build/profile.json")
+    # The source names contain no spaces.
+    # shellcheck disable=SC2086
+    (cd "$folder" && /usr/bin/clang -I "$opt_gmp/include" -DHAVE_SETCONFIG -O0 -Wl,-reproducible $sources merged.o \
+        -L "$opt_gmp/lib" -lgmp -lz -o recorder) >"$work/tmp/link" 2>&1 || proof_die 'recorder link failed'
+    launch "$folder" ./recorder "$data/cases.bin" pairs
+    quiet || proof_die 'recorder diagnostics'
+    take "$folder/pairs" "$work/tmp/pairs" 67108864
+    same 'helper observations' "$kept/paired.log" "$work/tmp/pairs"
+    program=$(concrete_link "$opt_gmp" "$work/seed.c" seeds) || exit 1
+    launch "${program%/*}" "$program" /dev/null
+    [ "$code" = 0 ] || proof_die "exit status $code"
+    [ ! -s "$work/tmp/stderr" ] || proof_die "unexpected diagnostic $(head -c 300 "$work/tmp/stderr")"
+    same 'initial banks' "$kept/seeds.txt" "$work/tmp/stdout"
+    traffic "$work/direct.c" "$data/cases.bin" "$kept/direct.log" 2090 "$work/tmp/traffic"
+    same 'byte traffic' "$kept/c-memory.txt" "$work/tmp/traffic"
+    cp "$work/pins.json" "$work/result"
+}
+
+supplement_run() {
+    direct "$work/driver.c" "$data/cases.bin" "$kept/direct.log"
+    traffic "$work/driver.c" "$data/cases.bin" "$kept/direct.log" 483 "$work/tmp/traffic"
+    same 'byte traffic' "$kept/c-memory.txt" "$work/tmp/traffic"
+    cp "$work/pins.json" "$work/result"
+}
+
+# kept_pins NAME...: the digests of recorded files as an object.
+kept_pins() {
+    for name in "$@"; do jq -nc --arg k "$name" --arg v "$(sha "$kept/$name")" '{($k):$v}'; done |
+        jq -cs add >"$work/pins.json"
+}
+
+# The policy model with the runtime of the first build.
+staged() {
+    library "$stage" >"$work/tmp/library"
+    cmp -s "$work/library" "$work/tmp/library" || proof_die 'two recorded runtimes'
+    joint_verify policy "$opt_build" "$stage"
+}
+
+closure_set() {
+    case $1 in
+    execution)
+        recorded "$closure/execution" "$execution" seeds.txt native.txt bank.txt
+        generate
+        prepare
+        wired
+        staged
+        sequences ;;
+    atomic)
+        recorded "$closure/execution" "$execution" seeds.txt
+        recorded "$closure/atomic" "$atomic" native.txt bank.txt
+        atomic_inputs
+        staged
+        sequences ;;
+    storage)
+        recorded "$closure/storage" "$(proof_value "$here/storage_trials/proof.json" /report)" probe.bin
+        concrete_model "$opt_packet" "$opt_arm"
+        staged
+        proof_call "$work/tmp/samples" storage_trials probe
+        head -c "$((6240*24))" "$work/tmp/samples" >"$work/samples"
+        whole_driver=$here/closure_storage.c
+        [ "$(sha "$whole_driver")" = "$(proof_value "$work/report" /driver)" ] &&
+            [ "$(sha "$work/samples")" = "$(proof_value "$work/report" /inputs)" ] || proof_die 'storage probe'
+        whole_name=storage whole_input=$work/samples whole_output=$kept/probe.bin
+        # shellcheck disable=SC2016
+        facts '{inputs:$inputs,cases:6240}' --arg inputs "$(sha "$work/samples")"
+        variants 'RAM and tag probe' whole ;;
+    esac
+}
+
+concrete_set() {
+    case $1 in
+    replay)
+        recorded "$opt_concrete/replay" "$closure_replayed" cases.bin helpers.txt direct.log paired.log seeds.txt \
+            c-memory.txt
+        take "$joint/targets.csv" "$work/tmp/targets.csv" 2097152 "$concrete_prior"
+        proof_call "$work/keys.json" concrete_events select "$work/tmp/targets.csv"
+        concrete_replayed "$opt_packet" "$opt_arm" "$opt_effects"
+        [ "$(sha "$work/direct.c")" = "$(proof_value "$work/report" /direct)" ] &&
+            [ "$(sha "$work/probes.c")" = "$(proof_value "$work/report" /instrumentation)" ] &&
+            cmp -s "$data/cases.bin" "$kept/cases.bin" && cmp -s "$data/helpers.txt" "$kept/helpers.txt" ||
+            proof_die 'replay inputs'
+        [ "$(sha "$work/seed.c")" = "$(proof_value "$work/report" /seed_driver)" ] || proof_die 'seed driver'
+        staged
+        kept_pins direct.log paired.log seeds.txt c-memory.txt
+        recorder
+        # shellcheck disable=SC2016
+        facts '{inputs:$inputs,cases:$report[0].original_executions,distinct:$report[0].cases}' \
+            --arg inputs "$(sha "$data/cases.bin")" --slurpfile report "$work/report"
+        variants 'policy object' replayed_run ;;
+    supplement)
+        recorded "$opt_concrete/supplement" "$closure_supplement" cases.bin direct.log c-memory.txt
+        proof_call "$work/tmp/keys" concrete_runs inputs "$work" "$joint" "$opt_effects" "$opt_concrete/replay"
+        concrete_supplemented "$opt_packet" "$opt_arm"
+        [ "$(sha "$work/driver.c")" = "$(proof_value "$work/report" /driver)" ] &&
+            cmp -s "$data/cases.bin" "$kept/cases.bin" || proof_die 'supplement inputs'
+        staged
+        kept_pins direct.log c-memory.txt
+        calls=$(awk 'END { print NR }' "$kept/direct.log")
+        # shellcheck disable=SC2016
+        facts '{inputs:$inputs,cases:$cases,distinct:($cases/2|floor)}' --arg inputs "$(sha "$data/cases.bin")" \
+            --argjson cases "$calls"
+        variants 'policy object' supplement_run ;;
+    scalar)
+        recorded "$opt_concrete/scalar" "$scalar" driver.c inputs.bin outputs.bin
+        concrete_model "$opt_packet" "$opt_arm"
+        staged
+        whole_name=scalar whole_driver=$kept/driver.c whole_input=$kept/inputs.bin whole_output=$kept/outputs.bin
+        # shellcheck disable=SC2016
+        facts '{inputs:$inputs,cases:$report[0].states}' --arg inputs "$(sha "$kept/inputs.bin")" \
+            --slurpfile report "$work/report"
+        variants 'policy object' whole ;;
+    esac
+}
+
+# shellcheck disable=SC2086
+set -- $names
+if [ "$#" -gt 1 ]; then
+    for name in "$@"; do
+        sh "$0" --evidence "$evidence" --gmp "$opt_gmp" --out "$opt_out" ${opt_temp:+--temp "$opt_temp"} --set "$name"
+    done
+    finished=yes
+    exit 0
+fi
+published=$(printf %s "$1" | tr / -).json
+[ ! -e "$opt_out/$published" ] || proof_die "existing result $published"
+laboratory
+case $1 in
+    closure/execution|closure/atomic|closure/storage) closure_set "${1#*/}" ;;
+    concrete/replay|concrete/supplement|concrete/scalar) concrete_set "${1#*/}" ;;
+    *)
+        # These programs come from drivers that are still Python.
+        mkdir "$work/python"
+        "${PYTHON:-python3.12}" -OBS "$here/runtime_replay.py" --evidence "$evidence" --gmp "$opt_gmp" \
+            --sources "$runtimes" --temp "$work/python" --out "$work/set.json" --set "$1" || exit 1 ;;
+esac
+cp "$work/set.json" "$opt_out/$published"
+printf '%s %s ' "$1" "$(sha "$work/set.json")"
+jq -r '["calls","clears a set bit","bodies differ","nonzero operand","nonzero position","bit above one",
+    "position above 63","processes"] as $slots|"{"+([to_entries[]|"\(.key|tojson): {"+
+    (.value.update_fbits as $c|[$slots[]|"\(tojson): \($c[.])"]|join(", "))+"}"]|join(", "))+"}"' "$work/set.json"
+finished=yes

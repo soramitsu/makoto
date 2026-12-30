@@ -1,8 +1,9 @@
-"""Repeat the recorded native executions with the repaired update_fbits and count its calls.
+"""Repeat the sets of runtime_replay.sh whose programs come from drivers still in Python.
 
 Every program, input and expected output comes from the recorded packet, through the
 driver that produced it. Only sail.c in the link changes. For each link the original
 runtime must first reproduce the recorded executable digest. That run is a link only.
+runtime_replay.sh supplies the runtimes and publishes the result.
 """
 import argparse
 import ast
@@ -16,79 +17,19 @@ import re
 import resource
 import struct
 import subprocess
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-import closure_execution
-import concrete_replay
 import integrated_build as build
 import integrated_float_trials as floats
 from integrated_build import Policy as policy
 import integrated_proof
 import operand_proofs as proof
-import runtime_repair as repair
-import semantics_bits
 from operand_proofs import check, read, digest, serialized
 
 CANDIDATE = "e06cd6c1dff1045ad8f76f38a5c2e97c2c78c97eb0480ac94b5c59ae61ed2b93"
 WORKERS = 2
 SLOTS = ("calls","clears a set bit","bodies differ","nonzero operand","nonzero position",
          "bit above one","position above 63","processes")
-BODY = """fbits update_fbits(const fbits op, const uint64_t n, const fbits bit)
-{
-     const fbits mask = UINT64_C(1) << n;
-     return (bit & 1) == 1 ? op | mask : op & ~mask;
-}
-"""
-COUNTED = r"""
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <unistd.h>
-static uint64_t *replay_count;
-static void replay_add(unsigned slot, bool hit)
-{
-     if (hit) __atomic_fetch_add(replay_count + slot, 1, __ATOMIC_RELAXED);
-}
-/* One shared page, so that children which leave through _exit are counted too. */
-__attribute__((constructor)) static void replay_open(void)
-{
-     const char *name = getenv("RUNTIME_REPLAY_COUNTS");
-     const int f = name ? open(name, O_RDWR) : -1;
-     if (f < 0) _exit(97);
-     replay_count = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
-     if (replay_count == MAP_FAILED) _exit(98);
-     close(f);
-     replay_add(7, true);
-}
-fbits update_fbits(const fbits op, const uint64_t n, const fbits bit)
-{
-     const fbits mask = UINT64_C(1) << n;
-     const fbits result = (bit & 1) == 1 ? op | mask : op & ~mask;
-     /* The body before the repair. */
-     const fbits before = (bit & 1) == 1 ? op | (bit << n) : op & ~(bit << n);
-     replay_add(0, true);
-     replay_add(1, (bit & 1) == 0 && (op & mask) != 0);
-     replay_add(2, before != result);
-     replay_add(3, op != 0);
-     replay_add(4, n != 0);
-     replay_add(5, bit > 1);
-     replay_add(6, n > 63);
-     return result;
-}
-"""
-BROKEN = """fbits update_fbits(const fbits op, const uint64_t n, const fbits bit)
-{
-     return op;
-}
-"""
-INVERTED = """fbits update_fbits(const fbits op, const uint64_t n, const fbits bit)
-{
-     const fbits mask = UINT64_C(1) << n;
-     return (bit & 1) == 1 ? op & ~mask : op | mask;
-}
-"""
-
-
 def folders(root):
     """The recorded packets and the two pinned builds under the evidence root."""
     return SimpleNamespace(evidence=root,packet=root/"qualification-sail-20261221",
@@ -110,13 +51,10 @@ class Lab:
         fresh,files,self.first = build.load(a.combined)
         check(fresh==self.model and files==self.files,"combined build")
         self.second = policy.verify_folder(a.restricted,self.changed,self.files)
-        candidate,_ = semantics_bits.repair(self.files["sail.c"])
-        check(digest(candidate)==CANDIDATE,"different candidate")
-        text = candidate.decode()
-        self.sources = {"original":self.files["sail.c"],"candidate":candidate,
-                        "counted":repair.swap(text,BODY,COUNTED).encode(),
-                        "broken":repair.swap(text,BODY,BROKEN).encode(),
-                        "inverted":repair.swap(text,BODY,INVERTED).encode()}
+        self.sources = {k:read(a.sources/(k+".c"),1<<20)
+                        for k in ("original","candidate","counted","broken","inverted")}
+        check(self.sources["original"]==self.files["sail.c"],"recorded runtime")
+        check(digest(self.sources["candidate"])==CANDIDATE,"different candidate")
         self.recorded_link = build.link
         self.serial = 0
         self.variant = None
@@ -395,50 +333,6 @@ def retail(lab):
     return result
 
 
-def sequences(lab,driver,keys,full,image,schedule,folder,report,seeds):
-    """Direct Sail-target calls with the complete register bank and byte traffic."""
-    a = SimpleNamespace(build=lab.a.restricted,gmp=lab.a.gmp)
-    inputs = closure_execution.encode(full,image,schedule)
-    check(digest(driver)==report["driver"] and digest(inputs)==report["inputs"],"recorded sequence inputs")
-    def run():
-        plain,log = closure_execution.native(lab.folder("bank"),a,lab.changed,lab.files,driver,inputs)
-        check(digest(plain)==report["native"],"register bank differs from the pinned digest")
-        same(kept(folder,report,"native.txt"),log,"byte traffic")
-        first,bank = closure_execution.reduce_bank(plain,keys,full,schedule)
-        same(seeds,first,"initial bank")
-        same(kept(folder,report,"bank.txt"),bank,"register changes")
-        return dict(bank=digest(plain),bytes=len(plain),traffic=digest(log))
-    return {"policy object":lab.variants(run)|dict(inputs=digest(inputs),cases=len(full))}
-
-
-def execution(lab):
-    folder = lab.a.closure/"execution"
-    report = recorded(folder,closure_execution.REPORT)
-    _,_,driver,keys,programs,sigs = closure_execution.generate(lab.a)
-    full,image,schedule = closure_execution.prepare(lab.a,programs,sigs)
-    return sequences(lab,driver,keys,full,image,schedule,folder,report,kept(folder,report,"seeds.txt"))
-
-
-def atomic(lab):
-    folder = lab.a.closure/"atomic"
-    report = recorded(folder,closure_execution.ATOMIC_REPORT)
-    _,_,direct,keys,_,_ = closure_execution.generate(lab.a)
-    _,full,schedule,image = closure_execution.atomic_corpus()
-    parent = recorded(lab.a.execution,closure_execution.REPORT)
-    return sequences(lab,closure_execution.atomic_driver(direct),keys,full,image,schedule,folder,report,
-                     kept(lab.a.execution,parent,"seeds.txt"))
-
-
-def storage(lab):
-    folder = lab.a.closure/"storage"
-    report = recorded(folder,json.loads((closure_execution.STORAGE/"proof.json").read_bytes())["report"])
-    driver = (proof.HERE/"closure_storage.c").read_bytes()
-    raw,_ = closure_execution.storage_samples()
-    check(digest(driver)==report["driver"] and digest(raw)==report["inputs"],"storage probe")
-    result = whole(lab,"storage",driver,raw,kept(folder,report,"probe.bin"),True)
-    return {"RAM and tag probe":result|dict(inputs=digest(raw),cases=len(raw)//24)}
-
-
 def converted(lab):
     folder = lab.a.closure/"vector"
     report = recorded(folder,floats.FIXED["report"])
@@ -453,90 +347,6 @@ def converted(lab):
         return traces(folder,report,index,{"programs.bin":raw})
     return {"both objects":lab.variants(run)|dict(inputs=report["files"]["programs.bin"],
             cases=report["totals"]["programs"],steps=report["totals"]["steps"])}
-
-
-def traffic(lab,driver,requests,plain,targets):
-    """RAM capture with the runtime selected by the current variant."""
-    folder = lab.folder("traffic")
-    source = lab.sources[lab.variant]
-    exe = lab.link(folder,driver,lab.second,lab.files|{"rts.c":concrete_replay.ram_instrument(lab.files["rts.c"]),
-                                                       "sail.c":source},second=True)
-    cp = subprocess.run([exe,"memory.log"],cwd=folder,input=requests,capture_output=True,timeout=900,check=True)
-    check(not cp.stderr,"traffic diagnostics")
-    same(plain,read(folder/"memory.log",64<<20),"observed bank")
-    return concrete_replay.ram_gather(requests,plain,cp.stdout,targets)
-
-
-def direct(lab,driver,requests,plain):
-    folder = lab.folder("direct")
-    exe = build.link(folder,lab.a.gmp,driver,lab.second,lab.files,policy=True)
-    cp = subprocess.run([exe,"plain"],cwd=folder,input=requests,capture_output=True,timeout=900)
-    check(not cp.returncode and not cp.stderr and not cp.stdout,f"direct exit status {cp.returncode}")
-    same(plain,read(folder/"plain",64<<20),"direct bank")
-    return folder
-
-
-def replayed(lab):
-    folder = lab.a.replay
-    report = recorded(folder,concrete_replay.REPORT)
-    model,runtime,driver,probes,helpers,requests,_ = concrete_replay.generate(lab.a)
-    check(digest(driver)==report["direct"] and digest(probes)==report["instrumentation"] and
-          requests==kept(folder,report,"cases.bin") and helpers==kept(folder,report,"helpers.txt"),"replay inputs")
-    seeds,_ = concrete_replay.bank_driver(driver,model[:model.index(b"unit zexecute_")],
-                                        policy.source(lab.a.packet)[1])
-    check(digest(seeds)==report["seed_driver"],"seed driver")
-    files = {k:kept(folder,report,k) for k in ("direct.log","paired.log","seeds.txt","c-memory.txt")}
-    # The recorder includes the complete model. Its object does not depend on sail.c.
-    place = lab.folder("recorder")
-    for k,v in lab.files.items():
-        if k.endswith(".h"):
-            (place/k).write_bytes(v)
-    (place/"merged.c").write_bytes(model+probes)
-    gmp = lab.a.gmp
-    subprocess.run(["/usr/bin/clang","-I",gmp/"include","-DHAVE_SETCONFIG","-O0","-w","-Dmain=armv9main",
-                    "-c","merged.c"],cwd=place,check=True)
-    merged = (place/"merged.o").read_bytes()
-    def run():
-        base = direct(lab,driver,requests,files["direct.log"])
-        (base/"merged.o").write_bytes(merged)
-        subprocess.run(["/usr/bin/clang","-I",gmp/"include","-DHAVE_SETCONFIG","-O0","-Wl,-reproducible",
-                        *build.SOURCES,"merged.o","-L",gmp/"lib","-lgmp","-lz","-o","recorder"],cwd=base,check=True)
-        cp = subprocess.run([base/"recorder","pairs"],cwd=base,input=requests,capture_output=True,timeout=900)
-        check(not cp.returncode and not cp.stderr and not cp.stdout,"recorder diagnostics")
-        same(files["paired.log"],read(base/"pairs",64<<20),"helper observations")
-        exe = build.link(lab.folder("seeds"),gmp,seeds,lab.second,lab.files,policy=True)
-        same(files["seeds.txt"],repair.output(exe),"initial banks")
-        same(files["c-memory.txt"],traffic(lab,driver,requests,files["direct.log"],2090),"byte traffic")
-        return {k:digest(v) for k,v in files.items()}
-    return {"policy object":lab.variants(run)|dict(inputs=digest(requests),cases=report["original_executions"],
-            distinct=report["cases"])}
-
-
-def supplement(lab):
-    folder = lab.a.concrete/"supplement"
-    report = recorded(folder,concrete_replay.SUPPLEMENT)
-    from core_binding import checker_path
-    with TemporaryDirectory() as tmp:
-        reader = checker_path("reconciliation/concrete_runs")
-        subprocess.run([reader,"inputs",tmp,lab.a.joint,lab.a.effects,lab.a.replay],
-                       check=True,stdout=subprocess.DEVNULL)
-        _,_,driver,requests = concrete_replay.direct_inputs(lab.a,Path(tmp))
-    check(digest(driver)==report["driver"] and requests==kept(folder,report,"cases.bin"),"supplement inputs")
-    plain,log = (kept(folder,report,k) for k in ("direct.log","c-memory.txt"))
-    def run():
-        direct(lab,driver,requests,plain)
-        same(log,traffic(lab,driver,requests,plain,483),"byte traffic")
-        return {"direct.log":digest(plain),"c-memory.txt":digest(log)}
-    return {"policy object":lab.variants(run)|dict(inputs=digest(requests),cases=len(plain.splitlines()),
-            distinct=len(plain.splitlines())//2)}
-
-
-def scalar(lab):
-    folder = lab.a.concrete/"scalar"
-    report = recorded(folder,integrated_proof.SCALAR["report"])
-    raw = kept(folder,report,"inputs.bin")
-    result = whole(lab,"scalar",kept(folder,report,"driver.c"),raw,kept(folder,report,"outputs.bin"),True)
-    return {"policy object":result|dict(inputs=digest(raw),cases=report["states"])}
 
 
 def vector(lab):
@@ -556,29 +366,18 @@ def vector(lab):
 
 
 SETS = {"integrated/trials":trials,"integrated/policy-trials":policy_trials,"integrated/float-trials":float_trials,
-        "integrated/memory":memory,"integrated/retail":retail,"closure/execution":execution,
-        "closure/storage":storage,"closure/vector":converted,"closure/atomic":atomic,
-        "concrete/replay":replayed,"concrete/supplement":supplement,"concrete/scalar":scalar,
-        "concrete/vector":vector}
+        "integrated/memory":memory,"integrated/retail":retail,"closure/vector":converted,"concrete/vector":vector}
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("evidence","gmp","out"):
+    for name in ("evidence","gmp","sources","temp","out"):
         p.add_argument("--"+name,type=Path,required=True)
-    p.add_argument("--set",action="append",choices=SETS,required=True)
-    p.add_argument("--temp",type=Path)
+    p.add_argument("--set",choices=SETS,required=True)
     args = p.parse_args()
     a = folders(args.evidence.resolve())
-    a.gmp = args.gmp.resolve()
-    args.out.mkdir(parents=True,exist_ok=True)
-    for name in args.set:
-        target = args.out/(name.replace("/","-")+".json")
-        check(not target.exists(),"existing result "+target.name)
-        with TemporaryDirectory(dir=args.temp) as tmp:
-            result = SETS[name](Lab(a,Path(tmp).resolve()))
-        target.write_bytes(serialized(result))
-        print(name,digest(target.read_bytes()),json.dumps({k:v["update_fbits"] for k,v in result.items()}),flush=True)
+    a.gmp,a.sources = args.gmp.resolve(),args.sources
+    args.out.write_bytes(serialized(SETS[args.set](Lab(a,args.temp.resolve()))))
 
 
 if __name__=="__main__":
