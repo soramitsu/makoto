@@ -48,6 +48,43 @@ use std::path::Path;
 
 const MAX_ATTEMPTS: usize = 16;
 
+/// A trial changes one implementation and at most one companion. Keep the
+/// other immutable buffers and their digests, but never inherit the proof
+/// lock. Revalidate the complete list, including any newly introduced paths.
+fn candidate_snapshot(
+    base: &Snapshot,
+    changes: impl IntoIterator<Item = (String, Vec<u8>)>,
+) -> Result<Snapshot, makoto_base::Diagnostics> {
+    let changes: Vec<_> = changes.into_iter().map(|(name, bytes)| (name, bytes.into())).collect();
+    let unchanged = base.files()
+        .filter(|(name, _)| !changes.iter().any(|(edited, _)| edited == name))
+        .map(|(name, file)| (name.to_owned(), file.clone()));
+    Snapshot::from_shared(unchanged.chain(changes.iter().cloned()), None)
+}
+
+#[test]
+fn candidates_share_only_unchanged_files_and_drop_the_old_lock() {
+    let base = Snapshot::from_files(
+        [("src/a.mkt".into(), vec![1]), ("src/b.mkt".into(), vec![2])],
+        Some(vec![9]),
+    ).unwrap();
+    let trial = candidate_snapshot(&base, [
+        ("src/a.mkt".into(), vec![3]),
+        ("src/a.spec.mkt".into(), vec![4]),
+    ]).unwrap();
+    assert_eq!(base.get("src/a.mkt").unwrap(), &[1]);
+    assert_eq!(trial.get("src/a.mkt").unwrap(), &[3]);
+    assert_eq!(trial.get("src/a.spec.mkt").unwrap(), &[4]);
+    assert!(std::ptr::eq(base.get("src/b.mkt").unwrap(), trial.get("src/b.mkt").unwrap()));
+    assert_eq!(base.lock().unwrap(), &[9]);
+    assert_eq!(trial.lock(), None);
+    assert!(candidate_snapshot(&base, [("src/../a.mkt".into(), vec![])]).is_err());
+    assert!(candidate_snapshot(&base, [("src/A.mkt".into(), vec![])]).is_err());
+    assert!(candidate_snapshot(&base, [
+        ("src/b.mkt".into(), vec![]), ("src/b.mkt".into(), vec![]),
+    ]).is_err());
+}
+
 fn refuse(ctx: &Ctx, message: impl Into<String>) -> i32 {
     ctx.reporter.diagnostic(
         &Diagnostic::error(codes::LEARN, Span::DUMMY, message),
@@ -313,17 +350,7 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
             optimized,
         )
         .map_err(fail)?;
-        // Keep the original root files, excluding the library's synthetic entry
-        // and any linked standard library modules. Never carry a stale proof lock.
-        let files = template.paths().map(|name| {
-            let bytes = if name == path {
-                source.as_bytes()
-            } else {
-                template.get(name).expect("snapshot member")
-            };
-            (name.to_owned(), bytes.to_vec())
-        });
-        let snapshot = Snapshot::from_files(files, None).map_err(|errors| {
+        let snapshot = candidate_snapshot(&template, [(path, source.into_bytes())]).map_err(|errors| {
             ctx.diags(&errors, &SourceMap::new());
             FAILURE
         })?;
@@ -698,10 +725,10 @@ fn publish(
         .unwrap_or(Path::new("."));
     let stage = WorkDir::create(parent)?;
     let package = stage.path().join("candidate");
-    for name in source.paths() {
+    for (name, file) in source.files() {
         let path = package.join(name);
         fs::create_dir_all(path.parent().expect("package-relative path"))?;
-        fs::write(path, source.get(name).expect("snapshot member"))?;
+        fs::write(path, file.bytes())?;
     }
     fs::write(package.join("learn.json"), report)?;
     if let Some((name, data)) = extra {

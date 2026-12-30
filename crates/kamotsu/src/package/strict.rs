@@ -231,7 +231,7 @@ impl Rules {
                 _ => continue,
             };
             let root = Root { module: r.module.clone(), span: r.item_span, name };
-            walk.visit(&root, r.target, &[root.name.clone()], r.span);
+            walk.visit(&root, r.target, r.span);
         }
         walk.out
     }
@@ -243,12 +243,12 @@ impl Rules {
         }
         let manifest = self.manifests.get(package).cloned().unwrap_or_else(|| PathBuf::from("Kamotsu.toml"));
         let mut out = Vec::new();
-        for ((rule, module, target), mut list) in groups {
+        for ((rule, module, target), list) in groups {
             // Files are numbered by the byte order of their paths, so span order is the order
             // of logical path and position within one package.
-            list.sort_by_key(|o| (o.at, o.via));
             let occurrences = list.len();
-            let first = list.swap_remove(0);
+            // min_by_key retains the first occurrence on ties, like a stable sort.
+            let first = list.into_iter().min_by_key(|o| (o.at, o.via)).expect("nonempty group");
             let (path, line, column) = match pkg.map.file(first.at.file) {
                 Some(f) => {
                     let lc = f.line_col(first.at.lo);
@@ -258,7 +258,7 @@ impl Rules {
             };
             let route = match rule {
                 Rule::Undeclared => self.route(package, &target),
-                Rule::Exposure => first.route.clone(),
+                Rule::Exposure => first.route,
             };
             let place = if self.pinned.contains(package) {
                 format!("a release of `{package}` (its pinned manifest {} cannot be edited in place)", manifest.display())
@@ -330,50 +330,59 @@ struct Walk<'a> {
     declarations: BTreeMap<usize, Vec<&'a Reference>>,
     /// Own definitions already opened (S3).
     opened: BTreeSet<usize>,
-    /// Occurrences already recorded: the written name in the package and the foreign item.
+    /// Foreign items already visited through the same written name in the package.
     seen: BTreeSet<(Span, usize)>,
     out: Vec<Occurrence>,
 }
 
 impl Walk<'_> {
-    /// `target`, reached from `root` along `route` through the name written at `via`.
-    fn visit(&mut self, root: &Root, target: usize, route: &[String], via: Span) {
-        let item = &self.refs.items[target];
-        let owner = self.rules.owner(self.package, &item.name.module);
-        let mut route = route.to_vec();
-        route.push(item.name.to_string());
-        let inner = self.declarations.get(&target).cloned().unwrap_or_default();
-        if owner == self.package {
-            // S3: own definitions a client can come to depend on, private ones included.
-            let opens = matches!(
-                item.kind,
-                ItemKind::Struct | ItemKind::Enum | ItemKind::Alias | ItemKind::Refinement | ItemKind::Constant | ItemKind::SpecFunction | ItemKind::Trait
-            );
-            if opens && self.opened.insert(target) {
-                for r in inner {
-                    self.visit(root, r.target, &route, r.span);
+    /// Keep one path of item indices. Push children in reverse so that shared
+    /// declarations are still opened along the first source-order DFS route.
+    fn visit(&mut self, root: &Root, target: usize, via: Span) {
+        let mut route = Vec::new();
+        let mut pending = vec![(target, via, 0)];
+        while let Some((target, via, depth)) = pending.pop() {
+            route.truncate(depth);
+            route.push(target);
+            let item = &self.refs.items[target];
+            let owner = self.rules.owner(self.package, &item.name.module);
+            let local = owner == self.package;
+            if local {
+                // S3 includes private definitions reached through public declarations.
+                let opens = matches!(
+                    item.kind,
+                    ItemKind::Struct | ItemKind::Enum | ItemKind::Alias | ItemKind::Refinement | ItemKind::Constant | ItemKind::SpecFunction | ItemKind::Trait
+                );
+                if !opens || !self.opened.insert(target) {
+                    continue;
+                }
+            } else {
+                // Only foreign aliases expose further items. Every step through
+                // such an alias retains the span written by the consuming package.
+                let exposed = !self.public.contains(owner);
+                if (!exposed && item.kind != ItemKind::Alias) || !self.seen.insert((via, target)) {
+                    continue;
+                }
+                if exposed {
+                    let names = route.iter().map(|&i| self.refs.items[i].name.to_string());
+                    self.out.push(Occurrence {
+                        rule: Rule::Exposure,
+                        module: root.module.clone(),
+                        target: owner.to_string(),
+                        item: item.name.to_string(),
+                        at: root.span,
+                        via: Some(via),
+                        declaration: Some(root.name.clone()),
+                        route: std::iter::once(root.name.clone()).chain(names).collect(),
+                    });
+                }
+                if item.kind != ItemKind::Alias {
+                    continue;
                 }
             }
-        } else {
-            // Another package's item, recorded unopened: its own package's check covers its
-            // definition. An alias is that package's item too, and a release of it that
-            // changes the target changes this surface, so it is recorded and then followed
-            // to its target, wherever that is defined.
-            if !self.public.contains(owner) && self.seen.insert((via, target)) {
-                self.out.push(Occurrence {
-                    rule: Rule::Exposure,
-                    module: root.module.clone(),
-                    target: owner.to_string(),
-                    item: item.name.to_string(),
-                    at: root.span,
-                    via: Some(via),
-                    declaration: Some(root.name.clone()),
-                    route: route.clone(),
-                });
-            }
-            if item.kind == ItemKind::Alias {
-                for r in inner {
-                    self.visit(root, r.target, &route, via);
+            if let Some(inner) = self.declarations.get(&target) {
+                for r in inner.iter().rev() {
+                    pending.push((r.target, if local { r.span } else { via }, route.len()));
                 }
             }
         }
@@ -478,4 +487,43 @@ impl Measurement {
 /// The stored proof scripts of a package (`proofs/<module>/<item>.proof`).
 pub(crate) fn stored_scripts(snapshot: &ofuda::Snapshot) -> usize {
     snapshot.paths().filter(|p| p.starts_with("proofs/") && p.ends_with(".proof")).count()
+}
+
+#[test]
+fn deep_public_surface_keeps_the_original_route_and_reference_span() {
+    use makoto_core::QName;
+    use makoto_front::refs::Item;
+    let rules = Rules {
+        root: "root".into(),
+        owners: BTreeMap::from([("external".into(), "dep".into())]),
+        root_modules: BTreeSet::new(),
+        edges: BTreeMap::new(),
+        manifests: BTreeMap::new(),
+        pinned: BTreeSet::new(),
+    };
+    let mut refs = References::default();
+    let depth = 12_000;
+    for i in 0..depth {
+        let span = Span::new(FileId(0), i as u32, i as u32 + 1);
+        refs.items.push(Item {
+            name: QName::new("main", format!("T{i}")),
+            kind: ItemKind::Alias,
+            public: i == 0,
+        });
+        refs.references.push(Reference {
+            module: "main".into(), role: FileRole::Impl, span, item_span: span,
+            site: Site::Declaration(i), target: i + 1,
+        });
+    }
+    refs.items.push(Item {
+        name: QName::new("external", "S"), kind: ItemKind::Struct, public: true,
+    });
+    let found = rules.exposures("root", &BTreeSet::new(), &refs);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].at, refs.references[0].span);
+    assert_eq!(found[0].via, Some(refs.references[depth - 1].span));
+    assert_eq!(found[0].route.len(), depth + 1);
+    for (name, item) in found[0].route.iter().zip(&refs.items) {
+        assert_eq!(name, &item.name.to_string());
+    }
 }

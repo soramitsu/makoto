@@ -2,7 +2,7 @@
 //! sealed in the local toolchain's receipt directory after compilation and declaration audit,
 //! except by a live build, which issues no receipt and publishes no copy.
 use crate::driver::worker_result;
-use crate::process::{command, io_error, run, Scratch};
+use crate::process::{command, io_error, open_regular, run, Scratch};
 use crate::{diagnostics, error, Toolchain, Verdict};
 use makoto_base::{
     digest, from_canonical, to_canonical, Diagnostic, Diagnostics, Digest, DigestKind,
@@ -240,11 +240,7 @@ fn regular_input(path: &Path) -> Result<(File, u64), Diagnostic> {
     if !fs::symlink_metadata(path).map_err(input_error)?.is_file() {
         return Err(invalid("expected a regular verifier base file"));
     }
-    let file = File::open(path).map_err(input_error)?;
-    let meta = file.metadata().map_err(io_error)?;
-    if !meta.is_file() {
-        return Err(invalid("expected a regular verifier base file"));
-    }
+    let (file, meta) = open_regular(path).map_err(input_error)?;
     Ok((file, meta.len()))
 }
 

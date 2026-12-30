@@ -32,7 +32,7 @@ fn conclusion(p: &Program, id: FnId, inputs: &[Value], budget: &mut u64) -> Opti
         max_steps: LIMITS.max_steps.min(*budget),
         ..LIMITS
     };
-    let mut m = Machine::with_options(p, limits, false, None, &RunOptions::default());
+    let mut m = Machine::new(p, limits, false, None);
     let (result, mut finals) = m.run_main(id, params).ok()?;
     *budget = budget.checked_sub(m.steps)?;
     let f = p.func(id);
@@ -154,7 +154,7 @@ fn transfer<'p>(
         max_steps: 2_000_000,
         ..LIMITS
     };
-    let mut m = Machine::with_options(p, limits, false, None, &RunOptions::default());
+    let mut m = Machine::new(p, limits, false, None);
     let mut fr = m.enter(caller, vec![], None).ok()?;
     let mut calls = 0;
     // Per caller, independent of the order of enumeration or proof search.

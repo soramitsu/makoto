@@ -1,0 +1,353 @@
+// Independent Norito V1 encoder for the ordered Iroha comparison vectors.
+// The package under test sees only the TSV metadata and the finished bytes.
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::crc64_xz::checksum;
+use std::hex::append_padded_u64;
+use std::little_endian::store_uint;
+use std::sha256::digest;
+
+enum Layout { Fixed, Compact, Dense }
+
+struct Payload {
+    layout: Layout,
+    compact_length: bool,
+    data: Vec<u8>,
+}
+
+fn byte(out: &mut Vec<u8>, value: u8) uses alloc {
+    assert vec_try_reserve(&mut out, 1);
+    vec_push(&mut out, value);
+}
+
+fn word(out: &mut Vec<u8>, width: usize, value: u128) uses alloc {
+    let mut bytes = [0u8;16];
+    assert store_uint(&mut bytes, 0, width, value);
+    assert append(&mut out, &bytes[0..width]);
+}
+
+fn varint(out: &mut Vec<u8>, value: usize) uses alloc {
+    let mut n = value;
+    while n >= 128
+        decreases n
+    {
+        byte(&mut out, (n % 128 + 128) as u8);
+        n = n / 128;
+    }
+    byte(&mut out, n as u8);
+}
+
+// Compact changes field lengths but leaves collection counts fixed-width.
+// Set its header flag only when a compact field length was actually used.
+fn length(p: &mut Payload, size: usize) uses alloc {
+    if p.layout == Layout::Fixed {
+        word(&mut p.data, 8, size as u128);
+    } else {
+        if p.layout == Layout::Compact { p.compact_length = true; }
+        varint(&mut p.data, size);
+    }
+}
+
+fn count(p: &mut Payload, size: usize) uses alloc {
+    if p.layout == Layout::Dense { varint(&mut p.data, size); }
+    else { word(&mut p.data, 8, size as u128); }
+}
+
+fn wrap(out: &mut Vec<u8>, name: &[u8], align: usize, p: &Payload) uses alloc {
+    let mut schema: Vec<u8> = vec_new();
+    assert append(&mut schema, b"norito:v1:type-name\0");
+    assert append(&mut schema, &name);
+    let hash = match digest(&schema) {
+        Some(bytes) => bytes,
+        None => { assert false; return; },
+    };
+    assert append(&mut out, b"NRT0\0");
+    byte(&mut out, if p.layout == Layout::Dense { 1u8 } else { 0u8 });
+    assert append(&mut out, &hash[0..16]);
+    byte(&mut out, 0u8);
+    word(&mut out, 8, p.data.len() as u128);
+    word(&mut out, 8, checksum(&p.data) as u128);
+    byte(&mut out, if p.compact_length { 2u8 } else { 0u8 });
+    assert out.len() == 40;
+    if p.layout != Layout::Dense {
+        let padding = (align - 40 % align) % align;
+        for i in 0usize..padding { byte(&mut out, 0u8); }
+    }
+    assert append(&mut out, &p.data);
+}
+
+fn hex_arg(fields: &mut Vec<u8>, bytes: &[u8]) uses alloc {
+    for i in 0usize..bytes.len() {
+        assert append_padded_u64(&mut fields, bytes[i] as u64, 2);
+    }
+}
+
+// All signed cases use negative values, including the minimum i64. Compute
+// the two's complement bits from the magnitude without negating a signed min.
+fn scalar(kind: &[u8], width: usize, magnitude: u128,
+          fields: &mut Vec<u8>, name: &mut Vec<u8>, p: &mut Payload) -> usize uses alloc {
+    assert append(&mut fields, &kind);
+    byte(&mut fields, 9u8);
+    if equal(&kind, b"nonzero") {
+        assert append(&mut name, b"core::num::nonzero::NonZero<u16>");
+    } else {
+        assert append(&mut name, &kind);
+    }
+    if kind[0] == 105 {
+        byte(&mut fields, 45u8);
+        word(&mut p.data, width, u128::MAX - magnitude + 1);
+    } else {
+        word(&mut p.data, width, magnitude);
+    }
+    let mut n = magnitude;
+    let mut digits = [0u8;39];
+    let mut start = digits.len();
+    while start > 0
+        decreases start
+    {
+        start -= 1;
+        digits[start] = 48 + (n % 10) as u8;
+        n = n / 10;
+        if n == 0 { break; }
+    }
+    assert append(&mut fields, &digits[start..digits.len()]);
+    width
+}
+
+fn scalars(i: usize, fields: &mut Vec<u8>, name: &mut Vec<u8>, p: &mut Payload) -> usize uses alloc {
+    if i < 2 { return scalar(b"bool", 1, i as u128, &mut fields, &mut name, &mut p); }
+    if i == 2 { return scalar(b"u8", 1, 255, &mut fields, &mut name, &mut p); }
+    if i == 3 { return scalar(b"u16", 2, 0, &mut fields, &mut name, &mut p); }
+    if i == 4 { return scalar(b"u16", 2, 0xbeef, &mut fields, &mut name, &mut p); }
+    if i == 5 { return scalar(b"u32", 4, 0x12345678, &mut fields, &mut name, &mut p); }
+    if i == 6 { return scalar(b"u64", 8, u64::MAX as u128, &mut fields, &mut name, &mut p); }
+    if i == 7 { return scalar(b"i8", 1, 45, &mut fields, &mut name, &mut p); }
+    if i == 8 { return scalar(b"i16", 2, 1234, &mut fields, &mut name, &mut p); }
+    if i == 9 { return scalar(b"i32", 4, 145678, &mut fields, &mut name, &mut p); }
+    if i == 10 { return scalar(b"i64", 8, 0x8000000000000000, &mut fields, &mut name, &mut p); }
+    if i == 11 { return scalar(b"nonzero", 2, 4095, &mut fields, &mut name, &mut p); }
+    if i == 12 { return scalar(b"f32", 4, 0x80000000, &mut fields, &mut name, &mut p); }
+    if i == 13 {
+        return scalar(b"u128", 16, 0xffeeddccbbaa99887766554433221100u128, &mut fields, &mut name, &mut p);
+    }
+    scalar(b"char", 4, 0x6c34, &mut fields, &mut name, &mut p)
+}
+
+fn blobs(i: usize, fields: &mut Vec<u8>, name: &mut Vec<u8>, p: &mut Payload) -> usize uses alloc {
+    let mut raw: Vec<u8> = vec_new();
+    if i <= 18 {
+        assert append(&mut fields, b"string\t");
+        assert append(&mut name, b"alloc::string::String");
+        if i == 16 { assert append(&mut raw, b"霜🦉"); }
+        if i == 17 { for j in 0usize..127usize { byte(&mut raw, 97); } }
+        if i == 18 { for j in 0usize..128usize { byte(&mut raw, 98); } }
+        length(&mut p, raw.len());
+    } else {
+        assert append(&mut fields, b"bytes\t");
+        assert append(&mut name, b"alloc::vec::Vec<u8>");
+        if i == 20 {
+            let bytes = [0u8, 255, 128, 1];
+            assert append(&mut raw, &bytes);
+        }
+        if i == 21 { for j in 0usize..128usize { byte(&mut raw, j as u8); } }
+        count(&mut p, raw.len());
+    }
+    hex_arg(&mut fields, &raw);
+    assert append(&mut p.data, &raw);
+    8
+}
+
+fn words(p: &mut Payload, fields: &mut Vec<u8>, values: &[u16], pairs: bool) uses alloc {
+    count(&mut p, if pairs { values.len() / 2 } else { values.len() });
+    for j in 0usize..values.len() {
+        if j > 0 { byte(&mut fields, 44); }
+        assert append_decimal(&mut fields, values[j] as u64);
+        length(&mut p, 2);
+        word(&mut p.data, 2, values[j] as u128);
+    }
+}
+
+fn collections(i: usize, fields: &mut Vec<u8>, name: &mut Vec<u8>, p: &mut Payload) -> usize uses alloc {
+    if i == 22 || i == 26 {
+        assert append(&mut fields, b"array\t");
+        if i == 22 {
+            assert append(&mut name, b"[u8; 4]");
+            let values = [0u8, 254, 1, 128];
+            hex_arg(&mut fields, &values);
+            for j in 0usize..values.len() {
+                if p.layout != Layout::Dense { length(&mut p, 1); }
+                byte(&mut p.data, values[j]);
+            }
+        } else { assert append(&mut name, b"[u8; 0]"); }
+        return 1;
+    }
+    if i == 23 || i == 24 {
+        assert append(&mut fields, b"sequence\t");
+        assert append(&mut name, b"alloc::vec::Vec<u16>");
+        let values = [0x1234u16, 513, 65535];
+        let used = if i == 23 { values.len() } else { 0usize };
+        words(&mut p, &mut fields, &values[0..used], false);
+    } else {
+        assert append(&mut fields, b"map\t");
+        assert append(&mut name, b"alloc::collections::btree::map::BTreeMap<u16, u16>");
+        // BTreeMap visits keys in ascending order.
+        let sorted = [1u16, 65535, 257, 513];
+        let used = if i == 27 { sorted.len() } else { 0usize };
+        words(&mut p, &mut fields, &sorted[0..used], true);
+    }
+    8
+}
+
+fn event(i: usize, fields: &mut Vec<u8>, name: &mut Vec<u8>, p: &mut Payload) -> usize uses alloc {
+    assert append(&mut fields, b"event\t");
+    assert append(&mut name, b"makoto.conformance.Event");
+    let mut label: Vec<u8> = vec_new();
+    if i == 28 { assert append(&mut label, b"雨"); }
+    else { for j in 0usize..43usize { assert append(&mut label, b"虹"); } }
+    hex_arg(&mut fields, &label);
+    if p.layout == Layout::Dense { varint(&mut p.data, 300); }
+    else { word(&mut p.data, 4, 300); }
+    length(&mut p, 2);
+    word(&mut p.data, 2, 513);
+    // The enclosing field length includes the string's own length prefix.
+    let mut nested = Payload { layout: p.layout, compact_length: false, data: vec_new() };
+    length(&mut nested, label.len());
+    length(&mut p, nested.data.len() + label.len());
+    assert append(&mut p.data, &nested.data);
+    assert append(&mut p.data, &label);
+    8
+}
+
+fn typed(i: usize, fields: &mut Vec<u8>, name: &mut Vec<u8>, p: &mut Payload) -> usize uses alloc {
+    if i < 15 { return scalars(i, &mut fields, &mut name, &mut p); }
+    if i < 22 { return blobs(i, &mut fields, &mut name, &mut p); }
+    if i < 28 { return collections(i, &mut fields, &mut name, &mut p); }
+    if i < 30 { return event(i, &mut fields, &mut name, &mut p); }
+    if i <= 31 {
+        assert append(&mut name, b"core::option::Option<u16>");
+        if i == 30 { assert append(&mut fields, b"none\t"); }
+        else { assert append(&mut fields, b"some\t"); }
+    } else {
+        assert append(&mut name, b"core::result::Result<u16, u16>");
+        if i == 32 { assert append(&mut fields, b"ok\t"); }
+        else { assert append(&mut fields, b"err\t"); }
+    }
+    byte(&mut p.data, (i % 2) as u8);
+    if i != 30 {
+        length(&mut p, 2);
+        let start = p.data.len();
+        word(&mut p.data, 2, 513);
+        hex_arg(&mut fields, &p.data[start..p.data.len()]);
+    }
+    2
+}
+
+// Damage the envelope only after sealing a valid payload.
+fn damage(index: usize, fields: &mut Vec<u8>, frame: &mut Vec<u8>) uses alloc {
+    let mut p = Payload { layout: Layout::Fixed, compact_length: false, data: vec_new() };
+    let mut source: Vec<u8> = vec_new();
+    assert append(&mut fields, b"bad_frame\t");
+    if index == 113 {
+        word(&mut p.data, 16, u128::MAX);
+        wrap(&mut source, b"u128", 16, &p);
+        source[40] = 1;
+        assert append(&mut frame, &source);
+        assert append(&mut fields, b"nonzero_padding\tInvalid\t16\tu128");
+        return;
+    }
+    word(&mut p.data, 2, 123);
+    wrap(&mut source, b"u16", 2, &p);
+    let mut used = source.len();
+    if index <= 109 {
+        let offsets = [0usize, 4, 5, 6, 22, 23, 31, 39];
+        let at = offsets[index - 102];
+        source[at] = source[at] ^ 128;
+        if index == 102 { assert append(&mut fields, b"magic"); }
+        if index == 103 { assert append(&mut fields, b"major"); }
+        if index == 104 { assert append(&mut fields, b"minor"); }
+        if index == 105 { assert append(&mut fields, b"schema"); }
+        if index == 106 { assert append(&mut fields, b"compression"); }
+        if index == 107 { assert append(&mut fields, b"length"); }
+        if index == 108 { assert append(&mut fields, b"crc"); }
+        if index == 109 { assert append(&mut fields, b"flags"); }
+    } else if index == 110 {
+        assert append(&mut fields, b"short_header");
+        used = 39;
+    } else if index == 111 {
+        assert append(&mut fields, b"short_body");
+        used = 41;
+    } else {
+        assert append(&mut fields, b"trailing_byte");
+        byte(&mut source, 0);
+        used += 1;
+    }
+    assert append(&mut fields, b"\tInvalid\t2\tu16");
+    assert append(&mut frame, &source[0..used]);
+}
+
+// Seal these malformed values normally. Their length, schema and checksum
+// must pass the structural reader so the typed reader makes the decision.
+fn bad_value(index: usize, fields: &mut Vec<u8>, name: &mut Vec<u8>, p: &mut Payload) -> usize uses alloc {
+    if index == 114 {
+        assert append(&mut fields, b"bad_nonzero\tzero_nonzero");
+        assert append(&mut name, b"core::num::nonzero::NonZero<u16>");
+        word(&mut p.data, 2, 0);
+        return 2;
+    }
+    if index == 115 {
+        assert append(&mut fields, b"bad_bool\tbool_tag");
+        assert append(&mut name, b"bool");
+        byte(&mut p.data, 2);
+        return 1;
+    }
+    p.layout = Layout::Compact;
+    assert append(&mut fields, b"bad_string\t");
+    assert append(&mut name, b"alloc::string::String");
+    if index == 116 {
+        assert append(&mut fields, b"overlong_length");
+        byte(&mut p.data, 129);
+        length(&mut p, 0);
+        byte(&mut p.data, 120);
+    } else if index == 117 {
+        assert append(&mut fields, b"missing_string_body");
+        length(&mut p, 2);
+        byte(&mut p.data, 120);
+    } else if index == 118 {
+        assert append(&mut fields, b"trailing_string_body");
+        length(&mut p, 0);
+        byte(&mut p.data, 120);
+    } else {
+        assert append(&mut fields, b"invalid_utf8");
+        length(&mut p, 2);
+        byte(&mut p.data, 192);
+        byte(&mut p.data, 128);
+    }
+    8
+}
+
+pub fn vector(index: usize, fields: &mut Vec<u8>, frame: &mut Vec<u8>) uses alloc {
+    assert index < 120 && fields.len() == 0 && frame.len() == 0;
+    if index >= 102 && index <= 113 {
+        damage(index, &mut fields, &mut frame);
+        return;
+    }
+    let mut p = Payload { layout: Layout::Fixed, compact_length: false, data: vec_new() };
+    let mut name: Vec<u8> = vec_new();
+    let mut align = 0usize;
+    if index < 102 {
+        if index % 3 == 1 { p.layout = Layout::Compact; }
+        if index % 3 == 2 { p.layout = Layout::Dense; }
+        align = typed(index / 3, &mut fields, &mut name, &mut p);
+        if p.layout == Layout::Fixed { assert append(&mut fields, b"\tFixed\t"); }
+        else if p.layout == Layout::Compact { assert append(&mut fields, b"\tCompact\t"); }
+        else { assert append(&mut fields, b"\tDense\t"); }
+    } else {
+        align = bad_value(index, &mut fields, &mut name, &mut p);
+        assert append(&mut fields, b"\tInvalid\t");
+    }
+    assert append_decimal(&mut fields, align as u64);
+    byte(&mut fields, 9);
+    assert append(&mut fields, &name);
+    wrap(&mut frame, &name, align, &p);
+}

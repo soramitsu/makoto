@@ -245,7 +245,7 @@ pub(crate) fn measure_planned(
 fn read_metadata(snapshot: &Snapshot, map: &mut SourceMap, diags: &mut Diagnostics) -> (Option<Manifest>, Option<Policy>) {
     // The manifest.
     let manifest = match decode(snapshot, "Kamotsu.toml", map, diags) {
-        Some((text, file)) => match ofuda::parse_manifest(&text, file) {
+        Some((text, file)) => match ofuda::parse_manifest(text, file) {
             Ok(m) => {
                 if let Err(d) = m.check_toolchain(crate::identity::MAKOTO_VERSION) {
                     diags.push(d);
@@ -267,7 +267,7 @@ fn read_metadata(snapshot: &Snapshot, map: &mut SourceMap, diags: &mut Diagnosti
         None => snapshot.get("Kamotsu.toml").map(|b| ofuda::language_of(&String::from_utf8_lossy(b))).unwrap_or(ofuda::Language::V0_1),
     };
     let kotowari = match decode(snapshot, "Kotowari.toml", map, diags) {
-        Some((text, file)) => match ofuda::parse_policy_for(&text, file, PolicyRole::Package, language) {
+        Some((text, file)) => match ofuda::parse_policy_for(text, file, PolicyRole::Package, language) {
             Ok(p) => Some(p),
             Err(d) => {
                 diags.extend(d);
@@ -300,7 +300,7 @@ fn check_snapshot(
     carried: &BTreeSet<String>,
 ) -> Result<Package, LoadError> {
     let fail = |diagnostics: Diagnostics, map: SourceMap| Err(LoadError { diagnostics, map });
-    let files: Vec<(&str, &[u8])> = snapshot.paths().filter_map(|p| snapshot.get(p).map(|b| (p, b))).collect();
+    let files: Vec<(&str, &[u8])> = snapshot.files().map(|(path, file)| (path, file.bytes())).collect();
     let mut map = makoto_front::source_map(&files);
     let mut diags = Diagnostics::new();
 
@@ -375,12 +375,12 @@ fn check_snapshot(
 }
 
 /// Register a non-`.mkt` text file of the snapshot in the map; report non-UTF-8 text.
-fn decode(snapshot: &Snapshot, path: &str, map: &mut SourceMap, diags: &mut Diagnostics) -> Option<(String, FileId)> {
+fn decode<'a>(snapshot: &'a Snapshot, path: &str, map: &mut SourceMap, diags: &mut Diagnostics) -> Option<(&'a str, FileId)> {
     let bytes = snapshot.get(path)?;
     match std::str::from_utf8(bytes) {
         Ok(text) => {
             let id = map.add(path, text);
-            Some((text.to_string(), id))
+            Some((text, id))
         }
         Err(e) => {
             diags.push(error(codes::SOURCE, format!("`{path}` is not UTF-8 (invalid byte at offset {})", e.valid_up_to())));

@@ -54,6 +54,7 @@ use crate::{
 use crate::manifest::{Manifest, Verification};
 use makoto_base::{digest, Diagnostic, Diagnostics, Digest, DigestKind, FileId, Span};
 use serde_json::{json, Value};
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 
 /// The axioms evidence may depend on (`kotowari/04-verification.md` §3.1). Anything else —
@@ -813,60 +814,117 @@ pub fn evaluate(policy: &Policy, ofuda: &Ofuda, facts: &Facts) -> Verdict {
 /// Like the other regenerated facts, the distinct signer identities must come
 /// from the verifier. Never use identities asserted by the artifact or publisher.
 pub fn evaluate_reviewed(policy: &Policy, ofuda: &Ofuda, facts: &Facts, signed: &BTreeSet<String>) -> Verdict {
-    let mut out = compiler_reasons(policy, ofuda.stage, ofuda.toolchain.kernel.build, &ofuda.capabilities);
-    if policy.unproven_assumptions_requested {
-        out.push(reason_unproven_requested());
-    }
-    let trusted = signed.iter().filter(|s| policy.reviewers.as_ref().is_none_or(|keys| keys.contains(*s))).count();
-    if policy.review_attestations > 0 && (ofuda.interfaces.is_empty() || !facts.public_fns_outside_spec_files.is_empty()
-        || trusted < policy.review_attestations as usize) {
-        out.push(reason_attestations(policy.review_attestations));
+    Reviewed::new(ofuda, facts, signed).evaluate(policy)
+}
+
+/// Evaluate several policies on the same certificate and verifier-supplied facts.
+/// The indices borrow only this certificate. Unproved rows stay in obligation order.
+pub struct Reviewed<'a> {
+    ofuda: &'a Ofuda,
+    facts: &'a Facts,
+    signed: &'a BTreeSet<String>,
+    proved: OnceCell<BTreeSet<&'a str>>,
+    unproved: OnceCell<Vec<&'a crate::ofuda::ObligationRecord>>,
+}
+
+impl<'a> Reviewed<'a> {
+    /// Signers must be independently verified, as for [`evaluate_reviewed`].
+    pub fn new(ofuda: &'a Ofuda, facts: &'a Facts, signed: &'a BTreeSet<String>) -> Self {
+        Self { ofuda, facts, signed, proved: OnceCell::new(), unproved: OnceCell::new() }
     }
 
-    // [specification]
-    let proved = ofuda.obligations.iter().filter(|o| o.status == Status::Proved)
-        .map(|o| o.id.as_str()).collect();
-    out.extend(specification_reasons(policy, &facts.public_fns_outside_spec_files, &ofuda.examples, &proved));
-
-    // [reproducibility]
-    if policy.rebuild {
-        rebuild_reasons(ofuda, facts, "reproducibility.rebuild", &mut out);
+    /// Apply the root package or verifier policy to the complete certificate.
+    pub fn evaluate(&self, policy: &Policy) -> Verdict {
+        self.scoped(policy, &self.ofuda.capabilities, None)
     }
 
-    // [verification]
-    if !policy.families.is_empty() {
-        for o in &ofuda.obligations {
-            let family = o.class.family();
-            if policy.families.contains(&family) && o.status != Status::Proved {
-                out.push(Reason::new(
-                    codes::FAMILY_NOT_PROVED,
-                    family_requirement(family),
-                    Some(o.id.to_string()),
-                    format!("obligation `{}` of family {family} is {}, not proved", o.id, o.status.as_str()),
-                ));
+    /// Only grants, specification witnesses, unsealed contracts and partial
+    /// functions are dependency-local. Obligations and assumptions remain global.
+    pub fn dependency(
+        &self, policy: &Policy, capabilities: &crate::ofuda::CapabilitySets, modules: &BTreeSet<String>,
+    ) -> Verdict {
+        self.scoped(policy, capabilities, Some(modules))
+    }
+
+    fn scoped(
+        &self, policy: &Policy, capabilities: &crate::ofuda::CapabilitySets, modules: Option<&BTreeSet<String>>,
+    ) -> Verdict {
+        let (ofuda, facts, signed) = (self.ofuda, self.facts, self.signed);
+        let mut out = compiler_reasons(policy, ofuda.stage, ofuda.toolchain.kernel.build, capabilities);
+        if policy.unproven_assumptions_requested {
+            out.push(reason_unproven_requested());
+        }
+        if policy.review_attestations > 0 {
+            let trusted = signed.iter().filter(|s| policy.reviewers.as_ref().is_none_or(|keys| keys.contains(*s))).count();
+            let unsealed = facts.public_fns_outside_spec_files.iter().any(|f| belongs(modules, f));
+            if ofuda.interfaces.is_empty() || unsealed || trusted < policy.review_attestations as usize {
+                out.push(reason_attestations(policy.review_attestations));
             }
         }
-    }
-    if policy.empty_ledger {
-        ledger_reasons(ofuda, "verification.allow_unproven_assumptions", &mut out);
-    }
-    // [0.2] [policy] allow_partial
-    out.extend(partial_reasons(policy, ofuda.partial()));
-    // No source capability creates threads. Preserving sequential behavior when scheduling
-    // an independent native loop is part of the S0 backend's responsibility.
-    // The certificate loader resolves the full closure. Kamotsu checks each dependency policy.
 
-    Verdict::of(out)
+        // [specification]
+        let empty = BTreeSet::new();
+        let proved = if !ofuda.examples.is_empty() && (policy.positive_examples > 0 || policy.negative_examples > 0) {
+            self.proved.get_or_init(|| {
+                ofuda.obligations.iter().filter(|o| o.status == Status::Proved).map(|o| o.id.as_str()).collect()
+            })
+        } else {
+            &empty
+        };
+        out.extend(scoped_specification_reasons(policy, &facts.public_fns_outside_spec_files, &ofuda.examples, proved, modules));
+
+        // [reproducibility]
+        if policy.rebuild {
+            rebuild_reasons(ofuda, facts, "reproducibility.rebuild", &mut out);
+        }
+
+        // [verification]
+        if !policy.families.is_empty() {
+            let unproved = self.unproved.get_or_init(|| {
+                ofuda.obligations.iter().filter(|o| o.status != Status::Proved).collect()
+            });
+            for o in unproved {
+                let family = o.class.family();
+                if policy.families.contains(&family) {
+                    out.push(Reason::new(
+                        codes::FAMILY_NOT_PROVED,
+                        family_requirement(family),
+                        Some(o.id.to_string()),
+                        format!("obligation `{}` of family {family} is {}, not proved", o.id, o.status.as_str()),
+                    ));
+                }
+            }
+        }
+        if policy.empty_ledger {
+            ledger_reasons(ofuda, "verification.allow_unproven_assumptions", &mut out);
+        }
+        // [0.2] [policy] allow_partial
+        out.extend(scoped_partial_reasons(policy, ofuda.partial(), modules));
+        // No source capability creates threads. Preserving sequential behavior when scheduling
+        // an independent native loop is part of the S0 backend's responsibility.
+        // The certificate loader resolves the full closure. Kamotsu checks each dependency policy.
+
+        Verdict::of(out)
+    }
+}
+
+fn belongs(modules: Option<&BTreeSet<String>>, name: &str) -> bool {
+    modules.is_none_or(|scope| name.split_once("::").is_some_and(|(module, _)| scope.contains(module)))
 }
 
 /// [0.2] `[policy] allow_partial = false` (ch. 05 §11.2): one `O0922` reason per reachable
 /// partial function, in the certificate's order.
 pub fn partial_reasons(policy: &Policy, partial: &[String]) -> Vec<Reason> {
+    scoped_partial_reasons(policy, partial, None)
+}
+
+fn scoped_partial_reasons(policy: &Policy, partial: &[String], modules: Option<&BTreeSet<String>>) -> Vec<Reason> {
     if policy.allow_partial {
         return Vec::new();
     }
     partial
         .iter()
+        .filter(|f| belongs(modules, f))
         .map(|f| {
             Reason::new(
                 codes::PARTIAL_NOT_ALLOWED,
@@ -885,9 +943,21 @@ pub fn specification_reasons(
     examples: &[crate::ofuda::ExampleRecord],
     proved: &BTreeSet<&str>,
 ) -> Vec<Reason> {
+    scoped_specification_reasons(policy, public_fns_outside_spec_files, examples, proved, None)
+}
+
+/// For dependency closures, restrict both the function and the author of
+/// each example to the selected modules. None selects the complete package.
+pub fn scoped_specification_reasons(
+    policy: &Policy,
+    public_fns_outside_spec_files: &BTreeSet<String>,
+    examples: &[crate::ofuda::ExampleRecord],
+    proved: &BTreeSet<&str>,
+    modules: Option<&BTreeSet<String>>,
+) -> Vec<Reason> {
     let mut out = Vec::new();
     if policy.public_contracts_in_spec_files {
-        for f in public_fns_outside_spec_files {
+        for f in public_fns_outside_spec_files.iter().filter(|f| belongs(modules, f)) {
             out.push(Reason::new(
                 codes::CONTRACT_NOT_SEALED,
                 "specification.public_contracts_in_spec_files",
@@ -900,10 +970,10 @@ pub fn specification_reasons(
         // An example counts only when every one of its goals is in the list and proved.
         let counted = |uses: &[crate::ofuda::ExampleUse]| {
             uses.iter()
-                .filter(|u| !u.goals.is_empty() && u.goals.iter().all(|g| proved.contains(g.as_str())))
+                .filter(|u| belongs(modules, &u.example) && !u.goals.is_empty() && u.goals.iter().all(|g| proved.contains(g.as_str())))
                 .count()
         };
-        for rec in examples {
+        for rec in examples.iter().filter(|rec| belongs(modules, &rec.function)) {
             let pos = counted(&rec.positive);
             if (pos as u64) < u64::from(policy.positive_examples) {
                 out.push(Reason::new(
@@ -1325,6 +1395,59 @@ rebuild = true
         assert_eq!(codes_of(&v), vec![codes::CAPABILITY_NOT_ALLOWED]);
         assert_eq!(v.reasons[0].subject.as_deref(), Some("thread"));
         assert!(evaluate(&allow(&Capability::ALL), &o, &facts()).pass);
+    }
+
+    #[test]
+    fn dependency_verdict_matches_materialized_scopes_including_reason_order() {
+        let mut o = testutil::sample_ofuda_02();
+        let dep_caps = sample_ofuda().capabilities;
+        o.examples[0].negative[0].example = "consumer::@example2".into();
+        o.examples[1].function = "consumer::log".into();
+        o.services.as_mut().unwrap().partial.push("consumer::run".into());
+        o.obligations[0].status = Status::Open;
+        o.obligations[2].status = Status::Assumed;
+        o.assumptions.push(Assumption {
+            kind: AssumptionKind::Axiom, id: "main::ax".into(),
+            span: "src/main.proof.mkt:1:1".into(), statement: "1 == 2".into(),
+        });
+        let facts = Facts {
+            public_fns_outside_spec_files: BTreeSet::from(["consumer::log".into()]),
+            rebuild: Rebuild::NotPerformed,
+        };
+        let policy = Policy {
+            review_attestations: 1,
+            reviewers: Some(BTreeSet::from(["trusted".into()])),
+            families: o.obligations.iter().map(|row| row.class.family()).collect(),
+            empty_ledger: true,
+            ..Policy::strict()
+        };
+        for signer in ["trusted", "unknown"] {
+            let signed = BTreeSet::from([signer.to_owned()]);
+            let reviewed = Reviewed::new(&o, &facts, &signed);
+            reviewed.evaluate(&Policy::neutral());
+            let root = reviewed.evaluate(&policy);
+            for modules in [
+                BTreeSet::new(), BTreeSet::from(["main".into()]), BTreeSet::from(["consumer".into()]),
+                BTreeSet::from(["main".into(), "consumer".into()]),
+            ] {
+                // The former driver copied the certificate and retained only the
+                // selected functions, example authors, unsealed facts and partials.
+                let owns = |s: &str| s.split_once("::").is_some_and(|(m, _)| modules.contains(m));
+                let mut scoped = o.clone();
+                scoped.capabilities = dep_caps.clone();
+                scoped.examples.retain(|e| owns(&e.function));
+                for e in &mut scoped.examples {
+                    e.positive.retain(|u| owns(&u.example));
+                    e.negative.retain(|u| owns(&u.example));
+                }
+                scoped.services.as_mut().unwrap().partial.retain(|f| owns(f));
+                let mut local = facts.clone();
+                local.public_fns_outside_spec_files.retain(|f| owns(f));
+                let expected = evaluate_reviewed(&policy, &scoped, &local, &signed);
+                assert_eq!(reviewed.dependency(&policy, &dep_caps, &modules), expected);
+                assert_eq!(reviewed.evaluate(&policy), root);
+            }
+        }
     }
 
     #[test]

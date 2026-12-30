@@ -175,14 +175,7 @@ static inline mk_u128 mk_w_udiv(mk_u128 n, mk_u128 d) {
 
 /// The helpers that `body` calls, with their dependencies, in definition order.
 pub(crate) fn helpers(body: &str) -> String {
-    let mut needed: Vec<&str> = Vec::new();
-    for &(name, code) in HELPERS.iter().rev() {
-        if body.contains(name) || needed.iter().any(|other| other.contains(name)) {
-            needed.push(code);
-        }
-    }
-    needed.reverse();
-    needed.concat()
+    crate::integer::helper_prelude(body, "mk_w_", &HELPERS, "")
 }
 
 const SIGN: &str = "((mk_u128)1 << 127)";
@@ -371,6 +364,13 @@ mod tests {
     #[test]
     fn helpers_are_emitted_with_their_dependencies_only() {
         assert_eq!(helpers("x = 1;"), "");
+        assert_eq!(helpers("mk_w_ mk_w_div mk_w_divide("), "");
+        for &(name, code) in &HELPERS {
+            assert!(helpers(name).contains(code), "{name}");
+        }
+        let all = HELPERS.iter().map(|(name, _)| *name).rev().collect::<String>();
+        let definitions = HELPERS.iter().map(|(_, code)| *code).collect::<String>();
+        assert_eq!(helpers(&all), definitions);
         let div = helpers("x = mk_w_div(a, b, 1);");
         let rem = helpers("x = mk_w_rem(a, b, 1);");
         let common = helpers("x = mk_w_quotient(a, b, 1);");

@@ -28,15 +28,8 @@ fn replace(snapshot: &Snapshot, path: &str, span: Span, body: &str) -> Result<Sn
         .map_err(|e| e.to_string())?
         .to_owned();
     source.replace_range(span.lo as usize..span.hi as usize, body);
-    let files = snapshot.paths().map(|name| {
-        let bytes = if name == path {
-            source.as_bytes()
-        } else {
-            snapshot.get(name).expect("snapshot member")
-        };
-        (name.to_owned(), bytes.to_vec())
-    });
-    Snapshot::from_files(files, None).map_err(|_| "invalid candidate snapshot".into())
+    super::candidate_snapshot(snapshot, [(path.to_owned(), source.into_bytes())])
+        .map_err(|_| "invalid candidate snapshot".into())
 }
 
 #[allow(clippy::too_many_arguments)]

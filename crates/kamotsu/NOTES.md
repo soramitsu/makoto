@@ -249,9 +249,15 @@ open for reason `inconclusive` (and 1 as soon as one is open for another reason)
   and bytes. The verifier regenerates them and checks all evidence independently.
   Each dependency contributes its own policy over its module closure. The lock records
   each dependency's source tree. See chapter 05 §3.1 for the certificate fields.
-- **Reproducibility at binary release.** `build --release` builds the release C twice, in two
-  directories, under the recipe; `codegen.reproducible` and `Facts::rebuild` record whether
-  the bytes are equal. `verify` sets `reproducible` from its own rebuild.
+- **Reproducibility at binary release.** `build --release` builds the release C twice
+  under the same recipe in separate directories. The producer keeps the first
+  artifact and compares the second in chunks of at most 256 KiB. Both builds
+  must agree on size, digest and every byte. `codegen.reproducible` and
+  `Facts::rebuild` record the result. `verify` uses its own rebuild.
+  Both commands check the native output against the size and digest measured
+  by the backend. On Unix, the private work directory is created with mode
+  0700 and native output reads reject symbolic links at the final component
+  and require regular files.
 - **`--locked`** compares the complete regenerated lock *before proving*, with each entry's
   proof the one that will be attempted (script digest or `portfolio/ukehi_auto/1`); an open
   obligation then refuses the release anyway. `--locked` never writes the lock.

@@ -136,7 +136,7 @@ impl fmt::Display for DependencyRequest {
 fn generation_snapshot_without_src(directory: &Path) -> Result<Snapshot, String> {
     use rustix::fs::{open, openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
     use std::fs::File;
-    use std::io::{self, Read};
+    use std::io;
 
     let read_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let dir_flags = read_flags | OFlags::DIRECTORY;
@@ -146,13 +146,8 @@ fn generation_snapshot_without_src(directory: &Path) -> Result<Snapshot, String>
             if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile {
                 return Err(io::Error::other(format!("expected a regular file at {name}")));
             }
-            let mut file = File::from(openat(dir, name, read_flags, Mode::empty())?);
-            if !file.metadata()?.is_file() {
-                return Err(io::Error::other(format!("expected a regular file at {name}")));
-            }
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            Ok(bytes)
+            let file = File::from(openat(dir, name, read_flags, Mode::empty())?);
+            ofuda::inventory::read_regular(&file)
         };
         let root = File::from(open(directory, dir_flags, Mode::empty())?);
         let mut files = vec![("Kamotsu.toml".to_owned(), read(&root, "Kamotsu.toml")?)];

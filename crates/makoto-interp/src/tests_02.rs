@@ -713,12 +713,15 @@ fn the_world_file_answers_time_rand_and_env() {
     b.set_entry(main);
     let p = b.finish();
     let world = World::from_json(r#"{"env":{"K":"value"},"args":["oversize","xy"],"steady_ms":[10,20,30,9223372036854775807],"random_hex":"ab"}"#).unwrap();
-    let r = entry_run(&p, RunOptions { world, ..RunOptions::default() });
-    // Both clock units consume the same sequence, now exhausted.
-    assert!(matches!(&r.outcome, Outcome::Inconclusive(m) if m.contains("steady_ms")), "{:?}", r.outcome);
+    let interp = Interpreter::unvalidated(&p).with_world(world);
     let enobufs = if cfg!(any(target_os = "linux", windows)) { 105 } else { 55 };
-    // Arg 1 writes "xy". Missing and oversized arguments leave it intact. Random overwrites byte 0.
-    assert_eq!(output(&r), format!("10 20 5 2 -2 -{enobufs} 0 30000000 -34 121"));
+    // Each run consumes its own clock and random sequences from the beginning.
+    for _ in 0..2 {
+        let r = interp.run_entry(&mut std::io::sink()).unwrap().run;
+        assert!(matches!(&r.outcome, Outcome::Inconclusive(m) if m.contains("steady_ms")), "{:?}", r.outcome);
+        // Arg 1 writes "xy". Missing and oversized arguments leave it intact. Random overwrites byte 0.
+        assert_eq!(output(&r), format!("10 20 5 2 -2 -{enobufs} 0 30000000 -34 121"));
+    }
     let err = Interpreter::unvalidated(&p).run_function(fs, &[], &[], &mut std::io::sink()).unwrap_err();
     assert!(err.to_string().contains("os_open requires checked native execution"), "{err}");
 }

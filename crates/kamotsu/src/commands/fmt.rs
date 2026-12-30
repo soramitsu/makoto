@@ -2,7 +2,7 @@
 //! over every `.mkt` source of the package. With `--check` nothing is written and an
 //! unformatted file is an error.
 
-use super::{write_atomic, Ctx, FAILURE, SUCCESS};
+use super::{atomic::write_source, Ctx, FAILURE, SUCCESS};
 use crate::codes;
 use makoto_base::{Diagnostic, FileId, SourceMap, Span};
 
@@ -15,14 +15,16 @@ pub fn run(ctx: &Ctx, check: bool) -> i32 {
             return FAILURE;
         }
     };
-    let mut map = SourceMap::new();
     let mut failed = false;
     let mut changed = 0;
     let mut total = 0;
-    for path in snapshot.paths().filter(|p| p.ends_with(".mkt")) {
+    for (path, file) in snapshot.files().filter(|(p, _)| p.ends_with(".mkt")) {
         total += 1;
-        let bytes = snapshot.get(path).unwrap_or_default();
-        let id = FileId(map.files().count() as u32);
+        // Misogi diagnostics refer only to the current file. Build its line
+        // index on demand and release it before formatting the next file.
+        let bytes = file.bytes();
+        let id = FileId(0);
+        let mut map = SourceMap::new();
         let text = match makoto_syntax::decode_source(id, bytes) {
             Ok(t) => t,
             Err(d) => {
@@ -32,15 +34,15 @@ pub fn run(ctx: &Ctx, check: bool) -> i32 {
                 continue;
             }
         };
-        map.add(path, text);
         match makoto_syntax::format_file(id, text) {
             Ok(formatted) if formatted == text => {}
             Ok(formatted) => {
                 changed += 1;
                 if check {
                     failed = true;
+                    map.add(path, text);
                     r.diagnostic(&Diagnostic::error(codes::NOT_FORMATTED, Span::new(id, 0, 0), format!("`{path}` is not in canonical format (run `kamotsu fmt`)")), &map);
-                } else if let Err(e) = write_atomic(&ctx.root.join(path), formatted.as_bytes()) {
+                } else if let Err(e) = write_source(&ctx.root, path, formatted.as_bytes()) {
                     failed = true;
                     r.diagnostic(&Diagnostic::error(codes::IO, Span::DUMMY, format!("cannot write `{path}`: {e}")), &map);
                 } else {
@@ -49,6 +51,7 @@ pub fn run(ctx: &Ctx, check: bool) -> i32 {
             }
             Err(d) => {
                 failed = true;
+                map.add(path, text);
                 r.diagnostics(&d, &map);
             }
         }

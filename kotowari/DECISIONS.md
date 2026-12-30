@@ -319,6 +319,8 @@ project owner.
   open package inputs and publish generated files under the chosen package.
   On Unix, Ofuda uses the same APIs to list, read and write evidence through
   the opened bundle directory without following links to individual objects.
+  Saniwa uses the same Unix dependency for nonblocking, no-follow opens so
+  a replacement link or FIFO cannot redirect or stall a verifier file read.
 
 - **D-69. A local replacement is total or refused.** Within one root a package name
   selects one node, so `--replace NAME=DIR` substitutes that node on every declaration or

@@ -21,6 +21,7 @@ use crate::{Capability, Language, Stage, FUTURE_CAPABILITIES, UNSUPPORTED_02_CAP
 use makoto_base::{Diagnostic, Digest};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
+use std::fmt::Display;
 
 type R<T> = Result<T, Diagnostic>;
 
@@ -35,13 +36,13 @@ fn kind(v: &Value) -> &'static str {
     }
 }
 
-fn wrong(path: &str, expected: &str, v: &Value) -> Diagnostic {
+fn wrong(path: impl Display, expected: &str, v: &Value) -> Diagnostic {
     err(codes::OFUDA_WRONG_TYPE, path, format!("expected {expected}, found {}", kind(v)))
 }
 
 /// An object with exactly `fields`. Unknown fields are reported before missing ones, each in
 /// sorted order, so the error is deterministic.
-fn object<'a>(v: &'a Value, path: &str, fields: &[&str]) -> R<&'a Map<String, Value>> {
+fn object<'a>(v: &'a Value, path: impl Display, fields: &[&str]) -> R<&'a Map<String, Value>> {
     let Value::Object(m) = v else {
         return Err(wrong(path, "an object", v));
     };
@@ -71,7 +72,7 @@ fn object_reports_the_first_unknown_then_the_first_missing_field() {
     assert!(d.message.contains("missing field `a`"));
 }
 
-fn string<'a>(v: &'a Value, path: &str) -> R<&'a str> {
+fn string(v: &Value, path: impl Display) -> R<&str> {
     v.as_str().ok_or_else(|| wrong(path, "a string", v))
 }
 
@@ -88,29 +89,29 @@ fn boolean(v: &Value, path: &str) -> R<bool> {
     v.as_bool().ok_or_else(|| wrong(path, "a Boolean", v))
 }
 
-fn array<'a>(v: &'a Value, path: &str) -> R<&'a Vec<Value>> {
+fn array(v: &Value, path: impl Display) -> R<&Vec<Value>> {
     v.as_array().ok_or_else(|| wrong(path, "an array", v))
 }
 
-fn digest(v: &Value, path: &str) -> R<Digest> {
+fn digest(v: &Value, path: impl Display + Copy) -> R<Digest> {
     let s = string(v, path)?;
     s.parse().map_err(|_| {
         err(codes::OFUDA_BAD_DIGEST, path, format!("\"{}\" is not `sha256:` followed by 64 lower-case hex digits", s.escape_debug()))
     })
 }
 
-fn vocab<T>(v: &Value, path: &str, parse: impl Fn(&str) -> Option<T>, what: &str) -> R<T> {
+fn vocab<T>(v: &Value, path: impl Display + Copy, parse: impl Fn(&str) -> Option<T>, what: &str) -> R<T> {
     let s = string(v, path)?;
     parse(s).ok_or_else(|| err(codes::OFUDA_INVALID_VALUE, path, format!("\"{}\" is not {what}", s.escape_debug())))
 }
 
 /// A list of strings that is strictly ascending (a set in canonical order).
-fn string_set(v: &Value, path: &str) -> R<BTreeSet<String>> {
+fn string_set(v: &Value, path: impl Display + Copy) -> R<BTreeSet<String>> {
     let items = array(v, path)?;
     let mut out = BTreeSet::new();
     let mut prev: Option<&str> = None;
     for (i, item) in items.iter().enumerate() {
-        let s = string(item, &format!("{path}[{i}]"))?;
+        let s = string(item, format_args!("{path}[{i}]"))?;
         if prev.is_some_and(|p| p >= s) {
             return Err(err(codes::OFUDA_ORDER, path, "a set must be listed in ascending order without duplicates"));
         }
@@ -140,7 +141,7 @@ fn capability_set(v: &Value, path: &str, language: Language) -> R<BTreeSet<Capab
     Ok(out)
 }
 
-fn obligation_id(v: &Value, path: &str) -> R<ObligationId> {
+fn obligation_id(v: &Value, path: impl Display + Copy) -> R<ObligationId> {
     let s = string(v, path)?;
     ObligationId::parse(s).map_err(|why| err(codes::OFUDA_INVALID_VALUE, path, why))
 }
@@ -252,7 +253,7 @@ pub(crate) fn ofuda(v: &Value) -> R<Ofuda> {
 
     let mut obligations = Vec::new();
     for (i, o) in array(&m["obligations"], "obligations")?.iter().enumerate() {
-        obligations.push(obligation(o, &format!("obligations[{i}]"))?);
+        obligations.push(obligation(o, i)?);
     }
 
     let s = object(&m["summary"], "summary", &["total", "proved", "assumed", "open"])?;
@@ -413,21 +414,24 @@ fn toolchain_with(v: &Value, path: &str, fields: &[&str]) -> R<Toolchain> {
     })
 }
 
-fn obligation(v: &Value, p: &str) -> R<ObligationRecord> {
+fn obligation(v: &Value, index: usize) -> R<ObligationRecord> {
+    // Retain the indices for diagnostics without allocating a path string
+    // for every field of each successfully decoded record.
+    let p = format_args!("obligations[{index}]");
     let o = object(v, p, &["id", "class", "span", "goal", "status", "evidence", "axioms", "depends_on"])?;
     let evidence = match &o["evidence"] {
         Value::Null => None,
-        e => Some(digest(e, &format!("{p}.evidence"))?),
+        e => Some(digest(e, format_args!("{p}.evidence"))?),
     };
     Ok(ObligationRecord {
-        id: obligation_id(&o["id"], &format!("{p}.id"))?,
-        class: vocab(&o["class"], &format!("{p}.class"), ObligationClass::parse, "an obligation class")?,
-        span: string(&o["span"], &format!("{p}.span"))?.to_string(),
-        goal: digest(&o["goal"], &format!("{p}.goal"))?,
-        status: vocab(&o["status"], &format!("{p}.status"), Status::parse, "`proved`, `assumed` or `open`")?,
+        id: obligation_id(&o["id"], format_args!("{p}.id"))?,
+        class: vocab(&o["class"], format_args!("{p}.class"), ObligationClass::parse, "an obligation class")?,
+        span: string(&o["span"], format_args!("{p}.span"))?.to_string(),
+        goal: digest(&o["goal"], format_args!("{p}.goal"))?,
+        status: vocab(&o["status"], format_args!("{p}.status"), Status::parse, "`proved`, `assumed` or `open`")?,
         evidence,
-        axioms: string_set(&o["axioms"], &format!("{p}.axioms"))?,
-        depends_on: string_set(&o["depends_on"], &format!("{p}.depends_on"))?,
+        axioms: string_set(&o["axioms"], format_args!("{p}.axioms"))?,
+        depends_on: string_set(&o["depends_on"], format_args!("{p}.depends_on"))?,
     })
 }
 

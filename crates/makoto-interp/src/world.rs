@@ -39,20 +39,21 @@ impl World {
         let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("the world file is not JSON: {e}"))?;
         let serde_json::Value::Object(map) = v else { return Err("the world file is not a JSON object".into()) };
         let mut w = World::default();
-        for (key, value) in &map {
+        for (key, value) in map {
             match key.as_str() {
                 "env" => {
                     let serde_json::Value::Object(env) = value else { return Err("`env` is not an object".into()) };
                     for (name, x) in env {
                         let serde_json::Value::String(s) = x else { return Err(format!("`env.{name}` is not a string")) };
-                        w.env.insert(name.as_bytes().to_vec(), s.as_bytes().to_vec());
+                        w.env.insert(name.into_bytes(), s.into_bytes());
                     }
                 }
                 "args" => {
                     let serde_json::Value::Array(xs) = value else { return Err("`args` is not an array".into()) };
-                    for (k, x) in xs.iter().enumerate() {
+                    w.args.reserve(xs.len());
+                    for (k, x) in xs.into_iter().enumerate() {
                         let serde_json::Value::String(s) = x else { return Err(format!("`args[{k}]` is not a string")) };
-                        w.args.push(s.as_bytes().to_vec());
+                        w.args.push(s.into_bytes());
                     }
                 }
                 "steady_ms" | "unix_ms" => {
@@ -72,7 +73,7 @@ impl World {
                 }
                 "random_hex" => {
                     let serde_json::Value::String(s) = value else { return Err("`random_hex` is not a string".into()) };
-                    w.random = decode_hex(s).ok_or("`random_hex` is not an even-length hex string")?;
+                    w.random = decode_hex(&s).ok_or("`random_hex` is not an even-length hex string")?;
                 }
                 other => return Err(format!("unknown world key `{other}`")),
             }

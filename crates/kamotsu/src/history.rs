@@ -1,7 +1,7 @@
 //! Per-root records of work a build actually attempted. History is advisory. It never
 //! supplies inputs to the compiler, the witness checker, or release verification.
 use crate::approval::Operation;
-use crate::commands::{write_atomic, Ctx, FAILURE, SUCCESS, USAGE};
+use crate::commands::{Ctx, FAILURE, SUCCESS, USAGE};
 use crate::package::graph::Graph;
 use crate::package::plan::{HostInputs, NativeTools, PlanInputs, PlanRecord};
 use crate::package::Package;
@@ -11,12 +11,14 @@ use crate::witness_cache::{CacheStatus, WitnessRun};
 use makoto_base::{digest, Diagnostic, Digest, DigestKind, SourceMap, Span};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "build-history-v1.json";
+mod storage;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -100,12 +102,12 @@ impl Inputs {
     fn changes(&self, previous: &Inputs) -> Vec<Change> {
         let mut changes = Vec::new();
         if let (Some(old), Some(new)) = (&previous.files, &self.files) {
-            for name in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
-                if old.get(name) != new.get(name) {
+            crate::package::plan::visit_inputs(old, new, |name, before, after| {
+                if before != after {
                     changes.push(Change {
-                        input: name.clone(),
-                        old: old.get(name).copied(),
-                        new: new.get(name).copied(),
+                        input: name.to_owned(),
+                        old: before.copied(),
+                        new: after.copied(),
                         first_affected_step: if name.starts_with("proofs/")
                             || name.contains("/proofs/")
                         {
@@ -115,7 +117,7 @@ impl Inputs {
                         },
                     });
                 }
-            }
+            });
         }
         // Only compare runtime inputs observed in this attempt. For example, a package
         // that failed to parse never selected a system linker.
@@ -231,7 +233,7 @@ impl Execution {
         });
         if ctx.root.is_dir() {
             match persist(
-                &ctx.target().join("kamotsu"),
+                &ctx.root,
                 execution,
                 exit_code,
                 ctx.reporter,
@@ -285,7 +287,6 @@ impl Execution {
         self.plan = Some(record.digest());
         self.record = Some(record);
         self.host_needs = inputs.host_needs();
-        self.inputs.files = Some(inputs.files.clone());
         self.input(
             "Makoto toolchain",
             Step::Check,
@@ -341,16 +342,17 @@ impl Execution {
             reached = true;
             let inputs = PlanInputs::from_graph(graph);
             self.observe(graph, &inputs, op);
-            if ctx.request.expect.is_some() {
-                match crate::approval::gate(ctx, op, &inputs) {
-                    // Keep the identities the approved plan bound with this run's record.
-                    Ok(record) => self.record = Some(record),
-                    Err(()) => {
-                        // Refused before the front end: no step of this attempt ran.
-                        self.steps.clear();
-                        return Err(());
-                    }
+            let approved = ctx.request.expect.as_ref().map(|_| crate::approval::gate(ctx, op, &inputs));
+            // Retain the complete snapshot even when the plan gate refused it.
+            self.inputs.files = Some(inputs.files);
+            match approved {
+                Some(Ok(record)) => self.record = Some(record),
+                Some(Err(())) => {
+                    // Refused before the front end: no step of this attempt ran.
+                    self.steps.clear();
+                    return Err(());
                 }
+                None => {}
             }
             Ok(())
         });
@@ -478,28 +480,21 @@ impl Execution {
     }
 }
 
-fn read(path: &Path) -> io::Result<History> {
-    serde_json::from_slice(&fs::read(path)?)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+fn read(root: &Path) -> io::Result<History> {
+    storage::Store::open(root, false)?.read()
 }
 
 fn persist(
-    dir: &Path,
+    root: &Path,
     execution: Execution,
     exit_code: i32,
     reporter: &Reporter,
 ) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
+    let store = storage::Store::open(root, true)?;
     // A short per-root lock covers the baseline comparison and atomic publication.
     // Build execution and readers do not hold this lock.
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("build-history.lock"))?;
-    lock.lock()?;
-    let path = dir.join(FILE);
-    let mut history = match read(&path) {
+    let _lock = store.lock()?;
+    let mut history = match store.read() {
         Ok(h) => h,
         Err(e) if e.kind() == io::ErrorKind::NotFound => History::default(),
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
@@ -509,7 +504,7 @@ fn persist(
                     Span::DUMMY,
                     format!(
                         "starting a new build history because {} is unreadable: {e}",
-                        path.display()
+                        crate::target_dir(root).join("kamotsu").join(FILE).display()
                     ),
                 ),
                 &SourceMap::new(),
@@ -519,10 +514,7 @@ fn persist(
         Err(e) => return Err(e),
     };
     execution.finish(&mut history, exit_code);
-    write_atomic(
-        &path,
-        &serde_json::to_vec(&history).map_err(io::Error::other)?,
-    )
+    store.write(&history)
 }
 
 impl Attempt {
@@ -626,7 +618,7 @@ pub fn why(ctx: &Ctx, name: &str) -> i32 {
         return USAGE;
     };
     let path = ctx.target().join("kamotsu").join(FILE);
-    let attempt = match read(&path) {
+    let attempt = match read(&ctx.root) {
         Ok(History {
             latest: Some(attempt),
             ..
@@ -702,7 +694,7 @@ pub fn why(ctx: &Ctx, name: &str) -> i32 {
 /// is `approved`, if the history still records it. A record names a Lean kernel only when
 /// that run compared an approved plan, so a Lean root's history matches only then.
 pub(crate) fn approved_plan(ctx: &Ctx, approved: Digest) -> Option<PlanRecord> {
-    let history = read(&ctx.target().join("kamotsu").join(FILE)).ok()?;
+    let history = read(&ctx.root).ok()?;
     history
         .baselines
         .into_values()
@@ -729,6 +721,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn merged_file_changes_preserve_step_order_and_both_digests() {
+        let a = digest(DigestKind::Source, b"first");
+        let b = digest(DigestKind::Source, b"second");
+        let inputs = |files: &[(&str, Digest)]| Inputs {
+            files: Some(files.iter().map(|(k, v)| (k.to_string(), *v)).collect()),
+            ..Default::default()
+        };
+        let old = inputs(&[("b", a), ("c", b), ("deps/x/proofs/p", a), ("f", b)]);
+        let new = inputs(&[("a", b), ("b", b), ("f", b), ("g", a)]);
+        let changes = new.changes(&old);
+        let rows: Vec<_> = changes.iter()
+            .map(|c| (c.input.as_str(), c.old, c.new, c.first_affected_step))
+            .collect();
+        assert_eq!(rows, [
+            ("a", None, Some(b), Step::Check),
+            ("b", Some(a), Some(b), Step::Check),
+            ("c", Some(b), None, Step::Check),
+            ("g", None, Some(a), Step::Check),
+            ("deps/x/proofs/p", Some(a), None, Step::Search),
+        ]);
+        assert!(new.changes(&new).is_empty());
+        assert!(new.changes(&Inputs::default()).is_empty());
+    }
+
+    #[test]
     fn concurrent_finishes_retain_both_baselines_and_recover_damaged_history() {
         let root = std::env::temp_dir().join(format!("kamotsu-history-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
@@ -744,8 +761,8 @@ mod tests {
                 });
             }
         });
-        let path = root.join(FILE);
-        assert_eq!(read(&path).unwrap().baselines.len(), 2);
+        let path = crate::target_dir(&root).join("kamotsu").join(FILE);
+        assert_eq!(read(&root).unwrap().baselines.len(), 2);
         fs::write(&path, b"interrupted record").unwrap();
         persist(
             &root,
@@ -754,7 +771,7 @@ mod tests {
             &Reporter::silent(),
         )
         .unwrap();
-        let history = read(&path).unwrap();
+        let history = read(&root).unwrap();
         assert!(history.baselines.is_empty());
         assert_eq!(history.latest.unwrap().exit_code, FAILURE);
         fs::remove_dir_all(root).unwrap();

@@ -11,12 +11,12 @@ pub fn run(ctx: &Ctx) -> i32 {
 pub fn run_with_options(ctx: &Ctx, deny_division: bool) -> i32 {
     let r = ctx.reporter;
     let Some(pkg) = ctx.load() else { return FAILURE };
-    let sources: Vec<(FileId, String)> = pkg
+    let sources: Vec<_> = pkg
         .program()
         .files
         .iter()
         .enumerate()
-        .filter_map(|(i, path)| pkg.text(path).map(|t| (FileId(i as u32), t)))
+        .filter_map(|(i, path)| pkg.snapshot.get(path).map(|bytes| (FileId(i as u32), String::from_utf8_lossy(bytes))))
         .collect();
     let srcs: Vec<harae::Source> = sources.iter().map(|(f, t)| harae::Source { file: *f, text: t }).collect();
     let found = harae::lint_with_options(pkg.program(), &srcs, deny_division);

@@ -2,7 +2,7 @@
 //! untrusted: every value is checked against the current function's types and
 //! the file's own domain before a search may use it.
 use super::{exact, json, BigInt, Json};
-use crate::commands::write_atomic;
+use crate::commands::atomic::write_parts;
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -392,8 +392,7 @@ impl Recorder {
             return Ok(());
         };
         let start = Instant::now();
-        let bytes = [&*self.head, &self.rows, &self.tail].concat();
-        let result = write_atomic(path, bytes.as_bytes());
+        let result = write_parts(path, &[self.head.as_bytes(), self.rows.as_bytes(), self.tail.as_bytes()]);
         self.written = Instant::now();
         self.cost = start.elapsed();
         result.map_err(|e| format!("cannot save the search to {}: {e}", path.display()))

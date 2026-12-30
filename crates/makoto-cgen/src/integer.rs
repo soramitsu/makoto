@@ -180,7 +180,7 @@ pub(crate) fn binary(op: BinOp, ty: IntTy, lhs: &str, rhs: &str) -> Operation {
 
 // Ordered with dependencies first. Widths are compile-time literals in {8,16,32,64}.
 // The masks also leave every internal C shift count in 0..63.
-const HELPERS: &[(&str, &str)] = &[
+const HELPERS: [(&str, &str); 14] = [
     (
         "mk_i_mask(",
         r#"static inline uint64_t mk_i_mask(unsigned width) {
@@ -322,14 +322,33 @@ const HELPERS: &[(&str, &str)] = &[
 /// From the generated functions, take the transitive closure of called helpers. A release
 /// unit therefore also omits the bodies of unused checked-mode predicates.
 pub(crate) fn prelude(body: &str) -> String {
+    helper_prelude(body, "mk_i_", &HELPERS, "\n")
+}
+
+/// Scan the potentially large translation unit once per family. Each spelling
+/// includes the opening parenthesis, so only a complete call prefix matches.
+/// The small, fixed definitions are still visited in reverse dependency order.
+pub(crate) fn helper_prelude<const N: usize>(
+    body: &str,
+    prefix: &str,
+    helpers: &[(&str, &str); N],
+    separator: &str,
+) -> String {
+    let mut called = [false; N];
+    for (offset, _) in body.match_indices(prefix) {
+        let tail = &body[offset..];
+        if let Some(i) = helpers.iter().position(|&(name, _)| tail.starts_with(name)) {
+            called[i] = true;
+        }
+    }
     let mut needed: Vec<&str> = Vec::new();
-    for &(name, code) in HELPERS.iter().rev() {
-        if body.contains(name) || needed.iter().any(|other| other.contains(name)) {
+    for (i, &(name, code)) in helpers.iter().enumerate().rev() {
+        if called[i] || needed.iter().any(|other| other.contains(name)) {
             needed.push(code);
         }
     }
     needed.reverse();
-    needed.join("\n")
+    needed.join(separator)
 }
 
 #[cfg(test)]

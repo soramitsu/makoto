@@ -19,14 +19,13 @@ left `main::encode_text#s9.postcondition.1`,
 `main::@example3#d.example.2` and `main::@example4#d.example.2` open.
 `emit-c --release` returned 1 with no C output.
 
-Run from the Makoto repository with an adjacent Iroha checkout.
+Run the historical cross-language benchmark from the Makoto repository with an adjacent Iroha checkout.
 
 ```sh
 cargo build --release --locked -p makotoc
 python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito-conformance --makotoc target/release/makotoc --samples 31 --mib 8
 python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito-conformance --makotoc target/release/makotoc --processes 7 --samples 31 --mib 4 --prevalidated-sweep
 python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito-conformance --makotoc target/release/makotoc --samples 9 --mib 4 --source-utf8
-python3 examples/norito/conformance/utf8.py
 ```
 
 The benchmark encodes Rust `String` root frames with the default compact layout (minor 0, flag 2), including the length prefix, UTF-8 text and CRC64-XZ. Both readers validate the complete frame and return a borrow into its bytes. The corpus rotates through 16 text values per size and script mix. Values contain a varying transaction reference and a repeated settlement memo. The multilingual memo includes Latin accents, Japanese characters and a four-byte currency emoji. Strings of 64 and 4,096 UTF-8 bytes occupy 105 and 4,138 wire bytes respectively.
@@ -44,7 +43,35 @@ Before timing, the driver compares the independently computed schema hashes, eve
 
 The compiler recognizes three UTF-8 algorithms in executable Core, including the [library validator](../../../libraries/simdutf8/src/simdutf8.mkt). It checks the complete helper bodies. On arm64 the generated code uses NEON table lookups. On x86_64 it uses byte comparisons. Both carry the preceding three bytes across vector boundaries and check truncation with an ASCII sentinel. The `--source-utf8` control keeps the compiled Makoto loops, including the word-at-a-time validator, and uses the same hardware CRC as the automatic build. Both controls call the normal public codec.
 
-The Rust differential covers all 1,112,064 Unicode scalars, 61,224,960 legal, corrupted and truncated cases, 524,288 lead/second-byte combinations, 73,472 block-boundary cases and 32,768 seeded input ranges. Lean checks the scalar and block rules, including truncation and the arm64 lookup classification. [Block proof](../../../formal/lean/Makoto/Utf8.lean) · [Lookup proof](../../../formal/lean/Makoto/Utf8Pairs.lean)
+The [Makoto differential test](../conformance/utf8.mkt) runs separately with
+the [self-hosted compiler](../../../selfhost/README.md#start-without-rust).
+It needs no Rust toolchain or Iroha checkout. From the repository root, after
+bootstrapping, run both kernel selections.
+
+```sh
+python3 examples/norito/conformance/utf8.py
+python3 examples/norito/conformance/utf8.py --portable
+```
+
+The [launcher](../conformance/utf8.py) binds the test call to the same
+[C kernel](../../../crates/makoto-cgen/src/utf8.c) used in the historical
+benchmark. The default uses Clang to select the host implementation.
+`--portable` forces the scalar kernel. Both run direct Makoto examples first
+and delegate invalid ranges to the Makoto library.
+`--source` runs the [pinned Makoto validator](../../../selfhost/norito-pinned/simdutf8/src/simdutf8.mkt)
+directly for every case, including its runtime contracts, which takes longer.
+Use `--seed PATH` for another seed. A local simdutf8 package supplied with
+`--library PATH` implies `--source` and cannot be combined with `--portable`.
+
+An independent scalar decoder reconstructs code points and rejects overlong
+encodings, surrogates, out-of-range values and truncated input. Each run
+compares 1,112,064 Unicode scalars, 61,224,960 legal, corrupted and truncated
+cases, 524,288 lead/second-byte combinations, 73,472 block-boundary cases,
+32,768 seeded input ranges and three maximum-index cases. These runs test
+the selected implementation directly. Selection by the legacy compiler is
+outside their scope. Lean checks the scalar and block rules, including
+truncation and the arm64 lookup classification.
+[Block proof](../../../formal/lean/Makoto/Utf8.lean) · [Lookup proof](../../../formal/lean/Makoto/Utf8Pairs.lean)
 
 The checked-mode Makoto backend emits C compiled with Apple Clang at `-O3 -fwrapv -fno-strict-aliasing -fno-builtin`. Rust links the release build of the actual Iroha Norito crate with its default SIMD acceleration. Both run in a single native Rust driver and use the existing frame benchmark's alternating order, same user-initiated thread, warm-up, wall clock, thread CPU clock and per-sample checksum comparison. QoS sets a scheduling class and does not pin the thread to a core.
 

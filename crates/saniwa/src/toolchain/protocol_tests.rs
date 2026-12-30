@@ -50,6 +50,54 @@ fn relinking_preserves_the_old_program_and_corrupt_snapshots_are_refused() {
 }
 
 #[cfg(unix)]
+#[test]
+fn inventories_follow_only_contained_file_links_and_keep_their_names() {
+    use std::os::unix::fs::symlink;
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    let root = dir.path().join("library");
+    fs::create_dir(&root).unwrap();
+    let target = root.join("module");
+    let alias = root.join("alias");
+    fs::write(&target, b"module").unwrap();
+    fs::write(&alias, b"module").unwrap();
+    let original = tree_digest(&root).unwrap();
+    fs::remove_file(&alias).unwrap();
+    symlink("module", &alias).unwrap();
+    assert_eq!(tree_digest(&root).unwrap(), original);
+    fs::remove_file(&alias).unwrap();
+    let outside = dir.path().join("outside");
+    fs::write(&outside, b"module").unwrap();
+    symlink(outside, &alias).unwrap();
+    assert_eq!(tree_digest(&root).unwrap_err().code, "W0011");
+    fs::remove_file(&alias).unwrap();
+    symlink(&root, &alias).unwrap();
+    assert_eq!(tree_digest(&root).unwrap_err().code, "W0011");
+}
+
+#[cfg(unix)]
+#[test]
+fn frozen_programs_require_regular_files_and_match_every_chunk() {
+    use std::os::unix::fs::symlink;
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    let build = dir.path();
+    fs::create_dir_all(build.join("build/bin")).unwrap();
+    let source = build.join("build/bin/worker");
+    let mut bytes = vec![42; 256 * 1024 + 17];
+    fs::write(&source, &bytes).unwrap();
+    let (dest, _) = freeze_program(build, "worker").unwrap();
+    assert_eq!(freeze_program(build, "worker").unwrap().0, dest);
+    *bytes.last_mut().unwrap() = 43;
+    fs::write(&dest, bytes).unwrap();
+    assert_eq!(freeze_program(build, "worker").unwrap_err().code, "W0011");
+    fs::remove_file(&dest).unwrap();
+    symlink(&source, &dest).unwrap();
+    assert_eq!(freeze_program(build, "worker").unwrap_err().code, "W0011");
+    let link = build.join("build/bin/alias");
+    symlink(source, link).unwrap();
+    assert!(freeze_program(build, "alias").is_err());
+}
+
+#[cfg(unix)]
 impl Toolchain {
     /// Private directories for testing the Rust worker protocol. No installed
     /// tool or receipt directory is shared with a real verifier.

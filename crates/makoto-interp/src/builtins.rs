@@ -477,14 +477,14 @@ impl<'p> Machine<'p> {
         match op {
             HostOp::Arg => {
                 let i = u64_of(val(params, 0)?)?;
-                let Some(arg) = usize::try_from(i).ok().and_then(|i| self.world.args.get(i)).cloned() else {
+                let Some(arg) = usize::try_from(i).ok().and_then(|i| self.world.args.get(i)) else {
                     return Ok(Outcome::Done(int(-errno::ENOENT)));
                 };
                 let out = val_mut(params, 1)?;
                 if elements(out).map_or(0, Vec::len) < arg.len() {
                     return Ok(Outcome::Done(int(-errno::ENOBUFS)));
                 }
-                fill(out, &arg)?;
+                fill(out, arg)?;
                 Ok(Outcome::Done(int(arg.len() as i64)))
             }
             HostOp::EnvGet => {
@@ -492,7 +492,7 @@ impl<'p> Machine<'p> {
                 if name.is_empty() || name.contains(&b'=') || name.contains(&0) {
                     return Ok(Outcome::Done(int(-errno::EINVAL)));
                 }
-                let Some(value) = self.world.env.get(&name).cloned() else {
+                let Some(value) = self.world.env.get(&name) else {
                     return Ok(Outcome::Done(int(-errno::ENOENT)));
                 };
                 let out = val_mut(params, 1)?;
@@ -528,11 +528,11 @@ impl<'p> Machine<'p> {
                 }
                 let start = self.world_pos.random;
                 let end = start.saturating_add(n as usize);
-                let Some(bytes) = self.world.random.get(start..end).map(<[u8]>::to_vec) else {
+                let Some(bytes) = self.world.random.get(start..end) else {
                     return Err(Abort::Inconclusive("the world's `random_hex` bytes are exhausted".into()));
                 };
                 self.world_pos.random = end;
-                fill(val_mut(params, 0)?, &bytes)?;
+                fill(val_mut(params, 0)?, bytes)?;
                 Ok(Outcome::Done(int(0)))
             }
             // `fs`, `net` and the cryptographic operations (D-197), and process hardening

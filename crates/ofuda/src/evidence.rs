@@ -13,10 +13,9 @@ use crate::codes;
 use crate::ofuda::Ofuda;
 use crate::into_diagnostics;
 use makoto_base::{digest, Diagnostic, Diagnostics, Digest, DigestKind, Span};
-#[cfg(unix)]
-use rustix::fs::{open, openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+use crate::directory::{Directory as BundleDir, Kind};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -47,28 +46,7 @@ fn open_error(path: &Path, e: io::Error) -> Diagnostic {
     }
 }
 
-/// Keep enumeration and object I/O on the same directory. Unix opens children
-/// relative to this descriptor. Windows holds the path against renames.
-struct BundleDir {
-    #[cfg(unix)]
-    handle: fs::File,
-    #[cfg(windows)]
-    handle: makoto_base::windows_fs::Directory,
-}
-
 impl BundleDir {
-    fn open(path: &Path) -> io::Result<Self> {
-        #[cfg(unix)]
-        let handle = open(
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-        )?.into();
-        #[cfg(windows)]
-        let handle = makoto_base::windows_fs::Directory::open(path)?;
-        Ok(Self { handle })
-    }
-
     fn for_read(path: &Path) -> Result<Self, Diagnostics> {
         Self::open(path).map_err(|e| {
             #[cfg(unix)]
@@ -78,72 +56,16 @@ impl BundleDir {
             into_diagnostics(vec![error])
         })
     }
-
-    #[cfg(unix)]
-    fn entries(&self) -> io::Result<impl Iterator<Item = io::Result<(OsString, bool)>> + '_> {
-        use std::os::unix::ffi::OsStrExt;
-        Ok(Dir::read_from(&self.handle)?.filter_map(move |entry| {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => return Some(Err(e.into())),
-            };
-            let name = entry.file_name();
-            if matches!(name.to_bytes(), b"." | b"..") {
-                return None;
-            }
-            // Some filesystems and platforms do not supply a type in dirent.
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let kind = entry.file_type();
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let kind = FileType::Unknown;
-            let regular = match kind {
-                FileType::Unknown => statat(&self.handle, name, AtFlags::SYMLINK_NOFOLLOW)
-                    .map(|s| FileType::from_raw_mode(s.st_mode) == FileType::RegularFile)
-                    .map_err(io::Error::from),
-                kind => Ok(kind == FileType::RegularFile),
-            };
-            Some(regular.map(|file| (OsStr::from_bytes(name.to_bytes()).to_owned(), file)))
-        }))
-    }
-
-    #[cfg(windows)]
-    fn entries(&self) -> io::Result<impl Iterator<Item = io::Result<(OsString, bool)>>> {
-        Ok(fs::read_dir(self.handle.path())?.map(|entry| {
-            let entry = entry?;
-            Ok((entry.file_name(), entry.file_type()?.is_file()))
-        }))
-    }
-
-    fn open_file(&self, name: &str) -> io::Result<fs::File> {
-        #[cfg(unix)]
-        {
-            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK
-                | OFlags::CLOEXEC | OFlags::NOCTTY;
-            Ok(fs::File::from(openat(&self.handle, name, flags, Mode::empty())?))
-        }
-        #[cfg(windows)]
-        makoto_base::windows_fs::regular(&self.handle.path().join(name))
-    }
-
-    fn create_file(&self, name: &str) -> io::Result<fs::File> {
-        #[cfg(unix)]
-        {
-            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-            Ok(fs::File::from(openat(&self.handle, name, flags, Mode::from_raw_mode(0o666))?))
-        }
-        #[cfg(windows)]
-        fs::File::create_new(self.handle.path().join(name))
-    }
 }
 
-fn entry_digest(raw: &OsStr, regular: bool) -> Result<Digest, Diagnostic> {
+fn entry_digest(raw: &OsStr, kind: Kind) -> Result<Digest, Diagnostic> {
     let shown = raw.to_string_lossy();
     let name = raw.to_str().filter(|n| {
         n.len() == 64 && n.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     }).and_then(|n| format!("sha256:{n}").parse().ok()).ok_or_else(|| {
         dummy(codes::BUNDLE_UNEXPECTED, format!("`{shown}` in the evidence bundle is not named by an evidence digest"))
     })?;
-    if !regular {
+    if kind != Kind::File {
         return Err(dummy(codes::BUNDLE_UNEXPECTED, format!("`{shown}` in the evidence bundle is not a regular file")));
     }
     Ok(name)
@@ -225,8 +147,8 @@ impl EvidenceBundle {
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut objects = BTreeMap::new();
-        for (raw, regular) in entries {
-            match entry_digest(&raw, regular).and_then(|name| read_object(&dir, name, None).map(|bytes| (name, bytes))) {
+        for (raw, kind) in entries {
+            match entry_digest(&raw, kind).and_then(|name| read_object(&dir, name, None).map(|bytes| (name, bytes))) {
                 Ok((name, bytes)) => { objects.insert(name, bytes); }
                 Err(d) => errs.push(d),
             }
@@ -242,8 +164,8 @@ impl EvidenceBundle {
         let mut selected: BTreeMap<Digest, bool> = ofuda.obligations.iter()
             .filter_map(|o| o.evidence.map(|d| (d, false))).collect();
         for entry in dir.entries().map_err(|e| one(list_error(e)))? {
-            let (raw, regular) = entry.map_err(|e| one(list_error(e)))?;
-            let name = entry_digest(&raw, regular).map_err(one)?;
+            let (raw, kind) = entry.map_err(|e| one(list_error(e)))?;
+            let name = entry_digest(&raw, kind).map_err(one)?;
             let Some(seen) = selected.get_mut(&name) else {
                 return Err(one(dummy(codes::BUNDLE_UNREFERENCED, format!("the evidence bundle holds {name}, which the Ofuda does not reference"))));
             };

@@ -18,8 +18,10 @@ stated contracts. Successful validation implies a valid range. ASCII ranges
 succeed. A nonempty accepted range starts with a legal leading byte, and a
 one-byte range succeeds exactly for ASCII. The executable also checks a valid
 four-byte code point and an invalid surrogate. Both examples are short enough
-to take the scalar path. The [differential test](../norito/conformance/utf8.py)
-exercises the vector path on longer inputs.
+to take the scalar path. The [Makoto differential test](../norito/conformance/utf8.mkt)
+checks longer inputs against an independent scalar decoder. Its
+[launcher](../norito/conformance/utf8.py) exercises the vector path on supported
+hosts and can also select the portable kernel or the Makoto library directly.
 
 The [block model](../../formal/lean/Makoto/Utf8.lean) separately compares
 scalar and vector decisions across block boundaries. The bootstrap compiler,

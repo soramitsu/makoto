@@ -2,6 +2,9 @@
 //!
 //! Every command returns its exit status: [`SUCCESS`] only on success.
 
+mod atomic;
+pub(crate) use atomic::publish as publish_in_directory;
+pub use atomic::write_atomic;
 pub mod audit;
 pub mod build;
 pub mod check;
@@ -23,7 +26,7 @@ use crate::codes;
 use crate::package::{load, Package, Stopped};
 use crate::report::Reporter;
 use makoto_base::{Diagnostic, Diagnostics, SourceMap, Span};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Success.
 pub const SUCCESS: i32 = 0;
@@ -171,14 +174,4 @@ pub fn exit_for(d: &Diagnostics) -> i32 {
     } else {
         FAILURE
     }
-}
-
-/// Write `bytes` to `path` atomically (a temporary sibling, then a rename).
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.tmp{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
 }

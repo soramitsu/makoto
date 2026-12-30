@@ -1,6 +1,7 @@
 //! Compile learned binary tests, without consulting the teacher. Parallel
 //! evaluation is a lowering optimization, never a constraint on fitting.
 use super::{Bit, Forest, Tree};
+use std::fmt::Write;
 
 fn uses(tree: &Tree, bit: Bit) -> bool {
     match tree {
@@ -87,20 +88,23 @@ impl Emitter<'_> {
         })
     }
 
-    fn bit(&self, tree: &Tree, index: usize) -> String {
+    fn write_bit(&self, tree: &Tree, index: usize, out: &mut String) {
         let width = self.width;
         match tree {
-            Tree::Leaf(v) => format!("{}u{width}", u64::from(*v) << index),
+            Tree::Leaf(v) => write!(out, "{}u{width}", u64::from(*v) << index).unwrap(),
             Tree::Split { test, low, high } => {
                 let name = &self.names[test.column];
-                let check = if self.widths[test.column] == 1 {
-                    name.clone()
+                out.push_str("(if ");
+                if self.widths[test.column] == 1 {
+                    out.push_str(name);
                 } else {
-                    format!("({name} & {}) != 0", 1u64 << test.bit)
-                };
-                let yes = self.bit(high, index);
-                let no = self.bit(low, index);
-                format!("(if {check} {{ {yes} }} else {{ {no} }})")
+                    write!(out, "({name} & {}) != 0", 1u64 << test.bit).unwrap();
+                }
+                out.push_str(" { ");
+                self.write_bit(high, index, out);
+                out.push_str(" } else { ");
+                self.write_bit(low, index, out);
+                out.push_str(" })");
             }
         }
     }
@@ -150,19 +154,43 @@ impl Forest {
         if let Some(word) = emit.packed(&self.trees.iter().collect::<Vec<_>>()) {
             return Ok(word);
         }
-        let mut terms = Vec::new();
+        let mut expression = String::new();
         for (i, tree) in self.trees.iter().enumerate() {
             if !matches!(tree, Tree::Leaf(false)) {
-                terms.push(emit.bit(tree, i));
+                if !expression.is_empty() {
+                    expression.push_str(" | ");
+                }
+                emit.write_bit(tree, i, &mut expression);
             }
         }
-        Ok(terms.join(" | "))
+        Ok(expression)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::fit;
+    use super::{Bit, Forest, Tree};
+
+    #[test]
+    fn fallback_preserves_nested_word_and_boolean_tests_and_skips_zero_terms() {
+        let mut trees = vec![Tree::Leaf(false); 8];
+        trees[2] = Tree::Split {
+            test: Bit { column: 0, bit: 0 },
+            high: Box::new(Tree::Split {
+                test: Bit { column: 1, bit: 7 },
+                high: Box::new(Tree::Leaf(false)),
+                low: Box::new(Tree::Leaf(true)),
+            }),
+            low: Box::new(Tree::Leaf(false)),
+        };
+        trees[6] = Tree::Leaf(true);
+        let names = ["flag".to_owned(), "v".to_owned()];
+        assert_eq!(
+            Forest { trees }.expression(&names, &[1, 8]).unwrap(),
+            "(if flag { (if (v & 128) != 0 { 0u8 } else { 4u8 }) } else { 0u8 }) | 64u8"
+        );
+    }
 
     #[test]
     fn packed_identity_and_nonlocal_fallback() {

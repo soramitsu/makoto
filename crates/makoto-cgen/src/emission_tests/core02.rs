@@ -1191,6 +1191,37 @@ fn range_checks_fault_in_checked_builds_and_clamp_in_release() {
 }
 
 #[test]
+fn nested_constant_initializers_keep_field_order_and_separators() {
+    fn program(value: Spec) -> Program {
+        let mut b = ProgramBuilder::new("constants");
+        let mut borrow = FnBuilder::new("main", "borrow", Ty::Unit);
+        borrow.param("data", value.ty.clone(), ParamMode::Ref);
+        let read = b.add_fn(borrow.finish(vec![ret_unit()]));
+        b.add_const("main", "DATA", value.ty.clone(), value);
+        main_fn(&mut b, FnBuilder::new("main", "main", Ty::Unit), vec![
+            call(None, read, vec![Arg::Const(0)]),
+            call(None, read, vec![Arg::Const(0)]),
+        ]);
+        b.finish()
+    }
+
+    for n in [0, 1, 3, 257] {
+        let row = s_int_array(IntTy::U8, &[0, 255, 3]);
+        let explicit = program(s_array(row.ty.clone(), vec![row; n]));
+        let expected = if n == 0 {
+            "{0}".to_owned()
+        } else {
+            let rows = vec!["{ .data = { UINT64_C(0), UINT64_C(255), UINT64_C(3) } }"; n];
+            format!("{{ .data = {{ {} }} }}", rows.join(", "))
+        };
+        for mode in [Mode::Checked, Mode::Release] {
+            let source = crate::emit_c(&explicit, mode).unwrap_or_else(|errors| panic!("{errors:?}"));
+            assert_eq!(source.matches(&format!(" mk_const0 = {expected};\n")).count(), 1);
+        }
+    }
+}
+
+#[test]
 fn constant_loans_read_one_copy_in_read_only_data() {
     let mut b = ProgramBuilder::new("consts");
     let sum = sum_bytes(&mut b);

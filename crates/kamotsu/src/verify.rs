@@ -23,6 +23,7 @@
 
 use crate::certify;
 use crate::codes;
+use crate::native::artifact;
 use crate::commands::{Ctx, FAILURE, INFRASTRUCTURE, SOURCE_PROOF_REPLAY_PASSED, SUCCESS};
 use crate::package::Package;
 use crate::prove::{self, Outcome};
@@ -32,8 +33,9 @@ use ofuda::ofuda::SourceMode;
 use ofuda::policy::PolicyRole;
 use ofuda::{compare_parts, EvidenceBundle, Ofuda, Part, Policy, Rebuild, Verdict};
 use serde_json::json;
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
@@ -51,54 +53,11 @@ fn with_input<T>(path: &Path, read: impl FnOnce(File) -> io::Result<T>) -> io::R
 }
 
 #[cfg(windows)]
-fn with_input<T>(path: &Path, read: impl FnOnce(File) -> io::Result<T>) -> io::Result<T> {
-    use crate::windows_fs::{check_component, regular, Directory};
+use artifact::with_input;
 
-    let name = path.file_name().and_then(|n| n.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a file name"))?;
-    check_component(name)?;
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let dir = Directory::open(parent)?;
-    read(regular(&dir.path().join(name))?)
-}
-
-fn read_input(path: &Path) -> io::Result<Vec<u8>> {
-    with_input(path, |mut file| {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok(bytes)
-    })
-}
-
-const ARTIFACT_CHUNK: usize = 256 * 1024;
-
-/// Read at most one byte beyond the independently rebuilt artifact. The
-/// presented file and certificate control neither the allocation nor the limit.
-fn artifact_difference(mut input: impl Read, rebuilt: &[u8]) -> io::Result<Option<String>> {
-    let mut buffer = vec![0u8; ARTIFACT_CHUNK.min(rebuilt.len() + 1)];
-    let mut offset = 0;
-    loop {
-        let remaining = &rebuilt[offset..];
-        let limit = buffer.len().min(remaining.len() + 1);
-        let n = match input.read(&mut buffer[..limit]) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        let common = n.min(remaining.len());
-        let chunk = &buffer[..common];
-        if chunk != &remaining[..common] {
-            let i = chunk.iter().zip(remaining).position(|(a, b)| a != b)
-                .expect("unequal byte slices of the same length");
-            return Ok(Some(format!("first differing byte at offset {}", offset + i)));
-        }
-        if n == 0 && remaining.is_empty() {
-            return Ok(None);
-        }
-        if n == 0 || n > remaining.len() {
-            return Ok(Some("the lengths differ".to_string()));
-        }
-        offset += n;
-    }
+pub(crate) fn read_input(path: &Path) -> io::Result<Vec<u8>> {
+    // Use the size of this descriptor, including a one-byte probe for growth.
+    with_input(path, |file| ofuda::inventory::read_regular(&file))
 }
 
 /// The outcome of a verification.
@@ -140,7 +99,7 @@ pub fn run(ctx: &Ctx, ofuda: &Path, artifact: &Path, policy: Option<&Path>) -> i
 
 struct Refusals<'a> {
     ctx: &'a Ctx<'a>,
-    map: SourceMap,
+    map: &'a SourceMap,
     count: usize,
     first_step: Option<u8>,
 }
@@ -149,7 +108,7 @@ impl Refusals<'_> {
     fn refuse(&mut self, step: u8, d: Diagnostic) {
         self.count += 1;
         self.first_step.get_or_insert(step);
-        self.ctx.reporter.diagnostic(&d.with_note(format!("refused at verification step {step}")), &self.map);
+        self.ctx.reporter.diagnostic(&d.with_note(format!("refused at verification step {step}")), self.map);
     }
     fn all(&mut self, step: u8, d: &Diagnostics) {
         for x in d.iter() {
@@ -255,9 +214,11 @@ pub(crate) fn read_policy(path: &Path) -> Result<Policy, (SourceMap, Diagnostics
     let text = read_input(path).and_then(|bytes| String::from_utf8(bytes)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
         .map_err(|e| (SourceMap::new(), prove::one(codes::IO, format!("cannot read the verifier policy {}: {e}", path.display()))))?;
-    let mut map = SourceMap::new();
-    let file = map.add(path.display().to_string(), text.clone());
-    ofuda::parse_policy(&text, file, PolicyRole::Verifier).map_err(|d| (map, d))
+    ofuda::parse_policy(&text, makoto_base::FileId(0), PolicyRole::Verifier).map_err(|d| {
+        let mut map = SourceMap::new();
+        map.add(path.display().to_string(), text);
+        (map, d)
+    })
 }
 
 /// Run the eight steps. Every reason found is reported through the context's reporter.
@@ -268,13 +229,13 @@ pub fn verify(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, policy_path: O
 /// An optional independently supplied lock digest pins the source acquisition record.
 pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, policy_path: Option<&Path>, options: &VerifyOptions, expected: Option<Digest>) -> Outcome3 {
     let r = ctx.reporter;
-    let mut refusals = Refusals { ctx, map: SourceMap::new(), count: 0, first_step: None };
+    let mut refusals = Refusals { ctx, map: &SourceMap::new(), count: 0, first_step: None };
 
     // The verifier policy (before anything else: a bad policy is not a verdict).
     let verifier_policy = match policy_path.map(read_policy).transpose() {
         Ok(p) => p.unwrap_or_else(Policy::strict),
         Err((map, diagnostics)) => {
-            refusals.map = map;
+            refusals.map = &map;
             refusals.all(6, &diagnostics);
             return refusals.refused().unwrap_or(Outcome3::Inconclusive);
         }
@@ -307,12 +268,12 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
             return Outcome3::Refused { step: 2 };
         }
         Err(Unselected::Load(e)) => {
-            refusals.map = e.map;
+            refusals.map = &e.map;
             refusals.all(2, &e.diagnostics);
             return refusals.refused().unwrap_or(Outcome3::Inconclusive);
         }
     };
-    refusals.map = pkg.map.clone();
+    refusals.map = &pkg.map;
     r.status("Kamotsu", format!("inventoried {} sources by the verifier's own rules (tree {})", pkg.inventory.files.len(), pkg.inventory.tree));
     let Some(profile) = crate::proof_profile::Profile::named(&presented.toolchain.saniwa_profile) else {
         refusals.refuse(4, Diagnostic::error(ofuda::codes::FIELD_DIFFERS, Span::DUMMY,
@@ -435,12 +396,12 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
     }
 
     // Step 6: policies with the native checks pending.
-    let package_policy = pkg.policy();
-    if package_policy.digest() != presented.package_policy.digest {
+    let package_digest = pkg.policy().digest();
+    if package_digest != presented.package_policy.digest {
         refusals.refuse(
             6,
             Diagnostic::error(ofuda::codes::FIELD_DIFFERS, Span::DUMMY, "Ofuda field `package_policy.digest` differs from the recomputed package policy")
-                .with_note(format!("regenerated: {}", package_policy.digest()))
+                .with_note(format!("regenerated: {package_digest}"))
                 .with_note(format!("presented:   {}", presented.package_policy.digest)),
         );
     }
@@ -453,16 +414,21 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
     };
     let pending = certify::facts(&pkg, Rebuild::NotPerformed);
     let evaluate = |facts: &ofuda::Facts, o: &ofuda::Ofuda| -> [Verdict; 3] {
-        [ofuda::evaluate_floor(o, facts), certify::reviewed_package_verdict(&pkg, o, facts, &signed),
-            ofuda::policy::evaluate_reviewed(&verifier_policy, o, facts, &signed)]
+        let reviewed = ofuda::policy::Reviewed::new(o, facts, &signed);
+        [ofuda::evaluate_floor(o, facts), certify::reviewed_package_verdict(&pkg, &reviewed),
+            reviewed.evaluate(&verifier_policy)]
     };
     // The native fields are not regenerated yet: evaluate the source-checkable predicates on
     // the regenerated certificate with the presented native record.
-    let mut provisional = regen.clone();
-    provisional.codegen = presented.codegen.clone();
-    provisional.artifact = presented.artifact.clone();
+    // Move the potentially large source and replay records into the temporary
+    // view. Keep the verifier's own native fields separate for the rebuild.
+    let provisional = Ofuda {
+        codegen: presented.codegen.clone(),
+        artifact: presented.artifact.clone(),
+        ..regen
+    };
     let verdicts = evaluate(&pending, &provisional);
-    drop(provisional);
+    let mut regen = Ofuda { codegen: regen.codegen, artifact: regen.artifact, ..provisional };
     let names = ["bootstrap floor", "package policy", "verifier policy"];
     let mut only_pending = true;
     for v in &verdicts {
@@ -506,7 +472,8 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
             .map_err(|e| prove::one(codes::VERIFY_ARTIFACT_IO, format!("cannot stage verifier rebuild: {e}")))
             .and_then(|work| {
                 let b = crate::native::build(&verified, Mode::Release, &recipe, work.path())?;
-                let bytes = read_input(&b.path).map_err(|e| prove::one(codes::VERIFY_ARTIFACT_IO, format!("cannot read rebuilt artifact: {e}")))?;
+                let bytes = artifact::read_built(&b.path, b.size)
+                    .map_err(|e| prove::one(codes::VERIFY_ARTIFACT_IO, format!("cannot read rebuilt artifact: {e}")))?;
                 Ok((bytes, Some(b)))
             });
         match rebuilt {
@@ -520,8 +487,12 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
     // Compute the rebuilt identity once. Reproduction remains pending until
     // both the recorded digest and the presented bytes have matched.
     certify::apply_rebuild(&mut regen, &rebuilt_bytes, native.as_ref(), false);
+    if native.as_ref().is_some_and(|build| build.artifact != regen.artifact.digest) {
+        refusals.refuse(7, Diagnostic::error(codes::VERIFY_ARTIFACT, Span::DUMMY, "the native artifact changed after the backend measured it"));
+        return Outcome3::Refused { step: 7 };
+    }
     let same_as_recorded = regen.artifact.digest == presented.artifact.digest;
-    let same_as_presented = match with_input(artifact_path, |file| artifact_difference(file, &rebuilt_bytes)) {
+    let same_as_presented = match with_input(artifact_path, |file| artifact::difference(file, &rebuilt_bytes)) {
         Ok(None) => true,
         Ok(Some(note)) => {
             refusals.refuse(
@@ -560,7 +531,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
             refusals.refuse(8, reason.to_diagnostic());
         }
     }
-    certify::apply_policy(&mut regen, package_policy.digest(), verdicts[1].pass);
+    certify::apply_policy(&mut regen, package_digest, verdicts[1].pass);
     for m in compare_parts(&regen, &presented, &[Part::Policy]) {
         refusals.refuse(8, m.to_diagnostic());
     }
@@ -569,19 +540,20 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
         r.record("verify", json!({ "outcome": "refused", "reasons": refusals.count }));
         return refused;
     }
-    let triple = Outcome3::Accepted { ofuda: ofuda_digest, artifact: presented.artifact.digest, policy: verifier_policy.digest() };
+    let verifier_digest = verifier_policy.digest();
+    let triple = Outcome3::Accepted { ofuda: ofuda_digest, artifact: presented.artifact.digest, policy: verifier_digest };
     r.services_assurance(&regen, pkg.program());
     r.status(
         "Kotowari",
         format!(
             "accepted: Ofuda {ofuda_digest}, artifact {}, policy {} — every regenerated field matched, {profile_name} accepted every goal, and all three policies passed (stage S0; see the Ofuda for the trusted base and assumptions)",
             presented.artifact.digest,
-            verifier_policy.digest()
+            verifier_digest
         ),
     );
     r.record(
         "verify",
-        json!({ "outcome": "accepted", "reviewed": !signed.is_empty(), "ofuda": ofuda_digest.to_string(), "artifact": presented.artifact.digest.to_string(), "policy": verifier_policy.digest().to_string() }),
+        json!({ "outcome": "accepted", "reviewed": !signed.is_empty(), "ofuda": ofuda_digest.to_string(), "artifact": presented.artifact.digest.to_string(), "policy": verifier_digest.to_string() }),
     );
     triple
 }
@@ -590,48 +562,24 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
 mod tests {
     use super::*;
 
-    #[test]
-    fn artifact_comparison_checks_eof_and_reports_the_first_difference() {
-        let rebuilt = vec![7; 2 * ARTIFACT_CHUNK];
-        assert_eq!(artifact_difference(&[][..], &[]).unwrap(), None);
-        assert_eq!(artifact_difference(&rebuilt[..], &rebuilt).unwrap(), None);
-        let short = &rebuilt[1..];
-        for (input, expected) in [(short, &rebuilt[..]), (&rebuilt[..], short)] {
-            assert_eq!(artifact_difference(input, expected).unwrap().as_deref(), Some("the lengths differ"));
-        }
-        let mut changed = rebuilt.clone();
-        changed[ARTIFACT_CHUNK] = 8;
-        changed[ARTIFACT_CHUNK + 1] = 9;
-        assert_eq!(
-            artifact_difference(&changed[..], short).unwrap(),
-            Some(format!("first differing byte at offset {ARTIFACT_CHUNK}")),
-        );
-        // Even if the file continues, only one extra byte is needed to reject it.
-        let mut long = io::Cursor::new(&rebuilt);
-        assert_eq!(artifact_difference(&mut long, &[7; 3]).unwrap().as_deref(), Some("the lengths differ"));
-        assert_eq!(long.position(), 4);
-    }
-
-    #[test]
-    fn artifact_comparison_handles_short_reads_and_propagates_io_errors() {
-        let chunks = || (&b"abc"[..]).chain(&b"def"[..]);
-        assert_eq!(artifact_difference(chunks(), b"abcdef").unwrap(), None);
-        assert_eq!(artifact_difference(chunks(), b"abcdeg").unwrap().as_deref(), Some("first differing byte at offset 5"));
-
-        struct Failed;
-        impl Read for Failed {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("failed to check EOF"))
-            }
-        }
-        assert!(artifact_difference(chunks().chain(Failed), b"abcdef").is_err());
-    }
-
     #[cfg(unix)]
     #[test]
     fn verifier_inputs_must_be_regular_files() {
         assert_eq!(read_input(Path::new("/dev/null")).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert_eq!(read_input(Path::new(".")).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn invalid_verifier_policy_keeps_the_original_source_for_diagnostics() {
+        let dir = crate::native::WorkDir::create(&std::env::temp_dir()).unwrap();
+        let path = dir.path().join("verifier.toml");
+        let text = "# エラー\n[policy]\nminimum_stage = \"invalid\"\n";
+        std::fs::write(&path, text).unwrap();
+        let (map, errors) = read_policy(&path).unwrap_err();
+        assert!(errors.has_errors());
+        let source = map.file(makoto_base::FileId(0)).unwrap();
+        assert_eq!(source.path, path.display().to_string());
+        assert_eq!(source.text, text);
     }
 
     #[test]

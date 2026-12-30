@@ -42,7 +42,7 @@ SAVED = {r: ('saved', r) for r in range(18, 31)}
 
 def linked(work, sign):
     bench = runpy.run_path(str(BENCH))
-    pair = bench['helper_source']('current', (ROOT / bench['SOURCE']).read_text())
+    pair = bench['helper_source']('current')
     require(sha256(pair.encode()).hexdigest() == PAIR_HASH, 'changed helper C')
     name = 'signed_pair' if sign else 'current'
     if sign:

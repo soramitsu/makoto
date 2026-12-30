@@ -246,7 +246,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> i32 {
                 text = t;
             }
         }
-        match write_atomic(&ctx.root.join(&f), text.as_bytes()) {
+        match super::atomic::write_source(&ctx.root, &f, text.as_bytes()) {
             Ok(()) => r.status("Kamotsu", format!("updated the recorded goal digests in {f}")),
             Err(e) => r.diagnostic(&Diagnostic::error(codes::IO, Span::DUMMY, format!("cannot rewrite {f}: {e}")), &pkg.map),
         }

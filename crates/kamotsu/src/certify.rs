@@ -17,7 +17,7 @@ use crate::native::NativeBuild;
 use crate::package::Package;
 use crate::prove::{Generated, Outcome};
 use makoto_base::Digest;
-use makoto_core::{Callee, FnId, Func, Intrinsic, ParamMode, Program, Stmt, StmtKind, Ty, TypeDef};
+use makoto_core::{Callee, FnId, Func, Intrinsic, Program, SingletonOutcomes, Stmt, StmtKind};
 use ofuda::ofuda::*;
 use ofuda::{ObligationClass, ObligationId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -273,14 +273,14 @@ pub fn examples(pkg: &Package, g: &Generated) -> Vec<ExampleRecord> {
         let uses = if e.positive { positive } else { negative };
         uses.push(ExampleUse { example, goals });
     }
+    let mut singletons = SingletonOutcomes::new(p);
     let mut out = Vec::new();
     for (i, f) in p.fns.iter().enumerate() {
         if f.intrinsic.is_some() || !f.public || f.test {
             continue;
         }
-        let id = FnId(i as u32);
         let (positive, negative) = by_callee.remove(&i).unwrap_or_default();
-        let exempt = (singleton_outcome(p, id) && negative.is_empty()).then_some(Exemption::SingletonOutcome);
+        let exempt = (negative.is_empty() && singletons.check(f)).then_some(Exemption::SingletonOutcome);
         out.push(ExampleRecord { function: f.name.to_string(), positive, negative, exempt });
     }
     if pkg.language().is_02() {
@@ -295,25 +295,37 @@ pub fn examples(pkg: &Package, g: &Generated) -> Vec<ExampleRecord> {
 /// `m::f`, whose examples are theirs, exempt only when every instance is. An impl's methods
 /// keep one record per impl. Records arrive and leave in `Program.fns` order.
 fn merge_instances(records: Vec<ExampleRecord>) -> Vec<ExampleRecord> {
-    fn source(function: &str) -> Option<String> {
-        let (module, item) = function.split_once("::")?;
-        let (name, _) = item.split_once('<')?;
-        ofuda::names::is_identifier(name).then(|| format!("{module}::{name}"))
+    fn source(function: &str) -> Option<&str> {
+        let (prefix, _) = function.split_once('<')?;
+        let (_, name) = prefix.split_once("::")?;
+        ofuda::names::is_identifier(name).then_some(prefix)
     }
+    if !records.iter().any(|r| source(&r.function).is_some()) {
+        return records;
+    }
+    // Keep arrival order, including a plain declaration that came before
+    // an instance. Short lists are cheaper to scan than to copy into a map.
+    let mut first = (records.len() > 256).then(BTreeMap::<String, usize>::new);
     let mut out: Vec<ExampleRecord> = Vec::new();
-    for r in records {
-        let Some(name) = source(&r.function) else {
-            out.push(r);
-            continue;
-        };
-        match out.iter_mut().find(|m| m.function == name) {
-            Some(m) => {
+    for mut r in records {
+        if let Some(name) = source(&r.function) {
+            let index = match &first {
+                Some(map) => map.get(name).copied(),
+                None => out.iter().position(|m| m.function == name),
+            };
+            if let Some(index) = index {
+                let m = &mut out[index];
                 m.positive.extend(r.positive);
                 m.negative.extend(r.negative);
                 m.exempt = if m.exempt.is_some() && r.exempt.is_some() && m.negative.is_empty() { m.exempt } else { None };
+                continue;
             }
-            None => out.push(ExampleRecord { function: name, ..r }),
+            r.function.truncate(name.len());
         }
+        if let Some(map) = &mut first {
+            map.entry(r.function.clone()).or_insert(out.len());
+        }
+        out.push(r);
     }
     out
 }
@@ -321,23 +333,7 @@ fn merge_instances(records: Vec<ExampleRecord>) -> Vec<ExampleRecord> {
 /// Whether the outcome carrier of `f` is statically a singleton (ch. 02 §10.2): its result
 /// type is a singleton and every `&mut` parameter's referent type is too.
 pub fn singleton_outcome(p: &Program, f: FnId) -> bool {
-    let func = p.func(f);
-    singleton(p, &func.ret)
-        && func.params.iter().filter(|x| x.mode == ParamMode::RefMut).all(|x| singleton(p, &func.locals[x.local.index()].ty))
-}
-
-fn singleton(p: &Program, t: &Ty) -> bool {
-    match t {
-        Ty::Unit => true,
-        Ty::Array(_, 0) => true,
-        Ty::Struct(id) => match p.ty(*id) {
-            TypeDef::Struct(s) => s.fields.iter().all(|fd| singleton(p, &fd.ty)),
-            _ => false,
-        },
-        Ty::Enum(id) => matches!(p.ty(*id), TypeDef::Enum(e)
-            if e.variants.len() == 1 && e.payload(0).iter().all(|t| singleton(p, t))),
-        _ => false,
-    }
+    SingletonOutcomes::new(p).check(p.func(f))
 }
 
 /// Fill the replay part from the outcomes (one per obligation, in order): statuses, selected
@@ -382,25 +378,13 @@ pub fn apply_rebuild(o: &mut Ofuda, bytes: &[u8], native: Option<&NativeBuild>, 
 /// checks every obligation and the complete assumption ledger. An example authored only
 /// by a downstream consumer cannot satisfy a library's own example requirements.
 pub fn package_verdict(pkg: &Package, o: &Ofuda, facts: &ofuda::Facts) -> ofuda::Verdict {
-    reviewed_package_verdict(pkg, o, facts, &BTreeSet::new())
+    reviewed_package_verdict(pkg, &ofuda::policy::Reviewed::new(o, facts, &BTreeSet::new()))
 }
 
-pub(crate) fn reviewed_package_verdict(pkg: &Package, o: &Ofuda, facts: &ofuda::Facts, signed: &BTreeSet<String>) -> ofuda::Verdict {
-    let mut verdict = ofuda::policy::evaluate_reviewed(&pkg.policy(), o, facts, signed);
+pub(crate) fn reviewed_package_verdict(pkg: &Package, reviewed: &ofuda::policy::Reviewed<'_>) -> ofuda::Verdict {
+    let mut verdict = reviewed.evaluate(&pkg.policy());
     for (name, dep) in &pkg.dependencies {
-        let (outside, examples) = scope_specification(&dep.modules, &facts.public_fns_outside_spec_files, &o.examples);
-        let mut scope = o.clone();
-        scope.capabilities = dep.capabilities.clone();
-        scope.examples = examples;
-        // [0.2] A dependency's `allow_partial` governs the partial functions of its own modules.
-        if let Some(s) = scope.services.as_mut() {
-            s.partial.retain(|f| f.split_once("::").is_some_and(|(module, _)| dep.modules.contains(module)));
-        }
-        let scoped_facts = ofuda::Facts {
-            public_fns_outside_spec_files: outside,
-            rebuild: facts.rebuild,
-        };
-        for mut reason in ofuda::policy::evaluate_reviewed(&dep.policy, &scope, &scoped_facts, signed).reasons {
+        for mut reason in reviewed.dependency(&dep.policy, &dep.capabilities, &dep.modules).reasons {
             reason.message = format!("dependency `{name}`: {}", reason.message);
             verdict.reasons.push(reason);
             verdict.pass = false;
@@ -418,31 +402,15 @@ pub(crate) fn source_specification_reasons(pkg: &Package, g: &Generated) -> Vec<
 pub(crate) fn scoped_specification_reasons(
     pkg: &Package, outside: &BTreeSet<String>, examples: &[ExampleRecord], proved: &BTreeSet<&str>,
 ) -> Vec<ofuda::policy::Reason> {
-    let reasons = ofuda::policy::specification_reasons;
-    let mut out = reasons(&pkg.policy(), outside, examples, proved);
+    let reasons = ofuda::policy::scoped_specification_reasons;
+    let mut out = reasons(&pkg.policy(), outside, examples, proved, None);
     for (name, dep) in &pkg.dependencies {
-        let (outside, examples) = scope_specification(&dep.modules, outside, examples);
-        out.extend(reasons(&dep.policy, &outside, &examples, proved).into_iter().map(|mut reason| {
+        out.extend(reasons(&dep.policy, outside, examples, proved, Some(&dep.modules)).into_iter().map(|mut reason| {
             reason.message = format!("dependency `{name}`: {}", reason.message);
             reason
         }));
     }
     out
-}
-
-fn scope_specification(
-    modules: &BTreeSet<String>,
-    outside: &BTreeSet<String>,
-    examples: &[ExampleRecord],
-) -> (BTreeSet<String>, Vec<ExampleRecord>) {
-    let belongs = |qualified: &str| qualified.split_once("::").is_some_and(|(module, _)| modules.contains(module));
-    let outside = outside.iter().filter(|f| belongs(f)).cloned().collect();
-    let examples = examples.iter().filter(|e| belongs(&e.function)).cloned().map(|mut e| {
-        e.positive.retain(|u| belongs(&u.example));
-        e.negative.retain(|u| belongs(&u.example));
-        e
-    }).collect();
-    (outside, examples)
 }
 
 /// Record the package policy's digest and verdict.
@@ -465,6 +433,40 @@ pub(crate) fn public_fns_outside_spec_files(pkg: &Package) -> BTreeSet<String> {
 #[cfg(test)]
 mod services_tests {
     use super::*;
+    use makoto_core::Ty;
+
+    #[test]
+    fn interleaved_instances_merge_in_source_order_and_keep_impls_separate() {
+        let record = |name: &str, example: &str| ExampleRecord {
+            function: name.into(),
+            positive: vec![ExampleUse { example: example.into(), goals: vec![] }],
+            negative: vec![],
+            exempt: Some(Exemption::SingletonOutcome),
+        };
+        let mut last = record("m::f<B>", "last");
+        last.exempt = None;
+        let records = vec![
+            record("m::f<A>", "first"),
+            record("m::<T as Trait>::f", "method"),
+            record("m::plain", "plain"),
+            record("m::plain<A>", "instance"),
+            record("m::f<C>", "middle"),
+            last,
+        ];
+        let merged = merge_instances(records.clone());
+        let mut indexed = records;
+        indexed.extend((0..256).map(|i| record(&format!("m::g{i}<T>"), "other")));
+        let many = merge_instances(indexed);
+        assert_eq!(&many[..merged.len()], merged);
+        assert_eq!(many.len(), merged.len() + 256);
+        assert_eq!(merged.iter().map(|r| r.function.as_str()).collect::<Vec<_>>(), ["m::f", "m::<T as Trait>::f", "m::plain"]);
+        let uses = |i: usize| merged[i].positive.iter().map(|u| u.example.as_str()).collect::<Vec<_>>();
+        assert_eq!(uses(0), ["first", "middle", "last"]);
+        assert!(merged[0].exempt.is_none());
+        assert_eq!(uses(1), ["method"]);
+        assert_eq!(uses(2), ["plain", "instance"]);
+        assert!(merged[2].exempt.is_some());
+    }
 
     #[test]
     fn transfer_examples_retain_polarity_and_goal_order() {

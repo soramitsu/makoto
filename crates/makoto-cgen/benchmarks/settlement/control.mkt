@@ -1,0 +1,82 @@
+// Runtime control for the settlement contract. The narrow cases deliberately
+// multiply before widening, so the operation itself has a 64-bit result.
+fn total(unit_price: u64, quantity: u64, narrow: bool, wrapping: bool) -> u128 {
+    if narrow {
+        if wrapping { return (unit_price *% quantity) as u128; }
+        return (unit_price * quantity) as u128;
+    }
+    if wrapping { return (unit_price as u128) *% (quantity as u128); }
+    return (unit_price as u128) * (quantity as u128);
+}
+
+fn factor(index: usize) -> Option<u64> uses env {
+    let mut text: [u8; 4096] = [0; 4096];
+    let size = os_arg(index, &mut text);
+    if size <= 0 { return None; }
+    let len = size as usize;
+    let mut i = 0usize;
+    if text[0] == 43 { i = 1; }
+    if i == len { return None; }
+    let mut value = 0u128;
+    while i < len
+        invariant value <= 18446744073709551615
+        decreases len - i
+    {
+        let c = text[i];
+        if c < 48 || c > 57 { return None; }
+        value = value * 10 + ((c - 48) as u128);
+        if value > 18446744073709551615 { return None; }
+        i = i + 1;
+    }
+    return Some(value as u64);
+}
+
+fn flag(index: usize, name: &[u8]) -> bool uses env {
+    let mut text: [u8; 16] = [0; 16];
+    let size = os_arg(index, &mut text);
+    if size < 0 || size as usize != name.len() { return false; }
+    for i in 0usize..name.len() {
+        if text[i] != name[i] { return false; }
+    }
+    return true;
+}
+
+fn payment() -> Option<u128> uses env {
+    let unit_price = factor(1)?;
+    let quantity = factor(2)?;
+    let mut i = 3usize;
+    let narrow = flag(i, b"--narrow");
+    if narrow { i = i + 1; }
+    let wrapping = flag(i, b"--wrapping");
+    if wrapping { i = i + 1; }
+    let mut probe: [u8; 1] = [0; 1];
+    if os_arg(i, &mut probe) != -2 { return None; }
+    return Some(total(unit_price, quantity, narrow, wrapping));
+}
+
+fn print_total(value: u128) uses io {
+    // A u128 fits in 39 decimal digits followed by LF.
+    let mut text: [u8; 40] = [0; 40];
+    let mut i = 39usize;
+    text[i] = 10;
+    let mut n = value;
+    while i > 0
+        decreases i
+    {
+        i = i - 1;
+        text[i] = 48 + ((n % 10) as u8);
+        n = n / 10;
+        if n == 0 { break; }
+    }
+    print_bytes(&text[i..40]);
+}
+
+fn main() -> u8 uses env, io {
+    match payment() {
+        Some(value) => { print_total(value); return 0; },
+        None => {
+            eprint_bytes(b"usage: control UNIT_PRICE QUANTITY [--narrow] [--wrapping]\n");
+            return 2;
+        },
+    }
+}

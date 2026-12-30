@@ -40,7 +40,7 @@ pub use exec::*;
 pub use spec::*;
 pub use ty::*;
 
-use makoto_base::{digest, to_canonical, CanonError, Digest, DigestKind, Span};
+use makoto_base::{canon::append_canonical, digest, CanonError, Digest, DigestKind, Span};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -159,8 +159,48 @@ impl Program {
 
     /// The canonical serialization (ch. 03 §5).
     pub fn to_canonical_json(&self) -> Result<String, CanonError> {
-        let value = serde_json::to_value(self).expect("Core serializes to JSON");
-        to_canonical(&value)
+        // Keep only one table row's JSON tree alive alongside the output.
+        // Nested fields, scalar escaping and integer checks use the same
+        // canonical encoder as a whole-program serde value.
+        fn record(out: &mut String, row: &impl Serialize) -> Result<(), CanonError> {
+            let value = serde_json::to_value(row).map_err(|e| CanonError::Syntax(e.to_string()))?;
+            append_canonical(out, &value)
+        }
+
+        fn table(out: &mut String, rows: &[impl Serialize]) -> Result<(), CanonError> {
+            out.push('[');
+            for (i, row) in rows.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                record(out, row)?;
+            }
+            out.push(']');
+            Ok(())
+        }
+
+        // Exhaustive so a new Program field requires updating the key order here.
+        let Program { consts, entry, examples, files, fns, lemmas, package, spec_fns, types } = self;
+        let mut out = String::from(r#"{"consts":"#);
+        table(&mut out, consts)?;
+        out.push_str(r#","entry":"#);
+        record(&mut out, entry)?;
+        out.push_str(r#","examples":"#);
+        table(&mut out, examples)?;
+        out.push_str(r#","files":"#);
+        table(&mut out, files)?;
+        out.push_str(r#","fns":"#);
+        table(&mut out, fns)?;
+        out.push_str(r#","lemmas":"#);
+        table(&mut out, lemmas)?;
+        out.push_str(r#","package":"#);
+        record(&mut out, package)?;
+        out.push_str(r#","spec_fns":"#);
+        table(&mut out, spec_fns)?;
+        out.push_str(r#","types":"#);
+        table(&mut out, types)?;
+        out.push('}');
+        Ok(out)
     }
 
     /// The Core digest recorded in an Ofuda.

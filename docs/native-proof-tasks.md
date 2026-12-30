@@ -19902,18 +19902,16 @@ against the first frozen checked build completed 200,000 requests on
 after warm-up differed by 48 KiB. This uses the local conformance
 oracles and a checked build.
 
-The [Rust writer comparison](../scripts/check-services-json-rust.py)
-builds the actual Kasumi literal writer at `ec0e5db0` with its vendored
-serde_json 1.0.151 and the receipt and audit functions from Niue Payments
-at `d3111b81`. It takes those Git objects from the local repositories
-without using any working-tree edits. Use Python 3.12 and Rust 1.94.1
-with the [locked Rust dependencies](../scripts/services-json-rust/reference.lock)
-available offline. Supply a new path for the report.
+The original comparison used the Kasumi literal writer at `ec0e5db0` with
+its vendored serde_json 1.0.151 and the receipt and audit functions from
+Niue Payments at `d3111b81`. The [self-hosted comparison](../scripts/check-services-json.py)
+now checks the library against an [independent Makoto model](../scripts/services-json/reference.mkt).
+Use Python 3.12, a C11 compiler and a [bootstrapped seed](../selfhost/README.md#start-without-rust).
 
 ```sh
-python3.12 -IB scripts/services-json-rust/test_reference.py
-RUSTUP_TOOLCHAIN=1.94.1 python3.12 -IB scripts/check-services-json-rust.py \
-  --kasumi ../kasumi --niue-payments ../niue-payments --report "$work/writers.json"
+work=$(mktemp -d)
+python3.12 -IB scripts/services-json/test_reference.py
+python3.12 -IB scripts/check-services-json.py --report "$work/writers.json"
 ```
 
 The direct comparisons on Apple ARM64 use the same 1,259 documents
@@ -19923,7 +19921,7 @@ reader tests check valid replies, difference attribution, missing and
 extra lines, changed output, canonical input flags and error codes.
 An allocation failure cannot count as agreement on malformed JSON.
 
-| Rust writer | Identical output | Both refused | Only Makoto refused |
+| Service writer | Identical output | Both refused | Only library refused |
 | --- | ---: | ---: | ---: |
 | Kasumi literal | 711 | 453 | 95 |
 | Niue audit | 711 | 453 | 95 |
@@ -19935,21 +19933,21 @@ duplicate keys. Rust's generic `Value` has already collapsed them.
 The receipt writer additionally accepted documents that Makoto refused
 for duplicate keys (24), integer range (48) or a floating number (4).
 These counts use the first Makoto error for each comparison. The
-script pins the corpus and every differing document, error offset and
-Rust output digest. Add `--require-parity` to require zero differences.
+script pins the corpus, complete reference output and every differing
+document, error offset and output digest. Add `--require-parity` to require zero differences.
 That gate remains open. The comparison uses generic JSON values.
 The separate [typed browser receipt comparison](services-niue-receipts.md)
-uses Niue's two checked Serde declarations and compares only the
+models Niue's two Serde declarations and compares only the
 published payload. All 150 cases agreed. The two implementations produced
 18 identical payloads, refused 122 inputs in the typed reader and rejected
-10 more at the browser-safe writer limit. The Makoto application replayed
+10 more at the browser-safe writer limit. The historical checked build replayed
 2,517 obligations. Two clean exports produced byte-identical executables.
+The self-hosted comparisons exercise serialization only.
 Neither signature verification nor business validation is covered here.
 
 ```sh
-RUSTUP_TOOLCHAIN=1.94.1 CARGO_BUILD_JOBS=1 KAMOTSU_JOBS=1 \
-  python3.12 -IB scripts/check-services-json-receipt.py \
-  --kamotsu target/release/kamotsu --report "$work/typed.json"
+python3.12 -IB scripts/check-services-json-receipt.py \
+  --niue-payments ../niue-payments --report "$work/typed.json"
 ```
 
 For Linux use the [two recipe commands](../examples/0.2/DEFINITION-OF-DONE.md#linux-reproduction).
@@ -21418,12 +21416,36 @@ and 1.265. Each timed sample performed 65,536 quotient/remainder pairs.
 Heavy load affected wall time. These measurements cover the helpers at a
 shared C ABI, without the rest of an application.
 
+The [self-hosted driver](../crates/makoto-cgen/benchmarks/wide_division.mkt)
+now compares the same two C fixtures with the seed compiler's unsigned
+division and remainder. It checks all 28,672 quotient and remainder pairs
+before timing their distributions. Each answer must have a remainder below
+the divisor and reconstruct the dividend with checked arithmetic. One warmup
+precedes 18 trials in all six orders. Each trial checks both wrapping sums.
+The launcher binds the three functions through one C calling convention
+and reads thread CPU and monotonic clocks. It verifies the fixture bytes and
+compares the current helper with the legacy emitter while that source exists.
+
+After [bootstrapping](../selfhost/README.md#start-without-rust), run the
+following commands on macOS or Linux with Clang and `nm`. The launcher
+also accepts `--seed PATH` to select the compiler for a run or check its
+digest when replaying a new report. The report reader recognizes the old driver's
+digest and flags so historical Rust comparisons keep their original labels.
+New reports use `selfhost` for the third kernel. Timings are unsigned.
+
+```sh
+bench=crates/makoto-cgen/benchmarks/wide_division.py
+python3 -B "$bench" --check
+python3 -B "$bench" > division.json
+python3 -B "$bench" --report division.json
+```
+
 The [frozen NiuePay run](../crates/makoto-cgen/benchmarks/reconciliation/delta.md#matched-rust-rerun-on-16-december-2026)
 passed 7/9 elapsed comparisons. Maintenance and full-width carries remain
 open. Replays now reject reused timing blocks across workloads and Rust
 controls. The 30 timing tests and 49 archived grouped comparisons passed.
 
-Use Lean 4.30.0 and a checkout containing the benchmark's baseline commit.
+The remaining legacy qualification commands use Lean 4.30.0.
 
 ```sh
 cargo test --locked --offline -p makoto-cgen --lib -- wide_ int128::tests
@@ -21431,9 +21453,6 @@ cargo test --locked --offline -p harae --lib
 cargo test --locked --offline -p kamotsu --bin kamotsu -- deny_division
 bash formal/lean/audit/NativeProof/wide_division.sh --mutations
 bench=crates/makoto-cgen/benchmarks
-python3.12 -OB "$bench/wide_division.py" --check
-python3.12 -OB "$bench/wide_division.py" > division.json
-python3.12 -OB "$bench/wide_division.py" --report division.json
 for suite in paired_stats projection_stats seed_timing; do
   python3.12 -OB "$bench/reconciliation/${suite}_test.py"
 done
@@ -22547,8 +22566,9 @@ python3.12 -OB formal/native/wide_division_arm.py --lean-bin "$LEAN_BIN" --mutat
 ```
 
 The separate [wide helper audit](../formal/native/wide_division_arm.py)
-links two fresh Darwin ARM64 test libraries from the emitted helper
-source. The unsigned pair has 38 wrapper and 164 callee instructions.
+links two fresh Darwin ARM64 test libraries from the
+[pinned emitted helper](../crates/makoto-cgen/benchmarks/wide_division_current.c).
+The unsigned pair has 38 wrapper and 164 callee instructions.
 The signed pair has 38 and 180. Each has three wrapper paths and five
 quotient paths. Lean and leanchecker checked 21 arithmetic reports, ten
 [dispatch and result theorems](../formal/lean/audit/WideDivisionArm.lean),
@@ -34216,8 +34236,7 @@ python -B scripts/check-windows-release.py target/release/kamotsu.exe $arch --pr
 $env:KAMOTSU = (Resolve-Path target/release/kamotsu.exe).Path
 python -B formal/native/windows/scheduler.py native-io --architecture $arch --inputs target/windows-inputs/$arch
 & ./formal/native/windows/sdk_cases/run.ps1 -Architecture $arch
-rustc --edition 2021 -O formal/native/windows/byte_order.rs -o target/byte_order.exe
-./target/byte_order.exe
+& "$env:ProgramFiles/Git/bin/bash.exe" formal/native/windows/byte_order.sh --windows $arch
 ```
 
 The earlier gate on the frozen x86-64 console compiler replayed 339/339

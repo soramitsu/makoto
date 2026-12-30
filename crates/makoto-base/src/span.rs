@@ -109,6 +109,11 @@ impl SourceFile {
         LineCol { line: line as u32 + 1, col: count.saturating_add(1) }
     }
 
+    /// True when the ASCII check at construction covered the entire file.
+    pub(crate) fn columns_are_bytes(&self) -> bool {
+        self.columns.is_none() && self.text.len() <= u32::MAX as usize
+    }
+
     pub(crate) fn line_start(&self, line: u32) -> usize {
         let i = (line as usize).saturating_sub(1);
         self.line_starts.get(i).map_or(self.text.len(), |&start| start as usize)

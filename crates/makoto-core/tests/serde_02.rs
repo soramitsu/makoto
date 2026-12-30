@@ -308,8 +308,8 @@ fn specification_terms() {
 fn whole_program_with_every_new_node() {
     // One program that holds a node of each new kind, as a smoke test of nesting.
     let p = Program {
-        package: "p".into(),
-        files: vec!["src/main.mkt".into()],
+        package: "東京\\p".into(),
+        files: vec!["src/main.mkt".into(), "src/\"一\n\u{1}🌱.mkt".into()],
         types: vec![TypeDef::Enum(EnumDef {
             name: QName::new("main", "E"),
             variants: vec!["A".into(), "B".into()],
@@ -336,5 +336,9 @@ fn whole_program_with_every_new_node() {
         entry: None,
     };
     let text = rt(&p);
+    // rt uses the complete derived serde representation independently of
+    // the record-by-record encoder, including empty tables and a null entry.
+    assert_eq!(p.to_canonical_json().unwrap(), text);
+    assert_eq!(p.digest().unwrap(), makoto_base::digest(makoto_base::DigestKind::Core, text.as_bytes()));
     assert_eq!(p.digest().unwrap(), Program::digest(&decode::<Program>(&text)).unwrap());
 }

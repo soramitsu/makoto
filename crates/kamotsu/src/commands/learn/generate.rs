@@ -41,12 +41,8 @@ impl Addition {
     pub(super) fn append(&self, source: &Snapshot, target: &QName) -> Result<Snapshot, String> {
         let implementation = format!("src/{}.mkt", target.module);
         let spec = format!("src/{}.spec.mkt", target.module);
-        let mut files: std::collections::BTreeMap<_, _> = source
-            .paths()
-            .map(|path| (path.to_owned(), source.get(path).unwrap().to_vec()))
-            .collect();
-        for (path, text) in [(implementation, &self.implementation), (spec, &self.spec)] {
-            let file = files.entry(path).or_default();
+        let edits = [(implementation, &self.implementation), (spec, &self.spec)].map(|(path, text)| {
+            let mut file = source.get(&path).unwrap_or_default().to_vec();
             if !file.is_empty() {
                 if !file.ends_with(b"\n") {
                     file.push(b'\n');
@@ -55,8 +51,9 @@ impl Addition {
             }
             file.extend_from_slice(text.trim_end().as_bytes());
             file.push(b'\n');
-        }
-        Snapshot::from_files(files, None)
+            (path, file)
+        });
+        super::candidate_snapshot(source, edits)
             .map_err(|_| "invalid source inventory for generated function".into())
     }
 }

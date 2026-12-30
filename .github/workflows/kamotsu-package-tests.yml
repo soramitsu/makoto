@@ -589,8 +589,8 @@ on:
       - 'scripts/check-services-frameworks.py'
       - 'scripts/check-services-glibc.py'
       - 'scripts/check-services-json-receipt.py'
-      - 'scripts/check-services-json-rust.py'
-      - 'scripts/services-json-rust/**'
+      - 'scripts/check-services-json.py'
+      - 'scripts/services-json/**'
       - 'scripts/check-services-linux.py'
       - 'scripts/service_releases.py'
       - 'scripts/check-windows-signed-services.py'
@@ -648,6 +648,40 @@ jobs:
           sh selfhost/bootstrap.sh --snapshot
           gzip -dc selfhost/seed.c.gz | cmp - target/selfhost/makoto-seed.c
           sh selfhost/kit.sh
+      - name: Check payment width, UTF-8 and CRCs with the self-hosted compiler
+        run: |
+          export PATH=/usr/bin:/bin
+          python3 crates/makoto-cgen/benchmarks/settlement/run.py
+          python3 examples/norito/conformance/utf8.py
+          python3 examples/norito/conformance/utf8.py --portable
+          sh selfhost/maintainer/kernel-test.sh
+      - name: Check wide division and replay its self-hosted benchmark report
+        run: |
+          export PATH=/usr/bin:/bin
+          bench=crates/makoto-cgen/benchmarks/wide_division.py
+          python3 -B "$bench" --check
+          python3 -B "$bench" > "$RUNNER_TEMP/division.json"
+          python3 -B "$bench" --report "$RUNNER_TEMP/division.json" --seed target/selfhost/makoto-seed
+      - name: Regenerate and exercise the Makoto byte order control
+        run: PATH=/usr/bin:/bin sh formal/native/windows/byte_order.sh
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Check service JSON with self-hosted Makoto
+        run: |
+          python=$(command -v python3)
+          export PATH=/usr/bin:/bin
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          sh scripts/services-json/build.sh "$PWD/target/selfhost/makoto-seed" "$work" tests
+          "$python" -IB scripts/services-json/test_reference.py
+          "$python" -IB scripts/services-json/test_receipt.py
+          "$python" -IB scripts/check-services-json.py
+      - name: Compare Norito frames and literals with self-hosted Makoto
+        run: |
+          python=$(command -v python3)
+          export PATH=/usr/bin:/bin
+          "$python" -IB examples/norito/conformance/compare.py
 
   package-tests:
     if: github.event_name != 'workflow_dispatch'
@@ -664,10 +698,6 @@ jobs:
         with:
           python-version: '3.13'
       - run: rustup toolchain install 1.94.1 --profile minimal
-      - name: Reject malformed JSON writer replies
-        run: |
-          python3 -IB scripts/services-json-rust/test_reference.py
-          python3 -IB scripts/services-json-rust/test_receipt.py
       - &pinned_libraries
         name: Fetch and verify the pinned generator and services libraries
         working-directory: libraries
@@ -1467,7 +1497,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Cannot run $tool" }
           }
       - run: cargo build --release --locked -p kamotsu -p makotoc
-      - name: Compare Windows declarations with the SDK and test native byte order
+      - name: Compare Windows declarations with the SDK and check scheduler objects
         env:
           KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
         run: |
@@ -1476,9 +1506,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Windows clock object comparison failed" }
           python -B formal/native/windows/scheduler.py machine --architecture ${{ matrix.arch }}
           if ($LASTEXITCODE -ne 0) { throw "Windows worker yield object comparison failed" }
-          rustc --edition 2021 -O formal/native/windows/byte_order.rs -o "$env:RUNNER_TEMP/byte_order.exe"
-          if ($LASTEXITCODE -ne 0) { throw "Cannot build byte order control" }
-          & "$env:RUNNER_TEMP/byte_order.exe"
+      - name: Check the native Windows byte order instruction
+        shell: bash
+        run: sh formal/native/windows/byte_order.sh --windows ${{ matrix.arch }}
       - name: Exercise scheduler histories, file publication and COFF readers
         shell: bash
         env:
@@ -1490,8 +1520,11 @@ jobs:
         run: python -B -m unittest discover -s formal/native/windows -p '*_tests.py'
       - name: Run workspace unit tests on native Windows
         run: cargo unit --release
-      - name: Compare generated C with the interpreter and reference CRCs on Windows
-        run: cargo test --release --locked -p makoto-cgen --test behavior --test crc16_kernel --test crc64_kernel
+      - name: Check UTF-8 allocation boundaries and reference CRCs on native Windows
+        shell: bash
+        run: sh selfhost/maintainer/kernel-test.sh --windows ${{ matrix.arch }}
+      - name: Compare generated C with the interpreter on Windows
+        run: cargo test --release --locked -p makoto-cgen --test behavior
       - run: cargo test --release --locked -p makoto-cgen --lib both_windows_images_are_reproducible_and_restrict_imports -- --ignored
       - run: cargo test --release --locked -p makoto-cgen --lib windows_emitted_harness_dispatches_only_valid_selectors -- --ignored
       - name: Check the freestanding Windows services ABI and link closure

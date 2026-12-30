@@ -1,0 +1,218 @@
+// Differential test for the public range validator. The reference decodes
+// scalar values independently of the library's byte masks and block rules.
+mod simdutf8;
+
+fn scalar_utf8(data: &[u8], start: usize, end: usize) -> bool {
+    if start > end || end > data.len() { return false; }
+    let mut remaining: usize = 0;
+    let mut code: u64 = 0;
+    let mut minimum: u64 = 0;
+    for i in start..end {
+        let b = data[i];
+        if remaining > 0 {
+            if b < 128 || b >= 192 { return false; }
+            code = code * 64 + ((b - 128) as u64);
+            remaining -= 1;
+            if remaining == 0 && (code < minimum || code > 0x10ffff
+                || (code >= 0xd800 && code <= 0xdfff)) {
+                return false;
+            }
+        } else if b >= 128 {
+            if b < 192 || b >= 248 { return false; }
+            remaining = if b < 224 { 1 } else if b < 240 { 2 } else { 3 };
+            minimum = if remaining == 1 { 128 } else if remaining == 2 { 2048 } else { 65536 };
+            let mask: u64 = if remaining == 1 { 31 } else if remaining == 2 { 15 } else { 7 };
+            code = (b as u64) & mask;
+        }
+    }
+    remaining == 0
+}
+
+fn check(data: &[u8], start: usize, end: usize) uses io {
+    let expected = scalar_utf8(&data, start, end);
+    let actual = simdutf8::valid_utf8(&data, start, end);
+    if actual != expected {
+        print_str("UTF-8 mismatch at ");
+        print_uint(start as u64);
+        print_str("..");
+        print_uint(end as u64);
+        print_str(" in");
+        for i in 0..data.len() {
+            print_str(" ");
+            print_uint(data[i] as u64);
+        }
+        println();
+        assert actual == expected;
+    }
+}
+
+// Place the packed byte string at each position around a block boundary.
+// Check every prefix, including empty and complete, and the full ASCII tail.
+fn boundaries() -> usize uses io {
+    let blocks = [16usize, 32, 48, 64, 80, 128, 192, 256];
+    let cases = [0x61u64, 0xc280, 0xdfbf, 0xe0a080, 0xed9fbf, 0xf0908080,
+        0xf48fbfbf, 0x80, 0xc1bf, 0xe09fbf, 0xeda080, 0xf08fbfbf, 0xf4908080,
+        0xf5808080, 0xc2d080, 0xf090c280, 0xff];
+    let mut data = [46u8; 288];
+    let mut count: usize = 0;
+    for block in 0..blocks.len() {
+        for start in 0usize..16 {
+            let boundary = start + blocks[block];
+            for at in boundary - 4..boundary + 3 {
+                for k in 0..cases.len() {
+                    let mut value = cases[k];
+                    let width: usize = if value <= 255 { 1 } else if value <= 65535 { 2 }
+                        else if value <= 0xffffff { 3 } else { 4 };
+                    let mut j = width;
+                    while j > 0
+                        decreases j
+                    {
+                        j -= 1;
+                        data[at + j] = (value & 255) as u8;
+                        value = value >> 8;
+                    }
+                    check(&data, start, data.len());
+                    count += 1;
+                    for cut in at..at + width + 1 {
+                        check(&data, start, cut);
+                        count += 1;
+                    }
+                    for pos in at..at + width { data[pos] = 46; }
+                }
+            }
+        }
+    }
+    count
+}
+
+fn encode(out: &mut [u8], code: u64) -> usize {
+    if code < 128 {
+        out[0] = code as u8;
+        return 1;
+    }
+    let n: usize = if code < 2048 { 2 } else if code < 65536 { 3 } else { 4 };
+    let mut rest = code;
+    let mut i = n;
+    while i > 1
+        decreases i
+    {
+        i -= 1;
+        out[i] = (128 + (rest & 63)) as u8;
+        rest = rest >> 6;
+    }
+    let prefix: u64 = if n == 2 { 192 } else if n == 3 { 224 } else { 240 };
+    out[0] = (prefix + rest) as u8;
+    n
+}
+
+fn phased(data: &mut [u8], single: &[u8]) -> usize uses io {
+    let mut count: usize = 0;
+    for at in 24usize..32 {
+        for i in 0..single.len() { data[at + i] = single[i]; }
+        check(&data, 0, data.len());
+        count += 1;
+        for off in 1usize..single.len() {
+            data[at + off] = 127;
+            check(&data, 0, data.len());
+            data[at + off] = single[off];
+            check(&data, 0, at + off);
+            count += 2;
+        }
+        for j in 0..single.len() { data[at + j] = 46; }
+    }
+    count
+}
+
+// Complete the declared width so truncation cannot mask an illegal second byte.
+fn lead_pairs(data: &mut [u8]) -> usize uses io {
+    let mut count: usize = 0;
+    for pair in 0usize..65536 {
+        let lead = (pair / 256) as u8;
+        for at in 16usize..24 {
+            data[at] = lead;
+            data[at + 1] = (pair % 256) as u8;
+            if lead >= 224 { data[at + 2] = 128; }
+            if lead >= 240 { data[at + 3] = 128; }
+            check(&data, 0, data.len());
+            count += 1;
+            data[at] = 46;
+            data[at + 1] = 46;
+            data[at + 2] = 46;
+            data[at + 3] = 46;
+        }
+    }
+    count
+}
+
+fn ranges(data: &mut [u8]) uses io {
+    let last: usize = 0xffffffffffffffff;
+    check(&data, last, last);
+    check(&data, 0, last);
+    check(&data, last, 0);
+    let mut seed: u64 = 42;
+    for n in 0usize..32768 {
+        for i in 0..data.len() {
+            seed = seed ^ (seed <<% 13);
+            seed = seed ^ (seed >> 7);
+            seed = seed ^ (seed <<% 17);
+            data[i] = (seed & 255) as u8;
+        }
+        check(&data, ((seed >> 8) % 42) as usize, (seed % 42) as usize);
+    }
+}
+
+// Keep direct library coverage even when check() is bound to a native kernel.
+fn source_examples() {
+    let mut data = [46u8; 32];
+    data[0] = 195;
+    data[1] = 169;
+    data[15] = 240;
+    data[16] = 159;
+    data[17] = 144;
+    data[18] = 177;
+    assert simdutf8::valid_utf8(&data, 0, 0);
+    assert simdutf8::valid_utf8(&data, 0, 2);
+    assert simdutf8::valid_utf8(&data, 0, data.len());
+    assert !simdutf8::valid_utf8(&data, 1, data.len());
+    assert !simdutf8::valid_utf8(&data, 0, 18);
+    data[16] = 128;
+    assert !simdutf8::valid_utf8(&data, 0, data.len());
+}
+
+fn main() uses io {
+    source_examples();
+    let blocks = boundaries();
+    let mut data = [46u8; 40];
+    // Force the word path before the target code point at every alignment.
+    data[0] = 195;
+    data[1] = 169;
+    let mut single = [0u8; 4];
+    let mut scalars: usize = 0;
+    let mut frames: usize = 0;
+    let mut code: u64 = 0;
+    while code <= 0x10ffff
+        decreases 0x110000 - code
+    {
+        if code < 0xd800 || code > 0xdfff {
+            let n = encode(&mut single, code);
+            assert scalar_utf8(&single, 0, n);
+            check(&single[0..n], 0, n);
+            frames += phased(&mut data, &single[0..n]);
+            scalars += 1;
+        }
+        code += 1;
+    }
+    let pairs = lead_pairs(&mut data);
+    ranges(&mut data);
+    assert scalars == 1112064 && frames == 61224960 && pairs == 524288 && blocks == 73472;
+    print_str("Passed ");
+    print_uint(scalars as u64);
+    print_str(" Unicode scalars, ");
+    print_uint(frames as u64);
+    print_str(" valid/corrupted/truncated phased cases, ");
+    print_uint(pairs as u64);
+    print_str(" lead/second-byte cases, ");
+    print_uint(blocks as u64);
+    print_str(" aligned/misaligned block-boundary cases and 32768 seeded byte ranges");
+    println();
+}

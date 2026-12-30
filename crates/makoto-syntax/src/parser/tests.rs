@@ -272,3 +272,36 @@ fn a_depth_error_does_not_discard_neighboring_expressions() {
         );
     }
 }
+
+#[test]
+fn long_binder_lists_report_each_repeated_name_in_source_order() {
+    let names = (0..2048).map(|i| format!("x{i}: int")).collect::<Vec<_>>().join(", ");
+    let src = format!("spec fn p() -> bool {{ forall |{names}, x0: int, x2047 in 0..1, x0: int| true }}");
+    let parsed = parse(FileId(3), Some(FileRole::Spec), &src);
+    let duplicates = parsed.diags.iter().map(|d| {
+        assert_eq!(d.code, codes::DUPLICATE_BINDER);
+        &src[d.span.lo as usize..d.span.hi as usize]
+    }).collect::<Vec<_>>();
+    assert_eq!(duplicates, ["x0", "x2047", "x0"]);
+}
+
+#[test]
+fn repeated_attributes_keep_error_precedence_and_earlier_arguments() {
+    let src = "#[derive(Copy, Copy, Other, Eq)] #[derive(Clone, Eq, Copy)] #[derive(Clone)] struct S {}";
+    let parsed = parse(FileId(3), Some(FileRole::Impl), src);
+    let ds = parsed.diags.into_vec();
+    assert_eq!(ds.len(), 3);
+    assert_eq!(ds[0].code, Unsupported::Macros.code());
+    assert_eq!(&src[ds[0].span.lo as usize..ds[0].span.hi as usize], "Other");
+    assert_eq!(ds[1].message, "`Eq` is derived twice");
+    assert_eq!(ds[2].message, "`Clone` is derived twice");
+
+    let src = r#"#[contract_cases("x")] #[contract_cases("y")] #[contract_model("z")] #[contract_cases("k")] fn f() {}"#;
+    let parsed = parse(FileId(3), Some(FileRole::Impl), src);
+    let ds = parsed.diags.into_vec();
+    assert_eq!(ds.len(), 3);
+    assert_eq!(ds[0].message, "duplicate attribute `contract_cases`");
+    for d in &ds[1..] {
+        assert_eq!(d.message, "a function cannot declare both contract cases and a contract model");
+    }
+}

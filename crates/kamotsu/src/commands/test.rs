@@ -9,6 +9,7 @@ use super::{exit_for, Ctx, FAILURE, SUCCESS};
 use crate::codes;
 use crate::native::harness;
 use crate::package::Package;
+use crate::report::Format;
 use makoto_base::{Diagnostic, Span};
 use makoto_core::{Func, LocalOrigin, Program, TypeDef};
 use makoto_interp::{ExampleDifference, Interpreter, Outcome, SpecValue, Verdict};
@@ -41,7 +42,7 @@ pub fn run_with_options(ctx: &Ctx, native: bool, report: Option<&Path>, options:
         );
         return super::USAGE;
     }
-    if !options.interp.is_default() {
+    if ctx.reporter.format() == Format::Json && !options.interp.is_default() {
         ctx.reporter.record("interpreter-options", options.interp.to_json());
     }
     let Some(pkg) = ctx.load_for(crate::approval::Operation::test(native)) else { return FAILURE };
@@ -81,6 +82,7 @@ pub(crate) fn loaded(ctx: &Ctx, pkg: &Package, native: bool) -> Result<(), Stop>
 
 fn run_loaded(ctx: &Ctx, pkg: &Package, native: bool, report: Option<&Path>, options: &Options) -> Result<(), Stop> {
     let r = ctx.reporter;
+    let records = r.format() == Format::Json;
     let stop = |stage, status, reason: String| Stop { stage, status, reason };
     let verified = match crate::compiler::check(ctx, pkg) {
         Ok(verified) => verified,
@@ -116,7 +118,9 @@ fn run_loaded(ctx: &Ctx, pkg: &Package, native: bool, report: Option<&Path>, opt
     for t in &tests.tests {
         let ok = t.passed();
         r.status("Interpreter", format!("test {} ... {}", t.name, if ok { "ok" } else { "FAILED" }));
-        r.record("test", json!({ "name": t.name.to_string(), "mode": "interpreter", "passed": ok, "allocations": t.run.allocations, "tasks_spawned": t.run.tasks_spawned }));
+        if records {
+            r.record("test", json!({ "name": t.name.to_string(), "mode": "interpreter", "passed": ok, "allocations": t.run.allocations, "tasks_spawned": t.run.tasks_spawned }));
+        }
         if !ok {
             failed += 1;
             let mut d = Diagnostic::error(codes::TEST_FAILED, p.fns[t.func.index()].span, format!("test `{}` failed", t.name));
@@ -139,16 +143,18 @@ fn run_loaded(ctx: &Ctx, pkg: &Package, native: bool, report: Option<&Path>, opt
         let status = if ok { "ok" } else { "FAILED" };
         let matched = if e.stated_outcome_matches == Some(true) { ", observed the same outcome" } else { "" };
         r.status("Interpreter", format!("example {} ({} contract {contract} the stated outcome{matched}) ... {status}", e.name, f.name));
-        let difference = e.difference.as_ref().map(|diff| {
+        let difference = e.difference.as_ref().and_then(|diff| {
             let (path, stated, observed) = describe_difference(p, f, diff);
             r.status("Interpreter", format!("  {path} differs. Stated {stated}, observed {observed}. Use assert in a #[test] to require an exact outcome."));
-            json!({ "path": path, "stated": stated, "observed": observed })
+            records.then(|| json!({ "path": path, "stated": stated, "observed": observed }))
         });
-        r.record("example", json!({
-            "name": e.name.to_string(), "mode": "interpreter", "passed": ok,
-            "contract": contract, "stated_outcome_matches": e.stated_outcome_matches, "difference": difference,
-            "allocations": e.run.as_ref().map(|r| r.allocations), "tasks_spawned": e.run.as_ref().map(|r| r.tasks_spawned)
-        }));
+        if records {
+            r.record("example", json!({
+                "name": e.name.to_string(), "mode": "interpreter", "passed": ok,
+                "contract": contract, "stated_outcome_matches": e.stated_outcome_matches, "difference": difference,
+                "allocations": e.run.as_ref().map(|r| r.allocations), "tasks_spawned": e.run.as_ref().map(|r| r.tasks_spawned)
+            }));
+        }
         if !ok {
             failed += 1;
             let mut d = Diagnostic::error(codes::EXAMPLE_FAILED, ex.span, format!("example `{}` failed in the interpreter", e.name));

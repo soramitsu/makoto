@@ -327,13 +327,22 @@ hash or any security or timing property.
 [ByteOrderTests.lean](ByteOrderTests.lean) checks x86-64 `BSWAP r32` and
 ARM64 `REV Wd,Wn` in the instruction decoders and executor. Its arithmetic
 theorem reverses any four low bytes and ignores arbitrary high bits.
-The [native control](byte_order.rs) executes the two corresponding
-register-zero encodings on their own architectures. Run it on each host.
+The [Makoto control](byte_order.mkt) builds the operands and compares the
+results. A [native shim](byte_order.c) executes the corresponding register-zero
+encoding on each host. On Windows, run this in Git Bash with the pinned
+Clang installation, using `aarch64` on ARM64.
 
-```powershell
-rustc --edition 2021 -O formal/native/windows/byte_order.rs -o target/byte_order.exe
-./target/byte_order.exe
+```sh
+sh formal/native/windows/byte_order.sh --windows x86_64
 ```
+
+Windows uses a [generated snapshot](byte_order.inc) containing the test
+and the portable subset of the seed runtime it needs. After
+[bootstrapping](../../../selfhost/README.md#start-without-rust) on POSIX,
+run `sh formal/native/windows/byte_order.sh` to compare the snapshot byte for
+byte, reject an unbound identity function and test the host instruction.
+Set `SEED` to use another compiler. After changing the Makoto control,
+use `--emit` to print the updated snapshot for review.
 
 The 196,608 cases cover every two-byte port value in three positions or
 patterns. They also check that the upper 32 bits of the destination clear.

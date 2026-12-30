@@ -1,6 +1,7 @@
-"""Compare Makoto hashes and permutations with locked Rust implementations."""
+"""Check the self-hosted Makoto drivers against frozen independent vectors."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,8 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 LIBRARIES = HERE.parents[1]
+SELFHOST = LIBRARIES.parent / "selfhost"
+REFERENCE = "0fecc9374a461da88734055fba33c895d07ab7be0d4ba0fdf8671b0ab10a8c44"
 
 
 def run(*command, cwd):
@@ -73,33 +76,78 @@ def write_package(root, kind, cases):
 
 
 def compare(label, lines, expected):
-    for line, (name, length, values) in zip(lines, expected, strict=True):
+    if len(lines) != len(expected):
+        raise ValueError(f"{label} emitted {len(lines)} records, expected {len(expected)}")
+    for line, (name, length, values) in zip(lines, expected):
         actual = [int(word) for word in line.split()]
         if actual != values:
             raise ValueError(f"{label} mismatch for {name}, input {length}, output size {len(values)}")
-    print(f"{label} matched {len(expected)} Rust records", flush=True)
+    print(f"{label} matched {len(expected)} independent records", flush=True)
+
+
+def check_seed(seed, work, name, modules, cases):
+    # Frame the same four Makoto drivers used by the pinned export suite.
+    # Only these sources reach the compiler. The reference stays outside.
+    root = work / name
+    root.mkdir()
+    driver = SELFHOST / "maintainer/hashes" / (name + ".mkt")
+    declarations = "".join(f"mod {module};\n" for module in modules)
+    (root / "main.mkt").write_text(declarations + driver.read_text())
+    for module in modules:
+        library = "sha2" if module == "sha512" else module
+        for suffix in (".mkt", ".spec.mkt", ".proof.mkt"):
+            source = LIBRARIES / library / "src" / (module + suffix)
+            if suffix == ".proof.mkt" and not source.exists():
+                continue
+            shutil.copyfile(source, root / source.name)
+    helper = "permutation.mkt" if name == "keccak" else "bytes.mkt"
+    shutil.copyfile(HERE / helper, root / "output.mkt")
+    inputs = [*modules, "output"]
+    if name == "sha3":
+        shutil.copyfile(HERE / "sponge.mkt", root / "sponge.mkt")
+        inputs.append("sponge")
+    source = subprocess.check_output(["sh", SELFHOST / "input.sh", root, *inputs])
+    generated = subprocess.check_output([seed], input=source)
+    exe = root / "observe"
+    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Werror=return-type",
+                    "-x", "c", "-", "-o", exe], input=generated, check=True)
+    compare(f"{name} self-hosted", run(exe, cwd=root), cases)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kamotsu", type=Path, default=LIBRARIES.parent / "target/debug/kamotsu")
-    parser.add_argument("--backend", choices=["both", "native", "interpreter"], default="both")
+    parser.add_argument("--seed", type=Path, default=LIBRARIES.parent / "target/selfhost/makoto-seed")
+    parser.add_argument("--kamotsu", type=Path, help="also compare an existing Kamotsu executable")
+    parser.add_argument("--backend", choices=["both", "native", "interpreter"],
+                        help="select a legacy Kamotsu comparison")
     args = parser.parse_args()
-    compiler = args.kamotsu.resolve()
+    reference = (HERE / "reference.txt").read_text(encoding="ascii")
+    if hashlib.sha256(reference.encode("ascii")).hexdigest() != REFERENCE:
+        raise ValueError("Reference records differ from the pinned independent output")
     records = {}
-    for line in run("cargo", "run", "--quiet", "--offline", "--locked", cwd=HERE):
+    for line in reference.splitlines():
         name, length, *values = line.split()
         records.setdefault(family(name), []).append((name, int(length), list(map(int, values))))
     counts = {kind: len(cases) for kind, cases in records.items()}
     if counts != {"sha2": 10, "sha512": 20, "sha3": 21, "blake2": 12, "permutation": 25}:
         raise ValueError(f"unexpected oracle coverage {counts}")
+    with tempfile.TemporaryDirectory(prefix="makoto-hashes-") as tmp:
+        work = Path(tmp)
+        check_seed(args.seed, work, "sha2", ["sha2", "sha512"], records["sha2"] + records["sha512"])
+        check_seed(args.seed, work, "sha3", ["sha3", "keccak"], records["sha3"])
+        check_seed(args.seed, work, "blake2", ["blake2"], records["blake2"])
+        check_seed(args.seed, work, "keccak", ["keccak"], records["permutation"])
+    if args.kamotsu is None and args.backend is None:
+        return
+    compiler = (args.kamotsu or LIBRARIES.parent / "target/debug/kamotsu").resolve()
+    backend = args.backend or "both"
     for kind, cases in records.items():
         with tempfile.TemporaryDirectory(prefix=f"makoto-{kind}-") as tmp:
             root = Path(tmp)
             write_package(root, kind, cases)
-            if args.backend in ("both", "interpreter"):
+            if backend in ("both", "interpreter"):
                 compare(f"{kind} interpreter", run(compiler, "run", cwd=root), cases)
-            if args.backend in ("both", "native"):
+            if backend in ("both", "native"):
                 run(compiler, "build", cwd=root)
                 compare(f"{kind} native", run(root / "target/debug/vectors", cwd=root), cases)
 

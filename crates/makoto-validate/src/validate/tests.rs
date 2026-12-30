@@ -4,6 +4,43 @@ use crate::build::*;
 const U8: Ty = Ty::Int(IntTy::U8);
 
 #[test]
+fn ownership_queries_expand_shared_payloads_once_without_recursive_calls() {
+    let mut b = ProgramBuilder::new("payloads");
+    let mut ty = U8;
+    for i in 0..8192 {
+        ty = Ty::Enum(b.add_payload_enum("m", &format!("E{i}"), &[
+            ("Left", vec![ty.clone()]), ("Right", vec![ty]),
+        ]));
+    }
+    b.add_struct("m", "Value", &[("field", ty.clone())], true);
+    let p = b.finish();
+    validate_partial(&p).unwrap();
+    assert!(is_copy(&p, &ty));
+    assert!(!needs_drop(&p, &ty));
+    assert!(!is_linear(&p, &ty));
+    assert!(!V::new(&p).contains_handle(&ty));
+}
+
+#[test]
+fn ownership_queries_distinguish_cycles_sharing_and_wrong_tags() {
+    let mut b = ProgramBuilder::new("ownership");
+    let e = b.add_enum("m", "Plain", &["A", "B"]);
+    let bad = b.add_payload_enum("m", "Bad", &[("Case", vec![Ty::Enum(e), Ty::Refined(e)])]);
+    let cycle = TypeId(b.program().types.len() as u32);
+    b.add_payload_enum("m", "Cycle", &[("Again", vec![Ty::Enum(cycle)]), ("End", vec![Ty::Task(Box::new(U8))])]);
+    let plain = TypeId(b.program().types.len() as u32);
+    b.add_payload_enum("m", "PlainCycle", &[("Again", vec![Ty::Enum(plain)]), ("End", vec![U8])]);
+    let p = b.finish();
+    assert!(!is_copy(&p, &Ty::Enum(bad)));
+    assert!(!is_copy(&p, &Ty::Enum(plain)));
+    assert!(!is_linear(&p, &Ty::Enum(plain)));
+    assert!(!is_copy(&p, &Ty::Enum(cycle)));
+    assert!(needs_drop(&p, &Ty::Enum(cycle)));
+    assert!(is_linear(&p, &Ty::Enum(cycle)));
+    assert!(V::new(&p).contains_handle(&Ty::Enum(cycle)));
+}
+
+#[test]
 fn by_value_cycles_report_only_members_in_declaration_order() {
     let mut b = ProgramBuilder::new("cycles");
     for (name, target) in [("Prefix", 3), ("A", 3), ("SelfLoop", 2), ("B", 1)] {

@@ -81,20 +81,31 @@ impl SExp {
         out
     }
 
-    fn write_pretty(&self, indent: usize, out: &mut String) {
-        let one = self.compact();
+    // Measure only as far as the line budget. Like compact().len(), this counts
+    // bytes, including the parentheses and one space between adjacent children.
+    fn compact_remaining(&self, budget: usize) -> Option<usize> {
         match self {
-            SExp::List(items) if indent + one.len() > 100 && items.len() > 1 => {
+            SExp::Atom(a) => budget.checked_sub(a.len()),
+            SExp::List(items) => {
+                let room = budget.checked_sub(2 + items.len().saturating_sub(1))?;
+                items.iter().try_fold(room, |left, it| it.compact_remaining(left))
+            }
+        }
+    }
+
+    fn write_pretty(&self, indent: usize, out: &mut String) {
+        match self {
+            SExp::List(items) if items.len() > 1 && self.compact_remaining(100usize.saturating_sub(indent)).is_none() => {
                 out.push('(');
                 items[0].write_pretty(indent + 1, out);
                 for it in &items[1..] {
                     out.push('\n');
-                    out.push_str(&" ".repeat(indent + 2));
+                    out.extend(std::iter::repeat_n(' ', indent + 2));
                     it.write_pretty(indent + 2, out);
                 }
                 out.push(')');
             }
-            _ => out.push_str(&one),
+            _ => self.write_compact(out),
         }
     }
 }
@@ -132,7 +143,8 @@ impl Printer {
     }
 
     fn list(&self, name: &str, span: Span, children: Vec<SExp>) -> SExp {
-        let mut v = vec![self.head(name, span)];
+        let mut v = Vec::with_capacity(children.len() + 1);
+        v.push(self.head(name, span));
         v.extend(children);
         SExp::List(v)
     }
@@ -141,15 +153,16 @@ impl Printer {
         self.head(&i.name, i.span)
     }
 
-    fn path_text(p: &Path) -> String {
+    fn path_at(&self, p: &Path, span: Span) -> SExp {
         match &p.prefix {
-            Some(m) => format!("{}::{}", m.name, p.name.name),
-            None => p.name.name.clone(),
+            None => self.head(&p.name.name, span),
+            Some(m) if self.spans => atom(format!("{}::{}@{}..{}", m.name, p.name.name, span.lo, span.hi)),
+            Some(m) => atom(format!("{}::{}", m.name, p.name.name)),
         }
     }
 
     fn path(&self, p: &Path) -> SExp {
-        self.head(&Self::path_text(p), p.span)
+        self.path_at(p, p.span)
     }
 
     fn file(&self, f: &File) -> SExp {
@@ -693,7 +706,7 @@ impl Printer {
             ExprKind::Bool(b) => self.head(if *b { "true" } else { "false" }, sp),
             ExprKind::Str(s) | ExprKind::ByteString(s) => self.head(&s.text, sp),
             ExprKind::Unit => self.head("()", sp),
-            ExprKind::Path(p) => self.head(&Self::path_text(p), sp),
+            ExprKind::Path(p) => self.path_at(p, sp),
             ExprKind::Call(c) => {
                 let mut v = vec![self.path(&c.callee)];
                 if let Some(g) = &c.generics {
@@ -816,5 +829,22 @@ impl Printer {
                 self.list("subslice", sp, v)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pretty_preserves_byte_width_indent_and_single_child_lists() {
+        let exact = "é".repeat(48);
+        let pair = SExp::List(vec![atom("x"), atom(&exact)]);
+        assert_eq!(pair.compact().len(), 100);
+        assert_eq!(pair.pretty(), format!("(x {exact})\n"));
+        assert_eq!(SExp::List(vec![atom("root"), pair]).pretty(), format!("(root\n  (x\n    {exact}))\n"));
+        assert_eq!(SExp::List(vec![atom("x"), atom(format!("{exact}a"))]).pretty(), format!("(x\n  {exact}a)\n"));
+        assert_eq!(SExp::List(vec![atom("a".repeat(120))]).pretty(), format!("({})\n", "a".repeat(120)));
+        assert_eq!(SExp::List(Vec::new()).pretty(), "()\n");
     }
 }

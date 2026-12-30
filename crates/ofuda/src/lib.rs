@@ -31,6 +31,7 @@ pub mod ofuda;
 pub mod policy;
 
 mod decode;
+mod directory;
 mod toml_doc;
 
 #[cfg(test)]

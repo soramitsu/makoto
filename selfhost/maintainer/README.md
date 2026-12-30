@@ -144,6 +144,33 @@ sh selfhost/maintainer/zeroize.sh "$assembled" "$work/wipe-again" --consumers
 sh selfhost/maintainer/locale-test.sh "$assembled" "$work/language-again"
 ```
 
+## UTF-8 allocation boundaries and CRC kernels
+
+After bootstrapping, run `sh selfhost/maintainer/kernel-test.sh`.
+An optional first argument selects the seed executable. The
+[Makoto test driver](../../crates/makoto-cgen/tests/kernel_tests.mkt)
+selects host and portable implementations and the inputs to Clang.
+It runs each of the three tests with optimization and again with
+AddressSanitizer and UndefinedBehaviorSanitizer.
+
+The
+[Makoto generator](../../crates/makoto-cgen/tests/utf8_kernel.mkt) produces
+95 suffix cases from 19 complete and malformed sequences. The
+[native fixture](../../crates/makoto-cgen/tests/differential/utf8_kernel.c)
+places each applicable suffix at the end of a live allocation for lengths
+0 through 144 at 16 offsets. The independent bitwise references for
+[CRC-16](../../crates/makoto-cgen/tests/differential/crc16_kernel.c) and
+[CRC-64](../../crates/makoto-cgen/tests/differential/crc64_kernel.c)
+check table entries, alignment, dispatch boundaries and copy semantics.
+
+The POSIX job compares the generated [cases](../../crates/makoto-cgen/tests/differential/utf8_cases.h)
+and [build options](../../crates/makoto-cgen/tests/differential/kernel_tests.txt)
+byte for byte. Windows CI uses those snapshots with `--windows x86_64` or
+`--windows aarch64` and traps undefined behavior. The pinned Windows
+Clang distribution lacks AddressSanitizer. On Windows x64 the runner
+asks Clang whether the host supports PCLMUL before enabling it for the
+native CRC tests. These checks need no external library catalog.
+
 ## Additional library checks
 
 Run these in the repository checkout using the original catalog. The

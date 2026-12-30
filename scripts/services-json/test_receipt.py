@@ -15,11 +15,11 @@ class ReceiptReplies(unittest.TestCase):
             Case("duplicate", b'{"x":1,"x":2}', error=15),
             Case("range", b'{"x":9007199254740992}', b'{"x":9007199254740992}', 13),
         ]
-        self.rust = ["ok 7b7d", "read", "range"]
+        self.reference = ["ok 7b7d", "read", "range"]
         self.native = ["write ok 7b7d ICLVs", "err 15 7", "write err 13 5"]
 
     def test_all_expected_outcomes(self):
-        counts, report = compare(self.rows, self.rust, self.native)
+        counts, report = compare(self.rows, self.reference, self.native)
         self.assertEqual(counts, {"written": 1, "read": 1, "range": 1})
         self.assertEqual([row["label"] for row in report], ["valid", "duplicate", "range"])
 
@@ -30,24 +30,24 @@ class ReceiptReplies(unittest.TestCase):
             changed = self.native.copy()
             changed[index] = replacement
             with self.subTest(replacement=replacement), self.assertRaises(RuntimeError):
-                compare(self.rows, self.rust, changed)
+                compare(self.rows, self.reference, changed)
         with self.assertRaises(RuntimeError):
-            compare(self.rows, [self.rust[0], "range", "read"], self.native)
+            compare(self.rows, [self.reference[0], "range", "read"], self.native)
 
     def test_output_and_validation_flags(self):
         for row in ("write ok 7b7d ICLVS", "write ok 7b7d ICLs",
                     "write ok 5b5d ICLVs", "write ok 7b7d ICLVs junk"):
             with self.subTest(row=row), self.assertRaises(RuntimeError):
-                compare(self.rows, self.rust, [row, *self.native[1:]])
+                compare(self.rows, self.reference, [row, *self.native[1:]])
         with self.assertRaises(RuntimeError):
-            compare(self.rows, ["ok 5b5d", *self.rust[1:]], ["write ok 5b5d ICLVs", *self.native[1:]])
+            compare(self.rows, ["ok 5b5d", *self.reference[1:]], ["write ok 5b5d ICLVs", *self.native[1:]])
 
     def test_inventory_and_source_pin(self):
         for rows in [[], self.rows[:2], [self.rows[0]] * 3]:
             with self.assertRaises(RuntimeError):
-                compare(rows, self.rust, self.native)
+                compare(rows, self.reference, self.native)
         with self.assertRaises(RuntimeError):
-            compare(self.rows, self.rust, self.native + ["err 15 0"])
+            compare(self.rows, self.reference, self.native + ["err 15 0"])
         with self.assertRaises(RuntimeError):
             list(gate["cases"](b"{}"))
 
