@@ -75,3 +75,24 @@ sed 's/426,/425,/' summary >bad
 reject 'different proof report coverage' retained bad bits proof proof
 { refused 59; printf '\000'; } >bad
 reject 'unexpected evidence control verdict' retained summary bad proof proof
+
+# Find the two regions in the Sail sources and in the generated C. The
+# digests are of the answers of the retired Python host, plus a line end.
+"$bin" source "$fixtures/sources.json" >found
+printf '\n' >>found
+test "$(digest found)" = 3f224ae9f27d84e59fb764bc1bf81ac0c0b598eb90857ee458c17d9098862b8e
+"$bin" generated "$fixtures/hint.c" "$fixtures/fetch.c" >found
+printf '\n' >>found
+test "$(digest found)" = 17f18970cc68b90e1660c02ed2e58927cfdbdb947480985c927c738dcadc7aed
+sed 's/function Hint_Branch/function Other_Hint/' "$fixtures/sources.json" >bad
+reject 'expected one hint' source bad
+sed 's/BranchType_RESET/BranchType_JMP/' "$fixtures/sources.json" >bad
+reject 'expected one reset' source bad
+sed 's/zBranchType_RESET);/zBranchType_JMP);/' "$fixtures/fetch.c" >bad
+reject 'expected one guard' generated "$fixtures/hint.c" bad
+sed 's/z__InstructionExecute(UNIT)/z__Execute(UNIT)/' "$fixtures/fetch.c" >bad
+reject 'expected one continuation' generated "$fixtures/hint.c" bad
+sed 's/end_block_exception_146578: ;//' "$fixtures/fetch.c" >bad
+reject 'missing exception label' generated "$fixtures/hint.c" bad
+head -8 "$fixtures/hint.c" >bad
+reject 'unexpected hint size' generated bad "$fixtures/fetch.c"

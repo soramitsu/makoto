@@ -8,10 +8,11 @@ graph, cache staging order, ten edits to evidence and 38 refusals.
 [branch_operands.sh](../branch_operands.sh) binds the [native archive
 reader](src/main.mkt) and the [theorem reader](../operand_checks/README.md).
 See the [replay commands](../branch-operands.md#reproduce). Set
-`BRANCH_ARCHIVE`, `BRANCH_TERMS`, `SAIL_SNAPSHOT` and `OPERAND_CHECKS`
-to reuse local checked executables.
-The launcher needs jq and the chosen Python environment. It expects
-complete option names and rejects duplicate options.
+`BRANCH_ARCHIVE`, `BRANCH_TERMS`, `SAIL_SNAPSHOT`, `OPERAND_CHECKS` and
+`BODY_EXECUTION` to reuse local checked executables. Kamotsu builds the
+last one and the self-hosted driver builds the others. The launcher needs
+jq, Z3 and the chosen Python environment. It expects complete option names
+and rejects duplicate options.
 
 The archive reader assembles two generated Lean modules and three local
 proofs, verifies pinned bytes and local sources, and checks the complete
@@ -20,10 +21,10 @@ module set against the actual import closure. Only the previous
 `--prefixes` adds another and `--arbitrary` adds two more. Each profile
 includes its predecessors. The theorem reader checks each enabled group
 before publication. Fresh and edited inputs use [the independent Z3
-observer](../execute_bodies.py) for both source languages. The
+observer](../body_execution/README.md) for both source languages. The
 [operand reader](../branch_terms/README.md) checks its raw observations.
 
-The [prior replay observer](../branch_helpers.py) also serves regenerated
+The [prior replay observer](../branch_helpers.sh) also serves regenerated
 projection proofs. A warm replay compares source bytes and checks for a
 nonempty regular object for each of the 827 prior modules. It links only
 those names into a private Lean search path. This assumes an already

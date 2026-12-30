@@ -1,0 +1,227 @@
+// The exported goal files list each function and its obligations. The
+// transcript gives the functions that Lean refused and the equal counts.
+use std::byte_fields::split_words;
+use std::byte_fields::text_line;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use std::decimal::parse_u64;
+use std::json::field;
+use std::json_value::string;
+use std::template::render_one;
+use support::check;
+use support::has;
+use support::lines;
+use support::named;
+use support::names;
+use support::text;
+
+struct Functions {
+    ids: Vec<u64>,
+    counts: Vec<u64>,
+    refused: Vec<bool>,
+}
+
+fn position(ids: &[u64], id: u64) -> usize
+    ensures result <= ids.len()
+{
+    for i in 0usize..ids.len() {
+        if i < ids.len() && ids[i] == id { return i; }
+    }
+    ids.len()
+}
+
+fn nth(line: &[u8], i: usize) -> Option<u64> uses alloc {
+    let words = split_words(&line)?;
+    if i >= words.len() { return None; }
+    parse_u64(&words[i])
+}
+
+fn functions(data: &[u8]) -> Option<Functions> uses alloc {
+    let mut f = Functions { ids: vec_new(), counts: vec_new(), refused: vec_new() };
+    let mut open = false;
+    let mut now = 0usize;
+    let mut at = 0usize;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let row = text_line(&data,at)?;
+        if starts_with(&data[row.start..row.end],b"function ") {
+            let id = nth(&data[row.start..row.end],1)?;
+            now = position(&f.ids,id);
+            if now < f.ids.len() {
+                if now >= f.counts.len() { return None; }
+                f.counts[now] = 0;
+            } else {
+                let a = vec_try_reserve(&mut f.ids,1);
+                let b = vec_try_reserve(&mut f.counts,1);
+                let c = vec_try_reserve(&mut f.refused,1);
+                if !a || !b || !c { return None; }
+                vec_push(&mut f.ids,id);
+                vec_push(&mut f.counts,0);
+                vec_push(&mut f.refused,false);
+            }
+            open = true;
+        } else {
+            if !open || now >= f.counts.len() { return None; }
+            if starts_with(&data[row.start..row.end],b"#") {
+                if f.counts[now] >= 4294967296 { return None; }
+                f.counts[now] += 1;
+            }
+        }
+        at = row.next;
+    }
+    Some(f)
+}
+
+// The part of the log between the two marks of one package.
+fn transcript(log: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let head = render_one(b"== @0@\n",&name)?;
+    named(head.len() > 0 && occurrences(&log,&head) == 1,b"transcript of ",&name)?;
+    let start = find(&log,&head,0);
+    if start > log.len() || head.len() > log.len()-start { return None; }
+    let from = start+head.len();
+    let tail = render_one(b"== @0@ took",&name)?;
+    let stop = find(&log,&tail,from);
+    let end = if stop > log.len() { log.len() } else { stop };
+    if from > end { return None; }
+    copy(&log[from..end])
+}
+
+fn refusals(f: &mut Functions, part: &[u8], name: &[u8]) -> Option<u64> uses alloc,io {
+    let head = render_one(b"@0@ function ",&name)?;
+    let rows = lines(&part)?;
+    let mut n = 0usize;
+    for i in 0usize..rows.len()
+        invariant n <= i
+    {
+        if i >= rows.len() { return None; }
+        if starts_with(&rows[i],&head) && ends_with(&rows[i],b" refused by Lean") {
+            let id = nth(&rows[i],2)?;
+            let at = position(&f.ids,id);
+            named(at < f.refused.len() && !f.refused[at],b"refused functions of ",&name)?;
+            if at >= f.refused.len() { return None; }
+            f.refused[at] = true;
+            n += 1;
+        }
+    }
+    Some(n as u64)
+}
+
+fn accepted(f: &Functions) -> Option<u64> {
+    let mut sum = 0u64;
+    for i in 0usize..f.counts.len() {
+        if i >= f.counts.len() || i >= f.refused.len() { return None; }
+        if !f.refused[i] {
+            if sum > 4611686018427387903 || f.counts[i] > 4611686018427387903 { return None; }
+            sum += f.counts[i];
+        }
+    }
+    Some(sum)
+}
+
+fn package(folder: &[u8], log: &[u8], name: &[u8], total: &mut [u64;3]) -> Option<()> uses alloc,fs,io {
+    let file = render_one(b"@0@.goals",&name)?;
+    let data = text(&folder,&file,268435456)?;
+    let mut f = functions(&data)?;
+    let part = transcript(&log,&name)?;
+    let all = f.ids.len() as u64;
+    let refused = refusals(&mut f,&part,&name)?;
+    if refused > all { return None; }
+    let goals = accepted(&f)?;
+    let mut line = writer();
+    put(&mut line,&name);
+    put(&mut line,b": ");
+    number(&mut line,all);
+    put(&mut line,b" functions, ");
+    number(&mut line,all-refused);
+    put(&mut line,b" equal, ");
+    number(&mut line,goals);
+    put(&mut line,b" obligations\n");
+    let wanted = finish(line)?;
+    named(has(&part,&wanted),b"counts of ",&name)?;
+    let row = [all,all-refused,goals];
+    for i in 0usize..3 {
+        if total[i] > 4611686018427387903 || row[i] > 4611686018427387903 { return None; }
+        total[i] += row[i];
+    }
+    Some(())
+}
+
+fn generators(root: &[u8], tools: &[u8]) -> Option<()> uses alloc,fs,io {
+    let data = text(&root,b"lean-sources.sha256",1048576)?;
+    let rows = lines(&data)?;
+    let mut seen = std::byte_pool::pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let words = split_words(&rows[i])?;
+        if words.len() != 2 || std::byte_pool::locate(&seen,&words[1]) != None { return None; }
+        let id = std::byte_pool::intern(&mut seen,&words[1])?;
+    }
+    check(std::byte_pool::locate(&seen,b"DataGoalGen.lean") != None &&
+        std::byte_pool::locate(&seen,b"DataGoalSpec.lean") != None &&
+        std::byte_pool::locate(&seen,b"DataGoalVM.lean") != None &&
+        std::byte_pool::locate(&seen,b"data_goal.rs") != None,b"missing generator digest")?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let words = split_words(&rows[i])?;
+        if words.len() != 2 { return None; }
+        let source = support::load(&tools,&words[1],16777216)?;
+        let digest = std::sha256::hex(&source);
+        named(equal(&digest,&words[0]),b"changed generator ",&words[1])?;
+    }
+    Some(())
+}
+
+fn packages(folder: &[u8]) -> Option<bool> uses alloc,fs {
+    let wanted = split_words(b"codec divrem fill ledger mask norito search sha2 transfer")?;
+    let reports = names(&folder,b".json")?;
+    let goals = names(&folder,b".goals")?;
+    if reports.len() != wanted.len() || goals.len() != wanted.len() { return Some(false); }
+    for i in 0usize..wanted.len() {
+        if i >= wanted.len() || i >= reports.len() || i >= goals.len() { return None; }
+        let report = render_one(b"@0@.json",&wanted[i])?;
+        let file = render_one(b"@0@.goals",&wanted[i])?;
+        if !equal(&reports[i],&report) || !equal(&goals[i],&file) { return Some(false); }
+    }
+    Some(true)
+}
+
+pub fn recount(pins: &[u8], root: &[u8], tools: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let at = match std::path::join(&root,b"real-goals") { Ok(p) => p, Err(_) => { return None; }, };
+    let log = text(&at,b"vmreal.log",1048576)?;
+    let folder = match std::path::join(&at,b"packages") { Ok(p) => p, Err(_) => { return None; }, };
+    let ended = std::unicode::trim_end(&log)?;
+    check(packages(&folder)? && ends_with(&ended,b"complete"),b"missing real package")?;
+    let low = std::bytes::ascii_lowercase(&log)?;
+    check(!has(&log,b"differs") && !has(&low,b"error"),b"different obligations of a real package")?;
+    generators(&at,&tools)?;
+    let compiler = string(&pins,field(&pins,0,b"compiler"))?;
+    let core = text(&at,b"compiler.sha256",4096)?;
+    check(compiler.len() > 0 && has(&core,&compiler),b"Core of another compiler")?;
+    let list = split_words(b"codec divrem fill ledger mask norito search sha2 transfer")?;
+    let mut total = [0u64;3];
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        package(&folder,&log,&list[i],&mut total)?;
+    }
+    let mut out = writer();
+    put(&mut out,b"Recounted ");
+    number(&mut out,total[2]);
+    put(&mut out,b" equal obligations in ");
+    number(&mut out,total[1]);
+    put(&mut out,b" of ");
+    number(&mut out,total[0]);
+    put(&mut out,b" functions of ");
+    number(&mut out,list.len() as u64);
+    put(&mut out,b" real packages.\n");
+    finish(out)
+}

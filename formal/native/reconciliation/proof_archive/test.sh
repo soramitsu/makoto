@@ -38,6 +38,18 @@ for style in compact pretty; do
     cmp "$cases/$style.json" "$root/report.json"
     printf '%s' "$(shasum -a 256 <"$root/report.json" | cut -d' ' -f1)" | cmp - "$work/pin"
 done
+# The keys of a counted member follow their numbers.
+for style in compact pretty; do
+    root=$work/counted-$style
+    cp -R "$cases/data" "$root"
+    "$checker" seal "$style:sizes" "$root" "$cases/sizes.json" >"$work/counted"
+    expected=$cases/counted.json
+    [ "$style" = compact ] || expected=$cases/counted-pretty.json
+    cmp "$expected" "$root/report.json"
+done
+refuse "" seal compact:others/9 "$work/data" "$cases/sizes.json"
+refuse "" seal compact:none "$work/data" "$cases/sizes.json"
+refuse "" seal other:sizes "$work/data" "$cases/sizes.json"
 pin=$(cat "$work/pin")
 root=$work/pretty
 
@@ -132,4 +144,4 @@ refuse "" object a "$cases/negative.json" a "$cases/stats.json"
     jq -e --rawfile a "$cases/data/Alpha.lean" '. == [$a]' >/dev/null
 "$checker" named Alpha "$cases/data/Alpha.lean" |
     jq -e --rawfile a "$cases/data/Alpha.lean" '. == [["Alpha",$a]]' >/dev/null
-echo "Checked two sealed reports, three archive copies and $refusals refusals."
+echo "Checked four sealed reports, three archive copies and $refusals refusals."

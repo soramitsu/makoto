@@ -24,8 +24,8 @@ sh wrapper_repair/test.sh
 model="$arm/c/armv9.c"
 common=(--arm "$arm" --model "$model" --lean-bin "$lean_bin")
 native=(--native-runtime "$lib" --gmp "$gmp" --clang /usr/bin/clang)
-python3 -BO top_control.py "${common[@]}" "${native[@]}" --output "$work/raw"
-python3 -BO top_control.py "${common[@]}" "${native[@]}" --corrected --output "$work/corrected"
+sh top_control.sh "${common[@]}" "${native[@]}" --output "$work/raw"
+sh top_control.sh "${common[@]}" "${native[@]}" --corrected --output "$work/corrected"
 sh top_compare.sh --raw "$work/raw" --corrected "$work/corrected" \
   --output "$work/comparison.json"
 ```
@@ -67,7 +67,7 @@ shasum -a 256 "$copy/armv9.c"
 
 ## What the checker sees
 
-[`top_reader.py`](top_reader.py) reads complete function bodies using the restricted expression grammar in [`decode_syntax.py`](decode_syntax.py). The source control graph uses lexical exception handlers. Each handler runs with the enclosing exception destination, so a second SEE from a retry escapes the first handler. The C reader resolves the actual forward gotos and labels. [`top_lower.py`](top_lower.py) follows both results of conditional tests and both normal and exceptional returns of potentially throwing calls. It tracks local and scratch bindings, the pending flag, exception discriminators, tuple accesses, helper results and register effects. The case labels for the four instruction encodings and four selected exception predicate bodies are checked in the pinned inputs.
+The [step control reader](step_control/README.md) reads complete function bodies using the restricted expression grammar in `std::sail_syntax`. The source control graph uses lexical exception handlers. Each handler runs with the enclosing exception destination, so a second SEE from a retry escapes the first handler. The C reader resolves the actual forward gotos and labels. [`lower`](step_control/src/lower.mkt) follows both results of conditional tests and both normal and exceptional returns of potentially throwing calls. It tracks local and scratch bindings, the pending flag, exception discriminators, tuple accesses, helper results and register effects. The case labels for the four instruction encodings and four selected exception predicate bodies are checked in the pinned inputs.
 
 The fourteen wrappers cover `step_model`, `__TopLevel`, `__CycleEnd`, `__InstructionExecute`, `__CheckForEmulatorTermination`, `__FetchInstr`, `__DefaultCond`, `__SetThisInstrDetails`, `__DecodeExecute`, `__TryDecodeExecute`, `ExecuteA64`, `ExecuteA32`, `ExecuteT16` and `ExecuteT32__1`. The readback checks 55 C definition signatures, including 41 external callbacks. The event trees preserve symbols, argument order, observable writes and exception payloads. Fetch checks the A64 four-byte read at the live PC and the A32, T16 and T32 fetch paths, including the second halfword address and concatenation order.
 

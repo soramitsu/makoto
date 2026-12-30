@@ -1,0 +1,85 @@
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+use std::json_pool::empty_table;
+use std::json_pool::entries;
+use std::sail_syntax::Reader;
+use std::sail_syntax::sample;
+
+/// The column-zero C definitions in order. A definition runs through its
+/// closing brace in column zero, without the line ending.
+pub struct Index {
+    pub names: Pool,
+    pub starts: Vec<usize>,
+    pub stops: Vec<usize>,
+}
+
+/// Copy the single Sail definition of a name through its closing brace.
+pub fn source(text: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(v) => v.len() <= text.len(), None => true, };
+example source(b"function f() = {\n}\n",b"f",[] => []) admits Some([102,117,110,99,116,105,111,110,32,102,40,41,32,61,32,123,10,125]);
+example source(b"",b"f",[] => []) forbids Some([0]);
+
+/// Index the generated definitions whose names start with z. A repeated
+/// name or a header inside another body is refused.
+pub fn definitions(text: &[u8], why: &mut Vec<u8>) -> Option<Index> uses alloc
+    ensures match result { Some(ix) => ix.starts.len() == ix.stops.len(), None => true, };
+example definitions(b"",[] => []) admits Some(Index { names: empty_pool(), starts: [], stops: [] });
+example definitions(b"",[] => []) forbids Some(Index { names: empty_pool(), starts: [0], stops: [] });
+
+/// The byte range of one definition.
+pub fn span(ix: &Index, name: &[u8]) -> Option<[usize;2]>
+    ensures match result { Some(at) => at[0] <= at[1], None => true, };
+example span(Index { names: empty_pool(), starts: [], stops: [] },b"z") admits None;
+example span(Index { names: empty_pool(), starts: [], stops: [] },b"z") forbids Some([1,0]);
+
+/// Copy one definition.
+pub fn body(text: &[u8], ix: &Index, name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(v) => v.len() <= text.len(), None => true, };
+example body(b"",Index { names: empty_pool(), starts: [], stops: [] },b"z",[] => []) admits None;
+example body(b"",Index { names: empty_pool(), starts: [], stops: [] },b"z",[] => []) forbids Some([0]);
+
+/// Check the header line of a wrapper or external function against its
+/// signature and copy that line.
+pub fn declaration(text: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(v) => v.len() <= text.len(), None => true, };
+example declaration(b"",b"x",[] => []) admits None;
+example declaration(b"",b"x",[] => []) forbids Some([0]);
+
+/// Check an exception predicate in the Sail prelude and in C. The C body
+/// is followed for both results of its tag comparison.
+pub fn exception_test(name: &[u8], tag: &[u8], prelude: &[u8], generated: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc
+    ensures match result { Some(_) => prelude.len() > 0, None => true, };
+example exception_test(b"x",b"y",b"",b"",[] => []) admits None;
+example exception_test(b"x",b"y",b"",b"",[] => []) forbids Some(());
+
+/// Read a block of generated C as rows with explicit jumps.
+pub fn rows(p: &mut Reader, why: &mut Vec<u8>) -> Option<usize> uses alloc
+    ensures match result { Some(id) => id < entries(p.terms), None => true, };
+example rows(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table()),[] => []) admits None;
+example rows(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table()),[] => []) forbids Some(0);
+
+/// Check that a C function returns one register on its only path.
+pub fn getter(text: &[u8], name: &[u8], register: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc
+    ensures match result { Some(_) => text.len() > 0, None => true, };
+example getter(b"",b"x",b"y",[] => []) admits None;
+example getter(b"",b"x",b"y",[] => []) forbids Some(());
+
+/// Whether a C body returns the A64 constant as its undefined encoding.
+pub fn undefined_encoding(text: &[u8]) -> bool
+    ensures result ==> text.len() > 0;
+example undefined_encoding(b"zcbz1 = z__A64; end_function_2: ; return zcbz1;") == true;
+example undefined_encoding(b"zcbz1 = z__A64; end_function_2: ; return zcbz2;") == false;
+example undefined_encoding(b"") != true;
+
+/// Check the order of the encoding and branch type constants. Without
+/// complete_kinds only the first six branch types are compared.
+pub fn enumerations(text: &[u8], complete_kinds: bool) -> bool
+    ensures result ==> text.len() > 0;
+example enumerations(b"",true) == false;
+example enumerations(b"",false) != true;
+
+/// Compare a Sail definition with a text, ignoring ASCII whitespace.
+pub fn spelled(text: &[u8], name: &[u8], wanted: &[u8], reason: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc
+    ensures match result { Some(_) => text.len() > 0, None => true, };
+example spelled(b"",b"x",b"y",b"z",[] => []) admits None;
+example spelled(b"",b"x",b"y",b"z",[] => []) forbids Some(());

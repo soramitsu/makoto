@@ -1,0 +1,228 @@
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json_pool::array;
+use std::json_pool::encoded;
+use std::json_pool::get;
+use std::json_pool::length;
+use std::json_pool::size;
+use std::json_pool::tagged;
+use std::json_value::string;
+use std::sail_syntax::refuse;
+use std::signed_decimal::parse_integer;
+
+fn known(p: &Reader, id: usize) -> Option<usize>
+    ensures match result { Some(k) => k < std::json_pool::entries(p.terms), None => true, }
+{
+    if id >= size(&p.terms) { return None; }
+    Some(id)
+}
+
+pub fn word(p: &mut Reader, text: &[u8]) -> Option<usize> {
+    let id = std::json_pool::text(&mut p.terms,&text)?;
+    known(&p,id)
+}
+
+pub fn list(p: &mut Reader, items: &[usize]) -> Option<usize> {
+    let id = array(&mut p.terms,&items)?;
+    known(&p,id)
+}
+
+pub fn node(p: &mut Reader, tag: &[u8], args: &[usize]) -> Option<usize> {
+    let id = tagged(&mut p.terms,&tag,&args)?;
+    known(&p,id)
+}
+
+pub fn node0(p: &mut Reader, tag: &[u8]) -> Option<usize> {
+    let args: Vec<usize> = vec_new();
+    node(&mut p,&tag,&args)
+}
+
+pub fn node1(p: &mut Reader, tag: &[u8], a: usize) -> Option<usize> {
+    let args = [a];
+    node(&mut p,&tag,&args)
+}
+
+pub fn node2(p: &mut Reader, tag: &[u8], a: usize, b: usize) -> Option<usize> {
+    let args = [a,b];
+    node(&mut p,&tag,&args)
+}
+
+pub fn node3(p: &mut Reader, tag: &[u8], a: usize, b: usize, c: usize) -> Option<usize> {
+    let args = [a,b,c];
+    node(&mut p,&tag,&args)
+}
+
+pub fn list0(p: &mut Reader) -> Option<usize> {
+    let items: Vec<usize> = vec_new();
+    list(&mut p,&items)
+}
+
+pub fn list1(p: &mut Reader, a: usize) -> Option<usize> {
+    let items = [a];
+    list(&mut p,&items)
+}
+
+pub fn list2(p: &mut Reader, a: usize, b: usize) -> Option<usize> {
+    let items = [a,b];
+    list(&mut p,&items)
+}
+
+pub fn list3(p: &mut Reader, a: usize, b: usize, c: usize) -> Option<usize> {
+    let items = [a,b,c];
+    list(&mut p,&items)
+}
+
+pub fn literal(p: &mut Reader, n: BigInt) -> Option<usize> {
+    let value = std::json_pool::integer(&mut p.terms,n)?;
+    let args = [value];
+    node(&mut p,b"lit",&args)
+}
+
+pub fn extended(p: &mut Reader, prefix: usize, items: &[usize]) -> Option<usize> {
+    let n = length(&p.terms,prefix)?;
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let id = get(&p.terms,prefix,i)?;
+        let room = vec_try_reserve(&mut ids,1);
+        if !room { return None; }
+        vec_push(&mut ids,id);
+    }
+    for i in 0usize..items.len() {
+        let room = vec_try_reserve(&mut ids,1);
+        if !room { return None; }
+        vec_push(&mut ids,items[i]);
+    }
+    list(&mut p,&ids)
+}
+
+pub fn extended1(p: &mut Reader, prefix: usize, a: usize) -> Option<usize> {
+    let items = [a];
+    extended(&mut p,prefix,&items)
+}
+
+pub fn extended2(p: &mut Reader, prefix: usize, a: usize, b: usize) -> Option<usize> {
+    let items = [a,b];
+    extended(&mut p,prefix,&items)
+}
+
+pub fn spelling(p: &Reader, id: usize) -> Option<Vec<u8>> {
+    let raw = encoded(&p.terms,id)?;
+    string(&raw,0)
+}
+
+pub fn number(p: &Reader, id: usize) -> Option<BigInt> {
+    let raw = encoded(&p.terms,id)?;
+    parse_integer(&raw)
+}
+
+pub fn index(p: &Reader, id: usize) -> Option<usize> {
+    let raw = encoded(&p.terms,id)?;
+    let n = std::decimal::canonical_u64(&raw)?;
+    if n > usize::MAX as u64 { return None; }
+    Some(n as usize)
+}
+
+// Strings use the quote that needs no escape, where the text allows it.
+fn put_string(out: &mut Writer, text: &[u8]) uses alloc {
+    let quote = if find(&text,b"'",0) < text.len() && find(&text,b"\"",0) == text.len() { 34u8 } else { 39u8 };
+    let hex = b"0123456789abcdef";
+    let mark = [quote];
+    put(&mut out,&mark);
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c == 92 { put(&mut out,b"\\\\"); }
+        else if c == quote { put(&mut out,b"\\"); put(&mut out,&text[i..i+1]); }
+        else if c == 10 { put(&mut out,b"\\n"); }
+        else if c == 13 { put(&mut out,b"\\r"); }
+        else if c == 9 { put(&mut out,b"\\t"); }
+        else if c < 32 || c == 127 {
+            put(&mut out,b"\\x");
+            let digits = [hex[(c/16) as usize],hex[(c%16) as usize]];
+            put(&mut out,&digits);
+        } else { put(&mut out,&text[i..i+1]); }
+    }
+    put(&mut out,&mark);
+}
+
+fn show(p: &Reader, id: usize, out: &mut Writer, depth: usize) -> Option<()>
+    uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    match length(&p.terms,id) {
+        Some(n) => {
+            put(&mut out,b"(");
+            for i in 0usize..n {
+                if i != 0 { put(&mut out,b", "); }
+                let child = get(&p.terms,id,i)?;
+                show(&p,child,&mut out,depth-1)?;
+            }
+            if n == 1 { put(&mut out,b","); }
+            put(&mut out,b")");
+        },
+        None => {
+            let raw = encoded(&p.terms,id)?;
+            if raw.len() > 0 && raw[0] == 34 {
+                let text = string(&raw,0)?;
+                put_string(&mut out,&text);
+            }
+            else if equal(&raw,b"true") { put(&mut out,b"True"); }
+            else if equal(&raw,b"false") { put(&mut out,b"False"); }
+            else if equal(&raw,b"null") { put(&mut out,b"None"); }
+            else { put(&mut out,&raw); }
+        },
+    }
+    Some(())
+}
+
+pub fn shown(p: &Reader, id: usize) -> Option<Vec<u8>> {
+    if id >= size(&p.terms) { return None; }
+    let mut out = writer();
+    show(&p,id,&mut out,512)?;
+    finish(out)
+}
+
+pub fn deny(p: &mut Reader, reason: &[u8], id: usize) -> Option<usize> {
+    let text = shown(&p,id)?;
+    let message = concat(&reason,&text)?;
+    refuse(&mut p,&message)
+}
+
+pub fn deny_name(p: &mut Reader, reason: &[u8], name: usize) -> Option<usize> {
+    let text = spelling(&p,name)?;
+    let message = concat(&reason,&text)?;
+    refuse(&mut p,&message)
+}
+
+pub fn member(list: &[u8], name: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < list.len()
+        decreases list.len()-i
+    {
+        let end = find(&list,b" ",i);
+        if end < i || end > list.len() { return false; }
+        if equal(&list[i..end],&name) { return true; }
+        if end == list.len() { return false; }
+        i = end+1;
+    }
+    false
+}
+
+pub fn lookup(table: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    let mut i = 0usize;
+    while i < table.len()
+        decreases table.len()-i
+    {
+        let end = find(&table,b"\n",i);
+        if end < i || end >= table.len() { return None; }
+        let mid = find(&table,b" ",i);
+        if mid < i || mid >= end { return None; }
+        if equal(&table[i..mid],&name) { return std::bytes::copy(&table[mid+1..end]); }
+        i = end+1;
+    }
+    None
+}

@@ -23,7 +23,8 @@ The expected reports come from the serializers of the original host.
   maps module names to text. `logs MODULES LOGS DESTINATION` requires one
   recorded log for each module.
 * `seal compact|pretty DIRECTORY STATISTICS [NAME FILE]...` writes the report
-  and prints its digest.
+  and prints its digest. `compact:NAME` and `pretty:NAME` order the decimal
+  keys of the statistic NAME as numbers.
 * `publish archive|out DESTINATION DIRECTORY SHA256 [partial]` compares an
   issued archive byte for byte, or creates a new one. `partial` allows
   further files in the issued archive.

@@ -7,7 +7,7 @@ first argument.
 ```sh
 d=formal/native/reconciliation
 sh "$d/branch_tables/test.sh"
-python3.12 -OB "$d/branch_helpers.py" --portable
+sh "$d/branch_helpers.sh" --portable
 ```
 
 The [Makoto reader](src/main.mkt) compares all four models and checks
@@ -28,7 +28,7 @@ bytes and 1,308 branch scenarios. The archived run requires the
 altered probe and theorem to fail. Run the full Lean replay
 separately to check the proofs.
 
-In `branch_helpers.py --replay`, the reader checks the 809 parent report
+In `branch_helpers.sh --replay`, the reader checks the 809 parent report
 names, reconstructed branch modules, fifteen controls and 1,308 scenarios.
 The independent import traversal must cover the whole 827-module union
 except `MemoryCallsControls`. Fresh replay also matches the branch logs
