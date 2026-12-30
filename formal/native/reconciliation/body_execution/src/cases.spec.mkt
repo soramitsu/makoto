@@ -1,0 +1,166 @@
+use solver::Solver;
+use solver::blank_solver;
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+use terms::Terms;
+use terms::blank_terms;
+
+/// The surroundings of one run of the memory helpers. Kind 0 is an
+/// instruction body, which has none, 1 a transfer from Mem_read or Mem_set
+/// down to the single accesses, and 2 the descriptor and alignment profile
+/// of EL0.
+///
+/// In kind 1 the address, the stored word, the descriptor and its class are
+/// values of the table. Offset counts the bytes transferred so far. Parts
+/// holds four numbers for every single access, its offset, size, alignment
+/// flag and pair flag, and replies the values of the loads.
+///
+/// In kind 2 control is the value of SCTLR_EL1. Path lists the control
+/// reads, with a space before each. Records are numbered, and their fields
+/// are kept in keys and fields.
+pub struct Case {
+    pub kind: u8,
+    pub store: bool,
+    pub joint: bool,
+    pub lse: bool,
+    pub dev: bool,
+    pub rcpc: bool,
+    pub enforced: bool,
+    pub width: usize,
+    pub residue: usize,
+    pub address: usize,
+    pub word: usize,
+    pub descriptor: usize,
+    pub class: usize,
+    pub control: usize,
+    pub unaligned: bool,
+    pub queried: bool,
+    pub faulted: bool,
+    pub offset: usize,
+    pub parts: Vec<usize>,
+    pub replies: Vec<usize>,
+    pub path: Vec<u8>,
+    keys: Pool,
+    fields: Vec<usize>,
+    records: usize,
+}
+
+/// The surroundings of an instruction body, for examples.
+pub spec fn blank_case(p: Pool, v: Vec<usize>, b: Vec<u8>) -> Case {
+    Case { kind:0, store:false, joint:false, lse:false, dev:false, rcpc:false, enforced:false, width:0,
+           residue:0, address:0, word:0, descriptor:0, class:0, control:0, unaligned:false, queried:false,
+           faulted:false, offset:0, parts:v, replies:v, path:b, keys:p, fields:v, records:0 }
+}
+
+pub fn ordinary() -> Case
+    uses alloc
+    ensures result.kind == 0 && result.parts.len() == 0 && result.path.len() == 0;
+example ordinary() admits blank_case(empty_pool(),[],[]);
+example ordinary() forbids blank_case(empty_pool(),[1],[]);
+
+/// Start a transfer of size bytes. Form adds 1 for a store, 2 for the SIMD
+/// descriptor, 4 for a joint pair, 8 for LSE2, 16 for the DEVPAGE2 choice,
+/// 32 for LRCPC3 and 64 for enforced alignment. Every address with the
+/// residue modulo 16 is covered.
+pub fn inner(t: &mut Terms, form: usize, size: usize, residue: usize) -> Option<Case>
+    uses alloc
+    ensures match result {
+        Some(x) => x.kind == 1 && x.width == size && 0 < size && size <= 16 && x.residue == residue && residue < 16
+            && x.parts.len() == 0 && !x.queried,
+        None => true,
+    };
+example inner(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0,0) admits None;
+example inner(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0,0)
+    forbids Some(blank_case(empty_pool(),[],[]));
+
+/// Start a run of the profile with one value of SCTLR_EL1.
+pub fn profile(t: &mut Terms, control: usize) -> Option<Case>
+    uses alloc
+    ensures match result { Some(x) => x.kind == 2 && x.control == control && x.path.len() == 0, None => true, };
+example profile(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),1) admits None;
+example profile(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),1)
+    forbids Some(blank_case(empty_pool(),[],[]));
+
+/// Append one control read to the path.
+pub fn visit(x: &mut Case, step: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => x.path.len() == old(x).path.len()+step.len()+1, None => true, };
+example visit(blank_case(empty_pool(),[],[]) => blank_case(empty_pool(),[],[32,65]),b"A") admits Some(());
+example visit(blank_case(empty_pool(),[],[]) => blank_case(empty_pool(),[],[]),b"A") forbids Some(());
+
+/// Whether a name is one of the eight wrappers from Mem_read and Mem_set
+/// down to the unnumbered single accesses.
+pub fn routine(key: &[u8]) -> bool
+    ensures result ==> key.len() > 0;
+example routine(b"Mem_set") admits true;
+example routine(b"") forbids true;
+
+/// Whether a name is one of the three descriptor constructors.
+pub fn descriptor(key: &[u8]) -> bool
+    ensures result ==> key.len() > 0;
+example descriptor(b"NewAccDesc") admits true;
+example descriptor(b"") forbids true;
+
+/// The number of an enumeration member of the memory helpers, or zero.
+pub fn member(key: &[u8]) -> usize
+    ensures result == 0 || (410 <= result && result <= 415);
+example member(b"AccessType_GPR") admits 414;
+example member(b"AccessType_GPR") forbids 1;
+
+/// A new record without fields.
+pub fn blank_record(t: &mut Terms, x: &mut Case) -> Option<usize>
+    uses alloc
+    ensures match result { Some(id) => id < t.rows.len(), None => true, };
+example blank_record(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),
+                     blank_case(empty_pool(),[],[]) => blank_case(empty_pool(),[],[])) admits None;
+example blank_record(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),
+                     blank_case(empty_pool(),[],[]) => blank_case(empty_pool(),[],[])) forbids Some(0);
+
+pub fn is_record(t: &Terms, id: usize) -> bool
+    uses alloc
+    ensures result ==> id < t.rows.len();
+example is_record(blank_terms(empty_pool(),0,[]),0) admits false;
+example is_record(blank_terms(empty_pool(),0,[]),0) forbids true;
+
+/// A field that has been written, or the bits of the control register.
+pub fn field(t: &Terms, x: &Case, record: usize, key: &[u8]) -> Option<usize>
+    uses alloc
+    ensures match result { Some(_) => record < t.rows.len(), None => true, };
+example field(blank_terms(empty_pool(),0,[]),blank_case(empty_pool(),[],[]),0,b"el") admits None;
+example field(blank_terms(empty_pool(),0,[]),blank_case(empty_pool(),[],[]),0,b"el") forbids Some(0);
+
+pub fn put_field(t: &Terms, x: &mut Case, record: usize, key: &[u8], id: usize) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => record < t.rows.len(), None => true, };
+example put_field(blank_terms(empty_pool(),0,[]),
+                  blank_case(empty_pool(),[],[]) => blank_case(empty_pool(),[],[]),0,b"el",0) admits None;
+example put_field(blank_terms(empty_pool(),0,[]),
+                  blank_case(empty_pool(),[],[]) => blank_case(empty_pool(),[],[]),0,b"el",0) forbids Some(());
+
+/// A constant or state value of the profile by its Sail name.
+pub fn setting(t: &mut Terms, key: &[u8]) -> Option<usize>
+    uses alloc
+    ensures match result { Some(id) => id < t.rows.len(), None => true, };
+example setting(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),b"EL4") admits None;
+example setting(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),b"EL4") forbids Some(0);
+
+/// Refuse a wrong number of values as Python does when it assigns them to
+/// want names. With more, additional values are accepted.
+pub fn arity(t: &mut Terms, want: usize, got: usize, more: bool) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => got == want || (more && got > want), None => true, };
+example arity(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),2,3,true) admits Some(());
+example arity(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),2,3,false) forbids Some(());
+
+/// The answer to one call. The first number is 1 with the value, 2 if the
+/// caller has to run the helper of that name, with 1 behind it if a unit
+/// argument is missing, and 0 for all other calls. A stop with code 4 is
+/// the alignment abort.
+pub fn call(t: &mut Terms, z: &mut Solver, x: &mut Case, c: bool, k: &[u8], args: &[usize])
+    -> Option<[usize;2]>
+    uses alloc,io
+    ensures match result { Some(r) => r[0] <= 2, None => true, };
+example call(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),blank_solver(0) => blank_solver(0),blank_case(empty_pool(),[],[]) => blank_case(empty_pool(),[],[]),false,b"Zeros",[])
+    admits Some([0,0]);
+example call(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),blank_solver(0) => blank_solver(0),blank_case(empty_pool(),[],[]) => blank_case(empty_pool(),[],[]),false,b"Zeros",[])
+    forbids Some([3,0]);

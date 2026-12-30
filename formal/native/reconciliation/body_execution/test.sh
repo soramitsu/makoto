@@ -43,6 +43,28 @@ jq -c '.[]' out >got
 jq -c '.[]' "$fixtures/effects.json" >want
 diff want got >&2
 
+# Memory routines and their helpers. The sources are short, but they reach
+# every wrapper, both descriptor kinds and the alignment profile.
+memory=$fixtures/memory.json
+compare() {
+    run "$1" request >out
+    jq -cS "$2" out >got
+    jq -cS ".$1 | $2" "$fixtures/memory_answers.json" >want
+    diff want got >&2
+    count=$(($(wc -l <want)))
+}
+jq -c '.projections' "$memory" >request
+compare projections '.[][]'
+projected=$count
+jq -c '[.sources, .partitions]' "$memory" >request
+compare partitions '.[][]'
+transfers=$count
+jq -c '[.sources, .profiles]' "$memory" >request
+compare profiles '.[]'
+profiles=$count
+jq -c '.sources as $s | [.definitions[] | [., $s[.]]]' "$memory" >request
+compare definitions '.[]'
+
 # Without folding, undefined_int assigns zero to its target.
 jq -c '[["execute_aarch64_instrs_branch_conditional_cond"] as [$name]
     | [2,[3],["function \($name) (n) = { X_set(n, 64) = 0 }",
@@ -67,9 +89,21 @@ jq -c '.[0] |= reverse' "$fixtures/requests.json" >bad
 refuse effects bad routines
 refuse effects "$fixtures/requests.json"
 refuse trace "$fixtures/jobs.json"
+# A coordinated edit must pass the plain comparison first.
+jq -c '[.projections[1] | .[3] = true]' "$memory" >bad
+refuse projections bad
+grep -qx 'body_execution: different V_read argument 0 31 5' err
+jq -c '[.projections[0] | .[0] = 23]' "$memory" >bad
+run projections bad >out
+jq -e '.[0] | unique == ["wrong execution routine"]' out >/dev/null
+jq -c '[(.sources | del(.Mem_set)), .partitions]' "$memory" >bad
+refuse partitions bad
+jq -c '[(.sources | del(.NewAccDesc)), .profiles]' "$memory" >bad
+refuse profiles bad
 for text in '[' '{}' '[[2,[3],["",""],true]]' '[[0,[3],["",""],true,[]]]' '[[36,[3],["",""],true,[]]]'; do
     printf '%s' "$text" >bad
     refuse states bad
 done
 echo "Compared $jobs jobs, $refused of them refusals, $trees sets of trees and five requests."
+echo "Compared $projected memory requests, $transfers transfers and $profiles alignment profiles."
 finished=yes

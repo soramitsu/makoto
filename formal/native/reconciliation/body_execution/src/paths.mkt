@@ -1,0 +1,761 @@
+use cases::arity;
+use execution::Side;
+use execution::argument;
+use execution::count;
+use execution::no_calls;
+use execution::record;
+use execution::recorded;
+use execution::side;
+use pairing::agree;
+use pairing::deeper;
+use pairing::follow;
+use pairing::onward;
+use pairing::walk;
+use std::byte_fields::contains_word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::integer::floor_divmod;
+use std::signed_decimal::format_integer;
+use terms::child;
+use terms::halt;
+use terms::is;
+use terms::literal;
+use terms::refuse;
+use terms::relation;
+use terms::sort;
+use terms::symbolic;
+use terms::truth;
+use terms::value;
+use terms::variable;
+use terms::whole;
+use terms::width;
+
+// The Lean text uses angle brackets, U+27E8 and U+27E9.
+const OPEN: [u8;3] = [226,159,168];
+const SHUT: [u8;3] = [226,159,169];
+const NONE: usize = usize::MAX;
+
+fn demand(t: &mut Terms, good: bool, reason: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => good, None => true, }
+{
+    if good { return Some(()); }
+    let stopped = refuse(&mut t,&reason);
+    None
+}
+
+fn broken(t: &mut Terms) -> Option<()> uses alloc {
+    let stopped = halt(&mut t,5);
+    None
+}
+
+fn named(e: &Events, i: usize, key: &[u8]) -> bool {
+    i < e.names.len() && equal(&e.names[i],&key)
+}
+
+fn among(e: &Events, i: usize, keys: &[u8]) -> bool {
+    i < e.names.len() && contains_word(&keys,&e.names[i])
+}
+
+// Call i has as many parts as the original gives names to. The first part
+// is the name of the helper.
+fn unpack(t: &mut Terms, e: &Events, i: usize, want: usize, more: bool) -> Option<()> uses alloc {
+    let n = count(&e,i);
+    if n > 1000000 { return None; }
+    arity(&mut t,want,n+1,more)
+}
+
+fn memory(e: &Events, i: usize) -> bool { among(&e,i,b"Mem_read Mem_set Mem_read__1 Mem_set__1") }
+
+fn joint(e: &Events, i: usize) -> bool { among(&e,i,b"Mem_read__1 Mem_set__1") }
+
+fn natural(t: &mut Terms, out: &mut Writer, id: usize) -> Option<()> uses alloc {
+    let mut good = sort(&t,id) == 1;
+    if good {
+        let n = value(&t,id)?;
+        good = 0 <= n && n < 18446744073709551616;
+    }
+    demand(&mut t,good,b"expected natural")?;
+    let n = value(&t,id)?;
+    let text = format_integer(n)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn bit(out: &mut Writer, on: bool) uses alloc {
+    if on { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+// The number of an integer or truth value. Python compares it with
+// other numbers, and a solver term has no such order.
+fn plain(t: &mut Terms, id: usize) -> Option<BigInt> uses alloc {
+    let k = sort(&t,id);
+    if k != 1 && k != 2 { let stopped = halt(&mut t,5); return None; }
+    value(&t,id)
+}
+
+// The projection of one side of one path.
+struct Path { accesses: Vec<usize>, used: Vec<bool>, pc: usize }
+
+fn keep(list: &mut Vec<usize>, n: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,n);
+    Some(())
+}
+
+fn path(e: &Events) -> Option<Path> uses alloc {
+    let mut p = Path { accesses: vec_new(), used: vec_new(), pc: 0 };
+    for i in 0usize..e.names.len() {
+        if memory(&e,i) { keep(&mut p.accesses,i)?; }
+        let room = vec_try_reserve(&mut p.used,1);
+        if !room { return None; }
+        vec_push(&mut p.used,false);
+    }
+    Some(p)
+}
+
+fn digits(text: &[u8]) -> Option<usize> {
+    if text.len() == 0 || text.len() > 9 { return None; }
+    let mut n = 0usize;
+    for i in 0usize..text.len() {
+        if text[i] < 48 || text[i] > 57 || n > 100000000 { return None; }
+        n = n*10+(text[i]-48) as usize;
+    }
+    Some(n)
+}
+
+// The event whose reply this constant is.
+fn reply(t: &mut Terms, p: &mut Path, id: usize) -> Option<usize> uses alloc {
+    let fits = width(&t,id) != 0 && terms::free(&t,id);
+    demand(&mut t,fits,b"not a helper reply")?;
+    let key = terms::name(&t,id)?;
+    let mut found: Option<usize> = None;
+    if starts_with(&key,b"reply_") { found = digits(&key[6..key.len()]); }
+    demand(&mut t,found != None,b"unknown or undefined data dependency")?;
+    let j = found?;
+    demand(&mut t,j < p.pc && j < p.used.len(),b"noncausal dependency")?;
+    if j >= p.used.len() { return None; }
+    p.used[j] = true;
+    Some(j)
+}
+
+fn operand(t: &mut Terms, id: usize, op: &[u8]) -> Option<[usize;2]> uses alloc {
+    let fits = width(&t,id) != 0 && is(&t,id,&op) && terms::arity(&t,id) == 2;
+    demand(&mut t,fits,b"expected binary operation")?;
+    let a = child(&t,id,0)?;
+    let b = child(&t,id,1)?;
+    Some([a,b])
+}
+
+fn constant(t: &mut Terms, id: usize) -> Option<BigInt> uses alloc {
+    let fits = width(&t,id) == 64 && is(&t,id,b"lit");
+    demand(&mut t,fits,b"expected literal 64-bit operand")?;
+    value(&t,id)
+}
+
+fn spelled(out: &mut Writer, n: BigInt) -> Option<()> uses alloc {
+    let text = format_integer(n)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn delta(t: &mut Terms, e: &Events, p: &mut Path, out: &mut Writer, id: usize) -> Option<()> uses alloc {
+    if width(&t,id) != 0 && is(&t,id,b"lit") {
+        put(&mut out,b"(.imm ");
+        let n = constant(&mut t,id)?;
+        spelled(&mut out,n)?;
+        put(&mut out,b")");
+        return Some(());
+    }
+    let j = reply(&mut t,&mut p,id)?;
+    unpack(&mut t,&e,j,5,false)?;
+    let reg = argument(&e,j,0)?;
+    let ext = argument(&e,j,1)?;
+    let shift = argument(&e,j,2)?;
+    let size = argument(&e,j,3)?;
+    let mut good = named(&e,j,b"ExtendReg");
+    if good {
+        let i = plain(&mut t,reg)?;
+        let x = plain(&mut t,ext)?;
+        let w = plain(&mut t,size)?;
+        let s = plain(&mut t,shift)?;
+        good = 0 <= i && i < 32 && x == 3 && w == 64 && width(&t,id) == 64 && (s == 0 || s == 3);
+    }
+    demand(&mut t,good,b"unexpected offset extension")?;
+    put(&mut out,b"(.reg ");
+    natural(&mut t,&mut out,reg)?;
+    put(&mut out,b" (2^");
+    natural(&mut t,&mut out,shift)?;
+    put(&mut out,b"))");
+    Some(())
+}
+
+fn address(t: &mut Terms, e: &Events, p: &mut Path, out: &mut Writer, id: usize, split: bool, depth: usize)
+    -> Option<()> uses alloc decreases depth
+{
+    if depth == 0 { return broken(&mut t); }
+    let fits = width(&t,id) == 64;
+    demand(&mut t,fits,b"address width")?;
+    if split {
+        let parts = operand(&mut t,id,b"bvadd")?;
+        put(&mut out,b"(.plus ");
+        address(&mut t,&e,&mut p,&mut out,parts[0],false,depth-1)?;
+        put(&mut out,b" ");
+        let n = constant(&mut t,parts[1])?;
+        spelled(&mut out,n)?;
+        put(&mut out,b")");
+        return Some(());
+    }
+    if is(&t,id,b"bvand") {
+        let parts = operand(&mut t,id,b"bvand")?;
+        let mask = constant(&mut t,parts[1])?;
+        demand(&mut t,mask == 18446744073709551615,b"invalid address mask")?;
+        put(&mut out,b"(.mask64 ");
+        address(&mut t,&e,&mut p,&mut out,parts[0],false,depth-1)?;
+        put(&mut out,b")");
+        return Some(());
+    }
+    if is(&t,id,b"bvadd") {
+        let parts = operand(&mut t,id,b"bvadd")?;
+        put(&mut out,b"(.add ");
+        address(&mut t,&e,&mut p,&mut out,parts[0],false,depth-1)?;
+        put(&mut out,b" ");
+        delta(&mut t,&e,&mut p,&mut out,parts[1])?;
+        put(&mut out,b")");
+        return Some(());
+    }
+    let j = reply(&mut t,&mut p,id)?;
+    if named(&e,j,b"SP_read") && count(&e,j) == 0 { put(&mut out,b".sp"); return Some(()); }
+    unpack(&mut t,&e,j,3,false)?;
+    let reg = argument(&e,j,0)?;
+    let size = argument(&e,j,1)?;
+    let mut good = named(&e,j,b"X_read");
+    if good {
+        let w = plain(&mut t,size)?;
+        good = w == 64;
+        if good { let i = plain(&mut t,reg)?; good = i < 31; }
+    }
+    demand(&mut t,good,b"bad address source")?;
+    put(&mut out,b"(.x ");
+    natural(&mut t,&mut out,reg)?;
+    put(&mut out,b")");
+    Some(())
+}
+
+fn source(t: &mut Terms, e: &Events, p: &mut Path, out: &mut Writer, id: usize) -> Option<()> uses alloc {
+    let j = reply(&mut t,&mut p,id)?;
+    unpack(&mut t,&e,j,3,false)?;
+    let reg = argument(&e,j,0)?;
+    let size = argument(&e,j,1)?;
+    let mut good = among(&e,j,b"X_read V_read");
+    if good {
+        let i = plain(&mut t,reg)?;
+        let w = plain(&mut t,size)?;
+        good = i < 32 && w == width(&t,id) as BigInt;
+    }
+    demand(&mut t,good,b"unexpected store data")?;
+    put(&mut out,&OPEN);
+    bit(&mut out,named(&e,j,b"V_read"));
+    put(&mut out,b",");
+    natural(&mut t,&mut out,reg)?;
+    put(&mut out,b",");
+    natural(&mut t,&mut out,size)?;
+    put(&mut out,&SHUT);
+    Some(())
+}
+
+fn payload(t: &mut Terms, e: &Events, p: &mut Path, out: &mut Writer, id: usize) -> Option<()> uses alloc {
+    if width(&t,id) != 0 && is(&t,id,b"concat") {
+        let parts = operand(&mut t,id,b"concat")?;
+        put(&mut out,b"(.concat ");
+        source(&mut t,&e,&mut p,&mut out,parts[0])?;
+        put(&mut out,b" ");
+        source(&mut t,&e,&mut p,&mut out,parts[1])?;
+        put(&mut out,b")");
+        return Some(());
+    }
+    put(&mut out,b"(.one ");
+    source(&mut t,&e,&mut p,&mut out,id)?;
+    put(&mut out,b")");
+    Some(())
+}
+
+// The position of the originating load among the memory calls.
+fn load(t: &mut Terms, e: &Events, p: &mut Path, out: &mut Writer, id: usize) -> Option<()> uses alloc {
+    let j = reply(&mut t,&mut p,id)?;
+    let mut good = among(&e,j,b"Mem_read Mem_read__1");
+    if good {
+        if count(&e,j) < 2 { return broken(&mut t); }
+        let size = argument(&e,j,1)?;
+        let w = plain(&mut t,size)?;
+        good = w*8 == width(&t,id) as BigInt;
+    }
+    demand(&mut t,good,b"missing load reply")?;
+    for k in 0usize..p.accesses.len() {
+        if p.accesses[k] == j { number(&mut out,k as u64); return Some(()); }
+    }
+    broken(&mut t)
+}
+
+fn sink(t: &mut Terms, e: &Events, p: &mut Path, out: &mut Writer, id: usize) -> Option<()> uses alloc {
+    let w = width(&t,id);
+    if w != 0 && is(&t,id,b"extract") {
+        if id >= t.rows.len() { return None; }
+        let hi = t.rows[id].hi;
+        let lo = t.rows[id].lo;
+        let x = child(&t,id,0)?;
+        put(&mut out,b"(.extract ");
+        load(&mut t,&e,&mut p,&mut out,x)?;
+        put(&mut out,b" ");
+        number(&mut out,hi as u64);
+        put(&mut out,b" ");
+        number(&mut out,lo as u64);
+        put(&mut out,b")");
+        return Some(());
+    }
+    if w != 0 && is(&t,id,b"zero_extend") {
+        let x = child(&t,id,0)?;
+        put(&mut out,b"(.extend ");
+        load(&mut t,&e,&mut p,&mut out,x)?;
+        put(&mut out,b" ");
+        number(&mut out,width(&t,x) as u64);
+        put(&mut out,b" ");
+        number(&mut out,w as u64);
+        put(&mut out,b")");
+        return Some(());
+    }
+    put(&mut out,b"(.whole ");
+    load(&mut t,&e,&mut p,&mut out,id)?;
+    put(&mut out,b")");
+    Some(())
+}
+
+fn admitted(joint: bool, simd: bool, w: BigInt) -> bool {
+    if joint { return !simd && w == 16; }
+    w == 8 || (w == 1 && !simd) || (w == 16 && simd)
+}
+
+fn route(t: &mut Terms, e: &Events, p: &mut Path, out: &mut Writer, i: usize, desc: usize) -> Option<()>
+    uses alloc
+{
+    let n = count(&e,i);
+    unpack(&mut t,&e,i,4,true)?;
+    let place = argument(&e,i,0)?;
+    let size = argument(&e,i,1)?;
+    let from = argument(&e,i,2)?;
+    let both = joint(&e,i);
+    let own = reply(&mut t,&mut p,from)?;
+    demand(&mut t,own == desc,b"wrong memory descriptor")?;
+    let simd = named(&e,desc,b"CreateAccDescASIMD");
+    let w = plain(&mut t,size)?;
+    demand(&mut t,admitted(both,simd,w),b"unsupported access kind")?;
+    let mut next = 3usize;
+    if both {
+        if n < 4 { return broken(&mut t); }
+        let flag = argument(&e,i,3)?;
+        let good = sort(&t,flag) == 2 && value(&t,flag) == Some(1);
+        demand(&mut t,good,b"missing pair flag")?;
+        next = 4;
+    }
+    let mut data = writer();
+    if n < next { return None; }
+    if among(&e,i,b"Mem_set Mem_set__1") {
+        arity(&mut t,1,n-next,false)?;
+        let v = argument(&e,i,next)?;
+        if !symbolic(&t,v) { return broken(&mut t); }
+        let fits = width(&t,v) as BigInt == w*8;
+        demand(&mut t,fits,b"store size")?;
+        put(&mut data,b"some ");
+        payload(&mut t,&e,&mut p,&mut data,v)?;
+    } else {
+        demand(&mut t,n == next,b"extra memory arguments")?;
+        put(&mut data,b"none");
+    }
+    put(&mut out,&OPEN);
+    let split = p.accesses.len() == 2;
+    address(&mut t,&e,&mut p,&mut out,place,split,64)?;
+    put(&mut out,b",");
+    natural(&mut t,&mut out,size)?;
+    put(&mut out,b",");
+    bit(&mut out,both);
+    put(&mut out,b",");
+    let text = finish(data)?;
+    put(&mut out,&text);
+    put(&mut out,&SHUT);
+    Some(())
+}
+
+fn sunk(t: &mut Terms, e: &Events, p: &mut Path, out: &mut Writer, i: usize) -> Option<()> uses alloc {
+    unpack(&mut t,&e,i,4,false)?;
+    let reg = argument(&e,i,0)?;
+    let size = argument(&e,i,1)?;
+    let v = argument(&e,i,2)?;
+    if width(&t,v) == 0 { return broken(&mut t); }
+    let w = plain(&mut t,size)?;
+    let mut good = w == width(&t,v) as BigInt;
+    if good { let r = plain(&mut t,reg)?; good = r < 32; }
+    demand(&mut t,good,b"wrong register write width")?;
+    put(&mut out,&OPEN);
+    bit(&mut out,named(&e,i,b"V_set"));
+    put(&mut out,b",");
+    natural(&mut t,&mut out,reg)?;
+    put(&mut out,b",");
+    natural(&mut t,&mut out,size)?;
+    put(&mut out,b",");
+    sink(&mut t,&e,&mut p,&mut out,v)?;
+    put(&mut out,&SHUT);
+    Some(())
+}
+
+fn tested(t: &mut Terms, s: &Side, guards: usize, i: usize) -> Option<()> uses alloc {
+    if guards >= s.guards.len() { return broken(&mut t); }
+    let mut key = writer();
+    put(&mut key,b"test_");
+    number(&mut key,i as u64);
+    let text = finish(key)?;
+    let test = variable(&mut t,&text,8)?;
+    demand(&mut t,test == s.guards[guards],b"changed guard source")
+}
+
+fn unread(e: &Events, p: &Path) -> bool {
+    for j in 0usize..e.names.len() {
+        if j >= p.used.len() { return true; }
+        if !p.used[j] && among(&e,j,b"ExtendReg SP_read V_read X_read Mem_read Mem_read__1") { return true; }
+    }
+    false
+}
+
+fn unknown(t: &mut Terms, e: &Events, i: usize) -> Option<()> uses alloc {
+    if i >= e.names.len() { return None; }
+    let text = concat(b"unknown memory path event ",&e.names[i])?;
+    demand(&mut t,false,&text)
+}
+
+// The routes, register writes and stack pointer of one side.
+fn wire(t: &mut Terms, s: &Side, bits: usize) -> Option<Vec<u8>> uses alloc {
+    let mut p = path(&s.events)?;
+    let n = p.accesses.len();
+    demand(&mut t,1 <= n && n <= 2 && s.guards.len() == bits,b"path size")?;
+    let mut routes = writer();
+    let mut sinks = writer();
+    let mut stack = writer();
+    let mut desc = NONE;
+    let mut guards = 0usize;
+    let mut ordered = true;
+    let mut sent = 0usize;
+    let mut written = 0usize;
+    let mut back = false;
+    let total = recorded(&s.events);
+    for i in 0usize..total {
+        p.pc = i;
+        demand(&mut t,!back,b"unexpected event after writeback")?;
+        if among(&s.events,i,b"CreateAccDescASIMD CreateAccDescGPR") {
+            demand(&mut t,desc == NONE,b"multiple descriptors")?;
+            desc = i;
+        } else if among(&s.events,i,b"CheckFPEnabled64 CheckSPAlignment AArch64_SetLSInstructionSyndrome ExtendReg SP_read V_read X_read") {
+            demand(&mut t,sent == 0,b"late input")?;
+        } else if among(&s.events,i,b"HaveLSE2Ext BigEndian") {
+            tested(&mut t,&s,guards,i)?;
+            let endian = named(&s.events,i,b"BigEndian");
+            if endian {
+                if count(&s.events,i) == 0 { broken(&mut t)?; }
+                let from = argument(&s.events,i,0)?;
+                let own = reply(&mut t,&mut p,from)?;
+                demand(&mut t,own == desc,b"unexpected endian test")?;
+            }
+            ordered = ordered && guards < 2 && endian == (guards == 1);
+            if guards > 1000000 { return None; }
+            guards = guards+1;
+        } else if memory(&s.events,i) {
+            demand(&mut t,written == 0,b"late access")?;
+            if sent != 0 { put(&mut routes,b","); }
+            if sent > 1000000 { return None; }
+            sent = sent+1;
+            route(&mut t,&s.events,&mut p,&mut routes,i,desc)?;
+        } else if among(&s.events,i,b"X_set V_set") {
+            if written != 0 { put(&mut sinks,b","); }
+            if written > 1000000 { return None; }
+            written = written+1;
+            sunk(&mut t,&s.events,&mut p,&mut sinks,i)?;
+        } else if named(&s.events,i,b"SP_set") {
+            if count(&s.events,i) == 0 { broken(&mut t)?; }
+            let v = argument(&s.events,i,0)?;
+            address(&mut t,&s.events,&mut p,&mut stack,v,false,64)?;
+            back = true;
+        } else {
+            unknown(&mut t,&s.events,i)?;
+        }
+    }
+    demand(&mut t,ordered && guards == bits && bits <= 2,b"unexpected decision tree")?;
+    demand(&mut t,!unread(&s.events,&p),b"unused read")?;
+    let mut out = writer();
+    put(&mut out,&OPEN);
+    put(&mut out,b"[");
+    let one = finish(routes)?;
+    put(&mut out,&one);
+    put(&mut out,b"],[");
+    let two = finish(sinks)?;
+    put(&mut out,&two);
+    put(&mut out,b"],");
+    if back {
+        put(&mut out,b"some ");
+        let three = finish(stack)?;
+        put(&mut out,&three);
+    } else { put(&mut out,b"none"); }
+    put(&mut out,&SHUT);
+    finish(out)
+}
+
+// The calls that a decoded request makes before its transfers. Request
+// positions are independent of the parameter names that a reader recovers.
+fn call(e: &mut Events, key: &[u8], args: &[usize]) -> Option<()> uses alloc {
+    record(&mut e,&key,&args)
+}
+
+fn given(t: &mut Terms, args: &[usize], i: usize) -> Option<usize> uses alloc {
+    if i >= args.len() { return halt(&mut t,5); }
+    Some(args[i])
+}
+
+fn target(tag: usize) -> usize
+    ensures 7 <= result && result <= 11
+{
+    if tag == 17 || tag == 22 { return 8; }
+    if tag == 18 { return 7; }
+    if tag == 21 { return 11; }
+    9
+}
+
+fn equals(t: &Terms, id: usize, n: BigInt) -> bool uses alloc { value(&t,id) == Some(n) }
+
+struct Request { store: bool, pair: bool, calls: Events }
+
+fn request(t: &mut Terms, tag: usize, args: &[usize], load: usize, store: usize) -> Option<Request>
+    uses alloc
+{
+    let size = given(&mut t,&args,0)?;
+    let extension = tag == 21 || tag == 22;
+    let simd = tag == 18 || tag == 22;
+    let pair = tag == 17 || tag == 18;
+    let first = if extension { 3usize } else { 1usize };
+    let op = given(&mut t,&args,first)?;
+    let base = given(&mut t,&args,first+1)?;
+    let hint = given(&mut t,&args,first+2)?;
+    let at = target(tag);
+    let one = given(&mut t,&args,at)?;
+    let mut two = one;
+    if pair { two = given(&mut t,&args,at+1)?; }
+    let tagged = given(&mut t,&args,if pair { at+2 } else { at+1 })?;
+    let writes = equals(&t,op,store as BigInt);
+    let fits = writes || equals(&t,op,load as BigInt);
+    demand(&mut t,fits,b"unexpected memory operation")?;
+    let mut e = no_calls();
+    let word = whole(&mut t,64)?;
+    if extension {
+        let reg = given(&mut t,&args,2)?;
+        let ext = given(&mut t,&args,1)?;
+        let shift = given(&mut t,&args,if simd { 7 } else { 9 })?;
+        let list = [reg,ext,shift,word];
+        call(&mut e,b"ExtendReg",&list)?;
+    }
+    let none: Vec<usize> = vec_new();
+    if simd {
+        call(&mut e,b"CheckFPEnabled64",&none)?;
+        let list = [op,hint,tagged];
+        call(&mut e,b"CreateAccDescASIMD",&list)?;
+    } else {
+        let level = variable(&mut t,b"el",18)?;
+        let zero = literal(&mut t,0,2)?;
+        let privileged = relation(&mut t,1,level,zero)?;
+        let list = [op,hint,privileged,tagged];
+        call(&mut e,b"CreateAccDescGPR",&list)?;
+    }
+    if equals(&t,base,31) {
+        call(&mut e,b"CheckSPAlignment",&none)?;
+        call(&mut e,b"SP_read",&none)?;
+    } else {
+        let list = [base,word];
+        call(&mut e,b"X_read",&list)?;
+    }
+    if writes {
+        let list = [one,size];
+        if simd { call(&mut e,b"V_read",&list)?; } else { call(&mut e,b"X_read",&list)?; }
+        if pair {
+            let more = [two,size];
+            if simd { call(&mut e,b"V_read",&more)?; } else { call(&mut e,b"X_read",&more)?; }
+        }
+    }
+    if args.len() == 0 { return None; }
+    let last = given(&mut t,&args,args.len()-1)?;
+    if !pair && !simd && equals(&t,last,0) {
+        let bits = value(&t,size)?;
+        let parts = floor_divmod(bits,8)?;
+        let bytes = whole(&mut t,parts[0])?;
+        let no = truth(&mut t,false)?;
+        let mut signed = no;
+        if !writes { signed = given(&mut t,&args,at-1)?; }
+        let kind = given(&mut t,&args,if extension { 7 } else { 6 })?;
+        let full = equals(&t,kind,64);
+        let wide = truth(&mut t,full)?;
+        let list = [bytes,signed,one,wide,no];
+        call(&mut e,b"AArch64_SetLSInstructionSyndrome",&list)?;
+    }
+    if tag == 17 { call(&mut e,b"HaveLSE2Ext",&none)?; }
+    let made = Request { store: writes, pair: pair, calls: e };
+    Some(made)
+}
+
+fn about(prefix: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc { concat(&prefix,&key) }
+
+fn labelled(key: &[u8], j: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"requested ");
+    put(&mut out,&key);
+    put(&mut out,b" argument ");
+    number(&mut out,j as u64);
+    finish(out)
+}
+
+fn announced(t: &mut Terms, z: &mut Solver, e: &Events, want: &Events, i: usize) -> Option<()> uses alloc,io {
+    if i >= want.names.len() { return None; }
+    let same = named(&e,i,&want.names[i]);
+    if !same {
+        let text = about(b"wrong input order at ",&want.names[i])?;
+        return demand(&mut t,false,&text);
+    }
+    let n = count(&e,i);
+    let m = count(&want,i);
+    for j in 0usize..n {
+        if j >= m { return demand(&mut t,false,b"zip() argument 2 is shorter than argument 1"); }
+        let label = labelled(&want.names[i],j)?;
+        let a = argument(&e,i,j)?;
+        let b = argument(&want,i,j)?;
+        agree(&mut t,&mut z,a,b,&label)?;
+    }
+    demand(&mut t,m == n,b"zip() argument 2 is longer than argument 1")
+}
+
+// The transfers follow at once, with one endianness test after a joint
+// load or before a joint store. Only register writes may come later.
+fn transfers(e: &Events, from: usize, store: bool, pair: bool, both: bool) -> bool {
+    let mut at = from;
+    if at > 1000000 { return false; }
+    if both && store {
+        if !named(&e,at,b"BigEndian") { return false; }
+        at = at+1;
+    }
+    let rounds = if pair && !both { 2usize } else { 1usize };
+    for k in 0usize..rounds {
+        let mut good = false;
+        if both { good = if store { named(&e,at,b"Mem_set__1") } else { named(&e,at,b"Mem_read__1") }; }
+        else { good = if store { named(&e,at,b"Mem_set") } else { named(&e,at,b"Mem_read") }; }
+        if !good || at >= e.names.len() || at > 1000001 { return false; }
+        at = at+1;
+    }
+    if both && !store {
+        if at > 1000002 || !named(&e,at,b"BigEndian") { return false; }
+        at = at+1;
+    }
+    if at > e.names.len() { return false; }
+    for i in at..e.names.len() {
+        if !among(&e,i,b"SP_set X_set V_set") { return false; }
+    }
+    true
+}
+
+fn inputs(t: &mut Terms, z: &mut Solver, s: &Side, r: &Request, tag: usize, bits: &[u8]) -> Option<()>
+    uses alloc,io
+{
+    let n = recorded(&r.calls);
+    for i in 0usize..n { announced(&mut t,&mut z,&s.events,&r.calls,i)?; }
+    let mut good = tag != 17 && bits.len() == 0;
+    if tag == 17 && bits.len() == 1 { good = bits[0] == 0; }
+    if tag == 17 && bits.len() == 2 { good = bits[0] == 1; }
+    demand(&mut t,good,b"missing or unexpected memory decisions")?;
+    let both = tag == 17 && bits.len() == 2;
+    if n > recorded(&s.events) { return None; }
+    demand(&mut t,transfers(&s.events,n,r.store,r.pair,both),b"unexpected memory guard or access order")
+}
+
+// Collect the names of the calls.
+fn gather(calls: &mut Events, e: &Events) -> Option<()> uses alloc {
+    let none: Vec<usize> = vec_new();
+    for i in 0usize..e.names.len() { call(&mut calls,&e.names[i],&none)?; }
+    Some(())
+}
+
+fn add(list: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> uses alloc {
+    let own = copy(&text)?;
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,own);
+    Some(())
+}
+
+// The two sides of all paths, for the decisions 0, 10 and 11 of a pair
+// and for the only path of every other request.
+fn chosen(t: &mut Terms, texts: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    demand(&mut t,texts.len() == 2 || texts.len() == 6,b"not the LSE2 tree")?;
+    let mut out = writer();
+    put(&mut out,&OPEN);
+    for c in 0usize..2 {
+        if c != 0 { put(&mut out,b","); }
+        if c >= texts.len() { return None; }
+        put(&mut out,&OPEN);
+        put(&mut out,&texts[c]);
+        if texts.len() == 6 {
+            if c+4 >= texts.len() { return None; }
+            put(&mut out,b",some (");
+            put(&mut out,&texts[c+2]);
+            put(&mut out,b",");
+            put(&mut out,&texts[c+4]);
+            put(&mut out,b")");
+        } else { put(&mut out,b",none"); }
+        put(&mut out,&SHUT);
+    }
+    put(&mut out,&SHUT);
+    finish(out)
+}
+
+pub fn project(t: &mut Terms, z: &mut Solver, sail: &Code, c: &Code, tag: usize, args: &[usize], load: usize,
+               store: usize) -> Option<Projection>
+{
+    if tag < 17 || tag > 22 { return None; }
+    let mut w = walk();
+    let mut texts: Vec<Vec<u8>> = vec_new();
+    let mut calls = no_calls();
+    let mut paths = 0usize;
+    for step in 0usize..131072 {
+        if w.over { break; }
+        let bits = copy(&w.bits)?;
+        let mut left = side(b"0",false,&bits)?;
+        let mut right = side(b"1",false,&bits)?;
+        let ended = follow(&mut t,&mut z,&mut left,&mut right,&sail,&c,&args)?;
+        if ended {
+            let r = request(&mut t,tag,&args,load,store)?;
+            inputs(&mut t,&mut z,&left,&r,tag,&bits)?;
+            inputs(&mut t,&mut z,&right,&r,tag,&bits)?;
+            let one = wire(&mut t,&left,bits.len())?;
+            add(&mut texts,&one)?;
+            let two = wire(&mut t,&right,bits.len())?;
+            add(&mut texts,&two)?;
+            gather(&mut calls,&left.events)?;
+            if paths > 1000000 { return None; }
+            paths = paths+1;
+            onward(&mut w)?;
+        } else { deeper(&mut t,&mut w)?; }
+    }
+    if !w.over { return None; }
+    let text = chosen(&mut t,&texts)?;
+    if text.len() == 0 { return None; }
+    let made = Projection { text: text, paths: paths, calls: calls };
+    Some(made)
+}

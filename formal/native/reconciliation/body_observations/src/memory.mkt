@@ -1,0 +1,1362 @@
+use std::byte_writer::Writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::field;
+use std::json::is_value;
+use std::json_edit::disjoint_union;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::member_offsets;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+const FIRST: usize = 17;
+const LAST: usize = 23;
+
+fn refused(reason: &[u8], detail: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(&detail);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn demand(good: bool, reason: &[u8]) -> Option<()>
+    uses io
+    ensures match result { Some(_) => good, None => !good, }
+{
+    if good { return Some(()); }
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+// One line of output.
+fn line(out: &mut Writer) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() > 1, None => true, }
+{
+    let text = take(&mut out)?;
+    if text.len() == 0 { return None; }
+    concat(&text,b"\n")
+}
+
+fn canonical(out: &mut Writer) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() > 1, None => true, }
+{
+    let text = take(&mut out)?;
+    let sorted = sorted_ascii(&text)?;
+    if sorted.len() == 0 { return None; }
+    concat(&sorted,b"\n")
+}
+
+fn value(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let text = encoded(&doc,pos)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let quoted = encode(&text)?;
+    put(&mut out,&quoted);
+    Some(())
+}
+
+fn fields(doc: &[u8], pos: usize, n: usize) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result { Some(row) => row.len() == n, None => true, }
+{
+    let row = array_offsets(&doc,pos)?;
+    if row.len() != n { return None; }
+    Some(row)
+}
+
+fn found(doc: &[u8], object: usize, key: &[u8]) -> Option<usize>
+    ensures match result { Some(at) => at < doc.len(), None => true, }
+{
+    let at = field(&doc,object,&key);
+    if at >= doc.len() { return None; }
+    Some(at)
+}
+
+fn digits(n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,n as u64);
+    take(&mut out)
+}
+
+fn pinned(data: &[u8], hash: &[u8]) -> bool uses alloc {
+    let own = std::sha256::hex(&data);
+    equal(&own,&hash)
+}
+
+// The members of an object, with another text on one side of one pair.
+fn table(out: &mut Writer, names: &[u8], pairs: &[u8]) -> Option<()> uses alloc {
+    let keys = array_offsets(&names,0)?;
+    let rows = array_offsets(&pairs,0)?;
+    if keys.len() != rows.len() { return None; }
+    put(&mut out,b"{");
+    for i in 0usize..keys.len() {
+        if i >= keys.len() || i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        value(&mut out,&names,keys[i])?;
+        put(&mut out,b":");
+        value(&mut out,&pairs,rows[i])?;
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+// The name of target i, from 17 to 22.
+fn target(targets: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&targets,0)?;
+    if i == 0 || i > rows.len() { return None; }
+    string(&targets,rows[i-1])
+}
+
+fn tag_names(targets: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in FIRST..LAST {
+        if i != FIRST { put(&mut out,b","); }
+        let name = target(&targets,i)?;
+        quote(&mut out,&name)?;
+    }
+    put(&mut out,b"]");
+    take(&mut out)
+}
+
+// The digests of the archive for both sides of a definition.
+fn known(doc: &[u8], tag: usize, pairs: &[u8], pair: usize) -> Option<bool> uses alloc {
+    let key = digits(tag)?;
+    let groups = found(&doc,0,b"definitions")?;
+    let group = found(&doc,groups,b"execution")?;
+    let pair_ = found(&doc,group,&key)?;
+    let hashes = fields(&doc,pair_,2)?;
+    let texts = fields(&pairs,pair,2)?;
+    for c in 0usize..2 {
+        if c >= hashes.len() || c >= texts.len() { return None; }
+        let hash = string(&doc,hashes[c])?;
+        let text = string(&pairs,texts[c])?;
+        let good = pinned(&text,&hash);
+        if !good { return Some(false); }
+    }
+    Some(true)
+}
+
+// Compare two lists of arguments as Python orders tuples.
+fn ascending(doc: &[u8], left: usize, right: usize) -> Option<bool> uses alloc {
+    let a = array_offsets(&doc,left)?;
+    let b = array_offsets(&doc,right)?;
+    for i in 0usize..a.len() {
+        if i >= b.len() || i >= a.len() { return Some(false); }
+        let x = unsigned(&doc,a[i])?;
+        let y = unsigned(&doc,b[i])?;
+        if x != y { return Some(x < y); }
+    }
+    Some(a.len() < b.len())
+}
+
+fn wanted(tag: u64) -> bool { tag >= FIRST as u64 && tag < LAST as u64 }
+
+// The requests of the archive are those of the execution table, each at
+// least once.
+fn census(doc: &[u8], rows: &[u8]) -> Option<()> uses alloc,io {
+    let list_ = found(&doc,0,b"requests")?;
+    let list = array_offsets(&doc,list_)?;
+    let mut total = 0usize;
+    let mut distinct = 0usize;
+    let mut seen: Vec<usize> = vec_new();
+    let mut tags: Vec<usize> = vec_new();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let row = fields(&doc,list[i],6)?;
+        let tag = unsigned(&doc,row[4])?;
+        let args = row[5];
+        if wanted(tag) {
+            if total > 1000000 { return None; }
+            total = total+1;
+            let mut fresh = true;
+            for j in 0usize..seen.len() {
+                if j >= tags.len() || j >= seen.len() { return None; }
+                if tags[j] == tag as usize && same(&doc,seen[j],args) { fresh = false; break; }
+            }
+            if fresh {
+                let room = vec_try_reserve(&mut seen,1);
+                let more = vec_try_reserve(&mut tags,1);
+                if !room || !more { return None; }
+                vec_push(&mut seen,args);
+                vec_push(&mut tags,tag as usize);
+            }
+        }
+    }
+    distinct = seen.len();
+    demand(total == 323 && distinct == 258,b"memory census")?;
+    let mut held = 0usize;
+    for tag in FIRST..LAST {
+        let key = digits(tag)?;
+        let table_ = found(&rows,0,&key)?;
+        let table = array_offsets(&rows,table_)?;
+        for i in 0usize..table.len() {
+            if i >= table.len() { return None; }
+            let row = fields(&rows,table[i],3)?;
+            let own = row[0];
+            let args = encoded(&rows,own)?;
+            let mut there = false;
+            for j in 0usize..seen.len() {
+                if j >= tags.len() || j >= seen.len() { return None; }
+                if tags[j] == tag && is_value(&doc,seen[j],&args) { there = true; break; }
+            }
+            if i > 0 && i-1 < table.len() {
+                let before = fields(&rows,table[i-1],3)?;
+                let next = ascending(&rows,before[0],own)?;
+                there = there && next;
+            }
+            demand(there,b"memory request mismatch")?;
+            if held > 1000000 { return None; }
+            held = held+1;
+        }
+    }
+    demand(held == distinct,b"memory request mismatch")
+}
+
+pub fn inputs(raw: &[u8], targets: &[u8], sail: &[u8], model: &[u8], spans: &[u8]) -> Option<Vec<u8>> {
+    let good = pinned(&raw,b"e363125ebbc8d00dc4c035ea59af7eb546c1833448d442ffc655198365b9b5de");
+    demand(good,b"changed observation archive")?;
+    let doc = compact(&raw)?;
+    let list = compact(&targets)?;
+    let source = pinned(&sail,b"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8");
+    demand(source,b"different instruction source")?;
+    let names = tag_names(&list)?;
+    let pairs = programs::definitions_of(&names,&sail,&model,&spans)?;
+    let cut = array_offsets(&pairs,0)?;
+    let executed = found(&doc,0,b"execution")?;
+    let mut rows = writer();
+    let mut out = writer();
+    put(&mut out,b"[{");
+    put(&mut rows,b"{");
+    for tag in FIRST..LAST {
+        if tag-FIRST >= cut.len() { return None; }
+        let ours = known(&doc,tag,&pairs,cut[tag-FIRST])?;
+        demand(ours,b"different execution routine")?;
+        if tag != FIRST { put(&mut out,b","); put(&mut rows,b","); }
+        let key = digits(tag)?;
+        quote(&mut out,&key)?;
+        put(&mut out,b":");
+        value(&mut out,&pairs,cut[tag-FIRST])?;
+        quote(&mut rows,&key)?;
+        put(&mut rows,b":");
+        let name = target(&list,tag)?;
+        let row_ = found(&doc,executed,&name)?;
+        value(&mut rows,&doc,row_)?;
+    }
+    put(&mut rows,b"}");
+    let table = take(&mut rows)?;
+    census(&doc,&table)?;
+    put(&mut out,b"},");
+    put(&mut out,&table);
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+fn wrappers() -> Option<Vec<u8>> uses alloc {
+    copy(b"[\"Mem_read\",\"Mem_read__1\",\"Mem_read__2\",\"Mem_set\",\"Mem_set__1\",\"Mem_set__2\",\"AArch64_MemSingle_read\",\"AArch64_MemSingle_set\"]")
+}
+
+fn controls() -> Option<Vec<u8>> uses alloc {
+    copy(b"[\"NewAccDesc\",\"CreateAccDescASIMD\",\"CreateAccDescGPR\",\"AlignmentEnforced\",\"TranslationRegime\",\"AArch64_UnalignedAccessFaults\"]")
+}
+
+// The only place where a line starts with the text.
+fn only(text: &[u8], key: &[u8]) -> Option<usize>
+    ensures match result { Some(at) => at <= text.len(), None => true, }
+{
+    let mut place: Option<usize> = None;
+    let mut pos = 0usize;
+    while pos < text.len()
+        invariant match place { Some(at) => at <= text.len(), None => true, }
+        decreases text.len()-pos
+    {
+        let at = find(&text,&key,pos);
+        if at >= text.len() || at < pos { break; }
+        if at == 0 || text[at-1] == 10 {
+            if place != None { return None; }
+            place = Some(at);
+        }
+        pos = at+1;
+    }
+    place
+}
+
+fn blank(byte: u8) -> bool { byte == 32 || (byte >= 9 && byte <= 13) }
+
+fn starts(text: &[u8], pos: usize, key: &[u8]) -> bool {
+    pos <= text.len() && key.len() <= text.len()-pos && equal(&text[pos..pos+key.len()],&key)
+}
+
+// Bit A of SCTLR_EL1 is bit one in the declaration of the register.
+fn bitfield(text: &[u8]) -> Option<bool> uses alloc {
+    let head = b"bitfield SCTLR_EL1_Type : bits(64) =";
+    let at = only(&text,&head)?;
+    let mut pos = at;
+    if text.len()-at < head.len() { return None; }
+    pos = at+head.len();
+    while pos < text.len() && blank(text[pos])
+        invariant pos <= text.len()
+        decreases text.len()-pos
+    { pos = pos+1; }
+    if pos >= text.len() || text[pos] != 123 { return Some(false); }
+    let stop = find(&text,b"}",pos);
+    let mut lines = 0usize;
+    while pos < stop && pos < text.len()
+        decreases text.len()-pos
+    {
+        let mut from = pos;
+        while from < text.len() && blank(text[from])
+            invariant pos <= from && from <= text.len()
+            decreases text.len()-from
+        { from = from+1; }
+        if starts(&text,from,b"A : ") {
+            if lines > 0 || !starts(&text,from,b"A : 1..1,\n") { return Some(false); }
+            lines = 1;
+        }
+        let end = find(&text,b"\n",from);
+        if end >= text.len() || end < pos { break; }
+        pos = end+1;
+    }
+    let line_ = only(&text,b"register SCTLR_EL1 : ")?;
+    Some(lines == 1 && starts(&text,line_,b"register SCTLR_EL1 : SCTLR_EL1_Type\n"))
+}
+
+pub fn base(text: &[u8], model: &[u8], spans: &[u8]) -> Option<Vec<u8>> {
+    let good = pinned(&text,b"fd821c10dc096e4c4e5191f57aae5c73c6c90a686d7173509657b7f7dd379ee7");
+    demand(good,b"changed base helpers")?;
+    let profile = controls()?;
+    let pairs = programs::definitions_of(&profile,&text,&model,&spans)?;
+    let field_ = bitfield(&text);
+    demand(field_ == Some(true),b"changed Sail SCTLR_EL1.A field")?;
+    let accessor = programs::generated_of(b"[\"_get_SCTLR_EL1_Type_A\"]",&model,&spans)?;
+    let own = array_offsets(&accessor,0)?;
+    if own.len() != 1 { return None; }
+    let names = wrappers()?;
+    let cut = programs::definitions_of(&names,&text,&model,&spans)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    table(&mut out,&names,&cut)?;
+    put(&mut out,b",");
+    let mut members = writer();
+    table(&mut members,&profile,&pairs)?;
+    let mut last = writer();
+    put(&mut last,b"{\"_get_SCTLR_EL1_Type_A\":[null,");
+    value(&mut last,&accessor,own[0])?;
+    put(&mut last,b"]}");
+    let left = take(&mut members)?;
+    let right = take(&mut last)?;
+    let all = disjoint_union(&left,&right)?;
+    put(&mut out,&all);
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+// Join the Sail texts of one group with the generated functions.
+fn group(out: &mut Writer, doc: &[u8], pos: usize, model: &[u8], spans: &[u8]) -> Option<()> uses alloc,io {
+    let rows = member_offsets(&doc,pos)?;
+    let mut list = writer();
+    put(&mut list,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut list,b","); }
+        value(&mut list,&doc,rows[i].key)?;
+    }
+    put(&mut list,b"]");
+    let names = take(&mut list)?;
+    let texts = programs::generated_of(&names,&model,&spans)?;
+    let cut = array_offsets(&texts,0)?;
+    if cut.len() != rows.len() { return None; }
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= cut.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        value(&mut out,&doc,rows[i].key)?;
+        put(&mut out,b":[");
+        value(&mut out,&doc,rows[i].value)?;
+        put(&mut out,b",");
+        value(&mut out,&texts,cut[i])?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn groups(sources: &[u8], model: &[u8], spans: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&sources)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let offsets = found(&doc,0,b"offsets")?;
+    group(&mut out,&doc,offsets,&model,&spans)?;
+    put(&mut out,b",");
+    let alignment = found(&doc,0,b"alignment")?;
+    group(&mut out,&doc,alignment,&model,&spans)?;
+    put(&mut out,b",");
+    let pins = std::json_members::omit_fields(&doc,0,b"[\"offsets\",\"alignment\"]")?;
+    put(&mut out,&pins);
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+// Each helper with both texts, for body_execution definitions. The edit
+// replaces the text on one side.
+fn forest(out: &mut Writer, doc: &[u8], pos: usize, edit: &[u8]) -> Option<()> uses alloc {
+    let rows = member_offsets(&doc,pos)?;
+    let other = array_offsets(&edit,0)?;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        value(&mut out,&doc,rows[i].key)?;
+        put(&mut out,b",");
+        let mut here = false;
+        if other.len() == 3 {
+            let name = encoded(&doc,rows[i].key)?;
+            here = is_value(&edit,other[0],&name);
+        }
+        if here && other.len() == 3 {
+            let pair = fields(&doc,rows[i].value,2)?;
+            let c = is_value(&edit,other[1],b"true");
+            put(&mut out,b"[");
+            if c { value(&mut out,&doc,pair[0])?; } else { value(&mut out,&edit,other[2])?; }
+            put(&mut out,b",");
+            if c { value(&mut out,&edit,other[2])?; } else { value(&mut out,&doc,pair[1])?; }
+            put(&mut out,b"]");
+        } else { value(&mut out,&doc,rows[i].value)?; }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn trees(sources: &[u8], index: usize) -> Option<Vec<u8>> {
+    let doc = compact(&sources)?;
+    let top = fields(&doc,0,3)?;
+    if index > 1 { return None; }
+    let mut out = writer();
+    forest(&mut out,&doc,top[index],b"[]")?;
+    line(&mut out)
+}
+
+pub fn auxiliary(sources: &[u8], plan: &[u8], index: usize) -> Option<Vec<u8>> {
+    let doc = compact(&sources)?;
+    let list = compact(&plan)?;
+    let top = fields(&doc,0,3)?;
+    let parts = fields(&list,0,4)?;
+    let rows = array_offsets(&list,parts[3])?;
+    if index >= rows.len() { return None; }
+    let row = fields(&list,rows[index],4)?;
+    let mode = string(&list,row[0])?;
+    let offsets = equal(&mode,b"offsets");
+    if !offsets && !equal(&mode,b"alignment") { return None; }
+    let mut edit = writer();
+    put(&mut edit,b"[");
+    value(&mut edit,&list,row[1])?;
+    put(&mut edit,b",");
+    value(&mut edit,&list,row[2])?;
+    put(&mut edit,b",");
+    value(&mut edit,&list,row[3])?;
+    put(&mut edit,b"]");
+    let changed = take(&mut edit)?;
+    let mut out = writer();
+    forest(&mut out,&doc,if offsets { top[0] } else { top[1] },&changed)?;
+    line(&mut out)
+}
+
+pub fn projections(inputs: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&inputs)?;
+    let top = fields(&doc,0,2)?;
+    let pairs = top[0];
+    let requests_at = top[1];
+    let mut out = writer();
+    put(&mut out,b"[");
+    for tag in FIRST..LAST {
+        let key = digits(tag)?;
+        if tag != FIRST { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&key);
+        put(&mut out,b",");
+        let pair_ = found(&doc,pairs,&key)?;
+        value(&mut out,&doc,pair_)?;
+        put(&mut out,b",");
+        let requests_ = found(&doc,requests_at,&key)?;
+        arguments(&mut out,&doc,requests_)?;
+        put(&mut out,b",false]");
+    }
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+fn arguments(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let row = fields(&doc,rows[i],3)?;
+        value(&mut out,&doc,row[0])?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// A JSON string instead of an answer is the refusal of the observer.
+fn accepted(doc: &[u8], pos: usize) -> Option<()> uses alloc,io {
+    if pos >= doc.len() { return None; }
+    if doc[pos] != 34 { return Some(()); }
+    let text = string(&doc,pos)?;
+    refused(b"",&text)
+}
+
+fn sorted_at(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let text = encoded(&doc,pos)?;
+    sorted_ascii(&text)
+}
+
+// Add the counts of one object to a table with the same names in order
+// of their first use.
+struct Tally { names: Vec<Vec<u8>>, counts: Vec<u64> }
+
+fn counted(t: &mut Tally, name: &[u8], n: u64) -> Option<()> uses alloc {
+    if n > 1000000000 { return None; }
+    for i in 0usize..t.names.len() {
+        if i >= t.names.len() || i >= t.counts.len() { return None; }
+        if equal(&t.names[i],&name) {
+            if t.counts[i] > 1000000000 { return None; }
+            t.counts[i] = t.counts[i]+n;
+            return Some(());
+        }
+    }
+    let own = copy(&name)?;
+    let room = vec_try_reserve(&mut t.names,1);
+    let more = vec_try_reserve(&mut t.counts,1);
+    if !room || !more { return None; }
+    vec_push(&mut t.names,own);
+    vec_push(&mut t.counts,n);
+    Some(())
+}
+
+fn tallied(out: &mut Writer, t: &Tally) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..t.names.len() {
+        if i >= t.names.len() || i >= t.counts.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        quote(&mut out,&t.names[i])?;
+        put(&mut out,b":");
+        number(&mut out,t.counts[i]);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+// A list of natural numbers below two to the power 64.
+fn naturals(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc,io {
+    let items = array_offsets(&doc,pos)?;
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let n = unsigned(&doc,items[i]);
+        demand(n != None,b"expected natural")?;
+        let own = n?;
+        number(&mut out,own);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn label(out: &mut Writer, tag: usize, j: usize) uses alloc {
+    put(&mut out,b"p");
+    number(&mut out,tag as u64);
+    put(&mut out,b"_");
+    number(&mut out,j as u64);
+}
+
+pub fn bodies(inputs: &[u8], answers: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&inputs)?;
+    let list = compact(&answers)?;
+    let top = fields(&doc,0,2)?;
+    let requests_at = top[1];
+    let groups = fields(&list,0,LAST-FIRST)?;
+    let mut text = writer();
+    put(&mut text,b"import MemoryCalls\nnamespace NiuePay.MemoryCalls.Observed\n");
+    put(&mut text,b"set_option maxRecDepth 32768\nset_option maxHeartbeats 120000000\n");
+    let mut events = Tally { names: vec_new(), counts: vec_new() };
+    let mut branches = Tally { names: vec_new(), counts: vec_new() };
+    let mut requests = 0usize;
+    let mut paths = 0u64;
+    for tag in FIRST..LAST {
+        let key = digits(tag)?;
+        let requests_ = found(&doc,requests_at,&key)?;
+        let rows = array_offsets(&doc,requests_)?;
+        if tag-FIRST >= groups.len() { return None; }
+        let own = array_offsets(&list,groups[tag-FIRST])?;
+        if rows.len() != own.len() || rows.len() > 1000000 { return None; }
+        let mut entries = writer();
+        for j in 0usize..rows.len() {
+            if j >= rows.len() || j >= own.len() { return None; }
+            accepted(&list,own[j])?;
+            let row = fields(&doc,rows[j],3)?;
+            let args = row[0];
+            let expected_count = row[1];
+            let expected_calls = row[2];
+            let answer = fields(&list,own[j],3)?;
+            let program_at = answer[0];
+            let actual_count = answer[1];
+            let actual_calls = answer[2];
+            let count = unsigned(&doc,expected_count)?;
+            let expected = sorted_at(&doc,expected_calls)?;
+            let actual = sorted_at(&list,actual_calls)?;
+            demand(unsigned(&list,actual_count) == Some(count) && equal(&expected,&actual),b"changed execution path")?;
+            counted(&mut branches,&key,count)?;
+            let calls = member_offsets(&list,actual_calls)?;
+            for k in 0usize..calls.len() {
+                if k >= calls.len() { return None; }
+                let name = string(&list,calls[k].key)?;
+                let paths_ = unsigned(&list,calls[k].value)?;
+                counted(&mut events,&name,paths_)?;
+            }
+            if paths > 1000000000 || count > 1000000000 || requests > 1000000000 { return None; }
+            paths = paths+count;
+            requests = requests+1;
+            put(&mut text,b"private def ");
+            label(&mut text,tag,j);
+            put(&mut text,b" : Paths := ");
+            let program = string(&list,program_at)?;
+            put(&mut text,&program);
+            put(&mut text,b"\n");
+            if j != 0 { put(&mut entries,b",\n  "); }
+            put(&mut entries,b"(");
+            naturals(&mut entries,&doc,args)?;
+            put(&mut entries,b",");
+            label(&mut entries,tag,j);
+            put(&mut entries,b")");
+        }
+        put(&mut text,b"def rows");
+        put(&mut text,&key);
+        put(&mut text,b" : List (List Nat \xc3\x97 Paths) := [\n  ");
+        if rows.len() != 0 {
+            let all = take(&mut entries)?;
+            put(&mut text,&all);
+        }
+        put(&mut text,b"]\n");
+    }
+    demand(paths == 464,b"path census")?;
+    put(&mut text,b"def rows : Nat \xe2\x86\x92 List (List Nat \xc3\x97 Paths)\n");
+    for tag in FIRST..LAST {
+        put(&mut text,b"  | ");
+        number(&mut text,tag as u64);
+        put(&mut text,b" => rows");
+        number(&mut text,tag as u64);
+        put(&mut text,b"\n");
+    }
+    put(&mut text,b"  | _ => []\nend NiuePay.MemoryCalls.Observed\n");
+    let module = take(&mut text)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    quote(&mut out,&module)?;
+    put(&mut out,b",");
+    tallied(&mut out,&branches)?;
+    put(&mut out,b",");
+    tallied(&mut out,&events)?;
+    put(&mut out,b",");
+    number(&mut out,requests as u64);
+    put(&mut out,b",");
+    number(&mut out,paths);
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+// The transfers in the order of the table. Each has side, direction,
+// size, SIMD, joint pair, residue, LSE2, DEVPAGE2 and LRCPC3.
+const GROUPS: usize = 512;
+
+fn truth(out: &mut Writer, on: bool) uses alloc {
+    if on { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+fn wide(kind: usize) -> usize {
+    if kind == 0 { return 1; }
+    if kind == 1 { return 8; }
+    16
+}
+
+// Two descriptor classes at size eight and one everywhere else.
+fn classes(kind: usize) -> usize
+    ensures 1 <= result && result <= 2
+{
+    if kind == 1 { 2 } else { 1 }
+}
+
+// The flags and residue of a group, from its number.
+fn shape(g: usize) -> [usize;5]
+    ensures result[1] < 4 && result[4] < 16
+{
+    [g/256%2,g/64%4,g/32%2,g/16%2,g%16]
+}
+
+fn transfer(out: &mut Writer, s: [usize;5], store: bool, simd: bool, rcpc: bool, enforced: bool) uses alloc {
+    put(&mut out,b"[");
+    truth(&mut out,s[0] == 1);
+    put(&mut out,b",");
+    truth(&mut out,store);
+    put(&mut out,b",");
+    number(&mut out,wide(s[1]) as u64);
+    put(&mut out,b",");
+    truth(&mut out,simd);
+    put(&mut out,b",");
+    truth(&mut out,s[1] == 3);
+    put(&mut out,b",");
+    number(&mut out,s[4] as u64);
+    put(&mut out,b",");
+    truth(&mut out,s[2] == 1);
+    put(&mut out,b",");
+    truth(&mut out,s[3] == 1);
+    put(&mut out,b",");
+    truth(&mut out,rcpc);
+    put(&mut out,b",");
+    truth(&mut out,enforced);
+    put(&mut out,b"]");
+}
+
+pub fn cases(sources: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&sources)?;
+    let top = fields(&doc,0,2)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    value(&mut out,&doc,top[0])?;
+    put(&mut out,b",[[null,[");
+    for g in 0usize..GROUPS {
+        let s = shape(g);
+        let n = classes(s[1]);
+        for k in 0usize..8*n {
+            if g != 0 || k != 0 { put(&mut out,b","); }
+            let simd = if n == 2 { k/4%2 == 1 } else { s[1] == 2 };
+            transfer(&mut out,s,k/(4*n) == 1,simd,k/2%2 == 1,k%2 == 1);
+        }
+    }
+    put(&mut out,b"]]]]");
+    line(&mut out)
+}
+
+fn unaligned(s: [usize;5]) -> bool
+    ensures result ==> s[1] != 0
+{
+    if s[1] == 0 { return false; }
+    if s[1] == 2 { return s[4]%16 != 0; }
+    s[4]%8 != 0
+}
+
+// One partition as a Lean list.
+fn rendered(out: &mut Writer, doc: &[u8], pos: usize) -> Option<usize> uses alloc {
+    let parts = array_offsets(&doc,pos)?;
+    put(&mut out,b"[");
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let row = fields(&doc,parts[i],4)?;
+        put(&mut out,b"\xe2\x9f\xa8");
+        for k in 0usize..4 {
+            if k >= row.len() { return None; }
+            if k != 0 { put(&mut out,b","); }
+            value(&mut out,&doc,row[k])?;
+        }
+        put(&mut out,b"\xe2\x9f\xa9");
+    }
+    put(&mut out,b"]");
+    Some(parts.len())
+}
+
+fn kind_name(kind: usize) -> Option<Vec<u8>> uses alloc {
+    if kind == 0 { return copy(b"byte"); }
+    if kind == 1 { return copy(b"word"); }
+    if kind == 2 { return copy(b"vector"); }
+    copy(b"paired")
+}
+
+pub fn partitions(answers: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&answers)?;
+    let top = fields(&doc,0,1)?;
+    let list = array_offsets(&doc,top[0])?;
+    let mut first: Vec<usize> = vec_new();
+    let mut patterns: Vec<usize> = vec_new();
+    let mut names: Vec<usize> = vec_new();
+    let mut lengths = Tally { names: vec_new(), counts: vec_new() };
+    let mut text = writer();
+    put(&mut text,b"import MemoryCallsParts\nnamespace NiuePay.MemoryCalls.Parts.Observed\n");
+    put(&mut text,b"set_option maxRecDepth 16384\n");
+    let mut at = 0usize;
+    for g in 0usize..GROUPS {
+        let s = shape(g);
+        let n = 4*classes(s[1]);
+        if at > 1000000 || at >= list.len() || first.len() < g { return None; }
+        let row = list[at];
+        for k in 0usize..n {
+            let i = at+2*k;
+            if i+1 >= list.len() || list[i] >= doc.len() || list[i+1] >= doc.len() { return None; }
+            accepted(&doc,list[i])?;
+            accepted(&doc,list[i+1])?;
+            let aborted = is_value(&doc,list[i+1],b"null");
+            let same_ = if unaligned(s) { aborted } else { same(&doc,list[i],list[i+1]) };
+            demand(same_,b"different enforced path")?;
+            demand(same(&doc,row,list[i]),b"shape varies with direction, ASIMD or LRCPC3")?;
+        }
+        at = at+2*n;
+        push(&mut first,row)?;
+        let mut name = patterns.len();
+        for k in 0usize..patterns.len() {
+            if k < patterns.len() && same(&doc,patterns[k],row) { name = k; break; }
+        }
+        if name == patterns.len() {
+            push(&mut patterns,row)?;
+            put(&mut text,b"private def parts");
+            number(&mut text,name as u64);
+            put(&mut text,b" : List Part := ");
+            let size = rendered(&mut text,&doc,row)?;
+            put(&mut text,b"\n");
+        }
+        push(&mut names,name)?;
+        if s[0] == 1 {
+            if g < 256 || g-256 >= first.len() { return None; }
+            demand(same(&doc,first[g-256],row),b"Sail and C disagree on inner calls")?;
+            let parts = array_offsets(&doc,row)?;
+            let key = digits(parts.len())?;
+            counted(&mut lengths,&key,1)?;
+        }
+    }
+    if at != list.len() { return None; }
+    for g in 0usize..GROUPS {
+        let s = shape(g);
+        if g%256 == 0 {
+            if g == 0 { put(&mut text,b"def sail"); } else { put(&mut text,b"def generated"); }
+            put(&mut text,b" : Kind \xe2\x86\x92 Bool \xe2\x86\x92 Bool \xe2\x86\x92 List (List Part)\n");
+        }
+        if g%16 == 0 {
+            put(&mut text,b"  | .");
+            let kind = kind_name(s[1])?;
+            put(&mut text,&kind);
+            put(&mut text,b",");
+            truth(&mut text,s[2] == 1);
+            put(&mut text,b",");
+            truth(&mut text,s[3] == 1);
+            put(&mut text,b" => [");
+        } else { put(&mut text,b","); }
+        if g >= names.len() { return None; }
+        put(&mut text,b"parts");
+        number(&mut text,names[g] as u64);
+        if g%16 == 15 { put(&mut text,b"]\n"); }
+    }
+    put(&mut text,b"end NiuePay.MemoryCalls.Parts.Observed\n");
+    let module = take(&mut text)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    quote(&mut out,&module)?;
+    put(&mut out,b",");
+    tallied(&mut out,&lengths)?;
+    put(&mut out,b",");
+    number(&mut out,(at/2) as u64);
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+fn push(list: &mut Vec<usize>, n: usize) -> Option<()>
+    uses alloc
+{
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,n);
+    Some(())
+}
+
+// One request for body_execution projections.
+fn request(out: &mut Writer, doc: &[u8], tag: usize, sail: usize, c: usize, args: usize, flag: bool)
+    -> Option<()> uses alloc
+{
+    put(&mut out,b"[");
+    value(&mut out,&doc,tag)?;
+    put(&mut out,b",[");
+    value(&mut out,&doc,sail)?;
+    put(&mut out,b",");
+    value(&mut out,&doc,c)?;
+    put(&mut out,b"],[");
+    value(&mut out,&doc,args)?;
+    put(&mut out,b"],");
+    truth(&mut out,flag);
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The side and the parameters of a transfer, then the enforced alignment.
+fn probe(out: &mut Writer, doc: &[u8], c: usize, params: usize, enforced: &[u8]) -> Option<()> uses alloc {
+    let row = array_offsets(&doc,params)?;
+    put(&mut out,b"[");
+    if c < doc.len() { value(&mut out,&doc,c)?; put(&mut out,b","); }
+    for i in 0usize..row.len() {
+        if i >= row.len() { return None; }
+        value(&mut out,&doc,row[i])?;
+        put(&mut out,b",");
+    }
+    put(&mut out,&enforced);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn change(out: &mut Writer, doc: &[u8], name: usize, c: usize, text: usize) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    value(&mut out,&doc,name)?;
+    put(&mut out,b",");
+    value(&mut out,&doc,c)?;
+    put(&mut out,b",");
+    value(&mut out,&doc,text)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn schedule(inputs: &[u8], sources: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&inputs)?;
+    let base_ = compact(&sources)?;
+    let list = compact(&plan)?;
+    let top = fields(&doc,0,2)?;
+    let pairs = top[0];
+    let groups = fields(&base_,0,2)?;
+    let helpers = groups[0];
+    let parts = fields(&list,0,4)?;
+    let first = parts[0];
+    let second = parts[1];
+    let third = parts[2];
+    let mut out = writer();
+    put(&mut out,b"[[");
+    let edits = array_offsets(&list,first)?;
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let row = fields(&list,edits[i],4)?;
+        let tag = unsigned(&list,row[0])?;
+        let key = digits(tag as usize)?;
+        let pair = found(&doc,pairs,&key)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&key);
+        put(&mut out,b",");
+        value(&mut out,&doc,pair)?;
+        put(&mut out,b",[");
+        value(&mut out,&list,row[1])?;
+        put(&mut out,b"],false],");
+        request(&mut out,&list,row[0],row[2],row[3],row[1],false)?;
+    }
+    let outer = array_offsets(&list,second)?;
+    for i in 0usize..outer.len() {
+        if i >= outer.len() { return None; }
+        let row = fields(&list,outer[i],4)?;
+        if i != 0 || edits.len() != 0 { put(&mut out,b","); }
+        request(&mut out,&list,row[0],row[2],row[3],row[1],false)?;
+    }
+    put(&mut out,b"],[");
+    value(&mut out,&base_,helpers)?;
+    put(&mut out,b",[[null,[");
+    let probes = array_offsets(&list,third)?;
+    for i in 0usize..probes.len() {
+        if i >= probes.len() { return None; }
+        let row = fields(&list,probes[i],4)?;
+        if i != 0 { put(&mut out,b","); }
+        probe(&mut out,&list,row[1],row[2],b"false")?;
+    }
+    put(&mut out,b"]]");
+    for i in 0usize..probes.len() {
+        if i >= probes.len() { return None; }
+        let row = fields(&list,probes[i],4)?;
+        put(&mut out,b",[");
+        change(&mut out,&list,row[0],row[1],row[3])?;
+        put(&mut out,b",[");
+        probe(&mut out,&list,row[1],row[2],b"false")?;
+        put(&mut out,b"]]");
+    }
+    put(&mut out,b"]]]");
+    line(&mut out)
+}
+
+// The only answer of request i.
+fn single(doc: &[u8], i: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(_) => doc.len() > 0, None => true, }
+{
+    let rows = array_offsets(&doc,0)?;
+    if i >= rows.len() || doc.len() == 0 { return None; }
+    let row = array_offsets(&doc,rows[i])?;
+    if row.len() != 1 { return None; }
+    Some(row[0])
+}
+
+// A refusal, or an empty text for an answer.
+fn diagnostic(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    if pos >= doc.len() { return None; }
+    if doc[pos] == 34 { return value(&mut out,&doc,pos); }
+    put(&mut out,b"\"\"");
+    Some(())
+}
+
+pub fn outcomes(plan: &[u8], projected: &[u8], parted: &[u8], auxiliary_: &[u8]) -> Option<Vec<u8>> {
+    let list = compact(&plan)?;
+    let shown = compact(&projected)?;
+    let cut = compact(&parted)?;
+    let other = compact(&auxiliary_)?;
+    let parts = fields(&list,0,4)?;
+    let first = parts[0];
+    let second = parts[1];
+    let third = parts[2];
+    let mut out = writer();
+    put(&mut out,b"[");
+    let edits = array_offsets(&list,first)?;
+    if edits.len() > 1000000 { return None; }
+    for i in 0usize..edits.len() {
+        if i >= edits.len() || i > 1000000 { return None; }
+        let row = fields(&list,edits[i],4)?;
+        let good = single(&shown,2*i)?;
+        let bad = single(&shown,2*i+1)?;
+        accepted(&shown,bad)?;
+        accepted(&shown,good)?;
+        put(&mut out,b"[");
+        value(&mut out,&list,row[0])?;
+        put(&mut out,b",");
+        value(&mut out,&list,row[1])?;
+        put(&mut out,b",");
+        value(&mut out,&shown,good)?;
+        put(&mut out,b",");
+        value(&mut out,&shown,bad)?;
+        put(&mut out,b"],");
+    }
+    let outer = array_offsets(&list,second)?;
+    let n = edits.len();
+    if n > 1000000 { return None; }
+    for i in 0usize..outer.len() {
+        if i > 1000000 || n > 1000000 { return None; }
+        let answer = single(&shown,2*n+i)?;
+        diagnostic(&mut out,&shown,answer)?;
+        put(&mut out,b",");
+    }
+    let rows = array_offsets(&cut,0)?;
+    if rows.len() == 0 { return None; }
+    let plain = array_offsets(&cut,rows[0])?;
+    let probes = array_offsets(&list,third)?;
+    if probes.len() != plain.len() { return None; }
+    for i in 0usize..plain.len() {
+        if i >= plain.len() || i > 1000000 { return None; }
+        accepted(&cut,plain[i])?;
+        let answer = single(&cut,i+1)?;
+        if answer >= cut.len() { return None; }
+        if cut[answer] == 34 { value(&mut out,&cut,answer)?; }
+        else {
+            put(&mut out,b"[");
+            value(&mut out,&cut,plain[i])?;
+            put(&mut out,b",");
+            value(&mut out,&cut,answer)?;
+            put(&mut out,b"]");
+        }
+        put(&mut out,b",");
+    }
+    let last = array_offsets(&other,0)?;
+    for i in 0usize..last.len() {
+        if i >= last.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        value(&mut out,&other,last[i])?;
+    }
+    put(&mut out,b"]");
+    canonical(&mut out)
+}
+
+pub fn requests(inputs: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&inputs)?;
+    let top = fields(&doc,0,2)?;
+    let requests_at = top[1];
+    let mut out = writer();
+    put(&mut out,b"{");
+    for tag in FIRST..LAST {
+        let key = digits(tag)?;
+        if tag != FIRST { put(&mut out,b","); }
+        quote(&mut out,&key)?;
+        put(&mut out,b":");
+        let requests_ = found(&doc,requests_at,&key)?;
+        arguments(&mut out,&doc,requests_)?;
+    }
+    put(&mut out,b"}");
+    canonical(&mut out)
+}
+
+pub fn part(raw: &[u8], index: usize) -> Option<Vec<u8>> {
+    let doc = compact(&raw)?;
+    let rows = array_offsets(&doc,0)?;
+    if index >= rows.len() { return None; }
+    let mut out = writer();
+    value(&mut out,&doc,rows[index])?;
+    canonical(&mut out)
+}
+
+pub fn member_of(raw: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&raw)?;
+    let at = found(&doc,0,&name)?;
+    let mut out = writer();
+    value(&mut out,&doc,at)?;
+    canonical(&mut out)
+}
+
+pub fn union(left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+    let a = compact(&left)?;
+    let b = compact(&right)?;
+    let all = disjoint_union(&a,&b)?;
+    let mut out = writer();
+    put(&mut out,&all);
+    canonical(&mut out)
+}
+
+fn member(out: &mut Writer, name: &[u8], text: &[u8]) -> Option<()> uses alloc {
+    put(&mut out,b",");
+    quote(&mut out,&name)?;
+    put(&mut out,b":");
+    quote(&mut out,&text)
+}
+
+pub fn modules(programs: &[u8], parts: &[u8], offsets: &[u8], controls_: &[u8]) -> Option<Vec<u8>> {
+    let one = compact(&programs)?;
+    let two = compact(&parts)?;
+    let three = compact(&controls_)?;
+    let first = array_offsets(&one,0)?;
+    let second = array_offsets(&two,0)?;
+    let third = fields(&three,0,3)?;
+    if first.len() == 0 || second.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"MemoryCallsObserved\":");
+    value(&mut out,&one,first[0])?;
+    put(&mut out,b",\"MemoryCallsPartRows\":");
+    value(&mut out,&two,second[0])?;
+    member(&mut out,b"MemoryCallsOffsets",&offsets)?;
+    put(&mut out,b",\"MemoryCallsControls\":");
+    value(&mut out,&three,third[0])?;
+    put(&mut out,b"}");
+    canonical(&mut out)
+}
+
+pub fn report(version: &[u8], inputs: &[u8], sources: &[u8], programs: &[u8], parts: &[u8], aligned: &[u8],
+              controls_: &[u8]) -> Option<Vec<u8>>
+{
+    let doc = compact(&inputs)?;
+    let base_ = compact(&sources)?;
+    let one = compact(&programs)?;
+    let two = compact(&parts)?;
+    let three = compact(&controls_)?;
+    let four = compact(&aligned)?;
+    let top = fields(&doc,0,2)?;
+    let requests_at = top[1];
+    let groups = fields(&base_,0,3)?;
+    let pins_at = groups[2];
+    let first = fields(&one,0,5)?;
+    let paths_at = first[1];
+    let calls_at = first[2];
+    let second = fields(&two,0,3)?;
+    let lengths_at = second[1];
+    let total_at = second[2];
+    let third = fields(&three,0,3)?;
+    let coordinated = third[1];
+    let rejected = third[2];
+    let mut out = writer();
+    put(&mut out,b"{\"instrs64_sha256\":\"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8\"");
+    member(&mut out,b"v8_base_sha256",b"fd821c10dc096e4c4e5191f57aae5c73c6c90a686d7173509657b7f7dd379ee7")?;
+    member(&mut out,b"armv9_c_sha256",b"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa")?;
+    member(&mut out,b"snapshot_sha256",b"44b10531cb18ebbaebf8ac63f1b7a2f73950e693aeef874f216e759f31463d6e")?;
+    member(&mut out,b"observations_sha256",b"e363125ebbc8d00dc4c035ea59af7eb546c1833448d442ffc655198365b9b5de")?;
+    member(&mut out,b"z3",&version)?;
+    put(&mut out,b",\"requests\":{");
+    for tag in FIRST..LAST {
+        let key = digits(tag)?;
+        if tag != FIRST { put(&mut out,b","); }
+        quote(&mut out,&key)?;
+        put(&mut out,b":");
+        let requests_ = found(&doc,requests_at,&key)?;
+        let rows = array_offsets(&doc,requests_)?;
+        number(&mut out,rows.len() as u64);
+    }
+    put(&mut out,b"},\"normal_paths_per_side\":");
+    value(&mut out,&one,paths_at)?;
+    put(&mut out,b",\"event_histogram_per_side\":");
+    value(&mut out,&one,calls_at)?;
+    put(&mut out,b",\"inner_projection_cases_total\":");
+    value(&mut out,&two,total_at)?;
+    put(&mut out,b",\"inner_partition_length_frequency\":");
+    value(&mut out,&two,lengths_at)?;
+    put(&mut out,b",\"alignment_cases\":");
+    value(&mut out,&four,0)?;
+    put(&mut out,b",\"one_sided_rejections\":");
+    value(&mut out,&three,rejected)?;
+    put(&mut out,b",\"coordinated_mutations\":");
+    value(&mut out,&three,coordinated)?;
+    put(&mut out,b"}");
+    let own = take(&mut out)?;
+    let pins = encoded(&base_,pins_at)?;
+    union(&own,&pins)
+}
+
+fn flag(out: &mut Writer, byte: u8) uses alloc { truth(&mut out,byte != 0); }
+
+// The parameters of row i in a table of ten bytes per transfer.
+fn listed(out: &mut Writer, cases_: &[u8], i: usize, enforced: bool) -> Option<()> uses alloc {
+    if i > 1000000 || cases_.len() < 10 || 10*i > cases_.len()-10 { return None; }
+    let at = 10*i;
+    put(&mut out,b"[");
+    for k in 0usize..9 {
+        if at+k >= cases_.len() { return None; }
+        let byte = cases_[at+k];
+        if k == 2 || k == 5 { number(&mut out,byte as u64); } else { flag(&mut out,byte); }
+        put(&mut out,b",");
+    }
+    truth(&mut out,enforced);
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Whether row i asks for the partition without enforced alignment too.
+fn baseline(cases_: &[u8], i: usize) -> bool {
+    i < 1000000 && 10*i+9 < cases_.len() && cases_[10*i+9] != 0
+}
+
+pub fn guards(sources: &[u8], rows: &[u8], plan: &[u8], cases_: &[u8]) -> Option<Vec<u8>> {
+    let base_ = compact(&sources)?;
+    let args = compact(&rows)?;
+    let list = compact(&plan)?;
+    let parts = fields(&list,0,3)?;
+    let first = parts[0];
+    let second = parts[1];
+    let third = parts[2];
+    if cases_.len()%10 != 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    let outer = array_offsets(&list,first)?;
+    for i in 0usize..outer.len() {
+        if i >= outer.len() { return None; }
+        let row = fields(&list,outer[i],4)?;
+        let tag = unsigned(&list,row[0])?;
+        let key = digits(tag as usize)?;
+        let group_ = found(&args,0,&key)?;
+        let choices = array_offsets(&args,group_)?;
+        let index = unsigned(&list,row[1])? as usize;
+        if index >= choices.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&key);
+        put(&mut out,b",[");
+        value(&mut out,&list,row[2])?;
+        put(&mut out,b",");
+        value(&mut out,&list,row[3])?;
+        put(&mut out,b"],[");
+        value(&mut out,&args,choices[index])?;
+        put(&mut out,b"],true]");
+    }
+    put(&mut out,b"],[");
+    put(&mut out,&base_);
+    put(&mut out,b",[[null,[");
+    let n = cases_.len()/10;
+    for i in 0usize..n {
+        if i != 0 { put(&mut out,b","); }
+        listed(&mut out,&cases_,i,true)?;
+        if baseline(&cases_,i) {
+            put(&mut out,b",");
+            listed(&mut out,&cases_,i,false)?;
+        }
+    }
+    put(&mut out,b"]]");
+    let probes = array_offsets(&list,second)?;
+    for i in 0usize..probes.len() {
+        if i >= probes.len() { return None; }
+        let row = fields(&list,probes[i],4)?;
+        let side_ = array_offsets(&list,row[1])?;
+        if side_.len() != 9 { return None; }
+        put(&mut out,b",[");
+        change(&mut out,&list,row[0],side_[0],row[3])?;
+        put(&mut out,b",[");
+        let enforced = encoded(&list,row[2])?;
+        probe(&mut out,&list,list.len(),row[1],&enforced)?;
+        put(&mut out,b"]]");
+    }
+    put(&mut out,b"]],[");
+    put(&mut out,&base_);
+    put(&mut out,b",[");
+    let changes = array_offsets(&list,third)?;
+    for i in 0usize..changes.len() {
+        if i >= changes.len() { return None; }
+        let row = fields(&list,changes[i],3)?;
+        if i != 0 { put(&mut out,b","); }
+        change(&mut out,&list,row[0],row[1],row[2])?;
+    }
+    put(&mut out,b"]]]");
+    line(&mut out)
+}
+
+pub fn guarded(cases_: &[u8], projected: &[u8], parted: &[u8], profiles: &[u8]) -> Option<Vec<u8>> {
+    let shown = compact(&projected)?;
+    let cut = compact(&parted)?;
+    let last = compact(&profiles)?;
+    let mut texts = writer();
+    let outer = array_offsets(&shown,0)?;
+    for i in 0usize..outer.len() {
+        let answer = single(&shown,i)?;
+        diagnostic(&mut texts,&shown,answer)?;
+        put(&mut texts,b",");
+    }
+    let rows = array_offsets(&cut,0)?;
+    if rows.len() == 0 { return None; }
+    let plain = array_offsets(&cut,rows[0])?;
+    let mut out = writer();
+    let mut at = 0usize;
+    for i in 0usize..cases_.len()/10 {
+        if at > 1000000 || at >= plain.len() { return None; }
+        accepted(&cut,plain[at])?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        value(&mut out,&cut,plain[at])?;
+        put(&mut out,b",");
+        at = at+1;
+        if baseline(&cases_,i) {
+            if at > 1000000 || at >= plain.len() { return None; }
+            accepted(&cut,plain[at])?;
+            value(&mut out,&cut,plain[at])?;
+            at = at+1;
+        } else { put(&mut out,b"null"); }
+        put(&mut out,b"]");
+    }
+    if at != plain.len() { return None; }
+    for i in 0usize..rows.len() {
+        if i == 0 { continue; }
+        let answer = single(&cut,i)?;
+        diagnostic(&mut texts,&cut,answer)?;
+        put(&mut texts,b",");
+    }
+    let changes = array_offsets(&last,0)?;
+    for i in 0usize..changes.len() {
+        if i >= changes.len() { return None; }
+        if i != 0 { put(&mut texts,b","); }
+        value(&mut texts,&last,changes[i])?;
+    }
+    let left = take(&mut texts)?;
+    let right = take(&mut out)?;
+    let mut both = writer();
+    put(&mut both,b"[[");
+    put(&mut both,&left);
+    put(&mut both,b"],[");
+    put(&mut both,&right);
+    put(&mut both,b"]]");
+    line(&mut both)
+}

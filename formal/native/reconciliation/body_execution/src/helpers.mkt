@@ -1,0 +1,459 @@
+use cases::descriptor;
+use execution::include;
+use execution::omit;
+use std::byte_fields::contains_word;
+use std::byte_fields::split_words;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json_pool::array;
+use std::json_pool::encoded;
+use std::json_pool::get;
+use std::json_pool::has_tag;
+use std::json_pool::length;
+use std::json_pool::load;
+use std::json_pool::tagged;
+use std::json_pool::text;
+use std::sail_syntax::Reader;
+use std::sail_syntax::at;
+use std::sail_syntax::block;
+use std::sail_syntax::expect;
+use std::sail_syntax::expression;
+use std::sail_syntax::flatten;
+use std::sail_syntax::identifier;
+use std::sail_syntax::optional;
+use std::sail_syntax::reader;
+use std::sail_syntax::refuse;
+use std::sail_syntax::statement;
+use std::sail_syntax::substitute;
+use std::sail_syntax::take;
+
+fn keep(ids: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut ids,1);
+    if !room { return None; }
+    vec_push(&mut ids,id);
+    Some(())
+}
+
+fn predicate(name: &[u8]) -> bool {
+    contains_word(b"IsAligned__1 AllInAlignedQuantity AlignmentEnforced AArch64_UnalignedAccessFaults",&name)
+}
+
+fn accessor(name: &[u8]) -> bool { equal(&name,b"_get_SCTLR_EL1_Type_A") }
+
+fn regime(name: &[u8]) -> bool { equal(&name,b"TranslationRegime") }
+
+fn writes(name: &[u8]) -> bool uses alloc { find(&name,b"_set",0) < name.len() }
+
+// Functions whose generated C returns its result directly.
+fn direct(name: &[u8]) -> bool {
+    predicate(&name) || descriptor(&name) || regime(&name) || accessor(&name)
+}
+
+fn expect_all(p: &mut Reader, words: &[u8]) -> Option<()> uses alloc {
+    let fields = split_words(&words)?;
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        expect(&mut p,&fields[i])?;
+    }
+    Some(())
+}
+
+// The type and the name of one parameter.
+fn formal(p: &mut Reader, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !p.c { return identifier(&mut p); }
+    let kind = take(&mut p)?;
+    if equal(&kind,b"enum") && (equal(&name,b"ExtendReg") || descriptor(&name)) {
+        if equal(&name,b"ExtendReg") { expect(&mut p,b"zExtendType")?; }
+        else if equal(&name,b"NewAccDesc") { expect(&mut p,b"zAccessType")?; }
+        else { expect(&mut p,b"zMemOp")?; }
+    } else if equal(&kind,b"struct") {
+        if accessor(&name) { expect(&mut p,b"zSCTLR_EL1_Type")?; } else { expect(&mut p,b"zAccessDescriptor")?; }
+    } else if !contains_word(b"uint64_t int64_t sail_int lbits bool",&kind)
+        && !(equal(&kind,b"unit") && equal(&name,b"AlignmentEnforced")) {
+        let stopped = refuse(&mut p,b"bad formal");
+        return None;
+    }
+    identifier(&mut p)
+}
+
+fn destination(p: &mut Reader, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !p.c || writes(&name) || direct(&name) { return copy(b""); }
+    if equal(&name,b"Align_int") || equal(&name,b"fdiv_int") { expect(&mut p,b"sail_int")?; }
+    else { expect(&mut p,b"lbits")?; }
+    expect(&mut p,b"*")?;
+    let own = identifier(&mut p)?;
+    expect(&mut p,b",")?;
+    Some(own)
+}
+
+// The words up to the body. The result names the pointer that takes the
+// value of a generated function, or is empty.
+fn head(p: &mut Reader, name: &[u8], params: &mut Vec<Vec<u8>>) -> Option<Vec<u8>> uses alloc {
+    if p.c && descriptor(&name) { expect_all(&mut p,b"struct zAccessDescriptor")?; }
+    else if p.c && regime(&name) { expect_all(&mut p,b"enum zRegime")?; }
+    else if !p.c { expect(&mut p,b"function")?; }
+    else if accessor(&name) { expect(&mut p,b"uint64_t")?; }
+    else if predicate(&name) { expect(&mut p,b"bool")?; }
+    else if writes(&name) { expect(&mut p,b"unit")?; }
+    else { expect(&mut p,b"void")?; }
+    if p.c {
+        let own = concat(b"z",&name)?;
+        expect(&mut p,&own)?;
+    } else { expect(&mut p,&name)?; }
+    let bare = !p.c && (equal(&name,b"NewAccDesc") || regime(&name));
+    if bare {
+        let own = identifier(&mut p)?;
+        add(&mut params,&own)?;
+        expect(&mut p,b"=")?;
+        return copy(b"");
+    }
+    expect(&mut p,b"(")?;
+    let dest = destination(&mut p,&name)?;
+    let done = optional(&mut p,b")");
+    if !done {
+        for i in 0usize..1000 {
+            let own = formal(&mut p,&name)?;
+            add(&mut params,&own)?;
+            let more = optional(&mut p,b",");
+            if !more { break; }
+        }
+        expect(&mut p,b")")?;
+    }
+    if !p.c { expect(&mut p,b"=")?; }
+    Some(dest)
+}
+
+fn add(list: &mut Vec<Vec<u8>>, word: &[u8]) -> Option<()> uses alloc {
+    let own = copy(&word)?;
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,own);
+    Some(())
+}
+
+fn word_at(p: &Reader, i: usize, word: &[u8]) -> bool {
+    i < p.words.len() && equal(&p.words[i],&word)
+}
+
+// Structures that the C generator returns behind an exception exit. Their
+// opaque initializers become a call that no evaluator accepts.
+fn dummy(p: &Reader, from: usize) -> usize {
+    let first = from < p.words.len() && word_at(&p,from,b"struct");
+    if !first || p.words.len()-from < 6 { return 0; }
+    if !word_at(&p,from+1,b"zMPAMinfo") && !word_at(&p,from+1,b"zAccessDescriptor") { return 0; }
+    if !word_at(&p,from+3,b"=") || !word_at(&p,from+4,b"{") { return 0; }
+    for i in from+5..p.words.len() {
+        if word_at(&p,i,b"}") { return i+1; }
+        if word_at(&p,i,b"{") || word_at(&p,i,b";") { return 0; }
+    }
+    0
+}
+
+fn without_dummies(p: &Reader) -> Option<Reader> uses alloc {
+    let mut words: Vec<Vec<u8>> = vec_new();
+    let mut skip = 0usize;
+    for i in 0usize..p.words.len() {
+        if i < skip { continue; }
+        let stop = dummy(&p,i);
+        if stop > i {
+            let one = copy(b"zUnreachable")?;
+            add(&mut words,&one)?;
+            let two = copy(b"(")?;
+            add(&mut words,&two)?;
+            let three = copy(b")")?;
+            add(&mut words,&three)?;
+            skip = stop;
+            continue;
+        }
+        let own = copy(&p.words[i])?;
+        add(&mut words,&own)?;
+    }
+    let mut q = reader(b"",true);
+    let dropped = mem_replace(&mut q.words,words);
+    Some(q)
+}
+
+// Spell the forms of the memory helpers in the words of the shared grammar.
+fn spelled(p: &Reader, name: &[u8], dest: &[u8]) -> Option<Reader> uses alloc {
+    if p.c {
+        if descriptor(&name) { return without_dummies(&p); }
+        if dest.len() == 0 { return substitute(&p,b"?",b"?"); }
+        let mut before = writer();
+        put(&mut before,b"( * ( & ");
+        put(&mut before,&dest);
+        put(&mut before,b" ) )");
+        let from = finish(before)?;
+        let to = concat(b"& ",&dest)?;
+        return substitute(&p,&from,&to);
+    }
+    if regime(&name) { return substitute(&p,b"return ( undefined : Regime )",b"Unreachable ( )"); }
+    substitute(&p,b"( highhalf @ lowhalf ) = value_name",b"( highhalf , lowhalf ) = halves ( value_name )")
+}
+
+// A direct return becomes a capture of its value.
+fn captured(p: &mut Reader, body: usize) -> Option<usize> uses alloc {
+    let n = length(&p.terms,body)?;
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let mut row = get(&p.terms,body,i)?;
+        if has_tag(&p.terms,row,b"return") {
+            let x = get(&p.terms,row,1)?;
+            let args = [x];
+            let list = array(&mut p.terms,&args)?;
+            let key = text(&mut p.terms,b"capture")?;
+            let parts = [key,list];
+            let call = tagged(&mut p.terms,b"call",&parts)?;
+            let own = [call];
+            row = tagged(&mut p.terms,b"return",&own)?;
+        }
+        keep(&mut rows,row)?;
+    }
+    array(&mut p.terms,&rows)
+}
+
+fn returned(p: &mut Reader, x: usize) -> Option<usize> uses alloc {
+    let args = [x];
+    let list = array(&mut p.terms,&args)?;
+    let key = text(&mut p.terms,b"return")?;
+    let parts = [key,list];
+    let call = tagged(&mut p.terms,b"call",&parts)?;
+    let own = [call];
+    let row = tagged(&mut p.terms,b"eval",&own)?;
+    let rows = [row];
+    array(&mut p.terms,&rows)
+}
+
+fn repeated(params: &[Vec<u8>], dest: &[u8]) -> bool {
+    for i in 0usize..params.len() {
+        if dest.len() != 0 && equal(&params[i],&dest) { return true; }
+        for j in 0usize..i {
+            if j < params.len() && i < params.len() && equal(&params[i],&params[j]) { return true; }
+        }
+    }
+    false
+}
+
+fn names(p: &mut Reader, params: &[Vec<u8>]) -> Option<usize> uses alloc {
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..params.len() {
+        let id = text(&mut p.terms,&params[i])?;
+        keep(&mut ids,id)?;
+    }
+    array(&mut p.terms,&ids)
+}
+
+// A statement of a Sail descriptor constructor, or a block of them. These
+// blocks also write the fields of accdesc.
+fn record(p: &mut Reader, block_: bool, depth: usize) -> Option<usize>
+    uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    if block_ {
+        expect(&mut p,b"{")?;
+        let mut rows: Vec<usize> = vec_new();
+        let mut fuel = p.words.len();
+        while fuel > 0
+            decreases fuel
+        {
+            fuel = fuel-1;
+            let done = optional(&mut p,b"}");
+            if done { return array(&mut p.terms,&rows); }
+            let row = record(&mut p,false,depth-1)?;
+            keep(&mut rows,row)?;
+            let next = optional(&mut p,b";");
+            if !next && !at(&p,0,b"}") {
+                let stopped = refuse(&mut p,b"missing Sail separator");
+                return None;
+            }
+        }
+        return None;
+    }
+    if at(&p,0,b"accdesc") && at(&p,1,b".") {
+        let target = expression(&mut p,0)?;
+        expect(&mut p,b"=")?;
+        let value = expression(&mut p,0)?;
+        let key = get(&p.terms,target,1)?;
+        let no = load(&mut p.terms,b"false")?;
+        let parts = [key,value,no];
+        return tagged(&mut p.terms,b"assign",&parts);
+    }
+    let test = optional(&mut p,b"if");
+    if !test { return statement(&mut p); }
+    let guard = expression(&mut p,0)?;
+    expect(&mut p,b"then")?;
+    let yes = record(&mut p,true,depth-1)?;
+    let mut no = load(&mut p.terms,b"[]")?;
+    let other = optional(&mut p,b"else");
+    if other {
+        if at(&p,0,b"{") { no = record(&mut p,true,depth-1)?; }
+        else {
+            let only = record(&mut p,false,depth-1)?;
+            let rows = [only];
+            no = array(&mut p.terms,&rows)?;
+        }
+    }
+    let parts = [guard,yes,no];
+    tagged(&mut p.terms,b"if",&parts)
+}
+
+// The parameters and the body of one helper.
+fn read(p: &mut Reader, name: &[u8], dest: &[u8]) -> Option<[usize;2]> uses alloc {
+    let mut params: Vec<Vec<u8>> = vec_new();
+    let again = head(&mut p,&name,&mut params)?;
+    p.execution = true;
+    let mut body = 0usize;
+    if !p.c && contains_word(b"Align_bits Align_int Slice_int Zeros",&name) {
+        let x = expression(&mut p,0)?;
+        body = returned(&mut p,x)?;
+    } else if !p.c && descriptor(&name) { body = record(&mut p,true,256)?; }
+    else { body = block(&mut p)?; }
+    if p.c && direct(&name) { body = captured(&mut p,body)?; }
+    if !word_at(&p,p.pos,b"<end>") || repeated(&params,&dest) {
+        let stopped = refuse(&mut p,b"bad memory helper definition");
+        return None;
+    }
+    if p.c { body = flatten(&mut p,body)?; }
+    let formals = names(&mut p,&params)?;
+    Some([formals,body])
+}
+
+fn decoder(p: &mut Reader) -> Option<[usize;2]> uses alloc {
+    expect_all(&mut p,b"enum zExtendType zDecodeRegExtend ( uint64_t zop )")?;
+    let rows = block(&mut p)?;
+    let body = flatten(&mut p,rows)?;
+    if !word_at(&p,p.pos,b"<end>") {
+        let stopped = refuse(&mut p,b"incomplete C decoder");
+        return None;
+    }
+    let mut params: Vec<Vec<u8>> = vec_new();
+    let own = copy(b"zop")?;
+    add(&mut params,&own)?;
+    let formals = names(&mut p,&params)?;
+    Some([formals,body])
+}
+
+fn stopped(t: &mut Terms, p: &Reader) -> Option<usize> uses alloc {
+    if p.error.len() == 0 { return None; }
+    terms::refuse(&mut t,&p.error)
+}
+
+// Read the heading. The result is the name of the destination.
+fn opened(p: &mut Reader, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let found = if equal(&name,b"DecodeRegExtend") { copy(b"") } else { headed(&mut p,&name) };
+    if p.error.len() != 0 { return None; }
+    found
+}
+
+fn headed(p: &mut Reader, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut params: Vec<Vec<u8>> = vec_new();
+    head(&mut p,&name,&mut params)
+}
+
+fn tree(p: &mut Reader, name: &[u8], dest: &[u8]) -> Option<[usize;2]> uses alloc {
+    if equal(&name,b"DecodeRegExtend") { return decoder(&mut p); }
+    read(&mut p,&name,&dest)
+}
+
+// The first copy of a result that names another pointer. The reason names
+// the word at which it differs.
+fn starred(p: &mut Reader, dest: &[u8]) -> bool uses alloc {
+    for i in 0usize..p.words.len() {
+        if i > 1073741824 { return false; }
+        if !word_at(&p,i,b"(") || !word_at(&p,i+1,b"*") { continue; }
+        p.pos = i;
+        let one = expect(&mut p,b"(");
+        let two = expect(&mut p,b"*");
+        let three = expect(&mut p,b"(");
+        if three == None { return true; }
+        let four = expect(&mut p,b"&");
+        if four == None { return true; }
+        let five = expect(&mut p,&dest);
+        if five == None { return true; }
+        let six = expect(&mut p,b")");
+        if six == None { return true; }
+        let seven = expect(&mut p,b")");
+        if seven == None { return true; }
+    }
+    false
+}
+
+pub fn helper(q: &mut Code, source: &[u8], name: &[u8]) -> Option<()> {
+    let mut p = reader(&source,q.c);
+    let heading = opened(&mut p,&name);
+    let dest = match heading {
+        Some(to) => to,
+        None => { return omit(&mut q,&name,&p.error); },
+    };
+    let mut o = spelled(&p,&name,&dest)?;
+    let definition = tree(&mut o,&name,&dest);
+    let parts = match definition {
+        Some(ids) => ids,
+        None => {
+            if equal(&o.error,b"bad identifier *") {
+                let star = starred(&mut p,&dest);
+                if star { return omit(&mut q,&name,&p.error); }
+            }
+            return omit(&mut q,&name,&o.error);
+        },
+    };
+    // The Sail reader leaves an unconstrained bool out. A later binding
+    // must shadow it before the first use.
+    let binding = b"let joinedpair : bool = false";
+    if !q.c && ends_with(&name,b"_set__2") && find(&source,&binding,0) >= source.len() {
+        return include(&mut q,&o,&name,parts[0],parts[1],b"missing joinedpair binding");
+    }
+    include(&mut q,&o,&name,parts[0],parts[1],&dest)
+}
+
+// All words, for the decoder arms that another program reads.
+fn words(p: &mut Reader) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() > 0, None => true, }
+{
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..p.words.len() {
+        if i >= p.words.len() { return None; }
+        let own = copy(&p.words[i])?;
+        let id = text(&mut p.terms,&own)?;
+        keep(&mut ids,id)?;
+    }
+    let rows = array(&mut p.terms,&ids)?;
+    written(&p,rows)
+}
+
+fn written(p: &Reader, id: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() > 0, None => true, }
+{
+    let text = encoded(&p.terms,id)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+pub fn printed(t: &mut Terms, source: &[u8], c: bool, name: &[u8]) -> Option<Vec<u8>> {
+    let mut p = reader(&source,c);
+    let heading = opened(&mut p,&name);
+    let dest = match heading {
+        Some(to) => to,
+        None => { let none = stopped(&mut t,&p); return None; },
+    };
+    let mut o = spelled(&p,&name,&dest)?;
+    if !c && equal(&name,b"DecodeRegExtend") { return words(&mut o); }
+    let definition = tree(&mut o,&name,&dest);
+    let parts = match definition {
+        Some(ids) => ids,
+        None => { let none = stopped(&mut t,&o); return None; },
+    };
+    let mut to = load(&mut o.terms,b"null")?;
+    if dest.len() != 0 { to = text(&mut o.terms,&dest)?; }
+    let all = [parts[0],to,parts[1]];
+    let id = array(&mut o.terms,&all)?;
+    written(&o,id)
+}

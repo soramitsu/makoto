@@ -12,7 +12,10 @@ for arg do
     case $arg in --help|-h) usage; exit 0 ;; esac
 done
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# sh can end with status 0 at an unset variable. Every complete route
+# sets the marker.
+finished=
+trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 reader=${MEMORY_ARCHIVE:-}
 if [ -z "$reader" ]; then
@@ -25,12 +28,13 @@ get() { jq -r --arg key "$1" '.[$key] // empty' "$work/options"; }
 observe() { "${PYTHON:-python3.12}" -OB "$here/branch_helpers.py" --observe-memory "$work" "$reader"; }
 if [ -n "$(get controls)" ]; then
     observe
+    finished=yes
     exit 0
 fi
 out=$(get out)
 mkdir -- "$out"
 if [ -n "$(get sail)" ]; then
-    "${PYTHON:-python3.12}" -OB "$here/memory_sources.py" --memory-projection "$work"
+    sh "$here/memory_sources.sh" --memory-projection "$work"
     "$reader" source "$here" "$work/modules" >"$work/generated"
     "$reader" metadata "$work/observations" "$work/terms" >"$work/inputs"
     cp "$work/inputs" "$out/inputs.json"
@@ -38,6 +42,7 @@ fi
 observe
 if [ -n "$(get sources-only)" ]; then
     echo 'Skipped kernel replay (--sources-only).'
+    finished=yes
     exit 0
 fi
 "$reader" reports "$work/reports" >/dev/null
@@ -45,3 +50,4 @@ fi
 cp "$work/reports" "$out/memory-reports.json"
 head -n 1 "$work/summary" >"$out/summary.json"
 tail -n +2 "$work/summary"
+finished=yes
