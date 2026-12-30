@@ -43344,6 +43344,22 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   closes 79 of 847 public claims without receipt inputs and retains
   768 original positions and Echo task 10. The full release check
   continues to replay all 847 receipts per target.
+* With `inputs=/tmp/windows-pair/inputs` run
+  `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataCarrierProbe.lean" "$inputs"`
+  and repeat with `DataArithmeticProbe.lean` and `DataCarrierRoutesProbe.lean`.
+  [Typed contexts](../formal/lean/audit/S1/DataCarrierWindows.lean) were
+  inhabited in 847 public and five internal positions, including 13 with
+  sequence binders. All 852 replacements by false claims failed. The
+  [arithmetic check](../formal/lean/audit/S1/DataArithmeticProbe.lean)
+  preserved the 79 equation proofs and proved 592 public positions in all.
+  It compared the exact 255 remaining positions, including 87 in Echo.
+  [The combined check](../formal/lean/audit/S1/DataCarrierRoutesProbe.lean)
+  proved all 852 positions on the fifteen decoded inputs without external
+  proof files. Transfer used the general method on all 28 public positions.
+  A false transfer result, a truncated file, trailing bytes, ineligible
+  heap proofs and incorrect route selections failed. The source proof
+  retains Echo's driver and budget restrictions. It does not supply a
+  verification rule for every v2 package.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43383,8 +43399,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 44,901 declarations and 8,143 named conclusions
-in 2,811 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 45,174 declarations and 8,222 named conclusions
+in 2,834 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

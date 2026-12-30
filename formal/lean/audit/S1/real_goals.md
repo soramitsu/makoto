@@ -6987,6 +6987,33 @@ retains every scheduler duty. [Receipt replay](DataEquationEvidence.lean)
 still binds the original bytes and statement at each position, also
 when the source check succeeds independently.
 
+[The Windows checker](DataCarrierWindows.lean) takes just the original
+Core bytes. It decodes the program, reconstructs its entry, regenerates
+the packet and checks its definitions, frames, and call domains.
+[A route hint](DataCarrierRoutes.lean) can only suggest a library
+proof to rerun on the same bytes. If it fails or there is no hint, the
+checker must prove every row directly. It needs no Ukehi output, Ofuda,
+receipt file, or supplied digest. The array rules include the checked
+recipes, and the octet rule compares the input to its proved instance.
+The result does not authenticate a binary or a release.
+
+[The arithmetic method](DataArithmeticMethod.lean) preserves the 79
+equation proofs and closes 592 of 847 public positions on its own,
+including all 28 transfer positions. The other 255 are open to this
+method. With the library proofs the [entry theorem](DataCarrierDecision.lean)
+applies to all fifteen inputs, including the 233 public Echo claims
+and the separate service entry at slot 10. The supported Echo drivers
+still require a slice of at least 19 and the modeled worker budget.
+
+[The typed interpretation](DataCarrierModels.lean) covers all 852 rows,
+including the five internal obligations. Every context has a valuation.
+The 13 contexts containing sequences allow arbitrary simultaneous lists
+of typed elements while retaining other variable bindings. A method
+may [weaken the solver context](DataCarrierRelax.lean) by discarding a
+sequence typing premise. The actual claim and its hypotheses must
+still hold at every original typed valuation. These checks concern the
+accepted program class. The rules for arbitrary v2 Core remain open.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks
