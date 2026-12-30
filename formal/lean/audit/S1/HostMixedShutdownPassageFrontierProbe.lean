@@ -1,4 +1,5 @@
 import HostMixedShutdownPassageFrontierSource
+import HostMixedObservationSource
 import HostTaskRoundWorkerCut
 
 /-! Check the adjusted task driver at the refusal and fused-read
@@ -30,11 +31,17 @@ private def replies (deep : Bool) : Machine.Tape emptyObs := fun i site =>
 
 private def worker : Budget := ⟨107,4⟩
 
+private def other : Machine.Obs := fun _ _ => [77,23]
+
 def main (files : List String) : IO Unit := do
   let [file] := files.filter (·.endsWith "echo.json") | bad "input"
   let bs := (← IO.FS.readBinFile file).data.toList
   let some p := EchoLock.decode bs | bad "decode"
   unless Publication.checked p worker 19 do bad "source"
+  unless Coverage.Transcript.Startup.Observation.accepts p do bad "host declarations"
+  let some f := p.fns[10]? | bad "missing entry"
+  let changed := {f with intrinsic := some (.Host .ChachaSeal)}
+  if Coverage.Transcript.Startup.Observation.accepts {p with fns := p.fns.set 10 changed} then bad "deterministic window"
   for (depth,capped) in [(2,false),(3,false),(3,true)] do
     let input := {root with budget := ⟨400,depth⟩,fuel := 512,next := 23}
     let req := HostReserve.VC.actual input grant (replies capped)
@@ -52,6 +59,14 @@ def main (files : List String) : IO Unit := do
     let cost := if capped then 7 else 19
     unless setup.cap == (if capped then 1 else 0) && Again.atPC w == expectedPC &&
         w.ctrl.ticks == parent.ctrl.ticks + cost do bad "fused read"
+    let retaped := Coverage.Transcript.Startup.Observation.retape other req
+    let .handoff alt := Entry.Dispatch.start p retaped | bad "changed observation entry"
+    let .one (.running pool) := start (Coverage.Transcript.Startup.Observation.lift other d) alt 7 | bad "changed observation"
+    let some (.live 10 changedParent) := pool.tasks.read 1 | bad "changed listener"
+    unless changedParent.ctrl.ticks == w.ctrl.ticks && changedParent.data.next == w.data.next &&
+        Again.atPC (Coverage.Transcript.Startup.Observation.node emptyObs changedParent) == expectedPC &&
+        changedParent.data.host.world.history.length == w.data.host.world.history.length do
+      bad "changed observation result"
     for turns in [3,6] do
       let refuse := fun i => i != (if turns == 3 then 23 else 24)
       let a := {req with oracle := refuse}
@@ -60,4 +75,8 @@ def main (files : List String) : IO Unit := do
       let .one (.exit value) := start (Interrupt.driver p depth 0 19 worker base) q turns
         | bad "refusal"
       unless value == number 2 .U8 do bad "status"
-  IO.println "Echo checked two fused reads, one capped header and six refusal exits."
+      let .handoff z := Entry.Dispatch.start p (Coverage.Transcript.Startup.Observation.retape other a) | bad "transport"
+      let altDriver := Coverage.Transcript.Startup.Observation.lift other (Interrupt.driver p depth 0 19 worker base)
+      let .one (.exit otherValue) := start altDriver z turns | bad "changed refusal"
+      unless otherValue == value do bad "changed status"
+  IO.println "Echo checked two fused reads, one capped header and six refusal exits under two observations."

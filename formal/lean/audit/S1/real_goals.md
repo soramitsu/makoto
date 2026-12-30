@@ -5378,6 +5378,19 @@ at least 19 supplies. No fairness or finite horizon is required.
 retains readiness after each granted launch. Ordinary scheduler
 projection still needs its own boundary condition.
 
+[Host observation transport](HostMixedObservation.lean) checks that
+no declared host operation has a deterministic output window. For
+such programs, every admitted reply at a checked call stays valid
+under any observation function. This preserves the ordinary result,
+the whole effect history and the constructor handoff.
+
+[One reference driver](HostMixedObservationSource.lean) now suffices
+for the entire observation family. Its normalized form projects
+the reply tape at each dispatch. For the original Echo driver,
+[the remaining local condition](HostMixedObservationFrontier.lean)
+requires continuations from projected tapes to keep projected tapes.
+The granted launch readiness obligation still applies.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

@@ -38498,6 +38498,11 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   The frontier probe checked two uncapped reads, one capped header
   and six refusal exits. Repeat the capacity-one drain with
   `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostMixedShutdownPublicationProbe.lean" /tmp/s1-task/inputs/echo.json --drain`.
+* [Observation transport](../formal/lean/audit/S1/HostMixedObservationSource.lean)
+  reduces the lifted family to one normalized driver. The frontier
+  probe repeated the three launch prefixes and six allocation
+  refusals with a second observation function. It rejected a
+  deterministic output declaration.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38537,8 +38542,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 13,893 declarations and 3,661 named conclusions
-in 1,183 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 13,973 declarations and 3,694 named conclusions
+in 1,192 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
