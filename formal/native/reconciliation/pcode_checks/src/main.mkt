@@ -1,0 +1,382 @@
+// usage, under solver_terms/run.sh where the mode asks the solver:
+//   translations REQUESTS | graphs REQUESTS | requests WORDS
+//   external REQUESTS ROWS BITS OUTPUT | compare WORDS ROWS OUTPUT
+use instruction_operands::decode;
+use instruction_effects::Effect;
+use instruction_effects::effects;
+use pcode_effects::Model;
+use pcode_effects::Verdict;
+use pcode_effects::model;
+use pcode_effects::register;
+use pcode_effects::compare;
+use solver_session::Session;
+use solver_session::session;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+use pcode_effects::operation;
+use instruction_effects::change;
+use instruction_effects::key_name;
+use solver_session::simplify;
+use solver_terms::Terms;
+use solver_terms::terms;
+use solver_terms::literal;
+use solver_terms::wide_literal;
+use solver_terms::pair;
+use solver_terms::apply;
+use solver_terms::width;
+use solver_terms::constant;
+use solver_terms::graph;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+
+const ADDRESS: u64 = 4096;
+
+fn small(doc: &[u8], at: usize, limit: u64) -> Option<u64> {
+    let n = unsigned(&doc,at)?;
+    if n > limit { return None; }
+    Some(n)
+}
+
+fn translations(requests: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_text::compact(&requests)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    for k in 0usize..76 {
+        let name = register(k)?;
+        put(&mut out,b"R ");
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() < 2 { return None; }
+        let name = string(&doc,row[0])?;
+        if equal(&name,b"effect") {
+            let word = small(&doc,row[1],4294967295)?;
+            put(&mut out,b"I 4096 ");
+            number(&mut out,word);
+            put(&mut out,b"\n");
+        }
+    }
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn expressions(t: &mut Terms, a: u64, b: u64) -> Option<Vec<u8>> uses alloc {
+    let x = literal(&mut t,a,8)?;
+    let y = literal(&mut t,b,8)?;
+    let less = pair(&mut t,b"bvslt",x,y)?;
+    let more = pair(&mut t,b"bvsgt",x,y)?;
+    let one = literal(&mut t,1,8)?;
+    let two = literal(&mut t,2,8)?;
+    let left = pair(&mut t,b"=",x,one)?;
+    let right = pair(&mut t,b"=",y,two)?;
+    let other = pair(&mut t,b"xor",left,right)?;
+    let product = pair(&mut t,b"bvmul",x,y)?;
+    let single = [x];
+    let repeated = apply(&mut t,b"repeat",&single,4,0)?;
+    let roots = [less,more,other,product,repeated];
+    let bounds = [5usize];
+    graph(&mut t,&roots,&bounds)
+}
+
+fn graphs(requests: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_text::compact(&requests)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut first = true;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() < 3 { return None; }
+        let name = string(&doc,row[0])?;
+        if equal(&name,b"bits") {
+            let a = small(&doc,row[1],255)?;
+            let b = small(&doc,row[2],255)?;
+            let mut t = terms();
+            let text = expressions(&mut t,a,b)?;
+            if !first { put(&mut out,b",\n"); }
+            first = false;
+            put(&mut out,&text);
+        }
+    }
+    put(&mut out,b"]\n");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn key(name: &[u8]) -> Option<usize> uses alloc {
+    for k in 0usize..66 {
+        let text = key_name(k)?;
+        if equal(&text,&name) { return Some(k); }
+    }
+    None
+}
+
+// [], ["xor", key, bit], ["replace", key, value] or ["reverse"].
+fn amend(t: &mut Terms, e: &mut Effect, doc: &[u8], at: usize) -> Option<()> uses alloc {
+    let edit = array_offsets(&doc,at)?;
+    if edit.len() == 0 { return Some(()); }
+    let name = string(&doc,edit[0])?;
+    if equal(&name,b"reverse") {
+        let n = e.writes.len();
+        if e.addresses.len() != n || e.values.len() != n { return None; }
+        let mut writes: Vec<usize> = vec_new();
+        let mut addresses: Vec<usize> = vec_new();
+        let mut values: Vec<usize> = vec_new();
+        for i in 0usize..n {
+            let k = n-1-i;
+            if k >= e.writes.len() || k >= e.addresses.len() || k >= e.values.len() { return None; }
+            push(&mut writes,e.writes[k])?;
+            push(&mut addresses,e.addresses[k])?;
+            push(&mut values,e.values[k])?;
+        }
+        e.writes = writes;
+        e.addresses = addresses;
+        e.values = values;
+        return Some(());
+    }
+    if edit.len() != 3 { return None; }
+    let text = string(&doc,edit[1])?;
+    let k = key(&text)?;
+    if equal(&name,b"xor") {
+        let bit = small(&doc,edit[2],127)?;
+        let before = change(&e,k)?;
+        let w = width(&t,before)?;
+        let one = 1u64 <<% ((bit % 64) as u32);
+        let mask = wide_literal(&mut t,if bit < 64 { one } else { 0 },if bit < 64 { 0 } else { one },w)?;
+        let changed = pair(&mut t,b"bvxor",before,mask)?;
+        return instruction_effects::set(&mut e,k,changed);
+    }
+    if equal(&name,b"replace") {
+        let value = unsigned(&doc,edit[2])?;
+        let a = literal(&mut t,value,64)?;
+        return instruction_effects::set(&mut e,k,a);
+    }
+    None
+}
+
+fn push(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+fn quoted(out: &mut Writer, before: &[u8], text: &[u8]) uses alloc {
+    put(&mut out,b"\"");
+    put(&mut out,&before);
+    put(&mut out,&text);
+    put(&mut out,b"\"");
+}
+
+fn effect(s: &mut Session, m: &Model, out: &mut Writer, doc: &[u8], row: &[usize], code: &[u8]) -> Option<()> uses alloc,io {
+    if row.len() != 3 { return None; }
+    let word = small(&doc,row[1],4294967295)?;
+    let ins = decode(ADDRESS,word as% u32)?;
+    let mut e = effects(&mut s.terms,&ins,false)?;
+    if e.problem.len() == 0 { amend(&mut s.terms,&mut e,&doc,row[2])?; }
+    let v = compare(&mut s,&m,&code,&e)?;
+    if v.problem.len() > 0 { quoted(&mut out,b"",&v.problem); }
+    else if v.differs { quoted(&mut out,b"Difference: different effects at 0x1000",b""); }
+    else { put(&mut out,b"null"); }
+    Some(())
+}
+
+fn arithmetic(s: &mut Session, out: &mut Writer, doc: &[u8], row: &[usize]) -> Option<()> uses alloc,io {
+    if row.len() < 3 || row.len() > 4 { return None; }
+    let name = string(&doc,row[1])?;
+    let mut args: Vec<usize> = vec_new();
+    for i in 2usize..row.len() {
+        let value = small(&doc,row[i],255)?;
+        let a = literal(&mut s.terms,value,8)?;
+        push(&mut args,a)?;
+    }
+    let mut problem: Vec<u8> = vec_new();
+    let known = operation(&mut s.terms,&mut problem,&name,&args,8);
+    if problem.len() > 0 { quoted(&mut out,b"",&problem); return Some(()); }
+    let a = known?;
+    let r = simplify(&mut s,a)?;
+    let value = constant(&s.terms,r)?;
+    number(&mut out,value[0]);
+    Some(())
+}
+
+fn line_end(rows: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < rows.len() && rows[end] != 10 decreases rows.len()-end { end = end+1; }
+    end
+}
+
+fn compared(requests: &[u8], rows: &[u8], bits: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut at = 0usize;
+    for k in 0usize..76 {
+        let end = line_end(&rows,at);
+        if end >= rows.len() { return None; }
+        at = end+1;
+    }
+    if at > rows.len() { return None; }
+    let m = model(&rows[0..at])?;
+    let mut s = session();
+    let doc = std::json_text::compact(&requests)?;
+    let circuits = std::json_text::compact(&bits)?;
+    let words = array_offsets(&circuits,0)?;
+    let mut used = 0usize;
+    let asked = array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..asked.len() {
+        if i >= asked.len() { return None; }
+        let row = array_offsets(&doc,asked[i])?;
+        if row.len() == 0 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = string(&doc,row[0])?;
+        if equal(&name,b"arithmetic") { arithmetic(&mut s,&mut out,&doc,&row)?; }
+        else if equal(&name,b"effect") {
+            let end = line_end(&rows,at);
+            if at > end || end >= rows.len() { return None; }
+            let code = std::bytes::copy(&rows[at..end])?;
+            at = end+1;
+            effect(&mut s,&m,&mut out,&doc,&row,&code)?;
+        } else if equal(&name,b"bits") {
+            if used >= words.len() { return None; }
+            let text = encoded(&circuits,words[used])?;
+            put(&mut out,&text);
+            used = used+1;
+        } else { put(&mut out,b"\"unknown SLEIGH request\""); }
+    }
+    if used != words.len() || at != rows.len() { return None; }
+    put(&mut out,b"]");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+// Run the comparison over a file of words with the runtime effects.
+const BASE: u64 = 4294967296;
+
+// The register rows, then one translation request for each word.
+fn requests(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for k in 0usize..76 {
+        let name = register(k)?;
+        put(&mut out,b"R ");
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    for i in 0usize..raw.len()/4 {
+        put(&mut out,b"I ");
+        number(&mut out,BASE +% 4 *% (i as u64));
+        put(&mut out,b" ");
+        number(&mut out,load32(&raw,4*i) as u64);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn row(s: &mut Session, m: &Model, doc: &[u8], address: u64, word: u32) -> Option<Vec<u8>> uses alloc,io {
+    let ins = decode(address,word)?;
+    let e = effects(&mut s.terms,&ins,true)?;
+    let v = compare(&mut s,&m,&doc,&e)?;
+    let mut out = writer();
+    if v.problem.len() > 0 {
+        put(&mut out,b"\"");
+        put(&mut out,&v.problem);
+        put(&mut out,b"\"");
+    } else {
+        put(&mut out,b"[");
+        number(&mut out,if v.differs { 1 } else { 0 });
+        put(&mut out,b",");
+        number(&mut out,v.operations as u64);
+        put(&mut out,b",");
+        number(&mut out,v.paths as u64);
+        put(&mut out,b",");
+        number(&mut out,v.extracts as u64);
+        put(&mut out,b"]");
+    }
+    finish(out)
+}
+
+fn show(out: &mut Writer, s: &mut Session, m: &Model, doc: &[u8], address: u64, word: u32) -> bool uses alloc,io {
+    let shown = row(&mut s,&m,&doc,address,word);
+    match shown {
+        Some(text) => { put(&mut out,&text); true },
+        None => false,
+    }
+}
+
+fn answers(raw: &[u8], rows: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut start = 0usize;
+    for k in 0usize..76 {
+        let end = line_end(&rows,start);
+        if end >= rows.len() { return None; }
+        start = end+1;
+    }
+    if start > rows.len() { return None; }
+    let m = model(&rows[0..start])?;
+    let mut s = session();
+    let mut out = writer();
+    for i in 0usize..raw.len()/4 {
+        let end = line_end(&rows,start);
+        if end >= rows.len() || start > end { return None; }
+        let doc = std::bytes::copy(&rows[start..end])?;
+        start = end+1;
+        let known = show(&mut out,&mut s,&m,&doc,BASE +% 4 *% (i as u64),load32(&raw,4*i));
+        if !known { put(&mut out,b"null"); }
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn save(path: &[u8], report: &[u8]) -> Option<()> uses alloc,fs {
+    match std::fs::write_new(&path,&report) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let raw = read_argument(2,1048576)?;
+    if equal(&mode,b"translations") {
+        let text = translations(&raw)?;
+        print_bytes(&text);
+        return Some(());
+    }
+    if equal(&mode,b"graphs") {
+        let text = graphs(&raw)?;
+        print_bytes(&text);
+        return Some(());
+    }
+    if equal(&mode,b"requests") {
+        if raw.len()%4 != 0 { return None; }
+        let text = requests(&raw)?;
+        print_bytes(&text);
+        return Some(());
+    }
+    let rows = read_argument(3,268435456)?;
+    if equal(&mode,b"external") {
+        let bits = read_argument(4,16777216)?;
+        let path = path_argument(5)?;
+        let report = compared(&raw,&rows,&bits)?;
+        return save(&path,&report);
+    }
+    if !equal(&mode,b"compare") || raw.len()%4 != 0 { return None; }
+    let path = path_argument(4)?;
+    let report = answers(&raw,&rows)?;
+    save(&path,&report)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => { eprint_bytes(b"instruction comparison failed\n"); 1 }, }
+}
