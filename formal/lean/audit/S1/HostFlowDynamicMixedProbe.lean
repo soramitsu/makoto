@@ -1,9 +1,11 @@
-import HostFlowDynamicMixed
+import HostFlowDynamicRoutes
 
 /-! Partition the actual bodies on rules-two inputs. Independently
     enumerate the slots from the decoded functions and check each
     omission from the ordinary selection. -/
 open Makoto.S1 HostLive StaticFlow Dynamic
+open CellStep.Constructor.Entry.Dispatch.Rules.Levels.Coverage.Transcript.ServiceRows
+open Discharged.Binding.QuestionText
 set_option autoImplicit false
 set_option maxRecDepth 8192
 
@@ -24,6 +26,12 @@ def main (args : List String) : IO Unit := do
     let some (d,p,_,ls) := hit | bad s!"{name} rules two"
     unless p.package == name && d.rules == 2 && d.goals.length == ls.length do
       bad s!"{name} observer"
+    let routes : List (String × WindowsContracts.Route) :=
+      [("files",.files),("gate",.gate),("crypto",.crypto),("tls",.tls)]
+    for (label,r) in routes do
+      unless Receipts.Services.supported r &&
+          Receipts.Services.inspect r p == (name == label) do bad s!"{name} route {label}"
+    unless Declared.listener p == (name == "echo") do bad s!"{name} listener"
     let slots := candidates p
     let due := Declared.remaining p slots
     let bodies := (List.range p.fns.length).filter fun i => p.fns[i]?.any fun f => f.body.isSome
@@ -43,4 +51,5 @@ def main (args : List String) : IO Unit := do
     published := published + ls.length
     IO.println s!"{name} {ls.length} questions, {slots.length} selected, outstanding {due}"
   unless total == 32 && checked == 29 && published == 419 do bad "totals"
+  IO.println "Matched the four service checks and listener, refused 20 mismatched choices."
   IO.println "Checked 32 rules-two bodies, 29 removals, 3 forced admissions and 5 malformed observers."

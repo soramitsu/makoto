@@ -37953,6 +37953,11 @@ questions the probe selected 29 of 32 bodies. Only Echo slots 7,
 10 and 14 remained. Removing each of the 29 selected entries
 changed exactly one residual position. All three forced admissions,
 five malformed observers and a rules-one control failed.
+[The execution checks](../formal/lean/audit/S1/HostFlowDynamicRoutes.lean)
+supply the required rows on the four ordinary services. Echo
+still requires the parent row for all cursors. The worker and
+closure obtain their inputs through the scheduler. The probe
+matched all five choices and rejected 20 mismatched routes.
 
 The [ordinary rule](../formal/lean/audit/S1/HostFlowDynamicRegular.lean)
 derives [uniform execution](../formal/lean/audit/S1/HostFlowDynamicExecution.lean)
@@ -37985,7 +37990,7 @@ program.
 
 ```sh
 export LEAN_PATH=/tmp/s1-task-levels
-for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedLocalProbe \
+for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe; do
   lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
     "$audit/$name.lean" /tmp/s1-task/inputs/echo.json || exit 1
@@ -38003,6 +38008,18 @@ done
   36 clock cuts and 36 resumed runs with nine exits and nine
   handoffs. Six altered programs failed. [The listener site](../formal/lean/audit/S1/HostMixedReaderPrepared.lean)
   uses the next reply and proves the stored signed result.
+* [The listener decision](../formal/lean/audit/S1/HostMixedListenCases.lean)
+  covers all signed listener replies under the checked program
+  layout at depth three or more. The probe used nine pairs of
+  environment payloads and four descriptors. It checked 72 clock
+  cuts, 36 diagnostic returns of U8 one and 36 fresh mutexes.
+  Eleven changes to source or declarations failed.
+* [The first wrapper](../formal/lean/audit/S1/HostMixedWrapReady.lean)
+  consumes one allocation answer when funded. The probe compared
+  the scheduler with the derived state on 18 grants and 18
+  refusals, and preserved the first turn on 18 short budgets.
+  Depth two, the remaining option branches, fallback and later
+  scheduling obligations are still open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38031,8 +38048,8 @@ done
   12 short reads. Arbitrary launches, later worker rounds and
   the scheduler invariants are still open.
 
-The kernel replay checked 9,212 declarations and 2,350 named conclusions
-in 706 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 9,461 declarations and 2,418 named conclusions
+in 726 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

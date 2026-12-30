@@ -2085,6 +2085,11 @@ implication](HostFlowDynamicMixed.lean) uses the observed answers or
 verified receipts for declarations. It still requires the selected
 execution rows at one cursor and the residual rows at every cursor.
 It does not derive execution from the answers alone.
+[The five service checks](HostFlowDynamicRoutes.lean) supply the
+execution side for the four ordinary services. For Echo the
+remaining task checks are equivalent to the parent row at all
+cursors. The worker and closure have no ordinary input and must
+be justified through the parent's scheduler contract.
 
 [Closed host selections](HostFlowDynamicSelection.lean) covered
 68 of the 74 bodies, including 39 ordinary and 29 service bodies.
@@ -4723,6 +4728,19 @@ the listener at PC 4. [Listener preparation](HostMixedReaderPrepared.lean)
 also checks the loopback operation and obtains the signed result
 from the next reply. [The receipt rule](HostMixedReaderReady.lean)
 retains the residual runtime and scheduler duties.
+
+[The listener decision](HostMixedListenCases.lean) proves that a
+negative descriptor returns U8 one after the diagnostic, subject
+to the original clock limits. A funded nonnegative descriptor
+runs the zeroed Stats constructor and hands off to the scheduler.
+[The first turn](HostMixedListenIssued.lean) installs mutex one.
+[The second turn](HostMixedWrapResult.lean) consumes the next
+allocation response, clears the raw handle and stores the optional
+shared handle, including on refusal. [The strengthened receipt
+rule](HostMixedWrapReady.lean) requires safety from this state
+whenever both turns are funded. A budget exhausted by the first
+turn retains its one-turn obligation. Depth two, the upstream
+fallback cases and the remaining schedules stay explicit.
 
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
