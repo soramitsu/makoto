@@ -2276,13 +2276,14 @@ the pinned Apple ARM64 clang and rustc. Use new output paths.
 audit=formal/native/reconciliation
 run="$v/stack/caller/arm/validation/delta-run"
 sh "$audit/capture_rows/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v"
-python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --controls
+sh "$audit/archive_replay/test.sh"
+bash "$audit/lifetime_archive.sh" --stage capture --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage capture --archive "$v" --controls
 bash "$audit/capture_probe.sh" --run "$run" --report "$v/probe.json" --independent --controls
 bash "$audit/capture_probe.sh" --run "$run" --output new-probe.json
 PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage capture --archive "$v/stack" \
   --lean-bin "$LEAN_BIN" --output fresh-capture --jobs 4
-python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --rebuilt fresh-capture --observed new-probe.json
+bash "$audit/lifetime_archive.sh" --stage capture --archive "$v" --rebuilt fresh-capture --observed new-probe.json
 bash "$audit/lifetime_controls.sh" --stage capture --archive "$v" --rebuilt fresh-capture --lean-bin "$LEAN_BIN"
 ```
 
@@ -2369,15 +2370,15 @@ audit=formal/native/reconciliation
 run="$v/capture/stack/caller/arm/validation/delta-run"
 sh "$audit/seed_words/test.sh"
 sh "$audit/measured_code/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v"
-python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage seed --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage seed --archive "$v" --controls
 bash "$audit/capture_code.sh" --run "$run" --controls
 bash "$audit/seed_image.sh" --run "$run" --controls
 bash "$audit/seed_probe.sh" --run "$run" --report "$v/probe.json" --independent --controls
 bash "$audit/seed_probe.sh" --run "$run" --output new-seed.json
 PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage seed --archive "$v/capture" \
   --lean-bin "$LEAN_BIN" --output fresh-seed --jobs 4
-python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v" --rebuilt fresh-seed --observed new-seed.json
+bash "$audit/lifetime_archive.sh" --stage seed --archive "$v" --rebuilt fresh-seed --observed new-seed.json
 bash "$audit/lifetime_controls.sh" --stage seed --archive "$v" --rebuilt fresh-seed --lean-bin "$LEAN_BIN"
 ```
 
@@ -2483,7 +2484,7 @@ for the proof mutation checks.
 audit=formal/native/reconciliation
 bench=crates/makoto-cgen/benchmarks/reconciliation
 run="$v/seeded/capture/stack/caller/arm/validation/delta-run"
-python3.12 -OB "$audit/lifetime_archive.py" --stage projection --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage projection --archive "$v"
 python3.12 -OB "$bench/projection_stats_test.py"
 python3.12 -OB "$bench/projection_cases.py" --run "$run" --study "$v/study"
 python3.12 -OB "$bench/projection.py" --run "$run" --observe fresh-observation.json
@@ -2491,7 +2492,7 @@ PYTHON=python3.12 bash "$audit/projection_verify.sh" --archive "$v/seeded" \
   --lean-bin "$LEAN_BIN" --output fresh-projection --jobs 4
 bash "$audit/lifetime_controls.sh" --stage projection --archive "$v" \
   --rebuilt fresh-projection --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/lifetime_archive.py" --stage projection --archive "$v" \
+bash "$audit/lifetime_archive.sh" --stage projection --archive "$v" \
   --rebuilt fresh-projection --observed fresh-observation.json
 ```
 
@@ -2615,14 +2616,14 @@ sh "$audit/boundary_bindings/test.sh"
 sh "$audit/bounded_words/test.sh"
 bash "$audit/boundary_image.sh" --image "$v/observed/project" --run "$base/delta-run"
 bash "$audit/boundary_image.sh" --image "$v/observed/project" --controls
-python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v"
-python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage boundary --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage boundary --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage boundary --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage boundary --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" \
+bash "$audit/lifetime_archive.sh" --stage boundary --archive "$v" \
   --rebuilt fresh-proof --observed fresh-observed
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
@@ -2749,7 +2750,7 @@ The [Makoto reader](refill_words/src/trace.mkt) checks visit counts,
 balances and scratch patterns in the interpreter's binary trace. It
 uses [ordered SHA-256 ranges](../../../std/sha256_ranges.spec.mkt) to
 hash each column across chunks without copying the column. The
-[archive reader](lifetime_archive.py) passes both earlier observations
+[archive reader](lifetime_archive.sh) passes both earlier observations
 to the [comparison](refill_words/src/audit.mkt). It matches every retail
 chunk and column digest with the compiled observation, and the state
 sequence, decisions and totals with the earlier seeded run. Physical
@@ -2783,8 +2784,8 @@ audit=formal/native/reconciliation
 prior="$v/boundary"
 base="$prior/projection/seeded/capture/stack/caller/arm/validation"
 sh "$audit/refill_words/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v"
-python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage refill --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage refill --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_image.sh" --image fresh-observed/project --controls
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
@@ -2793,7 +2794,7 @@ PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage refill --archive "$
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage refill --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v" \
+bash "$audit/lifetime_archive.sh" --stage refill --archive "$v" \
   --rebuilt fresh-proof --observed fresh-observed --replay fresh-replay.json
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
@@ -2953,8 +2954,8 @@ audit=formal/native/reconciliation
 prior="$v/refill"
 base="$prior/boundary/projection/seeded/capture/stack/caller/arm/validation"
 sh "$audit/refill_words/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v"
-python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage push --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage push --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-generator.json --controls
@@ -2965,7 +2966,7 @@ PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage push --archive "$pr
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage push --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v" --rebuilt fresh-proof \
+bash "$audit/lifetime_archive.sh" --stage push --archive "$v" --rebuilt fresh-proof \
   --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
@@ -3141,8 +3142,8 @@ audit=formal/native/reconciliation
 prior="$v/push"
 base="$prior/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
 sh "$audit/bridge_calls/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v"
-python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage bridge --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage bridge --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-generator.json --controls
@@ -3154,7 +3155,7 @@ PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage bridge --archive "$
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage bridge --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
-python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v" --rebuilt fresh-proof \
+bash "$audit/lifetime_archive.sh" --stage bridge --archive "$v" --rebuilt fresh-proof \
   --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json \
   --compiled fresh-bridge.json
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
@@ -3310,7 +3311,7 @@ images and proof objects as data. The rebuild runs Lean and
 audit=formal/native/reconciliation
 prior="$v/bridge"
 base="$prior/push/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
-python3.12 -OB "$audit/lifetime_archive.py" --archive "$v"
+bash "$audit/lifetime_archive.sh" --archive "$v"
 sh "$audit/lifetime_events/test.sh"
 bash "$audit/lifetime_probe.sh" --archive "$v"
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
@@ -3326,7 +3327,7 @@ PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage lifetime --archive 
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
-python3.12 -OB "$audit/lifetime_archive.py" --archive "$v" --rebuilt fresh-proof \
+bash "$audit/lifetime_archive.sh" --archive "$v" --rebuilt fresh-proof \
   --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json \
   --compiled fresh-bridge.json --drops fresh-drops.json
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
