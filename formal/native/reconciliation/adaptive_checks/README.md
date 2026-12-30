@@ -23,10 +23,10 @@ size gate, early return, trip count, second bounds check, byte comparison,
 increment and threshold. Each changed term must differ from the original.
 Lean checks the differences against the [independent program](../AdaptiveSelector.lean).
 
-The [symbolic CPU](../adaptive_proof.py) executes the path from entry
+The [symbolic CPU](../batch_machine/README.md) executes the path from entry
 through the sample, checks the flag and kind length comparison, bounds
 and branch predicates, and exports the unsimplified X8 expression. The
-[independent circuit](../adaptive_circuit.py) checks its sum. The
+[independent circuit](../symbolic_circuit) checks its sum. The
 [Makoto reader](src/lanes.mkt) follows the bits of each packed register,
 requires complete 64-bit additions, and checks the inversion, widening
 and low-bit mask at each comparison. It tracks the byte offset through

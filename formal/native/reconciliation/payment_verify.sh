@@ -147,7 +147,7 @@ sh "$here/timed_closure/replay.sh" "$work/AdaptiveCaller.lean" "$lean" "$TIMED_C
 
 root=$machine/$variant
 bash "$here/adaptive_replay.sh" source "$root" "$tools" >"$work/replay"
-"$python" -OB "$here/adaptive_proof.py" --observations "$work/body" --timeout "$timeout" \
+bash "$here/batch_paths.sh" --observations "$work/body" --timeout "$timeout" \
     --mutations --lrat "$root/lrat" >"$work/symbolic"
 observe --row "$variant" --mutations >"$work/core_row"
 if [[ $direct ]]; then

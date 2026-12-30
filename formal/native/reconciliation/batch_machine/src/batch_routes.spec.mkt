@@ -1,0 +1,54 @@
+use solver_terms::Terms;
+use solver_terms::blank;
+use batch_machine::Machine;
+use batch_machine::empty;
+use batch_machine::refused;
+use batch_model::Model;
+use batch_model::unnamed;
+
+/// A depth-first search over the branches of one batch. plan holds the
+/// decision at each branch of the current path, of which used are set.
+/// 0 continues with a branch still open, 1 has taken it, 2 continues after
+/// the branch has ended at a loop head, and 3 is that ending. Every path
+/// runs from its start again. seen marks the words that any path reached.
+pub struct Walk {
+    pub start: i64,
+    pub number: usize,
+    pub used: usize,
+    pub plan: Vec<usize>,
+    pub seen: Vec<usize>,
+}
+
+spec fn start_of(pc: i64) -> Walk { Walk { start:pc, number:0, used:0, plan:[], seen:[] } }
+spec fn chosen(count: usize) -> Walk { Walk { start:0, number:0, used:count, plan:[1], seen:[] } }
+
+pub fn walk(count: usize) -> Option<Walk> uses alloc
+    ensures match result { Some(w) => w.seen.len() == count && w.used == 0, None => true, };
+example walk(0) admits Some(start_of(0));
+example walk(1) forbids Some(start_of(0));
+
+/// Begin the paths of another cut point.
+pub fn restart(w: &mut Walk, start: i64)
+    ensures w.start == start && w.number == 0 && w.used == 0 && w.seen.len() == old(w).seen.len();
+example restart(start_of(0) => start_of(84),84);
+example restart(start_of(0) => start_of(0),84) forbids ();
+
+/// Select the next path. A branch that ends at a head comes before its
+/// continuation, and any other continuation comes before its branch.
+pub fn advance(w: &mut Walk) -> bool
+    ensures result ==> w.used <= old(w).used;
+example advance(start_of(0) => start_of(0)) admits false;
+example advance(start_of(0) => chosen(1)) forbids true;
+
+/// Follow the selected path to its end. The result has a reason if the
+/// path is refused.
+pub fn follow(t: &mut Terms, m: &Model, w: &mut Walk, raw: &[u8]) -> Option<Machine> uses alloc
+    ensures match result { Some(_) => raw.len() % 4 == 0, None => true, };
+example follow(blank() => blank(),unnamed(),start_of(0) => start_of(0),[0]) admits None;
+example follow(blank() => blank(),unnamed(),start_of(0) => start_of(0),[0]) forbids Some(empty());
+
+/// The refusal of a path, with its word if one failed.
+pub fn refusal(s: &Machine, raw: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(text) => text.len() >= s.reason.len(), None => true, };
+example refusal(refused(),[]) admits Some([120]);
+example refusal(refused(),[]) forbids Some([]);

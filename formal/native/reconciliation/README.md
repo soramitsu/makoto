@@ -540,9 +540,9 @@ To check the earlier witnesses independently against this new image,
 or to regenerate the fast row certificate, run
 
 ```sh
-"$py" -OB "$d/adaptive_proof.py" --image "$run/chain/measure" --mutations \
+bash "$d/batch_paths.sh" --image "$run/chain/measure" --mutations \
   --replay "$machine/residual/lrat"
-"$py" -OB "$d/adaptive_proof.py" --machine "$machine" --leading --mutations \
+bash "$d/batch_paths.sh" --machine "$machine" --leading --mutations \
   --produce "$work/core-rows" --cadical "$LEAN_BIN/cadical"
 ```
 
@@ -635,9 +635,9 @@ PYTHON="$py" sh "$d/residual_verify.sh" --selector-only --machine "$machine" \
 To regenerate the residual evidence in new directories, run
 
 ```sh
-"$py" -OB "$d/adaptive_proof.py" --image "$run/chain/measure" --mutations \
+bash "$d/batch_paths.sh" --image "$run/chain/measure" --mutations \
   --produce "$work/lrat" --cadical "$LEAN_BIN/cadical"
-"$py" -OB "$d/adaptive_proof.py" --machine "$machine" --residual --mutations \
+bash "$d/batch_paths.sh" --machine "$machine" --residual --mutations \
   --produce "$work/core-rows" --cadical "$LEAN_BIN/cadical"
 ```
 
@@ -697,8 +697,11 @@ modeled release, row, path and timing observations, changed inputs and,
 with jq, the Core correspondence.
 
 For the [adaptive controls](adaptive_checks/src/controls.mkt), set
-`KAMOTSU` to a compiler built from this checkout or put it on `PATH`.
-The symbolic CPU and Z3 circuit translator run independently. Makoto
+`KAMOTSU` to a compiler built from this checkout or put it on `PATH`,
+and `MAKOTO_DRIVER` to the [self-hosted driver](../selfhost.sh). The
+[path proof](batch_paths/README.md) runs the Z3 5.5.0 command line,
+named by `Z3` or found on `PATH`. The symbolic CPU and the circuit
+translator run independently. A separate Makoto reader
 checks the resulting observations, all 64 signed gate assignments and 20
 outputs for every pair of four-bit inputs. The [standalone regression](adaptive_checks/test.sh)
 uses recorded Z3 5.5.0 observations plus deliberate changes. Run
@@ -721,7 +724,7 @@ regression replaces the archive after a private snapshot has been made,
 checks rejection of links, a FIFO, a sparse oversized proof and extra
 entries, and exercises both Makoto and streaming C++ RUP replay.
 The same edits run against a regenerated ARM path formula under
-`adaptive_proof.py --mutations`. Only the archive runs below check
+`batch_paths.sh --mutations`. Only the archive runs below check
 the retained ARM paths.
 
 ```sh
@@ -734,7 +737,7 @@ work=$(mktemp -d)
 python3.12 -m venv "$work/solver"
 py="$work/solver/bin/python"
 "$py" -m pip install z3-solver==5.5.0.0
-"$py" -OB "$d/adaptive_circuit.py" --controls
+bash "$d/batch_paths.sh" --circuit-controls
 PYTHON="$py" bash "$d/adaptive_verify.sh" --machine "$machine" --study "$study" \
   --candidate "$candidate" --repeat-archive "$candidate-rebuild" \
   --tools "$TOOLS" --lean-bin "$LEAN_BIN" --mutations --require-faster \
@@ -780,17 +783,17 @@ proofs only, use `--replay "$machine/$variant/lrat"`.
 for variant in adaptive valid-first; do
   image="$study/faster-chain/measure"
   if test "$variant" = valid-first; then image="$candidate/first/chain/measure"; fi
-  "$py" -OB "$d/adaptive_proof.py" --image "$image" --produce "$work/$variant" \
+  bash "$d/batch_paths.sh" --image "$image" --produce "$work/$variant" \
     --cadical "$LEAN_BIN/cadical" >"$work/$variant-produced.json"
-  "$py" -OB "$d/adaptive_proof.py" --image "$image" --replay "$work/$variant" \
+  bash "$d/batch_paths.sh" --image "$image" --replay "$work/$variant" \
     >"$work/$variant-replayed.json"
   cmp "$work/$variant-produced.json" "$work/$variant-replayed.json"
 done
 
 # Two more refutations for the actual released Core fast rows.
-"$py" -OB "$d/adaptive_proof.py" --machine "$machine" --produce "$work/rows" \
+bash "$d/batch_paths.sh" --machine "$machine" --produce "$work/rows" \
   --cadical "$LEAN_BIN/cadical" --mutations >"$work/core-produced.json"
-"$py" -OB "$d/adaptive_proof.py" --machine "$machine" --replay "$work/rows" \
+bash "$d/batch_paths.sh" --machine "$machine" --replay "$work/rows" \
   --mutations >"$work/core-replayed.json"
 cmp "$work/core-produced.json" "$work/core-replayed.json"
 ```
@@ -816,12 +819,12 @@ loops and their establishment of headroom still need separate proofs.
    result tests, assertion destination and frames. Rewriting a canonical
    MOVZ from X to W can preserve its value. The exact image check rejects
    even those 42 edits per closure.
-3. [Symbolic execution](adaptive_cpu.py) tracks stack slots, addresses,
+3. [Symbolic execution](batch_machine/README.md) tracks stack slots, addresses,
    saved registers, comparisons, columns and 96 bytes of totals. It
-   starts at entry or a [loop invariant](adaptive_proof.py). Each path
+   starts at entry or a [loop invariant](batch_machine/src/batch_model.mkt). Each path
    must return with the correct result and preserved state or restore
    that head's live state after advancing the index. The two samples
-   read kind bytes 0 through 256. [Circuit comparison](adaptive_circuit.py)
+   read kind bytes 0 through 256. [Circuit comparison](symbolic_circuit/src/main.mkt)
    unpacks the SIMD lanes and checks the multiset of 256 one-bit
    differences before abstracting their sum as an arbitrary word.
 4. The ordinary solver checks 149 scalar cases. The independent

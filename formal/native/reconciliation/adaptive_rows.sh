@@ -45,13 +45,12 @@ esac
 
 reservation_init
 reader=${ADAPTIVE_RELEASE:-$(build_reader adaptive_release)}
-python=${PYTHON:-python3.12}
 cp "$here/adaptive_release/pins.json" "$work/pins.json"
 printf '{"mutations":%s}' "$changes" >"$work/options"
 run() { "$reader" "study-$1" "$work" "${2:--}" "${3:--}"; }
 observe() {
     if [[ $changes == true ]]; then set -- "$@" --mutations; fi
-    "$python" -OB "$here/adaptive_proof.py" "$@"
+    bash "$here/batch_paths.sh" "$@"
 }
 accept() {
     case $1 in adaptive|valid-first|payment-first|residual|leading|collected) ;; *) invalid ;; esac

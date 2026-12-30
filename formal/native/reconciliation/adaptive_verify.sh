@@ -101,7 +101,7 @@ for build in adaptive valid-first; do
     set -- --observations "$stage/body"
     if [[ $changes == true ]]; then set -- "$@" --mutations; fi
     if [[ $lrat == true ]]; then set -- "$@" --lrat "$root/lrat"; fi
-    "$python" -OB "$here/adaptive_proof.py" "$@" >"$stage/symbolic"
+    bash "$here/batch_paths.sh" "$@" >"$stage/symbolic"
 done
 "$reader" goals "$machine/adaptive/$artifact.ofuda" "$machine/valid-first/$artifact.ofuda" >"$work/goal_changes"
 if [[ $lrat == true ]]; then
