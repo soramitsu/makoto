@@ -43009,6 +43009,19 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   uses the same eight Echo schedules as the shutdown probe. Once all
   workers retire, an enabled zero exit is the only possible step.
   Actual completion still depends on the scheduler.
+* Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedGroupProbe.lean"`.
+  [The group check](../formal/lean/audit/S1/HostTypedGroupAudit.lean)
+  accepted two and six mutually recursive definitions. Eight changes
+  to cycles or orders and nine input or scope changes failed. A
+  [3,903-byte example](../formal/lean/audit/S1/HostTypedGroupCases.lean)
+  proved its original goals and refuted its changed postcondition.
+  This extends the preceding rule to groups with checked local
+  measures. Other recursive schemes and arbitrary Core remain open.
+* Repeat the Echo shutdown probe. [The exact bound](../formal/lean/audit/S1/HostTypedExitSharp.lean)
+  for returning frames counts only live tasks. The expanded probe
+  tested 34 enabled exits and all 15 complete retirement orders for
+  the eight plans above. A finite bound before workers reach a return
+  still needs a proof that their actions consume the available steps.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43048,8 +43061,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 34,909 declarations and 6,767 named conclusions
-in 2,362 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 35,544 declarations and 6,861 named conclusions
+in 2,386 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

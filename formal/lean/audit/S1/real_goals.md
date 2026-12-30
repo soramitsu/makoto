@@ -6580,6 +6580,32 @@ of the listener is the only remaining step in the reference model.
 The proof permits completed tasks to remain in the table. It does
 not assume eventual worker retirement or prove physical reclamation.
 
+[Mutual recursion](HostTypedGroupSource.lean) permits a call to
+another declaration in the same group. The measures may occupy
+different argument positions. Within one group a call must decrease
+the tuple, or preserve it and decrease a finite phase. Calls outside
+the group lower the group level. The equation solution is independent
+of the accepted hints. [The stronger check](HostTypedGroupAudit.lean)
+requires a witness for each binder list and confines references to
+declared slots. Here a proof in the constructed model suffices for
+all solutions. A witness for a binder list does not make every
+branch premise satisfiable.
+
+[The two-function example](HostTypedGroupCases.lean) uses different
+arities and reordered arguments. A change in the postcondition
+leaves a model and changes the verdict. No single coordinate with
+a phase proves this example. [A different cycle](HostTypedGroupCycle.lean)
+has no model and is rejected.
+
+[After an enabled return](HostTypedExitSchedule.lean) on the Windows
+reference machine, the only way to exceed a proposed step bound is
+to take that many worker steps without ending the run. A decreasing
+allowance on reachable worker actions suffices for a finite bound.
+[When all live frames are returning](HostTypedExitDrivers.lean),
+the exact worst case is one step per live frame. Some schedules retire
+all workers before the listener exits. Other schedules may exit earlier.
+This is a bound on that suffix, with no fairness premise.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

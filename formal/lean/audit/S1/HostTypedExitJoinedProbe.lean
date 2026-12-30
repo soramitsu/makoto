@@ -1,4 +1,4 @@
-import HostTypedExitWindows
+import HostTypedExitDrivers
 import HostMixedShutdownPassageBalanceRoutes
 import HostTaskRoundWorkerCut
 
@@ -69,7 +69,32 @@ private def verify (p : Schema.Program) (m : Mutex.Machine) (r : Mutex.Table)
       let kept := ExitFrames.result r.cells (ExitFrames.written r v other)
       unless (kept.read j).isSome && (kept.read (3-j)).isNone do bad "retained alias"
 
-private def trial (p : Schema.Program) (plan : List Bool) : IO Unit := do
+private def schedules (p : Schema.Program) (m : Mutex.Machine) (total : Nat)
+    (mark : Bool) (r : Mutex.Table) (left : Nat) : IO (Nat × Nat) := do
+  verify p m r total left mark
+  unless Tasks.Shutdown.live r == left + 1 do bad "live allowance"
+  let mut states := 1
+  let mut ends := 0
+  for i in [2:r.tasks.next] do
+    let some t := r.tasks.read i | bad "missing worker"
+    match t with
+    | .done .. =>
+      if (Tasks.Selection.select m r i {grant := false}).isSome then bad "duplicate retirement"
+    | .live _ q =>
+      let .ret _ := m.dispatch q | bad "worker not ready"
+      match left with
+      | 0 => bad "allowance exhausted"
+      | k+1 =>
+        let u ← turn m r i
+        let some (.done 14 _) := u.tasks.read i | bad "worker retirement"
+        let (visited,leaves) ← schedules p m total mark u k
+        states := states + visited
+        ends := ends + leaves
+  if left == 0 then return (1,1)
+  if ends == 0 then bad "no worker step"
+  return (states,ends)
+
+private def trial (p : Schema.Program) (plan : List Bool) : IO (Nat × Nat) := do
   let b : Budget := ⟨28,3⟩
   let input := {root with budget := ⟨400,3⟩,fuel := 512,next := 0}
   let req := HostReserve.VC.actual input grant (Observation.tape emptyObs (stream plan.length))
@@ -95,19 +120,19 @@ private def trial (p : Schema.Program) (plan : List Bool) : IO Unit := do
   r ← turn d r 1
   r ← turn d r 1
   let mark := plan.contains false
-  verify p d r plan.length workers mark
-  for i in [2:r.tasks.next] do
-    r ← turn d r i
-    let some (.done 14 _) := r.tasks.read i | bad "worker retirement"
-    if (Tasks.Selection.select d r i {grant := false}).isSome then bad "duplicate retirement"
-    verify p d r plan.length (workers+1-i) mark
+  schedules p d plan.length mark r workers
 
 def main (args : List String) : IO Unit := do
   let root::_ := args | bad "provide Windows Core directory"
   let file := System.FilePath.mk root / "echo.json"
   let some p := EchoLock.decode (← IO.FS.readBinFile file).data.toList | bad "decode"
   unless Publication.checked p ⟨28,3⟩ 19 do bad "source"
+  let mut states := 0
+  let mut leaves := 0
   for plan in [[false],[true],[false,false],[true,false],[false,true],
       [true,true],[true,false,true],[true,true,true]] do
-    trial p plan
-  IO.println "Checked Echo exit with both listener frames, 0 to 3 live workers, retirements and alias controls."
+    let (visited,ends) ← trial p plan
+    states := states+visited
+    leaves := leaves+ends
+  unless states == 34 && leaves == 15 do bad s!"schedule coverage {states} {leaves}"
+  IO.println "Checked 34 enabled Echo exits and 15 full retirement orders, both listener frames, duplicate returns and aliases."
