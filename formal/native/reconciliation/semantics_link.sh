@@ -71,6 +71,7 @@ run_flow() {
     proof_json "$work/controls.json" /flow/modules >"$work/names.json"
     names=$(jq -r '.[]' "$work/names.json")
     for name in $names; do cp "$here/$name.lean" "$work/data/"; done
+    [ ! -e "$work/data/SemanticsCheck.lean" ] || proof_die 'duplicate filename'
     cp "$here/SemanticsCheck.lean" "$work/data/"
     if [ -n "$out" ]; then
         [ -n "$lean" ] || proof_die 'missing --lean-bin'

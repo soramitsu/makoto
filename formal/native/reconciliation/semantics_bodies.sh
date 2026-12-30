@@ -51,8 +51,6 @@ source_of() {
 # The report on the modules in $work/sources and the transcripts of the
 # audited ones in $work/transcripts.
 report() {
-    mkdir "$work/audited"
-    for name in SemanticsMachine SemanticsBodies; do cp "$(source_of "$name")" "$work/audited/"; done
     proof_validate "$work/audited" "$work/transcripts"
     # shellcheck disable=SC2086
     "$semantics_controls" digests "$work/sources" $modules >"$work/modules.json"
@@ -63,8 +61,9 @@ report() {
         summary "$work/summary.json" native "$work/native.json" controls "$work/counts.json" \
         driver "$work/driver.json" >"$work/report.json"
 }
-mkdir "$work/sources" "$work/transcripts"
+mkdir "$work/sources" "$work/audited" "$work/transcripts"
 for name in $modules; do cp "$(source_of "$name")" "$work/sources/"; done
+cp "$here/SemanticsMachine.lean" "$here/SemanticsBodies.lean" "$work/audited/"
 
 if [ -n "$archive" ]; then
     old=$archive/report.json
@@ -90,6 +89,7 @@ for name in $modules; do
     lean_good "$name" "$(source_of "$name")"
     cp "$proof/$name.log" "$work/transcripts/"
 done
+proof_validate "$work/audited" "$work/transcripts"
 # shellcheck disable=SC2086
 transcripts $modules >"$work/logs.json"
 # shellcheck disable=SC2086
