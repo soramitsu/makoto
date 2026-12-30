@@ -7081,6 +7081,35 @@ interpretation. Observer comparison is a separate check.
 the direct method to 658 of 847. The remaining 189 positions still
 use other proofs in the combined Windows checker.
 
+[Reclamation](HostReapWindows.lean) extends the cooperative replay
+with explicit join actions. A live prefix admits one replay with the
+same saved stack, held result or absent slot at each cut. The replay
+uses two decisions per original tick and two per collected value.
+A collection may consume a completed result only after the concrete
+queue has released it. The auxiliary machine makes these joins explicit.
+It does not model the native context switch or cell contents.
+
+[Runtime bounds](HostHeapResidueEntry.lean) allow an index computed by
+a remainder immediately before a bounds check. [A guarded branch](HostHeapIndexGuardEntry.lean)
+can instead use the original index after comparing it with a positive
+literal within the array extent. Only the true arm receives this fact.
+Both routes retain the stock accounting for projected vector loans
+and recursive calls. Other index expressions remain open.
+
+[All ordinary bodies](HostProjectedOrdinaryBodiesPackage.lean) share
+one interpretation. For admissible, size-bounded inputs, the proof
+identifies a failed precondition or gives typed execution with ownership
+restoration, checked postconditions and explicit limits. Nondivergent
+calls have a sufficient budget. The stronger return guarantee requires
+a supported result type, which all 73 ordinary bodies have. Echo's one
+scheduled entry has no preconditions or postconditions and retains
+its separate task semantics.
+
+[Division](DataArithmeticDivision.lean) and [read aliases](DataArithmeticReadAlias.lean)
+discharge 22 more public claims. The standalone method reaches 680
+of 847 public positions. The combined audit also uses separate proofs
+for 167 public positions and five internal call laws.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks

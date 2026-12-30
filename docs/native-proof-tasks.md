@@ -43395,6 +43395,21 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   checked all 30 bodies with nonempty postconditions, 72 clauses and 420
   public body rows on the 15 original programs. Thirty pending-body edits,
   72 invalid reads and an altered Octet return all failed.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostReapProbe.lean" /tmp/windows-pair/inputs`.
+  Repeat for `HostProjectedOrdinaryBodiesProbe.lean`, `DataArithmeticDivisionProbe.lean`,
+  `DataArithmeticReadAliasProbe.lean` and `DataArithmeticFrontierProbe.lean`.
+  [Reclamation](../formal/lean/audit/S1/HostReapWindows.lean) checked
+  256 schedules, 1,164 collections and repeat refusals, and 6,664 retained
+  results observed across the runs. The [body partition](../formal/lean/audit/S1/HostProjectedOrdinaryBodiesPackage.lean)
+  identified 73 ordinary bodies and one scheduled body. Nineteen unit
+  tests and fuel limits passed. Thirteen invalid precondition reads failed.
+  The [direct method](../formal/lean/audit/S1/DataArithmeticReadAlias.lean)
+  covered 680 of 847 public positions and refused all 852 false controls.
+* Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapResidueProbe.lean"`.
+  Repeat for `HostHeapIndexGuardProbe.lean`. The [remainder](../formal/lean/audit/S1/HostHeapResidueEntry.lean)
+  and [branch](../formal/lean/audit/S1/HostHeapIndexGuardEntry.lean) rules
+  covered 108 executions and 2,088 limits. Thirty decoded edits, six byte
+  edits, eleven invalid inputs and six incomplete scans failed.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43434,8 +43449,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 46,013 declarations and 8,410 named conclusions
-in 2,914 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 46,301 declarations and 8,485 named conclusions
+in 2,945 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
