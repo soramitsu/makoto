@@ -286,14 +286,13 @@ fn expression(doc: &[u8], pos: usize, c: bool, locals: &Pool, out: &mut Writer, 
         return Some(());
     }
     let call = equal(&op,b"call");
-    let mut start = 1usize;
-    let mut name = op;
-    let mut args = node;
+    if call && node.len() != 3 { return None; }
+    let name_pos = if call { node[1] } else { node[0] };
+    let arg_pos = if call { node[2] } else { pos };
+    let start = if call { 0usize } else { 1usize };
+    let name = string(&doc,name_pos)?;
+    let args = array_offsets(&doc,arg_pos)?;
     if call {
-        if args.len() != 3 { return None; }
-        name = string(&doc,args[1])?;
-        args = array_offsets(&doc,args[2])?;
-        start = 0;
         if equal(&name,b"UINT64_C") || equal(&name,b"INT64_C") {
             if !c || args.len() != 1 { return None; }
             let raw = literal(&doc,args[0])?;
@@ -302,6 +301,7 @@ fn expression(doc: &[u8], pos: usize, c: bool, locals: &Pool, out: &mut Writer, 
     }
     put(&mut out,b"(.");
     operation(&name,c,&mut out)?;
+    if start > args.len() { return None; }
     for i in start..args.len() {
         if i >= args.len() { return None; }
         put(&mut out,b" ");
@@ -321,21 +321,20 @@ struct Storage {
 fn storage(config: &[u8]) -> Option<Storage> uses alloc {
     let rows = array_offsets(&config,0)?;
     if rows.len() != 39 { return None; }
-    let mut names = pool();
-    let mut kinds: Vec<Vec<u8>> = vec_new();
+    let mut table = Storage { names: pool(), kinds: vec_new() };
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
         let row = array_offsets(&config,rows[i])?;
         if row.len() != 2 { return None; }
         let key = string(&config,row[0])?;
-        let id = intern(&mut names,&key)?;
+        let id = intern(&mut table.names,&key)?;
         if id != i { return None; }
         let kind = string(&config,row[1])?;
-        let room = vec_try_reserve(&mut kinds,1);
+        let room = vec_try_reserve(&mut table.kinds,1);
         if !room { return None; }
-        vec_push(&mut kinds,kind);
+        vec_push(&mut table.kinds,kind);
     }
-    Some(Storage { names: names, kinds: kinds })
+    Some(table)
 }
 
 fn correct(table: &Storage, name: &[u8], ty: &[u8]) -> bool {
@@ -357,8 +356,9 @@ fn declare(table: &Storage, name: &[u8], ty: &[u8], locals: &mut Pool, controls:
     if controls {
         // Replay the same type comparison with exactly one substituted
         // declaration at the point where the unchanged prefix reaches it.
-        let other = if equal(&ty,b"bool") { copy(b"uint64_t")? } else { copy(b"bool")? };
-        if correct(&table,&name,&other) { return None; }
+        if equal(&ty,b"bool") {
+            if correct(&table,&name,b"uint64_t") { return None; }
+        } else if correct(&table,&name,b"bool") { return None; }
     }
     Some(())
 }

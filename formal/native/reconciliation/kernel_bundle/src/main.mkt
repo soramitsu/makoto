@@ -94,14 +94,15 @@ fn inventory(out: &mut Writer, dir: &[u8], suffix: &[u8], expected: usize,
     for i in 0usize..files.len() {
         if i >= files.len() { return None; }
         if !ends_with(&files[i],&suffix) { continue; }
-        if files[i].len() <= suffix.len() || count >= expected { return None; }
-        let end = files[i].len()-suffix.len();
-        if !simple(&files[i][0..end]) { return None; }
+        let name = copy(&files[i])?;
+        if name.len() <= suffix.len() || count >= expected { return None; }
+        let end = name.len()-suffix.len();
+        if !simple(&name[0..end]) { return None; }
         if count > 0 { put(&mut out,b","); }
         count += 1;
-        quote(&mut out,&files[i][0..end])?;
+        quote(&mut out,&name[0..end])?;
         put(&mut out,b":");
-        let file = path(&dir,&files[i])?;
+        let file = path(&dir,&name)?;
         let data = load(&file,1048576)?;
         if reports {
             let log = normalize_newlines(&data)?;
@@ -146,8 +147,8 @@ fn vertices(table: &Index) -> Option<Vec<Key>> uses alloc {
     Some(labels)
 }
 
-fn imports(source: &[u8], labels: &[Key], text: &[u8], child: usize, dispatch: bool,
-           edges: &mut Vec<[usize;2]>) -> Option<()> uses alloc {
+fn imports(source: &[u8], labels: &[Key], text: &[u8], dispatch: bool) -> Option<Vec<usize>> uses alloc {
+    let mut parents: Vec<usize> = vec_new();
     let mut p = 0usize;
     while p < source.len()
         decreases source.len()-p
@@ -163,11 +164,16 @@ fn imports(source: &[u8], labels: &[Key], text: &[u8], child: usize, dispatch: b
         // The generated proof modules use one flat import per line.
         if !simple(&source[a..span.end]) { continue; }
         let parent = lookup(&text,&labels,&source[a..span.end])?;
-        let room = vec_try_reserve(&mut edges,1);
+        let room = vec_try_reserve(&mut parents,1);
         if !room { return None; }
-        vec_push(&mut edges,[parent,child]);
+        vec_push(&mut parents,parent);
     }
-    Some(())
+    Some(parents)
+}
+
+fn schedule(count: usize, edges: &[[usize;2]], dispatch: bool) -> Option<Vec<[usize;2]>> uses alloc {
+    if dispatch { return std::graph::ordered_batches(count,&edges); }
+    batches(count,&edges)
 }
 
 fn prepare(doc: &[u8], pos: usize, dir: &[u8], count: usize,
@@ -181,16 +187,21 @@ fn prepare(doc: &[u8], pos: usize, dir: &[u8], count: usize,
         let a = labels[i].start;
         let b = labels[i].end;
         if a > b || b > table.names.len() { return None; }
-        let src = string(&doc,table.keys[i].value)?;
-        imports(&src,&labels,&table.names,i,dispatch,&mut edges)?;
         let file = concat(&table.names[a..b],b".lean")?;
+        let src = string(&doc,table.keys[i].value)?;
+        let parents = imports(&src,&labels,&table.names,dispatch)?;
+        for j in 0usize..parents.len() {
+            if j >= parents.len() { return None; }
+            let parent = parents[j];
+            let room = vec_try_reserve(&mut edges,1);
+            if !room { return None; }
+            vec_push(&mut edges,[parent,i]);
+        }
         save(&dir,&file,&src)?;
     }
     // The dispatch replay prints modules in name order within a wave.
     // Other replays keep the original FIFO order of ready modules.
-    let plan = if dispatch {
-        std::graph::ordered_batches(labels.len(),&edges)?
-    } else { batches(labels.len(),&edges)? };
+    let plan = schedule(labels.len(),&edges,dispatch)?;
     let mut out = writer();
     for j in 0usize..plan.len() {
         if j >= plan.len() { return None; }

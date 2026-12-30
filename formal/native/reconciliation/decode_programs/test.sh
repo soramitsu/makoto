@@ -37,6 +37,16 @@ done
 branch=$here/branch.json
 "$bin" collect "$branch" > expected
 matches expected 0c054b3efcc1d2fcdcfb59547f1a66f50102385ec13febf3665a9beca2b6e831
+
+# Interleaved visits use distinct arities. The declarations sort by tag,
+# each side deduplicates locally and the original request order survives.
+jq '.[1]+=[3] | .[2] |= [ .[] | ., (.[2]=3 | .[3]+=[8]) ]' "$branch" > mixed
+"$bin" collect mixed > grouped
+jq -c '.[0] |= [(.[0] | .[0]=3 | .[1]=3), .[0]] |
+       .[1] |= [ .[] | ., (.[2]=3 | .[3]+=[8]) ]' expected > sorted
+cmp grouped sorted
+jq '.[2][-1][3]+=[7]' mixed > changed
+reject collect changed
 jq '[.[0],.[2][0][4]]' "$branch" > single
 "$bin" formula single > result
 matches result 6200f213d576d4afcb9fdc3df8f55869f45bef4b65722d7c4319e3efdd57702c
@@ -87,7 +97,7 @@ for edit in '["lit","#eval 1"]' '["lit",true]' '["lit",-1]' '["lit",1.5]' \
     echo "$edit" > changed
     reject term changed
 done
-echo "Matched ordered masks, four paired branches and nine decoder definitions. Rejected 35 edits."
+echo "Matched ordered masks, four paired branches and nine decoder definitions. Rejected 36 edits."
 
 # Compare both edited definitions, not just the rejection label. The
 # repeated text and deliberately insensitive calls test first-match order.
