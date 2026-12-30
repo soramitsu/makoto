@@ -18,7 +18,7 @@ original helper.
 | `update.patch` | `660253a0bc923b1a16e97f65f61334302ccbf0623e3259ccedbd5984e9c77f0b` |
 | Report | `6e8ea8a2e252719466164373ad2c857844f819a6de0707c52a48876173468ab9` |
 
-[The driver](runtime_repair.py) compiles the complete model twice in separate
+[The driver](runtime_repair.sh) compiles the complete model twice in separate
 folders. Both objects equal the policy object and both executables are equal.
 Linking the original runtime by the same procedure gives the original
 executable. In the LLVM listings only `sail.c.ll` differs, and there only
@@ -45,11 +45,10 @@ seven listings. No runtime function refers to `update_fbits`. 987 generated
 functions call it and 9,537 of 41,861 can reach it, including `zstep_model`
 and `z__InitSystem`.
 
-The report keeps its issued driver names. The local source check now
-looks for the retail entry points in [the launcher](integrated_runner.sh),
-[the observer](regenerated_run.py) and their Makoto readers,
-storage and atomic entries in [closure execution](closure_execution.py),
-and RAM entries in [concrete replay](concrete_replay.py) and their imports.
+The report keeps its issued driver names. [The source list](runtime_sources/drivers.json)
+names the present C templates and readers in which each of these programs
+calls the model. An entry that none of them names any more is listed there
+under `issued`.
 
 * In the generated listing `update_fbits` is only an external declaration, so
   its body cannot affect tables built from that listing. The flow and pointer
@@ -137,7 +136,7 @@ width argument, so a correct width needs a change in the code generator.
 
 ## Call sites
 
-[The site analysis](runtime_repair_sites.py) bounds the lengths and counts
+[The site analysis](runtime_sites/README.md) bounds the lengths and counts
 at the direct calls of the pure helpers from the generated C text. It ignores
 branch conditions. Of the calls that carry a length or count precondition,
 102 are not bounded that way. Each names the exact Sail guard that excludes
@@ -160,7 +159,8 @@ were never called, so the probe says nothing about them.
   Lean table compares the definitions with 329 rows of compiled output, and
   the shift sanitizer reports the seven tested operands modelled as undefined
   and none of the 564,295 cases or table rows modelled as defined.
-* The site analysis is a script. Its simplifications are listed in its header.
+* The site analysis reads the C text, not a compiled form. Its simplifications
+  are listed in its README.
   That each guard is evaluated before the call it protects, with the operand
   lengths used in the lemmas, is read from the Sail source.
 * Canonical operands are a hypothesis of the theorems. They are proved to be
@@ -181,11 +181,12 @@ each fail with the expected message.
 ## Replay
 
 `e` is the folder with the recorded packets. The portable check runs no
-compiler and no archived object.
+compiler and no archived object. Both commands build the Makoto readers with
+`KAMOTSU`, or take them from the folder in `PROOF_READERS`. They need `jq`.
 
 ```sh
 d=formal/native/reconciliation
-python3.12 -OBS "$d/runtime_repair.py" --evidence "$e" \
+sh "$d/runtime_repair.sh" --evidence "$e" \
   --archive target/services-02/runtime-repair-20261222
 ```
 
@@ -193,6 +194,6 @@ A fresh run needs Lean 4.30.0 with `leanchecker`, GMP and the qualified
 Darwin ARM64 toolchain. `$lean` must also be on `PATH`.
 
 ```sh
-python3.12 -OBS "$d/runtime_repair.py" --evidence "$e" \
+sh "$d/runtime_repair.sh" --evidence "$e" \
   --gmp /opt/homebrew/opt/gmp --lean-bin "$lean" --out "$work/runtime-repair"
 ```
