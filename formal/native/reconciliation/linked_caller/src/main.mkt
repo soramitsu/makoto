@@ -1,0 +1,1220 @@
+// Modes that print:
+//   constants IMAGE INDEX | layout OUTER PANIC | fetches IMAGE PLAN
+//   words IMAGE PLAN | edited IMAGE REQUESTS
+// Modes that write the new file OUTPUT, under solver_terms/run.sh:
+//   follow OUTPUT IMAGE STEPS EXPECTED COUNTER REQUESTS
+//   callers OUTPUT IMAGE
+//   effects OUTPUT IMAGE PLAN ROWS
+//   compare OUTPUT IMAGE REQUESTS ROWS
+use access_state::State;
+use access_state::blank_state;
+use access_state::copied;
+use access_state::hold;
+use access_state::held;
+use access_state::load;
+use access_state::refuse;
+use access_state::refusal;
+use access_state::reset;
+use access_state::Prover;
+use access_walk::bind;
+use access_walk::evaluate;
+use access_walk::original;
+use access_walk::row;
+use access_caller::Caller;
+use access_caller::caller;
+use access_caller::chain;
+use runtime_paths::Frame;
+use runtime_paths::frame;
+use runtime_paths::prepare;
+use runtime_paths::stack_at;
+use runtime_paths::image_at;
+use runtime_paths::same;
+use runtime_paths::fetch;
+use runtime_paths::advance;
+use runtime_paths::thunk;
+use runtime_counter::shared;
+use runtime_replay::Schedule;
+use runtime_replay::Edit;
+use runtime_replay::replay;
+use instruction_operands::decode;
+use instruction_effects::Effect;
+use instruction_effects::key_name;
+use pcode_effects::Model;
+use pcode_effects::model;
+use pcode_effects::register;
+use pcode_effects::compare;
+use solver_session::decide;
+use solver_terms::literal;
+use solver_terms::variable;
+use solver_terms::pair;
+use solver_terms::choose;
+use solver_terms::apply;
+use solver_terms::width;
+use solver_terms::graph;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::decimal::argument;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::little_endian::load32;
+use std::little_endian::store32;
+use std::little_endian::load64;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+const SP: usize = 31;
+const BASE: u64 = 4294967296;
+const SHIFT: i64 = 3840;
+const CLOSURE: usize = 12416;
+const ADAPTER: usize = 67980;
+const PANIC: usize = 285560;
+// The closure instruction that calls the assertion.
+const CALL: usize = 280;
+const SITE: usize = 65536;
+const TOP: usize = 9007199254740991;
+
+fn push(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+fn push_signed(list: &mut Vec<usize>, value: i64) -> Option<()> uses alloc { push(&mut list,value as% usize) }
+
+fn cell(list: &[usize], at: usize) -> i64 { if at < list.len() { list[at] as% i64 } else { 0 } }
+
+fn small(doc: &[u8], at: usize) -> Option<usize> {
+    let n = unsigned(&doc,at)?;
+    if n > 1099511627776 { return None; }
+    Some(n as usize)
+}
+
+fn hex(out: &mut Writer, value: usize) uses alloc {
+    let digits = b"0123456789abcdef";
+    put(&mut out,b"0x");
+    let mut begun = false;
+    for i in 0usize..8 {
+        let digit = (value >> ((28 - 4*i) as u32)) % 16;
+        if digit != 0 || i == 7 { begun = true; }
+        if begun && digit < digits.len() { put(&mut out,&digits[digit..digit+1]); }
+    }
+}
+
+// The grouped link moved the assertion handler and four strings.
+fn moved(at: i64) -> i64 {
+    if (at >= 285560 && at <= 286884) || at == 316473 || at == 328133 || at == 330117 || at == 334205 { return at + SHIFT; }
+    at
+}
+
+// ---- constants and their fixups
+
+struct Index { doc: Vec<u8>, sections: Vec<usize>, symbols: Vec<usize>, patches: Vec<usize>, functions: Vec<usize>, text: usize }
+
+fn fields(d: &[u8], at: usize, count: usize) -> Option<Vec<usize>> uses alloc {
+    let parts = array_offsets(&d,at)?;
+    if parts.len() < count { return None; }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let n = unsigned(&d,parts[i])?;
+        if n > TOP as u64 { return None; }
+        push(&mut out,n as usize)?;
+    }
+    Some(out)
+}
+
+fn part(list: &[usize], at: usize) -> usize { if at < list.len() { list[at] } else { usize::MAX } }
+
+fn opened(index: &[u8]) -> Option<Index> uses alloc {
+    let doc = std::json_text::compact(&index)?;
+    let sections = array_offsets(&doc,field(&doc,0,b"sections"))?;
+    let symbols = array_offsets(&doc,field(&doc,0,b"symbols"))?;
+    let patches = array_offsets(&doc,field(&doc,0,b"patches"))?;
+    let functions = array_offsets(&doc,field(&doc,0,b"functions"))?;
+    let text = small(&doc,field(&doc,0,b"text"))?;
+    Some(Index { doc:doc, sections:sections, symbols:symbols, patches:patches, functions:functions, text:text })
+}
+
+fn refused(reason: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn numbered(reason: &[u8], value: usize) -> Option<()> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,&reason);
+    hex(&mut out,value);
+    let text = finish(out)?;
+    refused(&text)
+}
+
+// Whether 16 bytes hold the name and zeros.
+fn named(data: &[u8], at: usize, name: &[u8]) -> bool {
+    if data.len() < 16 || at > data.len()-16 || name.len() > 16 { return false; }
+    if !equal(&data[at..at+name.len()],&name) { return false; }
+    name.len() == 16 || data[at+name.len()] == 0
+}
+
+fn segment(data: &[u8], x: &Index, name: &[u8]) -> Option<Vec<usize>> uses alloc,io {
+    let rows = array_offsets(&x.doc,field(&x.doc,0,b"segments"))?;
+    let mut found: Vec<usize> = vec_new();
+    let mut count = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = fields(&x.doc,rows[i],5)?;
+        if named(&data,part(&r,0),&name) { found = r; count = count +% 1; }
+    }
+    if count != 1 {
+        eprint_bytes(b"ambiguous or missing segment ");
+        refused(&name)?;
+        return None;
+    }
+    Some(found)
+}
+
+// The row [segment, name, address, size, offset, backed] of a section.
+fn section(data: &[u8], x: &Index, owner: &[u8], name: &[u8]) -> Option<Vec<usize>> uses alloc,io {
+    let owners = array_offsets(&x.doc,field(&x.doc,0,b"segments"))?;
+    let mut found: Vec<usize> = vec_new();
+    let mut count = 0usize;
+    for i in 0usize..x.sections.len() {
+        if i >= x.sections.len() { return None; }
+        let r = fields(&x.doc,x.sections[i],6)?;
+        let k = part(&r,0);
+        if k >= owners.len() { return None; }
+        let s = fields(&x.doc,owners[k],5)?;
+        if named(&data,part(&s,0),&owner) && named(&data,part(&r,1),&name) { found = r; count = count +% 1; }
+    }
+    if count != 1 {
+        eprint_bytes(b"ambiguous or missing section ");
+        refused(&name)?;
+        return None;
+    }
+    Some(found)
+}
+
+// 1 for a rebased slot, 2 for a bound one and 3 for both.
+fn fixups(x: &Index, address: usize) -> Option<usize> uses alloc {
+    let mut kinds = 0usize;
+    for i in 0usize..x.patches.len() {
+        if i >= x.patches.len() { return None; }
+        let r = fields(&x.doc,x.patches[i],1)?;
+        if part(&r,0) == address { if r.len() == 1 { kinds = kinds | 1; } else { kinds = kinds | 2; } }
+    }
+    Some(kinds)
+}
+
+fn spelled(data: &[u8], r: &[usize], name: &[u8]) -> bool {
+    let from = part(&r,0);
+    let to = part(&r,1);
+    if from > to || to > data.len() { return false; }
+    equal(&data[from..to],&name)
+}
+
+// Exactly one name of the code at an address must be free of namesakes,
+// and the address must start a function whose bytes are all code.
+fn function(data: &[u8], x: &Index, address: usize) -> Option<()> uses alloc,io {
+    let mut names = 0usize;
+    for i in 0usize..x.symbols.len() {
+        if i >= x.symbols.len() { return None; }
+        let r = fields(&x.doc,x.symbols[i],4)?;
+        if part(&r,2) == address && part(&r,3) == x.text {
+            let from = part(&r,0);
+            let to = part(&r,1);
+            if from > to || to > data.len() { return None; }
+            let mut same_name = 0usize;
+            for j in 0usize..x.symbols.len() {
+                if j >= x.symbols.len() { return None; }
+                let other = fields(&x.doc,x.symbols[j],4)?;
+                if spelled(&data,&other,&data[from..to]) { same_name = same_name +% 1; }
+            }
+            if same_name == 1 { names = names +% 1; }
+        }
+    }
+    if names != 1 { return refused(b"ambiguous or missing function name"); }
+    for i in 0usize..x.functions.len() {
+        if i >= x.functions.len() { return None; }
+        let r = fields(&x.doc,x.functions[i],1)?;
+        if part(&r,0) == address {
+            if r.len() == 3 { return Some(()); }
+            return refused(b"data-in-code or unmapped bytes in selected function");
+        }
+    }
+    refused(b"address is not a function start")
+}
+
+// A string of the text segment at its new place.
+fn moved_string(data: &[u8], text: &[usize], original: i64, value: &[u8]) -> Option<()> uses alloc,io {
+    let address = (BASE as usize) +% (moved(original) as% usize);
+    let low = part(&text,1);
+    let file = part(&text,3);
+    let size = part(&text,4);
+    if low > address || size > TOP || address-low > size || value.len() > size-(address-low) {
+        return refused(b"read outside immutable __TEXT");
+    }
+    let from = file +% (address-low);
+    if from > data.len() || value.len() > data.len()-from { return refused(b"range outside file"); }
+    if !equal(&data[from..from+value.len()],&value) { return numbered(b"moved constant ",original as% usize); }
+    Some(())
+}
+
+// Consecutive pointer-sized constants. A bit of pointers marks a slot
+// that dyld must slide, and with code each of those starts a function.
+fn slots(data: &[u8], x: &Index, consts: &[usize], place: usize, values: &[u64], pointers: usize, code: bool) -> Option<()> uses alloc,io {
+    let address = (BASE as usize) +% place;
+    let low = part(&consts,2);
+    let size = part(&consts,3);
+    let mut inside = part(&consts,5) == 1 && low <= address && size <= TOP && values.len() < 64;
+    if inside { inside = address-low <= size; }
+    if inside { inside = 8*values.len() <= size-(address-low); }
+    if !inside || part(&consts,4) +% (BASE as usize) != low { return refused(b"constant section"); }
+    for j in 0usize..values.len() {
+        if j >= 64 || j >= values.len() { return None; }
+        let at = place +% 8*j;
+        if data.len() < 8 || at > data.len()-8 { return None; }
+        let wanted = (pointers >> (j as u32)) & 1;
+        let kinds = fixups(&x,address +% 8*j)?;
+        if load64(&data,at) != values[j] || kinds != wanted { return numbered(b"constant slot ",at); }
+        if wanted == 1 && code { function(&data,&x,values[j] as% usize)?; }
+    }
+    Some(())
+}
+
+fn counter_objects(data: &[u8], x: &Index) -> Option<()> uses alloc,io {
+    let bss = section(&data,&x,b"__DATA",b"__bss")?;
+    let tls = section(&data,&x,b"__DATA",b"__thread_vars")?;
+    let counter = (BASE as usize) +% 396496;
+    let low = part(&bss,2);
+    let size = part(&bss,3);
+    let mut good = part(&bss,5) == 0 && low <= counter && size >= 8 && size <= TOP;
+    if good { good = counter-low <= size-8; }
+    let counted = fixups(&x,counter)?;
+    if !good || counted != 0 { return refused(b"counter object"); }
+    let resolver = (BASE as usize) +% 396288;
+    good = part(&tls,5) == 1 && part(&tls,2) == resolver && part(&tls,3) == 120;
+    let bindings = fixups(&x,resolver)?;
+    good = good && bindings == 2;
+    if good {
+        let mut bound = false;
+        for i in 0usize..x.patches.len() {
+            if i >= x.patches.len() { return None; }
+            let r = fields(&x.doc,x.patches[i],1)?;
+            if part(&r,0) == resolver {
+                let from = part(&r,1);
+                let to = part(&r,2);
+                let name = [from,to];
+                bound = r.len() == 5 && spelled(&data,&name,b"__tlv_bootstrap") &&
+                    part(&r,3) == 1 && part(&r,4) == 0;
+            }
+        }
+        good = bound;
+    }
+    let at = part(&tls,4);
+    if good { good = data.len() >= 8 && at <= data.len()-8; }
+    if good { good = load64(&data,at) == 0; }
+    if !good { return refused(b"resolver slot"); }
+    Some(())
+}
+
+// No fixup may reach into the batch.
+fn unpatched(x: &Index) -> Option<()> uses alloc,io {
+    let start = (BASE as usize) +% 281040;
+    for i in 0usize..x.patches.len() {
+        if i >= x.patches.len() { return None; }
+        let r = fields(&x.doc,x.patches[i],1)?;
+        let at = part(&r,0);
+        if at > start-8 && at < start+1688 { return refused(b"runtime patches in batch instructions"); }
+    }
+    Some(())
+}
+
+// Check moved bytes, location records, vtables, fixups and their targets.
+fn constants(data: &[u8], index: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let x = opened(&index)?;
+    unpatched(&x)?;
+    let text = segment(&data,&x,b"__TEXT")?;
+    moved_string(&data,&text,316473,b"==")?;
+    moved_string(&data,&text,328133,b"main.rs\x00")?;
+    moved_string(&data,&text,330117,b"\x10assertion `left \xc0\x17 right` failed\n  left: \xc0\t\n right: \xc0\x00")?;
+    moved_string(&data,&text,334205,b"\x19aborting due to panic at \xc0\x02:\n\xc0\x01\n\x00")?;
+    let consts = section(&data,&x,b"__DATA_CONST",b"__const")?;
+    let closure = [0,8,8,BASE+13864,BASE+12416,BASE+12416];
+    slots(&data,&x,&consts,377760,&closure,56,true)?;
+    let shown = [0,8,8,BASE+71284];
+    slots(&data,&x,&consts,377008,&shown,8,true)?;
+    // The file name, its length and line 35, column 17.
+    let location = [BASE+331973,7,73014444067];
+    slots(&data,&x,&consts,377384,&location,1,false)?;
+    let printer = [BASE+256668,32,8,BASE+264520,BASE+264572,BASE+264800];
+    slots(&data,&x,&consts,382320,&printer,57,true)?;
+    // The formatters, the location printer and the diagnostic routine.
+    let targets = [80656usize,80688,138288,280000];
+    for i in 0usize..4 { function(&data,&x,(BASE as usize) +% targets[i])?; }
+    counter_objects(&data,&x)?;
+    std::bytes::copy(b"ok\n")
+}
+
+// ---- the handler at its new place
+
+fn value(f: &mut Frame, tag: i64, n: i64) -> Option<usize> uses alloc {
+    if tag == 0 { return literal(&mut f.w.p.s.terms,n as% u64,64); }
+    if tag == 1 { return stack_at(&mut f,n); }
+    if tag == 2 { return image_at(&mut f,n); }
+    if tag == 3 && n >= 0 && n < 31 { return original(&f.w,n as usize); }
+    let bad = refuse(&mut f.w.p,b"unknown handler operand")?;
+    None
+}
+
+fn number_pair(list: &mut Vec<usize>, doc: &[u8], at: usize) -> Option<()> uses alloc {
+    let item = array_offsets(&doc,at)?;
+    if item.len() != 2 { return None; }
+    let tag = signed(&doc,item[0])?;
+    let n = signed(&doc,item[1])?;
+    push_signed(&mut list,tag)?;
+    push_signed(&mut list,if tag == 2 { moved(n) } else { n })
+}
+
+fn registers(list: &mut Vec<usize>, doc: &[u8], at: usize) -> Option<()> uses alloc {
+    for key in 0usize..66 {
+        let name = key_name(key)?;
+        let place = field(&doc,at,&name);
+        if place != usize::MAX && place < doc.len() {
+            push(&mut list,key)?;
+            number_pair(&mut list,&doc,place)?;
+        }
+    }
+    Some(())
+}
+
+fn transfers(list: &mut Vec<usize>, doc: &[u8], at: usize, loads: i64) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,at)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = array_offsets(&doc,rows[i])?;
+        if r.len() < 4 || r.len() > 5 { return None; }
+        push_signed(&mut list,loads)?;
+        for j in 0usize..3 {
+            if j >= r.len() { return None; }
+            let n = signed(&doc,r[j])?;
+            push_signed(&mut list,if j == 0 { moved(n) } else { n })?;
+        }
+        push(&mut list,if r.len() == 5 { 2 } else { 1 })?;
+        for j in 0usize..2 {
+            let place = 3+j;
+            if place < r.len() { number_pair(&mut list,&doc,r[place])?; }
+        }
+        if r.len() == 4 { push(&mut list,0)?; push(&mut list,0)?; }
+    }
+    Some(())
+}
+
+fn kind_of(name: &[u8]) -> i64 {
+    if equal(&name,b"b") { 1 } else if equal(&name,b"bl") { 2 } else if equal(&name,b"tbnz") { 3 }
+    else if equal(&name,b"cbnz") { 4 } else { 0 }
+}
+
+fn steps_of(list: &mut Vec<usize>, doc: &[u8], at: usize) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,at)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = array_offsets(&doc,rows[i])?;
+        if r.len() != 3 && r.len() != 5 { return None; }
+        let pc = signed(&doc,r[0])?;
+        let next = signed(&doc,r[1])?;
+        let depth = signed(&doc,r[2])?;
+        push_signed(&mut list,moved(pc))?;
+        push_signed(&mut list,moved(next))?;
+        push_signed(&mut list,depth)?;
+        let mut kind = 0i64;
+        let mut target = 0i64;
+        if r.len() == 5 {
+            let name = string(&doc,r[3])?;
+            kind = kind_of(&name);
+            if kind == 0 { return None; }
+            target = signed(&doc,r[4])?;
+        }
+        push_signed(&mut list,kind)?;
+        push_signed(&mut list,moved(target))?;
+    }
+    Some(())
+}
+
+// The rows of handler_checks steps, with every address in the image moved
+// as the linker moved it.
+fn relocated(steps: &[u8]) -> Option<Schedule> uses alloc {
+    let doc = std::json_text::compact(&steps)?;
+    let mut rows: Vec<usize> = vec_new();
+    let mut accesses: Vec<usize> = vec_new();
+    let mut before: Vec<usize> = vec_new();
+    let mut after: Vec<usize> = vec_new();
+    steps_of(&mut rows,&doc,field(&doc,0,b"steps"))?;
+    let groups = array_offsets(&doc,field(&doc,0,b"transfers"))?;
+    if groups.len() != 2 { return None; }
+    transfers(&mut accesses,&doc,groups[0],0)?;
+    transfers(&mut accesses,&doc,groups[1],1)?;
+    registers(&mut before,&doc,field(&doc,0,b"entry"))?;
+    registers(&mut after,&doc,field(&doc,0,b"handoff"))?;
+    Some(Schedule { steps:rows, transfers:accesses, before:before, after:after })
+}
+
+// Execute the scheduled instructions for their last state alone.
+fn walked(f: &mut Frame, data: &[u8], plan: &Schedule) -> Option<State> uses alloc,io {
+    let mut s = blank_state()?;
+    for key in 18usize..48 {
+        if key < 31 || key >= 40 {
+            let a = original(&f.w,key)?;
+            hold(&mut s,key,a)?;
+        }
+    }
+    for i in 0usize..plan.before.len()/3 {
+        let a = value(&mut f,cell(&plan.before,3 *% i +% 1),cell(&plan.before,3 *% i +% 2))?;
+        hold(&mut s,cell(&plan.before,3 *% i) as% usize,a)?;
+    }
+    let count = plan.steps.len()/5;
+    if count == 0 || count > 4096 { return None; }
+    let bottom = cell(&plan.steps,5 *% (count-1) +% 2);
+    if bottom < -1024 || bottom > 0 { return None; }
+    for i in 0usize..count {
+        let pc = cell(&plan.steps,5 *% i);
+        if pc < 0 || pc > 1048576 { return None; }
+        let e = fetch(&mut f,&data,pc as usize)?;
+        let target = advance(&mut f,&mut s,&e,bottom,false)?;
+    }
+    Some(s)
+}
+
+fn nothing_edited() -> Edit { Edit { kind:0, index:0, width:0 } }
+
+fn first_state(f: &mut Frame, data: &[u8], plan: &Schedule) -> Option<State> uses alloc,io {
+    let some = walked(&mut f,&data,&plan);
+    match some { Some(s) => Some(s), None => blank_state(), }
+}
+
+// The replay makes every check. It also compares its last state with the
+// one of the walk before, so a failed walk cannot be accepted.
+fn handler(f: &mut Frame, data: &[u8], plan: &Schedule, expected: &[u8]) -> Option<State> uses alloc,io {
+    let reached = first_state(&mut f,&data,&plan)?;
+    let ready = reset(&mut f.w.p);
+    if !ready { return None; }
+    let counts = replay(&mut f,&data,&plan,&reached,nothing_edited())?;
+    let loads = small(&expected,field(&expected,0,b"loads"))?;
+    let stores = small(&expected,field(&expected,0,b"stores"))?;
+    let depth = small(&expected,field(&expected,0,b"stack_bytes"))?;
+    let bytes = small(&expected,field(&expected,0,b"initialized_bytes"))?;
+    if counts.loads != loads || counts.stores != stores || counts.depth != depth || counts.bytes != bytes {
+        let bad = refuse(&mut f.w.p,b"handler inventory")?;
+        return None;
+    }
+    Some(reached)
+}
+
+// ---- both continuations of the counter
+
+fn is_value(f: &mut Frame, s: &State, key: usize, wanted: usize, label: &[u8]) -> Option<()> uses alloc,io {
+    let a = match held(&s,key) { Some(x) => x, None => usize::MAX, };
+    if a == usize::MAX { let bad = refuse(&mut f.w.p,&label)?; return None; }
+    same(&mut f,a,wanted,&label)
+}
+
+// Two stored 64-bit words at a stack offset.
+fn stores(f: &mut Frame, s: &State, e: &Effect, at: i64, first: usize, second: usize) -> Option<()> uses alloc,io {
+    if e.writes.len() != 2 { let bad = refuse(&mut f.w.p,b"handler transfer count")?; return None; }
+    let b = bind(&mut f.w,&s,&e,b"undefined register",false)?;
+    for j in 0usize..2 {
+        if j >= e.writes.len() || j >= e.addresses.len() || j >= e.values.len() { return None; }
+        let bits = width(&f.w.p.s.terms,e.values[j])?;
+        if e.writes[j] == 0 || bits != 64 { let bad = refuse(&mut f.w.p,b"handler transfer type")?; return None; }
+        let place = stack_at(&mut f,at +% (if j == 0 { 0 } else { 8 }))?;
+        let address = evaluate(&mut f.w,&b,e.addresses[j])?;
+        same(&mut f,address,place,b"handler address")?;
+        let stored = evaluate(&mut f.w,&b,e.values[j])?;
+        same(&mut f,stored,if j == 0 { first } else { second },b"handler transfer value")?;
+    }
+    Some(())
+}
+
+fn arm(f: &mut Frame, before: &State, data: &[u8], pcs: &[usize], resolver: usize, high: bool) -> Option<()> uses alloc,io {
+    let mut s = copied(&before)?;
+    let first = if high { 9usize } else { 2usize };
+    let last = if high { 20usize } else { 9usize };
+    let mut target = 0usize;
+    let mut site = 0i64;
+    for i in first..last {
+        if i >= pcs.len() { return None; }
+        let pc = pcs[i];
+        site = pc as% i64;
+        let e = fetch(&mut f,&data,pc)?;
+        if pc == 136420 { target = shared(&mut f,&mut s,&e,396288,resolver,false)?; }
+        else {
+            if pc == 137492 {
+                let object = stack_at(&mut f,-584)?;
+                let formatter = image_at(&mut f,138288)?;
+                stores(&mut f,&s,&e,-560,object,formatter)?;
+            } else if pc == 137508 {
+                let object = stack_at(&mut f,-600)?;
+                let formatter = image_at(&mut f,80688)?;
+                stores(&mut f,&s,&e,-544,object,formatter)?;
+            } else if e.writes.len() != 0 {
+                let bad = refuse(&mut f.w.p,b"extra counter memory")?;
+                return None;
+            }
+            target = advance(&mut f,&mut s,&e,-608,false)?;
+        }
+        if i+1 != last {
+            let next = image_at(&mut f,site +% 4)?;
+            same(&mut f,target,next,b"counter fallthrough")?;
+        }
+    }
+    let bottom = stack_at(&mut f,-608)?;
+    is_value(&mut f,&s,SP,bottom,b"counter SP")?;
+    let platform = original(&f.w,18)?;
+    is_value(&mut f,&s,18,platform,b"counter x18")?;
+    let back = image_at(&mut f,site +% 4)?;
+    is_value(&mut f,&s,30,back,b"counter link")?;
+    if high {
+        let diagnostic = image_at(&mut f,280000)?;
+        same(&mut f,target,diagnostic,b"diagnostic target")?;
+        let message = image_at(&mut f,moved(334205))?;
+        return is_value(&mut f,&s,1,message,b"diagnostic message");
+    }
+    same(&mut f,target,resolver,b"resolver target")?;
+    let block = image_at(&mut f,396288)?;
+    is_value(&mut f,&s,0,block,b"resolver argument")?;
+    let private = stack_at(&mut f,-368)?;
+    is_value(&mut f,&s,8,private,b"resolver argument")?;
+    let one = literal(&mut f.w.p.s.terms,1,64)?;
+    is_value(&mut f,&s,19,one,b"resolver argument")?;
+    let zero = literal(&mut f.w.p.s.terms,0,64)?;
+    is_value(&mut f,&s,23,zero,b"resolver argument")
+}
+
+// Both successors of the relaxed increment, up to the outgoing calls.
+fn counter(f: &mut Frame, before: &State, data: &[u8], pcs: &[usize]) -> Option<()> uses alloc,io {
+    if pcs.len() != 20 { let bad = refuse(&mut f.w.p,b"counter word count")?; return None; }
+    // An unreadable word is refused before any path starts.
+    for i in 0usize..20 { let e = fetch(&mut f,&data,if i < pcs.len() { pcs[i] } else { 0 })?; }
+    let count = variable(&mut f.w.p.s.terms,b"old_count",64)?;
+    let resolver = variable(&mut f.w.p.s.terms,b"resolver",64)?;
+    let mut s = copied(&before)?;
+    if pcs.len() != 20 { return None; }
+    let first = fetch(&mut f,&data,pcs[0])?;
+    let after = shared(&mut f,&mut s,&first,396496,count,true)?;
+    let next = image_at(&mut f,136396)?;
+    same(&mut f,after,next,b"atomic continuation")?;
+    if pcs.len() != 20 { return None; }
+    let second = fetch(&mut f,&data,pcs[1])?;
+    let target = advance(&mut f,&mut s,&second,-608,false)?;
+    let limit = literal(&mut f.w.p.s.terms,9223372036854775808,64)?;
+    let many = pair(&mut f.w.p.s.terms,b"bvuge",count,limit)?;
+    let far = image_at(&mut f,137480)?;
+    let near = image_at(&mut f,136400)?;
+    let expected = choose(&mut f.w.p.s.terms,many,far,near)?;
+    let elsewhere = pair(&mut f.w.p.s.terms,b"distinct",target,expected)?;
+    let claims = [elsewhere];
+    let verdict = decide(&mut f.w.p.s,&claims,120000)?;
+    if verdict != 0 { let bad = refuse(&mut f.w.p,b"counter predicate")?; return None; }
+    arm(&mut f,&s,&data,&pcs,resolver,false)?;
+    arm(&mut f,&s,&data,&pcs,resolver,true)
+}
+
+// ---- the closure and the adapter
+
+fn body(data: &[u8], at: usize, words: usize) -> Option<Vec<u8>> uses alloc {
+    if words > 4096 || data.len() < 4*words || at > data.len()-4*words { return None; }
+    std::bytes::copy(&data[at..at+4*words])
+}
+
+fn failed(c: &mut Caller, reason: &[u8]) -> Option<()> uses alloc {
+    let bad = refuse(&mut c.w.p,&reason)?;
+    None
+}
+
+// Only the assertion call has another target. Check where it goes before
+// the word of the original link stands in for it.
+fn restored(c: &mut Caller, closure: &mut Vec<u8>) -> Option<()> uses alloc {
+    let at = 4*CALL;
+    if closure.len() < at+4 { return None; }
+    let word = load32(&closure,at);
+    let distance = ((PANIC-CLOSURE)/4-CALL) as u32;
+    if word != 0x94000000 + distance + 960 { return failed(&mut c,b"relocated assertion target"); }
+    let done = store32(&mut closure,at,0x94000000 + distance);
+    Some(())
+}
+
+// The batch keeps the low halves of Q8 to Q15. So does each call of the
+// adapter if none of its own instructions writes one of them.
+fn untouched_vectors(c: &mut Caller, adapter: &[u8]) -> Option<()> uses alloc {
+    for i in 0usize..adapter.len()/4 {
+        let e = access_walk::instruction(&mut c.w,&adapter,BASE +% (ADAPTER as u64),i)?;
+        for k in 0usize..e.changes.len() {
+            let key = part(&e.changes,k);
+            if key >= 40 && key < 48 { return failed(&mut c,b"adapter SIMD preservation"); }
+        }
+    }
+    Some(())
+}
+
+fn times(list: &[usize], instruction: usize, mark: usize) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..list.len()/4 {
+        let r = row(&list,i);
+        if r[0] == instruction && r[3] == mark { n = n +% 1; }
+    }
+    n
+}
+
+// Every memory operand of the code has as many observed accesses.
+fn inventory(c: &mut Caller, code: &[u8], start: usize, owner: usize) -> Option<usize> uses alloc {
+    let mut total = 0usize;
+    for i in 0usize..code.len()/4 {
+        let e = access_walk::instruction(&mut c.w,&code,BASE +% (start as u64),i)?;
+        for k in 0usize..e.writes.len() {
+            let mut same_kind = 0usize;
+            let mut mark = 0usize;
+            for j in 0usize..e.writes.len() {
+                if j >= e.values.len() || j >= e.writes.len() || k >= e.values.len() || k >= e.writes.len() { return None; }
+                let a = width(&c.w.p.s.terms,e.values[k])?;
+                let b = width(&c.w.p.s.terms,e.values[j])?;
+                mark = 2 *% (a/8) +% (if e.writes[k] != 0 { 1 } else { 0 });
+                if a == b && e.writes[k] == e.writes[j] { same_kind = same_kind +% 1; }
+            }
+            if times(&c.w.accesses,owner +% i,mark) != same_kind {
+                failed(&mut c,b"caller access inventory")?;
+                return None;
+            }
+            total = total +% 1;
+        }
+    }
+    Some(total)
+}
+
+fn callers(c: &mut Caller, data: &[u8], report: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let mut closure = body(&data,CLOSURE,281)?;
+    let adapter = body(&data,ADAPTER,77)?;
+    restored(&mut c,&mut closure)?;
+    untouched_vectors(&mut c,&adapter)?;
+    chain(&mut c,&closure,&adapter,&mut report)?;
+    let outer = inventory(&mut c,&closure,CLOSURE,SITE)?;
+    let inner = inventory(&mut c,&adapter,ADAPTER,0)?;
+    if outer +% inner != 146 || c.w.accesses.len()/4 != 146 { return failed(&mut c,b"caller access inventory"); }
+    Some(())
+}
+
+// ---- reports of the analyses
+
+fn spoken(out: &mut Writer, p: &mut Prover) -> Option<()> uses alloc {
+    let text = refusal(&p)?;
+    put(&mut out,b"\"");
+    put(&mut out,&text);
+    put(&mut out,b"\"");
+    let ready = reset(&mut p);
+    if ready { Some(()) } else { None }
+}
+
+fn flipped(data: &[u8], pc: usize, mask: u32) -> Option<Vec<u8>> uses alloc {
+    let mut out = std::bytes::copy(&data)?;
+    if out.len() < 4 || pc > out.len()-4 { return None; }
+    let word = load32(&out,pc);
+    let done = store32(&mut out,pc,word ^ mask);
+    Some(out)
+}
+
+fn answered(f: &mut Frame, out: &mut Writer, before: &State, data: &[u8], plan: &Schedule, expected: &[u8], pcs: &[usize], doc: &[u8], at: usize) -> Option<()> uses alloc,io {
+    let r = array_offsets(&doc,at)?;
+    if r.len() == 0 { return None; }
+    let name = string(&doc,r[0])?;
+    let mut done: Option<()> = Some(());
+    if equal(&name,b"boundary") { done = counter(&mut f,&before,&data,&pcs); }
+    else if equal(&name,b"counter") || equal(&name,b"handler") {
+        if r.len() != 3 { return None; }
+        let pc = small(&doc,r[1])?;
+        let mask = small(&doc,r[2])?;
+        if mask > 4294967295 { return None; }
+        let other = flipped(&data,pc,mask as u32)?;
+        if equal(&name,b"counter") { done = counter(&mut f,&before,&other,&pcs); }
+        else { done = entered(&mut f,&other,&plan,&expected); }
+    }
+    let good = match done { Some(_) => true, None => false, };
+    if good { put(&mut out,b"null"); return Some(()); }
+    spoken(&mut out,&mut f.w.p)
+}
+
+fn entered(f: &mut Frame, data: &[u8], plan: &Schedule, expected: &[u8]) -> Option<()> uses alloc,io {
+    let s = handler(&mut f,&data,&plan,&expected)?;
+    Some(())
+}
+
+// The paths of the outer thunk, the assertion and the counter, then the
+// answers to the requests.
+fn followed(f: &mut Frame, out: &mut Writer, data: &[u8], plan: &Schedule, expected: &[u8], pcs: &[usize], requests: &[u8]) -> Option<()> uses alloc,io {
+    prepare(&mut f)?;
+    let s = handler(&mut f,&data,&plan,&expected)?;
+    counter(&mut f,&s,&data,&pcs)?;
+    thunk(&mut f,&data)?;
+    put(&mut out,b"[");
+    let rows = array_offsets(&requests,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b",\n"); }
+        answered(&mut f,&mut out,&s,&data,&plan,&expected,&pcs,&requests,rows[i])?;
+    }
+    put(&mut out,b"]\n");
+    Some(())
+}
+
+// The answers, or the refusal alone.
+fn follow() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let data = read_argument(3,1048576)?;
+    let steps = read_argument(4,1048576)?;
+    let counts = read_argument(5,65536)?;
+    let plan = read_argument(6,1048576)?;
+    let requests = read_argument(7,1048576)?;
+    let rows = relocated(&steps)?;
+    let expected = std::json_text::compact(&counts)?;
+    let doc = std::json_text::compact(&plan)?;
+    let asked = std::json_text::compact(&requests)?;
+    let pcs = fields(&doc,field(&doc,0,b"pcs"),20)?;
+    let mut f = frame();
+    let mut out = writer();
+    let done = followed(&mut f,&mut out,&data,&rows,&expected,&pcs,&asked);
+    let good = match done { Some(_) => true, None => false, };
+    if good { return finish(out); }
+    let mut other = writer();
+    spoken(&mut other,&mut f.w.p)?;
+    finish(other)
+}
+
+// Two analyses cannot share a solver, so this is a program run of its own.
+fn drivers() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let data = read_argument(3,1048576)?;
+    let mut c = caller();
+    let mut report: Vec<u8> = vec_new();
+    let done = callers(&mut c,&data,&mut report);
+    let good = match done { Some(_) => true, None => false, };
+    if good { return std::bytes::concat(&report,b"\n"); }
+    let mut other = writer();
+    spoken(&mut other,&mut c.w.p)?;
+    finish(other)
+}
+
+// ---- the layout of one timed call
+
+const OBJECTS: usize = 13;
+
+fn object(out: &mut Writer, i: usize) uses alloc {
+    if i == 0 { put(&mut out,b"origin_image"); }
+    else if i == 1 { put(&mut out,b"origin_stack"); }
+    else if i == 2 { put(&mut out,b"origin_output"); }
+    else if i == 3 { put(&mut out,b"origin_capture"); }
+    else if i == 4 { put(&mut out,b"origin_header"); }
+    else { put(&mut out,b"origin_column"); number(&mut out,(i-5) as u64); }
+}
+
+fn extent(i: usize, outer: u64) -> [u64;2] {
+    if i == 0 { return [540672,16384]; }
+    if i == 1 { return [outer,16]; }
+    if i == 2 { return [96,8]; }
+    if i == 3 { return [8,8]; }
+    if i == 4 { return [192,8]; }
+    let w = access_walk::stride(i-5) as u64;
+    [1000000 *% w,w]
+}
+
+// A text, an object, a text, a number and a text.
+fn stated(out: &mut Writer, head: &[u8], i: usize, middle: &[u8], n: u64, tail: &[u8]) uses alloc {
+    put(&mut out,&head);
+    object(&mut out,i);
+    put(&mut out,&middle);
+    number(&mut out,n);
+    put(&mut out,&tail);
+}
+
+// Lift the relative call environments to byte intervals that do not wrap.
+// Offset zero is the deepest scalar frame. All writable objects are
+// exclusive. The first answer must be sat and the second unsat.
+fn layout(outer: u64, panic: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"(set-option :timeout 30000)\n");
+    for i in 0usize..OBJECTS {
+        put(&mut out,b"(declare-const ");
+        object(&mut out,i);
+        put(&mut out,b" Int)\n");
+    }
+    put(&mut out,b"(declare-const byte Int)\n(declare-const row Int)\n(declare-const end Int)\n(declare-const first Int)\n");
+    let mut bad = writer();
+    let mut pairs = 0usize;
+    for i in 0usize..OBJECTS {
+        let size = extent(i,outer);
+        stated(&mut out,b"(assert (>= ",i,b" ",BASE,b"))\n");
+        stated(&mut out,b"(assert (= (mod ",i,b" ",size[1],b") 0))\n");
+        stated(&mut out,b"(assert (<= (+ ",i,b" ",size[0],b") 18446744073709551616))\n");
+        for j in 0usize..i {
+            if j < 3 {
+                let other = extent(j,outer);
+                pairs = pairs +% 1;
+                stated(&mut out,b"(assert (or (<= (+ ",i,b" ",size[0],b") ");
+                object(&mut out,j);
+                stated(&mut out,b") (<= (+ ",j,b" ",other[0],b") ");
+                object(&mut out,i);
+                put(&mut out,b")))\n");
+                overlap(&mut bad,i,size[0],j,other[0]);
+            }
+        }
+    }
+    if pairs != 33 { return None; }
+    stated(&mut out,b"(assert (< (+ ",1,b" ",outer,b") 18446744073709551616))\n(push)\n");
+    for i in 0usize..OBJECTS { stated(&mut out,b"(assert (= ",i,b" ",BASE +% 16777216*(i as u64),b"))\n"); }
+    put(&mut out,b"(check-sat)\n(pop)\n(assert (or\n");
+    let overlaps = finish(bad)?;
+    put(&mut out,&overlaps);
+    for j in 0usize..8 { outside(&mut out,j); }
+    // The stack pointer of the call and the frame of a failed assertion.
+    stated(&mut out,b"(not (= (mod (+ ",1,b" ",outer,b") 16) 0))\n");
+    stated(&mut out,b"(< (+ ",1,b" ",outer,b") ");
+    number(&mut out,outer);
+    stated(&mut out,b")\n(>= (+ ",1,b" ",outer,b") 18446744073709551616)\n");
+    stated(&mut out,b"(< (- (+ ",1,b" ",outer,b") ");
+    number(&mut out,panic);
+    put(&mut out,b") ");
+    object(&mut out,1);
+    put(&mut out,b")))\n(check-sat)\n");
+    finish(out)
+}
+
+fn overlap(out: &mut Writer, i: usize, size: u64, j: usize, other: u64) uses alloc {
+    put(&mut out,b"(and (<= ");
+    object(&mut out,i);
+    stated(&mut out,b" byte) (< byte (+ ",i,b" ",size,b")) (<= ");
+    object(&mut out,j);
+    stated(&mut out,b" byte) (< byte (+ ",j,b" ",other,b")))\n");
+}
+
+// The last byte of the last element belongs to the row. A call has at
+// least one row, so first < end.
+fn outside(out: &mut Writer, j: usize) uses alloc {
+    if j >= 8 { return; }
+    let w = access_walk::stride(j) as u64;
+    stated(&mut out,b"(let ((start (+ ",5+j,b" (* first ",w,b"))))\n");
+    put(&mut out,b"(let ((place (+ start (* (- row first) ");
+    number(&mut out,w);
+    put(&mut out,b"))))\n(and (>= first 0) (<= first row) (< row end) (<= end 1000000)\n");
+    stated(&mut out,b"(or (< start ",5+j,b") (not (= (mod start ",w,b") 0)) (< place start)\n(> (+ place ");
+    number(&mut out,w);
+    stated(&mut out,b") (+ ",5+j,b" ",1000000 *% w,b")) (> (+ place ");
+    number(&mut out,w);
+    put(&mut out,b") 18446744073709551616)))))\n");
+}
+
+// ---- the independent instruction model
+
+fn sites_of(plan: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let regions = field(&plan,0,b"regions");
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..5 {
+        let mut at = usize::MAX;
+        if i == 0 { at = field(&plan,regions,b"closure"); }
+        else if i == 1 { at = field(&plan,regions,b"adapter"); }
+        else if i == 2 { at = field(&plan,regions,b"thunk"); }
+        else if i == 3 { at = field(&plan,regions,b"handler"); }
+        else { at = field(&plan,regions,b"counter"); }
+        let rows = fields(&plan,at,1)?;
+        for k in 0usize..rows.len() { push(&mut out,part(&rows,k))?; }
+    }
+    if out.len() != 479 { return None; }
+    Some(out)
+}
+
+// [ADDRESS, 4, 4, WORD, MNEMONIC] for each word, as vector_checks reads them.
+fn fetches(data: &[u8], plan: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sites = sites_of(&plan)?;
+    let mut out = writer();
+    for i in 0usize..sites.len() {
+        if i >= sites.len() || data.len() < 4 { return None; }
+        let pc = sites[i];
+        if pc > data.len()-4 { return None; }
+        let word = load32(&data,pc);
+        let ins = decode(BASE +% (pc as u64),word)?;
+        if i == 0 { put(&mut out,b"["); } else { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,ins.address);
+        put(&mut out,b",4,4,");
+        number(&mut out,word as u64);
+        put(&mut out,b",\"");
+        put(&mut out,&ins.mnemonic);
+        put(&mut out,b"\"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn header(out: &mut Writer) -> Option<()> uses alloc {
+    for k in 0usize..76 {
+        let name = register(k)?;
+        put(&mut out,b"R ");
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    Some(())
+}
+
+fn question(out: &mut Writer, pc: usize, word: u32) uses alloc {
+    put(&mut out,b"I ");
+    number(&mut out,BASE +% (pc as u64));
+    put(&mut out,b" ");
+    number(&mut out,word as u64);
+    put(&mut out,b"\n");
+}
+
+fn questions(data: &[u8], plan: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sites = sites_of(&plan)?;
+    let mut out = writer();
+    header(&mut out)?;
+    for i in 0usize..sites.len() {
+        if i >= sites.len() || data.len() < 4 { return None; }
+        let pc = sites[i];
+        if pc > data.len()-4 { return None; }
+        question(&mut out,pc,load32(&data,pc));
+    }
+    finish(out)
+}
+
+// Offset and mask of a request that compares an edited word, or none.
+fn edit_of(doc: &[u8], at: usize) -> Option<[usize;2]> uses alloc {
+    let r = array_offsets(&doc,at)?;
+    if r.len() == 0 { return None; }
+    let name = string(&doc,r[0])?;
+    if !equal(&name,b"sleigh") { return Some([usize::MAX,0]); }
+    if r.len() != 3 { return None; }
+    let pc = small(&doc,r[1])?;
+    let mask = small(&doc,r[2])?;
+    if mask > 4294967295 { return None; }
+    Some([pc,mask])
+}
+
+fn edited(data: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    header(&mut out)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = edit_of(&doc,rows[i])?;
+        if r[0] != usize::MAX {
+            if data.len() < 4 || r[0] > data.len()-4 { return None; }
+            let word = load32(&data,r[0]);
+            question(&mut out,r[0],word);
+            question(&mut out,r[0],word ^ (r[1] as% u32));
+        }
+    }
+    finish(out)
+}
+
+fn line_end(rows: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < rows.len() && rows[end] != 10 decreases rows.len()-end { end = end+1; }
+    end
+}
+
+// The offsets of all lines and the end of the last one.
+fn lines(rows: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut at = 0usize;
+    push(&mut out,0)?;
+    for i in 0usize..4096 {
+        if at >= rows.len() { return Some(out); }
+        let end = line_end(&rows,at);
+        if end >= rows.len() { return None; }
+        at = end+1;
+        push(&mut out,at)?;
+    }
+    None
+}
+
+fn line(rows: &[u8], starts: &[usize], k: usize) -> Option<Vec<u8>> uses alloc {
+    if starts.len() < 2 || k > starts.len()-2 { return None; }
+    let from = starts[k];
+    let to = starts[k+1];
+    if from >= to || to > rows.len() { return None; }
+    std::bytes::copy(&rows[from..to-1])
+}
+
+fn languages(rows: &[u8], starts: &[usize]) -> Option<Model> uses alloc {
+    if starts.len() < 77 { return None; }
+    let to = starts[76];
+    if to > rows.len() { return None; }
+    model(&rows[0..to])
+}
+
+// The proposition of a list of counterexamples, for symbolic_circuit.
+fn disjunction(f: &mut Frame, pending: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut root = part(&pending,0);
+    if pending.len() == 0 { return None; }
+    root = apply(&mut f.w.p.s.terms,b"or",&pending,0,0)?;
+    let roots = [root];
+    let bounds = [1usize];
+    let text = graph(&mut f.w.p.s.terms,&roots,&bounds)?;
+    // The proposition is the last row. Drop the list of roots.
+    let mut end = text.len();
+    while end > 0 decreases end {
+        end = end-1;
+        if end < text.len() { if text[end] == 44 { break; } }
+    }
+    if end == 0 || end > text.len() { return None; }
+    std::bytes::concat(&text[0..end],b"]\n")
+}
+
+// The costs of all words in the first line, then a line for each job.
+fn effects_of(f: &mut Frame, out: &mut Writer, data: &[u8], plan: &[u8], rows: &[u8]) -> Option<()> uses alloc,io {
+    prepare(&mut f)?;
+    let sites = sites_of(&plan)?;
+    let starts = lines(&rows)?;
+    let m = languages(&rows,&starts)?;
+    let jobs = array_offsets(&plan,field(&plan,0,b"jobs"))?;
+    let mut formulas = writer();
+    put(&mut out,b"[");
+    let mut next = 0usize;
+    for j in 0usize..jobs.len() {
+        if j >= jobs.len() { return None; }
+        let r = array_offsets(&plan,jobs[j])?;
+        if r.len() != 3 { return None; }
+        let first = small(&plan,r[1])?;
+        let end = small(&plan,r[2])?;
+        if first != next || first > end || end > sites.len() { return None; }
+        let mut pending: Vec<usize> = vec_new();
+        for i in first..end {
+            if i >= sites.len() { return None; }
+            let e = fetch(&mut f,&data,sites[i])?;
+            let translated = line(&rows,&starts,76 +% i)?;
+            let v = compare(&mut f.w.p.s,&m,&translated,&e)?;
+            if v.problem.len() > 0 { let bad = refuse(&mut f.w.p,&v.problem)?; return None; }
+            if v.differs { return different(&mut f,e.address); }
+            push(&mut pending,v.counterexample)?;
+            if i > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,v.operations as u64);
+            put(&mut out,b",");
+            number(&mut out,v.paths as u64);
+            put(&mut out,b",");
+            number(&mut out,v.extracts as u64);
+            put(&mut out,b"]");
+        }
+        let text = disjunction(&mut f,&pending)?;
+        put(&mut formulas,&text);
+        next = end;
+    }
+    if next != 479 { return None; }
+    put(&mut out,b"]\n");
+    let tail = finish(formulas)?;
+    put(&mut out,&tail);
+    Some(())
+}
+
+fn different(f: &mut Frame, address: u64) -> Option<()> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"different effects at 0x1");
+    let digits = b"0123456789abcdef";
+    let low = (address % 4294967296) as usize;
+    for i in 0usize..8 {
+        let digit = (low >> ((28 - 4*i) as u32)) % 16;
+        if digit < digits.len() { put(&mut out,&digits[digit..digit+1]); }
+    }
+    let text = finish(out)?;
+    let bad = refuse(&mut f.w.p,&text)?;
+    None
+}
+
+fn edits_of(f: &mut Frame, out: &mut Writer, data: &[u8], doc: &[u8], rows: &[u8]) -> Option<()> uses alloc,io {
+    prepare(&mut f)?;
+    let starts = lines(&rows)?;
+    let m = languages(&rows,&starts)?;
+    let asked = array_offsets(&doc,0)?;
+    let mut k = 76usize;
+    put(&mut out,b"[");
+    for i in 0usize..asked.len() {
+        if i >= asked.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let r = edit_of(&doc,asked[i])?;
+        if r[0] == usize::MAX { put(&mut out,b"null"); } else {
+            let e = fetch(&mut f,&data,r[0])?;
+            for turn in 0usize..2 {
+                let translated = line(&rows,&starts,k)?;
+                k = k +% 1;
+                let v = compare(&mut f.w.p.s,&m,&translated,&e)?;
+                if v.problem.len() > 0 { let bad = refuse(&mut f.w.p,&v.problem)?; return None; }
+                if turn == 0 && v.differs { return different(&mut f,e.address); }
+                if turn == 1 { if v.differs { put(&mut out,b"\"Difference\""); } else { put(&mut out,b"null"); } }
+            }
+        }
+    }
+    put(&mut out,b"]\n");
+    Some(())
+}
+
+fn independent(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let data = read_argument(3,1048576)?;
+    let second = read_argument(4,1048576)?;
+    let rows = read_argument(5,16777216)?;
+    let doc = std::json_text::compact(&second)?;
+    let mut f = frame();
+    let mut out = writer();
+    let mut done: Option<()> = None;
+    if equal(&mode,b"effects") { done = effects_of(&mut f,&mut out,&data,&doc,&rows); }
+    else { done = edits_of(&mut f,&mut out,&data,&doc,&rows); }
+    let good = match done { Some(_) => true, None => false, };
+    if good { return finish(out); }
+    let mut other = writer();
+    spoken(&mut other,&mut f.w.p)?;
+    finish(other)
+}
+
+fn printed(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    if equal(&mode,b"layout") {
+        let outer = argument(2,65536)?;
+        let panic = argument(3,65536)?;
+        return layout(outer,panic);
+    }
+    let data = read_argument(2,1048576)?;
+    let second = read_argument(3,4194304)?;
+    if equal(&mode,b"constants") { return constants(&data,&second); }
+    let doc = std::json_text::compact(&second)?;
+    if equal(&mode,b"fetches") { return fetches(&data,&doc); }
+    if equal(&mode,b"words") { return questions(&data,&doc); }
+    if equal(&mode,b"edited") { return edited(&data,&doc); }
+    None
+}
+
+fn save(report: &[u8]) -> Option<()> uses alloc,env,fs {
+    let path = path_argument(2)?;
+    match std::fs::write_new(&path,&report) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"follow") {
+        let report = follow()?;
+        return save(&report);
+    }
+    if equal(&mode,b"callers") {
+        let report = drivers()?;
+        return save(&report);
+    }
+    if equal(&mode,b"effects") || equal(&mode,b"compare") {
+        let report = independent(&mode)?;
+        return save(&report);
+    }
+    let text = printed(&mode)?;
+    print_bytes(&text);
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => { 1 }, }
+}

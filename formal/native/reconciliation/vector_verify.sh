@@ -1,6 +1,7 @@
 #!/bin/sh
 # Keep proof inputs in a fresh directory. The measured programs and
-# archived certificates are data throughout this qualification.
+# archived certificates are data throughout this qualification. A complete
+# run needs UNICORN_SDK and SLEIGH_ENGINE, as described in grouped_observe.sh.
 set -eu
 usage() {
     echo 'usage: vector_verify.sh --evidence DIR --output DIR --sail DIR --proofs DIR --lean-bin DIR'
@@ -48,7 +49,7 @@ build() {
     echo "$work/$1/target/debug/$1"
 }
 observe() {
-    "${PYTHON:-python3}" -OB "$here/qualify_collected.py" --grouped-observe "$@" >&2
+    sh "$here/grouped_observe.sh" "$@" >&2
 }
 
 project=${MAKOTO_GROUPED_PROJECT:-$(build grouped_project)}

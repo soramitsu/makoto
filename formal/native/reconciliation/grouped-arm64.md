@@ -31,7 +31,10 @@ the same toolchain.
 d=formal/native/reconciliation
 sh "$d/vector_trials/test.sh"
 "$py" -OB "$d/vector_isa.py" --controls
-"$py" -OB "$d/vector_caller.py" --controls
+engine=$(mktemp -d)/engine
+sh "$d/pcode_effects/engine.sh" SITE_PACKAGES/pypcode "$engine"
+sh "$d/linked_caller/test.sh" "$Z3"
+sh "$d/vector_caller.sh" --controls --engine "$engine"
 sh "$d/suffix_results/test.sh"
 "$py" -OB "$d/vector_scalar.py" --result --controls
 "$py" -OB "$d/vector_scalar.py" --selector --controls
@@ -81,6 +84,7 @@ do
   curl -fL "https://raw.githubusercontent.com/rems-project/sail-arm/$commit/arm-v9.4-a/src/$file" -o "$work/$file"
 done
 sail="$work/instrs64.sail"
+export UNICORN_SDK="$sdk" SLEIGH_ENGINE="$engine"
 PYTHON="$py" sh "$d/vector_verify.sh" --evidence "$e" --output "$work/verify" \
   --sail "$sail" --proofs "$a/proofs" --lean-bin "$LEAN_BIN"
 "$py" -OB "$d/qualify_collected.py" --grouped --evidence "$e" --output "$work/studies"
@@ -96,6 +100,9 @@ It recompiles the C and Rust sources without running the resulting program.
 It compares all 16 sections, entry addresses, dynamic fixups and the actual
 wrapper call against each measured build. File digests can differ because
 the linker records build-specific metadata.
+[The observation driver](grouped_observe.sh) supplies the inputs of the
+first command. It runs one checker for each requested report, in its own
+process.
 
 The [Sail execution check](#sail-execution) is separate. Use a local
 Clang, zlib and 64-bit GMP. The command below uses the Homebrew GMP
@@ -234,8 +241,8 @@ do
     --kind "$kind" --proof "$work/proofs/$kind" --sail "$sail" \
     --cadical "$LEAN_BIN/cadical" > "$work/$kind.json"
 done
-"$py" -OB "$d/vector_caller.py" --isa --image "$e/niuepay-vector/chain/measure" \
-  --kind chain --proof "$work/proofs/caller" --sail "$sail" \
+sh "$d/vector_caller.sh" --isa --image "$e/niuepay-vector/chain/measure" \
+  --engine "$engine" --proof "$work/proofs/caller" --sail "$sail" \
   --cadical "$LEAN_BIN/cadical" > "$work/caller.json"
 ```
 
@@ -284,7 +291,7 @@ leave the previous totals and cursor available for the scalar call.
 | [Scalar access](vector_scalar.py) | 1,527 words | Twelve impossible edges exclude 472 words. All 1,055 remaining words have access, stack and progress checks |
 | [Scalar arithmetic](suffix_results/README.md) | Same scalar function | 55 paths, 64 arithmetic refutations and two carry identities for the checked and fast loops |
 | [Scalar selector](vector_checks/src/selector.mkt) | 577 of the scalar words | 256 adjacent changes across 257 bytes and the exact 1,024-row and 96-change thresholds |
-| [Chain caller](vector_caller.py) | 479 additional words | Thunk, closure, adapter, 16 ranges, 32 mismatch edges, assertion setup, atomic increment and both outgoing calls |
+| [Chain caller](linked_caller/README.md) | 479 additional words | Thunk, closure, adapter, 16 ranges, 32 mismatch edges, assertion setup, atomic increment and both outgoing calls |
 
 The grouped frame needs 448 bytes. The scalar frame adds 640 bytes.
 Peak depth is 1,456 bytes with the wrapper, closure and adapter. The
