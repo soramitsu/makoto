@@ -1,0 +1,114 @@
+// Independent fixed-layout Norito V1 framing for the dense byte-array
+// benchmarks. No padding, compression or field-level decoding is involved.
+use hooks::reference_crc;
+
+// The first 16 bytes of SHA-256 over "norito:v1:type-name\0" followed by
+// the exact nominal name "[u8; 64]" or "[u8; 4096]". Resolve outside timing.
+pub fn schema(size: usize) -> [u8; 16] {
+    if size == 64 {
+        return b"\x8d\x93\x30\x14\xd0\xc1\x04\xd8\x7d\xa9\x3d\x8c\x38\xf1\x45\x89";
+    }
+    assert size == 4096;
+    b"\x89\xe0\x91\x94\xcc\x54\x82\xdd\x90\xb1\xb8\x7b\xfa\x1d\x20\x32"
+}
+
+pub fn write(out: &mut [u8], schema: &[u8], body: &[u8]) -> usize {
+    encode(&mut out, &schema, &body, false)
+}
+
+// The automatic timing measures both writers with the backend's selected
+// CRC. Fixture preparation and validation always use the independent table.
+pub fn encode(out: &mut [u8], schema: &[u8], body: &[u8], automatic: bool) -> usize {
+    if schema.len() != 16 || body.len() > 67108864 || out.len() < 40 + body.len() {
+        return 0;
+    }
+    let prefix = b"NRT0\0\x01";
+    for i in 0usize..6 { out[i] = prefix[i]; }
+    for i in 0usize..16 { out[6+i] = schema[i]; }
+    out[22] = 0;
+    let mut length = body.len() as u64;
+    let mut checksum = if automatic { dense_kernel::selected_crc(&body) } else { reference_crc(&body) };
+    for i in 0usize..8 {
+        out[23+i] = (length & 255) as u8;
+        out[31+i] = (checksum & 255) as u8;
+        length = length >> 8;
+        checksum = checksum >> 8;
+    }
+    out[39] = 0;
+    for i in 0usize..body.len() { out[40+i] = body[i]; }
+    40 + body.len()
+}
+
+fn word(bytes: &[u8], offset: usize) -> u64 {
+    let mut value = 0u64;
+    for i in 0usize..8 {
+        value = (value << 8) | (bytes[offset+7-i] as u64);
+    }
+    value
+}
+
+// Success borrows the entire suffix of the supplied frame at this offset.
+pub fn read(input: &[u8], schema: &[u8], size: usize) -> usize {
+    validate(&input, &schema, size, false)
+}
+
+pub fn validate(input: &[u8], schema: &[u8], size: usize, automatic: bool) -> usize {
+    if schema.len() != 16 || size > 67108864 || input.len() != 40 + size {
+        return 0;
+    }
+    let prefix = b"NRT0\0\x01";
+    for i in 0usize..6 { if input[i] != prefix[i] { return 0; } }
+    for i in 0usize..16 { if input[6+i] != schema[i] { return 0; } }
+    if input[22] != 0 || input[39] != 0 || word(&input, 23) != (size as u64) {
+        return 0;
+    }
+    let crc = if automatic { dense_kernel::selected_crc(&input[40..input.len()]) }
+        else { reference_crc(&input[40..input.len()]) };
+    if word(&input, 31) != crc { return 0; }
+    40
+}
+
+#[test]
+fn fixed_frame_bytes() {
+    // The payloads below have CRC64-XZ d11ab5b4ecdd22b0 and 67468de48b6c27f0.
+    let payload = [0x5au8; 4096];
+    let mut frame = [0xffu8; 4137];
+    let small = schema(64);
+    let large = schema(4096);
+    let short_header = b"NRT0\0\x01\x8d\x93\x30\x14\xd0\xc1\x04\xd8\x7d\xa9\x3d\x8c\x38\xf1\x45\x89\0\x40\0\0\0\0\0\0\0\xb0\x22\xdd\xec\xb4\xb5\x1a\xd1\0";
+    let long_header = b"NRT0\0\x01\x89\xe0\x91\x94\xcc\x54\x82\xdd\x90\xb1\xb8\x7b\xfa\x1d\x20\x32\0\0\x10\0\0\0\0\0\0\xf0\x27\x6c\x8b\xe4\x8d\x46\x67\0";
+    assert write(&mut frame[0..103], &small, &payload[0..64]) == 0;
+    assert write(&mut frame, &small[0..15], &payload[0..64]) == 0;
+    for i in 0usize..frame.len() { assert frame[i] == 255; }
+    assert write(&mut frame, &small, &payload[0..64]) == 104;
+    for i in 0usize..40 { assert frame[i] == short_header[i]; }
+    for i in 40usize..104 { assert frame[i] == 90; }
+    assert frame[104] == 255;
+    assert read(&frame[0..104], &small, 64) == 40;
+    assert read(&frame[0..104], &large, 64) == 0;
+    assert read(&frame[0..104], &small[0..15], 64) == 0;
+    assert read(&frame[0..104], &small, 63) == 0;
+    assert write(&mut frame, &large, &payload) == 4136;
+    for i in 0usize..40 { assert frame[i] == long_header[i]; }
+    for i in 40usize..4136 { assert frame[i] == 90; }
+    assert frame[4136] == 255;
+    assert read(&frame[0..4136], &large, 4096) == 40;
+}
+
+#[test]
+fn malformed_frame() {
+    let name = schema(64);
+    let mut frame = [0u8; 105];
+    let payload = [0x5au8; 64];
+    assert write(&mut frame, &name, &payload) == 104;
+    assert read(&frame, &name, 64) == 0;
+    for n in 0usize..104 {
+        assert read(&frame[0..n], &name, 64) == 0;
+        frame[n] ^= 1;
+        assert read(&frame[0..104], &name, 64) == 0;
+        frame[n] ^= 1;
+    }
+    assert read(&frame[0..104], &name, 64) == 40;
+    assert write(&mut frame, &name, b"") == 40;
+    assert read(&frame[0..40], &name, 0) == 40;
+}

@@ -28,7 +28,7 @@ patch -d "$src" -p1 < recall/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < turns/previous.patch
 
-# The live replay at the end must use the same sources as the timed runs.
+# Use the same restored sources for paired trials and the final replay.
 cp *.rs "$runner/"
 ./stage-results.sh "$runner/"
 cp -R plateau "$runner/plateau"
@@ -66,7 +66,7 @@ run_pair extra --workers 3 --scaled --dimensions 320 640 --functions 16 --instan
 run_pair replay640 --workers 1 --repeats 24 --dimensions 640 --functions 16 --instances 1312 1370 1372 1379 1398
 for suffix in "" "-repeat"
 do
-    sh target_time.sh --study turns --previous "$old" --current "$src" --out "$work/target$suffix.csv"
+    sh target_time.sh --study turns --previous plateau --current turns --out "$work/target$suffix.csv"
     run_pair "short$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 1601 1650)
     run_pair "sphere$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1601 1650)
 done
@@ -74,7 +74,7 @@ run_pair short-extra --workers 1 --repeats 24 --budget 128 --dimensions 320 640 
 run_pair sphere-extra --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1651 1700)
 for suffix in "" "-repeat" "-3" "-4" "-5" "-6"
 do
-    ./overhead.sh --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
+    ./overhead.sh --previous plateau --current turns --short-batches --out "$work/overhead$suffix.csv"
 done
 
 ./study.sh turns "$work" --replay "$old"

@@ -1,0 +1,277 @@
+// Compact String frames. Keep preparation, preflight, allocation and corpus
+// rotation setup outside the measured intervals.
+use std::bytes::copy;
+use typed_corpus::same;
+use std::utf8::valid;
+use hooks::nanoseconds;
+use timing::Sample;
+
+enum Operation { Prepared, RawClient, RawBoth, Borrow }
+
+fn buffer(size: usize, byte: u8) -> Vec<u8> uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut data, size);
+    for i in 0usize..size { vec_push(&mut data, byte); }
+    data
+}
+
+// Leave the owned Text in its slot for the subsequent measurements.
+fn preflight(frame: &mut [u8], schema: &[u8], input: &[u8], slot: usize) uses alloc {
+    let width = frame.len();
+    assert width == typed_reference::string_size(input.len());
+    assert valid(&input);
+    let mut reference = buffer(width, 0);
+    assert typed_reference::encode(&mut reference, &input, false) == width;
+    assert reference[5] == 0 && reference[39] == 2;
+    assert typed_api::encode(&mut frame, &schema, &input) == width;
+    same(&frame, &reference);
+    assert typed_api::prepare(slot, &input);
+    let mut actual = buffer(width + 1, 0x5a);
+    assert typed_api::encode_prepared(&mut actual[0..width-1], &schema, slot) == 0;
+    assert typed_api::encode_prepared(&mut actual[0..width], &schema, slot) == width;
+    same(&actual[0..width], &reference);
+    assert typed_api::encode_prepared(&mut actual, &schema, slot) == width;
+    same(&actual[0..width], &reference);
+    assert actual[width] == 0x5a;
+
+    let mut raw = buffer(width, 0xa5);
+    assert typed_reference::encode(&mut raw, &input, true) == width;
+    same(&raw, &frame);
+    // The offset and length uniquely identify the borrowed range because
+    // both decoders receive this exact frame.
+    let start = typed_reference::borrow(&frame);
+    assert start > 40 && start + input.len() == width;
+    assert typed_api::borrow(&frame, &schema) == start;
+    same(&frame[start..width], &input);
+    let owned = match copy(&frame[start..width]) {
+        Some(bytes) => bytes,
+        None => { assert false; return; }
+    };
+    assert valid(&owned);
+    same(&owned, &input);
+}
+
+fn reject(frame: &[u8], schema: &[u8]) {
+    assert typed_reference::borrow(&frame) == 0;
+    assert typed_api::borrow(&frame, &schema) == 0;
+}
+
+fn check_one(input: &[u8], schema: &[u8]) uses alloc {
+    let mut frame = buffer(typed_reference::string_size(input.len()), 0xcd);
+    preflight(&mut frame, &schema, &input, 0);
+    typed_api::release(0);
+}
+
+fn boundaries(schema: &[u8]) uses alloc {
+    check_one(b"", &schema);
+    check_one(b"é東京💴", &schema);
+    let text = buffer(65536, 120);
+    check_one(&text[0..127], &schema);
+    check_one(&text[0..128], &schema);
+    // A three-byte prefix and a forty-byte header fill a 65,535-byte frame.
+    assert typed_reference::string_size(65492) == 65535;
+    check_one(&text[0..65492], &schema);
+    // The native adapter also accepts a full Text in a larger frame.
+    check_one(&text[0..65535], &schema);
+    assert !typed_api::prepare(0, &text);
+
+    let mut out = [0u8; 64];
+    let bad = b"\xf0\x80\x80\x80";
+    assert typed_api::encode(&mut out, &schema, &bad) == 0;
+    assert !typed_api::prepare(0, &bad);
+    // Recompute the CRC so invalid UTF-8, a truncated string and trailing
+    // bytes reach the typed reader.
+    for i in 0usize..3 {
+        let payload = if i == 0 { b"\x01\xff" } else if i == 1 { b"\x02x" } else { b"\x00x" };
+        let n = typed_reference::bare(&mut out, &payload);
+        assert n == 42;
+        reject(&out[0..n], &schema);
+    }
+    let width = typed_reference::string_size(7);
+    preflight(&mut out[0..width], &schema, b"receipt", 0);
+    typed_api::release(0);
+    reject(&out[0..width-1], &schema);
+    let offsets = [6usize, 31, width-1];
+    for i in 0usize..offsets.len() {
+        let pos = offsets[i];
+        out[pos] ^= 1;
+        reject(&out[0..width], &schema);
+        out[pos] ^= 1;
+    }
+}
+
+fn encode(out: &mut [u8], schema: &[u8], input: &[u8], slot: usize,
+          op: Operation, reference: bool) {
+    typed_api::observe(&input);
+    let n = if reference {
+        typed_reference::encode(&mut out, &input, op == Operation::RawBoth)
+    } else if op == Operation::Prepared {
+        typed_api::encode_prepared(&mut out, &schema, slot)
+    } else {
+        typed_api::encode(&mut out, &schema, &input)
+    };
+    assert n == out.len();
+}
+
+fn writes(count: usize, size: usize, schema: &[u8], bodies: &[u8],
+          op: Operation, reference: bool) -> Sample uses alloc, time {
+    // Both writers take a fixed slice. Neither can resize its destination.
+    let mut out = buffer(typed_reference::string_size(size), 0);
+    encode(&mut out, &schema, &bodies[0..size], 0, op, reference);
+    let mut sum = 0u64;
+    let cpu = nanoseconds(true);
+    let start = nanoseconds(false);
+    for i in 0usize..count {
+        let slot = i % 16;
+        let pos = slot * size;
+        encode(&mut out, &schema, &bodies[pos..pos+size], slot, op, reference);
+        typed_api::observe(&out);
+        sum = sum +% (out[31] as u64);
+    }
+    let elapsed = nanoseconds(false) - start;
+    let used = nanoseconds(true) - cpu;
+    Sample { wall: elapsed, cpu: used, sum: sum }
+}
+
+fn reads(count: usize, size: usize, schema: &[u8], frames: &[u8],
+         reference: bool) -> Sample uses time {
+    assert size > 0;
+    let width = typed_reference::string_size(size);
+    let mut sum = 0u64;
+    let cpu = nanoseconds(true);
+    let start = nanoseconds(false);
+    for i in 0usize..count {
+        let pos = (i % 16) * width;
+        let end = pos + width;
+        typed_api::observe(&frames[pos..end]);
+        let offset = if reference {
+            typed_reference::borrow(&frames[pos..end])
+        } else {
+            typed_api::borrow(&frames[pos..end], &schema)
+        };
+        assert offset == width - size;
+        typed_api::observe(&frames[pos+offset..end]);
+        sum = sum +% (frames[pos+offset+(i % size)] as u64);
+    }
+    let elapsed = nanoseconds(false) - start;
+    let used = nanoseconds(true) - cpu;
+    Sample { wall: elapsed, cpu: used, sum: sum }
+}
+
+fn sample(count: usize, size: usize, schema: &[u8], data: &[u8],
+          op: Operation, reference: bool) -> Sample uses alloc, time {
+    if op == Operation::Borrow { return reads(count, size, &schema, &data, reference); }
+    writes(count, size, &schema, &data, op, reference)
+}
+
+fn measure(samples: usize, mib: usize, size: usize, schema: &[u8], data: &[u8],
+           op: Operation, mixed: bool, expected: u64) uses alloc, time, io {
+    if op == Operation::Prepared { print_str("encode prevalidated on both sides"); }
+    if op == Operation::RawClient { print_str("encode prevalidated reference / Makoto bytes"); }
+    if op == Operation::RawBoth { print_str("encode raw UTF-8 bytes on both sides"); }
+    if op == Operation::Borrow { print_str("borrowed decode"); }
+    if mixed { print_str(": multilingual, "); } else { print_str(": ASCII, "); }
+    print_uint(typed_reference::string_size(size) as u64);
+    print_str(" wire bytes\n");
+    let unit = if size == 0 { 1usize } else { size };
+    let count = mib * 1048576 / unit;
+    let warm = if count < 1024 { count } else { 1024usize };
+    let a = sample(warm, size, &schema, &data, op, true);
+    let b = sample(warm, size, &schema, &data, op, false);
+    assert a.sum == b.sum;
+    let mut reference: Vec<Sample> = vec_new();
+    let mut makoto: Vec<Sample> = vec_new();
+    assert vec_try_reserve(&mut reference, samples);
+    assert vec_try_reserve(&mut makoto, samples);
+    for i in 0usize..samples {
+        let first = i % 2 == 0;
+        let left = sample(count, size, &schema, &data, op, first);
+        let right = sample(count, size, &schema, &data, op, !first);
+        if mib == 1 { assert left.sum == expected; }
+        timing::pair(&mut reference, &mut makoto, &left, &right, first);
+    }
+    timing::report(size, count, &reference, &makoto);
+}
+
+fn read_sum(size: usize, mixed: bool) -> u64 {
+    if mixed { return if size == 64 { 2012160 } else { 32560 }; }
+    if size == 64 { 1457920 } else { 22554 }
+}
+
+fn corpus(samples: usize, mib: usize, schema: &[u8], size: usize, mixed: bool,
+          prepared_only: bool, controls_only: bool, expected: u64) uses alloc, time, io {
+    let width = typed_reference::string_size(size);
+    let mut bodies = buffer(16 * size, 0);
+    let mut frames = buffer(16 * width, 0xcd);
+    for i in 0usize..16 {
+        let pos = i * size;
+        let dst = i * width;
+        typed_corpus::fill(&mut bodies[pos..pos+size], i, mixed);
+        preflight(&mut frames[dst..dst+width], &schema, &bodies[pos..pos+size], i);
+    }
+    // Check the one-MiB rotation even in a controls-only run. Each frame
+    // appears once per complete cycle, then the partial cycle starts at 0.
+    let unit = if size == 0 { 1usize } else { size };
+    let count = 1048576 / unit;
+    let mut sum = 0u64;
+    for i in 0usize..16 {
+        let extra = if i < count % 16 { 1usize } else { 0usize };
+        sum += ((count / 16 + extra) as u64) * (frames[i*width+31] as u64);
+    }
+    assert sum == expected;
+    if !controls_only {
+        measure(samples, mib, size, &schema, &bodies, Operation::Prepared, mixed, expected);
+        if !prepared_only {
+            measure(samples, mib, size, &schema, &bodies, Operation::RawClient, mixed, expected);
+            measure(samples, mib, size, &schema, &bodies, Operation::RawBoth, mixed, expected);
+            measure(samples, mib, size, &schema, &frames, Operation::Borrow, mixed, read_sum(size, mixed));
+        }
+    }
+    for i in 0usize..16 { typed_api::release(i); }
+}
+
+pub fn run(samples: usize, mib: usize, sweep: usize, controls_only: bool) uses alloc, io, time {
+    assert sweep <= 2;
+    let mut schema = [0u8; 16];
+    typed_api::string_schema(&mut schema);
+    assert schema == typed_reference::string_schema();
+    boundaries(&schema);
+    if !controls_only {
+        print_uint(samples as u64);
+        print_str(" alternating samples, ");
+        print_uint(mib as u64);
+        print_str(" MiB UTF-8 text per sample, compact String frame\n");
+        timing::header(b"sum");
+    }
+    // One-MiB write controls sum the low CRC64-XZ byte for the compact
+    // length and UTF-8 body. The default run uses entries 0 and 8.
+    let sizes = [64usize, 127, 128, 255, 256, 511, 1023, 4095, 4096, 4097, 16383, 16384, 65492];
+    let ascii = [1585152u64, 685248, 1355776, 597268, 593408, 225638, 152637,
+                 30080, 32640, 28457, 8928, 8152, 1032];
+    let multilingual = [1552384u64, 1370496, 1355776, 449236, 458240, 297622, 144388,
+                        30080, 32640, 28349, 7904, 8168, 1000];
+    let short = [0usize, 1, 2, 7, 8, 15, 16, 31, 32, 63];
+    let tiny = [93323264u64, 70189056, 73334784, 18265686, 7430144, 8711901,
+                7974912, 4221838, 4022272, 2021253];
+    let mixed_tiny = [0u64, 0, 85196800, 14904702, 16154624, 4351585,
+                      5832704, 5564215, 2105344, 2380092];
+    for script in 0usize..2 {
+        let mixed = script == 1;
+        if sweep == 2 || controls_only {
+            for i in 0usize..short.len() {
+                if !mixed || short[i] >= 2 {
+                    let expected = if mixed { mixed_tiny[i] } else { tiny[i] };
+                    corpus(samples, mib, &schema, short[i], mixed, true, controls_only, expected);
+                }
+            }
+        }
+        if sweep != 2 || controls_only {
+            for i in 0usize..sizes.len() {
+                if controls_only || sweep == 1 || sizes[i] == 64 || sizes[i] == 4096 {
+                    let expected = if mixed { multilingual[i] } else { ascii[i] };
+                    corpus(samples, mib, &schema, sizes[i], mixed, sweep == 1, controls_only, expected);
+                }
+            }
+        }
+    }
+}

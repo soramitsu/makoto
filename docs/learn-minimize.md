@@ -1154,7 +1154,9 @@ uses an explicit ceiling and checks its measurements against an
 untargeted search. A miss costs the full 256 calls.
 
 ```sh
-cargo run --release --locked --offline -p makoto-learn --example minimize -- --ranges |
+work=$(mktemp -d)
+sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize"
+"$work/minimize" --ranges |
     examples/learn-minimize/scaling/ranges.sh -
 ```
 
@@ -1173,7 +1175,9 @@ solver on 970 and uniform random search on 346. The report lists where
 the new search does worse.
 
 ```sh
-cargo run --release --locked --offline -p makoto-learn --example minimize -- --landscapes > landscapes.csv
+work=$(mktemp -d)
+sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize"
+"$work/minimize" --landscapes > landscapes.csv
 ```
 
 ## Arbitrary-precision benchmark
@@ -1588,18 +1592,23 @@ produce enough distinct rows.
 
 ## Results under a 64-call budget
 
-Run the [benchmark](../crates/makoto-learn/examples/minimize.rs) from the
-repository root.
+Run the [Makoto benchmark](../crates/makoto-learn/examples/minimize.mkt)
+from the repository root. The [self-hosted solver](../selfhost/learn/minimize.mkt)
+proposes a point, then the benchmark records the measured cost and checks
+the stopping rule. Only measured points can win. Use the
+[bootstrap instructions](../selfhost/README.md) to build the seed first.
 
 ```sh
-cargo run --release --locked --offline -p makoto-learn --example minimize
+work=$(mktemp -d)
+sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize"
+"$work/minimize"
 ```
 
 Each family uses 64 reproducible shifts after one warm-up. Uniform random
 search with replacement uses the same hidden shifts and the same budget.
 Each method stops on its first hit. A miss costs 64 calls in the mean.
 The benchmark also prints hits by 8 and 32 calls and median elapsed
-nanoseconds per search, including the cheap Rust objective. It excludes
+nanoseconds per search, including the cheap Makoto objective. It excludes
 compilation, proof replay, interpreter overhead and post-run assertions.
 
 | Problem and acceptance criterion | Hits by 16, Learn / random | Hits by 64, Learn / random | Mean calls, Learn / random |

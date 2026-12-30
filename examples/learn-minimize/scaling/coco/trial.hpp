@@ -34,7 +34,7 @@ struct Bindings {
     }
 };
 
-// The memory view borrows the Rust or adapter buffer only during a call.
+// The memory view borrows the solver buffer only during a call.
 // ctypes retains the original PyDLL/CDLL GIL convention including retraces.
 struct Trial {
     Bindings &api;
@@ -115,7 +115,7 @@ struct Trial {
 // callbacks, which would otherwise log and discard the original failure.
 static Trial *active = nullptr;
 template<bool legacy>
-PyObject *rust_objective(PyObject *, PyObject *pointer) {
+PyObject *solver_objective(PyObject *, PyObject *pointer) {
     try {
         void *data = PyLong_AsVoidPtr(pointer);
         require(data && !PyErr_Occurred(), "invalid proposal address");
@@ -151,16 +151,16 @@ struct Library {
                 "bridge signature");
     }
     int64_t search(Trial &trial, Word ceiling) {
-        static PyMethodDef box_method = {"box", rust_objective<false>, METH_O, nullptr};
-        static PyMethodDef grid_method = {"grid", rust_objective<true>, METH_O, nullptr};
+        static PyMethodDef box_method = {"box", solver_objective<false>, METH_O, nullptr};
+        static PyMethodDef grid_method = {"grid", solver_objective<true>, METH_O, nullptr};
         Object method = PyCFunction_New(legacy ? &grid_method : &box_method, nullptr);
         Object callback = callback_type.invoke("O", method.p);
         Object calls = target
             ? entry.invoke("nnKO", Py_ssize_t(trial.d), Py_ssize_t(trial.budget), ceiling, callback.p)
             : entry.invoke("nnO", Py_ssize_t(trial.d), Py_ssize_t(trial.budget), callback.p);
         auto n = PyLong_AsLongLong(calls.p);
-        require(!PyErr_Occurred() && !trial.failed, "Rust objective failed");
-        require(target || n == int64_t(trial.budget), "unexpected Rust search result");
+        require(!PyErr_Occurred() && !trial.failed, "solver objective failed");
+        require(target || n == int64_t(trial.budget), "unexpected solver search result");
         return n;
     }
 };

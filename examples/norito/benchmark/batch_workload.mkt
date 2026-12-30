@@ -1,0 +1,154 @@
+// Each operation writes a complete sequence of compact Receipt frames.
+// Inputs remain immutable across the batch. The counter wraps modulo 2^64.
+use typed_corpus::same;
+use std::utf8::valid;
+use hooks::nanoseconds;
+use timing::Sample;
+
+fn check(input: &[u8], slot: usize, count: usize) uses alloc {
+    let schema = typed_reference::receipt_schema();
+    let size = typed_reference::receipt_size(input.len());
+    let mut expected = [0u8; 16440];
+    let mut actual = [0xa5u8; 16440];
+    assert size >= 51 && size < actual.len();
+    assert valid(&input);
+    assert typed_api::prepare(slot, &input);
+    for side in 0usize..2 {
+        let first = if side == 0 { 0u64 } else { u64::MAX - 1 };
+        // Replaying every prefix lets the independent decoder see each
+        // intermediate frame as well as the last one.
+        for index in 0usize..count {
+            let length = index + 1;
+            let sum = typed_reference::batch(&mut expected[0..size], &input, first, length, false);
+            assert sum != u64::MAX;
+            for i in 0usize..size { actual[i] = 0xa5; }
+            assert typed_api::batch(&mut actual[0..size], &schema, &input, size, first, length) == sum;
+            same(&actual[0..size], &expected[0..size]);
+            for i in 0usize..size { actual[i] = 0xa5; }
+            assert typed_api::batch_prepared(&mut actual[0..size], &schema, slot, size, first, length) == sum;
+            assert actual[size] == 0xa5;
+            same(&actual[0..size], &expected[0..size]);
+            assert typed_reference::receipt_matches(&actual[0..size], &input, first +% (index as u64));
+        }
+    }
+    assert typed_api::batch(&mut actual[0..size], &schema, b"\xc1\xaf", size, 0, count) == u64::MAX;
+    same(&actual[0..size], &expected[0..size]);
+    assert typed_api::batch(&mut actual[0..size], &schema, &input, size, 0, 0) == 0;
+    same(&actual[0..size], &expected[0..size]);
+    assert typed_api::batch_prepared(&mut actual[0..size], &schema, slot, size, 0, 0) == 0;
+    same(&actual[0..size], &expected[0..size]);
+    assert typed_api::batch_prepared(&mut actual[0..size-1], &schema, slot, size, 0, 1) == u64::MAX;
+    assert typed_api::batch(&mut actual[0..size-1], &schema, &input, size, 0, 1) == u64::MAX;
+    assert actual[size] == 0xa5;
+}
+
+fn boundaries() uses alloc {
+    assert !typed_api::prepare(0, b"\xc1\xaf");
+    // The outer field's length includes the String's own compact prefix.
+    let sizes = [0usize, 126, 127, 128, 16381, 16382, 16383, 16384];
+    let text = [120u8; 16384];
+    for i in 0usize..sizes.len() {
+        check(&text[0..sizes[i]], 0, 2);
+        typed_api::release(0);
+    }
+}
+
+fn sample(iterations: usize, size: usize, count: usize, inputs: &[u8],
+          mode: usize, reference: bool) -> Sample uses time {
+    let schema = typed_reference::receipt_schema();
+    let width = typed_reference::receipt_size(size);
+    let mut out = [0u8; 4149];
+    assert width <= out.len();
+    if reference {
+        assert typed_reference::batch(&mut out[0..width], &inputs[0..size], 0, 1, false) != u64::MAX;
+    }
+    let mut total = 0u64;
+    let cpu = nanoseconds(true);
+    let wall = nanoseconds(false);
+    for i in 0usize..iterations {
+        let slot = i % 8;
+        let at = slot * size;
+        let end = at + size;
+        let first = (i * count) as u64;
+        let mut sum = 0u64;
+        if reference {
+            typed_api::observe(&inputs[at..end]);
+            sum = typed_reference::batch(&mut out[0..width], &inputs[at..end], first, count, mode == 0);
+        } else if mode == 2 {
+            sum = typed_api::batch_prepared(&mut out[0..width], &schema, slot, width, first, count);
+        } else {
+            typed_api::observe(&inputs[at..end]);
+            sum = typed_api::batch(&mut out[0..width], &schema, &inputs[at..end], width, first, count);
+        }
+        typed_api::observe(&out[0..width]);
+        assert sum != u64::MAX;
+        total = total +% sum;
+    }
+    let elapsed = nanoseconds(false) - wall;
+    let used = nanoseconds(true) - cpu;
+    Sample { wall: elapsed, cpu: used, sum: total }
+}
+
+fn compare(samples: usize, mib: usize, size: usize, count: usize,
+           inputs: &[u8], mode: usize) uses io, alloc, time {
+    let bytes = size * count;
+    let iterations = mib * 1048576 / bytes;
+    let warm = if iterations < 1024 { iterations } else { 1024usize };
+    print_uint(size as u64);
+    print_str(" UTF-8 bytes, ");
+    print_uint(count as u64);
+    print_str(" frame(s)/batch, ");
+    print_uint(typed_reference::receipt_size(size) as u64);
+    print_str(" bytes/frame, Makoto ");
+    if mode == 2 { print_str("prevalidated"); } else { print_str("raw"); }
+    if mode == 0 { print_str(", reference raw\n"); } else { print_str(", reference prevalidated\n"); }
+    let a = sample(warm, size, count, &inputs, mode, true);
+    let b = sample(warm, size, count, &inputs, mode, false);
+    assert a.sum == b.sum;
+    let mut reference: Vec<Sample> = vec_new();
+    let mut makoto: Vec<Sample> = vec_new();
+    assert vec_try_reserve(&mut reference, samples);
+    assert vec_try_reserve(&mut makoto, samples);
+    for i in 0usize..samples {
+        let first = i % 2 == 0;
+        let left = sample(iterations, size, count, &inputs, mode, first);
+        let right = sample(iterations, size, count, &inputs, mode, !first);
+        if mib == 1 {
+            let expected = if size == 64 { 2088960u64 } else { 32640u64 };
+            assert left.sum == expected;
+        }
+        timing::pair(&mut reference, &mut makoto, &left, &right, first);
+    }
+    timing::report(bytes, iterations, &reference, &makoto);
+}
+
+pub fn run(samples: usize, mib: usize, sweep: usize, controls_only: bool) uses io, alloc, time {
+    assert sweep == 0;
+    boundaries();
+    if !controls_only {
+        print_uint(samples as u64);
+        print_str(" alternating samples of ");
+        print_uint(mib as u64);
+        print_str(" MiB text, one operation is a complete batch\n");
+        timing::header(b"sum");
+    }
+    let mut inputs = [0u8; 32768];
+    for case in 0usize..4 {
+        let size = if case < 2 { 64usize } else { 4096usize };
+        let count = if case % 2 == 0 { 1usize } else { 32usize };
+        let width = if size == 64 { 115usize } else { 4149usize };
+        assert typed_reference::receipt_size(size) == width;
+        for i in 0usize..8 {
+            let at = i * size;
+            typed_corpus::fill(&mut inputs[at..at+size], i, true);
+            check(&inputs[at..at+size], i, count);
+        }
+        if !controls_only {
+            for mode in 0usize..3 {
+                compare(samples, mib, size, count, &inputs, mode);
+            }
+        }
+        for i in 0usize..8 { typed_api::release(i); }
+    }
+    if controls_only { print_str("Receipt batch controls passed\n"); }
+}

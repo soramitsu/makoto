@@ -63,7 +63,7 @@ run_pair short-extra --workers 1 --repeats 24 --budget 128 --dimensions 320 640 
 run_pair sphere-extra --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1251 1300)
 for suffix in "" "-repeat" "-3" "-4" "-5" "-6"
 do
-    "$runner/overhead.sh" --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
+    "$runner/overhead.sh" --previous continuation --current stalls --short-batches --out "$work/overhead$suffix.csv"
 done
 
 # COCO limits the length of an explicit instance selection. Split the

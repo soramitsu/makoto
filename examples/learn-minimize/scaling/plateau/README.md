@@ -121,12 +121,16 @@ when the cost is satisfactory.
 
 ### Did returning the model cost much of the saving?
 
-We also passed an explicit cost ceiling to the [native API](target.rs)
-and timed the complete call in a [separate experiment](../target_time.sh).
+The archived experiment passed an explicit cost ceiling to the Rust
+optimizer and timed the complete call. The [timing script](../target_time.sh)
+now runs the [Makoto solver](../coco/solver.mkt) with
+`--study plateau --previous stalls --current plateau`. Live reruns
+produce new measurements.
+
 The [Makoto driver](../timing/src/main.mkt) schedules the pairs, computes
 the ceiling and checks the charged calls, return value and first hit
-against the replay. The live adapter connects both Rust solvers to COCO.
-With `kamotsu` on PATH, run `sh ../target_time.sh --archive target.csv.gz`
+against the replay. With the self-hosted seed available, run
+`sh ../target_time.sh --archive target.csv.gz`
 from this directory to check the saved timings and report median return
 times, ratios and faster pairs. Run `sh ../timing/check.sh` to check all
 16 archived study schedules and 32 timing reports without installing COCO.
@@ -220,9 +224,12 @@ for each row, without a variable index into the pair. Mixed or larger
 spans retain the full-width path. Observations, costs and keys remain
 128-bit values.
 
-The [native harness](../overhead.rs) replays ten recorded Weierstrass
-cost streams and evaluates ten live shifted quadratics. Before timing
-it checks identical proposals and costs through call 256. We pooled
+The table reports the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark replayed ten recorded Weierstrass cost streams and
+evaluated ten live shifted quadratics. Before timing it checked
+identical proposals and costs through call 256. We pooled
 [six](overhead.csv.gz) [runs](overhead-repeat.csv.gz)
 ([3](overhead-3.csv.gz), [4](overhead-4.csv.gz), [5](overhead-5.csv.gz),
 [6](overhead-6.csv.gz)). Each entry is the median updated-to-previous

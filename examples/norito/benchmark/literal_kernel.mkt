@@ -1,0 +1,87 @@
+// Timed specialization of the Norito literal API. The public functions
+// run before timing on short inputs. For the long controls --source-check
+// groups recursive model calls so the seed can evaluate every invariant.
+pub fn observe(data: &[u8]) {
+    assert false;
+}
+
+fn native_valid(data: &[u8]) -> bool {
+    assert false;
+    false
+}
+
+fn accelerated() -> bool {
+    assert false;
+    false
+}
+
+fn native_crc(data: &[u8]) -> u16 {
+    assert false;
+    0
+}
+
+fn checksum(data: &[u8]) -> u16 {
+    if accelerated() { return native_crc(&data); }
+    // Same per-bit recurrence as literal::prefix_crc. The source build
+    // keeps the native UTF-8 validator and only changes this dispatch.
+    let mut crc = 0xffffu16;
+    for i in 0usize..data.len() {
+        crc ^= (data[i] as u16) << 8;
+        for bit in 0usize..8 {
+            let high = (crc & 0x8000) != 0;
+            crc = crc <<% 1;
+            if high { crc ^= 0x1021; }
+        }
+    }
+    crc
+}
+
+fn digit(crc: u16, index: usize) -> u8 {
+    let shift = ((3 - index) * 4) as u32;
+    let nibble = ((crc >> shift) & 15) as u8;
+    if nibble < 10 { 48 + nibble } else { 55 + nibble }
+}
+
+pub fn format_literal(out: &mut [u8], tag: &[u8], body: &[u8]) -> usize {
+    if out.len() < 6 || tag.len() > out.len() - 6 || body.len() > out.len() - 6 - tag.len() {
+        return 0;
+    }
+    if !native_valid(&tag) || !native_valid(&body) { return 0; }
+    let start = tag.len() + 1;
+    let end = start + body.len();
+    for i in 0usize..tag.len() { out[i] = tag[i]; }
+    out[tag.len()] = 58;
+    for i in 0usize..body.len() { out[start+i] = body[i]; }
+    let crc = checksum(&out[0..end]);
+    out[end] = 35;
+    for i in 0usize..4 { out[end+1+i] = digit(crc, i); }
+    end + 5
+}
+
+pub fn parse_literal(tag: &[u8], data: &[u8]) -> u64 {
+    if data.len() < 7 || tag.len() > data.len() - 7 { return 0; }
+    let end = data.len() - 5;
+    if end > 4294967295 || data[tag.len()] != 58 || data[end] != 35 { return 0; }
+    for i in 0usize..tag.len() {
+        if data[i] != tag[i] { return 0; }
+    }
+    if !native_valid(&data[0..end]) { return 0; }
+    let crc = checksum(&data[0..end]);
+    for i in 0usize..4 {
+        if data[end+1+i] != digit(crc, i) { return 0; }
+    }
+    ((tag.len()+1) as u64) << 32 | (end as u64)
+}
+
+#[test]
+fn wire_boundaries() {
+    assert checksum(b"123456789") == 0x29b1;
+    let mut out = [99u8; 10];
+    assert format_literal(&mut out, b"x", b"6") == 8;
+    assert out == b"x:6#01FEcc";
+    assert format_literal(&mut out, b"\xff", b"6") == 0;
+    assert out == b"x:6#01FEcc";
+    assert parse_literal(b"x", b"x:6#01fe") == 0;
+    assert parse_literal(b"x", b"x:#0BE6") == 0;
+    assert parse_literal(b"k", b"k:\xff#53A8") == 0;
+}

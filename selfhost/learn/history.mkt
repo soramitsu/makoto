@@ -1,0 +1,321 @@
+// Coordinate histories are flat, row-major u128 slices. The visited table
+// stores one-based row numbers so that neither keys nor points need copying.
+// The mutable proposal uses a low/high word pair per coordinate.
+
+pub fn word(rng: &mut [u64]) -> u64 {
+    let state = rng[0] +% 0x9e3779b97f4a7c15;
+    rng[0] = state;
+    let a = (state ^ (state >> 30)) *% 0xbf58476d1ce4e5b9;
+    let b = (a ^ (a >> 27)) *% 0x94d049bb133111eb;
+    b ^ (b >> 31)
+}
+
+pub fn perturb(spans: &[u128], points: &[u128], best: usize, rng: &mut [u64],
+               subset: bool, out: &mut [u64]) {
+    let start = best * spans.len();
+    for j in 0usize..spans.len() {
+        if subset && (word(&mut rng) & 1) == 0 {
+            point::set(&mut out, j, points[start+j]);
+        } else {
+            let hi = word(&mut rng);
+            let bits = ((hi as u128) << 64) | (word(&mut rng) as u128);
+            let value = if spans[j] == u128::MAX { bits } else { bits % (spans[j] + 1) };
+            point::set(&mut out, j, value);
+        }
+    }
+}
+
+fn term(j: usize, value: u128) -> u128 {
+    value *% ((2*j + 1) as u128)
+}
+
+pub fn weighted(x: &[u64]) -> u128 {
+    let mut key = 0u128;
+    for j in 0usize..x.len()/2 {
+        key = key +% term(j, point::get(&x, j));
+    }
+    key
+}
+
+pub fn bucket(key: u128, size: usize) -> usize {
+    let hi = (key >> 64) as u64;
+    let folded = (key as% u64) ^ (hi <<% 23) ^ (hi >> 41);
+    let mixed = folded *% 0x9e3779b97f4a7c15;
+    // For a power-of-two size the high product gives exactly the top log2(size) bits.
+    (((mixed as u128) * (size as u128)) >> 64) as usize
+}
+
+pub fn same(points: &[u128], row: usize, x: &[u64]) -> bool {
+    let width = x.len()/2;
+    let start = row*width;
+    for j in 0usize..width {
+        if points[start+j] != point::get(&x, j) { return false; }
+    }
+    true
+}
+
+// Triangular displacements visit every bucket in a power-of-two table.
+// The key can wrap or collide, so always compare the original coordinates.
+fn locate(points: &[u128], slots: &[usize], x: &[u64], key: u128) -> usize {
+    let mut slot = bucket(key, slots.len());
+    for i in 0usize..slots.len() {
+        let stored = slots[slot];
+        if stored == 0 || same(&points, stored - 1, &x) { return slot; }
+        slot = (slot + (i + 1)) & (slots.len() - 1);
+    }
+    assert false;
+    0
+}
+
+pub fn contains(points: &[u128], slots: &[usize], x: &[u64]) -> bool {
+    if slots.len() == 0 { return false; }
+    let slot = locate(&points, &slots, &x, weighted(&x));
+    slots[slot] != 0
+}
+
+fn grow(points: &[u128], width: usize, slots: &mut Vec<usize>) uses alloc {
+    let size = if slots.len() == 0 { 8usize } else { 2*slots.len() };
+    let added = size - slots.len();
+    assert vec_try_reserve(&mut slots, added);
+    for i in 0usize..slots.len() { slots[i] = 0; }
+    for i in slots.len()..size { vec_push(&mut slots, 0usize); }
+    for row in 0usize..points.len()/width {
+        let mut key = 0u128;
+        for j in 0usize..width { key = key +% term(j, points[row*width+j]); }
+        let mut slot = bucket(key, size);
+        for i in 0usize..size {
+            if slots[slot] == 0 { break; }
+            slot = (slot + (i + 1)) & (size - 1);
+        }
+        slots[slot] = row + 1;
+    }
+}
+
+// Insert immediately before appending the confirmed point. Grow only for
+// distinct inputs and maintain a maximum load of one half.
+pub fn insert(points: &[u128], slots: &mut Vec<usize>, x: &[u64]) -> bool uses alloc {
+    let width = x.len()/2;
+    assert width > 0 && x.len() % 2 == 0 && points.len() % width == 0;
+    let count = points.len()/width;
+    let key = weighted(&x);
+    let mut slot = 0usize;
+    if slots.len() != 0 {
+        slot = locate(&points, &slots, &x, key);
+        if slots[slot] != 0 { return false; }
+    }
+    if count == slots.len()/2 {
+        grow(&points, width, &mut slots);
+        slot = locate(&points, &slots, &x, key);
+    }
+    slots[slot] = count + 1;
+    true
+}
+
+pub fn gap(x: u128, y: u128) -> u128 {
+    if x < y { y - x } else { x - y }
+}
+
+// Normalize after subtraction. Consecutive full-width coordinates or costs
+// can round to identical binary64 values before their difference is taken.
+pub fn squared_gap(x: u128, y: u128, span: u128) -> u64 {
+    let scale = if span == 0 { 1u128 } else { span };
+    let d = real::div(real::mag(gap(x, y)), real::mag(scale));
+    real::mul(d, d)
+}
+
+fn distance(spans: &[u128], a: &[u128], b: &[u128]) -> u64 {
+    let mut sum = 0u64;
+    for j in 0usize..spans.len() {
+        sum = real::add(sum, squared_gap(a[j], b[j], spans[j]));
+    }
+    real::div(sum, real::f(spans.len()))
+}
+
+pub fn priority(dist: u64, value: u128, low: u128, high: u128, explore_only: bool) -> u64 {
+    let reward = real::mul(0x3fe0000000000000, real::sqrt(dist));
+    if explore_only || low == high { return reward; }
+    real::sub(reward, real::div(real::mag(value - low), real::mag(high - low)))
+}
+
+struct Neighbor { index: usize, dist: u64 }
+
+pub fn window(count: usize) -> usize {
+    if count > 64 { count - 64 } else { 0 }
+}
+
+// For a proposal exclude all but the most recent 64 rows and the incumbent.
+// A prediction passes start=0 to use every observation, earliest ties first.
+fn nearest(spans: &[u128], points: &[u128], input: &[u128], start: usize, best: usize) -> Neighbor {
+    let width = spans.len();
+    let count = points.len()/width;
+    let mut selected = if best < start { best } else { start };
+    let i = selected*width;
+    let mut dist = distance(&spans, &points[i..i+width], &input);
+    let next = if best < start { start } else { start + 1 };
+    for row in next..count {
+        let base = row*width;
+        let d = distance(&spans, &points[base..base+width], &input);
+        if d < dist {
+            selected = row;
+            dist = d;
+        }
+    }
+    Neighbor { index: selected, dist: dist }
+}
+
+pub fn predict(spans: &[u128], points: &[u128], costs: &[u128], input: &[u128]) -> Option<u128> {
+    if spans.len() == 0 || input.len() != spans.len() || costs.len() == 0 ||
+       points.len() % spans.len() != 0 || points.len()/spans.len() != costs.len() {
+        return None;
+    }
+    let picked = nearest(&spans, &points, &input, 0, 0);
+    Some(costs[picked.index])
+}
+
+pub fn explore(spans: &[u128], points: &[u128], costs: &[u128], best: usize, high: u128,
+               rng: &mut [u64], out: &mut [u64]) -> bool uses alloc {
+    let mut input: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut input, spans.len());
+    for j in 0usize..spans.len() { vec_push(&mut input, 0u128); }
+    let mut trial: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut trial, out.len());
+    for i in 0usize..out.len() { vec_push(&mut trial, 0u64); }
+    let start = window(costs.len());
+    let mut chosen = false;
+    let mut top = 0u64;
+    for i in 0usize..8 {
+        perturb(&spans, &points, best, &mut rng, i % 2 == 1, &mut trial);
+        for j in 0usize..spans.len() { input[j] = point::get(&trial, j); }
+        let found = nearest(&spans, &points, &input, start, best);
+        if found.dist != 0 {
+            let score = priority(found.dist, costs[found.index], costs[best], high, costs.len() % 16 == 0);
+            if !chosen || real::gt(score, top) {
+                chosen = true;
+                top = score;
+                for j in 0usize..out.len() { out[j] = trial[j]; }
+            }
+        }
+    }
+    chosen
+}
+
+#[test]
+fn same_key_across_growth() uses alloc {
+    // Weighted sum 987 lands in the last slot up through capacity 1024.
+    assert bucket(987, 1024) == 1023;
+    let mut rows: Vec<u128> = vec_new();
+    let mut slots: Vec<usize> = vec_new();
+    let mut x = [0u64; 4];
+    assert vec_try_reserve(&mut rows, 514);
+    for i in 0usize..257 {
+        let b = 988 + (i as u128);
+        let a = 987u128 -% (3 * b);
+        point::set(&mut x, 0, a);
+        point::set(&mut x, 1, b);
+        assert weighted(&x) == 987;
+        assert !contains(&rows, &slots, &x);
+        assert insert(&rows, &mut slots, &x);
+        vec_push(&mut rows, a);
+        vec_push(&mut rows, b);
+        let before = slots.len();
+        assert !insert(&rows, &mut slots, &x);
+        assert slots.len() == before;
+    }
+    assert slots.len() == 1024;
+    for i in 0usize..257 {
+        point::copy(&rows, 256-i, &mut x);
+        assert contains(&rows, &slots, &x);
+        assert !insert(&rows, &mut slots, &x);
+    }
+    point::set(&mut x, 0, 987);
+    point::set(&mut x, 1, 0);
+    assert !contains(&rows, &slots, &x);
+}
+
+#[test]
+fn different_keys_same_bucket() uses alloc {
+    let mut rows: Vec<u128> = vec_new();
+    let mut slots: Vec<usize> = vec_new();
+    let mut x = [0u64; 2];
+    assert vec_try_reserve(&mut rows, 257);
+    for i in 0usize..258 {
+        let hi = (i as u64) *% 0x3141592653589793;
+        x[0] = (hi <<% 23) | (hi >> 41);
+        x[1] = hi;
+        assert bucket(weighted(&x), 1024) == 0;
+        assert !contains(&rows, &slots, &x);
+        if i < 257 {
+            assert insert(&rows, &mut slots, &x);
+            vec_push(&mut rows, point::get(&x, 0));
+        }
+    }
+    for i in 0usize..257 {
+        point::copy(&rows, i, &mut x);
+        assert contains(&rows, &slots, &x);
+        assert !insert(&rows, &mut slots, &x);
+    }
+}
+
+#[test]
+fn nearest_across_window() uses alloc {
+    let mut data: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut data, 151);
+    for i in 0usize..151 { vec_push(&mut data, i as u128); }
+    for i in 0usize..150 {
+        let estimate = predict(&data[150..151], &data[0..150], &data[1..151], &data[i..i+1]);
+        assert estimate == Some((i as u128) + 1);
+    }
+    assert predict(&data[150..151], &data[0..150], &data[1..151], &data[0..2]) == None;
+    assert predict(&data[0..0], &data[0..0], &data[0..0], &data[0..0]) == None;
+    let start = window(150);
+    assert start == 86;
+    let older = nearest(&data[150..151], &data[0..150], &data[0..1], start, 3);
+    let recent = nearest(&data[150..151], &data[0..150], &data[0..1], start, 88);
+    assert older.index == 3 && recent.index == 86;
+}
+
+#[test]
+fn all_trials_already_measured() uses alloc {
+    let mut rows: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut rows, 2);
+    vec_push(&mut rows, 0u128);
+    vec_push(&mut rows, 1u128);
+    let mut rng = [0x6d616b6f746fu64];
+    let mut x = [0u64; 2];
+    assert !explore(&rows[1..2], &rows, &rows, 0, 1, &mut rng, &mut x);
+}
+
+#[test]
+fn seeded_proposals() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 3);
+    vec_push(&mut spans, 0u128);
+    vec_push(&mut spans, 9u128);
+    vec_push(&mut spans, u128::MAX);
+    let mut points: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut points, 9);
+    let rows = [0u128, 7, 23, 0, 3, u128::MAX, 0, 0, 0];
+    for i in 0usize..9 { vec_push(&mut points, rows[i]); }
+    let mut rng = [0x6d616b6f746fu64];
+    let mut x = [0u64; 6];
+    perturb(&spans, &points, 0, &mut rng, true, &mut x);
+    assert same(&points, 0, &x);
+    perturb(&spans, &points, 0, &mut rng, true, &mut x);
+    assert x == [0u64, 0, 5, 0, 23, 0];
+    perturb(&spans, &points, 0, &mut rng, false, &mut x);
+    assert x == [0u64, 0, 9, 0, 0x7fa0f854ebd30897, 0x7f495bdefdb06a5c];
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut costs, 3);
+    vec_push(&mut costs, 1u128);
+    vec_push(&mut costs, 5u128);
+    vec_push(&mut costs, 2u128);
+    rng[0] = 0x6d616b6f746f;
+    assert explore(&spans, &points, &costs, 0, 5, &mut rng, &mut x);
+    assert x == [0u64, 0, 8, 0, 0x97db2cd40bc62f5b, 0x7fa0f854ebd30897];
+    costs[0] = u128::MAX;
+    costs[1] = u128::MAX - 2;
+    costs[2] = u128::MAX - 1;
+    rng[0] = 0x6d616b6f746f;
+    assert explore(&spans, &points, &costs, 1, u128::MAX, &mut rng, &mut x);
+    assert x == [0u64, 0, 7, 0, 0x58ed088a45ea8353, 0xad41c65df66410bc];
+}

@@ -141,11 +141,14 @@ so they can be tracked separately from the six on unseen cases.
 
 ## Time to return a solution
 
-The [direct test](../target_time.sh) supplies the 50% ceiling to
-[Learn's native API](../plateau/target.rs). It checks the exact
-termination count and includes evaluating the objective, returning
-and dropping the model. Each version warmed up once per case, then
-ran 16 pairs in alternating order. The [first run](target.csv.gz)
+The archived experiment passed the 50% ceiling to the Rust optimizer.
+The [timing script](../target_time.sh) now collects new measurements
+with the [Makoto solver](../coco/solver.mkt) and
+`--study turns --previous plateau --current turns`.
+
+The test checked the exact termination count and timed objective
+evaluation, return and model destruction. Each version warmed up once
+per case, then ran 16 pairs in alternating order. The [first run](target.csv.gz)
 was nearly tied on 1379, so we [repeated the entire test](target-repeat.csv.gz).
 The two blocks ran under different loads on the shared host. The
 columns in milliseconds show the median for each version in each
@@ -196,10 +199,13 @@ the sign decision across hundreds of axes. A strict magnitude check
 keeps both signs representable. The wider arithmetic path, 128-bit
 coordinates and costs, and objective calls are unchanged.
 
-The [native benchmark](../overhead.rs) verifies identical proposals
-and costs through 256 calls on ten recorded cost streams and ten live
-shifted quadratics. It alternates versions every five searches. Each
-cell below is the median of 2,880 paired time ratios across
+The table reports the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark verified identical proposals and costs through 256 calls
+on ten recorded cost streams and ten live shifted quadratics.
+It alternated versions every five searches. Each cell below is
+the median of 2,880 paired time ratios across
 [six](overhead.csv.gz) [runs](overhead-repeat.csv.gz)
 ([3](overhead-3.csv.gz), [4](overhead-4.csv.gz), [5](overhead-5.csv.gz),
 [6](overhead-6.csv.gz)). Ratios below one favor the update.

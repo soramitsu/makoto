@@ -21,12 +21,12 @@ patch -d "$src" -p1 < reconsider/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < crossing/previous.patch
 
-# Keep the historical data and the target timing bridge beside the audit.
+# Stage the historical data and measurement scripts beside the audit.
 cp *.rs "$runner/"
 ./stage-results.sh "$runner/"
 cp -R fourlate ninth "$runner/"
 mkdir "$runner/crossing"
-cp crossing/*.patch "$runner/crossing/"
+cp crossing/{long,loose,previous}.patch "$runner/crossing/"
 cd "$runner"
 
 run_pair() {
@@ -36,7 +36,7 @@ run_pair() {
 }
 
 # Different sign cycles can tie at the first target yet diverge afterwards.
-for pilot in long loose initial
+for pilot in long loose
 do
     cp -R "$work/current" "$work/$pilot"
     patch -d "$work/$pilot/crates/makoto-learn/src" -p1 < "crossing/$pilot.patch"
@@ -73,7 +73,7 @@ run_pair other-new --workers 3 --scaled --dimensions 640 --functions $(seq 1 15)
 run_pair replay640 --workers 1 --repeats 16 --dimensions 640 --functions 16 --instances 2506 2527 2550 2554
 for suffix in "" "-repeat"
 do
-    sh target_time.sh --study crossing --pairs 16 --previous "$old" --current "$src" --out "$work/target$suffix.csv"
+    sh target_time.sh --study crossing --pairs 16 --previous fourlate --current crossing --out "$work/target$suffix.csv"
     run_pair "short$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 2601 2650)
     run_pair "sphere$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 2601 2650)
 done
@@ -91,17 +91,17 @@ do
     fi
     for suffix in "" "-repeat" "-3" "-4" "-5" "-6"
     do
-        ./overhead.sh --previous "$old" --short-batches $flag --out "$work/overhead$layout$suffix.csv"
+        ./overhead.sh --previous fourlate --current crossing --short-batches $flag --out "$work/overhead$layout$suffix.csv"
     done
     for suffix in "" "-repeat" "-3"
     do
-        ./overhead.sh --previous "$old" --short-batches $flag --vary-dimensions --out "$work/vary$layout$suffix.csv"
-        ./overhead.sh --previous "$old" --short-batches $flag --collide-dimensions --out "$work/cold$layout$suffix.csv"
-        ./overhead.sh --previous "$old" --short-batches $flag --evict-dimensions --out "$work/pressure$layout$suffix.csv"
-        ./overhead.sh --previous "$old" --short-batches $flag --overflow-dimensions --out "$work/overflow$layout$suffix.csv"
-        (cd "$work/initial/examples/learn-minimize/scaling" &&
-            ./overhead.sh --previous "$old" --short-batches $flag --evict-dimensions --out "$work/initial-pressure$layout$suffix.csv")
+        ./overhead.sh --previous fourlate --current crossing --short-batches $flag --vary-dimensions --out "$work/vary$layout$suffix.csv"
+        ./overhead.sh --previous fourlate --current crossing --short-batches $flag --collide-dimensions --out "$work/cold$layout$suffix.csv"
+        ./overhead.sh --previous fourlate --current crossing --short-batches $flag --evict-dimensions --out "$work/pressure$layout$suffix.csv"
+        ./overhead.sh --previous fourlate --current crossing --short-batches $flag --overflow-dimensions --out "$work/overflow$layout$suffix.csv"
+        ./overhead.sh --previous fourlate --current crossing-initial --short-batches $flag --evict-dimensions \
+            --out "$work/initial-pressure$layout$suffix.csv"
     done
 done
-./overhead.sh --previous "$old" --check-inputs
+./overhead.sh --previous fourlate --check-inputs
 ./study.sh crossing "$work" --replay "$old"

@@ -374,6 +374,16 @@ at every evaluation. The [study runner](reconsider_trials.sh) reads the
 historical studies. Both reuse the worker pool across cases. A worker
 returns a complete validated case before its rows are appended to the file.
 
+For the six studies from Reconsider through Ridge6, the
+[path and timing drivers](studies/README.md#historical-path-replay)
+select the historical search policies by name. They use the self-hosted
+Makoto compiler. Path replay can read cached cost vectors or collect
+fresh COCO measurements.
+
+The [target timer](studies/README.md#timing-searches-with-a-cost-ceiling)
+builds two Makoto search libraries from named policies. It checks the
+signed evaluation counts against each study's recorded first hits.
+
 The [runner](benchmark.sh) compiles the [Learn library](../../../crates/makoto-learn/src/minimize.rs)
 through a [Rust adapter](bridge.rs) and uses external objectives.
 The CLI still limits numeric inputs to 256 coordinates and the budget
@@ -482,7 +492,7 @@ sums for the first three queries using the fact that the first N odd
 integers sum to N². The all-zero corner always has key zero. The hash
 table still checks full inputs before rejecting duplicates.
 
-**Rust timing.** [The launcher](overhead.sh) builds a [Makoto driver](overhead/src/main.mkt)
+**Paired timing.** [The launcher](overhead.sh) builds a [Makoto driver](overhead/src/main.mkt)
 that schedules ten COCO searches and packs their 2,560 objectives into
 little-endian Q48 costs. The [callback](coco/trial.hpp) loads the previous
 solver and records the raw observations. Before publishing a CSV the driver
@@ -490,12 +500,14 @@ checks every workload, budget, batch size, repeat number and measured time.
 [The standalone test](overhead/test.sh) exercises the conversion and archived
 trials without COCO.
 
-The [Rust benchmark](overhead.rs) checks every
+The [Makoto benchmark](overhead/measure.mkt) checks every
 proposal and measured cost through call 256 against the previous
 solver before timing. Recorded costs come from Weierstrass instances
 11–15 at each size. The live quadratic uses a weighted sum of squared
 differences from five fixed shifts on the same 48-bit grid. The timer
-includes model construction and destruction.
+includes model construction and destruction. Run the [paired checks](studies/README.md#paired-timings)
+directly from this checkout. Fresh Makoto measurements have their own
+baseline. The following ratios describe the original Rust builds.
 
 Each cell gives two median ratios of new time to previous time.
 The first pools 48 alternating pairs of 50 searches from the
@@ -909,9 +921,9 @@ do
         ./paired.sh --previous "$old" --workers 1 --budget 128 --repeats 24 --dimensions 320 640 --functions "$function_id" --instances $(seq 1001 1050) --out "$work/$objective$suffix.csv"
         ./paired.sh --previous "$old" --previous-runtime --workers 1 --budget 128 --repeats 24 --dimensions 320 640 --functions "$function_id" --instances $(seq 1001 1050) --out "$work/runtime-$objective$suffix.csv"
     done
-    ./overhead.sh --previous "$old" --out "$work/overhead$suffix.csv"
+    ./overhead.sh --previous blended --current retraced --out "$work/overhead$suffix.csv"
 done
-./overhead.sh --previous "$old" --short-batches --out "$work/overhead-short.csv"
+./overhead.sh --previous blended --current retraced --short-batches --out "$work/overhead-short.csv"
 ./compare.sh --replay-times "$work/replay-times.csv" --paired "$work/paired.csv" --weierstrass "$work/weierstrass.csv" --validation "$work/validation.csv" --holdout "$work/holdout.csv" --audit "$work/audit.csv" --fresh "$work/fresh.csv" --fresh-fixed "$work/fresh-fixed.csv" \
     --weierstrass-serial "$work/weierstrass-serial.csv" \
     --short "$work/short.csv" --short-repeat "$work/short-repeat.csv" --sphere "$work/sphere.csv" --sphere-repeat "$work/sphere-repeat.csv" \

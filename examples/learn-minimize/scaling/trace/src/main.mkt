@@ -3,11 +3,16 @@
 // elapsed nanoseconds. The final matrix has one row of Q48 inputs per call.
 // Only the objective and proposal fields participate in untimed comparisons.
 mod display;
+mod measure;
 mod probes;
 use display::integer;
 use display::decimal;
 use display::rounded;
 use display::rounded_ratio;
+use measure::finite;
+use measure::less;
+use measure::payload;
+use measure::progress;
 use probes::low;
 use probes::high;
 use probes::peak;
@@ -42,7 +47,6 @@ use std::little_endian::load64;
 use std::sha256::hex;
 
 const GRID: u64 = 281474976710655;
-const SIGN: u64 = 0x8000000000000000;
 const INF: u64 = 0x7ff0000000000000;
 const ONE: u64 = 0x3ff0000000000000;
 
@@ -68,17 +72,6 @@ fn cell(x: u64)
 {
     print_uint(x);
     print_str(",");
-}
-
-fn finite(bits: u64) -> bool {
-    (bits & 0x7fffffffffffffff) < INF
-}
-
-fn less(a: u64, b: u64) -> bool {
-    if (a | b) & 0x7fffffffffffffff == 0 {
-        return false;
-    }
-    if a >= SIGN { a > b } else { b < SIGN && a < b }
 }
 
 fn signed(data: &[u8]) -> Option<i128> {
@@ -336,47 +329,6 @@ fn different(a: &[u8], b: &[u8], d: usize, cap: usize, i: usize, j: usize) -> bo
     !equal(&a[l..l + d * 8], &b[r..r + d * 8])
 }
 
-// Match NumPy minimum.accumulate and the benchmark's binary64 division.
-fn progress(
-    data: &[u8],
-    stride: usize,
-    cap: usize,
-    opt: u64,
-    gaps: &mut [u64; 4096],
-    hits: &mut [u64; 3],
-) -> Option<u64> {
-    if cap == 0 || cap > 4096 || (stride != 8 && stride != 16) || data.len() < stride * cap {
-        return None;
-    }
-    let mut best = load64(&data, 0);
-    if !finite(best) || !finite(opt) || !less(opt, best) {
-        return None;
-    }
-    let denom = sub(best, opt)?;
-    let targets = [0x3fe0000000000000u64, 0x3fb999999999999a, 0x3f847ae147ae147b];
-    let mut gap = ONE;
-    for i in 0usize..cap {
-        if i >= 4096 || stride > 16 {
-            return None;
-        }
-        let v = load64(&data, i * stride);
-        if !finite(v) {
-            return None;
-        }
-        if !less(best, v) {
-            best = v;
-            gap = div(sub(best, opt)?, denom)?;
-        }
-        gaps[i] = gap;
-        for j in 0usize..3 {
-            if hits[j] == 0 && !less(targets[j], gap) {
-                hits[j] = (i + 1) as u64;
-            }
-        }
-    }
-    Some(best)
-}
-
 fn verify(row: &Row, data: &[u8], stride: usize, gaps: &mut [u64; 4096]) -> bool {
     let mut hits = [0u64; 3];
     let ans = progress(&data, stride, row.cap, row.opt, &mut gaps, &mut hits);
@@ -542,8 +494,7 @@ fn screen_plan(first: u64, count: u64, cap: u64) -> Option<u64>
     Some(count)
 }
 
-// Feed only the old path its measured inputs. The Rust bridge stops before
-// assigning any measured cost to a different point on the new path.
+// The path comparison stops before assigning a measured cost to a different point.
 fn word(n: u64)
     uses io
 {
@@ -554,7 +505,7 @@ fn word(n: u64)
     print_bytes(&bytes);
 }
 
-fn cached(d: usize, id: u64, cap: usize) -> Option<Vec<u8>>
+fn cached(d: usize, id: u64) -> Option<Vec<u8>>
     uses fs, alloc
 {
     let mut path: Vec<u8> = vec_new();
@@ -563,43 +514,14 @@ fn cached(d: usize, id: u64, cap: usize) -> Option<Vec<u8>>
     let c = append(&mut path, b"_");
     let e = append_decimal(&mut path, id);
     let g = append(&mut path, b".npy");
-    if !(a && b && c && e && g) || cap > 4096 {
+    if !(a && b && c && e && g) {
         return None;
     }
-    let raw = file(&path)?;
-    if raw.len() < 10 || !equal(&raw[0..6], b"\x93NUMPY") || raw[7] != 0 {
-        return None;
+    // A v2/v3 header plus its preamble and at most 2,048 binary64 costs.
+    match read(&path, 81932) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
     }
-    let mut start = 10usize;
-    let mut len = (raw[8] as usize) + (raw[9] as usize) * 256;
-    if raw[6] == 2 || raw[6] == 3 {
-        if raw.len() < 12 {
-            return None;
-        }
-        start = 12;
-        len += (raw[10] as usize) * 65536 + (raw[11] as usize) * 16777216;
-    } else if raw[6] != 1 {
-        return None;
-    }
-    if len > 65536 || start > 12 || start + len + cap * 8 != raw.len() {
-        return None;
-    }
-    let end = start + len;
-    if end < start || end > raw.len() {
-        return None;
-    }
-    let mut shape: Vec<u8> = vec_new();
-    let ok1 = append(&mut shape, b"'shape': (");
-    let ok2 = append_decimal(&mut shape, cap as u64);
-    let ok3 = append(&mut shape, b",)");
-    if !ok1
-        || !ok2
-        || !ok3
-        || find(&raw[start..end], b"'descr': '<f8'", 0) >= len
-        || find(&raw[start..end], &shape, 0) >= len {
-        return None;
-    }
-    Some(raw)
 }
 
 fn emit_trace(row: &Row, data: &[u8]) -> bool
@@ -641,11 +563,12 @@ fn path_jobs(rows: &[u8], values: &[u8], changes: &[u8], mode: u64) -> Option<u6
         if mode == 5 {
             task(row.d, row.f, row.id, row.seed, row.cap);
         } else if mode == 7 {
-            let bytes = cached(row.d, row.id, row.cap)?;
-            if len > bytes.len() {
+            let bytes = cached(row.d, row.id)?;
+            let start = payload(&bytes, row.cap)?;
+            if start > bytes.len() || bytes.len()-start != len {
                 return None;
             }
-            let ok = emit_trace(&row, &bytes[bytes.len() - len..bytes.len()]);
+            let ok = emit_trace(&row, &bytes[start..bytes.len()]);
             if !ok {
                 return None;
             }
@@ -2194,7 +2117,7 @@ fn diagnose(mode: u64, plan: bool) -> Option<u64>
 }
 
 // The host supplies files in a private directory. Modes 1–4 handle screens,
-// 5–8 stream earlier measurements to the Rust path comparator, and 9–13
+// 5–8 stream earlier measurements to the path comparator, and 9–13
 // check selected live study pairs. Modes 14 and 15 plan and score the
 // historical diagnostic runs in the same problem order.
 fn run() -> Option<u64>

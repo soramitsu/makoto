@@ -6,10 +6,9 @@ here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/prepared-timings.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cp -R "$here/src" "$here/Kamotsu.toml" "$tmp/"
-"${KAMOTSU:-kamotsu}" --package "$tmp" build
+sh "$here/build.sh" "$tmp" "$@"
 cd "$tmp"
-check=./target/debug/prepared_timings
+check=./check
 sha() { shasum -a 256 < "$1" | cut -d ' ' -f 1; }
 echo binary > binary
 cp binary adapter
@@ -60,7 +59,8 @@ jq -n --slurpfile p proof --arg csv "$(sha "$csv")" --arg public "$(sha public)"
      one_call:$route,three_call:$route}' > base
 cp base timing
 "$check" 1 1 > report
-jq -e '.measurements.one_call.cpu.median_ties == 26 and .measurements.three_call.wall.pair_losses == 26' report >/dev/null
+jq -e '.rust == "reference" and (has("makoto_reference") | not) and
+    .measurements.one_call.cpu.median_ties == 26 and .measurements.three_call.wall.pair_losses == 26' report >/dev/null
 reject() {
     code=0
     "$check" 1 1 > report 2>/dev/null || code=$?
@@ -78,4 +78,78 @@ for mutation in '2d' '2s/true/false/' '2s/,41,/,42,/' '2s/,4,2,0$/,NaN,2,0/'; do
     jq --arg sha "$(sha "$csv")" '.one_call.files["process-0.csv"] = $sha' base > timing
     reject
 done
+
+# These are the archived sums for the fixed 16-string sequence. Preserve
+# both clocks and the deliberately synthetic ties and losses above.
+cp three-call/process-0.csv archived.csv
+awk -F, '
+    BEGIN {
+        OFS=","
+        split("22250000 14171875 30687500 25297376 29884516 22873228 16577424 32666327 16312672 4241362 1033718 260096 54784", a, " ")
+        split("22250000 30812500 16062500 25191780 24431897 35377896 33154848 32666321 12596936 4241362 1033718 260614 59392", m, " ")
+    }
+    NR==1 { gsub("rust_", "reference_"); print; next }
+    { i=1+int((NR-2)/6); $13=$5=="ASCII" ? a[i] : m[i]; print }
+' archived.csv > modern.csv
+cp modern.csv "$csv"
+cp modern.csv three-call/process-0.csv
+original=three-call/original-report.json
+cp driver driver.input
+cp consumer crc_reference.mkt
+jq -n --arg csv "$(sha modern.csv)" --arg image "$(sha three-call.dylib)" --arg build "$(sha public)" \
+    --arg seed "$(sha binary)" --arg input "$(sha driver)" --arg crc "$(sha consumer)" '
+    {makoto_reference:{kind:"makoto",seed_sha256:$seed,driver_input_sha256:$input,crc_source_sha256:$crc},
+     image_sha256:$image,native_build_receipt_sha256:$build,sanitized:false,
+     samples:[{sha256:$csv}],processes:1,pairs_per_process:3}' > original
+cp original "$original"
+jq --slurpfile other original --arg digest "$(sha original)" '
+    del(.rust_reference) | .makoto_reference=$other[0].makoto_reference | .sanitized=false |
+    .three_call_receipt_sha256=$digest |
+    (.one_call,.three_call) |= (
+        .files["process-0.csv"]=$other[0].samples[0].sha256 |
+        (.cases[] | .cpu,.wall) |= (.reference_ns=.rust_ns | del(.rust_ns))
+    )' base > modern
+cp modern timing
+"$check" 1 1 > report
+jq -e --slurpfile other original '
+    .makoto_reference == $other[0].makoto_reference and .sanitized==false and (has("rust") | not) and
+    .measurements.one_call.cpu.median_ties == 26 and .measurements.three_call.wall.pair_losses == 26' report >/dev/null
+for mutation in '.rust_reference = "reference"' 'del(.makoto_reference)' \
+    '.three_call_receipt_sha256 = .public_build_sha256' '.reference_receipt_sha256 = .public_build_sha256' \
+    '.one_call.cases["0:ASCII"].cpu.reference_ns = 1' \
+    '.three_call.cases["0:ASCII"].wall |= (.rust_ns=.reference_ns | del(.reference_ns))'; do
+    jq "$mutation" modern > timing
+    reject
+done
+for mutation in '.makoto_reference.kind="other"' '.makoto_reference.seed_sha256=("z"*64)' \
+    '.makoto_reference.driver_input_sha256="ab"' 'del(.makoto_reference.crc_source_sha256)'; do
+    jq "$mutation" original > "$original"
+    jq --slurpfile other "$original" --arg digest "$(sha "$original")" \
+        '.makoto_reference=$other[0].makoto_reference | .three_call_receipt_sha256=$digest' modern > timing
+    reject
+done
+for mutation in '.makoto_reference.seed_sha256=.image_sha256' '.image_sha256=.native_build_receipt_sha256' \
+    '.native_build_receipt_sha256=.image_sha256' '.samples[0].sha256=.image_sha256' \
+    '.rust_reference="reference"' '.pairs_per_process=2' '.processes=2' '.sanitized=true'; do
+    jq "$mutation" original > "$original"
+    jq --arg digest "$(sha "$original")" '.three_call_receipt_sha256=$digest' modern > timing
+    reject
+done
+cp original "$original"
+cp modern timing
+for source in driver.input crc_reference.mkt; do
+    cp "$source" saved
+    printf x >> "$source"
+    reject
+    mv saved "$source"
+done
+for mutation in '1s/reference_/rust_/g' '2s/22250000$/0/'; do
+    sed "$mutation" modern.csv > "$csv"
+    jq --arg digest "$(sha "$csv")" '.one_call.files["process-0.csv"]=$digest' modern > timing
+    reject
+done
+cp archived.csv "$csv"
+cp modern.csv three-call/process-0.csv
+jq --arg digest "$(sha modern.csv)" '.three_call.files["process-0.csv"]=$digest' base > timing
+reject
 echo 'Prepared library measurement controls passed'

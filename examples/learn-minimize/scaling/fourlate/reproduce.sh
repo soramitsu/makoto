@@ -22,12 +22,12 @@ patch -d "$src" -p1 < crossing/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < fourlate/previous.patch
 
-# Keep the historical data and the target timing bridge beside the audit.
+# Stage the historical data and measurement scripts beside the audit.
 cp *.rs "$runner/"
 ./stage-results.sh "$runner/"
 cp -R ninth "$runner/"
 mkdir "$runner/fourlate"
-cp fourlate/broad.patch fourlate/early.patch fourlate/cache.patch "$runner/fourlate/"
+cp fourlate/broad.patch fourlate/early.patch "$runner/fourlate/"
 cd "$runner"
 
 run_pair() {
@@ -73,7 +73,7 @@ run_pair other-new --workers 3 --scaled --dimensions 640 --functions $(seq 1 15)
 run_pair replay640 --workers 1 --repeats 16 --dimensions 640 --functions 16 --instances 2409 2454 2457 2459
 for suffix in "" "-repeat"
 do
-    sh target_time.sh --study fourlate --pairs 16 --previous "$old" --current "$src" --out "$work/target$suffix.csv"
+    sh target_time.sh --study fourlate --pairs 16 --previous ninth --current fourlate --out "$work/target$suffix.csv"
     run_pair "short$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 2501 2550)
     run_pair "sphere$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 2501 2550)
 done
@@ -87,37 +87,28 @@ do
     fi
     for suffix in "" "-repeat" "-3" "-4" "-5" "-6"
     do
-        ./overhead.sh --previous "$old" --short-batches $flag --out "$work/overhead$layout$suffix.csv"
+        ./overhead.sh --previous ninth --current fourlate --short-batches $flag --out "$work/overhead$layout$suffix.csv"
     done
     for suffix in "" "-repeat" "-3"
     do
-        ./overhead.sh --previous "$old" --short-batches $flag --vary-dimensions --out "$work/vary$layout$suffix.csv"
-        ./overhead.sh --previous "$old" --short-batches $flag --collide-dimensions --out "$work/cold$layout$suffix.csv"
-        ./overhead.sh --previous "$old" --short-batches $flag --evict-dimensions --out "$work/pressure$layout$suffix.csv"
+        ./overhead.sh --previous ninth --current fourlate --short-batches $flag --vary-dimensions --out "$work/vary$layout$suffix.csv"
+        ./overhead.sh --previous ninth --current fourlate --short-batches $flag --collide-dimensions --out "$work/cold$layout$suffix.csv"
+        ./overhead.sh --previous ninth --current fourlate --short-batches $flag --evict-dimensions --out "$work/pressure$layout$suffix.csv"
     done
 done
 
 run_pair short-serial --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 2501 2600)
 
 # Repeat the ten-size test and isolate the search and lookup changes.
-for variant in search table cache
-do
-    cp -R "$work/current" "$work/$variant"
-    variant_src="$work/$variant/crates/makoto-learn/src"
-    case "$variant" in
-        search) cp "$old/minimize.rs" "$variant_src/" ;;
-        table) cp "$old/minimize/block.rs" "$variant_src/minimize/" ;;
-        cache) patch -d "$variant_src" -p1 < fourlate/cache.patch ;;
-    esac
-done
 for trial in 1 2 3
 do
     for variant in current search table cache
     do
-        (cd "$work/$variant/examples/learn-minimize/scaling" &&
-            ./overhead.sh --previous "$old" --short-batches --evict-dimensions \
-                --out "$work/stress-$variant-$trial.csv")
+        policy=fourlate
+        if [ "$variant" != current ]; then policy=fourlate-$variant; fi
+        ./overhead.sh --previous ninth --current "$policy" --short-batches --evict-dimensions \
+            --out "$work/stress-$variant-$trial.csv"
     done
 done
-./overhead.sh --previous "$old" --check-inputs
+./overhead.sh --previous ninth --check-inputs
 ./study.sh fourlate "$work" --replay "$old"

@@ -18,6 +18,26 @@ track coverage of the larger standard library. See the
 [pinned library kit](../libraries/standalone/README.md) for the source
 revisions and host libraries used by the separate library tests.
 
+## Integer search
+
+The [Learn example](../crates/makoto-learn/examples/minimize.mkt) runs
+the [integer optimizer](learn/minimize.mkt) with a caller-owned history.
+Supply spans once, request a point with `minimize::next`, then append the
+coordinates and measured cost together. Check `minimize::stop` after
+each measurement. On an objective error, discard the pending search.
+The [range regression](../crates/makoto-learn/examples/minimize/ranges.mkt)
+checks each target run against the untargeted proposal sequence.
+
+```sh
+sh selfhost/learn/check.sh target/selfhost/makoto-seed
+work=$(mktemp -d)
+sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize"
+"$work/minimize"
+```
+
+See the [regional study](../examples/learn-minimize/scaling/regions/README.md#reproduce)
+for both policies, the live callback comparison and archived results.
+
 ## Standard modules and imported types
 
 A 0.2.0 toolchain manifest can import items from `std::bytes`,

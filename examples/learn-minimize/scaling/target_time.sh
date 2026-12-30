@@ -3,12 +3,13 @@
 # raw observations, including warmup pairs and the signed stop_at result.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+if [ -d "$here/archives" ]; then here=$(CDPATH='' cd "$here/archives" && pwd -P); fi
+seed=${MAKOTO_SEED:-$here/../../../target/selfhost/makoto-seed}
 study=plateau instance=0 budget=1024 pairs=16 previous='' out='' archive=''
-current="$here/../../../crates/makoto-learn/src"
-kamotsu=${KAMOTSU:-kamotsu}
+current=''
 usage() {
-    echo "usage: $0 --previous DIR --out FILE [--current DIR] [--study NAME] [--instance N] [--budget 1-1024] [--pairs EVEN] [--kamotsu PATH]"
-    echo "       $0 --archive FILE[.gz] [--study NAME] [--instance N] [--budget 1-1024] [--pairs EVEN] [--kamotsu PATH]"
+    echo "usage: $0 --previous POLICY --out FILE [--current POLICY] [--study NAME] [--instance N] [--budget 1-1024] [--pairs EVEN]"
+    echo "       $0 --archive FILE[.gz] [--study NAME] [--instance N] [--budget 1-1024] [--pairs EVEN]"
     exit "$1"
 }
 while [ "$#" -gt 0 ]; do
@@ -23,17 +24,27 @@ while [ "$#" -gt 0 ]; do
         --archive) archive=$2 ;;
         --current) current=$2 ;;
         --out) out=$2 ;;
-        --kamotsu) kamotsu=$2 ;;
+        --kamotsu) echo "using the self-hosted MAKOTO_SEED, ignoring --kamotsu" >&2 ;;
         *) usage 2 >&2 ;;
     esac
     shift 2
 done
 if [ -n "$archive" ]; then
-    [ -z "$out" ] && [ -z "$previous" ] || usage 2 >&2
+    [ -z "$out" ] && [ -z "$previous" ] && [ -z "$current" ] || usage 2 >&2
     folder=$(dirname "$archive")
 else
     [ -n "$out" ] && [ -n "$previous" ] || usage 2 >&2
     if [ -e "$out" ] || [ -L "$out" ]; then echo "refusing to overwrite $out" >&2; exit 1; fi
+    # The replay rows belong to a particular adjacent pair. Check both
+    # policies before the callback host can report a mislabeled trial.
+    current=${current:-$study}
+    revision=$(sh "$here/historical.sh" revision "$study")
+    prior=$(sh "$here/historical.sh" revision "$previous")
+    next=$(sh "$here/historical.sh" revision "$current")
+    if [ "$prior" -ne "$((revision-1))" ] || [ "$next" -ne "$revision" ]; then
+        echo "unexpected solver pair for $study" >&2
+        exit 2
+    fi
     folder=$(dirname "$out")
 fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/target-time.XXXXXXXX")
@@ -45,7 +56,7 @@ for d in 320 640; do
     elif [ -f "$source.gz" ]; then gzip -cd < "$source.gz" > "$tmp/$d.csv"
     else : > "$tmp/$d.csv"; fi
 done
-KAMOTSU=$kamotsu sh "$here/timing/build.sh" "$tmp"
+sh "$here/timing/build.sh" "$tmp"
 driver=$tmp/target/debug/target_time
 set -- "$study" "$instance" "$budget" "$pairs" "$tmp/320.csv" "$tmp/640.csv"
 if [ -n "$archive" ]; then
@@ -58,16 +69,10 @@ if [ -n "$archive" ]; then
 fi
 "$driver" 0 "$@" > "$tmp/plan"
 . "$here/coco/build.sh"
-coco_compile "$here" "$tmp" "$kamotsu"
-target_solver() (
-    coco_stage "$1" "$2"
-    cp "$here/plateau/target.rs" "$2/"
-    cd "$2"
-    rustc -O --edition=2021 --crate-type=cdylib target.rs -o target.so
-)
-target_solver "$previous" "$tmp/old"
-target_solver "$current" "$tmp/new"
-"$tmp/coco-record" target "$tmp/old/target.so" "$tmp/new/target.so" < "$tmp/plan" > "$tmp/observations"
+coco_compile "$here" "$tmp"
+sh "$here/coco/solver.sh" "$seed" "$tmp/previous.so" "$previous"
+sh "$here/coco/solver.sh" "$seed" "$tmp/current.so" "$current"
+"$tmp/coco-record" target "$tmp/previous.so" "$tmp/current.so" < "$tmp/plan" > "$tmp/observations"
 "$driver" 1 "$@" < "$tmp/observations" > "$tmp/verified"
 (set -C; cat "$tmp/verified" > "$out")
 awk -F, '$3 == 1 {print $1, $2, "complete"}' "$tmp/verified"

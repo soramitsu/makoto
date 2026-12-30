@@ -1,0 +1,217 @@
+// Duplicate indices for the fixed 64, 128 and 256 call comparisons.
+// The first four words identify the layout, bucket count, capacity and
+// grouped-key option. The buckets precede a pair of key words per row
+// and (for chains only) one link per row. The final word holds the budget.
+pub const KEY_MAP: usize = 0;
+pub const HALF: usize = 1;
+pub const QUARTER: usize = 2;
+pub const LINKS: usize = 3;
+pub const OPEN_FOUR: usize = 4;
+pub const OPEN_EIGHT: usize = 5;
+pub const UNCAPPED: usize = 6;
+const HEAD: usize = 4;
+
+pub fn initial(revision: i64, budget: usize) -> usize {
+    if revision < -11 && budget > 128 { 128usize } else { budget }
+}
+
+pub fn initialize(slots: &mut Vec<usize>, budget: usize, kind: usize, groups: bool, capacity: usize) uses alloc {
+    assert slots.len() == 0 && (budget == 64 || budget == 128 || budget == 256);
+    assert kind <= UNCAPPED;
+    assert capacity == budget || (kind <= HALF && capacity == 128 && budget == 256);
+    let mut size = 4*capacity;
+    if kind <= HALF { size = 2*capacity; }
+    if kind >= OPEN_EIGHT { size = 8*capacity; }
+    if kind == OPEN_EIGHT && size > 1024 { size = 1024; }
+    let links = if kind <= LINKS { capacity } else { 0usize };
+    let end = if kind < LINKS { usize::MAX } else { 0usize };
+    assert vec_try_reserve(&mut slots, HEAD+size+2*capacity+links+1);
+    vec_push(&mut slots, kind);
+    vec_push(&mut slots, size);
+    vec_push(&mut slots, capacity);
+    vec_push(&mut slots, if groups { 1usize } else { 0usize });
+    for i in 0usize..size { vec_push(&mut slots, end); }
+    for i in 0usize..2*capacity+links { vec_push(&mut slots, 0usize); }
+    // An odd length distinguishes this layout from a general power-of-two
+    // table in the ordinary search tests built alongside this module.
+    vec_push(&mut slots, budget);
+}
+
+// For 2,048 or fewer Q48 axes, sixteen weighted products fit in u64.
+// Every key is just a filter. A hit requires comparing every coordinate.
+fn key(x: &[u64], grouped: bool) -> u128 {
+    if !grouped { return history::weighted(&x); }
+    let d = x.len()/2;
+    assert d <= 2048;
+    let mut total = 0u128;
+    let mut j = 0usize;
+    while j < d {
+        let mut part = 0u64;
+        let stop = j+16;
+        while j < stop && j < d {
+            part += x[j*2] * ((2*j+1) as u64);
+            j += 1;
+        }
+        total += part as u128;
+    }
+    total
+}
+
+fn same_key(slots: &[usize], value: u128, row: usize) -> bool {
+    let pos = HEAD + slots[1] + 2*row;
+    slots[pos] == value as% usize && slots[pos+1] == (value >> 64) as usize
+}
+
+// Blended and Retraced index exact keys. Resolve bucket collisions by
+// probing and keep one chain of measured points per distinct key. Wide
+// and later chained versions link all entries that share a bucket.
+fn chain_head(slots: &[usize], value: u128) -> usize {
+    let size = slots[1];
+    let mut hash = history::bucket(value, size);
+    if slots[0] != KEY_MAP { return HEAD+hash; }
+    for i in 0usize..size {
+        let row = slots[HEAD+hash];
+        if row == usize::MAX || same_key(&slots, value, row) { return HEAD+hash; }
+        hash = (hash+i+1) & (size-1);
+    }
+    assert false;
+    0
+}
+
+// Only the first three study versions can outgrow the initial index.
+// Move key words past the enlarged bucket array and relink each row
+// using its saved key. The point coordinates stay in their original log.
+fn grow(slots: &mut Vec<usize>) uses alloc {
+    let capacity = slots[2];
+    let budget = slots[slots.len()-1];
+    assert capacity == 128 && budget == 256 && slots[0] <= HALF;
+    assert vec_try_reserve(&mut slots, 5*capacity);
+    for i in 0usize..5*capacity { vec_push(&mut slots, 0usize); }
+    let keys = HEAD+4*capacity;
+    for i in 0usize..2*capacity { slots[keys+i] = slots[HEAD+2*capacity+i]; }
+    for i in HEAD..keys { slots[i] = usize::MAX; }
+    slots[1] = 4*capacity;
+    slots[2] = 2*capacity;
+    let last = slots.len()-1;
+    slots[last] = budget;
+    for i in 0usize..capacity {
+        let value = (slots[keys+2*i] as u128) | ((slots[keys+2*i+1] as u128) << 64);
+        let head = chain_head(&slots, value);
+        slots[keys+4*capacity+i] = slots[head];
+        slots[head] = i;
+    }
+}
+
+// Return an available slot or zero if already measured.
+fn locate(points: &[u128], slots: &[usize], x: &[u64], value: u128) -> usize {
+    let size = slots[1];
+    if slots[0] <= LINKS {
+        let head = chain_head(&slots, value);
+        let mut link = slots[head];
+        let end = if slots[0] == LINKS { 0usize } else { usize::MAX };
+        while link != end {
+            let row = if end == 0 { link-1 } else { link };
+            if (slots[0] == KEY_MAP || same_key(&slots, value, row)) && history::same(&points, row, &x) {
+                return 0;
+            }
+            link = slots[HEAD+size+2*slots[2]+row];
+        }
+        return head;
+    }
+    let mut hash = history::bucket(value, size);
+    for i in 0usize..size {
+        let stored = slots[HEAD+hash];
+        if stored == 0 { return HEAD+hash; }
+        if same_key(&slots, value, stored-1) && history::same(&points, stored-1, &x) { return 0; }
+        hash = (hash+i+1) & (size-1);
+    }
+    assert false;
+    0
+}
+
+pub fn contains(points: &[u128], slots: &[usize], x: &[u64]) -> bool {
+    if slots.len()%2 == 0 {
+        return history::contains(&points, &slots, &x);
+    }
+    locate(&points, &slots, &x, history::weighted(&x)) == 0
+}
+
+pub fn accept(points: &[u128], slots: &mut Vec<usize>, x: &[u64], prepared: bool, weighted: u128, fitted: bool) -> bool uses alloc {
+    if slots.len()%2 == 0 { return history::insert(&points, &mut slots, &x); }
+    let value = if prepared { weighted } else { key(&x, fitted && slots[3] != 0) };
+    let mut bucket = locate(&points, &slots, &x, value);
+    if bucket == 0 { return false; }
+    let row = points.len()/(x.len()/2);
+    if row == slots[2] {
+        grow(&mut slots);
+        bucket = chain_head(&slots, value);
+    }
+    assert row < slots[2];
+    let pos = HEAD+slots[1]+2*row;
+    slots[pos] = value as% usize;
+    slots[pos+1] = (value >> 64) as usize;
+    if slots[0] <= LINKS {
+        let link = HEAD+slots[1]+2*slots[2]+row;
+        slots[link] = slots[bucket];
+    }
+    slots[bucket] = if slots[0] < LINKS { row } else { row+1 };
+    true
+}
+
+pub fn insert(points: &[u128], slots: &mut Vec<usize>, x: &[u64]) -> bool uses alloc {
+    accept(&points, &mut slots, &x, false, 0, false)
+}
+
+#[test]
+fn exact_keys_and_bucket_chains_survive_the_128_row_growth() uses alloc {
+    for kind in 0usize..2 {
+        let mut slots: Vec<usize> = vec_new();
+        initialize(&mut slots, 256, kind, false, 128);
+        let mut rows: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut rows, 512);
+        let mut x = [0u64; 4];
+        for i in 0usize..256 {
+            // Adjacent points share a key. All keys fold into bucket zero.
+            let top = (i/2 + 1) as u128;
+            let value = (top << 64) | (top << 23);
+            let y = (i%2) as u128;
+            point::set(&mut x, 0, value-3*y);
+            point::set(&mut x, 1, y);
+            assert history::weighted(&x) == value && history::bucket(value, 512) == 0;
+            assert !contains(&rows, &slots, &x) && insert(&rows, &mut slots, &x);
+            vec_push(&mut rows, value-3*y);
+            vec_push(&mut rows, y);
+            assert !insert(&rows, &mut slots, &x);
+            if i < 128 { assert slots[1] == 256 && slots[2] == 128; }
+            else { assert slots[1] == 512 && slots[2] == 256; }
+        }
+        if kind == KEY_MAP { assert slots[HEAD] == 1; }
+        else { assert slots[HEAD] == 255; }
+        for i in 0usize..256 {
+            point::copy(&rows, i, &mut x);
+            assert contains(&rows, &slots, &x);
+        }
+    }
+}
+
+#[test]
+fn collision_keeps_the_original_coordinates() uses alloc {
+    let a = [3u64, 0, 0, 0];
+    let b = [0u64, 0, 1, 0];
+    let mut rows: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut rows, 4);
+    vec_push(&mut rows, 3u128);
+    vec_push(&mut rows, 0u128);
+    vec_push(&mut rows, 0u128);
+    vec_push(&mut rows, 1u128);
+    for kind in 0usize..7 {
+        let mut slots: Vec<usize> = vec_new();
+        initialize(&mut slots, 256, kind, true, 256);
+        assert insert(&rows[0..0], &mut slots, &a);
+        assert !contains(&rows[0..2], &slots, &b);
+        assert accept(&rows[0..2], &mut slots, &b, true, 3, false);
+        assert !insert(&rows, &mut slots, &a);
+        assert !insert(&rows, &mut slots, &b);
+        assert contains(&rows, &slots, &a) && contains(&rows, &slots, &b);
+    }
+}

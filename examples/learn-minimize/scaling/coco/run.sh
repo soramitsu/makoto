@@ -14,10 +14,8 @@ case $mode in
     *) exit 2 ;;
 esac
 
-mkdir "$work/schedule"
-cp -R "$here/coco/src" "$here/coco/Kamotsu.toml" "$work/schedule/"
-"$kamotsu" --package "$work/schedule" build >&2
-planner=$work/schedule/target/debug/coco_plan
+coco_plan "$here" "$work" coco
+planner=$work/coco_plan
 total=0
 : > "$work/batches"
 : > "$work/commands"
@@ -47,6 +45,12 @@ awk -v n="$workers" '
 coco_compile "$here" "$work" "$kamotsu"
 if [ "$mode" = --all ]; then
     left=$source right=-
+elif [ "$source" -ef "$here/regions/previous.mkt" ]; then
+    [ "$runtime" = normal ] || exit 2
+    left=$work/previous.so right=$work/current.so
+    seed=${MAKOTO_SEED:-$here/../../../target/selfhost/makoto-seed}
+    sh "$here/coco/solver.sh" "$seed" "$left" previous
+    sh "$here/coco/solver.sh" "$seed" "$right" current
 else
     bridge=box
     if [ "$runtime" = --legacy-previous ]; then bridge=legacy; fi

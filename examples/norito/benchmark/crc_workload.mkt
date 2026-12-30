@@ -1,0 +1,76 @@
+// The two benchmark kernels are in separate objects. The independent
+// bit-at-a-time standard library implementation is for checking only.
+use std::crc64_xz::checksum;
+use std::little_endian::store64;
+use hooks::nanoseconds;
+use hooks::reference_crc;
+use hooks::portable_crc;
+use timing::Sample;
+
+pub fn validate() uses io {
+    assert reference_crc(b"123456789") == 0x995dc9bbdf1939fa;
+    assert portable_crc(b"123456789") == 0x995dc9bbdf1939fa;
+    let mut data = [0u8; 4352];
+    for i in 0usize..data.len() {
+        data[i] = ((i * 191 + i / 7) & 255) as u8;
+    }
+    let mut tested = 0usize;
+    let mut total = 0u64;
+    for offset in 0usize..16 {
+        for j in 0usize..517 {
+            let size = if j <= 513 { j } else { 4095 + (j - 514) };
+            let end = offset + size;
+            let expected = checksum(&data[offset..end]);
+            assert reference_crc(&data[offset..end]) == expected;
+            assert portable_crc(&data[offset..end]) == expected;
+            total = total +% expected;
+            tested += 1;
+        }
+    }
+    assert tested == 8272 && total == 9712116222870333824;
+    print_uint(tested as u64);
+    print_str(" CRC64-XZ comparisons passed\n");
+}
+
+fn sample(size: usize, count: usize, reference: bool) -> Sample uses time {
+    let mut data = [0x5au8; 4096];
+    let mut sum = 0u64;
+    let cpu = nanoseconds(true);
+    let start = nanoseconds(false);
+    for i in 0usize..count {
+        assert store64(&mut data, 0, i as u64);
+        let crc = if reference {
+            reference_crc(&data[0..size])
+        } else {
+            portable_crc(&data[0..size])
+        };
+        sum = sum +% crc;
+    }
+    let elapsed = nanoseconds(false) - start;
+    let used = nanoseconds(true) - cpu;
+    Sample { wall: elapsed, cpu: used, sum: sum }
+}
+
+pub fn measure(size: usize, samples: usize, mib: usize) uses time, alloc, io {
+    assert size == 64 || size == 4096;
+    let count = mib * 1048576 / size;
+    let warm = if count < 1024 { count } else { 1024usize };
+    let a = sample(size, warm, true);
+    let b = sample(size, warm, false);
+    assert a.sum == b.sum;
+    let mut reference: Vec<Sample> = vec_new();
+    let mut makoto: Vec<Sample> = vec_new();
+    assert vec_try_reserve(&mut reference, samples);
+    assert vec_try_reserve(&mut makoto, samples);
+    for i in 0usize..samples {
+        let first = i % 2 == 0;
+        let left = sample(size, count, first);
+        let right = sample(size, count, !first);
+        if mib == 1 {
+            if size == 64 { assert left.sum == 18446744073709543424; }
+            else { assert left.sum == 18446744073709551488; }
+        }
+        timing::pair(&mut reference, &mut makoto, &left, &right, first);
+    }
+    timing::report(size, count, &reference, &makoto);
+}

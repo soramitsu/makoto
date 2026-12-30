@@ -96,6 +96,10 @@ at the scaled budget.
 
 ## Time to return
 
+The archived timings used Rust. The [timing script](../target_time.sh)
+now collects new measurements with the [Makoto solver](../coco/solver.mkt)
+and `--study fourlate --previous ninth --current fourlate`.
+
 The [first run](target.csv.gz) and [repeat](target-repeat.csv.gz) each
 timed 16 alternating pairs per case through actual return at the first
 hit or the 1,024-call cap. The table reports each version's median milliseconds and, separately,
@@ -127,11 +131,14 @@ The [visited-point index](../../../../crates/makoto-learn/src/minimize.rs)
 starts with four buckets per reserved point, rounded up to a power
 of two, to reduce collisions. It reserves for at most 256 points, using
 up to 4 KiB more initial storage on a 64-bit host. It still grows at half
-load and compares complete inputs for equality. The [input check](../check_inputs.rs)
+load and compares complete inputs for equality. The [input check](../check_inputs.mkt)
 matched 869,120 proposals, including full-width and mixed spans.
 
-The [native harness](../overhead.rs) verifies every input and cost before
-timing. It replays recorded costs to isolate search time and evaluates
+The tables report the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark verified every input and cost before timing.
+It replayed recorded costs to isolate search time and evaluated
 a shifted quadratic to include objective time. Each cell has 2,400
 searches per version per run. Batches alternate order and contain
 one pass over the sizes, five searches for fixed sizes or ten for the
@@ -273,14 +280,15 @@ cp -R fourlate ninth "$runner/"
 ```
 
 For the input control, run
-`"$runner/overhead.sh" --previous "$old" --check-inputs`.
+`"$runner/overhead.sh" --previous ninth --check-inputs`.
 To regenerate all 73 files, run `bash fourlate/reproduce.sh` from the
 same directory with the environment active. The [script](reproduce.sh)
-copies the optimizer, restores the [previous version](previous.patch)
-and builds the diagnostic variants in temporary directories. It runs
-studies sequentially. The archive includes concurrent jobs. The final
-ten-size follow-up reused one executable per variant across its three
-runs. The script rebuilds each from the same frozen source.
+copies the optimizer and restores the [previous version](previous.patch)
+for the live trials. Each ten-size follow-up run now rebuilds the
+Makoto variants `fourlate-search`, `fourlate-table` and `fourlate-cache`.
+The archived follow-up reused one executable per variant
+across its three runs. Some archived jobs overlapped in time, while
+the script runs studies sequentially.
 
 | Optimizer source | SHA-256 |
 | --- | --- |

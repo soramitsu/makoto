@@ -1,0 +1,246 @@
+// Compare caller-owned literal output and borrowed parsing with the
+// independent reference on the same sixteen rotating UTF-8 inputs.
+mod hooks;
+mod timing;
+mod literal_kernel;
+mod reference_literals;
+mod literal;
+mod payload;
+mod simdutf8;
+mod client;
+
+use std::bytes::append;
+use std::bytes::equal;
+use std::decimal::argument;
+use std::utf8::valid;
+use hooks::nanoseconds;
+use timing::Sample;
+
+fn body(out: &mut Vec<u8>, index: usize, size: usize, chunk: &[u8]) uses alloc {
+    let hex = b"0123456789ABCDEF";
+    let end = out.len() + size;
+    assert vec_try_reserve(&mut out, size);
+    vec_push(&mut out, 48u8);
+    vec_push(&mut out, hex[index]);
+    vec_push(&mut out, 58u8);
+    // Pad with '#' so the final chunk never splits a UTF-8 scalar.
+    for i in 0usize..(size-3)/chunk.len() { assert append(&mut out, &chunk); }
+    for i in out.len()..end { vec_push(&mut out, 35u8); }
+    assert out.len() == end;
+}
+
+fn span(tag: &[u8], size: usize) -> u64 {
+    let start = tag.len() + 1;
+    ((start as u64) << 32) | ((start + size) as u64)
+}
+
+fn check(tag: &[u8], input: &[u8], candidate: &[u8], public_api: bool) {
+    let n = candidate.len();
+    let mut out = [0xa5u8; 4106];
+    assert n == tag.len() + input.len() + 6 && n <= out.len();
+    assert literal_kernel::format_literal(&mut out[0..n], &tag, &input) == n;
+    assert equal(&out[0..n], &candidate);
+    let expected = span(&tag, input.len());
+    assert reference_literals::parse(&tag, &out[0..n], true) == expected;
+    assert reference_literals::parse(&tag, &out[0..n], false) == expected;
+    if public_api {
+        let mut checked = [0xa5u8; 4106];
+        assert client::format_literal(&mut checked[0..n-1], &tag, &input) == 0;
+        for i in 0usize..n { assert checked[i] == 0xa5; }
+        assert client::format_literal(&mut checked[0..n], &tag, &input) == n;
+        assert equal(&checked[0..n], &candidate);
+        assert client::parse_literal(&tag, &candidate) == expected;
+        checked[n - 1] = 71;
+        assert client::parse_literal(&tag, &checked[0..n]) == 0;
+    }
+    let borrowed = literal_kernel::parse_literal(&tag, &candidate);
+    assert borrowed == expected;
+    let start = (borrowed >> 32) as usize;
+    let end = (borrowed & 0xffffffff) as usize;
+    assert equal(&candidate[start..end], &input);
+
+    out[n - 1] = 71;
+    assert reference_literals::parse(&tag, &out[0..n], false) == 0;
+    assert literal_kernel::parse_literal(&tag, &out[0..n]) == 0;
+    for i in 0usize..n { out[i] = 0xa5; }
+    assert literal_kernel::format_literal(&mut out[0..n-1], &tag, &input) == 0;
+    for i in 0usize..n { assert out[i] == 0xa5; }
+}
+
+fn prepare(tag: &[u8], chunk: &[u8], size: usize, control: usize, bodies: &mut Vec<u8>,
+           candidates: &mut Vec<u8>) uses alloc {
+    let width = tag.len() + size + 6;
+    assert valid(&tag) && valid(&chunk);
+    assert vec_try_reserve(&mut bodies, 16 * size);
+    assert vec_try_reserve(&mut candidates, 16 * width);
+    for i in 0usize..16 {
+        body(&mut bodies, i, size, &chunk);
+        let pos = i * size;
+        let end = pos + size;
+        assert valid(&bodies[pos..end]);
+        let mut text: Vec<u8> = vec_new();
+        assert reference_literals::encode(&tag, &bodies[pos..end], false, &mut text);
+        assert valid(&text);
+        check(&tag, &bodies[pos..end], &text, size == 64 || i == control);
+        assert append(&mut candidates, &text);
+    }
+    assert candidates.len() == 16 * width;
+    let mut dst = [0xa5u8; 32];
+    assert client::format_literal(&mut dst, &tag, b"\xff") == 0;
+    assert client::parse_literal(b"x", b"x:6#+1FE") == 0;
+    assert literal_kernel::format_literal(&mut dst, &tag, b"\xff") == 0;
+    for i in 0usize..dst.len() { assert dst[i] == 0xa5; }
+    assert literal_kernel::parse_literal(b"x", b"x:6#+1FE") == 0;
+    assert reference_literals::parse(b"x", b"x:6#+1FE", false) == 0;
+}
+
+fn consume(data: &[u8], i: usize) -> u64 {
+    literal_kernel::observe(&data);
+    (data[data.len() - 1 - (i % 4)] as u64) + (data[i % data.len()] as u64)
+}
+
+// Allocation and release belong inside the timed reference operation.
+// The client reuses the same caller-owned destination throughout a sample.
+fn owned(tag: &[u8], input: &[u8], raw: bool, i: usize) -> u64 uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    assert reference_literals::encode(&tag, &input, raw, &mut out);
+    assert out.len() == tag.len() + input.len() + 6;
+    consume(&out, i)
+}
+
+fn formats(count: usize, size: usize, tag: &[u8], bodies: &[u8],
+           raw: bool, reference: bool) -> Sample uses time, alloc {
+    let width = tag.len() + size + 6;
+    let mut out = [0u8; 4106];
+    let mut sum = 0u64;
+    let cpu = nanoseconds(true);
+    let start = nanoseconds(false);
+    for i in 0usize..count {
+        let pos = (i % 16) * size;
+        let end = pos + size;
+        literal_kernel::observe(&tag);
+        literal_kernel::observe(&bodies[pos..end]);
+        if reference {
+            sum = sum +% owned(&tag, &bodies[pos..end], raw, i);
+        } else {
+            let n = literal_kernel::format_literal(&mut out[0..width], &tag, &bodies[pos..end]);
+            assert n == width;
+            sum = sum +% consume(&out[0..n], i);
+        }
+    }
+    let elapsed = nanoseconds(false) - start;
+    let used = nanoseconds(true) - cpu;
+    Sample { wall: elapsed, cpu: used, sum: sum }
+}
+
+fn parses(count: usize, size: usize, tag: &[u8], candidates: &[u8],
+          raw: bool, reference: bool) -> Sample uses time {
+    let width = tag.len() + size + 6;
+    let expected = span(&tag, size);
+    let mut sum = 0u64;
+    let cpu = nanoseconds(true);
+    let start = nanoseconds(false);
+    for i in 0usize..count {
+        let pos = (i % 16) * width;
+        let end = pos + width;
+        literal_kernel::observe(&tag);
+        literal_kernel::observe(&candidates[pos..end]);
+        let borrowed = if reference {
+            reference_literals::parse(&tag, &candidates[pos..end], raw)
+        } else {
+            literal_kernel::parse_literal(&tag, &candidates[pos..end])
+        };
+        assert borrowed == expected;
+        let at = pos + ((borrowed >> 32) as usize);
+        literal_kernel::observe(&candidates[at..at+size]);
+        sum = sum +% (candidates[at+(i % size)] as u64);
+    }
+    let elapsed = nanoseconds(false) - start;
+    let used = nanoseconds(true) - cpu;
+    Sample { wall: elapsed, cpu: used, sum: sum }
+}
+
+fn sample(count: usize, size: usize, tag: &[u8], data: &[u8], parsing: bool,
+          raw: bool, reference: bool) -> Sample uses time, alloc {
+    if parsing { return parses(count, size, &tag, &data, raw, reference); }
+    formats(count, size, &tag, &data, raw, reference)
+}
+
+fn expected_sum(size: usize, mixed: bool, parsing: bool) -> u64 {
+    if size == 64 {
+        if mixed { return if parsing { 2469376 } else { 3305510 }; }
+        return if parsing { 1489408 } else { 2461122 };
+    }
+    if mixed { return if parsing { 40253 } else { 54282 }; }
+    if parsing { 23984 } else { 38672 }
+}
+
+fn measure(samples: usize, mib: usize, size: usize, tag: &[u8], data: &[u8],
+           parsing: bool, raw: bool, mixed: bool) uses time, alloc, io {
+    if parsing { print_str("parse / "); } else { print_str("format / "); }
+    if raw { print_str("raw byte inputs\n"); } else { print_str("prevalidated reference inputs\n"); }
+    let count = mib * 1048576 / size;
+    let warm = if count < 1024 { count } else { 1024usize };
+    let a = sample(warm, size, &tag, &data, parsing, raw, true);
+    let b = sample(warm, size, &tag, &data, parsing, raw, false);
+    assert a.sum == b.sum;
+    let mut reference: Vec<Sample> = vec_new();
+    let mut makoto: Vec<Sample> = vec_new();
+    assert vec_try_reserve(&mut reference, samples);
+    assert vec_try_reserve(&mut makoto, samples);
+    for i in 0usize..samples {
+        let first = i % 2 == 0;
+        let left = sample(count, size, &tag, &data, parsing, raw, first);
+        let right = sample(count, size, &tag, &data, parsing, raw, !first);
+        if mib == 1 { assert left.sum == expected_sum(size, mixed, parsing); }
+        timing::pair(&mut reference, &mut makoto, &left, &right, first);
+    }
+    timing::report(size, count, &reference, &makoto);
+}
+
+fn run(samples: usize, mib: usize, size: usize, tag: &[u8], chunk: &[u8],
+       mixed: bool, vectors: bool, control: usize) uses time, alloc, io {
+    let mut bodies: Vec<u8> = vec_new();
+    let mut candidates: Vec<u8> = vec_new();
+    prepare(&tag, &chunk, size, control, &mut bodies, &mut candidates);
+    if vectors { print_bytes(&candidates); return; }
+    print_uint(size as u64);
+    if mixed { print_str(" body bytes / mixed UTF-8\n"); }
+    else { print_str(" body bytes / ASCII\n"); }
+    for mode in 0usize..2 {
+        measure(samples, mib, size, &tag, &bodies, false, mode == 0, mixed);
+        measure(samples, mib, size, &tag, &candidates, true, mode == 0, mixed);
+    }
+}
+
+fn main() -> u8 uses env, time, alloc, io {
+    let samples = match argument(1, 1000) { Some(n) => n as usize, None => { return 2; } };
+    let mib = match argument(2, 1024) { Some(n) => n as usize, None => { return 2; } };
+    let mut option = [0u8; 8];
+    let n = os_arg(3, &mut option);
+    let vectors = n == 7 && equal(&option[0..7], b"vectors");
+    if samples == 0 || mib == 0 || (n != -2 && !vectors) || os_arg(5, &mut option) != -2 {
+        return 2;
+    }
+    // Each source-check worker covers one long ASCII and one long mixed
+    // input. Without a worker index, run all short package controls only.
+    let mut control = 16usize;
+    if os_arg(4, &mut option) != -2 {
+        if !vectors { return 2; }
+        control = match argument(4, 15) { Some(index) => index as usize, None => { return 2; } };
+    }
+    if !vectors {
+        hooks::prepare();
+        print_uint(samples as u64);
+        print_str(" alternating samples of ");
+        print_uint(mib as u64);
+        print_str(" MiB body bytes per implementation\n");
+        timing::header(b"byte-sum");
+    }
+    for i in 0usize..2 {
+        let size = if i == 0 { 64usize } else { 4096usize };
+        run(samples, mib, size, b"kind", b"Tokyo#receipt: ", false, vectors, control);
+        run(samples, mib, size, b"印", b"東京💴#é: ", true, vectors, control);
+    }
+    0
+}

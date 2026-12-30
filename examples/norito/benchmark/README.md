@@ -1,59 +1,97 @@
 # Native Norito performance
 
-From the Makoto repository, run
+## Self-hosted dense frame comparisons
+
+Use Python 3, Clang and a [self-hosted seed](../../../selfhost/README.md#start-without-rust).
+These commands use the [pinned packages](../../../selfhost/norito-pinned).
+Pass `--seed PATH` for a different compiler.
 
 ```sh
-python3 examples/norito/benchmark/compare.py --iroha ../iroha
-python3 examples/norito/benchmark/compare.py --iroha ../iroha --read
-python3 examples/norito/benchmark/compare.py --iroha ../iroha --portable
-python3 examples/norito/benchmark/typed.py --iroha ../iroha
-python3 examples/norito/benchmark/literal.py --iroha ../iroha --source-crc
-python3 examples/norito/benchmark/typed.py --source-utf8 --iroha ../iroha
-python3 examples/norito/benchmark/typed.py --batch --iroha ../iroha --samples 9 --mib 4
-python3 examples/norito/benchmark/strict_scalar.py --iroha ../iroha --samples 11 --mib 32
-python3 examples/norito/benchmark/parallel.py --native-cpu --elements 65535 --samples 121
-python3 examples/norito/benchmark/parallel.py --native-cpu --pair --elements 65535 --samples 121
-python3 examples/norito/benchmark/parallel.py --native-cpu --pair --elements 15000 --samples 241
+bench=examples/norito/benchmark/compare.py
+python3 -IB "$bench" --source-check
+python3 -IB "$bench"
+python3 -IB "$bench" --read
+python3 -IB "$bench" --portable
+python3 -IB "$bench" --portable --read
 ```
 
-The typed benchmark needs Norito and SHA-2 sources with the example pairs the
-compiler policy requires. If the catalogue revisions in your checkout lack
-these examples, pass `typed.py --norito PATH` with a Norito checkout beside
-its matching `sha2` and `simdutf8` packages. The [String](typed.md) and
-[Receipt](typed_batch.md) reports give the qualified revisions.
+The [Makoto driver](dense.mkt) measures complete dense frames containing
+64 or 4,096 payload bytes. It calls the [writer](entry.mkt) and
+[reader](read_entry.mkt) and compares them with an
+[independent fixed-layout implementation](dense_reference.mkt).
+The two schema identities cover `[u8; 64]` and `[u8; 4096]`. The driver
+checks every output byte, the borrowed payload offset and all payload
+bytes. Truncation, extra bytes, corrupted headers and changes to either
+end of the payload must fail. The one-MiB runs also pin all four sums.
 
-The benchmark measures writing an uncompressed dense Norito frame for a prepared
-`[u8; 64]` or `[u8; 4096]` payload to a reusable output buffer. It calls Makoto's
-`frame::write_frame` and Rust's `norito::core::FixedFrameLayout::write`. Each
-writer emits the header, CRC64-XZ checksum and payload. Both writers normally
-select their hardware CRC kernel on this target. Makoto recognizes the
-recurrence and combines the copy and checksum in ordinary code. The `--portable` comparison
-selects Makoto's portable kernel in the benchmark object and builds the actual
-Rust crate with the other node-codec features intact and `simd-accel` off.
-Both frame writers run on one thread at these sizes. The runner separately
-times the portable CRC functions across identical changing payloads.
+`--source-check` runs the controls and module tests on the original
+package source with its contracts. The seed rechecks the full prefix on
+each iteration of the copy loop. The [timed build](compare.py) replaces
+the payload copy and CRC calls in a temporary, hash-checked copy of
+`frame.mkt` with the existing backend kernels. Header and bounds checks
+still run. These are seed measurements and include runtime contract costs.
+They do not measure automatic compiler recognition or release performance.
 
-The runner compiles checked Makoto C with the system C compiler at `-O3 -fwrapv -fno-strict-aliasing -fno-builtin -D_FORTIFY_SOURCE=0`,
-builds the real Norito crate in the Iroha release profile, and compiles a common
-Rust host with `-C opt-level=3`. The host compares complete frame bytes, validates
-the frame with Rust, then warms up both writers. Its steady-state samples
-alternate writer order. Every iteration changes the first eight payload bytes
-and passes the complete output through an optimization barrier. Both writers
-must produce the same checksum accumulator. Buffer allocation, schema hashing,
-initialization, process startup and warm-up take place outside the timed region.
+The automatic timing uses the backend's selected CRC on both sides.
+With `--portable` the client uses the portable backend kernel and the
+reference uses an independent [slicing-by-16 implementation](crc_reference.mkt).
+Untimed comparisons always use this independent implementation. The writer
+also measures standalone portable checksums. Use `--check` for ASan and UBSan.
 
-The output reports the median nanoseconds per frame and per payload byte for
-each size, the Makoto/Rust time ratio and the checksum accumulator. It measures
-both elapsed time and the calling thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`).
-For each clock, `Makoto-wins` counts pairs in which Makoto took strictly less
-time. `paired-saved-ns` is the median of Rust time minus Makoto time within
-each pair. A positive value favors Makoto. Pairing matters when the scheduler
-moves the benchmark between cores or preempts one implementation.
-Both implementations use the same user-initiated scheduling class on macOS. Defaults
-are seven samples of eight payload MiB per writer. Use `--samples` and `--mib`
-to vary the run length or `--target-slot` to reuse a named Iroha Cargo lane.
+Both sides use the same calling thread. On macOS it uses user-initiated QoS.
+Each writer changes the first eight bytes on every iteration. The reader
+rotates through sixteen frames. Allocation, schema selection and warm-up
+occur before timing. The default is seven alternating pairs at eight MiB
+per implementation. Set `--samples` and `--mib` to change the duration.
 
-## Native loop optimizations on Apple M4 Max
+The [report](timing.mkt) gives elapsed and thread CPU time per operation
+and per payload byte. The ratio divides the client's median by the
+reference median. Each win is a strictly shorter client interval. Savings
+are the median of the reference time minus the client time within each pair.
+All paired accumulators must match.
+
+## Self-hosted text literals
+
+```sh
+bench=examples/norito/benchmark/literal.py
+python3 -IB "$bench" --source-check
+python3 -IB "$bench" --source-crc
+```
+
+The [literal checks](literal.md) cover ASCII and mixed UTF-8, raw and
+prevalidated reference inputs, and two CRC-16 implementations. The
+untimed public API run groups recursive specification calls for long
+inputs. The timed comparisons use explicit kernel bindings.
+
+## Self-hosted typed frames
+
+```sh
+bench=examples/norito/benchmark/typed.py
+python3 -IB "$bench" --source-check
+python3 -IB "$bench" --batch --source-check
+python3 -IB "$bench" --controls-only --check
+python3 -IB "$bench" --source-utf8 --samples 2 --mib 1
+python3 -IB "$bench" --batch --source-utf8 --samples 2 --mib 1
+```
+
+The [String driver](typed.md) and [Receipt driver](typed_batch.md) use
+the [same independent compact codec](typed_reference.mkt). The source
+checks exercise the original package and benchmark contracts. The timed
+builds use explicit kernel bindings in temporary copies. Pass
+`--prevalidated-sweep standard` or `--prevalidated-sweep short` to time
+the String boundaries. Pass `--batch` for repeated Receipt frames.
+
+For native proof and release checks, supply a matching package compiler
+with `--makotoc PATH --release`. See the [signed source requirements](typed.md#package-compiler-and-signed-sources).
+
+## Historical dense frame measurements
+
+The following results used the original release-built Iroha crate and
+a Rust host driving the checked Makoto C output. The native writer called
+`frame::write_frame` and the reference used `FixedFrameLayout::write`.
+Portable runs disabled polynomial multiplication on both sides.
+
+### Native loop optimizations on Apple M4 Max
 
 On 2026-12-02, fifteen alternating samples of 32 MiB per writer used Apple
 Clang 21.0.0 and rustc 1.99.1. The local Iroha checkout advanced from
@@ -103,10 +141,28 @@ text, and checks the bytes of every record before timing.
 
 ## Scalar checksum
 
-On the same arm64 host, `strict_scalar.py` builds the emitted portable checksum
-and Rust's reference checksum with both LLVM vectorizers disabled. It audits
-the two objects' disassembly before timing. Neither kernel used polynomial
-multiply or vector arithmetic. This isolates the checksum from frame copying.
+On arm64 macOS, use a [bootstrapped seed](../../../selfhost/README.md#start-without-rust)
+and the system Clang toolchain. The [driver](strict_scalar.mkt) takes
+alternating samples on one thread, using 64-byte and 4,096-byte buffers.
+
+```sh
+python3 -IB examples/norito/benchmark/strict_scalar.py --samples 11 --mib 32
+python3 -IB examples/norito/benchmark/strict_scalar.py --samples 2 --mib 1 --check
+```
+
+The [launcher](strict_scalar.py) builds the [portable backend kernel](../../../crates/makoto-cgen/src/crc64.c)
+and an independent [Makoto slicing-by-16 reference](crc_reference.mkt)
+in separate objects. It disables both LLVM vectorizers, checks the
+disassembly for vector registers, polynomial multiply and CRC instructions,
+and rejects external symbols. Use `--assembly-dir DIR` to keep the disassembly.
+Use `--seed PATH` to supply another self-hosted compiler. The driver checks
+8,272 slices against [bitwise CRC64-XZ](../../../std/crc64_xz.mkt) before
+timing. Both timed kernels must produce identical sums in every pair.
+[Reporting](timing.mkt) uses elapsed and thread CPU nanoseconds. The
+`--check` run includes sanitizer overhead.
+
+The historical results below used the original Iroha Rust reference
+and the portable Makoto kernel with the same instruction restrictions.
 
 | Payload | Makoto CPU ns/CRC | Rust CPU ns/CRC | Rust / Makoto CPU |
 | --- | ---: | ---: | ---: |
@@ -119,13 +175,32 @@ for Makoto and Rust respectively.
 
 ## Single-core and automatic parallel execution
 
+```sh
+bench=examples/norito/benchmark/parallel.py
+python3 -IB "$bench" --elements 65535 --samples 2
+python3 -IB "$bench" --pair --mib 1 --samples 2
+python3 -IB "$bench" --runtime-shift --elements 65535 --samples 63
+python3 -IB "$bench" --runtime-shift --pair --elements 65535 --samples 63
+```
+
 [The map source](map.mkt) applies four mixing rounds per unsigned 64-bit word.
 It uses an ordinary loop. With `--pair`, the driver replaces the scalar seed
-with a second slice and updates the length contract. This measures compiler
-scheduling independently of the codec. Both versions check every output byte
-against optimized single-threaded Rust and the same Makoto kernel called
-directly on one thread. The driver rotates all six call orders and uses the
-same user-initiated QoS for each implementation.
+with a second slice and updates the length contract. The driver compares
+every output word with the same kernel on one thread and a separately
+compiled [serial Makoto reference](map_reference.mkt). It rotates all six
+call orders and uses the same user-initiated QoS on macOS.
+
+The default build uses the self-hosted seed and calls the
+[dispatcher](../../../crates/makoto-cgen/src/parallel.c) explicitly with
+a 4,096-word grain on macOS. Other hosts use the serial fallback. These
+runs check runtime behavior. The last two commands include all 64 legal
+shifts. Use `--seed PATH` to supply a different bootstrap compiler.
+
+### Package compiler and automatic scheduling
+
+Set `compiler` to the path of the package compiler on ARM64 macOS.
+`--makotoc "$compiler"` requires compiler-generated parallel dispatch.
+The independent reference still uses the seed.
 
 Add `--prove-result` to check the result of the timed loop itself. The contract
 proves that every output word equals four wrapping 64-bit mixing rounds applied
@@ -138,13 +213,11 @@ invariant in both variants. Ordinary `kamotsu check`, `kamotsu build` and
 `main::mix#s1.invariant_preserved.2`. C emission produced no output in
 either ordinary or release mode. In each passing case, the resulting release C was
 byte-identical to the original benchmark C, including its parallel dispatch
-call. The timing harness also compares every output byte with the
-serial kernel and Rust. [Mixing specification](map.spec.mkt)
+call. See the [mixing specification](map.spec.mkt).
 
 Both variants select the embedded `makoto-linear/3` checker. With
 `--prove-result`, it also checks that writing one array element preserves the
-pointwise invariant. Use `--makotoc PATH` to select an installed compiler.
-Run both variants from the repository root on ARM64 macOS.
+pointwise invariant. Run both variants from the repository root.
 
 An independent audit reads the callback emitted for each variant in ordinary
 and release mode. It proves that all eight interleaved output lanes and each
@@ -155,8 +228,8 @@ the slot read by the callback. Run `bash formal/lean/audit/parallel_lanes.sh`
 from the repository root. [Emitted callback audit](../../../formal/lean/audit/parallel_lanes.sh) · [Fixed shift](../../../formal/lean/audit/ParallelMixLanes.lean) · [Runtime shift](../../../formal/lean/audit/ParallelRuntimeMixLanes.lean)
 
 ```sh
-python3 examples/norito/benchmark/parallel.py --prove-result --elements 65535 --samples 3
-python3 examples/norito/benchmark/parallel.py --prove-result --pair --elements 65535 --samples 3
+python3 examples/norito/benchmark/parallel.py --makotoc "$compiler" --prove-result --elements 65535 --samples 3
+python3 examples/norito/benchmark/parallel.py --makotoc "$compiler" --prove-result --pair --elements 65535 --samples 3
 ```
 
 With `--runtime-shift`, the caller supplies the first shift in each round. The
@@ -166,9 +239,13 @@ four-round result for every permitted shift. Removing the bound reopens a
 shift obligation. Changing the final shift reopens the loop invariant.
 
 ```sh
-python3 examples/norito/benchmark/parallel.py --runtime-shift --prove-result --native-cpu --elements 65535 --samples 121
-python3 examples/norito/benchmark/parallel.py --runtime-shift --prove-result --native-cpu --pair --elements 65535 --samples 121
+python3 examples/norito/benchmark/parallel.py --makotoc "$compiler" --runtime-shift --prove-result --native-cpu --elements 65535 --samples 121
+python3 examples/norito/benchmark/parallel.py --makotoc "$compiler" --runtime-shift --prove-result --native-cpu --pair --elements 65535 --samples 121
 ```
+
+### Historical automatic scheduling results
+
+These measurements used the earlier serial Rust reference.
 
 On a shared M4 Max, frozen `makotoc` build `dba77c8a…f9d717c` produced the
 following median elapsed times in microseconds. Both implementations ran the
@@ -279,18 +356,19 @@ The Makoto compiler SHA-256 for the original table was
 
 ## Dense frame validation
 
-Run `python3 examples/norito/benchmark/compare.py --read --samples 11 --mib 32`.
+Run `python3 -IB examples/norito/benchmark/compare.py --read --samples 11 --mib 32`.
 Add `--portable` to select the portable CRC implementation in both readers.
 
-The benchmark prepares 16 frames per payload size using the Rust writer before
+The benchmark prepares 16 frames per payload size using the reference writer before
 starting the timers. Makoto checks the fixed payload length and dense layout
-around `frame::open_frame`. Rust calls `FixedFrameLayout::payload`. Both readers
+around `frame::open_frame`. Both readers
 validate the complete header and checksum and borrow the same payload bytes.
-The host checks the returned address and every payload byte, and verifies that
+The driver checks the borrowed offset and every payload byte, and verifies that
 both readers reject truncated, extended and corrupted frames. Timed iterations
 rotate through the prepared frames, pass the input and result through optimization
 barriers, and accumulate a payload byte selected by the iteration index.
 
+In the historical comparison, the reference used `FixedFrameLayout::payload`.
 On the shared M4 Max, Apple Clang 21.0.0 and rustc 1.99.1 ran both readers on
 one thread at user-initiated QoS. Each median uses eleven alternating samples of
 32 MiB per reader. Other builds competed for CPU during the timed runs.

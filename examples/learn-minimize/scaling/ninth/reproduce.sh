@@ -23,7 +23,7 @@ patch -d "$src" -p1 < fourlate/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < ninth/previous.patch
 
-# Keep the historical data and the target timing bridge beside the audit.
+# Stage the historical data and measurement scripts beside the audit.
 cp *.rs "$runner/"
 ./stage-results.sh "$runner/"
 cp -R twins "$runner/"
@@ -72,7 +72,7 @@ run_pair other-new --workers 3 --scaled --dimensions 640 --functions $(seq 1 15)
 run_pair replay640 --workers 1 --repeats 24 --dimensions 640 --functions 16 --instances 2347
 for suffix in "" "-repeat"
 do
-    sh target_time.sh --study ninth --pairs 32 --previous "$old" --current "$src" --out "$work/target$suffix.csv"
+    sh target_time.sh --study ninth --pairs 32 --previous twins --current ninth --out "$work/target$suffix.csv"
     run_pair "short$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 2401 2450)
     run_pair "sphere$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 2401 2450)
 done
@@ -80,16 +80,16 @@ run_pair short-extra --workers 1 --repeats 24 --budget 128 --dimensions 320 640 
 run_pair sphere-extra --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 2451 2500)
 for suffix in "" "-repeat" "-3" "-4" "-5" "-6"
 do
-    ./overhead.sh --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
+    ./overhead.sh --previous twins --current ninth --short-batches --out "$work/overhead$suffix.csv"
 done
 
 for suffix in "" "-repeat" "-3"
 do
-    ./overhead.sh --previous "$old" --short-batches --vary-dimensions --out "$work/vary$suffix.csv"
-    ./overhead.sh --previous "$old" --short-batches --collide-dimensions --out "$work/cold$suffix.csv"
-    ./overhead.sh --previous "$old" --short-batches --evict-dimensions --out "$work/pressure$suffix.csv"
+    ./overhead.sh --previous twins --current ninth --short-batches --vary-dimensions --out "$work/vary$suffix.csv"
+    ./overhead.sh --previous twins --current ninth --short-batches --collide-dimensions --out "$work/cold$suffix.csv"
+    ./overhead.sh --previous twins --current ninth --short-batches --evict-dimensions --out "$work/pressure$suffix.csv"
 done
 
 run_pair short-serial --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 2401 2500)
-./overhead.sh --previous "$old" --check-inputs
+./overhead.sh --previous twins --check-inputs
 ./study.sh ninth "$work" --replay "$old"

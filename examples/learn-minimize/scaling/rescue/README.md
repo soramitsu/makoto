@@ -159,8 +159,12 @@ and 35.49% of their gaps. The 640D case closed 37.80%.
 
 ### Actual return at the target
 
-The [stopping harness](../target_time.sh) passes a ceiling to the native
-optimizer and checks both the returned call count and COCO's evaluation
+The archived experiment passed a ceiling to the Rust optimizer.
+The [timing script](../target_time.sh) now collects new measurements
+with the [Makoto solver](../coco/solver.mkt) and
+`--study rescue --previous rebound --current rescue`.
+
+The driver checks both the returned call count and COCO's evaluation
 counter. Timing includes the live objective, callback, return and model
 destruction. Each of [two](target.csv.gz) [blocks](target-repeat.csv.gz)
 warmed both solvers and alternated order for 16 pairs per case. The
@@ -190,9 +194,12 @@ time to the first hit or scaled cap was essentially flat at 0.9990
 
 ### Native optimizer time
 
-The [native benchmark](../overhead.rs) checks proposed inputs and costs
-before timing. Recorded costs isolate the search loop. The shifted
-quadratic includes a live Rust objective. Ratios below one favor the
+The tables report the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark checked proposed inputs and costs before timing.
+Recorded costs isolated the search loop. The shifted quadratic
+included a live objective. Ratios below one favor the
 update. Each pair times five searches. The repeated-dimension test
 uses 2,880 pairs per cell across six runs. The changing-dimension test
 uses 1,440 pairs per cell across three runs.

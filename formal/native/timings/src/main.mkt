@@ -141,6 +141,8 @@ struct Sweep {
     wire: u64,
     multi: bool,
     digest: bool,
+    header: bool,
+    makoto_reference: bool,
     checksums: [u64; 26],
     makoto: [u64; 52],
     rust: [u64; 52],
@@ -156,7 +158,7 @@ fn cases(short: bool) -> usize {
 fn finish(s: &mut Sweep, timings: &mut Vec<u64>) -> bool
     uses alloc
 {
-    if !s.workload {
+    if !s.workload || (s.makoto_reference && !s.header) {
         return false;
     }
     let n = cases(s.short);
@@ -188,6 +190,7 @@ fn finish(s: &mut Sweep, timings: &mut Vec<u64>) -> bool
     s.makoto = [0u64; 52];
     s.rust = [0u64; 52];
     s.workload = false;
+    s.header = false;
     s.wire = 0;
     true
 }
@@ -288,6 +291,33 @@ fn workload(s: &mut Sweep, samples: u64, mib: u64) -> bool {
     true
 }
 
+// Archived logs may omit the Rust header. The new reference must be
+// identified in both columns of every process before its first case.
+fn table_header(s: &mut Sweep, line: &[u8], a: &[usize; 12], b: &[usize; 12]) -> bool {
+    if !s.workload || s.header || s.wire != 0
+        || !matches(&line, a[0], b[0], b"bytes")
+        || !matches(&line, a[1], b[1], b"iterations")
+        || !matches(&line, a[2], b[2], b"clock")
+        || !matches(&line, a[3], b[3], b"Makoto(ns/op)")
+        || !matches(&line, a[5], b[5], b"Makoto(ns/B)")
+        || !matches(&line, a[7], b[7], b"ratio")
+        || !matches(&line, a[8], b[8], b"Makoto-wins")
+        || !matches(&line, a[9], b[9], b"paired-saved-ns")
+        || !matches(&line, a[10], b[10], b"sum") {
+        return false;
+    }
+    let reference = matches(&line, a[4], b[4], b"Reference(ns/op)")
+        && matches(&line, a[6], b[6], b"Reference(ns/B)");
+    let legacy = matches(&line, a[4], b[4], b"Rust(ns/op)")
+        && matches(&line, a[6], b[6], b"Rust(ns/B)");
+    if (!reference && !legacy) || (s.process > 1 && reference != s.makoto_reference) {
+        return false;
+    }
+    s.header = true;
+    s.makoto_reference = reference;
+    true
+}
+
 fn parse_line(s: &mut Sweep, timings: &mut Vec<u64>, losses: &mut Vec<u64>,
               line: &[u8], digest: &[u8]) -> bool
     uses alloc, io
@@ -298,6 +328,11 @@ fn parse_line(s: &mut Sweep, timings: &mut Vec<u64>, losses: &mut Vec<u64>,
     let mut a = [0usize; 12];
     let mut b = [0usize; 12];
     let count = columns(&line, &mut a, &mut b);
+    if (matches(&line, a[0], b[0], b"bytes") && matches(&line, a[1], b[1], b"iterations"))
+        || find(&line, b"Reference(ns/", 0) < line.len()
+        || find(&line, b"Rust(ns/", 0) < line.len() {
+        return count == 11 && table_header(&mut s, &line, &a, &b);
+    }
     if find(&line, b"Benchmark executable SHA-256 ", 0) == 0 {
         if s.digest || count != 4 || !matches(&line, a[3], b[3], &digest) {
             eprint_bytes(b"benchmark log does not name the presented binary\n");
@@ -337,7 +372,7 @@ fn parse_line(s: &mut Sweep, timings: &mut Vec<u64>, losses: &mut Vec<u64>,
         let clock = if elapsed { 1usize } else { 0usize };
         return measurement(&mut s, &mut losses, &line, clock, &a, &b);
     }
-    // Build output and the table header are part of the hashed log.
+    // Build output is part of the hashed log.
     true
 }
 
@@ -503,7 +538,7 @@ fn range(data: &[u64], short: bool, clock: usize) -> Range {
                 low = Median { faster: m.faster, whole: m.whole, fraction: m.fraction };
             }
             if m.whole > high.whole || (m.whole == high.whole && m.fraction > high.fraction) {
-                high = m;
+                high = Median { faster: m.faster, whole: m.whole, fraction: m.fraction };
             }
         }
     }
@@ -537,7 +572,7 @@ fn decimal(whole: u64, tail: u128, places: usize)
     print_bytes(&digits[0..end]);
 }
 
-fn print_losses(rows: &[u64])
+fn print_losses(rows: &[u64], makoto_reference: bool)
     uses io
 {
     print_str("[");
@@ -569,7 +604,11 @@ fn print_losses(rows: &[u64])
         }
         print_str(",\"makoto_ns_per_frame\":");
         decimal(rows[i + 4] / UNITS, (rows[i + 4] % UNITS) as u128, 9);
-        print_str(",\"rust_ns_per_frame\":");
+        if makoto_reference {
+            print_str(",\"reference_ns_per_frame\":");
+        } else {
+            print_str(",\"rust_ns_per_frame\":");
+        }
         decimal(rows[i + 5] / UNITS, (rows[i + 5] % UNITS) as u128, 9);
         print_str("}");
         i += 6;
@@ -638,8 +677,12 @@ fn report(s: &Sweep, timings: &[u64], losses: &[u64], image: &[u8], log: &[u8]) 
     print_uint(s.both);
     print_str(",\"case_process_medians_faster_by_clock\":");
     by_clock(s.faster[0], s.faster[1]);
-    print_str(",\"medians_tied_or_faster_in_rust\":");
-    print_losses(&losses);
+    if s.makoto_reference {
+        print_str(",\"reference\":\"makoto\",\"medians_tied_or_faster_in_reference\":");
+    } else {
+        print_str(",\"medians_tied_or_faster_in_rust\":");
+    }
+    print_losses(&losses, s.makoto_reference);
     print_str(",\"paired_samples_per_clock\":");
     print_uint(total as u64);
     print_str(",\"paired_wins\":");
@@ -688,6 +731,7 @@ fn check(image: &[u8], log: &[u8], short: bool, record: bool) -> bool
     let mut s = Sweep {
         short: short, processes: 1, process: 0, samples: 0, mib: 0,
         workload: false, wire: 0, multi: false, digest: false,
+        header: false, makoto_reference: false,
         checksums: [u64::MAX; 26], makoto: [0u64; 52], rust: [0u64; 52],
         faster: [0u64; 2], wins: [0u64; 2], both: 0,
     };

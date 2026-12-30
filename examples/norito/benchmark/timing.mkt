@@ -1,0 +1,228 @@
+// One timed interval in nanoseconds. Both sides run the same number of
+// operations. Keep the totals exact until the final decimal conversion.
+pub struct Sample {
+    pub wall: u64,
+    pub cpu: u64,
+    pub sum: u64,
+}
+
+struct Duration { ns: i128 }
+
+fn record(out: &mut Vec<Sample>, sample: &Sample) uses alloc {
+    vec_push(&mut out, Sample { wall: sample.wall, cpu: sample.cpu, sum: sample.sum });
+}
+
+pub fn pair(reference: &mut Vec<Sample>, makoto: &mut Vec<Sample>,
+            first: &Sample, second: &Sample, reference_first: bool) uses alloc {
+    assert first.sum == second.sum;
+    if reference_first {
+        record(&mut reference, &first);
+        record(&mut makoto, &second);
+    } else {
+        record(&mut reference, &second);
+        record(&mut makoto, &first);
+    }
+}
+
+struct Stats {
+    reference: i128,
+    makoto: i128,
+    saved: i128,
+    wins: usize,
+}
+
+fn sift(data: &mut [Duration], root: usize, n: usize) {
+    let mut i = root;
+    while i < n / 2
+        decreases n - i
+    {
+        let mut j = i * 2 + 1;
+        if j + 1 < n && data[j].ns < data[j + 1].ns { j += 1; }
+        if data[i].ns >= data[j].ns { break; }
+        slice_swap(&mut data, i, j);
+        i = j;
+    }
+}
+
+// Twice the median represents half-nanoseconds even for signed differences.
+fn twice_median(data: &mut [Duration]) -> i128 {
+    let n = data.len();
+    assert n != 0;
+    let mut root = n / 2;
+    while root > 0
+        decreases root
+    {
+        root -= 1;
+        sift(&mut data, root, n);
+    }
+    let mut end = n;
+    while end > 1
+        decreases end
+    {
+        end -= 1;
+        slice_swap(&mut data, 0, end);
+        sift(&mut data, 0, end);
+    }
+    data[(n - 1) / 2].ns + data[n / 2].ns
+}
+
+fn stats(reference: &[Sample], makoto: &[Sample], cpu: bool) -> Stats uses alloc {
+    let n = reference.len();
+    assert n > 0 && n == makoto.len();
+    let mut r: Vec<Duration> = vec_new();
+    let mut m: Vec<Duration> = vec_new();
+    let mut savings: Vec<Duration> = vec_new();
+    assert vec_try_reserve(&mut r, n);
+    assert vec_try_reserve(&mut m, n);
+    assert vec_try_reserve(&mut savings, n);
+    let mut wins = 0usize;
+    for i in 0usize..n {
+        assert reference[i].sum == makoto[i].sum;
+        let a = if cpu { reference[i].cpu } else { reference[i].wall };
+        let b = if cpu { makoto[i].cpu } else { makoto[i].wall };
+        if a > b { wins += 1; }
+        // Pair before sorting. Subtracting independent medians loses
+        // information about preemption within each alternating pair.
+        vec_push(&mut savings, Duration { ns: (a as i128) - (b as i128) });
+        vec_push(&mut r, Duration { ns: a as i128 });
+        vec_push(&mut m, Duration { ns: b as i128 });
+    }
+    let rr = twice_median(&mut r);
+    let mm = twice_median(&mut m);
+    let delta = twice_median(&mut savings);
+    Stats {
+        reference: rr,
+        makoto: mm,
+        saved: delta,
+        wins: wins,
+    }
+}
+
+// Round the exact fraction to nearest, with ties to even.
+fn rounded(numerator: u128, denominator: u128) -> u128 {
+    let q = numerator / denominator;
+    let remainder = numerator % denominator;
+    let complement = denominator - remainder;
+    if remainder > complement || (remainder == complement && q % 2 == 1) { return q + 1; }
+    q
+}
+
+pub fn field(top: u128, bottom: u128, places: usize, width: usize) uses io {
+    // A binary u128 needs at most 39 digits, plus the decimal point.
+    let mut digits = [32u8; 40];
+    let mut start = digits.len();
+    let mut value = top;
+    for i in 0usize..places { value = value * 10; }
+    value = rounded(value, bottom);
+    for i in 0usize..39 {
+        if places != 0 && i == places {
+            start -= 1;
+            digits[start] = 46;
+        }
+        start -= 1;
+        digits[start] = 48 + ((value % 10) as u8);
+        value = value / 10;
+        if i >= places && value == 0 { break; }
+    }
+    if start > digits.len() - width { start = digits.len() - width; }
+    print_bytes(&digits[start..digits.len()]);
+}
+
+pub fn header(sum: &[u8]) uses io {
+    print_str(" bytes iterations   clock Makoto(ns/op) Reference(ns/op) Makoto(ns/B) Reference(ns/B)");
+    print_str("    ratio Makoto-wins paired-saved-ns ");
+    print_bytes(&sum);
+    println();
+}
+
+fn row(bytes: usize, count: usize, clock: &[u8], s: &Stats, samples: usize, sum: u64) uses io {
+    let r = s.reference as u128;
+    let m = s.makoto as u128;
+    let divisor = 2 * (count as u128);
+    field(bytes as u128, 1, 0, 6);
+    print_str(" ");
+    field(count as u128, 1, 0, 10);
+    print_str(" ");
+    print_bytes(&clock);
+    print_str(" ");
+    field(m, divisor, 2, 13);
+    print_str(" ");
+    field(r, divisor, 2, 16);
+    if bytes == 0 {
+        print_str("          n/a             n/a");
+    } else {
+        let total = divisor * (bytes as u128);
+        print_str(" ");
+        field(m, total, 4, 12);
+        print_str(" ");
+        field(r, total, 4, 15);
+    }
+    if r == 0 {
+        // The thread clock may round a short interval to zero.
+        if m == 0 { print_str("      NaN"); } else { print_str("      inf"); }
+    } else {
+        print_str(" ");
+        field(m, r, 2, 8);
+    }
+    print_str(" ");
+    print_uint(s.wins as u64);
+    print_str("/");
+    print_uint(samples as u64);
+    if s.saved < 0 {
+        print_str(" -");
+        field((-s.saved) as u128, divisor, 2, 0);
+    } else {
+        print_str(" +");
+        field(s.saved as u128, divisor, 2, 0);
+    }
+    print_str(" ");
+    print_uint(sum);
+    println();
+}
+
+pub fn report(bytes: usize, count: usize, reference: &[Sample], makoto: &[Sample]) uses alloc, io {
+    assert count > 0;
+    let wall = stats(&reference, &makoto, false);
+    let cpu = stats(&reference, &makoto, true);
+    let samples = reference.len();
+    let sum = reference[samples - 1].sum;
+    row(bytes, count, b"elapsed", &wall, samples, sum);
+    row(bytes, count, b" thread", &cpu, samples, sum);
+}
+
+#[test]
+fn paired_differences() uses alloc {
+    let mut r: Vec<Sample> = vec_new();
+    let mut m: Vec<Sample> = vec_new();
+    assert vec_try_reserve(&mut r, 3);
+    assert vec_try_reserve(&mut m, 3);
+    vec_push(&mut r, Sample { wall: 100, cpu: 10, sum: 1 });
+    vec_push(&mut r, Sample { wall: 2, cpu: 100, sum: 2 });
+    vec_push(&mut r, Sample { wall: 3, cpu: 11, sum: 3 });
+    vec_push(&mut m, Sample { wall: 101, cpu: 20, sum: 1 });
+    vec_push(&mut m, Sample { wall: 1, cpu: 99, sum: 2 });
+    vec_push(&mut m, Sample { wall: 2, cpu: 10, sum: 3 });
+    let wall = stats(&r, &m, false);
+    let cpu = stats(&r, &m, true);
+    assert wall.wins == 2 && wall.saved == 2;
+    assert cpu.wins == 2 && cpu.saved == 2;
+    assert cpu.reference == 22 && cpu.makoto == 40;
+}
+
+#[test]
+fn ties_and_even_medians() uses alloc {
+    let mut r: Vec<Sample> = vec_new();
+    let mut m: Vec<Sample> = vec_new();
+    assert vec_try_reserve(&mut r, 2);
+    assert vec_try_reserve(&mut m, 2);
+    vec_push(&mut r, Sample { wall: 2, cpu: 0, sum: 0 });
+    vec_push(&mut r, Sample { wall: 7, cpu: u64::MAX, sum: 0 });
+    vec_push(&mut m, Sample { wall: 2, cpu: u64::MAX, sum: 0 });
+    vec_push(&mut m, Sample { wall: 11, cpu: 1, sum: 0 });
+    let wall = stats(&r, &m, false);
+    let cpu = stats(&r, &m, true);
+    assert wall.wins == 0 && wall.saved == -4;
+    assert wall.reference == 9 && wall.makoto == 13;
+    assert cpu.wins == 1 && cpu.saved == -1;
+    assert rounded(5, 2) == 2 && rounded(7, 2) == 4;
+}

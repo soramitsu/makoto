@@ -1,0 +1,106 @@
+// Temporary timed builds bind these three functions to the same backend
+// kernels as the other Norito comparisons. An unbound call must fail.
+pub fn selected_crc(data: &[u8]) -> u64 {
+    assert false;
+    0
+}
+
+pub fn vector_available() -> bool {
+    assert false;
+    false
+}
+
+pub fn native_utf8(data: &[u8]) -> bool {
+    assert false;
+    false
+}
+
+// The callers have checked capacity and pass disjoint slices. Avoid the
+// quadratic prefix rechecks of the package's general copying loops.
+pub fn copy(out: &mut [u8], data: &[u8]) {
+    assert out.len() == data.len();
+    for i in 0usize..data.len() { out[i] = data[i]; }
+}
+
+// Compact lengths grow after the field has been written. Shift from the
+// end so overlapping source and destination retain every byte.
+pub fn open_space(out: &mut [u8], extra: usize) {
+    let count = out.len() - extra;
+    for i in 0usize..count {
+        let at = count - i - 1;
+        out[at + extra] = out[at];
+    }
+}
+
+// --- simdutf8.mkt ---
+// A linear traversal for the seed. The package's recursive scan model
+// reaches its depth limit at 8 KiB. Retain the original block predicate
+// and carry the preceding word across every boundary.
+pub fn valid_utf8(data: &[u8], at: usize, end: usize) -> bool {
+    if end > data.len() || at > end { return false; }
+    if typed_kernel::vector_available() {
+        return typed_kernel::native_utf8(&data[at..end]);
+    }
+    let count = (end - at) / 8;
+    let mut previous = 0u64;
+    for i in 0usize..count {
+        let pos = at + 8 * i;
+        let mut word = 0u64;
+        for j in 0usize..8 {
+            word = (word <<% 8) | (data[pos + 7 - j] as u64);
+        }
+        if !utf8_block(word, previous) { return false; }
+        previous = word;
+    }
+    // Even a full last block needs a zero lane to expose a truncated scalar.
+    let mut tail = 0u64;
+    for i in at + 8 * count..end {
+        tail = (tail <<% 8) | (data[end - 1 - (i - at - 8 * count)] as u64);
+    }
+    utf8_block(tail, previous)
+}
+
+// --- typed.mkt ---
+#[test]
+fn checked_string_client() {
+    let mut schema = [0u8; 16];
+    string_schema(&mut schema);
+    assert schema == b"\x83\x94\xf7\x12\x28\xa9\xb0\xf1\x40\x29\xb9\x69\x05\x0b\xd7\xc3";
+    let mut value = text::empty();
+    let body = b"xyz\xc3\xa9";
+    assert prepare(&mut value, &body);
+    assert !prepare(&mut value, b"\xc1\xaf");
+    let mut raw = [99u8; 46];
+    let mut owned = [55u8; 46];
+    assert encode_text(&mut raw, &schema, &body, 8) == 46;
+    assert encode_prepared(&mut owned, &schema, &value, 8) == 46;
+    assert raw == owned && raw[39] == 2 && raw[40] == 5;
+    assert borrow_text(&raw, &schema, 8) == 41;
+    raw[45] ^= 1;
+    assert borrow_text(&raw, &schema, 8) == 0;
+    assert encode_text(&mut raw, &schema, b"\xc1\xaf", 8) == 0;
+    assert encode_prepared(&mut owned[0..45], &schema, &value, 8) == 0;
+}
+
+// --- typed_batch.mkt ---
+#[test]
+fn checked_receipt_client() {
+    let schema = b"\xd9\x51\x5a\x9d\x79\x69\xcc\xa3\xdf\x38\x33\x71\xe4\x18\xbb\xc3";
+    let mut value = text::empty();
+    let body = b"xyz\xc3\xa9";
+    assert prepare(&mut value, &body);
+    assert !prepare(&mut value, b"\xc1\xaf");
+    let mut raw = [99u8; 56];
+    let mut owned = [55u8; 56];
+    assert receipt_batch(&mut raw, &schema, b"\xc1\xaf", 8, 56, 1, 1) == u64::MAX;
+    assert receipt_batch(&mut raw, &schema, &body, 8, 56, 1, 0) == 0;
+    assert receipt_batch_prepared(&mut owned, &schema, &value, 8, 56, 1, 0) == 0;
+    assert raw == [99u8; 56] && owned == [55u8; 56];
+    let sum = receipt_batch(&mut raw, &schema, &body, 8, 56, u64::MAX, 2);
+    assert sum != u64::MAX;
+    assert receipt_batch_prepared(&mut owned, &schema, &value, 8, 56, u64::MAX, 2) == sum;
+    assert raw == owned && raw[39] == 2 && raw[40] == 8;
+    for i in 41usize..49 { assert raw[i] == 0; }
+    assert raw[49] == 6 && raw[50] == 5;
+    assert receipt_batch_prepared(&mut owned[0..55], &schema, &value, 8, 56, 1, 1) == u64::MAX;
+}

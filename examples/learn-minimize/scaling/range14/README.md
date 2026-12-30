@@ -56,7 +56,7 @@ one record in window two preceded two productive windows. A smaller
 radius and step worked from call 257. In a control with offsets 0–15
 the smaller radius rounded to zero by the second batch at eight sizes.
 The solver now keeps the wider schedule when that would happen on
-every axis. All 869,120 [integer control proposals](../check_inputs.rs)
+every axis. All 869,120 [integer control proposals](../check_inputs.mkt)
 then matched, including mixed spans and full-width endpoints.
 
 **Five started after 384 calls.** Both 20088 and 20239 had two
@@ -98,7 +98,7 @@ The earlier sample covers instances 1–2800 and 20001–20300 at both
 dimensions. We [compared the inputs](paths.csv.gz) proposed by the
 two solvers against the earlier measured cost histories. Each cost
 history was checked against the earlier checkpoints, first hits and
-final cost. The [comparison](../reconsider/path.rs) stops at the first
+final cost. The [comparison](../reconsider/path.mkt) stops at the first
 different input. All 6,186 earlier successes matched throughout. We ran
 the 14 changed paths live in pairs at [1,024](replay640.csv.gz) and
 [2,048](scaled640.csv.gz) calls.
@@ -132,8 +132,12 @@ concentrated in the 14 cases.
 
 ## Time to return
 
-We set the actual cost ceiling and timed [the Rust call](../plateau/target.rs)
-through its return, including live COCO evaluations and the callback.
+The archived timings used Rust. The [timing script](../target_time.sh)
+now collects new measurements with the [Makoto solver](../coco/solver.mkt)
+and `--study range14 --previous reconsider --current range14`.
+
+We set the cost ceiling and timed the call through its return,
+including live COCO evaluations and the callback.
 Each case had a warm-up and [16 measured pairs](target.csv.gz) with
 alternating order. Misses paid the full 1,024 calls.
 
@@ -179,10 +183,15 @@ gave an updated/reference ratio of 0.9720. Restoring the
 [0.9617](policy-only-overhead-normal-1.csv.gz). Both changes helped
 in both module orders.
 
-The [native harness](../overhead.rs) checks the complete input and
-cost sequences before timing. It replays five measured cost streams
-per dimension from instances 11–15, or evaluates a shifted quadratic
-in Rust. We alternated versions after each pass through the sizes and
+The archived timings used Rust. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+For the code generation control, `--single-unit` now enables link-time
+optimization of the generated C.
+
+The benchmark checked the complete input and cost sequences before
+timing. It replayed five measured cost streams per dimension from
+instances 11–15 or evaluated a shifted quadratic. We alternated
+versions after each pass through the sizes and
 reversed which Rust module contained each version. Each file covers
 2,400 searches per version per cell. The primary fixed comparisons
 use three files per module order, the rest two. Both module orders
@@ -240,6 +249,21 @@ optimizers.
 
 ## Reproduce
 
+### Path replay
+
+From `examples/learn-minimize/scaling`, follow the
+[Makoto setup](../studies/README.md#historical-path-replay) and select
+`reconsider` as the previous policy. To reuse measured cost vectors,
+add `--cache DIR` to the path command.
+
+```sh
+work=$(mktemp -d)
+./reconsider_paths.sh --study range14 --previous reconsider --out "$work/paths.csv"
+gzip -dc range14/paths.csv.gz | cmp - "$work/paths.csv"
+```
+
+### Archive checks and legacy experiments
+
 Run from `examples/learn-minimize/scaling`. The [audit](../study.sh)
 checks the archived results with Kamotsu, gzip and shell utilities. To replay
 the fourteen changed paths and check the proposed inputs, restore both
@@ -256,7 +280,7 @@ unset PYTHONPATH
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
 old="$work/previous"
-mkdir -p "$src/minimize" "$runner/plateau"
+mkdir -p "$src/minimize" "$runner"
 cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
 patch -d "$src" -F0 -p1 < regions/previous.patch
@@ -269,9 +293,8 @@ patch -d "$old" -F0 -p1 < range14/previous.patch
 cp *.rs "$runner/"
 ./stage-results.sh "$runner"
 cp -R range14 reconsider crossing "$runner/"
-cp plateau/target.rs "$runner/plateau/"
 "$runner/study.sh" range14 --replay "$old"
-"$runner/overhead.sh" --previous "$old" --check-inputs
+"$runner/overhead.sh" --previous reconsider --check-inputs
 ```
 
 To regenerate all 67 data files, run `bash range14/reproduce.sh` from
@@ -289,8 +312,9 @@ also validates all repeated objective results and timing coverage.
 The recorded runs used Python 3.12.16, COCO 2.8.4 and Rust 1.95.0
 with `rustc -O --edition=2021` on arm64 macOS. The recorded timing
 runs reused each native executable for consecutive repeats. The
-script rebuilds it per output file. Absolute times vary with
-system load.
+script now rebuilds the Makoto benchmark per output file, including the
+`range14-copy`, `range14-no-groups` and `range14-policy-only` controls.
+Absolute times vary with system load.
 
 | Source | SHA-256 |
 | --- | --- |

@@ -141,11 +141,14 @@ arithmetic for large steps and mixed spans. The public API, costs,
 stored coordinates and visited keys retain their original widths.
 There is no state shared between searches.
 
-The [native harness](../overhead.rs) replays recorded costs from ten
-Weierstrass trajectories and also runs ten live shifted quadratics.
-It verifies identical inputs and costs through 256 calls on each
-trajectory before measuring. Each entry is the median ratio of new
-to previous wall time in 2,880 matched pairs of five searches.
+The table reports the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark replayed recorded costs from ten Weierstrass trajectories
+and ran ten live shifted quadratics. It verified identical inputs and
+costs through 256 calls on each trajectory before measuring.
+Each entry is the median ratio of new to previous wall time in
+2,880 matched pairs of five searches.
 We pooled [six](overhead.csv.gz) [runs](overhead-repeat.csv.gz)
 ([3](overhead-3.csv.gz), [4](overhead-4.csv.gz), [5](overhead-5.csv.gz),
 [6](overhead-6.csv.gz)). Smaller ratios are faster.

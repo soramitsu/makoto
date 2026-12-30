@@ -1,0 +1,319 @@
+// Seed entry point for study.sh --reference and reconsider_paths.sh.
+// Only the fixed, unquoted, current first-repeat function 16 rows belong
+// here. The general report reader also accepts paired and shuffled columns.
+mod number;
+mod measure;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::float_parse::parse;
+use std::fs::read;
+use std::little_endian::load64;
+use std::sha256::hex;
+
+fn header(data: &[u8]) -> Option<usize> {
+    let stop = find(&data, b"\n", 0);
+    if stop >= data.len() || !equal(&data[0..stop], b"d,f,instance,seed,solver,budget,calls,f0,fopt,best,duration_us,gap64,gap128,gap256,gap512,gap1024,n50,us50,n90,us90,n99,us99,version,repeat,better_prefixes,worse_prefixes") {
+        return None;
+    }
+    Some(stop + 1)
+}
+
+fn order(bits: u64) -> i128 {
+    if bits < 0x8000000000000000 { bits as i128 }
+    else { -((bits - 0x8000000000000000) as i128) }
+}
+
+fn row(data: &[u8], start: usize, x: &mut [u64; 26]) -> Option<usize> {
+    let mut p = start;
+    let mut earliest = 2u64;
+    let mut elapsed = 0u64;
+    for k in 0usize..26 {
+        let a = p;
+        while p < data.len() && data[p] != 44 && data[p] != 10 {
+            p += 1;
+        }
+        if p >= data.len() || (data[p] == 10) != (k == 25) { return None; }
+        if k == 4 {
+            if !equal(&data[a..p], b"Makoto") { return None; }
+        } else if k == 22 {
+            if !equal(&data[a..p], b"current") { return None; }
+        } else if (k >= 7 && k <= 9) || (k >= 11 && k <= 15) {
+            let value = parse(&data[a..p])?;
+            x[k] = value;
+        } else if k >= 16 && k <= 21 && a == p {
+            if k % 2 == 1 && x[k-1] != 0 { return None; }
+            x[k] = 0;
+            earliest = 0;
+        } else {
+            let n = parse_u64(&data[a..p])?;
+            x[k] = n;
+            if k >= 16 && k <= 21 {
+                if earliest == 0 { return None; }
+                if k % 2 == 0 {
+                    if n < earliest || n > x[6] { return None; }
+                    earliest = n;
+                } else {
+                    if n < elapsed || n > x[10] { return None; }
+                    elapsed = n;
+                }
+            }
+        }
+        p += 1;
+    }
+    if (x[0] != 320 && x[0] != 640) || x[1] != 16 || x[2] == 0 || x[2] >= 30000
+        || x[3] != x[0] * 100000 + 1600 + x[2] || x[5] != x[0] * 16 / 5 || x[6] != x[5]
+        || x[23] != 1 || x[24] > x[6] || x[25] > x[6] - x[24] { return None; }
+
+    // Include the final value when checking the reported threshold crossings.
+    let gap = number::remaining(order(x[7]), order(x[8]), order(x[9]))?;
+    let limits = [0x3fe0000000000000u64, 0x3fb999999999999a, 0x3f847ae147ae147b];
+    let mut prev = 0x3ff0000000000000i128;
+    let mut point = 64u64;
+    for j in 0usize..6 {
+        let mut value = gap;
+        if j < 5 {
+            value = order(x[11+j]);
+            if point == x[5] {
+                if !number::close(value, gap) { return None; }
+                continue;
+            }
+        } else { point = x[5]; }
+        if value < -0x3ddb7cdfd9d7bdbbi128 || value > prev { return None; }
+        for i in 0usize..3 {
+            let n = x[16+2*i];
+            if (n > 0 && n <= point) != (value <= limits[i] as i128) { return None; }
+        }
+        prev = value;
+        point *= 2;
+    }
+    Some(p)
+}
+
+// Later rows replace earlier measurements of the same input. Prefix counts
+// only compare adjacent generations and expire at the next '#' boundary.
+fn reference(data: &[u8], study: u64) -> Option<bool> uses alloc, io {
+    let mut p = header(&data)?;
+    print_bytes(&data[0..p]);
+    let mut latest: Vec<usize> = vec_new();
+    let mut keys: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut latest, 60000) || !vec_try_reserve(&mut keys, 60000) { return None; }
+    for i in 0usize..60000 { vec_push(&mut latest, 0); }
+    let mut boundary = 0usize;
+    let mut x = [0u64; 26];
+    while p < data.len() {
+        if data[p] == 35 {
+            p += 1;
+            boundary = p;
+        }
+        let end = row(&data, p, &mut x)?;
+        let base = if x[0] == 320 { 0usize } else { 30000usize };
+        let key = base + x[2] as usize;
+        if latest[key] == 0 { vec_push(&mut keys, key); }
+        latest[key] = p;
+        p = end;
+    }
+    if keys.len() == 0 { return None; }
+    let count = if study == 14 { keys.len() } else { latest.len() };
+    for i in 0usize..count {
+        let key = if study == 14 { keys[i] } else { i };
+        let start = latest[key];
+        if start == 0 { continue; }
+        let stop = find(&data, b"\n", start);
+        if stop >= data.len() { return None; }
+        if start < boundary {
+            let mut suffix = stop;
+            let mut commas = 0usize;
+            while suffix > start && commas < 2 {
+                suffix -= 1;
+                if data[suffix] == 44 { commas += 1; }
+            }
+            if commas != 2 { return None; }
+            print_bytes(&data[start..suffix+1]);
+            print_str("0,0\n");
+        } else {
+            print_bytes(&data[start..stop+1]);
+        }
+    }
+    Some(true)
+}
+
+fn word(n: u64) uses io {
+    let mut bytes = [0u8; 8];
+    for i in 0usize..8 { bytes[i] = (n >> (i as u32 * 8)) as% u8; }
+    print_bytes(&bytes);
+}
+
+fn checked(data: &[u8], x: &[u64; 26]) -> Option<bool> {
+    let mut gaps = [0u64; 4096];
+    let mut hits = [0u64; 3];
+    let best = measure::progress(&data, 8, x[5] as usize, x[8], &mut gaps, &mut hits)?;
+    if load64(&data, 0) != x[7] || best != x[9] { return None; }
+    let mut n = 64usize;
+    for i in 0usize..5 {
+        if gaps[n-1] != x[11+i] { return None; }
+        n *= 2;
+    }
+    for i in 0usize..3 {
+        if hits[i] != x[16+2*i] { return None; }
+    }
+    Some(true)
+}
+
+fn cache(x: &[u64; 26]) -> Option<bool> uses alloc, fs, io {
+    let mut path: Vec<u8> = vec_new();
+    if !append(&mut path, b"cache/") || !append_decimal(&mut path, x[0])
+        || !append(&mut path, b"_") || !append_decimal(&mut path, x[2])
+        || !append(&mut path, b".npy") { return None; }
+    let raw = match read(&path, 81932) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let start = measure::payload(&raw, x[5] as usize)?;
+    checked(&raw[start..raw.len()], &x)?;
+    word(x[0]);
+    print_bytes(&raw[start..raw.len()]);
+    Some(true)
+}
+
+fn task(x: &[u64; 26]) uses io {
+    print_uint(x[0]);
+    print_str(" 16 ");
+    print_uint(x[2]);
+    print_str(" ");
+    print_uint(x[3]);
+    print_str(" ");
+    print_uint(x[5]);
+    print_str(" 0\n");
+}
+
+// Modes 5 through 8 retain the trace package's job, live value, cache
+// and report formats. A report consumes exactly one verdict per input.
+fn replay(rows: &[u8], values: &[u8], changes: &[u8], mode: u64) -> Option<bool> uses alloc, fs, io {
+    let mut p = header(&rows)?;
+    if p >= rows.len() { return None; }
+    let mut x = [0u64; 26];
+    let mut q = 0usize;
+    let mut r = 0usize;
+    if mode == 8 { print_str("d,instance,budget,trace_sha256,first_change\n"); }
+    while p < rows.len() {
+        let next = row(&rows, p, &mut x)?;
+        p = next;
+        if mode == 5 { task(&x); continue; }
+        if mode == 7 { cache(&x)?; continue; }
+        if mode == 8 {
+            if values.len() - q < 8 || load64(&values, q) != x[0] { return None; }
+            q += 8;
+        }
+        let len = x[5] as usize * 8;
+        if values.len() - q < len { return None; }
+        checked(&values[q..q+len], &x)?;
+        if mode == 6 {
+            word(x[0]);
+            print_bytes(&values[q..q+len]);
+        } else {
+            let stop = find(&changes, b"\n", r);
+            if stop >= changes.len() { return None; }
+            let change = parse_u64(&changes[r..stop])?;
+            if change > x[5] { return None; }
+            r = stop + 1;
+            let digest = hex(&values[q..q+len]);
+            print_uint(x[0]);
+            print_str(",");
+            print_uint(x[2]);
+            print_str(",");
+            print_uint(x[5]);
+            print_str(",");
+            print_bytes(&digest);
+            print_str(",");
+            print_uint(change);
+            println();
+        }
+        q += len;
+    }
+    if mode == 8 {
+        if r != changes.len() || values.len()-q != 8 || load64(&values, q) != 0 { return None; }
+    } else {
+        if q != values.len() { return None; }
+        if mode != 5 { word(0); }
+    }
+    Some(true)
+}
+
+fn dispatch() -> Option<bool> uses alloc, env, io, fs {
+    let mode = argument(1, 8)?;
+    if mode == 3 {
+        let study = argument(3, 19)?;
+        let mut path = [0u8; 4096];
+        let size = os_arg(2, &mut path);
+        if study < 14 || size <= 0 { return None; }
+        let history = match read(&path[0..size as usize], 16777216) {
+            Ok(data) => data,
+            Err(_) => { return None; },
+        };
+        return reference(&history, study);
+    }
+    if mode < 5 { return None; }
+    let rows = match read(b"rows", 16777216) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    if mode == 5 || mode == 7 { return replay(&rows, b"", b"", mode); }
+    if mode == 6 {
+        let values = match read(b"values", 134348800) {
+            Ok(data) => data,
+            Err(_) => { return None; },
+        };
+        return replay(&rows, &values, b"", mode);
+    }
+    let stream = match read(b"stream", 134414408) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let changes = match read(b"changes", 65536) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    replay(&rows, &stream, &changes, mode)
+}
+
+fn main() -> u8 uses alloc, env, io, fs {
+    match dispatch() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"Invalid or missing historical measurements.\n"); 1 },
+    }
+}
+
+#[test]
+fn paired_first_repeat() {
+    let mut x = [0u64; 26];
+    let valid = b"320,16,1,32001601,Makoto,1024,1024,1,0,0.5,123,1,1,1,1,0.5,1024,123,,,,,current,1,0,0\n";
+    assert row(&valid, 0, &mut x) == Some(valid.len());
+    assert x[16] == 1024 && x[18] == 0 && x[20] == 0;
+    let no_time = b"320,16,1,32001601,Makoto,1024,1024,1,0,0.5,123,1,1,1,1,0.5,1024,,,,,,current,1,0,0\n";
+    assert row(&no_time, 0, &mut x) == None;
+    let late = b"320,16,1,32001601,Makoto,1024,1024,1,0,0.5,123,1,1,1,0.5,0.5,1024,123,,,,,current,1,0,0\n";
+    assert row(&late, 0, &mut x) == None;
+    assert row(&valid, 1, &mut x) == None;
+}
+
+#[test]
+fn replay_measurements() {
+    let mut raw = [0u8; 8192];
+    let mut x = [0u64; 26];
+    let valid = b"320,16,1,32001601,Makoto,1024,1024,1,0,0.5,123,1,1,1,1,0.5,1024,123,,,,,current,1,0,0\n";
+    assert row(&valid, 0, &mut x) == Some(valid.len());
+    for i in 0usize..1024 {
+        raw[8*i+6] = 240;
+        raw[8*i+7] = 63;
+    }
+    assert checked(&raw, &x) == None;
+    raw[8190] = 224;
+    assert checked(&raw, &x) == Some(true);
+    raw[7] = 127;
+    assert checked(&raw, &x) == None;
+    assert checked(&raw[0..8191], &x) == None;
+}

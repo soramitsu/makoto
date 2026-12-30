@@ -1,0 +1,158 @@
+// Independent String model for the public ABI probes. Layout tags are
+// Fixed (0), Compact (1), Dense (2). Only minor version 0 has padding.
+use std::bytes::equal;
+use std::crc64_xz::checksum;
+use std::leb128::unsigned;
+use std::little_endian::load64;
+use std::little_endian::store64;
+
+pub fn schema() -> [u8; 16] {
+    // First 16 bytes of SHA-256("norito:v1:type-name\0alloc::string::String").
+    b"\x83\x94\xf7\x12\x28\xa9\xb0\xf1\x40\x29\xb9\x69\x05\x0b\xd7\xc3"
+}
+
+fn offset(layout: usize, alignment: usize) -> usize {
+    if layout > 2 || (alignment != 1 && alignment != 8 && alignment != 16
+        && alignment != 32 && alignment != 64 && alignment != 128) { return 0; }
+    if layout == 2 { return 40; }
+    ((40 + alignment - 1) / alignment) * alignment
+}
+
+// Finish a frame only after checking capacity and placing its payload.
+// The stored length and checksum both exclude the alignment padding.
+fn seal(out: &mut [u8], layout: usize, start: usize, end: usize) -> usize {
+    let magic = b"NRT0\0";
+    let hash = schema();
+    for i in 0usize..5 { out[i] = magic[i]; }
+    out[5] = if layout == 2 { 1u8 } else { 0u8 };
+    for i in 0usize..16 { out[6+i] = hash[i]; }
+    out[22] = 0;
+    let crc = checksum(&out[start..end]);
+    assert store64(&mut out, 23, (end - start) as u64);
+    assert store64(&mut out, 31, crc);
+    out[39] = if layout == 1 { 2u8 } else { 0u8 };
+    for i in 40usize..start { out[i] = 0; }
+    end
+}
+
+// A structurally well-formed frame can carry an invalid String payload.
+pub fn bare(out: &mut [u8], payload: &[u8], layout: usize, alignment: usize) -> usize {
+    let start = offset(layout, alignment);
+    if start == 0 || payload.len() > 67108864 || start + payload.len() > out.len() { return 0; }
+    for i in 0usize..payload.len() { out[start+i] = payload[i]; }
+    seal(&mut out, layout, start, start + payload.len())
+}
+
+pub fn encode(out: &mut [u8], text: &[u8], layout: usize, alignment: usize) -> usize {
+    let start = offset(layout, alignment);
+    if start == 0 || text.len() > 67108864 { return 0; }
+    let mut prefix = [0u8; 8];
+    let mut width = 8usize;
+    if layout == 0 {
+        assert store64(&mut prefix, 0, text.len() as u64);
+    } else {
+        width = 0;
+        let mut n = text.len();
+        while n >= 128
+            decreases n
+        {
+            prefix[width] = (128 + n % 128) as u8;
+            width += 1;
+            n = n / 128;
+        }
+        prefix[width] = n as u8;
+        width += 1;
+    }
+    let size = width + text.len();
+    if size > 67108864 || start + size > out.len() || !std::utf8::valid(&text) { return 0; }
+    for i in 0usize..width { out[start+i] = prefix[i]; }
+    for i in 0usize..text.len() { out[start+width+i] = text[i]; }
+    seal(&mut out, layout, start, start + size)
+}
+
+// The input slice ends at the used byte count. A zero result is a refusal.
+pub fn open(input: &[u8], layout: usize, alignment: usize) -> usize {
+    let start = offset(layout, alignment);
+    if start == 0 || start > input.len() || input.len() - start > 67108864 { return 0; }
+    let hash = schema();
+    if !equal(&input[0..5], b"NRT0\0") || !equal(&input[6..22], &hash) || input[22] != 0 { return 0; }
+    if layout == 0 && (input[5] != 0 || input[39] != 0) { return 0; }
+    if layout == 1 && (input[5] != 0 || input[39] != 2) { return 0; }
+    if layout == 2 && (input[5] != 1 || input[39] != 0) { return 0; }
+    for i in 40usize..start { if input[i] != 0 { return 0; } }
+    if load64(&input, 23) != ((input.len() - start) as u64)
+        || load64(&input, 31) != checksum(&input[start..input.len()]) { return 0; }
+    start
+}
+
+fn text_offset(payload: &[u8], layout: usize) -> usize {
+    if payload.len() > 67108864 || layout > 2 { return 0; }
+    let mut width = 8usize;
+    if layout == 0 {
+        if payload.len() < 8 || load64(&payload, 0) != ((payload.len() - 8) as u64) { return 0; }
+    } else {
+        let word = match unsigned(&payload, 0) {
+            Some(w) => w,
+            None => { return 0; },
+        };
+        width = word.next;
+        // Norito uses the shortest unsigned LEB128 encoding.
+        if width > 1 && payload[width-1] == 0 { return 0; }
+        if word.value != ((payload.len() - width) as u64) { return 0; }
+    }
+    if !std::utf8::valid(&payload[width..payload.len()]) { return 0; }
+    width
+}
+
+pub fn valid(payload: &[u8], layout: usize) -> bool {
+    text_offset(&payload, layout) != 0
+}
+
+pub fn matches(payload: &[u8], layout: usize, text: &[u8]) -> bool {
+    let width = text_offset(&payload, layout);
+    if width == 0 || payload.len() - width != text.len() { return false; }
+    for i in 0usize..text.len() { if payload[width+i] != text[i] { return false; } }
+    true
+}
+
+#[test]
+fn compact_alignment() {
+    // Archived public writer case for three ASCII bytes at alignment 128.
+    let mut out = [0xa5u8; 133];
+    assert encode(&mut out, b"Set", 1, 128) == 132;
+    assert load64(&out, 23) == 4 && load64(&out, 31) == 0xface27667ae2397b;
+    assert equal(&out[128..132], b"\x03Set") && out[132] == 0xa5;
+    assert open(&out[0..132], 1, 128) == 128;
+    assert open(&out, 1, 128) == 0 && open(&out[0..131], 1, 128) == 0;
+    assert matches(&out[128..132], 1, b"Set") && !matches(&out[128..132], 1, b"See");
+    out[127] = 1;
+    assert open(&out[0..132], 1, 128) == 0;
+}
+
+#[test]
+fn layout_and_payload() {
+    let mut out = [0u8; 57];
+    assert encode(&mut out, b"x", 0, 16) == 57;
+    assert open(&out, 0, 16) == 48 && open(&out, 1, 16) == 0;
+    assert load64(&out, 48) == 1 && matches(&out[48..57], 0, b"x");
+    out[56] ^= 1;
+    assert open(&out, 0, 16) == 0;
+    assert encode(&mut out, b"x", 2, 128) == 42;
+    assert open(&out[0..42], 2, 8) == 40 && matches(&out[40..42], 2, b"x");
+    assert bare(&mut out, b"\x01\xff", 2, 128) == 42;
+    assert open(&out[0..42], 2, 128) == 40 && !valid(&out[40..42], 2);
+    assert !valid(b"\x80\0", 1) && !valid(b"\x02x", 1) && !valid(b"\0x", 1);
+    assert !valid(b"", 0) && !valid(b"", 2);
+}
+
+#[test]
+fn writer_refusals() {
+    let mut out = [0x77u8; 42];
+    assert encode(&mut out, b"xy", 1, 8) == 0;
+    assert encode(&mut out, b"", 3, 8) == 0;
+    assert encode(&mut out, b"", 1, 0) == 0;
+    assert encode(&mut out, b"", 1, 3) == 0;
+    assert encode(&mut out, b"\xff", 2, 8) == 0;
+    assert bare(&mut out, b"xyz", 0, 8) == 0;
+    assert out == [0x77u8; 42];
+}

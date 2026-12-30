@@ -1,0 +1,219 @@
+// Exercise the public frame reader independently of the library's writer.
+// The order and fields preserve the archived Iroha comparison.
+mod aligned_string;
+mod reader_api;
+use std::bytes::equal;
+
+struct Encoding { layout: usize, alignment: usize }
+enum Expected { Rejected, FrameOnly, Text }
+
+fn buffer(n: usize, byte: u8) -> Vec<u8> uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut data, n);
+    for i in 0usize..n { vec_push(&mut data, byte); }
+    data
+}
+
+fn corpus(n: usize) -> Vec<u8> uses alloc {
+    let cycle = b"aé東京💴\0";
+    let mut text = buffer(n, 120);
+    // Fill any space left by the last incomplete code point with ASCII x.
+    let mut end = n;
+    while end > 0 && (cycle[end % cycle.len()] & 192) == 128
+        decreases end
+    { end -= 1; }
+    for i in 0usize..end { text[i] = cycle[i % cycle.len()]; }
+    text
+}
+
+fn unchanged(block: &[u8], offset: usize, original: &[u8], guard: u8) {
+    for i in 0usize..offset { assert block[i] == guard; }
+    for i in 0usize..original.len() { assert block[offset+i] == original[i]; }
+    for i in offset+original.len()..block.len() { assert block[i] == guard; }
+}
+
+fn guarded_open(input: &[u8], used: usize, schema: &[u8], alignment: usize,
+                layout: usize) -> usize uses alloc {
+    let mut block = buffer(23 + input.len() + 11, 0xb5);
+    let mut hash = buffer(3 + schema.len() + 7, 0xda);
+    for i in 0usize..input.len() { block[23+i] = input[i]; }
+    for i in 0usize..schema.len() { hash[3+i] = schema[i]; }
+    let start = reader_api::open(&block[23..23+input.len()], used,
+                                 &hash[3..3+schema.len()], alignment, layout);
+    unchanged(&block, 23, &input, 0xb5);
+    unchanged(&hash, 3, &schema, 0xda);
+    start
+}
+
+fn number(n: usize) uses io {
+    print_str(",");
+    print_uint(n as u64);
+}
+
+fn flag(value: bool) uses io {
+    if value { print_str(",true"); } else { print_str(",false"); }
+}
+
+fn check(enc: &Encoding, kind: &[u8], input: &[u8], used: usize, alignment: usize,
+         schema: &[u8], expected: Expected, data: &[u8]) uses alloc, io {
+    let start = guarded_open(&input, used, &schema, alignment, enc.layout);
+    assert (start != 0) == (expected != Expected::Rejected);
+    // The typed reference takes a bounded slice and gets schema and
+    // alignment from its type. Other requests exercise only the public ABI.
+    let identity = aligned_string::schema();
+    let comparable = used <= input.len() && equal(&schema, &identity)
+        && (alignment == 8 || alignment == 16 || alignment == 64 || alignment == 128);
+    let mut payload_text = false;
+    let mut framed_text = false;
+    if comparable {
+        assert aligned_string::open(&input[0..used], enc.layout, alignment) == start;
+        if start != 0 {
+            assert start >= 40 && start <= used;
+            payload_text = aligned_string::valid(&input[start..used], enc.layout);
+            assert payload_text == (expected == Expected::Text);
+            if payload_text {
+                assert aligned_string::matches(&input[start..used], enc.layout, &data);
+            }
+            // The historical framed String view caps minor-0 padding at
+            // 64 bytes. Decoding the payload directly has no such cap.
+            framed_text = payload_text && start - 40 <= 64;
+        }
+    } else {
+        assert start == 0;
+    }
+
+    print_bytes(&kind);
+    if enc.layout == 0 { print_str(",Fixed"); }
+    else if enc.layout == 1 { print_str(",Compact"); }
+    else { print_str(",Dense"); }
+    number(enc.alignment);
+    number(alignment);
+    number(data.len());
+    number(input.len());
+    number(used);
+    flag(start != 0);
+    if comparable {
+        flag(start != 0);
+        flag(framed_text);
+        flag(payload_text);
+    } else {
+        print_str(",na,na,na");
+    }
+    if start == 0 { print_str(",,"); }
+    else { number(start); number(used - start); }
+    println();
+}
+
+fn valid_cases(enc: &Encoding, schema: &[u8]) uses alloc, io {
+    let sizes = [0usize, 1, 7, 15, 16, 17, 118, 119, 120, 127, 128, 255, 256, 16383, 16384, 65535];
+    for i in 0usize..sizes.len() {
+        let text = corpus(sizes[i]);
+        let mut frame = buffer(128 + 8 + text.len() + 9, 0x5a);
+        let n = aligned_string::encode(&mut frame, &text, enc.layout, enc.alignment);
+        assert n > 0;
+        for j in n..n+9 { assert frame[j] == 0x5a; }
+        check(&enc, b"valid", &frame[0..n], n, enc.alignment, &schema, Expected::Text, &text);
+        check(&enc, b"unused_capacity", &frame[0..n+9], n, enc.alignment, &schema, Expected::Text, &text);
+    }
+}
+
+fn reject(enc: &Encoding, kind: &[u8], frame: &[u8], used: usize, text: &[u8]) uses alloc, io {
+    let schema = aligned_string::schema();
+    check(&enc, &kind, &frame, used, enc.alignment, &schema, Expected::Rejected, &text);
+}
+
+fn flip(enc: &Encoding, kind: &[u8], frame: &mut [u8], at: usize, mask: u8,
+        text: &[u8]) uses alloc, io {
+    frame[at] ^= mask;
+    reject(&enc, &kind, &frame, frame.len(), &text);
+    frame[at] ^= mask;
+}
+
+fn damaged(enc: &Encoding, frame: &mut [u8], start: usize, text: &[u8]) uses alloc, io {
+    let n = frame.len();
+    flip(&enc, b"magic", &mut frame, 0, 1, &text);
+    flip(&enc, b"major", &mut frame, 4, 1, &text);
+    flip(&enc, b"minor", &mut frame, 5, 0x80, &text);
+    flip(&enc, b"flags", &mut frame, 39, 0x80, &text);
+    flip(&enc, b"compression", &mut frame, 22, 1, &text);
+    flip(&enc, b"schema", &mut frame, 6, 1, &text);
+    flip(&enc, b"length_lo", &mut frame, 23, 1, &text);
+    flip(&enc, b"length_hi", &mut frame, 30, 0x80, &text);
+    flip(&enc, b"checksum_lo", &mut frame, 31, 1, &text);
+    flip(&enc, b"checksum_hi", &mut frame, 38, 0x80, &text);
+    flip(&enc, b"payload_first", &mut frame, start, 1, &text);
+    flip(&enc, b"payload_last", &mut frame, n-1, 1, &text);
+    if start > 40 {
+        flip(&enc, b"padding_first", &mut frame, 40, 1, &text);
+        flip(&enc, b"padding_last", &mut frame, start-1, 1, &text);
+    }
+    reject(&enc, b"truncate_empty", &frame, 0, &text);
+    reject(&enc, b"truncate_magic", &frame, 4, &text);
+    reject(&enc, b"truncate_header", &frame, 39, &text);
+    reject(&enc, b"truncate_at_header", &frame, 40, &text);
+    reject(&enc, b"truncate_before_payload", &frame, start-1, &text);
+    reject(&enc, b"truncate_last", &frame, n-1, &text);
+}
+
+fn requests(enc: &Encoding, frame: &[u8], text: &[u8]) uses alloc, io {
+    let n = frame.len();
+    let a = enc.alignment;
+    let mut schema = aligned_string::schema();
+    let other = if a == 128 { 8usize } else { 128 };
+    let expected = if enc.layout == 2 { Expected::Text } else { Expected::Rejected };
+    check(&enc, b"other_type_alignment", &frame, n, other, &schema, expected, &text);
+    check(&enc, b"abi_align_zero", &frame, n, 0, &schema, Expected::Rejected, &text);
+    check(&enc, b"abi_align_nonpower", &frame, n, 3, &schema, Expected::Rejected, &text);
+    check(&enc, b"abi_used_beyond_capacity", &frame, usize::MAX, a, &schema, Expected::Rejected, &text);
+    check(&enc, b"abi_short_schema", &frame, n, a, &schema[0..15], Expected::Rejected, &text);
+    schema[0] ^= 1;
+    check(&enc, b"abi_wrong_schema", &frame, n, a, &schema, Expected::Rejected, &text);
+}
+
+fn invalid_text(enc: &Encoding, kind: &[u8], payload: &[u8]) uses alloc, io {
+    // Build a fresh frame with a correct checksum over the malformed payload.
+    let mut frame = [0u8; 160];
+    let n = aligned_string::bare(&mut frame, &payload, enc.layout, enc.alignment);
+    assert n > 0;
+    let schema = aligned_string::schema();
+    check(&enc, &kind, &frame[0..n], n, enc.alignment, &schema, Expected::FrameOnly, &payload);
+}
+
+fn exercise(enc: &Encoding) uses alloc, io {
+    let schema = aligned_string::schema();
+    valid_cases(&enc, &schema);
+    let text = corpus(127);
+    let mut frame = [0u8; 264];
+    let n = aligned_string::encode(&mut frame, &text, enc.layout, enc.alignment);
+    let a = enc.alignment;
+    let start = if enc.layout == 2 { 40usize } else { (40 + a - 1) / a * a };
+    assert n > start;
+    damaged(&enc, &mut frame[0..n], start, &text);
+    frame[n] = 0x88;
+    reject(&enc, b"trailing_frame_byte", &frame[0..n+1], n+1, &text);
+    requests(&enc, &frame[0..n], &text);
+
+    invalid_text(&enc, b"no_payload", b"");
+    let width = if enc.layout == 0 { 8usize } else { 1 };
+    let mut payload = [0u8; 9];
+    payload[0] = 1;
+    payload[width] = 0xff;
+    invalid_text(&enc, b"bad_utf8", &payload[0..width+1]);
+    payload[0] = 2;
+    payload[width] = 120;
+    invalid_text(&enc, b"short_string", &payload[0..width+1]);
+    payload[0] = 0;
+    invalid_text(&enc, b"trailing_string_byte", &payload[0..width+1]);
+}
+
+fn main() uses alloc, io {
+    print_str("case,layout,encoded_alignment,requested_alignment,corpus_bytes,capacity,used,makoto_frame,");
+    print_str("reference_frame,reference_string,reference_payload_string,start,payload_length\n");
+    let alignments = [8usize, 16, 64, 128];
+    for layout in 0usize..3 {
+        for i in 0usize..alignments.len() {
+            let enc = Encoding { layout: layout, alignment: alignments[i] };
+            exercise(&enc);
+        }
+    }
+}

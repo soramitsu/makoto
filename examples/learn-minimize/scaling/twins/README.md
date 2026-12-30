@@ -99,12 +99,16 @@ remains held out. The extensions do not contribute to the success totals.
 
 ### Time to return
 
-The [stopping benchmark](../target_time.sh) passes the 50% ceiling
-to the [native optimizer](../plateau/target.rs). It measures the full
-call including model destruction. The [first](target.csv.gz) and
-[second](target-repeat.csv.gz) runs each warm both versions, then
-alternate the order for 16 pairs per problem. The table shows the
-median time for each version and the median of the updated/previous
+The archived experiment passed the 50% ceiling to the Rust optimizer.
+The [timing script](../target_time.sh) now collects new measurements
+with the [Makoto solver](../coco/solver.mkt) and
+`--study twins --previous sweep --current twins`.
+
+The benchmark timed the full call including model destruction.
+The [first](target.csv.gz) and [second](target-repeat.csv.gz) runs
+each warmed both versions, then alternated the order for 16 pairs
+per problem. The table shows the median time for each version and
+the median of the updated/previous
 ratios within pairs. The intervals use a 95% sign test over repeats.
 
 | Instance | Previous ms | Updated ms | Faster pairs / 32 | Median ratio | 95% interval |
@@ -136,9 +140,12 @@ also combines span differences in one reduction when checking whether
 a projection can use word-sized offsets. Full-width boxes and fixed
 axes remain supported.
 
-The [native test](../overhead.rs) verifies proposed inputs and costs
-before timing. Recorded costs isolate optimizer work. A second workload
-includes a live shifted quadratic. Each adjacent pair times five searches
+The table reports the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark verified proposed inputs and costs before timing.
+Recorded costs isolated optimizer work. A second workload included
+a live shifted quadratic. Each adjacent pair times five searches
 per version. There are 2,880 pairs per cell for repeated dimensions and
 1,440 for each changing-dimension workload. The table reports median
 updated/previous ratios. Lower is faster.
@@ -170,7 +177,7 @@ and [6](overhead-6.csv.gz). See neighboring sizes [1](vary.csv.gz),
 [2](vary-repeat.csv.gz), [3](vary-3.csv.gz) and forced evictions
 [1](cold.csv.gz), [2](cold-repeat.csv.gz), [3](cold-3.csv.gz).
 
-The [input check](../check_inputs.rs) feeds the same sequence of
+The [input check](../check_inputs.mkt) feeds the same sequence of
 recorded costs to both versions. It compares each proposal, including
 the coordinates of fixed axes, and checks the evaluation count on
 boxes spanning the 48-bit, 64-bit and full 128-bit limits. This
@@ -285,8 +292,8 @@ cp -R twins sweep "$runner/"
 ```
 
 For the input control, run
-`"$runner/overhead.sh" --previous "$old" --check-inputs`
-in the same environment so it uses both restored versions.
+`"$runner/overhead.sh" --previous sweep --check-inputs`
+in the same environment to compare the sweep and twins policies in Makoto.
 To regenerate all 37 trial files and replay them, run
 `bash twins/reproduce.sh`. The [script](reproduce.sh) stages both optimizer
 sources and the rejected pilots in a temporary tree. The archived

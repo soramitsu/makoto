@@ -1,0 +1,204 @@
+// Compare two wide-box policies on the cost stream from scaling/trace.
+// A different proposal needs a live measurement. Only the previous policy
+// may advance once it happens.
+mod real;
+mod point;
+mod history;
+mod line;
+mod blocks;
+mod regions;
+mod schedule;
+mod early;
+mod later;
+mod projection;
+mod minimize;
+
+fn revision(index: usize) -> i64 uses env {
+    let mut digit = [0u8; 3];
+    let n = os_arg(index, &mut digit);
+    if n == 1 && digit[0] >= 48 && digit[0] <= 54 { return (digit[0] - 48) as i64; }
+    if n == 2 && digit[0] == 45 && digit[1] >= 49 && digit[1] <= 57 {
+        return -((digit[1] - 48) as i64);
+    }
+    if n == 3 && digit[0] == 45 && digit[1] == 49 && (digit[2] == 48 || digit[2] == 49) {
+        return -10 - ((digit[2] - 48) as i64);
+    }
+    7
+}
+
+fn word() -> Option<u64> uses io {
+    let mut bits = 0u64;
+    for i in 0usize..8 {
+        match read_byte() {
+            Some(byte) => { bits = bits | ((byte as u64) << ((8*i) as u32)); },
+            None => { return None; },
+        }
+    }
+    Some(bits)
+}
+
+// Round the measured binary64 value to Q48, nearest with ties to even.
+// The scaled signed value must fit before adding the positive offset.
+fn cost(bits: u64) -> Option<u128> {
+    let magnitude = real::abs(bits);
+    let negative = bits >> 63 != 0;
+    // Refuse nonfinite values and values outside (-1024, 2^79).
+    if magnitude >= 0x44e0000000000000 || (negative && magnitude >= 0x4090000000000000) {
+        return None;
+    }
+    let offset = 1u128 << 58;
+    let exponent = (magnitude >> 52) as u32;
+    // All subnormals and other values below half a tick round to zero.
+    if exponent < 974 { return Some(offset); }
+    // For a normal value the scaled magnitude is the integer significand
+    // times 2^(exponent - 1023 - 52 + 48).
+    let significand = ((magnitude & 0xfffffffffffff) | 0x10000000000000) as u128;
+    let mut ticks = 0u128;
+    if exponent >= 1027 {
+        ticks = significand << (exponent - 1027);
+    } else {
+        let shift = 1027 - exponent;
+        ticks = significand >> shift;
+        let tail = significand - (ticks << shift);
+        let half = 1u128 << (shift - 1);
+        if tail > half || (tail == half && (ticks & 1) == 1) { ticks += 1; }
+    }
+    if negative { Some(offset - ticks) } else { Some(offset + ticks) }
+}
+
+fn first_change(d: usize, previous: i64, current: i64, costs: &[u128]) -> Option<usize> uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    let mut points: Vec<u128> = vec_new();
+    if !vec_try_reserve(&mut spans, d) || !vec_try_reserve(&mut points, costs.len()*d) {
+        return None;
+    }
+    for i in 0usize..d { vec_push(&mut spans, (1u128 << 48) - 1); }
+    let mut prior = minimize::new_at(&spans, previous);
+    let mut candidate = minimize::new_at(&spans, current);
+    let mut expected = [0u64; 1280];
+    let mut proposed = [0u64; 1280];
+    let mut change = 0usize;
+    for i in 0usize..costs.len() {
+        // Independent solver state, one immutable history of identical
+        // measurements. Neither proposal can see this row's cost yet.
+        if !minimize::next(&mut prior, &spans, &points, &costs[0..i], &mut expected[0..2*d]) {
+            return None;
+        }
+        if change == 0 {
+            if !minimize::next(&mut candidate, &spans, &points, &costs[0..i], &mut proposed[0..2*d]) {
+                return None;
+            }
+            if expected != proposed { change = i+1; }
+        }
+        for j in 0usize..d { vec_push(&mut points, point::get(&expected, j)); }
+    }
+    Some(change)
+}
+
+fn compare(d: usize, previous: i64, current: i64) -> bool uses alloc, io {
+    let budget = d*16/5;
+    let mut costs: Vec<u128> = vec_new();
+    if !vec_try_reserve(&mut costs, budget) { return false; }
+    for i in 0usize..budget {
+        let bits = match word() { Some(value) => value, None => { return false; }, };
+        match cost(bits) {
+            Some(c) => { vec_push(&mut costs, c); },
+            None => { return false; },
+        }
+    }
+    match first_change(d, previous, current, &costs) {
+        Some(change) => { print_uint(change as u64); println(); true },
+        None => false,
+    }
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let previous = revision(1);
+    let current = revision(2);
+    let mut extra = [0u8; 1];
+    if previous > 6 || current > 6 || os_arg(3, &mut extra) != -2 {
+        eprint_bytes(b"usage: path PREVIOUS CURRENT (revision IDs -11 to 6)\n");
+        return 2;
+    }
+    while true {
+        let d = match word() {
+            Some(n) => n,
+            None => { eprint_bytes(b"Missing or incomplete dimension.\n"); return 1; },
+        };
+        if d == 0 {
+            match read_byte() {
+                Some(byte) => { eprint_bytes(b"Data after terminator.\n"); return 1; },
+                None => { return 0; },
+            }
+        }
+        if d != 320 && d != 640 {
+            eprint_bytes(b"Expected a 320 or 640 dimensional path.\n");
+            return 1;
+        }
+        if !compare(d as usize, previous, current) {
+            eprint_bytes(b"Invalid or incomplete cost stream, or replay failed.\n");
+            return 1;
+        }
+    }
+    1
+}
+
+fn expect_cost(bits: u64, expected: u128) {
+    match cost(bits) {
+        Some(c) => { assert c == expected && c != 0; },
+        None => { assert expected == 0; },
+    }
+}
+
+#[test]
+fn nearest_even() {
+    let offset = 1u128 << 58;
+    expect_cost(0x8000000000000000, offset);
+    expect_cost(1, offset);
+    expect_cost(0x3ce0000000000000, offset);
+    expect_cost(0x3ce0000000000001, offset+1);
+    expect_cost(0x3cf7ffffffffffff, offset+1);
+    expect_cost(0x3cf8000000000000, offset+2);
+    expect_cost(0x3d04000000000000, offset+2);
+    expect_cost(0x3d0c000000000000, offset+4);
+    expect_cost(0xbcf8000000000000, offset-2);
+    expect_cost(0xbd04000000000000, offset-2);
+    expect_cost(0xbd04000000000001, offset-3);
+}
+
+#[test]
+fn checked_cost_range() {
+    let offset = 1u128 << 58;
+    expect_cost(0xc090000000000000, 0);
+    expect_cost(0xc08fffffffffffff, 32);
+    expect_cost(0x44dfffffffffffff, offset + (1u128 << 127) - (1u128 << 74));
+    expect_cost(0x44e0000000000000, 0);
+    expect_cost(0x7fefffffffffffff, 0);
+    expect_cost(0xfff0000000000000, 0);
+    expect_cost(0x7ff8000000000000, 0);
+}
+
+#[test]
+fn a_reversal_after_the_first_window_changes_call_129() uses alloc {
+    // The early joint improvement holds for 64 calls. The later setback
+    // reopens the projection decision only under the reconsider policy.
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut costs, 160);
+    for row in 0usize..160 {
+        let value = if row == 0 { 1000u128 } else if row < 11 { 1001u128 }
+            else if row < 13 { 997u128 } else if row < 64 { 1000u128 } else { 1005u128 };
+        vec_push(&mut costs, (value + 1024) << 48);
+    }
+    match first_change(320, 0, 1, &costs[0..128]) {
+        Some(n) => { assert n == 0; },
+        None => { assert false; },
+    }
+    match first_change(320, 0, 1, &costs) {
+        Some(n) => { assert n == 129; },
+        None => { assert false; },
+    }
+    match first_change(320, 1, 1, &costs) {
+        Some(n) => { assert n == 0; },
+        None => { assert false; },
+    }
+}

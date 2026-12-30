@@ -5,7 +5,7 @@ here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/scale-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-"$here/build-results.sh" "$tmp" "${KAMOTSU:-kamotsu}"
+"$here/build-results.sh" "$tmp"
 cd "$tmp"
 driver=./scale_results
 refuse() {

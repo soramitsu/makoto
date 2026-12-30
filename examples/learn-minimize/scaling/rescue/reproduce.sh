@@ -25,7 +25,7 @@ patch -d "$src" -p1 < sweep/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < rescue/previous.patch
 
-# Keep the historical data and the target timing bridge beside the audit.
+# Stage the historical data and measurement scripts beside the audit.
 cp *.rs "$runner/"
 ./stage-results.sh "$runner/"
 cp -R rebound "$runner/"
@@ -67,7 +67,7 @@ run_pair replay320 --workers 1 --repeats 24 --dimensions 320 --functions 16 --in
 run_pair replay640 --workers 1 --repeats 24 --dimensions 640 --functions 16 --instances 1830 1849 1850 1858
 for suffix in "" "-repeat"
 do
-    sh target_time.sh --study rescue --previous "$old" --current "$src" --out "$work/target$suffix.csv"
+    sh target_time.sh --study rescue --previous rebound --current rescue --out "$work/target$suffix.csv"
     run_pair "short$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 2101 2150)
     run_pair "sphere$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 2101 2150)
 done
@@ -75,12 +75,12 @@ run_pair short-extra --workers 1 --repeats 24 --budget 128 --dimensions 320 640 
 run_pair sphere-extra --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 2151 2200)
 for suffix in "" "-repeat" "-3" "-4" "-5" "-6"
 do
-    ./overhead.sh --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
+    ./overhead.sh --previous rebound --current rescue --short-batches --out "$work/overhead$suffix.csv"
 done
 
 for suffix in "" "-repeat" "-3"
 do
-    ./overhead.sh --previous "$old" --short-batches --vary-dimensions --out "$work/vary$suffix.csv"
+    ./overhead.sh --previous rebound --current rescue --short-batches --vary-dimensions --out "$work/vary$suffix.csv"
 done
 
 run_pair short-serial --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 2101 2200)

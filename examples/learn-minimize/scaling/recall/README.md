@@ -127,9 +127,13 @@ to 628.992 calls. With the scaled budget they fell from 629.537 to
 
 ## Wall time to return
 
-The [timing driver](../target_time.sh) passes a cost ceiling to the
-[native API](../plateau/target.rs) and verifies the exact evaluation
-count at return. Timing includes the COCO objective, Python callback
+The archived experiment passed a cost ceiling to the Rust optimizer.
+The [timing script](../target_time.sh) now collects new measurements
+with the [Makoto solver](../coco/solver.mkt) and
+`--study recall --previous turns --current recall`.
+
+The driver verifies the exact evaluation count at return.
+Timing includes the COCO objective, Python callback
 and model destruction. Each of the [first](target.csv.gz) and
 [second](target-repeat.csv.gz) blocks warmed up both versions and
 alternated order over 16 adjacent pairs per case. Times in milliseconds
@@ -172,9 +176,12 @@ For equal spans that fit a machine word, each row selects coordinates
 in groups of eight with a scalar remainder. This changes neither the
 allowed coordinate range nor the sequence of proposals.
 
-The [native benchmark](../overhead.rs) checks identical points and
-costs for 256 calls on ten recorded cost streams and ten live shifted
-quadratics. Each measurement covers five searches. Each cell is
+The table reports the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark checked identical points and costs for 256 calls on ten
+recorded cost streams and ten live shifted quadratics.
+Each measurement covers five searches. Each cell is
 the median of 2,880 paired ratios across [six](overhead.csv.gz)
 [runs](overhead-repeat.csv.gz) ([3](overhead-3.csv.gz),
 [4](overhead-4.csv.gz), [5](overhead-5.csv.gz), [6](overhead-6.csv.gz)).

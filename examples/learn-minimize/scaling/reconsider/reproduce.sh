@@ -8,7 +8,7 @@ printf 'Frozen sources and results in %s\n' "$work"
 src="$work/current/crates/makoto-learn/src"
 runner="$work/current/examples/learn-minimize/scaling"
 old="$work/previous"
-mkdir -p "$src/minimize" "$runner/plateau" "$runner/reconsider"
+mkdir -p "$src/minimize" "$runner/reconsider"
 cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
 patch -d "$src" -F0 -p1 < regions/previous.patch
@@ -22,9 +22,7 @@ patch -d "$old" -F0 -p1 < reconsider/previous.patch
 cp *.rs "$runner/"
 ./stage-results.sh "$runner/"
 cp -R crossing "$runner/"
-cp reconsider/*.patch reconsider/path.rs "$runner/reconsider/"
-cp -R "$work/current" "$work/flat"
-patch -d "$work/flat/crates/makoto-learn/src" -F0 -p1 < reconsider/flat.patch
+cp reconsider/{broad,previous,retry}.patch "$runner/reconsider/"
 cp -R "$work/current" "$work/broad"
 patch -d "$work/broad/crates/makoto-learn/src" -F0 -p1 < reconsider/broad.patch
 (cd "$work/broad/examples/learn-minimize/scaling" &&
@@ -32,30 +30,29 @@ patch -d "$work/broad/crates/makoto-learn/src" -F0 -p1 < reconsider/broad.patch
         --instances 20088 --out "$work/broad.csv")
 
 cd "$runner"
-./reconsider_paths.sh --previous "$old" --out "$work/paths.csv"
+./reconsider_paths.sh --study reconsider --previous crossing --out "$work/paths.csv"
 ./reconsider_trials.sh --previous "$old" --out "$work" --workers 10
 ./paired.sh --previous "$old" --workers 4 --budget 256 --repeats 12 --functions 16 \
     --dimensions 640 --instances $(seq 2701 2750) --out "$work/live256.csv"
 for name in target target-repeat
 do
-    sh target_time.sh --study reconsider --pairs 12 --previous "$old" --out "$work/$name.csv"
+    sh target_time.sh --study reconsider --pairs 12 --previous crossing --current reconsider --out "$work/$name.csv"
 done
 for i in 2622 2631
 do
-    sh target_time.sh --study reconsider --instance "$i" --pairs 24 --previous "$old" \
+    sh target_time.sh --study reconsider --instance "$i" --pairs 24 --previous crossing --current reconsider \
         --out "$work/focus$i.csv"
 done
-./overhead.sh --previous "$old" --check-inputs
+./overhead.sh --previous crossing --check-inputs
 for layout in normal swap
 do
     flag=""
     if [ "$layout" = swap ]; then flag="--reverse-layout"; fi
-    (cd "$work/flat/examples/learn-minimize/scaling" &&
-        ./overhead.sh --previous "$old" --short-batches $flag --overflow-dimensions \
-            --out "$work/flat-$layout.csv")
-    ./overhead.sh --previous "$old" --short-batches $flag --overflow-dimensions \
+    ./overhead.sh --previous crossing --current reconsider-flat --short-batches $flag --overflow-dimensions \
+        --out "$work/flat-$layout.csv"
+    ./overhead.sh --previous crossing --current reconsider --short-batches $flag --overflow-dimensions \
         --out "$work/serial-$layout.csv"
-    ./overhead.sh --previous "$old" --short-batches $flag --out "$work/fixed-$layout.csv"
+    ./overhead.sh --previous crossing --current reconsider --short-batches $flag --out "$work/fixed-$layout.csv"
     for i in 1 2
     do
         for kind in overhead vary cold pressure overflow
@@ -67,7 +64,7 @@ do
                 pressure) sizes="--evict-dimensions" ;;
                 overflow) sizes="--overflow-dimensions" ;;
             esac
-            ./overhead.sh --previous "$old" --short-batches $flag $sizes \
+            ./overhead.sh --previous crossing --current reconsider --short-batches $flag $sizes \
                 --out "$work/$kind-$layout-$i.csv"
         done
     done

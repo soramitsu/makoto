@@ -10,20 +10,15 @@ cp -R "$here/results/src" "$here/results/Kamotsu.toml" "$here/results/studies.tx
 cp "$here/../../../libraries/serde_json/Kamotsu.toml" "$lib/"
 cp "$here"/../../../libraries/serde_json/src/json_float*.mkt "$lib/src/"
 cp -R "$here/target_time.sh" "$here/timing" "$dest/"
-mkdir -p "$dest/overhead"
 cp "$here/overhead.sh" "$dest/"
-cp -R "$here/overhead/src" "$here/overhead/Kamotsu.toml" "$dest/overhead/"
 
 # Historical runs restore only solver sources. Stage the same drivers,
 # portable Makoto modules and foreign library host beside every variant.
-mkdir -p "$dest/recovery" "$dest/plateau" "$dest/reconsider" "$dest/bend8"
+mkdir -p "$dest/recovery"
 cp "$here/bridge.rs" "$here/benchmark.sh" "$here/compare.sh" "$here/study.sh" \
-   "$here/reconsider_paths.sh" "$here/screen_corner.sh" "$here/screen.sh" \
+   "$here/historical.sh" "$here/reconsider_paths.sh" "$here/screen_corner.sh" "$here/screen.sh" \
    "$here/diagnose.sh" "$here/bend8_isolate.sh" "$here/ridge6_layout.sh" "$dest/"
 cp "$here/recovery/bridge.rs" "$dest/recovery/"
-cp "$here/plateau/target.rs" "$dest/plateau/"
-cp "$here/reconsider/path.rs" "$dest/reconsider/"
-cp "$here/bend8/isolate.rs" "$dest/bend8/"
 for package in bench coco trace studies summary compare; do
     mkdir -p "$dest/$package"
     cp -R "$here/$package/src" "$here/$package/Kamotsu.toml" "$dest/$package/"
@@ -33,6 +28,8 @@ cp -R "$here/coco/history" "$dest/coco/"
 cp "$here"/trace/*.sh "$dest/trace/"
 cp "$here"/studies/*.sh "$here"/studies/*.txt "$here"/studies/*.c "$dest/studies/"
 cp "$here"/compare/*.sh "$dest/compare/"
-if [ ! -d "$dest/archives" ] && [ ! -d "$dest/crossing" ]; then
+# Path replay, paired and isolated timings resolve the self-hosted compiler and
+# the named Makoto policies through the original scaling directory.
+if [ ! -d "$dest/archives" ] && [ ! "$here" -ef "$dest" ]; then
     ln -s "$here" "$dest/archives"
 fi

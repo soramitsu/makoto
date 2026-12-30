@@ -1,0 +1,101 @@
+// One library per solver revision. Load and decode the recorded costs
+// once during warmup. Only the five 640D searches enter each timed batch.
+mod real;
+mod point;
+mod history;
+mod line;
+mod blocks;
+mod regions;
+mod schedule;
+mod early;
+mod later;
+mod projection;
+mod minimize;
+
+const DIMENSION: usize = 640;
+const BUDGET: usize = 256;
+const RUNS: usize = 5;
+// Assigned by isolate.sh before compiling this independent library.
+const REVISION: i64 = 0;
+
+// The recorder emits five 320D rows followed by five 640D rows. The final
+// cache word indicates a complete load. No raw file bytes enter a search.
+fn unpack(bytes: &[u8], cache: &mut [u64]) -> bool {
+    let count = RUNS*BUDGET;
+    if bytes.len() != 32*count || cache.len() != 2*count+1 { return false; }
+    for i in 0usize..2*count {
+        let start = 16*count + 8*i;
+        let mut word = 0u64;
+        for j in 0usize..8 {
+            word = word | ((bytes[start+j] as u64) << (8*(j as u32)));
+        }
+        cache[i] = word;
+    }
+    cache[2*count] = 1;
+    true
+}
+
+fn search(row: &[u64]) -> bool uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    if !vec_try_reserve(&mut spans, DIMENSION)
+        || !vec_try_reserve(&mut points, DIMENSION*BUDGET)
+        || !vec_try_reserve(&mut costs, BUDGET) { return false; }
+    for i in 0usize..DIMENSION { vec_push(&mut spans, (1u128 << 48)-1); }
+    let mut m = minimize::new_at(&spans, REVISION);
+    let mut out = [0u64; 1280];
+    for i in 0usize..BUDGET {
+        if !minimize::next(&mut m, &spans, &points, &costs, &mut out) { return false; }
+        for j in 0usize..DIMENSION { vec_push(&mut points, point::get(&out, j)); }
+        let cost = point::get(&row, i);
+        vec_push(&mut costs, cost);
+        if minimize::stop(cost, i+1, BUDGET, None) != 0 { break; }
+    }
+    costs.len() == BUDGET
+}
+
+fn isolated_replay(cache: &mut [u64]) -> u64 uses alloc, fs, time {
+    if REVISION < 3 || REVISION > 6 || cache.len() != 2*RUNS*BUDGET+1 { return 0; }
+    if cache[2*RUNS*BUDGET] == 0 {
+        let bytes = match std::fs::read(b"costs.bin", 32*RUNS*BUDGET) {
+            Ok(data) => data,
+            Err(_) => { return 0; },
+        };
+        if !unpack(&bytes, &mut cache) { return 0; }
+    }
+    let start = os_steady_ns();
+    if start < 0 { return 0; }
+    for i in 0usize..RUNS {
+        let pos = i*2*BUDGET;
+        if !search(&cache[pos..pos+2*BUDGET]) { return 0; }
+    }
+    let finish = os_steady_ns();
+    if finish <= start { return 0; }
+    (finish - start) as u64
+}
+
+fn main() {}
+
+#[test]
+fn selected_costs() {
+    let mut bytes = [0u8; 40960];
+    let mut cache = [0u64; 2561];
+    bytes[0] = 9;
+    bytes[20480] = 7;
+    bytes[20495] = 1;
+    bytes[40959] = 128;
+    assert !unpack(&bytes[0..40959], &mut cache);
+    assert !unpack(&bytes, &mut cache[0..2560]);
+    assert cache[2560] == 0;
+    assert unpack(&bytes, &mut cache);
+    assert point::get(&cache, 0) == (1u128 << 120)+7;
+    assert point::get(&cache, 1279) == 1u128 << 127;
+    assert cache[2560] == 1;
+}
+
+#[test]
+fn early_termination_fails_the_batch() uses alloc {
+    let row = [0u64; 512];
+    assert !search(&row);
+}

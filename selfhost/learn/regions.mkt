@@ -1,0 +1,766 @@
+// For boxes with 2..287 movable axes, alternate block descent, a continuation
+// of the path between incumbents and promising individual axis probes.
+use blocks::Blocks;
+use real::abs;
+use real::add;
+use real::delta;
+use real::div;
+use real::f;
+use real::frac;
+use real::gt;
+use real::le;
+use real::lt;
+use real::mag;
+use real::mul;
+use real::sub;
+
+const LIMIT: usize = 64;
+const PROFILE_WORDS: usize = 264;
+const HALF: u64 = 0x3fe0000000000000;
+const ONE: u64 = 0x3ff0000000000000;
+const TWO: u64 = 0x4000000000000000;
+
+// Each movable axis owns eight header words followed by up to 64 four-word
+// knots. Pair adjacent words for exact u128 coordinates in the seed's mutable
+// buffers. Keep relative costs and slopes as binary64 bits.
+struct Profile {
+    axis: usize,
+    count: usize,
+    home: u128,
+    slope: u64,
+    gain: u64,
+    candidate: u128,
+}
+
+struct Knot {
+    at: u128,
+    cost: u64,
+    line: usize,
+}
+
+fn profile(data: &[u64]) -> Profile {
+    Profile {
+        axis: data[0] as usize, count: data[1] as usize,
+        home: point::get(&data, 1), slope: data[4], gain: data[5],
+        candidate: point::get(&data, 3),
+    }
+}
+
+fn save(data: &mut [u64], p: &Profile) {
+    data[0] = p.axis as u64;
+    data[1] = p.count as u64;
+    point::set(&mut data, 1, p.home);
+    data[4] = p.slope;
+    data[5] = p.gain;
+    point::set(&mut data, 3, p.candidate);
+}
+
+fn knot(data: &[u64], i: usize) -> Knot {
+    Knot { at: point::get(&data, 4 + 2*i), cost: data[10 + 4*i], line: data[11 + 4*i] as usize }
+}
+
+fn put(data: &mut [u64], i: usize, k: &Knot) {
+    point::set(&mut data, 4 + 2*i, k.at);
+    data[10 + 4*i] = k.cost;
+    data[11 + 4*i] = k.line as u64;
+}
+
+// The nearest interval slopes set the local rate. A steep response far
+// away contributes in proportion to the width under consideration.
+fn rate(slopes: &[u64], i: usize, last: usize, width: u128, widest: u128, steepest: u64) -> u64 {
+    let start = if i == 0 { 0usize } else { i - 1 };
+    let end = if i + 2 < last { i + 2 } else { last };
+    let mut answer = mul(steepest, div(mag(width), mag(widest)));
+    for j in start..end { answer = real::max(answer, slopes[j]); }
+    answer
+}
+
+fn offer(p: &mut Profile, gain: u64, at: u128) {
+    if gt(gain, p.gain) {
+        p.gain = gain;
+        p.candidate = at;
+    }
+}
+
+fn plan(p: &mut Profile, data: &[u64], maximum: u128) {
+    let last = p.count - 1;
+    let mut slopes = [0u64; 64];
+    let mut steepest = p.slope;
+    let first = knot(&data, 0);
+    let last_knot = knot(&data, last);
+    let below = first.at;
+    let above = maximum - last_knot.at;
+    let mut widest = if below > above { below } else { above };
+    let mut low = real::min(0, first.cost);
+    for i in 0usize..last {
+        let a = knot(&data, i);
+        let b = knot(&data, i + 1);
+        let width = b.at - a.at;
+        slopes[i] = div(abs(sub(b.cost, a.cost)), mag(width));
+        steepest = real::max(steepest, slopes[i]);
+        if width > widest { widest = width; }
+        low = real::min(low, b.cost);
+    }
+    p.gain = 0;
+    p.candidate = 0;
+    // Probe two thirds of the way to either unexplored endpoint.
+    if below > 0 {
+        let reach = mag(below - below / 3);
+        let slope = rate(&slopes, 0, last, below, widest, steepest);
+        offer(&mut p, sub(mul(reach, slope), sub(first.cost, low)), below / 3);
+    }
+    if above > 0 {
+        let reach = mag(above - above / 3);
+        let i = if last == 0 { 0usize } else { last - 1 };
+        let slope = rate(&slopes, i, last, above, widest, steepest);
+        offer(&mut p, sub(mul(reach, slope), sub(last_knot.cost, low)), maximum - above / 3);
+    }
+    for i in 0usize..last {
+        let a = knot(&data, i);
+        let b = knot(&data, i + 1);
+        let width = b.at - a.at;
+        if width < 2 { continue; }
+        let slope = rate(&slopes, i, last, width, widest, steepest);
+        if le(slope, 0) { continue; }
+        // The two descents meet this far from the cheaper endpoint.
+        let gap = sub(mag(width), div(abs(sub(a.cost, b.cost)), slope));
+        let step = div(real::max(gap, 0), TWO);
+        let raw = real::trunc(step);
+        let near = if raw < width { raw } else { width - 1 };
+        let at = if near == 0 { a.at + width / 2 } else if lt(a.cost, b.cost) {
+            a.at + near
+        } else { b.at - near };
+        let penalty = sub(real::min(a.cost, b.cost), low);
+        offer(&mut p, sub(mul(step, slope), penalty), at);
+    }
+}
+
+fn lower_bound(data: &[u64], count: usize, at: u128) -> usize {
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi
+        decreases hi - lo
+    {
+        let mid = (lo + hi) / 2;
+        let k = knot(&data, mid);
+        if k.at < at { lo = mid + 1; } else { hi = mid; }
+    }
+    lo
+}
+
+fn estimate(p: &Profile, data: &[u64], at: u128) -> u64 {
+    if p.count == 0 { return 0; }
+    let i = lower_bound(&data, p.count, at);
+    if i == 0 { return data[10]; }
+    let a = knot(&data, i - 1);
+    if i == p.count { return a.cost; }
+    let b = knot(&data, i);
+    let part = div(mag(at - a.at), mag(b.at - a.at));
+    add(a.cost, mul(sub(b.cost, a.cost), part))
+}
+
+fn insert(p: &mut Profile, data: &mut [u64], at: u128, cost: u64, line: usize) {
+    if p.count == LIMIT {
+        // Keep the even indices and the incumbent, even when it lies
+        // between them. This bounds later work on an axis.
+        let mut kept = 0usize;
+        for i in 0usize..LIMIT {
+            let k = knot(&data, i);
+            if i % 2 == 0 || k.at == p.home {
+                put(&mut data, kept, &k);
+                kept += 1;
+            }
+        }
+        p.count = kept;
+    }
+    let pos = lower_bound(&data, p.count, at);
+    if pos == p.count || point::get(&data, 4 + 2*pos) != at {
+        for j in 0usize..p.count-pos {
+            let i = p.count - j;
+            let prev = knot(&data, i-1);
+            put(&mut data, i, &prev);
+        }
+        p.count += 1;
+    }
+    let k = Knot { at: at, cost: cost, line: line };
+    put(&mut data, pos, &k);
+}
+
+// Express carried costs relative to the new incumbent on this line.
+fn rebase(p: &mut Profile, data: &mut [u64], at: u128, line: usize) {
+    let base = estimate(&p, &data, at);
+    for i in 0usize..p.count {
+        data[10 + 4*i] = sub(data[10 + 4*i], base);
+    }
+    p.home = at;
+    insert(&mut p, &mut data, at, 0, line);
+}
+
+fn learn(p: &mut Profile, data: &mut [u64], at: u128, cost: u64, line: usize) {
+    let mut carried = false;
+    let mut low = 0u64;
+    let mut high = 0u64;
+    for i in 0usize..p.count {
+        let k = knot(&data, i);
+        if k.line != line { carried = true; }
+        low = real::min(low, k.cost);
+        high = real::max(high, k.cost);
+    }
+    // Large surprises signal interacting axes. Restrict the fit to
+    // this line, preserving the incumbent even if its knot is older.
+    if carried && gt(abs(sub(cost, estimate(&p, &data, at))), mul(frac(3, 10), sub(high, low))) {
+        let mut kept = 0usize;
+        for i in 0usize..p.count {
+            let k = knot(&data, i);
+            if k.line == line || k.at == p.home {
+                put(&mut data, kept, &k);
+                kept += 1;
+            }
+        }
+        p.count = kept;
+    }
+    insert(&mut p, &mut data, at, cost, line);
+}
+
+enum Turn { Descend, Follow, Axes }
+
+pub struct Regions {
+    turn: Turn,
+    // The region's incumbent may differ from the best point overall.
+    home: usize,
+    opened: usize,
+    begin: usize,
+    review: usize,
+    reference: u128,
+    reviewed: bool,
+    alternate: bool,
+    arriving: bool,
+    pass: usize,
+    first: usize,
+    from: u128,
+    descent: u64,
+    opening: bool,
+    lines: u64,
+    measured_lines: bool,
+    running: bool,
+    trail: Vec<usize>,
+    trail_len: usize,
+    slopes: Vec<u64>,
+    profiles: Vec<u64>,
+    origin: usize,
+    line: usize,
+    chosen: usize,
+    // The exact endpoint rows determine the step throughout a continuation.
+    past: usize,
+    anchor: usize,
+    trials: usize,
+    steps: [u64; 5],
+    costs: [u64; 5],
+    pending: u64,
+}
+
+pub fn uses_blocks(count: usize) -> bool { count >= 2 }
+
+pub fn new() -> Regions uses alloc {
+    Regions {
+        turn: Turn::Descend, home: 0, opened: 0, begin: 0, review: 0,
+        reference: 0, reviewed: false, alternate: false, arriving: false, pass: 0,
+        first: 0, from: 0, descent: 0, opening: false, lines: 0,
+        measured_lines: false, running: false, trail: vec_new(), trail_len: 0,
+        slopes: vec_new(), profiles: vec_new(), origin: 0, line: 0, chosen: 0,
+        past: 0, anchor: 0, trials: 0, steps: [0u64; 5], costs: [0u64; 5], pending: 0,
+    }
+}
+
+fn push_home(r: &mut Regions) uses alloc {
+    if r.trail_len == r.trail.len() {
+        assert vec_try_reserve(&mut r.trail, 1);
+        vec_push(&mut r.trail, r.home);
+    } else {
+        r.trail[r.trail_len] = r.home;
+    }
+    r.trail_len += 1;
+}
+
+// Establish a path with two known points, then spend at most three
+// measurements extending and bracketing the minimum along it.
+fn follow(r: &mut Regions, costs: &[u128]) {
+    r.turn = Turn::Follow;
+    r.past = r.trail[r.trail_len/2];
+    r.anchor = r.home;
+    r.trials = 2;
+    r.steps[0] = real::neg(ONE);
+    r.steps[1] = 0;
+    r.costs[0] = delta(costs[r.past], costs[r.anchor]);
+    r.costs[1] = 0;
+}
+
+fn extend(r: &mut Regions, spans: &[u128], points: &[u128], costs: &[u128],
+          out: &mut [u64]) -> bool {
+    if r.past == r.anchor { return false; }
+    if r.trials > 2 {
+        // Insert the last observation before equal multipliers.
+        let mut i = r.trials - 1;
+        while i > 0 && !lt(r.steps[i-1], r.pending)
+            decreases i
+        {
+            r.steps[i] = r.steps[i-1];
+            r.costs[i] = r.costs[i-1];
+            i -= 1;
+        }
+        r.steps[i] = r.pending;
+        r.costs[i] = delta(costs[costs.len()-1], costs[r.anchor]);
+    }
+    if r.trials == 5 { return false; }
+    let mut i = 0usize;
+    for j in 1usize..r.trials {
+        if lt(r.costs[j], r.costs[i]) { i = j; }
+    }
+    let mut t = 0u64;
+    if i + 1 == r.trials {
+        t = add(mul(TWO, r.steps[i]), ONE);
+    } else if i == 0 || r.trials > 2 + i {
+        return false;
+    } else {
+        let a = sub(r.steps[i], r.steps[i-1]);
+        let b = sub(r.steps[i+1], r.steps[i]);
+        let left = div(sub(r.costs[i-1], r.costs[i]), a);
+        let right = div(sub(r.costs[i+1], r.costs[i]), b);
+        let slope = add(left, right);
+        if le(slope, 0) { return false; }
+        t = add(r.steps[i], div(sub(mul(left, b), mul(right, a)), mul(TWO, slope)));
+    }
+    r.pending = t;
+    r.trials += 1;
+    for j in 0usize..spans.len() {
+        let x = points[r.anchor * spans.len() + j];
+        let step = delta(x, points[r.past * spans.len() + j]);
+        point::set(&mut out, j, real::shifted(x, spans[j], mul(t, step)));
+    }
+    true
+}
+
+// Save the most recent response of a block probe that moved just one axis.
+// An unmeasured axis has no slope. A measured zero is significant.
+fn note(r: &mut Regions, b: &Blocks, spans: &[u128], points: &[u128], costs: &[u128]) uses alloc {
+    let mut pair = [0usize; 2];
+    if !blocks::probed(&b, costs.len(), r.home, &mut pair) { return; }
+    let anchor = pair[0];
+    let j = pair[1];
+    let last = costs.len()-1;
+    let x = points[anchor*spans.len()+j];
+    let y = points[last*spans.len()+j];
+    if x == y { return; }
+    if r.slopes.len() == 0 {
+        assert vec_try_reserve(&mut r.slopes, spans.len());
+        for i in 0usize..spans.len() { vec_push(&mut r.slopes, u64::MAX); }
+    }
+    let measured = abs(div(delta(costs[last], costs[anchor]), delta(y, x)));
+    let previous = r.slopes[j];
+    r.slopes[j] = if previous == u64::MAX { measured } else { real::max(measured, mul(HALF, previous)) };
+}
+
+fn slope_at(slopes: &[u64], j: usize) -> u64 {
+    if j < slopes.len() { slopes[j] } else { u64::MAX }
+}
+
+fn refresh(data: &mut [u64], maximum: u128, at: u128, line: usize, moved: bool,
+           slope: u64, range: u64) {
+    let mut p = profile(&data);
+    if moved { rebase(&mut p, &mut data, at, line); }
+    if slope != u64::MAX { p.slope = slope; }
+    else if p.count > 1 { p.slope = 0; }
+    else { p.slope = div(range, mag(maximum)); }
+    plan(&mut p, &data, maximum);
+    save(&mut data, &p);
+}
+
+fn refresh_all(profiles: &mut [u64], slopes: &[u64], spans: &[u128], points: &[u128],
+               home: usize, line: usize, moved: bool, range: u64) {
+    for i in 0usize..profiles.len()/PROFILE_WORDS {
+        let base = i*PROFILE_WORDS;
+        let j = profiles[base] as usize;
+        refresh(&mut profiles[base..base+PROFILE_WORDS], spans[j], points[home*spans.len()+j],
+                line, moved, slope_at(&slopes, j), range);
+    }
+}
+
+fn prepare(r: &mut Regions, spans: &[u128], points: &[u128], costs: &[u128]) uses alloc {
+    if r.profiles.len() == 0 {
+        for j in 0usize..spans.len() {
+            if spans[j] != 0 {
+                assert vec_try_reserve(&mut r.profiles, PROFILE_WORDS);
+                vec_push(&mut r.profiles, j as u64);
+                for k in 1usize..PROFILE_WORDS { vec_push(&mut r.profiles, 0u64); }
+            }
+        }
+    }
+    let moved = r.line == 0 || r.origin != r.home;
+    r.origin = r.home;
+    if moved { r.line += 1; }
+    let mut low = costs[0];
+    let mut high = costs[0];
+    for i in 1usize..costs.len() {
+        if i == 3 { break; }
+        if costs[i] < low { low = costs[i]; }
+        if costs[i] > high { high = costs[i]; }
+    }
+    refresh_all(&mut r.profiles, &r.slopes, &spans, &points, r.home, r.line, moved, mag(high-low));
+    r.turn = Turn::Axes;
+    r.chosen = 0;
+}
+
+fn respond(data: &mut [u64], maximum: u128, slope: u64, at: u128, cost: u64,
+           line: usize, moved: bool) {
+    let mut p = profile(&data);
+    if slope == u64::MAX { p.slope = 0; }
+    learn(&mut p, &mut data, at, cost, line);
+    if moved {
+        // Only this axis changed, so its measured costs stay on the same line.
+        for i in 0usize..p.count {
+            data[10 + 4*i] = sub(data[10 + 4*i], cost);
+            if data[11 + 4*i] == line as u64 { data[11 + 4*i] += 1; }
+        }
+        p.home = at;
+    }
+    plan(&mut p, &data, maximum);
+    save(&mut data, &p);
+}
+
+fn absorb(data: &mut [u64], i: usize, spans: &[u128], slopes: &[u64], points: &[u128],
+          costs: &[u128], origin: usize, line: usize, moved: bool) {
+    let base = i*PROFILE_WORDS;
+    let j = data[base] as usize;
+    let last = costs.len() - 1;
+    let at = points[last*spans.len()+j];
+    respond(&mut data[base..base+PROFILE_WORDS], spans[j], slope_at(&slopes, j),
+            at, delta(costs[last], costs[origin]), line, moved);
+}
+
+fn improvement(before: u128, now: u128) -> u128 {
+    if before > now { before - now } else { 0 }
+}
+
+fn probe(r: &mut Regions, axes: usize, points: &[u128], costs: &[u128],
+         slots: &[usize], out: &mut [u64]) -> bool {
+    let used = costs.len() - r.first;
+    let gain = mag(r.from - costs[r.home]);
+    let trial = 2 * (axes + 1);
+    if used >= 2 * trial || (used >= trial && (r.opening || le(gain, mul(r.descent, f(used))))) {
+        return false;
+    }
+    let total = improvement(costs[r.opened], costs[r.home]);
+    let least = mul(frac(1, 2000), mag(if total == 0 { 1u128 } else { total }));
+    for retry in 0usize..axes {
+        let mut best = axes;
+        let mut largest = least;
+        // Strict replacement selects the first axis in a tie.
+        for i in 0usize..axes {
+            let value = r.profiles[i*PROFILE_WORDS + 5];
+            if gt(value, largest) {
+                best = i;
+                largest = value;
+            }
+        }
+        if best == axes { return false; }
+        let base = best * PROFILE_WORDS;
+        let axis = r.profiles[base] as usize;
+        let coordinate = point::get(&r.profiles, base/2 + 3);
+        point::copy(&points, r.home, &mut out);
+        point::set(&mut out, axis, coordinate);
+        if !history::contains(&points, &slots, &out) {
+            r.chosen = best + 1;
+            return true;
+        }
+        // A duplicate disables the profile until new evidence changes it.
+        r.profiles[base + 5] = 0;
+    }
+    false
+}
+
+fn enter(r: &mut Regions, spans: &[u128], points: &[u128], costs: &[u128],
+         opened: usize, home: usize, axes: usize) uses alloc {
+    r.opened = opened;
+    r.home = home;
+    r.begin = costs.len();
+    r.review = 2 * axes;
+    r.reviewed = false;
+    r.first = r.begin;
+    r.from = costs[home];
+    r.measured_lines = false;
+    r.running = false;
+    r.trail_len = 0;
+    push_home(&mut r);
+    // In small boxes try individual axes first. End the opening turn at
+    // the trial limit without requiring an existing descent rate.
+    r.opening = axes <= 16;
+    if r.opening { prepare(&mut r, &spans, &points, &costs); }
+    else { r.turn = Turn::Descend; }
+}
+
+// Revisit progress at doubling intervals. Leave a region whose latest
+// interval accounts for no more than one percent of its improvement.
+fn exhausted(r: &mut Regions, costs: &[u128]) -> bool {
+    let elapsed = costs.len() - r.begin;
+    if elapsed < r.review { return false; }
+    r.review = 2 * elapsed;
+    let now = costs[r.home];
+    let total = improvement(costs[r.opened], now);
+    let stalled = r.reviewed && le(mag(r.reference - now), mul(frac(1, 100), mag(total)));
+    r.reference = now;
+    r.reviewed = true;
+    stalled
+}
+
+fn settle(r: &mut Regions, costs: &[u128], gain: u64) -> u64 {
+    let elapsed = costs.len() - r.first;
+    r.first = costs.len();
+    r.from = costs[r.home];
+    div(gain, f(if elapsed == 0 { 1usize } else { elapsed }))
+}
+
+// A false return requests a sample from the whole box. Duplicates never
+// consume an evaluation or supply evidence for the skipped trial.
+pub fn next(r: &mut Regions, b: &mut Blocks, spans: &[u128], points: &[u128], costs: &[u128],
+            best: usize, rng: &mut [u64], slots: &[usize], out: &mut [u64]) -> bool uses alloc {
+    let axes = blocks::count(&b);
+    let last = costs.len() - 1;
+    if r.trail_len == 0 {
+        enter(&mut r, &spans, &points, &costs, 0, best, axes);
+    } else if r.arriving {
+        r.arriving = false;
+        enter(&mut r, &spans, &points, &costs, last, last, axes);
+    } else {
+        if r.turn == Turn::Descend {
+            note(&mut r, &b, &spans, &points, &costs);
+        }
+        if costs[last] < costs[r.home] { r.home = last; }
+    }
+
+    // Without a new measurement, each skipped group advances the sweep.
+    // Allow a strategy reset, a return to the best region, and a final
+    // zero-gain pass. A second idle axis search ends the turn.
+    for transition in 0usize..4*(axes + 4) {
+        if r.turn == Turn::Descend {
+            if !r.running || !blocks::pass_over(&b) {
+                r.running = true;
+                if blocks::next(&mut b, &spans, &points, &costs, r.home, &mut rng, &slots, &mut out)
+                    && !history::contains(&points, &slots, &out) {
+                    return true;
+                }
+                blocks::restart(&mut b);
+                continue;
+            }
+            r.running = false;
+            blocks::review(&mut b, &costs, r.home);
+            if exhausted(&mut r, &costs) {
+                r.alternate = !r.alternate;
+                if r.alternate {
+                    r.pass = blocks::reopen(&mut b, 0);
+                    r.arriving = true;
+                    history::perturb(&spans, &points, best, &mut rng, false, &mut out);
+                    return !history::contains(&points, &slots, &out);
+                }
+                let previous = blocks::reopen(&mut b, r.pass);
+                enter(&mut r, &spans, &points, &costs, best, best, axes);
+                continue;
+            }
+            follow(&mut r, &costs);
+            push_home(&mut r);
+        } else if r.turn == Turn::Follow {
+            if extend(&mut r, &spans, &points, &costs, &mut out) &&
+                !history::contains(&points, &slots, &out) { return true; }
+            let gain = mag(improvement(r.from, costs[r.home]));
+            let per_call = settle(&mut r, &costs, gain);
+            r.descent = per_call;
+            r.opening = false;
+            let total = improvement(costs[r.opened], costs[r.home]);
+            if (r.measured_lines && gt(per_call, r.lines)) ||
+                (!r.measured_lines && gt(gain, mul(frac(1, 8), mag(total)))) {
+                r.turn = Turn::Descend;
+            } else {
+                prepare(&mut r, &spans, &points, &costs);
+            }
+        } else {
+            if r.chosen != 0 {
+                let moved = r.home != r.origin;
+                absorb(&mut r.profiles, r.chosen - 1, &spans, &r.slopes, &points,
+                       &costs, r.origin, r.line, moved);
+                r.chosen = 0;
+                if moved {
+                    r.line += 1;
+                    r.origin = r.home;
+                }
+            }
+            if probe(&mut r, axes, &points, &costs, &slots, &mut out) { return true; }
+            let idle = costs.len() == r.first;
+            let gain = mag(improvement(r.from, costs[r.home]));
+            let per_call = settle(&mut r, &costs, gain);
+            r.lines = per_call;
+            r.measured_lines = true;
+            if r.opening || le(per_call, r.descent) { r.turn = Turn::Descend; }
+            if idle { return false; }
+        }
+    }
+    assert false;
+    false
+}
+
+#[test]
+fn full_width_interval() {
+    let mut data = [0u64; 264];
+    let mut p = profile(&data);
+    let quarter = u128::MAX / 4;
+    insert(&mut p, &mut data, 0, f(4), 1);
+    insert(&mut p, &mut data, quarter, 0, 1);
+    insert(&mut p, &mut data, 3 * quarter, 0, 1);
+    insert(&mut p, &mut data, u128::MAX, f(4), 1);
+    plan(&mut p, &data, u128::MAX);
+    assert gt(p.gain, 0);
+    let center = 2 * quarter;
+    assert center - quarter / 1000 < p.candidate && p.candidate < center + quarter / 1000;
+
+    p.count = 0;
+    p.home = quarter;
+    insert(&mut p, &mut data, quarter, 0, 1);
+    insert(&mut p, &mut data, 3 * quarter, 0, 1);
+    plan(&mut p, &data, u128::MAX);
+    assert p.gain == 0;
+
+    p.count = 0;
+    p.home = 90;
+    p.slope = ONE;
+    insert(&mut p, &mut data, 90, 0, 1);
+    plan(&mut p, &data, 100);
+    assert p.candidate == 30 && p.gain == f(60);
+}
+
+#[test]
+fn retain_predictive_costs() {
+    for trial in 0usize..2 {
+        let mut data = [0u64; 264];
+        let mut p = profile(&data);
+        insert(&mut p, &mut data, 0, f(10), 1);
+        insert(&mut p, &mut data, 50, 0, 1);
+        insert(&mut p, &mut data, 100, f(10), 1);
+        rebase(&mut p, &mut data, 50, 2);
+        let cost = if trial == 0 { f(5) } else { f(9) };
+        learn(&mut p, &mut data, 75, cost, 2);
+        assert p.count == (if trial == 0 { 4usize } else { 2usize });
+        for i in 1usize..p.count {
+            let a = knot(&data, i-1);
+            let b = knot(&data, i);
+            assert a.at < b.at;
+        }
+    }
+}
+
+#[test]
+fn retain_incumbent_across_lines() {
+    let mut data = [0u64; 264];
+    let mut p = profile(&data);
+    p.home = 50;
+    insert(&mut p, &mut data, 50, 0, 1);
+    insert(&mut p, &mut data, 0, f(10), 1);
+    learn(&mut p, &mut data, 75, f(90), 2);
+    let a = knot(&data, 0);
+    let b = knot(&data, 1);
+    assert p.home == 50 && p.count == 2;
+    assert a.at == 50 && b.at == 75;
+}
+
+#[test]
+fn bounded_profile() {
+    for trial in 0usize..2 {
+        let mut data = [0u64; 264];
+        let mut p = profile(&data);
+        p.home = 1000;
+        insert(&mut p, &mut data, 1000, 0, 1);
+        for i in 1usize..1000 {
+            let at = ((i * 7919) % 100000) as u128;
+            let cost = if trial == 0 { 0u64 } else { f(i) };
+            insert(&mut p, &mut data, at, cost, 1);
+            plan(&mut p, &data, u128::MAX);
+            assert p.count <= 64;
+            let pos = lower_bound(&data, p.count, 1000);
+            assert pos < p.count;
+            let k = knot(&data, pos);
+            assert k.at == 1000;
+        }
+    }
+}
+
+#[test]
+fn continuation_brackets_the_minimum() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 2);
+    assert vec_try_reserve(&mut points, 4);
+    assert vec_try_reserve(&mut costs, 5);
+    for j in 0usize..2 { vec_push(&mut spans, 100u128); }
+    let rows = [20u128, 80, 30, 70];
+    for i in 0usize..4 { vec_push(&mut points, rows[i]); }
+    vec_push(&mut costs, 20u128);
+    vec_push(&mut costs, 10u128);
+    let mut r = new();
+    let mut out = [0u64; 4];
+    push_home(&mut r);
+    follow(&mut r, &costs);
+    assert !extend(&mut r, &spans, &points, &costs, &mut out);
+    r.home = 1;
+    follow(&mut r, &costs);
+    assert extend(&mut r, &spans, &points, &costs, &mut out);
+    assert out == [40u64, 0, 60, 0];
+    vec_push(&mut costs, 8u128);
+    assert extend(&mut r, &spans, &points, &costs, &mut out);
+    assert out == [60u64, 0, 40, 0];
+    vec_push(&mut costs, 12u128);
+    // The fitted step is 1.25 on each axis. Both half ties round away.
+    assert extend(&mut r, &spans, &points, &costs, &mut out);
+    assert out == [43u64, 0, 57, 0];
+    vec_push(&mut costs, 7u128);
+    assert !extend(&mut r, &spans, &points, &costs, &mut out);
+}
+
+#[test]
+fn opening_uses_the_first_fresh_axis() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    let mut slots: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut spans, 3);
+    assert vec_try_reserve(&mut points, 15);
+    assert vec_try_reserve(&mut costs, 5);
+    vec_push(&mut spans, 100u128);
+    vec_push(&mut spans, 0u128);
+    vec_push(&mut spans, 100u128);
+    let mut b = blocks::new(&spans);
+    let mut r = new();
+    let mut out = [0u64; 6];
+    let mut rng = [0x6d616b6f746fu64];
+    let rows = [50u128, 0, 50, 0, 0, 0, 100, 0, 100, 16, 0, 50, 50, 0, 16];
+    let values = [10u128, 20, 30, 31, 9];
+    for row in 0usize..5 {
+        for j in 0usize..3 { point::set(&mut out, j, rows[row*3+j]); }
+        assert history::insert(&points, &mut slots, &out);
+        for j in 0usize..3 { vec_push(&mut points, rows[row*3+j]); }
+        vec_push(&mut costs, values[row]);
+        if row == 2 {
+            assert next(&mut r, &mut b, &spans, &points, &costs, 0, &mut rng, &slots, &mut out);
+            assert r.chosen == 1 && out == [16u64, 0, 0, 0, 50, 0];
+            r = new();
+        }
+        if row == 3 {
+            // A duplicate on the preferred axis must not consume a call.
+            assert next(&mut r, &mut b, &spans, &points, &costs, 0, &mut rng, &slots, &mut out);
+            assert r.chosen == 2 && out == [50u64, 0, 0, 0, 16, 0];
+        }
+    }
+    // Recenter only the profile whose measurement reduced the cost.
+    assert next(&mut r, &mut b, &spans, &points, &costs, 4, &mut rng, &slots, &mut out);
+    assert r.home == 4 && r.line == 2;
+    let p = profile(&r.profiles[PROFILE_WORDS..2*PROFILE_WORDS]);
+    assert p.home == 16 && p.count == 2;
+    assert out == [50u64, 0, 0, 0, 5, 0];
+}

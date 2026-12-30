@@ -119,6 +119,10 @@ and [30 cases selected by the earlier screen](follow.csv.gz) also tied.
 
 ## Time to return
 
+The archived timings used Rust. The [timing script](../target_time.sh)
+now collects new measurements with the [Makoto solver](../coco/solver.mkt)
+and `--study crossing --previous fourlate --current crossing`.
+
 The [first trial](target.csv.gz) and [repeat](target-repeat.csv.gz) each
 warmed up both versions and then alternated their order in 16 pairs per
 case. Timing ended on actual return at the first hit or 1,024 calls.
@@ -154,7 +158,7 @@ links and reuses the slot found during lookup unless the table grows.
 weights each changed coordinate's difference once, using modular
 arithmetic. For equal spans fitting in 64 bits, flipping the sign bit
 lets a signed saturating addition and a clamp implement the same bounds.
-The [input check](../check_inputs.rs) matched all 869,120 proposals,
+The [input check](../check_inputs.mkt) matched all 869,120 proposals,
 including mixed spans and full-width coordinates.
 
 The [initial build](initial.patch) slowed down when ten dimensions
@@ -166,9 +170,12 @@ use up to **28 KiB per thread**, up from 16 KiB. It caches no objective
 data. The same test gave 0.9668. Cycling twenty dimensions also checks
 performance when neither cache can retain the full set.
 
-The [native harness](../overhead.rs) checks inputs and costs before
-timing. Replaying recorded costs isolates search overhead. A shifted
-quadratic includes objective time. Each configuration used 2,400
+The tables report the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark checked inputs and costs before timing. Replaying
+recorded costs isolated search overhead. A shifted quadratic
+included objective time. Each configuration used 2,400
 searches per version per run. The order alternated every five, ten
 or twenty searches, covering one pass over the sizes in each range.
 Fixed sizes used five searches per batch. We pooled six runs per Rust
@@ -297,11 +304,12 @@ cp -R crossing fourlate ninth "$runner/"
 ```
 
 For the input control, run
-`"$runner/overhead.sh" --previous "$old" --check-inputs`.
+`"$runner/overhead.sh" --previous fourlate --check-inputs`.
 To regenerate the 76 data files, run `bash crossing/reproduce.sh`
 from the same directory with the environment active. The
 [script](reproduce.sh) creates temporary copies and applies the
-[baseline patch](previous.patch) and each diagnostic patch separately.
+[baseline patch](previous.patch) and the two live pilot patches separately.
+The ten-size timing control uses the Makoto policy `crossing-initial`.
 It runs the studies sequentially. Some archived jobs overlapped in
 time, so timings will vary.
 

@@ -1,0 +1,742 @@
+// Joint probes cover all movable axes with sixteen Walsh rows. A fitted
+// center can be proposed without being measured. Keep that row separate
+// from history and track each probe's true index across previews.
+use schedule::Plan;
+use schedule::midpoint;
+use schedule::low;
+use schedule::below;
+use real::mul;
+use real::mag;
+
+// Timing-study flags describe independent changes to the uniform
+// 48-bit path. The ordinary solver always leaves timing at zero.
+const COPY_GROUP: usize = 1;
+const MASK_VALUE: usize = 2;
+const MIDPOINT: usize = 4;
+const FOUR: usize = 8;
+const CLIP: usize = 16;
+const UNIFORM48: usize = 64;
+const MAX48: u64 = 0xffffffffffff;
+
+pub struct Work {
+    pub plan: Plan,
+    pub timing: usize,
+    pub has_key: bool,
+    pub fitted: bool,
+    pub key: u128,
+    keys: Vec<u64>,
+    cycle_seed: u64,
+    active: bool,
+    columns: Vec<usize>,
+    choices: Vec<u64>,
+    saved: Vec<u64>,
+    probes: Vec<usize>,
+}
+
+pub fn new() -> Work uses alloc {
+    Work { plan: schedule::new(), timing: 0, has_key: false, fitted: false, key: 0, keys: vec_new(),
+           cycle_seed: 0, active: false, columns: vec_new(),
+           choices: vec_new(), saved: vec_new(), probes: vec_new() }
+}
+
+pub fn reset(w: &mut Work) -> bool {
+    w.has_key = false;
+    w.fitted = false;
+    if !w.active { return false; }
+    w.active = false;
+    let revision = w.plan.revision;
+    w.plan = schedule::new();
+    w.plan.revision = revision;
+    true
+}
+
+#[test]
+fn clearing_a_batch_preserves_the_historical_policy() uses alloc {
+    let mut w = new();
+    let revisions = (schedule::RIDGE6 - schedule::CONTINUATION + 1) as usize;
+    for i in 0usize..revisions {
+        let revision = schedule::CONTINUATION + (i as i64);
+        w.active = true;
+        w.plan.revision = revision;
+        w.plan.start = 64;
+        w.plan.batch = 3;
+        assert reset(&mut w);
+        assert w.plan.revision == revision && w.plan.start == 0 && w.plan.batch == 0;
+        assert !reset(&mut w);
+    }
+}
+
+#[test]
+fn sweep_waits_eight_calls_before_selecting_the_center() uses alloc {
+    let mut c: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 72);
+    for i in 0usize..72 { vec_push(&mut c, 1000u128); }
+    c[1] = 1200;
+    c[3] = 1010;
+    c[11] = 915;
+    c[13] = 1011;
+    c[48] = 899;
+    c[71] = 898;
+    let mut w = new();
+    w.plan.revision = schedule::RESCUE;
+    schedule::consider(&mut w.plan, &c[0..64], 513, 48);
+    assert w.plan.start == 0;
+    w.plan.revision = schedule::SWEEP;
+    schedule::consider(&mut w.plan, &c[0..64], 512, 48);
+    assert w.plan.start == 0;
+    schedule::consider(&mut w.plan, &c[0..64], 513, 48);
+    assert w.plan.start == 72 && w.plan.mode == schedule::regroup();
+
+    // The winner changed after the initial 64 measurements. Probe
+    // around the midpoint of rows 0 and 71, keeping the first axis fixed.
+    let mut points: Vec<u128> = vec_new();
+    let mut spans: Vec<u128> = vec_new();
+    let mut axes: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut points, 72*514);
+    assert vec_try_reserve(&mut spans, 514);
+    assert vec_try_reserve(&mut axes, 513);
+    vec_push(&mut spans, 0u128);
+    for j in 1usize..514 {
+        vec_push(&mut spans, 1000u128);
+        vec_push(&mut axes, j);
+    }
+    for row in 0usize..72 {
+        vec_push(&mut points, 0u128);
+        for j in 1usize..514 { vec_push(&mut points, 500u128 + row as u128); }
+    }
+    let mut out = [0u64; 1028];
+    let mut rng = [42u64];
+    let slots: Vec<usize> = vec_new();
+    assert next(&mut w, &axes, &spans, &points, &c, 71, &mut rng, &slots, &mut out);
+    assert w.plan.left == 0 && w.plan.right == 71 && w.plan.rows == 1;
+    assert point::get(&out, 0) == 0;
+    for j in 1usize..514 { assert history::gap(point::get(&out, j), 535) == 35; }
+}
+
+fn reserve(w: &mut Work, spans: &[u128]) uses alloc {
+    if w.columns.len() != 0 { return; }
+    let d = spans.len();
+    // In this range each coordinate times its odd weight fits in u64.
+    // Keep full-width accumulation across coordinates and fall back to
+    // ordinary choices for other grids or dimensions.
+    let mut words = 4*d;
+    if (w.timing & UNIFORM48) != 0 && d <= 32768 {
+        let mut uniform = true;
+        for j in 0usize..d { if spans[j] != MAX48 as u128 { uniform = false; } }
+        if uniform {
+            words = if w.plan.revision < schedule::PLATEAU { 5*d }
+                    else if w.plan.revision < schedule::RESCUE { 3*d } else { 2*d };
+            assert vec_try_reserve(&mut w.keys, 32);
+            for i in 0usize..32 { vec_push(&mut w.keys, 0u64); }
+        }
+    }
+    assert vec_try_reserve(&mut w.columns, d);
+    assert vec_try_reserve(&mut w.probes, 16);
+    assert vec_try_reserve(&mut w.choices, words);
+    assert vec_try_reserve(&mut w.saved, 2*d);
+    for j in 0usize..d { vec_push(&mut w.columns, 0usize); }
+    for j in 0usize..16 { vec_push(&mut w.probes, 0usize); }
+    for j in 0usize..words { vec_push(&mut w.choices, 0u64); }
+    for j in 0usize..2*d { vec_push(&mut w.saved, 0u64); }
+}
+
+fn origin(w: &Work, points: &[u128], d: usize, j: usize) -> u128 {
+    if w.plan.left == usize::MAX { return point::get(&w.saved, j); }
+    let a = points[w.plan.left*d+j];
+    if w.plan.left == w.plan.right { return a; }
+    let b = points[w.plan.right*d+j];
+    let center = midpoint(a, b);
+    if w.plan.retain { midpoint(center, b) } else { center }
+}
+
+fn save(w: &mut Work, out: &[u64]) {
+    for i in 0usize..out.len() { w.saved[i] = out[i]; }
+    schedule::center(&mut w.plan, usize::MAX);
+}
+
+// Phase and signed column numbers are both below 64.
+fn parity(x: usize) -> usize {
+    let a = x ^ (x >> 4);
+    let b = a ^ (a >> 2);
+    (b ^ (b >> 1)) & 1
+}
+
+fn distance(span: u128, radius: u64) -> u128 {
+    real::trunc(real::round(mul(mag(span), radius)))
+}
+
+// Uniform 48-bit probes. Bit r of signs[c] is parity((2*r+1) & c),
+// so the high endpoint and all sixteen choices fit in one word. Form
+// the visited keys from the all-high sum and the loss per signed column.
+fn prepare_narrow(w: &mut Work, axes: &[usize], points: &[u128], amount: u128) {
+    let d = axes.len();
+    let signs = [0x0000u64, 0xffff, 0xaaaa, 0x5555, 0xcccc, 0x3333, 0x6666, 0x9999,
+                 0xf0f0, 0x0f0f, 0x5a5a, 0xa5a5, 0x3c3c, 0xc3c3, 0x9696, 0x6969,
+                 0xff00, 0x00ff, 0x55aa, 0xaa55, 0x33cc, 0xcc33, 0x9966, 0x6699,
+                 0x0ff0, 0xf00f, 0xa55a, 0x5aa5, 0xc33c, 0x3cc3, 0x6996, 0x9669];
+    let step = schedule::lower(amount, MAX48 as u128) as u64;
+    let mut drops = [0u128; 32];
+    let mut base = 0u128;
+    let r = w.plan.revision;
+    if r < schedule::RESCUE {
+        // These versions accumulated both endpoint contributions
+        // directly. The sign in the column swaps the pair.
+        let sign_base = w.choices.len()-d;
+        for rank in 0usize..d {
+            let j = if r < schedule::WIDE { axes[rank] } else { rank };
+            let col = w.columns[j];
+            w.choices[sign_base+j] = signs[col];
+            let x = origin(&w, &points, d, j);
+            let mut hi = 0u128;
+            let mut lo = 0u128;
+            if r < schedule::STALLS {
+                hi = schedule::lower(MAX48 as u128, schedule::sum(x, amount));
+                lo = schedule::gap(x, amount);
+            } else {
+                let v = x as u64;
+                hi = (if v+step < MAX48 { v+step } else { MAX48 }) as u128;
+                lo = (if v > step { v-step } else { 0u64 }) as u128;
+            }
+            if r < schedule::PLATEAU {
+                point::set(&mut w.choices, 2*j, hi);
+                point::set(&mut w.choices, 2*j+1, lo);
+            } else if r < schedule::REBOUND {
+                w.choices[2*j] = hi as u64;
+                w.choices[2*j+1] = (hi ^ lo) as u64;
+            } else {
+                w.choices[2*j] = ((hi as u64) << 16) | signs[col];
+                w.choices[2*j+1] = lo as u64;
+            }
+            let weight = (2*j+1) as u128;
+            drops[col] += hi*weight;
+            drops[col^1] += lo*weight;
+        }
+        if r < schedule::CONTINUATION {
+            for row in 0usize..16 {
+                let mut key = 0u128;
+                for col in 0usize..16 {
+                    let low = ((signs[2*col] >> (row as u32)) & 1) as usize;
+                    key += drops[2*col+low];
+                }
+                point::set(&mut w.keys, row, key);
+            }
+            return;
+        }
+    } else if (w.timing & MIDPOINT) != 0 && w.plan.left == 0 && w.plan.right == 0 {
+        let x = 1u64 << 47;
+        let hi = if x+step < MAX48 { x+step } else { MAX48 };
+        let lo = if x > step { x-step } else { 0u64 };
+        base = (hi as u128) * (d as u128) * (d as u128);
+        for j in 0usize..d {
+            let col = w.columns[j];
+            w.choices[2*j] = (hi << 16) | signs[col];
+            w.choices[2*j+1] = lo;
+            drops[col] += (2*j+1) as u128;
+        }
+        for i in 0usize..32 { drops[i] *= (hi-lo) as u128; }
+    } else {
+        for j in 0usize..d {
+            let col = w.columns[j];
+            let x = origin(&w, &points, d, j) as u64;
+            let hi = if x+step < MAX48 { x+step } else { MAX48 };
+            let lo = if x > step { x-step } else { 0u64 };
+            w.choices[2*j] = (hi << 16) | signs[col];
+            w.choices[2*j+1] = lo;
+            let weight = (2*j+1) as u64;
+            base += (hi*weight) as u128;
+            drops[col] += ((hi-lo)*weight) as u128;
+        }
+    }
+
+    // Row zero selects low for odd columns. Reversing a column changes
+    // its loss from the odd to the even member of the pair. Split each
+    // block into rows sharing the next bit and fold the two alternatives.
+    let mut keys = [0u128; 16];
+    for i in 0usize..16 {
+        if r < schedule::RESCUE { base += drops[2*i]; }
+        else { base -= drops[2*i+1]; }
+        keys[i] = drops[2*i+1] -% drops[2*i];
+    }
+    keys[0] = base;
+    let mut half = 8usize;
+    while half != 0 {
+        let mut start = 0usize;
+        while start < 16 {
+            let other = start + half;
+            let mut total = keys[start];
+            for i in 0usize..half { total = total +% keys[other+i]; }
+            keys[other] = total;
+            for i in 1usize..half {
+                let a = keys[start+i];
+                let b = keys[other+i];
+                keys[start+i] = a +% b;
+                keys[other+i] = a -% b;
+            }
+            start += 2*half;
+        }
+        half /= 2;
+    }
+    for i in 0usize..16 { point::set(&mut w.keys, i, keys[i]); }
+}
+
+fn pick(choices: &[u64], j: usize, bit: u64) -> u64 {
+    let tagged = choices[2*j];
+    if (tagged & bit) == 0 { tagged >> 16 } else { choices[2*j+1] }
+}
+
+fn pick_ref(choices: &[u64], j: usize, mask: &[u64]) -> u64 {
+    pick(&choices, j, mask[0])
+}
+
+fn probe_narrow(w: &Work, row: usize, out: &mut [u64]) {
+    let d = out.len()/2;
+    let r = w.plan.revision;
+    if r < schedule::PLATEAU {
+        for j in 0usize..d {
+            let signs = w.choices[4*d+j];
+            let which = ((signs >> (row as u32)) & 1) as usize;
+            point::set(&mut out, j, point::get(&w.choices, 2*j+which));
+        }
+        return;
+    }
+    let bit = 1u64 << (row as u32);
+    if r < schedule::REBOUND {
+        let grouped = if r >= schedule::RECALL { d/8 } else { 0usize };
+        for group in 0usize..grouped {
+            for i in 0usize..8 {
+                let j = 8*group+i;
+                let mask = 0u64 -% ((w.choices[2*d+j] & bit) >> (row as u32));
+                out[2*j] = w.choices[2*j] ^ (mask & w.choices[2*j+1]);
+                out[2*j+1] = 0;
+            }
+        }
+        for j in 8*grouped..d {
+            let mask = 0u64 -% ((w.choices[2*d+j] >> (row as u32)) & 1);
+            out[2*j] = w.choices[2*j] ^ (mask & w.choices[2*j+1]);
+            out[2*j+1] = 0;
+        }
+        return;
+    }
+    let mask = [bit];
+    let size = if (w.timing & FOUR) != 0 { 4usize } else { 8usize };
+    let by_value = (w.timing & MASK_VALUE) != 0;
+    for group in 0usize..d/size {
+        let start = group*size;
+        if (w.timing & COPY_GROUP) != 0 {
+            let mut temp = [0u64; 16];
+            for i in 0usize..size {
+                temp[2*i] = if by_value { pick(&w.choices, start+i, bit) }
+                            else { pick_ref(&w.choices, start+i, &mask) };
+            }
+            for i in 0usize..2*size { out[2*start+i] = temp[i]; }
+        } else if by_value {
+            for j in start..start+size {
+                out[2*j] = pick(&w.choices, j, bit);
+                out[2*j+1] = 0;
+            }
+        } else {
+            for j in start..start+size {
+                out[2*j] = pick_ref(&w.choices, j, &mask);
+                out[2*j+1] = 0;
+            }
+        }
+    }
+    for j in (d/size)*size..d {
+        out[2*j] = if by_value { pick(&w.choices, j, bit) }
+                   else { pick_ref(&w.choices, j, &mask) };
+        out[2*j+1] = 0;
+    }
+}
+
+// The timing builder fills this byte string from history::word. The
+// random stream advances by an odd stride, so its current position is
+// recovered modulo 2^64 even after a restart. Never split a batch
+// across the end of the prefix.
+fn cached_columns(columns: &mut [usize], axes: &[usize], rng: &mut [u64]) -> bool {
+    let prefix = b"";
+    let start = (rng[0] -% 0x6d616b6f746f) *% 0xf1de83e19937733d;
+    if start >= prefix.len() as u64 || axes.len() > prefix.len() - (start as usize) { return false; }
+    for i in 0usize..axes.len() {
+        columns[axes[i]] = (prefix[start as usize+i] - 46) as usize;
+    }
+    rng[0] = rng[0] +% ((axes.len() as u64) *% 0x9e3779b97f4a7c15);
+    true
+}
+
+fn prepare(w: &mut Work, axes: &[usize], spans: &[u128], points: &[u128], rng: &mut [u64]) {
+    let period = schedule::period(w.plan.mode);
+    let mut phase = 0usize;
+    if period != 0 {
+        phase = w.plan.batch % period;
+        if phase == 0 { w.cycle_seed = history::word(&mut rng); }
+    }
+    if period == 0 {
+        let cached = w.keys.len() != 0 && w.plan.revision >= schedule::RECALL
+            && cached_columns(&mut w.columns, &axes, &mut rng);
+        if !cached {
+            for rank in 0usize..axes.len() {
+                w.columns[axes[rank]] = 2 + (history::word(&mut rng) % 30) as usize;
+            }
+        }
+    } else {
+        let mut seed = [w.cycle_seed];
+        for rank in 0usize..axes.len() {
+            let sign = parity(phase & (rank/15)) ^ ((history::word(&mut seed) & 1) as usize);
+            w.columns[axes[rank]] = 2*(1+rank%15) + sign;
+        }
+    }
+    let radius = schedule::scale(w.plan.mode, w.plan.batch, axes.len(), false);
+    let first = spans[axes[0]];
+    if w.keys.len() != 0 {
+        let bits = real::round(mul(mag(first), radius));
+        let amount = blocks::step_size(bits, w.timing);
+        prepare_narrow(&mut w, &axes, &points, amount);
+        return;
+    }
+    let common = distance(first, radius);
+    for j in 0usize..spans.len() {
+        let amount = if spans[j] == first { common } else { distance(spans[j], radius) };
+        let x = origin(&w, &points, spans.len(), j);
+        point::set(&mut w.choices, 2*j, schedule::lower(spans[j], schedule::sum(x, amount)));
+        point::set(&mut w.choices, 2*j+1, schedule::gap(x, amount));
+    }
+}
+
+// For the uniform study, test every magnitude before narrowing. Both
+// signs must fit in i64, including the unused constant Walsh column.
+fn step_narrow(w: &Work, points: &[u128], values: &[u64], bits: &[u64], out: &mut [u64]) -> bool {
+    for i in 0usize..16 { if bits[i] >= 0x43e0000000000000 { return false; } }
+    let r = w.plan.revision;
+    let d = out.len()/2;
+    let mut offsets = [0i64; 32];
+    for i in 0usize..16 {
+        let a = blocks::step_word(bits[i]) as i64;
+        let down = if real::gt(values[i], 0) { -a } else { a };
+        if r < schedule::TURNS { offsets[i] = down; }
+        else {
+            offsets[2*i] = down;
+            offsets[2*i+1] = -down;
+        }
+    }
+    if r < schedule::CROSSING {
+        // Stalls and Plateau reversed the sign per coordinate. Turns
+        // expanded the offset table so each signed column has a slot.
+        for j in 0usize..d {
+            let col = w.columns[j];
+            let mut delta = offsets[col];
+            if r < schedule::TURNS {
+                delta = offsets[col >> 1];
+                if (col & 1) != 0 { delta = -delta; }
+            }
+            let x = origin(&w, &points, d, j) as u64;
+            if delta < 0 {
+                let size = (-delta) as u64;
+                out[2*j] = if x > size { x-size } else { 0u64 };
+            } else {
+                let y = x + (delta as u64);
+                out[2*j] = if y < MAX48 { y } else { MAX48 };
+            }
+            out[2*j+1] = 0;
+        }
+        return true;
+    }
+    if (w.timing & CLIP) != 0 {
+        // Ridge6 clips each signed column once. Even the largest sum
+        // then fits comfortably in the positive half of a signed word.
+        let limit = MAX48 as i64;
+        for i in 0usize..32 {
+            if offsets[i] < -limit { offsets[i] = -limit; }
+            if offsets[i] > limit { offsets[i] = limit; }
+        }
+        for j in 0usize..d {
+            let x = origin(&w, &points, d, j) as i64;
+            let y = x + offsets[w.columns[j]];
+            out[2*j] = if y < 0 { 0u64 } else if y > limit { MAX48 } else { y as u64 };
+            out[2*j+1] = 0;
+        }
+    } else {
+        // Flipping the sign bit gives a signed ordering of the unsigned
+        // coordinates. For this grid x is negative, so only downward
+        // saturation can be needed before clipping to the upper bound.
+        let sign = 0x8000000000000000u64;
+        let limit = (MAX48 ^ sign) as% i64;
+        for j in 0usize..d {
+            let x = ((origin(&w, &points, d, j) as u64) ^ sign) as% i64;
+            let offset = offsets[w.columns[j]];
+            let y = if offset < 0 && x < i64::MIN - offset { i64::MIN } else { x+offset };
+            out[2*j] = if y > limit { MAX48 } else { (y as% u64) ^ sign };
+            out[2*j+1] = 0;
+        }
+    }
+    true
+}
+
+fn step_bits(scale: u64, value: u64, norm: u64) -> u64 {
+    real::round(real::abs(real::div(mul(scale, value), norm)))
+}
+
+fn step(w: &Work, axes: &[usize], spans: &[u128], points: &[u128], c: &[u128], out: &mut [u64]) -> bool {
+    let rows = w.plan.rows;
+    let mut values = [0u64; 16];
+    let base = c[w.probes[0]];
+    for i in 0usize..rows { values[i] = real::delta(c[w.probes[i]], base); }
+    if rows < 16 {
+        let mut total = 0u64;
+        for i in 0usize..rows { total = real::add(total, values[i]); }
+        let mean = real::div(total, real::f(rows));
+        for i in 0usize..rows { values[i] = real::sub(values[i], mean); }
+    }
+    blocks::transform(&mut values);
+    let mut sum = 0u64;
+    if w.keys.len() != 0 && w.plan.revision < schedule::CONTINUATION {
+        for i in 0usize..axes.len() {
+            let col = w.columns[axes[i]];
+            let v = values[col >> 1];
+            let down = if (col & 1) == 0 { real::neg(v) } else { v };
+            sum = real::add(sum, mul(down, down));
+        }
+    } else {
+        let mut squares = [0u64; 16];
+        for i in 0usize..16 { squares[i] = mul(values[i], values[i]); }
+        for i in 0usize..axes.len() {
+            sum = real::add(sum, squares[w.columns[axes[i]] >> 1]);
+        }
+    }
+    let norm = real::sqrt(real::div(sum, real::f(16)));
+    if real::eq(norm, 0) { return false; }
+    let stride = schedule::scale(w.plan.mode, w.plan.batch, axes.len(), true);
+    let first = spans[axes[0]];
+    let scale = mul(mag(first), stride);
+    let mut steps = [0u128; 16];
+    if w.keys.len() != 0 && w.plan.revision >= schedule::STALLS {
+        let mut bits = [0u64; 16];
+        for i in 0usize..16 { bits[i] = step_bits(scale, values[i], norm); }
+        if step_narrow(&w, &points, &values, &bits, &mut out) { return true; }
+        for i in 0usize..16 { steps[i] = blocks::step_size(bits[i], w.timing); }
+    } else {
+        for i in 0usize..16 { steps[i] = real::trunc(step_bits(scale, values[i], norm)); }
+    }
+    let shuffled = w.keys.len() != 0 && w.plan.revision < schedule::WIDE;
+    if shuffled {
+        for j in 0usize..spans.len() { point::set(&mut out, j, origin(&w, &points, spans.len(), j)); }
+    }
+    for rank in 0usize..spans.len() {
+        let j = if shuffled { axes[rank] } else { rank };
+        let col = w.columns[j];
+        let idx = col >> 1;
+        let delta = if spans[j] == first { steps[idx] }
+                    else { real::trunc(step_bits(mul(mag(spans[j]), stride), values[idx], norm)) };
+        let x = if shuffled { point::get(&out, j) } else { origin(&w, &points, spans.len(), j) };
+        let subtract = real::gt(values[idx], 0) != ((col & 1) == 1);
+        let v = if subtract { schedule::gap(x, delta) }
+                else { schedule::lower(spans[j], schedule::sum(x, delta)) };
+        point::set(&mut out, j, v);
+    }
+    true
+}
+
+fn defer(w: &Work, c: &[u128]) -> bool {
+    let s = w.plan.start;
+    let t = w.probes[0];
+    let prior = low(&c[0..s]);
+    low(&c[s..s+16]) > prior && low(&c[t..c.len()]) > prior
+        && below(&c[t..c.len()], c[0]) < below(&c[s..s+16], c[0])
+}
+
+fn blend(points: &[u128], n: usize, d: usize, out: &mut [u64]) {
+    let current = (n-1)*d;
+    let prior = (n-69)*d;
+    for j in 0usize..d {
+        point::set(&mut out, j, midpoint(points[current+j], points[prior+j]));
+    }
+}
+
+pub fn next(w: &mut Work, axes: &[usize], spans: &[u128], points: &[u128], c: &[u128],
+            best: usize, rng: &mut [u64], slots: &[usize], out: &mut [u64]) -> bool uses alloc {
+    w.has_key = false;
+    w.fitted = false;
+    let dimension = axes.len();
+    let n = c.len();
+    reserve(&mut w, &spans);
+    w.active = true;
+    if w.plan.rows == 0 {
+        let draws = later::update(&mut w.plan, &c, &spans, best, dimension);
+        for i in 0usize..draws { w.cycle_seed = history::word(&mut rng); }
+        // Through the 256-call timing limit, Wide reviews the third
+        // fit and Continuation also regroups after a preview. Earlier
+        // policies wait for batch twelve, beyond this measurement.
+        let early_review = w.plan.revision >= schedule::CONTINUATION
+            || (w.plan.revision == schedule::WIDE && w.plan.batch < 6);
+        if early_review && w.plan.start == 64 && dimension > 512 {
+            let probe = w.probes[13];
+            if early::update(&mut w.plan, &c, best, dimension, probe) {
+                w.cycle_seed = history::word(&mut rng);
+            }
+        }
+    }
+    if w.plan.blend > 0 && w.plan.blend == w.plan.batch {
+        w.plan.blend = 0;
+        blend(&points, n, spans.len(), &mut out);
+        if !history::contains(&points, &slots, &out) { return true; }
+    }
+    if w.plan.rows == 16 {
+        if !step(&w, &axes, &spans, &points, &c, &mut out) { return false; }
+        w.plan.batch += 1;
+        w.plan.rows = 0;
+        let mut skip = false;
+        if w.plan.batch == 1 && w.plan.start == 64 {
+            let best_probe = low(&c[64..80]);
+            if low(&c[0..64]) < best_probe && best_probe < c[0] {
+                w.plan.preview = true;
+                skip = true;
+            }
+        }
+        if w.plan.batch == 2 && w.plan.start != 256 && defer(&w, &c) {
+            let mut horizon = 1usize;
+            while horizon < dimension { horizon *= 2; }
+            w.plan.blend = (horizon-w.plan.start)/17;
+            skip = true;
+        }
+        if !skip {
+            schedule::center(&mut w.plan, n);
+            w.fitted = true;
+            return true;
+        }
+        save(&mut w, &out);
+    }
+    if w.plan.rows == 0 { prepare(&mut w, &axes, &spans, &points, &mut rng); }
+    if w.plan.preview && w.plan.batch == 3 && w.plan.rows == 13 {
+        w.plan.preview = false;
+        if step(&w, &axes, &spans, &points, &c, &mut out) { return true; }
+    }
+    let row = w.plan.rows;
+    w.probes[row] = n;
+    w.plan.rows += 1;
+    if w.keys.len() != 0 {
+        probe_narrow(&w, row, &mut out);
+        w.key = point::get(&w.keys, row);
+        w.has_key = true;
+        return true;
+    }
+    for j in 0usize..spans.len() {
+        let which = parity((2*row+1) & w.columns[j]);
+        point::set(&mut out, j, point::get(&w.choices, 2*j+which));
+    }
+    true
+}
+
+#[test]
+fn timed_rows_and_keys_match_full_width_proposals() uses alloc {
+    // A seven-axis tail covers both grouping sizes. The second batch
+    // uses a measured row near both walls, so it cannot use the common
+    // midpoint endpoints from the first batch.
+    let d = 327usize;
+    let mut axes: Vec<usize> = vec_new();
+    let mut spans: Vec<u128> = vec_new();
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut axes, d);
+    assert vec_try_reserve(&mut spans, d);
+    assert vec_try_reserve(&mut points, 98*d);
+    assert vec_try_reserve(&mut costs, 98);
+    for j in 0usize..d {
+        vec_push(&mut axes, d-1-j);
+        vec_push(&mut spans, MAX48 as u128);
+    }
+    for i in 0usize..98 {
+        vec_push(&mut costs, (i+1) as u128);
+        for j in 0usize..d {
+            let x = if i == 0 { 1u128 << 47 } else if j%2 == 0 { j as u128 }
+                    else { (MAX48 as u128) - (j as u128) };
+            vec_push(&mut points, x);
+        }
+    }
+    let slots: Vec<usize> = vec_new();
+    // Cover every mechanical variant and the earlier short-run layouts.
+    for trial in 0usize..78 {
+        let flags = if trial < 64 { trial } else { 0usize };
+        let mut plain = new();
+        let mut timed = new();
+        plain.plan.start = 64;
+        timed.plan.start = 64;
+        if trial >= 64 { timed.plan.revision = schedule::BLENDED + ((trial-64) as i64); }
+        timed.timing = UNIFORM48 | flags;
+        let mut a = [0x6d616b6f746fu64];
+        let mut b = [0x6d616b6f746fu64];
+        let mut expected = [0u64; 654];
+        let mut actual = [1u64; 654];
+        for n in 64usize..98 {
+            assert next(&mut plain, &axes, &spans, &points, &costs[0..n], 0,
+                        &mut a, &slots, &mut expected);
+            assert next(&mut timed, &axes, &spans, &points, &costs[0..n], 0,
+                        &mut b, &slots, &mut actual);
+            assert a[0] == b[0] && !plain.has_key;
+            let mut key = 0u128;
+            for j in 0usize..d {
+                let value = point::get(&expected, j);
+                assert point::get(&actual, j) == value;
+                key += value*((2*j+1) as u128);
+            }
+            assert timed.has_key == (n != 80 && n != 97);
+            assert timed.fitted == !timed.has_key && plain.fitted == timed.fitted;
+            if timed.has_key { assert timed.key == key; }
+        }
+        timed.has_key = true;
+        assert reset(&mut timed);
+        assert !timed.has_key && !timed.fitted && timed.timing == (UNIFORM48 | flags);
+    }
+}
+
+#[test]
+fn random_prefix_requires_a_whole_batch() {
+    let mut axes = [0usize; 16];
+    let mut columns = [0usize; 16];
+    for i in 0usize..16 { axes[i] = 15-i; }
+    let mut rng = [0x6d616b6f746fu64];
+    let mut direct = [0x6d616b6f746fu64];
+    let active = cached_columns(&mut columns, &axes, &mut rng);
+    if !active { assert rng[0] == direct[0]; return; }
+    for batch in 0usize..1024 {
+        if batch != 0 { assert cached_columns(&mut columns, &axes, &mut rng); }
+        for i in 0usize..16 {
+            assert columns[15-i] == 2 + (history::word(&mut direct)%30) as usize;
+        }
+        assert rng[0] == direct[0];
+    }
+    assert !cached_columns(&mut columns, &axes, &mut rng);
+    assert rng[0] == direct[0];
+    rng[0] = rng[0] -% 0x9e3779b97f4a7c15;
+    let last = rng[0];
+    assert !cached_columns(&mut columns, &axes, &mut rng);
+    assert rng[0] == last;
+}
+
+#[test]
+fn signed_step_boundary_and_grid_fallback() uses alloc {
+    let mut w = new();
+    w.timing = UNIFORM48;
+    let mut mixed: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut mixed, 2);
+    vec_push(&mut mixed, MAX48 as u128);
+    vec_push(&mut mixed, 1u128 << 48);
+    reserve(&mut w, &mixed);
+    assert w.keys.len() == 0;
+    let mut values = [0u64; 16];
+    let mut bits = [0u64; 16];
+    let mut out = [1u64; 4];
+    let mut points: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut points, 2);
+    vec_push(&mut points, 0u128);
+    vec_push(&mut points, MAX48 as u128);
+    w.columns[0] = 2;
+    w.columns[1] = 3;
+    values[1] = real::f(1);
+    bits[1] = 0x43dfffffffffffff;
+    for i in 0usize..2 {
+        assert step_narrow(&w, &points, &values, &bits, &mut out);
+        assert point::get(&out, 0) == 0 && point::get(&out, 1) == MAX48 as u128;
+        w.timing = UNIFORM48 | CLIP;
+    }
+    bits[0] = 0x43e0000000000000;
+    assert !step_narrow(&w, &points, &values, &bits, &mut out);
+}

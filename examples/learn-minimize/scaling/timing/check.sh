@@ -1,12 +1,34 @@
 #!/bin/sh
-# Replay-only tests. Neither COCO nor the Python solver bindings are needed.
+# The default archive checks need no COCO installation.
 set -eu
+case "$#:${1:-}" in 0:|1:--live) ;; *) exit 2 ;; esac
 here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
+if [ -d "$here/archives" ]; then here=$(CDPATH='' cd "$here/archives" && pwd -P); fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/target-time-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 sh "$here/timing/build.sh" "$tmp"
 driver=$tmp/target/debug/target_time
+reject() {
+    if "$@" > "$tmp/output" 2> "$tmp/error"; then
+        echo "unexpected success for $*" >&2
+        exit 1
+    fi
+}
+reject sh "$here/target_time.sh" --study plateau --previous stalls --current turns --out "$tmp/wrong.csv"
+grep -q '^unexpected solver pair' "$tmp/error"
+[ ! -e "$tmp/wrong.csv" ]
+ln -s wrong.csv "$tmp/dangling"
+reject sh "$here/target_time.sh" --study plateau --previous stalls --out "$tmp/dangling"
+grep -q '^refusing to overwrite' "$tmp/error"
+[ ! -e "$tmp/wrong.csv" ]
+if [ "${1:-}" = --live ]; then
+    seed=${MAKOTO_SEED:-$here/../../../target/selfhost/makoto-seed}
+    . "$here/coco/build.sh"
+    coco_compile "$here" "$tmp"
+    previous=stalls
+    sh "$here/coco/solver.sh" "$seed" "$tmp/$previous.so" "$previous"
+fi
 
 # Check warmup and two measured pairs for every case. Compare the entire
 # Q48 integer as a string to avoid losing its low bits in awk.
@@ -33,9 +55,22 @@ for study in plateau turns recall rebound rescue sweep twins ninth fourlate cros
         print $1,16,$2,cap,$5,1-first
     }' "$tmp/target.csv" > "$tmp/expected"
     cmp "$tmp/expected" "$tmp/plan"
+    if [ "${1:-}" = --live ]; then
+        sh "$here/coco/solver.sh" "$seed" "$tmp/$study.so" "$study"
+        "$tmp/coco-record" target "$tmp/$previous.so" "$tmp/$study.so" < "$tmp/plan" > "$tmp/raw"
+        "$driver" 1 "$study" 0 "$budget" 2 "$tmp/320" "$tmp/640" < "$tmp/raw" > "$tmp/live"
+        # Compare the case, order, ceiling and both signed stop counts.
+        awk -F, 'NR==1 || $3==1 || $3==2' "$tmp/target.csv" | cut -d, -f1-7 > "$tmp/stops"
+        cut -d, -f1-7 "$tmp/live" | cmp - "$tmp/stops"
+        echo "matched $previous and $study signed stops"
+        previous=$study
+    fi
     cat "$tmp/plan" >> "$tmp/all"
 done
 [ "$(wc -l < "$tmp/all")" -eq 588 ]
+reject "$driver" 0 ridge6 0 1025 2 "$tmp/320" "$tmp/640"
+reject "$driver" 0 ridge6 0 1024 3 "$tmp/320" "$tmp/640"
+reject "$driver" 0 ridge6 1 1024 2 "$tmp/320" "$tmp/640"
 echo "matched Q48 ceilings and pair order for 98 cases in 16 archived studies"
 
 # Exercise verification on two evaluations, with f0=2 and fopt=0. The

@@ -29,7 +29,7 @@ patch -d "$src" -p1 < turns/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < plateau/previous.patch
 
-# Run the final replay against the same restored optimizer as the timed runs.
+# Use the same restored sources for paired trials and the final replay.
 cp *.rs "$runner/"
 ./stage-results.sh "$runner/"
 cp -R plateau stalls "$runner/"
@@ -52,7 +52,7 @@ run_pair fresh --workers 3 --repeats 2 --scaled --dimensions 320 640 --functions
 run_pair extra --workers 3 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1351 1400)
 run_pair replay320 --workers 1 --repeats 24 --dimensions 320 --functions 16 --instances 1297
 run_pair replay640 --workers 1 --repeats 24 --dimensions 640 --functions 16 --instances 1202 1203 1209
-sh target_time.sh --study plateau --previous "$old" --current "$src" --out "$work/target.csv"
+sh target_time.sh --study plateau --previous stalls --current plateau --out "$work/target.csv"
 run_pair extension --workers 1 --budget 4096 --dimensions 320 --functions 16 --instances 1297
 for suffix in "" "-repeat"
 do
@@ -63,7 +63,7 @@ run_pair short-extra --workers 1 --repeats 24 --budget 128 --dimensions 320 640 
 run_pair sphere-extra --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1351 1400)
 for suffix in "" "-repeat" "-3" "-4" "-5" "-6"
 do
-    "$runner/overhead.sh" --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
+    "$runner/overhead.sh" --previous stalls --current plateau --short-batches --out "$work/overhead$suffix.csv"
 done
 
 # Repeat the two broader switches in a separate build.

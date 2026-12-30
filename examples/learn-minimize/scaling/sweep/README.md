@@ -155,8 +155,12 @@ every best value on both cases.
 
 ### Time to return on the 14 misses
 
-The [target bridge](../plateau/target.rs) passes a ceiling to the
-optimizer and exits on success or after 1,024 evaluations. The
+The archived experiment passed a ceiling to the Rust optimizer.
+The [timing script](../target_time.sh) now collects new measurements
+with the [Makoto solver](../coco/solver.mkt) and
+`--study sweep --previous rescue --current sweep`.
+
+The optimizer exited on success or after 1,024 evaluations. The
 [first block](target.csv.gz) and [second block](target-repeat.csv.gz)
 each ran 16 adjacent pairs per case after warming both versions,
 alternating order. Rows show separate median milliseconds and the
@@ -203,9 +207,12 @@ the first hit or scaled cap was effectively unchanged at 1.0021
 
 ### Native optimizer time
 
-The [Rust benchmark](../overhead.rs) checks the proposals before
-timing five searches per pair. Recorded costs isolate the optimizer.
-A shifted quadratic includes a live Rust objective. There were 2,880
+The tables report the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark checked the proposals before timing five searches
+per pair. Recorded costs isolated the optimizer. A shifted
+quadratic included a live objective. There were 2,880
 pairs per cell at a repeated dimension and 1,440 with changing
 dimensions. Each value is the median updated/previous time ratio.
 

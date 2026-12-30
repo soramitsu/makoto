@@ -6,14 +6,12 @@ here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/coco-test.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-kamotsu=${KAMOTSU:-kamotsu}
 if [ -z "${MAKOTO_SCALE_RESULTS:-}" ]; then
-    "$here/build-results.sh" "$tmp" "$kamotsu"
+    "$here/build-results.sh" "$tmp"
     MAKOTO_SCALE_RESULTS=$tmp/scale_results
 fi
-cp -R "$here/coco/src" "$here/coco/Kamotsu.toml" "$tmp/"
-"$kamotsu" --package "$tmp" build >&2
-plan=$tmp/target/debug/coco_plan
+coco_plan "$here" "$tmp" coco
+plan=$tmp/coco_plan
 
 # Split every 500 identifiers, sort and deduplicate. A small dimension
 # selects bbob instead of bbob-largescale.

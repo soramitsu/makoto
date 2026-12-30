@@ -1,0 +1,112 @@
+// Synchronous Q48 callback adapter for the COCO measurement hosts.
+mod real;
+mod point;
+mod history;
+mod line;
+mod blocks;
+mod regions;
+mod schedule;
+mod early;
+mod later;
+mod projection;
+mod minimize;
+
+// The builder selects the pinned wide-box policy for archived studies.
+const REVISION: i64 = 6;
+
+// There are 2^48 ticks per unit. Shift BBOB measurements by 1024 units.
+const SCALE: u128 = 281474976710656;
+const OFFSET: u128 = 288230376151711744;
+
+// The shared library binds this call to the borrowed host callback. An
+// unbound adapter must never let a dummy cost influence a measurement.
+fn coco_objective(handle: usize, row: &[u64]) -> u64 uses io {
+    assert false;
+    0
+}
+
+// The host has already rounded the objective to the Q48 lattice. Offset
+// signed BBOB values above zero, excluding zero itself as a lower bound.
+fn charge(bits: u64) -> Option<u128> {
+    // Compare before scaling to reject non-finite and overflowing inputs.
+    if real::abs(bits) >= 0x7ff0000000000000 || real::le(bits, real::neg(real::f(1024)))
+        || real::ge(bits, real::mag(1u128 << 78)) {
+        return None;
+    }
+    let q = real::mul(real::abs(bits), real::mag(SCALE));
+    let amount = real::trunc(q);
+    if real::mag(amount) != q { return None; }
+    if real::lt(bits, 0) { Some(OFFSET-amount) } else { Some(OFFSET+amount) }
+}
+
+fn coco_solve(d: usize, budget: usize, grid: bool, target: bool, ceiling: u64,
+              handle: usize) -> i64 uses alloc, io {
+    if d == 0 || budget == 0 || d > usize::MAX/16 { return 0; }
+    let mut spans: Vec<u128> = vec_new();
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    let mut out: Vec<u64> = vec_new();
+    let mut row: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut spans, d) || !vec_try_reserve(&mut out, 2*d)
+        || !vec_try_reserve(&mut row, d) { return 0; }
+    for j in 0usize..d {
+        vec_push(&mut spans, SCALE-1);
+        vec_push(&mut out, 0u64);
+        vec_push(&mut out, 0u64);
+        vec_push(&mut row, 0u64);
+    }
+    let step = real::frac(10, (SCALE-1) as usize);
+    let five = real::f(5);
+    let limit: Option<u128> = if target { Some(ceiling as u128) } else { None };
+    let mut m = minimize::new_at(&spans, REVISION);
+    for i in 0usize..budget {
+        // Grow on demand so a target can stop even a very large budget early.
+        if !vec_try_reserve(&mut points, d) || !vec_try_reserve(&mut costs, 1) { return 0; }
+        if !minimize::next(&mut m, &spans, &points, &costs, &mut out) {
+            return if target { 0i64 } else { i as i64 };
+        }
+        // Preserve the trial's exact order of binary64 operations.
+        for j in 0usize..d {
+            let x = point::get(&out, j);
+            row[j] = if grid { x as u64 } else { real::sub(real::mul(real::mag(x), step), five) };
+        }
+        let raw = coco_objective(handle, &row);
+        let cost = match charge(raw) { Some(c) => c, None => { return 0; }, };
+        for j in 0usize..d { vec_push(&mut points, point::get(&out, j)); }
+        vec_push(&mut costs, cost);
+        let stop = minimize::stop(cost, i+1, budget, limit);
+        if stop != 0 {
+            let calls = (i+1) as i64;
+            if !target || stop == 1 { return calls; }
+            if stop == 3 { return 0 - calls; }
+            return 0;
+        }
+    }
+    0
+}
+
+fn expect_charge(bits: u64, expected: u128) {
+    match charge(bits) {
+        Some(value) => { assert value == expected && value != 0; },
+        None => { assert expected == 0; },
+    }
+}
+
+#[test]
+fn q48_cost_limits() {
+    expect_charge(0x8000000000000000, OFFSET);
+    expect_charge(0x3cf0000000000000, OFFSET+1);
+    expect_charge(0xbcf0000000000000, OFFSET-1);
+    // A half tick and a subnormal cannot be measurements on this lattice.
+    expect_charge(0x3ce0000000000000, 0);
+    expect_charge(1, 0);
+    // The open interval is (-1024, 2^78). Check both adjacent interior values.
+    expect_charge(0xc090000000000000, 0);
+    expect_charge(0xc08fffffffffffff, 32);
+    expect_charge(0x44cfffffffffffff, OFFSET + (1u128 << 126) - (1u128 << 73));
+    expect_charge(0x44d0000000000000, 0);
+    expect_charge(0x7ff0000000000000, 0);
+    expect_charge(0x7ff8000000000000, 0);
+}
+
+fn main() {}

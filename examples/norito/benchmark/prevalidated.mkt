@@ -1,0 +1,224 @@
+// Both the one-call adapter and the three public entries write a complete
+// Compact String frame. Only the loader and Text placement differ.
+mod hooks;
+mod timing;
+mod typed_api;
+mod typed_corpus;
+mod typed_reference;
+
+use hooks::nanoseconds;
+use timing::Sample;
+use typed_corpus::same;
+use std::bytes::copy;
+use std::decimal::argument;
+use std::utf8::valid;
+
+fn buffer(size: usize, byte: u8) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut out, size);
+    for i in 0usize..size { vec_push(&mut out, byte); }
+    out
+}
+
+// The archived runs used 1,024 bytes less the payload size for small
+// outputs, and exactly the complete frame length for larger ones.
+fn capacity(width: usize) -> usize {
+    let payload = width - 40;
+    if payload < 1024 && 1024 - payload > width { return 1024 - payload; }
+    width
+}
+
+fn operations(width: usize) -> usize {
+    let count = (32usize * 1024 * 1024) / width;
+    if count < 512 { return 512; }
+    if count > 250000 { return 250000; }
+    count
+}
+
+fn guard(data: &[u8], byte: u8) {
+    for i in 0usize..data.len() { assert data[i] == byte; }
+}
+
+fn preflight(frame: &mut [u8], schema: &[u8], text: &[u8], slot: usize) uses alloc {
+    let width = frame.len();
+    assert valid(&text);
+    assert typed_reference::encode(&mut frame, &text, false) == width;
+    assert frame[5] == 0 && frame[39] == 2;
+    same(&frame[6..22], &schema);
+    let start = typed_reference::borrow(&frame);
+    assert start > 40 && start + text.len() == width;
+    let mut owned = match copy(&frame[start..width]) {
+        Some(value) => value,
+        None => { assert false; return; },
+    };
+    assert valid(&owned);
+    same(&owned, &text);
+    assert typed_api::prepare(slot, &owned);
+    // Subsequent calls must read the retained copy, even after the input changes.
+    for i in 0usize..owned.len() { owned[i] = 0xff; }
+    typed_api::observe(&owned);
+
+    let mut out = buffer(width + 8, 0x5a);
+    assert typed_api::encode_prepared(&mut out[0..width], &schema, slot) == width;
+    same(&out[0..width], &frame);
+    guard(&out[width..width+8], 0x5a);
+    let fills = [0xaau8, 0x17];
+    for i in 0usize..fills.len() {
+        let byte = fills[i];
+        for j in 0usize..width { out[j] = byte; }
+        assert typed_api::encode_prepared(&mut out[0..width], &schema, slot) == width;
+        same(&out[0..width], &frame);
+        guard(&out[width..width+8], 0x5a);
+        for j in 0usize..width { out[j] = byte; }
+        assert typed_api::encode_prepared(&mut out[0..width-1], &schema, slot) == 0;
+        guard(&out[0..width], byte);
+        assert typed_api::encode_aligned(&mut out[0..width], &schema, slot, 3) == 0;
+        guard(&out[0..width], byte);
+        let alternate = [byte; 16];
+        assert typed_api::encode_prepared(&mut out[0..width], &alternate, slot) == width;
+        same(&out[0..6], &frame[0..6]);
+        same(&out[6..22], &alternate);
+        same(&out[22..width], &frame[22..width]);
+        guard(&out[width..width+8], 0x5a);
+    }
+}
+
+fn sample(out: &mut [u8], schema: &[u8], texts: &[u8], size: usize,
+          width: usize, count: usize, reference: bool) -> Sample uses time {
+    let mut sum = 0u64;
+    let cpu = nanoseconds(true);
+    let start = nanoseconds(false);
+    for i in 0usize..count {
+        let slot = i % 16;
+        let pos = slot * size;
+        typed_api::observe(&texts[pos..pos+size]);
+        let len = if reference {
+            typed_reference::encode(&mut out, &texts[pos..pos+size], false)
+        } else {
+            typed_api::encode_prepared(&mut out, &schema, slot)
+        };
+        assert len == width;
+        typed_api::observe(&out);
+        sum = sum +% (out[31] as u64);
+    }
+    let elapsed = nanoseconds(false) - start;
+    let used = nanoseconds(true) - cpu;
+    Sample { wall: elapsed, cpu: used, sum: sum }
+}
+
+fn column(n: usize) uses io {
+    print_uint(n as u64);
+    print_str(",");
+}
+
+fn duration(ns: u64, count: usize) uses io {
+    timing::field(ns as u128, count as u128, 5, 0);
+    print_str(",");
+}
+
+fn row(process: usize, pair: usize, first: bool, size: usize, mixed: bool,
+       width: usize, cap: usize, count: usize, reference: &Sample, makoto: &Sample) uses io {
+    assert reference.sum == makoto.sum;
+    column(process);
+    column(pair);
+    if first { print_str("true,"); } else { print_str("false,"); }
+    column(size);
+    if mixed { print_str("multilingual,"); } else { print_str("ASCII,"); }
+    column(width);
+    column(cap);
+    column(count);
+    duration(reference.cpu, count);
+    duration(makoto.cpu, count);
+    duration(reference.wall, count);
+    duration(makoto.wall, count);
+    print_uint(makoto.sum);
+    println();
+}
+
+fn measure(process: usize, pairs: usize, size: usize, mixed: bool) uses alloc, io, time {
+    let schema = typed_reference::string_schema();
+    let width = typed_reference::string_size(size);
+    let cap = capacity(width);
+    let count = operations(width);
+    let mut texts = buffer(16 * size, 0);
+    let mut frames = buffer(16 * width, 0);
+    let mut expected = 0u64;
+    for i in 0usize..16 {
+        let pos = i * size;
+        let at = i * width;
+        typed_corpus::fill(&mut texts[pos..pos+size], i, mixed);
+        preflight(&mut frames[at..at+width], &schema, &texts[pos..pos+size], i);
+        let extra = if i < count % 16 { 1usize } else { 0usize };
+        expected += ((count / 16 + extra) as u64) * (frames[at+31] as u64);
+    }
+
+    // Fixed slices keep each address and capacity stable throughout timing.
+    let mut r = buffer(cap, 0xee);
+    let mut m = buffer(cap, 0xee);
+    assert typed_reference::encode(&mut r, &texts[0..size], false) == width;
+    assert typed_api::encode_prepared(&mut m, &schema, 0) == width;
+    same(&r, &m);
+    let warm_r = sample(&mut r, &schema, &texts, size, width, 1024, true);
+    let warm_m = sample(&mut m, &schema, &texts, size, width, 1024, false);
+    assert warm_r.sum == warm_m.sum;
+    for pair in 0usize..pairs {
+        let first = pair % 2 == process % 2;
+        if first {
+            let a = sample(&mut r, &schema, &texts, size, width, count, true);
+            let b = sample(&mut m, &schema, &texts, size, width, count, false);
+            assert a.sum == expected;
+            row(process, pair, first, size, mixed, width, cap, count, &a, &b);
+        } else {
+            let a = sample(&mut m, &schema, &texts, size, width, count, false);
+            let b = sample(&mut r, &schema, &texts, size, width, count, true);
+            assert a.sum == expected;
+            row(process, pair, first, size, mixed, width, cap, count, &b, &a);
+        }
+    }
+    let last = ((count - 1) % 16) * width;
+    same(&r[0..width], &frames[last..last+width]);
+    same(&m[0..width], &frames[last..last+width]);
+    guard(&r[width..cap], 0xee);
+    guard(&m[width..cap], 0xee);
+    for i in 0usize..16 { typed_api::release(i); }
+}
+
+fn main() -> u8 uses alloc, env, io, time {
+    let process = match argument(1, u64::MAX) { Some(n) => n as usize, None => { return 2; } };
+    let pairs = match argument(2, u64::MAX) { Some(n) => n as usize, None => { return 2; } };
+    if pairs == 0 { return 2; }
+    let mut sizes: Vec<usize> = vec_new();
+    let mut seen = buffer(65536, 0);
+    let mut arg = [0u8; 20];
+    for i in 3usize..65540 {
+        if os_arg(i, &mut arg) == -2 { break; }
+        let n = match argument(i, 65535) { Some(value) => value as usize, None => { return 2; } };
+        if seen[n] != 0 { return 2; }
+        seen[n] = 1;
+        assert vec_try_reserve(&mut sizes, 1);
+        vec_push(&mut sizes, n);
+    }
+    if sizes.len() == 0 { return 2; }
+    hooks::prepare();
+    print_str("process,pair,reference_first,bytes,corpus,frame_length,output_capacity,operations,");
+    print_str("reference_cpu_ns,makoto_cpu_ns,reference_wall_ns,makoto_wall_ns,guard_sum\n");
+    let rotation = 5 * (process % sizes.len());
+    for step in 0usize..sizes.len() {
+        let size = sizes[(step + rotation) % sizes.len()];
+        measure(process, pairs, size, process % 2 == 0);
+        measure(process, pairs, size, process % 2 != 0);
+    }
+    0
+}
+
+#[test]
+fn archived_extents() {
+    let widths = [41usize, 49, 73, 159, 160, 161, 168, 170, 298, 1066, 4138, 16427, 65578];
+    let caps = [1023usize, 1015, 991, 905, 904, 903, 896, 894, 766, 1066, 4138, 16427, 65578];
+    let counts = [250000usize, 250000, 250000, 211034, 209715, 208412, 199728,
+                  197379, 112598, 31476, 8108, 2042, 512];
+    for i in 0usize..widths.len() {
+        assert capacity(widths[i]) == caps[i];
+        assert operations(widths[i]) == counts[i];
+    }
+}

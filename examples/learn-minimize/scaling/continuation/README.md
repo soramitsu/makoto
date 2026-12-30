@@ -172,7 +172,9 @@ Sphere [first](sphere.csv.gz), [repeat](sphere-repeat.csv.gz) and
 
 ### Native wall time
 
-The [Rust harness](../overhead.rs) checks exact agreement of proposals
+The archived results below used Rust. For fresh measurements use the
+[paired timing commands](../studies/README.md#paired-timings).
+The [Makoto harness](../overhead/measure.mkt) checks exact agreement of proposals
 and values through 256 calls for ten recorded cost sequences and ten
 shifted quadratics before timing. The replay measures search overhead.
 The quadratic includes live objective evaluation. We ran two processes,
@@ -304,7 +306,7 @@ done
 ./paired.sh --previous "$old" --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1151 1200) --out "$work/sphere-extra.csv"
 for suffix in "" "-repeat" "-3" "-4" "-5" "-6"
 do
-    ./overhead.sh --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
+    ./overhead.sh --previous wide --current continuation --short-batches --out "$work/overhead$suffix.csv"
 done
 ./study.sh continuation "$work" --replay "$old"
 ```

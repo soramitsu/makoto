@@ -110,7 +110,9 @@ input on a key match. The solver now fills the probe tables and new
 centers in coordinate order. It retains the existing shuffled order
 for random choices and floating-point summation.
 
-The [native harness](../overhead.rs) verifies exact proposals and
+The archived results below used Rust. For fresh measurements use the
+[paired timing commands](../studies/README.md#paired-timings).
+The [Makoto harness](../overhead/measure.mkt) verifies exact proposals and
 costs for ten recorded Weierstrass traces and ten live quadratics
 through call 256 before timing. Each entry pools [two](overhead.csv)
 [studies](overhead-repeat.csv) of 480 alternating pairs of five
@@ -252,7 +254,7 @@ for suffix in "" "-repeat"
 do
     ./paired.sh --previous "$old" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 1051 1100) --out "$work/short$suffix.csv"
     ./paired.sh --previous "$old" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1051 1100) --out "$work/sphere$suffix.csv"
-    ./overhead.sh --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
+    ./overhead.sh --previous retraced --current wide --short-batches --out "$work/overhead$suffix.csv"
 done
 ./study.sh wide "$work" --replay "$old"
 ```

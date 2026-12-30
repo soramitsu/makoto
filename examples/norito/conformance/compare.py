@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Check Norito in both directions against the independent Makoto reference."""
 import argparse
-import filecmp
 from hashlib import sha256
 import json
 import os
@@ -27,59 +26,22 @@ def run(args, **kwargs):
     return subprocess.run(args, check=True, text=True, **kwargs)
 
 
-def write_probe_manifest(directory, *, use_norito=True, proof_profile=None, norito=None):
+def write_probe_manifest(directory, *, proof_profile=None, norito=None):
     """Declare the local codec as a Kamotsu dependency of a generated test program."""
     manifest = '[package]\nname = "norito_probe"\nversion = "0.1.0"\nedition = "2027"\n'
     library = Path(norito or MAKOTO / "libraries" / "norito")
     toolchain = {"makoto": "0.1.0"}
     if proof_profile:
         toolchain["proof_profile"] = proof_profile
-    if use_norito:
-        # A 0.1 package cannot link a 0.2 library, so follow the codec's own version.
-        declared = tomllib.loads((library / "Kamotsu.toml").read_text())["toolchain"]
-        if declared["makoto"] != "0.1.0":
-            toolchain = declared
+    # A 0.1 package cannot link a 0.2 library, so follow the codec's own version.
+    declared = tomllib.loads((library / "Kamotsu.toml").read_text())["toolchain"]
+    if declared["makoto"] != "0.1.0":
+        toolchain = declared
     manifest += "\n[toolchain]\n" + "".join(f"{key} = {json.dumps(value)}\n" for key, value in toolchain.items())
     manifest += '\n[capabilities]\nio = true\n'
-    if use_norito:
-        relative = os.path.relpath(library, directory.resolve())
-        manifest += f'\n[dependencies]\nnorito = {{ path = {json.dumps(relative, ensure_ascii=False)} }}\n'
+    relative = os.path.relpath(library, directory.resolve())
+    manifest += f'\n[dependencies]\nnorito = {{ path = {json.dumps(relative, ensure_ascii=False)} }}\n'
     (directory / "Kamotsu.toml").write_text(manifest)
-
-
-def cargo_artifact(project, args, name, *, binary=False, features=None):
-    # Imported by the five unported benchmark launchers only.
-    result = run(args + ["--message-format=json-render-diagnostics"], cwd=project,
-                 stdout=subprocess.PIPE)
-    for line in result.stdout.splitlines():
-        if not line.startswith("{"):
-            continue  # Iroha's build accelerator reports its configuration before Cargo.
-        message = json.loads(line)
-        if message.get("reason") != "compiler-artifact" or message["target"]["name"] != name:
-            continue
-        for feature, expected in (features or {}).items():
-            if (feature in message["features"]) != expected:
-                raise RuntimeError(f"{name} feature {feature} has unexpected setting in Cargo artifact")
-        if binary and message.get("executable"):
-            return Path(message["executable"])
-        for path in map(Path, message["filenames"]):
-            if not binary and path.suffix == ".rlib":
-                if features and path.parent.name != "deps":
-                    # Cargo's top-level rlib is replaced when another build selects
-                    # different features. Link the exact feature-specific artifact.
-                    profile = path.parent
-                    for library in (profile / "deps").glob(f"lib{name}-*.rlib"):
-                        unit = library.stem.removeprefix("lib")
-                        fingerprint = profile / ".fingerprint" / unit / f"lib-{name}.json"
-                        if not fingerprint.is_file():
-                            continue
-                        selected = json.loads(json.loads(fingerprint.read_text())["features"])
-                        if set(selected) == set(message["features"]) and filecmp.cmp(
-                                path, library, shallow=False):
-                            return library
-                    raise RuntimeError(f"could not pin {name} with Cargo's reported features")
-                return path
-    raise RuntimeError(f"Cargo did not report the {name} artifact")
 
 
 def array(name, data):

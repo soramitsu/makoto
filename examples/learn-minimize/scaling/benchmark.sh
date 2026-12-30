@@ -47,11 +47,11 @@ case $workers in ''|*[!0-9]*) usage 2 >&2 ;; esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/scaling.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cp -R "$here/bench/src" "$here/bench/Kamotsu.toml" "$tmp/"
-"$kamotsu" --package "$tmp" build
-driver=$tmp/target/debug/scaling
+. "$here/coco/build.sh"
+coco_plan "$here" "$tmp" bench
+driver=$tmp/bench_plan
 "$driver" "$scaled" "$dimensions" "$functions" "$instances" > "$tmp/plan" || usage 2 >&2
-"$here/build-results.sh" "$tmp" "$kamotsu"
+"$here/build-results.sh" "$tmp"
 source_dir=$here/../../../crates/makoto-learn/src
 for file in "$source_dir/minimize.rs" "$source_dir"/minimize/*.rs "$here/bridge.rs"; do
     [ "${file##*/}" = tests.rs ] && continue

@@ -1,0 +1,160 @@
+// The builder binds both calls to independently compiled copies of slot.mkt.
+// Fail closed if a binding is missing. Each slot retains its own axis cache.
+fn run_left(d: usize, budget: usize, shift: usize, costs: &[u64], cache: &mut [u64],
+            trace: &mut [u64]) -> bool uses alloc {
+    assert false;
+    false
+}
+
+fn run_right(d: usize, budget: usize, shift: usize, costs: &[u64], cache: &mut [u64],
+             trace: &mut [u64]) -> bool uses alloc {
+    assert false;
+    false
+}
+
+fn read_costs(words: &mut [u64]) -> bool uses io {
+    if words.len() != 5120 { return false; }
+    for i in 0usize..words.len() {
+        let mut value = 0u64;
+        for j in 0usize..8 {
+            match read_byte() {
+                Some(byte) => { value = value | ((byte as u64) << ((8*j) as u32)); },
+                None => { return false; },
+            }
+        }
+        words[i] = value;
+        if i%2 == 1 && value == 0 && words[i-1] == 0 { return false; }
+    }
+    match read_byte() { Some(_) => false, None => true, }
+}
+
+fn sizes(mode: usize) -> usize {
+    if mode == 4 { return 20; }
+    if mode == 3 { return 10; }
+    5
+}
+
+fn dimension(base: usize, mode: usize, i: usize) -> usize {
+    if mode == 0 { return base; }
+    if mode == 1 { return base+i; }
+    base+6*i
+}
+
+// Before timing a cell, compare both implementations to the full reference
+// run, including all 128 cost bits and every coordinate at every budget.
+fn verify(d: usize, shift: usize, costs: &[u64], left: &mut [u64], right: &mut [u64]) -> bool uses alloc {
+    let mut expected: Vec<u64> = vec_new();
+    let mut actual: Vec<u64> = vec_new();
+    let size = 256*(d+2);
+    if !vec_try_reserve(&mut expected, size) || !vec_try_reserve(&mut actual, size) { return false; }
+    for j in 0usize..size {
+        vec_push(&mut expected, 0u64);
+        vec_push(&mut actual, 0u64);
+    }
+    if !run_left(d, 256, shift, &costs, &mut left, &mut expected) { return false; }
+    let budgets = [64usize, 128, 256];
+    for b in 0usize..3 {
+        let budget = budgets[b];
+        let n = budget*(d+2);
+        if !run_left(d, budget, shift, &costs, &mut left, &mut actual[0..n]) { return false; }
+        for j in 0usize..n { if actual[j] != expected[j] { return false; } }
+        if !run_right(d, budget, shift, &costs, &mut right, &mut actual[0..n]) { return false; }
+        for j in 0usize..n { if actual[j] != expected[j] { return false; } }
+    }
+    true
+}
+
+fn measure(second: bool, base: usize, mode: usize, budget: usize, loops: usize,
+           live: bool, costs: &[u64], cache: &mut [u64]) -> u64 uses time, alloc {
+    let mut empty = [0u64; 1];
+    let start = os_steady_ns();
+    for repeat in 0usize..loops {
+        for i in 0usize..sizes(mode) {
+            let d = dimension(base, mode, i);
+            let pos = (i%5)*512;
+            let shift = if live { i+1 } else { 0usize };
+            if second {
+                if !run_right(d, budget, shift, &costs[pos..pos+512], &mut cache, &mut empty[0..0]) { return 0; }
+            } else {
+                if !run_left(d, budget, shift, &costs[pos..pos+512], &mut cache, &mut empty[0..0]) { return 0; }
+            }
+        }
+    }
+    let stop = os_steady_ns();
+    if start < 0 || stop <= start { return 0; }
+    (stop-start) as u64
+}
+
+fn field(n: u64) uses io {
+    print_str(",");
+    print_uint(n);
+}
+
+fn trials(costs: &[u64], mode: usize, short: bool, check: bool) -> bool uses alloc, time, io {
+    let mut left = [0u64; 4160];
+    let mut right = [0u64; 4160];
+    let loops = if short { 1usize } else { 10usize };
+    let runs = loops*sizes(mode);
+    let budgets = [64usize, 128, 256];
+    if !check { print_str("workload,d,budget,repeat,runs,previous_ns,current_ns\n"); }
+    for group in 0usize..4 {
+        let base = if group < 2 { 320usize } else { 640usize };
+        let offset = (group/2)*2560;
+        let live = group%2 == 1;
+        for i in 0usize..sizes(mode) {
+            let start = offset + (i%5)*512;
+            let shift = if live { i+1 } else { 0usize };
+            let d = dimension(base, mode, i);
+            if !verify(d, shift, &costs[start..start+512], &mut left, &mut right) {
+                eprint_bytes(b"Proposal or cost comparison failed.\n");
+                return false;
+            }
+        }
+        if check { continue; }
+        for b in 0usize..3 {
+            let budget = budgets[b];
+            for index in 0usize..2400/runs {
+                let mut a = 0u64;
+                let mut z = 0u64;
+                if index%2 == 0 {
+                    a = measure(false, base, mode, budget, loops, live, &costs[offset..offset+2560], &mut left);
+                    z = measure(true, base, mode, budget, loops, live, &costs[offset..offset+2560], &mut right);
+                } else {
+                    z = measure(true, base, mode, budget, loops, live, &costs[offset..offset+2560], &mut right);
+                    a = measure(false, base, mode, budget, loops, live, &costs[offset..offset+2560], &mut left);
+                }
+                if a == 0 || z == 0 { return false; }
+                if live { print_str("quadratic"); } else { print_str("replay"); }
+                field(base as u64);
+                field(budget as u64);
+                field((index+1) as u64);
+                field(runs as u64);
+                field(a);
+                field(z);
+                println();
+            }
+        }
+    }
+    true
+}
+
+fn digit(index: usize) -> usize uses env {
+    let mut arg = [0u8; 1];
+    if os_arg(index, &mut arg) != 1 || arg[0] < 48 || arg[0] > 52 { return 5; }
+    (arg[0]-48) as usize
+}
+
+fn main() -> u8 uses alloc, env, io, time {
+    let short = digit(1);
+    let mode = digit(2);
+    let check = digit(3);
+    let mut extra = [0u8; 1];
+    if short > 1 || mode > 4 || check > 1 || os_arg(4, &mut extra) != -2 { return 2; }
+    let mut costs = [0u64; 5120];
+    if !read_costs(&mut costs) {
+        eprint_bytes(b"Expected exactly ten rows of 256 positive costs.\n");
+        return 1;
+    }
+    if !trials(&costs, mode, short == 1, check == 1) { return 1; }
+    0
+}

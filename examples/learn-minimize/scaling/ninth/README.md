@@ -132,8 +132,12 @@ Additional 4,096-call controls preserved every best value on
 
 ## Time to return on 2347
 
-We passed the actual stopping ceiling to the Rust optimizer, timed
-through return, and alternated the order of the two versions.
+The archived experiment passed the stopping ceiling to the Rust
+optimizer and timed the call through return. The [timing script](../target_time.sh)
+now collects new measurements with the [Makoto solver](../coco/solver.mkt)
+and `--study ninth --previous twins --current ninth`.
+
+We alternated the order of the two versions.
 The [first block](target.csv.gz) and [repeat](target-repeat.csv.gz)
 each have 32 pairs. Each previous search exhausted 1,024 calls and
 each updated search returned at 570.
@@ -172,11 +176,13 @@ slot. The seventh slot for 1,025–2,048 axes and the 16 KiB limit
 on packed axis indices per thread are unchanged. The shuffle uses
 the same random draws and preserves the generator state.
 
-The [input comparison](../check_inputs.rs) reproduced **869,120**
+The [input comparison](../check_inputs.mkt) reproduced **869,120**
 proposals exactly on its recorded cost streams. These cover cache
 boundaries, equal and mixed spans, fixed axes and full-width arithmetic.
-The [native benchmark](../overhead.rs) also checks the measured inputs
-and costs before each timing experiment.
+The original Rust benchmark also checked the measured inputs and costs
+before each timing experiment. The table reports those archived timings.
+Reruns with the [Makoto harness](../overhead/measure.mkt) produce new
+measurements.
 
 The numbers below are median paired wall-time ratios, updated divided
 by previous. A ratio below one favors the update. Each cell uses
@@ -335,7 +341,7 @@ cp -R ninth twins "$runner/"
 ```
 
 For the input control, run
-`"$runner/overhead.sh" --previous "$old" --check-inputs`.
+`"$runner/overhead.sh" --previous twins --check-inputs`.
 To regenerate all 46 files, run `bash ninth/reproduce.sh`. The
 [script](reproduce.sh) stages the optimizer, the [previous version](previous.patch)
 and three rejected candidates. It runs studies sequentially. The

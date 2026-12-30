@@ -130,8 +130,12 @@ Combined mean fixed charges fell from 628.956 to 628.801 evaluations.
 
 ## Wall time to return
 
-The [timing driver](../target_time.sh) gives the [native API](../plateau/target.rs)
-a target ceiling and verifies how many evaluations it used. Timing
+The archived experiment passed a target ceiling to the Rust optimizer.
+The [timing script](../target_time.sh) now collects new measurements
+with the [Makoto solver](../coco/solver.mkt) and
+`--study rebound --previous recall --current rebound`.
+
+The driver verifies how many evaluations the solver used. Timing
 includes the COCO objective, Python callback, returning the result
 and dropping the model. The previous optimizer exhausted its budget
 in all four cases. The updated version stopped as soon as it hit.
@@ -186,8 +190,11 @@ Two changes reduce the work required to generate the same proposals.
   in the same word as the upper endpoint. Probe selection reads
   one pair of words per axis. Wider spans retain the previous paths.
 
-The [native benchmark](../overhead.rs) compares every proposed point
-and cost against the original 256-call sequence before timing each
+The table reports the original Rust timings. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+
+The benchmark compared every proposed point and cost against
+the original 256-call sequence before timing each
 64-, 128- and 256-call budget. Each timing covers five searches.
 The recorded-cost test measures the optimizer with fixed input costs.
 The live quadratic also includes computation of the objective.

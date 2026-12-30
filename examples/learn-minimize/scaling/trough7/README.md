@@ -132,8 +132,12 @@ misses out of subsequent tuning.
 
 ## Time to return
 
-We timed the [Rust API](../plateau/target.rs) with a real cost ceiling,
-live COCO callbacks and a 1,024-call cap. One pass on the seven used
+The archived timings used Rust. The [timing script](../target_time.sh)
+now collects new measurements with the [Makoto solver](../coco/solver.mkt)
+and `--study trough7 --previous horizon5 --current trough7`.
+
+We timed the call with a real cost ceiling, live COCO callbacks and
+a 1,024-call cap. One pass on the seven used
 **4,814 calls instead of 7,168**. After warm-up we alternated which
 solver ran first over [24 pairs per instance](target.csv.gz).
 Learn returned faster in 143 of 168 pairs. Median elapsed time fell
@@ -157,10 +161,15 @@ the full numeric range. With the same new search rules, the conversion
 0.05–1.47% across the six cells. That saving did not consistently
 offset the cost of the other changes.
 
-The [native harness](../overhead.rs) checks every proposal and cost
-before timing. It replays recorded costs from instances 11–15 to
-isolate search overhead and separately evaluates a shifted quadratic
-in Rust. Each primary measurement uses 2,400 searches per version per
+The archived timings used Rust. Reruns with the
+[Makoto harness](../overhead/measure.mkt) produce new measurements.
+For the code generation control, `--single-unit` now enables link-time
+optimization of the generated C.
+
+The benchmark checked every proposal and cost before timing.
+It replayed recorded costs from instances 11–15 to isolate search
+overhead and separately evaluated a shifted quadratic.
+Each primary measurement uses 2,400 searches per version per
 cell, timed in alternating groups of five. We ran three repetitions
 in each of [two](overhead-normal-1.csv.gz) [module orders](overhead-swap-1.csv.gz).
 The times below are medians in microseconds per search. The ratios
@@ -225,6 +234,21 @@ Makoto builds. We did not retime third-party optimizers.
 
 ## Reproduce
 
+### Path replay
+
+From `examples/learn-minimize/scaling`, follow the
+[Makoto setup](../studies/README.md#historical-path-replay) and select
+`horizon5` as the previous policy. To reuse measured cost vectors,
+add `--cache DIR` to the path command.
+
+```sh
+work=$(mktemp -d)
+./reconsider_paths.sh --study trough7 --previous horizon5 --out "$work/paths.csv"
+gzip -dc trough7/paths.csv.gz | cmp - "$work/paths.csv"
+```
+
+### Archive checks and legacy experiments
+
 From `examples/learn-minimize/scaling`, the first command checks the
 [archive](../study.sh) using Kamotsu, gzip and shell utilities. The
 remaining commands use Python 3.12, [pinned dependencies](../requirements.txt)
@@ -244,7 +268,7 @@ unset PYTHONPATH
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
 old="$work/previous"
-mkdir -p "$src/minimize" "$runner/plateau"
+mkdir -p "$src/minimize" "$runner"
 cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
 patch -d "$src" -F0 -p1 < regions/previous.patch
@@ -255,16 +279,16 @@ patch -d "$old" -F0 -p1 < trough7/previous.patch
 cp *.rs "$runner/"
 ./stage-results.sh "$runner"
 cp -R trough7 horizon5 range14 reconsider crossing "$runner/"
-cp plateau/target.rs "$runner/plateau/"
 "$runner/study.sh" trough7 --replay "$old"
-"$runner/overhead.sh" --previous "$old" --check-inputs
+"$runner/overhead.sh" --previous horizon5 --check-inputs
 ```
 
 Run `bash trough7/reproduce.sh` to regenerate all 64 CSVs. The
 [script](reproduce.sh) restores [this version](../bend8/previous.patch),
-the [previous solver](previous.patch), the earlier reference, the
-[rejected pilot](pilot.patch) and the
-[conversion control](policy.patch) in temporary storage. It regenerates
+the [previous solver](previous.patch) and the [rejected pilot](pilot.patch)
+in temporary storage. The Makoto benchmark selects `range14` as the
+earlier reference and `trough7-policy` for the historical
+[conversion control](policy.patch). The script regenerates
 the 7,000 reference cost histories from COCO. The archived runs
 reused validated histories and ran independent workloads concurrently.
 Host load and build layout affect timings.

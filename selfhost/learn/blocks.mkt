@@ -1,0 +1,999 @@
+// Local fits on disjoint blocks of movable axes. Costs and coordinates are
+// exact u128 offsets. Only the fits use binary64, carried as u64 bits.
+use history::gap;
+use real::add;
+use real::sub;
+use real::mul;
+use real::div;
+use real::abs;
+use real::neg;
+use real::mag;
+use real::delta;
+use real::shifted;
+
+const BLOCK: usize = 8;
+const ROWS: usize = 64;
+const SWEEP_ROWS: usize = 128;
+const RAY_TRIALS: usize = 256;
+const MAX_PERIOD: usize = 96;
+const DECAY_WINDOW: usize = 48;
+const HALF: u64 = 0x3fe0000000000000;
+const ONE: u64 = 0x3ff0000000000000;
+const TWO: u64 = 0x4000000000000000;
+const SEED: u64 = 0x6d616b6f746f;
+const STRIDE: u64 = 0x9e3779b97f4a7c15;
+
+enum Strategy { Local, Orthogonal, CornerSweep, Coordinate, Ray }
+
+pub struct Blocks {
+    pub axes: Vec<usize>,
+    pub uniform_word: bool,
+    pub timing: usize,
+    primed: bool,
+    first: usize,
+    end: usize,
+    pass: usize,
+    strategy: Strategy,
+    alternative: Strategy,
+    failed_descent: bool,
+    plateau: bool,
+    allow_wide: bool,
+    decay_known: bool,
+    slow_decay: bool,
+    probe_peak: u64,
+    // Keep the original anchor even when the incumbent changes mid-fit.
+    // Groups only start after the opening probes. Zero denotes an idle fit.
+    anchor: usize,
+    start: usize,
+    slope: u64,
+    ray: Vec<u64>,
+}
+
+fn allocate(dimension: usize) -> Blocks uses alloc {
+    let mut axes: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut axes, dimension);
+    Blocks {
+        axes: axes, uniform_word: false, timing: 0, primed: false,
+        first: 0, end: dimension, pass: 0,
+        strategy: Strategy::Local, alternative: Strategy::Local,
+        failed_descent: false, plateau: false, allow_wide: false,
+        decay_known: false, slow_decay: false, probe_peak: 0,
+        anchor: 0, start: 0, slope: 0, ray: vec_new(),
+    }
+}
+
+pub fn new(spans: &[u128]) -> Blocks uses alloc {
+    let mut b = allocate(spans.len());
+    b.uniform_word = spans.len() > 0 && spans[0] <= u64::MAX as u128;
+    for i in 0usize..spans.len() {
+        if spans[i] != 0 { vec_push(&mut b.axes, i); }
+        if spans[i] != spans[0] { b.uniform_word = false; }
+    }
+    b.end = b.axes.len();
+    b
+}
+
+fn swap_axis(axes: &mut [usize], i: usize, draw: u64) {
+    let j = (draw as usize) % (i + 1);
+    let saved = axes[i];
+    axes[i] = axes[j];
+    axes[j] = saved;
+}
+
+fn shuffle(axes: &mut [usize], rng: &mut [u64]) {
+    let n = axes.len();
+    for k in 1usize..n { swap_axis(&mut axes, n-k, history::word(&mut rng)); }
+}
+
+// Timing runs keep the table in the caller's solver slot. Each small
+// permutation covers at most 1024 movable axes. The one-entry version
+// stores machine words, later versions pack four indices into each word.
+// Header words hold the policy, twelve dimensions and twelve LRU ranks.
+// Twelve packed permutations precede the optional fixed-seed draw table.
+const SLOTS: usize = 12;
+const AGES: usize = 13;
+const ORDERS: usize = 25;
+const PACKED: usize = 256;
+
+fn order_slot(cache: &mut [u64], ways: usize, n: usize) -> usize {
+    if ways <= 2 { return 0; }
+    if ways == 6 { return n % 6; }
+    // Seven denotes six small entries with LRU replacement. Rank zero
+    // is the newest entry. Only the ranks move, never the permutations.
+    let slots = if ways == 7 { 6usize } else { SLOTS };
+    let mut slot = 0usize;
+    for i in 0usize..slots {
+        if cache[1+i] == 0 || cache[1+i] == n as u64 { slot = i; break; }
+        if cache[AGES+i] > cache[AGES+slot] { slot = i; }
+    }
+    let rank = if cache[1+slot] == 0 { slots as u64 } else { cache[AGES+slot] };
+    for i in 0usize..slots {
+        if cache[1+i] != 0 && cache[AGES+i] < rank { cache[AGES+i] += 1; }
+    }
+    cache[AGES+slot] = 0;
+    slot
+}
+
+// Only the first order of a uniform, fully movable box is reusable.
+// begin checks the actual stream before accepting the primed order.
+pub fn timed_blocks(spans: &[u128], ways: usize, deferred: bool, cache: &mut [u64]) -> Blocks uses alloc {
+    let n = spans.len();
+    let draws = ORDERS + SLOTS*PACKED;
+    if ways == 0 || n < BLOCK || n > 1024 || spans[0] == 0
+        || cache.len() < draws+1024 { return new(&spans); }
+    assert ways == 1 || ways == 2 || ways == 6 || ways == 7 || ways == 12;
+    for i in 1usize..n { if spans[i] != spans[0] { return new(&spans); } }
+    if cache[0] != ways as u64 {
+        for i in 1usize..AGES { cache[i] = 0; }
+        // Rebound shuffles directly on misses. Rescue and later reuse
+        // the same draw prefix even when the dimension changes.
+        if ways >= 2 {
+            let mut rng = [SEED];
+            for i in 0usize..1024 { cache[draws+i] = history::word(&mut rng); }
+        }
+        cache[0] = ways as u64;
+    }
+    let slot = order_slot(&mut cache, ways, n);
+    let base = ORDERS + slot*PACKED;
+    let hit = cache[1+slot] == n as u64;
+    let mut b = allocate(n);
+    b.uniform_word = spans[0] <= u64::MAX as u128;
+    if !deferred || !hit {
+        for i in 0usize..n { vec_push(&mut b.axes, i); }
+    }
+    if hit {
+        for i in 0usize..n {
+            let axis = if ways <= 2 { cache[base+i] }
+                       else { (cache[base+i/4] >> ((16*(i%4)) as u32)) & 0xffff };
+            if deferred { vec_push(&mut b.axes, axis as usize); }
+            else { b.axes[i] = axis as usize; }
+        }
+    } else {
+        if ways == 1 {
+            let mut rng = [SEED];
+            shuffle(&mut b.axes, &mut rng);
+        } else {
+            for i in 1usize..n { swap_axis(&mut b.axes, n-i, cache[draws+i-1]); }
+        }
+        for i in 0usize..n {
+            let axis = b.axes[i] as u64;
+            if ways <= 2 { cache[base+i] = axis; }
+            else if i%4 == 0 { cache[base+i/4] = axis; }
+            else { cache[base+i/4] = cache[base+i/4] | (axis << ((16*(i%4)) as u32)); }
+        }
+        cache[1+slot] = n as u64;
+    }
+    b.primed = true;
+    b
+}
+
+pub fn count(b: &Blocks) -> usize { b.axes.len() }
+
+pub fn pass_over(b: &Blocks) -> bool {
+    b.start == 0 && b.pass > 0 && b.end == b.axes.len()
+}
+
+pub fn eligible(b: &Blocks) -> bool {
+    b.strategy == Strategy::Local || b.strategy == Strategy::Coordinate
+}
+
+fn switch(b: &mut Blocks, mode: Strategy) {
+    b.strategy = mode;
+    b.alternative = Strategy::Local;
+    b.end = b.axes.len();
+    b.pass = 0;
+}
+
+pub fn restart(b: &mut Blocks) {
+    // A missing finite difference invalidates the entire direction.
+    if b.strategy == Strategy::Ray { switch(&mut b, Strategy::Local); }
+    b.start = 0;
+    b.failed_descent = false;
+}
+
+pub fn reopen(b: &mut Blocks, pass: usize) -> usize {
+    restart(&mut b);
+    let old_pass = b.pass;
+    switch(&mut b, Strategy::Local);
+    b.pass = pass;
+    old_pass
+}
+
+// Identify a single-axis probe for the region model.
+pub fn probed(b: &Blocks, count: usize, best: usize, pair: &mut [usize]) -> bool {
+    if b.start == 0 || count <= b.start || !eligible(&b) { return false; }
+    let i = count - 1 - b.start;
+    if i >= b.end - b.first { return false; }
+    pair[0] = if b.strategy == Strategy::Local { b.anchor } else { best };
+    pair[1] = b.axes[b.first + i];
+    true
+}
+
+pub fn review(b: &mut Blocks, costs: &[u128], best: usize) {
+    if b.strategy == Strategy::Orthogonal {
+        if b.pass == 1 && b.first == 0 && best == b.anchor {
+            switch(&mut b, Strategy::Local);
+        }
+        return;
+    }
+    if b.strategy != Strategy::Local { return; }
+    let gain = delta(costs[b.anchor], costs[best]);
+    // Only the first group may initiate the offset sweep.
+    if b.alternative == Strategy::CornerSweep {
+        b.alternative = Strategy::Local;
+        if real::le(gain, mul(real::f(4), b.probe_peak)) {
+            switch(&mut b, Strategy::CornerSweep);
+        }
+    }
+    if real::gt(gain, mul(real::f(3), b.probe_peak)) { b.allow_wide = false; }
+    if b.failed_descent && !b.plateau && costs.len() <= 3 + 6 * (BLOCK + 2) {
+        let refined = costs[costs.len() - 1];
+        if b.alternative == Strategy::Ray && best == 0 {
+            switch(&mut b, Strategy::Ray);
+        } else if b.alternative == Strategy::Orthogonal && refined >= costs[b.anchor] {
+            switch(&mut b, Strategy::Orthogonal);
+        } else if b.alternative == Strategy::Coordinate && real::le(gain, b.probe_peak) {
+            b.strategy = Strategy::Coordinate;
+        }
+    }
+    b.failed_descent = false;
+}
+
+fn begin(b: &mut Blocks, best: usize, count: usize, rng: &mut [u64]) {
+    let n = b.axes.len();
+    let mut first = b.end;
+    if first == n {
+        if b.primed && count == 3 && rng[0] == SEED {
+            rng[0] = SEED +% (STRIDE *% ((n-1) as u64));
+        } else {
+            // A duplicate corner may have consumed draws. Rebuild the
+            // original order before shuffling from the advanced stream.
+            if b.primed { for i in 0usize..n { b.axes[i] = i; } }
+            shuffle(&mut b.axes, &mut rng);
+        }
+        b.primed = false;
+        first = 0;
+        b.pass += 1;
+    }
+    let width = if b.strategy == Strategy::Orthogonal { ROWS - 1 }
+        else if b.strategy == Strategy::Ray { n }
+        else if b.strategy == Strategy::CornerSweep && b.pass == 1 { SWEEP_ROWS - 1 }
+        else if b.strategy == Strategy::CornerSweep || b.pass == 1 { BLOCK }
+        else { BLOCK / 2 };
+    b.first = first;
+    b.end = if width < n - first { first + width } else { n };
+    b.anchor = best;
+    b.start = count;
+}
+
+fn nonzero(n: u128) -> u128 { if n == 0 { 1 } else { n } }
+
+// The first eight local probes, the center and the two corners determine
+// which kind of fallback to try after a poor first fit.
+fn alternative(d: usize, costs: &[u128], anchor: usize, gradient: &[u64],
+               norm: u64, peak: u64, corner: u128) -> Strategy {
+    if d < ROWS / 2 { return Strategy::Local; }
+    let base = costs[anchor];
+    let mut least = delta(costs[3], base);
+    for i in 4usize..3+BLOCK {
+        least = real::min(least, delta(costs[i], base));
+    }
+    if anchor == 0 && real::ge(least, div(peak, TWO)) && real::lt(least, peak) {
+        return Strategy::Ray;
+    }
+    let ratio = div(mul(peak, real::f(d)), real::max(mag(corner), ONE));
+    if real::gt(ratio, real::f(16)) { return Strategy::Coordinate; }
+    if d >= SWEEP_ROWS && anchor == 0 && real::lt(least, 0) {
+        let spread = mag(gap(costs[1], costs[2]));
+        let mut sum = 0u64;
+        for i in 3usize..3+BLOCK {
+            sum = add(sum, mag(gap(costs[i], base)));
+        }
+        let average = div(sum, real::f(BLOCK));
+        if real::le(mul(spread, real::f(16)), mag(corner))
+            && real::ge(mul(average, real::f(d)), mul(real::frac(3, 8), mag(corner))) {
+            return Strategy::CornerSweep;
+        }
+    }
+    if real::le(real::frac(1, 16), ratio) && real::le(ratio, real::frac(3, 2)) {
+        // Mixing can obscure sparse responses. Require six strong slopes.
+        let threshold = div(norm, real::f(32));
+        let mut strong = 0usize;
+        for i in 0usize..BLOCK {
+            if real::ge(abs(gradient[i]), threshold) { strong += 1; }
+        }
+        if strong >= 3 * BLOCK / 4 { return Strategy::Orthogonal; }
+    }
+    Strategy::Local
+}
+
+fn slow_decay(costs: &[u128]) -> bool {
+    let mut initial = costs[0];
+    for i in 1usize..3 {
+        if costs[i] < initial { initial = costs[i]; }
+    }
+    let mut peak = 0u128;
+    for i in 3usize..3+BLOCK {
+        let change = gap(costs[i], initial);
+        if change > peak { peak = change; }
+    }
+    let mut low = costs[3 + BLOCK + 2];
+    let mut high = low;
+    for i in 3+BLOCK+2..DECAY_WINDOW {
+        if costs[i] < low { low = costs[i]; }
+        if costs[i] > high { high = costs[i]; }
+    }
+    high > costs[0] && peak <= u128::MAX / 4 && high - low > peak * 4
+}
+
+const SHORT_STEP: usize = 32;
+const TWO64: u64 = 0x43f0000000000000;
+
+// Truncate a nonnegative binary64 magnitude that fits in a word. Keep
+// exactly 2^64 on the full-width path since u64::MAX rounds up to it.
+pub fn step_word(bits: u64) -> u64 {
+    assert bits < TWO64;
+    let exp = (bits >> 52) as u32;
+    if exp < 1023 { return 0; }
+    let significand = (bits & 0xfffffffffffff) | 0x10000000000000;
+    if exp < 1075 { significand >> (1075-exp) } else { significand << (exp-1075) }
+}
+
+pub fn step_size(bits: u64, timing: usize) -> u128 {
+    if (timing & SHORT_STEP) != 0 && bits < TWO64 { step_word(bits) as u128 }
+    else { real::trunc(bits) }
+}
+
+#[test]
+fn word_steps_preserve_the_full_width_boundary() {
+    let cases = [0u64, 0x3fefffffffffffff, 0x3ff0000000000000, 0x4004000000000000,
+                 0x432fffffffffffff, 0x4330000000000000, 0x43efffffffffffff, TWO64, TWO64+1];
+    for i in 0usize..cases.len() {
+        assert step_size(cases[i], SHORT_STEP) == real::trunc(cases[i]);
+    }
+}
+
+fn coordinate_step(b: &mut Blocks, span: u128, costs: &[u128]) -> u128 {
+    let n = costs.len();
+    let d = b.axes.len();
+    if d / 3 < MAX_PERIOD {
+        let period = if d / 3 < 16 { 16usize } else { d / 3 };
+        let level = if n / period > 12 { 12usize } else { n / period };
+        return nonzero(span >> ((1 + level) as u32));
+    }
+    // A wide box with large variation after the first fit uses a
+    // piecewise-linear decay in place of the usual discrete halvings.
+    if n >= DECAY_WINDOW && !b.decay_known {
+        b.slow_decay = slow_decay(&costs);
+        b.decay_known = true;
+    }
+    if b.slow_decay {
+        let period = if d >= 768 { 512usize } else { 2 * d / 3 };
+        let level = if n / period > 10 { 10usize } else { n / period };
+        let remain = n - level * period;
+        let t = real::frac(if remain < period { remain } else { period }, period);
+        let scale = div(sub(ONE, mul(HALF, t)), real::f(2usize << (level as u32)));
+        let step = step_size(mul(scale, mag(span)), b.timing);
+        return nonzero(if step > span / 2 { span / 2 } else { step });
+    }
+    let level = if n / MAX_PERIOD > 10 { 10usize } else { n / MAX_PERIOD };
+    nonzero(span >> ((1 + level) as u32))
+}
+
+// In-place Walsh transform. Subtract before conversion so small contrasts
+// survive even at the upper end of the u128 cost range.
+pub fn walsh(values: &mut [u64], costs: &[u128]) {
+    let n = values.len();
+    assert n == costs.len();
+    for i in 0usize..n { values[i] = delta(costs[i], costs[0]); }
+    transform(&mut values);
+}
+
+pub fn transform(values: &mut [u64]) {
+    let n = values.len();
+    assert n > 0 && (n & (n - 1)) == 0;
+    let mut half = 1usize;
+    while half < n
+        decreases n - half
+    {
+        let width = 2 * half;
+        for i in 0usize..n/width {
+            for j in 0usize..half {
+                let at = i * width + j;
+                let a = values[at];
+                let b = values[at + half];
+                values[at] = add(a, b);
+                values[at + half] = sub(a, b);
+            }
+        }
+        half = width;
+    }
+}
+
+fn rms(values: &[u64]) -> u64 {
+    let mut sum = 0u64;
+    for i in 0usize..values.len() {
+        sum = add(sum, mul(values[i], values[i]));
+    }
+    real::sqrt(div(sum, real::f(values.len())))
+}
+
+fn orthogonal(out: &mut [u64], axes: &[usize], spans: &[u128], probes: &[u128],
+              rows: usize, level: usize, sweep: bool) -> bool {
+    let scale = if sweep { real::frac(45, 100) }
+        else { div(real::frac(1, 4), real::f(1usize << ((2 * level) as u32))) };
+    if probes.len() < rows {
+        // Column zero is constant. The remaining columns are balanced.
+        for i in 0usize..axes.len() {
+            let j = axes[i];
+            let mut code = probes.len() & (i + 1);
+            code ^= code >> 4;
+            code ^= code >> 2;
+            code ^= code >> 1;
+            let step = mul(scale, mag(spans[j]));
+            let signed = if (code & 1) == 0 { step } else { neg(step) };
+            let x = point::get(&out, j);
+            point::set(&mut out, j, shifted(x, spans[j], signed));
+        }
+        return true;
+    }
+    let mut values = [0u64; 128];
+    walsh(&mut values[0..rows], &probes);
+    let norm = rms(&values[1..1+axes.len()]);
+    if norm == 0 { return false; }
+    for i in 0usize..axes.len() {
+        let j = axes[i];
+        let v = values[i + 1];
+        let step = if sweep && !real::eq(v, 0) {
+            let sign = if real::lt(v, 0) { neg(ONE) } else { ONE };
+            let contrast = div(mul(real::frac(1, 5), v), norm);
+            mul(neg(real::frac(1, 8)), add(contrast, mul(real::frac(4, 5), sign)))
+        } else {
+            mul(neg(div(v, norm)), mul(scale, HALF))
+        };
+        let x = point::get(&out, j);
+        point::set(&mut out, j, shifted(x, spans[j], mul(step, mag(spans[j]))));
+    }
+    true
+}
+
+fn ray_trial(b: &mut Blocks, spans: &[u128], points: &[u128], costs: &[u128],
+             out: &mut [u64]) -> bool uses alloc {
+    let n = b.axes.len();
+    let probes = costs.len() - b.start;
+    if probes < n {
+        // The ray starts at the upper midpoint. Take a small reading on
+        // each movable coordinate toward the lower corner.
+        let j = b.axes[probes];
+        let x = point::get(&out, j);
+        point::set(&mut out, j, x - nonzero(spans[j] >> 27));
+        return true;
+    }
+    let trial = probes - n;
+    if trial == 0 {
+        if b.ray.len() == 0 {
+            assert vec_try_reserve(&mut b.ray, n);
+            for i in 0usize..n { vec_push(&mut b.ray, 0u64); }
+        }
+        let mut norm = 0u64;
+        for i in 0usize..n {
+            let j = b.axes[i];
+            let row = b.start + i;
+            let dx = delta(points[row * spans.len() + j], point::get(&out, j));
+            let dy = delta(costs[row], costs[b.anchor]);
+            let g = div(mul(dy, mag(spans[j])), dx);
+            b.ray[i] = g;
+            norm = real::max(norm, abs(g));
+        }
+        if norm == 0 { return false; }
+        for i in 0usize..n { b.ray[i] = div(b.ray[i], norm); }
+    }
+    // A quarter of the binary radical inverse. The 256th draw needs
+    // nine bits and the denominator is exactly representable.
+    let mut numerator = 0usize;
+    for i in 0usize..9 {
+        numerator = 2 * numerator + (((trial + 1) >> (i as u32)) & 1);
+    }
+    let step = neg(real::frac(numerator, 2048));
+    for i in 0usize..n {
+        let j = b.axes[i];
+        let x = point::get(&out, j);
+        let change = mul(mul(step, b.ray[i]), mag(spans[j]));
+        point::set(&mut out, j, shifted(x, spans[j], change));
+    }
+    if trial + 1 == RAY_TRIALS {
+        switch(&mut b, Strategy::Local);
+        b.start = 0;
+    }
+    true
+}
+
+fn fit(b: &mut Blocks, spans: &[u128], points: &[u128], costs: &[u128],
+       level: usize, out: &mut [u64]) -> bool {
+    let n = b.end - b.first;
+    let mut gradient = [0u64; 8];
+    let mut norm = 0u64;
+    b.probe_peak = 0;
+    let base = costs[b.anchor];
+    for i in 0usize..n {
+        let j = b.axes[b.first + i];
+        let row = b.start + i;
+        if costs[row] == base { b.plateau = true; }
+        let change = delta(costs[row], base);
+        b.probe_peak = real::max(b.probe_peak, abs(change));
+        let dx = delta(points[row * spans.len() + j], point::get(&out, j));
+        let g = div(mul(change, mag(spans[j])), dx);
+        gradient[i] = g;
+        norm = real::max(norm, abs(g));
+    }
+    if b.start == 3 {
+        let low = gap(costs[1], base);
+        let high = gap(costs[2], base);
+        let corner = if low > high { low } else { high };
+        let response = mul(b.probe_peak, real::f(b.axes.len()));
+        b.allow_wide = real::le(response, mul(HALF, mag(corner)));
+        b.alternative = alternative(b.axes.len(), &costs, b.anchor, &gradient,
+                                    norm, b.probe_peak, corner);
+    }
+    if norm == 0 { return false; }
+    let mut radius = real::frac(3, 10);
+    if b.strategy == Strategy::CornerSweep {
+        norm = rms(&gradient[0..n]);
+        radius = real::frac(6, 1000);
+    }
+    let scale = div(neg(radius), real::f(1usize << (level as u32)));
+    b.slope = 0;
+    for i in 0usize..n {
+        let j = b.axes[b.first + i];
+        let x = point::get(&out, j);
+        let span = mag(spans[j]);
+        let step = mul(mul(scale, div(gradient[i], norm)), span);
+        let trial = shifted(x, spans[j], step);
+        point::set(&mut out, j, trial);
+        b.slope = add(b.slope, div(mul(gradient[i], delta(trial, x)), span));
+    }
+    true
+}
+
+fn refine(b: &mut Blocks, spans: &[u128], points: &[u128], costs: &[u128],
+          out: &mut [u64]) {
+    let last = costs.len() - 1;
+    let base = costs[b.anchor];
+    b.start = 0;
+    b.failed_descent = costs[last] >= base;
+    // Fit the measured trial at t=1 to slope*t + curvature*t^2.
+    let curvature = sub(delta(costs[last], base), b.slope);
+    let linear = real::le(abs(curvature), mul(neg(real::frac(1, 100)), b.slope));
+    let mut scale = real::frac(3, 2);
+    if !linear && !real::lt(curvature, 0) {
+        scale = real::min(div(mul(neg(HALF), b.slope), curvature), TWO);
+    }
+    for i in b.first..b.end {
+        let j = b.axes[i];
+        let trial = points[last * spans.len() + j];
+        let x = point::get(&out, j);
+        if linear {
+            if trial < x { point::set(&mut out, j, 0); }
+            if trial > x { point::set(&mut out, j, spans[j]); }
+        } else {
+            let step = mul(scale, delta(trial, x));
+            point::set(&mut out, j, shifted(x, spans[j], step));
+        }
+    }
+}
+
+pub fn next(b: &mut Blocks, spans: &[u128], points: &[u128], costs: &[u128],
+            best: usize, rng: &mut [u64], slots: &[usize], out: &mut [u64]) -> bool uses alloc {
+    let changed = review_group(&mut b, &costs, best);
+    reviewed(&mut b, &spans, &points, &costs, best, &mut rng, &slots, &mut out)
+}
+
+// A coordinate sweep can interrupt a partially completed pass. Expose
+// this boundary before begin shuffles the axes or draws another word.
+pub fn review_group(b: &mut Blocks, costs: &[u128], best: usize) -> bool {
+    if b.start != 0 { return false; }
+    let local = b.strategy == Strategy::Local;
+    review(&mut b, &costs, best);
+    local && b.strategy == Strategy::Coordinate
+}
+
+pub fn pass(b: &Blocks) -> usize { b.pass }
+pub fn end(b: &Blocks) -> usize { b.end }
+
+pub fn resume(b: &mut Blocks, axes: &[usize], pass: usize, end: usize) {
+    assert axes.len() == b.axes.len() && end <= axes.len();
+    switch(&mut b, Strategy::Local);
+    b.primed = false;
+    for i in 0usize..axes.len() { b.axes[i] = axes[i]; }
+    b.pass = pass;
+    b.end = end;
+    b.start = 0;
+}
+
+pub fn reviewed(b: &mut Blocks, spans: &[u128], points: &[u128], costs: &[u128],
+                best: usize, rng: &mut [u64], slots: &[usize], out: &mut [u64]) -> bool uses alloc {
+    if b.start == 0 {
+        begin(&mut b, best, costs.len(), &mut rng);
+    }
+    let n = b.end - b.first;
+    let probes = costs.len() - b.start;
+    let offset = b.strategy == Strategy::CornerSweep;
+    let sweep = offset && b.pass == 1;
+    let mut rows = 1usize;
+    for k in 0usize..7 {
+        if rows <= n { rows *= 2; }
+    }
+    // Each sweep holds the inactive coordinates at the first row's values.
+    // The final fitted step uses the incumbent at the start of the group.
+    let anchor = if sweep && probes > 0 && probes < rows { b.start }
+        else if b.strategy == Strategy::Coordinate { best }
+        else { b.anchor };
+    point::copy(&points, anchor, &mut out);
+    if b.strategy == Strategy::Ray {
+        return ray_trial(&mut b, &spans, &points, &costs, &mut out);
+    }
+    let cadence = if b.plateau { 2usize } else { 1usize };
+    let level = if offset {
+        if b.pass < 2 { 0usize } else { (b.pass - 2) % 8 }
+    } else { ((b.pass - 1) / cadence) % 8 };
+    if sweep || b.strategy == Strategy::Orthogonal {
+        if sweep && probes < rows {
+            for i in b.first..b.end {
+                let j = b.axes[i];
+                point::set(&mut out, j, spans[j] / 2 + spans[j] % 2);
+            }
+            if probes == 0 {
+                let corner = if costs[1] < costs[2] { 1usize } else { 2usize };
+                for i in b.end..b.axes.len() {
+                    let j = b.axes[i];
+                    point::set(&mut out, j, points[corner * spans.len() + j]);
+                }
+            }
+        }
+        let start = b.start;
+        if probes == rows { b.start = 0; }
+        return orthogonal(&mut out, &b.axes[b.first..b.end], &spans,
+                          &costs[start..costs.len()], rows, level, sweep);
+    }
+    if probes < n {
+        let j = b.axes[b.first + probes];
+        let span = spans[j];
+        let mut step = 0u128;
+        if offset {
+            step = nonzero(span / 10000);
+        } else if b.strategy == Strategy::Coordinate {
+            if probes + 1 == n { b.start = 0; }
+            step = coordinate_step(&mut b, span, &costs);
+        } else {
+            let wide = b.allow_wide && b.pass <= 2 && b.start - b.anchor > 2;
+            let base = if b.plateau { span / 8 }
+                else if wide { span / 3 } else { span / 20 };
+            step = nonzero(base >> (level as u32));
+        }
+        // Consume the draw even when the boundary determines the sign.
+        let positive = (history::word(&mut rng) & 1) == 0;
+        let x = point::get(&out, j);
+        let up = (positive && span - x >= step) || x < step;
+        point::set(&mut out, j, if up { x + step } else { x - step });
+        return true;
+    }
+    if probes == n { return fit(&mut b, &spans, &points, &costs, level, &mut out); }
+    refine(&mut b, &spans, &points, &costs, &mut out);
+    true
+}
+
+#[test]
+fn balanced_probes_recover_small_cost_contrasts() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 60);
+    for j in 0usize..60 { vec_push(&mut spans, if j % 3 == 1 { 0u128 } else { 128u128 }); }
+    let mut b = new(&spans);
+    assert count(&b) == 40 && !b.uniform_word;
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut points, 78*60);
+    assert vec_try_reserve(&mut costs, 78);
+    let mut out = [0u64; 120];
+    let mut rng = [0x6d616b6f746fu64; 1];
+    let mut slots: Vec<usize> = vec_new();
+    let base = u128::MAX - 100;
+    for row in 0usize..78 {
+        if row < 3 {
+            for j in 0usize..60 {
+                let x = if row == 0 { spans[j]/2 } else if row == 1 { 0u128 } else { spans[j] };
+                point::set(&mut out, j, x);
+            }
+        } else {
+            assert next(&mut b, &spans, &points, &costs, 0, &mut rng, &slots, &mut out);
+        }
+        assert history::insert(&points, &mut slots, &out);
+        let mut misses = 0u128;
+        for j in 0usize..60 {
+            let x = point::get(&out, j);
+            let target = if j % 3 == 0 { 48u128 } else if j % 3 == 1 { 0u128 } else { 80u128 };
+            assert x <= spans[j];
+            if row >= 13 && row < 77 && spans[j] > 0 {
+                assert x == 32 || x == 96;
+                if gap(x, target) > 16 { misses += 1; }
+            }
+            if row == 77 { assert x == target; }
+            vec_push(&mut points, x);
+        }
+        let cost = if row == 0 { base } else if row < 3 { base+80 }
+            else if row < 11 { base+1 } else if row < 13 { base+10 }
+            else { base+1+misses };
+        vec_push(&mut costs, cost);
+    }
+    assert pass_over(&b);
+}
+
+#[test]
+fn sweep_holds_the_corner_only_while_measuring_contrasts() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 132);
+    for i in 0usize..132 { vec_push(&mut spans, 80000u128); }
+    let mut b = new(&spans);
+    assert b.uniform_word;
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut points, 142*132);
+    assert vec_try_reserve(&mut costs, 142);
+    let mut out = [0u64; 264];
+    let mut rng = [0x6d616b6f746fu64; 1];
+    let mut slots: Vec<usize> = vec_new();
+    let mut best = 0usize;
+    for row in 0usize..142 {
+        if row < 3 {
+            let x = if row == 0 { 40000u128 } else if row == 1 { 0u128 } else { 80000u128 };
+            for j in 0usize..132 { point::set(&mut out, j, x); }
+        } else {
+            assert next(&mut b, &spans, &points, &costs, best, &mut rng, &slots, &mut out);
+        }
+        assert history::insert(&points, &mut slots, &out);
+        let mut low = 0u128;
+        for j in 0usize..132 {
+            let x = point::get(&out, j);
+            if x == 4000 { low += 1; }
+            vec_push(&mut points, x);
+        }
+        let cost = if row == 0 { 10000u128 } else if row < 3 { 11000u128 }
+            else if row < 11 { 9990u128 } else if row < 13 { 10100u128 }
+            else { 11000+low };
+        if row > 0 && cost < costs[best] { best = row; }
+        vec_push(&mut costs, cost);
+    }
+    let mut inactive = 0usize;
+    for j in 0usize..132 {
+        let start = points[3*132+j];
+        let finish = points[141*132+j];
+        let corner = points[13*132+j] == 80000;
+        let mut low = 0usize;
+        for row in 13usize..141 {
+            let x = points[row*132+j];
+            if corner { assert x == 80000; }
+            else if x == 4000 { low += 1; }
+            else { assert x == 76000; }
+        }
+        if corner {
+            inactive += 1;
+            assert finish == start;
+        } else {
+            assert low == 64 && finish == start + 10000;
+        }
+    }
+    assert inactive == 5;
+}
+
+#[test]
+fn fine_probes_recover_an_uphill_coarse_direction() uses alloc {
+    let span = 1u128 << 40;
+    let center = span / 2;
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 80);
+    for j in 0usize..40 {
+        vec_push(&mut spans, span);
+        vec_push(&mut spans, 0u128);
+    }
+    let mut b = new(&spans);
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut points, 309*80);
+    assert vec_try_reserve(&mut costs, 309);
+    let mut out = [0u64; 160];
+    let mut rng = [0x6d616b6f746fu64; 1];
+    let mut slots: Vec<usize> = vec_new();
+    let mut best = 0usize;
+    for row in 0usize..309 {
+        if row < 3 {
+            let x = if row == 0 { center } else if row == 1 { 0u128 } else { span };
+            for j in 0usize..40 { point::set(&mut out, 2*j, x); }
+        } else {
+            assert next(&mut b, &spans, &points, &costs, best, &mut rng, &slots, &mut out);
+        }
+        assert history::insert(&points, &mut slots, &out);
+        let mut cost = 2u128;
+        for j in 0usize..40 {
+            let x = point::get(&out, 2*j);
+            assert point::get(&out, 2*j+1) == 0;
+            let distance = gap(x, center + span/160);
+            cost += distance * distance;
+            if row == 53 { assert x == center + span/8; }
+            if row == 54 { assert x == center + span/16; }
+            if row == 55 { assert x == center + 3*span/16; }
+            if row == 308 { assert x == center + span/2048; }
+            vec_push(&mut points, x);
+            vec_push(&mut points, 0u128);
+        }
+        if row > 0 && cost < costs[best] { best = row; }
+        vec_push(&mut costs, cost);
+    }
+    assert eligible(&b) && b.start == 0;
+}
+
+#[test]
+fn coordinate_decay_preserves_the_word_boundary() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 384);
+    let middle = (1u128 << 70) / 29;
+    for i in 0usize..384 { vec_push(&mut spans, middle); }
+    let word = 1u128 << 64;
+    for mode in 0usize..3 {
+        let mut b = new(&spans);
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs, 48);
+        for i in 0usize..48 {
+            let high = if i % 2 == 0 { 20u128 } else { 30u128 };
+            let c = if i == 0 { 10u128 } else if i < 13 || mode == 0 { 11u128 }
+                else if mode == 1 { high - 20 } else { high };
+            vec_push(&mut costs, c);
+        }
+        assert coordinate_step(&mut b, middle, &costs[0..47]) == middle/2;
+        if mode == 2 {
+            // The scale at length 48 is 29/64. One spacing in the span
+            // corresponds to 4096 in the rounded coordinate step.
+            for trial in 0usize..2 {
+                b.timing = trial * SHORT_STEP;
+                assert coordinate_step(&mut b, middle - 8192, &costs) == word - 4096;
+                assert coordinate_step(&mut b, middle, &costs) == word;
+                assert coordinate_step(&mut b, middle + 8192, &costs) == word + 4096;
+            }
+        } else {
+            // Neither low variation nor a productive sweep warrants decay.
+            assert coordinate_step(&mut b, middle, &costs) == middle/2;
+        }
+    }
+}
+
+#[test]
+fn shuffle_skips_fixed_axes_and_preserves_the_stream() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 16);
+    for i in 0usize..16 {
+        vec_push(&mut spans, if i % 2 == 0 { 100u128 } else { 0u128 });
+    }
+    let mut rng = [0x6d616b6f746fu64; 1];
+    let mut first = new(&spans);
+    begin(&mut first, 0, 3, &mut rng);
+    let expected = [12usize, 2, 6, 4, 0, 14, 10, 8];
+    for i in 0usize..8 { assert first.axes[i] == expected[i]; }
+    assert rng[0] == 0x5384c173e678d902;
+    // A duplicate corner can consume a draw before the first shuffle.
+    rng[0] = 0x6d616b6f746f;
+    let discarded = history::word(&mut rng);
+    let mut advanced = new(&spans);
+    begin(&mut advanced, 1, 3, &mut rng);
+    let after = [8usize, 6, 14, 10, 4, 2, 0, 12];
+    let mut pair = [0usize; 2];
+    for i in 0usize..8 {
+        assert probed(&advanced, 4+i, 0, &mut pair);
+        assert pair[0] == 1 && pair[1] == after[i];
+    }
+    assert !probed(&advanced, 12, 0, &mut pair);
+    assert rng[0] == 0xf1bc3b2d65c35517;
+    assert reopen(&mut advanced, 0) == 1;
+    assert !probed(&advanced, 4, 0, &mut pair);
+}
+
+fn check_order(spans: &[u128], ways: usize, deferred: bool, advanced: bool, calls: usize,
+               cache: &mut [u64]) uses alloc {
+    let mut direct = new(&spans);
+    let mut timed = timed_blocks(&spans, ways, deferred, &mut cache);
+    assert timed.uniform_word == direct.uniform_word && timed.axes.len() == direct.axes.len();
+    let mut a = [SEED];
+    if advanced { let discarded = history::word(&mut a); }
+    let mut b = [a[0]];
+    for pass in 0usize..2 {
+        if pass == 1 {
+            assert reopen(&mut direct, 1) == 1;
+            assert reopen(&mut timed, 1) == 1;
+        }
+        begin(&mut direct, 1, calls + 32*pass, &mut a);
+        begin(&mut timed, 1, calls + 32*pass, &mut b);
+        assert a[0] == b[0] && direct.end == timed.end && !timed.primed;
+        for i in 0usize..direct.axes.len() { assert direct.axes[i] == timed.axes[i]; }
+    }
+}
+
+#[test]
+fn cached_orders_preserve_two_passes_and_advanced_streams() uses alloc {
+    let mut cache = [0u64; 4121];
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 1025);
+    for i in 0usize..1025 { vec_push(&mut spans, 0xffffffffffffu128); }
+    let policies = [0usize, 1, 2, 6, 7, 12];
+    let sizes = [8usize, 323, 329, 323, 320, 641, 748, 754, 1024, 1025];
+    for k in 0usize..policies.len() {
+        let ways = policies[k];
+        for j in 0usize..sizes.len() {
+            let n = sizes[j];
+            check_order(&spans[0..n], ways, false, false, 3, &mut cache);
+            check_order(&spans[0..n], ways, true, false, 3, &mut cache);
+            check_order(&spans[0..n], ways, true, true, 3, &mut cache);
+            check_order(&spans[0..n], ways, false, false, 4, &mut cache);
+        }
+    }
+    // A fixed coordinate must survive a warm lookup for the same size.
+    spans[31] = 0;
+    check_order(&spans[0..754], 12, true, false, 3, &mut cache);
+    spans[31] = u128::MAX;
+    check_order(&spans[0..754], 12, false, true, 3, &mut cache);
+}
+
+#[test]
+fn strided_sizes_collide_only_in_the_direct_table() uses alloc {
+    let mut cache = [0u64; 4121];
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 392);
+    for i in 0usize..392 { vec_push(&mut spans, 0xffffffffffffu128); }
+    check_order(&spans[0..320], 6, true, false, 3, &mut cache);
+    assert cache[1+320%6] == 320;
+    check_order(&spans[0..326], 6, true, false, 3, &mut cache);
+    assert cache[1+320%6] == 326;
+    for k in 0usize..2 {
+        let ways = if k == 0 { 7usize } else { 12usize };
+        let slots = if k == 0 { 6usize } else { 12usize };
+        for j in 0usize..slots {
+            let n = 320+6*j;
+            check_order(&spans[0..n], ways, true, false, 3, &mut cache);
+            assert cache[1+j] == n as u64;
+        }
+        // Protect the oldest order. The next miss must evict 326.
+        check_order(&spans[0..320], ways, true, false, 3, &mut cache);
+        check_order(&spans, ways, true, false, 3, &mut cache);
+        assert cache[1] == 320 && cache[2] == 392;
+    }
+}
+
+#[test]
+fn zero_response_abandons_a_direction() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 2);
+    for j in 0usize..2 { vec_push(&mut spans, 120u128); }
+    let mut b = new(&spans);
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut points, 10);
+    assert vec_try_reserve(&mut costs, 5);
+    let mut out = [0u64; 4];
+    let mut rng = [0x6d616b6f746fu64; 1];
+    let slots: Vec<usize> = vec_new();
+    for row in 0usize..5 {
+        if row < 3 {
+            let x = if row == 0 { 60u128 } else if row == 1 { 0u128 } else { 120u128 };
+            for j in 0usize..2 { point::set(&mut out, j, x); }
+        } else {
+            assert next(&mut b, &spans, &points, &costs, 0, &mut rng, &slots, &mut out);
+        }
+        for j in 0usize..2 { vec_push(&mut points, point::get(&out, j)); }
+        vec_push(&mut costs, 100u128);
+    }
+    assert !next(&mut b, &spans, &points, &costs, 0, &mut rng, &slots, &mut out);
+    restart(&mut b);
+    assert next(&mut b, &spans, &points, &costs, 0, &mut rng, &slots, &mut out);
+    // A plateau doubles the cadence and increases the probe radius.
+    assert gap(point::get(&out, 0), 60) + gap(point::get(&out, 1), 60) == 15;
+    assert !orthogonal(&mut out, &b.axes, &spans, &costs[0..4], 4, 0, false);
+    switch(&mut b, Strategy::Ray);
+    restart(&mut b);
+    assert eligible(&b) && !pass_over(&b);
+}

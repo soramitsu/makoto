@@ -61,7 +61,75 @@ and run `kamotsu --package libraries/norito proof-coverage`. See the
 [source proof tasks](../../docs/native-proof-tasks.md) for qualification.
 
 
-The checked and optimized Darwin ARM64 libraries also passed direct public ABI comparisons. For each library, 587 text lengths, two corpora and six alignments produced 14,088 successful writes identical to Rust and 7,044 one-byte-short refusals with the buffer and cursor preserved. The public frame reader agreed with Rust’s structural reader on all 684 comparable cases. Another 60 cases checked Makoto’s ABI refusal paths. Rust’s untyped intermediate view limits padding to 64 bytes. For 64 valid 128-aligned cases with 88 padding bytes, Rust’s typed structural reader and exact String payload decoder accepted the data, while its framed `decode_from_bytes` entry refused it. [Public encoder comparison](conformance/public_string_abi.py) · [Public reader comparison](conformance/public_frame_reader.py)
+## Public String writer
+
+The [Makoto driver](conformance/public_string_abi.mkt) calls the six
+public Text and Writer entries via the [ABI adapter](conformance/writer_abi.c).
+The [launcher](conformance/public_string_abi.py) checks the Core types and
+signature, image digest and build receipt. It requires a byte-for-byte
+match with the 7,044 archived CSV rows. For each library, 587 text lengths,
+two corpora and six alignments produced 14,088 successful writes identical
+to the independent encoder and 7,044 one-byte-short refusals with the
+buffer and cursor preserved.
+
+On Darwin ARM64, use the [seed](../../selfhost/README.md#start-without-rust)
+and set `archive` to the directory containing the signed-source library's
+`library.core.json`, `checked` and `release`. Add `--check` to instrument
+the caller with ASan and UBSan. See also the
+[shared-library timings](benchmark/typed.md#replaying-the-libraries-and-checking-the-measurements).
+
+```sh
+work=$(mktemp -d)
+for mode in checked release
+do
+  python3.12 -IB examples/norito/conformance/public_string_abi.py \
+    --core "$archive/library.core.json" --image "$archive/$mode/library.dylib" \
+    --build "$archive/$mode/build.json" --out "$work/$mode"
+done
+```
+
+## Public frame reader
+
+The [Makoto driver](conformance/public_frame_reader.mkt) checks
+`frame::open_frame` against an independent [String codec](conformance/aligned_string.mkt).
+The [launcher](conformance/public_frame_reader.py) checks the complete CSV
+against the archived Iroha comparison at `89227f74`. It maps the three
+`reference_` column names back to their historical names for that check.
+The reference models the original framed String view's 64-byte padding limit.
+All 64 otherwise valid cases with 88 bytes of padding pass structural and
+payload checks but fail the view check. Another 48 structurally valid
+frames contain invalid String payloads.
+
+Run from the repository root with the [seed](../../selfhost/README.md#start-without-rust).
+The source run uses a temporary copy of the pinned reader. For payloads over
+255 bytes it uses a [slicing-by-16 CRC](benchmark/crc_reference.mkt) to avoid
+recursive checks of every prefix. The independent reference uses the bitwise
+CRC from the standard library.
+
+```sh
+reader=examples/norito/conformance/public_frame_reader.py
+python3 -IB "$reader"
+python3 -IB "$reader" --check
+```
+
+On Darwin ARM64, set `archive` to the directory containing the original
+`library.core.json` and the `checked` and `release` subdirectories. The
+[ABI adapter](conformance/reader_abi.c) calls the unchanged image after
+checking its build receipt, Core, entry inventory and signature. The driver
+checks 684 comparable cases and 60 ABI-only refusals. Both input slices,
+their descriptors and the surrounding bytes must remain unchanged.
+`--check` instruments the driver and adapter. It leaves the image intact.
+These are runtime checks. Source proof verification remains separate.
+
+```sh
+work=$(mktemp -d)
+for mode in checked release
+do
+  python3.12 -IB "$reader" --core "$archive/library.core.json" \
+    --image "$archive/$mode/library.dylib" --build "$archive/$mode/build.json" \
+    --out "$work/$mode"
+done
+```
 
 ## Using the codec
 
