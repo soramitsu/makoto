@@ -3,6 +3,8 @@
 # Every answer comes from the native image, closure and adapter readers.
 # The image is data. Each mode reads one private copy and never runs it.
 set -euo pipefail
+# This script uses <( ), which bash 3.2 refuses in POSIX mode. So errexit
+# is off inside $( ), and every step of such a function returns its failure.
 # shellcheck source=reservation_host.sh
 source "$(dirname "$0")/reservation_host.sh"
 usage() {
@@ -38,9 +40,16 @@ reservation_init
 # Only a run that reaches its end may report success.
 finished=
 trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
-image=${MACHO_IMAGE:-$(build_reader image)}
+# build_reader prints the path even after a failed build.
+built() {
+    local path
+    path=$(build_reader "$1") || return 1
+    [[ -x $path ]] || return 1
+    echo "$path"
+}
+image=${MACHO_IMAGE:-$(built image)}
 if [[ $mode != relink ]]; then
-    closure=${TIMED_CLOSURE:-$(build_reader timed_closure)}
+    closure=${TIMED_CLOSURE:-$(built timed_closure)}
     "$closure" caller-file "$file" >"$work/image"
 fi
 
@@ -88,16 +97,16 @@ select_code() {
         [[ $name != *[\"\\]* && $name != *[[:cntrl:]]* ]] || { echo 'invalid symbol name' >&2; return 1; }
         names=$names${names:+,}\"$name\"
     done
-    printf '[%s]' "$names" >"$work/names"
+    printf '[%s]' "$names" >"$work/names" || return 1
     "$image" code "$work/image" "$work/names" >"$work/code" || return 1
     tr -d '[]"' <"$work/code" | tr , '\n' | paste -d ' ' - - >"$work/functions"
 }
 # Print the entry of function $1. Save its bytes, unframed, in file $2.
-# Command substitution drops errexit, so every step returns its failure.
 function_bytes() {
     local entry data
-    read -r entry data < <(sed -n "$1p" "$work/functions")
-    printf '[[%s,%s]]' "$entry" "$(( ${#data} / 2 ))" >"$work/span"
+    read -r entry data < <(sed -n "$1p" "$work/functions") || return 1
+    [[ $entry && $data ]] || return 1
+    printf '[[%s,%s]]' "$entry" "$(( ${#data} / 2 ))" >"$work/span" || return 1
     "$image" text "$work/image" "$work/span" >"$2" || return 1
     echo "$entry"
 }
@@ -140,7 +149,7 @@ case $mode in
         printf '["%s","%s"]' "$wrapper" "$batch" >"$work/names"
         "$image" relink "$file" "$extra" "$work/names" ;;
     adapter|adapter-controls)
-        reader=${BATCH_ADAPTER:-$(build_reader batch_adapter)}
+        reader=${BATCH_ADAPTER:-$(built batch_adapter)}
         select_code "$wrapper" "$batch"
         start=$(function_bytes 1 "$work/adapter")
         target=$(function_bytes 2 "$work/body")

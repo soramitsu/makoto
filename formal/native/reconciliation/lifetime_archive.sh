@@ -4,6 +4,8 @@
 # original rebuild and observation paths. No executable or recipe is read
 # from the archive.
 set -euo pipefail
+# Outside POSIX mode bash clears errexit inside a command substitution.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 # shellcheck source=reservation_host.sh
 source "$(dirname "$0")/reservation_host.sh"
 usage() {
@@ -20,7 +22,8 @@ invalid() {
     if [[ ${1:-} ]]; then echo "lifetime_archive.sh: error: $1" >&2; fi
     exit 2
 }
-die() { echo "$1" >&2; exit 1; }
+# In POSIX mode echo expands backslashes, so data goes through printf.
+die() { printf '%s\n' "$1" >&2; exit 1; }
 stage=lifetime archive='' independent=0 controls=0
 rebuilt='' observed='' generator='' replay='' compiled='' drops=''
 while (( $# )); do
@@ -295,7 +298,7 @@ push_observation() {
     if [[ $fresh ]]; then interpreter push-archive-fresh "$@" "$fresh"; else interpreter push-archive "$@"; fi
 }
 bridge_observation() {
-    local root=$1 machine=$2 fresh=$3
+    local root=$1 machine=$2 fresh=$3 hash
     local source=$root/push/refill/boundary/projection/seeded/capture/stack/$run
     observer bridge "$source" --report "$root/bridge.json" --checked >"$work/calls"
     "$check" pretty "$work/calls" >"$work/pretty"
@@ -303,27 +306,30 @@ bridge_observation() {
     if [[ $fresh ]]; then same "$fresh" "$root/bridge.json" 'different compiled observation'; fi
     "$check" relocations "$work/calls" "$machine" >/dev/null
     observer bridge "$source" --report "$root/bridge.json" --labels >"$work/labels"
-    "$check" observation bridge "$work/calls" "$work/labels" "$(digest "$root/bridge.json")" "$(answer "$fresh")"
+    # An argument or a comparison would lose the status of a substitution.
+    hash=$(digest "$root/bridge.json")
+    "$check" observation bridge "$work/calls" "$work/labels" "$hash" "$(answer "$fresh")"
 }
 lifetime_observation() {
-    local root=$1 fresh=$2
+    local root=$1 fresh=$2 hash
     local source=$root/bridge/push/refill/boundary/projection/seeded/capture/stack/$run
     observer lifetime "$source" --report "$root/lifetime.json" --checked >"$work/events"
     "$check" pretty "$work/events" >"$work/pretty"
     same "$root/lifetime.json" "$work/pretty" 'changed lifetime report'
     if [[ $fresh ]]; then same "$fresh" "$root/lifetime.json" 'different release observation'; fi
     observer lifetime "$source" --report "$root/lifetime.json" --labels >"$work/labels"
-    "$check" observation lifetime "$work/events" "$work/labels" "$(digest "$root/lifetime.json")" "$(answer "$fresh")"
+    hash=$(digest "$root/lifetime.json")
+    "$check" observation lifetime "$work/events" "$work/labels" "$hash" "$(answer "$fresh")"
 }
 
 # The image under test belongs to the retained boundary qualification.
 linked_image() {
     case $1 in
-        boundary) echo "$2/observed/project" ;;
-        refill) echo "$2/boundary/observed/project" ;;
-        push) echo "$2/refill/boundary/observed/project" ;;
-        bridge) echo "$2/push/refill/boundary/observed/project" ;;
-        lifetime) echo "$2/bridge/push/refill/boundary/observed/project" ;;
+        boundary) printf '%s\n' "$2/observed/project" ;;
+        refill) printf '%s\n' "$2/boundary/observed/project" ;;
+        push) printf '%s\n' "$2/refill/boundary/observed/project" ;;
+        bridge) printf '%s\n' "$2/push/refill/boundary/observed/project" ;;
+        lifetime) printf '%s\n' "$2/bridge/push/refill/boundary/observed/project" ;;
     esac
 }
 parent() {
@@ -379,9 +385,10 @@ qualify() {
     fi
     if [[ $at == "$stage" && $rebuilt ]]; then
         if [[ $at == lifetime ]]; then
-            case $(cd "$rebuilt" && pwd -P)/ in
-                "$(cd "$folder" && pwd -P)"/*) die 'supply a trusted rebuild outside the archive' ;;
-            esac
+            local trusted held
+            trusted=$(cd "$rebuilt" && pwd -P)
+            held=$(cd "$folder" && pwd -P)
+            case $trusted/ in "$held"/*) die 'supply a trusted rebuild outside the archive' ;; esac
         fi
         local copies
         copies=$(compare_proofs "$out" "$rebuilt")
@@ -454,7 +461,8 @@ padded() { cat "$1"; printf ' '; }
 reader_edits() {
     local tree=$1 total=$2 reason=$3 incomplete=$4 n name label
     shift 4
-    [[ $(size "$work/edits" .) == "$total" ]] || die "$incomplete"
+    n=$(size "$work/edits" .)
+    [[ $n == "$total" ]] || die "$incomplete"
     for ((n=0;n<total;n++)); do
         name=$("$check" text "$work/edits" "/$n/0")
         label=$("$check" text "$work/edits" "/$n/1")
@@ -474,13 +482,15 @@ renewed_extension() {
 }
 
 capture_controls() {
-    local previous=$archive/stack out=$archive/proof prior=$work/prior dir=$work/capture name
+    local previous=$archive/stack out=$archive/proof prior=$work/prior dir=$work/capture name found
     local source=$previous/$run copy=$work/measured tree=$work/proof
     printf '{"combined":{"modules":78,"reports":290}}' >"$prior"
     extension capture "$previous" "$out" "$prior" '' "$dir"
-    [[ $("$check" sum "$dir/machine" /rejected_bits) == 8288 ]] || die 'instruction edit coverage'
+    found=$("$check" sum "$dir/machine" /rejected_bits)
+    [[ $found == 8288 ]] || die 'instruction edit coverage'
     image_record capture "$source" yes >"$work/images"
-    [[ $(size "$work/images" .) == 8 ]] || die 'driver image mutations'
+    found=$(size "$work/images" .)
+    [[ $found == 8 ]] || die 'driver image mutations'
     : >"$work/tested"
     mkdir "$copy"
     "$check" names "$dir/machine" /files >"$work/names"
@@ -512,12 +522,17 @@ capture_controls() {
     echo 'unexpected file' >>"$work/tested"
     measured capture "$source" "$archive/probe.json" labels >"$work/probes"
     "$check" labels "$work/images" "$work/tested" >"$work/readers"
-    printf '{"reader_changes":%s,"rejected_bits":%s,"probe_changes":%s}' "$(cat "$work/readers")" \
-        "$(value "$dir/machine" /rejected_bits)" "$(cat "$work/probes")" >"$work/controls"
+    value "$dir/machine" /rejected_bits >"$work/bits"
+    {
+        printf '{"reader_changes":'; cat "$work/readers"
+        printf ',"rejected_bits":'; cat "$work/bits"
+        printf ',"probe_changes":'; cat "$work/probes"; printf '}'
+    } >"$work/controls"
 }
 seed_controls() {
     local previous=$archive/capture out=$archive/proof prior=$work/prior dir=$work/seed tree=$work/proof
-    printf '{"combined":%s}' "$(value "$pins" /capture/combined)" >"$prior"
+    value "$pins" /capture/combined >"$work/combined"
+    { printf '{"combined":'; cat "$work/combined"; printf '}'; } >"$prior"
     extension seed "$previous" "$out" "$prior" '' "$dir"
     : >"$work/tested"
     cp -R "$out" "$tree"
@@ -545,11 +560,14 @@ seed_controls() {
     measured seed "$previous/stack/$run" "$archive/probe.json" labels >"$work/probes"
     printf '[]' >"$work/none"
     "$check" labels "$work/none" "$work/tested" >"$work/readers"
-    printf '{"reader_changes":%s,"image_changes":%s,"probe_changes":%s}' "$(cat "$work/readers")" \
-        "$(cat "$work/images")" "$(cat "$work/probes")" >"$work/controls"
+    {
+        printf '{"reader_changes":'; cat "$work/readers"
+        printf ',"image_changes":'; cat "$work/images"
+        printf ',"probe_changes":'; cat "$work/probes"; printf '}'
+    } >"$work/controls"
 }
 boundary_controls() {
-    local prior=$archive/projection kept=$archive/observed copy=$work/copy n total count=0
+    local prior=$archive/projection kept=$archive/observed copy=$work/copy n total found count=0
     boundary_observation "$prior" "$kept" "$work/summary"
     mkdir "$copy"
     cp "$kept/project" "$kept/allocation.json" "$kept/observation.json" "$copy/"
@@ -577,7 +595,8 @@ boundary_controls() {
     ln -s observation.json "$copy/allocation.json"
     refused symlink
     image_record boundary "$kept/project" yes >"$work/bindings"
-    [[ $count == 10 && $(value "$work/bindings" .) == 37 ]] || die 'incomplete negative controls'
+    found=$(value "$work/bindings" .)
+    [[ $count == 10 && $found == 37 ]] || die 'incomplete negative controls'
     printf '{"observations":%s,"bindings":37}' "$count" >"$work/controls"
 }
 refill_controls() {

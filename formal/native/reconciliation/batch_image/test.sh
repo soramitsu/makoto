@@ -3,6 +3,8 @@
 # arm.py recorded each digest and refusal from the same bytes. JSON is
 # compared after sorting its members. A refusal must print no result.
 set -euo pipefail
+# This script uses <( ), which bash 3.2 refuses in POSIX mode. So errexit
+# is off inside $( ), and every step of such a function returns its failure.
 dir=$(cd "$(dirname "$0")" && pwd)
 host=$dir/../batch_image.sh
 tmp=$(mktemp -d)
@@ -13,10 +15,12 @@ trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finishe
 trap 'exit 1' HUP INT TERM
 build() (
     # shellcheck source=/dev/null
-    source "$dir/../reservation_host.sh"
+    source "$dir/../reservation_host.sh" || return 1
     # shellcheck disable=SC2034
     work=$tmp here=$dir/..
-    build_reader "$1"
+    path=$(build_reader "$1") || return 1
+    [[ -x $path ]] || return 1
+    echo "$path"
 )
 MACHO_IMAGE=${MACHO_IMAGE:-$(build image)}
 TIMED_CLOSURE=${TIMED_CLOSURE:-$(build timed_closure)}
@@ -45,7 +49,9 @@ for ((i=0;i<count;i++)); do
     label=$(jq -r --argjson i "$i" '.[$i].change' "$cases")
     change "$i"
     if (( i )) && cmp -s "$tmp/original" "$tmp/changed"; then echo "no change for $label" >&2; exit 1; fi
+    modes=0
     while IFS=$'\t' read -r mode wanted; do
+        modes=$((modes+1))
         set -- "$mode" "$tmp/changed"
         if [[ $mode == relink ]]; then set -- "$@" "$tmp/original"; fi
         status=0
@@ -63,6 +69,9 @@ for ((i=0;i<count;i++)); do
                 { echo "$label: $mode has a different result" >&2; exit 1; }
         fi
     done < <(jq -r --argjson i "$i" '.[$i].results|to_entries[]|[.key,if (.value|type)=="string" then .value else "-" end]|@tsv' "$cases")
+    # A failure of jq inside <( ) has no status of its own.
+    [[ $modes -gt 0 && $modes == "$(jq --argjson i "$i" '.[$i].results|length' "$cases")" ]] ||
+        { echo "$label: incomplete results" >&2; exit 1; }
 done
 
 # One function can also be selected by its name or by a unique suffix.

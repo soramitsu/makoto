@@ -2,6 +2,8 @@
 # Repeat the recorded requests of the archive host and compare each answer
 # or refusal. Then check the options that the host refuses.
 set -eu
+# Outside POSIX mode bash clears errexit inside a command substitution.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 # Bash 3.2 leaves an EXIT trap with status 0 after a failed ${name:?}.

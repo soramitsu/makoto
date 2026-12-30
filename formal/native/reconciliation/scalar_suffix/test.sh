@@ -4,6 +4,8 @@
 # The readers named in tools.sh are built with Kamotsu unless their
 # environment variables name finished builds.
 set -eu
+# Outside POSIX mode bash clears errexit inside a command substitution.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 finished=
@@ -11,11 +13,13 @@ trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finishe
 trap 'exit 1' HUP INT TERM
 . "$here/tools.sh"
 if test "$#" = 1; then SCALAR_SUFFIX=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1"); fi
-export SCALAR_SUFFIX="${SCALAR_SUFFIX:-$(tool scalar_suffix)}"
-export VECTOR_PATHS="${VECTOR_PATHS:-$(tool vector_paths)}"
-export VECTOR_CHECKS="${VECTOR_CHECKS:-$(tool vector_checks)}"
-export SUFFIX_RESULTS="${SUFFIX_RESULTS:-$(tool suffix_results)}"
-export PATH_SCHEDULE="${PATH_SCHEDULE:-$(tool path_schedule)}"
+SCALAR_SUFFIX=${SCALAR_SUFFIX:-$(tool scalar_suffix)}
+VECTOR_PATHS=${VECTOR_PATHS:-$(tool vector_paths)}
+VECTOR_CHECKS=${VECTOR_CHECKS:-$(tool vector_checks)}
+SUFFIX_RESULTS=${SUFFIX_RESULTS:-$(tool suffix_results)}
+PATH_SCHEDULE=${PATH_SCHEDULE:-$(tool path_schedule)}
+# export would hide the status of a failed build.
+export SCALAR_SUFFIX VECTOR_PATHS VECTOR_CHECKS SUFFIX_RESULTS PATH_SCHEDULE
 host=$here/../vector_scalar.sh
 
 # The observations on single instructions and states, checked against the

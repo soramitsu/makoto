@@ -5,6 +5,8 @@
 # LRAT proofs. The caller must also check the source, the linked identity
 # and the ABI.
 set -euo pipefail
+# Outside POSIX mode bash clears errexit inside a command substitution.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 # shellcheck source=reservation_host.sh
 source "$(dirname "$0")/reservation_host.sh"
 usage() {
@@ -27,7 +29,9 @@ invalid() {
     if [[ ${1:-} ]]; then echo "batch_paths.sh: error: $1" >&2; fi
     exit 2
 }
-die() { echo "$1" >&2; exit 1; }
+# In POSIX mode echo expands backslashes, so data goes through printf.
+say() { printf '%s\n' "$1" >&2; }
+die() { say "$1"; exit 1; }
 case ${1:-} in -h|--help) usage; exit 0 ;; esac
 command=image
 case ${1:-} in
@@ -97,13 +101,17 @@ fi
 native() {
     if [[ ! ${!1:-} ]]; then
         sh "$here/../selfhost.sh" --ordinary \
-            "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/$2" "$work/${2##*/}" >&2
+            "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/$2" "$work/${2##*/}" >&2 || return 1
         printf -v "$1" '%s' "$work/${2##*/}"
     fi
     export "${1?}"
 }
 reader() {
-    if [[ ! ${!1:-} ]]; then printf -v "$1" '%s' "$(build_reader "$2")"; fi
+    local built
+    if [[ ! ${!1:-} ]]; then
+        built=$(build_reader "$2") || return 1
+        printf -v "$1" '%s' "$built"
+    fi
     export "${1?}"
 }
 native BATCH_PATHS batch_paths
@@ -123,7 +131,7 @@ digest() {
     else shasum -a 256 <"$1" | cut -c1-64
     fi
 }
-circuit() { native SYMBOLIC_CIRCUIT symbolic_circuit; ask "$SYMBOLIC_CIRCUIT" "$1" base "$2"; }
+circuit() { native SYMBOLIC_CIRCUIT symbolic_circuit || return 1; ask "$SYMBOLIC_CIRCUIT" "$1" base "$2"; }
 certificate() {
     sh "$here/path_evidence.sh" --timeout 120 --problem "$1" "${@:2}"
 }
@@ -146,19 +154,19 @@ answers() {
                 IFS= read -r verdict && IFS= read -r why || break
                 case $verdict in
                     unsat) n=$((n+1)) ;;
-                    sat) echo "unproved ${line#query }" >&2; return 3 ;;
+                    sat) say "unproved ${line#query }"; return 3 ;;
                     unknown)
                         why=${why#(:reason-unknown \"}
-                        echo "inconclusive ${line#query }: ${why%\"*}" >&2
+                        say "inconclusive ${line#query }: ${why%\"*}"
                         return 4 ;;
-                    *) echo "unexpected solver answer: $verdict" >&2; return 1 ;;
+                    *) say "unexpected solver answer: $verdict"; return 1 ;;
                 esac ;;
-            'refused '*) echo "${line#refused }" >&2; return 1 ;;
+            'refused '*) say "${line#refused }"; return 1 ;;
             'done '*)
                 [[ $line == "done $n" && $n -gt 0 ]] || break
                 echo "$n"
                 return 0 ;;
-            *) echo "unexpected solver answer: $line" >&2; return 1 ;;
+            *) say "unexpected solver answer: $line"; return 1 ;;
         esac
     done
     echo 'incomplete solver answers' >&2
@@ -167,8 +175,8 @@ answers() {
 prove() {
     local body=$1 only=$2 status=0 engine
     ask "$paths" script "$body" "$only" "$timeout" >"$work/queries" || return 1
-    rm -f "$work/pipe"
-    mkfifo "$work/pipe"
+    rm -f "$work/pipe" || return 1
+    mkfifo "$work/pipe" || return 1
     "$z3" "$work/queries" >"$work/pipe" 2>&1 &
     engine=$!
     answers "$body" "$only" <"$work/pipe" || status=$?
@@ -186,12 +194,12 @@ instruction_controls() {
         status=0
         prove "$work/changed" "$start" >"$work/accepted" 2>"$work/refused" || status=$?
         case $kind:$status in
-            counterexample:0) echo "accepted changed instruction: $label" >&2; return 1 ;;
-            structural:0) echo "accepted malformed instruction: $label" >&2; return 1 ;;
+            counterexample:0) say "accepted changed instruction: $label"; return 1 ;;
+            structural:0) say "accepted malformed instruction: $label"; return 1 ;;
             counterexample:3) refuted="$refuted,\"$label\":$pc" ;;
             structural:1|structural:3)
                 if ! grep -Fq -- "$reason" "$work/refused"; then
-                    echo "unexpected failure for $label: $(cat "$work/refused")" >&2
+                    say "unexpected failure for $label: $(cat "$work/refused")"
                     return 1
                 fi
                 malformed="$malformed,\"$label\":$pc" ;;
@@ -217,12 +225,15 @@ certificate_readers() {
 }
 # Replay or produce the certificate of every path without splitting it.
 lrat_audit() {
-    local body=$1 folder=$2 start number end graph name records='' rejected='' item names=()
-    mkdir -p "$work/paths"
+    local body=$1 folder=$2 start number end graph name records='' rejected='' item seen names=()
+    mkdir -p "$work/paths" || return 1
     ask "$paths" formulas "$body" >"$work/formulas" || return 1
     while read -r start number end graph <&3; do
-        if [[ $start == refused ]]; then echo "$number $end $graph" | sed 's/ *$//' >&2; return 1; fi
-        printf '%s' "$graph" >"$work/paths/graph"
+        if [[ $start == refused ]]; then
+            printf '%s\n' "$number $end $graph" | sed 's/ *$//' >&2
+            return 1
+        fi
+        printf '%s' "$graph" >"$work/paths/graph" || return 1
         name=$start-$number-$end
         if [[ $end == -1 ]]; then name=$start-$number-return; fi
         ask "$PATH_FORMULAS" path "$work/paths/graph" >"$work/paths/problem.cnf" || return 1
@@ -231,18 +242,20 @@ lrat_audit() {
         else
             certificate "$work/paths/problem.cnf" --replay "$folder/$name" >"$work/paths/receipt" || return 1
         fi
-        item=$(cat "$work/paths/receipt")
+        item=$(cat "$work/paths/receipt") || return 1
         records="$records,[$start,$number,$end,${item#[}"
         names+=("$name")
         if [[ $changes && $start == 0 && $number == 0 ]]; then
             certificate "$work/paths/problem.cnf" --replay "$folder/$name" --mutations >"$work/paths/rejected" || return 1
-            rejected=$(cat "$work/paths/rejected")
+            rejected=$(cat "$work/paths/rejected") || return 1
         fi
     done 3<"$work/formulas"
-    printf '[%s,[%s]]' "$(ask "$paths" reached "$body")" "${records#,}" >"$work/paths/records"
+    # The status of a substitution in an argument would be lost.
+    seen=$(ask "$paths" reached "$body") || return 1
+    printf '[%s,[%s]]' "$seen" "${records#,}" >"$work/paths/records" || return 1
     ask "$PATH_FORMULAS" inventory "$body" "$work/paths/records" >"$work/paths/report" || return 1
     "$PATH_CONTROLS" inventory "$folder" "${names[@]}" >/dev/null 2>&1 || { echo 'unexpected proof data' >&2; return 1; }
-    item=$(cat "$work/paths/report")
+    item=$(cat "$work/paths/report") || return 1
     if [[ $changes ]]; then item="${item%\}},\"rejected\":$rejected}"; fi
     printf '%s' "$item"
 }
@@ -275,7 +288,7 @@ circuit_controls() {
 
 # Compare the independent row model with the Core interpreted by Makoto.
 row_formula() {
-    local name=$1 functions=$2 folder=$3 mode=project n total label rejected=''
+    local name=$1 functions=$2 folder=$3 mode=project n total label receipt sites rejected=''
     certificate_readers
     reader ADAPTIVE_ROWS adaptive_rows
     "$paths" row >"$work/reference"
@@ -302,8 +315,9 @@ row_formula() {
     ask "$PATH_FORMULAS" expression "$work/expression" >"$work/problem.cnf"
     if [[ $solver ]]; then set -- --produce "$folder" --cadical "$solver"; else set -- --replay "$folder"; fi
     certificate "$work/problem.cnf" "$@" >"$work/receipt"
-    printf '[%s,%s,[%s]]' "$(cat "$work/receipt")" "$("$paths" field "$work/projection" statements)" \
-        "${rejected#,}" >"$work/row"
+    receipt=$(cat "$work/receipt")
+    sites=$("$paths" field "$work/projection" statements)
+    printf '[%s,%s,[%s]]' "$receipt" "$sites" "${rejected#,}" >"$work/row"
     "$paths" spaced "$work/row"
 }
 
@@ -332,25 +346,29 @@ sample_graph() {
             outcomes="$outcomes,$text"
         done
     fi
-    printf '[%s,[%s]]' "$(cat "$work/shared")" "${outcomes#,}" >"$work/sample"
+    text=$(cat "$work/shared")
+    printf '[%s,[%s]]' "$text" "${outcomes#,}" >"$work/sample"
     "$paths" spaced "$work/sample"
 }
 
 observations() {
-    local body=$1 version
+    local body=$1 version part
     if [[ $lrat ]]; then certificate_readers; fi
     timeout=0
     if [[ ${#seconds} -lt 9 && $seconds != -* ]]; then timeout=$((10#$seconds*1000)); fi
     prove "$body" all >"$work/proved" || exit 1
     version=$("$z3" -version | awk '{ print $3 }')
-    printf '{"batch":%s' "$("$paths" report "$body" "$version")" >"$work/observed"
+    part=$("$paths" report "$body" "$version")
+    printf '{"batch":%s' "$part" >"$work/observed"
     if [[ $changes ]]; then
         instruction_controls "$body" >"$work/instruction-controls" || exit 1
-        printf ',"controls":%s' "$(cat "$work/instruction-controls")" >>"$work/observed"
+        part=$(cat "$work/instruction-controls")
+        printf ',"controls":%s' "$part" >>"$work/observed"
     fi
     if [[ $lrat ]]; then
         lrat_audit "$body" "$lrat" >"$work/audit" || exit 1
-        printf ',"lrat":%s' "$(cat "$work/audit")" >>"$work/observed"
+        part=$(cat "$work/audit")
+        printf ',"lrat":%s' "$part" >>"$work/observed"
     fi
     printf '}' >>"$work/observed"
     "$paths" spaced "$work/observed"
@@ -368,7 +386,8 @@ case $command in
     image)
         # The body must be one of the pinned bodies of the caller links.
         pins=$here/timed_closure/caller-links.json
-        [[ $(digest "$pins") == 13b81faf4fec2db64c150ccc876f300b9ffdde036918b2ca7847330388659cb7 ]] ||
+        found=$(digest "$pins")
+        [[ $found == 13b81faf4fec2db64c150ccc876f300b9ffdde036918b2ca7847330388659cb7 ]] ||
             die 'changed adaptive caller pins'
         "$paths" field "$pins" bodies >"$work/bodies"
         bash "$here/batch_image.sh" body "$image" >"$work/body"

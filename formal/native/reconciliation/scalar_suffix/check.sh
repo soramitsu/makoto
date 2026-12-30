@@ -5,6 +5,8 @@
 # with both addresses and the driver name. run.sh takes them from a pinned
 # image. The report goes to standard output. Nothing here runs the code.
 set -eu
+# Outside POSIX mode bash clears errexit inside a command substitution.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() { echo 'usage: check.sh access|result|selector DIRECTORY [--mutations]' >&2; exit 2; }
 stop() { echo "$1" >&2; exit 1; }
 test "$#" -ge 2 && test "$#" -le 3 || usage
@@ -30,7 +32,7 @@ solved() {
 # vector_checks owns the registers of the straight code, and path_schedule
 # decides which comparison each summand belongs to.
 fragment() {
-    state=$(cat "$1.state")
+    state=$(cat "$1.state") || return 1
     if "$checks" selector <"$1.wire" >"$dir/bound" 2>"$dir/said"; then
         cmp -s "$1.replies" "$dir/bound" || { echo 'incomplete selector'; return; }
         if test "$state" = stopped; then echo 'incomplete selector'; return; fi

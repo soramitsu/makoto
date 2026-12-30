@@ -2,6 +2,8 @@
 # Compare the path graphs, the control table and the refusals with those
 # of the retired engine. Then check how the host treats solver answers.
 set -euo pipefail
+# This script uses <( ), which bash 3.2 refuses in POSIX mode. So errexit
+# is off inside $( ), and every step of such a function returns its failure.
 here=$(cd "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 # Bash 3.2 leaves an EXIT trap with status 0 after a failed ${name:?}.
@@ -11,7 +13,7 @@ trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finishe
 trap 'exit 1' HUP INT TERM
 build() {
     sh "$here/../../selfhost.sh" --ordinary \
-        "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/../$1" "$dir/$1" >&2
+        "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/../$1" "$dir/$1" >&2 || return 1
     echo "$dir/$1"
 }
 BATCH_PATHS=${BATCH_PATHS:-$(build batch_paths)}
@@ -26,7 +28,8 @@ digest() {
     fi
 }
 same() {
-    if [[ $1 != "$2" ]]; then echo "$3: expected $1, got $2" >&2; exit 1; fi
+    # Two failed commands would both give an empty text or null.
+    if [[ ! $1 || $1 == null || $1 != "$2" ]]; then echo "$3: expected $1, got $2" >&2; exit 1; fi
 }
 refuse() {
     local reason=$1 status=0

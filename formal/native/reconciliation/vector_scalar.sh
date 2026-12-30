@@ -7,6 +7,8 @@
 # image is data. Z3 answers through solver_terms, and nothing here runs
 # the code under test.
 set -eu
+# Outside POSIX mode bash clears errexit inside a command substitution.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() { sed -n '3,5s/^# *//p' "$0" >&2; exit 2; }
 stop() { echo "$1" >&2; exit 1; }
 suite=access image='' kind='' edits='' controls='' root=''
