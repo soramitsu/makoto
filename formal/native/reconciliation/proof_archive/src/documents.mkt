@@ -1,0 +1,51 @@
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_text::compact;
+use std::json_value::encoded;
+use std::json_pointer::resolve;
+
+pub fn serialized(data: &[u8], pretty: bool) -> Option<Vec<u8>> {
+    let sorted = std::json_order::sorted_ascii(&data)?;
+    let mut out = writer();
+    if pretty {
+        let text = std::json_text::indented(&sorted,2)?;
+        put(&mut out,&text);
+    } else { put(&mut out,&sorted); }
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+pub fn select(mode: &[u8], data: &[u8], pointer: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&data)?;
+    let at = resolve(&doc,0,&pointer)?;
+    if equal(&mode,b"get") { return encoded(&doc,at); }
+    if equal(&mode,b"text") { return std::json_value::string(&doc,at); }
+    if equal(&mode,b"count") {
+        let n = std::json::count(&doc,at)?;
+        let mut out = writer();
+        number(&mut out,n as u64);
+        return finish(out);
+    }
+    None
+}
+
+pub fn lines(data: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&data)?;
+    let rows = std::json_value::array_offsets(&doc,0)?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let text = std::json_value::string(&doc,rows[i])?;
+        if text.len() == 0 { return Some(vec_new()); }
+        for j in 0usize..text.len() {
+            if j >= text.len() { return None; }
+            if text[j] == 10 || text[j] == 13 { return Some(vec_new()); }
+        }
+        put(&mut out,&text);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
