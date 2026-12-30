@@ -1,4 +1,5 @@
 use std::byte_index::Key;
+use std::byte_index::compare;
 use std::byte_index::sort_unique;
 use std::bytes::append;
 use std::bytes::equal;
@@ -13,7 +14,8 @@ pub fn size(p: &Pool) -> usize {
 
 // Keep tiny pools allocation-light. Larger tables use linear probing at
 // most half full. The hash selects the first candidate only. Every hit
-// still compares the entire key, including its length.
+// still compares the entire key, including its length. Anyone can compute
+// this hash, so crowded limits the slots that chosen keys can fill in a row.
 fn home(key: &[u8], n: usize) -> usize {
     if n == 0 { return 0; }
     let mut h = 14695981039346656037u64;
@@ -39,6 +41,154 @@ fn slot(table: &[usize], key: &[u8], bytes: &[u8], ends: &[usize]) -> Option<usi
     None
 }
 
+// With half of the slots free, 256 occupied neighbors do not arise by
+// chance. Such a table has at least 513 slots, so the two walks are disjoint.
+fn crowded(table: &[usize], at: usize) -> bool {
+    let n = table.len();
+    if n <= 512 || at >= n { return false; }
+    let mut run = 1usize;
+    let mut i = at;
+    for j in 0usize..256 {
+        i = if i + 1 == n { 0usize } else { i + 1 };
+        if i >= n || table[i] == 0 { break; }
+        run += 1;
+    }
+    i = at;
+    for j in 0usize..256 {
+        i = if i == 0 { n - 1 } else { i - 1 };
+        if i >= n || table[i] == 0 { break; }
+        run += 1;
+    }
+    run > 256
+}
+
+// Crafted keys replace the hash table by sorted runs of entry numbers.
+// There is one number per entry, whereas a hash table has more slots than
+// entries. The run lengths are the powers of two that add up to the size,
+// largest first. A lookup searches each run, and an insertion merges runs
+// of equal length, so neither depends on the hash.
+fn sorted_runs(p: &Pool) -> bool {
+    p.ends.len() > 0 && p.slots.len() == p.ends.len()
+}
+
+fn sort_entries(p: &Pool) -> Option<Vec<usize>> uses alloc {
+    let ids = ordered(&p)?;
+    let mut runs: Vec<usize> = vec_new();
+    let room = vec_try_reserve(&mut runs, ids.len());
+    if !room { return None; }
+    for i in 0usize..ids.len() {
+        if i >= ids.len() || ids[i] >= p.ends.len() || runs.len() >= vec_capacity(&runs) { return None; }
+        vec_push(&mut runs, ids[i] + 1);
+    }
+    if runs.len() != p.ends.len() { return None; }
+    Some(runs)
+}
+
+fn span(bytes: &[u8], ends: &[usize], id: usize) -> [usize;2]
+    ensures result[0] <= result[1] && result[1] <= bytes.len()
+{
+    if id == 0 || id > ends.len() { return [0, 0]; }
+    let last = ends[id-1];
+    let first = if id > 1 { ends[id-2] } else { 0usize };
+    if first > last || last > bytes.len() { return [0, 0]; }
+    [first, last]
+}
+
+fn search(runs: &[usize], key: &[u8], bytes: &[u8], ends: &[usize]) -> Option<usize> {
+    let mut from = 0usize;
+    while from < runs.len()
+        decreases runs.len() - from
+    {
+        let mut size = 1usize;
+        while size <= (runs.len() - from) / 2
+            invariant 1 <= size && size <= runs.len() - from
+            decreases runs.len() - size
+        {
+            size = size * 2;
+        }
+        let stop = from + size;
+        let mut low = from;
+        let mut high = stop;
+        while low < high
+            invariant low <= high && high <= runs.len()
+            decreases high - low
+        {
+            let mid = low + (high - low) / 2;
+            let row = span(&bytes, &ends, runs[mid]);
+            let way = compare(&key, &bytes[row[0]..row[1]]);
+            if way == 0 { return Some(runs[mid]); }
+            if way > 0 { low = mid + 1; } else { high = mid; }
+        }
+        from = stop;
+    }
+    None
+}
+
+// Merge the last two runs of length size. The spare holds the first one.
+fn merge(runs: &mut [usize], spare: &mut [usize], size: usize, bytes: &[u8], ends: &[usize]) {
+    let n = runs.len();
+    if size > spare.len() || size > n / 2 { return; }
+    let first = n - 2 * size;
+    for k in 0usize..size { spare[k] = runs[first + k]; }
+    let mut i = 0usize;
+    let mut j = n - size;
+    for at in first..n {
+        if i >= size { break; }
+        let id = spare[i];
+        let a = span(&bytes, &ends, id);
+        let mut later = false;
+        if j < n {
+            let b = span(&bytes, &ends, runs[j]);
+            later = compare(&bytes[a[0]..a[1]], &bytes[b[0]..b[1]]) > 0;
+        }
+        if later && j < n {
+            runs[at] = runs[j];
+            j += 1;
+        } else {
+            runs[at] = id;
+            i += 1;
+        }
+    }
+}
+
+// Reserve every buffer before the pool changes. The new entry merges with
+// one run for each trailing one bit in the previous number of entries.
+fn add_sorted(p: &mut Pool, key: &[u8]) -> bool uses alloc {
+    let id = p.ends.len();
+    if id == usize::MAX { return false; }
+    let mut half = 0usize;
+    let mut size = 1usize;
+    while size <= id && (id + 1) % (2 * size) == 0
+        decreases id + 1 - half
+    {
+        half = size;
+        size = size * 2;
+    }
+    let mut spare: Vec<usize> = vec_new();
+    let space = vec_try_reserve(&mut spare, half);
+    if !space { return false; }
+    for k in 0usize..half {
+        if spare.len() >= vec_capacity(&spare) { return false; }
+        vec_push(&mut spare, 0);
+    }
+    let ok = vec_try_reserve(&mut p.ends, 1);
+    let more = vec_try_reserve(&mut p.slots, 1);
+    let room = vec_try_reserve(&mut p.bytes, key.len());
+    if !ok || !more || !room { return false; }
+    vec_extend_from_slice(&mut p.bytes, &key);
+    let end = p.bytes.len();
+    vec_push(&mut p.ends, end);
+    vec_push(&mut p.slots, id + 1);
+    size = 1;
+    while size <= half
+        decreases id + 1 - size
+    {
+        merge(&mut p.slots, &mut spare, size, &p.bytes, &p.ends);
+        size = size * 2;
+    }
+    true
+}
+
 fn rehash(p: &Pool) -> Option<Vec<usize>> uses alloc {
     let n = p.ends.len();
     if n == 0 || n > 4611686018427387903usize { return None; }
@@ -58,6 +208,7 @@ fn rehash(p: &Pool) -> Option<Vec<usize>> uses alloc {
         if first > last || last > p.bytes.len() { return None; }
         let at = slot(&table, &p.bytes[first..last], &p.bytes, &p.ends)?;
         if at >= table.len() || table[at] != 0 { return None; }
+        if crowded(&table, at) { return sort_entries(&p); }
         table[at] = i + 1;
         first = last;
     }
@@ -65,6 +216,11 @@ fn rehash(p: &Pool) -> Option<Vec<usize>> uses alloc {
 }
 
 pub fn locate(p: &Pool, key: &[u8]) -> Option<usize> {
+    if sorted_runs(&p) {
+        let id = search(&p.slots, &key, &p.bytes, &p.ends)?;
+        if id == 0 || id > p.ends.len() { return None; }
+        return Some(id-1);
+    }
     if p.slots.len() > 0 {
         let at = slot(&p.slots, &key, &p.bytes, &p.ends)?;
         if at >= p.slots.len() { return None; }
@@ -92,13 +248,24 @@ pub fn intern(p: &mut Pool, key: &[u8]) -> Option<usize> {
         None => (),
     }
     let id = p.ends.len();
-    if id >= 8 && id >= p.slots.len()/2 {
+    if !sorted_runs(&p) && id >= 8 && id >= p.slots.len()/2 {
         let fresh = rehash(&p)?;
         p.slots = fresh;
     }
-    let at = if p.slots.len() == 0 { 0usize }
-             else { slot(&p.slots, &key, &p.bytes, &p.ends)? };
-    if p.slots.len() != 0 && (at >= p.slots.len() || p.slots[at] != 0) { return None; }
+    let mut at = 0usize;
+    if !sorted_runs(&p) && p.slots.len() != 0 {
+        at = slot(&p.slots, &key, &p.bytes, &p.ends)?;
+        if at >= p.slots.len() || p.slots[at] != 0 { return None; }
+        if crowded(&p.slots, at) {
+            let runs = sort_entries(&p)?;
+            p.slots = runs;
+        }
+    }
+    if sorted_runs(&p) {
+        let added = add_sorted(&mut p, &key);
+        if !added { return None; }
+        return Some(id);
+    }
     let ok = vec_try_reserve(&mut p.ends, 1);
     if !ok { return None; }
     let room = vec_try_reserve(&mut p.bytes, key.len());
