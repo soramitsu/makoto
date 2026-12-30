@@ -55,6 +55,22 @@ reconstructs the delegated scope with the independent host serializer.
 Qualification compares the external pin again with the Makoto policy
 reader.
 
+The Ubuntu refinement job also uses the self-hosted driver for
+[provider cases](provider_cases/test.sh) and [SDK cases](sdk_cases/test.sh).
+These two scripts take the built executable as an argument. With Clang,
+the pinned Lean distribution and `leanchecker` on the path, run the
+following loop in the same subshell after preparing the driver.
+
+```sh
+for observer in provider_cases sdk_cases; do
+  package="formal/native/windows/$observer"
+  sh formal/native/selfhost.sh "$MAKOTO_DRIVER" "$package" "$work/$observer"
+  sh "$package/test.sh" "$work/$observer"
+done
+```
+
+Both native Windows jobs still use the PowerShell entry points.
+
 ## Reproduce locally
 
 From a native Windows checkout, use Clang and LLD 20.1.8 at the Windows

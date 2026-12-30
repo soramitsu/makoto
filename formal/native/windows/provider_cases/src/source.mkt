@@ -84,9 +84,9 @@ fn schedule(c: &[u8], lean: &[u8], argon: bool) -> Option<()> uses alloc {
     Some(())
 }
 
-fn register(out: &mut Writer, seen: &[bool;4], name: u8) -> Option<()> uses alloc {
-    if name < 97 || name > 100 { return None; }
-    if !seen[(name-97) as usize] { put(&mut out,b"q."); }
+fn register(out: &mut Writer, seen: &[u8], name: u8) -> Option<()> uses alloc {
+    if seen.len() != 4 || name < 97 || name > 100 { return None; }
+    if seen[(name-97) as usize] == 0 { put(&mut out,b"q."); }
     let byte = [name];
     put(&mut out,&byte);
     Some(())
@@ -94,9 +94,9 @@ fn register(out: &mut Writer, seen: &[bool;4], name: u8) -> Option<()> uses allo
 
 // Authenticate the punctuation of the macro along with the five register
 // positions. Each assignment changes which subsequent reads use q.
-fn update(out: &mut Writer, seen: &mut [bool;4], text: &[u8]) -> Option<()> uses alloc {
+fn update(out: &mut Writer, seen: &mut [u8], text: &[u8]) -> Option<()> uses alloc {
     let pattern = b"x[?] += x[?], x[?] = ROTATE((x[?] ^ x[?]), ";
-    if text.len() <= pattern.len() || pattern.len() != 43 { return None; }
+    if seen.len() != 4 || text.len() <= pattern.len() || pattern.len() != 43 { return None; }
     for i in 0usize..43 {
         if pattern[i] == 63 {
             if text[i] < 97 || text[i] > 100 { return None; }
@@ -113,14 +113,14 @@ fn update(out: &mut Writer, seen: &mut [bool;4], text: &[u8]) -> Option<()> uses
     register(&mut out,&seen,a)?;
     put(&mut out,b" + ");
     register(&mut out,&seen,text[10])?;
-    seen[(a-97) as usize] = true;
+    seen[(a-97) as usize] = 1;
     put(&mut out,b"\nlet ");
     put(&mut out,&text[16..17]);
     put(&mut out,b" := rot (");
     register(&mut out,&seen,text[31])?;
     put(&mut out,b" ^^^ ");
     register(&mut out,&seen,text[38])?;
-    seen[(d-97) as usize] = true;
+    seen[(d-97) as usize] = 1;
     put(&mut out,b") ");
     put(&mut out,&text[43..stop]);
     put(&mut out,b"\n");
@@ -130,7 +130,7 @@ fn update(out: &mut Writer, seen: &mut [bool;4], text: &[u8]) -> Option<()> uses
 fn quarter(c: &[u8], lean: &[u8]) -> Option<()> uses alloc {
     let macro = section(&c,b"#define QUARTERROUND",b"static void chacha20_core")?;
     let mut expected = writer();
-    let mut seen = [false;4];
+    let mut seen = [0u8;4];
     let mut at = 0usize;
     let mut n = 0usize;
     while at < macro.len() decreases macro.len()-at {

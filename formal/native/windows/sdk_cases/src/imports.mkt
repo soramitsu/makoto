@@ -32,10 +32,15 @@ pub fn symbol(text: &[u8]) -> bool {
     true
 }
 
-fn add(list: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()> uses alloc {
+fn contains(list: &[Vec<u8>], name: &[u8]) -> bool {
     for i in 0usize..list.len() {
-        if i >= list.len() || equal(&list[i],&name) { return None; }
+        if i < list.len() && equal(&list[i],&name) { return true; }
     }
+    false
+}
+
+fn add(list: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()> uses alloc {
+    if contains(&list,&name) { return None; }
     let ok = vec_try_reserve(&mut list,1);
     if !ok { return None; }
     let item = copy(&name)?;
@@ -140,24 +145,28 @@ pub fn services(dir: &[u8], sources: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
     let mut list: Vec<Vec<u8>> = vec_new();
     for k in 0usize..sources.len() {
         if k >= sources.len() { return None; }
-        let mut pos = 0usize;
-        while k < sources.len() && pos < sources[k].len()
-            decreases sources[k].len()-pos
-        {
-            let row = line(&sources[k],pos)?;
-            let ok = declared(&mut list,&sources[k][row.start..row.end]);
-            ok?;
-            pos = row.next;
-        }
+        let ok = declarations(&mut list,&sources[k]);
+        ok?;
     }
-    if list.len() != imports.len() { return None; }
-    for j in 0usize..imports.len() {
-        let mut found = false;
-        for k in 0usize..list.len() {
-            if j >= imports.len() || k >= list.len() { return None; }
-            if equal(&imports[j],&list[k]) { found = true; }
-        }
-        if !found { return None; }
-    }
+    if !covered(&imports,&list) { return None; }
     Some(imports)
+}
+
+fn covered(imports: &[Vec<u8>], list: &[Vec<u8>]) -> bool {
+    if list.len() != imports.len() { return false; }
+    for i in 0usize..imports.len() {
+        if i >= imports.len() || !contains(&list,&imports[i]) { return false; }
+    }
+    true
+}
+
+fn declarations(list: &mut Vec<Vec<u8>>, source_text: &[u8]) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    while pos < source_text.len() decreases source_text.len()-pos {
+        let row = line(&source_text,pos)?;
+        let ok = declared(&mut list,&source_text[row.start..row.end]);
+        ok?;
+        pos = row.next;
+    }
+    Some(())
 }
