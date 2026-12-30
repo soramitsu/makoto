@@ -38621,6 +38621,11 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapLapAllProbe.lean"`.
   It checked 65 exact runs, 325 cutoffs and seventeen rejected
   edits or exhausted searches, plus a trailing byte.
+* [The ranked task theorem](../formal/lean/audit/S1/HostFlowDynamicRankedRows.lean)
+  makes the same semantic reduction for a supplied phase order,
+  inferred phases and direct Ofuda replay. The task-levels audit
+  checks the equivalence for every accepted index list, including
+  empty and singleton results.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38660,8 +38665,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 16,443 declarations and 4,155 named conclusions
-in 1,365 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 16,449 declarations and 4,161 named conclusions
+in 1,366 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

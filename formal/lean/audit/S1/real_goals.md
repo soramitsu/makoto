@@ -5564,6 +5564,15 @@ run has a typed result and accounts for exactly the issued and
 incoming owners. Rejection must be a resource limit. Infinite
 iteration is still possible.
 
+[Semantic rows](HostFlowDynamicSelected.lean) require a
+definition model, the original ordered obligations and the
+exact remaining indices. [Ranked replay](HostFlowDynamicRankedRows.lean)
+uses the same theorem for a supplied recursive order, phase
+search, automatic synthesis and direct Ofuda replay. The sole
+remaining behavioral premise covers the returned indices,
+with safety for every caller budget and a totality threshold
+for each nonpartial entry.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
