@@ -5240,6 +5240,28 @@ no remaining entry. Echo retained only the parent at slot 10. The
 inspection can reject a program. Its success alone does not prove
 the public claims or cover arbitrary rules version 2 programs.
 
+[The raw projection](HostMixedShutdownJointBoundary.lean)
+covers the same ordinary task firings up to the first cooperative
+action. With all joint prefixes ready and an active listener, raw
+safety is equivalent to two further conditions along ordinary
+prefixes. No worker notification may be enabled and any state
+enabling a park must be raw-safe. [The negative control](HostMixedShutdownJointRawProbe.lean)
+reaches a notification after nine parent selections and three
+worker selections, before any park. [This refutes](HostMixedShutdownJointRejected.lean)
+the raw certificate for that policy under its receipt hypotheses.
+It concerns the modeled dispatcher.
+
+[The shutdown bound](HostMixedShutdownDrainReached.lean) counts
+remaining worker turns, the listener phase and stored wake credit.
+Under its layout, counter, clock and handoff hypotheses, successful
+schedules cannot run forever in the drain. [Before shutdown](HostMixedShutdownDrainLimit.lean)
+it suffices to bound listener selections on replays outside that
+region. [A decreasing rank](HostMixedShutdownDrainBudget.lean)
+gives an explicit inspection depth of `n + 5 * (n * worker.steps) + 11`
+for `n = rank v + 1`, assuming a slice of at least four and the
+checked duration layout and entry. A rank for the general listener
+and universal readiness still require proof.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

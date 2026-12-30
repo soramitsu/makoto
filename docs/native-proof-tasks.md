@@ -38212,6 +38212,7 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedShutdownCloseProbe HostMixedShutdownDecodeProbe \
     HostMixedShutdownRoundProbe \
     HostMixedShutdownJointProbe \
+    HostMixedShutdownJointRawProbe \
     HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe \
     HostWorkerSharedFrameProbe HostWorkerSharedParserProbe; do
@@ -38420,6 +38421,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   [The receipt theorem](../formal/lean/audit/S1/HostFlowDynamicGeneratedReceipt.lean)
   supplies it when a matching receipt verifies. The probe refused
   15 changed byte streams, five invalid roots and five false call laws.
+* [The shutdown bound](../formal/lean/audit/S1/HostMixedShutdownDrainBudget.lean)
+  reduces termination to listener turns before the verified drain.
+  The rank and readiness premises remain. [The raw driver probe](../formal/lean/audit/S1/HostMixedShutdownJointRawProbe.lean)
+  found an invalid worker selection after nine parent and three
+  worker turns with a pending notification. The earlier and
+  wrong-slot controls refused that witness. This is a counterexample
+  to the raw dispatcher in the model, before any parent wait.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38459,8 +38467,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 13,070 declarations and 3,356 named conclusions
-in 1,063 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 13,205 declarations and 3,406 named conclusions
+in 1,081 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
