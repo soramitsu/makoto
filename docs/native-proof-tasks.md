@@ -38616,6 +38616,11 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   at depth four, conditional on the loop counts. With the
   rounded reserve of 700,000,000,000,000 steps the same worker
   writes three times, increments once and retires.
+* [The all-budget loop probe](../formal/lean/audit/S1/HostHeapLapAllProbe.lean)
+  adds a depth cutoff at each input. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapLapAllProbe.lean"`.
+  It checked 65 exact runs, 325 cutoffs and seventeen rejected
+  edits or exhausted searches, plus a trailing byte.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38655,8 +38660,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 16,416 declarations and 4,145 named conclusions
-in 1,362 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 16,443 declarations and 4,155 named conclusions
+in 1,365 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

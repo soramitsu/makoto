@@ -5556,6 +5556,14 @@ at most one million receive rounds and 4,096 iterations per
 invocation of each inner frame, send, shift and scan loop.
 Those bounds still need justification from the data.
 
+[The bounded progress theorem](HostHeapLapProgress.lean) carries
+the prefix argument to arbitrary step, depth and fuel limits.
+[The entry theorem](HostHeapLapSafety.lean) checks declarations
+as well as the loop. With admissible arguments, every successful
+run has a typed result and accounts for exactly the issued and
+incoming owners. Rejection must be a resource limit. Infinite
+iteration is still possible.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
