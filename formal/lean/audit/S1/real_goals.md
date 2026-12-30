@@ -6393,6 +6393,28 @@ sent at most received. Both grow monotonically. The separate atomic
 counter is a residue of a nondecreasing natural count and can wrap.
 The proof does not describe reclamation after final exit.
 
+[The strict rule](HostTypedStrict.lean) applies an extra check to
+the actual field comparisons in the two Echo preconditions and three
+postconditions. [The callback](HostTypedStatsEntry.lean) returns the
+saturated and clamped values on every successful execution, including
+on an unordered pair. [The contract table](HostTypedStatsTable.lean)
+requires the comparison on entry and proves the corresponding
+postconditions on ordinary returns and task exits. A conversion
+outside the recognized cases makes this check fail. This stronger
+rule covers the gap in the original interpretation described below.
+
+[The oracle result](HostTypedStreamLimit.lean) considers any answer
+stream at fixed depth, independently of the contracts. At each step
+budget `k` the [result](HostTypedStreamResult.lean) depends on at most
+`8*k+3` replies. If every prefix stays live with sufficient steps, the
+amount spent at prefix length `n` satisfies `n ≤ 8*spent+2`. Every
+finite clock then fails on its first unpaid instruction. Otherwise
+there is a unique terminal state and an exact minimum step budget
+for it. [Both cursors](HostTypedStreamCursors.lean) agree up to
+erasure. Terminal states include faults, rejected operations and
+deadlocks. The control result alone neither classifies the actual
+Windows process nor equates this interpreter with the host service.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
