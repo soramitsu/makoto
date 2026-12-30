@@ -36,7 +36,7 @@ theorem installed (ok : Counter.checked p = true)
   have caller : Profiles.caller a := ⟨awake.1,awake.2.1⟩
   simp only [serviceAt,adapted,if_pos (And.intro caller depth)]
   rw [Profiles.installed prior a caller depth]
-  exact tasksIff (req := actual a o tape) (service := fromPolicy pick a)
+  exact tasksIff (mode := .recorded) (req := actual a o tape) (service := fromPolicy pick a)
     (level := 3) (worker := worker) (minimum := minimum) ok awake.1 wide rfl
 
 def Cases (pick : Profiles.Policy) (bs : List UInt8) (p : Schema.Program) (base : Drivers) : Prop :=

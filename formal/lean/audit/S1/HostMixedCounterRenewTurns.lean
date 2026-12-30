@@ -13,7 +13,7 @@ namespace Reader.Limit.Decision.FirstWrap.Counter.Renew
 open Offset.Alone
 open HostReserve.VC.Package.Echo.Parent (emptyObs)
 open Mutex.Accept
-variable {p : Schema.Program} {f g w : Schema.Func}
+variable {mode : OptionStep.Mode} {p : Schema.Program} {f g w : Schema.Func}
     {req service : HostBox.Request emptyObs} {r : Sample emptyObs} {x : Second emptyObs}
     {q : Plan} {addr : Int} {cap : Nat} {y : Trial emptyObs} {j : Constructor.Request}
     {minimum slice level n k : Nat} {worker b u : Raw.Budget} {o : Heap.Oracle}
@@ -44,7 +44,7 @@ theorem turns (h : Context p req r x q addr cap) (shape : Layout p r x q g w)
     let z := reference req service r x q y
     let a := start p z r x q addr y j
     let t := before p z r x q addr y j
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     let m := machine p req.budget req.oracle d
     Offset.Alone.Safe m (.running t) ↔ Offset.Alone.Safe m (.running (finish p z a t)) := by
   intro z a t d m

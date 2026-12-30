@@ -38006,10 +38006,18 @@ including loops with a checked decreasing measure.
 uses published answers or replayed receipts for these bodies.
 The same probe matched the 23 questions of Echo slot 5 and the
 eight of Crypto slot 7. A relocated wrapper passed and eight
-changes failed. Before applying the package-specific proofs,
-**17 allocation rows** at one cursor and **Echo slot 10** at
-every cursor remain. A general proof still needs rules for those
-rows.
+changes failed. This left 17 allocation rows at one cursor.
+
+[The call rule](../formal/lean/audit/S1/HostFlowDynamicCalls.lean)
+uses the published questions of both a host caller and an ordinary
+leaf. It covers shared byte ranges and pairs of values.
+[The reduction](../formal/lean/audit/S1/HostFlowDynamicCallRows.lean)
+matched eight additional questions in TLS slot 6 and Echo slots
+8 and 9. Their callees are already in the ordinary subset. Each
+relocated caller passed and all 15 changes to the leaf or its
+index failed. Before applying the package-specific proofs,
+**14 allocation rows** at one cursor and **Echo slot 10** at
+every cursor remain.
 
 The [ordinary rule](../formal/lean/audit/S1/HostFlowDynamicRegular.lean)
 derives [uniform execution](../formal/lean/audit/S1/HostFlowDynamicExecution.lean)
@@ -38044,7 +38052,9 @@ program.
 export LEAN_PATH=/tmp/s1-task-levels
 for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedShallowProbe HostMixedShallowWrapProbe HostMixedWrapClockProbe \
-    HostMixedCounterProbe HostMixedCounterRenewProbe HostMixedWrapRenewProbe HostMixedCapacityProbe HostMixedLocalProbe \
+    HostMixedCounterProbe HostMixedCounterRenewProbe HostMixedWrapRenewProbe HostMixedCounterConfiguredProbe \
+    HostMixedListenMinimumProbe HostMixedCapacityProbe HostMixedCapacityRoutesProbe \
+    HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe \
     HostWorkerSharedFrameProbe HostWorkerSharedParserProbe; do
   lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
@@ -38110,6 +38120,25 @@ done
   rejected 14 source changes and 18 short budgets. The configured
   scheduler reached seven shared copies. The fixed-clock model
   reached only one because six setups finished after tick 38.
+* [The entry bound](../formal/lean/audit/S1/HostMixedListenMinimum.lean)
+  is 28 ticks before allocation and 38 after two grants. Four
+  exact and five delayed arrivals passed. The probe rejected
+  nine short clocks, fourteen early returns, three absent
+  bodies and three excessive bounds.
+* [The configured policy](../formal/lean/audit/S1/HostMixedCounterConfigured.lean)
+  covers all tapes at the empty observation with at least three
+  frames. In 240 tests with opposing policies it checked 180
+  refusals, both alternatives on 60 grants and twelve separate
+  negative descriptors.
+* [The retry theorem](../formal/lean/audit/S1/HostMixedCapacityConfigured.lean)
+  needs a slice of at least seven ticks. It covers unbounded
+  sequences of retries without assuming eventual success.
+  The probe checked twelve waiter turns, 102 retries, 24
+  successful accepts and 48 fork outcomes. Twelve short waiter
+  turns hit their limit. On 126 short reads and 24 short launches
+  the underlying service took over. The obligations for those
+  fallback actions, both scheduled outcomes, depth two and the
+  other observations remain open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38149,8 +38178,8 @@ done
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 10,574 declarations and 2,634 named conclusions
-in 806 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 10,753 declarations and 2,681 named conclusions
+in 823 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

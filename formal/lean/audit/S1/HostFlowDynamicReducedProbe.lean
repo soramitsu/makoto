@@ -1,4 +1,4 @@
-import HostFlowDynamicLoopRows
+import HostFlowDynamicCallRows
 
 /-! Search for ordinary parts independently. The proof rechecks the
     complete part against the original package and first-choice rows.
@@ -17,6 +17,28 @@ private def shrink (p : Schema.Program) : Nat → List Nat → List Nat
     let left := ids.filter fun i => q.fns[i]?.any fun f =>
       Calls.function handed q f && equalRows p q f
     if ids == left then ids else shrink p n left
+
+private def matchesRow (t : CellStep.Constructor.Entry.Dispatch.Rules.Levels.Coverage.Transcript.ServiceRows.Packet)
+    (i : Nat) (gs : List Obligation) : Bool :=
+  letI : DecidableEq Obligation := fun a b => by
+    cases a
+    cases b
+    rw [Obligation.mk.injEq]
+    infer_instance
+  (t.functions.find? (fun x => x.1 == i)).any fun x => decide (gs = x.2)
+
+private def callControls (p : Schema.Program) (i j : Nat) : IO Unit := do
+  let some f := p.fns[i]? | bad "missing caller"
+  let some g := p.fns[j]? | bad "missing leaf"
+  let some code := f.body | bad "missing body"
+  let leafEdits := [{g with body := none},{g with mayDiverge := true},
+    {g with params := g.params.dropLast},{g with body := some code}]
+  for leaf in leafEdits do
+    let q := {p with fns := p.fns.set j leaf}
+    if Split.CallsToLeaf.found q i then bad "accepted changed leaf"
+  let other := {p with fns := p.fns ++ [g,{f with name := ⟨"other","caller"⟩}]}
+  if Split.CallsToLeaf.inspect other i p.fns.length then bad "accepted wrong callee index"
+  unless Split.CallsToLeaf.inspect other (p.fns.length+1) j do bad "refused relocated caller"
 
 private def controls (p : Schema.Program) (i : Nat) : IO Unit := do
   let some f := p.fns[i]? | bad "no shared entry"
@@ -68,6 +90,7 @@ def main (args : List String) : IO Unit := do
   let mut questions := 0
   let mut selectedRest := 0
   let mut localGoals := 0
+  let mut callGoals := 0
   for name in ["files","gate","crypto","tls","echo"] do
     let bs := (← IO.FS.readBinFile (dir ++ "/" ++ name ++ ".json")).data.toList
     let observer := (← IO.FS.readBinFile (dir ++ "/" ++ name ++ ".ukehi")).data.toList
@@ -79,22 +102,31 @@ def main (args : List String) : IO Unit := do
     let parts := [kept]
     unless Split.valid p parts && Split.valid p (parts ++ parts) do bad "refused ordinary part"
     let raw := ids.filter (Split.shared p)
-    let alloc := selected.filter (Split.Loops.pending p parts)
+    let alloc := selected.filter (Split.CallsToLeaf.pending p parts)
     let matched := selected.filter (fun i => Split.openAt p parts i && (Split.Loops.inspect p i).isSome)
     unless matched == (if name == "crypto" then [7] else if name == "echo" then [5] else []) do
       bad "changed local host rules"
     for i in matched do
       let some (_,gs) := Split.Loops.inspect p i | bad "lost host obligations"
-      let some (_,published) := t.functions.find? (fun x => x.1 == i) | bad "no issued row"
-      letI : DecidableEq Obligation := fun a b => by
-        cases a
-        cases b
-        rw [Obligation.mk.injEq]
-        infer_instance
-      unless decide (gs = published) do bad "changed host questions"
+      unless matchesRow t i gs do bad "changed host questions"
       if name == "echo" then countdown p i else wrappers p i
       localGoals := localGoals + gs.length
-    let task := (remaining p selected).filter (Split.Loops.pending p parts)
+    let callers := selected.filter fun i =>
+      Split.Loops.pending p parts i && Split.CallsToLeaf.found p i
+    unless callers == (if name == "tls" then [6] else if name == "echo" then [8,9] else []) do
+      bad "unexpected caller list"
+    for i in callers do
+      let j := if name == "tls" then 5 else 17
+      unless Split.CallsToLeaf.inspect p i j && kept.contains j do bad "wrong leaf"
+      let some f := p.fns[i]? | bad "missing caller"
+      let some g := p.fns[j]? | bad "missing leaf"
+      let some qs := HostQuestions.walk p f none | bad "missing caller questions"
+      let some gs := Goal.goals p g | bad "missing ordinary questions"
+      unless matchesRow t i (qs.mergeSort Obligation.before) && matchesRow t j gs do
+        bad "wrong caller or leaf questions"
+      callGoals := callGoals + qs.length
+      callControls p i j
+    let task := (remaining p selected).filter (Split.CallsToLeaf.pending p parts)
     let echo := name == "echo"
     unless raw == (if echo then [7,14] else []) &&
         task == (if echo then [10] else []) do bad "unexpected entry classification"
@@ -104,12 +136,13 @@ def main (args : List String) : IO Unit := do
         unless selected.contains i && Split.openAt p [] i &&
             !Split.openAt p parts i do bad "lost ordinary row"
       else if Split.valid p ((i::kept)::parts) then bad "accepted unsupported addition"
-    unless kept.length + raw.length + matched.length + alloc.length + task.length == ids.length do
+    unless kept.length + raw.length + matched.length + callers.length + alloc.length + task.length == ids.length do
       bad "wrong partition"
     let count := (t.functions.filterMap (fun (i,qs) => if kept.contains i then some qs.length else none)).sum
     questions := questions + count
     ordinary := ordinary + kept.length
     selectedRest := selectedRest + alloc.length
-    IO.println s!"{name} ordinary {kept} ({count} goals), shared {raw}, local host {matched}, allocation {alloc}, mixed {task}"
+    IO.println s!"{name} ordinary {kept} ({count} goals), shared {raw}, local host {matched}, callers {callers}, allocation {alloc}, mixed {task}"
     (← IO.getStdout).flush
-  unless ordinary == 10 && questions == 131 && localGoals == 31 && selectedRest == 17 do bad "changed reduction"
+  unless ordinary == 10 && questions == 131 && localGoals == 31 &&
+      callGoals == 8 && selectedRest == 14 do bad "changed reduction"

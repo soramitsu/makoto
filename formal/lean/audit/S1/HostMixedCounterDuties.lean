@@ -12,7 +12,7 @@ namespace Reader.Limit.Decision.FirstWrap.Counter.Both
 open FirstWrap.Counter
 open Offset.Alone
 open HostReserve.VC.Package.Echo.Parent (emptyObs)
-variable {p : Schema.Program}
+variable {mode : OptionStep.Mode} {p : Schema.Program}
     {req : HostBox.Request emptyObs} {r : Sample emptyObs} {x : Second emptyObs}
     {q : Plan} {addr : Int} {cap : Nat} {y : Trial emptyObs} {j : Constructor.Request}
 
@@ -29,14 +29,14 @@ theorem reduces (h : Context p req r x q addr cap) (ok : Counter.checked p = tru
     (mk : make p req.budget (node req r x q addr y) = some j)
     (wide : 3 ≤ slice) (depth : req.budget.depth = service.budget.depth) :
     let a := node req r x q addr y
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     let m := machine p req.budget req.oracle d
     FirstWrap.pending p req d a j (code r x q) ↔
       required req service m a j (code r x q) := by
   intro a d m
   have opts := options ok
   have init := (after id mk d).trans (FirstWrap.advance h (sites h opts).1 id filled time mk d)
-  have second := FirstWrap.reduce (minimum := minimum) (worker := worker) (level := level)
+  have second := FirstWrap.reduce (minimum := minimum) (worker := worker) (mode := mode) (level := level)
     (service := service) h opts id filled time mk wide
   exact (init.trans second).symm.trans (schedule h ok id filled time mk wide depth)
 
@@ -50,12 +50,12 @@ def tasks (p : Schema.Program) (req service : HostBox.Request emptyObs) (d : Mut
 
 theorem tasksIff (ok : Counter.checked p = true) (id : req.fid = 10) (wide : 3 ≤ slice)
     (depth : req.budget.depth = service.budget.depth) :
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     FirstWrap.duties p req d ↔ tasks p req service d := by
   intro d
   constructor
   · intro safe r ran x parsed q addr cap h pos y fill fuel time j mk
-    exact (reduces (level := level) (worker := worker) (minimum := minimum)
+    exact (reduces (mode := mode) (level := level) (worker := worker) (minimum := minimum)
       h ok id fill time mk wide depth).mp (safe r ran x parsed q addr cap h pos y fill fuel time j mk)
   intro safe r ran x parsed q addr cap h pos y fill fuel time j mk
   exact (reduces h ok id fill time mk wide depth).mpr (safe r ran x parsed q addr cap h pos y fill fuel time j mk)

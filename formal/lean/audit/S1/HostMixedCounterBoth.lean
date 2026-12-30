@@ -14,7 +14,7 @@ namespace Reader.Limit.Decision.FirstWrap.Counter.Both
 open FirstWrap.Counter
 open Offset.Alone
 open HostReserve.VC.Package.Echo.Parent (emptyObs)
-variable {p : Schema.Program}
+variable {mode : OptionStep.Mode} {p : Schema.Program}
     {req : HostBox.Request emptyObs} {r : Sample emptyObs} {x : Second emptyObs}
     {q : Plan} {addr : Int} {cap : Nat} {y : Trial emptyObs} {j : Constructor.Request}
 
@@ -36,7 +36,7 @@ theorem schedule (h : Context p req r x q addr cap) (ok : Counter.checked p = tr
     (mk : make p req.budget (node req r x q addr y) = some j)
     (wide : 3 ≤ slice) (depth : req.budget.depth = service.budget.depth) :
     let v := node req r x q addr y
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     let m := machine p req.budget req.oracle d
     Runtime p req d (.handoff v) ↔ required req service m v j (code r x q) := by
   intro v d m
@@ -44,7 +44,7 @@ theorem schedule (h : Context p req r x q addr cap) (ok : Counter.checked p = tr
   obtain ⟨_,_,shape⟩ := layoutOK h ok
   have which := (FirstWrap.Renew.slot h shape.options filled time mk).1
   by_cases room : n+1 < req.budget.steps
-  · refine (twice (minimum := minimum) (worker := worker) (level := level)
+  · refine (twice (minimum := minimum) (worker := worker) (mode := mode) (level := level)
       h ok id filled room mk wide depth).trans ?_
     let z := Renew.reference req service r x q y
     have large : n+2+3+1 < z.budget.steps := Renew.clock req service n
@@ -61,7 +61,7 @@ theorem schedule (h : Context p req r x q addr cap) (ok : Counter.checked p = tr
   have seen : make p z.budget (node z r x q addr y) = some j :=
     (FirstWrap.Renew.funded mk time service).1
   have valid : Context p z r x q addr cap := FirstWrap.Renew.context h service n
-  refine (FirstWrap.Renew.scheduled (minimum := minimum) (worker := worker) (level := level)
+  refine (FirstWrap.Renew.scheduled (minimum := minimum) (worker := worker) (mode := mode) (level := level)
     h ok id filled time (Nat.le_of_not_gt room) mk wide depth).trans ?_
   have paid : ¬ v.ctrl.ticks+1 < req.budget.steps := room
   have short : ¬ v.ctrl.ticks+6 < req.budget.steps := by omega
@@ -71,7 +71,7 @@ theorem schedule (h : Context p req r x q addr cap) (ok : Counter.checked p = tr
   rw [first]
   apply forall_congr'
   intro _
-  refine (settled (service := service) (minimum := minimum) (worker := worker) (level := level)
+  refine (settled (service := service) (minimum := minimum) (worker := worker) (mode := mode) (level := level)
     valid shape filled seen which large wide req.budget req.oracle).trans ?_
   dsimp only
   rw [second,concrete seen which (by change n+1 < z.budget.steps;omega) d]

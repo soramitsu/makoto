@@ -13,14 +13,14 @@ set_option maxRecDepth 8192
 namespace Reader.Limit.Decision.FirstWrap
 open Offset.Alone
 open HostReserve.VC.Package.Echo.Parent (emptyObs)
-variable {p : Schema.Program}
+variable {mode : OptionStep.Mode} {p : Schema.Program}
     {req : HostBox.Request emptyObs} {r : Sample emptyObs} {x : Second emptyObs}
     {q : Plan} {addr : Int} {cap : Nat} {y : Trial emptyObs} {j : Constructor.Request}
     {minimum slice level : Nat} {worker : Raw.Budget} {service : HostBox.Request emptyObs}
 
 abbrev serving (p : Schema.Program) (service : HostBox.Request emptyObs)
-    (level minimum slice : Nat) (worker : Raw.Budget) :=
-  Listener.listener p level minimum slice (Clock.renew p service minimum slice worker)
+    (level minimum slice : Nat) (worker : Raw.Budget) (mode : OptionStep.Mode := .recorded) :=
+  OptionStep.route p level minimum slice worker (Clock.renew p service minimum slice worker) mode
 
 theorem active (h : Context p req r x q addr cap) (ok : acceptsOption p = true)
     (filled : Filled p r x y) (room : (position r x q y).ticks+1 < req.budget.steps)
@@ -37,7 +37,7 @@ theorem scheduled (h : Context p req r x q addr cap) (ok : acceptsOption p = tru
     (mk : make p req.budget (node req r x q addr y) = some j) (wide : 3 ≤ slice) :
     let a := node req r x q addr y
     let n := a.ctrl.ticks+2
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     let m := machine p req.budget req.oracle d
     let u := publishedAt p req a j
     Runtime p req d (.handoff a) ↔
@@ -58,11 +58,11 @@ theorem scheduled (h : Context p req r x q addr cap) (ok : acceptsOption p = tru
   unfold action
   split at branch
   · rw [branch.1]
-    exact OptionStep.scheduled fit ctrl scan slots wide branch.1 (Nat.le_refl _)
+    exact OptionStep.scheduled (mode := mode) fit ctrl scan slots wide branch.1 (Nat.le_refl _)
       req.budget req.oracle service minimum level worker
   · obtain ⟨v,no,cost,_⟩ := branch
     rw [no]
-    exact OptionStep.scheduled fit ctrl scan slots wide no (by
+    exact OptionStep.scheduled (mode := mode) fit ctrl scan slots wide no (by
       change v.ctrl.ticks ≤ _
       rw [cost]
       exact Nat.le_succ _) req.budget req.oracle service minimum level worker

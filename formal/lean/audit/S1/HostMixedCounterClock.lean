@@ -13,7 +13,7 @@ set_option maxRecDepth 8192
 namespace Reader.Limit.Decision.FirstWrap.Counter
 open Offset.Alone
 open HostReserve.VC.Package.Echo.Parent (emptyObs)
-variable {p : Schema.Program}
+variable {mode : OptionStep.Mode} {p : Schema.Program}
     {req : HostBox.Request emptyObs} {r : Sample emptyObs} {x : Second emptyObs}
     {q : Plan} {addr : Int} {cap : Nat} {y : Trial emptyObs} {j : Constructor.Request}
 
@@ -34,7 +34,7 @@ theorem scheduled (h : Context p req r x q addr cap) (shape : Layout p r x q g w
     (time : (position r x q y).ticks+2+3+1 < req.budget.steps)
     (wide : 3 ≤ slice) (b : Raw.Budget) (o : Heap.Oracle) :
     let a := start p req r x q addr y j
-    let m := machine p b o (serving p service level minimum slice worker)
+    let m := machine p b o (serving p service level minimum slice worker mode)
     let u := output p req a
     let n := (position r x q y).ticks+2+3+2
     m.dispatch u = if req.oracle (req.next+1) then
@@ -51,12 +51,12 @@ theorem scheduled (h : Context p req r x q addr cap) (shape : Layout p r x q g w
   split
   next yes =>
     rw [if_pos yes] at branch
-    exact OptionStep.scheduled fit pos scan slots wide branch.1 (Nat.le_refl _)
+    exact OptionStep.scheduled (mode := mode) fit pos scan slots wide branch.1 (Nat.le_refl _)
       b o service minimum level worker
   next no =>
     rw [if_neg no] at branch
     obtain ⟨z,ran,_,cost,_⟩ := branch
-    exact OptionStep.scheduled fit pos scan slots wide ran (Nat.le_of_eq cost)
+    exact OptionStep.scheduled (mode := mode) fit pos scan slots wide ran (Nat.le_of_eq cost)
       b o service minimum level worker
 
 #print axioms single

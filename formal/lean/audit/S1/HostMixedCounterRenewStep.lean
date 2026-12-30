@@ -13,7 +13,7 @@ namespace Reader.Limit.Decision.FirstWrap.Counter.Renew
 open Offset.Alone
 open HostReserve.VC.Package.Echo.Parent (emptyObs)
 open Mutex.Accept
-variable {p : Schema.Program} {f g w : Schema.Func}
+variable {mode : OptionStep.Mode} {p : Schema.Program} {f g w : Schema.Func}
     {req service : HostBox.Request emptyObs} {r : Sample emptyObs} {x : Second emptyObs}
     {q : Plan} {addr : Int} {cap : Nat} {y : Trial emptyObs} {j : Constructor.Request}
     {minimum slice level n k : Nat} {worker b u : Raw.Budget} {o : Heap.Oracle}
@@ -45,7 +45,7 @@ theorem renewed (wide : 0 < slice) (minimum : Nat) (a : Mutex.Start) :
 
 theorem issued (mk : make p b a = some j) (off : Off a) (wide : 0 < slice)
     (depth : b.depth = req.budget.depth) (levelEq : req.budget.depth = service.budget.depth) :
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     (machine p req.budget req.oracle d).dispatch a =
       .newCell j.cell (registered p b a j) := by
   intro d
@@ -62,7 +62,7 @@ theorem wrapped {x : Constructor.Wrap} {ref : Heap.Oracle}
     (wrap : wrapper p b a = some x) (off : Off a) (wide : 0 < slice)
     (depth : b.depth = req.budget.depth) (levelEq : req.budget.depth = service.budget.depth)
     (bit : policy req service a = ref a.data.next) :
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     (machine p req.budget req.oracle d).dispatch a = .next (Constructor.result p b a x ref) := by
   intro d
   unfold policy at bit

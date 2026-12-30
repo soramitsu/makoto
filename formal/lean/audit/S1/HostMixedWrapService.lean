@@ -32,7 +32,7 @@ theorem installed (ok : acceptsOption p = true)
   have caller : Profiles.caller a := ⟨awake.1,awake.2.1⟩
   simp only [serviceAt,adapted,if_pos (And.intro caller depth)]
   rw [Profiles.installed prior a caller depth]
-  exact dutiesIff (req := actual a o tape) (service := actual a (Profiles.selected pick a) (inputsAt 1))
+  exact dutiesIff (mode := .recorded) (req := actual a o tape) (service := actual a (Profiles.selected pick a) (inputsAt 1))
     (level := 3) (worker := worker) (minimum := minimum) ok awake.1 (Nat.le_of_eq depth.symm) wide
 
 def Cases (bs : List UInt8) (p : Schema.Program) (base : Drivers) : Prop :=

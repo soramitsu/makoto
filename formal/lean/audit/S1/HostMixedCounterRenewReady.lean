@@ -13,7 +13,7 @@ namespace Reader.Limit.Decision.FirstWrap.Counter.Renew
 open Offset.Alone
 open HostReserve.VC.Package.Echo.Parent (emptyObs)
 open Mutex.Accept
-variable {p : Schema.Program} {f g w : Schema.Func}
+variable {mode : OptionStep.Mode} {p : Schema.Program} {f g w : Schema.Func}
     {req service : HostBox.Request emptyObs} {r : Sample emptyObs} {x : Second emptyObs}
     {q : Plan} {addr : Int} {cap : Nat} {y : Trial emptyObs} {j : Constructor.Request}
     {minimum slice level n k : Nat} {worker b u : Raw.Budget} {o : Heap.Oracle}
@@ -39,13 +39,13 @@ theorem scheduled (h : Context p req r x q addr cap) (ok : Counter.checked p = t
     let z := reference req service r x q y
     let a := start p z r x q addr y j
     let t := before p z r x q addr y j
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     let m := machine p req.budget req.oracle d
     Runtime p req d (.handoff (node req r x q addr y)) ↔
       (req.oracle req.next = true → Offset.Alone.Safe m (.running (finish p z a t))) := by
   intro z a t d m
   obtain ⟨_,_,shape⟩ := layoutOK h ok
-  have previous := FirstWrap.scheduled (service := service) (level := level)
+  have previous := FirstWrap.scheduled (service := service) (mode := mode) (level := level)
     (minimum := minimum) (worker := worker) h shape.options id filled room mk wide
   obtain ⟨_,seen,which,_⟩ := Decision.made h
     (FirstWrap.shape h (sites h shape.options).1).1 filled (by omega)

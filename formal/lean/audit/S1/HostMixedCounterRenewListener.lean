@@ -13,7 +13,7 @@ namespace Reader.Limit.Decision.FirstWrap.Counter.Renew
 open Offset.Alone
 open HostReserve.VC.Package.Echo.Parent (emptyObs)
 open Mutex.Accept
-variable {p : Schema.Program} {f g w : Schema.Func}
+variable {mode : OptionStep.Mode} {p : Schema.Program} {f g w : Schema.Func}
     {req service : HostBox.Request emptyObs} {r : Sample emptyObs} {x : Second emptyObs}
     {q : Plan} {addr : Int} {cap : Nat} {y : Trial emptyObs} {j : Constructor.Request}
     {minimum slice level n k : Nat} {worker b u : Raw.Budget} {o : Heap.Oracle}
@@ -68,14 +68,18 @@ theorem unpaid (short : b.steps ≤ a.ctrl.ticks) (d : Mutex.Machine) :
   simp [machine,driver,Constructor.fallback,mk,wrap]
 
 theorem delegated (off : Off a) (short : req.budget.steps ≤ a.ctrl.ticks) :
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     let input := Entry.recap service (Clock.allowedUntil minimum slice a)
     (machine p req.budget req.oracle d).dispatch a =
       (Clock.checkedMachine p input worker).dispatch a := by
   intro d _
   rw [unpaid short]
   unfold d serving
-  rw [bypass off]
+  have start : place Raw.machine a.ctrl.live.stack ≠ 25 := by
+    rcases off.1 with atPC | atPC <;> omega
+  have loop : place Raw.machine a.ctrl.live.stack ≠ 32 := by
+    rcases off.1 with atPC | atPC <;> omega
+  rw [OptionStep.routed mode (bypass off _) start loop off.2]
   rfl
 
 #print axioms initial

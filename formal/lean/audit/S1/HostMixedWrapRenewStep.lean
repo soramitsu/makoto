@@ -13,7 +13,7 @@ namespace Reader.Limit.Decision.FirstWrap.Renew
 open Offset.Alone
 open HostReserve.VC.Package.Echo.Parent (emptyObs)
 open Mutex.Accept
-variable {p : Schema.Program} {f g w : Schema.Func}
+variable {mode : OptionStep.Mode} {p : Schema.Program} {f g w : Schema.Func}
     {req service : HostBox.Request emptyObs} {r : Sample emptyObs} {x : Second emptyObs}
     {q : Plan} {addr : Int} {cap : Nat} {y : Trial emptyObs} {j : Constructor.Request}
     {minimum slice level n k : Nat} {worker b u : Raw.Budget} {o : Heap.Oracle}
@@ -25,7 +25,7 @@ theorem tableIff (h : Context p req r x q addr cap) (ok : acceptsOption p = true
     (mk : make p req.budget (node req r x q addr y) = some j) (wide : 0 < slice)
     (depth : req.budget.depth = service.budget.depth) :
     let z := reference req service (position r x q y).ticks
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     let m := machine p req.budget req.oracle d
     Offset.Alone.Safe m (.running (FirstWrap.resume p req (node req r x q addr y) j)) ↔
       Offset.Alone.Safe m (.running (FirstWrap.resume p z (node z r x q addr y) j)) := by
@@ -57,7 +57,7 @@ theorem optionIff (h : Context p req r x q addr cap) (ok : acceptsOption p = tru
     (mk : make p req.budget (node req r x q addr y) = some j) (wide : 3 ≤ slice)
     (b : Raw.Budget) (o : Heap.Oracle) :
     let a := node req r x q addr y
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     let m := machine p b o d
     Offset.Alone.Safe m (.running (FirstWrap.resume p req a j)) ↔
       (req.oracle req.next = true →
@@ -86,14 +86,14 @@ theorem optionIff (h : Context p req r x q addr cap) (ok : acceptsOption p = tru
   split at branch
   next grant =>
     have step : m.dispatch u = .next (Counter.start p req r x q addr y j) :=
-      OptionStep.scheduled fit ctrl scan slots wide branch.1 (Nat.le_refl _)
+      OptionStep.scheduled (mode := mode) fit ctrl scan slots wide branch.1 (Nat.le_refl _)
         b o service minimum level worker
     rw [step,imp_iff_right grant]
     rfl
   next deny =>
     obtain ⟨v,no,cost,_⟩ := branch
     have step : m.dispatch u = .ret (number 2 .U8) :=
-      OptionStep.scheduled fit ctrl scan slots wide no (by
+      OptionStep.scheduled (mode := mode) fit ctrl scan slots wide no (by
         change v.ctrl.ticks ≤ _
         rw [cost]
         exact Nat.le_succ _) b o service minimum level worker

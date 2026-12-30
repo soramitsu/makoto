@@ -13,7 +13,7 @@ namespace Reader.Limit.Decision.FirstWrap.Renew
 open Offset.Alone
 open HostReserve.VC.Package.Echo.Parent (emptyObs)
 open Mutex.Accept
-variable {p : Schema.Program} {f g w : Schema.Func}
+variable {mode : OptionStep.Mode} {p : Schema.Program} {f g w : Schema.Func}
     {req service : HostBox.Request emptyObs} {r : Sample emptyObs} {x : Second emptyObs}
     {q : Plan} {addr : Int} {cap : Nat} {y : Trial emptyObs} {j : Constructor.Request}
     {minimum slice level n k : Nat} {worker b u : Raw.Budget} {o : Heap.Oracle}
@@ -27,7 +27,7 @@ theorem turns (h : Context p req r x q addr cap) (shape : Counter.Layout p r x q
     let z := reference req service (position r x q y).ticks
     let a := Counter.start p z r x q addr y j
     let t := Counter.before p z r x q addr y j
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     let m := machine p req.budget req.oracle d
     Offset.Alone.Safe m (.running t) ↔ Offset.Alone.Safe m (.running (Counter.finish p z a t)) := by
   intro z a t d m
@@ -74,7 +74,7 @@ theorem scheduled (h : Context p req r x q addr cap) (ok : Counter.checked p = t
     let z := reference req service (position r x q y).ticks
     let a := Counter.start p z r x q addr y j
     let t := Counter.before p z r x q addr y j
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     let m := machine p req.budget req.oracle d
     Runtime p req d (.handoff (node req r x q addr y)) ↔
       (z.oracle z.next = true → Offset.Alone.Safe m (.running (Counter.finish p z a t))) := by
@@ -86,9 +86,9 @@ theorem scheduled (h : Context p req r x q addr cap) (ok : Counter.checked p = t
     clock req service (position r x q y).ticks
   have first := (after id mk d).trans
     (FirstWrap.advance h (sites h shape.options).1 id filled time mk d)
-  have second := tableIff (service := service) (level := level) (minimum := minimum)
+  have second := tableIff (service := service) (mode := mode) (level := level) (minimum := minimum)
     (worker := worker) h shape.options filled time short mk (by omega : 0 < slice) depth
-  have third := optionIff (service := service) (level := level) (minimum := minimum)
+  have third := optionIff (service := service) (mode := mode) (level := level) (minimum := minimum)
     (worker := worker) valid shape.options filled (by omega) seen wide req.budget req.oracle
   apply ((first.trans second).trans third).trans
   apply forall_congr'

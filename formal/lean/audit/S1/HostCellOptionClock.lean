@@ -1,4 +1,4 @@
-import HostCellOptionListener
+import HostCellOptionDispatch
 import HostTaskClockRenew
 
 /-! Show that the installed listener driver really executes the
@@ -51,18 +51,18 @@ theorem dispatch (ctrl : v.ctrl = frame code pc n) (check : scan k code pc = tru
     obtain ⟨clear,yes⟩ := slots
     simp [Clock.checkedTail,Clock.classify,caller,clean,clear,yes,taken,Clock.Decision.action]
 
-theorem scheduled (ok : Loaded p v) (ctrl : v.ctrl = frame code pc n) (check : scan k code pc = true)
+theorem scheduled {mode : Mode} (ok : Loaded p v) (ctrl : v.ctrl = frame code pc n) (check : scan k code pc = true)
     (slots : Present v k) (wide : 3 ≤ slice)
     (ran : unwrap p ⟨n+3,depth⟩ v k = some z) (endAt : z.1.ctrl.ticks ≤ n+3)
     (b : Raw.Budget) (o : Heap.Oracle) (service : HostBox.Request emptyObs)
     (minimum level : Nat) (worker : Raw.Budget) :
     let rest := Clock.renew p service minimum slice worker
-    let d := Listener.listener p level minimum slice rest
+    let d := route p level minimum slice worker rest mode
     (machine p b o d).dispatch v = Clock.finish z := by
   intro rest d
   rw [pass ctrl check]
   unfold d
-  rw [bypass ctrl check]
+  rw [atSwitch ctrl check mode]
   let input := Entry.recap service (Clock.allowedUntil minimum slice v)
   have time : n+3 ≤ input.budget.steps := by
     have le := (Clock.included v minimum slice).2

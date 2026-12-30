@@ -13,7 +13,7 @@ namespace Reader.Limit.Decision.FirstWrap.Renew
 open Offset.Alone
 open HostReserve.VC.Package.Echo.Parent (emptyObs)
 open Mutex.Accept
-variable {p : Schema.Program} {f g w : Schema.Func}
+variable {mode : OptionStep.Mode} {p : Schema.Program} {f g w : Schema.Func}
     {req service : HostBox.Request emptyObs} {r : Sample emptyObs} {x : Second emptyObs}
     {q : Plan} {addr : Int} {cap : Nat} {y : Trial emptyObs} {j : Constructor.Request}
     {minimum slice level n k : Nat} {worker b u : Raw.Budget} {o : Heap.Oracle}
@@ -43,13 +43,20 @@ theorem dispatch (wrap : wrapper p b a = some Constructor.Echo.mu)
     (short : req.budget.steps ≤ a.ctrl.ticks) (wide : 0 < slice)
     (depth : b.depth = service.budget.depth)
     (bit : service.oracle a.data.next = o a.data.next) :
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     (machine p req.budget req.oracle d).dispatch a =
       .next (Constructor.result p b a Constructor.Echo.mu o) := by
   intro d
   rw [Counter.Renew.unpaid short]
   unfold d serving
-  rw [bypass (Constructor.verified wrap).fetched]
+  have top := (Constructor.verified wrap).fetched
+  have read := Constructor.fetched top
+  have pos : Raw.Full.place Raw.machine a.ctrl.live.stack = 13 := read.site
+  have copy : sharedCopy a = false := by
+    obtain ⟨w,tail,loc,next,stack,site⟩ := read.reads
+    simp only [sharedCopy,stack,site]
+    rfl
+  rw [OptionStep.routed mode (bypass top _) (by omega) (by omega) copy]
   let input := Entry.recap service (Clock.allowedUntil minimum slice a)
   change (Clock.checkedMachine p input worker).dispatch a = _
   exact Counter.Renew.publish (u := input.budget) wrap depth
@@ -62,7 +69,7 @@ theorem publication (h : Context p req r x q addr cap) (ok : acceptsOption p = t
     (depth : req.budget.depth = service.budget.depth) :
     let z := reference req service (position r x q y).ticks
     let a := node z r x q addr y
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     (machine p req.budget req.oracle d).dispatch (registered p z.budget a j 1) =
       .next (publishedAt p z a j) := by
   intro z a d

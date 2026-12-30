@@ -2155,7 +2155,22 @@ Crypto's status wrapper. Removing the decreasing measure, allowing
 divergence and six changes to the wrapper all failed. Changing its
 name and moving it to another slot still passed. This reduces the
 19 allocation rows left by the ordinary subset to 17 at one cursor.
-The Echo parent row still needs a proof at every cursor.
+[The call rule](HostFlowDynamicCalls.lean) checks each caller
+together with its ordinary leaf. It recovers the unsorted host
+obligations from the published order and validates the ordinary
+questions in the same model. A borrowed byte slice uses a bound
+over the full admissible input domain. A pair of values uses the
+checked cost of the leaf's branches. Both bounds are independent
+of host replies. [The allocation proof](HostFlowDynamicCallRows.lean)
+accepts the published answers or replayed receipts.
+
+The probe matched the eight caller questions of TLS slot 6 and
+Echo slots 8 and 9. The two callees' questions were already counted
+in the ordinary subset. All three relocated callers passed. Removing
+the leaf body, allowing divergence, dropping a parameter, replacing
+the body with caller code or selecting a different slot failed for
+each call. There are 14 allocation rows left at one cursor. The
+Echo parent row still needs a proof at every cursor.
 
 [Closed host selections](HostFlowDynamicSelection.lean) covered
 68 of the 74 bodies, including 39 ordinary and 29 service bodies.
@@ -4847,6 +4862,28 @@ drivers separately. With nonempty configuration replies, the
 parent can arrive after tick 38. The fixed-clock model reported
 a limit there in six cases. The configured model reached the
 first shared copy on all seven inputs.
+
+[The minimum-cost proof](HostMixedListenMinimum.lean) derives a
+lower bound from successful executions of both readers and the
+statistics constructor. Their costs are at least eight, eight
+and three ticks. Main pays another nine, so both grants reach
+PC 17 at tick 38 or later. [The service selection proof](HostCellOptionDispatch.lean)
+excludes accidental listener dispatch at the two option switches
+and the constructor sites.
+
+[The configured receipt rule](HostMixedCapacityConfigured.lean)
+uses that lower bound and a service slice of at least seven ticks.
+It applies at the empty observation on every reply tape and every
+caller depth of at least three. The driver rebases the allocation
+cursor. Each refusal exits with status two. With both grants, the
+listener takes a separate current-task turn only at a positive
+limit. [Each failed accept](HostMixedCapacityRetry.lean) advances
+the clock, consumes one reply and keeps the cell table.
+[The reachable-state proof](HostMixedCapacitySafe.lean) works even
+when every accept is retried. The remaining duties cover a missed
+read or launch in the underlying service, both fork outcomes,
+depth two and the other observations. A successful launch alone
+does not establish safety after the fork.
 
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64

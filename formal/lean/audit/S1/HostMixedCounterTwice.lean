@@ -13,7 +13,7 @@ set_option maxRecDepth 8192
 namespace Reader.Limit.Decision.FirstWrap.Counter
 open Offset.Alone
 open HostReserve.VC.Package.Echo.Parent (emptyObs)
-variable {p : Schema.Program}
+variable {mode : OptionStep.Mode} {p : Schema.Program}
     {req : HostBox.Request emptyObs} {r : Sample emptyObs} {x : Second emptyObs}
     {q : Plan} {addr : Int} {cap : Nat} {y : Trial emptyObs} {j : Constructor.Request}
 
@@ -37,7 +37,7 @@ theorem twice (h : Context p req r x q addr cap) (ok : checked p = true)
     (room : (position r x q y).ticks+1 < req.budget.steps)
     (mk : make p req.budget (node req r x q addr y) = some j)
     (wide : 3 ≤ slice) (depth : req.budget.depth = service.budget.depth) :
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     Runtime p req d (.handoff (node req r x q addr y)) ↔
       suffix p req service d r x q addr y j := by
   intro d
@@ -45,12 +45,12 @@ theorem twice (h : Context p req r x q addr cap) (ok : checked p = true)
   obtain ⟨_,seen,which,_⟩ := Decision.made h
     (FirstWrap.shape h (sites h shape.options).1).1 filled (by omega)
   rw [Option.some.inj (seen.symm.trans mk)] at which
-  refine (Renew.scheduled (service := service) (minimum := minimum) (level := level)
+  refine (Renew.scheduled (service := service) (minimum := minimum) (mode := mode) (level := level)
     (worker := worker) h ok id filled room mk wide depth).trans ?_
   apply forall_congr'
   intro _
   let n := (position r x q y).ticks
-  have bothClocks := settled (minimum := minimum) (worker := worker) (level := level)
+  have bothClocks := settled (minimum := minimum) (worker := worker) (mode := mode) (level := level)
     (service := service) (Renew.context h service n) shape filled (Renew.sameFirst mk room service n).1
     which (Renew.clock req service n) wide req.budget req.oracle
   rw [show (Renew.funded req service n).next = req.next from rfl,Renew.secondBit] at bothClocks

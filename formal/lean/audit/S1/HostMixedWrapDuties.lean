@@ -13,7 +13,7 @@ set_option maxRecDepth 8192
 namespace Reader.Limit.Decision.FirstWrap
 open Offset.Alone
 open HostReserve.VC.Package.Echo.Parent (emptyObs)
-variable {p : Schema.Program}
+variable {mode : OptionStep.Mode} {p : Schema.Program}
     {req : HostBox.Request emptyObs} {r : Sample emptyObs} {x : Second emptyObs}
     {q : Plan} {addr : Int} {cap : Nat} {y : Trial emptyObs} {j : Constructor.Request}
 
@@ -33,7 +33,7 @@ theorem reduce (h : Context p req r x q addr cap) (ok : acceptsOption p = true)
     (time : (position r x q y).ticks < req.budget.steps)
     (mk : make p req.budget (node req r x q addr y) = some j) (wide : 3 ≤ slice) :
     let a := node req r x q addr y
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     let m := machine p req.budget req.oracle d
     Offset.Alone.Safe m (.running (resume p req a j)) ↔ pending p req d a j (code r x q) := by
   intro a d m
@@ -55,13 +55,13 @@ def duties (p : Schema.Program) (req : HostBox.Request emptyObs) (d : Mutex.Mach
 
 theorem dutiesIff (ok : acceptsOption p = true) (id : req.fid = 10)
     (deep : 3 ≤ req.budget.depth) (wide : 3 ≤ slice) :
-    let d := serving p service level minimum slice worker
+    let d := serving p service level minimum slice worker mode
     Shallow.Wrap.tasks p req d ↔ duties p req d := by
   intro d
   rw [Shallow.Wrap.tasks,if_neg (show req.budget.depth ≠ 2 by omega)]
   constructor
   · intro safe r ran x parsed q addr cap h pos y fill fuel time j mk
-    exact (reduce (service := service) (level := level) (worker := worker) (minimum := minimum)
+    exact (reduce (service := service) (mode := mode) (level := level) (worker := worker) (minimum := minimum)
       h ok id fill time mk wide).mp (safe r ran x parsed q addr cap h pos y fill fuel time j mk)
   intro safe r ran x parsed q addr cap h pos y fill fuel time j mk
   exact (reduce h ok id fill time mk wide).mpr (safe r ran x parsed q addr cap h pos y fill fuel time j mk)
