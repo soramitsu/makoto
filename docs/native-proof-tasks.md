@@ -37995,11 +37995,21 @@ recognizes shared-handle parameters that cannot occur in ordinary
 entry arguments. This exclusion gives no worker execution result.
 
 The structural probe found **10 ordinary bodies with 131 questions**
-inside the five rules-two packages. Without the package-specific
-execution proofs, **19 allocation rows** at one cursor and **Echo
-slot 10** at every cursor remain. Echo slots 7 and 14 need the
-scheduler handoff. All 22 attempts to add an unsupported body failed.
-The general generator proof still needs rules for the residual rows.
+inside the five rules-two packages. All 22 attempts to add an
+unsupported body failed. Echo slots 7 and 14 need the scheduler
+handoff.
+
+[The host loop proof](../formal/lean/audit/S1/HostFlowDynamicLoops.lean)
+derives execution for checked local control flow and host calls,
+including loops with a checked decreasing measure.
+[The reduction](../formal/lean/audit/S1/HostFlowDynamicLoopRows.lean)
+uses published answers or replayed receipts for these bodies.
+The same probe matched the 23 questions of Echo slot 5 and the
+eight of Crypto slot 7. A relocated wrapper passed and eight
+changes failed. Before applying the package-specific proofs,
+**17 allocation rows** at one cursor and **Echo slot 10** at
+every cursor remain. A general proof still needs rules for those
+rows.
 
 The [ordinary rule](../formal/lean/audit/S1/HostFlowDynamicRegular.lean)
 derives [uniform execution](../formal/lean/audit/S1/HostFlowDynamicExecution.lean)
@@ -38034,9 +38044,9 @@ program.
 export LEAN_PATH=/tmp/s1-task-levels
 for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedShallowProbe HostMixedShallowWrapProbe HostMixedWrapClockProbe \
-    HostMixedCounterProbe HostMixedCounterRenewProbe HostMixedWrapRenewProbe HostMixedLocalProbe \
+    HostMixedCounterProbe HostMixedCounterRenewProbe HostMixedWrapRenewProbe HostMixedCapacityProbe HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe \
-    HostWorkerSharedFrameProbe; do
+    HostWorkerSharedFrameProbe HostWorkerSharedParserProbe; do
   lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
     "$audit/$name.lean" /tmp/s1-task/inputs/echo.json || exit 1
 done
@@ -38093,6 +38103,13 @@ done
   policies the probe checked 24 first refusals, 12 second refusals
   and 12 continuations, and rejected 48 unfunded service turns.
   Other drivers, later schedules and fallback remain open.
+* [Capacity setup](../formal/lean/audit/S1/HostMixedCapacityReady.lean)
+  proves the transition from PC 17 to the loop header in six
+  ticks with no cap or seven with a positive cap. The probe
+  checked three sentinel paths and four current-task paths. It
+  rejected 14 source changes and 18 short budgets. The configured
+  scheduler reached seven shared copies. The fixed-clock model
+  reached only one because six setups finished after tick 38.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38123,11 +38140,17 @@ done
   checks the prefix loan and both saved handles on a positive read.
   Entry requires at least 27 ticks and three frames. The probe
   checked ten deliveries, eight loans, ten short clocks, two depth
-  cuts and sixteen missing handles. The parser continuation, wake
-  delivery, arbitrary launches and later rounds are still open.
+  cuts and sixteen missing handles.
+* [Parser completion](../formal/lean/audit/S1/HostWorkerSharedParserDelivery.lean)
+  with 64 ticks and three frames either hits the checked limit
+  or restores the worker, its result slot and both handles.
+  The probe checked seven deliveries, seven waiter captures,
+  ten returns, four limits and fourteen short runs. Work after
+  parsing, wake delivery, arbitrary launches and later rounds
+  remain open.
 
-The kernel replay checked 10,377 declarations and 2,589 named conclusions
-in 790 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 10,574 declarations and 2,634 named conclusions
+in 806 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

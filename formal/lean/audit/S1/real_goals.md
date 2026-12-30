@@ -2137,10 +2137,25 @@ mixed theorem. If the checked parts and entry exclusions cover all
 bodies, `Split.complete` needs no separate execution premise.
 [The probe](HostFlowDynamicReducedProbe.lean) checks the structural
 conditions independently of the service routes. The checked parts
-covered ten bodies with 131 questions. They leave 19 allocation
-rows at any one cursor and the Echo parent row at every cursor.
-All 22 unsupported additions failed. Moving a shared type from
-a parameter to the first later local removed the exclusion.
+covered ten bodies with 131 questions. All 22 unsupported additions
+failed. Moving a shared type from a parameter to the first later
+local removed the exclusion.
+
+[The loop theorem](HostFlowDynamicLoops.lean) uses the original
+ordered obligations of a checked body with host calls and local
+control flow. For every observation, [the joint model](HostFixedFollows.lean)
+satisfies the program equations and interprets the host symbols with
+that observation. The checked contracts are independent of those
+symbols. A bound on the body supplies one time allowance for all
+worlds and input streams. [The resulting allocation rule](HostFlowDynamicLoopRows.lean)
+holds at every cursor.
+
+The same probe matched all 31 obligations for Echo's sender and
+Crypto's status wrapper. Removing the decreasing measure, allowing
+divergence and six changes to the wrapper all failed. Changing its
+name and moving it to another slot still passed. This reduces the
+19 allocation rows left by the ordinary subset to 17 at one cursor.
+The Echo parent row still needs a proof at every cursor.
 
 [Closed host selections](HostFlowDynamicSelection.lean) covered
 68 of the 74 bodies, including 39 ordinary and 29 service bodies.
@@ -4823,6 +4838,16 @@ cursor and the caller's policy if its tick fits. The service
 policy supplies the remaining choices. Other driver selections,
 fallback and later schedules remain explicit.
 
+[The capacity setup](HostMixedCapacityReady.lean) starts at that
+parent. Zero selects a sentinel in six ticks. Positive limits use
+the current task and take seven ticks. Both paths preserve the
+host state and handles and establish the poll at the loop header.
+The [probe](HostMixedCapacityProbe.lean) checks the installed
+drivers separately. With nonempty configuration replies, the
+parent can arrive after tick 38. The fixed-clock model reported
+a limit there in six cases. The configured model reached the
+first shared copy on all seven inputs.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
@@ -4846,8 +4871,13 @@ worker. From a first receive with 22 ticks and two frames,
 the parser call succeeds exactly when the allowance reaches
 27 ticks and three frames. [The delivery theorem](HostWorkerSharedFrameDelivered.lean)
 uses this case or the nonpositive path on the issued child.
-Other launch histories, the parser continuation, wake delivery
-and subsequent rounds remain open.
+[The parser return](HostWorkerSharedParserReturn.lean) uses the
+64-tick worker budget with three frames. It either reaches a
+checked limit or returns the parsed size in slot 22 with both
+handles and the original closure. [The delivery rule](HostWorkerSharedParserDelivery.lean)
+combines these outcomes with the nonpositive path. Other launch
+histories, work after parsing, wake delivery and subsequent rounds
+remain open.
 
 ### Rules v1 inventory and execution
 
