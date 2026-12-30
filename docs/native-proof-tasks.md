@@ -43298,6 +43298,16 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   validated 12 closed preconditions across four visits and rejected
   six altered transfers, a missing binder, two short bounds and
   truncation. The six altered programs still ran successfully.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostGrantedGeneralProbe.lean" path/to/echo.json`.
+  [The metered setup](../formal/lean/audit/S1/HostGrantedGeneralRelease.lean)
+  exercised 12 launches, 24 denial exits, 12 displaced cursors and a
+  finite cap. The grant proof requires the uncapped policy.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/TaskFairProbe.lean"`.
+  [The scheduling rule](../formal/lean/audit/S1/TaskFairSchedule.lean)
+  checked 1,275 tickets in 50 rounds and detected 49 dropped IDs.
+  [The Echo theorem](../formal/lean/audit/S1/HostGrantedStreamAll.lean)
+  gives a weakly fair continuation from every running cut under the
+  checked grants. It leaves the runtime's scheduling policy open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43337,8 +43347,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 44,074 declarations and 7,939 named conclusions
-in 2,729 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 44,173 declarations and 7,985 named conclusions
+in 2,747 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

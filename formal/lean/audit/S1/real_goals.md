@@ -6905,6 +6905,26 @@ This covers the tracked argument origins and supported control paths.
 The complete Ukehi transcript and general contract definedness still
 need independent proofs.
 
+[Metered handoffs](HostGrantedGeneralRelease.lean) can start with
+a nonzero allocation cursor, a different observation and a separate
+caller budget. The six checked publication steps establish the
+starting account. The projection rebases the allocation tape and
+records the two granted allocations at their original offsets.
+[Progress](HostGrantedStreamHandoff.lean) for decoded Echo handoffs
+with no arguments and positive starting depth does not require grants.
+
+[The scheduler construction](TaskFairSchedule.lean) starts at any
+reachable running cut of a machine that can always step and cannot
+terminate or fault. It requests every task ID arbitrarily late.
+Every continuously enabled task therefore runs again. A
+[counterexample](TaskFairStarvation.lean) shows why this is an existence
+result. Always selecting the first of two runnable tasks is legal.
+[The application to Echo](HostGrantedStreamAll.lean) supplies such a
+continuation in the original semantics for every accepted uncapped
+handoff with both grants. Every projected cut on that same schedule
+balances. This establishes neither a response deadline nor fairness of
+the Windows runtime.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks
