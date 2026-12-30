@@ -18,7 +18,7 @@
 use makoto_base::{Diagnostic, FileId, Span};
 use makoto_core::*;
 use makoto_syntax::lexer::{Kw, TokenKind};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 pub const CONTRADICTORY_REQUIRES: &str = "H0001";
 pub const PUBLIC_WITHOUT_ENSURES: &str = "H0002";
@@ -48,7 +48,17 @@ pub fn lint_with_options(p: &Program, sources: &[Source], deny_division: bool) -
     for s in sources {
         assumptions(s, &mut out);
     }
-    for f in p.fns.iter().filter(|f| f.intrinsic.is_none()) {
+    let mut examples_by_fn = vec![(false, false); p.fns.len()];
+    for e in &p.examples {
+        if let Some((positive, negative)) = examples_by_fn.get_mut(e.callee.index()) {
+            if e.positive { *positive = true; } else { *negative = true; }
+        }
+    }
+    let mut outcomes = SingletonOutcomes::new(p);
+    for (i, f) in p.fns.iter().enumerate() {
+        if f.intrinsic.is_some() {
+            continue;
+        }
         contradictory(&f.name, &f.requires, f.span, &mut out);
         unused(&f.name, f, &mut out);
         wide_uses(p, f, &mut out);
@@ -59,7 +69,7 @@ pub fn lint_with_options(p: &Program, sources: &[Source], deny_division: bool) -
             if !f.ensures.iter().any(|c| c.origin != ClauseOrigin::Refinement) {
                 out.push(Diagnostic::warning(PUBLIC_WITHOUT_ENSURES, f.span, format!("public function `{}` has no `ensures` clause", f.name)).with_note("its callers can rely on nothing about its result or its `&mut` referents"));
             }
-            examples(p, f, &mut out);
+            examples(f, examples_by_fn[i], &mut outcomes, &mut out);
         }
     }
     for l in &p.lemmas {
@@ -75,6 +85,11 @@ pub fn lint_with_options(p: &Program, sources: &[Source], deny_division: bool) -
 
 /// `H0003`, syntactically: every `assume` and `axiom` keyword token.
 fn assumptions(s: &Source, out: &mut Vec<Diagnostic>) {
+    // Only literal keyword spellings can produce these tokens. Let the
+    // lexer distinguish keywords from strings, identifiers and comments.
+    if !s.text.contains("assume") && !s.text.contains("axiom") {
+        return;
+    }
     for t in makoto_syntax::lexer::lex(s.file, s.text).tokens {
         let what = match t.kind {
             TokenKind::Kw(Kw::Assume) => "`assume` statement",
@@ -90,12 +105,13 @@ fn assumptions(s: &Source, out: &mut Vec<Diagnostic>) {
 
 /// Structural equality of specification expressions, ignoring spans.
 fn same(a: &Spec, b: &Spec) -> bool {
-    let strip = |s: &Spec| -> Option<serde_json::Value> {
-        let mut v = serde_json::to_value(s).ok()?;
-        scrub(&mut v);
-        Some(v)
-    };
     matches!((strip(a), strip(b)), (Some(x), Some(y)) if x == y)
+}
+
+fn strip(s: &Spec) -> Option<serde_json::Value> {
+    let mut v = serde_json::to_value(s).ok()?;
+    scrub(&mut v);
+    Some(v)
 }
 
 fn scrub(v: &mut serde_json::Value) {
@@ -134,71 +150,107 @@ fn contradictory(name: &QName, requires: &[Clause], span: Span, out: &mut Vec<Di
             }
         }
     }
-    for (i, a) in requires.iter().enumerate() {
-        for b in &requires[i + 1..] {
-            if negation_of(&b.prop).is_some_and(|nb| same(nb, &a.prop)) || negation_of(&a.prop).is_some_and(|na| same(na, &b.prop)) {
-                report(b.span, "one clause is the negation of another");
-            }
+    if requires.len() < 2 {
+        return;
+    }
+    // Index the span-free operands of top-level negations only. A match
+    // identifies the later clause in each pair, whichever side came first.
+    let mut negated = HashMap::new();
+    for (i, c) in requires.iter().enumerate() {
+        if let Some(inner) = negation_of(&c.prop).and_then(strip) {
+            negated.entry(inner).or_insert_with(Vec::new).push(i);
         }
+    }
+    if negated.is_empty() {
+        return;
+    }
+    let mut conflicts = vec![false; requires.len()];
+    for (i, c) in requires.iter().enumerate() {
+        if let Some(indices) = strip(&c.prop).and_then(|p| negated.get_mut(&p)) {
+            for &j in indices.iter() {
+                conflicts[i.max(j)] = true;
+            }
+            // Every later !p is marked now. For repeated p, only the
+            // earliest !p can affect whether we report that p.
+            indices.truncate(1);
+        }
+    }
+    for (c, conflict) in requires.iter().zip(conflicts) {
+        if conflict {
+            report(c.span, "one clause is the negation of another");
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct LocalUse {
+    read: bool,
+    parameter: Option<ParamMode>,
+}
+
+fn read(used: &mut [LocalUse], local: LocalId) {
+    if let Some(slot) = used.get_mut(local.index()) {
+        slot.read = true;
     }
 }
 
 /// `H0004`: source locals (parameters included) that are never read anywhere in the function
 /// — body, contracts, measures, invariants and ghost code.
 fn unused(name: &QName, f: &Func, out: &mut Vec<Diagnostic>) {
-    let mut used = BTreeSet::new();
+    let mut used = vec![LocalUse::default(); f.locals.len()];
+    for p in &f.params {
+        if let Some(slot) = used.get_mut(p.local.index()) {
+            slot.parameter = Some(p.mode);
+        }
+    }
     for c in f.requires.iter().chain(&f.ensures) {
         spec_uses(&c.prop, &mut used);
     }
     f.decreases.iter().for_each(|m| spec_uses(m, &mut used));
-    let mut written = BTreeSet::new();
     if let Some(body) = &f.body {
-        block_uses(body, &mut used, &mut written);
+        block_uses(body, &mut used);
     }
-    let params: BTreeSet<LocalId> = f.params.iter().map(|p| p.local).collect();
-    for (i, l) in f.locals.iter().enumerate() {
-        let id = LocalId(i as u32);
+    for (l, usage) in f.locals.iter().zip(used) {
         let LocalOrigin::Source { name: n, .. } = &l.origin else { continue };
-        let written_mut_param = written.contains(&id) && f.params.iter().any(|p| p.local == id && p.mode == ParamMode::RefMut);
-        if n.starts_with('_') || used.contains(&id) || written_mut_param {
+        if n.starts_with('_') || usage.read {
             continue;
         }
-        let what = if params.contains(&id) { "parameter" } else { "variable" };
+        let what = if usage.parameter.is_some() { "parameter" } else { "variable" };
         out.push(Diagnostic::warning(UNUSED, l.span, format!("unused {what} `{n}` in `{name}`")).with_note(format!("if this is intentional, name it `_{n}`")));
     }
 }
 
-fn spec_uses(s: &Spec, used: &mut BTreeSet<LocalId>) {
+fn spec_uses(s: &Spec, used: &mut [LocalUse]) {
     makoto_validate::build::visit_spec(s, &mut |e| {
         if let SpecKind::Local(l) = e.kind {
-            used.insert(l);
+            read(used, l);
         }
     });
 }
 
-fn place_uses(p: &Place, used: &mut BTreeSet<LocalId>) {
-    used.insert(p.local);
+fn place_uses(p: &Place, used: &mut [LocalUse]) {
+    read(used, p.local);
     for x in &p.proj {
         match x {
             Proj::Index(l) => {
-                used.insert(*l);
+                read(used, *l);
             }
             Proj::Range(lo, hi) => {
-                used.insert(*lo);
-                used.insert(*hi);
+                read(used, *lo);
+                read(used, *hi);
             }
             Proj::Field(_) | Proj::Deref | Proj::Variant(_) => {}
         }
     }
 }
 
-fn operand_uses(o: &Operand, used: &mut BTreeSet<LocalId>) {
+fn operand_uses(o: &Operand, used: &mut [LocalUse]) {
     if let Operand::Copy(l) | Operand::Move(l) = o {
-        used.insert(*l);
+        read(used, *l);
     }
 }
 
-fn block_uses(b: &[Stmt], used: &mut BTreeSet<LocalId>, written: &mut BTreeSet<LocalId>) {
+fn block_uses(b: &[Stmt], used: &mut [LocalUse]) {
     for s in b {
         match &s.kind {
             StmtKind::Let { rv, .. } => match rv {
@@ -223,12 +275,12 @@ fn block_uses(b: &[Stmt], used: &mut BTreeSet<LocalId>, written: &mut BTreeSet<L
                 place_uses(place, used);
             }
             StmtKind::Assign { place, src } => {
-                // A store through a projection keeps the rest of the root: it is a use. A
-                // whole store is recorded as a write (a use of a `&mut` parameter).
+                // A projected store keeps the rest of the root. A whole
+                // store counts as a use only for a mutable referent.
                 if !place.proj.is_empty() {
                     place_uses(place, used);
-                } else {
-                    written.insert(place.local);
+                } else if let Some(slot) = used.get_mut(place.local.index()) {
+                    slot.read |= slot.parameter == Some(ParamMode::RefMut);
                 }
                 operand_uses(src, used);
             }
@@ -244,19 +296,19 @@ fn block_uses(b: &[Stmt], used: &mut BTreeSet<LocalId>, written: &mut BTreeSet<L
             }
             StmtKind::If { cond, then_block, else_block } => {
                 operand_uses(cond, used);
-                block_uses(then_block, used, written);
-                block_uses(else_block, used, written);
+                block_uses(then_block, used);
+                block_uses(else_block, used);
             }
             StmtKind::Switch { scrutinee, arms } => {
                 operand_uses(scrutinee, used);
-                arms.iter().for_each(|a| block_uses(&a.body, used, written));
+                arms.iter().for_each(|a| block_uses(&a.body, used));
             }
             StmtKind::While { head, cond, invariants, decreases, body, .. } => {
-                block_uses(head, used, written);
+                block_uses(head, used);
                 operand_uses(cond, used);
                 invariants.iter().for_each(|c| spec_uses(&c.prop, used));
                 decreases.iter().for_each(|m| spec_uses(m, used));
-                block_uses(body, used, written);
+                block_uses(body, used);
             }
             StmtKind::Return { value } => {
                 if let Some(o) = value {
@@ -288,8 +340,8 @@ fn block_uses(b: &[Stmt], used: &mut BTreeSet<LocalId>, written: &mut BTreeSet<L
     }
 }
 
-fn ghost_uses(g: &GhostKind, used: &mut BTreeSet<LocalId>) {
-    let steps = |s: &[GhostStmt], used: &mut BTreeSet<LocalId>| s.iter().for_each(|x| ghost_uses(&x.kind, used));
+fn ghost_uses(g: &GhostKind, used: &mut [LocalUse]) {
+    let steps = |s: &[GhostStmt], used: &mut [LocalUse]| s.iter().for_each(|x| ghost_uses(&x.kind, used));
     match g {
         GhostKind::Assert { prop, .. } | GhostKind::Assume { prop } => spec_uses(prop, used),
         GhostKind::AssertBy { prop, steps: st } => {
@@ -374,6 +426,9 @@ pub fn charged(p: &Program, f: &Func) -> BTreeSet<Effect> {
 
 /// `H0005`.
 fn wide_uses(p: &Program, f: &Func, out: &mut Vec<Diagnostic>) {
+    if f.effects.is_empty() {
+        return;
+    }
     let charged = charged(p, f);
     for e in &f.effects {
         if !charged.contains(e) {
@@ -387,33 +442,15 @@ fn wide_uses(p: &Program, f: &Func, out: &mut Vec<Diagnostic>) {
 
 /// Whether the outcome carrier of `f` is statically a singleton (ch. 02 §10.2).
 pub fn singleton_outcome(p: &Program, f: &Func) -> bool {
-    fn singleton(p: &Program, t: &Ty) -> bool {
-        match t {
-            Ty::Unit | Ty::Array(_, 0) => true,
-            Ty::Struct(id) => matches!(p.ty(*id), TypeDef::Struct(s) if s.fields.iter().all(|fd| singleton(p, &fd.ty))),
-            Ty::Enum(id) => matches!(p.ty(*id), TypeDef::Enum(e)
-                if e.variants.len() == 1 && e.payload(0).iter().all(|t| singleton(p, t))),
-            _ => false,
-        }
-    }
-    singleton(p, &f.ret) && f.params.iter().filter(|x| x.mode == ParamMode::RefMut).all(|x| singleton(p, &f.locals[x.local.index()].ty))
+    SingletonOutcomes::new(p).check(f)
 }
 
 /// `H0006`.
-fn examples(p: &Program, f: &Func, out: &mut Vec<Diagnostic>) {
-    let id = p.fns.iter().position(|g| std::ptr::eq(g, f)).map(|i| FnId(i as u32));
-    let (mut pos, mut neg) = (0, 0);
-    for e in p.examples.iter().filter(|e| Some(e.callee) == id) {
-        if e.positive {
-            pos += 1;
-        } else {
-            neg += 1;
-        }
-    }
-    if pos == 0 {
+fn examples(f: &Func, (pos, neg): (bool, bool), outcomes: &mut SingletonOutcomes<'_>, out: &mut Vec<Diagnostic>) {
+    if !pos {
         out.push(Diagnostic::warning(MISSING_EXAMPLES, f.span, format!("public function `{}` has no positive example", f.name)).with_note("the strict policy requires at least one `example f(…) == …;`"));
     }
-    if neg == 0 && !singleton_outcome(p, f) {
+    if !neg && !outcomes.check(f) {
         out.push(
             Diagnostic::warning(MISSING_EXAMPLES, f.span, format!("public function `{}` has no negative example", f.name))
                 .with_note("the strict policy requires at least one `example f(…) != …;` showing an outcome the contract forbids"),

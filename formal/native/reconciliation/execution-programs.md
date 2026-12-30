@@ -223,9 +223,10 @@ raw trace, normalized trace, cast records, mask records, narrowing terms,
 guard assumptions and visit coverage. The last field counts physical
 narrowings and distinct visited sites, then reports whether those sets
 coincide. The [range reader](effect_bounds/src/main.mkt) checks each normalized
-body against its stored target. The [host](effect_ranges.py) also checks
-the physical count against a separate walk of the C syntax. These projections check the
-symbolic computation. They rely on the representation conditions above.
+body against its stored target. The [host](effect_graph.py) separately
+walks the C syntax and checks object identity before serialization. The
+[native reader](effect_bounds/src/receipt.mkt) compares these counts with
+both projections of coverage. These checks cover symbolic computation. They rely on the representation conditions above.
 
 The [normalizer](effect_flow/src/links.mkt) resolves jumps and only
 redirects silent choices whose continuations agree. The
@@ -299,7 +300,8 @@ python3.12 -OBS "$d/effect_graph.py" --run-runtime "${inputs[@]}" \
   --values "$out/values" --lean-bin "$leanbin" --out "$out/runtime"
 python3.12 -OBS "$d/effect_graph.py" --run-widths "${inputs[@]}" \
   --values "$out/values" --runtime "$out/runtime" --lean-bin "$leanbin" --out "$out/widths"
-run_proof ranges "${inputs[@]}" --values "$out/values" --runtime "$out/runtime"
+python3.12 -OBS "$d/effect_graph.py" --run-ranges "${inputs[@]}" \
+  --values "$out/values" --runtime "$out/runtime" --lean-bin "$leanbin" --out "$out/ranges"
 python3.12 -OBS "$d/operand_proofs.py" --run-execution --out "$out/execution" --lean-bin "$leanbin" \
   --inner "$inner" --values "$out/values" --jobs 4
 python3.12 -OBS "$d/operand_proofs.py" --run-lookup --out "$out/lookup" --lean-bin "$leanbin" \
@@ -311,7 +313,8 @@ For the [memory-loop driver](effect-mops.md), `object` is the repaired
 Arm object and `gmp` is the LP64 GMP prefix.
 
 ```bash
-run_proof mops "${inputs[@]}" --values "$out/values" --object "$object" --gmp "$gmp"
+python3.12 -OBS "$d/integrated_build.py" --run-mops "${inputs[@]}" \
+  --values "$out/values" --object "$object" --gmp "$gmp" --lean-bin "$leanbin" --out "$out/mops"
 ```
 
 For a [matching local checkout](packets/README.md),

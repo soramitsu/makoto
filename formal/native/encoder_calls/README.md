@@ -12,7 +12,7 @@ union of the 48 traces must visit every word of the routine.
 [The checked fixture](fixture.json) contains all six functions from
 `4d8e76ab22fe2a167adec69891439d11c78b2c6aad6b765f78b45d9c84a44a44`.
 This image used checked C from `makotoc emit-c`, the
-[normal link flags](../norito.py) and Clang's
+[normal link flags](../linked_library/flags.txt) and Clang's
 `-mllvm -inline-threshold=160` with Core SHA-256
 `0634f9612946ea10e07ad570ba506a08a607c50bd3a64cea68db1776d5713e59`.
 The default compiler on this host inlines the signed writer and falls
@@ -40,7 +40,7 @@ the executable prints its 48 observations. Supplying
 [the Lean template](../EncoderCalls.lean.inc) as the second argument
 requires all six functions in the order above. The executable emits the
 complete table and its statement. [Checked calls](../checked_calls/README.md)
-binds the Core and linked addresses. [The host](../native_suite.py)
+binds the Core and linked addresses. [The host](../checked_workers/replay.sh)
 submits the generated module to Lean and leanchecker.
 
 The test checks the exact Lean module, ten malformed inputs and seven

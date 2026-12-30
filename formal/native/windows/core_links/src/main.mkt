@@ -1,0 +1,203 @@
+mod batches;
+
+use std::bytes::concat;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_value::string;
+
+fn join(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = join(&root,&name)?;
+    match std::file_snapshot::read(&path,67108864) { Ok(raw) => Some(raw), Err(_) => None, }
+}
+
+// Reconstruct the release request from checkout files, never archived Lean.
+// All specifications in a package participate, including codec's wire module.
+fn request(name: &[u8], root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let src = join(&root,b"src")?;
+    let names = match std::directory::names(&src,4096) { Ok(ns) => ns, Err(_) => { return None; }, };
+    let mut paths:Vec<Vec<u8>> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if std::bytes::ends_with(&names[i],b".spec.mkt") {
+            let file = concat(b"src/",&names[i])?;
+            let room = vec_try_reserve(&mut paths,1);
+            if !room { return None; }
+            vec_push(&mut paths,file);
+        }
+    }
+    if paths.len() == 0 { return None; }
+    let rows = std::file_manifest::hex_rows(&root,&paths,33554432)?;
+    let mut out:Vec<u8> = vec_new();
+    add(&mut out,b"mode",b"release",true)?;
+    add(&mut out,b"name",&name,true)?;
+    add(&mut out,b"files",&rows,false)?;
+    object(&out)
+}
+
+fn writer_request(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out:Vec<u8> = vec_new();
+    add(&mut out,b"mode",b"core",true)?;
+    add(&mut out,b"batch",b"6",false)?;
+    add(&mut out,b"name",&name,true)?;
+    add(&mut out,b"prelude",b"open Windows\nset_option maxRecDepth 100000\nset_option maxHeartbeats 80000000\n",true)?;
+    object(&out)
+}
+
+fn title(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut stem = std::bytes::copy(&name)?;
+    for i in 0usize..stem.len() {
+        if i >= stem.len() || stem[i] < 97 || stem[i] > 122 { return None; }
+    }
+    if stem.len() == 0 || stem[0] < 97 { return None; }
+    stem[0] = stem[0] - 32;
+    Some(stem)
+}
+
+fn same(archive: &[u8], expected: &[u8], file: &[u8]) -> bool uses alloc,fs {
+    let a = match read(&archive,&file) { Some(data) => data, None => { return false; }, };
+    let b = match read(&expected,&file) { Some(data) => data, None => { return false; }, };
+    equal(&a,&b)
+}
+
+fn diagnostic(reason: &[u8], name: &[u8], suffix: &[u8]) uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(&name);
+    eprint_bytes(&suffix);
+    eprint_bytes(b"\n");
+}
+
+// expected is a private, freshly regenerated tree. It includes the exact
+// projection plan used for each target and each digest-checked Core file.
+fn family(archive: &[u8], expected: &[u8], peer: &[u8], writers: bool, approved: &mut Vec<u8>) -> Option<()> uses alloc,fs,io {
+    let programs = if writers { std::bytes::copy(b"writes/WriterPrograms.lean")? } else { std::bytes::copy(b"diagnostics/CorePrograms.lean")? };
+    if !same(&archive,&expected,&programs) {
+        diagnostic(b"Lean source terms differ from the released Core in ",&programs,b"");
+        return None;
+    }
+    let group = if writers { std::bytes::copy(b"writes")? } else { std::bytes::copy(b"diagnostics")? };
+    let path = if writers { std::bytes::copy(b"writer")? } else { std::bytes::copy(b"reader")? };
+    let plan = read(&expected,&path)?;
+    let names = std::json_value::array_offsets(&plan,field(&plan,0,b"names"))?;
+    let count = if writers { 7usize } else { 3usize };
+    if names.len() != count { return None; }
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&plan,names[i])?;
+        let stem = title(&name)?;
+        let file = std::template::render_one(b"core/@0@.json",&name)?;
+        let raw = read(&expected,&file)?;
+        let mut hex = std::byte_writer::writer();
+        std::byte_writer::hex_bytes(&mut hex,&raw,false);
+        let code = std::byte_writer::finish(hex)?;
+        if !equal(&peer,b"null") {
+            let pos = field(&peer,0,&name);
+            let matches = match string(&peer,pos) { Some(value) => equal(&value,&code), None => false, };
+            if !matches {
+                diagnostic(b"Windows targets disagree on ",&name,b" Core bytes");
+                return None;
+            }
+        }
+        add(&mut approved,&name,&code,true)?;
+        let release_name = concat(&stem,b"Release.lean")?;
+        let release = join(&group,&release_name)?;
+        if !same(&archive,&expected,&release) {
+            diagnostic(b"changed Core byte correspondence theorem for ",&name,b"");
+            return None;
+        }
+        if writers {
+            let source_name = concat(&stem,b"Source.lean")?;
+            let source = join(&group,&source_name)?;
+            if !same(&archive,&expected,&source) {
+                diagnostic(b"changed Core correspondence theorem for ",&name,b"");
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+// Deliberately change one independently selected part of a generated
+// theorem. Refuse ineffective controls when the source shape changes.
+fn truncate_at(data: &[u8], needle: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let end = std::bytes::find(&data,&needle,0);
+    if end == 0 || end >= data.len() { return None; }
+    std::bytes::copy(&data[0..end])
+}
+
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+
+fn edit(data: &[u8], part: &[u8]) -> Option<Vec<u8>> uses env,fs,alloc {
+    if equal(&part,b"packed") { return replace_all(&data,b"0x7d",b"0x7e"); }
+    if equal(&part,b"tree") { return replace_all(&data,b".nat 0",b".nat 1"); }
+    if equal(&part,b"claim") { return replace_all(&data,b".RefinesEntry",b".Agrees"); }
+    if equal(&part,b"proof") { return replace_all(&data,b".refinement",b""); }
+    if equal(&part,b"decoding") { return replace_all(&data,b"decode j",b"decode tree"); }
+    if equal(&part,b"kernel") { return replace_all(&data,b"by decide +kernel",b"by sorry"); }
+    if equal(&part,b"sealed") {
+        return std::source_text::replace_first(&data,b"sealedFiles releasedCore",b"[] releasedCore");
+    }
+    if equal(&part,b"contract") { return replace_all(&data,b"_contract_checked",b"_unchecked"); }
+    if equal(&part,b"certified") { return truncate_at(&data,b"_certified :"); }
+    if equal(&part,b"bytes") { return replace_all(&data,b"Validated releasedCore",b"Validated (0,0)"); }
+    if equal(&part,b"graph") {
+        if std::bytes::find(&data,b"closed_graph",0) < data.len() {
+            return replace_all(&data,b"closed_graph",b"unused");
+        }
+        return replace_all(&data,b".validatePrefixes",b"unused");
+    }
+    if equal(&part,b"validated") { return truncate_at(&data,b"_validated :"); }
+    if equal(&part,b"files") {
+        let before = read_argument(4,33554432)?;
+        let after = read_argument(5,33554432)?;
+        return replace_unique(&data,&before,&after);
+    }
+    None
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,io,alloc {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"edit") {
+        let data = read_argument(2,67108864)?;
+        let part = path_argument(3)?;
+        let changed = edit(&data,&part)?;
+        if equal(&data,&changed) { return None; }
+        return Some(changed);
+    }
+    if equal(&mode,b"batches") {
+        let plan = read_argument(2,67108864)?;
+        let markers = read_argument(3,67108864)?;
+        return batches::verify(&plan,&markers);
+    }
+    if equal(&mode,b"decode") {
+        let packet = read_argument(2,67108864)?;
+        return string(&packet,0);
+    }
+    let first = path_argument(2)?;
+    if equal(&mode,b"title") { return title(&first); }
+    if equal(&mode,b"writer") { return writer_request(&first); }
+    let second = path_argument(3)?;
+    if equal(&mode,b"request") { return request(&first,&second); }
+    if !equal(&mode,b"validate") { return None; }
+    let supplied = read_argument(4,67108864)?;
+    let peer = std::json_order::compact_ascii(&supplied)?;
+    let mut approved:Vec<u8> = vec_new();
+    family(&first,&second,&peer,false,&mut approved)?;
+    family(&first,&second,&peer,true,&mut approved)?;
+    object(&approved)
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Windows Core correspondence\n"); 1 },
+    }
+}

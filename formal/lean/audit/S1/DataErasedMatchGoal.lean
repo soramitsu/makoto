@@ -28,10 +28,16 @@ theorem token {placeholder : GhostKind} :
     cases ran
     contradiction
 
-theorem extend (ordinary : Steps L entry ini x (Goal.stmt p f entry x)) :
+theorem extend (plain : ∀ c yes no, x.kind ≠ .If c yes no)
+    (single : ∀ o as, x.kind ≠ .Switch o as)
+    (once : ∀ h c i d b flag, x.kind ≠ .While h c i d b flag)
+    (ordinary : Steps L entry ini x (Goal.stmt p f entry x)) :
     Steps L entry ini (slotOf x) (statement p f entry fuel x) := by
   obtain ⟨kind,site,span⟩ := x
   cases kind <;> first | exact ordinary | skip
+  case If c yes no => exact (plain c yes no rfl).elim
+  case Switch o as => exact (single o as rfl).elim
+  case While h c i d b flag => exact (once h c i d b flag rfl).elim
   case Ghost k =>
     cases k <;> first | exact ordinary | exact token
 
@@ -61,18 +67,68 @@ theorem sequence (one : Steps L entry ini (slotOf x) (statement p f entry fuel x
         ⟨(lands n'' (by omega)).next,fun x inside => (lands n'' (by omega)).exits x (List.mem_append_right _ inside)⟩
     · exact (lands n' le).exits x (List.mem_append_left _ inside)
 
+mutual
+theorem stepAt (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v, Post p f ini t v → Q t v)
+    (falls : ∀ vs, Less (size p f (inputs vs)) (size p f ini) → L.low vs)
+    (x : Stmt) (within : ∀ i ∈ callees x, L.may i) :
+    Steps L entry ini (slotOf x) (statement p f entry fuel x) := by
+  have ordinary := Goal.each (entry := entry) finite post falls x within
+  obtain ⟨kind,site,span⟩ := x
+  cases kind
+  case If c yes no =>
+    have left := every finite post falls yes fun i m =>
+      within i (by simp only [callees,List.mem_append]; exact .inl m)
+    have right := every finite post falls no fun i m =>
+      within i (by simp only [callees,List.mem_append]; exact .inr m)
+    simp only [slotOf,slotsOf_eq]
+    exact fork left right
+  case Switch o as =>
+    simp only [slotOf,statement]
+    have each := allArms finite post falls as within
+    have ok := switchArms (o := o) (site := site) (span := span) each
+    rw [patterns] at ok
+    exact ok
+  case While head test invs dec body flag =>
+    have header := every finite post falls head fun i m =>
+      within i (by simp only [callees,List.mem_append]; exact .inl m)
+    have pass := every finite post falls body fun i m =>
+      within i (by simp only [callees,List.mem_append]; exact .inr m)
+    simp only [slotOf,slotsOf_eq,statement]
+    exact loopStep finite header pass
+  all_goals exact extend (by simp) (by simp) (by simp) ordinary
 theorem every (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v, Post p f ini t v → Q t v)
     (falls : ∀ vs, Less (size p f (inputs vs)) (size p f ini) → L.low vs)
     (code : Block) (within : ∀ i ∈ calleesIn code, L.may i) :
     Runs L entry ini (code.map slotOf) (block p f entry fuel code) := by
-  induction code with
+  cases code with
   | nil => exact nothing
-  | cons x xs ih =>
-    exact sequence (extend (each finite post falls x
-        fun i m => within i (by simp only [calleesIn,List.mem_append]; exact .inl m)))
-      (ih fun i m => within i (by simp only [calleesIn,List.mem_append]; exact .inr m))
+  | cons x xs =>
+    exact sequence (stepAt finite post falls x
+        fun i m => within i (by simp only [calleesIn,List.mem_append]; exact .inl m))
+      (every finite post falls xs fun i m => within i (by simp only [calleesIn,List.mem_append]; exact .inr m))
+theorem allArms (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v, Post p f ini t v → Q t v)
+    (falls : ∀ vs, Less (size p f (inputs vs)) (size p f ini) → L.low vs)
+    (as : List SwitchArm) (within : ∀ i ∈ calleesOf as, L.may i) :
+    ∀ (i : Nat) arm walk, (slotArms as)[i]? = some arm → (walks p f entry fuel as)[i]? = some walk →
+      Runs L entry ini arm.body walk := by
+  intro i arm walk hit step
+  cases as with
+  | nil => simp [slotArms] at hit
+  | cons x xs =>
+    obtain ⟨pat,body⟩ := x
+    cases i with
+    | zero =>
+      simp only [slotArms,slotsOf_eq,walks,List.getElem?_cons_zero,Option.some.injEq] at hit step
+      cases hit
+      cases step
+      exact every finite post falls body fun j m => within j (by simp only [calleesOf,List.mem_append]; exact .inl m)
+    | succ i =>
+      exact allArms finite post falls xs (fun j m => within j
+        (by simp only [calleesOf,List.mem_append]; exact .inr m)) i arm walk
+        (by simpa [slotArms] using hit) (by simpa [walks] using step)
+end
 
-
+#print axioms allArms
 #print axioms token
 #print axioms every
 

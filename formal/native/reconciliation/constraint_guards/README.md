@@ -21,8 +21,13 @@ branch value and assertion.
 constants, equality and assertion primitives and the exit observations
 for `ALUExceptionReturn`. It emits the two ordered sets of enum indices
 for the [Lean proof](../IntegratedPolicy.lean).
-The [process host](../integrated_policy.py) checks input pins and calls
-the independent enum, fallback, C return and kernel readers.
+The [receipt reader](src/receipt.mkt) selects rules from the ordered
+Sail records for both archives and hashes the exact patch and rules file.
+It checks the [profile](profile.json), proof plan, enum positions and ALU
+identity, then feeds the same tables into the archive and Lean renderer.
+The [joint build host](../integrated_build.py) authenticates the inputs,
+calls the separate enum, fallback, C return and kernel readers and handles
+Clang and archive I/O. Use its `--run-policy` mode for the second build.
 
 ## Reproduction
 
@@ -35,16 +40,20 @@ sh formal/native/reconciliation/constraint_guards/test.sh
 The fixture builds 288 synthetic Sail calls, including 277 guarded
 calls and eleven unguarded calls. It checks all nine edits, the
 reverse transformation, 194 failures under the old policy, the
-generated Lean bytes, and refusals for altered guards and ALU exits.
+generated Lean bytes and both JSON receipts. It rejects changed guards,
+profiles, selectors, enum positions, ALU exits and proof plans.
 The reference patch and module hashes came from the Python reader.
 
 For the sealed archive, set the paths from the [integrated
 instructions](../integrated.md) and run
 
 ```sh
-arm_check policy --archive "$archive/policy"
-arm_check policy --constraints --archive "$archive/constraints"
-arm_check policy --constraints --lean-bin "$leanbin" --out "$work/constraints"
+python3.12 -OBS "$d/integrated_build.py" --run-policy --packet "$packet" --arm "$arm" \
+  --archive "$archive/policy"
+python3.12 -OBS "$d/integrated_build.py" --run-policy --packet "$packet" --arm "$arm" \
+  --constraints --archive "$archive/constraints"
+python3.12 -OBS "$d/integrated_build.py" --run-policy --packet "$packet" --arm "$arm" \
+  --constraints --lean-bin "$leanbin" --out "$work/constraints"
 ```
 
 ## Comparison
@@ -63,5 +72,18 @@ switch temporary. For the host comparison it also changed the spelling
 of the equality helper and three ALU temporary names. Both readers
 refused the ALU body under the issued digest. With the controlled
 model and its own body digest they matched all eight files and rejected
-nine archive mutations. The issued joint build and its archive still
-require the qualified inputs above.
+nine archive mutations.
+
+For the receipt port, the joint and former policy hosts agreed on the
+three build files and eight proof files. The comparison used all 22 pinned
+Sail files and a private copy of the 166 MB translation. It aligned 245
+source locations after checking the file, ordered constraint key, ordered
+replies and assertion width. The two ALU exits, three ALU temporaries,
+the switch temporary and the equality helper used the expected spellings.
+Only this comparison used replacement model and ALU identities.
+Both original and native checks rejected the unadjusted switch and the
+reconstructed model and ALU under the issued pins. Fresh Lean runs agreed
+on eleven declarations and seven false controls. The 43 paired refusals
+cover command options, the build and proof archives, staged source,
+headers, runtime, object, executable and help output. The issued build,
+link and archive still require the qualified inputs above.

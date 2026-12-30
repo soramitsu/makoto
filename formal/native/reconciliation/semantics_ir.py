@@ -10,7 +10,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import zlib
 
-import integrated_policy as policy
+from integrated_build import Policy as policy
 import operand_proofs as proof
 from operand_proofs import read, check, digest, serialized
 

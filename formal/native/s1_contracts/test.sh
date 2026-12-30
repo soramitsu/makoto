@@ -73,6 +73,52 @@ for arc in stored packed; do
         mv saved "$arc/$f"
     done
 done
+# Keep the full public order for the receipt audit, including examples.
+digest=$({ printf 'makoto.core.v1\0'; cat core; } | shasum -a 256 | cut -d' ' -f1)
+jq --arg hash "sha256:$digest" '
+    .package.name="transfer" | .core=$hash | .definitions="definitions" |
+    .toolchain.prelude="prelude" | .toolchain.ukehi_rules=1 |
+    .obligations |= map(.depends_on=[])
+' packet >transfer.ofuda
+jq '{name:.package.name,core,definitions,prelude:.toolchain.prelude,
+    rules:.toolchain.ukehi_rules,goals:[.obligations[]|{id,class,goal}]}' transfer.ofuda >observer
+zip -Xq all.zip transfer.ofuda transfer.evidence/*
+mkdir ordered
+"$bin" stage-ordered transfer core observer all.zip ordered >tag
+test "$(cat tag)" = '["x64","build"]'
+cmp ordered/ofuda transfer.ofuda
+for i in 0 1 2; do cmp "$i.data" "ordered/$i.cert"; done
+"$bin" verify-ordered transfer core observer all.zip ordered >verified
+cmp tag verified
+reject stage-ordered transfer core observer all.zip ordered
+for change in '.name="ledger"' '.core="changed"' '.definitions="other"' '.prelude="other"' '.rules=2' \
+              '.goals|=reverse' '.goals[0].class="example"' '.goals[1].goal="changed"' \
+              '.goals[1].id="other"' 'del(.goals[1])'; do
+    jq "$change" observer >bad
+    reject stage-ordered transfer core bad all.zip empty
+    test -z "$(ls -A empty)"
+done
+cp core extra
+printf x >>extra
+reject stage-ordered transfer extra observer all.zip empty
+reject stage-ordered gate core observer all.zip empty
+for f in ofuda 0.cert 1.cert 2.cert; do
+    cp "ordered/$f" saved
+    printf ' ' >>"ordered/$f"
+    reject verify-ordered transfer core observer all.zip ordered
+    mv saved "ordered/$f"
+done
+touch ordered/extra
+reject verify-ordered transfer core observer all.zip ordered
+cp transfer.ofuda original
+for change in '.obligations[1].depends_on=["extra"]' '.obligations[2].axioms=["extra"]' \
+              '.obligations[0].status="open"' '.base="other"' '.obligations[1].goal="changed"' \
+              '.obligations[0].evidence=.obligations[1].evidence'; do
+    jq "$change" original >transfer.ofuda
+    zip -Xq rejected.zip transfer.ofuda transfer.evidence/*
+    reject stage-ordered transfer core observer rejected.zip empty
+    test -z "$(ls -A empty)"
+done
 # The service identity reader uses the complete ordered inventory.
 cp -R transfer.evidence gate.evidence
 jq '.package={name:"gate",kind:"bin"}' packet >gate.ofuda

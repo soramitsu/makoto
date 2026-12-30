@@ -64,18 +64,41 @@ refuse 'unexpected module TopWrappers' prepare "$pins" corrected "$here/.."
 echo 'Matched the 13 Lean command records and ten-theorem ledger, and refused six altered inputs.'
 if [ -n "$archive" ]; then
     mkdir prior current
-    cp "$archive/top_control.py" "$archive/top_variant.py" "$archive/top_depth.py" prior/
+    cp "$archive/top_control.py" "$archive/top_variant.py" "$archive/top_depth.py" "$archive/top_native.py" prior/
     cp "$here/../top_control.py" "$here/../top_variant.py" current/
+    mkdir -p current/top_probes/src
+    for file in src/main.mkt Kamotsu.toml abi.json; do
+        cp "$here/../top_probes/$file" "current/top_probes/$file"
+        cp "$here/../top_probes/$file" "current/top_probes.${file##*.}"
+    done
+    mkdir -p current/wrapper_repair/src
+    for file in src/main.mkt Kamotsu.toml plan.json corrected.lean.in; do
+        cp "$here/../wrapper_repair/$file" "current/wrapper_repair/$file"
+        ext=${file##*.}
+        if [ "$ext" = in ]; then ext=lean.in; fi
+        cp "$here/../wrapper_repair/$file" "current/wrapper_repair.$ext"
+    done
     for mode in variant-archive control-archive; do
         "$bin" "$mode" "$pins" prior current >result
         grep -qx ok result
     done
-    for file in prior/top_control.py prior/top_variant.py prior/top_depth.py \
+    for file in prior/top_control.py prior/top_variant.py prior/top_depth.py prior/top_native.py \
+                current/top_probes.mkt current/top_probes.toml current/top_probes.json \
+                current/wrapper_repair.mkt current/wrapper_repair.toml \
+                current/wrapper_repair.json current/wrapper_repair.lean.in \
                 current/top_control.py current/top_variant.py; do
         cp "$file" saved
         echo >>"$file"
         refuse 'invalid depth proof' variant-archive "$pins" prior current
         mv saved "$file"
     done
-    echo 'Checked both historical readers and refused five source changes.'
+    for file in current/top_probes/src/main.mkt current/top_probes/Kamotsu.toml current/top_probes/abi.json \
+                current/wrapper_repair/src/main.mkt current/wrapper_repair/Kamotsu.toml \
+                current/wrapper_repair/plan.json current/wrapper_repair/corrected.lean.in; do
+        cp "$file" saved
+        echo >>"$file"
+        refuse 'invalid depth proof' control-archive "$pins" prior current
+        mv saved "$file"
+    done
+    echo 'Checked both historical readers and refused twenty source changes.'
 fi

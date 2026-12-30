@@ -42,7 +42,7 @@ impl Scratch {
         loop {
             let n = SERIAL.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!(".saniwa-{}-{n}", std::process::id()));
-            let mut builder = DirBuilder::new();
+            let builder = &mut DirBuilder::new();
             #[cfg(unix)]
             builder.mode(0o700);
             match builder.create(&path) {
@@ -70,6 +70,27 @@ impl Drop for Scratch {
     }
 }
 
+/// Refuse a replaced leaf at open time and inspect the actual descriptor before
+/// consuming anything. On Unix a swapped FIFO must not block waiting for a writer.
+pub(crate) fn open_regular(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let flags =
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+        File::from(open(path, flags, Mode::empty())?)
+    };
+    #[cfg(windows)]
+    let file = makoto_base::windows_fs::regular(path)?;
+    #[cfg(not(any(unix, windows)))]
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    Ok((file, metadata))
+}
+
 /// Check the size before reading, then enforce it while reading too. A producer's scratch
 /// is opened only after its process has exited. The Seatbelt profile denies subprocesses.
 pub(crate) fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>, Diagnostic> {
@@ -80,13 +101,34 @@ pub(crate) fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>, Diagnos
     if meta.len() > limit as u64 {
         return Err(error("W0101", "file exceeds the byte limit"));
     }
-    let file = File::open(path).map_err(io_error)?;
+    let (file, opened) = open_regular(path).map_err(io_error)?;
+    if opened.len() != meta.len() {
+        return Err(error("W0009", "file length changed before reading"));
+    }
+    read_sized(file, opened.len(), limit)
+}
+
+pub(crate) fn read_sized(file: File, length: u64, limit: usize) -> Result<Vec<u8>, Diagnostic> {
+    if length > limit as u64 {
+        return Err(error("W0101", "file exceeds the byte limit"));
+    }
+    // One extra byte detects growth without reserving the whole policy limit.
+    let bound = usize::try_from(length)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| error("W0101", "file too large to read"))?;
     let mut bytes = Vec::new();
-    file.take(limit as u64 + 1)
+    bytes
+        .try_reserve_exact(bound)
+        .map_err(|_| error("W0101", "file too large to read"))?;
+    file.take(bound as u64)
         .read_to_end(&mut bytes)
         .map_err(io_error)?;
     if bytes.len() > limit {
         return Err(error("W0101", "file exceeds the byte limit"));
+    }
+    if bytes.len() as u64 != length {
+        return Err(error("W0009", "file length changed while reading"));
     }
     Ok(bytes)
 }
@@ -337,6 +379,43 @@ pub(crate) fn run_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regular_reads_check_exact_size_and_detect_drift() {
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = dir.path().join("proof");
+        fs::write(&path, []).unwrap();
+        assert!(read_regular(&path, 0).unwrap().is_empty());
+        fs::write(&path, b"abc").unwrap();
+        assert_eq!(read_regular(&path, 3).unwrap(), b"abc");
+        assert_eq!(read_regular(&path, usize::MAX).unwrap(), b"abc");
+        assert_eq!(read_regular(&path, 2).unwrap_err().code, "W0101");
+        assert_eq!(read_regular(dir.path(), 100).unwrap_err().code, "W0009");
+        for length in [2, 4] {
+            let file = open_regular(&path).unwrap().0;
+            assert_eq!(read_sized(file, length, 5).unwrap_err().code, "W0009");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opened_leaves_refuse_links_fifos_and_devices() {
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = dir.path().join("proof");
+        let link = dir.path().join("link");
+        fs::write(&path, b"abc").unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(open_regular(&link).is_err());
+        assert!(open_regular(Path::new("/dev/null")).is_err());
+        let fifo = dir.path().join("fifo");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(open_regular(&fifo).is_err());
+        assert!(read_regular(&fifo, 10).is_err());
+    }
 
     fn output(stdout: &str, stderr: &str) -> Output {
         Output {

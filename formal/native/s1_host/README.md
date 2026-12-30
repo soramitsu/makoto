@@ -39,3 +39,11 @@ proof requests, probe output and reporting. They require no Windows
 archives. Full runs also require the checked parents and Lean. Inputs
 from modeled packets are useful for regression testing. They do not
 establish review provenance.
+
+The `task-levels` job reuses the completed `echo-worker-clock` tree
+via `--clock`. Its earlier constructor proofs import the generated
+Echo rows. The driver also needs `--questions`, `--claims`,
+`--composition`, `--contracts`, `--reviewed` and `--provider`.
+It rereads all Windows release inputs after the probe and compares
+each with the original snapshot. The graph check alone establishes
+neither scheduler progress nor a source postcondition.

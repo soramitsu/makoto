@@ -33,7 +33,7 @@ The [Makoto checker](src/main.mkt) has three stages.
   Core entries into a refusal.
 
 The host invokes the independent source verifier, Flow and call-graph
-replays, Saniwa, CRC audits and [effect observers](../normal_effects.py).
+replays, Saniwa, CRC audits and [effect observers](../normal_effects.sh).
 The effect and counterexample observers still use Python. Their
 `--release-observers` bridge consumes the checked A2 group rows and returns
 the observations to the Makoto checker. A successful run publishes

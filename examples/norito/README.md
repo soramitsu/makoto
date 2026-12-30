@@ -1,22 +1,65 @@
 # Norito binary codec in Makoto
 
-This package reads and writes uncompressed Norito v1 frames in the fixed, compact and dense layouts. The codec, CRC64-XZ and schema digest are implemented in Makoto. The Rust reference is a test dependency. The package uses caller-owned buffers and returns `None` for malformed input, a value outside the wire type's range, or insufficient destination space.
+This package reads and writes uncompressed Norito v1 frames in fixed,
+compact and dense layouts. The codec, CRC64-XZ and schema digest are
+implemented in Makoto. The package uses caller-owned buffers and returns
+`None` for malformed input, out-of-range values or insufficient space.
 
-From the Makoto repository root, fetch the pinned libraries and measure current native proof coverage. [Pinned libraries](../../libraries/README.md)
+## Frame and literal conformance
+
+Run from the repository root with Python 3.12, a C11 compiler and a
+[bootstrapped seed](../../selfhost/README.md#start-without-rust).
 
 ```sh
-python3 libraries/checkout.py
-cargo build --locked -p kamotsu
-target/debug/kamotsu --package libraries/norito proof-coverage
+python3.12 -IB examples/norito/conformance/compare.py
 ```
 
-The sample frames and decodes the UTF-8 string `Norito 誠` under Rust's `alloc::string::String` identity. Signed Norito revision `00df9543` passed independent source verification. Consumer programs also pass their own proof gate before native code emission. [Source verification and reproduction](../../docs/native-proof-tasks.md)
+The [launcher](conformance/compare.py) uses the [pinned packages](../../selfhost/norito-pinned)
+by default. Pass `--norito libraries/norito` to compare a separate local
+checkout and its declared SHA-2 and SIMD UTF-8 dependencies. Use
+`--seed PATH` to select an existing self-hosted compiler.
 
-The proof-gated release conformance driver passed all 2,920 obligations. It independently encoded typed values in Makoto and Rust, compared every frame byte, and sent each implementation's output to the other decoder. Against Iroha Rust revision `89227f74` it matched 102 binary frames and ten text literals. Both implementations rejected the same 18 malformed binary inputs and thirteen malformed literals. [Conformance driver](conformance/compare.py)
+The [independent reference](conformance/reference.mkt) generates the
+original 142 vectors in Makoto. Its [frame encoder](conformance/reference_frames.mkt),
+[typed decoder](conformance/reference_decode.mkt) and [literal routines](conformance/reference_literals.mkt)
+use the standard library. The [client](conformance/driver.mkt) uses the
+Norito package. Each implementation decodes the other's output. Both
+must reproduce the 102 frames and ten literals byte for byte and agree
+on all 18 binary and 13 literal refusals. The formatted empty body
+counts as a parse refusal. Checksums require four uppercase hexadecimal
+digits, including leading zeroes. The inputs include `0000`, `FFFF`,
+`x:6#01FE` and the refused spelling `x:6#+1FE`.
 
-The Makoto interpreter, checked native executable and release native executable each matched 102 Rust frames byte for byte across the three layouts and agreed with Rust on all 18 binary rejections. The set includes empty collections, 127- and 128-byte strings, a derived enum with tag 300, and a map with numeric keys.
+The launcher pins the vector stream, original generated Makoto program
+and complete reply transcript against the archived comparison with Iroha
+`89227f74182d469837296ccf2ff4a7c2b44abbef`. Only the seed variant adds
+transitive module declarations, moves a match into a local binding and
+renames a shadowed variable. The optional `--iroha PATH` checks that the
+historical commit is present locally. No external checkout is needed
+for the default run.
 
-All three Makoto modes also matched ten Rust text literals byte for byte and agreed with Rust on thirteen rejected spellings. This run used the local Rust checkout with canonical checksum parsing and Zstandard dictionary building enabled. Both formatters accept an empty body and both parsers require a nonempty body. A checksum has four uppercase ASCII hexadecimal digits, including leading zeroes. Both parsers accept `x:6#01FE` and reject `x:6#+1FE`. The valid cases cover CRC values `0000` and `FFFF`. The Rust snapshot used for the original Norito certificate accepted a leading plus sign. The current Rust parser checks each checksum digit against the documented alphabet.
+## Separate proof and ABI checks
+
+The original proof-gated release driver passed 2,920 obligations.
+The interpreter, checked native and release native executables each
+matched the Iroha implementation on the same corpus. Coverage includes
+empty collections, 127- and 128-byte strings, a derived enum with tag
+300 and a map with numeric keys. The seed comparison checks runtime
+behavior. It does not replay those release proofs.
+
+To exercise the original generated application with existing tools,
+select `--backend interpreter` or `--backend native` with `--kamotsu PATH`,
+or `--backend release` with `--makotoc PATH`. Use `--backend all` with
+both tools to include those three checks alongside the seed. For a
+specific release, supply its matching `--norito PATH` and source closure.
+
+The sample frames and decodes the UTF-8 string `Norito 誠` with the
+`alloc::string::String` identity. Signed Norito revision `00df9543`
+passed independent source verification. To measure current proof coverage
+with a matching installed Kamotsu, fetch the [pinned libraries](../../libraries/README.md)
+and run `kamotsu --package libraries/norito proof-coverage`. See the
+[source proof tasks](../../docs/native-proof-tasks.md) for qualification.
+
 
 The checked and optimized Darwin ARM64 libraries also passed direct public ABI comparisons. For each library, 587 text lengths, two corpora and six alignments produced 14,088 successful writes identical to Rust and 7,044 one-byte-short refusals with the buffer and cursor preserved. The public frame reader agreed with Rust’s structural reader on all 684 comparable cases. Another 60 cases checked Makoto’s ABI refusal paths. Rust’s untyped intermediate view limits padding to 64 bytes. For 64 valid 128-aligned cases with 88 padding bytes, Rust’s typed structural reader and exact String payload decoder accepted the data, while its framed `decode_from_bytes` entry refused it. [Public encoder comparison](conformance/public_string_abi.py) · [Public reader comparison](conformance/public_frame_reader.py)
 

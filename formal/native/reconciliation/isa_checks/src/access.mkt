@@ -1,0 +1,132 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::find;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::encoded;
+
+struct Edit {
+    zone: u8, pc: usize, before: u32, after: u32, reason: Vec<u8>,
+}
+
+fn change(zone: u8, pc: usize, before: u32, after: u32, reason: &[u8]) -> Option<Edit> uses alloc {
+    let text = copy(&reason)?;
+    Some(Edit { zone:zone, pc:pc, before:before, after:after, reason:text })
+}
+
+// Keep expectations local. The host receives only the affected body,
+// instruction index, replacement word and exploration entry point.
+fn edit(i: usize) -> Option<Edit> uses alloc {
+    if i == 0 { return change(0,34,0xd10603ff,0xd10643ff,b"stack escape"); }
+    if i == 1 { return change(0,55,0xa916c3ed,0xa916c3ee,b"corrupt saved state"); }
+    if i == 2 { return change(0,74,0x54000c22,0x54000c23,b"selector bounds"); }
+    if i == 3 { return change(0,85,0xf8687a99,0xf8686a99,b"unrecognized address"); }
+    if i == 4 { return change(0,129,0x91000508,0x91000108,b"loop range or progress"); }
+    if i == 5 { return change(0,166,0xa9000c1e,0xa9000c12,b"private state in scalar"); }
+    if i == 6 { return change(0,640,0x3ccf11a5,0x3ccf21a5,b"selector window"); }
+    if i == 7 { return change(0,981,0xa94567fa,0xa945e7fa,b"callee save"); }
+    if i == 8 { return change(1,1,0x54000082,0x54000083,b"guard refusal"); }
+    if i == 9 { return change(1,63,0xf90003e8,0xf90003e7,b"dead caller register"); }
+    if i == 10 { return change(1,67,0x910103e4,0x9100c3e4,b"descriptor mismatch"); }
+    if i == 11 { return change(1,71,0x9400cfca,0x9400cfcb,b"wrong batch edge"); }
+    if i == 12 { return change(2,21,0x381c83a1,0x381c83a0,b"assertion arguments"); }
+    if i == 13 { return change(2,25,0x54001fa1,0x54001fa0,b"assertion arguments"); }
+    if i == 14 { return change(2,267,0xa900266a,0xa900266b,b"tuple permutation"); }
+    if i == 15 { return change(2,276,0x9102c3ff,0x910303ff,b"misaligned caller SP"); }
+    if i == 16 { return change(2,278,0xd10103a0,0xd10123a0,b"assertion arguments"); }
+    None
+}
+
+fn label(out: &mut Writer, zone: u8) uses alloc {
+    if zone == 0 { put(&mut out,b"batch"); }
+    else if zone == 1 { put(&mut out,b"adapter"); }
+    else { put(&mut out,b"closure"); }
+}
+
+pub fn requests(batch: &[u8], adapter: &[u8], closure: &[u8]) -> Option<Vec<u8>> {
+    if batch.len() != 3956 || adapter.len() != 308 || closure.len() != 1124 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..17usize {
+        let e = edit(i)?;
+        if e.pc >= 989 { return None; }
+        let pos = 4*e.pc;
+        let word = if e.zone == 0 { std::little_endian::load32(&batch,pos) }
+                   else if e.zone == 1 { std::little_endian::load32(&adapter,pos) }
+                   else { std::little_endian::load32(&closure,pos) };
+        if word != e.before || word == e.after { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[\"");
+        label(&mut out,e.zone);
+        put(&mut out,b"\",");
+        number(&mut out,e.pc as u64);
+        put(&mut out,b",");
+        number(&mut out,e.after as u64);
+        if e.zone == 0 && e.pc >= 84 && e.pc <= 166 { put(&mut out,b",84]"); }
+        else { put(&mut out,b",0]"); }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn rejections(out: &mut Writer, doc: &[u8], start: usize) -> Option<()> uses alloc {
+    let results = array_offsets(&doc,start)?;
+    if results.len() != 17 { return None; }
+    put(&mut out,b",\"rejected\":{");
+    for i in 0usize..17usize {
+        if i >= results.len() { return None; }
+        let e = edit(i)?;
+        let reason = string(&doc,results[i])?;
+        if find(&reason,&e.reason,0) >= reason.len() ||
+           find(&reason,b"unknown",0) < reason.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        label(&mut out,e.zone);
+        put(&mut out,b"[");
+        number(&mut out,e.pc as u64);
+        put(&mut out,b"]\":");
+        put_json(&mut out,&doc,results[i])?;
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+// The image reader authenticates the three bodies. The live symbolic
+// interpreter supplies the visited paths, obligations and memory accesses.
+pub fn report(batch: &[u8], observations: &[u8]) -> Option<Vec<u8>> {
+    if batch.len() != 3956 { return None; }
+    let d = std::json_order::compact_ascii(&observations)?;
+    let row = array_offsets(&d,0)?;
+    if row.len() < 5 || row.len() > 6 { return None; }
+    let digest = string(&d,row[0])?;
+    let solver = string(&d,row[1])?;
+    if digest.len() != 64 || !std::hex::is_lowercase(&digest) || solver.len() == 0 { return None; }
+    let statuses = encoded(&d,row[2])?;
+    let labels = spans::names(&statuses)?;
+    let batch_words = std::json::field(&d,row[3],b"words");
+    let caller_words = std::json::field(&d,row[4],b"words");
+    if std::json_value::unsigned(&d,batch_words)? != 989 ||
+       std::json_value::unsigned(&d,caller_words)? != 358 { return None; }
+    let hash = std::sha256::hex(&batch);
+    let mut out = writer();
+    put(&mut out,b"{\"image_sha256\":");
+    put_json(&mut out,&d,row[0])?;
+    put(&mut out,b",\"batch_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"solver\":");
+    put_json(&mut out,&d,row[1])?;
+    put(&mut out,b",\"spans\":");
+    put(&mut out,&labels);
+    put(&mut out,b",\"batch\":");
+    put_json(&mut out,&d,row[3])?;
+    put(&mut out,b",\"caller\":");
+    put_json(&mut out,&d,row[4])?;
+    if row.len() == 6 { rejections(&mut out,&d,row[5])?; }
+    put(&mut out,b"}");
+    finish(out)
+}

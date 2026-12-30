@@ -1,0 +1,88 @@
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::put_json;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json::item;
+use std::json::field;
+use std::json::end;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::sha256::hex;
+
+fn digests(out: &mut Writer, doc: &[u8], at: usize) -> Option<()> uses alloc {
+    let entries = member_offsets(&doc,at)?;
+    put(&mut out,b"{");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let raw = string(&doc,entries[i].value)?;
+        let digest = hex(&raw);
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,entries[i].key)?;
+        put(&mut out,b":\"");
+        put(&mut out,&digest);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn compare(doc: &[u8], base: &[u8]) -> Option<Vec<u8>> {
+    let sail = item(&doc,0,0);
+    let bank = item(&doc,0,2);
+    if !same(&doc,sail,item(&doc,0,1)) || !same(&doc,bank,item(&doc,0,3)) { return None; }
+    let stop = end(&doc,sail);
+    if sail >= doc.len() || doc[sail] != 123 || stop > doc.len() || stop <= sail || stop-sail <= 2 ||
+       doc[stop-1] != 125 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&doc[sail..stop-1]);
+    put(&mut out,b",\"add32\":");
+    put_json(&mut out,&doc,item(&doc,0,4))?;
+    put(&mut out,b",\"pins\":[");
+    for i in 5usize..9 {
+        if i > 5 { put(&mut out,b","); }
+        digests(&mut out,&doc,item(&doc,0,i))?;
+    }
+    put(&mut out,b"]},{\"routes\":");
+    put_json(&mut out,&doc,bank)?;
+    put(&mut out,b",\"base\":\"");
+    let digest = hex(&base);
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"c\":");
+    digests(&mut out,&doc,item(&doc,0,9))?;
+    put(&mut out,b"}]");
+    let bytes = finish(out)?;
+    if bytes.len() <= 2 { return None; }
+    Some(bytes)
+}
+
+pub fn ordinals(doc: &[u8]) -> Option<Vec<u8>> {
+    let table = array_offsets(&doc,item(&doc,0,0))?;
+    let observed = item(&doc,0,1);
+    if table.len() != 6 { return None; }
+    for i in 0usize..6 {
+        if i >= table.len() { return None; }
+        let key = string(&doc,item(&doc,table[i],0))?;
+        let row = string(&doc,item(&doc,table[i],1))?;
+        let prefix = std::bytes::concat(&key,b"_")?;
+        let names = array_offsets(&doc,field(&doc,observed,&key))?;
+        if names.len() == 0 { return None; }
+        let mut labels = writer();
+        for j in 0usize..names.len() {
+            if j >= names.len() { return None; }
+            let name = string(&doc,names[j])?;
+            if !starts_with(&name,&prefix) || name.len() <= prefix.len() { return None; }
+            if j > 0 { put(&mut labels,b" "); }
+            put(&mut labels,&name[prefix.len()..name.len()]);
+        }
+        let decoded = finish(labels)?;
+        if !equal(&row,&decoded) { return None; }
+    }
+    copy(b"ok")
+}

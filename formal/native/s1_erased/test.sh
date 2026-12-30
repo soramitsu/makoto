@@ -18,15 +18,23 @@ reject() {
     if "$bin" "$@" >out 2>err; then echo "accepted $*" >&2; exit 1; fi
     test ! -s out && test -s err
 }
-for key in base parents roots fixtures targets slots probes; do
-    "$bin" plan "$key" >"$key"
+for key in base package files parents roots fixtures targets slots probes releases; do
+    "$bin" plan "$key" >listing
+    mv listing "$key"
 done
-test "$(wc -l <fixtures)" -eq 13
-test "$(sort -u targets | wc -l)" -eq 273
-test "$(wc -l <slots)" -eq 20
-test "$(wc -l <probes)" -eq 13
-test "$(wc -l <parents)" -eq 5
+test "$(wc -l <fixtures)" -eq 23
+test "$(sort -u targets | wc -l)" -eq 448
+test "$(wc -l <slots)" -eq 31
+test "$(wc -l <probes)" -eq 21
+grep -Fx 'ghostorder DataErasedOrder' fixtures >/dev/null
+grep -Fx 'ghostorder 5' slots >/dev/null
+grep -Fx 'DataErasedForallProbe ghostforall prost ghosttree ghostchoice ghostlocals ghostdeep ghostfinite ghostnamed ghostorder' probes >/dev/null
+test "$(wc -l <parents)" -eq 7
 head -n 4 parents | cmp - base
+head -n 5 parents | cmp - files
+test "$(tail -1 package)" = DataPackage
+test "$(wc -l <roots)" -eq 6
+test "$(sort -u releases | wc -l)" -eq 11
 reject plan foo
 reject manifest ../ghostarms
 "$bin" manifest ghostarms | grep -Fx 'name = "ghostarms"' >/dev/null
@@ -71,32 +79,119 @@ reject invalid core 14
 reject changed core 0
 reject changed core 8
 
-# Keep the expected trailers independent of the checker. The first
-# probe contributes two rows and the next the remaining 508.
-awk 'BEGIN {for(i=1;i<=510;i++)print "row",i}' >production
+# Reserve the last function header and 13 goals for the mixed proof.
+# Keep the expected trailers independent of the checker.
+awk 'BEGIN {for(i=1;i<=687;i++)print "row",i}' >production
 head -n 2 production >DataErasedProbe
-tail -n +3 production >DataErasedRuntimeProbe
-n=1
+sed -n '3,673p' production >DataErasedRuntimeProbe
+tail -n 14 production >DataErasedForallProbe
+# Production printer order and terminal summary order differ.
+set -- 0 2 3 4 5 9 10 11 12 13 14 15 16 18 19 20 21 22 6,7 8 17
 while read -r name _args; do
-    if [ "$n" -gt 1 ]; then sed -n "${n}p" "$here/expected" >>"$name"; fi
-    n=$((n+1))
+    if [ "$1" != 0 ]; then sed -n "${1}p" "$here/expected" >>"$name"; fi
+    shift
 done <probes
+test "$#" -eq 0
 "$bin" check . >report
 cmp "$here/expected" report
 printf 'row 2\nrow 1\n' >DataErasedProbe
 reject check .
 head -n 2 production >DataErasedProbe
 cp production saved
-head -n 509 saved >production
+head -n 686 saved >production
 reject check .
+# Even matching streams must fail if both omit the mixed proof.
+head -n 673 saved >production
+cp DataErasedForallProbe complete
+tail -n 1 complete >DataErasedForallProbe
+reject check .
+cp complete DataErasedForallProbe
 cp saved production
 echo extra >>production
 reject check .
 cp saved production
 echo unexpected >>DataErasedEvidenceProbe
 reject check .
-sed -n '9p' "$here/expected" >DataErasedEvidenceProbe
+sed -n '12p' "$here/expected" >DataErasedEvidenceProbe
 "$bin" check . | cmp - report
+for probe in DataErasedFailureProbe DataErasedSubrangeProbe DataErasedDivideProbe DataErasedLoopProbe; do
+    cp "$probe" backup
+    sed '1d' backup >"$probe"
+    reject check .
+    cp backup "$probe"
+done
 echo changed >>DataErasedSafetyProbe
 reject check .
 echo 'Checked parent reuse, printers, Core edits and ordered erasure reports'
+
+# Independent domains and bytes. Numbering follows Core declaration order
+# even when a lemma appears before the first function in the Ofuda.
+"$bin" release ghostorig >bare.toml
+"$bin" manifest ghostorig | sed '/^\[capabilities\]/,$d' >trimmed
+cmp trimmed bare.toml
+reject release ghostrefusal
+printf 'assert x == y; assert x == y;\n' >statement
+"$bin" refusal statement >edited
+printf 'assume x == y; assert x == y;\n' | cmp - edited
+reject refusal core
+digest() {
+    if command -v sha256sum >/dev/null; then sha256sum
+    else shasum -a 256
+    fi | cut -c1-64
+}
+mkdir evidence receipt
+a='{"name":{"module":"ledger","name":"a"}}'
+b='{"name":{"module":"ledger","name":"unused"}}'
+law='{"name":{"module":"proof","name":"law"}}'
+make_core() {
+    printf '{"fns":[%s,%s],"lemmas":[%s]}' "$a" "$1" "$law" >program
+    pin=$({ printf 'makoto.core.v1\000'; cat program; } | digest)
+}
+make_core "$b"
+printf 'witness' >proof
+key=$({ printf 'makoto.evidence.v1\000'; cat proof; } | digest)
+cp proof "evidence/$key"
+zero=$(printf '%064d' 0)
+goal() {
+    printf '{"id":"%s","status":"proved","axioms":[],"evidence":"sha256:%s","goal":"sha256:%s"}' \
+        "$1" "$key" "$zero"
+}
+bundle() {
+    printf '{"base":"sha256:%s","core":"sha256:%s","assumptions":[],"obligations":[%s,%s,%s]}' \
+        "$zero" "$pin" "$(goal 'proof::law#1')" "$(goal 'ledger::a#1')" "$(goal 'proof::law#2')" >ofuda
+}
+bundle
+"$bin" receipts program ofuda evidence receipt >counts
+printf '1\n0\n2\n' | cmp - counts
+cmp receipt/counts counts
+cmp receipt/core.json program
+dd if=/dev/zero bs=32 count=1 2>/dev/null >zeros
+cmp zeros receipt/base
+for item in 0.0 2.0 2.1; do
+    cmp proof "receipt/$item.cert"
+    cmp zeros "receipt/$item.goal"
+done
+reject receipts program ofuda evidence receipt
+bad_table() {
+    mkdir partial
+    reject receipts program "$1" evidence partial
+    test ! -e partial/counts
+    rm -r partial
+}
+for edit in 's/"proved"/"open"/' 's/"axioms":\[\]/"axioms":["added"]/' \
+            's/"assumptions":\[\]/"assumptions":[1]/' 's/proof::law/missing::law/' \
+            's/ledger::a#1/ledger::a/' 's/"goal":"sha256:0/"goal":"sha256:g/' \
+            's/"base":"sha256:0/"base":"sha256:/' 's/"evidence":"sha256:/&..\//' ; do
+    sed "$edit" ofuda >bad
+    bad_table bad
+done
+printf x >>"evidence/$key"
+bad_table ofuda
+rm "evidence/$key"
+bad_table ofuda
+cp proof "evidence/$key"
+make_core "$a"
+bad_table ofuda
+bundle
+bad_table ofuda
+echo 'Checked declaration order, receipt digests, source refusal and changed evidence.'

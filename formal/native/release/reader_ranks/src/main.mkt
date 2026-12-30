@@ -1,3 +1,4 @@
+mod linked;
 mod compose;
 use compose::compose;
 mod modes;
@@ -9,10 +10,44 @@ use std::bytes::equal;
 use std::file_args::read_argument;
 use std::json_text::compact;
 
-fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+fn options() -> Option<Vec<u8>> uses env,alloc {
+    let args = std::cli::arguments(2,19)?;
+    let keys = b"image core out control readers prefix utf8 vector scalar fixtures domains";
+    let d = std::cli_options::object(&args,&keys,b"leaf-domains")?;
+    let leaf = std::json::is_value(&d,std::json::field(&d,0,b"leaf-domains"),b"true");
+    let names = std::byte_fields::split_ranges(&keys,b" ")?;
+    let mut out = std::byte_writer::writer();
+    if leaf { std::byte_writer::put(&mut out,b"leaf\0"); }
+    else { std::byte_writer::put(&mut out,b"compose\0"); }
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let a = names[i].start;
+        let b = names[i].end;
+        if a >= b || b > keys.len() { return None; }
+        let pos = std::json::field(&d,0,&keys[a..b]);
+        if i >= 5 && (i < 9) != leaf {
+            if pos < d.len() { return None; }
+            continue;
+        }
+        let value = std::json_value::string(&d,pos)?;
+        std::byte_writer::put(&mut out,&value);
+        std::byte_writer::put(&mut out,b"\0");
+    }
+    std::byte_writer::finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
     let mut mode = [0u8;16];
     let n = os_arg(1,&mut mode);
     if n < 0 { return None; }
+    if equal(&mode[0..n as usize],b"--options") { return options(); }
+    if n > 2 && mode[0] == 45 && mode[1] == 45 {
+        let dir = std::file_args::path_argument(2)?;
+        let mut extra = [0u8;1];
+        let last = os_arg(3,&mut extra);
+        if last != -2 { return None; }
+        return linked::inspect(&mode[0..n as usize],&dir);
+    }
     let raw = read_argument(2,1048576)?;
     let d = compact(&raw)?;
     let text = read_argument(3,67108864)?;

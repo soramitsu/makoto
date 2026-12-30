@@ -6,9 +6,9 @@ the repository root.
 
 ```sh
 sh formal/native/saniwa/span_checks/test.sh
-python3 -B formal/native/saniwa/verify.py --span-replay \
+sh formal/native/saniwa/verify.sh --span-replay \
   "$public" "$writer" "$evidence" "$out/callers"
-python3 -B formal/native/saniwa/verify.py --span-transfer-replay \
+sh formal/native/saniwa/verify.sh --span-transfer-replay \
   "$public" "$ofuda" "$artifact" "$out/transfers" \
   --package "$package" --kamotsu "$kamotsu" --evidence "$transfers"
 ```
@@ -22,11 +22,11 @@ matching source verifier. The two evidence families are distinct.
 
 The Makoto package checks the linked machine and source changes, generates
 the Lean counterexamples, exchanges the encoded proof objects and checks
-the identities used in both reports. The host in `saniwa/verify.py`
-opens the archives, invokes the independent image reader and symbolic
-executors, runs Kamotsu, Lean, leanchecker and the Saniwa verifier, and
-publishes the accepted receipts. Keep the module closure checks on both
-sides of the bridge replay.
+the identities used in both reports. The [driver](replay.sh) opens the
+archives and runs the native image, Core and writer readers, Kamotsu,
+Lean, leanchecker and Saniwa. The transfer check rebuilds the callee
+and compares the module closure before and after compiling the bridge.
+Use the pinned Lean library that generated the archived objects.
 
 * `callers` and `transfer` consume the original image, its checked file
   ranges and a control ordinal. Each packet contains a JSON line followed
@@ -39,8 +39,8 @@ sides of the bridge replay.
   that the evidence goal differs.
 * `bind`, `replay` and `receipt` compare the decision replay to the
   instruction theorem. `callee`, `objects` and `summary` bind the transfer
-  replay to the checked callee, source and proof bytes. The host supplies
-  compact key-sorted JSON observations from the ordinary readers.
+  replay to the checked callee, source and proof bytes. The `packet` command
+  assembles key-sorted observations from the reader outputs.
 
 The shell fixture exercises the controls and archive comparisons with
 synthetic inputs. Only a matching full replay establishes the result for

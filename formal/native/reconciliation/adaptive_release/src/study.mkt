@@ -1,0 +1,331 @@
+// Check the two measured links and join observations across release,
+// Core, CPU and LRAT readers. Only read fixed names in the private work
+// directory. The two independent observations are produced out of process.
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::ordered_object;
+use std::json_members::overlay;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::encoded;
+use std::json_value::member_offsets;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn load(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::file_snapshot::read(&file,67108864) { Ok(d) => Some(d), Err(_) => None, }
+}
+
+fn doc(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = load(&root,&name)?;
+    std::json_object::checked(&raw)
+}
+
+fn take(data: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    encoded(&data,field(&data,0,&name))
+}
+
+fn text(data: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&data,field(&data,0,&name))
+}
+
+fn pinned(work: &[u8], build: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let pinned = doc(&work,b"pins.json")?;
+    encoded(&pinned,field(&pinned,field(&pinned,0,b"builds"),&build))
+}
+
+fn option(work: &[u8], key: &[u8]) -> Option<bool> uses alloc,fs {
+    let opts = doc(&work,b"options")?;
+    boolean(&opts,field(&opts,0,&key))
+}
+
+fn pretty(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let output = std::json_text::indented(&raw,2)?;
+    concat(&output,b"\n")
+}
+
+fn tools(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let pins = doc(&work,b"study.json")?;
+    let files = take(&pins,b"tools")?;
+    text(&files,b"kamotsu")?;
+    text(&files,b"makotoc")?;
+    let root = path(&work,b"tools")?;
+    if !std::file_manifest::verify(&root,&files,true,1099511627776) { return None; }
+    copy(b"true")
+}
+
+fn induction(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let record = doc(&work,b"induction")?;
+    let key = text(&record,b"delta_core")?;
+    std::makoto_digest::key(&key)?;
+    concat(&key,b"\n")
+}
+
+// Use the authenticated private copy for both the formula projection
+// and the final identity. Never reopen the user's copy to emit a row.
+fn row(folder: &[u8], functions: bool, mutations: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = load(&folder,b"artifact")?;
+    let digest = std::makoto_digest::v1(b"artifact",&raw)?;
+    let receipt = doc(&folder,b"release")?;
+    let expected = text(&receipt,b"artifact")?;
+    if !equal(&digest,&expected) { return None; }
+    if functions {
+        let artifact = std::json_object::checked(&raw)?;
+        return take(&artifact,b"fns");
+    }
+    let core = std::makoto_digest::v1(b"core",&raw)?;
+    let observed = doc(&folder,b"row")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"core",&core,true)?;
+    add_value(&mut fields,b"ofuda",&receipt,field(&receipt,0,b"ofuda"))?;
+    add_value(&mut fields,b"formula_and_proof",&observed,item(&observed,0,0))?;
+    add_value(&mut fields,b"statements",&observed,item(&observed,0,1))?;
+    if mutations { add_value(&mut fields,b"rejected",&observed,item(&observed,0,2))?; }
+    ordered_object(&fields)
+}
+
+fn rows(work: &[u8], evidence: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let list = doc(&work,b"builds")?;
+    let offsets = array_offsets(&list,0)?;
+    if offsets.len() == 0 { return None; }
+    let controls = option(&work,b"mutations")?;
+    let mut fields: Vec<u8> = vec_new();
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let name = string(&list,offsets[i])?;
+        pinned(&work,&name)?;
+        let folder = path(&work,&name)?;
+        let report = row(&folder,false,controls)?;
+        add(&mut fields,&name,&report,false)?;
+        let room = vec_try_reserve(&mut names,1);
+        if !room { return None; }
+        vec_push(&mut names,name);
+    }
+    if !std::file_tree::exact_names(&evidence,&names) { return None; }
+    let reports = ordered_object(&fields)?;
+    pretty(&reports)
+}
+
+// The specialized schedules must match the exact measured batch
+// before projecting the Z3 selector graph. Earlier schedules are
+// bound by the caller fixture in the projection reader.
+fn sample_input(work: &[u8], build: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = load(&work,b"body")?;
+    let pins = pinned(&work,&build)?;
+    if equal(&build,b"residual") || equal(&build,b"leading") || equal(&build,b"collected") {
+        let observed = hex(&raw);
+        let expected = text(&pins,b"body")?;
+        if !equal(&observed,&expected) { return None; }
+    }
+    Some(raw)
+}
+
+fn sample(work: &[u8], build: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    sample_input(&work,&build)?;
+    let receipt = doc(&work,b"release")?;
+    let sample = doc(&work,b"sample")?;
+    let graph = encoded(&sample,item(&sample,0,0))?;
+    let changed = encoded(&sample,item(&sample,0,1))?;
+    std::template::render_three(b"[@0@,@1@,@2@]",&receipt,&graph,&changed)
+}
+
+fn image(work: &[u8], build: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let pins = pinned(&work,&build)?;
+    let caller = text(&pins,b"caller")?;
+    let report = doc(&work,b"caller")?;
+    encoded(&report,field(&report,field(&report,0,b"images"),&caller))
+}
+
+fn link(work: &[u8], build: &[u8], dir: &[u8], kind: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let catalog = doc(&work,b"pins.json")?;
+    let drivers = take(&catalog,b"drivers")?;
+    let pins = pinned(&work,&build)?;
+    let measure = if equal(&kind,b"slices") { text(&pins,b"slices")? } else {
+        let image = image(&work,&build)?;
+        text(&image,b"image_sha256")?
+    };
+    let mut files: Vec<u8> = vec_new();
+    add(&mut files,b"measure",&measure,true)?;
+    add_value(&mut files,b"kernel.o",&pins,field(&pins,0,b"object"))?;
+    let report = object(&files)?;
+    add_value(&mut files,b"kernel.c",&pins,field(&pins,0,b"c_sha256"))?;
+    add_value(&mut files,b"main.rs",&catalog,field(&catalog,field(&catalog,0,b"main"),&kind))?;
+    let additions = object(&files)?;
+    let expected = overlay(&drivers,&additions)?;
+    if !std::file_manifest::verify(&dir,&expected,true,1099511627776) { return None; }
+    Some(report)
+}
+
+fn raw_code(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = concat(&name,b".code")?;
+    let data = doc(&folder,&file)?;
+    let first = item(&data,0,0);
+    let pc = unsigned(&data,item(&data,first,0))?;
+    if pc%4 != 0 { return None; }
+    let code = string(&data,item(&data,first,1))?;
+    std::hex::decode(&code)
+}
+
+fn body(work: &[u8], build: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let pins = pinned(&work,&build)?;
+    let expected = text(&pins,b"body")?;
+    let folder = path(&work,&build)?;
+    let raw = raw_code(&folder,b"chain")?;
+    let next = raw_code(&folder,b"slices")?;
+    let hash = hex(&raw);
+    if !equal(&hash,&expected) || !equal(&raw,&next) { return None; }
+    Some(raw)
+}
+
+fn checked_link(folder: &[u8], name: &[u8], replay: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let record = doc(&folder,&name)?;
+    let snapshot = concat(&name,b".measure")?;
+    let data = load(&folder,&snapshot)?;
+    let actual = hex(&data);
+    let expected = text(&record,b"measure")?;
+    if !equal(&actual,&expected) { return None; }
+    if !replay { return Some(record); }
+    let target = concat(&name,b".relink")?;
+    let verified = doc(&folder,&target)?;
+    std::json_edit::set_member(&record,0,b"relink",&verified)
+}
+
+fn certificates(fields: &mut Vec<u8>, work: &[u8], build: &[u8], audit: &[u8], observations: &[u8]) -> Option<()> uses alloc,fs {
+    let cert = take(&observations,b"lrat")?;
+    let batch = take(&observations,b"batch")?;
+    let paths = std::json_matrix::nested_unsigned_sum(&batch,field(&batch,0,b"paths"))?;
+    if unsigned(&cert,field(&cert,0,b"paths"))? != paths ||
+        !same_encoded(&cert,field(&cert,0,b"body"),&batch,field(&batch,0,b"sha256")) { return None; }
+    let rows = doc(&work,b"rows")?;
+    let data = take(&rows,&build)?;
+    if !same_encoded(&data,field(&data,0,b"ofuda"),&audit,field(&audit,0,b"ofuda")) { return None; }
+    add(&mut fields,b"lrat",&cert,false)?;
+    add(&mut fields,b"core_row",&data,false)?;
+    Some(())
+}
+
+fn study(work: &[u8], build: &[u8], replay: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let folder = path(&work,&build)?;
+    let audit = doc(&folder,b"release")?;
+    let chain = checked_link(&folder,b"chain",replay)?;
+    let slices = checked_link(&folder,b"slices",replay)?;
+    let observations = doc(&folder,b"symbolic")?;
+    let batch = take(&observations,b"batch")?;
+    let caller = image(&work,&build)?;
+    let sample = body(&work,&build)?;
+    let hash = hex(&sample);
+    let measured = text(&batch,b"sha256")?;
+    if !equal(&hash,&measured) ||
+       !same_encoded(&batch,field(&batch,0,b"frame_bytes"),&caller,field(&caller,0,b"batch_frame")) ||
+       !same_encoded(&batch,field(&batch,0,b"sha256"),&caller,field(&caller,0,b"batch_sha256")) { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"chain",&chain,false)?;
+    add(&mut fields,b"slices",&slices,false)?;
+    add(&mut fields,b"batch",&batch,false)?;
+    if replay {
+        let source = doc(&folder,b"replay")?;
+        add(&mut fields,b"replay",&source,false)?;
+    }
+    if option(&work,b"mutations")? { add_value(&mut fields,b"controls",&observations,field(&observations,0,b"controls"))?; }
+    if option(&work,b"lrat")? { certificates(&mut fields,&work,&build,&audit,&observations)?; }
+    let extra = object(&fields)?;
+    overlay(&audit,&extra)
+}
+
+fn report(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let replay = option(&work,b"replay")?;
+    let mut builds: Vec<u8> = vec_new();
+    let labels = b"[\"adaptive\",\"valid-first\"]";
+    for i in 0usize..2usize {
+        let name = string(&labels,item(&labels,0,i))?;
+        let audit = study(&work,&name,replay)?;
+        add(&mut builds,&name,&audit,false)?;
+    }
+    let data = object(&builds)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"builds",&data,false)?;
+    let total = if option(&work,b"delta")? { 5usize } else { 3usize };
+    let keys = b"[\"timing\",\"caller\",\"goal_changes\",\"induction\",\"shared_core\"]";
+    for i in 0usize..total {
+        let key = string(&keys,item(&keys,0,i))?;
+        let row = doc(&work,&key)?;
+        add(&mut fields,&key,&row,false)?;
+    }
+    if replay { add(&mut fields,b"source_replay_and_relink",b"true",false)?; }
+    else { add(&mut fields,b"source_replay_and_relink",b"false",false)?; }
+    let full = object(&fields)?;
+    pretty(&full)
+}
+
+fn faster(data: &[u8], pos: usize) -> Option<bool> uses alloc {
+    let runs = member_offsets(&data,field(&data,pos,b"runs"))?;
+    if runs.len() == 0 { return None; }
+    for i in 0usize..runs.len() {
+        if i >= runs.len() { return None; }
+        let missed = array_offsets(&data,field(&data,runs[i].value,b"missed"))?;
+        if missed.len() != 0 { return Some(false); }
+    }
+    Some(true)
+}
+
+fn gate(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let full = doc(&work,b"report")?;
+    let timing = field(&full,0,b"timing");
+    let archives = field(&full,timing,b"archives");
+    if archives >= full.len() {
+        if !faster(&full,timing)? { return copy(b"false"); }
+    } else {
+        let studies = member_offsets(&full,archives)?;
+        if studies.len() != 2 { return None; }
+        for i in 0usize..studies.len() {
+            if i >= studies.len() { return None; }
+            if !faster(&full,studies[i].value)? { return copy(b"false"); }
+        }
+    }
+    copy(b"true")
+}
+
+pub fn command(mode: &[u8], work: &[u8], name: &[u8], folder: &[u8]) -> Option<Vec<u8>> {
+    if work.len() == 0 { return None; }
+    if equal(&mode,b"study-tools") { return tools(&work); }
+    if equal(&mode,b"study-delta") { return induction(&work); }
+    if equal(&mode,b"study-report") { return report(&work); }
+    if equal(&mode,b"study-gate") { return gate(&work); }
+    if equal(&mode,b"study-rows") { return rows(&work,&folder); }
+    if equal(&mode,b"study-append") {
+        let base = doc(&work,b"combined")?;
+        let next = doc(&work,b"single")?;
+        return overlay(&base,&next);
+    }
+    let selected = pinned(&work,&name)?;
+    if equal(&mode,b"study-one") {
+        let reports = doc(&work,b"single")?;
+        return take(&reports,&name);
+    }
+    if equal(&mode,b"study-pins") { return Some(selected); }
+    if equal(&mode,b"study-functions") {
+        let root = path(&work,&name)?;
+        return row(&root,true,false);
+    }
+    if equal(&mode,b"study-sample-body") { return sample_input(&work,&name); }
+    if equal(&mode,b"study-sample") { return sample(&work,&name); }
+    if equal(&mode,b"study-body") { return body(&work,&name); }
+    if equal(&mode,b"study-chain") { return link(&work,&name,&folder,b"chain"); }
+    if equal(&mode,b"study-slices") { return link(&work,&name,&folder,b"slices"); }
+    None
+}

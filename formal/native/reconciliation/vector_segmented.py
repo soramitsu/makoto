@@ -21,9 +21,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 if __package__:
-    from . import vector_sail as sail, vector_segments as seg
+    from . import arm, vector_sail as sail, vector_segments as seg
     from . import qualify_collected as grouped
 else:
+    import arm
     import vector_sail as sail
     import vector_segments as seg
     import qualify_collected as grouped
@@ -347,7 +348,7 @@ def proof_inputs(evidence, trial, support=None):
 def prove(evidence, trial, out, lean_bin, support=None):
     sources, prints = proof_inputs(evidence, trial, support)
     out.mkdir()
-    version, modules = grouped.verify.prove_projection(sources, out, lean_bin, prints=prints)
+    version, modules = arm.prove_projection(sources, out, lean_bin, prints=prints)
     if support is not None:
         check(list(modules) == list(prints), "missing continuous proof")
     return dict(version=version, modules=modules, reports=sum(len(m["theorems"]) for m in modules.values()))

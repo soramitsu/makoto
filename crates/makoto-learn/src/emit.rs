@@ -391,41 +391,51 @@ impl Sum {
         // Check each partial sum in prediction order. Reuse the ordinary
         // final clamp after all signed corrections have been added.
         for tree in trees {
-            let term = Self::tree(tree, features)?;
-            sum.product(&format!("({})", term.text), term.range, 1)?;
-            sum.cost += term.cost;
+            if !sum.text.is_empty() {
+                sum.text.push_str(" + ");
+                sum.cost += 1;
+            }
+            sum.text.push('(');
+            let (range, cost) = Self::write_tree(tree, features, &mut sum.text)?;
+            sum.text.push(')');
+            sum.range.add_product(range, 1)?;
+            sum.cost += cost;
         }
         Some(sum)
     }
 
     fn tree(tree: &Tree, features: &[String]) -> Option<Self> {
+        let mut text = String::new();
+        let (range, cost) = Self::write_tree(tree, features, &mut text)?;
+        Some(Self { text, range, cost })
+    }
+
+    // Write every branch directly to the result. Only the bounds and longest
+    // execution path need to travel back up from a subtree.
+    fn write_tree(tree: &Tree, features: &[String], text: &mut String) -> Option<(Bounds, usize)> {
         match tree {
-            Tree::Leaf(n) => Some(Self {
-                text: format!("{n}i64"),
-                range: Bounds::point(*n),
-                cost: 0,
-            }),
+            Tree::Leaf(n) => {
+                write!(text, "{n}i64").ok()?;
+                Some((Bounds::point(*n), 0))
+            }
             Tree::Split {
                 feature,
                 threshold,
                 left,
                 right,
             } => {
-                let a = Self::tree(left, features)?;
-                let b = Self::tree(right, features)?;
-                Some(Self {
-                    text: format!(
-                        "if {} <= {threshold}i64 {{ {} }} else {{ {} }}",
-                        features.get(*feature)?,
-                        a.text,
-                        b.text
-                    ),
-                    range: Bounds {
-                        min: a.range.min.min(b.range.min),
-                        max: a.range.max.max(b.range.max),
+                write!(text, "if {} <= {threshold}i64 {{ ", features.get(*feature)?).ok()?;
+                let (a, left_cost) = Self::write_tree(left, features, text)?;
+                text.push_str(" } else { ");
+                let (b, right_cost) = Self::write_tree(right, features, text)?;
+                text.push_str(" }");
+                Some((
+                    Bounds {
+                        min: a.min.min(b.min),
+                        max: a.max.max(b.max),
                     },
-                    cost: 3 + a.cost.max(b.cost),
-                })
+                    3 + left_cost.max(right_cost),
+                ))
             }
         }
     }

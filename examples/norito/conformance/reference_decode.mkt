@@ -1,0 +1,230 @@
+// Independent reader for the uncompressed conformance corpus. The first
+// 34 typed values appear three times each (Fixed, Compact and Dense).
+// The remaining inputs exercise the same decoders without a value oracle.
+use std::bytes::concat;
+use std::bytes::equal;
+use std::sha256::digest;
+use std::crc64_xz::checksum;
+use std::little_endian::load_uint;
+use std::little_endian::load64;
+use std::leb128::Word;
+use std::leb128::unsigned;
+use std::utf8::valid;
+
+fn type_matches(kind: usize, name: &[u8], align: usize) -> bool {
+    if kind <= 1 { return align == 1 && equal(&name, b"bool"); }
+    if kind == 2 { return align == 1 && equal(&name, b"u8"); }
+    if kind <= 4 { return align == 2 && equal(&name, b"u16"); }
+    if kind == 5 { return align == 4 && equal(&name, b"u32"); }
+    if kind == 6 { return align == 8 && equal(&name, b"u64"); }
+    if kind == 7 { return align == 1 && equal(&name, b"i8"); }
+    if kind == 8 { return align == 2 && equal(&name, b"i16"); }
+    if kind == 9 { return align == 4 && equal(&name, b"i32"); }
+    if kind == 10 { return align == 8 && equal(&name, b"i64"); }
+    if kind == 11 { return align == 2 && equal(&name, b"core::num::nonzero::NonZero<u16>"); }
+    if kind == 12 { return align == 4 && equal(&name, b"f32"); }
+    if kind == 13 { return align == 16 && equal(&name, b"u128"); }
+    if kind == 14 { return align == 4 && equal(&name, b"char"); }
+    if kind <= 18 { return align == 8 && equal(&name, b"alloc::string::String"); }
+    if kind <= 21 { return align == 8 && equal(&name, b"alloc::vec::Vec<u8>"); }
+    if kind == 22 { return align == 1 && equal(&name, b"[u8; 4]"); }
+    if kind <= 24 { return align == 8 && equal(&name, b"alloc::vec::Vec<u16>"); }
+    if kind == 26 { return align == 1 && equal(&name, b"[u8; 0]"); }
+    if kind <= 27 {
+        return align == 8 && equal(&name, b"alloc::collections::btree::map::BTreeMap<u16, u16>");
+    }
+    if kind <= 29 { return align == 8 && equal(&name, b"makoto.conformance.Event"); }
+    if kind <= 31 { return align == 2 && equal(&name, b"core::option::Option<u16>"); }
+    align == 2 && equal(&name, b"core::result::Result<u16, u16>")
+}
+
+fn schema(name: &[u8], hash: &[u8]) -> bool uses alloc {
+    let input = match concat(b"norito:v1:type-name\0", &name) {
+        Some(bytes) => bytes,
+        None => { assert false; return false; },
+    };
+    let full = match digest(&input) {
+        Some(bytes) => bytes,
+        None => { assert false; return false; },
+    };
+    equal(&full[0..16], &hash)
+}
+
+// A Compact request only sets the flag when an actual field uses it.
+// Dense uses the minor version, omits padding and shortens counts and tags.
+fn expected_layout(index: usize, kind: usize) -> usize {
+    if index % 3 != 1 { return index % 3; }
+    if (15 <= kind && kind <= 18) || kind == 22 || kind == 23
+        || (27 <= kind && kind <= 29) || kind >= 31 { return 1; }
+    0
+}
+
+fn scalar(kind: usize, data: &[u8], width: usize, compare: bool) -> bool {
+    if data.len() != width { return false; }
+    let n = match load_uint(&data, 0, width) {
+        Some(value) => value,
+        None => { return false; },
+    };
+    if kind <= 1 { return n <= 1 && (!compare || n == (kind as u128)); }
+    if kind == 11 { return n != 0 && (!compare || n == 4095); }
+    if !compare { return true; }
+    if kind == 2 { return n == 255; }
+    if kind == 3 { return n == 0; }
+    if kind == 4 { return n == 0xbeef; }
+    if kind == 5 { return n == 0x12345678; }
+    if kind == 6 { return n == 0xffffffffffffffff; }
+    // Read the two's complement values in an unsigned word wide enough
+    // to add their full magnitudes without wrapping.
+    if kind == 7 { return n + 45 == 256; }
+    if kind == 8 { return n + 1234 == 65536; }
+    if kind == 9 { return n + 145678 == 4294967296; }
+    if kind == 10 { return n == 0x8000000000000000; }
+    if kind == 12 { return n == 0x80000000; } // f32 negative zero
+    if kind == 13 { return n == 0xffeeddccbbaa99887766554433221100u128; }
+    n == 0x6c34
+}
+
+// The standard LEB128 reader permits padded encodings. Norito requires the
+// shortest encoding, so a multi-byte integer must end in a nonzero group.
+fn compact_word(data: &[u8], at: usize) -> Option<Word> {
+    let w = unsigned(&data, at)?;
+    if w.next > at + 1 && data[w.next - 1] == 0 { return None; }
+    Some(w)
+}
+
+fn after_number(data: &[u8], at: usize, short: bool, width: usize, expected: u64) -> Option<usize> {
+    if short {
+        let w = compact_word(&data, at)?;
+        if w.value != expected { return None; }
+        return Some(w.next);
+    }
+    let n = load_uint(&data, at, width)?;
+    if n != (expected as u128) { return None; }
+    Some(at + width)
+}
+
+// Decode a final length-delimited span. Checking the remaining length
+// before slicing also rejects trailing bytes and oversized declarations.
+fn tail(data: &[u8], pos: usize, short: bool) -> Option<usize> {
+    if short {
+        let w = compact_word(&data, pos)?;
+        if w.value != ((data.len() - w.next) as u64) { return None; }
+        return Some(w.next);
+    }
+    if pos > data.len() || data.len() - pos < 8 { return None; }
+    if load64(&data, pos) != ((data.len() - pos - 8) as u64) { return None; }
+    Some(pos + 8)
+}
+
+fn content(kind: usize, data: &[u8], compare: bool) -> bool {
+    if kind <= 18 || kind >= 28 {
+        if !valid(&data) { return false; }
+        if !compare { return true; }
+    }
+    if kind == 15 || kind == 19 { return data.len() == 0; }
+    if kind == 16 { return equal(&data, b"\xe9\x9c\x9c\xf0\x9f\xa6\x89"); }
+    if kind == 17 || kind == 18 {
+        let byte = if kind == 17 { 97u8 } else { 98u8 };
+        let count = if kind == 17 { 127usize } else { 128usize };
+        if data.len() != count { return false; }
+        for i in 0usize..data.len() { if data[i] != byte { return false; } }
+        return true;
+    }
+    if kind == 20 { return equal(&data, b"\0\xff\x80\x01"); }
+    if kind == 21 {
+        if data.len() != 128 { return false; }
+        for i in 0usize..128 { if data[i] != (i as u8) { return false; } }
+        return true;
+    }
+    if kind == 28 { return equal(&data, b"\xe9\x9b\xa8"); }
+    if data.len() != 129 { return false; }
+    for i in 0usize..43 {
+        if !equal(&data[3*i..3*i+3], b"\xe8\x99\xb9") { return false; }
+    }
+    true
+}
+
+fn element(data: &[u8], pos: usize, compact: bool, expected: u64) -> Option<usize> {
+    let start = after_number(&data, pos, compact, 8, 2)?;
+    after_number(&data, start, false, 2, expected)
+}
+
+fn compound(kind: usize, data: &[u8], mode: usize, compare: bool) -> Option<bool> {
+    let compact = mode != 0;
+    let dense = mode == 2;
+    if kind <= 21 {
+        let start = tail(&data, 0, dense || (kind <= 18 && compact))?;
+        return Some(content(kind, &data[start..data.len()], compare));
+    }
+    if kind == 22 {
+        let expected = [0u8, 254, 1, 128];
+        let mut pos = 0usize;
+        for i in 0usize..4 {
+            if !dense { pos = after_number(&data, pos, compact, 8, 1)?; }
+            pos = after_number(&data, pos, false, 1, expected[i] as u64)?;
+        }
+        return Some(pos == data.len());
+    }
+    if kind == 26 { return Some(data.len() == 0); }
+    if kind <= 27 {
+        let count = if kind == 23 { 3u64 } else if kind == 27 { 2u64 } else { 0u64 };
+        let mut pos = after_number(&data, 0, dense, 8, count)?;
+        if kind == 23 {
+            pos = element(&data, pos, compact, 0x1234)?;
+            pos = element(&data, pos, compact, 513)?;
+            pos = element(&data, pos, compact, 65535)?;
+        } else if kind == 27 {
+            // Consecutive key/value fields in ascending key order.
+            pos = element(&data, pos, compact, 1)?;
+            pos = element(&data, pos, compact, 65535)?;
+            pos = element(&data, pos, compact, 257)?;
+            pos = element(&data, pos, compact, 513)?;
+        }
+        return Some(pos == data.len());
+    }
+    if kind <= 29 {
+        let id = after_number(&data, 0, dense, 4, 300)?;
+        let field = element(&data, id, compact, 513)?;
+        let label = tail(&data, field, compact)?;
+        let start = tail(&data, label, compact)?;
+        return Some(content(kind, &data[start..data.len()], true));
+    }
+    let tag = if kind == 31 || kind == 33 { 1u64 } else { 0u64 };
+    let pos = after_number(&data, 0, false, 1, tag)?;
+    if kind == 30 { return Some(pos == data.len()); }
+    let end = element(&data, pos, compact, 513)?;
+    Some(end == data.len())
+}
+
+pub fn accepts(index: usize, name: &[u8], align: usize, input: &[u8]) -> bool uses alloc {
+    if index >= 120 || input.len() < 40 { return false; }
+    let compare = index < 102;
+    let mut kind = index / 3;
+    if !compare {
+        // Malformed vectors carry the expected type, not a rejection verdict.
+        if index <= 112 { kind = 3; }
+        else if index == 113 { kind = 13; }
+        else if index == 114 { kind = 11; }
+        else if index == 115 { kind = 0; }
+        else { kind = 15; }
+    }
+    if !type_matches(kind, &name, align) || !equal(&input[0..5], b"NRT0\0") || input[22] != 0 {
+        return false;
+    }
+    let mut mode = 0usize;
+    if input[5] == 1 && input[39] == 0 { mode = 2; }
+    else if input[5] == 0 && input[39] == 2 { mode = 1; }
+    else if input[5] != 0 || input[39] != 0 { return false; }
+    if compare && mode != expected_layout(index, kind) { return false; }
+    if !schema(&name, &input[6..22]) { return false; }
+    let start = if mode == 2 { 40usize } else { ((40usize + align - 1) / align) * align };
+    if start > input.len() || input.len() - start > 67108864 { return false; }
+    for i in 40usize..start { if input[i] != 0 { return false; } }
+    if load64(&input, 23) != ((input.len() - start) as u64)
+        || load64(&input, 31) != checksum(&input[start..input.len()]) { return false; }
+    if kind <= 14 { return scalar(kind, &input[start..input.len()], align, compare); }
+    match compound(kind, &input[start..input.len()], mode, compare) {
+        Some(ok) => ok,
+        None => false,
+    }
+}

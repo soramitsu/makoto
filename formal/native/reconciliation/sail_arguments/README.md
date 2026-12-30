@@ -43,3 +43,20 @@ For this port the original snapshot was available. The new C layout was
 exercised by converting copies of all six groups to the Sail 0.19 layout.
 The proof packet comparison used synthetic sites. Repeating these checks
 on the original regenerated C and recorded site list remains open.
+
+## Dispatch storage
+
+`slots DIALECT MODEL TABLES` reads the complete C translation unit and
+a JSON object of ordered decoder rows. Use 0 for the snapshot or 1 for
+the newer layout. Only the first item in each row supplies the tag.
+The [storage reader](src/storage.mkt) derives the two scratch cells from
+the physical clause. It checks contiguous declarations, forward creation,
+reverse destruction, unconditional model hooks and global reference counts.
+[Numbered byte spans](../../../../std/byte_fields.spec.mkt) allow scanning
+the full emission without constructing a token list for unrelated functions.
+
+The comparison against the earlier reader matched all 34,953 bytes of
+a 1,036-row test report from a reconstructed C translation unit. Reduced
+copies in both dialects matched on ten successes and 54 refusals, including
+all four diagnostics required by branch replay. The [handler reader](../sail_handlers/README.md)
+checks the assignment of the real tags and the exported Lean inputs.

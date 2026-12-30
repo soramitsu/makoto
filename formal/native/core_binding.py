@@ -20,6 +20,8 @@ def _checker(package, *, binary=None):
     # Proof workers may need hundreds of bindings. Build once per process,
     # from local checker sources only, outside both checkout and evidence.
     root = Path(__file__).resolve().parent
+    if package == "image" and os.environ.get("MACHO_IMAGE"):
+        return Path(os.environ["MACHO_IMAGE"]).resolve(strict=True)
     if package == "reconciliation/path_controls" and os.environ.get("PATH_CONTROLS"):
         return Path(os.environ["PATH_CONTROLS"]).resolve(strict=True)
     if package == "s1_claims":
@@ -40,14 +42,14 @@ def _checker(package, *, binary=None):
     atexit.register(work.cleanup)
     stage = Path(work.name)
     if source in (root / "s1_contracts", root / "s1_counter", root / "s1_borrow",
-                  root / "s1_comparison", root / "s1_data"):
+                  root / "s1_comparison", root / "s1_data", root / "windows/review_policy"):
         # Preserve the native ZIP and source-pin readers' relative dependencies.
-        dependency = "toml_v1" if source.name in ("s1_comparison", "s1_data") else "flate2"
+        dependency = "toml_v1" if source.name in ("s1_comparison", "s1_data", "review_policy") else "flate2"
         library = root.parents[1] / "libraries" / dependency
         target = stage / "libraries" / dependency
         shutil.copytree(library / "src", target / "src")
         shutil.copy2(library / "Kamotsu.toml", target)
-        stage = stage / "formal/native" / source.name
+        stage = stage / "formal/native" / source.relative_to(root)
         stage.mkdir(parents=True)
     elif source == root / "windows/core_sources":
         # Mirror the relative dependency inside the disposable work tree.
@@ -547,8 +549,28 @@ def expected_guarded_entries(names):
     return set(json.loads(run_checker("release/guard_observer", ["expected"], [encoded(sorted(names))])))
 
 
-def compile_guard_module(path, out):
-    subprocess.run(["sh", HERE / "release/guard_observer/compile.sh", path, out], check=True)
+def compile_guard_module(path, out, search=None):
+    command = ["sh", HERE / "release/guard_observer/compile.sh", path, out]
+    if search is None:
+        subprocess.run(command, check=True)
+        return
+    result = subprocess.run([*command, search], capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError(result.stdout + result.stderr)
+
+
+def compile_module(folder, name, source, paths, *, sat=False):
+    """Submit an interpreter's module to the shared Lean or SAT replay driver."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / (name + ".lean")
+    path.write_text(source)
+    search = os.pathsep.join(map(str, paths))
+    if sat:
+        command = ["bash", HERE / "release/header_writer.sh", "--sat", folder, name, search]
+        env = _tools("release/frame_checks", "rup_check")
+        return json.loads(subprocess.check_output(command, env=env))
+    compile_guard_module(path, folder, search)
+    return digest(path.read_bytes())
 
 
 def sha_ranks(mode, image, core, out, *dependencies):
@@ -811,12 +833,11 @@ def assert_objects(expected, actual):
 def recompile_support(name, source_hash, object_hash):
     """Compile each project support module from its recorded source with Lake's setup."""
     from macho import PIN
-    from norito import sha
     rel = Path(*name.split('.'))
     src = (PIN/rel).with_suffix('.lean')
     if not src.is_file():
         return
-    if sha(src.read_bytes()) != source_hash:
+    if sha256(src.read_bytes()).hexdigest() != source_hash:
         raise ValueError('wrong project source for '+name)
     setup = (PIN/'.lake/build/ir'/rel).with_suffix('.setup.json')
     flags = ['--setup',str(setup)] if setup.is_file() else []
@@ -824,7 +845,7 @@ def recompile_support(name, source_hash, object_hash):
         obj = Path(tmp)/(name+'.olean')
         env = dict(os.environ, LEAN_PATH=str(PIN/'.lake/build/lib/lean'))
         subprocess.run(['lean','-j1','-R',str(PIN),*flags,'-o',str(obj),str(src)], cwd=PIN, env=env, check=True)
-        if sha(obj.read_bytes()) != object_hash:
+        if sha256(obj.read_bytes()).hexdigest() != object_hash:
             raise ValueError('compiled support disagrees with its Lean source: '+name)
 
 

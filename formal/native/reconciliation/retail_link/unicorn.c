@@ -107,8 +107,32 @@ static size_t install_watch(uc_engine *cpu, struct watch *watch, uint64_t *spec,
     return 24 + 24*spec[2];
 }
 
-static void exchange(uc_engine *cpu, uint64_t *frame, size_t n, FILE *send, FILE *receive, int trials) {
-    require(n >= 56 && (trials ? frame[0] == 3 : (frame[0] <= 2 && (frame[0] == 2) == (send == NULL))) &&
+/* Optional ordered observations. The driver owns the allowed memory
+ * regions and checks the exact order, including redundant stores. */
+struct store_log {
+    uint64_t *spans;
+    size_t count, capacity;
+};
+
+static void record_store(uc_engine *cpu, uc_mem_type access, uint64_t address,
+                         int size, int64_t value, void *context) {
+    (void)cpu;
+    (void)access;
+    (void)value;
+    struct store_log *log = context;
+    if (log->count == log->capacity) {
+        require(log->capacity < 4194304, "store observation limit");
+        log->capacity = log->capacity ? log->capacity * 2 : 256;
+        log->spans = realloc(log->spans, log->capacity * 2 * sizeof(uint64_t));
+        require(log->spans != NULL, "no space for stores");
+    }
+    log->spans[2 * log->count] = address;
+    log->spans[2 * log->count + 1] = (uint64_t)size;
+    ++log->count;
+}
+
+static void exchange(uc_engine *cpu, uint64_t *frame, size_t n, FILE *send, FILE *receive, int trials, struct store_log *log) {
+    require(n >= 56 && (trials ? frame[0] == (log ? 4u : 3u) : (frame[0] <= 2 && (frame[0] == 2) == (send == NULL))) &&
             frame[1] <= 128, "invalid bridge header");
     size_t maps = frame[1], outer = 16 + 24*maps;
     int both = frame[0] == 0, watch = frame[0] == 2;
@@ -171,6 +195,12 @@ static void exchange(uc_engine *cpu, uint64_t *frame, size_t n, FILE *send, FILE
         check(uc_mem_read(cpu, spans[2*i], bytes, spans[2*i+1]));
         send_bytes(stdout, bytes, spans[2*i+1]);
     }
+    if (log) {
+        uint64_t count = log->count;
+        send_bytes(stdout, &count, sizeof count);
+        if (count) send_bytes(stdout, log->spans, count * 2 * sizeof(uint64_t));
+        log->count = 0;
+    }
     flush(stdout);
 }
 
@@ -182,7 +212,9 @@ int main(int argc, char **argv) {
     }
     uint64_t zero = 0, one = 1;
     int single = argc == 2 && !strcmp(argv[1], "--unicorn");
-    int trials = argc == 2 && !strcmp(argv[1], "--trials");
+    int stores = argc == 2 && !strcmp(argv[1], "--stores");
+    int trials = stores || (argc == 2 && !strcmp(argv[1], "--trials"));
+    struct store_log log = {0};
     require((argc == 1 || single || trials) && *(unsigned char *)&one, "little endian host required");
     FILE *send = NULL, *receive = NULL, *report = fdopen(5, "wb");
     require(report != NULL, "missing report stream");
@@ -198,11 +230,21 @@ int main(int argc, char **argv) {
         if (!n) break;
         uint64_t *frame = malloc(n);
         require(frame && fread(frame, 1, n, stdin) == n && getchar() == '\n', "short bridge frame");
+        /* A fresh mapping table starts a new scalar test sequence.
+         * Zero maps preserve the entire previous Unicorn state. */
+        if (stores && cpu && n >= 16 && frame[1]) {
+            check(uc_close(cpu));
+            cpu = NULL;
+        }
         if (!cpu) {
             check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &cpu));
             if (!trials) check(uc_ctl_set_cpu_model(cpu, UC_CPU_ARM64_MAX));
+            if (stores) {
+                uc_hook hook;
+                check(uc_hook_add(cpu, &hook, UC_HOOK_MEM_WRITE, (void *)record_store, &log, 1, 0));
+            }
         }
-        exchange(cpu, frame, n, send, receive, trials);
+        exchange(cpu, frame, n, send, receive, trials, stores ? &log : NULL);
         if (single) {
             check(uc_close(cpu));
             cpu = NULL;
@@ -210,6 +252,7 @@ int main(int argc, char **argv) {
         free(frame);
     }
     if (cpu) check(uc_close(cpu));
+    free(log.spans);
     if (!single && !trials) {
         send_bytes(send, &zero, sizeof zero);
         flush(send);

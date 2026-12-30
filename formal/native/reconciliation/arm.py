@@ -116,6 +116,24 @@ def timing_lift(path, controls=False):
     return result["source"], report
 
 
+def compare_images(archived, rebuilt):
+    selectors = encoded(["*" + WRAPPER, SYMBOL])
+    return json.loads(run_checker("image", ["relink", archived, rebuilt], [selectors]))
+
+
+def prove_projection(sources, out, lean_bin, *, prints):
+    """Preserve import order while handing off fresh sources to the native reader."""
+    with tempfile.TemporaryDirectory(prefix="projection-") as tmp:
+        work = Path(tmp).resolve()
+        modules = {name: text.decode() for name, text in sources.items()}
+        (work / "sources").write_bytes(json.dumps(modules, separators=(",", ":"), ensure_ascii=False).encode())
+        (work / "prints").write_bytes(encoded(prints))
+        tool = ["sh", CALLER_DIR / "projection/compile.sh", work, out.resolve(), lean_bin.resolve(),
+                checker_path("reconciliation/projection"), checker_path("reconciliation/lean_schedule")]
+        checked = subprocess.check_output(tool)
+        return (work / "version").read_text().strip(), json.loads(checked)
+
+
 def adapter_bytes(data):
     """Read both functions from the same immutable image buffer."""
     selectors = json.dumps(["*" + WRAPPER, SYMBOL]).encode()
@@ -171,17 +189,6 @@ def disassemble(objdump, data, base, raw, log, *, count, parse):
     log.write_text(listing.replace(str(path) + ":\tfile format", "image:\tfile format", 1),
                    encoding="utf-8")
     return llvm_listing(listing, base, raw, count, parse)
-
-
-def entry(family, image, out, objdump=None):
-    command = ["sh", Path(__file__).with_name("entry.sh"), family, "--emit",
-               "--image", image, "--output", out]
-    if objdump:
-        command.extend(["--objdump", objdump])
-    report = json.loads(subprocess.check_output(command))
-    # Keep numeric sorting when the enclosing audit serializes its report.
-    report["destinations"] = {int(k): v for k, v in report["destinations"].items()}
-    return report
 
 
 def entry_axioms(family, log):

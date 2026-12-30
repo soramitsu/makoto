@@ -10,15 +10,10 @@ import re
 import z3 as z
 
 if __package__:
-    from . import nofold_helpers
-else:
-    import nofold_helpers
-
-if __package__:
-    from .decode_bodies import ENUMS
+    from .decode_bodies import ENUMS, nofold_active
     from .decode_syntax import parse, require
 else:
-    from decode_bodies import ENUMS
+    from decode_bodies import ENUMS, nofold_active
     from decode_syntax import parse, require
 
 EXTRA = "FPConvOp_CVT_FtoI_JS FPConvOp_CVT_FtoI FPConvOp_CVT_ItoF CompareOp_LT".split()
@@ -242,7 +237,7 @@ class Execution:
         if self.c and nodes and nodes[0][0] == "ref":
             dst = nodes[0][1]
             nodes = nodes[1:]
-        if self.c and k == "undefined_int" and nofold_helpers.enabled():
+        if self.c and k == "undefined_int" and nofold_active():
             require(dst is not None and nodes == (("var", "UNIT"),), "wrong undefined_int arguments")
             self.assign(dst, 0)
             return 0

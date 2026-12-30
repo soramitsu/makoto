@@ -1,6 +1,6 @@
 # AArch32 data processing and arithmetic shifts
 
-The [reader and replay](effect_a32.py) inspect 471 surviving execution
+The [reader](a32_bindings/README.md) and [packet replay](integrated_proof.py) inspect 471 surviving execution
 functions from `src/instrs32.sail` in the Armv9.4-A packet. Both the
 source and the repaired generated C have 69 direct PSTATE.N writers.
 VMRS needs floating-point access, traps and system registers. The
@@ -176,6 +176,13 @@ Arm object. The linked trial counts above refer to the full packet run.
 
 ## Reproduction
 
+Run `sh formal/native/reconciliation/a32_bindings/test.sh` from the
+repository root for a portable selection, transfer and boundary check.
+The [port comparison](a32_bindings/README.md#port-verification) reproduced
+both native streams using a reconstructed model and replayed the eight
+`EffectA32Words` declarations. The matching generated join and site
+modules are required for the remaining 334 declarations.
+
 Set `object` to the repaired `armv9.o` with SHA-256
 `4d9c8abf10047b6a29c4700923148894e3dee86cac7553cfd4782e8a5d600e23`,
 `leanbin` to the Lean 4.30.0 binary directory, and `out` to a new
@@ -190,10 +197,10 @@ arm="$e/qualification-dispatch-20261221/arm64"
 root="$e/qualification-retry-20261221"
 operands="$e/qualification-operands-20261221"
 inner="$e/qualification-inner-20261221"
-python3.12 -OBS "$d/effect_a32.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/integrated_proof.py" --run-a32 --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --inner "$inner" \
   --lean-bin "$leanbin" --object "$object" --gmp /opt/homebrew/opt/gmp --out "$out"
-python3.12 -OBS "$d/effect_a32.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/integrated_proof.py" --run-a32 --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --inner "$inner" --archive "$out"
 ```
 

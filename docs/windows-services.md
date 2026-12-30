@@ -276,7 +276,11 @@ The pin must come from the approved review packet outside the candidate
 checkout. A change to the scope requires a fresh review.
 
 Production mode rejects both fixture keys. A delegated review cannot meet
-that threshold.
+that threshold. The [policy reader](../formal/native/windows/review_policy/src/main.mkt)
+uses `toml_v1` to select trusted keys and enforce each threshold. The host
+verifies each selected signature independently. The [delivery checker](../formal/native/windows/release_gate/src/delivery.mkt)
+compares the subject, lock, executable, certificate and every witness
+with the archived bytes before recording the operator approval.
 Select `production` on a manual master run to require independent reviews.
 Setting either public repository variable below also enables the gate on
 master. A missing variable or insufficient signatures fails the run.

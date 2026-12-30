@@ -445,9 +445,109 @@ impl fmt::Display for TyDisplay<'_> {
     }
 }
 
+/// Singleton outcome checks for one immutable program (ch. 02 §10.2).
+/// Reuse across functions so shared aggregate types are inspected only once.
+pub struct SingletonOutcomes<'a> {
+    program: &'a Program,
+    known: Vec<Option<bool>>,
+}
+
+impl<'a> SingletonOutcomes<'a> {
+    pub fn new(program: &'a Program) -> Self {
+        Self { program, known: Vec::new() }
+    }
+
+    /// The result and each mutable referent must have just one possible value.
+    pub fn check(&mut self, f: &crate::Func) -> bool {
+        self.singleton(&f.ret) && f.params.iter().filter(|p| p.mode == crate::ParamMode::RefMut)
+            .all(|p| f.locals.get(p.local.index()).is_some_and(|l| self.singleton(&l.ty)))
+    }
+
+    fn singleton(&mut self, ty: &Ty) -> bool {
+        let mut next = Some(ty);
+        let mut pending = Vec::new();
+        loop {
+            if let Some(ty) = next.take() {
+                match ty {
+                    Ty::Unit | Ty::Array(_, 0) => {}
+                    Ty::Struct(id) | Ty::Enum(id) => {
+                        match (ty, self.program.types.get(id.index())) {
+                            (Ty::Struct(_), Some(TypeDef::Struct(_))) => {}
+                            (Ty::Enum(_), Some(TypeDef::Enum(e))) if e.variants.len() == 1 => {}
+                            _ => return false,
+                        }
+                        if self.known.is_empty() {
+                            self.known.resize(self.program.types.len(), None);
+                        }
+                        match self.known[id.index()] {
+                            Some(false) => return false,
+                            Some(true) => {}
+                            None => {
+                                // A failed child makes every pending ancestor non-singleton.
+                                // A cycle in malformed Core also fails closed on this marker.
+                                self.known[id.index()] = Some(false);
+                                pending.push((*id, 0));
+                            }
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            let Some((id, index)) = pending.last_mut() else { return true };
+            next = match self.program.ty(*id) {
+                TypeDef::Struct(s) => s.fields.get(*index).map(|f| &f.ty),
+                TypeDef::Enum(e) => e.payload(0).get(*index),
+                TypeDef::Refine(_) => return false,
+            };
+            if next.is_some() {
+                *index += 1;
+            } else {
+                self.known[id.index()] = Some(true);
+                pending.pop();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn singleton_outcomes_reuse_deep_shared_fields_and_reject_cycles() {
+        use crate::{EnumDef, FieldDef, QName, StructDef};
+        use makoto_base::Span;
+
+        let mut p = Program {
+            package: "outcomes".into(), files: vec![], types: vec![], consts: vec![],
+            spec_fns: vec![], lemmas: vec![], fns: vec![], examples: vec![], entry: None,
+        };
+        let mut ty = Ty::Array(Box::new(Ty::Bool), 0);
+        for i in 0..8192 {
+            let fields = ["a", "b"].map(|name| FieldDef { name: name.into(), ty: ty.clone() });
+            p.types.push(TypeDef::Struct(StructDef {
+                name: QName::new("m", format!("T{i}")), fields: fields.into(),
+                copy: false, linear: false, origin: None, span: Span::DUMMY,
+            }));
+            ty = Ty::Struct(TypeId(i));
+        }
+        let wrapper = Ty::Enum(TypeId(p.types.len() as u32));
+        p.types.push(TypeDef::Enum(EnumDef {
+            name: QName::new("m", "Wrapper"), variants: vec!["One".into()],
+            payloads: vec![vec![ty.clone(), Ty::Unit]], origin: None, span: Span::DUMMY,
+        }));
+        let mut outcomes = SingletonOutcomes::new(&p);
+        assert!(outcomes.singleton(&wrapper));
+        assert!(outcomes.singleton(&ty));
+        assert!(!outcomes.singleton(&Ty::Enum(TypeId(0))));
+        assert!(!outcomes.singleton(&Ty::Struct(TypeId(u32::MAX))));
+
+        let TypeDef::Struct(first) = &mut p.types[0] else { unreachable!() };
+        first.fields[1].ty = ty.clone();
+        let mut outcomes = SingletonOutcomes::new(&p);
+        assert!(!outcomes.singleton(&wrapper));
+        assert!(!outcomes.singleton(&ty));
+    }
 
     #[test]
     fn ranges() {

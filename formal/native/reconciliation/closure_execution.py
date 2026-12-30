@@ -1,7 +1,6 @@
 """Independent full-bank and ordered byte-memory comparison on direct Sail/C sequences."""
 import argparse
 from collections import Counter
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -10,9 +9,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 import concrete_replay as replay
-import concrete_supplement as supplement
 import operand_proofs as proof
-from concrete_replay import check,read,digest,trace,policy,regen,serialized
+from concrete_replay import check,read,digest,policy,regen,serialized
 
 REPORT = "0bcadc7377ef5e99b2a23378bee2ac8a02a3a767d8f4cb17ff07084a77218f60"
 
@@ -27,14 +25,11 @@ def generate(a):
     sigs = json.loads(read(a.arm/"compiler/execution-formals/signatures.json",32<<20,replay.FORMALS))
     check(len(sigs)==2573,"signature count")
     programs = {k:programs.get(k,[]) for k in sorted(sigs)}
-    index = replay.abi.census.index(model)
-    bodies = {k:model[index[k]].decode() for k in programs}
     source = policy.source(a.packet)[1]
-    types = model[:model.index(b"unit zexecute_")].decode()
-    schema = trace.Schema(types,source)
-    raw = trace.direct(schema,programs,sigs,bodies,types)
-    projection = trace.bank_schema(schema) | {"targets":len(sigs)}
-    data = proof.run_checker(trace.INITIAL,["full"],[
+    types = model[:model.index(b"unit zexecute_")]
+    raw = replay.trace_driver("direct",model,source,programs,sigs)
+    projection = json.loads(replay.bank_schema(types,source)) | {"targets":len(sigs)}
+    data = proof.run_checker(replay.INITIAL,["full"],[
         raw,model,source.encode(),serialized(projection),(HERE/"closure_run.c").read_bytes()])
     keys,driver = data.split(b"\n",1)
     return model,runtime,driver,list(json.loads(keys)),programs,sigs
@@ -43,7 +38,7 @@ def generate(a):
 def prepare(a,programs,sigs):
     direct = replay.requests_for("supplement",programs,sigs,programs)
     data = [serialized(list(programs)),direct]
-    for folder,pin in (("replay",replay.REPORT),("supplement",supplement.PIN)):
+    for folder,pin in (("replay",replay.REPORT),("supplement",replay.SUPPLEMENT)):
         root = a.concrete/folder
         report = json.loads(read(root/"report.json",1<<20,pin))
         data.extend(read(root/k,64<<20,report["files"][k]) for k in ("direct.log","cases.bin","c-memory.txt"))
@@ -53,7 +48,7 @@ def prepare(a,programs,sigs):
 
 def encode(full,image,schedule):
     plan = [full,schedule,list(image.items())]
-    return proof.run_checker(TRIALS,["wire"],[serialized(plan),serialized(trace.MODES)])
+    return proof.run_checker(TRIALS,["wire"],[serialized(plan),serialized(replay.MODES)])
 
 
 def image_bytes(image):
@@ -62,7 +57,7 @@ def image_bytes(image):
 
 def reduce_bank(plain,keys,full,schedule):
     data = proof.run_checker(TRIALS,["reduce"],[
-        serialized([full,schedule]),serialized(trace.MODES),serialized(keys),plain])
+        serialized([full,schedule]),serialized(replay.MODES),serialized(keys),plain])
     return data.split(b"\0",1)
 
 
@@ -90,25 +85,9 @@ def native(work,a,model,runtime,driver,inputs):
 
 
 def controls(seeds,bank):
-    lines = bank.splitlines()
-    bad = []
-    reasons = []
-    def change(ordinal,old,new,reason):
-        raw = lines[ordinal].split(b" ",1)[1]
-        check(raw.count(old)==1 and old!=new,"control location")
-        bad.append(str(len(lines)+len(bad)).encode()+b" "+raw.replace(old,new)+b"\n")
-        reasons.append(reason)
-    change(0,b"b2048:e101221 ",b"b2048:e101220 ","different _Z")
-    change(0,b" end -1 ",b" end 1 ","terminal ok vs Error_ExceptionTaken")
-    change(0,b"i32 i2 i1 ",b"i32 i2 i2 ","different _Z")
-    change(0,b" .",b" reg __ExclusiveMonitorSet t .","different __ExclusiveMonitorSet")
-    for key,old,new in [(b"SPERecordData",b"v64 b8:0",b"v64 b8:1"),(b"TSTATE",b"A b1:0",b"A b1:1")]:
-        value = seeds.splitlines()[0].split(b" reg "+key+b" ")[1].split(b" reg ")[0]
-        check(old in value,"missing negative input")
-        change(0,b" .",b" reg "+key+b" "+value.replace(old,new,1)+b" .","different "+key.decode())
-    change(5147,b" 1 execute_",b" 0 execute_","different _Z")
-    change(5147,b" 1 execute_",b" 2 execute_","missing predecessor")
-    return bank+b"".join(bad),reasons
+    data = proof.run_checker(TRIALS,["controls"],[seeds,bank])
+    reasons,requests = data.split(b"\n",1)
+    return requests,json.loads(reasons)
 
 
 def sail_run(a,work,seeds,bank,image):
@@ -138,118 +117,26 @@ def sail_run(a,work,seeds,bank,image):
 
 
 def expand(seeds,bank,keys,full,schedule):
-    """Reconstruct every native output byte, including all unchanged registers."""
-    images = {}
-    rows = iter(seeds.splitlines(keepends=True))
-    for mode in trace.MODES:
-        line = next(rows)
-        check(line.endswith(b" .\n"),"missing line end")
-        h,*values = line[:-3].split(b" reg ")
-        check(h==str(mode).encode() and [v.split(b" ",1)[0].decode() for v in values]==keys,"seed")
-        images[mode] = values
-    check(next(rows,None) is None,"extra seed")
-    slots = {k.encode():i for i,k in enumerate(keys)}
-    check(len(keys)==len(slots)==1391,"register slots")
-    proof = sha256(seeds)
-    changes = Counter()
-    ordered = []
-    rows = iter(bank.splitlines(keepends=True))
-    for chain in schedule:
-        for phase,i in enumerate(chain):
-            mode,_,entry = full[i]
-            line = next(rows)
-            check(line.endswith(b" .\n"),"partial endpoint")
-            header,*delta = line[:-3].split(b" reg ")
-            name,tag = header.decode().split(" end ")
-            check(name==f"{len(ordered)} {mode} {phase} {entry}" and tag in replay.OUTCOMES and
-                  (phase+1==len(chain) or tag=="-1"),"wrong entry or outcome")
-            ordered.append(replay.OUTCOMES[tag])
-            values = images[mode].copy()
-            last = -1
-            for v in delta:
-                k = v.split(b" ",1)[0]
-                index = slots[k]
-                check(index>last and v!=values[index],"uncanonical register change")
-                changes[k.decode()] += 1
-                values[index] = v
-                last = index
-            proof.update(header+b" reg "+b" reg ".join(values)+b" .\n")
-    check(next(rows,None) is None,"trailing endpoint")
-    return proof.hexdigest(),ordered,dict(changes)
+    return json.loads(proof.run_checker(TRIALS,["expand"],[
+        serialized([full,schedule]),serialized(replay.MODES),serialized(keys),seeds,bank]))
 
 
-def gather(log,count):
-    rows = [[] for _ in range(count)]
-    last = 0
-    for line in log.decode("ascii").splitlines():
-        n,k,p,v = line.split()
-        n,p,v = int(n),int(p),int(v)
-        check(last<=n<count and k in ("R","W") and 0<=p<2**64 and 0<=v<=255,"invalid byte access")
-        rows[n].append((k,p,v))
-        last = n
-    return rows
-
-
-def coherent(rows,schedule,image):
-    stats = Counter()
-    index = 0
-    for chain in schedule:
-        written = {}
-        carried = False
-        for phase,_ in enumerate(chain):
-            for op,p,v in rows[index]:
-                stats[op] += 1
-                if op=="W":
-                    written[p] = (phase,v)
-                    continue
-                writer,value = written.get(p,(-1,image.get(p,0)))
-                check(op=="R" and v==value,"stale read")
-                stats["nonzero"] += int(v!=0)
-                if 0<=writer<phase:
-                    stats["forwarded"] += 1
-                    if image.get(p,0)!=v:
-                        stats["changed"] += 1
-                        carried = True
-            index += 1
-        if len(chain)>1:
-            check(carried,"pair did not observe a changed byte")
-            stats["observing_pairs"] += 1
-    check(index==len(rows),"wrong number of RAM rows")
-    return dict(stats)
+def memory(log,schedule,image,*,atomic=False):
+    mode = "atomic-memory" if atomic else "memory"
+    data = proof.run_checker(TRIALS,[mode],[serialized([schedule,list(image.items())]),log])
+    counts,rows = data.split(b"\n",1)
+    return json.loads(counts),rows,proof.run_checker("reconciliation/ram_trials",["serialize"],[rows])
 
 
 def assemble(driver,runtime,keys,full,image,schedule,seeds,bank,raw_sha,log,verdicts,traffic):
     actual,ordered,changes = expand(seeds,bank,keys,full,schedule)
     check(actual==raw_sha,"incomplete state recovery")
     requests,reasons = controls(seeds,bank)
-    totals = Counter()
-    for i,(expected,row) in enumerate(zip(ordered+reasons,verdicts.decode().splitlines(),strict=True)):
-        ordinal,steps,calls,reads,writes,result = row.split(" ",5)
-        check(ordinal==str(i) and int(steps)>=0,"Sail result order")
-        if i<len(ordered):
-            check(result==expected and int(steps)>0,"Sail comparison "+row)
-            totals.update(dict(steps=int(steps),calls=int(calls),reads=int(reads),writes=int(writes)))
-        else:
-            check(result.startswith("FAILED ") and result.endswith('Failure("'+expected+'")'),
-                  "control failed for wrong reason "+row)
-    rows = gather(log,len(ordered))
-    data = replay.ram_serialize(rows)
+    totals = json.loads(proof.run_checker(TRIALS,["verdicts"],[serialized(ordered),verdicts]))
+    counts,_,data = memory(log,schedule,image)
     independent = traffic.splitlines(keepends=True)
     check(len(independent)==len(ordered)+len(reasons) and
           b"".join(independent[:len(ordered)])==data,"external RAM disagreement")
-    counts = coherent(rows,schedule,image)
-    # Check a stale read after a store and an omitted initial image separately
-    # from the byte-for-byte comparison against the Sail log.
-    for attempt in ("initial","continuation"):
-        try:
-            if attempt=="initial":
-                coherent(rows,schedule,{})
-            else:
-                coherent(rows,[(i,) for chain in schedule for i in chain],image)
-        except ValueError as e:
-            check(str(e)=="stale read","unrelated control failure")
-        else:
-            raise ValueError("missed RAM control")
     files = {"seeds.txt":seeds,"bank.txt":bank,"image.txt":image_bytes(image),
              "verdicts.txt":verdicts,"native.txt":log,"sail.txt":traffic,"memory.txt":data,
              "registers.json":serialized(keys),"programs.json":serialized(schedule)}
@@ -353,9 +240,8 @@ def atomic_assemble(driver,keys,source,cases,full,schedule,image,seeds,bank,raw_
     metadata,events,expected = prediction.split(b"\n",2)
     check(expected==bank,"independent atomic result")
     slots,counts = json.loads(metadata)
-    rows = gather(log,len(full))
-    check(serialized(rows)==events+b"\n" and replay.ram_serialize(rows)==traffic,"atomic RAM mismatch")
-    stats = coherent(rows,schedule,image)
+    stats,rows,wire = memory(log,schedule,image,atomic=True)
+    check(rows==events+b"\n" and wire==traffic,"atomic RAM mismatch")
     totals = json.loads(proof.run_checker("reconciliation/atomic_trials",["verdicts"],[verdicts]))
     files = {"bank.txt":bank,"native.txt":log,"sail.txt":traffic,"verdicts.txt":verdicts,
              "cases.json":cases,"image.txt":image_bytes(image)}

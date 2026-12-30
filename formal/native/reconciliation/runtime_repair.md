@@ -46,7 +46,8 @@ functions call it and 9,537 of 41,861 can reach it, including `zstep_model`
 and `z__InitSystem`.
 
 The report keeps its issued driver names. The local source check now
-looks for the retail entry points in [the shared host](integrated_runner.py),
+looks for the retail entry points in [the launcher](integrated_runner.sh),
+[the observer](regenerated_run.py) and their Makoto readers,
 storage and atomic entries in [closure execution](closure_execution.py),
 and RAM entries in [concrete replay](concrete_replay.py) and their imports.
 

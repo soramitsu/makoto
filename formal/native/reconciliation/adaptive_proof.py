@@ -543,6 +543,64 @@ def lrat_audit(raw, folder, solver=None, mutations=False):
     return report
 
 
+def row_observation(arguments):
+    """Generate the independent formula, then replay its LRAT evidence."""
+    import argparse
+    parser = argparse.ArgumentParser(description=row_observation.__doc__)
+    parser.add_argument("name")
+    parser.add_argument("functions", type=Path)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--cadical", type=Path)
+    parser.add_argument("--mutations", action="store_true")
+    args = parser.parse_args(arguments)
+    cnf, sites, rejected = row_formula(json.loads(args.functions.read_bytes()), args.name, args.mutations)
+    return [core_binding.certify(cnf, args.directory, args.cadical, 120), sites, rejected]
+
+
+def sample_observation(arguments):
+    """Expose the independent CPU's projected selector graph and mutation outcomes."""
+    import argparse
+    parser = argparse.ArgumentParser(description=sample_observation.__doc__)
+    parser.add_argument("body", type=Path)
+    parser.add_argument("layout", type=Path)
+    parser.add_argument("--mutations", action="store_true")
+    args = parser.parse_args(arguments)
+    raw = args.body.read_bytes()
+    layout, edits = json.loads(args.layout.read_bytes())
+    words = struct.unpack(f"<{len(raw)//4}I", raw)
+    graph = sample_graph(words, layout)
+    outcomes = []
+    if args.mutations:
+        for _, pc, word in edits:
+            changed = list(words)
+            changed[pc] = word
+            try:
+                sample_graph(changed, layout)
+            except ValueError as exc:
+                outcomes.append(str(exc))
+            else:
+                outcomes.append(None)
+    return [graph, outcomes]
+
+
+def observe(arguments):
+    """Return independent CPU and proof observations for the native driver."""
+    import argparse
+    parser = argparse.ArgumentParser(description=observe.__doc__)
+    parser.add_argument("body", type=Path)
+    parser.add_argument("--timeout", type=int, default=60)
+    parser.add_argument("--mutations", action="store_true")
+    parser.add_argument("--lrat", type=Path)
+    args = parser.parse_args(arguments)
+    raw = args.body.read_bytes()
+    result = {"batch": verify_body(raw, timeout_ms=1000 * args.timeout)}
+    if args.mutations:
+        result["controls"] = controls(raw, timeout_ms=1000 * args.timeout)
+    if args.lrat:
+        result["lrat"] = lrat_audit(raw, args.lrat, mutations=args.mutations)
+    return result
+
+
 def main():
     import argparse
     from pathlib import Path
@@ -567,15 +625,17 @@ def main():
     if bool(args.produce) != bool(args.cadical):
         parser.error("--cadical and --produce must be used together")
     if args.machine:
-        if __package__:
-            from . import adaptive_verify as av
-        else:
-            import adaptive_verify as av
+        import os
+        import subprocess
+        command = ["bash", Path(__file__).with_name("adaptive_rows.sh"), args.machine,
+                   "--certify", args.name or "default"]
         if args.produce:
-            args.produce.mkdir()
-        names = (args.name,) if args.name else av.BUILDS
-        report = av.core_rows(args.machine, args.produce or args.replay, args.cadical, args.mutations, names)
-        print(json.dumps(report, indent=2))
+            command.extend(["--produce", args.produce, "--cadical", args.cadical])
+        else:
+            command.extend(["--replay", args.replay])
+        if args.mutations:
+            command.append("--mutations")
+        subprocess.run(command, env=dict(os.environ, PYTHON=sys.executable), check=True)
         return
     if args.name:
         parser.error("a row variant requires --machine")
@@ -587,4 +647,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--row-formula"]:
+        print(json.dumps(row_observation(sys.argv[2:]), allow_nan=False))
+    elif sys.argv[1:2] == ["--sample-graph"]:
+        print(json.dumps(sample_observation(sys.argv[2:]), allow_nan=False))
+    elif sys.argv[1:2] == ["--observations"]:
+        print(json.dumps(observe(sys.argv[2:]), allow_nan=False))
+    else:
+        main()

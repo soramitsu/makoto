@@ -1,0 +1,360 @@
+// Bind the capacity, grouped and count-first Core, the independently decoded LLVM operations
+// and the linked adapter to the same release and prior grouped study.
+use files::read;
+use files::doc;
+use files::path;
+use files::write;
+use files::digest;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::sha256::hex;
+
+fn same(a: &[u8], i: usize, b: &[u8], j: usize) -> Option<()> uses alloc,io {
+    let x = encoded(&a,i)?;
+    let y = encoded(&b,j)?;
+    let left = std::json_order::sorted_utf8(&x)?;
+    let right = std::json_order::sorted_utf8(&y)?;
+    if !equal(&left,&right) { eprint_bytes(b"disconnected count projection\n"); return None; }
+    Some(())
+}
+
+fn core(dir: &[u8], catalog: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let raw = read(&dir,b"package/target/release/niue_fee_reconciliation")?;
+    let tagged = concat(b"makoto.core.v1\0",&raw)?;
+    let hash = hex(&tagged);
+    let value = concat(b"sha256:",&hash)?;
+    let pin = string(&catalog,field(&catalog,field(&catalog,0,&key),b"core"))?;
+    if !equal(&value,&pin) { eprint_bytes(b"unexpected Core\n"); return None; }
+    std::json_order::sorted_utf8(&raw)
+}
+
+fn pair(root: &[u8], archive: &[u8], work: &[u8], family: &[u8]) -> Option<()> uses alloc,fs,io {
+    let catalog = doc(&root,b"goal_transitions/releases.json")?;
+    let parent = string(&catalog,field(&catalog,field(&catalog,0,&family),b"previous"))?;
+    let dir = concat(&family,b"-run")?;
+    let older = if equal(&parent,b"payment") { std::bytes::copy(b"pay-run")? } else { concat(&parent,b"-run")? };
+    let run = path(&archive,&dir)?;
+    let prior = path(&archive,&older)?;
+    let current = core(&run,&catalog,&family)?;
+    let previous = core(&prior,&catalog,&parent)?;
+    same(&current,field(&current,0,b"package"),&previous,field(&previous,0,b"package"))?;
+    same(&current,field(&current,0,b"types"),&previous,field(&previous,0,b"types"))?;
+    let name = concat(&family,b"-core")?;
+    let before = concat(&parent,b"-core")?;
+    write(&work,&name,&current)?;
+    write(&work,&before,&previous)?;
+    let manifest = digest(&run,b"manifest.json")?;
+    write(&work,b"manifest",&manifest)
+}
+
+fn prepare(root: &[u8], archive: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    pair(&root,&archive,&work,b"count")?;
+    let run = path(&archive,b"count-run")?;
+    let grouped = path(&archive,b"grouped-run")?;
+    let body = read(&work,b"body")?;
+    let hash = hex(&body);
+    if !equal(&hash,b"1e3ec42918302897c0de240cc068e0180907b79e66deb7f875d41d879dc0fee9") {
+        eprint_bytes(b"different count body\n"); return None;
+    }
+    let history = doc(&root,b"batch_adapter/call.json")?;
+    let pins = member_offsets(&history,field(&history,0,b"images"))?;
+    if pins.len() != 2 { return None; }
+    for i in 0usize..pins.len() {
+        if i >= pins.len() { return None; }
+        let name = string(&history,pins[i].key)?;
+        let pin = string(&history,pins[i].value)?;
+        let prior = path(&archive,&name)?;
+        let actual = digest(&prior,b"measure")?;
+        if !equal(&actual,&pin) { eprint_bytes(b"different prior image\n"); return None; }
+    }
+    let code = doc(&work,b"code")?;
+    let older = doc(&work,b"prior-code")?;
+    same(&code,item(&code,0,0),&older,item(&older,0,0))?;
+    let target = item(&code,item(&code,0,1),0);
+    same(&code,target,&older,item(&older,item(&older,0,1),0))?;
+    let start = unsigned(&code,target)?;
+    let mut output = std::byte_writer::writer();
+    std::byte_writer::put(&mut output,b"0x");
+    std::byte_writer::hexadecimal(&mut output,start,1);
+    let address = std::byte_writer::finish(output)?;
+    let measured = digest(&work,b"measure")?;
+    let actual = digest(&run,b"measure")?;
+    if !equal(&actual,&measured) { return None; }
+    let mut facts: Vec<u8> = vec_new();
+    let manifest = read(&work,b"manifest")?;
+    let parent = digest(&grouped,b"manifest.json")?;
+    add(&mut facts,b"manifest_sha256",&manifest,true)?;
+    add(&mut facts,b"grouped",&parent,true)?;
+    let observed = object(&facts)?;
+    write(&work,b"manifests",&observed)?;
+    let mut entry: Vec<u8> = vec_new();
+    add(&mut entry,b"address",&address,true)?;
+    add(&mut entry,b"image_sha256",&measured,true)?;
+    object(&entry)
+}
+
+fn related(root: &[u8], work: &[u8], family: &[u8], module: &[u8], sources: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,fs,io {
+    let catalog = doc(&root,b"goal_transitions/releases.json")?;
+    let report = doc(&work,b"related")?;
+    let built = item(&report,0,0);
+    let labels = item(&report,built,1);
+    let sites = item(&report,0,1);
+    let bounds = array_offsets(&report,item(&report,0,2))?;
+    let changes = array_offsets(&report,labels)?;
+    let terms = member_offsets(&report,sites)?;
+    let total = if equal(&family,b"room") { 452u64 } else { 450u64 };
+    let mut count = 0u64;
+    for i in 0usize..terms.len() {
+        if i >= terms.len() { return None; }
+        let n = unsigned(&report,terms[i].value)?;
+        if count > total || n > total { return None; }
+        count += n;
+    }
+    if count != total || bounds.len() != 16 ||
+       (equal(&family,b"count") && changes.len() != 31) ||
+       (equal(&family,b"grouped") && changes.len() != 12) {
+        eprint_bytes(b"changed "); eprint_bytes(&family); eprint_bytes(b" projection coverage\n"); return None;
+    }
+    add_value(&mut sources,&module,&report,item(&report,built,0))?;
+    let parent = string(&catalog,field(&catalog,field(&catalog,0,&family),b"previous"))?;
+    let mut summary: Vec<u8> = vec_new();
+    add_value(&mut summary,b"core",&catalog,field(&catalog,field(&catalog,0,&family),b"core"))?;
+    add_value(&mut summary,b"baseline",&catalog,field(&catalog,field(&catalog,0,&parent),b"core"))?;
+    add_value(&mut summary,b"sites",&report,sites)?;
+    add_unsigned(&mut summary,b"bounds_checks",bounds.len() as u64)?;
+    add_value(&mut summary,b"controls",&report,labels)?;
+    object(&summary)
+}
+
+fn generated(work: &[u8], module: &[u8], sources: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&work,&module)?;
+    let end = std::bytes::find(&raw,b"\n",0);
+    if end == 0 || end >= raw.len() || end+1 >= raw.len() { return None; }
+    add(&mut sources,&module,&raw[end+1..raw.len()],true)?;
+    std::json_object::checked(&raw[0..end])
+}
+
+fn inventory(sources: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let entries = member_offsets(&sources,0)?;
+    if entries.len() != 8 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let module = string(&sources,entries[i].key)?;
+        let name = concat(&module,b".lean")?;
+        let data = string(&sources,entries[i].value)?;
+        let hash = hex(&data);
+        add(&mut fields,&name,&hash,true)?;
+    }
+    let listing = digest(&work,b"count-llvm.txt")?;
+    add(&mut fields,b"count-llvm.txt",&listing,true)?;
+    object(&fields)
+}
+
+fn driver(prior: &[u8], work: &[u8], batch: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let wrapper = doc(&work,b"adapter")?;
+    let address = string(&wrapper,field(&wrapper,0,b"target"))?;
+    if !equal(&address,&batch) { return None; }
+    let data = doc(&work,b"driver")?;
+    let code = string(&data,field(&data,0,b"source"))?;
+    let report = encoded(&data,field(&data,0,b"report"))?;
+    let timed = string(&report,field(&report,0,b"wrapper"))?;
+    let start = string(&wrapper,field(&wrapper,0,b"start"))?;
+    let guard = string(&wrapper,field(&wrapper,0,b"expression"))?;
+    if prior.len() > 0 {
+        let caller = field(&prior,field(&prior,0,b"grouped"),b"driver");
+        same(&report,field(&report,0,b"calls"),&prior,field(&prior,caller,b"calls"))?;
+    }
+    write(&work,b"timed",&timed)?;
+    write(&work,b"start",&start)?;
+    write(&work,b"guard",&guard)?;
+    write(&work,b"harness",&code)?;
+    let adapter = std::json_edit::remove_member(&wrapper,0,b"expression")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"wrapper",&adapter,false)?;
+    add(&mut fields,b"driver",&report,false)?;
+    object(&fields)
+}
+
+fn assemble(root: &[u8], parent: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let prior = doc(&parent,b"grouped-proof/report.json")?;
+    let group = field(&prior,0,b"grouped");
+    let pins = doc(&work,b"manifests")?;
+    same(&prior,field(&prior,group,b"manifest_sha256"),&pins,field(&pins,0,b"grouped"))?;
+    let spans = doc(&work,b"spans")?;
+    same(&prior,field(&prior,group,b"adapter"),&spans,0)?;
+    let mut replacements: Vec<u8> = vec_new();
+    let generated_core = related(&root,&work,b"count",b"CountCore",&mut replacements)?;
+    let machine = generated(&work,b"CountMachine",&mut replacements)?;
+    let fast = unsigned(&machine,field(&machine,field(&machine,0,b"fast"),b"paths"))?;
+    let slow = unsigned(&machine,field(&machine,field(&machine,0,b"slow"),b"paths"))?;
+    let sites = unsigned(&machine,field(&machine,0,b"loop_sites"))?;
+    if fast != 13 || slow != 20 || sites != 226 { eprint_bytes(b"changed ARM64 paths\n"); return None; }
+    let call = generated(&work,b"AdapterCall",&mut replacements)?;
+    let batch = string(&call,field(&call,0,b"batch"))?;
+    same(&call,field(&call,0,b"batch"),&prior,field(&prior,field(&prior,group,b"entry"),b"address"))?;
+    let bindings = driver(&prior,&work,&batch)?;
+    let plan = doc(&root,b"closure_checks/count.json")?;
+    let values = object(&replacements)?;
+    let sources = std::lean_project::collect(&root,&plan,&values,16777216)?;
+    let hashes = inventory(&sources,&work)?;
+    write(&work,b"sources",&sources)?;
+    let mut summary: Vec<u8> = vec_new();
+    add_value(&mut summary,b"manifest_sha256",&pins,field(&pins,0,b"manifest_sha256"))?;
+    add(&mut summary,b"core",&generated_core,false)?;
+    add(&mut summary,b"machine",&machine,false)?;
+    add(&mut summary,b"call",&call,false)?;
+    add(&mut summary,b"source",&hashes,false)?;
+    let generated_report = object(&summary)?;
+    std::json_members::overlay(&generated_report,&bindings)
+}
+
+fn stage(root: &[u8], out: &[u8], work: &[u8], plan: &[u8], values: &[u8], name: &[u8])
+    -> Option<Vec<u8>> uses alloc,fs,io
+{
+    let code = read(&work,&name)?;
+    let mut one: Vec<u8> = vec_new();
+    let len = name.len();
+    if len < 6 { return None; }
+    add(&mut one,&name[0..len-5],&code,true)?;
+    let entry_source = object(&one)?;
+    let replacements = std::json_edit::disjoint_union(&values,&entry_source)?;
+    let sources = std::lean_project::collect(&root,&plan,&replacements,16777216)?;
+    let entry = doc(&work,b"entry")?;
+    let body = digest(&work,b"body")?;
+    let image = digest(&work,b"measure")?;
+    let hash = hex(&code);
+    let actual = string(&entry,field(&entry,0,b"module_sha256"))?;
+    let machine = string(&entry,field(&entry,0,b"body_sha256"))?;
+    let binary = string(&entry,field(&entry,0,b"image_sha256"))?;
+    if !equal(&body,&machine) || !equal(&image,&binary) || !equal(&hash,&actual) {
+        eprint_bytes(b"different selector inputs\n"); return None;
+    }
+    let names = std::lean_project::stage(&out,&sources)?;
+    write(&work,b"names",&names)?;
+    Some(entry)
+}
+
+fn selector(root: &[u8], out: &[u8], work: &[u8], grouped: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let mut replacements: Vec<u8> = vec_new();
+    let mut summary: Vec<u8> = vec_new();
+    let plan = if grouped {
+        let deps = doc(&root,b"lean_schedule/dependencies.json")?;
+        let declarations = encoded(&deps,field(&deps,0,b"grouped"))?;
+        let adapter = doc(&work,b"spans")?;
+        add(&mut summary,b"adapter",&adapter,false)?;
+        std::json_edit::disjoint_union(b"{\"GroupedEntry\":[]}",&declarations)?
+    } else {
+        let manifest = doc(&root,b"closure_checks/plan.json")?;
+        encoded(&manifest,field(&manifest,0,b"capacity"))?
+    };
+    let core_record = if grouped {
+        related(&root,&work,b"grouped",b"GroupedCore",&mut replacements)?
+    } else {
+        related(&root,&work,b"room",b"RoomCore",&mut replacements)?
+    };
+    let iteration = if grouped {
+        generated(&work,b"GroupedIteration",&mut replacements)?
+    } else {
+        generated(&work,b"RoomIteration",&mut replacements)?
+    };
+    let values = object(&replacements)?;
+    let entry = if grouped {
+        stage(&root,&out,&work,&plan,&values,b"GroupedEntry.lean")?
+    } else {
+        stage(&root,&out,&work,&plan,&values,b"RoomEntry.lean")?
+    };
+    let sites = unsigned(&iteration,field(&iteration,0,b"sites"))?;
+    let words = unsigned(&entry,field(&entry,0,b"instructions"))?;
+    if sites != (if grouped { 208u64 } else { 214u64 }) ||
+       words != (if grouped { 280u64 } else { 290u64 }) {
+        eprint_bytes(b"changed selector coverage\n"); return None;
+    }
+    same(&iteration,field(&iteration,0,b"sha256"),&entry,field(&entry,0,b"body_sha256"))?;
+    let target = string(&entry,field(&entry,0,b"address"))?;
+    let bindings = driver(b"",&work,&target)?;
+    let manifest = read(&work,b"manifest")?;
+    add(&mut summary,b"manifest_sha256",&manifest,true)?;
+    add(&mut summary,b"core",&core_record,false)?;
+    add(&mut summary,b"entry",&entry,false)?;
+    add(&mut summary,b"iteration",&iteration,false)?;
+    let generated_report = object(&summary)?;
+    std::json_members::overlay(&generated_report,&bindings)
+}
+
+fn standalone(root: &[u8], out: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let history = doc(&root,b"batch_adapter/call.json")?;
+    let pins = field(&history,0,b"images");
+    let first = string(&history,field(&history,pins,b"run"))?;
+    let last = string(&history,field(&history,pins,b"grouped-run"))?;
+    let base = digest(&work,b"baseline/measure")?;
+    let image = digest(&work,b"measure")?;
+    if !equal(&base,&first) || !equal(&image,&last) { eprint_bytes(b"different pinned image\n"); return None; }
+    let labels = array_offsets(&history,field(&history,0,b"imports"))?;
+    if labels.len() != 15 { return None; }
+    let mut modules: Vec<u8> = vec_new();
+    for i in 0usize..labels.len() {
+        if i >= labels.len() { return None; }
+        let name = string(&history,labels[i])?;
+        add(&mut modules,&name,b"[]",false)?;
+    }
+    add(&mut modules,b"Linked",b"[]",false)?;
+    add(&mut modules,b"Wrapper",b"[]",false)?;
+    add(&mut modules,b"GroupedEntry",b"[]",false)?;
+    add(&mut modules,b"AdapterCall",b"[]",false)?;
+    let plan = std::json_members::ordered_object(&modules)?;
+    let mut replacements: Vec<u8> = vec_new();
+    generated(&work,b"Linked",&mut replacements)?;
+    let wrapper = read(&work,b"Wrapper")?;
+    add(&mut replacements,b"Wrapper",&wrapper,true)?;
+    let call = generated(&work,b"AdapterCall",&mut replacements)?;
+    let values = object(&replacements)?;
+    let entry = stage(&root,&out,&work,&plan,&values,b"GroupedEntry.lean")?;
+    same(&call,field(&call,0,b"batch"),&entry,field(&entry,0,b"address"))?;
+    let expected = doc(&root,b"closure_checks/count.json")?;
+    let targets = encoded(&expected,field(&expected,0,b"AdapterCall"))?;
+    let names = array_offsets(&history,field(&history,0,b"targets"))?;
+    let bound = array_offsets(&targets,0)?;
+    if names.len() != 10 || bound.len() != 10 { return None; }
+    for i in 0usize..10usize {
+        if i >= names.len() || i >= bound.len() { return None; }
+        let suffix = string(&history,names[i])?;
+        let theorem = concat(b"NiuePay.A64.AdapterCall.",&suffix)?;
+        let name = string(&targets,bound[i])?;
+        if !equal(&theorem,&name) { return None; }
+    }
+    write(&work,b"targets",&targets)?;
+    let summary = std::json_text::spaced(&call)?;
+    write(&work,b"summary",&summary)?;
+    let mut meta: Vec<u8> = vec_new();
+    add_value(&mut meta,b"images",&history,pins)?;
+    add(&mut meta,b"entry",&entry,false)?;
+    add(&mut meta,b"call",&call,false)?;
+    object(&meta)
+}
+
+pub fn command(mode: &[u8], root: &[u8], folder: &[u8], work: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    if equal(&mode,b"select-prepare-room") || equal(&mode,b"select-prepare-grouped") {
+        if equal(&mode,b"select-prepare-room") { pair(&root,&folder,&work,b"room")?; }
+        else { pair(&root,&folder,&work,b"grouped")?; }
+        return std::bytes::copy(b"");
+    }
+    if equal(&mode,b"select-room") { return selector(&root,&folder,&work,false); }
+    if equal(&mode,b"select-grouped") { return selector(&root,&folder,&work,true); }
+    if equal(&mode,b"select-call") { return standalone(&root,&folder,&work); }
+    if equal(&mode,b"count-prepare") { return prepare(&root,&folder,&work); }
+    if equal(&mode,b"count-generate") { return assemble(&root,&folder,&work); }
+    None
+}

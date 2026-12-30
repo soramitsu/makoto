@@ -385,46 +385,63 @@ impl<'p> V<'p> {
     /// Whether values of `t` are Copy (ch. 01 §8.3). A refinement is Copy when its base is,
     /// an enum when every payload field is, `Option` and arrays when their element is. The
     /// heap, lock, atomic and task types are never Copy. Specification types are values.
-    fn is_copy(&self, t: &Ty) -> bool {
-        self.is_copy_in(t, &mut Vec::new())
-    }
-
-    fn is_copy_in(&self, t: &Ty, visiting: &mut Vec<TypeId>) -> bool {
-        match t {
-            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint => true,
-            Ty::Refined(id) => match self.def(*id) {
-                Some(TypeDef::Refine(r)) if !visiting.contains(id) => {
-                    visiting.push(*id);
-                    let c = self.is_copy_in(&r.base, visiting);
-                    visiting.pop();
-                    c
-                }
-                _ => false,
-            },
-            Ty::Array(e, _) | Ty::Option(e) => self.is_copy_in(e, visiting),
-            Ty::Struct(id) => matches!(self.def(*id), Some(TypeDef::Struct(s)) if s.copy),
-            Ty::Enum(id) => match self.enum_def(*id) {
-                // A cycle through an enum is not Copy (it would be infinite, and type formation
-                // refuses it).
-                Some(e) if !visiting.contains(id) => {
-                    visiting.push(*id);
-                    let c = e.origin != Some(TypeOrigin::FnType) && e.payloads.iter().flatten().all(|f| self.is_copy_in(f, visiting));
-                    visiting.pop();
-                    c
-                }
-                _ => false,
-            },
-            Ty::Slice(_) => false,
-            Ty::MathInt | Ty::MathNat | Ty::Seq(_) | Ty::MathMap(..) | Ty::MathSet(_) => true,
-            Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => false,
+    fn is_copy(&self, ty: &Ty) -> bool {
+        // An enum can mention the same payload type in many variants. Finish a
+        // named type once per query. Re-entering it before that point is a
+        // by-value cycle, even when called before type formation has run.
+        enum Step<'a> {
+            Check(&'a Ty),
+            Finish(&'a Ty),
         }
+        let mut complete = std::collections::HashMap::new();
+        let mut pending = Vec::new();
+        let mut next = Some(Step::Check(ty));
+        while let Some(step) = next.take().or_else(|| pending.pop()) {
+            let t = match step {
+                Step::Finish(t) => {
+                    complete.insert(t, true);
+                    continue;
+                }
+                Step::Check(t) => t,
+            };
+            match t {
+                Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint
+                | Ty::MathInt | Ty::MathNat | Ty::Seq(_) | Ty::MathMap(..) | Ty::MathSet(_) => {}
+                Ty::Array(e, _) | Ty::Option(e) => next = Some(Step::Check(e)),
+                Ty::Struct(id) => {
+                    if !self.struct_def(*id).is_some_and(|s| s.copy) {
+                        return false;
+                    }
+                }
+                Ty::Enum(id) | Ty::Refined(id) => {
+                    // The key includes the tag: a malformed refinement naming
+                    // an already checked enum must still be refused.
+                    match complete.get(t) {
+                        Some(true) => continue,
+                        Some(false) => return false,
+                        None => {}
+                    }
+                    complete.insert(t, false);
+                    pending.push(Step::Finish(t));
+                    match (t, self.def(*id)) {
+                        (Ty::Refined(_), Some(TypeDef::Refine(r))) => next = Some(Step::Check(&r.base)),
+                        (Ty::Enum(_), Some(TypeDef::Enum(e))) if e.origin != Some(TypeOrigin::FnType) => {
+                            pending.extend(e.payloads.iter().flatten().rev().map(Step::Check));
+                        }
+                        _ => return false,
+                    }
+                }
+                Ty::Slice(_) | Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => return false,
+            }
+        }
+        true
     }
 
     /// [0.2] Whether `t` is linear (ch. 03 §6.2): `Task(T)`, a struct marked `linear`, or any
     /// type with a linear component (field, payload, element, or the payload of `Option`,
     /// `Box`, `Vec`, `Shared` or `Mutex`, or a refinement's base).
     fn is_linear(&self, t: &Ty) -> bool {
-        self.components_any(t, &mut Vec::new(), &|v, t| match t {
+        self.components_any(t, |v, t| match t {
             Ty::Task(_) => true,
             Ty::Struct(id) => v.struct_def(*id).is_some_and(|s| s.linear),
             _ => false,
@@ -439,7 +456,7 @@ impl<'p> V<'p> {
     /// such values initialised at `Return` (for instance the hasher states of `norito`), so
     /// the rule is applied to these types only, which keeps every 0.1 program valid.
     fn needs_drop(&self, t: &Ty) -> bool {
-        self.components_any(t, &mut Vec::new(), &|v, t| match t {
+        self.components_any(t, |v, t| match t {
             Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => true,
             Ty::Struct(id) => v.struct_def(*id).is_some_and(|s| s.linear),
             _ => false,
@@ -448,44 +465,44 @@ impl<'p> V<'p> {
 
     /// Whether `pred` holds of `t` or of a component of `t`, through fields, payloads,
     /// elements, the payloads of the generic types and refinement bases. Cycle-safe.
-    fn components_any(&self, t: &Ty, visiting: &mut Vec<TypeId>, pred: &dyn Fn(&Self, &Ty) -> bool) -> bool {
-        if pred(self, t) {
-            return true;
-        }
-        match t {
-            Ty::Array(e, _)
-            | Ty::Option(e)
-            | Ty::Box(e)
-            | Ty::Vec(e)
-            | Ty::Shared(e)
-            | Ty::Mutex(e)
-            | Ty::Atomic(e)
-            | Ty::Task(e)
-            | Ty::Slice(e) => self.components_any(e, visiting, pred),
-            Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) => {
-                if visiting.contains(id) {
-                    return false;
-                }
-                visiting.push(*id);
-                let r = match self.def(*id) {
-                    Some(TypeDef::Struct(s)) => s.fields.iter().any(|f| self.components_any(&f.ty, visiting, pred)),
-                    Some(TypeDef::Enum(e)) => e.payloads.iter().flatten().any(|f| self.components_any(f, visiting, pred)),
-                    Some(TypeDef::Refine(r)) => self.components_any(&r.base, visiting, pred),
-                    None => false,
-                };
-                visiting.pop();
-                r
+    fn components_any(&self, ty: &Ty, pred: impl Fn(&Self, &Ty) -> bool) -> bool {
+        // Reachability only needs to expand each definition once, including
+        // recursive records behind Box or Vec. Inspect each incoming type tag
+        // before deduplicating its children, even for malformed Core.
+        let mut seen = HashSet::new();
+        let mut pending = Vec::new();
+        let mut next = Some(ty);
+        while let Some(t) = next.take().or_else(|| pending.pop()) {
+            if pred(self, t) {
+                return true;
             }
-            // Scalars, and specification types (which no executable value has).
-            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::MathNat | Ty::Seq(_) | Ty::MathMap(..) | Ty::MathSet(_) => false,
+            match t {
+                Ty::Array(e, _) | Ty::Option(e) | Ty::Box(e) | Ty::Vec(e) | Ty::Shared(e)
+                | Ty::Mutex(e) | Ty::Atomic(e) | Ty::Task(e) | Ty::Slice(e) => next = Some(e),
+                Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) => {
+                    if !seen.insert(*id) {
+                        continue;
+                    }
+                    match self.def(*id) {
+                        Some(TypeDef::Struct(s)) => pending.extend(s.fields.iter().rev().map(|f| &f.ty)),
+                        Some(TypeDef::Enum(e)) => pending.extend(e.payloads.iter().flatten().rev()),
+                        Some(TypeDef::Refine(r)) => next = Some(&r.base),
+                        None => {}
+                    }
+                }
+                // Scalars, and specification types (which no executable value has).
+                Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint
+                | Ty::MathInt | Ty::MathNat | Ty::Seq(_) | Ty::MathMap(..) | Ty::MathSet(_) => {}
+            }
         }
+        false
     }
 
     fn contains_handle(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Seq(t) | Ty::MathSet(t) => self.contains_handle(t),
             Ty::MathMap(k, v) => self.contains_handle(k) || self.contains_handle(v),
-            _ => self.components_any(ty, &mut Vec::new(), &|_, t| matches!(t, Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_))),
+            _ => self.components_any(ty, |_, t| matches!(t, Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_))),
         }
     }
 

@@ -94,21 +94,31 @@ pub fn digest(kind: DigestKind, bytes: &[u8]) -> Digest {
     Digest(h.finalize().into())
 }
 
+const PREFIX: &[u8] = b"sha256:";
+const TEXT_LEN: usize = PREFIX.len() + 64;
+
 impl Digest {
-    pub fn to_hex(&self) -> String {
+    // Format directly into a stack buffer so Display and serde can borrow
+    // the complete spelling without allocating either part of it.
+    fn render<'a>(&self, buf: &'a mut [u8; TEXT_LEN]) -> &'a str {
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut s = String::with_capacity(64);
-        for b in self.0 {
-            s.push(char::from(HEX[usize::from(b >> 4)]));
-            s.push(char::from(HEX[usize::from(b & 15)]));
+        let (prefix, digits) = buf.split_at_mut(PREFIX.len());
+        prefix.copy_from_slice(PREFIX);
+        for (pair, b) in digits.chunks_exact_mut(2).zip(self.0) {
+            pair[0] = HEX[usize::from(b >> 4)];
+            pair[1] = HEX[usize::from(b & 15)];
         }
-        s
+        std::str::from_utf8(buf).expect("ASCII digest spelling")
+    }
+
+    pub fn to_hex(&self) -> String {
+        self.render(&mut [0; TEXT_LEN])[PREFIX.len()..].to_owned()
     }
 }
 
 impl fmt::Display for Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "sha256:{}", self.to_hex())
+        f.write_str(self.render(&mut [0; TEXT_LEN]))
     }
 }
 
@@ -157,7 +167,7 @@ fn hex_val(b: u8) -> Option<u8> {
 
 impl Serialize for Digest {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&self.to_string())
+        s.serialize_str(self.render(&mut [0; TEXT_LEN]))
     }
 }
 
@@ -193,7 +203,17 @@ mod tests {
         for group in 0..8 {
             let bytes = std::array::from_fn(|i| (32 * group + i) as u8);
             let expected: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            assert_eq!(Digest(bytes).to_hex(), expected);
+            let d = Digest(bytes);
+            assert_eq!(d.to_hex(), expected);
+            let spelling = format!("sha256:{expected}");
+            assert_eq!(d.to_string(), spelling);
+            assert_eq!(format!("{d:?}"), spelling);
+            assert_eq!(format!("{d:>80.5}"), spelling);
+            assert_eq!(serde_json::to_value(d).unwrap(), spelling);
+            assert_eq!(
+                serde_json::to_string(&d).unwrap(),
+                format!(r#""{spelling}""#)
+            );
         }
     }
 

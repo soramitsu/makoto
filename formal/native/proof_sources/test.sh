@@ -32,6 +32,17 @@ jq -e -s '.[0] as $a | .[1] as $b | .[2] as $c |
   all($a | keys[]; . as $key | $a[$key] == $b[$key]) and
   all($b | keys[]; . as $key | $b[$key] == $c[$key]) and
   ($a["formal/native/linked_library/src/main.mkt"] != null) and
+  ($a["formal/native/norito.sh"] != null) and
+  ($a["formal/native/checked_replay/src/main.mkt"] != null) and
+  ($a["formal/native/checked_workers/src/groups.mkt"] != null) and
+  ($a["formal/native/checked_workers/replay.sh"] != null) and
+  ($a["formal/native/checked_workers/run.sh"] != null) and
+  ($a["formal/native/release/return_replay/src/main.mkt"] != null) and
+  ($a["formal/native/saniwa/goals.sh"] != null) and
+  ($a["formal/native/saniwa/native_entries/src/main.mkt"] != null) and
+  ($a["formal/native/saniwa/counterexamples/check.sh"] != null) and
+  ($a["formal/native/saniwa/scalar_checks/check.sh"] != null) and
+  ($a["formal/native/saniwa/span_checks/replay.sh"] != null) and
   ($a["formal/native/release/guard_observer/src/reference.mkt"] != null) and
   ($a["formal/native/release/guard_observer/compile.sh"] != null) and
   ($a["formal/native/utf8.sh"] != null) and
@@ -96,7 +107,14 @@ jq -e -s '.[0] as $a | .[1] as $b | .[2] as $c |
   ($b["formal/native/release/copy_progress.sh"] != null) and
   ($b["formal/native/release/normal_effects.lean.inc"] != null) and
   ($b["formal/native/release/normal_effects.sh"] != null) and
+  ($b["formal/native/release/acyclic_progress.sh"] != null) and
+  ($b["formal/native/release/reader_ranks/src/linked.mkt"] != null) and
+  ($b["formal/native/release/writer_ranks/src/linked.mkt"] != null) and
   ($b["formal/native/release/effect_groups/src/reports.mkt"] != null) and
+  ($b["formal/native/release/effect_groups/archive.sh"] != null) and
+  ($b["formal/native/release/effect_groups/witnesses.sh"] != null) and
+  ($b["formal/native/release/effect_groups/collect.sh"] != null) and
+  ($b["formal/native/release/guard_inventory/src/transfers.mkt"] != null) and
   ($b["formal/native/release/progress.lean.inc"] != null) and
   ($b["formal/native/release/copy_entries/src/main.mkt"] != null) and
   ($b["formal/native/release/copy_paths/src/main.mkt"] != null) and
@@ -171,6 +189,11 @@ jq -e -s '.[0] as $a | .[1] as $b | .[2] as $c |
   ($b["formal/native/release/frame_progress/src/main.mkt"] == null) and
   ($c["formal/native/release/failure_flow.sh"] != null) and
   ($c["formal/native/release/revision/observe.sh"] != null) and
+  ($c["formal/native/release/composition.sh"] != null) and
+  ($c["formal/native/release/composition_controls/sources.json"] != null) and
+  ($c["formal/native/release/guard_inventory/replay.sh"] != null) and
+  ($c["formal/native/release/fixture_progress/check.sh"] != null) and
+  ($c["formal/native/release/forward_domains.sh"] != null) and
   ($c["formal/native/release/composition_index.sh"] != null) and
   ($c["formal/native/release/guard_inventory/src/archive.mkt"] != null) and
   ($c["formal/native/release/guard_package.sh"] != null) and

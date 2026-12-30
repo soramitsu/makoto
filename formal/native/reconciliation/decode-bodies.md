@@ -102,7 +102,7 @@ masks, nine unsorted definitions and all arithmetic operators. The
 [enumeration order](decode_programs/enums.json) preserves the 29 private
 codes described in `BodyPlan`. The path fixtures include two primitives
 tested in isolation for a separate no-fold model. Production enables
-them only after the [no-fold checks](nofold_helpers.py) authenticate
+them only after the [no-fold checks](reader_checks/README.md) authenticate
 the model and verify the helper bodies and runtime. The local test rejects
 35 exporter edits, 12 mutation schedule edits and 19 path edits.
 

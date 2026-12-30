@@ -163,7 +163,7 @@ experiment shows. The [repaired wrapper proof](top-variant.md) and
 
 With folding disabled the C code calls `zZeros` with a literal width
 of 12, queries `zHaveFP16Ext` and initializes some temporaries with
-`undefined_int`. [The control reader](nofold_helpers.py) requires this
+`undefined_int`. [The control reader](reader_checks/README.md) requires this
 specific C digest and the pinned Sail runtime. It checks the two C
 helpers token by token, the zero initializer, `UNIT` and the conversion
 to an unsigned value. The extra interpretation is enabled only for

@@ -72,7 +72,7 @@ fn main() {
 MKT
 run changed-bytes 101
 
-"$seed" > "$tmp/program.c" <<'MKT'
+cat > "$tmp/append.mkt" <<'MKT'
 fn empty() -> Vec<u8> uses alloc ensures result.len() == 0 { vec_new() }
 fn append(out: &mut Vec<u8>, bytes: &[u8]) uses alloc
     ensures old(out)@.concat(old(bytes)@) == out@
@@ -89,9 +89,16 @@ fn main() uses alloc {
     append(&mut v, b"ab");
     append(&mut v, b"c");
     assert v.len() == 3 && v[0] == 97 && v[2] == 99;
+    v = vec_new();
+    assert v.len() == 0;
+    append(&mut v, b"d");
+    assert v.len() == 1 && v[0] == 100;
 }
 MKT
-run append 0
+for compiler in "$seed" "$checked"; do
+    "$compiler" < "$tmp/append.mkt" > "$tmp/program.c"
+    run append 0
+done
 
 "$seed" > "$tmp/program.c" <<'MKT'
 fn wrong(src: &[u8]) -> Vec<u8> uses alloc ensures result@ == src@ {
@@ -105,7 +112,7 @@ MKT
 run wrong-return 101
 
 reject copy 'fn main() uses alloc { let v = vec_new(); let w: Vec<u8> = v; }'
-reject assign 'fn main() uses alloc { let mut v = vec_new(); v = vec_new(); }'
+reject immutable-assignment 'fn main() uses alloc { let v = vec_new(); v = vec_new(); }'
 reject by-value 'fn f(v: Vec<u8>) -> Vec<u8> uses alloc { v } fn main() {}'
 reject escape 'fn f(v: &mut Vec<u8>) -> Vec<u8> uses alloc { v } fn main() {}'
 # vec_new has no allocation effect. Reserving backing storage does.

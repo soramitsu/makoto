@@ -15,15 +15,17 @@ import subprocess
 import sys
 
 if __package__:
-    from . import verify
+    from . import arm
 else:
-    import verify
+    import arm
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "crates/makoto-cgen/benchmarks/reconciliation"))
+from run import compile_commands
 import order_gate
 import blocked
 
 HERE = Path(__file__).resolve().parent
-require = verify.require
+require = arm.require
 IMAGE_FIELDS = "reconciliation/image_fields"
 LINKS = HERE/"image_fields/links.sha256"
 # Commits to the workload name, build, run and ordered tuples of both
@@ -52,11 +54,11 @@ def clock_identity(blocks):
 def measurements(evidence, proof):
     dirs = roots(evidence)
     images = [root / "chain/measure" for root in dirs]
-    integrity = json.loads(verify.run_checker(IMAGE_FIELDS, [
+    integrity = json.loads(arm.run_checker(IMAGE_FIELDS, [
         "audit", LINKS, str(len(images)-2), "1", proof/"LinkedMachImage.lean", *images], ()))
     slices = [root/"slices/measure" for root in dirs]
     require(len(slices) == 8, "wrong slice count")
-    integrity["slices"] = json.loads(verify.run_checker(IMAGE_FIELDS, ["slices", LINKS, *slices], ()))
+    integrity["slices"] = json.loads(arm.run_checker(IMAGE_FIELDS, ["slices", LINKS, *slices], ()))
     trials, seen, links = {}, set(), []
     for i, (name, (samples, pin)) in enumerate(STUDIES.items()):
         pair = dirs[2*i:2*i+2]
@@ -74,7 +76,7 @@ def measurements(evidence, proof):
             record = {}
             for kind in ("slices", "chain"):
                 reference = dirs[0] / kind / "measure"
-                link = verify.compare_images(reference, root / kind / "measure")
+                link = arm.compare_images(reference, root / kind / "measure")
                 require(link["sections"] == 16 and link["rebuild_sha256"] == build["images"][kind]
                         and link["function_sha256"] == build["batch"] == integrity["batch_sha256"],
                         "unbound timed section")
@@ -252,7 +254,7 @@ def attach_relocated(summary, prefix, relocated):
             "unbound runtime layout")
     modules = relocated["modules"]
     handler = relocated["handler"]
-    require(all(handler.get(k) == v for k, v in isa_relocated.handler_binding.EXPECTED.items())
+    require(all(handler.get(k) == v for k, v in isa_relocated.rt.handler_inventory().items())
             and handler["sha256"] == prefix["regions"]["handler"]["sha256"]
             and len(handler["rejected"]) == 6, "unbound handler trace")
     require(set(modules) == set(isa_relocated.PRINTS) and
@@ -270,9 +272,9 @@ def attach_relocated(summary, prefix, relocated):
 
 def run(output, label, script, *args):
     # Separate process for each solver context. Never import evidence as code.
-    runner = ["sh"] if script.endswith(".sh") else [sys.executable, "-OB"]
+    runner = ["bash"] if script.endswith(".sh") else [sys.executable, "-OB"]
     cmd = [*runner, HERE / script, *args]
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, check=True)
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, check=True, env=dict(os.environ, PYTHON=sys.executable))
     report = json.loads(result.stdout)
     write(output / (label + ".json"), report)
     return report
@@ -283,7 +285,7 @@ def qualify(evidence, tools, lean_bin, output, sail=None):
     candidate, repeat = roots(evidence)[:2]
     image = candidate / "chain/measure"
     proof = output / "proof"
-    primary = run(output, "production", "payment_verify.py",
+    primary = run(output, "production", "payment_verify.sh",
                   "--collected", evidence / "niuepay-leading",
                   "--machine", evidence / "niuepay-machine",
                   "--study", evidence / "niuepay-range-checks",
@@ -320,7 +322,7 @@ def relink(evidence):
     """Rebuild both grouped links without executing the retained programs."""
     from tempfile import TemporaryDirectory
     import core_binding
-    compiler,linker = verify.compile_commands(True)
+    compiler,linker = compile_commands(True)
     versions = {exe:subprocess.check_output([exe,"--version"],text=True).splitlines()[0]
                 for exe in ("clang","rustc")}
     report = dict(versions=versions)
@@ -335,26 +337,26 @@ def relink(evidence):
                 (folder/name).write_bytes(core_binding.read_regular(archive/name,0x80000,"invalid driver"))
             pins = dict(kind=kind,inputs=expected)
             for stage,command in (("sources",compiler),("object",linker)):
-                verify.run_checker("reconciliation/study_reports",["relink-"+stage],
-                                   [verify.encoded(pins),verify.encoded(PLAN)],trailing=[folder])
+                arm.run_checker("reconciliation/study_reports",["relink-"+stage],
+                                   [arm.encoded(pins),arm.encoded(PLAN)],trailing=[folder])
                 subprocess.run(command,check=True,cwd=folder)
             rebuilt = blocked.matched.image(folder,blocked.BUILD)
-            images = [verify.compare_images(evidence/base/kind/"measure",folder/"measure")
+            images = [arm.compare_images(evidence/base/kind/"measure",folder/"measure")
                       for base in ("niuepay-vector","niuepay-vector-rebuild")]
             # Preserve field order in the published comparison and input ledgers.
             record = dict(pins,images=images,rebuilt=rebuilt,batch=blocked.BUILD.batch[kind],
                           compiler=compiler,linker=linker)
             raw = json.dumps(record,separators=(",",":"),allow_nan=False).encode()
-            report[kind] = json.loads(verify.run_checker("reconciliation/study_reports",["relink"],
-                                                        [raw,verify.encoded(PLAN)]))
+            report[kind] = json.loads(arm.run_checker("reconciliation/study_reports",["relink"],
+                                                        [raw,arm.encoded(PLAN)]))
     return report
 
 
 def study_report(mode, **observations):
     # The host opens authenticated archives and supplies the independent
     # benchmark gate. Only the checkout provides the plan and native code.
-    return json.loads(verify.run_checker("reconciliation/study_reports", [mode],
-                                        [verify.encoded(observations), verify.encoded(PLAN)]))
+    return json.loads(arm.run_checker("reconciliation/study_reports", [mode],
+                                        [arm.encoded(observations), arm.encoded(PLAN)]))
 
 
 def validate(report, *, images=IMAGES):
@@ -367,7 +369,7 @@ def failures(blocks):
 
 def consistency(evidence, output=None):
     trials, prior = {}, set()
-    images = json.loads(verify.run_checker(IMAGE_FIELDS, ["pins", LINKS], ()))
+    images = json.loads(arm.run_checker(IMAGE_FIELDS, ["pins", LINKS], ()))
     for name in PLAN["standard"]:
         pair = [evidence / ("niuepay-" + name + suffix) for suffix in ("", "-rebuild")]
         samples = STUDIES[name][0] if name in STUDIES else order_gate.STANDARD
@@ -392,7 +394,7 @@ def grouped(evidence, output=None, *, replicas=False, study=None):
         for suffix in ("", "-rebuild"):
             before = evidence / ("niuepay-vector" + suffix)
             after = current.with_name(current.name + suffix)
-            links.append({k: verify.compare_images(before/k/"measure", after/k/"measure")
+            links.append({k: arm.compare_images(before/k/"measure", after/k/"measure")
                           for k in ("slices", "chain")})
         directories.extend((current, current.with_name(current.name + "-repeat")))
     for path in directories:
@@ -409,7 +411,7 @@ def grouped(evidence, output=None, *, replicas=False, study=None):
 def study_controls():
     """Observe the production timing reader and the independent benchmark gate."""
     checker = "reconciliation/grouped_reports"
-    trials = verify.run_checker(checker, ["requests"], [verify.encoded(PLAN)])
+    trials = arm.run_checker(checker, ["requests"], [arm.encoded(PLAN)])
     rows = []
     identity = None
     for action, trial, images in json.loads(trials):
@@ -440,7 +442,7 @@ def study_controls():
                     rows.append(report["misses"])
         except ValueError as error:
             rows.append(str(error))
-    return verify.run_checker(checker, ["check"], [verify.encoded(rows)]).decode()
+    return arm.run_checker(checker, ["check"], [arm.encoded(rows)]).decode()
 
 
 GROUPED_PRINTS = json.loads((HERE / "grouped_project/prints.json").read_bytes())
@@ -460,18 +462,16 @@ def grouped_observations(action, evidence, dest, sail=None, proofs=None):
     from tempfile import TemporaryDirectory
     import core_binding
     if __package__:
-        from . import (adaptive_verify, vector_entry, vector_step, vector_commit,
-                       vector_scalar, vector_caller, vector_isa, vector_caller_isa,
+        from . import (vector_entry, vector_step, vector_commit,
+                       vector_scalar, vector_caller, vector_isa,
                        vector_segments, vector_chain, vector_fields)
     else:
-        import adaptive_verify
         import vector_entry
         import vector_step
         import vector_commit
         import vector_scalar
         import vector_caller
         import vector_isa
-        import vector_caller_isa
         import vector_segments
         import vector_chain
         import vector_fields
@@ -483,7 +483,9 @@ def grouped_observations(action, evidence, dest, sail=None, proofs=None):
             f.write(data)
 
     if action == "kernel":
-        save("original", adaptive_verify.release(evidence/"niuepay-machine/collected", "collected"))
+        cmd = ["bash", HERE / "adaptive_rows.sh", evidence / "niuepay-machine", "--accepted", "collected"]
+        report = subprocess.check_output(cmd, env=dict(os.environ, PYTHON=sys.executable))
+        save("original", json.loads(report))
         save("kernel", blocked.kernel(evidence))
         return
     if action == "regions":
@@ -516,7 +518,7 @@ def grouped_observations(action, evidence, dest, sail=None, proofs=None):
             base, scalar = linked.symbol("_mk_fn7")
         info = [kind, i, start, base, frame, controls]
         if i:
-            info.append(verify.compare_images(image, path))
+            info.append(arm.compare_images(image, path))
         for label, data in (("link", info), ("image", raw), ("batch", batch), ("scalar", scalar)):
             save(label+str(i), data)
 
@@ -527,7 +529,7 @@ def grouped_observations(action, evidence, dest, sail=None, proofs=None):
     calls = dict(execution=lambda: vector_segments.batches(image, kind),
                  fields=lambda: vector_fields.audit(image, kind, sail, mutations=True),
                  isa=lambda: vector_isa.audit(image, kind, sail, proofs/kind),
-                 caller_isa=lambda: vector_caller_isa.audit(image, kind, sail, proofs/"caller"),
+                 caller_isa=lambda: vector_caller.audit_isa(image, kind, sail, proofs/"caller"),
                  retail=lambda: vector_segments.replay(image),
                  fixture=lambda: vector_chain.audit(image, kind, mutations=True))
     reports = {"paths": {name: checkers[name](image, kind, mutations=True) for name in paths}}

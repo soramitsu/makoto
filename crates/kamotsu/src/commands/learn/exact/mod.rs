@@ -32,7 +32,6 @@ use ofuda::Snapshot;
 use proof::Proof;
 use request::{Request, Source};
 use serde_json::{json, Value as Json};
-use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
 
@@ -244,16 +243,12 @@ impl Target<'_> {
         implementation: String,
         spec: String,
     ) -> Result<Snapshot, String> {
-        let mut files: BTreeMap<String, Vec<u8>> = base
-            .paths()
-            .map(|path| (path.to_owned(), base.get(path).expect("member").to_vec()))
-            .collect();
         let [code, sealed] = self.paths();
-        files.insert(code, implementation.into_bytes());
+        let mut edits = vec![(code, implementation.into_bytes())];
         if !spec.is_empty() {
-            files.insert(sealed, spec.into_bytes());
+            edits.push((sealed, spec.into_bytes()));
         }
-        Snapshot::from_files(files, None)
+        super::candidate_snapshot(base, edits)
             .map_err(|_| "invalid source inventory for the learned function".into())
     }
 

@@ -1,0 +1,112 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::field;
+use std::json::item;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::json_string::encode_ascii;
+use std::sha256::hex;
+
+fn parameters(doc: &[u8], sig: usize) -> Option<Vec<u8>> uses alloc {
+    let args = array_offsets(&doc,field(&doc,sig,b"parameters"))?;
+    let mut out = writer();
+    put(&mut out,b"(");
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        let key = string(&doc,item(&doc,args[i],0))?;
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,&key);
+    }
+    put(&mut out,b")");
+    finish(out)
+}
+
+pub fn select(plan: &[u8], doc: &[u8]) -> Option<Vec<u8>> {
+    let file = field(&plan,0,b"file");
+    let excluded = string(&plan,field(&plan,0,b"vmrs"))?;
+    let signatures = index(&doc,item(&doc,0,0))?;
+    let declarations = index(&doc,item(&doc,0,1))?;
+    let prior = array_offsets(&doc,item(&doc,0,2))?;
+    let mut previous = pool();
+    for i in 0usize..prior.len() {
+        if i >= prior.len() { return None; }
+        let name = string(&doc,prior[i])?;
+        let id = intern(&mut previous,&name)?;
+    }
+    if signatures.keys.len() != 2573 || size(&previous) != 64 { return None; }
+    let mut total = 0usize;
+    let mut selected = 0usize;
+    let mut adc = 0usize;
+    let mut mul = 0usize;
+    let mut logic = 0usize;
+    let mut vmrs = false;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..2573 {
+        if i >= signatures.keys.len() { return None; }
+        let sig = signatures.keys[i].value;
+        if !same_encoded(&plan,file,&doc,field(&doc,sig,b"file")) { continue; }
+        if total >= 471 { return None; }
+        total += 1;
+        let start = signatures.keys[i].start;
+        let stop = signatures.keys[i].end;
+        if start >= stop || stop > signatures.names.len() { return None; }
+        let key = std::bytes::copy(&signatures.names[start..stop])?;
+        let at = get(&declarations,&key)?;
+        let sail = string(&doc,item(&doc,at,2))?;
+        let c = string(&doc,item(&doc,at,3))?;
+        let flag = find(&sail,b"PSTATE.N",0) < sail.len();
+        if flag != (find(&c,b"zPSTATE.zN =",0) < c.len()) { return None; }
+        if !flag { continue; }
+        if equal(&key,&excluded) { vmrs = true; continue; }
+        match locate(&previous,&key) { Some(_) => { return None; }, None => {}, }
+        let pattern = string(&doc,item(&doc,at,1))?;
+        let expected = parameters(&doc,sig)?;
+        if !same_encoded(&plan,file,&doc,item(&doc,at,0)) || !equal(&pattern,&expected) ||
+           selected >= 68 { return None; }
+        if selected > 0 { put(&mut out,b","); }
+        selected += 1;
+        if find(&sail,b"AddWithCarry(",0) < sail.len() {
+            if adc >= 68 { return None; }
+            adc += 1;
+        } else if find(&sail,b" * ",0) < sail.len() {
+            if mul >= 68 { return None; }
+            mul += 1;
+        } else {
+            if logic >= 68 { return None; }
+            logic += 1;
+        }
+        let label = encode_ascii(&key)?;
+        put(&mut out,b"[");
+        put(&mut out,&label);
+        put(&mut out,b",\"");
+        let hs = hex(&sail);
+        let hc = hex(&c);
+        put(&mut out,&hs);
+        put(&mut out,b"\",\"");
+        put(&mut out,&hc);
+        put(&mut out,b"\"]");
+    }
+    if selected != 68 || total != 471 || !vmrs { return None; }
+    put(&mut out,b"],{\"adc\":");
+    number(&mut out,adc as u64);
+    put(&mut out,b",\"logical\":");
+    number(&mut out,logic as u64);
+    put(&mut out,b",\"multiply\":");
+    number(&mut out,mul as u64);
+    put(&mut out,b"}]");
+    let bytes = finish(out)?;
+    if bytes.len() < 3 { return None; }
+    Some(bytes)
+}

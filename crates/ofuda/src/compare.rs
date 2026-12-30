@@ -66,7 +66,6 @@ pub struct Mismatch {
 
 impl Mismatch {
     pub fn to_diagnostic(&self) -> Diagnostic {
-        let show = |v: &Option<String>| v.clone().unwrap_or_else(|| "absent".to_string());
         let what = match self.code {
             codes::ENTRY_MISSING => "is missing from the presented Ofuda",
             codes::ENTRY_EXTRA => "is in the presented Ofuda but was not regenerated",
@@ -74,8 +73,8 @@ impl Mismatch {
             _ => "differs from what was regenerated",
         };
         Diagnostic::error(self.code, Span::DUMMY, format!("Ofuda field `{}` {what}", self.field))
-            .with_note(format!("regenerated: {}", show(&self.regenerated)))
-            .with_note(format!("presented:   {}", show(&self.presented)))
+            .with_note(format!("regenerated: {}", self.regenerated.as_deref().unwrap_or("absent")))
+            .with_note(format!("presented:   {}", self.presented.as_deref().unwrap_or("absent")))
     }
 }
 
@@ -91,14 +90,64 @@ pub fn compare_parts(regenerated: &Ofuda, presented: &Ofuda, parts: &[Part]) -> 
     // let the detailed comparison decide which fields and orders are normative.
     if parts.iter().all(|part| match part {
         Part::Source => same_source(regenerated, presented),
-        Part::Replay => regenerated.summary == presented.summary && regenerated.obligations == presented.obligations,
+        Part::Replay => regenerated.summary == presented.summary
+            && regenerated.obligations.len() == presented.obligations.len()
+            && regenerated.obligations.iter().zip(&presented.obligations).all(|(a, b)| a.id == b.id && same_replay(a, b)),
         Part::Native => regenerated.codegen == presented.codegen && regenerated.artifact == presented.artifact,
         Part::Policy => regenerated.package_policy == presented.package_policy,
     }) {
         return Vec::new();
     }
 
-    compare_json(regenerated, presented, parts)
+    // Different ID sequences need the full lists to report presence and
+    // relative order. With aligned IDs only the changed rows can contribute.
+    let source = parts.contains(&Part::Source);
+    let replay = parts.contains(&Part::Replay);
+    let mut changed = BTreeSet::new();
+    if source || replay {
+        let a = &regenerated.obligations;
+        let b = &presented.obligations;
+        if a.len() != b.len() {
+            return compare_json(regenerated, presented, parts);
+        }
+        for (r, p) in a.iter().zip(b) {
+            if r.id != p.id {
+                return compare_json(regenerated, presented, parts);
+            }
+            if (source && !same_goal(r, p)) || (replay && !same_replay(r, p)) {
+                changed.insert(r.id.as_str());
+            }
+        }
+    }
+    let mut r = regenerated.metadata_json();
+    let mut p = presented.metadata_json();
+    if !changed.is_empty() {
+        // Even for an unvalidated list with duplicate IDs, compare the
+        // first occurrence of a changed ID, as the full JSON index does.
+        let mut ra = Vec::with_capacity(changed.len());
+        let mut pa = Vec::with_capacity(changed.len());
+        for (a, b) in regenerated.obligations.iter().zip(&presented.obligations) {
+            if changed.remove(a.id.as_str()) {
+                ra.push(a.to_json());
+                pa.push(b.to_json());
+                if changed.is_empty() {
+                    break;
+                }
+            }
+        }
+        r["obligations"] = Value::Array(ra);
+        p["obligations"] = Value::Array(pa);
+    }
+    compare_fields(&r, &p, parts)
+}
+
+fn same_goal(a: &ObligationRecord, b: &ObligationRecord) -> bool {
+    let ObligationRecord { id, class, span, goal, status: _, evidence: _, axioms: _, depends_on: _ } = a;
+    *id == b.id && *class == b.class && *span == b.span && *goal == b.goal
+}
+
+fn same_replay(a: &ObligationRecord, b: &ObligationRecord) -> bool {
+    a.status == b.status && a.axioms == b.axioms && a.depends_on == b.depends_on
 }
 
 // The verifier has yet to replay the obligations or rebuild the artifact at step 4.
@@ -127,15 +176,14 @@ fn same_source(a: &Ofuda, b: &Ofuda) -> bool {
         && codegen.evidence_kind() == b.codegen.evidence_kind()
         && codegen.native.as_ref().map(|n| &n.target) == b.codegen.native.as_ref().map(|n| &n.target)
         && obligations.len() == b.obligations.len()
-        && obligations.iter().zip(&b.obligations).all(|(a, b)| {
-            let ObligationRecord { id, class, span, goal, status: _, evidence: _, axioms: _, depends_on: _ } = a;
-            *id == b.id && *class == b.class && *span == b.span && *goal == b.goal
-        })
+        && obligations.iter().zip(&b.obligations).all(|(a, b)| same_goal(a, b))
 }
 
 fn compare_json(regenerated: &Ofuda, presented: &Ofuda, parts: &[Part]) -> Vec<Mismatch> {
-    let r = regenerated.to_json();
-    let p = presented.to_json();
+    compare_fields(&regenerated.to_json(), &presented.to_json(), parts)
+}
+
+fn compare_fields(r: &Value, p: &Value, parts: &[Part]) -> Vec<Mismatch> {
     let mut out = Vec::new();
     for part in parts {
         let mut cx = Cx { part: *part, out: &mut out };
@@ -221,6 +269,9 @@ impl Cx<'_> {
     /// A list keyed by `key`: missing, extra and (if `ordered`) reordered entries, then the
     /// fields of each common entry — all of them, or only `fields`.
     fn keyed(&mut self, field: &str, r: &Value, p: &Value, key: &str, fields: Option<&[&str]>, ordered: bool) {
+        if r == p {
+            return;
+        }
         let (ra, pa) = (as_list(r), as_list(p));
         let rk = index(ra, key);
         let pk = index(pa, key);
@@ -368,6 +419,41 @@ mod tests {
         p.summary.proved -= 1;
         p.artifact.size += 1;
         check(&p);
+    }
+
+    #[test]
+    fn sparse_comparison_matches_full_rows_in_every_part_and_order() {
+        let mut a = sample_ofuda();
+        a.obligations.reverse();
+        let mut b = a.clone();
+        b.obligations[0].status = Status::Open;
+        b.obligations[0].axioms.insert("new".into());
+        b.obligations[0].goal = d(808);
+        b.obligations[1].evidence = Some(d(809));
+        b.obligations[1].span.push('0');
+        b.obligations[1].depends_on.insert("main::assumption".into());
+        b.summary.open += 1;
+        b.artifact.size += 1;
+        b.package_policy.digest = d(810);
+        let check = |a: &Ofuda, b: &Ofuda| {
+            let order = [Part::Replay, Part::Native, Part::Source, Part::Policy, Part::Replay];
+            for mask in 0..1 << order.len() {
+                let parts: Vec<_> = order.iter().enumerate()
+                    .filter_map(|(i, &part)| (mask & (1 << i) != 0).then_some(part)).collect();
+                assert_eq!(compare_parts(a, b, &parts), compare_json(a, b, &parts));
+            }
+        };
+        check(&a, &b);
+        // The first occurrence wins even if only the second copy differs.
+        for first in [a.obligations[0].clone(), a.obligations[1].clone()] {
+            a.obligations.insert(0, first.clone());
+            b.obligations.insert(0, first);
+        }
+        check(&a, &b);
+        b.obligations.reverse();
+        check(&a, &b);
+        b.obligations.pop();
+        check(&a, &b);
     }
 
     #[test]

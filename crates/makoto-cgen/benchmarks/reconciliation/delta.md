@@ -357,14 +357,15 @@ clock files.
 
 Run from the repository root. Set `v` to the original study (the
 `validation` directory of the outer archive) and `TOOLS`
-to a trusted matching pair of compiler binaries. Use Python 3.12. The
-offline reader treats the archive as data. `--independent` regenerates
-the 21 million rows.
+to a trusted matching pair of compiler binaries. Use Python 3.12 for the
+independent benchmark observations and a Kamotsu built from this checkout
+on PATH or selected with `KAMOTSU`. The offline reader treats the archive
+as data. `--independent` regenerates the 21 million rows.
 
 ```sh
 bench=crates/makoto-cgen/benchmarks/reconciliation
 audit=formal/native/reconciliation
-python3.12 -OB "$audit/delta_archive.py" --archive "$v" --independent
+PYTHON=python3.12 bash "$audit/delta_archive.sh" --archive "$v" --independent
 python3.12 -OB "$bench/delta_runs.py" "$v/delta-run" --replay "$v/study" --markdown
 python3.12 -OB "$bench/seed_timing.py" "$v/delta-run" --delta --rust-delta \
   --replay "$v/hold-delta" --markdown

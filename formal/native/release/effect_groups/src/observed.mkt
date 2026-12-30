@@ -1,3 +1,4 @@
+use std::byte_index::Key;
 use std::bytes::equal;
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
@@ -115,4 +116,60 @@ pub fn witnesses(raw: &[u8]) -> Option<Vec<u8>> {
         }
     }
     object(&fields)
+}
+
+// The host only lists regular archive entries. Compare paths by component
+// so that a/b/problem.cnf precedes a-x/problem.cnf even though '-' sorts
+// before '/'. This decides which candidate wins on duplicate DIMACS.
+pub fn paths(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return Some(vec_new()); }
+    if raw[raw.len()-1] != 0 { return None; }
+    let fields = std::byte_fields::split_ranges(&raw,b"\0")?;
+    let mut keys: Vec<Key> = vec_new();
+    let mut proofs = std::byte_pool::pool();
+    let refutation = b"/refutation.lrat";
+    let problem = b"/problem.cnf";
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let start = fields[i].start;
+        let stop = fields[i].end;
+        if start == raw.len() { continue; }
+        if start >= stop || stop > raw.len() || raw[start] != 47 { return None; }
+        if std::bytes::ends_with(&raw[start..stop],&refutation) {
+            if stop < refutation.len() || stop - refutation.len() < start { return None; }
+            std::byte_pool::intern(&mut proofs,&raw[start..stop-refutation.len()])?;
+        } else if std::bytes::ends_with(&raw[start..stop],&problem) {
+            if stop < problem.len() || stop - problem.len() < start { return None; }
+            let room = vec_try_reserve(&mut keys,1);
+            if !room { return None; }
+            vec_push(&mut keys,Key {start:start,end:stop,value:stop-problem.len()});
+        } else { return None; }
+    }
+    let comparison = std::source_text::replace_all(&raw,b"/",b"\0")?;
+    let sorted = std::byte_index::sort_unique(&comparison,&mut keys);
+    if !sorted { return None; }
+    let mut files = writer();
+    put(&mut files,b"[");
+    let mut comma = false;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let start = keys[i].start;
+        let stop = keys[i].end;
+        let directory = keys[i].value;
+        if start >= directory || directory >= stop || stop > raw.len() { return None; }
+        if std::byte_pool::locate(&proofs,&raw[start..directory]) == None { continue; }
+        let file = std::json_string::encode(&raw[start..stop])?;
+        let dir = std::json_string::encode(&raw[start..directory])?;
+        if comma { put(&mut files,b","); }
+        comma = true;
+        put(&mut files,b"[");
+        put(&mut files,&file);
+        put(&mut files,b",");
+        put(&mut files,&dir);
+        put(&mut files,b"]");
+    }
+    put(&mut files,b"]");
+    let pairs = finish(files)?;
+    let indexed = witnesses(&pairs)?;
+    std::json_members::nul_pairs(&indexed)
 }

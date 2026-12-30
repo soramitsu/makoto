@@ -1,3 +1,5 @@
+mod batches;
+mod streaming;
 mod reports;
 mod observed;
 // The host invokes the independent proof lifts. This checker decides which
@@ -157,6 +159,57 @@ fn sha_entries(out: &mut Writer, d: &[u8]) -> Option<bool>
     Some(true)
 }
 
+fn has_streaming(names: &[u8]) -> Option<bool> uses alloc {
+    let locations = array(&names,0)?;
+    for i in 0usize..locations.len() {
+        if i >= locations.len() { return None; }
+        if is_value(&names,locations[i],b"\"frame::inspect_header_bounded\"") { return Some(true); }
+    }
+    Some(false)
+}
+
+fn frame_group(source: &[u8], rows: &[u8], extra: &[u8], bounds: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = std::core_ranges::function_names(&source)?;
+    let first = std::json_order::sorted_ascii(&rows)?;
+    let bounded = has_streaming(&names)?;
+    if bounded != (extra.len() > 0) || bounded != (bounds.len() > 0) { return None; }
+    let mut binding = writer();
+    put(&mut binding,b"{\"functions\":");
+    put(&mut binding,&names);
+    put(&mut binding,b",\"images\":");
+    let data = if bounded {
+        let record = streaming::results(&extra,&bounds)?;
+        std::byte_writer::put_json(&mut binding,&record,item(&record,0,0))?;
+        let last = std::json_value::encoded(&record,item(&record,0,1))?;
+        std::json_array::concat(&first,&last)?
+    } else {
+        put(&mut binding,b"[]");
+        first
+    };
+    put(&mut binding,b",\"rows\":");
+    put(&mut binding,&data);
+    put(&mut binding,b"}");
+    let packet = finish(binding)?;
+    let mut deps = writer();
+    frames(&mut deps,&packet)?;
+    let changes = finish(deps)?;
+    let observed_rows = array(&data,0)?;
+    let patches = array(&changes,0)?;
+    if observed_rows.len() != patches.len() { return None; }
+    let mut result_rows = writer();
+    put(&mut result_rows,b"[");
+    for i in 0usize..observed_rows.len() {
+        if i >= observed_rows.len() || i >= patches.len() { return None; }
+        let row = std::json_value::encoded(&data,observed_rows[i])?;
+        let patch = std::json_value::encoded(&changes,patches[i])?;
+        let merged = std::json_members::overlay(&row,&patch)?;
+        if i > 0 { put(&mut result_rows,b","); }
+        put(&mut result_rows,&merged);
+    }
+    put(&mut result_rows,b"]");
+    finish(result_rows)
+}
+
 // The lifted rows keep their full proofs. At each stage pass the checker
 // just the name and immediate obligations. Only the final stage is allowed
 // to claim coverage of every SHA function in the supplied Core.
@@ -191,21 +244,8 @@ fn sha_group(rows: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
     if source.len() == 0 {
         put(&mut packet,&available);
     } else {
-        let core = compact(&source)?;
-        let functions = std::json_value::array_offsets(&core,field(&core,0,b"fns"))?;
-        put(&mut packet,b"[");
-        for i in 0usize..functions.len() {
-            if i >= functions.len() { return None; }
-            let name = field(&core,functions[i],b"name");
-            let prefix = text(&core,field(&core,name,b"module"))?;
-            let local = text(&core,field(&core,name,b"name"))?;
-            let module = std::bytes::concat(&prefix,b"::")?;
-            let full = std::bytes::concat(&module,&local)?;
-            let quoted = encode(&full)?;
-            if i > 0 { put(&mut packet,b","); }
-            put(&mut packet,&quoted);
-        }
-        put(&mut packet,b"]");
+        let names = std::core_ranges::function_names(&source)?;
+        put(&mut packet,&names);
     }
     put(&mut packet,b"}");
     let doc = finish(packet)?;
@@ -875,6 +915,97 @@ fn run(mode: &[u8]) -> Option<Vec<u8>>
     uses alloc, env, fs
 {
     let mut extra = [0u8;1];
+    if equal(&mode,b"groups") || equal(&mode,b"leaf-names") || equal(&mode,b"unit-names") {
+        let dir = std::file_args::path_argument(2)?;
+        let trailing = os_arg(4,&mut extra);
+        if trailing != -2 { return None; }
+        let more = os_arg(3,&mut extra);
+        if more == -2 { return batches::gather(&dir,&mode,false); }
+        let flag = std::file_args::path_argument(3)?;
+        if !equal(&flag,b"--portable") { return None; }
+        return batches::gather(&dir,&mode,true);
+    }
+    if equal(&mode,b"publish") {
+        let trailing = os_arg(4,&mut extra);
+        if trailing != -2 { return None; }
+        let raw = input(2)?;
+        let leaf = std::file_args::path_argument(3)?;
+        return batches::publish(&raw,&leaf);
+    }
+    if equal(&mode,b"test-names") || equal(&mode,b"literal-report") {
+        let trailing = os_arg(3,&mut extra);
+        if trailing != -2 { return None; }
+        let raw = input(2)?;
+        if equal(&mode,b"test-names") { return batches::test_names(&raw); }
+        let request = batches::literal_request(&raw)?;
+        let mut out = writer();
+        literal_rows(&mut out,&request)?;
+        let changes = finish(out)?;
+        return batches::literals(&raw,&changes);
+    }
+    let portable = equal(&mode,b"portable-packet");
+    if equal(&mode,b"packet") || equal(&mode,b"replay-packet") || portable {
+        let trailing = os_arg(5,&mut extra);
+        if trailing != -2 { return None; }
+        let groups = input(2)?;
+        let core = input(3)?;
+        let links = input(4)?;
+        return reports::packet(&groups,&core,&links,equal(&mode,b"replay-packet") || portable,portable);
+    }
+    if equal(&mode,b"checked-entries") {
+        let trailing = os_arg(4,&mut extra);
+        if trailing != -2 { return None; }
+        let selected = input(2)?;
+        let expected = std::json_order::sorted_ascii(&selected)?;
+        let report = input(3)?;
+        let data = std::json_object::checked(&report)?;
+        let pos = field(&data,0,b"entries");
+        let rows = array(&data,pos)?;
+        let mut names = writer();
+        put(&mut names,b"{\"expected\":");
+        put(&mut names,&expected);
+        put(&mut names,b",\"actual\":[");
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            if i != 0 { put(&mut names,b","); }
+            let id = text(&data,field(&data,rows[i],b"name"))?;
+            let encoded_id = encode(&id)?;
+            put(&mut names,&encoded_id);
+        }
+        put(&mut names,b"]}");
+        let check = finish(names)?;
+        let mut admitted = writer();
+        selection(&mut admitted,&check)?;
+        return std::json_value::encoded(&data,pos);
+    }
+    let from_a2 = equal(&mode,b"portable-inputs");
+    if equal(&mode,b"helper-inputs") || from_a2 {
+        let trailing = os_arg(6,&mut extra);
+        if trailing != -2 { return None; }
+        let groups = input(2)?;
+        let links = input(3)?;
+        let helper = input(4)?;
+        let unit = input(5)?;
+        return reports::helper_inputs(&groups,&links,&helper,&unit,from_a2);
+    }
+    if equal(&mode,b"request") {
+        let trailing = os_arg(7,&mut extra);
+        if trailing != -2 { return None; }
+        let groups = input(2)?;
+        let helper = input(3)?;
+        let unit = input(4)?;
+        let generated = input(5)?;
+        let prior = input(6)?;
+        return reports::request(&groups,&helper,&unit,&generated,&prior);
+    }
+    let first = equal(&mode,b"proofs-file");
+    let second = equal(&mode,b"callees-file");
+    if first || second || equal(&mode,b"report-file") {
+        let trailing = os_arg(3,&mut extra);
+        if trailing != -2 { return None; }
+        let raw = input(2)?;
+        return reports::formatted(&raw,first || second,if second { 1usize } else { 0usize });
+    }
     if equal(&mode,b"families") || equal(&mode,b"replay-families") {
         let trailing = os_arg(3,&mut extra);
         if trailing != -2 { return None; }
@@ -894,6 +1025,22 @@ fn run(mode: &[u8]) -> Option<Vec<u8>>
             return reports::receipt(&data,&image,&core,&proofs,&calls,&other);
         }
         return reports::replay(&data,&image,&core,&proofs,&calls,&other);
+    }
+    if equal(&mode,b"frame-mode") || equal(&mode,b"frame-report") {
+        let source = input(2)?;
+        if equal(&mode,b"frame-mode") {
+            let trailing = os_arg(3,&mut extra);
+            if trailing != -2 { return None; }
+            let names = std::core_ranges::function_names(&source)?;
+            if has_streaming(&names)? { return std::bytes::copy(b"streaming"); }
+            return std::bytes::copy(b"basic");
+        }
+        let trailing = os_arg(6,&mut extra);
+        if trailing != -2 { return None; }
+        let rows = input(3)?;
+        let streaming = input(4)?;
+        let index = input(5)?;
+        return frame_group(&source,&rows,&streaming,&index);
     }
     if equal(&mode,b"sha-prefix") || equal(&mode,b"sha-all") {
         let full = equal(&mode,b"sha-all");
@@ -961,6 +1108,7 @@ fn run(mode: &[u8]) -> Option<Vec<u8>>
     let data = input(2)?;
     if equal(&mode,b"text") { return observed::text(&data); }
     if equal(&mode,b"crc16") { return observed::crc16(&data); }
+    if equal(&mode,b"witness-paths") { return observed::paths(&data); }
     if equal(&mode,b"witnesses") { return observed::witnesses(&data); }
     let d = compact(&data)?;
     let mut out = writer();

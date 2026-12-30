@@ -14,10 +14,24 @@ sh "$d/retail_views/test.sh"
 MAKOTO_TEST_RETAIL_HISTORY=1 sh "$d/retail_views/test.sh"
 ```
 
-The [host](../integrated_runner.py) authenticates the original reference,
-build and final report digests, opens the current Lean sources and runs
-the independent proof and execution tools. It uses the following modes
-of [the Makoto checker](src/main.mkt).
+The [launcher](../integrated_runner.sh) runs [the Makoto checker](src/main.mkt)
+in a private directory. `issued` checks [the original profiles](profiles.json),
+the reference, build and observation digests. `publish` creates the six
+files only after both sets of recordings have been checked.
+
+For `--retail`, `stage` authenticates the model, object and twelve runtime
+files. [The adapter](../sail_snapshot/src/observer.mkt) generates instrumented
+sources for the continuous or segmented observer. `manifest` measures the
+compiler inputs and executable. `check-build` requires the issued digest before
+the [Unicorn and packet observer](../regenerated_run.py) runs. Archive
+mode skips compilation and execution of the Sail recorder. The other
+modes work without Python.
+
+The independent replay checks the seven printed dependency reports
+before linking the five Lean modules. `history` authenticates the independently
+reconstructed schedule. `fresh` and `compare` require the issued digest of
+the final report, including the sources and both executions. The lower-level
+transformations are also available separately.
 
 * `expected PROFILES REFERENCE BUILD` derives the two recorder manifests,
   two reports, 105 stream names and hashes, and the observation summary.
@@ -38,7 +52,6 @@ of [the Makoto checker](src/main.mkt).
   independent executions, their counters, results and 20 controls. It
   binds the five source hashes and the exact observation summary.
 
-These input transformations require the host's release pins to identify
-the issued evidence. The tests exercise formats and refusal paths. See
+Use the launcher to enforce all release pins in order. The tests exercise formats and refusal paths. See
 [the full reproduction](../integrated.md#uninterrupted-retail-execution)
 for booting the retail image and replaying the archived instructions.

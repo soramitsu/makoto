@@ -1,0 +1,52 @@
+use std::bytes::concat;
+use std::bytes::equal;
+
+pub fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || name.len() == 0 { return None; }
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+pub fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let p = path(&root,&name)?;
+    match std::file_snapshot::read(&p,67108864) { Ok(raw) => Some(raw), Err(_) => None, }
+}
+
+pub fn write(root: &[u8], name: &[u8], raw: &[u8]) -> Option<()> {
+    if root.len() == 0 { return None; }
+    let p = path(&root,&name)?;
+    match std::fs::write_new(&p,&raw) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+pub fn doc(root: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let raw = read(&root,&name)?;
+    std::json_object::checked(&raw)
+}
+
+pub fn digest(root: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let p = path(&root,&name)?;
+    match std::file_snapshot::digest(&p,1099511627776) {
+        Ok(d) => std::bytes::copy(&d.hash), Err(_) => None,
+    }
+}
+
+pub fn check(root: &[u8], name: &[u8], expected: &[u8]) -> Option<()> {
+    if root.len() == 0 { return None; }
+    let actual = doc(&root,&name)?;
+    let left = std::json_order::sorted_ascii(&actual)?;
+    let right = std::json_order::sorted_ascii(&expected)?;
+    if !equal(&left,&right) {
+        eprint_bytes(b"changed report "); eprint_bytes(&name); eprint_bytes(b"\n");
+        return None;
+    }
+    Some(())
+}
+
+pub fn pretty(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let sorted = std::json_order::sorted_ascii(&raw)?;
+    let text = std::json_text::indented(&sorted,2)?;
+    concat(&text,b"\n")
+}

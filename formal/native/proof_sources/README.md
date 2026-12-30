@@ -14,8 +14,10 @@ paths to SHA-256 digests. The package selector includes `Kamotsu.toml`
 and all nested `src/**/*.mkt` files. Locks, evidence and compiled
 objects stay outside the inventory. The individual template and runner
 selections live alongside the package names in the source. The checked
-inventory includes both checksum observers and the UTF-8 machine, their
-entry selections and linked drivers. The release inventory adds the linked
+inventory includes the [checked replay driver](../checked_replay/),
+both checksum observers, the UTF-8 machine and the
+[Saniwa entry readers](../saniwa/native_entries/README.md), their entry
+selections and the drivers for mutations and archive replay. The release inventory adds the linked
 CRC memory driver, [stack checks](../release/slot_stack/README.md),
 [scalar proof drivers](../release/slot_claims/README.md),
 [array checks](../release/array_entries/README.md),

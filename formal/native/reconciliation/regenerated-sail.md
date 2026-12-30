@@ -49,7 +49,7 @@ to Makoto. The reader uses `std::c_tokens::numbered_pairs` to track each
 name's first use. The helper reader then checks the renamed body against
 the original tokens, preserving comments and spacing in the rewrite.
 
-The [handler reader](regenerated_handlers.py) independently rebuilt the
+The [handler reader](sail_handlers/README.md) independently rebuilt the
 inputs of the instruction proofs from the new C. Both handler runs
 use the newer `instrs64.sail`. The preflight separately compares
 the reached bodies to the earlier revision. It checked 1,036
@@ -95,13 +95,14 @@ Use the [recording guide](regenerated-run.md) for the raw native runs.
 ```sh
 d=formal/native/reconciliation
 export KAMOTSU="$PWD/target/release/kamotsu"
-python3.12 -OBS "$d/regenerated_archive.py" --packet "$packet"
-"$py" -OB "$d/regenerated_archive.py" --packet "$packet" \
+sh "$d/regenerated_archive.sh" --packet "$packet"
+PYTHON="$py" sh "$d/regenerated_archive.sh" --packet "$packet" \
   --reextract --recordings "$recordings"
 ```
 
-The first command matches source and artifact digests and rechecks
-saved proof inputs. The second also reads both Arm and Sail revisions,
+The [native archive reader](sail_archive/README.md) matches source
+and artifact digests. The first command also rechecks saved proof
+inputs. Both commands use jq and Info-ZIP. The second also reads both Arm and Sail revisions,
 stages the 0.19 library in a temporary directory and recomputes the
 projections, C inventory and both handler reports. It uses the Python
 dependencies from [the native replay](regenerated-run.md), including Z3.
@@ -194,19 +195,20 @@ write fresh files. Use absolute paths for local inputs and outputs.
 
 ```sh
 gzip -dc "$snapshot" > "$work/archived.c"
-"$py" -OB "$d/regenerated_handlers.py" --bundle "$bundle" --new "$new" \
+"$py" -OB "$d/regenerated_projection.py" --handlers --bundle "$bundle" --new "$new" \
   --old --model "$work/archived.c" --out "$work/handler-old.json"
-"$py" -OB "$d/regenerated_handlers.py" --bundle "$bundle" --new "$new" \
+"$py" -OB "$d/regenerated_projection.py" --handlers --bundle "$bundle" --new "$new" \
   --model "$c" --out "$work/handler-new.json"
 export KAMOTSU="$PWD/target/release/kamotsu"
 "$py" -OB "$d/regenerated_projection.py" --old "$old" --new "$new" \
   --snapshot "$snapshot" --model "$c" --library "$build/lib" --bundle "$bundle" --complete \
   --step-inputs "$packet/arm64/replay" \
   --out "$work/projection"
-python3.12 -OBS "$d/regenerated_replay.py" --bundle "$bundle" \
+sh "$d/regenerated_replay.sh" --bundle "$bundle" \
   --lean-bin "$leanbin" --jobs 4 \
   --observations "$work/projection/observations.json" --out "$work/replay"
 sh "$d/branch_readback/test.sh"
+sh "$d/emulator_readback/test.sh"
 MAKOTO_TEST_REGENERATED="$work/replay" MAKOTO_TEST_SAIL_C="$c" \
   "$py" -OB "$d/regenerated_tokens.py" --controls
 python3.12 -OBS "$d/regenerated_binding.py" --controls \

@@ -356,6 +356,77 @@ def trial_records(stage,rows):
     return body[:n*request],body[n*request:],info
 
 
+SEARCH_PLAN = (proof.HERE/"effect_programs/pnext.json").read_bytes()
+SEARCH = json.loads(SEARCH_PLAN)
+
+
+def search_reader(mode,*items):
+    data = [v if isinstance(v,bytes) else proof.serialized(v) for v in items]
+    return proof.run_checker("reconciliation/effect_programs",["search-"+mode],[SEARCH_PLAN,*data])
+
+
+def search_driver(model,sig):
+    row = json.loads(search_reader("driver",sig))
+    return trial_harness("search",model,[row])
+
+
+def search_program(sig,sail,c,lean):
+    import effect_graph as graph
+
+    def project(text,generated):
+        block = graph.body(text,generated)
+        search_reader("c" if generated else "sail",block,text.encode())
+        return graph.project(sig,SEARCH["reads"],SEARCH["flags"],block,generated).normalized
+
+    src,dst = project(sail,False),project(c,True)
+    check(src==dst,"unmatched bodies")
+    symbols,actions = json.loads(search_reader("bind",src,lean))
+    changed = json.loads(search_reader("edits",sail.encode(),c.encode()))
+    for (generated,before,_),text in zip(SEARCH["mutations"],changed,strict=True):
+        try:
+            search_reader("bind",project(text,generated),lean)
+        except ValueError:
+            continue
+        raise ValueError("accepted edit "+before)
+    return dict(sail=src,generated=dst,symbols=symbols,actions=actions,mutations=SEARCH["mutations"])
+
+
+def run_search(a):
+    import effect_graph as graph
+    check(bool(a.out)==bool(a.lean_bin),"use --lean-bin with --out")
+    sigs,labels,source,bodies = graph.inputs(a)
+    k = SEARCH["target"]
+    sig = sigs[k]
+    sve = [[name,source[name],bodies[name]] for name,v in sigs.items()
+           if v["file"]=="src/instrs64_sve.sail"]
+    _,doc = proof.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
+    calls = json.loads(doc["sites.json"])[SEARCH["decoder"]]["calls"]
+    selected = json.loads(search_reader("inventory",[sve,sig,labels,calls]))
+    files = {name:(proof.HERE/(name+".lean")).read_text() for name in ("EffectProgram","EffectSearch")}
+    sail,c = source[k],bodies[k]
+    tables = search_program(sig,sail,c,files["EffectSearch"].encode())
+    tables.update(labels=selected,arguments=calls,targets=[k])
+    model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
+    driver = search_driver(model,sig)
+    inputs,expected,outcomes = trial_records("search",sig["finite"])
+    runtime = base.runtime(a.packet)
+    if a.archive:
+        observed = read(a.archive/"observed.bin",1<<20)
+        binary = json.loads(read(a.archive/"report.json",1<<20,SEARCH["report"]))["executable"]
+    else:
+        check(a.object and a.gmp,"supply the fixed --object and --gmp")
+        observed,binary = boot.run(a.packet,a.object,a.gmp.resolve(),a.clang.resolve(),driver,inputs)
+    offsets = json.loads(native("verify-search",expected,observed))
+    info = dict(target=k,model=abi.dec.MODEL,join=proof.JOIN_REPORT,signatures=abi.REPORT,
+                sail=proof.digest(sail.encode()),c=proof.digest(c.encode()),sites=len(calls),
+                arguments=sum(len(x[1]) for x in calls),expressions=37,changes=len(tables["mutations"]),
+                native=5120,disabled=1,outcomes=outcomes,inputs=proof.digest(inputs),
+                object=boot.OBJECT,runtime=runtime,executable=binary,edits=offsets)
+    print("Packed trials",outcomes,flush=True)
+    proof.seal(a,SEARCH["report"],files,tables,info,SEARCH["imports"],SEARCH["negative"],
+               {"observed.bin":observed,"driver.c":driver})
+
+
 def run_trials(a):
     parent,bundle = proof.pinned(a.vector,REPORT)
     rows = json.loads(bundle["rows.json"])
@@ -442,9 +513,13 @@ def options(doc):
 
 def main():
     trials = "--run-trials" in sys.argv[1:]
-    if trials:
+    search = "--run-search" in sys.argv[1:]
+    if trials or search:
         p = argparse.ArgumentParser(description="Compare SVE transfers with the fixed object.")
-        p.add_argument("--run-trials",action="store_true",required=True)
+        p.add_argument("--run-search" if search else "--run-trials",action="store_true",required=True)
+        if search:
+            p.add_argument("--inner",type=Path,required=True)
+            p.add_argument("--lean-bin",type=Path)
         for name in ("packet","arm"):
             p.add_argument("--"+name,type=Path,required=True)
         mode = p.add_mutually_exclusive_group(required=True)
@@ -456,11 +531,14 @@ def main():
         for stage in STAGES:
             stages.add_argument("--run-"+stage,dest="stage",action="store_const",const=stage)
         p.add_argument("--jobs",type=int,choices=range(1,5),default=2)
-    p.add_argument("--vector",type=Path,required=trials)
+    if not search:
+        p.add_argument("--vector",type=Path,required=trials)
     p.add_argument("--object",type=Path)
     p.add_argument("--gmp",type=Path)
     p.add_argument("--clang",type=Path,default=Path("/usr/bin/clang"))
     a = p.parse_args()
+    if search:
+        return run_search(a)
     if trials:
         return run_trials(a)
     if bool(a.stage)!=bool(a.vector):

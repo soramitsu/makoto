@@ -75,6 +75,18 @@ JSON
     archive_dir=$tmp/record/inputs
     die() { echo "$*" >&2; exit 1; }
     archive_pins
+    for table in export-sources sources; do
+        LC_ALL=C awk '{sub(/\r$/, ""); printf "%s\r\n", $0}' \
+            "$here/../../../../libraries/$table.toml" > "$tmp/$table.crlf"
+    done
+    LC_ALL=C awk -f service/pins.awk "$tmp/export-sources.crlf" "$tmp/sources.crlf" > "$tmp/windows-pins"
+    cmp "$tmp/pins" "$tmp/windows-pins"
+    printf '[libraries.bad]\r\r\n' >> "$tmp/sources.crlf"
+    if LC_ALL=C awk -f service/pins.awk "$tmp/export-sources.crlf" "$tmp/sources.crlf" \
+            > "$tmp/invalid" 2> "$tmp/error"; then
+        die 'Accepted an extra carriage return in a library pin table'
+    fi
+    grep -q 'invalid library pin table' "$tmp/error"
 )
 for edit in '.suite="libraries"' '.libraries.sha2="changed"' 'del(.libraries.simdutf8)' \
             '.libraries.extra="unknown"'; do

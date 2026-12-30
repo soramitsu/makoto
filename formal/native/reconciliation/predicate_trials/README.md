@@ -9,8 +9,9 @@ with the local observer body.
 The [program](src/main.mkt) reads a compact or whitespace-separated JSON
 document from a file. The [predicate host](../effect_vector.py) passes
 the declarations and finite domains from the two independent readers.
-The [PNEXT host](../effect_search.py) checks its five call sites and
-supplies the search domain. Both hosts retain the pinned archive bindings.
+For `--run-search` the [PNEXT reader](../effect_programs/src/pnext.mkt)
+checks five call sites and supplies the finite search domain. The host
+retains the pinned archive bindings.
 
 * `cases ROWS` emits one JSON line with ordered labels, 7,440 requests
   of 1,248 bytes each and 7,440 answers of 40 bytes each. A 96-byte

@@ -7,6 +7,29 @@ use std::fmt::Write as _;
 use std::fs;
 use std::process::{Command, Stdio};
 
+#[test]
+fn helper_selection_matches_direct_search_in_dependency_order() {
+    // Reference the original per-name search, including every transitive
+    // dependency and the exact separator between definitions.
+    let reference = |body: &str| {
+        let mut needed: Vec<&str> = Vec::new();
+        for &(name, code) in HELPERS.iter().rev() {
+            if body.contains(name) || needed.iter().any(|other| other.contains(name)) {
+                needed.push(code);
+            }
+        }
+        needed.reverse();
+        needed.join("\n")
+    };
+    assert_eq!(prelude("mk_i_ mk_i_signed mk_i_signed_long( mk_w_shr("), "");
+    for &(a, _) in &HELPERS {
+        for &(b, _) in &HELPERS {
+            let body = format!("λmk_i_{b}x, {a}y)); {b}z); mk_i_");
+            assert_eq!(prelude(&body), reference(&body), "{body}");
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Operator {
     Binary(BinOp),

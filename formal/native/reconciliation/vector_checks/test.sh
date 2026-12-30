@@ -39,6 +39,43 @@ cp caller changed
 printf '\000' | dd of=changed bs=1 seek=13536 conv=notrunc 2>/dev/null
 reject 'branch 0x34e0' canonical changed
 
+# The independent SLEIGH replay and Sail decoder supply these observations.
+gzip -dc "$fixtures/caller-isa.json.gz" >isa
+jq '.fetches' isa >fetches
+jq '.decoded' isa >decoded
+table=$here/../sail_masks/spellings.json
+"$bin" caller-plan caller >jobs.json
+test "$(digest jobs.json)" = 97573ced3cb2fe6d338e44f0e5bfb269a1bf11cf3b5ed697c582b3423a0c5920
+jq -e '(.jobs | length) == 17 and ([.jobs[] | range(.[1];.[2])] == [range(479)]) and
+       ([.regions[][]] | unique | length) == 479' jobs.json >/dev/null
+"$bin" caller-fetch caller fetches "$table" >request
+test "$(digest request)" = a0cf17554424fa6be2c72b4f503c045ecb7b6952fde2e7918ca20c1b86088fa1
+"$bin" caller-masks decoded >masks
+test "$(digest masks)" = 502c1d9952d34b499ddc2c80f8a89374a8e00ece8f90b7f9d70b57d2d1c743eb
+printf 'modeled batch' >modeled
+"$bin" caller-report caller modeled isa >summary
+test "$(digest summary)" = 2b78238e06dedd3dbc8611e73ff9ad11c269866f884449cbf7a65e103e2f131a
+reject '' caller-plan short
+reject '' caller-fetch caller fetches short
+reject '' caller-fetch changed fetches "$table"
+reject '' caller-report changed modeled isa
+for change in 'del(.[0])' '.[2][0]+=4' '.[3][1]=2' '.[4][2]=3' '.[5][3]+=1' '.[6][4]=""'; do
+    jq "$change" fetches >bad
+    reject '' caller-fetch caller bad "$table"
+done
+for change in 'del(.[0])' '.[0][0]=[661]' '.[1][0]=[83,84]' '.[2][0]=[525]' \
+              '.[459][1].Rn=8' '.[459][1].extra=1' '.[467][1].A=1' '.[477][0]=[1]'; do
+    jq "$change" decoded >bad
+    reject '' caller-masks bad
+done
+for change in 'del(.costs[2])' '.costs[0][1]=0' '.costs[478][2]=1' '.model.language="other"' \
+              'del(.certificates["closure-0-31"])' '.certificates["counter-0-19"][0]="wrong"' \
+              '.certificates.other=[]' 'del(.versions.capstone)' '.decoded[459][1].Rt=8'; do
+    jq "$change" isa >bad
+    reject '' caller-report caller modeled bad
+done
+echo 'Checked all 479 fetches, 17 proof jobs and 27 altered caller inputs.'
+
 gzip -dc "$fixtures/linked.gz" >chain
 gzip -dc "$fixtures/bodies.gz" >bodies
 index=$fixtures/linked.json

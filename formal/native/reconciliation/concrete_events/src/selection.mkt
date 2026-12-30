@@ -1,0 +1,89 @@
+use std::csv_record::record;
+use std::csv_record::position;
+use std::bytes::equal;
+use std::json_members::add;
+use std::json_object::index;
+use std::decimal::parse_u64;
+
+fn accumulate(before: u64, digits: &[u8], maximum: u64) -> Option<u64> {
+    let n = parse_u64(&digits)?;
+    if before > maximum || n > maximum-before { return None; }
+    Some(before+n)
+}
+
+pub fn select(csv: &[u8]) -> Option<Vec<u8>> {
+    if csv.len() == 0 { return None; }
+    let header = record(&csv,0)?;
+    let target = position(&header,b"generated_c_function")?;
+    let family = position(&header,b"family_packet")?;
+    let sites = position(&header,b"call_sites")?;
+    let positions = position(&header,b"c_positions")?;
+    let mut p = header.next;
+    let mut calls = 0u64;
+    let mut count = 0u64;
+    let mut entries: Vec<u8> = vec_new();
+    while p < csv.len()
+        decreases csv.len()-p
+    {
+        let row = record(&csv,p)?;
+        p = row.next;
+        if row.fields.len() == 1 && row.fields[0].len() == 0 { continue; }
+        if family >= row.fields.len() { return None; }
+        if !equal(&row.fields[family],b"projection only") { continue; }
+        if target >= row.fields.len() || sites >= row.fields.len() || positions >= row.fields.len() { return None; }
+        add(&mut entries,&row.fields[target],b"null",false)?;
+        calls = accumulate(calls,&row.fields[sites],8802)?;
+        count = accumulate(count,&row.fields[positions],60643)?;
+    }
+    if calls != 8802 || count != 60643 { return None; }
+    let doc = std::json_members::ordered_object(&entries)?;
+    let keys = index(&doc,0)?;
+    if keys.keys.len() != 2090 { return None; }
+    std::json_members::sorted_keys(&doc)
+}
+
+pub fn plugin(code: &[u8], bank: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 { return None; }
+    let driver = std::bytes::concat(&bank,b"\nlet driver _")?;
+    let inserted = std::source_text::replace_unique(&code,b"let driver _",&driver)?;
+    std::source_text::replace_unique(&inserted,b"  execute state\n",b"  execute_bank state;\n  execute state\n")
+}
+
+fn present(keys: &std::json_object::Index, name: &[u8]) -> bool {
+    std::json_object::get(&keys,&name) != None
+}
+
+pub fn options(args: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if args.len() == 0 { return None; }
+    let mut ram = false;
+    let mut abi = false;
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        if equal(&args[i],b"--run-ram") { ram = true; }
+        if equal(&args[i],b"--run-arguments") { abi = true; }
+    }
+    if abi && ram { return None; }
+    let opts = if ram {
+        std::cli_options::object(&args,b"archive out memory lean-bin",b"run-ram")?
+    } else if abi {
+        std::cli_options::object(&args,b"archive out packet arm replay switch z3",b"run-arguments")?
+    } else {
+        std::cli_options::object(&args,b"archive out packet arm joint effects build gmp switch z3 memo",b"")?
+    };
+    let keys = index(&opts,0)?;
+    let fresh = present(&keys,b"out");
+    if fresh == present(&keys,b"archive") { return None; }
+    if ram {
+        if !present(&keys,b"memory") || fresh != present(&keys,b"lean-bin") { return None; }
+    } else {
+        if !present(&keys,b"packet") || !present(&keys,b"arm") { return None; }
+        if fresh && (!present(&keys,b"switch") || !present(&keys,b"z3")) { return None; }
+        if abi {
+            if !present(&keys,b"replay") { return None; }
+        } else {
+            if !present(&keys,b"joint") || !present(&keys,b"effects") { return None; }
+            if fresh && (!present(&keys,b"build") || !present(&keys,b"gmp")) { return None; }
+        }
+    }
+    Some(opts)
+}

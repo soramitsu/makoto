@@ -1,0 +1,222 @@
+use std::byte_fields::contains_identifier;
+use std::byte_pattern::all;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::occurrences;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::same_encoded;
+use std::json_string::encode_ascii;
+use std::source_text::replace_unique;
+use std::unicode::words;
+
+fn signature(plan: &[u8], doc: &[u8], sig: usize) -> Option<()> uses alloc {
+    let finite = field(&doc,sig,b"finite");
+    if !same_encoded(&doc,finite,&plan,field(&plan,0,b"finite")) { return None; }
+    let params = array_offsets(&doc,field(&doc,sig,b"parameters"))?;
+    let expected = array_offsets(&plan,field(&plan,0,b"parameters"))?;
+    if params.len() != 4 || expected.len() != 4 { return None; }
+    for i in 0usize..4 {
+        for j in 0usize..2 {
+            if i >= params.len() || i >= expected.len() { return None; }
+            let actual = item(&doc,params[i],j);
+            if !same_encoded(&doc,actual,&plan,item(&plan,expected[i],j)) { return None; }
+        }
+    }
+    Some(())
+}
+
+pub fn driver(plan: &[u8], sig: &[u8]) -> Option<Vec<u8>> {
+    signature(&plan,&sig,0)?;
+    let domain = encoded(&sig,field(&sig,0,b"finite"))?;
+    let params = encoded(&sig,field(&sig,0,b"parameters"))?;
+    let d = replace_unique(&domain,b"\"dn\":",b"\"d\":")?;
+    let g = replace_unique(&d,b"\"v\":",b"\"g\":")?;
+    let first = replace_unique(&params,b"[\"dn\",",b"[\"d\",")?;
+    let second = replace_unique(&first,b"[\"v\",",b"[\"g\",")?;
+    let mut out = writer();
+    put(&mut out,b"{\"domain\":");
+    put(&mut out,&g);
+    put(&mut out,b",\"parameters\":");
+    put(&mut out,&second);
+    put(&mut out,b",\"target\":");
+    put_json(&mut out,&plan,field(&plan,0,b"target"))?;
+    put(&mut out,b"}\n");
+    let raw = finish(out)?;
+    if raw.len() <= 2 { return None; }
+    Some(raw)
+}
+
+fn has_loop(source: &[u8]) -> Option<bool> uses alloc {
+    let hits = all(&source,b"while_@d@:")?;
+    for i in 0usize..hits.len() {
+        if i >= hits.len() { return None; }
+        let pos = hits[i].start;
+        if pos == 0 { return Some(true); }
+        if pos > source.len() { return None; }
+        let b = source[pos-1];
+        if !(b == 95 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+            (b >= 97 && b <= 122)) { return Some(true); }
+    }
+    Some(false)
+}
+
+// The host supplies the SVE rows in signature order. Require the same
+// unique target with a search in the source and generated definitions.
+fn unique(doc: &[u8], offset: usize, target: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,offset)?;
+    let mut found = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 3 { return None; }
+        let key = string(&doc,row[0])?;
+        let sail = string(&doc,row[1])?;
+        let c = string(&doc,row[2])?;
+        let selected = equal(&key,&target);
+        if contains_identifier(&sail,b"while") != selected || has_loop(&c)? != selected {
+            return None;
+        }
+        if selected {
+            if found { return None; }
+            found = true;
+        }
+    }
+    if !found { return None; }
+    Some(())
+}
+
+pub fn inventory(plan: &[u8], doc: &[u8]) -> Option<Vec<u8>> {
+    let parts = array_offsets(&doc,0)?;
+    if parts.len() != 4 { return None; }
+    let target = field(&plan,0,b"target");
+    let decoder = field(&plan,0,b"decoder");
+    let k = string(&plan,target)?;
+    unique(&doc,parts[0],&k)?;
+    signature(&plan,&doc,parts[1])?;
+    if !same_encoded(&doc,parts[3],&plan,field(&plan,0,b"calls")) { return None; }
+    let labels = array_offsets(&doc,parts[2])?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut next = 0usize;
+    for i in 0usize..labels.len() {
+        if i >= labels.len() { return None; }
+        let row = labels[i];
+        if !same_encoded(&doc,item(&doc,row,2),&plan,target) { continue; }
+        if next >= 5 || i != 4749+next || count(&doc,row)? != 3 ||
+           !same_encoded(&doc,item(&doc,row,0),&plan,decoder) ||
+           unsigned(&doc,item(&doc,row,1))? != next as u64 { return None; }
+        if next > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,i as u64);
+        put(&mut out,b",");
+        put_json(&mut out,&doc,row)?;
+        put(&mut out,b"]");
+        next += 1;
+    }
+    if next != 5 { return None; }
+    put(&mut out,b"]\n");
+    let raw = finish(out)?;
+    if raw.len() <= 2 { return None; }
+    Some(raw)
+}
+
+// Count non-match transfers at all nesting depths, including the
+// short-circuit path, loop back edge and access-failure jump.
+fn transfers(doc: &[u8], pos: usize, fuel: usize) -> Option<usize>
+    uses alloc decreases fuel
+{
+    if fuel == 0 || pos >= doc.len() { return None; }
+    if doc[pos] != 91 { return Some(0); }
+    let row = array_offsets(&doc,pos)?;
+    let mut n = 0usize;
+    if row.len() >= 2 && is_value(&doc,row[0],b"\"goto\"") {
+        let label = string(&doc,row[1])?;
+        if !starts_with(&label,b"finish_match_") { n = 1; }
+    }
+    for i in 0usize..row.len() {
+        if i >= row.len() { return None; }
+        let inside = transfers(&doc,row[i],fuel-1)?;
+        if n > 3 || inside > 3-n { return None; }
+        n += inside;
+    }
+    Some(n)
+}
+
+fn generated(block: &[u8], row: &[usize]) -> Option<()> uses alloc {
+    let n = row.len();
+    if n <= 74 || !is_value(&block,row[74],b"[\"label\",\"wend_96366\"]") ||
+        !is_value(&block,row[3],b"[\"if\",[\"var\",\"have_exception\"],[[\"goto\",\"end_block_exception_96370\"]],[]]") ||
+        !is_value(&block,row[n-2],b"[\"label\",\"end_block_exception_96370\"]") ||
+        !is_value(&block,row[n-1],b"[\"return\",[\"var\",\"UNIT\"]]") { return None; }
+    if transfers(&block,0,256)? != 3 { return None; }
+    for i in 0usize..n {
+        if i >= row.len() { return None; }
+        let mut label = false;
+        if is_value(&block,item(&block,row[i],0),b"\"label\"") {
+            let name = string(&block,item(&block,row[i],1))?;
+            label = starts_with(&name,b"while_");
+        }
+        if label != (i == 60) { return None; }
+    }
+    Some(())
+}
+
+pub fn body(plan: &[u8], source: &[u8], block: &[u8], c: bool) -> Option<Vec<u8>> {
+    let key = if c { field(&plan,0,b"cLoop") } else { field(&plan,0,b"sailLoop") };
+    let raw_loop = string(&plan,key)?;
+    let required = words(&raw_loop)?;
+    let text = words(&source)?;
+    if occurrences(&text,&required) != 1 { return None; }
+    let rows = array_offsets(&block,0)?;
+    if c {
+        generated(&block,&rows)?;
+    } else {
+        if rows.len() <= 8 { return None; }
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            if is_value(&block,item(&block,rows[i],0),b"\"while\"") != (i == 8) { return None; }
+        }
+    }
+    let raw = std::bytes::copy(b"ok\n")?;
+    if raw.len() != 3 { return None; }
+    Some(raw)
+}
+
+pub fn edits(plan: &[u8], sail: &[u8], c: &[u8]) -> Option<Vec<u8>> {
+    let changes = array_offsets(&plan,field(&plan,0,b"mutations"))?;
+    if changes.len() != 13 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..changes.len() {
+        if i >= changes.len() { return None; }
+        let edit = array_offsets(&plan,changes[i])?;
+        if edit.len() != 3 { return None; }
+        let before = string(&plan,edit[1])?;
+        let after = string(&plan,edit[2])?;
+        let changed = if boolean(&plan,edit[0])? {
+            replace_unique(&c,&before,&after)?
+        } else {
+            replace_unique(&sail,&before,&after)?
+        };
+        let entry = encode_ascii(&changed)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&entry);
+    }
+    put(&mut out,b"]\n");
+    let raw = finish(out)?;
+    if raw.len() <= 2 { return None; }
+    Some(raw)
+}

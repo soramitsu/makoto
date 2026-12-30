@@ -294,12 +294,13 @@ fn run(
             launch
         }
         "scalar" | "widths" | "crc-step" | "guards" => {
-            // The existing symbolic interpreters supply observations to the Makoto emitters.
-            let mut host = Command::new("python3");
-            host.arg("-I")
-                .arg(directory.join("verify.py"))
+            // Makoto checks entry selection and guard observations. The independent
+            // scalar interpreters supply only the requested symbolic terms.
+            let mut launch = Command::new("sh");
+            launch
+                .arg(directory.join("verify.sh"))
                 .args(["--emit", family]);
-            host
+            launch
         }
         _ => return Err("unknown native evidence family".into()),
     };

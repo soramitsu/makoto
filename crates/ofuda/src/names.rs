@@ -448,21 +448,21 @@ impl ObligationId {
         if !item_ok {
             return bad("expected `<module>::<item>` before `#`");
         }
-        let parts: Vec<&str> = rest.split('.').collect();
-        if parts.len() != 3 {
+        let mut parts = rest.split('.');
+        let (Some(site), Some(class), Some(ordinal), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
             return bad("expected `s<site>.<class>.<n>` or `d.<class>.<n>` after `#`");
-        }
-        match parts[0] {
+        };
+        match site {
             "d" => {}
             p => match p.strip_prefix('s') {
                 Some(site) if parse_decimal(site).is_some() => {}
                 _ => return bad("the site must be `s` followed by a decimal numeral, or `d`"),
             },
         }
-        let Some(class) = ObligationClass::parse(parts[1]) else {
+        let Some(class) = ObligationClass::parse(class) else {
             return bad("unknown obligation class");
         };
-        if parse_decimal(parts[2]).is_none_or(|n| n < 1) {
+        if parse_decimal(ordinal).is_none_or(|n| n < 1) {
             return bad("the ordinal must be a decimal numeral from 1");
         }
         Ok(ObligationId { text: s.to_string(), class, item_len: item_path.len() })

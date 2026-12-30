@@ -13,6 +13,11 @@ both T16 compiler profiles, and changes to the archived and fresh runs.
 The [variant instructions](../top-variant.md) and [condition instructions](../thumb-condition.md)
 identify the external packets and the commands for replaying their reports.
 
+To check the [classifier](../exception_classes/README.md) inputs against
+an unpacked historical variant receipt, append `--class-archive "$receipt"`.
+This verifies the archived script and the current package and input
+adapter, then checks six changed files, manifest entries or source names.
+
 The [Makoto reader](src/main.mkt) verifies the archive file hashes and
 regenerates the binding tables from the recovered C and Sail bodies. It checks
 the two predicate tables, statement trees, instrumentation, helper arithmetic

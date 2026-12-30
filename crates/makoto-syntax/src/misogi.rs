@@ -21,7 +21,7 @@
 use crate::ast::*;
 use crate::codes;
 use crate::debug;
-use crate::lexer::{self, Comment, CommentKind, Token, TokenKind};
+use crate::lexer::{Comment, CommentKind, Token};
 use crate::parser;
 use makoto_base::{Diagnostic, Diagnostics, FileId, Span};
 
@@ -64,7 +64,9 @@ fn verify(file: FileId, source: &str, parsed: &parser::Parsed, out: &str) -> Res
     if re.diags.has_errors() {
         return Err(internal(file, "the formatted text does not parse"));
     }
-    if token_texts(source, &lexer::lex(file, source).tokens) != token_texts(out, &lexer::lex(file, out).tokens) {
+    // The parser's only token rewrite splits type closers. Normalization
+    // below performs the same splits, so both token streams are reusable.
+    if !token_texts(source, &parsed.tokens).eq(token_texts(out, &re.tokens)) {
         return Err(internal(file, "formatting would change the token sequence"));
     }
     if debug::file_sexp(&parsed.file, false) != debug::file_sexp(&re.file, false) {
@@ -78,28 +80,22 @@ fn verify(file: FileId, source: &str, parsed: &parser::Parsed, out: &str) -> Res
 
 /// Non-trivia token texts with `>>`, `>=`, `>>=` and `||` split into characters and trailing
 /// commas (a `,` directly before a closing bracket, `>` included) removed.
-fn token_texts<'a>(src: &'a str, toks: &[Token]) -> Vec<&'a str> {
-    let mut v = Vec::new();
-    for t in toks {
-        if t.kind == TokenKind::Eof {
-            continue;
+fn token_texts<'a>(src: &'a str, toks: &'a [Token]) -> impl Iterator<Item = &'a str> {
+    let mut parts = toks.iter().flat_map(|t| {
+        let text = &src[t.span.lo as usize..t.span.hi as usize];
+        let count = match text {
+            "" => 0, // EOF
+            ">>" | ">=" | ">>=" | "||" => text.len(),
+            _ => 1,
+        };
+        (0..count).map(move |i| if count == 1 { text } else { &text[i..i + 1] })
+    }).peekable();
+    std::iter::from_fn(move || loop {
+        let part = parts.next()?;
+        if part != "," || !matches!(parts.peek(), Some(&")" | &"]" | &"}" | &">")) {
+            return Some(part);
         }
-        match &src[t.span.lo as usize..t.span.hi as usize] {
-            ">>" => v.extend([">", ">"]),
-            ">=" => v.extend([">", "="]),
-            ">>=" => v.extend([">", ">", "="]),
-            "||" => v.extend(["|", "|"]),
-            s => v.push(s),
-        }
-    }
-    let mut out = Vec::with_capacity(v.len());
-    for (i, s) in v.iter().enumerate() {
-        if *s == "," && matches!(v.get(i + 1), Some(&")" | &"]" | &"}" | &">")) {
-            continue;
-        }
-        out.push(*s);
-    }
-    out
+    })
 }
 
 fn comment_texts(src: &str, comments: &[Comment]) -> Vec<String> {
@@ -2013,6 +2009,27 @@ fn flatten<'e>(e: &'e Expr, level: u8, operands: &mut Vec<&'e Expr>, ops: &mut V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lexer;
+
+    #[test]
+    fn normalization_agrees_on_raw_tokens_and_split_type_closers() {
+        let file = FileId(1);
+        for source in [
+            "fn f() { let a: Option<u8>=None; let b: Option<Option<u8>>=Some(a); }",
+            "fn f(x: Option<Option<u8>>) { y >>= 2; assert y >= 0 || y >> 1 == 0; }",
+            r#"fn f() { g("é", b">>=", [1, 2,],); }"#,
+        ] {
+            let parsed = parser::parse(file, None, source);
+            assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+            let raw = lexer::lex(file, source);
+            assert!(token_texts(source, &parsed.tokens).eq(token_texts(source, &raw.tokens)));
+        }
+        let text = r#"a,>>=x || b,>=y, "é", b">>=","#;
+        let tokens = lexer::lex(file, text).tokens;
+        assert!(token_texts(text, &tokens).eq([
+            "a", ">", ">", "=", "x", "|", "|", "b", ">", "=", "y", ",", "\"é\"", ",", "b\">>=\"", ",",
+        ]));
+    }
 
     #[test]
     fn the_consistency_check_refuses_changed_programs() {
@@ -2027,7 +2044,7 @@ mod tests {
         }
         let a = lexer::lex(FileId(0), "x: Seq<Seq<int>>= e").tokens;
         let b = lexer::lex(FileId(0), "x: Seq<Seq<int> > = e").tokens;
-        assert_eq!(token_texts("x: Seq<Seq<int>>= e", &a), token_texts("x: Seq<Seq<int> > = e", &b));
+        assert!(token_texts("x: Seq<Seq<int>>= e", &a).eq(token_texts("x: Seq<Seq<int> > = e", &b)));
     }
 
     #[test]

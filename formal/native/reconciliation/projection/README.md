@@ -14,8 +14,9 @@ shared scalar exits once in the total. The entry, regular, mixed and
 checked projections contain 116, 61, 105 and 137 words respectively.
 
 The [residual driver](src/residual.mkt) compares all four measured
-selector programs and reduction trees. [Independent observations](../adaptive_verify.py)
-supply the symbolic CPU graph, diagnostics for three changed words, and
+selector programs and reduction trees. The [row reader](../adaptive_rows.sh)
+checks the Core bytes used by the [independent CPU](../adaptive_proof.py)
+and binds the selector graph, diagnostics for three changed words, and
 proofs for the fast rows. The driver checks the released Core identity
 before calling the existing selector and row readers. It verifies four
 batch modules on top of the Delta induction, then 20 modules for the

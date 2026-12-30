@@ -1,0 +1,210 @@
+mod bundles;
+mod locked;
+
+// Check the independent verifier's policy and the transport of detached
+// signatures. These commands cannot establish that a signature is valid.
+// The host still verifies every selected Ed25519 signature on the exact
+// subject bytes before accepting the result.
+use tomlv1_read::ABSENT;
+use tomlv1_scan::RULES_08;
+use std::byte_pool::Pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::ordered;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::json_value::member_offsets;
+use std::json_value::string;
+
+struct Policy {
+    required: u64,
+    keys: Pool,
+}
+
+fn identity(key: &[u8]) -> bool {
+    key.len() == 64 && std::hex::is_lowercase(&key)
+}
+
+// Fixture reviewer identities come only from the two checkout manifests.
+// A production policy may not count either key, even in a larger quorum.
+fn excluded(raw: &[u8]) -> Option<Pool> uses alloc {
+    let d = std::json_order::compact_ascii(&raw)?;
+    let rows = std::json_value::array_offsets(&d,0)?;
+    if rows.len() != 2 { return None; }
+    let mut blocked = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&d,rows[i])?;
+        if !identity(&key) { return None; }
+        intern(&mut blocked,&key)?;
+    }
+    Some(blocked)
+}
+
+fn policy(doc: &[u8], blocked: &Pool) -> Option<Policy> uses alloc,io {
+    let mut nodes:Vec<tomlv1_tree::Node> = vec_new();
+    let report = tomlv1_doc::parse_vec(&doc,RULES_08,&mut nodes);
+    if report.status != tomlv1_scan::STATUS_OK || report.used == 0 || report.used > nodes.len() { return None; }
+    let table = tomlv1_read::get(&doc,&nodes,0,b"specification");
+    if !tomlv1_read::is_table(&nodes,table) { return None; }
+    let n = tomlv1_read::get(&doc,&nodes,table,b"review_attestations");
+    let threshold = tomlv1_read::integer(&doc,&nodes,n)?;
+    if threshold <= 0 { return None; }
+    let reviewers = tomlv1_read::get(&doc,&nodes,table,b"reviewers");
+    if !tomlv1_read::is_string_array(&nodes,reviewers) { return None; }
+    let mut keys = pool();
+    let mut node = tomlv1_read::first(&nodes,reviewers);
+    for i in 0usize..nodes.len() {
+        if node == ABSENT {
+            if (threshold as u64) > (size(&keys) as u64) { return None; }
+            return Some(Policy { required: threshold as u64, keys: keys });
+        }
+        let mut data:Vec<u8> = vec_new();
+        let ok = tomlv1_read::string_vec(&doc,&nodes,node,RULES_08,&mut data);
+        if !ok || data.len() != 72 || !std::bytes::starts_with(&data,b"ed25519:") { return None; }
+        let id = intern(&mut keys,&data[8..72])?;
+        if !identity(&data[8..72]) || id != i { return None; }
+        match locate(&blocked,&data[8..72]) {
+            Some(_) => { eprint_bytes(b"CI fixture keys cannot authorize a production release\n"); return None; },
+            None => {},
+        }
+        node = tomlv1_read::next(&nodes,node);
+    }
+    None
+}
+
+fn signatures(doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let rows = member_offsets(&doc,pos)?;
+    if rows.len() == 0 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&doc,rows[i].key)?;
+        let sig = string(&doc,rows[i].value)?;
+        if !identity(&key) || sig.len() != 128 || !std::hex::is_lowercase(&sig) { return None; }
+    }
+    Some(())
+}
+
+fn inputs(text: &[u8], groups: &[u8], blocked: &Pool) -> Option<Vec<u8>> uses alloc,io {
+    let rules = std::json_order::sorted_ascii(&text)?;
+    let ids = std::json_members::sorted_keys(&rules)?;
+    if !equal(&ids,b"[\"console\",\"crypto\",\"echo\",\"files\",\"gate\",\"tls\"]") { return None; }
+    let rows = member_offsets(&rules,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let doc = string(&rules,rows[i].value)?;
+        policy(&doc,&blocked)?;
+    }
+    let signatures_json = std::json_order::sorted_ascii(&groups)?;
+    let pins = member_offsets(&signatures_json,0)?;
+    if pins.len() == 0 { return None; }
+    for i in 0usize..pins.len() {
+        if i >= pins.len() { return None; }
+        let pin = string(&signatures_json,pins[i].key)?;
+        if !identity(&pin) { return None; }
+        signatures(&signatures_json,pins[i].value)?;
+    }
+    std::template::render_two(b"[@0@,@1@]",&rules,&signatures_json)
+}
+
+fn selected(rules: &Policy, group: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let ids = ordered(&rules.keys)?;
+    let mut keys = writer();
+    put(&mut keys,b"[");
+    let mut count = 0u64;
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let key = entry(&rules.keys,ids[i])?;
+        if group.len() == 0 || field(&group,0,&key) < group.len() {
+            if count > 0 { put(&mut keys,b","); }
+            put(&mut keys,b"\"");
+            put(&mut keys,&key);
+            put(&mut keys,b"\"");
+            if count == u64::MAX { return None; }
+            count = count + 1;
+        }
+    }
+    if count < rules.required {
+        eprint_bytes(b"reviewer quorum not met\n");
+        return None;
+    }
+    put(&mut keys,b"]");
+    finish(keys)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
+    let mode = std::file_args::path_argument(1)?;
+    let text = read_argument(2,16777216)?;
+    if equal(&mode,b"inventory") {
+        let root = std::file_args::path_argument(3)?;
+        let request = std::json_order::sorted_ascii(&text)?;
+        return bundles::inventory(&request,&root);
+    }
+    if equal(&mode,b"marker") {
+        let raw = read_argument(3,16777216)?;
+        let approved = std::json_order::sorted_ascii(&text)?;
+        let expected = std::json_order::sorted_ascii(&raw)?;
+        if !equal(&approved,&expected) {
+            eprint_bytes(b"operator review differs from approved export\n");
+            return None;
+        }
+        return std::bytes::copy(b"true");
+    }
+    if equal(&mode,b"bundle") {
+        let request = std::json_order::sorted_ascii(&text)?;
+        return bundles::check(&request);
+    }
+    if equal(&mode,b"lock") {
+        let raw = read_argument(3,67108864)?;
+        let doc = std::json_order::sorted_ascii(&raw)?;
+        locked::validate(&text,&doc)?;
+        return std::bytes::copy(b"true");
+    }
+    let external = equal(&mode,b"inputs") || equal(&mode,b"operator") || equal(&mode,b"record");
+    let mut blocked = pool();
+    if external {
+        let keys = read_argument(3,65536)?;
+        blocked = excluded(&keys)?;
+    }
+    if equal(&mode,b"inputs") {
+        let groups = read_argument(4,67108864)?;
+        return inputs(&text,&groups,&blocked);
+    }
+    let plan = equal(&mode,b"record") || equal(&mode,b"fixture-record");
+    if !plan && !equal(&mode,b"operator") && !equal(&mode,b"fixture") { return None; }
+    let rules = policy(&text,&blocked)?;
+    let mut group:Vec<u8> = vec_new();
+    let mut fields:Vec<u8> = vec_new();
+    if plan {
+        let at = if external { 4usize } else { 3usize };
+        let data = read_argument(at,67108864)?;
+        group = std::json_order::sorted_ascii(&data)?;
+        member_offsets(&group,0)?;
+        let subject = read_argument(at+1,67108864)?;
+        let pin = std::makoto_digest::v1(b"review",&subject)?;
+        let policy_hash = std::sha256::hex(&text);
+        add(&mut fields,b"policy_sha256",&policy_hash,true)?;
+        add(&mut fields,b"subject",&pin,true)?;
+    }
+    let names = selected(&rules,&group)?;
+    add_unsigned(&mut fields,b"required",rules.required)?;
+    add(&mut fields,b"reviewers",&names,false)?;
+    object(&fields)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Windows review policy or detached signatures\n"); 1 },
+    }
+}

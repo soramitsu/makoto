@@ -1,0 +1,147 @@
+use std::byte_fields::trim_ascii;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::ends_with;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_string::encode_ascii;
+use std::source_text::replace_unique;
+use std::source_text::find_last;
+use std::sha256::stream;
+use std::sha256::update;
+use std::sha256::finalize;
+use std::line_diff::unified_hunks;
+use std::template::render_one;
+
+fn contains(text: &[u8], part: &[u8]) -> bool {
+    find(&text,&part,0) < text.len()
+}
+
+fn snippets(plan: &[u8], at: usize, text: &[u8], ordered: bool) -> Option<()> uses alloc {
+    let parts = array_offsets(&plan,at)?;
+    let mut offset = 0usize;
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let part = string(&plan,parts[i])?;
+        let start = find(&text,&part,offset);
+        if start >= text.len() || part.len() > text.len()-start { return None; }
+        if ordered { offset = start+part.len(); }
+    }
+    Some(())
+}
+
+pub fn check(plan: &[u8], doc: &[u8], alignment: bool) -> Option<Vec<u8>> {
+    let at = if alignment { field(&plan,0,b"alignment") } else { field(&plan,0,b"sail") };
+    let entries = member_offsets(&plan,at)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let key = string(&plan,entries[i].key)?;
+        let text = string(&doc,field(&doc,0,&key))?;
+        snippets(&plan,entries[i].value,&text,alignment)?;
+    }
+    if alignment {
+        let chain = encoded(&plan,at)?;
+        if chain.len() <= 1 { return None; }
+        return Some(chain);
+    }
+    let targets = field(&plan,0,b"targets");
+    let cpy = string(&plan,item(&plan,targets,0))?;
+    let cpyf = string(&plan,item(&plan,targets,1))?;
+    let first = string(&doc,field(&doc,0,&cpy))?;
+    let second = string(&doc,field(&doc,0,&cpyf))?;
+    if !contains(&first,b"CONVERT_OF(sail_int, mach_int)(&zghz3117426, INT64_C(1));") ||
+       !contains(&second,b"CONVERT_OF(sail_int, mach_int)(&zghz3117733, INT64_C(1));") { return None; }
+    let division = string(&doc,field(&doc,0,b"zfdiv_int"))?;
+    if !contains(&division,b"(&zghz314, INT64_C(0));") || !contains(&division,b"gt(zm, zghz314);") ||
+       !contains(&division,b"(&zghz38, INT64_C(0));") || !contains(&division,b"lt(zm, zghz38);") {
+        return None;
+    }
+    let lib = string(&doc,field(&doc,0,b"sail.c"))?;
+    if !contains(&lib,b"void tdiv_int(sail_int *rop, const sail_int op1, const sail_int op2)\n{\n  mpz_tdiv_q(*rop, op1, op2);") {
+        return None;
+    }
+    let raw = copy(b"ok\n")?;
+    if raw.len() <= 1 { return None; }
+    Some(raw)
+}
+
+fn edit(model: &[u8], block: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if occurrences(&model,&before) != 1 { return None; }
+    let pos = find(&block,&before,0);
+    if pos >= block.len() || occurrences(&block[0..pos],b"\n") < 3 { return None; }
+    let prev = find_last(&block[0..pos],b"\n");
+    let next = find(&block,b"\n",pos);
+    if prev >= pos || next <= pos || next >= block.len() { return None; }
+    let rest = occurrences(&block[next..block.len()],b"\n");
+    if rest < 3 || (rest == 3 && ends_with(&block,b"\n")) { return None; }
+    let line = copy(&block[prev+1..next])?;
+    let span = trim_ascii(&line);
+    if !equal(&line[span.start..span.end],&before) { return None; }
+    replace_unique(&block,&before,&after)
+}
+
+pub fn patch(plan: &[u8], doc: &[u8], model: &[u8]) -> Option<Vec<u8>> {
+    let regions = array_offsets(&doc,0)?;
+    if regions.len() != 2 { return None; }
+    let mut diff = writer();
+    put(&mut diff,b"--- a/armv9.c\n+++ b/armv9.c\n");
+    let mut definitions = writer();
+    let mut digest = stream();
+    let mut cursor = 0usize;
+    for i in 0usize..2 {
+        if i >= regions.len() { return None; }
+        let location = array_offsets(&doc,regions[i])?;
+        if location.len() != 2 { return None; }
+        let a = unsigned(&doc,location[0])? as usize;
+        let b = unsigned(&doc,location[1])? as usize;
+        if a < cursor || a >= b || b > model.len() { return None; }
+        let name = string(&plan,item(&plan,field(&plan,0,b"choices"),i))?;
+        let revised = if i == 0 {
+            edit(&model,&model[a..b],
+                b"CONVERT_OF(sail_int, mach_int)(&zghz329000, INT64_C(0));",
+                b"CONVERT_OF(sail_int, mach_int)(&zghz329000, INT64_C(1));")?
+        } else {
+            edit(&model,&model[a..b],
+                b"CONVERT_OF(sail_int, mach_int)(&zghz329011, INT64_C(0));",
+                b"COPY(sail_int)(&zghz329011, zAlignSizze);")?
+        };
+        let offset = occurrences(&model[0..a],b"\n");
+        let hunk = unified_hunks(&model[a..b],&revised,3,offset,offset)?;
+        put(&mut diff,&hunk);
+        let head_ok = update(&mut digest,&model[cursor..a]);
+        let body_ok = update(&mut digest,&revised);
+        if !head_ok || !body_ok { return None; }
+        cursor = b;
+        let renamed = render_one(b"new_@0@",&name)?;
+        let body = replace_unique(&revised,&name,&renamed)?;
+        let quoted = encode_ascii(&body)?;
+        if i != 0 { put(&mut definitions,b","); }
+        put(&mut definitions,&quoted);
+    }
+    if cursor > model.len() { return None; }
+    let tail_ok = update(&mut digest,&model[cursor..model.len()]);
+    if !tail_ok { return None; }
+    let pin = finalize(&digest)?;
+    let patch = finish(diff)?;
+    let bodies = finish(definitions)?;
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&pin);
+    put(&mut out,b"\",[");
+    put(&mut out,&bodies);
+    put(&mut out,b"]]\n");
+    put(&mut out,&patch);
+    let raw = finish(out)?;
+    if raw.len() <= 64 { return None; }
+    Some(raw)
+}

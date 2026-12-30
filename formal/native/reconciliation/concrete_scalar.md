@@ -1,6 +1,6 @@
 # Scalar execution on the repaired ARM64 model
 
-[The scalar check](concrete_scalar.py) covers 127 of the 2,090 bodies
+[The scalar check](scalar_selection/README.md) covers 127 of the 2,090 bodies
 marked `projection only` in the [integrated inventory](integrated.md).
 They have 266 incoming call sites and 1,103 generated C argument
 positions. The check selects 88 AArch32 bodies with ordinary User-bank
@@ -19,6 +19,7 @@ interpreter](scalar_eval/README.md) executes the projected programs on
 the same requests. Run these fixtures without an archive.
 
 ```sh
+sh formal/native/reconciliation/scalar_selection/test.sh
 sh formal/native/reconciliation/scalar_rows/test.sh
 sh formal/native/reconciliation/scalar_samples/test.sh
 sh formal/native/reconciliation/scalar_eval/test.sh
@@ -34,7 +35,7 @@ arm="$q/qualification-dispatch-20261221/arm64"
 effects="$q/qualification-effects-20261221"
 integrated="$q/qualification-integrated-20261222"
 scalar="$q/qualification-concrete-20261222/scalar"
-python3.12 -OBS "$d/concrete_scalar.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/integrated_proof.py" --run-scalars --packet "$packet" --arm "$arm" \
   --effects "$effects" --integrated "$integrated" --archive "$scalar"
 ```
 
@@ -46,12 +47,12 @@ reports against the pinned report. It uses the archived logs for native
 and Lean execution.
 
 For fresh checking, set `leanbin` to the Lean 4.30.0 directory containing
-`lean` and `leanchecker`. Use the [policy build](integrated_policy.py)
+`lean` and `leanchecker`. Use the [policy build](constraint_guards/README.md)
 on Apple silicon with GMP installed. Run
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/concrete_scalar.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/integrated_proof.py" --run-scalars --packet "$packet" --arm "$arm" \
   --effects "$effects" --integrated "$integrated" \
   --build "$q/armv9-policy-20261222" --gmp /opt/homebrew/opt/gmp \
   --lean-bin "$leanbin" --out "$work/scalar"

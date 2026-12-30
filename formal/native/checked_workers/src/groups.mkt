@@ -1,0 +1,278 @@
+// A group can discharge later call sites only after its own dependencies
+// are covered. Keep the original publication order for inventory labels.
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::ordered_object;
+use std::json_members::overlay;
+use std::json_members::sorted_keys;
+
+struct Groups {
+    rows: Vec<u8>,
+    names: Vec<u8>,
+}
+
+fn read(path:&[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&path,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn load(path:&[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&path)?;
+    std::json_order::compact_ascii(&raw)
+}
+
+fn group(state:&mut Groups, key:&[u8], doc:&[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut names:Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,field(&doc,rows[i],b"name"))?;
+        add(&mut names,&name,b"true",false)?;
+    }
+    let more = ordered_object(&names)?;
+    let all = overlay(&state.names,&more)?;
+    state.names = all;
+    add(&mut state.rows,&key,&doc,false)
+}
+
+fn covered(names:&[u8], key:&[u8]) -> Option<()> uses io {
+    if field(&names,0,&key) >= names.len() {
+        eprint_bytes(b"missing native callee proof for ");
+        eprint_bytes(&key);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    Some(())
+}
+
+fn record(state:&mut Groups, key:&[u8]) -> Option<()> uses alloc,fs {
+    let doc = load(&key)?;
+    group(&mut state,&key,&doc)
+}
+
+fn single(state:&mut Groups, key:&[u8]) -> Option<()> uses alloc,fs {
+    let doc = load(&key)?;
+    let rows = std::template::render_one(b"[@0@]",&doc)?;
+    group(&mut state,&key,&rows)
+}
+
+fn pair(state:&mut Groups, key:&[u8], first:&[u8], second:&[u8]) -> Option<()> uses alloc,fs {
+    let a = load(&first)?;
+    let b = load(&second)?;
+    let rows = std::template::render_two(b"[@0@,@1@]",&a,&b)?;
+    group(&mut state,&key,&rows)
+}
+
+fn counts(state:&mut Groups, key:&[u8], domain:&[u8]) -> Option<()> uses alloc,fs {
+    let doc = load(&key)?;
+    let pairs = member_offsets(&doc,0)?;
+    let mut rows = writer();
+    put(&mut rows,b"[");
+    let mut first = true;
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        let name = string(&doc,pairs[i].key)?;
+        let words = unsigned(&doc,pairs[i].value)?;
+        if equal(&key,b"length-write") && equal(&name,b"benchmark::put_prefix") { continue; }
+        let label = if equal(&key,b"crc16") { std::bytes::concat(b"literal::",&name)? } else { name };
+        let mut row:Vec<u8> = vec_new();
+        add(&mut row,b"name",&label,true)?;
+        add_unsigned(&mut row,b"reachable_words",words)?;
+        if equal(&key,b"utf8") && std::bytes::ends_with(&label,b"::utf8_words") {
+            add(&mut row,b"domain",b"valid span bounds",true)?;
+        } else { add(&mut row,b"domain",&domain,true)?; }
+        let data = ordered_object(&row)?;
+        if !first { put(&mut rows,b","); }
+        put(&mut rows,&data);
+        first = false;
+    }
+    put(&mut rows,b"]");
+    let data = finish(rows)?;
+    group(&mut state,&key,&data)
+}
+
+fn bind(report:&[u8], key:&[u8], filename:&[u8]) -> Option<()> uses alloc,fs {
+    let expected = string(&report,field(&report,0,&key))?;
+    let data = read(&filename)?;
+    let actual = std::sha256::hex(&data);
+    if !equal(&expected,&actual) { return None; }
+    Some(())
+}
+
+fn scalar() -> Option<Vec<u8>> uses alloc,fs {
+    let report = load(b"scalar")?;
+    bind(&report,b"image_sha256",b"image")?;
+    bind(&report,b"core_sha256",b"core")?;
+    let cert = load(b"ofuda")?;
+    let caps = member_offsets(&cert,field(&cert,0,b"capabilities"))?;
+    for i in 0usize..caps.len() {
+        if i >= caps.len() { return None; }
+        let list = array_offsets(&cert,caps[i].value)?;
+        if list.len() != 0 { return None; }
+    }
+    encoded(&report,field(&report,0,b"entries"))
+}
+
+fn callers(state:&mut Groups) -> Option<()> uses alloc,fs,io {
+    counts(&mut state,b"length-write",b"valid Darwin ABI and disjoint mutable and immutable loans")?;
+    record(&mut state,b"sha-padding")?;
+    record(&mut state,b"closed-unit")?;
+    counts(&mut state,b"text-object",b"valid ABI, disjoint slice loans, certified callees")?;
+    record(&mut state,b"core-arm64")?;
+    single(&mut state,b"text-copy")?;
+    counts(&mut state,b"crc16",b"valid slice and end \xe2\x89\xa4 length")?;
+    counts(&mut state,b"utf8",b"valid slice descriptors")?;
+    covered(&state.names,b"payload::read_word")?;
+    counts(&mut state,b"length-read",b"valid read-only input slice and disjoint ABI result slot")?;
+    covered(&state.names,b"payload::get_prefix")?;
+    counts(&mut state,b"collection-calls",b"read-only input, valid disjoint result and iterator loans, checked prefix bounds")?;
+    covered(&state.names,b"payload::get_span")?;
+    counts(&mut state,b"tagged-read",b"read-only input, valid disjoint result slot, checked field-span bounds")?;
+    covered(&state.names,b"payload::put_prefix")?;
+    covered(&state.names,b"payload::varint_width")?;
+    covered(&state.names,b"simdutf8::valid_utf8")?;
+    counts(&mut state,b"span-calls",b"valid nonwrapping disjoint input, output, result and Writer loans, libc memcpy semantics")?;
+    covered(&state.names,b"payload::array_stride")?;
+    counts(&mut state,b"arrays",b"valid disjoint input and output slices, valid Layout and Writer ABI")?;
+    covered(&state.names,b"text::write")?;
+    covered(&state.names,b"payload::write_signed")?;
+    counts(&mut state,b"encoder-calls",b"valid Writer, slice and immutable argument loans")?;
+    single(&mut state,b"payload-copy")?;
+    record(&mut state,b"sha-initial")?;
+    record(&mut state,b"sha-compress")?;
+    record(&mut state,b"sha-update")?;
+    record(&mut state,b"sha-final")?;
+    record(&mut state,b"sha-digest")
+}
+
+fn bounded(core:&[u8]) -> bool uses alloc {
+    match std::core_ranges::function_id(&core,b"frame",b"inspect_header_bounded") {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn frames(state:&mut Groups) -> Option<()> uses alloc,fs,io {
+    record(&mut state,b"sha-tests")?;
+    single(&mut state,b"crc64")?;
+    // The two word entries specifically require the scalar interpreter.
+    let arm = load(b"core-arm64")?;
+    std::json_array::unique_by_string(&arm,0,b"name",b"frame::write_word")?;
+    single(&mut state,b"header-write")?;
+    pair(&mut state,b"frame-write",b"seal_frame",b"write_frame")?;
+    covered(&state.names,b"frame::seal_frame")?;
+    counts(&mut state,b"field-marks",b"valid nonwrapping archive, schema and Writer loans, libc memmove semantics")?;
+    std::json_array::unique_by_string(&arm,0,b"name",b"frame::read_word")?;
+    let core = load(b"core")?;
+    if bounded(&core) {
+        let open = load(b"open_frame")?;
+        let rows = std::template::render_one(b"[@0@]",&open)?;
+        group(&mut state,b"frame-read",&rows)
+    } else {
+        pair(&mut state,b"frame-read",b"inspect_header",b"open_frame")
+    }
+}
+
+fn formatter(state:&mut Groups) -> Option<()> uses alloc,fs {
+    let plan = load(b"plan")?;
+    if !equal(&plan,b"[\"frame-closed\",\"literal-io\",\"literal-cache\"]") { return None; }
+    record(&mut state,b"frame-closed")?;
+    let parser = load(b"parse")?;
+    let formatter = load(b"format")?;
+    let name = string(&formatter,field(&formatter,0,b"name"))?;
+    if !equal(&name,b"literal::format") { return None; }
+    let helper = load(b"literal-cache")?;
+    let fields = std::template::render_one(b"{\"cache_helper_total\":true,\"cache_helper\":@0@}",&helper)?;
+    let linked = overlay(&formatter,&fields)?;
+    let rows = std::template::render_two(b"[@0@,@1@]",&parser,&linked)?;
+    group(&mut state,b"literal-io",&rows)
+}
+
+fn blocks() -> Option<Vec<u8>> uses alloc,fs {
+    let helper = load(b"blocks")?;
+    let report = load(b"correspondence")?;
+    let cert = load(b"ofuda")?;
+    let observed = string(&report,field(&report,0,b"ofuda_definitions"))?;
+    let expected = string(&cert,field(&cert,0,b"definitions"))?;
+    if !equal(&observed,&expected) { return None; }
+    let change = std::template::render_one(b"{\"source_correspondence\":@0@}",&report)?;
+    overlay(&helper,&change)
+}
+
+fn benchmark() -> Option<Vec<u8>> uses alloc,fs {
+    let args = load(b"options")?;
+    if field(&args,0,b"benchmark-image") >= args.len() { return std::json_value::encoded(b"null",0); }
+    let writers = load(b"length-write")?;
+    let words = unsigned(&writers,field(&writers,0,b"benchmark::put_prefix"))?;
+    let crc = load(b"timed-crc")?;
+    let n = unsigned(&crc,field(&crc,0,b"whole_routine_words"))?;
+    let size = unsigned(&crc,field(&crc,0,b"function_bytes"))?;
+    if words == 0 || size % 4 != 0 || size / 4 != n { return None; }
+    let decimal = std::decimal::digits(words)?;
+    let prefix = std::template::render_one(b"{\"reachable_words\":@0@}",&decimal)?;
+    let mut fields:Vec<u8> = vec_new();
+    add(&mut fields,b"prefix_writer",&prefix,false)?;
+    add(&mut fields,b"crc64",&crc,false)?;
+    let preflight = load(b"preflight")?;
+    add(&mut fields,b"prevalidated_entry",&preflight,false)?;
+    let full = load(b"timed-frame")?;
+    add(&mut fields,b"complete_frame",&full,false)?;
+    if field(&args,0,b"benchmark-log") < args.len() {
+        let times = load(b"timings")?;
+        add(&mut fields,b"timings",&times,false)?;
+    }
+    ordered_object(&fields)
+}
+
+fn manifest(results:&[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let flow = load(b"flow")?;
+    let crc = blocks()?;
+    let bench = benchmark()?;
+    let entry = load(b"entry-adapter")?;
+    let replay = load(b"portable")?;
+    let diagnostic = load(b"diagnostics")?;
+    let faults = std::json_members::omit_fields(&diagnostic,0,b"[\"proof_directory\"]")?;
+    let mut fields:Vec<u8> = vec_new();
+    add(&mut fields,b"results",&results,false)?;
+    add(&mut fields,b"flow",&flow,false)?;
+    add(&mut fields,b"blocks",&crc,false)?;
+    add(&mut fields,b"benchmark",&bench,false)?;
+    add(&mut fields,b"adapter",&entry,false)?;
+    add(&mut fields,b"portable",&replay,false)?;
+    add(&mut fields,b"faults",&faults,false)?;
+    ordered_object(&fields)
+}
+
+pub fn assemble(mode:&[u8]) -> Option<Vec<u8>> {
+    if equal(&mode,b"scalar") { return scalar(); }
+    if equal(&mode,b"reader") {
+        let doc = load(b"core")?;
+        if bounded(&doc) {
+            return encoded(b"true",0);
+        }
+        return encoded(b"false",0);
+    }
+    if mode.len() == 0 { return None; }
+    let mut state = Groups { rows:vec_new(), names:encoded(b"{}",0)? };
+    callers(&mut state)?;
+    if equal(&mode,b"sha") { return sorted_keys(&state.names); }
+    frames(&mut state)?;
+    if equal(&mode,b"closed") { return sorted_keys(&state.names); }
+    record(&mut state,b"closed-core")?;
+    if equal(&mode,b"frames") { return encoded(&state.names,0); }
+    formatter(&mut state)?;
+    if equal(&mode,b"fixtures") { return ordered_object(&state.rows); }
+    if !equal(&mode,b"finish") { return None; }
+    record(&mut state,b"package-closed")?;
+    let results = ordered_object(&state.rows)?;
+    manifest(&results)
+}

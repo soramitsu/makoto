@@ -2,7 +2,7 @@
 
 The [entry observer](../guard_entries/README.md) selects closed Core
 fixtures and provides ordered function bodies. The independent
-[Core evaluator](../composition.py) records stack cells, fetches and
+[Core evaluator](../../package_closed.py) records stack cells, fetches and
 call arguments. Makoto changes the X8 result pointer and checks the
 location returned by a second execution. The [reader](src/main.mkt)
 regenerates the per-routine evidence and Lean source for all eight

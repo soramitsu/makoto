@@ -1,26 +1,87 @@
 # Working on Makoto
 
-## Repository tools
+## Write Makoto in Makoto
 
-Write new repository tools in Makoto by default. When porting a Python tool,
-put reusable operations in `std/`, check the native output and failure cases
-against the original, then update its callers and documentation. Keep an
-independent reference when a test relies on a second implementation. The
-[graph fixture](examples/learn-function-table/fixture/src/main.mkt) and
-[pixel generator](examples/metal-map/data/src/main.mkt) use the standard
-library carried by a Kamotsu built from this checkout.
+**The goal is zero Rust code in this repository.** Implement the compiler,
+package manager, verifier, libraries, tools, tests and benchmarks in Makoto
+(`.mkt`). This applies to bug fixes, performance work, security hardening,
+delegated tasks and requests to “keep going.”
+
+- Check the [Rust retirement tracker](docs/rust-retirement.md) for the
+  next port. Update the inventory, callers and verification evidence when
+  you retire a component.
+- Start with the [self-hosted toolchain](selfhost/README.md). Before editing
+  or delegating, identify the `.mkt` entry point and the test that exercises
+  it. Look in [the compiler](selfhost/src/compiler.mkt),
+  [package driver](selfhost/tools/package.mkt),
+  [source checker](selfhost/tools/source.mkt),
+  [proof search](selfhost/tools/search.mkt), `std/` or `libraries/`.
+- Treat remaining Rust as legacy code to retire. Do not add, modify,
+  optimize or generate Rust. This includes `.rs` files, embedded snippets,
+  templates, temporary test helpers and benchmark drivers. Do not add
+  Cargo dependencies or fall back to Cargo or `rustc`.
+- When a capability exists only in Rust, implement it in Makoto, check
+  successful results and refusals, switch callers and documentation, then
+  remove the superseded implementation and its build dependencies. Preserve
+  independent test references. If a port is blocked, identify the missing
+  capability and the affected callers. Never silently switch back to Rust.
+- Inspect individual files before removal. `crates/` also contains Makoto
+  fixtures and the [arithmetic checker](crates/kamotsu/src/native_proof/kernel.mkt)
+  used by the self-hosted build. Preserve unrelated worktree edits.
+- When porting a Python tool, put reusable operations in `std/`, compare
+  native output and failure cases with the original, then update callers
+  and documentation. See the [graph fixture](examples/learn-function-table/fixture/src/main.mkt)
+  and [pixel generator](examples/metal-map/data/src/main.mkt).
+- Use existing shell scripts for build and test orchestration. The C11
+  seed is generated from Makoto. Change the Makoto source and regenerate
+  it through the documented process.
+
+## Verify the Makoto implementation
+
+Run focused tests for the changed path. For a clean bootstrap from the
+pinned snapshot, run from the repository root on a supported POSIX host
+with the system C11 compiler available.
+
+```sh
+PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot
+gzip -dc selfhost/seed.c.gz | cmp - target/selfhost/makoto-seed.c
+```
+
+When compiler changes affect generated C, use `sh selfhost/bootstrap.sh --seed PATH`
+with a known previous Makoto executable to compare successive generations.
+Keep the snapshot and qualification checks intact. For source proof changes,
+run `sh selfhost/source-test.sh "$PWD/target/selfhost"` with the rebuilt tools.
+Use `sh selfhost/kit.sh` to test a standalone distribution.
+
+For optimization work, measure the changed Makoto path before and after on
+the same inputs. Compare outputs, diagnostics and exit status. Report the
+toolchain and tests actually run. Rust benchmark or test results cannot
+establish Makoto performance or correctness. Review the final diff and
+untracked files. The only Rust changes in your work should be deletions.
 
 ## Native source proofs
+
+Keep proof search independent of verification. Replay serialized evidence
+against the checked source. Unsupported rules and exhausted bounds must leave
+the obligation open. Never weaken a proof, pin or negative test to complete
+a port.
+
+### Legacy Kamotsu qualification reference
+
+The notes below describe existing certificates and their original checks.
+Use them to preserve compatibility during migration. References to Rust,
+Cargo and Kamotsu describe the legacy workflow only. They do not authorize
+Rust development or replace the self-hosted checks above.
 
 Start with [the native proof task list](docs/native-proof-tasks.md). Keep each milestone's reproduction command, measured coverage, and first open proof families there. Run the seven acceptance fixtures and `libraries/norito` when changing the goal translation or proof rules. The binary example in `examples/norito` has a different goal list. If a linked library has local edits, use `git archive` at each revision in `libraries/export-sources.toml` to populate three sibling directories for the pinned Norito run.
 
 - Ukehi regenerates the goal from the checked program. Witnesses contain weights for that goal's counterexample branches. Keep proof search independent of verification. Every successful production must replay its serialized evidence through the same checker used by `kamotsu verify`.
 - The linear arithmetic checker is embedded Makoto source in `crates/kamotsu/src/native_proof/kernel.mkt`. The Rust goal translation, wire decoder, Makoto frontend and interpreter are also trusted in this bootstrap. Treat a change to any of them as a change to what a native certificate establishes.
-- The interpreter accepts the embedded checker only when the regenerated canonical Core matches `AUDITED_CORE_DIGEST` in `kernel.rs`. To qualify a changed checker, run `bash formal/lean/audit/NativeProof/core_witness.sh --candidate-core`, review the arithmetic and mutation results, then update the digest and rerun the default audit. This is a maintainer check. The installed compiler performs the digest check locally.
+- The legacy interpreter checks the regenerated canonical Core against `AUDITED_CORE_DIGEST` in `kernel.rs`. The maintainer review uses the candidate Core, arithmetic and mutation results from `formal/lean/audit/NativeProof/core_witness.sh`. Preserve the reviewed identity and the local digest check when porting. Never edit the Rust pin to make a test pass.
 - Give a new proof interpretation its own profile identity. Exercise the supported goal, a false goal, malformed evidence, and a build and verify round trip with the Lean installation hidden. Unsupported rules or exhausted bounds must leave the obligation open.
 - Keep the [independent soundness audit](docs/native-proof-soundness.md) and the [ARM64 qualification inventory](docs/arm64-qualification-inventory.md) in view when reporting what replay establishes.
-- When qualifying changes in a shared checkout, freeze the source and use one immutable executable for each release, verify and locked rebuild sequence. The native Ofuda records the toolchain build fingerprint. Replacing the executable mid-test changes that fingerprint. Build each frozen source tree in its own Cargo target directory. A shared target can leave Cargo tracking a different checkout’s proof-library files and produce a binary that rejects its own Lean library with K0103.
-- For changes to direct source lowering, use the [raw formula proof](formal/lean/audit/NativeProof/RawAffineGoal.lean) and [binder trace](formal/lean/audit/NativeProof/BinderTrace.lean) to identify which input assumptions still need a proof. Run the production translator regressions with `cargo test --locked --offline -p kamotsu --lib native_proof::lower::tests` and the optional maintainer audit with `bash formal/lean/audit/NativeProof/check.sh`. The audit compares actual Rust graphs, signed rows and changed inputs.
+- When qualifying changes in a shared checkout, freeze the source and use one immutable executable for each release, verify and locked rebuild sequence. The native Ofuda records the toolchain build fingerprint. Replacing the executable mid-test changes that fingerprint. Keep build outputs separate for each frozen source tree to avoid mixing proof libraries from different checkouts.
+- For direct source lowering, use the [raw formula proof](formal/lean/audit/NativeProof/RawAffineGoal.lean) and [binder trace](formal/lean/audit/NativeProof/BinderTrace.lean) to identify which input assumptions still need a proof. Preserve the cases from `native_proof::lower::tests` and the independent comparisons of actual graphs, signed rows and changed inputs in `formal/lean/audit/NativeProof/check.sh`.
 - For a mixed scalar goal, run the [receipt audit](formal/lean/audit/NativeProof/mixed_receipt.sh) to connect the real release bytes, ordered raw Ukehi declarations, original premises and embedded checker. The [direct receipt theorem](formal/lean/audit/NativeProof/MixedReceipt.lean) describes its assumptions. Run `lake env bash audit/NativeProof/observer.sh sparse_goal --mutations` from `formal/lean` to compare the production matrices and witness verdicts.
 - For a bounds-selector witness, check that interval inference establishes the original claim before replaying the constant contradiction matrix. The [bounds receipt audit](formal/lean/audit/NativeProof/bounds_receipt.sh) checks a release, a false source edit and changed bytes. The [guarded branch audit](formal/lean/audit/NativeProof/branch_execution.sh) derives the premises from compiled Core and checks the assertion for every pair of signed 32-bit inputs.
 - A pruned witness names branch prefixes by traversal ordinal. Check the exact cut list against the prepared goal, then establish how its claim and hypotheses follow from the original goal. The [source correspondence check](formal/lean/audit/NativeProof/PreparedRenaming.lean) covers scalar renaming, declaration reordering and dropped hypotheses. The [recursive argument check](formal/lean/audit/NativeProof/CountdownArguments.lean) uses the original branch and operand at each reached scalar countdown site.
@@ -32,7 +93,7 @@ Start with [the native proof task list](docs/native-proof-tasks.md). Keep each m
 - Exercise user-facing benchmark modes that add source contracts. The scalar and paired `examples/norito/benchmark/parallel.py --prove-result` cases generate different preservation goals. The String and Receipt modes of `typed.py --release` generate their own linked packages. Use the declared native profile and run with Lean and elan outside the tool path.
 - To investigate one Norito routine, run `kamotsu --package <disposable-norito-copy> prove --native-proofs --item <module::item>`. Record the item result separately from the full pinned `proof-coverage` report. A component witness alone does not establish the package release gate.
 - Compare complete coverage reports by obligation ID. An increase in the total can conceal a previously accepted obligation that has reopened. The signed Norito release gate and pinned source revisions are in the task list.
-- The signed Norito release regression lives in `crates/kamotsu/tests/native_proofs.rs`. Run both signed revisions after reaching zero open goals with `cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored`. They check the assumption ledger, ordinary compiler, independent verifier, locked artifact and witness bytes, and negative controls.
+- The legacy signed Norito regressions in `crates/kamotsu/tests/native_proofs.rs` cover both signed revisions. Preserve the assumption ledger, ordinary compiler, independent verifier, locked artifact and witness bytes, and negative controls when porting. Zero open goals alone do not establish signed release qualification.
 - Use temporary package copies for release and mutation tests. Release commands update package locks and publish artifacts. `kamotsu proof-coverage` measures the current corpus without updating its lock.
 
 Saniwa-specific tests select `saniwa/0.1` explicitly when they inspect Lean proof terms, scripts, or definition-admission diagnostics. Exercise an unlocked manifest with no profile when testing the native default.

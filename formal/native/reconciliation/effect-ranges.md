@@ -66,16 +66,29 @@ Run `sh formal/native/reconciliation/effect_bounds/test.sh` with Kamotsu
 built from this checkout. Eight synthetic targets exercise 75 visits and
 32 interval trees. The fixtures check both weakened guards and 21 open
 diagnostics against the original reader. Eighteen malformed inputs must
-fail without emitting partial tables. These counts describe the fixtures.
+fail without emitting partial tables. A second synthetic fixture exercises
+the release thresholds with 16,850 sites, 16,854 visits and 721 producer
+positions. It reproduces the previous reader's guard bytes, operand tables
+and report counts and rejects thirteen changes. This fixture has eleven
+interval trees. The production archive remains a separate replay.
 
 The `inventory` mode reads pinned Sail files and raw C definitions. It
 checks both register declarations and counts narrowing spellings. The
-[host](effect_ranges.py) counts parsed call sites separately and checks
+[host](effect_graph.py) counts parsed call sites separately and checks
 object identity before serializing the trace. The `bounds` mode takes
 the projected traces, normalized and archived bodies, conversion visits,
 predecessor conditions and ordered call labels. It assigns interval tree
 numbers in first-use order and records any unsupported operand in
-`missing`. The host rejects a report with any such entry.
+`missing`.
+
+The graph host's `--run-ranges` command sends the `terms-c` projections
+directly to [`audit`](effect_bounds/src/receipt.mkt). This mode checks the
+raw, parsed and visited counts before inferring intervals. It requires
+two guard controls, 721 producer positions from 662 call sites, 2,146
+narrowing targets and 16,854 visits. Any entry in `missing` prevents
+publication. Guard keys follow numeric visit order. The host uses the
+[proof plan](effect_bounds/proof.json) to check both archive identities
+and replay the five refutations.
 
 The [integer intervals](../../../std/integer_interval.spec.mkt) use
 mathematical integers and closed endpoints. The conversion trial reader
@@ -100,7 +113,7 @@ through the runtime check. The range command is part of that sequence.
 Set `object` to the repaired Arm object and `gmp` to the LP64 GMP prefix.
 
 ```bash
-python3.12 -OBS "$d/effect_ranges.py" --conversion --packet "$packet" \
+python3.12 -OBS "$d/effect_graph.py" --conversion --packet "$packet" \
   --ranges "$out/ranges" --object "$object" --gmp "$gmp" --out "$out/conversions"
 ```
 

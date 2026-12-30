@@ -1503,7 +1503,7 @@ def argument_proofs(args,plan):
 
 
 def policy_proofs(args,plan):
-    import integrated_policy as policy
+    from integrated_build import Policy as policy
     parent = STAGES["lookup"]["report"]
     _,data = pinned(args.effects/"lookup",parent)
     files = {k[:-5]:v.decode() for k,v in data.items() if k.endswith(".lean")}

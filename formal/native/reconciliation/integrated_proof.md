@@ -2,7 +2,7 @@
 
 [The replay](integrated_proof.py) checks the repaired Sail runtime and
 the four MOPS execution bodies in the [joint build](integrated_build.py).
-It also rebuilds the [constraint variant](integrated_policy.py) and
+It also rebuilds the [constraint variant](constraint_guards/README.md) and
 checks every byte outside the changed constraint definition. Both builds
 use the same shift helper, MOPS size choices and loop bodies.
 

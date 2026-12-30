@@ -3,7 +3,7 @@
 Run `sh formal/native/checked_calls/test.sh` with Kamotsu from this
 checkout, jq and shasum. A first argument selects an existing executable.
 The fixtures contain machine words, linked targets and release observations
-for regression tests. During verification the [host](../native_suite.py)
+for regression tests. During verification the [host](../checked_workers/replay.sh)
 gets all of these from the supplied image and Core.
 
 The [interpreter](src/machine.mkt) checks AArch64 registers, stack bounds,

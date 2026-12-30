@@ -1,0 +1,146 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::same_encoded;
+use std::json_members::add;
+use std::json_members::object;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+
+fn distinct(keys: &mut Pool, text: &[u8]) -> Option<()> uses alloc {
+    let before = size(&keys);
+    let id = intern(&mut keys,&text)?;
+    if id != before { return None; }
+    Some(())
+}
+
+// A census alone cannot bind the assignments to physical decoder rows.
+// Preserve the order of each table even though the two emissions can
+// use entirely different temporary identifiers.
+pub fn layout(doc: &[u8], dispatch: usize, counts: usize) -> Option<Vec<u8>> {
+    let groups = member_offsets(&doc,dispatch)?;
+    let sizes = member_offsets(&doc,counts)?;
+    if groups.len() != sizes.len() || groups.len() == 0 { return None; }
+    let mut tags = pool();
+    let mut names = pool();
+    let mut result_rows: Vec<u8> = vec_new();
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let group = string(&doc,groups[i].key)?;
+        let rows = array_offsets(&doc,groups[i].value)?;
+        if unsigned(&doc,field(&doc,counts,&group))? != rows.len() as u64 { return None; }
+        let mut order = writer();
+        put(&mut order,b"[");
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let cells = array_offsets(&doc,rows[j])?;
+            if cells.len() != 3 { return None; }
+            let tag = unsigned(&doc,cells[0])?;
+            let key = std::decimal::digits(tag)?;
+            if tag < 1 || tag > 1036 { return None; }
+            distinct(&mut tags,&key)?;
+            let first = string(&doc,cells[1])?;
+            let limit = string(&doc,cells[2])?;
+            distinct(&mut names,&first)?;
+            distinct(&mut names,&limit)?;
+            if j > 0 { put(&mut order,b","); }
+            number(&mut order,tag);
+        }
+        put(&mut order,b"]");
+        let values = finish(order)?;
+        add(&mut result_rows,&group,&values,false)?;
+    }
+    if size(&tags) != 1036 || size(&names) != 2072 { return None; }
+    let data = object(&result_rows)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn definitions(d: &[u8], seen: usize, expected: usize, bindings: usize, kind: &[u8], fresh: bool)
+    -> Option<()> uses alloc
+{
+    let baseline = field(&d,field(&d,expected,b"definitions"),&kind);
+    let refs = std::json_object::index(&d,baseline)?;
+    let source = std::json_object::index(&d,field(&d,bindings,&kind))?;
+    let pairs = member_offsets(&d,field(&d,field(&d,seen,b"definitions"),&kind))?;
+    if pairs.len() != refs.keys.len() { return None; }
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        let name = string(&d,pairs[i].key)?;
+        let before = array_offsets(&d,std::json_object::get(&refs,&name)?)?;
+        let after = array_offsets(&d,pairs[i].value)?;
+        let rows = array_offsets(&d,std::json_object::get(&source,&name)?)?;
+        if before.len() != 2 || after.len() != 2 || rows.len() != 4 { return None; }
+        let index = if fresh { 3usize } else { 2usize };
+        if index >= rows.len() || !same(&d,before[0],rows[1]) || !same(&d,before[1],rows[2]) ||
+           !same(&d,after[0],rows[1]) || !same(&d,after[1],rows[index]) { return None; }
+    }
+    Some(())
+}
+
+fn probe(d: &[u8], pos: usize, model: &[u8], fresh: bool) -> Option<()> uses alloc {
+    let id = string(&d,field(&d,pos,b"model"))?;
+    let observed = field(&d,pos,b"observed");
+    if !equal(&id,&model) { return None; }
+    if fresh {
+        if !same_encoded(&d,observed,b"{\"cases\":1308,\"different\":0,\"initial\":9,\"prefix_kind\":5,\"prefix_mask\":0,\"reset\":true,\"taken\":633}",0) { return None; }
+    } else {
+        if !same_encoded(&d,observed,b"{\"cases\":1308,\"different\":633,\"initial\":0,\"prefix_kind\":0,\"prefix_mask\":268435519,\"reset\":true,\"taken\":633}",0) { return None; }
+    }
+    Some(())
+}
+
+fn coverage(d: &[u8], pos: usize, model: &[u8], reserved: &[u8]) -> Option<()> uses alloc {
+    let scratch = field(&d,pos,b"scratch");
+    let first = string(&d,field(&d,pos,b"model"))?;
+    let second = string(&d,field(&d,scratch,b"model_sha256"))?;
+    let source = string(&d,field(&d,pos,b"reserved_sha256"))?;
+    let digest = std::sha256::hex(&reserved);
+    if !equal(&first,&model) || !equal(&second,&model) || !equal(&source,&digest) ||
+       unsigned(&d,field(&d,pos,b"clauses"))? != 1036 ||
+       unsigned(&d,field(&d,pos,b"predicates"))? != 288 ||
+       unsigned(&d,field(&d,pos,b"transfers"))? != 2560 ||
+       unsigned(&d,field(&d,field(&d,pos,b"branch_paths"),b"paths"))? != 196 ||
+       !same_encoded(&d,field(&d,scratch,b"static_cells"),b"{\"lbits\":489,\"sail_int\":1194}",0) { return None; }
+    Some(())
+}
+
+fn observation(d: &[u8], pos: usize, expected: usize, bindings: usize, fresh: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let seen = field(&d,pos,b"observations");
+    definitions(&d,seen,expected,bindings,b"execution",fresh)?;
+    definitions(&d,seen,expected,bindings,b"decoder",fresh)?;
+    let baseline = std::json_members::omit_fields(&d,expected,b"[\"definitions\"]")?;
+    let actual = std::json_members::omit_fields(&d,seen,b"[\"definitions\"]")?;
+    if !equal(&baseline,&actual) { return None; }
+    layout(&d,field(&d,pos,b"dispatch"),field(&d,seen,b"groups"))
+}
+
+// Inputs are pinned by the archive reader. Recheck semantic relationships
+// independently of those hashes, including the two branch-kind probes.
+pub fn paired(doc: &[u8], reserved: &[u8]) -> Option<()> {
+    let items = array_offsets(&doc,0)?;
+    if items.len() != 6 || reserved.len() == 0 { return None; }
+    let earlier = b"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa";
+    let later = b"ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748";
+    coverage(&doc,items[2],&earlier,&reserved)?;
+    coverage(&doc,items[3],&later,&reserved)?;
+    probe(&doc,items[4],&earlier,false)?;
+    probe(&doc,items[5],&later,true)?;
+    let a = observation(&doc,items[2],items[0],items[1],false)?;
+    let b = observation(&doc,items[3],items[0],items[1],true)?;
+    if !equal(&a,&b) || !same(&doc,field(&doc,items[2],b"exports"),field(&doc,items[3],b"exports")) ||
+       !same(&doc,field(&doc,items[4],b"requests"),field(&doc,items[5],b"requests")) { return None; }
+    Some(())
+}

@@ -48,6 +48,17 @@ pub fn to_canonical(value: &Value) -> Result<String, CanonError> {
     Ok(out)
 }
 
+/// Append one canonical value without allocating a second output buffer.
+/// On error, leave the caller's prefix intact and discard any partial value.
+pub fn append_canonical(out: &mut String, value: &Value) -> Result<(), CanonError> {
+    let start = out.len();
+    if let Err(error) = write_value(out, value) {
+        out.truncate(start);
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Decode canonical JSON, rejecting every non-canonical encoding.
 pub fn from_canonical(text: &str) -> Result<Value, CanonError> {
     let value: Value = serde_json::from_str(text).map_err(|e| CanonError::Syntax(e.to_string()))?;
@@ -190,6 +201,18 @@ mod tests {
         let text = r#"{"a":[1,2,{"b":"c"}],"d":-9223372036854775808}"#;
         let v = from_canonical(text).unwrap();
         assert_eq!(to_canonical(&v).unwrap(), text);
+    }
+
+    #[test]
+    fn append_uses_the_same_encoding_and_rolls_back_partial_values() {
+        let mut out = String::from("東京");
+        let value = json!({"b": "\n", "a": [1, 2]});
+        append_canonical(&mut out, &value).unwrap();
+        let expected = format!("東京{}", to_canonical(&value).unwrap());
+        assert_eq!(out, expected);
+        let bad = json!([value, {"n": u64::MAX}]);
+        assert!(matches!(append_canonical(&mut out, &bad), Err(CanonError::Number(_))));
+        assert_eq!(out, expected);
     }
 
     #[test]

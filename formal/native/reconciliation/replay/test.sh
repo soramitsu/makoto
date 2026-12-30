@@ -73,6 +73,12 @@ jq -e '.faster and .totals == [199782,83800600,79651843,4148757,800218,1599865,1
     and .wall.makoto.median_ns_per_receipt == 0.3125
     and .wall.rust_columns.median_paired_speedup == 3
     and .thread_cpu.rust_receipts.wins == 6' result >/dev/null
+replay --shortest > concise
+grep -Fq '"median_ns_per_receipt":0.3125,' concise
+grep -Fq '"median_paired_speedup":3.0,' concise
+jq -en --slurpfile a result --slurpfile b concise '
+    def binary64: walk(if type == "number" then . * 1.0 else . end);
+    ($a | binary64) == ($b | binary64)' >/dev/null
 replay --mutations > controls
 jq -e '. == {"timing_mutations":46, "synthetic_runs":2}' controls >/dev/null
 cp manifest.json saved

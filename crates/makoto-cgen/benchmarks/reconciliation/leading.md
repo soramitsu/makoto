@@ -19,7 +19,7 @@ sections change at exactly words 761 and 762 of `record_batch`.
 `LDRB W3,[X13,X8]` now precedes `LDR X11,[X23,X8,LSL #3]`. The two
 instructions have separate destinations. The selector, the mixed
 and overflow paths, and the matched safe Rust reference are unchanged.
-The [comparison](../../../../formal/native/reconciliation/payment_verify.py)
+The [comparison](../../../../formal/native/reconciliation/payment_verify.sh)
 checks this permutation against the complete instruction sections.
 
 ## M1 Ultra results on 2026-12-18

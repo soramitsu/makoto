@@ -5,6 +5,7 @@ Run python3.12 -OB room_controls.py ARCHIVE [--room] [--out NEW_DIRECTORY].
 """
 
 import argparse
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -58,8 +59,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path, help="primary payment or headroom archive")
     parser.add_argument("--room", action="store_true", help="use the headroom Makoto fixture")
-    parser.add_argument("--out", type=Path, help="retain inputs, executable and results in a new directory")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--observe", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--out", type=Path, help="retain inputs, executable and results in a new directory")
     args = parser.parse_args()
+    if args.observe:
+        print(json.dumps(dict(driver=driver(args.baseline), expected=EXPECTED)))
+        return
     fixture = (mixes.room_fixture if args.room else mixes.pay_fixture)(args.baseline)
     if args.out:
         args.out.mkdir()

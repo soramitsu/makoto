@@ -731,7 +731,24 @@ def probe_cli():
     print(report["model"], report["observed"])
 
 
+def observe_continuous(evidence, root, work, mode):
+    """Supply the existing Unicorn and packet observations to retail_views."""
+    machine = evidence/"niuepay-machine"
+    original = machine/"continuous"
+    trial = split.propose(evidence)
+    prior = reference(trial, original)
+    if mode == "measured":
+        print("Starting integrated continuous run", flush=True)
+        execute(work/"input/sail-steps", trial, root/"run", "continuous", 1)
+    stats = verify(trial, prior, original, machine/"retail-steps", root/"run", "continuous", True)
+    split.write(work/"versions", versions(True))
+    split.write(work/"stats", stats)
+
+
 def main():
+    if sys.argv[1:2] == ["--observe-continuous"]:
+        check(len(sys.argv) == 6 and sys.argv[5] in ("measured", "saved"), "bad observation request")
+        return observe_continuous(*map(Path, sys.argv[2:5]), sys.argv[5])
     if "--branch-probe" in sys.argv[1:] or "--branch-profile" in sys.argv[1:]:
         probe_cli()
         return

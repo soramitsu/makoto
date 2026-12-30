@@ -107,6 +107,19 @@ example word(b" abc  def", 4) == Some(Span { start: 6, end: 9, next: 9 });
 example word(b" \r\t", 0) == None;
 example word(b"ab", 0) != Some(Span { start: 0, end: 0, next: 1 });
 
+/// Copy the nonempty words separated by ASCII whitespace. The result
+/// owns its fields. Use word for a borrowed span or incremental parsing.
+pub fn split_words(text: &[u8]) -> Option<Vec<Vec<u8>>>
+    uses alloc
+    ensures match result { Some(parts) => parts.len() <= text.len(), None => true, };
+
+example split_words(b"") admits Some([]);
+example split_words([9,10,11,12,13,32]) admits Some([]);
+example split_words(b"  x\t-1  y\r\n") admits Some([[120],[45,49],[121]]);
+example split_words([0,255,32,160]) admits Some([[0,255],[160]]);
+example split_words(b"a  b") admits Some([[97],[98]]);
+example split_words(b"a") forbids Some([[97],[]]);
+
 /// Test for a complete, nonempty word using the same ASCII whitespace
 /// boundaries as word. Other bytes, including punctuation, match exactly.
 pub fn contains_word(list: &[u8], key: &[u8]) -> bool
@@ -177,6 +190,23 @@ example identifier(b".+", 0) == None;
 example identifier(b"a", 1) == None;
 example identifier(b"", 2) == None;
 example identifier(b"v11", 0) != Some(Span { start: 0, end: 0, next: 0 });
+
+/// Find the first literal prefix followed by one or more decimal digits.
+/// Include the prefix in the span and stop at the first non-digit, even
+/// inside an identifier. A failed candidate may overlap the next one.
+pub fn prefixed_digits(text: &[u8], offset: usize, prefix: &[u8]) -> Option<Span>
+    ensures match result {
+        Some(s) => offset <= s.start && s.start < s.end && s.end == s.next && s.next <= text.len(),
+        None => true,
+    };
+
+example prefixed_digits(b"ax03a x5",0,b"x") == Some(Span { start:1, end:4, next:4 });
+example prefixed_digits(b"ax03a x5",4,b"x") == Some(Span { start:6, end:8, next:8 });
+example prefixed_digits(b"aaaz aaa1",0,b"aa") == Some(Span { start:6, end:9, next:9 });
+example prefixed_digits(b"p-7 p",0,b"p") == None;
+example prefixed_digits(b"7",0,b"") == None;
+example prefixed_digits(b"p8",usize::MAX,b"p") == None;
+example prefixed_digits(b"p7",1,b"p") != Some(Span { start:0, end:2, next:2 });
 
 /// Find a literal nonempty prefix followed immediately by one or more
 /// ASCII identifier bytes. Include the prefix in the span. A prefix may

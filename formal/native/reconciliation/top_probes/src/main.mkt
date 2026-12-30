@@ -1,0 +1,445 @@
+// Captured emissions are data. Only a known callback and normalized
+// integer fields can enter a ground Lean statement.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer128;
+use std::byte_fields::split_words;
+use std::decimal::parse_i128;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::template::render_two;
+use std::source_text::replace_unique;
+
+fn mode(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b".normal"); }
+    if i == 1 { return copy(b"(Mode.branch 0xfedcba9876543210)"); }
+    if i == 2 { return copy(b"(Mode.retry 221)"); }
+    if i == 3 { return copy(b"(Mode.repeatSEE 221)"); }
+    if i == 4 { return copy(b"(Mode.serror 1)"); }
+    if i == 5 { return copy(b"(Mode.serror 0)"); }
+    if i == 6 { return copy(b"(Mode.other 0)"); }
+    if i == 7 || i == 8 { return copy(b".thumb"); }
+    if i == 9 { return copy(b".arm"); }
+    if i == 10 { return copy(b".pending"); }
+    None
+}
+
+fn begin(out: &mut Writer, row: &[Vec<u8>], i: usize, corrected: bool) -> Option<()> uses alloc {
+    if row.len() != 4 || !equal(&row[0],b"begin") ||
+       std::decimal::canonical_u64(&row[1])? != i as u64 { return None; }
+    let name = mode(i)?;
+    put(&mut out,b"theorem native");
+    number(&mut out,i as u64);
+    put(&mut out,b" : inspect ");
+    // The unrepaired T16 boundary is checked directly against the C tree.
+    if corrected { put(&mut out,b"corrected "); }
+    else if i == 7 { put(&mut out,b"generated "); }
+    else { put(&mut out,b"(checked sail) "); }
+    put(&mut out,&name);
+    put(&mut out,b" ");
+    integer128(&mut out,parse_i128(&row[2])?);
+    put(&mut out,b" ");
+    integer128(&mut out,parse_i128(&row[3])?);
+    if i == 5 || (i >= 7 && i <= 9) { put(&mut out,b" true"); }
+    else { put(&mut out,b" false"); }
+    put(&mut out,b" =\n    ");
+    Some(())
+}
+
+fn numbers(out: &mut Writer, row: &[Vec<u8>], start: usize, separator: &[u8]) -> Option<()> uses alloc {
+    if start > row.len() { return None; }
+    for i in start..row.len() {
+        if i >= row.len() { return None; }
+        if i != start { put(&mut out,&separator); }
+        integer128(&mut out,parse_i128(&row[i])?);
+    }
+    Some(())
+}
+
+fn outcome(out: &mut Writer, row: &[Vec<u8>], events: &[u8], attempts: &[u8], i: usize)
+    -> Option<()> uses alloc
+{
+    if row.len() != 3 { return None; }
+    let x = parse_i128(&row[1])?;
+    let y = parse_i128(&row[2])?;
+    if i == 6 {
+        if !equal(&row[0],b"escape") || attempts.len() != 0 { return None; }
+        put(&mut out,b".escaped \xe2\x9f\xa8");
+        integer128(&mut out,x);
+        put(&mut out,b",");
+        integer128(&mut out,y);
+        put(&mut out,b"\xe2\x9f\xa9 [");
+        put(&mut out,&events);
+    } else {
+        if !equal(&row[0],b"end") { return None; }
+        put(&mut out,b".done ");
+        integer128(&mut out,x);
+        put(&mut out,b" (");
+        integer128(&mut out,y);
+        put(&mut out,b") [");
+        put(&mut out,&events);
+        put(&mut out,b"] [");
+        put(&mut out,&attempts);
+    }
+    put(&mut out,b"] := by rfl'\n\n");
+    Some(())
+}
+
+fn trial(out: &mut Writer, abi: &[u8], trace: &[u8], pos: usize, i: usize, corrected: bool)
+    -> Option<usize> uses alloc
+{
+    let first = std::byte_fields::text_line(&trace,pos)?;
+    let command = split_words(&trace[first.start..first.end])?;
+    begin(&mut out,&command,i,corrected)?;
+    let helpers = field(&abi,0,b"helpers");
+    let mut calls = writer();
+    let mut attempts = writer();
+    let mut at = first.next;
+    while at < trace.len()
+        invariant at <= trace.len()
+        decreases trace.len() - at
+    {
+        let line = std::byte_fields::text_line(&trace,at)?;
+        let row = split_words(&trace[line.start..line.end])?;
+        if row.len() == 0 { return None; }
+        if equal(&row[0],b"event") {
+            if row.len() < 2 || field(&abi,helpers,&row[1]) >= abi.len() { return None; }
+            if std::byte_writer::length(&calls)? != 0 { put(&mut calls,b","); }
+            put(&mut calls,b"(\"");
+            put(&mut calls,&row[1]);
+            put(&mut calls,b"\",[");
+            numbers(&mut calls,&row,2,b", ")?;
+            put(&mut calls,b"])");
+        } else if equal(&row[0],b"attempt") {
+            if row.len() != 6 { return None; }
+            if std::byte_writer::length(&attempts)? != 0 { put(&mut attempts,b","); }
+            put(&mut attempts,b"(");
+            numbers(&mut attempts,&row,1,b",")?;
+            put(&mut attempts,b")");
+        } else {
+            let events = finish(calls)?;
+            let decodes = finish(attempts)?;
+            outcome(&mut out,&row,&events,&decodes,i)?;
+            return Some(line.next);
+        }
+        at = line.next;
+    }
+    None
+}
+
+fn witnesses(abi: &[u8], trace: &[u8], corrected: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if corrected { put(&mut out,b"import TopDepth\n"); }
+    else { put(&mut out,b"import TopPaths\n"); }
+    put(&mut out,b"namespace NiuePay.TopControl.Paths\nset_option autoImplicit false\n");
+    put(&mut out,b"set_option maxHeartbeats 4000000\n\n");
+    let count = if corrected { 11usize } else { 10usize };
+    let mut names = writer();
+    let mut at = 0usize;
+    for i in 0usize..count {
+        at = trial(&mut out,&abi,&trace,at,i,corrected)?;
+        if i != 0 { put(&mut names,b","); }
+        put(&mut names,b"\"Paths.native");
+        number(&mut names,i as u64);
+        put(&mut names,b"\"");
+    }
+    if at != trace.len() { return None; }
+    put(&mut out,b"end NiuePay.TopControl.Paths\n");
+    let source = finish(out)?;
+    let code = encode(&source)?;
+    let keys = finish(names)?;
+    render_two(b"[@0@,[@1@]]",&code,&keys)
+}
+
+fn wrong_payload(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let prelude = find(&source,b"theorem native0 ",0);
+    let first = find(&source,b"theorem native4 ",0);
+    let end = find(&source,b"\n\n",first);
+    if prelude >= first || first >= end || end >= source.len() { return None; }
+    let changed = replace_unique(&source[first..end],b"(\"AArch64_TakePhysicalSErrorException\",[1])",
+                                b"(\"AArch64_TakePhysicalSErrorException\",[0])")?;
+    render_two(b"@0@@1@\nend NiuePay.TopControl.Paths\n",&source[0..prelude],&changed)
+}
+
+// Accept only the callback types declared by the pinned ABI. Keep the
+// original parameter spellings for the declarations in the C model.
+fn parameters(abi: &[u8], types: usize, params: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let fields = std::byte_fields::split_ranges(&params,b",")?;
+    let expected = array_offsets(&abi,types)?;
+    if fields.len() != expected.len() { return None; }
+    let mut output: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..expected.len() {
+        if i >= expected.len() || i >= fields.len() { return None; }
+        let first = fields[i].start;
+        let last = fields[i].end;
+        if first >= last || last > params.len() { return None; }
+        let arg = std::source_text::words(&params[first..last])?;
+        let label = std::byte_fields::identifier_before(&arg,arg.len())?;
+        if label.start == 0 || label.start >= arg.len() || label.end != arg.len() { return None; }
+        let kind = string(&abi,expected[i])?;
+        if !std::source_text::same_tokens(&arg[0..label.start],&kind,b"") { return None; }
+        let ident = std::byte_fields::identifier(&arg,label.start)?;
+        if ident.start != label.start || ident.end != arg.len() { return None; }
+        if !equal(&kind,b"unit") {
+            let name = copy(&arg[label.start..arg.len()])?;
+            let room = vec_try_reserve(&mut output,1);
+            if !room { return None; }
+            vec_push(&mut output,name);
+        }
+    }
+    Some(output)
+}
+
+fn interrupt(abi: &[u8], arg: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let bits = array_offsets(&abi,field(&abi,0,b"fields"))?;
+    if bits.len() != 7 { return None; }
+    let mut out = writer();
+    for i in 0usize..bits.len() {
+        if i >= bits.len() { return None; }
+        let key = string(&abi,bits[i])?;
+        if i != 0 { put(&mut out,b", "); }
+        put(&mut out,&arg);
+        put(&mut out,b".z");
+        put(&mut out,&key);
+    }
+    finish(out)
+}
+
+struct Callback {
+    declaration: Vec<u8>,
+    body: Vec<u8>,
+}
+
+fn stub(abi: &[u8], pos: usize, key: &[u8], signature: &[u8]) -> Option<Callback> uses alloc {
+    let definition = array_offsets(&abi,pos)?;
+    if definition.len() != 2 { return None; }
+    let output = string(&abi,definition[0])?;
+    let prefix = render_two(b"@0@ z@1@(",&output,&key)?;
+    if prefix.len() >= signature.len() || !std::bytes::starts_with(&signature,&prefix) ||
+       !std::bytes::ends_with(&signature,b")") { return None; }
+    let args = parameters(&abi,definition[1],&signature[prefix.len()..signature.len()-1])?;
+    let head = std::template::render_three(b"static @0@ controller_@1@(@2@",&output,&key,
+                                            &signature[prefix.len()..signature.len()])?;
+    let declaration = std::bytes::concat(&head,b";")?;
+    let mut out = writer();
+    put(&mut out,&head);
+    put(&mut out,b" {\n  event(\"");
+    put(&mut out,&key);
+    put(&mut out,b"\", ");
+    let pending = equal(&key,b"TakePendingInterrupts");
+    let decode = std::bytes::starts_with(&key,b"__Decode");
+    let address = equal(&key,b"ThisInstrAddr");
+    let memory = std::bytes::ends_with(&key,b"_MemSingle_read");
+    let values = if pending {
+        if args.len() != 1 { return None; }
+        interrupt(&abi,&args[0])?
+    } else if decode {
+        if args.len() != 2 { return None; }
+        render_two(b"mpz_get_ui(@0@), @1@",&args[0],&args[1])?
+    } else if equal(&key,b"EDSCR_write") {
+        if args.len() != 1 { return None; }
+        std::bytes::concat(&args[0],b".zbits")?
+    } else if address {
+        if args.len() != 2 { return None; }
+        std::template::render_one(b"mpz_get_ui(@0@)",&args[1])?
+    } else if memory {
+        if args.len() != 5 { return None; }
+        std::template::render(b"@0@, @1@, (@2@.zel==1 && @2@.zread && @2@.zfirst ? 73 : 0), @3@",&args[1..5])?
+    } else { std::bytes::join(&args,b", ")? };
+    let count = if pending { 7u64 } else if address { 1u64 } else if memory { 4u64 }
+                else { args.len() as u64 };
+    number(&mut out,count);
+    if count == 0 { put(&mut out,b", NULL"); }
+    else {
+        put(&mut out,b", (uint64_t[]){");
+        put(&mut out,&values);
+        put(&mut out,b"}");
+    }
+    put(&mut out,b");\n  ");
+    if pending { put(&mut out,b"interrupt_probe();\n  "); }
+    if equal(&key,b"__DecodeA64") { put(&mut out,b"dispatch_probe();\n  "); }
+    if equal(&key,b"AArch64_UndefinedFault") {
+        put(&mut out,b"zError_ExceptionTaken(current_exception, UNIT);\n  have_exception = true;\n  ");
+    }
+    if address {
+        if args.len() != 2 { return None; }
+        let code = render_two(b"CONVERT_OF(lbits, fbits)(@0@, z_PC, mpz_get_ui(@1@), true);",&args[0],&args[1])?;
+        put(&mut out,&code);
+    } else if memory {
+        if args.len() != 5 { return None; }
+        let code = render_two(b"CONVERT_OF(lbits, fbits)(@0@, opcode, 8*@1@, true);",&args[0],&args[2])?;
+        put(&mut out,&code);
+    } else if equal(&key,b"UsingAArch32") { put(&mut out,b"return zPSTATE.znRW;"); }
+    else if pending || equal(&key,b"Halted") || equal(&key,b"AArch64_ExecutingERETInstr") {
+        put(&mut out,b"return false;");
+    } else if equal(&key,b"EDSCR_read") { put(&mut out,b"return (struct zEDSCR_Type){0};"); }
+    else if equal(&key,b"CreateAccDescIFetch") {
+        put(&mut out,b"return (struct zAccessDescriptor){.zel=1, .zread=true, .zfirst=true};");
+    } else if equal(&output,b"unit") { put(&mut out,b"return UNIT;"); }
+    else { return None; }
+    put(&mut out,b"\n}\n");
+    Some(Callback { declaration:declaration, body:finish(out)? })
+}
+
+struct Patches {
+    declarations: Vec<u8>,
+    functions: Vec<u8>,
+    defines: Vec<u8>,
+    undefs: Vec<u8>,
+    report: Vec<u8>,
+}
+
+fn patches(abi: &[u8], signatures: &[u8]) -> Option<Patches> uses alloc {
+    let methods = std::json_value::member_offsets(&abi,field(&abi,0,b"helpers"))?;
+    if methods.len() != 41 { return None; }
+    let mut heads = writer();
+    let mut bodies = writer();
+    let mut begin_defs = writer();
+    let mut end_defs = writer();
+    let mut listed = writer();
+    let mut code = writer();
+    put(&mut heads,b"\n");
+    put(&mut begin_defs,b"\n");
+    put(&mut end_defs,b"\n");
+    put(&mut listed,b"[");
+    put(&mut code,b"[");
+    for i in 0usize..methods.len() {
+        if i >= methods.len() { return None; }
+        let key = string(&abi,methods[i].key)?;
+        let head = string(&signatures,field(&signatures,0,&key))?;
+        let cb = stub(&abi,methods[i].value,&key,&head)?;
+        let definition = std::template::render_one(b"#define z@0@ controller_@0@\n",&key)?;
+        let removal = std::template::render_one(b"#undef z@0@\n",&key)?;
+        put(&mut begin_defs,&definition);
+        put(&mut end_defs,&removal);
+        put(&mut heads,&cb.declaration);
+        put(&mut heads,b"\n");
+        if i != 0 {
+            put(&mut bodies,b"\n");
+            put(&mut listed,b",");
+            put(&mut code,b",");
+        }
+        put(&mut bodies,&cb.body);
+        let declaration = encode(&cb.declaration)?;
+        let body = encode(&cb.body)?;
+        put(&mut listed,&declaration);
+        put(&mut code,&body);
+    }
+    put(&mut listed,b"]");
+    put(&mut code,b"]");
+    let declarations = finish(listed)?;
+    let functions = finish(code)?;
+    let defines = finish(begin_defs)?;
+    let undefs = finish(end_defs)?;
+    let mut members: Vec<u8> = vec_new();
+    std::json_members::add(&mut members,b"declarations",&declarations,false)?;
+    std::json_members::add(&mut members,b"functions",&functions,false)?;
+    std::json_members::add(&mut members,b"defines",&defines,true)?;
+    std::json_members::add(&mut members,b"undefs",&undefs,true)?;
+    let report = std::json_members::ordered_object(&members)?;
+    Some(Patches { declarations:finish(heads)?, functions:finish(bodies)?, defines:defines, undefs:undefs, report:report })
+}
+
+// The host supplies the ordered spans of the fourteen checked wrapper
+// definitions. No callback redirection may escape those definitions.
+fn instrument(abi: &[u8], spans: &[u8], model: &[u8], cb: &Patches, corrected: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let methods = array_offsets(&abi,field(&abi,0,b"procedures"))?;
+    let entries = std::json_value::member_offsets(&spans,0)?;
+    if methods.len() != 14 || entries.len() != methods.len() { return None; }
+    for i in 0usize..methods.len() {
+        if i >= methods.len() { return None; }
+        let name = string(&abi,methods[i])?;
+        let key = std::bytes::concat(b"z",&name)?;
+        if field(&spans,0,&key) >= spans.len() { return None; }
+    }
+    let mut out = writer();
+    put(&mut out,b"#define main original_model_main\n");
+    let mut pos = 0usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&spans,entries[i].key)?;
+        let pair = array_offsets(&spans,entries[i].value)?;
+        if pair.len() != 2 { return None; }
+        let start = std::json_value::unsigned(&spans,pair[0])?;
+        let end = std::json_value::unsigned(&spans,pair[1])?;
+        if end > model.len() as u64 || start >= end { return None; }
+        let a = start as usize;
+        let b = end as usize;
+        if pos > a || a >= b || b > model.len() { return None; }
+        let head = std::byte_fields::line(&model,a)?;
+        let label = std::template::render_one(b" @0@(",&name)?;
+        if head.start != a || head.end < a || head.end >= b ||
+           find(&model[a..head.end],&label,0) == head.end-a ||
+           !std::bytes::ends_with(&model[a..b],b"\n}") { return None; }
+        put(&mut out,&model[pos..a]);
+        if i == 0 { put(&mut out,&cb.declarations); }
+        put(&mut out,&cb.defines);
+        put(&mut out,&model[a..b]);
+        put(&mut out,&cb.undefs);
+        pos = b;
+    }
+    if pos > model.len() { return None; }
+    put(&mut out,&model[pos..model.len()]);
+    if corrected { put(&mut out,b"\n#define TOP_REPAIRED\n"); }
+    put(&mut out,b"\n#include \"top_probe.h\"\n");
+    put(&mut out,&cb.functions);
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env {
+    let action = path_argument(1)?;
+    if equal(&action,b"wrong-payload") {
+        let lean = read_argument(2,8388608)?;
+        return wrong_payload(&lean);
+    }
+    let raw = read_argument(2,65536)?;
+    let hash = std::sha256::hex(&raw);
+    if !equal(&hash,b"094e9296af96fdfb11efa69fa45eb8a9d78c2abb57e45bcd9b5550736dbc6412") { return None; }
+    let abi = std::json_text::compact(&raw)?;
+    if equal(&action,b"runtime") {
+        return std::json_value::encoded(&abi,field(&abi,0,b"runtime"));
+    }
+    let profile = path_argument(3)?;
+    let corrected = equal(&profile,b"corrected");
+    if !corrected && !equal(&profile,b"generated") { return None; }
+    if equal(&action,b"witnesses") {
+        let trace = read_argument(4,4194304)?;
+        return witnesses(&abi,&trace,corrected);
+    }
+    if equal(&action,b"patches") || equal(&action,b"instrument") {
+        let bindings = read_argument(4,262144)?;
+        let signatures = std::json_order::compact_ascii(&bindings)?;
+        let cb = patches(&abi,&signatures)?;
+        if equal(&action,b"instrument") {
+            let raw_spans = read_argument(5,65536)?;
+            let spans = std::json_order::compact_ascii(&raw_spans)?;
+            let model = read_argument(6,536870912)?;
+            let path = path_argument(7)?;
+            let source = instrument(&abi,&spans,&model,&cb,corrected)?;
+            match std::fs::write_new(&path,&source) {
+                Ok(_) => {}, Err(_) => { return None; },
+            }
+        }
+        return copy(&cb.report);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid top-level Arm probe\n"); 1 },
+    }
+}

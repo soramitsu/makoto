@@ -2,7 +2,7 @@ import audit.WideDivision
 
 /-!
 Word equations for the two linked Apple ARM64 wide-division images.
-wide_division_arm.py follows both edges of each branch. For every path it emits
+The Makoto lifter follows both edges of each branch. For every path it emits
 a kernel equality between the actual register expressions and one of the
 traces below. A trace records the taken conditions in order, followed by the
 two result stores (wrapper) or X0 and X1 (quotient callee). The straight-line

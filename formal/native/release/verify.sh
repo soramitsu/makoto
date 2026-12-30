@@ -158,7 +158,7 @@ set -- --release-observers "$tmp"
 if [ -n "$effects" ]; then set -- "$@" --replay "$effects"; fi
 if [ -n "$scalar" ]; then set -- "$@" --replay-scalar "$scalar"; fi
 if [ -n "$encoder" ]; then set -- "$@" --replay-encoder "$encoder"; fi
-"${PYTHON:-python3}" -B "$here/normal_effects.py" "$@"
+sh "$here/normal_effects.sh" "$@"
 if [ -n "$effects" ]; then cmp "$tmp/previous" "$effects"; fi
 "$sources" release "$root" > "$tmp/after.json"
 "$check" groups "$tmp" > "$tmp/portable.after"

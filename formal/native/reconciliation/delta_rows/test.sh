@@ -365,6 +365,77 @@ if command -v jq >/dev/null && command -v "$compiler" >/dev/null; then
     echo "Matched four compiled helper families and the adaptive Lean module."
 fi
 
+# Archive observations are data. Test the native joins separately from
+# the production pin, which must reject this compact modeled bundle.
+retained=$tmp/retained
+work=$tmp/observers
+mkdir -p "$retained/proof" "$retained/checks" "$work"
+echo '{"files":80,"fingerprint":"modeled"}' >"$work/identity"
+refuse retained-start "$work"
+echo '{"a":7}' >"$work/source"
+echo 54 >"$work/mutations"
+cat >"$work/proof-report" <<'JSON'
+{"lean":"example","modules":{"A":{"theorems":[1,2]}},
+ "projection":{"controls":[1],"sites":{"a":5,"b":10},
+               "row":{"controls":[]},"columns":{"controls":[1,2]}}}
+JSON
+cp "$work/proof-report" "$retained/proof/report.json"
+for suffix in log lean olean; do : >"$retained/proof/A.$suffix"; done
+test "$("$checker" retained-version "$retained")" = example
+echo '{"rows":21000000,"snapshots":240}' >"$work/seeds"
+echo '{"snapshots":10,"rejected":["a","b"]}' >"$work/threshold"
+for key in seeds threshold; do cp "$work/$key" "$retained/checks/$key.json"; done
+echo '{"cpu":"model","samples":120,"missed":[]}' >"$work/quiet"
+echo 'quiet' >"$work/quiet.md"
+cp "$work/quiet" "$retained/quiet.json"
+cp "$work/quiet.md" "$retained/quiet.md"
+echo 'ordered prefixes' >"$work/prefixes"
+echo '{' >"$work/timings"
+for key in study hold-delta hold-difference; do
+    mkdir "$retained/$key"
+    field='"samples":120'
+    if [ "$key" != study ]; then
+        echo ',' >>"$work/timings"
+        field='"pairs":1800'
+        cp "$work/prefixes" "$retained/$key/prefixes.csv"
+    fi
+    echo "{\"cpu\":\"model\",$field,\"missed\":[1]}" >"$retained/$key.json"
+    echo "$key" >"$retained/$key.md"
+    printf '"%s":[%s,"%s\\n"]' "$key" "$(cat "$retained/$key.json")" "$key" >>"$work/timings"
+done
+echo '}' >>"$work/timings"
+mkdir "$retained/count-run" "$retained/delta-run" "$retained/quiet"
+n=1
+while [ "$n" -le 16 ]; do
+    dir=$retained/quiet/$n
+    mkdir "$dir"
+    awk -v id="$n" 'BEGIN {print "stream"; for (i=0;i<600;i++) print id}' >"$dir/trials.csv"
+    n=$((n+1))
+done
+"$checker" retained-summary "$retained" "$work" >"$tmp/summary"
+grep -q '"pairs": 9600' "$tmp/summary"
+grep -q '"sites": 15' "$tmp/summary"
+grep -q '"independent": false' "$tmp/summary"
+refuse retained-independent "$retained" "$work"
+echo '{"rows":21000000,"snapshots":240,"independent":true}' >"$work/seeds"
+"$checker" retained-independent "$retained" "$work" >"$tmp/summary"
+grep -q '"independent": true' "$tmp/summary"
+: >"$retained/proof/unlisted"
+refuse retained-independent "$retained" "$work"
+rm "$retained/proof/unlisted"
+echo 'changed' >>"$retained/hold-difference/prefixes.csv"
+refuse retained-independent "$retained" "$work"
+cp "$work/prefixes" "$retained/hold-difference/prefixes.csv"
+echo 'changed' >>"$retained/study.md"
+refuse retained-independent "$retained" "$work"
+echo study >"$retained/study.md"
+echo 'extra' >>"$retained/quiet/2/trials.csv"
+refuse retained-independent "$retained" "$work"
+cp "$retained/quiet/1/trials.csv" "$retained/quiet/2/trials.csv"
+refuse retained-independent "$retained" "$work"
+echo 'Matched both retained study modes and rejected seven changed inputs.'
+
+
 # Optional kernel replay for maintainers with Lean 4.30.0 and jq.
 if [ "${CHECK_LEAN:-0}" = 1 ]; then
     cd "$tmp"

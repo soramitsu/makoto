@@ -21,7 +21,27 @@ use makoto_cgen::HostNeeds;
 use makoto_core::HostOp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+
+/// Merge two ordered inventories once, visiting each name in byte order.
+/// Plans and build history both compare the captured values, including removals.
+pub(crate) fn visit_inputs<T>(
+    old: &BTreeMap<String, T>,
+    new: &BTreeMap<String, T>,
+    mut visit: impl FnMut(&str, Option<&T>, Option<&T>),
+) {
+    let mut remaining = new.iter().peekable();
+    for (name, before) in old {
+        while let Some((added, value)) = remaining.next_if(|(key, _)| *key < name) {
+            visit(added, None, Some(value));
+        }
+        let after = remaining.next_if(|(key, _)| *key == name).map(|(_, value)| value);
+        visit(name, Some(before), after);
+    }
+    for (added, value) in remaining {
+        visit(added, None, Some(value));
+    }
+}
 
 /// The schema of the record written by `plan --emit`.
 pub(crate) const RECORD_SCHEMA: &str = "makoto.package-plan.record.v1";
@@ -36,14 +56,8 @@ fn record_digest(kind: DigestKind, record: Value) -> Digest {
 fn file_digests(node: &Node) -> Vec<(&str, Digest)> {
     let mut files: Vec<_> = node
         .snapshot
-        .paths()
-        .map(|path| {
-            let bytes = node
-                .snapshot
-                .get(path)
-                .expect("path from the same immutable snapshot");
-            (path, digest(DigestKind::Source, bytes))
-        })
+        .files()
+        .map(|(path, file)| (path, file.source_digest()))
         .collect();
     if let (Some(recipe), Some(captured)) = (&node.manifest.generator, &node.generator_files) {
         let tool = (recipe.tool.as_str(), captured.tool.as_slice());
@@ -185,6 +199,21 @@ impl NativeTools {
 /// are then set aside. The result can name a library the compiled program does not link
 /// (an unused function, a local with an operation's name) and never misses one it does.
 fn source_host_needs(bytes: &[u8], services: bool) -> HostNeeds {
+    // Most modules name no host operation. Only skip the word scan while the
+    // entire operation table shares this prefix. A new spelling automatically
+    // disables the shortcut. The heap operation has its own spelling in 0.2.
+    const PREFIX: &str = "os_";
+    static PREFIXED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| HostOp::ALL.iter().all(|op| op.name().starts_with(PREFIX)));
+    let text = std::str::from_utf8(bytes);
+    if let Ok(text) = text {
+        if *PREFIXED
+            && !text.contains(PREFIX)
+            && (!services || !text.contains(makoto_core::HeapOp::VecEnvCopy.name()))
+        {
+            return HostNeeds::default();
+        }
+    }
     let of_words = |words: &mut dyn Iterator<Item = &str>| {
         words.filter_map(|name| {
             if services && name == makoto_core::HeapOp::VecEnvCopy.name() {
@@ -195,8 +224,9 @@ fn source_host_needs(bytes: &[u8], services: bool) -> HostNeeds {
         }).fold(HostNeeds::default(), HostNeeds::with)
     };
     let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
-    let raw = of_words(&mut bytes.split(|b| !word(b)).filter_map(|w| std::str::from_utf8(w).ok()));
-    let Ok(text) = std::str::from_utf8(bytes) else { return raw };
+    let mut words = bytes.split(|b| !word(b)).filter(|w| !w.is_empty()).filter_map(|w| std::str::from_utf8(w).ok());
+    let raw = of_words(&mut words);
+    let Ok(text) = text else { return raw };
     if raw.is_empty() {
         return raw;
     }
@@ -220,9 +250,8 @@ fn host_needs(graph: &Graph) -> HostNeeds {
         needs = needs.with(source_host_needs(bytes, true));
     }
     for node in graph.nodes.values() {
-        for path in node.snapshot.paths().filter(|path| path.starts_with("src/") && path.ends_with(".mkt")) {
-            let bytes = node.snapshot.get(path).expect("path from the same immutable snapshot");
-            needs = needs.with(source_host_needs(bytes, node.manifest.language.is_02()));
+        for (_, file) in node.snapshot.files().filter(|(path, _)| path.starts_with("src/") && path.ends_with(".mkt")) {
+            needs = needs.with(source_host_needs(file.bytes(), node.manifest.language.is_02()));
         }
         needs = needs.with(manifest_host_needs(&node.manifest));
     }
@@ -353,11 +382,17 @@ impl PlanRecord {
     /// The approval digest: the source plan digest bound to the identity of every external
     /// tool this record's command class may run, with null for each tool it never runs.
     pub fn approval_digest(&self) -> Digest {
+        self.display_approval(self.digest())
+    }
+
+    /// Command classes shown in one report share the source plan. Only the
+    /// measured tool fields differ. Approval checks always recompute the plan.
+    pub(crate) fn display_approval(&self, plan: Digest) -> Digest {
         record_digest(
             DigestKind::Recipe,
             json!({
                 "schema": APPROVAL_SCHEMA,
-                "plan": self.digest(),
+                "plan": plan,
                 "native": self.native,
                 "kernel": self.kernel,
             }),
@@ -488,23 +523,17 @@ impl PlanRecord {
     pub fn changes_since(&self, previous: &PlanRecord) -> Vec<PlanChange> {
         let old = previous.named();
         let new = self.named();
-        let names: BTreeSet<_> = old.keys().chain(new.keys()).collect();
-        let mut changes: Vec<_> = names
-            .into_iter()
-            .filter_map(|name| {
-                let (before, after) = (old.get(name), new.get(name));
-                if before.map(|v| &v.0) == after.map(|v| &v.0) {
-                    return None;
-                }
-                let step = after.or(before).expect("named in one record").1;
-                Some(PlanChange {
-                    input: name.clone(),
+        let mut changes = Vec::new();
+        visit_inputs(&old, &new, |name, before, after| {
+            if before.map(|v| &v.0) != after.map(|v| &v.0) {
+                changes.push(PlanChange {
+                    input: name.to_owned(),
                     old: before.map(|v| v.0.clone()),
                     new: after.map(|v| v.0.clone()),
-                    first_affected_step: step,
-                })
-            })
-            .collect();
+                    first_affected_step: after.or(before).expect("named in one record").1,
+                });
+            }
+        });
         changes.sort_by(|a, b| {
             (a.first_affected_step, &a.input).cmp(&(b.first_affected_step, &b.input))
         });
@@ -1019,6 +1048,24 @@ pub(crate) mod tests {
         assert_eq!(PlanRecord::parse(a.canonical().as_bytes()).unwrap(), a);
         assert!(plain.canonical().contains("host_runtime") && !plain.canonical().contains("host_libraries"));
         assert!(HostInputs::measured(&makoto_cgen::HostLibraries::measure(of_files(), &prefixes).unwrap()).is_err());
+    }
+
+    #[test]
+    fn host_scan_covers_each_operation_in_both_languages() {
+        for services in [false, true] {
+            for &op in HostOp::ALL {
+                let expected = if services || !op.is_02() { HostNeeds::of(op) } else { HostNeeds::default() };
+                let source = format!("fn main() {{ {}(); }}", op.name());
+                assert_eq!(source_host_needs(source.as_bytes(), services), expected, "{op:?}");
+                let mut invalid = source.into_bytes();
+                invalid.push(0xff);
+                assert_eq!(source_host_needs(&invalid, services), expected, "{op:?}");
+            }
+            let heap = makoto_core::HeapOp::VecEnvCopy.name();
+            let expected = if services { HostNeeds::thread() } else { HostNeeds::default() };
+            assert_eq!(source_host_needs(heap.as_bytes(), services), expected);
+            assert_eq!(source_host_needs(format!("// {heap}").as_bytes(), services), HostNeeds::default());
+        }
     }
 
     #[test]

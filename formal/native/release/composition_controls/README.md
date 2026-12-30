@@ -17,7 +17,7 @@ claim. Seven more cases alter the proof inventory, a report hash, the
 image identity, Core tables, a function contract, the source certificate
 and the independent verifier transcript.
 
-The [release observer](../composition.py) passes those bytes through the
+The [replay driver](../guard_inventory/replay.sh) passes those bytes through the
 same collection and indexing functions used by the proof suite. Makoto
 requires the unmodified call-site inventory to succeed and each edited
 case to fail for the intended reason.

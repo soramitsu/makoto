@@ -1,0 +1,323 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::sha256::hex;
+use std::json_order::compact_ascii;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+
+fn region(index: usize) -> Option<Vec<u8>> uses alloc {
+    if index == 0 { return copy(b"closure"); }
+    if index == 1 { return copy(b"adapter"); }
+    if index == 2 { return copy(b"thunk"); }
+    if index == 3 { return copy(b"handler"); }
+    if index == 4 { return copy(b"counter"); }
+    None
+}
+
+fn boundary(index: usize) -> usize
+    requires index <= 5
+    ensures result <= 479
+{
+    let cuts = [0usize,281,358,368,459,479];
+    if cuts[index] > 479 { return 479; }
+    cuts[index]
+}
+
+// A certificate covers at most 32 consecutive effects from one region.
+// The label uses local inclusive endpoints, the slicing offsets do not.
+fn jobs(out: &mut Writer, doc: &[u8], check: bool) -> Option<()> uses alloc {
+    let certs = field(&doc,0,b"certificates");
+    if check {
+        let entries = member_offsets(&doc,certs)?;
+        if entries.len() != 17 { return None; }
+    }
+    let mut index = 0usize;
+    for i in 0usize..5usize {
+        let name = region(i)?;
+        let begin = boundary(i);
+        let end = boundary(i+1);
+        if begin >= end || end > 479 { return None; }
+        for j in 0usize..9usize {
+            let first = begin + 32*j;
+            if first >= end { break; }
+            let stop = if first + 32 < end { first + 32 } else { end };
+            if first < begin || stop <= begin { return None; }
+            let mut key = writer();
+            put(&mut key,&name);
+            put(&mut key,b"-");
+            number(&mut key,(first-begin) as u64);
+            put(&mut key,b"-");
+            number(&mut key,(stop-begin-1) as u64);
+            let label = finish(key)?;
+            if index != 0 { put(&mut out,b","); }
+            if index >= 17 { return None; }
+            index += 1;
+            if check {
+                let at = field(&doc,certs,&label);
+                let pair = array_offsets(&doc,at)?;
+                if pair.len() != 2 { return None; }
+                for k in 0usize..2usize {
+                    if k >= pair.len() { return None; }
+                    let pin = string(&doc,pair[k])?;
+                    if pin.len() != 64 || !std::hex::is_lowercase(&pin) { return None; }
+                }
+                put(&mut out,b"\"");
+                put(&mut out,&label);
+                put(&mut out,b"\":");
+                put_json(&mut out,&doc,at)?;
+            } else {
+                put(&mut out,b"[\"");
+                put(&mut out,&label);
+                put(&mut out,b"\",");
+                number(&mut out,first as u64);
+                put(&mut out,b",");
+                number(&mut out,stop as u64);
+                put(&mut out,b"]");
+            }
+        }
+    }
+    if index != 17 { return None; }
+    Some(())
+}
+
+pub fn plan(image: &[u8]) -> Option<Vec<u8>> {
+    if image.len() < 0x46fa4 { return None; }
+    let mut sites = [0u64;479];
+    let mut out = writer();
+    put(&mut out,b"{\"regions\":{");
+    for i in 0usize..5usize {
+        let name = region(i)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\":[");
+        let start = boundary(i);
+        let end = boundary(i+1);
+        if start >= end { return None; }
+        for j in start..end {
+            if j >= 479 { return None; }
+            if j != start { put(&mut out,b","); }
+            sites[j] = caller::site(j) as u64;
+            number(&mut out,sites[j]);
+        }
+        put(&mut out,b"]");
+    }
+    let distinct = std::u64_set::normalize(&mut sites);
+    if distinct != 479 { return None; }
+    put(&mut out,b"},\"jobs\":[");
+    jobs(&mut out,b"{}",false)?;
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+pub fn fetched(image: &[u8], observations: &[u8], spellings: &[u8]) -> Option<Vec<u8>> {
+    if image.len() < 0x46fa4 { return None; }
+    let pin = hex(&spellings);
+    if !equal(&pin,b"f555e781c66318dfb86994011bd800e29cf7602d00908dd8442a69477d6b74e9") { return None; }
+    let names = compact_ascii(&spellings)?;
+    if names.len() < 2 { return None; }
+    let d = compact_ascii(&observations)?;
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 479 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"scope\":\"caller\",\"spellings\":{\"525\":\"ldadd\",\"90\":\"blr\",");
+    put(&mut out,&names[1..names.len()]);
+    put(&mut out,b",\"words\":[");
+    for i in 0usize..479usize {
+        if i >= rows.len() { return None; }
+        let args = array_offsets(&d,rows[i])?;
+        if args.len() != 5 { return None; }
+        let pc = caller::site(i);
+        let word = std::little_endian::load32(&image,pc);
+        if unsigned(&d,args[0])? != 0x100000000u64 + pc as u64 ||
+           unsigned(&d,args[1])? != 4 || unsigned(&d,args[2])? != 4 ||
+           unsigned(&d,args[3])? != word as u64 { return None; }
+        let mnemonic = string(&d,args[4])?;
+        if mnemonic.len() == 0 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,word as u64);
+        put(&mut out,b",");
+        put_json(&mut out,&d,args[4])?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn expected(tag: usize) -> u64 {
+    if tag == 18 { return 6; }
+    if tag == 35 { return 4; }
+    if tag == 55 { return 3; }
+    if tag == 617 { return 2; }
+    if tag == 525 || tag == 1009 || tag == 630 || tag == 90 || tag == 68 { return 1; }
+    0
+}
+
+pub fn masks(rows: &[u8]) -> Option<Vec<u8>> {
+    if rows.len() < 479 { return None; }
+    let d = std::json_order::sorted_ascii(&rows)?;
+    let entries = array_offsets(&d,0)?;
+    if entries.len() != 479 { return None; }
+    let mut counts = [0u64;1037];
+    let mut counter = [0u64;1037];
+    let mut overlaps = 0u64;
+    for i in 0usize..479usize {
+        if i >= entries.len() { return None; }
+        let fields = array_offsets(&d,entries[i])?;
+        if fields.len() != 2 { return None; }
+        let ids = fields[0];
+        let values = fields[1];
+        let tags = array_offsets(&d,ids)?;
+        if tags.len() == 0 { return None; }
+        let index = unsigned(&d,tags[0])?;
+        if index == 0 || index > 1036 || index == 661 { return None; }
+        let tag = index as usize;
+        if tag >= 1037 || counts[tag] >= 479 { return None; }
+        counts[tag] += 1;
+        if tags.len() > 1 {
+            if !std::json::is_value(&d,ids,b"[83,84,772]") || overlaps >= 479 { return None; }
+            overlaps += 1;
+        }
+        if tag == 525 && !std::json::is_value(&d,values,
+            b"{\"A\":0,\"R\":0,\"Rn\":9,\"Rs\":10,\"Rt\":9,\"opc\":0,\"size\":3}") {
+            return None;
+        }
+        if tag == 90 {
+            if unsigned(&d,field(&d,values,b"Rn"))? != 9 ||
+               unsigned(&d,field(&d,values,b"A"))? != 0 { return None; }
+        }
+        if i >= boundary(4) {
+            if counter[tag] >= 20 { return None; }
+            counter[tag] += 1;
+        }
+    }
+    if counts[525] != 1 || counts[90] != 1 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"commit\":\"329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8\",");
+    put(&mut out,b"\"sha256\":\"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8\",");
+    put(&mut out,b"\"clauses\":1036,\"masks\":{");
+    let mut comma = false;
+    for tag in 1usize..1037usize {
+        if counter[tag] != expected(tag) { return None; }
+        if counts[tag] == 0 { continue; }
+        if comma { put(&mut out,b","); }
+        comma = true;
+        put(&mut out,b"\"");
+        number(&mut out,tag as u64);
+        put(&mut out,b"\":");
+        number(&mut out,counts[tag]);
+    }
+    put(&mut out,b"},\"overlaps\":{");
+    if overlaps > 0 {
+        put(&mut out,b"\"(83, 84, 772)\":");
+        number(&mut out,overlaps);
+    }
+    put(&mut out,b"}}");
+    finish(out)
+}
+
+// The independent machine model reports one row per instruction, in
+// request order. Hash the four original bytes, including relocated words.
+fn costs(out: &mut Writer, image: &[u8], doc: &[u8]) -> Option<()> uses alloc {
+    if image.len() < 0x46fa4 { return None; }
+    let rows = array_offsets(&doc,field(&doc,0,b"costs"))?;
+    if rows.len() != 479 { return None; }
+    for i in 0usize..5usize {
+        let name = region(i)?;
+        let first = boundary(i);
+        let end = boundary(i+1);
+        if first >= end { return None; }
+        let mut words = writer();
+        let mut pcode = 0u64;
+        let mut paths = 0u64;
+        for j in first..end {
+            if j >= 479 || j >= rows.len() { return None; }
+            let pc = caller::site(j);
+            if pc+4 > image.len() { return None; }
+            put(&mut words,&image[pc..pc+4]);
+            let cols = array_offsets(&doc,rows[j])?;
+            if cols.len() != 3 || unsigned(&doc,cols[2])? != 0 { return None; }
+            let count = unsigned(&doc,cols[0])?;
+            let local = unsigned(&doc,cols[1])?;
+            if local == 0 || pcode > u64::MAX-count || paths > u64::MAX-local { return None; }
+            pcode += count;
+            paths += local;
+        }
+        let bytes = finish(words)?;
+        let digest = hex(&bytes);
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\":{\"words\":");
+        number(&mut out,(end-first) as u64);
+        put(&mut out,b",\"pcode\":");
+        number(&mut out,pcode);
+        put(&mut out,b",\"local_paths\":");
+        number(&mut out,paths);
+        put(&mut out,b",\"helpers\":0,\"sha256\":\"");
+        put(&mut out,&digest);
+        put(&mut out,b"\"}");
+    }
+    Some(())
+}
+
+pub fn report(image: &[u8], batch: &[u8], observations: &[u8]) -> Option<Vec<u8>> {
+    if image.len() < 0x46fa4 || batch.len() == 0 { return None; }
+    let changed = match caller::canonical(&image) {
+        Ok(bytes) => bytes, Err(_) => { return None; },
+    };
+    let d = compact_ascii(&observations)?;
+    let model = field(&d,0,b"model");
+    let language = string(&d,field(&d,model,b"language"))?;
+    let sla = string(&d,field(&d,model,b"sla"))?;
+    let pspec = string(&d,field(&d,model,b"pspec"))?;
+    if !equal(&language,b"AARCH64:LE:64:v8A") ||
+       !equal(&sla,b"4413de530fd253a480416a1e10a7b503dcc868fbfdff6a7a6f42035d306486df") ||
+       !equal(&pspec,b"45784c3d7374bc84aacba3707c5e21fc9b5ac36cce485167a22d72d96dde82c9") {
+        return None;
+    }
+    let raw = std::json_value::encoded(&d,field(&d,0,b"decoded"))?;
+    let sail = masks(&raw)?;
+    let link = hex(&image);
+    let body = hex(&batch);
+    let mut out = writer();
+    put(&mut out,b"{\"kind\":\"chain\",\"image_sha256\":\"");
+    put(&mut out,&link);
+    put(&mut out,b"\",\"batch_sha256\":\"");
+    put(&mut out,&body);
+    put(&mut out,b"\",\"changed\":");
+    put(&mut out,&changed);
+    put(&mut out,b",\"words\":479,\"sail\":");
+    put(&mut out,&sail);
+    put(&mut out,b",\"sleigh\":{\"language\":\"");
+    put(&mut out,&language);
+    put(&mut out,b"\",\"sla\":\"");
+    put(&mut out,&sla);
+    put(&mut out,b"\",\"pspec\":\"");
+    put(&mut out,&pspec);
+    put(&mut out,b"\",\"regions\":{");
+    costs(&mut out,&image,&d)?;
+    put(&mut out,b"},\"certificates\":{");
+    jobs(&mut out,&d,true)?;
+    put(&mut out,b"}},\"versions\":");
+    let versions = field(&d,0,b"versions");
+    let tools = member_offsets(&d,versions)?;
+    if tools.len() != 3 { return None; }
+    let py = string(&d,field(&d,versions,b"pypcode"))?;
+    let cap = string(&d,field(&d,versions,b"capstone"))?;
+    let z = string(&d,field(&d,versions,b"z3-solver"))?;
+    if py.len() == 0 || cap.len() == 0 || z.len() == 0 { return None; }
+    put_json(&mut out,&d,versions)?;
+    put(&mut out,b"}");
+    finish(out)
+}

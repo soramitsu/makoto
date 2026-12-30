@@ -49,6 +49,7 @@ on PATH. The Linux CI job verifies the toolchain archive against
 cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit
 export KAMOTSU="$PWD/target/debug/kamotsu"
 python3 -m pip install --only-binary=:all: cryptography
+REFINEMENT_LEAN=required sh formal/native/windows/refinement/test.sh
 python3 -B -m unittest discover -s formal/native/windows -p '*_tests.py'
 for arch in x86_64 aarch64; do
   python3 -B formal/native/windows/refine.py "$arch" --unsigned --mutations \
@@ -327,13 +328,22 @@ hash or any security or timing property.
 [ByteOrderTests.lean](ByteOrderTests.lean) checks x86-64 `BSWAP r32` and
 ARM64 `REV Wd,Wn` in the instruction decoders and executor. Its arithmetic
 theorem reverses any four low bytes and ignores arbitrary high bits.
-The [native control](byte_order.rs) executes the two corresponding
-register-zero encodings on their own architectures. Run it on each host.
+The [Makoto control](byte_order.mkt) builds the operands and compares the
+results. A [native shim](byte_order.c) executes the corresponding register-zero
+encoding on each host. On Windows, run this in Git Bash with the pinned
+Clang installation, using `aarch64` on ARM64.
 
-```powershell
-rustc --edition 2021 -O formal/native/windows/byte_order.rs -o target/byte_order.exe
-./target/byte_order.exe
+```sh
+sh formal/native/windows/byte_order.sh --windows x86_64
 ```
+
+Windows uses a [generated snapshot](byte_order.inc) containing the test
+and the portable subset of the seed runtime it needs. After
+[bootstrapping](../../../selfhost/README.md#start-without-rust) on POSIX,
+run `sh formal/native/windows/byte_order.sh` to compare the snapshot byte for
+byte, reject an unbound identity function and test the host instruction.
+Set `SEED` to use another compiler. After changing the Makoto control,
+use `--emit` to print the updated snapshot for review.
 
 The 196,608 cases cover every two-byte port value in three positions or
 patterns. They also check that the upper 32 bits of the destination clear.
@@ -400,6 +410,37 @@ The separate `windows-reader` input and its archived proof are bound
 as an unreviewed regression. Production requires separate operator signatures.
 
 Run `sh formal/native/windows/qualification/test.sh` for the offline controls.
+Run `sh formal/native/windows/release_gate/test.sh` to check the eleven
+native suite counts and all 65,793 input prefixes against an independent
+status sequence. The [producer gate](release_gate/src/main.mkt) checks
+the actual Windows process results in groups of 256, then checks the
+last 257 single-byte and empty inputs. The [delivery checks](release_gate/src/delivery.mkt)
+compare every reproduced file, including witnesses, before accepting a
+reviewed subject. The portable test supplies local observations.
+
+Run `sh formal/native/windows/review_policy/test.sh` with OpenSSL 3 to
+exercise the [TOML policy reader](review_policy/src/main.mkt). It checks
+the six operator policies, both excluded fixture keys, reviewer identities,
+thresholds and transport encoding. OpenSSL verifies the disposable test
+signatures. The production host independently verifies each selected
+Ed25519 signature on the exact subject bytes.
+The same command checks [reviewed bundles](review_policy/src/bundles.mkt)
+for `gate`, `octet`, `crypto` and `tls`. The [lock reader](review_policy/src/locked.mkt)
+requires a unique ID for every obligation, its exact goal and the pinned
+portfolio. The ZIP host supplies uncompressed members in directory order,
+including duplicate names. The checker requires an exact inventory before
+the host independently verifies the signature.
+
+Run `sh formal/native/windows/qualification_cases/test.sh` for the cross-target
+archive checks. The [fixture builder](qualification_cases/src/archive.mkt)
+creates three reports per architecture with a total of 616 Lean files.
+It uses separate synthetic entry observations and schedule cases, the actual
+checkout sources and the pinned Lean toolchain. The checks exercise all four
+review modes and reject edited proof sources, stale parent reports, a changed
+producer, reordered goals and unsealed specification bytes. A local `gh`
+stand-in checks the attestation command and failure path without contacting
+GitHub. Those controls exercise the remaining Python process adapters.
+
 The [source comparison](qualification/src/claims.mkt) retains ordered goals
 and nested metadata while removing the host-specific build fields, per-goal
 evidence and the final provider component digest. The [proof inventory](qualification/src/proofs.mkt)
@@ -415,8 +456,8 @@ The [translation validators](Compiler.md) check the connection from canonical
 Core bytes to each entry theorem and derive agreement between accepted
 translations. The proof covers the supported source and writer fragments.
 
-The [entry driver](refine.py) invokes `makotoc emit-core` with the evidence
-cache disabled. It looks for `makotoc` beside `kamotsu` unless given
+The [entry driver](refine.py) runs the [Core export](core_links/links.sh)
+with the evidence cache disabled. It looks for `makotoc` beside `kamotsu` unless given
 `--makotoc PATH`. The [entry generator](entry_sources/src/main.mkt) builds
 the observations and Lean declarations for each image, the 32 eight-byte
 coverage blocks, their joined stream theorem and the writer prefix checks.
@@ -437,6 +478,13 @@ the ten-file inventory and the digest and encoding of each selected
 program before returning the corresponding Lean module. Run
 `sh projection/test.sh` from this directory to check both models,
 the byte-level bindings and their rejection cases.
+Run `sh core_links/test.sh` to exercise the compiler boundary with a
+local stand-in. The [comparison](core_links/src/main.mkt) reads the
+checkout specifications through `std::file_manifest::hex_rows` and
+checks the two program modules, ten release theorems and seven writer
+sources against a fresh reconstruction. It compares both targets'
+Core bytes before returning them. The [reader controls](reader_plans/test.sh)
+exercise the 86-file archive separately.
 Each schedule report's `core_theorems` field identifies the evaluation
 results. Its `release_theorems` field names the byte-level entry results.
 The `contract_theorems` field names the combined [public contract and

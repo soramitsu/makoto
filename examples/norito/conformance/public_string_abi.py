@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from hashlib import sha256
 import json
 from pathlib import Path
 import platform
@@ -10,8 +11,11 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[2] / "formal/native"))
-from norito import digest, sha, write_json
+
+
+def sha(data):
+    return sha256(data).hexdigest()
+
 
 ENTRIES = ("text::empty", "text::assign", "text::length", "encoder::start", "encoder::write_text", "encoder::seal")
 ALIGNMENTS = (1, 8, 16, 32, 64, 128)
@@ -56,7 +60,7 @@ def check_abi(core, names):
 
 def entry_indices(core_bytes, build, entries=ENTRIES, validate=check_abi):
     canonical = core_bytes.removesuffix(b"\n")
-    if digest("core", canonical) != build["canonical_core"]:
+    if "sha256:" + sha(b"makoto.core.v1\0" + canonical) != build["canonical_core"]:
         raise ValueError("Core differs from the library build receipt")
     core = json.loads(canonical)
     functions = core["fns"]
@@ -125,14 +129,16 @@ def run_replay(script, description, entries, validate, summarize):
         csv_sha = sha(observations.read_bytes())
         csv_name = f"observations-{csv_sha}.csv"
         observations.replace(args.out / csv_name)
-        write_json(args.out / "report.json", {
+        report = {
             "image_sha256": sha(library), "core_sha256": sha(core), "canonical_core": build["canonical_core"],
             "native_build_receipt_sha256": sha(args.build.read_bytes()), "core_entries": dict(zip(entries, ids)),
             "rust_reference": reference, "rust_reference_receipt_sha256": sha(args.rust_reference.read_bytes()),
             "driver_sha256": sha(driver.read_bytes()), "replay_sha256": sha(script.read_bytes()),
             "shared_runner_sha256": sha(Path(__file__).read_bytes()),
             "observations": csv_name, "observations_sha256": csv_sha, **metrics,
-        })
+        }
+        (stage / "report.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
+        (stage / "report.json").replace(args.out / "report.json")
     return metrics
 
 

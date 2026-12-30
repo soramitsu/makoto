@@ -1,0 +1,129 @@
+use std::byte_fields::text_line;
+use std::byte_fields::word;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::source_text::replace_all;
+use std::source_text::replace_first;
+
+fn single(row: &[u8], delimiter: &[u8]) -> Option<usize>
+    ensures match result { Some(p) => p < row.len() && p + delimiter.len() <= row.len(), None => true, }
+{
+    let p = find(&row,&delimiter,0);
+    if p >= row.len() || p+delimiter.len() > row.len() { return None; }
+    if find(&row,&delimiter,p+delimiter.len()) < row.len() { return None; }
+    Some(p)
+}
+
+fn payload(body: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    if n > body.len() || body.len()-n < 3 { return None; }
+    copy(&body[n+3..body.len()])
+}
+
+fn event(id: usize, key: &[u8], first: &[u8], second: &[u8], observed: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if key.len() < 2 || key[0] != 122 || !ends_with(&first,b" status 0") { return None; }
+    let name = replace_all(&key[1..key.len()],b"zz",b"z")?;
+    let ordinal = std::decimal::digits(id as u64)?;
+    let left = std::template::render_two(b"@0@ 0 @1@ ",&ordinal,&name)?;
+    let right = std::template::render_two(b"@0@ 1 @1@ ",&ordinal,&name)?;
+    if !starts_with(&first,&left) || !starts_with(&second,&right) || !starts_with(&observed,&right)
+        || !equal(&first[left.len()..first.len()],&second[right.len()..second.len()]) { return None; }
+    let a = single(&first,b" end ")?;
+    let b = single(&observed,b" end ")?;
+    if !equal(&first[a..first.len()],&observed[b..observed.len()]) { return None; }
+    let entry = replace_first(&first[0..a],b" 0 execute_",b" 1 execute_")?;
+    if !starts_with(&observed[0..b],&entry) { return None; }
+    let bank = single(&observed,b" bank ")?;
+    if bank+6 > observed.len() || bank < b { return None; }
+    let mut token = bank+6;
+    for j in 0usize..101 {
+        let payload = word(&observed,token)?;
+        token = payload.next;
+    }
+    payload(&observed[0..bank],ordinal.len())
+}
+
+fn emit(out: &mut Writer, id: usize, row: &[u8]) uses alloc {
+    number(&mut out,id as u64);
+    put(&mut out,b" ");
+    put(&mut out,&row);
+    put(&mut out,b"\n");
+}
+
+fn categories(counts: &[u64;3]) -> Option<Vec<u8>> uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    if counts[0] > 0 { add_unsigned(&mut fields,b"operand",counts[0])?; }
+    if counts[1] > 0 { add_unsigned(&mut fields,b"name",counts[1])?; }
+    if counts[2] > 0 { add_unsigned(&mut fields,b"outcome",counts[2])?; }
+    add_unsigned(&mut fields,b"width",1)?;
+    add_unsigned(&mut fields,b"reply",1)?;
+    add_unsigned(&mut fields,b"missing",1)?;
+    add_unsigned(&mut fields,b"duplicate",1)?;
+    add_unsigned(&mut fields,b"trailing",1)?;
+    add_unsigned(&mut fields,b"helper_exception",1)?;
+    add_unsigned(&mut fields,b"final_register",1)?;
+    object(&fields)
+}
+
+pub fn generate(keys: &[u8], plain: &[u8], pairs: &[u8]) -> Option<Vec<u8>> {
+    let offsets = array_offsets(&keys,0)?;
+    if offsets.len() != 2090 || plain.len() == 0 || pairs.len() == 0 { return None; }
+    let mut events = writer();
+    let mut changes = writer();
+    let mut counts = [0u64;3];
+    let mut first: Vec<u8> = vec_new();
+    let mut fault: Vec<u8> = vec_new();
+    let mut register: Vec<u8> = vec_new();
+    let mut p = 0usize;
+    let mut q = 0usize;
+    for i in 0usize..4180 {
+        let id = i%2090;
+        if id >= offsets.len() { return None; }
+        let key = string(&keys,offsets[id])?;
+        let a = text_line(&plain,p)?;
+        let b = text_line(&plain,a.next)?;
+        let before = text_line(&pairs,q)?;
+        let after = text_line(&pairs,before.next)?;
+        p = b.next;
+        q = after.next;
+        if !equal(&plain[a.start..a.end],&pairs[before.start..before.end]) { return None; }
+        let row = event(id,&key,&plain[a.start..a.end],&plain[b.start..b.end],&pairs[after.start..after.end])?;
+        if i == 0 { first = copy(&row)?; }
+        if fault.len() == 0 && find(&row,b" fault 1 ",0) < row.len() { fault = copy(&row)?; }
+        if register.len() == 0 && find(&row,b" end -1 reg PSTATE ",0) < row.len() { register = copy(&row)?; }
+        emit(&mut events,i,&row);
+        if i < 2090 {
+            let change = controls::alter(&row)?;
+            if change.kind >= 3 || counts[change.kind] >= 2090 { return None; }
+            counts[change.kind] += 1;
+            emit(&mut changes,4180+i,&change.text);
+        }
+    }
+    if p != plain.len() || q != pairs.len() { return None; }
+    for j in 0usize..7 {
+        let row = if j == 4 { controls::extra(&fault,j)? }
+                  else if j == 5 { controls::extra(&register,j)? }
+                  else { controls::extra(&first,j)? };
+        emit(&mut changes,6270+j,&row);
+    }
+    let header = categories(&counts)?;
+    let clean = finish(events)?;
+    let bad = finish(changes)?;
+    let mut suite = writer();
+    put(&mut suite,&header);
+    put(&mut suite,b"\n");
+    put(&mut suite,&clean);
+    put(&mut suite,&bad);
+    finish(suite)
+}

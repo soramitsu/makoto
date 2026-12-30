@@ -16,7 +16,7 @@ The full driver fixture exercises 1,391 C and Sail register names,
 including four vector storage types and three option registers.
 
 * `driver RAW TYPES SOURCE SCHEMA MODES` receives the direct C driver,
-  its model declarations, Sail text, the [trace reader](../concrete_trace.py)'s
+  its model declarations, Sail text, the [declaration reader](../concrete_abi/src/declarations.mkt)'s
   JSON projection and [reset mode numbers](modes.json). It emits an ordered
   JSON register map on the first line and the C program on the remaining
   lines. The C code checks both GIC tags, emits the selected registers

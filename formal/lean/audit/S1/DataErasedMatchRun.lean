@@ -19,10 +19,22 @@ def Neutral (m : Engine S V E) : Prop :=
 theorem full : Neutral Full.engine :=
   fun p f s x => (stable p {} f s x).2.2.2.1
 
+theorem touchedArms (o : Operand) (as : List SwitchArm) :
+    Calls.touched (.Switch o (slotArms as)) = Calls.touched (.Switch o as) := by
+  simp only [Calls.touched]
+  induction as with
+  | nil => rfl
+  | cons a as ih =>
+    cases a
+    simp only [slotArms,List.flatMap_cons,List.append_right_inj] at ih ⊢
+    exact ih
+
 theorem calls : Neutral Calls.engine := by
   intro p f s x
   obtain ⟨kind,site,span⟩ := x
   cases kind <;> first | rfl | skip
+  case Switch o as =>
+    simp only [Calls.engine,slotOf,Calls.perform,touchedArms,Calls.inside,Full.perform,patterns]
   case Ghost g => cases g <;> rfl
 
 theorem reply (neutral : Neutral m) (h : Chain k l) (p : Program) (f : Func) (s : S) :
@@ -30,7 +42,7 @@ theorem reply (neutral : Neutral m) (h : Chain k l) (p : Program) (f : Func) (s 
       Full.place machine l = Full.place machine k := by
   cases h with
   | nil => exact ⟨rfl,rfl⟩
-  | loop x ph _ _ => cases ph <;> exact ⟨rfl,rfl⟩
+  | loop x ph _ _ | repeated x ph _ _ => cases ph <;> exact ⟨rfl,rfl⟩
   | @block w v _ _ cursor _ =>
     cases cursor with
     | same => exact ⟨rfl,rfl⟩
@@ -55,7 +67,7 @@ theorem timing (h : Linked c z) (b : Budget) :
       refine ⟨?_,rfl,stack⟩
       cases stack with
       | nil => rfl
-      | loop x ph _ _ => cases ph <;> rfl
+      | loop x ph _ _ | repeated x ph _ _ => cases ph <;> rfl
       | block cursor _ =>
         cases cursor with
         | same => rfl
@@ -103,6 +115,7 @@ theorem paired (neutral : Neutral m) (h : Linked c z) (p : Program) (f : Func) (
         · exact .rejected _ _ _
 
 #print axioms full
+#print axioms touchedArms
 #print axioms calls
 #print axioms reply
 #print axioms timing

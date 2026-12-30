@@ -15,6 +15,7 @@ use crate::ast::*;
 use crate::codes::{self, Unsupported};
 use crate::lexer::{self, Comment, CommentKind, Kw as K, Punct as P, Token, TokenKind as T};
 use makoto_base::{Diagnostics, Digest, FileId, Span};
+use std::collections::BTreeSet;
 
 /// Everything the parser produces. `tokens` is the token list as consumed by the parser,
 /// i.e. with every `>>`, `>=` and `>>=` that closed a type argument list split into its
@@ -263,8 +264,12 @@ impl<'s> Parser<'s> {
         Span::new(self.file, lo, self.prev_hi().max(lo))
     }
 
+    fn spelling(&self, span: Span) -> &'s str {
+        &self.src[span.lo as usize..span.hi as usize]
+    }
+
     fn text(&self, span: Span) -> String {
-        self.src[span.lo as usize..span.hi as usize].to_string()
+        self.spelling(span).to_string()
     }
 
     fn is_punct(&self, p: P) -> bool {
@@ -661,7 +666,7 @@ impl<'s> Parser<'s> {
             }
         };
         let span = self.sp(lo);
-        let item = Item { doc: doc_comment(&docs), attrs, vis, kind, span };
+        let item = Item { doc: doc_comment(docs), attrs, vis, kind, span };
         self.check_attrs(&item, false);
         self.check_role(&item);
         Ok(Some(item))
@@ -711,8 +716,12 @@ impl<'s> Parser<'s> {
         if matches!(item.kind, ItemKind::Example(_) | ItemKind::Use(_) | ItemKind::Mod(_)) {
             return; // already reported
         }
-        for (i, a) in item.attrs.iter().enumerate() {
-            let data = matches!(item.kind, ItemKind::Struct(_) | ItemKind::Enum(_));
+        let data = matches!(item.kind, ItemKind::Struct(_) | ItemKind::Enum(_));
+        let inline = item.attrs.iter().any(|a| a.name.name == "inline");
+        let mut seen = BTreeSet::new();
+        let mut derived = BTreeSet::new();
+        for a in &item.attrs {
+            let duplicate = !seen.insert(a.name.name.as_str());
             let msg = match a.name.name.as_str() {
                 "err_only_on_alloc_failure" => {
                     if !a.args.is_empty() {
@@ -725,8 +734,7 @@ impl<'s> Parser<'s> {
                         None
                     }
                 }
-                "contract_cases" | "contract_model" if item.attrs[..i].iter().any(|b|
-                    b.name.name != a.name.name && matches!(b.name.name.as_str(), "contract_cases" | "contract_model")) =>
+                "contract_cases" | "contract_model" if seen.contains("contract_cases") && seen.contains("contract_model") =>
                     Some("a function cannot declare both contract cases and a contract model".into()),
                 "contract_cases" if a.cases.is_empty() || member
                     || !matches!(&item.kind, ItemKind::Fn(f) if f.generics.is_none() && f.partial.is_none()) =>
@@ -753,22 +761,22 @@ impl<'s> Parser<'s> {
                 }
                 "derive" if a.args.is_empty() => Some("expected `#[derive(Copy)]`, `#[derive(Clone)]` or `#[derive(Eq)]`".to_string()),
                 "derive" => {
-                    // Earlier derives of this attribute and of earlier `derive` attributes.
-                    let before = |j: usize| {
-                        item.attrs[..i]
-                            .iter()
-                            .filter(|b| b.name.name == "derive")
-                            .flat_map(|b| b.args.iter())
-                            .chain(a.args[..j].iter())
-                            .collect::<Vec<_>>()
-                    };
-                    if let Some(x) = a.args.iter().find(|x| !matches!(x.name.as_str(), "Copy" | "Clone" | "Eq")) {
-                        self.report_unsupported(Unsupported::Macros, x.span);
+                    // Unsupported arguments take precedence, but every recognized
+                    // name here still counts for subsequent derive attributes.
+                    let mut unsupported = None;
+                    let mut repeated = None;
+                    for x in &a.args {
+                        if !matches!(x.name.as_str(), "Copy" | "Clone" | "Eq") {
+                            unsupported.get_or_insert(x.span);
+                        } else if !derived.insert(x.name.as_str()) {
+                            repeated.get_or_insert(x.name.as_str());
+                        }
+                    }
+                    if let Some(span) = unsupported {
+                        self.report_unsupported(Unsupported::Macros, span);
                         None
-                    } else if let Some(x) =
-                        a.args.iter().enumerate().find(|(j, x)| before(*j).iter().any(|y| y.name == x.name)).map(|(_, x)| x)
-                    {
-                        Some(format!("`{}` is derived twice", x.name))
+                    } else if let Some(name) = repeated {
+                        Some(format!("`{name}` is derived twice"))
                     } else if !data {
                         Some("`#[derive(…)]` applies only to structs and enums".to_string())
                     } else {
@@ -779,7 +787,7 @@ impl<'s> Parser<'s> {
                 "clear_registers" if !matches!(&item.kind, ItemKind::Fn(f) if f.body.is_some()) => {
                     Some("`#[clear_registers]` applies only to exec function definitions".to_string())
                 }
-                "clear_registers" if item.attrs.iter().any(|b| b.name.name == "inline") => {
+                "clear_registers" if inline => {
                     Some("`#[clear_registers]` and `#[inline(always)]` exclude each other: an inlined body has no return of its own".to_string())
                 }
                 "linear" if !a.args.is_empty() => Some("`#[linear]` takes no arguments".to_string()),
@@ -793,7 +801,7 @@ impl<'s> Parser<'s> {
                 )),
             };
             let msg = msg.or_else(|| {
-                (a.name.name != "derive" && item.attrs[..i].iter().any(|b| b.name.name == a.name.name))
+                (a.name.name != "derive" && duplicate)
                     .then(|| format!("duplicate attribute `{}`", a.name.name))
             });
             if let Some(msg) = msg {
@@ -1002,7 +1010,7 @@ impl<'s> Parser<'s> {
             }
         };
         let span = self.sp(lo);
-        let item = Item { doc: doc_comment(&docs), attrs, vis, kind, span };
+        let item = Item { doc: doc_comment(docs), attrs, vis, kind, span };
         if in_trait {
             if let Some(a) = item.attrs.first() {
                 let span = a.span;
@@ -1381,7 +1389,8 @@ impl<'s> Parser<'s> {
                         );
                     }
                     seen_uses = true;
-                    let mut effects: Vec<Ident> = Vec::new();
+                    let mut effects = Vec::new();
+                    let mut names = BTreeSet::new();
                     loop {
                         let e = self.ident("an effect name")?;
                         if FUTURE_EFFECTS.contains(&e.name.as_str()) {
@@ -1398,7 +1407,7 @@ impl<'s> Parser<'s> {
                                 ),
                             );
                         }
-                        if effects.iter().any(|x| x.name == e.name) {
+                        if !names.insert(self.spelling(e.span)) {
                             self.report(codes::BAD_EFFECT, e.span, format!("duplicate effect `{}`", e.name));
                         }
                         effects.push(e);
@@ -3867,7 +3876,8 @@ impl<'s> Parser<'s> {
             ));
         }
         self.expect_punct(P::Or)?;
-        let mut binders: Vec<Binder> = Vec::new();
+        let mut binders = Vec::new();
+        let mut names = BTreeSet::new();
         loop {
             let lo = self.span().lo;
             let name = self.ident("a binder name")?;
@@ -3883,7 +3893,7 @@ impl<'s> Parser<'s> {
             } else {
                 return Err(self.unexpected("`:` or `in` after the binder name"));
             };
-            if binders.iter().any(|b| b.name.name == name.name) {
+            if !names.insert(self.spelling(name.span)) {
                 let msg = format!("`{}` is bound twice in one binder list", name.name);
                 self.report(codes::DUPLICATE_BINDER, name.span, msg);
             }
@@ -3900,11 +3910,11 @@ impl<'s> Parser<'s> {
 }
 
 /// The doc comment of an item from the `///` lines collected before it.
-fn doc_comment(docs: &[(Span, String)]) -> Option<DocComment> {
+fn doc_comment(docs: Vec<(Span, String)>) -> Option<DocComment> {
     match (docs.first(), docs.last()) {
         (Some(first), Some(last)) => Some(DocComment {
             span: first.0.to(last.0),
-            lines: docs.iter().map(|(_, t)| t.clone()).collect(),
+            lines: docs.into_iter().map(|(_, t)| t).collect(),
         }),
         _ => None,
     }

@@ -14,6 +14,49 @@ implementation. `hardware.json` records the symbolic and SLEIGH
 observations for the request stream. To run those checks against the
 live tools, use the [grouped reproduction](../grouped-arm64.md#reproduction).
 
+## Scalar batch execution
+
+Use a little-endian host with a C compiler, POSIX named pipes and the
+Unicorn 2.1.4 SDK. Set `UNICORN_SDK` to the directory containing
+`include/unicorn` and `lib/libunicorn.a`, or activate a virtual
+environment with that SDK in its `unicorn` package.
+
+```sh
+d=formal/native/reconciliation
+sh "$d/adaptive_emulator.sh" --evidence target/services-02 --mutations
+```
+
+The launcher builds the Mach-O reader and this package in temporary
+directories unless `MACHO_IMAGE` and `VECTOR_TRIALS` select local tools.
+The [driver](src/scalar.mkt) checks each body against the six
+[release pins](../adaptive_release/pins.json) before sending bytes to
+Unicorn. [Case generation](src/scalar_cases.mkt) and register generation
+use separate MT19937 streams with seed 1925721. The emulator reports
+the register bank, ledger and ordered store spans. Makoto checks all
+eight statuses, the accepted prefix, preserved registers, stack pointer,
+frame bounds and published totals. The three residual-credit schedules
+also check the exact sequence of bytes written to the ledger and run
+four chains without reinstalling the ledger between calls.
+
+The portable test compares digests from the independent Python model
+for 622 cases (18,855,776 bytes), the same cases plus 13 chained calls
+(19,038,380 bytes), and 635 incoming register banks (492,760 bytes).
+With `UNICORN_SDK` set, the test also runs those calls and six instruction
+edits using a [synthetic loop](fixtures/scalar.s). Rebuild it with
+
+```sh
+cd formal/native/reconciliation/vector_trials/fixtures
+dir=$(mktemp -d)
+clang -target aarch64-none-elf -c scalar.s -o "$dir/scalar.o"
+llvm-objcopy -O binary --only-section=.text "$dir/scalar.o" "$dir/scalar.bin"
+gzip -nc "$dir/scalar.bin" >scalar.gz
+```
+
+During migration the Python and Makoto drivers produced identical reports
+with and without all 33 edits across six disposable links with private
+pins. Both rejected missing, truncated and swapped inputs. The retained
+images are required to repeat the check on the measured instruction bytes.
+
 ## Whole batch execution
 
 Use [the launcher](../vector_execution.sh) with the options in the

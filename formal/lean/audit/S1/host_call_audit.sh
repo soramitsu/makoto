@@ -47,6 +47,7 @@ while [ "$#" -gt 0 ]; do
         --workers) worker_tree=$2;;
         --setup) setup=$2;;
         --dispatch) dispatch=$2;;
+        --clock) clock=$2;;
         --ports) ports=$2;;
         --transfer) transfer=$2;;
         --stats) stats=$2;;
@@ -80,8 +81,8 @@ if [ -n "$reviewed" ]; then
     if [ -z "${S1_CONTRACTS:-}" ]; then S1_CONTRACTS=$(build_driver s1_contracts); fi
     if [ -z "${S1_GOALS:-}" ]; then S1_GOALS=$(build_driver s1_goals); fi
 fi
-case "$kind" in
-    subset|contracts) if [ -z "${S1_COMPARISON:-}" ]; then S1_COMPARISON=$(build_driver s1_comparison); fi;;
+case "$kind:$task" in
+    subset:*|contracts:*|scheduler:task-levels) if [ -z "${S1_COMPARISON:-}" ]; then S1_COMPARISON=$(build_driver s1_comparison); fi;;
 esac
 export S1_CALLS S1_HOST S1_PACKAGE S1_COMPARISON S1_CONTRACTS S1_GOALS
 case "$kind" in

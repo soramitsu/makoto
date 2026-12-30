@@ -20,16 +20,11 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import closure_execution
-import closure_vector
 import concrete_replay
-import concrete_scalar
-import concrete_supplement
-import concrete_vector
 import integrated_build as build
 import integrated_float_trials as floats
-import integrated_memory
-import integrated_runner
-import integrated_policy as policy
+from integrated_build import Policy as policy
+import integrated_proof
 import operand_proofs as proof
 import runtime_repair as repair
 import semantics_bits
@@ -289,21 +284,21 @@ def float_trials(lab):
 
 def memory(lab):
     folder = lab.a.joint/"memory"
-    report = recorded(folder,integrated_memory.REPORT)
-    selectors,tables = integrated_memory.binding.checked(lab.a,lab.model)
-    driver = integrated_memory.source(lab.model)
-    observer = integrated_memory.instrument(lab.files["rts.c"])
+    profile = integrated_proof.MEMORY
+    report = recorded(folder,profile["report"])
+    selectors,tables = integrated_proof.memory_tables(lab.a,lab.model)
+    driver = integrated_proof.memory_source(lab.model)
+    observer = integrated_proof.memory_observer(lab.files["rts.c"])
     check(driver==kept(folder,report,"driver.c") and observer==kept(folder,report,"observer.c"),"memory observer")
-    for i,name in enumerate(integrated_memory.EXECUTABLES):
-        lab.reproduce(driver,bool(i),integrated_memory.EXECUTABLES[name]["clean"],name)
+    for i,name in enumerate(profile["links"]):
+        lab.reproduce(driver,bool(i),profile["links"][name]["clean"],name)
     def run():
         places = {}
-        for i,name in enumerate(integrated_memory.EXECUTABLES):
+        for i,name in enumerate(profile["links"]):
             places[name] = lab.folder(name)
-            integrated_memory.link(places[name],lab.a.gmp,driver,lab.object(i),lab.files,observer,policy=bool(i))
-        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-            blobs,cases,counts,_ = integrated_memory.collect(selectors,tables["words"],places,pool.map)
-        check(json.loads(serialized(counts))==report["counts"],"case counts")
+            integrated_proof.memory_link(places[name],lab.a.gmp,driver,lab.object(i),lab.files,observer,policy=bool(i))
+        blobs,cases,summary,_ = integrated_proof.memory_collect(selectors,tables["words"],places,WORKERS)
+        check(summary["counts"]==report["counts"],"case counts")
         blobs["trials.json"] = serialized(cases)
         for name,data in blobs.items():
             same(kept(folder,report,name),data,name)
@@ -347,7 +342,9 @@ def retail(lab):
     header = functions("vector_sail.py",["header"])
     run = functions("regenerated_run.py",["change","instrument","adapter","observer_inputs","flags","link"],
                     check=check,re=re,HERE=proof.HERE,sail=header,subprocess=subprocess)
-    _, items = integrated_runner.expected(lab.a.packet)
+    bundle = proof.run_checker("reconciliation/retail_views",
+                               ["issued", lab.a.packet, proof.HERE/"retail_views/profiles.json"], [])
+    items = {name: value.encode() for name, value in json.loads(bundle).items()}
     for name,data in items.items():
         check(read(lab.a.joint/"retail"/name,1<<20)==data,"retail record "+name)
     streams = json.loads(items["streams.json"])
@@ -444,13 +441,14 @@ def storage(lab):
 
 def converted(lab):
     folder = lab.a.closure/"vector"
-    report = recorded(folder,closure_vector.REPORT)
+    report = recorded(folder,floats.FIXED["report"])
     driver = floats.driver(lab.model)
     linked(lab,driver,folder,report)
-    sources = {k:(proof.HERE/(k+".lean")).read_text() for k in closure_vector.NAMES}
-    forms,_ = closure_vector.references(lab.a.concrete,lab.model,closure_vector.abi.census.index(lab.model),sources)
+    sources = {k:(proof.HERE/(k+".lean")).read_text() for k in floats.FIXED["modules"]}
+    forms,_ = floats.fixed_references(lab.a.concrete,lab.model,floats.abi.census.index(lab.model),sources)
     def run():
-        counts,index,raw = closure_vector.execute(forms,lab.pair(driver),jobs=WORKERS)
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            counts,index,raw,_ = floats.collect_fixed(forms,lab.pair(driver),pool.map)
         check(json.loads(serialized(counts))==report["counts"],"case counts")
         return traces(folder,report,index,{"programs.bin":raw})
     return {"both objects":lab.variants(run)|dict(inputs=report["files"]["programs.bin"],
@@ -484,8 +482,8 @@ def replayed(lab):
     model,runtime,driver,probes,helpers,requests,_ = concrete_replay.generate(lab.a)
     check(digest(driver)==report["direct"] and digest(probes)==report["instrumentation"] and
           requests==kept(folder,report,"cases.bin") and helpers==kept(folder,report,"helpers.txt"),"replay inputs")
-    seeds,_ = concrete_replay.trace.bank_driver(driver,model[:model.index(b"unit zexecute_")].decode(),
-                                              policy.source(lab.a.packet)[1])
+    seeds,_ = concrete_replay.bank_driver(driver,model[:model.index(b"unit zexecute_")],
+                                        policy.source(lab.a.packet)[1])
     check(digest(seeds)==report["seed_driver"],"seed driver")
     files = {k:kept(folder,report,k) for k in ("direct.log","paired.log","seeds.txt","c-memory.txt")}
     # The recorder includes the complete model. Its object does not depend on sail.c.
@@ -516,8 +514,13 @@ def replayed(lab):
 
 def supplement(lab):
     folder = lab.a.concrete/"supplement"
-    report = recorded(folder,concrete_supplement.PIN)
-    _,_,_,driver,requests,_ = concrete_supplement.generate(lab.a)
+    report = recorded(folder,concrete_replay.SUPPLEMENT)
+    from core_binding import checker_path
+    with TemporaryDirectory() as tmp:
+        reader = checker_path("reconciliation/concrete_runs")
+        subprocess.run([reader,"inputs",tmp,lab.a.joint,lab.a.effects,lab.a.replay],
+                       check=True,stdout=subprocess.DEVNULL)
+        _,_,driver,requests = concrete_replay.direct_inputs(lab.a,Path(tmp))
     check(digest(driver)==report["driver"] and requests==kept(folder,report,"cases.bin"),"supplement inputs")
     plain,log = (kept(folder,report,k) for k in ("direct.log","c-memory.txt"))
     def run():
@@ -530,7 +533,7 @@ def supplement(lab):
 
 def scalar(lab):
     folder = lab.a.concrete/"scalar"
-    report = recorded(folder,concrete_scalar.REPORT)
+    report = recorded(folder,integrated_proof.SCALAR["report"])
     raw = kept(folder,report,"inputs.bin")
     result = whole(lab,"scalar",kept(folder,report,"driver.c"),raw,kept(folder,report,"outputs.bin"),True)
     return {"policy object":result|dict(inputs=digest(raw),cases=report["states"])}
@@ -538,17 +541,15 @@ def scalar(lab):
 
 def vector(lab):
     folder = lab.a.concrete/"vector"
-    report = recorded(folder,concrete_vector.REPORT)
+    report = recorded(folder,floats.VECTOR["report"])
     driver = floats.driver(lab.model)
     linked(lab,driver,folder,report)
-    words,bindings = concrete_vector.selected(lab.a.packet,lab.a.arm,lab.model)
-    forms,rejected = concrete_vector.conversion_forms(words)
-    valid,invalid,paths = concrete_vector.compare_host(words,kept(folder,report,"hardware.bin"),forms,rejected)
-    concrete_vector.cover(words,bindings,valid)
+    selection = floats.vector_selection(lab.a.packet,lab.a.arm,lab.model)
+    paths = floats.compare_host(selection,kept(folder,report,"hardware.bin"))
     def run():
         with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-            counts,index,raw = concrete_vector.collect(valid,invalid,paths,forms,lab.pair(driver),pool.map)
-        check(json.loads(serialized(counts))==report["counts"],"case counts")
+            observed,index,raw = floats.collect_vectors(paths,lab.pair(driver),pool.map)
+        check(observed["counts"]==report["counts"],"case counts")
         return traces(folder,report,index,{"programs.bin":raw})
     return {"both objects":lab.variants(run)|dict(inputs=report["files"]["programs.bin"],
             cases=report["total"]["programs"],steps=report["total"]["instructions"])}

@@ -34,6 +34,8 @@ jq -c 'map(. as [$k,$o,$tag] |
     selectors.json >rows.json
 "$bin" paths root rows.json selectors.json opcodes.json >got
 cmp words.json got
+jq -e 'length == 480 and (map(.[4]) | unique | length) == 480 and
+       (map(select(.[5] | length == 2)) | length) == 24' got >/dev/null
 for edit in '.[0].nested=true' '.[0].invalid=[[1,1,1]]' '.[0].avoid=[[1,1,1]]' \
             '.[0].need+=[[0,5,0]]' '.[32].tag+=20' '.[16].tag+=20'; do
     jq -c "$edit" rows.json >bad
@@ -41,9 +43,20 @@ for edit in '.[0].nested=true' '.[0].invalid=[[1,1,1]]' '.[0].avoid=[[1,1,1]]' \
 done
 echo '[[[[5,5,0]],"A64_LoadStore"]]' >bad
 reject paths bad rows.json selectors.json opcodes.json
-for edit in '.[0][4]+=1' '.[191][4]+=32' '.[479][4]+=65536' '.[2]=.[1]' '.[:-1]'; do
+jq -c '.[0][0][0][2]=0' root >bad
+reject paths bad rows.json selectors.json opcodes.json
+for edit in '.[0][1]=1' '.[0][4]+=1' '.[191][4]+=32' '.[479][4]+=65536' '.[2]=.[1]' '.[:-1]'; do
     jq -c "$edit" opcodes.json >bad
     reject paths root rows.json selectors.json bad
+done
+# Start with SET so both missing halves of the retry path are tested on SET.
+jq -c 'map(select(.[0]>=2)) + map(select(.[0]<2))' words.json >set-words
+jq -c 'map(.[0:5])' set-words >set-first
+"$bin" paths root rows.json selectors.json set-first >got
+cmp set-words got
+for edit in '.[32:]' '.[:32]'; do
+    jq -c "$edit" rows.json >bad
+    reject paths root bad selectors.json set-first
 done
 # Expand the four operation forms over all forty decoders.
 jq -c 'to_entries | map(.value.target as $name |

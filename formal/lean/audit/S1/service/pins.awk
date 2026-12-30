@@ -1,6 +1,6 @@
 # Parse the restricted TOML spelling in the two reviewed source tables.
 # Reject unexpected syntax, duplicate sections and duplicate keys.
-function fail() {bad=1; exit 1}
+function fail() {print FILENAME ":" FNR ": invalid library pin table" > "/dev/stderr"; bad=1; exit 1}
 function hexdigits(s,n) {return length(s)==n && s ~ /^[0-9a-f]+$/}
 function finish() {
   if (!section) return
@@ -16,6 +16,9 @@ function finish() {
     pin[name]=field["sha256"]
   }
 }
+# Git for Windows can check out TOML with CRLF. Strip only the line ending
+# before matching the restricted grammar. The patch bytes stay unchanged.
+{sub(/\r$/, "")}
 /^#/ || /^$/ {next}
 /^\[[A-Za-z0-9_.-]+\]$/ {
   finish()

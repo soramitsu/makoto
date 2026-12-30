@@ -253,20 +253,31 @@ fn real_main(args: Vec<String>) -> i32 {
                     return FAILURE;
                 }
             };
-            let mut text = String::new();
-            for (o, goal) in g.obligations.list.iter().zip(&g.bundle.goal_names) {
-                let at = pkg.location(o.span).unwrap_or_else(|| "<generated>".into());
-                text.push_str(&format!("G{} {} {} {} {}\n", goal.number, o.id, o.class.as_str(), at, goal.digest));
-                reporter.record(
-                    "obligation",
-                    json!({ "number": goal.number, "id": o.id, "class": o.class.as_str(), "span": pkg.location(o.span), "goal": goal.digest.to_string(), "claim": o.description, "depends_on": o.depends_on }),
-                );
-            }
-            reporter.status("Ukehi", format!("generated {} obligations (definitions {}); ledger: {} entries", g.obligations.len(), g.bundle.definitions_digest, g.obligations.ledger.len()));
-            if format == Format::Human {
-                print_out(&text)
-            } else {
-                SUCCESS
+            let goals = g.obligations.list.iter().zip(&g.bundle.goal_names);
+            let summary = format!("generated {} obligations (definitions {}); ledger: {} entries", g.obligations.len(), g.bundle.definitions_digest, g.obligations.ledger.len());
+            // The human status precedes stdout. In JSON it follows the goal records.
+            match format {
+                Format::Human => {
+                    reporter.status("Ukehi", summary);
+                    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+                    for (o, goal) in goals {
+                        let at = pkg.location(o.span);
+                        if writeln!(out, "G{} {} {} {} {}", goal.number, o.id, o.class.as_str(), at.as_deref().unwrap_or("<generated>"), goal.digest).is_err() {
+                            return FAILURE;
+                        }
+                    }
+                    if out.flush().is_err() { FAILURE } else { SUCCESS }
+                }
+                Format::Json => {
+                    for (o, goal) in goals {
+                        reporter.record(
+                            "obligation",
+                            json!({ "number": goal.number, "id": o.id, "class": o.class.as_str(), "span": pkg.location(o.span), "goal": goal.digest, "claim": o.description, "depends_on": o.depends_on }),
+                        );
+                    }
+                    reporter.status("Ukehi", summary);
+                    SUCCESS
+                }
             }
         }
         _ => usage("unknown command"),

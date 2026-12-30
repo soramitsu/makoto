@@ -1,0 +1,334 @@
+// Dispatch scratch is private to one guard. Bind the two cells to
+// the physical clause, then check ownership through model shutdown.
+use std::byte_fields::line;
+use std::byte_fields::prefixed_digits;
+use std::byte_fields::prefixed_identifier;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pattern::full_match;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::source_text::find_last;
+use std::source_text::unique;
+use std::template::render_one;
+use std::json_value::array_offsets;
+
+fn refuse(message: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+// Every new pair occupies consecutive positions in clause order.
+// Repeated references have to look up those same two positions.
+fn clause(names: &mut Pool, out: &mut Writer, text: &[u8], tag: u64) -> Option<()> uses alloc,io {
+    let base = size(&names);
+    if base > 2070 { return None; }
+    put(&mut out,b"[");
+    std::byte_writer::number(&mut out,tag);
+    let mut at = 0usize;
+    for i in 0usize..5 {
+        let hit = match prefixed_digits(&text,at,b"zghz3") {
+            None => { return refuse(b"unexpected dispatch scratch use"); },
+            Some(h) => h,
+        };
+        if hit.start >= hit.end || hit.end > text.len() { return None; }
+        let id = intern(&mut names,&text[hit.start..hit.end])?;
+        let expected = if i < 2 { base } else { base+1 };
+        if id != expected { return refuse(b"aliased dispatch scratch"); }
+        if i == 0 || i == 2 {
+            put(&mut out,b",\"");
+            put(&mut out,&text[hit.start..hit.end]);
+            put(&mut out,b"\"");
+        }
+        at = hit.end;
+    }
+    match prefixed_digits(&text,at,b"zghz3") {
+        Some(_) => { return refuse(b"unexpected dispatch scratch use"); },
+        None => {},
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn count_cells(text: &[u8]) -> Option<usize> {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    while at < text.len()
+        invariant n <= at && at <= text.len()
+        decreases text.len()-at
+    {
+        let hit = match prefixed_digits(&text,at,b"zghz3") { Some(h) => h, None => { break; }, };
+        if hit.end <= at || hit.end > text.len() { return None; }
+        n += 1;
+        at = hit.end;
+    }
+    Some(n)
+}
+
+fn group_rows(names: &mut Pool, body: &[u8], group: &[u8], doc: &[u8], current: bool)
+    -> Option<Vec<u8>> uses alloc,io
+{
+    let flow = dispatch::cases(&body,&group,current)?;
+    let tags = array_offsets(&doc,std::json::field(&doc,0,&group))?;
+    if tags.len() != flow.rows.len() || tags.len() > 575 { return None; }
+    let uses_expected = tags.len()*5;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..tags.len() {
+        if i >= tags.len() || i >= flow.rows.len() { return None; }
+        let a = flow.rows[i][0];
+        let b = flow.rows[i][1];
+        if a >= b || b > body.len() { return None; }
+        let tag = std::json_value::unsigned(&doc,std::json::item(&doc,tags[i],0))?;
+        if i != 0 { put(&mut out,b","); }
+        clause(&mut names,&mut out,&body[a..b],tag)?;
+    }
+    // The ranges returned by cases are disjoint. Any further use is
+    // outside the guards, even if it occurs in a fallback or a comment.
+    if count_cells(&body)? != uses_expected {
+        eprint_bytes(b"unaccounted dispatch scratch\n");
+        return None;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// A managed variable is created in declaration order and destroyed
+// in reverse declaration order. That order can differ from guard order.
+fn declarations(names: &Pool, base: usize, decl: &[u8]) -> Option<Vec<[usize;4]>> uses alloc {
+    let mut spans: Vec<[usize;4]> = vec_new();
+    let mut seen = pool();
+    let mut pos = 0usize;
+    while pos < decl.len()
+        decreases decl.len()-pos
+    {
+        let row = line(&decl,pos)?;
+        if row.end <= pos || row.end >= decl.len() || row.next <= pos || decl[row.end-1] != 59 { return None; }
+        let hit = prefixed_digits(&decl[pos..row.end],0,b"zghz3")?;
+        if hit.start < 2 || hit.end != row.end-pos-1 || hit.start >= hit.end { return None; }
+        let a = pos+hit.start;
+        let b = row.end-1;
+        if a >= b || decl[a-1] != 32 { return None; }
+        let kind = if std::bytes::starts_with(&decl[pos..a-1],b"struct ") { pos+7 } else { pos };
+        if kind >= a-1 { return None; }
+        if !equal(&decl[kind..a-1],b"sail_int") && !equal(&decl[kind..a-1],b"lbits") &&
+           !equal(&decl[kind..a-1],b"zFaultRecord") && !equal(&decl[kind..a-1],b"zAddressDescriptor") { return None; }
+        let index = locate(&names,&decl[a..b])?;
+        let local = intern(&mut seen,&decl[a..b])?;
+        if index < base || local != spans.len() { return None; }
+        let room = vec_try_reserve(&mut spans,1);
+        if !room { return None; }
+        vec_push(&mut spans,[kind,a-1,a,b]);
+        pos = row.next;
+    }
+    let total = size(&names);
+    if total < base || spans.len() != total-base { return None; }
+    Some(spans)
+}
+
+fn lifetime(text: &[u8], name: &[u8], decl: &[u8], spans: &[[usize;4]], init: bool)
+    -> Option<()> uses alloc,io
+{
+    let mut out = writer();
+    if init { put(&mut out,b"void startup_"); } else { put(&mut out,b"void finish_"); }
+    put(&mut out,&name);
+    put(&mut out,b"(void) { ");
+    for i in 0usize..spans.len() {
+        let j = if init { i } else { spans.len()-i-1 };
+        if j >= spans.len() { return None; }
+        let s = spans[j];
+        if s[0] >= s[1] || s[1] >= s[2] || s[2] >= s[3] || s[3] > decl.len() { return None; }
+        if init { put(&mut out,b"CREATE("); } else { put(&mut out,b"KILL("); }
+        put(&mut out,&decl[s[0]..s[1]]);
+        put(&mut out,b")(&");
+        put(&mut out,&decl[s[2]..s[3]]);
+        put(&mut out,b"); ");
+    }
+    put(&mut out,b"}");
+    let expected = finish(out)?;
+    let actual = std::source_text::words(&text)?;
+    if !equal(&actual,&expected) {
+        eprint_bytes(b"wrong lifetime for ");
+        return refuse(&name);
+    }
+    Some(())
+}
+
+fn region(names: &Pool, base: usize, model: &[u8], start: usize, end: usize, name: &[u8])
+    -> Option<()> uses alloc,io
+{
+    if start >= end || end > model.len() { return None; }
+    let marker = render_one(b"\n\nvoid startup_@0@(void)\n{",&name)?;
+    let begin = find_last(&model[0..start],&marker);
+    if begin >= start { return None; }
+    let gap = find_last(&model[0..begin],b"\n\n");
+    if gap >= begin || begin-gap < 3 { return None; }
+    let spans = declarations(&names,base,&model[gap+2..begin+1])?;
+    let started = find(&model,b"\n}",begin);
+    let stopped = find(&model,b"\n}",end);
+    if started < begin || started >= start || start-started < 2 ||
+       stopped < end || stopped >= model.len() || model.len()-stopped < 2 { return None; }
+    lifetime(&model[begin..started+2],&name,&model[gap+2..begin+1],&spans,true)?;
+    lifetime(&model[end..stopped+2],&name,&model[gap+2..begin+1],&spans,false)?;
+    // Some routines insert tuple definitions before the body.
+    if count_cells(&model[started+2..start])? != 0 { return refuse(b"unexpected dispatch scratch lifetime"); }
+    Some(())
+}
+
+// Scan the selected names again over the *whole* translation unit.
+// Every cell has a declaration, CREATE and KILL plus the two or three
+// guard references. Each hook has one definition and one direct call.
+fn census(text: &[u8], names: &Pool, prefix: &[u8], scratch: bool) -> Option<()> uses alloc,io {
+    let mut counts = std::bytes::repeat(0,size(&names))?;
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let next = if scratch { prefixed_digits(&text,pos,&prefix) }
+                   else { prefixed_identifier(&text,pos,&prefix) };
+        let hit = match next { Some(h) => h, None => { break; }, };
+        if hit.end <= pos || hit.end > text.len() || hit.start >= hit.end { return None; }
+        let mut a = hit.start;
+        if !scratch {
+            if prefix.len() == 0 || prefix.len() >= hit.end-a { return None; }
+            a += prefix.len()-1;
+        }
+        if a >= hit.end { return None; }
+        match locate(&names,&text[a..hit.end]) {
+            None => {},
+            Some(i) => {
+                if i >= counts.len() || counts[i] >= 6 { return refuse(b"nonlocal dispatch scratch"); }
+                counts[i] += 1;
+            },
+        }
+        pos = hit.end;
+    }
+    for i in 0usize..counts.len() {
+        let expected = if scratch { if i%2 == 0 { 5u8 } else { 6u8 } } else { 2u8 };
+        if i >= counts.len() || counts[i] != expected { return refuse(b"nonlocal dispatch scratch"); }
+    }
+    Some(())
+}
+
+fn before_calls(lead: &[u8], init: bool) -> Option<()> uses alloc,io {
+    if init {
+        if !equal(&lead,b"  setup_rts();\n  current_exception = sail_new(struct zexception);\n  CREATE(zexception)(current_exception);\n  throw_location = sail_new(sail_string);\n  CREATE(sail_string)(throw_location);\n") {
+            return refuse(b"unexpected init prefix");
+        }
+        return Some(());
+    }
+    let mut pos = 0usize;
+    while pos < lead.len()
+        decreases lead.len()-pos
+    {
+        let row = line(&lead,pos)?;
+        if row.end < pos || row.end > lead.len() || row.next <= pos { return None; }
+        match full_match(&lead[pos..row.end],b"  kill_letbind_@d@();") {
+            Some(_) => {},
+            None => {
+                let parts = full_match(&lead[pos..row.end],b"  KILL(@w@)(&@w@);")?;
+            },
+        }
+        pos = row.next;
+    }
+    Some(())
+}
+
+fn hooks(model: &[u8], names: &Pool, init: bool) -> Option<()> uses alloc,io {
+    let header = if init { b"\nvoid model_init(void)\n{\n" } else { b"\nvoid model_fini(void)\n{\n" };
+    let prefix = if init { std::bytes::copy(b"  startup_")? } else { std::bytes::copy(b"  finish_")? };
+    let binding = if init { std::bytes::copy(b"\n  create_letbind_72();\n")? } else { std::bytes::copy(b"\n  kill_letbind_72();\n")? };
+    if !unique(&model,&header) { return refuse(b"ambiguous model lifetime"); }
+    let begin = find(&model,&header,0);
+    if begin >= model.len() || header.len() > model.len()-begin { return None; }
+    let a = begin+header.len();
+    let b = find(&model,b"\n}",a);
+    if a >= b || b >= model.len() { return None; }
+    let body = std::bytes::copy(&model[a..b])?;
+    let first = find(&body,&prefix,0);
+    let last = find_last(&body,&prefix);
+    if first > last || last >= body.len() { return None; }
+    before_calls(&body[0..first],init)?;
+    let end = find(&body,b"\n",last);
+    if end >= body.len() || end <= last { return None; }
+    let pattern = concat(&prefix,b"z@w@();")?;
+    let mut seen = pool();
+    let mut pos = first;
+    while pos < end
+        invariant end <= body.len()
+        decreases end-pos
+    {
+        let row = line(&body[0..end],pos)?;
+        if row.end <= pos || row.end > end || row.next <= pos || row.end-pos <= 3 ||
+           prefix.len() >= row.end-pos-3 { return None; }
+        let fields = full_match(&body[pos..row.end],&pattern)?;
+        let x = pos+prefix.len();
+        let y = row.end-3;
+        if x >= y { return None; }
+        match locate(&names,&body[x..y]) {
+            None => {},
+            Some(_) => {
+                let n = size(&seen);
+                let id = intern(&mut seen,&body[x..y])?;
+                if id != n { return refuse(b"wrong model hook count"); }
+            },
+        }
+        pos = row.next;
+    }
+    if size(&seen) != size(&names) { return refuse(b"wrong model hook count"); }
+    if !unique(&body,&binding) { return refuse(b"missing MAX_VL hook"); }
+    let suffix = if init { std::bytes::copy(b"startup_z")? } else { std::bytes::copy(b"finish_z")? };
+    census(&model,&names,&suffix,false)
+}
+
+pub fn slots(model: &[u8], tables: &[u8], current: bool) -> Option<Vec<u8>> {
+    if model.len() == 0 { return None; }
+    let doc = std::json_object::checked(&tables)?;
+    let groups = fields::groups()?;
+    let keys = std::json_value::member_offsets(&groups,0)?;
+    let mut list = writer();
+    let mut routines = pool();
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let group = std::json_value::string(&groups,keys[i].key)?;
+        let name = concat(b"z__DecodeA64_",&group)?;
+        let index = intern(&mut routines,&name)?;
+        if i != index { return None; }
+        if i > 0 { put(&mut list,b" "); }
+        put(&mut list,&name);
+    }
+    let wanted = finish(list)?;
+    let spans = std::c_tokens::selected_definitions(&model,b"z",&wanted)?;
+    if spans.len() != 6 || spans.len() != keys.len() { return None; }
+    let mut names = pool();
+    let mut result_rows: Vec<u8> = vec_new();
+    for i in 0usize..keys.len() {
+        if i >= keys.len() || i >= spans.len() { return None; }
+        let group = std::json_value::string(&groups,keys[i].key)?;
+        let name = std::byte_pool::entry(&routines,i)?;
+        let a = spans[i][0];
+        let b = spans[i][1];
+        if a >= b || b > model.len() { return None; }
+        let base = size(&names);
+        let rows = group_rows(&mut names,&model[a..b],&group,&doc,current)?;
+        region(&names,base,&model,a,b,&name)?;
+        std::json_members::add(&mut result_rows,&group,&rows,false)?;
+    }
+    if size(&names) != 2072 { return None; }
+    hooks(&model,&routines,true)?;
+    hooks(&model,&routines,false)?;
+    census(&model,&names,b"zghz3",true)?;
+    let object = std::json_members::object(&result_rows)?;
+    let data = concat(&object,b"\n")?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

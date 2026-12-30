@@ -12,7 +12,7 @@ the named theorems in all nine groups. Unexpected output fails the
 run. The production caller checks the report digest separately.
 
 For the [archived run](../memory-calls.md), the `plan` command gives
-[memory_calls.py](../memory_calls.py) three program changes and two
+[the native archive reader](../memory_archive/README.md) three program changes and two
 theorem edits. The observer also exercises byte changes, the module
 closure and local cache, and missing or noisy reports. The `controls`
 command checks the twelve rejection reasons in order. This run

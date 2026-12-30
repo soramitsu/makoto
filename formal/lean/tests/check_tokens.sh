@@ -65,6 +65,8 @@ while IFS='|' read -r path reviewed; do
     reject "$path" "$p"
 done <<'END'
 audit/S1/DataErasedSafety.mkt|k_partial fn retry(x: u32) -> u32
+audit/S1/frame_passes.sh|args+=(--k_extern "$name=${files[0]}")
+audit/S1/frame_passes.sh|-L "dependency=$deps" "${args[@]}" --k_extern "makoto_interp=$dst/libmakoto_interp.rlib" \
 audit/NativeProof/countdown_projection.rs|if !matches!(&t,Term::App(h,args) if **h==Term::Const("core-k_opaque") && args.len()==arity) {
 audit/S1/raw_data.rs|f.k_partial().public();
 audit/S1/raw_observe.rs|f.k_partial();

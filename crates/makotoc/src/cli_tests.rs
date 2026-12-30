@@ -3,6 +3,33 @@ use serde_json::Value;
 use std::fs;
 
 #[test]
+fn obligation_records_match_the_human_listing_in_goal_order() {
+    let tmp = Scratch::new();
+    word(&tmp.0);
+    let (text, status) = streams(&tmp.0, &["obligations"], 0);
+    let (json, _) = streams(&tmp.0, &["--message-format", "json", "obligations"], 0);
+    let records: Vec<Value> = json.lines().filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    let summary = records.last().unwrap();
+    assert_eq!(summary["kind"], "status");
+    assert_eq!(summary["component"], "Ukehi");
+    assert!(status.contains(summary["message"].as_str().unwrap()));
+    let mut expected = String::new();
+    for row in records.iter().filter(|row| row["kind"] == "obligation") {
+        use std::fmt::Write;
+        writeln!(
+            expected, "G{} {} {} {} {}",
+            row["number"], row["id"].as_str().unwrap(), row["class"].as_str().unwrap(),
+            row["span"].as_str().unwrap_or("<generated>"), row["goal"].as_str().unwrap(),
+        ).unwrap();
+    }
+    assert!(!expected.is_empty());
+    // The re-executed unit binary prints its harness banner first.
+    assert!(text.ends_with(&expected), "{text}");
+    assert!(!json.lines().any(|line| line.starts_with('G')));
+}
+
+#[test]
 fn paired_c_output_agrees_with_the_separate_header_and_source() {
     let tmp = Scratch::new();
     word(&tmp.0);

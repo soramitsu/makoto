@@ -26,15 +26,19 @@ The caller supplies the checked parent objects. Their proof and the
 review of the released Windows inputs remain separate prerequisites.
 
 The [join comparison](../../lean/audit/S1/validator_join.sh) uses the same
-checked directory. The [Makoto driver](src/flow.mkt) selects seven
-modules and 36 named conclusions, checks the staged Rust test digest,
-and prepares 4,225 joins of 65 optional states and 48 branch traces.
+checked directory. The [Makoto driver](src/flow.mkt) selects 21 proof
+modules and 85 named conclusions and checks the staged Rust test digest.
 The [private Rust test](../../lean/audit/S1/validator_join.rs) recomputes
-each join and executes each branch with the validator. It receives only
-the rows. The driver checks both the success transcript and the locations
-of seven join and four branch mismatches.
+4,225 joins of 65 optional states, 48 branch traces and six nested
+verdicts. It also validates each of the 15 original Windows programs
+and compares the initial state and each outer statement exit of the
+71 selected bodies with the [Lean trace](../../lean/audit/S1/ValidatorBridgeJoinTraceProbe.lean).
+The 835 observations include the package, slot, position and all five
+fields of each live state. Echo slots 7, 10 and 14 remain outside this
+comparison.
 
-The portable test uses the two compressed Lean probe transcripts. The
-digests cover the original module order, theorem list, both input streams
-and all eleven changed streams. Run the full comparison above to check
-the current validator and Lean definitions.
+The portable test checks the module order, theorem list, four compressed
+Lean tables, two selection reports and 16 changed streams. The full
+comparison above runs the Rust validator, checks every original answer
+and locates seven join, four branch, one nested and four Windows
+mismatches.

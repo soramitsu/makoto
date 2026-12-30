@@ -91,8 +91,8 @@ the full packet commands and remaining assumptions.
 
 The [scalar inputs](scalars.json) name the seven abstract helpers,
 eight register definitions, and six additional generated C definitions.
-The [scalar host](../concrete_scalar.py) authenticates and hashes the
-original bodies. It still uses the separate [addition reader](../a32_reader)
+The [scalar host](../integrated_proof.py) authenticates and hashes the
+original bodies with `--run-scalars`. It uses the separate [addition reader](../a32_reader)
 to bind the 32-bit addition and NZCV equations.
 
 * `scalar-source NAMES BASE` binds every Sail helper to one declaration.

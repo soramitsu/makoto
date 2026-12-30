@@ -1,0 +1,392 @@
+// Rebuild a payment study from the independent clock and CPU observers,
+// two checked caller packets, and the reports of the fresh proof tools.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::member_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same_encoded;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::json_string::encode;
+use std::sha256::hex;
+use std::template::render_two;
+use std::template::render_three;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn load(work: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&work,&name)?;
+    match std::file_snapshot::read(&file,67108864) { Ok(d) => Some(d), Err(_) => None, }
+}
+
+fn doc(work: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = load(&work,&name)?;
+    std::json_object::checked(&data)
+}
+
+fn take(data: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    encoded(&data,field(&data,0,&name))
+}
+
+fn text_field(data: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&data,field(&data,0,&name))
+}
+
+fn hex_item(data: &[u8], p: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    let value = string(&data,item(&data,p,i))?;
+    std::hex::decode(&value)
+}
+
+fn prior(variant: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&variant,b"payment-first") { return copy(b"valid-first"); }
+    if equal(&variant,b"residual") { return copy(b"payment-first"); }
+    if equal(&variant,b"leading") { return copy(b"residual"); }
+    if equal(&variant,b"collected") { return copy(b"leading"); }
+    None
+}
+
+fn image(work: &[u8], variant: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let pins = doc(&work,b"study.json")?;
+    string(&pins,field(&pins,field(&pins,0,b"images"),&variant))
+}
+
+fn tools(work: &[u8], variant: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let pins = doc(&work,b"study.json")?;
+    let expected = take(&pins,b"tools")?;
+    let files = member_offsets(&expected,0)?;
+    let folder = path(&work,b"tools")?;
+    if files.len() != 2 || field(&expected,0,b"kamotsu") >= expected.len()
+        || field(&expected,0,b"makotoc") >= expected.len()
+        || !std::file_manifest::verify(&folder,&expected,true,1099511627776) { return None; }
+    let parent = prior(&variant)?;
+    concat(&parent,b"\n")
+}
+
+fn options(work: &[u8], key: &[u8]) -> Option<bool> uses alloc,fs {
+    let flags = doc(&work,b"options")?;
+    std::json_value::boolean(&flags,field(&flags,0,&key))
+}
+
+fn clock(work: &[u8], previous: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let data = if previous { doc(&work,b"previous")? } else { doc(&work,b"observed")? };
+    if !previous && options(&work,b"repeat")? {
+        return encoded(&data,item(&data,field(&data,0,b"archives"),0));
+    }
+    take(&data,b"report")
+}
+
+fn measurement(report: &[u8], kind: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&report,field(&report,field(&report,0,b"images"),&kind))
+}
+
+fn fixture(work: &[u8], variant: &[u8], previous: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let row = clock(&work,previous)?;
+    let expected = if previous { image(&work,b"valid-first")? } else { image(&work,&variant)? };
+    let actual = measurement(&row,b"chain")?;
+    if !equal(&actual,&expected) { return None; }
+    let digest = encode(&actual)?;
+    let batch = take(&row,b"batch")?;
+    render_two(b"[\"caller\",@0@,@1@,544]",&digest,&batch)
+}
+
+fn batch(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let folder = path(&work,b"chain")?;
+    let symbols = doc(&folder,b"current.code")?;
+    let body = hex_item(&symbols,item(&symbols,0,1),1)?;
+    let digest = hex(&body);
+    let benchmark = clock(&work,false)?;
+    let measured = text_field(&benchmark,b"batch")?;
+    if body.len() != 3956 || !equal(&digest,&measured) { return None; }
+    Some(body)
+}
+
+fn linked(work: &[u8], current: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let earlier = doc(&work,b"previous.packet")?;
+    for i in 0usize..3usize {
+        if !same_encoded(&earlier,item(&earlier,0,i),&current,item(&current,0,i)) { return None; }
+    }
+    let a = unsigned(&earlier,item(&earlier,0,3))?;
+    let b = unsigned(&current,item(&current,0,3))?;
+    let x = hex_item(&earlier,0,4)?;
+    let y = hex_item(&current,0,4)?;
+    if b > u64::MAX-76 || a != b+76 || x.len() != 1124 || y.len() != 1124 ||
+        !equal(&x[0..1120],&y[0..1120]) || !same_encoded(&earlier,item(&earlier,0,5),&current,item(&current,0,5)) {
+        return None;
+    }
+    let bridge = hex_item(&current,0,5)?;
+    if bridge.len() != 308 { return None; }
+    let kernel = clock(&work,false)?;
+    let image_id = measurement(&kernel,b"chain")?;
+    let adapter = hex(&bridge);
+    let closure = hex(&y);
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"first",&current,item(&current,0,0))?;
+    add_value(&mut fields,b"adapter",&current,item(&current,0,1))?;
+    add_value(&mut fields,b"batch",&current,item(&current,0,2))?;
+    add_unsigned(&mut fields,b"panic",b)?;
+    add(&mut fields,b"closure_sha256",&closure,true)?;
+    add(&mut fields,b"adapter_sha256",&adapter,true)?;
+    add_value(&mut fields,b"batch_sha256",&kernel,field(&kernel,0,b"batch"))?;
+    add(&mut fields,b"image_sha256",&image_id,true)?;
+    object(&fields)
+}
+
+fn caller(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let x = doc(&work,b"previous.project")?;
+    let y = doc(&work,b"current.project")?;
+    if !is_value(&x,field(&x,0,b"frame_bytes"),b"160")
+        || !is_value(&y,field(&y,0,b"frame_bytes"),b"160") { return None; }
+    let previous = doc(&work,b"previous.controls")?;
+    let current = doc(&work,b"current.controls")?;
+    let mut controls: Vec<u8> = vec_new();
+    add(&mut controls,b"adaptive-matched/chain",&previous,false)?;
+    add(&mut controls,b"faster-chain",&current,false)?;
+    let validated = object(&controls)?;
+    let packet = doc(&work,b"current.packet")?;
+    let call = linked(&work,&packet)?;
+    let lean = doc(&work,b"lean")?;
+    let mut fields: Vec<u8> = vec_new();
+    add_unsigned(&mut fields,b"stack_bytes",880)?;
+    add(&mut fields,b"controls",&validated,false)?;
+    add(&mut fields,b"linked",&call,false)?;
+    add(&mut fields,b"lean",&lean,false)?;
+    object(&fields)
+}
+
+struct Region {
+    base: u64,
+    offset: u64,
+    entry: u64,
+    bytes: Vec<u8>,
+}
+
+fn region(folder: &[u8], side: &[u8], pin: &[u8], chain: bool) -> Option<Region> uses alloc,fs {
+    let snapshot = concat(&side,b".measure")?;
+    let layout = concat(&side,b".index")?;
+    let symbols = concat(&side,b".code")?;
+    let expected = concat(&side,b".pin")?;
+    let data = load(&folder,&snapshot)?;
+    let index = doc(&folder,&layout)?;
+    let code = doc(&folder,&symbols)?;
+    let checks = doc(&folder,&expected)?;
+    let identity = text_field(&checks,b"image")?;
+    let digest = hex(&data);
+    if !equal(&digest,&identity) || (chain && !equal(&identity,&pin)) { return None; }
+    let text = unsigned(&index,field(&index,0,b"text"))?;
+    let row = item(&index,field(&index,0,b"sections"),text as usize);
+    let section = std::json_matrix::unsigned_row(&index,row,6)?;
+    if section.len() != 6 || section[5] != 1 { return None; }
+    let base = section[2];
+    let size = section[3];
+    let offset = section[4];
+    if offset > data.len() as u64 || size > data.len() as u64-offset { return None; }
+    let begin = offset as usize;
+    let stop = (offset+size) as usize;
+    if begin > stop || stop > data.len() { return None; }
+    let bytes = copy(&data[begin..stop])?;
+    let measured = text_field(&checks,b"text")?;
+    let hash = hex(&bytes);
+    if !equal(&measured,&hash) { return None; }
+    let entry = unsigned(&code,item(&code,item(&code,0,1),0))?;
+    Some(Region { base:base, offset:offset, entry:entry, bytes:bytes })
+}
+
+fn rust(folder: &[u8], side: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let name = concat(&side,b".code")?;
+    let before = doc(&folder,&name)?;
+    let after = doc(&folder,b"current.code")?;
+    let a = item(&before,0,0);
+    let b = item(&after,0,0);
+    if !same_encoded(&before,item(&before,a,0),&after,item(&after,b,0)) { return None; }
+    let x = hex_item(&before,a,1)?;
+    let y = hex_item(&after,b,1)?;
+    if equal(&side,b"previous") { return text::rust(&x,&y); }
+    if x.len() != 4404 || !equal(&x,&y) { return None; }
+    Some(y)
+}
+
+fn compare(work: &[u8], variant: &[u8], kind: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let folder = path(&work,&kind)?;
+    let same = rust(&folder,b"other")?;
+    let parent = prior(&variant)?;
+    let from = image(&work,&parent)?;
+    let to = image(&work,&variant)?;
+    let chain = equal(&kind,b"chain");
+    let a = region(&folder,b"other",&from,chain)?;
+    let b = region(&folder,b"current",&to,chain)?;
+    if a.base != b.base || a.offset != b.offset || a.entry != b.entry || a.entry < a.base { return None; }
+    let report = text::compare(&variant,&a.bytes,&b.bytes,(a.entry-a.base) as usize)?;
+    let hash = hex(&same);
+    let observed = doc(&folder,b"current.pin")?;
+    let expected = text_field(&observed,b"rust")?;
+    if !equal(&hash,&expected) { return None; }
+    let value = encode(&hash)?;
+    std::json_edit::set_member(&report,0,b"rust_sha256",&value)
+}
+
+fn relink(work: &[u8], kind: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let folder = path(&work,&kind)?;
+    let edits = rust(&folder,b"previous")?;
+    let rebuilt = doc(&folder,b"relink")?;
+    let observed = clock(&work,false)?;
+    let actual = text_field(&rebuilt,b"image_sha256")?;
+    let expected = measurement(&observed,&kind)?;
+    if !equal(&actual,&expected) || !same_encoded(&rebuilt,field(&rebuilt,0,b"function_sha256"),
+                                                     &observed,field(&observed,0,b"batch")) { return None; }
+    let data = load(&folder,b"current.measure")?;
+    let previous = load(&folder,b"previous.measure")?;
+    let earlier = clock(&work,true)?;
+    let reference = measurement(&earlier,&kind)?;
+    let current_hash = hex(&data);
+    let previous_hash = hex(&previous);
+    if !equal(&current_hash,&actual) || !equal(&previous_hash,&reference) { return None; }
+    std::json_edit::set_member(&rebuilt,0,b"rust_edits",&edits)
+}
+
+fn links(work: &[u8], variant: &[u8], mode: u8) -> Option<Vec<u8>> uses alloc,fs,io {
+    let mut fields: Vec<u8> = vec_new();
+    let kinds = b"[\"slices\",\"chain\"]";
+    for i in 0usize..2usize {
+        let kind = string(&kinds,item(&kinds,0,i))?;
+        let data = if mode == 0 { relink(&work,&kind)? }
+            else if mode == 1 { compare(&work,&variant,&kind)? }
+            else {
+                let folder = path(&work,&kind)?;
+                doc(&folder,b"repeat")?
+            };
+        add(&mut fields,&kind,&data,false)?;
+    }
+    object(&fields)
+}
+
+fn execution(fields: &mut Vec<u8>, work: &[u8], measured: &[u8]) -> Option<()> uses alloc,fs {
+    let data = doc(&work,b"symbolic")?;
+    let body = take(&data,b"batch")?;
+    let lrat = take(&data,b"lrat")?;
+    let paths = take(&body,b"paths")?;
+    let count = std::json_matrix::nested_unsigned_sum(&paths,0)?;
+    let raw = load(&work,b"body")?;
+    let hash = hex(&raw);
+    let observed = text_field(&body,b"sha256")?;
+    let expected = text_field(&measured,b"batch")?;
+    if !equal(&hash,&observed) || !equal(&observed,&expected)
+        || !is_value(&body,field(&body,0,b"frame_bytes"),b"544")
+        || unsigned(&lrat,field(&lrat,0,b"paths"))? != count { return None; }
+    add(&mut fields,b"batch",&body,false)?;
+    add(&mut fields,b"lrat",&lrat,false)?;
+    add_value(&mut fields,b"controls",&data,field(&data,0,b"controls"))?;
+    Some(())
+}
+
+fn direct(data: &[u8], variant: &[u8], chain: &[u8]) -> Option<()> uses alloc {
+    let keys = b"[\"release\",\"core_row\",\"batch\",\"lrat\"]";
+    let name = encode(&variant)?;
+    let pin = encode(&chain)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&data,field(&data,0,b"induction"))?;
+    put(&mut out,b",");
+    put(&mut out,&name);
+    for i in 0usize..4usize {
+        let key = string(&keys,item(&keys,0,i))?;
+        put(&mut out,b",");
+        put_json(&mut out,&data,field(&data,0,&key))?;
+    }
+    put(&mut out,b",");
+    put_json(&mut out,&data,field(&data,field(&data,0,b"caller"),b"linked"))?;
+    put(&mut out,b",");
+    put(&mut out,&pin);
+    put(&mut out,b"]");
+    let facts = finish(out)?;
+    if bindings::call(&facts)? != 0 { return None; }
+    Some(())
+}
+
+fn comparisons(fields: &mut Vec<u8>, work: &[u8], variant: &[u8], timing: &[u8]) -> Option<()> uses alloc,fs,io {
+    if options(&work,b"repeat")? {
+        let pair = doc(&work,b"observed")?;
+        let second = encoded(&pair,item(&pair,field(&pair,0,b"archives"),1))?;
+        let repeated = links(&work,&variant,2)?;
+        let packet = render_three(b"[@0@,@1@,@2@]",&timing,&second,&repeated)?;
+        if !bindings::repeated(&packet) { return None; }
+        add(&mut fields,b"paired_timing",&pair,false)?;
+        add(&mut fields,b"repeat_links",&repeated,false)?;
+    }
+    let parent = prior(&variant)?;
+    let payment = equal(&variant,b"payment-first");
+    if !payment {
+        let prior_receipt = doc(&work,b"parent")?;
+        let identity = take(&prior_receipt,b"ofuda")?;
+        let name = encode(&parent)?;
+        let earlier = render_two(b"{\"build\":@0@,\"ofuda\":@1@}",&name,&identity)?;
+        add(&mut fields,b"goals_from",&earlier,false)?;
+    }
+    if options(&work,b"compare")? {
+        if payment { return None; }
+        let key = if equal(&variant,b"residual") { copy(b"payment_first_comparison")? }
+            else if equal(&variant,b"leading") { copy(b"residual_comparison")? }
+            else { copy(b"leading_comparison")? };
+        let report = links(&work,&variant,1)?;
+        add(&mut fields,&key,&report,false)?;
+    } else if equal(&variant,b"leading") || equal(&variant,b"collected") { return None; }
+    Some(())
+}
+
+fn result_json(work: &[u8], variant: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let mut fields: Vec<u8> = vec_new();
+    let previous = clock(&work,true)?;
+    let current = clock(&work,false)?;
+    add(&mut fields,b"previous",&previous,false)?;
+    add(&mut fields,b"timing",&current,false)?;
+    let keys = b"[\"release\",\"goals\",\"core_row\",\"induction\",\"shared_core\",\"replay\"]";
+    for i in 0usize..6usize {
+        let key = string(&keys,item(&keys,0,i))?;
+        let value = doc(&work,&key)?;
+        add(&mut fields,&key,&value,false)?;
+    }
+    comparisons(&mut fields,&work,&variant,&current)?;
+    execution(&mut fields,&work,&current)?;
+    let call = caller(&work)?;
+    let rebuilt = links(&work,&variant,0)?;
+    add(&mut fields,b"caller",&call,false)?;
+    add(&mut fields,b"links",&rebuilt,false)?;
+    let all = object(&fields)?;
+    if options(&work,b"direct")? {
+        if equal(&variant,b"payment-first") { return None; }
+        let chain = image(&work,&variant)?;
+        direct(&all,&variant,&chain)?;
+    }
+    let pretty = std::json_text::indented(&all,2)?;
+    concat(&pretty,b"\n")
+}
+
+pub fn command(mode: &[u8], variant: &[u8], work: &[u8]) -> Option<Vec<u8>> {
+    if work.len() == 0 || variant.len() == 0 { return None; }
+    prior(&variant)?;
+    if equal(&mode,b"study-tools") { return tools(&work,&variant); }
+    if equal(&mode,b"study-previous") { return fixture(&work,&variant,true); }
+    if equal(&mode,b"study-current") { return fixture(&work,&variant,false); }
+    if equal(&mode,b"study-body") { return batch(&work); }
+    if equal(&mode,b"study-delta") {
+        let report = doc(&work,b"induction")?;
+        let expected = text_field(&report,b"delta_core")?;
+        std::makoto_digest::key(&expected)?;
+        return concat(&expected,b"\n");
+    }
+    if equal(&mode,b"study-report") { return result_json(&work,&variant); }
+    None
+}

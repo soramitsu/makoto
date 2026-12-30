@@ -36,6 +36,24 @@ test "$(digest refs)" = 06b77632e6df71ca30d3c34d9acd12b8f153ea6c30e5a73aefb6f4f7
 test "$(digest probes)" = 950ef5e6e2fc38dee04b5e8693f8bdc62f7eb13179db478164c57ed3e41c5ec8
 "$bin" reader-plan "$fixtures/inputs.json" >plan
 test "$(digest plan)" = a8398438a1dfd70deb35bd3498aaf5efcc963df069706216852c78c9ca6876c7
+for i in 0 1 2 3; do
+    jq -jr ".[$i]" refs >"src$i"
+done
+"$bin" helper-edits src0 src1 src2 src3 >edits
+test "$(digest edits)" = 633c75e7b3593ef616200e627bd6c79edab72809de95bd9d9489ecece613b6d2
+jq -e 'map(.[0]) == [0,0,1,2,2,3] and
+       ([.[1][1] | scan("goto end_block_exception_")] | length) == 2' edits >/dev/null
+for i in 0 1 2 3; do
+    mv "src$i" saved
+    : >"src$i"
+    reject 'missing helper edit' helper-edits src0 src1 src2 src3
+    mv saved "src$i"
+done
+reject 'different control emission' nofold refs
+if [ -n "${MAKOTO_NOFOLD_C:-}" ]; then
+    "$bin" nofold "$MAKOTO_NOFOLD_C" >profile
+    jq -e '.helpers == ["zZeros","zHaveFP16Ext"] and .cells == {"I":1214,"B":509}' profile >/dev/null
+fi
 impl=$fixtures/runtime.c
 header=$fixtures/header.h
 test "$("$bin" runtime "$impl" "$header")" = ok

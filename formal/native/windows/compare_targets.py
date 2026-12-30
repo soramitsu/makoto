@@ -112,24 +112,7 @@ def read_report(directory):
 
 def check_core(directory, report, peer=None):
     """Check the exact byte parameter shared by both targets' Validated proofs."""
-    cores = {}
-    for path, writers in (("diagnostics/CorePrograms.lean", False), ("writes/WriterPrograms.lean", True)):
-        expected = receipt.core_programs(directory, report["entries"], writers=writers).encode()
-        if (directory / path).read_bytes() != expected:
-            raise ValueError(f"Lean source terms differ from the released Core in {path}")
-        for name in receipt.core_plan(writers)["release"]:
-            raw = receipt.read_core(directory, report["entries"], name)
-            if peer is not None and peer.get(name) != raw:
-                raise ValueError(f"Windows targets disagree on {name} Core bytes")
-            cores[name] = raw
-            source = (directory / path).with_name(name.capitalize() + "Release.lean")
-            if source.read_bytes() != receipt.proof_source("release", name, raw).encode():
-                raise ValueError(f"changed Core byte correspondence theorem for {name}")
-    for name in receipt.core_plan(True)["names"]:
-        source = directory / "writes" / f"{name.capitalize()}Source.lean"
-        if source.read_bytes() != write_schedules.core_theorem(name).encode():
-            raise ValueError(f"changed Core correspondence theorem for {name}")
-    return cores
+    return receipt.core_links("check", directory, report["entries"], peer=peer)
 
 
 def recover(mode, source, message, **fields):
@@ -272,15 +255,14 @@ REPORT = "windows-qualification.json"
 
 def proof_claims(inputs, proofs, origins):
     """Submit only the conclusions of the already checked proof archives."""
-    if refine.FIXTURES != {k: release_bundle.COUNTS[k] for k in release_bundle.CONSOLE}:
-        raise ValueError("Windows proof inventory differs from the reviewed console releases")
     claims, reports = {}, {}
     cores = None
     for arch, origin in origins.items():
         directory = proofs / arch
         report, digest = read_report(directory)
-        if report["architecture"] != arch or report["provenance"] != origin:
-            raise ValueError(f"wrong Windows proof producer for {arch}")
+        inventory = dict(arch=arch, origin=origin, fixtures=refine.FIXTURES,
+                         counts=release_bundle.COUNTS, console=sorted(release_bundle.CONSOLE))
+        run_checker(QUALIFICATION, ["inputs"], [encoded(inventory), encoded(report)])
         refine.check_inventory(inputs / arch, origin == {"unsigned": True})
         check_bindings(inputs / arch, arch, report)
         cores, schedules = check_archive(directory, arch, report, digest, cores)

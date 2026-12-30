@@ -1,0 +1,235 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::template::render_one;
+use std::template::render_two;
+
+fn push(items: &mut Vec<usize>, offset: usize) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut items,1);
+    if !ok { return None; }
+    vec_push(&mut items,offset);
+    Some(())
+}
+
+// Stop at the requested node. Nested loops are checked separately inside
+// each outer loop. A call inside either loop contributes to its call list.
+fn nodes(doc: &[u8], pos: usize, tag: &[u8], out: &mut Vec<usize>, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 || pos >= doc.len() { return None; }
+    if doc[pos] != 91 { return Some(()); }
+    if is_value(&doc,item(&doc,pos,0),&tag) { return push(&mut out,pos); }
+    let parts = array_offsets(&doc,pos)?;
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        nodes(&doc,parts[i],&tag,&mut out,fuel-1)?;
+    }
+    Some(())
+}
+
+fn require(doc: &[u8], checks: &[usize], expected: &[u8], n: usize) -> Option<()> {
+    let mut total = 0usize;
+    for i in 0usize..checks.len() {
+        if i >= checks.len() { return None; }
+        if is_value(&doc,checks[i],&expected) {
+            if total >= n { return None; }
+            total += 1;
+        }
+    }
+    if total != n { return None; }
+    Some(())
+}
+
+fn restrictions(doc: &[u8], checks: &[usize], k: usize, signed: bool, id: &[u8], size: &[u8])
+    -> Option<()> uses alloc
+{
+    let amount = if signed {
+        render_one(b"[\"SInt\",[\"carry\",@0@,0]]",&id)?
+    } else {
+        render_one(b"[\"UInt\",[\"carry\",@0@,0]]",&id)?
+    };
+    let positive = render_two(b"[\"<=\",@0@,@1@]",&size,&amount)?;
+    if signed {
+        let negative = render_two(b"[\"<=\",@0@,[\"*\",-1,@1@]]",&size,&amount)?;
+        require(&doc,&checks,&negative,1)?;
+    }
+    if !signed || k == 0 { require(&doc,&checks,&positive,1)?; }
+    if k < 2 {
+        let high = render_one(b"[\"-\",[\"*\",@0@,8],1]",&size)?;
+        let slice = render_one(b"[\"andThen\",[\"<=\",0,@0@],[\"<\",@0@,8]]",&high)?;
+        require(&doc,&checks,&slice,2)?;
+        let n = if k == 0 && signed { 4usize } else { 3usize };
+        if checks.len() != n { return None; }
+    } else {
+        let width = render_one(b"[\">=\",[\"*\",@0@,8],0]",&size)?;
+        require(&doc,&checks,&width,1)?;
+        if k == 3 {
+            let low = render_one(b"[\"==\",[\"slice\",@0@,3,0],0]",&size)?;
+            require(&doc,&checks,&low,1)?;
+            if checks.len() != 3 { return None; }
+        } else if checks.len() != 2 { return None; }
+    }
+    Some(())
+}
+
+fn choice(doc: &[u8], calls: &[usize], k: usize) -> Option<Vec<u8>> uses alloc {
+    if calls.len() == 0 { return None; }
+    let name = item(&doc,calls[0],2);
+    if k < 2 {
+        if !is_value(&doc,name,b"\"zCPYSizzeChoice\"") { return None; }
+    } else {
+        if !is_value(&doc,name,b"\"zSETSizzeChoice\"") { return None; }
+        let args = array_offsets(&doc,item(&doc,calls[0],3))?;
+        if args.len() == 0 { return None; }
+        let final_arg = args[args.len()-1];
+        if k == 3 {
+            if !is_value(&doc,final_arg,b"16") { return None; }
+        } else if !is_value(&doc,final_arg,b"1") { return None; }
+    }
+    let id = encoded(&doc,item(&doc,calls[0],1))?;
+    render_one(b"[\"reply\",@0@]",&id)
+}
+
+fn variant(out: &mut Writer, doc: &[u8], pos: usize, k: usize, signed: bool)
+    -> Option<()> uses alloc
+{
+    let id = encoded(&doc,item(&doc,pos,1))?;
+    let body = item(&doc,pos,6);
+    let mut calls: Vec<usize> = vec_new();
+    nodes(&doc,body,b"\"call\"",&mut calls,256)?;
+    let size = choice(&doc,&calls,k)?;
+    let mut nested: Vec<usize> = vec_new();
+    nodes(&doc,body,b"\"loop\"",&mut nested,256)?;
+    if k == 3 {
+        let counter = render_one(b"[[\"DIV\",@0@,16]]",&size)?;
+        if nested.len() != 1 || !is_value(&doc,item(&doc,nested[0],5),&counter) { return None; }
+    } else if nested.len() != 0 { return None; }
+
+    let mut checks: Vec<usize> = vec_new();
+    let mut reads = 0usize;
+    let mut writes = 0usize;
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let name = item(&doc,calls[i],2);
+        let args = item(&doc,calls[i],3);
+        if is_value(&doc,name,b"\"assert\"") { push(&mut checks,item(&doc,args,0))?; }
+        let load = is_value(&doc,name,b"\"zMem_read\"");
+        if load || is_value(&doc,name,b"\"zMem_set\"") {
+            if !is_value(&doc,item(&doc,args,1),&size) || reads > 2 || writes > 2 { return None; }
+            if load { reads += 1; } else { writes += 1; }
+        }
+    }
+    let stores = if k == 0 { 2usize } else { 1usize };
+    let loads = if k >= 2 { 0usize } else { stores };
+    if reads != loads || writes != stores { return None; }
+    restrictions(&doc,&checks,k,signed,&id,&size)?;
+
+    put(&mut out,b"[");
+    put(&mut out,&id);
+    put(&mut out,b",");
+    put(&mut out,&size);
+    put(&mut out,b",[");
+    for i in 0usize..checks.len() {
+        if i >= checks.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,checks[i])?;
+    }
+    put(&mut out,b"],[");
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,item(&doc,calls[i],2))?;
+    }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+pub fn bind(doc: &[u8], operation: usize) -> Option<Vec<u8>> {
+    if operation >= 4 { return None; }
+    let mut found: Vec<usize> = vec_new();
+    nodes(&doc,0,b"\"loop\"",&mut found,256)?;
+    if found.len() != 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    variant(&mut out,&doc,found[0],operation,true)?;
+    put(&mut out,b",");
+    variant(&mut out,&doc,found[1],operation,false)?;
+    put(&mut out,b"]\n");
+    let raw = finish(out)?;
+    if raw.len() <= 2 { return None; }
+    Some(raw)
+}
+
+pub fn sites(plan: &[u8], doc: &[u8]) -> Option<Vec<u8>> {
+    let args = array_offsets(&doc,0)?;
+    if args.len() != 2 { return None; }
+    let params = array_offsets(&doc,args[0])?;
+    let rows = array_offsets(&doc,args[1])?;
+    let targets = array_offsets(&plan,field(&plan,0,b"targets"))?;
+    if params.len() != 4 || targets.len() != 4 { return None; }
+    for i in 0usize..4 {
+        if i >= params.len() || count(&doc,params[i])? != 5 { return None; }
+    }
+    let mut out = writer();
+    let mut n = 0usize;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let key = item(&doc,row,2);
+        let mut selected = false;
+        for j in 0usize..4 {
+            if j >= targets.len() { return None; }
+            if same_encoded(&doc,key,&plan,targets[j]) { selected = true; }
+        }
+        if selected {
+            if n >= 40 { return None; }
+            if n != 0 { put(&mut out,b","); }
+            n += 1;
+            put(&mut out,b"[");
+            number(&mut out,i as u64);
+            put(&mut out,b",");
+            put_json(&mut out,&doc,row)?;
+            put(&mut out,b"]");
+        }
+    }
+    if n != 40 { return None; }
+    put(&mut out,b"]\n");
+    let raw = finish(out)?;
+    if raw.len() <= 2 { return None; }
+    Some(raw)
+}
+
+pub fn calls(doc: &[u8]) -> Option<Vec<u8>> {
+    let programs = std::json_value::member_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..programs.len() {
+        if i >= programs.len() { return None; }
+        let mut found: Vec<usize> = vec_new();
+        nodes(&doc,programs[i].value,b"\"call\"",&mut found,256)?;
+        if i != 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,programs[i].key)?;
+        put(&mut out,b":[");
+        for j in 0usize..found.len() {
+            if j >= found.len() { return None; }
+            if j > 0 { put(&mut out,b","); }
+            put_json(&mut out,&doc,item(&doc,found[j],2))?;
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"}\n");
+    let raw = finish(out)?;
+    if raw.len() <= 1 { return None; }
+    Some(raw)
+}

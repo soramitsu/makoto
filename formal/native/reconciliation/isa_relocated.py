@@ -15,12 +15,11 @@ import z3 as z
 
 if __package__:
     from . import isa_runtime as rt, isa_sleigh as sl
-    from . import handler_binding, verify
+    from . import arm
 else:
-    import handler_binding
     import isa_runtime as rt
     import isa_sleigh as sl
-    import verify
+    import arm
 
 import core_binding
 
@@ -126,13 +125,23 @@ def sources_for(data, sites):
         if name not in sources:
             sources[name] = (table_source(sites) if name == "RelocatedTable" else
                              (HERE / (name + ".lean")).read_bytes())
-    handler_binding.preflight(data, sources)
+    # Check the order, contents and two generated modules before Lean.
+    inventory = [[name, type(raw) is bytes] for name, raw in sources.items()]
+    pairs = []
+    for name, raw in sources.items():
+        if name in PRINTS and name not in ("LinkedMachImage", "RelocatedTable"):
+            pairs.extend((raw, (HERE/(name+".lean")).read_bytes()))
+    core_binding.run_checker(rt.HANDLER, ["inventory"], [core_binding.encoded(inventory), *pairs])
+    _, bodies = rt.cross.image_regions(data)
+    core_binding.run_checker("reconciliation/image_fields", ["source"], [
+        sources["LinkedMachImage"], data, bodies["closure"], bodies["adapter"], bodies["batch"]])
+    core_binding.run_checker(rt.HANDLER, ["table"], [data, sources["RelocatedTable"]])
     return sources
 
 
 def prove(data, sites, out, lean_bin):
     out.mkdir()
-    return verify.prove_projection(sources_for(data, sites), out, lean_bin, prints=PRINTS)
+    return arm.prove_projection(sources_for(data, sites), out, lean_bin, prints=PRINTS)
 
 
 def fields(path, ops):
@@ -256,11 +265,11 @@ def inspect(data, sail_path, proof, cadical=None, mutations=False):
         import isa_layout as layout
 
     identity, regions = rt.cross.image_regions(data)
-    integrity = json.loads(handler_binding.run_checker("reconciliation/image_fields", ["verify"], [data]))
+    integrity = json.loads(core_binding.run_checker("reconciliation/image_fields", ["verify"], [data]))
     check(identity == integrity["image_sha256"], "image mismatch")
     code = {k: rt.cross.decode(raw, BASE+rt.cross.REGIONS[k][0]) for k, raw in regions.items()}
     prefix, entry = rt.handler_exit(data)
-    handler = handler_binding.audit(data, prefix, entry, mutations=mutations)
+    handler = rt.handler_report(data, prefix, entry, mutations=mutations)
     ops = extra(data)
     code.update(thunk=rt.thunk(data), handler=prefix, counter=ops)
     sites, tags = rows(data, code)

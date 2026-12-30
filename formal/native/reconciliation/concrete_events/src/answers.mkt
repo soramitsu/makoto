@@ -1,0 +1,358 @@
+use std::byte_fields::word;
+use std::byte_fields::text_line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_pool::ordered;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::decimal::parse_u64;
+
+struct Counters {
+    steps: u64,
+    calls: u64,
+    reads: u64,
+    writes: u64,
+}
+
+fn zero() -> Counters { Counters { steps:0, calls:0, reads:0, writes:0 } }
+
+fn total(a: u64, b: u64) -> Option<u64> {
+    if b > u64::MAX-a { return None; }
+    Some(a+b)
+}
+
+fn update(counts: &mut Counters, values: &Counters) -> Option<()> {
+    counts.steps = total(counts.steps,values.steps)?;
+    counts.calls = total(counts.calls,values.calls)?;
+    counts.reads = total(counts.reads,values.reads)?;
+    counts.writes = total(counts.writes,values.writes)?;
+    Some(())
+}
+
+fn totals(values: &Counters) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add_unsigned(&mut out,b"steps",values.steps)?;
+    add_unsigned(&mut out,b"calls",values.calls)?;
+    add_unsigned(&mut out,b"reads",values.reads)?;
+    add_unsigned(&mut out,b"writes",values.writes)?;
+    object(&out)
+}
+
+fn tag(token: &[u8]) -> Option<usize> {
+    if equal(&token,b"-1") { return Some(0); }
+    if equal(&token,b"1") { return Some(1); }
+    if equal(&token,b"6") { return Some(2); }
+    if equal(&token,b"7") { return Some(3); }
+    None
+}
+
+fn label(code: usize) -> Option<Vec<u8>> uses alloc {
+    if code == 0 { return copy(b"ok"); }
+    if code == 1 { return copy(b"Error_ExceptionTaken"); }
+    if code == 2 { return copy(b"Error_Undefined"); }
+    if code == 3 { return copy(b"Error_Unpredictable"); }
+    None
+}
+
+fn outcomes(counts: &[u64;4]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..4 {
+        if i >= 4 { return None; }
+        if counts[i] > 0 {
+            let name = label(i)?;
+            add_unsigned(&mut out,&name,counts[i])?;
+        }
+    }
+    object(&out)
+}
+
+fn result_code(event: &[u8]) -> Option<usize> {
+    let p = find(&event,b" end ",0);
+    if p >= event.len() { return None; }
+    let code = word(&event,p+5)?;
+    tag(&event[code.start..code.end])
+}
+
+struct Calls {
+    names: Pool,
+    hits: Vec<u64>,
+    faults: u64,
+}
+
+fn allowed(text: &[u8]) -> Option<Calls> uses alloc {
+    let mut names = pool();
+    let mut hits: Vec<u64> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let line = text_line(&text,p)?;
+        let id = intern(&mut names,&text[line.start..line.end])?;
+        if id != hits.len() { return None; }
+        let ok = vec_try_reserve(&mut hits,1);
+        if !ok { return None; }
+        vec_push(&mut hits,0);
+        p = line.next;
+    }
+    Some(Calls { names:names, hits:hits, faults:0 })
+}
+
+struct Helpers {
+    calls: u64,
+    last: Vec<u8>,
+}
+
+fn record(known: &mut Calls, row: &[u8], code: usize) -> Option<Helpers> uses alloc {
+    let mut p = 0usize;
+    let mut count = 0u64;
+    let mut last = 0usize;
+    while p < row.len()
+        decreases row.len()-p
+    {
+        let start = find(&row,b" call ",p);
+        if start >= row.len() { break; }
+        let name = word(&row,start+6)?;
+        let id = locate(&known.names,&row[name.start..name.end])?;
+        if id >= known.hits.len() { return None; }
+        known.hits[id] = total(known.hits[id],1)?;
+        count = total(count,1)?;
+        p = name.next;
+        last = id;
+    }
+    let pos = find(&row,b" fault ",0);
+    if pos == row.len() { return Some(Helpers { calls:count, last:copy(b"-")? }); }
+    if count == 0 || pos+7 > row.len() { return None; }
+    let value = word(&row,pos+7)?;
+    if tag(&row[value.start..value.end])? != code || find(&row,b" fault ",value.end) < row.len() {
+        return None;
+    }
+    known.faults = total(known.faults,1)?;
+    Some(Helpers { calls:count, last:entry(&known.names,last)? })
+}
+
+fn check(line: &[u8], i: usize, result_name: &[u8], last: &[u8]) -> Option<Counters> {
+    let row = word(&line,0)?;
+    let steps = word(&line,row.next)?;
+    let calls = word(&line,steps.next)?;
+    let reads = word(&line,calls.next)?;
+    let writes = word(&line,reads.next)?;
+    let name = word(&line,writes.next)?;
+    if parse_u64(&line[row.start..row.end])? != i as u64 ||
+        !equal(&line[name.start..name.end],&result_name) { return None; }
+    let mut at = name.end;
+    if last.len() > 0 {
+        let helper = word(&line,at)?;
+        if !equal(&line[helper.start..helper.end],&last) { return None; }
+        at = helper.end;
+    }
+    match word(&line,at) { Some(_) => { return None; }, None => {}, }
+    let cost = parse_u64(&line[steps.start..steps.end])?;
+    if cost == 0 { return None; }
+    Some(Counters { steps:cost, calls:parse_u64(&line[calls.start..calls.end])?,
+        reads:parse_u64(&line[reads.start..reads.end])?, writes:parse_u64(&line[writes.start..writes.end])? })
+}
+
+fn item(log: &mut Writer, id: usize, key: &[u8], values: &Counters, outcome: &[u8], last: &[u8])
+    -> Option<()> uses alloc
+{
+    let name = std::json_string::encode(&key)?;
+    let quoted = std::json_string::encode(&last)?;
+    if id > 0 { put(&mut log,b","); }
+    put(&mut log,b"["); put(&mut log,&name);
+    put(&mut log,b","); number(&mut log,(id/2090) as u64);
+    put(&mut log,b","); number(&mut log,values.steps);
+    put(&mut log,b","); number(&mut log,values.calls);
+    put(&mut log,b","); number(&mut log,values.reads);
+    put(&mut log,b","); number(&mut log,values.writes);
+    put(&mut log,b",\""); put(&mut log,&outcome);
+    put(&mut log,b"\","); put(&mut log,&quoted); put(&mut log,b"]");
+    Some(())
+}
+
+fn failure(row: &[u8], ordinal: usize) -> Option<()> {
+    let i = word(&row,0)?;
+    if parse_u64(&row[i.start..i.end])? != ordinal as u64 { return None; }
+    let mut p = i.next;
+    for k in 0usize..4 {
+        let field = word(&row,p)?;
+        p = field.next;
+    }
+    let status = word(&row,p)?;
+    if !equal(&row[status.start..status.end],b"FAILED") || find(&row,b"Failure(\"",0) == row.len() { return None; }
+    if find(&row,b" got ",0) < row.len() || find(&row,b"expected ",0) < row.len()
+        || find(&row,b"terminal ",0) < row.len() || find(&row,b"trailing events",0) < row.len() { return Some(()); }
+    None
+}
+
+fn rejected(actual: &[u8], offset: usize, independent: &[u8], start: usize) -> Option<Vec<u8>> uses alloc {
+    let mut p = offset;
+    for i in 0usize..2097 {
+        let line = text_line(&actual,p)?;
+        failure(&actual[line.start..line.end],4180+i)?;
+        p = line.next;
+    }
+    let reasons = b"[\"different R0\",\"different _Z\",\"terminal ok vs Error_ExceptionTaken\",\"different _Z\",\"different _PC\",\"different FPSR\"]";
+    let items = array_offsets(&reasons,0)?;
+    let mut q = start;
+    for j in 0usize..6 {
+        if j >= items.len() { return None; }
+        let reason = string(&reasons,items[j])?;
+        let id = std::decimal::digits(4180+j as u64)?;
+        let prefix = std::bytes::concat(&id,b" ")?;
+        let suffix = std::template::render_one(b" FAILED outcome Failure(\"@0@\")",&reason)?;
+        let line = text_line(&independent,q)?;
+        if !starts_with(&independent[line.start..line.end],&prefix)
+            || !ends_with(&independent[line.start..line.end],&suffix) { return None; }
+        q = line.next;
+    }
+    if p != actual.len() || q != independent.len() { return None; }
+    copy(&reasons)
+}
+
+fn modes(seeds: &[u8]) -> Option<Vec<u8>> uses alloc {
+    // The original dictionary used integer keys. Keep the numeric order
+    // through both enclosing objects, even when the IDs reach two digits.
+    let required = [0u64,1,2,4,5,6,8,9,12,13];
+    let mut fields: Vec<u8> = vec_new();
+    let mut p = 0usize;
+    for j in 0usize..10 {
+        if j >= 10 { return None; }
+        let row = text_line(&seeds,p)?;
+        if !ends_with(&seeds[row.start..row.end],b".")
+           || std::bytes::occurrences(&seeds[row.start..row.end],b" reg ") != 1329 { return None; }
+        let mode = word(&seeds,row.start)?;
+        if mode.end > row.end || parse_u64(&seeds[mode.start..mode.end])? != required[j] { return None; }
+        let key = std::decimal::digits(required[j])?;
+        let hash = std::sha256::hex(&seeds[row.start..row.end]);
+        add(&mut fields,&key,&hash,true)?;
+        p = row.next;
+    }
+    if p != seeds.len() { return None; }
+    std::json_members::ordered_object(&fields)
+}
+
+fn summarize(known: &Calls, histogram: &[u8], counts: &[u8], profile: &[u8], bank: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let ids = ordered(&known.names)?;
+    let mut called: Vec<u8> = vec_new();
+    let mut missed: Vec<u8> = vec_new();
+    let mut seen = 0u64;
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let id = ids[i];
+        if id >= known.hits.len() { return None; }
+        let name = entry(&known.names,id)?;
+        if known.hits[id] == 0 {
+            add(&mut missed,&name,b"null",false)?;
+        } else {
+            seen = total(seen,1)?;
+            add_unsigned(&mut called,&name,known.hits[id])?;
+        }
+    }
+    let calls = object(&called)?;
+    let absent = object(&missed)?;
+    let untouched = std::json_members::sorted_keys(&absent)?;
+    let mut out: Vec<u8> = vec_new();
+    add_unsigned(&mut out,b"cases",4180)?;
+    add(&mut out,b"controls",&histogram,false)?;
+    add(&mut out,b"helper_calls",&calls,false)?;
+    add_unsigned(&mut out,b"helper_faults",known.faults)?;
+    add(&mut out,b"independent",&bank,false)?;
+    add_unsigned(&mut out,b"observed_helpers",seen)?;
+    add_unsigned(&mut out,b"original_executions",8360)?;
+    add(&mut out,b"outcomes",&profile,false)?;
+    add_unsigned(&mut out,b"targets",2090)?;
+    add(&mut out,b"totals",&counts,false)?;
+    add(&mut out,b"untouched",&untouched,false)?;
+    std::json_members::ordered_object(&out)
+}
+
+fn endpoint(keys: &[u8], clean: &[u8;2090], initial: &[u8], memory: &[u8], bad: &[u8],
+            counts: &[u8], profile: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&keys,0)?;
+    let mut n = 0u64;
+    let mut missing: Vec<u8> = vec_new();
+    for i in 0usize..2090 {
+        if i >= names.len() || i >= 2090 { return None; }
+        if clean[i] == 0 {
+            let key = string(&keys,names[i])?;
+            add(&mut missing,&key,b"null",false)?;
+        } else { n = total(n,1)?; }
+    }
+    let absent = object(&missing)?;
+    let exceptions = std::json_members::sorted_keys(&absent)?;
+    let seeds = modes(&initial)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"controls",&bad,false)?;
+    add(&mut out,b"counts",&counts,false)?;
+    add(&mut out,b"exception_only",&exceptions,false)?;
+    add(&mut out,b"initial",&seeds,false)?;
+    add(&mut out,b"memory",&memory,false)?;
+    add_unsigned(&mut out,b"normal_targets",n)?;
+    add(&mut out,b"outcomes",&profile,false)?;
+    std::json_members::ordered_object(&out)
+}
+
+pub fn compare(keys: &[u8], helpers: &[u8], suite: &[u8], actual: &[u8], independent: &[u8],
+               initial: &[u8], memory: &[u8]) -> Option<Report> {
+    if suite.len() == 0 || actual.len() == 0 { return None; }
+    let names = array_offsets(&keys,0)?;
+    if names.len() != 2090 { return None; }
+    let header = text_line(&suite,0)?;
+    let mut known = allowed(&helpers)?;
+    let mut p = header.next;
+    let mut v = 0usize;
+    let mut w = 0usize;
+    let mut hits = [0u64;4];
+    let mut clean = [0u8;2090];
+    let mut calls = zero();
+    let mut full = zero();
+    let mut log = writer();
+    put(&mut log,b"[");
+    for i in 0usize..4180 {
+        let row = text_line(&suite,p)?;
+        let a = text_line(&actual,v)?;
+        let b = text_line(&independent,w)?;
+        let id = i%2090;
+        if id >= names.len() || id >= 2090 { return None; }
+        let key = string(&keys,names[id])?;
+        let code = result_code(&suite[row.start..row.end])?;
+        if code >= 4 { return None; }
+        let outcome = label(code)?;
+        let observed = record(&mut known,&suite[row.start..row.end],code)?;
+        let trial = check(&actual[a.start..a.end],i,&outcome,&observed.last)?;
+        let reference = check(&independent[b.start..b.end],i,&outcome,b"")?;
+        if trial.calls != observed.calls { return None; }
+        hits[code] = total(hits[code],1)?;
+        if code == 0 { clean[id] = 1; }
+        update(&mut calls,&trial)?;
+        update(&mut full,&reference)?;
+        item(&mut log,i,&key,&trial,&outcome,&observed.last)?;
+        p = row.next;
+        v = a.next;
+        w = b.next;
+    }
+    put(&mut log,b"]\n");
+    let refused = rejected(&actual,v,&independent,w)?;
+    let identity = outcomes(&hits)?;
+    let local = totals(&calls)?;
+    let all = totals(&full)?;
+    let bank = endpoint(&keys,&clean,&initial,&memory,&refused,&all,&identity)?;
+    let stats = summarize(&known,&suite[header.start..header.end],&local,&identity,&bank)?;
+    Some(Report { stats:stats, inventory:finish(log)? })
+}

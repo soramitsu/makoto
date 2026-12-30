@@ -1,0 +1,120 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_value::array_offsets;
+use std::bytes::copy;
+use std::template::render_one;
+use std::template::render_two;
+use std::smtlib::bitvector;
+
+// The last assertion of every query negates the claim. Check the
+// assumptions alone first, so vacuity is a separate failing outcome.
+fn prelude(out: &mut Writer) -> Option<()> uses alloc {
+    put(&mut out,b"(set-logic QF_BV)\n");
+    put(&mut out,b"(declare-const origin (_ BitVec 64))\n");
+    put(&mut out,b"(declare-const start (_ BitVec 64))\n");
+    put(&mut out,b"(declare-const count (_ BitVec 64))\n");
+    put(&mut out,b"(declare-const index (_ BitVec 64))\n");
+    put(&mut out,b"(declare-const byte (_ BitVec 64))\n");
+    put(&mut out,b"(define-fun wide ((v (_ BitVec 64))) (_ BitVec 65) ((_ zero_extend 1) v))\n");
+    let mut limit: Vec<u8> = vec_new();
+    let ok = std::smtlib::append_bitvector(&mut limit,18446744073709551616u128,65);
+    if !ok { return None; }
+    put(&mut out,b"(define-fun limit () (_ BitVec 65) ");
+    put(&mut out,&limit);
+    put(&mut out,b")\n");
+    Some(())
+}
+
+fn column(out: &mut Writer, width: u64, sliced: bool) -> Option<()> uses alloc {
+    if width != 1 && width != 8 { return None; }
+    let narrow = bitvector(width,64)?;
+    let wide = bitvector(width,65)?;
+    let low = bitvector(width-1,64)?;
+    let bound = bitvector(if sliced { 1000000u64 } else { 65535u64 },64)?;
+    let fit = if sliced {
+        bitvector(width*1000000,65)?
+    } else {
+        render_one(b"(bvmul (wide count) @0@)",&wide)?
+    };
+    let defs = render_two(b"(define-fun stride () (_ BitVec 64) @0@)\n(define-fun mask () (_ BitVec 64) @1@)\n",&narrow,&low)?;
+    put(&mut out,&defs);
+    let sizes = render_two(b"(define-fun fit () (_ BitVec 65) (bvadd (wide origin) @0@))\n(assert (bvule count @1@))\n",&fit,&bound)?;
+    put(&mut out,&sizes);
+    put(&mut out,b"(assert (bvult index count))\n(assert (bvult byte stride))\n");
+    put(&mut out,b"(assert (bvule fit limit))\n(assert (= (bvand origin mask) (_ bv0 64)))\n");
+    if sliced {
+        put(&mut out,b"(assert (bvule (bvadd (wide start) (wide count)) (_ bv1000000 65)))\n");
+    } else {
+        put(&mut out,b"(assert (= start (_ bv0 64)))\n");
+    }
+    put(&mut out,b"(define-fun first () (_ BitVec 64) (bvadd origin (bvmul start stride)))\n");
+    put(&mut out,b"(define-fun elem () (_ BitVec 64) (bvadd first (bvmul index stride)))\n");
+    put(&mut out,b"(define-fun ptr () (_ BitVec 64) (bvadd elem byte))\n");
+    put(&mut out,b"(define-fun exact () (_ BitVec 65) (bvadd (bvadd (wide origin) ");
+    put(&mut out,b"(bvmul (bvadd (wide start) (wide index)) ");
+    put(&mut out,&wide);
+    put(&mut out,b")) (wide byte)))\n");
+    put(&mut out,b"(assert (not (and (= (wide ptr) exact) (bvult (wide ptr) fit) ");
+    put(&mut out,b"(= (bvand elem mask) (_ bv0 64)))))\n");
+    Some(())
+}
+
+fn fixed(out: &mut Writer, size: u64) -> Option<()> uses alloc {
+    let n = bitvector(size,64)?;
+    let total = bitvector(size,65)?;
+    let bounds = render_two(b"(assert (bvule (bvadd (wide origin) @0@) limit))\n(assert (bvult index @1@))\n",&total,&n)?;
+    put(&mut out,&bounds);
+    put(&mut out,b"(assert (not (= (wide (bvadd origin index)) (bvadd (wide origin) (wide index)))))\n");
+    Some(())
+}
+
+fn stack(out: &mut Writer) uses alloc {
+    // Closure, adapter and batch frames occupy 176 + 160 + 544 bytes.
+    put(&mut out,b"(assert (bvuge origin (_ bv880 64)))\n");
+    put(&mut out,b"(assert (= (bvand origin (_ bv15 64)) (_ bv0 64)))\n");
+    put(&mut out,b"(assert (bvult index (_ bv880 64)))\n");
+    put(&mut out,b"(define-fun bottom () (_ BitVec 64) (bvsub origin (_ bv880 64)))\n");
+    put(&mut out,b"(assert (not (and (= (wide (bvadd bottom index)) ");
+    put(&mut out,b"(bvadd (bvsub (wide origin) (_ bv880 65)) (wide index))) ");
+    put(&mut out,b"(bvult (bvadd bottom index) origin) (= (bvand bottom (_ bv15 64)) (_ bv0 64)))))\n");
+}
+
+pub fn queries(limit: usize) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..8usize {
+        let mut query = writer();
+        prelude(&mut query)?;
+        if i < 4 {
+            column(&mut query,if i < 2 { 1u64 } else { 8u64 },i%2 == 1)?;
+        } else if i < 7 {
+            let sizes = [8u64,192,96];
+            fixed(&mut query,sizes[i-4])?;
+        } else {
+            stack(&mut query);
+        }
+        let text = finish(query)?;
+        let value = std::json_string::encode(&text)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&value);
+    }
+    put(&mut out,b"]");
+    let bytes = finish(out)?;
+    if bytes.len() == 0 || bytes.len() > limit { return None; }
+    Some(bytes)
+}
+
+pub fn names(status: &[u8]) -> Option<Vec<u8>> {
+    if status.len() == 0 { return None; }
+    let doc = std::json_text::compact(&status)?;
+    let cases = array_offsets(&doc,0)?;
+    if cases.len() != 8 { return None; }
+    for i in 0usize..8usize {
+        if i >= cases.len() { return None; }
+        if !std::json::is_value(&doc,cases[i],b"[\"sat\",\"unsat\"]") { return None; }
+    }
+    copy(b"[\"batch/1\",\"slice/1\",\"batch/8\",\"slice/8\",\"capture\",\"header\",\"output\",\"stack\"]")
+}

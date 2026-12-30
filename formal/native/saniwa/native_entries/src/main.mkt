@@ -1,0 +1,289 @@
+// Bind portable goals to the checked Core table and linked instruction ranges.
+// The independent symbolic executors need only see a list of retained IDs.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::add_value;
+use std::json_members::ordered_object;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+fn read(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&path,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn json(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&path)?;
+    std::json_text::compact(&raw)
+}
+
+fn at(d: &[u8], r: usize, col: usize) -> Option<u64> {
+    unsigned(&d,item(&d,r,col))
+}
+
+fn template(key: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(b"template")?;
+    let span = std::byte_fields::trim_ascii(&raw);
+    if span.end == 0 || span.end > raw.len() { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,&key,&raw[0..span.end],true)?;
+    ordered_object(&fields)
+}
+
+fn present(names: &[u8], key: &[u8]) -> Option<bool> uses alloc {
+    let rows = array_offsets(&names,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let entry = string(&names,rows[i])?;
+        if equal(&entry,&key) { return Some(true); }
+    }
+    Some(false)
+}
+
+// Resolve the public entry by name and section. Never infer it from a
+// convenient neighbouring Core function or from the proposed export alone.
+fn adapter() -> Option<Vec<u8>> uses alloc,fs {
+    let doc = json(b"index")?;
+    let image = read(b"image")?;
+    let table = array_offsets(&doc,field(&doc,0,b"symbols"))?;
+    let text = unsigned(&doc,field(&doc,0,b"text"))?;
+    let mut entry = doc.len();
+    for i in 0usize..table.len() {
+        if i >= table.len() { return None; }
+        let s = table[i];
+        let start = at(&doc,s,0)? as usize;
+        let end = at(&doc,s,1)? as usize;
+        if start > end || end > image.len() { return None; }
+        if !equal(&image[start..end],b"_norito_generated_main") { continue; }
+        if entry != doc.len() || at(&doc,s,3)? != text { return None; }
+        entry = s;
+    }
+    let pc = at(&doc,entry,2)?;
+    let bodies = array_offsets(&doc,field(&doc,0,b"functions"))?;
+    for i in 0usize..bodies.len() {
+        if i >= bodies.len() { return None; }
+        let r = bodies[i];
+        if at(&doc,r,0)? != pc { continue; }
+        let offset = at(&doc,r,1)?;
+        let size = at(&doc,r,2)?;
+        if offset > image.len() as u64 || size == 0 || size > image.len() as u64-offset { return None; }
+        let mut row: Vec<u8> = vec_new();
+        add(&mut row,b"name",b"_norito_generated_main",true)?;
+        add_unsigned(&mut row,b"address",pc)?;
+        add_unsigned(&mut row,b"bytes",size)?;
+        add_unsigned(&mut row,b"offset",offset)?;
+        add(&mut row,b"closed",b"true",false)?;
+        return ordered_object(&row);
+    }
+    None
+}
+
+fn signed_row(core: &[u8], fn_at: usize, id: u64, name: &[u8], pc: u64, offset: u64, size: u64,
+              terms: &[u8], observation: usize) -> Option<Vec<u8>> uses alloc {
+    let mut row: Vec<u8> = vec_new();
+    add(&mut row,b"name",&name,true)?;
+    add_unsigned(&mut row,b"address",pc)?;
+    add_unsigned(&mut row,b"bytes",size)?;
+    add_unsigned(&mut row,b"offset",offset)?;
+    let unit = is_value(&core,field(&core,fn_at,b"params"),b"[]") &&
+               is_value(&core,field(&core,fn_at,b"effects"),b"[]") &&
+               is_value(&core,field(&core,fn_at,b"requires"),b"[]") &&
+               is_value(&core,field(&core,fn_at,b"ret"),b"\"Unit\"");
+    if unit { add(&mut row,b"closed",b"true",false)?; }
+    else { add(&mut row,b"closed",b"false",false)?; }
+    if equal(&name,b"main::main") {
+        if id != unsigned(&core,field(&core,0,b"entry"))? { return None; }
+        add(&mut row,b"entry",b"true",false)?;
+        let body = array_offsets(&core,field(&core,fn_at,b"body"))?;
+        let mut statements = writer();
+        put(&mut statements,b"[");
+        for i in 0usize..body.len() {
+            if i >= body.len() { return None; }
+            if i != 0 { put(&mut statements,b","); }
+            std::byte_writer::put_json(&mut statements,&core,field(&core,body[i],b"kind"))?;
+        }
+        put(&mut statements,b"]");
+        let code = finish(statements)?;
+        add(&mut row,b"body",&code,false)?;
+    }
+    if observation < terms.len() {
+        if unsigned(&terms,field(&terms,observation,b"id"))? != id { return None; }
+        add_value(&mut row,b"terms",&terms,observation)?;
+    }
+    ordered_object(&row)
+}
+
+fn scalars(family: &[u8], plan: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let scalar = equal(&family,b"scalar");
+    if !scalar && !equal(&family,b"widths") && !equal(&family,b"crc-step") { return None; }
+    let core = json(b"core")?;
+    let profile = json(b"profile")?;
+    let ranges = json(b"ranges")?;
+    let names = std::core_ranges::function_names(&core)?;
+    let functions = array_offsets(&core,field(&core,0,b"fns"))?;
+    let labels = array_offsets(&names,0)?;
+    let rows = array_offsets(&ranges,0)?;
+    let chosen = encoded(&profile,field(&profile,0,&family))?;
+    let mut required = copy(&chosen)?;
+    let mut rotations = copy(b"{}")?;
+    let mut leaves = copy(b"[]")?;
+    if scalar {
+        let kernel = encoded(&profile,field(&profile,0,b"kernel"))?;
+        required = std::json_array::concat(&chosen,&kernel)?;
+        rotations = encoded(&profile,field(&profile,0,b"rotations"))?;
+        leaves = encoded(&profile,field(&profile,0,b"leaves"))?;
+    }
+    let mut terms = copy(b"[]")?;
+    if !plan { terms = json(b"terms")?; }
+    let observations = array_offsets(&terms,0)?;
+    let mut taken = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut comma = false;
+    if scalar && !plan {
+        let leaf = adapter()?;
+        let export = json(b"export")?;
+        let row = std::json_edit::set_member(&leaf,0,b"export",&export)?;
+        put(&mut out,&row);
+        comma = true;
+    }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let id = at(&ranges,row,0)? as usize;
+        if id >= labels.len() || id >= functions.len() { return None; }
+        let name = string(&names,labels[id])?;
+        let size = at(&ranges,row,3)?;
+        let lift = present(&required,&name)? || size == 8 && field(&rotations,0,&name) < rotations.len();
+        if plan {
+            if !lift { continue; }
+            if comma { put(&mut out,b","); }
+            number(&mut out,id as u64);
+        } else {
+            let mut t = terms.len();
+            if lift {
+                if taken >= observations.len() { return None; }
+                t = observations[taken];
+                taken += 1;
+            }
+            let record = signed_row(&core,functions[id],id as u64,&name,at(&ranges,row,1)?,at(&ranges,row,2)?,size,&terms,t)?;
+            if comma { put(&mut out,b","); }
+            put(&mut out,&record);
+        }
+        comma = true;
+    }
+    if taken != observations.len() { return None; }
+    put(&mut out,b"]");
+    let records = finish(out)?;
+    if plan { return Some(records); }
+    let mut fields: Vec<u8> = vec_new();
+    let templates = template(b"equivalent")?;
+    add(&mut fields,b"family",&family,true)?;
+    add(&mut fields,b"templates",&templates,false)?;
+    add(&mut fields,b"required",&required,false)?;
+    add(&mut fields,b"rotations",&rotations,false)?;
+    add(&mut fields,b"leaves",&leaves,false)?;
+    add(&mut fields,b"entries",&records,false)?;
+    ordered_object(&fields)
+}
+
+// Bind independently observed guard locations to the actual immutable
+// instructions. The reload observer checks all routines and the signed names.
+fn guards(family: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let doc = json(b"reload")?;
+    let observed = json(b"observed")?;
+    let code = read(b"code")?;
+    let base = unsigned(&observed,field(&observed,0,b"start"))?;
+    let rows = array_offsets(&doc,field(&doc,0,b"rows"))?;
+    let mut entries = writer();
+    put(&mut entries,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let site = field(&doc,row,b"site");
+        let pc = unsigned(&doc,field(&doc,site,b"checkAt"))?;
+        let fail = unsigned(&doc,field(&doc,site,b"failure"))?;
+        let spill = std::json_value::signed(&doc,field(&doc,site,b"fp_offset"))?;
+        if pc < base || fail < base || pc-base > code.len() as u64 || fail-base > code.len() as u64 { return None; }
+        let start = (pc-base) as usize;
+        let end = (fail-base) as usize;
+        if start > code.len() || code.len()-start < 24 || end > code.len() || code.len()-end < 4 { return None; }
+        let mut words = writer();
+        std::byte_writer::decimal_words_le(&mut words,&code[start..start+24],false);
+        let stream = finish(words)?;
+        let mut values: Vec<u8> = vec_new();
+        add_value(&mut values,b"name",&doc,field(&doc,row,b"name"))?;
+        add_unsigned(&mut values,b"pc",pc)?;
+        add(&mut values,b"words",&stream,false)?;
+        add_unsigned(&mut values,b"call",std::little_endian::load32(&code,end) as u64)?;
+        add_unsigned(&mut values,b"failure",fail)?;
+        add_unsigned(&mut values,b"spill",spill as% u64)?;
+        let entry = ordered_object(&values)?;
+        if i != 0 { put(&mut entries,b","); }
+        put(&mut entries,&entry);
+    }
+    put(&mut entries,b"]");
+    let records = finish(entries)?;
+    let templates = template(b"guard_proposition")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"family",&family,true)?;
+    add(&mut fields,b"templates",&templates,false)?;
+    add_value(&mut fields,b"required",&doc,field(&doc,0,b"expected"))?;
+    add_value(&mut fields,b"terminal",&observed,field(&observed,0,b"terminal"))?;
+    add_value(&mut fields,b"slot",&observed,field(&observed,0,b"slot"))?;
+    add(&mut fields,b"entries",&records,false)?;
+    ordered_object(&fields)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"names") {
+        let core = json(b"core")?;
+        let names = std::core_ranges::function_names(&core)?;
+        let ranges = json(b"ranges")?;
+        return std::json_array::lookup_column(&ranges,0,0,&names,0);
+    }
+    if equal(&mode,b"canonical") {
+        let raw = std::file_args::read_argument(2,67108864)?;
+        return std::json_order::sorted_ascii(&raw);
+    }
+    if equal(&mode,b"adapter") {
+        let d = adapter()?;
+        let mut out = writer();
+        put(&mut out,b"[");
+        std::byte_writer::put_json(&mut out,&d,field(&d,0,b"offset"))?;
+        put(&mut out,b",");
+        std::byte_writer::put_json(&mut out,&d,field(&d,0,b"bytes"))?;
+        put(&mut out,b"]");
+        return finish(out);
+    }
+    if equal(&mode,b"emit") || equal(&mode,b"bridge") {
+        let raw = std::file_args::read_argument(2,67108864)?;
+        if equal(&mode,b"bridge") { return std::json_string::encode_ascii(&raw); }
+        let doc = std::json_order::compact_ascii(&raw)?;
+        return std::json_text::spaced(&doc);
+    }
+    if equal(&mode,b"guards") || equal(&mode,b"guard-controls") { return guards(&mode); }
+    if equal(&mode,b"plan") {
+        let family = std::file_args::path_argument(2)?;
+        return scalars(&family,true);
+    }
+    scalars(&mode,false)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); print_str("\n"); 0 },
+        None => { eprint_bytes(b"invalid native entry observations\n"); 1 },
+    }
+}

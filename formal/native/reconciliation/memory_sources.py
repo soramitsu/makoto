@@ -28,11 +28,42 @@ CHECKS = {"CheckFPEnabled64", "CheckSPAlignment", "AArch64_SetLSInstructionSyndr
 NAMES = {i: name for name, i in bodies.TARGETS.items() if i in TAGS}
 
 
+HELPERS = "reconciliation/memory_helpers"
+
+
+def helper_sources(sail, model, spans):
+    """Pair native Sail extractions with the independently indexed C spans."""
+    base = read_regular(sail.parent/"v8_base.sail", 6 << 20, "missing base helpers")
+    builtins = read_regular(sail.parent/"builtins.sail", 1 << 20, "missing builtins")
+    prelude = read_regular(sail.parent/"prelude.sail", 1 << 20, "missing prelude")
+    sources = json.loads(bodies.run_checker(HELPERS, ["sources"], [base, builtins, prelude]))
+
+    def pairs(group):
+        out = {}
+        for name, text in sources.pop(group).items():
+            start, end = spans[("z"+name).encode()]
+            out[name] = text, model[start:end].decode("ascii")
+        return out
+
+    return pairs("offsets"), pairs("alignment"), sources
+
+
+def project_helpers(mode, pairs):
+    """Pass the shared restricted syntax trees to the native interpreter."""
+    if __package__:
+        from . import memory_single
+    else:
+        import memory_single
+    trees = [[name, memory_single.parse(sail, False, name) if sail is not None else None,
+              memory_single.parse(c, True, name)] for name, (sail, c) in pairs.items()]
+    return bodies.run_checker(HELPERS, [mode], [bodies.encoded(trees)]).decode()
+
+
 def inputs(archive, sail, snapshot):
     if __package__:
-        from . import memory_single, memory_offset, memory_alignment
+        from . import memory_single
     else:
-        import memory_single, memory_offset, memory_alignment
+        import memory_single
     raw = read_regular(archive/"arm64/observations.json", 1 << 20, "missing observations")
     check(digest(raw) == bodies.OBSERVATIONS, "changed observation archive")
     evidence = json.loads(raw)
@@ -52,8 +83,7 @@ def inputs(archive, sail, snapshot):
     check(len(requests) == 323 and len(set(requests)) == 258, "memory census")
     check(sorted(set(requests)) == [(i, tuple(args)) for i in TAGS for args, _, _ in rows[i]],
           "memory request mismatch")
-    return (pairs, rows, memory_single.helpers(sail, model, spans),
-            memory_offset.helpers(sail, model, spans), memory_alignment.helpers(sail, model, spans))
+    return (pairs, rows, memory_single.helpers(sail, model, spans), *helper_sources(sail, model, spans))
 
 
 def nat(n):
@@ -313,3 +343,141 @@ def generate(pairs, rows):
     lines += [f"  | {i} => rows{i}" for i in TAGS]
     lines += ["  | _ => []", "end NiuePay.MemoryCalls.Observed", ""]
     return "\n".join(lines), dict(branches), dict(event_counts)
+
+
+def _edited(table, name, c, text):
+    pair = list(table[name])
+    pair[c] = text
+    return table | {name: pair}
+
+
+def _diagnostic(test, *inputs):
+    try:
+        test(*inputs)
+    except ValueError as error:
+        return str(error)
+    return ""
+
+
+def control_observations(pairs, rows, helpers, offsets, align):
+    """Run independent symbolic observations for the native mutation schedule."""
+    if __package__:
+        from . import memory_single as inner
+    else:
+        import memory_single as inner
+
+    def native(mode, data):
+        return json.loads(bodies.run_checker("reconciliation/memory_challenges", [mode],
+                                            [requests, bodies.canonical(data)]))
+
+    requests = bodies.canonical({tag: [a for a, _, _ in row] for tag, row in rows.items()})
+    sources = {str(k): v for k, v in pairs.items()} | helpers | offsets | align
+    coordinated, outer, probes, aux = native("plan", sources)
+    observations = []
+    for tag, args, sail, c in coordinated:
+        bad = project(tag, (sail, c), args)
+        observations.append((tag, args, project(tag, pairs[tag], args), bad))
+    for tag, args, sail, c in outer:
+        observations.append(_diagnostic(project, tag, (sail, c), args))
+    for name, c, params, text in probes:
+        baseline = inner.Case(helpers, c, *params).program()
+        altered = _edited(helpers, name, c, text)
+        try:
+            actual = inner.Case(altered, c, *params).program()
+        except ValueError as error:
+            observations.append(str(error))
+        else:
+            observations.append((baseline, actual))
+    for mode, name, c, text in aux:
+        table = {"offsets": offsets, "alignment": align}[mode]
+        observations.append(_diagnostic(project_helpers, mode, _edited(table, name, c, text)))
+    return native("check", observations)
+
+
+def _observer(mode, folder):
+    """Provide source trees and Z3 results to the memory proof launchers."""
+    import struct
+    from pathlib import Path
+    if __package__:
+        from . import memory_single as inner
+    else:
+        import memory_single as inner
+
+    def load(key):
+        return json.loads((folder/key).read_bytes())
+
+    def emit(key, value):
+        with (folder/key).open("xb") as out:
+            out.write(bodies.canonical(value))
+
+    if mode == "--memory-projection":
+        args = load("options")
+        pairs, rows, helpers, offsets, align, pins = inputs(
+            Path(args["archive"]), Path(args["sail"]), Path(args["snapshot"]))
+        offset_programs = project_helpers("offsets", offsets)
+        predicates = int(project_helpers("alignment", align))
+        print(f"Projected 128 UXTX cases and {predicates} alignment cases.", flush=True)
+        programs, branches, hist = generate(pairs, rows)
+        print(f"Projected {sum(map(len, rows.values()))} memory requests and "
+              f"{sum(branches.values())} paths on each side.", flush=True)
+        parts, lengths, total = inner.generate(helpers)
+        print(f"Projected {total} symbolic helper cases through MemSingle.", flush=True)
+        controls, coordinated, rejected = control_observations(pairs, rows, helpers, offsets, align)
+        print(f"Rejected {len(rejected)} one-sided edits. Generated {len(coordinated)} coordinated "
+              "changed-input challenges for Lean.", flush=True)
+        emit("modules", {"MemoryCallsObserved": programs, "MemoryCallsPartRows": parts,
+                         "MemoryCallsOffsets": offset_programs, "MemoryCallsControls": controls})
+        emit("terms", helpers | offsets | align)
+        emit("observations", {
+            "z3": z.get_version_string(), "instrs64_sha256": isa_crosscheck.SAIL_SHA256,
+            "v8_base_sha256": bodies.BASE_SHA256, "armv9_c_sha256": vector_sail.MODEL,
+            "snapshot_sha256": vector_sail.SNAPSHOT, "observations_sha256": bodies.OBSERVATIONS,
+            "requests": {i: len(rs) for i, rs in rows.items()}, "normal_paths_per_side": branches,
+            "event_histogram_per_side": hist, "inner_projection_cases_total": total,
+            "inner_partition_length_frequency": lengths, "alignment_cases": predicates, **pins,
+            "one_sided_rejections": rejected, "coordinated_mutations": coordinated})
+        return
+
+    if mode == "--guard-inputs":
+        archive, sail, snapshot = map(Path, load("options"))
+        pairs, rows, helpers, _, _, _ = inputs(archive, sail, snapshot)
+        generate(pairs, rows)
+        base = read_regular(sail.parent/"v8_base.sail", 6 << 20, "missing base helpers")
+        check(digest(base) == bodies.BASE_SHA256, "changed base helpers")
+        model = vector_sail.model(snapshot)
+        profiles = inner.profile_sources(base.decode("ascii"), model, vector_sail.boundaries(model))
+        emit("sources", {str(tag): pair for tag, pair in pairs.items()} | helpers | profiles)
+        emit("rows", {tag: [a for a, _, _ in cases] for tag, cases in rows.items()})
+        emit("requests", [row[0] for row in rows[20]])
+        return
+
+    check(mode == "--guard-observations", "unknown memory observation")
+    rows, sources = load("rows"), load("sources")
+    outer, probes, changes = load("plan")
+    diagnostics = []
+    for tag, index, sail, c in outer:
+        args = rows[str(tag)][index]
+        # A coordinated edit must still pass the independent pairwise comparison.
+        execution.compare((sail, c), NAMES[tag], args)
+        diagnostics.append(_diagnostic(project, tag, (sail, c), args))
+
+    partitions = []
+    for row in struct.iter_unpack("<??B??B????", (folder/"cases").read_bytes()):
+        params, baseline = row[:-1], row[-1]
+        actual = inner.Case(sources, *params, enforced=True).program()
+        reference = inner.Case(sources, *params).program() if baseline else None
+        partitions.append((actual, reference))
+    for name, params, enforced, text in probes:
+        case = inner.Case(_edited(sources, name, params[0], text), *params, enforced=enforced)
+        diagnostics.append(_diagnostic(case.program))
+    for name, c, text in changes:
+        diagnostics.append(_diagnostic(inner.check_profile, _edited(sources, name, c, text)))
+    emit("diagnostics", diagnostics)
+    emit("partitions", partitions)
+
+
+if __name__ == "__main__":
+    from pathlib import Path
+    import sys
+    check(len(sys.argv) == 3, "expected observation mode and directory")
+    _observer(sys.argv[1], Path(sys.argv[2]))

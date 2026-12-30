@@ -36,6 +36,17 @@ rm inputs/escape.json
 mkdir inputs/escape.json
 refuse signed inputs
 
+for paths in '{}' '[false]' '[[],[true]]' '[[],["0"]]' '[[],[256]]' '[[],[-1]]' \
+        '[[],[1],[1,2]]' '[[],[]]' '[[1]]' '[[],[1.0]]'; do
+    printf '{"bound":2,"paths":%s}' "$paths" >bad
+    refuse plan bad
+done
+printf '%s' '{"bound":0,"paths":[]}' >request
+"$bin" plan request >leaf
+jq -e '.parts=={} and (.proof|contains("leaf (by decide +kernel)"))' leaf >/dev/null
+printf '%s' '{"bound":2,"paths":[[125],[]]}' >request
+"$bin" plan request >reverse
+
 # Generate the expected transcript independently, in numerical batch order.
 jq -n 'def line: "\u0027"+.+"\u0027 depends on axioms: [propext, Classical.choice, Quot.sound]";
        {bound:2,log:[("projected"|line),"[[], [125]]"],
@@ -48,6 +59,8 @@ for edit in '.log[0]+="!"' '.log+=["extra"]' '.log[1]="[[125]]"' '.log[1]="[[],[
     refuse verify bad
 done
 "$bin" discover log >plan
+cmp plan reverse
+jq -e '(.proof|split("branch (by decide +kernel)")|length)==3' plan >/dev/null
 jq -e '(.parts|length)==65 and (.proof|contains("single (i := 125) node0"))' plan >/dev/null
 mkdir lean
 "$bin" model | jq -r '.[]' >names
@@ -85,9 +98,19 @@ set -- request core image declaration "$here/.."
 "$bin" publish "$@" lean out >digest
 test "$(cat digest)" = "$(shasum -a 256 out/results.json | cut -d' ' -f1)"
 test ! -e out/Reader.olean
+test "$(find out -type f | wc -l)" -eq 86
 jq -e '(.source_sha256|length)==83 and .bound==2 and .theorem=="translation"' out/results.json >/dev/null
 "$bin" check "$@" out | cmp - digest
 refuse publish "$@" lean out
+for edit in '.toolchain="other"' '.origin={producer:"other"}'; do
+    jq "$edit" request >changed
+    refuse check changed core image declaration "$here/.." out
+done
+cp lean/ReaderProof.lean prior
+printf x >>lean/ReaderProof.lean
+refuse publish "$@" lean unchecked
+test ! -e unchecked
+mv prior lean/ReaderProof.lean
 printf x >>lean/Batch0.lean
 refuse publish "$@" lean unchecked
 test ! -e unchecked
@@ -97,6 +120,9 @@ for file in Reader.lean Batch64.lean ReaderControls.lean ReaderInput.lean Reader
     refuse check "$@" out
     mv prior "out/$file"
 done
+mv out/Batch0.lean out/Extra.lean
+refuse check "$@" out
+mv out/Extra.lean out/Batch0.lean
 touch out/extra
 refuse check "$@" out
 echo 'Checked producer inventories, 65 reader batches, transcript edits and the 86-file archive.'

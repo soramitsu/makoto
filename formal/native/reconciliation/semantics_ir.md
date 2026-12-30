@@ -1,6 +1,6 @@
 # ARM64 temporary storage, exception delivery and runtime operations
 
-The unit of analysis is the provisional [Armv9.4-A policy build](integrated_policy.py).
+The unit of analysis is the provisional [Armv9.4-A policy build](constraint_guards/README.md).
 The [choice counterexample](semantics_choices.md) explains why fixing a
 choice matters. A successful result here concerns this particular translation
 and specified classes of effects. It cannot establish equality with every

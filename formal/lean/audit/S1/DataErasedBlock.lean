@@ -12,7 +12,7 @@ set_option maxRecDepth 8192
 
 def one (p : Program) (f : Func) (entry : List (Option Term)) (go : Walk)
     (σ : Sym) (site : Nat) (kind : GhostKind) : Option Added := do
-  let env := σ.withGhosts f entry
+  let env := Binding.environment f entry σ
   match kind with
   | .Assert prop _ =>
     let ds ← defined p env σ.scope prop

@@ -1,0 +1,87 @@
+// Independent spelling and parsing of tag:body#HHHH. Use the nibble
+// recurrence for CRC-16/IBM-3740 over the whole prefix including ':'.
+use std::bytes::append;
+use std::bytes::equal;
+use std::utf8::valid;
+
+fn checksum(prefix: &[u8]) -> u16 {
+    let table: [u16; 16] = [
+        0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50a5, 0x60c6, 0x70e7,
+        0x8108, 0x9129, 0xa14a, 0xb16b, 0xc18c, 0xd1ad, 0xe1ce, 0xf1ef,
+    ];
+    let mut crc = 0xffffu16;
+    for i in 0usize..prefix.len() {
+        crc ^= (prefix[i] as u16) << 8;
+        crc = (crc <<% 4) ^ table[(crc >> 12) as usize];
+        crc = (crc <<% 4) ^ table[(crc >> 12) as usize];
+    }
+    crc
+}
+
+fn format(tag: &[u8], body: &[u8], out: &mut Vec<u8>) uses alloc {
+    assert valid(&tag) && valid(&body);
+    assert append(&mut out, &tag);
+    assert append(&mut out, b":");
+    assert append(&mut out, &body);
+    let crc = checksum(&out);
+    let digits = b"0123456789ABCDEF";
+    assert append(&mut out, b"#");
+    assert vec_try_reserve(&mut out, 4);
+    for i in 0usize..4 {
+        let shift = ((3 - i) * 4) as u32;
+        vec_push(&mut out, digits[((crc >> shift) & 15) as usize]);
+    }
+}
+
+pub fn accepts(tag: &[u8], text: &[u8]) -> bool {
+    if text.len() <= tag.len() + 6 || !valid(&text) { return false; }
+    let end = text.len() - 5;
+    if text[tag.len()] != 58 || text[end] != 35 { return false; }
+    if !equal(&text[0..tag.len()], &tag) { return false; }
+    let mut claimed = 0u16;
+    for i in end+1..text.len() {
+        let c = text[i];
+        claimed = claimed <<% 4;
+        if c >= 48 && c <= 57 { claimed = claimed | ((c - 48) as u16); }
+        else if c >= 65 && c <= 70 { claimed = claimed | ((c - 55) as u16); }
+        else { return false; }
+    }
+    claimed == checksum(&text[0..end])
+}
+
+fn sample(tag: &mut Vec<u8>, body: &mut Vec<u8>, name: &[u8], value: &[u8]) uses alloc {
+    assert append(&mut tag, &name);
+    assert append(&mut body, &value);
+}
+
+pub fn vector(index: usize, tag: &mut Vec<u8>, body: &mut Vec<u8>, text: &mut Vec<u8>) uses alloc {
+    // The last formatted value has an empty body. Its parse must fail.
+    if index < 10 {
+        if index == 0 { sample(&mut tag, &mut body, b"hash", b"ABCDEF"); }
+        if index == 1 { sample(&mut tag, &mut body, b"x", b"6"); }
+        if index == 2 { sample(&mut tag, &mut body, b"x", b"16111"); }
+        if index == 3 { sample(&mut tag, &mut body, b"x", b"243060"); }
+        if index == 4 { sample(&mut tag, &mut body, b"tag", b"728"); }
+        if index == 5 { sample(&mut tag, &mut body, b"", b"x"); }
+        if index == 6 { sample(&mut tag, &mut body, b"kind:#", b"a:b#1234#"); }
+        if index == 7 { sample(&mut tag, &mut body, b"印", b"水🦉:虹#雨"); }
+        if index == 8 { sample(&mut tag, &mut body, b"raw", b"a\0b\n\t"); }
+        if index == 9 { sample(&mut tag, &mut body, b"hash", b""); }
+        format(&tag, &body, &mut text);
+        return;
+    }
+    // Bad spellings of x:6#01FE or hash:ABCDEF#970F from Iroha 89227f74.
+    assert index < 22;
+    if index == 10 { sample(&mut tag, &mut text, b"x", b"x:6#+1FE"); }
+    if index == 11 { sample(&mut tag, &mut text, b"other", b"hash:ABCDEF#970F"); }
+    if index == 12 { sample(&mut tag, &mut text, b"has", b"hash:ABCDEF#970F"); }
+    if index == 13 { sample(&mut tag, &mut text, b"hash", b""); }
+    if index == 14 { sample(&mut tag, &mut text, b"hash", b"hash-ABCDEF#970F"); }
+    if index == 15 { sample(&mut tag, &mut text, b"hash", b"hash:ABCDEF-970F"); }
+    if index == 16 { sample(&mut tag, &mut text, b"hash", b"hash:ABCDEF#970f"); }
+    if index == 17 { sample(&mut tag, &mut text, b"hash", b"hash:ABCDEF#970"); }
+    if index == 18 { sample(&mut tag, &mut text, b"hash", b"hash:ABCDEF#970F0"); }
+    if index == 19 { sample(&mut tag, &mut text, b"hash", b"hash:ABCDEF#GGGG"); }
+    if index == 20 { sample(&mut tag, &mut text, b"hash", b"hash:ABCDEF#0000"); }
+    if index == 21 { sample(&mut tag, &mut text, b"hash", b"hash:ABCDEX#970F"); }
+}

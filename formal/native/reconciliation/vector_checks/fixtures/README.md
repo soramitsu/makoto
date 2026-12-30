@@ -6,6 +6,14 @@ All image fragments here are data. No fixture is a loadable program.
   307,288-byte buffer. It retains the real gaps between the five grouped
   chain regions. The expected list of 12 moved addresses and digest of
   all 479 edited-word rejections came from the preceding Python reader.
+* `caller-isa.json.gz` contains Capstone fetches, Sail matches, per-word
+  SLEIGH costs and 17 certificate receipt pairs from a fresh symbolic
+  replay of `caller.gz`. The sparse fixture tests the instruction reader
+  and report writer with a modeled batch. Replaying the proof bytes and
+  checking the image and batch identities require the
+  [live instruction comparison](../../grouped-arm64.md#reproduction).
+  The independent interpreter treats LDADD as two sequential memory
+  events. This leaves atomicity and concurrent interference open.
 * `accesses.json` contains the 146 accesses reported by the independent
   symbolic interpreter on this sparse caller. Each row gives the owner,
   instruction index, object, relative offset, size and write flag.

@@ -11,8 +11,7 @@ from tempfile import TemporaryDirectory
 
 from decode_syntax import require
 from top_control import MODEL, SOURCES, checked, digest, write_json
-from top_correction import DERIVED, emission
-from top_native import NEW_RUNTIME
+from top_control import DERIVED, emission, NEW_RUNTIME, copy_probes
 
 
 HERE = Path(__file__).resolve().parent
@@ -30,6 +29,7 @@ SUPPORT = ["thumb_machine.c", "elf.c", "rts.c", "sail.c", "sail_failure.c", "sai
 
 
 def copy_reader(out):
+    copy_probes(out)
     shutil.copyfile(ROOT/"core_binding.py",out/"core_binding.py")
     for name in ("Kamotsu.toml","plan.json","src"):
         source = ROOT/READER/name
@@ -254,7 +254,7 @@ def audit(arm, model, collection, lean_bin, out):
     shutil.copytree(ROOT/WIDTH/"src",out/WIDTH/"src")
     shutil.copyfile(ROOT/WIDTH/"Kamotsu.toml",out/WIDTH/"Kamotsu.toml")
     for file in ("thumb_reset.py","thumb_machine.c","top_control.py","top_lower.py","top_reader.py",
-                 "top_correction.py","top_native.py","decode_syntax.py"):
+                 "decode_syntax.py"):
         shutil.copyfile(HERE/file,out/file)
     report = {**inputs["summary"],"collection":digest(manifest),"model":MODELS,"sources":ARM_INPUTS,
               "choices":plans,"source_width_uses":uses,"trace":TRACE_PINS,

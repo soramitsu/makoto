@@ -1,0 +1,142 @@
+// Service operations from the serde_json conformance driver. Append
+// receipt.mkt to this file before framing the library modules.
+mod json_scan;
+mod json_read;
+mod json_write;
+mod json_float;
+mod json_serde;
+mod json_canon;
+mod json_message;
+mod json_debug;
+
+use json_scan::Span;
+use json_scan::JsonError;
+
+const MAX_SIZE: usize = 16777216;
+const HEX: [u8; 16] = b"0123456789abcdef";
+
+fn print_hex(data: &[u8]) uses io {
+    let mut text = [0u8; 64];
+    let mut n = 0usize;
+    for i in 0usize..data.len() {
+        text[n] = HEX[(data[i] / 16) as usize];
+        text[n + 1] = HEX[(data[i] % 16) as usize];
+        n += 2;
+        if n == text.len() {
+            print_bytes(&text[0..n]);
+            n = 0;
+        }
+    }
+    print_bytes(&text[0..n]);
+}
+
+fn print_error(e: JsonError) uses io {
+    // A resource failure must never count as a rejected JSON document.
+    assert e.kind != json_scan::ERR_FIT && e.kind != json_scan::ERR_ALLOC
+        && e.kind != json_scan::ERR_SCRATCH;
+    print_str("err ");
+    print_uint(e.kind as u64);
+    print_str(" ");
+    print_uint(e.offset as u64);
+}
+
+fn checked(data: &[u8], profile: u8) -> bool {
+    match json_canon::check(&data, profile, MAX_SIZE) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn check_vector(data: &[u8], profile: u8, expected: &[u8]) uses alloc {
+    let mut v: Vec<u8> = vec_new();
+    let length = json_canon::canonical_vec(&data, profile, MAX_SIZE, &mut v);
+    assert length == Ok(expected.len());
+    assert v.len() == expected.len();
+    for i in 0usize..v.len() {
+        assert v[i] == expected[i];
+    }
+}
+
+fn op_canonical(data: &[u8], profile: u8) uses io, alloc {
+    let slots = data.len() / 4 + 1;
+    let capacity = 2 * data.len() + 2;
+    let mut scratch: Vec<usize> = vec_new();
+    let mut out: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut scratch, slots);
+    assert vec_try_reserve(&mut out, capacity);
+    for i in 0usize..slots { vec_push(&mut scratch, 0usize); }
+    for i in 0usize..capacity { vec_push(&mut out, 0u8); }
+    let result_bytes = json_canon::canonical(&data, profile, MAX_SIZE, &mut scratch[0..slots], &mut out[0..capacity]);
+    let n = match result_bytes {
+        Ok(length) => length,
+        Err(e) => {
+            print_error(e);
+            return;
+        }
+    };
+    assert n <= out.len();
+    // I for idempotence, C for canonical output, L for the measured length,
+    // V for vector output. Uppercase S means the input itself was canonical.
+    check_vector(&out[0..n], profile, &out[0..n]);
+    assert checked(&out[0..n], profile);
+    let measured = json_canon::canonical_len(&data, profile, MAX_SIZE, &mut scratch[0..slots]);
+    assert measured == Ok(n);
+    check_vector(&data, profile, &out[0..n]);
+    print_str("ok ");
+    print_hex(&out[0..n]);
+    print_str(" ICLV");
+    if checked(&data, profile) { print_str("S"); } else { print_str("s"); }
+}
+
+fn read_number(width: usize) -> Option<usize> uses io {
+    let mut value = 0usize;
+    for i in 0usize..width {
+        let byte = match read_byte() {
+            Some(b) => b,
+            None => { return None; },
+        };
+        value = value * 256 + (byte as usize);
+    }
+    Some(value)
+}
+
+fn main() -> u8 uses io, alloc {
+    // The service subset has no names field contents. Both lengths are
+    // big-endian. Only EOF between complete records ends the stream.
+    for record in 0usize..1048576 {
+        let op = match read_byte() {
+            Some(b) => b,
+            None => { return 0; },
+        };
+        if op != 118 && op != 99 && op != 114 && op != 116 { return 1; }
+        if read_number(2) != Some(0usize) { return 1; }
+        let n = match read_number(4) {
+            Some(length) => length,
+            None => { return 1; },
+        };
+        let mut data: Vec<u8> = vec_new();
+        if n > MAX_SIZE || !vec_try_reserve(&mut data, n) { return 1; }
+        for i in 0usize..n {
+            let byte = match read_byte() {
+                Some(b) => b,
+                None => { return 1; },
+            };
+            vec_push(&mut data, byte);
+        }
+        if op == 99 {
+            op_canonical(&data, json_canon::PROFILE_KASUMI);
+        } else if op == 114 {
+            op_canonical(&data, json_canon::PROFILE_RECEIPT);
+        } else {
+            match json_scan::parse(&data, json_scan::SERDE_DEPTH, MAX_SIZE) {
+                Ok(root) => {
+                    if op == 118 { print_str("ok"); }
+                    else { op_receipt(&data, root); }
+                },
+                Err(e) => { print_error(e); },
+            }
+        }
+        println();
+    }
+    1
+}

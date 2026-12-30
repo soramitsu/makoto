@@ -307,7 +307,7 @@ fn refuse(ctx: &Ctx, message: String, notes: Vec<String>) {
 
 /// Read a plan record and require that it is the approved plan.
 fn approved_file(ctx: &Ctx, path: &Path, expected: Digest) -> Result<PlanRecord, ()> {
-    let record = std::fs::read(path)
+    let record = crate::verify::read_input(path)
         .map_err(|e| e.to_string())
         .and_then(|bytes| PlanRecord::parse(&bytes))
         .map_err(|e| {

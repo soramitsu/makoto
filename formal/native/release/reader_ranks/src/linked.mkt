@@ -1,0 +1,452 @@
+// Project complete linked Core bodies for the prefix handoffs. The
+// composition uses the selected readers in increasing start order.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::item;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::json_object::checked;
+use std::json::is_value;
+use std::json::count;
+use std::json_members::overlay;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(v) => Some(v), Err(_) => None, }
+}
+
+fn read(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&dir,&name)?;
+    match std::fs::read(&p,67108864) { Ok(v) => Some(v), Err(_) => None, }
+}
+
+fn write(dir: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let p = path(&dir,&name)?;
+    match std::fs::write_new(&p,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn json(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&dir,&file)?;
+    checked(&raw)
+}
+
+fn report(dir: &[u8], file: &[u8], digest: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let doc = json(&dir,&file)?;
+    let owner = string(&doc,field(&doc,0,b"image_sha256"))?;
+    if !equal(&owner,&digest) {
+        eprint_bytes(&file);
+        eprint_bytes(b" checked a different linked candidate\n");
+        return None;
+    }
+    Some(doc)
+}
+
+
+fn digest(dir: &[u8], name: &[u8]) -> Option<[u8;64]> uses alloc,fs {
+    let p = path(&dir,&name)?;
+    match std::file_snapshot::digest(&p,0x1fffffffffffffff) {
+        Ok(d) => Some(d.hash),
+        Err(_) => None,
+    }
+}
+
+// Only the independent symbolic executor needs the scalar trace. Its
+// input span and the bytes charged by the path checker are identical.
+fn plan(dir: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let core = json(&dir,b"core")?;
+    let ranges = json(&dir,b"ranges")?;
+    let image = read(&dir,b"image")?;
+    let id = std::core_ranges::function_id(&core,b"payload",b"get_prefix")?;
+    let span = std::core_ranges::find(&ranges,id,image.len())?;
+    if span.end > image.len() || span.start >= span.end { return None; }
+    write(&dir,b"prefix-body",&image[span.start..span.end])?;
+    let mut out = writer();
+    put(&mut out,b"[[\"payload::get_prefix\",");
+    number(&mut out,id);
+    put(&mut out,b",");
+    number(&mut out,span.pc);
+    put(&mut out,b",");
+    number(&mut out,span.start as u64);
+    put(&mut out,b",");
+    number(&mut out,span.end as u64);
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn addresses(d: &[u8], key: &[u8], stops: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,&key))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut comma = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let pc = unsigned(&d,item(&d,row,0))?;
+        if stops {
+            let name = string(&d,item(&d,row,1))?;
+            if !equal(&name,b"_exit") && !equal(&name,b"___stack_chk_fail") { continue; }
+        }
+        if comma { put(&mut out,b","); }
+        comma = true;
+        number(&mut out,pc);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn selected(name: &[u8]) -> bool {
+    equal(&name,b"collections::open_sequence") || equal(&name,b"collections::open_map") ||
+    equal(&name,b"collections::open_entries") || equal(&name,b"collections::next_element") ||
+    equal(&name,b"collections::next_entry") || equal(&name,b"collections::empty_and_multi_element_sequences") ||
+    equal(&name,b"collections::map_entry_boundaries") || equal(&name,b"payload::read_length") ||
+    equal(&name,b"payload::read_count") || equal(&name,b"payload::read_field") ||
+    equal(&name,b"payload::read_bytes") || equal(&name,b"payload::read_option") ||
+    equal(&name,b"payload::read_result") || equal(&name,b"payload::get_span") ||
+    equal(&name,b"payload::get_tagged") || equal(&name,b"payload::read_string") ||
+    equal(&name,b"payload::valid_utf8") || equal(&name,b"simdutf8::invalid_span_and_empty_span")
+}
+
+fn table(core: &[u8], ranges: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc {
+    let names = std::core_ranges::function_names(&core)?;
+    let fns = array_offsets(&names,0)?;
+    let entries = array_offsets(&ranges,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let at = entries[i];
+        let id = unsigned(&ranges,item(&ranges,at,0))?;
+        if id >= fns.len() as u64 || id as usize >= fns.len() { return None; }
+        let name = string(&names,fns[id as usize])?;
+        let pc = unsigned(&ranges,item(&ranges,at,1))?;
+        let pos = unsigned(&ranges,item(&ranges,at,2))?;
+        let size = unsigned(&ranges,item(&ranges,at,3))?;
+        if pos >= limit as u64 || size == 0 || size > (limit as u64)-pos { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"name\":");
+        let quoted = std::json_string::encode(&name)?;
+        put(&mut out,&quoted);
+        put(&mut out,b",\"fid\":");
+        number(&mut out,id);
+        put(&mut out,b",\"pc\":");
+        number(&mut out,pc);
+        put(&mut out,b",\"pos\":");
+        number(&mut out,pos);
+        put(&mut out,b",\"size\":");
+        number(&mut out,size);
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn address(data: &[u8], name: &[u8]) -> Option<u64> uses alloc {
+    let row = std::json_array::unique_by_string(&data,0,b"name",&name)?;
+    unsigned(&data,field(&data,row,b"pc"))
+}
+
+fn functions(dir: &[u8], core: &[u8], image: &[u8], data: &[u8], leaf: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let index = std::json_array::index_by_string(&data,0,b"name")?;
+    let rows = if leaf { array_offsets(&data,0)? } else { std::json_array::order_by_unsigned(&data,0,b"pc")? };
+    let mut code = writer();
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut comma = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let name = string(&data,field(&data,row,b"name"))?;
+        if std::json_object::get(&index,&name)? != row { return None; }
+        if !leaf && !selected(&name) { continue; }
+        let pc = unsigned(&data,field(&data,row,b"pc"))?;
+        let fid = unsigned(&data,field(&data,row,b"fid"))?;
+        let pos = unsigned(&data,field(&data,row,b"pos"))? as usize;
+        let n = unsigned(&data,field(&data,row,b"size"))? as usize;
+        if pos >= image.len() || n == 0 || n > image.len()-pos { return None; }
+        put(&mut code,&image[pos..pos+n]);
+        if comma { put(&mut out,b","); }
+        comma = true;
+        put(&mut out,b"[");
+        if leaf { number(&mut out,fid); put(&mut out,b","); }
+        number(&mut out,pc);
+        put(&mut out,b",");
+        number(&mut out,n as u64);
+        put(&mut out,b",");
+        let quoted = std::json_string::encode(&name)?;
+        put(&mut out,&quoted);
+        if leaf {
+            let mut typed = false;
+            if equal(&name,b"payload::get_span") {
+                let f = item(&core,field(&core,0,b"fns"),fid as usize);
+                let p = item(&core,field(&core,f,b"params"),3);
+                let local = unsigned(&core,field(&core,p,b"local"))?;
+                if local > core.len() as u64 { return None; }
+                let v = item(&core,field(&core,f,b"locals"),local as usize);
+                typed = is_value(&core,field(&core,v,b"ty"),b"\"Bool\"");
+            }
+            if typed { put(&mut out,b",true"); } else { put(&mut out,b",false"); }
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let bytes = finish(code)?;
+    write(&dir,b"code",&bytes)?;
+    finish(out)
+}
+
+fn verify(dir: &[u8], doc: &[u8], key: &[u8], name: &[u8]) -> Option<()> uses alloc,fs,io {
+    let expected = string(&doc,field(&doc,0,&key))?;
+    let actual = digest(&dir,&name)?;
+    if !equal(&expected,&actual) {
+        eprint_bytes(b"different proof source ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    Some(())
+}
+
+fn leaf_data(fields: &mut Vec<u8>, dir: &[u8], sha: &[u8], readers: &[u8], target: u64)
+    -> Option<()> uses alloc,fs,io {
+    let utf = report(&dir,b"utf8-complete.json",&sha)?;
+    let name = string(&utf,field(&utf,0,b"name"))?;
+    if !equal(&name,b"simdutf8::valid_utf8") || unsigned(&utf,field(&utf,0,b"start"))? != target {
+        eprint_bytes(b"different UTF validator\n");
+        return None;
+    }
+    let packet = json(&dir,b"scalar")?;
+    let text = string(&packet,item(&packet,0,0))?;
+    let existing = read(&dir,b"ScalarProgress.lean")?;
+    if !equal(&existing,&text) {
+        eprint_bytes(b"different scalar proof\n");
+        return None;
+    }
+    let info = item(&packet,0,1);
+    add_value(&mut fields,b"path_lengths",&packet,field(&packet,info,b"path_lengths"))?;
+    let key = b"instruction_bound_including_ret";
+    add_value(&mut fields,&key,&packet,field(&packet,info,&key))?;
+    add_value(&mut fields,b"sites",&readers,field(&readers,0,b"sites"))?;
+    let excluded = b"excluded_fixture_sites";
+    add_value(&mut fields,&excluded,&readers,field(&readers,0,&excluded))?;
+    Some(())
+}
+
+fn composed_data(fields: &mut Vec<u8>, dir: &[u8], sha: &[u8], readers: &[u8], target: u64, data: &[u8])
+    -> Option<()> uses alloc,fs,io {
+    let domains = report(&dir,b"acyclic-domains.json",&sha)?;
+    verify(&dir,&domains,b"proof_sha256",b"AcyclicDomains.lean")?;
+    let control = report(&dir,b"bounds.json",&sha)?;
+    let proofs = encoded(&control,field(&control,0,b"verification_sources"))?;
+    verify(&dir,&proofs,b"ControlBounds.lean.inc",b"ControlBounds.lean")?;
+    let fixtures = report(&dir,b"fixtures.json",&sha)?;
+    let public = encoded(&readers,field(&readers,0,b"sites"))?;
+    let private_sites = encoded(&fixtures,field(&fixtures,0,b"sites"))?;
+    let all = std::json_array::concat(&public,&private_sites)?;
+    let wrapper = address(&data,b"payload::valid_utf8")?;
+    if wrapper > u64::MAX-24 { return None; }
+    let mut extra = writer();
+    put(&mut extra,b"[{\"address\":");
+    number(&mut extra,wrapper+24);
+    put(&mut extra,b",\"caller\":\"payload::valid_utf8\",\"callee\":\"simdutf8::valid_utf8\",\"target\":");
+    number(&mut extra,target);
+    put(&mut extra,b",\"theorem\":\"Norito.Release.Utf8Progress.payloadCallsValidator\"}]");
+    let last = finish(extra)?;
+    let sites = std::json_array::concat(&all,&last)?;
+    add(&mut fields,b"sites",&sites,false)?;
+    add_unsigned(&mut fields,b"public",count(&public,0)? as u64)?;
+    add_unsigned(&mut fields,b"prefix",address(&data,b"payload::get_prefix")?)?;
+    add_unsigned(&mut fields,b"utf",target)?;
+    add_unsigned(&mut fields,b"other",address(&data,b"payload::put_prefix")?)?;
+    Some(())
+}
+
+fn prepare(dir: &[u8], leaf: bool) -> Option<Vec<u8>> uses fs,alloc,io {
+    let image = read(&dir,b"image")?;
+    let sha = hex(&image);
+    let readers = report(&dir,b"readers.json",&sha)?;
+    let core = json(&dir,b"core")?;
+    let ranges = json(&dir,b"ranges")?;
+    let data = table(&core,&ranges,image.len())?;
+    let target = address(&data,b"simdutf8::valid_utf8")?;
+    let mut fields: Vec<u8> = vec_new();
+    if leaf { leaf_data(&mut fields,&dir,&sha,&readers,target)?; }
+    else { composed_data(&mut fields,&dir,&sha,&readers,target,&data)?; }
+    let index = json(&dir,b"index")?;
+    let links = json(&dir,b"links")?;
+    let starts = addresses(&index,b"functions",false)?;
+    let imports = addresses(&links,b"imports",false)?;
+    let stops = addresses(&links,b"imports",true)?;
+    let rows = functions(&dir,&core,&image,&data,leaf)?;
+    add(&mut fields,b"functions",&rows,false)?;
+    add(&mut fields,b"starts",&starts,false)?;
+    add(&mut fields,b"imports",&imports,false)?;
+    add(&mut fields,b"stops",&stops,false)?;
+    add_value(&mut fields,b"probes",&links,field(&links,0,b"probes"))?;
+    object(&fields)
+}
+
+fn entries(request: &[u8], rank: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&rank,item(&rank,0,1))?;
+    let fns = array_offsets(&request,field(&request,0,b"functions"))?;
+    if rows.len() != fns.len() || rows.len() != 18 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= fns.len() { return None; }
+        let pc = unsigned(&rank,item(&rank,rows[i],0))?;
+        if pc != unsigned(&request,item(&request,fns[i],0))? { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"start\":");
+        number(&mut out,pc);
+        put(&mut out,b",\"name\":");
+        put_json(&mut out,&request,item(&request,fns[i],2))?;
+        put(&mut out,b",\"instruction_budget\":");
+        put_json(&mut out,&rank,item(&rank,rows[i],1))?;
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn handoffs(request: &[u8], rank: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let calls = array_offsets(&rank,item(&rank,0,2))?;
+    let sites = array_offsets(&request,field(&request,0,b"sites"))?;
+    // The closed fixture inventory also contains transfers from outside
+    // this reader family. Only charge sites reached by its 18 entries.
+    if calls.len() > sites.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let call = calls[i];
+        let pc = unsigned(&rank,item(&rank,call,0))?;
+        let mut row = request.len();
+        for j in 0usize..sites.len() {
+            if j >= sites.len() { return None; }
+            if unsigned(&request,field(&request,sites[j],b"address"))? == pc {
+                if row < request.len() { return None; }
+                row = sites[j];
+            }
+        }
+        if row >= request.len() { return None; }
+        let original = encoded(&request,row)?;
+        let mut fields: Vec<u8> = vec_new();
+        add_unsigned(&mut fields,b"pc",pc)?;
+        add_value(&mut fields,b"transfer",&rank,item(&rank,call,1))?;
+        let extra = object(&fields)?;
+        let joined = overlay(&original,&extra)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&joined);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn composed_receipt(fields: &mut Vec<u8>, dir: &[u8], rank: &[u8]) -> Option<()> uses alloc,fs {
+    let request = json(&dir,b"request")?;
+    let rows = entries(&request,&rank)?;
+    let calls = handoffs(&request,&rank)?;
+    let core = read(&dir,b"core")?;
+    let sorted = std::json_order::sorted_ascii(&core)?;
+    let spaced = std::json_text::spaced(&sorted)?;
+    let program = hex(&spaced);
+    let kernel = digest(&dir,b"compiled/AcyclicKernel.lean")?;
+    let join = digest(&dir,b"compiled/AcyclicComplete.lean")?;
+    let domains = digest(&dir,b"acyclic-domains.json")?;
+    let prefix = json(&dir,b"compiled/prefix/prefix-control.json")?;
+    let tail = unsigned(&rank,item(&rank,0,5))?;
+    let mut changes: Vec<u8> = vec_new();
+    add_unsigned(&mut changes,b"changed_tail_target",tail)?;
+    add_unsigned(&mut changes,b"underbudget",tail)?;
+    add_value(&mut changes,b"self_loop",&rank,item(&rank,0,6))?;
+    let mutations = object(&changes)?;
+    add(&mut fields,b"core_sha256",&program,true)?;
+    add(&mut fields,b"entries",&rows,false)?;
+    add(&mut fields,b"handoffs",&calls,false)?;
+    add_value(&mut fields,b"concrete_caller_words",&rank,item(&rank,0,3))?;
+    add_value(&mut fields,b"leaf_sites",&rank,item(&rank,0,4))?;
+    add(&mut fields,b"mutations",&mutations,false)?;
+    add(&mut fields,b"domain_report_sha256",&domains,true)?;
+    add(&mut fields,b"source_sha256",&kernel,true)?;
+    add(&mut fields,b"scalar_join_sha256",&join,true)?;
+    add(&mut fields,b"checked_module",b"Norito.Release.Acyclic.allKernelReturns",true)?;
+    add(&mut fields,b"prefix_control",&prefix,false)?;
+    add(&mut fields,b"native_register_lemma",b"Norito.Release.Acyclic.reachedPrefixMode",true)?;
+    add(&mut fields,b"arguments",b"Typed valid caller-owned memory, private stack and ordinary ARM64/Darwin returns. Caller conditionals can choose either successor. At actual prefix calls the reached W3 transfer implies the scalar mode precondition. The UTF leaf permits every u64 interval. The budget charges every internal call and every native return, with a conservative 19-word allowance for the UTF entry. External memcpy instructions inside Darwin are outside the instruction count.",true)?;
+    Some(())
+}
+
+fn leaf_receipt(fields: &mut Vec<u8>, dir: &[u8], rank: &[u8]) -> Option<()> uses alloc,fs {
+    let scalar = json(&dir,b"scalar")?;
+    let utf = json(&dir,b"utf8-complete.json")?;
+    let start = unsigned(&utf,field(&utf,0,b"start"))?;
+    let sites = item(&rank,0,1);
+    if count(&rank,sites)? != 18 || unsigned(&rank,item(&rank,0,3))? != start { return None; }
+    let source = digest(&dir,b"compiled/AcyclicDomains.lean")?;
+    let prefix = digest(&dir,b"ScalarProgress.lean")?;
+    let cnf = digest(&dir,b"problem.cnf")?;
+    let lrat = digest(&dir,b"refutation.lrat")?;
+    let mut certificate: Vec<u8> = vec_new();
+    add(&mut certificate,b"dimacs_sha256",&cnf,true)?;
+    add(&mut certificate,b"lrat_sha256",&lrat,true)?;
+    add(&mut certificate,b"method",b"independent RUP replay of the sole permitted BV evaluation assertion",true)?;
+    let refutation = object(&certificate)?;
+    let mut changes: Vec<u8> = vec_new();
+    add_value(&mut changes,b"pc",&rank,item(&rank,0,4))?;
+    add_unsigned(&mut changes,b"original",0x52800023)?;
+    add_unsigned(&mut changes,b"mutated",0x52800043)?;
+    add(&mut changes,b"theorem",b"nonBooleanModeRejected",true)?;
+    let mutation = object(&changes)?;
+    add(&mut fields,b"proof_sha256",&source,true)?;
+    add(&mut fields,b"prefix_proof_sha256",&prefix,true)?;
+    add_value(&mut fields,b"prefix",&scalar,item(&scalar,0,1))?;
+    add(&mut fields,b"prefix_refutation",&refutation,false)?;
+    add_value(&mut fields,b"utf8_site",&rank,item(&rank,0,2))?;
+    add_unsigned(&mut fields,b"utf8_target",start)?;
+    add_value(&mut fields,b"prefix_sites",&rank,sites)?;
+    add(&mut fields,b"entry_assumption",b"typed Bool in W3 only for payload::get_span; ordinary readable/stack ABI loans",true)?;
+    add(&mut fields,b"mutation",&mutation,false)?;
+    Some(())
+}
+
+fn publish(dir: &[u8], leaf: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let image = digest(&dir,b"image")?;
+    let rank = json(&dir,b"rank")?;
+    let generated = string(&rank,item(&rank,0,0))?;
+    let compiled = if leaf { read(&dir,b"compiled/AcyclicDomains.lean")? }
+                   else { read(&dir,b"compiled/AcyclicImage.lean")? };
+    if !equal(&generated,&compiled) { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"image_sha256",&image,true)?;
+    if leaf { leaf_receipt(&mut fields,&dir,&rank)?; }
+    else { composed_receipt(&mut fields,&dir,&rank)?; }
+    let doc = object(&fields)?;
+    let sorted = std::json_order::sorted_ascii(&doc)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    std::bytes::concat(&pretty,b"\n")
+}
+
+pub fn inspect(mode: &[u8], dir: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 { return None; }
+    if equal(&mode,b"--plan") { return plan(&dir); }
+    if equal(&mode,b"--trace") {
+        let raw = json(&dir,b"trace")?;
+        return overlay(&raw,b"{\"bound\":null,\"witness\":null,\"callees\":null}");
+    }
+    if equal(&mode,b"--leaf") { return prepare(&dir,true); }
+    if equal(&mode,b"--bind") { return prepare(&dir,false); }
+    if equal(&mode,b"--publish-leaf") { return publish(&dir,true); }
+    if equal(&mode,b"--publish") { return publish(&dir,false); }
+    None
+}

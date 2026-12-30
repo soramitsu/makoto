@@ -1,0 +1,131 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::words64_le;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+
+struct Results {
+    requests: Writer,
+    events: Writer,
+    totals: [u64;5],
+}
+
+fn event(stream: &mut Writer, kind: u64, x: u64, y: u64, z: u64) uses alloc {
+    let row = [kind,x,y,z];
+    words64_le(&mut stream,&row);
+}
+
+fn increment(r: &mut Results, index: usize) -> Option<()> {
+    if index >= 5 || r.totals[index] >= 43758 { return None; }
+    r.totals[index] += 1;
+    Some(())
+}
+
+// Addresses and remaining counts have the same modulo-2^64 representation
+// as the seven little-endian input words. Even variants carry signed sizes.
+fn path(r: &mut Results, i: u64, reverse: bool, line: u64,
+        count: u64, residual: u64, candidate: u64) -> Option<()> uses alloc
+{
+    let step = if i >= 6 { 16u64 } else { 1u64 };
+    let signed = i%2 == 0;
+    let negative = signed && !reverse;
+    let extent = (count+%residual)*%step;
+    let mut size = if negative { 0u64-%extent } else { extent };
+    let stage = if negative { 0u64-%(count*%step) } else { count*%step };
+    let end = negative || (reverse && !signed);
+    let mut dst = 0xa00000000004000u64+%(if end { extent } else { 0u64 });
+    let mut src = 8192u64+%(if i < 4 && end { extent } else { 0u64 });
+    let direction = if reverse { 8u64 } else { 0u64 };
+    let request = [candidate,i,dst,src,size,stage,direction];
+    words64_le(&mut r.requests,&request);
+    increment(&mut r,3)?;
+    let mut status = 0u64;
+    for j in 0usize..count as usize {
+        event(&mut r.events,1,candidate*%step,step,0);
+        let offset = if negative { size } else if !reverse { 0u64 }
+                     else if signed { size-%step } else { 0u64-%step };
+        let address = dst+%offset;
+        if candidate == 0 {
+            // A zero slice fails before the read. A zero-width store
+            // stops before it can reach integer division in alignment.
+            if line != 0 {
+                status = 1;
+                increment(&mut r,0)?;
+                event(&mut r.events,7,line,0,0);
+            } else {
+                status = 2;
+                increment(&mut r,4)?;
+                event(&mut r.events,8,address,0,0);
+            }
+            break;
+        }
+        increment(&mut r,1)?;
+        let mut byte = 167u64;
+        if i < 4 {
+            let from = src+%offset;
+            byte = (from*%37+%23)&255;
+            event(&mut r.events,2,from,1,byte);
+        }
+        event(&mut r.events,3,address,step,byte);
+        if i >= 6 {
+            event(&mut r.events,4,address,(address>>56)&15,0);
+            increment(&mut r,2)?;
+        }
+        size = if negative { size+%step } else { size-%step };
+        event(&mut r.events,5,1,size,64);
+        if !signed {
+            dst = if reverse { dst-%step } else { dst+%step };
+            event(&mut r.events,5,0,dst,64);
+            if i < 4 {
+                src = if reverse { src-%step } else { src+%step };
+                event(&mut r.events,5,2,src,64);
+            }
+        }
+    }
+    if status == 0 { event(&mut r.events,6,dst,src,size); }
+    let ticks = if status == 0 { count } else { 1u64 };
+    let checks = if i >= 6 || (i >= 2 && i < 4 && candidate == 1) { 3u64 } else { 2u64 };
+    event(&mut r.events,9,status,ticks,ticks*%checks);
+    Some(())
+}
+
+pub fn trials(observed: &[u8], replay: bool) -> Option<Vec<u8>> {
+    if replay && observed.len() != 1400256 { return None; }
+    let mut r = Results { requests:writer(),events:writer(),totals:[0u64;5] };
+    let lines = [7947u64,7956,7973,7979,9010,9031,0,0,0,0];
+    let counts = [0u64,1,2,3,7,8,9,15,16,17,31,32,33,63,64];
+    let extra = [0u64,1,3];
+    for j in 0usize..10 {
+        let i = if j < 4 { j/2 } else { j-2 };
+        let reverse = j == 1 || j == 3;
+        for n in 0usize..15 {
+            for k in 0usize..3 {
+                for policy in 0usize..2 {
+                    path(&mut r,i as u64,reverse,lines[j],counts[n],extra[k],policy as u64)?;
+                }
+            }
+        }
+    }
+    let raw = std::byte_writer::take(&mut r.requests)?;
+    let expected = std::byte_writer::take(&mut r.events)?;
+    if raw.len() != 50400 || expected.len() != 1400256 { return None; }
+    if replay && !equal(&expected,&observed) { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"badSlice\":");
+    number(&mut out,r.totals[0]);
+    put(&mut out,b",\"blocks\":");
+    number(&mut out,r.totals[1]);
+    put(&mut out,b",\"tags\":");
+    number(&mut out,r.totals[2]);
+    put(&mut out,b",\"trials\":");
+    number(&mut out,r.totals[3]);
+    put(&mut out,b",\"zeroStore\":");
+    number(&mut out,r.totals[4]);
+    put(&mut out,b"}\n");
+    if !replay { put(&mut out,&raw); }
+    let output = finish(out)?;
+    if output.len() <= 2 { return None; }
+    Some(output)
+}

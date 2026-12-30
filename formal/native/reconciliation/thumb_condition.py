@@ -14,7 +14,7 @@ from decode_syntax import flatten, require
 from top_reader import ControlReader
 from thumb_reset import ARM_INPUTS, abi, copy_reader
 from top_control import MODEL, PROCS, Trees, c_index, checked, digest, lower, source, write_json
-from top_native import NEW_RUNTIME
+from top_control import NEW_RUNTIME
 
 HERE = Path(__file__).resolve().parent
 OBSERVED = "24cd0657255979ad24498960d90bacba28953166557afd5c9c9179a2c06aa22b"
@@ -24,7 +24,7 @@ THEOREMS = ["encoded", "setup_eq", "default_t16", "setter", "stored", "always", 
 SCRIPTS = [
     "thumb_condition.c", "thumb_condition.py", "ThumbCondition.lean",
     "thumb_reset.py", "top_control.py", "top_lower.py", "top_reader.py",
-    "top_native.py", "top_correction.py", "decode_syntax.py", "TopControl.lean",
+    "decode_syntax.py", "TopControl.lean",
     "regenerated_tokens.py", "regenerated_binding.py",
     "branch_project.py",
 ]

@@ -8,7 +8,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import runpy
 import shutil
 import subprocess
@@ -18,7 +17,9 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 CONSOLE = runpy.run_path(str(HERE / "check-windows-release.py"))
 SERVICES = runpy.run_path(str(HERE / "check-windows-services.py"))
-from formal.native.windows import approval, release_bundle
+from formal.native.windows import approval, receipt, release_bundle
+
+GATE = "windows/release_gate"
 
 COUNTS = {**CONSOLE["FIXTURES"], **SERVICES["FIXTURES"]}
 
@@ -83,45 +84,28 @@ def qualify(args, root, name):
         # An operator verification for another artifact cannot promote the
         # fixture archive. Compare all reproduced bytes, including the lock.
         with zipfile.ZipFile(args.match / (name + ".zip")) as bundle:
-            subject = (pkg / "subject.json").read_bytes()
-            if (bundle.read("subject.json") != subject or
-                    bundle.read("Kamotsu.lock") != (pkg / "Kamotsu.lock").read_bytes() or
-                    any(bundle.read(p.relative_to(generation).as_posix()) != p.read_bytes()
-                        for p in generation.rglob("*") if p.is_file())):
-                raise ValueError(f"{name} operator release differs from archived release")
+            names = sorted(p.relative_to(generation).as_posix() for p in generation.rglob("*") if p.is_file())
+            try:
+                subject = receipt.run_checker(
+                    GATE, ["compare", pkg.as_posix(), generation.as_posix()],
+                    [receipt.encoded(names), bundle.read("subject.json"), bundle.read("Kamotsu.lock"),
+                     *(bundle.read(name) for name in names)])
+            except (KeyError, ValueError) as error:
+                raise ValueError(f"{name} operator release differs from archived release") from error
             args.bound[name] = approval.record(name, subject, args.credentials)
     print(f"{name} {pin} passed signed verification and locked reproduction", flush=True)
 
 
 def unpack_approvals(path, directory):
-    """Decode public signatures only. Trust comes from the separate policy files."""
-    data = json.loads(path.read_bytes())
-    signer = data["reviewer"]
-    approvals = data["approvals"]
-    if set(approvals) != set(COUNTS) or not re.fullmatch("[0-9a-f]{64}", signer):
-        raise ValueError("unexpected review inventory")
-    for record in approvals.values():
-        pin, signature = record["digest"], record["signature"]
-        if not re.fullmatch("[0-9a-f]{64}", pin) or not re.fullmatch("[0-9a-f]{128}", signature):
-            raise ValueError("malformed approval")
-        group = directory / pin
-        group.mkdir(parents=True)
-        (group / (signer + ".sig")).write_bytes(bytes.fromhex(signature))
+    receipt.run_checker(GATE, ["unpack", directory.as_posix()], [path.read_bytes()])
 
 
 def operator_inputs(root, inputs=None):
     """Materialize independently configured public policies and detached signatures."""
     policies, signatures = inputs if inputs is not None else approval.operator_inputs()
-    directory = root / "policies"
-    directory.mkdir()
-    for name, policy in policies.items():
-        (directory / (name + ".toml")).write_bytes(policy.encode("utf-8"))
-    reviews = root / "signatures"
-    for pin, group in signatures.items():
-        (reviews / pin).mkdir(parents=True)
-        for key, signature in group.items():
-            (reviews / pin / (key + ".sig")).write_bytes(bytes.fromhex(signature))
-    return directory, reviews
+    receipt.run_checker(GATE, ["operator", root.as_posix()],
+                        [receipt.encoded(policies), receipt.encoded(signatures)])
+    return root / "policies", root / "signatures"
 
 
 def main():
@@ -150,6 +134,7 @@ def main():
             continue
         if isinstance(path, Path):
             setattr(args, key, path.resolve(strict=key != "export"))
+    os.environ.setdefault("KAMOTSU", str(args.kamotsu))
     args.machine = SERVICES["pe_machine"](args.kamotsu.read_bytes())
     if args.machine not in CONSOLE["TARGETS"].values():
         parser.error("requires Windows x86-64 or ARM64 kamotsu")

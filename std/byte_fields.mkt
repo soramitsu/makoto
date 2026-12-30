@@ -107,6 +107,25 @@ pub fn word(text: &[u8], offset: usize) -> Option<Span> {
     Some(Span { start: a, end: b, next: b })
 }
 
+pub fn split_words(text: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut parts: Vec<Vec<u8>> = vec_new();
+    let mut i = 0usize;
+    while i < text.len()
+        invariant i <= text.len()
+        decreases text.len() - i
+    {
+        let part = match word(&text,i) { Some(s) => s, None => { break; }, };
+        if part.start < i || part.start >= part.end || part.end > text.len() { return None; }
+        let value = std::bytes::copy(&text[part.start..part.end])?;
+        let room = vec_try_reserve(&mut parts,1);
+        if !room { return None; }
+        vec_push(&mut parts,value);
+        i = part.end;
+    }
+    if parts.len() > text.len() { return None; }
+    Some(parts)
+}
+
 pub fn contains_line(text: &[u8], key: &[u8]) -> bool {
     if text.len() == 0 || key.len() > text.len() { return false; }
     let mut i = 0usize;
@@ -192,6 +211,26 @@ pub fn identifier(text: &[u8], offset: usize) -> Option<Span> {
         b += 1;
     }
     Some(Span { start: a, end: b, next: b })
+}
+
+pub fn prefixed_digits(text: &[u8], offset: usize, prefix: &[u8]) -> Option<Span> {
+    if prefix.len() == 0 || offset >= text.len() { return None; }
+    let mut pos = offset;
+    while pos < text.len()
+        invariant offset <= pos && pos <= text.len()
+        decreases text.len()-pos
+    {
+        let a = std::bytes::find(&text,&prefix,pos);
+        if a < pos || a >= text.len() || prefix.len() >= text.len()-a { return None; }
+        match digit_run(&text,a+prefix.len(),10) {
+            Some(s) => {
+                if s.end <= a || s.end > text.len() { return None; }
+                return Some(Span { start:a, end:s.end, next:s.end });
+            },
+            None => { pos = a+1; },
+        }
+    }
+    None
 }
 
 pub fn prefixed_identifier(text: &[u8], offset: usize, prefix: &[u8]) -> Option<Span> {

@@ -41,6 +41,24 @@ cmp "$here/hardware.json" out
 sed 's/2040/2041/' "$here/hardware.json" >changed
 reject 'unexpected grouped instruction observation' check changed
 
+# Independent scalar fixture records, including the full incoming register
+# banks and all four chains of calls without resetting the ledger.
+stream scalar-cases 8f79f1cc4ea91e5f616e73abea678a2678dda58f45c41b64fa1441bfc4ed7f56
+stream scalar-chains e49f6666d2d7ead8729e2525532e02726edf89e6bbb376fea453be58ae3141ed
+stream scalar-registers 141a46b5c9b7599a347fd7905eae64cb69f2befd75d2b05fd42e1f8c4406bece
+gzip -dc "$here/fixtures/scalar.gz" >scalar
+body=1b57d9cc12072bf021bddb61ed541b68b39a33ad6cf13a791280973b9e2c4197
+test "$(digest scalar)" = "$body"
+printf '[[65536,"%s"]]' "$(od -An -v -tx1 scalar | tr -d ' \n')" >selected
+printf '{"builds":{"collected":{"body":"%s"}}}' "$body" >pins
+sed 's/65536/65539/' selected >unaligned
+sed 's/1b57/2b57/' pins >different
+reject 'different linked batch instructions' scalar selected different collected 1
+reject 'different linked batch instructions' scalar unaligned pins collected 1
+reject '' scalar selected pins missing 1
+reject '' scalar selected pins collected 2
+echo 'Checked 622 scalar cases, 13 chained calls, incoming registers and linked body pins.'
+
 # Test the arbitrary-input reader separately from the generated trials.
 zeros() { dd if=/dev/zero of="$1" bs="$2" count=1 2>/dev/null; }
 put() { printf '%b' "$3" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null; }
@@ -147,6 +165,16 @@ if test -n "${UNICORN_SDK:-}"; then
         -I "$sdk/include" "$here/../retail_link/unicorn.c" "$sdk/lib/libunicorn.a" -lm -lpthread -o host
     ./host --trials <trace >observed 5>report
     cmp replies observed
+    mkfifo requests observations
+    "$bin" scalar selected pins collected 1 >requests <observations &
+    child=$!
+    if ! ./host --stores <requests >observations 5>summary; then
+        kill "$child" 2>/dev/null || true
+        exit 1
+    fi
+    wait "$child"
+    test "$(digest summary)" = e093f864fe4b7e9490291026b4b455689e49c56404d6a161e139e80a88bdcd76
+    echo 'Checked the scalar calls and six instruction edits in Unicorn.'
     test "$(digest report)" = cae0da488287d2875088c9fd28951c3117f007feb2f2e91e41feb6bda83d8fb7
 fi
 head -c 7888 replies >first

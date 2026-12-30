@@ -68,7 +68,9 @@ adaptive=${MAKOTO_ADAPTIVE_CHECKS:-$(tool adaptive_checks)}
 host=${PYTHON:-python3}
 template=$here/adaptive_checks/AdaptiveSelectorRelease.lean.in
 artifact=package/target/release/niue_fee_reconciliation
-observe() { "$host" -OB "$here/adaptive_verify.py" --projection-observations "$machine" "$@"; }
+ADAPTIVE_RELEASE=${ADAPTIVE_RELEASE:-$(tool adaptive_release)}
+export ADAPTIVE_RELEASE
+observe() { PYTHON="$host" bash "$here/adaptive_rows.sh" "$machine" "$@"; }
 
 # Reconstruct every unsimplified selector graph with the independent CPU.
 sample() {

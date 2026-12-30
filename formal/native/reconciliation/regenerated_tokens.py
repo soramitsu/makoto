@@ -5,6 +5,7 @@ grammars. No compiler-generated name, expression or statement becomes
 executable Lean source.
 """
 import json
+from functools import lru_cache
 import os
 import subprocess
 import tempfile
@@ -24,6 +25,7 @@ sys.path.pop(0)
 
 CHECKER = "reconciliation/branch_readback"
 RECORDER = "reconciliation/recorder_checks"
+EMULATOR = "reconciliation/emulator_readback"
 
 
 EMISSIONS = "reconciliation/compiler_views"
@@ -192,6 +194,21 @@ def protocol(sources):
     return callback("checked", (HERE/"step_stream.h").read_bytes(), encoded(sources))
 
 
+def emulator_projection(lib, root, model):
+    src = root if root.name == "src" else root/"src"
+    pins = dict(arm_info(src,"new")["inputs"])
+    library = lib/"concurrency_interface"
+    common = read(library/"common.sail", 1<<20, "3abd5b1214933b7011623df54bea79f0f04441df384e4d909cd1b81fe0a671f8")
+    outcomes = read(library/"translation.sail", 1<<20, "39bb6ac26b99466406dfb26186fcd53d389aebb7fe72b3f702ef6e003e7ff658")
+    interface = read(src/"interface.sail", 1<<20, pins["src/interface.sail"])
+    return json.loads(run_checker(EMULATOR, ["project"], [common,outcomes,interface,model]))
+
+
+def emulator_witness(data):
+    template = HERE/"emulator_readback/EmulatorReadback.lean.in"
+    return run_checker(EMULATOR, ["witness"], [encoded(data)], trailing=[template]).decode()
+
+
 def recorder_witness(data):
     header = (HERE/"regenerated_run.h").read_bytes()
     template = HERE/"recorder_checks/RecorderReadback.lean.in"
@@ -328,12 +345,11 @@ def portable(proj):
     report("controls", facts, bits)
 
 
-def emission(proj, path):
-    if __package__:
-        from . import regenerated_handlers as reader
-    else:
-        import regenerated_handlers as reader
+def dispatch_slots(model, tables, current):
+    return json.loads(run_checker(ARGUMENTS, ["slots", str(int(current))], [model, encoded(tables)]))
 
+
+def emission(proj, path):
     bits, sizes, reports = bytearray(), [], []
     groups = group_sizes()
     raw = proj.pin.read(path, 512 << 20, proj.MODEL)
@@ -341,13 +357,13 @@ def emission(proj, path):
     spans = {name.encode(): (part.start, part.stop) for name, part in index.items()}
     tables = {key: [(tag,) for tag in range(n)] for key, n in groups.items()}
     first, last = spans[b"z__DecodeA64_Reserved"]
-    entries = reader.rb.SLOT.findall(raw[first:last])
+    entries = re.findall(rb"zghz3\d+", raw[first:last])
     a, b = entries[0], entries[2]
     check(len(a) == len(b), "different dispatch storage widths")
 
     def observe(code):
         try:
-            reader.dispatch_slots(code, spans, tables, True)
+            dispatch_slots(code, tables, True)
         except ValueError as err:
             return str(err)
         return ""
@@ -382,21 +398,34 @@ def emission(proj, path):
     report("emission", [sizes, reports], bits)
 
 
-def retained(proj, replay, root):
+def ledger(mode, *inputs, paths=()):
+    return run_checker("reconciliation/operand_checks", ["replay-"+mode,HERE,*paths], inputs)
+
+
+@lru_cache(maxsize=1)
+def replay_plan():
+    return json.loads(ledger("plan"))
+
+
+def verify_reports(reports):
+    return int(ledger("count",encoded(reports)))
+
+
+def retained(proj, root):
     from copy import deepcopy
 
     inputs, bits = probes(), bytearray()
     obs = json.loads(proj.pin.read(root/"observations.json", 2 << 20, proj.REPORT))
     reports = json.loads((root/"reports.json").read_bytes())
-    count = replay.verify(reports)
+    count = verify_reports(reports)
     declared = json.loads((root/"summary.json").read_bytes())["conclusions"]
     for key, text in reports.items():
-        verdict(bits, replay.verify, {**reports, key: text+"unexpected axiom\n"})
+        verdict(bits, verify_reports, {**reports, key: text+"unexpected axiom\n"})
     address, context = obs["address"], obs["context"]
     actual = [
         branch_text("witness", obs["programs"]),
         witness(obs["old"], obs["fresh"], obs["sail"], obs["generated"]),
-        replay.translation_flow.witness(address),
+        proj.translation_flow.witness(address),
         proj.translation_context.witness(context),
     ]
     names = ("BranchCode", "BranchObservations", "AddressInstances", "ContextTables")
@@ -410,7 +439,7 @@ def retained(proj, replay, root):
     for op in inputs["ops"]:
         changed = deepcopy(address)
         changed["current"][0][0] = op
-        verdict(bits, replay.translation_flow.witness, changed)
+        verdict(bits, proj.translation_flow.witness, changed)
     changed = deepcopy(context)
     changed["generated"]["contexts"][0][0] = "changed.axiom"
     verdict(bits, proj.translation_context.witness, changed)
@@ -424,16 +453,15 @@ def retained(proj, replay, root):
 def observe():
     import os
     if __package__:
-        from . import regenerated_projection as proj, regenerated_replay as replay
+        from . import regenerated_projection as proj
     else:
         import regenerated_projection as proj
-        import regenerated_replay as replay
 
     portable(proj)
     if code := os.getenv("MAKOTO_TEST_SAIL_C"):
         emission(proj, Path(code))
     if data := os.getenv("MAKOTO_TEST_REGENERATED"):
-        retained(proj, replay, Path(data))
+        retained(proj, Path(data))
 
 
 if __name__ == "__main__":

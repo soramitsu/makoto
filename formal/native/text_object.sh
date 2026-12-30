@@ -4,16 +4,17 @@ set -eu
 export LC_ALL=C
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 usage() {
-    echo 'usage: text_object.sh ARTIFACT CORE [--output DIR] [--release]'
+    echo 'usage: text_object.sh ARTIFACT CORE [--output DIR] [--release] [--json]'
 }
 bad() { usage >&2; exit 2; }
-image='' core='' out='' mode=linked
+image='' core='' out='' mode=linked format=display
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --output) [ "$#" -ge 2 ] || bad; shift; out=$1 ;;
         --output=*) out=${1#*=} ;;
         --release) mode=optimized ;;
+        --json) format=json ;;
         -*) bad ;;
         *) if [ -z "$image" ]; then image=$1
            elif [ -z "$core" ]; then core=$1
@@ -52,4 +53,8 @@ MAKOTO_IMAGE_READER=$reader sh "$here/text_copy.sh" --image "$tmp/library" --cor
 "$object" bindings "$tmp/index" "$tmp/library" > "$tmp/bindings"
 "$object" "$mode" "$tmp/selected" "$tmp/linkage" "$tmp/bindings" "$here/TextObject.lean.inc" > "$tmp/result"
 sh "$here/text_object/replay.sh" "$out" "$tmp/result"
-head -n 1 "$tmp/result" | tr '"' "'"
+if [ "$format" = json ]; then
+    head -n 1 "$tmp/result"
+else
+    head -n 1 "$tmp/result" | tr '"' "'"
+fi

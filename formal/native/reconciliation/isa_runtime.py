@@ -4,6 +4,7 @@ Observe the thunk that makes the measured call and the assertion path.
 The private prefix ends before shared panic state. The extension models
 one relaxed increment. Each pc is an offset in the primary linked image.
 """
+import json
 import struct
 
 import capstone
@@ -16,6 +17,8 @@ else:
     import isa_memory as mem
     import isa_crosscheck as cross
     from isa_crosscheck_spec import Access, Effects, check, const, resize
+
+from core_binding import encoded, run_checker
 
 THUNK = 0x3628
 PANIC = 0x45b78
@@ -195,3 +198,171 @@ def controls(data):
             raise ValueError(f"missed edit at {at:#x}")
     return rejected
 
+
+# Keep Capstone effects and symbolic memory reads independent of the Makoto
+# reader. Both links consume the same steps, with only image pointers moved.
+HANDLER = "reconciliation/handler_checks"
+
+
+def _contract():
+    return json.loads(run_checker(HANDLER, ["steps"], ()))
+
+
+def _arguments(spec, move):
+    def value(tag, n):
+        if tag == 0:
+            return n
+        if tag == 1:
+            return STACK + n
+        if tag == 2:
+            return BASE + move(n)
+        if tag == 3:
+            return mem.SAVED[f"x{n}"]
+        raise ValueError("unknown handler operand")
+    return [value(*item) for item in spec]
+
+
+def _registers(spec, move):
+    return {**mem.SAVED, **dict(zip(spec, _arguments(spec.values(), move), strict=True))}
+
+
+def _handoff(state, spec, move):
+    values = _registers(spec, move)
+    check(state.regs.keys() == values.keys() and not state.facts, "handler live set")
+    for key, value in values.items():
+        equal(state.regs[key], value, "handler register " + key)
+
+
+def check_transfers(state, op, write, record):
+    at, size, *values = record
+    check(len(op.memory) == len(values), "handler transfer count")
+    env = [(v, state.regs[k]) for k, v in op.inputs.items()]
+    for item, expected in zip(op.memory, values, strict=True):
+        check(item.write is write and item.value.size() == 8*size, "handler transfer type")
+        equal(mem.evaluate(item.address, env), STACK+at, "handler address")
+        value = mem.evaluate(item.value, env) if write else state.read(at, size)
+        equal(value, expected, "handler transfer value")
+        at += size
+
+
+def _replay(plan, ops, move, entry=None):
+    stores, loads = ({pc:(at, size, *_arguments(values, move))
+                      for pc, at, size, *values in group} for group in plan["transfers"])
+    regs = _registers(plan["entry"], move)
+    regs["x30"] = const(regs["x30"])
+    state = mem.State(regs, {}, ())
+    reads = writes = 0
+    for (offset, after, depth, *edge), op in zip(plan["steps"], ops, strict=True):
+        pc = move(offset)
+        if edge:
+            name, target = edge
+            check(op.ins.mnemonic == name and op.ins.operands[-1].imm == BASE+move(target),
+                  "wrong handler edge")
+        if offset in stores:
+            check_transfers(state, op, True, stores[offset])
+            writes += len(op.memory)
+        elif offset in loads:
+            check_transfers(state, op, False, loads[offset])
+            reads += len(op.memory)
+        else:
+            check(not op.memory, "unexpected handler transfer")
+        equal(step(state, op, plan["steps"][-1][2]), BASE+move(after), "handler successor")
+        if op.ins.mnemonic == "bl":
+            equal(state.regs["x30"], BASE+pc+4, "handler return address")
+        equal(state.regs["sp"], STACK+depth, "handler SP")
+    _handoff(state, plan["handoff"], move)
+    if entry is not None:
+        check(state.memory.keys() == entry.memory.keys(), "handler live bytes")
+        for at, (value, lane) in state.memory.items():
+            other, index = entry.memory[at]
+            check(lane == index and value.eq(other), "handler byte or lane")
+    return state, [reads, writes, -depth, len(state.memory)]
+
+
+def handler_inventory():
+    return json.loads(run_checker(HANDLER, ["expected"], ()))
+
+
+def relocated_handler(data, move):
+    plan = _contract()
+    ops = (instruction(data, move(row[0])) for row in plan["steps"])
+    state, counts = _replay(plan, ops, move)
+    expected = handler_inventory()
+    check(counts == [expected[k] for k in ("loads", "stores", "stack_bytes", "initialized_bytes")],
+          "handler inventory")
+    return state
+
+
+def _trace(ops):
+    observed = []
+    for op in ops:
+        ins = op.ins
+        target = ins.operands[-1].imm if ins.mnemonic in ("b", "bl", "tbnz", "cbnz") else None
+        observed.append([ins.address, ins.bytes.hex(), ins.mnemonic, target,
+                         op.conditional, "x30" in op.changes])
+    return encoded([STOP, observed])
+
+
+def _same(pc):
+    return pc
+
+
+def _handler_edit(plan, data, ops, entry, command, index, value=None):
+    from copy import copy
+    from dataclasses import replace
+    if command == "drop":
+        return run_checker(HANDLER, ["bind"], [data, _trace(ops[:-index])])
+    if command == "target":
+        changed = bytearray(data)
+        changed[index] ^= value
+        other = list(ops)
+        position = next(i for i, row in enumerate(plan["steps"]) if row[0] == index)
+        other[position] = instruction(bytes(changed), index)
+        return run_checker(HANDLER, ["bind"], [changed, _trace(other)])
+    if command in ("reverse", "truncate", "spill"):
+        other = list(ops)
+        op = other[index] = copy(ops[index])
+        op.memory = list(op.memory)
+        if command == "reverse":
+            op.memory.reverse()
+        elif command == "truncate":
+            op.memory.pop()
+        else:
+            op.memory[0] = replace(op.memory[0], value=const(0, value))
+        return _replay(plan, other, _same, entry)
+    changed = copy(entry)
+    if command == "register":
+        changed.regs = {**entry.regs, f"x{index}":const(value)}
+        return _handoff(changed, plan["handoff"], _same)
+    if command == "lane":
+        changed.memory = dict(entry.memory)
+        changed.memory[index] = (entry.memory[index][0], value)
+        return _replay(plan, ops, _same, changed)
+    raise ValueError("unknown handler control")
+
+
+def handler_report(data, ops, entry, mutations=False, *, stack=False):
+    trace = _trace(ops)
+    run_checker(HANDLER, ["bind"], [data, trace])
+    plan = _contract()
+    results = [_replay(plan, ops, _same, entry)[1]]
+    for suite in (["audit", "stack"] if stack else ["audit"] if mutations else []):
+        failures = []
+        for edit in json.loads(run_checker(HANDLER, ["requests", suite], ())):
+            try:
+                _handler_edit(plan, data, ops, entry, *edit)
+            except ValueError as error:
+                failures.append(str(error))
+            else:
+                failures.append(None)
+        results.append(failures)
+    return json.loads(run_checker(HANDLER, ["report"], [data, trace, encoded(results)]))
+
+
+if __name__ == "__main__":
+    import sys
+    if sys.argv[1:] != ["--handler-controls"]:
+        raise SystemExit("usage: isa_runtime.py --handler-controls")
+    data = run_checker(HANDLER, ["fixture"], ())
+    ops, entry = handler_exit(data)
+    print(json.dumps(handler_report(data, ops, entry, stack=True), sort_keys=True))

@@ -1,6 +1,6 @@
-"""Native reset-to-conversion observations for both integrated Arm objects."""
+"""Native reset-to-conversion and AdvSIMD observations for both integrated Arm objects."""
 import argparse
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import itertools
 import json
 from collections import Counter
@@ -8,14 +8,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import struct
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
+import dispatch_audit as audit
 import integrated_build as build
-import integrated_float as decode
-import integrated_policy as policy
+from integrated_build import Policy as policy
 import operand_proofs as proof
 import thumb_reset
-from operand_proofs import check
+from operand_proofs import abi, check, read
 
 
 REPORT = "c2bb72ec4572346e74f95cbdaecde21e961e91889992bc9c86c5fe28d2945df9"
@@ -103,12 +104,97 @@ class Table:
     forms: list
 
 
+DECODER = Path(__file__).with_name("conversion_decoder")
+DECODER_PLAN = read(DECODER/"profile.json",16384,"13a666624cc2f60e8ffef143419ef475e9b0a80a46c4b3cad426393ed405cc77")
+CONVERSION = json.loads(DECODER_PLAN)
+
+
+def conversion_reader(mode,*inputs):
+    return proof.run_checker("reconciliation/conversion_decoder",[mode],[DECODER_PLAN,*inputs])
+
+
+def conversion_masks(packet,arm):
+    root = packet/"inputs/new/arm-v9.4-a"
+    pins = dict(abi.source.pin.arm(root,"new")[0]["inputs"])
+    src = read(root/"src/instrs64.sail",12<<20,pins["src/instrs64.sail"])
+    _,sail = policy.source(packet)
+    _,sites = proof.pinned(arm/"compiler/execution-formals",abi.REPORT)
+    group = CONVERSION["group"]
+    groups,misses,roots = audit.read_source(root)
+    rows = proof.serialized([roots["A64"],[asdict(x) for x in groups[group]],misses[group]])
+    masks = conversion_reader("clauses",sites["sites.json"],src,sail.encode(),
+                              read(DECODER/"Clause.sail.in",65536),rows)
+    return json.loads(masks),sail,rows
+
+
+def conversion_bindings(a,model,masks,sail,rows):
+    import effect_graph
+    expected = CONVERSION["policy"],CONVERSION["execution"],CONVERSION["abi"]
+    check(expected==(policy.REPORT,effect_graph.VALUE_REPORT,abi.REPORT),"different conversion parents")
+    _,data = proof.pinned(a.effects/"values",effect_graph.VALUE_REPORT)
+    tree = proof.serialized(json.loads(data["targets.json"])[CONVERSION["target"]])
+    spans = abi.census.index(model)
+    def dispatch(name):
+        return audit.dispatch_unit(name,model[spans["z__Decode"+name]])
+    roots,last = dispatch("A64")
+    clauses,miss = dispatch(CONVERSION["group"])
+    generated = proof.serialized([audit.converted_routes(roots),[asdict(r) for r in audit.converted(clauses)],miss,last])
+    names = [abi.encode(key) for _,key,_,_ in masks]+[abi.encode(k) for k in CONVERSION["helpers"]]
+    code = model.decode()
+    enums = [abi.compare_enum(k,sail,code) for k in ("FPConvOp","FPRounding")]
+    conversion_reader("bindings",proof.serialized(masks),sail.encode(),rows,generated,
+                      definitions(model,spans,names),proof.serialized(enums),tree)
+
+
+def conversion_probe(a,source,runtime,main,inputs):
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        for name,blob in runtime.items():
+            (folder/name).write_bytes(blob)
+        (folder/"armv9.c").write_bytes(source)
+        (folder/"main.c").write_bytes(main)
+        cc = ["/usr/bin/clang","-I",a.gmp.resolve()/"include","-DHAVE_SETCONFIG","-O0"]
+        subprocess.run([*cc,"-Dmain=armv9main","-w","-c","armv9.c"],cwd=folder,check=True)
+        subprocess.run([*cc,"-Wl,-reproducible","armv9.o","main.c",*build.SOURCES,
+                        "-L",a.gmp.resolve()/"lib","-lgmp","-lz","-o","trial"],cwd=folder,check=True)
+        exe = folder/"trial"
+        read(exe,128<<20,CONVERSION["executable"])
+        run = subprocess.run([exe],input=inputs,check=True,capture_output=True,cwd=folder,timeout=240)
+        check(not run.stderr,"unexpected observer diagnostic")
+        return run.stdout
+
+
+def decoder_receipt(a):
+    model,runtime,_,_ = policy.inputs(a.packet,a.arm)
+    probe = read(DECODER/"probe.h",65536)
+    driver = read(DECODER/"main.h",65536)
+    main = read(DECODER/"main.c",65536)
+    source = conversion_reader("instrument",model,probe,driver)
+    check(proof.digest(source)==CONVERSION["probe"],"wrong observer model")
+    masks,sail,rows = conversion_masks(a.packet,a.arm)
+    conversion_bindings(a,model,masks,sail,rows)
+    inputs = conversion_reader("requests",proof.serialized(masks))
+    if a.out:
+        check(a.gmp and a.lean_bin,"provide --gmp and --lean-bin")
+        observed = conversion_probe(a,source,runtime,main,inputs)
+    else:
+        observed = read(a.archive/"observed.bin",1<<16)
+    template = read(DECODER/"FloatRows.lean.in",65536)
+    header,module = conversion_reader("observations",proof.serialized(masks),observed,template).split(b"\n",1)
+    reached,report = json.loads(header)
+    blobs = {"probe.h":probe,"main.h":driver,"main.c":main,"inputs.bin":inputs,"observed.bin":observed}
+    files = dict(IntegratedFloat=(proof.HERE/"IntegratedFloat.lean").read_text(),FloatRows=module.decode())
+    print(report["coverage"],len(reached),"reached static calls",flush=True)
+    proof.seal(a,CONVERSION["report"],files,dict(masks=masks,reached=reached),report,
+               CONVERSION["imports"],CONVERSION["controls"],blobs)
+
+
 def native(mode,*inputs):
     return proof.run_checker("reconciliation/float_trials",[mode],inputs)
 
 
 def forms(packet,arm):
-    clauses = proof.serialized([[tag,name,mask] for tag,name,mask,_ in decode.clauses(packet,arm)])
+    clauses = proof.serialized([[tag,name,mask] for tag,name,mask,_ in conversion_masks(packet,arm)[0]])
     return Table(clauses,json.loads(native("forms",clauses)))
 
 
@@ -184,22 +270,21 @@ def collect(table,binaries=(),scheduler=map):
     return counters,index,{"programs.bin":bytes(inputs),"answers.bin":bytes(results)}
 
 
-def execute(a,model,lib,changed,source,table):
+def paired_links(a,temp,model,lib,changed,source):
     if a.archive:
-        return collect(table)
+        return []
     fresh,files,obj = build.load(a.build)
     check(fresh==model and files==lib,"wrong integrated build")
     second = policy.verify_folder(a.policy_build,changed,lib)
-    with TemporaryDirectory() as tmp:
-        binaries = []
-        for i,raw in enumerate((obj,second)):
-            folder = Path(tmp).resolve()/str(i)
-            folder.mkdir()
-            exe = build.link(folder,a.gmp,source,raw,lib,policy=bool(i))
-            check(proof.digest(exe.read_bytes())==LINKS[i],"wrong float link")
-            binaries.append(exe)
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            return collect(table,binaries,pool.map)
+    binaries = []
+    for i,raw in enumerate((obj,second)):
+        folder = temp/str(i)
+        folder.mkdir()
+        exe = build.link(folder,a.gmp,source,raw,lib,policy=bool(i))
+        check(proof.digest(exe.read_bytes())==LINKS[i],"wrong float link")
+        binaries.append(exe)
+    return binaries
+
 
 FALSE = [
     "fromMagnitude .nearestEven false 2 1 2 = 3",
@@ -246,7 +331,7 @@ def receipt(a,c,table,observations):
     counts = Counter(form["op"] for form in table.forms if form["valid"])
     check(counts=={"js":1,"to_fp":12,"to_int":60,"mov_to_fp":5,"mov_to_int":5},"legal forms")
     check(totals["CPTR_EL3 trap"]==83 and totals["bad encoding"]==92,"trap count")
-    report = dict(combined=build.REPORT,policy=policy.REPORT,decoder_body=decode.BODY,
+    report = dict(combined=build.REPORT,policy=policy.REPORT,decoder_body=CONVERSION["body"],
                   objects=[build.OBJECT,policy.OBJECT],links=LINKS,legal=counts,counts=counters,
                   binary16_check=binary16_check(table,blobs["answers.bin"]),
                   rejected_slots=reject_controls(table),
@@ -260,26 +345,346 @@ def receipt(a,c,table,observations):
     proof.seal(a,REPORT,files,dict(forms=table.forms,traces=index),report,imports,FALSE,blobs)
 
 
-def main():
+SELECTORS = "reconciliation/vector_selectors"
+SIMD = "reconciliation/simd_trials"
+PROFILE = Path(__file__).with_name("vector_replay").joinpath("profile.json").read_bytes()
+VECTOR = json.loads(PROFILE)
+
+
+def vector_reader(mode,*inputs):
+    return proof.run_checker("reconciliation/vector_replay",[mode],[PROFILE,*inputs])
+
+
+@dataclass(frozen=True)
+class VectorSelection:
+    bindings: list
+    tags: dict
+    rows: bytes
+    opcodes: bytes
+    forms: list
+    rejected: list
+
+
+def definitions(model, spans, names):
+    return proof.serialized({key:model[spans[key]].decode() for key in names if key in spans})
+
+
+def vector_selection(packet, arm, model):
+    group = VECTOR["group"]
+    _, archive = proof.pinned(arm/"compiler/execution-formals", abi.REPORT)
+    groups, misses, roots = audit.read_source(packet/"inputs/new/arm-v9.4-a")
+    spans = abi.census.index(model)
+
+    def rows(key):
+        return audit.dispatch_unit(key, model[spans["z__Decode"+key]])
+
+    emitted, miss = rows(group)
+    routes, _ = rows("A64")
+    dispatch = dict(source=[asdict(r) for r in groups[group]], expected=misses[group],
+                    emitted=[asdict(r) for r in audit.converted(emitted)], miss=miss,
+                    roots=roots["A64"], routes=audit.converted_routes(routes))
+    records = json.loads(archive["sites.json"])
+    names = {r.target for r in groups[group]}
+    targets = {records[k]["target"] for k in names if records.get(k)}
+    data = proof.run_checker(SELECTORS, ["select"], [
+        proof.serialized(dispatch), archive["sites.json"], definitions(model, spans, names | targets)])
+    doc,opcodes = vector_reader("select",data).split(b"\n",1)
+    bindings,tags,rows = json.loads(doc)
+    encoded = proof.serialized(rows)
+    legal,reserved = json.loads(proof.run_checker(SIMD,["forms"],[encoded]))
+    return VectorSelection(bindings,tags,encoded,opcodes,legal,reserved)
+
+
+def vector_bind(packet, model, sites):
+    base = packet/"inputs/new/arm-v9.4-a"
+    pin = dict(abi.source.pin.arm(base,"new")[0]["inputs"])["src/instrs64.sail"]
+    source = read(base/"src/instrs64.sail", 12<<20, pin)
+    names = set(VECTOR["converters"]) | {row["inner"] for row in sites}
+    bodies = definitions(model, abi.census.index(model), names)
+    return json.loads(proof.run_checker(SELECTORS, ["bind"], [source, bodies, proof.serialized(sites)]))
+
+
+def observer(opcodes):
+    folder = proof.HERE / "simd_trials"
+    files = [opcodes,(folder/"observer.s.in").read_bytes(),(folder/"observer.c.in").read_bytes()]
+    assembly,host = proof.run_checker(SIMD,["observer"],files).split(b"\0")
+    return assembly,host
+
+
+def packets(mode, data, *options):
+    """Unpack bounded pages of trial instructions and expected machine states."""
+    cursor = 0
+    while True:
+        page = proof.run_checker(SIMD, [mode], [data], trailing=[str(cursor), *options])
+        after, = struct.unpack_from("<I", page)
+        start = 4
+        while start < len(page):
+            kind, lane, size = struct.unpack_from("<BBI", page, start)
+            body = start + 6
+            split = body + 4*size
+            end = split + STATE.size*(size+1)
+            check(size <= 512 and end <= len(page) and kind < len(VECTOR["kinds"]), "malformed vector trial")
+            code = list(struct.unpack_from(f"<{size}I", page, body))
+            yield VECTOR["kinds"][kind], code, page[split:end], None if lane == 255 else lane
+            start = end
+        if not after:
+            break
+        check(after > cursor, "vector trial cursor stalled")
+        cursor = after
+
+
+@dataclass(frozen=True)
+class VectorComparison:
+    selectors: list
+    payloads: dict
+    targets: dict
+    coverage: dict
+
+
+def compare_host(selection,raw):
+    check(proof.digest(raw)==VECTOR["data"],"unexpected hardware result")
+    forms = proof.serialized(selection.forms)
+    rows = vector_reader("classify",selection.rows,proof.serialized([selection.forms,selection.rejected]))
+    seeds = proof.run_checker(SIMD,["seeds"],[])
+    predicted = proof.run_checker(SIMD,["answers"],[forms])
+    data = proof.run_checker("reconciliation/vector_extra",[],[rows,seeds,raw,predicted])
+    meta,traps = vector_reader("prepare",rows,data).split(b"\n",1)
+    selectors,valid,ranges = json.loads(meta)
+    coverage_inputs = [proof.serialized(selection.bindings),proof.serialized(valid)]
+    targets,coverage = json.loads(proof.run_checker(SELECTORS,["coverage"],coverage_inputs,
+                                                    trailing=[str(len(selection.tags))]))
+    payloads = {i:data[start:end] for i,(start,end) in enumerate(ranges)}
+    payloads.update(forms=forms,traps=traps)
+    return VectorComparison(selectors,payloads,targets,coverage)
+
+
+def vector_records(stream,binaries,scheduler,*,lanes=False):
+    def verify(job):
+        name,code,data,lane = job
+        raw = words(code)
+        for binary in binaries:
+            observed = invoke(binary,raw)
+            try:
+                compare(data,observed,code)
+            except ValueError as error:
+                if not lanes:
+                    raise
+                raise ValueError(f"{name} lane={lane} word={code[-1]:08x} {error}") from error
+            data = observed
+        prefix = [VECTOR["kinds"].index(name)]
+        if lanes:
+            prefix.append(255 if lane is None else lane)
+        return bytes(prefix)+proof.digest(data).encode("ascii")+raw
+
+    records = bytearray()
+    count = 0
+    while batch:=list(itertools.islice(stream,64)):
+        for row in scheduler(verify,batch):
+            records.extend(row)
+            count += 1
+        if count%1024==0:
+            print("Vector programs",count,flush=True)
+    return records
+
+
+def collect_vectors(paths,binaries=(),scheduler=map):
+    stream = itertools.chain.from_iterable(
+        packets(mode,paths.payloads[key],*options) for mode,key,*options in VECTOR["schedule"])
+    records = vector_records(stream,binaries,scheduler)
+    parents = dict(combined=build.REPORT,policy=policy.REPORT,formals=abi.REPORT,observer=REPORT,
+                   objects=[build.OBJECT,policy.OBJECT],links=LINKS,coverage=paths.coverage)
+    meta,inputs = vector_reader("receipt",records,proof.serialized([parents,recorded_oracles()])).split(b"\n",1)
+    report,index = json.loads(meta)
+    return report,index,inputs
+
+
+def observe(folder, source_c, assembly, inputs):
+    (folder / "native.c").write_bytes(source_c)
+    (folder / "cases.s").write_bytes(assembly)
+    subprocess.run(["/usr/bin/clang", "-O0", "-Wl,-reproducible", "native.c", "cases.s", "-o", "native"],
+                   check=True, cwd=folder)
+    exe = folder.resolve() / "native"
+    run = subprocess.run([exe], cwd=folder, input=inputs, capture_output=True, timeout=120)
+    check(not run.returncode and not run.stderr, f"hardware comparison {run.returncode} {run.stderr[:200]!r}")
+    return run.stdout, proof.digest(exe.read_bytes())
+
+
+ELEMENT_CHECKS = "reconciliation/vector_elements"
+
+
+def proof_plan(mode):
+    return json.loads(proof.run_checker(ELEMENT_CHECKS, ["plan", mode], []))
+
+
+def vector_proof(a, model, lib, changed, selection):
+    # The Makoto plan owns all pins, source names, templates and controls.
+    # Reuse the authenticated packet readers and the independent Lean replay.
+    plan = proof_plan("decoders" if a.bits else "elements")
+    bindings = selection.bindings
+    metadata = dict(bindings=bindings, tags=selection.tags,
+                    forms=selection.forms, rejected=selection.rejected,
+                    policy=proof.digest(changed),
+                    files={name:(proof.HERE/(name+".lean")).read_text() for name in plan["modules"]})
+    for name, pin in plan["parents"].items():
+        _, files = proof.pinned(getattr(a, name), pin)
+        metadata[name] = {key:files[key].decode() for key in plan["read"][name]}
+    if plan["loops"]:
+        metadata["roles"] = vector_bind(a.packet, model, bindings)
+        metadata["policy_roles"] = vector_bind(a.packet, changed, bindings)
+    names = set(plan["functions"]) | {r["inner"] for r in bindings if r["execute"] in plan["targets"]}
+    root = a.packet/"inputs/new/arm-v9.4-a"
+    pins = dict(abi.source.pin.arm(root, "new")[0]["inputs"])
+    sources = [read(root/"src"/key, 16<<20, pins["src/"+key]) for key in plan["sources"]]
+    templates = [(proof.HERE/"vector_elements"/key).read_bytes() for key in plan["templates"]]
+    requests = [proof.serialized(metadata)]
+    for code in (model, changed):
+        requests.append(definitions(code, abi.census.index(code), names))
+    mode = "decoder-proof" if a.bits else "packed-proof"
+    result = json.loads(proof.run_checker(ELEMENT_CHECKS, [mode], [
+        *requests, lib["sail.c"], *templates, *sources]))
+    proof.seal(a, plan["pin"], result["files"], result["tables"], plan["report"],
+               plan["imports"], plan["negative"])
+
+
+def vector_receipt(a,temp,model,selection,source,binaries,scheduler):
+    roles = vector_bind(a.packet,model,selection.bindings)
+    asm,c = observer(selection.opcodes)
+    if a.archive:
+        raw = read(a.archive/"hardware.bin",2<<20,VECTOR["data"])
+    else:
+        folder = temp/"host"
+        folder.mkdir()
+        raw,pin = observe(folder,c,asm,proof.run_checker(SIMD,["seeds"],[]))
+        check(pin==VECTOR["host"],"wrong hardware observer")
+    paths = compare_host(selection,raw)
+    print("Coverage",paths.coverage,flush=True)
+    report,index,inputs = collect_vectors(paths,binaries,scheduler)
+    print("Totals per build",report["total"],flush=True)
+    tables = dict(targets=paths.targets,bindings=selection.bindings,selectors=paths.selectors,
+                  arithmetic=roles,forms=selection.forms,traces=index)
+    blobs = {"hardware.bin":raw,"hardware.c":c,"cases.s":asm,"driver.c":source,"programs.bin":inputs}
+    module = VECTOR["module"]
+    files = {module:(proof.HERE/(module+".lean")).read_text()}
+    proof.seal(a,VECTOR["report"],files,tables,report,VECTOR["imports"],VECTOR["negative"],blobs)
+
+
+FIXED_PLAN = Path(__file__).with_name("fixed_closure").joinpath("profile.json").read_bytes()
+FIXED = json.loads(FIXED_PLAN)
+
+
+def fixed_reader(mode,*inputs):
+    return proof.run_checker("reconciliation/fixed_closure",[mode],[FIXED_PLAN,*inputs])
+
+
+def fixed_pins():
+    return {"vector":VECTOR["report"],"vector-bits":proof_plan("elements")["pin"],
+            "vector-decode":proof_plan("decoders")["pin"]}
+
+
+def fixed_references(concrete,model,spans,files):
+    parents = {}
+    for group,pin in fixed_pins().items():
+        _,contents = proof.pinned(concrete/group,pin)
+        parents[group] = {key:contents[key].decode() for key in FIXED["parents"][group]}
+    doc = proof.serialized([parents,files])
+    names = json.loads(fixed_reader("names",doc))
+    return json.loads(fixed_reader("bind",doc,definitions(model,spans,names)))
+
+
+def fixed_bindings(packet,model,spans,changed,alternate,runtime):
+    checker = "reconciliation/vector_fixed"
+    root = packet/"inputs/new/arm-v9.4-a"
+    pins = dict(abi.source.pin.arm(root,"new")[0]["inputs"])
+    names = json.loads(proof.run_checker(checker,["functions"],[]))
+    inputs = [definitions(code,table,names) for code,table in ((model,spans),(changed,alternate))]
+    inputs.append(runtime)
+    for name in FIXED["source"]:
+        path = "src/"+name+".sail"
+        inputs.append(read(root/path,24<<20,pins[path]))
+    return json.loads(proof.run_checker(checker,["bind"],inputs))
+
+
+def collect_fixed(forms,binaries=(),scheduler=map):
+    data = proof.serialized(forms)
+    stream = itertools.chain.from_iterable(packets(mode,data) for mode in FIXED["schedule"])
+    records = vector_records(stream,binaries,scheduler,lanes=True)
+    meta,inputs = fixed_reader("traces",records,data).split(b"\n",1)
+    counts,index,totals = json.loads(meta)
+    return counts,index,inputs,totals
+
+
+def fixed_receipt(a,model,changed,lib,source,binaries,scheduler):
+    files = {k:(proof.HERE/(k+".lean")).read_text() for k in FIXED["modules"]}
+    spans = abi.census.index(model)
+    alternate = abi.census.index(changed)
+    forms,sites = fixed_references(a.concrete,model,spans,files)
+    bindings = fixed_bindings(a.packet,model,spans,changed,alternate,lib["sail.c"])
+    check([forms,sites]==fixed_references(a.concrete,changed,alternate,files),"policy changed caller")
+    counts,traces,raw,totals = collect_fixed(forms,binaries,scheduler)
+    print("FPToFixed",len(sites),"sites",len(forms),"forms per build",totals,flush=True)
+    report = dict(models=[build.REPORT,policy.REPORT],links=LINKS,parents=[*fixed_pins().values(),REPORT],
+                  totals=totals,counts=counts,sites=len(sites),legal=len(forms),mutations=len(bindings["controls"]),
+                  oracle=recorded_oracles()["closure_vector_trials"])
+    tables = dict(primitives=bindings,sites=sites,traces=traces)
+    blobs = {"programs.bin":raw,"driver.c":source}
+    proof.seal(a,FIXED["report"],files,tables,report,FIXED["imports"],FIXED["negative"],blobs)
+
+
+def main(vectors=False,fixed=False,decoder=False):
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("packet","arm","build","policy-build","gmp","lean-bin"):
-        p.add_argument("--"+name,type=Path,required=name in ("packet","arm"))
+    keys = ("effects",) if decoder else ("build","policy-build")
+    for name in ("packet","arm",*keys,"gmp","lean-bin"):
+        p.add_argument("--"+name,type=Path,required=name in ("packet","arm","effects"))
+    if fixed:
+        p.add_argument("--concrete",type=Path,required=True)
+    if vectors:
+        p.add_argument("--vector",type=Path,help="check the packed-register proof against this packet")
+        p.add_argument("--bits",type=Path,help="use this packed-register packet to check the decoder proof")
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument("--out",type=Path)
     group.add_argument("--archive",type=Path)
     a = p.parse_args()
-    check(all(bool(v)==bool(a.out) for v in (a.build,a.policy_build,a.lean_bin,a.gmp)),
+    if decoder:
+        return decoder_receipt(a)
+    if vectors and a.bits and not a.vector:
+        p.error("--bits requires --vector")
+    if vectors and a.vector and (a.build or a.policy_build or a.gmp):
+        p.error("--vector uses the existing model inputs")
+    check(bool(a.lean_bin)==bool(a.out),"use --lean-bin with --out")
+    check((vectors and a.vector is not None) or all(bool(v)==bool(a.out) for v in (a.build,a.policy_build,a.lean_bin,a.gmp)),
           "use --build --policy-build --lean-bin --gmp with --out")
     model,lib,_ = build.inputs(a.packet,a.arm)
     sites,_ = policy.source(a.packet)
     changed,_ = policy.apply(model,policy.select(sites))
     check(proof.digest(changed)==policy.MODEL,"different constrained selection")
+    if vectors:
+        selection = vector_selection(a.packet,a.arm,model)
+        if a.vector:
+            return vector_proof(a,model,lib,changed,selection)
     code = driver(model)
     check(code==driver(changed),"different observer ABI")
-    table = forms(a.packet,a.arm)
-    observations = execute(a,model,lib,changed,code,table)
-    receipt(a,code,table,observations)
+    with TemporaryDirectory() as tmp:
+        temp = Path(tmp).resolve()
+        binaries = paired_links(a,temp,model,lib,changed,code)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            schedule = pool.map if binaries else map
+            if fixed:
+                return fixed_receipt(a,model,changed,lib,code,binaries,schedule)
+            if vectors:
+                return vector_receipt(a,temp,model,selection,code,binaries,schedule)
+            table = forms(a.packet,a.arm)
+            receipt(a,code,table,collect(table,binaries,schedule))
 
 
 if __name__=="__main__":
-    main()
+    if sys.argv[1:2]==["--run-decoder"]:
+        del sys.argv[1]
+        main(decoder=True)
+    elif sys.argv[1:2]==["--run-vectors"]:
+        del sys.argv[1]
+        main(vectors=True)
+    elif sys.argv[1:2]==["--run-fixed"]:
+        del sys.argv[1]
+        main(fixed=True)
+    else:
+        main()

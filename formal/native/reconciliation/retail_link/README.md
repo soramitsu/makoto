@@ -41,6 +41,12 @@ and observation ranges. Each memory block is at most one MiB. The
 [adapter](unicorn.c) handles transport and the Unicorn C API. It clears
 translated blocks before each run as the entry and return exchange roles.
 
+The [scalar batch driver](../vector_trials/README.md#scalar-batch-execution)
+uses the same adapter with `--stores`. Its reply appends a u64 count
+followed by one address and width pair per store, in order. A new mapping
+table starts a fresh emulator. An empty table keeps the existing machine
+state, including ledger contents, between calls.
+
 The [state checks](src/state.mkt) compare PC, NZCV, SP, x0 through x30
 and both halves of every vector. Reports hash the little-endian 16-byte
 register values in lexical name order, independently of the bridge

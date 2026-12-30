@@ -1218,9 +1218,8 @@ fn crc_table(d: &[u8], x: &Image) -> Option<u64> {
     if found { Some(addr) } else { None }
 }
 
-// Match a complete symbol, or an explicitly marked suffix of a mangled
-// symbol. A second matching name or alias at the entry is ambiguous.
-fn code_address(d: &[u8], x: &Image, key: &[u8]) -> Option<u64> {
+// Match a complete symbol or an explicitly marked suffix of a mangled name.
+fn selected_address(d: &[u8], x: &Image, key: &[u8]) -> Option<u64> {
     if key.len() == 0 { return None; }
     let suffix = key[0] == 42;
     if suffix && key.len() == 1 { return None; }
@@ -1239,7 +1238,13 @@ fn code_address(d: &[u8], x: &Image, key: &[u8]) -> Option<u64> {
             seen = true;
         }
     }
-    if !seen || addr%4 != 0 { return None; }
+    if seen { Some(addr) } else { None }
+}
+
+// For code extraction an alias at the same entry is also ambiguous.
+fn code_address(d: &[u8], x: &Image, key: &[u8]) -> Option<u64> {
+    let addr = selected_address(&d,&x,&key)?;
+    if addr%4 != 0 { return None; }
     let mut found = false;
     for i in 0usize..x.symbols.len() {
         if i >= x.symbols.len() { return None; }
@@ -2176,6 +2181,159 @@ fn timing(d: &[u8], x: &Image) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
+// The reconciliation replay compares two ordinary links. A linker's
+// temporary paths, UUID and signature may differ. Compare all named
+// sections and their mappings, starts, literals, libraries, rebases and
+// bindings. Both links must resolve one and the same direct call.
+fn relink_name(a: &[u8], p: usize, b: &[u8], q: usize) -> bool {
+    if p > a.len() || a.len()-p < 16 { return false; }
+    let end = nul(&a,p,p+16);
+    p <= end && end <= a.len() && named(&b,q,&a[p..end])
+}
+
+fn relink_patches(d: &[u8], x: &Image) -> Option<Vec<u8>> uses alloc {
+    let order = patch_order(&x)?;
+    let mut out = writer();
+    patch_list(&mut out,&d,&x,&order,false,false)?;
+    patch_list(&mut out,&d,&x,&order,true,false)?;
+    finish(out)
+}
+
+fn relink_layout(a: &[u8], x: &Image, b: &[u8], y: &Image) -> Option<bool> uses alloc {
+    if x.sections.len() != y.sections.len() || x.starts.len() != y.starts.len()
+        || x.literals.len() != y.literals.len() || x.libraries.len() != y.libraries.len() {
+        return Some(false);
+    }
+    for i in 0usize..x.sections.len() {
+        if i >= x.sections.len() || i >= y.sections.len() { return None; }
+        let s = x.sections[i].segment;
+        let t = y.sections[i].segment;
+        if s >= x.segments.len() || t >= y.segments.len() { return None; }
+        if !relink_name(&a,x.segments[s].name,&b,y.segments[t].name)
+            || !relink_name(&a,x.sections[i].name,&b,y.sections[i].name)
+            || x.sections[i].addr != y.sections[i].addr || x.sections[i].size != y.sections[i].size
+            || x.sections[i].file != y.sections[i].file || x.sections[i].backed != y.sections[i].backed {
+            return Some(false);
+        }
+    }
+    for i in 0usize..x.starts.len() {
+        if i >= y.starts.len() || x.starts[i] != y.starts[i] { return Some(false); }
+    }
+    for i in 0usize..x.literals.len() {
+        if i >= y.literals.len() || !same_literal(&x.literals[i],&y.literals[i]) { return Some(false); }
+    }
+    for i in 0usize..x.libraries.len() {
+        if i >= y.libraries.len() || !same_range(&a,x.libraries[i][0],x.libraries[i][1],
+            &b,y.libraries[i][0],y.libraries[i][1]) { return Some(false); }
+    }
+    let before = relink_patches(&a,&x)?;
+    let after = relink_patches(&b,&y)?;
+    Some(equal(&before,&after))
+}
+
+fn relink_code(d: &[u8], x: &Image, addr: u64) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..x.starts.len() {
+        if x.starts[i] != addr { continue; }
+        let span = function_bytes(&x,i)?;
+        if !fits(d.len() as u64,span[0],span[1]) { return None; }
+        let start = span[0] as usize;
+        let size = span[1] as usize;
+        if start > d.len() || size > d.len()-start { return None; }
+        return copy(&d[start..start+size]);
+    }
+    None
+}
+
+fn relink_call(d: &[u8], x: &Image, key: &[u8], target: u64) -> Option<u64> uses alloc,io {
+    let pc = match selected_address(&d,&x,&key) {
+        Some(address) => address,
+        None => { eprint_bytes(b"missing Rust batch wrapper\n"); return None; },
+    };
+    let body = relink_code(&d,&x,pc)?;
+    if body.len()%4 != 0 || body.len() as u64 > u64::MAX-pc { return None; }
+    let mut found = false;
+    let mut call = 0u64;
+    for i in 0usize..body.len()/4 {
+        if i > usize::MAX/4 || i*4 >= body.len() { return None; }
+        let offset = (i*4) as u64;
+        if offset > u64::MAX-pc { return None; }
+        let address = pc+offset;
+        let instruction = load32(&body,i*4);
+        if std::arm64_encoding::branch(address,target,true) == Some(instruction) {
+            if found { eprint_bytes(b"expected one direct wrapper call to the batch function\n"); return None; }
+            call = address;
+            found = true;
+        }
+    }
+    if !found { eprint_bytes(b"expected one direct wrapper call to the batch function\n"); return None; }
+    Some(call)
+}
+
+fn relink_entry(data: &[u8], image: &Image, name: &[u8]) -> Option<u64> uses io {
+    match selected_address(&data,&image,&name) {
+        Some(address) => Some(address),
+        None => { eprint_bytes(b"missing or ambiguous symbol\n"); None },
+    }
+}
+
+fn arm64_link(data: &[u8]) -> bool {
+    let kind = load32(&data,12);
+    data.len() >= 32 && load32(&data,0) == 0xfeedfacf && load32(&data,4) == 0x100000c
+        && (load32(&data,8) & 0xffffff) == 0 && (kind == 2 || kind == 6)
+}
+
+fn relink(a: &[u8], x: &Image, b: &[u8], keys: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if !arm64_link(&b) { eprint_bytes(b"expected a linked arm64 executable or dylib\n"); return None; }
+    let y = decoded(&b)?;
+    let doc = compact(&keys)?;
+    let rows = std::json_value::array_offsets(&doc,0)?;
+    if rows.len() != 2 || x.text >= x.sections.len() { return None; }
+    let wrapper = string(&doc,rows[0])?;
+    let target = string(&doc,rows[1])?;
+    if !relink_layout(&a,&x,&b,&y)? { eprint_bytes(b"image layout changed\n"); return None; }
+    for i in 0usize..x.sections.len() {
+        if !x.sections[i].backed { continue; }
+        let pos = x.sections[i].file as usize;
+        let size = x.sections[i].size as usize;
+        if pos > a.len() || size > a.len()-pos { return None; }
+        if !same_range(&a,pos,pos+size,&b,pos,pos+size) {
+            let start = x.sections[i].name;
+            if start > a.len() || a.len()-start < 16 { return None; }
+            let stop = nul(&a,start,start+16);
+            if stop < start || stop > a.len() { return None; }
+            eprint_bytes(b"changed section "); eprint_bytes(&a[start..stop]); eprint_bytes(b"\n");
+            return None;
+        }
+    }
+    let entry = relink_entry(&a,&x,&target)?;
+    let other = relink_entry(&b,&y,&target)?;
+    let body = relink_code(&a,&x,entry)?;
+    let rebuilt = relink_code(&b,&y,other)?;
+    if entry != other || !equal(&body,&rebuilt) { eprint_bytes(b"record_batch binding changed\n"); return None; }
+    let call = relink_call(&a,&x,&wrapper,entry)?;
+    let next = relink_call(&b,&y,&wrapper,entry)?;
+    if call != next { eprint_bytes(b"Rust batch call changed\n"); return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"image_sha256\":");
+    quoted_hash(&mut out,&a);
+    put(&mut out,b",\"rebuild_sha256\":");
+    quoted_hash(&mut out,&b);
+    put(&mut out,b",\"whole_file_identical\":");
+    if equal(&a,&b) { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b",\"text_bytes\":");
+    decimal(&mut out,x.sections[x.text].size);
+    put(&mut out,b",\"sections\":");
+    decimal(&mut out,x.sections.len() as u64);
+    put(&mut out,b",\"wrapper_call\":\"0x");
+    std::byte_writer::hexadecimal(&mut out,call,1);
+    put(&mut out,b"\",\"entry\":\"0x");
+    std::byte_writer::hexadecimal(&mut out,entry,1);
+    put(&mut out,b"\",\"function_sha256\":");
+    quoted_hash(&mut out,&body);
+    put(&mut out,b"}");
+    finish(out)
+}
+
 fn inspect(d: &[u8], mode: &[u8]) -> Option<bool>
     uses io, env, alloc, fs
 {
@@ -2242,6 +2400,11 @@ fn inspect(d: &[u8], mode: &[u8]) -> Option<bool>
             pairs(&rows);
         }
         print_str("\n");
+    } else if equal(&mode, b"relink") {
+        let other = input(3)?;
+        let selectors = input(4)?;
+        let report = relink(&d,&x,&other,&selectors)?;
+        print_bytes(&report);
     } else if equal(&mode, b"loader") {
         return load_compare(&d, &x, true);
     } else if equal(&mode, b"compare") {
@@ -2268,19 +2431,15 @@ fn main() -> u8
         || equal(&cmd[0..n as usize], b"code") || equal(&cmd[0..n as usize], b"text");
     let mut extra = [0u8; 1];
     let last: usize = if equal(&cmd[0..n as usize], b"linked")
-        || equal(&cmd[0..n as usize], b"loader") { 6 } else if third { 4 } else { 3 };
+        || equal(&cmd[0..n as usize], b"loader") { 6 }
+        else if equal(&cmd[0..n as usize],b"relink") { 5 } else if third { 4 } else { 3 };
     let more = os_arg(last, &mut extra);
     if more != -2 {
         return 2;
     }
     match input(2) {
         Some(data) => {
-            let kind = load32(&data, 12);
-            if data.len() < 32
-                || load32(&data, 0) != 0xfeedfacf
-                || load32(&data, 4) != 0x100000c
-                || (load32(&data, 8) & 0xffffff) != 0
-                || (kind != 2 && kind != 6) {
+            if !arm64_link(&data) {
                 eprint_bytes(b"expected a linked arm64 executable or dylib\n");
                 return 1;
             }

@@ -7,6 +7,25 @@ routine, all eight body families, and four kinds of saved-register loan.
 Changed function bounds, a missing failure site, incorrect stack offsets,
 incomplete or repeated claims and a missing compressor call must fail.
 
+## Regenerate call-site proofs
+
+Use a matching verifier, compiler and source package. `$library` must
+contain the accepted `source/` and `build/` directories.
+
+```sh
+bash formal/native/release/composition.sh --library "$library" --package "$package" \
+    --compiler "$compiler" --kamotsu "$verifier" --out "$work"
+```
+
+The [driver](../composition.sh) checks the rebuilt library against its
+candidate and invokes the source verifier. It collects the sixteen
+[domain reports](../composition_controls/sources.json) and derives the
+actual internal calls, Darwin imports and stack probes. The archive
+reader checks both site inventory digests and the image digest before
+publishing `composition.json`. Use `--replay PROOFS` to supply prior
+domain proofs and `--policy FILE --reviews DIR` to select the review
+inputs for fresh verification.
+
 ## Composition index
 
 Run `bash formal/native/release/composition_index.sh IMAGE CORE MANIFEST OUT`
@@ -17,7 +36,11 @@ all 16 checker roles. Each has a relative or absolute `file` and its
 under `revision_receipt` with its `repositories` mapping. Relative paths
 start at the manifest directory. The optional `protected_guards` object
 names the body, reload, normal, flow, linked and typed reports. These
-require the existing Lean modules and the Python host for replay.
+require the existing Lean modules. The [admission reader](src/admission.mkt)
+binds each source file to its module and object, resolves the call PCs
+in the linked function ranges and re-reads each failure instruction. The
+[replay driver](replay.sh) compiles the resulting theorem and checks
+that the source inputs still match before publishing.
 
 The source reader checks the raw signed bytes and verifier transcript.
 The independent image reader resolves both Core entry tables against the
@@ -92,7 +115,7 @@ those six reports by file and SHA-256. Put the index output beside the
 manifest for the mutation replay.
 
 ```sh
-python3 -B formal/native/release/composition.py --index-replays "$index" --image "$image" --core "$core" --out "$(dirname "$index")"
+bash formal/native/release/composition.sh --index-replays "$index" --image "$image" --core "$core" --out "$(dirname "$index")"
 sh formal/native/release/composition_mutations.sh --index-replays "$index" --image "$image" --core "$core"
 ```
 

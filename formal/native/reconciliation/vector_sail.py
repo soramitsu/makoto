@@ -156,13 +156,13 @@ def inputs(evidence, kind):
     if kind == "chain":
         # Compare every extra caller word and PC, including the failure edges.
         if __package__:
-            from . import vector_caller_isa
+            from . import vector_caller
         else:
-            import vector_caller_isa
+            import vector_caller
 
         def calls(raw):
             return {k: [(e.ins.address, bytes(e.ins.bytes)) for e in ops]
-                    for k, ops in vector_caller_isa.decode(raw).items()}
+                    for k, ops in vector_caller.instruction_regions(raw).items()}
 
         check(calls(versions[0][2]) == calls(versions[1][2]), "different caller on rebuild")
     return [x[0] for x in versions], versions[0][1], versions[0][2]
@@ -286,12 +286,11 @@ def run_link(prog, evidence, kind, *, extended_steps=False, extended_batches=Fal
         report["individual"] = individual(machine, effects, extended_steps)
         if kind == "chain":
             if __package__:
-                from . import vector_caller, vector_caller_isa
+                from . import vector_caller
             else:
                 import vector_caller
-                import vector_caller_isa
             vector_caller._canonical(data)
-            caller = individual(machine, vector_caller_isa.decode(data), extended_steps)
+            caller = individual(machine, vector_caller.instruction_regions(data), extended_steps)
             check(caller["words"] == 479, "missing linked caller")
             report["caller"] = caller
     # A clean emulator for the full executions, including freshly seeded data.

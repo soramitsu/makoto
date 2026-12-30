@@ -15,7 +15,7 @@ path must call `get_span` with the expected arguments exactly when the
 tag requires a payload. Every word must be reached by some path.
 
 [Checked calls](../checked_calls/README.md) binds the Core and extracts
-the linked routines for [the proof host](../native_suite.py). The executable accepts three commands.
+the linked routines for [the proof host](../checked_workers/replay.sh). The executable accepts three commands.
 
 * `checked PACKET TEMPLATE` consumes all three bodies with the same
   `get_span` target and emits [the Lean module](../TaggedRead.lean.inc).
@@ -49,7 +49,7 @@ The checked sample uses Core SHA-256
 Current Clang inlines `get_span` in the default build. To exercise the
 out-of-line ABI, a disposable copy of the checked C from `makotoc emit-c`
 added `__attribute__((noinline))` to `mk_fn138` (`get_span`) and used
-the [normal link flags](../norito.py) with `-mllvm -inline-threshold=550`.
+the [normal link flags](../linked_library/flags.txt) with `-mllvm -inline-threshold=550`.
 That test image has SHA-256
 `c270cdab18db3e34c46a1bcd58afbc902307e19f8cc9ba68d72e4d13810ae702`.
 The separate release test uses [archived linked bytes](../release/reader_domains/fixture.hex).

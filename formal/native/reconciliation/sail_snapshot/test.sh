@@ -52,5 +52,31 @@ for file in link fifo stage; do
     reject header "$file"
     reject snapshot "$file" stage
 done
+# Byte comparisons with both versions of the original observer adapter.
+export LC_ALL=C
+echo 'enum zBranchType { A, B };' >>model.c
+for mode in continuous segmented; do
+    mkdir "$mode"
+    "$bin" adapter model.c "$mode"
+    cmp generated.h "$mode/arm_snapshot.h"
+    "$bin" "$mode" "$here/.." "$mode"
+    reject "$mode" "$here/.." "$mode"
+done
+test "$(cat continuous/* | shasum -a 256 | cut -d' ' -f1)" = c208eadacab1b49d11e8d169dfc1afcf43904ca023fb2929e6e244295ce2f900
+test "$(cat segmented/* | shasum -a 256 | cut -d' ' -f1)" = e97b0cafa4b042df9b72bb171bd7ee1e823d5e0fbc4768a66c985a189b96aaf4
+cat model.c model.c >twice
+reject adapter twice stage
+printf 'uint64_t read_mem(uint64_t address) { return address; }\nvoid write_mem(uint64_t address, uint64_t byte) {}\n' >rts.c
+"$bin" instrument rts.c >changed
+test "$(shasum -a 256 changed | cut -d' ' -f1)" = dd96bbd11839d7a4675aae27279a6e7fc41bbfdf72a3f8fb05bd7b1f8a8780a1
+cat rts.c rts.c >twice
+reject instrument twice
+reject instrument model.c
+mkdir source
+cp "$here"/../vector_trace.h "$here"/../regenerated_run.h "$here"/../step_stream.h \
+    "$here"/../vector_sail.c "$here"/../vector_continuous.h source/
+sed 's/sail_heap_index/other/' "$here/../step_stream.h" >source/step_stream.h
+reject continuous source stage
+reject segmented source stage
 test -z "$(ls -A stage)"
 echo 'Sail header matched. Missing records, different pins and nonregular inputs failed.'

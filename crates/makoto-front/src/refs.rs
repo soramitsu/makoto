@@ -12,7 +12,7 @@
 
 use crate::env::{Def, Env, TypeSrc};
 use crate::load::Loaded;
-use makoto_base::{FileId, Span};
+use makoto_base::Span;
 use makoto_core::QName;
 use makoto_syntax::ast::{self, FileRole};
 use std::collections::BTreeMap;
@@ -116,8 +116,11 @@ pub(crate) fn collect(env: &Env, loaded: &Loaded) -> References {
         }
     };
     for (i, f) in env.fns.iter().take(env.mono.source_count).enumerate() {
-        let spans: Vec<Span> = f.decl.iter().map(|d| d.0.item.span).chain(f.imp.iter().map(|d| d.0.item.span)).collect();
-        push(Def::Fn(i), ItemKind::Function, &spans, &mut items);
+        if let (Some((decl, _)), Some((imp, _))) = (f.decl, f.imp) {
+            push(Def::Fn(i), ItemKind::Function, &[decl.item.span, imp.item.span], &mut items);
+        } else {
+            push(Def::Fn(i), ItemKind::Function, &[f.head().0.item.span], &mut items);
+        }
     }
     for (i, f) in env.spec_fns.iter().take(env.mono.spec_count).enumerate() {
         push(Def::SpecFn(i), ItemKind::SpecFunction, &[f.src.item.span], &mut items);
@@ -164,9 +167,15 @@ pub(crate) fn collect(env: &Env, loaded: &Loaded) -> References {
         Def::Const(i) => first_const + i,
         Def::ConstFn(i) => first_const_fn + i,
     };
-    let mut references = Vec::new();
+    let mut references = Vec::with_capacity(env.observed.len());
+    let mut file = None;
+    let mut first = 0;
     for (&(span, def), cx) in &env.observed {
-        let enclosing = enclosing_item(loaded, span.file, span);
+        if file != Some(span.file) {
+            file = Some(span.file);
+            first = 0;
+        }
+        let enclosing = enclosing_item(loaded, span, &mut first);
         let (item_span, site) = match enclosing {
             None => (span, Site::Other),
             Some(item) => (item.span, site_of(item, span, declared.get(&item.span).copied())),
@@ -210,11 +219,19 @@ fn def_name(env: &Env, def: Def) -> String {
 
 /// The declaration containing this occurrence. Impl members have individual
 /// identities, so their contracts and bodies must be classified separately.
-fn enclosing_item(loaded: &Loaded, file: FileId, span: Span) -> Option<&ast::Item> {
-    let tree = loaded.asts.get(file.0 as usize)?.as_ref()?;
-    let outer = tree.items.iter().find(|i| contains(i.span, span))?;
+fn enclosing_item<'a>(loaded: &'a Loaded, span: Span, first: &mut usize) -> Option<&'a ast::Item> {
+    let tree = loaded.asts.get(span.file.0 as usize)?.as_ref()?;
+    // Observations are ordered by starting position within a file. Only
+    // discard items that cannot contain this or any later occurrence.
+    // Generated items appended to the file can have earlier spans.
+    while tree.items.get(*first).is_some_and(|i| i.span.hi < span.lo) {
+        *first += 1;
+    }
+    let outer = tree.items[*first..].iter().find(|i| contains(i.span, span))?;
     if let ast::ItemKind::Impl(imp) = &outer.kind {
-        if let Some(member) = imp.items.iter().find(|i| contains(i.span, span)) {
+        // Members within an impl are in lexical order.
+        let index = imp.items.partition_point(|i| i.span.hi < span.lo);
+        if let Some(member) = imp.items[index..].iter().find(|i| contains(i.span, span)) {
             return Some(member);
         }
     }
@@ -273,6 +290,43 @@ mod tests {
 
     fn at(text: &str, needle: &str) -> usize {
         text.find(needle).unwrap_or_else(|| panic!("`{needle}` not in the source"))
+    }
+
+    #[test]
+    fn reversed_method_bodies_share_their_declaration_ids_and_keep_member_sites() {
+        let spec = "pub enum A { First } pub const K: u8 = 1;
+            impl A { pub fn left(&self) -> u8 ensures result == K; pub fn right(&self) -> u8 ensures result == K; }";
+        let check_methods = |body: &str| {
+            crate::check_linked_package_as(
+                crate::LanguageProfile::V0_2,
+                &[
+                    ("src/main.mkt", b"mod data; fn main() {}"),
+                    ("src/data.spec.mkt", spec.as_bytes()),
+                    ("src/data.mkt", body.as_bytes()),
+                ],
+                &Options { package: "p".into(), granted: None },
+                &[],
+            )
+        };
+        let body = "impl A { pub fn right(&self) -> u8 { K } pub fn left(&self) -> u8 { K } }";
+        let out = check_methods(body).unwrap();
+        let refs = &out.references;
+        let at_k: Vec<_> = refs.references.iter().filter(|r| refs.items[r.target].name.name == "K").collect();
+        let [right, left, decl_left, decl_right] = at_k[..] else { panic!("{at_k:?}") };
+        let (Site::Body(r), Site::Body(l)) = (right.site, left.site) else { panic!("{at_k:?}") };
+        assert_eq!((decl_left.site, decl_right.site), (Site::Declaration(l), Site::Declaration(r)));
+        assert_eq!(refs.items[l].name.name, "data::A::left");
+        assert_eq!(refs.items[r].name.name, "data::A::right");
+        assert!(right.item_span.hi < left.item_span.lo);
+        assert!(decl_left.item_span.hi < decl_right.item_span.lo);
+
+        let duplicate = format!("{body} impl A {{ pub fn right(&self) -> u8 {{ K }} }}");
+        let errors = check_methods(&duplicate).unwrap_err();
+        let error = errors.iter().find(|e| e.code == crate::codes::DUPLICATE_DEFINITION).unwrap();
+        assert_eq!(error.span.lo as usize, duplicate.rfind("right").unwrap());
+        let first = error.labels[0].0;
+        assert_eq!(first.file, decl_right.span.file);
+        assert_eq!(first.lo as usize, at(spec, "right"));
     }
 
     #[test]

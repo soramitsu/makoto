@@ -133,6 +133,17 @@ def observe_fixture(image, core, mode, fid, start, code, imports, *, site=None, 
         raise ValueError(str(err).splitlines()[0]) from err
 
 
+def checked_worker(family, image, core, out):
+    """Pass the interpreter's exact input snapshots to a checked proof worker."""
+    with tempfile.TemporaryDirectory(prefix="checked-inputs-") as work:
+        binary, program = Path(work) / "image", Path(work) / "core"
+        binary.write_bytes(image.data)
+        program.write_bytes(encoded(core))
+        env = dict(os.environ, MAKOTO_IMAGE_READER=str(checker_path("image")))
+        cmd = ["sh", HERE / "checked_workers/replay.sh", family, binary, program, out]
+        return json.loads(subprocess.check_output(cmd, env=env))
+
+
 def _check_linked(package, image, core, out, rejection, *, available=None, digest=False):
     """Run the native linked checker on the caller's exact in-memory inputs."""
     env = dict(os.environ, MAKOTO_IMAGE_READER=str(checker_path("image")))

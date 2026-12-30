@@ -1,0 +1,223 @@
+// The compressor compares full snapshots to their initial state. Here we
+// do the inverse independently, hashing runs of unchanged bytes between
+// the replacements. A change list must be strictly ordered and minimal.
+use std::byte_fields::line;
+use std::byte_fields::split_ranges;
+use std::byte_fields::Span;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::Stream;
+use std::sha256::update;
+
+struct Seed {
+    mode: u64,
+    start: usize,
+    stop: usize,
+    fields: Vec<Span>,
+}
+
+struct Recovery {
+    hash: Stream,
+    names: Pool,
+    counts: Vec<u64>,
+    results: Writer,
+    ordinal: usize,
+}
+
+fn slot(names: &Pool, field: &[u8]) -> Option<usize> {
+    let stop = find(&field,b" ",0);
+    if stop == 0 || stop >= field.len() { return None; }
+    locate(&names,&field[0..stop])
+}
+
+fn prepare(keys: &[u8], seeds: &[u8]) -> Option<Recovery> uses alloc {
+    let keys_at = array_offsets(&keys,0)?;
+    if keys_at.len() != 1391 { return None; }
+    let mut names = pool();
+    let mut counts: Vec<u64> = vec_new();
+    for i in 0usize..keys_at.len() {
+        if i >= keys_at.len() { return None; }
+        let key = string(&keys,keys_at[i])?;
+        let id = intern(&mut names,&key)?;
+        if id != i { return None; }
+        let ok = vec_try_reserve(&mut counts,1);
+        if !ok { return None; }
+        vec_push(&mut counts,0u64);
+    }
+    let mut hash = std::sha256::stream();
+    let ok_hash = update(&mut hash,&seeds);
+    if !ok_hash { return None; }
+    Some(Recovery {hash:hash,names:names,counts:counts,results:writer(),ordinal:0})
+}
+
+fn record(data: &[u8], offset: usize) -> Option<Span> {
+    let row = line(&data,offset)?;
+    if row.end < offset || row.end >= data.len() || row.end-offset < 2 ||
+       !equal(&data[row.end-2..row.end+1],b" .\n") { return None; }
+    Some(Span {start:offset,end:row.end-2,next:row.next})
+}
+
+fn initial(text: &[u8], resets: &[u8], names: &Pool) -> Option<Vec<Seed>> uses alloc {
+    let offsets = array_offsets(&resets,0)?;
+    if offsets.len() != 10 { return None; }
+    let mut images: Vec<Seed> = vec_new();
+    let mut pos = 0usize;
+    let mut previous = 0u64;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let mode = unsigned(&resets,offsets[i])?;
+        if mode > 15 || (i != 0 && mode <= previous) { return None; }
+        previous = mode;
+        let row = record(&text,pos)?;
+        if row.end <= pos || row.end > text.len() { return None; }
+        let fields = split_ranges(&text[pos..row.end],b" reg ")?;
+        if fields.len() != 1392 || fields[0].end > row.end-pos { return None; }
+        let actual = std::decimal::canonical_u64(&text[pos..pos+fields[0].end])?;
+        if actual != mode { return None; }
+        for j in 1usize..fields.len() {
+            if j >= fields.len() || j == 0 { return None; }
+            let a = fields[j].start;
+            let b = fields[j].end;
+            if a >= b || b > row.end-pos || slot(&names,&text[pos+a..pos+b])? != j-1 { return None; }
+        }
+        let ok = vec_try_reserve(&mut images,1);
+        if !ok { return None; }
+        vec_push(&mut images,Seed {mode:mode,start:pos,stop:row.next,fields:fields});
+        pos = row.next;
+    }
+    if pos != text.len() { return None; }
+    Some(images)
+}
+
+fn outcome(head: &[u8], ordinal: usize, mode: u64, phase: usize, name: &[u8], last: bool)
+    -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,ordinal as u64);
+    put(&mut out,b" ");
+    number(&mut out,mode);
+    put(&mut out,b" ");
+    number(&mut out,phase as u64);
+    put(&mut out,b" ");
+    put(&mut out,&name);
+    put(&mut out,b" end ");
+    let prefix = finish(out)?;
+    if prefix.len() >= head.len() || !std::bytes::starts_with(&head,&prefix) ||
+       find(&name,b" end ",0) != name.len() { return None; }
+    let end = head.len();
+    if equal(&head[prefix.len()..end],b"-1") { return std::bytes::copy(b"\"ok\""); }
+    if !last || end-prefix.len() != 1 || end == 0 { return None; }
+    if head[end-1] == 49 { return std::bytes::copy(b"\"Error_ExceptionTaken\""); }
+    if head[end-1] == 54 { return std::bytes::copy(b"\"Error_Undefined\""); }
+    if head[end-1] == 55 { return std::bytes::copy(b"\"Error_Unpredictable\""); }
+    None
+}
+
+fn restore(r: &mut Recovery, text: &[u8], fields: &[Span], base: &[u8], slots: &[Span])
+    -> Option<()> uses alloc {
+    if slots.len() != 1392 || fields.len() == 0 || fields[0].end > text.len() { return None; }
+    let ok_head = update(&mut r.hash,&text[0..fields[0].end]);
+    if !ok_head { return None; }
+    // Start just after the mode. This includes the first " reg " and
+    // each call's original " .\n" terminator in the reconstructed hash.
+    let mut cursor = slots[0].end;
+    for j in 1usize..fields.len() {
+        if j >= fields.len() { return None; }
+        let a = fields[j].start;
+        let b = fields[j].end;
+        if a >= b || b > text.len() { return None; }
+        let id = slot(&r.names,&text[a..b])?;
+        if id >= 1391 || id+1 >= slots.len() || id >= r.counts.len() { return None; }
+        let start = slots[id+1].start;
+        let stop = slots[id+1].end;
+        if cursor >= start || start >= stop || stop > base.len() ||
+           equal(&base[start..stop],&text[a..b]) { return None; }
+        let before = update(&mut r.hash,&base[cursor..start]);
+        let change = update(&mut r.hash,&text[a..b]);
+        if !before || !change || r.counts[id] >= 67108864 { return None; }
+        r.counts[id] += 1;
+        cursor = stop;
+    }
+    if cursor >= base.len() { return None; }
+    let tail = update(&mut r.hash,&base[cursor..base.len()]);
+    if !tail { return None; }
+    Some(())
+}
+
+fn endpoint(r: &mut Recovery, text: &[u8], seeds: &[u8], images: &[Seed],
+            mode: u64, phase: usize, name: &[u8], last: bool) -> Option<()> uses alloc {
+    let fields = split_ranges(&text,b" reg ")?;
+    if fields.len() == 0 || fields[0].end > text.len() { return None; }
+    let tag = outcome(&text[0..fields[0].end],r.ordinal,mode,phase,&name,last)?;
+    if r.ordinal > 0 { put(&mut r.results,b","); }
+    put(&mut r.results,&tag);
+    if r.ordinal >= 67108864 { return None; }
+    r.ordinal += 1;
+    for i in 0usize..images.len() {
+        if i >= images.len() { return None; }
+        if images[i].mode != mode { continue; }
+        let a = images[i].start;
+        let b = images[i].stop;
+        if a >= b || b > seeds.len() { return None; }
+        return restore(&mut r,&text,&fields,&seeds[a..b],&images[i].fields);
+    }
+    None
+}
+
+fn report(r: &mut Recovery) -> Option<Vec<u8>> uses alloc {
+    let digest = std::sha256::finalize(&r.hash)?;
+    let results = std::byte_writer::take(&mut r.results)?;
+    let mut entries: Vec<u8> = vec_new();
+    for i in 0usize..r.counts.len() {
+        if i >= r.counts.len() { return None; }
+        if r.counts[i] == 0 { continue; }
+        let key = entry(&r.names,i)?;
+        std::json_members::add_unsigned(&mut entries,&key,r.counts[i])?;
+    }
+    let changes = std::json_members::object(&entries)?;
+    std::template::render_three(b"[\"@0@\",[@1@],@2@]\n",&digest,&results,&changes)
+}
+
+pub fn expand(plan: &[u8], resets: &[u8], keys: &[u8], seeds: &[u8], bank: &[u8]) -> Option<Vec<u8>> {
+    if seeds.len() == 0 { return None; }
+    let mut r = prepare(&keys,&seeds)?;
+    let images = initial(&seeds,&resets,&r.names)?;
+    let calls = array_offsets(&plan,item(&plan,0,0))?;
+    let schedule = array_offsets(&plan,item(&plan,0,1))?;
+    let mut pos = 0usize;
+    for i in 0usize..schedule.len() {
+        if i >= schedule.len() { return None; }
+        let chain = array_offsets(&plan,schedule[i])?;
+        if chain.len() == 0 || chain.len() > 2 { return None; }
+        for j in 0usize..chain.len() {
+            if j >= chain.len() { return None; }
+            let id = unsigned(&plan,chain[j])?;
+            if id >= calls.len() as u64 { return None; }
+            let n = id as usize;
+            if n >= calls.len() { return None; }
+            let mode = unsigned(&plan,item(&plan,calls[n],0))?;
+            let name = string(&plan,item(&plan,calls[n],2))?;
+            let row = record(&bank,pos)?;
+            if row.end <= pos || row.end > bank.len() { return None; }
+            endpoint(&mut r,&bank[pos..row.end],&seeds,&images,mode,j,&name,j+1 == chain.len())?;
+            pos = row.next;
+        }
+    }
+    if pos != bank.len() { return None; }
+    let bytes = report(&mut r)?;
+    if bytes.len() <= 64 { return None; }
+    Some(bytes)
+}

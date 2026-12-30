@@ -6,7 +6,7 @@ With the Kamotsu from this checkout and the
 ```sh
 d=formal/native/reconciliation
 sh "$d/operand_checks/test.sh"
-"$py" -OB "$d/branch_operands.py" --controls
+PYTHON="$py" sh "$d/branch_operands.sh" --controls
 ```
 
 The shell test takes an optional executable path. Its synthetic fixtures
@@ -27,3 +27,22 @@ That enables ten edits to pinned source and report bundles. Supplying
 `MAKOTO_TEST_SAIL_SOURCE` and `MAKOTO_TEST_SAIL_SNAPSHOT` as well
 enables the pinned body checks. The driver requires 20 GCS queries
 and the complete set of 27 mutation results with no duplicates.
+
+## Regenerated proof ledger
+
+The [replay launcher](../regenerated_replay.sh) uses jq and a Kamotsu built
+from this checkout. Set `PYTHON` to select the Python 3.12 interpreter for
+the remaining projection and Lean process bindings. The
+[Makoto reader](src/ledger.mkt) authenticates both ordered theorem tables,
+selects the 40 local sources and checks that the 16 supplied sources do
+not shadow any of the 827 earlier modules. The five operand reports keep
+their independent digest. All 56 logs must match the required declaration
+order and axiom lists.
+
+Fresh replay writes the summary, observations, reports and eleven generated
+Lean modules into a new directory. Archive replay rederives the source and
+report digests and compares every generated module. A trusted-object run
+still assumes that the compiled dependencies correspond to their checked
+sources. For a full replay follow the [regeneration guide](../regenerated-sail.md).
+To include the saved ledger in the portable tests, supply
+`MAKOTO_TEST_REGENERATED=/path/to/replay`.

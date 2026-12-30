@@ -9,6 +9,9 @@ Use --reader-controls to check decoder observations and --primitive-controls
 to check the runtime helpers scoped to the no-fold experiment.
 """
 import argparse
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 from collections import Counter
 import json
 from pathlib import Path
@@ -18,10 +21,9 @@ import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import decode_syntax, nofold_helpers
+    from . import decode_syntax
 else:
     import decode_syntax
-    import nofold_helpers
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -52,6 +54,69 @@ check(len(ROUTINES) == len(TARGETS) == 35, "invalid decoder target list")
 ENUM = json.loads((HERE/"decode_programs/enums.json").read_bytes())
 ENUMS = {name: 128+i for i, name in enumerate(ENUM)}
 check(len(ENUM) == len(ENUMS) == 29, "invalid decoder enumeration")
+
+
+# The execution and decoder observers share one dynamic scope. Only this
+# module owns it, including when the driver is invoked as a script.
+_NOFOLD = ContextVar("unfolded_arm_emulator", default=None)
+
+
+def nofold_active():
+    return _NOFOLD.get() is not None
+
+
+def scratch_cells(model):
+    state = _NOFOLD.get()
+    if state is None:
+        return {"I": 1194, "B": 489}
+    bound, cells = state
+    check(bound == model, "wrong scratch control")
+    return cells
+
+
+def reader_check(mode, *inputs):
+    return run_checker("reconciliation/reader_checks", [mode], inputs)
+
+
+@lru_cache(maxsize=1)
+def _references():
+    return tuple(s.encode() for s in json.loads(reader_check("references")))
+
+
+def _helpers(zeros, fp16, implementation, header):
+    if __package__:
+        from . import regenerated_tokens as tokens
+    else:
+        import regenerated_tokens as tokens
+    for reference, observed in zip(_references()[:2], (zeros, fp16), strict=True):
+        tokens.correspond(reference, observed)
+    reader_check("runtime", implementation, header)
+
+
+def _nofold_inputs(packet, model):
+    if __package__:
+        from . import regenerated_tokens as tokens
+    else:
+        import regenerated_tokens as tokens
+    profile = json.loads(reader_check("nofold", model))
+    spans = tokens.index(model)
+    with TemporaryDirectory() as tmp:
+        lib = Path(tmp)/"lib"
+        tokens.stage_library(packet/"inputs/releases/sail-0.19.tbz", lib)
+        parts = (*(model[spans[k]] for k in profile["helpers"]),
+                 (lib/"sail.c").read_bytes(), (lib/"sail.h").read_bytes())
+    return profile["cells"], parts
+
+
+@contextmanager
+def nofold_control(packet, model):
+    cells, parts = _nofold_inputs(packet, model)
+    _helpers(*parts)
+    token = _NOFOLD.set((model, cells))
+    try:
+        yield
+    finally:
+        _NOFOLD.reset(token)
 
 
 def canonical(data):
@@ -92,7 +157,7 @@ def decoder(mode, data):
 
 
 def paths(rows):
-    data = [ENUM, int(nofold_helpers.enabled()), rows]
+    data = [ENUM, int(nofold_active()), rows]
     return json.loads(decoder("paths", data))
 
 
@@ -199,11 +264,31 @@ def extract(sail, model, spans, cname):
     return matches[0], model[a:b].decode()
 
 
-def observe(base, sail, snapshot, *, effect_files=None, controls=False):
+def read_programs(text, model, spans, calls, sites, tables, report):
+    """Run the same symbolic observations on either indexed C emission."""
     if __package__:
-        from . import execute_bodies, isa_crosscheck, vector_sail
+        from . import execute_bodies
     else:
         import execute_bodies
+    bodies = {tag: extract(text, model, spans, name)
+              for name, (_, tag) in calls.items() if str(tag) in report["first_tags"]}
+    programs, requests = compare_decoders(sites, tables, bodies)
+    check(len(programs) == 62 and len(requests) == 971, "incomplete decode")
+    bindings = {i: name for name, i in TARGETS.items()}
+    routines = {i: extract(text, model, spans, execute_bodies.symbol(name))
+                for i, name in bindings.items()}
+    report["guards"] = [sum(len(v[j]) for v in programs.values()) for j in (1, 2)]
+    report["definitions"] = {
+        category: {str(i): [digest(s.encode()) for s in pair] for i, pair in data.items()}
+        for category, data in (("decoder", bodies), ("execution", routines))}
+    report["requests"] = requests
+    return bodies, routines, programs, requests
+
+
+def observe(base, sail, snapshot, *, effect_files=None, controls=False):
+    if __package__:
+        from . import isa_crosscheck, vector_sail
+    else:
         import isa_crosscheck, vector_sail
     sites = [(int(a, 16), int(b, 16)) for a, b in re.findall(
         r"\((0x\w+), (0x\w+)\)", base["HiddenRegisters"].split("def sites :", 1)[1])]
@@ -222,23 +307,12 @@ def observe(base, sail, snapshot, *, effect_files=None, controls=False):
     text = source.decode()
     model = vector_sail.model(snapshot)
     spans = vector_sail.boundaries(model)
-    bodies = {tag: extract(text, model, spans, name)
-              for name, (_, tag) in calls.items() if str(tag) in report["first_tags"]}
-    programs, requests = compare_decoders(sites, tables, bodies)
-    check(len(programs) == 62 and len(requests) == 971, "incomplete decode")
-    bindings = {i: name for name, i in TARGETS.items()}
-    routines = {i: extract(text, model, spans, execute_bodies.symbol(name))
-                for i, name in bindings.items()}
+    bodies, routines, programs, requests = read_programs(text, model, spans, calls, sites, tables, report)
     del model
     carry = subprocess.check_output(["sh", HERE/"carry_body.sh", "--modules",
                                      "--sail", sail, "--snapshot", snapshot])
     files = render_decoders(programs) | json.loads(carry)
     files.update({k: read(HERE/(k+".lean"), 1 << 20, "missing proof").decode() for k in LOCAL})
-    report["guards"] = [sum(len(v[j]) for v in programs.values()) for j in (1, 2)]
-    report["definitions"] = {
-        category: {str(i): [digest(s.encode()) for s in pair] for i, pair in data.items()}
-        for category, data in (("decoder", bodies), ("execution", routines))}
-    report["requests"] = requests
     reached_effects(report, routines, requests, effect_files)
     if effect_files is not None:
         source, generated = condition_inputs(sail, snapshot)
@@ -399,6 +473,68 @@ def verify(reports, base):
         check(expected in extra[mod].splitlines(), "missing theorem "+name)
 
 
+def primitive_controls():
+    """Run the Makoto trials through the ordinary decoder and executor."""
+    import os
+    if __package__:
+        from . import execute_bodies
+    else:
+        import execute_bodies
+
+    def result(test, *args):
+        try:
+            return [True, test(*args)]
+        except ValueError:
+            return [False]
+
+    def primitive(values):
+        return compare_paths(*values)[1][2][0]
+
+    def changed(parts):
+        outcomes = [result(_helpers, *parts)]
+        for i, text in json.loads(reader_check("helper-edits", *parts)):
+            edited = list(parts)
+            edited[i] = text.encode()
+            outcomes.append(result(_helpers, *edited))
+        return outcomes
+
+    def wrong_model():
+        with nofold_control(None, b"unit main(void) {return UNIT;}"):
+            return nofold_active()
+
+    probes, calls, _ = json.loads(reader_check("primitive-plan"))
+    default = [nofold_active(), *(result(primitive, row) for row in probes[:2]),
+               result(wrong_model), result(_helpers, b"", b"", b"", b"")]
+    synthetic = changed(_references())
+    live = None
+    model = os.environ.get("MAKOTO_NOFOLD_C")
+    packet = os.environ.get("MAKOTO_PRIOR")
+    if model and packet:
+        root = Path(packet)
+        code = read(Path(model), 512 << 20, "bad input " + Path(model).name)
+        _, parts = _nofold_inputs(root, code)
+        results = changed(parts)
+        with nofold_control(root, code):
+            states = [nofold_active()]
+            rows = [result(primitive, p) for p in probes]
+            execution = object.__new__(execute_bodies.Execution)
+            execution.c = True
+            env = {}
+            execution.assign = lambda k, value: env.update({k: value})
+            answers = [result(execution.call, "undefined_int", tuple(map(tuple, args)))
+                       for args in calls]
+        states.append(nofold_active())
+        try:
+            with nofold_control(root, code):
+                states.append(nofold_active())
+                raise RuntimeError("scope control")
+        except RuntimeError:
+            states.append(True)
+        states.append(nofold_active())
+        live = [results, rows, [answers, env], states]
+    print(reader_check("primitives", canonical([default, synthetic, live])).decode(), end="")
+
+
 def reader_controls():
     """Run the native decoder plan through the published reader and optional Lean."""
     import os
@@ -412,7 +548,7 @@ def reader_controls():
         return ""
 
     fixture = HERE/"reader_checks"/"fixtures"/"inputs.json"
-    plan = nofold_helpers.native("reader-plan", fixture.read_bytes())
+    plan = reader_check("reader-plan", fixture.read_bytes())
     inputs, args, locals_, edits, reserved, term, malformed, negative, markers = json.loads(plan)
     sail, c, fields, example = inputs
     pairs = [compare_paths(sail, c, fields, values) for values in args]
@@ -477,12 +613,17 @@ def reader_controls():
         archive = len(joined), changes, reject(assemble, {"BodyPlan": ""}, raw)
 
     data = canonical([arguments, errors, file_checks, kernel, archive])
-    print(nofold_helpers.native("reader", data).decode(), end="")
+    print(reader_check("reader", data).decode(), end="")
 
 
 def main():
     if sys.argv[1:] == ["--primitive-controls"]:
-        return nofold_helpers.observe()
+        # Use the same import as execute_bodies even when run as __main__.
+        if __package__:
+            from . import decode_bodies as decoder
+        else:
+            import decode_bodies as decoder
+        return decoder.primitive_controls()
     if sys.argv[1:] == ["--reader-controls"]:
         return reader_controls()
     p = argparse.ArgumentParser(description=__doc__)

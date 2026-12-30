@@ -440,7 +440,8 @@ impl SourceLock {
 
 fn optional_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => fs::read(path)
+        Ok(meta) if meta.is_file() => objects::open_input(path)
+            .and_then(|file| ofuda::inventory::read_regular(&file))
             .map(Some)
             .map_err(|e| format!("cannot read {}: {e}", path.display())),
         Ok(_) => Err(format!("expected a regular file at {}", path.display())),

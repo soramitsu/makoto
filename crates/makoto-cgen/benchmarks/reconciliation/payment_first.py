@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import shutil
+import sys
 from tempfile import TemporaryDirectory
 
 import valid_first
@@ -100,5 +101,28 @@ def main(prepare_package=prepare, build=BUILD, description=__doc__):
         raise SystemExit(2)
 
 
+def observations(args):
+    """Expose the reference clocks or one matched image to the native study."""
+    import collected
+    import leading
+    import residual
+
+    action, name, path, *options = args
+    build = {"valid-first": matched.ORIGINAL, "payment-first": BUILD,
+             "residual": residual.BUILD, "leading": leading.BUILD, "collected": collected.BUILD}[name]
+    root = Path(path)
+    if action == "image":
+        return dict(image=matched.image(root, build), text=build.text[root.name], rust=BUILD.rust[root.name])
+    blocks = json.loads(Path(options[0]).read_bytes())["clocks"] if options else []
+    if action == "paired":
+        return compare(root, Path(options[1]), build, exclude=blocks)
+    seen = {tuple(map(tuple, block)) for block in blocks}
+    report = matched.replay(root, build, seen=seen)
+    return dict(report=report, clocks=sorted(seen))
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--observations"]:
+        print(json.dumps(observations(sys.argv[2:]), allow_nan=False))
+    else:
+        main()

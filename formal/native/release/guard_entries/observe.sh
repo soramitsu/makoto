@@ -66,11 +66,11 @@ if [ "$mode" = units ]; then
     units=${MAKOTO_GUARD_UNITS:-$(literal_build release/guard_units)}
     "$entries" unit-jobs >requests
     observe() {
-        "${PYTHON:-python3}" -IB "$release/composition.py" --guard-unit-traces image core "$@"
+        "${PYTHON:-python3}" -IB "$native/package_closed.py" --fixture-trace "$1" image core "$2"
     }
-    observe requests >traces
+    observe units requests >traces
     "$entries" unit-edit >edit
-    observe --changed edit >changed-slot
+    observe changed edit >changed-slot
     "$entries" unit-rows >rows
     "$entries" unit-body >raw
     "$units" rows raw release/guard_indirect.lean.inc release/guard_indirect_unit.lean.inc >generated

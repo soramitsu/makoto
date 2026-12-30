@@ -386,25 +386,32 @@ pub(crate) fn find<'a>(entries: &'a [Entry], key: &str) -> Option<&'a Entry> {
     entries.iter().find(|e| e.key == key)
 }
 
-/// Escape a string as a TOML basic string, in the one form this crate writes.
-pub(crate) fn quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => out.push_str(&format!("\\u{:04X}", c as u32)),
-            c => out.push(c),
+/// Contents of a TOML basic string, without the surrounding double quotes.
+pub(crate) struct Escaped<'a>(pub &'a str);
+
+impl fmt::Display for Escaped<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut start = 0;
+        for (i, b) in self.0.bytes().enumerate() {
+            if !matches!(b, 0..=0x1f | 0x7f | b'"' | b'\\') {
+                continue;
+            }
+            // All escaped bytes are ASCII, so the run ends on a character boundary.
+            out.write_str(&self.0[start..i])?;
+            match b {
+                b'"' => out.write_str("\\\"")?,
+                b'\\' => out.write_str("\\\\")?,
+                0x08 => out.write_str("\\b")?,
+                b'\t' => out.write_str("\\t")?,
+                b'\n' => out.write_str("\\n")?,
+                0x0c => out.write_str("\\f")?,
+                b'\r' => out.write_str("\\r")?,
+                _ => write!(out, "\\u{b:04X}")?,
+            }
+            start = i + 1;
         }
+        out.write_str(&self.0[start..])
     }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]
@@ -462,10 +469,11 @@ mod tests {
 
     #[test]
     fn quoting_round_trips() {
-        for s in ["plain", "q\"uote", "back\\slash", "ctl\u{1}\u{7f}\n"] {
-            let text = format!("k = {}\n", quote(s));
+        for s in ["plain", "q\"uote", "back\\slash", "ctl\u{1}\u{7f}\n", "東京\u{08}\t\n\u{0C}\r🌱"] {
+            let text = format!("k = \"{}\"\n", Escaped(s));
             let root = doc(&text);
             assert!(matches!(&find(&root, "k").unwrap().item.value, Value::String(v) if v == s));
         }
+        assert_eq!(Escaped("é\u{1a}\u{7f}\n\t\\\"").to_string(), "é\\u001A\\u007F\\n\\t\\\\\\\"");
     }
 }

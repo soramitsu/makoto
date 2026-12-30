@@ -1,0 +1,163 @@
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::boolean;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+
+// A loop guard can be revisited. Compare the syntax site count and the
+// number of reached *distinct* sites, independently of the visit count.
+fn reached(traces: &[u8], at: usize, parsed: u64) -> Option<()> uses alloc {
+    let coverage = array_offsets(&traces,at)?;
+    if coverage.len() != 3 || unsigned(&traces,coverage[0])? != parsed ||
+        unsigned(&traces,coverage[1])? != parsed || !boolean(&traces,coverage[2])? {
+        return None;
+    }
+    Some(())
+}
+
+fn select(rows: &mut Writer, inputs: &[u8], meta: &[usize], traces: &[u8], row: &[usize])
+    -> Option<()> uses alloc
+{
+    if meta.len() != 4 || row.len() != 7 { return None; }
+    put(&mut rows,b"[");
+    put_json(&mut rows,&inputs,meta[0])?;
+    put(&mut rows,b",");
+    put_json(&mut rows,&inputs,meta[1])?;
+    put(&mut rows,b",");
+    put_json(&mut rows,&traces,row[0])?;
+    put(&mut rows,b",");
+    put_json(&mut rows,&traces,row[1])?;
+    put(&mut rows,b",");
+    put_json(&mut rows,&inputs,meta[2])?;
+    put(&mut rows,b",");
+    put_json(&mut rows,&traces,row[4])?;
+    put(&mut rows,b",");
+    put_json(&mut rows,&traces,row[5])?;
+    put(&mut rows,b"]");
+    Some(())
+}
+
+// effect_flow records a guard immediately before its indexed visit.
+// Preserve this numeric order in guards.json even for multi-digit keys.
+fn assumptions(out: &mut Writer, traces: &[u8], at: usize) -> Option<()> uses alloc {
+    let notes = array_offsets(&traces,at)?;
+    let mut prior = 0u64;
+    put(&mut out,b"{");
+    for i in 0usize..notes.len() {
+        if i >= notes.len() { return None; }
+        let pair = array_offsets(&traces,notes[i])?;
+        if pair.len() != 2 { return None; }
+        let n = unsigned(&traces,pair[0])?;
+        if i != 0 {
+            if n <= prior { return None; }
+            put(&mut out,b",");
+        }
+        prior = n;
+        put(&mut out,b"\"");
+        number(&mut out,n);
+        put(&mut out,b"\":");
+        put_json(&mut out,&traces,pair[1])?;
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn project(inputs: &[u8], traces: &[u8]) -> Option<(Vec<u8>,Vec<u8>)> {
+    let parts = array_offsets(&inputs,0)?;
+    if parts.len() != 4 || unsigned(&inputs,parts[0])? != 16850 { return None; }
+    let labels = parts[2];
+    let sites = parts[3];
+    let declarations = array_offsets(&inputs,parts[1])?;
+    let projected = array_offsets(&traces,0)?;
+    if declarations.len() != projected.len() { return None; }
+    let mut rows = writer();
+    let mut guards = writer();
+    put(&mut rows,b"[[");
+    put(&mut guards,b"{");
+    let mut total = 0u64;
+    let mut first = true;
+    let mut first_guard = true;
+    for i in 0usize..projected.len() {
+        if i >= projected.len() || i >= declarations.len() { return None; }
+        let meta = array_offsets(&inputs,declarations[i])?;
+        let row = array_offsets(&traces,projected[i])?;
+        if meta.len() != 4 || row.len() != 7 { return None; }
+        let n = unsigned(&inputs,meta[3])?;
+        reached(&traces,row[6],n)?;
+        if total > 16850 || n > 16850-total { return None; }
+        total += n;
+        let visits = count(&traces,row[4])?;
+        if visits as u64 < n { return None; }
+        if visits == 0 { continue; }
+        if !first { put(&mut rows,b","); }
+        first = false;
+        select(&mut rows,&inputs,&meta,&traces,&row)?;
+        if count(&traces,row[5])? != 0 {
+            if !first_guard { put(&mut guards,b","); }
+            first_guard = false;
+            put_json(&mut guards,&inputs,meta[0])?;
+            put(&mut guards,b":");
+            assumptions(&mut guards,&traces,row[5])?;
+        }
+    }
+    if total != 16850 || inputs.len() <= 2 || traces.len() <= 2 { return None; }
+    put(&mut rows,b"],");
+    put_json(&mut rows,&inputs,labels)?;
+    put(&mut rows,b",");
+    put_json(&mut rows,&inputs,sites)?;
+    put(&mut rows,b"]");
+    put(&mut guards,b"}\n");
+    Some((finish(rows)?,finish(guards)?))
+}
+
+pub fn audit(tables: &[u8], guards: &[u8]) -> Option<Vec<u8>> {
+    if count(&tables,field(&tables,0,b"controls"))? != 2 ||
+        count(&tables,field(&tables,0,b"missing"))? != 0 { return None; }
+    let positions = array_offsets(&tables,field(&tables,0,b"formals"))?;
+    if positions.len() != 721 { return None; }
+    let mut producers = pool();
+    for i in 0usize..positions.len() {
+        if i >= positions.len() { return None; }
+        let key = encoded(&tables,item(&tables,positions[i],0))?;
+        let id = intern(&mut producers,&key)?;
+    }
+    if size(&producers) != 662 { return None; }
+    let operands = member_offsets(&tables,field(&tables,0,b"operands"))?;
+    if operands.len() != 2146 { return None; }
+    let mut visits = 0usize;
+    for i in 0usize..operands.len() {
+        if i >= operands.len() { return None; }
+        let n = count(&tables,operands[i].value)?;
+        if visits > 16854 || n > 16854-visits { return None; }
+        visits += n;
+    }
+    if visits != 16854 { return None; }
+    let patterns = count(&tables,field(&tables,0,b"patterns"))?;
+    let mut out = writer();
+    put(&mut out,b"{\"targets\":");
+    number(&mut out,operands.len() as u64);
+    put(&mut out,b",\"visits\":");
+    number(&mut out,visits as u64);
+    put(&mut out,b",\"patterns\":");
+    number(&mut out,patterns as u64);
+    put(&mut out,b",\"missing\":0,\"producerPositions\":");
+    number(&mut out,positions.len() as u64);
+    put(&mut out,b"}\n");
+    put(&mut out,&guards);
+    put(&mut out,&tables);
+    let raw = finish(out)?;
+    if raw.len() <= 2 { return None; }
+    Some(raw)
+}

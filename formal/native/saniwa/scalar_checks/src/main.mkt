@@ -219,11 +219,162 @@ fn envelope(d: &[u8], image: &[u8], bundle: &[u8], i: usize) -> Option<Vec<u8>> 
     finish(out)
 }
 
+// The adapter supplies one snapshot. Derive all requests against it and
+// keep the mutated images separate from the proposed evidence bundle.
+fn options() -> Option<Vec<u8>> uses alloc,env {
+    let args = std::cli::arguments(2,8)?;
+    let keys = b"image core ofuda evidence";
+    let doc = std::cli_options::object(&args,&keys,b"")?;
+    let mut out = writer();
+    for i in 0usize..4 {
+        let key = std::byte_fields::column(&keys,i,32)?;
+        if key.start >= key.end || key.end > keys.len() { return None; }
+        let path = string(&doc,field(&doc,0,&keys[key.start..key.end]))?;
+        put(&mut out,&path);
+        put(&mut out,b"\0");
+    }
+    finish(out)
+}
+
+fn save(path: &[u8], data: &[u8]) -> Option<()> uses fs {
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn read_doc(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&path,67108864) {
+        Ok(data) => compact(&data), Err(_) => None,
+    }
+}
+
+fn metadata(core: &[u8], ranges: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&core,field(&core,0,b"fns"))?;
+    let mut out = writer();
+    put(&mut out,b"{\"fns\":[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        std::byte_writer::put_json(&mut out,&core,field(&core,rows[i],b"name"))?;
+    }
+    put(&mut out,b"],\"entries\":");
+    put(&mut out,&ranges);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn prepare(core: &[u8], image: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let ranges = read_doc(b"ranges")?;
+    let data = metadata(&core,&ranges)?;
+    let sites = collect(&data,image.len())?;
+    let mut out = writer();
+    let mut labels = writer();
+    put(&mut labels,b"[");
+    for i in 0usize..sites.len() {
+        let packet = example_image(&data,&image,i)?;
+        let head = std::byte_fields::separated(&packet,0,10)?;
+        if head.end >= head.next || head.next > packet.len() || packet.len()-head.next != image.len() { return None; }
+        let tag = compact(&packet[0..head.end])?;
+        let label = string(&tag,field(&tag,0,b"label"))?;
+        let dylib = std::bytes::concat(&label,b".dylib")?;
+        save(&dylib,&packet[head.next..packet.len()])?;
+        let mut ids = writer();
+        put(&mut ids,b"[");
+        std::byte_writer::put_json(&mut ids,&tag,field(&tag,0,b"id"))?;
+        put(&mut ids,b"]");
+        let plan = finish(ids)?;
+        let path = std::bytes::concat(&label,b".ids")?;
+        save(&path,&plan)?;
+        if i != 0 { put(&mut labels,b","); }
+        put(&mut labels,&tag);
+        put(&mut out,&label);
+        put(&mut out,b"\n");
+    }
+    put(&mut labels,b"]");
+    let checks = finish(labels)?;
+    save(b"checks",&checks)?;
+    finish(out)
+}
+
+fn module_text(labels: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let rows = array_offsets(&labels,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let id = unsigned(&labels,field(&labels,rows[i],b"id"))?;
+        let at = field(&labels,rows[i],b"label");
+        let label = string(&labels,at)?;
+        if !equal(&label,b"sha2") && !equal(&label,b"sha512") && !equal(&label,b"digit") { return None; }
+        let path = std::bytes::concat(&label,b".terms")?;
+        let doc = read_doc(&path)?;
+        let row = item(&doc,0,0);
+        if count(&doc,0)? != 1 || unsigned(&doc,field(&doc,row,b"id"))? != id { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        std::byte_writer::put_json(&mut out,&labels,at)?;
+        put(&mut out,b",");
+        std::byte_writer::put_json(&mut out,&doc,field(&doc,row,b"args"))?;
+        put(&mut out,b",");
+        std::byte_writer::put_json(&mut out,&doc,field(&doc,row,b"claim"))?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let claims = finish(out)?;
+    render(&claims)
+}
+
+fn requests(d: &[u8], image: &[u8], bundle: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let mut out = writer();
+    for i in 0usize..4 {
+        let packet = envelope(&d,&image,&bundle,i)?;
+        let head = std::byte_fields::separated(&packet,0,10)?;
+        if head.end >= head.next || head.next > packet.len() || packet.len()-head.next < image.len() { return None; }
+        let limit = head.next + image.len();
+        if limit > packet.len() { return None; }
+        let tag = compact(&packet[0..head.end])?;
+        let label = string(&tag,item(&tag,0,0))?;
+        let file = std::bytes::concat(&label,b".dylib")?;
+        save(&file,&packet[head.next..limit])?;
+        let expected = std::bytes::concat(&label,b".expected")?;
+        save(&expected,&tag)?;
+        put(&mut out,&label);
+        if limit == packet.len() { put(&mut out,b" produce\n"); }
+        else {
+            let previous = std::bytes::concat(&label,b".json")?;
+            save(&previous,&packet[limit..packet.len()])?;
+            put(&mut out,b" replay\n");
+        }
+    }
+    finish(out)
+}
+
+fn rejection(d: &[u8], log: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let label = string(&d,item(&d,0,0))?;
+    let diagnostic = string(&d,item(&d,0,1))?;
+    if diagnostic.len() == 0 || std::bytes::find(&log,&diagnostic,0) == log.len() {
+        eprint_bytes(&log);
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,b"Rejected ");
+    put(&mut out,&label);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, io, alloc {
+    if equal(&mode,b"options") { return options(); }
     let input = read_argument(2,67108864)?;
     let d = compact(&input)?;
+    if equal(&mode,b"module") { return module_text(&d); }
     if equal(&mode,b"render") { return render(&d); }
     let image = read_argument(3,67108864)?;
+    if equal(&mode,b"prepare") { return prepare(&d,&image); }
+    if equal(&mode,b"refusal") { return rejection(&d,&image); }
+    if equal(&mode,b"requests") {
+        let raw = read_argument(4,67108864)?;
+        let bundle = compact(&raw)?;
+        return requests(&d,&image,&bundle);
+    }
     if equal(&mode,b"examples") {
         let n = argument(4,2)?;
         return example_image(&d,&image,n as usize);

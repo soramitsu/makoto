@@ -1,0 +1,445 @@
+// Join the independently lifted carry, baseline and payment programs.
+// Stage each candidate only under the module names in the checkout plan.
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::overlay;
+use std::json_order::sorted_utf8;
+use std::json_edit::replace_at;
+
+fn path(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&folder,&name) { Ok(value) => Some(value), Err(_) => None, }
+}
+
+fn read(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&folder,&name)?;
+    match std::file_snapshot::read(&file,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn doc(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&folder,&name)?;
+    std::json_object::checked(&raw)
+}
+
+fn save(folder: &[u8], name: &[u8], bytes: &[u8]) -> Option<()> uses alloc,fs {
+    let file = path(&folder,&name)?;
+    match std::fs::write_new(&file,&bytes) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn take(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    encoded(&doc,field(&doc,0,&key))
+}
+
+fn pins(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let plan = doc(&root,b"baseline_checks/proofs.json")?;
+    let tree = string(&plan,field(&plan,0,b"tree"))?;
+    let core = string(&plan,field(&plan,0,b"core"))?;
+    let first = concat(&tree,b" ")?;
+    let both = concat(&first,&core)?;
+    concat(&both,b"\n")
+}
+
+fn function(data: &[u8], index: usize) -> Option<Vec<u8>> uses alloc {
+    encoded(&data,item(&data,field(&data,0,b"fns"),index))
+}
+
+// Extract the changed functions for the independent row interpreters.
+// After their checks the rest must still fit the original Core grammar.
+fn prepare(mode: &[u8], base: &[u8], dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&dir,b"core")?;
+    let data = sorted_utf8(&raw)?;
+    let helper = function(&data,13)?;
+    save(&dir,b"add",&helper)?;
+    save(&dir,b"program",&data)?;
+    if equal(&mode,b"proof-baseline") { return copy(b""); }
+    let previous = read(&base,b"program")?;
+    let old_add = function(&previous,13)?;
+    let restored = replace_at(&data,0,b"/fns/13",&old_add)?;
+    if equal(&mode,b"proof-carry") { return Some(restored); }
+    let one = function(&data,6)?;
+    save(&dir,b"one",&one)?;
+    let old_one = function(&previous,6)?;
+    replace_at(&restored,0,b"/fns/6",&old_one)
+}
+
+fn core(dir: &[u8], base: &[u8], original: bool, tests: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let bytes = read(&dir,b"core")?;
+    let identity = std::makoto_digest::v1(b"core",&bytes)?;
+    let raw = read(&dir,b"related")?;
+    let data = sorted_utf8(&raw)?;
+    let first = item(&data,0,0);
+    let sites = item(&data,0,1);
+    let bounds = array_offsets(&data,item(&data,0,2))?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"core",&identity,true)?;
+    add_value(&mut out,b"sites",&data,sites)?;
+    add_unsigned(&mut out,b"bounds_checks",bounds.len() as u64)?;
+    if original {
+        let terms = encoded(&data,first)?;
+        save(&dir,b"terms",&terms)?;
+    } else {
+        let previous = read(&base,b"core")?;
+        let baseline = std::makoto_digest::v1(b"core",&previous)?;
+        let source = string(&data,item(&data,first,0))?;
+        save(&dir,b"module",&source)?;
+        add(&mut out,b"baseline",&baseline,true)?;
+        if tests { add_value(&mut out,b"controls",&data,item(&data,first,1))?; }
+    }
+    object(&out)
+}
+
+fn emitted(dir: &[u8], file: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&dir,&file)?;
+    let end = std::bytes::find(&raw,b"\n",0);
+    if end == 0 || end >= raw.len() || end+1 >= raw.len() { return None; }
+    save(&dir,&name,&raw[end+1..raw.len()])?;
+    sorted_utf8(&raw[0..end])
+}
+
+fn machine(dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = emitted(&dir,b"emit",b"linked")?;
+    let entry = string(&data,item(&data,0,0))?;
+    let iteration = string(&data,item(&data,0,1))?;
+    save(&dir,b"entry",&entry)?;
+    save(&dir,b"iteration",&iteration)?;
+    encoded(&data,item(&data,0,2))
+}
+
+fn driver(dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = doc(&dir,b"adapter")?;
+    let timing = doc(&dir,b"driver")?;
+    let report = take(&timing,b"report")?;
+    let code = string(&timing,field(&timing,0,b"source"))?;
+    let wrapper = string(&report,field(&report,0,b"wrapper"))?;
+    let start = string(&raw,field(&raw,0,b"start"))?;
+    let guard = string(&raw,field(&raw,0,b"expression"))?;
+    if !equal(&start,&wrapper) { return None; }
+    save(&dir,b"guard",&guard)?;
+    save(&dir,b"start",&start)?;
+    save(&dir,b"timed",&wrapper)?;
+    save(&dir,b"harness",&code)?;
+    let adapter = std::json_edit::remove_member(&raw,0,b"expression")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"wrapper",&adapter,false)?;
+    add(&mut fields,b"driver",&report,false)?;
+    object(&fields)
+}
+
+fn module(out: &mut Vec<u8>, dir: &[u8], file: &[u8], name: &[u8]) -> Option<()> uses alloc,fs {
+    let text = read(&dir,&file)?;
+    add(&mut out,&name,&text,true)
+}
+
+// Keep generation of the independent Core counterexamples separate
+// from checking the execution traces returned by batch_walk.
+fn counterexamples(dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = doc(&dir,b"core-edits")?;
+    let values = array_offsets(&data,0)?;
+    if values.len() != 2 { return None; }
+    let expressions = encoded(&data,values[0])?;
+    let report = encoded(&data,values[1])?;
+    save(&dir,b"core-controls",&report)?;
+    Some(expressions)
+}
+
+fn lifted_trees(dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut pairs = std::byte_writer::writer();
+    std::byte_writer::put(&mut pairs,b"[");
+    for i in 17usize..28usize {
+        let number = std::decimal::digits(i as u64)?;
+        let name = concat(b"tree-",&number)?;
+        let row = doc(&dir,&name)?;
+        let values = array_offsets(&row,0)?;
+        if values.len() != 3 { return None; }
+        if i != 17 { std::byte_writer::put(&mut pairs,b","); }
+        std::byte_writer::put(&mut pairs,b"[");
+        std::byte_writer::put_json(&mut pairs,&row,values[0])?;
+        std::byte_writer::put(&mut pairs,b",");
+        std::byte_writer::put_json(&mut pairs,&row,values[1])?;
+        std::byte_writer::put(&mut pairs,b"]");
+    }
+    std::byte_writer::put(&mut pairs,b"]");
+    std::byte_writer::finish(pairs)
+}
+
+fn machine_controls(dir: &[u8], fields: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,fs {
+    let runs = doc(&dir,b"machine-edits")?;
+    let code = string(&runs,field(&runs,0,b"source"))?;
+    add(&mut fields,b"Controls",&code,true)?;
+    let report = take(&runs,b"report")?;
+    let failed = read(&dir,b"rejected")?;
+    let declined = std::json_lines::strings(&failed)?;
+    let labels = take(&report,b"structural")?;
+    if !equal(&declined,&labels) { return None; }
+    let structural = array_offsets(&labels,0)?;
+    let faults = array_offsets(&report,field(&report,0,b"machine_faults"))?;
+    let semantic = take(&report,b"semantic")?;
+    let counters = take(&report,b"machine_counterexamples")?;
+    let cases = array_offsets(&semantic,0)?;
+    if structural.len() != 17 || faults.len() != 13 || cases.len() != 11 || !equal(&semantic,&counters) {
+        return None;
+    }
+    let adapter = doc(&dir,b"adapter-edits")?;
+    std::json_edit::disjoint_union(&report,&adapter)
+}
+
+fn source(root: &[u8], work: &[u8], family: &[u8], plan: &[u8], tests: bool, joined: bool, single: bool)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let dir = path(&work,&family)?;
+    let base = path(&work,b"original")?;
+    let original = equal(&family,b"original");
+    let payment = equal(&family,b"payment");
+    let mut fields: Vec<u8> = vec_new();
+    let mut summaries: Vec<u8> = vec_new();
+    let shape = read(&dir,b"shape")?;
+    let report = read(&dir,b"stats")?;
+    if original {
+        if tests {
+            let counter = doc(&dir,b"core-controls")?;
+            let controlled = std::json_edit::set_member(&shape,0,b"controls",&counter)?;
+            add(&mut summaries,b"core_row",&controlled,false)?;
+        } else { add(&mut summaries,b"core_row",&shape,false)?; }
+        module(&mut fields,&base,b"linked",b"Linked")?;
+        module(&mut fields,&base,b"module",b"CoreRow")?;
+        module(&mut fields,&base,b"Wrapper",b"Wrapper")?;
+        module(&mut fields,&base,b"harness",b"Timed")?;
+    } else {
+        add(&mut summaries,b"core",&shape,false)?;
+        if payment {
+            module(&mut fields,&dir,b"linked",b"PayLinked")?;
+            module(&mut fields,&dir,b"module",b"PayCore")?;
+        } else {
+            module(&mut fields,&base,b"first-linked",b"Linked")?;
+            module(&mut fields,&base,b"first-module",b"CoreRow")?;
+            module(&mut fields,&dir,b"linked",b"CarryLinked")?;
+            module(&mut fields,&dir,b"module",b"CarryCore")?;
+        }
+    }
+    let execution = emitted(&dir,b"execution",b"machine")?;
+    let body = read(&dir,b"body")?;
+    let actual = std::sha256::hex(&body);
+    let digest = string(&execution,field(&execution,0,b"sha256"))?;
+    if !equal(&actual,&digest) { return None; }
+    add(&mut summaries,b"execution",&execution,false)?;
+    if original { module(&mut fields,&dir,b"machine",b"Execution")?; }
+    else if payment { module(&mut fields,&dir,b"machine",b"PayExecution")?; }
+    else { module(&mut fields,&dir,b"machine",b"CarryExecution")?; }
+    if original && tests {
+        let controls = machine_controls(&dir,&mut fields)?;
+        add(&mut summaries,b"controls",&controls,false)?;
+    } else if tests {
+        let edits = emitted(&dir,b"changes",b"examples")?;
+        add(&mut summaries,b"controls",&edits,false)?;
+        if payment { module(&mut fields,&dir,b"examples",b"PayControls")?; }
+        else { module(&mut fields,&dir,b"examples",b"CarryControls")?; }
+    }
+    if joined {
+        let observed = read(&dir,b"binding")?;
+        let manifest = read(&dir,b"manifest.json")?;
+        let hash = std::sha256::hex(&manifest);
+        if !single { add(&mut summaries,b"manifest_sha256",&hash,true)?; }
+        add_value(&mut summaries,b"wrapper",&observed,field(&observed,0,b"wrapper"))?;
+        add_value(&mut summaries,b"driver",&observed,field(&observed,0,b"driver"))?;
+    }
+    let extra = object(&summaries)?;
+    let combined = overlay(&report,&extra)?;
+    save(&dir,b"summary",&combined)?;
+    let names = if single { take(&plan,b"baseline")? } else { take(&plan,&family)? };
+    let order = if single && tests {
+        std::json_edit::set_member(&names,0,b"Controls",b"[]")?
+    } else if tests && !payment {
+        std::json_edit::set_member(&names,0,b"CarryControls",b"[]")?
+    } else { copy(&names)? };
+    let generated = object(&fields)?;
+    std::lean_project::collect(&root,&order,&generated,33554432)
+}
+
+fn facts(out: &mut Vec<u8>, work: &[u8], group: &[u8]) -> Option<()> uses alloc,fs {
+    let folder = path(&work,&group)?;
+    let content = read(&folder,b"summary")?;
+    add(&mut out,&group,&content,false)
+}
+
+fn baseline(root: &[u8], work: &[u8], out: &[u8], tests: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let plan = doc(&root,b"baseline_checks/proofs.json")?;
+    let all = source(&root,&work,b"original",&plan,tests,true,true)?;
+    let modules = std::lean_project::stage(&out,&all)?;
+    save(&work,b"names",&modules)?;
+    let inventory = std::file_manifest::tree(&out,14,0,33554432)?;
+    let rows = member_offsets(&inventory,0)?;
+    let expected = if tests { 14usize } else { 13usize };
+    if rows.len() != expected { return None; }
+    let summary = doc(&work,b"original/summary")?;
+    std::json_edit::set_member(&summary,0,b"source",&inventory)
+}
+
+fn verification(work: &[u8], tests: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let manifest = read(&work,b"archive/manifest.json")?;
+    let digest = std::sha256::hex(&manifest);
+    let release = doc(&work,b"source")?;
+    let timing = doc(&work,b"timing")?;
+    let link = doc(&work,b"rebuild")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"manifest_sha256",&digest,true)?;
+    add(&mut fields,b"source",&release,false)?;
+    add(&mut fields,b"timing",&timing,false)?;
+    add(&mut fields,b"rebuild",&link,false)?;
+    if tests {
+        let source = doc(&work,b"source-edits")?;
+        let times = doc(&work,b"time-edits")?;
+        let archive = doc(&work,b"archive-edits")?;
+        let first = std::json_edit::disjoint_union(&source,&times)?;
+        let all = std::json_edit::disjoint_union(&first,&archive)?;
+        add(&mut fields,b"controls",&all,false)?;
+    }
+    object(&fields)
+}
+
+fn stage(root: &[u8], work: &[u8], out: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mode = read(&work,b"mode")?;
+    let payment = equal(&mode,b"payment");
+    if equal(&mode,b"baseline") || equal(&mode,b"baseline-edits") {
+        return baseline(&root,&work,&out,equal(&mode,b"baseline-edits"));
+    }
+    let joined = payment || equal(&mode,b"compare");
+    let tests = equal(&mode,b"mutations");
+    if !joined && !tests && !equal(&mode,b"carry") { return None; }
+    let plan = doc(&root,b"baseline_checks/proofs.json")?;
+    let carry = source(&root,&work,b"carry",&plan,tests,joined,false)?;
+    let mut data: Vec<u8> = vec_new();
+    let mut names = std::byte_writer::writer();
+    let recorded = if joined {
+        let scratch = path(&work,b"shared")?;
+        let order = std::lean_project::stage(&scratch,&carry)?;
+        let saved = std::file_manifest::tree(&scratch,11,0,33554432)?;
+        save(&work,b"before",&saved)?;
+        let original = source(&root,&work,b"original",&plan,false,true,false)?;
+        let originals = overlay(&carry,&original)?;
+        let list = std::lean_project::stage(&out,&originals)?;
+        std::byte_writer::put(&mut names,&list);
+        let after = std::file_manifest::tree(&out,18,0,33554432)?;
+        save(&work,b"after",&after)?;
+        facts(&mut data,&work,b"original")?;
+        facts(&mut data,&work,b"carry")?;
+        if payment {
+            let pay = source(&root,&work,b"payment",&plan,true,true,false)?;
+            let rest = std::lean_project::stage(&out,&pay)?;
+            save(&work,b"later",&rest)?;
+            facts(&mut data,&work,b"payment")?;
+        }
+        object(&data)?
+    } else {
+        let list = std::lean_project::stage(&out,&carry)?;
+        std::byte_writer::put(&mut names,&list);
+        read(&work,b"carry/summary")?
+    };
+    let modules = std::byte_writer::finish(names)?;
+    save(&work,b"names",&modules)?;
+    let inventory = std::file_manifest::tree(&out,25,0,33554432)?;
+    let files = member_offsets(&inventory,0)?;
+    let expected = if payment { 25usize } else if joined { 18usize } else if tests { 12usize } else { 11usize };
+    if files.len() != expected { return None; }
+    let mut extra: Vec<u8> = vec_new();
+    add(&mut extra,b"source",&inventory,false)?;
+    let details = object(&extra)?;
+    overlay(&recorded,&details)
+}
+
+// The original standalone carry report has one theorem array in compile
+// order. The two comparisons retain each module's own theorem array.
+fn standalone(records: &[u8], order: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = member_offsets(&records,0)?;
+    let mut all = copy(b"[]")?;
+    let mut details: Vec<u8> = vec_new();
+    let mut offset = 0usize;
+    for i in 0usize..names.len() {
+        let line = std::byte_fields::line(&order,offset)?;
+        if line.start >= line.end || line.end > order.len() { return None; }
+        let row = field(&records,0,&order[line.start..line.end]);
+        if i == 0 { add_value(&mut details,b"lean",&records,field(&records,row,b"lean"))?; }
+        let values = encoded(&records,field(&records,row,b"theorems"))?;
+        all = std::json_array::concat(&all,&values)?;
+        offset = line.next;
+    }
+    if offset != order.len() || offset == 0 { return None; }
+    add(&mut details,b"theorems",&all,false)?;
+    object(&details)
+}
+
+fn attach(prior: &[u8], replay: &[u8], payment: bool) -> Option<Vec<u8>> uses alloc {
+    let projected = if payment { field(&prior,0,b"payment") } else { 0usize };
+    let execution = field(&prior,projected,b"execution");
+    let expected = string(&prior,field(&prior,execution,b"sha256"))?;
+    let rebuilt = field(&replay,0,b"rebuild");
+    let observed = string(&replay,field(&replay,rebuilt,b"function_sha256"))?;
+    if !equal(&expected,&observed) { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"proof",&prior,false)?;
+    let fresh = object(&fields)?;
+    std::json_edit::disjoint_union(&replay,&fresh)
+}
+
+fn report(work: &[u8], out: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mode = read(&work,b"mode")?;
+    let payment = equal(&mode,b"payment");
+    let compare = equal(&mode,b"compare");
+    let prior = doc(&work,b"prior")?;
+    let files = take(&prior,b"source")?;
+    if !std::file_manifest::verify(&out,&files,true,33554432) { return None; }
+    let records = std::lean_project::reports(&work,&files,67108864)?;
+    let names = member_offsets(&records,0)?;
+    let original = equal(&mode,b"baseline");
+    let controls = equal(&mode,b"baseline-edits");
+    let total = if original { 13usize } else if controls { 14usize }
+        else if payment { 25usize } else if compare { 18usize }
+        else if equal(&mode,b"mutations") { 12usize } else if equal(&mode,b"carry") { 11usize }
+        else { return None; };
+    if names.len() != total { return None; }
+    let checked = if payment || compare {
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"modules",&records,false)?;
+        object(&fields)?
+    } else {
+        let order = read(&work,b"order")?;
+        let original = read(&work,b"names")?;
+        if !equal(&order,&original) { return None; }
+        standalone(&records,&order)?
+    };
+    let joined = std::json_edit::disjoint_union(&prior,&checked)?;
+    let data = if compare { joined } else {
+        let replay = if original || controls { verification(&work,controls)? } else { doc(&work,b"replay")? };
+        attach(&joined,&replay,payment)?
+    };
+    let sorted = std::json_order::sorted_ascii(&data)?;
+    let text = std::json_text::indented(&sorted,2)?;
+    concat(&text,b"\n")
+}
+
+pub fn command(mode: &[u8], root: &[u8], dir: &[u8], out: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    if equal(&mode,b"proof-report") { return report(&dir,&out); }
+    if equal(&mode,b"proof-counterexamples") { return counterexamples(&dir); }
+    if equal(&mode,b"proof-trees") { return lifted_trees(&dir); }
+    if equal(&mode,b"proof-pins") { return pins(&root); }
+    if equal(&mode,b"proof-carry") || equal(&mode,b"proof-payment") || equal(&mode,b"proof-baseline") {
+        return prepare(&mode,&dir,&out);
+    }
+    if equal(&mode,b"proof-original") { return core(&out,&dir,true,false); }
+    if equal(&mode,b"proof-related") { return core(&out,&dir,false,false); }
+    if equal(&mode,b"proof-edits") { return core(&out,&dir,false,true); }
+    if equal(&mode,b"proof-machine") { return machine(&out); }
+    if equal(&mode,b"proof-driver") { return driver(&out); }
+    if equal(&mode,b"proof-stage") { return stage(&root,&dir,&out); }
+    None
+}

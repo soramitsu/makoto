@@ -19,12 +19,11 @@ from tempfile import TemporaryDirectory
 import z3 as z
 
 if __package__:
-    from . import arm, handler_binding as handler
+    from . import arm
     from . import isa_caller as caller, isa_memory as mem, isa_relocated as relocated
     from . import isa_runtime as rt, vector_step
 else:
     import arm
-    import handler_binding as handler
     import isa_caller as caller
     import isa_memory as mem
     import isa_relocated as relocated
@@ -41,10 +40,6 @@ SHIFT = 0xf00
 PANIC = caller.PANIC + SHIFT
 CLOSURE_BL = CLOSURE + 280*4
 CHECKS = "reconciliation/vector_checks"
-REGIONS = {"closure": tuple(range(CLOSURE, CLOSURE+281*4, 4)),
-           "adapter": tuple(range(ADAPTER, ADAPTER+77*4, 4)),
-           "thunk": tuple(range(THUNK, THUNK+40, 4)),
-           "handler": handler.PC, "counter": relocated.PC}
 STRINGS = {
     0x4d439: b"==",
     0x501c5: b"main.rs\0",
@@ -96,40 +91,7 @@ def _constants(image):
 
 
 def _handler(data):
-    """Replay all 91 original transfers at their grouped PCs and relocated values."""
-    regs = dict(mem.SAVED, sp=rt.STACK, x0=rt.STACK+96, x1=rt.STACK+112,
-                x30=mem.const(BASE+CLOSURE_BL+4))
-    state = mem.State(regs, {}, ())
-    stores, loads = handler._transfers()
-    depth = reads = writes = 0
-    for original, after in zip(handler.PC, (*handler.PC[1:], rt.STOP), strict=True):
-        pc = _move(original)
-        op = rt.instruction(data, pc)
-        if original in handler.EDGES:
-            mnemonic, target = handler.EDGES[original]
-            check(op.ins.mnemonic == mnemonic and op.ins.operands[-1].imm == BASE+_move(target),
-                  "wrong handler edge")
-        if original in stores or original in loads:
-            write = original in stores
-            at, size, *values = (stores if write else loads)[original]
-            for j, value in enumerate(values):
-                if type(value) is int and value >= BASE:
-                    values[j] = BASE+_move(value-BASE)
-            handler._accesses(state, op, write, (at, size, *values))
-            if write:
-                writes += len(values)
-            else:
-                reads += len(values)
-        else:
-            check(not op.memory, "extra handler memory")
-        rt.equal(rt.step(state, op, -608), BASE+_move(after), "handler successor")
-        if op.ins.mnemonic == "bl":
-            rt.equal(state.regs["x30"], BASE+pc+4, "handler LR")
-        depth = handler.SP.get(original, depth)
-        rt.equal(state.regs["sp"], rt.STACK+depth, "handler SP")
-    handler._handoff(state)
-    check((reads, writes, depth, len(state.memory)) == (8, 53, -608, 418), "handler inventory")
-    return state
+    return rt.relocated_handler(data, _move)
 
 
 def _counter(data, initial):
@@ -152,9 +114,9 @@ def _counter(data, initial):
                 dst = relocated.shared(s, op, 0x60c00, resolve)
             else:
                 if pc == 0x21914:
-                    handler._accesses(s, op, True, (-560, 8, rt.STACK-584, BASE+0x21c30))
+                    rt.check_transfers(s, op, True, (-560, 8, rt.STACK-584, BASE+0x21c30))
                 elif pc == 0x21924:
-                    handler._accesses(s, op, True, (-544, 8, rt.STACK-600, BASE+0x13b30))
+                    rt.check_transfers(s, op, True, (-544, 8, rt.STACK-600, BASE+0x13b30))
                 else:
                     check(not op.memory, "extra counter memory")
                 dst = rt.step(s, op, -608)
@@ -187,10 +149,11 @@ class _Caller(caller.Caller):
 
 
 def _callers(data):
-    raw = {name: data[pcs[0]:pcs[-1]+4] for name, pcs in REGIONS.items()
+    regions = _plan(data)["regions"]
+    raw = {name: data[pcs[0]:pcs[-1]+4] for name, pcs in regions.items()
            if name in ("closure", "adapter")}
     sites = arm.timing_calls(raw["closure"], CLOSURE, ADAPTER, PANIC)
-    code = {name: mem.decode(body, REGIONS[name][0]) for name, body in raw.items()}
+    code = {name: mem.decode(body, regions[name][0]) for name, body in raw.items()}
     result = _Caller(**code).run()
     check(len(rt.thunk(data)) == 10, "outer thunk")
     calls = [[lo, hi] for _, lo, hi in sites]
@@ -315,7 +278,7 @@ def _controls(image, entry, result):
     return rejected
 
 
-def audit(image: Path, kind: str, *, mutations=False):
+def _caller_image(image, kind):
     check(kind == "chain", "expected chain driver")
     data = core_binding.read_regular(image, 0x100000, "invalid grouped chain image")
     with TemporaryDirectory(prefix="vector-caller-") as tmp:
@@ -327,16 +290,84 @@ def audit(image: Path, kind: str, *, mutations=False):
     changed = _canonical(data)
     _constants(binary)
     arm.run_checker("reconciliation/image_fields", ["caller", str(binary.text.size)], [data])
+    links = Path(__file__).with_name("image_fields")/"links.sha256"
+    pins = json.loads(run_checker("reconciliation/image_fields", ["pins", links], ()))
+    return data, batch, binary, depth, changed, pins
+
+
+def _sleigh():
+    if __package__:
+        from . import isa_sleigh
+    else:
+        import isa_sleigh
+    return isa_sleigh
+
+
+def _plan(data):
+    return json.loads(run_checker(CHECKS, ["caller-plan"], [data]))
+
+
+def _fetch(data):
+    plan = _plan(data)
+    regions = {name:[rt.instruction(data, pc) for pc in pcs]
+               for name, pcs in plan["regions"].items()}
+    observed = [[ins.address, ins.size, len(ins.bytes), int.from_bytes(ins.bytes, "little"),
+                 ins.mnemonic] for ops in regions.values() for ins in (e.ins for e in ops)]
+    spellings = Path(__file__).with_name("sail_masks")/"spellings.json"
+    request = run_checker(CHECKS, ["caller-fetch"], [data, encoded(observed), spellings.read_bytes()])
+    return regions, plan["jobs"], request
+
+
+def instruction_regions(data):
+    return _fetch(data)[0]
+
+
+def _observe_isa(data, sail, proof, cadical):
+    """Run the independent state model and prove each requested disjunction."""
+    from importlib.metadata import version
+    regions, jobs, request = _fetch(data)
+    raw = core_binding.read_regular(sail, 3*1024*1024, "invalid Sail file")
+    decoded = run_checker("reconciliation/sail_masks", ["decode"], [raw, request])
+    run_checker(CHECKS, ["caller-masks"], [decoded])
+    sl = _sleigh()
+    model = sl.Model()
+    if cadical:
+        proof.mkdir()
+    check(proof.is_dir() and not proof.is_symlink(), "invalid proof directory")
+    effects = [op for ops in regions.values() for op in ops]
+    costs, receipts = [], {}
+    for label, start, end in jobs:
+        pending = []
+        for op in effects[start:end]:
+            costs.append(sl.compare(model, bytes(op.ins.bytes), op, pending))
+        check(len(pending) == end-start, "missing caller counterexample")
+        cnf = sl.Circuit().dimacs(z.Or(*pending))
+        receipts[label] = core_binding.certify(cnf, proof/label, cadical, 600)
+    core_binding.inventory(proof, set(receipts))
+    return dict(model=dict(language=sl.LANGUAGE, sla=sl.SLA, pspec=sl.PSPEC),
+                decoded=json.loads(decoded), costs=costs, certificates=receipts,
+                versions={k:version(k) for k in ("pypcode", "capstone", "z3-solver")})
+
+
+def audit_isa(image, kind, sail, proof, cadical=None):
+    """Check sequential effects, including both LDADD events. Atomicity remains open."""
+    data, batch, *_ = _caller_image(image, kind)
+    observed = _observe_isa(data, sail, proof, cadical)
+    return json.loads(run_checker(CHECKS, ["caller-report"],
+                                  [data, batch, json.dumps(observed).encode()]))
+
+
+def audit(image: Path, kind: str, *, mutations=False):
+    data, batch, binary, depth, changed, pins = _caller_image(image, kind)
     entry = _handler(data)
     _counter(data, entry)
     result = _callers(data)
     layout = _layout(result["accesses"], depth)
     rejected = _controls(binary, entry, result) if mutations else {}
-    links = Path(__file__).with_name("image_fields")/"links.sha256"
-    pins = json.loads(run_checker("reconciliation/image_fields", ["pins", links], ()))
+    regions = _plan(data)["regions"]
     return dict(kind=kind, image_sha256=sha256(data).hexdigest(), batch_sha256=sha256(batch).hexdigest(),
                 reference_sha256=pins[0]["chain"], changed=changed, driver=result,
-                words=sum(map(len, REGIONS.values())), regions={n: len(p) for n, p in REGIONS.items()},
+                words=sum(map(len, regions.values())), regions={n: len(p) for n, p in regions.items()},
                 layout=layout, solver=z.get_version_string(), boundaries=relocated.BOUNDARIES,
                 rejected=rejected)
 
@@ -346,14 +377,10 @@ class Reader:
 
     def __init__(self):
         import gzip
-        if __package__:
-            from . import vector_caller_isa as vi
-        else:
-            import vector_caller_isa as vi
         fixture = Path(__file__).with_name("vector_checks") / "fixtures/caller.gz"
         self.data = gzip.decompress(fixture.read_bytes())
-        self.sl = vi.sl
-        self.model = vi.sl.Model()
+        self.sl = _sleigh()
+        self.model = self.sl.Model()
         self.entry = _handler(self.data)
         self.driver = _callers(self.data)
 
@@ -401,6 +428,16 @@ if __name__ == "__main__":
         else:
             from vector_step import path_cases
         print(path_cases("caller", Reader().observe))
+        raise SystemExit
+    if "--isa" in sys.argv[1:]:
+        parser = argparse.ArgumentParser(description=audit_isa.__doc__)
+        parser.add_argument("--isa", action="store_true", required=True)
+        for name in ("image", "sail", "proof"):
+            parser.add_argument("--"+name, type=Path, required=True)
+        parser.add_argument("--kind", choices=["chain"], default="chain")
+        parser.add_argument("--cadical", type=Path, help="generate and replay new certificates")
+        args = parser.parse_args()
+        print(json.dumps(audit_isa(args.image, args.kind, args.sail, args.proof, args.cadical), indent=2))
         raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, required=True)

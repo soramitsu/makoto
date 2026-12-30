@@ -33,6 +33,7 @@
 //! rejected outright; with only ASCII names, Unicode normalization cannot make two names
 //! collide, and case folding is ASCII case folding.
 
+use crate::directory::{Directory, Kind};
 use crate::names::{self, check_package_path};
 use crate::ofuda::InterfaceRecord;
 use crate::{canon, codes, into_diagnostics, EDITION};
@@ -40,7 +41,9 @@ use makoto_base::{digest, Diagnostic, Diagnostics, Digest, DigestKind, Span};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 /// The role of a source file in the tree digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -90,23 +93,80 @@ impl SourceRecord {
 /// `[{"digest":"sha256:…","path":"…","role":"…"},…]` — exactly the `sources.files` value of
 /// an Ofuda. The input order does not matter.
 pub fn tree_digest(files: &[SourceRecord]) -> Digest {
-    let mut sorted: Vec<&SourceRecord> = files.iter().collect();
-    sorted.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-    let v = Value::Array(sorted.iter().map(|f| f.to_json()).collect());
-    digest(DigestKind::SourceTree, canon(&v).as_bytes())
+    fn ordered<'a>(files: impl Iterator<Item = &'a SourceRecord>) -> Digest {
+        // Retain only one temporary JSON record at a time. Use the same
+        // record encoder and canonical writer as the certificate itself.
+        let mut bytes = String::new();
+        bytes.push('[');
+        for (i, file) in files.enumerate() {
+            if i != 0 {
+                bytes.push(',');
+            }
+            makoto_base::canon::append_canonical(&mut bytes, &file.to_json())
+                .expect("source records contain only strings");
+        }
+        bytes.push(']');
+        digest(DigestKind::SourceTree, bytes.as_bytes())
+    }
+    if files.is_sorted_by(|a, b| a.path <= b.path) {
+        return ordered(files.iter());
+    }
+    let mut sorted: Vec<_> = files.iter().collect();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    ordered(sorted.into_iter())
 }
+
+#[derive(Debug)]
+struct Contents {
+    bytes: Vec<u8>,
+    source_digest: OnceLock<Digest>,
+}
+
+/// Immutable contents of one captured file. Clones share bytes across linked
+/// packages. Only the source-domain digest of these precise bytes is memoized.
+#[derive(Clone, Debug)]
+pub struct SnapshotFile(Arc<Contents>);
+
+impl From<Vec<u8>> for SnapshotFile {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(Contents { bytes, source_digest: OnceLock::new() }))
+    }
+}
+
+impl SnapshotFile {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0.bytes
+    }
+
+    pub fn source_digest(&self) -> Digest {
+        *self.0.source_digest.get_or_init(|| digest(DigestKind::Source, self.bytes()))
+    }
+}
+
+impl PartialEq for SnapshotFile {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.bytes() == other.bytes()
+    }
+}
+
+impl Eq for SnapshotFile {}
 
 /// The candidate files of a package, read once. Paths are package-relative with `/`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    files: BTreeMap<String, Vec<u8>>,
-    lock: Option<Vec<u8>>,
+    files: Arc<BTreeMap<String, SnapshotFile>>,
+    lock: Option<SnapshotFile>,
 }
 
 impl Snapshot {
     /// The bytes of a candidate file.
     pub fn get(&self, path: &str) -> Option<&[u8]> {
-        self.files.get(path).map(Vec::as_slice)
+        self.files.get(path).map(SnapshotFile::bytes)
+    }
+
+    /// Candidate files in path order. The proof lock is separate build state.
+    pub fn files(&self) -> impl ExactSizeIterator<Item = (&str, &SnapshotFile)> {
+        self.files.iter().map(|(path, file)| (path.as_str(), file))
     }
 
     /// Candidate paths, ascending.
@@ -116,12 +176,12 @@ impl Snapshot {
 
     /// The bytes of `Kamotsu.lock`, if present. Not a source.
     pub fn lock(&self) -> Option<&[u8]> {
-        self.lock.as_deref()
+        self.lock.as_ref().map(SnapshotFile::bytes)
     }
 
     /// Select the consuming root's mutable proof lock, retaining the same source bytes.
     pub fn with_lock(mut self, lock: Vec<u8>) -> Self {
-        self.lock = Some(lock);
+        self.lock = Some(lock.into());
         self
     }
 
@@ -129,6 +189,17 @@ impl Snapshot {
     /// bytes), under the same rules as [`scan`]: every path must be a candidate source path,
     /// normalized, ASCII, and free of case collisions.
     pub fn from_files(files: impl IntoIterator<Item = (String, Vec<u8>)>, lock: Option<Vec<u8>>) -> Result<Snapshot, Diagnostics> {
+        Self::from_shared(files.into_iter().map(|(name, bytes)| (name, bytes.into())), lock.map(Into::into))
+    }
+
+    /// Rebuild the source list around the same root lock, validating every
+    /// name and collision again when assembling a package from dependencies.
+    pub fn with_files(&self, files: impl IntoIterator<Item = (String, SnapshotFile)>) -> Result<Self, Diagnostics> {
+        Self::from_shared(files, self.lock.clone())
+    }
+
+    /// Capture already owned buffers under the same rules as [Self::from_files].
+    pub fn from_shared(files: impl IntoIterator<Item = (String, SnapshotFile)>, lock: Option<SnapshotFile>) -> Result<Self, Diagnostics> {
         let mut errs = Vec::new();
         let mut map = BTreeMap::new();
         for (path, bytes) in files {
@@ -138,8 +209,11 @@ impl Snapshot {
             }
             match classify(&path) {
                 Ok(_) => {
-                    if map.insert(path.clone(), bytes).is_some() {
-                        errs.push(dummy(codes::INVALID_NAME, format!("`{path}` is given twice")));
+                    match map.entry(path) {
+                        std::collections::btree_map::Entry::Vacant(e) => { e.insert(bytes); }
+                        std::collections::btree_map::Entry::Occupied(e) => {
+                            errs.push(dummy(codes::INVALID_NAME, format!("`{}` is given twice", e.key())));
+                        }
                     }
                 }
                 Err(d) => errs.push(d),
@@ -147,7 +221,7 @@ impl Snapshot {
         }
         errs.extend(collisions(map.keys()));
         if errs.is_empty() {
-            Ok(Snapshot { files: map, lock })
+            Ok(Snapshot { files: Arc::new(map), lock })
         } else {
             Err(into_diagnostics(errs))
         }
@@ -160,19 +234,19 @@ fn dummy(code: &str, msg: impl Into<String>) -> Diagnostic {
 
 /// What a candidate path is, by its shape alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Candidate {
+enum Candidate<'a> {
     Root(Role),
     /// `src/<module>.mkt` etc.
-    Src { module: String, role: Role },
+    Src { module: &'a str, role: Role },
     /// `proofs/<module>/<item>.proof`.
-    Script { module: String, item: String },
+    Script { module: &'a str, item: &'a str },
 }
 
 pub(crate) fn is_module_source_path(path: &str) -> bool {
     matches!(classify(path), Ok(Candidate::Src { .. }))
 }
 
-fn classify(path: &str) -> Result<Candidate, Diagnostic> {
+fn classify(path: &str) -> Result<Candidate<'_>, Diagnostic> {
     if !path.is_ascii() {
         return Err(dummy(codes::INVALID_NAME, format!("`{path}` is not an ASCII path; source names derive from ASCII identifiers")));
     }
@@ -181,9 +255,9 @@ fn classify(path: &str) -> Result<Candidate, Diagnostic> {
         "Kotowari.toml" => return Ok(Candidate::Root(Role::Policy)),
         _ => {}
     }
-    let parts: Vec<&str> = path.split('/').collect();
-    match parts.as_slice() {
-        ["src", name] if name.ends_with(".mkt") => {
+    let mut parts = path.split('/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("src"), Some(name), None, None) if name.ends_with(".mkt") => {
             let stem = &name[..name.len() - ".mkt".len()];
             let (module, role) = if let Some(m) = stem.strip_suffix(".spec") {
                 (m, Role::Spec)
@@ -193,22 +267,22 @@ fn classify(path: &str) -> Result<Candidate, Diagnostic> {
                 (stem, Role::Module)
             };
             if names::is_identifier(module) {
-                Ok(Candidate::Src { module: module.to_string(), role })
+                Ok(Candidate::Src { module, role })
             } else {
                 Err(dummy(codes::INVALID_NAME, format!("`{path}` does not name a module file (`src/<module>.mkt`, `.spec.mkt` or `.proof.mkt`)")))
             }
         }
-        ["proofs", module, name] if name.ends_with(".proof") => {
+        (Some("proofs"), Some(module), Some(name), None) if name.ends_with(".proof") => {
             let item = &name[..name.len() - ".proof".len()];
             if !names::is_identifier(module) {
                 Err(dummy(codes::INVALID_NAME, format!("`{path}`: `{module}` is not a module name")))
             } else if !names::is_item_name(item) {
                 Err(dummy(codes::INVALID_NAME, format!("`{path}`: `{item}` is not an item name")))
             } else {
-                Ok(Candidate::Script { module: module.to_string(), item: item.to_string() })
+                Ok(Candidate::Script { module, item })
             }
         }
-        ["proofs", .., last] if last.ends_with(".proof") => {
+        (Some("proofs"), ..) if path.ends_with(".proof") => {
             Err(dummy(codes::MISPLACED_SCRIPT, format!("`{path}`: proof scripts are `proofs/<module>/<item>.proof`")))
         }
         _ => Err(dummy(codes::INVALID_NAME, format!("`{path}` is not a source path"))),
@@ -233,22 +307,14 @@ fn collisions<'a>(paths: impl Iterator<Item = &'a String>) -> Vec<Diagnostic> {
 
 struct DirEntry {
     name: String,
-    ft: fs::FileType,
+    kind: Kind,
 }
 
 /// List a directory, sorted by name. Names that are not UTF-8 are reported when `strict`
 /// (inside `src/` and `proofs/`) and skipped otherwise.
-fn list(dir: &Path, shown: &str, strict: bool, errs: &mut Vec<Diagnostic>) -> Vec<DirEntry> {
-    #[cfg(windows)]
-    let _directory = match makoto_base::windows_fs::Directory::open(dir) {
-        Ok(directory) => directory,
-        Err(e) => {
-            errs.push(dummy(codes::INVENTORY_IO, format!("cannot open `{shown}`: {e}")));
-            return Vec::new();
-        }
-    };
-    let rd = match fs::read_dir(dir) {
-        Ok(rd) => rd,
+fn list(dir: &Directory, shown: &str, strict: bool, errs: &mut Vec<Diagnostic>) -> Vec<DirEntry> {
+    let rd = match dir.entries() {
+        Ok(entries) => entries,
         Err(e) => {
             errs.push(dummy(codes::INVENTORY_IO, format!("cannot list `{shown}`: {e}")));
             return Vec::new();
@@ -263,15 +329,9 @@ fn list(dir: &Path, shown: &str, strict: bool, errs: &mut Vec<Diagnostic>) -> Ve
                 continue;
             }
         };
-        let ft = match entry.file_type() {
-            Ok(ft) => ft,
-            Err(e) => {
-                errs.push(dummy(codes::INVENTORY_IO, format!("cannot stat an entry of `{shown}`: {e}")));
-                continue;
-            }
-        };
-        match entry.file_name().into_string() {
-            Ok(name) => out.push(DirEntry { name, ft }),
+        let (raw, kind) = entry;
+        match raw.into_string() {
+            Ok(name) => out.push(DirEntry { name, kind }),
             Err(raw) => {
                 if strict {
                     errs.push(dummy(codes::INVALID_NAME, format!("`{shown}/{}` is not a UTF-8 file name", raw.to_string_lossy())));
@@ -284,33 +344,50 @@ fn list(dir: &Path, shown: &str, strict: bool, errs: &mut Vec<Diagnostic>) -> Ve
 }
 
 /// Read a candidate that must be a regular file (never through a symbolic link).
-fn read_candidate(dir: &Path, e: &DirEntry, path: &str, errs: &mut Vec<Diagnostic>) -> Option<Vec<u8>> {
-    if e.ft.is_symlink() {
+fn read_candidate(dir: &Directory, e: &DirEntry, path: &str, errs: &mut Vec<Diagnostic>) -> Option<Vec<u8>> {
+    if e.kind == Kind::Symlink {
         errs.push(dummy(codes::SYMLINK, format!("`{path}` is a symbolic link; sources must be regular files inside the package")));
         return None;
     }
-    if !e.ft.is_file() {
+    if e.kind != Kind::File {
         errs.push(dummy(codes::NOT_REGULAR, format!("`{path}` is not a regular file")));
         return None;
     }
-    #[cfg(windows)]
-    let bytes = (|| {
-        use std::io::Read;
-        let directory = makoto_base::windows_fs::Directory::open(dir)?;
-        makoto_base::windows_fs::check_component(&e.name)?;
-        let mut bytes = Vec::new();
-        makoto_base::windows_fs::regular(&directory.path().join(&e.name))?.read_to_end(&mut bytes)?;
-        Ok::<_, std::io::Error>(bytes)
-    })();
-    #[cfg(unix)]
-    let bytes = fs::read(dir.join(&e.name));
-    match bytes {
+    match dir.open_file(&e.name).and_then(|file| read_regular(&file)) {
         Ok(b) => Some(b),
         Err(err) => {
             errs.push(dummy(codes::INVENTORY_IO, format!("cannot read `{path}`: {err}")));
             None
         }
     }
+}
+
+/// Read a newly opened source descriptor, enforcing its measured length even
+/// if a writer subsequently grows the file. No path is looked up again.
+pub fn read_regular(file: &fs::File) -> io::Result<Vec<u8>> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));
+    }
+    read_measured(file, metadata.len())
+}
+
+fn read_measured(file: &fs::File, size: u64) -> io::Result<Vec<u8>> {
+    let limit = usize::try_from(size).ok().and_then(|n| n.checked_add(1))
+        .ok_or_else(|| io::Error::other("source too large to read"))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(limit).map_err(io::Error::other)?;
+    file.take(limit as u64).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != size {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "source length changed while reading"));
+    }
+    Ok(bytes)
+}
+
+fn child(dir: &Directory, name: &str, shown: &str, errs: &mut Vec<Diagnostic>) -> Option<Directory> {
+    dir.child(name).map_err(|e| {
+        errs.push(dummy(codes::INVENTORY_IO, format!("cannot open `{shown}`: {e}")));
+    }).ok()
 }
 
 /// Read the candidate sources of the package at `root` into a snapshot (step 1 above).
@@ -331,11 +408,14 @@ fn scan_inputs(root: &Path, require_src: bool) -> Result<Snapshot, Diagnostics> 
         Ok(_) => return Err(into_diagnostics(vec![dummy(codes::NOT_REGULAR, "the package root is not a directory")])),
         Err(e) => return Err(into_diagnostics(vec![dummy(codes::INVENTORY_IO, format!("cannot open the package root: {e}"))])),
     }
-    let top = list(root, ".", false, &mut errs);
+    let root = Directory::package(root).map_err(|e| {
+        into_diagnostics(vec![dummy(codes::INVENTORY_IO, format!("cannot open the package root: {e}"))])
+    })?;
+    let top = list(&root, ".", false, &mut errs);
     let mut files = BTreeMap::new();
     let mut lock = None;
-    let mut have_src = false;
-    let mut have_proofs = false;
+    let mut src = None;
+    let mut proofs = None;
     for (want, required, is_dir) in [
         ("Kamotsu.toml", true, false),
         ("Kotowari.toml", false, false),
@@ -353,26 +433,25 @@ fn scan_inputs(root: &Path, require_src: bool) -> Result<Snapshot, Diagnostics> 
             continue;
         };
         if is_dir {
-            if e.ft.is_symlink() {
+            if e.kind == Kind::Symlink {
                 errs.push(dummy(codes::SYMLINK, format!("`{want}/` is a symbolic link")));
-            } else if !e.ft.is_dir() {
+            } else if e.kind != Kind::Directory {
                 errs.push(dummy(codes::NOT_REGULAR, format!("`{want}` is not a directory")));
             } else if want == "src" {
-                have_src = true;
+                src = child(&root, want, want, &mut errs);
             } else {
-                have_proofs = true;
+                proofs = child(&root, want, want, &mut errs);
             }
-        } else if let Some(bytes) = read_candidate(root, e, want, &mut errs) {
+        } else if let Some(bytes) = read_candidate(&root, e, want, &mut errs) {
             if want == "Kamotsu.lock" {
-                lock = Some(bytes);
+                lock = Some(bytes.into());
             } else {
-                files.insert(want.to_string(), bytes);
+                files.insert(want.to_string(), bytes.into());
             }
         }
     }
 
-    if have_src {
-        let dir = root.join("src");
+    if let Some(dir) = src {
         for e in list(&dir, "src", true, &mut errs) {
             if !e.name.to_ascii_lowercase().ends_with(".mkt") {
                 continue; // not a source
@@ -381,7 +460,7 @@ fn scan_inputs(root: &Path, require_src: bool) -> Result<Snapshot, Diagnostics> 
             match classify(&path) {
                 Ok(_) if e.name.ends_with(".mkt") => {
                     if let Some(bytes) = read_candidate(&dir, &e, &path, &mut errs) {
-                        files.insert(path, bytes);
+                        files.insert(path, bytes.into());
                     }
                 }
                 Ok(_) => errs.push(dummy(codes::INVALID_NAME, format!("`{path}`: the extension is `.mkt`, in lower case"))),
@@ -390,14 +469,13 @@ fn scan_inputs(root: &Path, require_src: bool) -> Result<Snapshot, Diagnostics> 
         }
     }
 
-    if have_proofs {
-        let dir = root.join("proofs");
+    if let Some(dir) = proofs {
         for e in list(&dir, "proofs", true, &mut errs) {
             let shown = format!("proofs/{}", e.name);
-            if e.ft.is_symlink() {
+            if e.kind == Kind::Symlink {
                 errs.push(dummy(codes::SYMLINK, format!("`{shown}` is a symbolic link")));
-            } else if e.ft.is_dir() {
-                let sub = dir.join(&e.name);
+            } else if e.kind == Kind::Directory {
+                let Some(sub) = child(&dir, &e.name, &shown, &mut errs) else { continue };
                 for s in list(&sub, &shown, true, &mut errs) {
                     if !s.name.to_ascii_lowercase().ends_with(".proof") {
                         continue; // not a script
@@ -406,7 +484,7 @@ fn scan_inputs(root: &Path, require_src: bool) -> Result<Snapshot, Diagnostics> 
                     match classify(&path) {
                         Ok(_) if s.name.ends_with(".proof") => {
                             if let Some(bytes) = read_candidate(&sub, &s, &path, &mut errs) {
-                                files.insert(path, bytes);
+                                files.insert(path, bytes.into());
                             }
                         }
                         Ok(_) => errs.push(dummy(codes::INVALID_NAME, format!("`{path}`: the extension is `.proof`, in lower case"))),
@@ -421,7 +499,7 @@ fn scan_inputs(root: &Path, require_src: bool) -> Result<Snapshot, Diagnostics> 
 
     errs.extend(collisions(files.keys()));
     if errs.is_empty() {
-        Ok(Snapshot { files, lock })
+        Ok(Snapshot { files: Arc::new(files), lock })
     } else {
         Err(into_diagnostics(errs))
     }
@@ -467,8 +545,8 @@ pub fn inventory(snapshot: &Snapshot, declared: &Declared) -> Result<Inventory, 
     }
     let known = |m: &str| m == "main" || modules.contains(m);
 
-    let mut records = Vec::new();
-    for (path, bytes) in &snapshot.files {
+    let mut records = Vec::with_capacity(snapshot.files.len());
+    for (path, file) in snapshot.files.iter() {
         let role = match classify(path) {
             Err(d) => {
                 errs.push(d);
@@ -476,7 +554,7 @@ pub fn inventory(snapshot: &Snapshot, declared: &Declared) -> Result<Inventory, 
             }
             Ok(Candidate::Root(role)) => role,
             Ok(Candidate::Src { module, role }) => {
-                if !known(&module) {
+                if !known(module) {
                     let code = if folded.contains_key(&module.to_ascii_lowercase()) { codes::CASE_COLLISION } else { codes::UNDECLARED_COMPANION };
                     errs.push(dummy(code, format!("`{path}` belongs to no declared module (no `mod {module};` in src/main.mkt)")));
                     continue;
@@ -484,13 +562,13 @@ pub fn inventory(snapshot: &Snapshot, declared: &Declared) -> Result<Inventory, 
                 role
             }
             Ok(Candidate::Script { module, item }) => {
-                if !known(&module) {
+                if !known(module) {
                     let code = if folded.contains_key(&module.to_ascii_lowercase()) { codes::CASE_COLLISION } else { codes::SCRIPT_UNDECLARED_MODULE };
                     errs.push(dummy(code, format!("proof script `{path}` belongs to no declared module")));
                     continue;
                 }
                 if let Some(items) = &declared.items {
-                    if !items.get(&module).is_some_and(|s| s.contains(&item)) {
+                    if !items.get(module).is_some_and(|s| s.contains(item)) {
                         errs.push(dummy(codes::SCRIPT_UNDECLARED_ITEM, format!("proof script `{path}`: module `{module}` has no item `{item}`")));
                         continue;
                     }
@@ -498,7 +576,7 @@ pub fn inventory(snapshot: &Snapshot, declared: &Declared) -> Result<Inventory, 
                 Role::Script
             }
         };
-        records.push(SourceRecord { path: path.clone(), role, digest: digest(DigestKind::Source, bytes) });
+        records.push(SourceRecord { path: path.clone(), role, digest: file.source_digest() });
     }
 
     let mut required = vec!["Kamotsu.toml".to_string(), "src/main.mkt".to_string()];
@@ -833,12 +911,98 @@ mod tests {
     }
 
     #[test]
+    fn sharing_file_bytes_preserves_validation_and_lock_isolation() {
+        let make = || snap(&[("Kamotsu.toml", "pkg"), ("src/main.mkt", "first")]).with_lock(b"old".to_vec());
+        let original = make();
+        let replaced = original.clone().with_lock(b"new".to_vec());
+        assert!(Arc::ptr_eq(&original.files, &replaced.files));
+        assert_eq!(original.lock(), Some(b"old".as_slice()));
+        assert_eq!(replaced.lock(), Some(b"new".as_slice()));
+        let first = inventory(&original, &Declared::default()).unwrap();
+        assert_eq!(original, make(), "populating the digest must not affect equality");
+        let inputs = || replaced.files().map(|(name, file)| (name.to_owned(), file.clone()));
+        let linked = replaced.with_files(inputs()).unwrap();
+        assert_eq!(linked, replaced);
+        assert!(std::ptr::eq(original.get("src/main.mkt").unwrap(), linked.get("src/main.mkt").unwrap()));
+        assert_eq!(inventory(&linked, &Declared::default()).unwrap(), first);
+        let extra = |name: &str| (name.to_owned(), linked.files["src/main.mkt"].clone());
+        for (path, code) in [("src/MAIN.mkt", codes::CASE_COLLISION), ("src/main.mkt", codes::INVALID_NAME), ("../escape", codes::PATH_ESCAPE)] {
+            let err = replaced.with_files(inputs().chain([extra(path)])).unwrap_err();
+            assert_eq!(codes_of(err), [code]);
+        }
+    }
+
+    #[test]
+    fn rescanning_after_a_same_length_edit_does_not_reuse_a_digest() {
+        let dir = Scratch::new("rescan");
+        dir.write("Kamotsu.toml", "pkg");
+        dir.write("src/main.mkt", "first");
+        let old = scan(&dir.0).unwrap();
+        let before = inventory(&old, &Declared::default()).unwrap();
+        dir.write("src/main.mkt", "other");
+        let new = scan(&dir.0).unwrap();
+        assert_ne!(inventory(&new, &Declared::default()).unwrap().tree, before.tree);
+        assert_eq!(inventory(&old, &Declared::default()).unwrap(), before);
+    }
+
+    #[test]
+    fn tree_digest_matches_the_complete_canonical_array() {
+        let records = ["z", "a", "a", "x\n\"日本語"].into_iter().enumerate()
+            .map(|(i, path)| SourceRecord {
+                path: path.into(), role: Role::Module, digest: digest(DigestKind::Source, &[i as u8]),
+            }).collect::<Vec<_>>();
+        let mut sorted = records.clone();
+        sorted.sort_by(|a, b| a.path.cmp(&b.path));
+        let value = Value::Array(sorted.iter().map(SourceRecord::to_json).collect());
+        let expected = digest(DigestKind::SourceTree, canon(&value).as_bytes());
+        assert_eq!(tree_digest(&records), expected);
+        assert_eq!(tree_digest(&sorted), expected);
+        assert_eq!(tree_digest(&[]), digest(DigestKind::SourceTree, b"[]"));
+    }
+
+    #[test]
+    fn source_reads_detect_shorter_and_longer_files() {
+        let dir = Scratch::new("source-length");
+        dir.write("file", "abc");
+        for size in [2, 4, u64::MAX] {
+            assert!(read_measured(&fs::File::open(dir.0.join("file")).unwrap(), size).is_err());
+        }
+        assert_eq!(read_regular(&fs::File::open(dir.0.join("file")).unwrap()).unwrap(), b"abc");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_stay_in_the_listed_directory_and_refuse_replaced_links() {
+        use std::os::unix::fs::symlink;
+        let dir = package("opened-dir");
+        let root = Directory::package(&dir.0).unwrap();
+        let src = root.child("src").unwrap();
+        let mut errs = Vec::new();
+        let entries = list(&src, "src", true, &mut errs);
+        let main = entries.iter().find(|e| e.name == "main.mkt").unwrap();
+        fs::rename(dir.0.join("src"), dir.0.join("old")).unwrap();
+        dir.write("src/main.mkt", "replacement");
+        let read = |errs: &mut Vec<_>| read_candidate(&src, main, "src/main.mkt", errs);
+        assert_eq!(read(&mut errs).unwrap(), b"mod codec;\nfn main() {}\n");
+        assert!(errs.is_empty());
+        let original = dir.0.join("old/main.mkt");
+        fs::remove_file(&original).unwrap();
+        symlink("../src/main.mkt", &original).unwrap();
+        assert!(read(&mut errs).is_none());
+        assert_eq!(errs[0].code, codes::INVENTORY_IO);
+        symlink("src", dir.0.join("alias")).unwrap();
+        assert!(root.child("alias").is_err());
+        assert!(root.child("..").is_err());
+        assert!(src.open_file("../Kamotsu.toml").is_err());
+    }
+
+    #[test]
     fn tree_digest_changes_exactly_when_it_should() {
         let base: Vec<(&str, &str)> = vec![("Kamotsu.toml", "m"), ("src/main.mkt", "fn main() {}"), ("src/main.spec.mkt", "s")];
         let none = Declared::default();
         let t0 = inventory(&snap(&base), &none).unwrap().tree;
         // Same bytes, same digest; the lock and ignored files are not sources.
-        let with_lock = Snapshot { lock: Some(b"l".to_vec()), ..snap(&base) };
+        let with_lock = snap(&base).with_lock(b"l".to_vec());
         assert_eq!(inventory(&with_lock, &none).unwrap().tree, t0);
         // One byte of one file.
         let mut b = base.clone();

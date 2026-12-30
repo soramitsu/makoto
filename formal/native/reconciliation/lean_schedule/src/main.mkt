@@ -1,3 +1,4 @@
+mod reports;
 // Lean module names arrive in submission order. The index preserves each
 // ordinal even though lookups use the lexically sorted names.
 use std::byte_index::Key;
@@ -122,7 +123,7 @@ fn graph(text: &[u8]) -> Option<Vec<u8>> uses alloc,io,env,fs {
 
 // Load a state snapshot only after its completed jobs have passed both
 // Lean and leanchecker. Pending, running and complete are encoded as 0,1,2.
-fn select(plan: &[u8], status: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+fn select(plan: &[u8], status: &[u8], lines: bool) -> Option<Vec<u8>> uses alloc,io {
     let count = line(&plan,0)?;
     let n = canonical_u64(&plan[count.start..count.end])?;
     if n != status.len() as u64 || n == 0 { return None; }
@@ -163,18 +164,30 @@ fn select(plan: &[u8], status: &[u8]) -> Option<Vec<u8>> uses alloc,io {
         return None;
     }
     let mut out = writer();
-    put(&mut out,b"[");
+    if !lines { put(&mut out,b"["); }
     for i in 0usize..jobs.len() {
         if i >= jobs.len() { return None; }
-        if i > 0 { put(&mut out,b","); }
+        if !lines && i > 0 { put(&mut out,b","); }
         number(&mut out,jobs[i] as u64);
+        if lines { put(&mut out,b"\n"); }
     }
-    put(&mut out,b"]\n");
+    if !lines { put(&mut out,b"]\n"); }
     finish(out)
 }
 
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,io,fs,env {
     let data = read_argument(2,1024*1024)?;
+    if equal(&mode,b"proof") || equal(&mode,b"grouped") || equal(&mode,b"project") {
+        let name = read_argument(3,1024)?;
+        let log = read_argument(4,64*1024*1024)?;
+        let grouped = if equal(&mode,b"project") {
+            let plan = std::json_object::checked(&data)?;
+            let root = index(&plan,0)?;
+            let modules = index(&plan,get(&root,b"grouped")?)?;
+            match get(&modules,&name) { Some(_) => true, None => false, }
+        } else { equal(&mode,b"grouped") };
+        return reports::select(grouped,&data,&name,&log);
+    }
     if equal(&mode,b"graph") { return graph(&data); }
     let mut ok = writer();
     put(&mut ok,b"ok\n");
@@ -182,7 +195,9 @@ fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,io,fs,env {
     let other = read_argument(3,1024*1024)?;
     if equal(&mode,b"join") { return joined(&data,&other); }
     if equal(&mode,b"driver") { binding(&data,&other)?; return finish(ok); }
-    if equal(&mode,b"select") { return select(&data,&other); }
+    if equal(&mode,b"select") || equal(&mode,b"ready") {
+        return select(&data,&other,equal(&mode,b"ready"));
+    }
     None
 }
 
@@ -267,4 +282,3 @@ fn binding(entry: &[u8], target: &[u8]) -> Option<()> uses alloc,io,fs,env {
     }
     Some(())
 }
-

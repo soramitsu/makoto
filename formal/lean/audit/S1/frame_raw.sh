@@ -9,16 +9,18 @@ here=$root/formal/lean/audit/NativeProof
 pkg=$root/formal/native/s1_package
 kernel=$root/crates/kamotsu/src/native_proof/kernel.rs
 usage() {
-    echo "usage: $0 --work NEW [--jobs 1..4] [--scalar] [--checked TRUSTED_OBJECTS]... [--runner AUDIT_EXE]"
+    echo "usage: $0 --work NEW [--jobs 1..4] [--scalar] [--passes] [--checked TRUSTED_OBJECTS]... [--runner AUDIT_EXE]"
     echo "          [--release entry|structured PRELUDE CORE OFUDA EVIDENCE_DIR]"
+    echo "Use --passes to compare every pre-pass frame state with a private Rust observer."
     echo "Use --release for the scalar proof plus a comparison on the supplied package."
     echo "Use --scalar to check scalar batches and complete package execution. Omit --checked for a fresh run."
 }
 fail() { echo "$*" >&2; exit 2; }
-work='' runner='' jobs=2 scalar='' route=''
+work='' runner='' jobs=2 scalar='' route='' passes=''
 checked=()
 while (( $# )); do
     case "$1" in -h|--help) usage; exit 0 ;; esac
+    if [[ $1 == --passes ]]; then passes=yes; shift; continue; fi
     if [[ $1 == --scalar ]]; then scalar=yes; shift; continue; fi
     if [[ $1 == --release ]]; then
         [[ $# -ge 6 && ( $2 == entry || $2 == structured ) ]] || fail "invalid --release arguments"
@@ -62,6 +64,7 @@ collect() {
     cp "$kernel" "$dest/kernel.rs"
     cp "$s1/frame_raw_records.lean.inc" "$dest/FrameRawRecords.lean"
     cp "$s1/frame_raw_events.lean.inc" "$dest/FrameRawEventTrials.lean"
+    if [[ $passes ]]; then cp "$s1"/frame_passes.{sh,lean.inc,rs.in} "$dest/"; fi
     if [[ $scalar ]]; then
         cp "$s1/frame_raw_scalar.lean.inc" "$dest/FrameRawScalar.lean"
         cp "$s1/frame_raw_release.lean.inc" "$dest/FrameRawRelease.lean"
@@ -85,7 +88,7 @@ collect() {
 }
 collect "$logs/core"
 cp "$logs/core/check.lean" "$logs/check.lean"
-printf '%s\n' FrameRawCases FrameRawObserved FrameRawProjection FrameVectorExact > "$logs/roots"
+printf '%s\n' FrameRawCases FrameRawObserved FrameRawProjection FrameVectorReadAliases FrameVectorReadReplay > "$logs/roots"
 if [[ $scalar ]]; then echo FrameRawPackage >> "$logs/roots"; fi
 "$S1_PACKAGE" layers "$logs/roots" "$s1" "$tree" > "$logs/all"
 cp "$logs/core/FrameRawPinned.lean" "$logs/core/FrameRawRecords.lean" "$logs/core/FrameRawEventTrials.lean" "$tree/"
@@ -130,6 +133,7 @@ if [[ $route ]]; then
         "$route" "$input/prelude" "$input/core" "$input/ofuda" "$input/evidence" > "$logs/release/pairs"
     compare "$logs/release"
 fi
+if [[ $passes ]]; then bash "$logs/core/frame_passes.sh" "$root" "$tree" "$logs" "$work/passes"; fi
 # Re-read all proof inputs and reject any source movement.
 collect "$job/core"
 diff -r "$logs/core" "$job/core"

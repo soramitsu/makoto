@@ -1,0 +1,190 @@
+mod archive;
+
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+fn load(file:&[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = match std::file_snapshot::read(&file,16777216) { Ok(data) => data, Err(_) => { return None; }, };
+    std::json_order::sorted_ascii(&raw)
+}
+
+use std::json::field;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::sorted_keys;
+use std::bytes::concat;
+
+fn record(file:&[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = match std::file_snapshot::read(&file,16777216) { Ok(data) => data, Err(_) => { return None; }, };
+    let line = std::byte_fields::line(&raw,0)?;
+    if line.end != 64 || line.next != 65 || line.next >= raw.len() { return None; }
+    let hash = std::sha256::hex(&raw[line.next..raw.len()]);
+    if !equal(&hash,&raw[0..line.end]) { return None; }
+    let report = std::json_order::sorted_ascii(&raw[line.next..raw.len()])?;
+    std::template::render_two(b"[@0@,\"@1@\"]",&report,&hash)
+}
+
+fn reports() -> Option<Vec<u8>> uses alloc,fs {
+    let a = record(b"entries.packet")?;
+    let b = record(b"writes.packet")?;
+    let c = record(b"diagnostics.packet")?;
+    let mut rows:Vec<u8> = vec_new();
+    add(&mut rows,b"entries",&a,false)?;
+    add(&mut rows,b"writes",&b,false)?;
+    add(&mut rows,b"diagnostics",&c,false)?;
+    object(&rows)
+}
+
+fn modules_request(kind:&[u8], fixtures:&[u8], modules:&[u8], plan:&[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = concat(&kind,b"/results.json")?;
+    let report = load(&path)?;
+    let mut rows:Vec<u8> = vec_new();
+    let mut cases:Vec<u8> = vec_new();
+    let names = if equal(&kind,b"entries") {
+        let counts = encoded(&fixtures,field(&fixtures,0,b"fixtures"))?;
+        sorted_keys(&counts)?
+    } else {
+        let entries = member_offsets(&report,field(&report,0,b"entries"))?;
+        for i in 0usize..entries.len() {
+            if i >= entries.len() { return None; }
+            let name = string(&report,entries[i].key)?;
+            add_value(&mut cases,&name,&report,field(&report,entries[i].value,b"frames"))?;
+        }
+        encoded(&plan,field(&plan,0,b"names"))?
+    };
+    let instances = object(&cases)?;
+    let shared = field(&modules,field(&modules,0,&kind),b"static");
+    add(&mut rows,b"mode",b"modules",true)?;
+    add(&mut rows,b"kind",&kind,true)?;
+    add_value(&mut rows,b"shared",&modules,shared)?;
+    add_value(&mut rows,b"hashes",&report,field(&report,0,b"source_sha256"))?;
+    add(&mut rows,b"targets",&names,false)?;
+    add(&mut rows,b"cases",&instances,false)?;
+    add(&mut rows,b"part",b"36",false)?;
+    add(&mut rows,b"block",b"8",false)?;
+    object(&rows)
+}
+
+fn observed(report:&[u8]) -> Option<Vec<u8>> uses alloc {
+    std::json_members::omit_fields(&report,0,b"[\"source_sha256\",\"provenance\"]")
+}
+
+fn schedule_request(kind:&[u8], fixtures:&[u8], plan:&[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = concat(&kind,b"/results.json")?;
+    let report = load(&path)?;
+    let current = std::json_members::omit_fields(&report,0,b"[\"source_sha256\"]")?;
+    let raw = match std::file_snapshot::read(b"entries/results.json",16777216) { Ok(data) => data, Err(_) => { return None; }, };
+    let hash = std::sha256::hex(&raw);
+    let parent = observed(&raw)?;
+    let mut rows:Vec<u8> = vec_new();
+    add(&mut rows,b"mode",&kind,true)?;
+    add(&mut rows,b"digest",&hash,true)?;
+    add(&mut rows,b"report",&current,false)?;
+    add(&mut rows,b"parent",&parent,false)?;
+    add_value(&mut rows,b"targets",&plan,field(&plan,0,b"names"))?;
+    add_value(&mut rows,b"cases",&fixtures,field(&fixtures,0,&kind))?;
+    object(&rows)
+}
+
+fn inputs(fixtures:&[u8], origin:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let counts = encoded(&fixtures,field(&fixtures,0,b"fixtures"))?;
+    let names = sorted_keys(&counts)?;
+    let mut rows:Vec<u8> = vec_new();
+    add_value(&mut rows,b"arch",&origin,field(&origin,0,b"arch"))?;
+    add(&mut rows,b"origin",&origin,false)?;
+    add(&mut rows,b"counts",&counts,false)?;
+    add(&mut rows,b"console",&names,false)?;
+    add(&mut rows,b"fixtures",&counts,false)?;
+    object(&rows)
+}
+
+fn pair(fixtures:&[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let x = load(b"x86_64/entries/results.json")?;
+    let a = load(b"aarch64/entries/results.json")?;
+    let left = observed(&x)?;
+    let right = observed(&a)?;
+    let counts = member_offsets(&fixtures,field(&fixtures,0,b"fixtures"))?;
+    let mut rows = std::byte_writer::writer();
+    std::byte_writer::put(&mut rows,b"[");
+    for i in 0usize..counts.len() {
+        if i >= counts.len() { return None; }
+        if i > 0 { std::byte_writer::put(&mut rows,b","); }
+        std::byte_writer::put(&mut rows,b"[");
+        std::byte_writer::put_json(&mut rows,&fixtures,counts[i].key)?;
+        std::byte_writer::put(&mut rows,b",");
+        std::byte_writer::put_json(&mut rows,&fixtures,counts[i].value)?;
+        std::byte_writer::put(&mut rows,b"]");
+    }
+    std::byte_writer::put(&mut rows,b"]");
+    let inventory = std::byte_writer::finish(rows)?;
+    let mut data:Vec<u8> = vec_new();
+    add(&mut data,b"mode",b"entries",true)?;
+    add(&mut data,b"fixtures",&inventory,false)?;
+    add(&mut data,b"left",&left,false)?;
+    add(&mut data,b"right",&right,false)?;
+    add_value(&mut data,b"inputs",&fixtures,field(&fixtures,0,b"inputs"))?;
+    object(&data)
+}
+
+// Independently encode both fixture review sets and all policy texts.
+fn scope(root:&[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let a = concat(&root,b"/signatures.json")?;
+    let b = concat(&root,b"/provider-signatures.json")?;
+    let primary = load(&a)?;
+    let provider = load(&b)?;
+    let signatures = std::template::render_two(b"[@0@,@1@]",&primary,&provider)?;
+    let policies = b"[\"console\",\"gate\",\"files\",\"echo\",\"tls\",\"crypto\"]";
+    let names = std::json_value::array_offsets(&policies,0)?;
+    let mut texts:Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&policies,names[i])?;
+        let path = std::template::render_two(b"@0@/policies/@1@.toml",&root,&name)?;
+        let data = match std::file_snapshot::read(&path,1048576) { Ok(value) => value, Err(_) => { return None; }, };
+        add(&mut texts,&name,&data,true)?;
+    }
+    let table = object(&texts)?;
+    let mut fields:Vec<u8> = vec_new();
+    add(&mut fields,b"schema",b"makoto.windows.delegated-review.v1",true)?;
+    add(&mut fields,b"policies",&table,false)?;
+    add(&mut fields,b"reviews",&signatures,false)?;
+    let doc = object(&fields)?;
+    let digest = std::sha256::hex(&doc);
+    concat(b"sha256:",&digest)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"scope") {
+        let root = path_argument(2)?;
+        return scope(&root);
+    }
+    if equal(&mode,b"reports") { return reports(); }
+    let fixtures = load(b"cases.json")?;
+    if equal(&mode,b"pair") { return pair(&fixtures); }
+    let kind = path_argument(2)?;
+    if !equal(&kind,b"entries") && !equal(&kind,b"writes") && !equal(&kind,b"diagnostics") { return None; }
+    let modules = load(b"module-names.json")?;
+    let origin = load(b"origin")?;
+    let plan = if equal(&kind,b"writes") { load(b"writer")? } else { load(b"reader")? };
+    if equal(&mode,b"inputs") { return inputs(&fixtures,&origin); }
+    if equal(&mode,b"modules") { return modules_request(&kind,&fixtures,&modules,&plan); }
+    if equal(&mode,b"schedule") { return schedule_request(&kind,&fixtures,&plan); }
+    if equal(&mode,b"build") {
+        let root = path_argument(3)?;
+        archive::build(&kind,&root,&kind,&fixtures,&modules,&origin,&plan)?;
+        return Some(vec_new());
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Windows qualification fixture\n"); 1 },
+    }
+}

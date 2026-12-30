@@ -4,6 +4,7 @@ With jq, shasum and Kamotsu built from this checkout, run
 
 ```sh
 sh formal/native/reconciliation/mops_dispatch/test.sh
+sh formal/native/reconciliation/memory_receipt/test.sh
 ```
 
 An optional first argument selects a frozen executable. The test pairs
@@ -35,7 +36,7 @@ three stages and four size encodings.
   each inline a false zero-size choice. The other nine helpers must
   return the single assigned boolean or 64-bit value.
 
-The [memory host](../integrated_memory.py) authenticates the inputs,
+The [memory host](../integrated_proof.py) authenticates the inputs,
 compares the independent Sail and C dispatch projections, and passes the
 tables and exact function bodies to Makoto. The [joint proof
 host](../integrated_proof.py) reads the same setup tables.

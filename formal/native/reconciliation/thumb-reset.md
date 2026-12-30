@@ -10,7 +10,7 @@ The first T16 instruction at `0x1000` is `0x2007`, a MOVS of 7 into R0. All thre
 | Two wrapper edits | 162,047,050 | `dfca2f7acb0fdc5a834a1008ea01697594e09b8db6a576d56fbb6d264025e887` |
 | Three further width edits | 162,047,178 | `3c02bada0e850f9ae1cbeadb1f0b6ace4dc5caf1635577d473531f458993dba7` |
 
-The [first patch](top_correction.py) restores the sequential T16 step and bypasses the unmatched exception fallthrough. The [additional patch](thumb_trials/src/width.mkt) restores the dynamic width in `NextInstrAddr` and the valid instruction-length branches of both `AArch64_ExceptionClass` and `AArch32_ExceptionClass`. Each derivative is built privately. Both patches are retained in application order, as `wrapper.patch` and `width.patch`. Neither patch changes the upstream model or compiler.
+The [first patch](wrapper_repair/README.md) restores the sequential T16 step and bypasses the unmatched exception fallthrough. The [additional patch](thumb_trials/src/width.mkt) restores the dynamic width in `NextInstrAddr` and the valid instruction-length branches of both `AArch64_ExceptionClass` and `AArch32_ExceptionClass`. Each derivative is built privately. Both patches are retained in application order, as `wrapper.patch` and `width.patch`. Neither patch changes the upstream model or compiler.
 
 ## Reproduce
 

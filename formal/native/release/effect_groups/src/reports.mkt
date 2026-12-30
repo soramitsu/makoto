@@ -167,3 +167,116 @@ pub fn replay(report: &[u8], image: &[u8], core: &[u8], evidence: &[u8],
     let hash = hex(&report);
     std::json_string::encode(&hash)
 }
+
+// Retain the table's original ordinal for intrinsics by emitting null.
+// The inventory reader binds every other ordinal to a retained pointer.
+fn names(core: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let functions = array_offsets(&core,field(&core,0,b"fns"))?;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[");
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        if i > 0 { std::byte_writer::put(&mut out,b","); }
+        let at = field(&core,functions[i],b"intrinsic");
+        if at >= core.len() { return None; }
+        if std::json::is_value(&core,at,b"null") {
+            std::byte_writer::put_json(&mut out,&core,field(&core,functions[i],b"name"))?;
+        } else {
+            std::byte_writer::put(&mut out,b"null");
+        }
+    }
+    std::byte_writer::put(&mut out,b"]");
+    std::byte_writer::finish(out)
+}
+
+pub fn packet(raw: &[u8], source: &[u8], metadata: &[u8], replaying: bool, portable: bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 || source.len() == 0 || metadata.len() == 0 { return None; }
+    let groups = sorted_ascii(&raw)?;
+    let table = index(&groups,0)?;
+    let keys = std::json_members::sorted_keys(&groups)?;
+    let regular = order(&keys,replaying)?;
+    let labels = if portable {
+        if std::json::count(&keys,0)? != 12 { return None; }
+        std::bytes::copy(b"[\"core\",\"encoder\",\"saniwa-a2\",\"crc64\",\"crc16\",\"text\",\"sha\",\"frames\",\"literals\",\"fields\",\"containers\",\"closed\"]")?
+    } else { regular };
+    let items = array_offsets(&labels,0)?;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let name = string(&labels,items[i])?;
+        let at = get(&table,&name)?;
+        array_offsets(&groups,at)?;
+        if i > 0 { std::byte_writer::put(&mut out,b","); }
+        std::byte_writer::put_json(&mut out,&groups,at)?;
+    }
+    std::byte_writer::put(&mut out,b"]");
+    let rows = std::byte_writer::finish(out)?;
+    let core = std::json_text::compact(&source)?;
+    let retained = names(&core)?;
+    let links = std::json_text::compact(&metadata)?;
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"functions",&links,field(&links,0,b"functions"))?;
+    add_value(&mut fields,b"bound",&links,field(&links,0,b"entries"))?;
+    add(&mut fields,b"fns",&retained,false)?;
+    add(&mut fields,b"labels",&labels,false)?;
+    add(&mut fields,b"groups",&rows,false)?;
+    object(&fields)
+}
+
+pub fn helper_inputs(raw: &[u8], metadata: &[u8], helper: &[u8], unit: &[u8], portable: bool)
+    -> Option<Vec<u8>>
+{
+    if raw.len() == 0 || metadata.len() == 0 || helper.len() == 0 || unit.len() == 0 { return None; }
+    let groups = sorted_ascii(&raw)?;
+    let links = std::json_text::compact(&metadata)?;
+    let crc = sorted_ascii(&helper)?;
+    let adapter = sorted_ascii(&unit)?;
+    let entries = if portable {
+        std::json_value::encoded(&adapter,field(&adapter,0,b"entries"))?
+    } else {
+        let symbol = string(&adapter,field(&adapter,0,b"symbol"))?;
+        let mut symbols: Vec<u8> = vec_new();
+        add(&mut symbols,&symbol,b"true",false)?;
+        object(&symbols)?
+    };
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"entries",&entries,false)?;
+    add_value(&mut fields,b"symbols",&links,field(&links,0,b"symbols"))?;
+    add_value(&mut fields,b"literals",&groups,field(&groups,0,b"literals"))?;
+    add(&mut fields,b"crc",&crc,false)?;
+    object(&fields)
+}
+
+pub fn request(raw: &[u8], helper: &[u8], adapter: &[u8], generated: &[u8], prior: &[u8])
+    -> Option<Vec<u8>>
+{
+    if raw.len() == 0 || helper.len() == 0 || adapter.len() == 0 || generated.len() == 0 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    let groups = sorted_ascii(&raw)?;
+    let crc = sorted_ascii(&helper)?;
+    let unit = sorted_ascii(&adapter)?;
+    let routines = sorted_ascii(&generated)?;
+    add(&mut fields,b"groups",&groups,false)?;
+    add(&mut fields,b"helper",&crc,false)?;
+    add(&mut fields,b"adapter",&unit,false)?;
+    add(&mut fields,b"generated",&routines,false)?;
+    if prior.len() > 0 {
+        let previous = sorted_ascii(&prior)?;
+        add(&mut fields,b"previous",&previous,false)?;
+    }
+    let combined = object(&fields)?;
+    sorted_ascii(&combined)
+}
+
+pub fn formatted(raw: &[u8], inventory: bool, row: usize) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = sorted_ascii(&raw)?;
+    let data = if inventory {
+        if row > 1 || std::json::count(&doc,0)? != 2 { return None; }
+        std::json_value::encoded(&doc,std::json::item(&doc,0,row))?
+    } else { doc };
+    index(&data,0)?;
+    let text = std::json_text::indented(&data,2)?;
+    std::bytes::concat(&text,b"\n")
+}

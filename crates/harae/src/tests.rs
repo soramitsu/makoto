@@ -91,6 +91,23 @@ fn public_function_without_ensures_and_examples() {
 }
 
 #[test]
+fn example_polarity_is_per_callee() {
+    let imp = "pub fn a() -> u8 { 1 }\npub fn b() -> u8 { 2 }\n";
+    let spec = "pub fn a() -> u8;\npub fn b() -> u8;\nexample a() == 1;\nexample b() != 1;\n";
+    let ds = lint_files(&[("src/main.mkt", "mod m;\nfn main() {}\n"), ("src/m.mkt", imp), ("src/m.spec.mkt", spec)]);
+    let missing: Vec<_> = ds.iter().filter(|d| d.code == MISSING_EXAMPLES).map(|d| d.message.as_str()).collect();
+    assert_eq!(missing, ["public function `m::a` has no negative example", "public function `m::b` has no positive example"]);
+}
+
+#[test]
+fn mutable_referents_are_part_of_the_outcome() {
+    let main = "fn reset(x: &mut u8) { x = 0; }\nfn main() {}\n";
+    let p = check_package(&[("src/main.mkt", main.as_bytes())], &Options { package: "t".into(), granted: None }).unwrap().program;
+    let f = p.fns.iter().find(|f| f.name == QName::new("main", "reset")).unwrap();
+    assert!(!singleton_outcome(&p, f));
+}
+
+#[test]
 fn a_singleton_outcome_needs_no_negative_example() {
     let main = "mod m;\n\nuse m::say;\n\nfn main()\n    uses io\n{\n    say();\n}\n";
     let imp = "pub fn say() {\n    println();\n}\n";
@@ -107,6 +124,12 @@ fn assume_and_axiom_are_reported_where_they_are_written() {
     assert_eq!(a.len(), 2, "{ds:?}");
     assert_eq!(&main[a[0].span.lo as usize..a[0].span.hi as usize], "assume");
     assert_eq!(&main[a[1].span.lo as usize..a[1].span.hi as usize], "axiom");
+}
+
+#[test]
+fn keyword_substrings_in_identifiers_and_comments_are_ignored() {
+    let main = "fn assume_ok() {} // axiom\nfn main() { assume_ok(); }\n";
+    assert!(!codes(&lint_files(&[("src/main.mkt", main)])).contains(&ASSUMPTION));
 }
 
 #[test]
@@ -143,6 +166,17 @@ fn contradictory_requires_only_with_a_proof() {
     assert!(c.iter().any(|m| m.contains("main::f")));
     assert!(c.iter().any(|m| m.contains("main::h")));
     assert!(!c.iter().any(|m| m.contains("main::g")));
+}
+
+#[test]
+fn repeated_and_nested_negations_report_once_per_later_clause() {
+    let main = "fn f(p: bool)\n    requires !p\n    requires !p\n    requires p\n    requires !(!p)\n{ }\nfn main() {}\n";
+    let ds = lint_files(&[("src/main.mkt", main)]);
+    let warnings: Vec<_> = ds.iter().filter(|d| d.code == CONTRADICTORY_REQUIRES).collect();
+    assert_eq!(warnings.len(), 2, "{ds:?}");
+    assert!(warnings[0].span.lo >= main.find("requires p").unwrap() as u32);
+    assert!(warnings[1].span.lo >= main.find("requires !(!p)").unwrap() as u32);
+    assert!(warnings[0].span.lo < warnings[1].span.lo);
 }
 
 #[test]

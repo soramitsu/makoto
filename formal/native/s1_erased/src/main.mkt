@@ -1,5 +1,6 @@
 mod inventory;
 mod edits;
+mod receipts;
 mod observations;
 
 use std::byte_writer::writer;
@@ -66,10 +67,36 @@ fn arity(n: usize) -> bool uses env {
 
 fn run() -> Option<Vec<u8>> uses alloc,io,fs,env {
     let mode = path_argument(1)?;
+    if equal(&mode,b"receipts") && arity(6) {
+        let raw = read_argument(2,67108864)?;
+        let doc = read_argument(3,67108864)?;
+        let evidence = path_argument(4)?;
+        let out = path_argument(5)?;
+        return receipts::table(&raw,&doc,&evidence,&out);
+    }
     if arity(3) {
         let arg = path_argument(2)?;
         if equal(&mode,b"plan") { return inventory::plan(&arg); }
         if equal(&mode,b"manifest") { return inventory::manifest(&arg); }
+        if equal(&mode,b"refusal") {
+            let src = read_argument(2,1048576)?;
+            return std::source_text::replace_first(&src,b"assert x == y;",b"assume x == y;");
+        }
+        if equal(&mode,b"release") {
+            let names = inventory::plan(b"releases")?;
+            if !contains_word(&names,&arg) { return None; }
+            let data = inventory::manifest(&arg)?;
+            let stop = std::bytes::find(&data,b"[capabilities]",0);
+            if stop == 0 || stop >= data.len() { return None; }
+            return std::bytes::copy(&data[0..stop]);
+        }
+        if equal(&mode,b"release-logs") {
+            let first = std::file_args::read_argument(2,4096)?;
+            let expected = b"54 native receipts verified in seven programs, 84 table edits, 14 input edits, 7 loop edits, 6 binding edits and 5 divisor edits rejected\n35 native receipts and 7 instantiated laws checked, 28 invalid derivations, 4 wrong maps and 32 incomplete or changed tables rejected\n";
+            let normalized = std::byte_fields::normalize_newlines(&first)?;
+            if !equal(&normalized,&expected) { return None; }
+            return Some(normalized);
+        }
         if equal(&mode,b"snapshot") {
             let files = read_argument(2,4194304)?;
             if files.len() == 0 { return None; }

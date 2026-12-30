@@ -150,7 +150,7 @@ pub(crate) fn catalog(path: &Path) -> Result<BTreeMap<String, Pin>> {
 #[derive(Debug)]
 struct Blob {
     executable: bool,
-    bytes: Vec<u8>,
+    contents: ofuda::inventory::SnapshotFile,
 }
 
 /// Keys are complete raw Unix paths in Git index (bytewise) order. PathBuf's component
@@ -164,22 +164,33 @@ fn error(path: &Path, err: io::Error) -> String {
     format!("{}: {err}", path.display())
 }
 
+/// Open the leaf itself. The reader inspects the descriptor before consuming bytes.
+pub(super) fn open_input(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{open, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+        Ok(File::from(open(path, flags, Mode::empty())?))
+    }
+    #[cfg(windows)]
+    crate::windows_fs::regular(path)
+}
+
 #[cfg(unix)]
 pub(super) fn regular(path: &Path) -> Result<(Vec<u8>, bool)> {
     let meta = fs::symlink_metadata(path).map_err(|e| error(path, e))?;
     if !meta.is_file() {
         return Err(format!("expected a regular file at {}", path.display()));
     }
-    let mut file = File::open(path).map_err(|e| error(path, e))?;
+    let file = open_input(path).map_err(|e| error(path, e))?;
     let opened = file.metadata().map_err(|e| error(path, e))?;
-    if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+    if (opened.dev(), opened.ino(), opened.len()) != (meta.dev(), meta.ino(), meta.len()) {
         return Err(format!(
             "{} changed while opening the source",
             path.display()
         ));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|e| error(path, e))?;
+    let bytes = ofuda::inventory::read_regular(&file).map_err(|e| error(path, e))?;
     Ok((bytes, opened.mode() & 0o100 != 0))
 }
 
@@ -195,9 +206,8 @@ fn git_mode_stream(path: &Path) -> std::path::PathBuf {
 
 #[cfg(windows)]
 pub(super) fn regular(path: &Path) -> Result<(Vec<u8>, bool)> {
-    let mut file = crate::windows_fs::regular(path).map_err(|e| error(path, e))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|e| error(path, e))?;
+    let file = open_input(path).map_err(|e| error(path, e))?;
+    let bytes = ofuda::inventory::read_regular(&file).map_err(|e| error(path, e))?;
     let executable = match File::open(git_mode_stream(path)) {
         Ok(mode) => {
             let mut data = Vec::new();
@@ -234,7 +244,7 @@ impl Object {
         crate::package::graph::Node::from_snapshot(Path::new(name), self.snapshot()?, |path| {
             self.files
                 .get(OsStr::new(path))
-                .map(|blob| blob.bytes.clone())
+                .map(|blob| blob.contents.bytes().to_vec())
                 .ok_or_else(|| {
                     format!("pinned package `{name}` lacks declared generator file `{path}`")
                 })
@@ -252,7 +262,7 @@ impl Object {
             });
             hash.update(name.as_encoded_bytes());
             hash.update([0]);
-            hash.update(Sha256::digest(&blob.bytes));
+            hash.update(Sha256::digest(blob.contents.bytes()));
         }
         format!("{:x}", hash.finalize())
     }
@@ -277,7 +287,7 @@ impl Object {
             .files
             .get(OsStr::new("Kamotsu.toml"))
             .ok_or_else(|| format!("{name} has no Kamotsu.toml"))?;
-        let text = std::str::from_utf8(&manifest.bytes)
+        let text = std::str::from_utf8(manifest.contents.bytes())
             .map_err(|e| format!("{name}/Kamotsu.toml: {e}"))?;
         ofuda::parse_manifest(text, makoto_base::FileId(0)).map_err(|d| {
             format!(
@@ -291,7 +301,7 @@ impl Object {
     pub(super) fn manifest_text(&self) -> Option<&str> {
         self.files
             .get(OsStr::new("Kamotsu.toml"))
-            .and_then(|blob| std::str::from_utf8(&blob.bytes).ok())
+            .and_then(|blob| std::str::from_utf8(blob.contents.bytes()).ok())
     }
 
     /// Select candidate source bytes from the same file buffers whose digest was checked.
@@ -325,7 +335,7 @@ impl Object {
                 }
             }
             if first == b"Kamotsu.lock" {
-                lock = Some(file.bytes.clone());
+                lock = Some(file.contents.clone());
                 continue;
             }
             let candidates = match parts.as_slice() {
@@ -351,13 +361,13 @@ impl Object {
                 let path = name
                     .to_str()
                     .ok_or_else(|| format!("source path {name:?} is not UTF-8"))?;
-                files.push((path.to_owned(), file.bytes.clone()));
+                files.push((path.to_owned(), file.contents.clone()));
             }
         }
         if !self.files.keys().any(|p| p.as_encoded_bytes().starts_with(b"src/")) {
             return Err("pinned package has no tracked src directory".into());
         }
-        ofuda::Snapshot::from_files(files, lock)
+        ofuda::Snapshot::from_shared(files, lock)
             .map_err(|d| d.render(&makoto_base::SourceMap::new()))
     }
 
@@ -370,7 +380,7 @@ impl Object {
                 fs::create_dir_all(path.parent().expect("inside object"))
                     .map_err(|e| error(&path, e))?;
                 let mut output = File::create_new(&path).map_err(|e| error(&path, e))?;
-                output.write_all(&blob.bytes).map_err(|e| error(&path, e))?;
+                output.write_all(blob.contents.bytes()).map_err(|e| error(&path, e))?;
                 #[cfg(windows)]
                 if blob.executable {
                     fs::write(git_mode_stream(&path), b"100755").map_err(|e| error(&path, e))?;
@@ -437,7 +447,7 @@ pub(crate) fn read_directory(directory: &Path, name: &str, pin: &Pin) -> Result<
                 let (bytes, executable) = regular(&path)?;
                 object
                     .files
-                    .insert(name.to_owned(), Blob { bytes, executable });
+                    .insert(name.to_owned(), Blob { contents: bytes.into(), executable });
             }
         }
         Ok(())
@@ -563,7 +573,7 @@ fn from_git(repo: &Path, name: &str, pin: &Pin) -> Result<Object> {
                     name,
                     Blob {
                         executable: *mode == "100755",
-                        bytes,
+                        contents: bytes.into(),
                     },
                 )
                 .is_some()
@@ -692,6 +702,38 @@ pub(crate) fn fetch_new(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_retain_the_verified_buffers_without_copying_them() {
+        let mut object = Object::default();
+        for path in ["Kamotsu.toml", "Kamotsu.lock", "src/main.mkt", "notes.txt"] {
+            object.files.insert(path.into(), Blob {
+                contents: path.as_bytes().to_vec().into(), executable: false,
+            });
+        }
+        let snapshot = object.snapshot().unwrap();
+        assert_eq!(snapshot.paths().collect::<Vec<_>>(), ["Kamotsu.toml", "src/main.mkt"]);
+        assert!(std::ptr::eq(snapshot.get("src/main.mkt").unwrap(),
+            object.files[OsStr::new("src/main.mkt")].contents.bytes()));
+        assert!(std::ptr::eq(snapshot.lock().unwrap(),
+            object.files[OsStr::new("Kamotsu.lock")].contents.bytes()));
+        drop(object);
+        assert_eq!(snapshot.get("src/main.mkt").unwrap(), b"src/main.mkt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_inputs_reject_replaced_links_and_special_files() {
+        let dir = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let path = dir.path().join("source");
+        let link = dir.path().join("alias");
+        fs::write(&path, b"test").unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(open_input(&link).is_err());
+        let fifo = dir.path().join("fifo");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(ofuda::inventory::read_regular(&open_input(&fifo).unwrap()).is_err());
+    }
 
     #[test]
     fn the_catalog_of_this_repository_is_readable_and_its_patches_are_checked() {

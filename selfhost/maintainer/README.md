@@ -16,11 +16,20 @@ resolving consumers. It adds the same local library and standard
 roots as the export check and includes the nested Kasumi padding
 package. It also tests refusal of the missing external locale package.
 
+The current X25519 manifest requests Makoto 0.1 and imports a 0.2
+dependency. A strict run refuses that edge. Use `--local-x25519` to
+check both original refusals and test a language version change in the
+private copy. The staging script checks the original and changed trees,
+then checks separate closure locks for X25519 and its P2P consumer.
+Use `external` instead of `--local-locale` to omit the locale fixture.
+With both options, each tree has 113 primary locks. Compilation and
+runtime tests are separate gates.
+
 ```sh
 export BIN=$PWD/target/selfhost SANITIZE=1 GIT_NO_LAZY_FETCH=1
 work=$(mktemp -d)
-sh selfhost/maintainer/current-sources.sh "$LIBRARY_REPOS" "$work/current"
-sh selfhost/maintainer/current-sources.sh "$LIBRARY_REPOS" "$work/dev" --ports
+sh selfhost/maintainer/current-sources.sh "$LIBRARY_REPOS" "$work/current" current --local-locale --local-x25519
+sh selfhost/maintainer/current-sources.sh "$LIBRARY_REPOS" "$work/dev" --ports --local-locale --local-x25519
 sh selfhost/maintainer/current-libraries-test.sh "$work/current"
 sh selfhost/maintainer/current-libraries-test.sh "$work/dev" --ports
 sh selfhost/maintainer/kasumi-package-test.sh "$BIN/makoto-seed" "$BIN/makoto-checked" "$BIN/makoto-package" "$work/current/makoto/libraries"
@@ -42,6 +51,34 @@ first patch. Patches affect only disposable copies. In each directory
 with the standalone compiler and run both modes. The proposal counts
 cover the example forms selected by the bootstrap. WebSocket runs
 on the current tree use the original files.
+
+To check every declared example, append `--all-examples` after
+`current` or `--ports`. The [Makoto reader](standard-closure.mkt)
+counts declarations in the locked source, including dependencies.
+The checked compiler must emit exactly that many proposals. The
+host build also rejects any unsupported example. A compiler that
+can only run a subset fails this check even when all unit tests pass.
+
+```sh
+SANITIZE=1 sh selfhost/maintainer/current-libraries-test.sh "$work/current" current --all-examples
+SANITIZE=1 sh selfhost/maintainer/current-libraries-test.sh "$work/dev" --ports --all-examples
+```
+
+For the complete standalone kit, run the [ordered example check](../../libraries/standalone/examples-test.sh)
+from the repository root. Set `BIN` to the directory containing the
+seed compiler, checked compiler and package driver. Set `out` to the
+kit build directory. Append a root name such as `ivm` to restrict the
+translation to that root. The verifier still checks the full kit.
+
+```sh
+sh libraries/standalone/examples-test.sh --self-test
+sh libraries/standalone/examples-test.sh "$out/verify-libraries" "$out/makoto-libraries"
+```
+
+The [Makoto reader](../../libraries/standalone/proposals.mkt) compares
+every emitted admission or rejection check with the source in order.
+This exercises translation only. Keep the sanitizer tests above and
+the separate source proof replays.
 
 ## Prepare the 76 exports
 
@@ -143,6 +180,33 @@ assembled=$work/original/makoto/libraries
 sh selfhost/maintainer/zeroize.sh "$assembled" "$work/wipe-again" --consumers
 sh selfhost/maintainer/locale-test.sh "$assembled" "$work/language-again"
 ```
+
+## UTF-8 allocation boundaries and CRC kernels
+
+After bootstrapping, run `sh selfhost/maintainer/kernel-test.sh`.
+An optional first argument selects the seed executable. The
+[Makoto test driver](../../crates/makoto-cgen/tests/kernel_tests.mkt)
+selects host and portable implementations and the inputs to Clang.
+It runs each of the three tests with optimization and again with
+AddressSanitizer and UndefinedBehaviorSanitizer.
+
+The
+[Makoto generator](../../crates/makoto-cgen/tests/utf8_kernel.mkt) produces
+95 suffix cases from 19 complete and malformed sequences. The
+[native fixture](../../crates/makoto-cgen/tests/differential/utf8_kernel.c)
+places each applicable suffix at the end of a live allocation for lengths
+0 through 144 at 16 offsets. The independent bitwise references for
+[CRC-16](../../crates/makoto-cgen/tests/differential/crc16_kernel.c) and
+[CRC-64](../../crates/makoto-cgen/tests/differential/crc64_kernel.c)
+check table entries, alignment, dispatch boundaries and copy semantics.
+
+The POSIX job compares the generated [cases](../../crates/makoto-cgen/tests/differential/utf8_cases.h)
+and [build options](../../crates/makoto-cgen/tests/differential/kernel_tests.txt)
+byte for byte. Windows CI uses those snapshots with `--windows x86_64` or
+`--windows aarch64` and traps undefined behavior. The pinned Windows
+Clang distribution lacks AddressSanitizer. On Windows x64 the runner
+asks Clang whether the host supports PCLMUL before enabling it for the
+native CRC tests. These checks need no external library catalog.
 
 ## Additional library checks
 

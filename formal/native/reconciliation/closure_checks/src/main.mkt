@@ -1,0 +1,75 @@
+mod files;
+mod images;
+mod modules;
+mod offline;
+mod controls;
+mod study;
+mod trials;
+mod project;
+mod selectors;
+mod retained;
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let first = path_argument(2)?;
+    let selector = std::bytes::starts_with(&mode,b"select-");
+    let archive = std::bytes::starts_with(&mode,b"grouped-") || std::bytes::starts_with(&mode,b"room-");
+    if selector || archive || equal(&mode,b"carry-rehash") || std::bytes::starts_with(&mode,b"count-") {
+        let second = path_argument(3)?;
+        let work = path_argument(4)?;
+        let mut after = [0u8;1];
+        let argc = os_arg(5,&mut after);
+        if argc != -2 { return None; }
+        if archive || equal(&mode,b"carry-rehash") {
+            if std::bytes::ends_with(&mode,b"-replay") || std::bytes::ends_with(&mode,b"-releases") ||
+               equal(&mode,b"room-identity") {
+                return study::command(&mode,&first,&second,&work);
+            }
+            if std::bytes::ends_with(&mode,b"-timing") || std::bytes::ends_with(&mode,b"-results") {
+                return trials::command(&mode,&first,&second,&work);
+            }
+            return controls::command(&mode,&first,&second,&work);
+        }
+        if selector {
+            if equal(&mode,b"select-retained") || equal(&mode,b"select-entry") {
+                return retained::command(&mode,&first,&second,&work);
+            }
+            if equal(&mode,b"select-parts") { return study::command(&mode,&first,&second,&work); }
+            if equal(&mode,b"select-report") || equal(&mode,b"select-snapshot") {
+                return selectors::command(&mode,&first,&second,&work);
+            }
+            return project::command(&mode,&first,&second,&work);
+        }
+        if equal(&mode,b"count-prepare") || equal(&mode,b"count-generate") {
+            return project::command(&mode,&first,&second,&work);
+        }
+        if equal(&mode,b"count-imports") { return modules::command(&mode,&second,&work); }
+        if equal(&mode,b"count-order") || equal(&mode,b"count-copy") || equal(&mode,b"count-controls") ||
+           equal(&mode,b"count-words") || equal(&mode,b"count-receipts") || equal(&mode,b"count-targets") {
+            return controls::command(&mode,&first,&second,&work);
+        }
+        return study::command(&mode,&first,&second,&work);
+    }
+    let one = equal(&mode,b"parts");
+    let two = equal(&mode,b"parents") || equal(&mode,b"earlier") || equal(&mode,b"stage") || equal(&mode,b"rebuilt");
+    let limit = if one { 3usize } else if two { 4usize } else { 5usize };
+    let mut extra = [0u8;1];
+    let more = os_arg(limit,&mut extra);
+    if more != -2 { return None; }
+    if one { return images::command(&mode,&first,b""); }
+    let second = path_argument(3)?;
+    if equal(&mode,b"image") || equal(&mode,b"assemble") { return images::command(&mode,&first,&second); }
+    if equal(&mode,b"rebuilt") || equal(&mode,b"inventory") || equal(&mode,b"timing") || equal(&mode,b"guests") {
+        return offline::command(&mode,&first,&second);
+    }
+    modules::command(&mode,&first,&second)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(value) => { print_bytes(&value); 0 },
+        None => { eprint_bytes(b"invalid linked batch evidence\n"); 1 },
+    }
+}

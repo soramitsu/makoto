@@ -3,8 +3,12 @@
 The [generator](src/main.mkt) receives raw machine bodies, frame observations
 and routes from the independent instruction observer. The [input checks](src/context.mkt)
 bind the loan, callee and guard reports to one image and to the actual Lean
-source of each proof. The observer remains responsible for running Lean and
-leanchecker on every resulting module.
+source of each proof. The [linked reader](src/linked.mkt) resolves the
+Core ranges, projects the import and entry columns, reads the Text call
+instruction, and records the compiled module digest. It preserves the
+full 128-bit bound. The [driver](check.sh) runs Lean and leanchecker on
+every resulting module. The [closed interpreter](../../package_closed.py)
+supplies the register, private stack and path observations.
 
 ## Literal fixtures
 

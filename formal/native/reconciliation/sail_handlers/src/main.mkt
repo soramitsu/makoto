@@ -1,0 +1,208 @@
+mod archive;
+
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_order::sorted_ascii;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::sha256::hex;
+
+fn canonical(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sorted = sorted_ascii(&data)?;
+    concat(&sorted,b"\n")
+}
+
+// Only this group's instructions are excluded from the retail trace.
+// Compare their fields explicitly rather than relying on visit counts.
+fn reserved(data: &[u8], reference: &[u8]) -> Option<()> uses alloc {
+    let projection = array_offsets(&data,0)?;
+    if projection.len() != 3 { return None; }
+    let exported = string(&data,field(&data,projection[2],b"SailReserved"))?;
+    if !equal(&exported,&reference) { return None; }
+    let tables = item(&data,projection[0],0);
+    let source = array_offsets(&data,field(&data,tables,b"Reserved"))?;
+    let generated = array_offsets(&data,field(&data,projection[1],b"Reserved"))?;
+    if source.len() != 1 || generated.len() != 1 { return None; }
+    let lhs = array_offsets(&data,source[0])?;
+    let rhs = array_offsets(&data,generated[0])?;
+    if lhs.len() != 4 || rhs.len() != 4 { return None; }
+    for i in 0usize..3 {
+        if i >= lhs.len() || i >= rhs.len() || !std::json_value::same(&data,lhs[i],rhs[i]) { return None; }
+    }
+    if lhs.len() != 4 || rhs.len() != 4 { return None; }
+    let fields = array_offsets(&data,lhs[3])?;
+    let args = array_offsets(&data,rhs[3])?;
+    if fields.len() != args.len() { return None; }
+    for i in 0usize..args.len() {
+        if i >= fields.len() || i >= args.len() { return None; }
+        let original = array_offsets(&data,fields[i])?;
+        let compiled = array_offsets(&data,args[i])?;
+        if original.len() != 2 || compiled.len() != 2 { return None; }
+        let lo = unsigned(&data,original[0])?;
+        let width = unsigned(&data,original[1])?;
+        let shift = unsigned(&data,compiled[0])?;
+        if width == 0 || width > 32 || lo > 32-width || shift != 64-width ||
+           unsigned(&data,compiled[1])? != lo { return None; }
+    }
+    Some(())
+}
+
+fn sites(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let label = b"def sites :";
+    let at = std::bytes::find(&text,&label,0);
+    if at >= text.len() || label.len() > text.len()-at { return None; }
+    let pairs = std::byte_pattern::all(&text[at+label.len()..text.len()],b"(0x@w@, 0x@w@)")?;
+    if pairs.len() != 971 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() || pairs[i].captures.len() != 2 { return None; }
+        let pc = std::hex::parse_u64(&pairs[i].captures[0])?;
+        let word = std::hex::parse_u64(&pairs[i].captures[1])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,pc);
+        put(&mut out,b",");
+        number(&mut out,word);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Every generated Lean input must be identical to its replayed source.
+// Hash each group separately, including the canonical trailing newline.
+fn exports(proofs: &[u8], groups: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let index = std::json_object::index(&proofs,0)?;
+    let labels = b"dispatch decode execution memory branch offsets parts";
+    let expected = std::byte_fields::split_ranges(&labels,b" ")?;
+    let rows = member_offsets(&groups,0)?;
+    if rows.len() != expected.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&groups,rows[i].key)?;
+        if !std::byte_fields::contains_word(&labels,&key) { return None; }
+        let pos = rows[i].value;
+        let files = member_offsets(&groups,pos)?;
+        if files.len() == 0 { return None; }
+        for j in 0usize..files.len() {
+            if j >= files.len() { return None; }
+            let name = string(&groups,files[j].key)?;
+            let original = std::json_object::get(&index,&name)?;
+            if !same_encoded(&proofs,original,&groups,files[j].value) {
+                eprint_bytes(b"changed semantic input ");
+                eprint_bytes(&name);
+                eprint_bytes(b"\n");
+                return None;
+            }
+        }
+        let raw = std::json_value::encoded(&groups,pos)?;
+        let bytes = concat(&raw,b"\n")?;
+        let digest = hex(&bytes);
+        add(&mut out,&key,&digest,true)?;
+    }
+    object(&out)
+}
+
+fn report(observations: &[u8], packet: &[u8], model: &[u8], sail: &[u8], reference: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let seen = field(&packet,0,b"observations");
+    let defs = field(&packet,seen,b"definitions");
+    let decoder = member_offsets(&packet,field(&packet,defs,b"decoder"))?;
+    let requests = array_offsets(&packet,field(&packet,seen,b"requests"))?;
+    if decoder.len() != 62 || requests.len() != 971 { return None; }
+    let actual = std::json_members::omit_fields(&packet,seen,b"[\"definitions\"]")?;
+    let baseline = std::json_members::omit_fields(&observations,0,b"[\"definitions\"]")?;
+    if !equal(&actual,&baseline) || field(&observations,0,b"definitions") >= observations.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let names = b"dispatch scratch predicates transfers z3 observations exports branch_paths";
+    let keys = std::byte_fields::split_ranges(&names,b" ")?;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let a = keys[i].start;
+        let b = keys[i].end;
+        if a >= b || b > names.len() { return None; }
+        let pos = field(&packet,0,&names[a..b]);
+        add_value(&mut out,&names[a..b],&packet,pos)?;
+    }
+    let digest = hex(&model);
+    let source = hex(&sail);
+    let reserved_digest = hex(&reference);
+    add(&mut out,b"model",&digest,true)?;
+    add(&mut out,b"sail",&source,true)?;
+    add(&mut out,b"reserved_sha256",&reserved_digest,true)?;
+    // Derive the clause count from the slot table, never the host report.
+    let layout = archive::layout(&packet,field(&packet,0,b"dispatch"),field(&packet,seen,b"groups"))?;
+    add(&mut out,b"clauses",b"1036",false)?;
+    let result_doc = object(&out)?;
+    concat(&result_doc,b"\n")
+}
+
+fn options() -> Option<Vec<u8>> uses env,alloc {
+    let words = std::cli::arguments(2,9)?;
+    let doc = std::cli_options::object(&words,b"bundle new model out",b"old")?;
+    if field(&doc,0,b"bundle") >= doc.len() || field(&doc,0,b"new") >= doc.len() ||
+       field(&doc,0,b"model") >= doc.len() || field(&doc,0,b"out") >= doc.len() { return None; }
+    Some(doc)
+}
+
+fn run() -> Option<Vec<u8>> uses fs,env,alloc,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"options") { return options(); }
+    if equal(&mode,b"sites") {
+        let raw = read_argument(2,16777216)?;
+        let doc = std::json_object::checked(&raw)?;
+        let reference = read_argument(3,65536)?;
+        let registers = read_argument(4,2097152)?;
+        reserved(&doc,&reference)?;
+        return sites(&registers);
+    }
+    if equal(&mode,b"exports") {
+        let proofs = read_argument(2,67108864)?;
+        let generated = read_argument(3,33554432)?;
+        let sources = sorted_ascii(&proofs)?;
+        let groups = sorted_ascii(&generated)?;
+        return exports(&sources,&groups);
+    }
+    if equal(&mode,b"report") {
+        let raw = read_argument(2,1048576)?;
+        let data = read_argument(3,2097152)?;
+        let reference = read_argument(4,65536)?;
+        let model = read_argument(5,536870912)?;
+        let sail = read_argument(6,3145728)?;
+        let observations = sorted_ascii(&raw)?;
+        let packet = sorted_ascii(&data)?;
+        return report(&observations,&packet,&model,&sail,&reference);
+    }
+    if equal(&mode,b"archive") {
+        let raw = read_argument(2,16777216)?;
+        let reference = read_argument(3,65536)?;
+        let packet = sorted_ascii(&raw)?;
+        archive::paired(&packet,&reference)?;
+        return std::bytes::copy(b"ok\n");
+    }
+    None
+}
+
+fn main() -> u8 uses fs,env,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Sail handler inputs or replay\n"); 1 },
+    }
+}

@@ -424,7 +424,20 @@ fn transcript(log: &mut Writer, times: &[u64], cpu: bool)
     }
 }
 
-fn summary(json: &mut Writer, times: &[u64], offset: usize) -> bool
+// A release report uses the shortest round-tripping binary64 decimal.
+// Keep the detailed decimals used by the standalone replay interface.
+fn metric(out: &mut Writer, bits: u64, short: bool) uses alloc {
+    if short {
+        match std::float_shortest::shortest(bits) {
+            Some(text) => { put(&mut out,&text); },
+            None => { out.ok = false; },
+        }
+    } else {
+        decimal(&mut out,bits,36);
+    }
+}
+
+fn summary(json: &mut Writer, times: &[u64], offset: usize, short: bool) -> bool
     uses alloc
 {
     let mut faster = false;
@@ -438,15 +451,15 @@ fn summary(json: &mut Writer, times: &[u64], offset: usize) -> bool
             put(&mut json, b",\"rust_receipts\":{");
         }
         put(&mut json, b"\"median_ns_per_receipt\":");
-        decimal(&mut json, stats.center, 36);
+        metric(&mut json, stats.center, short);
         put(&mut json, b",\"min_ns_per_receipt\":");
-        decimal(&mut json, stats.low, 36);
+        metric(&mut json, stats.low, short);
         put(&mut json, b",\"max_ns_per_receipt\":");
-        decimal(&mut json, stats.high, 36);
+        metric(&mut json, stats.high, short);
         if arm > 0 {
             let ratio = summarize(&times, offset, arm + 2);
             put(&mut json, b",\"median_paired_speedup\":");
-            decimal(&mut json, ratio.center, 36);
+            metric(&mut json, ratio.center, short);
             put(&mut json, b",\"wins\":");
             count(&mut json, ratio.wins as u64);
             put(&mut json, b",\"cycles_won\":");
@@ -461,7 +474,7 @@ fn summary(json: &mut Writer, times: &[u64], offset: usize) -> bool
     faster
 }
 
-fn report(times: &[u64], cpu: bool, log: &mut Writer, json: &mut Writer) -> bool
+fn report(times: &[u64], cpu: bool, log: &mut Writer, json: &mut Writer, short: bool) -> bool
     uses alloc
 {
     let samples = (times.len() / 6) as u64;
@@ -488,11 +501,11 @@ fn report(times: &[u64], cpu: bool, log: &mut Writer, json: &mut Writer) -> bool
     put(&mut log, b")\n");
     put(&mut json, b"],\"wall\":");
     transcript(&mut log, &times, false);
-    let faster = summary(&mut json, &times, 0);
+    let faster = summary(&mut json, &times, 0, short);
     if cpu {
         put(&mut json, b",\"thread_cpu\":");
         transcript(&mut log, &times, true);
-        let diagnostic = summary(&mut json, &times, 3);
+        let diagnostic = summary(&mut json, &times, 3, short);
     }
     if faster {
         put(&mut json, b",\"faster\":true}");
@@ -599,7 +612,7 @@ fn unambiguous(data: &[u8], object: usize) -> bool {
     false
 }
 
-fn validate(reply: &mut Vec<u8>, manifest: &[u8], csv: &[u8], log: &[u8]) -> bool uses alloc
+fn validate(reply: &mut Vec<u8>, manifest: &[u8], csv: &[u8], log: &[u8], short: bool) -> bool uses alloc
 {
     if !unambiguous(&manifest, 0) || !is_value(&manifest, field(&manifest, 0, b"format"), b"1") {
         return error(&mut reply, b"expected reconciliation archive format 1");
@@ -625,7 +638,7 @@ fn validate(reply: &mut Vec<u8>, manifest: &[u8], csv: &[u8], log: &[u8]) -> boo
     }
     let mut expected = Writer { bytes: vec_new(), ok: true };
     let mut json = Writer { bytes: vec_new(), ok: true };
-    let faster = report(&times, cpu, &mut expected, &mut json);
+    let faster = report(&times, cpu, &mut expected, &mut json, short);
     if !expected.ok || !json.ok {
         return error(&mut reply, b"cannot represent measurements");
     }
@@ -642,6 +655,12 @@ fn validate(reply: &mut Vec<u8>, manifest: &[u8], csv: &[u8], log: &[u8]) -> boo
 
 pub fn check(reply: &mut Vec<u8>, manifest: &[u8], csv: &[u8], log: &[u8]) -> bool {
     let before = reply.len();
-    let ok = validate(&mut reply,&manifest,&csv,&log);
+    let ok = validate(&mut reply,&manifest,&csv,&log,false);
+    ok && reply.len() > before
+}
+
+pub fn concise(reply: &mut Vec<u8>, manifest: &[u8], csv: &[u8], log: &[u8]) -> bool {
+    let before = reply.len();
+    let ok = validate(&mut reply,&manifest,&csv,&log,true);
     ok && reply.len() > before
 }

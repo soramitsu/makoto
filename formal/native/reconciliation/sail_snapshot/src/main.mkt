@@ -1,4 +1,5 @@
 mod header;
+mod observer;
 use std::file_args::path_argument;
 use std::file_snapshot::read_verified;
 use std::fs::write_new;
@@ -53,9 +54,52 @@ fn sail(input: &[u8], root: &[u8], dest: &[u8], registers: bool) -> Option<()> u
     Some(())
 }
 
+fn source(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let path = match join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&path,1048576) { Ok(bytes) => Some(bytes), Err(_) => None, }
+}
+
+fn observers(root: &[u8], dest: &[u8], continuous: bool) -> Option<()> uses fs,alloc {
+    let trace = source(&root,b"vector_trace.h")?;
+    let callbacks = source(&root,b"regenerated_run.h")?;
+    let stream = source(&root,b"step_stream.h")?;
+    let header = source(&root,b"vector_continuous.h")?;
+    let main = source(&root,b"vector_sail.c")?;
+    let wire = observer::stream(&stream)?;
+    if continuous {
+        let changed = observer::continuous(&header)?;
+        save(&dest,b"vector_continuous.h",&changed)?;
+        save(&dest,b"vector_sail.c",&main)?;
+    } else {
+        let changed = observer::segmented(&header,&main)?;
+        save(&dest,b"vector_sail.c",&changed)?;
+    }
+    save(&dest,b"vector_trace.h",&trace)?;
+    save(&dest,b"regenerated_run.h",&callbacks)?;
+    save(&dest,b"step_stream.h",&wire)
+}
+
 fn run() -> Option<()> uses fs,env,alloc,io {
     let mode = path_argument(1)?;
     let input = path_argument(2)?;
+    if equal(&mode,b"instrument") {
+        let rts = std::file_args::read_argument(2,1048576)?;
+        let changed = observer::instrument(&rts)?;
+        print_bytes(&changed);
+        return Some(());
+    }
+    if equal(&mode,b"continuous") || equal(&mode,b"segmented") {
+        let dest = path_argument(3)?;
+        return observers(&input,&dest,equal(&mode,b"continuous"));
+    }
+    if equal(&mode,b"adapter") {
+        let dest = path_argument(3)?;
+        let model = std::file_args::read_argument(2,536870912)?;
+        let kind = observer::kind(&model)?;
+        let generated = header::generate(&model)?;
+        save(&dest,b"kind.h",&kind)?;
+        return save(&dest,b"arm_snapshot.h",&generated);
+    }
     if equal(&mode,b"header") {
         let model = match std::file_snapshot::read(&input,268435456) {
             Ok(data) => data, Err(_) => { return None; },

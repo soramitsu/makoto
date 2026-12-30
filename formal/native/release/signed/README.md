@@ -14,7 +14,7 @@ unsupported binding shapes fail before any source is written.
 | `span-write`, `text-write`, `write_bytes`, `write_field` | Span, text and payload writer clauses |
 | `header-body`, `word-body` | Ordered stores of the typed frame writer bodies |
 
-The release host in [norito.py](../../norito.py)
+The [span writer driver](../span_writer_result.sh)
 passes the same typed Core as the machine check. The encoder's two
 definitions use different binders. Payload matches preserve the order of
 the Some and None branches. Public readers compare the actual three-way

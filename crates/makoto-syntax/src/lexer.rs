@@ -189,6 +189,7 @@ pub fn lex(file: FileId, src: &str) -> Lexed {
         b: src.as_bytes(),
         pos: 0,
         file,
+        first_quote: None,
         out: Lexed { tokens: Vec::new(), comments: Vec::new(), diags: Diagnostics::new() },
     };
     lx.prescan();
@@ -202,6 +203,7 @@ struct Lexer<'s> {
     b: &'s [u8],
     pos: usize,
     file: FileId,
+    first_quote: Option<usize>,
     out: Lexed,
 }
 
@@ -231,6 +233,9 @@ impl<'s> Lexer<'s> {
     /// NUL bytes and bare carriage returns are errors wherever they occur, comments and
     /// string literals included (ch. 01 §1).
     fn prescan(&mut self) {
+        if !self.src.contains('\0') && !self.src.contains('\r') {
+            return;
+        }
         for i in 0..self.b.len() {
             match self.b[i] {
                 0 => self.error(codes::NUL_BYTE, i, i + 1, "NUL byte in source"),
@@ -346,9 +351,9 @@ impl<'s> Lexer<'s> {
         // right after a `.`: `t.0.1` is two tuple field accesses (ch. 01 §8.2 `Postfix`).
         let after_dot = matches!(self.out.tokens.last(), Some(Token { kind: TokenKind::Punct(Punct::Dot), .. }));
         if !after_dot
-            && run.bytes().all(|b| b.is_ascii_digit() || b == b'_')
             && self.byte(0) == Some(b'.')
             && self.byte(1).is_some_and(|b| b.is_ascii_digit())
+            && run.bytes().all(|b| b.is_ascii_digit() || b == b'_')
         {
             self.pos += 1;
             self.eat_word_chars();
@@ -382,10 +387,18 @@ impl<'s> Lexer<'s> {
     }
 
     fn string(&mut self, byte_array: bool) {
+        const MAX_BYTES: usize = 65535;
         let start = self.pos;
         self.pos += if byte_array { 2 } else { 1 };
         let opening_end = self.pos;
         let mut bytes = Vec::new();
+        // One excess byte suffices to diagnose an oversized byte array. Keep
+        // scanning to preserve escape errors, termination and the token span.
+        let limit = if byte_array { MAX_BYTES + 1 } else { usize::MAX };
+        let mut append = |raw: &[u8]| {
+            let n = raw.len().min(limit - bytes.len());
+            bytes.extend_from_slice(&raw[..n]);
+        };
         let mut bad_escape: Option<(usize, usize)> = None;
         loop {
             let Some(c) = self.byte(0) else {
@@ -410,13 +423,13 @@ impl<'s> Lexer<'s> {
                         _ => None,
                     };
                     if let Some(v) = simple {
-                        bytes.push(v);
+                        append(&[v]);
                         self.pos += 2;
                     } else if self.byte(1) == Some(b'x') {
                         let hex = |b: Option<u8>| b.and_then(|b| (b as char).to_digit(16));
                         match (hex(self.byte(2)), hex(self.byte(3))) {
                             (Some(h), Some(l)) => {
-                                bytes.push((h * 16 + l) as u8);
+                                append(&[(h * 16 + l) as u8]);
                                 self.pos += 4;
                             }
                             _ => {
@@ -433,10 +446,11 @@ impl<'s> Lexer<'s> {
                     }
                 }
                 _ => {
-                    let ch = self.src[self.pos..].chars().next().expect("in bounds");
-                    let mut buf = [0u8; 4];
-                    bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                    self.pos += ch.len_utf8();
+                    // Both delimiters are ASCII, so a run ends on a UTF-8 boundary.
+                    let rest = &self.b[self.pos..];
+                    let n = rest.iter().position(|&b| matches!(b, b'"' | b'\\')).unwrap_or(rest.len());
+                    append(&rest[..n]);
+                    self.pos += n;
                 }
             }
         }
@@ -449,7 +463,7 @@ impl<'s> Lexer<'s> {
             .with_label(self.span(lo, hi), "expected one of \\n \\r \\t \\\\ \\\" \\0 \\xHH");
             self.out.diags.push(d);
             self.push(TokenKind::Error, start, self.pos);
-        } else if byte_array && bytes.len() > 65535 {
+        } else if byte_array && bytes.len() > MAX_BYTES {
             self.error(codes::BYTE_STRING_TOO_LONG, start, self.pos, "a byte string may contain at most 65535 decoded bytes");
             self.push(TokenKind::Error, start, self.pos);
         } else {
@@ -481,6 +495,7 @@ impl<'s> Lexer<'s> {
                 self.pos = start + 1;
                 self.eat_word_chars();
                 let name = self.src[start + 1..self.pos].to_string();
+                self.first_quote.get_or_insert(self.out.tokens.len());
                 self.push(TokenKind::Label(name), start, self.pos);
                 return;
             }
@@ -493,7 +508,8 @@ impl<'s> Lexer<'s> {
     /// `;` or at the start of the text). The parser refuses a label definition before anything
     /// but `loop`, `while` or `for` (`E0234`). Everything else is a lifetime (`E0227`).
     fn classify_quotes(&mut self) {
-        for i in 0..self.out.tokens.len() {
+        let Some(first) = self.first_quote else { return };
+        for i in first..self.out.tokens.len() {
             if !matches!(self.out.tokens[i].kind, TokenKind::Label(_)) {
                 continue;
             }
@@ -630,18 +646,27 @@ fn parse_int_literal(text: &str) -> Result<IntToken, IntError> {
             }
         },
     };
-    let clean: String = digits.chars().filter(|&c| c != '_').collect();
+    let clean;
+    let digits = if digits.contains('_') {
+        clean = digits.replace('_', "");
+        clean.as_str()
+    } else {
+        digits
+    };
     let value = if radix == Radix::Dec {
-        let digits = clean.trim_start_matches('0');
+        let digits = digits.trim_start_matches('0');
         if digits.is_empty() { "0".into() } else { digits.to_owned() }
     } else {
-        to_decimal(&clean, base)
+        to_decimal(digits, base)
     };
     Ok(IntToken { value, radix, suffix })
 }
 
 /// Convert validated digits of `radix` to a decimal string without leading zeros.
 fn to_decimal(digits: &str, radix: u32) -> String {
+    if let Ok(n) = u64::from_str_radix(digits, radix) {
+        return n.to_string();
+    }
     const LIMB: u64 = 1_000_000_000;
     // The most digits whose value fits in 32 bits, so a limb's product fits in 64.
     let group = match radix {
@@ -871,6 +896,31 @@ mod tests {
 #[cfg(test)]
 mod byte_string_tests {
     use super::*;
+
+    #[test]
+    fn raw_runs_and_escapes_keep_utf8_and_the_first_error_after_the_limit() {
+        let mixed = lex(FileId(1), r#"b"東京\xFFλ\né""#);
+        let TokenKind::ByteString(s) = &mixed.tokens[0].kind else { panic!("{mixed:?}") };
+        assert_eq!(s.bytes, ["東京".as_bytes(), &[255], "λ\né".as_bytes()].concat());
+
+        let prefix = format!("b\"{}\\xFF\\n", "🌱".repeat(65536));
+        for (tail, code) in [
+            ("\"", codes::BYTE_STRING_TOO_LONG),
+            ("\\q\\xQQ\"", codes::MALFORMED_ESCAPE),
+            ("\\q", codes::UNTERMINATED_STRING),
+        ] {
+            let source = format!("{prefix}{tail}");
+            let result = lex(FileId(1), &source);
+            assert_eq!(result.diags.len(), 1);
+            let d = result.diags.iter().next().unwrap();
+            assert_eq!(d.code, code);
+            if code == codes::MALFORMED_ESCAPE {
+                assert_eq!(d.labels[0].0.lo as usize, prefix.len());
+            }
+            assert_eq!(result.tokens[0].kind, TokenKind::Error);
+            assert_eq!(result.tokens[0].span.hi as usize, source.len());
+        }
+    }
 
     #[test]
     fn limit_counts_decoded_bytes_and_errors_preserve_the_token_extent() {

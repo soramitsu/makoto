@@ -6,7 +6,6 @@ from tempfile import TemporaryDirectory
 
 import carry
 import mixes
-import verify
 
 HERE = Path(__file__).resolve().parent
 
@@ -58,16 +57,15 @@ def from_checkout(checkout, out):
     with TemporaryDirectory(prefix="pay-source-") as tmp:
         base = Path(tmp)
         (base / "src").mkdir()
-        files = []
-        for name, role in verify.SOURCES.items():
+        for name in ("Kamotsu.toml", "src/reconciliation.mkt", "src/reconciliation.proof.mkt",
+                     "src/reconciliation.spec.mkt"):
             data = (checkout / name).read_bytes()
-            if role == "manifest":
+            if name == "Kamotsu.toml":
                 for old, new in [(b'makoto = "0.1.0"', b'makoto = "0.2.0"'),
                                  (b'proof_profile = "makoto-linear/3"', b'proof_profile = "makoto-linear/4"')]:
                     data = data.replace(old, new)
-            files.append({"path": name, "role": role, "digest": verify.identifier("source", data)})
             (base / name).write_bytes(data)
-        verify.expect("original package", verify.identifier("source-tree", verify.canonical(files)), verify.TREE)
+        carry.check_original(base, source_only=True)
         for name, digest in mixes.SOURCES.items():
             if name.endswith(".rs"):
                 data = (checkout / "selfcheck" / name).read_bytes()

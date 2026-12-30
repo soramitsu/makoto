@@ -11,11 +11,10 @@ import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import branch_project as project, decode_bodies as bodies, memory_calls
+    from . import branch_project as project, decode_bodies as bodies
 else:
     import branch_project as project
     import decode_bodies as bodies
-    import memory_calls
 
 check, read, canonical, digest = bodies.check, bodies.read, bodies.canonical, bodies.digest
 HERE = Path(__file__).resolve().parent
@@ -25,8 +24,189 @@ ORIGINAL = "d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa"
 CANDIDATE = "71682920ade39731d693ad1b66caf32910fc9d2d408e7ba5ca4022e12c6833ed"
 
 
+# Imported replay clients build from checkout sources. Each launcher
+# supplies its own checked executable only to its private observer.
+_MEMORY_TOOL = _OPERAND_TOOL = None
+
+
+def _archive(tool, package, mode, inputs, paths):
+    if tool is None:
+        return bodies.run_checker("reconciliation/"+package, [mode, *paths], inputs)
+    with TemporaryDirectory(prefix="archive-input-") as temp:
+        files = []
+        for i, data in enumerate(inputs):
+            path = Path(temp)/str(i)
+            path.write_bytes(data)
+            files.append(path)
+        proc = subprocess.run([tool, mode, *paths, *files], capture_output=True)
+        check(proc.returncode == 0 and proc.stdout, proc.stderr.decode().strip() or "invalid "+package+" input")
+        return proc.stdout
+
+
+def _memory(mode, *inputs, paths=()):
+    return _archive(_MEMORY_TOOL, "memory_archive", mode, inputs, paths)
+
+
+def _operand(mode, *inputs, paths=()):
+    return _archive(_OPERAND_TOOL, "branch_archive", mode, inputs, paths)
+
+
+def operand_extension(raw, deps):
+    files = json.loads(_operand("extension", raw, paths=(HERE,)))
+    joined = deps | files
+    reach = bodies.closure(joined, "BranchOperandsControls")
+    _operand("closure", canonical(list(joined)), canonical(list(reach)))
+    return files
+
+
+def operand_warm(lean, path, files, sources, *, extension_order=()):
+    # Link only the checked module names, keeping other cache entries off
+    # the Lean search path. This still assumes the caller trusts the objects.
+    for deps, objects in sources:
+        folder = objects.resolve(strict=True)
+        memory_cache(deps, folder)
+        for key in deps:
+            (path/(key+".olean")).symlink_to(folder/(key+".olean"))
+    raw = canonical(files)
+    order = _operand("stage", raw, canonical(extension_order), paths=(path,))
+    subprocess.run(["sh", HERE/"memory_archive/replay.sh", path, lean], input=order, check=True)
+    return json.loads(_operand("logs", raw, order, paths=(path,)))
+
+
+def _observe_operands(work):
+    """Bind the verified prior module graph and warm or cold Lean worker."""
+    args = json.loads((work/"options").read_bytes())
+    controls = "controls" in args
+    folder = Path(os.environ["MAKOTO_TEST_CORRESPONDENCE"] if controls else args["bundle"])
+    base, full, memory, branch, pinned = replay_inputs(folder)
+    deps = full | memory | branch
+    operand_extension((work/"branch-operands.json").read_bytes(), deps)
+    if controls:
+        return
+    print(_operand("notice", canonical(args)).decode(), end="", flush=True)
+    files = json.loads((work/"modules").read_bytes())
+    lean = Path(args["lean-bin"]).resolve(strict=True)
+    if "trusted-objects" in args:
+        cache = Path(args["trusted-objects"])
+        path = work/"warm"
+        path.mkdir()
+        reports = operand_warm(lean, path, files, [(full, cache),
+            (memory, Path(args.get("memory-objects", cache))),
+            (branch, Path(args.get("branch-objects", cache)))])
+    else:
+        entire = bodies.replay(deps | files, work/"cold", lean, int(args.get("jobs", 1)))
+        bodies.verify({k: entire[k] for k in full}, base)
+        prior = {k: entire[k] for k in branch}
+        verify_extension(prior, {k: entire[k] for k in memory})
+        check(prior == pinned["reports"], "changed branch reports")
+        reports = {k: entire[k] for k in files}
+    (work/"reports").write_bytes(canonical(reports))
+
+
+def memory_dependencies(folder):
+    base = bodies.direct_sources(folder/"trajectory.json")
+    body = bodies.assemble(base, read(folder/"bodies.json", 1 << 20, "bad body sources"))
+    files = bodies.with_effects(body, read(folder/"effects.json", 1 << 20, "bad effect sources"))
+    _memory("prior", canonical(list(files)))
+    return base, files
+
+
+def memory_extension(raw, deps):
+    files = json.loads(_memory("extension", canonical(list(deps)), raw, paths=(HERE,)))
+    joined = deps | files
+    reach = bodies.closure(joined, "MemoryCallsControls")
+    _memory("connected", canonical(list(joined)), canonical(list(reach)))
+    return files
+
+
+def memory_cache(deps, objects):
+    _memory("cache", bodies.encoded(deps), paths=(objects,))
+
+
+def memory_warm(lean, dest, files, objects):
+    dest.mkdir()
+    dest = dest.resolve(strict=True)
+    order = _memory("stage", canonical(files), paths=(dest,))
+    subprocess.run(["sh", HERE/"memory_archive/replay.sh", dest, lean, objects],
+                   input=order, check=True)
+    return json.loads(_memory("logs", paths=(dest,)))
+
+
+def memory_reports(mode, *data):
+    return bodies.run_checker("reconciliation/memory_reports", [mode], data)
+
+
+def _observe_probes(work, raw, deps, evidence, modules):
+    observations = [modules, int(memory_reports("verify", evidence))]
+    for operation, key, *args in json.loads(_memory("probes", raw, evidence, memory_reports("plan"))):
+        try:
+            if operation == "extension":
+                memory_extension(key.encode(), deps)
+            elif operation == "shadow":
+                memory_extension(raw, deps | {key: args[0]})
+            elif operation == "missing":
+                memory_extension(raw, {k: v for k, v in deps.items() if k != key})
+            elif operation == "cache":
+                source = deps[key]
+                (work/(key+".lean")).write_text(source if args[0] is None else args[0], encoding="utf-8")
+                memory_cache({key: source}, work)
+            elif operation == "verify":
+                memory_reports("verify", canonical(key))
+            else:
+                raise RuntimeError("unknown memory probe")
+        except ValueError as error:
+            observations.append(str(error))
+        else:
+            observations.append("")
+    print(memory_reports("controls", canonical(observations)).decode(), end="")
+
+
+def _observe_memory(work):
+    """Bind prior proof readers, the import graph, and the Lean workers."""
+    args = json.loads((work/"options").read_bytes())
+    archive = Path(args["archive"])
+    base, deps = memory_dependencies(archive)
+    if "controls" in args:
+        root = Path(args["memory"])
+        raw = read(root/"memory-calls.json", 1 << 20, "bad memory extension")
+        files = memory_extension(raw, deps)
+        evidence = read(root/"memory-reports.json", 1 << 20, "bad memory reports")
+        _memory("reports", evidence)
+        return _observe_probes(work, raw, deps, evidence, len(deps | files))
+
+    dest = Path(args["out"]).resolve(strict=True)
+    raw = read(Path(args.get("extension", work/"generated")), 1 << 20, "bad memory extension")
+    files = memory_extension(raw, deps)
+    (dest/"memory-calls.json").write_bytes(raw)
+    print(f"Authenticated {len(deps)} prior and {len(files)} extension modules.", flush=True)
+    if "sources-only" in args:
+        return
+    lean = Path(args["lean-bin"]).resolve(strict=True)
+    version = subprocess.check_output([lean/"lean", "--version"], text=True).strip()
+    _memory("version", paths=(version,))
+    (work/"version").write_text(version)
+    os.environ["LEAN_NUM_THREADS"] = "1"
+    if "objects" in args:
+        objects = Path(args["objects"]).resolve(strict=True)
+        memory_cache(deps, objects)
+        prior = json.loads(read(archive/"all-reports.json", 2 << 20, "missing prior reports"))
+        _memory("cached", canonical(list(deps)), canonical(list(prior)))
+        bodies.verify(prior, base)
+        print(f"Trusting the existing {len(deps)} compiled dependencies. Checked source bytes and prior reports.",
+              flush=True)
+        reports = memory_warm(lean, dest/"lean", files, objects)
+    else:
+        logs = bodies.replay(deps | files, dest/"lean", lean, int(args.get("jobs", 1)))
+        bodies.verify({k: logs[k] for k in deps}, base)
+        reports = {k: logs[k] for k in files}
+        (dest/"all-reports.json").write_bytes(canonical(logs))
+    data = canonical(reports)
+    (work/"count").write_bytes(memory_reports("verify", data))
+    (work/"reports").write_bytes(data)
+
+
 def inputs(folder):
-    base, full = memory_calls.dependencies(folder)
+    base, full = memory_dependencies(folder)
     raw = read(folder/"arm64"/"observations.json", 16 << 20, "bad observations")
     check(digest(raw) == bodies.OBSERVATIONS and len(full) == 809, "different trajectory")
     return base, full, json.loads(raw)["requests"]
@@ -145,8 +325,9 @@ def false_identity(folder, lean, objects=None):
 
 def verify_extension(ext, memory):
     verify_reports(ext)
-    check(memory_calls.verify(memory) == 48 and digest(canonical(memory)) == memory_calls.REPORTS,
-          "changed memory dependency reports")
+    data = canonical(memory)
+    count = memory_reports("verify", data).decode()
+    _memory("dependency", data, paths=(count,))
 
 
 def qualify(base, full, memory, extra, lean, args, path):
@@ -157,12 +338,12 @@ def qualify(base, full, memory, extra, lean, args, path):
     folder = path/"proof"
     if args.trusted_objects:
         objects = args.trusted_objects.resolve(strict=True)
-        memory_calls.compare_sources(full, objects)
+        memory_cache(full, objects)
         previous = json.loads(read(args.bundle/"all-reports.json", 8 << 20, "bad reports"))
         check(previous.keys() == full.keys(), "different prior module list")
         bodies.verify(previous, base)
         print("Reusing the 809 locally trusted objects. Rechecking both extensions.", flush=True)
-        reports = memory_calls.warm(lean, folder, memory, objects)
+        reports = memory_warm(lean, folder, memory, objects)
         env = dict(os.environ, LEAN_PATH=os.pathsep.join((str(folder), str(objects))),
                    PATH=str(lean)+os.pathsep+os.environ["PATH"])
         for name in LOCAL:
@@ -222,7 +403,7 @@ def portable():
         base, deps, req = inputs(root)
         bodies.verify(json.loads((root/"all-reports.json").read_bytes()), base)
         memory = root/"arm64"/"memory"
-        ext = memory_calls.extension((memory/"memory-calls.json").read_bytes(), deps)
+        ext = memory_extension((memory/"memory-calls.json").read_bytes(), deps)
         report = json.loads((root/"arm64"/"branches.json").read_bytes())
         check(report["sources"] == verify_models(report["models"]), "changed branch module")
         verify_probe(report["probes"])
@@ -244,7 +425,7 @@ def replay_inputs(folder):
     base,full,requests = inputs(folder)
     previous = json.loads(read(folder/"all-reports.json",8<<20,"bad reports"))
     arm = folder/"arm64"
-    memory = memory_calls.extension(read(arm/"memory/memory-calls.json",2<<20,"bad memory input"),full)
+    memory = memory_extension(read(arm/"memory/memory-calls.json",2<<20,"bad memory input"),full)
     prior = json.loads(read(arm/"memory/memory-reports.json",1<<20,"bad memory reports"))
     raw = read(arm/"branches.json",1<<20,"missing branch report")
     check(digest(raw)==BRANCHES,"changed branch report")
@@ -306,7 +487,7 @@ def main():
     models, sections, pins = observe(args.old, args.new, args.snapshot)
     extra = verify_models(models)
     controls = negative(sections, models) if args.controls else []
-    memory = memory_calls.extension(read(args.memory, 2 << 20, "bad memory extension"), full)
+    memory = memory_extension(read(args.memory, 2 << 20, "bad memory extension"), full)
     with TemporaryDirectory(prefix="arm-branch-") as temp:
         path = Path(temp).resolve()
         probes = probe(requests, full["SailPiece00"], args.snapshot, args.runtime,
@@ -323,4 +504,11 @@ def main():
 
 
 if __name__ == "__main__":
-    portable() if "--portable" in sys.argv else main()
+    if len(sys.argv) == 4 and sys.argv[1] == "--observe-memory":
+        _MEMORY_TOOL = sys.argv[3]
+        _observe_memory(Path(sys.argv[2]))
+    elif len(sys.argv) == 4 and sys.argv[1] == "--observe-operands":
+        _OPERAND_TOOL = sys.argv[3]
+        _observe_operands(Path(sys.argv[2]))
+    else:
+        portable() if "--portable" in sys.argv else main()

@@ -17,14 +17,28 @@ def Covered (p : Program) (fuel : Nat) : Prop :=
     ∃ raw : Block, ∃ gs, code = raw.map slotOf ∧ questions p g raw fuel = some gs ∧ ∀ o ∈ gs, o.Valid p
 
 omit [Meaning] in
+mutual
+theorem calleeSlot (x : Stmt) : callees (slotOf x) = callees x := by
+  obtain ⟨kind,site,span⟩ := x
+  cases kind <;> first | rfl | skip
+  case Ghost k => cases k <;> rfl
+  case If c left right =>
+    simp only [slotOf,slotsOf_eq,callees,calleeSlots left,calleeSlots right]
+  case While h c inv dec b flag =>
+    simp only [slotOf,slotsOf_eq,callees,calleeSlots h,calleeSlots b]
+  case Switch o as =>
+    simp only [slotOf,callees,calleeArms as]
 theorem calleeSlots (raw : Block) : calleesIn (raw.map slotOf) = calleesIn raw := by
-  induction raw with
+  cases raw with
   | nil => rfl
-  | cons x xs ih =>
-    simp only [List.map_cons,calleesIn,ih]
-    obtain ⟨kind,site,span⟩ := x
-    cases kind <;> first | rfl | skip
-    case Ghost k => cases k <;> rfl
+  | cons x xs => simp only [List.map_cons,calleesIn,calleeSlot x,calleeSlots xs]
+theorem calleeArms (as : List SwitchArm) : calleesOf (slotArms as) = calleesOf as := by
+  cases as with
+  | nil => rfl
+  | cons a as =>
+    obtain ⟨pat,body⟩ := a
+    simp only [slotArms,slotsOf_eq,calleesOf,calleeSlots body,calleeArms as]
+end
 
 theorem correct (law : Lawful rule) (accepted : Calls.accepts rule p = true) (proved : Covered p budget) (n : Nat) : Goal.Correct rule p h Q0 b M n := by
   induction n using Nat.strongRecOn with
@@ -107,6 +121,7 @@ theorem totalStack {level : Nat → Nat} {code : Block} (law : Lawful rule) (acc
   exact ready b (b.depth-1) (by omega) (by simpa using long) (by simp only [List.length_nil]; omega) fuel enough
 
 
+#print axioms calleeArms
 #print axioms calleeSlots
 #print axioms correct
 #print axioms safeCalls

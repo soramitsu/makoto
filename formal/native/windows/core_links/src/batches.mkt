@@ -1,0 +1,97 @@
+// Independent observer for generated reader proofs. Read the actual
+// theorem names, ranges and child declarations in the emitted Lean.
+// Do not infer coverage from the generator's internal path inventory.
+use std::byte_fields::digit_run;
+use std::byte_fields::prefixed_digits;
+use std::bytes::find;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json::field;
+use std::json_value::string;
+use std::template::render_one;
+use std::template::render_two;
+
+fn after(text: &[u8], pattern: &[u8]) -> Option<usize> {
+    let pos = find(&text,&pattern,0);
+    if pos == text.len() { return None; }
+    Some(pos + pattern.len())
+}
+
+fn width(doc: &[u8], name: &[u8], prefix: &[u8], index: &[u8]) -> Option<u64> uses alloc {
+    let parts = field(&doc,0,b"parts");
+    let source = string(&doc,field(&doc,parts,&name))?;
+    let marker = std::template::render_three(b"theorem @0@ : Range source program bound @1@ @2@ ",&name,&prefix,&index)?;
+    let pos = after(&source,&marker)?;
+    let n = digit_run(&source,pos,10)?;
+    if n.end > source.len() || find(&source,b" :=",n.end) != n.end { return None; }
+    let count = std::decimal::parse_u64(&source[n.start..n.end])?;
+    if count == 0 || count > 8 { return None; }
+    Some(count)
+}
+
+fn child(body: &[u8], name: &[u8], prefix: &[u8], index: &[u8]) -> Option<()> uses alloc {
+    if prefix.len() < 2 { return None; }
+    let path = if equal(&prefix,b"[]") {
+        render_one(b"[@0@]",&index)?
+    } else {
+        render_two(b"@0@, @1@]",&prefix[0..prefix.len()-1],&index)?
+    };
+    let title = render_two(b"private theorem @0@ : Source.Reader.Covers source program bound @1@ :=",&name,&path)?;
+    after(&body,&title)?;
+    Some(())
+}
+
+fn inspect(doc: &[u8], query: &[u8], body: &[u8], branch: &[u8], prefix: &[u8]) -> Option<()> uses alloc {
+    let markers = std::json_value::array_offsets(&query,field(&query,0,b"markers"))?;
+    let mut split = 0usize;
+    let mut offset = 0usize;
+    let mut base = 0u64;
+    for i in 0usize..256usize {
+        if base == i as u64 {
+            let index = digits(base)?;
+            let batch = find(&branch,b"batch",offset);
+            let single = find(&branch,b"single ",offset);
+            if batch < single {
+                let term = prefixed_digits(&branch,batch,b"batch")?;
+                if term.start != batch || term.end > branch.len() { return None; }
+                let count = width(&doc,&branch[term.start..term.end],&prefix,&index)?;
+                if count == 0 || count > 8 { return None; }
+                base = base + count;
+                offset = term.end;
+            } else {
+                if single >= branch.len() || split >= markers.len() { return None; }
+                let expected = std::json_value::unsigned(&query,markers[split])?;
+                if expected != base { return None; }
+                let head = render_one(b"single (i := @0@) ",&index)?;
+                if find(&branch,&head,single) != single { return None; }
+                let pos = single + head.len();
+                let node = prefixed_digits(&branch,pos,b"node")?;
+                if node.start != pos || node.end > branch.len() { return None; }
+                child(&body,&branch[node.start..node.end],&prefix,&index)?;
+                base = base + 1;
+                split = split + 1;
+                offset = node.end;
+            }
+        }
+    }
+    if base != 256 || split != markers.len()
+        || find(&branch,b"batch",offset) != branch.len()
+        || find(&branch,b"single ",offset) != branch.len() { return None; }
+    Some(())
+}
+
+pub fn verify(plan: &[u8], request: &[u8]) -> Option<Vec<u8>> {
+    let doc = std::json_order::compact_ascii(&plan)?;
+    let query = std::json_order::compact_ascii(&request)?;
+    let body = string(&doc,field(&doc,0,b"proof"))?;
+    let path = std::json_value::encoded(&query,field(&query,0,b"prefix"))?;
+    let prefix = std::json_text::spaced(&path)?;
+    let title = render_one(b"Source.Reader.Covers source program bound @0@ :=\n",&prefix)?;
+    let pos = after(&body,&title)?;
+    let line = std::byte_fields::line(&body,pos)?;
+    if line.end > body.len() { return None; }
+    inspect(&doc,&query,&body,&body[line.start..line.end],&prefix)?;
+    let ok = std::bytes::copy(b"true")?;
+    if ok.len() != 4 { return None; }
+    Some(ok)
+}

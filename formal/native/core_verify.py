@@ -20,7 +20,7 @@ from core_expr import Terms, Unsupported
 from core_memory import OptionalReturn, RecordObservable, Slice, StructReturn
 from core_source import Core, contract_domain, inputs, width
 from core_stack import Calls
-from macho import Image, signed, words
+from macho import Image, checked_worker, signed, words
 
 ROOT = Path(__file__).resolve().parents[2]
 FORMAL = ROOT / "formal/lean"
@@ -74,16 +74,7 @@ RELEASE_ENCODER = {"encoder::advance", "encoder::write_bool", "encoder::write_si
 
 # These formulas close by ordinary Lean simplification and congruence/arithmetic.
 # Requiring this proof mode prevents an unnoticed downgrade to native evaluation.
-KERNEL = {
-    "simdutf8::equal_byte",
-    "collections::can_advance",
-    "payload::fits",
-    "payload::scalar_width",
-    "payload::unicode_scalar",
-    "payload::array_stride",
-    "text::length",
-    "payload::write_bool",
-}
+KERNEL = set(json.loads((ROOT / "formal/native/saniwa/entries.json").read_bytes())["kernel"])
 LRAT = "bv_decide (config := { binaryProofs := false, trimProofs := false, timeout := 120 })"
 
 
@@ -263,7 +254,6 @@ def signed_abi(compiler):
     from core_binding import run_checker
     from core_closed import ClosedCalls
     from core_expr import num
-    from norito import link_library
 
     fixture = Path(__file__).resolve().parent / "signed_abi/probe"
     prefix = subprocess.check_output(["lake", "env", "lean", "--print-prefix"], cwd=FORMAL, text=True).strip()
@@ -276,7 +266,9 @@ def signed_abi(compiler):
         header, table = run_checker("signed_abi", [], [data, code]).split(b"\n", 1)
         (d / "library.c").write_bytes(code)
         (d / "probe.c").write_bytes(table)
-        link_library(d, "probe.c", "probe.dylib")
+        linker = fixture.parents[1] / "linked_library"
+        subprocess.run(["sh", linker / "link.sh", "probe.c", "probe.dylib", linker / "flags.txt", d],
+                       cwd=d, check=True)
         core, image = json.loads(data), Image(d / "probe.dylib")
         records = image.core_entries(core)
         probes = json.loads(header)
@@ -540,7 +532,27 @@ def observe_pair(mode, core_file, image_file, changed_file, fid):
     json.dump(pair, sys.stdout, separators=(",", ":"))
 
 
+def observe_terms(imagefile, corefile, plan):
+    """Lift only the requested Core and ARM pairs through the independent interpreters."""
+    image = Image(Path(imagefile))
+    core = json.loads(Path(corefile).read_bytes())
+    entries = image.core_entries(core)
+    rows = []
+    for fid in json.loads(Path(plan).read_bytes()):
+        pc, body = entries[fid]
+        terms, claim, _ = equivalence(core, fid, body, pc, image)
+        rows.append(dict(id=fid, args=terms.binders(), claim=terms.proposition(claim),
+                         vars=len(terms.vars), variables=list(terms.vars), memory=bool(terms.memory),
+                         memories=int(terms.memory) + len(terms.extra_memories)))
+    json.dump(rows, sys.stdout, separators=(",", ":"))
+
+
 def main():
+    if sys.argv[1:2] == ["--observe-terms"]:
+        return observe_terms(*sys.argv[2:])
+    if sys.argv[1:] == ["--effect-catalog"]:
+        json.dump(dict(core=sorted(SELECTED), encoder=sorted(RELEASE_ENCODER)), sys.stdout)
+        return
     if sys.argv[1:2] == ["--observe-initializer"]:
         return observe_initializer(*sys.argv[2:])
     if sys.argv[1:2] == ["--observe-frame"]:
@@ -607,15 +619,11 @@ def main():
         dest.mkdir()
         # These independently lifted external lemmas share this exact image and Core.
         if "put_prefix" in dependencies:
-            from native_suite import write_prefixes
-
-            external = write_prefixes(img, core, dest / "write-prefix-dependency")
+            external = checked_worker("write_prefixes", img, core, dest / "write-prefix-dependency")
             if "payload::put_prefix" not in external:
                 raise ValueError("missing put_prefix proof")
         if "get_prefix" in dependencies:
-            from native_suite import read_prefixes
-
-            external = read_prefixes(img, core, dest / "read-prefix-dependency")
+            external = checked_worker("read_prefixes", img, core, dest / "read-prefix-dependency")
             if "payload::get_prefix" not in external:
                 raise ValueError("missing get_prefix proof")
         selected = []

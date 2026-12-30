@@ -1,0 +1,133 @@
+// Independent model of Niue's two receipt structs. The reader accepts u64
+// fields. Only the payload writer applies the browser-safe integer bound.
+mod wire;
+use std::bytes::append;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json_text::compact;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_order::sorted_utf8;
+
+// Return value offsets in declaration order. Struct deserialization accepts
+// either a field-order sequence or an object with exactly these decoded keys.
+// index rejects duplicates, including different escapes of the same key.
+fn fields(doc: &[u8], pos: usize, names: &[u8], count: usize) -> Option<Vec<usize>>
+    uses alloc
+{
+    if pos >= doc.len() { return None; }
+    if doc[pos] == 91 {
+        let offsets = array_offsets(&doc, pos)?;
+        if offsets.len() != count { return None; }
+        return Some(offsets);
+    }
+    let object = index(&doc, pos)?;
+    if object.keys.len() != count { return None; }
+    let mut offsets: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut offsets, count);
+    let mut first = 0usize;
+    for i in 0usize..names.len() {
+        if names[i] == 0 {
+            let value = get(&object, &names[first..i])?;
+            vec_push(&mut offsets, value);
+            first = i + 1;
+        }
+    }
+    assert offsets.len() == count;
+    Some(offsets)
+}
+
+fn integer(name: &[u8]) -> bool {
+    equal(&name, b"checkpoint_height") || equal(&name, b"ledger_finalised_height")
+        || equal(&name, b"policy_version") || equal(&name, b"issued_at_ms")
+        || equal(&name, b"expires_at_ms")
+}
+
+// None is a read failure. A decoded receipt can still fail the writer's
+// integer range check, in which case the destination stays empty.
+fn receipt(data: &[u8], dst: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let doc = compact(&data)?;
+    let root = fields(&doc, 0, b"payload\0signature_b64\0", 2)?;
+    let signature = string(&doc, root[1])?;
+    let names = b"schema\0nonce_hex\0verifier_public_key_hex\0verifier_origin\0network_id\0genesis_hash_hex\0policy_chain_genesis_hash_hex\0checkpoint_height\0checkpoint_context_id_hex\0trusted_checkpoint_sha256_hex\0ledger_finalised_height\0ledger_context_id_hex\0ledger_block_hash_hex\0full_checkpoint_sha256_hex\0proof_evidence_sha256_hex\0projection_sha256_hex\0policy_version\0policy_hash_hex\0issued_at_ms\0expires_at_ms\0";
+    let values = fields(&doc, root[0], &names, 20)?;
+    let mut out = writer();
+    put(&mut out, b"{");
+    let mut first = 0usize;
+    let mut field = 0usize;
+    let mut outside = false;
+    for i in 0usize..names.len() {
+        if names[i] == 0 {
+            let at = values[field];
+            if integer(&names[first..i]) {
+                let value = unsigned(&doc, at)?;
+                if value > 9007199254740991 { outside = true; }
+            } else {
+                let text = string(&doc, at)?;
+            }
+            if field != 0 { put(&mut out, b","); }
+            put(&mut out, b"\"");
+            put(&mut out, &names[first..i]);
+            put(&mut out, b"\":");
+            match put_json(&mut out, &doc, at) {
+                Some(_) => {},
+                None => { assert false; },
+            }
+            first = i + 1;
+            field += 1;
+        }
+    }
+    // Report range only after all fields have passed the typed reader.
+    put(&mut out, b"}");
+    if outside { return Some(false); }
+    // A failure to encode a validated payload is a test failure.
+    let object = match finish(out) {
+        Some(value) => value,
+        None => { assert false; return None; },
+    };
+    let canonical = match sorted_utf8(&object) {
+        Some(value) => value,
+        None => { assert false; return None; },
+    };
+    assert append(&mut dst, &canonical);
+    Some(true)
+}
+
+fn main() uses alloc, io {
+    for frame in 0usize..1048576 {
+        let mut doc: Vec<u8> = vec_new();
+        if !wire::read(&mut doc) { return; }
+        let mut dst: Vec<u8> = vec_new();
+        match receipt(&doc, &mut dst) {
+            Some(ok) => {
+                if ok {
+                    print_str("ok ");
+                    wire::hex(&dst);
+                } else { print_str("range"); }
+            },
+            None => { print_str("read"); },
+        }
+        println();
+    }
+    assert false;
+}
+
+#[test]
+fn typed_stages() uses alloc {
+    // Sequence form follows declaration order. Check the read/write boundary
+    // without needing a service repository or a historical receipt.
+    let mut dst: Vec<u8> = vec_new();
+    assert receipt(b"{}", &mut dst) == None;
+    assert receipt(b"[[\"\",\"\",\"\",\"\",\"\",\"\",\"\",-0,\"\",\"\",0,\"\",\"\",\"\",\"\",\"\",0,\"\",0,0],\"\"]", &mut dst) == None;
+    assert receipt(b"[[\"\",\"\",\"\",\"\",\"\",\"\",\"\",9007199254740992,\"\",\"\",0,\"\",\"\",\"\",\"\",\"\",0,\"\",0,-1],\"\"]", &mut dst) == None;
+    assert receipt(b"[[\"\",\"\",\"\",\"\",\"\",\"\",\"\",9007199254740992,\"\",\"\",0,\"\",\"\",\"\",\"\",\"\",0,\"\",0,0],\"\"]", &mut dst) == Some(false);
+    assert dst.len() == 0;
+    assert receipt(b"[[\"\",\"\",\"\",\"\",\"\",\"\",\"\",9007199254740991,\"\",\"\",0,\"\",\"\",\"\",\"\",\"\",0,\"\",0,0],\"\"]", &mut dst) == Some(true);
+    assert dst.len() > 0;
+}

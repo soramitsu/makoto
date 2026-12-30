@@ -107,6 +107,61 @@ end_function_1: ; return zcbz1;
 end_block_exception_1: ; return UNIT;
 }
 END
+# Stamp the six layouts from the one checked clause. Alternate the
+# declaration order relative to use and reverse it again for shutdown.
+"$bin" groups >sizes
+jq -c '.[0]' table >dispatch
+jq -nr --rawfile template unit.c --slurpfile sizes sizes '
+    ($sizes[0] | to_entries) as $groups |
+    def name: "z__DecodeA64_"+.key;
+    def slot($i): "zghz3"+($i|tostring);
+    def group($base):
+        . as $group | name as $name |
+        ($template | split("  /* Case with num_cases: 2 */")) as $pieces |
+        ($pieces[1] | split("case_1: ;\n")) as $parts |
+        [range(0;.value*2) | slot($base+.)] as $slots |
+        "\n\n"+([$slots|reverse[]|"sail_int \(.);\n"]|join(""))+
+        "\nvoid startup_\($name)(void)\n{\n"+
+        ([$slots|reverse[]|"  CREATE(sail_int)(&\(.));\n"]|join(""))+"}\n\n"+
+        ($pieces[0]|sub("z__DecodeA64_Reserved";$name)|
+            sub("case_1, case_2";[range(1;$group.value+2)|"case_\(.)"]|join(", ")))+
+        "  /* Case with num_cases: \(.value+1) */"+
+        ([range(0;.value) as $i |
+            ($parts[0] | gsub("zghz1";slot($base+2*$i)) | gsub("zghz2";slot($base+2*$i+1)) |
+             sub("case_1";"case_\($i+1)"))+"case_\($i+1): ;\n"]|join(""))+
+        ($parts[1]|sub("case_2";"case_\($group.value+1)")|sub("__DecodeA64_Reserved";"__DecodeA64_"+$group.key))+
+        "\nvoid finish_\($name)(void)\n{\n"+
+        ([$slots[]|"  KILL(sail_int)(&\(.));\n"]|join(""))+"}\n";
+    ([$groups|to_entries[]|.key as $idx|.value|group(10000+2000*$idx)]|join(""))+
+    "\nvoid model_init(void)\n{\n  setup_rts();\n"+
+    "  current_exception = sail_new(struct zexception);\n  CREATE(zexception)(current_exception);\n"+
+    "  throw_location = sail_new(sail_string);\n  CREATE(sail_string)(throw_location);\n"+
+    ([$groups[]|"  startup_\(name)();\n"]|join(""))+
+    "  create_letbind_72();\n  done();\n}\n\nvoid model_fini(void)\n{\n"+
+    "  kill_letbind_73();\n  kill_letbind_72();\n  KILL(sail_int)(&zOther);\n"+
+    ([$groups[]|"  finish_\(name)();\n"]|join(""))+"  cleanup();\n}"' >model.c
+"$bin" slots 0 model.c dispatch >bindings
+jq -e '[.[]|length]|add == 1036' bindings >/dev/null
+jq -e '.Reserved == [[1,"zghz310000","zghz310001"]]' bindings >/dev/null
+sed '/Case with num_cases:/d; /sail_match_failure/d' model.c >modern.c
+"$bin" slots 1 modern.c dispatch | cmp - bindings
+reject slots 1 model.c dispatch
+for edit in 's/RECREATE(sail_int)(&zghz310000);/RECREATE(sail_int)(\&zghz310001);/' \
+        '/^  CREATE(sail_int)(&zghz310000);/d' '/^  KILL(sail_int)(&zghz310001);/d' \
+        's/^sail_int zghz310001;/sail_int zghz310000;/' \
+        's/^  startup_z__DecodeA64_Reserved();/  if (0) startup_z__DecodeA64_Reserved();/' \
+        '/^  finish_z__DecodeA64_Reserved();/d' '/kill_letbind_72/d' \
+        's/zghz310000/zghz312000/g'; do
+    sed "$edit" model.c >bad.c
+    reject slots 0 bad.c dispatch
+done
+for extra in '/* embeddedzghz310000x */' 'startup_z__DecodeA64_Reserved();'; do
+    { cat model.c; echo "$extra"; } >bad.c
+    reject slots 0 bad.c dispatch
+done
+jq 'del(.Reserved[0])' dispatch >missing
+reject slots 0 model.c missing
+
 "$bin" group unit.c Reserved table 0 >rows
 "$bin" tests rows >guards
 jq -e '. == [[1,5,[[1,1,0,16,16],[2,2,1,0,0],[3,2,0,0,0],[6,3,0,0,0],

@@ -14,6 +14,7 @@ scheduler_inputs() {
     case "$task" in
         echo-dispatch) cmp "$1/echo.json" "$setup/echo.json";;
         echo-worker-clock) cmp "$1/echo.json" "$dispatch/echo.json";;
+        task-levels) cmp "$1/echo.json" "$clock/echo.json";;
     esac
 }
 scheduler_probes() {
@@ -33,6 +34,39 @@ scheduler_probes() {
         cmp "$job/$name.lean" "$tree/$name.lean"
     done <"$job/probes"
 }
+# This proof imports the clock tree but checks the graph of each Windows
+# package. Bind every probe input to its own release and verify it again
+# after the probe, including the provider releases for crypto and TLS.
+level_receipts() {
+    "$S1_CONTRACTS" "$1" transfer "$job/before-transfer/json" "$job/before-transfer/ofuda" \
+        "$reviewed/transfer.zip" "$tree/levels/transfer"
+}
+scheduler_levels() {
+    packages=$("$S1_COMPARISON" packages windows-release)
+    mkdir "$tree/levels"
+    set --
+    for item in $packages; do
+        inventory "$item" "$job/before-$item"
+        cp "$job/before-$item/json" "$tree/levels/$item.json"
+        cp "$job/before-$item/ukehi" "$tree/levels/$item.ukehi"
+        if [ "$item" = transfer ]; then
+            mkdir "$tree/levels/transfer"
+            level_receipts stage >"$job/transfer-tag"
+        fi
+        set -- "$@" "$tree/levels/$item.json"
+    done
+    cmp "$tree/echo.json" "$tree/levels/echo.json"
+    scheduler_probes "$@"
+    for item in $packages; do
+        cmp "$job/before-$item/json" "$tree/levels/$item.json"
+        cmp "$job/before-$item/ukehi" "$tree/levels/$item.ukehi"
+        unchanged "$item"
+        if [ "$item" = transfer ]; then
+            level_receipts verify >"$job/transfer-after"
+            cmp "$job/transfer-tag" "$job/transfer-after"
+        fi
+    done
+}
 scheduler_replay() {
     roots=$(host text "$job/plan" root)
     plan_names probes >"$job/probes"
@@ -41,7 +75,9 @@ scheduler_replay() {
     calls sources "$roots" "$job/known" "$here" >"$job/sources"
     calls audit "$task" >"$job/check.lean"
     replay "$@"
-    if [ "$task" = task-owners ]; then
+    if [ "$task" = task-levels ]; then
+        scheduler_levels
+    elif [ "$task" = task-owners ]; then
         scheduler_probes "$tree/post.json" "$tree/gate.json"
     else
         scheduler_probes "$tree/echo.json"
@@ -81,6 +117,8 @@ scheduler_echo() {
         echo-dispatch) set -- "$(absolute "$setup")" "$tree" "$(absolute "$worker_tree")";;
         # The joined entry imports both the dispatch proof and composition records.
         echo-worker-clock) set -- "$(absolute "$dispatch")" "$tree";;
+        # Reuse the package proofs with the declaration and scheduler table.
+        task-levels) set -- "$(absolute "$clock")" "$tree" "$(absolute "$contracts")";;
         *) fail "unknown scheduler job $task";;
     esac
     mkdir "$work"

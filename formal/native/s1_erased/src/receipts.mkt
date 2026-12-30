@@ -1,0 +1,97 @@
+// Construct the independent Lean observer's inputs from a verified local
+// release. Function and lemma ordinals come from emitted Core. Certificate
+// ordinals within each declaration come from the order in the Ofuda.
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::concat;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::makoto_digest::key;
+use std::makoto_digest::v1;
+use std::makoto_digest::load_v1;
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn digest(doc: &[u8], pos: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let address = string(&doc,field(&doc,pos,&name))?;
+    let digits = key(&address)?;
+    std::hex::decode(&digits)
+}
+
+fn empty(doc: &[u8], pos: usize, name: &[u8]) -> Option<()> uses alloc {
+    let fields = array_offsets(&doc,field(&doc,pos,&name))?;
+    if fields.len() != 0 { return None; }
+    Some(())
+}
+
+pub fn table(core: &[u8], ofuda: &[u8], evidence: &[u8], output: &[u8]) -> Option<Vec<u8>> {
+    if core.len() == 0 || ofuda.len() == 0 || evidence.len() == 0 || output.len() == 0 { return None; }
+    let doc = std::json_object::checked(&ofuda)?;
+    let pin = string(&doc,field(&doc,0,b"core"))?;
+    let actual = v1(b"core",&core)?;
+    if !equal(&pin,&actual) { return None; }
+    empty(&doc,0,b"assumptions")?;
+    let base = digest(&doc,0,b"base")?;
+    let labels = std::core_ranges::declaration_names(&core)?;
+    let rows = array_offsets(&labels,0)?;
+    let mut names = pool();
+    let mut counts: Vec<usize> = vec_new();
+    if rows.len() == 0 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let label = string(&labels,rows[i])?;
+        let ordinal = intern(&mut names,&label)?;
+        if ordinal != i { return None; }
+        let room = vec_try_reserve(&mut counts,1);
+        if !room { return None; }
+        vec_push(&mut counts,0usize);
+    }
+    let goals = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    if goals.len() == 0 { return None; }
+    save(&output,b"core.json",&core)?;
+    save(&output,b"base",&base)?;
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let row = goals[i];
+        let status = string(&doc,field(&doc,row,b"status"))?;
+        if !equal(&status,b"proved") { return None; }
+        empty(&doc,row,b"axioms")?;
+        let id = string(&doc,field(&doc,row,b"id"))?;
+        let split = find(&id,b"#",0);
+        if split == 0 || split >= id.len() { return None; }
+        let item = locate(&names,&id[0..split])?;
+        if item >= counts.len() || counts[item] == usize::MAX { return None; }
+        let address = string(&doc,field(&doc,row,b"evidence"))?;
+        let cert = load_v1(b"evidence",&evidence,&address,67108864)?;
+        let goal = digest(&doc,row,b"goal")?;
+        let a = std::decimal::digits(item as u64)?;
+        let b = std::decimal::digits(counts[item] as u64)?;
+        let stem = std::template::render_two(b"@0@.@1@.",&a,&b)?;
+        let cert_file = concat(&stem,b"cert")?;
+        let goal_file = concat(&stem,b"goal")?;
+        save(&output,&cert_file,&cert)?;
+        save(&output,&goal_file,&goal)?;
+        counts[item] += 1;
+    }
+    let mut out = writer();
+    for i in 0usize..counts.len() {
+        if i >= counts.len() { return None; }
+        number(&mut out,counts[i] as u64);
+        put(&mut out,b"\n");
+    }
+    let list = finish(out)?;
+    // Write counts last so an interrupted run leaves an incomplete table.
+    save(&output,b"counts",&list)?;
+    Some(list)
+}

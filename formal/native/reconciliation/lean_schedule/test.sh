@@ -40,6 +40,8 @@ select_jobs '\000\000\000\000' '[3]'
 # Failure of Start never marks it done. No dependent may be submitted.
 select_jobs '\000\000\000\001' '[]'
 select_jobs '\000\000\000\002' '[1,2]'
+"$bin" ready plan status >job-ids
+printf '1\n2\n' | cmp - job-ids
 select_jobs '\000\001\002\002' '[]'
 select_jobs '\000\002\002\002' '[0]'
 select_jobs '\002\002\002\002' '[]'
@@ -87,4 +89,69 @@ printf 'import Wrapper\n' >timed
 deny disconnected driver start shifted template guard timed wrapper timed
 deny 'driver expressions differ' driver start start template guard timed template timed
 deny 'driver expressions differ' driver start start template guard timed wrapper empty
-echo 'Checked the diamond schedule, worker limit, invalid graphs, versions, shared files and drivers.'
+
+plan=$here/dependencies.json
+printf Linked >label
+echo "'NiuePay.Batch.linkedBatch' depends on axioms: [propext, Classical.choice, Quot.sound]" >log
+cat log log >twice
+"$bin" proof "$plan" label twice >actual
+printf '["%s"]' "$(cat log)" | cmp - actual
+echo "'NiuePay.Batch.linkedBatch' depends on axioms: [propext, Quot.sound]" >edited
+deny 'unexpected proof' proof "$plan" label edited
+printf GroupedReturns >label
+last="'NiuePay.A64.Grouped.lastEdge' depends on axioms: [propext]"
+every="'NiuePay.A64.Grouped.everyCall' does not depend on any axioms"
+printf 'warning: unused\r\n%s\r\n%s\n' "$every" "$last" >log
+"$bin" grouped "$plan" label log >actual
+"$bin" project "$plan" label log | cmp - actual
+printf '["%s","%s"]' "$last" "$every" | cmp - actual
+cat log log >twice
+deny 'unexpected proof' grouped "$plan" label twice
+for suffix in "'NiuePay.A64.Grouped.everyCall' ?" 'sorry' 'error:'; do
+    { cat log; echo "$suffix"; } >edited
+    deny 'proof' grouped "$plan" label edited
+done
+printf FrameBytes >label
+"$bin" grouped "$plan" label empty >actual
+printf '[]' | cmp - actual
+printf FrameByte >label
+deny '' grouped "$plan" label empty
+# Exercise actual worker completion and failure signalling with the same
+# diamond. No archived tool is involved.
+mkdir worker compiler build
+cp Start.lean End.lean A.lean B.lean build/
+printf 'End\nB\nA\nStart\n' >worker/order
+cat >compiler/lean <<'TOOL'
+#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo test; exit; fi
+case $5 in
+    Start.lean) if [ -e reject ]; then exit 47; fi ;;
+    A.lean|B.lean) test -f Start.olean ;;
+    End.lean) test -f A.olean && test -f B.olean || exit 48 ;;
+esac
+echo done >"$4"
+TOOL
+cat >compiler/leanchecker <<'TOOL'
+#!/bin/sh
+test -s "$1.olean"
+TOOL
+chmod +x compiler/lean compiler/leanchecker
+workers() {
+    bash "$here/compile.sh" "$PWD/worker" "$PWD/build" "$PWD/compiler" "$bin" /missing /missing
+}
+workers
+test -s build/End.olean
+mv worker worker1
+mv build build1
+mkdir worker build
+cp worker1/order worker/
+cp build1/*.lean build/
+touch build/reject
+rc=0
+workers || rc=$?
+test "$rc" = 47
+test ! -e build/A.olean
+test ! -e build/B.olean
+test ! -e build/End.olean
+echo 'Checked the diamond schedule, worker failures, invalid graphs, versions, shared files, drivers and dependency reports.'

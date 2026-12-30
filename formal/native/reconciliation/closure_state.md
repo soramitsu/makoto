@@ -25,7 +25,7 @@ from the first comparison. It invokes actual exported symbols in the
 policy object. A second link observes the ordered byte RAM transactions.
 The complete register dumps agreed byte for byte across links. The
 stored format saves unchanged values by reference to the mode's initial
-image. [Portable replay](closure_execution.py) expands every state and
+image. [Portable replay](closure_trials/src/expansion.mkt) expands every state and
 recomputes the hash of all 337,037,241 original output bytes.
 
 [The interpreter](closure_state.ml) compares the entire resulting map

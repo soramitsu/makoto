@@ -115,3 +115,41 @@ pub fn copy_new(path: &[u8], expected: &[u8], dest: &[u8], limit: u64) -> Result
     let hash = match copied { Ok(hash) => hash, Err(e) => { if e < -4095 || e >= 0 { return Err(-5); } return Err(e); }, };
     Ok(Digest { size:size, hash:hash })
 }
+
+pub fn tree_new(root: &[u8], dest: &[u8], limit: usize, depth: usize, per_file: u64)
+    -> Option<usize>
+{
+    if root.len() == 0 || dest.len() == 0 || depth > 128 ||
+       root[0] != 47 || dest[0] != 47 { return None; }
+    match std::path::relative_to(&dest,&root) { Some(_) => { return None; }, None => {}, }
+    let entries = std::file_tree::entries(&root,limit,depth)?;
+    if entries.len() > limit || os_mkdir(&dest,dest.len()) < 0 { return None; }
+    let mut files = 0usize;
+    // Directories follow their descendants in the listing. Walk backwards
+    // so each parent is created exactly once, before its first child.
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let j = entries.len()-1-i;
+        if j >= entries.len() { return None; }
+        let path = match std::path::join(&dest,&entries[j]) {
+            Ok(name) => name, Err(_) => { return None; },
+        };
+        let n = path.len();
+        if n <= 1 { return None; }
+        if path[n-1] == 47 {
+            if os_mkdir(&path[0..n-1],n-1) < 0 { return None; }
+            continue;
+        }
+        let source = match std::path::join(&root,&entries[j]) {
+            Ok(name) => name, Err(_) => { return None; },
+        };
+        let id = match inspect(&source) {
+            Ok(id) => id, Err(_) => { return None; },
+        };
+        match copy_new(&source,&id,&path,per_file) { Ok(_) => {}, Err(_) => { return None; }, }
+        if files >= limit { return None; }
+        files += 1;
+    }
+    if files > limit { return None; }
+    Some(files)
+}

@@ -4,9 +4,9 @@
 `zexecute_aarch64_instrs_float_convert_int` handler through
 `zstep_model`. Both links use complete generated Armv9.4-A objects and
 the repaired Sail runtime. The second build includes the
-[provisional constraint policy](integrated_policy.py). The trial
+[provisional constraint policy](constraint_guards/README.md). The trial
 expects identical observations on these programs. The
-[decoder qualification](integrated_float.py) separately checks argument
+[decoder qualification](conversion_decoder/README.md) separately checks argument
 selection at the 56 static call sites, including the feature setting
 that disables JSCVT.
 

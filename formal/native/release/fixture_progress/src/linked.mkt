@@ -1,0 +1,172 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::core_ranges::Entry;
+use std::json::field;
+use std::json::item;
+use std::json_array::column;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::overlay;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+pub fn layout(raw: &[u8], links: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || links.len() == 0 { return None; }
+    let index = checked(&raw)?;
+    let table = checked(&links)?;
+    let starts = column(&index,field(&index,0,b"functions"),0)?;
+    let at = field(&table,0,b"imports");
+    let imports = column(&table,at,0)?;
+    let rows = array_offsets(&table,at)?;
+    let mut exits = writer();
+    put(&mut exits,b"[");
+    let mut comma = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let name = string(&table,item(&table,row,1))?;
+        if !equal(&name,b"_exit") && !equal(&name,b"___stack_chk_fail") { continue; }
+        if comma { put(&mut exits,b","); }
+        comma = true;
+        let pc = unsigned(&table,item(&table,row,0))?;
+        number(&mut exits,pc);
+    }
+    put(&mut exits,b"]");
+    let stops = finish(exits)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"starts",&starts,false)?;
+    add(&mut fields,b"imports",&imports,false)?;
+    add(&mut fields,b"exits",&stops,false)?;
+    add_value(&mut fields,b"probes",&table,field(&table,0,b"probes"))?;
+    object(&fields)
+}
+
+fn entry(core: &[u8], ranges: &[u8], limit: usize, scope: &[u8], name: &[u8]) -> Option<Entry> uses alloc {
+    let id = std::core_ranges::function_id(&core,&scope,&name)?;
+    let site = std::core_ranges::find(&ranges,id,limit)?;
+    if site.pc%4 != 0 || site.start%4 != 0 || site.end%4 != 0 { return None; }
+    Some(site)
+}
+
+fn fixture(core: &[u8], ranges: &[u8], limit: usize, short: bool) -> Option<Entry> uses alloc {
+    if short { return entry(&core,&ranges,limit,b"payload",b"byte_and_string_payloads"); }
+    entry(&core,&ranges,limit,b"text",b"owns_validated_bytes_and_preserves_failures")
+}
+
+pub fn body(raw: &[u8], table: &[u8], image: &[u8], short: bool) -> Option<Vec<u8>> {
+    let core = checked(&raw)?;
+    let ranges = checked(&table)?;
+    let site = fixture(&core,&ranges,image.len(),short)?;
+    if site.start >= site.end || site.end > image.len() { return None; }
+    let code = std::bytes::copy(&image[site.start..site.end])?;
+    if code.len() == 0 || code.len() > image.len() { return None; }
+    Some(code)
+}
+
+fn copy_address(table: &[u8]) -> Option<u64> uses alloc {
+    let rows = array_offsets(&table,field(&table,0,b"imports"))?;
+    let mut matched = false;
+    let mut pc = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&table,item(&table,rows[i],1))?;
+        if !equal(&name,b"_memcpy") { continue; }
+        if matched { return None; }
+        pc = unsigned(&table,item(&table,rows[i],0))?;
+        matched = true;
+    }
+    if !matched { return None; }
+    Some(pc)
+}
+
+pub fn text(raw: &[u8], table: &[u8], image: &[u8], inventory: &[u8], links: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || table.len() == 0 || image.len() < 180 { return None; }
+    let core = checked(&raw)?;
+    let ranges = checked(&table)?;
+    let index = checked(&inventory)?;
+    let imports = checked(&links)?;
+    let memcpy = copy_address(&imports)?;
+    let text = fixture(&core,&ranges,image.len(),false)?;
+    let short = fixture(&core,&ranges,image.len(),true)?;
+    let utf = entry(&core,&ranges,image.len(),b"simdutf8",b"valid_utf8")?;
+    let write = entry(&core,&ranges,image.len(),b"text",b"write")?;
+    if text.end > image.len() || text.start > image.len()-180 || text.start+180 > text.end { return None; }
+    if short.end > image.len() || short.start >= short.end { return None; }
+    let word = std::little_endian::load32(&image,text.start+176);
+    let mut code = writer();
+    std::byte_writer::decimal_words_le(&mut code,&image[short.start..short.end],false);
+    let words = finish(code)?;
+    let overall = layout(&index,&imports)?;
+    let starts = encoded(&overall,field(&overall,0,b"starts"))?;
+    let ends = encoded(&overall,field(&overall,0,b"exits"))?;
+    let common = std::json_members::select_fields(&overall,0,b"[\"imports\",\"probes\"]")?;
+    let mut flow: Vec<u8> = vec_new();
+    add_unsigned(&mut flow,b"start",short.pc)?;
+    add(&mut flow,b"starts",&starts,false)?;
+    add_value(&mut flow,b"imports",&imports,field(&imports,0,b"imports"))?;
+    add_value(&mut flow,b"probes",&imports,field(&imports,0,b"probes"))?;
+    let check = object(&flow)?;
+    let mut progress: Vec<u8> = vec_new();
+    add_unsigned(&mut progress,b"start",text.pc)?;
+    add_unsigned(&mut progress,b"write",write.pc)?;
+    add_unsigned(&mut progress,b"utf",utf.pc)?;
+    add(&mut progress,b"exits",&ends,false)?;
+    let basis = object(&progress)?;
+    let plan = overlay(&common,&basis)?;
+    let mut view: Vec<u8> = vec_new();
+    add_unsigned(&mut view,b"start",text.pc)?;
+    add(&mut view,b"starts",&starts,false)?;
+    add(&mut view,b"stops",&ends,false)?;
+    let graph = object(&view)?;
+    let edges = overlay(&common,&graph)?;
+    let mut observed: Vec<u8> = vec_new();
+    add_unsigned(&mut observed,b"base",short.pc)?;
+    add(&mut observed,b"words",&words,false)?;
+    add_unsigned(&mut observed,b"call",word as u64)?;
+    add_unsigned(&mut observed,b"copy",memcpy)?;
+    let section = unsigned(&index,field(&index,0,b"text"))?;
+    let sections = array_offsets(&index,field(&index,0,b"sections"))?;
+    if section >= sections.len() as u64 { return None; }
+    let location = sections[section as usize];
+    let mut header: Vec<u8> = vec_new();
+    add_value(&mut header,b"offset",&index,item(&index,location,4))?;
+    add_value(&mut header,b"addr",&index,item(&index,location,2))?;
+    let source = object(&header)?;
+    add(&mut observed,b"address",&source,false)?;
+    add(&mut observed,b"flow",&check,false)?;
+    add(&mut observed,b"edges",&edges,false)?;
+    add(&mut observed,b"progress",&plan,false)?;
+    object(&observed)
+}
+
+pub fn publish(raw: &[u8], source: &[u8], image: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || (source.len() == 0 && image.len() > 0) { return None; }
+    let doc = checked(&raw)?;
+    let mut extra: Vec<u8> = vec_new();
+    if image.len() != 0 {
+        let evidence = hex(&source);
+        let binary = hex(&image);
+        add(&mut extra,b"source_sha256",&evidence,true)?;
+        add(&mut extra,b"image_sha256",&binary,true)?;
+    } else if source.len() != 0 {
+        let evidence = hex(&source);
+        add(&mut extra,b"olean_sha256",&evidence,true)?;
+    }
+    let patch = object(&extra)?;
+    let report = overlay(&doc,&patch)?;
+    let ordered = std::json_order::sorted_ascii(&report)?;
+    let formatted = std::json_text::indented(&ordered,2)?;
+    if formatted.len() < 2 { return None; }
+    let output = std::bytes::concat(&formatted,b"\n")?;
+    if output.len() < 3 { return None; }
+    Some(output)
+}

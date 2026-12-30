@@ -34,7 +34,6 @@ else
     previous=$archive/validation stage=deferred suffix=''
 fi
 reservation_init
-python=${PYTHON:-python3.12}
 out=$archive/proof
 plan=$here/proof_series/derivations.json
 STACK_CHECKS=${STACK_CHECKS:-$(build_reader stack_checks)}
@@ -58,7 +57,7 @@ if (( ! controls )); then
     if (( caller )); then
         bash "$here/deferred_archive.sh" "$@" >"$work/prior"
     else
-        "$python" -OB "$here/delta_archive.py" "$@" >"$work/prior"
+        bash "$here/delta_archive.sh" "$@" >"$work/prior"
     fi
 fi
 

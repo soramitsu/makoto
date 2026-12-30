@@ -1,0 +1,123 @@
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_pattern::search;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::bytes::occurrences;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::source_text::unique_declaration;
+
+fn contains_all(plan: &[u8], at: usize, body: &[u8]) -> Option<()> uses alloc {
+    let list = array_offsets(&plan,at)?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let part = string(&plan,list[i])?;
+        if find(&body,&part,0) >= body.len() { return None; }
+    }
+    Some(())
+}
+
+fn declaration(text: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let prefix = concat(b"function ",&name)?;
+    let body = unique_declaration(&text,&prefix,true)?;
+    let end = find(&body,b"=",0);
+    if prefix.len() >= body.len() || body[prefix.len()] != 32 ||
+       end <= prefix.len()+1 || end >= body.len() ||
+       !starts_with(&body[end-1..body.len()],b" = {\n") { return None; }
+    Some(body)
+}
+
+// Follow the same temporary to the return without crossing a block boundary.
+fn unknown(body: &[u8], value: &[u8]) -> Option<()> uses alloc {
+    if occurrences(&body,&value) != 1 { return None; }
+    let pat = concat(b"zcbz3@d@ = ",&value)?;
+    let needle = concat(&pat,b";")?;
+    let found = search(&body,&needle,0)?;
+    if found.captures.len() != 1 || found.end >= body.len() { return None; }
+    if found.start > 0 {
+        let before = body[found.start-1];
+        if (before >= 48 && before <= 57) || (before >= 65 && before <= 90) ||
+           (before >= 97 && before <= 122) || before == 95 { return None; }
+    }
+    let reply = concat(b"return zcbz3",&found.captures[0])?;
+    let expected = concat(&reply,b";")?;
+    let limit = find(&body,&expected,found.end);
+    if limit < found.end || limit >= body.len() ||
+       find(&body,b"{",found.end) < limit || find(&body,b"}",found.end) < limit { return None; }
+    Some(())
+}
+
+fn compiled(plan: &[u8], name: &[u8], body: &[u8]) -> Option<()> uses alloc {
+    if equal(&name,b"ALUExceptionReturn") {
+        contains_all(&plan,field(&plan,0,b"compiled"),&body)?;
+    } else if equal(&name,b"BXWritePC") {
+        let pat = b"if (@w@) {@s@@w@ = false;@s@} else {@s@@w@ = false;";
+        let matches = std::byte_pattern::all(&body,&pat)?;
+        for i in 0usize..matches.len() {
+            if i >= matches.len() || matches[i].captures.len() != 3 { return None; }
+            if equal(&matches[i].captures[1],&matches[i].captures[2]) { return Some(()); }
+        }
+        return None;
+    } else if equal(&name,b"ConstrainUnpredictable") || equal(&name,b"__UNKNOWN_Constraint") ||
+              equal(&name,b"undefined_Constraint") {
+        if equal(&name,b"ConstrainUnpredictable") && occurrences(&body,b"zwhich") != 1 { return None; }
+        let value = string(&plan,field(&plan,field(&plan,0,b"replies"),&name))?;
+        unknown(&body,&value)?;
+    }
+    Some(())
+}
+
+fn record(out: &mut Writer, plan: &[u8], key: usize, body: &[u8], first: bool) -> Option<()> uses alloc {
+    if !first { put(&mut out,b","); }
+    put_json(&mut out,&plan,key)?;
+    let id = std::sha256::hex(&body);
+    put(&mut out,b":\"");
+    put(&mut out,&id);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+pub fn boundary(plan: &[u8], doc: &[u8], text: &[u8]) -> Option<Vec<u8>> {
+    contains_all(&plan,field(&plan,0,b"premises"),&text)?;
+    let keys = array_offsets(&plan,field(&plan,0,b"boundary"))?;
+    let extras = array_offsets(&plan,field(&plan,0,b"unknown"))?;
+    if keys.len() != 13 || extras.len() != 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[{");
+    for i in 0usize..13 {
+        if i >= keys.len() { return None; }
+        let name = string(&plan,keys[i])?;
+        let body = declaration(&text,&name)?;
+        if equal(&name,b"ALUExceptionReturn") || equal(&name,b"ConstrainUnpredictable") ||
+           equal(&name,b"BXWritePC") {
+            contains_all(&plan,field(&plan,field(&plan,0,b"sail"),&name),&body)?;
+        }
+        record(&mut out,&plan,keys[i],&body,i == 0)?;
+    }
+    put(&mut out,b"},{");
+    for i in 0usize..15 {
+        let at = if i < 13 {
+            if i >= keys.len() { return None; }
+            keys[i]
+        } else {
+            let j = i-13;
+            if j >= extras.len() { return None; }
+            extras[j]
+        };
+        let name = string(&plan,at)?;
+        let body = string(&doc,field(&doc,0,&name))?;
+        compiled(&plan,&name,&body)?;
+        record(&mut out,&plan,at,&body,i == 0)?;
+    }
+    put(&mut out,b"}]");
+    let bytes = finish(out)?;
+    if bytes.len() <= 2 { return None; }
+    Some(bytes)
+}

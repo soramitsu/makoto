@@ -18,12 +18,14 @@ and those constrained-unpredictable throws have different constructors.
 Run from `formal/native/reconciliation`. Set `arm` to the pinned `arm-v9.4-a` directory containing `src`, `lib` to the build's Sail runtime `lib` directory, `lean_bin` to Lean 4.30.0's `bin`, `gmp` to the GMP prefix, and `work` to a private workspace. Each proof command creates a new directory.
 
 ```bash
+export KAMOTSU="$PWD/../../../target/release/kamotsu"
+sh top_probes/test.sh
+sh wrapper_repair/test.sh
 model="$arm/c/armv9.c"
 common=(--arm "$arm" --model "$model" --lean-bin "$lean_bin")
 native=(--native-runtime "$lib" --gmp "$gmp" --clang /usr/bin/clang)
 python3 -BO top_control.py "${common[@]}" "${native[@]}" --output "$work/raw"
 python3 -BO top_control.py "${common[@]}" "${native[@]}" --corrected --output "$work/corrected"
-export KAMOTSU="$PWD/../../../target/release/kamotsu"
 sh top_compare.sh --raw "$work/raw" --corrected "$work/corrected" \
   --output "$work/comparison.json"
 ```
@@ -41,8 +43,10 @@ invokes the local Lean tools and captures their output. The checker then
 verifies all ten ordered axiom reports. The two wrapper readers and the
 standalone checker share [the module hashes and theorem order](top_depth.json).
 The historical archive checks authenticate the original reader bytes,
-compare both lists in order and check the changes to the two imports
-against the current reader sources. They never execute archived scripts.
+compare both lists in order and reconstruct the depth changes in the
+two original imports. The variant check pins that intermediate driver and
+the current launcher of the [classifier reader](exception_classes/README.md)
+separately. The archive checks never execute archived scripts.
 
 Run `sh wrapper_depth/test.sh` with Kamotsu and jq for a fixture replay.
 It checks the command log and theorem dependencies without invoking Lean.
@@ -88,14 +92,14 @@ The source and C readers, extraction into the trees, helper classification and p
 
 ## Two differences and their correction
 
-1. The source advances an untaken sequential instruction by `DIV(ThisInstrLength(), 8)`. A T16 encoding selects two bytes. The original C uses four. The original comparison guards only when this sequential update is reached with T16. [`top_correction.py`](top_correction.py) selects two or four using the current `z__ThisInstrEnc` before the existing 64-bit addition.
+1. The source advances an untaken sequential instruction by `DIV(ThisInstrLength(), 8)`. A T16 encoding selects two bytes. The original C uses four. The original comparison guards only when this sequential update is reached with T16. The [Makoto repair reader](wrapper_repair/README.md) selects two or four using the current `z__ThisInstrEnc` before the existing 64-bit addition.
 2. An unmatched exception in the instruction try block restores `have_exception` in C, then falls through an unassigned unit copy toward `SPEPostExecution`. Sail propagates directly. The original comparison stops at the unassigned read. It makes no prediction about native behavior after that point. The derived C jumps to the existing exception return immediately after restoring the flag. It bypasses both the copy and the post hook. Matched exceptions and normal returns retain their original control paths.
 
 The correction requires exact anchors, checks the reverse edit and digest, and rereads the derived definitions. Both individual rollback variants must fail the unrestricted equality proof.
 
 ## Native observations and controls
 
-[`top_native.py`](top_native.py) compiles an instrumented copy of each complete model with the pinned Sail runtime. Around each selected wrapper, temporary preprocessor aliases direct its external references to scripted callbacks. The wrapper body bytes remain intact. The original generated exception constructors, predicates, conversions, control statements and scratch state run natively. The descriptor token 73 represents the callback's checked descriptor fields. [`top_probe.h`](top_probe.h) drives the scenarios. These tests exercise real wrapper statements with scripted responses, independently of the long retail recording.
+The [Makoto probe reader](top_probes/README.md) instruments a private copy of the model and turns the observed calls into Lean equalities. The wrapper host invokes Clang with the pinned Sail runtime. Around each selected wrapper, temporary preprocessor aliases direct its external references to scripted callbacks. The wrapper body bytes remain intact. The original generated exception constructors, predicates, conversions, control statements and scratch state run natively. The descriptor token 73 represents the callback's checked descriptor fields. [`top_probe.h`](top_probe.h) drives the scenarios. These tests exercise real wrapper statements with scripted responses, independently of the long retail recording.
 
 | Native probes | Scenarios | Callback events | A64 decoder attempts | Named proof checks |
 | --- | ---: | ---: | ---: | ---: |

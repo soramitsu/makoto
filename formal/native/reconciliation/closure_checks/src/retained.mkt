@@ -1,0 +1,170 @@
+// Compare the archived proof inventory to a private reconstruction.
+// Only the fresh verifier runs Lean. Here each logged theorem must be
+// present, and the grouped and selector reports are reread independently.
+use files::read;
+use files::doc;
+use files::digest;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::field;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_members::select_fields;
+
+fn value(data: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let item = encoded(&data,pos)?;
+    std::json_order::sorted_utf8(&item)
+}
+
+fn compare(data: &[u8], pos: usize, expected: &[u8], other: usize) -> Option<()> uses alloc,io {
+    let left = value(&data,pos)?;
+    let right = value(&expected,other)?;
+    if !equal(&left,&right) { eprint_bytes(b"changed retained proof\n"); return None; }
+    Some(())
+}
+
+fn aggregate(data: &[u8], pos: usize, expected: &[u8], fields: &[u8]) -> Option<()> uses alloc,io {
+    let left = select_fields(&data,pos,&fields)?;
+    let right = select_fields(&expected,0,&fields)?;
+    if !equal(&left,&right) { eprint_bytes(b"changed retained selector evidence\n"); return None; }
+    Some(())
+}
+
+fn extension(work: &[u8], data: &[u8], grouped: bool) -> Option<Vec<u8>> uses alloc,io,fs {
+    let at = if grouped { field(&data,0,b"grouped") } else { field(&data,0,b"capacity") };
+    let meta = if grouped { doc(&work,b"grouped/meta")? } else { doc(&work,b"room/meta")? };
+    let projection = if grouped { doc(&work,b"grouped/projection")? } else { doc(&work,b"room/projection")? };
+    let pos = if grouped { field(&data,0,b"grouped_projection") } else { field(&data,0,b"projection") };
+    compare(&data,pos,&projection,0)?;
+    aggregate(&data,at,&meta,b"[\"manifest_sha256\",\"core\",\"iteration\",\"driver\",\"wrapper\"]")?;
+    if grouped { compare(&data,field(&data,at,b"adapter"),&meta,field(&meta,0,b"adapter"))?; }
+    let entry = encoded(&meta,field(&meta,0,b"entry"))?;
+    let selector = field(&data,at,b"entry");
+    aggregate(&data,selector,&entry,b"[\"address\",\"image_sha256\",\"body_sha256\",\"module_sha256\",\"instructions\",\"branches\",\"destinations\",\"llvm_changes\"]")?;
+    if grouped { aggregate(&data,selector,&entry,b"[\"higher\",\"first_reads\"]")?; }
+    let calls = field(&data,field(&data,at,b"driver"),b"calls");
+    let rows = array_offsets(&data,calls)?;
+    if rows.len() != 16 { return None; }
+    value(&data,calls)
+}
+
+fn required(plan: &[u8], pos: usize, record: &[u8], messages: usize) -> Option<()> uses alloc,io {
+    let keys = array_offsets(&plan,pos)?;
+    let theorems = array_offsets(&record,messages)?;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let key = string(&plan,keys[i])?;
+        let start = concat(b"'NiuePay.",&key)?;
+        let prefix = concat(&start,b"' ")?;
+        let mut found = false;
+        for j in 0usize..theorems.len() {
+            if j >= theorems.len() { return None; }
+            let claim = string(&record,theorems[j])?;
+            if std::bytes::starts_with(&claim,&prefix) { found = true; break; }
+        }
+        if !found { eprint_bytes(b"missing retained theorem\n"); return None; }
+    }
+    Some(())
+}
+
+fn logs(root: &[u8], folder: &[u8], work: &[u8], data: &[u8], files: &[u8], grouped: bool)
+    -> Option<()> uses alloc,fs,io
+{
+    let modules = field(&data,0,b"modules");
+    let labels = member_offsets(&data,modules)?;
+    let total = if grouped { 54usize } else { 39usize };
+    if labels.len() != total { eprint_bytes(b"incomplete Lean modules\n"); return None; }
+    let table = doc(&root,b"closure_checks/plan.json")?;
+    let policy = std::json_object::index(&table,field(&table,0,b"required"))?;
+    let deps = doc(&root,b"lean_schedule/dependencies.json")?;
+    let extra = std::json_object::index(&deps,field(&deps,0,b"grouped"))?;
+    let observed = std::file_tree::files(&folder,1024,4)?;
+    let mut count = 0usize;
+    for i in 0usize..observed.len() {
+        if i >= observed.len() || count > total || total > 54 { return None; }
+        if std::bytes::ends_with(&observed[i],b".lean") { count += 1; }
+    }
+    if count != total { eprint_bytes(b"unexpected Lean source inventory\n"); return None; }
+    let mut version: Vec<u8> = vec_new();
+    for i in 0usize..labels.len() {
+        if i >= labels.len() { return None; }
+        let name = string(&data,labels[i].key)?;
+        if !std::lean_tokens::identifier(&name,false) { return None; }
+        let path = concat(&name,b".lean")?;
+        if field(&files,0,&path) >= files.len() { return None; }
+        let meta = labels[i].value;
+        let compiler = string(&data,field(&data,meta,b"lean"))?;
+        if i == 0 { version = std::bytes::copy(&compiler)?; }
+        if !equal(&compiler,&version) { eprint_bytes(b"different Lean versions\n"); return None; }
+        let file = concat(&name,b".log")?;
+        let log = read(&folder,&file)?;
+        if !std::utf8::valid(&log) || find(&log,b"error:",0) < log.len() || find(&log,b"sorry",0) < log.len() {
+            eprint_bytes(b"incomplete Lean log\n"); return None;
+        }
+        let messages = field(&data,meta,b"theorems");
+        let lines = array_offsets(&data,messages)?;
+        for j in 0usize..lines.len() {
+            if j >= lines.len() { return None; }
+            let target = string(&data,lines[j])?;
+            if !std::byte_fields::contains_line(&log,&target) {
+                eprint_bytes(b"inconsistent proof log\n"); return None;
+            }
+        }
+        match std::json_object::get(&policy,&name) {
+            Some(pos) => { required(&table,pos,&data,messages)?; },
+            None => {},
+        }
+        let selected = match std::json_object::get(&extra,&name) { Some(_) => true, None => false, };
+        if selected || equal(&name,b"RoomEntry") || equal(&name,b"GroupedEntry") {
+            let file = concat(&name,b".checked")?;
+            let expected = doc(&work,&file)?;
+            compare(&data,messages,&expected,0)?;
+        }
+    }
+    Some(())
+}
+
+fn archive(root: &[u8], folder: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,io,fs {
+    let mode = read(&work,b"mode")?;
+    let grouped = equal(&mode,b"grouped");
+    if !grouped && !equal(&mode,b"room") { return None; }
+    let data = doc(&folder,b"report.json")?;
+    let files = doc(&work,b"source")?;
+    compare(&data,field(&data,0,b"source"),&files,0)?;
+    if !std::file_manifest::verify(&folder,&files,true,33554432) {
+        eprint_bytes(b"different retained source\n"); return None;
+    }
+    logs(&root,&folder,&work,&data,&files,grouped)?;
+    let prior = doc(&work,b"prior")?;
+    aggregate(&data,0,&prior,b"[\"original\",\"carry\",\"payment\"]")?;
+    let calls = extension(&work,&data,false)?;
+    let earlier = b"[\"original\",\"carry\",\"payment\"]";
+    let members = array_offsets(&earlier,0)?;
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let name = string(&earlier,members[i])?;
+        let driver = field(&data,field(&data,0,&name),b"driver");
+        compare(&data,field(&data,driver,b"calls"),&calls,0)?;
+    }
+    if grouped {
+        let later = extension(&work,&data,true)?;
+        if !equal(&calls,&later) { eprint_bytes(b"different measured ranges\n"); return None; }
+        return std::bytes::copy(b"54\n");
+    }
+    std::bytes::copy(b"39\n")
+}
+
+pub fn command(mode: &[u8], root: &[u8], folder: &[u8], work: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    if equal(&mode,b"select-retained") { return archive(&root,&folder,&work); }
+    if !equal(&mode,b"select-entry") { return None; }
+    let rows = doc(&work,b"selector")?;
+    let hash = digest(&work,b"measure")?;
+    let mut meta: Vec<u8> = vec_new();
+    std::json_members::add(&mut meta,b"image_sha256",&hash,true)?;
+    let pin = std::json_members::object(&meta)?;
+    std::json_edit::disjoint_union(&rows,&pin)
+}

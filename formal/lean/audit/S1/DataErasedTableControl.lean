@@ -46,20 +46,27 @@ theorem both (h : Linked c z) (b : Budget) (op : Raw.Op) :
         · exact .link (.link (.link stack) saved)
         · exact .link (.link (.link (.block (.projected _) .nil)) (.cons (.link stack) saved))
 
+theorem playTable (h : Linked c z) (b : Budget) {x y : Raw.Op} (op : PairedPlan x y) :
+    Together (act machine b c x) (act machine b z (projectOp y)) := by
+  cases op with
+  | same => exact both h b _
+  | entered => exact play h b (.entered _)
+  | iteration => exact play h b (.iteration _)
+
 theorem presentTable (h : Linked c z) (tail : Chain k l) (p : Program) (b : Budget) (a : Advice)
     {x y : Stmt} {x' y' : Window} (pairing : Slice x' y')
-    (lock : locking y = locking x) (op : plan p a y = plan p a x) :
+    (lock : locking y = locking x) (op : PairedPlan (plan p a x) (plan p a y)) :
     Together (fetch machine p b a c k (some (x,x'))) (fetch machine (table p) b a z l (some (y,y'))) := by
   cases h with
   | link live saved =>
     cases live with
     | link stack =>
-      simp only [fetch,lock,planEq p a y,op]
+      simp only [fetch,lock,planEq p a y]
       split
       · exact .link (.link (.link stack) saved)
       split
       · exact .link (.link (.link (.block pairing tail)) saved)
-      · exact both (.link (.link (.block pairing tail)) saved) b _
+      · exact playTable (.link (.link (.block pairing tail)) saved) b op
 
 theorem nextTable (h : Linked c z) (p : Program) (b : Budget) (a : Advice) :
     Together (step machine p b a c) (step machine (table p) b a z) := by
@@ -70,6 +77,8 @@ theorem nextTable (h : Linked c z) (p : Program) (b : Budget) (a : Advice) :
       cases stack with
       | nil => exact .link (.link (.link .nil) saved)
       | loop x q first tail => exact phases (.link (.link (.loop _ _ _ tail)) saved) tail b a x q
+      | repeated x q first tail =>
+        exact projectedPhases (.link (.link (.repeated _ _ _ tail)) saved) tail b a x q
       | @block w other k l cursor tail =>
         simp only [step,dispatch]
         cases cursor with
@@ -78,7 +87,7 @@ theorem nextTable (h : Linked c z) (p : Program) (b : Budget) (a : Advice) :
           | none => exact .link (.link (.link tail) saved)
           | some pair =>
             obtain ⟨x,v⟩ := pair
-            exact presentTable (.link (.link (.block (.same _) tail)) saved) tail p b a (.same _) rfl rfl
+            exact presentTable (.link (.link (.block (.same _) tail)) saved) tail p b a (.same _) rfl (.same _)
         | projected =>
           rw [mapped]
           cases machine.fetch w with

@@ -152,6 +152,17 @@ fn sampled_dependency_paths_cover_distinct_declarers_and_omit_unrelated_branches
         all.insert(path.to_vec())
     });
     assert_eq!(all.len(), 6);
+    let mut prefix = vec!["app"];
+    let mut first = Vec::new();
+    assert!(!visit_paths(&graph, &counts, "leaf", &mut prefix, &mut |path| {
+        first.push(path.to_vec());
+        first.len() < 2
+    }));
+    assert_eq!(prefix, ["app"]);
+    assert_eq!(first, [
+        ["app", "east", "alpha", "leaf"],
+        ["app", "east", "beta", "leaf"],
+    ]);
     assert!(sample.iter().all(|p| all.contains(p)));
     let declarers: BTreeSet<_> = sample.iter().map(|path| path[path.len() - 2]).collect();
     assert_eq!(declarers, BTreeSet::from(["alpha", "beta", "gamma"]));

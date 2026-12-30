@@ -329,6 +329,10 @@ fn present(args: &[u8], key: &[u8]) -> bool {
 
 fn options() -> Option<Vec<u8>> uses alloc,env {
     let args = std::cli::arguments(2,32)?;
+    // Command substitution strips trailing newlines in path arguments.
+    for i in 0usize..args.len() {
+        if i >= args.len() || std::bytes::find(&args[i],b"\n",0) < args[i].len() { return None; }
+    }
     let data = std::cli_options::object(&args,b"packet records request lean-bin evidence build gmp out archive",
         b"retail observations policy")?;
     let fresh = present(&data,b"out");
@@ -350,8 +354,7 @@ fn options() -> Option<Vec<u8>> uses alloc,env {
 }
 
 fn profiles(file: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
-    let data = verified(&file,65536,b"c19793d68765b814fa35b90d1fb51636681a555cbaff4e7abbe796367717b8a0")?;
-    sorted_ascii(&data)
+    verified(&file,65536,b"c19793d68765b814fa35b90d1fb51636681a555cbaff4e7abbe796367717b8a0")
 }
 
 fn text(data: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
@@ -474,6 +477,70 @@ fn compare(folder: &[u8], work: &[u8], fresh: bool) -> Option<Vec<u8>> uses fs,a
     concat(&message,b"\n")
 }
 
+// Materialize only the authenticated model and object. In particular
+// never pass a compiler a pathname in the supplied evidence directory.
+fn stage(name: &[u8], pins: &[u8], build: &[u8], work: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let row = field(&pins,0,&name);
+    let model = string(&pins,field(&pins,row,b"model"))?;
+    let object_pin = string(&pins,field(&pins,row,b"object"))?;
+    let model_path = path(&build,b"armv9.c")?;
+    let object_path = path(&build,b"armv9.o")?;
+    let raw = verified(&model_path,536870912,&model)?;
+    let object_file = verified(&object_path,134217728,&object_pin)?;
+    let lib = path(&build,b"lib")?;
+    let dest = path(&work,b"input")?;
+    save(&work,b"model",&raw)?;
+    save(&dest,b"armv9.o",&object_file)?;
+    let runtime = field(&pins,0,b"runtime");
+    let files = member_offsets(&pins,runtime)?;
+    if files.len() != 12 { return None; }
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let key = string(&pins,files[i].key)?;
+        let pin = string(&pins,files[i].value)?;
+        let file = path(&lib,&key)?;
+        let bytes = verified(&file,1048576,&pin)?;
+        if equal(&key,b"rts.c") { save(&work,&key,&bytes)?; }
+        else { save(&dest,&key,&bytes)?; }
+    }
+    copy(b"ok")
+}
+
+fn manifest(name: &[u8], pins: &[u8], folder: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let files = std::file_tree::files(&folder,21,0)?;
+    if files.len() != 21 { return None; }
+    let mut inputs: Vec<u8> = vec_new();
+    let mut report: Vec<u8> = vec_new();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let path = path(&folder,&files[i])?;
+        let digest = match std::file_snapshot::digest(&path,536870912) {
+            Ok(d) => d, Err(_) => { return None; },
+        };
+        if equal(&files[i],b"sail-steps") { add(&mut report,b"exe",&digest.hash,true)?; }
+        else { add(&mut inputs,&files[i],&digest.hash,true)?; }
+    }
+    if report.len() == 0 { return None; }
+    let table = object(&inputs)?;
+    let row = field(&pins,0,&name);
+    add(&mut report,b"inputs",&table,false)?;
+    add_value(&mut report,b"model",&pins,field(&pins,row,b"model"))?;
+    let info = object(&report)?;
+    pretty(&info)
+}
+
+fn retail_report(dir: &[u8], original: &[u8], fresh: bool) -> Option<Vec<u8>> uses fs,alloc {
+    if fresh { save(&dir,b"report.json",&original)?; }
+    else {
+        let saved = read(&dir,b"report.json",1048576)?;
+        if !equal(&saved,&original) { return None; }
+    }
+    let data = sorted_ascii(&original)?;
+    let steps = encoded(&data,field(&data,0,b"steps"))?;
+    let size = encoded(&data,field(&data,0,b"packet_bytes"))?;
+    std::template::render_two(b"@0@ instructions and @1@ bytes matched\n",&steps,&size)
+}
+
 fn check_build(file: &[u8], policy: bool) -> Option<Vec<u8>> uses fs,alloc {
     if policy {
         return verified(&file,1048576,b"8efa184df05b070abc69620f8e47b7b657d7a5a0e9a17fe40ba57156d86cef06");
@@ -520,6 +587,21 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs {
         let work = path_argument(2)?;
         let folder = path_argument(3)?;
         return compare(&folder,&work,equal(&mode,b"fresh"));
+    }
+    if equal(&mode,b"saved") || equal(&mode,b"measured") {
+        let dir = path_argument(2)?;
+        let report = read_argument(3,1048576)?;
+        return retail_report(&dir,&report,equal(&mode,b"measured"));
+    }
+    if equal(&mode,b"stage") || equal(&mode,b"manifest") {
+        let name = path_argument(2)?;
+        if !equal(&name,b"integrated") && !equal(&name,b"constraint-policy") { return None; }
+        let file = path_argument(3)?;
+        let pins = profiles(&file)?;
+        let folder = path_argument(4)?;
+        if equal(&mode,b"manifest") { return manifest(&name,&pins,&folder); }
+        let work = path_argument(5)?;
+        return stage(&name,&pins,&folder,&work);
     }
     if equal(&mode,b"check-build") {
         let name = path_argument(2)?;

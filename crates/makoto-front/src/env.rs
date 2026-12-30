@@ -544,6 +544,9 @@ impl<'a> Env<'a> {
 
     fn collect_module(&mut self, m: ModId) {
         let mut example_k = 0u32;
+        // Share the written receiver and method names across this module's
+        // spec and implementation files. Trait methods belong to a separate namespace.
+        let mut inherent = BTreeMap::new();
         for (role, _file, tree) in self.files_of(m) {
             for item in &tree.items {
                 let src = Src { module: m, role, item, imp: None, instance: None };
@@ -625,7 +628,7 @@ impl<'a> Env<'a> {
                         self.traits.decls.push((src, t));
                         self.define(m, &t.name, Def::Trait(index));
                     }
-                    ItemKind::Impl(i) if self.v02() && i.generics.is_none() => self.collect_impl(m, role, item, i),
+                    ItemKind::Impl(i) if self.v02() && i.generics.is_none() => self.collect_impl(m, role, i, &mut inherent),
                     ItemKind::Trait(_) | ItemKind::Impl(_) => {
                         use makoto_syntax::codes::Unsupported as U;
                         let u = if matches!(item.kind, ItemKind::Trait(_)) { U::Traits } else { U::Methods };
@@ -640,10 +643,10 @@ impl<'a> Env<'a> {
     /// [0.2] An inherent `impl` block: each method becomes a function record (not a module
     /// item: methods are found through their type). A method declared in the spec file and
     /// implemented in the implementation file is paired by `Self` type name and method name.
-    fn collect_impl(&mut self, m: ModId, role: FileRole, _item: &'a Item, i: &'a ast::ImplItem) {
+    fn collect_impl(&mut self, m: ModId, role: FileRole, i: &'a ast::ImplItem, inherent: &mut BTreeMap<String, BTreeMap<&'a str, usize>>) {
         let k = self.impls.len();
         self.impls.push(ImplRec { module: m, role, imp: i, self_ty: Lazy::Todo });
-        let key = impl_key(i);
+        let mut methods = i.trait_ref.is_none().then(|| inherent.entry(impl_key(i)).or_default());
         for member in &i.items {
             let src = Src { module: m, role, item: member, imp: Some(k), instance: None };
             let ItemKind::Fn(f) = &member.kind else {
@@ -662,29 +665,23 @@ impl<'a> Env<'a> {
                 continue;
             };
             let is_decl = f.body.is_none();
-            if !is_decl && role == FileRole::Impl && i.trait_ref.is_none() {
-                let pair = self.method_of.iter().find_map(|(&fi, &ii)| {
-                    let rec = &self.fns[fi];
-                    (rec.module == m && rec.name == f.name.name && self.impls[ii].imp.trait_ref.is_none() && impl_key(self.impls[ii].imp) == key && rec.decl.is_some() && rec.imp.is_none())
-                        .then_some(fi)
-                });
-                if let Some(fi) = pair {
-                    self.fns[fi].imp = Some((src, f));
+            let idx = self.fns.len();
+            if let Some(methods) = methods.as_deref_mut() {
+                if let Some(&fi) = methods.get(f.name.name.as_str()) {
+                    let rec = &mut self.fns[fi];
+                    if !is_decl && role == FileRole::Impl && rec.decl.is_some() && rec.imp.is_none() {
+                        rec.imp = Some((src, f));
+                    } else {
+                        let prev = rec.head().1.name.span;
+                        self.push_diag(
+                            Diagnostic::error(codes::DUPLICATE_DEFINITION, f.name.span, format!("method `{}` is defined twice for `{}`", f.name.name, impl_key(i)))
+                                .with_label(prev, "first defined here"),
+                        );
+                    }
                     continue;
                 }
+                methods.insert(&f.name.name, idx);
             }
-            let dup = self.method_of.iter().find_map(|(&fi, &ii)| {
-                let rec = &self.fns[fi];
-                (rec.module == m && rec.name == f.name.name && self.impls[ii].imp.trait_ref.is_none() && impl_key(self.impls[ii].imp) == key).then(|| rec.head().1.name.span)
-            });
-            if let Some(prev) = dup.filter(|_| i.trait_ref.is_none()) {
-                self.push_diag(
-                    Diagnostic::error(codes::DUPLICATE_DEFINITION, f.name.span, format!("method `{}` is defined twice for `{key}`", f.name.name))
-                        .with_label(prev, "first defined here"),
-                );
-                continue;
-            }
-            let idx = self.fns.len();
             self.fns.push(FnRec {
                 module: m,
                 name: f.name.name.clone(),
@@ -699,8 +696,13 @@ impl<'a> Env<'a> {
     /// [0.2] Resolve each inherent `impl` block's `Self` type and index its methods.
     fn collect_methods(&mut self) {
         self.check_trait_declarations();
-        for k in 0..self.impls.len() {
-            let fns: Vec<usize> = self.method_of.iter().filter(|(_, &ii)| ii == k).map(|(&fi, _)| fi).collect();
+        // Preserve function-table order within each block. Trait defaults
+        // are added while processing their own block, after its explicit methods.
+        let mut explicit = vec![Vec::new(); self.impls.len()];
+        for (&fi, &k) in &self.method_of {
+            explicit[k].push(fi);
+        }
+        for (k, fns) in explicit.into_iter().enumerate() {
             if self.impls[k].imp.trait_ref.is_some() {
                 let id = if let ast::TypeKind::Int(i) = self.impls[k].imp.self_ty.kind {
                     let ty = crate::types::int_ty(i);

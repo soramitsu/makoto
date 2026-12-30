@@ -21,7 +21,7 @@ counterpart in 12 bytes across ten words of `record_batch`. Words 762 and
 796 and 894 change the assessment, credit and refusal registers. Words
 805 and 806 exchange the mixed path's two fee loads. The payment branch
 proves `s == c` before reusing the collected value. The [linked
-comparison](../../../../formal/native/reconciliation/payment_verify.py)
+comparison](../../../../formal/native/reconciliation/payment_verify.sh)
 checks every byte of both instruction sections and pins the Rust control.
 
 ## Apple M1 Ultra on 2026-12-18

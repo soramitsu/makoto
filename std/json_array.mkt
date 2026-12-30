@@ -216,6 +216,65 @@ pub fn subarray(doc: &[u8], pos: usize, start: usize, stop: usize) -> Option<Vec
     Some(out)
 }
 
+pub fn column(doc: &[u8], pos: usize, index: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let rows = array_offsets(&doc,pos)?;
+    let mut out: Vec<u8> = vec_new();
+    let opened = append(&mut out,b"[");
+    if !opened { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let at = rows[i];
+        if at >= doc.len() || doc[at] != 91 { return None; }
+        let first = std::json::item(&doc,at,index);
+        if first >= doc.len() { return None; }
+        let stop = end(&doc,first);
+        if first >= stop || stop > doc.len() { return None; }
+        if i != 0 {
+            let comma = append(&mut out,b",");
+            if !comma { return None; }
+        }
+        let saved = append(&mut out,&doc[first..stop]);
+        if !saved { return None; }
+    }
+    let closed = append(&mut out,b"]");
+    if !closed { return None; }
+    if out.len() < 2 || out.len() > doc.len()-pos { return None; }
+    Some(out)
+}
+
+pub fn lookup_column(doc: &[u8], pos: usize, index: usize, table: &[u8], values: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() || values >= table.len() { return None; }
+    let rows = array_offsets(&doc,pos)?;
+    let labels = array_offsets(&table,values)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut cursor = pos;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if row >= doc.len() || doc[row] != 91 { return None; }
+        let cell = std::json::item(&doc,row,index);
+        if cursor > cell || cell >= doc.len() { return None; }
+        let key = std::json_value::unsigned(&doc,cell)?;
+        if key >= labels.len() as u64 { return None; }
+        let at = key as usize;
+        if at >= labels.len() { return None; }
+        let start = labels[at];
+        let stop = end(&table,start);
+        if start >= stop || stop > table.len() { return None; }
+        let kept = append(&mut out,&doc[cursor..cell]);
+        if !kept { return None; }
+        let replaced = append(&mut out,&table[start..stop]);
+        if !replaced { return None; }
+        cursor = end(&doc,cell);
+    }
+    let limit = end(&doc,pos);
+    if cursor >= limit || limit > doc.len() { return None; }
+    let closed = append(&mut out,&doc[cursor..limit]);
+    if !closed || out.len() < 2 { return None; }
+    Some(out)
+}
+
 // Keep one cursor per input row. Repeatedly looking up item(i) from the
 // beginning of every row would take quadratic time on wide matrices.
 pub fn transpose(doc: &[u8], pos: usize) -> Option<Vec<u8>> {

@@ -1,13 +1,16 @@
 //! Offline provisioning from the installed arm64 macOS distribution and tool-owned sources.
-use crate::process::{cli_messages, command, io_error, lake_messages, run, search_path, Scratch};
+use crate::process::{
+    cli_messages, command, io_error, lake_messages, open_regular, read_sized, run, search_path,
+    Scratch,
+};
 use crate::{diagnostics, error};
 use makoto_base::{digest, to_canonical, Diagnostic, Diagnostics, Digest, DigestKind};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const DISTRIBUTION: &str = "22cee23aafb94c876e0949658fa38114f6d09650fe53572ceccbf0d0e191aeff";
@@ -156,14 +159,27 @@ impl Toolchain {
 }
 
 fn list_files(dir: &Path, root: &Path, files: &mut Vec<PathBuf>) -> Result<(), Diagnostic> {
-    for entry in fs::read_dir(dir).map_err(io_error)? {
-        let path = entry.map_err(io_error)?.path();
-        let meta = fs::symlink_metadata(&path).map_err(io_error)?;
-        if meta.is_dir() {
-            list_files(&path, root, files)?;
-        } else {
-            if !path.canonicalize().map_err(io_error)?.starts_with(root) || !path.is_file() {
-                return Err(error("W0011", "unexpected toolchain entry"));
+    let mut pending = vec![dir.to_owned()];
+    while let Some(dir) = pending.pop() {
+        if !dir.canonicalize().map_err(io_error)?.starts_with(root) {
+            return Err(error("W0011", "unexpected toolchain directory"));
+        }
+        for entry in fs::read_dir(dir).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            let kind = entry.file_type().map_err(io_error)?;
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !kind.is_file() {
+                if !kind.is_symlink() {
+                    return Err(error("W0011", "unexpected toolchain entry"));
+                }
+                let target = path.canonicalize().map_err(io_error)?;
+                if !target.starts_with(root) || !target.is_file() {
+                    return Err(error("W0011", "unexpected toolchain entry"));
+                }
             }
             files.push(path);
         }
@@ -171,79 +187,138 @@ fn list_files(dir: &Path, root: &Path, files: &mut Vec<PathBuf>) -> Result<(), D
     Ok(())
 }
 
-fn inventory(root: &Path, dirs: &[&str]) -> Result<BTreeMap<String, String>, Diagnostic> {
+// Record the original relative name, but open the resolved, contained target.
+// Never reuse a digest across measurements, even for unchanged timestamps.
+fn measure_file(root: &Path, path: &Path, buf: &mut [u8]) -> Result<(String, String), Diagnostic> {
+    let name = path
+        .strip_prefix(root)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(|| error("W0011", "invalid toolchain entry"))?;
+    let target = path.canonicalize().map_err(io_error)?;
+    if !target.starts_with(root) {
+        return Err(error("W0011", "unexpected toolchain entry"));
+    }
+    let (mut file, metadata) = open_regular(&target).map_err(io_error)?;
+    let mut remaining = metadata.len();
+    let mut hash = Sha256::new();
+    loop {
+        let n = match file.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => other.map_err(io_error)?,
+        };
+        if n == 0 {
+            break;
+        }
+        remaining = remaining
+            .checked_sub(n as u64)
+            .ok_or_else(|| error("W0011", "toolchain file grew while reading"))?;
+        hash.update(&buf[..n]);
+    }
+    if remaining != 0 {
+        return Err(error("W0011", "toolchain file shrank while reading"));
+    }
+    Ok((name.to_owned(), Digest(hash.finalize().into()).to_hex()))
+}
+
+fn inventory(root: &Path, dirs: &[&str]) -> Result<Vec<(String, String)>, Diagnostic> {
     let mut paths = Vec::new();
     for dir in dirs {
         list_files(&root.join(dir), root, &mut paths)?;
+    }
+    if paths.is_empty() {
+        return Ok(Vec::new());
     }
     let workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
         .min(6)
-        .min(paths.len())
-        .max(1);
+        .min(paths.len());
+    // Large library archives and tiny sidecars share the same queue. Sort
+    // only after all workers finish to keep the pinned order independent of IO.
+    let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let mut tasks = Vec::new();
-        for lane in 0..workers {
-            let paths = &paths;
-            tasks.push(
-                scope.spawn(move || -> Result<Vec<(String, String)>, Diagnostic> {
-                    let mut entries = Vec::new();
-                    for path in paths.iter().skip(lane).step_by(workers) {
-                        let name = path
-                            .strip_prefix(root)
-                            .ok()
-                            .and_then(Path::to_str)
-                            .ok_or_else(|| error("W0011", "invalid toolchain entry"))?;
-                        let mut hash = Sha256::new();
-                        io::copy(&mut fs::File::open(path).map_err(io_error)?, &mut hash)
-                            .map_err(io_error)?;
-                        entries.push((name.to_owned(), format!("{:x}", hash.finalize())));
-                    }
-                    Ok(entries)
-                }),
-            );
+        for _ in 0..workers {
+            tasks.push(scope.spawn(|| -> Result<Vec<_>, Diagnostic> {
+                let mut entries = Vec::new();
+                let mut buf = vec![0; 128 * 1024];
+                while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    entries.push(measure_file(root, path, &mut buf)?);
+                }
+                Ok(entries)
+            }));
         }
-        let mut sorted = BTreeMap::new();
+        let mut sorted = Vec::with_capacity(paths.len());
         for task in tasks {
             sorted.extend(
                 task.join()
                     .map_err(|_| error("W0002", "toolchain inventory interrupted"))??,
             );
         }
+        sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(sorted)
     })
 }
 
 fn tree_digest(dir: &Path) -> Result<Digest, Diagnostic> {
     let entries = inventory(dir, &[""])?;
-    let preimage =
-        to_canonical(&json!(entries)).map_err(|_| error("W0002", "invalid library inventory"))?;
+    let value = Value::Object(
+        entries
+            .into_iter()
+            .map(|(name, hash)| (name, Value::String(hash)))
+            .collect(),
+    );
+    let preimage = to_canonical(&value).map_err(|_| error("W0002", "invalid library inventory"))?;
     Ok(digest(DigestKind::Tool, preimage.as_bytes()))
+}
+
+// A previously published executable only needs a bounded comparison buffer.
+fn same_program(mut file: fs::File, bytes: &[u8]) -> io::Result<bool> {
+    let mut buf = vec![0; 128 * 1024];
+    for expected in bytes.chunks(buf.len()) {
+        let chunk = &mut buf[..expected.len()];
+        file.read_exact(chunk)?;
+        if chunk != expected {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut buf[..1])? == 0)
 }
 
 // Lake may relink build/bin during another verifier's provisioning. Use immutable,
 // content-named snapshots for the lifetime of this toolchain.
 fn freeze_program(build: &Path, name: &str) -> Result<(PathBuf, Digest), Diagnostic> {
     let source = build.join("build/bin").join(name);
-    let bytes = fs::read(&source).map_err(io_error)?;
+    let (file, metadata) = open_regular(&source).map_err(io_error)?;
+    let bytes = read_sized(file, metadata.len(), usize::MAX)?;
     let id = digest(DigestKind::Tool, &bytes);
     let dest = build.join("executables").join(id.to_hex()).join(name);
-    if dest.exists() {
-        if fs::read(&dest).map_err(io_error)? != bytes {
-            return Err(error("W0011", "compiled tool digest mismatch"));
+    match fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            let mismatch = || error("W0011", "compiled tool digest mismatch");
+            if !meta.is_file() || meta.len() != metadata.len() {
+                return Err(mismatch());
+            }
+            let (existing, opened) = open_regular(&dest).map_err(io_error)?;
+            if opened.len() != metadata.len()
+                || !same_program(existing, &bytes).map_err(io_error)?
+            {
+                return Err(mismatch());
+            }
         }
-    } else {
-        let parent = dest
-            .parent()
-            .ok_or_else(|| error("W0002", "missing tool directory"))?;
-        fs::create_dir_all(parent).map_err(io_error)?;
-        let stage = Scratch::new(parent)?;
-        let tmp = stage.path().join("tool");
-        fs::write(&tmp, bytes).map_err(io_error)?;
-        fs::set_permissions(&tmp, fs::metadata(source).map_err(io_error)?.permissions())
-            .map_err(io_error)?;
-        fs::rename(tmp, &dest).map_err(io_error)?;
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let parent = dest
+                .parent()
+                .ok_or_else(|| error("W0002", "missing tool directory"))?;
+            fs::create_dir_all(parent).map_err(io_error)?;
+            let stage = Scratch::new(parent)?;
+            let tmp = stage.path().join("tool");
+            fs::write(&tmp, bytes).map_err(io_error)?;
+            fs::set_permissions(&tmp, metadata.permissions()).map_err(io_error)?;
+            fs::rename(tmp, &dest).map_err(io_error)?;
+        }
+        Err(e) => return Err(io_error(e)),
     }
     Ok((dest, id))
 }
@@ -252,8 +327,14 @@ fn freeze_program(build: &Path, name: &str) -> Result<(PathBuf, Digest), Diagnos
 /// library and data directories, by relative path and content.
 fn kernel_inventory(root: &Path) -> Result<Digest, Diagnostic> {
     let files = inventory(root, &["bin", "include", "lib", "share"])?;
-    let preimage = to_canonical(&json!(files.into_iter().collect::<Vec<_>>()))
-        .map_err(|_| error("W0002", "invalid toolchain inventory"))?;
+    let value = Value::Array(
+        files
+            .into_iter()
+            .map(|(name, hash)| Value::Array(vec![Value::String(name), Value::String(hash)]))
+            .collect(),
+    );
+    let preimage =
+        to_canonical(&value).map_err(|_| error("W0002", "invalid toolchain inventory"))?;
     Ok(digest(DigestKind::Tool, preimage.as_bytes()))
 }
 

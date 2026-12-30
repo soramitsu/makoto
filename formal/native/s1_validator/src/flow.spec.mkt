@@ -14,23 +14,46 @@ pub fn instrument(before: &[u8], original: &[u8], observer: &[u8]) -> Option<Vec
 example instrument(b"{}",b"abc",b"def") admits None;
 example instrument(b"",b"",b"") forbids Some([]);
 
-/// Normalize both complete streams (11, 12), or change the selected
-/// join (0 through 6) or branch (7 through 10) for an independent replay.
+/// Normalize all three complete streams (11 to 13), or change the selected
+/// join (0 to 6), branch (7 to 10) nested verdict (14) or ordered Windows
+/// states (15) with changes to identity, flags and row count (16 to 19).
 pub fn rows(raw: &[u8], trial: usize) -> Option<Vec<u8>> uses alloc
-    ensures trial > 12 || raw.len() == 0 ==> result == None;
+    ensures trial > 19 || raw.len() == 0 ==> result == None;
 
 example rows(b"",0) admits None;
 example rows(b"null\n",1) admits None;
-example rows(b"null\n",13) forbids Some([]);
+example rows(b"null\n",13) admits None;
+example rows(b"null\n",20) forbids Some([]);
 
-/// Demand both positive reports or the exact mismatch chosen by this
+/// Demand all four positive reports or the exact mismatch chosen by this
 /// trial. The observer itself never receives the trial number.
 pub fn compare(log: &[u8], trial: usize, code: usize) -> Option<Vec<u8>> uses alloc
-    ensures trial > 11 ==> result == None;
+    ensures trial > 19 || (trial > 11 && trial < 14) || trial == 15 ==> result == None;
 
 example compare(b"join mismatch at 0/0",0,101) admits Some([]);
 example compare(b"join mismatch at 0/0",0,0) admits None;
 example compare(b"join mismatch at 0/0",1,101) admits None;
 example compare(b"join mismatch at 64/64",1,101) admits Some([]);
 example compare(b"join mismatch at branch 0/verdict: false",10,1) admits Some([]);
+example compare(b"join mismatch at nested 0/verdict",14,101) admits Some([]);
+example compare(b"join mismatch at nested 0/verdict",14,0) admits None;
 example compare(b"",12,0) forbids Some([]);
+example compare(b"join mismatch at windows mask/5/1",18,101) admits Some([]);
+example compare(b"join mismatch at windows length",19,0) admits None;
+example compare(b"join mismatch at windows mask/5/1",17,101) admits None;
+
+/// Insert the private block observer at the sole statement call.
+pub fn hook(original: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures original.len() == 0 ==> result == None;
+
+example hook(b"") admits None;
+example hook(b"another call") admits None;
+example hook(b"Some(state) => cur = self.stmt(s, state),Some(state) => cur = self.stmt(s, state),") admits None;
+example hook(b"") forbids Some([]);
+
+/// Require the exact unedited validator digest before replacing it.
+pub fn nested_source(before: &[u8], original: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures original.len() == 0 ==> result == None;
+
+example nested_source(b"{}", b"abc") admits None;
+example nested_source(b"", b"") forbids Some([]);

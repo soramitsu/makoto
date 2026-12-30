@@ -238,7 +238,8 @@ pub(crate) struct Machine<'p> {
     alloc_rng: crate::sched::SplitMix64,
     pub(crate) allocations: u64,
     pub(crate) layouts: crate::layout::Layouts,
-    pub(crate) world: World,
+    // All runs on an interpreter share the immutable input. Only the cursor advances.
+    pub(crate) world: &'p World,
     pub(crate) world_pos: crate::world::Cursor,
     // --- [0.2] tasks and cells.
     pub(crate) sched: Sched<'p>,
@@ -451,9 +452,9 @@ impl PlaceRef<'_> {
 }
 
 impl<'p> Machine<'p> {
-    #[cfg(test)]
     pub(crate) fn new(p: &'p Program, limits: Limits, check: bool, coverage: Option<&'p crate::ExecutionCoverage>) -> Self {
-        Self::with_options(p, limits, check, coverage, &RunOptions::default())
+        static DEFAULTS: std::sync::LazyLock<RunOptions> = std::sync::LazyLock::new(RunOptions::default);
+        Self::with_options(p, limits, check, coverage, &DEFAULTS)
     }
 
     pub(crate) fn with_options(
@@ -461,7 +462,7 @@ impl<'p> Machine<'p> {
         limits: Limits,
         check: bool,
         coverage: Option<&'p crate::ExecutionCoverage>,
-        options: &RunOptions,
+        options: &'p RunOptions,
     ) -> Self {
         let alloc_seed = match options.alloc_failure {
             AllocFailure::Seed(s) => s,
@@ -493,7 +494,7 @@ impl<'p> Machine<'p> {
             alloc_rng: crate::sched::SplitMix64::new(alloc_seed ^ 0xa110_c0de),
             allocations: 0,
             layouts: crate::layout::Layouts::default(),
-            world: options.world.clone(),
+            world: &options.world,
             world_pos: crate::world::Cursor::default(),
             sched: Sched::new(options.sched_seed),
             cur: TaskMeta::main(),
@@ -550,7 +551,7 @@ impl<'p> Machine<'p> {
     /// The caller has validated Core and checked the entire static call graph
     /// with `closed_test_assertions`. All other ghost code is erased.
     pub(crate) fn reduce_test(p: &'p Program, test: FnId, limits: Limits) -> Option<crate::TestReduction> {
-        let mut machine = Self::with_options(p, limits, false, None, &RunOptions::default());
+        let mut machine = Self::new(p, limits, false, None);
         machine.reduction = Some((test, BTreeMap::new()));
         let (Value::Unit, _) = machine.run_main(test, vec![]).ok()? else { return None };
         if !machine.rec.conformance.is_empty() || machine.rec.dropped != 0 || machine.allocations != 0 || machine.sched.spawned != 0 {

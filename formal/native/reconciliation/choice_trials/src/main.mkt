@@ -1,0 +1,66 @@
+mod fragments;
+mod observer;
+mod events;
+mod programs;
+mod premises;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"trials") { return events::trials(b"",false); }
+    if equal(&mode,b"verify") {
+        let observed = read_argument(2,4*1024*1024)?;
+        return events::trials(&observed,true);
+    }
+    if equal(&mode,b"loops") {
+        let k = std::decimal::argument(2,3)?;
+        let raw = read_argument(3,2097152)?;
+        let template = read_argument(4,65536)?;
+        return fragments::pair(&raw,k as usize,&template);
+    }
+    if equal(&mode,b"calls") {
+        let raw = read_argument(2,64*1024*1024)?;
+        let entries = std::json_text::compact(&raw)?;
+        return programs::calls(&entries);
+    }
+    if equal(&mode,b"bind") {
+        let k = std::decimal::argument(2,3)?;
+        let raw = read_argument(3,1048576)?;
+        let program = std::json_text::compact(&raw)?;
+        return programs::bind(&program,k as usize);
+    }
+    let raw_plan = read_argument(2,65536)?;
+    let id = std::sha256::hex(&raw_plan);
+    if !equal(&id,b"0366af50a353a1a42eab5fee0de20c57c068ef701ebf310a145d51601c8e75ba") {
+        return None;
+    }
+    let plan = std::json_text::compact(&raw_plan)?;
+    let raw = read_argument(3,16777216)?;
+    let doc = std::json_text::compact(&raw)?;
+    if equal(&mode,b"sites") { return programs::sites(&plan,&doc); }
+    if equal(&mode,b"alignment") || equal(&mode,b"premises") {
+        return premises::check(&plan,&doc,equal(&mode,b"alignment"));
+    }
+    if equal(&mode,b"driver") {
+        let model = read_argument(4,512*1024*1024)?;
+        let prelude = read_argument(5,65536)?;
+        let driver = read_argument(6,65536)?;
+        let wrapper = read_argument(7,65536)?;
+        let entry = read_argument(8,65536)?;
+        return observer::harness(&doc,&model,&prelude,&driver,&wrapper,&entry);
+    }
+    if equal(&mode,b"patch") {
+        let model = read_argument(4,512*1024*1024)?;
+        return premises::patch(&plan,&doc,&model);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid MOPS choice trial or evidence\n"); 1 },
+    }
+}

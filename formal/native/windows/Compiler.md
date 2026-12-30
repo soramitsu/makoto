@@ -121,8 +121,20 @@ Use Kamotsu and makotoc built together from this checkout.
 export KAMOTSU="$PWD/../../../target/debug/kamotsu"
 sh projection/test.sh
 sh core_sources/test.sh
-python3 -B -m unittest core_link_tests compare_tests refine_tests
+sh core_links/test.sh
+sh reader_plans/test.sh
+sh receipt_checks/test.sh
+REFINEMENT_LEAN=required sh refinement/test.sh
+python3 -B -m unittest compare_tests
 ```
+
+The [refinement checker](refinement/src/main.mkt) binds the selected
+provenance mode, executable, model files and ordered theorem dependencies.
+The portable controls cover all ten sample sets, the seven output chunk
+layouts and the pair sweep's two fallback cases. Setting
+`REFINEMENT_LEAN=required` also compiles and kernel-checks the runtime
+modules in a fresh directory and checks the 25 declarations in
+[CoreEffects](refinement/CoreEffects.lean.in).
 
 The [projection controls](projection_cases/src/main.mkt) apply ordered
 path edits to the [reader](projection_cases/reader-cases.json) and
@@ -162,8 +174,10 @@ The [Makoto planner](reader_plans/src/plan.mkt) checks proposed byte paths
 for depth, duplicate nodes and missing prefixes. It emits leaf batches,
 then joins their ranges and the singleton branches in byte order. Lean
 checks EOF at each branch and the coverage of all 256 next bytes.
-The [archive tests](core_link_tests.py) also check empty plans, reordered
-paths and branches at the first and last byte.
+The [archive tests](reader_plans/test.sh) also check empty plans and reordered
+paths. The [independent reader](core_links/src/batches.mkt) reconstructs
+each singleton and batch in the generated Lean terms, including branches
+at the first and last byte.
 The [native archive checker](reader_plans/src/main.mkt) requires a complete
 ordered batch transcript. It regenerates the 83 Lean sources and checks
 them and the toolchain pin before publishing a fresh archive. Run

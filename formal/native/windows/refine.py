@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from subprocess import check_output as emit_core, run as check_mutation
+from subprocess import run as check_mutation
 import sys
 import tempfile
 
@@ -95,12 +95,22 @@ def module_path(module):
     return HERE / f"{module}.lean"
 
 
+REFINEMENT = "windows/refinement"
+
+
 def check_model(report):
-    for module in MODEL:
-        name = f"{module}.lean"
-        digest = hashlib.sha256((HERE / name).read_bytes()).hexdigest()
-        if report.get("source_sha256", {}).get(name) != digest:
-            raise ValueError(f"{name} differs from the refinement report")
+    run_checker(REFINEMENT, ["model"], [encoded(report)], trailing=[HERE])
+
+
+def check_image(report, arch, name, binary, *, writer=False):
+    run_checker(REFINEMENT, ["writer" if writer else "entry", arch, name], [encoded(report), binary])
+
+
+def check_dependencies(label, log, *names):
+    try:
+        run_checker(REFINEMENT, ["transcript"], [encoded(dict(names=names, log=log))])
+    except ValueError as error:
+        raise ValueError(f"unexpected proof dependencies for {label}") from error
 
 
 def prepare_toolchain(directory):
@@ -177,9 +187,8 @@ def read_inputs(directory, jobs):
     def check(module):
         source = (HERE / f"{module}.lean").read_text(encoding="utf-8")
         log = compile_module(directory, module, source)
-        expected = [axioms(results[module])] if module in results else []
-        if log != expected:
-            raise ValueError(f"unexpected symbolic proof dependencies or output for {module}: {log}")
+        expected = [results[module]] if module in results else []
+        check_dependencies(module, log, *expected)
 
     for module in (*READ_MODEL, "PairExecution"):
         check(module)
@@ -212,25 +221,11 @@ def reference(kamotsu, name, core):
 
 
 def export_core(makotoc, directory, entries):
-    root = directory / "core"
-    root.mkdir()
-    env = dict(os.environ, PATH="", KAMOTSU_EVIDENCE_CACHE="off")
-    for writers, parent in ((False, HERE / "fixtures"), (True, ROOT / "examples")):
-        for name in receipt.core_plan(writers)["names"]:
-            package = parent / name
-            emitted = emit_core([makotoc.resolve(), "emit-core", package], cwd=package,
-                                env=env, stdin=subprocess.DEVNULL)
-            raw = run_checker(receipt.PROJECTION, ["--emitted", name], [encoded(entries), emitted])
-            (root / f"{name}.json").write_bytes(raw)
+    receipt.core_links("export", directory, entries, compiler=makotoc)
 
 
 def check_inventory(inputs, unsigned):
-    expected = {f"{name}.{suffix}" for name in FIXTURES for suffix in ("exe", "ofuda", "json")}
-    if not unsigned:
-        expected.add(receipt.MANIFEST)
-    files = list(inputs.iterdir())
-    if {p.name for p in files} != expected or any(p.is_symlink() or not p.is_file() for p in files):
-        raise ValueError("unexpected Windows input inventory for the selected provenance mode")
+    run_checker(REFINEMENT, ["local" if unsigned else "signed"], [], trailing=[inputs])
 
 
 def check_producer(args, inputs, arch):
@@ -332,8 +327,9 @@ def pair_sweep(argv):
     reference = None
     if args.report is not None:
         report = json.loads(args.report.read_bytes())
-        if report["architecture"] != args.arch or report["entries"]["pair"]["artifact"] != artifact:
-            raise ValueError("pair executable differs from the refinement report")
+        check_image(report, args.arch, "pair", binary)
+        if report["entries"]["pair"]["artifact"] != artifact:
+            raise ValueError("pair projection differs from the refinement report")
         check_model(report)
         if args.core_runner:
             reference = subprocess.check_output([args.core_runner.resolve(), "--suite", args.report.resolve()],
@@ -482,12 +478,6 @@ def check_reader_archive(directory, inputs, arch, origin, toolchain):
     raw = run_checker(READER, ["core", directory], [])
     digest = reader_archive(directory, arch, image, raw, entry, origin, toolchain=toolchain)
     return raw, entry["goals"], digest.decode()
-
-
-def reader_proofs(paths, bound):
-    request = encoded(dict(paths=paths, bound=bound))
-    modules = json.loads(run_checker(READER, ["plan"], [request]))
-    return modules["parts"], modules["proof"]
 
 
 def replay_reader(directory, arch, image, raw, bound, jobs, controls=False):

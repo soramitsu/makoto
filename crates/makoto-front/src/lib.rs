@@ -285,15 +285,17 @@ pub fn check_linked_package_with_carried_std(
     carried: &BTreeSet<String>,
 ) -> Result<FrontOutput, Diagnostics> {
     let mut diags = Diagnostics::new();
-    let loaded = match load::load(files, linked, profile, &mut diags) {
+    let mut loaded = match load::load(files, linked, profile, &mut diags) {
         Some(l) if !diags.has_errors() => l,
         _ => return Err(sorted(diags)),
     };
+    let source_map = std::mem::take(&mut loaded.source_map);
     let mut env = Env::with_origins(&loaded, profile, std_modules, legacy_modules);
     let parts = elaborate(&mut env);
     diags.extend(std::mem::take(&mut env.diags));
     let Some(parts) = parts.filter(|_| !diags.has_errors()) else { return Err(failure(diags)) };
-    let output = assemble(&mut env, &loaded, parts, options, carried);
+    let output = assemble_program(&mut env, &loaded, parts, options)
+        .and_then(|(program, parts)| finish(&mut env, &loaded, source_map, program, parts, options, carried));
     match output {
         Ok(out) => Ok(out),
         Err(d) => {
@@ -716,17 +718,6 @@ pub(crate) fn lower_02(files: &[(&str, &str)]) -> Result<Program, Diagnostics> {
     assemble_program(&mut env, &loaded, parts, &options).map(|(p, _)| p)
 }
 
-fn assemble(
-    env: &mut Env,
-    loaded: &load::Loaded,
-    parts: Parts,
-    options: &Options,
-    carried: &BTreeSet<String>,
-) -> Result<FrontOutput, Diagnostics> {
-    let (program, parts) = assemble_program(env, loaded, parts, options)?;
-    finish(env, loaded, program, parts, options, carried)
-}
-
 /// What `finish` needs of the elaborated parts after the program is built.
 struct Rest {
     charged: Vec<BTreeSet<Effect>>,
@@ -885,6 +876,7 @@ fn lapsed_check(d: &Diagnostic) -> Option<Diagnostic> {
 fn finish(
     env: &mut Env,
     loaded: &load::Loaded,
+    source_map: SourceMap,
     program: Program,
     parts: Rest,
     options: &Options,
@@ -1005,7 +997,7 @@ fn finish(
     let references = refs::collect(env, loaded);
     let surface = surface::Surface::collect(env, &program, &references);
     let trait_review = surface::review::digest_impls(env, &program, &surface);
-    let out = FrontOutput { program, surface, source_map: loaded.source_map.clone(), interfaces, public_without_contract, public_contracts, trait_review, effects, examples, references };
+    let out = FrontOutput { program, surface, source_map, interfaces, public_without_contract, public_contracts, trait_review, effects, examples, references };
     if let Some(granted) = &options.granted {
         let d = check_capabilities(&out, granted);
         if !d.is_empty() {

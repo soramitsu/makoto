@@ -126,6 +126,11 @@ impl Diagnostic {
 // Render controls visibly in terminal diagnostics, leaving stored text and
 // machine-readable fields untouched. Notes and messages can span lines.
 fn visible(text: &str, multiline: bool) -> Cow<'_, str> {
+    // A non-short-circuiting fold lets the compiler check bytes in parallel.
+    // All controls and non-ASCII text still take the scalar path below.
+    if text.as_bytes().iter().fold(true, |ok, byte| ok & (b' '..=b'~').contains(byte)) {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::new();
     let mut start = 0;
     for (i, ch) in text.char_indices() {
@@ -158,15 +163,30 @@ fn render_location(out: &mut String, sm: &SourceMap, span: Span, label: Option<&
     // Bound the excerpt, including the indent and underline, even when a
     // generated file contains a whole program on one line.
     const WIDTH: usize = 240;
-    let at = text.floor_char_boundary((span.lo as usize).saturating_sub(file.line_start(lc.line)));
-    let begin = if text.len() > WIDTH && text.chars().nth(WIDTH).is_some() {
-        text[..at].char_indices().rev().nth(WIDTH / 3 - 1).map_or(0, |(i, _)| i)
+    let start = file.line_start(lc.line);
+    let at = text.floor_char_boundary((span.lo as usize).saturating_sub(start));
+    let (begin, end) = if text.len() <= WIDTH {
+        (0, text.len())
+    } else if file.columns_are_bytes() {
+        let begin = at.saturating_sub(WIDTH / 3);
+        (begin, begin.saturating_add(WIDTH).min(text.len()))
     } else {
-        0
+        let begin = if text.chars().nth(WIDTH).is_some() {
+            text[..at].char_indices().rev().nth(WIDTH / 3 - 1).map_or(0, |(i, _)| i)
+        } else {
+            0
+        };
+        let end = text[begin..].char_indices().nth(WIDTH).map_or(text.len(), |(i, _)| begin + i);
+        (begin, end)
     };
-    let end = text[begin..].char_indices().nth(WIDTH).map_or(text.len(), |(i, _)| begin + i);
-    let hi = text.floor_char_boundary((span.hi as usize).saturating_sub(file.line_start(lc.line)));
-    let stop = if file.line_col(span.hi).line == lc.line { hi.clamp(at, end) } else { at };
+    let hi = (span.hi as usize).saturating_sub(start);
+    // Only an end past the visible line needs a second lookup to distinguish
+    // its terminator (or EOF) from a different line.
+    let stop = if hi <= text.len() || file.line_col(span.hi).line == lc.line {
+        text.floor_char_boundary(hi).clamp(at, end)
+    } else {
+        at
+    };
     let left = visible(&text[begin..at], false);
     let marked = visible(&text[at..stop], false);
     let right = visible(&text[stop..end], false);
@@ -177,7 +197,9 @@ fn render_location(out: &mut String, sm: &SourceMap, span: Span, label: Option<&
     let indent = usize::from(begin > 0) + left.chars().count();
     let width = marked.chars().count().max(1);
     writeln!(out, " {:pad$} |\n {gutter} | {prefix}{left}{marked}{right}{suffix}", "").unwrap();
-    write!(out, " {:pad$} | {:indent$}{:^<width$}", "", "", "").unwrap();
+    write!(out, " {:pad$} | ", "").unwrap();
+    out.extend(std::iter::repeat_n(' ', indent));
+    out.extend(std::iter::repeat_n('^', width));
     if let Some(l) = label {
         write!(out, " {}", visible(l, false)).unwrap();
     }
@@ -242,6 +264,36 @@ impl Diagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_excerpts_preserve_clipping_and_multiline_carets() {
+        let mut sm = SourceMap::new();
+        let id = sm.add("ascii.mkt", format!("{}\r\n{}\r\nlast", "a".repeat(240), "b".repeat(320)));
+        let render = |lo, hi| Diagnostic::error("E1", Span::new(id, lo, hi), "bad").render(&sm);
+        assert!(render(160, 240).contains(&format!(" | {}\n", "a".repeat(240))));
+        let clipped = render(342, 562);
+        assert!(clipped.contains(&format!(" | …{}…\n", "b".repeat(240))));
+        assert!(clipped.ends_with(&format!(" | {}{}\n", " ".repeat(81), "^".repeat(160))));
+        assert!(render(560, 563).ends_with("^^\n")); // LF of the CRLF
+        assert!(render(560, 564).ends_with(" ^\n")); // next line
+        assert!(render(564, u32::MAX).ends_with("^^^^\n"));
+    }
+
+    #[test]
+    fn printable_ascii_filter_never_passes_a_control_byte() {
+        for byte in 0..=127u8 {
+            let ch = char::from(byte);
+            let text = format!("{}{}~", " ".repeat(80), ch);
+            for multiline in [false, true] {
+                let expected = if ch.is_control() && !(multiline && matches!(ch, '\n' | '\t')) {
+                    format!("{}{}~", " ".repeat(80), ch.escape_default())
+                } else {
+                    text.clone()
+                };
+                assert_eq!(visible(&text, multiline), expected);
+            }
+        }
+    }
 
     #[test]
     fn bounded_excerpt_preserves_unicode_positions_and_caret() {

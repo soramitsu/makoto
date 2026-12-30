@@ -1,5 +1,7 @@
 // Rebuild execution programs with stable first-use identifiers. Expressions
 // are shared across both sides, but neither side is derived from the other.
+mod pnext;
+mod search_lean;
 use std::byte_pool::Pool;
 use std::byte_pool::pool;
 use std::byte_pool::size;
@@ -492,6 +494,29 @@ fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
     let raw = read_argument(2, 128 * 1024 * 1024)?;
     let doc = compact(&raw)?;
     if equal(&mode, b"search") { return search(&doc); }
+    if std::bytes::starts_with(&mode,b"search-") {
+        let digest = std::sha256::hex(&raw);
+        if !equal(&digest,b"e079bec52f88716436bac1c12a9e5acc27f86fd4f1b59175e61962b4e133cfd0") {
+            return None;
+        }
+        let request = read_argument(3,128*1024*1024)?;
+        if equal(&mode,b"search-edits") {
+            let c = read_argument(4,2*1024*1024)?;
+            return pnext::edits(&doc,&request,&c);
+        }
+        let data = compact(&request)?;
+        if equal(&mode,b"search-driver") { return pnext::driver(&doc,&data); }
+        if equal(&mode,b"search-inventory") { return pnext::inventory(&doc,&data); }
+        let source = read_argument(4,2*1024*1024)?;
+        if equal(&mode,b"search-sail") || equal(&mode,b"search-c") {
+            return pnext::body(&doc,&source,&data,equal(&mode,b"search-c"));
+        }
+        if equal(&mode,b"search-bind") {
+            let emitted = search(&data)?;
+            return search_lean::bind(&doc,&source,&emitted);
+        }
+        return None;
+    }
     let template = read_argument(3, 1024*1024)?;
     if equal(&mode, b"bindings") { return bindings(&doc, &template); }
     if equal(&mode, b"programs") { return rows_module(&doc, &template); }

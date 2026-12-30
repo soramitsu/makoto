@@ -1,13 +1,13 @@
 # ARM64 qualification and its Lean dependencies
 
-The qualification target is a **particular linked Darwin ARM64 Mach-O image** and its corresponding canonical Norito Core and source Ofuda. The drivers rebuild the image and run the certificate verifier before admitting machine evidence. The new Makoto source checker can discharge source obligations. The machine-level proof families below still have their own models, proof formats and checkers. [Checked-build driver](../formal/native/norito.py) · [Release driver](../formal/native/release/verify.sh)
+The qualification target is a **particular linked Darwin ARM64 Mach-O image** and its corresponding canonical Norito Core and source Ofuda. The drivers rebuild the image and run the certificate verifier before admitting machine evidence. The new Makoto source checker can discharge source obligations. The machine-level proof families below still have their own models, proof formats and checkers. [Checked-build driver](../formal/native/norito.sh) · [Release driver](../formal/native/release/verify.sh)
 
 | Qualification work | Checker and retained evidence |
 | --- | --- |
 | Core entry results and effects | Two symbolic interpreters translate Core and decoded ARM64 instructions to a Lean proposition. The per-entry module checks the specified ABI domain, applicable return paths and observed results. Ordinary obligations use kernel proofs. Bit-vector obligations use a restricted reflected assertion and independently replay the generated DIMACS and LRAT proof. Both paths run `leanchecker`. `core-results.json` records Core, code and obligation digests, method and dependencies. [Entry driver](../formal/native/core_verify.py) · [Axiom audit](../formal/native/core_axioms.lean.inc) · [LRAT replay](../formal/native/rup_check/src/main.mkt) |
-| Whole-image control, stack, effects and checked faults | The image decoder and specialized Python lifters instantiate Lean models for control transfers, stack preservation, fault rendering, and algorithm-specific return or memory effects. The checked-build suite combines entry evidence with models for CRC, SHA, Unicode, frames, collections and the entry adapter. `coverage.json` names the entry, admitted domain, dependencies and gaps. [Suite](../formal/native/native_suite.py) · [Control-flow model](../formal/native/Flow.lean) · [Fault verifier](../formal/native/faults/verify.sh) |
+| Whole-image control, stack, effects and checked faults | The image decoder and specialized Python lifters instantiate Lean models for control transfers, stack preservation, fault rendering, and algorithm-specific return or memory effects. The checked-build suite combines entry evidence with models for CRC, SHA, Unicode, frames, collections and the entry adapter. `coverage.json` names the entry, admitted domain, dependencies and gaps. [Suite](../formal/native/checked_workers/) · [Control-flow model](../formal/native/Flow.lean) · [Fault verifier](../formal/native/faults/verify.sh) |
 | Native A2 objects | Makoto checks the source prerequisites and binds the exact bundle to the image, Core and Ofuda. Kamotsu verifies the source first. Saniwa regenerates goals from checked observations and replays each Lean proof. Some families still use Python for symbolic observations. The Makoto rank checker derives a separate A2 bundle from linked transfers, using independent Flow observations. [Native A2 driver](../formal/native/saniwa/verify.sh) · [Bundle reader](../formal/native/saniwa/evidence_bundle/README.md) · [Saniwa harness](../crates/saniwa/examples/norito_native.rs) · [Release call graph](../formal/native/release/call_graph.sh) |
-| Release composition | The release checker rebuilds with release code generation and verifies its own image and entry domains. The composition driver replays the source certificate, derives transfers from linked bytes, aggregates per-site domain and reachability evidence and records callee and import assumptions. Its outputs include `release.json`, `composition.json`, `calls.json` and `imports.json`. [Release verifier](../formal/native/release/verify.sh) · [Composition driver](../formal/native/release/composition.py) |
+| Release composition | The release checker rebuilds with release code generation and verifies its own image and entry domains. The composition driver replays the source certificate, derives transfers from linked bytes, aggregates per-site domain and reachability evidence and records callee and import assumptions. Its outputs include `release.json`, `composition.json`, `calls.json` and `imports.json`. [Release verifier](../formal/native/release/verify.sh) · [Composition driver](../formal/native/release/composition.sh) |
 | Progress and normal returns | The progress driver checks finite execution for linked scalar, SHA, CRC and UTF-8 routines and records which Core entries still need full termination proofs. A separate checker proves preservation of saved stack canaries and takes each epilogue through its normal branch under the Darwin ABI. [Entry progress](../formal/native/release/library_progress.sh) · [Stack guards](../formal/native/release/guard_package.sh) |
 | Timed executable | The benchmark executable is a separately linked input. The verifier checks the specialized String frame encoder, preflight, prefix writes and hardware CRC on that executable and binds the result to its image and timing log. Library entry evidence alone cannot identify those instructions. [Benchmark verifier](../formal/native/release/benchmark.sh) · [Reproduction commands](../formal/native/README.md) |
 
@@ -163,12 +163,13 @@ programs remain outside this qualification.
 
 ## Linked wide division helpers
 
-The [Darwin replay](../formal/native/wide_division_arm.py) checks two linked
+The [Darwin replay](../formal/native/wide_division_arm/check.sh) checks two linked
 test libraries, including all 202 unsigned and 218 signed instructions.
 The [word equations](../formal/lean/audit/WideDivisionArm.lean) cover the
 operand tests, both correction steps, sign conversion and both stored
 results. Lean checks the decoded path expressions and their mathematical
-results. The Python decoder, transfer semantics, ABI and memory layout
+results. The [Makoto decoder](../formal/native/wide_division_arm/src/machine.mkt),
+transfer semantics, ABI and memory layout
 remain trusted. The signed fault theorem assumes the caller applies the
 specified check. Neither a general compiler proof nor a timing guarantee
 follows from this audit.
@@ -346,7 +347,7 @@ execution mode and the measured image.
 
 The [Sail 0.19 build](../formal/native/reconciliation/regenerated-sail.md)
 then regenerated `armv9.c` at Arm revision `329d5009` without changing
-either input or output. The matching [handler replay](../formal/native/reconciliation/regenerated_handlers.py)
+either input or output. The matching [handler replay](../formal/native/reconciliation/sail_handlers/README.md)
 recovered the same decoder, instruction, branch and memory proof inputs.
 It checked the 1,036 clauses, 971 instruction sites, 1,455 paths and
 1,683 managed scalar and bitvector scratch slots. The archival C output
@@ -821,7 +822,7 @@ Signed Norito `00df9543` generated Core `f578fa16…ba6c79b`. Independent source
 
 | Property | Checked coverage |
 | --- | --- |
-| Normal execution and memory effects | Every entry has a finite-execution proof on its stated domain. Independent replay reproduced 155 effect rows across 11 proof families and all three generated routine contracts. [Native effect replay](../formal/native/release/normal_effects.py) |
+| Normal execution and memory effects | Every entry has a finite-execution proof on its stated domain. Independent replay reproduced 155 effect rows across 11 proof families and all three generated routine contracts. [Native effect replay](../formal/native/release/normal_effects.sh) |
 | Call continuations | The linked register, stack depth and caller/callee instruction records cover all 274 returns, 189 internal calls and six tail calls. There are 83 paired saves and 139 paired loads of the incoming X30. Each uses the exact eight bytes starting at entry SP minus eight. The isolation proof accounts for all 726 indirect store PCs and all 87 fixed-size argument windows at 81 calls. Six calls may write through two arguments. The SHA-256 and SHA-512 compressor proofs follow 2,945 and 4,801 execution steps respectively. [Saved-slot proof](../formal/native/release/link_slot_memory_package.sh) [Register invariant](../formal/native/release/link_marks/src/main.mkt) · [Byte memory](../formal/native/release/return_sites/src/main.mkt) · [Continuations](../formal/native/release/return_sites.sh) |
 | Store operands | The kernel checked the decoded address, source registers, width, and writeback against independent LLVM disassembly for all 1,614 stores, including 707 paired stores. The byte-memory model defines each written byte. The linked trace checker derives the integer-register destinations and stack-pointer adjustment for each fetched store. Five operand mutations change the predicted byte, address or writeback. [Decoder and comparison](../formal/native/release/return_sites/) · [Linked store steps](../formal/native/release/linked_store_step.lean.inc) |
 | Portable native entries | Saniwa independently replayed 85 objects for this optimized image. These cover 22 base entries, 33 guards, four width and alignment entries, 16 inlined loops, four SHA padding helpers, four tail calls and two stateful encoder callers. For the tail calls, the proof checks the computed argument, the other registers including X8 and X30, the stack pointer, memory and destination PC against the signed Core. A separate 99-object bundle covers the call graph. The checked library has 18 base entries. [Portable entry generator](../formal/native/portable_goals/src/main.mkt) · [Tail-call translation](../formal/native/saniwa/tail_goals.sh) |

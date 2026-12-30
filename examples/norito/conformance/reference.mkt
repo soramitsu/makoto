@@ -1,0 +1,202 @@
+// The independent Norito control runs twice. First export the Iroha corpus
+// as TSV, then check the codec's decimal replies against the same cases.
+mod reference_frames;
+mod reference_decode;
+mod reference_literals;
+
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::parse_u64;
+use std::decimal::digits;
+
+fn hex(data: &[u8]) uses io {
+    let alphabet = b"0123456789abcdef";
+    let mut pair = [0u8; 2];
+    for i in 0usize..data.len() {
+        pair[0] = alphabet[(data[i] >> 4) as usize];
+        pair[1] = alphabet[(data[i] & 15) as usize];
+        print_bytes(&pair);
+    }
+}
+
+fn reply(line: &[u8], encoded: bool, received: &mut Vec<u8>) -> bool uses alloc {
+    if !encoded { return equal(&line, b"true"); }
+    if !starts_with(&line, b"true ") { return false; }
+    let mut i = 5usize;
+    while i < line.len()
+        decreases line.len() - i
+    {
+        if line[i] == 32 || line[i] == 9 {
+            i += 1;
+        } else {
+            let start = i;
+            while i < line.len() && line[i] != 32 && line[i] != 9
+                decreases line.len() - i
+            { i += 1; }
+            let n = match parse_u64(&line[start..i]) {
+                Some(value) => value,
+                None => { return false; }
+            };
+            if n > 255 || received.len() >= 512 { return false; }
+            assert vec_try_reserve(&mut received, 1);
+            vec_push(&mut received, n as u8);
+        }
+    }
+    received.len() != 0
+}
+
+fn read_reply(encoded: bool, received: &mut Vec<u8>) -> bool uses alloc, io {
+    // The driver uses a 512-byte buffer. Allow a space and three digits
+    // per byte, plus the status and an optional carriage return.
+    let mut line = [0u8; 2053];
+    let mut n = 0usize;
+    for i in 0usize..2054 {
+        let c = match read_byte() { Some(b) => b, None => 10u8 };
+        if c == 10 {
+            if n > 0 && line[n - 1] == 13 { n -= 1; }
+            return reply(&line[0..n], encoded, &mut received);
+        }
+        if n == line.len() { return false; }
+        line[n] = c;
+        n += 1;
+    }
+    false
+}
+
+fn frame(index: usize, verify: bool) -> bool uses alloc, io {
+    let mut fields: Vec<u8> = vec_new();
+    let mut expected: Vec<u8> = vec_new();
+    reference_frames::vector(index, &mut fields, &mut expected);
+    // kind, argument, requested layout, archived alignment, schema name
+    let mut start = 0usize;
+    for i in 0usize..3 {
+        let stop = find(&fields, b"\t", start);
+        assert stop < fields.len();
+        start = stop + 1;
+    }
+    let end = find(&fields, b"\t", start);
+    assert end < fields.len();
+    let align = match parse_u64(&fields[start..end]) {
+        Some(n) => n as usize,
+        None => { return false; }
+    };
+    let valid = index < 102;
+    if reference_decode::accepts(index, &fields[end+1..fields.len()], align, &expected) != valid {
+        return false;
+    }
+    if verify {
+        let mut received: Vec<u8> = vec_new();
+        if !read_reply(valid, &mut received) { return false; }
+        if !valid { return true; }
+        return equal(&received, &expected)
+            && reference_decode::accepts(index, &fields[end+1..fields.len()], align, &received);
+    }
+    print_bytes(&fields);
+    print_str("\t");
+    hex(&expected);
+    println();
+    true
+}
+
+fn literal(index: usize, verify: bool) -> bool uses alloc, io {
+    let mut tag: Vec<u8> = vec_new();
+    let mut body: Vec<u8> = vec_new();
+    let mut text: Vec<u8> = vec_new();
+    reference_literals::vector(index, &mut tag, &mut body, &mut text);
+    let formatted = index < 10;
+    let valid = formatted && body.len() > 0;
+    if reference_literals::accepts(&tag, &text) != valid { return false; }
+    if verify {
+        let mut received: Vec<u8> = vec_new();
+        if !read_reply(formatted, &mut received) { return false; }
+        if !formatted { return true; }
+        if !equal(&received, &text) || reference_literals::accepts(&tag, &received) != valid {
+            return false;
+        }
+        return equal(&received[tag.len()+1..received.len()-5], &body);
+    }
+    if formatted { print_str("literal\t"); }
+    else { print_str("bad_literal\t"); }
+    hex(&tag);
+    print_str("\t");
+    hex(&body);
+    print_str("\t");
+    hex(&text);
+    println();
+    true
+}
+
+fn main() -> u8 uses env, alloc, io {
+    let mut action = [0u8; 8];
+    let n = os_arg(1, &mut action);
+    let verify = n == 6 && equal(&action[0..6], b"verify");
+    let vectors = n == 7 && equal(&action[0..7], b"vectors");
+    if (!verify && !vectors) || os_arg(2, &mut action) != -2 {
+        eprint_bytes(b"usage: reference vectors|verify\n");
+        return 2;
+    }
+    for i in 0usize..142 {
+        let ok = if i < 120 { frame(i, verify) } else { literal(i - 120, verify) };
+        if !ok {
+            eprint_bytes(b"Norito conformance mismatch at index ");
+            let label = match digits(i as u64) {
+                Some(v) => v,
+                None => { return 1; }
+            };
+            eprint_bytes(&label);
+            eprint_bytes(b"\n");
+            return 1;
+        }
+    }
+    if verify {
+        if read_byte() != None {
+            eprint_bytes(b"unexpected Norito output\n");
+            return 1;
+        }
+        print_str("102 byte-identical typed frames decoded both ways, 18 shared binary rejections, ");
+        print_str("10 byte-identical text literals, 13 shared literal rejections");
+        println();
+    }
+    0
+}
+
+#[test]
+fn response_limits() uses alloc {
+    let mut bytes: Vec<u8> = vec_new();
+    assert reply(b"true", false, &mut bytes);
+    assert !reply(b"true 1", false, &mut bytes);
+    assert !reply(b"true", true, &mut bytes);
+    assert !reply(b"false 0", true, &mut bytes);
+    assert !reply(b"true 256", true, &mut bytes);
+    assert !reply(b"true -1", true, &mut bytes);
+    assert !reply(b"true xyz", true, &mut bytes);
+    assert reply(b"true 0 255", true, &mut bytes);
+    assert equal(&bytes, b"\0\xff");
+}
+
+// Feed the same decoder a valid frame of the declared type at each
+// rejection site. A reader that just reports the expected status must fail.
+fn replacement(source: usize, first: usize, last: usize, name: &[u8], align: usize) uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    let mut input: Vec<u8> = vec_new();
+    reference_frames::vector(source, &mut fields, &mut input);
+    for index in first..last {
+        assert reference_decode::accepts(index, &name, align, &input);
+    }
+    for end in 0usize..input.len() {
+        assert !reference_decode::accepts(source, &name, align, &input[0..end]);
+    }
+}
+
+#[test]
+fn rejection_controls() uses alloc {
+    replacement(12, 102, 113, b"u16", 2);
+    replacement(39, 113, 114, b"u128", 16);
+    replacement(33, 114, 115, b"core::num::nonzero::NonZero<u16>", 2);
+    replacement(3, 115, 116, b"bool", 1);
+    replacement(49, 116, 120, b"alloc::string::String", 8);
+    assert reference_literals::accepts(b"x", b"x:6#01FE");
+    assert !reference_literals::accepts(b"x", b"x:6#+1FE");
+    assert !reference_literals::accepts(b"x", b"x:6#01fe");
+}

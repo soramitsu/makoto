@@ -12,11 +12,6 @@ from pathlib import Path
 import re
 
 if __package__:
-    from . import nofold_helpers
-else:
-    import nofold_helpers
-
-if __package__:
     from . import decode_bodies, decode_syntax, execute_bodies
     from . import vector_sail
 else:
@@ -53,7 +48,7 @@ class Body:
 
 
 def programs(rows, meta, targets):
-    mode = "nofold" if nofold_helpers.enabled() else "bodies"
+    mode = "nofold" if decode_bodies.nofold_active() else "bodies"
     helpers = Path(__file__).with_name("scratch_programs") / "signatures.json"
     data = (decode_bodies.canonical(rows), decode_bodies.canonical(meta), helpers.read_bytes(),
             decode_bodies.canonical(targets))
@@ -259,10 +254,7 @@ def check_model(model, bodies, routines, tables, requests, *, spans=None, contro
         check(expected == observed, "different execution branch coverage")
     cells = Counter(t for slots, _ in meta.values() for t in slots.values())
     decoded, executed = histories("coverage", [*dec.values(), *ex.values()], sites, calls)
-    expected_cells = {"I": 1194, "B": 489}
-    if nofold_helpers.enabled():
-        check(digest(model) == nofold_helpers.MODEL, "wrong scratch control")
-        expected_cells = {"I": 1214, "B": 509}
+    expected_cells = decode_bodies.scratch_cells(model)
     check(cells == expected_cells, "different managed cell counts")
     report = {
         "model_sha256": digest(model),

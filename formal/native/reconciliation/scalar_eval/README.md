@@ -67,4 +67,4 @@ fixture had SHA-256
 Its projections for 122 of the selected functions matched. Two saturation
 projections differed and the reader rejected an address calculation
 and two logical operations. The full archive replay still requires
-the [pinned policy model](../integrated_policy.py) and original packets.
+the [pinned policy model](../constraint_guards/README.md) and original packets.

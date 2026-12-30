@@ -93,8 +93,8 @@ def compile_parts(directory, pool, parts):
 
 def conclude(directory, case, module, size):
     title, code = render_pair("conclude", case, size=size)
-    if refine.compile_module(directory, module + "All", code) != [refine.axioms(qualified(module, title))]:
-        raise ValueError(f"unexpected pair control dependencies for {case}")
+    log = refine.compile_module(directory, module + "All", code)
+    refine.check_dependencies(case, log, qualified(module, title))
     return title
 
 
@@ -139,8 +139,8 @@ def verify_cases(directory, controls):
     if refine.compile_module(directory, "PairCoverage", writers.source("PairCoverage")):
         raise ValueError("unexpected proof output from PairCoverage")
     code = coverage_source(controls)
-    if refine.compile_module(directory, "PairAll", code) != [refine.axioms("pair_all")]:
-        raise ValueError("unexpected combined pair proof dependencies")
+    log = refine.compile_module(directory, "PairAll", code)
+    refine.check_dependencies("combined pair", log, "pair_all")
     controls["pair_all"] = "pair_all"
 
 
@@ -217,8 +217,8 @@ def prove_errors(directory, arch, binary, case, size):
     title, parsed, code = error_sources(module, arch, binary, case, size)
     if refine.compile_module(directory, module + "Parsed", parsed):
         raise ValueError(f"unexpected parsed image output for {case}")
-    if refine.compile_module(directory, module + "Fatal", code) != [refine.axioms(title)]:
-        raise ValueError(f"unexpected read error proof dependencies for {case}")
+    log = refine.compile_module(directory, module + "Fatal", code)
+    refine.check_dependencies(case, log, title)
     return title
 
 
@@ -245,8 +245,8 @@ def prove_controls(directory, arch, inputs, entries):
     if refine.compile_module(directory, "ControlRun", writers.source("ControlRun")):
         raise ValueError("unexpected proof output from ControlRun")
     code = workspace_source(entries["workspace_alloc"]["frames"])
-    if refine.compile_module(directory, "WorkspaceAll", code) != [refine.axioms("workspace_all")]:
-        raise ValueError("unexpected workspace allocation proof dependencies")
+    log = refine.compile_module(directory, "WorkspaceAll", code)
+    refine.check_dependencies("workspace allocation", log, "workspace_all")
     controls = {"workspace": "workspace_all"}
     for module in (*refine.READ_MODEL, "RegisterUpdates", "ReadControl"):
         if refine.compile_module(directory, module, writers.source(module)):
@@ -304,8 +304,7 @@ def run(args, directory):
     inputs = {}
     for name in INPUTS:
         binary = (args.inputs / f"{name}.exe").read_bytes()
-        if receipt.digest("artifact", binary) != report["entries"][name]["artifact"]:
-            raise ValueError(f"changed executable for {name}")
+        refine.check_image(report, args.arch, name, binary)
         receipt.parse_image(binary, args.arch)
         inputs[name] = binary
 

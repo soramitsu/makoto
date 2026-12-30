@@ -35,7 +35,66 @@ JSON
 "$check" plan . >plan
 jq -e '(.parallel|length)==13 and (.serial|length)==38 and
        (.parallel | map(select(.[0]=="scalars"))) ==
-       [["scalars","scalar_progress",["$imagefile","$corefile","$stage/scalars","$scalar_replay"],{}]]' plan >/dev/null
+       [["scalars","scalars/scalar-progress.json","scalar_progress",["$image","$raw","$stage/scalars","$scalar_replay"]]]' plan >/dev/null
+
+# Exercise the native argv and report handoff on all 51 slots. Stage
+# names with spaces and an optional replay argument remain single argv.
+stage="$PWD/temporary proofs"
+printf %s "$stage" >stage
+mkdir "$stage"
+: >replay
+"$check" prepare . >prepared
+cmp prepared plan
+"$check" parallel . 6 >command
+printf 'scalar_progress\0./image\0./core\0%s\0' "$stage/scalars" >expected
+cmp expected command
+printf '%s' "$PWD/replay archive" >replay
+printf '{"leaves":["payload::get_prefix"]}' >catalog
+reject prepare
+mkdir -p 'replay archive/payload-get_prefix'
+: >'replay archive/payload-get_prefix/ScalarProgress.lean'
+"$check" prepare . >prepared
+cmp prepared plan
+"$check" parallel . 6 >command
+printf '%s\0%s\0' --replay "$PWD/replay archive" >>expected
+cmp expected command
+for change in '.[3][2]="not_a_driver"' '.[2][1]="../out.json"' '.[1][3]=[]' '.[2][3][1]="a\u0000b"'; do
+    jq "$change" "$here/schedule.json" >schedule
+    reject plan
+done
+cp "$here/schedule.json" schedule
+jq -r '.parallel[],.serial[] | select(.[1]!="") | .[1]' plan >receipts
+while read -r file; do
+    mkdir -p "$stage/${file%/*}"
+    printf '{}' >"$stage/$file"
+done <receipts
+printf '{"entries":{"sha2::compress":{"pc":23},"second":{}}}' >"$stage/sha/stream-bounds.json"
+printf '{"entries":{"second":{},"first":{}}}' >"$stage/sha/sha-entry-progress.json"
+printf '{"entries":{"wide":{}}}' >"$stage/sha512-digest/sha512-digest-progress.json"
+printf '{"entry":"last"}' >"$stage/sha512-final/sha512-final-progress.json"
+printf '{"entry":"small"}' >"$stage/sha/finalize-progress.json"
+printf '{"proof_directory":"proofs-run"}' >"$stage/guard-package/guards.json"
+for phase in parallel serial; do
+    jq -r --arg key "$phase" '.[$key]|keys[]' plan >jobs
+    while read -r i; do
+        "$check" "$phase" . "$i" >"command-$phase-$i"
+        test -s "command-$phase-$i"
+    done <jobs
+done
+test "$(cat compressor)" = '{"pc":23}'
+test "$(cat utf8-only)" = '["simdutf8::valid_utf8"]'
+test "$(cat available)" = '["first","last","second","sha2::compress","small","wide"]'
+tr '\0' '\n' <command-serial-37 | grep -Fx "$stage/guard-package/proofs-run/update" >/dev/null
+printf '{}' >containers
+printf '{}' >sha_tests
+printf '{"proof_directory":"proofs-run/../other"}' >"$stage/guard-package/guards.json"
+reject collect
+printf '{"proof_directory":"proofs-run"}' >"$stage/guard-package/guards.json"
+"$check" collect . >jobs-checked
+jq -e 'length==38 and .sha.entries["sha2::compress"].pc==23' jobs-checked >/dev/null
+jq -e 'keys == ["flow","frames","linked","pairs","physical","registers","typed"]' observations >/dev/null
+echo 'Checked 51 command bindings, scalar replay preflight, guard directories and all report handoffs'
+
 sha=$(hash image)
 cat >'with space' <<JSON
 {"image_sha256":"$sha","entries":{"payload::valid_utf8":{"address":10,"max_instructions_including_ret":17}}}
@@ -97,6 +156,63 @@ jq -n --arg hash "$sha" '
 cp complete observations
 "$check" fresh . >report
 jq -e '.return_addresses.saves==2 and .failure_exclusion.words==42' report >/dev/null
+
+# Exercise the launcher with synthetic worker boundaries. Preserve the
+# actual native command planner and full joined receipt validation.
+(
+    export TEST_PROGRESS="$PWD"
+    mkdir -p driver/progress_index sha_wrappers
+    cp "$here/../library_progress.sh" driver/
+    cp "$here"/{rules,schedule}.json driver/progress_index/
+    jq '.fns += [{"name":{"module":"sha2","name":"compress"}}]' core >demo-core
+    jq '.functions += [[60]]' index >demo-index
+    jq '. += [[4,60,16,4]]' ranges >demo-ranges
+    jq '.sha.entries["sha2::compress"]={pc:60,instructions_including_ret:12} |
+        .sha_entries.entries={} | .sha512_digest.entries={}' full >demo-full
+    jq '.flow.entries=6 | .frames.entries=6 | .registers.routines+=[6]' complete >demo-guards
+    jq -r '.parallel[],.serial[] | select(.[1]!="") | "\(.[0]) \(.[1])"' plan >outputs
+    while IFS=' ' read -r name file; do
+        if [ -z "$file" ]; then continue; fi
+        case "$name" in
+            @guard_run) printf '{"proof_directory":"proofs-run"}' ;;
+            @*) jq --arg k "${name#@}" '.[$k]' demo-guards ;;
+            *) jq --arg k "$name" '.[$k]' demo-full ;;
+        esac >"$stage/$file"
+    done <outputs
+    cat >reader <<'EOF'
+#!/bin/sh
+cat "$TEST_PROGRESS/demo-$1"
+EOF
+    cat >worker <<'EOF'
+#!/bin/sh
+set -eu
+printf '%s\n' "${0##*/}" >>"$TEST_PROGRESS/executed"
+if [ "${STOP_JOB:-}" = "${0##*/}" ]; then exit 1; fi
+if [ "${0##*/}" = array_read_progress.sh ]; then
+    for path in "$@"; do
+        case "$path" in
+            */proofs-*/array-read) cp -R "$TEST_PROGRESS/temporary proofs/." "${path%/*}/" ;;
+        esac
+    done
+fi
+printf '{}\n'
+EOF
+    chmod +x reader worker
+    jq -r '.parallel[],.serial[] | .[2]' plan | sort -u >tools
+    while read -r tool; do ln -s ../worker "driver/$tool.sh"; done <tools
+    ln -s ../worker sha_wrappers/check.sh
+    export MAKOTO_IMAGE_READER="$PWD/reader" MAKOTO_PROGRESS_INDEX="$check" PYTHON="$PWD/worker"
+    bash driver/library_progress.sh image demo-core 'release outputs' >/dev/null
+    test "$(wc -l <executed)" -eq 51
+    target=$(jq -er '.proof_directory' 'release outputs/progress.json')
+    cmp 'release outputs/progress.json' "release outputs/$target/progress.json"
+    jq -e '.core_entries_with_full_progress==5 and .return_addresses.entries==6' 'release outputs/progress.json' >/dev/null
+    for fail in fields.sh return_sites.sh; do
+        if STOP_JOB=$fail bash driver/library_progress.sh image demo-core failed >/dev/null 2>&1; then exit 1; fi
+        test -z "$(ls -A failed)"
+    done
+)
+
 for change in '.flow.entries=4' '.linked.guarded_entries=1' '.pairs.save=4' '.frames.tail_calls=1' \
               '.physical.image_sha256="wrong"' '.registers.routines=[]'; do
     jq "$change" complete >observations

@@ -41,7 +41,7 @@ fi
 mkdir "$work/ready"
 : >"$work/protected"
 if [[ -f $work/guard-reports ]]; then
-    "${PYTHON:-python3}" -IB "$release/composition.py" --index-guards "$work" "$base" >"$work/protected"
+    MAKOTO_GUARD_INVENTORY=$guard bash "$release/guard_inventory/replay.sh" index "$work" "$base" >"$work/protected"
 fi
 mkdir -p "$4"
 out=$(cd "$4" && pwd -P)

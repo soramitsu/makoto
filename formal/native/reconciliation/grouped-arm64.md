@@ -225,7 +225,7 @@ do
     --kind "$kind" --proof "$work/proofs/$kind" --sail "$sail" \
     --cadical "$LEAN_BIN/cadical" > "$work/$kind.json"
 done
-"$py" -OB "$d/vector_caller_isa.py" --image "$e/niuepay-vector/chain/measure" \
+"$py" -OB "$d/vector_caller.py" --isa --image "$e/niuepay-vector/chain/measure" \
   --kind chain --proof "$work/proofs/caller" --sail "$sail" \
   --cadical "$LEAN_BIN/cadical" > "$work/caller.json"
 ```
@@ -296,7 +296,7 @@ semantics and the exact byte identities checked by the harness.
 11,393 named fields across 68 Sail clauses per driver. The check includes
 199 direct edges, 400 memory operands, addressing modes, aliases and flag
 writes. It rejects twenty changes below the byte identity check.
-[Instruction comparison](vector_isa.py) and [caller comparison](vector_caller_isa.py)
+[Instruction comparison](vector_isa.py) and [caller comparison](vector_checks/src/caller_isa.mkt)
 compare independent effects to AArch64 SLEIGH p-code. The grouped code
 also has 31,184 Unicorn single steps per driver. In the CNF check a
 64-bit unsigned quotient is an arbitrary bit vector shared only by

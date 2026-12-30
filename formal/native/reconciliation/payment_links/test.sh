@@ -164,6 +164,7 @@ done
 printf '%s' '{"timing":{"wall_passes":18,"unique_blocks":18}}' >single
 expect true faster single
 for pair in '36 36 true' '36 35 false' '35 35 false' '0 0 false'; do
+    # shellcheck disable=SC2086
     set -- $pair
     printf '{"timing":{"wall_passes":18,"unique_blocks":18},"paired_timing":{"wall_passes":%s,"unique_blocks":%s}}' \
         "$2" "$1" >paired
@@ -187,3 +188,92 @@ reject 'reused reference timings' blocks reference
 printf '%s' '[[],[]]' >empty
 reject 'incomplete matched comparison' blocks empty
 echo 'Checked three payment schedules, Rust calls, release identities and paired clocks.'
+
+
+# Assemble a complete report from privately generated observer records. The
+# Rust calls above use the same eight relocations as the measured study.
+study() { "$bin" "study-$1" payment-first work; }
+decline() {
+    if study "$1" >out; then
+        echo "accepted changed study-$1" >&2
+        exit 1
+    fi
+    test ! -s out
+}
+digest() { shasum -a 256 "$1" | cut -d' ' -f1; }
+bytes_of() { od -An -v -tx1 "$1" | tr -d ' \n'; }
+mkdir -p work/tools work/chain work/slices
+echo compiler >work/tools/kamotsu
+echo backend >work/tools/makotoc
+zero body 3956
+zero caller 1124
+zero bridge 308
+old=$(digest before)
+new=$(digest after)
+kernel=$(digest body)
+printf '{"tools":{"kamotsu":"%s","makotoc":"%s"},"images":{"valid-first":"%s","payment-first":"%s"}}' \
+    "$(digest work/tools/kamotsu)" "$(digest work/tools/makotoc)" "$old" "$new" >work/study.json
+expect valid-first study-tools payment-first work
+mv work/tools/makotoc saved
+ln -s ../../saved work/tools/makotoc
+decline tools
+rm work/tools/makotoc
+echo changed >work/tools/makotoc
+decline tools
+mv saved work/tools/makotoc
+printf '{"report":{"batch":"%s","images":{"chain":"%s","slices":"%s"}}}' "$kernel" "$old" "$old" >work/previous
+printf '{"report":{"batch":"%s","images":{"chain":"%s","slices":"%s"}}}' "$kernel" "$new" "$new" >work/observed
+echo '{"repeat":false,"direct":false,"compare":false}' >work/options
+expect "[\"caller\",\"$old\",\"$kernel\",544]" study-previous payment-first work
+expect "[\"caller\",\"$new\",\"$kernel\",544]" study-current payment-first work
+for kind in chain slices; do
+    cp before "work/$kind/previous.measure"
+    cp after "work/$kind/current.measure"
+    printf '[[8,"%s"]]' "$(bytes_of before)" >"work/$kind/previous.code"
+    printf '[[8,"%s"],[100,"%s"]]' "$(bytes_of after)" "$(bytes_of body)" >"work/$kind/current.code"
+    printf '{"image_sha256":"%s","function_sha256":"%s"}' "$new" "$kernel" >"work/$kind/relink"
+done
+study body >work/body
+cmp work/body body
+for key in release goals core_row replay shared_core lean previous.controls current.controls; do
+    echo '{}' >"work/$key"
+done
+echo "{\"delta_core\":\"sha256:$old\"}" >work/induction
+expect "sha256:$old" study-delta payment-first work
+printf '{"batch":{"sha256":"%s","frame_bytes":544,"paths":{"0":{"1":1}}},"lrat":{"paths":1},"controls":[]}' \
+    "$kernel" >work/symbolic
+echo '{"frame_bytes":160}' >work/current.project
+cp work/current.project work/previous.project
+printf '[1,2,3,80,"%s","%s"]' "$(bytes_of caller)" "$(bytes_of bridge)" >work/previous.packet
+sed 's/,80,/,4,/' work/previous.packet >work/current.packet
+study report >received
+grep -Fq '"stack_bytes": 880' received
+grep -Fq '"rust_edits": [' received
+if command -v jq >/dev/null; then
+    jq -e '.caller.stack_bytes == 880 and (.links.chain.rust_edits | length) == 8' received >/dev/null
+fi
+corrupt() {
+    cp "work/$2" saved
+    sed "$3" saved >"work/$2"
+    decline "$1"
+    mv saved "work/$2"
+}
+corrupt previous previous "s/$old/$new/"
+corrupt current observed "s/$new/$old/"
+corrupt body observed "s/$kernel/$old/"
+corrupt delta induction 's/sha256/other/'
+corrupt report symbolic 's/544/543/'
+corrupt report symbolic 's/"paths":1/"paths":0/'
+corrupt report current.project 's/160/152/'
+corrupt report current.packet 's/,4,/,5,/'
+corrupt report previous.packet 's/0000/1000/'
+corrupt report chain/relink "s/$kernel/$old/"
+cp work/body saved
+: >work/body
+decline report
+mv saved work/body
+corrupt report shared_core 'd'
+corrupt report options 's/direct/other/'
+echo changed >work/slices/current.measure
+decline report
+echo 'Checked payment study tool pins, body, caller, path counts and relink bindings.'

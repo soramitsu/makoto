@@ -6,7 +6,7 @@ messages, including two repositories and a path containing spaces.
 It tests source ownership, transcript order, executable bits,
 raw path ordering and failure cases. It does not sign commits.
 
-The [Norito host](../../norito.py) passes the original source proof
+The [composition index](../composition_index.sh) passes the original source proof
 receipt, image entry counts and independent Core comparison to the
 [Makoto checker](src/main.mkt). The image reader resolves both entry
 tables against the same immutable library. The source binding checks the

@@ -149,18 +149,8 @@ fn formatted(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
 pub fn publish(packet: &[u8], binding: &[u8], protected: &[u8], core: &[u8], manifest: &[u8],
                relative: &[u8], dir: &[u8]) -> Option<Vec<u8>> {
     if packet.len() == 0 || binding.len() == 0 || relative.len() == 0 || dir.len() == 0 { return None; }
-    let result_rows = checked(&packet)?;
-    if std::json::count(&result_rows,0)? != 3 { return None; }
-    let calls = encoded(&result_rows,item(&result_rows,0,0))?;
-    let imports = encoded(&result_rows,item(&result_rows,0,1))?;
-    let report = encoded(&result_rows,item(&result_rows,0,2))?;
-    let first = formatted(&calls)?;
-    let second = formatted(&imports)?;
-    let expected_calls = string(&report,field(&report,0,b"call_inventory_sha256"))?;
-    let expected_imports = string(&report,field(&report,0,b"import_inventory_sha256"))?;
-    let h1 = hex(&first);
-    let h2 = hex(&second);
-    if !equal(&h1,&expected_calls) || !equal(&h2,&expected_imports) { return None; }
+    let files = inventories(&packet)?;
+    let report = copy(&files.report)?;
     let mut updates: Vec<u8> = vec_new();
     let doc = checked(&binding)?;
     add(&mut updates,b"source_binding",&doc,false)?;
@@ -179,8 +169,91 @@ pub fn publish(packet: &[u8], binding: &[u8], protected: &[u8], core: &[u8], man
     let changes = object(&updates)?;
     let combined = std::json_members::overlay(&report,&changes)?;
     let result_file = formatted(&combined)?;
-    write(&dir,b"calls.json",&first)?;
-    write(&dir,b"imports.json",&second)?;
+    write(&dir,b"calls.json",&files.calls)?;
+    write(&dir,b"imports.json",&files.imports)?;
     write(&dir,b"composition.json",&result_file)?;
+    Some(combined)
+}
+
+struct Inventories {
+    report: Vec<u8>,
+    calls: Vec<u8>,
+    imports: Vec<u8>,
+}
+
+fn inventories(packet: &[u8]) -> Option<Inventories> uses alloc {
+    let result_rows = checked(&packet)?;
+    if std::json::count(&result_rows,0)? != 3 { return None; }
+    let calls = encoded(&result_rows,item(&result_rows,0,0))?;
+    let imports = encoded(&result_rows,item(&result_rows,0,1))?;
+    let report = encoded(&result_rows,item(&result_rows,0,2))?;
+    let first = formatted(&calls)?;
+    let second = formatted(&imports)?;
+    let expected_calls = string(&report,field(&report,0,b"call_inventory_sha256"))?;
+    let expected_imports = string(&report,field(&report,0,b"import_inventory_sha256"))?;
+    let h1 = hex(&first);
+    let h2 = hex(&second);
+    if !equal(&h1,&expected_calls) || !equal(&h2,&expected_imports) { return None; }
+    Some(Inventories { report:report, calls:first, imports:second })
+}
+
+pub fn regenerated(mapping: &[u8], dir: &[u8]) -> Option<Vec<u8>> {
+    if mapping.len() == 0 || dir.len() == 0 { return None; }
+    let files = checked(&mapping)?;
+    let names = families()?;
+    let required = std::bytes::concat(&names,b" source")?;
+    if !inventory(&files,0,&required)? { return None; }
+    let keys = split_ranges(&names,b" ")?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let a = keys[i].start;
+        let b = keys[i].end;
+        if a >= b || b > names.len() { return None; }
+        let key = copy(&names[a..b])?;
+        let relative = string(&files,field(&files,0,&key))?;
+        if !std::path::is_normal_relative(&relative) { return None; }
+        let file = join(&dir,&relative)?;
+        let raw = match std::file_snapshot::read(&file,134217728) {
+            Ok(data) => data, Err(_) => { return None; },
+        };
+        let report = checked(&raw)?;
+        add(&mut fields,&key,&report,false)?;
+    }
+    object(&fields)
+}
+
+pub fn fresh(packet: &[u8], binding: &[u8], build: &[u8], ofuda: &[u8], before: &[u8],
+             leaf: &[u8], dir: &[u8]) -> Option<Vec<u8>> {
+    if packet.len() == 0 || leaf.len() <= 7 || dir.len() == 0 { return None; }
+    if !std::bytes::starts_with(&leaf,b"proofs-") || find(&leaf,b"/",0) < leaf.len() { return None; }
+    let files = inventories(&packet)?;
+    let report = copy(&files.report)?;
+    let link = checked(&build)?;
+    let identity = string(&report,field(&report,0,b"image_sha256"))?;
+    let image = string(&link,field(&link,0,b"image_sha256"))?;
+    if !equal(&identity,&image) { return None; }
+    let linked = std::json_members::overlay(&link,b"{\"lowering\":\"release\"}")?;
+    let cert = checked(&ofuda)?;
+    let source = checked(&binding)?;
+    let rules = sorted_ascii(&before)?;
+    let rendered = std::json_text::spaced(&rules)?;
+    let rule_id = hex(&rendered);
+    let mut updates: Vec<u8> = vec_new();
+    add(&mut updates,b"source_binding",&source,false)?;
+    add(&mut updates,b"build",&linked,false)?;
+    add_value(&mut updates,b"source_obligations",&cert,field(&cert,0,b"summary"))?;
+    add(&mut updates,b"rules_sha256",&rule_id,true)?;
+    add(&mut updates,b"proof_directory",&leaf,true)?;
+    let extra = object(&updates)?;
+    let combined = std::json_members::overlay(&report,&extra)?;
+    let receipt = formatted(&combined)?;
+    let inputs = formatted(&rules)?;
+    let built = formatted(&linked)?;
+    write(&dir,b"calls.json",&files.calls)?;
+    write(&dir,b"imports.json",&files.imports)?;
+    write(&dir,b"verification-sources.json",&inputs)?;
+    write(&dir,b"build/build.json",&built)?;
+    write(&dir,b"composition.json",&receipt)?;
     Some(combined)
 }

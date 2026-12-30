@@ -51,13 +51,7 @@ run() {
     "${CC:-cc}" "$@" -o "$tmp/program"
     "$tmp/program"
 }
-cp "$here/maintainer/standard-closure.mkt" "$tmp/main.mkt"
-for suffix in mkt spec.mkt; do
-    cp "$here/tools/files.$suffix" "$here/tools/digest.$suffix" "$here/tools/standard.$suffix" "$here/src/lex.$suffix" "$tmp/"
-done
-sh "$here/input.sh" "$tmp" files digest lex standard > "$tmp/input"
-"$bin/makoto-seed" < "$tmp/input" > "$tmp/tool.c"
-"${CC:-cc}" -std=c11 -Werror=return-type -Werror=incompatible-pointer-types "$tmp/tool.c" -o "$tmp/check"
+sh "$here/maintainer/build-closure-reader.sh" "$bin" "$tmp"
 "$tmp/check" list > "$tmp/list"
 
 # Control for multi-line examples, primitive receivers and false counts

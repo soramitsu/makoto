@@ -1,0 +1,90 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode_ascii;
+use std::bytes::equal;
+use std::little_endian::load64;
+use std::source_text::replace_first;
+use std::source_text::replace_unique;
+
+fn recipes(out: &mut Writer, plan: &[u8], doc: &[u8], compiled: bool) -> Option<()> uses alloc {
+    let at = if compiled { field(&plan,0,b"compiled") } else { field(&plan,0,b"source") };
+    let edits = array_offsets(&plan,at)?;
+    if edits.len() != 2 { return None; }
+    let source = item(&doc,0,if compiled { 1usize } else { 0usize });
+    for i in 0usize..2 {
+        if i >= edits.len() { return None; }
+        let e = edits[i];
+        let name = string(&plan,item(&plan,e,0))?;
+        let body = string(&doc,field(&doc,source,&name))?;
+        let before = string(&plan,item(&plan,e,1))?;
+        let after = string(&plan,item(&plan,e,2))?;
+        if equal(&before,&after) { return None; }
+        let changed = if compiled {
+            if before.len() != after.len() { return None; }
+            replace_first(&body,&before,&after)?
+        } else {
+            replace_unique(&body,&before,&after)?
+        };
+        let json = encode_ascii(&changed)?;
+        if compiled || i != 0 { put(&mut out,b","); }
+        if compiled { put(&mut out,b"[true,"); } else { put(&mut out,b"[false,"); }
+        put_json(&mut out,&plan,item(&plan,e,0))?;
+        put(&mut out,b",");
+        put(&mut out,&json);
+        put(&mut out,b",");
+        put_json(&mut out,&plan,item(&plan,e,3))?;
+        put(&mut out,b"]");
+    }
+    Some(())
+}
+
+pub fn edits(plan: &[u8], doc: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    recipes(&mut out,&plan,&doc,false)?;
+    recipes(&mut out,&plan,&doc,true)?;
+    put(&mut out,b"]");
+    let bytes = finish(out)?;
+    if bytes.len() <= 2 { return None; }
+    Some(bytes)
+}
+
+pub fn mismatch(plan: &[u8], doc: &[u8], expected: &[u8], index: usize) -> Option<Vec<u8>> {
+    let indices = array_offsets(&plan,field(&plan,0,b"post"))?;
+    let names = array_offsets(&doc,0)?;
+    if indices.len() != 5 || index >= indices.len() || names.len() != 127 ||
+       expected.len() != 127*192*272 { return None; }
+    let j = unsigned(&plan,indices[index])? as usize;
+    if j >= 34 || j >= names.len() { return None; }
+    let start = j*192*272+j*8;
+    if start > expected.len() || expected.len()-start < 8 { return None; }
+    let before = load64(&expected,start);
+    let after = before ^ 1u64;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&doc,names[j])?;
+    put(&mut out,b",0,[[");
+    number(&mut out,j as u64);
+    put(&mut out,b",\"0x");
+    hexadecimal(&mut out,before,0);
+    put(&mut out,b"\",\"0x");
+    hexadecimal(&mut out,after,0);
+    put(&mut out,b"\"]]]\n");
+    put(&mut out,&expected[0..start]);
+    let byte = [expected[start] ^ 1u8];
+    put(&mut out,&byte);
+    put(&mut out,&expected[start+1..expected.len()]);
+    let bytes = finish(out)?;
+    if bytes.len() <= expected.len() { return None; }
+    Some(bytes)
+}

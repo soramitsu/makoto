@@ -151,16 +151,8 @@ pub(super) fn run(
     let check = |body: &str, tuned: bool, calibrate: bool| {
         let mut text = source.to_owned();
         text.replace_range(span.lo as usize..span.hi as usize, body);
-        let files = root.snapshot.paths().map(|name| {
-            let bytes = if name == path {
-                text.as_bytes()
-            } else {
-                root.snapshot.get(name).expect("snapshot member")
-            };
-            (name.to_owned(), bytes.to_vec())
-        });
-        let snapshot =
-            Snapshot::from_files(files, None).map_err(|_| "invalid candidate snapshot")?;
+        let snapshot = super::candidate_snapshot(&root.snapshot, [(path.clone(), text.into_bytes())])
+            .map_err(|_| "invalid candidate snapshot")?;
         let mut trial = graph.clone();
         trial.nodes.get_mut(&trial.root).unwrap().snapshot = snapshot.clone();
         let pkg = frozen::compile(&ctx.root, trial).map_err(|_| "candidate did not compile")?;

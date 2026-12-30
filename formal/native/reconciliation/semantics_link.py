@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import dispatch_audit as audit
-import integrated_policy
+from integrated_build import Policy
 import operand_proofs as proof
 import semantics_ir as ir
 import terminal_boot
@@ -35,7 +35,7 @@ def decode_inputs(packet, arm, integrated):
     files.update(shared)
     old.update(record["logs"])
     check(len(files)==230 and files.keys()==old.keys(),"different base proof closure")
-    model,_,_,rules = integrated_policy.inputs(packet,arm)
+    model,_,_,rules = Policy.inputs(packet,arm)
     src = audit.read_source(packet/"inputs/new/arm-v9.4-a")
     gen = audit.read_generated(model)
     stats = audit.paired("compare",src,gen)
@@ -53,7 +53,7 @@ def decode_inputs(packet, arm, integrated):
         new[name] = (HERE/(name+".lean")).read_text()
     check(len(new)==19,"wrong composed proof count")
     summary = dict(terminal=terminal_boot.CALLS,integrated=proof.STAGES["policy"]["report"],
-        policy_model=integrated_policy.MODEL,policy_replies=rules,groups=stats["groups"],
+        policy_model=Policy.MODEL,policy_replies=rules,groups=stats["groups"],
         clauses=3939,terminals=30,inner=3909,it_preconditions=24,calls=11235,targets=2573,
         raw_dispatch_modules=len(fresh),parents={k:digest(v.encode()) for k,v in files.items()})
     return files,old,new,summary

@@ -8,8 +8,9 @@ first mention of each instruction determines its place within the first
 ready batch. Later batches follow the order in which their prerequisites
 finish. Missing edges and cycles leave the proof open.
 
-The [host](../acyclic_progress.py) supplies the independently observed
-successors and argument proposition. Lean checks each generated step
+The [instruction observer](../progress_audit/) supplies the independently
+observed successors. The literal and frame drivers bind the corresponding
+argument propositions. Lean checks each generated step
 against the linked words. The [byte scan model](../scan_bytes.lean.inc)
 accounts for the loop. The argument module is checked with `leanchecker`
 and the SAT witness is replayed independently.

@@ -16,7 +16,6 @@ from tempfile import TemporaryDirectory
 import regenerated_binding
 import regenerated_tokens
 import top_control
-import top_correction
 
 HERE = Path(__file__).resolve().parent
 check, pin = regenerated_tokens.check, regenerated_tokens
@@ -204,14 +203,10 @@ def extract(packet):
     programs,_ = top_control.lower_all(s,c)
     files["TopWrappers"],_ = top_control.module(programs)
     spans = top_control.c_index(model)
-    key = "z"+top_correction.NAME
-    derived, patch = top_correction.emission(model,spans[key])
-    fixed = {}
-    for name in top_control.PROCS:
-        code = top_correction.replace(c[name]) if name == top_correction.NAME else c[name]
-        fixed[name],_ = top_control.lower(name,code,True)
-        check(fixed[name] == top_correction.exposed(programs[0][name]), "wrong correction")
-    files["TopCorrected"],_ = top_correction.proof(fixed,top_control.Trees,top_control.PROCS)
+    key = "z"+top_control.REPAIR_NAME
+    derived, patch = top_control.emission(model,spans[key])
+    fixed, _ = top_control.repair_program(c)
+    files["TopCorrected"],_ = top_control.corrected_proof(programs[0],fixed)
     for name in LIBRARY:
         files[name] = pin.read(HERE/(name+".lean"), 1 << 20).decode()
     check(len(files) == 78, "unexpected module count")
@@ -712,7 +707,7 @@ def fault_models(args, reset):
     # observer and the original stop site from the two local models.
     original = pin.read(args.packet / "toolchain/arm-v9.4-a/armv9.c", 512 << 20, MODEL)
     anchors = pin.read(HERE / "pending_faults/anchors.json", 1 << 16)
-    check(json.loads(anchors)[0] == top_correction.RETHROW, "different rethrow block")
+    check(json.loads(anchors)[0] == top_control.REPAIR["edits"][0][0], "different rethrow block")
     stopped = faults("mark", original, anchors)
     machine = (HERE / "thumb_machine.c").read_bytes()
     launch = (stopped, reset.abi(original).encode(), machine) if args.out else None

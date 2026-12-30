@@ -46,7 +46,7 @@ series=${MAKOTO_PROOF_SERIES:-$(tool proof_series)}
 catalog=$here/proof_series/derivations.json
 
 # Keep the benchmark's independent source generators in their host.
-MAKOTO_DELTA_ROWS="$rows" "${PYTHON:-python3}" -OB "$here/carry_run.py" --delta-source --archive "$archive" >&2
+MAKOTO_DELTA_ROWS="$rows" bash "$here/carry_run.sh" --delta-source --archive "$archive" >&2
 "$rows" delta-project "$here" "$archive" >"$work/projected"
 "$rows" delta-sources "$work/projected" >"$work/sources"
 mkdir -p "$(dirname "$output")"

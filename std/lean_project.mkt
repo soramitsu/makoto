@@ -61,3 +61,47 @@ pub fn stage(output: &[u8], sources: &[u8]) -> Option<Vec<u8>> {
     }
     finish(names)
 }
+
+fn observation(root: &[u8], name: &[u8], suffix: &[u8], limit: usize) -> Option<Vec<u8>>
+    uses alloc,fs
+{
+    let file = concat(&name,&suffix)?;
+    let full = match std::path::join(&root,&file) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&full,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+pub fn reports(root: &[u8], sources: &[u8], limit: usize) -> Option<Vec<u8>> {
+    if root.len() == 0 || sources.len() == 0 || limit == 0 { return None; }
+    let files = checked(&sources)?;
+    let names = member_offsets(&files,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    let mut baseline: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let file = string(&files,names[i].key)?;
+        if !std::bytes::ends_with(&file,b".lean") { continue; }
+        if file.len() <= 5 { return None; }
+        let stop = file.len()-5;
+        let stem = std::bytes::copy(&file[0..stop])?;
+        if !identifier(&stem,false) { return None; }
+        let raw = observation(&root,&stem,b".version",limit)?;
+        let text = std::byte_fields::trim_ascii(&raw);
+        if text.start >= text.end || text.end > raw.len() { return None; }
+        if baseline.len() == 0 { baseline = std::bytes::copy(&raw[text.start..text.end])?; }
+        if !std::bytes::equal(&baseline,&raw[text.start..text.end]) { return None; }
+        let lines = observation(&root,&stem,b".checked",limit)?;
+        let theorems = checked(&lines)?;
+        let rows = std::json_value::array_offsets(&theorems,0)?;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            string(&theorems,rows[j])?;
+        }
+        let mut row: Vec<u8> = vec_new();
+        add(&mut row,b"lean",&baseline,true)?;
+        add(&mut row,b"theorems",&theorems,false)?;
+        let record = ordered_object(&row)?;
+        add(&mut fields,&stem,&record,false)?;
+    }
+    if fields.len() == 0 { return None; }
+    ordered_object(&fields)
+}

@@ -135,7 +135,16 @@ class HelperReader(syntax.Reader):
 
 @lru_cache(maxsize=64)
 def parse(text, c, name):
-    return HelperReader(text, c).helper(name)
+    if name != "DecodeRegExtend":
+        return HelperReader(text, c).helper(name)
+    reader = syntax.Reader(text, c)
+    if not c:
+        return reader.tokens
+    for token in "enum zExtendType zDecodeRegExtend ( uint64_t zop )".split():
+        reader.take(token)
+    body = syntax.flatten(reader.block())
+    check(reader.peek() == "<end>", "incomplete C decoder")
+    return ("zop",), None, body
 
 
 class Helper(ex.Execution):

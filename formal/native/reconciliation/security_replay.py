@@ -13,20 +13,19 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import regenerated_replay as replay, regenerated_projection as existing
+    from . import regenerated_projection as existing
     from . import security_paths as paths
 else:
-    import regenerated_replay as replay
     import regenerated_projection as existing
     import security_paths as paths
 
 HERE = Path(__file__).resolve().parent
 registers = paths.registers
 pin = registers.census
-check, digest, canonical = replay.check, replay.digest, replay.canonical
+check, digest, canonical = existing.check, existing.digest, existing.canonical
 MANIFEST = "ba8dd0cd3b4af262335a43e43a45af84afd43dd1cc3c78ddafdd8178bde42544"
 
-READER_TABLE = "db0b111e6d30b41eaadfdc4a9798dd4cad3812b3fd0fccd79520d9e6c243cede"
+READER_TABLE = "06b3ba23cbfa17464173e2d02693820d8fa42d8341e3bb4abe0d56f2a946f498"
 
 OLD = ("AddressFlow","AddressInstances","EmulatorCallbacks","EmulatorReadback",
        "AddressContext","AddressRegisters","ContextTables","RegisterTables")
@@ -41,9 +40,9 @@ NEW = {
 MODULES = (*OLD,*NEW)
 GENERATED = ("AddressInstances","EmulatorReadback","ContextTables","RegisterTables","SecurityTables")
 READERS = ("security_paths","security_replay","vector_sail",
-           "regenerated_tokens","regenerated_binding","regenerated_projection","regenerated_replay","decode_syntax",
+           "regenerated_tokens","regenerated_binding","regenerated_projection","decode_syntax",
            "translation_flow","translation_registers",
-           "emulator_callbacks","translation_context")
+           "translation_context")
 OPTIONS = ("-j1","-s262144","-DautoImplicit=false","-DwarningAsError=true")
 
 
@@ -148,10 +147,12 @@ def current_readers():
             check(n==2,"missing manifest or reader pin")
         result[key] = digest(data)
     result["core_binding.py"] = digest(pin.read(HERE.parent/"core_binding.py",1<<20))
-    result["path_evidence.sh"] = digest(pin.read(HERE/"path_evidence.sh",1<<20))
+    for name in ("path_evidence.sh","regenerated_replay.sh","recorder_checks/proofs.json"):
+        result[name] = digest(pin.read(HERE/name,1<<20))
     for package,files in (("compiler_views",()),("path_controls",("enter.c",)),("arm_sources",()),("branch_programs",()),
                           ("sail_preflight",()),("sail_snapshot",()),("sail_masks",()),("sail_arguments",()),
                           ("hidden_graph",()),("register_paths",("modes.json","library.json")),
+                          ("operand_checks",("extensions.json",)),("emulator_readback",("EmulatorReadback.lean.in",)),
                           ("security_trials",("changes.json","components.json","control.c.in"))):
         root = HERE/package
         for path in (root/"Kamotsu.toml",*(root/k for k in files),*sorted((root/"src").rglob("*.mkt"))):
@@ -176,8 +177,8 @@ def checked_manifest(raw, current):
 def lean_sources(obs, record):
     src = {k:pin.read(HERE/(k+".lean"),1<<20) for k in MODULES if k not in GENERATED}
     src.update({
-        "AddressInstances":replay.translation_flow.witness(obs["address"]).encode(),
-        "EmulatorReadback":replay.emulator_callbacks.witness(obs["callbacks"]).encode(),
+        "AddressInstances":existing.translation_flow.witness(obs["address"]).encode(),
+        "EmulatorReadback":existing.tokens.emulator_witness(obs["callbacks"]).encode(),
         "ContextTables":registers.context.witness(obs["context"]).encode(),
         "RegisterTables":registers.witness(obs["registers"],obs["context"]).encode(),
         "SecurityTables":paths.witness(record).encode(),
@@ -186,9 +187,13 @@ def lean_sources(obs, record):
 
 
 def expected(key):
-    names,levels = NEW[key] if key in NEW else replay.EXTRA[key]
+    names,levels = NEW[key] if key in NEW else existing.tokens.replay_plan()["extra"][key]
     ns = "ArmSecurity" if key in NEW else key
-    return [replay.conclusion(ns,k,l) for k,l in zip(names.split(),levels,strict=True)]
+    suffix = {"0":"does not depend on any axioms",
+              "1":"depends on axioms: [propext]",
+              "2":"depends on axioms: [propext, Quot.sound]",
+              "3":"depends on axioms: [propext, Classical.choice, Quot.sound]"}
+    return [f"'NiuePay.{ns}.{k}' {suffix[level]}" for k,level in zip(names.split(),levels,strict=True)]
 
 
 def cold(src, directory):
@@ -249,8 +254,8 @@ def build(args):
     src,code,loc = paths.extract(base,impl,model)
     check(registers.project(base,model,impl,args.library) == obs["registers"],"changed register model")
     check(registers.context.project(base,model) == obs["context"],"changed context")
-    check(replay.emulator_callbacks.project(args.library,srcdir,model) == obs["callbacks"],"changed callbacks")
-    flow = replay.translation_flow
+    check(existing.tokens.emulator_projection(args.library,srcdir,model) == obs["callbacks"],"changed callbacks")
+    flow = existing.translation_flow
     address = obs["address"]
     a,b = src[paths.CALLER],code[paths.CALLER]
     rows = flow.observe(a,False)

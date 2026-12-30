@@ -151,3 +151,34 @@ pub fn sha256sums(text: &[u8]) -> Option<Vec<u8>> {
     if text.len() != 0 && doc.len() <= 2 { return None; }
     Some(doc)
 }
+
+pub fn hex_rows(root: &[u8], paths: &Vec<Vec<u8>>, limit: usize) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let mut names = pool();
+    for i in 0usize..paths.len() {
+        if i >= paths.len() || !std::path::is_normal_relative(&paths[i]) { return None; }
+        let index = intern(&mut names,&paths[i])?;
+        if index != i { return None; }
+    }
+    let ids = ordered(&names)?;
+    if ids.len() != paths.len() { return None; }
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let name = entry(&names,ids[i])?;
+        let key = std::json_string::encode(&name)?;
+        let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+        let data = match std::file_snapshot::read(&path,limit) { Ok(d) => d, Err(_) => { return None; }, };
+        if i > 0 { std::byte_writer::put(&mut out,b","); }
+        std::byte_writer::put(&mut out,b"[");
+        std::byte_writer::put(&mut out,&key);
+        std::byte_writer::put(&mut out,b",\"");
+        std::byte_writer::hex_bytes(&mut out,&data,false);
+        std::byte_writer::put(&mut out,b"\"]");
+    }
+    std::byte_writer::put(&mut out,b"]");
+    let table = std::byte_writer::finish(out)?;
+    if table.len() < 2 { return None; }
+    Some(table)
+}

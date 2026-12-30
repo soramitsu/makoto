@@ -59,20 +59,15 @@ pub(crate) struct Loaded {
     pub coercions: Vec<crate::fn_values::Coercion>,
 }
 
-struct Candidate<'a> {
-    path: String,
-    bytes: &'a [u8],
-}
-
 /// The source files among the inputs, sorted by path bytes, with the diagnostics about
 /// misplaced or duplicate paths.
-fn candidates<'a>(files: &[(&str, &'a [u8])], diags: &mut Diagnostics) -> Vec<Candidate<'a>> {
-    let mut by_path: BTreeMap<String, &'a [u8]> = BTreeMap::new();
-    for (path, bytes) in files {
+fn candidates<'a>(files: &[(&'a str, &'a [u8])], diags: &mut Diagnostics) -> BTreeMap<&'a str, &'a [u8]> {
+    let mut by_path = BTreeMap::new();
+    for &(path, bytes) in files {
         if !path.ends_with(".mkt") {
             continue;
         }
-        if by_path.insert(path.to_string(), bytes).is_some() {
+        if by_path.insert(path, bytes).is_some() {
             diags.push(Diagnostic::error(
                 codes::DUPLICATE_FILE,
                 Span::DUMMY,
@@ -80,7 +75,7 @@ fn candidates<'a>(files: &[(&str, &'a [u8])], diags: &mut Diagnostics) -> Vec<Ca
             ));
         }
     }
-    by_path.into_iter().map(|(path, bytes)| Candidate { path, bytes }).collect()
+    by_path
 }
 
 /// The source map of a package's files, numbered exactly as [`crate::check_package`] numbers
@@ -89,8 +84,8 @@ fn candidates<'a>(files: &[(&str, &'a [u8])], diags: &mut Diagnostics) -> Vec<Ca
 pub fn source_map(files: &[(&str, &[u8])]) -> SourceMap {
     let mut ignored = Diagnostics::new();
     let mut sm = SourceMap::new();
-    for c in candidates(files, &mut ignored) {
-        sm.add(c.path.clone(), String::from_utf8_lossy(c.bytes).into_owned());
+    for (path, bytes) in candidates(files, &mut ignored) {
+        sm.add(path, String::from_utf8_lossy(bytes).into_owned());
     }
     sm
 }
@@ -105,17 +100,21 @@ fn is_identifier(s: &str) -> bool {
 }
 
 pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], profile: crate::LanguageProfile, diags: &mut Diagnostics) -> Option<Loaded> {
+    #[derive(Default)]
+    struct ModuleFiles {
+        files: [Option<FileId>; 3],
+        declared: bool,
+    }
     let cands = candidates(files, diags);
     let mut source_map = SourceMap::new();
-    let mut paths = Vec::new();
-    let mut asts = Vec::new();
+    let mut paths = Vec::with_capacity(cands.len());
+    let mut asts = Vec::with_capacity(cands.len());
     let mut coercions = Vec::new();
-    // (module name, role) -> file
-    let mut by_module: BTreeMap<(String, usize), FileId> = BTreeMap::new();
+    let mut by_module: BTreeMap<&str, ModuleFiles> = BTreeMap::new();
     let mut parse_failed = false;
-    for (i, c) in cands.iter().enumerate() {
+    for (i, (path, bytes)) in cands.into_iter().enumerate() {
         let file = FileId(i as u32);
-        let text = match makoto_syntax::decode_source(file, c.bytes) {
+        let text = match makoto_syntax::decode_source(file, bytes) {
             Ok(t) => Some(t),
             Err(d) => {
                 diags.push(d);
@@ -123,14 +122,14 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], profile: crate::L
                 None
             }
         };
-        source_map.add(c.path.clone(), text.map(str::to_string).unwrap_or_else(|| String::from_utf8_lossy(c.bytes).into_owned()));
-        paths.push(c.path.clone());
+        source_map.add(path, text.map(str::to_string).unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned()));
+        paths.push(path.to_string());
         let whole = Span::new(file, 0, 0);
-        let Some(rest) = c.path.strip_prefix("src/") else {
+        let Some(rest) = path.strip_prefix("src/") else {
             diags.push(Diagnostic::error(
                 codes::MISPLACED_SOURCE,
                 whole,
-                format!("source file `{}` is outside `src/`; a 0.1 package keeps its modules directly in `src/`", c.path),
+                format!("source file `{path}` is outside `src/`; a 0.1 package keeps its modules directly in `src/`"),
             ));
             asts.push(None);
             continue;
@@ -139,13 +138,13 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], profile: crate::L
             diags.push(Diagnostic::error(
                 codes::MISPLACED_SOURCE,
                 whole,
-                format!("not supported in 0.1: nested modules (source file `{}` is in a subdirectory of `src/`)", c.path),
+                format!("not supported in 0.1: nested modules (source file `{path}` is in a subdirectory of `src/`)"),
             ));
             asts.push(None);
             continue;
         }
-        let Some((role, module)) = FileRole::from_path(&c.path) else {
-            diags.push(Diagnostic::error(codes::BAD_MODULE_NAME, whole, format!("`{}` does not name a module file", c.path)));
+        let Some((role, module)) = FileRole::from_path(path) else {
+            diags.push(Diagnostic::error(codes::BAD_MODULE_NAME, whole, format!("`{path}` does not name a module file")));
             asts.push(None);
             continue;
         };
@@ -153,7 +152,7 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], profile: crate::L
             diags.push(Diagnostic::error(
                 codes::BAD_MODULE_NAME,
                 whole,
-                format!("`{module}` (from `{}`) is not a valid module name", c.path),
+                format!("`{module}` (from `{path}`) is not a valid module name"),
             ));
             asts.push(None);
             continue;
@@ -184,18 +183,18 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], profile: crate::L
             }
         }
         diags.extend(pd);
-        by_module.insert((module.to_string(), role_slot(role)), file);
+        by_module.entry(module).or_default().files[role_slot(role)] = Some(file);
         asts.push(Some(tree));
     }
-    if by_module.contains_key(&("lib".to_string(), role_slot(FileRole::Impl))) {
-        let f = by_module[&("lib".to_string(), role_slot(FileRole::Impl))];
+    let implementation = role_slot(FileRole::Impl);
+    if let Some(f) = by_module.get("lib").and_then(|m| m.files[implementation]) {
         diags.push(Diagnostic::error(
             codes::UNSUPPORTED_LIBRARY,
             Span::new(f, 0, 0),
             "not supported in 0.1: library packages (`src/lib.mkt`); 0.1 builds binary packages with root `src/main.mkt`",
         ));
     }
-    let Some(&root) = by_module.get(&("main".to_string(), role_slot(FileRole::Impl))) else {
+    let Some(root) = by_module.get("main").and_then(|m| m.files[implementation]) else {
         diags.push(Diagnostic::error(
             codes::NO_ROOT_MODULE,
             Span::DUMMY,
@@ -208,8 +207,19 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], profile: crate::L
         return None;
     }
 
-    // Modules: the root, then the `mod` items of the root's implementation file.
-    let mut modules = vec![ModuleSrc { name: "main".into(), files: [None; 3], decl_span: Span::DUMMY }];
+    // Use the same index for declarations and companions, including a slot
+    // for missing files. The vector keeps declaration order for Core.
+    let mut modules = Vec::with_capacity(by_module.len());
+    let mut declare = |name, decl_span| {
+        let entry = by_module.entry(name).or_default();
+        if entry.declared {
+            return false;
+        }
+        entry.declared = true;
+        modules.push(ModuleSrc { name: name.to_owned(), files: entry.files, decl_span });
+        true
+    };
+    declare("main", Span::DUMMY);
     for (fid, tree) in asts.iter().enumerate() {
         let Some(tree) = tree else { continue };
         for item in &tree.items {
@@ -223,23 +233,16 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], profile: crate::L
                 continue;
             }
             let name = &m.name.name;
-            if name == "main" || modules.iter().any(|x| &x.name == name) {
+            if !declare(name, item.span) {
                 diags.push(Diagnostic::error(codes::DUPLICATE_MODULE, item.span, format!("module `{name}` is declared twice")));
-                continue;
             }
-            modules.push(ModuleSrc { name: name.clone(), files: [None; 3], decl_span: item.span });
         }
     }
     for name in linked {
-        if !modules.iter().any(|m| &m.name == name) {
-            modules.push(ModuleSrc { name: name.clone(), files: [None; 3], decl_span: Span::DUMMY });
-        }
+        declare(name, Span::DUMMY);
     }
-    for m in modules.iter_mut() {
-        for slot in 0..3 {
-            m.files[slot] = by_module.get(&(m.name.clone(), slot)).copied();
-        }
-        if m.files[role_slot(FileRole::Impl)].is_none() {
+    for m in &modules {
+        if m.files[implementation].is_none() {
             diags.push(Diagnostic::error(
                 codes::MISSING_MODULE_FILE,
                 m.decl_span,
@@ -247,17 +250,71 @@ pub(crate) fn load(files: &[(&str, &[u8])], linked: &[String], profile: crate::L
             ));
         }
     }
-    for ((module, slot), file) in &by_module {
-        if module == "lib" && *slot == role_slot(FileRole::Impl) {
+    for (module, entry) in by_module {
+        if entry.declared {
             continue;
         }
-        if !modules.iter().any(|m| &m.name == module) {
+        for (slot, file) in entry.files.into_iter().enumerate() {
+            let Some(file) = file else { continue };
+            if module == "lib" && slot == implementation {
+                continue;
+            }
             diags.push(Diagnostic::error(
                 codes::ORPHAN_FILE,
-                Span::new(*file, 0, 0),
+                Span::new(file, 0, 0),
                 format!("source file `{}` belongs to no declared module (declare it with `mod {module};` in `src/main.mkt`)", paths[file.0 as usize]),
             ));
         }
     }
     Some(Loaded { source_map, paths, asts, modules, coercions })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LanguageProfile;
+
+    #[test]
+    fn linked_duplicates_preserve_declaration_order_and_companion_ids() {
+        let files: &[(&str, &[u8])] = &[
+            ("src/z.mkt", b""),
+            ("src/a.spec.mkt", b""),
+            ("src/main.mkt", b"mod z; fn main() {}"),
+            ("src/a.proof.mkt", b""),
+            ("src/a.mkt", b""),
+        ];
+        let linked = ["a".into(), "main".into(), "z".into(), "a".into()];
+        let mut diags = Diagnostics::new();
+        let loaded = load(files, &linked, LanguageProfile::V0_1, &mut diags).unwrap();
+        assert!(diags.is_empty(), "{diags:?}");
+        let names: Vec<_> = loaded.modules.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["main", "z", "a"]);
+        assert_eq!(loaded.modules[2].files, [Some(FileId(2)), Some(FileId(0)), Some(FileId(1))]);
+        assert_eq!(loaded.modules[1].decl_span.file, FileId(3));
+        assert!(loaded.modules[2].decl_span.is_dummy());
+    }
+
+    #[test]
+    fn missing_declarations_and_orphans_keep_their_diagnostic_order() {
+        let files: &[(&str, &[u8])] = &[
+            ("src/orphan.proof.mkt", b""),
+            ("src/main.mkt", b"mod z; mod z; mod main; fn main() {}"),
+            ("src/orphan.mkt", b""),
+            ("src/orphan.spec.mkt", b""),
+            ("src/z.spec.mkt", b""),
+        ];
+        let mut diags = Diagnostics::new();
+        let linked = ["z".into(), "missing".into(), "missing".into()];
+        load(files, &linked, LanguageProfile::V0_1, &mut diags).unwrap();
+        let findings: Vec<_> = diags.iter().map(|d| (d.code.as_str(), d.span.file)).collect();
+        assert_eq!(findings, [
+            (codes::DUPLICATE_MODULE, FileId(0)),
+            (codes::DUPLICATE_MODULE, FileId(0)),
+            (codes::MISSING_MODULE_FILE, FileId(0)),
+            (codes::MISSING_MODULE_FILE, Span::DUMMY.file),
+            (codes::ORPHAN_FILE, FileId(3)),
+            (codes::ORPHAN_FILE, FileId(1)),
+            (codes::ORPHAN_FILE, FileId(2)),
+        ]);
+    }
 }

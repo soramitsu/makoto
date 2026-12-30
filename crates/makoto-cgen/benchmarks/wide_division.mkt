@@ -1,0 +1,143 @@
+// Each input occupies two consecutive words. Keep the same stream across
+// distributions and use exactly the same operands for all three kernels.
+const PAIRS: usize = 4096;
+const REPEATS: usize = 16;
+
+#[derive(Copy)]
+struct Pair { quotient: u128, remainder: u128 }
+
+fn divide(a: u128, b: u128) -> Pair {
+    if b == 0 { return Pair { quotient: 0, remainder: 0 }; }
+    Pair { quotient: a / b, remainder: a % b }
+}
+
+// The launcher binds these two calls to the C ABI and POSIX clocks. Refuse
+// an unbound benchmark instead of timing a fallback or using a coarse clock.
+fn host_pair(kernel: usize, a: u128, b: u128) -> Pair {
+    assert kernel == 2;
+    divide(a, b)
+}
+
+fn host_ns(thread_cpu: bool) -> u64 uses time {
+    assert false;
+    0
+}
+
+fn random(seed: u128) -> u128 {
+    let x = seed ^ (seed <<% 31);
+    let y = x ^ (x >> 43);
+    y ^ (y <<% 37)
+}
+
+#[derive(Copy)]
+struct Input { n: u128, d: u128 }
+
+fn operands(mode: usize, a: u128, b: u128) -> Input {
+    let mut n = a;
+    let mut d = b;
+    if mode == 0 {
+        let left = a | (1u128 << 127);
+        let right = b | (1u128 << 127);
+        n = if left > right { left } else { right };
+        d = if left > right { right } else { left };
+    } else if mode == 1 {
+        d = b >> 96;
+    } else if mode == 3 {
+        d = b >> 64;
+    } else if mode == 4 {
+        n = a >> 64;
+        d = b >> 64;
+    } else if mode == 5 {
+        n = a >> 32;
+        d = b >> 64;
+    } else if mode == 6 {
+        d = b >> ((a & 127) as u32);
+    }
+    if d == 0 { d = 1; }
+    Input { n: n, d: d }
+}
+
+fn validate(data: &[u128]) -> Pair {
+    let mut q = 0u128;
+    let mut r = 0u128;
+    for i in 0usize..PAIRS {
+        let a = data[2*i];
+        let b = data[2*i+1];
+        let expected = divide(a, b);
+        // These checked operations uniquely determine the unsigned answer
+        // independently of the implementation of division and remainder.
+        assert expected.remainder < b;
+        assert expected.quotient * b + expected.remainder == a;
+        for kernel in 0usize..3 {
+            let pair = host_pair(kernel, a, b);
+            assert pair.quotient == expected.quotient && pair.remainder == expected.remainder;
+        }
+        q = q +% expected.quotient;
+        r = r +% expected.remainder;
+    }
+    Pair { quotient: q *% (REPEATS as u128), remainder: r *% (REPEATS as u128) }
+}
+
+fn print_mode(mode: usize) uses io {
+    if mode == 0 { print_str("unit-quotient "); }
+    else if mode == 1 { print_str("128/32 "); }
+    else if mode == 2 { print_str("128/128 "); }
+    else if mode == 3 { print_str("128/64 "); }
+    else if mode == 4 { print_str("64/64 "); }
+    else if mode == 5 { print_str("96/64 "); }
+    else { print_str("mixed "); }
+}
+
+fn sample(data: &[u128], expected: Pair, mode: usize, trial: usize, kernel: usize) uses io, time {
+    assert kernel < 3;
+    let mut q = 0u128;
+    let mut r = 0u128;
+    let start = host_ns(false);
+    let cpu = host_ns(true);
+    for repeat in 0usize..REPEATS {
+        for i in 0usize..PAIRS {
+            let pair = host_pair(kernel, data[2*i], data[2*i+1]);
+            q = q +% pair.quotient;
+            r = r +% pair.remainder;
+        }
+    }
+    let used = host_ns(true) - cpu;
+    let elapsed = host_ns(false) - start;
+    assert q == expected.quotient && r == expected.remainder;
+    if trial > 0 {
+        print_mode(mode);
+        print_uint(trial as u64);
+        if kernel == 0 { print_str(" previous "); }
+        else if kernel == 1 { print_str(" current "); }
+        else { print_str(" selfhost "); }
+        print_uint((PAIRS * REPEATS) as u64);
+        print_str(" ");
+        print_uint(used);
+        print_str(" ");
+        print_uint(elapsed);
+        println();
+    }
+}
+
+fn main() uses alloc, io, time {
+    let mut seed = 0xa1497c534109554de197a8cd825723bfu128;
+    for mode in 0usize..7 {
+        let mut data: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut data, 2 * PAIRS);
+        for i in 0usize..PAIRS {
+            let a = random(seed);
+            seed = random(a);
+            let input = operands(mode, a, seed);
+            vec_push(&mut data, input.n);
+            vec_push(&mut data, input.d);
+        }
+        let expected = validate(&data);
+        // One warmup, then three cycles through all six execution orders.
+        for trial in 0usize..19 {
+            for position in 0usize..3 {
+                let index = if trial % 2 == 0 { position } else { 2 - position };
+                sample(&data, expected, mode, trial, (trial + index) % 3);
+            }
+        }
+    }
+}

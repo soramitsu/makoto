@@ -168,6 +168,32 @@ fn config(architecture: Architecture, objective: Objective, max_error: u32) -> C
 }
 
 #[test]
+fn nested_tree_preserves_branch_order_cost_and_zero_bias() {
+    let split = |feature, left, right| Tree::Split {
+        feature,
+        threshold: 3,
+        left: Box::new(left),
+        right: Box::new(right),
+    };
+    let tree = split(0, Tree::Leaf(8), split(1, Tree::Leaf(5), Tree::Leaf(9)));
+    let names = ["x".to_owned(), "y".to_owned()];
+    let emit = |m: Model| m.emit(&names, &[BYTE; 2], BYTE, "fit");
+    let source = "if x <= 3i64 { 8i64 } else { if y <= 3i64 { 5i64 } else { 9i64 } }";
+    let simple = emit(Model::Tree(tree.clone())).unwrap();
+    assert_eq!(simple.value, source);
+    assert_eq!(simple.cost, 6);
+    let boosted = emit(Model::Boosted {
+        bias: 0,
+        trees: vec![tree.clone(), Tree::Leaf(-2)],
+    })
+    .unwrap();
+    assert_eq!(boosted.value, format!("({source}) + (-2i64)"));
+    assert_eq!(boosted.cost, 7);
+    let missing = split(2, Tree::Leaf(1), Tree::Leaf(2));
+    assert!(emit(Model::Tree(split(0, tree, missing))).is_none());
+}
+
+#[test]
 fn boosted_checks_every_prefix_and_saturates_only_the_result() {
     let step = |j, left, right| Tree::Split {
         feature: j,

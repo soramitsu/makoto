@@ -132,8 +132,7 @@ def load_inputs(directory, arch, report):
     for name in CHUNKS:
         entry = report["entries"][name]
         binary = (directory / f"{name}.exe").read_bytes()
-        if receipt.digest("artifact", binary) != entry["artifact"] or entry["exit_status"] != 0:
-            raise ValueError(f"{name} does not match the writer release report")
+        refine.check_image(report, arch, name, binary, writer=True)
         receipt.parse_image(binary, arch)
         inputs[name] = binary, split_output(name, bytes.fromhex(entry["stdout_hex"]))
     return inputs
@@ -216,9 +215,8 @@ def prove_outputs(directory, entries):
             raise ValueError(f"unexpected proof output from {module}")
     for name in CHUNKS:
         title, full, code = output_proof(name, entries[name]["chunks"])
-        expected = [refine.axioms(title), refine.axioms(full)]
-        if refine.compile_module(directory, name.capitalize() + "Writes", code) != expected:
-            raise ValueError(f"unexpected writer proof dependencies for {name}")
+        log = refine.compile_module(directory, name.capitalize() + "Writes", code)
+        refine.check_dependencies(name, log, title, full)
         entries[name]["theorem"] = title
         entries[name]["success_theorem"] = full
 

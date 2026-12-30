@@ -386,6 +386,30 @@ fn controls(labels: &[u8], expected: &[u8], observed: &mut [u8], denied: &mut [u
     finish(out)
 }
 
+// PNEXT writes two 336-byte access observations followed by the packed
+// predicates and NZCV. Replay the same comparator for each changed byte.
+fn search_controls(expected: &[u8], data: &mut [u8]) -> Option<Vec<u8>> uses alloc {
+    if data.len() != 672 + 5120*40 { return None; }
+    if !matches_observations(1,5120,&expected,&data[672..data.len()],&data[0..672],40) {
+        return None;
+    }
+    let edits = [336usize,672,703,704,data.len()-1];
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..5 {
+        let at = edits[i];
+        if data.len() <= 672 || at >= data.len() { return None; }
+        data[at] = data[at] ^ 1;
+        let accepted = matches_observations(1,5120,&expected,&data[672..data.len()],&data[0..672],40);
+        data[at] = data[at] ^ 1;
+        if accepted { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,at as u64);
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
 fn verify(info: &[u8], expected: &[u8], observed: &[u8], denied: &[u8], width: usize)
     -> Option<Vec<u8>> uses alloc
 {
@@ -666,6 +690,11 @@ fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
         let mut denied = input(5)?;
         let report = controls(&labels,&expected,&mut observed,&mut denied)?;
         return Some(report);
+    }
+    if equal(&mode,b"verify-search") {
+        let expected = input(2)?;
+        let mut observed = input(3)?;
+        return search_controls(&expected,&mut observed);
     }
     if equal(&mode, b"verify-predicate") || equal(&mode, b"verify-remaining") {
         let info = document(2)?;

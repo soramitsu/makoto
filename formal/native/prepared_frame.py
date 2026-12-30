@@ -828,6 +828,15 @@ def public_observations(work, stage, archive):
                                                      crc64=checksum, crc64_progress=progress)))
 
 
+if __name__ == "__main__" and sys.argv[1:2] == ["--observe-checked"]:
+    binary, out, record, source, guards, preflight, *archives = map(Path, sys.argv[2:])
+    rows = run(binary, out, archives[0] if archives else None)
+    record.write_text(json.dumps(rows, separators=(",", ":")))
+    conditions = prepared_preflight(binary, source, guards)
+    preflight.write_text(json.dumps(conditions, separators=(",", ":")))
+    sys.exit(0)
+
+
 if __name__ == "__main__" and sys.argv[1:2] == ["--release-obligation"]:
     # The native binder has checked the emitted Core, including duplicate keys.
     image, core, goal, info = map(Path, sys.argv[2:])

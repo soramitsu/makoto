@@ -19,7 +19,7 @@ from tempfile import TemporaryDirectory
 import operand_proofs as proof
 import runtime_repair_sites as sites
 import semantics_bits as bits
-import integrated_memory as memory
+import integrated_proof as memory
 import semantics_ir as ir
 from operand_proofs import HERE, check, digest, read, serialized
 
@@ -393,14 +393,18 @@ def imports(module):
     """Text of a driver and of the local modules it imports."""
     # Keep the issued names in the historical report. Inspect today's
     # entry points for the corresponding retail, storage, RAM and exception modes.
-    current = {"integrated_retail": "integrated_runner",
+    current = {"integrated_retail": "regenerated_run",
                "integrated_trials": "integrated_build",
                "integrated_policy_trials": "integrated_build",
-               "concrete_scalar_trials": "concrete_scalar",
+               "concrete_scalar_trials": "integrated_proof",
+               "concrete_vector": "integrated_float_trials",
+               "closure_vector": "integrated_float_trials",
                "semantics_abi": "semantics_ir",
-               "semantics_choices": "integrated_memory",
+               "integrated_memory": "integrated_proof",
+               "semantics_choices": "integrated_proof",
                "closure_storage": "closure_execution",
-               "concrete_ram": "concrete_replay"}
+               "concrete_ram": "concrete_replay",
+               "concrete_supplement": "concrete_replay"}
     seen,todo = {},[current.get(module, module)]
     while todo:
         k = todo.pop()
@@ -409,8 +413,26 @@ def imports(module):
             continue
         seen[k] = path.read_text()
         todo += re.findall(r"^\s*(?:import|from) (\w+)",seen[k],re.M)
+    if "concrete_replay" in seen:
+        seen["concrete_trace.c"] = (HERE/"concrete_trace.c").read_text()
+        for path in sorted((HERE/"concrete_abi"/"src").glob("*.mkt")):
+            seen[str(path.relative_to(HERE))] = path.read_text()
+    if module in ("concrete_replay","concrete_ram"):
+        seen["concrete_replay.sh"] = (HERE/"concrete_replay.sh").read_text()
+        for path in sorted((HERE/"concrete_events"/"src").glob("*.mkt")):
+            seen[str(path.relative_to(HERE))] = path.read_text()
+    if module=="concrete_supplement":
+        for name in ("concrete_supplement.sh", "concrete_runs/src/main.mkt",
+                     "concrete_runs/src/targets.mkt", "concrete_runs/src/traces.mkt"):
+            seen[name] = (HERE/name).read_text()
+    if module=="integrated_retail":
+        for name in ("integrated_runner.sh", "retail_views/src/main.mkt", "sail_snapshot/src/observer.mkt"):
+            seen[name] = (HERE/name).read_text()
     if module=="integrated_policy_trials":
         seen["joint_trials/Trap.c.in"] = (HERE/"joint_trials/Trap.c.in").read_text()
+    if module in ("integrated_memory","semantics_choices"):
+        for path in sorted((HERE/"memory_receipt"/"src").glob("*.mkt")):
+            seen[str(path.relative_to(HERE))] = path.read_text()
     if module=="integrated_memory":
         seen["mops_observer/driver.c.in"] = (HERE/"mops_observer/driver.c.in").read_text()
     if module=="semantics_choices":
@@ -418,6 +440,8 @@ def imports(module):
         seen["overlap_choices/src/main.mkt"] = (HERE/"overlap_choices/src/main.mkt").read_text()
     if module=="concrete_scalar_trials":
         seen["scalar_samples/driver.c.in"] = (HERE/"scalar_samples/driver.c.in").read_text()
+    if module=="closure_vector":
+        seen["fixed_closure/src/callers.mkt"] = (HERE/"fixed_closure/src/callers.mkt").read_text()
     return seen
 
 
@@ -528,7 +552,7 @@ def native(root,a,model,variant,original,candidate,proposal,obj,harness,expected
             (alt/name).write_bytes(data)
     subprocess.run(["/usr/bin/clang","-I",gmp/"include","-DHAVE_SETCONFIG","-O0","-w",
                     "-Dmain=armv9main","-c","armv9.c"],cwd=alt,check=True)
-    other = read(alt/"armv9.o",128<<20,memory.CHOICE_OBJECT)
+    other = read(alt/"armv9.o",128<<20,memory.MEMORY["alternate_object"])
     result["resets"] = {k:memory.choice_native(root/("reset-"+k),gmp,harness,o,candidate,expected[k])
                         for k,o in (("policy",obj),("alternate",other))}
     print("helper trials",flush=True)

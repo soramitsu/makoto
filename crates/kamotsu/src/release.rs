@@ -27,6 +27,7 @@ use crate::compiler::{self, VerifiedPackage};
 use crate::commands::prove::{intended_lock, lock_entries, previous_lock, Proved};
 use crate::commands::{exit_for, write_atomic, Ctx, FAILURE, SUCCESS};
 use crate::history::{Execution, Step};
+use crate::native::artifact;
 use crate::package::Package;
 use crate::proof_profile::Profile;
 use crate::prove::{Outcome, Plan, ProveOptions};
@@ -36,7 +37,7 @@ use ofuda::ofuda::SourceMode;
 use ofuda::{EvidenceBundle, Lock, Rebuild};
 use serde_json::json;
 #[cfg(unix)]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 #[cfg(unix)]
@@ -285,13 +286,20 @@ fn build_release(
             return Err(FAILURE);
         }
     }
-    let previous = previous_lock(&pkg).and_then(Result::ok);
+    // Only an unsuccessful, unlocked attempt can retain an older proof.
+    // A locked release already checked its snapshot before replay.
+    let previous = if !locked && admission.is_err() {
+        previous_lock(&pkg).and_then(Result::ok)
+    } else {
+        None
+    };
     // A change between two native profiles can change the canonical assertion
     // goals. Preserve the previous lock until the new proof run succeeds.
-    let migrating = previous.as_ref().is_some_and(|lock| lock.toolchain.saniwa_profile != proved.identity.saniwa_profile)
-        || (requested.is_some() && profile != Profile::for_package(&pkg, None));
-    let migration_complete = !migrating || admission.is_ok();
-    if !locked && migration_complete {
+    let migrating = !locked && admission.is_err() && (
+        previous.as_ref().is_some_and(|lock| lock.toolchain.saniwa_profile != proved.identity.saniwa_profile)
+        || (requested.is_some() && profile != Profile::for_package(&pkg, None))
+    );
+    if !locked && !migrating {
         // An inconclusive attempt keeps what the lock on disk recorded (`lock_entries`).
         match Lock::new(proved.identity.clone(), lock_entries(&proved, None, previous.as_ref())) {
             Ok(mut lock) => {
@@ -321,7 +329,9 @@ fn build_release(
             return Err(open.exit_status());
         }
     };
-    r.status("Saniwa", format!("{} replay accepted evidence for all {} goals", profile.name_for(&proved.g), proved.g.obligations.len()));
+    let obligation_count = proved.g.obligations.len();
+    r.status("Saniwa", format!("{} replay accepted evidence for all {obligation_count} goals", profile.name_for(&proved.g)));
+    drop(proved.plans);
 
     // 4. Reproduce the release artifact.
     history.enter(Step::Native);
@@ -359,13 +369,19 @@ fn build_release(
         }
     };
     certify::apply_replay(&mut ofuda, &proved.g, &proved.outcomes);
+    drop(proved.g);
     certify::apply_rebuild(&mut ofuda, &artifact_bytes, native.as_ref(), reproducible);
+    if native.as_ref().is_some_and(|build| build.artifact != ofuda.artifact.digest) {
+        refuse(ctx, &pkg, Diagnostic::error(codes::INTERNAL_MISMATCH, Span::DUMMY, "the native artifact changed after the backend measured it"));
+        return Err(FAILURE);
+    }
     let artifact_digest = ofuda.artifact.digest;
     let facts = certify::facts(&pkg, if reproducible { Rebuild::Reproduced } else { Rebuild::Differed });
     let floor = ofuda::evaluate_floor(&ofuda, &facts);
-    let verdict = certify::reviewed_package_verdict(&pkg, &ofuda, &facts, &signed);
+    let reviewed = ofuda::policy::Reviewed::new(&ofuda, &facts, &signed);
+    let verdict = certify::reviewed_package_verdict(&pkg, &reviewed);
     if let Some(p) = &external {
-        let requested = ofuda::policy::evaluate_reviewed(p, &ofuda, &facts, &signed);
+        let requested = reviewed.evaluate(p);
         if !requested.pass {
             for reason in requested.reasons { refuse(ctx, &pkg, reason.to_diagnostic()); }
             refuse(ctx, &pkg, Diagnostic::error(codes::RELEASE_POLICY, Span::DUMMY, "release refused by the external verifier policy"));
@@ -395,9 +411,9 @@ fn build_release(
     }
     let ofuda_digest = makoto_base::digest(makoto_base::DigestKind::Ofuda, &bytes);
     let mut bundle = EvidenceBundle::new();
-    for o in proved.outcomes.iter().flatten() {
+    for o in proved.outcomes.into_iter().flatten() {
         if let Outcome::Accepted { evidence, .. } = o {
-            bundle.insert(evidence.clone());
+            bundle.insert(evidence);
         }
     }
     let unmatched = bundle.check_against(&ofuda);
@@ -497,7 +513,7 @@ fn build_release(
     r.services_assurance(&ofuda, pkg.program());
     let mut record = json!({
         "reviewed": !signed.is_empty(), "package": name, "ofuda": ofuda_digest.to_string(), "artifact": artifact_digest.to_string(),
-        "obligations": proved.g.obligations.len(), "dir": dir.display().to_string(),
+        "obligations": obligation_count, "dir": dir.display().to_string(),
         "link": current.display().to_string(), "generation": dir.display().to_string(),
     });
     if let Some(lock) = ofuda.sources.mode.lock() {
@@ -545,14 +561,15 @@ fn build_native(ctx: &Ctx, verified: &VerifiedPackage<'_>, staging: &Path, histo
             return Err(exit_for(&d));
         }
     };
-    let artifact_bytes = match std::fs::read(&first.path) {
+    let artifact_bytes = match artifact::read_built(&first.path, first.size) {
         Ok(b) => b,
         Err(e) => {
             refuse(ctx, pkg, Diagnostic::error(codes::IO, Span::DUMMY, format!("cannot read the built artifact: {e}")));
             return Err(FAILURE);
         }
     };
-    let reproducible = first.artifact == second.artifact && std::fs::read(&second.path).ok().as_deref() == Some(artifact_bytes.as_slice());
+    let reproducible = first.artifact == second.artifact && first.size == second.size
+        && matches!(artifact::open(&second.path).and_then(|file| artifact::difference(file, &artifact_bytes)), Ok(None));
     r.status("Makotoc", "native code generated (trusted back end, stage S0)");
     r.status(
         "cc",
@@ -609,8 +626,8 @@ fn generation_entries(root: &Path) -> Result<BTreeMap<PathBuf, fs::Metadata>, (P
 #[cfg(unix)]
 fn same_bytes(staged: &Path, existing: &Path) -> io::Result<bool> {
     let at = |path: &Path, e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
-    let mut staged_file = fs::File::open(staged).map_err(|e| at(staged, e))?;
-    let mut existing_file = match fs::File::open(existing) {
+    let mut staged_file = artifact::open(staged).map_err(|e| at(staged, e))?;
+    let mut existing_file = match artifact::open(existing) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(at(existing, e)),
@@ -653,24 +670,26 @@ fn first_difference(staged: &Path, existing: &Path, expected: &BTreeMap<PathBuf,
         Err((path, e)) if e.kind() == io::ErrorKind::NotFound => return Ok(Some((path, Difference::Content))),
         Err((path, e)) => return Err(io::Error::new(e.kind(), format!("{}: {e}", existing.join(path).display()))),
     };
-    for path in expected.keys().chain(actual.keys()).collect::<BTreeSet<_>>() {
-        let difference = match (expected.get(path), actual.get(path)) {
-            (Some(a), Some(b)) if a.file_type() == b.file_type() => {
-                if !a.is_dir() && !(a.len() == b.len() && same_bytes(&staged.join(path), &existing.join(path))?) {
-                    Some(Difference::Content)
-                } else if (a.permissions().mode() ^ b.permissions().mode()) & 0o111 != 0 {
-                    Some(Difference::Permissions)
-                } else {
-                    None
-                }
-            }
-            _ => Some(Difference::Content),
+    // The inventories are already sorted. At the first unequal key, the
+    // smaller path is the first missing or extra entry in their union.
+    let mut actual = actual.into_iter();
+    for (path, a) in expected {
+        let Some((other, b)) = actual.next() else {
+            return Ok(Some((path.clone(), Difference::Content)));
         };
-        if let Some(difference) = difference {
-            return Ok(Some((path.clone(), difference)));
+        if path != &other {
+            return Ok(Some((path.min(&other).clone(), Difference::Content)));
+        }
+        if a.file_type() != b.file_type()
+            || (!a.is_dir() && (a.len() != b.len() || !same_bytes(&staged.join(path), &existing.join(path))?))
+        {
+            return Ok(Some((other, Difference::Content)));
+        }
+        if (a.permissions().mode() ^ b.permissions().mode()) & 0o111 != 0 {
+            return Ok(Some((other, Difference::Permissions)));
         }
     }
-    Ok(None)
+    Ok(actual.next().map(|(path, _)| (path, Difference::Content)))
 }
 
 /// The permission bits of a published entry. They follow from the entry alone, so the
@@ -1085,6 +1104,10 @@ mod tests {
         refuses_then_recovers("p.evidence/witness");
         fs::write(dir.join("extra"), []).unwrap();
         refuses_then_recovers("extra");
+        fs::write(dir.join("z"), []).unwrap();
+        refuses_then_recovers("z");
+        fs::remove_file(dir.join("p.ofuda")).unwrap();
+        refuses_then_recovers("p.ofuda");
         fs::create_dir(dir.join("extra")).unwrap();
         fs::write(dir.join("z"), []).unwrap();
         refuses_then_recovers("extra");

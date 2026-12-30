@@ -15,7 +15,7 @@ fault short-circuits the call. Ordinary overflow is an option matched later
 at the actual switch. The room helper returns two limbs and its row also
 takes a remaining count.
 
-The driver asks `carry_run.py --delta-source` to reproduce the benchmark
+The driver asks `carry_run.sh --delta-source` to reproduce the benchmark
 inputs with their original source generators. It then emits 14 modules with
 69 dependency reports. `--induction` adds three modules for 88 reports in
 all. The induction remains conditional on the four local path equations.
@@ -111,7 +111,7 @@ all four from the fixture source.
 
 ## Scalar releases
 
-The [audit driver](../verify.py) checks the release pins and the
+The [audit driver](../verify.sh) checks the release pins and the
 unchanged parts of each program. The [scalar reader](src/scalar.mkt)
 translates the checked Core and the preceding release independently.
 The [interpreter](src/translate.mkt) follows each executable site, tracks
@@ -212,7 +212,7 @@ measured ARM64 release archive.
 
 ## Payment and grouped rows
 
-The [payment](../pay_verify.py) and [grouped](../grouped_verify.py)
+The [payment](../carry_verify.sh) and [grouped](../room_verify.sh)
 drivers check the release identities and unchanged routines. The
 [typed reader](src/typed.mkt) checks each `record_one` against the
 original independent patterns in [payment.json](payment.json) and

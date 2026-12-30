@@ -199,6 +199,14 @@ caller must test `have_exception` after every step: `__CycleEnd` was skipped
 and the program counter did not advance. The emulator exits with status 0, so
 its exit status does not show the condition.
 
+The [Makoto reader](runtime_evidence/src/main.mkt) extracts the exception
+tags and register bank, instruments the assignment to `throw_location`,
+and checks the quoted Sail handlers. The [launcher](runtime_evidence/run.sh)
+links each runtime three times against the same checked model object.
+The reader checks each transcript against the expected word, exception
+path, message and 32 neighbors as well as comparing the two runtimes.
+A successful emulator exit alone would miss a changed message.
+
 ## Controls
 
 * A wrong `update_fbits` body changes the output of every set marked yes above.
@@ -211,18 +219,25 @@ its exit status does not show the condition.
 
 ## Replay
 
-`e` is the folder with the recorded packets. The portable check runs no
-compiler, native program or Lean. It recomputes the cases, expected values,
-Lean table and source scans.
+`e` holds the recorded packets. Use a Kamotsu built from this checkout.
+Archive replay recomputes the cases, expected values, Lean table and
+source scans. It checks the pending transcript without running Sail,
+Clang or Lean. The [reader table](runtime_evidence/readers.json) keeps
+the six source identities at revision `7013f4fc5` separate from the
+current checked files. The C probe retains its original comment to
+preserve its issued bytes. The packet checks the table digest and
+the reader checks every current file before returning the issued map.
 
 ```sh
 d=formal/native/reconciliation
+sh "$d/runtime_evidence/test.sh"
 python3.12 -OBS "$d/runtime_replay_packet.py" --evidence "$e" \
   --archive target/services-02/runtime-replay-20261222
 ```
 
 A fresh run repeats the recorded executions first. `integrated/retail` alone
-takes over an hour. Lean 4.30.0 with `leanchecker` must be on `PATH`.
+takes over an hour. Use Lean 4.30.0 with
+`leanchecker` and put `timeout` on `PATH`.
 
 ```sh
 python3.12 -B "$d/runtime_replay.py" --evidence "$e" --gmp /opt/homebrew/opt/gmp \

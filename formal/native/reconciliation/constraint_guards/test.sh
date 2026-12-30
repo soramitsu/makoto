@@ -137,3 +137,45 @@ sed 's/zM32_User = zuser/zM32_User = zsystem/' modes > bad
 refuse assumptions exits alu bad header assertion "$here/ALUExceptionReturn.sail"
 refuse assumptions exits alu modes assertion header "$here/ALUExceptionReturn.sail"
 echo "Checked 288 Sail uses, nine policy edits, 277 guards and eleven unchanged fallbacks"
+
+# Use the same rows for the switch, archived rule file and proofs. These
+# are synthetic inputs, with the issued identities for the build and ALU.
+profile=$here/profile.json
+claims=$here/claims.json
+"$reader" rules found > got
+cmp got policy
+"$reader" manifest "$profile" found patch > manifest
+head -n 1 manifest | cmp - policy
+tail -n 1 manifest > report
+jq -cS --arg patch "$(shasum -a 256 patch | cut -d' ' -f1)" \
+    --arg rules "$(shasum -a 256 policy | cut -d' ' -f1)" '
+    {parent,model,object,executable,runtime,
+     files:{"constraints.patch":$patch,"rules.json":$rules}}' "$profile" > expected
+cmp report expected
+jq '.runtime={}' "$profile" > bad
+refuse manifest bad found patch
+jq '.[5]|=.[0:2]' found > bad
+refuse manifest "$profile" bad patch
+jq '.[3][3]=["Constraint_OTHER"]' found > bad
+refuse rules bad
+
+cat code modes > model
+jq -nc --slurpfile k keys --slurpfile v values --slurpfile a "$claims" --slurpfile e exits \
+    '[$k[0],$v[0],$a[0].alu,$e[0]]' > observations
+set -- spans alu model header assertion "$here/ALUExceptionReturn.sail" "$here/ConstraintRows.lean.in"
+"$reader" proof "$profile" "$claims" found observations "$@" > package
+tail -n +2 package | cmp - lean
+head -n 1 package | jq -c '.[0]|[.guards,.rules,.keys,.values,.unguarded]' | cmp - rows
+head -n 1 package | jq -e --slurpfile s scan --slurpfile a "$claims" --slurpfile p "$profile" '
+    .[1]=={policy:$p[0].report,alu:$a[0].alu,assertions:277,unguarded:11,
+           oldFailures:194,rejected:$s[0][3]}' >/dev/null
+for expr in '.[0] |= .[1:]' '.[1][2] = "Constraint_BAD"' \
+        '.[1][4] = "Constraint_BAD"' '.[2] = "other"' '.[3][1] |= reverse'; do
+    jq "$expr" observations > bad
+    refuse proof "$profile" "$claims" found bad "$@"
+done
+jq '.controls=[]' "$claims" > bad
+refuse proof "$profile" bad found observations "$@"
+jq '.[1][1]=.[0][1]' found > bad
+refuse proof "$profile" "$claims" bad observations "$@"
+echo "Matched the policy manifest, proof tables and rendered Lean module."

@@ -44,7 +44,7 @@
 
 use crate::inventory::SourceRecord;
 use crate::names::{self, ObligationClass, ObligationId};
-use crate::{canon, codes, decode, needs_host_runtime, Capability, Language, Stage};
+use crate::{codes, decode, needs_host_runtime, Capability, Language, Stage};
 use makoto_base::{digest, from_canonical, Diagnostic, Digest, DigestKind, Span};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -521,7 +521,7 @@ impl PolicyOutcome {
 }
 
 /// A diagnostic about an Ofuda field at `path` (JSON-path style, e.g. `obligations[3].span`).
-pub(crate) fn err(code: &str, path: &str, msg: impl std::fmt::Display) -> Diagnostic {
+pub(crate) fn err(code: &str, path: impl std::fmt::Display, msg: impl std::fmt::Display) -> Diagnostic {
     Diagnostic::error(code, Span::DUMMY, format!("Ofuda `{path}`: {msg}"))
 }
 
@@ -564,6 +564,21 @@ impl Toolchain {
     }
 }
 
+impl ObligationRecord {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "id": self.id.as_str(),
+            "class": self.class.as_str(),
+            "span": self.span,
+            "goal": self.goal,
+            "status": self.status.as_str(),
+            "evidence": self.evidence,
+            "axioms": self.axioms,
+            "depends_on": self.depends_on,
+        })
+    }
+}
+
 impl Ofuda {
     /// The language the certificate is for, from `toolchain.makoto` (`None` for a version
     /// this toolchain does not build; such a certificate is read by the 0.1 schema).
@@ -578,6 +593,16 @@ impl Ofuda {
 
     /// The JSON value of this certificate (not validated).
     pub fn to_json(&self) -> Value {
+        self.json_with(Some(self.obligations.iter().map(ObligationRecord::to_json).collect()))
+    }
+
+    /// All fields except the obligation list, for comparisons that inspect
+    /// the records themselves.
+    pub(crate) fn metadata_json(&self) -> Value {
+        self.json_with(None)
+    }
+
+    fn json_with(&self, obligations: Option<Value>) -> Value {
         let caps = |s: &BTreeSet<Capability>| s.iter().map(|c| c.as_str()).collect::<Vec<_>>();
         let tool = |t: &ToolRecord| json!({ "version": t.version, "digest": t.digest.to_string() });
         let mut codegen = json!({
@@ -633,16 +658,9 @@ impl Ofuda {
             "used": caps(&self.capabilities.used),
             "reachable": caps(&self.capabilities.reachable),
         });
-        value["obligations"] = self.obligations.iter().map(|o| json!({
-            "id": o.id.as_str(),
-            "class": o.class.as_str(),
-            "span": o.span,
-            "goal": o.goal.to_string(),
-            "status": o.status.as_str(),
-            "evidence": o.evidence.map(|d| d.to_string()),
-            "axioms": o.axioms,
-            "depends_on": o.depends_on,
-        })).collect();
+        if let Some(rows) = obligations {
+            value["obligations"] = rows;
+        }
         value["summary"] = json!({
             "total": self.summary.total,
             "proved": self.summary.proved,
@@ -753,30 +771,29 @@ impl Ofuda {
 
         let mut ids = BTreeSet::new();
         for (i, o) in self.obligations.iter().enumerate() {
-            let p = format!("obligations[{i}]");
             if !ids.insert(o.id.as_str()) {
-                return Err(err(ORDER, &p, format!("duplicate obligation id `{}`", o.id)));
+                return Err(err(ORDER, &format!("obligations[{i}]"), format!("duplicate obligation id `{}`", o.id)));
             }
             if o.class != o.id.class() {
-                return Err(err(INCONSISTENT, &format!("{p}.class"), format!("class `{}` but the id `{}` names class `{}`", o.class, o.id, o.id.class())));
+                return Err(err(INCONSISTENT, &format!("obligations[{i}].class"), format!("class `{}` but the id `{}` names class `{}`", o.class, o.id, o.id.class())));
             }
             if !services && (o.class.is_02() || !o.id.is_01()) {
-                return Err(err(INVALID, &format!("{p}.id"), format!("`{}` is a 0.2 obligation id in a certificate for language {}", o.id, self.toolchain.makoto)));
+                return Err(err(INVALID, &format!("obligations[{i}].id"), format!("`{}` is a 0.2 obligation id in a certificate for language {}", o.id, self.toolchain.makoto)));
             }
             if !names::is_location(&o.span) {
-                return Err(err(INVALID, &format!("{p}.span"), format!("\"{}\" is not `path:line:col`", o.span.escape_debug())));
+                return Err(err(INVALID, &format!("obligations[{i}].span"), format!("\"{}\" is not `path:line:col`", o.span.escape_debug())));
             }
             match (o.status, o.evidence) {
-                (Status::Open, Some(_)) => return Err(err(INCONSISTENT, &format!("{p}.evidence"), "an open obligation has no selected evidence")),
-                (Status::Proved | Status::Assumed, None) => return Err(err(INCONSISTENT, &format!("{p}.evidence"), "a proved or assumed obligation names its evidence")),
+                (Status::Open, Some(_)) => return Err(err(INCONSISTENT, &format!("obligations[{i}].evidence"), "an open obligation has no selected evidence")),
+                (Status::Proved | Status::Assumed, None) => return Err(err(INCONSISTENT, &format!("obligations[{i}].evidence"), "a proved or assumed obligation names its evidence")),
                 _ => {}
             }
             if o.status == Status::Open && !o.axioms.is_empty() {
-                return Err(err(INCONSISTENT, &format!("{p}.axioms"), "an open obligation has no audited axioms"));
+                return Err(err(INCONSISTENT, &format!("obligations[{i}].axioms"), "an open obligation has no audited axioms"));
             }
             for a in o.axioms.iter().chain(&o.depends_on) {
                 if !names::is_opaque_name(a) {
-                    return Err(err(INVALID, &p, format!("\"{}\" is not a name", a.escape_debug())));
+                    return Err(err(INVALID, &format!("obligations[{i}]"), format!("\"{}\" is not a name", a.escape_debug())));
                 }
             }
         }
@@ -926,8 +943,39 @@ impl Ofuda {
     /// The canonical bytes, after [`Ofuda::validate`]. The `.ofuda` file is exactly these
     /// bytes (no trailing newline).
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, Diagnostic> {
+        use makoto_base::canon::append_canonical;
         self.validate()?;
-        Ok(canon(&self.to_json()).into_bytes())
+        // Let the schema determine the keys. Reserve the position of the
+        // obligation array but keep only one temporary record at a time.
+        let Value::Object(fields) = self.json_with(Some(Value::Null)) else {
+            unreachable!("a certificate is an object")
+        };
+        let mut fields: Vec<_> = fields.into_iter().collect();
+        fields.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut out = String::from("{");
+        let invalid = |e| err(codes::OFUDA_INVALID_VALUE, "ofuda", e);
+        for (i, (key, value)) in fields.into_iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            let obligations = key == "obligations";
+            append_canonical(&mut out, &Value::String(key)).map_err(invalid)?;
+            out.push(':');
+            if obligations {
+                out.push('[');
+                for (j, record) in self.obligations.iter().enumerate() {
+                    if j != 0 {
+                        out.push(',');
+                    }
+                    append_canonical(&mut out, &record.to_json()).map_err(invalid)?;
+                }
+                out.push(']');
+            } else {
+                append_canonical(&mut out, &value).map_err(invalid)?;
+            }
+        }
+        out.push('}');
+        Ok(out.into_bytes())
     }
 
     /// The Ofuda digest: kind `ofuda` over the canonical bytes.
@@ -946,6 +994,7 @@ pub fn read_ofuda(bytes: &[u8]) -> Result<Ofuda, Diagnostic> {
         Diagnostic::error(codes::OFUDA_NOT_CANONICAL, Span::DUMMY, format!("the Ofuda is not Makoto canonical JSON: {e}"))
     })?;
     let ofuda = decode::ofuda(&value)?;
+    drop(value);
     ofuda.validate()?;
     Ok(ofuda)
 }
@@ -957,6 +1006,30 @@ mod tests {
 
     fn bytes() -> Vec<u8> {
         sample_ofuda().to_canonical_bytes().unwrap()
+    }
+
+    #[test]
+    fn incremental_encoding_matches_the_complete_canonical_object() {
+        for mut o in [sample_ofuda(), crate::testutil::sample_ofuda_02()] {
+            for mode in [
+                SourceMode::Editable,
+                SourceMode::Pinned(crate::testutil::d(241)),
+                SourceMode::EditableRegistry(crate::testutil::d(242)),
+            ] {
+                o.sources.mode = mode;
+                let mut candidate = o.clone();
+                loop {
+                    candidate.summary = Summary::of(&candidate.obligations);
+                    let full = makoto_base::to_canonical(&candidate.to_json()).unwrap();
+                    let bytes = candidate.to_canonical_bytes().unwrap();
+                    assert_eq!(bytes, full.as_bytes());
+                    assert_eq!(read_ofuda(&bytes).unwrap(), candidate);
+                    if candidate.obligations.pop().is_none() {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     fn reject(text: &str) -> String {

@@ -7,7 +7,7 @@ export LC_ALL=C
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd -- "$here/../../../.." && pwd -P)
 usage() {
-    echo "usage: sh data_erased.sh --work NEW_DIR --compiler MAKOTOC --echo ECHO_JSON [--jobs N] [--proof CHECKED_DIR]"
+    echo "usage: sh data_erased.sh --work NEW_DIR --compiler MAKOTOC --echo ECHO_JSON [--jobs N] [--proof CHECKED_DIR] [--releases]"
 }
 fail() { echo "$*" >&2; exit 1; }
 absolute() {
@@ -15,9 +15,12 @@ absolute() {
     printf '%s/%s\n' "$dir" "$(basename "$1")"
 }
 
-jobs=2 work='' compiler='' echo_core='' proof=''
+jobs=2 releases=no work='' compiler='' echo_core='' proof=''
 while [ "$#" -gt 0 ]; do
-    case "$1" in --help|-h) usage; exit 0 ;; esac
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --releases) releases=yes; shift; continue ;;
+    esac
     [ "$#" -ge 2 ] && [ -n "$2" ] || { usage >&2; exit 2; }
     case "$1" in
         --work) work=$2 ;;
@@ -42,23 +45,37 @@ if [ -n "$proof" ]; then proof=$(CDPATH='' cd -- "$proof" && pwd -P); fi
 compiler=$(absolute "$compiler")
 echo_core=$(absolute "$echo_core")
 [ -x "$compiler" ] && [ -f "$echo_core" ] || fail 'missing compiler or echo Core'
+if [ "$releases" = yes ]; then
+    tool=$(command -v "${KAMOTSU:-kamotsu}") || fail 'missing Kamotsu'
+    KAMOTSU=$(absolute "$tool")
+    export KAMOTSU
+fi
 build() { sh "$here/service_build.sh" "$1" "$work/tools"; }
 package=$(absolute "${S1_PACKAGE:-$(build s1_package)}")
 calls=$(absolute "${S1_CALLS:-$(build s1_calls)}")
 erased=$(absolute "${S1_ERASED:-$(build s1_erased)}")
 logs=$work/logs
 mkdir "$logs"
+if [ "$releases" = yes ]; then
+    printf '%s\n' "$compiler" "$KAMOTSU" >"$logs/tools"
+    "$erased" snapshot "$logs/tools" >"$logs/tools-before"
+fi
 for plan in parents roots targets slots fixtures probes; do
     "$erased" plan "$plan" >"$logs/$plan"
 done
 "$package" collect "$logs/parents" "$here" "$work" >"$logs/all"
 : >"$logs/reused"
 if [ -n "$proof" ]; then
-    if [ -f "$proof/DataPackage.olean" ]; then
+    # A cache may cover only an earlier layer. Rebuild everything above it.
+    if [ -f "$proof/DataPackageFiles.olean" ] && [ -f "$proof/DataPackageLaws.olean" ] &&
+       [ -f "$proof/DataLemmaQuestions.olean" ]; then
         cp "$logs/all" "$logs/reused"
     else
-        # Earlier caches contain only the byte and call layers.
-        "$erased" plan base >"$logs/base"
+        level=base
+        if [ -f "$proof/DataPackageFiles.olean" ]; then level=files
+        elif [ -f "$proof/DataPackage.olean" ]; then level=package
+        fi
+        "$erased" plan "$level" >"$logs/base"
         "$package" collect "$logs/base" "$here" "$work" >"$logs/reused"
     fi
     while read -r _module rel; do
@@ -115,6 +132,17 @@ compile() {
 }
 for folder in libraries/prost examples/0.2/amount; do compile "${folder##*/}"; done
 while read -r fixture source; do compile "$fixture" "$source"; done <"$logs/fixtures"
+# A ghost assumption in place of the source assertion must be rejected
+# during compilation. Check both diagnostics before collecting any rows.
+mkdir -p ghostrefusal/src
+"$erased" manifest ghostrefusal >ghostrefusal/Kamotsu.toml
+"$erased" refusal "$here/DataErasedStrengthen.mkt" >ghostrefusal/src/main.mkt
+if "$compiler" emit-core "$work/ghostrefusal" >"$logs/refusal-core" 2>"$logs/refusal-errors"; then
+    fail 'compiler accepted a ghost assumption'
+fi
+if ! grep -q K0203 "$logs/refusal-errors" || ! grep -q K0208 "$logs/refusal-errors"; then
+    fail 'unexpected ghost assumption diagnostics'
+fi
 printf '%s\n' "$echo_core" >>"$logs/cores"
 edit() {
     i=0
@@ -181,3 +209,67 @@ done <"$logs/probes"
 "$erased" snapshot "$logs/cores" >"$logs/outputs"
 cmp "$logs/inputs" "$logs/outputs" || fail 'changed Core bytes'
 cat "$logs/results"
+
+# Use one compiler pair for all release and verify operations. The probes
+# run after the release subshell restores the pinned Lean toolchain.
+receipt_table() {
+    name=$1
+    dir=$work/release-$name
+    target=$dir/target/release
+    output=$work/$name-receipts
+    mkdir -p "$dir/src"
+    cp "$work/$name/src/main.mkt" "$dir/src/main.mkt"
+    "$erased" release "$name" >"$dir/Kamotsu.toml"
+    printf '%s\n' "$dir/src/main.mkt" "$dir/Kamotsu.toml" >"$logs/package"
+    "$erased" snapshot "$logs/package" >"$logs/before"
+    release_step prove --native-proofs
+    release_step build --release --native-proofs --locked --unreviewed
+    release_step verify "$target/$name.ofuda" "$target/$name" --unreviewed
+    mkdir "$output"
+    "$erased" receipts "$work/$name.json" "$target/$name.ofuda" "$target/$name.evidence" "$output" >"$logs/$name-counts"
+    release_snapshot >"$logs/$name-release"
+    release_step build --release --native-proofs --locked --unreviewed
+    release_snapshot >"$logs/$name-locked"
+    cmp "$logs/$name-release" "$logs/$name-locked" || fail "locked release changed for $name"
+}
+release_step() {
+    "$KAMOTSU" --package "$dir" "$@" </dev/null
+    "$erased" snapshot "$logs/package" >"$logs/after"
+    cmp "$logs/before" "$logs/after" || fail "changed release source for $name"
+}
+release_snapshot() {
+    {
+        printf '%s\n' "$dir/Kamotsu.lock" "$target/$name" "$target/$name.ofuda"
+        find "$target/$name.evidence" -type f -print
+    } >"$logs/release-files"
+    "$erased" snapshot "$logs/release-files"
+}
+if [ "$releases" = yes ]; then
+    "$erased" plan releases >"$logs/releases"
+    (
+        clean=''
+        rest=$PATH:
+        while [ -n "$rest" ]; do
+            part=${rest%%:*}
+            rest=${rest#*:}
+            if [ -n "$part" ] && [ ! -x "$part/lean" ] && [ ! -x "$part/elan" ]; then
+                clean=${clean:+$clean:}$part
+            fi
+        done
+        [ -n "$clean" ] || fail 'no release tools on PATH'
+        export PATH="$clean"
+        while IFS= read -r item; do receipt_table "$item"; done <"$logs/releases"
+    )
+    "$erased" snapshot "$logs/tools" >"$logs/tools-after"
+    cmp "$logs/tools-before" "$logs/tools-after" || fail 'changed release tools'
+    set --
+    while IFS= read -r item; do set -- "$@" "$work/$item-receipts"; done <"$logs/releases"
+    [ "$#" -eq 11 ] || fail 'incomplete receipt list'
+    lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$here/DataErasedReceiptsProbe.lean" \
+        "$1" "$2" "$3" "$4" "$5" "$6" "$7" </dev/null >"$logs/receipts" 2>&1 ||
+        { tail -c 3500 "$logs/receipts" >&2; exit 1; }
+    shift 7
+    lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$here/DataErasedSourceProofProbe.lean" \
+        "$@" </dev/null >>"$logs/receipts" 2>&1 || { tail -c 3500 "$logs/receipts" >&2; exit 1; }
+    "$erased" release-logs "$logs/receipts"
+fi

@@ -27,7 +27,20 @@ register snapshots and both observer templates.
   checks field order, outcomes and call boundaries, and emits the seed
   lines, a NUL separator and the ordered changes. Each endpoint is
   compared to its mode's initial seed. The independent
-  [expansion](../closure_execution.py) reconstructs every original byte.
+  [expansion](src/expansion.mkt) reconstructs every original byte.
+* `expand CALLS_AND_SCHEDULE MODES KEYS SEEDS BANK` checks the ten
+  ordered images of 1,391 registers. It feeds each unchanged range and
+  each replacement to the streaming SHA-256 implementation. The output
+  contains the recovered digest, ordered outcomes and change counts.
+* `controls SEEDS BANK` emits a JSON line of eight expected refusals
+  and the augmented input. `verdicts OUTCOMES TEXT` checks the positive
+  results and the [reason for each rejection](src/challenges.mkt).
+* `memory SCHEDULE_AND_IMAGE LOG` checks [byte traffic](src/traffic.mkt)
+  in program order. A second call must observe a changed byte written
+  by its predecessor. Omitting the initial image and resetting between
+  calls must each yield a stale read. `atomic-memory` checks the independent
+  single-call corpus without requiring those controls. Both modes emit
+  counter and access tables on separate JSON lines.
 * `plugin TEMPLATE STATE` joins the concrete Sail plugin with
   [the state comparison](../closure_state.ml).
   `observe WRAPPED HOOK` changes the [byte recorder](../ram_trials)
@@ -51,7 +64,7 @@ in 293,192 bytes and the corresponding 371-byte initial image.
 Three further schedule comparisons exercised tie breaking, changed
 writes and different register modes. Both readers rejected 41 changes
 to calls, traffic, schedules, register dumps and observer sources.
-The local release replayed 4,502 native goals and ran 931 native
+The local release replayed 6,171 native goals and ran 1,251 native
 examples. The locked build reproduced the executable, Ofuda and evidence.
 
 The two implementations produced the same 14,981-byte OCaml plugin
@@ -62,3 +75,10 @@ its own [fixture and model limitations](../initial_bank/README.md).
 Replaying the measured [full execution](../closure_state.md#reproduction)
 still requires the authenticated model, policy object, original direct
 logs and the Sail 0.19.0 environment.
+
+The expansion and traffic readers agreed with the previous implementation
+on 56 accepted inputs and 56 refusals. The 6,106-execution fixture covered
+8,493,446 register comparisons and 480 observing pairs. With modeled host
+output and the checked atomic predictor, the complete assemblies reproduced
+all ten ordinary files and all seven atomic files for 528 cases. These
+checks leave the authenticated Clang and Sail execution outstanding.

@@ -42,7 +42,7 @@ struct Declaration<'a> {
 }
 
 impl<'a> Declaration<'a> {
-    fn new(graph: &'a Graph, sources: &BTreeMap<String, Digest>, node: &'a Node, edge: &'a Edge) -> Self {
+    fn new(graph: &'a Graph, selected_source: Digest, node: &'a Node, edge: &'a Edge) -> Self {
         let (key, requested, registry, selected_version) = match &edge.requested {
             DependencyRequest::Path(path) => ("path", path.as_str(), None, None),
             DependencyRequest::Registry(req) => (
@@ -58,7 +58,7 @@ impl<'a> Declaration<'a> {
             requested,
             registry,
             selected_version,
-            selected_source: sources[&edge.package],
+            selected_source,
             replaced: graph.replaced.iter().any(|r| r.package == edge.package),
             field: format!("dependencies.{}.{key}", edge.package),
             manifest: node.directory.join("Kamotsu.toml").display().to_string(),
@@ -82,17 +82,9 @@ impl<'a> Declaration<'a> {
     }
 }
 
-fn sources(graph: &Graph) -> BTreeMap<String, Digest> {
-    graph
-        .nodes
-        .iter()
-        .map(|(name, node)| (name.clone(), source_digest(node)))
-        .collect()
-}
-
 /// Show each replacement with the old and new identities and every declaration it now
 /// satisfies. The JSON form is the same record in `plan` and `why`.
-fn replacements(ctx: &Ctx, graph: &Graph, sources: &BTreeMap<String, Digest>) -> Vec<Value> {
+fn replacements(ctx: &Ctx, graph: &Graph) -> Vec<Value> {
     let human = ctx.reporter.format() == Format::Human;
     if human && !graph.replaced.is_empty() {
         ctx.reporter.text("\nReplacements (a replaced plan is never released or locked)\n");
@@ -106,7 +98,7 @@ fn replacements(ctx: &Ctx, graph: &Graph, sources: &BTreeMap<String, Digest>) ->
                 node.edges
                     .iter()
                     .filter(|edge| edge.package == r.package)
-                    .map(move |edge| Declaration::new(graph, sources, node, edge))
+                    .map(move |edge| Declaration::new(graph, r.new_source, node, edge))
             })
             .collect();
         let pin = graph.source_lock.as_ref().and_then(|lock| lock.packages.get(&r.package));
@@ -133,6 +125,7 @@ fn replacements(ctx: &Ctx, graph: &Graph, sources: &BTreeMap<String, Digest>) ->
                 ctx.reporter.text("  ");
                 declaration.show(ctx);
             }
+            continue;
         }
         records.push(json!({
             "package": r.package,
@@ -420,7 +413,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         .flat_map(|node| {
             node.edges
                 .iter()
-                .map(|edge| Declaration::new(&graph, &inputs.sources, node, edge))
+                .map(|edge| Declaration::new(&graph, inputs.sources[&edge.package], node, edge))
         })
         .collect();
     let mut policies = BTreeMap::new();
@@ -463,7 +456,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         ctx.reporter.text("Approval digests (--expect-plan)\n");
         for (class, approval) in &approvals {
             let shown = match approval {
-                Approval::Ready(record) => record.approval_digest().to_string(),
+                Approval::Ready(record) => record.display_approval(plan_digest).to_string(),
                 Approval::NotMeasured => format!(
                     "not measured: requires the identity of the {} (pass --resolve-tools)",
                     needs(class, binds_host_libraries)
@@ -497,8 +490,10 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         }
         ctx.reporter.text("\nPackages\n");
     }
-    for node in graph.nodes.values() {
+    // PlanInputs traversed the same ordered nodes and measured each policy.
+    for (node, package) in graph.nodes.values().zip(&base.packages) {
         let name = &node.manifest.name;
+        debug_assert_eq!(name, &package.name);
         let source = inputs.sources[name];
         let replaced = graph.replaced.iter().any(|r| r.package == *name);
         let pin = graph
@@ -521,7 +516,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
             .iter()
             .map(|c| c.as_str())
             .collect();
-        let policy_digest = node.policy.digest();
+        let policy_digest = package.policy;
         let generator = node.manifest.generator.as_ref().map(|recipe| {
             let captured = node
                 .generator_files
@@ -585,7 +580,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
             packages.push(record);
         }
     }
-    let replacements = replacements(ctx, &graph, &inputs.sources);
+    let replacements = replacements(ctx, &graph);
     if human {
         ctx.reporter.text("\nEffective package policies\n");
         for (digest, policy) in policies {
@@ -667,22 +662,22 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         }
     }
     let settings = settings(ctx, lean);
-    let approval_records: Vec<Value> = approvals
-        .iter()
-        .map(|(class, approval)| {
-            let (digest, status, missing) = match approval {
-                Approval::Ready(record) => (Some(record.approval_digest()), "measured", None),
-                Approval::NotMeasured => (None, "not-measured", Some(needs(class, binds_host_libraries))),
-                Approval::Unavailable(missing) => (None, "unavailable", Some(missing.clone())),
-            };
-            json!({
-                "commands": class.commands, "for": class.names,
-                "native_required": class.native, "kernel_required": class.kernel,
-                "approval_digest": digest, "status": status, "unmeasured": missing,
-            })
-        })
-        .collect();
     if !human {
+        let approval_records: Vec<Value> = approvals
+            .iter()
+            .map(|(class, approval)| {
+                let (digest, status, missing) = match approval {
+                    Approval::Ready(record) => (Some(record.display_approval(plan_digest)), "measured", None),
+                    Approval::NotMeasured => (None, "not-measured", Some(needs(class, binds_host_libraries))),
+                    Approval::Unavailable(missing) => (None, "unavailable", Some(missing.clone())),
+                };
+                json!({
+                    "commands": class.commands, "for": class.names,
+                    "native_required": class.native, "kernel_required": class.kernel,
+                    "approval_digest": digest, "status": status, "unmeasured": missing,
+                })
+            })
+            .collect();
         ctx.reporter.record(
             "plan",
             json!({
@@ -752,7 +747,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
                 "wrote plan record {} for `{}` (approval digest {})",
                 path.display(),
                 class.commands(),
-                record.approval_digest()
+                record.display_approval(plan_digest)
             ),
         );
     }
@@ -823,18 +818,33 @@ fn visit_paths<'a>(
     path: &mut Vec<&'a str>,
     visit: &mut impl FnMut(&[&'a str]) -> bool,
 ) -> bool {
+    let start = path.len();
     let name = *path.last().expect("path starts with the graph root");
     if name == target {
         return visit(path);
     }
-    for edge in &graph.nodes[name].edges {
-        if counts[edge.package.as_str()].bits() == 0 {
+    // Preserve depth-first declaration order without consuming a call frame
+    // per dependency. Restore the caller's prefix even on an output error.
+    let mut stack = vec![graph.nodes[name].edges.iter()];
+    while let Some(edges) = stack.last_mut() {
+        let Some(edge) = edges.next() else {
+            stack.pop();
+            if path.len() > start {
+                path.pop();
+            }
+            continue;
+        };
+        let next = edge.package.as_str();
+        if counts[next].bits() == 0 {
             continue;
         }
-        path.push(&edge.package);
-        let keep_going = visit_paths(graph, counts, target, path, visit);
-        path.pop();
-        if !keep_going {
+        path.push(next);
+        if next != target {
+            stack.push(graph.nodes[next].edges.iter());
+        } else if visit(path) {
+            path.pop();
+        } else {
+            path.truncate(start);
             return false;
         }
     }
@@ -893,7 +903,6 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
         Ok(g) => g,
         Err(code) => return code,
     };
-    let digests = sources(&graph);
     let replaced: BTreeSet<&str> = graph.replaced.iter().map(|r| r.package.as_str()).collect();
     let mark = |path: &[&str]| {
         let names: Vec<_> = path.iter().filter(|name| replaced.contains(**name)).copied().collect();
@@ -915,6 +924,10 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
         ctx.reporter.diagnostic(&diagnostic, &SourceMap::new());
         return FAILURE;
     };
+    // An explanation needs only the selected snapshot and the destinations
+    // of the declarations it reports. Discovery still checks the entire graph.
+    let source = source_digest(selected);
+    let mut digests = BTreeMap::from([(package, source)]);
     let counts = path_counts(&graph, package);
     let count = &counts[graph.root.as_str()];
     let streamed = all_paths && count > &BigUint::from(STREAM_ABOVE);
@@ -936,6 +949,7 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
     let human = ctx.reporter.format() == Format::Human;
     let visible_edges: BTreeSet<_> = paths
         .iter()
+        .filter(|_| human && !all_paths)
         .flat_map(|path| path.windows(2).map(|pair| (pair[0], pair[1])))
         .collect();
     let mut edges = Vec::new();
@@ -947,11 +961,12 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
             let shown =
                 visible_edges.contains(&(node.manifest.name.as_str(), edge.package.as_str()));
             if counts[edge.package.as_str()].bits() != 0 && (!human || all_paths || shown) {
-                edges.push(Declaration::new(&graph, &digests, node, edge));
+                let digest = digests.entry(edge.package.as_str())
+                    .or_insert_with(|| source_digest(&graph.nodes[&edge.package]));
+                edges.push(Declaration::new(&graph, *digest, node, edge));
             }
         }
     }
-    let source = digests[package];
     let is_replaced = replaced.contains(package);
     let pin = graph
         .source_lock
@@ -992,7 +1007,7 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
         let path_count = i64::try_from(count)
             .map(Value::from)
             .unwrap_or_else(|_| Value::String(count.to_string()));
-        let replacements = replacements(ctx, &graph, &digests);
+        let replacements = replacements(ctx, &graph);
         ctx.reporter.record(
             "why",
             json!({
@@ -1053,7 +1068,7 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
         }
     }
     if human {
-        replacements(ctx, &graph, &digests);
+        replacements(ctx, &graph);
     }
     SUCCESS
 }

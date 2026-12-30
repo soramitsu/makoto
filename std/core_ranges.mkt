@@ -45,3 +45,43 @@ pub fn find(ranges: &[u8], id: u64, limit: usize) -> Option<Entry> {
     if size == 0 || start >= limit || size > limit-start { return None; }
     Some(Entry { pc:pc, start:start, end:start+size })
 }
+
+fn names(core: &[u8], lemmas: bool) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_object::checked(&core)?;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[");
+    let mut comma = false;
+    let count = if lemmas { 2usize } else { 1usize };
+    for table in 0usize..count {
+        let at = if table == 0 { field(&doc,0,b"fns") } else { field(&doc,0,b"lemmas") };
+        let rows = array_offsets(&doc,at)?;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let id = field(&doc,rows[i],b"name");
+            let scope = string(&doc,field(&doc,id,b"module"))?;
+            let local = string(&doc,field(&doc,id,b"name"))?;
+            let prefix = std::bytes::concat(&scope,b"::")?;
+            let name = std::bytes::concat(&prefix,&local)?;
+            let quoted = std::json_string::encode(&name)?;
+            if comma { std::byte_writer::put(&mut out,b","); }
+            comma = true;
+            std::byte_writer::put(&mut out,&quoted);
+        }
+    }
+    std::byte_writer::put(&mut out,b"]");
+    std::byte_writer::finish(out)
+}
+
+pub fn function_names(core: &[u8]) -> Option<Vec<u8>> {
+    if core.len() == 0 { return None; }
+    let data = names(&core,false)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}
+
+pub fn declaration_names(core: &[u8]) -> Option<Vec<u8>> {
+    if core.len() == 0 { return None; }
+    let data = names(&core,true)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}

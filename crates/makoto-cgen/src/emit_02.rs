@@ -395,8 +395,10 @@ impl Function<'_, '_> {
         let empty_slice = as_slice && matches!(ty.base(self.program), Ty::Array(_, 0));
         if !empty_slice && !self.extra.consts.contains_key(&n) {
             let name = self.layout.name(&ty, span)?;
-            let value = self.constant(&def.value, &ty, span)?;
-            self.extra.consts.insert(n, format!("static const {name} mk_const{n} = {value};\n"));
+            let mut declaration = format!("static const {name} mk_const{n} = ");
+            self.constant(&def.value, &ty, span, &mut declaration)?;
+            declaration.push_str(";\n");
+            self.extra.consts.insert(n, declaration);
         }
         Ok(ty)
     }
@@ -441,48 +443,48 @@ impl Function<'_, '_> {
         }
     }
 
-    /// The C constant initializer of a lent package constant's value.
-    fn constant(&mut self, value: &Spec, ty: &Ty, span: Span) -> GenResult<String> {
-        let shape = self.shape(ty);
+    /// Append to the pending declaration. No partial initializer is published on error.
+    fn constant(&mut self, value: &Spec, ty: &Ty, span: Span, out: &mut String) -> GenResult<()> {
+        let shape = ty.base(self.program);
         let unsupported_value = || unsupported(span, "this constant value in read-only data");
-        Ok(match (&value.kind, &shape) {
-            (SpecKind::Coerce(inner) | SpecKind::Lift(inner), _) => return self.constant(inner, ty, span),
-            (SpecKind::Unit, _) => "{0}".to_owned(),
-            (SpecKind::Bool(b), Ty::Bool) => u8::from(*b).to_string(),
+        match (&value.kind, shape) {
+            (SpecKind::Coerce(inner) | SpecKind::Lift(inner), _) => return self.constant(inner, ty, span, out),
+            (SpecKind::Unit, _) => out.push_str("{0}"),
+            (SpecKind::Bool(b), Ty::Bool) => out.push(if *b { '1' } else { '0' }),
             (SpecKind::Int(text), Ty::Int(t)) => {
-                crate::integer::literal(*t, text).ok_or_else(|| bad_core(span, "invalid integer constant"))?
+                out.push_str(&crate::integer::literal(*t, text).ok_or_else(|| bad_core(span, "invalid integer constant"))?);
             }
-            (SpecKind::Int(text), Ty::BigInt | Ty::BigUint) => self.extra.integers.initializer(text, span)?,
-            (SpecKind::IntMin(t), Ty::Int(_)) => crate::integer::literal(*t, &t.min_big().to_string()).ok_or_else(unsupported_value)?,
-            (SpecKind::IntMax(t), Ty::Int(_)) => crate::integer::literal(*t, &t.max_big().to_string()).ok_or_else(unsupported_value)?,
+            (SpecKind::Int(text), Ty::BigInt | Ty::BigUint) => out.push_str(&self.extra.integers.initializer(text, span)?),
+            (SpecKind::IntMin(t), Ty::Int(_)) => out.push_str(&crate::integer::literal(*t, &t.min_big().to_string()).ok_or_else(unsupported_value)?),
+            (SpecKind::IntMax(t), Ty::Int(_)) => out.push_str(&crate::integer::literal(*t, &t.max_big().to_string()).ok_or_else(unsupported_value)?),
             (SpecKind::Variant(_, index, payload), Ty::Enum(id)) => {
                 if payload.is_empty() {
-                    format!("{{ .tag = UINT32_C({index}) }}")
+                    write!(out, "{{ .tag = UINT32_C({index}) }}").expect("String write");
                 } else {
                     let Some(TypeDef::Enum(e)) = self.program.types.get(id.index()) else {
                         return Err(bad_core(span, "constant of an unknown enum"));
                     };
-                    let types = e.payload(*index).to_vec();
-                    let mut fields = Vec::new();
-                    for (field, t) in payload.iter().zip(&types) {
-                        fields.push(self.constant(field, t, span)?);
+                    write!(out, "{{ .tag = UINT32_C({index}), .u = {{ .v{index} = {{ ").expect("String write");
+                    for (i, (field, t)) in payload.iter().zip(e.payload(*index)).enumerate() {
+                        if i != 0 { out.push_str(", "); }
+                        self.constant(field, t, span, out)?;
                     }
-                    format!("{{ .tag = UINT32_C({index}), .u = {{ .v{index} = {{ {} }} }} }}", fields.join(", "))
+                    out.push_str(" } } }");
                 }
             }
             (SpecKind::Struct(_, fields), Ty::Struct(id)) => {
                 let Some(TypeDef::Struct(s)) = self.program.types.get(id.index()) else {
                     return Err(bad_core(span, "constant of an unknown struct"));
                 };
-                let types: Vec<Ty> = s.fields.iter().map(|f| f.ty.clone()).collect();
                 if fields.is_empty() {
-                    "{0}".to_owned()
+                    out.push_str("{0}");
                 } else {
-                    let mut out = Vec::new();
-                    for (field, t) in fields.iter().zip(&types) {
-                        out.push(self.constant(field, t, span)?);
+                    out.push_str("{ ");
+                    for (i, (field, def)) in fields.iter().zip(&s.fields).enumerate() {
+                        if i != 0 { out.push_str(", "); }
+                        self.constant(field, &def.ty, span, out)?;
                     }
-                    format!("{{ {} }}", out.join(", "))
+                    out.push_str(" }");
                 }
             }
             (SpecKind::Array(items) | SpecKind::SeqLit(items), Ty::Array(element, n)) => {
@@ -490,13 +492,14 @@ impl Function<'_, '_> {
                     return Err(bad_core(span, "constant array length differs from its type"));
                 }
                 if items.is_empty() {
-                    "{0}".to_owned()
+                    out.push_str("{0}");
                 } else {
-                    let mut out = Vec::new();
-                    for item in items {
-                        out.push(self.constant(item, element, span)?);
+                    out.push_str("{ .data = { ");
+                    for (i, item) in items.iter().enumerate() {
+                        if i != 0 { out.push_str(", "); }
+                        self.constant(item, element, span, out)?;
                     }
-                    format!("{{ .data = {{ {} }} }}", out.join(", "))
+                    out.push_str(" } }");
                 }
             }
             (SpecKind::Repeat(item, len), Ty::Array(element, n)) => {
@@ -504,18 +507,34 @@ impl Function<'_, '_> {
                     return Err(bad_core(span, "constant array length differs from its type"));
                 }
                 if *n == 0 {
-                    "{0}".to_owned()
+                    out.push_str("{0}");
                 } else {
-                    let one = self.constant(item, element, span)?;
-                    format!("{{ .data = {{ {} }} }}", vec![one; *n as usize].join(", "))
+                    out.push_str("{ .data = { ");
+                    let start = out.len();
+                    self.constant(item, element, span, out)?;
+                    let end = out.len();
+                    // A short repeat expression can stand for a large initializer.
+                    // Reserve its expansion once, including the trailing braces.
+                    let too_large = || unsupported(span, "constant initializer too large for C emission");
+                    let extra = (end - start + 2).checked_mul((*n - 1) as usize)
+                        .and_then(|size| size.checked_add(4)).ok_or_else(too_large)?;
+                    out.try_reserve(extra).map_err(|_| too_large())?;
+                    for _ in 1..*n {
+                        out.push_str(", ");
+                        out.extend_from_within(start..end);
+                    }
+                    out.push_str(" } }");
                 }
             }
-            (SpecKind::Some(item), Ty::Option(payload)) if !self.layout.niche(&shape) => {
-                format!("{{ .tag = 1, .value = {} }}", self.constant(item, payload, span)?)
+            (SpecKind::Some(item), Ty::Option(payload)) if !self.layout.niche(shape) => {
+                out.push_str("{ .tag = 1, .value = ");
+                self.constant(item, payload, span, out)?;
+                out.push_str(" }");
             }
-            (SpecKind::None, Ty::Option(_)) => "{0}".to_owned(),
+            (SpecKind::None, Ty::Option(_)) => out.push_str("{0}"),
             _ => return Err(unsupported_value()),
-        })
+        }
+        Ok(())
     }
 
     fn spawn(&mut self, dst: LocalId, callee: FnId, args: &[Operand], span: Span) -> GenResult<()> {

@@ -42,6 +42,32 @@ check witnesses '{"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f2001
 check witnesses '{}' '[]'
 check witnesses reject '[["","missing"]]'
 
+# Candidate selection follows path components, ignoring unpaired inputs.
+# Exercise spaces and line breaks in a directory and an existing link.
+archive=$temp/witnesses
+first="$archive/a/with space
+and newline"
+second="$archive/a-x"
+mkdir -p "$first" "$second" "$archive/incomplete" "$archive/other"
+for dir in "$second" "$first"; do
+    printf abc >"$dir/problem.cnf"
+    : >"$dir/refutation.lrat"
+done
+printf other >"$archive/incomplete/problem.cnf"
+: >"$archive/other/refutation.lrat"
+key=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+MAKOTO_EFFECT_GROUPS=$bin bash "$here/witnesses.sh" "$archive" "$temp/by-digest"
+test "$(readlink "$temp/by-digest/$key")" = "$(cd "$first" && pwd -P)"
+test "$(find "$temp/by-digest" -type l | wc -l)" -eq 1
+mkdir "$temp/existing"
+ln -s "$second" "$temp/existing/$key"
+MAKOTO_EFFECT_GROUPS=$bin bash "$here/witnesses.sh" "$archive" "$temp/existing"
+test "$(readlink "$temp/existing/$key")" = "$second"
+printf '/partial/problem.cnf' >"$temp/fragment"
+if "$bin" witness-paths "$temp/fragment" >"$temp/actual" 2>"$temp/errors"; then exit 1; fi
+test ! -s "$temp/actual"
+
+
 check sha true '{"functions":["sha512::rotate_right","sha2::x","sha256::y"],"rows":[{"name":"sha2::x","requires_entries":[]},{"name":"sha256::y","requires_entries":["sha2::x"]}]}'
 check sha reject '{"functions":["sha2::x","sha256::y"],"rows":[{"name":"sha2::x","requires_entries":["sha256::y"]},{"name":"sha256::y","requires_entries":[]}]}'
 check sha reject '{"functions":["sha2::x"],"rows":[]}'
@@ -64,6 +90,35 @@ check literals reject "$(echo "$lit" | sed 's/:2,/:1,/')"
 frames='{"images":["a","a","a"],"functions":["frame::read_word","frame::inspect_header_bounded"],"rows":[{"name":"frame::inspect_header_bounded","assumes":["crc","Darwin bzero contract","write_word","certified frame::read_word"]}]}'
 check frames '[{"requires_entries":["frame::read_word","frame::write_word"],"requires_helpers":["_mk_crc64_xz_copy"]}]' "$frames"
 check frames reject "$(echo "$frames" | sed 's/"a"/"b"/')"
+
+# Rebuild the rows from the actual shape of the streaming header, CRC
+# range and source-bridge receipts. Preserve all independent proof fields.
+basic='{"fns":[{"name":{"module":"frame","name":"open_frame"}}]}'
+extended=$(printf %s "$basic" |jq '.fns += (["inspect_header","inspect_header_bounded","range"]|map({name:{module:"frame",name:.}}))')
+check frame-mode basic "$basic"
+check frame-mode streaming "$extended"
+printf %s "$extended" >"$temp/extended"
+printf %s '[{"name":"frame::open_frame","assumes":["write_word"],"proof":"p"}]' >"$temp/open"
+: >"$temp/empty"
+check frame-report '[{"assumes":["write_word"],"name":"frame::open_frame","proof":"p","requires_entries":["frame::write_word"]}]' \
+    "$basic" "$temp/open" "$temp/empty" "$temp/empty"
+echo '[{"image_sha256":"a","domain":"window","reachable_header_words":3},
+       {"image_sha256":"a","domain":"range","start":160,"name":"frame::range"},
+       {"image_sha256":"a","theorem":"Bridge.t"}]' >"$temp/stream"
+echo '{"functions":[[160,0,20]]}' >"$temp/functions"
+"$bin" frame-report "$temp/extended" "$temp/open" "$temp/stream" "$temp/functions" >"$temp/streaming"
+jq -e 'length==4 and .[0].proof=="p" and .[1].reachable_words==2 and
+       .[1].requires_entries==["frame::inspect_header_bounded"] and
+       .[2].requires_entries==["frame::read_word"] and .[2].reachable_words==3 and
+       .[3].theorem=="Bridge.t" and .[3].reachable_words==5 and .[3].requires_entries==[]' \
+    "$temp/streaming" >/dev/null
+check frame-report reject "$basic" "$temp/open" "$temp/stream" "$temp/functions"
+check frame-report reject "$extended" "$temp/open" "$temp/empty" "$temp/empty"
+for mutation in '.[1].start+=4' '.[2].image_sha256="changed"' 'del(.[2].theorem)' \
+                '.[1].name="frame::open_frame"' 'del(.[0])'; do
+    jq "$mutation" "$temp/stream" >"$temp/change"
+    check frame-report reject "$extended" "$temp/open" "$temp/change" "$temp/functions"
+done
 
 # A tail branch, imported call, backward call, and return.
 printf '\001\000\000\024\003\000\000\224\376\377\377\227\300\003\137\326' > "$temp/code"
@@ -171,6 +226,41 @@ jq -n --slurpfile groups "$temp/groups" '{
 "$bin" index "$temp/index" "$temp/image" "$temp/core" "$temp/proofs" "$temp/calls" "$temp/pins" >"$temp/receipt"
 jq -e '.core_entries==1 and .proof_families.core==1 and .whole_package_functional_refinement==false' "$temp/receipt" >/dev/null
 jq --slurpfile r "$temp/receipt" '.previous=$r[0]' "$temp/index" >"$temp/resume"
+
+# Bind groups in checker order, keeping null ordinals for intrinsics.
+echo '{"fns":[{"intrinsic":"I"},{"intrinsic":null,"name":{"module":"p","name":"f"}}]}' >"$temp/program"
+echo '{"entries":[[1,160]],"functions":[[160,0,4]],"symbols":[[160,"_f"]]}' >"$temp/meta"
+"$bin" packet "$temp/groups" "$temp/program" "$temp/meta" >"$temp/packet"
+jq -e --argjson labels "$families" '
+    .labels==$labels and .bound==[[1,160]] and .functions==[[160,0,4]] and
+    .groups[0]==[{name:"p::f"}] and (.groups|length)==11 and
+    .fns==[null,{module:"p",name:"f"}]' "$temp/packet" >/dev/null
+jq '.["saniwa-a2"]=[{}]' "$temp/groups" >"$temp/extra"
+"$bin" replay-packet "$temp/extra" "$temp/program" "$temp/meta" | cmp "$temp/packet" -
+check packet reject "$(cat "$temp/extra")" "$temp/program" "$temp/meta"
+check packet reject "$(jq 'del(.core)' "$temp/groups")" "$temp/program" "$temp/meta"
+check packet reject "$(jq '.crc16={}' "$temp/groups")" "$temp/program" "$temp/meta"
+
+jq '.helper' "$temp/index" >"$temp/crc"
+jq '.adapter' "$temp/index" >"$temp/adapter"
+jq '.generated' "$temp/index" >"$temp/routines"
+"$bin" helper-inputs "$temp/groups" "$temp/meta" "$temp/crc" "$temp/adapter" >"$temp/helpers"
+jq -e '.entries=={_norito_generated_main:true} and .symbols==[[160,"_f"]] and
+       .literals==[] and (.crc.image_sha256|length)==64' "$temp/helpers" >/dev/null
+"$bin" request "$temp/groups" "$temp/crc" "$temp/adapter" "$temp/routines" "$temp/empty" >"$temp/assembled"
+jq -e -s '.[0]==.[1]' "$temp/index" "$temp/assembled" >/dev/null
+"$bin" request "$temp/groups" "$temp/crc" "$temp/adapter" "$temp/routines" "$temp/receipt" >"$temp/assembled"
+jq -e -s '.[0]==.[1]' "$temp/resume" "$temp/assembled" >/dev/null
+jq -s '.' "$temp/proofs" "$temp/calls" >"$temp/checked"
+for name in proofs callees report; do
+    case $name in
+        proofs) input=checked; filter='.[0]' ;;
+        callees) input=checked; filter='.[1]' ;;
+        report) input=receipt; filter='.' ;;
+    esac
+    jq -aS "$filter" "$temp/$input" >"$temp/formatted"
+    "$bin" "$name-file" "$temp/$input" | cmp "$temp/formatted" -
+done
 check index "$(cat "$temp/receipt")" "$(cat "$temp/resume")" "$temp/image" "$temp/core" "$temp/proofs" "$temp/calls" "$temp/pins"
 for change in '.previous.core_sha256="x"' '.adapter.machine_sha256="y"' '.helper.image_sha256="z"' 'del(.groups.core)'; do
     check index reject "$(jq "$change" "$temp/resume")" "$temp/image" "$temp/core" "$temp/proofs" "$temp/calls" "$temp/pins"
@@ -187,4 +277,53 @@ jq -e 'length==64' "$temp/digest" >/dev/null
 jq '.[1]["p::f"]=["missing"]' "$temp/checked" >"$temp/changed"
 check replay reject "$(cat "$temp/receipt")" "$temp/image" "$temp/core" "$temp/proofs" "$temp/calls" "$temp/changed"
 check replay reject "$(cat "$temp/receipt")" "$temp/image" "$temp/core" "$temp/proofs" "$temp/bad-calls" "$temp/checked"
+
+# Observe only the named effects while preserving the producer's row order
+# and full-width integers. A changed identity or repeated row fails closed.
+echo '{"entries":[{"name":"b","n":18446744073709551615},{"name":"a"}]}' >"$temp/scalar"
+check checked-entries '[{"name":"b","n":18446744073709551615},{"name":"a"}]' '["a","b"]' "$temp/scalar"
+check checked-entries reject '["b","b"]' "$temp/scalar"
+check checked-entries reject '["a","x"]' "$temp/scalar"
+echo '{"entries":[{"name":"a"},{"name":"a"}]}' >"$temp/scalar"
+check checked-entries reject '["a","b"]' "$temp/scalar"
+check test-names '["p::yes"]' '{"fns":[{"name":{"module":"p","name":"no"},"test":false},{"name":{"module":"p","name":"yes"},"test":true}]}'
+check test-names reject '{"fns":[{"name":{"module":"p","name":"bad"}}]}'
+lit=$(echo "$lit" | jq '{
+    public:[{name:"literal::parse"},{name:"literal::format"}],
+    helper:{symbol:"cache"}, fixtures:.fixtures,
+    observed:{closed:(.fixtures|map({name:.,excluded_paths:[]})),controls:.controls}}')
+echo "$lit" >"$temp/literal"
+"$bin" literal-report "$temp/literal" >"$temp/checked"
+jq -e 'length==5 and .[1].cache_helper.symbol=="cache" and .[1].cache_helper_total
+    and .[2].mutation_checks==1' "$temp/checked" >/dev/null
+for change in '.observed.closed[2].excluded_paths=["skip"]' '.observed.controls=0' 'del(.helper)'; do
+    check literal-report reject "$(echo "$lit" | jq "$change")"
+done
+
+mkdir "$temp/rows"
+for name in $(echo "$families" | jq -r '.[]'); do
+    jq --arg n "$name" '.[$n]' "$temp/groups" >"$temp/rows/$name"
+done
+echo '[{"name":"p::g"}]' >"$temp/rows/containers"
+echo '[{"name":"p::g"},{"name":"p::h"}]' >"$temp/rows/saniwa-a2"
+echo '["p::f"]' | jq -cj . >"$temp/value"
+"$bin" leaf-names "$temp" | cmp "$temp/value" -
+printf '["p::f","p::g"]' >"$temp/value"
+"$bin" unit-names "$temp" | cmp "$temp/value" -
+printf '["p::f","p::g","p::h"]' >"$temp/value"
+"$bin" unit-names "$temp" --portable | cmp "$temp/value" -
+"$bin" groups "$temp" --portable >"$temp/all"
+"$bin" portable-packet "$temp/all" "$temp/program" "$temp/meta" >"$temp/packet"
+jq -e '.labels[2]=="saniwa-a2" and .groups[2][1].name=="p::h" and (.groups|length)==12' "$temp/packet" >/dev/null
+check portable-packet reject "$(cat "$temp/groups")" "$temp/program" "$temp/meta"
+echo '{"entries":["_norito_generated_main"]}' >"$temp/portable"
+"$bin" portable-inputs "$temp/all" "$temp/meta" "$temp/crc" "$temp/portable" >"$temp/observed"
+jq -e '.entries==["_norito_generated_main"]' "$temp/observed" >/dev/null
+"$bin" groups "$temp" >"$temp/all"
+jq -e 'length==11 and .containers[0].name=="p::g" and (has("saniwa-a2")|not)' "$temp/all" >/dev/null
+jq -e '.checker=="core" and .entries[0].name=="p::f" and (.image_sha256|length)==64' "$temp/rows/core.json" >/dev/null
+"$bin" publish "$temp/receipt" proofs-A >"$temp/public"
+jq -e '.proof_directory=="proofs-A" and .core_entries==1' "$temp/public" >/dev/null
+check publish reject "$(cat "$temp/receipt")" 'proofs-../out'
+check publish reject "$(cat "$temp/receipt")" 'proofs-'
 echo "Release effect group checks passed"

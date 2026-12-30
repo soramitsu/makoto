@@ -127,6 +127,33 @@ test "$(digest <"$temp/out/calls.json")" = "$(jq -r .call_inventory_sha256 "$tem
 test "$(digest <"$temp/out/imports.json")" = "$(jq -r .import_inventory_sha256 "$temp/published")"
 test "$(digest <"$temp/manifest")" = "$(jq -r .check_manifest_sha256 "$temp/published")"
 
+# The fresh release uses the same checked site inventory and adds the
+# source verifier result, linked build and exact rule snapshot.
+jq 'map_values(.file // {})' "$temp/manifest" >"$temp/mapping"
+"$bin" regenerated "$temp/mapping" "$temp" >"$temp/regenerated"
+jq -es '.[0]==.[1]' "$temp/regenerated" "$temp/claims" >/dev/null
+jq '.guards="../guards.json"' "$temp/mapping" >"$temp/change"
+reject regenerated "$temp/change" "$temp"
+jq 'del(.frame)' "$temp/mapping" >"$temp/change"
+reject regenerated "$temp/change" "$temp"
+mkdir -p "$temp/new/build"
+echo '{"summary":{"goals":3}}' >"$temp/cert"
+echo '{"source":"digest"}' >"$temp/rules"
+jq '.[2] | {image_sha256}' "$temp/composition" >"$temp/build"
+echo '{"image_sha256":"changed"}' >"$temp/wrong"
+set -- "$temp/cert" "$temp/rules" proofs-X "$temp/new"
+reject fresh "$temp/composition" "$temp/binding" "$temp/wrong" "$@"
+reject fresh "$temp/composition" "$temp/binding" "$temp/build" "$temp/cert" "$temp/rules" 'proofs-/bad' "$temp/new"
+test ! -e "$temp/new/composition.json"
+"$bin" fresh "$temp/composition" "$temp/binding" "$temp/build" "$@" >"$temp/full"
+cmp "$temp/new/calls.json" "$temp/out/calls.json"
+cmp "$temp/new/imports.json" "$temp/out/imports.json"
+jq -es '.[0]==.[1] and .[0].source_obligations.goals==3 and
+    .[0].proof_directory=="proofs-X" and .[0].build.lowering=="release"' \
+    "$temp/new/composition.json" "$temp/full" >/dev/null
+test "$(printf '%s' '{"source": "digest"}' | digest)" = "$(jq -r .rules_sha256 "$temp/full")"
+
+
 # The independent inventory generator emitted these Lean declarations
 # for sha2::new on the linked Norito release image.
 xxd -r -p > "$temp/arm" <<'HEX'

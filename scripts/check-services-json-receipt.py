@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Compare a typed Niue browser receipt with the checked Makoto JSON writer.
+"""Compare two independent Makoto implementations of Niue receipt serialization.
 
-The pinned Rust reader deserializes the two real receipt structs. The Makoto
-driver checks both object schemas before writing the original payload span.
+The standard library model decodes the two receipt structs. The serde_json
+client checks both object schemas before writing the original payload span.
 Signature validation and receipt issuance are outside this serialization test.
 """
 import argparse
@@ -13,15 +13,14 @@ from pathlib import Path
 import re
 import runpy
 import struct
-import subprocess
-import tempfile
 from typing import NamedTuple
 
-generic = runpy.run_path(str(Path(__file__).with_name("check-services-json-rust.py")))
-ROOT, SUPPORT, require = (generic[k] for k in ("ROOT", "SUPPORT", "require"))
+generic = runpy.run_path(str(Path(__file__).with_name("check-services-json.py")))
+ROOT, require = generic["ROOT"], generic["require"]
 FIXTURE = "niue-core/tests/fixtures/historical/browser-native-fee-authority-signature.json"
 FIXTURE_HASH = "52eadf87d115e5a8cd51338e8e3a8df69df6f59449dc5a5e2f2d39161df46a85"
 INPUTS = "e9f95348564486e9226ee728c067db0e2e35384d2c566f83c631b5f3413dd334"
+REFERENCE = "52f6392a188452c94f4921325c23dbe845be48f665c404adae9a4cd5832cc7eb"
 # Browser-safe integers are a writer constraint, narrower than the u64 reader.
 SAFE = (1 << 53) - 1
 U64 = (1 << 64) - 1
@@ -88,12 +87,12 @@ def cases(raw):
                 yield change(key + "." + token, source.replace(member, prefix + token.encode()), reason)
 
 
-def compare(rows, rust, native):
-    require(len(rows) == len(rust) == len(native), "wrong receipt response count")
+def compare(rows, references, native):
+    require(len(rows) == len(references) == len(native), "wrong receipt response count")
     require(len({r.label for r in rows}) == len(rows) and rows, "empty or duplicate case inventory")
     counts = Counter()
     report = []
-    for row, reference, actual in zip(rows, rust, native, strict=True):
+    for row, reference, actual in zip(rows, references, native, strict=True):
         label, document, body, error = row
         if not body or error:
             expected = "range" if body else "read"
@@ -112,38 +111,31 @@ def compare(rows, rust, native):
                     f"{label} canonical payload bytes or consistency checks differ")
             counts["written"] += 1
         report.append(dict(label=label, input_sha256=sha256(document).hexdigest(),
-                           rust=reference, makoto=actual))
+                           reference=reference, makoto=actual))
     return counts, report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu")
-    parser.add_argument("--kasumi", type=Path, default=ROOT.parent / "kasumi")
-    parser.add_argument("--niue-payments", type=Path, default=ROOT.parent / "niue-payments")
-    parser.add_argument("--report", type=Path)
+    generic["arguments"](parser)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--niue-payments", type=Path, default=ROOT.parent / "niue-payments")
+    source.add_argument("--fixture", type=Path, help="pinned historical receipt file without a Git checkout")
     args = parser.parse_args()
-    raw = generic["git"](args.niue_payments, "show", generic["NIUE"] + ":" + FIXTURE)
+    raw = (args.fixture.read_bytes() if args.fixture else
+           generic["git"](args.niue_payments, "show", generic["NIUE"] + ":" + FIXTURE))
     rows = list(cases(raw))
     payload = b"".join(struct.pack(">I", len(r.document)) + r.document for r in rows)
     require(len(rows) == len({r.document for r in rows}) == 150
             and sha256(payload).hexdigest() == INPUTS, "changed typed receipt corpus")
     vectors = b"".join(generic["corpus"].record("t", r.document) for r in rows)
-    tool = args.kamotsu.resolve(strict=True)
-    digest = sha256(tool.read_bytes()).hexdigest()
-    with tempfile.TemporaryDirectory(prefix="typed-niue-") as tmp:
-        work = Path(tmp).resolve()
-        reference = generic["build_reference"](work, args.kasumi, args.niue_payments, typed_receipt=True)
-        driver = generic["build_makoto"](work, tool, receipt_driver=(SUPPORT / "receipt.mkt").read_text())
-        rust = subprocess.check_output([reference], input=payload, cwd=work).decode().splitlines()
-        native = subprocess.check_output([driver], input=vectors, cwd=work).decode().splitlines()
-    counts, report = compare(rows, rust, native)
-    require(sha256(tool.read_bytes()).hexdigest() == digest, "changed compiler during receipt check")
+    reference, native, identities = generic["run_drivers"](args, "typed", payload, vectors, REFERENCE)
+    counts, report = compare(rows, reference, native)
     require(counts == {"written": 18, "read": 122, "range": 10}, f"unexpected counts {counts}")
     if args.report:
         with args.report.open("x") as out:
             json.dump(dict(niue=generic["NIUE"], kasumi=generic["KASUMI"], fixture=FIXTURE_HASH, inputs=INPUTS,
-                           kamotsu=digest, counts=counts, results=report), out, indent=2)
+                           counts=counts, results=report, **identities), out, indent=2)
             out.write("\n")
     print(f"typed Niue receipts: {len(rows)} agree, {counts['written']} canonical payloads, "
           f"{counts['read']} reader refusals, {counts['range']} writer range refusals")

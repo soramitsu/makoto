@@ -9,7 +9,6 @@
 use super::graph::{self, source_module};
 use super::strict::{self, Measurement, Rules};
 use super::*;
-use makoto_base::{digest, DigestKind};
 use std::rc::Rc;
 
 struct Library {
@@ -26,8 +25,8 @@ type Closure = BTreeMap<String, Rc<Library>>;
 /// The checker still resolves each use and verifies all selected sources.
 pub(super) fn carried_sources(graph: &graph::Graph) -> Vec<(&'static str, &'static [u8])> {
     let sources = graph.nodes.values().filter(|n| n.manifest.language.is_02()).flat_map(|n| {
-        n.snapshot.paths().filter(|p| p.starts_with("src/") && p.ends_with(".mkt"))
-            .filter_map(|path| n.snapshot.get(path))
+        n.snapshot.files().filter(|(p, _)| p.starts_with("src/") && p.ends_with(".mkt"))
+            .map(|(_, file)| file.bytes())
     });
     select_std(crate::compiler::STD_FILES, sources)
 }
@@ -315,13 +314,12 @@ fn link(
         if manifest.language.is_02() && !lib.language.is_02() {
             legacy_modules.extend(lib.modules.iter().cloned());
         }
-        for path in lib.sources.paths() {
-            let bytes = lib.sources.get(path).expect("snapshot path");
+        for (path, file) in lib.sources.files() {
             if source_module(path).is_some() {
                 if path.starts_with("proofs/") {
                     borrowed_scripts.insert(path.to_owned());
                 }
-                sources.push((path.to_owned(), bytes.to_vec()));
+                sources.push((path.to_owned(), file.clone()));
             } else {
                 let role = if path == "Kamotsu.toml" {
                     Role::Manifest
@@ -331,23 +329,18 @@ fn link(
                 records.push(ofuda::SourceRecord {
                     path: format!("dependencies/{name}/{path}"),
                     role,
-                    digest: digest(DigestKind::Source, bytes),
+                    digest: file.source_digest(),
                 });
             }
         }
     }
     let mut linked: Vec<_> = linked.into_iter().collect();
-    for path in own.paths() {
-        sources.push((
-            path.to_owned(),
-            own.get(path).expect("snapshot path").to_vec(),
-        ));
-    }
+    sources.extend(own.files().map(|(path, file)| (path.to_owned(), file.clone())));
     if let Some(modules) = &manifest.library {
         linked.extend(modules.iter().cloned());
-        sources.push(("src/main.mkt".into(), b"fn main() {}\n".to_vec()));
+        sources.push(("src/main.mkt".into(), b"fn main() {}\n".to_vec().into()));
     }
-    let merged = Snapshot::from_files(sources, own.lock().map(<[u8]>::to_vec))
+    let merged = own.with_files(sources)
         .map_err(LoadError::without_map)?;
     // The graph links one `std` (`carried_sources`), which can hold modules that only a
     // sibling dependency imports; a package is charged only for the `std` functions it
