@@ -189,6 +189,8 @@ projection_profiles() {
     proof_call "$work/tmp/v-new" profiled_branches new "$work/new/base"
     proof_call "$work/tmp/v-reference" profiled_branches reference "$1"
     proof_call "$work/tmp/v-target" profiled_branches target "$2"
+    [ "$(jq -r .binding.archive "$3")" = d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa ] ||
+        proof_die 'wrong C reference'
     proof_call "$work/tmp/reply" helper_bindings profile "$work/tmp/v-reference" "$work/tmp/v-target"
     proof_call "$work/tmp/p-new" profiled_branches parse sail "$work/tmp/v-new"
     proof_call "$work/tmp/p-reference" profiled_branches parse c "$work/tmp/v-reference"
@@ -302,13 +304,13 @@ projection_extract() {
     done
 }
 
-# projection_complete compares every indexed C definition of both models.
+# projection_complete REASON compares every indexed C definition of both models.
 projection_complete() {
     proof_call "$work/tmp/complete" compiler_views complete "$work/r/groups" "$work/snapshot/armv9.c" "$work/current"
     branch_canonical "$work/tmp/complete" "$work/inventory"
     proof_call "$work/tmp/reply" branch_projection verify "$work/record" "$work/inventory"
     projection_witnesses "$work/record" "$work/witnesses"
-    branch_pinned "$work/inventory" "$projection_inventory" 'changed C definition inventory'
+    branch_pinned "$work/inventory" "$projection_inventory" "$1"
 }
 
 # projection_handlers BUNDLE NEW MODEL SHA256 [--old]
@@ -347,8 +349,9 @@ projection_reextract() {
         proof_die 'different release library'
     projection_extract "$first" "$second" "$second/snapshots/c/armv9.c.gz" "$packet/toolchain/arm-v9.4-a/armv9.c" \
         "$work/library" "$bundle" "$packet/arm64/replay"
-    branch_pinned "$work/record" "$projection_report" 'changed paired projections'
-    projection_complete
+    projection_file "$work/tmp/prior" "$packet/arm64/replay/observations.json" 2097152 "$projection_report"
+    cmp -s "$work/record" "$work/tmp/prior" || proof_die 'changed paired projections'
+    projection_complete 'changed C definition inventory'
     projection_handlers "$bundle" "$second" "$work/snapshot/armv9.c" \
         8e56dc7970dbac28d5b95f0b08a67bd75ea00b60f1d4ec41148ce3cdc088c267 --old
     projection_handlers "$bundle" "$second" "$work/current" \

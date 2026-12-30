@@ -50,7 +50,7 @@ mkdir -- "$out"
 cp "$work/record" "$out/observations.json"
 echo "$projection_report $(probe_text "$work/compared")"
 if [ -z "$complete" ]; then finished=yes; exit 0; fi
-projection_complete
+projection_complete 'changed inventory'
 cp "$work/inventory" "$out/inventory.json"
 jq -c .totals "$work/tmp/complete" >"$work/tmp/totals"
 echo "$projection_inventory $(probe_text "$work/tmp/totals")"
