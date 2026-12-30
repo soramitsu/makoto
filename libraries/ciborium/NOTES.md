@@ -193,7 +193,7 @@ Last run (2026-12-31), with seed 20261218 and 4000 random values:
 
     K=target/head-d5d61bd/kamotsu
     $K --package libraries/ciborium check
-        Makotoc  proof replay accepted all 743 obligations (makoto-linear/4)
+        Makotoc  proof replay accepted all 740 obligations (makoto-linear/4)
         Kamotsu  check passed: 41 functions, 7 spec functions, 0 lemmas, 41 examples
     $K --package libraries/ciborium test --native
         Interpreter  41 of 41 tests and examples passed
