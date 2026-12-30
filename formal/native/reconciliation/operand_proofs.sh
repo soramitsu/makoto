@@ -115,6 +115,7 @@ combine() {
     done
     printf '%s' "$stage" >"$tmp/stage"
     proof_call "$tmp/mask" operand_audit combine "$tmp/stage" "$tmp/request"
+    [ "$(wc -c <"$tmp/mask")" -eq "$(grep -c '' "$tmp/paths")" ] || proof_die 'module selection'
     { cat "$tmp/mask"; echo; } | fold -w 1 | paste -d' ' - "$tmp/paths" >"$tmp/kept"
     while read -r keep path; do
         case $keep in
@@ -291,7 +292,10 @@ resolve() {
 }
 
 # table NAME FILE stores one sorted document in the new archive.
-table() { proof_archive compact "$2" >"$data/$1.json"; }
+table() {
+    [ ! -e "$data/$1.json" ] || proof_die 'duplicate filename'
+    proof_archive compact "$2" >"$data/$1.json"
+}
 
 same_model() { [ "$(proof_value "$parent/$1/report.json" /model)" = "$model" ] || proof_die "$2"; }
 
@@ -530,9 +534,8 @@ arguments_stage() {
     for cell in 0 1 2 3; do
         project moved "$tmp/changed" "$data/formals.json" "$cell"
         proof_archive compact "$tmp/changed" >"$tmp/moved"
-        if [ "$(proof_archive digest "$tmp/moved")" = "$formals" ]; then
-            proof_die 'accepted changed argument request'
-        fi
+        digest=$(proof_archive digest "$tmp/moved") || exit 1
+        [ "$digest" != "$formals" ] || proof_die 'accepted changed argument request'
     done
     proof_call "$tmp/ArgumentRows.lean" binding_tables arguments "$data/formals.json" \
         "$parent/selectors/OperandCorpus.lean" "$parent/selectors/ScalarCorpus.lean" \

@@ -49,12 +49,13 @@ trial() {
 }
 
 # native_trial SOURCE OUTPUT [INPUT] runs a trial or takes its result from
-# the issued archive. The digest of the executable is $work/executable.
+# the issued archive, of at most $limit bytes. The digest of the executable
+# is $work/executable.
 native_trial() {
     if given archive; then
         proof_recorded "$(option archive)" "$(plan report)"
         proof_json "$tmp/recorded" /executable >"$work/executable"
-        proof_archive read "$(option archive)/observed.bin" 1048576 >"$2" || exit 1
+        proof_archive read "$(option archive)/observed.bin" "${limit:-1048576}" >"$2" || exit 1
     else trial "$@"
     fi
 }

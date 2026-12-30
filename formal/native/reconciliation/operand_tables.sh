@@ -226,8 +226,9 @@ events() {
     mkdir "$tmp/events"
     while [ "$start" -lt "$total" ]; do
         rows "$tmp/part" slice "$2" "$start" 128
-        proof_call "$tmp/events/$(printf '%06d' "$start")" inner_events "$1" "$tmp/part" \
-            "$here/inner_events/events.json"
+        label=$(printf '%06d' "$start")
+        proof_call "$tmp/events/$label" inner_events "$1" "$tmp/part" "$here/inner_events/events.json"
+        same_count "$tmp/events/$label" "$tmp/part" 'missing decoder events'
         start=$((start + 128))
     done
     rows "$3" gather "$tmp/events"/*

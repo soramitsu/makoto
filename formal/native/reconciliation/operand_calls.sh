@@ -24,6 +24,7 @@ origin() {
 traced() {
     printf '%s\n' "$1" >"$tmp/trace.in"
     proof_call "$tmp/trace" operand_sources query "$tmp/trace.in"
+    [ "$(proof_archive count "$tmp/trace")" = 1 ] || proof_die 'missing operand observations'
 }
 exchanged() { traced "$1"; origin "$2" >/dev/null; }
 
@@ -68,6 +69,11 @@ call_batch() {
     for name in atoms plans; do
         same_count "$batch/$name" "$batch/rows" 'missing operand observations'
     done
+    # Every argument has one operand and one observation of its type.
+    holds 'missing operand observations' '["$!every",["$!each","$b",["$!every",
+        ["$!each","$/4",["$/0/#","$m/{^@}/{@}/#","$a/{^@}/{@}/#","$^/5/#"]],["$!any",["$!equal","$/0",0],
+        ["$!all",["$!equal","$/1","$/3"],["$!equal","$/2","$/3"]]]]],"$"]' b "$batch/rows" \
+        m "$batch/emitted" a "$batch/atoms"
     call_orders
     call_samples
     rows "$batch/evidence" map "$batch/rows" '["$/0","$m/{@}",["$!each",["$!where","$d",
@@ -300,10 +306,20 @@ call_inputs() {
         s "$parent/formals/sites.json" f "$arm/shapes.json" d "$parent/dispatch/bindings.json"
     rows "$tmp/labels" map "$parent/formals/sites.json" '["$/0","$/0"]'
     pieces "$calls/code" "$tmp/labels"
-    holds 'entry widths' '["$!every","$l",["$!with",[["$!parameters","$/0","$c/{/0}"],
-        ["$!join",", ",["$!each",["$!encode","$f/{/0}/args"],["$!text","uint64_t ","$"]]]],
-        ["$!any",["$!equal","$/0","$/1"],["$!all",["$!equal","$/1",""],["$!starts","$/0","unit zgsz3"]]]]]' \
+    holds 'entry widths' '["$!every","$l",["$!any",["$!equal","$f/{/0}/args/#",0],
+        ["$!equal",["$!parameters","$/0","$c/{/0}"],
+        ["$!join",", ",["$!each",["$!encode","$f/{/0}/args"],["$!text","uint64_t ","$"]]]]]]' \
         l "$tmp/labels" c "$calls/code" f "$arm/shapes.json"
+    # A decoder without fields takes a unit. grep has status 1 when every
+    # line matches.
+    rows "$tmp/units" one '["$!each",["$!where","$l",["$!equal","$f/{/0}/args/#",0]],
+        ["$!parameters","$/0","$c/{/0}"]]' l "$tmp/labels" c "$calls/code" f "$arm/shapes.json"
+    if [ "$(proof_archive count "$tmp/units")" != 0 ]; then
+        proof_archive lines "$tmp/units" >"$tmp/unit.lines"
+        status=0
+        grep -vxE 'unit zgsz3[0-9]+' "$tmp/unit.lines" >/dev/null || status=$?
+        [ "$status" = 1 ] || proof_die 'unit entry'
+    fi
     rows "$calls/lines" lines "$parent/formals/sites.json" '["$/0","$b/{/0}/2","$c/{/0}",
         ["$!pairs",["$!encode","$f/{/0}/args"],"$f/{/0}/slices"],"$/1/calls",
         "$g/{/1/target}/parameters/*/3"]' b "$arm/callers.json" c "$calls/code" f "$arm/shapes.json" \

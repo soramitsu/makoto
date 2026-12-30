@@ -300,6 +300,10 @@ insertion() {
     rows "$batch/request" one "[[\"insert\",\"\$w/$2\",[[\"zesizze\",\"\$f/$2/0/emitted/at\"]]]]" \
         w "$batch/flows" f "$batch/found"
     conditions trees "$batch/request" "$batch/trees"
+    for width in size esize; do
+        holds "unresolved source operand $width" \
+            "[\"\$!not\",[\"\$!equal\",[\"\$!default\",\"\$s/$2/6/$width\",null],null]]" s "$batch/sails"
+    done
     rows "$batch/request" one "[\"insert\",\"\$f/$2/zimm4\",\"\$f/$2/zimm5\",\"\$g/2\",\"\$s/$2/6/size\",
         \"\$s/$2/6/esize\",\"\$t/0/0\",\"\$r/$1/0/1\"]" f "$batch/fields" g "$batch/guard" \
         s "$batch/sails" t "$batch/trees" r "$batch/resolved"
@@ -335,7 +339,8 @@ selector_helpers() {
 }
 
 # selector_controls OUTPUT DIRECTORY changes one sample of each kind of
-# length at a time. Every change must be refused.
+# length at a time. Every change must be refused, and the unchanged
+# samples must pass the same comparison.
 selector_controls() {
     rows "$tmp/modes" one '["$!chain",["$!each","$r",["$/0/mode","$@"]],
         ["$!each",["$!where",["$!each","$r",["$/0/gated","$@"]],"$/0"],["gated","$/1"]]]' r "$2/records"
@@ -343,6 +348,9 @@ selector_controls() {
         m "$tmp/modes" s "$2/samples"
     proof_archive array "$2/chosen" "$here/length_selectors/edits.json" >"$tmp/request"
     selector mutations "$tmp/request" "$2/edits"
+    mkdir "$2/edit"
+    rows "$2/edit/samples" one '["$!each",["$!entries","$s"],"$/1"]' s "$2/chosen"
+    (selector_batch "$2/edit")
     total=$(proof_archive count "$2/edits")
     edit=0
     while [ "$edit" -lt "$total" ]; do
@@ -577,6 +585,8 @@ path_inputs() {
 # arrays: keys, observed, erased, generated and scans. The result is pairs.
 insert=zdecode_ins_advsimd_elt_aarch64_instrs_vector_transfer_vector_insert
 aligned_events() {
+    holds 'missing erased arms' '["$!every",["$!each","$o",["$/#","$e/{@}/#"]],["$!equal","$/0","$/1"]]' \
+        o "$1/observed" e "$1/erased"
     rows "$1/live" map "$1/keys" '["$!with",[["$!equal","$","'"$insert"'"],
             ["$!if",["$!more","$o/{@}/#",0],["$!at","$o/{@}",["$!text","/",["$!minus","$o/{@}/#",1],"/2"]],null]],
         ["$!each",["$!where",["$!each","$o/{@}",["$","$e/{^@}/{@}"]],["$!not","$/1"]],
@@ -790,7 +800,8 @@ observe_stage() {
     total=$(proof_archive count "$tmp/edits")
     edit=0
     while [ "$edit" -lt "$total" ]; do
-        holds 'empty mutation' "[\"\$!has\",\"\$c/0\",\"\$e/$edit/1\"]" c "$tmp/gate.code" e "$tmp/edits"
+        holds 'empty mutation' "[\"\$!all\",[\"\$!has\",\"\$c/0\",\"\$e/$edit/1\"],
+            [\"\$!not\",[\"\$!equal\",\"\$e/$edit/1\",\"\$e/$edit/2\"]]]" c "$tmp/gate.code" e "$tmp/edits"
         rows "$tmp/gate.changed" one "[[\"\$!replace\",\"\$c/0\",\"\$e/$edit/1\",\"\$e/$edit/2\"]]" \
             c "$tmp/gate.code" e "$tmp/edits"
         reject "$(text "$tmp/edits" "/$edit/0")" observation_gate "$tmp/gate.changed" "$tmp/changed"
@@ -867,8 +878,8 @@ requests_stage() {
     contract "$tmp/oracles" "$tmp/terms"
     rows "$tmp/summary" one '["$!merge","$h",{"paths":"$p/paths/report","observe":"$p/observe/report",
         "oracles":"$o"}]' h "$tmp/header" p "$stages" o "$tmp/oracles"
-    proof_reader json_rows
     proof_json "$tmp/header" /counts >"$tmp/counts"
+    proof_reader json_rows
     counted=$("$reader" counter "$tmp/counts")
     listed=$("$reader" python "$tmp/header")
     listed=$(printf '%s' "$listed" | sed "s/'counts': {[^}]*}/'counts': $counted/")
