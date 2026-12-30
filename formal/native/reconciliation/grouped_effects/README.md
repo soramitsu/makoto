@@ -10,8 +10,8 @@ families of the batch. Both replace the class `Effects` of
 
 `solver_terms` has no division. The quotient of `udiv` is therefore a free
 constant named `quotient`, and the caller must give it its value.
-`trial_records` computes it from the two operands when it evaluates an
-instruction.
+`division` gives the two operands. `trial_records` computes the quotient
+from them when it evaluates an instruction.
 
 `trial_records` writes the records of
 [instruction_trials](../instruction_trials/README.md#protocol):

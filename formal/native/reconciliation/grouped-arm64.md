@@ -30,9 +30,11 @@ the same toolchain.
 ```sh
 d=formal/native/reconciliation
 sh "$d/vector_trials/test.sh"
-"$py" -OB "$d/vector_isa.py" --controls
 engine=$(mktemp -d)/engine
 sh "$d/pcode_effects/engine.sh" SITE_PACKAGES/pypcode "$engine"
+sh "$d/grouped_isa/test.sh" "$Z3"
+sh "$d/grouped_steps/test.sh"
+sh "$d/vector_isa.sh" --controls --engine "$engine"
 sh "$d/linked_caller/test.sh" "$Z3"
 sh "$d/vector_caller.sh" --controls --engine "$engine"
 sh "$d/suffix_results/test.sh"
@@ -237,8 +239,9 @@ and a bounded proof copied to a private directory.
 mkdir "$work/proofs"
 for kind in slices chain
 do
-  "$py" -OB "$d/vector_isa.py" --image "$e/niuepay-vector/$kind/measure" \
+  sh "$d/vector_isa.sh" --image "$e/niuepay-vector/$kind/measure" \
     --kind "$kind" --proof "$work/proofs/$kind" --sail "$sail" \
+    --engine "$engine" --unicorn-sdk SITE_PACKAGES/unicorn \
     --cadical "$LEAN_BIN/cadical" > "$work/$kind.json"
 done
 sh "$d/vector_caller.sh" --isa --image "$e/niuepay-vector/chain/measure" \
@@ -312,7 +315,7 @@ semantics and the exact byte identities checked by the harness.
 11,393 named fields across 68 Sail clauses per driver. The check includes
 199 direct edges, 400 memory operands, addressing modes, aliases and flag
 writes. It rejects twenty changes below the byte identity check.
-[Instruction comparison](vector_isa.py) and [caller comparison](vector_checks/src/caller_isa.mkt)
+[Instruction comparison](grouped_isa/README.md) and [caller comparison](vector_checks/src/caller_isa.mkt)
 compare independent effects to AArch64 SLEIGH p-code. The grouped code
 also has 31,184 Unicorn single steps per driver. In the CNF check a
 64-bit unsigned quotient is an arbitrary bit vector shared only by

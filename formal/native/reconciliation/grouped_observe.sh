@@ -4,9 +4,10 @@
 # specialized C, "regions" the two functions of all four links. "chain" and
 # "slices" read DIR/requests, bind the link and its rebuild and collect the
 # reports of every requested check. The links stay data. PYTHON runs the
-# checks of the scalar fallback and of the grouped words. UNICORN_SDK names
-# the Unicorn folder and SLEIGH_ENGINE the output of pcode_effects/engine.sh.
+# checks of the scalar fallback. UNICORN_SDK names the Unicorn folder and
+# SLEIGH_ENGINE the output of pcode_effects/engine.sh.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() { echo 'usage: grouped_observe.sh kernel|regions|chain|slices EVIDENCE DIR [SAIL PROOFS]' >&2; exit 2; }
 fail() { echo "$1" >&2; exit 1; }
 case $#-${1-} in
@@ -137,8 +138,9 @@ report() {
         execution) sh "$here/vector_execution.sh" --sdk "$sdk" --image "$image" --kind "$kind" ;;
         fields) sh "$here/vector_fields.sh" --image "$image" --kind "$kind" --sail "$sail" --mutations ;;
         isa)
-            "${PYTHON:-python3}" -OB "$here/vector_isa.py" --image "$image" --kind "$kind" --sail "$sail" \
-                --proof "$proofs/$kind" ;;
+            sh "$here/vector_isa.sh" --image "$image" --kind "$kind" --sail "$sail" --proof "$proofs/$kind" \
+                --engine "${SLEIGH_ENGINE:?set SLEIGH_ENGINE to the output of pcode_effects/engine.sh}" \
+                --unicorn-sdk "$sdk" ;;
         caller_isa)
             sh "$here/vector_caller.sh" --isa --image "$image" --kind "$kind" --sail "$sail" --proof "$proofs/caller" \
                 --engine "${SLEIGH_ENGINE:?set SLEIGH_ENGINE to the output of pcode_effects/engine.sh}" ;;

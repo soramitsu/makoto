@@ -15,9 +15,10 @@ import unicorn as uc
 from unicorn.arm64_const import UC_CPU_ARM64_MAX
 
 if __package__:
-    from . import vector_isa as isa
+    from . import arm, isa_crosscheck as cross
 else:
-    import vector_isa as isa
+    import arm
+    import isa_crosscheck as cross
 
 # Fixed address layout for the independent Sail candidate observer.
 ROWS, WIDTH, MASK = 1_000_000, 65_535, 2**64 - 1
@@ -33,7 +34,7 @@ POISON = b"\xa5" * 96
 THUNK, BATCH, ADAPTER = 0x3628, 0x449d0, 0x1098c
 BASE, STACK = (1 << 32)+0x174000, 0x310000000-PAGE
 ENTRY, RESUME = BASE+BATCH, BASE+ADAPTER+72*4
-check, regs = isa.check, isa.cross.BANK
+check, regs = cross.check, cross.BANK
 SP, LEDGER, TLS = STACK+1456, STACK+1248, 0x410000000
 
 
@@ -145,8 +146,8 @@ class State:
 
 
 def fixtures(data):
-    isa.arm.run_checker("reconciliation/vector_checks", ["canonical"], [data])
-    wire = isa.arm.run_checker("reconciliation/vector_trials", ["retail"], [])
+    arm.run_checker("reconciliation/vector_checks", ["canonical"], [data])
+    wire = arm.run_checker("reconciliation/vector_trials", ["retail"], [])
     check(len(wire) == 50_001_632 and sha256(wire).hexdigest() ==
           "868250aedd3a87373d120e31be464a1060defc8c4b06b697f7dc3c881212483d",
           "different retail fixture")
@@ -240,7 +241,7 @@ def post(i, before, after, prefixes):
     else:
         check(r["pc"] == ENTRY, "wrong batch entry")
         payload = bank(r) + after.stack + pack(lo, hi) + prefixes[i//2]
-        isa.arm.run_checker("reconciliation/retail_link", ["incoming"], [payload])
+        arm.run_checker("reconciliation/retail_link", ["incoming"], [payload])
 
 
 def install(i, state, live, columns):

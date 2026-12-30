@@ -2,6 +2,7 @@
 
 vector_sail.sh runs the linked trials.
 """
+from hashlib import sha256
 import json
 from pathlib import Path
 import struct
@@ -9,14 +10,16 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import vector_isa, qualify_collected
+    from . import arm, qualify_collected, vector_entry
+    from .isa_crosscheck_spec import check
 else:
-    import vector_isa
+    import arm
     import qualify_collected
+    import vector_entry
+    from isa_crosscheck_spec import check
 
 from core_binding import read_regular as read
 
-check = vector_isa.check
 HERE = Path(__file__).resolve().parent
 SNAPSHOT = "44b10531cb18ebbaebf8ac63f1b7a2f73950e693aeef874f216e759f31463d6e"
 MODEL = "d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa"
@@ -95,6 +98,20 @@ def pack(*nums):
     return struct.pack(f"<{len(nums)}Q", *nums)
 
 
+def regions(image, kind):
+    data = read(image, 0x100000, "grouped image")
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp)/"measure"
+        path.write_bytes(data)
+        linked = arm.Image(path)
+        raw = arm.linked(path)
+    base, _ = linked.symbol(arm.SYMBOL)
+    target, scalar = linked.symbol("_mk_fn7")
+    check((base, sha256(raw).hexdigest()) == vector_entry.PINS[kind]
+          and arm.grouped_frame(linked, raw) == 1088, "different grouped code")
+    return sha256(data).hexdigest(), dict(batch=(base, raw), scalar=(target, scalar))
+
+
 def inputs(evidence, kind):
     """The second timed build must have the same extracted functions."""
     versions = []
@@ -104,14 +121,14 @@ def inputs(evidence, kind):
         with TemporaryDirectory() as tmp:
             frozen = Path(tmp)/"measure"
             frozen.write_bytes(data)
-            digest, bodies = vector_isa.regions(frozen, kind)
+            digest, bodies = regions(frozen, kind)
         check(digest == qualify_collected.IMAGES[index][kind], "wrong Sail trial link")
         versions.append((digest, bodies, data))
     check(versions[0][1] == versions[1][1], "different batch or fallback on rebuild")
     if kind == "chain":
         # Compare every extra caller word and PC, including the failure edges.
         def calls(raw):
-            plan = vector_isa.arm.run_checker("reconciliation/vector_checks", ["caller-plan"], [raw])
+            plan = arm.run_checker("reconciliation/vector_checks", ["caller-plan"], [raw])
             return {k: [(pc, raw[pc:pc+4]) for pc in pcs]
                     for k, pcs in json.loads(plan)["regions"].items()}
 

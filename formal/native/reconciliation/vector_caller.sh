@@ -7,6 +7,7 @@
 # diagnostic routine. The host supplies readable columns, disjoint writable
 # memory and the loaded image.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() {
     echo 'usage: vector_caller.sh --image FILE [--kind chain] [--mutations]'
     echo '       vector_caller.sh --isa --image FILE --engine DIR --sail FILE --proof DIR [--cadical FILE]'
@@ -83,7 +84,13 @@ stack=${TIMED_CLOSURE:-$(compiled timed_closure)}
 session() { sh "$here/solver_terms/run.sh" "$z3" "$caller" "$@"; }
 # A program that asks Z3 leaves its report or one reason in a new file.
 answered() {
-    if jq -e 'type == "string"' "$1" >/dev/null 2>&1; then fail "$(jq -r . "$1")"; fi
+    refusal=0
+    jq -e 'type == "string"' "$1" >/dev/null 2>&1 || refusal=$?
+    case $refusal in
+        0) fail "$(jq -r . "$1")" ;;
+        1) ;;
+        *) fail 'unreadable solver report' ;;
+    esac
 }
 # paths IMAGE REQUESTS OUTPUT ; the assertion, the counter and the thunk.
 paths() {
@@ -176,49 +183,19 @@ version=$("$z3" --version | sed 's/^Z3 version \([0-9.]*\).*/\1/')
 
 if [ "$isa" = 1 ]; then
     masks=${SAIL_MASKS:-$(tool sail_masks)}
-    circuits=${SYMBOLIC_CIRCUIT:-$(tool symbolic_circuit)}
     "$files" file "$sail" 3145728 >"$dir/instrs64.sail" 2>/dev/null || fail 'invalid Sail file'
     "$caller" fetches "$dir/image" "$dir/plan" >"$dir/fetches"
     "$checks" caller-fetch "$dir/image" "$dir/fetches" "$here/sail_masks/spellings.json" >"$dir/request"
     "$masks" decode "$dir/instrs64.sail" "$dir/request" >"$dir/decoded"
     "$checks" caller-masks "$dir/decoded" >/dev/null
-    if [ -n "$cadical" ]; then mkdir "$proof"; fi
-    if [ ! -d "$proof" ] || [ -h "$proof" ]; then fail 'invalid proof directory'; fi
     "$caller" words "$dir/image" "$dir/plan" >"$dir/words"
     "$engine/translate" "$engine/AARCH64.sla" <"$dir/words" >"$dir/pcode"
     session effects "$dir/effects" "$dir/image" "$dir/plan" "$dir/pcode"
     answered "$dir/effects"
-    # Regenerate each formula and check a refutation of exactly its bytes.
-    export PATH_CONTROLS="$files"
-    PATH_ENTER=${PATH_ENTER:-$dir/tools/enter}
-    [ -x "$PATH_ENTER" ] ||
-        "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$here/path_controls/enter.c" -o "$PATH_ENTER"
-    if [ -z "${MAKOTO_RUP_CHECK:-}" ]; then
-        MAKOTO_RUP_CHECK=$dir/tools/rup_check
-        sh "$here/../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
-            "$here/../rup_check" "$MAKOTO_RUP_CHECK" >&2
-    fi
-    export PATH_ENTER MAKOTO_RUP_CHECK
-    count=$(jq '.jobs | length' "$dir/plan")
-    set --
-    : >"$dir/receipts"
-    i=0
-    while [ "$i" -lt "$count" ]; do
-        label=$(jq -r ".jobs[$i][0]" "$dir/plan")
-        sed -n "$((i+2))p" "$dir/effects" >"$dir/graph"
-        "$circuits" expression sleigh "$dir/graph" >"$dir/problem"
-        if [ -n "$cadical" ]; then
-            sh "$here/path_evidence.sh" --problem "$dir/problem" --timeout 600 --produce "$proof/$label" \
-                --cadical "$cadical" >"$dir/receipt"
-        else
-            sh "$here/path_evidence.sh" --problem "$dir/problem" --timeout 600 --replay "$proof/$label" >"$dir/receipt"
-        fi
-        jq -c --arg label "$label" '{($label): .}' "$dir/receipt" >>"$dir/receipts"
-        set -- "$@" "$label"
-        i=$((i+1))
-    done
-    "$files" inventory "$proof" $(printf '%s\n' "$@" | LC_ALL=C sort) >/dev/null ||
-        fail 'unexpected proof data'
+    sed '1d' "$dir/effects" >"$dir/graphs"
+    jq -r '.jobs[][0]' "$dir/plan" >"$dir/labels"
+    set -- sleigh "$dir/graphs" "$dir/labels" "$proof" "$dir/receipts"
+    PATH_CONTROLS=$files sh "$here/circuit_proofs.sh" "$@" ${cadical:+"$cadical"}
     sed -n 1p "$dir/effects" >"$dir/costs"
     # engine.sh compiles the sources of this release after checking the
     # processor description that has no copy in its output.
@@ -226,7 +203,7 @@ if [ "$isa" = 1 ]; then
         --arg sla "$(digest "$engine/AARCH64.sla")" --arg z3 "$version" \
         '{model:{language:"AARCH64:LE:64:v8A",sla:$sla,
             pspec:"45784c3d7374bc84aacba3707c5e21fc9b5ac36cce485167a22d72d96dde82c9"},
-          decoded:$decoded[0],costs:$costs[0],certificates:($receipts | add),
+          decoded:$decoded[0],costs:$costs[0],certificates:$receipts[0],
           versions:{pypcode:"4.1.0",z3:$z3}}' >"$dir/observed"
     "$checks" caller-report "$dir/image" "$dir/grouped/batch" "$dir/observed" >"$dir/report"
     jq --indent 2 . "$dir/report"
