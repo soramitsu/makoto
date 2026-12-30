@@ -64,6 +64,10 @@ case "$source" in
         seed=b57f7f8fa67b3d62c3105d8c41b308f527a3bec9f57b29522bd91cc09fda8d13
         archive=6495dd415f4f1fdbb1625079a8a75595e2a8ea1705584a2fe74047848d5963ef
         imported_count=478 ;;
+    839bf1bb39d495d598fd89eb7bc8b51ca08f05f8a9c7301cfa68a66940d9a690)
+        seed=6688d55497741b575cb658187bfd076543ba07cfb51b170c0de07e90529ec9a6
+        archive=142a73a4c189ee2cf50ceb47fa8e1ea80eda4e299edb387c04159d29266e1140
+        imported_count=638 ;;
     *)
         echo "Unexpected imported source $source" >&2
         exit 1 ;;
@@ -171,8 +175,9 @@ refuse wrong_projection 's/Option<u8>/Option<u64>/' ''
 refuse bad_digit 's/Option<u8>/Option<u16>/' ''
 refuse unknown_binder '' 's/Some(n) =>/Some(x) =>/'
 
-# The carried source predates the additional byte examples. The same
-# assertion edits have the same goal hashes in both source inventories.
+# The carried source predates the additional byte examples, and the
+# linear search came after both. The same assertion edits have the same
+# goal hashes in all three source inventories.
 bytes=$(cat "$standard/bytes.mkt" "$standard/bytes.spec.mkt" "$standard/bytes.proof.mkt" | digest)
 case "$bytes" in
     8b10a71560950a0900046672db7c39b87634d29b28213d9ddd82744639d4af00)
@@ -181,6 +186,9 @@ case "$bytes" in
     a362f7c71a86affe66df32689e569466ad3be465dfcea3f38322b3bdd9eb7340)
         pins=$fixtures/pins
         claim_count=478 ;;
+    64b2da6f861792eedf25c99dd7cc4a7af8208002987274f46641638a985fd52f)
+        pins=$fixtures/pins-linear
+        claim_count=638 ;;
     *)
         echo "No independent source inventory for std::bytes $bytes" >&2
         exit 1 ;;

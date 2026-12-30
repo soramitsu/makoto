@@ -1,0 +1,193 @@
+/// Append all bytes, preserving the original vector on allocation failure.
+pub fn append(out: &mut Vec<u8>, data: &[u8]) -> bool
+    uses alloc
+    ensures result ==> out@ == old(out)@.concat(data@)
+    ensures result ==> out.len() == old(out).len() + data.len()
+    ensures !result ==> out@ == old(out)@ && capacity(out) == capacity(old(out));
+
+/// Copy a byte slice into a new vector. Allocation failure returns None.
+pub fn copy(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => out.len() == data.len() && out@ == data@,
+        None => true,
+    };
+
+/// Join byte vectors in order, including empty parts. The separator is
+/// inserted only between adjacent parts. Return None on allocation failure.
+pub fn join(parts: &[Vec<u8>], separator: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => (parts.len() == 0 ==> out.len() == 0)
+            && (parts.len() >= 2 ==> out.len() >= separator.len()),
+        None => true,
+    };
+example join([], b",") admits Some([]);
+example join([[97]], b",") admits Some([97]);
+example join([[97],[],[98]], b", ") admits Some([97,44,32,44,32,98]);
+example join([[],[]], b"\0") admits Some([0]);
+example join([[0],[255]], b"") admits Some([0,255]);
+example join([], b",") forbids Some([44]);
+example join([[97],[98]], b",") forbids Some([]);
+
+/// Allocate a buffer of exactly size copies of byte. Reserve the full
+/// capacity before the first push. Return None on allocation failure.
+pub fn repeat(byte: u8, size: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => out.len() == size && forall |j in 0..size| out[j] == byte,
+        None => true,
+    };
+
+example repeat(255, 0) admits Some([]);
+example repeat(0, 3) admits Some([0, 0, 0]);
+example repeat(65, 1) admits Some([65]);
+example repeat(255, 4) admits Some([255, 255, 255, 255]);
+example repeat(1, 2) forbids Some([1]);
+example repeat(1, 2) forbids Some([1, 0]);
+
+/// Copy a byte slice, changing only ASCII A through Z to a through z.
+/// Preserve every other byte, including invalid UTF-8 and embedded NUL.
+/// Allocation failure returns None.
+pub fn ascii_lowercase(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => out.len() == data.len(),
+        None => true,
+    };
+
+example ascii_lowercase(b"") admits Some([]);
+example ascii_lowercase(b"@AZ[az") admits Some([64, 97, 122, 91, 97, 122]);
+example ascii_lowercase([0, 195, 137, 88, 255]) admits Some([0, 195, 137, 120, 255]);
+example ascii_lowercase([192]) admits Some([192]);
+example ascii_lowercase(b"X") forbids Some([]);
+
+/// Join two byte slices without a separator. Overflow or allocation
+/// failure returns None.
+pub fn concat(left: &[u8], right: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => out.len() == left.len() + right.len() && out@ == left@.concat(right@),
+        None => true,
+    };
+
+example copy(b"") admits Some([]);
+example copy([0, 97, 255]) admits Some([0, 97, 255]);
+example copy(b"abc") forbids Some([97, 98]);
+example concat(b"", b"") admits Some([]);
+example concat(b"a", b"") admits Some([97]);
+example concat(b"", b"b") admits Some([98]);
+example concat([0, 255], [0, 65]) admits Some([0, 255, 0, 65]);
+example concat(b"a", b"b") forbids Some([97]);
+
+/// Append the unsigned decimal representation, with no padding or separator.
+/// On allocation failure the original vector is unchanged.
+pub fn append_decimal(out: &mut Vec<u8>, value: u64) -> bool
+    uses alloc
+    ensures result ==> old(out).len() < out.len() && out.len() <= old(out).len() + 20
+    ensures !result ==> out@ == old(out)@ && capacity(out) == capacity(old(out));
+
+/// First occurrence at or after start. Return data.len() for an empty
+/// needle, an out-of-range start or a missing match.
+pub fn find(data: &[u8], needle: &[u8], start: usize) -> usize
+    ensures result <= data.len()
+    ensures result < data.len()
+        ==> start <= result && needle.len() > 0 && result + needle.len() <= data.len()
+    ensures result < data.len() ==> forall |k in 0..needle.len()| data[result + k] == needle[k]
+    ensures needle.len() > 0
+        ==> forall |p in start..result|
+            p + needle.len() <= data.len() ==> data@.subrange(p, p + needle.len()) != needle@;
+
+example append([65] => [65, 0, 66], [0, 66]) admits true;
+example append([65] => [65, 0], [0, 66]) forbids true;
+example append([65] => [], [0, 66]) forbids false;
+
+example append_decimal([] => [48], 0) admits true;
+example append_decimal([43] => [43, 52, 50], 42) admits true;
+example append_decimal([] => [], 0) forbids true;
+
+example find(b"ababa", b"aba", 1) == 2;
+example find(b"ababa", b"aba", 1) != 0;
+example find(b"ababa", b"aba", 0) != 2;
+example find(b"ab", b"", 0) == 2;
+example find(b"ab", b"c", 0) == 2;
+example find(b"ab", b"a", 3) == 2;
+
+/// Compare two byte sequences, stopping at the first difference.
+pub fn equal(a: &[u8], b: &[u8]) -> bool
+    ensures result ==> a.len() == b.len()
+    ensures result ==> forall |j in 0..a.len()| a[j] == b[j];
+
+example equal(b"abc", b"abc") == true;
+example equal(b"", b"") == true;
+example equal(b"ab", b"abc") != true;
+example equal(b"abc", b"abd") == false;
+
+/// Match a byte prefix. The empty prefix matches any input.
+pub fn starts_with(data: &[u8], prefix: &[u8]) -> bool
+    ensures result ==> prefix.len() <= data.len()
+    ensures result ==> forall |i in 0..prefix.len()| data[i] == prefix[i];
+
+example starts_with(b"abc", b"ab") == true;
+example starts_with(b"abc", b"bc") != true;
+example starts_with(b"", b"") == true;
+example starts_with(b"a", b"aa") == false;
+example starts_with([0,255], [0,255]) == true;
+
+/// Match a byte suffix. The empty suffix matches any input.
+pub fn ends_with(data: &[u8], suffix: &[u8]) -> bool
+    ensures result ==> suffix.len() <= data.len()
+    ensures result ==> forall |i in 0..suffix.len()| data[data.len()-suffix.len()+i] == suffix[i];
+
+example ends_with(b"abc", b"bc") == true;
+example ends_with(b"abc", b"ab") != true;
+example ends_with(b"abc", b"") == true;
+example ends_with(b"", b"b") == false;
+example ends_with([0,255], [0,255]) == true;
+
+/// Count non-overlapping occurrences from left to right. As for find,
+/// an empty pattern has no matches.
+pub fn occurrences(data: &[u8], needle: &[u8]) -> usize
+    ensures result <= data.len();
+
+example occurrences(b"aaaaa", b"aa") == 2;
+example occurrences(b"abababa", b"aba") == 2;
+example occurrences(b"XX", b"X") == 2;
+example occurrences(b"abc", b"") == 0;
+example occurrences(b"", b"x") == 0;
+example occurrences(b"a", b"ab") == 0;
+example occurrences(b"a", b"a") != 2;
+
+/// Check for non-overlapping literal runs in the supplied order. Bytes
+/// between runs are unrestricted. An empty list matches any input. As
+/// with find, a single empty pattern has no matches.
+pub fn contains_in_order(data: &[u8], parts: &[Vec<u8>]) -> bool
+    ensures result ==> parts.len() <= data.len();
+
+example contains_in_order(b"a-bc", [[97],[98,99]]) == true;
+example contains_in_order(b"abc", [[97,98],[99]]) == true;
+example contains_in_order(b"abc", [[98],[97]]) == false;
+example contains_in_order(b"aba", [[97,98],[98,97]]) == false;
+example contains_in_order(b"aaaa", [[97,97],[97,97]]) == true;
+example contains_in_order(b"z", [[],[122]]) == false;
+example contains_in_order(b"abc", [[97],[]]) == false;
+example contains_in_order(b"a", [[97],[97]]) != true;
+example contains_in_order(b"", []) == true;
+example contains_in_order([255,0,128], [[255],[128]]) == true;
+
+/// Index of the only row from start onward containing the nonempty
+/// needle. Repeated occurrences in one row count as one match.
+pub fn unique_containing(rows: &[Vec<u8>], needle: &[u8], start: usize) -> Option<usize>
+    ensures match result {
+        Some(i) => start <= i && i < rows.len() && needle.len() > 0,
+        None => true,
+    };
+
+example unique_containing([[111,110,101],[116,119,111,116,119,111],[]],b"two",0) == Some(1);
+example unique_containing([[97],[97]],b"a",1) == Some(1);
+example unique_containing([[97],[97]],b"a",0) == None;
+example unique_containing([[120,121],[122]],b"yz",0) == None;
+example unique_containing([[97,98,99]],b"",0) == None;
+example unique_containing([[97]],b"a",1) == None;
+example unique_containing([],b"a",2) != Some(0);
+example unique_containing([[0,255],[],[1]], [255],0) == Some(0);
