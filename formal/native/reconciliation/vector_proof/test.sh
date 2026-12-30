@@ -124,6 +124,16 @@ S
     reason='grouped image'
     ln -s linked alias
     no entry --image alias
+    reason='ambiguous or absent timing symbol _makoto_23niue_fee_reconciliation_14reconciliation_record_batch'
+    sed -e 's/_between/_twin_makoto_23niue_fee_reconciliation_14reconciliation_record_batch/' link.s >twin.s
+    clang -arch arm64 -Wl,-no_fixup_chains -Wl,-export_dynamic twin.s -o twin 2>/dev/null
+    no entry --image twin
+    run step --image twin >report
+    # The reference in C is read as one regular file, too.
+    reason='invalid vector source'
+    ln -s "$here/../../../../crates/makoto-cgen/benchmarks/reconciliation/blocked.h" header
+    export VECTOR_SOURCE="$PWD/header"
+    no step --image twin
 fi
 echo 'vector proof tests passed'
 finished=yes

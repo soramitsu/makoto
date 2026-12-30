@@ -144,9 +144,11 @@ while read -r index; do
     jq -c ".[$index][1]" "$dir/decoded" >"$dir/fields"
     "$masks" ext "$dir/fields" >"$dir/lanes"
     jq -c --argjson index "$index" '[$index,.]' "$dir/lanes"
-done <"$dir/positions" | jq -cs . >"$dir/shapes"
+done <"$dir/positions" >"$dir/rows"
+jq -cs . "$dir/rows" >"$dir/shapes"
 session extracts "$dir/orders" "$code" "$dir/shapes"
 answered "$dir/orders"
+[ "$(cat "$dir/orders")" = "$(jq '.[0] | length' "$dir/matched")" ] || fail 'incomplete Sail checks'
 
 # The p-code of each word, with a refutation of every difference.
 "$isa" questions "$code" >"$dir/questions"

@@ -120,6 +120,7 @@ case $suite:$kind in
 esac
 if test "$suite" = step; then
     invalid='invalid vector image'
+    test -f "$header" && test ! -L "$header" && test "$(wc -c <"$header")" -le 65536 || stop 'invalid vector source'
     test "$(digest "$header")" = 4e714664b367140fc5dfa92df2ad18bfb73405fcb6c6ddda42a8c436dc8aefad || stop 'different vector source'
 else
     invalid='grouped image'
@@ -130,6 +131,12 @@ head -c 1048577 <"$image" >"$dir/image" || stop "$invalid"
 test "$(wc -c <"$dir/image")" -le 1048576 || stop "$invalid"
 images=${IMAGE_TOOL:-$(tool image)}
 printf '%s\n' '["_makoto_23niue_fee_reconciliation_14reconciliation_record_batch","_mk_fn7"]' >"$dir/names"
+if test "$suite" = entry; then
+    # No other symbol may end with the name of the batch.
+    name=_makoto_23niue_fee_reconciliation_14reconciliation_record_batch
+    echo "[\"*$name\"]" >"$dir/ending"
+    "$images" code "$dir/image" "$dir/ending" >"$dir/only" || stop "ambiguous or absent timing symbol $name"
+fi
 "$images" code "$dir/image" "$dir/names" >"$dir/selected"
 "$proof" bodies "$suite" "$kind" "$dir/selected" >"$dir/bodies"
 read -r base target <"$dir/bodies"
