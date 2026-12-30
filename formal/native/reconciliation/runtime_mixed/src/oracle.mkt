@@ -1,0 +1,133 @@
+// The Sail result of each helper, computed with unbounded integers. It
+// shares no code with the C runtime or the Lean definitions.
+use cases::signed;
+use cases::wrap;
+use draws::power;
+use text::hexadecimal;
+
+fn scalar(n: BigInt) -> Answer {
+    Answer { length: -1, scalar: n, writes: false, value: 0 }
+}
+
+fn cell(n: BigInt) -> Answer {
+    Answer { length: -1, scalar: 0, writes: true, value: n }
+}
+
+fn vector(w: BigInt, n: BigInt) -> Answer {
+    Answer { length: w, scalar: 0, writes: true, value: n }
+}
+
+fn wrapped(w: usize, n: BigInt) -> Answer {
+    vector(w as BigInt,wrap(n,w))
+}
+
+// A width or a position. None for a number that no case uses.
+fn place(n: BigInt) -> Option<usize>
+    ensures match result { Some(k) => k <= 1048576, None => true, }
+{
+    if n < 0 || n > 1048576 { return None; }
+    Some(n as usize)
+}
+
+fn below(n: BigInt, w: usize) -> BigInt {
+    if w > 4294967295 { return 0; }
+    n >> (w as u32)
+}
+
+// Replace w bits of a from bit k with b.
+fn insert(a: BigInt, b: BigInt, k: usize, w: usize) -> BigInt {
+    a-wrap(below(a,k),w)*power(k)+b*power(k)
+}
+
+pub fn oracle(c: &Case) -> Option<Answer> {
+    let f = c.f;
+    let la = c.la;
+    let lb = c.lb;
+    let a = c.a;
+    let b = c.b;
+    let i = c.i;
+    let j = c.j;
+    let word = c.word as BigInt;
+    if la > 1048576 || lb > 1048576 || f >= 40 { return None; }
+    if f == 0 { return Some(scalar(i)); }
+    if f == 1 { return Some(scalar(wrap(i,64))); }
+    if f == 2 { return Some(cell(signed(word,64))); }
+    if f == 3 || f == 4 { return Some(scalar(wrap(a,64))); }
+    if f == 5 || f == 6 { return Some(wrapped(lb,word)); }
+    if f == 7 { return Some(wrapped(la,a)); }
+    if f == 8 { return Some(cell(a)); }
+    if f == 9 { return Some(cell(signed(a,la))); }
+    if f == 10 { return Some(cell(la as BigInt)); }
+    if f == 11 { return Some(wrapped(la,a+b)); }
+    if f == 12 { return Some(wrapped(la,a-b)); }
+    if f == 13 { return Some(wrapped(la,a+i)); }
+    if f == 14 { return Some(wrapped(la,a-i)); }
+    if f == 15 { return Some(wrapped(la,a+b-(a|b))); }
+    if f == 16 { return Some(wrapped(la,a+b-(a&b))); }
+    if f == 17 { return Some(wrapped(la,(a|b)-(a&b))); }
+    if f == 18 { return Some(wrapped(la,power(la)-1-a)); }
+    if f == 19 { let same: BigInt = if a == b { 1 } else { 0 };
+        return Some(scalar(same)); }
+    if f == 20 || f == 35 { return Some(vector(i,0)); }
+    if f == 21 { return Some(vector(i,a)); }
+    if f == 22 { let n = place(i)?; return Some(wrapped(n,signed(a,la))); }
+    if f == 23 { let n = place(i)?; return Some(wrapped(n,a)); }
+    if f == 24 { return Some(vector((la as BigInt)+(lb as BigInt),a*power(lb)+b)); }
+    if f == 25 { return Some(vector((la as BigInt)+64,a*power(64)+word)); }
+    if f == 26 { let n = place(i)?; return Some(scalar(wrap(below(a,n),1))); }
+    if f == 27 { let n = place(i)?; return Some(wrapped(la,insert(a,word,n,1))); }
+    if f == 28 {
+        let high = place(i)?;
+        let low = place(j)?;
+        if low > high { return None; }
+        return Some(wrapped(high-low+1,below(a,low)));
+    }
+    if f == 29 { let n = place(i)?; let w = place(j)?; return Some(wrapped(w,below(a,n))); }
+    if f == 30 { let n = place(i)?; return Some(wrapped(la,insert(a,b,n,lb))); }
+    if f == 31 { let n = place(j)?; return Some(wrapped(la,insert(a,b,n,lb))); }
+    if f == 32 {
+        let n = place(i)?;
+        let moved: BigInt = if n <= la { a*power(n) } else { 0 };
+        return Some(wrapped(la,moved));
+    }
+    if f == 33 {
+        let n = place(i)?;
+        let moved: BigInt = if n <= la { below(a,n) } else { 0 };
+        return Some(vector(la as BigInt,moved));
+    }
+    if f == 34 { let other: BigInt = if a == b { 0 } else { 1 };
+        return Some(scalar(other)); }
+    if f == 36 { let n = place(i)?; return Some(wrapped(la,below(signed(a,la),n))); }
+    if f == 37 {
+        let count = place(i)?;
+        let mut sum: BigInt = 0;
+        for k in 0usize..count { sum = sum*power(la)+a; }
+        return Some(vector((la as BigInt)*i,sum));
+    }
+    if f == 38 { let w = place(i)?; let n = place(j)?; return Some(wrapped(w,below(b,n))); }
+    if f == 39 { let n = place(i)?; return Some(cell(insert(j,a,n,la))); }
+    None
+}
+
+fn space(out: &mut Vec<u8>, n: BigInt) -> bool uses alloc {
+    let ok = text::extend(&mut out,b" ");
+    if !ok { return false; }
+    let ok = hexadecimal(&mut out,n);
+    ok
+}
+
+pub fn expected(names: &[Vec<u8>], c: &Case) -> Option<Vec<u8>> {
+    let x = oracle(&c)?;
+    let own = if c.alias == 0 { c.lr } else if c.alias == 1 { c.la } else { c.lb };
+    let length = if x.length < 0 { own as BigInt } else { x.length };
+    let mut out: Vec<u8> = vec_new();
+    let first = hexadecimal(&mut out,length);
+    let two = space(&mut out,x.scalar);
+    let three = space(&mut out,if x.writes && c.alias == 0 { x.value } else { c.r });
+    let four = space(&mut out,if x.writes && c.alias == 1 { x.value } else { c.a });
+    let five = space(&mut out,if x.writes && c.alias == 2 { x.value } else { c.b });
+    let six = space(&mut out,c.i);
+    let seven = space(&mut out,c.j);
+    if !(first && two && three && four && five && six && seven) || out.len() == 0 { return None; }
+    Some(out)
+}
