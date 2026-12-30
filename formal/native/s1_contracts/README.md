@@ -132,8 +132,14 @@ regenerated public claims independently of the proof search method.
 The probe checks the 73 ordinary bodies and their 72 postconditions
 across 30 bodies. A false Transfer result passes translation with the
 same claim count and fails proof search. The probe also checks repeated
-task entries, wrong proof routes, trailing input and a truncated file. Run the paired check for
-release provenance.
+task entries, wrong proof routes, trailing input and a truncated file.
+Run the paired check for release provenance.
+
+[Entry validation](../../lean/audit/S1/WindowsSourceExecutionChecks.lean)
+runs on both paths. The byte-only report counts the direct call tables
+separately from the ordinary contract checks. The tables omit Echo
+slots 7, 10 and 14. The contract checks cover 7 and 14, while 10 is
+the service entry. A missing or changed entry fails the scan.
 
 [The paired check](../../lean/audit/S1/WindowsSourceQualified.lean)
 requires both target headers and the same regenerated claims. Each

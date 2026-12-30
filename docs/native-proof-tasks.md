@@ -43438,6 +43438,21 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   The independent method reaches 700 of 847 public claims plus five
   local laws, rejecting 852 false controls. Its first open positions
   are Echo 8, Search 3, Divrem 10, Workspace 8, Fill 13 and Ledger 8.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/ValidatorBridgeStandaloneProbe.lean" /tmp/windows-pair/inputs`
+  with the main stack raised. The [entry check](../formal/lean/audit/S1/WindowsSourceExecutionChecks.lean)
+  accepts 15 entries. The direct tables cover 42 ordinary and 29 host
+  bodies. Echo omits slots 7, 10 and 14. Repeated captures, lost spawn
+  and lock targets, conflicting owners and invalid argument lists fail.
+  Use `--scan` after the directory argument to test only the scan when
+  replaying the same Core separately. General validator correspondence
+  and dynamic allocation outside the checked scopes remain open.
+* Repeat with `HostProjectedCursorProbe.lean`. The [cursor replay](../formal/lean/audit/S1/HostProjectedCursorPackage.lean)
+  compared 227 cuts, rejected 16 edits and checked eight budget limits.
+  Repeat with `DataArithmeticGroundProbe.lean` to [evaluate closed terms](../formal/lean/audit/S1/DataArithmeticGroundMethod.lean)
+  on the 147 previously open public positions. This proves 31 more
+  positions. The independent method still leaves 65 in Echo, 15 in
+  Divrem, 13 in Workspace, nine in Search, seven in Fill and seven in
+  Ledger.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43477,8 +43492,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 46,508 declarations and 8,540 named conclusions
-in 2,958 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 47,089 declarations and 8,592 named conclusions
+in 2,997 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

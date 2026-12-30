@@ -1,5 +1,5 @@
 import HostFuelWindows
-import WindowsSourceQualified
+import WindowsSourceExecutionChecks
 
 open Makoto.S1 Raw Full Goal HostLive StaticFlow CellStep Constructor
 open Constructor.Entry.Dispatch.Rules.Levels Coverage
@@ -27,6 +27,10 @@ private def checkPair (prelude : List UInt8) (coreRoot x64Root armRoot name : St
   let (xf,xs) ← receipt x64Root name
   let (yf,ys) ← receipt armRoot name
   let some (p,t,ids,x,y,fid,_) := WindowsSource.qualify bs xf xs yf ys prelude | bad name
+  let some audit := ValidatorBridge.Flow.Joins.Standalone.scan bs 256 64 ids fid
+    | bad s!"{name} entry scan"
+  unless audit.omitted == (if name == "echo" then [7,10,14] else []) do
+    bad s!"{name} omitted body"
   if name == "gate" then
     let a::b::more := xs | bad "short x64 stream"
     let c::rest := ys | bad "short ARM64 stream"

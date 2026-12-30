@@ -502,6 +502,15 @@ release proves the same implication for the same decoded program.
 Every [witness position](../formal/lean/audit/S1/WindowsSourcePositions.lean)
 on either target maps to the corresponding regenerated public claim.
 
+The [entry check](../formal/lean/audit/S1/WindowsSourceExecutionChecks.lean)
+uses the original bytes in both modes. It admits 71 bodies in direct
+call tables and reports the three omissions in Echo. Slots 7 and 14
+are ordinary calls in the service proof. Slot 10 uses the scheduler.
+The direct tables cover 42 ordinary and 29 host bodies. For each
+accepted call the two cursors agree on the recorded steps, return or
+limit with the same initial stock. These results concern the Lean
+models. The direct validator permits named language faults.
+
 The [S1 milestone](../kotowari/08-roadmap.md) requires the implication
 for general rules-v2 Core. The [assurance ledger](assurance-ledger.md)
 tracks the remaining allocation, task and host semantics under S1-04,

@@ -7149,6 +7149,31 @@ This raises independent coverage to 700 public claims and all five
 local laws. The 147 remaining public positions under this method use
 other proved routes in the full source check.
 
+[Entry validation](WindowsSourceExecutionChecks.lean) adds the
+[standalone analysis](ValidatorBridgeStandaloneBytes.lean) to source
+and archive replay. It starts with the original Core and selects the
+direct call table. It checks the declared entry and all spawn and lock
+targets without reading a validator report. At each accepted call,
+[every prefix](ValidatorBridgeStandaloneCut.lean) preserves typed state
+and distinct ownership. The [driver](ValidatorBridgeStandaloneDrive.lean)
+locates a permitted stop or gives a typed result and the owner inventory.
+These rules allow named language faults. The 14 ordinary programs
+have complete tables. Echo omits slots 7, 10 and 14. Its service
+entry uses the handoff proof and the other two bodies are included
+in the ordinary contract checks.
+
+[The two cursors](HostProjectedCursorPackage.lean) agree at every
+recorded effect for ordinary calls in the checked domain. With
+initial memory and stock fixed, a shorter driver budget locates the
+corresponding prefix. Sufficient fuel yields the same return. Changing
+the request's initial fuel may change the initial allocation stock.
+
+[Closed terms](DataArithmeticGroundMethod.lean) discharge 31 of the
+147 positions left after definition expansion. Checked interpretation
+under a finite environment preserves failure on an unknown subterm.
+The independent method reaches 731 of 847 public claims and all five
+internal instantiations.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks
