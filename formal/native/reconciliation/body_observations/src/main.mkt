@@ -1,0 +1,228 @@
+// Join the native readers of the instruction body audit. Every mode reads
+// JSON documents of the previous step and prints the next one. decode_bodies.sh
+// gives the order. A refusal without a text means that an input is malformed.
+mod bundles;
+mod programs;
+mod trials;
+
+use std::bytes::equal;
+use std::decimal::argument;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+// Refuse links, devices, larger files and files that change while they
+// are read.
+fn regular(index: usize, limit: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let path = path_argument(index)?;
+    match std::file_snapshot::read(&path,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn trial(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    if equal(&mode,b"kinds") {
+        let controls = read_argument(2,16777216)?;
+        return trials::kinds(&controls);
+    }
+    if equal(&mode,b"trial") {
+        let enums = read_argument(2,65536)?;
+        let controls = read_argument(3,16777216)?;
+        let index = argument(4,65535)? as usize;
+        return trials::trial(&enums,&controls,index);
+    }
+    if equal(&mode,b"executions") {
+        let targets = read_argument(2,65536)?;
+        let controls = read_argument(3,16777216)?;
+        return trials::executions(&targets,&controls);
+    }
+    if equal(&mode,b"refused") {
+        let controls = read_argument(2,16777216)?;
+        let index = argument(3,65535)? as usize;
+        let raw = read_argument(4,1048576)?;
+        return trials::refused(&controls,index,&raw);
+    }
+    if equal(&mode,b"outcomes") {
+        let controls = read_argument(2,16777216)?;
+        let states = read_argument(3,268435456)?;
+        return trials::outcomes(&controls,&states);
+    }
+    if equal(&mode,b"explained") {
+        let raw = read_argument(2,1048576)?;
+        return trials::explained(&raw);
+    }
+    if equal(&mode,b"examples") {
+        let enums = read_argument(2,65536)?;
+        let plan = read_argument(3,1048576)?;
+        return trials::examples(&enums,&plan);
+    }
+    if equal(&mode,b"damaged") {
+        let enums = read_argument(2,65536)?;
+        let plan = read_argument(3,1048576)?;
+        let index = argument(4,65535)? as usize;
+        return trials::damaged(&enums,&plan,index);
+    }
+    if equal(&mode,b"probe") || equal(&mode,b"probe-nofold") {
+        let enums = read_argument(2,65536)?;
+        let plan = read_argument(3,1048576)?;
+        let index = argument(4,65535)? as usize;
+        return trials::probe(&enums,&plan,index,equal(&mode,b"probe-nofold"));
+    }
+    if equal(&mode,b"arguments") {
+        let answers = read_argument(2,16777216)?;
+        return trials::arguments(&answers);
+    }
+    if equal(&mode,b"run") {
+        let targets = read_argument(2,65536)?;
+        let answers = read_argument(3,16777216)?;
+        let index = argument(4,65535)? as usize;
+        let side = argument(5,1)? as usize;
+        return trials::run(&targets,&answers,index,side);
+    }
+    if equal(&mode,b"bindings") {
+        let plan = read_argument(2,1048576)?;
+        let left = read_argument(3,1048576)?;
+        let right = read_argument(4,1048576)?;
+        let kind = argument(5,3)? as usize;
+        return trials::bindings(&plan,&left,&right,kind);
+    }
+    if equal(&mode,b"marked") {
+        let source = read_argument(2,1048576)?;
+        let marker = path_argument(3)?;
+        return trials::marked(&source,&marker);
+    }
+    if equal(&mode,b"example-files") {
+        let root = path_argument(2)?;
+        let rendered = read_argument(3,67108864)?;
+        let plan = read_argument(4,1048576)?;
+        return trials::example_files(&root,&rendered,&plan);
+    }
+    if equal(&mode,b"definition") {
+        let model = read_argument(2,536870912)?;
+        let index = read_argument(3,67108864)?;
+        let name = path_argument(4)?;
+        return trials::definition(&model,&index,&name);
+    }
+    None
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    if equal(&mode,b"sites") {
+        let files = read_argument(2,268435456)?;
+        return bundles::sites(&files);
+    }
+    if equal(&mode,b"tables") {
+        let found = read_argument(2,67108864)?;
+        let files = read_argument(3,268435456)?;
+        return bundles::tables(&found,&files);
+    }
+    if equal(&mode,b"extract") {
+        let found = read_argument(2,67108864)?;
+        let targets = read_argument(3,65536)?;
+        let sail = regular(4,3145728)?;
+        let model = read_argument(5,268435456)?;
+        let spans = read_argument(6,16777216)?;
+        return programs::extract(&found,&targets,&sail,&model,&spans);
+    }
+    if equal(&mode,b"select") {
+        let found = read_argument(2,67108864)?;
+        let sites = read_argument(3,1048576)?;
+        return programs::selection(&found,&sites);
+    }
+    if equal(&mode,b"paths") || equal(&mode,b"paths-nofold") {
+        let enums = read_argument(2,65536)?;
+        let selected = read_argument(3,16777216)?;
+        let pairs = read_argument(4,16777216)?;
+        return programs::paths(&enums,&selected,&pairs,equal(&mode,b"paths-nofold"));
+    }
+    if equal(&mode,b"collect") {
+        let targets = read_argument(2,65536)?;
+        let selected = read_argument(3,16777216)?;
+        let found = read_argument(4,268435456)?;
+        let pairs = read_argument(5,16777216)?;
+        return programs::collection(&targets,&selected,&found,&pairs);
+    }
+    if equal(&mode,b"forms") {
+        let collected = read_argument(2,268435456)?;
+        return programs::forms(&collected);
+    }
+    if equal(&mode,b"requests") {
+        let pairs = read_argument(2,16777216)?;
+        let collected = read_argument(3,268435456)?;
+        return programs::requests(&pairs,&collected);
+    }
+    if equal(&mode,b"nodes") {
+        let effects = read_argument(2,268435456)?;
+        return programs::nodes(&effects);
+    }
+    if equal(&mode,b"report") {
+        let found = read_argument(2,67108864)?;
+        let pairs = read_argument(3,16777216)?;
+        let collected = read_argument(4,268435456)?;
+        let effects = read_argument(5,268435456)?;
+        return programs::report(&found,&pairs,&collected,&effects);
+    }
+    if equal(&mode,b"observed") {
+        let effects = read_argument(2,268435456)?;
+        let found = read_argument(3,268435456)?;
+        return programs::observed(&effects,&found);
+    }
+    if equal(&mode,b"controls") {
+        let edits = read_argument(2,1048576)?;
+        let targets = read_argument(3,65536)?;
+        let found = read_argument(4,67108864)?;
+        let pairs = read_argument(5,16777216)?;
+        let collected = read_argument(6,268435456)?;
+        return programs::controls(&edits,&targets,&found,&pairs,&collected);
+    }
+    if equal(&mode,b"statements") {
+        let text = read_argument(2,1048576)?;
+        return programs::statements(&text);
+    }
+    if equal(&mode,b"forest") {
+        let sources = read_argument(2,16777216)?;
+        return programs::forest(&sources);
+    }
+    if equal(&mode,b"sources") {
+        let root = path_argument(2)?;
+        let rendered = read_argument(3,67108864)?;
+        let carry = read_argument(4,67108864)?;
+        return bundles::sources(&root,&rendered,&carry);
+    }
+    if equal(&mode,b"effects") {
+        let root = path_argument(2)?;
+        let modules = read_argument(3,67108864)?;
+        let conditions = read_argument(4,16777216)?;
+        return bundles::effect_sources(&root,&modules,&conditions);
+    }
+    if equal(&mode,b"with-bodies") || equal(&mode,b"with-effects") {
+        let root = path_argument(2)?;
+        let base = read_argument(3,268435456)?;
+        let raw = regular(4,1048576)?;
+        if equal(&mode,b"with-bodies") { return bundles::with_bodies(&root,&base,&raw); }
+        return bundles::with_effects(&root,&base,&raw);
+    }
+    if equal(&mode,b"complete") {
+        let files = read_argument(2,268435456)?;
+        let names = read_argument(3,1048576)?;
+        let reason = path_argument(4)?;
+        return bundles::complete(&files,&names,&reason);
+    }
+    if equal(&mode,b"base-reports") || equal(&mode,b"conclusions") {
+        let reports = read_argument(2,67108864)?;
+        let base = read_argument(3,268435456)?;
+        if equal(&mode,b"conclusions") { return bundles::conclusions(&reports,&base); }
+        return bundles::base_reports(&reports,&base);
+    }
+    trial(&mode)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mode = match path_argument(1) { Some(b) => b, None => { return usage(); }, };
+    match run(&mode) {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => 1,
+    }
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: body_observations MODE FILE...\n");
+    2
+}
