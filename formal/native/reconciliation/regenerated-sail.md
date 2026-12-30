@@ -243,7 +243,7 @@ with the compressed baseline and its matching runtime to check the
 earlier model.
 
 ```sh
-"$py" -OB "$d/regenerated_run.py" --branch-probe --bundle "$bundle" --model "$c" \
+sh "$d/branch_probe.sh" --branch-probe --bundle "$bundle" --model "$c" \
   --runtime "$build/lib" --gmp "$gmp" --out "$work/probe-new.json"
 ```
 
