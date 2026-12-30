@@ -2,15 +2,19 @@
 
 ## Status
 
-A plain library (Makoto 0.2, makoto-linear/4) with its own AES-256 and GHASH, built on
-`subtle` (0.1) for the tag comparison and `zeroize` (0.2).
+A new plain library (Makoto 0.2, makoto-linear/4) built on the catalog libraries
+`aes`, `ctr` and `ghash` (Makoto 0.1), `subtle` (0.1) and `zeroize` (0.2).
 
-Verified 2026-12-31 after the block cipher and GHASH moved into this package (prebuilt
-`opt294` toolchain):
+Re-verified 2026-12-19 after the wiping change (frozen compiler
+`K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`, private
+cache `XDG_CACHE_HOME=libraries/aes_gcm/target/xdg-cache`):
 
-* `check`: "proof replay accepted all 855 obligations", 65 functions, 12 spec
-  functions, 45 examples (counts include the dependencies).
-* `test --native`: 47 agree with the interpreter, 0 disagree.
+* `check`: "proof replay accepted all 1159 obligations", 77 functions, 27 spec
+  functions, 85 examples (counts include the dependencies, now also subtle and
+  zeroize; before the change 1071 / 66 / 25 / 68).
+* `test --native`: 89 agree with the interpreter, 0 disagree (before: 70; the 19 new
+  ones are subtle's 12 examples and 2 tests, zeroize's 3 examples and the 2 new
+  `open_into` examples).
 * Conformance (full run, below): 1553 records, 13 OpenSSL cases and 6 multi-megabyte
   records, 0 mismatches.
 * Machine code (`conformance/check_wipes.py`) and dead-stack scan
@@ -19,22 +23,27 @@ Verified 2026-12-31 after the block cipher and GHASH moved into this package (pr
 ### Commands to re-run (from `libraries/aes_gcm`)
 
 ```
-$K --package . check                                            # 855 obligations
-$K --package . test --native                                    # 47 agree, 0 disagree
-python3.12 -B conformance/compare.py --kamotsu $K               # 4 lines, 0 mismatches
-$M emit-c --release bench > target/release.c                    # M=makotoc
-$M emit-c bench > target/checked.c
-python3.12 -B conformance/check_wipes.py target/release.c target/checked.c   # exit 0
-python3.12 -B conformance/stack_scan.py target/release.c target/checked.c    # exit 0
-$K --package bench build && python3.12 -B bench/cpu.py --chunks 64 --reps 7
+export K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu XDG_CACHE_HOME=$PWD/target/xdg-cache
+$K --package . check                                            # 1159 obligations
+$K --package . test --native                                    # 89 agree, 0 disagree
+/opt/homebrew/bin/python3.12 -B conformance/compare.py --kamotsu $K   # 4 lines, 0 mismatches
+/opt/homebrew/bin/python3.12 -B conformance/check_wipes.py      # exit 0; per-function zero stores "ok"
+/opt/homebrew/bin/python3.12 -B conformance/stack_scan.py       # needs check_wipes.py's target/asm first
+$K --package bench build && /opt/homebrew/bin/python3.12 -B bench/cpu.py --reps 7
 ```
 
-The conformance run, which builds the driver and runs a pure-Python reference over
-4 MiB, takes a few minutes.
+`check` takes about a minute of CPU with a warm cache; the conformance run, which
+builds the driver and runs a pure-Python reference over 4 MiB, a few minutes.
 
-**Throughput.** About 100 MiB/s of CPU per core on an M2 Ultra (checked build), 7.5
-times the version that composed `aes`, `ctr` and `ghash`. RustCrypto `aes-gcm` with the
-ARMv8 AES and PMULL instructions reaches several GiB/s. See "Performance".
+**Production blocker: throughput.** About 14.5 to 15 MiB/s of CPU per core on the
+M1 Ultra (checked build, 2026-12-19; 12.6 MiB/s in the 2026-12-18 measurement),
+against several GiB/s for RustCrypto `aes-gcm` with the ARMv8 AES and PMULL
+instructions: roughly 200 times slower. The wiping change did not change it. See
+"Performance".
+
+**Not wiped:** the expanded AES key and the GHASH state (private to `aes` and
+`ghash`/`polyval`); everything aes_gcm owns is. See "Secret wiping" and owner
+decision 3.
 
 ## Public API
 
@@ -99,52 +108,134 @@ is checked by known answers, not proved (see "Dropped contracts").
 
 Base64 and key-ring selection stay in the service (the encodings lane owns base64).
 
-## Secret wiping
+## Secret wiping (2026-12-19)
 
-Everything secret that a call computes lives on the stack: the expanded key, H and the
-words GHASH derives from it, counter and keystream blocks, E_K(J0), the GHASH state, the
-expected tag and whatever the C compiler spills. `seal_into` and `open_into` check
-lengths, then call `seal_entry` or `open_entry` at depth 1. The entry calls itself at
-depth 0 for the work and then calls `scrub_stack`, which overwrites the stack below it
-with volatile zero stores. An entry that calls itself is never inlined, so the frames
-that held secrets lie below the frame that scrubs. This is the shape `libraries/p256`
-uses for its secret entry points. Every path that expands the key passes through it, a
-failed authentication included. The refusals in `seal_into`/`open_into` come before the
-key is touched.
+Brief: kyc_vault NOTES E4 found that nothing inside aes_gcm was wiped. Now every
+secret buffer that aes_gcm owns is cleared with `zeroize::bytes` on every path that
+creates it, through the private helper `wipe16` (proved: every byte is 0 after it):
 
-Three buffers are also cleared where they lie as soon as they are no longer needed: the
-64-byte keystream block in `apply_keystream` and `tag_into`, and the expected tag in
-`open_core`, after the comparison and before the verdict is acted on.
+| Buffer | Function | When it is wiped |
+| --- | --- | --- |
+| hash subkey H = E_K(0^128) | `seal_core`, `open_core` | right after the tag is computed (before the tag is copied out or compared) |
+| tag (public once written) | `seal_core` | after it is copied to `out` |
+| expected tag | `open_core` | right after the comparison, before the verdict is acted on, on both outcomes |
+| counter block / keystream block (one buffer: the counter block is encrypted in place) | `apply_keystream` | after the last block |
+| GHASH output S | `tag_into` | after the tag is formed |
+| tag mask E_K(J0) | `tag_into` | after the tag is formed |
 
-Until 2026-12-31 the block cipher and GHASH came from `aes` and `ghash`, whose fields are
-private to them. The expanded key (with the key itself as its first 32 bytes) and the
-GHASH key words, which are equivalent to H, then stayed in dead stack after every call.
+The refusals in `seal_into`/`open_into` happen before the key is expanded, so they
+hold no secret. `seal_core`/`open_core` exist so that the length checks and result
+contracts stay in small functions: with the wipes in `seal_into` itself the
+postconditions hit the native branch limit (K0207). J0 is the nonce plus a counter,
+not secret, and is not wiped.
 
-Not covered: values in registers. Rust has the same limit.
+**Not wiped, because aes_gcm cannot reach the bytes** (fields are private to their
+module, kotowari/01-language.md §7, and Makoto has no byte view of a struct):
+
+1. The expanded key, `aes_block::Schedule { rounds, keys: [u8; 240] }`. For AES-256
+   its first 32 bytes are the key itself. Two full copies are left in dead stack
+   after each call (release and checked builds, stack scan below). Which of
+   `aes_block::schedule`'s local array, its by-value return and the match binding
+   they are was not traced.
+2. Inside `aes`: AES intermediate states and per-round key copies in
+   `encrypt`/`substitutions`/`round_key` frames. The input blocks (the zero block for
+   H, the counter blocks) are public, so a leftover early-round state gives the key.
+   The stack scan found one extra copy of the last round key in the checked build,
+   probably `round_key`'s local in `encrypt`. Intermediate states were not searched.
+3. The GHASH state `ghash::GHash { inner: polyval::Polyval { key_high, key_low, high,
+   low } }` in `tag_into`'s frame: the key words are H times x^-1 in POLYVAL form,
+   equivalent to H. Also two 8-byte pieces of reversed H (the u64 words that
+   `ghash::new`/`polyval::mul_x` read) in their frames.
+4. Values in registers, and copies the C compiler makes of returned arrays
+   (`ghash::finalize`, `ctr32_be::block_at`) in callee frames. Rust has the same limit.
+
+### Changes the libraries would need (not made: the brief says not to restructure them)
+
+Measured with throwaway probe packages under `target/` (removed afterwards):
+
+* In a **0.1** library, `os_wipe` requires `uses io` (E0700), and a 0.2 caller of
+  such a function must declare `uses io` too (E0700 again). So a wipe function added
+  to `aes` at 0.1 would force `uses io` onto `seal_into`, `open_into`, `seal`, `open`,
+  every `envelope` function and the vault's callers: a public signature change.
+* In a **0.2** library, `os_wipe(&mut s.keys)` on a private array field needs no
+  capability, proves (`ensures valid(s) == valid(old(s))`) and is callable from a 0.2
+  root without `uses io`. So the smallest change is:
+  - `aes` → `makoto = "0.2.0"`, `makoto-linear/4`, depend on `../zeroize`, and add
+    ```
+    /// Clear the round keys with volatile stores. `rounds` is kept, so the schedule
+    /// stays valid (it then encrypts under all-zero round keys).
+    pub fn clear(keys: &mut Schedule)
+        ensures valid_schedule(keys) == valid_schedule(old(keys))
+        ensures rounds_of(keys) == rounds_of(old(keys));
+    // body: let w: i64 = zeroize::bytes(&mut keys.keys);
+    ```
+    with an example (`clear(SCHEDULE256 => <rounds 14, zero keys>)`). aes_gcm would
+    then call `aes_block::clear(&mut keys)` before each return of `seal_core` and
+    `open_core`. That wipes the copy aes_gcm holds, not the copy inside
+    `aes_block::schedule`'s frame; for that, `schedule` would also need an in-place
+    form (`schedule_into(key, &mut Schedule) -> bool`) and a wipe of its `word`
+    scratch, and `encrypt` a wipe of its state. Moving `aes` to 0.2 breaks any 0.1
+    dependant with K0003; `ivm` is the known one (aes/NOTES.md), and it does not check
+    today for other reasons. This touches the owner decision pending on aes's
+    in-place API for `ivm`; it was not acted on.
+  - `polyval`/`ghash`: the state is four `u64` fields and `os_wipe` takes only
+    `&mut [u8]`, so either the state moves into a byte array (`[u8; 32]`, converted
+    per block: a representation change of polyval) or the toolchain gains a wipe for
+    integer fields (an `os_wipe` over `u64` slices, or a `black_box`-style barrier
+    for a plain zeroing store). With either, `polyval::clear(&mut Polyval)` and
+    `ghash::clear(&mut GHash)`, both 0.2, and `ghash::new` wiping its `reversed`
+    and `h` locals; aes_gcm would call `ghash::clear(&mut hash)` at the end of
+    `tag_into`. The catalog-integration lane is adding contract models to these two
+    today; coordinate with it.
+* Considered and rejected: overwriting the schedule or GHASH state with a public
+  value (a plain store to a dead local that the C optimiser removes), and burning
+  the stack after the call (the schedule sits in the frame of whichever function
+  clang inlines `seal_core` into, which a callee cannot reach; there is no
+  `#[inline(never)]`).
 
 ### Evidence that the wipes survive optimisation
 
-Both scripts take the C that `makotoc emit-c` prints for `bench`, release or checked.
+1. Emitted C (`makotoc emit-c --release bench`, frozen makotoc): `zeroize::bytes`
+   calls `static int64_t mk_os_wipe(volatile uint8_t *data, uint64_t len)`, a byte
+   loop through a volatile pointer; `wipe16` calls it with length 16; the wipe calls
+   sit where the table above says (`check_wipes.py` prints them: "C seal_core: wipe16
+   on v11 after tag_into; v16 after tag_into", "C open_core: wipe16 on v12 after
+   tag_into; v17 after tag_matches", one in `apply_keystream`, two in `tag_into`).
+2. Machine code (`python3.12 -B conformance/check_wipes.py`, exit 0 on 2026-12-19):
+   the functions are made noinline and compiled with the makoto-cgen release flags
+   (recipe.rs: `-std=c11 -O3 -fwrapv -fno-strict-aliasing -fno-builtin
+   -fno-stack-protector -fno-stack-check -D_FORTIFY_SOURCE=0 -g0`), system clang,
+   arm64-apple-macos14.0 and x86_64-apple-macos14.0. Single-byte zero stores
+   (`strb`/`sturb wzr`, `movb $0`): apply_keystream 16, tag_into 32, seal_core 32,
+   open_core 32 on both targets, each run on the stack slot whose address is passed
+   to the AES/tag calls (for example arm64 seal_core wipes x29-128..-113, the
+   buffer passed to `encrypt_block` and `tag_into` as H, and x29-160..-145, the tag
+   buffer). On x86_64 clang split `digest` in `tag_into` into 16 separate one-byte
+   slots; the 16 zero stores go to those same slots in the same order. Without
+   noinline (the ordinary build), 113 zero byte stores remain on each target (the 7
+   wipes, 112, plus one unrelated), and in the inlined open path the order is: wipe
+   H, compare, wipe the expected tag, then the one verdict branch.
+3. Dead-stack scan (`python3.12 -B conformance/stack_scan.py`, 2026-12-19): a C
+   harness calls `seal_into`/`open_into` once, returns, and searches the 64 KiB of
+   dead stack below the caller's frame for every intermediate, computed with
+   reference.py. Release C before the change, after it, and the checked C after it:
 
-1. `conformance/stack_scan.py` paints the stack, calls the compiled function once and
-   searches the 64 KiB below it for 139 values computed by `reference.py`: every round
-   key as bytes, interleaved words and bit planes, H and the GHASH output in each form
-   the code uses, the keystream and the tag mask. On a failed open it also looks for the
-   expected tag and the plaintext. None is found for seal, open and failed open, release
-   and checked C, `-O3` and `-O0`. With the scrub made empty the same search finds 70 to
-   83 of them, so it does see what is there.
-2. The same script measures how deep the work writes: 1,903 bytes at `-O3` and 5,027 at
-   `-O0` at most, where the scrub reaches at least 6,335 and 7,623. It fails when the
-   work reaches the scrub's depth.
-3. `conformance/check_wipes.py` checks the emitted C for the three early wipes and their
-   order, and the arm64 and x86_64 machine code for the entries (out of line, calling
-   themselves, ending in `scrub_stack`) and the volatile stores in the scrub.
-4. It also makes the functions that compute on secrets noinline and requires that they
-   hold no conditional branch and no address of static data other than literal
-   constants, so no table lookup.
+   | Left in dead stack | before | after (release) | after (checked) |
+   | --- | --- | --- | --- |
+   | key and round keys 2..14 (the schedule) | 3–4 copies | 2 copies | 2 copies (+1 of round key 14) |
+   | H | 3 copies | absent | absent |
+   | E_K(J0) mask | seal, failed open | absent | absent |
+   | keystream block | authentic open | absent | absent |
+   | GHASH output S | seal, failed open | absent | absent |
+   | expected tag on a failed open | present | absent | absent |
+   | polyval key words (GHASH state) | seal, failed open | seal, failed open | seal, failed open |
+   | two 8-byte pieces of reversed H | yes | yes | yes |
+   | plaintext after a failed open | absent | absent | absent |
 
-Reading dead stack is outside C's semantics; this is evidence about one compiler and
-flag set, not a proof.
+   Matching the schedule directly in `seal_core`/`open_core` instead of through a
+   wrapper struct with an invariant (the first version) cut the checked build from
+   4 schedule copies to 2. This is evidence about one compiler and flag set; reading
+   dead stack is outside C's semantics, and registers are not examined.
 
 ### Rust comparison (Cargo.toml and Cargo.lock of the services, 2026-12-19)
 
@@ -156,8 +247,30 @@ ghash 0.5.1 and polyval 0.6.2 list no `zeroize` either. So the optional zeroize
 dependency of all four crates is off: the Rust services wipe no AES-GCM internals.
 (Had it been on, aes-gcm 0.10.3 would wipe only its local copy of H, aes 0.8 its
 round keys on drop and polyval 0.6 its `h` and `s` on drop; none of them wipes the
-keystream, E_K(J0) or the expected tag.) The port now wipes all of
-these.
+keystream, E_K(J0) or the expected tag.) The port now wipes more than the Rust
+services do, but not the expanded key or the GHASH state.
+
+### For kyc_vault (its NOTES E4 and its request to this lane)
+
+Done: H, the keystream and counter blocks, the GHASH output, E_K(J0) and the
+expected tag are wiped before every return. Not done, and not reachable from this
+library: the expanded key and the GHASH state (above). The vault's own duties are
+unchanged: wipe the decoded key and every plaintext copy it holds, as it does. The
+public signatures did not change, so the vault needs no edit; its E4 text can be
+updated by its lane.
+
+### Files of this change
+
+`src/aes_gcm.mkt` (restructured; `wipe16`, `tag_matches`, `pre_counter`,
+`apply_keystream`, `tag_into`, `seal_core`, `open_core`), `src/aes_gcm.spec.mkt`
+(doc comments, two `open_into` examples), `Kamotsu.toml` (`subtle`, `zeroize`),
+`bench/src/main.mkt` (mode byte), `bench/cpu.py`, `conformance/check_wipes.py`,
+`conformance/stack_scan.py`. Kept on purpose under `target/`:
+`target/asm/before/bench_release.c` (release C of the library before the change,
+which `stack_scan.py` compares with) and `bench/target/before/aes_gcm_bench` (the
+pre-change bench binary); `target/logs/` holds the logs of the runs quoted here. The
+checked-build C for the scan is made with `$M emit-c bench > target/asm/checked/bench_checked.c`
+(`M=…/head-d5d61bd/makotoc`), then `stack_scan.py target/asm/checked/bench_checked.c`.
 
 ## Tag comparison
 
@@ -188,8 +301,9 @@ shape; `subtle` now owns it, with its contract and conformance.
 * That a wrong-length key or nonce, or a sealed input shorter than 16 bytes, is
   refused by every `seal*`/`open*` function.
 * That `wipe16` leaves every byte of its block 0 (from `zeroize::bytes`'s contract).
-  That every secret is wiped is not a contract (postconditions cannot name locals); it
-  is shown by the code, the emitted C and the machine code ("Secret wiping").
+  That every path calls it on every secret buffer is not a contract (postconditions
+  cannot name locals); it is shown by the code, the emitted C and the machine code
+  ("Secret wiping").
 * The record AAD (whole payloads, and the first eight parts for chunks), TOTP
   AAD, chunk nonce and chunk count formats, exactly.
 
@@ -234,7 +348,7 @@ multi-megabyte part):
    All 6 records match.
 
 Output of the full run on 2026-12-18, and identical again on 2026-12-19 after the
-wiping change and on 2026-12-31 after the cipher moved here:
+wiping change (`target/logs/conformance-final.log`):
 
 ```
 reference.py reproduces McGrew-Viega AES-256 cases 13-18 (seal and open).
@@ -263,36 +377,42 @@ The Rust test themes map as follows:
 
 ## Performance
 
-* AES: four blocks at a time, bitsliced on eight 64-bit planes, one transpose per four
-  blocks and direction. The S-box is the Boyar-Peralta circuit of `libraries/aes`.
-* GHASH: Karatsuba over 64-bit halves with ordinary multiplies of operands whose bits
-  are spread out, 96 products per block, and a shift-and-XOR reduction.
-* No table, no secret branch, no secret index ("Secret wiping", point 4). The 64-bit
-  integer multiply takes the same time for all operands on the ARMv8 and x86-64 cores
-  this is meant for.
+2026-12-19, before and after the wiping change, CPU time per 64 KiB chunk
+(`bench/cpu.py`: checked native build of `bench/`, 64-byte AAD, 8 chunks per
+process, 7 repetitions, per-mode child user+system CPU from `wait4`, start-up
+subtracted; the bench now takes a mode byte, so seal and open are timed apart). The
+pre-change binary is kept at `bench/target/before/aes_gcm_bench`, and the two were
+run alternately in the same minutes:
 
-2026-12-31, Apple M2 Ultra, checked native build of `bench/`, 64 KiB messages with
-64-byte AAD, against the version that composed `aes`, `ctr` and `ghash`, runs interleaved,
-seven pairs:
+| Run (load average) | seal before | seal after | open before | open after |
+| --- | ---: | ---: | ---: | ---: |
+| 1 (40) | 4.18 ms | 4.16 ms | 4.20 ms | 4.18 ms |
+| 2 (40) | 4.19 ms | 4.16 ms | 4.17 ms | 4.19 ms |
+| 3 (40, final source) | 4.31 ms | 4.24 ms | 4.24 ms | 4.22 ms |
+| 4 (40, final source) | 4.26 ms | 4.18 ms | 4.26 ms | 4.45 ms |
 
-| | before | after | ratio |
-| --- | ---: | ---: | ---: |
-| seal, 4 MiB in 64 KiB messages | 0.29 s | 0.04 s | 7.75 (6.75 to 9.67) |
-| the same, instructions retired | 3.01 G | 0.45 G | 6.8 |
-| open, 4 MiB in 64 KiB messages | 0.29 s | 0.04 s | 7.50 (6.75 to 9.67) |
-| seal and open of 60,000 32-byte records | 0.69 s | 0.47 s | 1.47 (1.39 to 1.53) |
+So no measurable change: about 4.2 ms per 64 KiB, 14.5 to 15.0 MiB/s for both seal
+and open (runs 1–2 used the first version with a wrapper struct, 3–4 the final
+source). A first run of the unchanged library at load 120 gave 4.42 / 4.32 ms
+(14.1 / 14.5 MiB/s). The seven 16-byte wipes add 112 byte stores per call.
 
-Short records spend most of their time in the key schedule and the 6 KiB scrub.
+Earlier measurement (2026-12-18, one process per run timing 8 seals plus 8 opens
+together, load about 134): 4.97 ms per 64 KiB, about 12.6 MiB/s (runs: 4.96, 4.81,
+5.09, 4.97, 5.42 ms). A 10 MiB KYC document costs about 0.7 to 0.8 s of CPU per
+direction.
 
-The self-hosted build evaluates contracts at run time. No loop here carries an invariant
-over the whole output, because each pass over one would cost as much as the message: that
-made the earlier version take 3.4 s for 64 KiB in that build, and time quadratic in the
-message. It now takes under 10 ms. Keep it so: write through a subslice, whose borrow
-gives the frame property, rather than through `out` with a `forall` invariant.
+* AES: bitsliced Boyar-Peralta S-box on 16-bit planes with a full bit transpose in
+  every round, one block at a time. Constant time (no tables, no secret branches),
+  but very slow.
+* GHASH: bit-serial, 128 masked iterations per block. Constant time, slow.
 
-For more speed the compiler back end would need the ARMv8 `AESE`/`AESMC` and
-`PMULL`/`PMULL2` instructions behind a target feature check, exposed as audited
-primitives with contracts.
+What the compiler back end would need for production speed: intrinsics (or
+pattern selection) for the ARMv8 `AESE`/`AESMC` and `PMULL`/`PMULL2` instructions
+behind a target feature check, exposed as audited primitives with the same
+contracts. Without them, the best pure-Makoto route is a 4-way bitsliced AES on
+64-bit planes (one transpose per 4 blocks) plus a Karatsuba GHASH with 64-bit
+multiplies (BearSSL `ghash_ctmul64`), perhaps 5 to 10 times faster: still far from
+the Rust crate.
 
 A `--release` build needs a signed review policy and was not made.
 
@@ -314,18 +434,33 @@ A `--release` build needs a signed review policy and was not made.
   `ctr`, `ghash`, `polyval` and `curve25519_dalek` stay at 0.1.
 * (2026-12-19) Adding the wipes and the `subtle` call directly to `seal_into` and
   `open_into` left their result postconditions open: "native proof limit: number of
-  branches", "unsupported conditional expression" and "unsupported logic function
-  application" (all K0207). What proves: the public functions keep only the length
-  checks and call an entry, and `tag_matches` exports no postcondition from
-  `subtle::equal_range` (its result is a conditional expression).
-* Two writes to different subslices of `out` do not compose into one frame property over
-  `out`; one write to one subslice does. `seal_into` therefore passes the whole window.
+  branches", "unsupported conditional expression", "unsupported logic function
+  application" and, at the final `Ok(n)` of `open_into`, "no bounded linear
+  refutation; omitted premise: unsupported nested quantifier" (all K0207). Matching
+  `aes_block::schedule` directly in those functions instead of through a helper with
+  `ensures result != None` gave the same. What proved: the public functions keep
+  only the length checks and call `seal_core`/`open_core`, whose only
+  postconditions are the frame property and `!result ==> out@ == old(out)@`; and
+  `tag_matches` exports no postcondition from `subtle::equal_range` (its result is a
+  conditional expression). Inside the cores a direct match on `schedule` proves.
 * In a 0.1 library `os_wipe` needs `uses io` and so does every 0.2 caller (E0700);
   in a 0.2 library it needs nothing ("Secret wiping").
 
 ## Decisions for the owner
 
-1. Throughput (above): decide whether KYC documents may use this before the back end
-   gains AES and PMULL intrinsics.
+1. Throughput (above): accept for small secrets (TOTP seeds, grant tokens) and
+   decide whether KYC documents may use this before the back end gains AES and
+   PMULL intrinsics.
 2. The service supplies nonces: a 96-bit random nonce per seal (as the Rust code
    does with `OsRng`). This library does not generate randomness.
+3. Wiping (2026-12-19): every buffer aes_gcm owns is now wiped, but the expanded key
+   (2 copies in dead stack after each call, the key itself included) and the GHASH
+   state (equivalent to H) are not, because they live in `aes` and
+   `ghash`/`polyval` types with private fields. Choose: (a) move `aes` to 0.2 and add
+   `aes_block::clear` (smallest change; breaks 0.1 dependants such as `ivm` with
+   K0003, and bears on the pending in-place API decision for `ivm`); (b) add
+   `clear` to `aes` at 0.1 with `uses io`, which changes the public signatures of
+   aes_gcm and the vault (`uses io` everywhere); (c) a toolchain primitive for
+   wiping integer fields, needed anyway for `polyval`'s `u64` state; or (d) accept
+   it as documented. The Rust services do not wipe these either (zeroize features
+   off in both Cargo.lock files).

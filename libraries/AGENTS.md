@@ -627,13 +627,14 @@ been re-run: use a `pending_<library>` placeholder that fails closed.
   the last case. Use the named constructors in `rq_profiles` (one per Rust
   reqwest client, 11 in all); read its NOTES.md mapping table for which is
   yours. Run its tests with `--world conformance/world.json`.
-- `aes_gcm` (re-verified 2026-12-31: 855 obligations, 1553
-  conformance records, OpenSSL as peer). It carries its own bitsliced AES and
-  GHASH, about 100 MiB/s per core, and overwrites the stack that held the round
-  keys, H, the GHASH state and the keystream before every return. Tags are
-  compared without branching; after a failed open the caller's buffer is
-  unchanged (proved). Copies of a key that you make yourself are still yours to
-  wipe.
+- `aes_gcm` (re-verified 2026-12-19 11:08: 1159 obligations, 1553
+  conformance records, OpenSSL as peer). It now wipes what it owns on every
+  path (H, the tag mask, keystream blocks, the GHASH output, the expected
+  tag) and compares tags without branching; after a failed open the
+  caller's buffer is unchanged (proved). It cannot wipe the AES round keys
+  or the GHASH key words, which live in `aes` and `polyval`: two copies of
+  the key schedule stay in dead stack after a call. That is an open owner
+  decision; do not claim "key material is wiped" for anything built on it.
 - `jsonwebtoken` (verification with EdDSA, ES256 and RS256, signing with
   EdDSA and ES256, JWKS selection; re-verified 2026-12-19 14:23-14:37:
   10,020 obligations; 571 of 571 native, 0 `differs`; conformance PASS
