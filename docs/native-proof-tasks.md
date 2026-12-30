@@ -39009,6 +39009,14 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   It checked 63 host replies and refused 126 malformed replies,
   60 short budgets, 12 exhausted stocks, two stalled draws and
   a changed declaration. The clock replays use separate inputs.
+* [The spawn probe](../formal/lean/audit/S1/HostTypedSpawnProbe.lean)
+  adds parent and unboxing code to Codec, with a nested call
+  between launch and join. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedSpawnProbe.lean" /tmp/windows-pair/inputs`.
+  Both cursors replayed 2,624 replies for 80 transfers,
+  with 48 joins and 32 refused launches. The controls rejected
+  116 malformed transfers and checked wrong join targets and
+  short budgets.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -39048,8 +39056,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 29,458 declarations and 5,675 named conclusions
-in 2,028 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 29,681 declarations and 5,700 named conclusions
+in 2,041 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

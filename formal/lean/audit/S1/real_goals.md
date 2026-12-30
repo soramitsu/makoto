@@ -6144,6 +6144,19 @@ refusal and smaller budgets outside the discovered task list.
 The one possible service handoff is a potentially diverging
 entry. Its guarantee still uses the reference service drivers.
 
+[The fork transfer](HostTypedForkTransfer.lean) starts
+at a decoded spawn with [checked arguments](HostTypedSpawnSite.lean).
+A lone parent may perform any finite sequence of local steps
+before joining its new child. The checker charges those steps
+and the join against the same global budget as the worker.
+An independent worker run suffices at every larger budget.
+[Ownership at return](HostTypedSpawnJoin.lean) includes the
+residual parent at transfer, child retirements and the value
+that wakes the parent. Handles reside in scheduler state.
+The result covers ordinary arguments. It does not justify
+the caller's intervening store updates or arbitrary blocking
+operations.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
