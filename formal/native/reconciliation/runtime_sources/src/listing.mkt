@@ -1,0 +1,408 @@
+// The clang listings of the model and of the runtime.
+use plan::cell;
+use plan::rows;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::Pool;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::append;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+use std::json::field;
+use std::json::item;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use std::json_value::unsigned;
+use text::at;
+use text::line_end;
+use text::seek;
+use text::word_end;
+use text::wordy;
+use words::row;
+
+fn say(note: &mut Vec<u8>, text: &[u8], name: &[u8]) uses alloc {
+    let ok = append(&mut note,&text);
+    let ok = append(&mut note,&name);
+}
+
+fn strict(plan: &[u8]) -> bool { seek(&plan,b"\"strict\":true",0) < plan.len() }
+
+pub fn symbol_end(s: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while i < s.len() && (wordy(s[i]) || s[i] == 46)
+        invariant at <= i
+        invariant at <= s.len() ==> i <= s.len()
+        decreases s.len()-i
+    {
+        i += 1;
+    }
+    i
+}
+
+fn wanted(plan: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    if strict(&plan) { cell(&plan,b"calls",i,0) } else { cell(&plan,b"functions",i,4) }
+}
+
+fn sorted(text: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(out) => out.len() > 0, None => true, }
+{
+    let ordered = sorted_ascii(&text)?;
+    let whole = concat(&ordered,b"\n")?;
+    if whole.len() == 0 { return None; }
+    Some(whole)
+}
+
+// Count the call instructions in a range by their symbol. In the listing
+// a space or another character that is not in a word goes before each.
+fn tallied(names: &Pool, tally: &mut Vec<u64>, listing: &[u8], start: usize, to: usize) {
+    if start > to || to > listing.len() { return; }
+    let mut from = start;
+    while from < to
+        decreases to-from
+    {
+        let i = seek(&listing[0..to],b"call ",from);
+        if i < from || i >= to { break; }
+        from = i+1;
+        if i > 0 && wordy(listing[i-1]) { continue; }
+        let mut p = i;
+        while p < to && listing[p] != 10 && listing[p] != 64
+            invariant i <= p && p <= to
+            decreases to-p
+        {
+            p += 1;
+        }
+        if p >= to || listing[p] != 64 { continue; }
+        let end = word_end(&listing,p+1);
+        if end >= to || end <= p+1 || listing[end] != 40 { continue; }
+        let found = locate(&names,&listing[p+1..end]);
+        let none = tally.len();
+        let k = match found { Some(n) => n, None => none, };
+        if k < tally.len() {
+            let n = tally[k];
+            if n < 1000000000 { tally[k] = n+1; }
+            from = end;
+        }
+    }
+}
+
+pub fn calls(plan: &[u8], listing: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let count = if strict(&plan) { rows(&plan,b"calls") } else { rows(&plan,b"functions") };
+    let mut names = pool();
+    let mut tally: Vec<u64> = vec_new();
+    for i in 0usize..count {
+        let name = wanted(&plan,i)?;
+        let id = intern(&mut names,&name)?;
+        if id != i { say(&mut note,b"repeated symbol ",&name); return None; }
+        let ready = vec_try_reserve(&mut tally,1);
+        if !ready { return None; }
+        vec_push(&mut tally,0);
+    }
+    if strict(&plan) {
+        // Only the calls in the definitions count.
+        let list = functions(&listing,&mut note)?;
+        for i in 0usize..list.len()/4 {
+            if 4*i+3 >= list.len() { return None; }
+            tallied(&names,&mut tally,&listing,list[4*i+2],list[4*i+3]);
+        }
+    } else {
+        tallied(&names,&mut tally,&listing,0,listing.len());
+    }
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..count {
+        if i > 0 { put(&mut out,b","); }
+        let name = if strict(&plan) { cell(&plan,b"calls",i,0)? } else { cell(&plan,b"functions",i,1)? };
+        let key = encode(&name)?;
+        put(&mut out,&key);
+        put(&mut out,b":");
+        if i >= tally.len() { return None; }
+        number(&mut out,tally[i]);
+    }
+    put(&mut out,b"}");
+    if count == 0 { return None; }
+    let text = finish(out)?;
+    sorted(&text)
+}
+
+fn member(doc: &[u8], at: usize, key: &[u8]) -> u64 {
+    if at >= doc.len() { return 0; }
+    let place = field(&doc,at,&key);
+    if place >= doc.len() { return 0; }
+    let n = unsigned(&doc,place);
+    match n { Some(k) => k, None => 0u64, }
+}
+
+fn small(n: u64) -> u64
+    ensures result <= 1000000000
+{
+    if n <= 1000000000 { n } else { 1000000000 }
+}
+
+pub fn settled(plan: &[u8], counts: &[u8], sites: &[u8], note: &mut Vec<u8>) -> Option<()> {
+    if plan.len() == 0 || sites.len() == 0 || counts.len() == 0 { return None; }
+    let helpers = field(&sites,0,b"helpers");
+    if helpers >= sites.len() { return None; }
+    for i in 0usize..rows(&plan,b"calls") {
+        let key = cell(&plan,b"calls",i,0)?;
+        let name = cell(&plan,b"calls",i,1)?;
+        if name.len() == 0 { continue; }
+        let row = field(&sites,helpers,&name);
+        if row >= sites.len() { return None; }
+        let total = small(member(&sites,row,b"bounded"))+small(member(&sites,row,b"guarded"))
+            +small(member(&sites,row,b"unsettled"));
+        let seen = member(&counts,0,&key);
+        if total != seen {
+            let a = digits(total)?;
+            let b = digits(seen)?;
+            say(&mut note,b"call count ",&key);
+            say(&mut note,b" ",&a);
+            say(&mut note,b" ",&b);
+            return None;
+        }
+    }
+    let updates = field(&sites,0,b"updates");
+    let undefined = field(&sites,0,b"undefined");
+    if updates >= sites.len() || undefined >= sites.len() { return None; }
+    let all = small(member(&sites,updates,b"bitvector_access"))+small(member(&sites,updates,b"zinteger_access"))
+        +small(member(&sites,updates,b"masked"))+small(member(&sites,updates,b"literal"));
+    if member(&counts,0,b"update_fbits") != all
+        || member(&counts,0,b"undefined_sbits") != member(&sites,undefined,b"count") {
+        say(&mut note,b"special call counts",b"");
+        return None;
+    }
+    Some(())
+}
+
+fn add_four(out: &mut Vec<usize>, a: usize, b: usize, c: usize, d: usize) -> bool uses alloc
+    ensures result ==> out.len() == old(out).len() + 4
+{
+    let ok = row(&mut out,a,b,c);
+    if !ok { return false; }
+    let last = words::note(&mut out,d);
+    last
+}
+
+// The name of the definition on one line: the first symbol after an at
+// sign that an opening parenthesis follows. The line ends with a brace.
+fn heading(s: &[u8], start: usize, end: usize) -> usize
+    ensures result <= end || result == s.len()
+    ensures result < s.len() ==> start < result
+{
+    if start > end || end > s.len() || end-start < 11 || s[end-1] != 123 || !at(&s,b"define ",start) { return s.len(); }
+    let mut p = start+8;
+    while p < end
+        invariant start+8 <= p
+        decreases end-p
+    {
+        if s[p] == 64 {
+            let q = symbol_end(&s,p+1);
+            if q > p+1 && q < end-1 && s[q] == 40 { return p+1; }
+        }
+        p += 1;
+    }
+    s.len()
+}
+
+pub fn functions(s: &[u8], note: &mut Vec<u8>) -> Option<Vec<usize>> {
+    let list = definitions(&s)?;
+    if list.len()/4 != headers(&s) {
+        say(&mut note,b"missed definition",b"");
+        return None;
+    }
+    Some(list)
+}
+
+// The lines that begin a definition, without the first one.
+fn headers(s: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < s.len()
+        invariant n <= i
+        decreases s.len()-i
+    {
+        if s[i] == 10 && at(&s,b"\ndefine ",i) { n += 1; }
+        i += 1;
+    }
+    n
+}
+
+fn definitions(s: &[u8]) -> Option<Vec<usize>> uses alloc
+    ensures match result { Some(list) => list.len() % 4 == 0, None => true, }
+{
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < s.len()
+        decreases s.len()-i
+    {
+        let end = line_end(&s,i);
+        if end < i { return None; }
+        let mut next = if end < s.len() { end+1 } else { end };
+        if s[i] == 100 && end < s.len() {
+            let name = heading(&s,i,end);
+            if name < s.len() {
+                let last = if s[end] == 10 && at(&s,b"}",end+1) { end } else { seek(&s,b"\n}",end) };
+                if last < end || last >= s.len() { break; }
+                let ok = add_four(&mut out,name,symbol_end(&s,name),end+1,last+1);
+                if !ok { return None; }
+                next = last+1;
+            }
+        }
+        i = next;
+    }
+    if out.len() % 4 != 0 { return None; }
+    Some(out)
+}
+
+// The body with smaller line numbers in its failed assertions, and these
+// numbers in rows as JSON pairs.
+fn shifted(s: &[u8], from: usize, to: usize, removed: u64, moved: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    if from > to || to > s.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut p = from;
+    while p < to
+        invariant from <= p && p <= to && to <= s.len()
+        decreases to-p
+    {
+        let i = seek(&s[p..to],b"@__assert_rtn(ptr noundef @__func__.",0);
+        if i >= to-p {
+            let ok = text::extend(&mut out,&s[p..to]);
+            if !ok { return None; }
+            break;
+        }
+        let start = p+i;
+        let number_at = assertion(&s,start,to);
+        if number_at <= start || number_at >= to {
+            let ok = text::extend(&mut out,&s[p..start+1]);
+            if !ok { return None; }
+            p = start+1;
+            continue;
+        }
+        let mut end = number_at;
+        while end < to && s[end] >= 48 && s[end] <= 57
+            invariant number_at <= end && end <= to
+            decreases to-end
+        {
+            end += 1;
+        }
+        let line = parse_u64(&s[number_at..end])?;
+        if line < removed || end <= number_at { return None; }
+        let ok = text::extend(&mut out,&s[p..number_at]);
+        if !ok { return None; }
+        let text = digits(line-removed)?;
+        let ok = text::extend(&mut out,&text);
+        if !ok { return None; }
+        let ok = if moved.len() > 0 { append(&mut moved,b",[") } else { append(&mut moved,b"[") };
+        let ok = append(&mut moved,&s[number_at..end]);
+        let ok = append(&mut moved,b",");
+        let ok = append(&mut moved,&text);
+        let ok = append(&mut moved,b"]");
+        if !ok { return None; }
+        p = end;
+    }
+    Some(out)
+}
+
+// The first digit of the line number in a call of the assertion handler,
+// or 0. The second argument is a symbol.
+fn assertion(s: &[u8], start: usize, to: usize) -> usize {
+    if to > s.len() || start >= to || to-start < 60 { return 0; }
+    let one = word_end(&s,start+36);
+    if one <= start+36 || !at(&s,b", ptr noundef @",one) { return 0; }
+    let two = symbol_end(&s,one+15);
+    if two <= one+15 || !at(&s,b", i32 noundef ",two) { return 0; }
+    let digit = two+14;
+    if digit >= to || s[digit] < 48 || s[digit] > 57 { return 0; }
+    digit
+}
+
+pub fn compared(before: &[u8], after: &[u8], removed: u64, note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let old_list = functions(&before,&mut note)?;
+    let new_list = functions(&after,&mut note)?;
+    let mut names = pool();
+    for k in 0usize..new_list.len()/4 {
+        if 4*k+3 >= new_list.len() { return None; }
+        let from = new_list[4*k];
+        let to = new_list[4*k+1];
+        if from > to || to > after.len() { return None; }
+        let id = intern(&mut names,&after[from..to])?;
+        if id != k { say(&mut note,b"missed definition",b""); return None; }
+    }
+    if new_list.len() != old_list.len() {
+        say(&mut note,b"different runtime functions",b"");
+        return None;
+    }
+    let mut edited = false;
+    let mut out = writer();
+    put(&mut out,b"{\"assertionLines\":{");
+    let mut some = false;
+    let mut other: Vec<u8> = vec_new();
+    let mut seen = pool();
+    for k in 0usize..old_list.len()/4 {
+        if 4*k+3 >= old_list.len() { return None; }
+        let name = old_list[4*k];
+        let name_end = old_list[4*k+1];
+        let from = old_list[4*k+2];
+        let to = old_list[4*k+3];
+        if name > name_end || name_end > before.len() || from > to || to > before.len() { return None; }
+        let id = intern(&mut seen,&before[name..name_end])?;
+        if id != k { return None; }
+        let found = locate(&names,&before[name..name_end]);
+        let n = match found { Some(i) => i, None => names_none(), };
+        if n >= new_list.len()/4 {
+            say(&mut note,b"different runtime functions",b"");
+            return None;
+        }
+        let first = new_list[4*n+2];
+        let last = new_list[4*n+3];
+        if first > last || last > after.len() { return None; }
+        if equal(&before[from..to],&after[first..last]) { continue; }
+        if equal(&before[name..name_end],b"update_fbits") { edited = true; continue; }
+        let mut moved: Vec<u8> = vec_new();
+        let made = shifted(&before,from,to,removed,&mut moved)?;
+        if !equal(&made,&after[first..last]) {
+            // The first one in the order of names is reported.
+            if other.len() == 0 || earlier(&before[name..name_end],&other) { other = copy(&before[name..name_end])?; }
+            continue;
+        }
+        if some { put(&mut out,b","); }
+        some = true;
+        let key = encode(&before[name..name_end])?;
+        put(&mut out,&key);
+        put(&mut out,b":[");
+        put(&mut out,&moved);
+        put(&mut out,b"]");
+    }
+    if !edited || removed != 3 {
+        say(&mut note,b"missing edit",b"");
+        return None;
+    }
+    if other.len() > 0 {
+        say(&mut note,b"other listing edit ",&other);
+        return None;
+    }
+    put(&mut out,b"},\"body\":[\"update_fbits\"]}");
+    let text = finish(out)?;
+    let whole = sorted(&text)?;
+    Some(whole)
+}
+
+fn names_none() -> usize { usize::MAX }
+
+fn earlier(a: &[u8], b: &[u8]) -> bool {
+    for i in 0usize..a.len() {
+        if i >= b.len() { return false; }
+        if a[i] < b[i] { return true; }
+        if a[i] > b[i] { return false; }
+    }
+    a.len() < b.len()
+}

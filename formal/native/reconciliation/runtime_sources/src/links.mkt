@@ -1,0 +1,187 @@
+// Which functions can reach a symbol, from the names in their bodies.
+use listing::functions;
+use listing::symbol_end;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use text::line_end;
+use words::note;
+use words::set;
+
+pub fn graph() -> Graph {
+    Graph { names: pool(), edges: vec_new(), back: vec_new(), first: vec_new(), users: vec_new(), defined: vec_new(),
+            stamp: vec_new(), turns: 0 }
+}
+
+fn get(v: &[usize], at: usize) -> usize { if at < v.len() { v[at] } else { 0 } }
+
+// Number a symbol and keep one row of every table for it.
+fn number(g: &mut Graph, name: &[u8]) -> Option<usize> uses alloc {
+    let id = intern(&mut g.names,&name)?;
+    if id < g.defined.len() { return Some(id); }
+    let ok = note(&mut g.defined,0);
+    if !ok { return None; }
+    let ok = note(&mut g.first,0);
+    if !ok { return None; }
+    let ok = note(&mut g.users,0);
+    if !ok { return None; }
+    let ok = note(&mut g.stamp,0);
+    if !ok { return None; }
+    if id >= g.defined.len() { return None; }
+    Some(id)
+}
+
+// One mention of a symbol in the body of a function. mark tells which
+// listing the body is from. Repeated mentions in one body count once.
+fn mention(g: &mut Graph, f: usize, k: usize, turn: usize, mark: usize) -> Option<()> uses alloc {
+    if get(&g.stamp,k) == turn { return Some(()); }
+    let ok = set(&mut g.stamp,k,turn);
+    let before = get(&g.first,f);
+    let ok = note(&mut g.edges,k);
+    if !ok { return None; }
+    let ok = note(&mut g.edges,mark);
+    if !ok { return None; }
+    let ok = note(&mut g.edges,before);
+    if !ok { return None; }
+    let id = g.edges.len()/3;
+    let ok = set(&mut g.first,f,id);
+    let last = get(&g.users,k);
+    let ok = note(&mut g.back,f);
+    if !ok { return None; }
+    let ok = note(&mut g.back,mark);
+    if !ok { return None; }
+    let ok = note(&mut g.back,last);
+    if !ok { return None; }
+    let ok = set(&mut g.users,k,id);
+    Some(())
+}
+
+pub fn include(g: &mut Graph, listing: &[u8], mark: usize, note: &mut Vec<u8>) -> Option<usize> {
+    let list = functions(&listing,&mut note)?;
+    for i in 0usize..list.len()/4 {
+        if 4*i+3 >= list.len() { return None; }
+        let name = list[4*i];
+        let name_end = list[4*i+1];
+        let from = list[4*i+2];
+        let to = list[4*i+3];
+        if name > name_end || name_end > listing.len() || from > to || to > listing.len() { return None; }
+        let f = number(&mut g,&listing[name..name_end])?;
+        let marks = get(&g.defined,f);
+        // Static functions of different runtime files share a summary.
+        if marks % (2*safe(mark)) < safe(mark) { let ok = set(&mut g.defined,f,if marks < 8 { marks+safe(mark) } else { marks }); }
+        if g.turns >= 4611686018427387904 { return None; }
+        g.turns += 1;
+        let turn = g.turns;
+        // The first line of a body is not read.
+        let mut p = line_end(&listing,from);
+        while p < to
+            decreases to-p
+        {
+            if listing[p] != 64 { p += 1; continue; }
+            let end = symbol_end(&listing,p+1);
+            if end <= p { return None; }
+            if end > p+1 && end <= listing.len() {
+                let k = number(&mut g,&listing[p+1..end])?;
+                mention(&mut g,f,k,turn,safe(mark))?;
+            }
+            p = end;
+        }
+    }
+    if list.len()/4 > listing.len() { return None; }
+    Some(list.len()/4)
+}
+
+fn safe(mark: usize) -> usize
+    ensures result >= 1 && result <= 4
+{
+    if mark >= 1 && mark <= 4 { mark } else { 4 }
+}
+
+pub fn marked(g: &Graph, symbol: usize, mark: usize) -> bool {
+    if symbol >= g.defined.len() { return false; }
+    let marks = g.defined[symbol];
+    (mark % 2 == 1 && marks % 2 == 1) || ((mark/2) % 2 == 1 && (marks/2) % 2 == 1) || ((mark/4) % 2 == 1 && (marks/4) % 2 == 1)
+}
+
+fn within(mark: usize, wanted: usize) -> bool {
+    (mark == 1 && wanted % 2 == 1) || (mark == 2 && (wanted/2) % 2 == 1) || (mark == 4 && (wanted/4) % 2 == 1)
+}
+
+pub fn reached(g: &Graph, start: &[usize], backward: bool, mark: usize) -> Option<Vec<usize>> {
+    let mut seen: Vec<usize> = vec_new();
+    for i in 0usize..g.defined.len() {
+        let ok = note(&mut seen,0);
+        if !ok { return None; }
+    }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..start.len() {
+        let k = start[i];
+        if k >= seen.len() { return None; }
+        if seen[k] == 0 {
+            let ok = set(&mut seen,k,1);
+            let ok = note(&mut out,k);
+            if !ok { return None; }
+        }
+    }
+    for i in 0usize..seen.len() {
+        if i >= out.len() { break; }
+        let k = out[i];
+        let mut next = if backward { get(&g.users,k) } else { get(&g.first,k) };
+        for turn_in in 0usize..g.edges.len()/3+1 {
+            if next == 0 { break; }
+            if next > g.edges.len()/3 || next > g.back.len()/3 { return None; }
+            let to = if backward { g.back[3*next-3] } else { g.edges[3*next-3] };
+            let from_mark = g.edges[3*next-2];
+            next = if backward { g.back[3*next-1] } else { g.edges[3*next-1] };
+            if !within(from_mark,mark) || to >= seen.len() || seen[to] != 0 { continue; }
+            let ok = set(&mut seen,to,1);
+            let ok = note(&mut out,to);
+            if !ok { return None; }
+        }
+    }
+    if out.len() > g.defined.len() { return None; }
+    Some(out)
+}
+
+pub fn label(g: &Graph, k: usize) -> Option<Vec<u8>> {
+    if k == usize::MAX { return None; }
+    entry(&g.names,k)
+}
+
+pub fn symbol(g: &Graph, name: &[u8]) -> Option<usize> {
+    let found = locate(&g.names,&name)?;
+    if found >= g.defined.len() { return None; }
+    Some(found)
+}
+
+pub fn users(g: &Graph, name: usize, mark: usize) -> Option<Vec<usize>> {
+    let mut out: Vec<usize> = vec_new();
+    if name >= g.defined.len() { return Some(out); }
+    let mut next = get(&g.users,name);
+    for turn_in in 0usize..g.back.len()/3+1 {
+        if next == 0 { break; }
+        if next > g.back.len()/3 { return None; }
+        let f = g.back[3*next-3];
+        let from_mark = g.back[3*next-2];
+        next = g.back[3*next-1];
+        if !within(from_mark,mark) { continue; }
+        let mut known = false;
+        for i in 0usize..out.len() { if out[i] == f { known = true; } }
+        if known { continue; }
+        let ok = note(&mut out,f);
+        if !ok { return None; }
+    }
+    Some(out)
+}
+
+pub fn total(g: &Graph, mark: usize) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..g.defined.len()
+        invariant n <= i
+    {
+        if marked(&g,i,mark) { n += 1; }
+    }
+    n
+}

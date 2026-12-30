@@ -1,0 +1,205 @@
+// The programs that can call the edited runtime function.
+use links::label;
+use links::marked;
+use links::reached;
+use links::symbol;
+use links::total;
+use links::users;
+use plan::cell;
+use plan::entry;
+use plan::rows;
+use std::byte_pool::ordered;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::append;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use text::seek;
+use text::wordy;
+
+fn say(note: &mut Vec<u8>, text: &[u8], name: &[u8]) uses alloc {
+    let ok = append(&mut note,&text);
+    let ok = append(&mut note,&name);
+}
+
+pub fn mentions(text: &[u8], name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > text.len() { return false; }
+    let mut from = 0usize;
+    while from < text.len()
+        decreases text.len()-from
+    {
+        let i = seek(&text,&name,from);
+        if i < from || i >= text.len() || name.len() > text.len()-i { return false; }
+        let end = i+name.len();
+        if (i == 0 || !wordy(text[i-1])) && (end >= text.len() || !wordy(text[end])) { return true; }
+        from = i+1;
+    }
+    false
+}
+
+fn member(list: &[usize], k: usize) -> bool {
+    for i in 0usize..list.len() { if list[i] == k { return true; } }
+    false
+}
+
+fn count(g: &Graph, list: &[usize], mark: usize) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..list.len()
+        invariant n <= i
+    {
+        if marked(&g,list[i],mark) { n += 1; }
+    }
+    n
+}
+
+fn quoted(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let word = encode(&text)?;
+    put(&mut out,&word);
+    Some(())
+}
+
+// Two JSON lists of the entries of one program: all, and those that
+// reach the function.
+fn entries(g: &Graph, target: usize, list: &[u8], text: &[u8], module: &[u8], recorded: bool, out: &mut Writer, note: &mut Vec<u8>)
+    -> Option<()> uses alloc
+{
+    let mut all = writer();
+    let mut reaching = writer();
+    let mut from = 0usize;
+    let mut some = false;
+    let mut found = false;
+    let mut missing = false;
+    while from < list.len()
+        decreases list.len()-from
+    {
+        let end = seek(&list,b",",from);
+        if end <= from || end > list.len() { return None; }
+        let place = symbol(&g,&list[from..end]);
+        let none = usize::MAX;
+        let k = match place { Some(n) => n, None => none, };
+        if !marked(&g,k,3) || !mentions(&text,&list[from..end]) {
+            say(&mut note,b"entry ",&list[from..end]);
+            say(&mut note,b" of ",&module);
+            return None;
+        }
+        if some { put(&mut all,b","); }
+        some = true;
+        quoted(&mut all,&list[from..end])?;
+        let start = [k];
+        let seen = reached(&g,&start,false,3)?;
+        if member(&seen,target) {
+            if found { put(&mut reaching,b","); }
+            found = true;
+            quoted(&mut reaching,&list[from..end])?;
+        } else {
+            missing = true;
+        }
+        from = if end < list.len() { end+1 } else { end };
+    }
+    if recorded && missing {
+        say(&mut note,b"misclassified execution",b"");
+        return None;
+    }
+    let one = finish(all)?;
+    let two = finish(reaching)?;
+    put(&mut out,b"\"entries\":[");
+    put(&mut out,&one);
+    put(&mut out,b"],\"reaches\":[");
+    put(&mut out,&two);
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The number of functions that the trial program reaches from its own
+// main. It may not reach the edited function.
+fn trial(g: &Graph, target: usize, note: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let start = symbol(&g,b"main")?;
+    if !marked(&g,start,4) || marked(&g,start,3) { return None; }
+    let from = [start];
+    let seen = reached(&g,&from,false,7)?;
+    if member(&seen,target) {
+        say(&mut note,b"exception trial reaches the edited function",b"");
+        return None;
+    }
+    Some(count(&g,&seen,7))
+}
+
+fn runtime_text(text: &[u8]) -> bool {
+    seek(&text,b"sail.c",0) < text.len() || seek(&text,b"SOURCES",0) < text.len() || seek(&text,b"RUNTIME",0) < text.len()
+        || seek(&text,b"build.link(",0) < text.len() || seek(&text,b"usr/bin/clang",0) < text.len()
+        || seek(&text,b"ir.MODULES.items",0) < text.len()
+}
+
+pub fn dependencies(plan: &[u8], g: &Graph, drivers: &[Vec<u8>], static_text: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let place = symbol(&g,b"update_fbits");
+    let target = match place { Some(k) => k, None => { return None; }, };
+    let inside = users(&g,target,2)?;
+    if inside.len() > 0 {
+        say(&mut note,b"runtime caller of the edited function ",b"{");
+        for i in 0usize..inside.len() {
+            if i >= inside.len() { return None; }
+            if i > 0 { say(&mut note,b", ",b""); }
+            let name = label(&g,inside[i])?;
+            say(&mut note,b"'",&name);
+            say(&mut note,b"'",b"");
+        }
+        say(&mut note,b"}",b"");
+        return None;
+    }
+    let direct = users(&g,target,1)?;
+    let reaching = reached(&g,&direct,true,3)?;
+    let generated = total(&g,1);
+    let mut out = writer();
+    put(&mut out,b"{\"direct\":");
+    number(&mut out,direct.len() as u64);
+    put(&mut out,b",\"generated\":");
+    number(&mut out,generated as u64);
+    put(&mut out,b",\"reaching\":");
+    number(&mut out,count(&g,&reaching,1) as u64);
+    put(&mut out,b",\"runtimeCallers\":[],\"recorded\":{");
+    let known = trial(&g,target,&mut note)?;
+    let total = rows(&plan,b"recorded");
+    if total == 0 || drivers.len() != total { return None; }
+    for i in 0usize..total {
+        if i >= drivers.len() { return None; }
+        let folder = cell(&plan,b"recorded",i,0)?;
+        let module = cell(&plan,b"recorded",i,1)?;
+        let list = cell(&plan,b"recorded",i,2)?;
+        let state = cell(&plan,b"recorded",i,3)?;
+        if i > 0 { put(&mut out,b","); }
+        quoted(&mut out,&folder)?;
+        put(&mut out,b":{\"driver\":");
+        quoted(&mut out,&module)?;
+        put(&mut out,b",\"runtime\":");
+        quoted(&mut out,&state)?;
+        if equal(&module,b"semantics_abi") {
+            put(&mut out,b",\"reachable\":");
+            number(&mut out,known as u64);
+        }
+        put(&mut out,b",");
+        entries(&g,target,&list,&drivers[i],&module,equal(&state,b"old runtime"),&mut out,&mut note)?;
+        put(&mut out,b"}");
+    }
+    if static_text.len() == 0 || runtime_text(&static_text) {
+        say(&mut note,b"static driver reads the runtime",b"");
+        return None;
+    }
+    put(&mut out,b"},\"static\":{");
+    for i in 0usize..rows(&plan,b"static") {
+        if i > 0 { put(&mut out,b","); }
+        let name = entry(&plan,b"static",i)?;
+        quoted(&mut out,&name)?;
+        put(&mut out,b":\"generated listing or flow table only\"");
+    }
+    put(&mut out,b"}}");
+    let text = finish(out)?;
+    let sorted = sorted_ascii(&text)?;
+    let whole = concat(&sorted,b"\n")?;
+    if whole.len() == 0 { return None; }
+    Some(whole)
+}
