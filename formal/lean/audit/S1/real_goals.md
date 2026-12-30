@@ -6515,6 +6515,30 @@ ends within the original measure, for both snapshots and all
 binder valuations. These are specification calls, separate from
 termination of the service itself.
 
+[The field proof](HostTypedExposedFields.lean) recovers the two
+actual children of the record from successful concrete reads.
+[The comparison](HostTypedExposedOrder.lean) gives both true and
+false results. It removes the outward coercion only on the checked
+field operands. Ordinary expressions stay unchanged. The original
+bytes, labels and counterexamples stay unchanged too.
+
+[The uniform clause proof](HostTypedExposedSource.lean) now gives
+each requirement and guarantee the same guarded evaluation with a
+unique true answer, for admissible calls that meet their precondition
+and return successfully. It uses the incoming value for a requirement,
+the final exclusive slot for a mutable argument and the actual result
+for the constructor.
+
+[The call proof](HostTypedExposedPaths.lean) starts from the clauses
+in both views, for every binder assignment. A selected site supplies
+the argument list and the result type of its declaration. The domain
+is preserved along every path. [The descent proof](HostTypedStrictNestedPath.lean)
+orders different declarations by index and recursive calls by the
+measure of the arguments. It includes only active recursive edges
+and conservatively includes both branches for other calls. These
+checks concern the supported specification shapes and do not prove
+that the executable service terminates.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
