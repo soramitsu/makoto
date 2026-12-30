@@ -84,6 +84,8 @@ check http1 http1/h1_bytes http1/h1_head http1/h1_fields http1/h1_framing http1/
 7
 -1
 0
+95
+-1
 truefalse 0
 1
 1
@@ -107,6 +109,7 @@ check actix_web tokio/deadline tokio/socket tokio/tls_names tokio/wait tokio/sem
     http1/h1_chunked http1/h1_response http1/h1_target http1/h1_writer http1/h1_cors \
     actix_web/aw_date actix_web/aw_route actix_web/aw_response actix_web/aw_config \
     actix_web/aw_request actix_web/aw_server actix_web/aw_conn <<'OUT'
+0 -1 -2 -3 0 
 HTTP/1.1 204 No Content|||HTTP/1.1 200 OK||content-length: 2||ok
 HTTP/1.1 304 Not Modified|||HTTP/1.1 200 OK||content-length: 2||ok
 HTTP/1.1 200 OK||transfer-encoding: chunked||0||HTTP/1.1 200 OK||content-length: 2||ok

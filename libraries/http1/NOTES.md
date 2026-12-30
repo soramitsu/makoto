@@ -223,7 +223,9 @@ registry):
   list, regular builds evaluate it for every allowed origin or method, and a model may
   recurse 1,023 deep, so before the limit such a request ended the process. The caller
   gets no other sign that a list is too long: compare its length with
-  `h1_cors::MAX_LIST` where it is set.
+  `h1_cors::MAX_LIST` where it is set (`aw_config::check` does).
+- Only the first `MAX_FIELDS` (256) header fields are searched for Origin, for the same
+  reason; a later Origin counts as missing.
 - Proved (review F4): `cors_origin_allowed` without `any_origin` returns true only when
   `in_list(origins, data, s, e)`; `CORS_PREFLIGHT_OK` without `any_origin` implies
   `first_origin_listed` (the first Origin field's value is on the list); a non-negative

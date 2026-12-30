@@ -106,7 +106,7 @@ fn main() {
 }
 MKT
 
-group_test actix_web 173 aw_request h1_fields h1_bytes h1_target aw_route aw_response h1_writer h1_framing aw_config aw_date <<'MKT'
+group_test actix_web 199 aw_request h1_fields h1_bytes h1_target aw_route aw_response h1_writer h1_framing h1_cors aw_config aw_date <<'MKT'
 
 use aw_request::RequestData;
 #[linear]

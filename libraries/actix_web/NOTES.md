@@ -64,6 +64,8 @@ chunk line 4096, trailer 8192, max body 16 MiB, 1,000,000 requests per
 connection). CORS fields mirror the actix-cors builder calls the services
 make; `default_headers` is `DefaultHeaders` (`name: value\r\n` lines). Share
 one `Settings` per server as `Shared<Settings>` and pass `&*cfg`.
+Call `check(&settings)` before the server starts: it refuses lists of origins or methods
+over `h1_cors::MAX_LIST` bytes (they would allow nothing) and more than 96 fields.
 
 ### `aw_route` — the route table as data
 
