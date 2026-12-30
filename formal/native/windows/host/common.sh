@@ -94,6 +94,25 @@ bounded() {
     return "$bounded_status"
 }
 
+# produce PACKAGE builds a checker below $stage with the Windows producer
+# KAMOTSU. The bootstrap snapshot of the self-hosted driver needs a POSIX
+# system. The private copy also holds the package that this one names.
+produce() {
+    case $1 in
+        bundle_reader|bundle_zip) library=libraries/flate2 ;;
+        review_policy) library=libraries/toml_v1 ;;
+        core_sources) library=formal/native/core_tree ;;
+        *) library='' ;;
+    esac
+    for part in "formal/native/windows/$1" $library; do
+        mkdir -p "$stage/$part" || exit 1
+        cp -R "$root/$part/src" "$root/$part/Kamotsu.toml" "$stage/$part/" || exit 1
+    done
+    producer=${KAMOTSU:-kamotsu}
+    case $producer in */*|*\\*) producer=$(absolute "$producer") ;; esac
+    "$producer" --package "$(host_path "$stage/formal/native/windows/$1")" build >&2 || exit 1
+    mv -f "$stage/formal/native/windows/$1/target/debug/$1$exe" "$2" || exit 1
+}
 # Set checker to the executable of one package below formal/native/windows.
 # MAKOTO_<PACKAGE> selects a prebuilt one, as in the package tests.
 locate() {
@@ -107,18 +126,20 @@ locate() {
         checker=$tools/$1$exe
         if [ ! -x "$checker" ]; then
             stage=$(mktemp -d "$tools/.build.XXXXXXXX") || exit 1
-            seed=${MAKOTO_DRIVER:-}
-            if [ -z "$seed" ]; then
-                seed=$tools/driver$exe
-                if [ ! -x "$seed" ]; then
-                    sh "$native/selfhost.sh" --prepare snapshot "$stage/driver$exe" >&2 || exit 1
-                    mv -f "$stage/driver$exe" "$seed" || exit 1
-                fi
+            if $windows; then
+                produce "$1" "$checker"
+                rm -rf "$stage"
             else
-                seed=$(absolute "$seed")
+                seed=${MAKOTO_DRIVER:-}
+                if [ -n "$seed" ]; then
+                    seed=$(absolute "$seed")
+                elif seed=$tools/driver && [ ! -x "$seed" ]; then
+                    sh "$native/selfhost.sh" --prepare snapshot "$stage/driver" >&2 || exit 1
+                    mv -f "$stage/driver" "$seed" || exit 1
+                fi
+                sh "$native/selfhost.sh" --ordinary "$seed" "$win/$1" "$stage/$1" >&2 || exit 1
+                mv -f "$stage/$1" "$checker" && rmdir "$stage" || exit 1
             fi
-            sh "$native/selfhost.sh" --ordinary "$seed" "$win/$1" "$stage/$1$exe" >&2 || exit 1
-            mv -f "$stage/$1$exe" "$checker" && rmdir "$stage" || exit 1
         fi
     fi
     eval "bin_$1=\$checker"

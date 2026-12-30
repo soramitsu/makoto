@@ -107,7 +107,9 @@ The shell hosts build each Makoto checker with the self-hosted driver.
 `MAKOTO_WINDOWS_TOOLS` names a directory that keeps those builds for the
 following commands. Delete it after changing a checker or the standard
 library. `MAKOTO_DRIVER` selects a prepared driver. Without it the hosts
-prepare one from the bootstrap snapshot.
+prepare one from the bootstrap snapshot. That snapshot needs a POSIX system.
+On native Windows the hosts build the checkers with the producer named by
+`KAMOTSU` instead, from private copies of the packages.
 
 `approval.sh scope` is the exception. It checks the delegated scope on the
 producer before a compiler exists, so it runs no Makoto program. It

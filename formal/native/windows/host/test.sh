@@ -342,6 +342,49 @@ cp "$here/windows_model.sh" model/bin/model
 for name in uname cygpath cmd.exe clang.exe lld-link.exe; do cp model/bin/model "model/bin/$name"; done
 export MODEL="$tmp/model"
 
+# The producer builds the checkers on native Windows. Its private copy has
+# to hold every package that a checker names, and nothing is written to the
+# checkout.
+cat >producer <<'EOF'
+#!/bin/sh
+set -eu
+test "$#" = 3
+test "$1 $3" = '--package build'
+test ! "$2" -ef "$CHECKOUT/${2##*/}"
+cd "$2"
+name=${PWD##*/}
+cmp Kamotsu.toml "$CHECKOUT/$name/Kamotsu.toml"
+diff -r src "$CHECKOUT/$name/src"
+sed -n 's/.*path = "\([^"]*\)".*/\1/p' Kamotsu.toml >paths
+while read -r path; do
+    cmp "$path/Kamotsu.toml" "$CHECKOUT/$name/$path/Kamotsu.toml"
+    diff -r "$path/src" "$CHECKOUT/$name/$path/src"
+done <paths
+mkdir -p target/debug
+printf '#!/bin/sh\necho %s\n' "$name" >"target/debug/$name.exe"
+chmod +x "target/debug/$name.exe"
+EOF
+chmod +x producer
+cat >built <<'EOF'
+set -eu
+win=$1
+. "$win/host/common.sh"
+shift
+for package do check "$work/name" "$package"; cat "$work/name"; done
+finished=yes
+EOF
+packages=$(cd "$win" && for file in */Kamotsu.toml; do echo "${file%/*}"; done)
+produced() {
+    # shellcheck disable=SC2086
+    env $selections PATH="$tmp/model/bin:$PATH" CHECKOUT="$win" "$@" \
+        sh ./built "$win" $packages
+}
+selections=$(env | sed -n 's/^\(MAKOTO_[A-Z0-9_]*\)=.*/-u \1/p')
+same "$(produced KAMOTSU=./producer)" "$packages"
+if produced KAMOTSU=false >partial 2>error; then echo 'accepted a failed producer' >&2; exit 1; fi
+test ! -s partial
+echo "Built $(echo "$packages" | wc -l | tr -d ' ') packages with a modeled Windows producer."
+
 probe() {
     arch=$1
     shift
