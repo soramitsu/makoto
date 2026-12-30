@@ -6,6 +6,8 @@
 # refusal stands for an exception without a message of its own. Each FILE is
 # there in every call under its own name.
 set -eu
+# Bash keeps set -e inside $( ) only in this mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 reader=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 cases=$(CDPATH='' cd -- "$(dirname "$2")" && pwd)/$(basename "$2")
 shift 2
@@ -22,14 +24,17 @@ while [ "$n" -lt "$total" ]; do
     cp -R "$tmp/shared" "$tmp/run"
     cd "$tmp/run"
     jq -c --argjson i "$n" '.[$i]' "$cases" >../case
-    for name in $(jq -r '.files | keys_unsorted[]' ../case); do
+    names=$(jq -r '.files | keys_unsorted[]' ../case)
+    for name in $names; do
         mkdir -p "$(dirname "$name")"
         jq -j --arg name "$name" '.files[$name]' ../case >"$name"
     done
-    eval "set -- $(jq -r '.args | @sh' ../case)"
+    words=$(jq -r '.args | @sh' ../case)
+    eval "set -- $words"
     code=0
     "$reader" "$@" >../output 2>../reason || code=$?
-    if jq -e 'has("output")' ../case >/dev/null; then
+    kind=$(jq -r 'if has("output") then "output" else "refusal" end' ../case)
+    if [ "$kind" = output ]; then
         jq -j .output ../case >../want
         test "$code" = 0 && cmp ../want ../output
     else

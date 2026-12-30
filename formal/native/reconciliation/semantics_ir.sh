@@ -10,6 +10,8 @@
 # The functions options and readers assign variables by name.
 # shellcheck disable=SC2154
 set -eu
+# Bash keeps set -e inside $( ) only in this mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: semantics_ir.sh --packet DIR --arm DIR (--archive DIR | --out DIR --build DIR --gmp DIR)'
@@ -44,10 +46,11 @@ compile_ir() {
     cp "$work/joint/lib"/* "$work/ir/rt/"
     set -- -I "$include" -O0 -DHAVE_SETCONFIG -w
     (
-        cd "$work/ir"
-        /usr/bin/clang "$@" -Dmain=armv9main -c -emit-llvm armv9.c -o armv9.bc
-        /usr/bin/clang -S -emit-llvm -O0 armv9.bc -o armv9.ll
-        /usr/bin/clang -O0 -c armv9.ll -o roundtrip.o
+        cd "$work/ir" || exit 1
+        # The shell ignores set -e on the left of ||.
+        /usr/bin/clang "$@" -Dmain=armv9main -c -emit-llvm armv9.c -o armv9.bc &&
+            /usr/bin/clang -S -emit-llvm -O0 armv9.bc -o armv9.ll &&
+            /usr/bin/clang -O0 -c armv9.ll -o roundtrip.o
     ) || proof_die 'model compilation failed'
     cmp -s "$work/ir/roundtrip.o" "$work/joint/armv9.o" || proof_die 'different machine code'
     for file in "$work/ir/rt"/*.c; do
@@ -75,7 +78,8 @@ extraction() {
         compile_ir
     else
         joint "$packet" "$arm"
-        for name in $(jq -r '.modules | keys[]' "$plan"); do restored "$archive/$name.gz" "$work/ir/$name"; done
+        names=$(jq -r '.modules | keys[]' "$plan")
+        for name in $names; do restored "$archive/$name.gz" "$work/ir/$name"; done
     fi
     "$semantics_extract" flow pinned "$work/ir" "$work/data/flow.bin" >"$work/graph.json"
     [ "$(sha256 "$work/data/flow.bin")" = "$(jq -r .flow "$plan")" ] &&
@@ -99,7 +103,8 @@ extraction() {
         mkdir -p "$(dirname "$out")"
         mkdir "$out"
         cp "$work/data/flow.bin" "$work/data/report.json" "$out/"
-        for name in $(jq -r '.modules | keys[]' "$plan"); do gzip -4 -n -c "$work/ir/$name" >"$out/$name.gz"; done
+        names=$(jq -r '.modules | keys[]' "$plan")
+        for name in $names; do gzip -4 -n -c "$work/ir/$name" >"$out/$name.gz"; done
     fi
 }
 
@@ -125,7 +130,7 @@ constructors() {
             previous "$work/previous.json" >"$work/parents.json"
         "$semantics_records" plan "$cases" >"$work/plan.json"
         mkdir "$work/link"
-        exe=$(joint_link policy "$gmp" "$work/data/trial.c" "$work/joint" "$work/link") || exit 1
+        exe=$(joint_link policy "$gmp" "$work/data/trial.c" "$work/joint" "$work/link")
         (cd "$work/link" && "$exe") >"$work/native.txt" || proof_die 'exception tag round trip'
         cmp -s "$work/native.txt" "$work/data/native.txt" || proof_die 'exception tag round trip'
         proof_lean "$lean"
@@ -133,7 +138,8 @@ constructors() {
         proof_archive modules "$work/proof/logs" .log >"$work/all.json" || exit 1
         "$semantics_records" abi-logs "$work/all.json" "$work/parents.json" >"$work/logs.json"
         proof_json "$work/plan.json" /abi/controls >"$work/controls.json"
-        proof_reject "$work/proof" "$(proof_value "$work/plan.json" /abi/imports)" "$work/controls.json"
+        imports=$(proof_value "$work/plan.json" /abi/imports)
+        proof_reject "$work/proof" "$imports" "$work/controls.json"
     else
         proof_archive read "$archive/report.json" 1048576 "$(report_pin abi)" >"$work/tmp/recorded" || exit 1
         proof_json "$work/tmp/recorded" /logs >"$work/logs.json"

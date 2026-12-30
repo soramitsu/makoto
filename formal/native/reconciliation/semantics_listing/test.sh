@@ -4,6 +4,7 @@
 # semantics_bodies.py, semantics_flags.py and semantics_threaded.py gave the
 # digests in edits.tsv and the counts.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 plan=$here/../semantics_controls/plan.json
 tmp=$(mktemp -d)
@@ -35,13 +36,14 @@ while read -r section kind number which want rest; do
     if [ "$section" = narrow ]; then
         mkdir "small-$kind"
         if [ "$kind" = bodies ]; then set -- "$plan" bodies.json; else set -- "$plan"; fi
-        "$reader" narrow "$kind" "$@" model sail failure "small-$kind"
-        test "$(digest <"small-$kind/armv9.ll") $(digest <"small-$kind/sail.c.ll")" = "$which $want"
-        test "$(digest <"small-$kind/sail_failure.c.ll")" = "$rest"
+        "$reader" narrow "$kind" "$@" model sail failure "small-$kind" &&
+            test "$(digest <"small-$kind/armv9.ll") $(digest <"small-$kind/sail.c.ll")" = "$which $want" &&
+            test "$(digest <"small-$kind/sail_failure.c.ll")" = "$rest"
     else
         rm -f changed
-        test "$("$reader" change "$section" "$kind" "$number" "$plan" model sail failure changed)" = "$which"
-        test "$(digest <changed)" = "$want"
+        edited=$("$reader" change "$section" "$kind" "$number" "$plan" model sail failure changed) &&
+            test "$edited" = "$which" &&
+            test "$(digest <changed)" = "$want"
     fi || { echo "$section $kind $number differs" >&2; exit 1; }
     n=$((n+1))
 done <"$here/fixtures/edits.tsv"
@@ -49,10 +51,7 @@ test "$n" = 46
 
 # An edit has to find its text in the function once.
 sed 's/zexecute_aarch64/zexecute_aarch65/' model >renamed
-code=0
-rm changed
-"$reader" change bodies changes 0 "$plan" renamed sail failure changed >partial 2>log || code=$?
-test "$code" = 1 && test ! -s partial && test ! -e changed
+refuse 'control function cfinv' change bodies changes 0 "$plan" renamed sail failure changed
 
 # What the decoders reach and what each group of library functions adds.
 sed -n 's/^define .*@\(zdecode_[A-Za-z0-9_]*\)(.*/  "\1",/p' model >names

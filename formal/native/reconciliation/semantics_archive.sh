@@ -18,7 +18,10 @@ authentic() { proof_archive read "$1" "$2" "$(report_pin "$3")" >"${4:-$work/tmp
 joint() {
     [ ! -d "$work/joint" ] || return 0
     mkdir "$work/joint"
+    # joint_stage has its own variable plan.
+    pins=$plan
     joint_stage policy "$1" "$2" "$work/joint"
+    plan=$pins
     [ -z "${3:-}" ] || joint_verify policy "$3" "$work/joint"
 }
 
@@ -129,6 +132,8 @@ flow_paths() {
 # the facts for their report to summary.json.
 decoder_parents() {
     joint "$packet" "$arm"
+    packet_dir=$(absolute "$packet")
+    arm_dir=$(absolute "$arm")
     mkdir "$work/base" "$work/dispatch" "$work/composed" "$work/tmp/decoder"
     # terminal_boot.py and dispatch_audit.py have no native replacement yet.
     (cd "$here" && "${PYTHON:-python3.12}" -OBS -c '
@@ -141,7 +146,7 @@ source = dispatch_audit.read_source(packet/"inputs/new/arm-v9.4-a")
 for name, value in dict(files=files, logs=logs, doc=doc, source=source,
                         generated=[tables, misses, routes, len(checked)]).items():
     (out/(name+".json")).write_text(json.dumps(value, default=dispatch_audit.asdict))
-' "$(absolute "$packet")" "$(absolute "$arm")" "$work/joint/armv9.c" "$work/tmp/decoder") || exit 1
+' "$packet_dir" "$arm_dir" "$work/joint/armv9.c" "$work/tmp/decoder") || exit 1
     spread "$work/tmp/decoder/files.json" '' "$work/base"
 
     # The terminal program of the checked decoder.

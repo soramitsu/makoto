@@ -2,6 +2,7 @@
 # Repair a small file and refuse others. The retired semantics_bits.py gave
 # the expected patch. Its result on sail.c of Sail 0.19 is in the README.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 finished=

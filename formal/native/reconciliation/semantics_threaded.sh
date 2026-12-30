@@ -9,6 +9,8 @@
 # The functions options and readers assign variables by name.
 # shellcheck disable=SC2154
 set -eu
+# Bash keeps set -e inside $( ) only in this mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: semantics_threaded.sh --bodies DIR (--archive DIR | --closure DIR --semantics DIR --lean-bin DIR'
@@ -81,7 +83,8 @@ fi
 # Compile the body proofs whose sources match the given report.
 sized "$bodies/SemanticsImage.lean" 1048576
 sized "$bodies/report.json" 1048576
-for name in $(jq -r '.threaded.bodies[]' "$plan"); do
+names=$(jq -r '.threaded.bodies[]' "$plan")
+for name in $names; do
     file=$here/$name.lean
     [ "$name" != SemanticsImage ] || file=$bodies/SemanticsImage.lean
     want=$(proof_value "$bodies/report.json" "/modules/$name") || exit 1

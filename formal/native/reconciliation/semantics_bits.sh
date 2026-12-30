@@ -5,6 +5,8 @@
 # The functions options and readers assign variables by name.
 # shellcheck disable=SC2154
 set -eu
+# Bash keeps set -e inside $( ) only in this mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: semantics_bits.sh --packet DIR --arm DIR --ir DIR --flow DIR'
@@ -50,21 +52,24 @@ proof_value "$plan" /bits/candidate >"$work/data/candidate.txt"
 # The first link checks all previous pins, with both integrated repairs.
 if [ -n "$out" ]; then
     mkdir "$work/link"
-    exe=$(joint_link policy "$gmp" "$here/semantics_bits.c" "$work/joint" "$work/link") || exit 1
+    exe=$(joint_link policy "$gmp" "$here/semantics_bits.c" "$work/joint" "$work/link")
     (cd "$work/link" && "$exe") >"$work/native.txt" || proof_die 'original runtime behavior'
     cmp -s "$work/native.txt" "$work/data/original.txt" || proof_die 'original runtime behavior'
     cp "$work/repaired.c" "$work/link/sail.c"
-    exe=$(joint_link_trial "$work/link" "$(absolute "$gmp")" candidate) || exit 1
+    prefix=$(absolute "$gmp")
+    exe=$(joint_link_trial "$work/link" "$prefix" candidate)
     (cd "$work/link" && "$exe") >"$work/native.txt" || proof_die 'repaired runtime behavior'
     cmp -s "$work/native.txt" "$work/data/candidate.txt" || proof_die 'repaired runtime behavior'
 fi
 echo "$(proof_archive count "$work/data/sites.json") bit primitive calls" \
     "$(proof_archive count "$work/data/pointers.json" /forwarding/closure) result handlers"
 
-for name in $(jq -r '.bits.modules[]' "$plan"); do cp "$here/$name.lean" "$work/data/"; done
+names=$(jq -r '.bits.modules[]' "$plan")
+for name in $names; do cp "$here/$name.lean" "$work/data/"; done
 jq --slurpfile policy "$policy" --arg before "$(sha256 "$work/joint/lib/sail.c")" \
     --arg after "$(sha256 "$work/repaired.c")" '{parent: .reports.flow, ir: .reports.ir,
         model: $policy[0].model, object: $policy[0].object, before: $before, after: $after}' "$plan" >"$work/stats.json"
 proof_json "$plan" /bits/controls >"$work/controls.json"
-sealed bits "$(proof_value "$plan" /bits/imports)" "$work/controls.json" 1
+imports=$(proof_value "$plan" /bits/imports)
+sealed bits "$imports" "$work/controls.json" 1
 finished=yes

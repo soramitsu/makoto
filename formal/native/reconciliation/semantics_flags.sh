@@ -15,6 +15,8 @@
 # The functions options and readers assign variables by name.
 # shellcheck disable=SC2154
 set -eu
+# Bash keeps set -e inside $( ) only in this mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: semantics_flags.sh --semantics DIR --integrated DIR --packet DIR --arm DIR'

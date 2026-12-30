@@ -2,6 +2,7 @@
 # Restore gzip files with one member and refuse everything else, as the
 # function `restore` of the retired semantics_ir.py did.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 finished=

@@ -14,6 +14,8 @@
 # The functions options and readers assign variables by name.
 # shellcheck disable=SC2154
 set -eu
+# Bash keeps set -e inside $( ) only in this mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: semantics_link.sh --semantics DIR --integrated DIR'
@@ -67,18 +69,21 @@ run_flow() {
     "$semantics_records" flow "$work/ir.json" >"$work/expected" || exit 1
     proof_archive read "$ir/flow.bin" 33554432 "$(jq -r .flow "$plan")" >"$work/flow.bin" || exit 1
     proof_json "$work/controls.json" /flow/modules >"$work/names.json"
-    for name in $(jq -r '.[]' "$work/names.json"); do cp "$here/$name.lean" "$work/data/"; done
+    names=$(jq -r '.[]' "$work/names.json")
+    for name in $names; do cp "$here/$name.lean" "$work/data/"; done
     cp "$here/SemanticsCheck.lean" "$work/data/"
     if [ -n "$out" ]; then
         [ -n "$lean" ] || proof_die 'missing --lean-bin'
         lean=$(absolute "$lean")
+        first=$(jq -r '.[:2][]' "$work/names.json")
         mkdir "$work/check"
         cp "$work/data"/*.lean "$work/check/"
         (
-            cd "$work/check"
+            # The shell ignores set -e on the left of ||.
+            cd "$work/check" || exit 1
             export LEAN_PATH="$work/check" LEAN_NUM_THREADS=1
-            for name in $(jq -r '.[:2][]' "$work/names.json"); do
-                "$lean/lean" -j1 -DwarningAsError=true -o "$name.olean" "$name.lean" >/dev/null
+            for name in $first; do
+                "$lean/lean" -j1 -DwarningAsError=true -o "$name.olean" "$name.lean" >/dev/null || exit 1
             done
             "$lean/lean" -j1 -DwarningAsError=true --run SemanticsCheck.lean "$work/flow.bin"
         ) >"$work/accepted" || proof_die 'different flow check'
@@ -89,7 +94,8 @@ run_flow() {
         '{parent: $plan[0].reports.ir, table: $plan[0].flow, output: $output}' >"$work/stats.json"
     proof_json "$work/controls.json" /flow/controls >"$work/claims.json"
     program=SemanticsCheck.lean
-    sealed flow "$(proof_value "$work/controls.json" /flow/imports)" "$work/claims.json" 1
+    imports=$(proof_value "$work/controls.json" /flow/imports)
+    sealed flow "$imports" "$work/claims.json" 1
 }
 
 run_pending() {
@@ -106,7 +112,8 @@ run_pending() {
         '{parent: $plan[0].reports.flow, ir: $plan[0].reports.ir, stats: $stats[0], mutations: $mutations[0]}' \
         >"$work/stats.json"
     proof_json "$here/pending_writes/claims.json" /controls >"$work/claims.json"
-    sealed pending "$(proof_value "$here/pending_writes/claims.json" /imports)" "$work/claims.json" 1
+    imports=$(proof_value "$here/pending_writes/claims.json" /imports)
+    sealed pending "$imports" "$work/claims.json" 1
 }
 
 run_decode() {
@@ -117,7 +124,8 @@ run_decode() {
     cp "$work/base"/*.lean "$work/prior/"
     cp "$work/expected.json" "$work/prior.json"
     proof_json "$here/decoder_cover/claims.json" /controls >"$work/claims.json"
-    sealed decode "$(proof_value "$here/decoder_cover/claims.json" /imports)" "$work/claims.json" "$jobs"
+    imports=$(proof_value "$here/decoder_cover/claims.json" /imports)
+    sealed decode "$imports" "$work/claims.json" "$jobs"
 }
 
 run_link() {
@@ -137,7 +145,8 @@ run_link() {
     jq -n --slurpfile plan "$plan" --slurpfile stats "$work/paths.json" '$plan[0] | {decode: .reports.decode,
         flow: .reports.flow, ir: .reports.ir, table: .flow, stats: $stats[0], modules: 290}' >"$work/stats.json"
     proof_json "$here/flow_paths/claims.json" /controls >"$work/claims.json"
-    sealed link "$(proof_value "$here/flow_paths/claims.json" /imports)" "$work/claims.json" "$jobs"
+    imports=$(proof_value "$here/flow_paths/claims.json" /imports)
+    sealed link "$imports" "$work/claims.json" "$jobs"
 }
 
 # compare_reached LOGS.json writes the report on the transcripts of all 293
@@ -182,7 +191,7 @@ reject_reached() {
         proof_split "$work/tmp/edit" "$work/tmp/header" "$work/proof/Changed.lean"
         status=0
         (
-            cd "$work/proof"
+            cd "$work/proof" || exit 2
             LEAN_PATH="$work/proof" LEAN_NUM_THREADS=1 "$lean/lean" -j1 -s131072 Changed.lean
         ) >"$work/tmp/changed" 2>&1 || status=$?
         [ "$status" = 1 ] || proof_die "unexpected Lean exit for $name"
@@ -206,7 +215,8 @@ run_reached() {
     fi
     replay_reached "$work/proof"
     proof_json "$work/controls.json" /abi/controls >"$work/claims.json"
-    proof_reject "$work/proof" "$(proof_value "$work/controls.json" /abi/imports)" "$work/claims.json"
+    imports=$(proof_value "$work/controls.json" /abi/imports)
+    proof_reject "$work/proof" "$imports" "$work/claims.json"
     reject_reached
     mkdir -p "$(dirname "$out")"
     mkdir "$out"

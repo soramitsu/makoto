@@ -3,6 +3,7 @@
 # semantics_bodies.py and semantics_flags.py gave the digests, the refusals
 # and both C programs.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 finished=
@@ -17,6 +18,13 @@ else
 fi
 digest() { shasum -a 256 | cut -c1-64; }
 cd "$tmp"
+refuse() {
+    reason=$1
+    shift
+    code=0
+    "$reader" "$@" >partial 2>log || code=$?
+    test "$code" = 1 && test ! -s partial && printf '%s\n' "$reason" | cmp - log
+}
 states() {
     "$reader" inputs "$1" >inputs
     test "$(wc -l <inputs)" -eq "$2"
@@ -31,17 +39,13 @@ sh "$here/../semantics_cases.sh" "$reader" "$here/cases.json" "$here/../semantic
 jq -j '[.[] | select(.args[0] == "fields" and .output)][0].files["model.c"]' "$here/cases.json" >model.c
 "$reader" fields extracted model.c >fields
 test "$(jq length fields)" = 32
-code=0
-"$reader" fields pinned model.c >partial 2>log || code=$?
-test "$code" = 1 && test ! -s partial && echo 'generated C digest' | cmp - log
+refuse 'generated C digest' fields pinned model.c
 
 # A recorded report has to name the states of this reader.
 printf '{"bytes":%s,"cases":668,"exceptions":347,"inputs":"%s"}\n' 38 \
     fc688c8026195e6e67a83ce86f71561ae6fa7bc7fe9e343726f7cc7fecb15f15 >report
 "$reader" recorded flags report
 sed 's/"cases":668/"cases":667/' report >changed
-code=0
-"$reader" recorded flags changed >partial 2>log || code=$?
-test "$code" = 1 && test ! -s partial && echo 'changed test states' | cmp - log
+refuse 'changed test states' recorded flags changed
 echo 'Matched 3,012 states.'
 finished=yes

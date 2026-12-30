@@ -3,6 +3,7 @@
 # retired drivers semantics_bodies.py, semantics_flags.py and
 # semantics_threaded.py gave the digests and refusals.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 root=$here/..
 tmp=$(mktemp -d)

@@ -3,6 +3,7 @@
 # time. The retired readers semantics_ir.py and semantics_bits.py gave every
 # digest and refusal here. The functions are from generated Arm code.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 finished=

@@ -188,7 +188,7 @@ lean_run() {
     shift
     status=0
     (
-        cd "$proof"
+        cd "$proof" || exit 2
         LEAN_PATH="$proof" LEAN_NUM_THREADS=2 PATH="$lean:/usr/bin:/bin" "$lean/$tool" "$@"
     ) >"$proof/run.log" 2>&1 || status=$?
 }
@@ -232,7 +232,7 @@ interpret() {
     cp "$here/semantics_states/$1.lean" "$proof/Cases.lean"
     code=0
     (
-        cd "$proof"
+        cd "$proof" || exit 2
         LEAN_PATH="$proof" LEAN_NUM_THREADS=2 PATH="$lean:/usr/bin:/bin" "$lean/lean" --run Cases.lean
     ) <"$trial/inputs" >"$trial/lean.out" 2>"$trial/lean.err" || code=$?
     [ "$code" = 0 ] || proof_die "$(printf 'interpreter\n%s%s' "$(head -c 1000 "$trial/lean.err")" \
