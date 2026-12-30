@@ -1,0 +1,753 @@
+
+// Write the unrolled field arithmetic, base point table and inversion
+// chains of libraries/p256/src/p256.mkt. Read that source on standard
+// input and write it back with the four generated regions replaced. A
+// source without exactly those regions, in order, produces no output.
+//
+// The table uses plain modular arithmetic one bit at a time. It shares no
+// code or formula with the Montgomery arithmetic that the package runs.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+
+const LIMIT: usize = 262144;
+
+// Little-endian 64-bit words of the field prime and the group order.
+const P: [u64; 4] = [0xffffffffffffffffu64, 0x00000000ffffffffu64, 0u64, 0xffffffff00000001u64];
+const N: [u64; 4] = [0xf3b9cac2fc632551u64, 0xbce6faada7179e84u64, 0xffffffffffffffffu64, 0xffffffff00000000u64];
+const B: [u64; 4] = [0x3bce3c3e27d2604bu64, 0x651d06b0cc53b0f6u64, 0xb3ebbd55769886bcu64, 0x5ac635d8aa3a93e7u64];
+const GX: [u64; 4] = [0xf4a13945d898c296u64, 0x77037d812deb33a0u64, 0xf8bce6e563a440f2u64, 0x6b17d1f2e12c4247u64];
+const GY: [u64; 4] = [0xcbb6406837bf51f5u64, 0x2bce33576b315eceu64, 0x8ee7eb4a7c0f9e16u64, 0x4fe342e2fe1a7f9bu64];
+
+// ---- Operands of the straight-line code ----
+
+const ZERO: u8 = 0;
+const LOCAL: u8 = 1;
+const LEFT: u8 = 2;
+const RIGHT: u8 = 3;
+const LEFT_WORD: u8 = 4;
+const RIGHT_WORD: u8 = 5;
+const WORD: u8 = 6;
+const MASKED: u8 = 7;
+
+#[derive(Copy)]
+struct Val {
+    kind: u8,
+    index: usize,
+    word: u64,
+}
+
+fn zero() -> Val { Val { kind: ZERO, index: 0, word: 0 } }
+// Locals are numbered from one. Number zero stands for the constant 0u64.
+fn local(index: usize) -> Val {
+    if index == 0 { return zero(); }
+    Val { kind: LOCAL, index: index, word: 0 }
+}
+fn operand(kind: u8, index: usize) -> Val { Val { kind: kind, index: index, word: 0 } }
+fn word(value: u64) -> Val { Val { kind: WORD, index: 0, word: value } }
+
+fn hex_word(out: &mut Writer, value: u64) uses alloc {
+    put(&mut out, b"0x");
+    hexadecimal(&mut out, value, 16);
+    put(&mut out, b"u64");
+}
+
+fn show(out: &mut Writer, v: Val) uses alloc {
+    if v.kind == ZERO {
+        put(&mut out, b"0u64");
+    } else if v.kind == WORD {
+        hex_word(&mut out, v.word);
+    } else if v.kind == LEFT_WORD || v.kind == RIGHT_WORD {
+        if v.kind == LEFT_WORD { put(&mut out, b"a["); } else { put(&mut out, b"b["); }
+        number(&mut out, v.index as u64);
+        put(&mut out, b"]");
+    } else {
+        if v.kind == MASKED {
+            hex_word(&mut out, v.word);
+            put(&mut out, b" & ");
+        }
+        if v.kind == LEFT { put(&mut out, b"a"); }
+        else if v.kind == RIGHT { put(&mut out, b"b"); }
+        else { put(&mut out, b"v"); }
+        number(&mut out, v.index as u64);
+    }
+}
+
+// Each helper below binds the locals numbered from n and leaves the count
+// to its caller. A carry chain names both halves of every step.
+fn bind_pair(out: &mut Writer, n: usize, call: &[u8]) uses alloc {
+    put(&mut out, b"    let (");
+    show(&mut out, local(n));
+    put(&mut out, b", ");
+    show(&mut out, local(n + 1));
+    put(&mut out, b") = ");
+    put(&mut out, &call);
+    put(&mut out, b"(");
+}
+
+fn bind(out: &mut Writer, n: usize) uses alloc {
+    put(&mut out, b"    let ");
+    show(&mut out, local(n));
+    put(&mut out, b": u64 = ");
+}
+
+fn call3(out: &mut Writer, n: usize, call: &[u8], a: Val, b: Val, c: Val) uses alloc {
+    bind_pair(&mut out, n, &call);
+    show(&mut out, a);
+    put(&mut out, b", ");
+    show(&mut out, b);
+    put(&mut out, b", ");
+    show(&mut out, c);
+    put(&mut out, b");\n");
+}
+
+fn mac(out: &mut Writer, n: usize, t: Val, a: Val, b: Val, c: Val) uses alloc {
+    bind_pair(&mut out, n, b"mac");
+    show(&mut out, t);
+    put(&mut out, b", ");
+    show(&mut out, a);
+    put(&mut out, b", ");
+    show(&mut out, b);
+    put(&mut out, b", ");
+    show(&mut out, c);
+    put(&mut out, b");\n");
+}
+
+fn infix(out: &mut Writer, n: usize, a: Val, op: &[u8], b: Val) uses alloc {
+    bind(&mut out, n);
+    show(&mut out, a);
+    put(&mut out, &op);
+    show(&mut out, b);
+    put(&mut out, b";\n");
+}
+
+fn words(out: &mut Writer, name: &[u8]) uses alloc {
+    for i in 0usize..4usize {
+        put(&mut out, b"    let ");
+        put(&mut out, &name);
+        number(&mut out, i as u64);
+        put(&mut out, b": u64 = ");
+        put(&mut out, &name);
+        put(&mut out, b"[");
+        number(&mut out, i as u64);
+        put(&mut out, b"];\n");
+    }
+}
+
+// Subtract the modulus once, keeping t exactly when it was already below.
+fn reduce_once(out: &mut Writer, first: usize, t: &[usize], m: [u64; 4]) uses alloc {
+    let mut n: usize = first;
+    let mut borrow: usize = 0;
+    let mut d = [0usize; 4];
+    for j in 0usize..4usize {
+        call3(&mut out, n, b"sbb", local(t[j]), word(m[j]), local(borrow));
+        d[j] = n;
+        borrow = n + 1;
+        n += 2;
+    }
+    call3(&mut out, n, b"sbb", local(t[4]), zero(), local(borrow));
+    infix(&mut out, n + 2, zero(), b" -% ", local(n + 1));
+    let mask = n + 2;
+    put(&mut out, b"    [\n");
+    for j in 0usize..4usize {
+        put(&mut out, b"        (");
+        show(&mut out, local(t[j]));
+        put(&mut out, b" & ");
+        show(&mut out, local(mask));
+        put(&mut out, b") | (");
+        show(&mut out, local(d[j]));
+        put(&mut out, b" & !");
+        show(&mut out, local(mask));
+        put(&mut out, b"),\n");
+    }
+    put(&mut out, b"    ]\n}\n");
+}
+
+// ---- Field and scalar arithmetic ----
+
+// One CIOS round per word of b. For p the inverse is 1, so the multiplier
+// is the low word itself, its first carry is that word and the zero word
+// of p costs one addition.
+fn product(out: &mut Writer, m: [u64; 4], inverse: u64, special: bool) uses alloc {
+    words(&mut out, b"a");
+    words(&mut out, b"b");
+    let mut t = [0usize; 5];
+    let mut n: usize = 1;
+    for i in 0usize..4usize {
+        let mut c: usize = 0;
+        for j in 0usize..4usize {
+            mac(&mut out, n, local(t[j]), operand(LEFT, j), operand(RIGHT, i), local(c));
+            t[j] = n;
+            c = n + 1;
+            n += 2;
+        }
+        call3(&mut out, n, b"adc", local(t[4]), local(c), zero());
+        t[4] = n;
+        let top = n + 1;
+        n += 2;
+        let mut q = t[0];
+        c = t[0];
+        if !special {
+            infix(&mut out, n, local(t[0]), b" *% ", word(inverse));
+            q = n;
+            mac(&mut out, n + 1, local(t[0]), local(q), word(m[0]), zero());
+            c = n + 2;
+            n += 3;
+        }
+        for j in 1usize..4usize {
+            if special && m[j] == 0 {
+                call3(&mut out, n, b"adc", local(t[j]), local(c), zero());
+            } else {
+                mac(&mut out, n, local(t[j]), local(q), word(m[j]), local(c));
+            }
+            t[j - 1] = n;
+            c = n + 1;
+            n += 2;
+        }
+        call3(&mut out, n, b"adc", local(t[4]), local(c), zero());
+        t[3] = n;
+        infix(&mut out, n + 2, local(top), b" +% ", local(n + 1));
+        t[4] = n + 2;
+        n += 3;
+    }
+    reduce_once(&mut out, n, &t, m);
+}
+
+fn field_add(out: &mut Writer) uses alloc {
+    put(&mut out, b"/// (a + b) mod p for a, b < p (unrolled).\nfn fe_add(a: Fe, b: Fe) -> Fe {\n");
+    let mut s = [0usize; 5];
+    let mut c: usize = 0;
+    for j in 0usize..4usize {
+        call3(&mut out, 2 * j + 1, b"adc", operand(LEFT_WORD, j), operand(RIGHT_WORD, j), local(c));
+        s[j] = 2 * j + 1;
+        c = 2 * j + 2;
+    }
+    s[4] = c;
+    reduce_once(&mut out, 9, &s, P);
+}
+
+// A borrow adds p back, one masked word at a time.
+fn field_subtract(out: &mut Writer) uses alloc {
+    put(&mut out, b"/// (a - b) mod p for a, b < p (unrolled).\nfn fe_sub(a: Fe, b: Fe) -> Fe {\n");
+    let mut borrow: usize = 0;
+    for j in 0usize..4usize {
+        call3(&mut out, 2 * j + 1, b"sbb", operand(LEFT_WORD, j), operand(RIGHT_WORD, j), local(borrow));
+        borrow = 2 * j + 2;
+    }
+    infix(&mut out, 9, zero(), b" -% ", local(borrow));
+    let mut c: usize = 0;
+    for j in 0usize..4usize {
+        let mut addend = Val { kind: MASKED, index: 9, word: P[j] };
+        if P[j] == 0 { addend = zero(); }
+        if P[j] == u64::MAX { addend = local(9); }
+        call3(&mut out, 2 * j + 10, b"adc", local(2 * j + 1), addend, local(c));
+        c = 2 * j + 11;
+    }
+    put(&mut out, b"    [v10, v12, v14, v16]\n}\n");
+}
+
+// Ten word products, a doubling of the mixed ones, then four reduction
+// rounds specialized for p as in product.
+fn field_square(out: &mut Writer) uses alloc {
+    put(&mut out, b"/// Montgomery square a^2 / 2^256 mod p, for a < p (unrolled; 10 word products).\n");
+    put(&mut out, b"fn fe_sqr(a: Fe) -> Fe {\n");
+    words(&mut out, b"a");
+    let mut t = [0usize; 9];
+    let mut n: usize = 1;
+    for i in 0usize..3usize {
+        let mut c: usize = 0;
+        for j in i + 1..4usize {
+            mac(&mut out, n, local(t[i + j]), operand(LEFT, i), operand(LEFT, j), local(c));
+            t[i + j] = n;
+            c = n + 1;
+            n += 2;
+        }
+        t[i + 4] = c;
+    }
+    bind(&mut out, n);
+    show(&mut out, local(t[6]));
+    put(&mut out, b" >> 63;\n");
+    t[7] = n;
+    n += 1;
+    let mut k: usize = 6;
+    while k > 1
+        decreases k
+    {
+        bind(&mut out, n);
+        put(&mut out, b"(");
+        show(&mut out, local(t[k]));
+        put(&mut out, b" <<% 1) | (");
+        show(&mut out, local(t[k - 1]));
+        put(&mut out, b" >> 63);\n");
+        t[k] = n;
+        n += 1;
+        k -= 1;
+    }
+    bind(&mut out, n);
+    show(&mut out, local(t[1]));
+    put(&mut out, b" <<% 1;\n");
+    t[1] = n;
+    n += 1;
+    let mut carry: usize = 0;
+    for i in 0usize..4usize {
+        mac(&mut out, n, zero(), operand(LEFT, i), operand(LEFT, i), zero());
+        call3(&mut out, n + 2, b"adc", local(t[2 * i]), local(n), local(carry));
+        t[2 * i] = n + 2;
+        call3(&mut out, n + 4, b"adc", local(t[2 * i + 1]), local(n + 1), local(n + 3));
+        t[2 * i + 1] = n + 4;
+        carry = n + 5;
+        n += 6;
+    }
+    t[8] = 0;
+    for i in 0usize..4usize {
+        let q = t[i];
+        mac(&mut out, n, local(t[i + 1]), local(q), word(P[1]), local(q));
+        t[i + 1] = n;
+        call3(&mut out, n + 2, b"adc", local(t[i + 2]), local(n + 1), zero());
+        t[i + 2] = n + 2;
+        mac(&mut out, n + 4, local(t[i + 3]), local(q), word(P[3]), local(n + 3));
+        t[i + 3] = n + 4;
+        let mut c = n + 5;
+        n += 6;
+        for j in i + 4..8usize {
+            call3(&mut out, n, b"adc", local(t[j]), local(c), zero());
+            t[j] = n;
+            c = n + 1;
+            n += 2;
+        }
+        infix(&mut out, n, local(t[8]), b" +% ", local(c));
+        t[8] = n;
+        n += 1;
+    }
+    reduce_once(&mut out, n, &t[4..9], P);
+}
+
+// The multiplier word: -m^-1 modulo 2^64, one bit of the inverse at a time.
+fn negated_inverse(m: u64) -> u64 {
+    let mut inverse: u64 = 0;
+    let mut sum: u64 = 0;
+    for i in 0usize..64usize {
+        // Bits below i already make the product all ones.
+        let place = i as u32;
+        if (sum >> place) & 1 == 0 {
+            inverse = inverse | (1u64 <<% place);
+            sum = sum +% (m <<% place);
+        }
+    }
+    inverse
+}
+
+// ---- Plain arithmetic modulo p for the table ----
+
+fn below(a: [u64; 4], b: [u64; 4]) -> bool {
+    let mut k: usize = 4;
+    while k > 0
+        decreases k
+    {
+        k -= 1;
+        if a[k] != b[k] { return a[k] < b[k]; }
+    }
+    false
+}
+
+fn subtract(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut borrow: u64 = 0;
+    for i in 0usize..4usize {
+        let first = a[i] -% b[i];
+        out[i] = first -% borrow;
+        borrow = if a[i] < b[i] || first < borrow { 1 } else { 0 };
+    }
+    out
+}
+
+fn add_mod(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut sum = [0u64; 4];
+    let mut carry: u128 = 0;
+    for i in 0usize..4usize {
+        let w: u128 = (a[i] as u128) + (b[i] as u128) + carry;
+        sum[i] = w as% u64;
+        carry = w >> 64;
+    }
+    if carry != 0 || !below(sum, P) { return subtract(sum, P); }
+    sum
+}
+
+fn sub_mod(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    add_mod(a, subtract(P, b))
+}
+
+fn bit(a: [u64; 4], i: usize) -> bool {
+    (a[i / 64] >> ((i % 64) as u32)) & 1 == 1
+}
+
+fn mul_mod(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut acc = [0u64; 4];
+    let mut k: usize = 256;
+    while k > 0
+        decreases k
+    {
+        k -= 1;
+        acc = add_mod(acc, acc);
+        if bit(b, k) { acc = add_mod(acc, a); }
+    }
+    acc
+}
+
+fn invert(a: [u64; 4]) -> [u64; 4] {
+    let e = subtract(P, [2, 0, 0, 0]);
+    let mut acc: [u64; 4] = [1, 0, 0, 0];
+    let mut k: usize = 256;
+    while k > 0
+        decreases k
+    {
+        k -= 1;
+        acc = mul_mod(acc, acc);
+        if bit(e, k) { acc = mul_mod(acc, a); }
+    }
+    acc
+}
+
+fn same(a: [u64; 4], b: [u64; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+fn on_curve(x: [u64; 4], y: [u64; 4]) -> bool {
+    // y^2 = x^3 - 3x + b
+    let cube = mul_mod(mul_mod(x, x), x);
+    let triple = add_mod(add_mod(x, x), x);
+    same(mul_mod(y, y), add_mod(sub_mod(cube, triple), B))
+}
+
+#[derive(Copy)]
+struct Affine {
+    x: [u64; 4],
+    y: [u64; 4],
+}
+
+// Add the base point. The multiples 1 through 14 never reach its negative,
+// and only the first one needs a tangent.
+fn add_base(a: Affine) -> Affine {
+    let mut slope = [0u64; 4];
+    if same(a.x, GX) {
+        let square = mul_mod(a.x, a.x);
+        let top = sub_mod(add_mod(add_mod(square, square), square), [3, 0, 0, 0]);
+        slope = mul_mod(top, invert(add_mod(a.y, a.y)));
+    } else {
+        slope = mul_mod(sub_mod(GY, a.y), invert(sub_mod(GX, a.x)));
+    }
+    let x = sub_mod(sub_mod(mul_mod(slope, slope), a.x), GX);
+    let y = sub_mod(mul_mod(slope, sub_mod(a.x, x)), a.y);
+    Affine { x: x, y: y }
+}
+
+// Multiply by 2^256.
+fn montgomery(a: [u64; 4]) -> [u64; 4] {
+    let mut acc = a;
+    for _step in 0usize..256usize { acc = add_mod(acc, acc); }
+    acc
+}
+
+fn coordinate(out: &mut Writer, name: &[u8], v: [u64; 4]) uses alloc {
+    put(&mut out, b"        ");
+    put(&mut out, &name);
+    put(&mut out, b": [");
+    for i in 0usize..4usize {
+        if i > 0 { put(&mut out, b", "); }
+        hex_word(&mut out, v[i]);
+    }
+    put(&mut out, b"],\n");
+}
+
+fn table_row(out: &mut Writer, x: [u64; 4], y: [u64; 4], z: [u64; 4]) uses alloc {
+    put(&mut out, b"    Point {\n");
+    coordinate(&mut out, b"x", x);
+    coordinate(&mut out, b"y", y);
+    coordinate(&mut out, b"z", z);
+    put(&mut out, b"    },\n");
+}
+
+fn table(out: &mut Writer) -> bool uses alloc {
+    let none = [0u64; 4];
+    let one = montgomery([1, 0, 0, 0]);
+    table_row(&mut out, none, one, none);
+    let mut point = Affine { x: GX, y: GY };
+    for i in 1usize..16usize {
+        if i > 1 { point = add_base(point); }
+        if !on_curve(point.x, point.y) { return false; }
+        table_row(&mut out, montgomery(point.x), montgomery(point.y), one);
+    }
+    true
+}
+
+// ---- Sliding-window chains for public exponents ----
+
+const INIT: u8 = 0;
+const SQUARE: u8 = 1;
+const MULTIPLY: u8 = 2;
+
+struct Chain {
+    kind: [u8; 256],
+    value: [usize; 256],
+    len: usize,
+}
+
+// The top bit of the exponent must be set. Windows hold at most four bits
+// and end in a one. Adjacent squarings merge.
+fn chain(e: [u64; 4]) -> Chain {
+    let mut kind = [0u8; 256];
+    let mut value = [0usize; 256];
+    let mut len: usize = 0;
+    let mut left: usize = 256;
+    while left > 0
+        decreases left
+    {
+        let mut take: usize = 1;
+        let mut window: usize = 0;
+        if bit(e, left - 1) {
+            take = if left < 4 { left } else { 4 };
+            while take > 1 && !bit(e, left - take)
+                decreases take
+            { take -= 1; }
+            for i in 0usize..take {
+                window = 2 * window + (if bit(e, left - 1 - i) { 1 } else { 0 });
+            }
+        }
+        if len == 0 {
+            value[0] = window;
+            len = 1;
+        } else {
+            if kind[len - 1] == SQUARE {
+                value[len - 1] += take;
+            } else {
+                kind[len] = SQUARE;
+                value[len] = take;
+                len += 1;
+            }
+            if window > 0 {
+                kind[len] = MULTIPLY;
+                value[len] = window;
+                len += 1;
+            }
+        }
+        left -= take;
+    }
+    Chain { kind: kind, value: value, len: len }
+}
+
+// Replay the schedule on exponents. It must compute exactly e.
+fn computes(ops: &Chain, e: [u64; 4]) -> bool {
+    let mut acc = [0u64; 4];
+    for i in 0usize..ops.len {
+        if ops.kind[i] == SQUARE {
+            for _step in 0usize..ops.value[i] {
+                if bit(acc, 255) { return false; }
+                let mut k: usize = 3;
+                while k > 0
+                    decreases k
+                {
+                    acc[k] = (acc[k] <<% 1) | (acc[k - 1] >> 63);
+                    k -= 1;
+                }
+                acc[0] = acc[0] <<% 1;
+            }
+        } else {
+            // Each window fits in the bits that its squarings cleared.
+            let window = ops.value[i] as u64;
+            if acc[0] & window != 0 { return false; }
+            acc[0] = acc[0] | window;
+        }
+    }
+    same(acc, e)
+}
+
+fn inversion(out: &mut Writer, e: [u64; 4], multiply: &[u8], square: &[u8]) -> bool uses alloc {
+    let ops = chain(e);
+    if !computes(&ops, e) { return false; }
+    let mut top: usize = 0;
+    for i in 0usize..ops.len {
+        if ops.kind[i] != SQUARE && ops.value[i] > top { top = ops.value[i]; }
+    }
+    put(&mut out, b"    let x1: Fe = a;\n");
+    if top > 1 {
+        put(&mut out, b"    let x2: Fe = ");
+        put(&mut out, &square);
+        put(&mut out, b"(a);\n");
+        let mut j: usize = 3;
+        while j <= top
+            decreases top + 2 - j
+        {
+            put(&mut out, b"    let x");
+            number(&mut out, j as u64);
+            put(&mut out, b": Fe = ");
+            put(&mut out, &multiply);
+            put(&mut out, b"(x");
+            number(&mut out, (j - 2) as u64);
+            put(&mut out, b", x2);\n");
+            j += 2;
+        }
+    }
+    for i in 0usize..ops.len {
+        if ops.kind[i] == INIT {
+            put(&mut out, b"    let mut acc: Fe = x");
+            number(&mut out, ops.value[i] as u64);
+            put(&mut out, b";\n");
+        } else {
+            put(&mut out, b"    acc = ");
+            if ops.kind[i] == SQUARE {
+                put(&mut out, &square);
+                put(&mut out, b"_n(acc, ");
+                number(&mut out, ops.value[i] as u64);
+                put(&mut out, b"usize);\n");
+            } else {
+                put(&mut out, &multiply);
+                put(&mut out, b"(acc, x");
+                number(&mut out, ops.value[i] as u64);
+                put(&mut out, b");\n");
+            }
+        }
+    }
+    put(&mut out, b"    acc\n}\n");
+    true
+}
+
+// ---- The four regions ----
+
+fn region(out: &mut Writer, which: usize) -> bool uses alloc {
+    if which == 0 { return table(&mut out); }
+    if which == 1 {
+        put(&mut out, b"/// Montgomery product a * b / 2^256 mod p, for a, b < p (CIOS, unrolled).\n");
+        put(&mut out, b"fn fe_mul(a: Fe, b: Fe) -> Fe {\n");
+        product(&mut out, P, negated_inverse(P[0]), true);
+        put(&mut out, b"\n/// Montgomery product a * b / 2^256 mod n, for a, b < n (CIOS, unrolled).\n");
+        put(&mut out, b"fn sc_mul(a: Fe, b: Fe) -> Fe {\n");
+        product(&mut out, N, negated_inverse(N[0]), false);
+        // The specialized product assumes this inverse.
+        return negated_inverse(P[0]) == 1;
+    }
+    if which == 2 {
+        field_add(&mut out);
+        put(&mut out, b"\n");
+        field_subtract(&mut out);
+        put(&mut out, b"\n");
+        field_square(&mut out);
+        return true;
+    }
+    put(&mut out, b"/// a^(p-2) = a^-1 for a in the Montgomery domain (0 for 0): a fixed sliding-window\n");
+    put(&mut out, b"/// chain for the public exponent p - 2; no branch other than the public squaring counts.\n");
+    put(&mut out, b"fn fe_invert(a: Fe) -> Fe {\n");
+    let field = inversion(&mut out, subtract(P, [2, 0, 0, 0]), b"fe_mul", b"fe_sqr");
+    put(&mut out, b"\n/// x^(n-2) for x = aR mod n, the Montgomery form of a^-1: a fixed sliding-window\n");
+    put(&mut out, b"/// chain for the public exponent n - 2; no branch other than the public squaring counts.\n");
+    put(&mut out, b"fn sc_invert_core(a: Fe) -> Fe {\n");
+    let scalar = inversion(&mut out, subtract(N, [2, 0, 0, 0]), b"sc_mul", b"sc_sqr");
+    field && scalar
+}
+
+// ---- Splicing ----
+
+fn matches_at(text: &[u8], at: usize, want: &[u8]) -> bool {
+    if at > text.len() || want.len() > text.len() - at { return false; }
+    for i in 0usize..want.len() {
+        if text[at + i] != want[i] { return false; }
+    }
+    true
+}
+
+// The offset just past the only occurrence of want, which starts a line.
+fn after_only(text: &[u8], want: &[u8]) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    for at in 0usize..text.len() {
+        if (at == 0 || text[at - 1] == 10) && matches_at(&text, at, &want) {
+            if found != None { return None; }
+            found = Some(at + want.len());
+        }
+    }
+    found
+}
+
+fn next_line(text: &[u8], from: usize, want: &[u8]) -> Option<usize> {
+    for at in from..text.len() {
+        if (at == 0 || text[at - 1] == 10) && matches_at(&text, at, &want) { return Some(at); }
+    }
+    None
+}
+
+fn opening(which: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if which == 0 { put(&mut out, b"const G_TABLE: [Point; 16] = [\n"); }
+    if which == 1 { put(&mut out, b"// GENERATED by generators/p256 (fe_mul, sc_mul): begin\n"); }
+    if which == 2 { put(&mut out, b"// GENERATED by generators/p256 (fe_add, fe_sub, fe_sqr): begin\n"); }
+    if which == 3 { put(&mut out, b"// GENERATED by generators/p256 (fe_invert, sc_invert_core): begin\n"); }
+    finish(out)
+}
+
+fn closing(which: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if which == 0 { put(&mut out, b"];\n"); }
+    if which == 1 { put(&mut out, b"// GENERATED by generators/p256 (fe_mul, sc_mul): end\n"); }
+    if which == 2 { put(&mut out, b"// GENERATED by generators/p256 (fe_add, fe_sub, fe_sqr): end\n"); }
+    if which == 3 { put(&mut out, b"// GENERATED by generators/p256 (fe_invert, sc_invert_core): end\n"); }
+    finish(out)
+}
+
+fn rewrite(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut copied: usize = 0;
+    for which in 0usize..4usize {
+        let head = opening(which)?;
+        let tail = closing(which)?;
+        if head.len() == 0 || tail.len() == 0 { return None; }
+        let start = after_only(&source, &head)?;
+        let end = next_line(&source, start, &tail)?;
+        if start < copied { return None; }
+        put(&mut out, &source[copied..start]);
+        let written = region(&mut out, which);
+        if !written { return None; }
+        copied = end;
+    }
+    put(&mut out, &source[copied..source.len()]);
+    finish(out)
+}
+
+fn read_source(source: &mut Vec<u8>) -> bool uses io, alloc {
+    let mut remaining: usize = LIMIT + 1;
+    while remaining > 0
+        decreases remaining
+    {
+        match read_byte() {
+            Some(c) => {
+                if source.len() >= LIMIT { return false; }
+                let room = vec_try_reserve(&mut source, 1);
+                if !room { return false; }
+                vec_push(&mut source, c);
+            }
+            None => { return true; }
+        }
+        remaining -= 1;
+    }
+    false
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut source: Vec<u8> = vec_new();
+    let complete = read_source(&mut source);
+    if !complete {
+        eprint_bytes(b"Expected at most 262144 bytes of source.\n");
+        return 1;
+    }
+    let output = rewrite(&source);
+    match output {
+        Some(text) => {
+            print_bytes(&text);
+            0
+        },
+        None => {
+            eprint_bytes(b"Expected the four generated regions of p256.mkt, once each and in order.\n");
+            1
+        },
+    }
+}

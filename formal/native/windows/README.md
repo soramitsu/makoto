@@ -13,6 +13,48 @@ The [variable-read audit](Compiler.md#readers-with-a-variable-number-of-reads)
 also checks an unreviewed regression with a second read only on one branch.
 Its export and proof are separate from the ten packages.
 
+## Portable self-hosted controls
+
+Run these controls from the checkout root on a POSIX host with a C11
+compiler, jq, shasum, unzip and xxd. The [package driver](../selfhost.sh)
+checks the bootstrap snapshot digest and embeds this checkout's standard
+library. Use one driver for all tests in a run. Prepare a fresh driver
+after changing the standard library.
+
+```sh
+(
+  set -eu
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  export MAKOTO_DRIVER="$work/driver"
+  sh formal/native/selfhost.sh --prepare snapshot "$MAKOTO_DRIVER"
+  for test in bundle_reader bundle_zip entry_sources projection pe_reader report_checks comparison; do
+    sh "formal/native/windows/$test/test.sh"
+  done
+)
+```
+
+Each test freezes the package inputs and builds the checked executable
+against that lock. The comparison includes [both schedule drivers](write_sources/README.md)
+and compares the regenerated sources, table rows and test reports for
+both architectures. The test fixtures contain synthetic PE images.
+To replay the [PE loader checks](pe_reader/README.md) as well, run with
+`PE_LEAN=required` and the pinned Lean toolchain on PATH. These controls
+leave Windows execution, authentication and release qualification separate.
+
+On native Windows the snapshot's POSIX runtime is unavailable. Set
+`KAMOTSU` to the native producer executable before running the scheduler
+tests or Python observers. The producer builds the Makoto packages in
+temporary directories. The POSIX replay stages the same Windows package
+sources and relative dependencies and builds them with the self-hosted
+driver. Run `python3 -B formal/native/core_binding.py --controls` to check
+the staged Core reader, rejected package requests and binding results.
+
+The standalone `approval.py` check runs before the producer build. It
+reconstructs the delegated scope with the independent host serializer.
+Qualification compares the external pin again with the Makoto policy
+reader.
+
 ## Reproduce locally
 
 From a native Windows checkout, use Clang and LLD 20.1.8 at the Windows
@@ -84,7 +126,8 @@ successful schedules. The `mixed_theorem` field identifies one concrete run.
 The [cross-target host](compare_targets.py) runs an independent
 [Makoto report check](report_checks/src/main.mkt) for Core identities,
 obligations, reference case counts, observations and scenario names.
-The checker compares write lengths and bytes with the parent output and
+In `proofs` mode the checker derives the expected modules from the local
+plans. It compares write lengths and bytes with the parent output and
 binds each diagnostic case to the required triggers and conclusions.
 The [archive reader](report_checks/src/archive.mkt) checks the pinned
 Lean toolchain and every local Lean file against the manifest. It hashes
@@ -92,8 +135,9 @@ the original report bytes. The [module check](report_checks/src/module_set.mkt)
 also checks each static source against the checkout and requires all the
 generated modules for the reported case and part counts. The
 [literal reader](report_checks/src/literals.mkt) recovers the complete PE
-bytes, frames and response rows. Run `sh formal/native/windows/report_checks/test.sh`
-from the repository root for the offline controls. The comparison
+bytes, frames and response rows. In `table` mode it walks the range files
+in plan order, including the last partial range. See the
+[portable controls](#portable-self-hosted-controls) for reproduction. The comparison
 reconstructs the generated modules from the PE literals,
 the archived Core bytes and the frame and successor witnesses. It checks
 each entry theorem and each table's ranges, response counts, joins, output

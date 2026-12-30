@@ -169,7 +169,8 @@ fn emit(t: &Extents, shared: bool, limit: usize) -> Option<Vec<u8>> uses alloc {
 
 fn verdicts(doc: &[u8], shared: bool, count: usize) -> Option<()> uses alloc,io {
     let row = array_offsets(&doc,0)?;
-    if count > 78 || row.len() != count + if shared { 14usize } else { 13usize } { return None; }
+    let fields = if shared { 14usize } else { 13usize };
+    if count > 78 || row.len() != count + fields { return None; }
     for i in 0usize..row.len() {
         if i >= row.len() || count > 78 { return None; }
         if i == 0 {
@@ -259,19 +260,29 @@ fn profile(doc: &[u8], pos: usize) -> Option<()> uses alloc,io {
     Some(())
 }
 
-pub fn check(doc: &[u8], queries: bool, status: &[u8], limit: usize) -> Option<Vec<u8>> {
+fn render(t: &Extents, queries: bool, shared: bool, operands: &[u8], status: &[u8], limit: usize)
+    -> Option<Vec<u8>> uses alloc,io {
+    if queries { return emit(&t,shared,limit); }
+    report(&t,shared,&operands,&status)
+}
+
+fn generate(doc: &[u8], queries: bool, status: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,io {
     let row = array_offsets(&doc,0)?;
-    // A shared/private whole-object control or a full access report
-    // with the digest and decoded operands from an independent read.
+    // Whole-object controls have no independent decoded operand inventory.
     if row.len() < 3 || row.len() > 4 { return None; }
     profile(&doc,row[0])?;
-    let shared = if row.len() == 3 { std::json_value::boolean(&doc,row[1])? } else { false };
-    let t = if row.len() == 3 { objects::objects(&doc,row[2])? }
-            else { objects::footprints(&doc,row[1])? };
-    let operands = if row.len() == 4 { inventory::compare(&doc,row[1],row[2],row[3])? }
-                   else { std::bytes::copy(b"")? };
-    let raw = if queries { emit(&t,shared,limit)? }
-              else { report(&t,shared,&operands,&status)? };
+    if row.len() == 3 {
+        let shared = std::json_value::boolean(&doc,row[1])?;
+        let t = objects::objects(&doc,row[2])?;
+        return render(&t,queries,shared,b"",&status,limit);
+    }
+    let t = objects::footprints(&doc,row[1])?;
+    let operands = inventory::compare(&doc,row[1],row[2],row[3])?;
+    render(&t,queries,false,&operands,&status,limit)
+}
+
+pub fn check(doc: &[u8], queries: bool, status: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let raw = generate(&doc,queries,&status,limit)?;
     if raw.len() == 0 || raw.len() > limit { return None; }
     Some(raw)
 }

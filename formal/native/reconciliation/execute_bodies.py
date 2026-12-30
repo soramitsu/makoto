@@ -6,6 +6,7 @@ Assume normal returns, primitive arithmetic, isolated scratch cells,
 disabled SPE and GCS. Check both LSE2 and endianness choices.
 """
 from collections import Counter
+from enum import Enum
 import re
 import z3 as z
 
@@ -478,3 +479,162 @@ def compare(texts, name, args, *, emit=None):
             emit(bits, left, right)
         paths += 1
     return paths, counts
+
+
+# Preserve unsimplified solver trees, literal widths and concrete types.
+# Branch selection and validation belong to the branch_terms reader.
+RecordKind = Enum("RecordKind", "PRET PRETAA PRETAB")
+
+
+class RecordFault(Exception):
+    """Stop the Sail execution at a record helper assumed to raise."""
+
+
+class Feature(Execution):
+    """Interpret the dispatch and control flow around opaque GCS helpers."""
+
+    def __init__(self, text, c, routine, args, have, enabled, fault=False):
+        super().__init__(text, c, routine, args, ())
+        self.have, self.enabled, self.fault = have, enabled, fault
+        self.probes = []
+        self.exception = False
+        self.checks = []
+
+    def read(self, key):
+        if self.c and key == "have_exception":
+            self.checks.append((len(self.events), self.exception))
+            return self.exception
+        for kind in RecordKind:
+            if key == ("z" if self.c else "")+"GCSInstType_"+kind.name:
+                return kind
+        return super().read(key)
+
+    def primitive(self, name, args):
+        fn = name.removeprefix("z") if self.c else name
+        if fn == "HaveGCS":
+            self.probes.append(("have", len(self.events), *args))
+            return self.have
+        if fn == "GCSPCREnabled":
+            self.probes.append(("enabled", len(self.events), *args))
+            return self.enabled
+        if fn in ("AddGCSRecord", "LoadCheckGCSRecord", "GetCurrentGCSPointer", "SetCurrentGCSPointer"):
+            self.events.append((fn, *args))
+            if fn in ("AddGCSRecord", "LoadCheckGCSRecord") and self.fault:
+                if not self.c:
+                    raise RecordFault
+                self.exception = True
+            if fn == "LoadCheckGCSRecord":
+                return z.BitVec("checked_target", 64)
+            if fn == "GetCurrentGCSPointer":
+                return z.BitVec("gcs_pointer", 64)
+            return 0
+        return super().primitive(name, args)
+
+
+def _expression(x):
+    if isinstance(x, RecordKind):
+        return ["record", x.name]
+    if not z.is_expr(x):
+        return x
+    if z.is_bv_value(x):
+        return ["bv", x.size(), x.as_long()]
+    decl = x.decl()
+    if decl.kind() == z.Z3_OP_UNINTERPRETED:
+        require(x.num_args() == 0, "unexpected uninterpreted function")
+        if z.is_bool(x):
+            return ["bool", decl.name()]
+        return ["var", x.size(), decl.name()]
+    return [decl.name(), *([x.params()] if x.params() else []), *map(_expression, x.children())]
+
+
+def _calls(events):
+    return [list(map(_expression, call)) for call in events]
+
+
+def _ordinary(pair, name, args, tag, terms):
+    sides = [[], []]
+
+    def record(bits, left, right):
+        terms.record(bits, left, right)
+        for result, state in zip(sides, (left, right), strict=True):
+            result.append([bits, _calls(state.events), list(map(_expression, state.guards))])
+
+    report = compare(pair, name, args, emit=record)
+    # Keep node sharing for the independent event templates, separate
+    # from the expression trees consumed by the operand reader.
+    terms.save(tag, args)
+    return sides, report, terms.requests[0]
+
+
+def _features(pair, name, args, profiles):
+    result = []
+    for c, text in enumerate(pair):
+        for profile in profiles:
+            state = Feature(text, c, name, args, *profile)
+            try:
+                returned = state.run(state.code)
+            except RecordFault:
+                returned = "fault"
+            result.append([returned, state.exception, _calls(state.probes), state.checks,
+                           [[[], _calls(state.events), list(map(_expression, state.guards))]]])
+    return result
+
+
+def branch_states(jobs):
+    if __package__:
+        from . import decode_bodies as bodies
+    else:
+        import decode_bodies as bodies
+    results = []
+    for tag, values, pair, ordinary, profiles in jobs:
+        name, args = bodies.ROUTINES[tag-1], tuple(values)
+        try:
+            observed = _ordinary(pair, name, args, tag, bodies.EffectObservations()) if ordinary else None
+            results.append([observed, _features(pair, name, args, profiles)])
+        except ValueError as error:
+            results.append(str(error))
+    return [z.get_version_string(), results]
+
+
+def _expressions(tests):
+    def expression(node):
+        if not isinstance(node, list):
+            return node
+        op, *parts = node
+        args = list(map(expression, parts))
+        if op == "var":
+            return z.BitVec(*args)
+        if op == "bool":
+            return z.Bool(*args)
+        if op == "val":
+            return z.BitVecVal(*args)
+        left, right = args
+        if op == "bit":
+            return z.Extract(left, left, right) == 1
+        if op == "+":
+            return left + right
+        if op == "&":
+            return left & right
+        raise ValueError("unknown symbolic expression "+op)
+
+    def tree(node):
+        return _expression(expression(node))
+
+    return [[c, [[bits, [list(map(tree, call)) for call in calls], list(map(tree, guards))]
+                 for bits, calls, guards in cases]] for c, cases in tests]
+
+
+if __name__ == "__main__":
+    import json
+    from pathlib import Path
+    import sys
+    import decode_bodies as bodies
+
+    mode, *paths = sys.argv[1:]
+    if mode in ("--expressions", "--states"):
+        path, = paths
+        jobs = json.loads(Path(path).read_bytes())
+        result = _expressions(jobs) if mode == "--expressions" else branch_states(jobs)
+    else:
+        raise ValueError("unknown symbolic observation")
+    sys.stdout.buffer.write(bodies.canonical(result))

@@ -1,5 +1,6 @@
 mod bundles;
 mod locked;
+mod scope;
 
 // Check the independent verifier's policy and the transport of detached
 // signatures. These commands cannot establish that a signature is valid.
@@ -26,32 +27,26 @@ use std::json_members::object;
 use std::json_value::member_offsets;
 use std::json_value::string;
 
-struct Policy {
-    required: u64,
-    keys: Pool,
-}
-
 fn identity(key: &[u8]) -> bool {
     key.len() == 64 && std::hex::is_lowercase(&key)
 }
 
 // Fixture reviewer identities come only from the two checkout manifests.
 // A production policy may not count either key, even in a larger quorum.
-fn excluded(raw: &[u8]) -> Option<Pool> uses alloc {
+fn exclude(raw: &[u8], blocked: &mut Pool) -> Option<()> uses alloc {
     let d = std::json_order::compact_ascii(&raw)?;
     let rows = std::json_value::array_offsets(&d,0)?;
     if rows.len() != 2 { return None; }
-    let mut blocked = pool();
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
         let key = string(&d,rows[i])?;
         if !identity(&key) { return None; }
         intern(&mut blocked,&key)?;
     }
-    Some(blocked)
+    Some(())
 }
 
-fn policy(doc: &[u8], blocked: &Pool) -> Option<Policy> uses alloc,io {
+fn policy(doc: &[u8], blocked: &Pool, keys: &mut Pool) -> Option<u64> uses alloc,io {
     let mut nodes:Vec<tomlv1_tree::Node> = vec_new();
     let report = tomlv1_doc::parse_vec(&doc,RULES_08,&mut nodes);
     if report.status != tomlv1_scan::STATUS_OK || report.used == 0 || report.used > nodes.len() { return None; }
@@ -62,12 +57,11 @@ fn policy(doc: &[u8], blocked: &Pool) -> Option<Policy> uses alloc,io {
     if threshold <= 0 { return None; }
     let reviewers = tomlv1_read::get(&doc,&nodes,table,b"reviewers");
     if !tomlv1_read::is_string_array(&nodes,reviewers) { return None; }
-    let mut keys = pool();
     let mut node = tomlv1_read::first(&nodes,reviewers);
     for i in 0usize..nodes.len() {
         if node == ABSENT {
             if (threshold as u64) > (size(&keys) as u64) { return None; }
-            return Some(Policy { required: threshold as u64, keys: keys });
+            return Some(threshold as u64);
         }
         let mut data:Vec<u8> = vec_new();
         let ok = tomlv1_read::string_vec(&doc,&nodes,node,RULES_08,&mut data);
@@ -103,7 +97,8 @@ fn inputs(text: &[u8], groups: &[u8], blocked: &Pool) -> Option<Vec<u8>> uses al
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
         let doc = string(&rules,rows[i].value)?;
-        policy(&doc,&blocked)?;
+        let mut keys = pool();
+        policy(&doc,&blocked,&mut keys)?;
     }
     let signatures_json = std::json_order::sorted_ascii(&groups)?;
     let pins = member_offsets(&signatures_json,0)?;
@@ -117,14 +112,14 @@ fn inputs(text: &[u8], groups: &[u8], blocked: &Pool) -> Option<Vec<u8>> uses al
     std::template::render_two(b"[@0@,@1@]",&rules,&signatures_json)
 }
 
-fn selected(rules: &Policy, group: &[u8]) -> Option<Vec<u8>> uses alloc,io {
-    let ids = ordered(&rules.keys)?;
+fn selected(reviewers: &Pool, required: u64, group: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let ids = ordered(&reviewers)?;
     let mut keys = writer();
     put(&mut keys,b"[");
     let mut count = 0u64;
     for i in 0usize..ids.len() {
         if i >= ids.len() { return None; }
-        let key = entry(&rules.keys,ids[i])?;
+        let key = entry(&reviewers,ids[i])?;
         if group.len() == 0 || field(&group,0,&key) < group.len() {
             if count > 0 { put(&mut keys,b","); }
             put(&mut keys,b"\"");
@@ -134,7 +129,7 @@ fn selected(rules: &Policy, group: &[u8]) -> Option<Vec<u8>> uses alloc,io {
             count = count + 1;
         }
     }
-    if count < rules.required {
+    if count < required {
         eprint_bytes(b"reviewer quorum not met\n");
         return None;
     }
@@ -144,7 +139,20 @@ fn selected(rules: &Policy, group: &[u8]) -> Option<Vec<u8>> uses alloc,io {
 
 fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
     let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"scope") {
+        let root = std::file_args::path_argument(2)?;
+        return scope::digest(&root);
+    }
     let text = read_argument(2,16777216)?;
+    if equal(&mode,b"delegation") {
+        let root = std::file_args::path_argument(3)?;
+        let actual = scope::digest(&root)?;
+        if !equal(&text,&actual) {
+            eprint_bytes(b"Windows contributor review differs from the externally approved scope\n");
+            return None;
+        }
+        return std::bytes::copy(b"ok");
+    }
     if equal(&mode,b"inventory") {
         let root = std::file_args::path_argument(3)?;
         let request = std::json_order::sorted_ascii(&text)?;
@@ -174,7 +182,7 @@ fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
     let mut blocked = pool();
     if external {
         let keys = read_argument(3,65536)?;
-        blocked = excluded(&keys)?;
+        exclude(&keys,&mut blocked)?;
     }
     if equal(&mode,b"inputs") {
         let groups = read_argument(4,67108864)?;
@@ -182,22 +190,23 @@ fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
     }
     let plan = equal(&mode,b"record") || equal(&mode,b"fixture-record");
     if !plan && !equal(&mode,b"operator") && !equal(&mode,b"fixture") { return None; }
-    let rules = policy(&text,&blocked)?;
+    let mut reviewers = pool();
+    let required = policy(&text,&blocked,&mut reviewers)?;
     let mut group:Vec<u8> = vec_new();
     let mut fields:Vec<u8> = vec_new();
     if plan {
         let at = if external { 4usize } else { 3usize };
         let data = read_argument(at,67108864)?;
         group = std::json_order::sorted_ascii(&data)?;
-        member_offsets(&group,0)?;
+        let members = member_offsets(&group,0)?;
         let subject = read_argument(at+1,67108864)?;
         let pin = std::makoto_digest::v1(b"review",&subject)?;
         let policy_hash = std::sha256::hex(&text);
         add(&mut fields,b"policy_sha256",&policy_hash,true)?;
         add(&mut fields,b"subject",&pin,true)?;
     }
-    let names = selected(&rules,&group)?;
-    add_unsigned(&mut fields,b"required",rules.required)?;
+    let names = selected(&reviewers,required,&group)?;
+    add_unsigned(&mut fields,b"required",required)?;
     add(&mut fields,b"reviewers",&names,false)?;
     object(&fields)
 }

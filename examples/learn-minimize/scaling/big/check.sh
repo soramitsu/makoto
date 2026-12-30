@@ -11,7 +11,7 @@ trap 'exit 1' HUP INT TERM
 
 sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/layout" layout
 sh "$here/layout/check.sh" "$tmp/layout"
-for mode in tests replay-tests plan-tests search-tests; do
+for mode in tests replay-tests plan-tests search-tests checked-tests trace-tests; do
     sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/$mode" "$mode"
     "$tmp/$mode"
 done
@@ -22,6 +22,45 @@ sh "$here/checkpoint-check.sh" "$tmp/search" "$tmp/inspect"
 sh "$here/typed-check.sh" "$tmp/search" "$tmp/inspect"
 sh "$here/aggregate-check.sh" "$tmp/search" "$tmp/inspect"
 sh "$here/sequence-check.sh" "$tmp/search" "$tmp/inspect"
+# Inspection reads a saved trace without loading the package or measuring
+# a point. Keep the exact report for an empty run, including the guide.
+sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/learn" trace
+cat > "$tmp/saved" <<'JSON'
+{"item":"cost::loss","guide":"cost::near","schema":"makoto.learn.observations.v1",
+ "domain":{"kind":"box","min":["-3"],"max":[null]},"teacher_model":"m",
+ "observations":[],"input_types":["BigInt"],"output_type":"BigInt","outside_domain":[]}
+JSON
+"$tmp/learn" --inspect "$tmp/saved" > "$tmp/table"
+cmp "$tmp/table" - <<'TABLE'
+cost::loss(BigInt) -> BigInt
+No measurements in the domain.
+TABLE
+"$tmp/learn" --json --inspect "$tmp/saved" > "$tmp/message"
+cmp "$tmp/message" - <<'JSON'
+{"kind":"learn","report":{"best":null,"domain":{"kind":"box","max":[null],"min":["-3"]},"evaluations":0,"guide":"cost::near","input_types":["BigInt"],"item":"cost::loss","observations":[],"output_type":"BigInt","outside_domain":[],"schema":"makoto.learn.observations.v1","teacher_model":"m"},"schema":"makoto.kamotsu.message.v0"}
+JSON
+bad_save() {
+    expected=$1
+    shift
+    status=0
+    "$tmp/learn" "$@" > "$tmp/stdout" 2> "$tmp/stderr" || status=$?
+    test "$status" -eq "$expected"
+    test ! -s "$tmp/stdout"
+    test -s "$tmp/stderr"
+}
+bad_save 2 --inspect
+bad_save 2 --inspect "$tmp/saved" extra
+bad_save 2 --json --resume "$tmp/saved"
+bad_save 1 --inspect "$tmp/missing"
+for edit in 's/observations.v1/observations.v2/' 's/"guide"/"other"/' \
+    's/"guide"/"item"/' 's/"BigInt"\]/123]/' 's/"guide":"cost::near"/"guide":7/' \
+    's/"domain"/"missing"/' 's/"outside_domain"/"missing"/' '$d'; do
+    sed "$edit" "$tmp/saved" > "$tmp/bad"
+    if cmp -s "$tmp/saved" "$tmp/bad"; then exit 1; fi
+    bad_save 1 --json --inspect "$tmp/bad"
+    grep -F "$tmp/bad" "$tmp/stderr" > /dev/null
+done
+echo 'Saved-search inspection matched the table and JSON report and refused 12 invalid calls or files.'
 sh "$here/archive.sh"
 
 # Keep these samples in the same order as the published study. Include

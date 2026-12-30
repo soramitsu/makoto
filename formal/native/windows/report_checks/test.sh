@@ -6,9 +6,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" -eq 0 ]; then
-    cp -R "$here/src" "$here/Kamotsu.toml" "$tmp/"
-    "${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
-    checker=$tmp/target/debug/report_checks
+    checker=$tmp/report_checks
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+        "$here" "$checker" >&2
 else
     checker=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi

@@ -1,0 +1,98 @@
+// Stream each message once. Every prefix is checked against the next
+// complete record from the independent vector producer on standard input.
+mod blake3;
+use blake3::Stream;
+
+fn octet() -> usize uses io {
+    match read_byte() {
+        Some(b) => { return b as usize; }
+        None => { return 256; }
+    }
+}
+
+fn nibble() -> usize uses io {
+    let c = octet();
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    return 16;
+}
+
+// Lengths in this corpus range from 0 to 4097. Require canonical decimal,
+// lowercase hexadecimal, one space between fields and one LF at each end.
+fn record(mode: usize, n: usize, out: &mut [u8; 193]) -> bool uses io {
+    if octet() != 48 + mode || octet() != 32 { return false; }
+    if n >= 1000 && octet() != 48 + n / 1000 { return false; }
+    if n >= 100 && octet() != 48 + (n / 100) % 10 { return false; }
+    if n >= 10 && octet() != 48 + (n / 10) % 10 { return false; }
+    if octet() != 48 + n % 10 || octet() != 32 { return false; }
+    for i in 0usize..193 {
+        let high = nibble();
+        let low = nibble();
+        if high >= 16 || low >= 16 { return false; }
+        out[i] = (high * 16 + low) as u8;
+    }
+    return octet() == 10;
+}
+
+fn compare_output(state: &Stream, expected: &[u8; 193]) -> bool {
+    let digest = blake3::finish(&state);
+    for i in 0usize..32 {
+        if digest[i] != expected[i] { return false; }
+    }
+    let sizes = [0usize,1,31,32,63,64,65,128,129,193];
+    for j in 0usize..10 {
+        let size = sizes[j];
+        // Unwritten bytes must disagree. The caller's other bytes must
+        // remain unchanged, including when the requested slice is empty.
+        let mut actual = [165u8; 195];
+        for i in 0usize..size {
+            actual[i+1] = 255u8 ^ expected[i];
+        }
+        blake3::finish_xof(&state, &mut actual[1..size+1]);
+        if actual[0] != 165 { return false; }
+        for i in 0usize..size {
+            if actual[i+1] != expected[i] { return false; }
+        }
+        for i in size+1..195 {
+            if actual[i] != 165 { return false; }
+        }
+    }
+    return true;
+}
+
+fn check_prefixes(mode: usize) -> bool uses io {
+    let mut state = blake3::start();
+    if mode == 1 { state = blake3::start_derive(b""); }
+    if mode == 2 {
+        // UTF-8 encoding of 時系列/例2026.
+        let context = [230u8,153,130,231,179,187,229,136,151,47,228,190,139,50,48,50,54];
+        state = blake3::start_derive(&context);
+    }
+    let lengths = [0usize,1,31,63,64,65,256,1023,1024,1025,2048,2049,3072,3073,4096,4097];
+    let mut at = 0usize;
+    for j in 0usize..16 {
+        let n = lengths[j];
+        let mut expected = [0u8; 193];
+        if !record(mode,n,&mut expected) { return false; }
+        while at < n
+            decreases n - at
+        {
+            let b = ((at * 157 + at / 13) % 256) as u8;
+            let ok = blake3::push(&mut state, b);
+            if !ok || !blake3::counters_after_byte(&state, at) { return false; }
+            at += 1;
+        }
+        if !compare_output(&state, &expected) { return false; }
+    }
+    return true;
+}
+
+fn main() -> u8 uses io {
+    for mode in 0usize..3 {
+        if !check_prefixes(mode) { return 1; }
+    }
+    if octet() != 256 || !blake3::check_counter_limits() { return 1; }
+    print_str("Matched 48 digest prefixes and 480 XOF outputs across 12291 byte updates\n");
+    print_str("Matched 54 carry lengths, the final permitted byte and 7 atomic rejections\n");
+    return 0;
+}

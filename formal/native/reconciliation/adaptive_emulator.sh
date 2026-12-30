@@ -41,10 +41,8 @@ trap 'exit 1' HUP INT TERM
 tool() {
     src=$here/$1
     if [ "$1" = image ]; then src=$here/../image; fi
-    mkdir "$work/$1"
-    cp -R "$src/src" "$src/Kamotsu.toml" "$work/$1/"
-    "${KAMOTSU:-kamotsu}" --package "$work/$1" build >&2
-    echo "$work/$1/target/debug/$1"
+    sh "$here/../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$src" "$work/$1" >&2 || return 1
+    echo "$work/$1"
 }
 reader=${MACHO_IMAGE:-$(tool image)}
 trials=${VECTOR_TRIALS:-$(tool vector_trials)}
@@ -62,7 +60,7 @@ for name in adaptive valid-first payment-first collected leading residual; do
         *) dir=niuepay-$name/chain ;;
     esac
     "$reader" code "$root/$dir/measure" "$work/selector" >"$work/selected"
-    "$trials" scalar "$work/selected" "$pins" "$name" "$changes" \
+    stdbuf -o0 "$trials" scalar "$work/selected" "$pins" "$name" "$changes" \
         >"$work/requests" <"$work/observations" &
     driver=$!
     "$work/host" --stores <"$work/requests" >"$work/observations" 5>"$work/results/$name"

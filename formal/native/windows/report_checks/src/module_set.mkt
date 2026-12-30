@@ -41,6 +41,11 @@ fn need(seen: &mut Pool, hashes: &Index, name: &[u8]) -> Option<usize> uses allo
     }
 }
 
+fn module_path(root: &[u8], core: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&file,b"CoreJson.lean") { return std::bytes::copy(&core); }
+    match std::path::join(&root,&file) { Ok(p) => Some(p), Err(_) => None, }
+}
+
 // The caller supplies the checkout root and the path of the shared
 // CoreJson source. Only identifier names from the model plan are joined.
 fn shared(seen: &mut Pool, hashes: &Index, doc: &[u8], root: &[u8], core: &[u8]) -> Option<()> uses fs, alloc, io {
@@ -54,12 +59,14 @@ fn shared(seen: &mut Pool, hashes: &Index, doc: &[u8], root: &[u8], core: &[u8])
         let pos = need(&mut seen,&hashes,&name)?;
         let pin = string(&doc,pos)?;
         let file = concat(&name,b".lean")?;
-        let path = if equal(&name,b"CoreJson") { std::bytes::copy(&core)? }
-                   else { match std::path::join(&root,&file) { Ok(p) => p, Err(_) => { return None; }, } };
-        let actual = match std::file_snapshot::digest(&path,0x1fffffffffffffff) {
-            Ok(d) => d, Err(_) => { issue(b"missing module ",&file); return None; },
-        };
-        if !equal(&pin,&actual.hash) { issue(b"changed proof module ",&file); return None; }
+        let path = module_path(&root,&core,&file)?;
+        let captured = std::file_snapshot::digest(&path,0x1fffffffffffffff);
+        match captured {
+            Ok(actual) => {
+                if !equal(&pin,&actual.hash) { issue(b"changed proof module ",&file); return None; }
+            },
+            Err(_) => { issue(b"missing module ",&file); return None; },
+        }
     }
     Some(())
 }
@@ -190,8 +197,7 @@ fn model(d:&[u8], cfg:usize, key:&[u8]) -> Option<Vec<u8>> uses alloc {
 fn static_modules(d:&[u8], cfg:usize, projection:usize, writes:bool) -> Option<Vec<u8>> uses alloc {
     let models = model(&d,cfg,b"model")?;
     let before = model(&d,cfg,b"before")?;
-    let first = std::json_array::concat(&models,&before)?;
-    let mut names = first;
+    let mut names = std::json_array::concat(&models,&before)?;
     if writes {
         let after = model(&d,cfg,b"after")?;
         names = std::json_array::concat(&names,&after)?;

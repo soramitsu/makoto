@@ -208,7 +208,7 @@ def refusal(machine, data, old):
 
 def relay(machine, command):
     """Relay framed requests. The checker reads directly from the emulator pipe."""
-    with subprocess.Popen(command, stdin=machine.p.stdout, stdout=subprocess.PIPE,
+    with subprocess.Popen(["stdbuf", "-o0", *command], stdin=machine.p.stdout, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as driver:
         try:
             while True:

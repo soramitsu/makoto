@@ -1,0 +1,316 @@
+// Evidence policy for the two grouped regions. Only the architecture
+// observers and the SAT producer/replay bridge run outside this package.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::frequency::Entry;
+use std::frequency::record;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+const REVISION: [u8;40] = b"329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8";
+const DECODER: [u8;64] = b"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8";
+const BASE: [u8;64] = b"fd821c10dc096e4c4e5191f57aae5c73c6c90a686d7173509657b7f7dd379ee7";
+const LANGUAGE: [u8;17] = b"AARCH64:LE:64:v8A";
+const SLA: [u8;64] = b"4413de530fd253a480416a1e10a7b503dcc868fbfdff6a7a6f42035d306486df";
+const PSPEC: [u8;64] = b"45784c3d7374bc84aacba3707c5e21fc9b5ac36cce485167a22d72d96dde82c9";
+// The three partial writes for which the host must observe a p-code
+// discrepancy before independently checking the Sail V_set correction.
+const VSET: [u8;63] = b"{\"258\":[\"bsl\",25,64],\"260\":[\"bsl\",19,64],\"278\":[\"uaddlv\",5,16]}";
+
+fn region_name(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return std::bytes::copy(b"batch"); }
+    std::bytes::copy(b"scalar")
+}
+
+// The plan and its replay share the same local (exclusive) slice bounds.
+// The on-disk label has an inclusive end. Never carry a partial chunk
+// across the 422-word batch boundary into the 1,527-word scalar routine.
+fn jobs(out: &mut Writer, doc: &[u8], receipts: &[usize], replay: bool) -> Option<()> uses alloc {
+    if replay && receipts.len() != 62 { return None; }
+    let mut i = 0usize;
+    for region in 0usize..2usize {
+        let size = if region == 0 { 422usize } else { 1527usize };
+        let key = region_name(region)?;
+        for chunk in 0usize..48usize {
+            let start = 32*chunk;
+            if start >= size { break; }
+            let stop = if start+32 < size { start+32 } else { size };
+            if stop <= start || i >= 62 { return None; }
+            let mut label = writer();
+            put(&mut label,&key);
+            put(&mut label,b"-");
+            number(&mut label,start as u64);
+            put(&mut label,b"-");
+            number(&mut label,(stop-1) as u64);
+            let text = finish(label)?;
+            if i != 0 { put(&mut out,b","); }
+            if replay {
+                if i >= receipts.len() { return None; }
+                let row = array_offsets(&doc,receipts[i])?;
+                if row.len() != 2 { return None; }
+                let stored = string(&doc,row[0])?;
+                if !equal(&stored,&text) { return None; }
+                let pair = array_offsets(&doc,row[1])?;
+                if pair.len() != 2 { return None; }
+                for j in 0usize..2usize {
+                    if j >= pair.len() { return None; }
+                    let digest = string(&doc,pair[j])?;
+                    if digest.len() != 64 || !std::hex::is_lowercase(&digest) { return None; }
+                }
+                put(&mut out,b"\"");
+                put(&mut out,&text);
+                put(&mut out,b"\":");
+                put_json(&mut out,&doc,row[1])?;
+            } else {
+                put(&mut out,b"[\"");
+                put(&mut out,&key);
+                put(&mut out,b"\",");
+                number(&mut out,start as u64);
+                put(&mut out,b",");
+                number(&mut out,stop as u64);
+                put(&mut out,b",\"");
+                put(&mut out,&text);
+                put(&mut out,b"\"]");
+            }
+            i += 1;
+        }
+    }
+    if i != 62 { return None; }
+    Some(())
+}
+
+fn plan() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"regions\":{\"batch\":422,\"scalar\":1527},\"jobs\":[");
+    let receipts: Vec<usize> = vec_new();
+    jobs(&mut out,b"",&receipts,false)?;
+    put(&mut out,b"],\"v_set\":");
+    put(&mut out,&VSET);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn statistics(out: &mut Writer, doc: &[u8], costs: &[usize], expected: u64) -> Option<()> uses alloc {
+    let mut sums = [0u64;3];
+    for i in 0usize..costs.len() {
+        if i >= costs.len() { return None; }
+        let row = array_offsets(&doc,costs[i])?;
+        if row.len() != 3 { return None; }
+        for j in 0usize..3usize {
+            if j >= row.len() { return None; }
+            let n = unsigned(&doc,row[j])?;
+            if sums[j] > u64::MAX-n { return None; }
+            sums[j] += n;
+        }
+    }
+    if sums[2] != expected { return None; }
+    put(&mut out,b"{\"words\":");
+    number(&mut out,costs.len() as u64);
+    put(&mut out,b",\"pcode\":");
+    number(&mut out,sums[0]);
+    put(&mut out,b",\"local_paths\":");
+    number(&mut out,sums[1]);
+    put(&mut out,b",\"helpers\":");
+    number(&mut out,sums[2]);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn report(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let inputs = array_offsets(&d,0)?;
+    if inputs.len() != 3 { return None; }
+    let model = array_offsets(&d,inputs[0])?;
+    if model.len() != 3 { return None; }
+    let language = string(&d,model[0])?;
+    let sla = string(&d,model[1])?;
+    let pspec = string(&d,model[2])?;
+    if !equal(&language,&LANGUAGE) || !equal(&sla,&SLA) || !equal(&pspec,&PSPEC) {
+        return None;
+    }
+    let costs = array_offsets(&d,inputs[1])?;
+    let receipts = array_offsets(&d,inputs[2])?;
+    if costs.len() != 1949 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"language\":\"");
+    put(&mut out,&LANGUAGE);
+    put(&mut out,b"\",\"sla\":\"");
+    put(&mut out,&SLA);
+    put(&mut out,b"\",\"pspec\":\"");
+    put(&mut out,&PSPEC);
+    put(&mut out,b"\",\"regions\":{\"batch\":");
+    statistics(&mut out,&d,&costs[0..422],3)?;
+    put(&mut out,b",\"scalar\":");
+    statistics(&mut out,&d,&costs[422..1949],16)?;
+    put(&mut out,b"},\"certificates\":{");
+    jobs(&mut out,&d,&receipts,true)?;
+    put(&mut out,b"},\"explicit_v_set\":");
+    put(&mut out,&VSET);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// Read each regular file once. The bytes returned here are the bytes
+// checked below and subsequently passed to the independent Sail decoder.
+fn model() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let decoder = path_argument(2)?;
+    let source = match std::file_snapshot::read(&decoder,3145728) {
+        Ok(raw) => raw,
+        Err(_) => { eprint_bytes(b"invalid Sail file\n"); return None; },
+    };
+    let path = path_argument(3)?;
+    let base = match std::file_snapshot::read(&path,8388608) {
+        Ok(raw) => raw,
+        Err(_) => { eprint_bytes(b"invalid base\n"); return None; },
+    };
+    let first = hex(&source);
+    let second = hex(&base);
+    if !equal(&first,&DECODER) || !equal(&second,&BASE) {
+        eprint_bytes(b"unexpected Arm model\n");
+        return None;
+    }
+    Some(source)
+}
+
+// Decode only the documented overlap sets in decoder order. Their wire
+// spelling matches the tuple keys used by the archived reports.
+fn category(doc: &[u8], pos: usize, overlaps: &mut Vec<Entry>) -> Option<u64> uses alloc {
+    let ids = array_offsets(&doc,pos)?;
+    if ids.len() == 0 { return None; }
+    let tag = unsigned(&doc,ids[0])?;
+    if tag == 0 || tag > 1036 { return None; }
+    if ids.len() == 1 { return Some(tag); }
+    if is_value(&doc,pos,b"[83,84,772]") { record(&mut overlaps,b"(83, 84, 772)")?; }
+    else if is_value(&doc,pos,b"[485,487]") { record(&mut overlaps,b"(485, 487)")?; }
+    else if is_value(&doc,pos,b"[83,770]") { record(&mut overlaps,b"(83, 770)")?; }
+    else { return None; }
+    Some(tag)
+}
+
+fn destination(doc: &[u8], fields: usize, tag: u64, name: usize, index: usize) -> Option<()> uses alloc,io {
+    let q = unsigned(&doc,field(&doc,fields,b"Q"))?;
+    if index >= 422 || q != 0 {
+        eprint_bytes(b"unexpected destination width\n");
+        return None;
+    }
+    if tag == 763 {
+        let size = unsigned(&doc,field(&doc,fields,b"size"))?;
+        let u = unsigned(&doc,field(&doc,fields,b"U"))?;
+        if size != 0 || u != 1 { eprint_bytes(b"wrong byte sum\n"); return None; }
+    }
+    let key = digits(index as u64)?;
+    let expected = field(&VSET,0,&key);
+    if expected == VSET.len() { eprint_bytes(b"incomplete Sail checks\n"); return None; }
+    let op = string(&VSET,item(&VSET,expected,0))?;
+    let reg = unsigned(&VSET,item(&VSET,expected,1))?;
+    let bits = unsigned(&VSET,item(&VSET,expected,2))?;
+    let actual = string(&doc,name)?;
+    let rd = unsigned(&doc,field(&doc,fields,b"Rd"))?;
+    let width = if tag == 88 { 64u64 } else { 16u64 };
+    if !equal(&op,&actual) || rd != reg || width != bits {
+        eprint_bytes(b"incomplete Sail checks\n");
+        return None;
+    }
+    Some(())
+}
+
+fn counts(out: &mut Writer, entries: &[Entry]) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&entries[i].key);
+        put(&mut out,b"\":");
+        number(&mut out,entries[i].count);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+// Return every EXT position alongside the report. The host checks the
+// corresponding independent Z3 expression before accepting the report.
+fn masks(d: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let inputs = array_offsets(&d,0)?;
+    if inputs.len() != 2 { return None; }
+    let ops = array_offsets(&d,inputs[0])?;
+    let decoded = array_offsets(&d,inputs[1])?;
+    if ops.len() != 1949 || decoded.len() != 1949 { return None; }
+    let mut classes: Vec<Entry> = vec_new();
+    let mut overlaps: Vec<Entry> = vec_new();
+    let mut ext = 0usize;
+    let mut found = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..1949usize {
+        if i >= decoded.len() || i >= ops.len() { return None; }
+        let row = array_offsets(&d,decoded[i])?;
+        if row.len() != 2 { return None; }
+        let tag = category(&d,row[0],&mut overlaps)?;
+        let key = digits(tag)?;
+        record(&mut classes,&key)?;
+        if tag == 205 {
+            if !is_value(&d,ops[i],b"\"ext\"") {
+                eprint_bytes(b"unexpected EXT state\n");
+                return None;
+            }
+            if ext >= 16 { eprint_bytes(b"incomplete Sail checks\n"); return None; }
+            if ext > 0 { put(&mut out,b","); }
+            number(&mut out,i as u64);
+            ext += 1;
+        }
+        if tag == 88 || tag == 763 {
+            destination(&d,row[1],tag,ops[i],i)?;
+            if found >= 3 { return None; }
+            found += 1;
+        }
+    }
+    if found != 3 || ext != 16 { eprint_bytes(b"incomplete Sail checks\n"); return None; }
+    put(&mut out,b"],{\"commit\":\"");
+    put(&mut out,&REVISION);
+    put(&mut out,b"\",\"sha256\":\"");
+    put(&mut out,&DECODER);
+    put(&mut out,b"\",\"base_sha256\":\"");
+    put(&mut out,&BASE);
+    put(&mut out,b"\",\"masks\":");
+    counts(&mut out,&classes)?;
+    put(&mut out,b",\"overlaps\":");
+    counts(&mut out,&overlaps)?;
+    put(&mut out,b",\"v_set\":");
+    put(&mut out,&VSET);
+    put(&mut out,b"}]");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    if equal(&mode,b"plan") { return plan(); }
+    if equal(&mode,b"model") { return model(); }
+    let raw = read_argument(2,1048576)?;
+    let doc = std::json_object::checked(&raw)?;
+    if equal(&mode,b"report") { return report(&doc); }
+    if equal(&mode,b"masks") { return masks(&doc); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mode = match path_argument(1) { Some(s) => s, None => { return 2; }, };
+    match run(&mode) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            if equal(&mode,b"report") { eprint_bytes(b"incomplete instruction evidence\n"); }
+            1
+        },
+    }
+}

@@ -25,7 +25,8 @@ fn model() -> Option<Vec<u8>> uses alloc {
     copy(b"[\"Windows\",\"Arm64\",\"X86\",\"Raw\",\"PE\",\"Prefix\",\"Entries\",\"CoreJson\",\"CoreBytes\",\"DecodeCommon\",\"CoreSource\",\"DecodeSource\",\"CoreRefinement\",\"SourceRefinement\",\"Reader\"]")
 }
 
-fn push(items: &mut Vec<Vec<u8>>, data: Vec<u8>) -> Option<()> uses alloc {
+fn push(items: &mut Vec<Vec<u8>>, bytes: &[u8]) -> Option<()> uses alloc {
+    let data = copy(&bytes)?;
     let room = vec_try_reserve(&mut items,1);
     if !room { return None; }
     vec_push(&mut items,data);
@@ -42,10 +43,10 @@ fn inventory(root: &[u8], names: &Vec<Vec<u8>>) -> Option<()> uses fs,alloc,io {
 
 fn inputs(root: &[u8], signed: bool) -> Option<Vec<u8>> uses fs,alloc,io {
     let mut names: Vec<Vec<u8>> = vec_new();
-    push(&mut names,copy(b"escape.exe")?)?;
-    push(&mut names,copy(b"escape.ofuda")?)?;
-    push(&mut names,copy(b"escape.json")?)?;
-    if signed { push(&mut names,copy(b"provenance.json")?)?; }
+    push(&mut names,b"escape.exe")?;
+    push(&mut names,b"escape.ofuda")?;
+    push(&mut names,b"escape.json")?;
+    if signed { push(&mut names,b"provenance.json")?; }
     inventory(&root,&names)?;
     copy(b"true")
 }
@@ -100,19 +101,19 @@ struct Archive {
     hashes: Vec<u8>,
 }
 
-fn insert(files: &mut Archive, name: &[u8], data: Vec<u8>, source: bool) -> Option<()> uses alloc {
+fn insert(files: &mut Archive, name: &[u8], data: &[u8], source: bool) -> Option<()> uses alloc {
     if !std::path::is_normal_relative(&name) || std::bytes::find(&name,b"/",0) < name.len() ||
         std::bytes::find(&name,b"\\",0) < name.len() { return None; }
     if source {
         let hash = std::sha256::hex(&data);
         add(&mut files.hashes,&name,&hash,true)?;
     }
-    push(&mut files.names,copy(&name)?)?;
-    push(&mut files.contents,data)?;
+    push(&mut files.names,&name)?;
+    push(&mut files.contents,&data)?;
     Some(())
 }
 
-fn sources(files: &mut Archive, checkout: &[u8], input: Vec<u8>) -> Option<()> uses alloc,fs,io {
+fn sources(files: &mut Archive, checkout: &[u8], input: &[u8]) -> Option<()> uses alloc,fs,io {
     let list = model()?;
     let rows = array_offsets(&list,0)?;
     for i in 0usize..rows.len() {
@@ -123,7 +124,7 @@ fn sources(files: &mut Archive, checkout: &[u8], input: Vec<u8>) -> Option<()> u
             copy(b"../../lean/audit/NativeProof/CoreJson.lean")?
         } else { copy(&name)? };
         let data = read(&checkout,&path)?;
-        insert(&mut files,&name,data,true)?;
+        insert(&mut files,&name,&data,true)?;
     }
     let plan = plan::generate(b"{\"bound\":2,\"paths\":[[],[125]]}")?;
     let parts = member_offsets(&plan,field(&plan,0,b"parts"))?;
@@ -134,15 +135,15 @@ fn sources(files: &mut Archive, checkout: &[u8], input: Vec<u8>) -> Option<()> u
         name[0] = 66;
         let file = concat(&name,b".lean")?;
         let data = string(&plan,parts[i].value)?;
-        insert(&mut files,&file,data,true)?;
+        insert(&mut files,&file,&data,true)?;
     }
-    insert(&mut files,b"ReaderInput.lean",input,true)?;
+    insert(&mut files,b"ReaderInput.lean",&input,true)?;
     let controls = read(&checkout,b"reader_plans/ReaderControls.lean.in")?;
-    insert(&mut files,b"ReaderControls.lean",controls,true)?;
+    insert(&mut files,b"ReaderControls.lean",&controls,true)?;
     let conclusion = string(&plan,field(&plan,0,b"proof"))?;
-    insert(&mut files,b"ReaderProof.lean",conclusion,true)?;
+    insert(&mut files,b"ReaderProof.lean",&conclusion,true)?;
     let pin = read(&checkout,b"../../lean/lean-toolchain")?;
-    insert(&mut files,b"lean-toolchain",pin,false)
+    insert(&mut files,b"lean-toolchain",&pin,false)
 }
 
 fn report(d: &[u8], hashes: &[u8]) -> Option<Vec<u8>> uses alloc {
@@ -226,14 +227,14 @@ fn archive(d: &[u8], publishing: bool) -> Option<Vec<u8>> uses env,alloc,fs,io {
     let checkout = path_argument(6)?;
     let directory = path_argument(7)?;
     let mut files = Archive { names: vec_new(), contents: vec_new(), hashes: vec_new() };
-    sources(&mut files,&checkout,input)?;
+    sources(&mut files,&checkout,&input)?;
     // Compare exactly the inputs consumed by Lean before creating the
     // destination. The scratch directory also contains private .oleans.
     if publishing { compare(&directory,&files,true)?; }
     let results = report(&d,&files.hashes)?;
     let hash = std::sha256::hex(&results);
-    insert(&mut files,b"core.json",raw,false)?;
-    insert(&mut files,b"results.json",results,false)?;
+    insert(&mut files,b"core.json",&raw,false)?;
+    insert(&mut files,b"results.json",&results,false)?;
     if publishing {
         let destination = path_argument(8)?;
         publish(&destination,&files)?;

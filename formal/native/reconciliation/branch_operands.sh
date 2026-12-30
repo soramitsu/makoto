@@ -17,10 +17,8 @@ work=$(CDPATH='' cd -- "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 build() {
-    mkdir "$work/$1"
-    cp -R "$here/$1/src" "$here/$1/Kamotsu.toml" "$work/$1/"
-    "${KAMOTSU:-kamotsu}" --package "$work/$1" build >&2
-    echo "$work/$1/target/debug/$1"
+    sh "$here/../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/$1" "$work/$1" >&2 || return 1
+    echo "$work/$1"
 }
 reader=${BRANCH_ARCHIVE:-$(build branch_archive)}
 if ! "$reader" options "$@" >"$work/options"; then usage >&2; exit 2; fi
@@ -28,6 +26,18 @@ get() { jq -r --arg key "$1" '.[$key] // empty' "$work/options"; }
 py=${PYTHON:-python3.12}
 observe() { "$py" -OBS "$here/branch_helpers.py" --observe-operands "$work" "$reader"; }
 source=$work/branch-operands.json
+symbolic() { "$py" -OB "$here/execute_bodies.py" "$@"; }
+project() {
+    snapshot=${SAIL_SNAPSHOT:-$(build sail_snapshot)}
+    mkdir "$work/model"
+    "$snapshot" snapshot "$2" "$work/model"
+    gzip -dc "$work/model/armv9.c.gz" >"$work/model/raw"
+    "$snapshot" model "$work/model/raw" "$work/model"
+    "$terms" pairs "$1" "$work/model/armv9.c" >"$work/pairs"
+    "$terms" "$3" "$work/observations" "$work/pairs" >"$work/jobs"
+    symbolic --states "$work/jobs" >"$work/states"
+    "$terms" "$4" "$work/observations" "$work/states"
+}
 
 if [ -n "$(get controls)" ]; then
     checks=${OPERAND_CHECKS:-$(build operand_checks)}
@@ -56,7 +66,22 @@ if [ -n "$(get controls)" ]; then
             "$reader" observations "$arm/observations.json" >"$work/observations"
         fi
     fi
-    "$py" -OB "$here/branch_operands_source.py" --observe-controls "$work"
+    terms=${BRANCH_TERMS:-$(build branch_terms)}
+    symbolic --expressions "$work/expressions" >"$work/symbols"
+    "$terms" mini "$work/features" >"$work/jobs"
+    symbolic --states "$work/jobs" >"$work/states"
+    "$terms" examples "$work/symbols" "$work/jobs" "$work/states" >"$work/examples"
+    if [ -f "$work/pins" ]; then
+        jq -Rc . "$work/pins" | jq -cs . >"$work/archive"
+    else
+        echo null >"$work/archive"
+    fi
+    if [ -f "$work/observations" ]; then
+        project "$MAKOTO_TEST_SAIL_SOURCE" "$MAKOTO_TEST_SAIL_SNAPSHOT" live probes >"$work/live"
+    else
+        echo null >"$work/live"
+    fi
+    jq -cs . "$work/examples" "$work/archive" "$work/live" >"$work/transcript"
     "$checks" controls "$work/transcript"
     exit 0
 fi
@@ -68,7 +93,10 @@ version=$("$(get lean-bin)/lean" --version)
 mkdir "$work/data"
 if [ -n "$(get sail)" ]; then
     "$reader" observations "$(get bundle)/arm64/observations.json" >"$work/observations"
-    "$py" -OB "$here/branch_operands_source.py" --project "$work"
+    terms=${BRANCH_TERMS:-$(build branch_terms)}
+    project "$(get sail)" "$(get snapshot)" fresh project >"$work/projection"
+    jq -acS '.[0]' "$work/projection" >"$work/generated"
+    jq -acS '.[1]' "$work/projection" >"$work/metadata"
     "$reader" source "$here" "$work/generated" >"$source"
     "$reader" metadata "$work/metadata" >"$work/data/inputs.json"
 else

@@ -7,6 +7,7 @@ use std::byte_writer::put;
 use std::byte_writer::number;
 use std::byte_writer::finish;
 
+#[derive(Copy)]
 struct Node {
     tag: usize,
     width: usize,
@@ -137,7 +138,7 @@ fn leaf(nodes: &[Node], id: usize, offset: usize) -> Option<usize> {
     None
 }
 
-fn visit(out: &mut Writer, seen: &mut [bool;256], nodes: &[Node], root: usize, fuel: usize)
+fn visit(out: &mut Writer, seen: &mut [u8;256], nodes: &[Node], root: usize, fuel: usize)
     -> Option<()> uses alloc decreases fuel
 {
     if fuel == 0 { return None; }
@@ -152,8 +153,8 @@ fn visit(out: &mut Writer, seen: &mut [bool;256], nodes: &[Node], root: usize, f
         visit(&mut out,&mut seen,&nodes,nodes[id].y,fuel-1)?;
     } else {
         let i = leaf(&nodes,id,position.offset)?;
-        if i >= 256 || seen[i] { return None; }
-        seen[i] = true;
+        if i >= 256 || seen[i] != 0 { return None; }
+        seen[i] = 1;
         put(&mut out,b"(.leaf ");
         number(&mut out,i as u64);
     }
@@ -166,11 +167,11 @@ pub fn reduction(doc: &[u8]) -> Option<Vec<u8>> {
     if nodes.len() == 0 { return None; }
     let root = nodes.len()-1;
     if root >= nodes.len() || nodes[root].width != 64 { return None; }
-    let mut seen = [false;256];
+    let mut seen = [0u8;256];
     let mut out = writer();
     visit(&mut out,&mut seen,&nodes,root,256)?;
     for i in 0usize..256 {
-        if !seen[i] { return None; }
+        if seen[i] == 0 { return None; }
     }
     let term = finish(out)?;
     if term.len() == 0 { return None; }

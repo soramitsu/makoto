@@ -1,10 +1,15 @@
 use std::little_endian::load64;
-use std::little_endian::load_uint;
 use std::little_endian::store32;
 use std::little_endian::store_uint;
 use std::bytes::copy;
 
-pub fn apply(totals: &mut [u128;7], row: &[u64;8]) -> u32 {
+fn amount(totals: &[u64;14], i: usize) -> u128
+    requires i < 7
+{
+    ((totals[2*i+1] as u128) << 64) | (totals[2*i] as u128)
+}
+
+pub fn apply(totals: &mut [u64;14], row: &[u64;8]) -> u32 {
     let scheduled = row[1] as u128;
     let collected = row[2] as u128;
     let waived = row[3] as u128;
@@ -16,46 +21,50 @@ pub fn apply(totals: &mut [u128;7], row: &[u64;8]) -> u32 {
         if count == 0 || waived != 0 || row[5] != row[4] || row[6] != row[2] ||
            (row[7]&15) != 11 { return 3; }
     } else { return 6; }
-    let delta = if row[0] == 0 { [1u128,scheduled,collected,waived,0,0,0] }
-                else { [0u128,0,0,0,1,count,collected] };
-    if totals[0] >= (u64::MAX as u128) && row[0] == 0 ||
-       totals[4] >= (u64::MAX as u128) && row[0] == 1 { return 4; }
-    let mut next = [0u128;7];
+    let delta = if row[0] == 0 { [1u64,row[1],row[2],row[3],0,0,0] }
+                else { [0u64,0,0,0,1,row[4],row[2]] };
+    if amount(&totals,0) >= (u64::MAX as u128) && row[0] == 0 ||
+       amount(&totals,4) >= (u64::MAX as u128) && row[0] == 1 { return 4; }
+    let mut next = [0u64;14];
     for j in 0usize..7usize {
-        if delta[j] > u128::MAX-totals[j] { return 5; }
-        next[j] = totals[j]+delta[j];
+        let x = amount(&totals,j);
+        let d = delta[j] as u128;
+        if d > u128::MAX-x { return 5; }
+        let value = x+d;
+        next[2*j] = (value & (u64::MAX as u128)) as u64;
+        next[2*j+1] = (value>>64) as u64;
     }
-    for j in 0usize..7usize { totals[j] = next[j]; }
+    for j in 0usize..14usize { totals[j] = next[j]; }
     0
 }
 
-pub fn publish(totals: &[u128;7]) -> Option<[u8;96]> {
-    if totals[0] > (u64::MAX as u128) || totals[4] > (u64::MAX as u128) { return None; }
+pub fn publish(totals: &[u64;14]) -> Option<[u8;96]> {
+    if totals[1] != 0 || totals[9] != 0 { return None; }
     let mut data = [0u8;96];
     let offsets = [0usize,8,24,40,56,64,80];
     for j in 0usize..7usize {
         let mut pos = offsets[j];
         if pos > 80 { return None; }
         if j != 0 && j != 4 {
-            let high = store_uint(&mut data,pos,8,totals[j]>>64);
+            let high = store_uint(&mut data,pos,8,amount(&totals,j)>>64);
             if !high { return None; }
             pos += 8;
         }
-        let low = store_uint(&mut data,pos,8,totals[j]);
+        let low = store_uint(&mut data,pos,8,amount(&totals,j));
         if !low { return None; }
     }
     Some(data)
 }
 
-pub fn run(rows: &[u8], start: &[u128;7], mismatch: bool) -> Option<Reply> {
+pub fn run(rows: &[u8], start: &[u64;14], mismatch: bool) -> Option<Reply> uses alloc {
     if rows.len()%50 != 0 { return None; }
     let n = rows.len()/50;
     let initial = publish(&start)?;
     if mismatch || n > 65535 {
         return Some(Reply { accepted:0, code:7, ledger:initial });
     }
-    let mut totals = [0u128;7];
-    for j in 0usize..7usize { totals[j] = start[j]; }
+    let mut totals = [0u64;14];
+    for j in 0usize..14usize { totals[j] = start[j]; }
     for i in 0usize..n {
         if i >= 65535 { return None; }
         let at = 50*i;
@@ -73,13 +82,14 @@ pub fn run(rows: &[u8], start: &[u128;7], mismatch: bool) -> Option<Reply> {
         }
     }
     if n > 65535 { return None; }
-    Some(Reply { accepted:n, code:0, ledger:publish(&totals)? })
+    let final_state = publish(&totals)?;
+    Some(Reply { accepted:n, code:0, ledger:final_state })
 }
 
 pub fn reference(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 176 || (data.len()-176)%50 != 0 { return None; }
-    let mut totals = [0u128;7];
-    for i in 0usize..7usize { totals[i] = load_uint(&data,16*i,16)?; }
+    let mut totals = [0u64;14];
+    for i in 0usize..14usize { totals[i] = load64(&data,8*i); }
     let n = (data.len()-176)/50;
     let mut mismatch = false;
     for i in 0usize..8usize {

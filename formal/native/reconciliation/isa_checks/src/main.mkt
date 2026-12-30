@@ -9,12 +9,25 @@ mod vectors;
 use std::file_args::read_argument;
 use std::file_args::path_argument;
 use std::bytes::equal;
-use std::bytes::copy;
 use std::json::count;
 use std::byte_writer::writer;
 use std::byte_writer::put;
 use std::byte_writer::number;
 use std::byte_writer::finish;
+
+fn observations(suite: &[u8], requests: bool) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    if equal(&suite,b"steps") {
+        let index = if requests { 0u8 } else { 1u8 };
+        return steps::column(index);
+    }
+    if equal(&suite,b"safety") { return safety::column(requests,1048576); }
+    if equal(&suite,b"architecture") { return architecture::column(requests,1048576); }
+    if equal(&suite,b"external") { return external::column(requests,1048576); }
+    if !equal(&suite,b"relocated") { return None; }
+    if !requests { return relocated::column(false,b""); }
+    let fixture = read_argument(3,65536)?;
+    relocated::column(true,&fixture)
+}
 
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
@@ -38,18 +51,7 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let requests = equal(&mode,b"requests");
     if !requests && !equal(&mode,b"check") { return None; }
     let suite = path_argument(2)?;
-    let column = if equal(&suite,b"steps") {
-        steps::column(if requests { 0u8 } else { 1u8 })?
-    } else if equal(&suite,b"safety") {
-        safety::column(requests,1048576)?
-    } else if equal(&suite,b"architecture") {
-        architecture::column(requests,1048576)?
-    } else if equal(&suite,b"external") {
-        external::column(requests,1048576)?
-    } else if equal(&suite,b"relocated") {
-        let fixture = if requests { read_argument(3,65536)? } else { copy(b"")? };
-        relocated::column(requests,&fixture)?
-    } else { return None; };
+    let column = observations(&suite,requests)?;
     let length = count(&column,0)?;
     if length == 0 { return None; }
     if requests { return Some(column); }

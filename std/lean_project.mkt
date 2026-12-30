@@ -16,6 +16,10 @@ fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
     match std::path::join(&root,&file) { Ok(p) => Some(p), Err(_) => None, }
 }
 
+fn local(file: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&file,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
 pub fn collect(root: &[u8], schedule: &[u8], generated: &[u8], limit: usize) -> Option<Vec<u8>> {
     if root.len() == 0 { return None; }
     let plan = checked(&schedule)?;
@@ -30,13 +34,11 @@ pub fn collect(root: &[u8], schedule: &[u8], generated: &[u8], limit: usize) -> 
         let name = string(&plan,rows[i].key)?;
         let file = path(&root,&name)?;
         let at = field(&replacements,0,&name);
-        let text = if at < replacements.len() {
+        if at < replacements.len() {
             if used >= edits.len() { return None; }
             used += 1;
-            string(&replacements,at)?
-        } else {
-            match std::file_snapshot::read(&file,limit) { Ok(data) => data, Err(_) => { return None; }, }
-        };
+        }
+        let text = if at < replacements.len() { string(&replacements,at)? } else { local(&file,limit)? };
         if text.len() > limit || !std::utf8::valid(&text) { return None; }
         add(&mut fields,&name,&text,true)?;
     }
@@ -87,14 +89,17 @@ pub fn reports(root: &[u8], sources: &[u8], limit: usize) -> Option<Vec<u8>> {
         let raw = observation(&root,&stem,b".version",limit)?;
         let text = std::byte_fields::trim_ascii(&raw);
         if text.start >= text.end || text.end > raw.len() { return None; }
-        if baseline.len() == 0 { baseline = std::bytes::copy(&raw[text.start..text.end])?; }
+        if baseline.len() == 0 {
+            let ok = std::bytes::append(&mut baseline,&raw[text.start..text.end]);
+            if !ok { return None; }
+        }
         if !std::bytes::equal(&baseline,&raw[text.start..text.end]) { return None; }
         let lines = observation(&root,&stem,b".checked",limit)?;
         let theorems = checked(&lines)?;
         let rows = std::json_value::array_offsets(&theorems,0)?;
         for j in 0usize..rows.len() {
             if j >= rows.len() { return None; }
-            string(&theorems,rows[j])?;
+            let theorem = string(&theorems,rows[j])?;
         }
         let mut row: Vec<u8> = vec_new();
         add(&mut row,b"lean",&baseline,true)?;

@@ -33,6 +33,7 @@ on:
       - 'formal/native/copy_loop/**'
       - 'formal/native/core_axioms.lean.inc'
       - 'formal/native/core_binding.py'
+      - 'formal/native/selfhost.sh'
       - 'formal/native/release/module_identity/**'
       - 'formal/native/core_controls/**'
       - 'formal/native/core_lrat.sh'
@@ -431,6 +432,7 @@ on:
       - 'formal/native/reconciliation/fixed_closure/**'
       - 'formal/native/reconciliation/ClosureVector*.lean'
       - 'formal/native/reconciliation/path_controls/**'
+      - 'formal/native/reconciliation/path_schedule/**'
       - 'formal/native/reconciliation/retail_kernel.sh'
       - 'formal/native/reconciliation/kernel_bundle/**'
       - 'formal/native/reconciliation/terminal_group/**'
@@ -700,6 +702,7 @@ on:
       - 'formal/native/reconciliation/vector_verify.sh'
       - 'formal/native/reconciliation/qualify_collected.py'
       - 'formal/native/reconciliation/vector_trials/**'
+      - 'formal/native/reconciliation/vector_evidence/**'
       - 'formal/native/reconciliation/adaptive_emulator.sh'
       - 'formal/native/reconciliation/closure_emulator.sh'
       - 'formal/native/reconciliation/vector_execution.sh'
@@ -755,7 +758,7 @@ on:
       - 'formal/native/reconciliation/branch_routes/**'
       - 'formal/native/reconciliation/profiled_branches/**'
       - 'formal/native/reconciliation/branch_operands.sh'
-      - 'formal/native/reconciliation/branch_operands_source.py'
+      - 'formal/native/reconciliation/branch_terms/**'
       - 'formal/native/reconciliation/branch_helpers.py'
       - 'formal/native/reconciliation/dispatch_planes/**'
       - 'formal/native/reconciliation/dispatch_tables/**'
@@ -869,6 +872,13 @@ jobs:
           python3 examples/norito/conformance/utf8.py
           python3 examples/norito/conformance/utf8.py --portable
           sh selfhost/maintainer/kernel-test.sh
+      - name: Compare both Makoto BLAKE3 reference builds with the archived bytes
+        run: |
+          export PATH=/usr/bin:/bin
+          probe=libraries/studies/host-callers/diagnostics/blake3.py
+          for compiler in makoto-seed makoto-checked; do
+            python3 -IB "$probe" --reference-only --seed "target/selfhost/$compiler"
+          done
       - name: Check the self-hosted integer optimizer and archived first hits
         run: |
           export PATH=/usr/bin:/bin
@@ -1361,6 +1371,12 @@ jobs:
           python-version: '3.13'
       - *proof_tools
       - *pinned_lean
+      - &observer_driver
+        name: Prepare the self-hosted package driver for the Makoto observers
+        run: |
+          driver="$RUNNER_TEMP/makoto-observer-driver"
+          sh formal/native/selfhost.sh --prepare snapshot "$driver"
+          echo "MAKOTO_DRIVER=$driver" >> "$GITHUB_ENV"
       - name: Derive execution from ordered rules 2 statements and check three faulty programs
         run: bash formal/lean/audit/S1/core_vc.sh --release --controls --jobs 2 --kamotsu target/release/kamotsu
       - name: Check the eleven integer carriers, interval endpoints and signed negation
@@ -1433,13 +1449,14 @@ jobs:
                          reconciliation/archive_mutations reconciliation/timed_closure reconciliation/closure_checks \
                          reconciliation/handler_checks reconciliation/image_fields \
                          reconciliation/vector_checks reconciliation/suffix_results reconciliation/vector_trials reconciliation/instruction_trials reconciliation/retail_link reconciliation/retail_schedule \
-                         reconciliation/vector_operands \
+                         reconciliation/vector_operands reconciliation/vector_evidence \
                          reconciliation/vector_paths reconciliation/sail_packets reconciliation/sail_results \
                          reconciliation/concrete_runs reconciliation/concrete_events reconciliation/concrete_abi reconciliation/packets \
                          reconciliation/grouped_reports reconciliation/grouped_project reconciliation/model_storage reconciliation/hidden_graph reconciliation/hidden_sources \
                          reconciliation/memory_helpers reconciliation/memory_archive reconciliation/memory_reports \
                          reconciliation/branch_tables reconciliation/branch_routes reconciliation/profiled_branches \
-                         reconciliation/branch_archive reconciliation/operand_checks reconciliation/reader_checks \
+                         reconciliation/branch_archive reconciliation/branch_terms reconciliation/path_schedule \
+                         reconciliation/operand_checks reconciliation/reader_checks \
                          reconciliation/compiler_inputs reconciliation/heap_guards reconciliation/heap_monitor reconciliation/heap_sources reconciliation/heap_capture reconciliation/heap_callback \
                          reconciliation/heap_trials reconciliation/heap_links \
                          reconciliation/decoder_controls reconciliation/regenerated_branches reconciliation/branch_readback \
@@ -2062,6 +2079,7 @@ jobs:
         run: |
           rustup toolchain install 1.94.1 --profile minimal
           cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit
+      - *observer_driver
       - name: Test the PE loader, runtime and attestation policy
         env:
           KAMOTSU: ${{ github.workspace }}/target/debug/kamotsu
@@ -2149,6 +2167,7 @@ jobs:
         with:
           name: windows-proofs-${{ matrix.arch }}-${{ github.run_attempt }}-${{ needs.windows-attest.result == 'success' && 'attested' || 'unsigned' }}
           path: target/windows-proofs
+      - *observer_driver
       - name: Build the Makoto schedule readers
         run: &windows_checker_build |
           sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev
@@ -2191,6 +2210,7 @@ jobs:
         with:
           python-version: '3.13'
       - *review_dependencies
+      - *observer_driver
       - name: Build the Makoto pair comparison reader
         run: *windows_checker_build
       - name: Recheck the Windows exports and compare the linked proofs

@@ -1,0 +1,50 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_order::sorted_ascii;
+use std::json_string::encode_ascii;
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&path,16777216) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+// Keep the production serializer independent of the qualification
+// fixture. Emit the policy keys directly in lexical order and never
+// derive a filesystem path from a field in a supplied manifest.
+pub fn digest(root: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"policies\":{");
+    let names = b"console crypto echo files gate tls";
+    let mut cursor = 0usize;
+    while cursor < names.len()
+        decreases names.len()-cursor
+    {
+        let part = std::byte_fields::word(&names,cursor)?;
+        if part.start >= part.end || part.end > names.len() { return None; }
+        let path = std::template::render_one(b"policies/@0@.toml",&names[part.start..part.end])?;
+        let policy = read(&root,&path)?;
+        let text = encode_ascii(&policy)?;
+        if cursor > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&names[part.start..part.end]);
+        put(&mut out,b"\":");
+        put(&mut out,&text);
+        cursor = part.next;
+    }
+    let one = read(&root,b"signatures.json")?;
+    let two = read(&root,b"provider-signatures.json")?;
+    let first = sorted_ascii(&one)?;
+    let second = sorted_ascii(&two)?;
+    put(&mut out,b"},\"reviews\":[");
+    put(&mut out,&first);
+    put(&mut out,b",");
+    put(&mut out,&second);
+    put(&mut out,b"],\"schema\":\"makoto.windows.delegated-review.v1\"}");
+    let scope = finish(out)?;
+    let hash = std::sha256::hex(&scope);
+    let pin = std::bytes::concat(b"sha256:",&hash)?;
+    if pin.len() != 71 { return None; }
+    Some(pin)
+}

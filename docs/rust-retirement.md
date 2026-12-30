@@ -15,6 +15,7 @@ independent reference before deleting the implementation that supplied it.
 | `crc16_kernel.rs` and `crc64_kernel.rs` | [Kernel tests](../crates/makoto-cgen/tests/kernel_tests.mkt) | Original independent bitwise C references, native and portable, optimized and sanitized |
 | Codecs `reference.rs` | [Independent Makoto reference](../selfhost/maintainer/codecs.mkt) and [consumer](../libraries/conformance/codecs/src/main.mkt) | All six records match the original 6,026 bytes |
 | Hashes `reference.rs` | [Makoto drivers](../selfhost/maintainer/hashes) and [independent vectors](../libraries/conformance/hashes/reference.txt) | All 88 records match the original 28,814 bytes |
+| Host study `blake3_reference.rs` | [One-shot Makoto reference](../libraries/studies/host-callers/diagnostics/blake3_reference.mkt) and [archived outputs](../libraries/studies/host-callers/diagnostics/blake3_vectors.txt) | 48 records and 18,867 bytes in both compiler modes under sanitizers. Changed, missing, duplicate and relabeled records were refused. The separate interpreter study remains open. |
 | Benchmark `wide_division.rs` | [Makoto driver](../crates/makoto-cgen/benchmarks/wide_division.mkt) and [launcher](../crates/makoto-cgen/benchmarks/wide_division.py) | 28,672 operand pairs, both result sums, 378 timed samples, 5,652,480 signed and unsigned sanitizer cases |
 | Windows `byte_order.rs` | [Makoto control](../formal/native/windows/byte_order.mkt) and [instruction shim](../formal/native/windows/byte_order.c) | 196,608 cases per architecture, high-bit clearing and refusal of the unbound identity function |
 | Service JSON `reference.rs` | [Generic reference](../scripts/services-json/reference.mkt) and [client](../scripts/services-json/client.mkt) | 1,259 documents, 806 parser acceptances and 453 refusals, all 266 historical writer differences preserved |
@@ -48,7 +49,8 @@ independent reference before deleting the implementation that supplied it.
 Both standalone conformance workspaces, the service manifest template
 and their lockfiles were removed.
 The [bootstrap job](../.github/workflows/kamotsu-package-tests.yml) runs the
-payment and UTF-8 checks, all 12 kernel builds, the wide division benchmark
+payment and UTF-8 checks, all 12 kernel builds, the BLAKE3 reference in
+both compiler modes, the wide division benchmark
 and the byte order control. It also runs both service references' unit tests,
 the response checks, the full generic corpus, Norito conformance and the
 scalar, dense frame, literal and typed benchmarks. It checks the map, public
@@ -70,6 +72,9 @@ library sources needed for the last two commands.
 ```sh
 py=$(command -v python3.12)
 export PATH=/usr/bin:/bin
+study=libraries/studies/host-callers/diagnostics
+"$py" -B "$study/blake3.py" --reference-only --seed target/selfhost/makoto-seed
+"$py" -B "$study/blake3.py" --reference-only --seed target/selfhost/makoto-checked
 python3 -B crates/makoto-cgen/benchmarks/settlement/run.py
 python3 -B examples/norito/conformance/utf8.py
 python3 -B examples/norito/conformance/utf8.py --portable
@@ -377,8 +382,57 @@ specific to their original builds.
 The historical patches remain as records of the original studies.
 Neither bridge had an exclusive Cargo dependency.
 
+### Extrema and radial probes
+
+The [bootstrap job](../.github/workflows/kamotsu-package-tests.yml) runs both
+checks with the seed. The two retired benchmark targets no longer appear
+in the Learn manifest. The [open extrema study](learn-extrema-open.md)
+still uses its own example and benchmark.
+
+```sh
+export PATH=/usr/bin:/bin
+sh selfhost/learn/extrema/check.sh target/selfhost/makoto-seed
+sh selfhost/learn/radial/check.sh target/selfhost/makoto-seed
+```
+
 ### Arbitrary-precision benchmark
 
+The [launcher](../examples/learn-minimize/scaling/minimize_big.sh) uses the
+seed to build the [planner](../crates/makoto-learn/examples/minimize_big/plan.mkt)
+and trial worker. Each worker runs one search. The [documented commands](learn-minimize.md#reproduce-these-tables)
+and the bootstrap job use the Makoto programs.
+
+```sh
+export PATH=/usr/bin:/bin
+export MAKOTO_SEED="$PWD/target/selfhost/makoto-seed"
+scale=examples/learn-minimize/scaling
+sh "$scale/big/check.sh"
+sh "$scale/big/report/check.sh"
+```
+
+The live check compared the first 12 CSV fields for nine 8-bit quadratic
+trials, 20 guide runs at 64 bits and three 1,024-bit searches over pools
+of 2,000 rows. The last field records elapsed time. A separate trace
+checked all six methods at two widths. An unknown method produced an
+error and no CSV. Both the planner and worker tests passed with address
+and undefined behavior sanitizers. To repeat the sanitizer checks, run
+the following with the same seed.
+
+```sh
+(
+    set -eu
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    for mode in tests plan-tests
+    do
+        SANITIZE=1 sh selfhost/learn/big/build.sh "$MAKOTO_SEED" "$work/$mode" "$mode"
+        "$work/$mode"
+    done
+)
+```
+
+The offline check covered the published grids of 18,648 trials, 7,104
+guide runs and 1,872 pool runs. All 1,776 shared model results agreed.
 The [report reader](../examples/learn-minimize/scaling/big/report/src/main.mkt)
 now builds from the seed. Run
 `sh examples/learn-minimize/scaling/big/report/check.sh` to compare the
@@ -503,10 +557,18 @@ seed lacks directory-relative operations, so this build alone uses a
 once. The example's source digest is distinct from Kamotsu's checked
 model identity. Its runs cannot qualify a package release.
 
+A second [candidate driver](../selfhost/learn/big/checked_candidates.mkt)
+checks every row and measurement against its declared range. Its
+[tests](../selfhost/learn/big/checked_candidate_tests.mkt) also cover the
+[JSON input reader](../selfhost/learn/big/inputs.mkt). A separate
+[trace reader](../selfhost/learn/inspect/main.mkt) prints saved searches.
+Neither has a caller outside the launcher checks. Merge them with the
+session driver and the standalone inspector, keeping their refusal cases.
+
 ## Remaining inventory
 
-Starting from 1,236 Rust sources, 56 verified removals and two new formal
-observers leave 1,182 to retire. The inline map reference is separate
+Starting from 1,236 Rust sources, 57 verified removals and two new formal
+observers leave 1,181 to retire. The inline map reference is separate
 from this file count. The merge at `d7023caf` brought in
 `validator_nested.rs` and `validator_service.rs` under `formal/lean/audit/S1`.
 There are also 57 Rust templates and fragments, including the two
@@ -517,7 +579,7 @@ untracked files and exclude deleted paths and ignored build artifacts.
 | --- | ---: | ---: | --- |
 | `crates/` | 1,068 | 10 | Compiler, package commands, proof tools, tests, benchmarks and emitters |
 | `formal/` | 76 | 47 | Lean observers, search tools and platform qualification |
-| `libraries/` | 38 | 0 | Host caller and configuration studies |
+| `libraries/` | 37 | 0 | Host caller and configuration studies |
 | `examples/` | 0 | 0 | Archived policy patches and separate Kamotsu report launchers remain |
 
 There are 15 files named `Cargo.toml` and two named `Cargo.lock`. Also account
@@ -547,6 +609,13 @@ done | awk -F/ '
 
 ## Next ports and completion criteria
 
+The [BLAKE3 host study](../libraries/studies/host-callers/diagnostics/README.md)
+can now check streaming output and counter behavior with
+`sh selfhost/maintainer/vectors.sh --blake3-stream "$BLAKE3_PACKAGE"`.
+The Makoto reference replaces the vector generator. Keep the separate
+interpreter driver until its step counts, held checks, unknowns and
+per-goal proof controls can be reproduced from the checked program.
+
 1. Port [sequence candidates](../crates/kamotsu/src/commands/learn/dynamic/sequence.rs)
    for [`samples::energy`](../examples/learn-shapes/src/samples.mkt).
    Keep the original rows and indices for calls and replay, including
@@ -562,6 +631,9 @@ done | awk -F/ '
    and [Rust library](../crates/makoto-learn/src/minimize/big.rs). Compare
    the [command tests](../crates/kamotsu/tests/learn/minimize.rs), diagnostics
    and reports before switching those callers and retiring the library.
+   Preserve the [library cases](../crates/makoto-learn/src/minimize/big/tests.rs),
+   including unbounded intervals, signed thresholds, original pool indices
+   and refusal of invalid inputs even when the search never queries them.
 2. Retire standalone example drivers, service comparisons and host studies.
    Keep independent oracles for results, errors and wire formats. Replace
    each caller and remove its build inputs with the corresponding port.

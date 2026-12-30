@@ -6,7 +6,7 @@ counterexample formula from the linked words. Read the original evidence
 only as data. This does not execute Sail semantics or model hardware faults.
 """
 import argparse
-from collections import Counter
+from functools import cache
 from hashlib import sha256
 from importlib.metadata import version
 import json
@@ -269,8 +269,6 @@ SPELLINGS = {
     146: "cmhi", 665: "ldr", 691: "msub", 763: "uaddlv", 766: "uaddw uaddw2",
     782: "udiv", 844: "umaxv", 1010: "tbz", 1022: "mov umov",
 }
-BASE_SHA = "fd821c10dc096e4c4e5191f57aae5c73c6c90a686d7173509657b7f7dd379ee7"
-VSET = {258: ("bsl", 25, 64), 260: ("bsl", 19, 64), 278: ("uaddlv", 5, 16)}
 
 
 def operand_observations(request):
@@ -313,40 +311,42 @@ def operand_observations(request):
                 observations=[observe(effect) for ops in effects.values() for effect in ops])
 
 
+EVIDENCE = "reconciliation/vector_evidence"
+
+
+def evidence(mode, *inputs):
+    return json.loads(core_binding.run_checker(EVIDENCE, [mode], map(core_binding.encoded, inputs)))
+
+
+@cache
+def instruction_plan():
+    return evidence("plan")
+
+
+def check_regions(effects):
+    sizes = {name: len(ops) for name, ops in effects.items()}
+    check(sizes == instruction_plan()["regions"], "incomplete instruction evidence")
+
+
 def encodings(path, effects):
-    source = core_binding.read_regular(path, 3*1024*1024, "invalid Sail file")
-    base = core_binding.read_regular(path.with_name("v8_base.sail"), 8*1024*1024, "invalid base")
-    check(sha256(source).hexdigest() == cross.SAIL_SHA256 and sha256(base).hexdigest() == BASE_SHA,
-          "unexpected Arm model")
-    counts, overlaps = Counter(), Counter()
-    found = {}
-    for name, ops in effects.items():
-        decoded = cross.sail_decode(source, "vector", ops, SPELLINGS)
-        for i, (effect, (matches, fields)) in enumerate(zip(ops, decoded, strict=True)):
-            ids = tuple(matches)
-            tag = ids[0]
-            if tag == 205:
-                cross.compare_ext(effect, fields)
-            if tag in (88, 763):
-                check(name == "batch" and fields["Q"] == 0, "unexpected destination width")
-                if tag == 763:
-                    check(fields["size"] == 0 and fields["U"] == 1, "wrong byte sum")
-                found[i] = effect.ins.mnemonic, fields["Rd"], 64 if tag == 88 else 16
-            counts[tag] += 1
-            if len(ids) > 1:
-                overlaps[str(ids)] += 1
-    check(found == VSET and counts.total() == 1949 and counts[205] == 16, "incomplete Sail checks")
-    return dict(commit=cross.SAIL_COMMIT, sha256=cross.SAIL_SHA256, base_sha256=BASE_SHA,
-                masks=dict(counts), overlaps=dict(overlaps), v_set=found)
+    source = core_binding.run_checker(EVIDENCE, ["model", path, path.with_name("v8_base.sail")], [])
+    check_regions(effects)
+    ops = [*effects["batch"], *effects["scalar"]]
+    decoded = cross.sail_decode(source, "vector", ops, SPELLINGS)
+    positions, result = evidence("masks", [[op.ins.mnemonic for op in ops], decoded])
+    for index in positions:
+        cross.compare_ext(ops[index], decoded[index][1])
+    return result
 
 
 def compare(model, name, index, effect, pending):
     raw = bytes(effect.ins.bytes)
     state = State
-    if name == "batch" and index in VSET:
+    v_set = instruction_plan()["v_set"]
+    if name == "batch" and str(index) in v_set:
         # The pinned p-code leaves high bits unchanged. Require this
         # discrepancy and isolate it to the untouched upper part of Qd.
-        _, reg, width = VSET[index]
+        _, reg, width = v_set[str(index)]
         key = f"q{reg}"
         original, = State(model, effect.ins.address).execute(model.translate(raw, effect.ins.address))
         check(set(original.reg) == {key} and not original.trace, "unexpected partial write")
@@ -362,27 +362,21 @@ def compare(model, name, index, effect, pending):
 
 
 def certify(effects, proof, cadical):
+    check_regions(effects)
     model = Model()
     if cadical:
         proof.mkdir()
     check(proof.is_dir() and not proof.is_symlink(), "invalid proof directory")
-    results, certificates = {}, {}
-    for name, ops in effects.items():
-        stats, pending = Counter(), []
-        for index, effect in enumerate(ops):
-            n, k, helpers = compare(model, name, index, effect, pending)
-            stats.update(words=1, pcode=n, local_paths=k, helpers=helpers)
-            if len(pending) == 32 or index+1 == len(ops):
-                label = f"{name}-{index+1-len(pending)}-{index}"
-                problem = sl.dimacs(z.Or(*pending), "vector")
-                certificates[label] = core_binding.certify(problem, proof/label, cadical, 600)
-                pending.clear()
-        results[name] = dict(stats)
-    core_binding.inventory(proof, set(certificates))
-    check(len(certificates) == 62 and results["batch"]["helpers"] == 3
-          and results["scalar"]["helpers"] == 16, "incomplete instruction evidence")
-    return dict(language=sl.LANGUAGE, sla=sl.SLA, pspec=sl.PSPEC, regions=results,
-                certificates=certificates, explicit_v_set=VSET)
+    costs, receipts = [], []
+    for name, first, stop, label in instruction_plan()["jobs"]:
+        pending = []
+        for index in range(first, stop):
+            costs.append(compare(model, name, index, effects[name][index], pending))
+        check(len(pending) == stop-first, "incomplete instruction comparison")
+        problem = sl.dimacs(z.Or(*pending), "vector")
+        receipts.append([label, core_binding.certify(problem, proof/label, cadical, 600)])
+    core_binding.inventory(proof, {label for label, _ in receipts})
+    return evidence("report", [[sl.LANGUAGE, sl.SLA, sl.PSPEC], costs, receipts])
 
 
 def emulate(bodies, effects):

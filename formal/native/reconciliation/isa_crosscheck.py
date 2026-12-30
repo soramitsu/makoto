@@ -232,13 +232,6 @@ def control_words():
 class StepReader:
     """Execute native requests against the actual independent readers."""
 
-    def __init__(self):
-        if __package__:
-            from . import isa_crosscheck_paths as paths
-        else:
-            import isa_crosscheck_paths as paths
-        self.paths = paths
-
     def observe(self, command, *args):
         from tempfile import TemporaryDirectory
 
@@ -251,12 +244,12 @@ class StepReader:
             sym = symbolic
             proof = sym.proof
             before = (proof.invariant(head, proof.D, proof.I) if head else
-                      sym.cpu.CPU(proof.LENS, proof.S, proof.ROW, None, self.paths.FRAME))
+                      sym.cpu.CPU(proof.LENS, proof.S, proof.ROW, None, symbolic.FRAME))
             before.x.update({j: sym.variable(j) for j in scalar})
             before.v.update({j: sym.variable(f"vec{j}", 128) for j in vector})
             if pointer:
                 before.x[8] = sym.cpu.Address("data", 0)
-            effect, = decode(struct.pack("<I", tested), self.paths.ENTRY + 4*pc)
+            effect, = decode(struct.pack("<I", tested), BASE + REGIONS["batch"][0] + 4*pc)
             sym.equivalent(before, pc, word, effect)
             return
         if command == "image":
@@ -273,24 +266,24 @@ class StepReader:
             state.out[args[1]] = symbolic.variable("unrecorded")
             return list(state.memory_state(prior))
         if command == "extend":
-            return self.paths.path_bits(z.SignExt(args[1], const(args[0], 8)))
+            return symbolic.path_bits(z.SignExt(args[1], const(args[0], 8)))
         if command == "shift":
-            return self.paths.path_bits(const(args[0], 8) << args[1])
+            return symbolic.path_bits(const(args[0], 8) << args[1])
         if command == "symbolic_shift":
-            return self.paths.path_bits(const(1, 8) << z.BitVec("unknown_width", 8))
+            return symbolic.path_bits(const(1, 8) << z.BitVec("unknown_width", 8))
         if command == "selector":
             count, invert = args
             kinds = [z.BitVec(f"byte_{i}", 8) for i in range(257)]
             terms = [z.If(a == b, const(0), const(1)) for a, b in zip(kinds, kinds[1:])]
             if invert:
                 terms[-1] = z.If(kinds[-2] == kinds[-1], const(1), const(0))
-            return self.paths.selector(z.Sum(*terms[:count]), kinds)
+            return symbolic.selector(z.Sum(*terms[:count]), kinds)
         if command == "proof":
             with TemporaryDirectory() as folder:
                 directory = Path(folder)
-                (directory / "problem.cnf").write_bytes(self.paths.dimacs(z.BoolVal(False)))
+                (directory / "problem.cnf").write_bytes(symbolic.dimacs(z.BoolVal(False)))
                 (directory / "refutation.lrat").write_bytes(args[1].encode())
-                return self.paths.certify(z.BoolVal(args[0]), directory, None, 1)
+                return symbolic.certify(z.BoolVal(args[0]), directory, None, 1)
         raise ValueError("unknown step request")
 
 
@@ -427,10 +420,28 @@ if __name__ == "__main__":
     mode.add_argument("--image", type=Path)
     suites = ("steps", "safety", "architecture", "external", "relocated")
     mode.add_argument("--controls", choices=("all", *suites),
-                      help="run standalone checks on synthetic inputs with a current Kamotsu")
+                      help="run standalone checks on synthetic inputs with self-hosted Makoto")
     parser.add_argument("--mutations", action="store_true")
     parser.add_argument("--safety", action="store_true", help="check batch access, ABI and address spans")
+    parser.add_argument("--paths", action="store_true", help="replay the independent batch paths")
+    parser.add_argument("--proof", type=Path, help="existing replay directory, or new with --cadical")
+    parser.add_argument("--cadical", type=Path, help="trusted prover for new path evidence")
+    parser.add_argument("--timeout", type=int, help="per-goal timeout in seconds, default 600")
     options = parser.parse_args()
+    if options.paths:
+        if not options.image or not options.proof or options.safety or options.mutations:
+            parser.error("--paths requires --image and --proof and excludes --safety and --mutations")
+        timeout = 600 if options.timeout is None else options.timeout
+        check(0 < timeout <= 3600, "invalid timeout")
+        image_hash, bodies = image(options.image)
+        entry = BASE + REGIONS["batch"][0]
+        operations = decode(bodies["batch"], entry)
+        report = symbolic.replay_paths(operations, entry, options.proof, options.cadical, timeout)
+        print(json.dumps(dict(report, image_sha256=image_hash,
+                              batch_sha256=sha256(bodies["batch"]).hexdigest()), indent=2))
+        sys.exit(0)
+    if options.proof or options.cadical or options.timeout is not None:
+        parser.error("--proof, --cadical and --timeout require --paths")
     if options.safety and not options.image:
         parser.error("--safety requires --image")
     if options.controls:

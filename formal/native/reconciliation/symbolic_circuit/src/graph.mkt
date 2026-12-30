@@ -11,17 +11,67 @@ use gates::gate;
 use gates::select_bit;
 use arithmetic::Word;
 
-fn push(bits: &mut Vec<i64>, value: i64) -> Option<()> uses alloc {
+fn push(bits: &mut Vec<u64>, value: i64) -> Option<()> uses alloc {
     if value == 0 || value == i64::MIN || bits.len() >= 4096 { return None; }
     let room = vec_try_reserve(&mut bits,1);
     if !room { return None; }
-    vec_push(&mut bits,value);
+    vec_push(&mut bits,value as% u64);
     Some(())
 }
 
-fn append(out: &mut Vec<i64>, word: &[i64]) -> Option<()> uses alloc {
-    for i in 0usize..word.len() { push(&mut out,word[i])?; }
+fn append(out: &mut Vec<u64>, word: &[u64]) -> Option<()> uses alloc {
+    for i in 0usize..word.len() { push(&mut out,word[i] as% i64)?; }
     Some(())
+}
+
+
+// All earlier words share one literal buffer. Neither the original sort
+// nor the distinction between literals and computed words can be inferred
+// from these bits alone.
+struct Words {
+    rows: Vec<[usize;4]>,
+    bits: Vec<u64>,
+}
+
+fn save(words: &mut Words, word: &Word) -> Option<()> uses alloc {
+    let start = words.bits.len();
+    for i in 0usize..word.bits.len() {
+        let room = vec_try_reserve(&mut words.bits,1);
+        if !room || i >= word.bits.len() { return None; }
+        vec_push(&mut words.bits,word.bits[i]);
+    }
+    let tag = if word.literal { 1usize } else { 0usize };
+    let sort = if word.boolean { 1usize } else { 0usize };
+    let span = [start,words.bits.len(),tag,sort];
+    let extra = vec_try_reserve(&mut words.rows,1);
+    if !extra { return None; }
+    vec_push(&mut words.rows,span);
+    Some(())
+}
+
+fn boolean_at(words: &Words, index: usize) -> Option<bool> {
+    if index >= words.rows.len() { return None; }
+    let row = words.rows[index];
+    Some(row[3] == 1)
+}
+
+fn constant_at(words: &Words, index: usize) -> Option<bool> {
+    if index >= words.rows.len() { return None; }
+    let row = words.rows[index];
+    Some(row[2] == 1)
+}
+
+fn read(words: &Words, index: usize) -> Option<Vec<u64>> uses alloc {
+    if index >= words.rows.len() { return None; }
+    let row = words.rows[index];
+    if row[0] >= row[1] || row[1] > words.bits.len() { return None; }
+    let mut bits: Vec<u64> = vec_new();
+    for i in row[0]..row[1] {
+        if i >= words.bits.len() { return None; }
+        let value = words.bits[i] as% i64;
+        push(&mut bits,value)?;
+    }
+    Some(bits)
 }
 
 fn operand(doc: &[u8], pos: usize, bound: usize) -> Option<usize> uses alloc {
@@ -30,9 +80,9 @@ fn operand(doc: &[u8], pos: usize, bound: usize) -> Option<usize> uses alloc {
     Some(raw as usize)
 }
 
-fn literal(doc: &[u8], pos: usize) -> Option<Vec<i64>> uses alloc {
+fn literal(doc: &[u8], pos: usize) -> Option<Vec<u64>> uses alloc {
     let text = string(&doc,pos)?;
-    let mut out: Vec<i64> = vec_new();
+    let mut out: Vec<u64> = vec_new();
     for j in 0usize..text.len() {
         if j >= text.len() { return None; }
         if text[j] == 49 { push(&mut out,1)?; }
@@ -42,19 +92,21 @@ fn literal(doc: &[u8], pos: usize) -> Option<Vec<i64>> uses alloc {
     Some(out)
 }
 
-fn bit(word: &Word) -> Option<i64> {
-    if !word.boolean || word.bits.len() != 1 { return None; }
-    Some(word.bits[0])
+fn bit(word: &[u64], boolean: bool) -> Option<i64> {
+    if !boolean || word.len() != 1 { return None; }
+    Some(word[0] as% i64)
 }
 
-fn reduce(c: &mut Network, words: &[Word], doc: &[u8], refs: &[usize], invert: bool)
+fn reduce(c: &mut Network, words: &Words, doc: &[u8], refs: &[usize], invert: bool)
     -> Option<i64> uses alloc
 {
     let mut v = 1i64;
     for i in 0usize..refs.len() {
-        let at = operand(&doc,refs[i],words.len())?;
-        if at >= words.len() { return None; }
-        let x = bit(&words[at])?;
+        let at = operand(&doc,refs[i],words.rows.len())?;
+        if at >= words.rows.len() { return None; }
+        let w: Vec<u64> = read(&words,at)?;
+        let prop = boolean_at(&words,at)?;
+        let x = bit(&w,prop)?;
         if x == i64::MIN { return None; }
         v = gate(&mut c,v,if invert { -x } else { x },false)?;
     }
@@ -64,11 +116,11 @@ fn reduce(c: &mut Network, words: &[Word], doc: &[u8], refs: &[usize], invert: b
 
 // Evaluate the constant distance from the original literal node only.
 // Large distances saturate at the operand width without a host-width cast.
-fn distance(word: &Word) -> Option<usize> uses io {
-    if !word.literal || word.boolean { eprint_bytes(b"nonconstant shift\n"); return None; }
+fn distance(word: &[u64], constant: bool) -> Option<usize> uses io {
+    if !constant { eprint_bytes(b"nonconstant shift\n"); return None; }
     let mut n = 0usize;
-    for j in 0usize..word.bits.len() {
-        if word.bits[j] == 1 {
+    for j in 0usize..word.len() {
+        if word[j] == 1 {
             if j >= 12 { return Some(4096); }
             let powers = [1usize,2,4,8,16,32,64,128,256,512,1024,2048];
             n = n | powers[j];
@@ -77,59 +129,62 @@ fn distance(word: &Word) -> Option<usize> uses io {
     Some(n)
 }
 
-fn shifted(x: &[i64], shift: usize, left: bool) -> Option<Vec<i64>> uses alloc {
-    let mut out: Vec<i64> = vec_new();
+fn shifted(x: &[u64], shift: usize, left: bool) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
     let n = x.len();
     for i in 0usize..n {
         if i >= n || n > x.len() { return None; }
         if left {
             if i < shift { push(&mut out,-1)?; }
-            else { push(&mut out,x[i-shift])?; }
+            else { push(&mut out,x[i-shift] as% i64)?; }
         } else {
             if shift >= n-i { push(&mut out,-1)?; }
-            else { push(&mut out,x[i+shift])?; }
+            else { push(&mut out,x[i+shift] as% i64)?; }
         }
     }
     Some(out)
 }
 
-fn unary(doc: &[u8], row: &[usize], name: &[u8], x: &Word, boolean: bool, profile: u8)
-    -> Option<Vec<i64>> uses alloc
+fn unary(doc: &[u8], row: &[usize], name: &[u8], x: &[u64], x_bool: bool, boolean: bool, profile: u8)
+    -> Option<Vec<u64>> uses alloc
 {
-    let mut out: Vec<i64> = vec_new();
+    let mut out: Vec<u64> = vec_new();
     if equal(&name,b"not") || equal(&name,b"bvnot") {
-        if row.len() != 3 || boolean != x.boolean || equal(&name,b"not") != boolean { return None; }
-        for i in 0usize..x.bits.len() {
-            let v = x.bits[i];
+        if row.len() != 3 || boolean != x_bool || equal(&name,b"not") != boolean { return None; }
+        for i in 0usize..x.len() {
+            let v = x[i] as% i64;
             if v == i64::MIN { return None; }
             push(&mut out,-v)?;
         }
         return Some(out);
     }
-    if x.boolean || boolean || x.bits.len() == 0 || row.len() < 4 { return None; }
+    if x_bool || boolean || x.len() == 0 || row.len() < 4 { return None; }
     if equal(&name,b"extract") {
         if row.len() != 5 { return None; }
-        let hi = operand(&doc,row[3],x.bits.len())?;
-        let lo = operand(&doc,row[4],x.bits.len())?;
-        if lo > hi || hi >= x.bits.len() { return None; }
-        append(&mut out,&x.bits[lo..hi+1])?;
+        let hi = operand(&doc,row[3],x.len())?;
+        let lo = operand(&doc,row[4],x.len())?;
+        if lo > hi || hi >= x.len() { return None; }
+        for i in lo..hi+1 {
+            if i >= x.len() { return None; }
+            push(&mut out,x[i] as% i64)?;
+        }
     } else {
         if row.len() != 4 { return None; }
         let n = operand(&doc,row[3],4097)?;
         if equal(&name,b"repeat") && profile >= 2 {
-            for i in 0usize..n { append(&mut out,&x.bits)?; }
+            for i in 0usize..n { append(&mut out,&x)?; }
         } else {
             let sign = profile >= 1 && equal(&name,b"sign_extend");
             if !sign && !equal(&name,b"zero_extend") { return None; }
-            let extra = if sign { x.bits[x.bits.len()-1] } else { -1i64 };
-            append(&mut out,&x.bits)?;
+            let extra = if sign { x[x.len()-1] as% i64 } else { -1i64 };
+            append(&mut out,&x)?;
             for i in 0usize..n { push(&mut out,extra)?; }
         }
     }
     Some(out)
 }
 
-fn identical(a: &[i64], b: &[i64]) -> bool {
+fn identical(a: &[u64], b: &[u64]) -> bool {
     if a.len() != b.len() { return false; }
     for i in 0usize..a.len() {
         if i >= b.len() || a[i] != b[i] { return false; }
@@ -137,25 +192,32 @@ fn identical(a: &[i64], b: &[i64]) -> bool {
     true
 }
 
+#[derive(Copy)]
+struct Quotient { left: usize, right: usize, value: usize }
+
 // Congruence only. Share the 64 unconstrained output bits precisely
 // when both ordered sequences of input bits agree. The calling model
 // retains responsibility for the zero-divisor guard.
-fn quotient(c: &mut Network, memo: &mut Vec<[usize;3]>, words: &[Word],
-            left: usize, right: usize) -> Option<Vec<i64>> uses alloc {
-    if left >= words.len() || right >= words.len() || words[left].boolean ||
-       words[right].boolean || words[left].bits.len() != 64 || words[right].bits.len() != 64 {
-        return None;
-    }
-    let mut out: Vec<i64> = vec_new();
+fn quotient(c: &mut Network, memo: &mut Vec<Quotient>, words: &Words,
+            left: usize, right: usize) -> Option<Vec<u64>> uses alloc {
+    let x: Vec<u64> = read(&words,left)?;
+    let y: Vec<u64> = read(&words,right)?;
+    let x_bool = boolean_at(&words,left)?;
+    let y_bool = boolean_at(&words,right)?;
+    if x_bool || y_bool || x.len() != 64 || y.len() != 64 { return None; }
+    let mut out: Vec<u64> = vec_new();
     for i in 0usize..memo.len() {
-        if i >= memo.len() || left >= words.len() || right >= words.len() { return None; }
+        if i >= memo.len() || left >= words.rows.len() || right >= words.rows.len() { return None; }
         let item = memo[i];
-        let a = item[0];
-        let b = item[1];
-        let d = item[2];
-        if a >= words.len() || b >= words.len() || d >= words.len() { return None; }
-        if identical(&words[a].bits,&words[left].bits) && identical(&words[b].bits,&words[right].bits) {
-            append(&mut out,&words[d].bits)?;
+        let a = item.left;
+        let b = item.right;
+        let d = item.value;
+        if a >= words.rows.len() || b >= words.rows.len() || d >= words.rows.len() { return None; }
+        let u: Vec<u64> = read(&words,a)?;
+        let v: Vec<u64> = read(&words,b)?;
+        if identical(&u,&x) && identical(&v,&y) {
+            let found: Vec<u64> = read(&words,d)?;
+            append(&mut out,&found)?;
             return Some(out);
         }
     }
@@ -165,13 +227,13 @@ fn quotient(c: &mut Network, memo: &mut Vec<[usize;3]>, words: &[Word],
     }
     let room = vec_try_reserve(&mut memo,1);
     if !room { return None; }
-    vec_push(&mut memo,[left,right,words.len()]);
+    vec_push(&mut memo,Quotient { left:left, right:right, value:words.rows.len() });
     Some(out)
 }
 
-fn operation(c: &mut Network, memo: &mut Vec<[usize;3]>, doc: &[u8], row: &[usize], name: &[u8],
-             words: &[Word], boolean: bool, profile: u8) -> Option<Vec<i64>> uses alloc,io {
-    let mut out: Vec<i64> = vec_new();
+fn operation(c: &mut Network, memo: &mut Vec<Quotient>, doc: &[u8], row: &[usize], name: &[u8],
+             words: &Words, boolean: bool, profile: u8) -> Option<Vec<u64>> uses alloc,io {
+    let mut out: Vec<u64> = vec_new();
     if row.len() < 2 { return None; }
     if equal(&name,b"and") || equal(&name,b"or") {
         if !boolean { return None; }
@@ -180,34 +242,37 @@ fn operation(c: &mut Network, memo: &mut Vec<[usize;3]>, doc: &[u8], row: &[usiz
         return Some(out);
     }
     if row.len() < 3 { return None; }
-    let a = operand(&doc,row[2],words.len())?;
-    if a >= words.len() { return None; }
+    let a = operand(&doc,row[2],words.rows.len())?;
+    let x: Vec<u64> = read(&words,a)?;
+    let x_bool = boolean_at(&words,a)?;
     if equal(&name,b"extract") || equal(&name,b"repeat") || equal(&name,b"zero_extend") ||
        equal(&name,b"sign_extend") || equal(&name,b"not") || equal(&name,b"bvnot") {
-        return unary(&doc,&row,&name,&words[a],boolean,profile);
+        return unary(&doc,&row,&name,&x,x_bool,boolean,profile);
     }
     if row.len() < 4 { return None; }
-    let b = operand(&doc,row[3],words.len())?;
-    if b >= words.len() { return None; }
+    let b = operand(&doc,row[3],words.rows.len())?;
+    let y: Vec<u64> = read(&words,b)?;
+    let y_bool = boolean_at(&words,b)?;
     if equal(&name,b"ite") {
         if row.len() != 5 { return None; }
-        let cond = bit(&words[a])?;
-        let d = operand(&doc,row[4],words.len())?;
-        if d >= words.len() || words[b].boolean != boolean || words[d].boolean != boolean ||
-           words[b].bits.len() != words[d].bits.len() { return None; }
-        for i in 0usize..words[b].bits.len() {
-            if b >= words.len() || d >= words.len() ||
-               i >= words[b].bits.len() || i >= words[d].bits.len() { return None; }
-            let v = select_bit(&mut c,cond,words[b].bits[i],words[d].bits[i])?;
+        let cond = bit(&x,x_bool)?;
+        let d = operand(&doc,row[4],words.rows.len())?;
+        let z: Vec<u64> = read(&words,d)?;
+        let z_bool = boolean_at(&words,d)?;
+        if y_bool != boolean || z_bool != boolean ||
+           y.len() != z.len() { return None; }
+        for i in 0usize..y.len() {
+            if i >= y.len() || i >= z.len() { return None; }
+            let v = select_bit(&mut c,cond,y[i] as% i64,z[i] as% i64)?;
             push(&mut out,v)?;
         }
         return Some(out);
     }
-    if row.len() != 4 || words[a].boolean != words[b].boolean { return None; }
+    if row.len() != 4 || x_bool != y_bool { return None; }
     if equal(&name,b"concat") {
-        if boolean || words[a].boolean { return None; }
-        append(&mut out,&words[b].bits)?;
-        append(&mut out,&words[a].bits)?;
+        if boolean || x_bool { return None; }
+        append(&mut out,&y)?;
+        append(&mut out,&x)?;
         return Some(out);
     }
     if equal(&name,b"bvudiv") && profile == 3 && !boolean {
@@ -215,20 +280,21 @@ fn operation(c: &mut Network, memo: &mut Vec<[usize;3]>, doc: &[u8], row: &[usiz
     }
     let left = equal(&name,b"bvshl");
     if left || equal(&name,b"bvlshr") {
-        if boolean || words[a].boolean || words[a].bits.len() != words[b].bits.len() ||
+        if boolean || x_bool || x.len() != y.len() ||
            (left && profile == 0) { return None; }
-        let n = distance(&words[b])?;
-        return shifted(&words[a].bits,n,left);
+        let known = constant_at(&words,b)?;
+        let n = distance(&y,known)?;
+        return shifted(&x,n,left);
     }
     if equal(&name,b"bvmul") && profile < 2 {
         eprint_bytes(b"unsupported operation\n");
         return None;
     }
-    arithmetic::binary(&mut c,&name,&words[a].bits,&words[b].bits,
-                       words[a].boolean,boolean,profile)
+    arithmetic::binary(&mut c,&name,&x,&y,
+                       x_bool,boolean,profile)
 }
 
-fn translate(c: &mut Network, memo: &mut Vec<[usize;3]>, doc: &[u8], record: usize, words: &[Word], profile: u8)
+fn translate(c: &mut Network, memo: &mut Vec<Quotient>, doc: &[u8], record: usize, words: &Words, profile: u8)
     -> Option<Word> uses alloc,io
 {
     let row = array_offsets(&doc,record)?;
@@ -238,38 +304,40 @@ fn translate(c: &mut Network, memo: &mut Vec<[usize;3]>, doc: &[u8], record: usi
     let boolean = width == 0;
     let size = if boolean { 1usize } else { width };
     let constant = equal(&op,b"literal");
-    let bits = if constant {
+    if constant {
         if row.len() != 3 { return None; }
-        literal(&doc,row[2])?
-    } else if equal(&op,b"input") {
+        let bits = literal(&doc,row[2])?;
+        if bits.len() != size { return None; }
+        return Some(Word { boolean:boolean, literal:true, bits:bits });
+    }
+    if equal(&op,b"input") {
         if row.len() != 2 { return None; }
-        let mut fresh: Vec<i64> = vec_new();
+        let mut fresh: Vec<u64> = vec_new();
         for i in 0usize..size {
             let n = gates::input(&mut c)?;
             push(&mut fresh,n)?;
         }
-        fresh
-    } else {
-        operation(&mut c,&mut memo,&doc,&row,&op,&words,boolean,profile)?
-    };
+        return Some(Word { boolean:boolean, literal:false, bits:fresh });
+    }
+    let bits = operation(&mut c,&mut memo,&doc,&row,&op,&words,boolean,profile)?;
     if bits.len() != size || bits.len() == 0 { return None; }
-    Some(Word { boolean:boolean, literal:constant, bits:bits })
+    Some(Word { boolean:boolean, literal:false, bits:bits })
 }
 
-fn signals(doc: &[u8], pos: usize, words: &[Word]) -> Option<Vec<u8>> uses alloc {
+fn signals(doc: &[u8], pos: usize, words: &Words) -> Option<Vec<u8>> uses alloc {
     let refs = array_offsets(&doc,pos)?;
     let mut out = writer();
     put(&mut out,b"[");
     for i in 0usize..refs.len() {
         if i >= refs.len() { return None; }
-        let j = operand(&doc,refs[i],words.len())?;
-        if j >= words.len() { return None; }
+        let j = operand(&doc,refs[i],words.rows.len())?;
+        let w: Vec<u64> = read(&words,j)?;
         if i > 0 { put(&mut out,b","); }
         put(&mut out,b"[");
-        for k in 0usize..words[j].bits.len() {
-            if j >= words.len() || k >= words[j].bits.len() { return None; }
+        for k in 0usize..w.len() {
+            if j >= words.rows.len() || k >= w.len() { return None; }
             if k > 0 { put(&mut out,b","); }
-            integer(&mut out,words[j].bits[k]);
+            integer(&mut out,w[k] as% i64);
         }
         put(&mut out,b"]");
     }
@@ -277,7 +345,7 @@ fn signals(doc: &[u8], pos: usize, words: &[Word]) -> Option<Vec<u8>> uses alloc
     finish(out)
 }
 
-fn trace(c: &Network, doc: &[u8], inputs: usize, outputs: usize, words: &[Word])
+fn trace(c: &Network, doc: &[u8], inputs: usize, outputs: usize, words: &Words)
     -> Option<Vec<u8>> uses alloc
 {
     let observations = gates::trace(&c,1048576)?;
@@ -293,7 +361,7 @@ fn trace(c: &Network, doc: &[u8], inputs: usize, outputs: usize, words: &[Word])
     std::json_order::sorted_ascii(&combined)
 }
 
-fn path(c: &mut Network, doc: &[u8], first: usize, second: usize, words: &[Word])
+fn path(c: &mut Network, doc: &[u8], first: usize, second: usize, words: &Words)
     -> Option<Vec<u8>> uses alloc
 {
     let guards = array_offsets(&doc,first)?;
@@ -306,22 +374,24 @@ fn path(c: &mut Network, doc: &[u8], first: usize, second: usize, words: &[Word]
     gates::dimacs(&c,bad)
 }
 
-fn schedule(stack: &mut [[usize;2];256], depth: usize, node: usize, offset: usize)
+fn schedule(stack: &mut [usize;512], depth: usize, node: usize, offset: usize)
     -> Option<usize> uses io
 {
     if depth >= 256 { eprint_bytes(b"different vector count\n"); return None; }
-    stack[depth] = [node,offset];
+    stack[depth] = node;
+    stack[depth+256] = offset;
     Some(depth+1)
 }
 
 // Each expected 64-bit addend is one bit wide, padded with zeroes.
 // Literal zero cannot stand for a wire, so it marks a consumed entry.
-fn consume(expected: &mut [i64;256], bits: &[i64], offset: usize) -> Option<()> {
+fn consume(expected: &mut Vec<u64>, bits: &[u64], offset: usize) -> Option<()> {
     if bits.len() < 64 || offset > bits.len()-64 || bits[offset] == 0 { return None; }
     for k in 1usize..64usize {
-        if k >= 64 || offset > bits.len()-64 || bits[offset+k] != -1 { return None; }
+        if k >= 64 || offset > bits.len()-64 || bits[offset+k] != u64::MAX { return None; }
     }
     for j in 0usize..256usize {
+        if j >= expected.len() { return None; }
         if expected[j] == bits[offset] {
             expected[j] = 0;
             return Some(());
@@ -332,10 +402,10 @@ fn consume(expected: &mut [i64;256], bits: &[i64], offset: usize) -> Option<()> 
 
 // Walk the unsimplified syntax. A partial sum must be compared as
 // bits. Reassociation is valid only for complete 64-bit sums.
-fn terms(doc: &[u8], program: &[usize], words: &[Word], root: usize,
-         expected: &mut [i64;256]) -> Option<()> uses alloc,io {
+fn terms(doc: &[u8], program: &[usize], words: &Words, root: usize,
+         expected: &mut Vec<u64>) -> Option<()> uses alloc,io {
     // At most 256 leaves can be accepted, even with shared subexpressions.
-    let mut pending = [[0usize;2];256];
+    let mut pending = [0usize;512];
     let mut depth = 0usize;
     depth = schedule(&mut pending,depth,root,0)?;
     let mut matched = 0usize;
@@ -346,11 +416,11 @@ fn terms(doc: &[u8], program: &[usize], words: &[Word], root: usize,
         fuel -= 1;
         if depth > 256 { return None; }
         depth -= 1;
-        let job = pending[depth];
-        let id = job[0];
-        let offset = job[1];
-        if id >= words.len() || id >= program.len() { return None; }
-        let size = words[id].bits.len();
+        let id = pending[depth];
+        let offset = pending[depth+256];
+        if id >= words.rows.len() || id >= program.len() { return None; }
+        let current: Vec<u64> = read(&words,id)?;
+        let size = current.len();
         if size < 64 || offset > size-64 {
             eprint_bytes(b"selector slice out of bounds\n");
             return None;
@@ -367,8 +437,9 @@ fn terms(doc: &[u8], program: &[usize], words: &[Word], root: usize,
         } else if equal(&op,b"concat") {
             if row.len() != 4 { return None; }
             let low = operand(&doc,row[3],id)?;
-            if low >= words.len() { return None; }
-            let width = words[low].bits.len();
+            if low >= words.rows.len() { return None; }
+            let lower: Vec<u64> = read(&words,low)?;
+            let width = lower.len();
             if offset >= width {
                 let high = operand(&doc,row[2],id)?;
                 depth = schedule(&mut pending,depth,high,offset-width)?;
@@ -395,7 +466,7 @@ fn terms(doc: &[u8], program: &[usize], words: &[Word], root: usize,
                 }
             }
             if matched >= 256 { eprint_bytes(b"different vector count\n"); return None; }
-            let found = consume(&mut expected,&words[id].bits,offset);
+            let found = consume(&mut expected,&current,offset);
             match found {
                 Some(_) => {},
                 None => { eprint_bytes(b"different vector count\n"); return None; },
@@ -407,26 +478,31 @@ fn terms(doc: &[u8], program: &[usize], words: &[Word], root: usize,
     Some(())
 }
 
-fn selector(c: &mut Network, doc: &[u8], program: &[usize], words: &[Word],
+fn selector(c: &mut Network, doc: &[u8], program: &[usize], words: &Words,
             inputs: usize, outputs: usize) -> Option<Vec<u8>> uses alloc,io {
     let kinds = array_offsets(&doc,inputs)?;
     let refs = array_offsets(&doc,outputs)?;
     if refs.len() != 1 { return None; }
-    let root = operand(&doc,refs[0],words.len())?;
-    if root >= words.len() { return None; }
-    if words[root].bits.len() != 64 || kinds.len() != 257 {
+    let root = operand(&doc,refs[0],words.rows.len())?;
+    if root >= words.rows.len() { return None; }
+    let selected: Vec<u64> = read(&words,root)?;
+    if selected.len() != 64 || kinds.len() != 257 {
         eprint_bytes(b"selector width\n");
         return None;
     }
-    let mut expected = [0i64;256];
+    let mut expected: Vec<u64> = vec_new();
     for i in 0usize..256usize {
         if i >= 256 || kinds.len() != 257 { return None; }
-        let a = operand(&doc,kinds[i],words.len())?;
-        let b = operand(&doc,kinds[i+1],words.len())?;
-        if a >= words.len() || b >= words.len() || words[a].boolean || words[b].boolean { return None; }
-        let same = arithmetic::equality(&mut c,&words[a].bits,&words[b].bits)?;
+        let a = operand(&doc,kinds[i],words.rows.len())?;
+        let b = operand(&doc,kinds[i+1],words.rows.len())?;
+        let x: Vec<u64> = read(&words,a)?;
+        let x_bool = boolean_at(&words,a)?;
+        let y: Vec<u64> = read(&words,b)?;
+        let y_bool = boolean_at(&words,b)?;
+        if x_bool || y_bool { return None; }
+        let same = arithmetic::equality(&mut c,&x,&y)?;
         if same == i64::MIN || same == 0 { return None; }
-        expected[i] = -same;
+        push(&mut expected,-same)?;
     }
     terms(&doc,&program,&words,root,&mut expected)?;
     std::bytes::copy(b"null")
@@ -439,18 +515,18 @@ pub fn compile(raw: &[u8], mode: &[u8], profile: u8) -> Option<Vec<u8>> {
     if top.len() == 0 { return None; }
     let program = array_offsets(&doc,top[0])?;
     let mut c = gates::start();
-    let mut memo: Vec<[usize;3]> = vec_new();
-    let mut words: Vec<Word> = vec_new();
+    let mut memo: Vec<Quotient> = vec_new();
+    let mut words = Words { rows:vec_new(), bits:vec_new() };
     for i in 0usize..program.len() {
         if i >= program.len() { return None; }
         let word = translate(&mut c,&mut memo,&doc,program[i],&words,profile)?;
-        let ok = vec_try_reserve(&mut words,1);
-        if !ok { return None; }
-        vec_push(&mut words,word);
+        save(&mut words,&word)?;
     }
-    if words.len() == 0 { return None; }
+    if words.rows.len() == 0 { return None; }
     if equal(&mode,b"expression") && top.len() == 1 {
-        let root = bit(&words[words.len()-1])?;
+        let last: Vec<u64> = read(&words,words.rows.len()-1)?;
+        let prop = boolean_at(&words,words.rows.len()-1)?;
+        let root = bit(&last,prop)?;
         return gates::dimacs(&c,root);
     }
     if equal(&mode,b"words") && top.len() == 2 {

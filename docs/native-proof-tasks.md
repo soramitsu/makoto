@@ -19922,6 +19922,85 @@ left `body::body_read#s5972.termination.1` open. Its separate selection
 checker passed 5,631 obligations and 498 native examples. Keep the
 reader and full verifier rebuild as independent gates.
 
+### Verifier regressions and typed record fields on 2026-12-30
+
+The v722 verifier regenerated and independently replayed the 436
+statements for the linked environment client. Its two locked builds
+matched the package driver and all 87 examples passed under sanitizers.
+The client archive SHA-256 was
+`284ae5a08b3b040bbeee11e521ad64838bf2ea14f8c78935416ea3aaa10d36c6`.
+Two explicit versions of the module replayed 436 statements each.
+The verifier refused 14 receipt edits and nine altered clients supplied
+with fresh source and goal hashes.
+
+The smaller reader and selection packages produced these ordered
+inventories. Each matched the independent export and replayed through
+the locked verifier. Example counts refer to the respective packages.
+
+| Candidate | Reader statements | Reader examples | Selection statements | Selection examples |
+| --- | ---: | ---: | ---: | ---: |
+| v727 | 7,984 | 407 | 5,631 | 498 |
+| v730 | 8,112 | 431 | 5,685 | 501 |
+| v732 | 8,150 | 436 | 5,706 | 503 |
+| v737 | 8,172 | 440 | 5,750 | 505 |
+
+The revised loop bounds closed the two v727 termination goals. The
+v737 reader reproduced the 64 local CLI statements in 322,274 bytes.
+Its 15 explicit clients matched the reference, including the slice
+change that reduces the total from 467 to 466. The local selection
+tests covered the 25 previously open statements, refused 126 mutations
+and accepted 17 consistent renamings.
+
+**Full build regression.** v737 left
+`main::payload_selected#s1244.overflow.1` open under v653. Of the 130
+locked import clients, only 34 produced candidate pins. All 26 missing
+v710 imports remain failures. Their first translation failures are
+`bytes::join`, `integer_vector::complement_nonnegative`, `hex::decode_le`
+and `byte_fields::fresh_identifier`. The CLI import itself fails at
+`bytes::join`. Retain the prior pins until the complete source and
+import checks pass.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C
+    b=$PWD/target/selfhost
+    sh "$b/v729/source-owned-environment-test.sh" \
+        "$b/v722/next/makoto-derive" "$b/v722/next/makoto-package"
+    for pkg in v727/limitbound v730/routecheck v732/mini v737/typed \
+        v727/kernel v730/kernel v732/kernel v737/kernel
+    do
+        q=$b/$pkg/checks
+        cmp "$q/candidate" "$q/independent"
+        "$b/v675/next/makoto-derive" verify-locked-v1 \
+            "$q/s0" "$q/lock" "$q/independent" > "$q/reproduced"
+        cmp "$q/locked" "$q/reproduced"
+    done
+    cd "$b/v751/study"
+    out=$(mktemp -d)
+    sh survey-v2.sh payload "$b/v737/next/makoto-derive" "$out"
+    cmp "$out/report" "$b/v751/payloads/report"
+)
+```
+
+The separate v746 compiler candidate enforces the declared width of
+`usize` fields in proposals. It corrected 22 mismatches in 31 archived
+cases. The expanded tests accepted 13 valid expressions and refused
+31 type or range errors. The three compiler generations and the locked
+package build agreed on 9,070,846 bytes of C, SHA-256
+`2de2e9ca777e04955b73467611d61ca376f57505794ada7bb24a844b54f1aeec`.
+The package manager reproduced its executable. The Makoto verifier
+replayed 9,689 compiler and 11,331 package statements. Seven linked
+clients passed 361 checked examples. Local `let` bindings inside the
+two closed example expressions are still unsupported. The full
+bootstrap remains a separate check.
+
+```sh
+b=$PWD/target/selfhost/v746
+sh "$b/expanded/source-count-field-test.sh" "$b/fixed/makoto-package"
+shasum -a 256 -c "$b/fixed/full.sha"
+```
+
 ### Source proofs and array results on 2026-12-27
 
 The Makoto source verifier can resolve and prove the complete pinned

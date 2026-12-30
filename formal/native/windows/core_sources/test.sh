@@ -6,12 +6,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
-    pkg=$tmp/windows/core_sources
-    mkdir -p "$tmp/core_tree" "$pkg"
-    cp -R "$here/../../core_tree/src" "$here/../../core_tree/Kamotsu.toml" "$tmp/core_tree/"
-    cp -R "$here/src" "$here/Kamotsu.toml" "$pkg/"
-    "${KAMOTSU:-kamotsu}" --package "$pkg" build >&2
-    bin=$pkg/target/debug/core_sources
+    bin=$tmp/core_sources
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+        "$here" "$bin" >&2
 else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi

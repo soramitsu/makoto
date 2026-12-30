@@ -342,16 +342,18 @@ fn stream(out: &mut Writer, d: &[u8], prelude: &[u8], template: &[u8]) -> Option
 
 // The computed splits only select proof modules. The Lean translation
 // theorem checks the coverage, budget, decoder and every leaf.
-fn reader(d: &[u8], prelude: Vec<u8>, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+fn reader(d: &[u8], prelude: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
     let mut fields: Vec<Vec<u8>> = vec_new();
-    push(&mut fields, prelude)?;
+    let scope = std::bytes::copy(&prelude)?;
+    push(&mut fields, scope)?;
     let image = bytes(&d, b"image")?;
     let mut p = writer();
     program(&mut p, &d, b"", b"program", &image)?;
     let definition = finish(p)?;
     push(&mut fields, definition)?;
     let mut n = writer();
-    number(&mut n, value(&d, b"bound")?);
+    let limit = value(&d, b"bound")?;
+    number(&mut n, limit);
     let bound = finish(n)?;
     push(&mut fields, bound)?;
     let term = text(&d, b"term")?;
@@ -414,13 +416,13 @@ fn controls(out: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
     put(&mut out, b"#guard observe program {} != some ");
     observed(&mut out, &changed, status);
     let arm = is_value(&d, field(&d, 0, b"arch"), b"\"aarch64\"");
-    let stopped = if arm {
+    if arm {
         program(&mut out, b"{\"arch\":\"x86_64\"}", b"", b"wrongTarget", &image)?;
-        trap_entry(&image, &d[layout..stop], b"\x00\x00\x20\xd4")?
     } else {
         program(&mut out, b"{\"arch\":\"aarch64\"}", b"", b"wrongTarget", &image)?;
-        trap_entry(&image, &d[layout..stop], b"\xcc")?
-    };
+    }
+    let stopped = if arm { trap_entry(&image, &d[layout..stop], b"\x00\x00\x20\xd4")? }
+                  else { trap_entry(&image, &d[layout..stop], b"\xcc")? };
     put(&mut out, b"\n#guard wrongTarget.isNone\n");
     program(&mut out, &d, b"", b"wrongAPI", &wrong_api)?;
     put(&mut out, b"\n#guard wrongAPI.isNone\n");
@@ -500,7 +502,7 @@ fn run() -> Option<Vec<u8>> uses env, fs, alloc {
         else {
             let template = read_argument(2, 65536)?;
             if template.len() == 0 { return None; }
-            if equal(&mode, b"reader") { return reader(&d, prelude, &template); }
+            if equal(&mode, b"reader") { return reader(&d, &prelude, &template); }
             if equal(&mode, b"stream") { stream(&mut out, &d, &prelude, &template)?; }
             else {
                 put(&mut out, b"import PE\nimport Entries\n");

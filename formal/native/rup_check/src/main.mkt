@@ -19,7 +19,9 @@ struct Database {
     truth: Vec<u64>,
     literals: Vec<usize>,
     // Sorted by ID. A deletion leaves a tombstone so IDs cannot be reused.
-    rows: Vec<[u64; 3]>,
+    ids: Vec<u64>,
+    starts: Vec<usize>,
+    limits: Vec<usize>,
     last: u64,
     empty: bool,
 }
@@ -87,9 +89,11 @@ fn clause(db: &mut Database, row: &[u8], at: &mut [usize; 1]) -> Option<()> uses
 fn commit(db: &mut Database, id: u64, start: usize) -> Option<()> uses alloc {
     let limit = db.literals.len();
     if id <= db.last || start > limit { return None; }
-    let room = vec_try_reserve(&mut db.rows, 1);
+    let room = vec_try_reserve(&mut db.ids, 1);
     if !room { return None; }
-    vec_push(&mut db.rows, [id, start as u64, limit as u64]);
+    append_index(&mut db.starts, start)?;
+    append_index(&mut db.limits, limit)?;
+    vec_push(&mut db.ids, id);
     db.last = id;
     if start == limit { db.empty = true; }
     Some(())
@@ -145,19 +149,19 @@ fn load(db: &mut Database, cnf: &[u8]) -> Option<()> uses alloc, io {
 
 // Original clauses have consecutive IDs. Derived clauses may skip any
 // number of IDs. Never size the table from a proposed proof ID.
-fn lookup(rows: &[[u64; 3]], id: u64) -> Option<usize> {
+fn lookup(db: &Database, id: u64) -> Option<usize> {
     if id == 0 { return None; }
     let index = (id - 1) as usize;
-    if index < rows.len() && rows[index][0] == id { return Some(index); }
+    if index < db.ids.len() && db.ids[index] == id { return Some(index); }
     let mut lo = 0usize;
-    let mut hi = rows.len();
+    let mut hi = db.ids.len();
     while lo < hi
-        invariant lo <= hi && hi <= rows.len()
+        invariant lo <= hi && hi <= db.ids.len()
         decreases hi - lo
     {
         let mid = lo + (hi - lo) / 2;
-        if rows[mid][0] == id { return Some(mid); }
-        if rows[mid][0] < id { lo = mid + 1; } else { hi = mid; }
+        if db.ids[mid] == id { return Some(mid); }
+        if db.ids[mid] < id { lo = mid + 1; } else { hi = mid; }
     }
     None
 }
@@ -174,10 +178,11 @@ fn remove(db: &mut Database, row: &[u8], first: usize) -> Option<()> {
             if !done(&row, pos[0]) { return None; }
             return Some(());
         }
-        match lookup(&db.rows, h as u64) {
+        let found = lookup(&db, h as u64);
+        match found {
             Some(k) => {
-                if k >= db.rows.len() { return None; }
-                db.rows[k] = [h as u64, u64::MAX, 0];
+                if k >= db.starts.len() { return None; }
+                db.starts[k] = usize::MAX;
             },
             None => {},
         }
@@ -248,11 +253,11 @@ fn derive(db: &mut Database, row: &[u8], first: usize, step: u64) -> Option<()> 
             return commit(&mut db, step, start);
         }
         if hint < 0 { return None; }
-        let k = lookup(&db.rows, hint as u64)?;
-        if k >= db.rows.len() || db.rows[k][1] == u64::MAX { return None; }
+        let k = lookup(&db, hint as u64)?;
+        if k >= db.starts.len() || k >= db.limits.len() || db.starts[k] == usize::MAX { return None; }
         if !conflict {
-            let a = db.rows[k][1] as usize;
-            let b = db.rows[k][2] as usize;
+            let a = db.starts[k];
+            let b = db.limits[k];
             conflict = propagate(&mut db, a, b, step)?;
         }
     }
@@ -275,7 +280,7 @@ fn proof_row(db: &mut Database, row: &[u8]) -> Option<()> uses alloc, io {
 fn replay(cnf: &[u8], proof_bytes: &[u8]) -> Option<()> uses alloc, io {
     let mut db = Database {
         bound: 0, variables: pool(), truth: vec_new(), literals: vec_new(),
-        rows: vec_new(), last: 0, empty: false,
+        ids: vec_new(), starts: vec_new(), limits: vec_new(), last: 0, empty: false,
     };
     load(&mut db, &cnf)?;
     let mut at = 0usize;
