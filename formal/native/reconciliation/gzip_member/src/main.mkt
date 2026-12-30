@@ -1,0 +1,84 @@
+// Restore a file that holds one gzip member and nothing after it. The size
+// of the content is bounded before any of it is written.
+//
+//   gzip_member FILE LIMIT OUTPUT
+use std::file_args::path_argument;
+use flate_gzip::gunzip;
+
+const PACKED: usize = 100663296;
+
+fn say(text: &[u8], name: &[u8]) uses io {
+    eprint_bytes(&text);
+    eprint_bytes(&name);
+    eprint_bytes(b"\n");
+}
+
+fn base(path: &[u8]) -> usize
+    ensures result <= path.len()
+{
+    let mut start = path.len();
+    while start > 0 && path[start-1] != 47
+        invariant start <= path.len()
+        decreases start
+    {
+        start -= 1;
+    }
+    start
+}
+
+// The size that the trailer states, modulo 2^32.
+fn stated(packed: &[u8]) -> Option<usize> {
+    let n = packed.len();
+    if n < 18 { return None; }
+    let a = packed[n-4] as usize;
+    let b = packed[n-3] as usize;
+    let c = packed[n-2] as usize;
+    let d = packed[n-1] as usize;
+    Some(a+256*b+65536*c+16777216*d)
+}
+
+fn zeros(n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out,n);
+    if !room { return None; }
+    for i in 0usize..n {
+        let more = vec_try_reserve(&mut out,1);
+        if !more { return None; }
+        vec_push(&mut out,0);
+    }
+    Some(out)
+}
+
+fn restore(packed: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc {
+    let size = stated(&packed)?;
+    if size > limit { return None; }
+    let mut out = zeros(size)?;
+    let done = gunzip(&packed,&mut out);
+    match done {
+        Ok(n) => { if n == out.len() { return Some(out); } None },
+        Err(_) => None,
+    }
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let path = path_argument(1)?;
+    let limit = std::decimal::argument(2,1073741824)?;
+    let target = path_argument(3)?;
+    let packed = match std::fs::read(&path,PACKED) {
+        Ok(data) => data,
+        Err(_) => { let at = base(&path); say(b"bad input ",&path[at..path.len()]); return None; },
+    };
+    match restore(&packed,limit as usize) {
+        Some(data) => {
+            match std::fs::write_new(&target,&data) {
+                Ok(_) => Some(()),
+                Err(_) => { say(b"cannot write the content",b""); None },
+            }
+        },
+        None => { say(b"invalid IR gzip",b""); None },
+    }
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => 1, }
+}

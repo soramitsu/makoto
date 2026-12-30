@@ -1,0 +1,468 @@
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use listing::digits_end;
+use listing::line_end;
+use listing::name_end;
+use note::refuse;
+use pointers::descriptor;
+use pointers::tally;
+
+const LIMIT: usize = 1099511627776;
+
+fn after(text: &[u8], p: usize, literal: &[u8]) -> Option<usize>
+    ensures match result { Some(q) => q == p+literal.len() && q <= text.len(), None => true, }
+{
+    if p > text.len() || text.len()-p < literal.len() { return None; }
+    let end = p+literal.len();
+    if !equal(&text[p..end],&literal) { return None; }
+    Some(end)
+}
+
+fn local(text: &[u8], p: usize) -> Option<usize>
+    ensures match result { Some(q) => p < q && q <= text.len(), None => true, }
+{
+    let start = after(&text,p,b"%")?;
+    let end = digits_end(&text,start);
+    if end <= start { return None; }
+    Some(end)
+}
+
+fn place(text: &[u8], p: usize) -> Option<usize>
+    ensures match result { Some(q) => p < q && q <= text.len(), None => true, }
+{
+    if p >= text.len() || (text[p] != 37 && text[p] != 64) { return None; }
+    let end = name_end(&text,p+1,false);
+    if end <= p+1 { return None; }
+    Some(end)
+}
+
+fn part(text: &[u8], a: usize, b: usize) -> Option<Vec<u8>> uses alloc {
+    if a > b || b > text.len() { return None; }
+    std::bytes::copy(&text[a..b])
+}
+
+// Whether a text follows at a position.
+fn same_at(text: &[u8], p: usize, word: &[u8]) -> Option<usize>
+    ensures match result { Some(q) => p <= q && q <= text.len(), None => true, }
+{
+    after(&text,p,&word)
+}
+
+// One update of bit zero in a new value. The result is the end of the
+// match and the range of the new bit. An index that is loaded in between
+// must be that bit.
+struct Update { next: usize, bit: [usize;2], good: bool }
+
+fn update(b: &[u8], from: usize) -> Option<Update> uses alloc
+    ensures match result { Some(u) => from < u.next && u.next <= b.len(), None => true, }
+{
+    let slot = after(&b,from,b"  store i64 0, ptr ")?;
+    let slot_end = local(&b,slot)?;
+    let first = after(&b,slot_end,b", align 8\n  ")?;
+    let value_end = local(&b,first)?;
+    let from_slot = after(&b,value_end,b" = load i64, ptr ")?;
+    let place_name = part(&b,slot,slot_end)?;
+    let same = same_at(&b,from_slot,&place_name)?;
+    let next = after(&b,same,b", align 8\n")?;
+    let value = part(&b,first,value_end)?;
+    let mut call = next;
+    let mut index: Vec<u8> = vec_new();
+    match extra(&b,next) {
+        Some(r) => { index = part(&b,r[0],r[1])?; call = r[2]; },
+        None => (),
+    }
+    match applied(&b,call,&value) {
+        Some(r) => {
+            let bit = part(&b,r[0],r[1])?;
+            let mut good = equal(&bit,b"0") || equal(&bit,b"1");
+            if index.len() > 0 && equal(&index,&bit) { good = true; }
+            if r[2] <= from { return None; }
+            return Some(Update { next: r[2], bit: [r[0],r[1]], good: good });
+        },
+        None => (),
+    }
+    None
+}
+
+// A load of the operand between the initial value and the call.
+fn extra(b: &[u8], p: usize) -> Option<[usize;3]>
+    ensures match result { Some(r) => r[2] <= b.len(), None => true, }
+{
+    let start = after(&b,p,b"  ")?;
+    let end = local(&b,start)?;
+    let from = after(&b,end,b" = load i64, ptr ")?;
+    let stop = place(&b,from)?;
+    let next = after(&b,stop,b", align 8\n")?;
+    let r = [start,end,next];
+    Some(r)
+}
+
+fn applied(b: &[u8], p: usize, value: &[u8]) -> Option<[usize;3]>
+    ensures match result { Some(r) => r[0] < r[1] && r[1] < r[2] && r[2] <= b.len(), None => true, }
+{
+    let start = after(&b,p,b"  ")?;
+    let end = local(&b,start)?;
+    let first = after(&b,end,b" = call i64 @update_fbits(i64 noundef ")?;
+    let same = same_at(&b,first,&value)?;
+    let bit = after(&b,same,b", i64 noundef 0, i64 noundef ")?;
+    let mut stop = bit;
+    match local(&b,bit) {
+        Some(q) => { stop = q; },
+        None => { if bit < b.len() && (b[bit] == 48 || b[bit] == 49) { stop = bit+1; } },
+    }
+    if stop <= bit { return None; }
+    let close = after(&b,stop,b")")?;
+    let r = [bit,stop,close];
+    Some(r)
+}
+
+fn row(out: &mut Sites, w: &mut Writer, name: &[u8], at: usize, op: &[u8], operands: &[Vec<u8>]) -> Option<()>
+    uses alloc
+{
+    if out.count > LIMIT { return None; }
+    if out.count > 0 { put(&mut w,b","); }
+    out.count = out.count+1;
+    put(&mut w,b"[\"");
+    put(&mut w,&name);
+    put(&mut w,b"\",");
+    number(&mut w,at as u64);
+    put(&mut w,b",\"");
+    put(&mut w,&op);
+    put(&mut w,b"\"");
+    for i in 0usize..operands.len() {
+        put(&mut w,b",\"");
+        put(&mut w,&operands[i]);
+        put(&mut w,b"\"");
+    }
+    put(&mut w,b"]");
+    tally(&mut out.used,&op)
+}
+
+fn updates(out: &mut Sites, w: &mut Writer, name: &[u8], b: &[u8]) -> Option<()> uses alloc,io {
+    let total = occurrences(&b,b"@update_fbits(");
+    if total == 0 { return Some(()); }
+    // A bad argument is reported after an unexpected form.
+    let mut found = 0usize;
+    let mut good = true;
+    let mut p = 0usize;
+    while p < b.len()
+        invariant found <= p
+        decreases b.len()-p
+    {
+        let at = find(&b,b"  store i64 0, ptr ",p);
+        if at >= b.len() || at < p { break; }
+        match update(&b,at) {
+            Some(u) => {
+                found += 1;
+                if !u.good { good = false; }
+                if u.next <= p { return None; }
+                p = u.next;
+            },
+            None => { p = at+1; },
+        }
+    }
+    if found != total { refuse(b"initial value or index ",&name); return None; }
+    if !good { refuse(b"bad update argument",b""); return None; }
+    p = 0;
+    while p < b.len()
+        decreases b.len()-p
+    {
+        let at = find(&b,b"  store i64 0, ptr ",p);
+        if at >= b.len() || at < p { break; }
+        match update(&b,at) {
+            Some(u) => {
+                let bit = part(&b,u.bit[0],u.bit[1])?;
+                let mut operands: Vec<Vec<u8>> = vec_new();
+                add(&mut operands,bit)?;
+                row(&mut out,&mut w,&name,at,b"update_fbits",&operands)?;
+                if u.next <= p { return None; }
+                p = u.next;
+            },
+            None => { p = at+1; },
+        }
+    }
+    Some(())
+}
+
+fn add(rows: &mut Vec<Vec<u8>>, text: Vec<u8>) -> Option<()> uses alloc
+    ensures match result { Some(_) => rows.len() == old(rows).len()+1, None => true, }
+{
+    let before = rows.len();
+    if before == usize::MAX { return None; }
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,text);
+    if rows.len() != before+1 { return None; }
+    Some(())
+}
+
+// Any aligned load of a word. These may stand between the operands.
+fn plain_load(line: &[u8]) -> bool {
+    match loaded_word(&line) { Some(end) => end == line.len(), None => false, }
+}
+
+fn loaded_word(line: &[u8]) -> Option<usize> {
+    let start = after(&line,0,b"  ")?;
+    let end = local(&line,start)?;
+    let mut from = 0usize;
+    match after(&line,end,b" = load ptr, ptr ") { Some(q) => { from = q; }, None => (), }
+    if from == 0 { from = after(&line,end,b" = load i64, ptr ")?; }
+    let stop = place(&line,from)?;
+    after(&line,stop,b", align 8")
+}
+
+// The descriptors that are loaded right before a call, latest first. The
+// text before the call is read back to at most 512 bytes.
+struct Loads { values: Vec<Vec<u8>>, places: Vec<Vec<u8>> }
+
+fn loads(b: &[u8], at: usize) -> Option<Loads> uses alloc {
+    let mut out = Loads { values: vec_new(), places: vec_new() };
+    if at > b.len() { return None; }
+    let start = if at > 512 { at-512 } else { 0usize };
+    // Without a newline, the last piece is not a complete line.
+    let mut end = at;
+    let mut fuel = 512usize;
+    while fuel > 0 && end > start && end <= b.len()
+        decreases fuel
+    {
+        fuel -= 1;
+        let stop = if b[end-1] == 10 { end-1 } else { end };
+        let mut p = stop;
+        while p > start && p <= b.len() && b[p-1] != 10
+            invariant start <= p && p <= stop
+            decreases p
+        {
+            p -= 1;
+        }
+        if p > stop || stop > b.len() { return None; }
+        match descriptor(&b[p..stop]) {
+            Some(r) => {
+                let value = part(&b,p+r[0],p+r[1])?;
+                let source = part(&b,p+r[2],p+r[3])?;
+                add(&mut out.values,value)?;
+                add(&mut out.places,source)?;
+            },
+            None => { if !plain_load(&b[p..stop]) { break; } },
+        }
+        if p >= end { break; }
+        end = p;
+    }
+    Some(out)
+}
+
+// The last entry for a value wins.
+fn known(l: &Loads, value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut i = l.values.len();
+    while i > 0
+        invariant i <= l.values.len()
+        decreases i
+    {
+        i -= 1;
+        if i < l.places.len() && equal(&l.values[i],&value) { return std::bytes::copy(&l.places[i]); }
+    }
+    None
+}
+
+// The places behind each descriptor argument.
+fn sources(args: &[u8], l: &Loads) -> Option<Vec<Vec<u8>>> uses alloc,io {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut p = 0usize;
+    while p < args.len()
+        decreases args.len()-p
+    {
+        let at = find(&args,b"[2 x i64] ",p);
+        if at >= args.len() || at < p || args.len()-at < 10 { break; }
+        match local(&args,at+10) {
+            Some(end) => {
+                let value = part(&args,at+10,end)?;
+                match known(&l,&value) {
+                    Some(from) => { add(&mut out,from)?; },
+                    None => { refuse(b"operand without a load",b""); return None; },
+                }
+                p = end;
+            },
+            None => { p = at+1; },
+        }
+    }
+    Some(out)
+}
+
+fn root(cells: &Pool, name: &[u8]) -> bool {
+    if name.len() < 7 || !starts_with(&name,b"@zghz3") { return false; }
+    match locate(&cells,&name[6..name.len()]) { Some(_) => true, None => false, }
+}
+
+// The primitive that a call names, or zero.
+fn primitive(name: &[u8]) -> usize {
+    if equal(&name,b"append") { return 1; }
+    if equal(&name,b"append_64") { return 2; }
+    if equal(&name,b"arith_shiftr") { return 3; }
+    if equal(&name,b"set_slice") { return 4; }
+    if equal(&name,b"update_lbits") { return 5; }
+    0
+}
+
+// A result pointer that the caller supplies is loaded from the slot of the
+// first argument.
+fn supplied(b: &[u8], to: &[u8]) -> bool uses alloc {
+    match std::bytes::concat(b"  ",&to) {
+        Some(head) => {
+            match std::bytes::concat(&head,b" = load ptr, ptr %4, align 8") {
+                Some(line) => find(&b,&line,0) < b.len() && find(&b,b"  store ptr %0, ptr %4, align 8",0) < b.len(),
+                None => false,
+            }
+        },
+        None => false,
+    }
+}
+
+fn check(out: &mut Sites, name: &[u8], b: &[u8], op: usize, word: &[u8], to: &[u8], from: &[Vec<u8>], cells: &Pool)
+    -> Option<()> uses alloc,io
+{
+    let two = op == 1 || op == 4;
+    let arity = if two { 2usize } else { 1usize };
+    if from.len() != arity || from.len() == 0 { refuse(b"wrong arity",b""); return None; }
+    if !root(&cells,&to) {
+        if op != 1 || !supplied(&b,&to) { refuse(b"nonlocal output",b""); return None; }
+        tally(&mut out.used,b"callerOutput")?;
+    }
+    let mut inside = true;
+    for i in 0usize..from.len() { if !root(&cells,&from[i]) { inside = false; } }
+    if !inside {
+        if op != 3 || !equal(&name,b"zASR_C") || !equal(&from[0],b"%4") ||
+            find(&b,b"  store [2 x i64] %1, ptr %4, align 8",0) >= b.len() {
+            refuse(b"nonlocal input",b"");
+            return None;
+        }
+        tally(&mut out.used,b"callerInput")?;
+    }
+    let first = equal(&to,&from[0]);
+    if first {
+        let label = std::bytes::concat(&word,b"InPlace")?;
+        tally(&mut out.used,&label)?;
+    }
+    if (two || op == 3) && equal(&to,&from[from.len()-1]) { refuse(b"destructive alias",b""); return None; }
+    if op == 2 && !first { refuse(b"chunk width not inherited",b""); return None; }
+    Some(())
+}
+
+// The last closing parenthesis of the line ends the arguments.
+fn closing(line: &[u8], from: usize) -> usize
+    ensures result <= line.len()
+{
+    let mut p = line.len();
+    while p > from && line[p-1] != 41
+        invariant p <= line.len()
+        decreases p
+    {
+        p -= 1;
+    }
+    if p <= from { return 0; }
+    p-1
+}
+
+fn primitives(out: &mut Sites, w: &mut Writer, name: &[u8], b: &[u8], cells: &Pool) -> Option<()> uses alloc,io {
+    let mut p = 0usize;
+    while p < b.len()
+        decreases b.len()-p
+    {
+        let at = find(&b,b"  call void @",p);
+        if at >= b.len() || at < p { break; }
+        let end = line_end(&b,at);
+        if end <= at || end > b.len() || end-at < 13 { p = at+1; continue; }
+        let stop = name_end(&b,at+13,false);
+        if stop <= at+13 || stop > end { p = at+1; continue; }
+        let op = primitive(&b[at+13..stop]);
+        let next = match after(&b,stop,b"(ptr noundef ") { Some(q) => q, None => 0, };
+        if op == 0 || next == 0 { p = stop; continue; }
+        let to_end = match place(&b,next) { Some(q) => q, None => 0, };
+        let args = match after(&b,to_end,b", ") { Some(q) => q, None => 0, };
+        if to_end == 0 || args == 0 || args > end { p = stop; continue; }
+        let close = closing(&b[args..end],0);
+        if close == 0 && (args >= b.len() || b[args] != 41) { p = stop; continue; }
+        if close > end-args { return None; }
+        let word = part(&b,at+13,stop)?;
+        let to = part(&b,next,to_end)?;
+        let l = loads(&b,at)?;
+        let from = sources(&b[args..args+close],&l)?;
+        // The count of the call precedes the checks. A refusal ends the run.
+        check(&mut out,&name,&b,op,&word,&to,&from,&cells)?;
+        let mut operands: Vec<Vec<u8>> = vec_new();
+        add(&mut operands,to)?;
+        for i in 0usize..from.len() {
+            if i >= from.len() { return None; }
+            let copy = std::bytes::copy(&from[i])?;
+            add(&mut operands,copy)?;
+        }
+        row(&mut out,&mut w,&name,at,&word,&operands)?;
+        p = end;
+    }
+    Some(())
+}
+
+fn value_of(rows: &Counts, name: &[u8]) -> usize {
+    match locate(&rows.names,&name) {
+        Some(id) => { if id < rows.values.len() { return rows.values[id]; } 0 },
+        None => 0,
+    }
+}
+
+// Every mention of a primitive before an argument list is one of the calls.
+fn complete(text: &[u8], model: &Listing, uses_: &Counts, op: &[u8]) -> Option<bool> uses alloc {
+    let head = std::bytes::concat(b"@",&op)?;
+    let word = std::bytes::concat(&head,b"(")?;
+    let mut total = 0usize;
+    for f in 0usize..model.bodies.len() {
+        let span = model.bodies[f];
+        if span[0] > span[1] || span[1] > text.len() || total > LIMIT { return None; }
+        let n = occurrences(&text[span[0]..span[1]],&word);
+        if n > LIMIT { return None; }
+        total = total+n;
+    }
+    let counted = value_of(&uses_,&op);
+    Some(counted > 0 && counted == total)
+}
+
+pub fn sites(text: &[u8], model: &Listing, cells: &Pool) -> Option<Sites> {
+    let mut out = Sites { rows: vec_new(), count: 0, used: Counts { names: pool(), values: vec_new() } };
+    let mut w = writer();
+    put(&mut w,b"[");
+    for f in 0usize..model.bodies.len() {
+        let name = entry(&model.names,f)?;
+        let span = model.bodies[f];
+        if span[0] > span[1] || span[1] > text.len() { return None; }
+        updates(&mut out,&mut w,&name,&text[span[0]..span[1]])?;
+        primitives(&mut out,&mut w,&name,&text[span[0]..span[1]],&cells)?;
+    }
+    let mut ops: Vec<Vec<u8>> = vec_new();
+    add(&mut ops,std::bytes::copy(b"append")?)?;
+    add(&mut ops,std::bytes::copy(b"append_64")?)?;
+    add(&mut ops,std::bytes::copy(b"arith_shiftr")?)?;
+    add(&mut ops,std::bytes::copy(b"set_slice")?)?;
+    add(&mut ops,std::bytes::copy(b"update_lbits")?)?;
+    add(&mut ops,std::bytes::copy(b"update_fbits")?)?;
+    for i in 0usize..ops.len() {
+        if i >= ops.len() { return None; }
+        if !complete(&text,&model,&out.used,&ops[i])? {
+            eprint_bytes(b"incomplete ");
+            eprint_bytes(&ops[i]);
+            eprint_bytes(b"\n");
+            return None;
+        }
+    }
+    put(&mut w,b"]");
+    let rows = finish(w)?;
+    if rows.len() < 2 { return None; }
+    out.rows = rows;
+    Some(out)
+}

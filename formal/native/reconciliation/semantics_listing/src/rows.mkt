@@ -1,0 +1,116 @@
+// Clang writes types, globals, declarations and attribute groups on one
+// line each, always at the start of the line.
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::bytes::starts_with;
+use listing::line_end;
+use listing::name_end;
+use listing::named;
+
+fn rows() -> Rows uses alloc { Rows { keys: pool(), lines: vec_new() } }
+
+fn push(lines: &mut Vec<[usize;3]>, line: [usize;3]) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut lines,1);
+    if !room { return None; }
+    vec_push(&mut lines,line);
+    Some(())
+}
+
+fn add(out: &mut Rows, key: &[u8], from: usize, end: usize) -> Option<()> uses alloc {
+    let id = intern(&mut out.keys,&key)?;
+    if id < out.lines.len() {
+        let line = out.lines[id];
+        if line[2] < 1048576 { out.lines[id] = [line[0],line[1],line[2]+1]; }
+        return Some(());
+    }
+    if id != out.lines.len() { return None; }
+    push(&mut out.lines,[from,end,1])
+}
+
+fn spaced(text: &[u8], at: usize, end: usize) -> bool {
+    at <= end && end <= text.len() && end-at >= 3 && text[at] == 32 && text[at+1] == 61 && text[at+2] == 32
+}
+
+fn global(out: &mut Rows, text: &[u8], from: usize, end: usize) -> Option<()> uses alloc {
+    if from >= end || end > text.len() { return None; }
+    let stop = name_end(&text,from+1);
+    if stop <= from+1 || stop > end || !spaced(&text,stop,end) { return Some(()); }
+    add(&mut out,&text[from..stop],from,end)
+}
+
+fn attribute(out: &mut Rows, text: &[u8], from: usize, end: usize) -> Option<()> uses alloc {
+    if from >= end || end > text.len() { return None; }
+    if !starts_with(&text[from..end],b"attributes #") || end-from < 12 { return Some(()); }
+    let first = from+12;
+    let mut stop = first;
+    while stop < end && text[stop] >= 48 && text[stop] <= 57
+        invariant first <= stop && stop <= end
+        decreases end-stop
+    {
+        stop += 1;
+    }
+    if stop == first || !spaced(&text,stop,end) { return Some(()); }
+    add(&mut out,&text[first-1..stop],from,end)
+}
+
+fn declaration(out: &mut Rows, text: &[u8], from: usize, end: usize) -> Option<()> uses alloc {
+    if from >= end || end > text.len() { return None; }
+    let key = match named(&text[from..end],0) { Some(x) => x, None => { return Some(()); }, };
+    if key.start > key.end || key.end > end-from { return None; }
+    add(&mut out,&text[from+key.start..from+key.end],from,end)
+}
+
+fn classify(out: &mut Top, text: &[u8], from: usize, end: usize) -> Option<()> uses alloc {
+    if from >= end || end > text.len() { return None; }
+    let c = text[from];
+    if c == 37 || c == 64 { return global(&mut out.globals,&text,from,end); }
+    if c == 100 && starts_with(&text[from..end],b"declare") { return declaration(&mut out.declared,&text,from,end); }
+    if c == 97 && starts_with(&text[from..end],b"attributes") { return attribute(&mut out.attributes,&text,from,end); }
+    if c == 116 && starts_with(&text[from..end],b"target") {
+        let room = vec_try_reserve(&mut out.targets,1);
+        if !room { return None; }
+        vec_push(&mut out.targets,[from,end]);
+    }
+    Some(())
+}
+
+pub fn top(text: &[u8]) -> Option<Top> {
+    let mut out = Top { globals: rows(), declared: rows(), attributes: rows(), targets: vec_new() };
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let end = line_end(&text,p);
+        if end < p || end > text.len() { return None; }
+        if end > p { classify(&mut out,&text,p,end)?; }
+        if end >= text.len() { break; }
+        p = end+1;
+    }
+    if out.targets.len() > text.len() { return None; }
+    Some(out)
+}
+
+pub fn line_of(rows: &Rows, key: &[u8]) -> [usize;3] {
+    match locate(&rows.keys,&key) {
+        Some(id) => if id < rows.lines.len() { rows.lines[id] } else { [0,0,0] },
+        None => [0,0,0],
+    }
+}
+
+pub fn group(text: &[u8], from: usize, end: usize) -> [usize;2] {
+    if from > end || end > text.len() || end-from < 3 { return [0,0]; }
+    let mut stop = end;
+    if text[stop-1] == 123 && text[stop-2] == 32 { stop -= 2; }
+    let mut p = stop;
+    while p > from && text[p-1] >= 48 && text[p-1] <= 57
+        invariant from <= p && p <= stop
+        decreases p
+    {
+        p -= 1;
+    }
+    if p == stop || p < 2 || p-2 < from { return [0,0]; }
+    if text[p-1] != 35 || text[p-2] != 32 { return [0,0]; }
+    let span = [p-1,stop];
+    span
+}

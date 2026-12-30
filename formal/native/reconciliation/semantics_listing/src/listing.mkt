@@ -1,0 +1,116 @@
+// The complete model listing has 325 MB and about 40,000 functions. One
+// pass records them. The text stays with the caller.
+use std::byte_pool::intern;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::bytes::find;
+use std::bytes::starts_with;
+
+pub fn line_end(text: &[u8], from: usize) -> usize {
+    let mut p = from;
+    while p < text.len() && text[p] != 10
+        invariant from <= p
+        invariant from > text.len() || p <= text.len()
+        invariant p > text.len() ==> p == from
+        decreases text.len()-p
+    {
+        p += 1;
+    }
+    p
+}
+
+fn member(c: u8) -> bool {
+    c == 46 || c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+pub fn name_end(text: &[u8], from: usize) -> usize {
+    let mut p = from;
+    while p < text.len() && member(text[p])
+        invariant from <= p
+        invariant from > text.len() || p <= text.len()
+        invariant p > text.len() ==> p == from
+        decreases text.len()-p
+    {
+        p += 1;
+    }
+    p
+}
+
+pub fn callee(text: &[u8], from: usize) -> Option<Span> {
+    let mut p = from;
+    while p < text.len() && text[p] != 10 && text[p] != 64
+        invariant from <= p
+        decreases text.len()-p
+    {
+        p += 1;
+    }
+    if p >= text.len() || text[p] != 64 { return None; }
+    let end = name_end(&text,p+1);
+    if end <= p+1 || end >= text.len() || text[end] != 40 { return None; }
+    Some(Span { start: p+1, end: end, next: end })
+}
+
+pub fn named(text: &[u8], from: usize) -> Option<Span> {
+    let mut p = from;
+    while p < text.len()
+        invariant from <= p
+        decreases text.len()-p
+    {
+        if text[p] == 64 {
+            match callee(&text,p) {
+                Some(key) => { return Some(key); },
+                None => (),
+            }
+        }
+        p += 1;
+    }
+    None
+}
+
+fn record(spans: &mut Vec<[usize;2]>, row: [usize;2]) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut spans,1);
+    if !room { return None; }
+    vec_push(&mut spans,row);
+    Some(())
+}
+
+pub fn index(text: &[u8]) -> Option<Listing> {
+    let mut names = pool();
+    let mut spans: Vec<[usize;2]> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let end = line_end(&text,p);
+        if end <= p {
+            p += 1;
+            continue;
+        }
+        if end >= text.len() { break; }
+        let mut next = end+1;
+        if text[p] == 100 && text[end-1] == 123 && starts_with(&text[p..end],b"define ") {
+            match named(&text[p..end],0) {
+                Some(key) => {
+                    let close = find(&text,b"\n}\n",end);
+                    if close >= end && close < text.len() && text.len()-close >= 3 {
+                        if key.start > key.end || key.end > end-p { return None; }
+                        let count = size(&names);
+                        let id = intern(&mut names,&text[p+key.start..p+key.end])?;
+                        next = close+3;
+                        if id != count {
+                            eprint_bytes(b"duplicate function ");
+                            eprint_bytes(&text[p+key.start..p+key.end]);
+                            eprint_bytes(b"\n");
+                            return None;
+                        }
+                        record(&mut spans,[p,next])?;
+                    }
+                },
+                None => (),
+            }
+        }
+        p = next;
+    }
+    if spans.len() > text.len() { return None; }
+    Some(Listing { names: names, spans: spans })
+}
