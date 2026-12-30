@@ -1,4 +1,5 @@
 // Symbolic execution of the bounded Core fragment used by Norito.
+use core_state::BUFFER;
 use core_value::nothing;
 use core_value::term;
 use core_value::marked;
@@ -25,6 +26,7 @@ use core_value::outcomes;
 use core_value::Outcome;
 use core_value::is_number;
 use core_state::place;
+use core_state::peek;
 use core_state::slot_store;
 use core_layout::Observer;
 use core_layout::empty_layout;
@@ -446,7 +448,10 @@ fn push(out: &mut Vec<Path>, env: Env, live: Word) -> Option<()> uses alloc {
 
 fn append(out: &mut Vec<Path>, more: Vec<Path>) -> Option<()> uses alloc {
     let mut rest = more;
-    while rest.len() > 0 decreases rest.len() {
+    let mut left = rest.len();
+    while left > 0 decreases left {
+        left = left-1;
+        if rest.len() == 0 { return None; }
         let x = vec_remove(&mut rest,0);
         let room = vec_try_reserve(&mut out,1);
         if !room { return None; }
@@ -774,7 +779,9 @@ fn captured(on: bool) -> Request {
               record:empty_layout() }
 }
 
-pub fn plain_result() -> Request { captured(false) }
+pub fn plain_result() -> Request {
+    Request { capture:false,observe_unit:false,recorded:false,local:0,record:empty_layout() }
+}
 
 fn residue(m: &mut Model, states: &[Path]) -> Option<()> uses alloc {
     for i in 0usize..states.len() {
@@ -832,7 +839,10 @@ fn steps(m: &mut Model, p: &Program, c: &mut Calls, r: &Routine, q: &Request, li
         let v = rows[0].value;
         let mut from = mem_replace(&mut now,vec_new());
         let mut next: Vec<Path> = vec_new();
-        while from.len() > 0 decreases from.len() {
+        let mut left = from.len();
+        while left > 0 decreases left {
+            left = left-1;
+            if from.len() == 0 { return None; }
             let path = vec_remove(&mut from,0);
             let live = path.live;
             let env = path.env;
@@ -909,7 +919,10 @@ fn steps(m: &mut Model, p: &Program, c: &mut Calls, r: &Routine, q: &Request, li
                     let tested = steps(&mut m,&p,&mut c,&r,&q,head,entered,&mut answers,fuel-1)?;
                     let mut turn = tested;
                     let mut again: Vec<Path> = vec_new();
-                    while turn.len() > 0 decreases turn.len() {
+                    let mut ahead = turn.len();
+                    while ahead > 0 decreases ahead {
+                        ahead = ahead-1;
+                        if turn.len() == 0 { return None; }
                         let y = vec_remove(&mut turn,0);
                         let bit = operand_word(&mut m,&p,y.env,cond)?;
                         let yes = truth(&mut m,bit)?;
@@ -1136,7 +1149,7 @@ pub fn inputs(m: &mut Model, p: &Program, id: usize, s: &mut State) -> Option<En
     let mut e = Entry { env:env,domain:boolean_word(true),recorded:false,local:0,
                         record:empty_layout() };
     let mut next = 0usize;
-    for n in 0usize..params.len() invariant next <= 9 invariant e.domain.width == 0 {
+    for n in 0usize..params.len() invariant next <= 9 {
         if n >= params.len() { return None; }
         let mode = field(&p.doc,params[n],b"mode");
         if !is_value(&p.doc,mode,b"\"Ghost\"") {
@@ -1154,13 +1167,13 @@ pub fn inputs(m: &mut Model, p: &Program, id: usize, s: &mut State) -> Option<En
             let mutable = is_value(&p.doc,mode,b"\"RefMut\"");
             let record = has(&p,field(&p.doc,ty,b"Struct"));
             if is_value(&p.doc,ty,b"{\"Slice\":{\"Int\":\"U8\"}}") && (shared || mutable) {
-                if s.flow.buffer.tag != 0 {
+                if peek(&s,BUFFER).tag != 0 {
                     refuse(&mut m,b"multiple slice buffers");
                     return None;
                 }
                 let length = numbered(&mut m,i,b"len",0,64)?;
                 let v = buffer(&mut m,length,mutable,b"initialBytes")?;
-                s.flow.buffer = v;
+                place(&mut s,BUFFER,v)?;
                 place(&mut s,i,v)?;
                 set(&mut m,e.env,loc,v)?;
             } else if record && mutable {
@@ -1185,6 +1198,7 @@ pub fn inputs(m: &mut Model, p: &Program, id: usize, s: &mut State) -> Option<En
             if e.domain.width != 0 { return None; }
         }
     }
+    if e.domain.width != 0 { return None; }
     Some(e)
 }
 
@@ -1282,10 +1296,10 @@ fn clause(m: &mut Model, p: &Program, f: usize, env: Env, ast: usize, scope: &mu
         vec_push(&mut scope.bound,Bound { id:id,word:w });
         if parts.len() != 3 { return None; }
         let out = clause(&mut m,&p,f,env,parts[2],&mut scope,fuel-1)?;
-        while scope.bound.len() > depth decreases scope.bound.len() {
-            let last = scope.bound.len()-1;
-            let gone = vec_remove(&mut scope.bound,last);
-        }
+        // A clause removes what it binds, so only one entry is left.
+        let size = scope.bound.len();
+        if size != depth+1 { return None; }
+        let gone = vec_remove(&mut scope.bound,size-1);
         return Some(out);
     }
     if is_value(&p.doc,k,b"\"Binary\"") {

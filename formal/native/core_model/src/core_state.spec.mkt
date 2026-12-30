@@ -5,35 +5,40 @@ use core_value::no_value;
 use core_value::no_word;
 use word_terms::Word;
 
-/// The part of a machine path without its arrays.
+/// The switches of a machine path.
 #[derive(Copy)]
 pub struct Flow {
-    /// The single byte buffer lent to the entry.
-    pub buffer: Value,
     /// Whether slot holds the caller's indirect return slot.
     pub slotted: bool,
     /// Whether cells holds a private frame.
     pub framed: bool,
-    /// Q0 after loading a slice descriptor, as pointer and length.
-    pub data: Value,
-    pub size: Value,
-    /// Q0 as one 128-bit term, and Q1 as the splatted condition.
-    pub wide: Value,
-    pub lanes: Value,
     /// Numbers for the caller, copied when a path forks.
     pub mark: u64,
     pub stage: u64,
-    pub negative: Word,
-    pub zero: Word,
-    pub carry: Word,
-    pub overflow: Word,
     /// Progress through a saved FP and LR pair without a further frame.
     pub paired: u8,
-    pub guard: Word,
-    /// The condition of a taken branch whose other side is still pending.
-    pub take: Word,
     pub pc: i64,
 }
+
+/// Entries of regs after the machine registers. The buffer is the single
+/// byte buffer lent to the entry.
+pub const BUFFER: usize = 64;
+/// Q0 after loading a slice descriptor, as pointer and length.
+pub const DATA: usize = 65;
+pub const SIZE: usize = 66;
+/// Q0 as one 128-bit term, and Q1 as the splatted condition.
+pub const WIDE: usize = 67;
+pub const LANES: usize = 68;
+/// The flags, as terms of width 0.
+pub const NEGATIVE: usize = 69;
+pub const ZERO: usize = 70;
+pub const CARRY: usize = 71;
+pub const OVERFLOW: usize = 72;
+/// The condition under which this path is taken.
+pub const GUARD: usize = 73;
+/// The condition of a taken branch whose other side is still pending.
+pub const TAKE: usize = 74;
+pub const REGISTERS: usize = 75;
 
 /// One machine path. Registers 0 to 30 are X0 to X30. Entries 32 to 63
 /// belong to V0 to V31 and are only used by a caller's own instructions.
@@ -49,15 +54,8 @@ pub struct State {
     pub flow: Flow,
 }
 
-pub spec fn flow_with(framed: bool) -> Flow {
-    Flow { buffer:no_value(),slotted:false,framed:framed,data:no_value(),size:no_value(),wide:no_value(),
-           lanes:no_value(),mark:0,stage:0,negative:no_word(),zero:no_word(),carry:no_word(),overflow:no_word(),
-           paired:0,guard:no_word(),take:no_word(),pc:0 }
-}
-pub spec fn empty_state() -> State { state_with(false) }
-pub spec fn state_with(framed: bool) -> State {
-    State { regs:[],slot:[],cells:[],counts:[],flow:flow_with(framed) }
-}
+pub spec fn no_flow() -> Flow { Flow { slotted:false,framed:false,mark:0,stage:0,paired:0,pc:0 } }
+pub spec fn empty_state() -> State { State { regs:[],slot:[],cells:[],counts:[],flow:no_flow() } }
 
 /// Paths waiting for their turn. The last one is taken up first.
 pub struct Pending {
@@ -72,11 +70,11 @@ pub spec fn none_pending() -> Pending { Pending { flows:[],sizes:[],values:[],co
 pub fn pending() -> Pending uses alloc
     ensures result.flows.len() == 0;
 example pending() admits none_pending();
-example pending() forbids Pending { flows:[flow_with(false)],sizes:[],values:[],counts:[] };
+example pending() forbids Pending { flows:[no_flow()],sizes:[],values:[],counts:[] };
 
 /// Keep a copy of the path for later.
 pub fn suspend(p: &mut Pending, s: &State) -> Option<()> uses alloc
-    ensures match result { Some(_) => p.flows.len() == old(p).flows.len()+1, None => true, };
+    ensures match result { Some(_) => s.regs.len() == REGISTERS, None => true, };
 example suspend(none_pending() => none_pending(),empty_state()) admits None;
 example suspend(none_pending() => none_pending(),empty_state()) forbids Some(());
 
@@ -88,7 +86,7 @@ example take_up(none_pending() => none_pending(),empty_state() => empty_state())
 
 /// A path at the first instruction, with every register unread.
 pub fn state() -> Option<State> uses alloc
-    ensures match result { Some(s) => s.regs.len() == 64 && !s.flow.framed && !s.flow.slotted && s.flow.pc == 0, None => true, };
+    ensures match result { Some(s) => s.regs.len() == REGISTERS && !s.flow.framed && !s.flow.slotted && s.flow.pc == 0, None => true, };
 example state() admits None;
 example state() forbids Some(empty_state());
 
@@ -100,7 +98,7 @@ example peek(empty_state(),0) forbids Value { tag:9,word:no_word(),at:0,len:0 };
 
 /// Replace a register without the checks of put.
 pub fn place(s: &mut State, r: usize, v: Value) -> Option<()>
-    ensures match result { Some(_) => r < s.regs.len(), None => true, };
+    ensures match result { Some(_) => r < old(s).regs.len(), None => true, };
 example place(empty_state() => empty_state(),0,no_value()) admits None;
 example place(empty_state() => empty_state(),0,no_value()) forbids Some(());
 
@@ -112,13 +110,15 @@ example get(blank_model() => blank_model(),empty_state() => empty_state(),32,8) 
 example get(blank_model() => blank_model(),empty_state() => empty_state(),31,8) forbids Some(no_word());
 
 /// Write a term, extended with zeros to 64 bits. Register 31 discards it.
-pub fn put(m: &mut Model, s: &mut State, r: usize, w: Word) -> Option<()> uses alloc;
+pub fn put(m: &mut Model, s: &mut State, r: usize, w: Word) -> Option<()> uses alloc
+    ensures match result { Some(_) => r != 18, None => true, };
 example put(blank_model() => blank_model(),empty_state() => empty_state(),31,no_word()) admits Some(());
 example put(blank_model() => blank_model(),empty_state() => empty_state(),18,no_word()) admits None;
+example put(blank_model() => blank_model(),empty_state() => empty_state(),18,no_word()) forbids Some(());
 
 /// Store a term or a 64-bit pointer at an offset from the frame's base.
 pub fn stack_write(m: &mut Model, s: &mut State, at: i64, bits: u32, v: Value) -> Option<()> uses alloc
-    ensures match result { Some(_) => at >= 0 && s.flow.framed, None => true, };
+    ensures match result { Some(_) => at >= 0 && old(s).flow.framed, None => true, };
 example stack_write(blank_model() => blank_model(),empty_state() => empty_state(),0,8,no_value()) admits None;
 example stack_write(blank_model() => blank_model(),empty_state() => empty_state(),0,8,no_value()) forbids Some(());
 
@@ -130,13 +130,14 @@ example stack_read(blank_model() => blank_model(),empty_state(),0,8) forbids Som
 
 /// Store into the caller's return slot, which base must point to.
 pub fn slot_store(m: &mut Model, s: &mut State, base: usize, at: i64, w: Word) -> Option<()> uses alloc
-    ensures match result { Some(_) => at >= 0 && s.flow.slotted, None => true, };
+    ensures match result { Some(_) => at >= 0 && old(s).flow.slotted, None => true, };
 example slot_store(blank_model() => blank_model(),empty_state() => empty_state(),0,0,no_word()) admits None;
 example slot_store(blank_model() => blank_model(),empty_state() => empty_state(),0,0,no_word()) forbids Some(());
 
 /// Execute a frame allocation or release, a spill, a reload or a pointer
 /// move. Some(false) leaves the instruction to the ordinary decoder.
 pub fn stack_step(m: &mut Model, s: &mut State, w: u32) -> Option<bool> uses alloc
-    ensures match result { Some(_) => true, None => true, };
+    ensures match result { Some(done) => (w & 0xffc003ff) == 0xd10003ff ==> done, None => true, };
 example stack_step(blank_model() => blank_model(),empty_state() => empty_state(),0) admits Some(false);
 example stack_step(blank_model() => blank_model(),empty_state() => empty_state(),0xd10043ff) admits None;
+example stack_step(blank_model() => blank_model(),empty_state() => empty_state(),0xd10043ff) forbids Some(false);

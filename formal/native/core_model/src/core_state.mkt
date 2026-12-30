@@ -19,15 +19,12 @@ use std::bit_fields::sign_extend;
 
 pub fn state() -> Option<State> {
     let mut regs: Vec<Value> = vec_new();
-    let room = vec_try_reserve(&mut regs,64);
+    let room = vec_try_reserve(&mut regs,REGISTERS);
     if !room { return None; }
-    for i in 0usize..64usize invariant regs.len() == i invariant capacity(regs) >= 64 {
-        vec_push(&mut regs,nothing());
+    for i in 0usize..REGISTERS invariant regs.len() == i invariant capacity(regs) >= REGISTERS {
+        vec_push(&mut regs,if i < NEGATIVE { nothing() } else { term(boolean(false)) });
     }
-    let no = boolean(false);
-    let f = Flow { buffer:nothing(),slotted:false,framed:false,data:nothing(),size:nothing(),wide:nothing(),
-                   lanes:nothing(),mark:0,stage:0,negative:no,zero:no,carry:no,overflow:no,paired:0,guard:no,
-                   take:no,pc:0 };
+    let f = Flow { slotted:false,framed:false,mark:0,stage:0,paired:0,pc:0 };
     Some(State { regs:regs,slot:vec_new(),cells:vec_new(),counts:vec_new(),flow:f })
 }
 
@@ -36,8 +33,8 @@ pub fn pending() -> Pending {
 }
 
 pub fn suspend(p: &mut Pending, s: &State) -> Option<()> {
-    if s.regs.len() != 64 { return None; }
-    let a = vec_try_reserve(&mut p.values,64);
+    if s.regs.len() != REGISTERS { return None; }
+    let a = vec_try_reserve(&mut p.values,REGISTERS);
     if !a { return None; }
     vec_extend_from_slice(&mut p.values,&s.regs);
     let b = vec_try_reserve(&mut p.values,s.slot.len());
@@ -63,22 +60,31 @@ fn unload(from: &mut Vec<Value>, n: usize) -> Option<Vec<Value>> uses alloc {
     if n > from.len() { return None; }
     let at = from.len()-n;
     let mut out: Vec<Value> = vec_new();
-    let room = vec_try_reserve(&mut out,n);
-    if !room { return None; }
-    vec_extend_from_slice(&mut out,&from[at..]);
-    while from.len() > at decreases from.len() {
-        let last = from.len()-1;
-        let gone = vec_remove(&mut from,last);
+    for i in at..from.len() {
+        let room = vec_try_reserve(&mut out,1);
+        if !room || i >= from.len() { return None; }
+        vec_push(&mut out,from[i]);
+    }
+    let mut left = n;
+    while left > 0 decreases left {
+        left = left-1;
+        let size = from.len();
+        if size == 0 { return None; }
+        let gone = vec_remove(&mut from,size-1);
     }
     Some(out)
 }
 
 pub fn take_up(p: &mut Pending, s: &mut State) -> Option<bool> {
     if p.flows.len() == 0 { return Some(false); }
-    if p.sizes.len() == 0 || p.counts.len() < s.counts.len() { return None; }
-    let cells = unload(&mut p.values,p.sizes[p.sizes.len()-1][1])?;
-    let slot = unload(&mut p.values,p.sizes[p.sizes.len()-1][0])?;
-    let regs = unload(&mut p.values,64)?;
+    let top = p.flows.len();
+    let end = p.sizes.len();
+    if end == 0 || p.counts.len() < s.counts.len() { return None; }
+    let flow = vec_remove(&mut p.flows,top-1);
+    let pair = vec_remove(&mut p.sizes,end-1);
+    let cells = unload(&mut p.values,pair[1])?;
+    let slot = unload(&mut p.values,pair[0])?;
+    let regs = unload(&mut p.values,REGISTERS)?;
     s.cells = cells;
     s.slot = slot;
     s.regs = regs;
@@ -89,10 +95,7 @@ pub fn take_up(p: &mut Pending, s: &mut State) -> Option<bool> {
         if i >= s.counts.len() { return None; }
         s.counts[i] = vec_remove(&mut p.counts,last);
     }
-    let end = p.sizes.len()-1;
-    let gone = vec_remove(&mut p.sizes,end);
-    let top = p.flows.len()-1;
-    s.flow = vec_remove(&mut p.flows,top);
+    s.flow = flow;
     Some(true)
 }
 
@@ -421,21 +424,21 @@ pub fn stack_step(m: &mut Model, s: &mut State, w: u32) -> Option<bool> {
             return None;
         }
         let b = contents(&m,peek(&s,n))?;
-        s.flow.wide = nothing();
-        s.flow.data = pointer(num(0,64));
-        s.flow.size = term(b.length);
+        place(&mut s,WIDE,nothing())?;
+        place(&mut s,DATA,pointer(num(0,64)))?;
+        place(&mut s,SIZE,term(b.length))?;
         return Some(true);
     }
     match base {
         Some(at) => {
             if top == 0x3d800000 {
-                if d != 0 || s.flow.data.tag == 0 {
+                if d != 0 || peek(&s,DATA).tag == 0 {
                     refuse(&mut m,b"uninitialized SIMD descriptor spill");
                     return None;
                 }
                 let off = at +% (16*%imm) as i64;
-                let low = s.flow.data;
-                let high = s.flow.size;
+                let low = peek(&s,DATA);
+                let high = peek(&s,SIZE);
                 stack_write(&mut m,&mut s,off,64,low)?;
                 stack_write(&mut m,&mut s,off +% 8,64,high)?;
                 return Some(true);

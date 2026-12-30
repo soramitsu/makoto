@@ -52,23 +52,29 @@ pub struct Machine {
     pub visits: Vec<Visit>,
 }
 
+pub spec fn busy_machine() -> Machine {
+    Machine { words:[],address:0,state:empty_state(),running:true,pending:none_pending(),rejected:[],stores:[],visits:[] }
+}
 pub spec fn no_machine() -> Machine {
     Machine { words:[],address:0,state:empty_state(),running:false,pending:none_pending(),rejected:[],stores:[],visits:[] }
 }
 
+/// What the machine reached. The word is an instruction or an address.
 #[derive(Copy)]
-pub enum Event {
-    /// All paths have ended.
-    Done,
-    /// The instruction at state.pc. Handle it and call skip, or execute it.
-    Fetch(u32),
-    /// The path returns. Compute the result, then call leave.
-    Return,
-    /// An ordinary instruction was executed.
-    Step,
-    /// A linked call to this address. Update the state, then call resume.
-    Call(u64),
+pub struct Event {
+    pub kind: u8,
+    pub word: u64,
 }
+/// All paths have ended.
+pub const DONE: u8 = 0;
+/// The instruction at state.flow.pc. Handle it and call skip, or execute it.
+pub const FETCH: u8 = 1;
+/// The path returns. Compute the result, then call leave.
+pub const RETURN: u8 = 2;
+/// An ordinary instruction was executed.
+pub const STEP: u8 = 3;
+/// A linked call to the address. Update the state, then call resume.
+pub const CALL: u8 = 4;
 
 /// Start at the first instruction under the domain condition, with
 /// arbitrary flags. The state holds the arguments.
@@ -80,26 +86,27 @@ example machine(blank_model() => blank_model(),b"x",0,empty_state(),no_word()) f
 /// Advance to the next instruction, taking up a pending branch when the
 /// current path has ended.
 pub fn next(m: &mut Model, x: &mut Machine) -> Option<Event> uses alloc
-    ensures match result { Some(Event::Fetch(_)) => x.running, Some(Event::Done) => !x.running, _ => true, };
-example next(blank_model() => blank_model(),no_machine() => no_machine()) admits Some(Event::Done);
-example next(blank_model() => blank_model(),no_machine() => no_machine()) forbids Some(Event::Fetch(0));
+    ensures match result { Some(e) => e.kind == DONE ==> !x.running, None => true, };
+example next(blank_model() => blank_model(),no_machine() => no_machine()) admits Some(Event { kind:DONE,word:0 });
+example next(blank_model() => blank_model(),no_machine() => busy_machine()) forbids Some(Event { kind:DONE,word:0 });
 
 /// Continue after an instruction handled by the caller.
 pub fn skip(x: &mut Machine)
     ensures x.running == old(x).running && x.address == old(x).address;
-example skip(no_machine() => no_machine()) forbids ();
+example skip(busy_machine() => busy_machine());
+example skip(no_machine() => busy_machine()) forbids ();
 
 /// Execute the fetched instruction. A call is left to the caller.
 pub fn execute(m: &mut Model, x: &mut Machine, k: &Constants) -> Option<Event> uses alloc
-    ensures match result { Some(Event::Done) => false, _ => true, };
+    ensures match result { Some(e) => e.kind != DONE, None => true, };
 example execute(blank_model() => blank_model(),no_machine() => no_machine(),Constants { address:0,bytes:[] }) admits None;
 example execute(blank_model() => blank_model(),no_machine() => no_machine(),Constants { address:0,bytes:[] })
-    forbids Some(Event::Done);
+    forbids Some(Event { kind:DONE,word:0 });
 
 /// Continue after a call under the condition that the machine passed the
 /// expected arguments. The flags become arbitrary.
 pub fn resume(m: &mut Model, x: &mut Machine, condition: Word, invocation: u64) -> Option<()> uses alloc
-    ensures match result { Some(_) => x.running == old(x).running, None => true, };
+    ensures match result { Some(_) => condition.width == 0, None => true, };
 example resume(blank_model() => blank_model(),no_machine() => no_machine(),
                Word { kind:0,id:0,width:8,literal:0,high:0,sample:0 },1) admits None;
 example resume(blank_model() => blank_model(),no_machine() => no_machine(),
@@ -109,8 +116,7 @@ example resume(blank_model() => blank_model(),no_machine() => no_machine(),
 pub fn leave(x: &mut Machine)
     ensures !x.running && x.address == old(x).address;
 example leave(no_machine() => no_machine());
-example leave(no_machine() => Machine { words:[],address:0,state:empty_state(),running:true,pending:none_pending(),
-                                        rejected:[],stores:[],visits:[] }) forbids ();
+example leave(no_machine() => busy_machine()) forbids ();
 
 /// Close the current path with the pending refusal. None without one,
 /// because then the operation failed for another reason.
@@ -121,15 +127,15 @@ example reject(blank_model() => blank_model(),no_machine() => no_machine()) forb
 
 /// Note a restriction without closing the path.
 pub fn note(x: &mut Machine, text: &[u8]) -> Option<()> uses alloc
-    ensures match result { Some(_) => x.running == old(x).running, None => true, };
-example note(no_machine() => no_machine(),b"") admits Some(());
-example note(no_machine() => Machine { words:[],address:0,state:empty_state(),running:true,pending:none_pending(),
-                                       rejected:[],stores:[],visits:[] },b"") forbids Some(());
+    ensures match result { Some(_) => x.rejected.len() > 0, None => true, };
+example note(no_machine() => no_machine(),b"") admits None;
+example note(no_machine() => no_machine(),b"") forbids Some(());
 
 /// The observed result at a return: the observer's encoding, or the low
 /// bits of X0. observe appends an arbitrary byte of the final buffer.
 pub fn returned(m: &mut Model, s: &mut State, o: &Observer, unit: bool, bits: u32, observe: bool) -> Option<Word> uses alloc
-    ensures match result { Some(_) => true, None => true, };
+    ensures match result { Some(w) => (unit && !observe && o.option == 0 && !o.aggregated && !o.recorded) ==> w.width == 1,
+                           None => true, };
 example returned(blank_model() => blank_model(),empty_state() => empty_state(),no_observer(),true,1,false)
     admits Some(Word { kind:0,id:0,width:1,literal:0,high:0,sample:0 });
 example returned(blank_model() => blank_model(),empty_state() => empty_state(),no_observer(),true,1,false)
@@ -143,7 +149,6 @@ pub fn run_machine(m: &mut Model, x: &mut Machine, k: &Constants, c: &mut Calls,
 example run_machine(blank_model() => blank_model(),no_machine() => no_machine(),Constants { address:0,bytes:[] },
     no_calls() => no_calls(),
     false,no_observer(),true,1,false) admits Some([]);
-example run_machine(blank_model() => blank_model(),no_machine() => Machine { words:[],address:0,state:empty_state(),
-    running:true,pending:none_pending(),rejected:[],stores:[],visits:[] },Constants { address:0,bytes:[] },
+example run_machine(blank_model() => blank_model(),no_machine() => busy_machine(),Constants { address:0,bytes:[] },
     no_calls() => no_calls(),
     false,no_observer(),true,1,false) forbids Some([]);

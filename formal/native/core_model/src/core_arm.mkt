@@ -1,4 +1,15 @@
 // Decode and symbolically execute a bounded fragment of little-endian AArch64.
+use core_state::BUFFER;
+use core_state::CARRY;
+use core_state::DATA;
+use core_state::GUARD;
+use core_state::LANES;
+use core_state::NEGATIVE;
+use core_state::OVERFLOW;
+use core_state::SIZE;
+use core_state::TAKE;
+use core_state::WIDE;
+use core_state::ZERO;
 use core_value::nothing;
 use core_value::term;
 use core_value::marked;
@@ -70,11 +81,11 @@ pub fn machine(m: &mut Model, code: &[u8], address: u64, start: State, domain: W
     let f1 = arbitrary(&mut m,b"flag",1,b"")?;
     let f2 = arbitrary(&mut m,b"flag",2,b"")?;
     let f3 = arbitrary(&mut m,b"flag",3,b"")?;
-    s.flow.negative = f0;
-    s.flow.zero = f1;
-    s.flow.carry = f2;
-    s.flow.overflow = f3;
-    s.flow.guard = domain;
+    place(&mut s,NEGATIVE,term(f0))?;
+    place(&mut s,ZERO,term(f1))?;
+    place(&mut s,CARRY,term(f2))?;
+    place(&mut s,OVERFLOW,term(f3))?;
+    place(&mut s,GUARD,term(domain))?;
     s.flow.pc = 0;
     s.flow.paired = 0;
     s.counts = counts;
@@ -91,24 +102,34 @@ pub fn skip(x: &mut Machine) { x.state.flow.pc = x.state.flow.pc +% 1; }
 
 pub fn leave(x: &mut Machine) { x.running = false; }
 
-pub fn note(x: &mut Machine, text: &[u8]) -> Option<()> {
+// Keep the reasons sorted and distinct.
+fn insert(rows: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> uses alloc
+    ensures match result { Some(_) => rows.len() > 0, None => true, }
+{
     let mut at = 0usize;
-    while at < x.rejected.len() decreases x.rejected.len()-at {
-        if equal(&x.rejected[at],&text) { return Some(()); }
-        if compare(&x.rejected[at],&text) > 0 { break; }
+    while at < rows.len() decreases rows.len()-at {
+        if equal(&rows[at],&text) { return Some(()); }
+        if compare(&rows[at],&text) > 0 { break; }
         at = at+1;
     }
     let row = copy(&text)?;
-    let room = vec_try_reserve(&mut x.rejected,1);
+    let room = vec_try_reserve(&mut rows,1);
     if !room { return None; }
     let mut carry = row;
-    while at < x.rejected.len() decreases x.rejected.len()-at {
-        carry = mem_replace(&mut x.rejected[at],carry);
+    let size = rows.len();
+    while at < size decreases size-at {
+        if at >= rows.len() { return None; }
+        carry = mem_replace(&mut rows[at],carry);
         at = at+1;
     }
-    vec_push(&mut x.rejected,carry);
+    let again = vec_try_reserve(&mut rows,1);
+    if !again { return None; }
+    vec_push(&mut rows,carry);
+    if rows.len() == 0 { return None; }
     Some(())
 }
+
+pub fn note(x: &mut Machine, text: &[u8]) -> Option<()> { insert(&mut x.rejected,&text) }
 
 pub fn reject(m: &mut Model, x: &mut Machine) -> Option<()> {
     if m.reason.len() == 0 { return None; }
@@ -124,15 +145,18 @@ pub fn next(m: &mut Model, x: &mut Machine) -> Option<Event> {
         left = left-1;
         if !x.running {
             let any = take_up(&mut x.pending,&mut x.state)?;
-            if !any { return Some(Event::Done); }
-            let not = inv(&mut m.terms,x.state.flow.take)?;
-            let prior = x.state.flow.guard;
+            if !any {
+                x.running = false;
+                return Some(Event { kind:DONE,word:0 });
+            }
+            let not = inv(&mut m.terms,peek(&x.state,TAKE).word)?;
+            let prior = peek(&x.state,GUARD).word;
             let guard = both(&mut m,prior,not)?;
-            x.state.flow.guard = guard;
+            place(&mut x.state,GUARD,term(guard))?;
             x.state.flow.pc = x.state.flow.pc +% 1;
             x.running = true;
         }
-        if is_number(x.state.flow.guard,0) {
+        if is_number(peek(&x.state,GUARD).word,0) {
             x.running = false;
         } else {
             let pc = x.state.flow.pc;
@@ -150,14 +174,14 @@ pub fn next(m: &mut Model, x: &mut Machine) -> Option<Event> {
                     let w = x.words[i];
                     let nested = x.state.flow.paired != 0;
                     if w == 0xd65f03c0 {
-                        if !nested && !x.state.flow.framed { return Some(Event::Return); }
+                        if !nested && !x.state.flow.framed { return Some(Event { kind:RETURN,word:0 }); }
                         refuse(&mut m,b"unrestored frame");
                         reject(&mut m,&mut x)?;
                     } else if nested && (w & 0xffc003ff) == 0xd10003ff {
                         refuse(&mut m,b"stack frame nested in saved FP/LR pair");
                         reject(&mut m,&mut x)?;
                     } else {
-                        return Some(Event::Fetch(w));
+                        return Some(Event { kind:FETCH,word:w as u64 });
                     }
                 }
             }
@@ -167,17 +191,18 @@ pub fn next(m: &mut Model, x: &mut Machine) -> Option<Event> {
 }
 
 pub fn resume(m: &mut Model, x: &mut Machine, condition: Word, invocation: u64) -> Option<()> {
-    let prior = x.state.flow.guard;
+    if condition.width != 0 { return None; }
+    let prior = peek(&x.state,GUARD).word;
     let guard = both(&mut m,prior,condition)?;
-    x.state.flow.guard = guard;
+    place(&mut x.state,GUARD,term(guard))?;
     let f0 = call_flag(&mut m,invocation,0)?;
     let f1 = call_flag(&mut m,invocation,1)?;
     let f2 = call_flag(&mut m,invocation,2)?;
     let f3 = call_flag(&mut m,invocation,3)?;
-    x.state.flow.negative = f0;
-    x.state.flow.zero = f1;
-    x.state.flow.carry = f2;
-    x.state.flow.overflow = f3;
+    place(&mut x.state,NEGATIVE,term(f0))?;
+    place(&mut x.state,ZERO,term(f1))?;
+    place(&mut x.state,CARRY,term(f2))?;
+    place(&mut x.state,OVERFLOW,term(f3))?;
     x.state.flow.pc = x.state.flow.pc +% 1;
     Some(())
 }
@@ -275,16 +300,16 @@ fn compared(m: &mut Model, a: Word, b: Word, sub: bool) -> Option<Compared> uses
 
 fn condition(m: &mut Model, s: &State, c: u32) -> Option<Word> uses alloc {
     // Every condition is formed, as the numbering of the terms expects.
-    let not = inv(&mut m.terms,s.flow.zero)?;
-    let hi = both(&mut m,s.flow.carry,not)?;
-    let ge = op(&mut m.terms,s.flow.negative,b"==",s.flow.overflow)?;
+    let not = inv(&mut m.terms,peek(&s,ZERO).word)?;
+    let hi = both(&mut m,peek(&s,CARRY).word,not)?;
+    let ge = op(&mut m.terms,peek(&s,NEGATIVE).word,b"==",peek(&s,OVERFLOW).word)?;
     let gt = both(&mut m,not,ge)?;
     let k = (c >> 1) & 7;
     let mut p = boolean(true);
-    if k == 0 { p = s.flow.zero; }
-    else if k == 1 { p = s.flow.carry; }
-    else if k == 2 { p = s.flow.negative; }
-    else if k == 3 { p = s.flow.overflow; }
+    if k == 0 { p = peek(&s,ZERO).word; }
+    else if k == 1 { p = peek(&s,CARRY).word; }
+    else if k == 2 { p = peek(&s,NEGATIVE).word; }
+    else if k == 3 { p = peek(&s,OVERFLOW).word; }
     else if k == 4 { p = hi; }
     else if k == 5 { p = ge; }
     else if k == 6 { p = gt; }
@@ -312,14 +337,14 @@ fn masked(m: &mut Model, a: Word, mask: u128, bits: u32) -> Option<Word> uses al
 }
 
 fn extent(m: &Model, s: &State) -> Option<Word> {
-    let b = contents(&m,s.flow.buffer)?;
+    let b = contents(&m,peek(&s,BUFFER))?;
     Some(b.length)
 }
 
 fn restrict(m: &mut Model, s: &mut State, claim: Word) -> Option<()> uses alloc {
-    let prior = s.flow.guard;
+    let prior = peek(&s,GUARD).word;
     let guard = both(&mut m,prior,claim)?;
-    s.flow.guard = guard;
+    place(&mut s,GUARD,term(guard))?;
     Some(())
 }
 
@@ -331,13 +356,13 @@ fn inside(m: &mut Model, s: &mut State, index: Word) -> Option<()> uses alloc {
 }
 
 fn byte_at(m: &mut Model, s: &State, index: Word) -> Option<Word> uses alloc {
-    let w = load(&mut m,s.flow.buffer,index)?;
+    let w = load(&mut m,peek(&s,BUFFER),index)?;
     Some(w)
 }
 
 fn write_byte(m: &mut Model, s: &mut State, index: Word, byte: Word) -> Option<()> uses alloc {
-    let next = store(&mut m,s.flow.buffer,index,byte)?;
-    s.flow.buffer = next;
+    let next = store(&mut m,peek(&s,BUFFER),index,byte)?;
+    place(&mut s,BUFFER,next)?;
     Some(())
 }
 
@@ -366,7 +391,7 @@ fn field_load(m: &mut Model, s: &State, rn: usize, off: u64, size: u32) -> Optio
 
 fn log_store(m: &Model, x: &mut Machine, index: Word, n: u64) -> Option<()> uses alloc {
     let length = extent(&m,&x.state)?;
-    let row = Store { address:x.address +% ((x.state.flow.pc as% u64) *% 4),guard:x.state.flow.guard,index:index,count:n,capacity:length };
+    let row = Store { address:x.address +% ((x.state.flow.pc as% u64) *% 4),guard:peek(&x.state,GUARD).word,index:index,count:n,capacity:length };
     let room = vec_try_reserve(&mut x.stores,1);
     if !room { return None; }
     vec_push(&mut x.stores,row);
@@ -396,25 +421,25 @@ fn displacement(w: u32, start: u32, bits: u32) -> Option<i64> {
 // NEON forms used by the emitted copies and the two-lane selects.
 fn vector(m: &mut Model, s: &mut State, w: u32) -> Option<bool> uses alloc {
     if w == 0x3cc083e0 && s.flow.framed {
-        s.flow.data = nothing();
-        s.flow.size = nothing();
+        place(&mut s,DATA,nothing())?;
+        place(&mut s,SIZE,nothing())?;
         let v = stack_read(&mut m,&s,8,128)?;
-        s.flow.wide = v;
+        place(&mut s,WIDE,v)?;
         return Some(true);
     }
     if w == 0x0e040d01 {
         let lane = get(&mut m,&mut s,8,32)?;
         let pair = concat(&mut m,lane,lane)?;
         let all = resize(&mut m.terms,pair,128)?;
-        s.flow.lanes = term(all);
+        place(&mut s,LANES,term(all))?;
         return Some(true);
     }
-    if (w == 0x2f20a421 || w == 0x4f7f5421 || w == 0x4ee0a821) && s.flow.lanes.tag != 0 {
+    if (w == 0x2f20a421 || w == 0x4f7f5421 || w == 0x4ee0a821) && peek(&s,LANES).tag != 0 {
         let bits = if w == 0x2f20a421 { 32u32 } else { 64u32 };
-        let mut low = s.flow.lanes.word;
+        let mut low = peek(&s,LANES).word;
         let mut high = low;
         for j in 0u32..2u32 {
-            let v = extract(&mut m,s.flow.lanes.word,bits *% j,bits)?;
+            let v = extract(&mut m,peek(&s,LANES).word,bits *% j,bits)?;
             let mut lane = v;
             if w == 0x2f20a421 {
                 lane = resize(&mut m.terms,v,64)?;
@@ -427,28 +452,28 @@ fn vector(m: &mut Model, s: &mut State, w: u32) -> Option<bool> uses alloc {
             if j == 0 { low = lane; } else { high = lane; }
         }
         let both_lanes = concat(&mut m,high,low)?;
-        s.flow.lanes = term(both_lanes);
+        place(&mut s,LANES,term(both_lanes))?;
         return Some(true);
     }
-    if w == 0x4e201c20 && s.flow.lanes.tag != 0 && s.flow.wide.tag != 0 {
-        let v = op(&mut m.terms,s.flow.lanes.word,b"&&&",s.flow.wide.word)?;
-        s.flow.wide = term(v);
+    if w == 0x4e201c20 && peek(&s,LANES).tag != 0 && peek(&s,WIDE).tag != 0 {
+        let v = op(&mut m.terms,peek(&s,LANES).word,b"&&&",peek(&s,WIDE).word)?;
+        place(&mut s,WIDE,term(v))?;
         return Some(true);
     }
-    if w == 0x3c808260 && s.flow.wide.tag != 0 {
-        let v = s.flow.wide.word;
+    if w == 0x3c808260 && peek(&s,WIDE).tag != 0 {
+        let v = peek(&s,WIDE).word;
         slot_store(&mut m,&mut s,19,8,v)?;
         return Some(true);
     }
     if w == 0x6f00e400 {
-        s.flow.data = nothing();
-        s.flow.size = nothing();
-        s.flow.wide = term(num(0,128));
+        place(&mut s,DATA,nothing())?;
+        place(&mut s,SIZE,nothing())?;
+        place(&mut s,WIDE,term(num(0,128)))?;
         return Some(true);
     }
-    if (w & 0xffc07fff) == 0xad000100 && s.flow.wide.tag != 0 {
+    if (w & 0xffc07fff) == 0xad000100 && peek(&s,WIDE).tag != 0 {
         let off = displacement(w,15,7)? *% 16;
-        let v = s.flow.wide.word;
+        let v = peek(&s,WIDE).word;
         slot_store(&mut m,&mut s,8,off,v)?;
         slot_store(&mut m,&mut s,8,off +% 16,v)?;
         return Some(true);
@@ -484,11 +509,11 @@ fn insert_bits(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()> us
 }
 
 fn branch(m: &mut Model, x: &mut Machine, target: i64, take: Word) -> Option<()> uses alloc {
-    let prior = x.state.flow.guard;
+    let prior = peek(&x.state,GUARD).word;
     let guard = both(&mut m,prior,take)?;
-    x.state.flow.take = take;
+    place(&mut x.state,TAKE,term(take))?;
     suspend(&mut x.pending,&x.state)?;
-    x.state.flow.guard = guard;
+    place(&mut x.state,GUARD,term(guard))?;
     x.state.flow.pc = target;
     Some(())
 }
@@ -530,11 +555,11 @@ fn wide_immediate(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()>
     Some(())
 }
 
-fn set_flags(s: &mut State, c: Compared) {
-    s.flow.negative = c.negative;
-    s.flow.zero = c.zero;
-    s.flow.carry = c.carry;
-    s.flow.overflow = c.overflow;
+fn set_flags(s: &mut State, c: Compared) -> Option<()> {
+    place(&mut s,NEGATIVE,term(c.negative))?;
+    place(&mut s,ZERO,term(c.zero))?;
+    place(&mut s,CARRY,term(c.carry))?;
+    place(&mut s,OVERFLOW,term(c.overflow))
 }
 
 fn stack_difference(m: &mut Model, s: &mut State, w: u32, left: i64, right: i64) -> Option<()> uses alloc {
@@ -551,10 +576,10 @@ fn stack_difference(m: &mut Model, s: &mut State, w: u32, left: i64, right: i64)
         let lhs = op(&mut m.terms,base,b"+",num(left as u128,64))?;
         let rhs = op(&mut m.terms,base,b"+",num(right as u128,64))?;
         let c = compared(&mut m,lhs,rhs,true)?;
-        s.flow.negative = boolean(left < right);
-        s.flow.zero = boolean(left == right);
-        s.flow.carry = boolean(left >= right);
-        s.flow.overflow = c.overflow;
+        place(&mut s,NEGATIVE,term(boolean(left < right)))?;
+        place(&mut s,ZERO,term(boolean(left == right)))?;
+        place(&mut s,CARRY,term(boolean(left >= right)))?;
+        place(&mut s,OVERFLOW,term(c.overflow))?;
     }
     let out = num(((left -% right) as% u64) as u128,64);
     put(&mut m,&mut s,(w & 31) as usize,out)?;
@@ -595,7 +620,7 @@ fn add_sub(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()> uses a
     let mut out = a;
     if sets {
         let c = compared(&mut m,a,b,sub)?;
-        set_flags(&mut s,c);
+        set_flags(&mut s,c)?;
         out = c.out;
     } else {
         out = add_or_sub(&mut m,a,b,sub)?;
@@ -628,10 +653,10 @@ fn logical(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()> uses a
     if opc == 3 {
         let n = sign(&mut m,out)?;
         let z = op(&mut m.terms,out,b"==",num(0,bits))?;
-        s.flow.negative = n;
-        s.flow.zero = z;
-        s.flow.carry = boolean(false);
-        s.flow.overflow = boolean(false);
+        place(&mut s,NEGATIVE,term(n))?;
+        place(&mut s,ZERO,term(z))?;
+        place(&mut s,CARRY,term(boolean(false)))?;
+        place(&mut s,OVERFLOW,term(boolean(false)))?;
     }
     put(&mut m,&mut s,rd,out)?;
     Some(())
@@ -648,10 +673,10 @@ fn conditional_compare(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Optio
     let z = choose(&mut m.terms,take,c.zero,boolean(w & 4 != 0))?;
     let y = choose(&mut m.terms,take,c.carry,boolean(w & 2 != 0))?;
     let v = choose(&mut m.terms,take,c.overflow,boolean(w & 1 != 0))?;
-    s.flow.negative = n;
-    s.flow.zero = z;
-    s.flow.carry = y;
-    s.flow.overflow = v;
+    place(&mut s,NEGATIVE,term(n))?;
+    place(&mut s,ZERO,term(z))?;
+    place(&mut s,CARRY,term(y))?;
+    place(&mut s,OVERFLOW,term(v))?;
     Some(())
 }
 
@@ -1154,28 +1179,28 @@ pub fn execute(m: &mut Model, x: &mut Machine, k: &Constants) -> Option<Event> {
     let w = x.words[i];
     let bits = if w >> 31 != 0 { 64u32 } else { 32u32 };
     let private = stack_step(&mut m,&mut x.state,w)?;
-    if private { skip(&mut x); return Some(Event::Step); }
+    if private { skip(&mut x); return Some(Event { kind:STEP,word:0 }); }
     if (w & 0xfc000000) == 0x94000000 {
         let far = displacement(w,0,26)? +% pc;
-        return Some(Event::Call(x.address +% ((far as% u64) *% 4)));
+        return Some(Event { kind:CALL,word:x.address +% ((far as% u64) *% 4) });
     }
     let lanes = vector(&mut m,&mut x.state,w)?;
-    if lanes { skip(&mut x); return Some(Event::Step); }
+    if lanes { skip(&mut x); return Some(Event { kind:STEP,word:0 }); }
     if (w & 0x7f800000) == 0x33000000 && ((w >> 22) & 1) == (w >> 31) {
         insert_bits(&mut m,&mut x.state,w,bits)?;
         skip(&mut x);
-        return Some(Event::Step);
+        return Some(Event { kind:STEP,word:0 });
     }
     let moved = pointers(&mut m,&mut x,w)?;
-    if moved { skip(&mut x); return Some(Event::Step); }
+    if moved { skip(&mut x); return Some(Event { kind:STEP,word:0 }); }
     let jumped = control(&mut m,&mut x,w,bits)?;
-    if jumped { return Some(Event::Step); }
+    if jumped { return Some(Event { kind:STEP,word:0 }); }
     let addressed = image_address(&mut m,&mut x,&k,w)?;
-    if addressed { skip(&mut x); return Some(Event::Step); }
+    if addressed { skip(&mut x); return Some(Event { kind:STEP,word:0 }); }
     let computed = arithmetic(&mut m,&mut x,w,bits)?;
-    if computed { skip(&mut x); return Some(Event::Step); }
+    if computed { skip(&mut x); return Some(Event { kind:STEP,word:0 }); }
     let accessed = memory(&mut m,&mut x,w)?;
-    if accessed { skip(&mut x); return Some(Event::Step); }
+    if accessed { skip(&mut x); return Some(Event { kind:STEP,word:0 }); }
     let text = spelled(w)?;
     refuse(&mut m,&text);
     None
@@ -1217,38 +1242,33 @@ pub fn run_machine(m: &mut Model, x: &mut Machine, k: &Constants, c: &mut Calls,
     while left > 0 decreases left {
         left = left-1;
         let event = next(&mut m,&mut x)?;
-        match event {
-            Event::Done => { return Some(out); },
-            Event::Return => {
-                let value = returned(&mut m,&mut x.state,&o,unit,bits,observe);
-                match value {
-                    Some(v) => {
-                        let room = vec_try_reserve(&mut out,1);
-                        if !room { return None; }
-                        vec_push(&mut out,Outcome { guard:x.state.flow.guard,value:v });
-                        let more = vec_try_reserve(&mut x.visits,1);
-                        if !more { return None; }
-                        let counts = mem_replace(&mut x.state.counts,vec_new());
-                        vec_push(&mut x.visits,Visit { guard:x.state.flow.guard,counts:counts });
-                        leave(&mut x);
-                    },
-                    None => { reject(&mut m,&mut x)?; },
-                }
-            },
-            Event::Fetch(_) => {
-                let done = execute(&mut m,&mut x,&k);
-                match done {
-                    Some(step) => {
-                        match step {
-                            Event::Call(to) => { linked_call(&mut m,&mut x,&mut c,linked,to)?; },
-                            _ => {},
-                        }
-                    },
-                    None => { reject(&mut m,&mut x)?; },
-                }
-            },
-            _ => { return None; },
+        if event.kind == DONE {
+            x.running = false;
+            return Some(out);
         }
+        if event.kind == RETURN {
+            let value = returned(&mut m,&mut x.state,&o,unit,bits,observe);
+            match value {
+                Some(v) => {
+                    let guard = peek(&x.state,GUARD).word;
+                    let room = vec_try_reserve(&mut out,1);
+                    if !room { return None; }
+                    vec_push(&mut out,Outcome { guard:guard,value:v });
+                    let more = vec_try_reserve(&mut x.visits,1);
+                    if !more { return None; }
+                    let counts = mem_replace(&mut x.state.counts,vec_new());
+                    vec_push(&mut x.visits,Visit { guard:guard,counts:counts });
+                    leave(&mut x);
+                },
+                None => { reject(&mut m,&mut x)?; },
+            }
+        } else if event.kind == FETCH {
+            let done = execute(&mut m,&mut x,&k);
+            match done {
+                Some(step) => { if step.kind == CALL { linked_call(&mut m,&mut x,&mut c,linked,step.word)?; } },
+                None => { reject(&mut m,&mut x)?; },
+            }
+        } else { return None; }
     }
     None
 }

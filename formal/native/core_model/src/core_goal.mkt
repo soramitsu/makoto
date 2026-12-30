@@ -1,4 +1,5 @@
 // Compare a Core function with its linked ARM64 entry on all defined inputs.
+use core_state::BUFFER;
 use core_value::refuse;
 use core_value::both;
 use core_value::either;
@@ -6,6 +7,7 @@ use core_value::outcomes;
 use core_value::contents;
 use core_value::Outcome;
 use core_state::state;
+use core_state::peek;
 use core_layout::Observer;
 use core_layout::observer;
 use core_layout::observed_width;
@@ -67,7 +69,7 @@ pub fn ranges(table: &[u8]) -> Option<Vec<Range>> {
 pub fn range(rows: &[Range], id: u64) -> Option<Range> {
     let mut found: Option<Range> = None;
     for i in 0usize..rows.len()
-        invariant match found { Some(r) => r.id == id, None => true, }
+        invariant match found { Some(r) => r.id == id && rows.len() > 0, None => true, }
     {
         if rows[i].id == id {
             match found { Some(_) => { return None; }, None => {}, }
@@ -166,6 +168,15 @@ pub fn equivalence(m: &mut Model, p: &Program, id: usize, image: &[u8], rows: &[
     -> Option<Goal>
 {
     if id >= p.fns.len() { return None; }
+    let g = compare(&mut m,&p,id,&image,&rows,&k,scoped)?;
+    if g.claim.width != 0 { return None; }
+    Some(g)
+}
+
+fn compare(m: &mut Model, p: &Program, id: usize, image: &[u8], rows: &[Range], k: &Constants, scoped: bool)
+    -> Option<Goal> uses alloc
+{
+    if id >= p.fns.len() { return None; }
     let at = range(&rows,id as u64)?;
     if at.start > image.len() || at.size > image.len()-at.start { return None; }
     let body = copy(&image[at.start..at.start+at.size])?;
@@ -177,8 +188,8 @@ pub fn equivalence(m: &mut Model, p: &Program, id: usize, image: &[u8], rows: &[
     let record = field(&p.doc,ret,b"Struct") < p.doc.len();
     let unit = is_value(&p.doc,ret,b"\"Unit\"");
     let mut mutable = false;
-    if s.flow.buffer.tag == 2 {
-        let b = contents(&m,s.flow.buffer)?;
+    if peek(&s,BUFFER).tag == 2 {
+        let b = contents(&m,peek(&s,BUFFER))?;
         mutable = b.mutable;
     }
     let observe = mutable && (unit || record);
@@ -200,7 +211,7 @@ pub fn equivalence(m: &mut Model, p: &Program, id: usize, image: &[u8], rows: &[
     }
     let mut paths: Vec<Outcome> = vec_new();
     for i in 0usize..answers.len() {
-        if answers[i].value.tag != 1 { return None; }
+        if i >= answers.len() || answers[i].value.tag != 1 { return None; }
         let room = vec_try_reserve(&mut paths,1);
         if !room { return None; }
         vec_push(&mut paths,Outcome { guard:answers[i].guard,value:answers[i].value.word });
@@ -245,6 +256,5 @@ pub fn equivalence(m: &mut Model, p: &Program, id: usize, image: &[u8], rows: &[
     let bounded = inv(&mut m.terms,m.unfinished)?;
     let rest = both(&mut m,bounded,matches)?;
     let claim = both(&mut m,total,rest)?;
-    if claim.width != 0 { return None; }
     Some(Goal { claim:claim,machine:x })
 }
