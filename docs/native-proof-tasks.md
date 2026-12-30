@@ -38228,6 +38228,7 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedShutdownJointProbe \
     HostMixedShutdownPassageProbe \
     HostMixedShutdownJointRawProbe \
+    HostMixedShutdownJointInterruptProbe \
     HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe \
     HostWorkerSharedFrameProbe HostWorkerSharedParserProbe; do
@@ -38463,6 +38464,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   a missing socket, later recovery and arrival at PC 68. It refused
   too little worker budget and a slice of thirteen. The bound is
   conditional on successful setup and the checked tape.
+* [Cooperative task simulation](../formal/lean/audit/S1/HostMixedShutdownJointInterruptReplay.lean)
+  projects the checked trace to the adjusted task driver. The
+  worker that faults under ordinary dispatch can now finish.
+  The probe also checked a blocked parent and both orders of
+  cancellation and notification. [The source result](../formal/lean/audit/S1/HostMixedShutdownJointInterruptSource.lean)
+  requires readiness and restart for both valid park replies
+  at every reached boundary, including replies outside the probe.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38502,8 +38510,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 13,417 declarations and 3,470 named conclusions
-in 1,108 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 13,540 declarations and 3,516 named conclusions
+in 1,122 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

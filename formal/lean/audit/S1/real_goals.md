@@ -5303,6 +5303,22 @@ the bound is `5*n + 1` and prior worker turns are accounted for.
 The resulting depth suffices to decide readiness. The bound
 alone cannot exclude an earlier deadlock or a failed check.
 
+[The adjusted task driver](HostMixedShutdownJointInterrupt.lean)
+handles a checked worker notification. At a listener park it
+admits both valid replies. [Simulation](HostMixedShutdownJointInterruptReplay.lean)
+projects the cooperative turns to actual task firings. A blocked
+park can leave the task table unchanged. [The race theorem](HostMixedShutdownJointInterruptRace.lean)
+accounts for cancellation before or after a notification. The
+trace checker projects a successful zero return to the source
+task machine for this driver.
+
+[The source theorem](HostMixedShutdownJointInterruptSource.lean)
+retains the existing transcript judgment. It requires the verified
+receipt, startup checks, a caller invariant covering all prefixes
+and restart after either park reply, plus the remaining observation
+functions. The policy is an overapproximation for safety. The
+selected traces do not establish the invariant for every caller.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
