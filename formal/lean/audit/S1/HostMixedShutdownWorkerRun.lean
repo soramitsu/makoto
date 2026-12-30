@@ -34,12 +34,12 @@ def Birth (p : Schema.Program) (worker : Raw.Budget) (m : Mutex.Machine)
 
 theorem Kept.event (h : Kept p worker m j.pool) (law : PoolCounter.Law m)
     (rules : Duration.ListenerRules p worker m)
-    (paid : Signal.Paid p worker j.pool xs) (valid : PoolCounter.Valid j.pool)
+    (paid : Signal.Paid p worker j.pool xs) (stats : GoodStats j.pool) (valid : PoolCounter.Valid j.pool)
     (ev : Signal.Event p worker d m j k u) (spawn : Birth p worker m j u) :
     Kept p worker m u.pool := by
   cases ev with
   | select same live free fire =>
-    apply h.fire law rules paid valid live fire
+    apply h.fire law rules paid stats valid live fire
     intro parent
     have type := (paid.rows.active live).2.2.1 parent
     subst_vars
@@ -72,7 +72,7 @@ theorem Grants.after (grants : Grants p level minimum slice worker m j)
 theorem Grants.answers (grants : Grants p level minimum slice worker m j)
     (origin : Signal.Origins p worker m) (law : PoolCounter.Law m)
     (rules : Duration.ListenerRules p worker m)
-    (paid : Signal.Paid p worker j.pool xs) (valid : PoolCounter.Valid j.pool)
+    (paid : Signal.Paid p worker j.pool xs) (stats : GoodStats j.pool) (valid : PoolCounter.Valid j.pool)
     (id : j.main.id = 1) (kept : Kept p worker m j.pool) :
     Answered p level minimum slice worker m j := by
   intro ks u added hit
@@ -82,7 +82,7 @@ theorem Grants.answers (grants : Grants p level minimum slice worker m j)
     intro i tag w pos live
     have other : i ≠ 1 := by omega
     cases (paid.rows.active live).2.2.2 other
-    exact (kept i pos w live).answered origin law valid id other live
+    exact (kept i pos w live).answered origin law stats valid id other live
   | cons pair ks ih =>
     obtain ⟨now,k⟩ := pair
     simp only [replay,Option.bind_eq_bind,Option.bind_eq_some_iff,Prod.exists,
@@ -95,10 +95,10 @@ theorem Grants.answers (grants : Grants p level minimum slice worker m j)
       obtain ⟨_,cell⟩ := valid
       exact ⟨_,countEvent ev law cell⟩
     have birth := grants [] j 0 rfl now k t first
-    have after := kept.event law rules paid valid ev birth
+    have after := kept.event law rules paid stats valid ev birth
     have one : replay p level minimum slice worker m j [(now,k)] =
         some (t,increments m j (route j now k)) := by simp [replay,first]
-    exact ih (grants.after one) charged next ident after cost last
+    exact ih (grants.after one) charged (stats.event law origin ev) next ident after cost last
 
 #print axioms Kept.event
 #print axioms Grants.after

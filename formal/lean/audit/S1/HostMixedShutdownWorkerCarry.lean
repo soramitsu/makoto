@@ -26,7 +26,7 @@ variable {i tag n added : Nat} {j u : Signal.Joint} {k : Signal.Choice}
     {r t : Mutex.Table} {d : Raw.Budget} {y : Int}
 
 theorem Duty.carry (h : Duty p worker m w) (law : PoolCounter.Law m)
-    (valid : PoolCounter.Valid r) (fire : Tasks.Fire m r i 14 (m.dispatch w) (.running t))
+    (stats : GoodStats r) (valid : PoolCounter.Valid r) (fire : Tasks.Fire m r i 14 (m.dispatch w) (.running t))
     (live : t.tasks.read i = some (.live 14 q)) : Duty p worker m q := by
   cases h with
   | resume go later =>
@@ -43,6 +43,17 @@ theorem Duty.carry (h : Duty p worker m w) (law : PoolCounter.Law m)
     simp [EchoCounter.after,Tasks.Pool.replaceCell,Tasks.Pool.resume,Tasks.Table.put] at live
     cases live
     exact later x range
+  | @locked _ n d hit one go later =>
+    obtain ⟨rx,tx,inv⟩ := stats
+    obtain ⟨x,y,ticks,_,_,_,_,update⟩ := Continuous.charged (Continuous.reached hit) inv.valid
+    have old := inv.cell
+    rw [← one] at old
+    rw [go] at fire
+    have eq := Tasks.State.running.inj ((Continuous.unique update hit old _).mp fire)
+    subst t
+    simp [Continuous.publish,Tasks.Pool.replaceCell,Tasks.Pool.resume,Tasks.Table.put] at live
+    cases live
+    exact later rx tx x y ticks inv.valid update
   | leave done =>
     rw [done] at fire
     cases fire
@@ -68,7 +79,7 @@ theorem Kept.notice (h : Kept p worker m r) (i : Nat) :
 
 theorem Kept.fire (h : Kept p worker m r) (law : PoolCounter.Law m)
     (rules : Duration.ListenerRules p worker m)
-    (paid : Signal.Paid p worker r xs) (valid : PoolCounter.Valid r)
+    (paid : Signal.Paid p worker r xs) (stats : GoodStats r) (valid : PoolCounter.Valid r)
     (live : r.tasks.read i = some (.live tag w))
     (fire : Tasks.Fire m r i tag (m.dispatch w) (.running t))
     (spawn : i = 1 → ∀ c, Rounds.Born p w c → Duration.Fresh p c →
@@ -80,7 +91,7 @@ theorem Kept.fire (h : Kept p worker m r) (law : PoolCounter.Law m)
   by_cases same : j = i
   · subst j
     cases workerTag (by omega)
-    exact (h i pos w live).carry law valid fire found
+    exact (h i pos w live).carry law stats valid fire found
   by_cases birth : j = r.tasks.next
   · subst j
     rcases changed.next with ⟨_,eq⟩ | ⟨growth,c,_,launched,born,slot⟩

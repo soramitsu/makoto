@@ -1,3 +1,4 @@
+import HostMixedShutdownWorkerInitialStats
 import HostMixedShutdownPassageGrantStart
 import HostMixedShutdownWorkerLaunch
 
@@ -78,12 +79,13 @@ def Duties (p : Schema.Program) (req service : HostBox.Request emptyObs)
 
 theorem sufficient (ok : Publication.checked p worker slice = true)
     (opened : Prepared p req service minimum slice worker v)
+    (cells : InitialCell p req v)
     (duties : Duties p req service minimum slice worker v) :
     Test p req service minimum slice worker v := by
   apply (conditions ok opened).mpr
   intro yes z slots
   obtain ⟨room,grants,wakes⟩ := duties yes z slots
-  exact ⟨room,Workers.launch (Bool.and_eq_true_iff.mp ok).2 grants,wakes⟩
+  exact ⟨room,Workers.launch (Bool.and_eq_true_iff.mp ok).2 (cells z slots) grants,wakes⟩
 
 theorem runtime (source : echo bs = some p)
     (ok : Publication.checked p worker slice = true)
@@ -94,7 +96,8 @@ theorem runtime (source : echo bs = some p)
     Runtime p req (Interrupt.serviceAt p service req.budget.depth minimum slice worker)
       (Dispatch.read bs req) :=
   Frontier.runtime source ok id args depth same fun v hit =>
-    sufficient ok (handoff source ok id args depth same hit) (pass v hit)
+    sufficient ok (handoff source ok id args depth same hit)
+      (initialCell source ok id args depth hit) (pass v hit)
 
 #print axioms conditions
 #print axioms sufficient

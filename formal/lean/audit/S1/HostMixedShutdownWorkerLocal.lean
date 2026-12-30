@@ -1,3 +1,4 @@
+import HostMixedShutdownWorkerStats
 import HostMixedShutdownPassagePublished
 import HostWorkerSharedTwoTurns
 import HostWorkerJointListening
@@ -35,11 +36,25 @@ inductive Duty (p : Schema.Program) (worker : Raw.Budget) (m : Mutex.Machine) :
       (go : m.dispatch q = .atomic 2 3 (EchoCounter.op .service f))
       (later : ∀ x, Raw.Data.inRange .U64 x = true →
         Duty p worker m (f 35 (EchoCounter.word x))) : Duty p worker m q
+  | locked {q : Mutex.Start} {n : Nat} {d : Continuous.Lock}
+      (hit : Continuous.inspect p worker n q = some d)
+      (one : d.request.id = 1)
+      (go : m.dispatch q = Continuous.dispatch p worker n q)
+      (later : ∀ rx tx x y ticks, EchoLock.statsValue (EchoLock.stats rx tx) = true →
+        Continuous.Update p worker d (EchoLock.stats rx tx) (EchoLock.Record.recValue rx tx x y) ticks →
+        Duty p worker m (Continuous.back d ticks)) : Duty p worker m q
   | leave {q : Mutex.Start} (done : m.dispatch q = .ret Raw.Full.unit) : Duty p worker m q
   | signal {q : Mutex.Start} (failed : m.dispatch q = .fault .invalid)
       (notice : ∀ j : Signal.Joint, ∀ i, i ≠ 1 → j.main.id = 1 →
         j.pool.tasks.read i = some (.live 14 q) → (Signal.notify p worker m j i).isSome = true) :
       Duty p worker m q
+
+theorem lock {d : Continuous.Lock} (hit : Continuous.inspect p worker n w = some d)
+    (one : d.request.id = 1) (go : m.dispatch w = Continuous.dispatch p worker n w)
+    (later : ∀ rx tx x y ticks, EchoLock.statsValue (EchoLock.stats rx tx) = true →
+      Continuous.Update p worker d (EchoLock.stats rx tx) (EchoLock.Record.recValue rx tx x y) ticks →
+      Duty p worker m (Continuous.back d ticks)) : Duty p worker m w :=
+  .locked hit one go later
 
 theorem finish (stop : Retirement p worker w y) (law : Duration.ListenerRules p worker m)
     (waiter : y = 0 ∨ y = 1) : Duty p worker m w := by
@@ -65,13 +80,22 @@ theorem ordinaryAnswer (law : Signal.Origins p worker m)
 
 theorem Duty.answered (h : Duty p worker m w)
     (origin : Signal.Origins p worker m) (law : PoolCounter.Law m)
-    (valid : PoolCounter.Valid j.pool) (id : j.main.id = 1)
+    (stats : GoodStats j.pool) (valid : PoolCounter.Valid j.pool) (id : j.main.id = 1)
     (other : i ≠ 1) (live : j.pool.tasks.read i = some (.live 14 w)) :
     Signal.Tree.answered p worker d m j i w = true := by
   cases h with
   | @resume _ target go _ =>
     exact ordinaryAnswer origin other live (by rw [go];rfl) (r := j.pool.resume i 14 target)
       (by rw [go];exact .next)
+  | @locked _ n d hit one go _ =>
+    obtain ⟨rx,tx,inv⟩ := stats
+    obtain ⟨x,y,ticks,_,_,_,_,update⟩ := Continuous.charged (Continuous.reached hit) inv.valid
+    have old := inv.cell
+    rw [← one] at old
+    have fired := Continuous.unique (i := i) (t := 14) (m := m) update hit old
+    exact ordinaryAnswer origin other live (by rw [go,Continuous.dispatch,hit];rfl)
+      (r := Continuous.publish j.pool i 14 d (EchoLock.Record.recValue rx tx x y) ticks)
+      (by rw [go];exact (fired _).mpr rfl)
   | leave done =>
     exact ordinaryAnswer origin other live (by rw [done];rfl) (r := Signal.done j.pool i)
       (by rw [done];exact .finish other)
@@ -82,6 +106,7 @@ theorem Duty.answered (h : Duty p worker m w)
       (r := EchoCounter.after j.pool i 14 2 3 .service f x)
       (by rw [go];exact (EchoCounter.transition law.add cell).mpr rfl)
 
+#print axioms lock
 #print axioms finish
 #print axioms ordinaryAnswer
 #print axioms Duty.answered

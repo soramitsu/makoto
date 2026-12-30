@@ -5432,6 +5432,18 @@ A worker cannot return silently during the two pending listener
 positions. These are hypotheses on executions, including the case
 where the worker receives a payload.
 
+[The statistics invariant](HostMixedShutdownWorkerStats.lean)
+starts with the [actual zeroed mutex](HostMixedShutdownWorkerInitialStats.lean).
+Every joint step preserves a valid pair, even if an intervening
+worker updates it. A lock duty must cover each checked update
+and its continuation. [The fork proof](HostMixedShutdownWorkerFork.lean)
+supplies a duty from the source spawn on a nonpositive first read.
+
+For slices of at least nineteen, [the lifted observation proof](HostMixedShutdownPassageGrantCoverage.lean)
+needs worker duties at each successful grant and wake accounting
+on projected tapes. Positive reads still need the corresponding
+continuations.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

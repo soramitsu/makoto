@@ -79,7 +79,7 @@ theorem test (source : echo bs = some p)
     Frontier.Test p req service minimum slice worker v := by
   have opened := handoff (minimum := minimum) source ok id args depth same hit
   have site := atTest source ok id args depth hit
-  exact sufficient ok opened (pass.duties ok opened site)
+  exact sufficient ok opened (initialCell source ok id args depth hit) (pass.duties ok opened site)
 
 theorem verified (source : echo bs = some p)
     (ok : Publication.checked p worker slice = true)

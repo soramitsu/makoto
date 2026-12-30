@@ -32,6 +32,7 @@ variable {body : Raw.Block} {job : Constructor.Request}
 local notation "system" => PoolCounter.installed p service level minimum slice worker caller o
 
 theorem launch (ok : Passage.checked p worker slice = true)
+    (cell : job.cell = ⟨.mutex,2,EchoLock.stats 0 0⟩)
     (grants : Grants p level minimum slice worker system
       (Publication.idle (Counter.launch v job body))) :
     Answered p level minimum slice worker system
@@ -39,7 +40,12 @@ theorem launch (ok : Passage.checked p worker slice = true)
   simp only [Passage.checked,Bool.and_eq_true] at ok
   have prior : Signal.Paid p worker (Counter.launch v job body) [] := Passage.paid _ _ _
   have valid : PoolCounter.Valid (Counter.launch v job body) := ⟨0,PoolCounter.initial _ _ _⟩
-  apply grants.answers installed PoolCounter.resuming (rules ok.1.2 ok.2) prior valid rfl
+  have stats : GoodStats (Counter.launch v job body) := by
+    refine ⟨0,0,?_,?_,?_⟩
+    · change 1 < (3:Nat);decide
+    · simp [Counter.launch,Tasks.Table.empty,Tasks.Table.push,Tasks.Table.put,cell]
+    decide
+  apply grants.answers installed PoolCounter.resuming (rules ok.1.2 ok.2) prior stats valid rfl
   intro i lo w slot
   have high := (prior.rows.active slot).2.1
   change i < 2 at high
