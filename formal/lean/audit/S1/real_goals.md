@@ -6632,6 +6632,32 @@ proves a typed return, exact ticks, distinct ownership and grant
 accounting for every allocation oracle. It does not check
 arbitrary control flow or borrowed dynamic projections.
 
+[Payload accounting](HostPayloadTrace.lean) sums handles on
+stacks, in completed tasks and inside published cells. The local
+balance premise counts only the participants in a transition.
+[The last drop](HostPayloadRelease.lean) cannot retire an allocation
+while a task and a cell both own it. In [the exchange](HostPayloadCost.lean),
+a failed launch makes the parent perform the swap. Either way it
+gets both lists in order. Seven transitions suffice and there is
+a path of length seven. This example supplies its own machine and
+lock relation. Other programs still need local balance proofs.
+
+[Affine summaries](HostTypedSymbolicSource.lean) cover groups of
+mutually recursive integer functions with a nonnegative leading
+argument, arbitrary signed remaining arguments and no declared
+preconditions. Induction uses the checked rank. Review depth
+bounds the syntax. [The addition example](HostTypedSymbolicExecution.lean)
+covers every pair of unsigned 64-bit inputs whose sum fits and
+includes a call at the upper boundary. A changed return cannot
+pass with any hints under the checked interpretation.
+
+[Direct projected calls](HostProjectedCallsEntry.lean) carry the
+borrowed path into the callee and restore the caller on return.
+[The ownership proof](HostProjectedCallsInventory.lean) covers
+every reached prefix even when recursion continues forever.
+[The return guarantee](HostProjectedCallsAll.lean) requires
+a checked call table and coverage over allocation responses.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks

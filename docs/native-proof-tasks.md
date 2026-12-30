@@ -43124,8 +43124,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   and one overflow, and compared eight returns and 24 resource
   refusals on both byte engines. The 4,775-byte example proves
   the return for either input. Its [changed branch](../formal/lean/audit/S1/HostTypedDriverRefusal.lean)
-  is rejected at every proof budget. Calls on arbitrary symbolic
-  arguments still need additional rules.
+  is rejected at every proof budget. The bounded reader alone does not prove
+  calls on arbitrary symbolic arguments.
 * [The task table](../formal/lean/audit/S1/HostTypedQuotaTable.lean)
   now gives a tight deadline or an infinite path at every
   reached task state. The proof distinguishes an unbounded choice
@@ -43138,7 +43138,29 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   subscript. It rejected eight Core edits, two byte edits, duplicate
   owners, insufficient checking depth, a hidden bounds fault,
   two short budgets and two loops without a verified exit.
-  Interprocedural allocation and arbitrary jumps remain open.
+  This intraprocedural rule excludes calls and arbitrary jumps.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostPayloadProbe.lean"`.
+  [The mutex exchange](../formal/lean/audit/S1/HostPayloadCost.lean)
+  covered 32 paths, including launch denial, overlapping handles,
+  pending results and extraction. All 16 argument pairs have a
+  seven-step worst case. The probe detected missing payloads and
+  worker results and rejected wrong returns, short deadlines and
+  missing callback evidence. An arbitrary program must establish
+  its own per-action balances.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedSymbolicProbe.lean"`.
+  [Symbolic review](../formal/lean/audit/S1/HostTypedSymbolicSource.lean)
+  checks mutual and direct recursion. The addition proof covers
+  every pair of unsigned 64-bit inputs whose sum fits.
+  Both engines agreed on 14 sums and six resource refusals.
+  The probe rejected wrong returns, missing bounds, invalid
+  summaries and empty example domains. General preconditions and
+  non-affine results remain open for this rule.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostProjectedCallsProbe.lean"`.
+  [The direct call check](../formal/lean/audit/S1/HostProjectedCallsAll.lean)
+  covered 32 projected loans through ordinary and recursive calls,
+  eight Core edits, four invalid tables, two byte changes, shallow
+  search, two subscript faults and six resource controls. Return
+  still requires finite coverage over allocation responses.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43178,8 +43200,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 36,817 declarations and 7,063 named conclusions
-in 2,453 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 38,092 declarations and 7,194 named conclusions
+in 2,493 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
