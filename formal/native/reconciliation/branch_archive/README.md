@@ -23,7 +23,7 @@ before publication. Fresh and edited inputs use [the independent Z3
 observer](../execute_bodies.py) for both source languages. The
 [operand reader](../branch_terms/README.md) checks its raw observations.
 
-The [prior replay observer](../branch_helpers.py) also serves regenerated
+The [prior replay observer](../branch_helpers.sh) also serves regenerated
 projection proofs. A warm replay compares source bytes and checks for a
 nonempty regular object for each of the 827 prior modules. It links only
 those names into a private Lean search path. This assumes an already

@@ -192,7 +192,7 @@ continues to reject the extra primitives.
   "$py" -OB decode_bodies.py --primitive-controls
   "$py" -OB decode_bodies.py --reader-controls
   sh branch_tables/test.sh
-  "$py" -OB branch_helpers.py --portable
+  sh branch_helpers.sh --portable
 )
 ```
 
