@@ -6925,6 +6925,22 @@ handoff with both grants. Every projected cut on that same schedule
 balances. This establishes neither a response deadline nor fairness of
 the Windows runtime.
 
+[The concrete account](HostGrantedTrackRelease.lean) follows the
+original Echo driver from the checked handoff. It reads all 48 owner
+slots, charges on the relative cursor and uses the number of issued
+worker IDs as the workspace allowance. It covers every reachable
+running table even after workers retire out of order.
+
+[The precondition checker](HostProjectedDutyLive.lean) also establishes
+definedness on the actual argument lists of reached direct callees.
+For the admitted syntax, [the generator](HostProjectedDutySame.lean)
+agrees with the ordinary premise and demand rules when both succeed.
+[The observer](HostProjectedDutyPair.lean) matches the ordered rows
+against Core and Ukehi bytes. Selected reads must be safe under the
+preceding facts for any typed, length-admissible arguments. This does
+not assume the truth of the preconditions, nor does the comparison
+authenticate the observer digests.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks
