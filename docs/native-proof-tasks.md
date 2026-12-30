@@ -39000,6 +39000,15 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   168 exits with waiting and delayed joins, retained and detached
   results, timeout and deadlock. The test checked all 168 forged
   payloads and reduced global budgets, plus smaller local limits.
+* [Host replay](../formal/lean/audit/S1/HostTypedHostProbe.lean)
+  checks both cursors and the entry point. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedHostProbe.lean" /tmp/windows-pair/inputs`.
+  Of 15 Windows programs, only Files needed clock handling.
+  The probe ran 12 Gate and Files examples and eight synthetic
+  reservation cases, including successful growth and refusal.
+  It checked 63 host replies and refused 126 malformed replies,
+  60 short budgets, 12 exhausted stocks, two stalled draws and
+  a changed declaration. The clock replays use separate inputs.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -39039,8 +39048,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 29,278 declarations and 5,626 named conclusions
-in 2,012 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 29,458 declarations and 5,675 named conclusions
+in 2,028 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

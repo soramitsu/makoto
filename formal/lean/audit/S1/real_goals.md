@@ -6132,6 +6132,18 @@ The caller supplies the worker arguments. This does not yet
 prove their transfer at an arbitrary spawn or execution across
 blocking effects within a body.
 
+[The allocating engine](HostTypedReserve.lean) includes
+the host tape, world, allocation decisions and remaining stock.
+[An exact check](HostTypedHost.lean) decides whether the
+scheduler can recognize a clock instruction among the accepted
+host operations. When it cannot, [paired Windows receipts](HostTypedMixedPaired.lean)
+give the result of each total body on both cursors at sufficient
+budgets. The result satisfies the decoded postcondition.
+A separate [safety rule](HostTypedMixedRuns.lean) covers resource
+refusal and smaller budgets outside the discovered task list.
+The one possible service handoff is a potentially diverging
+entry. Its guarantee still uses the reference service drivers.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
