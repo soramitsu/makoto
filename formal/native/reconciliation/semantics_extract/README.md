@@ -1,9 +1,10 @@
 # Control flow and scratch lifetimes in LLVM text
 
 This reader works on the complete `-O0` listing of the generated Arm model
-and on six listings of the Sail runtime. It replaces the extraction in
-[semantics_ir.py](../semantics_ir.py) and in
-[semantics_bits.py](../semantics_bits.py).
+and on six listings of the Sail runtime. It replaces the extraction in the
+Python drivers `semantics_ir.py` and `semantics_bits.py`.
+[semantics_ir.sh](../semantics_ir.sh) and
+[semantics_bits.sh](../semantics_bits.sh) call it.
 
 ```sh
 semantics_extract flow pinned LISTINGS flow.bin
