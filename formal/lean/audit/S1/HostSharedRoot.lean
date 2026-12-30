@@ -10,7 +10,7 @@ set_option maxRecDepth 4096
 
 variable [Meaning] {p : Schema.Program} {slots : List Nat} {i H N : Nat}
   {g f h entry : Func} {b : Raw.Budget} {root : Origin} {obs : Machine.Obs}
-  {input : Calls.Oracle} {w : Effects.World} {code a z : Block} {left right : List Obligation}
+  {input : Calls.Oracle} {w : Effects.World} {code a z : Block}
   {I J K : Continue Window} {Q : Machine.Goal Window}
 
 def either (J K : Continue Window) : Continue Window :=
@@ -34,7 +34,7 @@ theorem rootChecks {limit : Bool}
     (selected : selection p slots = true) (idx : p.fns[i]? = some f)
     (agree : HostQuestions.Fixed.Agrees p obs) (ok : chain p (byTls 7 8) code = true)
     (initial : ∀ s, Calls.prepare p f [] = some s → Wrapper.Pending p f [] code s (fun _ => False))
-    (seven : UpgradeRows.Caller p g a left) (eight : ServeRows.Caller p h z right)
+    (seven : RangeTarget p g a) (eight : ValueTarget p h z)
     (costA : allowance 17 a ≤ N) (costB : allowance 17 z ≤ N)
     (children : ∀ (bound : Nat) I, ∃ J K,
       Nested.Extension p slots ⟨f,[]⟩ f b obs bound (promises [] p f) I J ∧
@@ -79,11 +79,11 @@ theorem rootChecks {limit : Bool}
       · rw [after]; exact remaining _ time
     rcases tlsEdge allowed with ⟨rfl,fd,mode,l,lo,hi,rfl⟩ | ⟨rfl,mode,rfl⟩
     · apply Nested.widen (I := U) (fun _ _ _ proof => Or.inl proof)
-      apply invoke (spine := spine) selected idx seven.fn seven.ordinary seven.body first inv rfl
+      apply invoke (spine := spine) selected idx seven.fn seven.ordinary seven.bodyAt first inv rfl
         found (upgrade seven leftover) (Nat.le_trans (Nat.add_le_add_left costA _) enough) fresh rs
       exact fun u k v time => again u k v (Nat.le_trans time (Nat.add_le_add_left costA _))
     · apply Nested.widen (I := V) (fun _ _ _ proof => Or.inr proof)
-      apply invoke (spine := spine) selected idx eight.fn eight.ordinary eight.body second inv rfl
+      apply invoke (spine := spine) selected idx eight.fn eight.ordinary eight.bodyAt second inv rfl
         found (serve eight leftover) (Nat.le_trans (Nat.add_le_add_left costB _) enough) fresh rs
       exact fun u k v time => again u k v (Nat.le_trans time (Nat.add_le_add_left costB _))
   · exact done

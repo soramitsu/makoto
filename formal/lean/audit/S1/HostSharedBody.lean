@@ -1,5 +1,6 @@
 import HostSharedDispatch
 import HostNestedBody
+import HostReaderEnter
 
 /-! Suspend one caller while a shared-view function and its own
     credential reader run. The inner and outer deadlines differ. -/
@@ -11,7 +12,7 @@ set_option maxRecDepth 4096
 
 variable [Meaning] {p : Schema.Program} {slots : List Nat} {i H : Nat}
   {f g entry : Func} {b : Raw.Budget} {root : Origin} {obs : Machine.Obs}
-  {code body : Block} {rows : List Obligation} {I : Continue Window} {Q : Machine.Goal Window}
+  {code body : Block} {I : Continue Window} {Q : Machine.Goal Window}
 
 def Start (p : Schema.Program) (i : Nat) (f : Func) (code : Block) (views : List Nat)
     (N H : Nat) (I J : Continue Window) :=
@@ -20,8 +21,7 @@ def Start (p : Schema.Program) (i : Nat) (f : Func) (code : Block) (views : List
     ∀ w, J (t.atPC i (machine.start code) n []) (t.data i (Goal.loaded f t.args)) w
 
 theorem edge (selected : selection p slots = true) (six : 6 ∈ slots)
-    (idx : p.fns[i]? = some f) (reader : TlsRows.Caller p g body rows)
-    (decl : Credential.declared g = true) (test : Reader.accepts p body = true)
+    (idx : p.fns[i]? = some f) (reader : Reader.Ready p g body)
     (depth : 0 < b.depth) :
     Edge p b f entry i (byCredential 6) slots root obs 17 H I
       (Reader.live p g (inside p f i (byCredential 6) 17 H I) H) Q := by
@@ -32,7 +32,7 @@ theorem edge (selected : selection p slots = true) (six : 6 ∈ slots)
   have before : n + (paths max tail (pendingTicks max spine) + 1) ≤ h := by
     simpa only [paths] using length.2
   obtain ⟨enough,restart⟩ := reserve allowed before
-  apply Reader.enter (spine := spine) selected six idx reader decl test depth inv rfl rfl found
+  apply Reader.enter (spine := spine) selected six idx reader depth inv rfl rfl found
     extra left (Nat.le_trans enough deadline) fresh rs
   intro u a world time delivered
   refine .inr ⟨t,deadline,returnTo,next,a,spine,u,_,rfl,rfl,restart a time,?_⟩
@@ -47,8 +47,7 @@ theorem build {views : List Nat}
     (initial : ∀ {args : List Full.Value} {s : Store}, Static.Admissible p f args →
       Goal.Requires p f args → Calls.prepare p f args = some s →
       Wrapper.Pending p f args code s (fun _ => False))
-    (bundle : TlsRows.Bundle p) (reader : TlsRows.Caller p g body rows)
-    (decl : Credential.declared g = true) (test : Reader.accepts p body = true)
+    (helper : Reader.Helper p) (reader : Reader.Ready p g body)
     (depth : 0 < b.depth) :
     ∃ J, Nested.Extension p slots root entry b obs H Q I J ∧
       Start p i f code views (allowance 17 code) H I J := by
@@ -62,8 +61,8 @@ theorem build {views : List Nat}
   · rintro c m w inv (((base | here) | loan) | leaf) fresh rs
     · exact .inl base
     · exact .inr (dispatch selected idx plain agree inv here fresh rs
-        (fun _ _ _ h => .inl (.inl h)) (edge selected six idx reader decl test depth))
-    · exact .inr (Reader.step selected reader.fn reader.params bundle agree inv loan fresh rs)
+        (fun _ _ _ h => .inl (.inl h)) (edge selected six idx reader depth))
+    · exact .inr (Reader.step selected reader.fn reader.params helper agree inv loan fresh rs)
     · exact .inr (timedChildStep selected inv leaf fresh rs)
   intro t n due deadline cont shared good pre w
   obtain ⟨_,fn,accepted⟩ := member selected mem

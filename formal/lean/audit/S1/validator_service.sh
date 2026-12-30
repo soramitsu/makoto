@@ -40,8 +40,10 @@ if [ "$nested" = yes ]; then
     observer=validator_nested.rs
     test=s1_nested_exits
     printf '%s\n' "$probe" >"$work/roots"
-    printf '%s\n' ValidatorBridgeJoinLog ValidatorBridgeJoinDeep ValidatorBridgeJoinDepth >"$work/layers"
-    for name in sequenced passed fixed branched inspected projected recorded original service; do
+    printf '%s\n' ValidatorBridgeJoinLog ValidatorBridgeJoinDeep ValidatorBridgeJoinDepth \
+        ValidatorBridgeJoinOrdered ValidatorBridgeJoinReport ValidatorBridgeJoinOuter >"$work/layers"
+    for name in sequenced passed fixed branched inspected projected recorded original service \
+        deeper aligned tracked ordered reviewed filtered ordinaryRows serviceRows; do
         echo "Makoto.S1.ValidatorBridge.Flow.Joins.Nested.$name"
     done >"$work/targets"
 else
@@ -76,6 +78,8 @@ if [ "$nested" = yes ]; then
     "$comparison" packages windows-release >"$work/packages"
     cmp "$join/packages" "$work/packages" || fail 'changed release selection'
     cmp "$join/echo.json" "$checked/echo.json" || fail 'changed service input'
+    cp "$join/original-windows" "$work/outer.rows"
+    cp "$checked/rust.rows" "$work/service.rows"
     names=$(cat "$work/packages")
 fi
 set --
@@ -86,6 +90,9 @@ done
 (
     cd "$work"
     export LEAN_PATH="$work" LEAN_NUM_THREADS=1
+    if [ "$nested" = yes ]; then
+        set -- --project outer.rows service.rows ordered.rows "$@"
+    fi
     lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$probe.lean" "$@"
 ) >"$work/lean.rows" 2>&1 || { tail -c 2400 "$work/lean.rows" >&2; exit 1; }
 src=$work/source
@@ -143,7 +150,9 @@ for file in "$@"; do cmp "$join/$file" "$work/$file" || fail 'changed Windows in
 if [ "$nested" = yes ]; then
     cmp "$join/packages" "$work/packages" || fail 'changed release selection'
     cmp "$checked/echo.json" "$work/echo.json" || fail 'changed service input'
-    echo 'Checked 496 nested exits at depths one to three and seven refusal controls.'
+    cmp "$join/original-windows" "$work/outer.rows" || fail 'changed outer report'
+    cmp "$checked/rust.rows" "$work/service.rows" || fail 'changed service report'
+    echo 'Checked 74 entries, 807 outer exits, 496 nested exits and eight refusal controls.'
 else
     echo 'Checked all 46 Echo observations for slots 7, 10 and 14, with seven refusal controls.'
 fi

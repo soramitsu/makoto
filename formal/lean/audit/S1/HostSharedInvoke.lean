@@ -1,6 +1,5 @@
 import HostSharedBody
 import HostTlsJoin
-import HostTlsRelease
 
 /-! The entry chooses between a by-value call and a call that also
     lends a subrange. Both must return without an exclusive write. -/
@@ -55,9 +54,27 @@ theorem invoke {c : Raw.Config Window} {m : Calls.State} {x next : Window} {xs :
   have caller := Goal.actTyped (S := {m with live := {m.live with store := u}}) shaped idx
   exact resume u k world time (delivered v r u value post sent caller)
 
-variable {rows : List Obligation} {s : Store} {dst site : Nat} {sp : Schema.Span} {R : Store → Prop}
+/-- The call step needs the signature and body, independently of
+    how the callee's own contract is proved. -/
+structure RangeTarget (p : Schema.Program) (g : Func) (body : Block) : Prop where
+  fn : p.fns[7]? = some g
+  ordinary : g.intrinsic = none
+  bodyAt : g.body = some body
+  params : g.params = [⟨0,.Value⟩,⟨1,.Value⟩,⟨2,.Ref⟩]
+  socket : ∃ d, g.locals[0]? = some d ∧ d.ty = .Int .I64
+  mode : ∃ d, g.locals[1]? = some d ∧ d.ty = .Int .U8
+  slice : ∃ d, g.locals[2]? = some d ∧ d.ty = .Slice (.Int .U8)
 
-theorem upgrade {fd mode l a z : Nat} (seven : UpgradeRows.Caller p g body rows)
+structure ValueTarget (p : Schema.Program) (g : Func) (body : Block) : Prop where
+  fn : p.fns[8]? = some g
+  ordinary : g.intrinsic = none
+  bodyAt : g.body = some body
+  params : g.params = [⟨0,.Value⟩]
+  mode : ∃ d, g.locals[0]? = some d ∧ d.ty = .Int .U8
+
+variable {s : Store} {dst site : Nat} {sp : Schema.Span} {R : Store → Prop}
+
+theorem upgrade {fd mode l a z : Nat} (seven : RangeTarget p g body)
     (left : Wrapper.Pending p f args
       (⟨.Call (some dst) (.Fn 7)
         [.Value (.Copy fd),.Value (.Copy mode),.Shared ⟨l,[.Range a z]⟩] [],site,sp⟩::code) s R) :
@@ -69,7 +86,7 @@ theorem upgrade {fd mode l a z : Nat} (seven : UpgradeRows.Caller p g body rows)
     upgradeAdmissible seven.params seven.socket seven.mode seven.slice lent typed,
     Wrapper.upgradeCall left seven.fn seven.ordinary seven.params seven.socket seven.mode seven.slice lent⟩
 
-theorem serve {mode : Nat} (eight : ServeRows.Caller p g body rows)
+theorem serve {mode : Nat} (eight : ValueTarget p g body)
     (left : Wrapper.Pending p f args
       (⟨.Call (some dst) (.Fn 8) [.Value (.Copy mode)] [],site,sp⟩::code) s R) :
     ReadOnly p g f args [.Value (.Copy mode)] [] s dst code R := by
