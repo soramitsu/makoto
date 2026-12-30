@@ -93,7 +93,8 @@ codec does not. That is stricter than actix and intended (request smuggling).
 (length in `length[0]`, at most `max_body`), `BODY_CHUNKED` 2, or the first error:
 
 - Content-Length must be `1*DIGIT` and fit in u64 (`E_CONTENT_LENGTH` -20); no sign, no
-  list, no spaces inside. Repeated Content-Length fields must have equal values
+  list, no spaces inside, and at most 64 digits, so that leading zeros cannot make a
+  checked build evaluate the decimal model without bound. Repeated Content-Length fields must have equal values
   (`E_CL_CONFLICT` -21); `5` and `05` are equal (same decimal value).
 - Transfer-Encoding is refused in HTTP/1.0 and when it appears in more than one field
   line (`E_TRANSFER_ENCODING` -22). Its value must be exactly `chunked`, ignoring case
