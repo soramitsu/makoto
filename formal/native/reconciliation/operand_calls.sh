@@ -273,13 +273,16 @@ one_name() {
     echo "$tmp/one.name"
 }
 
+# signature_archive MODE MODEL OUTPUT rebuilds an archive of dispatch_audit.sh.
+signature_archive() {
+    sh "$here/dispatch_audit.sh" "--$1" --packet "$(option packet)" --model "$2" --out "$3" >/dev/null
+}
+
 # call_inputs rebuilds both signature archives and pairs every decoder
 # with its C definition. Each line of $calls/lines is one decoder.
 call_inputs() {
-    python3 "$here/operand_proofs.py" --run-formals --packet "$(option packet)" \
-        --model "$(option model)" --out "$work/formals" >/dev/null || proof_die 'unqualified input signatures'
-    python3 "$here/dispatch_audit.py" --signatures --packet "$(option packet)" \
-        --model "$(option model)" --out "$work/dispatch" >/dev/null || proof_die 'dispatch argument audit'
+    signature_archive execution "$(option model)" "$work/formals" || proof_die 'unqualified input signatures'
+    signature_archive signatures "$(option model)" "$work/dispatch" || proof_die 'dispatch argument audit'
     proof_pinned formals "$work/formals" "$signatures"
     proof_pinned dispatch "$work/dispatch" "$(proof_value "$stages" /formals/dispatch)"
     proof_json "$parent/formals/report.json" /enums >"$work/enums"
@@ -306,6 +309,18 @@ call_inputs() {
         ["$!pairs",["$!encode","$f/{/0}/args"],"$f/{/0}/slices"],"$/1/calls",
         "$g/{/1/target}/parameters/*/3"]' b "$arm/callers.json" c "$calls/code" f "$arm/shapes.json" \
         g "$parent/formals/signatures.json"
+}
+
+# The original accepts an archive with further files here.
+formals_stage() {
+    rmdir "$data"
+    signature_archive execution "$(option model)" "$data"
+    if given archive; then
+        proof_archive publish archive "$(option archive)" "$data" "$signatures" partial >/dev/null
+    else proof_archive publish out "$(option out)" "$data" "$signatures" >/dev/null
+    fi
+    echo 'Checked 2,573 execution definitions and 11,235 direct calls. The ABI check leaves' \
+        "anonymous argument provenance open. $signatures"
 }
 
 operands_stage() {

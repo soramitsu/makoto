@@ -4,7 +4,8 @@
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+finished=
+trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 if [ "${1:-}" = --checker ]; then
     checker=$(CDPATH='' cd -- "$(dirname "$2")" && pwd)/$(basename "$2")
     shift 2
@@ -127,14 +128,15 @@ for slot in 81 233 117 54; do
 done
 echo 'Matched extension, selector and feature checks, including 15 changed inputs.'
 echo 'Matched 3,909 lookup rows and checked parent ownership and call counts.'
-[ "$#" -eq 1 ] || exit 0
-host=$here/../operand_proofs.py
-python3.12 -OBS "$host" --interaction --out "$tmp/proof" --lean-bin "$1"
-python3.12 -OBS "$host" --interaction --archive "$tmp/proof"
+if [ "$#" -ne 1 ]; then finished=yes; exit 0; fi
+host=$here/../operand_proofs.sh
+sh "$host" --interaction --out "$tmp/proof" --lean-bin "$1"
+sh "$host" --interaction --archive "$tmp/proof"
 echo '-- altered' >> proof/ConcreteContexts.lean
-if python3.12 -OBS "$host" --interaction --archive "$tmp/proof" > out 2> error; then
+if sh "$host" --interaction --archive "$tmp/proof" > out 2> error; then
     echo 'Altered archive accepted' >&2
     exit 1
 fi
 grep -q 'changed ConcreteContexts.lean' error
 echo 'Reproduced interaction report and rejected altered source.'
+finished=yes

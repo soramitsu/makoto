@@ -14,13 +14,13 @@ Use an absent directory for `out`. Set `KAMOTSU` to a build from this
 checkout or put its bin directory on `PATH`.
 
 ```sh
-python3 -OBS operand_proofs.py --run-formals --packet "$packet" --model "$fixed" --out "$out"
-python3 -OBS operand_proofs.py --run-formals --packet "$packet" --model "$fixed" --archive "$archive"
+sh operand_proofs.sh --run-formals --packet "$packet" --model "$fixed" --out "$out"
+sh operand_proofs.sh --run-formals --packet "$packet" --model "$fixed" --archive "$archive"
 ```
 
 Both commands recompute the observations and controls. The second compares
-all three files byte for byte. The Python host authenticates the files,
-indexes C routines and publishes the archive. The [Makoto signature
+all three files byte for byte. The host authenticates the files, indexes C
+routines and publishes the archive. The [Makoto signature
 checker](execution_abi/README.md) reads the original Sail declarations,
 C scopes and ordered calls. It generates the edits and counts the results.
 The host uses a separate C token reader to match renamed dimension

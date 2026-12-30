@@ -471,9 +471,10 @@ same_archive() {
 # The signature archive is rebuilt from the packet and the C model and
 # must equal the issued one.
 formals_replay() {
-    python3 "$here/operand_proofs.py" --run-formals --packet "$(option packet)" \
-        --model "$(option arm)/compiler/fixed/arm-v9.4-a/c/armv9.c" \
-        --archive "$(option arm)/compiler/execution-formals" >/dev/null
+    rm -rf "$work/formals"
+    signature_archive execution "$(option arm)/compiler/fixed/arm-v9.4-a/c/armv9.c" "$work/formals" &&
+        proof_archive publish archive "$(option arm)/compiler/execution-formals" "$work/formals" \
+            "$signatures" partial >/dev/null
 }
 
 # The join rebuilds both input projections and requires identical bytes.

@@ -708,11 +708,5 @@ EOF
 # shellcheck source=operand_effects.sh
 . "$here/operand_effects.sh"
 
-# The formals stage and, without the step control reader, the fetch route
-# still run in Python.
-if [ "$stage" = formals ] || { [ "$stage" = primitive ] && [ ! -d "$here/step_control" ]; }; then
-    python3 "$here/operand_proofs.py" "$@"
-else
-    "${stage}_stage"
-fi
+"${stage}_stage"
 finished=yes
