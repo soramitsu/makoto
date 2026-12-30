@@ -6868,6 +6868,23 @@ the supported projections and calls. A general derivation of each
 callee precondition and agreement with the released Ukehi goals
 remain open.
 
+[The uncapped listener](HostGrantedBirthListener.lean) discharges
+the slot-one condition above. Its proof reads the limit from the
+decoded handoff and tracks the two live shared wrappers through the
+accept loop, successful forks and charged refusals. It aligns the
+scheduler's six forced steps with the source publication chain.
+[The resulting theorem](HostGrantedBirthRelease.lean) combines a
+paired Windows release and a successful uncapped setup check. For the
+original Echo request and every oracle that grants both allocations,
+it covers every finite running prefix from handoff, with workspace
+chosen by the issued worker count at that cut. It imposes no bound on
+scheduler depth.
+
+[No exit is reachable](HostGrantedBirthEnd.lean) from this specific
+handoff on two grants. In particular there is no finite termination
+bound. The absence of an exit alone cannot rule out blocking or
+establish fairness.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks

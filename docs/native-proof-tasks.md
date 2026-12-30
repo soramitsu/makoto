@@ -43277,6 +43277,17 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   Six changed calls reproduced the predicted bounds faults. A false
   postcondition, four invalid indices, three short budgets and
   truncated bytes were rejected.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostGrantedListenerProbe.lean" path/to/echo.json`.
+  [The listener proof](../formal/lean/audit/S1/HostGrantedListenerReturns.lean)
+  preserved the mutex and counter through four successful forks
+  and four charged refusals. Missing and extra wrappers and a
+  changed allocation cursor failed.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostGrantedBirthProbe.lean" path/to/paired-work`
+  on the output directory of `windows_receipts.sh --paired`.
+  [The uncapped setup](../formal/lean/audit/S1/HostGrantedBirthRelease.lean)
+  reads the same Echo Core used for 233 claims per target and tests
+  six service settings. A changed cursor, exhausted caller budget
+  and omitted ARM64 evidence failed.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43316,8 +43327,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 43,843 declarations and 7,857 named conclusions
-in 2,693 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 43,905 declarations and 7,896 named conclusions
+in 2,710 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
