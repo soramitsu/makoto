@@ -38182,6 +38182,14 @@ run the automatic probe with the ordered receipts for this architecture.
 lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicAutomaticProbe.lean" "$receipts/inputs" "$receipts/receipts"
 ```
 
+To bind the positional replay to the Ofuda file as well, run the
+following command on the same extracted archive. Pass additional
+receipt directories to replay both architectures together.
+
+```sh
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicOfudaProbe.lean" "$receipts/inputs" "$receipts/receipts"
+```
+
 [The probe](../formal/lean/audit/S1/HostFlowDynamicUnifiedProbe.lean)
 matched **419 receipts, 933 observations and 32 bodies** per archive
 set on x64 and ARM64. Files, Gate, Crypto and TLS had no remaining
@@ -38561,6 +38569,11 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   interleaves two successful forks with a refused one. It checks
   the completion count, an early permit and a delivered wake,
   then rejects duplicate notices from both retired workers.
+* [The direct Ofuda probe](../formal/lean/audit/S1/HostFlowDynamicOfudaProbe.lean)
+  checked 847 published rows per architecture. The Gate controls
+  rejected nineteen metadata edits, four row edits, a matching
+  identifier substitution in both the Ofuda and the certificate,
+  and an appended byte.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38600,8 +38613,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 15,552 declarations and 4,027 named conclusions
-in 1,301 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 15,629 declarations and 4,044 named conclusions
+in 1,307 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

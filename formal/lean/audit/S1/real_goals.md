@@ -5485,6 +5485,16 @@ hypothesis concerns positive first reads at successful grants.
 [The nonpositive case](HostMixedShutdownPassageBalanceReceive.lean)
 and wake accounting need no separate assumptions.
 
+[Direct Ofuda replay](HostFlowDynamicOfudaSource.lean) reads the
+published bytes and regenerates ordered identifiers and classes
+from decoded Core. Each [position](HostFlowDynamicOfudaPosition.lean)
+links a proved row to its canonical witness and the corresponding
+public proposition. It also checks the profile, base and counts.
+
+This uses neither an observer document nor an assumed validator
+ordering. Archive signatures, file hashes and the association of
+the published base with the source still need independent checks.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
