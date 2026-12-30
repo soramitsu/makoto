@@ -244,8 +244,13 @@ public_proof() {
 # Check either consumer against the exact archived proof selected by its
 # public receipt. Both use the image and Core stored with that proof.
 dependent() {
-    archive "$1" public utf8-result.json
-    validator=$record_dir
+    local leaf
+    cp "$1" "$work/public"
+    leaf=$("$suite" directory "$work/public")
+    validator=$(dirname "$(realpath "$1")")/$leaf
+    "$suite" canonical "$work/public" >"$work/selected"
+    "$suite" canonical "$validator/utf8-result.json" >"$work/archived"
+    cmp -s "$work/selected" "$work/archived" || { echo 'changed public UTF-8 receipt' >&2; exit 1; }
     saved=$validator/inputs
     search=("$stage" "$validator" "$validator/full-word" "$validator/block" "$validator/block/words" "$lib")
     "$suite" canonical "$saved/core" >"$work/program"
