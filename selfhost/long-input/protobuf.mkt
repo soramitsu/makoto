@@ -1,4 +1,5 @@
-// A string field and a grpc-message as long as a peer cares to make them.
+// A string field and a grpc-message as long as a peer cares to make them, and a long
+// payload and packed field written into a caller's buffer.
 const SIZE: usize = 200000;
 
 fn filled(n: usize, b: u8) -> Vec<u8> uses alloc {
@@ -73,4 +74,54 @@ fn main() uses io, alloc {
         }
         None => { print_str("too short\n"); }
     }
+    writers(&text);
+}
+
+fn writers(text: &[u8]) uses io, alloc {
+    let mut out: Vec<u8> = filled(SIZE + 10, 0);
+    if out.len() != SIZE + 10 {
+        return;
+    }
+    let end: usize = prost_encode::put_len_field(&mut out, 1, 1, &text, 1, SIZE);
+    let mut same: bool = end == SIZE + 4 && out[0] == 0 && out[end] == 0;
+    let mut k: usize = 1;
+    while k < SIZE
+        decreases SIZE - k
+    {
+        if out[k + 4] != text[k] {
+            same = false;
+        }
+        k += 1;
+    }
+    print_bool(same);
+    let mut values: Vec<u64> = vec_new();
+    let ok: bool = vec_try_reserve(&mut values, 50001);
+    k = 0;
+    while ok && k < 50001
+        decreases 50001 - k
+    {
+        if values.len() < vec_capacity(&values) {
+            vec_push(&mut values, k as u64);
+        }
+        k += 1;
+    }
+    if values.len() != 50001 {
+        return;
+    }
+    // 128 values of one byte, 16,256 of two and 33,617 of three.
+    print_uint(prost_encode::packed_varints_len(&values) as u64);
+    let stop: usize = prost_encode::put_packed_varints(&mut out, 0, 1, &values);
+    print_str(" ");
+    print_uint(stop as u64);
+    print_str(" ");
+    print_uint(out[4] as u64);
+    print_str(" ");
+    print_uint(out[131] as u64);
+    print_str(" ");
+    print_uint(out[stop - 3] as u64);
+    print_str(" ");
+    print_uint(out[stop - 2] as u64);
+    print_str(" ");
+    print_uint(out[stop - 1] as u64);
+    print_str("\n");
 }

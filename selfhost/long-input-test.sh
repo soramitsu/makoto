@@ -85,10 +85,11 @@ check http1 http1/h1_bytes http1/h1_head http1/h1_fields http1/h1_framing <<'OUT
 -1
 OUT
 
-check protobuf prost/prost prost/prost_utf8 tonic/tn_status <<'OUT'
+check protobuf prost/prost prost/prost_utf8 prost/prost_encode tonic/tn_status <<'OUT'
 truetruefalsefalsefalse
 46
 66668 75 75 37 52 46
+true133491 133495 0 127 208 134 3
 OUT
 
 # The server links OpenSSL. Its test uses one loopback connection.
