@@ -38796,6 +38796,58 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   refused. This audit requires each postcondition for an arbitrary
   result of the declared type. Run
   `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicHeapProbe.lean"`.
+* [The streamed entry probe](../formal/lean/audit/S1/DataFuelStreamProbe.lean)
+  tested all 257 first replies, 514 execution cutoffs and a trailing byte.
+  A 258-file variant refused the fixed decoder budget. Streamed entry
+  recovered EOF, 42 and 255 and preserved the next input in each case.
+  Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataFuelStreamProbe.lean" /tmp/s1-task/inputs/octet.json`.
+* [The vector source probe](../formal/lean/audit/S1/HostFlowDynamicVecProbe.lean)
+  checked two bodies and three postconditions. Seventeen executions
+  returned and 32 reached a resource limit. Four false claim sets
+  remained unproved. Ten unsupported changes and two byte edits
+  were refused. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicVecProbe.lean"`.
+* [The Octet batch probe](../formal/lean/audit/S1/DataFuelBatchProbe.lean)
+  ran batches of 0, 1, 3 and 257 calls beginning with byte 255,
+  followed by EOF and then zero. All 261 results and 1,040 positions
+  in unused input suffixes matched. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataFuelBatchProbe.lean"`.
+* [The registry probe](../formal/lean/audit/S1/HostRegistryProbe.lean)
+  checked the decoded Windows Echo program and rejected a missing
+  closure, a shallow scan, an external or missing entry and trailing
+  data. Replacing the parent and worker bodies for three small
+  scheduler exercises gave 96 runs across 16 seeds and two cursors.
+  Each exercised park and wake, detach, or join. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostRegistryProbe.lean" /tmp/s1-task/inputs/echo.json`.
+* [The admission probe](../formal/lean/audit/S1/ValidatorBridgeAdmissionProbe.lean)
+  exercised nine groups of measure, write, loop, type and transfer
+  controls. In 15 Windows programs, the original single-frame scan
+  accepted 12 of 74 bodies. All 12 passed the added checks. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/ValidatorBridgeAdmissionProbe.lean" /tmp/s1-task/inputs/*.json`.
+* [The Pair reader probe](../formal/lean/audit/S1/DataFuelPairProbe.lean)
+  exercised 81 ordered reply pairs, 243 execution refusals and
+  a trailing byte. The symbolic proof covers all 66,049 ordered
+  first replies, including two EOF events, with an arbitrary suffix.
+  Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataFuelPairProbe.lean" /tmp/s1-task/inputs/pair.json`.
+* [The vector push probe](../formal/lean/audit/S1/HostFlowDynamicPushProbe.lean)
+  checked 528 returns and 32 limits on two decoded programs.
+  It rejected nine changed outcomes, five unsupported edits,
+  two insufficient bounds and two changed byte streams. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicPushProbe.lean"`.
+* [The stream comparison](../formal/lean/audit/S1/DataFuelTraceProbe.lean)
+  compared both interpreters on 16 successes and 64 matching
+  resource cutoffs. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataFuelTraceProbe.lean" /tmp/s1-task/inputs/octet.json /tmp/s1-task/inputs/pair.json`.
+* [The task registry stress test](../formal/lean/audit/S1/HostRegistryExactProbe.lean)
+  replaced the Echo task bodies with groups of 1, 2, 7 and 23 workers
+  and joined them in reverse order. Across 64 schedules both cursors
+  accounted for 528 worker returns. The test rejected 192 extra,
+  absent or duplicate inventory entries. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostRegistryExactProbe.lean" /tmp/s1-task/inputs/echo.json`.
+* [The budget probe](../formal/lean/audit/S1/DataFuelBudgetsProbe.lean)
+  varied depth, ticks and fuel separately for both readers, checking
+  70 successful histories and 42 one-short cutoffs. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataFuelBudgetsProbe.lean" /tmp/s1-task/inputs/octet.json /tmp/s1-task/inputs/pair.json`.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38835,8 +38887,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 20,204 declarations and 4,912 named conclusions
-in 1,670 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 23,602 declarations and 5,130 named conclusions
+in 1,746 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

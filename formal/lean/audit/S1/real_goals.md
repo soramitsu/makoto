@@ -5820,6 +5820,90 @@ mutable parameters, unsupported effects and uncovered calls.
 These stronger questions have their own audit type. Agreement
 with the published Ukehi packet remains open.
 
+[Streamed entry](DataFuelStream.lean) uses the same program as
+a successful package check at any decoder budget. It preserves
+the input oracle and all execution budgets. [The Windows Octet
+reader](DataFuelOctet.lean) instantiates the rule at slot six.
+For every stream the call returns a live byte or reaches a limit.
+Adequate stack, instruction and driver budgets guarantee success.
+This statement concerns completed input events.
+
+[The vector audit](HostFlowDynamicVecSource.lean) generates source
+questions for straight-line fresh vector creation, moves, reservations
+and return, together with scalar helpers. [The contracts](HostFlowDynamicVecContracts.lean)
+connect the logical length to the returned vector across every
+allocation response. Reservation preserves the empty sequence.
+The audit refuses internal call laws and unsupported effects.
+Equivalence with production Ukehi is open.
+
+[The exact Octet result](DataFuelExact.lean) follows by symbolic
+execution of slot six with 32 steps, depth two and 128 driver units.
+EOF yields 77, 255 wraps to zero and each smaller byte increments.
+Exactly one completed input event is consumed, including EOF.
+[Repeated calls](DataFuelBatch.lean) transfer the unused oracle
+to the next fresh launch for any finite number of calls.
+
+[The cooperative task registry](HostRegistrySource.lean) checks
+that the chosen entry and every spawn target have bodies, including
+targets inside loop heads, branches and switch arms. At every live
+cut from that entry, every unfinished task has a saved stack.
+Task numbers are positive, distinct and below the next allocation.
+[The switch proof](HostRegistrySwitch.lean) permits a worker result
+to outlive its stack. [The control proof](HostRegistryStep.lean)
+preserves the scan through jumps, calls and returns for both cursors.
+Any seed and answer stream are allowed. The statement is about
+live cuts. A deadlock, fault or invalid data operation can still stop
+the system. Agreement with the Echo driver remains open.
+
+[The additional admission rule](ValidatorBridgeAdmission.lean)
+checks measure presence for total loops and fresh Let destinations
+at joins and back edges. It preserves single-frame progress. Measure
+descent and agreement with production validation are separate.
+[Value depth](ValidatorBridgeAdmissionDepth.lean) proves that each
+typed value has a finite unfolding bound. [The chain example](ValidatorBridgeAdmissionChain.lean)
+requires three levels per link and two for the base case. At the
+runtime limit of 64 the move and return succeeds for 20 links,
+while the 21-link value is well typed but rejected at entry.
+
+[The Pair reader](DataFuelPairExact.lean) consumes exactly two
+completed events for every stream. Missing replies default to 23
+and 7 respectively. The returned byte is the difference modulo 256.
+[The table proof](DataFuelPairComplete.lean) checks the declarations,
+both examples and all twelve goals against the same decoded program.
+It establishes the package, host and allocator conclusions for every
+initial cursor under the stated meaning.
+
+[The push audit](HostFlowDynamicPushSource.lean) enumerates
+the supported finite inputs and reservation outcomes. It checks
+ordered vector contents and length clauses on the original program.
+[The policy](HostFlowDynamicPushPolicy.lean) requires canonical
+records for VecNew, VecTryReserve and VecPush and refuses unsupported
+calls even in an untaken branch. This semantic check is independent
+of production goal generation.
+
+[The stream bridge](DataFuelTraceEntry.lean) transfers a verified
+ordinary entry to the host and allocation interpreter, including
+the state, input position and exact limit site. It requires the
+body and allocator declaration checks and legal arguments.
+[Octet and Pair](DataFuelTraceExact.lean) instantiate the bridge
+for their original bytes and all completed input streams, with
+arbitrary host replies and allocation choices.
+
+[The converse](HostRegistryExact.lean) rules out abandoned stacks.
+At any live prefix the stack map contains an index if and only if
+the task is still unfinished. A completed worker awaiting a join
+has no stack. The proof holds for arbitrary cursors, seeds, budgets
+and answers, including failed allocation, parked callers, detached
+workers and workers that finish before the join.
+
+[Success is monotone](DataFuelMore.lean) when call depth, ticks
+and driver fuel are increased. Two successful executions agree
+on the live history, value, unused input and choices even when
+their budgets are incomparable. [Both Windows readers](DataFuelBudgets.lean)
+return the exact specified answers on both interpreters at every
+successful budget. Depth two, 32 ticks and 128 driver units suffice
+for every stream. The bounds need not be minimal.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
