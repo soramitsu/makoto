@@ -6329,6 +6329,28 @@ interpretation without requiring that interpretation to satisfy
 the unrestricted equation on an empty list at zero. It requires
 an empty internal list and checks every published position.
 
+[The frame check](HostTypedFramedSource.lean) adds two conditions
+to the executable search. The [carrier scan](HostTypedCarrierPacket.lean)
+constructs an environment over the original variable names, using
+slice carriers for logical sequences. The [listener check](HostTypedParentWrite.lean)
+verifies the two atomic destinations on the service branch.
+For all reference policies, floors and supported slices the
+[main task](HostTypedParentMain.lean) stays live in each reachable
+running pool. It retains a typed store, unused allocation stock and
+the same ordinary owners up to permutation. The proof includes the
+worker invariant and the type of each atomic cell. It does not
+require termination or scheduling fairness.
+
+[The false-claim control](HostTypedCarrierControl.lean) distinguishes
+the two binder interpretations. The original unrestricted Fit
+judgment has no constructor for a sequence. In a context with one
+such binder it accepts even a false proposition without premises.
+The corrected carrier check admits every list of element images of
+the required type and rules out that false claim. This is a control
+on the Lean transcript judgment. The call laws have separate proofs.
+An inhabited binder environment alone says nothing about whether
+all hypotheses can hold together.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
