@@ -1,4 +1,5 @@
 import HostMixedCapacityRoutes
+import HostCellOptionResumed
 
 /-! Use the actual handoff, then follow denied and successful
     accepts at both capacity choices. Check both scheduler
@@ -34,6 +35,7 @@ def main (files : List String) : IO Unit := do
   let mut waiting := 0
   let mut negatives := 0
   let mut chosen := 0
+  let mut late := 0
   let cases := [("","",false),("8","",false),("65536","-1",false),
     ("","2",true),("7171","2",true),("12q","01234",true)]
   for (port,limit,waitingOn) in cases do
@@ -42,7 +44,9 @@ def main (files : List String) : IO Unit := do
       let a := HostReserve.VC.actual (budgets root 400 400) grant rs
       let .handoff q := Entry.Dispatch.start p a | bad "handoff"
       let rest := Clock.renew p a 57 20 worker
-      let m := Response.control p 3 57 20 worker a.budget grant rest
+      let old := Response.control p 3 57 20 worker a.budget grant rest
+      let m := Constructor.machine p a.budget grant
+        (FirstWrap.serving p a 3 57 20 worker .resuming)
       let short := fun slice => Response.control p 3 0 slice worker a.budget grant
         {rest with dispatch := fun _ => .fault .invalid}
       let .one (.running before) := Coverage.Transcript.Startup.Offset.Alone.start m q 6
@@ -94,6 +98,22 @@ def main (files : List String) : IO Unit := do
             do bad "worker argument"
         else
           unless (fork.tasks.read 2).isNone do bad "unexpected worker"
+        unless place machine parent.ctrl.live.stack == 55 do bad "resume site"
+        if port != "" || limit != "" then
+          let .fault .limit := old.dispatch parent | bad "missing late control"
+          late := late+1
+        let some back := Tasks.Selection.select m fork 1 {} | bad "parent return"
+        let some (.live 10 resumed) := back.tasks.read 1 | bad "restored caller"
+        unless resumed.ctrl.ticks == parent.ctrl.ticks+4 &&
+            place machine resumed.ctrl.live.stack == (if yes then 32 else 61) &&
+            resumed.data.next == parent.data.next &&
+            resumed.data.host.world.history == parent.data.host.world.history &&
+            (back.tasks.read 2).isSome == yes do bad "return state"
+        if yes then
+          let some running := Tasks.Selection.select m fork 2 {} | bad "worker turn"
+          let some (.live 14 w) := running.tasks.read 2 | bad "worker entry"
+          unless w.ctrl.ticks == 1 && w.ctrl.live.fid == 7 do bad "worker call"
         chosen := chosen+1
+  unless late == 40 do bad "late controls"
   unless (waiting,negatives,chosen) == (12,102,48) do bad "counts"
-  IO.println "Echo routes checked 12 waiter turns, 102 retries, 24 sockets and 48 fork outcomes. Rejected 12 short waiter turns and retained fallback on 126 short reads and 24 short launches."
+  IO.println "Echo routes checked 12 waiter turns, 102 retries, 24 sockets and 48 fork outcomes. Verified 48 parent returns and 24 worker entries with 40 late controls. Rejected 12 short waiter turns and retained fallback on 126 short reads and 24 short launches."

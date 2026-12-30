@@ -75,9 +75,9 @@ theorem delegated (off : Off a) (short : req.budget.steps ≤ a.ctrl.ticks) :
   intro d _
   rw [unpaid short]
   unfold d serving
-  have start : place Raw.machine a.ctrl.live.stack ≠ 25 := by
+  have start : 0 < place Raw.machine a.ctrl.live.stack := by
     rcases off.1 with atPC | atPC <;> omega
-  have loop : place Raw.machine a.ctrl.live.stack ≠ 32 := by
+  have loop : place Raw.machine a.ctrl.live.stack < 25 := by
     rcases off.1 with atPC | atPC <;> omega
   rw [OptionStep.routed mode (bypass off _) start loop off.2]
   rfl

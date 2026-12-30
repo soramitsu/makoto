@@ -1,7 +1,8 @@
 import HostCellOptionListener
 import HostTaskVariableInstall
+import HostCellOptionResume
 
-/-! The fixed and configured listener services must pass the two
+/-! All three listener services must pass the two
     constructors and their option switches on to the same clock.
     Exclude both possible accept sites independently of tick count. -/
 namespace Makoto.S1.HostLive.StaticFlow.CellStep.OptionStep
@@ -13,11 +14,14 @@ set_option maxRecDepth 8192
 inductive Mode where
   | recorded
   | configured
+  | resuming
 
 def route (p : Schema.Program) (level minimum slice : Nat) (worker : Raw.Budget)
     (base : Mutex.Machine) : Mode → Mutex.Machine
   | .recorded => Listener.listener p level minimum slice base
   | .configured => Listener.Configured.install p level minimum slice worker base
+  | .resuming => Listener.Configured.install p level minimum slice worker
+      (returning p level minimum slice worker base)
 
 variable {v : Mutex.Start} {p : Schema.Program} {level minimum slice : Nat}
     {worker : Raw.Budget} {base : Mutex.Machine}
@@ -58,12 +62,15 @@ theorem aside (start : place Raw.machine v.ctrl.live.stack ≠ 25)
 
 theorem routed (mode : Mode)
     (old : (Listener.listener p level minimum slice base).dispatch v = base.dispatch v)
-    (start : place Raw.machine v.ctrl.live.stack ≠ 25)
-    (loop : place Raw.machine v.ctrl.live.stack ≠ 32) (copy : sharedCopy v = false) :
+    (low : 0 < place Raw.machine v.ctrl.live.stack)
+    (high : place Raw.machine v.ctrl.live.stack < 25) (copy : sharedCopy v = false) :
     (route p level minimum slice worker base mode).dispatch v = base.dispatch v := by
+  have start : place Raw.machine v.ctrl.live.stack ≠ 25 := by omega
+  have loop : place Raw.machine v.ctrl.live.stack ≠ 32 := by omega
   cases mode
   · exact old
   · exact aside start loop copy
+  · exact (aside start loop copy).trans (early low (Nat.lt_trans high (by decide)))
 
 theorem atSwitch {code : Raw.Block} {pc n : Nat} {k : Tasks.Kind}
     (ctrl : v.ctrl = frame code pc n) (check : scan k code pc = true) (mode : Mode) :

@@ -38015,9 +38015,21 @@ leaf. It covers shared byte ranges and pairs of values.
 matched eight additional questions in TLS slot 6 and Echo slots
 8 and 9. Their callees are already in the ordinary subset. Each
 relocated caller passed and all 15 changes to the leaf or its
-index failed. Before applying the package-specific proofs,
-**14 allocation rows** at one cursor and **Echo slot 10** at
-every cursor remain.
+index failed. This left 14 allocation rows at one cursor.
+
+[The pair subset](../formal/lean/audit/S1/HostFlowDynamicPairs.lean)
+preserves the ordered questions when projecting a call-closed
+group. The constructor uses the published answers. The update
+checks the recognized unsigned counter layout and body. The
+[forwarding proof](../formal/lean/audit/S1/HostFlowDynamicForward.lean)
+restores the exclusive pair and preserves both word inputs. The
+regression test uses a checked trace.
+[The reduction](../formal/lean/audit/S1/HostFlowDynamicPairRows.lean)
+matched 23 questions at Echo slots 13, 15, 16 and 18. Four operand
+changes, four dropped instructions and two missing dependencies
+failed. **Echo slot 10** at every cursor is the only remaining Echo
+duty here. The **10 allocation rows** at one cursor are Files 6 and
+7, Gate 5 and 6, Crypto 5, 6 and 8, and TLS 7, 8 and 9.
 
 The [ordinary rule](../formal/lean/audit/S1/HostFlowDynamicRegular.lean)
 derives [uniform execution](../formal/lean/audit/S1/HostFlowDynamicExecution.lean)
@@ -38054,6 +38066,7 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedShallowProbe HostMixedShallowWrapProbe HostMixedWrapClockProbe \
     HostMixedCounterProbe HostMixedCounterRenewProbe HostMixedWrapRenewProbe HostMixedCounterConfiguredProbe \
     HostMixedListenMinimumProbe HostMixedCapacityProbe HostMixedCapacityRoutesProbe \
+    HostMixedShallowConfiguredProbe HostMixedCapacityBudgetProbe \
     HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe \
     HostWorkerSharedFrameProbe HostWorkerSharedParserProbe; do
@@ -38139,6 +38152,23 @@ done
   the underlying service took over. The obligations for those
   fallback actions, both scheduled outcomes, depth two and the
   other observations remain open.
+* [The two-frame scheduler](../formal/lean/audit/S1/HostMixedShallowRoutes.lean)
+  handles both allocation decisions, setup and retries with the
+  actual trimmed stack. The probe checked 80 first refusals, 40
+  second refusals and 40 continuations. It rejected 160 short
+  service turns.
+* [The return handler](../formal/lean/audit/S1/HostMixedCapacityResumed.lean)
+  applies at all active caller depths. The routes probe also
+  checked 48 parent returns and 24 initial worker calls. The
+  earlier driver hit its clock limit in all 40 delayed cases.
+  The four-tick return rule requires a checked response at site
+  55. Both successor schedules and other observations remain open.
+* [The exact cutoff](../formal/lean/audit/S1/HostMixedCapacityBudget.lean)
+  checks 120 read budgets, 40 discovery bounds and 32 launch
+  budgets. Observed read costs were 10, 11, 13, 14, 16 and 19.
+  A 48-tick slice covers any discovered path at the same depth.
+  An accepted launch costs five ticks. Failed path and source
+  checks retain the original fallback action.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38178,8 +38208,8 @@ done
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 10,753 declarations and 2,681 named conclusions
-in 823 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 11,042 declarations and 2,764 named conclusions
+in 850 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

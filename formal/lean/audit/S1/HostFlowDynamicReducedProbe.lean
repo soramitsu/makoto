@@ -1,4 +1,4 @@
-import HostFlowDynamicCallRows
+import HostFlowDynamicPairRows
 
 /-! Search for ordinary parts independently. The proof rechecks the
     complete part against the original package and first-choice rows.
@@ -10,13 +10,13 @@ set_option maxRecDepth 8192
 
 private def bad {α : Type} (msg : String) : IO α := throw (IO.userError msg)
 
-private def shrink (p : Schema.Program) : Nat → List Nat → List Nat
+private def shrink (p : Schema.Program) (pairs : Bool) : Nat → List Nat → List Nat
   | 0,ids => ids
   | n+1,ids =>
     let q := Subset.program p ids.contains
     let left := ids.filter fun i => q.fns[i]?.any fun f =>
-      Calls.function handed q f && equalRows p q f
-    if ids == left then ids else shrink p n left
+      Calls.function handed q f && (equalRows p q f || (pairs && Split.Pairs.pair p q f))
+    if ids == left then ids else shrink p pairs n left
 
 private def matchesRow (t : CellStep.Constructor.Entry.Dispatch.Rules.Levels.Coverage.Transcript.ServiceRows.Packet)
     (i : Nat) (gs : List Obligation) : Bool :=
@@ -74,6 +74,14 @@ private def wrappers (p : Schema.Program) (i : Nat) : IO Unit := do
   let later := {p with fns := p.fns ++ [{f with name := ⟨"other","status"⟩}]}
   unless (Split.Loops.inspect later p.fns.length).isSome do bad "refused relocated wrapper"
 
+private def forwarding (p : Schema.Program) (f : Schema.Func) : IO Unit := do
+  let some [call,ret] := f.body | bad "expected one forwarded call"
+  let .Call none target [loan,x,y] [] := call.kind | bad "unexpected loan"
+  let badArgs := [[loan,y,x],[loan,x,x],[loan,y,y],[.Mut ⟨1,[]⟩,x,y]]
+  for args in badArgs do
+    let edit := {f with body := some [{call with kind := .Call none target args []},ret]}
+    if Goal.Package.Counter.Forward.inspect p edit then bad "changed forwarded argument"
+
 private def countdown (p : Schema.Program) (i : Nat) : IO Unit := do
   let some f := p.fns[i]? | bad "missing loop body"
   let some [first,loop,ret] := f.body | bad "changed sender"
@@ -91,6 +99,7 @@ def main (args : List String) : IO Unit := do
   let mut selectedRest := 0
   let mut localGoals := 0
   let mut callGoals := 0
+  let mut pairGoals := 0
   for name in ["files","gate","crypto","tls","echo"] do
     let bs := (← IO.FS.readBinFile (dir ++ "/" ++ name ++ ".json")).data.toList
     let observer := (← IO.FS.readBinFile (dir ++ "/" ++ name ++ ".ukehi")).data.toList
@@ -98,11 +107,10 @@ def main (args : List String) : IO Unit := do
     unless p.package == name do bad "wrong package"
     let ids := slotsOf p
     let selected := candidates p
-    let kept := shrink p ids.length ids
+    let kept := shrink p false ids.length ids
     let parts := [kept]
     unless Split.valid p parts && Split.valid p (parts ++ parts) do bad "refused ordinary part"
     let raw := ids.filter (Split.shared p)
-    let alloc := selected.filter (Split.CallsToLeaf.pending p parts)
     let matched := selected.filter (fun i => Split.openAt p parts i && (Split.Loops.inspect p i).isSome)
     unless matched == (if name == "crypto" then [7] else if name == "echo" then [5] else []) do
       bad "changed local host rules"
@@ -126,7 +134,35 @@ def main (args : List String) : IO Unit := do
         bad "wrong caller or leaf questions"
       callGoals := callGoals + qs.length
       callControls p i j
-    let task := (remaining p selected).filter (Split.CallsToLeaf.pending p parts)
+    let group := shrink p true ids.length ids
+    let extra := group.filter (fun i => !kept.contains i)
+    unless extra == (if name == "echo" then [13,15,16,18] else []) &&
+        Split.Pairs.checked p [group] do bad "changed pair closure"
+    let joint := parts ++ [group]
+    let q := Subset.program p group.contains
+    for i in extra do
+      let some f := q.fns[i]? | bad "missing pair function"
+      let some code := f.body | bad "missing pair body"
+      let some qs := PairQuestions.goals q f | bad "missing pair questions"
+      unless Split.Pairs.pair p q f && matchesRow t i (Split.Pairs.issued qs) &&
+          Split.CallsToLeaf.pending p parts i && !Split.CallsToLeaf.pending p joint i do
+        bad "changed classification or questions"
+      if i == 13 then
+        unless Goal.Package.Counter.Forward.inspect q f do bad "missing forwarding rule"
+        forwarding q f
+      let changed := {p with fns := p.fns.set i {f with body := some code.tail}}
+      if Split.Pairs.check changed group.contains then bad "dropped a pair instruction"
+      if [15,16].contains i && Split.Pairs.check p (group.erase i).contains then bad "dropped a dependency"
+      pairGoals := pairGoals + qs.length
+    let alloc := selected.filter (Split.CallsToLeaf.pending p joint)
+    let task := (remaining p selected).filter (Split.CallsToLeaf.pending p joint)
+    let expected := match name with
+      | "files" => [6,7]
+      | "gate" => [5,6]
+      | "crypto" => [5,6,8]
+      | "tls" => [7,8,9]
+      | _ => []
+    unless alloc == expected do bad "unexpected allocation duties"
     let echo := name == "echo"
     unless raw == (if echo then [7,14] else []) &&
         task == (if echo then [10] else []) do bad "unexpected entry classification"
@@ -136,13 +172,14 @@ def main (args : List String) : IO Unit := do
         unless selected.contains i && Split.openAt p [] i &&
             !Split.openAt p parts i do bad "lost ordinary row"
       else if Split.valid p ((i::kept)::parts) then bad "accepted unsupported addition"
-    unless kept.length + raw.length + matched.length + callers.length + alloc.length + task.length == ids.length do
+    unless kept.length + raw.length + matched.length + callers.length + extra.length +
+        alloc.length + task.length == ids.length do
       bad "wrong partition"
     let count := (t.functions.filterMap (fun (i,qs) => if kept.contains i then some qs.length else none)).sum
     questions := questions + count
     ordinary := ordinary + kept.length
     selectedRest := selectedRest + alloc.length
-    IO.println s!"{name} ordinary {kept} ({count} goals), shared {raw}, local host {matched}, callers {callers}, allocation {alloc}, mixed {task}"
+    IO.println s!"{name} ordinary {kept} ({count} goals), shared {raw}, local host {matched}, callers {callers}, pairs {extra}, allocation {alloc}, mixed {task}"
     (← IO.getStdout).flush
   unless ordinary == 10 && questions == 131 && localGoals == 31 &&
-      callGoals == 8 && selectedRest == 14 do bad "changed reduction"
+      callGoals == 8 && pairGoals == 23 && selectedRest == 10 do bad "changed reduction"

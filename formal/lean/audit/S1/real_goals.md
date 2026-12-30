@@ -2155,6 +2155,7 @@ Crypto's status wrapper. Removing the decreasing measure, allowing
 divergence and six changes to the wrapper all failed. Changing its
 name and moving it to another slot still passed. This reduces the
 19 allocation rows left by the ordinary subset to 17 at one cursor.
+
 [The call rule](HostFlowDynamicCalls.lean) checks each caller
 together with its ordinary leaf. It recovers the unsorted host
 obligations from the published order and validates the ordinary
@@ -2169,8 +2170,32 @@ Echo slots 8 and 9. The two callees' questions were already counted
 in the ordinary subset. All three relocated callers passed. Removing
 the leaf body, allowing divergence, dropping a parameter, replacing
 the body with caller code or selecting a different slot failed for
-each call. There are 14 allocation rows left at one cursor. The
-Echo parent row still needs a proof at every cursor.
+each call. This reduced the allocation rows to 14.
+
+[The pair subset](HostFlowDynamicPairs.lean) admits ordinary
+and pair rules together. It requires the host generator to decline
+each pair body and compares both ordered lists of obligations
+before transferring validity. Constructors use the published pair
+answers. The update checks the concrete unsigned counter layout
+and body of [the record rule](EchoRecordRule.lean). The regression
+test uses [the counter trace](StatsCounterRule.lean).
+
+[The forwarding proof](HostFlowDynamicForward.lean) lends the
+exclusive pair before copying two shared input words. It recovers
+the exact saturated fields and checks their ordering on delivery,
+including for an unordered input. This stronger fact comes from
+the callee's contract and the restored store. The ordinary
+coercion clause alone cannot establish the field order.
+[Allocation transfer](HostSubsetReserve.lean) uses correctness
+of the projected program for both ordinary and mixed subsets.
+
+The probe matched all 23 pair questions for Echo slots 13, 15,
+16 and 18. Swapping or duplicating the words, changing the loan
+root, dropping the first instruction of each body and removing
+either dependency of the test all failed.
+[The residual proof](HostFlowDynamicPairRows.lean) reduces Echo
+to the parent task at every cursor. The other packages retain ten
+allocation duties in total.
 
 [Closed host selections](HostFlowDynamicSelection.lean) covered
 68 of the 74 bodies, including 39 ordinary and 29 service bodies.
@@ -4884,6 +4909,26 @@ when every accept is retried. The remaining duties cover a missed
 read or launch in the underlying service, both fork outcomes,
 depth two and the other observations. A successful launch alone
 does not establish safety after the fork.
+
+[The two-frame proof](HostMixedShallowSix.lean) uses the same
+allocation decisions with the smaller call stack and the original
+frame test. [Capacity and retries](HostMixedShallowRoutes.lean)
+then reach the same obligations on the trimmed parent. The
+[resuming service](HostMixedCapacityResumed.lean) packages both
+depths at the empty observation. It handles the parent response
+after a fork and checks an initial worker call when the underlying
+driver would reject it. An active option switch, allocation or
+publication never invokes those handlers. At site 55 the
+[decoded response](HostCellOptionResumed.lean) takes four ticks
+and preserves the host state when the resume check succeeds.
+
+[The read cutoff](HostTaskVariableCutoff.lean) compares all
+budgets at fixed depth. A renewable slice of 48 covers the
+discovery bound. Beyond that threshold [retry and fork duties](HostMixedCapacityBudget.lean)
+are unchanged for fixed final and fallback drivers. A read can
+still fail its path or source checks. The service still owes those
+fallback actions, the two successor schedules and the obligations
+at other observations.
 
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
