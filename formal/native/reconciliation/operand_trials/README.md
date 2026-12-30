@@ -1,6 +1,6 @@
 # Scalar and helper trials
 
-The [scalar audit](../scalar-trials.md) invokes `operand_proofs.py --run-trials`.
+The [scalar audit](../scalar-trials.md) invokes `operand_proofs.sh --run-trials`.
 The [helper audit](../execution-helpers.md) and [carry audit](../execution-carry.md)
 use this package with their matched projections. Use Kamotsu built from this checkout.
 The host reads the pinned inputs, runs a trusted object for fresh trials

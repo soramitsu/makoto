@@ -13,10 +13,16 @@ proof_die() {
 }
 
 # Create the private directory. The caller installs no other EXIT trap.
+#
+# Bash 3.2 leaves the EXIT trap with status 0 after an unset variable or a
+# syntax error. A driver therefore starts with `finished=` and sets
+# finished=yes at the end of each successful route. Without the final mark
+# the trap reports a failure. A driver that never sets `finished` keeps the
+# status of the shell.
 proof_start() {
     work=$(mktemp -d)
     work=$(CDPATH='' cd -- "$work" && pwd -P)
-    trap 'rm -rf "$work"' EXIT
+    trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "${finished-yes}" = yes ] || exit 1' EXIT
     trap 'exit 1' HUP INT TERM
     mkdir "$work/readers" "$work/data" "$work/tmp"
 }

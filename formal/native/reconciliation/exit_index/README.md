@@ -6,7 +6,7 @@ decoder ordinal and execution target before assigning the exit ticket.
 Two calls share a ticket only when their normal operations and their
 pending operations or unchecked destination agree.
 
-The completion stage in the [archive host](../operand_proofs.py) also
+The completion stage in the [archive host](../operand_proofs.sh) also
 rebuilds the original return summaries with the independent
 [return reader](../decoder_exits/README.md). It compares the complete parent
 module with the pinned bytes before proof replay. See the

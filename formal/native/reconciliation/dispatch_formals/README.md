@@ -25,7 +25,7 @@ and [C table](../dispatch_decode/README.md) readers. It reads the following inpu
 * `documents SOURCE GENERATED SAIL C INPUTS` joins the two tables and
   signature maps, checks the full count and tags and reproduces the three
   archive files separated by NUL bytes. The model identity and four source
-  digests in `INPUTS` come from the [packet reader](../dispatch_audit.py).
+  digests in `INPUTS` come from the [packet reader](../dispatch_audit.sh).
   The formal list must match the digest used by the
   [binding proofs](../dispatch_links/README.md).
 

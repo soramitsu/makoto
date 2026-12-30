@@ -1,6 +1,6 @@
 # Decoder control flow
 
-The [archive host](../operand_proofs.py) supplies normalized C
+The [archive host](../operand_proofs.sh) supplies normalized C
 statements and the lexical paths of [events](../inner_events/README.md).
 Makoto resolves forward jumps, switch labels and if/else exits from
 the physical statements. It compares incoming reachability with the
@@ -30,5 +30,5 @@ edits and incomplete coverage. The second also compares a synthetic
 branches, 52,995 jumps and 18,716 event sites against its reference
 digest. These fixtures exercise the reader. For the pinned release use
 the [inner replay](../inner-paths.md#reproduction) through
-`check_inner flow`. This calls `operand_proofs.py --run-flow` and
+`check_inner flow`. This calls `operand_proofs.sh --run-flow` and
 checks [InnerFlow.lean](../InnerFlow.lean) and three false statements.

@@ -110,10 +110,10 @@ packet and `out` to a new directory.
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS "$d/operand_proofs.py" --run-enable --packet "$packet" --arm "$arm" \
+sh "$d/operand_proofs.sh" --run-enable --packet "$packet" --arm "$arm" \
     --root "$root" --operands "$operands" --effects "$effects" \
     --object "$object" --gmp /opt/homebrew/opt/gmp --lean-bin "$leanbin" --out "$out"
-python3.12 -OBS "$d/operand_proofs.py" --run-enable --packet "$packet" --arm "$arm" \
+sh "$d/operand_proofs.sh" --run-enable --packet "$packet" --arm "$arm" \
     --root "$root" --operands "$operands" --effects "$effects" --archive "$out"
 ```
 

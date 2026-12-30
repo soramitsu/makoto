@@ -9,7 +9,7 @@ final cases. For a missing final case it enumerates the scrutinee and
 requires the preceding tests together with that case to cover every
 value.
 
-The [packet runner](../operand_proofs.py) supplies the lexical facts from
+The [packet runner](../operand_proofs.sh) supplies the lexical facts from
 [the source and C scanners](../decoder_syntax/README.md). The reader
 uses one JSON record per line for the following commands.
 

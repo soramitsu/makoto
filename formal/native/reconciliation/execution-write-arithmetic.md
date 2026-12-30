@@ -74,10 +74,10 @@ the two parent checks. Run the following commands from this directory
 with a new path for `out`.
 
 ```sh
-python3.12 -OBS operand_proofs.py --run-arithmetic --packet "$packet" \
+sh operand_proofs.sh --run-arithmetic --packet "$packet" \
   --arm "$arm" --root "$root" --writes "$writes" --replies "$replies" \
   --out "$out" --lean-bin "$leanbin"
-python3.12 -OBS operand_proofs.py --run-arithmetic --packet "$packet" \
+sh operand_proofs.sh --run-arithmetic --packet "$packet" \
   --arm "$arm" --root "$root" --writes "$writes" --replies "$replies" \
   --archive "$out"
 ```

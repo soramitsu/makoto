@@ -76,8 +76,8 @@ There are 33 handlers with zero decoded fields. Each accepts a Sail unit and an 
 The file formals.json maps the generated target symbol to ordered triples of source name, generated formal name and bit width. The vector is empty for the unit case. The companion bindings.json records the group, SEE tag, source file, source declaration name, C argument names, low-bit offsets, widths and any unit placeholder. These records establish signature and argument alignment. The handler implementation remains a separate proof obligation.
 
 ~~~bash
-python3 -OBS dispatch_audit.py --signatures --packet "$packet" --model "$fixed" --out "$work/formals"
-python3 -OBS dispatch_audit.py --signatures --packet "$packet" --model "$fixed" --archive "$work/formals"
+sh dispatch_audit.sh --signatures --packet "$packet" --model "$fixed" --out "$work/formals"
+sh dispatch_audit.sh --signatures --packet "$packet" --model "$fixed" --archive "$work/formals"
 ~~~
 
 Both commands re-read the model and run 22 negative controls, including equal-width permutations. The archived formal vectors have SHA-256 `abd527e3a207b3ec5f12d48bada309f4259748971247875646b60fc309156c7d`.

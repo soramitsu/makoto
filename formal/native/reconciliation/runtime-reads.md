@@ -191,7 +191,7 @@ continues to reject the extra primitives.
   sh compiler_views/test.sh
   sh compiler_execution.sh --controls --packet "$MAKOTO_PRIOR" --tests "$MAKOTO_READS"
   sh pending_faults/test.sh
-  "$py" -OB dispatch_audit.py --reset-faults --controls --packet "$MAKOTO_PRIOR" \
+  sh dispatch_audit.sh --reset-faults --controls --packet "$MAKOTO_PRIOR" \
     --reference "$MAKOTO_REFERENCE" --archive "$MAKOTO_PENDING"
   sh reader_checks/test.sh
   sh decode_bodies.sh --primitive-controls

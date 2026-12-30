@@ -15,7 +15,7 @@ reader and rejects nine edits. The compressed position and catalog
 observations exercise the full population and its ordering. They came
 from a reconstructed C input. They are regression fixtures only.
 
-For [the packet run](../execution-sites.md), the [archive host](../operand_proofs.py)
+For [the packet run](../execution-sites.md), the [archive host](../operand_proofs.sh)
 checks the source hashes and the execution and decoder reports before
 submitting the original observations. Each mode reads a JSON file and
 fails the whole request on an invalid record.
