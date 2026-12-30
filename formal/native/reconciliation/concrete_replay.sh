@@ -104,7 +104,7 @@ compiled() {
     launch "$folder" ./recorder pairs "$data/paired.log"
     rm "$folder/merged.c" "$folder/merged.o"
     seeds=$(concrete_link "$gmp" "$work/seed.c" seeds) || exit 1
-    "$seeds" >"$data/seeds.txt" 2>"$work/reason" || proof_die 'initial state program failed'
+    (ulimit -t 30 && exec "$seeds") >"$data/seeds.txt" 2>"$work/reason" || proof_die 'initial state program failed'
     [ ! -s "$work/reason" ] || proof_die 'unexpected initial state diagnostics'
     concrete_ram "$gmp" "$work/direct.c" "$data/cases.bin" "$data/direct.log" 2090 "$data/c-memory.txt"
 }

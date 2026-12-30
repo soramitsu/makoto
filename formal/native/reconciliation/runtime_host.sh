@@ -66,7 +66,7 @@ runtime_run() {
     runtime_output=$1
     program=$2
     shift 2
-    (cd "$(dirname "$program")" && exec "$program" "$@") </dev/null >"$runtime_output" 2>"$work/tmp/diagnostic" ||
+    (cd "$(dirname "$program")" && ulimit -t 900 && exec "$program" "$@") </dev/null >"$runtime_output" 2>"$work/tmp/diagnostic" ||
         proof_die "${program##*/} failed $(head -c 300 "$work/tmp/diagnostic")"
     [ ! -s "$work/tmp/diagnostic" ] ||
         proof_die "unexpected diagnostic $(head -c 300 "$work/tmp/diagnostic")"

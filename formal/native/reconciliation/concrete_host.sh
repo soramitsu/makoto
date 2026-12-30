@@ -290,7 +290,7 @@ concrete_runner() {
         export LEAN_PATH="$folder" LEAN_NUM_THREADS=1
         run() {
             code=0
-            "$lean/lean" -j1 -s131072 -DwarningAsError=true "$@" >stdout 2>stderr || code=$?
+            (ulimit -t 180 && exec "$lean/lean" -j1 -s131072 -DwarningAsError=true "$@") >stdout 2>stderr || code=$?
             if [ "$code" != 0 ] || [ -s stderr ]; then
                 printf 'RAM interpreter ' >&2
                 cat stdout stderr | tail -c 1500 >&2
