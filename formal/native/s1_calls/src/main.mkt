@@ -18,6 +18,8 @@ use std::byte_writer::Writer;
 use std::byte_writer::writer;
 use std::byte_writer::put;
 use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::take;
 use std::bytes::copy;
 use std::bytes::equal;
 use std::bytes::starts_with;
@@ -70,16 +72,64 @@ fn plan(p: &Plan) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
+// A large literal inside run_cmd can exhaust Lean's code generator.
+// Keep each group in a separate declaration and check the concatenation.
+fn target_list(out: &mut Writer, text: &[u8], prefix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut group = writer();
+    let mut refs = writer();
+    let mut pos = 0usize;
+    let mut used = 0usize;
+    let mut staged = false;
+    put(&mut group,b"#[");
+    while pos < text.len()
+        invariant used <= 768
+        decreases text.len()-pos
+    {
+        let s = match word(&text,pos) { Some(t) => t, None => { break; }, };
+        if used == 768 {
+            emit_group(&mut out,&mut refs,&mut group,pos,staged)?;
+            staged = true;
+            used = 0;
+            put(&mut group,b"#[");
+        }
+        if used != 0 { put(&mut group,b",\n               "); }
+        put(&mut group,&prefix);
+        put(&mut group,&text[s.start..s.end]);
+        pos = s.next;
+        used = used+1;
+    }
+    if !staged {
+        put(&mut group,b"]");
+        return finish(group);
+    }
+    emit_group(&mut out,&mut refs,&mut group,pos,true)?;
+    finish(refs)
+}
+
+fn emit_group(out: &mut Writer, refs: &mut Writer, group: &mut Writer, end: usize, previous: bool) -> Option<()> uses alloc {
+    let items = take(&mut group)?;
+    put(&mut out,b"private def s1Targets");
+    number(&mut out,end as u64);
+    put(&mut out,b" : Array Name := ");
+    put(&mut out,&items);
+    put(&mut out,b"]\n");
+    if previous { put(&mut refs,b" ++ "); }
+    put(&mut refs,b"s1Targets");
+    number(&mut refs,end as u64);
+    Some(())
+}
+
+
 // Audit every theorem of each module, including unnamed helper results.
 // The fixed target list also requires the published conclusions to exist.
 fn theorem_audit(roots: &[u8], selected: &[u8], conclusions: &[u8], prefix: &[u8]) -> Option<Vec<u8>> uses alloc {
     let imports = names(&roots,b"\nimport ",b"",false)?;
     let modules = names(&selected,b", ",b"\x60",false)?;
-    let targets = names(&conclusions,b",\n               ",&prefix,false)?;
     let mut out = writer();
     put(&mut out,b"import Lean\n");
     put(&mut out,b"import @0@\n");
     put(&mut out,b"open Lean\n");
+    let targets = target_list(&mut out,&conclusions,&prefix)?;
     put(&mut out,b"run_cmd do\n");
     put(&mut out,b"  let env := (\xe2\x86\x90 getEnv).setExporting false\n");
     put(&mut out,b"  let allowed := #[`propext, `Quot.sound, `Classical.choice]\n");
@@ -97,7 +147,7 @@ fn theorem_audit(roots: &[u8], selected: &[u8], conclusions: &[u8], prefix: &[u8
     put(&mut out,b"        checked := checked.push t.name\n");
     put(&mut out,b"      | _ => pure ()\n");
     put(&mut out,b"    if checked.size == before then throwError \"no theorems in {mod}\"\n");
-    put(&mut out,b"  for key in #[@2@] do\n");
+    put(&mut out,b"  for key in @2@ do\n");
     put(&mut out,b"    unless checked.contains key do throwError \"missing conclusion {key}\"\n");
     put(&mut out,b"  logInfo m!\"Audited {checked.size} theorem declarations.\"\n");
     let source = finish(out)?;

@@ -38,8 +38,44 @@ modules='HostMixedPrintedObserver HostMixedPrintedRead DataPackageFiles
     HostMixedReceiptBounds HostMixedReceiptReplay HostMixedReceiptSource
     HostMixedReceiptSequence HostMixedReceiptExtension
     HostMixedReceiptValues HostMixedReceiptTests HostMixedReceiptLogic
-    HostMixedReceiptWindow HostMixedReceiptOption HostMixedReceiptSingleton
-    HostMixedReceiptRemainder'
+    HostMixedReceiptWindow HostMixedReceiptFacts HostMixedReceiptOption HostMixedReceiptSingleton
+    HostMixedReceiptRemainder HostMixedReceiptCombined
+    HostMixedReceiptOperands HostMixedReceiptStore HostMixedReceiptChains
+    HostMixedReceiptResolve HostMixedReceiptWords HostMixedReceiptMidpoint HostMixedReceiptLimits
+    HostMixedReceiptEquality HostMixedReceiptLearn HostMixedReceiptConsequence HostMixedReceiptChoices
+    HostMixedReceiptSplice HostMixedReceiptAgreement
+    HostMixedReceiptOrder HostMixedReceiptSchedule HostMixedReceiptReordered
+    HostMixedReceiptModeled HostMixedReceiptCatalog HostMixedReceiptExamples
+    HostMixedReceiptSorted HostMixedReceiptEcho HostMixedReceiptGrounded
+    HostMixedReceiptPriority HostMixedReceiptWeighted HostMixedReceiptAliases
+    HostMixedReceiptEquations HostMixedReceiptExpansion HostMixedReceiptQuotient
+    HostMixedReceiptPorts HostMixedReceiptSelected HostMixedReceiptTree HostMixedReceiptTail
+    HostMixedReceiptService HostMixedReceiptTestsAlias HostMixedReceiptContextual
+    HostMixedReceiptClassified
+    HostMixedReceiptBatches HostMixedReceiptSampleBounds HostMixedReceiptSampleExtension
+    HostMixedReceiptSampleReceipts HostMixedReceiptCredit HostMixedReceiptReadings
+    HostMixedReceiptReadFacts HostMixedReceiptWindowed HostMixedReceiptNamed
+    HostMixedReceiptRoutes HostMixedReceiptBranches HostMixedReceiptServiceBranches
+    HostMixedReceiptMisc HostMixedReceiptLayout HostMixedReceiptPiece
+    HostMixedReceiptFresh HostMixedReceiptObserved HostMixedReceiptFields
+    HostMixedReceiptComponents HostMixedReceiptBranchType HostMixedReceiptBranchFacts
+    HostMixedReceiptBranchPlan HostMixedReceiptBranchChoice HostMixedReceiptDigitValues
+    HostMixedReceiptDigitReads HostMixedReceiptDigits HostMixedReceiptPublic
+    HostMixedReceiptBind HostMixedReceiptUniversal HostMixedReceiptInstances
+    HostMixedReceiptReadType HostMixedReceiptIndexedFacts HostMixedReceiptReadPlan
+    HostMixedReceiptIndexed HostMixedReceiptAbsent HostMixedReceiptAbsentMark
+    HostMixedReceiptReopen HostMixedReceiptAbsence HostMixedReceiptLookupAnswer
+    HostMixedReceiptLookupVars HostMixedReceiptLookupRead HostMixedReceiptLookupRows
+    HostMixedReceiptLookupPlan HostMixedReceiptLookup HostMixedReceiptOrderedReads
+    HostMixedReceiptDivision HostMixedReceiptDivisionPlan HostMixedReceiptOrderedPlan
+    HostMixedReceiptOrderedReplay HostMixedReceiptByteColumns HostMixedReceiptFillReads
+    HostMixedReceiptSavedBytes HostMixedReceiptFillWindow HostMixedReceiptByteReplay
+    HostMixedReceiptTruncatingRows HostMixedReceiptPrefixRows HostMixedReceiptTransferRows
+    HostMixedReceiptContextPlan HostMixedReceiptEchoCalls HostMixedReceiptEchoLoops
+    HostMixedReceiptEchoPlan HostMixedReceiptComplete
+    HostMixedReceiptTable HostMixedReceiptRegular HostMixedReceiptByLabel
+    HostMixedReceiptPosition HostMixedReceiptPublicBodies HostMixedReceiptServices
+    HostMixedReceiptListener'
 check_sources() {
     for module in $modules; do
         cmp "$here/$module.lean" "$checked/$module.lean"

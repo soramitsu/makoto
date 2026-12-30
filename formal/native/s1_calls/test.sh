@@ -174,6 +174,41 @@ printf '%s\n' 'Echo kept the listener parked through six sibling turns and check
 test "$(cat result)" = ok
 sed 's/two retained/no retained/' blocked >bad
 reject probe task-levels HostWorkerSignalBoundProbe bad
+printf '%s\n' 'Echo checked five single-worker prefixes, seven two-worker prefixes through two turns, a cut at 105 steps and three invalid selections.' >enumerated
+"$bin" probe task-levels HostTaskSegmentProbe enumerated >result
+test "$(cat result)" = ok
+sed 's/five single/four single/' enumerated >bad
+reject probe task-levels HostTaskSegmentProbe bad
+printf '%s\n' 'Echo closed a refusal at depth seven and refuted the ordinary task driver at depth nine with a cooperative notification.' >endcase
+"$bin" probe task-levels HostTaskSegmentEndProbe endcase >result
+test "$(cat result)" = ok
+sed 's/depth nine/depth ten/' endcase >bad
+reject probe task-levels HostTaskSegmentEndProbe bad
+printf '%s\n' 'Echo verified progress at 106, three reachable driver faults, a failed lock callback, a blocked worker and an idle table.' >badcases
+"$bin" probe task-levels HostTaskSegmentProgressProbe badcases >result
+test "$(cat result)" = ok
+sed 's/three reachable/no reachable/' badcases >bad
+reject probe task-levels HostTaskSegmentProgressProbe bad
+printf '%s\n' 'Echo closed all park schedules in nine levels, plus a blocked prefix and an early permit, and rejected five changed cases.' >complete
+"$bin" probe task-levels HostWorkerJointProbe complete >result
+test "$(cat result)" = ok
+sed 's/nine levels/eight levels/' complete >bad
+reject probe task-levels HostWorkerJointProbe bad
+printf '%s\n' 'Echo replayed three successful sends through lock thresholds 114, 221 and 328, checked retirement at 348 and refused three invalid mutex requests.' >refill
+"$bin" probe task-levels HostWorkerRefillProbe refill >result
+test "$(cat result)" = ok
+sed 's/348/347/' refill >bad
+reject probe task-levels HostWorkerRefillProbe bad
+printf '%s\n' 'Echo recovered a deadline at 64, a short return at 105 and a lock reservation at 106, preserving a parent fault, a callback failure and a missing counter.' >reserve
+"$bin" probe task-levels HostWorkerReserveProbe reserve >result
+test "$(cat result)" = ok
+sed 's/at 105/at 104/' reserve >bad
+reject probe task-levels HostWorkerReserveProbe bad
+printf '%s\n' 'Echo raised the worker clock from 106 to 107 and the listener clock from 128 to 150, retained both on a closed prefix and refused three invalid requests.' >coop
+"$bin" probe task-levels HostWorkerCoopProbe coop >result
+test "$(cat result)" = ok
+sed 's/from 106/from 105/' coop >bad
+reject probe task-levels HostWorkerCoopProbe bad
 printf '%s\n' 'Echo rejected 5 allocation layout changes. Cut 5 reference and 4 delegated prefixes at the first spawn, preserving 6 full runs on failed checks.' >query47
 "$bin" probe task-levels HostMixedQueriesProbe query47 >result
 test "$(cat result)" = ok
@@ -595,6 +630,24 @@ sed 's/918/917/' recurbox >bad
 reject probe heap-bounds HostHeapRecurProbe bad
 reject probe heap-bounds HostHeapCountProbe recurbox
 reject probe heap-bounds HostHeapRecurProbe countbox
+printf '%s\n' 'Partition loans, 120 writebacks, 36 bounds faults, 360 cutoffs, 6 code edits, 2 byte edits and low traversal fuel refused' >partition
+"$bin" probe heap-bounds HostLoanPartitionProbe partition >result
+test "$(cat result)" = ok
+sed 's/120 writebacks/119 writebacks/' partition >bad
+reject probe heap-bounds HostLoanPartitionProbe bad
+sed 's/6 code edits/5 code edits/' partition >bad
+reject probe heap-bounds HostLoanPartitionProbe bad
+reject probe heap-bounds HostLoanPartitionProbe recurbox
+reject probe heap-bounds HostHeapRecurProbe partition
+printf '%s\n' 'Split loans, 9 bodies, 4 example returns, 36 merges, 5 edits refused, 3 offsets checked, bounds, overflow and 3 cutoffs' >split
+"$bin" probe heap-bounds HostLoanSplitProbe split >result
+test "$(cat result)" = ok
+sed 's/36 merges/35 merges/' split >bad
+reject probe heap-bounds HostLoanSplitProbe bad
+sed 's/5 edits/4 edits/' split >bad
+reject probe heap-bounds HostLoanSplitProbe bad
+reject probe heap-bounds HostLoanSplitProbe partition
+reject probe heap-bounds HostLoanPartitionProbe split
 
 printf 'Root\0import Base Local\n\0Base\0import Init\n\0' >basis
 printf 'import Base\n' >Local.lean
@@ -701,6 +754,23 @@ printf 'My.first My.last' > targets
 "$bin" theorems roots selected targets > source
 grep -Fq "for mod in #[\`A, \`B] do" source
 grep -Fq '               `My.last] do' source
+# Exercise a full group, a partial tail and three declarations. Verify
+# both the names in source order and the actual traversal expression.
+for count in 768 769 1536 1537; do
+    awk -v n="$count" 'BEGIN {for (i=0;i<n;i++) print "Target.n" i}' >long
+    "$bin" theorems roots selected long >source
+    awk '
+      /^private def s1Targets/ { refs = refs sep $3; sep=" ++ "; groups++ }
+      /`Target[.]n/ {
+        split($0, fields, "`")
+        sub(/[], ].*/, "", fields[2])
+        print fields[2]
+      }
+      /^  for key in / { loops++; if (groups && $0 != "  for key in " refs " do") exit 1 }
+      END { if (loops != 1 || groups != want) exit 1 }
+    ' want="$((count > 768 ? (count + 767) / 768 : 0))" source >actual
+    cmp long actual
+done
 reject theorems empty selected targets
 reject theorems roots empty targets
 echo 'Checked proof cache order, theorem inventory, missing parents and the v2 source pin.'

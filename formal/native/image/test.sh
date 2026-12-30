@@ -200,9 +200,12 @@ cc -arch arm64 -dynamiclib -fno-builtin -D_FORTIFY_SOURCE=0 -Wl,-no_fixup_chains
 cc -arch arm64 -dynamiclib -fno-builtin -D_FORTIFY_SOURCE=0 -Wl,-no_fixup_chains -Wl,-no_adhoc_codesign \
     -install_name @rpath/norito loader.c -o candidate/library.dylib
 install_name_tool -id @rpath/library.dylib candidate/library.dylib
-# The two profiles in signature.mkt require 4 KiB linker pages and
-# 16 KiB codesign pages. Specify the latter independently of host defaults.
-codesign --sign - --identifier library.dylib --pagesize 16384 --timestamp=none candidate/library.dylib
+# signature.mkt checks 16 KiB pages and an empty eight-byte CMS wrapper.
+# macOS 15 otherwise reserves 18,000 bytes for that wrapper, expanding
+# __LINKEDIT by a page and changing the segment layout under comparison.
+codesign --sign - --identifier library.dylib --pagesize 16384 --signature-size 8 \
+    --timestamp=none candidate/library.dylib
+codesign --verify --strict candidate/library.dylib
 ref=$(shasum -a 256 reference/library.dylib | cut -f1 -d' ')
 printf '{"image_sha256":"%s"}\n' "$ref" >reference.json
 h=$(shasum -a 256 reference.json | cut -f1 -d' ')

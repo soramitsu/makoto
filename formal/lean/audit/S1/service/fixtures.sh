@@ -26,6 +26,22 @@ cross_loan() {
     echo "Cross-loan source edit refused at first send postcondition"
 }
 
+# Exercise the real proof, spec and implementation in an isolated package.
+split_example() {
+    example=$here/../../../../examples/0.2/split
+    parts='Kamotsu.toml Kotowari.toml src/main.mkt src/split.mkt src/split.proof.mkt src/split.spec.mkt'
+    mkdir -p "$folder/src" "$tmp/split/src"
+    for part in $parts; do
+        cp "$example/$part" "$tmp/split/$part"
+        cp "$tmp/split/$part" "$folder/$part"
+    done
+    (cd "$work" && "$compiler" emit-core "$folder") > "$tmp/raw"
+    for part in $parts; do
+        cmp -s "$tmp/split/$part" "$folder/$part" || die "split input changed during compilation"
+    done
+    "$driver" core "$tmp/raw" > "$work/split.json"
+}
+
 sample() {
     folder=$work/$1
     case $1 in
@@ -42,6 +58,8 @@ sample() {
         loopbox) source_file=HostHeapLoop.mkt;;
         countbox) source_file=HostHeapCount.mkt;;
         recurbox) source_file=HostHeapRecur.mkt;;
+        partition) source_file=HostLoanPartition.mkt;;
+        split) split_example; return;;
         loanbox) source_file=HostHeapAcrossLoan.mkt;;
         sharecall) source_file=HostHeapShared.mkt;;
         aliascall) source_file=HostHeapAlias.mkt;;

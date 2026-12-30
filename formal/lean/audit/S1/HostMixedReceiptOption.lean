@@ -1,4 +1,4 @@
-import HostMixedReceiptWindow
+import HostMixedReceiptFacts
 
 /-! An existentially unknown option does not expose its payload. A
     universally quantified payload guard can be narrowed to one case
@@ -88,20 +88,33 @@ theorem closed (known : Known s ρ) {t : Term} (ok : close s t = true) : t.holds
     rw [if_neg skip]
     exact jh known choice
 
+def directly (g : Obligation) : Bool :=
+  let s := g.hyps.foldl extend blank
+  decide (g.claim ∈ g.hyps) || close s g.claim || compareValues s g.hyps g.claim
+
+theorem directlyValid {g : Obligation} (yes : directly g = true) : g.Valid p := by
+  intro r _ hyps
+  simp only [directly,Bool.or_eq_true,decide_eq_true_eq] at yes
+  rcases yes with (mem | h) | h
+  · exact hyps _ mem
+  · exact closed (collected g.hyps vacant hyps) h
+  exact comparedValues (collected g.hyps vacant hyps) hyps h
+
+/-- Learn only from the positive pieces of conjunctive hypotheses.
+    Try the intact hypotheses first so an exact whole match stays usable. -/
 def prove (g : Obligation) : Bool :=
-  decide (g.claim ∈ g.hyps) || close (g.hyps.foldl extend blank) g.claim
+  directly g || directly (Intervals.split g)
 
 theorem valid {g : Obligation} (yes : prove g = true) : g.Valid p := by
-  intro r _ hyps
-  simp only [prove,Bool.or_eq_true,decide_eq_true_eq] at yes
-  rcases yes with mem | h
-  · exact hyps _ mem
-  exact closed (collected g.hyps vacant hyps) h
+  rcases (Bool.or_eq_true _ _).mp yes with intact | pieces
+  · exact directlyValid intact
+  exact Intervals.combined (directlyValid pieces)
 
 end Receipts.Consequences
 
 #print axioms Receipts.Consequences.guardValid
 #print axioms Receipts.Consequences.boundArm
 #print axioms Receipts.Consequences.closed
+#print axioms Receipts.Consequences.directlyValid
 #print axioms Receipts.Consequences.valid
 end Makoto.S1.HostLive.StaticFlow.CellStep.Constructor.Entry.Dispatch.Rules.Levels.Coverage.Transcript.ServiceRows.Discharged.Binding.QuestionText

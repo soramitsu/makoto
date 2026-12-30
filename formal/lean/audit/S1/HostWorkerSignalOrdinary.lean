@@ -34,24 +34,28 @@ theorem parentOrigin {budget : Raw.Budget}
     | _ => trivial
   cases Configured.restored resume <;> trivial
 
-theorem boundOrigin : Origins p b (Configured.activeAt p a minimum slice b) := by
+theorem combinedOrigin {depth k : Nat} {o : Heap.Oracle} :
+    Origins p b (Configured.combined p a depth minimum slice b k o) := by
   intro q
-  let tail := Configured.install p a.budget.depth minimum slice b
+  let tail := Configured.install p depth minimum slice b
     (Constructor.Entry.Dispatch.Rules.Levels.Coverage.Clock.renew p a minimum slice b)
-  let entry := Constructor.Entry.recap a a.budget.steps
-  let runner := Configured.bound p entry.budget a.oracle a.budget.depth minimum slice tail
+  let entry := Constructor.Entry.recap a k
+  let runner := Configured.bound p entry.budget o depth minimum slice tail
   change CallOrigin p b q ((enable p b runner).dispatch q)
   rcases possible q p b runner with same|⟨_,_,step,_⟩
   · rw [same]
     rcases Configured.alternatives (q := q) (m := tail) (p := p) (b := entry.budget)
-        (o := a.oracle) (depth := a.budget.depth) (minimum := minimum) (slice := slice) with
+        (o := o) (depth := depth) (minimum := minimum) (slice := slice) with
       old|new
     · rw [show runner.dispatch q = _ from old]
-      exact (waiterTurn (a := a) (b := b) (depth := a.budget.depth) (minimum := minimum)
-        (slice := slice) (k := a.budget.steps) (o := a.oracle) q).2.1
+      exact (waiterTurn (a := a) (b := b) (depth := depth) (minimum := minimum)
+        (slice := slice) (k := k) (o := o) q).2.1
     exact parentOrigin new
   rw [step]
   trivial
+
+theorem boundOrigin : Origins p b (Configured.activeAt p a minimum slice b) :=
+  combinedOrigin
 
 def select (p : Schema.Program) (b : Raw.Budget) (base : Mutex.Machine) (r : Table)
     (i tag : Nat) (w : Start) (yes : Bool) : Option Table :=
@@ -74,6 +78,7 @@ theorem selected (law : Origins p b base) (hit : select p b base r i tag w yes =
 
 
 #print axioms parentOrigin
+#print axioms combinedOrigin
 #print axioms boundOrigin
 #print axioms selected
 end Makoto.S1.HostLive.StaticFlow.CellStep.Mutex.Accept.Continuous.Signal

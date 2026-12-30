@@ -65,6 +65,6 @@ theorem initial (law : ListenerRules p b m) (q : Start) :
 
 #print axioms necessary
 #print axioms sufficient
-#print axioms checked
+#print axioms parentRule
 #print axioms initial
 end Makoto.S1.HostLive.StaticFlow.CellStep.Listener.Segments
