@@ -1,7 +1,7 @@
 # Semantic checks for the integrated arithmetic shift and MOPS repairs
 
-[The replay](integrated_proof.py) checks the repaired Sail runtime and
-the four MOPS execution bodies in the [joint build](integrated_build.py).
+[The replay](integrated_proof.sh) checks the repaired Sail runtime and
+the four MOPS execution bodies in the [joint build](integrated_build.sh).
 It also rebuilds the [constraint variant](constraint_guards/README.md) and
 checks every byte outside the changed constraint definition. Both builds
 use the same shift helper, MOPS size choices and loop bodies.
@@ -28,7 +28,7 @@ packet="$q/qualification-sail-20261221"
 arm="$q/qualification-dispatch-20261221/arm64"
 effects="$q/qualification-effects-20261221"
 archive="$q/qualification-integrated-20261222/proof"
-python3.12 -OBS "$d/integrated_proof.py" --packet "$packet" --arm "$arm" \
+sh "$d/integrated_proof.sh" --packet "$packet" --arm "$arm" \
   --effects "$effects" --archive "$archive"
 ```
 
@@ -39,7 +39,7 @@ directory containing both `lean` and `leanchecker`, then run
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/integrated_proof.py" --packet "$packet" --arm "$arm" \
+sh "$d/integrated_proof.sh" --packet "$packet" --arm "$arm" \
   --effects "$effects" --out "$work/proof" --lean-bin "$leanbin"
 ```
 

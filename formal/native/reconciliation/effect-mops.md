@@ -61,7 +61,7 @@ Use the same inputs as the execution value packet. To generate fresh
 evidence on the qualified Apple Silicon toolchain, run from this directory
 
 ```sh
-python3.12 -OBS integrated_build.py --run-mops --packet "$packet" --arm "$arm" \
+sh integrated_build.sh --run-mops --packet "$packet" --arm "$arm" \
   --inner "$inner" --values "$work/values" --object "$obj" \
   --gmp /opt/homebrew/opt/gmp --lean-bin "$leanbin" --out "$work/mops"
 ```

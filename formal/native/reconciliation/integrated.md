@@ -14,7 +14,9 @@ Run from the repository root on the pinned Apple arm64 toolchain.
 Use absolute paths to GMP and the Lean 4.30.0 bin directory. The earlier
 [continuous execution guide](regenerated-run.md) lists the tool versions
 and the extra Python dependencies needed for a new retail execution.
-The portable replay below uses Python 3.12 and matching Kamotsu and makotoc binaries built from this checkout.
+The portable replay below uses shell hosts and Makoto readers. Set `KAMOTSU`
+to a matching build of this checkout or `PROOF_READERS` to a directory of
+built readers. The lookup proof still uses Python 3.12.
 
 ```sh
 q="$PWD/target/services-02"
@@ -32,20 +34,20 @@ ulimit -S -s 65520
 arm_check() {
   script=$1
   shift
-  python3.12 -OBS "$d/integrated_$script.py" --packet "$packet" --arm "$arm" "$@"
+  sh "$d/integrated_$script.sh" --packet "$packet" --arm "$arm" "$@"
 }
 arm_check build --gmp "$gmp" --build "$work/joint" --out "$work/build"
-python3.12 -OBS "$d/integrated_build.py" --run-policy --packet "$packet" --arm "$arm" \
+sh "$d/integrated_build.sh" --run-policy --packet "$packet" --arm "$arm" \
   --gmp "$gmp" --build "$work/selected" --out "$work/policy"
-python3.12 -OBS "$d/integrated_build.py" --trials --packet "$packet" --arm "$arm" \
+sh "$d/integrated_build.sh" --trials --packet "$packet" --arm "$arm" \
   --gmp "$gmp" --build "$work/joint" --effects "$effects" \
   --inner "$inner" --out "$work/trials"
-python3.12 -OBS "$d/integrated_build.py" --policy-trials --packet "$packet" --arm "$arm" \
+sh "$d/integrated_build.sh" --policy-trials --packet "$packet" --arm "$arm" \
   --gmp "$gmp" --build "$work/selected" --effects "$effects" \
   --inner "$inner" --out "$work/policy-trials"
 ```
 
-[The joint build](integrated_build.py) checks the complete source inventory,
+[The joint build](integrated_build.sh) checks the complete source inventory,
 all 15,387 indexed C definitions, the intervening bytes, the two changed
 functions and their callers. The runtime patch changes `lib/sail.c`. The
 [policy build](constraint_guards/README.md) adds a switch in just one generated
@@ -144,15 +146,15 @@ all nondeterministic behaviors.
 ```sh
 sh "$d/effect_graph.sh" --joint --packet "$packet" --arm "$arm" \
   --effects "$effects" --inner "$inner" --out "$work/correspondence"
-python3.12 -OBS "$d/integrated_build.py" --run-policy --packet "$packet" --arm "$arm" \
+sh "$d/integrated_build.sh" --run-policy --packet "$packet" --arm "$arm" \
   --constraints --lean-bin "$leanbin" --out "$work/constraints"
 python3.12 -OBS "$d/operand_proofs.py" --run-policy --packet "$packet" --arm "$arm" \
   --effects "$effects" --lean-bin "$leanbin" --out "$work/lookup"
 arm_check proof --effects "$effects" --lean-bin "$leanbin" --out "$work/proof"
-python3.12 -OBS "$d/integrated_proof.py" --run-memory --packet "$packet" --arm "$arm" \
+sh "$d/integrated_proof.sh" --run-memory --packet "$packet" --arm "$arm" \
   --effects "$effects" --lean-bin "$leanbin" --gmp "$gmp" \
   --build "$work/joint" --policy-build "$work/selected" --out "$work/memory"
-python3.12 -OBS "$d/integrated_float_trials.py" --run-decoder --packet "$packet" --arm "$arm" \
+sh "$d/integrated_float_trials.sh" --run-decoder --packet "$packet" --arm "$arm" \
   --effects "$effects" --lean-bin "$leanbin" --gmp "$gmp" --out "$work/float"
 arm_check float_trials --lean-bin "$leanbin" --gmp "$gmp" --build "$work/joint" \
   --policy-build "$work/selected" --out "$work/float-trials"

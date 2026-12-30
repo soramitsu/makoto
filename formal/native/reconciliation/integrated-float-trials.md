@@ -1,6 +1,6 @@
 # A64 scalar floating-point conversions from reset
 
-[The native trial](integrated_float_trials.py) exercises the real
+[The native trial](integrated_float_trials.sh) exercises the real
 `zexecute_aarch64_instrs_float_convert_int` handler through
 `zstep_model`. Both links use complete generated Armv9.4-A objects and
 the repaired Sail runtime. The second build includes the
@@ -37,7 +37,7 @@ q=target/services-02
 packet="$q/qualification-sail-20261221"
 arm="$q/qualification-dispatch-20261221/arm64"
 archive="$q/qualification-integrated-20261222/float-trials"
-python3.12 -OBS "$d/integrated_float_trials.py" --packet "$packet" \
+sh "$d/integrated_float_trials.sh" --packet "$packet" \
   --arm "$arm" --archive "$archive"
 ```
 
@@ -48,7 +48,7 @@ trees. Fresh execution rechecks the five Lean declarations with
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/integrated_float_trials.py" --packet "$packet" \
+sh "$d/integrated_float_trials.sh" --packet "$packet" \
   --arm "$arm" --build "$q/armv9-integrated-20261222" \
   --policy-build "$q/armv9-policy-20261222" --gmp /opt/homebrew/opt/gmp \
   --lean-bin "$leanbin" --out "$work/float-trials"

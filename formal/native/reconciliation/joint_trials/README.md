@@ -7,7 +7,7 @@ A32 layout and both report inventories. The test constructs its own
 bytes. It does not require a linked Arm model.
 
 For the [linked replay](../integrated.md), the two trial modes of
-`integrated_build.py` drive the existing count, vector, predicate,
+`integrated_build.sh` drive the existing count, vector, predicate,
 search, A32 and conversion readers. Each reader independently derives
 the input and answer streams for its execution family. The host checks
 earlier observations, links a fresh C driver when requested and passes
