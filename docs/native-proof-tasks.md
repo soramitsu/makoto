@@ -43490,6 +43490,19 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   proved 11 of the previous 109 open public positions and rejected
   55 edits. The independent method covers 749 of 847 public claims
   and five internal laws. The full source replay covers all 852.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostHeapAcyclicProbe.lean"`.
+  The [allocation cost proof](../formal/lean/audit/S1/HostHeapAcyclicPackage.lean)
+  covered 65 executions and 197 limits, including simultaneous loans
+  and a separate potentially divergent body. Eleven decoded changes,
+  two byte edits and three incomplete scans failed. The cost rule
+  leaves cyclic paths and incoming vector storage open.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataArithmeticPremiseProbe.lean" /tmp/windows-pair/inputs`
+  and repeat with `DataArithmeticPremiseFrontierProbe.lean`. The
+  [arithmetic rules](../formal/lean/audit/S1/DataArithmeticPremiseMethod.lean)
+  added seven Divrem, seven Echo and two Search claims. The probe
+  rejected 53 changes. The independent method now proves 765 of 847
+  public positions and all five local laws, leaving 82 public claims
+  for the remaining rules.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43529,8 +43542,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 47,560 declarations and 8,690 named conclusions
-in 3,033 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 47,783 declarations and 8,728 named conclusions
+in 3,044 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

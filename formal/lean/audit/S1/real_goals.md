@@ -7227,6 +7227,21 @@ positions to the independent arithmetic method. It now covers 749
 public claims and all five local instantiations. The remaining 98
 public claims still use other proved rules.
 
+[The allocating package proof](HostHeapAcyclicPackage.lean) derives
+the existing package goals and correctness at every initial allocation
+index. For acyclic bodies, the cost counts the longer branch, direct
+calls and block returns. This bounds every live prefix for either
+cursor. The proof preserves the lengths of exclusive slices. It checks
+the argument types to exclude incoming vectors whose storage labels
+are unconstrained. The alternative for an explicitly divergent body
+allows no postconditions and gives safety only.
+
+[The arithmetic extension](DataArithmeticPremiseMethod.lean)
+handles vacuous intervals, a new endpoint and signed projections.
+These rules prove 16 further positions across Divrem, Echo and Search.
+That brings the independent method to 765 public claims plus five
+local laws. The combined source check still covers every claim.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks
