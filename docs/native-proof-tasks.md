@@ -43230,6 +43230,21 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   fallback replies. No released body invokes projected reserve.
   A wrapper around Files exercised grant, refusal, wake mismatch,
   six resource cuts, an invalid index and damaged bytes.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostParentProbe.lean" path/to/echo.json`.
+  [The paired entry theorem](../formal/lean/audit/S1/HostParentRelease.lean)
+  counts ordinary owners at handoff. The probe checked five states
+  across a counter load, park and two delivery orders. Each state
+  refused fifteen edits and allowed an extra retired identity.
+  [The suffix proof](../formal/lean/audit/S1/HostParentReached.lean)
+  starts at a reached shutdown poll.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostGrantedProbe.lean" path/to/echo.json path/to/echo`
+  with the receipt directory for each target.
+  [The release check](../formal/lean/audit/S1/HostGrantedRelease.lean)
+  replays 233 claims with both setup allocations granted. At floor
+  57 and slice 19 the ownership check covers all schedules through
+  dispatch 12. The old ledger fails at dispatch 8. Two smaller
+  inventories, four missing reference operations and an incomplete
+  receipt stream also fail. Longer schedules need additional coverage.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43269,8 +43284,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 42,777 declarations and 7,614 named conclusions
-in 2,614 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 42,958 declarations and 7,667 named conclusions
+in 2,632 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

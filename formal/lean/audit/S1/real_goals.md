@@ -6769,6 +6769,36 @@ resource refusals and the original service obligations on handoff.
 All fifteen Windows inputs satisfy the absence check. A wrapper
 around Files exercises an actual reservation separately.
 
+[The parent inventory](HostParentTransfer.lean) counts live and
+retired ordinary owners in the active frame and every suspended
+caller. With empty arguments this count is exactly the number of
+allocation grants since entry. A refusal advances the draw cursor
+without creating a name. [The paired rule](HostParentRelease.lean)
+applies at every ordinary prefix reaching handoff and retains the
+worker theorem for subsequent schedules.
+
+For a reached shutdown poll, [the continuation proof](HostParentReached.lean)
+recovers worker credits from the replay. Every successful continuation
+has a bounded number of turns and preserves the listener descriptor,
+capacity and accepted count. [The executable check](HostParentCheck.lean)
+is equivalent to the full account, including the two handles in the
+auxiliary frame and the corresponding empty ordinary slots. This
+permits retired identities, while the live ordinary owner list and
+loan list must be empty. A shutdown poll with its layout, counter and
+budget premises is required. This leaves the earlier listener loop
+between handoff and shutdown to be connected.
+
+[Grant accounting](HostGrantedRelease.lean) checks the two successful
+setup draws for the original Echo request. The reference service
+retains its existing correctness result. Separately, the shared heap
+projection opens two wrappers, clones their references for each worker
+and retires the worker references. [Transport](HostGrantedReach.lean)
+allows every allocation oracle that grants both setup draws. The
+ownership check covers every permitted selection through the specified
+depth. It tracks identities and reference counts, leaving payload
+values to the source semantics. The concrete check uses twelve
+dispatches and space for two workers.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks
