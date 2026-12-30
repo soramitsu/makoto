@@ -191,6 +191,26 @@ commands named beside them: `kamotsu check` on the card's `larger` function with
 `<=`, and the commands on the [Makoto Learn guide](makoto-lang.org/makoto-learn/). The page
 reads completely without the script, and with `still` nothing moves.
 
+The home page's point clouds are in `assets/scenes.js` and `assets/scenes.css`. Each
+`<section class="fly" data-fly="patrol|learn|quakes|chain" style="--len:300">` is a flight about
+`--len` hundredths of a screen long. Its words are `.beat` elements, and `data-at="0.3 0.45"` says
+which part of the flight shows them. The script pins the section and draws the cloud with WebGL.
+Without the script, with `still`, or on a screen under 560px high, the words stand in rows with at
+most one still picture. `canvas.orb` is a small cloud the reader can turn.
+
+The clouds are drawn from these sources, so update them together with the words beside them:
+
+- 誠 has one point for each obligation in "The record so far" (317 + 2,804 + 4,220).
+- The Learn flight calculates the worst error of each straight line `a*x + b` against the sensor in
+  `examples/learn-general`. Its counts come from `kamotsu --package examples/learn-general learn
+  --item calibration::corrected --as calibration::preview --max-error 1 --out NEW_DIR`.
+- The red points on the ring are the queries in the `learn.json` of a run on
+  `examples/learn-radial` with `--probes 48`. An index there is `256*y + x`.
+- `assets/quakes.bin` holds the 33,889 earthquakes of magnitude 4.8 and above from 2015 to 2025 in
+  Seismic Atlas's catalogue, which comes from the USGS (public domain). The Makoto program in
+  [`tools/quake_points`](tools/quake_points/src/main.mkt) writes it with `quake_points CATALOG.csv
+  NEW_FILE`. It refuses malformed rows and never overwrites a file.
+
 ## Interface layer
 
 `assets/ui.css` and `assets/ui.js` hold what every page shares: the header with its mobile
