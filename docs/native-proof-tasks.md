@@ -36081,18 +36081,21 @@ projected fields. Both walks must agree on absent successors.
 also recovers the two earlier outer reports. It rejects a nested
 ghost binding that would be lost by filtering the trace.
 
-The [independent observer](../formal/lean/audit/S1/validator_nested.rs)
-agreed on **1,377 ordered observations** across all 15 Windows inputs.
-The same run compared 74 function starts, 807 outer exits and **496
-nested exits** in 35 bodies, including 434 live states and 62 absent
-successors. Of the nested exits, 395 occur at depth one, 93 at depth
+The [projection check](../formal/lean/audit/S1/ValidatorBridgeJoinDepthProbe.lean)
+reconstructed **1,377 ordered observations** across all 15 Windows inputs.
+The two earlier reports checked 835 ordinary rows and 46 service rows
+covering 74 starts and 807 outer exits. Truncating either report failed.
+The [nested observer](../formal/lean/audit/S1/validator_nested.rs)
+matched **496 nested exits** in 35 bodies, including 434 live states
+and 62 absent successors. Lean supplies the interleaving of these three
+reports. Their separate comparisons check order within each report. Of the nested exits, 395 occur at depth one, 93 at depth
 two and eight at depth three. The **1,303 statement exits** cover the
 final validation pass after loop convergence. Eight refusal controls
 include a changed inner assignment whose outer join remains unchanged.
 A general implication from Rust acceptance to the modeled safety rules
 remains open.
 
-Use the completed nested audit to replay the Rust reports against
+Use the completed nested audit to replay the combined report against
 the released Core files.
 
 ```sh

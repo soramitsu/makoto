@@ -1,5 +1,5 @@
 #!/bin/sh
-# Replay the ordered Rust observations against the original Core bytes.
+# Replay the ordered Lean observations checked against three reports against the original Core bytes.
 # The prior nested audit supplies both the data and the checked library.
 set -eu
 set -f
@@ -50,7 +50,7 @@ cat "$work/logs/audit"
 
 "$comparison" packages windows-release >"$work/packages"
 cmp "$checked/packages" "$work/packages" || fail 'changed release selection'
-cp "$checked/rust.rows" "$work/rust.rows"
+cp "$checked/ordered.rows" "$work/ordered.rows"
 set --
 for name in $(cat "$work/packages"); do
     cp "$checked/$name.json" "$work/$name.json"
@@ -59,7 +59,7 @@ done
 (
     cd "$work"
     export LEAN_PATH="$work" LEAN_NUM_THREADS=1
-    lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$probe.lean" rust.rows "$@"
+    lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$probe.lean" ordered.rows "$@"
 ) >"$work/results" 2>&1 || { tail -c 2400 "$work/results" >&2; exit 1; }
 
 mkdir "$work/after"
@@ -71,7 +71,7 @@ while read -r module rel; do
         cmp "$checked/$rel" "$work/$rel" || fail "changed parent $rel"
     fi
 done <"$work/modules"
-for file in packages rust.rows "$@"; do
+for file in packages ordered.rows "$@"; do
     cmp "$checked/$file" "$work/$file" || fail "changed input $file"
 done
 cat "$work/results"

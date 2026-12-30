@@ -2032,13 +2032,17 @@ instruments the single call to `Body::stmt` in `Body::block`. The
 original method and records its return in order. It skips provisional
 loop rounds when the validator suppresses diagnostics. The source
 inventory must match the expected test and dispatch edits. Across
-all 15 inputs, 35 of 74 bodies had nested statements. Rust agreed
-on all 1,377 ordered observations in one comparison, from 74 starts
-through 807 outer exits and 496 nested exits at depths one to three.
+all 15 inputs, 35 of 74 bodies had nested statements. The probe
+reconstructs 1,377 observations in traversal order in `ordered.rows`.
+It compares the 74 starts and 807 outer exits with the 835 ordinary
+and 46 service rows. The nested observer checks the other 496 exits
+at depths one to three. Each comparison checks the corresponding
+projection byte for byte. Lean supplies the order between projections.
+Truncating either outer report also failed the check.
 This is a corpus comparison. General correspondence and runtime
 safety for the three service bodies still need proofs.
 
-Replay the ordered Rust reports against the original Core with the
+Replay the combined report against the original Core with the
 completed nested audit.
 
 ```sh
@@ -2056,8 +2060,8 @@ It checks a nonempty selection without duplicates and requires every
 body in whole mode. The report must match the regenerated JSON lines
 byte for byte, including row order and line endings.
 
-[The probe](ValidatorBridgeReplayProbe.lean) partitions the ordered
-Rust output by package, omitting only Echo slots 7, 10 and 14 from
+[The probe](ValidatorBridgeReplayProbe.lean) partitions the combined
+report by package, omitting only Echo slots 7, 10 and 14 from
 the selected replay. The checker accepted 42 ordinary and 29 host
 bodies with 1,235 observations. All 14 other packages passed in whole
 mode. On Gate, omitting slot 7 leaves a closed subset while omitting

@@ -67,8 +67,14 @@ private def controls : IO Unit := do
       (Joins.Nested.review p f a b 32 (x::xs)).isNone do
     fail "missed the changed nested state"
 
-def main (paths : List String) : IO Unit := do
+def main (args : List String) : IO Unit := do
   controls
+  let (reports, paths) := match args with
+    | "--project" :: outer :: service :: ordered :: rest => (some (outer,service,ordered),rest)
+    | _ => (none,args)
+  let mut ordinaryRows := ""
+  let mut serviceRows := ""
+  let mut orderedRows := ""
   for path in paths do
     let some name := (System.FilePath.mk path).fileStem | fail "missing name"
     let bs := (← IO.FS.readBinFile path).data.toList
@@ -96,7 +102,26 @@ def main (paths : List String) : IO Unit := do
         fail s!"unmatched walk {name} {i}"
       let outer := events.filter fun e => e.1.1 == 0
       unless outer.map (·.1.2) == code.map (·.site) do fail "missing outer statement"
-      IO.println (Json.arr #[toJson name,toJson i,toJson 0,Json.null,fields entryState]).compress
+      let row := fun (n : Nat) (post : Json) =>
+        (Json.arr #[toJson name,toJson i,toJson n,post]).compress ++ "\n"
+      let mut projected := row 0 (fields entryState)
+      orderedRows := orderedRows ++
+        (Json.arr #[toJson name,toJson i,toJson 0,Json.null,fields entryState]).compress ++ "\n"
+      let mut index := 0
       for ((depth,site),post) in events do
-        IO.println (Json.arr #[toJson name,toJson i,toJson depth,toJson site,toJson (post.map fields)]).compress
+        let state := toJson (post.map fields)
+        let line := (Json.arr #[toJson name,toJson i,toJson depth,toJson site,state]).compress
+        orderedRows := orderedRows ++ line ++ "\n"
+        if depth == 0 then
+          index := index + 1
+          projected := projected ++ row index state
+        else IO.println line
+      if slots.contains i then ordinaryRows := ordinaryRows ++ projected
+      else serviceRows := serviceRows ++ projected
     (← IO.getStdout).flush
+  if let some (regular,service,ordered) := reports then
+    unless (← IO.FS.readBinFile regular) == ordinaryRows.toUTF8 do
+      fail "changed outer report"
+    unless (← IO.FS.readBinFile service) == serviceRows.toUTF8 do
+      fail "changed service report"
+    IO.FS.writeBinFile ordered orderedRows.toUTF8

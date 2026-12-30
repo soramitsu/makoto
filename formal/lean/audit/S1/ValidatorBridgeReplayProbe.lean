@@ -1,6 +1,6 @@
 import ValidatorBridgeReplaySource
 
-/-! Feed the actual ordered Rust output to the source checker. The
+/-! Feed the combined initialization report to the source checker. The
     driver separates package and slot ranges. The checker recomputes
     every accepted byte and never reads the candidate to select a rule. -/
 open Makoto.S1 Raw Raw.Full ValidatorBridge.Flow.Joins Interprocedural
@@ -53,8 +53,8 @@ private def closureControls (bs : List UInt8) (ids : List Nat) (rows : List Stri
     fail "empty or repeated slots"
 
 def main (args : List String) : IO Unit := do
-  let rust::paths := args | fail "expected ordered Rust output and Core files"
-  let data ← IO.FS.readBinFile rust
+  let report::paths := args | fail "expected ordered observations and Core files"
+  let data ← IO.FS.readBinFile report
   let some text := String.fromUTF8? data | fail "report encoding"
   let lines := (text.splitOn "\n").dropLast.map (· ++ "\n")
   unless bytes lines == data.data do fail "unframed report"
