@@ -1,0 +1,123 @@
+use instruction_operands::decode;
+use instruction_effects::Effect;
+use instruction_effects::effects;
+use instruction_effects::input;
+use instruction_effects::change;
+use instruction_effects::key_name;
+use solver_terms::Terms;
+use solver_terms::terms;
+use solver_terms::graph;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+
+fn names(out: &mut Writer, keys: &[usize]) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..keys.len() {
+        let text = key_name(keys[i])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&text);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn push(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+// The refusal, or registers read, registers written, access directions
+// and one graph with their terms in this order: inputs, changes, then the
+// address and value of each access.
+fn shown(t: &mut Terms, e: &Effect) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if e.problem.len() > 0 {
+        put(&mut out,b"\"");
+        put(&mut out,&e.problem);
+        put(&mut out,b"\"");
+        return finish(out);
+    }
+    let mut roots: Vec<usize> = vec_new();
+    put(&mut out,b"[");
+    names(&mut out,&e.inputs)?;
+    put(&mut out,b",");
+    names(&mut out,&e.changes)?;
+    put(&mut out,b",[");
+    for i in 0usize..e.inputs.len() {
+        let a = input(&e,e.inputs[i])?;
+        push(&mut roots,a)?;
+    }
+    for i in 0usize..e.changes.len() {
+        let a = change(&e,e.changes[i])?;
+        push(&mut roots,a)?;
+    }
+    for i in 0usize..e.writes.len() {
+        if i >= e.addresses.len() || i >= e.values.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,e.writes[i] as u64);
+        push(&mut roots,e.addresses[i])?;
+        push(&mut roots,e.values[i])?;
+    }
+    put(&mut out,b"],");
+    number(&mut out,if e.conditional { 1 } else { 0 });
+    put(&mut out,b",");
+    let mut bounds = [0usize];
+    bounds[0] = roots.len();
+    let text = graph(&mut t,&roots,&bounds)?;
+    put(&mut out,&text);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn line(address: u64, word: u32, runtime: bool) -> Option<Vec<u8>> uses alloc {
+    let ins = decode(address,word)?;
+    let mut t = terms();
+    let e = effects(&mut t,&ins,runtime)?;
+    shown(&mut t,&e)
+}
+
+fn show(out: &mut Writer, address: u64, word: u32, runtime: bool) -> bool uses alloc {
+    match line(address,word,runtime) {
+        Some(text) => { put(&mut out,&text); true },
+        None => false,
+    }
+}
+
+// One JSON row for each little-endian word of a file, or null for one
+// that is not decoded. The first word is at address 0x100001000.
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let raw = read_argument(1,268435456)?;
+    let mode = path_argument(2)?;
+    let runtime = equal(&mode,b"runtime");
+    if raw.len()%4 != 0 || (!runtime && !equal(&mode,b"plain")) { return None; }
+    for block in 0usize..raw.len()/4096+1 {
+        let mut out = writer();
+        for i in 0usize..1024 {
+            let at = 4096*block+4*i;
+            if at+4 > raw.len() { break; }
+            let word = load32(&raw,at);
+            let address = 4294971392 + (at as u64);
+            let known = show(&mut out,address,word,runtime);
+            if !known { put(&mut out,b"null"); }
+            put(&mut out,b"\n");
+        }
+        let text = finish(out)?;
+        print_bytes(&text);
+    }
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => { eprint_bytes(b"usage: effect_rows WORDS plain|runtime\n"); 2 }, }
+}
