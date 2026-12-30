@@ -39017,6 +39017,16 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   with 48 joins and 32 refused launches. The controls rejected
   116 malformed transfers and checked wrong join targets and
   short budgets.
+* Run [the clock probe](../formal/lean/audit/S1/HostTypedClockProbe.lean)
+  with `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedClockProbe.lean" /tmp/windows-pair/inputs`.
+  The two cursors and two seeds matched 48 host executions.
+  Negative controls covered incompatible wakes, changed codes,
+  smaller budgets, bad widths and forged results. Absolute
+  deadlines used edited Files Core. Run the same command with
+  [HostTypedClockEntryProbe.lean](../formal/lean/audit/S1/HostTypedClockEntryProbe.lean)
+  for 24 clock and allocation examples in a synthetic caller
+  using Files declarations. It refused 24 incompatible wakes,
+  72 shorter budgets and truncated Core.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -39056,8 +39066,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 29,681 declarations and 5,700 named conclusions
-in 2,041 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 29,878 declarations and 5,730 named conclusions
+in 2,052 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

@@ -6157,6 +6157,17 @@ The result covers ordinary arguments. It does not justify
 the caller's intervening store updates or arbitrary blocking
 operations.
 
+[Clock playback](HostTypedClockRun.lean) removes the
+timer scan as a prerequisite for predicting a single task.
+A signed steady reading remains in the result log even when
+it falls below the current clock. A sleep must agree with
+the scheduler's wake code and have a finite deadline.
+[The paired theorem](HostTypedClockWindows.lean) gives the
+postcondition of the host result for every total body at
+sufficient budgets. On either cursor the scheduler reproduces
+the predicted result or [identifies a conflicting sleep](HostTypedClockRefusal.lean).
+This does not model a peer waking or cancelling the sleeper.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
