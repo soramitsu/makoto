@@ -38,7 +38,7 @@ any assumptions. Their reported dependencies are drawn from `propext`,
   The two small JSON fixtures contain the pinned projections needed for
   those checks. They contain no generated model or compiled proof object.
 
-The [projection](../regenerated_projection.py) runs these steps and the
+The [projection](../regenerated_projection.sh) runs these steps and the
 [C binding comparison](../helper_bindings/README.md). The `parse` mode
 fills in the instructions with the grammar of `std::sail_syntax`, which
 does not use the lowering below.

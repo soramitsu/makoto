@@ -14,17 +14,16 @@ compressed historical snapshot, the freshly generated C translation
 unit, the Sail 0.19 build directory and the extracted evidence. Set
 `bundle` to the base proof bundle, `packet` to the directory containing
 `arm64/replay`, and `leanbin` to the directory with Lean 4.30.0 and
-leanchecker. Use the Python 3.12 environment for the emulator comparison
-as `py`. Both output directories must be new. The register-mode and
-runtime readers require Kamotsu and Makotoc from this checkout.
-The portable test needs jq and also accepts `SAIL_RUNTIME` set to the
+leanchecker. Both output directories must be new. The readers require
+Kamotsu and Makotoc from this checkout, and the scripts require jq.
+The portable test also accepts `SAIL_RUNTIME` set to the
 absolute directory containing `sail.c`, `sail_failure.c` and `sail.h`.
 
 ```sh
 d=formal/native/reconciliation
 export KAMOTSU="$PWD/target/release/kamotsu"
 SAIL_RUNTIME="$build/lib" sh "$d/register_paths/test.sh"
-"$py" -OB "$d/regenerated_projection.py" --old "$old" --new "$new" \
+sh "$d/regenerated_projection.sh" --old "$old" --new "$new" \
   --snapshot "$snapshot" --model "$c" --library "$build/lib" --bundle "$bundle" \
   --step-inputs "$packet/arm64/replay" --complete --out "$work/projection"
 sh "$d/regenerated_replay.sh" --bundle "$bundle" \
