@@ -1,16 +1,17 @@
-// AES-256-GCM over caller buffers (NIST SP 800-38D), composed from the aes block
-// cipher, the ctr 32-bit counter and the ghash universal hash.
+// AES-256-GCM over caller buffers (NIST SP 800-38D).
 //
-// Secret wiping. Every secret buffer this module owns is cleared with
-// `zeroize::bytes` (volatile byte stores in the native code) on every path that has
-// created it: the hash subkey H = E_K(0^128), each keystream block (the counter block
-// is encrypted in place, so one buffer holds both), the GHASH output, the E_K(J0) tag
-// mask, the tag in `seal_into` and the expected tag in `open_into` (right after the
-// comparison, before the verdict is acted on). The refusals that return before the key
-// is expanded hold no secret. Not wiped, because their fields are private to their
-// libraries: the expanded key inside `aes_block::Schedule` and the GHASH state
-// (`ghash::GHash`, which holds a multiple of H and the accumulator); NOTES.md,
-// "Secret wiping", lists them with the change each library would need.
+// The block cipher works on four blocks at a time, bitsliced on 64-bit planes, and GHASH
+// multiplies in GF(2^128) with ordinary 64-bit products of operands whose bits are spread
+// so that no carry reaches a kept bit. Neither has a table, a secret branch or a secret
+// index. The layout of the planes and the spread products follow Thomas Pornin's
+// constant-time techniques in BearSSL (aes_ct64 and ghash_ctmul64).
+//
+// Secret wiping. The public functions run their work one call deeper than themselves and
+// then overwrite the stack it used (`scrub_stack`, as libraries/p256 does), on every path
+// that has expanded the key. That covers the round keys, the hash subkey H and its
+// multiples, the keystream, the tag mask and spilled registers. The keystream block and
+// the expected tag are also cleared where they lie as soon as they are no longer needed.
+// NOTES.md, "Secret wiping", records what was found in the machine code.
 
 /// The longest plaintext in bytes, 2^36 - 32.
 const MAX_MESSAGE: u64 = 68719476704;
@@ -32,111 +33,559 @@ fn tag_matches(expected: &[u8; 16], sealed: &[u8], from: usize) -> bool
     subtle::reveal(subtle::equal_range(&expected, 0, &sealed, from, 16))
 }
 
-/// The pre-counter block J0 = nonce || 0^31 || 1 of a 96-bit nonce (public).
-fn pre_counter(nonce: &[u8]) -> [u8; 16]
-    requires nonce.len() == 12
+/// Stack levels overwritten by `scrub_stack`, each with a 2048-byte area: three frames,
+/// against 1903 bytes for the deepest secret work measured and 5027 without optimisation
+/// (NOTES.md). conformance/stack_scan.py fails if a build's work reaches below them.
+const SCRUB_LEVELS: usize = 2;
+
+/// Overwrites the stack below the caller's frame with zeros through volatile stores
+/// (libraries/zeroize), `levels + 1` frames of at least 2048 bytes each. Recursive so that
+/// the frames are real and cannot be merged into the caller; the second wipe keeps each
+/// frame live across the call.
+fn scrub_stack(levels: usize) -> i64
+    decreases levels
+    ensures result == 0
 {
-    let mut j0 = [0u8; 16];
-    let mut i: usize = 0;
-    while i < 12 decreases 12 - i {
-        j0[i] = nonce[i];
-        i += 1;
+    let mut area: [u8; 2048] = [0u8; 2048];
+    let first: i64 = zeroize::bytes(&mut area);
+    let mut deeper: i64 = 0;
+    if levels > 0 {
+        deeper = scrub_stack(levels - 1);
     }
-    j0[15] = 1;
-    j0
+    let again: i64 = zeroize::bytes(&mut area[0..8]);
+    first + deeper + again
 }
 
-/// Write `input[from..from + n] ^ keystream` to `out[at..at + n]`, where keystream block
-/// `i` is E_K(inc32^(i + 1)(J0)). One buffer holds each counter block and, encrypted in
-/// place, its keystream block; it is wiped before return.
-fn apply_keystream(
-    keys: &aes_block::Schedule,
-    j0: &[u8; 16],
-    input: &[u8],
-    from: usize,
-    n: usize,
-    out: &mut [u8],
-    at: usize,
-)
-    requires aes_block::valid_schedule(keys)
-    requires from <= input.len() && n <= input.len() - from
-    requires at <= out.len() && n <= out.len() - at
-    requires n <= 68719476704
-    ensures forall |k in 0..out.len()| (k < at || at + n <= k) ==> out[k] == old(out)[k]
+// ---------------------------------------------------------------------------------------
+// AES-256 on four blocks. `q[i]` holds bit i of all 64 state bytes.
+
+/// The four bytes at `i`, first byte lowest.
+fn le32(data: &[u8], i: usize) -> u32
+    requires i <= data.len() && 4 <= data.len() - i
 {
-    let mut block = [0u8; 16];
+    (data[i] as u32) | ((data[i + 1] as u32) << 8) | ((data[i + 2] as u32) << 16) | ((data[i + 3] as u32) << 24)
+}
+
+/// The four bytes of `v`, each followed by a zero byte.
+fn spread(v: u32) -> u64 {
+    let a = v as u64;
+    let b = (a | (a << 16)) & 0x0000ffff0000ffff;
+    (b | (b << 8)) & 0x00ff00ff00ff00ff
+}
+
+/// The inverse of `spread`; the other four bytes are ignored.
+fn gather(v: u64) -> u32 {
+    let a = v & 0x00ff00ff00ff00ff;
+    let b = (a | (a >> 8)) & 0x0000ffff0000ffff;
+    (b | (b >> 16)) as% u32
+}
+
+/// Exchanges the bits `low << shift` of `q[i]` with the bits `low` of `q[j]`.
+fn exchange(q: &mut [u64; 8], i: usize, j: usize, shift: u32, low: u64)
+    requires i < 8 && j < 8 && shift < 64
+{
+    let t = ((q[i] >> shift) ^ q[j]) & low;
+    q[j] = q[j] ^ t;
+    q[i] = q[i] ^ (t <<% shift);
+}
+
+/// Transposes between interleaved words and bit planes; it is its own inverse.
+fn transpose(q: &mut [u64; 8]) {
+    exchange(&mut q, 0, 1, 1, 0x5555555555555555);
+    exchange(&mut q, 2, 3, 1, 0x5555555555555555);
+    exchange(&mut q, 4, 5, 1, 0x5555555555555555);
+    exchange(&mut q, 6, 7, 1, 0x5555555555555555);
+    exchange(&mut q, 0, 2, 2, 0x3333333333333333);
+    exchange(&mut q, 1, 3, 2, 0x3333333333333333);
+    exchange(&mut q, 4, 6, 2, 0x3333333333333333);
+    exchange(&mut q, 5, 7, 2, 0x3333333333333333);
+    exchange(&mut q, 0, 4, 4, 0x0f0f0f0f0f0f0f0f);
+    exchange(&mut q, 1, 5, 4, 0x0f0f0f0f0f0f0f0f);
+    exchange(&mut q, 2, 6, 4, 0x0f0f0f0f0f0f0f0f);
+    exchange(&mut q, 3, 7, 4, 0x0f0f0f0f0f0f0f0f);
+}
+
+/// SubBytes: the Boyar-Peralta-Calik circuit as libraries/aes has it (adapted there from
+/// RustCrypto aes 0.9.3), on 64-bit planes and with its four complements at the end.
+fn sub_bytes(q: &mut [u64; 8]) {
+    let u7 = q[0];
+    let u6 = q[1];
+    let u5 = q[2];
+    let u4 = q[3];
+    let u3 = q[4];
+    let u2 = q[5];
+    let u1 = q[6];
+    let u0 = q[7];
+
+    let y14 = u3 ^ u5;
+    let y13 = u0 ^ u6;
+    let y12 = y13 ^ y14;
+    let t1 = u4 ^ y12;
+    let y15 = t1 ^ u5;
+    let t2 = y12 & y15;
+    let y6 = y15 ^ u7;
+    let y20 = t1 ^ u1;
+    let y9 = u0 ^ u3;
+    let y11 = y20 ^ y9;
+    let t12 = y9 & y11;
+    let y7 = u7 ^ y11;
+    let y8 = u0 ^ u5;
+    let t0 = u1 ^ u2;
+    let y10 = y15 ^ t0;
+    let y17 = y10 ^ y11;
+    let t13 = y14 & y17;
+    let t14 = t13 ^ t12;
+    let y19 = y10 ^ y8;
+    let t15 = y8 & y10;
+    let t16 = t15 ^ t12;
+    let y16 = t0 ^ y11;
+    let y21 = y13 ^ y16;
+    let t7 = y13 & y16;
+    let y18 = u0 ^ y16;
+    let y1 = t0 ^ u7;
+    let y4 = y1 ^ u3;
+    let t5 = y4 & u7;
+    let t6 = t5 ^ t2;
+    let t18 = t6 ^ t16;
+    let t22 = t18 ^ y19;
+    let y2 = y1 ^ u0;
+    let t10 = y2 & y7;
+    let t11 = t10 ^ t7;
+    let t20 = t11 ^ t16;
+    let t24 = t20 ^ y18;
+    let y5 = y1 ^ u6;
+    let t8 = y5 & y1;
+    let t9 = t8 ^ t7;
+    let t19 = t9 ^ t14;
+    let t23 = t19 ^ y21;
+    let y3 = y5 ^ y8;
+    let t3 = y3 & y6;
+    let t4 = t3 ^ t2;
+    let t17 = t4 ^ y20;
+    let t21 = t17 ^ t14;
+    let t26 = t21 & t23;
+    let t27 = t24 ^ t26;
+    let t31 = t22 ^ t26;
+    let t25 = t21 ^ t22;
+    let t28 = t25 & t27;
+    let t29 = t28 ^ t22;
+    let z14 = t29 & y2;
+    let z5 = t29 & y7;
+    let t30 = t23 ^ t24;
+    let t32 = t31 & t30;
+    let t33 = t32 ^ t24;
+    let t35 = t27 ^ t33;
+    let t36 = t24 & t35;
+    let t38 = t27 ^ t36;
+    let t39 = t29 & t38;
+    let t40 = t25 ^ t39;
+    let t43 = t29 ^ t40;
+    let z3 = t43 & y16;
+    let tc12 = z3 ^ z5;
+    let z12 = t43 & y13;
+    let z13 = t40 & y5;
+    let z4 = t40 & y1;
+    let tc6 = z3 ^ z4;
+    let t34 = t23 ^ t33;
+    let t37 = t36 ^ t34;
+    let t41 = t40 ^ t37;
+    let z8 = t41 & y10;
+    let z17 = t41 & y8;
+    let t44 = t33 ^ t37;
+    let z0 = t44 & y15;
+    let z9 = t44 & y12;
+    let z10 = t37 & y3;
+    let z1 = t37 & y6;
+    let tc5 = z1 ^ z0;
+    let tc11 = tc6 ^ tc5;
+    let z11 = t33 & y4;
+    let t42 = t29 ^ t33;
+    let t45 = t42 ^ t41;
+    let z7 = t45 & y17;
+    let tc8 = z7 ^ tc6;
+    let z16 = t45 & y14;
+    let z6 = t42 & y11;
+    let tc16 = z6 ^ tc8;
+    let z15 = t42 & y9;
+    let tc20 = z15 ^ tc16;
+    let tc1 = z15 ^ z16;
+    let tc2 = z10 ^ tc1;
+    let tc21 = tc2 ^ z11;
+    let tc3 = z9 ^ tc2;
+    let s0 = tc3 ^ tc16;
+    let s3 = tc3 ^ tc11;
+    let s1 = s3 ^ tc16;
+    let tc13 = z13 ^ tc1;
+    let z2 = t33 & u7;
+    let tc4 = z0 ^ z2;
+    let tc7 = z12 ^ tc4;
+    let tc9 = z8 ^ tc7;
+    let tc10 = tc8 ^ tc9;
+    let tc17 = z14 ^ tc10;
+    let s5 = tc21 ^ tc17;
+    let tc26 = tc17 ^ tc20;
+    let s2 = tc26 ^ z17;
+    let tc14 = tc4 ^ tc12;
+    let tc18 = tc13 ^ tc14;
+    let s6 = tc10 ^ tc18;
+    let s7 = z12 ^ tc18;
+    let s4 = tc14 ^ s3;
+
+    q[0] = !s7;
+    q[1] = !s6;
+    q[2] = s5;
+    q[3] = s4;
+    q[4] = s3;
+    q[5] = !s2;
+    q[6] = !s1;
+    q[7] = s0;
+}
+
+/// ShiftRows of one plane.
+fn shifted(x: u64) -> u64 {
+    (x & 0x000000000000ffff)
+        | ((x & 0x00000000fff00000) >> 4) | ((x & 0x00000000000f0000) << 12)
+        | ((x & 0x0000ff0000000000) >> 8) | ((x & 0x000000ff00000000) << 8)
+        | ((x & 0xf000000000000000) >> 12) | ((x & 0x0fff000000000000) << 4)
+}
+
+fn shift_rows(q: &mut [u64; 8]) {
+    let mut i: usize = 0;
+    while i < 8 decreases 8 - i {
+        q[i] = shifted(q[i]);
+        i += 1;
+    }
+}
+
+/// One plane of MixColumns but for the doubling's carry: with r(x) the rotation by one
+/// row, `double` is the next lower plane and `x` this one, 2(a ^ r(a)) ^ r(a) ^ r2(a ^ r(a)).
+fn mixed(double: u64, x: u64) -> u64 {
+    let r = (x >> 16) | (x <<% 48);
+    let t = x ^ r;
+    double ^ r ^ ((t >> 32) | (t <<% 32))
+}
+
+/// `x` XOR its rotation by one row.
+fn paired(x: u64) -> u64 {
+    x ^ ((x >> 16) | (x <<% 48))
+}
+
+fn mix_columns(q: &mut [u64; 8]) {
+    let d0 = paired(q[0]);
+    let d1 = paired(q[1]);
+    let d2 = paired(q[2]);
+    let d3 = paired(q[3]);
+    let d4 = paired(q[4]);
+    let d5 = paired(q[5]);
+    let d6 = paired(q[6]);
+    let d7 = paired(q[7]);
+    q[0] = mixed(d7, q[0]);
+    q[1] = mixed(d0 ^ d7, q[1]);
+    q[2] = mixed(d1, q[2]);
+    q[3] = mixed(d2 ^ d7, q[3]);
+    q[4] = mixed(d3 ^ d7, q[4]);
+    q[5] = mixed(d4, q[5]);
+    q[6] = mixed(d5, q[6]);
+    q[7] = mixed(d6, q[7]);
+}
+
+fn add_key(q: &mut [u64; 8], keys: &[u64; 120], round: usize)
+    requires round < 15
+{
+    let mut i: usize = 0;
+    while i < 8
+        invariant i <= 8 && round < 15
+        decreases 8 - i
+    {
+        q[i] = q[i] ^ keys[8 * round + i];
+        i += 1;
+    }
+}
+
+/// Encrypts the four blocks in `q`.
+fn encrypt(keys: &[u64; 120], q: &mut [u64; 8]) {
+    add_key(&mut q, &keys, 0);
+    let mut round: usize = 1;
+    while round < 14
+        invariant 1 <= round && round <= 14
+        decreases 14 - round
+    {
+        sub_bytes(&mut q);
+        shift_rows(&mut q);
+        mix_columns(&mut q);
+        add_key(&mut q, &keys, round);
+        round += 1;
+    }
+    sub_bytes(&mut q);
+    shift_rows(&mut q);
+    add_key(&mut q, &keys, 14);
+}
+
+/// The S-box on the four bytes of a key word.
+fn sub_word(v: u32) -> u32 {
+    let mut q = [0u64; 8];
+    q[0] = v as u64;
+    transpose(&mut q);
+    sub_bytes(&mut q);
+    transpose(&mut q);
+    q[0] as% u32
+}
+
+/// The AES-256 key expansion (FIPS 197 section 5.2), each of the 15 round keys as eight
+/// planes with the same key in all four blocks.
+fn expand(key: &[u8], keys: &mut [u64; 120])
+    requires key.len() == 32
+{
+    let mut w = [0u32; 60];
+    let mut i: usize = 0;
+    while i < 8
+        invariant i <= 8 && key.len() == 32
+        decreases 8 - i
+    {
+        w[i] = le32(&key, 4 * i);
+        i += 1;
+    }
+    let mut constant: u32 = 1;
+    while i < 60
+        invariant 8 <= i && i <= 60
+        decreases 60 - i
+    {
+        let mut t = w[i - 1];
+        if i % 8 == 0 {
+            t = sub_word((t >> 8) | (t <<% 24)) ^ constant;
+            constant = constant <<% 1;
+        } else if i % 8 == 4 {
+            t = sub_word(t);
+        }
+        w[i] = w[i - 8] ^ t;
+        i += 1;
+    }
+    let mut round: usize = 0;
+    while round < 15
+        invariant round <= 15
+        decreases 15 - round
+    {
+        let mut q = [0u64; 8];
+        let mut lane: usize = 0;
+        while lane < 4
+            invariant lane <= 4 && round < 15
+            decreases 4 - lane
+        {
+            load(&mut q, lane, w[4 * round], w[4 * round + 1], w[4 * round + 2], w[4 * round + 3]);
+            lane += 1;
+        }
+        transpose(&mut q);
+        let mut j: usize = 0;
+        while j < 8
+            invariant j <= 8 && round < 15
+            decreases 8 - j
+        {
+            keys[8 * round + j] = q[j];
+            j += 1;
+        }
+        round += 1;
+    }
+}
+
+/// Puts the block of the little-endian words `a b c d` in `lane`, before `transpose`.
+fn load(q: &mut [u64; 8], lane: usize, a: u32, b: u32, c: u32, d: u32)
+    requires lane < 4
+{
+    q[lane] = spread(a) | (spread(c) <<% 8);
+    q[lane + 4] = spread(b) | (spread(d) <<% 8);
+}
+
+fn swap32(v: u32) -> u32 {
+    (v >> 24) | ((v >> 8) & 0xff00) | ((v <<% 8) & 0xff0000) | (v <<% 24)
+}
+
+/// Encrypts the counter blocks nonce || `counter` + lane for the four lanes, with the
+/// zero block in lane 0 instead when `subkey`, and writes the 64 bytes to `pad`.
+fn keystream(keys: &[u64; 120], nonce: &[u8], counter: u32, subkey: bool, pad: &mut [u8; 64])
+    requires nonce.len() == 12
+{
+    let a = le32(&nonce, 0);
+    let b = le32(&nonce, 4);
+    let c = le32(&nonce, 8);
+    let mut q = [0u64; 8];
+    load(&mut q, 0, a, b, c, swap32(counter));
+    load(&mut q, 1, a, b, c, swap32(counter +% 1));
+    load(&mut q, 2, a, b, c, swap32(counter +% 2));
+    load(&mut q, 3, a, b, c, swap32(counter +% 3));
+    if subkey {
+        q[0] = 0;
+        q[4] = 0;
+    }
+    transpose(&mut q);
+    encrypt(&keys, &mut q);
+    transpose(&mut q);
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        // Word i of the output: words 0 and 1 of a lane are in the even bytes of its two
+        // halves, words 2 and 3 in the odd bytes.
+        let half = q[(i / 4) + 4 * (i % 2)];
+        let word = if i % 4 < 2 { gather(half) } else { gather(half >> 8) };
+        pad[4 * i] = word as% u8;
+        pad[4 * i + 1] = (word >> 8) as% u8;
+        pad[4 * i + 2] = (word >> 16) as% u8;
+        pad[4 * i + 3] = (word >> 24) as% u8;
+        i += 1;
+    }
+}
+
+/// Write `input ^ keystream` to `out`, where keystream block `i` is
+/// E_K(nonce || i + 2), i + 2 taken modulo 2^32.
+fn apply_keystream(keys: &[u64; 120], nonce: &[u8], input: &[u8], out: &mut [u8])
+    requires nonce.len() == 12 && out.len() == input.len()
+{
+    let n = input.len();
+    let mut pad = [0u8; 64];
     let mut done: usize = 0;
-    let mut index: u32 = 0;
+    let mut counter: u32 = 2;
     while done < n
-        invariant done <= n
-        invariant forall |k in 0..out.len()| (k < at || at + n <= k) ==> out[k] == old(out)[k]
+        invariant done <= n && n == input.len() && n == out.len()
         decreases n - done
     {
-        block = ctr32_be::block_at(&j0, index +% 1);
-        let encrypted = aes_block::encrypt_block(&keys, &mut block, 0);
-        let width = if n - done < 16 { n - done } else { 16usize };
+        keystream(&keys, &nonce, counter, false, &mut pad);
+        let width = if n - done < 64 { n - done } else { 64usize };
         let mut i: usize = 0;
         while i < width
-            invariant i <= width && width <= 16 && done + width <= n
-            invariant forall |k in 0..out.len()| (k < at || at + n <= k) ==> out[k] == old(out)[k]
+            invariant i <= width && width <= 64 && done + width <= n && n == input.len() && n == out.len()
             decreases width - i
         {
-            out[at + done + i] = input[from + done + i] ^ block[i];
+            out[done + i] = input[done + i] ^ pad[i];
             i += 1;
         }
         done += width;
-        index = index +% 1;
+        counter = counter +% 4;
     }
-    wipe16(&mut block);
+    let w: i64 = zeroize::bytes(&mut pad);
 }
 
-/// Write the 16-byte tag over `aad` and `text[from..from + n]` to `mac`:
-/// GHASH_H(aad, text) XOR E_K(J0). The GHASH output and the mask E_K(J0) are wiped
-/// before return. The GHASH state itself is `ghash`'s and is not wiped (NOTES.md).
-fn tag_into(
-    keys: &aes_block::Schedule,
-    h: &[u8; 16],
-    j0: &[u8; 16],
-    aad: &[u8],
-    text: &[u8],
-    from: usize,
-    n: usize,
-    mac: &mut [u8; 16],
-)
-    requires aes_block::valid_schedule(keys)
-    requires from <= text.len() && n <= text.len() - from
-    requires aad.len() <= 2305843009213693951 && n <= 68719476704
+// ---------------------------------------------------------------------------------------
+// GHASH. A field element is two words, the high one first as in the byte string.
+
+/// `x` with its bits in reverse order.
+fn reversed(x: u64) -> u64 {
+    let a = ((x >> 1) & 0x5555555555555555) | ((x & 0x5555555555555555) << 1);
+    let b = ((a >> 2) & 0x3333333333333333) | ((a & 0x3333333333333333) << 2);
+    let c = ((b >> 4) & 0x0f0f0f0f0f0f0f0f) | ((b & 0x0f0f0f0f0f0f0f0f) << 4);
+    let d = ((c >> 8) & 0x00ff00ff00ff00ff) | ((c & 0x00ff00ff00ff00ff) << 8);
+    let e = ((d >> 16) & 0x0000ffff0000ffff) | ((d & 0x0000ffff0000ffff) << 16);
+    (e >> 32) | (e <<% 32)
+}
+
+/// The low 64 bits of the carryless product. Each operand is split into four words that
+/// keep every fourth bit. In a product of two such words at most 15 ones meet in a column
+/// below the highest, so the carries stay in the three bits above it, which the mask drops.
+fn clmul(x: u64, y: u64) -> u64 {
+    let x0 = x & 0x1111111111111111;
+    let x1 = x & 0x2222222222222222;
+    let x2 = x & 0x4444444444444444;
+    let x3 = x & 0x8888888888888888;
+    let y0 = y & 0x1111111111111111;
+    let y1 = y & 0x2222222222222222;
+    let y2 = y & 0x4444444444444444;
+    let y3 = y & 0x8888888888888888;
+    let z0 = (x0 *% y0) ^ (x1 *% y3) ^ (x2 *% y2) ^ (x3 *% y1);
+    let z1 = (x0 *% y1) ^ (x1 *% y0) ^ (x2 *% y3) ^ (x3 *% y2);
+    let z2 = (x0 *% y2) ^ (x1 *% y1) ^ (x2 *% y0) ^ (x3 *% y3);
+    let z3 = (x0 *% y3) ^ (x1 *% y2) ^ (x2 *% y1) ^ (x3 *% y0);
+    (z0 & 0x1111111111111111) | (z1 & 0x2222222222222222) | (z2 & 0x4444444444444444) | (z3 & 0x8888888888888888)
+}
+
+/// The eight bytes at `i`, first byte highest.
+fn be64(data: &[u8], i: usize) -> u64
+    requires i <= data.len() && 8 <= data.len() - i
 {
-    let mut hash = ghash::new(&h);
-    let a = ghash::update_padded_range(&mut hash, &aad, 0, aad.len());
-    let c = ghash::update_padded_range(&mut hash, &text, from, from + n);
-    let mut lengths = [0u8; 16];
-    let mut abits = 8 * (aad.len() as u64);
-    let mut cbits = 8 * (n as u64);
+    ((data[i] as u64) << 56) | ((data[i + 1] as u64) << 48) | ((data[i + 2] as u64) << 40) | ((data[i + 3] as u64) << 32)
+        | ((data[i + 4] as u64) << 24) | ((data[i + 5] as u64) << 16) | ((data[i + 6] as u64) << 8) | (data[i + 7] as u64)
+}
+
+/// H as `absorb` uses it: low word, high word, their XOR, and the three bit-reversed.
+fn subkey_words(h: &[u8; 64]) -> [u64; 6] {
+    let high = be64(&h, 0);
+    let low = be64(&h, 8);
+    [low, high, low ^ high, reversed(low), reversed(high), reversed(low) ^ reversed(high)]
+}
+
+/// `y` becomes (y ^ block) * H, the block given as two words. Karatsuba over the halves;
+/// the high half of each product is the low half of the product of the reversed words.
+/// The last eight lines reduce modulo x^128 + x^7 + x^2 + x + 1 in GCM's bit order.
+fn absorb(h: &[u64; 6], y: &mut [u64; 2], high: u64, low: u64) {
+    let y1 = y[0] ^ high;
+    let y0 = y[1] ^ low;
+    let r0 = reversed(y0);
+    let r1 = reversed(y1);
+    let z0 = clmul(y0, h[0]);
+    let z1 = clmul(y1, h[1]);
+    let z2 = clmul(y0 ^ y1, h[2]) ^ z0 ^ z1;
+    let t0 = clmul(r0, h[3]);
+    let t1 = clmul(r1, h[4]);
+    let t2 = clmul(r0 ^ r1, h[5]) ^ t0 ^ t1;
+    let p0 = z0;
+    let p1 = (reversed(t0) >> 1) ^ z2;
+    let p2 = z1 ^ (reversed(t2) >> 1);
+    let p3 = reversed(t1) >> 1;
+    let v3 = (p3 <<% 1) | (p2 >> 63);
+    let v2 = (p2 <<% 1) | (p1 >> 63);
+    let v1 = (p1 <<% 1) | (p0 >> 63);
+    let v0 = p0 <<% 1;
+    let w2 = v2 ^ v0 ^ (v0 >> 1) ^ (v0 >> 2) ^ (v0 >> 7);
+    let w1 = v1 ^ (v0 <<% 63) ^ (v0 <<% 62) ^ (v0 <<% 57);
+    y[0] = v3 ^ w1 ^ (w1 >> 1) ^ (w1 >> 2) ^ (w1 >> 7);
+    y[1] = w2 ^ (w1 <<% 63) ^ (w1 <<% 62) ^ (w1 <<% 57);
+}
+
+/// Absorbs `data`, the last block padded with zeros.
+fn absorb_padded(h: &[u64; 6], y: &mut [u64; 2], data: &[u8]) {
+    let n = data.len();
+    let mut done: usize = 0;
+    while n - done >= 16
+        invariant done <= n && n == data.len()
+        decreases n - done
+    {
+        absorb(&h, &mut y, be64(&data, done), be64(&data, done + 8));
+        done += 16;
+    }
+    if done < n {
+        let mut last = [0u8; 16];
+        let mut i: usize = 0;
+        while i < n - done
+            invariant i <= n - done && n - done < 16 && done <= n && n == data.len()
+            decreases n - done - i
+        {
+            last[i] = data[done + i];
+            i += 1;
+        }
+        absorb(&h, &mut y, be64(&last, 0), be64(&last, 8));
+    }
+}
+
+/// Write the 16-byte tag over `aad` and `text` to `mac`:
+/// GHASH_H(aad, text) XOR E_K(J0), with J0 = nonce || 0^31 || 1.
+fn tag_into(keys: &[u64; 120], nonce: &[u8], aad: &[u8], text: &[u8], mac: &mut [u8; 16])
+    requires nonce.len() == 12
+    requires aad.len() <= 2305843009213693951 && text.len() <= 68719476704
+{
+    // Lane 0 encrypts the zero block to H and lane 1 the counter 1 to E_K(J0).
+    let mut pad = [0u8; 64];
+    keystream(&keys, &nonce, 0, true, &mut pad);
+    let h = subkey_words(&pad);
+    let mut y = [0u64; 2];
+    absorb_padded(&h, &mut y, &aad);
+    absorb_padded(&h, &mut y, &text);
+    absorb(&h, &mut y, 8 * (aad.len() as u64), 8 * (text.len() as u64));
     let mut i: usize = 0;
-    while i < 8 decreases 8 - i {
-        lengths[7 - i] = abits as% u8;
-        lengths[15 - i] = cbits as% u8;
-        abits = abits >> 8;
-        cbits = cbits >> 8;
-        i += 1;
-    }
-    ghash::update(&mut hash, &lengths);
-    let mut digest = ghash::finalize(&hash);
-    let mut mask = [0u8; 16];
-    i = 0;
     while i < 16 decreases 16 - i {
-        mask[i] = j0[i];
+        let byte = (y[i / 8] >> (56 - 8 * ((i % 8) as u32))) as% u8;
+        mac[i] = byte ^ pad[16 + i];
         i += 1;
     }
-    let encrypted = aes_block::encrypt_block(&keys, &mut mask, 0);
-    i = 0;
-    while i < 16 decreases 16 - i {
-        mac[i] = digest[i] ^ mask[i];
-        i += 1;
-    }
-    wipe16(&mut digest);
-    wipe16(&mut mask);
+    let w: i64 = zeroize::bytes(&mut pad);
 }
 
 pub fn seal_into(
@@ -154,47 +603,48 @@ pub fn seal_into(
     if at > out.len() || out.len() - at < n || out.len() - at - n < 16 {
         return Err(Error::Length);
     }
-    seal_core(&key, &nonce, &aad, &plaintext, &mut out, at);
+    seal_entry(&key, &nonce, &aad, &plaintext, &mut out[at..at + n + 16], 1);
     Ok(n + 16)
 }
 
-/// `seal_into` after its length checks: the ciphertext to `out[at..at + n]` and the tag
-/// to `out[at + n..at + n + 16]`, n = plaintext.len(). H and the tag are wiped before
-/// return (the keystream and GHASH buffers inside `apply_keystream` and `tag_into`).
-fn seal_core(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8], out: &mut [u8], at: usize)
+/// `seal_into` after its length checks, over its window of `out`. At depth 1 it calls
+/// itself for the work and then overwrites the stack the work used. Because it calls itself,
+/// clang does not inline it, so every frame that held a secret lies below the frame that
+/// scrubs.
+fn seal_entry(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8], out: &mut [u8], depth: usize)
     requires key.len() == 32 && nonce.len() == 12
     requires aad.len() <= 2305843009213693951 && plaintext.len() <= 68719476704
-    requires at <= out.len() && plaintext.len() <= out.len() - at
-    requires 16 <= out.len() - at - plaintext.len()
-    ensures forall |k in 0..out.len()| (k < at || at + plaintext.len() + 16 <= k) ==> out[k] == old(out)[k]
+    requires out.len() == plaintext.len() + 16
+    decreases depth
+{
+    if depth > 0 {
+        seal_entry(&key, &nonce, &aad, &plaintext, &mut out, depth - 1);
+        let w: i64 = scrub_stack(SCRUB_LEVELS);
+    } else {
+        seal_core(&key, &nonce, &aad, &plaintext, &mut out);
+    }
+}
+
+/// The ciphertext, then the tag.
+fn seal_core(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8], out: &mut [u8])
+    requires key.len() == 32 && nonce.len() == 12
+    requires aad.len() <= 2305843009213693951 && plaintext.len() <= 68719476704
+    requires out.len() == plaintext.len() + 16
 {
     let n = plaintext.len();
-    // The expanded key is `aes_block`'s opaque type: its bytes cannot be wiped here.
-    // Matching the schedule directly (no wrapper struct) keeps the copies the C
-    // compiler makes of it to two (stack scan, NOTES.md).
-    let keys = match aes_block::schedule(&key) {
-        Some(k) => k,
-        None => {
-            return;
-        }
-    };
-    let mut h = [0u8; 16];
-    let hashed = aes_block::encrypt_block(&keys, &mut h, 0);
-    let j0 = pre_counter(&nonce);
-    apply_keystream(&keys, &j0, &plaintext, 0, n, &mut out, at);
+    let mut keys = [0u64; 120];
+    expand(&key, &mut keys);
+    apply_keystream(&keys, &nonce, &plaintext, &mut out[0..n]);
     let mut mac = [0u8; 16];
-    tag_into(&keys, &h, &j0, &aad, &out, at, n, &mut mac);
-    wipe16(&mut h);
+    tag_into(&keys, &nonce, &aad, &out[0..n], &mut mac);
     let mut i: usize = 0;
     while i < 16
-        invariant i <= 16
-        invariant forall |k in 0..out.len()| (k < at || at + n + 16 <= k) ==> out[k] == old(out)[k]
+        invariant i <= 16 && out.len() == n + 16
         decreases 16 - i
     {
-        out[at + n + i] = mac[i];
+        out[n + i] = mac[i];
         i += 1;
     }
-    wipe16(&mut mac);
 }
 
 pub fn open_into(
@@ -215,18 +665,35 @@ pub fn open_into(
     if at > out.len() || out.len() - at < n {
         return Err(Error::Length);
     }
-    let authentic = open_core(&key, &nonce, &aad, &sealed, &mut out, at);
+    let authentic = open_entry(&key, &nonce, &aad, &sealed, &mut out, at, 1);
     if !authentic {
         return Err(Error::Authentication);
     }
     Ok(n)
 }
 
-/// `open_into` after its length checks. Computes the expected tag over the ciphertext
-/// `sealed[0..n]`, n = sealed.len() - 16, compares it with `sealed[n..n + 16]` in
-/// constant time, and only on a match writes the plaintext to `out[at..at + n]`. A
-/// mismatch returns false with `out` unchanged. H and the expected tag are wiped before
-/// the verdict is acted on.
+/// `open_into` after its length checks, in the shape of `seal_entry`.
+fn open_entry(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8], out: &mut [u8], at: usize, depth: usize) -> bool
+    requires key.len() == 32 && nonce.len() == 12 && 16 <= sealed.len()
+    requires aad.len() <= 2305843009213693951 && sealed.len() - 16 <= 68719476704
+    requires at <= out.len() && sealed.len() - 16 <= out.len() - at
+    ensures !result ==> out@ == old(out)@
+    ensures forall |k in 0..out.len()| (k < at || at + sealed.len() - 16 <= k) ==> out[k] == old(out)[k]
+    decreases depth
+{
+    if depth > 0 {
+        let authentic = open_entry(&key, &nonce, &aad, &sealed, &mut out, at, depth - 1);
+        let w: i64 = scrub_stack(SCRUB_LEVELS);
+        return authentic;
+    }
+    let authentic = open_core(&key, &nonce, &aad, &sealed, &mut out, at);
+    authentic
+}
+
+/// Computes the expected tag over the ciphertext `sealed[0..n]`, n = sealed.len() - 16,
+/// compares it with `sealed[n..n + 16]` in constant time, and only on a match writes the
+/// plaintext to `out[at..at + n]`. A mismatch returns false with `out` unchanged. The
+/// expected tag is wiped before the verdict is acted on.
 fn open_core(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8], out: &mut [u8], at: usize) -> bool
     requires key.len() == 32 && nonce.len() == 12 && 16 <= sealed.len()
     requires aad.len() <= 2305843009213693951 && sealed.len() - 16 <= 68719476704
@@ -235,24 +702,16 @@ fn open_core(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8], out: &mut [u8]
     ensures forall |k in 0..out.len()| (k < at || at + sealed.len() - 16 <= k) ==> out[k] == old(out)[k]
 {
     let n = sealed.len() - 16;
-    let keys = match aes_block::schedule(&key) {
-        Some(k) => k,
-        None => {
-            return false;
-        }
-    };
-    let mut h = [0u8; 16];
-    let hashed = aes_block::encrypt_block(&keys, &mut h, 0);
-    let j0 = pre_counter(&nonce);
+    let mut keys = [0u64; 120];
+    expand(&key, &mut keys);
     let mut expected = [0u8; 16];
-    tag_into(&keys, &h, &j0, &aad, &sealed, 0, n, &mut expected);
-    wipe16(&mut h);
+    tag_into(&keys, &nonce, &aad, &sealed[0..n], &mut expected);
     let same = tag_matches(&expected, &sealed, n);
     wipe16(&mut expected);
     if !same {
         return false;
     }
-    apply_keystream(&keys, &j0, &sealed, 0, n, &mut out, at);
+    apply_keystream(&keys, &nonce, &sealed[0..n], &mut out[at..at + n]);
     true
 }
 
