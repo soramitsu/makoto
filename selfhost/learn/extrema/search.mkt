@@ -3,7 +3,14 @@
 // minima use LIMIT - count. The first measured reading wins ties.
 
 pub const LIMIT: u64 = 256;
-pub const NO_THRESHOLD: u64 = 257;
+// No threshold, or no bound on the unread values.
+pub const NONE: u64 = 18446744073709551615;
+
+// How to choose the first `uniform` rows.
+pub const RANDOM: u64 = 0;
+// One random row in each of `budget` nearly equal blocks, in order.
+pub const BLOCKS: u64 = 1;
+pub const FORWARD: u64 = 2;
 
 // Reasons to stop, strongest first.
 pub const PHYSICAL: u64 = 0;
@@ -14,15 +21,23 @@ pub const BUDGET: u64 = 4;
 // Two readings differ by more than the promised change per tick.
 pub const CONTRADICTION: u64 = 5;
 
-// Take up to `uniform` draws, then follow unread neighbors of the best
-// readings until `budget`. The threshold is a score.
+// Take up to `uniform` random rows, then follow unread neighbors of the
+// best readings until `budget`. The other orders spend the whole budget.
+// The threshold is a score. A reading that scores `limit` cannot be beaten.
 #[derive(Copy)]
 pub struct Policy {
     pub minimum: bool,
     pub uniform: usize,
     pub budget: usize,
     pub threshold: u64,
+    pub limit: u64,
+    pub order: u64,
     pub seed: u64,
+}
+
+pub fn policy(minimum: bool, uniform: usize, budget: usize, seed: u64) -> Policy {
+    Policy { minimum: minimum, uniform: uniform, budget: budget, threshold: NONE,
+        limit: LIMIT, order: RANDOM, seed: seed }
 }
 
 #[derive(Copy)]
@@ -32,7 +47,6 @@ pub struct Report {
     pub calls: usize,
     pub uniform: usize,
     pub stop: u64,
-    // LIMIT + 1 when no bound on the unread counts is known.
     pub gap: u64,
 }
 
@@ -48,32 +62,6 @@ fn unread(seen: &[usize], time: usize) -> bool {
     seen[slot] == 0
 }
 
-fn raise(heap: &mut [u64], slot: usize, key: u64) {
-    let mut at = slot;
-    while at > 0 && heap[(at - 1) / 2] < key {
-        heap[at] = heap[(at - 1) / 2];
-        at = (at - 1) / 2;
-    }
-    heap[at] = key;
-}
-
-// Replace the root with the entry at `live`, the end of the shrunken heap.
-fn drop_root(heap: &mut [u64], live: usize) {
-    let key = heap[live];
-    let mut at = 0usize;
-    let mut moving = true;
-    while moving && 2 * at + 1 < live {
-        let mut child = 2 * at + 1;
-        if child + 1 < live && heap[child + 1] > heap[child] { child += 1; }
-        moving = heap[child] > key;
-        if moving {
-            heap[at] = heap[child];
-            at = child;
-        }
-    }
-    heap[at] = key;
-}
-
 fn zeros(n: usize) -> Vec<u64> uses alloc {
     let mut out: Vec<u64> = vec_new();
     assert vec_try_reserve(&mut out, n);
@@ -81,25 +69,31 @@ fn zeros(n: usize) -> Vec<u64> uses alloc {
     out
 }
 
-// Search the `len` counts starting at `base`. `trace` receives the measured
-// times in order and needs room for min(budget, len) entries.
+// Search the `len` readings starting at `base`, each at most `limit`.
+// `trace` receives the measured times in order and needs room for
+// min(budget, len) entries.
 pub fn run(rows: &[u64], base: usize, len: usize, p: Policy, trace: &mut [usize]) -> Report uses alloc {
-    assert len > 0 && p.budget > 0 && p.uniform > 0;
+    assert len > 0 && p.budget > 0 && p.uniform > 0 && p.limit < ORDER;
     let cap = if p.budget < len { p.budget } else { len };
-    let uniform = if p.uniform < cap { p.uniform } else { cap };
+    let uniform = if p.uniform < cap && p.order == RANDOM { p.uniform } else { cap };
     assert (cap as u64) < ORDER;
     let refine = uniform < cap;
     let room = if refine { cap } else { 0 };
-    let mut order = draws::new(len, uniform, p.seed);
+    let mut order = draws::new(len, if p.order == RANDOM { uniform } else { 0 }, p.seed);
     let mut seen = draws::table(room);
     // Candidates by score and then by earlier measurement. A measured time
     // stays until both of its neighbors have been read.
     let mut heap = zeros(room);
     let mut live = 0usize;
-    let mut r = Report { time: 0, score: 0, calls: 0, uniform: 0, stop: BUDGET, gap: LIMIT + 1 };
+    let mut r = Report { time: 0, score: 0, calls: 0, uniform: 0, stop: BUDGET, gap: NONE };
     while r.calls < cap && r.stop == BUDGET {
         let mut time = 0usize;
-        if r.calls < uniform { time = draws::next(&mut order); }
+        if p.order == FORWARD { time = r.calls; }
+        else if p.order == BLOCKS {
+            let start = len * r.calls / cap;
+            time = start + draws::below(&mut order, len * (r.calls + 1) / cap - start);
+        }
+        else if r.calls < uniform { time = draws::next(&mut order); }
         else {
             let mut found = false;
             while !found {
@@ -107,24 +101,26 @@ pub fn run(rows: &[u64], base: usize, len: usize, p: Policy, trace: &mut [usize]
                 let near = trace[(ORDER - (heap[0] & ORDER)) as usize];
                 if near > 0 && unread(&seen, near - 1) { time = near - 1; found = true; }
                 else if near + 1 < len && unread(&seen, near + 1) { time = near + 1; found = true; }
-                else { live -= 1; drop_root(&mut heap, live); }
+                else { live -= 1; heap::drop_root(&mut heap, live); }
             }
         }
-        let s = score(p.minimum, rows[base + time]);
+        let value = rows[base + time];
+        assert value <= p.limit;
+        let s = if p.minimum { p.limit - value } else { value };
         trace[r.calls] = time;
         if r.calls == 0 || s > r.score { r.time = time; r.score = s; }
         r.calls += 1;
-        if s == LIMIT { r.stop = PHYSICAL; }
+        if s == p.limit { r.stop = PHYSICAL; }
         else if r.calls == len { r.stop = EXHAUSTED; }
         else if s >= p.threshold { r.stop = REACHED; }
         else if refine {
             let slot = draws::locate(&seen, time);
             seen[slot] = time + 1;
-            raise(&mut heap, live, (s << 32) | (ORDER - (r.calls - 1) as u64));
+            heap::raise(&mut heap, live, (s << 32) | (ORDER - (r.calls - 1) as u64));
             live += 1;
         }
     }
-    r.uniform = if r.calls < uniform { r.calls } else { uniform };
+    if p.order == RANDOM { r.uniform = if r.calls < uniform { r.calls } else { uniform }; }
     if r.stop <= EXHAUSTED { r.gap = 0; }
     r
 }

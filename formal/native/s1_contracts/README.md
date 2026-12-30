@@ -33,6 +33,13 @@ supports the following operations.
   `0.cert`, `1.cert`, ... in question order.
 * `verify-ordered` takes the same arguments and compares the entire
   export byte for byte. Both commands print the target and build.
+* `stage-core NAME CORE ZIP DIR` exports the same ordered files from the
+  archive without a question observer. It checks the Core identity,
+  package, Windows profile, rule version, summary, unique IDs and
+  witness bindings. The order comes from the Ofuda. Lean checks that
+  order against the goals it regenerates from the source.
+* `verify-core` takes the same arguments and compares every exported
+  file with the archive. Both modes print the target and build tag.
 * `suite FILE` consumes ordered JSON rows of the form
   `[name,[target,build],bodyCount]`. It requires all 15 programs from one
   target and build and emits the expected verdict for each and the body
@@ -76,3 +83,49 @@ about sequence lengths. Exhausted searches, other selectors and missing
 interval evidence remain open on this path. Rules v1 additionally retain
 internal call laws. The audit does not replace the matching release
 verifier or establish the remaining scheduler obligations.
+
+## Paired Windows builds
+
+The Windows comparison job runs the following staging command on the
+reviewed and provider directories from the same workflow attempt. Each
+directory contains `x86_64` and `aarch64` subdirectories. Use the matching
+release executables for `KAMOTSU` and `MAKOTOC`.
+
+```sh
+audit=formal/lean/audit/S1
+sh "$audit/windows_receipts.sh" --stage-pair --work /tmp/windows-stage \
+  --reviewed "$reviewed" --provider "$provider"
+```
+
+Staging emits the Core of all 15 programs once, checks each archive and
+compares the build tags within each architecture. It verifies the exported
+files against the archives a second time. This step does not run Lean.
+
+For the proof, supply the trusted `task-levels` tree from the same sources,
+including the generated Echo rows and package definitions. The replay
+rebuilds the dependency list with the Makoto layer planner and compares
+the source files before using the corresponding checked Lean objects.
+
+```sh
+sh "$audit/windows_receipts.sh" --paired --work /tmp/windows-pair \
+  --inputs /tmp/windows-stage/inputs --checked "$levels" \
+  --reviewed "$reviewed" --provider "$provider"
+```
+
+[The reader](../../lean/audit/S1/HostMixedShutdownWindowsQualified.lean)
+requires both target headers and the same regenerated claims.
+[The source theorem](../../lean/audit/S1/HostMixedShutdownWindowsSource.lean)
+states the implication from those goals to certification. The expected
+report fixes the package order and all 847 claim pairs. Empty task lists
+admit all drivers. Echo's entry at slot 10 uses the verified reference
+service. The theorem is restricted to accepted programs and drivers.
+[The joint theorem](../../lean/audit/S1/HostFuelWindows.lean)
+uses the same entry, spawn targets and lock callbacks to replay
+cooperative task controls. For a step budget of `B` it locates
+the first terminal answer within `8 * B + 3` answers, preserving
+the whole state under any further answers. The cases include
+deadlock and rejected operations. This is a model of task control.
+It does not establish that Windows follows the model. The probe
+uses a scan depth of 64. It rejects a missing Echo entry, a missing
+worker body and zero scan depth.
+Archive provenance and operator approval remain separate checks.

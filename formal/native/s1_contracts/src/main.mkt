@@ -411,25 +411,12 @@ fn same_field(doc: &[u8], pos: usize, key: &[u8], want: &[u8]) -> Option<()> use
     if equal(&value,&want) { Some(()) } else { None }
 }
 
-// Include service, declaration and example receipts in the same order as
-// their observed Ukehi questions. No slot numbering from the function-only
-// table is used here. Compare all source identities before writing a file.
-fn publish(name: &[u8], raw: &[u8], observer: &[u8], bundle: &Bundle, dest: &[u8], check: bool)
-    -> Option<Vec<u8>> uses alloc,fs
-{
-    ordered(&name,&raw,&observer,&bundle.packet,&bundle.bodies,&dest,check)
-}
-
-fn ordered(name: &[u8], raw: &[u8], observer: &[u8], ofuda: &[u8],
-           bodies: &[Blob], dest: &[u8], check: bool)
-    -> Option<Vec<u8>> uses alloc,fs
-{
-    let packet = document(&ofuda)?;
+// In observer mode require the independently reported question table
+// to agree with the release before exporting any of its receipts.
+fn observed(name: &[u8], packet: &[u8], observer: &[u8]) -> Option<()> uses alloc {
     let seen = document(&observer)?;
     let tools = field(&packet,0,b"toolchain")?;
-    let release = text(&packet,0,b"core")?;
-    let core = v1(b"core",&raw)?;
-    if !equal(&release,&core) { return None; }
+    let core = text(&packet,0,b"core")?;
     same_field(&seen,0,b"name",&name)?;
     same_field(&seen,0,b"core",&core)?;
     let definitions = text(&packet,0,b"definitions")?;
@@ -443,11 +430,9 @@ fn ordered(name: &[u8], raw: &[u8], observer: &[u8], ofuda: &[u8],
     if version != rules { return None; }
     let asks = rows(&seen,0,b"goals")?;
     let obligations = rows(&packet,0,b"obligations")?;
-    if asks.len() == 0 || asks.len() != obligations.len() || asks.len() != bodies.len() { return None; }
-    let base = text(&packet,0,b"base")?;
-    let mut ids = pool();
+    if asks.len() != obligations.len() { return None; }
     for i in 0usize..asks.len() {
-        if i >= asks.len() || i >= obligations.len() || i >= bodies.len() { return None; }
+        if i >= asks.len() || i >= obligations.len() { return None; }
         let ask = asks[i];
         let pos = obligations[i];
         let id = text(&packet,pos,b"id")?;
@@ -456,6 +441,74 @@ fn ordered(name: &[u8], raw: &[u8], observer: &[u8], ofuda: &[u8],
         same_field(&seen,ask,b"id",&id)?;
         same_field(&seen,ask,b"goal",&goal)?;
         same_field(&seen,ask,b"class",&label)?;
+    }
+    Some(())
+}
+
+fn count(doc: &[u8], pos: usize, key: &[u8]) -> Option<u64> uses alloc {
+    let at = field(&doc,pos,&key)?;
+    unsigned(&doc,at)
+}
+
+// The Core-only replay regenerates claims in Lean. Check the Windows
+// release metadata here, independently of any Ukehi observer.
+fn core_release(name: &[u8], raw: &[u8], packet: &[u8], bodies: &[Blob]) -> Option<()> uses alloc {
+    let core = document(&raw)?;
+    same_field(&core,0,b"package",&name)?;
+    let tools = field(&packet,0,b"toolchain")?;
+    let rules = count(&packet,tools,b"ukehi_rules")?;
+    let profile = text(&packet,tools,b"saniwa_profile")?;
+    if service(&name) {
+        if rules != 2 || !equal(&profile,b"makoto-linear/4") { return None; }
+    } else {
+        if rules != 1 || !equal(&profile,b"makoto-linear/3") { return None; }
+    }
+    let summary = field(&packet,0,b"summary")?;
+    if count(&packet,summary,b"proved")? != bodies.len() as u64 ||
+        count(&packet,summary,b"total")? != bodies.len() as u64 ||
+        count(&packet,summary,b"assumed")? != 0 || count(&packet,summary,b"open")? != 0 {
+        return None;
+    }
+    for i in 0usize..bodies.len() {
+        if i >= bodies.len() { return None; }
+        let receipt = document(&bodies[i].bytes)?;
+        same_field(&receipt,0,b"profile",&profile)?;
+    }
+    Some(())
+}
+
+fn publish(name: &[u8], raw: &[u8], observer: &[u8], bundle: &Bundle, dest: &[u8], check: bool)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let packet = document(&bundle.packet)?;
+    observed(&name,&packet,&observer)?;
+    ordered(&raw,&packet,&bundle.packet,&bundle.bodies,&dest,check)
+}
+
+fn publish_core(name: &[u8], raw: &[u8], bundle: &Bundle, dest: &[u8], check: bool)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let packet = document(&bundle.packet)?;
+    core_release(&name,&raw,&packet,&bundle.bodies)?;
+    ordered(&raw,&packet,&bundle.packet,&bundle.bodies,&dest,check)
+}
+
+// Both routes preserve the exact Ofuda and one addressed witness per
+// public question, including declarations and examples, in release order.
+fn ordered(raw: &[u8], packet: &[u8], ofuda: &[u8], bodies: &[Blob], dest: &[u8], check: bool)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let core = v1(b"core",&raw)?;
+    same_field(&packet,0,b"core",&core)?;
+    let obligations = rows(&packet,0,b"obligations")?;
+    if obligations.len() == 0 || obligations.len() != bodies.len() { return None; }
+    let base = text(&packet,0,b"base")?;
+    let mut ids = pool();
+    for i in 0usize..obligations.len() {
+        if i >= obligations.len() || i >= bodies.len() { return None; }
+        let pos = obligations[i];
+        let id = text(&packet,pos,b"id")?;
+        let goal = text(&packet,pos,b"goal")?;
         let added = intern(&mut ids,&id);
         if added? != i { return None; }
         let axioms = rows(&packet,pos,b"axioms")?;
@@ -465,8 +518,8 @@ fn ordered(name: &[u8], raw: &[u8], observer: &[u8], ofuda: &[u8],
         bind(&bodies[i].bytes,&base,&id,&goal)?;
     }
     let tag = identity(&packet)?;
-    if asks.len() > usize::MAX-1 { return None; }
-    let limit = if check { asks.len()+1 } else { 0usize };
+    if bodies.len() > usize::MAX-1 { return None; }
+    let limit = if check { bodies.len()+1 } else { 0usize };
     let listed = match names(&dest,limit) { Ok(v) => v, Err(_) => { return None; }, };
     if listed.len() != limit { return None; }
     file(&dest,b"ofuda",&ofuda,check)?;
@@ -514,6 +567,15 @@ fn run() -> Option<Vec<u8>> uses alloc, env, fs {
     if equal(&mode,b"suite") && arity(2) {
         let raw = read_argument(2,1048576)?;
         return suite(&raw);
+    }
+    if (equal(&mode,b"stage-core") || equal(&mode,b"verify-core")) && arity(5) {
+        let name = path_argument(2)?;
+        if !service(&name) && !windows(&name) { return None; }
+        let raw = read_argument(3,67108864)?;
+        let archive = read_argument(4,536870912)?;
+        let dest = path_argument(5)?;
+        let bundle = collect(&name,&archive)?;
+        return publish_core(&name,&raw,&bundle,&dest,equal(&mode,b"verify-core"));
     }
     if (equal(&mode,b"stage-ordered") || equal(&mode,b"verify-ordered")) && arity(6) {
         let name = path_argument(2)?;

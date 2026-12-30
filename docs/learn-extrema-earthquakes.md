@@ -1,6 +1,6 @@
 # Searching for extrema on unseen earthquakes
 
-The [earthquake benchmark](../crates/makoto-learn/benches/extrema_earthquakes.rs)
+The [earthquake benchmark](../selfhost/learn/extrema/earthquakes.mkt)
 tests whether a learned search can find an extreme in a new earthquake
 without knowing when the strongest shaking starts. It optimizes the
 three-component acceleration norm in cm/s². The
@@ -99,15 +99,15 @@ real-time alerting.
 
 ### Fitting the schedule
 
-[`series::multiscale`](../crates/makoto-learn/src/extrema/series/multiscale.rs)
-scores 35 schedules per budget and direction. Each schedule uses a
-uniform sample without replacement for 1, 2, 4, 6 or 7 eighths of the
-budget, rounded up. The remaining probes start at a stride of one sample
-or a time interval of 10, 20, 40, 80, 160 or 320 ms. A training group
-contains all the stations of one event. For each schedule it averages
-normalized gaps over seeds 1000–1023 and then stations. A constant trace
-has zero gap. The fit chooses the lowest mean loss across the supplied
-groups. Ties favor adjacent refinement first, then shorter intervals.
+The [staged search](../selfhost/learn/extrema/staged.mkt) scores 35
+schedules per budget and direction. Each schedule uses a uniform sample
+without replacement for 1, 2, 4, 6 or 7 eighths of the budget, rounded
+up. The remaining probes start at a stride of one sample or a time
+interval of 10, 20, 40, 80, 160 or 320 ms. A training group contains all
+the stations of one event. For each schedule it averages normalized gaps
+over seeds 1000–1023 and then stations. A constant trace has zero gap.
+The fit chooses the lowest mean loss across the supplied groups. Ties
+favor adjacent refinement first, then shorter intervals.
 
 Training losses are computed independently for each USGS event and
 cached. Each fold selects only its training groups, using the same
@@ -133,8 +133,9 @@ returns the best original measurement. Only exhaustion certifies it.
 
 For example, on the New Zealand records the 256-read model takes 64
 uniform readings followed by 64 probes each at strides 16, 4 and 1.
-To use the model directly, supply a training group per event and a
-read callback for the unseen record.
+The Rust library offers the same model through the API below until its
+port. Supply a training group per event and a read callback for the unseen
+record.
 
 ```rust
 use makoto_learn::extrema::{
@@ -158,32 +159,35 @@ fn peak(
 
 ## Reproduce offline
 
-Run from the workspace root with Rust and Python 3. The source guides
-give the archive details and commands to rebuild the extracts online.
+Run from the repository root with a [bootstrapped seed](../selfhost/README.md#start-without-rust)
+and Python 3. The source guides give the archive details and commands to
+rebuild the extracts online.
 
 ```sh
 for folder in events geonet
 do
     python3 -B "crates/makoto-learn/examples/extrema/data/seismology/$folder/refresh.py" --check || exit 1
 done
-cargo test --locked --offline -p makoto-learn --lib extrema::series::multiscale
 mkdir -p target/extrema
-cargo bench --locked --offline -p makoto-learn --bench extrema_earthquakes > target/extrema/earthquakes.csv
+work=$(mktemp -d)
+sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/earthquakes" earthquakes
+"$work/earthquakes" crates/makoto-learn/examples/extrema/data > target/extrema/earthquakes.csv
+sh selfhost/learn/extrema/studies-check.sh target/selfhost/makoto-seed
 report=crates/makoto-learn/examples/extrema/earthquakes.py
 python3 -B "$report" < target/extrema/earthquakes.csv > target/extrema/earthquake-summary.csv
 python3 -B "$report" --events < target/extrema/earthquakes.csv > target/extrema/earthquake-events.csv
 ```
 
 The 4,620 station rows summarize 466,620 test searches. Each method uses
-seeds 0–100. The [observer](../crates/makoto-learn/benches/extrema_transfer/score.rs)
+seeds 0–100. The [scorer](../selfhost/learn/extrema/score.mkt)
 checks every trial for duplicate reads and exact budget use. It compares
 the best paid measurement with a separate exhaustive reference. Both
 exact and 1% tail hits include cutoff ties. The station log gives native
 gaps, normalized gaps, hit rates, training IDs and schedules. For example,
 `2/8-320ms` means a quarter-budget uniform sample and an initial 320 ms
-stride. Median nanoseconds include read checks and any adapter work.
-Six budget and direction jobs run concurrently, so timings are indicative
-only. The comparison concerns how many measurements the searches use.
+stride. Median nanoseconds include any adapter work and exclude ranking the
+recording. Add `max` or `min` after the data folder to run one direction.
+The comparison concerns how many measurements the searches use.
 
 The [report script](../crates/makoto-learn/examples/extrema/earthquakes.py)
 checks split membership against both source files and verifies that each

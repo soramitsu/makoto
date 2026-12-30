@@ -311,8 +311,8 @@ sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/transits" 
 ```
 
 These programs use a [Makoto search](../selfhost/learn/extrema/search.mkt)
-over recordings in memory. The API below is the Rust library that Kamotsu
-still uses.
+over recordings in memory. The API below belongs to the Rust
+library, which still needs a port.
 
 ```rust
 use makoto_learn::extrema::{Direction, Policy, Target};

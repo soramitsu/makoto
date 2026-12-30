@@ -5573,6 +5573,565 @@ remaining behavioral premise covers the returned indices,
 with safety for every caller budget and a totality threshold
 for each nonpartial entry.
 
+[The nested scanner](HostHeapNestedScan.lean) composes across
+sequences and both conditional and switch arms. It accepts
+loops in a loop head or body. [Nested entry](HostHeapNestedSafety.lean)
+preserves the same arbitrary-budget conclusion. A root still
+needs a final return and calls use the existing helper grammar.
+Early returns, breaks and continues remain open.
+
+[The depth theorem](HostMixedShutdownWorkerDepth.lean)
+charges at least 24 ticks per lock on the latest path.
+Divide the unspent ticks by 24 for a sufficient search depth.
+[The executable test](HostMixedShutdownWorkerEvaluate.lean)
+succeeds exactly when some depth works. In that case all and
+only depths at least the observed lock count succeed. This
+removes the need to guess a bound for each worker.
+
+[Scanner entry](HostMixedShutdownWorkerForwardLink.lean) takes
+an activated worker to its typed store after a positive receive.
+[The transfer](HostMixedShutdownWorkerForwardScans.lean) shifts
+the search over 25 ordinary positions while preserving the
+counter result and exact lock count.
+[The listener proof](HostMixedShutdownWorkerForwardGrants.lean)
+supplies these entries for every grant and policy. The remaining
+premise is worker retirement from all such scanners.
+
+[The guard monitor](HostMixedShutdownGuardsWatch.lean)
+tracks a separate sample for each active loop and each
+suspended frame. [The path theorem](HostMixedShutdownGuardsPath.lean)
+derives the count condition from the real store and branch
+effects when that monitor succeeds. The first successful
+receive leaves 999,999 outer iterations available.
+[The route theorem](HostMixedShutdownGuardsEvaluate.lean)
+follows the checked path through repeated lock callbacks to
+the counter. A checked path and final terminal test still
+have to be supplied.
+
+[The caller proof](HostHeapLayerInvoke.lean) now allows an
+execution prefix to stop inside a helper. On a return it
+recovers the suspended callers, tape and world.
+[The layered checker](HostHeapLayerSafety.lean)
+allows the same nested loops at each level of a checked
+acyclic call tree, subject to the checked declarations.
+
+[Automatic route inference](HostMixedShutdownGuardsInfer.lean)
+recovers the distance to each request by following the worker.
+For a paid start and the decoded function, this recovers a
+particular counter exactly when some list of guarded intervals
+leads to it. [The combined check](HostMixedShutdownGuardsFinish.lean)
+also runs the terminal test. [The scanner reduction](HostMixedShutdownGuardsCertificate.lean)
+uses this single computation at each typed post-receive cursor
+under the canonical reserve. Success for all such cursors
+remains open.
+
+[The recursive checker](HostHeapReentrantCheck.lean)
+validates a finite set of declarations and outgoing calls.
+Its proof uses induction on the observation horizon. A call
+consumes a transition, so the callee may be the same function.
+[The decoded entry](HostHeapReentrantSafety.lean)
+preserves typing and ownership for successful executions
+and permits only a resource limit on rejection. This covers
+self and mutual recursion without proving termination.
+
+[Scalar progress](HostMixedShutdownGuardsProgress.lean)
+connects successful local updates to the decreasing receive,
+drain, send, shift and frame samples. [The first parser call](HostMixedShutdownWorkerScannerCall.lean)
+takes the typed worker to the suspended caller in seven
+positions. [Parser replay](HostMixedShutdownWorkerScannerCases.lean)
+uses the standalone result with the real saved worker frames.
+[The service theorem](HostMixedShutdownWorkerScannerCertified.lean)
+separates ruling out an exhausted parser clock from retirement
+after a successful return. Both are needed.
+
+[The early return checker](HostHeapEarlyReturnScan.lean)
+tracks whether a statement can fall through. Its
+[loop rule](HostHeapEarlyLoop.lean) propagates returns from
+the test and body, including nested branches and switches.
+[The entry theorem](HostHeapEarlySafety.lean) covers recursive
+calls and arbitrary budgets. It establishes safety through
+a return or a limit, leaving termination open.
+
+[The parser guard](HostMixedShutdownFrameRules.lean)
+checks initialization, the short circuit at the loop head
+and the index increment on the back edge. The
+[sample proof](HostMixedShutdownFrameSamples.lean) applies
+to the parser called on the first positive read.
+[The service theorem](HostMixedShutdownFrameCertified.lean)
+uses the worker allowance to exclude a spent parser clock.
+It still requires retirement from each reached return site.
+
+[The length decision](HostMixedShutdownWorkerDecisionRelay.lean)
+takes four ticks for zero, seven for overflow and six for a
+positive frame within capacity. The last path stops at the
+send call. The others stop at the lock. The
+[credit proof](HostMixedShutdownWorkerDecisionCredit.lean)
+finds all seven ticks in the checked worker suffix.
+[The service theorem](HostMixedShutdownWorkerDecisionGrants.lean)
+moves the remaining evaluation obligation past this decision.
+
+[The loop checker](HostHeapUnwindLoop.lean)
+distinguishes a fall through from a break or continue
+that leaves an inner loop. The
+[decoded entry](HostHeapUnwindSafety.lean) handles these
+transfers, early returns and recursive box calls at arbitrary
+budgets. Jumps cannot leave a function or target the head
+currently under evaluation.
+
+[The worker lock](HostMixedShutdownWorkerExitCapture.lean)
+captures both U64 totals and the transferred mutex at site 47.
+[The return path](HostMixedShutdownWorkerExitResume.lean)
+includes the longest callback. With the stop flag set, the worker
+leaves the loop after 26 ticks. Otherwise it takes 25 ticks to
+reach the loop header. [The evaluation rule](HostMixedShutdownWorkerExitEvaluate.lean)
+requires the corresponding continuation to succeed.
+
+[The close path](HostMixedShutdownWorkerCloseEvaluate.lean)
+starts when the worker is outside the receive loop. At any
+funded clock the two wait modes take ten or eleven ticks
+to reach the terminal counter. The proof uses the actual typed
+store, the transferred caller and vacant result slot.
+
+[The sender loop](HostMixedShutdownSenderLoopSamples.lean)
+uses the actual count and request registers after each checked
+send. The [host step](HostMixedShutdownSenderHost.lean)
+accounts for the result register and unchanged locals.
+[The return theorem](HostMixedShutdownSenderComplete.lean)
+uses the caller's remaining budget and guards to rule out a
+timeout and restore the result, memory and pending caller.
+
+[The storage checker](HostHeapStorageScan.lean)
+tracks the backing names of multiple live vectors. It permits
+moves and fallible reservations alongside box allocation in
+loops, branches and jumps. [The decoded theorem](HostHeapStorageSafety.lean)
+assumes admissible arguments with checked labels. It covers
+arbitrary allocations and budgets within one function.
+Calls across user functions and projected storage remain open.
+
+[The decision proof](HostMixedShutdownWorkerDecisionRoutes.lean)
+uses the receive result to recover the U64 totals, socket and
+waiter. Overflow retires through the actual callback. A complete
+frame runs the sender on the tape after the receive.
+[The round rule](HostMixedShutdownWorkerRoundRepeat.lean)
+recovers the live buffer and guard state on an incomplete frame.
+[The service proof](HostMixedShutdownWorkerDecisionRound.lean)
+still requires subsequent rounds and post-send writeback.
+
+[The paired reader](HostMixedShutdownWindowsPair.lean) checks each
+architecture's ordered Ofuda witnesses against one decoded source.
+[The conclusion](HostMixedShutdownWindowsChecked.lean) includes
+the generated goals, a following model and either certification for
+every driver or a single checked service at task 10. The latter
+uses the reference budget and still requires the receive and
+writeback rules.
+
+[The receive induction](HostMixedShutdownWorkerRoundContinue.lean)
+uses the remaining receive count. It checks the next call, deposits
+the returned bytes after the retained prefix and accounts for the
+reply and both limits. [The lock rule](HostMixedShutdownWorkerRoundExit.lean)
+reuses a charged host state at any admissible clock. Positive
+reads still require a proof that the worker drains complete lines.
+
+[The recursive reservation proof](HostHeapBorrowSafety.lean)
+allows whole-vector loans and moves across a checked set of
+direct calls. It tracks backing names through argument transfer,
+return and restoration in the caller. Its conclusion is bounded
+safety for admissible arguments, supported strides and checked
+operations. Termination and projected loans remain separate.
+
+[The writeback proof](HostMixedShutdownWritebackAfter.lean)
+returns from a real sender receipt. A short send follows the
+worker to the recording lock. A full send calls the shift loop,
+which preserves the unconsumed suffix. [The sample bound](HostMixedShutdownShiftSamples.lean)
+accounts for the running loop and [the return rule](HostMixedShutdownWritebackSearch.lean)
+recovers the caller state and the clock before the next scan.
+
+[The uniform read rule](HostMixedShutdownWorkerRoundUniform.lean)
+derives both the initial and all later scans from one frame rule.
+It carries the unread prefix, the current world, the available
+tape and the remaining clock through a recording lock. The
+frame rule must take each positive read through every complete
+line to that lock.
+
+[The frame induction](HostMixedShutdownDrainReach.lean) decreases
+the unread suffix after a complete send. The parser handles each
+suffix and the recording lock handles short sends and incomplete
+lines. [The sender proof](HostMixedShutdownSenderCharges.lean)
+tracks the actual primitive and preserves a charged world and
+tape across the call. [The source theorem](HostMixedShutdownWorkerReady.lean)
+checks the worker, parser, sender and shift against the same
+decoded program. No separate hypothesis about repeated reads,
+frame drainage or writeback remains for the reference service.
+
+[The paired qualification](HostMixedShutdownWindowsQualified.lean)
+combines both target headers, the common generated goals and the
+worker checks. An empty task list establishes certification for
+every driver. At slot 10 the reference driver is certified for all
+policies and floors. [The source implication](HostMixedShutdownWindowsSource.lean)
+derives certification from the generated goals without a witness
+reader. Its companion theorem derives both premises from the
+paired result. This only covers programs accepted by the source
+checks and the indicated scheduler family.
+
+[The aggregate loan proof](HostHeapFieldSafety.lean) extends the
+recursive reservation check to statically indexed nested loans.
+It follows backing names through construction, extraction,
+projected replacement and drop. The helper still reserves on
+a whole vector. Direct projected reservations and dynamically
+chosen indices remain open.
+
+[The budget theorem](HostMixedShutdownWorkerRoundRange.lean)
+replaces the reference clock with any worker budget covering
+the decoded cost and 28 steps at depth four or more. The
+listener needs at least 19 ticks. [The request theorem](HostMixedShutdownWorkerRoundAdaptive.lean)
+permits those budgets, the policy and the floor to vary per
+active input and observation. For every successful admitted
+selector replay, [session progress](HostMixedShutdownWorkerRoundSessions.lean)
+excludes live dispatch faults and lock errors and gives an
+exit or a permitted next step. The scheduler is the modeled
+one. No production scheduler equivalence follows.
+
+[The decoder budget](DataFuelDecode.lean) is complete relative to
+any successful invocation of the variable-fuel decoder. It tracks
+the remaining input through the actual lexers, array elements and
+object fields. Every budget at least the input length gives the
+same result, including refusal. [Call entry](DataFuelCalls.lean)
+inherits that stability. The 256-unit decoder only follows from
+this bound when the input has at most 256 bytes. No claim about
+parsing every abstract representation is needed.
+
+[The terminal selector proof](HostMixedShutdownWorkerRoundTrace.lean)
+includes decisions reporting failed lock callbacks, normal exits
+and ordinary dispatch faults. Every admitted replay from the
+checked pool avoids faults. At any running prefix there is a
+finite continuation to normal exit or one consistent infinite
+sequence with every finite prefix replayable. [The paired result](HostMixedShutdownWorkerRoundMaximal.lean)
+uses the actual handoff for the reference service and also
+applies to the funded request family. It does not assume or
+establish fairness or a bound on the time to exit.
+
+[The independent heap audit](HostFlowDynamicHeapSource.lean)
+derives the package implication for checked acyclic calls with
+box allocation. [The questions](HostFlowDynamicHeapQuestions.lean)
+retain the requires clauses and require the postconditions for
+every typed result. [The table](HostFlowDynamicHeapTable.lean)
+also keeps declaration and example claims. The audit refuses
+mutable parameters, unsupported effects and uncovered calls.
+These stronger questions have their own audit type. Agreement
+with the published Ukehi packet remains open.
+
+[Streamed entry](DataFuelStream.lean) uses the same program as
+a successful package check at any decoder budget. It preserves
+the input oracle and all execution budgets. [The Windows Octet
+reader](DataFuelOctet.lean) instantiates the rule at slot six.
+For every stream the call returns a live byte or reaches a limit.
+Adequate stack, instruction and driver budgets guarantee success.
+This statement concerns completed input events.
+
+[The vector audit](HostFlowDynamicVecSource.lean) generates source
+questions for straight-line fresh vector creation, moves, reservations
+and return, together with scalar helpers. [The contracts](HostFlowDynamicVecContracts.lean)
+connect the logical length to the returned vector across every
+allocation response. Reservation preserves the empty sequence.
+The audit refuses internal call laws and unsupported effects.
+Equivalence with production Ukehi is open.
+
+[The exact Octet result](DataFuelExact.lean) follows by symbolic
+execution of slot six with 32 steps, depth two and 128 driver units.
+EOF yields 77, 255 wraps to zero and each smaller byte increments.
+Exactly one completed input event is consumed, including EOF.
+[Repeated calls](DataFuelBatch.lean) transfer the unused oracle
+to the next fresh launch for any finite number of calls.
+
+[The cooperative task registry](HostRegistrySource.lean) checks
+that the chosen entry and every spawn target have bodies, including
+targets inside loop heads, branches and switch arms. At every live
+cut from that entry, every unfinished task has a saved stack.
+Task numbers are positive, distinct and below the next allocation.
+[The switch proof](HostRegistrySwitch.lean) permits a worker result
+to outlive its stack. [The control proof](HostRegistryStep.lean)
+preserves the scan through jumps, calls and returns for both cursors.
+Any seed and answer stream are allowed. The statement is about
+live cuts. A deadlock, fault or invalid data operation can still stop
+the system. Agreement with the Echo driver remains open.
+
+[The additional admission rule](ValidatorBridgeAdmission.lean)
+checks measure presence for total loops and fresh Let destinations
+at joins and back edges. It preserves single-frame progress. Measure
+descent and agreement with production validation are separate.
+[Value depth](ValidatorBridgeAdmissionDepth.lean) proves that each
+typed value has a finite unfolding bound. [The chain example](ValidatorBridgeAdmissionChain.lean)
+requires three levels per link and two for the base case. At the
+runtime limit of 64 the move and return succeeds for 20 links,
+while the 21-link value is well typed but rejected at entry.
+
+[The Pair reader](DataFuelPairExact.lean) consumes exactly two
+completed events for every stream. Missing replies default to 23
+and 7 respectively. The returned byte is the difference modulo 256.
+[The table proof](DataFuelPairComplete.lean) checks the declarations,
+both examples and all twelve goals against the same decoded program.
+It establishes the package, host and allocator conclusions for every
+initial cursor under the stated meaning.
+
+[The push audit](HostFlowDynamicPushSource.lean) enumerates
+the supported finite inputs and reservation outcomes. It checks
+ordered vector contents and length clauses on the original program.
+[The policy](HostFlowDynamicPushPolicy.lean) requires canonical
+records for VecNew, VecTryReserve and VecPush and refuses unsupported
+calls even in an untaken branch. This semantic check is independent
+of production goal generation.
+
+[The stream bridge](DataFuelTraceEntry.lean) transfers a verified
+ordinary entry to the host and allocation interpreter, including
+the state, input position and exact limit site. It requires the
+body and allocator declaration checks and legal arguments.
+[Octet and Pair](DataFuelTraceExact.lean) instantiate the bridge
+for their original bytes and all completed input streams, with
+arbitrary host replies and allocation choices.
+
+[The converse](HostRegistryExact.lean) rules out abandoned stacks.
+At any live prefix the stack map contains an index if and only if
+the task is still unfinished. A completed worker awaiting a join
+has no stack. The proof holds for arbitrary cursors, seeds, budgets
+and answers, including failed allocation, parked callers, detached
+workers and workers that finish before the join.
+
+[Success is monotone](DataFuelMore.lean) when call depth, ticks
+and driver fuel are increased. Two successful executions agree
+on the live history, value, unused input and choices even when
+their budgets are incomparable. [Both Windows readers](DataFuelBudgets.lean)
+return the exact specified answers on both interpreters at every
+successful budget. Depth two, 32 ticks and 128 driver units suffice
+for every stream. The bounds need not be minimal.
+
+[The nested Shared rule](HostHeapRelayEntry.lean) checks private
+by-value recipients that clone, move and drop aliases and return
+one live alias to a vacant caller destination. A consumed argument
+can be that destination. [Reached calls](HostHeapRelayTrace.lean)
+preserve the suspended caller slots and identify defined functions
+or canonical allocation and clone operations. The rule uses the
+original control interpreter with its own ownership engine. It
+covers a single cell and a unit-returning root. External escapes
+and recursive cycles remain outside the check.
+
+[The quantified ghost rule](DataErasedQuantifiedPackage.lean)
+supports exhaustive Boolean matches inside AssertForall proofs.
+[The first matching source arm](DataErasedQuantifiedRoute.lean)
+retains its obligations and establishes its facts under the selected
+guard. Both arms contribute duties. The projection preserves the
+original package conclusion. This rule is independent of front-end
+support for the corresponding source syntax.
+
+[The control simulation](HostScheduleSource.lean) relates live
+cooperative executions to one fixed Tasks machine for each program,
+cursor and budget. Each tick takes two steps. The first gets the
+tick count, data-dependent decisions and return value. The second
+dispatches the original Core, including the actual spawn target.
+[The selector proof](HostScheduleReplay.lean) also preserves program
+returns and Core faults. It keeps the live stacks and allocation
+cursor. It hides cell data, waiting metadata and result reclamation
+in the abstract table. Deadlock and invalid scheduler operations
+remain separate. No production interpreter simulation follows.
+
+[The Windows entry check](HostScheduleWindows.lean) binds both
+receipt sets, the source rules and the task simulation to the same
+decoded program. The root comes from the entry index. Scanning all
+bodies checks the possible spawn targets before any schedule is
+selected. The reference service and the cooperative interpreter
+remain distinct execution models.
+
+[The lock invariant](HostLockExecution.lean) holds for every
+cooperative run, including rejected operations. Each busy cell
+appears once on the lock stack. Fresh identifiers cannot overwrite
+a live cell. [At a terminal tick](HostLockTerminal.lean) on a
+checked program, the selector replay covers the entire live prefix
+and identifies the last instruction. Deadlock means a lock request
+for an already held cell, or an empty lock stack with no ready or
+timed candidate. This result does not guarantee progress.
+
+[The straight-line reader checker](DataStreamScan.lean) reads
+the selected entry directly from Core. It accepts a positive
+sequence of read_byte calls into distinct optional-byte slots
+and a copy of any selected response. [Both interpreters](DataStreamReserve.lean)
+agree on every slot, the remaining input and the limit locations.
+For N calls, depth one, N+1 steps and N+1 driver turns are necessary
+and sufficient. EOF yields an empty option. The result is about
+completed oracle reads.
+
+[The Shared export rule](HostHeapExportEntry.lean) accepts
+straight-line public bodies allocating optional Shared values.
+The return may select one of arbitrarily many pending options,
+with other slots dropped in any order. [The inventory proof](HostHeapExportCaller.lean)
+separates exported owners, retired payloads and unused stock.
+[A fresh caller](HostHeapExportResume.lean) can import and
+drop the returned value once. The engine uses an optional cell
+as its return type. General consuming callers remain open.
+
+[The compound call checker](DataErasedCompoundCheck.lean)
+supports capture-free substitutions of Boolean and conditional
+terms and selected aggregate and slice expressions. The checker
+requires a carrier, the preconditions and the exact specialized
+law. [The inference pass](DataErasedCompoundInfer.lean) only
+proposes substitutions. Successful verification recovers the
+original program, the declaration and function duties and
+Ranked.Correct. Unrestricted lemma instantiation remains open.
+
+[The rejection test](HostLockDetector.lean) predicts an
+invalid operation from the input queue, cell state, lock stack and
+Core event. [Its source proof](HostLockSource.lean) is an equivalence
+at the selected instruction. [The paired theorem](HostLockWindows.lean)
+accounts for every finite cooperative trace on the checked program.
+A deadlock or rejected operation comes with a selector replay of
+the live prefix and a separate final tick. It is not a Core fault.
+Cells and wakeups are still hidden in the task projection.
+
+[The file-backed compound rule](DataErasedCompoundEvidence.lean)
+checks counts, regenerated keys, IDs, supplied digests and arithmetic
+witnesses at the original positions. Successful inference proves
+the generated questions and Ranked.Correct. The fixture supplies
+test digests. Authenticating an Ofuda requires a separate check.
+
+[The reader source proof](DataStreamGoals.lean) derives
+the ordinary and allocating package conclusions and all-driver
+certification from regenerated claims for accepted straight-line
+readers. [The result proof](DataStreamPromises.lean) recovers
+every original postcondition for any byte or EOF. The executable
+[branch checker](DataStreamBranches.lean) accepts a sufficient
+subset of the generated formulas. [Closed examples](DataStreamContracts.lean)
+include a false postcondition contradicted by EOF.
+
+[The Shared consumer proof](HostHeapConsumePackage.lean)
+carries a checked producer result across a Core call and return.
+The caller forwards its arguments by move in parameter order.
+The populated arm may clone, move and drop handles. It must retire
+every alias before returning unit. The final history includes the
+producer's retirements. This rule excludes unrelated retained
+caller values and arbitrary continuations.
+
+[The callback frame bound](HostLockHeld.lean) counts every
+unlock marker in a stack, including suspended calls. A live
+cooperative run has no such markers on an inactive task and at
+most one for each held cell on the active task. [A switching
+return](HostLockRestores.lean) restores a held payload before the
+next scheduling attempt. The scheduler rejects this attempt exactly
+when another lock remains. A bodyless callee creates no callback
+frame, so the general bound is one-sided.
+
+The [registry scan](HostRegistryScan.lean) requires actual
+bodies for both spawn and lock targets. In particular a
+[lock call](HostLockTargets.lean) cannot silently fall through
+as an external primitive. [The exact stack theorem](HostLockTotal.lean)
+counts outstanding callback frames on every live trace of a
+checked entry. Each held cell accounts for one frame of the
+current task. All other tasks have zero unlock markers. The
+one-sided bound below still applies without the scan.
+
+[The control rule](DataStreamControl.lean) specializes
+conditional integers using facts from the regenerated branch
+or constructor path. It accepts a regular package when every
+question passes. For a checked finite optional-byte entry the
+[return proof](DataStreamReturn.lean) relates both executions
+and establishes eventual success on every stream.
+[Removing the EOF fallback](DataStreamCounterexample.lean)
+refutes the generated goals and the original package conclusion.
+
+[The Shared contract generator](HostFlowDynamicSharedSource.lean)
+derives the original promises and ownership partition from
+the generated goals for a checked public export. It retains
+the original preconditions and emits both branches of the match
+on the optional result. The logical image projects the payload.
+The ownership theorem tracks physical owners. This rule does
+not establish the identity of a production certificate.
+
+[The scalar receipt theorem](DataErasedCompoundRelease.lean)
+relates the original Core, prelude, Ofuda and ordered certificate
+bytes to the regenerated goals and Ranked.Correct. It checks
+each generated ID, class and statement digest. The recorded
+toolchain label remains an input. This checks neither a signature
+nor a rebuild. The scalar rule excludes examples, user types,
+constants, spec functions and unsupported operators.
+
+[The cooperative budget theorem](HostFuelBound.lean) applies to
+every initial program, cursor, seed and finite answer list.
+After `8 * steps + 3` answers the system has stopped. Every
+extension preserves the entire state. A live prefix of length
+`k` satisfies `k + savedWork ≤ 8 * spent + 2` at every
+finite task cutoff, with `spent ≤ steps` and
+`next ≤ spent + 2`. The work counts continuations and lock
+waits across the live and suspended frames. The proof permits
+faults, rejected operations and deadlock. It makes no progress
+claim for an unlimited budget or the Windows runtime.
+
+[The paired termination theorem](HostFuelWindows.lean)
+takes the scheduled result for the two Windows releases and
+any answer list of length at least `8 * steps + 3`. It locates
+the first terminal answer and preserves the whole state for
+every continuation. The live prefix has exactly two selectors
+per answer. The last answer gives either a diagnosed refusal,
+a deadlock with a cause, or two final selectors for the exit
+or Core fault. It needs no selector input or fairness guarantee.
+
+[The range proof](DataStreamRangePacket.lean) derives
+integer bounds from guards, aliases and literal arithmetic after
+a finite sequence of byte reads. It checks all regenerated
+obligations for the admitted control fragment. [Paired execution](DataStreamRangeReturn.lean)
+gives a result in the claimed interval or matching resource
+cutoffs. [A counterexample](DataStreamRangeCounter.lean)
+refutes the whole packet at every search budget. Failure of
+a single search pass alone leaves the question open.
+
+[The cross-call Shared rule](HostFlowDynamicTransferSource.lean)
+checks a contracted producer and its consumers together. Each
+consumer moves the inputs in order, calls the producer, binds
+the optional result and returns unit. The successful arm may
+clone, move and drop the aliases. The packet includes the actual
+call requirements and both postconditions. [Failed contracts](HostFlowDynamicTransferRefusal.lean)
+refute the generated goals even when allocation succeeds.
+This audit does not require published certificates.
+
+[The return proof](HostLockReturn.lean) uses the bottom
+frame of every task. That frame never requests a callback
+unlock, including after a spawn, call, wait or resume. For
+a registry-checked program, a normal outer return has an empty
+lock stack and no busy cell. The return preserves all cells,
+clears only that task's stack and cannot be rejected by the
+scheduler. A fault inside a lock callback can leave a cell busy.
+
+[Typed cooperative execution](HostTypedExecute.lean)
+starts with a decoded function, arguments, a byte oracle and
+resource limits. The single-task driver reads each data effect
+from the current store before taking the next scheduler step.
+It accepts exactly the successful Calls executions. Its result
+includes the typed value, tick count, memory, complete store
+history and scheduler replies. A forged final answer can change
+a bare control replay. The typed driver computes the answer
+and checks the return against the original signature.
+
+[The package theorem](HostTypedContractsRegular.lean) derives
+the postcondition and execution for every admitted regular
+package with valid public goals. For admissible inputs satisfying
+the precondition, a run either completes or hits a resource
+limit. [For total bodies](HostTypedContractsStable.lean),
+one threshold suffices for depth, steps and fuel. Above it
+the trace and return stay fixed. The stores record the extra
+stack capacity. This covers reached ordinary effects, including
+nested calls. It leaves spawned tasks, lock callbacks and
+general host effects open.
+
+[The typed worker theorem](HostTypedWorker.lean)
+starts at a fresh function entry in a live, unlocked pool.
+A successful ordinary body charges its ticks on top of the
+pool's existing expenditure, leaves the peer stacks unchanged
+and hands the typed result to the scheduler. [Clock translation](HostTypedShift.lean)
+also preserves the site and reason of a rejection.
+[The contract](HostTypedWorkerContracts.lean) gives a local
+resource threshold for total functions under the regular
+package rule. [For one waiting parent](HostTypedWorkerJoin.lean)
+the reply contains the exact value in the typed postcondition.
+The caller supplies the worker arguments. This does not yet
+prove their transfer at an arbitrary spawn or execution across
+blocking effects within a body.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

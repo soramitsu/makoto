@@ -169,17 +169,19 @@ learned limit after viewing test results is exploratory.
 
 ## Reproduce the sweep
 
-From the repository root with the [checked extracts and their attribution](learn-extrema-cross-domain.md#sources-and-attribution),
+From the repository root with a [bootstrapped seed](../selfhost/README.md#start-without-rust)
+and the [checked extracts and their attribution](learn-extrema-cross-domain.md#sources-and-attribution),
 run the following commands.
 
 ```sh
 mkdir -p target/extrema
-cargo test --locked --offline -p makoto-learn --lib extrema::series::multiscale
-cargo bench --locked --offline -p makoto-learn --bench extrema_cross_domain -- --strides > target/extrema/strides.csv
+work=$(mktemp -d)
+sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/cross_domain" cross_domain
+"$work/cross_domain" crates/makoto-learn/examples/extrema/data --strides > target/extrema/strides.csv
 python3 -B crates/makoto-learn/examples/extrema/cross_domain.py --strides < target/extrema/strides.csv > target/extrema/strides-summary.csv
 ```
 
-The [benchmark](../crates/makoto-learn/benches/extrema_cross_domain.rs)
+The [benchmark](../selfhost/learn/extrema/cross_domain.mkt)
 checks read counts and uniqueness on every search. Its 14,238 rows cover
 1,438,038 test searches. Each row records training IDs, the chosen schedule,
 mean absolute and normalized errors, exact and 1% tail hit rates and timing.
@@ -190,7 +192,8 @@ checks split membership, schedules, budgets and coverage. In both files,
 `seismic` pools the `us` and `nz` events. Negative differences favor the
 listed method. Win counts pair IDs with a tie tolerance of 1e-8 percentage points.
 
-In the [Rust API](../crates/makoto-learn/src/extrema/series/multiscale.rs),
+Add `max` or `min` before `--strides` to run one direction. In the
+[Rust API](../crates/makoto-learn/src/extrema/series/multiscale.rs), still to be ported,
 `TrainingGroup::measure_rows_up_to` scores all the candidates once.
 `RowModel::fit` uses that full table and `RowModel::fit_up_to` restricts
 the fit to a smaller limit. `RowModel::fixed_stride` requires no training.

@@ -30,6 +30,7 @@ independent reference before deleting the implementation that supplied it.
 | Norito `public_string_abi.rs` | [Public writer](../examples/norito/conformance/public_string_abi.mkt) and [ABI hooks](../examples/norito/conformance/writer_api.mkt) | 7,044 exact rows per image, 14,088 successful writes, 7,044 short buffers and 14 mutation controls |
 | Norito `public_prevalidated.rs` and `fixed_prevalidated.rs` | [Shared timing driver](../examples/norito/benchmark/prevalidated.mkt) and [measurement verifier](../formal/native/release/prepared_timings/src/main.mkt) | 3,042 archived samples matched on order, capacity, length, operations and guard sum. Both report formats verified against the archived image |
 | Learn example `minimize.rs`, `ranges.rs` and `landscapes.rs` | [Benchmark](../crates/makoto-learn/examples/minimize.mkt), [solver](../selfhost/learn/minimize.mkt) and [previous policy](../examples/learn-minimize/scaling/regions/previous.mkt) | Both policies match their own 14,976 integer rows, 9,344 landscape rows through column 12 and 3,666 timed case identities and call counts |
+| Learn example `minimize_big.rs`, `families.rs` and `legacy.rs` | [Benchmark](../crates/makoto-learn/examples/minimize_big.mkt), [16 families](../crates/makoto-learn/examples/minimize_big/families.mkt), [previous search](../crates/makoto-learn/examples/minimize_big/legacy.mkt) and [current search](../selfhost/learn/big/joint.mkt) | All six methods checked against archived results. See [coverage and commands](#arbitrary-precision-benchmark) |
 | Learn `regions/timing.rs` | [Paired timer](../examples/learn-minimize/scaling/regions/timing.mkt) | 3,402 cases match on version, order, workload and calls. Wall, thread CPU and objective replay times are measured anew |
 | Learn `reconsider/path.rs` | [Comparator](../examples/learn-minimize/scaling/reconsider/path.mkt) and [trace reader](../examples/learn-minimize/scaling/reconsider/traces.mkt) | Six reference digests cover 41,600 rows. All 46 changed paths and 12 unchanged controls matched the archived cost hashes and first differing calls |
 | Learn `bend8/isolate.rs` | [Timed replay](../examples/learn-minimize/scaling/bend8/isolate.mkt) and [scheduler](../examples/learn-minimize/scaling/studies/layout.mkt) | Two isolated reports, all six archived load orders and live 1,440-group and 8,640-group runs |
@@ -38,6 +39,11 @@ independent reference before deleting the implementation that supplied it.
 | Learn `plateau/target.rs` | [Makoto callback](../examples/learn-minimize/scaling/coco/solver.mkt), [target scheduler and verifier](../examples/learn-minimize/scaling/timing/src/main.mkt) | Live first hits, budget misses, Q48 ceilings and alternating order matched all 98 cases in 16 studies. All 32 archived reports matched byte for byte. |
 | Learn `recovery/bridge.rs` | [Grid callback](../examples/learn-minimize/scaling/coco/solver.mkt) and [independent caller](../examples/learn-minimize/scaling/coco/abi.mkt) | Integer and binary64 coordinates at four widths, exact signed Q48 limits, rejected measurements, and live regional pairs on both callback paths |
 | Learn `scaling/bridge.rs` | [Makoto box callback](../examples/learn-minimize/scaling/coco/solver.mkt), [solver policies](../selfhost/learn/schedule.mkt) and [trace reader](../examples/learn-minimize/scaling/trace/src/main.mkt) | Six-solver run, 164 archived comparisons, 519 screening rows, 552 pilot runs and wrong-policy rejection |
+| Learn `radial_cover.rs` and `radial_first.rs` | [Ring cover](../selfhost/learn/radial/cover.mkt) and [first probe ranking](../selfhost/learn/radial/first.mkt) | All 741 plan integers and both 4,096-entry probe orders match the tables the Rust library embeds. The [check](../selfhost/learn/radial/check.sh) regenerates all three and refuses ten invalid command lines |
+| Learn example `radial.rs` and `radial/fresh.rs` | [Panels](../selfhost/learn/radial/panel.mkt), [sampler](../selfhost/learn/radial/probe.mkt), [audit](../selfhost/learn/radial/audit.mkt) and [earlier conic sampler](../selfhost/learn/radial/conic.mkt) | Published probe paths, holdout and fresh panels match. All 1,815 rows and 1,632 probes of the small panel match an independent brute-force reference. The library still serves Kamotsu |
+| Learn `extrema.rs`, `extrema_transits.rs`, `extrema_search.rs`, `extrema_windows.rs` and their shared `recordings.rs` | [Search panel](../selfhost/learn/extrema/panel.mkt), [transits](../selfhost/learn/extrema/transits.mkt), [policy](../selfhost/learn/extrema/policies.mkt) and [window](../selfhost/learn/extrema/windows.mkt) benchmarks | The published 65-trial table and both bounded call counts match. The panel, transit report and 20,480 exported counts match an independent exact calculation. The [check](../selfhost/learn/extrema/check.sh) repeats every comparison except that calculation |
+| Learn `extrema_open.rs`, its benchmark of the same name and `open_data.rs` | [Held-out thresholds](../selfhost/learn/extrema/open.mkt), [policy benchmark](../selfhost/learn/extrema/open_policies.mkt) and [strict reader](../selfhost/learn/extrema/recorded.mkt) | All 252 benchmark rows match an independent binary64 reference on 14 columns. The published recovery rates, training cutoff, hit counts and 51 of 54 comparisons match. Malformed recordings are refused |
+| Learn benchmarks `extrema_transfer.rs`, `extrema_multiscale.rs`, `extrema_earthquakes.rs`, `extrema_cross_domain.rs`, their `search.rs` and the transfer test | [Transfer](../selfhost/learn/extrema/transfer.mkt), [multiscale](../selfhost/learn/extrema/multiscale.mkt), [earthquakes](../selfhost/learn/extrema/earthquakes.mkt) and [cross-domain](../selfhost/learn/extrema/cross_domain.mkt) studies with [region](../selfhost/learn/extrema/region.mkt), [lag](../selfhost/learn/extrema/lag.mkt) and [staged](../selfhost/learn/extrema/staged.mkt) models | Every published table matches across 34,644 rows, and the separate report scripts accept them all. The [check](../selfhost/learn/extrema/studies-check.sh) repeats the averages and refuses mixed folds. The pilot and online studies still use Rust |
 
 Both standalone conformance workspaces, the service manifest template
 and their lockfiles were removed.
@@ -377,14 +383,131 @@ The [report reader](../examples/learn-minimize/scaling/big/report/src/main.mkt)
 now builds from the seed. Run
 `sh examples/learn-minimize/scaling/big/report/check.sh` to compare the
 published tables for 18,648 trials, 7,104 guides and 1,872 pool runs byte
-for byte and exercise seven invalid inputs. This checks the reader.
-The solver and the independent earlier search still require a port.
+for byte and exercise seven invalid inputs.
+
+The [fitted-guide summary](../examples/learn-minimize/scaling/fitted.sh)
+also builds from the seed with `--summary`. Its [checks](../examples/learn-minimize/scaling/big/fitted_summary/check.sh)
+reproduced the 4,554-byte Markdown report for 1,728 archived rows in
+both input orders and rejected 13 malformed files, with and without
+sanitizers. Live fitting still builds a checked package with Kamotsu.
+
+The [launcher](../examples/learn-minimize/scaling/minimize_big.sh) builds
+the [planner](../crates/makoto-learn/examples/minimize_big/plan.mkt) and
+trial worker from the same seed. Run the module tests, live comparisons,
+trace, summary and refusal checks from the repository root.
+
+```sh
+PATH=/usr/bin:/bin sh examples/learn-minimize/scaling/big/check.sh
+```
+
+The reader and launcher checks passed in a staging directory containing
+only the Makoto sources, scripts and archives, with the pinned seed
+supplied through `MAKOTO_SEED`. The worker and planner unit tests also
+passed with AddressSanitizer and UndefinedBehaviorSanitizer enabled.
+
+During the port, all 12 non-timing fields matched for these live runs.
+
+| Archive | Cases compared | Rows |
+| --- | --- | ---: |
+| Trials, random | All widths through 4,096 bits | 5,328 |
+| Trials, previous | All widths through 256 bits, plus every family at 16,384 bits in two dimensions for case zero | 3,568 |
+| Trials, current | All 8-bit cases, plus quadratic, distance, asymmetric and rotated at 16,384 bits in two dimensions for case two | 892 |
+| Guides | All four methods at 64 bits in one and two dimensions for case zero, and at 1,024 bits in three dimensions for case two | 168 |
+| Pools | All three methods on the full grid | 1,872 |
+
+The [archive check](../examples/learn-minimize/scaling/big/archive.sh)
+also validates grid membership, uniqueness and the 1,776 shared model
+results offline. A full live rerun of trials and guides remains outstanding.
+Use `JOBS=1 sh examples/learn-minimize/scaling/big/archive.sh --full`
+to rerun all three grids. The [benchmark instructions](learn-minimize.md#reproduce-these-tables)
+also cover checking an existing CSV. The example had no exclusive build
+dependencies. The library still uses `num-bigint` and `num-traits`.
+
+The [box replay checks](../selfhost/learn/big/replay.mkt) use a second
+[objective module](../selfhost/learn/big/replay_score.mkt). They reproduce
+the same 150 observations after six different interruptions, reuse valid
+rows after changing a bound and reject malformed histories before measuring.
+The same suite exercises failed measurements, guide refusals and counts,
+and the distinction between a target, a floor and an exhausted box.
+Run it with the launcher checks above or [on its own](learn-minimize.md#checking-resumed-box-searches).
+
+The worker now calls the [candidate driver](../selfhost/learn/big/candidates.mkt).
+All 1,872 live pool rows again matched the archive in the 12 non-timing
+fields. The [replay tests](../selfhost/learn/big/candidate_tests.mkt)
+check original indices, ties, interrupted runs, guide accounting, stop
+reasons and failed or mismatched measurements.
+
+The [standalone inspector](../examples/learn-minimize/inspect.sh) reads
+saved searches without loading a package. The [fixture checks](../examples/learn-minimize/scaling/big/inspect-check.sh)
+compare text and JSON, check that the file is unchanged and require a
+diagnostic for malformed input. The legacy [trace module](../crates/kamotsu/src/commands/learn/minimize/trace.rs)
+still serves Kamotsu's integrated inspection, recording and resume paths.
+
+The [saved-search module](../selfhost/learn/big/saved.mkt) checks the
+current identity, type ranges, pool description and candidate coordinates
+before returning prior measurements. Its [tests](../selfhost/learn/big/saved_tests.mkt)
+exercise changes of bounds, retained and excluded rows, a failed or
+changed best measurement and replay through both solvers. They supply
+the current identity and type ranges directly. The replay suite and the
+inspector fixtures, including 60 refusal cases, also passed with
+AddressSanitizer and UndefinedBehaviorSanitizer.
+
+The [self-hosted search](../examples/learn-minimize/search.sh) runs
+seven linked objectives through the [session](../selfhost/learn/big/session.mkt)
+and [recorder](../selfhost/learn/big/recorder.mkt). The [wire fixtures](../selfhost/learn/big/recorder_tests.mkt)
+cover empty and partial histories, excluded rows, ties, both pool formats
+and a 5,000-bit shift. The [live tests](../examples/learn-minimize/scaling/big/checkpoint-check.sh)
+matched 3 + 9 box evaluations and 2 + 2 + 1 candidate evaluations byte
+for byte against uninterrupted runs. They also exercised changed bounds,
+altered histories, competing first writers, a failed staged write, private
+modes and link refusals. Both suites passed with AddressSanitizer and
+UndefinedBehaviorSanitizer. An isolated build with the pinned seed, Makoto
+sources, shell scripts and the POSIX header passed the live checks. Its
+12-call checkpoint matched the checkout's resumed 4 + 8 run byte for byte.
+See [reproduction instructions](learn-minimize.md#checking-live-checkpoints).
+
+The [scalar argument reader](../selfhost/learn/big/exact.mkt) handles
+boolean inputs, all 11 machine integer types and both arbitrary-precision
+types. The [live checks](../examples/learn-minimize/scaling/big/typed-check.sh)
+cover `calibration::alignment`, `calibration::level`, `cost::distance`
+and `cost::loss`. They exercise type limits, open endpoints, pool indices,
+spans, missed targets, resume and altered identities. They passed with
+AddressSanitizer and UndefinedBehaviorSanitizer and in a staging directory
+without Rust or Cargo files. Resuming `cost::loss` checkpoints from the
+self-hosted runner at `eaccafb5` matched its uninterrupted runs byte for
+byte for both a 12-call box and a five-row pool. The linked examples use
+the arbitrary-precision solver throughout. Its three calls to reach the
+`u128` setpoint differ from the package command's four fixed-width calls.
+
+The [layout tool](../selfhost/learn/big/layout.mkt) checks companions,
+resolves declarations and generates [Makoto calls](../selfhost/learn/big/shape.mkt)
+from the same frozen modules that the seed compiles. The [aggregate checks](../examples/learn-minimize/scaling/big/aggregate-check.sh)
+exercise a Copy record (`meter::score`), a shared array (`pixels::opaque`)
+and an array passed by value (`codec::decode`). Their checkpoints retain
+the original parameter types. The [layout tests](../examples/learn-minimize/scaling/big/layout/check.sh)
+reject seven bad selections and 23 altered inputs. The [compiled tests](../examples/learn-minimize/scaling/big/layout/checks.mkt)
+exercise a nested shared record and the 256-coordinate limit. The layout,
+search and checkpoint tests passed under AddressSanitizer and
+UndefinedBehaviorSanitizer. All seven objectives also ran in isolation
+without Rust sources or Cargo files. The [codec check](../selfhost/codec-test.sh)
+passed independently on all 65,536 words.
+The linked runner still needs public, self-contained modules with
+specifications. The seed cannot yet compile shared scalar parameters
+or every fixed array element type supported by the package command.
+
+The [checkpoint writer](../selfhost/learn/big/checkpoint.mkt) pins the
+parent directory and checks its output before publication. The pinned
+seed lacks directory-relative operations, so this build alone uses a
+[POSIX binding](../selfhost/learn/big/posix.h) for five calls. The
+[binder](../selfhost/learn/big/bind.sh) requires each signature exactly
+once. The example's source digest is distinct from Kamotsu's checked
+model identity. Its runs cannot qualify a package release.
 
 ## Remaining inventory
 
-Starting from 1,236 Rust sources, 35 removals and two new formal
-observers leave 1,203. The inline map reference is separate from this
-file count. The merge at `d7023caf` brought in
+Starting from 1,236 Rust sources, 56 verified removals and two new formal
+observers leave 1,182 to retire. The inline map reference is separate
+from this file count. The merge at `d7023caf` brought in
 `validator_nested.rs` and `validator_service.rs` under `formal/lean/audit/S1`.
 There are also 57 Rust templates and fragments, including the two
 `.rs.txt` files used by the stream emitter. Counts include non-ignored
@@ -392,7 +515,7 @@ untracked files and exclude deleted paths and ignored build artifacts.
 
 | Directory | `.rs` | `.rs.in`, `.rs.inc`, `.rs.txt` | Callers to migrate |
 | --- | ---: | ---: | --- |
-| `crates/` | 1,089 | 10 | Compiler, package commands, proof tools, tests, benchmarks and emitters |
+| `crates/` | 1,068 | 10 | Compiler, package commands, proof tools, tests, benchmarks and emitters |
 | `formal/` | 76 | 47 | Lean observers, search tools and platform qualification |
 | `libraries/` | 38 | 0 | Host caller and configuration studies |
 | `examples/` | 0 | 0 | Archived policy patches and separate Kamotsu report launchers remain |
@@ -424,14 +547,21 @@ done | awk -F/ '
 
 ## Next ports and completion criteria
 
-1. Port the [arbitrary-precision Learn benchmark](../crates/makoto-learn/examples/minimize_big.rs),
-   its family generator and its independent previous search. The
-   [documented commands](learn-minimize.md) still invoke the Cargo example.
-   Start with the seeded quadratic random trial at 8 bits, one input and
-   case zero. Compare the first 12 columns against the trials, guides and
-   pool archives for all methods before removing the example. The
-   [library search](../crates/makoto-learn/src/minimize/big.rs)
-   has separate callers.
+1. Port [sequence candidates](../crates/kamotsu/src/commands/learn/dynamic/sequence.rs)
+   for [`samples::energy`](../examples/learn-shapes/src/samples.mkt).
+   Keep the original rows and indices for calls and replay, including
+   distinct rows with the same features. Connect the other encoders,
+   [guides](../crates/kamotsu/src/commands/learn/minimize/guide.rs), checked
+   package layouts and checked model identity to the
+   [session](../selfhost/learn/big/session.mkt).
+   The [Kamotsu command](../crates/kamotsu/src/commands/learn/minimize.rs)
+   still uses the [legacy layout](../crates/kamotsu/src/commands/learn/shape.rs),
+   [conversions](../crates/kamotsu/src/commands/learn/minimize/exact.rs),
+   [session](../crates/kamotsu/src/commands/learn/minimize/session.rs),
+   [trace reader and writer](../crates/kamotsu/src/commands/learn/minimize/trace.rs)
+   and [Rust library](../crates/makoto-learn/src/minimize/big.rs). Compare
+   the [command tests](../crates/kamotsu/tests/learn/minimize.rs), diagnostics
+   and reports before switching those callers and retiring the library.
 2. Retire standalone example drivers, service comparisons and host studies.
    Keep independent oracles for results, errors and wire formats. Replace
    each caller and remove its build inputs with the corresponding port.

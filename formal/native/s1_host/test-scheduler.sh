@@ -5,7 +5,8 @@ pkg=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 . "$pkg/scheduler.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cd "$tmp"
+# Compare physical paths, as scheduler_echo does when loading its parents.
+cd -P "$tmp"
 job=$PWD/job tree=$PWD/tree here=$PWD/source
 before=$job/before after=$job/after row_syntax=$job/EchoRowSyntax.lean
 records=$PWD/records contracts=$PWD/contracts worker_tree=$PWD/workers setup=$PWD/setup

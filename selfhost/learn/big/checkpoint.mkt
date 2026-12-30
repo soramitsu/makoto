@@ -1,0 +1,175 @@
+// Pin the output directory for the whole session. Each publication is a
+// complete sibling file. Only a resumed or previously published file may
+// be replaced, and only while its name still identifies the same inode.
+use recorder::Recorder;
+use std::little_endian::load64;
+use std::bytes::equal;
+
+pub struct Output {
+    dir: i64,
+    name: Vec<u8>,
+    present: bool,
+    device: u64,
+    inode: u64,
+    written: i64,
+    cost: i64,
+}
+
+pub fn closed() -> Output uses alloc {
+    Output { dir: -1, name: vec_new(), present: false, device: 0, inode: 0, written: 0, cost: 0 }
+}
+
+fn split(path: &[u8]) -> usize {
+    let mut i = path.len();
+    while i > 0 && path[i-1] != 47 { i -= 1; }
+    i
+}
+
+fn parent(path: &[u8], offset: usize) -> i64 uses fs {
+    if offset == 0 { return os_open(b".",1,2); }
+    os_open(&path,offset,2)
+}
+
+fn same_parent(dir: i64, path: &[u8], offset: usize) -> bool uses fs {
+    let other = parent(&path,offset);
+    if other < 0 { return false; }
+    let mut a = [0u8;64];
+    let mut b = [0u8;64];
+    let ok = os_file_stat(dir,&mut a) == 64 && os_file_stat(other,&mut b) == 64;
+    os_close(other) == 0 && ok && equal(&a[40..56],&b[40..56])
+}
+
+fn regular(info: &[u8]) -> bool {
+    (load64(&info,0) & 0xf000) == 0x8000
+}
+
+fn prepare(dest: &mut Output, dir: i64, leaf: &[u8], resume: &[u8]) -> bool uses alloc, fs {
+    let mut info = [0u8;64];
+    let status = posix::status(dir,&leaf,&mut info);
+    if status != -2 {
+        if status != 64 || !regular(&info) { return false; }
+        let offset = split(&resume);
+        if !equal(&leaf,&resume[offset..resume.len()]) || !same_parent(dir,&resume,offset) { return false; }
+    }
+    if !std::bytes::append(&mut dest.name,&leaf) { return false; }
+    dest.dir = dir;
+    dest.present = status == 64;
+    dest.device = load64(&info,40);
+    dest.inode = load64(&info,48);
+    true
+}
+
+// Open before reading a history. An empty resume path authorizes creation
+// only. The caller must close a successful result on every exit.
+pub fn open(dest: &mut Output, path: &[u8], resume: &[u8]) -> bool uses alloc, fs {
+    let offset = split(&path);
+    if offset == path.len() || dest.dir >= 0 || dest.name.len() != 0 { return false; }
+    let dir = parent(&path,offset);
+    if dir < 0 { return false; }
+    if prepare(&mut dest,dir,&path[offset..path.len()],&resume) { return true; }
+    let ignored = os_close(dir);
+    false
+}
+
+pub fn close(dest: &mut Output) -> bool uses fs {
+    let dir = dest.dir;
+    dest.dir = -1;
+    os_close(dir) == 0
+}
+
+fn permission(dest: &Output) -> Option<u64> uses fs {
+    let mut info = [0u8;64];
+    let status = posix::status(dest.dir,&dest.name,&mut info);
+    if !dest.present {
+        if status == -2 { return Some(384u64); }
+        return None;
+    }
+    if status != 64 || !regular(&info) || load64(&info,40) != dest.device
+        || load64(&info,48) != dest.inode { return None; }
+    Some(load64(&info,0) & 438)
+}
+
+fn sibling(length: usize) -> Option<Vec<u8>> uses alloc, rand {
+    let mut random = [0u8;16];
+    if os_random(&mut random,16) != 0 { return None; }
+    let mut out = std::byte_writer::writer();
+    // Different lengths also exclude a case-insensitive match.
+    if length == 37 { std::byte_writer::put(&mut out,b".mkt2-"); }
+    else { std::byte_writer::put(&mut out,b".mkt-"); }
+    std::byte_writer::hex_bytes(&mut out,&random,false);
+    std::byte_writer::finish(out)
+}
+
+fn write_all(h: i64, data: &[u8]) -> bool uses fs {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let n = os_write(h,&data,offset,data.len()-offset);
+        if n <= 0 || n as usize > data.len()-offset { return false; }
+        offset += n as usize;
+    }
+    true
+}
+
+fn publish(dest: &mut Output, r: &Recorder) -> Option<()> uses alloc, fs, rand {
+    let dir = dest.dir;
+    let mode = permission(&dest)?;
+    for i in 0usize..64 {
+        let stage = sibling(dest.name.len())?;
+        let h = posix::create(dir,&stage,mode);
+        if h == -17 { continue; }
+        if h < 0 { return None; }
+        let mut info = [0u8;64];
+        let ok = os_file_stat(h,&mut info) == 64 && write_all(h,&r.head)
+            && write_all(h,&r.rows) && write_all(h,&r.tail);
+        let closed = os_close(h);
+        let mut named = [0u8;64];
+        if posix::status(dir,&stage,&mut named) != 64 || !equal(&info[40..56],&named[40..56]) {
+            return None;
+        }
+        let mut done = false;
+        if ok && closed == 0 && permission(&dest) == Some(mode) {
+            if dest.present { done = posix::replace(dir,&stage,&dest.name) == 0; }
+            else { done = posix::link(dir,&stage,&dest.name) == 0; }
+        }
+        let mut cleaned = true;
+        if !done || !dest.present { cleaned = posix::remove(dir,&stage) == 0; }
+        if !done { return None; }
+        dest.present = true;
+        dest.device = load64(&info,40);
+        dest.inode = load64(&info,48);
+        if !cleaned { return None; }
+        return Some(());
+    }
+    None
+}
+
+pub fn write(dest: &mut Output, r: &Recorder) -> bool uses alloc, fs, rand, time {
+    let start = os_steady_ns();
+    let ok = match publish(&mut dest,&r) { Some(_) => true, None => false, };
+    let stop = os_steady_ns();
+    dest.written = stop;
+    dest.cost = if start >= 0 && stop >= start { stop-start } else { 0i64 };
+    ok
+}
+
+// Avoid overflowing the clock when a previous write was expensive.
+fn due(written: i64, cost: i64, now: i64) -> bool {
+    if written < 0 || now < written { return false; }
+    let elapsed = now-written;
+    elapsed >= 1000000000 && elapsed/20 >= cost
+}
+
+// A transient failure should not discard a long search. Initial and
+// final writes (including after an objective failure) must be checked.
+pub fn checkpoint(dest: &mut Output, r: &Recorder) uses alloc, fs, rand, time {
+    if due(dest.written,dest.cost,os_steady_ns()) {
+        let saved = write(&mut dest,&r);
+    }
+}
+
+#[test]
+fn intervals_allow_for_the_previous_write_time() {
+    assert !due(7,0,1000000006) && due(7,0,1000000007);
+    assert !due(300,60000000,1200000299) && due(300,60000000,1200000300);
+    assert !due(100,0,99) && !due(0,i64::MAX,i64::MAX) && !due(-1,0,1000000000);
+}

@@ -1,0 +1,129 @@
+// Offline inspection reads a saved history without running a teacher.
+mod observations;
+mod inspect_output;
+
+use observations::Issue;
+use std::bytes::equal;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+const LIMIT: usize = 1073741824;
+const READ: usize = 13;
+const LARGE: usize = 14;
+
+fn message(path: &[u8], issue: &Issue, json: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = std::byte_writer::writer();
+    if json { put(&mut out,&path); }
+    else { inspect_output::visible(&mut out,&path)?; }
+    put(&mut out,b": ");
+    if issue.row != usize::MAX {
+        if issue.outside { put(&mut out,b"outside_domain row "); }
+        else { put(&mut out,b"observations row "); }
+        number(&mut out,issue.row as u64);
+        put(&mut out,b": ");
+    }
+    let code = issue.reason;
+    if code == READ { put(&mut out,b"cannot read saved search"); }
+    else if code == LARGE { put(&mut out,b"exceeds 1 GiB"); }
+    else if code == observations::SCHEMA { put(&mut out,b"expected the schema makoto.learn.observations.v1"); }
+    else if code == observations::IDENTITY { put(&mut out,b"invalid item, types, teacher model or guide"); }
+    else if code == observations::DOMAIN { put(&mut out,b"invalid saved domain"); }
+    else if code == observations::ROWS { put(&mut out,b"expected observations and outside_domain arrays"); }
+    else if code == observations::ROW { put(&mut out,b"the row does not match the kind of domain"); }
+    else if code == observations::VALUE { put(&mut out,b"the value needs a plain decimal string"); }
+    else if code == observations::INPUT { put(&mut out,b"the input needs plain decimal strings"); }
+    else if code == observations::INDEX { put(&mut out,b"expected a nonnegative integer index in the pool"); }
+    else if code == observations::ARITY { put(&mut out,b"wrong number of coordinates"); }
+    else if code == observations::SIDE {
+        if issue.outside { put(&mut out,b"the input is inside the saved domain"); }
+        else { put(&mut out,b"the input is outside the saved domain"); }
+    } else if code == observations::REPEATED { put(&mut out,b"the input was already measured in an earlier row"); }
+    else if code == observations::UNKNOWN { put(&mut out,b"unknown field in saved search"); }
+    else { put(&mut out,b"not a saved search"); }
+    std::byte_writer::finish(out)
+}
+
+fn refuse(path: &[u8], issue: &Issue, json: bool) -> u8 uses alloc, io {
+    let msg = match message(&path,&issue,json) {
+        Some(text) => text,
+        None => { eprint_bytes(b"cannot format saved search error\n"); return 1; },
+    };
+    if json {
+        let encoded = match std::json_string::encode(&msg) {
+            Some(text) => text,
+            None => { eprint_bytes(b"cannot encode saved search error\n"); return 1; },
+        };
+        print_bytes(b"{\"code\":\"K0603\",\"kind\":\"diagnostic\",\"labels\":[],\"location\":null,\"message\":");
+        print_bytes(&encoded);
+        print_bytes(b",\"notes\":[],\"schema\":\"makoto.kamotsu.message.v0\",\"severity\":\"error\"}\n");
+    } else {
+        eprint_bytes(b"error[K0603]: ");
+        eprint_bytes(&msg);
+        eprint_bytes(b"\n");
+    }
+    1
+}
+
+fn inspect(path: &[u8], json: bool) -> u8 uses alloc, fs, io {
+    let mut issue = Issue { reason: 0, row: usize::MAX, outside: false };
+    let data = match std::fs::read(&path,LIMIT) {
+        Ok(text) => text,
+        Err(e) => {
+            issue.reason = if e == -27 { LARGE } else { READ };
+            return refuse(&path,&issue,json);
+        },
+    };
+    let doc = match std::json_object::checked(&data) {
+        Some(text) => text,
+        None => { return refuse(&path,&issue,json); },
+    };
+    let best = match observations::validate(&doc,&mut issue) {
+        Some(i) => i,
+        None => { return refuse(&path,&issue,json); },
+    };
+    if !inspect_output::render(&doc,best,json) {
+        issue.reason = 0;
+        return refuse(&path,&issue,json);
+    }
+    0
+}
+
+fn flag(i: usize, wanted: &[u8]) -> bool uses env {
+    let mut buf = [0u8;32];
+    let n = os_arg(i,&mut buf);
+    n > 0 && equal(&buf[0..n as usize],&wanted)
+}
+
+fn command() -> Option<u8> uses env, alloc, fs, io {
+    let mut i = 1usize;
+    let mut learn = false;
+    let mut file = 0usize;
+    let mut format = false;
+    let mut json = false;
+    let mut extra = [0u8;1];
+    while i <= 6 {
+        if os_arg(i,&mut extra) == -2 { break; }
+        if !learn && flag(i,b"learn") { learn = true; }
+        else if learn && file == 0 && flag(i,b"--inspect") { i += 1; file = i; }
+        else if !format && flag(i,b"--json") { format = true; json = true; }
+        else if !format && flag(i,b"--message-format") {
+            i += 1;
+            format = true;
+            json = flag(i,b"json");
+            if !json && !flag(i,b"human") { return None; }
+        } else { return None; }
+        i += 1;
+    }
+    if file == 0 || os_arg(i,&mut extra) != -2 { return None; }
+    let mut path = [0u8;4096];
+    let n = os_arg(file,&mut path);
+    if n <= 0 { return None; }
+    Some(inspect(&path[0..n as usize],json))
+}
+
+fn main() -> u8 uses env, alloc, fs, io {
+    match command() {
+        Some(code) => code,
+        None => { eprint_bytes(b"usage: learn --inspect FILE [--json | --message-format human|json]\n"); 2 },
+    }
+}

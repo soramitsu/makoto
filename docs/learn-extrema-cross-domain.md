@@ -1,6 +1,6 @@
 # Does multiscale search transfer across scientific domains?
 
-The [benchmark](../crates/makoto-learn/benches/extrema_cross_domain.rs)
+The [benchmark](../selfhost/learn/extrema/cross_domain.mkt)
 learns a search schedule from two fields and applies it to a third
 without fitting on any recording in that field. Each comparison uses
 the same test recordings, read budgets, search directions and seeds.
@@ -109,9 +109,9 @@ This compares the available training sets, without controlling their sizes.
   exploration without replacement. It uses the rest to visit unread
   neighbors of the strongest readings.
 * **Other two domains** (`cross`) selects one schedule per target field,
-  direction and budget. For each candidate,
-  [`TrainingGroup::mean`](../crates/makoto-learn/src/extrema/series/multiscale.rs)
-  averages normalized losses within each source field. Each field gets
+  direction and budget. For each candidate, the
+  [staged search](../selfhost/learn/extrema/staged.mkt) averages
+  normalized losses within each source field. Each field gets
   half the total weight. Each event has one vote after averaging stations.
   The resulting schedule stays fixed across all recordings of the target
   field, including both earthquake networks.
@@ -124,13 +124,13 @@ This compares the available training sets, without controlling their sizes.
   recordings and jumps in retained rows for Kepler. This additional
   control separates the choice of units from the training source.
 
-The main comparison uses [`RowModel`](../crates/makoto-learn/src/extrema/series/multiscale.rs).
-Its 35 schedules combine 1, 2, 4, 6 or 7 eighths of the budget for uniform
-exploration with an initial stride of 1, 2, 4, 8, 16, 32 or 64 samples.
-It divides the stride by four, rounding down to at least one, and
-reconsiders all measured values at each finer scale. The search sees
-only the recording length and requested values. The test recordings'
-exhaustive optima and ranges are used solely for scoring.
+The main comparison counts strides in rows. Its 35 schedules combine 1,
+2, 4, 6 or 7 eighths of the budget for uniform exploration with an
+initial stride of 1, 2, 4, 8, 16, 32 or 64 samples. It divides the
+stride by four, rounding down to at least one, and reconsiders all
+measured values at each finer scale. The search sees only the recording
+length and requested values. The test recordings' exhaustive optima and
+ranges are used solely for scoring.
 
 The earlier settings gave mean errors of 2.278% for stars, 7.302% for
 EEG and 5.043% for earthquakes. For USGS recordings at 200 Hz, the time
@@ -142,16 +142,19 @@ settings would conflate this difference with transfer.
 
 ## Reproduction and checks
 
-From the repository root, with Rust and Python 3, run
+From the repository root with a [bootstrapped seed](../selfhost/README.md#start-without-rust)
+and Python 3, run
 
 ```sh
 for folder in astronomy/cohort neuroscience/cohort seismology/events seismology/geonet
 do
     python3 -B "crates/makoto-learn/examples/extrema/data/$folder/refresh.py" --check || exit 1
 done
-cargo test --locked --offline -p makoto-learn --lib extrema::series::multiscale
 mkdir -p target/extrema
-cargo bench --locked --offline -p makoto-learn --bench extrema_cross_domain > target/extrema/cross-domain.csv
+work=$(mktemp -d)
+sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/cross_domain" cross_domain
+"$work/cross_domain" crates/makoto-learn/examples/extrema/data > target/extrema/cross-domain.csv
+sh selfhost/learn/extrema/studies-check.sh target/selfhost/makoto-seed
 python3 -B crates/makoto-learn/examples/extrema/cross_domain.py < target/extrema/cross-domain.csv > target/extrema/cross-domain-summary.csv
 ```
 
@@ -160,8 +163,8 @@ seeds 0–100 on each test trace, totaling 273,912 searches. Repeated
 seeds measure variation within a recording. They do not add independent
 stars, participants or earthquakes. The benchmark checks every read
 for uniqueness and verifies the budget. The raw CSV includes training
-IDs, schedules, native gaps and exact and 1% tail hit rates. Timings
-include observer costs and six concurrent jobs.
+IDs, schedules, native gaps and exact and 1% tail hit rates. Timings cover
+the search alone, over values ranked in advance.
 
 The [report script](../crates/makoto-learn/examples/extrema/cross_domain.py)
 independently reconstructs the expected training sets from the data
