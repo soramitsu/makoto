@@ -1,4 +1,5 @@
 import HostSharedRoot
+import HostTlsRelease
 
 /-! Every decoded TLS body satisfies its source contract on the
     admitted host machine. The entry can call either serve or upgrade. -/
@@ -35,17 +36,20 @@ theorem checks [Meaning] {b : Raw.Budget} {obs : Machine.Obs} {input : Calls.Ora
   obtain ⟨⟨upgrade,serve⟩,chain,time⟩ := test
   have cost : allowance 1692 code = 243792 := by rw [allowance,time]
   rw [← cost]
-  apply Shared.rootChecks main.selected main.fn agree chain
-    (fun _ => main.initial main.entry.1 main.entry.2) seven eight
+  obtain ⟨helper,checked⟩ := Reader.fromTls bundle.tls six decl ready
+  apply Shared.rootChecks (a := a) (z := z) (g := u) (h := v) main.selected main.fn agree chain
+    (fun _ => main.initial main.entry.1 main.entry.2)
+    ⟨seven.fn,seven.ordinary,seven.body,seven.params,seven.socket,seven.mode,seven.slice⟩
+    ⟨eight.fn,eight.ordinary,eight.body,eight.params,eight.mode⟩
   · rw [allowance,short]; decide
   · rw [allowance,long]; decide
   intro H I
   obtain ⟨U,first,start⟩ := Shared.build (H := H) (I := I) (entry := f) (root := ⟨f,[]⟩)
     (Q := Sequence.promises [] p f) main.selected (by simp) (by simp) seven.fn
-    (by simp [seven.params]) agree upgrade seven.initial bundle.tls six decl ready depth
+    (by simp [seven.params]) agree upgrade seven.initial helper checked depth
   obtain ⟨V,second,begin⟩ := Shared.build (H := H) (I := I) (entry := f) (root := ⟨f,[]⟩)
     (Q := Sequence.promises [] p f) main.selected (by simp) (by simp) eight.fn
-    (by simp [eight.params]) agree serve eight.initial bundle.tls six decl ready depth
+    (by simp [eight.params]) agree serve eight.initial helper checked depth
   exact ⟨U,V,first,second,start,begin⟩
 
 theorem entry [base : Meaning] (bundle : TlsCalls.Release p)

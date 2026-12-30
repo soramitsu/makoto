@@ -62,16 +62,16 @@ theorem root (ordered : ∀ m, Raw.Full.Goal.Follows p m → @Ordered m p t)
       (fun _ prep => Wrapper.initialPending made block caller good pre prep)
       fn plain params body' (child eqs obs agree b depth)
 
-theorem uniform [m : Meaning] (law : Raw.Full.Goal.Follows p m)
-    (ordered : ∀ model, Raw.Full.Goal.Follows p model → @Ordered model p t)
-    (ok : inspect p i rest = true) : EchoReserve.Uniform p i := by
-  simp only [inspect,Bool.and_eq_true,Option.any_eq_true] at ok
-  obtain ⟨⟨selected,closed⟩,f,idx,⟨independent,test⟩,code,block,scan,routed⟩ := ok
-  obtain ⟨cost,proof⟩ := root ordered selected idx block test routed
+theorem checkedUniform [m : Meaning] {depth cost : Nat}
+    (law : Raw.Full.Goal.Follows p m) (selected : selection p (i::rest) = true)
+    (closed : HostQuestions.Fixed.closedTable p = true) (idx : p.fns[i]? = some f)
+    (independent : EchoReserve.contracts f = true) (block : f.body = some code)
+    (scan : Ceiling.scan p 96 depth code = true) (proof : Checked p (i::rest) i f code cost) :
+    EchoReserve.Uniform p i := by
   intro other fn args good req
   rw [idx] at fn
   cases fn
-  refine ⟨rest.length+1,cost,fun input obs w b depth limit fuel enough => ?_⟩
+  refine ⟨depth+1,cost,fun input obs w b depth limit fuel enough => ?_⟩
   have eqs := HostQuestions.Fixed.extendFollows obs closed law
   have agree := HostQuestions.Fixed.extendAgrees p obs m
   have checks := @proof (HostQuestions.Fixed.extend p obs m) eqs obs agree args good
@@ -82,6 +82,14 @@ theorem uniform [m : Meaning] (law : Raw.Full.Goal.Follows p m)
       obtain ⟨room,steps,ticks⟩ := enough must
       exact ⟨⟨96,larger (by omega) scan⟩,steps,ticks⟩))
   exact Wrapper.consequence idx run (fun _ _ _ _ h => EchoReserve.post independent h)
+
+theorem uniform [m : Meaning] (law : Raw.Full.Goal.Follows p m)
+    (ordered : ∀ model, Raw.Full.Goal.Follows p model → @Ordered model p t)
+    (ok : inspect p i rest = true) : EchoReserve.Uniform p i := by
+  simp only [inspect,Bool.and_eq_true,Option.any_eq_true] at ok
+  obtain ⟨⟨selected,closed⟩,f,idx,⟨independent,test⟩,code,block,scan,routed⟩ := ok
+  obtain ⟨cost,proof⟩ := root ordered selected idx block test routed
+  exact checkedUniform law selected closed idx independent block scan proof
 
 theorem allocation [m : Meaning] (law : Raw.Full.Goal.Follows p m)
     (decl : HostReserve.Bridge.declarations p = true)

@@ -13,8 +13,26 @@ variable [Meaning] {p : Schema.Program} {g entry : Func} {c : Raw.Config Window}
   {I : Continue Window} {Q : Machine.Goal Window} {slots : List Nat}
   {root : Origin} {obs : Machine.Obs}
 
+/-- Only the checked proof under the current interpretation is needed.
+    The proof can come from the ordered questions of any program. -/
+structure PairLeaf (p : Schema.Program) (f : Func) (code : Block)
+    (rows : List Obligation) : Prop where
+  fn : p.fns[5]? = some f
+  decl : Calls.declared p f = true
+  ordinary : f.intrinsic = none
+  params : f.params = [⟨0,.Value⟩,⟨1,.Value⟩]
+  finite : f.mayDiverge = false
+  body : f.body = some code
+  checked : Static.block p f code (Static.begin f) = some ⟨none,[]⟩
+  generated : Goal.goals p f = some rows
+  valid : Wrapper.AllGoals p rows
+  tree : valueTree code = true
+  cost : valueCost code ≤ 12
+
+def Helper (p : Schema.Program) := ∃ f code rows, PairLeaf p f code rows
+
 theorem step (selected : selection p slots = true) (idx : p.fns[6]? = some g)
-    (params : g.params = [⟨0,.Ref⟩,⟨1,.RefMut⟩]) (bundle : TlsRows.Bundle p)
+    (params : g.params = [⟨0,.Ref⟩,⟨1,.RefMut⟩]) (helper : Helper p)
     (agree : HostQuestions.Fixed.Agrees p obs)
     (inv : Inv slots.contains root p b c m)
     (here : Open p g I H c m) (fresh : spent machine b c = false) (rs : Machine.Tape obs) :
@@ -48,14 +66,14 @@ theorem step (selected : selection p slots = true) (idx : p.fns[6]? = some g)
     · rw [after]; exact model
     · rw [after]; exact .pair (by omega) (Nested.keptLen params lengths actual)
   | pair enough lengths =>
-    obtain ⟨f,body,rows,h⟩ := bundle.leaf
-    have leaf := h
+    obtain ⟨f,body,rows,leaf⟩ := helper
+    have cost := leaf.cost
     obtain ⟨y,found,after⟩ := unroll rest
     apply Nested.timedPairStep (views := l.views) (back := l.back) (outer := l.up::l.outer)
       (home := some l.dst) (depth := l.space) (input := l.input) (s := s)
       selected idx inv found leaf.fn leaf.decl leaf.ordinary leaf.params leaf.finite leaf.body
       leaf.checked leaf.generated leaf.valid (fun _ _ _ _ => treeBound p f _ leaf.tree)
-      (by rw [leaf.cost]; omega) fresh rs
+      (by omega) fresh rs
     intro a t z u read₀ read₁
     rw [rest] at left
     obtain ⟨pre,delivered⟩ := Wrapper.valuePair left leaf.fn leaf.ordinary leaf.params read₀ read₁
@@ -64,7 +82,6 @@ theorem step (selected : selection p slots = true) (idx : p.fns[6]? = some g)
     refine .inr ⟨l,deadline,views,keys,caller,y,k,out,rfl,rfl,?_,?_⟩
     · rw [after]; exact delivered v r out has post sent typed
     · rw [after]
-      rw [leaf.cost] at early
       exact .finish (by omega) (Nested.keptPair params lengths read₀ read₁ sent)
   | finish enough lengths =>
     apply Nested.lentReturn selected idx inv keys rest left lengths fresh rs

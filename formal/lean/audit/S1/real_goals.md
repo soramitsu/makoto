@@ -2215,8 +2215,44 @@ Files slots 6 and 7 and the 18 questions of Crypto slots 5, 6
 and 8. All five moved roots passed. For each root, truncating
 the path, making the first edge cyclic or removing a terminal
 parameter failed. Both residual lists are empty for Files and
-Crypto. The other packages retain five allocation duties and
-one parent task.
+Crypto.
+
+[The reader proof](HostFlowDynamicReader.lean) uses the ordered
+answers in the model of each observation. It checks a shared key
+and an exclusive output in slot 6, together with a two-value
+helper of cost at most 12 in slot 5. The helper runs while the
+output remains on loan. [The branching proof](HostFlowDynamicBranches.lean)
+checks two targets at slots 7 and 8, one of which also borrows a
+range. The larger child allowance covers either path. The existing
+TLS execution proof uses [the same loan transfer](HostReaderEnter.lean).
+
+The probe matched 85 further questions for TLS slots 7, 8 and 9.
+The three relocated roots and a renamed reader passed. Truncating
+the paths, using cyclic first edges and removing a leaf parameter
+failed for all three. Reordering the reader and swapping the two
+target signatures also failed. This exhausts both TLS lists.
+
+[The retry proof](HostFlowDynamicRetry.lean) uses a separate
+safety rule for the byte loop and its enclosing entry. It checks
+the precise layout of the loop, predicate and random request.
+The entry also checks the two console operations. The prefix
+argument covers every reply tape, including indefinite retry.
+Marking either body as terminating or removing the predicate
+from either path failed. Renaming the package and the checked
+body passed. Removing the entry admitted only the draw path.
+
+[The plan theorem](HostFlowDynamicPlan.lean) verifies all groups
+and chains on the decoded source. Once the allocation list is
+empty, the remaining mixed tasks at all cursors are equivalent
+to the transcript obligations and certified result, given the
+ordered answers or a verified rules-two receipt table. The probe
+checks the structural premises and task lists independently.
+All five allocation lists were empty. The task lists were empty
+for Files, Gate, Crypto and TLS. For Echo, the list contains
+only slot 10. Its checked declaration reduces the premise to
+the parent obligation under one interpretation. Adding a task
+to any of the five lists failed. The scheduler proof and a
+general argument for arbitrary rules-two programs remain open.
 
 [Closed host selections](HostFlowDynamicSelection.lean) covered
 68 of the 74 bodies, including 39 ordinary and 29 service bodies.
@@ -4966,6 +5002,30 @@ to proceed and every possible transition of each job must be safe.
 [For local steps](HostMixedFirstTogether.lean), selecting each
 job once in either order gives the same table. This still leaves
 the schedules that select one job repeatedly.
+
+[The local turn theorem](HostTaskLocalPrefix.lean) covers these
+schedules when the parent can take an unconditional local step.
+For a live task whose identifier is below the next free identifier,
+safety and progress on all finite prefixes are equivalent before
+and after that step. [The simulation](HostTaskLocalFire.lean)
+uses every firing rule, including faulting locks, fresh spawns and
+joins. It requires no fairness assumption.
+
+[Polling](HostMixedPollingAll.lean) reduces the two-grant setup
+to socket launches for a slice of at least 19 under the checked
+listener layout and prefix bounds. [An all-error tape](HostMixedPollingClosed.lean)
+needs only 16. [The return rule](HostTaskReplyReady.lean)
+checks the actual option handler with a four-tick allowance.
+[The first fork](HostMixedFirstHeaders.lean) starts with a
+successful send, the checked return and close paths, one parent
+and a typed counter. The refusal state keeps the close effect
+and updated atomic word with the sole parent at the header.
+On grant the safety-equivalent state takes the parent's local
+step first, leaving the child live. This does not imply that the
+scheduler eventually selects the parent.
+These are the two remaining pool safety tests for that offer. The
+theorem still requires the launch guards and safety after each
+return, including further accepts while workers are live.
 
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64

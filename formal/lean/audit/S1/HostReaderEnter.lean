@@ -15,9 +15,31 @@ variable [Meaning] {p : Schema.Program} {i H : Nat} {entry f g : Func}
   {c : Raw.Config Window} {m : Calls.State} {x next : Window} {xs : List Arg}
   {spine : Raw.Spine Window} {dst k site : Nat} {sp : Schema.Span} {R : Store → Prop}
 
+structure Ready (p : Schema.Program) (g : Func) (body : Block) : Prop where
+  fn : p.fns[6]? = some g
+  ordinary : g.intrinsic = none
+  params : g.params = [⟨0,.Ref⟩,⟨1,.RefMut⟩]
+  slices : ∀ j, j < 2 → ∃ d, g.locals[j]? = some d ∧ d.ty = .Slice (.Int .U8)
+  bodyAt : g.body = some body
+  test : accepts p body = true
+  initial : ∀ {args : List Full.Value} {s : Store}, Static.Admissible p g args →
+    Requires p g args → Calls.prepare p g args = some s →
+    Wrapper.Pending p g args body s (fun _ => False)
+
+theorem fromTls (bundle : TlsRows.Bundle p) (reader : TlsRows.Caller p g body rows)
+    (decl : Credential.declared g = true) (test : accepts p body = true) :
+    Helper p ∧ Ready p g body := by
+  obtain ⟨f,code,gs,leaf⟩ := bundle.leaf
+  have proof := leaf
+  have ordinary : g.intrinsic = none := by
+    unfold Credential.declared at decl
+    exact Option.isNone_iff_eq_none.mp (decide_eq_true_eq.mp decl).2.2.1
+  exact ⟨⟨f,code,gs,proof.fn,proof.decl,proof.ordinary,proof.params,proof.finite,proof.body,
+    proof.checked,proof.generated,proof.valid,proof.tree,Nat.le_of_eq proof.cost⟩,
+    reader.fn,ordinary,reader.params,credentialSlices decl,reader.body,test,reader.initial⟩
+
 theorem enter (selected : selection p slots = true) (inside : 6 ∈ slots)
-    (idx : p.fns[i]? = some f) (reader : TlsRows.Caller p g body rows)
-    (decl : Credential.declared g = true) (test : accepts p body = true)
+    (idx : p.fns[i]? = some f) (reader : Ready p g body)
     (depth : 0 < b.depth)
     (inv : Inv slots.contains root p b c m)
     (atSlot : m.live.fid = i) (top : c.live.stack = .block x :: spine)
@@ -33,15 +55,13 @@ theorem enter (selected : selection p slots = true) (inside : 6 ∈ slots)
       (effectAt machine (Machine.engine obs) p entry ⟨m,w,rs⟩ c.live.stack) := by
   obtain ⟨same,a,d,rfl⟩ := credentialEdge allowed
   subst k
-  have ordinary : g.intrinsic = none := by
-    unfold Credential.declared at decl
-    exact Option.isNone_iff_eq_none.mp (decide_eq_true_eq.mp decl).2.2.1
+  have ordinary := reader.ordinary
   obtain ⟨_,slot,good⟩ := member selected inside
   rw [reader.fn] at slot
   cases slot
-  apply mutableEnter selected inv reader.fn ordinary reader.body top found fresh rs
+  apply mutableEnter selected inv reader.fn ordinary reader.bodyAt top found fresh rs
   intro vs looks back store space given typed
-  have legal := credentialAdmissible reader.params (credentialSlices decl) given typed
+  have legal := credentialAdmissible reader.params reader.slices given typed
   obtain ⟨pre,delivered⟩ := Wrapper.standardCall left reader.fn ordinary rfl given
   obtain ⟨shared,target⟩ := credentialLoans reader.params given
   obtain ⟨initial,_,_,prep,_⟩ := StaticFlow.entry good reader.fn legal depth m.input
@@ -61,7 +81,7 @@ theorem enter (selected : selection p slots = true) (inside : 6 ∈ slots)
       (show p.fns[m.live.fid]? = some f by rw [atSlot,idx])
     exact resume u n world early (delivered v r u value complete spans post sent caller)
   · rw [machine.init]; exact reader.initial legal pre prep
-  · rw [machine.init]; exact .start test (Nat.le_refl _) prep
+  · rw [machine.init]; exact .start reader.test (Nat.le_refl _) prep
 
 #print axioms enter
 end Makoto.S1.HostLive.StaticFlow.Sequence.Reader

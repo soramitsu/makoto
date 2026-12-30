@@ -1,4 +1,4 @@
-import HostFlowDynamicChainRows
+import HostFlowDynamicPlan
 
 /-! Search for ordinary parts independently. The proof rechecks the
     complete part against the original package and first-choice rows.
@@ -82,16 +82,41 @@ private def forwarding (p : Schema.Program) (f : Schema.Func) : IO Unit := do
     let edit := {f with body := some [{call with kind := .Call none target args []},ret]}
     if Goal.Package.Counter.Forward.inspect p edit then bad "changed forwarded argument"
 
+private def retries (p : Schema.Program) (i : Nat) (path : List Nat) : IO Unit := do
+  let some f := p.fns[i]? | bad "missing retry function"
+  unless Split.Chain.Retry.inspect p i path do bad "missing retry path"
+  let renamed := {p with package := "renamed",fns := p.fns.set i {f with name := ⟨"other","retry"⟩}}
+  unless Split.Chain.Retry.inspect renamed i path do bad "retry depended on declaration spelling"
+  let total := {p with fns := p.fns.set i {f with mayDiverge := false}}
+  if Split.Chain.supported total i path then bad "gave a finite bound for arbitrary retries"
+  if Split.Chain.Retry.inspect p i path.dropLast then bad "incomplete retry selection"
+  let noEntry := {p with entry := none}
+  unless Split.Chain.Retry.inspect noEntry i path == (i == 5) do
+    bad "confused a retry body with the entry"
+
+private def readerControls (p : Schema.Program) : IO Unit := do
+  let some g := p.fns[6]? | bad "reader missing"
+  let some [call,copy,len,compare,ret] := g.body | bad "reader layout"
+  let changed := {p with fns := p.fns.set 6 {g with body := some [call,len,copy,compare,ret]}}
+  if Split.Chain.Borrowed.reader changed then bad "reordered reader"
+  let renamed := {p with fns := p.fns.set 6 {g with name := ⟨"other","read"⟩}}
+  unless Split.Chain.Borrowed.reader renamed do bad "reader depended on spelling"
+  let some left := p.fns[7]? | bad "missing range target"
+  let some right := p.fns[8]? | bad "missing value target"
+  let swapped := {p with fns := (p.fns.set 7 right).set 8 left}
+  if Split.Chain.Borrowed.one swapped || Split.Chain.Borrowed.range swapped then
+    bad "interchanged value and range targets"
+
 private def chainControls (p : Schema.Program) (i : Nat) (path : List Nat) : IO Unit := do
   let some f := p.fns[i]? | bad "missing root"
   let some j := path.getLast? | bad "missing leaf"
   let some g := p.fns[j]? | bad "missing leaf function"
-  if Split.Chain.inspect p i path.dropLast || Split.Chain.inspect p i (path.set 0 i) then
+  if Split.Chain.supported p i path.dropLast || Split.Chain.supported p i (path.set 0 i) then
     bad "truncated or cyclic chain"
   let changed := {p with fns := p.fns.set j {g with params := g.params.dropLast}}
-  if Split.Chain.inspect changed i path then bad "lost terminal parameter"
+  if Split.Chain.supported changed i path then bad "lost terminal parameter"
   let moved := {p with fns := p.fns ++ [{f with name := ⟨"other","start"⟩}]}
-  unless Split.Chain.inspect moved p.fns.length path do bad "refused moved root"
+  unless Split.Chain.supported moved p.fns.length path do bad "refused moved root"
 
 private def countdown (p : Schema.Program) (i : Nat) : IO Unit := do
   let some f := p.fns[i]? | bad "missing loop body"
@@ -167,9 +192,12 @@ def main (args : List String) : IO Unit := do
       if [15,16].contains i && Split.Pairs.check p (group.erase i).contains then bad "dropped a dependency"
       pairGoals := pairGoals + qs.length
     let paths : Split.Chain.Paths := match name with
+      | "gate" => [(5,[8]),(6,[5,8])]
+      | "tls" => [(7,[6,5]),(8,[6,5]),(9,[8,7,6,5])]
       | "files" => [(6,[5]),(7,[6,5])]
       | "crypto" => [(5,[6,7]),(6,[7]),(8,[5,6,7])]
       | _ => []
+    if name == "tls" then readerControls p
     unless Split.Chain.checked p paths do bad "rejected call chain"
     let roots := Split.Chain.roots paths
     let all := joint ++ [roots]
@@ -183,15 +211,16 @@ def main (args : List String) : IO Unit := do
         if Split.CallsToLeaf.pending p joint j != Split.CallsToLeaf.pending p justRoot j then
           bad "root proof discharged a callee"
       chainGoals := chainGoals + qs.length
-      chainControls p i path
+      if name == "gate" then retries p i path else chainControls p i path
     let alloc := selected.filter (Split.CallsToLeaf.pending p all)
     let task := (remaining p selected).filter (Split.CallsToLeaf.pending p all)
-    let expected := match name with
-      | "gate" => [5,6]
-      | "tls" => [7,8,9]
-      | _ => []
-    unless alloc == expected do bad "unexpected allocation duties"
+    unless alloc.isEmpty do bad "unexpected allocation duties"
+    let plan : Split.Plan := ⟨parts,[group],paths⟩
+    unless Split.Plan.accepts p plan task do bad "whole plan rejected"
+    if Split.Plan.accepts p plan (10::task) then bad "wrong task list"
     let echo := name == "echo"
+    if echo && !CellStep.Constructor.Entry.Dispatch.Rules.Levels.Coverage.Transcript.entryShape p then
+      bad "missing parent shape"
     unless raw == (if echo then [7,14] else []) &&
         task == (if echo then [10] else []) do bad "unexpected entry classification"
     for i in raw do controls p i
@@ -210,4 +239,5 @@ def main (args : List String) : IO Unit := do
     IO.println s!"{name} ordinary {kept} ({count} goals), shared {raw}, local host {matched}, callers {callers}, pairs {extra}, roots {roots}, allocation {alloc}, mixed {task}"
     (← IO.getStdout).flush
   unless ordinary == 10 && questions == 131 && localGoals == 31 &&
-      callGoals == 8 && pairGoals == 23 && chainGoals == 29 && selectedRest == 5 do bad "changed reduction"
+      callGoals == 8 && pairGoals == 23 && chainGoals == 116 && selectedRest == 0 do
+    bad "changed reduction"

@@ -38040,10 +38040,33 @@ scalar helper or a host wrapper with an exclusive output slice.
 uses a common budget for all observations. The probe matched 29
 questions at Files slots 6 and 7 and Crypto slots 5, 6 and 8.
 It accepted five relocated roots and rejected 15 changes to the
-paths and terminal parameters.
-[The remaining duties](../formal/lean/audit/S1/HostFlowDynamicChainRows.lean)
-are **five allocation rows** at one cursor, Gate 5 and 6 and
-TLS 7, 8 and 9, plus **Echo slot 10** at every cursor.
+paths and terminal parameters. This left five allocation rows.
+
+[The reader proof](../formal/lean/audit/S1/HostFlowDynamicReader.lean)
+uses the published questions throughout a loan across slots 6
+and 5. [The two call branches](../formal/lean/audit/S1/HostFlowDynamicBranches.lean)
+can share that reader and use the larger of their time bounds.
+The probe matched all 85 additional questions in TLS slots 7, 8
+and 9. Three moved roots and a renamed reader passed. Nine path
+or parameter changes, a reordered reader and both swapped target
+checks failed.
+
+[The retry rule](../formal/lean/audit/S1/HostFlowDynamicRetry.lean)
+uses the checked byte loop, predicate and entry layout. The
+[fixed-depth proofs](../formal/lean/audit/S1/HostGateRun.lean)
+give safety for every reply tape. These declarations allow
+divergence. Marking either body as terminating or dropping the
+predicate from either path failed. Removing the entry still
+allowed the draw body alone.
+
+[The plan theorem](../formal/lean/audit/S1/HostFlowDynamicPlan.lean)
+takes the ordered answers or a checked rules-two receipt table.
+The structural probe left **zero allocation rows** in all five
+packages. Files, Gate, Crypto and TLS have empty task lists. The
+remaining duty for Echo is precisely the parent at slot 10.
+Adding an extra task failed for each package. This reduction
+uses checked layouts and does not prove all rules-two programs
+or the parent scheduler.
 
 The [ordinary rule](../formal/lean/audit/S1/HostFlowDynamicRegular.lean)
 derives [uniform execution](../formal/lean/audit/S1/HostFlowDynamicExecution.lean)
@@ -38082,6 +38105,8 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedListenMinimumProbe HostMixedCapacityProbe HostMixedCapacityRoutesProbe \
     HostMixedShallowConfiguredProbe HostMixedCapacityBudgetProbe \
     HostMixedShallowRoutesProbe HostMixedCapacityUncappedProbe \
+    HostMixedPollingProbe HostMixedPollingAllProbe \
+    HostTaskReplyProbe HostTaskReplyRepeatProbe \
     HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe \
     HostWorkerSharedFrameProbe HostWorkerSharedParserProbe; do
@@ -38195,6 +38220,25 @@ done
   routes probe checked 48 two-turn schedules and refused 48
   absent task selections. Later scheduling, fallback and the
   other observations remain open.
+* [The polling proof](../formal/lean/audit/S1/HostMixedPollingAll.lean)
+  covers any finite retry prefix and an eventual successful read
+  if one occurs. The all-error case needs no eventual success. The
+  probes checked 72 retries and 24 successful endpoints or launches.
+  They refused 96 short clocks and 25 source mutations.
+* [The local scheduler proof](../formal/lean/audit/S1/HostTaskLocalPrefix.lean)
+  moves a local turn before any number of other firings. It preserves
+  safety and progress over all finite prefixes without fairness.
+  [The two outcomes](../formal/lean/audit/S1/HostMixedFirstHeaders.lean)
+  use the checked send, resume and close paths with an atomic
+  counter. For the grant it suffices to check the state with
+  the parent's local turn taken first and the worker still live.
+  A refusal charges one close, increments the counter and returns
+  the sole parent to the header 13 ticks from the start of send.
+  The probes checked
+  32 detachments and 48 refusal returns. They rejected 112 short
+  clocks, 80 frame or source changes and 16 oversized words.
+  Further launches, worker execution and general observation
+  functions remain open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38234,8 +38278,8 @@ done
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 11,154 declarations and 2,801 named conclusions
-in 862 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 11,819 declarations and 2,955 named conclusions
+in 922 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

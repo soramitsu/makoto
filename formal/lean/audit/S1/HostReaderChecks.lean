@@ -10,14 +10,13 @@ set_option maxRecDepth 4096
 
 variable [Meaning] {p : Schema.Program} {i : Nat} {f g : Func}
   {b : Raw.Budget} {args : List Full.Value} {slots : List Nat} {obs : Machine.Obs}
-  {input : Calls.Oracle} {w : Effects.World} {code body : Block} {rows : List Obligation}
+  {input : Calls.Oracle} {w : Effects.World} {code body : Block}
 
 theorem checks {limit : Bool}
     (selected : selection p slots = true) (inside : 6 ∈ slots) (idx : p.fns[i]? = some f)
     (agree : HostQuestions.Fixed.Agrees p obs) (ok : chain p (byCredential 6) code = true)
     (initial : ∀ s, Calls.prepare p f args = some s → Wrapper.Pending p f args code s (fun _ => False))
-    (bundle : TlsRows.Bundle p) (reader : TlsRows.Caller p g body rows)
-    (decl : Credential.declared g = true) (test : accepts p body = true) (depth : 0 < b.depth) :
+    (helper : Helper p) (reader : Ready p g body) (depth : 0 < b.depth) :
     Checks slots p i f code args input obs w b limit (allowance 17 code) (promises args) := by
   let H := allowance 17 code
   let I := timed p (byCredential 6) f i args b input 17 H
@@ -46,7 +45,7 @@ theorem checks {limit : Bool}
       obtain ⟨⟨_,⟨rfl,rfl⟩,_⟩,_,rfl⟩ := eq
       simpa only [rest,paths] using length.2
     obtain ⟨enough,remaining⟩ := reserve (n := n) has len
-    apply enter (spine := spine) selected inside idx reader decl test depth inv rfl rfl found
+    apply enter (spine := spine) selected inside idx reader depth inv rfl rfl found
       allowed left enough fresh rs
     intro u k world' early pending
     apply restart
@@ -54,7 +53,7 @@ theorem checks {limit : Bool}
     · exact stack
     · rw [after]; exact pending
     · rw [after]; exact remaining _ early
-  · exact step selected reader.fn reader.params bundle agree inv loan fresh rs
+  · exact step selected reader.fn reader.params helper agree inv loan fresh rs
   · exact timedChildStep selected inv leaf fresh rs
 
 #print axioms checks

@@ -1,4 +1,5 @@
-import HostFlowDynamicChainRun
+import HostFlowDynamicBranches
+import HostFlowDynamicRetry
 
 /-! Apply independently checked chains to the remaining duties.
     A chain proves only its root. To remove intermediate entries,
@@ -17,8 +18,11 @@ set_option maxRecDepth 8192
 
 abbrev Paths := List (Nat × List Nat)
 
+def supported (p : Schema.Program) (i : Nat) (rest : List Nat) :=
+  inspect p i rest || Borrowed.inspect p i rest || Retry.inspect p i rest
+
 def checked (p : Schema.Program) (paths : Paths) :=
-  paths.all fun (i,rest) => inspect p i rest
+  paths.all fun (i,rest) => supported p i rest
 
 def roots (paths : Paths) := paths.map Prod.fst
 
@@ -36,7 +40,13 @@ theorem reduced [m : Meaning] (law : Raw.Full.Goal.Follows p m)
       slot HostReserve.VC.Bound.verified p cursor i := by
     intro cursor i present
     obtain ⟨⟨j,rest⟩,inside,rfl⟩ := List.mem_map.mp present
-    exact allocation law decl ordered (List.all_eq_true.mp ok (j,rest) inside) cursor
+    have pass : supported p j rest = true := List.all_eq_true.mp ok (j,rest) inside
+    simp only [supported,Bool.or_eq_true] at pass
+    rcases pass with (direct | reader) | retry
+    · exact allocation law decl ordered direct cursor
+    · exact HostReserve.VC.Package.slotIff.mp
+        (EchoReserve.reserve decl (Borrowed.uniform law ordered reader) cursor)
+    exact Retry.allocation decl retry cursor
   simp only [CallsToLeaf.Rest,Pairs.pending,Bool.and_eq_true,Bool.not_eq_true',
     member,List.any_cons,List.any_nil,Bool.or_false]
   constructor
