@@ -959,7 +959,7 @@ carry_stage() {
         total=$(proof_archive count "$work/sites")
     done
     echo ']' >>"$tmp/transfers"
-    rows "$work/transfers" one '["$!object",["$!each",["$!group","$t"],["$/0","$/1/0"]]]' t "$tmp/transfers"
+    rows "$work/transfers" one '["$!object",["$!each",["$!entries",["$!group","$t"]],["$/0","$/1/0"]]]' t "$tmp/transfers"
     carry_controls "$work/controls"
     proof_json "$work/carry" /1 >"$tmp/banks"
     table patterns "$tmp/banks"

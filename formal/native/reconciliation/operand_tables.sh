@@ -198,8 +198,10 @@ immediate_sources() {
     proof_call "$tmp/sources" reply_rows helper-sources "$tmp/request" "$arm/text" "$arm/model.c"
     proof_json "$tmp/sources" /0 >"$work/immediate/sail.json"
     proof_json "$tmp/sources" /1 >"$work/immediate/orders.json"
-    project names "$tmp/orders" "$work/immediate/orders.json"
-    holds 'unexpected immediate enums' '["$!equal","$o","$p/immediate_enums"]' o "$tmp/orders" p "$programs"
+    proof_json "$programs" /immediate_enums >"$tmp/enums"
+    proof_archive lines "$tmp/enums" >"$tmp/expected"
+    project lookup-names "$tmp/actual" "$work/immediate/orders.json"
+    cmp -s "$tmp/expected" "$tmp/actual" || proof_die 'unexpected immediate enums'
     rows "$tmp/labels" one '["$!chain",["$!each",["$!chain","$p/immediate","$p/immediate_extra"],
         ["$",["$!text","z","$"]]],[["","zReservedEncoding"]]]' p "$programs"
     pieces "$tmp/bodies" "$tmp/labels"

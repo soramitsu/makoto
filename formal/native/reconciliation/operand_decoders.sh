@@ -246,7 +246,7 @@ selector_batch() {
 
 # selector_history adds the origin of every computed length. A length that
 # is read directly from VL or SVL has none.
-selector_origin_history() {
+selector_history() {
     decoder_bindings "$batch"
     rows "$batch/open" one '["$!each",["$!where",["$!each","$f",["$@","$/0/mode"]],
         ["$!not",["$!in","$/1",["VL","SVL"]]]],["$/0","$/1",["$!if",["$!equal","$/1","insert"],"idxdsize",
@@ -282,11 +282,11 @@ selector_origin_history() {
 }
 
 origin_history() {
-    rows "$batch/request" one "[\"\$!with\",[\"\$f/$2\",\"\$t/$2/0/{\$f/$2/1}\",\"\$t/$2/0/{\$f/$2/1}/#\"],
+    rows "$batch/request" one "[\"\$!with\",[\"\$f/$2\",\"\$t/$2/0/{f/$2/1}\",\"\$t/$2/0/{f/$2/1}/#\"],
         [\"\$!if\",[\"\$!equal\",\"\$/2\",1],[\"\$o/$1/1\",\"\$o/$1/2\",[\"\$!encode\",\"\$o/$1/2\"],\"\$/0/1\",
             \"\$/0/0/emitted/at\",\"\$/0/0/source/at\",\"\$/0/0/gated\",
             [\"\$!each\",\"\$r/$1/0/0\",[\"\$/1\",\"\$/2\",\"\$/4\"]],
-            [\"\$/1/0/1\",\"\$/1/0/2\",\"\$/1/0/0\"],[\"\$!default\",\"\$s/$2/3/{\$o/$1/2}/#\",0],
+            [\"\$/1/0/1\",\"\$/1/0/2\",\"\$/1/0/0\"],[\"\$!default\",\"\$s/$2/3/{o/$1/2}/#\",0],
             [\"\$!any\",[\"\$!has\",\"\$c/$2/0\",[\"\$!text\",\"&\",[\"\$!encode\",\"\$o/$1/2\"]]]],
             \"\$p/$1/0\",\"\$p/$1/1\"],\"\$refused/\"]]" \
         f "$batch/found" t "$batch/targets" o "$batch/open" r "$batch/resolved" s "$batch/sails" \
@@ -300,7 +300,7 @@ insertion() {
     rows "$batch/request" one "[[\"insert\",\"\$w/$2\",[[\"zesizze\",\"\$f/$2/0/emitted/at\"]]]]" \
         w "$batch/flows" f "$batch/found"
     conditions trees "$batch/request" "$batch/trees"
-    rows "$batch/request" one "[\"insert\",\"\$f/$2/zimm4\",\"\$f/$2/zimm5\",\"\$g\",\"\$s/$2/6/size\",
+    rows "$batch/request" one "[\"insert\",\"\$f/$2/zimm4\",\"\$f/$2/zimm5\",\"\$g/2\",\"\$s/$2/6/size\",
         \"\$s/$2/6/esize\",\"\$t/0/0\",\"\$r/$1/0/1\"]" f "$batch/fields" g "$batch/guard" \
         s "$batch/sails" t "$batch/trees" r "$batch/resolved"
 }
@@ -348,7 +348,7 @@ selector_controls() {
     while [ "$edit" -lt "$total" ]; do
         rm -rf "$2/edit"
         mkdir "$2/edit"
-        rows "$2/edit/samples" one "[\"\$!with\",[\"\$e/$edit\",\"\$s/{\$e/$edit/1}\"],
+        rows "$2/edit/samples" one "[\"\$!with\",[\"\$e/$edit\",\"\$s/{e/$edit/1}\"],
             [[\"\$!each\",\"\$/1\",[\"\$!if\",[\"\$!equal\",\"\$@\",\"\$^/0/2\"],\"\$^/0/3\",\"\$\"]]]]" \
             e "$2/edits" s "$2/chosen"
         attempt selector_batch "$2/edit"
