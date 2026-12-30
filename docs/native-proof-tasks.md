@@ -38992,6 +38992,14 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   and rejected the host-dependent entries. Controls include
   an ill-typed result, changed arguments, exhausted budgets,
   forged final answers and reached versus skipped spawn.
+* [The worker probe](../formal/lean/audit/S1/HostTypedWorkerProbe.lean)
+  appends parent and peer code around seven unchanged Windows
+  functions. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedWorkerProbe.lean" /tmp/windows-pair/inputs`.
+  Both cursors and two seeds exercised 10,320 replies across
+  168 exits with waiting and delayed joins, retained and detached
+  results, timeout and deadlock. The test checked all 168 forged
+  payloads and reduced global budgets, plus smaller local limits.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -39031,8 +39039,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 29,212 declarations and 5,610 named conclusions
-in 2,006 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 29,278 declarations and 5,626 named conclusions
+in 2,012 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

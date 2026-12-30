@@ -6118,6 +6118,20 @@ stack capacity. This covers reached ordinary effects, including
 nested calls. It leaves spawned tasks, lock callbacks and
 general host effects open.
 
+[The typed worker theorem](HostTypedWorker.lean)
+starts at a fresh function entry in a live, unlocked pool.
+A successful ordinary body charges its ticks on top of the
+pool's existing expenditure, leaves the peer stacks unchanged
+and hands the typed result to the scheduler. [Clock translation](HostTypedShift.lean)
+also preserves the site and reason of a rejection.
+[The contract](HostTypedWorkerContracts.lean) gives a local
+resource threshold for total functions under the regular
+package rule. [For one waiting parent](HostTypedWorkerJoin.lean)
+the reply contains the exact value in the typed postcondition.
+The caller supplies the worker arguments. This does not yet
+prove their transfer at an arbitrary spawn or execution across
+blocking effects within a body.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
