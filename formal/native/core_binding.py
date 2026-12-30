@@ -27,6 +27,26 @@ def _driver():
     return driver
 
 
+def _stage_observer(root, source, stage):
+    # Windows producers and the POSIX replay must see identical relative
+    # dependencies. Only copy known checkout sources into the private tree.
+    checkout = root.parents[1]
+    dependencies = {
+        root / "windows/bundle_zip": checkout / "libraries/flate2",
+        root / "windows/bundle_reader": checkout / "libraries/flate2",
+        root / "windows/review_policy": checkout / "libraries/toml_v1",
+        root / "windows/core_sources": root / "core_tree",
+    }
+    packages = [source]
+    if source in dependencies:
+        packages.append(dependencies[source])
+    for package in packages:
+        target = stage / package.relative_to(checkout)
+        shutil.copytree(package / "src", target / "src")
+        shutil.copy2(package / "Kamotsu.toml", target)
+    return stage / source.relative_to(checkout)
+
+
 @lru_cache(maxsize=None)
 def _checker(package, *, binary=None):
     # Proof workers may need hundreds of bindings. Build once per process,
@@ -52,7 +72,15 @@ def _checker(package, *, binary=None):
         raise ValueError("expected a package executable name")
     work = tempfile.TemporaryDirectory(prefix=source.name + "-")
     atexit.register(work.cleanup)
-    output = Path(work.name) / (name + (".exe" if os.name == "nt" else ""))
+    if os.name == "nt" or source.parent == root / "windows":
+        source = _stage_observer(root, source, Path(work.name))
+    if os.name == "nt":
+        # The bootstrap snapshot requires POSIX. Use the native Windows
+        # compiler already built for the producer's architecture.
+        subprocess.run([os.environ.get("KAMOTSU", "kamotsu"), "--package", source, "build"],
+                       check=True, stdout=subprocess.DEVNULL)
+        return source / "target" / "debug" / (name + ".exe")
+    output = Path(work.name) / name
     # These executables consume observations. They do not qualify releases.
     subprocess.run(["sh", root / "selfhost.sh", "--ordinary", _driver(), source, output],
                    check=True, stdout=subprocess.DEVNULL)
@@ -869,10 +897,15 @@ def binding_controls():
     plan = json.loads(run_checker("binding_controls", ["plan"], [task]))
     with patch.object(subprocess, "run", wraps=subprocess.run) as build:
         exe = _checker.__wrapped__("windows/core_sources")
-    stage = exe.parents[2]
+    command = build.call_args.args[0]
+    if os.name == "nt":
+        stage = exe.parents[2]
+        staged_build = command[1:] == ["--package", stage, "build"]
+    else:
+        stage = exe.parent / "formal/native/windows/core_sources"
+        staged_build = command == ["sh", HERE / "selfhost.sh", "--ordinary", _driver(), stage, exe]
     library = stage.parents[1] / "core_tree"
-    staging = [stage.parent.name, stage.name,
-               build.call_args.args[0][1:] == ["--package", stage, "build"],
+    staging = [stage.parent.name, stage.name, staged_build,
                (stage / "../../core_tree").samefile(library), library != HERE / "core_tree"]
     copies = [(folder / name).read_bytes()
               for name in ("Kamotsu.toml", "src/core_tree.mkt", "src/core_tree.spec.mkt")

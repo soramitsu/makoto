@@ -42,6 +42,19 @@ To replay the [PE loader checks](pe_reader/README.md) as well, run with
 `PE_LEAN=required` and the pinned Lean toolchain on PATH. These controls
 leave Windows execution, authentication and release qualification separate.
 
+On native Windows the snapshot's POSIX runtime is unavailable. Set
+`KAMOTSU` to the native producer executable before running the scheduler
+tests or Python observers. The producer builds the Makoto packages in
+temporary directories. The POSIX replay stages the same Windows package
+sources and relative dependencies and builds them with the self-hosted
+driver. Run `python3 -B formal/native/core_binding.py --controls` to check
+the staged Core reader, rejected package requests and binding results.
+
+The standalone `approval.py` check runs before the producer build. It
+reconstructs the delegated scope with the independent host serializer.
+Qualification compares the external pin again with the Makoto policy
+reader.
+
 ## Reproduce locally
 
 From a native Windows checkout, use Clang and LLD 20.1.8 at the Windows

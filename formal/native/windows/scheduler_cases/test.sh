@@ -12,6 +12,14 @@ build() {
         printf '%s\n' "$SCHEDULER_BIN_DIR/$1"
         return
     fi
+    # Git Bash on a native Windows producer has no POSIX bootstrap runtime.
+    if [ "${OS:-}" = Windows_NT ]; then
+        mkdir "$work/$1" || return 1
+        cp -R "$windows/$1/src" "$windows/$1/Kamotsu.toml" "$work/$1/" || return 1
+        "${KAMOTSU:-kamotsu}" --package "$work/$1" build >&2 || return 1
+        printf '%s\n' "$work/$1/target/debug/$1.exe"
+        return
+    fi
     sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
         "$windows/$1" "$work/$1" >&2 || return 1
     printf '%s\n' "$work/$1"

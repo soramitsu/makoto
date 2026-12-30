@@ -91,4 +91,12 @@ def record(name, subject, inputs):
 
 
 if __name__ == "__main__":
-    check_delegation(os.environ["MAKOTO_WINDOWS_DELEGATED_REVIEW"])
+    # This independent check runs on the producer before a compiler exists.
+    # Qualification checks the same pin again with the Makoto policy reader.
+    scope = dict(schema="makoto.windows.delegated-review.v1",
+                 reviews=[fixture(False), fixture(True)],
+                 policies={name: (REVIEWS / "policies" / (name + ".toml")).read_bytes().decode("utf-8")
+                           for name in POLICIES})
+    data = json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()
+    if os.environ["MAKOTO_WINDOWS_DELEGATED_REVIEW"] != "sha256:" + hashlib.sha256(data).hexdigest():
+        raise ValueError("Windows contributor review differs from the externally approved scope")
