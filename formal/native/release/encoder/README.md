@@ -21,7 +21,7 @@ The [driver](drive.sh) freezes the image and library Core for the run.
 [The binder](src/main.mkt) rejects duplicate Core fields and binds
 [the ten frame observations](observe.sh) by name before publishing the
 receipt. It checks the original program, benchmark log and instruction
-identities. The [independent interpreter](../../prepared_frame.py) still
+identities. The [independent interpreter](../../encoder_frame.sh) still
 supplies the preflight equations and execution paths. The driver invokes
 the [CRC proof](../../crc64_edges.sh) and
 [progress check](../crc64_progress.sh) directly.

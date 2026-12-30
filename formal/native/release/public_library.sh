@@ -26,10 +26,10 @@ while [ "$#" -gt 0 ]; do
     shift 2
 done
 [ -n "$image" ] && [ -n "$core" ] && [ -n "$out" ] || bad
-worker=$here/../prepared_frame.py
+worker=$here/../encoder_frame.sh
 if "$preflight"; then
     [ -z "$archive" ] && [ "$jobs" = 3 ] || bad
-    exec "${PYTHON:-python3}" -IB "$worker" --public-preflight "$image" "$core" "$out"
+    exec sh "$worker" --public-preflight "$image" "$core" "$out"
 fi
 case $jobs in [1-9]|[12][0-9]|3[012]) ;; *) bad ;; esac
 mkdir -p "$out"
@@ -63,7 +63,7 @@ printf '["%s"]\n' "$symbol" > "$work/symbols"
 "$checker" request "$stage" "$work" "$jobs" > "$work/request"
 set -- "$work" "$stage"
 if [ -n "$archive" ]; then set -- "$@" "$archive"; fi
-"${PYTHON:-python3}" -IB "$worker" --public-replay "$@"
+MAKOTO_PUBLIC_FRAME=$checker MAKOTO_IMAGE_READER=$reader sh "$worker" --public-replay "$@"
 "$checker" report "$stage" "$work" "$jobs" > "$tmp/qualification.json"
 cp "$tmp/qualification.json" "$stage/qualification.json"
 [ ! -e "$out/${stage##*/}" ] || exit 1

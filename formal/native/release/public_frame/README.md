@@ -29,7 +29,7 @@ The [public library command](../public_library.sh) checks the canonical
 Core digest, the public ABI, the three direct calls and the exported entry
 address. The Makoto driver generates five edited images, verifies their
 rejections and records each path's Lean, DIMACS and LRAT hashes. The
-shared `prepared_frame.py` interpreter applies the emitted actions to the
+shared [frame interpreter](../../encoder_frames) applies the emitted actions to the
 live state and runs the proof tools. Omit the final argument pair to
 produce fresh LRAT refutations. Use `--jobs N` for 1 to 32 workers.
 

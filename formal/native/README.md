@@ -352,6 +352,9 @@ formal/native/inventory/test.sh
 formal/native/image_controls/test.sh
 formal/native/signed_abi/test.sh
 formal/native/encoder_controls/test.sh
+formal/native/encoder_frames/test.sh
+formal/native/encoder_preflight/test.sh
+formal/native/core_equivalence/test.sh
 formal/native/diagnostics/test.sh
 formal/native/batch_controls/test.sh
 formal/native/portable_goals/test.sh
@@ -603,9 +606,9 @@ python3 formal/native/core_closed.py --mutations --object "$work/rebuild/library
 sh formal/native/span_calls.sh --mutations "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
 python3 formal/native/core_verify.py --mutations --core "$work/rebuild/library.core.json" --object "$work/rebuild/library.dylib"
 sh formal/native/prepared.sh --mutations --image "$work/string-benchmark" --core "$work/rebuild/library.core.json"
-python3 formal/native/prepared_frame.py --mutations "$work/string-benchmark"
+sh formal/native/encoder_frame.sh --mutations "$work/string-benchmark"
 sh formal/native/prepared.sh --mutations --release --image "$work/release-string-benchmark" --core "$work/rebuild/library.core.json"
-python3 formal/native/prepared_frame.py --mutations --release "$work/release-string-benchmark"
+sh formal/native/encoder_frame.sh --mutations --release "$work/release-string-benchmark"
 sh formal/native/sha_mutations.sh "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
 python3 formal/native/package_closed.py --mutations "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
 sh formal/native/faults/mutations.sh --image "$archive/library.dylib" \
