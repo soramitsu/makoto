@@ -5275,6 +5275,21 @@ ID one. The cooperative step retires just that worker, preserves
 the other task slots and applies the unpark operation. Scheduling
 the selection and consuming the wake are separate duties.
 
+[Independent replay](HostFlowDynamicIndependent.lean) reads
+the Core bytes, profile, base and ordered witness files. It checks
+one canonical certificate for each regenerated public claim and
+the internal call laws. From that successful check it derives
+validity in every model and the exact remaining task entries.
+An empty list gives the source transcript certificate for every
+driver. For Echo the remaining entry is the parent at slot 10.
+
+This establishes the regenerated propositions without consulting
+the observer. It does not authenticate the names, digests or the
+archive. [The transfer theorem](HostFlowDynamicPortable.lean)
+shows that a table accepted by the existing release checks passes
+the same source replay whenever task discovery succeeds. Retain
+the separate archive and signature checks.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

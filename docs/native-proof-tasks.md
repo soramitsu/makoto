@@ -38152,6 +38152,20 @@ done
 )
 ```
 
+Use the same extracted directory to replay the ordinary packages
+and the five services directly from Core. This probe reads no
+observer document. Repeat for both architectures.
+
+```sh
+export LEAN_PATH=/tmp/s1-task-levels
+receipts=/tmp/windows-receipt-audit
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+  "$audit/HostFlowDynamicIndependentProbe.lean" \
+  "$receipts/inputs" "$receipts/receipts" \
+  codec divrem fill ledger mask octet pair search transfer workspace \
+  crypto files gate tls echo
+```
+
 [The probe](../formal/lean/audit/S1/HostFlowDynamicUnifiedProbe.lean)
 matched **419 receipts, 933 observations and 32 bodies** per archive
 set on x64 and ARM64. Files, Gate, Crypto and TLS had no remaining
@@ -38435,6 +38449,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   edits, incorrect stack depths, missing handles and short budgets
   for posting and retiring. On a notification the cooperative action
   retires the selected worker and preserves every other task slot.
+* [Replay from Core and witnesses](../formal/lean/audit/S1/HostFlowDynamicIndependent.lean)
+  checked all 847 witnesses and five call laws on each of the x64
+  and ARM64 archives from Windows run 238. Each package rejected
+  missing and excess witnesses, empty evidence and changes to
+  the profile and base. Fourteen packages yielded no remaining
+  task entry. Echo retained the parent. The source proof does
+  not supply the separate archive identity or signature checks.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38474,8 +38495,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 13,302 declarations and 3,434 named conclusions
-in 1,094 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 13,339 declarations and 3,446 named conclusions
+in 1,098 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
