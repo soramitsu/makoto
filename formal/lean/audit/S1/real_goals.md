@@ -2121,6 +2121,27 @@ remaining task checks are equivalent to the parent row at all
 cursors. The worker and closure have no ordinary input and must
 be justified through the parent's scheduler contract.
 
+[The ordinary subset theorem](HostFlowDynamicSubset.lean) uses the
+generator's priority rule. If the ordinary generator succeeds, its
+obligations are exactly the questions chosen for that body. Each
+checked part retains its callees and its original rows, so answers
+to the published questions imply the allocation contract at every
+cursor. The parts may overlap. The same check identifies signatures
+with a shared-handle parameter, which have no ordinary entry. It
+leaves execution after handoff to the scheduler proof.
+
+[The reduction](HostFlowDynamicReduced.lean) works with published
+answers or replayed receipts. Under the checked declarations and
+model conditions, the remaining duties suffice for the original
+mixed theorem. If the checked parts and entry exclusions cover all
+bodies, `Split.complete` needs no separate execution premise.
+[The probe](HostFlowDynamicReducedProbe.lean) checks the structural
+conditions independently of the service routes. The checked parts
+covered ten bodies with 131 questions. They leave 19 allocation
+rows at any one cursor and the Echo parent row at every cursor.
+All 22 unsupported additions failed. Moving a shared type from
+a parameter to the first later local removed the exclusion.
+
 [Closed host selections](HostFlowDynamicSelection.lean) covered
 68 of the 74 bodies, including 39 ordinary and 29 service bodies.
 [The ordinary source theorem](HostFlowDynamicRegular.lean) covers all
@@ -4791,9 +4812,16 @@ caller's second answer exactly when its publication tick fits.
 Otherwise the service answers at the active cursor, which may
 differ from the service request's starting cursor. Refusal drops
 the mutex and returns status two. Only two grants require a
-continuation at PC 17. The first publication still needs caller
-payment here. Other driver selections, fallback and later
-schedules remain explicit.
+continuation at PC 17. [The short caller](HostMixedWrapRenewReady.lean)
+also reaches both choices when only the first constructor fits.
+[The installed receipt rule](HostMixedCounterCertificate.lean)
+reduces all such handoffs to the [same table](HostMixedCounterTableEq.lean)
+under exactly two grants. This parent has the real host state,
+the next allocation cursor advanced by two, both shared handles,
+the two cells and no other tasks. Each choice uses the active
+cursor and the caller's policy if its tick fits. The service
+policy supplies the remaining choices. Other driver selections,
+fallback and later schedules remain explicit.
 
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64

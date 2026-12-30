@@ -37945,7 +37945,7 @@ and test the listener's startup inputs.
 ```sh
 export LEAN_PATH=/tmp/s1-task-levels
 for name in HostFlowDynamicInventoryProbe HostFlowDynamicServicesProbe \
-    HostFlowDynamicRowsProbe HostFlowDynamicMixedProbe; do
+    HostFlowDynamicRowsProbe HostFlowDynamicMixedProbe HostFlowDynamicReducedProbe; do
   lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
     "$audit/$name.lean" /tmp/s1-task/inputs || exit 1
 done
@@ -37985,6 +37985,22 @@ still requires the parent row for all cursors. The worker and
 closure obtain their inputs through the scheduler. The probe
 matched all five choices and rejected 20 mismatched routes.
 
+[The ordinary subset proof](../formal/lean/audit/S1/HostFlowDynamicSubset.lean)
+now derives execution from the published answers for any checked
+ordinary part of a rules-two program. Each part must preserve the
+original goals and keep its own callees. Parts may overlap.
+[The reduced implication](../formal/lean/audit/S1/HostFlowDynamicReduced.lean)
+uses these facts with either answers or replayed receipts. It also
+recognizes shared-handle parameters that cannot occur in ordinary
+entry arguments. This exclusion gives no worker execution result.
+
+The structural probe found **10 ordinary bodies with 131 questions**
+inside the five rules-two packages. Without the package-specific
+execution proofs, **19 allocation rows** at one cursor and **Echo
+slot 10** at every cursor remain. Echo slots 7 and 14 need the
+scheduler handoff. All 22 attempts to add an unsupported body failed.
+The general generator proof still needs rules for the residual rows.
+
 The [ordinary rule](../formal/lean/audit/S1/HostFlowDynamicRegular.lean)
 derives [uniform execution](../formal/lean/audit/S1/HostFlowDynamicExecution.lean)
 from all 42 ordinary bodies under the decoded equations and
@@ -38018,7 +38034,7 @@ program.
 export LEAN_PATH=/tmp/s1-task-levels
 for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedShallowProbe HostMixedShallowWrapProbe HostMixedWrapClockProbe \
-    HostMixedCounterProbe HostMixedCounterRenewProbe HostMixedLocalProbe \
+    HostMixedCounterProbe HostMixedCounterRenewProbe HostMixedWrapRenewProbe HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe \
     HostWorkerSharedFrameProbe; do
   lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
@@ -38068,8 +38084,15 @@ done
   counters, 16 grants, 16 refusals and four source mutations.
   With opposing oracles, 16 answers came from the caller and 24
   from the service. The probe checked 20 continuations and 20
-  cleanups, and rejected 40 unfunded turns. Short first publication,
-  other drivers, later schedules and fallback remain open.
+  cleanups, and rejected 40 unfunded turns.
+* [The full allocation rule](../formal/lean/audit/S1/HostMixedCounterCertificate.lean)
+  also covers a caller with one tick at the handoff. The service
+  funds both publications and answers at the original cursor.
+  Any refusal returns status two. Two grants leave the same
+  one-task table, two cells and the parent at PC 17. With opposing
+  policies the probe checked 24 first refusals, 12 second refusals
+  and 12 continuations, and rejected 48 unfunded service turns.
+  Other drivers, later schedules and fallback remain open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38103,8 +38126,8 @@ done
   cuts and sixteen missing handles. The parser continuation, wake
   delivery, arbitrary launches and later rounds are still open.
 
-The kernel replay checked 10,315 declarations and 2,558 named conclusions
-in 779 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 10,377 declarations and 2,589 named conclusions
+in 790 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
