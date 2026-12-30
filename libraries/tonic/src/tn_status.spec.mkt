@@ -221,6 +221,34 @@ pub spec fn decoded_len(s: Seq<u8>, i: int, e: int) -> int
     }
 }
 
+/// The input octets the decoded octet at `i` takes: 3 for `%` and two hexadecimal
+/// digits, else 1.
+fn step(src: &[u8], i: usize, end: usize) -> usize
+    requires i < end && end <= src.len()
+    ensures result == 1 || result == 3
+    ensures i + result <= end
+    ensures decoded_len(src@, i as int, end as int)
+        == 1 + decoded_len(src@, (i + result) as int, end as int);
+
+/// Where `percent_run` stopped in the input, and the octets decoded so far.
+struct Decoded {
+    next: usize,
+    count: usize,
+}
+
+/// Decode `src[at..end)` until the position reaches `stop`, after `k` earlier octets,
+/// halving the range until it holds one octet. With `write`, the octets that fit go to
+/// `out[k..)`. Otherwise `out` is unchanged and this only measures.
+fn percent_run(src: &[u8], at: usize, stop: usize, end: usize, out: &mut [u8], k: usize, write: bool) -> Decoded
+    requires at <= stop && stop <= end && end <= src.len() && k <= at
+    ensures out.len() == old(out).len()
+    ensures !write ==> out@ == old(out)@
+    ensures stop <= result.next && result.next <= end && at <= result.next
+    ensures result.count >= k && result.count - k <= result.next - at
+    ensures result.count + decoded_len(src@, result.next as int, end as int)
+        == k + decoded_len(src@, at as int, end as int)
+    decreases stop - at;
+
 /// Percent-decodes `src[start..end)` into `out` as the `percent-encoding` crate does:
 /// `%` followed by two hexadecimal digits is that octet, any other octet (including a `%`
 /// not followed by two digits) is itself. Returns the octets written, or `None` when

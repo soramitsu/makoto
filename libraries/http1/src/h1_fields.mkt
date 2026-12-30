@@ -250,6 +250,28 @@ pub fn content_type_is_json(data: &[u8], s: usize, e: usize) -> bool {
     m[3] - m[2] >= 5 && eq_ignore_case(&data, m[3] - 5, m[3], b"+json")
 }
 
+/// Bytes `bearer_token` reads between two evaluations of its invariant.
+const TOKEN_BLOCK: usize = 256;
+
+/// Whether every byte of `data[lo..hi)` is a visible ASCII character.
+fn visible(data: &[u8], lo: usize, hi: usize) -> bool
+    requires lo <= hi && hi <= data.len()
+    ensures result ==> forall |j in lo..hi| 33 <= data[j] && data[j] <= 126
+{
+    let mut k: usize = lo;
+    while k < hi
+        invariant lo <= k && k <= hi && hi <= data.len()
+        invariant forall |j in lo..k| 33 <= data[j] && data[j] <= 126
+        decreases hi - k
+    {
+        if data[k] < 33 || data[k] > 126 {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
 pub fn bearer_token(data: &[u8], s: usize, e: usize) -> i64 {
     if s > e || e > data.len() || e > 4294967295 || e - s < 8 {
         return -1;
@@ -262,16 +284,23 @@ pub fn bearer_token(data: &[u8], s: usize, e: usize) -> i64 {
     proof {
         assert bearer_prefix(data@, s as int);
     }
+    // Each pass reads the bytes before `k` again when invariants are checked, so the
+    // token is taken a block at a time.
     let mut k: usize = s + 7;
     while k < e
         invariant s + 7 <= k && k <= e && e <= data.len()
         invariant forall |j in s + 7..k| 33 <= data[j] && data[j] <= 126
         decreases e - k
     {
-        if data[k] < 33 || data[k] > 126 {
+        let mut next: usize = e;
+        if e - k > TOKEN_BLOCK {
+            next = k + TOKEN_BLOCK;
+        }
+        let ok: bool = visible(&data, k, next);
+        if !ok {
             return -1;
         }
-        k += 1;
+        k = next;
     }
     (s + 7) as i64
 }

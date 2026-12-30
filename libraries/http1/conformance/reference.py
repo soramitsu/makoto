@@ -252,7 +252,7 @@ def framing(buf, fields, minor, max_body):
         name = lower_name(buf, f)
         v = value(buf, f)
         if name == b"content-length":
-            if not v or not all(b in DIGIT for b in v) or int(v) > U64_MAX:
+            if not v or len(v) > 64 or not all(b in DIGIT for b in v) or int(v) > U64_MAX:
                 return E_CONTENT_LENGTH, 0
             if cl is not None and int(v) != cl:
                 return E_CL_CONFLICT, 0
@@ -540,7 +540,7 @@ def field_utilities(v, _unused=0):
     auth = authorization(v)
     out += [1] + auth if auth else [0]
     out.append(1 if host_ok(v) else 0)
-    if re.fullmatch(rb"[0-9]+", v) and int(v) <= U64_MAX:
+    if re.fullmatch(rb"[0-9]{1,64}", v) and int(v) <= U64_MAX:
         out += [0, int(v)]
     else:
         out.append(E_CONTENT_LENGTH)

@@ -23,7 +23,7 @@ pub const BODY_CHUNKED: i64 = 2;
 /// A response body delimited by the server closing the connection.
 pub const BODY_CLOSE: i64 = 3;
 
-/// Content-Length is not 1*DIGIT or exceeds u64::MAX (400).
+/// Content-Length is not 1*DIGIT, exceeds u64::MAX or has too many leading zeros (400).
 pub const E_CONTENT_LENGTH: i64 = -20;
 /// Two Content-Length fields with different values (400).
 pub const E_CL_CONFLICT: i64 = -21;
@@ -36,11 +36,18 @@ pub const E_CL_AND_TE: i64 = -24;
 /// The declared or decoded body is larger than the limit (413).
 pub const E_BODY_TOO_LARGE: i64 = -25;
 
-/// Parse a Content-Length value `data[s..e)`: one or more ASCII digits whose value fits
-/// in u64. On success `out[0]` is that value and the result is 0.
+/// Digits a Content-Length value may have. A value above u64::MAX needs 20, so only
+/// leading zeros are refused. A build that checks the contract evaluates `dec`, which
+/// recurses once a digit: without a limit, a long run of zeros in one request would end
+/// the process.
+pub const MAX_LENGTH_DIGITS: usize = 64;
+
+/// Parse a Content-Length value `data[s..e)`: one to `MAX_LENGTH_DIGITS` ASCII digits
+/// whose value fits in u64. On success `out[0]` is that value and the result is 0.
 pub fn content_length(data: &[u8], s: usize, e: usize, out: &mut [u64]) -> i64
     ensures out.len() == old(out).len()
     ensures result == 0 || result == E_CONTENT_LENGTH
+    ensures result == 0 ==> e - s <= MAX_LENGTH_DIGITS
     ensures result == 0 ==> out.len() >= 1 && s < e && digits(data@, s as int, e as int)
         && out[0] == dec(data@, s as int, e as int);
 
