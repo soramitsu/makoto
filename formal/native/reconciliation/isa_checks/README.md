@@ -34,6 +34,7 @@ refuse an image, a region or a Sail file with another digest.
 | --- | --- | --- |
 | [`steps.sh`](steps.sh) | `isa_crosscheck.py --image` | 16 emulated states for each word and the [symbolic comparison](../symbolic_steps) |
 | [`access.sh`](access.sh) | `isa_crosscheck.py --safety` | memory accesses, calls and address spans |
+| [`layout.sh`](layout.sh) | `isa_runtime.audit_layout` | object layout for the report of `access.sh` |
 | [`paths.sh`](paths.sh) | `isa_crosscheck.py --paths`, `isa_crosscheck_paths.py` | one certificate for each of the 60 paths |
 | [`regions.sh`](regions.sh) | `isa_sleigh.py` | SLEIGH and Sail for 1,448 words, with 47 certificates |
 | [`relocated.sh`](relocated.sh) | `isa_sleigh.py --relocated` | the shared counter and the Lean proof of the slide |

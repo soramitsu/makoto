@@ -112,6 +112,7 @@ other() {
 }
 mkdir proof
 other access combined
+other layout combined combined
 other handler combined
 other paths combined proof
 other paths combined made --cadical sh
@@ -119,5 +120,5 @@ other regions "$dir" combined combined proof
 other regions "$dir" combined combined made --cadical sh
 other relocated "$dir" combined combined proof made "$dir"
 test ! -e made
-echo 'Checked that five programs refuse another image.'
+echo 'Checked that six programs refuse another image.'
 finished=yes

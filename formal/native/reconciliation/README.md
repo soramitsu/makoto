@@ -118,7 +118,8 @@ to a built [evidence reader](path_controls), which the last three need.
 ```sh
 image="$e/niuepay-collected/chain/measure"
 sh "$d/isa_checks/steps.sh" "$Z3" "$work/tools" "$site/unicorn" "$image" --mutations
-sh "$d/isa_checks/access.sh" "$Z3" "$work/tools" "$image" --mutations
+sh "$d/isa_checks/access.sh" "$Z3" "$work/tools" "$image" --mutations >"$work/safety.json"
+sh "$d/isa_checks/layout.sh" "$Z3" "$work/tools" "$image" "$work/safety.json"
 sh "$d/isa_checks/paths.sh" "$Z3" "$work/tools" "$image" "$work/run/isa-paths"
 sh "$d/isa_checks/regions.sh" "$Z3" "$work/tools" "$work/engine" "$sail" "$image" \
   "$work/run/arch-proofs" --mutations
