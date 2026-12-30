@@ -6173,6 +6173,14 @@ arguments' owners to the retired list. No task identity is
 issued. The checked caller must declare both thread and
 allocation effects, as well as every effect of the callee.
 
+[Timed prefixes](HostTypedClockPrefixEntry.lean) distinguish
+an exhausted driver, insufficient call depth and exhausted
+step budget. A prefix ends at a precise site and tick count.
+Both cursors replay the compatible initial segment, including
+clock updates and completed host effects. A conflicting sleep
+has a first position. [Windows safety](HostTypedClockPrefixWindows.lean)
+also keeps the service handoff distinct from an ordinary refusal.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

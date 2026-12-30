@@ -39027,6 +39027,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   for 24 clock and allocation examples in a synthetic caller
   using Files declarations. It refused 24 incompatible wakes,
   72 shorter budgets and truncated Core.
+* [The Files prefix probe](../formal/lean/audit/S1/HostTypedClockPrefixProbe.lean)
+  runs with
+  `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedClockPrefixProbe.lean" /tmp/windows-pair/inputs`.
+  On both cursors it checked 78 fuel cuts, 68 step faults and two
+  nested depth faults in unchanged Files, including precise
+  site, ticks, time and logs. The controls included zero initial
+  depth, truncated bytes and the first incompatible wake.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -39066,8 +39073,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 29,884 declarations and 5,732 named conclusions
-in 2,053 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 29,999 declarations and 5,757 named conclusions
+in 2,062 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
