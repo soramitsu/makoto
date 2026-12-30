@@ -51,7 +51,7 @@ theorem rejected (hit : send p ⟨q₀.ctrl.ticks+5,level⟩ worker q₀ = some 
     let m := machineAt p level minimum slice worker base caller o
     ∃ t v d, Requested p (time level minimum slice a) a x d ∧
       Rejoined p (time level minimum slice (d.resume 42 (EchoCounter.word y))) d y v ∧
-      Restored s t q₀ v y ∧
+      t = (raised (declined s u child a) d y).resume 1 10 v ∧ Restored s t q₀ v y ∧
       (Safe m (.running (declined s u child a)) ↔ Safe m (.running t)) := by
   intro m
   obtain ⟨w,d,_,seen,op,request,more⟩ :=
@@ -63,7 +63,7 @@ theorem rejected (hit : send p ⟨q₀.ctrl.ticks+5,level⟩ worker q₀ = some 
   have step : m.dispatch a = .atomic 2 3 (EchoCounter.op .failed d.resume) := op
   obtain ⟨path,still,fresh,lock,count⟩ := increment alone step add (y := y) cell
   obtain ⟨v,last,rejoin,clock,history,tail,next,stock,slots⟩ := more y valid
-  refine ⟨(raised r d y).resume 1 10 v,v,d,request,rejoin,
+  refine ⟨(raised r d y).resume 1 10 v,v,d,request,rejoin,rfl,
     ⟨still.resume v,fresh,lock,count,clock,history,tail,next,stock,slots⟩,path.trans ?_⟩
   rw [still.enabled]
   have finalStep : m.dispatch (d.resume 42 (EchoCounter.word y)) = .next v := last

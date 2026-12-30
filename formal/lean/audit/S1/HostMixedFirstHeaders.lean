@@ -52,6 +52,7 @@ theorem headers (hit : send p ⟨q₀.ctrl.ticks+5,level⟩ worker q₀ = some (
     ∃ no yes d t v, returned none no ∧ returned (some s.tasks.next) yes ∧
       Requested p (time level minimum slice no) no x d ∧
       Rejoined p (time level minimum slice (d.resume 42 (EchoCounter.word y))) d y v ∧
+      t = (raised (declined s u child no) d y).resume 1 10 v ∧
       Restored s t q₀ v y ∧ Listener.header yes = true ∧
       Live (admitted s u child yes) s.tasks.next yes child ∧
       (Reader.Limit.Decision.FirstWrap.Counter.Capacity.Response.offered p level worker
@@ -59,9 +60,9 @@ theorem headers (hit : send p ⟨q₀.ctrl.ticks+5,level⟩ worker q₀ = some (
   intro m returned
   obtain ⟨no,yes,paid,grant,eq⟩ := immediate (base := base) (caller := caller) (o := o)
     (minimum := minimum) hit ok read free wide fallback s bound
-  obtain ⟨t,v,d,request,rejoin,kept,last⟩ :=
+  obtain ⟨t,v,d,request,rejoin,table,kept,last⟩ :=
     rejected hit ok read free wide input dest one cell valid add paid
-  exact ⟨no,yes,d,t,v,paid,grant,request,rejoin,kept,grant.granted.1,
+  exact ⟨no,yes,d,t,v,paid,grant,request,rejoin,table,kept,grant.granted.1,
     runnable one bound u child yes,eq.trans (and_congr last Iff.rfl)⟩
 
 #print axioms runnable

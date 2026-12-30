@@ -5065,6 +5065,30 @@ These are the two remaining pool safety tests for that offer. The
 theorem still requires the launch guards and safety after each
 return, including further accepts while workers are live.
 
+[The integrated listener proof](HostMixedPollingCertificate.lean)
+uses the verified receipt, the resuming policy, a slice of at least
+19 and a worker budget with positive steps and at least two frames.
+The [single rule](HostMixedPollingDuties.lean) covers both the
+two-frame reader with its extra guard and the deeper reader.
+[The successful send](HostMixedPollingSent.lean) follows from the
+reached state and checked layout after any finite retry prefix.
+[Replaying the responses](HostMixedPollingTrace.lean) determines
+one pair of actual results, including the old atomic value and the
+rejoined parent. [The remaining tests](HostMixedPollingReturns.lean)
+start at the corresponding two pools. They still require safety for
+all later scheduling. The policy retains the original duties at
+other observation functions.
+
+[Subsequent polls](HostMixedPollingArrivalCount.lean) keep the
+actual unsigned count and the optional error record left by a
+declined fork. An admitted accept advances the count up to the
+unsigned maximum. [The stop check](HostMixedPollingBoundary.lean)
+succeeds exactly at a positive limit no greater than that count.
+[The next send](HostMixedPollingSendCount.lean) uses the recorded
+free slots. The two shutdown paths through the atomic poll are
+tested instances. A proof for the remaining shutdown instructions
+and live workers is still needed.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

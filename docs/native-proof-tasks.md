@@ -38146,6 +38146,7 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedShallowRoutesProbe HostMixedCapacityUncappedProbe \
     HostMixedPollingProbe HostMixedPollingAllProbe \
     HostTaskReplyProbe HostTaskReplyRepeatProbe \
+    HostMixedPollingSendProbe HostMixedPollingCountProbe \
     HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe \
     HostWorkerSharedFrameProbe HostWorkerSharedParserProbe; do
@@ -38278,6 +38279,22 @@ done
   clocks, 80 frame or source changes and 16 oversized words.
   Further launches, worker execution and general observation
   functions remain open.
+* [The resuming policy](../formal/lean/audit/S1/HostMixedPollingCertificate.lean)
+  reduces the verified listener at all active depths to the
+  [two return states](../formal/lean/audit/S1/HostMixedPollingReturns.lean)
+  and the retained duties for other observation functions. This
+  uses the checked layout, a slice of at least 19, positive worker
+  steps and at least two worker frames. Twelve launches exercised
+  both choices. The probe refused 24 small worker budgets, twelve
+  occupied destinations and eleven source mutations.
+* [The next poll](../formal/lean/audit/S1/HostMixedPollingArrivalCount.lean)
+  preserves the grant or refusal frame across errors and successes.
+  The probe checked 15 retries and ten later accepts, including
+  both highest unsigned 64-bit counts. At a limit of one, both
+  branches closed the socket and reached the atomic poll.
+  All 27 short clocks failed. [The limit proof](../formal/lean/audit/S1/HostMixedPollingBoundary.lean)
+  checks the comparison with the actual count. Shutdown and
+  interleavings with active workers still need general proofs.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38317,8 +38334,8 @@ done
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 11,819 declarations and 2,955 named conclusions
-in 922 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 12,193 declarations and 3,064 named conclusions
+in 966 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
