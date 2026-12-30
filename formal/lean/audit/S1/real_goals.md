@@ -2022,6 +2022,26 @@ invariants. [The tightness proof](HostFlowDynamicTight.lean)
 shows why equal step and depth limits are insufficient in the
 presence of an unconditional recursive call.
 
+[The uniform rule](HostFlowDynamicSource.lean) requires a single
+clock threshold over observations and worlds for each invocation.
+[Execution on the host](HostFlowDynamicExecution.lean) supplies the
+corresponding local obligations. [The extension](HostFlowDynamicExtended.lean)
+handles declaration-only allocator entries. [The reverse direction](HostFlowDynamicRecover.lean)
+requires the extra allocator intrinsics to be absent.
+
+[Closed host selections](HostFlowDynamicSelection.lean) covered
+68 of the 74 bodies, including 39 ordinary and 29 service bodies.
+[The ordinary source theorem](HostFlowDynamicRegular.lean) covers all
+42 ordinary bodies given the checked answers or a successful receipt
+check, under the decoded equations. [Four service routes](HostFlowDynamicServices.lean)
+supply 16 more bodies under their execution checks. [The Echo
+test](HostFlowDynamicEchoCheck.lean) adds 13 entries with legal
+argument examples. [Its classification](HostFlowDynamicEcho.lean)
+excludes the two uninhabited worker entries on this machine and
+the listener, which stops at the mutex constructor. The combined
+result covers 71 distinct bodies. The shared execution proof for
+Echo slots 7, 10 and 14 is separate.
+
 ## Static preparation of Windows host calls
 
 Use a trusted Windows `real_goals.sh` comparison with `--host-questions`
@@ -4595,6 +4615,26 @@ leads immediately to return. [The combined rule](HostMixedRefusal.lean)
 keeps all other outcomes, including faults, uncovered listener
 setups and other inputs. This still leaves universal continuation
 safety open.
+
+### Startup limits and outstanding tasks
+
+[The prefix interpreter](HostMixedPrefixCut.lean) separates
+permanent depth exhaustion from an unfinished recording.
+[The entry proof](HostMixedPrefixCases.lean) transfers the limit
+across allocation oracles, cursors and step allowances. [A check
+at the caller's fuel](HostMixedPrefixAdaptive.lean) keeps the
+unrecognized cases open. [The reply log](HostMixedPrefixReplies.lean)
+only constrains queries actually consumed. The terminal guard
+therefore covers every suffix of the recorded input.
+
+[The task rule](HostMixedLocalLaunch.lean) starts with the launch
+frame, the mutex and the atomic cell. A task specification with
+closed transition rules that excludes the raw constructor handles
+supplies both progress and absence of new allocation queries at
+every reached state. [The receipt theorem](HostMixedLocalReceipt.lean)
+uses these local obligations on the renewed driver. It retains
+the missing setups and unmatched inputs. Constructing that
+specification for every launch remains open.
 
 ### Rules v1 inventory and execution
 

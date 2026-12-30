@@ -37865,8 +37865,52 @@ at equal limits and step exhaustion with one more frame. The
 general translation from published conditions to the local duties
 remains open.
 
-The kernel replay checked 8,608 declarations and 2,182 named conclusions
-in 652 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+With the same task-level imports, measure the remaining coverage
+and test the listener's startup inputs.
+
+```sh
+export LEAN_PATH=/tmp/s1-task-levels
+for name in HostFlowDynamicInventoryProbe HostFlowDynamicServicesProbe; do
+  lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+    "$audit/$name.lean" /tmp/s1-task/inputs || exit 1
+done
+for name in HostFlowDynamicEchoProbe HostMixedPrefixProbe HostMixedPrefixRepliesProbe; do
+  lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+    "$audit/$name.lean" /tmp/s1-task/inputs/echo.json || exit 1
+done
+```
+
+[The host selection](../formal/lean/audit/S1/HostFlowDynamicSelection.lean)
+covered **68/74** bodies and 11 complete packages. Its controls
+refused the six omitted bodies, four incomplete packages and empty
+and out-of-range selections in each package. The [ordinary rule](../formal/lean/audit/S1/HostFlowDynamicRegular.lean)
+derives [uniform execution](../formal/lean/audit/S1/HostFlowDynamicExecution.lean)
+from all 42 ordinary bodies under the decoded equations and
+checked answers. There are 39 bodies in both sets.
+[The service proof](../formal/lean/audit/S1/HostFlowDynamicServices.lean)
+requires separate execution checks. It verified 16 bodies in
+four packages and rejected eight allocator edits, twelve mismatches,
+four unsupported routes and four Echo route choices.
+[Echo](../formal/lean/audit/S1/HostFlowDynamicEchoCheck.lean)
+admitted 13 ordinary entries, rejecting three additional slots,
+13 missing bodies and the absent parent. In total these source
+implications cover **71/74** bodies. Echo 7 and 14 need shared
+arguments, and 10 needs scheduling after the mutex constructor.
+
+[The prefix check](../formal/lean/audit/S1/HostMixedPrefixCases.lean)
+tested eight nested depth limits, 64 short runs, four returns and
+four handoffs. Two malformed inputs failed. [The tape guard](../formal/lean/audit/S1/HostMixedPrefixReplies.lean)
+uses only the replies recorded before a limit and covers every
+unused suffix. The probe checked two environment prefixes, 18
+suffix and budget combinations and four changed answers.
+[The launch rule](../formal/lean/audit/S1/HostMixedLocalLaunch.lean)
+uses a local task invariant to rule out faults and further
+allocation queries. [The receipt result](../formal/lean/audit/S1/HostMixedLocalReceipt.lean)
+still requires this invariant at every successful setup, safety
+of the remaining unprepared inputs and the [unrecognized entry cases](../formal/lean/audit/S1/HostMixedPrefixAdaptive.lean).
+
+The kernel replay checked 8,763 declarations and 2,233 named conclusions
+in 667 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
