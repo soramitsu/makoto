@@ -1,6 +1,36 @@
-// Build a reusable block one eighth as large. Checking the entire
+lemma joined_length(xs: Seq<u8>, ys: Seq<u8>)
+    ensures xs.concat(ys).len() == xs.len() + ys.len()
+{}
+
+lemma shifted(ys: Seq<u8>, n: int, byte: u8)
+    requires 0 <= n
+    requires forall |j in 0..ys.len()| ys[j] == byte
+    ensures forall |j in n..n + ys.len()| ys[j - n] == byte
+{
+    assert forall |j in n..n + ys.len()| ys[j - n] == byte by {
+        assert ys[j - n] == byte;
+    };
+}
+
+// Appending equal bytes to equal bytes leaves only equal bytes. The joined
+// sequence is a parameter, so that a checked build joins it only once.
+lemma joined(zs: Seq<u8>, xs: Seq<u8>, ys: Seq<u8>, byte: u8)
+    requires zs == xs.concat(ys)
+    requires forall |j in 0..xs.len()| xs[j] == byte
+    requires forall |j in xs.len()..xs.len() + ys.len()| ys[j - xs.len()] == byte
+    ensures forall |j in 0..xs.len() + ys.len()| zs[j] == byte
+{}
+
+lemma pushed(xs: Seq<u8>, byte: u8)
+    requires forall |j in 0..xs.len()| xs[j] == byte
+    ensures xs.push(byte).len() == xs.len() + 1
+    ensures forall |j in 0..xs.push(byte).len()| xs.push(byte)[j] == byte
+{}
+
+// Build a reusable block one quarter as large and append it four times to
+// the at most three bytes that are left over. Checking the entire
 // initialized prefix at each iteration then costs linear time overall.
-// The smaller buffers together use less than a seventh of the result.
+// The smaller buffers together use at most a third of the result.
 fn fill(byte: u8, size: usize) -> Option<Vec<u8>>
     uses alloc
     ensures match result {
@@ -10,34 +40,39 @@ fn fill(byte: u8, size: usize) -> Option<Vec<u8>>
     decreases size
 {
     let mut bytes: Vec<u8> = vec_new();
+    proof { assert bytes.len() == 0; }
     let room = vec_try_reserve(&mut bytes, size);
     if !room { return None; }
-    if size <= 16384 && byte == 0 {
-        let zeros = [0u8;16384];
-        vec_extend_from_slice(&mut bytes,&zeros[0..size]);
-        return Some(bytes);
-    }
-    if size < 8 {
-        for i in 0usize..size {
-            if bytes.len() >= size { return None; }
-            vec_push(&mut bytes,byte);
-        }
-        return Some(bytes);
-    }
-    let block = fill(byte,size/8)?;
-    if block.len() != size/8 || block.len() == 0 { return None; }
+    let rest = size%4;
     let mut used = 0usize;
-    while used < size
+    while used < rest
+        invariant used <= rest && bytes.len() == used
+        invariant capacity(bytes) >= size
+        invariant forall |j in 0..used| bytes[j] == byte
+        decreases rest-used
+    {
+        proof { pushed(bytes@, byte); }
+        vec_push(&mut bytes,byte);
+        used += 1;
+    }
+    if used >= size { return Some(bytes); }
+    let block = fill(byte,size/4)?;
+    if block.len() == 0 { return None; }
+    while size-used >= block.len()
         invariant used <= size && bytes.len() == used
         invariant capacity(bytes) >= size
         invariant forall |j in 0..used| bytes[j] == byte
         decreases size-used
     {
-        let left = size-used;
-        let n = if left < block.len() { left } else { block.len() };
-        vec_extend_from_slice(&mut bytes,&block[0..n]);
-        used += n;
+        proof {
+            joined_length(bytes@, block@);
+            shifted(block@, bytes@.len(), byte);
+            joined(bytes@.concat(block@), bytes@, block@, byte);
+        }
+        vec_extend_from_slice(&mut bytes,&block);
+        used += block.len();
     }
+    if used != size { return None; }
     Some(bytes)
 }
 
