@@ -81,7 +81,8 @@ structure Checked (p : Schema.Program) (a : Interface) (f : Func) (j : Job) : Pr
   slot : p.fns[j.caller.callee]? = some j.fn
   same : j.fn.params.length = f.params.length
   found : j.fn.body = some j.body
-  tested : Export.check p j.fn a = some (j.output,j.count)
+  header : Export.Header p j.fn a
+  scanned : Export.scan p j.fn a (Export.start j.fn) j.body = some (j.output,j.count)
 
 theorem checked {p : Schema.Program} {a : Interface} {f : Func} {j : Job}
     (ok : check p a f = some j) : Checked p a f j := by
@@ -89,7 +90,9 @@ theorem checked {p : Schema.Program} {a : Interface} {f : Func} {j : Job}
     Option.pure_def,Option.some.injEq,List.all_eq_true,Prod.exists] at ok
   obtain ⟨_,_,_,⟨ret,_⟩,_,⟨kinds,size⟩,_,all,r,⟨code,fn,ex⟩,_,⟨moves,opt,bind,neq⟩,
     _,arm,g,idx,_,⟨same,_⟩,body,found,u,n,test,rfl⟩ := ok
-  refine ⟨ret,kinds,size,List.all_eq_true.mpr ?_,?_,?_,moves,opt,bind,neq,arm,idx,same,found,test⟩
+  obtain ⟨h,_,fnBody,scan⟩ := Export.checked test
+  cases Option.some.inj (fnBody.symm.trans found)
+  refine ⟨ret,kinds,size,List.all_eq_true.mpr ?_,?_,?_,moves,opt,bind,neq,arm,idx,same,found,h,scan⟩
   · intro qi mem
     simpa only [Bool.and_eq_true] using (Bool.and_eq_true_iff.mp (all qi mem)).1
   · intro i lt

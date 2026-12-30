@@ -16,10 +16,8 @@ variable {p : Schema.Program} {a : Interface} {f : Func} {j : Job}
 
 theorem producer (sel : Checked p a f j) :
     Export.Header p j.fn a ∧
-    Export.scan p j.fn a (Export.start j.fn) j.body = some (j.output,j.count) := by
-  obtain ⟨h,body,fn,scanned⟩ := Export.checked sel.tested
-  cases Option.some.inj (fn.symm.trans sel.found)
-  exact ⟨h,scanned⟩
+    Export.scan p j.fn a (Export.start j.fn) j.body = some (j.output,j.count) :=
+  ⟨sel.header,sel.scanned⟩
 
 theorem delegated (sel : Checked p a f j) (ok : Static.Admissible p f args) :
     Static.Admissible p j.fn args := by

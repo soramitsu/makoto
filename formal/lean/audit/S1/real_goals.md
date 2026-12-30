@@ -6051,6 +6051,52 @@ toolchain label remains an input. This checks neither a signature
 nor a rebuild. The scalar rule excludes examples, user types,
 constants, spec functions and unsupported operators.
 
+[The cooperative budget theorem](HostFuelBound.lean) applies to
+every initial program, cursor, seed and finite answer list.
+After `8 * steps + 3` answers the system has stopped. Every
+extension preserves the entire state. A live prefix of length
+`k` satisfies `k + savedWork ≤ 8 * spent + 2` at every
+finite task cutoff, with `spent ≤ steps` and
+`next ≤ spent + 2`. The work counts continuations and lock
+waits across the live and suspended frames. The proof permits
+faults, rejected operations and deadlock. It makes no progress
+claim for an unlimited budget or the Windows runtime.
+
+[The paired termination theorem](HostFuelWindows.lean)
+takes the scheduled result for the two Windows releases and
+any answer list of length at least `8 * steps + 3`. It locates
+the first terminal answer and preserves the whole state for
+every continuation. The live prefix has exactly two selectors
+per answer. The last answer gives either a diagnosed refusal,
+a deadlock with a cause, or two final selectors for the exit
+or Core fault. It needs no selector input or fairness guarantee.
+
+[The range proof](DataStreamRangePacket.lean) derives
+integer bounds from guards, aliases and literal arithmetic after
+a finite sequence of byte reads. It checks all regenerated
+obligations for the admitted control fragment. [Paired execution](DataStreamRangeReturn.lean)
+gives a result in the claimed interval or matching resource
+cutoffs. [A counterexample](DataStreamRangeCounter.lean)
+refutes the whole packet at every search budget. Failure of
+a single search pass alone leaves the question open.
+
+[The cross-call Shared rule](HostFlowDynamicTransferSource.lean)
+checks a contracted producer and its consumers together. Each
+consumer moves the inputs in order, calls the producer, binds
+the optional result and returns unit. The successful arm may
+clone, move and drop the aliases. The packet includes the actual
+call requirements and both postconditions. [Failed contracts](HostFlowDynamicTransferRefusal.lean)
+refute the generated goals even when allocation succeeds.
+This audit does not require published certificates.
+
+[The return proof](HostLockReturn.lean) uses the bottom
+frame of every task. That frame never requests a callback
+unlock, including after a spawn, call, wait or resume. For
+a registry-checked program, a normal outer return has an empty
+lock stack and no busy cell. The return preserves all cells,
+clears only that task's stack and cannot be rejected by the
+scheduler. A fault inside a lock callback can leave a cell busy.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

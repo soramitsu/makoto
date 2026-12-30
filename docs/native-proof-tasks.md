@@ -38942,6 +38942,47 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   after paired replay. The two Windows builds of gate and files
   matched 48 file identities. All four correctly failed the full
   scalar route because those packages also have examples.
+* [The cooperative budget probe](../formal/lean/audit/S1/HostFuelProbe.lean)
+  uses the paired replay input for Echo. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFuelProbe.lean" /tmp/windows-pair/inputs/echo.json`.
+  Both cursors agreed on 1,664 terminal runs across 16 scenarios,
+  13 budgets and four seeds. All 20,222 live prefixes passed
+  the work and task checks. There were 9,142 uncharged ticks
+  including 166 pre-lock waits. An empty loop stayed live after
+  six answers with only two charged ticks.
+* [The paired terminal replay](../formal/lean/audit/S1/HostFuelWindowsProbe.lean)
+  reads the Core and both sets of files at the actual entry.
+  Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFuelWindowsProbe.lean" /tmp/windows-pair/inputs /tmp/windows-pair/x86_64 /tmp/windows-pair/aarch64 echo gate pair`.
+  [The theorem](../formal/lean/audit/S1/HostFuelWindows.lean)
+  gives two selectors per live answer and bounds the first
+  terminal answer by eight times the budget plus three.
+  The service certificate and task control use distinct models.
+* [The range probe](../formal/lean/audit/S1/DataStreamRangeProbe.lean)
+  checks six generated readers with one, two and five reads
+  in both branch orientations. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataStreamRangeProbe.lean"`.
+  Two passes proved 38 obligations. One pass left the
+  read-dependent postconditions open. The two interpreters agreed
+  on 28 successes and 18 cutoffs. Four false packets were refuted
+  by execution and two malformed byte sequences were rejected.
+* [The Shared transfer probe](../formal/lean/audit/S1/HostFlowDynamicTransferProbe.lean)
+  exercises two contracted consumers, one producer and six
+  source obligations. With the audit stack setting, run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicTransferProbe.lean"`.
+  It checked 16 handoffs and 48 cutoffs. Six contract edits
+  reopened the expected goals. Nine structural edits, a changed
+  spelling and two byte edits were rejected.
+* [The task return probe](../formal/lean/audit/S1/HostLockReturnProbe.lean)
+  uses the same paired Echo input. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostLockReturnProbe.lean" /tmp/windows-pair/inputs/echo.json`.
+  Both cursors agreed across 64 runs, 600 live prefixes and 56
+  normal outer returns, including 16 worker returns. Controls
+  include two missing bodies, a depth fault with a lock held
+  and an invalid worker finish with a forged bottom frame.
+  The paired terminal replay above checked 233 Echo pairs,
+  eight Gate pairs and 20 Pair claims, exercising 7,304 selectors
+  in 300 terminal runs. There were 72 exits and 228 faults,
+  including deliberately exhausted budgets and failed advice.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38981,8 +39022,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 28,754 declarations and 5,504 named conclusions
-in 1,970 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 29,099 declarations and 5,585 named conclusions
+in 1,995 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
