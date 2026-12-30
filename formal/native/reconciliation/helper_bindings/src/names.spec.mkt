@@ -1,0 +1,72 @@
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+
+/// Changed names, paired by position. Both lists have no repetitions.
+pub struct Names {
+    pub left: Pool,
+    pub right: Pool,
+}
+
+/// Classify one C token of the generated emulator. One is a static
+/// scratch cell, two a jump label and three a local variable. Zero is
+/// any other token.
+pub fn kind(token: &[u8]) -> usize
+    ensures result <= 3;
+example kind(b"zghz312") == 1;
+example kind(b"end_cleanup_7") == 2;
+example kind(b"zelshadowz312") == 3;
+example kind(b"zshadowz312") == 0;
+example kind(b"zcbz3") == 0;
+example kind(b"zghz312") != 4;
+
+/// Record a refusal unless an earlier one is present. The result is None.
+pub fn refuse(why: &mut Vec<u8>, reason: &[u8]) -> Option<()>
+    uses alloc
+    ensures result == None;
+example refuse([] => [120],b"x") admits None;
+example refuse([] => [120],b"x") forbids Some(());
+
+/// Spans of all tokens, without the comments and the space between them.
+pub fn tokens(text: &[u8], why: &mut Vec<u8>) -> Option<Vec<[usize;2]>>
+    uses alloc
+    ensures match result { Some(ts) => ts.len() <= text.len(), None => true, };
+example tokens(b"a;",[] => []) admits Some([[0,1],[1,2]]);
+example tokens(b"a",[] => []) forbids Some([[0,1],[0,1]]);
+
+/// Compare the token at an index. An index past the end is unequal.
+pub fn is(text: &[u8], ts: &[[usize;2]], i: usize, key: &[u8]) -> bool
+    ensures result ==> i < ts.len();
+example is(b"a;",[[0,1],[1,2]],1,b";") == true;
+example is(b"a;",[[0,1],[1,2]],2,b";") == false;
+example is(b"a;",[[0,1],[1,2]],2,b";") != true;
+
+/// Join the tokens with single spaces.
+pub fn spaced(text: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => out.len() <= 2*text.len(), None => true, };
+example spaced(b"a ;",[] => []) admits Some([97,32,59]);
+example spaced(b"",[] => []) forbids Some([32]);
+
+/// Match two bodies token for token, up to a one-to-one renumbering of
+/// the generated names. Return the names that change.
+pub fn correspond(left: &[u8], right: &[u8], why: &mut Vec<u8>) -> Option<Names>
+    uses alloc
+    ensures match result { Some(_) => left.len() > 0 || right.len() == 0, None => true, };
+example correspond(b"1",b"2",[] => [120]) admits None;
+example correspond(b"",b"2",[] => [120]) forbids Some(Names { left:empty_pool(), right:empty_pool() });
+
+/// Apply the changed names at token boundaries.
+pub fn rename(text: &[u8], names: &Names, why: &mut Vec<u8>) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => text.len() > 0 || out.len() == 0, None => true, };
+example rename(b"a",Names { left:empty_pool(), right:empty_pool() },[] => []) admits Some([97]);
+example rename(b"",Names { left:empty_pool(), right:empty_pool() },[] => []) forbids Some([97]);
+
+/// Require each generated name to have one declaration, and each use to
+/// lie in the block of that declaration. Labels need a declaration and
+/// one definition. Scratch cells belong to the file scope and are skipped.
+pub fn bindings(text: &[u8], why: &mut Vec<u8>) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => text.len() > 0, None => true, };
+example bindings(b"{}",[] => []) admits Some(());
+example bindings(b"",[] => [120]) forbids Some(());

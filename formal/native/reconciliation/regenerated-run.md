@@ -52,8 +52,9 @@ z3-solver 5.5.0.0 and unicorn 2.1.4. Put the platform compiler first on
 output of [regenerate_sail.sh](regenerate_sail.sh). Set `snapshot` to the
 pinned historical `armv9.c.gz` and `runtime0171` to the extracted
 `sail-0.17.1/lib` directory. Check the
-[Makoto branch decoder](regenerated_branches/README.md) with the local
-Kamotsu build before recording either model.
+[Makoto branch decoder](regenerated_branches/README.md) and the
+[record readers](run_records/README.md) with the local Kamotsu build
+before recording either model.
 
 ```sh
 d=formal/native/reconciliation
@@ -61,7 +62,7 @@ e=target/services-02
 work=$(mktemp -d)
 gmp=$(brew --prefix gmp)
 sh "$d/regenerated_branches/test.sh"
-"$py" -OB "$d/regenerated_run.py" --controls
+sh "$d/regenerated_run.sh" --controls
 "$py" -OB "$d/regenerated_run.py" --evidence "$e" --profile snapshot \
   --mode tail --model "$snapshot" --runtime "$runtime0171" \
   --gmp "$gmp" --out "$work/snapshot"

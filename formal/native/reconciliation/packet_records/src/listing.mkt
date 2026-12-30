@@ -1,0 +1,121 @@
+// The sources.json of a packet maps repository paths to their digests.
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::append;
+use std::bytes::equal;
+use std::json::field;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_value::encoded;
+use std::json_value::member_offsets;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use support::check;
+use support::named;
+
+// Keep the recorded order, so a refusal names the same files.
+fn listing(folder: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let data = support::load(&folder,b"sources.json",2097152)?;
+    let doc = match std::json_object::checked(&data) {
+        Some(found) => found,
+        None => { check(false,b"invalid JSON in sources.json")?; vec_new() },
+    };
+    let list = field(&doc,0,b"source_files");
+    check(list < doc.len(),b"missing source files")?;
+    encoded(&doc,list)
+}
+
+fn hashes(tree: &[u8], files: &[u8]) -> Option<usize> uses alloc,fs,io {
+    let rows = member_offsets(&files,0)?;
+    let mut changed: Vec<u8> = vec_new();
+    let mut shown = 0usize;
+    for i in 0usize..rows.len()
+        invariant shown <= 5
+    {
+        if i >= rows.len() { return None; }
+        let name = string(&files,rows[i].key)?;
+        let digest = support::digest_at(&files,rows[i].value);
+        let path = match std::path::join(&tree,&name) { Ok(p) => p, Err(_) => { return None; }, };
+        match std::fs::read(&path,67108864) {
+            Ok(data) => {
+                let found = std::sha256::hex(&data);
+                if !equal(&found,&digest) && shown < 5 {
+                    if shown > 0 {
+                        let ok = append(&mut changed,b", ");
+                        if !ok { return None; }
+                    }
+                    let ok = append(&mut changed,&name);
+                    if !ok { return None; }
+                    shown += 1;
+                }
+            },
+            Err(_) => {
+                let label = std::path::file_name(&name)?;
+                named(false,b"bad input ",&label)?;
+            },
+        }
+    }
+    named(shown == 0,b"changed source ",&changed)?;
+    Some(rows.len())
+}
+
+// Every earlier name remains, and a changed one was saved.
+fn continuous(prior: &[u8], latest: &[u8], saved: &[Vec<u8>]) -> Option<bool> uses alloc {
+    let rows = member_offsets(&prior,0)?;
+    let later = index(&latest,0)?;
+    let mut names = std::byte_pool::pool();
+    for i in 0usize..saved.len() {
+        if i >= saved.len() { return None; }
+        let id = std::byte_pool::intern(&mut names,&saved[i])?;
+        if get(&later,&saved[i]) == None { return Some(false); }
+    }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&prior,rows[i].key)?;
+        match get(&later,&name) {
+            Some(at) => {
+                if !same_encoded(&prior,rows[i].value,&latest,at) &&
+                   std::byte_pool::locate(&names,&name) == None { return Some(false); }
+            },
+            None => { return Some(false); },
+        }
+    }
+    Some(true)
+}
+
+pub fn current(pins: &[u8], root: &[u8], before: &[u8], repo: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || before.len() == 0 { return None; }
+    let prior = listing(&before)?;
+    let latest = listing(&root)?;
+    let folder = match std::path::join(&root,b"superseded") { Ok(p) => p, Err(_) => { return None; }, };
+    let saved = match std::file_tree::files(&folder,65536,64) {
+        Some(files) => files,
+        None => { check(false,b"unsaved difference from the parent sources")?; vec_new() },
+    };
+    let wanted = unsigned(&pins,field(&pins,0,b"previous"))?;
+    let kept = continuous(&prior,&latest,&saved)?;
+    check(kept && member_offsets(&prior,0)?.len() as u64 == wanted,
+        b"unsaved difference from the parent sources")?;
+    let total = hashes(&repo,&latest)?;
+    let mut out = writer();
+    put(&mut out,b"Matched ");
+    number(&mut out,total as u64);
+    put(&mut out,b" current sources and ");
+    number(&mut out,saved.len() as u64);
+    put(&mut out,b" saved originals.\n");
+    finish(out)
+}
+
+pub fn restored(before: &[u8], tree: &[u8]) -> Option<Vec<u8>> {
+    if before.len() == 0 { return None; }
+    let prior = listing(&before)?;
+    let total = hashes(&tree,&prior)?;
+    let mut out = writer();
+    put(&mut out,b"Restored all ");
+    number(&mut out,total as u64);
+    put(&mut out,b" sources of the parent packet.\n");
+    finish(out)
+}

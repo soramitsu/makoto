@@ -143,7 +143,7 @@ d=formal/native/reconciliation
 sh "$d/initial_bank/test.sh"
 sh "$d/concrete_runs/test.sh"
 sh "$d/concrete_events/test.sh"
-python3.12 -OBS "$d/semantics_packet.py" --stage concrete "$root" --jobs 3
+sh "$d/semantics_packet.sh" --stage concrete "$root" --jobs 3
 ```
 
 For fresh execution on the tested Apple silicon configuration use the

@@ -1,0 +1,465 @@
+use std::byte_pool::Pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::ordered;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::take;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::json::count;
+use std::json::is_value;
+use std::json::item;
+use std::json_object::Index;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::source_text::escape_identifier;
+use std::source_text::find_last;
+use std::template::render_one;
+use target::Prototypes;
+use target::definition;
+use target::head;
+
+// The decoder with four unreachable source calls.
+fn insertion(name: &[u8]) -> bool {
+    equal(&name,b"zdecode_ins_advsimd_elt_aarch64_instrs_vector_transfer_vector_insert")
+}
+
+// The first row of each kind, as members of one object.
+struct Cases { seen: Pool, rows: Writer }
+
+struct Audit {
+    declared: Pool,
+    profiles: Vec<Vec<u8>>,
+    hidden: Pool,
+    enums: Pool,
+    signature: Cases,
+    header: Cases,
+    site: Cases,
+    signatures: Writer,
+    sites: Writer,
+    erased: Writer,
+    dimensions: Writer,
+    scope: Vec<u8>,
+    insert: Vec<u8>,
+    dimension: Vec<u8>,
+}
+
+fn require(ok: bool, reason: &[u8]) -> Option<()> uses io {
+    if ok { return Some(()); }
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn cases() -> Cases uses alloc { Cases { seen:pool(),rows:writer() } }
+
+fn text(d: &[u8], row: usize, index: usize) -> Option<Vec<u8>> uses alloc {
+    string(&d,item(&d,row,index))
+}
+
+// Start the next member of an object that is written piece by piece.
+fn member(out: &mut Writer, key: &[u8]) -> Option<()> uses alloc {
+    let label = encode(&key)?;
+    let begun = std::byte_writer::length(&out)?;
+    if begun > 0 { put(&mut out,b","); }
+    put(&mut out,&label);
+    put(&mut out,b":");
+    Some(())
+}
+
+fn first_of(all: &mut Cases, key: &[u8], row: &[u8]) -> Option<()> uses alloc {
+    let before = size(&all.seen);
+    let id = intern(&mut all.seen,&key)?;
+    if id != before { return Some(()); }
+    member(&mut all.rows,&key)?;
+    put(&mut all.rows,&row);
+    Some(())
+}
+
+fn joined(parts: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&parts[i]);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn quoted(data: &[u8], start: usize, stop: usize) -> Option<Vec<u8>> uses alloc {
+    if start > stop || stop > data.len() { return None; }
+    encode(&data[start..stop])
+}
+
+// Read one declaration. Its live routine must have the expected header.
+fn declaration(a: &mut Audit, decls: &[u8], key: usize, value: usize, model: &[u8], spans: &[u8],
+               table: &Index, all: &Prototypes) -> Option<()> uses alloc,io
+{
+    let name = string(&decls,key)?;
+    let before = size(&a.declared);
+    let id = intern(&mut a.declared,&name)?;
+    if id != before || count(&decls,value)? != 5 { return None; }
+    let source = [encoded(&decls,item(&decls,value,2))?,encoded(&decls,item(&decls,value,3))?,
+                  encoded(&decls,item(&decls,value,4))?];
+    let sail = joined(&source)?;
+    let profile = surface::signature(&sail,0)?;
+    let args = array_offsets(&profile,item(&profile,0,0))?;
+    let live = locate(&all.names,&name);
+    let at = match live { Some(i) => i, None => all.starts.len(), };
+    if at >= all.starts.len() || at >= all.stops.len() {
+        require(args.len() == 0,b"missing non-unit routine")?;
+        intern(&mut a.hidden,&name)?;
+    } else {
+        let range = definition(&spans,&table,&name,model.len())?;
+        if range[0] > range[1] || range[1] > model.len() { return None; }
+        let code = copy(&model[range[0]..range[1]])?;
+        let parts = head(&code,&name)?;
+        let given = encoded(&profile,item(&profile,0,0))?;
+        let row = [given,quoted(&model,all.starts[at],all.stops[at])?,quoted(&code,parts[0],parts[1])?,
+                   quoted(&code,parts[2],parts[3])?];
+        let header = joined(&row)?;
+        let dummy = calls::header(&header,0)?;
+        member(&mut a.signatures,&name)?;
+        put(&mut a.signatures,b"{\"file\":");
+        put_json(&mut a.signatures,&decls,item(&decls,value,0))?;
+        put(&mut a.signatures,b",\"name\":");
+        put_json(&mut a.signatures,&decls,item(&decls,value,1))?;
+        put(&mut a.signatures,b",\"val\":");
+        put(&mut a.signatures,&source[0]);
+        put(&mut a.signatures,b",\"unit_formal\":");
+        put(&mut a.signatures,&dummy);
+        put(&mut a.signatures,b",\"parameters\":");
+        put(&mut a.signatures,&row[0]);
+        put(&mut a.signatures,b",\"finite\":");
+        put_json(&mut a.signatures,&profile,item(&profile,0,1))?;
+        put(&mut a.signatures,b"}");
+        examples(&mut a,&profile,&args,&sail,&header)?;
+    }
+    let room = vec_try_reserve(&mut a.profiles,1);
+    if !room { return None; }
+    vec_push(&mut a.profiles,profile);
+    Some(())
+}
+
+// Keep the first routine with each carrier, and the enums in use.
+fn examples(a: &mut Audit, profile: &[u8], args: &[usize], sail: &[u8], header: &[u8]) -> Option<()> uses alloc {
+    let mut copied = false;
+    let mut wide = 0usize;
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        let abi = text(&profile,args[i],3)?;
+        let source = text(&profile,args[i],0)?;
+        first_of(&mut a.signature,&abi,&sail)?;
+        first_of(&mut a.header,&abi,&header)?;
+        if i < 2 && equal(&abi,b"int64_t") && wide < 2 { wide += 1; }
+        if ends_with(&source,b"__arg") { copied = true; }
+        if starts_with(&abi,b"enum ") {
+            let typ = text(&profile,args[i],2)?;
+            intern(&mut a.enums,&typ)?;
+        }
+    }
+    if args.len() == 0 {
+        first_of(&mut a.signature,b"unit",&sail)?;
+        first_of(&mut a.header,b"unit",&header)?;
+    }
+    if wide == 2 {
+        first_of(&mut a.signature,b"pair",&sail)?;
+        first_of(&mut a.header,b"pair",&header)?;
+    }
+    if copied {
+        first_of(&mut a.signature,b"copy",&sail)?;
+        first_of(&mut a.header,b"copy",&header)?;
+    }
+    Some(())
+}
+
+fn same_type(d: &[u8], a: usize, b: usize) -> bool { std::json_value::same(&d,a,b) }
+
+// Classify one call and keep the first slot of each kind. The result is
+// whether the call passes a dimension in a temporary.
+fn slot(a: &mut Audit, profile: &[u8], sail: &[u8], generated: &[u8], call: usize, first: bool)
+    -> Option<bool> uses alloc,io
+{
+    let actual = encoded(&generated,item(&generated,call,1))?;
+    let types = encoded(&generated,item(&generated,call,2))?;
+    let parts = [encoded(&profile,item(&profile,0,0))?,encoded(&profile,item(&profile,0,1))?,
+                 encoded(&profile,item(&profile,0,2))?,copy(&sail)?,actual,types];
+    let row = joined(&parts)?;
+    let kinds = calls::site(&row,0)?;
+    let pair = [row,kinds];
+    let kept = joined(&pair)?;
+    let rows = array_offsets(&pair[1],0)?;
+    let abi = array_offsets(&parts[5],0)?;
+    if rows.len() != abi.len() { return None; }
+    if !first { put(&mut a.sites,b","); }
+    put(&mut a.sites,b"[");
+    put(&mut a.sites,&sail);
+    put(&mut a.sites,b",");
+    put(&mut a.sites,&parts[4]);
+    put(&mut a.sites,b",");
+    put(&mut a.sites,&pair[1]);
+    put(&mut a.sites,b"]");
+    let mut dimension = false;
+    let mut shared = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= abi.len() { return None; }
+        let kind = string(&pair[1],rows[i])?;
+        first_of(&mut a.site,&kind,&kept)?;
+        if equal(&kind,b"dimension_temp") { dimension = true; }
+        if !equal(&kind,b"anonymous") { continue; }
+        for j in 0usize..i {
+            if i >= abi.len() || j >= rows.len() || j >= abi.len() { return None; }
+            if is_value(&pair[1],rows[j],b"\"anonymous\"") && same_type(&parts[5],abi[i],abi[j]) { shared = true; }
+        }
+    }
+    if rows.len() > 1 && abi.len() > 1 && is_value(&pair[1],rows[0],b"\"name\"") &&
+       is_value(&pair[1],rows[1],b"\"name\"") && same_type(&parts[5],abi[0],abi[1]) {
+        first_of(&mut a.site,b"pair",&kept)?;
+    }
+    if shared { first_of(&mut a.site,b"ambiguous",&kept)?; }
+    Some(dimension)
+}
+
+fn scratch(preamble: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut pos = 0usize;
+    while pos < preamble.len() decreases preamble.len()-pos {
+        let row = std::byte_fields::line(&preamble,pos)?;
+        pos = row.next;
+        let pair = match std::byte_pattern::full_match(&preamble[row.start..row.end],b"@w@ zghz3@d@;") {
+            Some(found) => found,
+            None => { continue; },
+        };
+        if pair.len() != 2 { return None; }
+        if !equal(&pair[0],b"sail_int") && !equal(&pair[0],b"lbits") { continue; }
+        let name = concat(b"zghz3",&pair[1])?;
+        let typ = encode(&pair[0])?;
+        member(&mut out,&name)?;
+        put(&mut out,&typ);
+    }
+    let rows = finish(out)?;
+    render_one(b"{@0@}",&rows)
+}
+
+// The generated expression of every dimension in one decoder.
+fn fragments(a: &mut Audit, body: &[u8], preamble: &[u8], profile: &[u8], sail: &[u8], generated: &[u8])
+    -> Option<()> uses alloc,io
+{
+    let declared = scratch(&preamble)?;
+    let params = array_offsets(&profile,item(&profile,0,0))?;
+    let mut index = params.len();
+    for i in 0usize..params.len() {
+        if i >= params.len() { return None; }
+        let name = text(&profile,params[i],0)?;
+        if index == params.len() && equal(&name,b"esize") { index = i; }
+    }
+    let starts = target::calls(&body)?;
+    let rows = array_offsets(&sail,0)?;
+    let made = array_offsets(&generated,0)?;
+    let why = b"dimension length binding";
+    require(index < params.len() && starts.len() == rows.len() && made.len() == rows.len(),&why)?;
+    for i in 0usize..starts.len() {
+        if i >= starts.len() || i >= rows.len() || i >= made.len() { return None; }
+        let actual = item(&generated,made[i],1);
+        let length = text(&generated,actual,0)?;
+        let name = text(&generated,actual,1)?;
+        let source = text(&sail,rows[i],0)?;
+        let expected = render_one(b"INT64_C(@0@)",&source)?;
+        let ok = equal(&length,&expected) && temporary(&profile,&sail,rows[i],&generated,made[i])?;
+        require(ok,&why)?;
+        let start = render_one(b"int64_t @0@;",&name)?;
+        if starts[i] > body.len() { return None; }
+        let begin = find_last(&body[0..starts[i]],&start);
+        require(begin < starts[i],b"dimension start")?;
+        let parts = [quoted(&body,begin,starts[i])?,encoded(&generated,item(&generated,actual,0))?,
+                     encoded(&generated,item(&generated,actual,index))?,encoded(&generated,item(&generated,actual,1))?,
+                     copy(&declared)?];
+        let row = joined(&parts)?;
+        let begun = std::byte_writer::length(&a.dimensions)?;
+        if begun > 0 { put(&mut a.dimensions,b","); }
+        put(&mut a.dimensions,&row);
+        if a.dimension.len() == 0 { a.dimension = row; }
+    }
+    Some(())
+}
+
+// Whether the first dimension temporary of a call is its second argument.
+fn temporary(profile: &[u8], sail: &[u8], row: usize, generated: &[u8], call: usize) -> Option<bool> uses alloc,io {
+    let parts = [encoded(&profile,item(&profile,0,0))?,encoded(&profile,item(&profile,0,1))?,
+                 encoded(&profile,item(&profile,0,2))?,encoded(&sail,row)?,
+                 encoded(&generated,item(&generated,call,1))?,encoded(&generated,item(&generated,call,2))?];
+    let line = joined(&parts)?;
+    let kinds = calls::site(&line,0)?;
+    Some(is_value(&kinds,item(&kinds,0,1),b"\"dimension_temp\"") &&
+         !is_value(&kinds,item(&kinds,0,0),b"\"dimension_temp\""))
+}
+
+fn decoder(a: &mut Audit, callers: &[u8], key: usize, value: usize, model: &[u8], spans: &[u8],
+           table: &Index, all: &Prototypes) -> Option<()> uses alloc,io
+{
+    let name = string(&callers,key)?;
+    if count(&callers,value)? != 3 { return None; }
+    let goal = text(&callers,value,0)?;
+    let actuals = encoded(&callers,item(&callers,value,1))?;
+    let range = definition(&spans,&table,&name,model.len())?;
+    let at = locate(&all.names,&name)?;
+    if at >= all.stops.len() { return None; }
+    if model.len() < 2 || all.stops[at] > model.len()-2 { return None; }
+    let declared = all.stops[at]+2;
+    if declared > range[0] || range[0] > range[1] || range[1] > model.len() { return None; }
+    let label = encode(&name)?;
+    let parts = [quoted(&model,range[0],range[1])?,copy(&label)?,quoted(&model,declared,range[0])?];
+    let scope = joined(&parts)?;
+    let generated = scope::inspect(&scope,0)?;
+    if let Some(_) = locate(&a.hidden,&goal) {
+        require(equal(&actuals,b"[[]]") && equal(&generated,b"[]"),b"unexpected omission")?;
+        let erased = encode(&goal)?;
+        member(&mut a.erased,&name)?;
+        put(&mut a.erased,&erased);
+        return Some(());
+    }
+    let called = definition(&spans,&table,&goal,model.len())?;
+    require(called[1] < range[0],b"late C definition")?;
+    let owner = locate(&a.declared,&goal)?;
+    if owner >= a.profiles.len() { return None; }
+    let profile = copy(&a.profiles[owner])?;
+    let target_name = encode(&goal)?;
+    let request = [label,target_name,copy(&actuals)?,encoded(&callers,item(&callers,value,2))?,copy(&generated)?];
+    let pair = joined(&request)?;
+    if a.scope.len() == 0 { a.scope = scope; }
+    if insertion(&name) { a.insert = copy(&pair)?; }
+    let kept = calls::pair(&pair,0)?;
+    let rows = array_offsets(&kept,0)?;
+    let made = array_offsets(&generated,0)?;
+    let source = array_offsets(&actuals,0)?;
+    if rows.len() != made.len() || rows.len() > source.len() { return None; }
+    member(&mut a.sites,&name)?;
+    put(&mut a.sites,b"{\"target\":");
+    put(&mut a.sites,&request[1]);
+    put(&mut a.sites,b",\"calls\":[");
+    let mut dimension = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= made.len() { return None; }
+        let sail = encoded(&kept,rows[i])?;
+        let found = slot(&mut a,&profile,&sail,&generated,made[i],i == 0)?;
+        if found { dimension = true; }
+    }
+    put(&mut a.sites,b"],\"pruned\":[");
+    for i in 0usize..source.len() {
+        if i >= source.len() { return None; }
+        if i < rows.len() { continue; }
+        if i > rows.len() { put(&mut a.sites,b","); }
+        put_json(&mut a.sites,&actuals,source[i])?;
+    }
+    put(&mut a.sites,b"]}");
+    if dimension {
+        if declared > range[0] || range[1] > model.len() || range[0] > range[1] { return None; }
+        fragments(&mut a,&model[range[0]..range[1]],&model[declared..range[0]],&profile,&kept,&generated)?;
+    }
+    Some(())
+}
+
+fn names(all: &Pool, sorted: bool) -> Option<Vec<u8>> uses alloc {
+    let ids = ordered(&all)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let id = if sorted { ids[i] } else { i };
+        let name = entry(&all,id)?;
+        let label = encode(&name)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&label);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn object(out: &mut Writer, title: &[u8], rows: &mut Writer) -> Option<()> uses alloc {
+    let data = take(&mut rows)?;
+    put(&mut out,&title);
+    put(&mut out,b"{");
+    put(&mut out,&data);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn record(a: &mut Audit, base: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let types = names(&a.enums,false)?;
+    let inventory = target::enumerations(&model)?;
+    let enums = carriers::enums(&types,&base,&inventory)?;
+    let hidden = names(&a.hidden,true)?;
+    let members = member_offsets(&enums,0)?;
+    if members.len() == 0 || a.scope.len() == 0 || a.insert.len() == 0 || a.dimension.len() == 0 { return None; }
+    let first = text(&enums,members[0].value,0)?;
+    let constructor = escape_identifier(&first,122)?;
+    let example_enum = [encoded(&types,item(&types,0,0))?,encode(&constructor)?,encode(&inventory)?];
+    let shown = joined(&example_enum)?;
+    let dimensions = take(&mut a.dimensions)?;
+    let mut out = writer();
+    object(&mut out,b"{\"signatures\":",&mut a.signatures)?;
+    object(&mut out,b",\"sites\":",&mut a.sites)?;
+    put(&mut out,b",\"hidden\":");
+    put(&mut out,&hidden);
+    object(&mut out,b",\"erased\":",&mut a.erased)?;
+    put(&mut out,b",\"enums\":");
+    put(&mut out,&enums);
+    object(&mut out,b",\"cases\":{\"signature\":",&mut a.signature.rows)?;
+    object(&mut out,b",\"header\":",&mut a.header.rows)?;
+    object(&mut out,b",\"site\":",&mut a.site.rows)?;
+    put(&mut out,b",\"enum\":");
+    put(&mut out,&shown);
+    put(&mut out,b",\"scope\":");
+    put(&mut out,&a.scope);
+    put(&mut out,b",\"insert\":");
+    put(&mut out,&a.insert);
+    put(&mut out,b",\"dimension\":");
+    put(&mut out,&a.dimension);
+    put(&mut out,b"},\"dimensions\":[");
+    put(&mut out,&dimensions);
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+pub fn read(files: &[u8], base: &[u8], model: &[u8], spans: &[u8]) -> Option<Vec<u8>> {
+    if files.len() == 0 { return None; }
+    let source = source::read(&files,true)?;
+    let decls = encoded(&source,item(&source,0,0))?;
+    let callers = encoded(&source,item(&source,0,1))?;
+    let table = std::json_object::index(&spans,0)?;
+    let all = target::prototypes(&model,&spans,&table)?;
+    let mut a = Audit { declared:pool(),profiles:vec_new(),hidden:pool(),enums:pool(),signature:cases(),
+        header:cases(),site:cases(),signatures:writer(),sites:writer(),erased:writer(),dimensions:writer(),
+        scope:vec_new(),insert:vec_new(),dimension:vec_new() };
+    let rows = member_offsets(&decls,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        declaration(&mut a,&decls,rows[i].key,rows[i].value,&model,&spans,&table,&all)?;
+    }
+    // Every live routine has a declaration. The others take no arguments.
+    require(size(&a.hidden) == 15 && size(&a.declared) == 2573+15,b"execution identities")?;
+    let sites = member_offsets(&callers,0)?;
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        decoder(&mut a,&callers,sites[i].key,sites[i].value,&model,&spans,&table,&all)?;
+    }
+    let data = record(&mut a,&base,&model)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

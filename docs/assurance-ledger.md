@@ -13,7 +13,7 @@ before they were merged with master at `5b436b4d` and with the goal scope checks
 at `86823e5f`. Unless an entry says otherwise, they have not been measured again on
 the merged sources. The drivers compare source digests, so on the merged sources
 `--archive` reports `different sources` until the results are measured again.
-`assurance_packet.py` also checks a packet only against the sources it was made
+`assurance_packet.sh` also checks a packet only against the sources it was made
 from and refuses later ones.
 
 Run `formal/ledger/ledger.sh --write` after editing the source
@@ -151,7 +151,7 @@ coverage.
 **Reproduce:** [semantics_flags.md](../formal/native/reconciliation/semantics_flags.md)
 
 ```sh
-python3.12 -OBS formal/native/reconciliation/assurance_packet.py PACKET
+sh formal/native/reconciliation/assurance_packet.sh PACKET
 ```
 
 ### ARM-12 Dispatch, early checks, destructors, exception flag and return for the other decoders

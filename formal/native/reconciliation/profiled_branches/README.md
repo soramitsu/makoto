@@ -11,7 +11,7 @@ PROFILE_LEAN_BIN="$LEAN_BIN" sh formal/native/reconciliation/profiled_branches/t
 ```
 
 The first command checks synthetic headers and programs, both generated
-Lean file digests, 24 recorded source edits and 26 refusals. The optional
+Lean file digests, two parsed views, 24 recorded source edits and 36 refusals. The optional
 second run uses Lean 4.30.0 and leanchecker on the closed path definitions,
 layout operations and generated theorems. It omits the two `caller`
 theorems and `cross`, which require the full trajectory. It checks
@@ -38,8 +38,10 @@ any assumptions. Their reported dependencies are drawn from `propext`,
   The two small JSON fixtures contain the pinned projections needed for
   those checks. They contain no generated model or compiled proof object.
 
-The [paired reader](../regenerated_projection.py) supplies independent
-[grammar trees](../decode_syntax.py) and the C binding comparisons.
+The [projection](../regenerated_projection.py) runs these steps and the
+[C binding comparison](../helper_bindings/README.md). The `parse` mode
+fills in the instructions with the grammar of `std::sail_syntax`, which
+does not use the lowering below.
 Run the [regeneration flow](../regenerated-sail.md) with the complete
 inputs for the full imported proofs. The migration comparison used both
 pinned Sail revisions and the archived C model on both sides. The C ledger

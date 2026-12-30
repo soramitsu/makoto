@@ -202,5 +202,5 @@ For the [current checker](packets/README.md), set `root` to an extracted
 operand packet matching this checkout.
 
 ```sh
-python3.12 -OBS formal/native/reconciliation/semantics_packet.py --stage operands "$root" --jobs 2
+sh formal/native/reconciliation/semantics_packet.sh --stage operands "$root" --jobs 2
 ```

@@ -1,0 +1,279 @@
+// Read generated C procedures with the control-flow grammar of the
+// wrapper readers. The barrier and flag readers receive the rows and never
+// parse the source themselves.
+use std::byte_pattern::full_match;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_object::checked;
+use std::json_pool::array;
+use std::json_pool::encoded;
+use std::json_pool::get;
+use std::json_pool::has_tag;
+use std::json_pool::length;
+use std::json_pool::text;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sail_syntax::Reader;
+use std::sail_syntax::block;
+use std::sail_syntax::complete;
+use std::sail_syntax::control;
+use std::sail_syntax::expect;
+use std::sail_syntax::flatten;
+use std::sail_syntax::identifier;
+use std::sail_syntax::optional;
+use std::sail_syntax::refuse;
+
+fn keep(ids: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut ids,1);
+    if !room { return None; }
+    vec_push(&mut ids,id);
+    Some(())
+}
+
+// A type name, with its tag and one star.
+fn kind(p: &mut Reader) -> Option<usize> uses alloc {
+    let mut name = identifier(&mut p)?;
+    if equal(&name,b"enum") || equal(&name,b"struct") {
+        let tag = identifier(&mut p)?;
+        let start = concat(&name,b" ")?;
+        name = concat(&start,&tag)?;
+    }
+    let star = optional(&mut p,b"*");
+    if star { name = concat(&name,b"*")?; }
+    text(&mut p.terms,&name)
+}
+
+fn word(p: &mut Reader) -> Option<usize> uses alloc {
+    let name = identifier(&mut p)?;
+    text(&mut p.terms,&name)
+}
+
+// The result type, the name and the typed parameters.
+fn heading(p: &mut Reader) -> Option<[usize;3]> uses alloc {
+    let typ = kind(&mut p)?;
+    let name = word(&mut p)?;
+    expect(&mut p,b"(")?;
+    let mut rows: Vec<usize> = vec_new();
+    let done = optional(&mut p,b")");
+    if !done {
+        let mut fuel = p.words.len();
+        while fuel > 0 decreases fuel {
+            fuel -= 1;
+            let typ = kind(&mut p)?;
+            let name = word(&mut p)?;
+            let pair = [typ,name];
+            let id = array(&mut p.terms,&pair)?;
+            keep(&mut rows,id)?;
+            let more = optional(&mut p,b",");
+            if !more { break; }
+        }
+        expect(&mut p,b")")?;
+    }
+    let params = array(&mut p.terms,&rows)?;
+    Some([typ,name,params])
+}
+
+// The word at the current position, which ends a complete procedure.
+fn peek(p: &mut Reader) -> Option<usize> uses alloc {
+    if p.pos >= p.words.len() { return None; }
+    let next = copy(&p.words[p.pos])?;
+    text(&mut p.terms,&next)
+}
+
+fn words(p: &mut Reader) -> Option<usize> uses alloc {
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..p.words.len() {
+        if i >= p.words.len() { return None; }
+        let next = copy(&p.words[i])?;
+        let id = text(&mut p.terms,&next)?;
+        keep(&mut ids,id)?;
+    }
+    array(&mut p.terms,&ids)
+}
+
+fn procedure(p: &mut Reader, flat: bool) -> Option<usize> uses alloc {
+    let head = heading(&mut p)?;
+    let body = block(&mut p)?;
+    if !flat {
+        let next = peek(&mut p)?;
+        let row = [head[0],head[1],head[2],body,next];
+        return array(&mut p.terms,&row);
+    }
+    let code = flatten(&mut p,body)?;
+    let all = words(&mut p)?;
+    let next = peek(&mut p)?;
+    let row = [head[0],head[1],head[2],code,all,next];
+    array(&mut p.terms,&row)
+}
+
+fn failed(p: &Reader) -> Option<()> uses io {
+    if p.error.len() == 0 { eprint_bytes(b"control reader storage"); }
+    else { eprint_bytes(&p.error); }
+    eprint_bytes(b"\n");
+    None
+}
+
+fn procedures(raw: &[u8], flat: bool) -> Option<Vec<u8>> uses alloc,io {
+    let sources = array_offsets(&raw,0)?;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[");
+    for i in 0usize..sources.len() {
+        if i >= sources.len() { return None; }
+        let code = string(&raw,sources[i])?;
+        let mut p = control(&code,true);
+        let made = procedure(&mut p,flat);
+        let id = match made { Some(id) => id, None => { failed(&p)?; return None; }, };
+        let row = encoded(&p.terms,id)?;
+        if i > 0 { std::byte_writer::put(&mut out,b","); }
+        std::byte_writer::put(&mut out,&row);
+    }
+    std::byte_writer::put(&mut out,b"]");
+    std::byte_writer::finish(out)
+}
+
+// The names that a getter has declared, and whether each holds the register.
+struct Values { names: Vec<usize>, full: Vec<bool> }
+
+fn slot(v: &Values, name: usize) -> Option<usize>
+    ensures match result { Some(i) => i < v.names.len(), None => true, }
+{
+    for i in 0usize..v.names.len() { if v.names[i] == name { return Some(i); } }
+    None
+}
+
+fn ready(p: &Reader, v: &Values, value: usize) -> Option<bool> uses alloc {
+    if !has_tag(&p.terms,value,b"var") { return Some(false); }
+    let name = get(&p.terms,value,1)?;
+    let i = match slot(&v,name) { Some(i) => i, None => { return Some(false); }, };
+    if i >= v.full.len() { return None; }
+    Some(v.full[i])
+}
+
+fn target(p: &Reader, op: usize) -> Option<usize> uses alloc {
+    let raw = encoded(&p.terms,get(&p.terms,op,1)?)?;
+    let to = unsigned(&raw,0)?;
+    if to > 1048576 { return None; }
+    Some(to as usize)
+}
+
+// Follow the actual return edges of a nonthrowing getter of one word.
+fn returned(p: &mut Reader, name: &[u8], register: &[u8]) -> Option<usize> uses alloc {
+    let head = heading(&mut p)?;
+    let unit = text(&mut p.terms,b"unit")?;
+    let typ = text(&mut p.terms,b"uint64_t")?;
+    let wanted = text(&mut p.terms,&name)?;
+    let mut fits = head[0] == typ && head[1] == wanted && length(&p.terms,head[2]) == Some(1);
+    if fits {
+        let first = get(&p.terms,head[2],0)?;
+        fits = get(&p.terms,first,0) == Some(unit);
+    }
+    if !fits { return refuse(&mut p,b"getter ABI"); }
+    let body = block(&mut p)?;
+    let code = flatten(&mut p,body)?;
+    if !complete(&p) { return refuse(&mut p,b"getter tail"); }
+    let own = text(&mut p.terms,&register)?;
+    let mut v = Values { names:vec_new(),full:vec_new() };
+    let n = length(&p.terms,code)?;
+    hold(&mut v,own,true)?;
+    let mut position = 0usize;
+    while position < n decreases n-position {
+        let op = get(&p.terms,code,position)?;
+        position += 1;
+        if has_tag(&p.terms,op,b"jump") {
+            let to = target(&p,op)?;
+            if to < position || to >= n { return refuse(&mut p,b"getter jump"); }
+            position = to;
+        } else if has_tag(&p.terms,op,b"declare") {
+            let key = get(&p.terms,op,1)?;
+            if slot(&v,key) != None || get(&p.terms,op,2) != Some(typ) { return refuse(&mut p,b"getter declaration"); }
+            hold(&mut v,key,false)?;
+        } else if has_tag(&p.terms,op,b"assign") {
+            let key = get(&p.terms,op,1)?;
+            let full = ready(&p,&v,get(&p.terms,op,2)?)?;
+            let at = match slot(&v,key) { Some(i) => i, None => v.full.len(), };
+            if at >= v.full.len() || key == own || !full { return refuse(&mut p,b"getter operand"); }
+            v.full[at] = true;
+        } else {
+            let mut full = false;
+            if has_tag(&p.terms,op,b"return") { full = ready(&p,&v,get(&p.terms,op,1)?)?; }
+            if !full { return refuse(&mut p,b"getter result"); }
+            return Some(op);
+        }
+    }
+    refuse(&mut p,b"getter fallthrough")
+}
+
+fn hold(v: &mut Values, name: usize, full: bool) -> Option<()> uses alloc {
+    keep(&mut v.names,name)?;
+    let room = vec_try_reserve(&mut v.full,1);
+    if !room { return None; }
+    vec_push(&mut v.full,full);
+    Some(())
+}
+
+// The complete helper that clears a bit vector of a given width.
+fn zeros(raw: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = std::byte_writer::writer();
+    for i in 0usize..raw.len() {
+        if i >= raw.len() { return None; }
+        let c = raw[i];
+        if c != 32 && !(c >= 9 && c <= 13) && !(c >= 28 && c <= 31) { std::byte_writer::put(&mut out,&raw[i..i+1]); }
+    }
+    let code = std::byte_writer::finish(out)?;
+    let shape = b"voidzZeros(lbits*zcbz3@d@,sail_intzn){__label__@*@;zeros((*(&zcbz3@d@)),zn);end_function_@d@:;gotoend_function_@d@;end_block_exception_@d@:;gotoend_function_@d@;end_function_@d@:;}";
+    let found = full_match(&code,&shape);
+    let mut good = false;
+    match found {
+        Some(a) => {
+            if a.len() == 8 {
+                good = labels(&a[1]) && equal(&a[0],&a[2]) && equal(&a[4],&a[6]) && equal(&a[4],&a[7]);
+            }
+        },
+        None => (),
+    }
+    if !good {
+        eprint_bytes(b"zero bit helper\n");
+        return None;
+    }
+    copy(b"ok")
+}
+
+fn labels(names: &[u8]) -> bool {
+    for i in 0usize..names.len() {
+        let c = names[i];
+        if !(c >= 97 && c <= 122) && !(c >= 48 && c <= 57) && c != 95 && c != 44 { return false; }
+    }
+    names.len() > 0
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"flat") || equal(&mode,b"nested") {
+        let raw = read_argument(2,67108864)?;
+        let doc = checked(&raw)?;
+        return procedures(&doc,equal(&mode,b"flat"));
+    }
+    if equal(&mode,b"zeros") {
+        let raw = read_argument(2,1048576)?;
+        return zeros(&raw);
+    }
+    if !equal(&mode,b"getter") { return None; }
+    let name = path_argument(2)?;
+    let register = path_argument(3)?;
+    let raw = read_argument(4,1048576)?;
+    let mut p = control(&raw,true);
+    let made = returned(&mut p,&name,&register);
+    if made == None { failed(&p)?; }
+    copy(b"ok")
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => 1,
+    }
+}

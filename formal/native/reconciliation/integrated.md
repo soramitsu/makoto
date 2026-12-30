@@ -232,7 +232,7 @@ Follow the supplied patch and README for historical replay. For the
 [current checker](packets/README.md), use a packet matching this checkout.
 
 ```sh
-python3.12 -OBS "$d/semantics_packet.py" --stage integrated "$archive" --jobs 2
+sh "$d/semantics_packet.sh" --stage integrated "$archive" --jobs 2
 ```
 
 This verifies the source snapshot and the nested input archives, rebuilds

@@ -1,0 +1,197 @@
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::append;
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::unsigned;
+use std::little_endian::append_words64;
+use std::sha256::hex;
+
+fn refuse(why: &mut Vec<u8>, reason: &[u8]) -> Option<()> uses alloc
+    ensures result == None
+{
+    if why.len() == 0 { append(&mut why,&reason); }
+    None
+}
+
+// A ALLINT BTYPE D DIT E EL EXLOCK F GE I IL IT J M PAN PM PPEND Q SM SP SS
+// SSBS T TCO UAO ZA nRW SCR_EL3 HCR_EL2 CPTR_EL3 CPTR_EL2 CPACR_EL1
+// MAIR_EL1 TCR_EL1 SCTLR_EL1 ID_AA64MMFR0_EL1 FPCR FPSR, the length and
+// two words of TTBR0_EL1, Z_count and have_exception, each as one word.
+// The baseline and 44 empty deviation counts follow the sample count.
+pub fn controls(samples: u64) -> Option<Vec<u8>> {
+    let values = [1u64,0,0,1,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        0x501,0x80000000,0,0x33ff,0x300000,0xff,0x280993519,0x30d00805,0x2200132310201127,
+        0,0,128,0x40000000,0,32,0];
+    let count = [samples];
+    let deviations = [0u64;44];
+    let mut out: Vec<u8> = vec_new();
+    let first = append_words64(&mut out,&count);
+    if !first { return None; }
+    let second = append_words64(&mut out,&values);
+    if !second { return None; }
+    let third = append_words64(&mut out,&deviations);
+    if !third || out.len() != 712 { return None; }
+    Some(out)
+}
+
+fn load(root: &[u8], name: &[u8], limit: usize, why: &mut Vec<u8>, reason: &[u8]) -> Option<Vec<u8>>
+    uses alloc,fs
+{
+    let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::read(&path,limit) {
+        Ok(data) => Some(data),
+        Err(_) => { refuse(&mut why,&reason)?; None },
+    }
+}
+
+fn kind(out: &mut Writer, state: u8) -> Option<()> uses alloc {
+    let tag = state%8;
+    if tag == 0 { put(&mut out,b"\"DIRCALL\""); return Some(()); }
+    if tag == 1 { put(&mut out,b"\"DIR\""); return Some(()); }
+    if tag == 2 { put(&mut out,b"\"RET\""); return Some(()); }
+    if tag == 3 { put(&mut out,b"\"RESET\""); return Some(()); }
+    if tag == 4 { put(&mut out,b"\"UNKNOWN\""); return Some(()); }
+    None
+}
+
+// The first line of the states is the JSON count of taken transfers. The
+// older and the newer branch states of all samples follow.
+fn header(states: &[u8]) -> Option<usize> {
+    for i in 0usize..states.len() {
+        if states[i] == 10 { return Some(i); }
+    }
+    None
+}
+
+pub fn check(root: &[u8], states: &[u8], request: &[u8], indices: &[u8], recent: bool,
+             why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if root.len() == 0 || request.len() < 816 { return None; }
+    let line = header(&states)?;
+    if line >= states.len() || line > 1048576 { return None; }
+    let first = line+1;
+    let total = states.len()-first;
+    if total == 0 || total%2 != 0 { return None; }
+    let count = total/2;
+    let raw = load(&root,b"branches.bin",count,&mut why,b"invalid branch record")?;
+    let begin = if recent { first+count } else { first };
+    if begin > states.len() || count > states.len()-begin { return None; }
+    let matched = equal(&raw,&states[begin..begin+count]);
+    if !matched || raw.len() == 0 || raw.len() != count {
+        refuse(&mut why,b"unexpected raw branch states")?;
+        return None;
+    }
+    let control = load(&root,b"control.bin",712,&mut why,b"invalid controls")?;
+    let expected = controls(count as u64)?;
+    if !equal(&control,&expected) { refuse(&mut why,b"different controls")?; return None; }
+    // The program counter, 31 registers, SP, NZCV and 128 bits of each Z.
+    let bank = load(&root,b"bank.bin",784,&mut why,b"missing initial bank")?;
+    if bank.len() != 784 || !equal(&bank[0..8],&request[0..8]) || !equal(&bank[8..784],&request[40..816]) {
+        refuse(&mut why,b"wrong initial register bank")?;
+        return None;
+    }
+    let mut changes = 0u64;
+    for i in 0usize..count {
+        if first+i >= states.len() || i >= raw.len() { return None; }
+        if states[first+i] != raw[i] && changes < 0xffffffff { changes += 1; }
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"bank_sha256\":\"");
+    let bank_id = hex(&bank);
+    put(&mut out,&bank_id);
+    put(&mut out,b"\",\"boot\":");
+    if raw.len() == 0 { return None; }
+    kind(&mut out,raw[0])?;
+    put(&mut out,b",\"branch_sha256\":\"");
+    let branch_id = hex(&raw);
+    put(&mut out,&branch_id);
+    put(&mut out,b"\",\"control_sha256\":\"");
+    let control_id = hex(&control);
+    put(&mut out,&control_id);
+    put(&mut out,b"\",\"differences_from_snapshot\":");
+    number(&mut out,changes);
+    put(&mut out,b",\"final\":");
+    kind(&mut out,raw[raw.len()-1])?;
+    put(&mut out,b",\"segments\":");
+    put_json(&mut out,&indices,0)?;
+    put(&mut out,b",\"steps\":");
+    number(&mut out,(raw.len()-1) as u64);
+    put(&mut out,b",\"taken\":");
+    put(&mut out,&states[0..line]);
+    put(&mut out,b"}");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+// The list after the only definition of `cuts` in the Lean module.
+fn partition(module: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let marker = b"\ndef cuts : List Nat :=";
+    let at = std::source_text::find_marker(&module,&marker,0);
+    let mut out = writer();
+    let mut found = false;
+    if at < module.len() && marker.len() <= module.len()-at {
+        let again = std::source_text::find_marker(&module,&marker,at+marker.len());
+        let mut p = at+marker.len();
+        while p < module.len() && (module[p] == 32 || (module[p] >= 9 && module[p] <= 13))
+            decreases module.len()-p
+        { p += 1; }
+        if again == module.len() && p < module.len() && module[p] == 91 {
+            // A blank may not split a number.
+            let mut digit = false;
+            let mut gap = false;
+            while p < module.len()
+                decreases module.len()-p
+            {
+                let c = module[p];
+                let blank = c == 32 || (c >= 9 && c <= 13);
+                let numeral = c >= 48 && c <= 57;
+                if !blank && !numeral && c != 44 && c != 91 && c != 93 { break; }
+                if numeral && digit && gap { break; }
+                if blank { gap = true; }
+                else { put(&mut out,&module[p..p+1]); digit = numeral; gap = false; }
+                p += 1;
+                if c == 93 { found = true; break; }
+            }
+        }
+    }
+    if !found { refuse(&mut why,b"missing projected partition")?; return None; }
+    finish(out)
+}
+
+pub fn cuts(module: &[u8], plan: &[u8], observed: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if module.len() == 0 { return None; }
+    let list = partition(&module,&mut why)?;
+    let numbers = array_offsets(&list,0)?;
+    let segments = array_offsets(&plan,field(&plan,0,b"segments"))?;
+    let rows = array_offsets(&observed,0)?;
+    let mut agree = numbers.len() == segments.len() && numbers.len() == rows.len();
+    for i in 0usize..numbers.len() {
+        if !agree || i >= numbers.len() || i >= segments.len() || i >= rows.len() { agree = false; break; }
+        let n = unsigned(&list,numbers[i]);
+        if n == None || unsigned(&plan,field(&plan,segments[i],b"steps")) != n ||
+            unsigned(&observed,field(&observed,rows[i],b"steps")) != n { agree = false; }
+    }
+    if !agree { refuse(&mut why,b"wrong projected partition")?; return None; }
+    for i in 0usize..segments.len() {
+        if i == 0 { continue; }
+        if i >= segments.len() { return None; }
+        if !same(&plan,field(&plan,segments[i-1],b"stop"),field(&plan,segments[i],b"start")) {
+            refuse(&mut why,b"inconsistent PC at segment cut")?;
+            return None;
+        }
+    }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let names = array_offsets(&observed,field(&observed,rows[i],b"segments"))?;
+        if names.len() != 1 || unsigned(&observed,names[0]) != Some(i as u64) { refuse(&mut why,b"segments out of order")?; return None; }
+    }
+    if list.len() == 0 { return None; }
+    Some(list)
+}
