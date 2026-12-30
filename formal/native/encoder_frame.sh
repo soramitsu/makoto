@@ -26,7 +26,8 @@ if [ "${1:-}" = --public-case ]; then
     work=$2
 else
     work=$(mktemp -d "${TMPDIR:-/tmp}/encoder-frame.XXXXXXXX")
-    trap 'rm -rf "$work"' EXIT
+    # MAKOTO_KEEP_WORK=1 leaves the goals, proofs and logs for inspection.
+    if [ -z "${MAKOTO_KEEP_WORK:-}" ]; then trap 'rm -rf "$work"' EXIT; fi
     trap 'exit 1' HUP INT TERM
     work=$(CDPATH='' cd "$work" && pwd -P)
 fi
@@ -259,10 +260,17 @@ frame_run() {
         "$work/frame/packet"
 }
 
+# Without the solver Lean would refuse every control.
+need_solver() {
+    solver=$(cd "$formal" && lake env which cadical) || solver=''
+    [ -x "$solver" ] || fail 'cadical is missing'
+}
+
 # control FAMILY INDEX: write one changed image and its description.
 control() {
     mkdir -p "$work/changed"
-    "$controls" "$1" "$work/metadata" "$work/base/image" "$2" >"$work/control"
+    "$controls" "$1" "$work/metadata" "$work/base/image" "$2" >"$work/control" ||
+        fail "no control $2 for this encoder"
     head -n 1 "$work/control" >"$work/changed/header"
     tail -n +2 "$work/control" >"$work/changed/image"
     [ "$(wc -c <"$work/changed/image")" = "$(wc -c <"$work/base/image")" ] || fail 'invalid control image length'
@@ -277,6 +285,7 @@ disproved() {
 }
 
 guard_mutations() {
+    need_solver
     controls=${MAKOTO_ENCODER_CONTROLS:-$(literal_build encoder_controls)}
     freeze "$1" base || exit 1
     "$frames" symbols "$work/base/image" "$work/base/index" >"$work/symbols"
@@ -299,6 +308,7 @@ guard_mutations() {
 
 # A changed frame can also be refused before there is a goal to prove.
 frame_mutations() {
+    need_solver
     controls=${MAKOTO_ENCODER_CONTROLS:-$(literal_build encoder_controls)}
     freeze "$1" base || exit 1
     "$frames" symbols "$work/base/image" "$work/base/index" >"$work/symbols"

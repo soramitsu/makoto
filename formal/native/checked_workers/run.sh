@@ -72,7 +72,7 @@ flow_pid=$!
 if [ -n "$bench" ]; then
     set --
     if [ -n "$frame" ]; then set -- "$frame"; fi
-    "$py" -IB "$native/prepared_frame.py" --observe-checked "$bench" "$job/prepared-frame" "$work/timed-frame" \
+    sh "$native/encoder_frame.sh" --observe-checked "$bench" "$job/prepared-frame" "$work/timed-frame" \
         "$core" "$job/preflight" "$work/preflight" "$@" >&2 &
     timed_pid=$!
 fi
