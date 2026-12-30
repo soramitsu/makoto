@@ -119,4 +119,8 @@ states the implication from those goals to certification. The expected
 report fixes the package order and all 847 claim pairs. Empty task lists
 admit all drivers. Echo's entry at slot 10 uses the verified reference
 service. The theorem is restricted to accepted programs and drivers.
+[The joint theorem](../../lean/audit/S1/HostScheduleWindows.lean)
+also checks the entry and spawn targets before constructing a replay of
+the cooperative task controls. The probe uses a scan depth of 64. It
+rejects a missing Echo entry, a missing worker body and zero scan depth.
 Archive provenance and operator approval remain separate checks.
