@@ -5,13 +5,22 @@
 set -eu
 set -f
 usage() {
-    echo 'Usage: sh windows_receipts.sh --work NEW --inputs DIR --reviewed DIR --provider DIR --checked TASK_LEVELS'
+    echo 'Usage: sh windows_receipts.sh [--paired] --work NEW --inputs DIR --reviewed DIR --provider DIR --checked TASK_LEVELS'
+    echo '       sh windows_receipts.sh --stage-pair --work NEW --reviewed DIR --provider DIR'
 }
 fail() { echo "$*" >&2; exit 2; }
 absolute() { (CDPATH='' cd -- "$1" && pwd -P); }
+paired=no
 work='' inputs='' reviewed='' provider='' checked=''
 while [ "$#" -gt 0 ]; do
-    case "$1" in -h|--help) usage; exit 0;; esac
+    case "$1" in
+        -h|--help) usage; exit 0;;
+        --paired|--stage-pair)
+            [ "$paired" = no ] || fail 'choose one replay mode'
+            if [ "$1" = --paired ]; then paired=yes; else paired=stage; fi
+            shift
+            continue;;
+    esac
     [ "$#" -ge 2 ] && [ -n "$2" ] || fail "missing value for $1"
     case "$1" in
         --work) work=$2;;
@@ -23,14 +32,104 @@ while [ "$#" -gt 0 ]; do
     esac
     shift 2
 done
-[ -n "$work" ] && [ -n "$inputs" ] && [ -n "$reviewed" ] &&
-    [ -n "$provider" ] && [ -n "$checked" ] || { usage >&2; exit 2; }
+[ -n "$work" ] && [ -n "$reviewed" ] && [ -n "$provider" ] || { usage >&2; exit 2; }
+if [ "$paired" = stage ]; then
+    [ -z "$inputs$checked" ] || fail 'staging regenerates its own inputs'
+else
+    [ -n "$inputs" ] && [ -n "$checked" ] || { usage >&2; exit 2; }
+fi
 here=$(absolute "$(dirname "$0")")
 [ ! -e "$work" ] || fail 'expected a new work directory'
 mkdir "$work"
 work=$(absolute "$work")
 if [ -z "${S1_CONTRACTS:-}" ]; then
     S1_CONTRACTS=$(sh "$here/service_build.sh" s1_contracts "$work")
+fi
+packages='files tls codec crypto divrem echo fill gate ledger mask octet pair search transfer workspace'
+if [ "$paired" != no ]; then
+    stage_pair() {
+        for arch in x86_64 aarch64; do
+            dir=$work/$arch
+            if [ "$1" = stage ]; then mkdir "$dir"; fi
+            for package in $packages; do
+                case "$package" in crypto|tls) source=$provider;; *) source=$reviewed;; esac
+                if [ "$1" = stage ]; then mkdir "$dir/$package"; fi
+                "$S1_CONTRACTS" "$1-core" "$package" "$work/inputs/$package.json" \
+                    "$source/$arch/$package.zip" "$dir/$package" >"$dir/$package.$1"
+                if [ "$1" = stage ] && [ ! -f "$dir/build" ]; then
+                    grep -Eq "^\\[\"${arch}-pc-windows-msvc\",\"sha256:[0-9a-f]{64}\"\\]$" \
+                        "$dir/$package.$1" || fail "unexpected release identity for $arch"
+                    cp "$dir/$package.$1" "$dir/build"
+                fi
+                cmp "$dir/$package.$1" "$dir/build"
+            done
+        done
+    }
+    if [ "$paired" = stage ]; then
+        root=$(absolute "$here/../../../..")
+        if [ -z "${S1_COMPARISON:-}" ]; then
+            S1_COMPARISON=$(sh "$here/service_build.sh" s1_comparison "$work")
+        fi
+        export S1_COMPARISON
+        compiler=${MAKOTOC:-$root/target/release/makotoc}
+        sh "$root/formal/native/s1_comparison/services.sh" "$work/services"
+        mkdir "$work/inputs"
+        for package in $packages; do
+            case "$package" in
+                mask|divrem|search|transfer|codec|fill|ledger) base=$root/examples;;
+                gate|files|echo|crypto|tls) base=$work/services;;
+                *) base=$root/formal/native/windows/fixtures;;
+            esac
+            (cd "$base/$package" && KAMOTSU_EVIDENCE_CACHE=off PATH='' \
+                "$compiler" emit-core "$PWD" </dev/null) >"$work/raw"
+            "$S1_COMPARISON" core "$work/raw" >"$work/inputs/$package.json"
+        done
+        stage_pair stage
+        stage_pair verify
+        echo "Staged and rechecked 15 Windows archives per target for paired replay."
+        exit 0
+    fi
+    # The same trusted task-levels tree supplies the generated Echo claims
+    # and the package definitions. Reconstruct the import graph from this
+    # checkout and compare every other source before using its checked object.
+    if [ -z "${S1_PACKAGE:-}" ]; then
+        S1_PACKAGE=$(sh "$here/service_build.sh" s1_package "$work")
+    fi
+    tree=$work/lean
+    mkdir -p "$tree/MakotoPkg" "$work/inputs"
+    cp "$checked/MakotoPkg/Defs.lean" "$tree/MakotoPkg/"
+    for family in Echo EchoFrame EchoShift; do
+        case "$family" in
+            Echo) suffixes='0 5 10 15 20 25 30 35'; claims=EchoRow;;
+            EchoFrame) suffixes='0 5 10 15 20 25 30'; claims=EchoFrame;;
+            EchoShift) suffixes='0 5 10 15 20 25'; claims=EchoShift;;
+        esac
+        for i in $suffixes; do cp "$checked/${family}Rows$i.lean" "$tree/"; done
+        for suffix in Claims Meanings; do cp "$checked/$claims$suffix.lean" "$tree/"; done
+        if [ "$family" = Echo ]; then family=EchoRows; fi
+        cp "$checked/${family}Checked.lean" "$tree/"
+    done
+    echo HostMixedShutdownWindowsSource >"$work/roots"
+    "$S1_PACKAGE" layers "$work/roots" "$here" "$tree" >"$work/layers"
+    bash "$here/../../../native/s1_package/reuse.sh" "$tree" "$work/layers" "$checked"
+    probe=HostMixedShutdownWindowsProbe
+    cp "$here/$probe.lean" "$here/$probe.expected" "$work/"
+    for package in $packages; do cp "$inputs/$package.json" "$work/inputs/"; done
+    stage_pair stage
+    (
+        cd "$work"
+        ulimit -s "$(ulimit -H -s)"
+        export LEAN_PATH="$tree" LEAN_NUM_THREADS=1
+        lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$probe.lean" \
+            inputs x86_64 aarch64 >paired.results
+    )
+    for package in $packages; do cmp "$inputs/$package.json" "$work/inputs/$package.json"; done
+    stage_pair verify
+    cmp "$here/$probe.lean" "$work/$probe.lean"
+    cmp "$here/$probe.expected" "$work/$probe.expected"
+    cmp "$work/$probe.expected" "$work/paired.results"
+    tail -n 1 "$work/paired.results"
+    exit 0
 fi
 probes='HostMixedReceiptProbe HostFlowDynamicIndependentProbe'
 for probe in $probes; do
@@ -98,7 +197,6 @@ check_sources() {
 }
 check_sources
 mkdir "$work/inputs" "$work/receipts"
-packages='files tls codec crypto divrem echo fill gate ledger mask octet pair search transfer workspace'
 stage() {
     case "$2" in crypto|tls) archive=$provider/$2.zip;; *) archive=$reviewed/$2.zip;; esac
     "$S1_CONTRACTS" "$1-ordered" "$2" "$work/inputs/$2.json" "$work/inputs/$2.ukehi" \

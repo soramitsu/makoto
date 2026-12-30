@@ -38270,6 +38270,11 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedShutdownWorkerExitProbe \
     HostMixedShutdownWorkerCloseProbe \
     HostMixedShutdownSenderProbe \
+    HostMixedShutdownWorkerRoundProbe \
+    HostMixedShutdownShiftProbe \
+    HostMixedShutdownWorkerRoundUniformProbe \
+    HostMixedShutdownParseProbe \
+    HostMixedShutdownWorkerRoundRangeProbe \
     HostMixedShutdownGuardsProbe \
     HostMixedShutdownPublicationProbe HostMixedShutdownPassageFrontierProbe \
     HostMixedShutdownJointRawProbe \
@@ -38724,6 +38729,73 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   consumed writes and restored caller. The extended probe
   rejected 42 controls, including a one-tick dispatch deficit,
   wrong waiters and a short writeback clock.
+* [The paired service probe](../formal/lean/audit/S1/HostMixedShutdownWindowsProbe.lean)
+  checked all 847 pairs of Windows claims from run 52585055779.
+  Fourteen packages had no outstanding tasks. Echo had exactly
+  task 10 at slice 19. The probe refused slice 18 and four changed
+  task lists. With the common decoded inputs and the two ordered
+  receipt directories, run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostMixedShutdownWindowsProbe.lean" "$inputs" "$x64" "$arm64"`.
+* [The later receive probe](../formal/lean/audit/S1/HostMixedShutdownWorkerRoundProbe.lean)
+  ran four subsequent reads, including two positive reads with a
+  two-byte prefix. It checked eight injected counter or size limits
+  and rejected 24 changes to the expected execution.
+* [The recursive vector probe](../formal/lean/audit/S1/HostHeapBorrowProbe.lean)
+  checked 118 exact runs and 735 budget cutoffs under self and
+  mutual recursion. A ten-frame run returned backing name 90 and
+  restored 91 after 13 draws, 125 ticks and 145 transitions.
+  Eight decoded edits, two byte edits, two malformed inputs and
+  three incomplete checks were refused. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapBorrowProbe.lean"`.
+* [The writeback probe](../formal/lean/audit/S1/HostMixedShutdownShiftProbe.lean)
+  checked the decoded shift loop, the worker slots and the
+  writeback code. It rejected 13 edits to the loop, two to
+  declarations and two to the worker.
+* [The uniform scan probe](../formal/lean/audit/S1/HostMixedShutdownWorkerRoundUniformProbe.lean)
+  executed three successive one-byte reads followed by three
+  one-byte sends in each waiter mode. It checked six drain entries
+  and two completed lines and rejected 14 controls on the length,
+  clock and waiter.
+* [The repeated parser probe](../formal/lean/audit/S1/HostMixedShutdownParseProbe.lean)
+  followed suffixes of seven, five and two bytes through the
+  decoded worker in both cap modes. The parser returned 2, 3
+  and 0. A 109-tick offset gave the same results, for twelve
+  successes and twelve cutoff checks in total.
+* [The paired qualification](../formal/lean/audit/S1/HostMixedShutdownWindowsSource.lean)
+  derives certification from the generated goals and the decoded
+  checks. The Windows pair probe also checks the send primitive
+  and original Core bytes. The reference tasks field identifies
+  the checked service. Its entry at slot 10 has a proof for the
+  reference driver family. The other 14 programs admit all drivers.
+* [The aggregate loan probe](../formal/lean/audit/S1/HostHeapFieldProbe.lean)
+  checked twelve runs and 300 limits. It exercised retention and
+  replacement of a borrowed array element, checked the sibling
+  and rejected twelve decoded edits, four byte edits, four malformed
+  inputs and four incomplete scans. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapFieldProbe.lean"`.
+* [The worker budget probe](../formal/lean/audit/S1/HostMixedShutdownWorkerRoundRangeProbe.lean)
+  replayed three recording locks at both 688366386365714 and
+  688366386365715 worker ticks. Eight refusal controls passed.
+  The checked bound concerns the decoded worker. Arbitrary
+  scheduling implementations and unfunded workers remain open.
+* [The decoder fuel probe](../formal/lean/audit/S1/DataFuelProbe.lean)
+  ran a direct call with one source file at 256 units and at its
+  full 830-byte length. The 300-file version refused 256 units
+  and ran at its 4,609-byte length. Both packages refused zero
+  fuel, truncation, appended data and a changed opening delimiter.
+  Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataFuelProbe.lean"`.
+* [The terminal selector check](../formal/lean/audit/S1/HostMixedShutdownWorkerRoundMaximal.lean)
+  extends the worker budget probe with two ordered replays of
+  spawn and activation. It refused reversed decisions, missing
+  tasks and post-exit decisions at each budget, for a total of
+  fourteen controls including the earlier worker checks.
+* [The independent box call probe](../formal/lean/audit/S1/HostFlowDynamicHeapProbe.lean)
+  checked two decoded bodies and two postconditions, six returns
+  and eighteen resource limits. Four changes left claims unproved.
+  Eight unsupported edits, one scan cutoff and two byte edits were
+  refused. This audit requires each postcondition for an arbitrary
+  result of the declared type. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicHeapProbe.lean"`.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38763,8 +38835,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 18,921 declarations and 4,614 named conclusions
-in 1,550 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 20,204 declarations and 4,912 named conclusions
+in 1,670 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

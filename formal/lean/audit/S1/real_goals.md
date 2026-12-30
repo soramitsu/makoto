@@ -5717,6 +5717,109 @@ recovers the live buffer and guard state on an incomplete frame.
 [The service proof](HostMixedShutdownWorkerDecisionRound.lean)
 still requires subsequent rounds and post-send writeback.
 
+[The paired reader](HostMixedShutdownWindowsPair.lean) checks each
+architecture's ordered Ofuda witnesses against one decoded source.
+[The conclusion](HostMixedShutdownWindowsChecked.lean) includes
+the generated goals, a following model and either certification for
+every driver or a single checked service at task 10. The latter
+uses the reference budget and still requires the receive and
+writeback rules.
+
+[The receive induction](HostMixedShutdownWorkerRoundContinue.lean)
+uses the remaining receive count. It checks the next call, deposits
+the returned bytes after the retained prefix and accounts for the
+reply and both limits. [The lock rule](HostMixedShutdownWorkerRoundExit.lean)
+reuses a charged host state at any admissible clock. Positive
+reads still require a proof that the worker drains complete lines.
+
+[The recursive reservation proof](HostHeapBorrowSafety.lean)
+allows whole-vector loans and moves across a checked set of
+direct calls. It tracks backing names through argument transfer,
+return and restoration in the caller. Its conclusion is bounded
+safety for admissible arguments, supported strides and checked
+operations. Termination and projected loans remain separate.
+
+[The writeback proof](HostMixedShutdownWritebackAfter.lean)
+returns from a real sender receipt. A short send follows the
+worker to the recording lock. A full send calls the shift loop,
+which preserves the unconsumed suffix. [The sample bound](HostMixedShutdownShiftSamples.lean)
+accounts for the running loop and [the return rule](HostMixedShutdownWritebackSearch.lean)
+recovers the caller state and the clock before the next scan.
+
+[The uniform read rule](HostMixedShutdownWorkerRoundUniform.lean)
+derives both the initial and all later scans from one frame rule.
+It carries the unread prefix, the current world, the available
+tape and the remaining clock through a recording lock. The
+frame rule must take each positive read through every complete
+line to that lock.
+
+[The frame induction](HostMixedShutdownDrainReach.lean) decreases
+the unread suffix after a complete send. The parser handles each
+suffix and the recording lock handles short sends and incomplete
+lines. [The sender proof](HostMixedShutdownSenderCharges.lean)
+tracks the actual primitive and preserves a charged world and
+tape across the call. [The source theorem](HostMixedShutdownWorkerReady.lean)
+checks the worker, parser, sender and shift against the same
+decoded program. No separate hypothesis about repeated reads,
+frame drainage or writeback remains for the reference service.
+
+[The paired qualification](HostMixedShutdownWindowsQualified.lean)
+combines both target headers, the common generated goals and the
+worker checks. An empty task list establishes certification for
+every driver. At slot 10 the reference driver is certified for all
+policies and floors. [The source implication](HostMixedShutdownWindowsSource.lean)
+derives certification from the generated goals without a witness
+reader. Its companion theorem derives both premises from the
+paired result. This only covers programs accepted by the source
+checks and the indicated scheduler family.
+
+[The aggregate loan proof](HostHeapFieldSafety.lean) extends the
+recursive reservation check to statically indexed nested loans.
+It follows backing names through construction, extraction,
+projected replacement and drop. The helper still reserves on
+a whole vector. Direct projected reservations and dynamically
+chosen indices remain open.
+
+[The budget theorem](HostMixedShutdownWorkerRoundRange.lean)
+replaces the reference clock with any worker budget covering
+the decoded cost and 28 steps at depth four or more. The
+listener needs at least 19 ticks. [The request theorem](HostMixedShutdownWorkerRoundAdaptive.lean)
+permits those budgets, the policy and the floor to vary per
+active input and observation. For every successful admitted
+selector replay, [session progress](HostMixedShutdownWorkerRoundSessions.lean)
+excludes live dispatch faults and lock errors and gives an
+exit or a permitted next step. The scheduler is the modeled
+one. No production scheduler equivalence follows.
+
+[The decoder budget](DataFuelDecode.lean) is complete relative to
+any successful invocation of the variable-fuel decoder. It tracks
+the remaining input through the actual lexers, array elements and
+object fields. Every budget at least the input length gives the
+same result, including refusal. [Call entry](DataFuelCalls.lean)
+inherits that stability. The 256-unit decoder only follows from
+this bound when the input has at most 256 bytes. No claim about
+parsing every abstract representation is needed.
+
+[The terminal selector proof](HostMixedShutdownWorkerRoundTrace.lean)
+includes decisions reporting failed lock callbacks, normal exits
+and ordinary dispatch faults. Every admitted replay from the
+checked pool avoids faults. At any running prefix there is a
+finite continuation to normal exit or one consistent infinite
+sequence with every finite prefix replayable. [The paired result](HostMixedShutdownWorkerRoundMaximal.lean)
+uses the actual handoff for the reference service and also
+applies to the funded request family. It does not assume or
+establish fairness or a bound on the time to exit.
+
+[The independent heap audit](HostFlowDynamicHeapSource.lean)
+derives the package implication for checked acyclic calls with
+box allocation. [The questions](HostFlowDynamicHeapQuestions.lean)
+retain the requires clauses and require the postconditions for
+every typed result. [The table](HostFlowDynamicHeapTable.lean)
+also keeps declaration and example claims. The audit refuses
+mutable parameters, unsupported effects and uncovered calls.
+These stronger questions have their own audit type. Agreement
+with the published Ukehi packet remains open.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

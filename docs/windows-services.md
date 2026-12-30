@@ -349,3 +349,29 @@ checkout and the authenticated exports. It relies on the workflow's Lean
 and `leanchecker` runs for proof checking. The S0 release stage remains in
 force for all fifteen releases. To replay a source proof
 run `kamotsu verify` with the matching compiler, policy and source closure.
+
+### Paired source replay and S1 scope
+
+After checking the release archives, `windows-compare` regenerates the
+15 Core inputs and runs the [Makoto receipt checker](../formal/native/s1_contracts/README.md#paired-windows-builds)
+on both targets before uploading the qualification. It checks the target
+and build identities, profiles, obligation order and file contents.
+Use the same `reviewed` and `provider` directories for the separate Lean
+replay. Supply a trusted task-levels tree built from the same checkout.
+
+The [source implication](../formal/lean/audit/S1/HostMixedShutdownWindowsSource.lean)
+derives certification from the generated claims for accepted Core.
+[The paired reader](../formal/lean/audit/S1/HostMixedShutdownWindowsQualified.lean)
+supplies the premises for the x64 and ARM64 archives. The replay of
+[run 238](https://github.com/soramitsu/makoto/actions/runs/52585055779)
+checked 847 pairs of witnesses. Fourteen packages admit every driver.
+Echo uses the reference service at task 10. Its [scheduler theorem](../formal/lean/audit/S1/HostMixedShutdownWorkerRoundMaximal.lean)
+covers admitted decisions in the model, including the choice to report
+a failed lock callback. It establishes neither fairness nor termination.
+
+The [S1 milestone](../kotowari/08-roadmap.md) requires the implication
+for general rules-v2 Core. The [assurance ledger](assurance-ledger.md)
+tracks the remaining allocation, task and host semantics under S1-04,
+the generator under S1-06 and the conditional verifier and call results
+under S1-07 and S1-10. A successful paired replay alone leaves the
+Windows release classification at S0.
