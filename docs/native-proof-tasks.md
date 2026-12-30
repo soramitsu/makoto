@@ -42876,6 +42876,12 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   per package, a second successful Echo search and refusal of an empty
   program and a zero-depth scan of Echo. [The proof](../formal/lean/audit/S1/HostTypedExecutableSource.lean)
   rules out different goals or entries from a second successful search.
+* Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedMeaningProbe.lean" /tmp/windows-pair/inputs`.
+  [The domain check](../formal/lean/audit/S1/HostTypedMeaningProbe.lean)
+  covered 16 specification declarations in 15 packages and rejected
+  ten edits. [The worker theorem](../formal/lean/audit/S1/HostTypedFollow.lean)
+  uses the paired replay above. It covers the reference service at
+  task 10 and the worker at 14, including saved frames.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -42915,8 +42921,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 30,978 declarations and 5,950 named conclusions
-in 2,141 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 31,268 declarations and 6,014 named conclusions
+in 2,160 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

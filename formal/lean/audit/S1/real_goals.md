@@ -6293,6 +6293,24 @@ budget. A paired release can discharge the source theorem even when
 its search used other bounds. Arbitrary service implementations and
 Core operations outside the checker remain open.
 
+[The worker invariant](HostTypedFollow.lean) follows the handoff
+through every finite schedule of the checked Echo reference service.
+[Live workers](HostTypedFollowLedger.lean) have typed current and
+saved frames and the designated mutex and atomic handles. Their
+ordinary ownership and retirement lists are empty. Completed workers
+return unit. This result does not describe the parent store after
+handoff or the lifetime of the shared cells.
+
+[The specification interpretation](HostTypedMeaningWindows.lean)
+checks the definitions on the same Core as both release packets.
+Every model satisfying the decoded equations agrees on the checked
+argument domains. This restriction matters. On an empty byte list
+at index zero [the Workspace equations](HostTypedMeaningTotal.lean)
+give one and the guarded recurrence gives zero. The public
+[visit precondition](HostTypedMeaningVisit.lean) requires an index
+strictly below the byte count. It excludes that input. The result
+for calls alone leaves expressions in inactive branches separate.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
