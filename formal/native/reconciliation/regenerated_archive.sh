@@ -9,21 +9,24 @@ usage() {
     echo 'usage: regenerated_archive.sh --packet DIR [--recordings ZIP] [--reextract]'
 }
 case ${1:-} in -h|--help) usage; exit 0 ;; esac
-work=$(mktemp -d)
-work=$(CDPATH='' cd -- "$work" && pwd -P)
-trap 'rm -rf "$work"' EXIT
-trap 'exit 1' HUP INT TERM
-reader=${SAIL_ARCHIVE:-}
-if [ -z "$reader" ]; then
-    cp -R "$here/sail_archive/src" "$here/sail_archive/Kamotsu.toml" "$work/"
-    "${KAMOTSU:-kamotsu}" --package "$work" build >&2
-    reader=$work/target/debug/sail_archive
+. "$here/proof_host.sh"
+. "$here/branch_host.sh"
+. "$here/regenerated_host.sh"
+proof_start
+# macOS sh can end early with status 0. Only a finished run may succeed.
+finished=
+trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
+if [ -n "${SAIL_ARCHIVE:-}" ]; then
+    folder=$(CDPATH='' cd -- "$(dirname "$SAIL_ARCHIVE")" && pwd -P)
+    ln -s "$folder/${SAIL_ARCHIVE##*/}" "$work/readers/sail_archive"
 fi
-if ! "$reader" options "$@" >"$work/options"; then usage >&2; exit 2; fi
+proof_reader sail_archive
+archive_reader=$reader
+if ! "$archive_reader" options "$@" >"$work/options"; then usage >&2; exit 2; fi
 packet=$(jq -er '.packet' "$work/options")
 packet=$(CDPATH='' cd -- "$packet" && pwd -P)
-"$reader" files "$packet" "$root"
-"$reader" inputs "$packet" >"$work/base.zip"
+"$archive_reader" files "$packet" "$root"
+"$archive_reader" inputs "$packet" >"$work/base.zip"
 unset UNZIP UNZIPOPT ZIPINFO ZIPINFOOPT
 mkdir "$work/unpacked"
 unzip -q "$work/base.zip" -d "$work/unpacked"
@@ -40,19 +43,20 @@ e=$packet/s1
     bash "$s1/nested_loan/borrow_certificate.sh" --bundle "$e/ownership"
     bash "$s1/nested_loan/borrow_certificate_link.sh" --bundle "$e/ownership"
 )
-"$reader" generation "$packet/toolchain" >"$work/generation"
-"$reader" helpers "$packet/arm64/replay/observations.json" "$packet/arm64/helper-new.json" >/dev/null
-"${PYTHON:-python3.12}" -OBS "$here/regenerated_projection.py" --archive-proofs "$packet" "$bundle" "$work/generation"
-"$reader" recordings "$packet" "$here"
+"$archive_reader" generation "$packet/toolchain" >"$work/generation"
+"$archive_reader" helpers "$packet/arm64/replay/observations.json" "$packet/arm64/helper-new.json" >/dev/null
+projection_archive "$packet" "$bundle" "$work/generation"
+"$archive_reader" recordings "$packet" "$here"
 if jq -e 'has("recordings")' "$work/options" >/dev/null; then
     zip=$(jq -er '.recordings' "$work/options")
     cp -- "$zip" "$work/recordings.zip"
-    member=$("$reader" companion "$packet" "$work/recordings.zip")
+    member=$("$archive_reader" companion "$packet" "$work/recordings.zip")
     LC_ALL=C unzip -Z -t "$work/recordings.zip" >"$work/listing"
     unzip -p "$work/recordings.zip" "$member" >"$work/manifest"
-    "$reader" listing "$packet" "$work/listing" "$work/manifest"
+    "$archive_reader" listing "$packet" "$work/listing" "$work/manifest"
 fi
 if jq -e '.reextract' "$work/options" >/dev/null; then
-    "${PYTHON:-python3.12}" -OB "$here/regenerated_projection.py" --reextract "$packet" "$bundle"
+    projection_reextract "$packet" "$bundle"
 fi
 printf '%s\n' 'Saved bindings checked. No compiler, prover or emulator executed.'
+finished=yes

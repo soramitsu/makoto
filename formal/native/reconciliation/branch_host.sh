@@ -25,7 +25,7 @@ branch_pinned() {
 }
 
 # branch_canonical INPUT OUTPUT sorts the keys and escapes to ASCII.
-branch_canonical() { jq -acS . "$1" >"$2"; }
+branch_canonical() { jq -acS . "$1" >"$2" || exit 1; }
 
 # branch_names SET OUTPUT lists the module names in their given order.
 branch_names() { jq -ac 'keys_unsorted' "$1" >"$2"; }

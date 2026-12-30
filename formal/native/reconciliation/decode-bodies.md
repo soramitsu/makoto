@@ -33,22 +33,22 @@ tracks a difference between the branch registers at the two Sail pins.
 
 ## Reproduce
 
-Use the pinned Lean 4.30.0 installation, Python 3.12 and Kamotsu built
-from this checkout. Set `KAMOTSU` if it is outside `PATH`. Set `bundle` to
+Use the pinned Lean 4.30.0 installation, jq and Kamotsu built from this
+checkout. Set `KAMOTSU` if it is outside `PATH`. Set `bundle` to
 the unpacked evidence directory and `LEAN_BIN` to the directory containing
 `lean` and `leanchecker`. From the repository root run
 
 ```sh
 d=formal/native/reconciliation
-python3.12 -OB "$d/decode_bodies.py" --bundle "$bundle/trajectory.json" \
+sh "$d/decode_bodies.sh" --bundle "$bundle/trajectory.json" \
   --bodies "$bundle/bodies.json" --effects "$bundle/effects.json" \
   --lean-bin "$LEAN_BIN" --jobs 3
 LEAN_BIN="$LEAN_BIN" MAKOTO_TEST_CORRESPONDENCE="$bundle" \
-  python3.12 -OB "$d/decode_bodies.py" --reader-controls
+  sh "$d/decode_bodies.sh" --reader-controls
 ```
 
 The first command authenticates all source bytes before compilation.
-The [driver](decode_bodies.py) checks the transitive closure of 809
+The [driver](decode_bodies.sh) checks the transitive closure of 809
 modules and all 4,726 dependency reports. It uses a fresh directory
 and ignores archived object files. `--sources-only` authenticates inputs
 without claiming that any proof has run.
@@ -61,14 +61,15 @@ without claiming that any proof has run.
 | `effects.json` | 22 | `701ab39c8482027a906ba924a10b802cd64479387a1b6b704928a9b05d53648f` |
 
 To regenerate the two extensions from the actual source and C bytes, use
-the [pinned model paths and Python environment](carry-body.md#reproduction).
-The qualification used Z3 5.5.0. Choose new output files. Add the
+the [pinned model paths](carry-body.md#reproduction). The
+qualification used Z3 5.5.0. The driver needs the `z3` command of that
+version, or its path in `Z3`. Choose new output files. Add the
 [adder](carry-body.md), [register](register-body.md) and
 [scratch](body-scratch.md) commands for their separate controls.
 
 ```sh
 work=$(mktemp -d)
-"$py" -OB "$d/decode_bodies.py" --bundle "$bundle/trajectory.json" \
+sh "$d/decode_bodies.sh" --bundle "$bundle/trajectory.json" \
   --sail "$src/instrs64.sail" --snapshot "$snapshot" \
   --bodies "$work/bodies.json" --effects "$work/effects.json" \
   --observations "$work/observations.json" --controls --sources-only
@@ -126,10 +127,10 @@ changes and 16 structural edits.
 The [condition reader](condition_programs/src/main.mkt) selects both
 `ConditionHolds` definitions from authenticated inputs, applies the
 [six source edits](condition_programs/edits.json) and normalizes the
-definitions for the [shared parser](decode_syntax.py). It then projects
-the original and changed trees into Lean. The execution audit uses the
-same reader to rename the 39 locals and two labels of its later model
-before independently checking the correspondence.
+definitions for the [shared parser](../../../std/sail_syntax.spec.mkt).
+It then projects the original and changed trees into Lean. The execution
+audit uses the same reader to rename the 39 locals and two labels of its
+later model before independently checking the correspondence.
 
 During the port, both Lean exports for the pinned model matched the
 original bytes. Lean 4.30 rechecked the two programs on all 256 inputs
@@ -150,10 +151,10 @@ The [lane fixture](effect_terms/lanes.json) uses independent vector
 seeds to check abstraction. Only the high-bit example is rendered as an
 equality in that fixture.
 
-The [host](decode_bodies.py) records the original Z3 expression DAG for
-both executions of a path. Each node carries its sort identity, bit width,
-operation, declaration identity, data and ordered child indices. The
-identities are local to a single observation. The native `observe` mode
+The [execution reader](body_execution/README.md) records the original Z3
+expression DAG for both executions of a path. Each node carries its sort
+identity, bit width, operation, declaration identity, data and ordered
+child indices. The identities are local to a single observation. The native `observe` mode
 compares guards, argument sorts, event order, literal values and both
 successors of each decision. Shared terms become inputs before rewriting.
 The `modules` mode checks operator declarations, emits the argument proofs
@@ -170,7 +171,7 @@ words match multiple ordinary masks. Their first match determines
 the selected handler. No reached word uses a reserved-group clause
 or a clause with an unmodeled guard.
 
-1. [Separate grammars](decode_syntax.py) parse complete definitions.
+1. [Separate grammars](../../../std/sail_syntax.spec.mkt) parse complete definitions.
    [Normal path extraction](decode_programs/src/paths.mkt) follows Sail branches and
    matches or generated C tests, labels and jumps. It records the
    conditions and the arithmetic on the original fields. It rejects
@@ -194,7 +195,7 @@ or a clause with an unmodeled guard.
    [reader](condition_programs/src/main.mkt) exports 28 Sail steps and 142 C steps
    including forward jumps. Six deliberately changed programs produce
    kernel-checked disagreements.
-4. The [execution reader](execute_bodies.py) compares 35 pairs of
+4. The [execution reader](body_execution/README.md) compares 35 pairs of
    `execute_*` definitions on 808 distinct argument lists. Across
    1,455 symbolic paths it compares 6,871 ordered events, including
    345 writes to the status flags and branch-type state. These counts
