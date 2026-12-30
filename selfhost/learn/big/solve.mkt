@@ -1,0 +1,186 @@
+// Exact elimination for the small systems built by the joint models.
+// The coefficient matrix is row-major. The right-hand side and result
+// have one entry per row. No fraction is rounded during elimination.
+use domain::abs;
+
+fn valid(m: &[BigInt], r: &[BigInt], out: &[BigInt]) -> bool {
+    let n = r.len();
+    n > 0 && out.len() == n && m.len()/n == n && m.len()%n == 0
+}
+
+fn swap(rows: &mut [BigInt], a: usize, b: usize) {
+    let temp = rows[a];
+    rows[a] = rows[b];
+    rows[b] = temp;
+}
+
+fn eliminate(m: &[BigInt], r: &[BigInt], definite: bool, exact: bool,
+             out: &mut [BigInt]) -> Option<BigInt> uses alloc {
+    if !valid(&m, &r, &out) { return None; }
+    let n = r.len();
+    let stride = n+1;
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut order: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut rows, m.len()+n);
+    assert vec_try_reserve(&mut order, n);
+    for i in 0usize..n {
+        vec_push(&mut order, i);
+        for j in 0usize..n { vec_push(&mut rows, m[i*n+j]); }
+        vec_push(&mut rows, r[i]);
+    }
+
+    let mut previous = 1BigInt;
+    for k in 0usize..n {
+        // A zero diagonal is disqualifying for a positive system. For
+        // a mixed system consider just the remaining nonzero pivots.
+        let mut chosen = n;
+        for i in k..n {
+            let value = rows[i*stride+i];
+            if !definite && value == 0 { continue; }
+            if chosen == n || abs(value) < abs(rows[chosen*stride+chosen]) {
+                chosen = i;
+            }
+        }
+        if chosen == n || (definite && rows[chosen*stride+chosen] <= 0) { return None; }
+        if chosen != k {
+            for j in 0usize..stride { swap(&mut rows, k*stride+j, chosen*stride+j); }
+            for i in 0usize..n { swap(&mut rows, i*stride+k, i*stride+chosen); }
+            let temp = order[k];
+            order[k] = order[chosen];
+            order[chosen] = temp;
+        }
+        // Bareiss elimination divides exactly by the preceding pivot.
+        let pivot = rows[k*stride+k];
+        for i in k+1..n {
+            let factor = rows[i*stride+k];
+            for j in k+1..stride {
+                let diff = rows[i*stride+j]*pivot - factor*rows[k*stride+j];
+                rows[i*stride+j] = quotient::divide(diff,previous);
+            }
+            rows[i*stride+k] = 0;
+        }
+        previous = pivot;
+    }
+
+    let det = previous;
+    for rev in 0usize..n {
+        let i = n-1-rev;
+        let mut known = 0BigInt;
+        for j in i+1..n { known += rows[i*stride+j] * out[order[j]]; }
+        let rhs = rows[i*stride+n];
+        let diag = rows[i*stride+i];
+        out[order[i]] = if exact { quotient::divide(rhs*det-known,diag) } else { curve::round(rhs-known, diag) };
+    }
+    Some(det)
+}
+
+// Return a common positive denominator and write the exact numerators.
+pub fn positive(m: &[BigInt], r: &[BigInt], out: &mut [BigInt]) -> Option<BigInt> uses alloc {
+    eliminate(&m, &r, true, true, &mut out)
+}
+
+// Round during back substitution so later coordinates follow the
+// integer choices already made in the directions of weaker curvature.
+pub fn nearest(m: &[BigInt], r: &[BigInt], definite: bool, out: &mut [BigInt]) -> bool uses alloc {
+    let det = eliminate(&m, &r, definite, false, &mut out);
+    det != None
+}
+
+pub fn damped(m: &[BigInt], r: &[BigInt], out: &mut [BigInt]) -> bool uses alloc {
+    if !valid(&m, &r, &out) { return false; }
+    let n = r.len();
+    let mut rows: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows, m.len());
+    let mut nonzero = false;
+    for i in 0usize..m.len() {
+        if m[i] != 0 { nonzero = true; }
+        vec_push(&mut rows, m[i]);
+    }
+    if !nonzero { return false; }
+    // Increase proportionally, then try a strictly dominant diagonal.
+    let shifts = [20u32, 8, 2, 0];
+    for attempt in 0usize..5 {
+        for i in 0usize..n {
+            let size = abs(m[i*n+i]);
+            let mut extra = 0BigInt;
+            if attempt < shifts.len() { extra = size >> shifts[attempt]; }
+            else {
+                for j in 0usize..n { extra += abs(m[i*n+j]); }
+            }
+            rows[i*n+i] = size+extra+1;
+        }
+        if nearest(&rows, &r, true, &mut out) { return true; }
+    }
+    false
+}
+
+fn integers(values: &[i64], out: &mut Vec<BigInt>) uses alloc {
+    assert vec_try_reserve(&mut out, values.len());
+    for i in 0usize..values.len() { vec_push(&mut out, values[i] as BigInt); }
+}
+
+#[test]
+fn solutions_are_exact() uses alloc {
+    let mut m: Vec<BigInt> = vec_new();
+    let m_values = [4i64,1,-2, 1,3,0, -2,0,5];
+    integers(&m_values, &mut m);
+    let wide = 1BigInt << 5000;
+    let mut expected: Vec<BigInt> = vec_new();
+    let expected_values = [0i64; 3];
+    integers(&expected_values, &mut expected);
+    expected[0] = 3BigInt*wide;
+    expected[1] = -wide;
+    expected[2] = wide+7;
+    let mut r: Vec<BigInt> = vec_new();
+    let r_values = [0i64; 3];
+    integers(&r_values, &mut r);
+    for i in 0usize..3 {
+        for j in 0usize..3 { r[i] = r[i] + m[i*3+j]*expected[j]; }
+    }
+    let mut x: Vec<BigInt> = vec_new();
+    let x_values = [0i64; 3];
+    integers(&x_values, &mut x);
+    assert positive(&m, &r, &mut x) == Some(43BigInt);
+    for i in 0usize..3 { assert x[i] == expected[i]*43; }
+    assert nearest(&m, &r, true, &mut x);
+    for i in 0usize..3 { assert x[i] == expected[i]; }
+}
+
+#[test]
+fn curvature_decides_which_systems_qualify() uses alloc {
+    let mut m: Vec<BigInt> = vec_new();
+    let m_values = [1i64,3,0, 3,1,0, 0,0,1];
+    integers(&m_values, &mut m);
+    let mut r: Vec<BigInt> = vec_new();
+    let r_values = [4i64,4,5];
+    integers(&r_values, &mut r);
+    let mut x: Vec<BigInt> = vec_new();
+    let x_values = [0i64; 3];
+    integers(&x_values, &mut x);
+    assert positive(&m, &r, &mut x) == None;
+    assert nearest(&m, &r, false, &mut x);
+    assert x[0] == 1 && x[1] == 1 && x[2] == 5;
+    assert damped(&m, &r, &mut x);
+    let mut zero: Vec<BigInt> = vec_new();
+    let zero_values = [0i64; 9];
+    integers(&zero_values, &mut zero);
+    assert !nearest(&zero, &r, false, &mut x);
+    assert !damped(&zero, &r, &mut x);
+    assert !nearest(&m[0..8], &r, false, &mut x);
+    assert positive(&m, &r[0..0], &mut x) == None;
+}
+
+#[test]
+fn steep_coordinates_follow_the_rounded_ones() uses alloc {
+    let mut m: Vec<BigInt> = vec_new();
+    let m_values = [200002i64,-20000, -20000,2000];
+    integers(&m_values, &mut m);
+    let mut r: Vec<BigInt> = vec_new();
+    let r_values = [1i64,0];
+    integers(&r_values, &mut r);
+    let mut x: Vec<BigInt> = vec_new();
+    let x_values = [0i64; 2];
+    integers(&x_values, &mut x);
+    assert nearest(&m, &r, true, &mut x);
+    assert x[1] == x[0]*10;
+}

@@ -1182,11 +1182,12 @@ sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize"
 
 ## Arbitrary-precision benchmark
 
-The [benchmark](../crates/makoto-learn/examples/minimize_big.rs) compares
+The [benchmark](../crates/makoto-learn/examples/minimize_big.mkt) compares
 three searches with 256 calls each. *Random* samples uniformly between two
-bounds and picks a random scale for open sides. *Previous* is a verbatim
-copy of the arbitrary-precision search that the current one replaced.
-*Current* is the search described above.
+bounds and picks a random scale for open sides. *Previous* runs an
+[independent port of the earlier search](../crates/makoto-learn/examples/minimize_big/legacy.mkt).
+*Current* uses the [joint search](../selfhost/learn/big/joint.mkt)
+described above.
 
 There are 5,796 instances with a minimum, 12 for each family, dimension and
 width. The widths are 8, 64, 128, 256, 1,024, 4,096 and 16,384 bits. Domains
@@ -1561,9 +1562,41 @@ sh examples/learn-minimize/scaling/big/report/check.sh
 ```
 
 For an existing seed, set `MAKOTO_SEED` to its absolute path or pass
-`--seed PATH` to `big_trials.sh`. The remaining commands for generating
-fresh trials and running the separate fitted experiments still depend
-on the legacy toolchain.
+`--seed PATH` to `big_trials.sh`. The [trial launcher](../examples/learn-minimize/scaling/minimize_big.sh)
+uses the same seed. It runs one process per trial to release temporary
+large integers between searches. Start with a small selection. The
+widest instances can take substantial time and memory per worker.
+
+```sh
+scale=examples/learn-minimize/scaling
+"$scale/minimize_big.sh" --bits 8 --dims 1 --families quadratic --case 0 --csv
+sh "$scale/big/check.sh"
+```
+
+To regenerate the complete studies, choose a worker count that fits
+the available memory. Compare the first 12 fields by family, width,
+dimension, case and method. Search times depend on the machine and build.
+
+```sh
+scale=examples/learn-minimize/scaling
+minimize_big() {
+    "$scale/minimize_big.sh" --csv --jobs "${JOBS:-1}" "$@"
+}
+minimize_big > trials.csv
+minimize_big --methods model,guided,unrelated,opposite --bits 64,1024 > guides.csv
+minimize_big --pool 2000 --budget 64 --bits 64,1024 --dims 1,3 > pools.csv
+for study in trials guides pools
+do
+    sh "$scale/big/archive.sh" --compare "$study" "$study.csv"
+done
+"$scale/big_trials.sh" trials.csv
+```
+
+Run `sh examples/learn-minimize/scaling/big/archive.sh` to check the
+published grids and the shared model results offline. Add `--full` to run
+and compare all three studies directly, or `--full pools` for just one.
+
+### Separate Kamotsu experiments
 
 The [fitted guide experiment](../examples/learn-minimize/scaling/big/fitted/src/main.mkt)
 uses OpenSSL to hash each text seed. Makoto regenerates the training
@@ -1572,21 +1605,12 @@ The [report reader](../examples/learn-minimize/scaling/big/fitted_summary/src/ma
 accounts for training hits and falls back to the exact search when no
 guide fitted.
 
+These experiments still require the legacy Kamotsu and Makotoc
+executables on the tool path.
+
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
-export PATH="${CARGO_TARGET_DIR:-$PWD/target}/release:$PATH"
+k=$(command -v kamotsu)
 examples/learn-minimize/scaling/fitted.sh --summary
-
-minimize_big() {
-    cargo run --release --locked --offline -p makoto-learn \
-        --example minimize_big -- --csv "$@"
-}
-minimize_big > trials.csv
-minimize_big --methods model,guided,unrelated,opposite --bits 64,1024 > guides.csv
-minimize_big --pool 2000 --budget 64 --bits 64,1024 --dims 1,3 > pools.csv
-examples/learn-minimize/scaling/big_trials.sh trials.csv
-
-k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
 examples/learn-minimize/scaling/fitted.sh "$k" > fitted.csv
 examples/learn-minimize/scaling/big.sh "$k"
 ```

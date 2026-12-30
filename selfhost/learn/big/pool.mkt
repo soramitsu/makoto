@@ -1,0 +1,482 @@
+// Finite candidates are distinct by index, including rows with identical
+// features. The caller appends one measured or reused cost after each pick.
+use domain::bits;
+use curve::Knot;
+use line::Line;
+
+pub struct Pool {
+    width: usize,
+    spans: Vec<usize>,
+    nearest: Vec<usize>,
+    axis: Vec<usize>,
+    requested: usize,
+    pending: usize,
+    model: Line,
+    lo: BigInt,
+    hi: BigInt,
+    sorted: Vec<usize>,
+    ranks: Vec<usize>,
+    order: Vec<usize>,
+    saved: Vec<usize>,
+    draining: bool,
+    // Output metadata for the pending choice. A prior slot means the
+    // caller should reuse that measurement without spending a fresh call.
+    pub prior: usize,
+    pub guided: bool,
+}
+
+pub fn new(rows: &[BigInt], d: usize) -> Pool uses alloc {
+    let mut p = Pool { width: 0, spans: vec_new(), nearest: vec_new(), axis: vec_new(),
+        requested: 0, pending: usize::MAX, model: line::new(), lo: 0, hi: 0,
+        sorted: vec_new(), ranks: vec_new(), order: vec_new(), saved: vec_new(),
+        draining: false, prior: usize::MAX, guided: false };
+    if d == 0 || rows.len() == 0 || rows.len() % d != 0 { return p; }
+    let n = rows.len()/d;
+    assert vec_try_reserve(&mut p.spans, d);
+    assert vec_try_reserve(&mut p.nearest, n);
+    assert vec_try_reserve(&mut p.axis, n);
+    if d == 1 { assert vec_try_reserve(&mut p.sorted, n); }
+    for j in 0usize..d {
+        let mut lo = rows[j];
+        let mut hi = lo;
+        for i in 1usize..n {
+            let x = rows[i*d+j];
+            if x < lo { lo = x; }
+            if x > hi { hi = x; }
+        }
+        if d == 1 { p.lo = lo; p.hi = hi; }
+        let scale = bits(hi-lo);
+        vec_push(&mut p.spans, scale);
+    }
+    for i in 0usize..n {
+        vec_push(&mut p.nearest, 0usize);
+        vec_push(&mut p.axis, 0usize);
+    }
+    p.width = d;
+    p
+}
+
+// Compare a / 2^x with b / 2^y. Align only equal leading exponents so
+// even a very wide scale cannot force a wider intermediate than a or b.
+fn compare(a: BigInt, x: usize, b: BigInt, y: usize) -> i64 {
+    let mut left = a;
+    let mut right = b;
+    if x != y && a != 0 && b != 0 {
+        let ea = (bits(a) as i128) - (x as i128);
+        let eb = (bits(b) as i128) - (y as i128);
+        if ea < eb { return -1; }
+        if ea > eb { return 1; }
+        if x < y { left = a << ((y-x) as u32); }
+        else { right = b << ((x-y) as u32); }
+    }
+    if left < right { return -1; }
+    if left > right { return 1; }
+    0
+}
+
+fn delta(a: BigInt, b: BigInt) -> BigInt {
+    if a < b { b - a } else { a - b }
+}
+
+// Retain which observation and axis define each nearest distance. The
+// deltas themselves can be arbitrarily wide. The most recent measurement
+// only replaces a neighbor on a strict improvement.
+fn select(p: &mut Pool, rows: &[BigInt], indices: &[usize], costs: &[BigInt]) -> usize {
+    let d = p.width;
+    let n = costs.len();
+    if n == 0 { return 0; }
+    let explore = n % 4 == 0;
+    let base = indices[n-1]*d;
+    let mut pick = usize::MAX;
+    let mut high: BigInt = 0;
+    let mut scale = 0usize;
+    let mut cost: BigInt = 0;
+    for i in 0usize..p.nearest.len() {
+        let prev = p.nearest[i];
+        if prev == usize::MAX { continue; }
+        let offset = i*d;
+        let mut distance = delta(rows[offset], rows[base]);
+        let mut axis = 0usize;
+        for j in 1usize..d {
+            let a = delta(rows[offset+j], rows[base+j]);
+            if compare(a, p.spans[j], distance, p.spans[axis]) >= 0 {
+                axis = j;
+                distance = a;
+            }
+        }
+        let mut neighbor = n-1;
+        if n > 1 {
+            let j = p.axis[i];
+            let prior = delta(rows[offset+j], rows[indices[prev]*d+j]);
+            if compare(distance, p.spans[axis], prior, p.spans[j]) >= 0 {
+                neighbor = prev;
+                axis = j;
+                distance = prior;
+            }
+        }
+        p.nearest[i] = neighbor;
+        p.axis[i] = axis;
+        let estimate = costs[neighbor];
+        if pick == usize::MAX || (!explore && estimate < cost)
+            || ((explore || estimate == cost) && compare(distance, p.spans[axis], high, scale) > 0) {
+            pick = i;
+            high = distance;
+            scale = p.spans[axis];
+            cost = estimate;
+        }
+    }
+    pick
+}
+
+// Restore the line's sorted knots from the caller's observations. Only
+// the first row with a feature supplies a knot, even if later values differ.
+fn single(p: &mut Pool, rows: &[BigInt], indices: &[usize], costs: &[BigInt],
+          fallback: usize) -> usize uses alloc {
+    let n = costs.len();
+    let mut knots: Vec<Knot> = vec_new();
+    assert vec_try_reserve(&mut knots, p.sorted.len()+1);
+    for j in 0usize..p.sorted.len() {
+        let i = p.sorted[j];
+        vec_push(&mut knots, Knot { t: rows[indices[i]], y: costs[i] });
+    }
+    let x = rows[indices[n-1]];
+    line::expect(&mut p.model, &knots, x);
+    line::record(&mut p.model, &mut knots, x, costs[n-1]);
+    if knots.len() > p.sorted.len() {
+        let mut i = p.sorted.len();
+        vec_push(&mut p.sorted, n-1);
+        while i > 0 && rows[indices[p.sorted[i-1]]] > x {
+            p.sorted[i] = p.sorted[i-1];
+            i -= 1;
+        }
+        p.sorted[i] = n-1;
+    }
+    if n % 4 == 0 { return fallback; }
+    let lo = p.lo;
+    let hi = p.hi;
+    let t = match line::next(&mut p.model, &knots, lo, hi) {
+        Some(v) => v,
+        None => { return fallback; },
+    };
+    let mut pick = usize::MAX;
+    let mut low: BigInt = 0;
+    for i in 0usize..rows.len() {
+        if p.nearest[i] != usize::MAX && line::at(&knots, rows[i]) == None {
+            let gap = delta(rows[i], t);
+            if pick == usize::MAX || gap < low {
+                pick = i;
+                low = gap;
+            }
+        }
+    }
+    if pick == usize::MAX { fallback } else { pick }
+}
+
+fn valid_indices(ids: &[usize], n: usize) -> bool uses alloc {
+    if ids.len() > n { return false; }
+    let mut seen: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut seen, n);
+    for i in 0usize..n { vec_push(&mut seen, 0usize); }
+    for j in 0usize..ids.len() {
+        let i = ids[j];
+        if i >= n || seen[i] != 0 { return false; }
+        seen[i] = 1;
+    }
+    true
+}
+
+// Replay earlier measurements as long as the proposed indices agree.
+// On the first mismatch consume all remaining priors in their original
+// order. A prior stopping value also requires draining without new calls.
+pub fn resume(p: &mut Pool, ids: &[usize], done: bool) -> bool uses alloc {
+    let n = p.nearest.len();
+    if n == 0 || p.requested != 0 || p.saved.len() != 0 || !valid_indices(&ids, n) { return false; }
+    assert vec_try_reserve(&mut p.saved, n);
+    assert vec_try_reserve(&mut p.order, ids.len());
+    for i in 0usize..n { vec_push(&mut p.saved, usize::MAX); }
+    for j in 0usize..ids.len() {
+        vec_push(&mut p.order, ids[j]);
+        p.saved[ids[j]] = j;
+    }
+    p.draining = done;
+    true
+}
+
+// Sparse guide scores are supplied once. Break ties by candidate index.
+// Merge runs of indices, keeping the arbitrary-precision scores in place.
+pub fn guide(p: &mut Pool, ids: &[usize], scores: &[BigInt]) -> bool uses alloc {
+    let m = ids.len();
+    let n = p.nearest.len();
+    if n == 0 || p.requested != 0 || p.ranks.len() != 0 || m != scores.len()
+        || !valid_indices(&ids, n) { return false; }
+    let mut order: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut order, m);
+    assert vec_try_reserve(&mut p.ranks, m);
+    for i in 0usize..m {
+        vec_push(&mut order, i);
+        vec_push(&mut p.ranks, 0usize);
+    }
+    let mut width = 1usize;
+    while width < m {
+        let mut start = 0usize;
+        while start < m {
+            let mut mid = start + width;
+            if mid > m { mid = m; }
+            let mut end = mid + width;
+            if end > m { end = m; }
+            let mut left = start;
+            let mut right = mid;
+            for k in start..end {
+                let mut a = left < mid;
+                if a && right < end {
+                    let i = order[left];
+                    let j = order[right];
+                    a = scores[i] < scores[j] || (scores[i] == scores[j] && ids[i] < ids[j]);
+                }
+                if a { p.ranks[k] = order[left]; left += 1; }
+                else { p.ranks[k] = order[right]; right += 1; }
+            }
+            start = end;
+        }
+        for i in 0usize..m { order[i] = p.ranks[i]; }
+        width *= 2;
+    }
+    for i in 0usize..m { p.ranks[i] = ids[order[i]]; }
+    true
+}
+
+// Return usize::MAX for exhaustion or an invalid append-only history.
+// best is the first lowest-cost observation, or zero before the first call.
+pub fn next(p: &mut Pool, rows: &[BigInt], indices: &[usize], costs: &[BigInt],
+            best: usize) -> usize uses alloc {
+    let n = costs.len();
+    let size = p.nearest.len();
+    if p.width == 0 || size*p.width != rows.len() || n != indices.len()
+        || p.requested != n || n >= size || (n == 0 && best != 0)
+        || (n > 0 && (best >= n || indices[n-1] != p.pending)) { return usize::MAX; }
+    if n > 0 { p.nearest[indices[n-1]] = usize::MAX; }
+    let mut pick = select(&mut p, &rows, &indices, &costs);
+    if p.width == 1 && n > 0 {
+        pick = single(&mut p, &rows, &indices, &costs, pick);
+    }
+    let mut ranked = usize::MAX;
+    if n % 2 == 0 {
+        for i in 0usize..p.ranks.len() {
+            let j = p.ranks[i];
+            if p.nearest[j] != usize::MAX { ranked = j; pick = j; break; }
+        }
+    }
+    p.prior = usize::MAX;
+    if n < p.order.len() {
+        if p.saved[pick] == usize::MAX { p.draining = true; }
+        if p.draining {
+            for i in 0usize..p.order.len() {
+                let j = p.order[i];
+                if p.nearest[j] != usize::MAX { pick = j; break; }
+            }
+        }
+        p.prior = p.saved[pick];
+    }
+    p.guided = pick == ranked;
+    p.requested += 1;
+    p.pending = pick;
+    pick
+}
+#[test]
+fn normalized_distances_and_distinct_indices() uses alloc {
+    let one: BigInt = 1;
+    let high = one << 131072;
+    assert compare(1,usize::MAX,1,1) == -1;
+    assert compare(high,131073,1,1) == 0;
+    assert compare(1,1,high,131073) == 0;
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut costs: Vec<BigInt> = vec_new();
+    let mut ids: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut rows, 8);
+    assert vec_try_reserve(&mut costs, 4);
+    assert vec_try_reserve(&mut ids, 4);
+    for i in 0usize..8 { vec_push(&mut rows,0); }
+    rows[2] = high;
+    rows[4] = high+1;
+    rows[7] = 1;
+    let mut p = new(&rows, 2);
+    let order = [0usize,2,3,1];
+    for j in 0usize..4 {
+        let i = next(&mut p,&rows,&ids,&costs,0);
+        assert i == order[j];
+        assert next(&mut p,&rows,&ids,&costs,0) == usize::MAX;
+        vec_push(&mut ids, i);
+        vec_push(&mut costs, 0);
+    }
+    assert next(&mut p,&rows,&ids,&costs,0) == usize::MAX;
+}
+
+#[test]
+fn repeated_features_are_distinct_candidates() uses alloc {
+    let one: BigInt = 1;
+    let big = one << 2000;
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut costs: Vec<BigInt> = vec_new();
+    let mut ids: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut rows, 4);
+    assert vec_try_reserve(&mut costs, 4);
+    assert vec_try_reserve(&mut ids, 4);
+    vec_push(&mut rows,-big);
+    vec_push(&mut rows,-big);
+    vec_push(&mut rows,big-1);
+    vec_push(&mut rows,big);
+    let mut p = new(&rows, 1);
+    let scores = [2u64,0,1,3];
+    let mut best = 0usize;
+    for j in 0usize..4 {
+        let i = next(&mut p,&rows,&ids,&costs,best);
+        assert i < 4;
+        for h in 0usize..j { assert ids[h] != i; }
+        let cost = big + (scores[i] as BigInt);
+        if j == 0 || cost < costs[best] { best = j; }
+        vec_push(&mut ids, i);
+        vec_push(&mut costs, cost);
+    }
+    assert ids[best] == 1 && costs[best] == big;
+    assert next(&mut p,&rows,&ids,&costs,best) == usize::MAX;
+}
+
+fn mixed(i: u64) -> u64 {
+    let a = (i ^ (i >> 30)) *% 0xbf58476d1ce4e5b9;
+    let b = (a ^ (a >> 27)) *% 0x94d049bb133111eb;
+    b ^ (b >> 31)
+}
+
+#[test]
+fn one_feature_finds_a_distant_target() uses alloc {
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut costs: Vec<BigInt> = vec_new();
+    let mut ids: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut rows,3000);
+    assert vec_try_reserve(&mut costs,12);
+    assert vec_try_reserve(&mut ids,12);
+    for j in 0usize..3000 {
+        let x = mixed(j as u64) as BigInt;
+        vec_push(&mut rows, (x << 400) + (j as BigInt));
+    }
+    let mut p = new(&rows,1);
+    let mut best = 0usize;
+    for j in 0usize..12 {
+        let i = next(&mut p,&rows,&ids,&costs,best);
+        assert i < 3000;
+        for h in 0usize..j { assert ids[h] != i; }
+        let y = delta(rows[i], rows[1234]);
+        if j == 0 || y < costs[best] { best = j; }
+        vec_push(&mut ids,i);
+        vec_push(&mut costs,y);
+        if y == 0 { break; }
+    }
+    assert ids[best] == 1234;
+}
+
+fn bumpy(rows: &[BigInt], d: usize, i: usize) -> BigInt {
+    let one: BigInt = 1;
+    let mut y: BigInt = 0;
+    for j in 0usize..d {
+        let center = if j == 0 { one << 70 } else { -(one << 41) };
+        let v = rows[i*d+j]-center;
+        let wave = v & ((one << 30)-1);
+        y += ((v*v) >> 9) + (wave << 24);
+    }
+    y
+}
+
+fn replay(rows: &[BigInt], d: usize, guided: bool, prior: &[usize], budget: usize,
+          ids: &mut Vec<usize>) uses alloc {
+    let mut p = new(&rows,d);
+    let mut costs: Vec<BigInt> = vec_new();
+    if guided {
+        let mut suggestions: Vec<usize> = vec_new();
+        let mut scores: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut suggestions,200);
+        assert vec_try_reserve(&mut scores,200);
+        for i in 0usize..200 {
+            if i % 5 != 0 {
+                vec_push(&mut suggestions, i);
+                vec_push(&mut scores, bumpy(&rows,d,i) >> 90);
+            }
+        }
+        assert guide(&mut p, &suggestions, &scores);
+    }
+    assert resume(&mut p,&prior,false);
+    let total = budget+prior.len();
+    assert vec_try_reserve(&mut ids,total);
+    assert vec_try_reserve(&mut costs,total);
+    let mut best = 0usize;
+    for j in 0usize..total {
+        let i = next(&mut p,&rows,&ids,&costs,best);
+        if i == usize::MAX { assert j == 200; break; }
+        if j < prior.len() {
+            assert p.prior < prior.len() && prior[p.prior] == i;
+        } else {
+            assert p.prior == usize::MAX;
+            for h in 0usize..prior.len() { assert prior[h] != i; }
+        }
+        let y = bumpy(&rows,d,i);
+        if j == 0 || y < costs[best] { best = j; }
+        vec_push(&mut ids, i);
+        vec_push(&mut costs, y);
+    }
+}
+
+#[test]
+fn earlier_measurements_are_free_and_not_repeated() uses alloc {
+    for d in 1usize..3 {
+        let mut rows: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut rows,d*200);
+        for i in 0usize..200 {
+            vec_push(&mut rows,mixed(i as u64) as BigInt);
+            if d == 2 { vec_push(&mut rows,(mixed((i+999) as u64) >> 20) as BigInt); }
+        }
+        for version in 0usize..2 {
+            let guided = version != 0;
+            let mut all: Vec<usize> = vec_new();
+            let empty: Vec<usize> = vec_new();
+            replay(&rows,d,guided,&empty,999,&mut all);
+            assert all.len() == 200;
+            let cases = [1usize,13,59];
+            for h in 0usize..3 {
+                let count = cases[h];
+                let mut ids: Vec<usize> = vec_new();
+                replay(&rows,d,guided,&all[0..count],60-count,&mut ids);
+                assert ids.len() == 60;
+                for i in 0usize..60 { assert ids[i] == all[i]; }
+                let mut reversed: Vec<usize> = vec_new();
+                assert vec_try_reserve(&mut reversed,count);
+                for i in 0usize..count { vec_push(&mut reversed,all[count-i-1]); }
+                let mut other: Vec<usize> = vec_new();
+                replay(&rows,d,guided,&reversed,60-count,&mut other);
+                assert other.len() == 60;
+            }
+        }
+    }
+}
+
+#[test]
+fn reject_invalid_rows_and_priors() uses alloc {
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut ids: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut rows,2) && vec_try_reserve(&mut ids,2);
+    let mut empty = new(&rows,1);
+    assert next(&mut empty,&rows,&ids,&rows,0) == usize::MAX;
+    vec_push(&mut rows,4);
+    vec_push(&mut rows,10);
+    let mut bad = new(&rows,3);
+    assert next(&mut bad,&rows,&ids,&rows[0..0],0) == usize::MAX;
+    let mut p = new(&rows,1);
+    vec_push(&mut ids,2);
+    assert !resume(&mut p,&ids,false);
+    ids[0] = 1;
+    vec_push(&mut ids,1);
+    assert !resume(&mut p,&ids,false);
+    assert !guide(&mut p,&ids,&rows);
+    ids[1] = 0;
+    assert resume(&mut p,&ids,true);
+    assert next(&mut p,&rows,&ids[0..0],&rows[0..0],0) == 1 && p.prior == 0;
+}
+

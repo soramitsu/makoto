@@ -1,0 +1,95 @@
+// Compare rolling extrema with a fresh scan of each complete window. Every
+// count and tie position is checked before either method is timed.
+mod recordings;
+mod draws;
+mod search;
+mod chance;
+mod scan;
+
+const LEN: usize = 65536;
+const PASSES: usize = 5;
+
+#[derive(Copy)]
+struct Window { low_time: usize, low: u64, high_time: usize, high: u64 }
+
+// Fold a window into a running value so that neither loop can be skipped.
+fn fold(sum: u64, w: Window) -> u64 {
+    (sum *% 0x9e3779b97f4a7c15) ^ (w.low | (w.high << 10) | ((w.low_time as u64) << 20) | ((w.high_time as u64) << 40))
+}
+
+fn rescan(rows: &[u64], base: usize, start: usize, width: usize) -> Window {
+    let first = rows[base + start];
+    let mut w = Window { low_time: start, low: first, high_time: start, high: first };
+    for t in start + 1..start + width {
+        let count = rows[base + t];
+        if count < w.low { w.low = count; w.low_time = t; }
+        if count > w.high { w.high = count; w.high_time = t; }
+    }
+    w
+}
+
+fn every_rescan(rows: &[u64], base: usize, width: usize) -> u64 {
+    let mut sum = 0u64;
+    for start in 0usize..LEN - width + 1 { sum = fold(sum, rescan(&rows, base, start, width)); }
+    sum
+}
+
+// With `check` set, compare each window with a direct scan.
+fn rolling(rows: &[u64], base: usize, width: usize, check: bool) -> u64 uses alloc {
+    let mut low = scan::peak(width);
+    let mut high = scan::peak(width);
+    let mut sum = 0u64;
+    for t in 0usize..LEN {
+        let count = rows[base + t];
+        scan::push(&mut low, search::score(true, count));
+        scan::push(&mut high, count);
+        if t + 1 >= width {
+            let w = Window { low_time: scan::time(&low), low: search::LIMIT - scan::score(&low),
+                high_time: scan::time(&high), high: scan::score(&high) };
+            if check {
+                let e = rescan(&rows, base, t + 1 - width, width);
+                assert w.low_time == e.low_time && w.low == e.low;
+                assert w.high_time == e.high_time && w.high == e.high;
+            }
+            sum = fold(sum, w);
+        }
+    }
+    sum
+}
+
+fn median(rows: &[u64], base: usize, width: usize, roll: bool, expected: u64) -> u64 uses alloc, time {
+    let mut times = [0u64; 5];
+    for pass in 0usize..PASSES {
+        let start = os_steady_ns();
+        let sum = if roll { rolling(&rows, base, width, false) } else { every_rescan(&rows, base, width) };
+        let elapsed = (os_steady_ns() - start) as u64;
+        assert sum == expected;
+        let mut i = pass;
+        while i > 0 && times[i - 1] > elapsed { times[i] = times[i - 1]; i -= 1; }
+        times[i] = elapsed;
+    }
+    times[PASSES / 2]
+}
+
+fn main() uses alloc, io, time {
+    print_str("recording,len,width,rolling_ns_per_window,rescan_ns_per_window\n");
+    let rows = recordings::suite(LEN, 42);
+    for c in 0usize..recordings::SERIES {
+        for wide in 0usize..2 {
+            let width = if wide == 1 { 256usize } else { 16 };
+            let base = c * LEN;
+            let sum = rolling(&rows, base, width, true);
+            let windows = (LEN - width + 1) as u128;
+            recordings::name(c);
+            print_str(",");
+            print_uint(LEN as u64);
+            print_str(",");
+            print_uint(width as u64);
+            print_str(",");
+            chance::decimal(chance::rounded(median(&rows, base, width, true, sum) as u128, windows, 2), 2);
+            print_str(",");
+            chance::decimal(chance::rounded(median(&rows, base, width, false, sum) as u128, windows, 2), 2);
+            print_str("\n");
+        }
+    }
+}

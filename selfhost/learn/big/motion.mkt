@@ -1,0 +1,253 @@
+// Measurements on a coordinate line share every other coordinate.
+// Restore the ordered knots without scoring them as new predictions.
+use domain::Axis;
+use run::Run;
+use score::Source;
+use line::Line;
+use curve::Knot;
+
+pub fn axis(r: &Run, obs: &[BigInt], from: usize, j: usize,
+            k: &mut Vec<Knot>) -> Line uses alloc {
+    assert k.len() == 0 && j < r.d && from < r.calls;
+    let base = run::input(&r, &obs, from, j);
+    for i in 0usize..r.calls {
+        let mut same = true;
+        for h in 0usize..r.d {
+            if h != j && run::input(&r,&obs,i,h) != run::input(&r,&obs,from,h) {
+                same = false;
+                break;
+            }
+        }
+        if !same { continue; }
+        let t = run::input(&r,&obs,i,j)-base;
+        let sample = Knot { t: t, y: run::value(&r,&obs,i) };
+        let mut pos = k.len();
+        assert vec_try_reserve(&mut k,1);
+        vec_push(&mut k,sample);
+        while pos > 0 && k[pos-1].t > t {
+            k[pos] = k[pos-1];
+            pos -= 1;
+        }
+        k[pos] = sample;
+    }
+    let mut l = line::new();
+    l.level = run::level(&r,&obs);
+    l
+}
+
+// Some(false) means the line model has finished. None means the
+// measurement stopped the entire search.
+pub fn step(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize, j: usize,
+            l: &mut Line, k: &mut Vec<Knot>) -> Option<bool> uses alloc, time, io {
+    let limit = run::range(&r,&bounds,j);
+    let base = run::input(&r,&obs,from,j);
+    let t = match line::next(&mut l,&k,limit.lo-base,limit.hi-base) {
+        Some(v) => v,
+        None => { return Some(false); },
+    };
+    let mut x: Vec<BigInt> = vec_new();
+    run::point(&r,&obs,from,&mut x);
+    x[j] += t;
+    let i = run::probe(&mut r,&bounds,&mut obs,&x)?;
+    line::record(&mut l,&mut k,t,run::value(&r,&obs,i));
+    Some(true)
+}
+
+pub fn follow(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize, j: usize,
+              l: &mut Line, k: &mut Vec<Knot>, effort: usize) -> Option<bool> uses alloc, time, io {
+    for turn in 0usize..effort {
+        let more = step(&mut r,&bounds,&mut obs,from,j,&mut l,&mut k)?;
+        if !more { break; }
+    }
+    Some(true)
+}
+
+// Intersect the axis intervals after changing to a signed line
+// parameter. The origin is feasible, so both distances are nonnegative
+// and truncating division by the positive speed rounds them down.
+fn limits(r: &Run, bounds: &[Axis], base: &[BigInt], dir: &[BigInt]) -> Axis {
+    let mut have = false;
+    let mut lo: BigInt = 0;
+    let mut hi: BigInt = 0;
+    for j in 0usize..r.d {
+        if dir[j] == 0 { continue; }
+        let a = run::range(&r,&bounds,j);
+        let width = domain::abs(dir[j]);
+        let left = quotient::divide(base[j]-a.lo,width);
+        let right = quotient::divide(a.hi-base[j],width);
+        let first = if dir[j] > 0 { -left } else { -right };
+        let last = if dir[j] > 0 { right } else { left };
+        if !have || first > lo { lo = first; }
+        if !have || last < hi { hi = last; }
+        have = true;
+    }
+    assert have;
+    Axis { lo: lo, hi: hi, lower: true, upper: true }
+}
+
+// Continue through the current winner, retaining the leading 32 bits of
+// the displacement. Arithmetic right shift matters for negative directions.
+pub fn stride(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize,
+              effort: usize) -> Option<bool> uses alloc, time, io {
+    let anchor = r.best;
+    if anchor == from { return Some(true); }
+    let mut base: Vec<BigInt> = vec_new();
+    let mut dir: Vec<BigInt> = vec_new();
+    let mut x: Vec<BigInt> = vec_new();
+    run::point(&r,&obs,anchor,&mut base);
+    assert vec_try_reserve(&mut dir,r.d) && vec_try_reserve(&mut x,r.d);
+    let mut bits = 0usize;
+    for j in 0usize..r.d {
+        let delta = base[j]-run::input(&r,&obs,from,j);
+        let n = domain::bits(delta);
+        if n > bits { bits = n; }
+        vec_push(&mut dir,delta);
+        vec_push(&mut x,base[j]);
+    }
+    if bits == 0 { return Some(true); }
+    if bits > 32 {
+        for j in 0usize..r.d { dir[j] = dir[j] >> ((bits-32) as u32); }
+    }
+    let mut l = line::new();
+    l.level = run::level(&r,&obs);
+    let mut k: Vec<Knot> = vec_new();
+    assert vec_try_reserve(&mut k,1);
+    vec_push(&mut k,Knot { t: 0, y: run::value(&r,&obs,anchor) });
+    for turn in 0usize..effort {
+        let a = limits(&r,&bounds,&base,&dir);
+        let t = match line::next(&mut l,&k,a.lo,a.hi) {
+            Some(v) => v,
+            None => { break; },
+        };
+        for j in 0usize..r.d {
+            if dir[j] != 0 { x[j] = base[j]+t*dir[j]; }
+        }
+        let i = run::probe(&mut r,&bounds,&mut obs,&x)?;
+        line::record(&mut l,&mut k,t,run::value(&r,&obs,i));
+    }
+    Some(true)
+}
+
+pub fn cycle(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, axes: &[usize],
+             effort: usize) -> Option<bool> uses alloc, time, io {
+    let start = r.best;
+    for i in 0usize..axes.len() {
+        let from = r.best;
+        let j = axes[i];
+        let mut k: Vec<Knot> = vec_new();
+        let mut l = axis(&r,&obs,from,j,&mut k);
+        follow(&mut r,&bounds,&mut obs,from,j,&mut l,&mut k,effort)?;
+    }
+    stride(&mut r,&bounds,&mut obs,start,effort)
+}
+
+// At a sharp ridge a single displaced coordinate can be worse even
+// when several moved together would improve the objective. Follow the
+// three least costly displacements, preserving trial order on ties.
+pub fn ridge(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>,
+             axes: &[usize]) -> Option<bool> uses alloc, time, io {
+    let from = r.best;
+    if r.ridge != from { r.ridge = from; r.attempts = 0; }
+    let one: BigInt = 1;
+    let distance = one << ((3*r.attempts) as u32);
+    r.attempts += 1;
+    let mut ids = [0usize; 3];
+    let mut moved = [0usize; 3];
+    let mut count = 0usize;
+    let mut x: Vec<BigInt> = vec_new();
+    run::point(&r,&obs,from,&mut x);
+    for h in 0usize..axes.len() {
+        let j = axes[h];
+        let base = x[j];
+        for side in 0usize..2 {
+            let t = if side == 0 { base+distance } else { base-distance };
+            if (bounds[j].lower && t < bounds[j].lo) || (bounds[j].upper && t > bounds[j].hi) {
+                continue;
+            }
+            x[j] = t;
+            let i = run::probe(&mut r,&bounds,&mut obs,&x)?;
+            if r.best != from { return stride(&mut r,&bounds,&mut obs,from,16); }
+            let y = run::value(&r,&obs,i);
+            let mut pos = count;
+            while pos > 0 && y < run::value(&r,&obs,ids[pos-1]) {
+                if pos < 3 {
+                    ids[pos] = ids[pos-1];
+                    moved[pos] = moved[pos-1];
+                }
+                pos -= 1;
+            }
+            if pos < 3 {
+                ids[pos] = i;
+                moved[pos] = j;
+                if count < 3 { count += 1; }
+            }
+        }
+        x[j] = base;
+    }
+    for h in 0usize..count {
+        let mut low = ids[h];
+        while true {
+            let start = low;
+            for i in 0usize..axes.len() {
+                let j = axes[i];
+                if j == moved[h] { continue; }
+                let mut k: Vec<Knot> = vec_new();
+                let mut l = axis(&r,&obs,low,j,&mut k);
+                follow(&mut r,&bounds,&mut obs,low,j,&mut l,&mut k,6)?;
+                if r.best != from { return stride(&mut r,&bounds,&mut obs,from,16); }
+                for m in 0usize..r.d { x[m] = run::input(&r,&obs,low,m); }
+                x[j] += k[line::best(&k)].t;
+                match run::known(&r,&obs,&x) { Some(v) => { low = v; }, None => {}, }
+            }
+            if low == start { break; }
+        }
+    }
+    Some(true)
+}
+
+#[test]
+fn displacement_and_axes_respect_the_budget() uses alloc, time, io {
+    // A signed (3,-5) direction passes through the known minimum.
+    for mode in 0usize..4 {
+        let mut bounds: Vec<Axis> = vec_new();
+        let mut obs: Vec<BigInt> = vec_new();
+        let mut x: Vec<BigInt> = vec_new();
+        let mut axes: Vec<usize> = vec_new();
+        let inst = families::instance(33,0,40,2,7,&mut bounds,&mut obs);
+        obs[0] = 300;
+        obs[1] = -500;
+        assert vec_try_reserve(&mut x,2) && vec_try_reserve(&mut axes,2);
+        for j in 0usize..2 {
+            bounds[j] = Axis { lo: -5000, hi: 5000, lower: true, upper: true };
+            vec_push(&mut x,0);
+            vec_push(&mut axes,j);
+        }
+        let first = families::objective(&inst,&obs,&x);
+        let trial = score::new(first,inst.optimum,true,false);
+        let source = Source { trial: trial, inst: inst, other: inst, method: 2, inputs: 2,
+                              length: obs.len(), prefix: obs.len() };
+        let budget = if mode == 3 { 1usize } else { 80usize };
+        let mut r = run::new(source,&bounds,budget,0);
+        assert run::probe(&mut r,&bounds,&mut obs,&x) == Some(0usize);
+        if mode == 0 {
+            x[0] = 3;
+            x[1] = -5;
+            assert run::probe(&mut r,&bounds,&mut obs,&x) == Some(1usize);
+            assert stride(&mut r,&bounds,&mut obs,0,12) == None;
+            assert r.calls == 5 && run::value(&r,&obs,r.best) == inst.optimum;
+        } else if mode == 1 {
+            assert cycle(&mut r,&bounds,&mut obs,&axes,12) == None;
+            assert r.calls == 9 && run::value(&r,&obs,r.best) == inst.optimum;
+        } else if mode == 2 {
+            assert ridge(&mut r,&bounds,&mut obs,&axes) == Some(true);
+            assert r.attempts == 1 && r.best > 0;
+        } else {
+            assert cycle(&mut r,&bounds,&mut obs,&axes,12) == None;
+            assert r.calls == 1 && r.best == 0;
+        }
+        let mut k: Vec<Knot> = vec_new();
+        let model = axis(&r,&obs,0,0,&mut k);
+        assert line::at(&k,0) == Some(first);
+        for i in 1usize..k.len() { assert k[i-1].t < k[i].t; }
+    }
+}

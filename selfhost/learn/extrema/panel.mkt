@@ -1,0 +1,77 @@
+// Compare fixed-budget searches on five recordings, or export the
+// recordings with --csv.
+mod recordings;
+mod draws;
+mod search;
+mod bounded;
+mod chance;
+use search::Policy;
+
+const LEN: usize = 4096;
+const BUDGET: usize = 512;
+
+fn export(rows: &[u64]) uses io {
+    print_str("tick");
+    for c in 0usize..recordings::SERIES { print_str(","); recordings::name(c); }
+    print_str("\n");
+    for t in 0usize..LEN {
+        print_uint(t as u64);
+        for c in 0usize..recordings::SERIES { print_str(","); print_uint(rows[c * LEN + t]); }
+        print_str("\n");
+    }
+}
+
+fn number(label: &[u8], value: u64) uses io { print_bytes(&label); print_uint(value); }
+
+fn compare(rows: &[u64], series: usize) uses alloc, io {
+    let minimum = series == recordings::TRANSIT;
+    let base = series * LEN;
+    let mut trace: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut trace, LEN);
+    let mut optimum = 0u64;
+    for t in 0usize..LEN {
+        vec_push(&mut trace, 0usize);
+        let s = search::score(minimum, rows[base + t]);
+        if s > optimum { optimum = s; }
+    }
+    // Both searches get the same reads and the same initial random order.
+    let mut p = Policy { minimum: minimum, uniform: BUDGET, budget: BUDGET,
+        threshold: search::NO_THRESHOLD, seed: 0 };
+    let uniform = search::run(&rows, base, LEN, p, &mut trace);
+    // Switch to neighbors after the planned draws for a 1% rank.
+    p.uniform = chance::rank_budget(LEN, 1, 95);
+    let refined = search::run(&rows, base, LEN, p, &mut trace);
+    recordings::name(series);
+    if minimum { print_str(" Min"); } else { print_str(" Max"); }
+    number(b"   uniform ", search::score(minimum, uniform.score));
+    number(b"   refined ", search::score(minimum, refined.score));
+    number(b" at tick ", refined.time as u64);
+    number(b" (", refined.uniform as u64);
+    number(b" uniform + ", (refined.calls - refined.uniform) as u64);
+    number(b" local)   exact ", search::score(minimum, optimum));
+    print_str("\n");
+
+    let change = recordings::max_change(series);
+    if change > 0 {
+        let r = bounded::run(&rows, base, LEN, minimum, LEN, change, 1, &mut trace);
+        assert r.stop != search::CONTRADICTION && optimum - r.score <= r.gap;
+        number(b"  bounded ", search::score(minimum, r.score));
+        number(b" in ", r.calls as u64);
+        number(b" reads, certified gap ", r.gap);
+        print_str("\n");
+    }
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let mut word = [0u8; 16];
+    let n = os_arg(1, &mut word);
+    let csv = n == 5 && word[0] == 45 && word[1] == 45 && word[2] == 99 && word[3] == 115 && word[4] == 118;
+    if (n != -2 && !csv) || os_arg(2, &mut word) != -2 {
+        eprint_bytes(b"usage: panel [--csv]\n");
+        return 2;
+    }
+    let rows = recordings::suite(LEN, 42);
+    if csv { export(&rows); }
+    else { for c in 0usize..recordings::SERIES { compare(&rows, c); } }
+    0
+}
