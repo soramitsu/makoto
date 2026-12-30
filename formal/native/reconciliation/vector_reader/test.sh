@@ -1,6 +1,6 @@
 #!/bin/sh
 # Digests from the original independent Sail and C readers.
-# The pinned ARM input packet is exercised separately by effect_vector.py.
+# The pinned ARM input packet is exercised separately by effect_vector.sh.
 set -eu
 KAMOTSU=${KAMOTSU:-kamotsu}
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)

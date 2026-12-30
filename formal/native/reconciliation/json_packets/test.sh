@@ -4,7 +4,8 @@
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+finished=
+trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
     cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
@@ -106,3 +107,4 @@ reject object names
 printf '[["a",1],["a",2]]' >twice
 reject object twice
 echo 'Matched 20 packets and rejected 37 malformed requests.'
+finished=yes

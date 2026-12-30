@@ -142,7 +142,7 @@ A fixed resolution of undefined choices also does not prove equality of
 all nondeterministic behaviors.
 
 ```sh
-python3.12 -OBS "$d/effect_graph.py" --joint --packet "$packet" --arm "$arm" \
+sh "$d/effect_graph.sh" --joint --packet "$packet" --arm "$arm" \
   --effects "$effects" --inner "$inner" --out "$work/correspondence"
 python3.12 -OBS "$d/integrated_build.py" --run-policy --packet "$packet" --arm "$arm" \
   --constraints --lean-bin "$leanbin" --out "$work/constraints"

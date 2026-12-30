@@ -1,0 +1,791 @@
+// Tables and reports of the execution effect graphs. The syntax trees and
+// projections come from other readers. This reader counts operations and
+// global writes, checks every folded guard against the original Sail body
+// and seals the coverage totals in PLAN.
+//
+//   coverage PLAN LABELS SIGNATURES
+//   vocabulary PLAN SIGNATURES SAIL C
+//   evidence SIGNATURES SAIL PROJECTION
+//   graph PLAN IDENTITIES LABELS VOCABULARY EVIDENCE HEADER
+//   remaining PLAN SIGNATURES TARGETS PRIOR
+//   sources KEYS TARGETS GRAPHS
+//   values PLAN IDENTITIES SOURCES COMPARISON HEADER CONTROLS
+//   casts C
+//
+// SAIL and C have one syntax tree per line in signature order. A graph or
+// values reply has the tables on the first line and the report on the
+// second, with the report members in the order in which they are printed.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use std::byte_pool::ordered;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::end;
+use std::json_object::Index;
+use std::json_object::checked;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+const CALL: u8 = 1;
+const DECLARE: u8 = 2;
+const WRITE: u8 = 3;
+const BIND: u8 = 4;
+const TUPLE: u8 = 5;
+const VARIABLE: u8 = 6;
+
+fn refused(reason: &[u8]) -> Option<bool> uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    Some(false)
+}
+
+// Report a failed comparison. The empty reply marks it as reported.
+fn refuse(reason: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    Some(vec_new())
+}
+
+fn document(at: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(at,268435456)?;
+    checked(&raw)
+}
+
+struct Node { kind: u8, next: usize }
+
+// An array node of a tree starts with its tag. `next` is the offset of the
+// element after the tag, or 0 without one.
+fn node(doc: &[u8], pos: usize) -> Option<Node> {
+    let none = Node { kind: 0, next: 0 };
+    if pos >= doc.len() || doc.len()-pos < 2 { return Some(none); }
+    if doc[pos] != 91 || doc[pos+1] != 34 { return Some(none); }
+    let stop = end(&doc,pos+1);
+    if stop <= pos+1 || stop >= doc.len() { return None; }
+    let kind = classify(&doc[pos+1..stop]);
+    if doc[stop] != 44 { return Some(Node { kind: kind, next: 0 }); }
+    Some(Node { kind: kind, next: stop+1 })
+}
+
+fn classify(tag: &[u8]) -> u8 {
+    if equal(&tag,b"\"call\"") { return CALL; }
+    if equal(&tag,b"\"declare\"") { return DECLARE; }
+    if equal(&tag,b"\"ref\"") { return WRITE; }
+    if equal(&tag,b"\"assign\"") { return WRITE; }
+    if equal(&tag,b"\"each\"") { return BIND; }
+    if equal(&tag,b"\"let\"") { return BIND; }
+    if equal(&tag,b"\"tuple\"") { return TUPLE; }
+    if equal(&tag,b"\"var\"") { return VARIABLE; }
+    0
+}
+
+// Strings are skipped as a whole, so brackets inside them are not nodes.
+fn advance(doc: &[u8], pos: usize) -> usize
+    requires pos < doc.len()
+    ensures result > pos && result <= doc.len()
+{
+    if doc[pos] != 34 { return pos+1; }
+    let stop = end(&doc,pos);
+    if stop <= pos || stop > doc.len() { return doc.len(); }
+    stop
+}
+
+fn bump(names: &mut Pool, hits: &mut Vec<usize>, key: &[u8]) -> Option<()> uses alloc {
+    let id = intern(&mut names,&key)?;
+    if id < hits.len() {
+        if hits[id] == usize::MAX { return None; }
+        hits[id] += 1;
+        return Some(());
+    }
+    if id != hits.len() { return None; }
+    let ok = vec_try_reserve(&mut hits,1);
+    if !ok { return None; }
+    vec_push(&mut hits,1);
+    Some(())
+}
+
+fn calls(tree: &[u8], names: &mut Pool, hits: &mut Vec<usize>) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    while pos < tree.len() decreases tree.len()-pos {
+        let here = node(&tree,pos)?;
+        if here.kind == CALL {
+            if here.next == 0 { return None; }
+            let name = string(&tree,here.next)?;
+            bump(&mut names,&mut hits,&name)?;
+        }
+        pos = advance(&tree,pos);
+    }
+    Some(())
+}
+
+fn declared(tree: &[u8], parameters: &[u8], names: &mut Pool) -> Option<()> uses alloc {
+    let rows = array_offsets(&parameters,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&parameters,rows[i])?;
+        if row.len() < 2 { return None; }
+        let name = string(&parameters,row[1])?;
+        intern(&mut names,&name)?;
+    }
+    let mut pos = 0usize;
+    while pos < tree.len() decreases tree.len()-pos {
+        let here = node(&tree,pos)?;
+        if here.kind == DECLARE {
+            if here.next == 0 { return None; }
+            let name = string(&tree,here.next)?;
+            intern(&mut names,&name)?;
+        }
+        pos = advance(&tree,pos);
+    }
+    Some(())
+}
+
+// The generated code reuses these names for integer temporaries.
+fn temporary(name: &[u8]) -> bool {
+    if name.len() < 6 || !std::bytes::starts_with(&name,b"zghz3") { return false; }
+    for i in 5usize..name.len() { if name[i] < 48 || name[i] > 57 { return false; } }
+    true
+}
+
+fn root(name: &[u8]) -> usize ensures result <= name.len() {
+    for i in 0usize..name.len() { if name[i] == 46 { return i; } }
+    name.len()
+}
+
+fn global_writes(tree: &[u8], local: &Pool, writes: &mut Pool) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    while pos < tree.len() decreases tree.len()-pos {
+        let here = node(&tree,pos)?;
+        if here.kind == WRITE {
+            if here.next == 0 { return None; }
+            let name = string(&tree,here.next)?;
+            let stop = root(&name);
+            let inner = match locate(&local,&name[0..stop]) { Some(_) => true, None => false, };
+            if !inner && !temporary(&name) && !equal(&name,b"have_exception") {
+                intern(&mut writes,&name)?;
+            }
+        }
+        pos = advance(&tree,pos);
+    }
+    Some(())
+}
+
+// Sail names become C names with this prefix and escape.
+fn encoded(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if name.len() == 0 || name[0] >= 48 && name[0] <= 57 { return None; }
+    let mut out = writer();
+    put(&mut out,b"z");
+    for i in 0usize..name.len() {
+        let c = name[i];
+        let word = c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122;
+        if !word { return None; }
+        put(&mut out,&name[i..i+1]);
+        if c == 122 { put(&mut out,b"z"); }
+    }
+    finish(out)
+}
+
+// Pure operations have the same meaning on both sides and leave no event.
+fn unobserved() -> Option<Pool> uses alloc {
+    let words = b"ABS ASR Abs Align BigEndianReverse DIV EOR LSL LSR MOD Max Min Real Replicate SInt SignExtend UInt ZeroExtend bits constraint div negate not not_bool not_vec pow2 range vector Elem_set Elem_read Bit Zeros FPZero __UNKNOWN_bits ";
+    let mut out = pool();
+    let mut start = 0usize;
+    for i in 0usize..words.len() {
+        if words[i] == 32 {
+            if start > i { return None; }
+            intern(&mut out,&words[start..i])?;
+            start = i+1;
+        }
+    }
+    Some(out)
+}
+
+fn quoted(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let value = std::json_string::encode(&text)?;
+    put(&mut out,&value);
+    Some(())
+}
+
+fn name_list(out: &mut Writer, names: &Pool) -> Option<()> uses alloc {
+    let order = ordered(&names)?;
+    put(&mut out,b"[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = entry(&names,order[i])?;
+        if i > 0 { put(&mut out,b","); }
+        quoted(&mut out,&name)?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+struct Uses { names: Pool, hits: Vec<usize> }
+
+// Count the uses that the projection does not observe.
+fn omitted(out: &mut Writer, uses_: &Uses, kept: &Pool, sail: bool) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    let mut first = true;
+    for i in 0usize..uses_.hits.len() {
+        if i >= uses_.hits.len() { return None; }
+        let name = entry(&uses_.names,i)?;
+        let control = if sail {
+            equal(&name,b"assert") || equal(&name,b"throw") || equal(&name,b"return")
+        } else { equal(&name,b"sail_assert") };
+        if control { continue; }
+        let key = if sail { encoded(&name)? } else { std::bytes::copy(&name)? };
+        let known = match locate(&kept,&key) { Some(_) => true, None => false, };
+        if known { continue; }
+        if !first { put(&mut out,b","); }
+        first = false;
+        quoted(&mut out,&name)?;
+        put(&mut out,b":");
+        number(&mut out,uses_.hits[i] as u64);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn field(table: &Index, i: usize) -> Option<Vec<u8>> uses alloc {
+    if i >= table.keys.len() { return None; }
+    let a = table.keys[i].start;
+    let b = table.keys[i].end;
+    if a > b || b > table.names.len() { return None; }
+    std::bytes::copy(&table.names[a..b])
+}
+
+fn part(doc: &[u8], table: &Index, i: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if i >= table.keys.len() { return None; }
+    let row = index(&doc,table.keys[i].value)?;
+    let at = get(&row,&name)?;
+    std::json_value::encoded(&doc,at)
+}
+
+// The tree on the next line of a file. `pos` moves to the line after it.
+fn line(text: &[u8], pos: &mut usize) -> Option<Vec<u8>> uses alloc {
+    let at = pos;
+    if at >= text.len() { return None; }
+    let row = std::byte_fields::text_line(&text,at)?;
+    if row.start > row.end || row.end > text.len() || row.next <= at { return None; }
+    pos = row.next;
+    std::json_text::compact(&text[row.start..row.end])
+}
+
+fn expected(plan: &[u8], name: &[u8], found: usize) -> Option<bool> uses alloc {
+    let table = index(&plan,0)?;
+    let at = get(&table,&name)?;
+    let value = unsigned(&plan,at)?;
+    let same = value == (found as u64);
+    Some(same)
+}
+
+fn vocabulary(plan: &[u8], sigs: &[u8], sail: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let table = index(&sigs,0)?;
+    let mut sn = pool();
+    let mut sh: Vec<usize> = vec_new();
+    let mut cn = pool();
+    let mut ch: Vec<usize> = vec_new();
+    let mut writes = pool();
+    let mut a = 0usize;
+    let mut b = 0usize;
+    for i in 0usize..table.keys.len() {
+        let left = line(&sail,&mut a)?;
+        let right = line(&c,&mut b)?;
+        calls(&left,&mut sn,&mut sh)?;
+        calls(&right,&mut cn,&mut ch)?;
+        let parameters = part(&sigs,&table,i,b"parameters")?;
+        let mut local = pool();
+        declared(&right,&parameters,&mut local)?;
+        global_writes(&right,&local,&mut writes)?;
+    }
+    if a != sail.len() || b != c.len() { return None; }
+    let pure_ = unobserved()?;
+    let mut kept = pool();
+    for i in 0usize..size(&sn) {
+        let name = entry(&sn,i)?;
+        let key = match encoded(&name) {
+            Some(text) => text,
+            None => { return refuse(b"illegal source binder"); },
+        };
+        let shared = match locate(&cn,&key) { Some(_) => true, None => false, };
+        let hidden = match locate(&pure_,&name) { Some(_) => true, None => false, };
+        if shared && !hidden { intern(&mut kept,&key)?; }
+    }
+    let same = expected(&plan,b"operations",size(&kept))?;
+    let global = expected(&plan,b"writes",size(&writes))?;
+    if !same || !global { return refuse(b"unexpected operation vocabulary"); }
+    let mut out = writer();
+    put(&mut out,b"{\"omitted\":{\"c\":");
+    let generated = Uses { names: cn, hits: ch };
+    omitted(&mut out,&generated,&kept,false)?;
+    put(&mut out,b",\"sail\":");
+    let source = Uses { names: sn, hits: sh };
+    omitted(&mut out,&source,&kept,true)?;
+    put(&mut out,b"},\"names\":");
+    intern(&mut kept,b"assert")?;
+    name_list(&mut out,&kept)?;
+    put(&mut out,b",\"writes\":");
+    name_list(&mut out,&writes)?;
+    put(&mut out,b"}");
+    let doc = finish(out)?;
+    canonical(&doc)
+}
+
+fn canonical(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sorted = std::json_order::sorted_ascii(&doc)?;
+    std::bytes::concat(&sorted,b"\n")
+}
+
+// The variables that the folded conditions of one target read.
+fn conditions(tests: &[u8], names: &mut Pool) -> Option<()> uses alloc {
+    let rows = array_offsets(&tests,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pair = array_offsets(&tests,rows[i])?;
+        if pair.len() != 2 { return None; }
+        let test = std::json_value::encoded(&tests,pair[0])?;
+        let mut pos = 0usize;
+        while pos < test.len() decreases test.len()-pos {
+            let here = node(&test,pos)?;
+            if here.kind == VARIABLE {
+                if here.next == 0 { return None; }
+                let name = string(&test,here.next)?;
+                intern(&mut names,&name)?;
+            }
+            pos = advance(&test,pos);
+        }
+    }
+    Some(())
+}
+
+// A folded parameter keeps its value in the whole body: the only allowed
+// binding is the initial copy of the parameter to its own name. Dead arms
+// and shadowing count, because the original tree still contains them.
+fn immutable(tree: &[u8], names: &Pool) -> Option<bool> uses alloc,io {
+    let mut pos = 0usize;
+    while pos < tree.len() decreases tree.len()-pos {
+        let here = node(&tree,pos)?;
+        let bound = here.kind == BIND || here.kind == WRITE;
+        if bound && here.next > 0 && here.next < tree.len() && tree[here.next] == 34 {
+            let reference = std::bytes::starts_with(&tree[pos..tree.len()],b"[\"ref\"");
+            let name = string(&tree,here.next)?;
+            let read = match locate(&names,&name) { Some(_) => true, None => false, };
+            if read && !reference {
+                let text = std::json_string::encode(&name)?;
+                let copy = std::template::render_one(b"[\"assign\",@0@,[\"var\",@0@],true]",&text)?;
+                if !std::bytes::starts_with(&tree[pos..tree.len()],&copy) {
+                    return refused(b"mutable parameter");
+                }
+            }
+        }
+        if here.kind == TUPLE && here.next > 0 && here.next < tree.len() && tree[here.next] == 91 {
+            let items = array_offsets(&tree,here.next)?;
+            for i in 0usize..items.len() {
+                if i >= items.len() || items[i] >= tree.len() { return None; }
+                if tree[items[i]] != 34 { continue; }
+                let name = string(&tree,items[i])?;
+                let read = match locate(&names,&name) { Some(_) => true, None => false, };
+                if read { return refused(b"tuple shadow"); }
+            }
+        }
+        pos = advance(&tree,pos);
+    }
+    Some(true)
+}
+
+fn reduction(out: &mut Writer, key: &[u8], finite: &[u8], tests: &[u8], names: &Pool)
+    -> Option<bool> uses alloc,io {
+    put(&mut out,b"[");
+    quoted(&mut out,&key)?;
+    put(&mut out,b",{");
+    let bounds = index(&finite,0)?;
+    for i in 0usize..size(&names) {
+        let name = entry(&names,i)?;
+        let at = match get(&bounds,&name) {
+            Some(pos) => pos,
+            None => { return refused(b"guard without parameter bounds"); },
+        };
+        if i > 0 { put(&mut out,b","); }
+        quoted(&mut out,&name)?;
+        put(&mut out,b":");
+        put_json(&mut out,&finite,at)?;
+    }
+    put(&mut out,b"},");
+    put(&mut out,&tests);
+    put(&mut out,b"]");
+    Some(true)
+}
+
+fn evidence(sigs: &[u8], sail: &[u8], reply: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let table = index(&sigs,0)?;
+    let parts = array_offsets(&reply,0)?;
+    if parts.len() != 4 { return None; }
+    let pairs = parts[0];
+    let open = parts[3];
+    let ids = array_offsets(&reply,parts[1])?;
+    let folds = array_offsets(&reply,parts[2])?;
+    if ids.len() != table.keys.len() || folds.len() != ids.len() { return None; }
+    let mut targets = writer();
+    let mut rows = writer();
+    let mut a = 0usize;
+    let mut first = true;
+    for i in 0usize..table.keys.len() {
+        if i >= ids.len() || i >= folds.len() { return None; }
+        let tree = line(&sail,&mut a)?;
+        let key = field(&table,i)?;
+        if i > 0 { put(&mut targets,b","); }
+        quoted(&mut targets,&key)?;
+        put(&mut targets,b":");
+        put_json(&mut targets,&reply,ids[i])?;
+        let tests = std::json_value::encoded(&reply,folds[i])?;
+        if equal(&tests,b"[]") { continue; }
+        let mut names = pool();
+        conditions(&tests,&mut names)?;
+        let finite = part(&sigs,&table,i,b"finite")?;
+        if !first { put(&mut rows,b","); }
+        first = false;
+        let bounded = reduction(&mut rows,&key,&finite,&tests,&names)?;
+        if !bounded { return Some(vec_new()); }
+        let kept = immutable(&tree,&names)?;
+        if !kept { return Some(vec_new()); }
+    }
+    if a != sail.len() { return None; }
+    let index_ = finish(targets)?;
+    let reductions = finish(rows)?;
+    let pending = std::json_array::sorted_strings(&reply,open,false)?;
+    let mut out = writer();
+    put(&mut out,b"{\"graphs\":");
+    put_json(&mut out,&reply,pairs)?;
+    put(&mut out,b",\"pending\":");
+    put(&mut out,&pending);
+    put(&mut out,b",\"reductions\":[");
+    put(&mut out,&reductions);
+    put(&mut out,b"],\"targets\":{");
+    put(&mut out,&index_);
+    put(&mut out,b"}}");
+    let doc = finish(out)?;
+    canonical(&doc)
+}
+
+fn coverage(plan: &[u8], labels: &[u8], sigs: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let rows = array_offsets(&labels,0)?;
+    let table = index(&sigs,0)?;
+    let mut seen = pool();
+    let mut known = true;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&labels,rows[i])?;
+        if row.len() != 3 { return None; }
+        let name = string(&labels,row[2])?;
+        let found = match get(&table,&name) { Some(_) => true, None => false, };
+        known = known && found;
+        intern(&mut seen,&name)?;
+    }
+    let sites = expected(&plan,b"sites",rows.len())?;
+    let targets = expected(&plan,b"targets",table.keys.len())?;
+    if !known || !sites || !targets || size(&seen) != table.keys.len() {
+        return refuse(b"coverage");
+    }
+    std::bytes::copy(b"covered\n")
+}
+
+fn total(doc: &[u8], pos: usize) -> Option<u64> uses alloc {
+    let table = index(&doc,pos)?;
+    let mut sum = 0u64;
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let n = unsigned(&doc,table.keys[i].value)?;
+        if n > 18446744073709551615u64-sum { return None; }
+        sum += n;
+    }
+    Some(sum)
+}
+
+fn fact(out: &mut Writer, name: &[u8], value: u64) -> Option<()> uses alloc {
+    put(&mut out,b",");
+    quoted(&mut out,&name)?;
+    put(&mut out,b":");
+    number(&mut out,value);
+    Some(())
+}
+
+// Start a report with the members of the identity document.
+fn identities(out: &mut Writer, ids: &[u8]) -> Option<()> uses alloc {
+    let doc = std::json_text::compact(&ids)?;
+    if doc.len() < 3 || doc[0] != 123 || doc[doc.len()-1] != 125 { return None; }
+    put(&mut out,&doc[0..doc.len()-1]);
+    Some(())
+}
+
+fn count_of(doc: &[u8], table: &Index, name: &[u8]) -> Option<u64> {
+    let at = match get(&table,&name) { Some(pos) => pos, None => { return Some(0); }, };
+    unsigned(&doc,at)
+}
+
+fn graph(plan: &[u8], ids: &[u8], labels: &[u8], words: &[u8], known: &[u8], header: &[u8])
+    -> Option<Vec<u8>> uses alloc,io {
+    let top = index(&known,0)?;
+    let graphs = get(&top,b"graphs")?;
+    let targets = get(&top,b"targets")?;
+    let pending = get(&top,b"pending")?;
+    let reductions = get(&top,b"reductions")?;
+    let names = index(&words,0)?;
+    let parts = array_offsets(&header,0)?;
+    if parts.len() != 2 { return None; }
+    let listed = parts[0];
+    let counted = parts[1];
+    let keys = array_offsets(&header,listed)?;
+    let ops = index(&header,counted)?;
+    let nodes = total(&header,counted)?;
+    let mut actions = 0u64;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let key = string(&header,keys[i])?;
+        let n = count_of(&header,&ops,&key)?;
+        if n > 18446744073709551615u64-actions { return None; }
+        actions += n;
+    }
+    let folded = array_offsets(&known,reductions)?;
+    let mut folds = 0usize;
+    for i in 0usize..folded.len() {
+        if i >= folded.len() { return None; }
+        let row = array_offsets(&known,folded[i])?;
+        if row.len() != 3 { return None; }
+        let tests = std::json::count(&known,row[2])?;
+        if tests > usize::MAX-folds { return None; }
+        folds += tests;
+    }
+    let many = std::json::count(&known,graphs)?;
+    let open = std::json::count(&known,pending)?;
+    let a = expected(&plan,b"graphs",many)?;
+    let b = expected(&plan,b"folds",folds)?;
+    let c = expected(&plan,b"pending",open)?;
+    let wanted = index(&plan,0)?;
+    let size_ = count_of(&plan,&wanted,b"nodes")?;
+    if !a || !b || !c || size_ != nodes { return refuse(b"coverage"); }
+    let index_ = index(&known,targets)?;
+    let skipped = get(&names,b"omitted")?;
+    let writes = get(&names,b"writes")?;
+    let rows = array_offsets(&labels,0)?;
+    let mut out = writer();
+    put(&mut out,b"{\"counts\":");
+    put_json(&mut out,&header,counted)?;
+    put(&mut out,b",\"graphs\":");
+    put_json(&mut out,&known,graphs)?;
+    put(&mut out,b",\"keys\":");
+    put_json(&mut out,&header,listed)?;
+    put(&mut out,b",\"omitted\":");
+    put_json(&mut out,&words,skipped)?;
+    put(&mut out,b",\"pending\":");
+    put_json(&mut out,&known,pending)?;
+    put(&mut out,b",\"reductions\":");
+    put_json(&mut out,&known,reductions)?;
+    put(&mut out,b",\"sites\":[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&labels,rows[i])?;
+        if row.len() != 3 { return None; }
+        let name = string(&labels,row[2])?;
+        if i > 0 { put(&mut out,b","); }
+        let id = get(&index_,&name)?;
+        put_json(&mut out,&known,id)?;
+    }
+    put(&mut out,b"],\"targets\":");
+    put_json(&mut out,&known,targets)?;
+    put(&mut out,b",\"writes\":");
+    put_json(&mut out,&words,writes)?;
+    put(&mut out,b"}\n");
+    identities(&mut out,&ids)?;
+    fact(&mut out,b"targets",index_.keys.len() as u64)?;
+    fact(&mut out,b"calls",rows.len() as u64)?;
+    fact(&mut out,b"graphs",many as u64)?;
+    fact(&mut out,b"folds",folds as u64)?;
+    fact(&mut out,b"nodes",nodes)?;
+    fact(&mut out,b"pending",open as u64)?;
+    fact(&mut out,b"keys",keys.len() as u64)?;
+    let branches = count_of(&header,&ops,b"?")?;
+    fact(&mut out,b"branches",branches)?;
+    fact(&mut out,b"actions",actions)?;
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+// The targets that the earlier count stage did not cover.
+fn remaining(plan: &[u8], sigs: &[u8], targets: &[u8], prior: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let table = index(&sigs,0)?;
+    let ids = index(&targets,0)?;
+    let rows = array_offsets(&prior,0)?;
+    let mut done = pool();
+    let mut known = table.keys.len() == ids.keys.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&prior,rows[i])?;
+        let found = match get(&table,&name) { Some(_) => true, None => false, };
+        known = known && found;
+        intern(&mut done,&name)?;
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut first = true;
+    for i in 0usize..table.keys.len() {
+        let name = field(&table,i)?;
+        let same = match get(&ids,&name) { Some(_) => true, None => false, };
+        known = known && same;
+        let skip = match locate(&done,&name) { Some(_) => true, None => false, };
+        if skip { continue; }
+        if !first { put(&mut out,b","); }
+        first = false;
+        quoted(&mut out,&name)?;
+    }
+    put(&mut out,b"]\n");
+    let count = expected(&plan,b"prior",size(&done))?;
+    if !known || !count { return refuse(b"prior coverage"); }
+    finish(out)
+}
+
+// The Sail half of the graph pair that each target shares.
+fn sources(keys: &[u8], targets: &[u8], graphs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&keys,0)?;
+    let ids = index(&targets,0)?;
+    let pairs = array_offsets(&graphs,0)?;
+    let mut out = writer();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&keys,names[i])?;
+        let at = get(&ids,&name)?;
+        let id = unsigned(&targets,at)?;
+        if id >= pairs.len() as u64 { return None; }
+        let k = id as usize;
+        if k >= pairs.len() { return None; }
+        let pair = array_offsets(&graphs,pairs[k])?;
+        if pair.len() != 2 { return None; }
+        put_json(&mut out,&graphs,pair[0])?;
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+// COMPARISON is [counts, families, casts, widths, matched sites], HEADER
+// [symbols, actions, programs, terms] and SOURCES the normalized Sail
+// trace of each target.
+fn values(plan: &[u8], ids: &[u8], traces: &[u8], reply: &[u8], header: &[u8], controls: &[u8])
+    -> Option<Vec<u8>> uses alloc,io {
+    let parts = array_offsets(&reply,0)?;
+    let program = array_offsets(&header,0)?;
+    if parts.len() != 5 || program.len() != 4 { return None; }
+    let table = index(&traces,0)?;
+    let matched = std::json::count(&reply,parts[4])?;
+    let a = expected(&plan,b"pairs",table.keys.len())?;
+    let b = expected(&plan,b"calls",matched)?;
+    if !a || !b { return refuse(b"different coverage"); }
+    let changes = std::json::count(&controls,0)?;
+    let casts = total(&reply,parts[2])?;
+    let widths = index(&reply,parts[3])?;
+    let programs = unsigned(&header,program[2])?;
+    let terms = unsigned(&header,program[3])?;
+    let mut out = writer();
+    put(&mut out,b"{\"actions\":");
+    put_json(&mut out,&header,program[1])?;
+    put(&mut out,b",\"casts\":");
+    put_json(&mut out,&reply,parts[2])?;
+    put(&mut out,b",\"controls\":");
+    put_json(&mut out,&controls,0)?;
+    put(&mut out,b",\"indices\":");
+    put_json(&mut out,&reply,parts[4])?;
+    put(&mut out,b",\"symbols\":");
+    put_json(&mut out,&header,program[0])?;
+    put(&mut out,b",\"targets\":");
+    put_json(&mut out,&traces,0)?;
+    put(&mut out,b",\"widths\":");
+    put_json(&mut out,&reply,parts[3])?;
+    put(&mut out,b"}\n");
+    identities(&mut out,&ids)?;
+    fact(&mut out,b"calls",matched as u64)?;
+    fact(&mut out,b"programs",programs)?;
+    fact(&mut out,b"terms",terms)?;
+    put(&mut out,b",\"counts\":");
+    put_json(&mut out,&reply,parts[0])?;
+    fact(&mut out,b"targets",table.keys.len() as u64)?;
+    put(&mut out,b",\"sources\":");
+    put_json(&mut out,&reply,parts[1])?;
+    fact(&mut out,b"casts",casts)?;
+    fact(&mut out,b"masked",widths.keys.len() as u64)?;
+    fact(&mut out,b"changes",changes as u64)?;
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+// Narrowing conversions in each C tree, one count per line.
+fn casts(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let before = pos;
+        let tree = line(&text,&mut pos)?;
+        if pos <= before { return None; }
+        let n = narrowed(&tree)?;
+        number(&mut out,n as u64);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn narrowed(tree: &[u8]) -> Option<usize> {
+    let mut n = 0usize;
+    let mut pos = 0usize;
+    while pos < tree.len() invariant n <= pos decreases tree.len()-pos {
+        if tree[pos] == 91 && std::bytes::starts_with(&tree[pos..tree.len()],
+            b"[\"call\",\"CONVERT_OF:mach_int:sail_int\",") { n += 1; }
+        pos = advance(&tree,pos);
+    }
+    Some(n)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"casts") {
+        let text = read_argument(2,268435456)?;
+        return casts(&text);
+    }
+    let first = document(2)?;
+    if equal(&mode,b"evidence") {
+        let sail = read_argument(3,268435456)?;
+        let reply = document(4)?;
+        return evidence(&first,&sail,&reply);
+    }
+    let second = document(3)?;
+    if equal(&mode,b"vocabulary") {
+        let sail = read_argument(4,268435456)?;
+        let c = read_argument(5,268435456)?;
+        return vocabulary(&first,&second,&sail,&c);
+    }
+    let third = document(4)?;
+    if equal(&mode,b"coverage") { return coverage(&first,&second,&third); }
+    if equal(&mode,b"sources") { return sources(&first,&second,&third); }
+    let fourth = document(5)?;
+    if equal(&mode,b"remaining") { return remaining(&first,&second,&third,&fourth); }
+    let fifth = document(6)?;
+    let sixth = document(7)?;
+    if equal(&mode,b"graph") { return graph(&first,&second,&third,&fourth,&fifth,&sixth); }
+    if equal(&mode,b"values") { return values(&first,&second,&third,&fourth,&fifth,&sixth); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); if data.len() == 0 { 1 } else { 0 } },
+        None => { eprint_bytes(b"invalid effect tables\n"); 1 },
+    }
+}

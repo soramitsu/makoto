@@ -96,7 +96,7 @@ The command takes that proof directory as an input. Use a new output
 directory for the predicate qualification.
 
 ```sh
-python3.12 -OBS "$d/effect_vector.py" --run-predicate --packet "$packet" --arm "$arm" \
+sh "$d/effect_vector.sh" --run-predicate --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --inner "$inner" --vector "$proofdir" \
   --object "$object" --gmp "$gmp" --lean-bin "$leanbin" --jobs 2 --out "$predicatedir"
 ```
