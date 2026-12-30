@@ -42901,6 +42901,16 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   including 23 sequence binders in 13 Ledger claims. It rejected
   60 controls. [The semantic control](../formal/lean/audit/S1/HostTypedCarrierControl.lean)
   shows why the raw Fit rule alone cannot certify those declarations.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedMeaningPacketProbe.lean" /tmp/windows-pair/inputs`.
+  [Statement transfer](../formal/lean/audit/S1/HostTypedMeaningPublished.lean)
+  covers 847 public and five internal claims, including direct list
+  proofs for 13 Ledger questions. The probe refused 13 changes.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedCarrierScopeProbe.lean" /tmp/windows-pair/inputs`.
+  [The scope check](../formal/lean/audit/S1/HostTypedCarrierScope.lean)
+  counted 64,527 free occurrences and 2,272 quantifiers in those
+  claims. All variables were declared and all quantified types
+  inhabited. It refused 120 changes. General Core rules and the
+  execution of arbitrary host and task operations remain open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -42940,8 +42950,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 31,721 declarations and 6,131 named conclusions
-in 2,191 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 31,991 declarations and 6,176 named conclusions
+in 2,205 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

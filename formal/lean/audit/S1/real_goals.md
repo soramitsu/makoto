@@ -6351,6 +6351,26 @@ on the Lean transcript judgment. The call laws have separate proofs.
 An inhabited binder environment alone says nothing about whether
 all hypotheses can hold together.
 
+[The source implication](HostTypedProgram.lean) reads only Core and
+search limits. Its conclusion combines entry and frame safety with
+the [ordered interpretation](HostTypedMeaningPacket.lean) of the
+regenerated claims. The [paired reader](HostTypedProgramRelease.lean)
+gets the same premise and all public goals from the two original
+releases. [Each statement](HostTypedMeaningPublished.lean) has a
+position in both ledgers, the corresponding two addresses and a
+meaning on the original declared names.
+
+[Scope independence](HostTypedCarrierClosed.lean) holds for every
+interpretation. Two valuations that agree on the declarations agree
+on every premise and conclusion. Quantifiers use the unmodified
+domain check. A payload declaration only binds the selected arm.
+[The transfer](HostTypedMeaningQuestions.lean) checks the bounds
+required by the interpretation or proves the sequence questions
+directly with list values. It does not infer those questions from
+the empty sequence domain. The interpretation covers the supported
+definitions and their guards. It is not a semantics for arbitrary
+recursive specifications or a proof of every source postcondition.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
