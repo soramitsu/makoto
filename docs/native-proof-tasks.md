@@ -43118,6 +43118,27 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   proves success for all allocation replies in this straight-line
   fragment. Branches, loops and general dynamic loans remain open
   for these projections.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedDriverProbe.lean"`.
+  [The bounded reader](../formal/lean/audit/S1/HostTypedDriverSource.lean)
+  accepted five recursive packages, rejected four wrong results
+  and one overflow, and compared eight returns and 24 resource
+  refusals on both byte engines. The 4,775-byte example proves
+  the return for either input. Its [changed branch](../formal/lean/audit/S1/HostTypedDriverRefusal.lean)
+  is rejected at every proof budget. Calls on arbitrary symbolic
+  arguments still need additional rules.
+* [The task table](../formal/lean/audit/S1/HostTypedQuotaTable.lean)
+  now gives a tight deadline or an infinite path at every
+  reached task state. The proof distinguishes an unbounded choice
+  followed by a finite countdown from a renewable counter with
+  an actual infinite execution. Replay these with the task-levels
+  theorem audit. The expression reader leaves residual rows open.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostProjectedFlowProbe.lean"`.
+  [The control flow check](../formal/lean/audit/S1/HostProjectedFlowAll.lean)
+  exercised 36 nested reservation paths and a skipped invalid
+  subscript. It rejected eight Core edits, two byte edits, duplicate
+  owners, insufficient checking depth, a hidden bounds fault,
+  two short budgets and two loops without a verified exit.
+  Interprocedural allocation and arbitrary jumps remain open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43157,8 +43178,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 35,906 declarations and 6,959 named conclusions
-in 2,420 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 36,817 declarations and 7,063 named conclusions
+in 2,453 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

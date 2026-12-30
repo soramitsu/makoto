@@ -6632,6 +6632,40 @@ proves a typed return, exact ticks, distinct ownership and grant
 accounting for every allocation oracle. It does not check
 arbitrary control flow or borrowed dynamic projections.
 
+[The general scheduler rule](HostTypedQuotaTable.lean) retains
+the original quantifiers for every function in the checked table.
+At a handoff, a bound on the complete Core path bounds the tasks
+after that handoff. With [renewable segments](HostTypedQuotaBound.lean),
+each reached cut starts another nonempty segment. Its next-step
+answers are finite, so the same deadline criterion holds even
+without a bound. The caller still needs all generated claims and
+any [remaining task rows](HostTypedQuotaSource.lean).
+[The negative control](HostTypedQuotaCounter.lean) allows a host
+to choose any natural number and then counts down. Every execution
+returns zero, but no finite deadline works for all responses.
+
+[Recursive expression replay](HostTypedDriverSource.lean) checks
+the original bytes and regenerated claims with an explicit bound
+on evaluating integer calls. It handles selected branches, equalities
+from the premises, arithmetic and checked decreases. A
+[decoded example](HostTypedDriverExecution.lean) returns the
+specified byte for each Boolean input and each read stream given
+sufficient resources. Changing the true return preserves the
+termination measure and the interpretation, but falsifies an
+obligation. [The task-aware reader](HostTypedQuotaAudit.lean)
+retains any required scheduler rows even when every expression
+check passes. Empty residuals suffice for all drivers.
+
+[Projected control flow](HostProjectedFlowEntry.lean) checks
+both arms and loop back-edges using an inferred static invariant.
+Arms and loop bodies complete normally, with a return at the
+root. [The stronger input check](HostProjectedFlowAll.lean) follows
+both allocation outcomes within the supplied fuel. An infinite
+loop may pass the safety scan, but cannot pass this check. Success
+establishes the typed return and exact ownership across allocation
+oracles. General calls, early jumps and source-level loop contracts
+are outside this result.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
