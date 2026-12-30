@@ -19,6 +19,8 @@ jq -c '.[]' "$here/fixtures/answers.json" >want
 "$bin" batch "$requests" >answers
 jq -c '.[]' answers >got
 diff want got >&2
+total=$(wc -l <want | tr -d ' ')
+refused=$(grep -c '^\[false' want)
 
 # The other command line prints one tree, or its refusal on stderr.
 printf '%s' '{ goto end; end: ; }' >text
@@ -33,9 +35,28 @@ refuse() {
 refuse expression c text
 test "$(cat err)" = 'trailing source text'
 refuse other sail text
+
+# A dialect rewrites the words first. The first two trees were read by
+# HelperReader in memory_single.py, for a record field and for the lbits
+# that a helper returns.
+cat >text <<'END'
+[["block","sail","{ accdesc.read = op == x; }",[["accdesc . ?","accdesc.?"]]],
+ ["block","c","{ COPY(lbits)((*(&zcb)), za); }",[["( * ( & ? ) )","& ?"]]],
+ ["tokens","c","a b a b c a",[["a ?","_?"],["c","d"]]],
+ ["tokens","c","a ` b",[["a","b"]]]]
+END
+"$bin" batch text >got
+cat >want <<'END'
+[[true,[["assign","accdesc.read",["==",["var","op"],["var","x"]],false]]],[true,[["eval",["call","COPY:lbits",[["ref","zcb"],["var","za"]]]]]],[true,["_b","_b","d","a"]],[false,"unsupported token near ` b"]]
+END
+diff want got >&2
+printf '%s' '[["tokens","c","a",[["a"]]]]' >text
+refuse batch text
+printf '%s' '[["tokens","c","a b",[["a ?","? ?"]]]]' >text
+refuse batch text
 refuse tokens lean text
 for bad in '[["tokens","c"]]' '[["tokens","lean",""]]' '[["tokens","c",1]]' '[' '{}'; do
     printf '%s' "$bad" >text
     refuse batch text
 done
-echo "Compared $(wc -l <want | tr -d ' ') readings, $(grep -c '^\[false' want) of them refusals."
+echo "Compared $total readings, $refused of them refusals, and four with edited words."
