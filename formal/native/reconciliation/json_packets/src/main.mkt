@@ -1,0 +1,182 @@
+// Assemble the JSON documents that proof hosts pass between readers.
+//
+//   build TEMPLATE FILE...   fill a template, sort the keys, end with LF
+//   get FILE POINTER         one value of a document in the same form
+//   text FILE POINTER        the decoded bytes of one string
+//   merge FILE...            one object, with later members replacing earlier
+//
+// A template is JSON with three additional values. $1 is the document in
+// the first file, $1/key/0 the value at that JSON pointer, %1 the bytes
+// of the file as a string and #1 its SHA-256 digest. A pointer ends at a
+// comma, a closing bracket or white space. Every file must be used.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_order::sorted_ascii;
+use std::json_pointer::resolve;
+
+// Read the file arguments from number 3 to the last one.
+fn inputs(files: &mut Vec<Vec<u8>>) -> Option<()> uses alloc,env,fs {
+    let mut name = [0u8;4096];
+    for i in 3usize..259 {
+        let size = os_arg(i,&mut name);
+        if size == -2 { return Some(()); }
+        let raw = read_argument(i,268435456)?;
+        let ok = vec_try_reserve(&mut files,1);
+        if !ok { return None; }
+        vec_push(&mut files,raw);
+    }
+    None
+}
+
+fn ends(c: u8) -> bool {
+    c == 44 || c == 93 || c == 125 || c == 32 || c == 10 || c == 9
+}
+
+fn document(out: &mut Writer, raw: &[u8], pointer: &[u8]) -> Option<()> uses alloc {
+    let doc = std::json_object::checked(&raw)?;
+    let pos = resolve(&doc,0,&pointer)?;
+    put_json(&mut out,&doc,pos)
+}
+
+fn quoted(out: &mut Writer, raw: &[u8]) -> Option<()> uses alloc {
+    let text = std::json_string::encode(&raw)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn digest(out: &mut Writer, raw: &[u8]) -> Option<()> uses alloc {
+    let id = std::sha256::hex(&raw);
+    put(&mut out,b"\"");
+    put(&mut out,&id);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+// The marker at pos names a file. Return the first byte after the value.
+fn field(out: &mut Writer, template: &[u8], pos: usize, files: &[Vec<u8>], used: &mut [u8])
+    -> Option<usize> uses alloc {
+    if pos >= template.len() { return None; }
+    let kind = template[pos];
+    let mut stop = pos+1;
+    while stop < template.len() && template[stop] >= 48 && template[stop] <= 57
+        invariant pos < stop && stop <= template.len()
+        decreases template.len()-stop
+    { stop += 1; }
+    let n = std::decimal::canonical_u64(&template[pos+1..stop])?;
+    if n == 0 || n > files.len() as u64 { return None; }
+    let k = (n-1) as usize;
+    if k >= files.len() { return None; }
+    let start = stop;
+    if kind == 36 {
+        while stop < template.len() && !ends(template[stop])
+            invariant start <= stop && stop <= template.len()
+            decreases template.len()-stop
+        { stop += 1; }
+        document(&mut out,&files[k],&template[start..stop])?;
+    } else if kind == 37 {
+        quoted(&mut out,&files[k])?;
+    } else {
+        digest(&mut out,&files[k])?;
+    }
+    if k >= used.len() { return None; }
+    used[k] = 1;
+    Some(stop)
+}
+
+fn build(template: &[u8], files: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut pos = 0usize;
+    let mut inside = false;
+    let mut used = [0u8;257];
+    while pos < template.len()
+        invariant pos <= template.len()
+        decreases template.len()-pos
+    {
+        let c = template[pos];
+        if !inside && (c == 35 || c == 36 || c == 37) {
+            let next = field(&mut out,&template,pos,&files,&mut used)?;
+            if next <= pos || next > template.len() { return None; }
+            pos = next;
+        } else {
+            let mut n = 1usize;
+            if inside && c == 92 { n = 2; } else if c == 34 { inside = !inside; }
+            if n > template.len()-pos { return None; }
+            put(&mut out,&template[pos..pos+n]);
+            pos += n;
+        }
+    }
+    for i in 0usize..files.len() {
+        if i >= used.len() || used[i] == 0 { return None; }
+    }
+    finish(out)
+}
+
+fn canonical(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sorted = sorted_ascii(&data)?;
+    concat(&sorted,b"\n")
+}
+
+fn merged() -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(2,268435456)?;
+    let doc = std::json_object::checked(&raw)?;
+    let mut files: Vec<Vec<u8>> = vec_new();
+    inputs(&mut files)?;
+    // Keep each partial result, because the last one is the next input.
+    let mut docs: Vec<Vec<u8>> = vec_new();
+    let first = vec_try_reserve(&mut docs,1);
+    if !first { return None; }
+    vec_push(&mut docs,doc);
+    for i in 0usize..files.len() {
+        if i >= files.len() || i >= docs.len() { return None; }
+        let other = std::json_object::checked(&files[i])?;
+        let wider = std::json_edit::overlay(&docs[i],&other)?;
+        let ok = vec_try_reserve(&mut docs,1);
+        if !ok { return None; }
+        vec_push(&mut docs,wider);
+    }
+    if docs.len() == 0 { return None; }
+    let last = docs.len()-1;
+    canonical(&docs[last])
+}
+
+// Without a pointer the whole document is meant.
+fn target() -> Option<Vec<u8>> uses alloc,env {
+    let mut name = [0u8;4096];
+    let size = os_arg(3,&mut name);
+    if size == -2 { return Some(vec_new()); }
+    path_argument(3)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"build") {
+        let template = path_argument(2)?;
+        let mut files: Vec<Vec<u8>> = vec_new();
+        inputs(&mut files)?;
+        let data = build(&template,&files)?;
+        return canonical(&data);
+    }
+    if equal(&mode,b"merge") { return merged(); }
+    let raw = read_argument(2,268435456)?;
+    let doc = std::json_object::checked(&raw)?;
+    let pointer = target()?;
+    let pos = resolve(&doc,0,&pointer)?;
+    if equal(&mode,b"text") { return std::json_value::string(&doc,pos); }
+    if !equal(&mode,b"get") { return None; }
+    let value = std::json_value::encoded(&doc,pos)?;
+    canonical(&value)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid JSON packet\n"); 1 },
+    }
+}
