@@ -11,7 +11,9 @@ body_controls() {
     i=0
     while read -r kind; do
         if test "$kind" = decoder; then
-            if edited_decoder "$i" 2>"$work/refusal"; then fail "accepted decoder edit $i"; fi
+            if edited_decoder "$i" 2>"$work/refusal"; then
+                fail "accepted edit $(jq -r ".[$i][0]" "$work/controls")"
+            fi
             ask "$join" refused "$work/controls" "$i" "$work/refusal"
         fi
         i=$((i+1))

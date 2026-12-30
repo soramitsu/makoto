@@ -1,0 +1,704 @@
+use records::distinct;
+use records::fields;
+use records::keep;
+use records::parsed;
+use records::refused;
+use records::symbol;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::count;
+use std::json::field;
+use std::json_order::sorted_ascii;
+use std::json_string::encode_ascii;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::signed_decimal::parse_integer;
+use tables::Tables;
+use tables::agreed;
+use tables::arguments;
+use tables::positions;
+use tables::tables;
+
+// One line of output.
+fn line(out: &mut Writer) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() > 1, None => true, }
+{
+    let text = take(&mut out)?;
+    if text.len() == 0 { return None; }
+    concat(&text,b"\n")
+}
+
+fn value(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let text = encoded(&doc,pos)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+// The C texts of one half of the pairs.
+fn sources(doc: &[u8], half: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    let top = fields(&doc,0,2)?;
+    if half >= top.len() { return None; }
+    let list = array_offsets(&doc,top[half])?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let row = fields(&doc,list[i],2)?;
+        let texts = fields(&doc,row[1],2)?;
+        let text = string(&doc,texts[1])?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,text);
+    }
+    Some(out)
+}
+
+// The place of a tag in one half of the pairs.
+fn placed(doc: &[u8], half: usize) -> Option<Pool> uses alloc {
+    let top = fields(&doc,0,2)?;
+    if half >= top.len() { return None; }
+    let list = array_offsets(&doc,top[half])?;
+    let mut out = pool();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let row = fields(&doc,list[i],2)?;
+        let tag = encoded(&doc,row[0])?;
+        let id = intern(&mut out,&tag)?;
+        if id != i { return None; }
+    }
+    Some(out)
+}
+
+fn half_rows(out: &mut Writer, names: &mut Pool, texts: &[Vec<u8>]) -> Option<bool> uses alloc,io {
+    let mut fresh = true;
+    for i in 0usize..texts.len() {
+        let p = parsed(&texts[i])?;
+        let before = size(&names);
+        let id = intern(&mut names,&p.name)?;
+        if id != before { fresh = false; }
+        if before != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&p.name);
+        put(&mut out,b",");
+        let quoted = encode_ascii(&texts[i])?;
+        put(&mut out,&quoted);
+        put(&mut out,b",");
+        put(&mut out,&p.words);
+        put(&mut out,b",");
+        put(&mut out,&p.code);
+        put(&mut out,b"]");
+    }
+    Some(fresh)
+}
+
+pub fn rows(pairs: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&pairs)?;
+    let first = sources(&doc,0)?;
+    let second = sources(&doc,1)?;
+    if first.len() != 62 || second.len() != 35 { refused(b"incomplete C modules",b"")?; }
+    let mut out = writer();
+    let mut names = pool();
+    put(&mut out,b"[");
+    let one = half_rows(&mut out,&mut names,&first)?;
+    let two = half_rows(&mut out,&mut names,&second)?;
+    if !one || !two { refused(b"repeated function",b"")?; }
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+pub fn functions(table: &[u8], spans: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&table)?;
+    let index = compact(&spans)?;
+    let places = array_offsets(&index,0)?;
+    let mut names = pool();
+    for i in 0usize..places.len() {
+        if i >= places.len() { return None; }
+        let row = fields(&index,places[i],3)?;
+        let name = string(&index,row[0])?;
+        let id = intern(&mut names,&name)?;
+        if id != i { refused(b"repeated function ",&name)?; }
+    }
+    let list = array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let row = fields(&doc,list[i],4)?;
+        let name = string(&doc,row[0])?;
+        let id = match locate(&names,&name) { Some(id) => id, None => { refused(b"missing function ",&name)?; return None; }, };
+        if id >= places.len() { return None; }
+        let place = fields(&index,places[id],3)?;
+        put(&mut out,b"[");
+        value(&mut out,&doc,row[0])?;
+        put(&mut out,b",");
+        value(&mut out,&doc,row[1])?;
+        put(&mut out,b",");
+        value(&mut out,&index,place[1])?;
+        put(&mut out,b",");
+        value(&mut out,&index,place[2])?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+pub fn headers(pairs: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&pairs)?;
+    let texts = sources(&doc,1)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..texts.len() {
+        if i != 0 { put(&mut out,b","); }
+        if i >= texts.len() { return None; }
+        let text = std::bytes::copy(&texts[i])?;
+        let end = find(&text,b"\n",0);
+        if end > text.len() { return None; }
+        let quoted = encode_ascii(&text[0..end])?;
+        put(&mut out,&quoted);
+    }
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+pub fn matched(table: &[u8], programs: &[u8]) -> Option<Vec<u8>> {
+    let left = compact(&table)?;
+    let right = compact(&programs)?;
+    let a = array_offsets(&left,0)?;
+    let b = array_offsets(&right,0)?;
+    if a.len() != b.len() { refused(b"different scratch program",b"")?; }
+    for i in 0usize..a.len() {
+        if i >= a.len() || i >= b.len() { return None; }
+        let x = fields(&left,a[i],4)?;
+        let y = fields(&right,b[i],5)?;
+        let one = string(&left,x[0])?;
+        let two = string(&right,y[0])?;
+        let n = count(&left,x[3])?;
+        let m = count(&right,y[4])?;
+        if !equal(&one,&two) || n != m { refused(b"different scratch program",b"")?; }
+    }
+    let mut out = writer();
+    put(&mut out,&right);
+    line(&mut out)
+}
+
+// The trees of the decoders as decode_programs reads them.
+fn trees(doc: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc,io {
+    let texts = sources(&doc,0)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..texts.len() {
+        if i >= texts.len() { return None; }
+        let p = parsed(&texts[i])?;
+        let mut part = writer();
+        put(&mut part,b"[");
+        put(&mut part,&p.name);
+        put(&mut part,b",");
+        put(&mut part,&p.params);
+        put(&mut part,b",");
+        put(&mut part,&p.code);
+        put(&mut part,b"]");
+        let whole = take(&mut part)?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,whole);
+    }
+    Some(out)
+}
+
+// Compare a member of two rows by its text.
+fn alike(a: &[u8], x: usize, b: &[u8], y: usize) -> Option<bool> uses alloc {
+    let one = encoded(&a,x)?;
+    let two = encoded(&b,y)?;
+    Some(equal(&one,&two))
+}
+
+// A request with the statements of its decoder. The word gives the decoder
+// and the arguments a second time.
+fn decoded(out: &mut Writer, known: &Pool, parsed_: &[Vec<u8>], rules: &Tables, observed: &[u8], pos: usize)
+    -> Option<()> uses alloc,io
+{
+    let request = fields(&observed,pos,6)?;
+    let word = unsigned(&observed,request[1])?;
+    let kind = unsigned(&observed,request[2])?;
+    let args = encoded(&observed,request[3])?;
+    let row = agreed(&rules,word,kind,&args)?;
+    let parts = positions(&rules,row)?;
+    let own = arguments(&rules,row,word)?;
+    let tag = encoded(&observed,request[2])?;
+    let id = locate(&known,&tag)?;
+    if id >= parsed_.len() { return None; }
+    put(&mut out,b"[null,");
+    put(&mut out,&parsed_[id]);
+    put(&mut out,b",");
+    put(&mut out,&parts);
+    put(&mut out,b",");
+    put(&mut out,&own);
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The requests of decode_programs collect.
+fn observed_of(collected: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let top = fields(&collected,0,2)?;
+    array_offsets(&collected,top[1])
+}
+
+pub fn decodes(enums: &[u8], pairs: &[u8], found: &[u8], collected: &[u8], nofold: bool) -> Option<Vec<u8>> {
+    let names = compact(&enums)?;
+    let members = distinct(&names,29);
+    if members != Some(true) { refused(b"invalid decoder enumeration",b"")?; return None; }
+    let doc = compact(&pairs)?;
+    let rules = tables(&found)?;
+    let observed = compact(&collected)?;
+    let known = placed(&doc,0)?;
+    let all = trees(&doc)?;
+    let list = observed_of(&observed)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&names);
+    if nofold { put(&mut out,b",1,["); } else { put(&mut out,b",0,["); }
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        decoded(&mut out,&known,&all,&rules,&observed,list[i])?;
+    }
+    put(&mut out,b"]]");
+    line(&mut out)
+}
+
+fn names_of(targets: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc,io {
+    let routines = distinct(&targets,35);
+    if routines != Some(true) { refused(b"invalid decoder target list",b"")?; return None; }
+    let list = array_offsets(&targets,0)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let name = string(&targets,list[i])?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,name);
+    }
+    Some(out)
+}
+
+// One name of the numbered targets.
+fn target_of(names: &[Vec<u8>], doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let tag = unsigned(&doc,pos)?;
+    if tag == 0 || tag > names.len() as u64 { return None; }
+    std::bytes::copy(&names[tag as usize-1])
+}
+
+fn site(out: &mut Writer, names: &[Vec<u8>], decoder: &[u8], observed: &[u8], pos: usize, answers: &[u8],
+        other: usize) -> Option<()> uses alloc,io
+{
+    let request = fields(&observed,pos,6)?;
+    let answer = fields(&answers,other,3)?;
+    if std::json::is_value(&answers,answer[0],b"null") { refused(b"incomplete decoder trace",b"")?; }
+    let name = string(&answers,answer[0])?;
+    let wanted = target_of(&names,&observed,request[4])?;
+    let same = alike(&observed,request[5],&answers,answer[1])?;
+    if !same || !equal(&name,&wanted) { refused(b"different execution inputs",b"")?; }
+    let c = symbol(&name)?;
+    put(&mut out,b"[");
+    put(&mut out,&decoder);
+    put(&mut out,b",[");
+    value(&mut out,&observed,request[0])?;
+    put(&mut out,b",");
+    value(&mut out,&observed,request[1])?;
+    put(&mut out,b"],\"");
+    put(&mut out,&c);
+    put(&mut out,b"\",");
+    value(&mut out,&answers,answer[2])?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The number of different values of one member, and of a pair of them.
+fn different(doc: &[u8], list: &[usize], first: usize, second: usize) -> Option<usize> uses alloc {
+    let mut seen = pool();
+    for i in 0usize..list.len() {
+        let row = fields(&doc,list[i],6)?;
+        if first >= row.len() || second >= row.len() { return None; }
+        let mut key = writer();
+        value(&mut key,&doc,row[first])?;
+        if second != first { value(&mut key,&doc,row[second])?; }
+        let text = take(&mut key)?;
+        let id = intern(&mut seen,&text)?;
+    }
+    Some(size(&seen))
+}
+
+pub fn sites(targets: &[u8], pairs: &[u8], table: &[u8], collected: &[u8], answers: &[u8]) -> Option<Vec<u8>> {
+    let numbered = compact(&targets)?;
+    let doc = compact(&pairs)?;
+    let bodies = compact(&table)?;
+    let observed = compact(&collected)?;
+    let replies = compact(&answers)?;
+    let names = names_of(&numbered)?;
+    let known = placed(&doc,0)?;
+    let rows_ = array_offsets(&bodies,0)?;
+    let found = observed_of(&observed)?;
+    let list = array_offsets(&replies,0)?;
+    if found.len() != list.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..found.len() {
+        if i >= found.len() || i >= list.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let request = fields(&observed,found[i],6)?;
+        let tag = encoded(&observed,request[2])?;
+        let id = locate(&known,&tag)?;
+        if id >= rows_.len() { return None; }
+        let row = fields(&bodies,rows_[id],4)?;
+        let decoder = encoded(&bodies,row[0])?;
+        site(&mut out,&names,&decoder,&observed,found[i],&replies,list[i])?;
+    }
+    let places = different(&observed,&found,0,0)?;
+    let reached = different(&observed,&found,4,5)?;
+    if found.len() != 971 || places != 971 || reached != 808 { refused(b"incomplete C decoder inventory",b"")?; }
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+// A decoded immediate can have all 128 bits set.
+fn integer(doc: &[u8], pos: usize) -> Option<BigInt> uses alloc {
+    let text = encoded(&doc,pos)?;
+    parse_integer(&text)
+}
+
+// Compare two requests by routine, then by their arguments. A shorter list
+// of arguments comes first. 0 is smaller, 1 equal and 2 greater.
+fn ranked(doc: &[u8], a: usize, b: usize) -> Option<u8> uses alloc {
+    let x = fields(&doc,a,6)?;
+    let y = fields(&doc,b,6)?;
+    let m = unsigned(&doc,x[4])?;
+    let n = unsigned(&doc,y[4])?;
+    if m != n { return Some(if m < n { 0 } else { 2 }); }
+    let left = array_offsets(&doc,x[5])?;
+    let right = array_offsets(&doc,y[5])?;
+    for i in 0usize..left.len() {
+        if i >= left.len() { return None; }
+        if i >= right.len() { return Some(2); }
+        let p = integer(&doc,left[i])?;
+        let q = integer(&doc,right[i])?;
+        if p != q { return Some(if p < q { 0 } else { 2 }); }
+    }
+    if left.len() < right.len() { return Some(0); }
+    Some(1)
+}
+
+// The different requests in increasing order.
+struct Order { items: Vec<usize> }
+
+// Put one request at its place, unless it is there already.
+fn placed_in(doc: &[u8], order: &mut Order, pos: usize) -> Option<()> uses alloc {
+    let mut low = 0usize;
+    let mut high = order.items.len();
+    while low < high
+        invariant low <= high && high <= order.items.len()
+        decreases high-low
+    {
+        let middle = low+(high-low)/2;
+        if middle >= order.items.len() { return None; }
+        let rank = ranked(&doc,order.items[middle],pos)?;
+        if rank == 1 { return Some(()); }
+        if rank == 0 { low = middle+1; } else { high = middle; }
+    }
+    let mut next: Vec<usize> = vec_new();
+    for i in 0usize..order.items.len() {
+        if i == low { keep(&mut next,pos)?; }
+        if i >= order.items.len() { return None; }
+        keep(&mut next,order.items[i])?;
+    }
+    if low == order.items.len() { keep(&mut next,pos)?; }
+    let dropped = mem_replace(&mut order.items,next);
+    Some(())
+}
+
+pub fn requests(pairs: &[u8], collected: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&pairs)?;
+    let observed = compact(&collected)?;
+    let known = placed(&doc,1)?;
+    let texts = sources(&doc,1)?;
+    let found = observed_of(&observed)?;
+    let mut order = Order { items: vec_new() };
+    for i in 0usize..found.len() {
+        if i >= found.len() { return None; }
+        placed_in(&observed,&mut order,found[i])?;
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..order.items.len() {
+        if i >= order.items.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let row = fields(&observed,order.items[i],6)?;
+        let tag = encoded(&observed,row[4])?;
+        let id = locate(&known,&tag)?;
+        if id >= texts.len() { return None; }
+        put(&mut out,b"[");
+        put(&mut out,&tag);
+        put(&mut out,b",");
+        value(&mut out,&observed,row[5])?;
+        put(&mut out,b",");
+        let quoted = encode_ascii(&texts[id])?;
+        put(&mut out,&quoted);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+// One path of scratch_paths. The key is empty for a diagnosis.
+fn path(out: &mut Writer, names: &[Vec<u8>], jobs: &[u8], job: usize, traces: &[u8], pos: usize, keyed: bool,
+        more: bool) -> Option<()> uses alloc
+{
+    let row = fields(&jobs,job,3)?;
+    let step = fields(&traces,pos,2)?;
+    let name = target_of(&names,&jobs,row[0])?;
+    let c = symbol(&name)?;
+    if more { put(&mut out,b","); }
+    put(&mut out,b"[\"");
+    put(&mut out,&c);
+    put(&mut out,b"\",[");
+    if keyed {
+        value(&mut out,&jobs,row[1])?;
+        put(&mut out,b",");
+        value(&mut out,&traces,step[0])?;
+    }
+    put(&mut out,b"],null,");
+    value(&mut out,&traces,step[1])?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn stopped(targets: &[u8], jobs: &[u8], traces: &[u8], all: bool) -> Option<Vec<u8>> {
+    let numbered = compact(&targets)?;
+    let doc = compact(&jobs)?;
+    let ran = compact(&traces)?;
+    let names = names_of(&numbered)?;
+    let left = array_offsets(&doc,0)?;
+    let right = array_offsets(&ran,0)?;
+    if left.len() != right.len() { return None; }
+    let mut out = writer();
+    let mut more = false;
+    put(&mut out,b"[");
+    for i in 0usize..left.len() {
+        if i >= left.len() || i >= right.len() { return None; }
+        let answer = fields(&ran,right[i],2)?;
+        let good = std::json::is_value(&ran,answer[1],b"null");
+        let steps = array_offsets(&ran,answer[0])?;
+        for j in 0usize..steps.len() {
+            if j >= steps.len() { return None; }
+            let step = fields(&ran,steps[j],2)?;
+            let open = std::json::is_value(&ran,step[0],b"null");
+            if i >= left.len() || j >= steps.len() { return None; }
+            if all || open { path(&mut out,&names,&doc,left[i],&ran,steps[j],false,more)?; more = true; }
+        }
+        if !good { break; }
+    }
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+pub fn calls(targets: &[u8], jobs: &[u8], traces: &[u8]) -> Option<Vec<u8>> {
+    let numbered = compact(&targets)?;
+    let doc = compact(&jobs)?;
+    let ran = compact(&traces)?;
+    let names = names_of(&numbered)?;
+    let left = array_offsets(&doc,0)?;
+    let right = array_offsets(&ran,0)?;
+    if left.len() != right.len() { return None; }
+    let mut out = writer();
+    let mut more = false;
+    put(&mut out,b"[");
+    for i in 0usize..left.len() {
+        if i >= left.len() || i >= right.len() { return None; }
+        let answer = fields(&ran,right[i],2)?;
+        if !std::json::is_value(&ran,answer[1],b"null") {
+            let reason = string(&ran,answer[1])?;
+            refused(&reason,b"")?;
+        }
+        let steps = array_offsets(&ran,answer[0])?;
+        for j in 0usize..steps.len() {
+            if j >= steps.len() || i >= left.len() { return None; }
+            path(&mut out,&names,&doc,left[i],&ran,steps[j],true,more)?;
+            more = true;
+        }
+    }
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+fn labelled(name: &[u8], doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let mut key = writer();
+    put(&mut key,&name);
+    put(&mut key,b" ");
+    value(&mut key,&doc,pos)?;
+    take(&mut key)
+}
+
+// The requests of an execution report with their path counts.
+struct Paths { keys: Pool, counts: Vec<usize> }
+
+fn reported(report_: &[u8]) -> Option<Paths> uses alloc {
+    let mut out = Paths { keys: pool(), counts: vec_new() };
+    let place = field(&report_,0,b"execution");
+    if place >= report_.len() { return None; }
+    let groups = member_offsets(&report_,place)?;
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let name = string(&report_,groups[i].key)?;
+        let list = array_offsets(&report_,groups[i].value)?;
+        for j in 0usize..list.len() {
+            if j >= list.len() { return None; }
+            let row = fields(&report_,list[j],3)?;
+            let key = labelled(&name,&report_,row[0])?;
+            let id = intern(&mut out.keys,&key)?;
+            if id != out.counts.len() { return None; }
+            let n = unsigned(&report_,row[1])?;
+            if n > 1048576 { return None; }
+            keep(&mut out.counts,n as usize)?;
+        }
+    }
+    Some(out)
+}
+
+pub fn covered(targets: &[u8], jobs: &[u8], traces: &[u8], evidence: &[u8]) -> Option<Vec<u8>> {
+    let numbered = compact(&targets)?;
+    let doc = compact(&jobs)?;
+    let ran = compact(&traces)?;
+    let report_ = compact(&evidence)?;
+    let names = names_of(&numbered)?;
+    let left = array_offsets(&doc,0)?;
+    let right = array_offsets(&ran,0)?;
+    let expected = reported(&report_)?;
+    let mut good = left.len() == right.len() && left.len() == size(&expected.keys);
+    for i in 0usize..left.len() {
+        if i >= left.len() || i >= right.len() { break; }
+        let row = fields(&doc,left[i],3)?;
+        let answer = fields(&ran,right[i],2)?;
+        let name = target_of(&names,&doc,row[0])?;
+        let key = labelled(&name,&doc,row[1])?;
+        let n = count(&ran,answer[0])?;
+        match locate(&expected.keys,&key) {
+            Some(id) => { if id >= expected.counts.len() || expected.counts[id] != n { good = false; } },
+            None => { good = false; },
+        }
+    }
+    if !good { refused(b"different execution branch coverage",b"")?; }
+    let mut out = writer();
+    put(&mut out,b"true");
+    line(&mut out)
+}
+
+// The cells of both kinds and the locals that shadow one.
+struct Cells { ints: u64, bits: u64, shadows: u64 }
+
+fn owned(layout: &[u8]) -> Option<Cells> uses alloc {
+    let mut c = Cells { ints: 0, bits: 0, shadows: 0 };
+    let list = member_offsets(&layout,0)?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let parts = fields(&layout,list[i].value,2)?;
+        let slots = member_offsets(&layout,parts[0])?;
+        let shadows = member_offsets(&layout,parts[1])?;
+        for j in 0usize..slots.len() {
+            if j >= slots.len() { return None; }
+            let kind = string(&layout,slots[j].value)?;
+            if c.ints > 1048576 || c.bits > 1048576 { return None; }
+            if equal(&kind,b"I") { c.ints = c.ints+1; }
+            else if equal(&kind,b"B") { c.bits = c.bits+1; }
+            else { return None; }
+        }
+        if shadows.len() > 1048576 || c.shadows > 1048576 { return None; }
+        c.shadows = c.shadows+shadows.len() as u64;
+    }
+    Some(c)
+}
+
+// The managed parameters of the routines, which follow the decoders.
+fn borrowed(programs: &[u8]) -> Option<u64> uses alloc {
+    let list = array_offsets(&programs,0)?;
+    let mut total = 0u64;
+    for i in 0usize..list.len() {
+        if i < 62 { continue; }
+        if i >= list.len() { return None; }
+        let row = fields(&programs,list[i],5)?;
+        let names = member_offsets(&programs,row[1])?;
+        if names.len() > 1048576 || total > 1048576 { return None; }
+        total = total+names.len() as u64;
+    }
+    Some(total)
+}
+
+fn counted(out: &mut Writer, c: &Cells, formals: u64, distinct: usize) uses alloc {
+    put(&mut out,b"\"static_cells\":{\"sail_int\":");
+    number(&mut out,c.ints);
+    put(&mut out,b",\"lbits\":");
+    number(&mut out,c.bits);
+    put(&mut out,b"},\"unmanaged_struct_shadows\":");
+    number(&mut out,c.shadows);
+    put(&mut out,b",\"managed_formals\":");
+    number(&mut out,formals);
+    put(&mut out,b",\"distinct_requests\":");
+    number(&mut out,distinct as u64);
+}
+
+fn quoted(out: &mut Writer, key: &[u8], text: &[u8]) -> Option<()> uses alloc {
+    let bytes = encode_ascii(&text)?;
+    put(&mut out,&key);
+    put(&mut out,&bytes);
+    Some(())
+}
+
+pub fn report(digest: &[u8], observations: &[u8], layout: &[u8], programs: &[u8], jobs: &[u8], histories: &[u8],
+              checked: bool, labels: &[u8], ints: u64, bits: u64) -> Option<Vec<u8>>
+{
+    let meta = compact(&layout)?;
+    let checked_ = compact(&programs)?;
+    let doc = compact(&jobs)?;
+    let ran = compact(&histories)?;
+    let c = owned(&meta)?;
+    if c.ints != ints || c.bits != bits { refused(b"different managed cell counts",b"")?; }
+    let formals = borrowed(&checked_)?;
+    let distinct = count(&doc,0)?;
+    let halves = fields(&ran,0,2)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    quoted(&mut out,b"\"model_sha256\":",&digest)?;
+    put(&mut out,b",");
+    counted(&mut out,&c,formals,distinct);
+    if checked { put(&mut out,b",\"checked_branch_counts\":true"); }
+    else { put(&mut out,b",\"checked_branch_counts\":false"); }
+    put(&mut out,b",\"decode\":");
+    value(&mut out,&ran,halves[0])?;
+    put(&mut out,b",\"execute\":");
+    value(&mut out,&ran,halves[1])?;
+    if labels.len() != 0 {
+        let list = compact(&labels)?;
+        put(&mut out,b",\"controls\":");
+        put(&mut out,&list);
+    }
+    if observations.len() != 0 { quoted(&mut out,b",\"observations_sha256\":",&observations)?; }
+    put(&mut out,b"}");
+    let text = take(&mut out)?;
+    let sorted = sorted_ascii(&text)?;
+    let mut last = writer();
+    put(&mut last,&sorted);
+    line(&mut last)
+}

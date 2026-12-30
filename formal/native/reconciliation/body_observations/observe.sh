@@ -92,8 +92,11 @@ observe() {
     condition_observed
     ask "$join" effects "$here" "$work/modules" "$work/observed" >"$work/effect-files"
     ask "$join" report "$work/found" "$work/pairs" "$work/collected" "$work/effects" >"$work/evidence"
+}
+# The report has a published digest. The caller gives the refusal.
+reported() {
     test "$(digest "$work/evidence")" = e363125ebbc8d00dc4c035ea59af7eb546c1833448d442ffc655198365b9b5de ||
-        fail 'changed symbolic execution observations'
+        fail "$1"
 }
 digest() {
     if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -c1-64

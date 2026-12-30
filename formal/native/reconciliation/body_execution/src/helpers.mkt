@@ -30,7 +30,6 @@ use std::sail_syntax::optional;
 use std::sail_syntax::reader;
 use std::sail_syntax::refuse;
 use std::sail_syntax::statement;
-use std::sail_syntax::substitute;
 use std::sail_syntax::take;
 
 fn keep(ids: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
@@ -141,59 +140,165 @@ fn word_at(p: &Reader, i: usize, word: &[u8]) -> bool {
     i < p.words.len() && equal(&p.words[i],&word)
 }
 
-// Structures that the C generator returns behind an exception exit. Their
-// opaque initializers become a call that no evaluator accepts.
+fn spells(p: &Reader, from: usize, phrase: &[u8]) -> bool uses alloc {
+    let fields = match split_words(&phrase) { Some(list) => list, None => { return false; }, };
+    if from >= p.words.len() { return false; }
+    for i in 0usize..fields.len() {
+        if i >= fields.len() || i >= p.words.len()-from { return false; }
+        if !word_at(&p,from+i,&fields[i]) { return false; }
+    }
+    true
+}
+
+fn after(p: &Reader, i: usize, words: &[u8]) -> bool {
+    if i == 0 || i > p.words.len() { return false; }
+    contains_word(&words,&p.words[i-1])
+}
+
+// A value may start at i. Behind a name, a literal or a closing bracket
+// the grammar goes on with an operator or with arguments.
+fn operand(p: &Reader, i: usize) -> bool uses alloc {
+    if i == 0 || i > p.words.len() || after(&p,i,b") ] }") { return false; }
+    if after(&p,i,b"return") { return true; }
+    let last = match copy(&p.words[i-1]) { Some(word) => word, None => { return false; }, };
+    if last.len() == 0 { return false; }
+    let b = last[0];
+    !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 39 || b == 34)
+}
+
+// The end of a structure that the C generator returns behind an exception
+// exit, or zero if its initializer is not opaque.
 fn dummy(p: &Reader, from: usize) -> usize {
-    let first = from < p.words.len() && word_at(&p,from,b"struct");
-    if !first || p.words.len()-from < 6 { return 0; }
-    if !word_at(&p,from+1,b"zMPAMinfo") && !word_at(&p,from+1,b"zAccessDescriptor") { return 0; }
-    if !word_at(&p,from+3,b"=") || !word_at(&p,from+4,b"{") { return 0; }
+    if from >= p.words.len() || p.words.len()-from < 6 { return 0; }
+    if !word_at(&p,from+4,b"{") { return 0; }
     for i in from+5..p.words.len() {
-        if word_at(&p,i,b"}") { return i+1; }
+        if word_at(&p,i,b"}") { return if word_at(&p,i+1,b";") { i+1 } else { 0 }; }
         if word_at(&p,i,b"{") || word_at(&p,i,b";") { return 0; }
     }
     0
 }
 
-fn without_dummies(p: &Reader) -> Option<Reader> uses alloc {
+// The words that copy the result of a generated function.
+fn starred_words(dest: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"( * ( & ");
+    put(&mut out,&dest);
+    put(&mut out,b" ) )");
+    finish(out)
+}
+
+// The forms that only the memory helpers use, by the words that decide on
+// them. Three are statements: a dummy structure (1), the two halves of a
+// value (3) and an undefined regime (4). The other one copies a result (2),
+// which nothing may extend (5).
+fn form(p: &Reader, name: &[u8], dest: &[u8], i: usize) -> usize uses alloc {
+    if i >= p.words.len() || p.words.len()-i < 8 { return 0; }
+    if p.c {
+        if descriptor(&name) && word_at(&p,i,b"struct") && after(&p,i,b"{ } ; ) else") {
+            if !word_at(&p,i+1,b"zMPAMinfo") && !word_at(&p,i+1,b"zAccessDescriptor") { return 0; }
+            return if word_at(&p,i+3,b"=") { 1 } else { 0 };
+        }
+        if dest.len() == 0 || !word_at(&p,i,b"(") || !operand(&p,i) { return 0; }
+        let words = match starred_words(&dest) { Some(text) => text, None => { return 0; }, };
+        let whole = spells(&p,i,&words);
+        if !whole { return 0; }
+        // No operator may follow, because the copy is a whole value.
+        return if after(&p,i+8,b", ; ) ] =") { 2 } else { 5 };
+    }
+    if !after(&p,i,b"{ ; else =>") { return 0; }
+    if spells(&p,i,b"( highhalf") { return 3; }
+    if regime(&name) && spells(&p,i,b"return ( undefined :") { return 4; }
+    0
+}
+
+// The first word behind a form, or zero if the rest does not fit it. The
+// statements end there.
+fn extent(p: &Reader, kind: usize, i: usize) -> usize uses alloc {
+    if kind == 1 { return dummy(&p,i); }
+    if i >= p.words.len() || p.words.len()-i < 8 { return 0; }
+    if kind == 2 { return i+7; }
+    if kind == 3 && spells(&p,i,b"( highhalf @ lowhalf ) = value_name") && after(&p,i+8,b"; } ,") {
+        return i+7;
+    }
+    if kind == 4 && spells(&p,i,b"return ( undefined : Regime )") && after(&p,i+7,b"; } ,") { return i+6; }
+    0
+}
+
+fn spelling(kind: usize, dest: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if kind == 1 { return copy(b"zUnreachable ( )"); }
+    if kind == 2 { return concat(b"& ",&dest); }
+    if kind == 3 { return copy(b"( highhalf , lowhalf ) = halves ( value_name )"); }
+    copy(b"Unreachable ( )")
+}
+
+// Spell these forms in the words of the shared grammar. An opaque
+// initializer becomes a call that no evaluator accepts. The first form that
+// does not fit is listed by its kind and its place in both readers.
+fn spelled(p: &Reader, name: &[u8], dest: &[u8], misfit: &mut Vec<usize>) -> Option<Reader> uses alloc {
     let mut words: Vec<Vec<u8>> = vec_new();
     let mut skip = 0usize;
     for i in 0usize..p.words.len() {
         if i < skip { continue; }
-        let stop = dummy(&p,i);
+        let kind = form(&p,&name,&dest,i);
+        let stop = if kind == 0 { 0 } else { extent(&p,kind,i) };
         if stop > i {
-            let one = copy(b"zUnreachable")?;
-            add(&mut words,&one)?;
-            let two = copy(b"(")?;
-            add(&mut words,&two)?;
-            let three = copy(b")")?;
-            add(&mut words,&three)?;
+            let line = spelling(kind,&dest)?;
+            let fields = split_words(&line)?;
+            for j in 0usize..fields.len() {
+                if j >= fields.len() { return None; }
+                add(&mut words,&fields[j])?;
+            }
             skip = stop;
             continue;
         }
+        if kind != 0 && misfit.len() == 0 {
+            keep(&mut misfit,kind)?;
+            keep(&mut misfit,i)?;
+            keep(&mut misfit,words.len())?;
+        }
+        if i >= p.words.len() { return None; }
         let own = copy(&p.words[i])?;
         add(&mut words,&own)?;
     }
-    let mut q = reader(b"",true);
+    let mut q = reader(b"",p.c);
     let dropped = mem_replace(&mut q.words,words);
     Some(q)
 }
 
-// Spell the forms of the memory helpers in the words of the shared grammar.
-fn spelled(p: &Reader, name: &[u8], dest: &[u8]) -> Option<Reader> uses alloc {
-    if p.c {
-        if descriptor(&name) { return without_dummies(&p); }
-        if dest.len() == 0 { return substitute(&p,b"?",b"?"); }
-        let mut before = writer();
-        put(&mut before,b"( * ( & ");
-        put(&mut before,&dest);
-        put(&mut before,b" ) )");
-        let from = finish(before)?;
-        let to = concat(b"& ",&dest)?;
-        return substitute(&p,&from,&to);
+// Name the word that breaks a form.
+fn broken(p: &mut Reader, kind: usize) -> Option<()> uses alloc {
+    if kind == 3 || kind == 4 {
+        if kind == 3 { expect_all(&mut p,b"( highhalf @ lowhalf ) = value_name")?; }
+        else { expect_all(&mut p,b"return ( undefined : Regime )")?; }
+        let stopped = refuse(&mut p,b"missing Sail separator");
+        return None;
     }
-    if regime(&name) { return substitute(&p,b"return ( undefined : Regime )",b"Unreachable ( )"); }
-    substitute(&p,b"( highhalf @ lowhalf ) = value_name",b"( highhalf , lowhalf ) = halves ( value_name )")
+    if kind == 5 {
+        let list = after(&p,p.pos,b"( ,");
+        for i in 0usize..7 { let own = take(&mut p)?; }
+        return if list { expect(&mut p,b")") } else { expect(&mut p,b";") };
+    }
+    for i in 0usize..4 { let own = take(&mut p)?; }
+    expect(&mut p,b"{")?;
+    for i in 0usize..p.words.len() {
+        let done = optional(&mut p,b"}");
+        if done { return expect(&mut p,b";"); }
+        let own = take(&mut p)?;
+        if equal(&own,b"{") || equal(&own,b";") {
+            let stopped = refuse(&mut p,b"unexpected dummy initializer");
+            return None;
+        }
+    }
+    None
+}
+
+// The grammar does not know these forms. Once it has passed the beginning
+// of a misfit, the refusal is that of the form.
+fn misspelled(p: &mut Reader, misfit: &[usize], reached: usize, read: bool) -> bool uses alloc {
+    if misfit.len() != 3 || (!read && reached <= misfit[2]) { return false; }
+    p.pos = misfit[1];
+    let known = broken(&mut p,misfit[0]);
+    known == None
 }
 
 // A direct return becomes a capture of its value.
@@ -391,8 +496,11 @@ pub fn helper(q: &mut Code, source: &[u8], name: &[u8]) -> Option<()> {
         Some(to) => to,
         None => { return omit(&mut q,&name,&p.error); },
     };
-    let mut o = spelled(&p,&name,&dest)?;
+    let mut misfit: Vec<usize> = vec_new();
+    let mut o = spelled(&p,&name,&dest,&mut misfit)?;
     let definition = tree(&mut o,&name,&dest);
+    let wrong = misspelled(&mut p,&misfit,o.pos,definition != None);
+    if wrong { return omit(&mut q,&name,&p.error); }
     let parts = match definition {
         Some(ids) => ids,
         None => {
@@ -444,9 +552,12 @@ pub fn printed(t: &mut Terms, source: &[u8], c: bool, name: &[u8]) -> Option<Vec
         Some(to) => to,
         None => { let none = stopped(&mut t,&p); return None; },
     };
-    let mut o = spelled(&p,&name,&dest)?;
+    let mut misfit: Vec<usize> = vec_new();
+    let mut o = spelled(&p,&name,&dest,&mut misfit)?;
     if !c && equal(&name,b"DecodeRegExtend") { return words(&mut o); }
     let definition = tree(&mut o,&name,&dest);
+    let wrong = misspelled(&mut p,&misfit,o.pos,definition != None);
+    if wrong { let none = stopped(&mut t,&p); return None; }
     let parts = match definition {
         Some(ids) => ids,
         None => { let none = stopped(&mut t,&o); return None; },

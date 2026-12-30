@@ -3,6 +3,8 @@
 # of memory_calls.sh or memory_controls.sh leaves its options and plans in
 # DIR, and the results go to the same directory.
 set -eu
+# bash clears set -e in command substitutions unless it runs in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 invalid() { echo "$1" >&2; exit 1; }
 [ "$#" = 2 ] || invalid 'expected observation mode and directory'
@@ -37,6 +39,9 @@ ask() {
         exit 1
     fi
 }
+names=$here/decode_programs
+# The tags are places in these two lists.
+ask "$join" lists "$names/targets.json" "$names/enums.json" >/dev/null
 execution() { sh "$here/body_execution/run.sh" "$execute" "$1" "$2"; }
 item() { ask "$join" memory-part "$1" "$2"; }
 # Never replace a result.
@@ -63,6 +68,21 @@ inputs() {
     ask "$join" memory-inputs "$archive" "$here/decode_programs/targets.json" "$sail" \
         "$work/armv9.c" "$work/spans" >"$work/inputs"
     ask "$join" memory-base "$base" "$work/armv9.c" "$work/spans" >"$work/base"
+    # The unedited helpers must have the alignment profile of the retail run.
+    retail
+    ask "$join" memory-profile "$work/base" "$work/retail" >"$work/request"
+    execution profiles "$work/request" >"$work/answers"
+    ask "$join" memory-profiled "$work/answers" >/dev/null
+    # The offset and alignment helpers have their own pins.
+    folder=$(dirname "$sail")
+    ask "$helpers" sources "$folder/v8_base.sail" "$folder/builtins.sail" "$folder/prelude.sail" >"$work/found"
+    ask "$join" memory-groups "$work/found" "$work/armv9.c" "$work/spans" >"$work/groups"
+}
+# The controls that the packet program writes for the whole retail run.
+retail() {
+    packets=${SAIL_PACKETS:-$(tool sail_packets)}
+    "$packets" profile 20069980 >"$work/packet"
+    "$packets" controls "$work/packet" >"$work/retail"
 }
 # Compare every request on both sides.
 bodies() {
@@ -114,9 +134,6 @@ case $mode in
         snapshot=$(jq -r .snapshot "$dir/options")
         helpers=${MEMORY_HELPERS:-$(tool memory_helpers)}
         inputs "$archive" "$sail" "$snapshot"
-        folder=$(dirname "$sail")
-        "$helpers" sources "$folder/v8_base.sail" "$folder/builtins.sail" "$folder/prelude.sail" >"$work/found"
-        ask "$join" memory-groups "$work/found" "$work/armv9.c" "$work/spans" >"$work/groups"
         for i in 0 1; do ask "$join" memory-trees "$work/groups" "$i" >"$work/group$i"; done
         group "$work/group0" offsets >"$work/offsets"
         group "$work/group1" alignment >"$work/aligned"
@@ -147,6 +164,7 @@ case $mode in
         archive=$(jq -r '.[0]' "$dir/options")
         sail=$(jq -r '.[1]' "$dir/options")
         snapshot=$(jq -r '.[2]' "$dir/options")
+        helpers=${MEMORY_HELPERS:-$(tool memory_helpers)}
         inputs "$archive" "$sail" "$snapshot"
         bodies
         item "$work/inputs" 0 >"$work/pairs"
@@ -161,7 +179,8 @@ case $mode in
         emit requests "$work/requests"
         ;;
     --guard-observations)
-        ask "$join" memory-guards "$dir/sources" "$dir/rows" "$dir/plan" "$dir/cases" >"$work/schedule"
+        retail
+        ask "$join" memory-guards "$dir/sources" "$dir/rows" "$dir/plan" "$dir/cases" "$work/retail" >"$work/schedule"
         item "$work/schedule" 0 >"$work/request"
         execution projections "$work/request" >"$work/projected"
         item "$work/schedule" 1 >"$work/request"

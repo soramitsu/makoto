@@ -15,4 +15,4 @@ def transfer($edit): . as [$c, $_, $w, $simd, $joint, $r, $lse, $dev, $rcpc, $en
     else [range($w) | [.,1,$dev,false]] end;
 if $mode == "projections" then map(project(.))
 elif $mode == "partitions" then .[1] | map(.[0] as $edit | .[1] | map(transfer($edit)))
-else .[1] | map(if bad(.) then "wrong profile" else "" end) end
+else .[2].SCTLR_EL1 as $word | .[1] | map(if bad(.) then "wrong profile" elif $word == 5 then "" else "wrong control" end) end

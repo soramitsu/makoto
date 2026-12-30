@@ -3,6 +3,8 @@
 # messages of the retired Python driver for one synthetic decoder and one
 # synthetic routine. Needs jq.
 set -eu
+# bash clears set -e in command substitutions unless it runs in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 # sh can end with status 0 at an unset variable. Only a complete run
@@ -48,6 +50,25 @@ same "$tmp/nodes" nodes effects.json
 "$bin" requests pairs.json collected.json >"$tmp/request"
 jq -e --slurpfile a pairs.json --slurpfile b collected.json '. == [$a[0][1],$b[0][1]]' "$tmp/request" >/dev/null
 refuse 'incomplete decode' forms collected.json
+echo '[35,29]' >"$tmp/counts"
+same "$tmp/counts" lists "$names/targets.json" "$names/enums.json"
+for edit in '.[1:]' '.[1] = .[0]' '. + ["other"]' '.[0] = 0'; do
+    jq -c "$edit" "$names/targets.json" >"$tmp/bad"
+    refuse 'invalid decoder target list' lists "$tmp/bad" "$names/enums.json"
+    jq -c "$edit" "$names/enums.json" >"$tmp/bad"
+    refuse 'invalid decoder enumeration' lists "$names/targets.json" "$tmp/bad"
+done
+# The effects must have the calls of the executed bodies and the published
+# counts of patterns and uses.
+echo '[0,0,0,{"b":2,"a":1},0]' >"$tmp/ran"
+echo '[[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14],1469,{"a":1,"b":2},null]' >"$tmp/patterns"
+same "$tmp/patterns" observed "$tmp/ran" "$tmp/patterns"
+jq -c '.[2].a = 2' "$tmp/patterns" >"$tmp/bad"
+refuse 'different event inventory' observed "$tmp/ran" "$tmp/bad"
+for edit in '.[0] |= .[1:]' '.[1] = 1468'; do
+    jq -c "$edit" "$tmp/patterns" >"$tmp/bad"
+    refuse 'changed effect differences' observed "$tmp/ran" "$tmp/bad"
+done
 refuse '' paths "$names/enums.json" selected.json answers.json
 sed 's/return result;/return result/' pairs.json >"$tmp/pairs"
 refuse "expected ;, found ['}', '<end>']" paths "$names/enums.json" selected.json "$tmp/pairs"
@@ -191,7 +212,8 @@ jq -r '.cases[]' "$here/fixtures/memory.json" | while read -r byte; do
     # shellcheck disable=SC2059
     printf "\\$(printf %03o "$byte")"
 done >cases
-"$bin" memory-guards guard_sources.want rows.want guards cases >schedule
+echo '{"initial":{"SCTLR_EL1":5},"samples":1}' >retail
+"$bin" memory-guards guard_sources.want rows.want guards cases retail >schedule
 "$bin" memory-part schedule 0 >request
 jq -e 'map(.[3]) == [true,true]' request >/dev/null
 execute projections request >projected
@@ -226,6 +248,20 @@ refuse 'bad single size' memory-partitions bad
 refuse 'changed observation archive' memory-inputs inputs "$names/targets.json" inputs inputs inputs
 refuse 'changed base helpers' memory-base inputs inputs inputs
 refuse '' memory-union helpers helpers
+# The unedited profile must be accepted.
+"$bin" memory-profile base retail >request
+jq -e --slurpfile base base '. == [$base[0][1], [null], {"SCTLR_EL1": 5}]' request >/dev/null
+execute profiles request >answers
+"$bin" memory-profiled answers >/dev/null
+for change in '["wrong profile EL"]' '["wrong profile EL",""]' '["",""]' '[]' '[null]' '""'; do
+    echo "$change" >bad
+    reason=
+    [ "$change" != '["wrong profile EL"]' ] || reason='wrong profile EL'
+    refuse "$reason" memory-profiled bad
+done
+echo '{"samples":1}' >bad
+refuse '' memory-profile base bad
+refuse '' memory-guards guard_sources.want rows.want guards cases bad
 cd "$here/fixtures"
 
 echo "Compared the driver steps for one decoder and one routine, with $n exact answers and refusals."
