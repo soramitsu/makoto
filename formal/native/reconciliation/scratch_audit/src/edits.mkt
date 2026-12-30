@@ -20,6 +20,11 @@ use std::json_value::array_offsets;
 use std::json_value::encoded;
 use std::json_value::string;
 use std::json_value::unsigned;
+use tables::Tables;
+use tables::agreed;
+use tables::arguments;
+use tables::positions;
+use tables::tables;
 
 // One line of output.
 fn line(out: &mut Writer) -> Option<Vec<u8>>
@@ -282,19 +287,25 @@ fn shadow(p: &mut Plan, b: &Body) -> Option<()> uses alloc,io {
     change(&mut p,&b,b"wrongShadow",&first,&second,b"incorrect shadow type",b"static",b"null")
 }
 
-// The fields and arguments of the first site of a decoder.
-fn example_of(picked: &[u8], tag: u64) -> Option<Vec<u8>> uses alloc {
-    let list = array_offsets(&picked,0)?;
+// The fields and arguments of the first request of a decoder.
+fn example_of(rules: &Tables, observed: &[u8], tag: u64) -> Option<Vec<u8>> uses alloc,io {
+    let top = fields(&observed,0,2)?;
+    let list = array_offsets(&observed,top[1])?;
     for i in 0usize..list.len() {
         if i >= list.len() { return None; }
-        let row = fields(&picked,list[i],5)?;
-        let n = unsigned(&picked,row[2])?;
+        let row = fields(&observed,list[i],6)?;
+        let n = unsigned(&observed,row[2])?;
         if n == tag {
+            let word = unsigned(&observed,row[1])?;
+            let args = encoded(&observed,row[3])?;
+            let k = agreed(&rules,word,n,&args)?;
+            let parts = positions(&rules,k)?;
+            let own = arguments(&rules,k,word)?;
             let mut out = writer();
             put(&mut out,b"[");
-            value(&mut out,&picked,row[3])?;
+            put(&mut out,&parts);
             put(&mut out,b",");
-            value(&mut out,&picked,row[4])?;
+            put(&mut out,&own);
             put(&mut out,b"]");
             return take(&mut out);
         }
@@ -322,15 +333,16 @@ fn request_of(doc: &[u8], tag: u64) -> Option<Vec<u8>> uses alloc {
     None
 }
 
-pub fn controls(pairs: &[u8], selected: &[u8], jobs: &[u8]) -> Option<Vec<u8>> {
+pub fn controls(pairs: &[u8], found: &[u8], collected: &[u8], jobs: &[u8]) -> Option<Vec<u8>> {
     let doc = compact(&pairs)?;
-    let picked = compact(&selected)?;
+    let rules = tables(&found)?;
+    let observed = compact(&collected)?;
     let list = compact(&jobs)?;
     let decoder = body(&doc,0,18)?;
     let adder = body(&doc,1,8)?;
     let vector = body(&doc,1,24)?;
     let float = body(&doc,1,6)?;
-    let first = example_of(&picked,18)?;
+    let first = example_of(&rules,&observed,18)?;
     let second = request_of(&list,8)?;
     let mut p = Plan { out: writer(), size: 0 };
     put(&mut p.out,b"[");

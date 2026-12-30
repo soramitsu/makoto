@@ -23,10 +23,14 @@ sh "$d/body_scratch.sh" --bundle "$bundle/trajectory.json" \
 ```
 
 `--inputs DIR` checks an observation that another audit has already made.
-The directory has the files `pairs`, `selected`, `collected`, `armv9.c` and
-`spans` of [observe.sh](body_observations/observe.sh). With `evidence` the
-branch counts are compared too. A file `nofold` with the members `I` and
-`B` selects the unfolded emulator and its cell counts.
+The directory has the files `pairs`, `found`, `collected`, `armv9.c` and
+`spans` of [observe.sh](body_observations/observe.sh). `found` has the
+decoder tables. The audit uses them to decode each word again and refuses a
+request with another tag or other arguments. With `evidence` the branch
+counts are compared too. A file `nofold` with the members `I` and `B` selects
+the unfolded emulator and its cell counts. [reader_checks](reader_checks/README.md)
+has to recognize the model and give the same counts. The caller checks its
+runtime helpers.
 
 The original run with controls produced SHA-256
 `4c8d5a49784be4e9a9a973f5bfb133c69cebb3fb8e77cca7a6f43a72a86964cc`.
@@ -52,7 +56,7 @@ sh "$d/body_execution/test.sh"
 
 The fixtures compare reference outputs, exercise the joint coverage
 thresholds with synthetic paths and reject 15 layout changes, 22 program
-changes, 17 altered histories and inventories and 26 altered inputs of the
+changes, 17 altered histories and inventories and 52 altered inputs of the
 driver. During migration the
 native stages matched the Python readers on a separate instruction
 sample. Its 62 decoders and 35 execution routines had identical layouts,

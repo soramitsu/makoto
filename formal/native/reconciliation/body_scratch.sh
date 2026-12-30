@@ -82,9 +82,14 @@ if test -n "$inputs"; then
     if test -e "$from/evidence"; then observed=checked; fi
     # The unfolded emulator has other cells and its own undefined_int.
     if test -e "$from/nofold"; then
+        # Its counts belong to one model, which reader_checks recognizes.
         reader=nofold fold=-nofold
-        ints=$(jq .I "$from/nofold")
-        bits=$(jq .B "$from/nofold")
+        scope=${READER_CHECKS:-$(tool reader_checks)}
+        "$scope" nofold "$from/armv9.c" >"$work/scope" 2>"$work/error" || fail 'wrong scratch control'
+        jq -e --slurpfile scope "$work/scope" '{I, B} == $scope[0].cells' "$from/nofold" >"$work/error" ||
+            fail 'wrong scratch control'
+        ints=$(jq .cells.I "$work/scope")
+        bits=$(jq .cells.B "$work/scope")
     fi
 else
     from=$work controls=no
@@ -96,6 +101,7 @@ else
     observe
     test "$(digest "$work/bodies")" = 03a122631f4273a3f264a54cc119448675d3a88a915f05695dab22e4e3425be8 ||
         fail 'changed body sources'
+    reported 'changed execution observations'
     observed=$(digest "$work/evidence")
 fi
 
@@ -111,7 +117,7 @@ programs_of() {
 }
 # The statements that both path readers fetch, in order.
 histories_of() {
-    ask "$cells" "decodes$fold" "$names/enums.json" "$from/pairs" "$from/selected" "$from/collected" >"$work/decodes"
+    ask "$cells" "decodes$fold" "$names/enums.json" "$from/pairs" "$from/found" "$from/collected" >"$work/decodes"
     ask "$programs" paths "$work/decodes" >"$work/answers"
     ask "$cells" sites "$names/targets.json" "$from/pairs" "$work/rows" "$from/collected" "$work/answers" >"$work/reached"
     ask "$cells" requests "$from/pairs" "$from/collected" >"$work/jobs"
@@ -154,7 +160,7 @@ changed() {
 }
 # Change actual statements, after checking the original pinned bytes.
 controls_of() {
-    ask "$cells" controls "$from/pairs" "$from/selected" "$work/jobs" >"$work/plan"
+    ask "$cells" controls "$from/pairs" "$from/found" "$from/collected" "$work/jobs" >"$work/plan"
     n=$(jq length "$work/plan")
     i=0
     while test "$i" -lt "$n"; do

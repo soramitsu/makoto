@@ -1,3 +1,4 @@
+use records::distinct;
 use records::fields;
 use records::keep;
 use records::parsed;
@@ -27,6 +28,11 @@ use std::json_value::member_offsets;
 use std::json_value::string;
 use std::json_value::unsigned;
 use std::signed_decimal::parse_integer;
+use tables::Tables;
+use tables::agreed;
+use tables::arguments;
+use tables::positions;
+use tables::tables;
 
 // One line of output.
 fn line(out: &mut Writer) -> Option<Vec<u8>>
@@ -221,30 +227,27 @@ fn alike(a: &[u8], x: usize, b: &[u8], y: usize) -> Option<bool> uses alloc {
     Some(equal(&one,&two))
 }
 
-fn decoded(out: &mut Writer, known: &Pool, parsed_: &[Vec<u8>], picked: &[u8], pos: usize, observed: &[u8],
-           other: usize) -> Option<()> uses alloc,io
+// A request with the statements of its decoder. The word gives the decoder
+// and the arguments a second time.
+fn decoded(out: &mut Writer, known: &Pool, parsed_: &[Vec<u8>], rules: &Tables, observed: &[u8], pos: usize)
+    -> Option<()> uses alloc,io
 {
-    let row = fields(&picked,pos,5)?;
-    let request = fields(&observed,other,6)?;
-    let place = row[0];
-    let word = row[1];
-    let kind = row[2];
-    let parts = row[3];
-    let args = row[4];
-    let one = alike(&picked,place,&observed,request[0])?;
-    let two = alike(&picked,word,&observed,request[1])?;
-    let three = alike(&picked,kind,&observed,request[2])?;
-    let four = alike(&picked,args,&observed,request[3])?;
-    if !one || !two || !three || !four { refused(b"different decoder inputs",b"")?; }
-    let tag = encoded(&picked,kind)?;
+    let request = fields(&observed,pos,6)?;
+    let word = unsigned(&observed,request[1])?;
+    let kind = unsigned(&observed,request[2])?;
+    let args = encoded(&observed,request[3])?;
+    let row = agreed(&rules,word,kind,&args)?;
+    let parts = positions(&rules,row)?;
+    let own = arguments(&rules,row,word)?;
+    let tag = encoded(&observed,request[2])?;
     let id = locate(&known,&tag)?;
     if id >= parsed_.len() { return None; }
     put(&mut out,b"[null,");
     put(&mut out,&parsed_[id]);
     put(&mut out,b",");
-    value(&mut out,&picked,parts)?;
+    put(&mut out,&parts);
     put(&mut out,b",");
-    value(&mut out,&picked,args)?;
+    put(&mut out,&own);
     put(&mut out,b"]");
     Some(())
 }
@@ -255,30 +258,32 @@ fn observed_of(collected: &[u8]) -> Option<Vec<usize>> uses alloc {
     array_offsets(&collected,top[1])
 }
 
-pub fn decodes(enums: &[u8], pairs: &[u8], selected: &[u8], collected: &[u8], nofold: bool) -> Option<Vec<u8>> {
+pub fn decodes(enums: &[u8], pairs: &[u8], found: &[u8], collected: &[u8], nofold: bool) -> Option<Vec<u8>> {
     let names = compact(&enums)?;
+    let members = distinct(&names,29);
+    if members != Some(true) { refused(b"invalid decoder enumeration",b"")?; return None; }
     let doc = compact(&pairs)?;
-    let picked = compact(&selected)?;
+    let rules = tables(&found)?;
     let observed = compact(&collected)?;
     let known = placed(&doc,0)?;
     let all = trees(&doc)?;
-    let list = array_offsets(&picked,0)?;
-    let found = observed_of(&observed)?;
-    if list.len() != found.len() { refused(b"different decoder inputs",b"")?; }
+    let list = observed_of(&observed)?;
     let mut out = writer();
     put(&mut out,b"[");
     put(&mut out,&names);
     if nofold { put(&mut out,b",1,["); } else { put(&mut out,b",0,["); }
     for i in 0usize..list.len() {
-        if i >= list.len() || i >= found.len() { return None; }
+        if i >= list.len() { return None; }
         if i != 0 { put(&mut out,b","); }
-        decoded(&mut out,&known,&all,&picked,list[i],&observed,found[i])?;
+        decoded(&mut out,&known,&all,&rules,&observed,list[i])?;
     }
     put(&mut out,b"]]");
     line(&mut out)
 }
 
-fn names_of(targets: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+fn names_of(targets: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc,io {
+    let routines = distinct(&targets,35);
+    if routines != Some(true) { refused(b"invalid decoder target list",b"")?; return None; }
     let list = array_offsets(&targets,0)?;
     let mut out: Vec<Vec<u8>> = vec_new();
     for i in 0usize..list.len() {

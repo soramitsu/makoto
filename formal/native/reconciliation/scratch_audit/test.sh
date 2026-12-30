@@ -27,7 +27,7 @@ digest() {
     fi
 }
 jq -c -f "$here/fixtures/inputs.jq" "$names/targets.json" >inputs
-for name in pairs spans selected collected layout histories answers traces; do
+for name in pairs spans found collected layout histories answers traces; do
     jq -c ".$name" inputs | sed 's/"A\([0-9]*\)"/17014118346046923173168730371588410\1/g' >"$name"
 done
 targets=$names/targets.json
@@ -48,7 +48,7 @@ jq -c 'to_entries | map([.value[0], (if .key % 5 == 0 then {zd: "I"} else {} end
     rows >typed
 "$bin" matched rows typed >programs
 cmp typed programs
-step decodes decodes "$names/enums.json" pairs selected collected
+step decodes decodes "$names/enums.json" pairs found collected
 step sites sites "$targets" pairs rows collected answers
 step requests requests pairs collected
 "$bin" stopped "$targets" requests traces >stopped
@@ -66,7 +66,7 @@ awk 'NR == FNR { list[NR-1] = $0; next }
        } print }' lists report >evidence
 "$bin" covered "$targets" requests traces evidence >out
 printf '' >none
-"$bin" controls pairs selected requests >plan
+"$bin" controls pairs found collected requests >plan
 jq -c '.[] | [.[0], .[4]]' plan >got
 jq -c '.controls[]' "$expected" >want
 diff want got >&2
@@ -129,12 +129,29 @@ change '.[4][4] += [[]]' typed
 refuse 'different scratch program' matched rows bad
 change '.[4][0] = "zother"' typed
 refuse 'different scratch program' matched rows bad
-for field in 0 1 2 4; do
-    jq -c ".[5][$field] |= if type == \"array\" then [1,2] else .+1 end" selected >bad
-    refuse 'different decoder inputs' decodes "$names/enums.json" pairs bad collected
+# The word gives the decoder and the arguments a second time.
+decode() {
+    refuse 'different decoder inputs' decodes "$names/enums.json" pairs "$1" "$2"
+}
+for edit in '[1] = 4294967295' '[1] += 1' '[2] = 107' '[2] = 999' '[3][1] += 1' '[3] |= .[1:]' '[3] += [3]'; do
+    change ".[1][5]$edit" collected
+    decode found bad
 done
-change '.[1:]' selected
-refuse 'different decoder inputs' decodes "$names/enums.json" pairs bad collected
+for edit in '.First |= .[:6] + .[7:]' '.First[6][3][0][0] += 1' '.First[6][3][0][1] = 6' '.First[6][2] += 1024' \
+    '{Second, First}' '{First}'; do
+    change ".[1][0] |= ($edit)" found
+    decode bad collected
+done
+change '.[1][0][1] = 4294967295' collected
+refuse 'different decoder inputs' controls pairs found bad requests
+# A tag is a place in one of two lists.
+for edit in '.[1:]' '.[1] = .[0]' '. + ["other"]'; do
+    change "$edit" "$names/enums.json"
+    refuse 'invalid decoder enumeration' decodes bad pairs found collected
+    change "$edit" "$targets"
+    refuse 'invalid decoder target list' sites bad pairs rows collected answers
+    refuse 'invalid decoder target list' calls bad requests traces
+done
 sed 's/^\[\["[a-z0-9_]*",\[[^]]*\]/[[null,[]/' answers >bad
 refuse 'incomplete decoder trace' sites "$targets" pairs rows collected bad
 sed 's/^\[\["[a-z0-9_]*"/[["execute_other"/' answers >bad
@@ -155,10 +172,42 @@ echo '[[null,[],[0,3]]]' >out.answers
 refuse 'incomplete decoder trace' complete out.answers
 refuse 'different managed cell counts' report "$(cat empty)" layout programs requests histories 1194 488 none unchecked
 change '.[0][0][1][1] |= sub("RECREATE.sail_int..&zghz32.;"; "")' pairs
-refuse 'ambiguous scratch control missingReset' controls bad selected requests
+refuse 'ambiguous scratch control missingReset' controls bad found collected requests
 change '.[0][0][1][1] |= sub("zRd, UINT64_C.5."; "zRd, UINT64_C(4)")' pairs
-refuse 'missing or ambiguous mutation site in zdecode_18' controls bad selected requests
+refuse 'missing or ambiguous mutation site in zdecode_18' controls bad found collected requests
 change '.[1][23][1][1] |= sub("zghz355, zghz355"; "zghz355, zghz356")' pairs
-refuse 'missing vector control locations' controls bad selected requests
+refuse 'missing vector control locations' controls bad found collected requests
+
+# The driver takes the cell counts of the unfolded emulator only for the
+# model that reader_checks recognizes.
+mkdir scope
+echo model >scope/armv9.c
+echo '{"B":509,"I":1214}' >scope/nofold
+cat >recognize <<'STUB'
+#!/bin/sh
+[ "$1" = nofold ] && [ "$(cat "$2")" = model ] || { echo 'different control emission' >&2; exit 1; }
+echo '{"helpers":["zZeros","zHaveFP16Ext"],"cells":{"I":1214,"B":509}}'
+STUB
+chmod +x recognize
+for tool in DECODE_PROGRAMS BODY_EXECUTION SCRATCH_AUDIT SCRATCH_LAYOUT SCRATCH_PROGRAMS SCRATCH_PATHS; do
+    export "$tool=/usr/bin/false"
+done
+driver() {
+    for shell in sh bash; do
+        code=0
+        READER_CHECKS=$tmp/recognize "$shell" "$here/../body_scratch.sh" --inputs scope --out report.new >out 2>err || code=$?
+        test "$code" = 1 && test ! -e report.new && test "$(tail -n 1 err)" = "$1" ||
+            { echo "expected $1" >&2; cat err >&2; exit 1; }
+        cases=$((cases+1))
+    done
+}
+driver 'invalid input of false rows'
+echo '{"B":508,"I":1214}' >scope/nofold
+driver 'wrong scratch control'
+echo '{"B":509}' >scope/nofold
+driver 'wrong scratch control'
+echo '{"B":509,"I":1214}' >scope/nofold
+echo other >scope/armv9.c
+driver 'wrong scratch control'
 echo "Matched seven documents, eleven changes and three reports and refused $cases altered inputs."
 finished=yes
