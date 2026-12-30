@@ -5506,6 +5506,12 @@ The number of locks can vary between grants. The theorem requires
 the search to succeed. It does not bound arbitrary reply streams
 or establish that any fixed worker budget suffices.
 
+[Paired Ofuda replay](HostFlowDynamicOfudaPair.lean) identifies
+the same public question at each position on x64 and ARM64.
+Each replay checks its own evidence. The plan and rows are
+regenerated from the shared Core. The pairing probe checks the
+ordered public fields and is separate from the two replays.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
@@ -5679,6 +5685,12 @@ siblings, checked ticks 94, 99 and 106 and rejected a worker with
 guarantee a worker is ever scheduled.
 
 ### Windows receipt replay by identifier
+
+[The Windows receipt audit](windows_receipts.sh) runs both checks
+on the same staged receipts. The observed table report is in
+`results`. [The observer-free pass](HostFlowDynamicIndependentProbe.lean)
+writes `independent.results`. Each output must match its own
+baseline. Both passes run between the two archive checks.
 
 [The ordered export](../../../native/s1_contracts/README.md) checks
 the archive's Core and declaration identities, the order and

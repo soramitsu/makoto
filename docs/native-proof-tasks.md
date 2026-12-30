@@ -38190,6 +38190,13 @@ receipt directories to replay both architectures together.
 lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicOfudaProbe.lean" "$receipts/inputs" "$receipts/receipts"
 ```
 
+After extracting both archives, compare the public fields in
+the same order. Supply the x64 directory first.
+
+```sh
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicOfudaPairProbe.lean" "$x64/receipts" "$arm64/receipts"
+```
+
 [The probe](../formal/lean/audit/S1/HostFlowDynamicUnifiedProbe.lean)
 matched **419 receipts, 933 observations and 32 bodies** per archive
 set on x64 and ARM64. Files, Gate, Crypto and TLS had no remaining
@@ -38579,6 +38586,10 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   of callback times for both capped and uncapped grants. The six
   grants together reach sixty retirements with zero or the largest
   counter value. Each route fails with one fewer lock allowed.
+* [The paired probe](../formal/lean/audit/S1/HostFlowDynamicOfudaPairProbe.lean)
+  matched all 847 ordered IDs, classes, goal fields and spans for
+  the fifteen Windows pairs. It rejected eleven changed pairings
+  and reversed architecture arguments.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38618,8 +38629,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 15,642 declarations and 4,049 named conclusions
-in 1,310 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 15,650 declarations and 4,053 named conclusions
+in 1,311 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
@@ -38902,6 +38913,12 @@ sh "$audit/windows_receipts.sh" --work /tmp/windows-receipt-audit \
   --inputs /tmp/s1-task/inputs --checked /tmp/s1-task-levels \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
+
+The audit preserves the observed table in `results` and verifies
+a second report in `independent.results` against the same staged
+receipts. The second pass regenerates its questions from Core.
+It replayed all 847 witnesses on each architecture with five
+internal laws. Only Echo retained a task, at slot 10.
 
 This replay proved **847/847** published claims, including
 all 233 in Echo and all 119 in TLS. Use the matched ARM64 archives
