@@ -5457,6 +5457,19 @@ by this order. Running out of trials can leave a supported group
 open. The direct replay still checks each positional witness and
 leaves the same task obligations on the original Windows inputs.
 
+[The source clock proof](HostMixedShutdownWorkerTiming.lean)
+bounds the statistics callback for every choice of branches.
+Two saturating counters cost six or seven ticks each. The clamp,
+publication, call and two returns cost nine more.
+[Projecting the interpreter trace](HostMixedShutdownWorkerClock.lean)
+gives the same three possible charges on the decoded callback.
+
+[The route check](HostMixedShutdownWorkerArrivals.lean) follows all
+three continuations at each lock until the atomic increment.
+Its depth bounds the number of locks. Each resulting continuation
+still needs a valid return or notification for every unsigned
+counter value. It imposes no fixed absolute return time.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
