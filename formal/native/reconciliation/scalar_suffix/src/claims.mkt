@@ -1,0 +1,583 @@
+use access_state::refuse;
+use access_state::held;
+use access_state::hold;
+use access_state::load;
+use access_state::store;
+use access_state::payload;
+use batch_model::Model;
+use batch_model::model;
+use batch_model::row_step;
+use batch_model::publish;
+use solver_session::decide;
+use solver_terms::Terms;
+use solver_terms::literal;
+use solver_terms::variable;
+use solver_terms::apply;
+use solver_terms::pair;
+use solver_terms::unary;
+use solver_terms::is;
+use solver_terms::argument;
+use solver_terms::width;
+use solver_terms::substitute;
+use solver_text::read_term;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::json_value::boolean;
+
+const FRAME: i64 = 640;
+const NONE: usize = usize::MAX;
+
+fn push(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+fn small(doc: &[u8], at: usize) -> Option<usize> {
+    let n = unsigned(&doc,at)?;
+    if n > 65536 { return None; }
+    Some(n as usize)
+}
+
+// A place is the number of a register or an offset from the frame.
+fn place(doc: &[u8], at: usize) -> Option<usize> uses alloc {
+    if at < doc.len() { if doc[at] != 34 {
+        let n = small(&doc,at)?;
+        if n < 31 || n > 1023 { return None; }
+        return Some(n);
+    } }
+    let text = string(&doc,at)?;
+    if text.len() < 2 || text.len() > 3 { return None; }
+    if text[0] != 120 { return None; }
+    let n = std::decimal::canonical_u64(&text[1..text.len()])?;
+    if n > 30 { return None; }
+    Some(n as usize)
+}
+
+fn labeled(prefix: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&prefix);
+    number(&mut out,i as u64);
+    finish(out)
+}
+
+// A placeholder of the rules with the term that it stands for.
+fn stands(t: &mut Terms, env: &mut Vec<usize>, name: &[u8], value: usize) -> Option<()> uses alloc {
+    let bits = width(&t,value)?;
+    let a = variable(&mut t,&name,bits)?;
+    push(&mut env,a)?;
+    push(&mut env,value)
+}
+
+fn stand_all(t: &mut Terms, env: &mut Vec<usize>, prefix: &[u8], values: &[usize]) -> Option<()> uses alloc {
+    for i in 0usize..values.len() {
+        let name = labeled(&prefix,i)?;
+        stands(&mut t,&mut env,&name,values[i])?;
+    }
+    Some(())
+}
+
+fn half(env: &[usize], k: usize) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..env.len() { if i % 2 == k { push(&mut out,env[i])?; } }
+    Some(out)
+}
+
+fn placed(t: &mut Terms, a: usize, env: &[usize]) -> Option<usize> uses alloc {
+    let from = half(&env,0)?;
+    let to = half(&env,1)?;
+    substitute(&mut t,a,&from,&to)
+}
+
+// The end of the parenthesized term that starts here.
+fn closing(text: &[u8], start: usize) -> usize {
+    let mut depth = 0usize;
+    if start > text.len() { return start; }
+    for i in start..text.len() {
+        if text[i] == 40 { depth = depth +% 1; }
+        if text[i] == 41 {
+            if depth == 0 { return start; }
+            depth = depth-1;
+            if depth == 0 { return i+1; }
+        }
+    }
+    start
+}
+
+// Append the terms of a sequence of assertions.
+fn assertions(t: &mut Terms, text: &[u8], env: &[usize], out: &mut Vec<usize>) -> Option<usize> uses alloc {
+    let mut at = 0usize;
+    let mut count = 0usize;
+    for fuel in 0usize..text.len() {
+        if at >= text.len() { return Some(count); }
+        let end = closing(&text,at);
+        if end < at || end > text.len() { return None; }
+        if end-at < 10 { return None; }
+        if !equal(&text[at..at+8],b"(assert ") { return None; }
+        let claim = read_term(&mut t,&text[at+8..end-1],false)?;
+        let whole = placed(&mut t,claim,&env)?;
+        push(&mut out,whole)?;
+        at = end;
+        count = count +% 1;
+    }
+    if at < text.len() { return None; }
+    Some(count)
+}
+
+pub fn unruled() -> Rules {
+    Rules { active:false, join:NONE, checked:NONE, mixed:NONE, regular:NONE, opening:[0;12], live:[0;12],
+        post:[0;12], row:[0;8], code:0, starts:vec_new(), cuts:vec_new(), sites:vec_new(), names:vec_new(),
+        lemmas:vec_new(), splits:vec_new(), widths:vec_new() }
+}
+
+struct Limbs { a: [usize;12] }
+
+fn limbs(p: &mut Prover) -> Option<Limbs> uses alloc {
+    let mut out = [0usize;12];
+    for i in 0usize..12 {
+        let a = payload(&mut p,64)?;
+        out[i] = a;
+    }
+    Some(Limbs { a:out })
+}
+
+// The constants of the model in the order of the fields. The model names
+// 2^128 because a literal of the table has at most 128 significant bits.
+fn bindings(t: &mut Terms, m: &Model, r: &Rules, count: usize) -> Option<Vec<usize>> uses alloc {
+    let mut env: Vec<usize> = vec_new();
+    for i in 0usize..12 { push(&mut env,m.opening[i])?; push(&mut env,r.opening[i])?; }
+    for i in 0usize..8 { push(&mut env,m.row[i])?; push(&mut env,r.row[i])?; }
+    push(&mut env,m.lengths[0])?;
+    push(&mut env,count)?;
+    let one = literal(&mut t,1,1)?;
+    let zeros = literal(&mut t,0,128)?;
+    let limit = pair(&mut t,b"concat",one,zeros)?;
+    push(&mut env,m.limit)?;
+    push(&mut env,limit)?;
+    Some(env)
+}
+
+// The names that every group of claims may use.
+fn vocabulary(w: &mut Walk, r: &Rules, m: &Model, env: &[usize]) -> Option<Vec<usize>> uses alloc {
+    if w.lengths.len() == 0 { return None; }
+    let count = w.lengths[0];
+    let mut out: Vec<usize> = vec_new();
+    stands(&mut w.p.s.terms,&mut out,b"valid",w.valid)?;
+    stands(&mut w.p.s.terms,&mut out,b"length",count)?;
+    stands(&mut w.p.s.terms,&mut out,b"cursor",w.row)?;
+    let room = placed(&mut w.p.s.terms,m.room,&env)?;
+    stands(&mut w.p.s.terms,&mut out,b"room",room)?;
+    stand_all(&mut w.p.s.terms,&mut out,b"opening",&r.opening)?;
+    stand_all(&mut w.p.s.terms,&mut out,b"row",&r.row)?;
+    stand_all(&mut w.p.s.terms,&mut out,b"live",&r.live)?;
+    stand_all(&mut w.p.s.terms,&mut out,b"post",&r.post)?;
+    let accepted = publish(&mut w.p.s.terms,&m,r.live,w.row)?;
+    let every = publish(&mut w.p.s.terms,&m,r.post,count)?;
+    for i in 0usize..12 {
+        let a = placed(&mut w.p.s.terms,accepted[i],&env)?;
+        let name = labeled(b"published",i)?;
+        stands(&mut w.p.s.terms,&mut out,&name,a)?;
+    }
+    for i in 0usize..12 {
+        let a = placed(&mut w.p.s.terms,every[i],&env)?;
+        let name = labeled(b"merged",i)?;
+        stands(&mut w.p.s.terms,&mut out,&name,a)?;
+    }
+    Some(out)
+}
+
+fn lookup(t: &Terms, names: &[usize], name: &[u8]) -> Option<usize> {
+    let a = solver_terms::named(&t,&name)?;
+    for i in 0usize..names.len()/2 {
+        if 2*i+1 < names.len() { if names[2*i] == a { return Some(names[2*i+1]); } }
+    }
+    None
+}
+
+// Where the rows of one list start: the size before it is appended.
+fn initial(t: &Terms, r: &mut Rules, names: &[usize], doc: &[u8], at: usize) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,at)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 3 { return None; }
+        let pc = small(&doc,row[0])?;
+        let keys = array_offsets(&doc,row[1])?;
+        let values = array_offsets(&doc,row[2])?;
+        if keys.len() != values.len() { return None; }
+        for k in 0usize..keys.len() {
+            if k >= keys.len() || k >= values.len() { return None; }
+            let key = place(&doc,keys[k])?;
+            let name = string(&doc,values[k])?;
+            let value = lookup(&t,&names,&name)?;
+            push(&mut r.starts,pc)?;
+            push(&mut r.starts,key)?;
+            push(&mut r.starts,value)?;
+        }
+    }
+    Some(())
+}
+
+fn carry(w: &mut Walk, r: &mut Rules, names: &[usize], doc: &[u8], at: usize) -> Option<()> uses alloc,io {
+    let row = array_offsets(&doc,at)?;
+    if row.len() != 2 { return None; }
+    let x = variable(&mut w.p.s.terms,b"x",64)?;
+    let y = variable(&mut w.p.s.terms,b"y",64)?;
+    let text = string(&doc,row[0])?;
+    let mut found: Vec<usize> = vec_new();
+    let own = [x,x];
+    let count = assertions(&mut w.p.s.terms,&text,&own,&mut found)?;
+    if count != 1 || found.len() != 1 { return None; }
+    let identity = found[0];
+    let other = unary(&mut w.p.s.terms,b"not",identity)?;
+    let claims = [other];
+    let verdict = decide(&mut w.p.s,&claims,30000)?;
+    if !is(&w.p.s.terms,identity,b"=") || verdict != 0 {
+        let bad = refuse(&mut w.p,b"unproved scalar carry identity")?;
+        return None;
+    }
+    let left = argument(&w.p.s.terms,identity,0)?;
+    let bits = width(&w.p.s.terms,left)?;
+    push(&mut r.widths,bits)?;
+    let places = array_offsets(&doc,row[1])?;
+    for i in 0usize..places.len() {
+        if i >= places.len() { return None; }
+        let pair_at = array_offsets(&doc,places[i])?;
+        if pair_at.len() != 2 { return None; }
+        let terms_at = array_offsets(&doc,pair_at[0])?;
+        let mut sum = 0usize;
+        for k in 0usize..terms_at.len() {
+            if k >= terms_at.len() { return None; }
+            let name = string(&doc,terms_at[k])?;
+            let a = lookup(&w.p.s.terms,&names,&name)?;
+            if k == 0 { sum = a; } else { sum = pair(&mut w.p.s.terms,b"bvadd",sum,a)?; }
+        }
+        if terms_at.len() == 0 || pair_at.len() != 2 { return None; }
+        let name = string(&doc,pair_at[1])?;
+        let b = lookup(&w.p.s.terms,&names,&name)?;
+        let env = [x,sum,y,b];
+        let instance = placed(&mut w.p.s.terms,identity,&env)?;
+        push(&mut r.lemmas,instance)?;
+    }
+    Some(())
+}
+
+fn mode_of(text: &[u8]) -> usize {
+    if equal(&text,b"direct") { 1 } else if equal(&text,b"carry") { 2 } else if equal(&text,b"split") { 3 } else { 0 }
+}
+
+// A row of sites has the root, the end, the completion, the mode and the
+// first place and claim with their numbers.
+fn rule(w: &mut Walk, r: &mut Rules, names: &[usize], doc: &[u8], at: usize) -> Option<()> uses alloc {
+    let row = array_offsets(&doc,at)?;
+    if row.len() != 6 { return None; }
+    let root = small(&doc,row[0])?;
+    let last = signed(&doc,row[1])?;
+    if last < -1 || last > 65536 { return None; }
+    let merged = boolean(&doc,row[2])?;
+    let keys = array_offsets(&doc,row[3])?;
+    let first = r.names.len();
+    for k in 0usize..keys.len() {
+        if k >= keys.len() { return None; }
+        let key = place(&doc,keys[k])?;
+        push(&mut r.names,key)?;
+        let name = labeled(b"slot",k)?;
+        let slot = variable(&mut w.p.s.terms,&name,64)?;
+    }
+    let count = variable(&mut w.p.s.terms,b"count",64)?;
+    let status = variable(&mut w.p.s.terms,b"status",64)?;
+    if row.len() != 6 { return None; }
+    let text = string(&doc,row[4])?;
+    let start = r.cuts.len();
+    let mut parsed: Vec<usize> = vec_new();
+    let found = assertions(&mut w.p.s.terms,&text,&names,&mut parsed)?;
+    if found < keys.len() {
+        let bad = refuse(&mut w.p,b"missing result claims")?;
+        return None;
+    }
+    for i in 0usize..parsed.len() {
+        if i >= parsed.len() { return None; }
+        push(&mut r.cuts,parsed[i])?;
+    }
+    if row.len() != 6 { return None; }
+    let label = string(&doc,row[5])?;
+    let mode = mode_of(&label);
+    if mode == 0 {
+        let bad = refuse(&mut w.p,b"unknown result rule")?;
+        return None;
+    }
+    push(&mut r.sites,root)?;
+    let end = if last < 0 { NONE } else { last as usize };
+    let completed = if merged { 1usize } else { 0 };
+    push(&mut r.sites,end)?;
+    push(&mut r.sites,completed)?;
+    push(&mut r.sites,mode)?;
+    push(&mut r.sites,first)?;
+    push(&mut r.sites,keys.len())?;
+    push(&mut r.sites,start)?;
+    push(&mut r.sites,found)
+}
+
+fn divisions(w: &mut Walk, r: &mut Rules, names: &[usize], doc: &[u8], at: usize) -> Option<()> uses alloc {
+    let cases = array_offsets(&doc,at)?;
+    if cases.len() != 2 { return None; }
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let parts = array_offsets(&doc,cases[i])?;
+        if parts.len() != 2 { return None; }
+        for k in 0usize..parts.len() {
+            if k >= parts.len() { return None; }
+            let one = array_offsets(&doc,parts[k])?;
+            if one.len() != 2 { return None; }
+            let name = string(&doc,one[0])?;
+            let a = lookup(&w.p.s.terms,&names,&name)?;
+            let bits = width(&w.p.s.terms,a)?;
+            let n = unsigned(&doc,one[1])?;
+            let b = literal(&mut w.p.s.terms,n,bits)?;
+            push(&mut r.splits,a)?;
+            push(&mut r.splits,b)?;
+        }
+    }
+    Some(())
+}
+
+// Add the outcome of one row to the names, for the claims of a loop.
+fn stepped(w: &mut Walk, r: &Rules, m: &Model, env: &[usize], names: &[usize], root: usize) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..names.len() { push(&mut out,names[i])?; }
+    if root == 0 { return Some(out); }
+    let next = row_step(&mut w.p.s.terms,&m,r.live,root == r.checked)?;
+    let code = placed(&mut w.p.s.terms,next[0],&env)?;
+    stands(&mut w.p.s.terms,&mut out,b"code",code)?;
+    for i in 0usize..12 {
+        let a = placed(&mut w.p.s.terms,next[i+1],&env)?;
+        let name = labeled(b"advanced",i)?;
+        stands(&mut w.p.s.terms,&mut out,&name,a)?;
+    }
+    Some(out)
+}
+
+// The claims of one root, whose names include the outcome of its row.
+fn rules_from(w: &mut Walk, r: &mut Rules, m: &Model, env: &[usize], names: &[usize], doc: &[u8], root: usize) -> Option<()> uses alloc {
+    let keys = index(&doc,0)?;
+    let claims_at = get(&keys,b"claims")?;
+    let rows = array_offsets(&doc,claims_at)?;
+    let words = stepped(&mut w,&r,&m,&env,&names,root)?;
+    if root == r.checked { r.code = lookup(&w.p.s.terms,&words,b"code")?; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() == 0 { return None; }
+        let from = small(&doc,row[0])?;
+        if from == root { rule(&mut w,&mut r,&words,&doc,rows[i])?; }
+    }
+    Some(())
+}
+
+pub fn read_rules(w: &mut Walk, r: &mut Rules, plan: &[u8]) -> Option<()> {
+    if plan.len() == 0 { return None; }
+    let doc = std::json_text::compact(&plan)?;
+    let keys = index(&doc,0)?;
+    let join_at = get(&keys,b"join")?;
+    r.join = small(&doc,join_at)?;
+    let checked_at = get(&keys,b"checked")?;
+    r.checked = small(&doc,checked_at)?;
+    let mixed_at = get(&keys,b"mixed")?;
+    r.mixed = small(&doc,mixed_at)?;
+    let regular_at = get(&keys,b"regular")?;
+    r.regular = small(&doc,regular_at)?;
+    let m = model(&mut w.p.s.terms)?;
+    let opening = limbs(&mut w.p)?;
+    let live = limbs(&mut w.p)?;
+    let post = limbs(&mut w.p)?;
+    r.opening = opening.a;
+    r.live = live.a;
+    r.post = post.a;
+    let mut row = [0usize;8];
+    for i in 0usize..8 {
+        let bits = if i == 0 || i == 7 { 8usize } else { 64 };
+        let a = payload(&mut w.p,bits)?;
+        row[i] = a;
+    }
+    r.row = row;
+    if w.lengths.len() == 0 { return None; }
+    let count = w.lengths[0];
+    let env = bindings(&mut w.p.s.terms,&m,&r,count)?;
+    let names = vocabulary(&mut w,&r,&m,&env)?;
+    let initial_at = get(&keys,b"initial")?;
+    initial(&w.p.s.terms,&mut r,&names,&doc,initial_at)?;
+    let splits_at = get(&keys,b"splits")?;
+    divisions(&mut w,&mut r,&names,&doc,splits_at)?;
+    let carry_at = get(&keys,b"carry")?;
+    let identities = array_offsets(&doc,carry_at)?;
+    for i in 0usize..identities.len() {
+        if i >= identities.len() { return None; }
+        carry(&mut w,&mut r,&names,&doc,identities[i])?;
+    }
+    rules_from(&mut w,&mut r,&m,&env,&names,&doc,0)?;
+    let roots = [r.checked,r.mixed,r.regular];
+    for i in 0usize..3 { rules_from(&mut w,&mut r,&m,&env,&names,&doc,roots[i])?; }
+    if r.sites.len() != 128 { return None; }
+    r.active = true;
+    Some(())
+}
+
+fn read_place(p: &mut Prover, s: &State, key: usize) -> Option<usize> uses alloc,io {
+    if key < 31 { return held(&s,key); }
+    if key > 1023 { return None; }
+    load(&mut p,&s,(key as i64)-FRAME,8)
+}
+
+pub fn install(p: &mut Prover, r: &Rules, s: &mut State, pc: usize) -> Option<()> {
+    let mut count = 0usize;
+    for i in 0usize..r.starts.len()/3 {
+        if 3*i+2 >= r.starts.len() { return None; }
+        if r.starts[3*i] == pc {
+            let key = r.starts[3*i+1];
+            let value = r.starts[3*i+2];
+            if key < 31 { hold(&mut s,key,value)?; }
+            else if key < 1024 { store(&mut p,&mut s,(key as i64)-FRAME,value)?; }
+            else { return None; }
+            count = count +% 1;
+        }
+    }
+    if count == 0 || r.starts.len() == 0 { return None; }
+    Some(())
+}
+
+pub fn installed(p: &mut Prover, r: &Rules, s: &State, pc: usize) -> Option<bool> {
+    let mut same = false;
+    for i in 0usize..r.starts.len()/3 {
+        if 3*i+2 >= r.starts.len() { return None; }
+        if r.starts[3*i] == pc {
+            let value = read_place(&mut p,&s,r.starts[3*i+1])?;
+            if 3*i+2 >= r.starts.len() { return None; }
+            if value != r.starts[3*i+2] { return Some(false); }
+            same = true;
+        }
+    }
+    if r.starts.len() == 0 { return Some(false); }
+    Some(same)
+}
+
+fn site(r: &Rules, root: usize, end: usize, merged: bool) -> [usize;8] {
+    let mut out = [0usize;8];
+    for i in 0usize..r.sites.len()/8 {
+        let at = 8 *% i;
+        if at < r.sites.len() && r.sites.len()-at >= 8 {
+            if r.sites[at] == root && r.sites[at+1] == end && (r.sites[at+2] != 0) == merged {
+                for k in 0usize..8 { if at+k < r.sites.len() { out[k] = r.sites[at+k]; } }
+                return out;
+            }
+        }
+    }
+    out
+}
+
+fn verdict_text(w: &mut Walk, before: &[u8], root: usize, end: usize) -> Option<usize> uses alloc {
+    let mut out = writer();
+    put(&mut out,&before);
+    number(&mut out,root as u64);
+    put(&mut out,b"->");
+    if end == NONE { put(&mut out,b"-1"); } else { number(&mut out,end as u64); }
+    let text = finish(out)?;
+    refuse(&mut w.p,&text)
+}
+
+// One question. A counterexample and an open verdict are refusals.
+fn refuted(w: &mut Walk, claims: &[usize], root: usize, end: usize) -> Option<()> uses alloc,io {
+    if claims.len() == 0 { return None; }
+    let verdict = decide(&mut w.p.s,&claims,120000)?;
+    if verdict == 0 { return Some(()); }
+    if verdict == 1 {
+        let bad = verdict_text(&mut w,b"counterexample to scalar result ",root,end)?;
+        return None;
+    }
+    let open = verdict_text(&mut w,b"inconclusive scalar result ",root,end)?;
+    None
+}
+
+pub fn claimed(w: &mut Walk, r: &Rules, s: &State, route: [usize;2], claim: usize, mode: usize) -> Option<usize> {
+    if s.facts.len() > 65536 { return None; }
+    let other = unary(&mut w.p.s.terms,b"not",claim)?;
+    let mut bad: Vec<usize> = vec_new();
+    for i in 0usize..s.facts.len() { push(&mut bad,s.facts[i])?; }
+    push(&mut bad,other)?;
+    if mode != 3 {
+        // The proved identities relate the two spellings of a carry.
+        if mode == 2 { for i in 0usize..r.lemmas.len() { push(&mut bad,r.lemmas[i])?; } }
+        refuted(&mut w,&bad,route[0],route[1])?;
+        return Some(1);
+    }
+    if r.splits.len() != 8 { return None; }
+    let mut domains: Vec<usize> = vec_new();
+    for i in 0usize..2 {
+        if r.splits.len() != 8 { return None; }
+        let env = [r.splits[4*i],r.splits[4*i+1],r.splits[4*i+2],r.splits[4*i+3]];
+        let mut narrow: Vec<usize> = vec_new();
+        for k in 0usize..bad.len() {
+            if k >= bad.len() { return None; }
+            let a = placed(&mut w.p.s.terms,bad[k],&env)?;
+            push(&mut narrow,a)?;
+        }
+        refuted(&mut w,&narrow,route[0],route[1])?;
+        let first = pair(&mut w.p.s.terms,b"=",env[0],env[1])?;
+        let second = pair(&mut w.p.s.terms,b"=",env[2],env[3])?;
+        let both = pair(&mut w.p.s.terms,b"and",first,second)?;
+        push(&mut domains,both)?;
+    }
+    // Every row outside the two normalized cases.
+    let some = apply(&mut w.p.s.terms,b"or",&domains,0,0)?;
+    let outside = unary(&mut w.p.s.terms,b"not",some)?;
+    push(&mut bad,outside)?;
+    refuted(&mut w,&bad,route[0],route[1])?;
+    Some(3)
+}
+
+pub fn equate(w: &mut Walk, r: &Rules, s: &State, root: usize, end: usize, merged: bool) -> Option<usize> {
+    let found = site(&r,root,end,merged && end == NONE);
+    if found[3] == 0 {
+        let bad = verdict_text(&mut w,b"missing result claims for ",root,end)?;
+        return None;
+    }
+    let mut env: Vec<usize> = vec_new();
+    for k in 0usize..found[5] {
+        let at = found[4] +% k;
+        if at >= r.names.len() { return None; }
+        let value = read_place(&mut w.p,&s,r.names[at])?;
+        let name = labeled(b"slot",k)?;
+        stands(&mut w.p.s.terms,&mut env,&name,value)?;
+    }
+    if end == NONE {
+        let count = held(&s,0)?;
+        stands(&mut w.p.s.terms,&mut env,b"count",count)?;
+        let status = held(&s,1)?;
+        stands(&mut w.p.s.terms,&mut env,b"status",status)?;
+    }
+    let mut parts: Vec<usize> = vec_new();
+    for k in 0usize..found[7] {
+        let at = found[6] +% k;
+        if at >= r.cuts.len() { return None; }
+        let a = placed(&mut w.p.s.terms,r.cuts[at],&env)?;
+        push(&mut parts,a)?;
+    }
+    let claim = apply(&mut w.p.s.terms,b"and",&parts,0,0)?;
+    claimed(&mut w,&r,&s,[root,end],claim,found[3])
+}
+
+// The mode of the claims between two cuts.
+pub fn mode(r: &Rules, root: usize, end: usize) -> usize {
+    let found = site(&r,root,end,false);
+    if found[3] > 3 { 0 } else { found[3] }
+}
