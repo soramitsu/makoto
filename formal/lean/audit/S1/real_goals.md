@@ -2069,8 +2069,9 @@ test](HostFlowDynamicEchoCheck.lean) adds 13 entries with legal
 argument examples. [Its classification](HostFlowDynamicEcho.lean)
 excludes the two uninhabited worker entries on this machine and
 the listener, which stops at the mutex constructor. The combined
-result covers 71 distinct bodies. The shared execution proof for
-Echo slots 7, 10 and 14 is separate.
+result covers 71 distinct bodies. Echo slots 7, 10 and 14 have
+separate prefix and handoff proofs. Full execution safety for
+those bodies remains open.
 
 ## Static preparation of Windows host calls
 
@@ -4665,6 +4666,37 @@ every reached state. [The receipt theorem](HostMixedLocalReceipt.lean)
 uses these local obligations on the renewed driver. It retains
 the missing setups and unmatched inputs. Constructing that
 specification for every launch remains open.
+
+[The first spawn](HostMixedLocalFork.lean) allows separate task
+specifications for the two actual replies. When admitted, the
+new task has identifier two. [The scheduler proof](HostMixedLocalBranches.lean)
+rules out a new allocation query at the offer. [The admission
+rule](HostMixedLocalActivated.lean) extends an invariant for the
+converted listener and activated worker to include both entry
+frames, in either order. [The refusal proof](HostMixedLocalRejected.lean)
+checks all three forced transitions up to the next copy. The
+[retry rule](HostMixedLocalRenew.lean) starts its invariant there
+with the original mutex and a counter of one. [The receipt
+rule](HostMixedLocalResume.lean) retains the full continuation
+obligation if any preparation or budget check fails. The task
+specifications still have to be supplied.
+
+[The port reader](HostMixedReaderEntry.lean) transfers the
+standalone totality proof to the saved listener frame at parent
+depth three or greater. This covers arbitrary admitted host
+replies, including rejected environment reads. A short clock
+gives the original limit. Otherwise [the remaining obligation](HostMixedReaderListener.lean)
+uses the actual U16 result, world, tape and caller continuation.
+Depth two retains the earlier entry check.
+
+[The shared worker](HostWorkerSharedProgram.lean) uses the checked
+closure and shared arguments at slots 14 and 7. With a positive I64
+socket, waiter zero or one and the installed pair of handles,
+22 ticks and two frames suffice to reach the first receive
+from a supplied capture. [The two outcomes](HostWorkerSharedPrefix.lean)
+enter the frame loop on a positive count, or close and request
+the atomic increment otherwise. The scheduler applies it. This prefix alone establishes
+neither reachability from every parent nor whole worker safety.
 
 ### Rules v1 inventory and execution
 

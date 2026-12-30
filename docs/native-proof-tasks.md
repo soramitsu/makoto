@@ -37928,8 +37928,40 @@ allocation queries. [The receipt result](../formal/lean/audit/S1/HostMixedLocalR
 still requires this invariant at every successful setup, safety
 of the remaining unprepared inputs and the [unrecognized entry cases](../formal/lean/audit/S1/HostMixedPrefixAdaptive.lean).
 
-The kernel replay checked 8,763 declarations and 2,233 named conclusions
-in 667 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+Run the focused listener and worker checks on the same decoded
+program.
+
+```sh
+export LEAN_PATH=/tmp/s1-task-levels
+for name in HostMixedReaderProbe HostMixedLocalProbe HostWorkerSharedProbe; do
+  lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+    "$audit/$name.lean" /tmp/s1-task/inputs/echo.json || exit 1
+done
+```
+
+* [The port reader](../formal/lean/audit/S1/HostMixedReaderEntry.lean)
+  covers every admitted input tape at depth three or more under
+  the checked layout. The probe checked eight replies at two depths,
+  32 clock cuts and 32 resumed executions, including eight exits
+  and eight handoffs. Four changes were refused.
+* [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
+  offers a reduction to two local task specifications. One starts
+  at tick 83 after refusal and failure accounting. The other uses
+  the converted parent and activated worker. The probe checked
+  two refusals and four admitted schedules. It rejected three
+  short budgets and four unissued selections. The specifications
+  are still obligations, as are unrecognized setups.
+* [Worker entry](../formal/lean/audit/S1/HostWorkerSharedProgram.lean)
+  constructs a shared closure with a positive I64 socket, waiter
+  zero or one and the installed cell pair. With at least 22 ticks
+  and two frames, it covers the first receive for every host tape.
+  The probe checked 48 cases across three sockets, two waiters,
+  four receive results and two budgets. It refused early steps,
+  missing handles and invalid captures. Connecting arbitrary
+  launches and the remaining worker loop is still open.
+
+The kernel replay checked 8,974 declarations and 2,290 named conclusions
+in 686 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
