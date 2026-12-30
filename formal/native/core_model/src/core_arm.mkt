@@ -1,0 +1,1254 @@
+// Decode and symbolically execute a bounded fragment of little-endian AArch64.
+use core_value::nothing;
+use core_value::term;
+use core_value::marked;
+use core_value::pointer;
+use core_value::refuse;
+use core_value::refusal;
+use core_value::item;
+use core_value::contents;
+use core_value::load;
+use core_value::store;
+use core_value::fresh;
+use core_value::apply;
+use core_value::concat;
+use core_value::join_bytes;
+use core_value::extract;
+use core_value::truth;
+use core_value::both;
+use core_value::either;
+use core_value::is_number;
+use core_state::state;
+use core_state::pending;
+use core_state::suspend;
+use core_state::take_up;
+use core_state::peek;
+use core_state::place;
+use core_state::get;
+use core_state::put;
+use core_state::stack_read;
+use core_state::slot_store;
+use core_state::stack_step;
+use core_layout::native;
+use core_calls::invoke;
+use word_terms::num;
+use word_terms::boolean;
+use word_terms::op;
+use word_terms::inv;
+use word_terms::choose;
+use word_terms::resize;
+use word_terms::extend;
+use word_terms::var;
+use std::bit_fields::sign_extend;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_index::compare;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+pub fn machine(m: &mut Model, code: &[u8], address: u64, start: State, domain: Word) -> Option<Machine> {
+    if code.len()%4 != 0 {
+        refuse(&mut m,b"unaligned instruction stream");
+        return None;
+    }
+    let mut words: Vec<u32> = vec_new();
+    let mut counts: Vec<u32> = vec_new();
+    let mut i = 0usize;
+    while i < code.len() decreases code.len()-i {
+        if code.len()-i < 4 { return None; }
+        let w = code[i] as u32 | (code[i+1] as u32) << 8 | (code[i+2] as u32) << 16 | (code[i+3] as u32) << 24;
+        let room = vec_try_reserve(&mut words,1);
+        let more = vec_try_reserve(&mut counts,1);
+        if !room || !more { return None; }
+        vec_push(&mut words,w);
+        vec_push(&mut counts,0);
+        i = i+4;
+    }
+    let mut s = start;
+    let f0 = arbitrary(&mut m,b"flag",0,b"")?;
+    let f1 = arbitrary(&mut m,b"flag",1,b"")?;
+    let f2 = arbitrary(&mut m,b"flag",2,b"")?;
+    let f3 = arbitrary(&mut m,b"flag",3,b"")?;
+    s.flow.negative = f0;
+    s.flow.zero = f1;
+    s.flow.carry = f2;
+    s.flow.overflow = f3;
+    s.flow.guard = domain;
+    s.flow.pc = 0;
+    s.flow.paired = 0;
+    s.counts = counts;
+    Some(Machine { words:words,address:address,state:s,running:true,pending:pending(),rejected:vec_new(),stores:vec_new(),visits:vec_new() })
+}
+
+fn arbitrary(m: &mut Model, prefix: &[u8], n: u64, suffix: &[u8]) -> Option<Word> uses alloc {
+    let bit = fresh(&mut m,&prefix,n,&suffix,1)?;
+    let w = truth(&mut m,bit)?;
+    Some(w)
+}
+
+pub fn skip(x: &mut Machine) { x.state.flow.pc = x.state.flow.pc +% 1; }
+
+pub fn leave(x: &mut Machine) { x.running = false; }
+
+pub fn note(x: &mut Machine, text: &[u8]) -> Option<()> {
+    let mut at = 0usize;
+    while at < x.rejected.len() decreases x.rejected.len()-at {
+        if equal(&x.rejected[at],&text) { return Some(()); }
+        if compare(&x.rejected[at],&text) > 0 { break; }
+        at = at+1;
+    }
+    let row = copy(&text)?;
+    let room = vec_try_reserve(&mut x.rejected,1);
+    if !room { return None; }
+    let mut carry = row;
+    while at < x.rejected.len() decreases x.rejected.len()-at {
+        carry = mem_replace(&mut x.rejected[at],carry);
+        at = at+1;
+    }
+    vec_push(&mut x.rejected,carry);
+    Some(())
+}
+
+pub fn reject(m: &mut Model, x: &mut Machine) -> Option<()> {
+    if m.reason.len() == 0 { return None; }
+    let text = refusal(&mut m);
+    note(&mut x,&text)?;
+    x.running = false;
+    Some(())
+}
+
+pub fn next(m: &mut Model, x: &mut Machine) -> Option<Event> {
+    let mut left = usize::MAX;
+    while left > 0 decreases left {
+        left = left-1;
+        if !x.running {
+            let any = take_up(&mut x.pending,&mut x.state)?;
+            if !any { return Some(Event::Done); }
+            let not = inv(&mut m.terms,x.state.flow.take)?;
+            let prior = x.state.flow.guard;
+            let guard = both(&mut m,prior,not)?;
+            x.state.flow.guard = guard;
+            x.state.flow.pc = x.state.flow.pc +% 1;
+            x.running = true;
+        }
+        if is_number(x.state.flow.guard,0) {
+            x.running = false;
+        } else {
+            let pc = x.state.flow.pc;
+            if pc < 0 || pc as u64 >= x.words.len() as u64 {
+                refuse(&mut m,b"branch or fallthrough outside function");
+                reject(&mut m,&mut x)?;
+            } else {
+                let i = pc as usize;
+                if i >= x.words.len() || i >= x.state.counts.len() { return None; }
+                x.state.counts[i] = x.state.counts[i] +% 1;
+                if x.state.counts[i] > 11 {
+                    refuse(&mut m,b"machine loop bound");
+                    reject(&mut m,&mut x)?;
+                } else {
+                    let w = x.words[i];
+                    let nested = x.state.flow.paired != 0;
+                    if w == 0xd65f03c0 {
+                        if !nested && !x.state.flow.framed { return Some(Event::Return); }
+                        refuse(&mut m,b"unrestored frame");
+                        reject(&mut m,&mut x)?;
+                    } else if nested && (w & 0xffc003ff) == 0xd10003ff {
+                        refuse(&mut m,b"stack frame nested in saved FP/LR pair");
+                        reject(&mut m,&mut x)?;
+                    } else {
+                        return Some(Event::Fetch(w));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn resume(m: &mut Model, x: &mut Machine, condition: Word, invocation: u64) -> Option<()> {
+    let prior = x.state.flow.guard;
+    let guard = both(&mut m,prior,condition)?;
+    x.state.flow.guard = guard;
+    let f0 = call_flag(&mut m,invocation,0)?;
+    let f1 = call_flag(&mut m,invocation,1)?;
+    let f2 = call_flag(&mut m,invocation,2)?;
+    let f3 = call_flag(&mut m,invocation,3)?;
+    x.state.flow.negative = f0;
+    x.state.flow.zero = f1;
+    x.state.flow.carry = f2;
+    x.state.flow.overflow = f3;
+    x.state.flow.pc = x.state.flow.pc +% 1;
+    Some(())
+}
+
+fn call_flag(m: &mut Model, invocation: u64, j: u64) -> Option<Word> uses alloc {
+    let mut key = writer();
+    std::byte_writer::put(&mut key,b"flag");
+    number(&mut key,j);
+    let suffix = finish(key)?;
+    let w = arbitrary(&mut m,b"call",invocation,&suffix)?;
+    Some(w)
+}
+
+fn below(n: u32) -> u128
+    ensures n == 0 ==> result == 0
+{ if n >= 128 { u128::MAX } else { (1u128 <<% n) -% 1 } }
+
+fn logical_mask(m: &mut Model, bits: u32, n: u32, r: u32, s: u32) -> Option<u128> uses alloc {
+    let probe = (n <<% 6) | ((!s) & 63);
+    let mut length = 0u32;
+    if probe >= 64 { length = 6; }
+    else if probe >= 32 { length = 5; }
+    else if probe >= 16 { length = 4; }
+    else if probe >= 8 { length = 3; }
+    else if probe >= 4 { length = 2; }
+    else if probe >= 2 { length = 1; }
+    if length < 1 || (bits == 32 && n != 0) {
+        refuse(&mut m,b"reserved logical immediate");
+        return None;
+    }
+    let elem = 1u32 <<% length;
+    let levels = elem -% 1;
+    if (s & levels) == levels {
+        refuse(&mut m,b"reserved all-ones logical immediate");
+        return None;
+    }
+    let ones = below((s & levels) +% 1);
+    let rot = r & levels;
+    if rot > 63 || elem > 64 || rot > elem { return None; }
+    let pattern = ((ones >> rot) | (ones <<% (elem-rot))) & below(elem);
+    let mut mask = 0u128;
+    let mut at = 0u32;
+    while at < 64 decreases 64-at {
+        if at < bits { mask = mask | (pattern <<% at); }
+        let after = at +% elem;
+        if after <= at { return None; }
+        at = after;
+    }
+    Some(mask)
+}
+
+#[derive(Copy)]
+struct Compared {
+    out: Word,
+    negative: Word,
+    zero: Word,
+    carry: Word,
+    overflow: Word,
+}
+
+fn sign(m: &mut Model, a: Word) -> Option<Word> uses alloc {
+    let w = apply(&mut m,b"BitVec.msb ",a,0)?;
+    Some(w)
+}
+
+fn add_or_sub(m: &mut Model, a: Word, b: Word, sub: bool) -> Option<Word> uses alloc {
+    if sub {
+        let w = op(&mut m.terms,a,b"-",b)?;
+        return Some(w);
+    }
+    let w = op(&mut m.terms,a,b"+",b)?;
+    Some(w)
+}
+
+fn compared(m: &mut Model, a: Word, b: Word, sub: bool) -> Option<Compared> uses alloc {
+    let out = add_or_sub(&mut m,a,b,sub)?;
+    let n = sign(&mut m,out)?;
+    let mut z = n;
+    let mut c = n;
+    if sub {
+        z = op(&mut m.terms,a,b"==",b)?;
+        c = op(&mut m.terms,a,b">=",b)?;
+    } else {
+        z = op(&mut m.terms,out,b"==",num(0,a.width))?;
+        c = op(&mut m.terms,out,b"<",a)?;
+    }
+    let sa = sign(&mut m,a)?;
+    let sb = sign(&mut m,b)?;
+    let mut first = sa;
+    if sub { first = op(&mut m.terms,sa,b"!=",sb)?; } else { first = op(&mut m.terms,sa,b"==",sb)?; }
+    let second = op(&mut m.terms,sa,b"!=",n)?;
+    let v = both(&mut m,first,second)?;
+    Some(Compared { out:out,negative:n,zero:z,carry:c,overflow:v })
+}
+
+fn condition(m: &mut Model, s: &State, c: u32) -> Option<Word> uses alloc {
+    // Every condition is formed, as the numbering of the terms expects.
+    let not = inv(&mut m.terms,s.flow.zero)?;
+    let hi = both(&mut m,s.flow.carry,not)?;
+    let ge = op(&mut m.terms,s.flow.negative,b"==",s.flow.overflow)?;
+    let gt = both(&mut m,not,ge)?;
+    let k = (c >> 1) & 7;
+    let mut p = boolean(true);
+    if k == 0 { p = s.flow.zero; }
+    else if k == 1 { p = s.flow.carry; }
+    else if k == 2 { p = s.flow.negative; }
+    else if k == 3 { p = s.flow.overflow; }
+    else if k == 4 { p = hi; }
+    else if k == 5 { p = ge; }
+    else if k == 6 { p = gt; }
+    if (c & 1) != 0 && c != 15 { p = inv(&mut m.terms,p)?; }
+    Some(p)
+}
+
+fn shift(m: &mut Model, a: Word, kind: u32, amount: u32) -> Option<Word> uses alloc {
+    if kind > 1 || amount >= a.width {
+        refuse(&mut m,b"unsupported or reserved shifted operand");
+        return None;
+    }
+    if amount == 0 { return Some(a); }
+    if kind == 0 {
+        let w = op(&mut m.terms,a,b"<<<",num(amount as u128,a.width))?;
+        return Some(w);
+    }
+    let w = op(&mut m.terms,a,b">>>",num(amount as u128,a.width))?;
+    Some(w)
+}
+
+fn masked(m: &mut Model, a: Word, mask: u128, bits: u32) -> Option<Word> uses alloc {
+    let w = op(&mut m.terms,a,b"&&&",num(mask,bits))?;
+    Some(w)
+}
+
+fn extent(m: &Model, s: &State) -> Option<Word> {
+    let b = contents(&m,s.flow.buffer)?;
+    Some(b.length)
+}
+
+fn restrict(m: &mut Model, s: &mut State, claim: Word) -> Option<()> uses alloc {
+    let prior = s.flow.guard;
+    let guard = both(&mut m,prior,claim)?;
+    s.flow.guard = guard;
+    Some(())
+}
+
+fn inside(m: &mut Model, s: &mut State, index: Word) -> Option<()> uses alloc {
+    let length = extent(&m,&s)?;
+    let low = op(&mut m.terms,index,b"<",length)?;
+    restrict(&mut m,&mut s,low)?;
+    Some(())
+}
+
+fn byte_at(m: &mut Model, s: &State, index: Word) -> Option<Word> uses alloc {
+    let w = load(&mut m,s.flow.buffer,index)?;
+    Some(w)
+}
+
+fn write_byte(m: &mut Model, s: &mut State, index: Word, byte: Word) -> Option<()> uses alloc {
+    let next = store(&mut m,s.flow.buffer,index,byte)?;
+    s.flow.buffer = next;
+    Some(())
+}
+
+// One scalar field of an indirect read-only aggregate.
+fn field_load(m: &mut Model, s: &State, rn: usize, off: u64, size: u32) -> Option<Word> uses alloc {
+    let v = peek(&s,rn);
+    let mut found = nothing();
+    if v.tag == 7 {
+        for i in 0usize..v.len {
+            let x = item(&m,v.at +% i as u64)?;
+            if x.tag == 1 && x.at == off { found = x; }
+        }
+    }
+    if found.tag == 0 {
+        refuse(&mut m,b"unmapped memory read");
+        return None;
+    }
+    let least = if found.word.width < 8 { 8 } else { found.word.width };
+    if size != least {
+        refuse(&mut m,b"cross-field or partial-field read");
+        return None;
+    }
+    let w = resize(&mut m.terms,found.word,size)?;
+    Some(w)
+}
+
+fn log_store(m: &Model, x: &mut Machine, index: Word, n: u64) -> Option<()> uses alloc {
+    let length = extent(&m,&x.state)?;
+    let row = Store { address:x.address +% ((x.state.flow.pc as% u64) *% 4),guard:x.state.flow.guard,index:index,count:n,capacity:length };
+    let room = vec_try_reserve(&mut x.stores,1);
+    if !room { return None; }
+    vec_push(&mut x.stores,row);
+    Some(())
+}
+
+fn constant(k: &Constants, address: u64, j: usize) -> Option<u64> {
+    // The whole window of 16 words has to lie in the segment.
+    if address < k.address || k.bytes.len() < 128 { return None; }
+    let at = address-k.address;
+    if at > (k.bytes.len()-128) as u64 || j >= 16 { return None; }
+    let mut n = 0u64;
+    let base = at as usize +% 8 *% j;
+    for i in 0usize..8usize {
+        let p = base +% i;
+        if p >= k.bytes.len() { return None; }
+        n = n | (k.bytes[p] as u64) <<% (8*(i as u32));
+    }
+    Some(n)
+}
+
+fn displacement(w: u32, start: u32, bits: u32) -> Option<i64> {
+    if start > 31 || bits < 1 || bits > 26 { return None; }
+    sign_extend((w >> start) as u64 & (below(bits) as% u64),bits)
+}
+
+// NEON forms used by the emitted copies and the two-lane selects.
+fn vector(m: &mut Model, s: &mut State, w: u32) -> Option<bool> uses alloc {
+    if w == 0x3cc083e0 && s.flow.framed {
+        s.flow.data = nothing();
+        s.flow.size = nothing();
+        let v = stack_read(&mut m,&s,8,128)?;
+        s.flow.wide = v;
+        return Some(true);
+    }
+    if w == 0x0e040d01 {
+        let lane = get(&mut m,&mut s,8,32)?;
+        let pair = concat(&mut m,lane,lane)?;
+        let all = resize(&mut m.terms,pair,128)?;
+        s.flow.lanes = term(all);
+        return Some(true);
+    }
+    if (w == 0x2f20a421 || w == 0x4f7f5421 || w == 0x4ee0a821) && s.flow.lanes.tag != 0 {
+        let bits = if w == 0x2f20a421 { 32u32 } else { 64u32 };
+        let mut low = s.flow.lanes.word;
+        let mut high = low;
+        for j in 0u32..2u32 {
+            let v = extract(&mut m,s.flow.lanes.word,bits *% j,bits)?;
+            let mut lane = v;
+            if w == 0x2f20a421 {
+                lane = resize(&mut m.terms,v,64)?;
+            } else if w == 0x4f7f5421 {
+                lane = op(&mut m.terms,v,b"<<<",num(63,64))?;
+            } else {
+                let top = sign(&mut m,v)?;
+                lane = choose(&mut m.terms,top,num(0xffffffffffffffff,64),num(0,64))?;
+            }
+            if j == 0 { low = lane; } else { high = lane; }
+        }
+        let both_lanes = concat(&mut m,high,low)?;
+        s.flow.lanes = term(both_lanes);
+        return Some(true);
+    }
+    if w == 0x4e201c20 && s.flow.lanes.tag != 0 && s.flow.wide.tag != 0 {
+        let v = op(&mut m.terms,s.flow.lanes.word,b"&&&",s.flow.wide.word)?;
+        s.flow.wide = term(v);
+        return Some(true);
+    }
+    if w == 0x3c808260 && s.flow.wide.tag != 0 {
+        let v = s.flow.wide.word;
+        slot_store(&mut m,&mut s,19,8,v)?;
+        return Some(true);
+    }
+    if w == 0x6f00e400 {
+        s.flow.data = nothing();
+        s.flow.size = nothing();
+        s.flow.wide = term(num(0,128));
+        return Some(true);
+    }
+    if (w & 0xffc07fff) == 0xad000100 && s.flow.wide.tag != 0 {
+        let off = displacement(w,15,7)? *% 16;
+        let v = s.flow.wide.word;
+        slot_store(&mut m,&mut s,8,off,v)?;
+        slot_store(&mut m,&mut s,8,off +% 16,v)?;
+        return Some(true);
+    }
+    Some(false)
+}
+
+fn insert_bits(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()> uses alloc {
+    let r = (w >> 16) & 63;
+    let e = (w >> 10) & 63;
+    if r >= bits || e >= bits {
+        refuse(&mut m,b"reserved bitfield insertion");
+        return None;
+    }
+    let source = get(&mut m,&mut s,((w >> 5) & 31) as usize,bits)?;
+    let mut mask = 0u128;
+    let mut a = source;
+    if r <= e {
+        mask = below(e -% r +% 1);
+        a = shift(&mut m,source,1,r)?;
+    } else {
+        let lsb = bits -% r;
+        if lsb > 63 { return None; }
+        mask = below(e +% 1) <<% lsb;
+        a = shift(&mut m,source,0,lsb)?;
+    }
+    let field = masked(&mut m,a,mask,bits)?;
+    let kept = get(&mut m,&mut s,(w & 31) as usize,bits)?;
+    let rest = masked(&mut m,kept,!mask,bits)?;
+    let out = op(&mut m.terms,field,b"|||",rest)?;
+    put(&mut m,&mut s,(w & 31) as usize,out)?;
+    Some(())
+}
+
+fn branch(m: &mut Model, x: &mut Machine, target: i64, take: Word) -> Option<()> uses alloc {
+    let prior = x.state.flow.guard;
+    let guard = both(&mut m,prior,take)?;
+    x.state.flow.take = take;
+    suspend(&mut x.pending,&x.state)?;
+    x.state.flow.guard = guard;
+    x.state.flow.pc = target;
+    Some(())
+}
+
+fn table_load(m: &mut Model, s: &mut State, k: &Constants, address: u64, rd: usize, rm: usize) -> Option<()> uses alloc {
+    // Accept only this bounded table window. The return-coverage theorem
+    // proves inputs indexing beyond it unreachable.
+    let first = constant(&k,address,0)?;
+    let index = get(&mut m,&mut s,rm,64)?;
+    let low = op(&mut m.terms,index,b"<",num(16,64))?;
+    restrict(&mut m,&mut s,low)?;
+    let mut val = num(first as u128,64);
+    for j in 1usize..16usize {
+        let word = constant(&k,address,j)?;
+        let hit = op(&mut m.terms,index,b"==",num(j as u128,64))?;
+        val = choose(&mut m.terms,hit,num(word as u128,64),val)?;
+    }
+    put(&mut m,&mut s,rd,val)?;
+    Some(())
+}
+
+fn wide_immediate(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()> uses alloc {
+    let opc = (w >> 29) & 3;
+    let hw = (w >> 21) & 3;
+    if opc == 1 || (bits == 32 && hw > 1) {
+        refuse(&mut m,b"reserved wide immediate");
+        return None;
+    }
+    let rd = (w & 31) as usize;
+    let val = (((w >> 5) & 65535) as u128) <<% (hw*16);
+    if opc == 3 {
+        let before = get(&mut m,&mut s,rd,bits)?;
+        let kept = masked(&mut m,before,!(65535u128 <<% (hw*16)),bits)?;
+        let out = op(&mut m.terms,kept,b"|||",num(val,bits))?;
+        put(&mut m,&mut s,rd,out)?;
+    } else {
+        put(&mut m,&mut s,rd,num(if opc == 0 { !val } else { val },bits))?;
+    }
+    Some(())
+}
+
+fn set_flags(s: &mut State, c: Compared) {
+    s.flow.negative = c.negative;
+    s.flow.zero = c.zero;
+    s.flow.carry = c.carry;
+    s.flow.overflow = c.overflow;
+}
+
+fn stack_difference(m: &mut Model, s: &mut State, w: u32, left: i64, right: i64) -> Option<()> uses alloc {
+    // Both pointers belong to the same valid nonwrapping private frame.
+    // Subtraction cancels the base. The signed overflow flag can still
+    // depend on its address if the interval crosses the sign bit.
+    let size = s.cells.len() as u64;
+    if left < 0 || right < 0 || left as u64 > size || right as u64 > size {
+        refuse(&mut m,b"stack pointer comparison outside private frame");
+        return None;
+    }
+    if (w >> 29) & 1 != 0 {
+        let base = var(&mut m.terms,b"privateStackBase",64,0)?;
+        let lhs = op(&mut m.terms,base,b"+",num(left as u128,64))?;
+        let rhs = op(&mut m.terms,base,b"+",num(right as u128,64))?;
+        let c = compared(&mut m,lhs,rhs,true)?;
+        s.flow.negative = boolean(left < right);
+        s.flow.zero = boolean(left == right);
+        s.flow.carry = boolean(left >= right);
+        s.flow.overflow = c.overflow;
+    }
+    let out = num(((left -% right) as% u64) as u128,64);
+    put(&mut m,&mut s,(w & 31) as usize,out)?;
+    Some(())
+}
+
+fn add_sub(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()> uses alloc {
+    let rd = (w & 31) as usize;
+    let rn = ((w >> 5) & 31) as usize;
+    let rm = ((w >> 16) & 31) as usize;
+    let sets = (w >> 29) & 1 != 0;
+    let sub = (w >> 30) & 1 != 0;
+    let mut b = num(0,bits);
+    if (w & 0x1f800000) == 0x11000000 {
+        if rn == 31 || (rd == 31 && !sets) {
+            refuse(&mut m,b"SP arithmetic");
+            return None;
+        }
+        let imm = ((w >> 10) & 4095) as u128;
+        b = num(if (w >> 22) & 1 != 0 { imm <<% 12 } else { imm },bits);
+    } else if (w >> 21) & 1 != 0 {
+        let code = (w >> 13) & 7;
+        let amount = (w >> 10) & 7;
+        if (w >> 22) & 3 != 0 || rn == 31 || (rd == 31 && !sets) || amount > 4 {
+            refuse(&mut m,b"extended operand or SP");
+            return None;
+        }
+        let size = 8u32 <<% (code & 3);
+        let narrow = if size < bits { size } else { bits };
+        let low = get(&mut m,&mut s,rm,narrow)?;
+        let full = extend(&mut m.terms,low,bits,code >= 4)?;
+        b = shift(&mut m,full,0,amount)?;
+    } else {
+        let full = get(&mut m,&mut s,rm,bits)?;
+        b = shift(&mut m,full,(w >> 22) & 3,(w >> 10) & 63)?;
+    }
+    let a = get(&mut m,&mut s,rn,bits)?;
+    let mut out = a;
+    if sets {
+        let c = compared(&mut m,a,b,sub)?;
+        set_flags(&mut s,c);
+        out = c.out;
+    } else {
+        out = add_or_sub(&mut m,a,b,sub)?;
+    }
+    put(&mut m,&mut s,rd,out)?;
+    Some(())
+}
+
+fn logical(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()> uses alloc {
+    let rd = (w & 31) as usize;
+    let opc = (w >> 29) & 3;
+    let mut b = num(0,bits);
+    if (w & 0x1f800000) == 0x12000000 {
+        if rd == 31 && opc != 3 {
+            refuse(&mut m,b"logical immediate to SP");
+            return None;
+        }
+        let mask = logical_mask(&mut m,bits,(w >> 22) & 1,(w >> 16) & 63,(w >> 10) & 63)?;
+        b = num(mask,bits);
+    } else {
+        let full = get(&mut m,&mut s,((w >> 16) & 31) as usize,bits)?;
+        b = shift(&mut m,full,(w >> 22) & 3,(w >> 10) & 63)?;
+        if (w >> 21) & 1 != 0 { b = apply(&mut m,b"~~~",b,bits)?; }
+    }
+    let a = get(&mut m,&mut s,((w >> 5) & 31) as usize,bits)?;
+    let mut out = a;
+    if opc == 1 { out = op(&mut m.terms,a,b"|||",b)?; }
+    else if opc == 2 { out = op(&mut m.terms,a,b"^^^",b)?; }
+    else { out = op(&mut m.terms,a,b"&&&",b)?; }
+    if opc == 3 {
+        let n = sign(&mut m,out)?;
+        let z = op(&mut m.terms,out,b"==",num(0,bits))?;
+        s.flow.negative = n;
+        s.flow.zero = z;
+        s.flow.carry = boolean(false);
+        s.flow.overflow = boolean(false);
+    }
+    put(&mut m,&mut s,rd,out)?;
+    Some(())
+}
+
+fn conditional_compare(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()> uses alloc {
+    let take = condition(&mut m,&s,(w >> 12) & 15)?;
+    let rm = (w >> 16) & 31;
+    let mut b = num(rm as u128,bits);
+    if (w >> 11) & 1 == 0 { b = get(&mut m,&mut s,rm as usize,bits)?; }
+    let a = get(&mut m,&mut s,((w >> 5) & 31) as usize,bits)?;
+    let c = compared(&mut m,a,b,(w >> 30) & 1 != 0)?;
+    let n = choose(&mut m.terms,take,c.negative,boolean(w & 8 != 0))?;
+    let z = choose(&mut m.terms,take,c.zero,boolean(w & 4 != 0))?;
+    let y = choose(&mut m.terms,take,c.carry,boolean(w & 2 != 0))?;
+    let v = choose(&mut m.terms,take,c.overflow,boolean(w & 1 != 0))?;
+    s.flow.negative = n;
+    s.flow.zero = z;
+    s.flow.carry = y;
+    s.flow.overflow = v;
+    Some(())
+}
+
+fn conditional_select(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()> uses alloc {
+    let mut b = get(&mut m,&mut s,((w >> 16) & 31) as usize,bits)?;
+    if (w >> 30) & 1 != 0 { b = apply(&mut m,b"~~~",b,bits)?; }
+    if (w >> 10) & 1 != 0 { b = op(&mut m.terms,b,b"+",num(1,bits))?; }
+    let take = condition(&mut m,&s,(w >> 12) & 15)?;
+    let a = get(&mut m,&mut s,((w >> 5) & 31) as usize,bits)?;
+    let out = choose(&mut m.terms,take,a,b)?;
+    put(&mut m,&mut s,(w & 31) as usize,out)?;
+    Some(())
+}
+
+// Clang may compute a remainder before selecting the in-bounds index.
+fn speculative(words: &[u32], pc: i64) -> bool {
+    if pc < 0 || pc as u64 >= words.len() as u64 { return false; }
+    let at = pc as usize;
+    for j in 1usize..5usize {
+        let i = at +% j;
+        if i >= words.len() || i < at { return false; }
+        if (words[i] & 0x3fe00800) == 0x1a800000 { return true; }
+        if (words[i] & 0x1c000000) == 0x14000000 { return false; }
+    }
+    false
+}
+
+fn quotient(m: &mut Model, x: &mut Machine, w: u32, bits: u32) -> Option<()> uses alloc {
+    // Lift this speculative computation on the domain where the quotient
+    // is zero. The return-coverage theorem discharges all skipped nonzero
+    // quotients and bounds-fallback blocks on defined inputs.
+    if !speculative(&x.words,x.state.flow.pc) {
+        refuse(&mut m,b"non-speculative UDIV");
+        return None;
+    }
+    let a = get(&mut m,&mut x.state,((w >> 5) & 31) as usize,bits)?;
+    let b = get(&mut m,&mut x.state,((w >> 16) & 31) as usize,bits)?;
+    let less = op(&mut m.terms,a,b"<",b)?;
+    let none = op(&mut m.terms,b,b"==",num(0,bits))?;
+    let zero = either(&mut m,less,none)?;
+    restrict(&mut m,&mut x.state,zero)?;
+    note(&mut x,b"UDIV with nonzero quotient")?;
+    put(&mut m,&mut x.state,(w & 31) as usize,num(0,bits))?;
+    Some(())
+}
+
+fn multiply_subtract(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()> uses alloc {
+    let a = get(&mut m,&mut s,((w >> 5) & 31) as usize,bits)?;
+    let b = get(&mut m,&mut s,((w >> 16) & 31) as usize,bits)?;
+    let mut product = num(0,bits);
+    if !is_number(a,0) && !is_number(b,0) { product = op(&mut m.terms,a,b"*",b)?; }
+    let c = get(&mut m,&mut s,((w >> 10) & 31) as usize,bits)?;
+    let out = op(&mut m.terms,c,b"-",product)?;
+    put(&mut m,&mut s,(w & 31) as usize,out)?;
+    Some(())
+}
+
+fn signed_field(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()> uses alloc {
+    let r = (w >> 16) & 63;
+    let e = (w >> 10) & 63;
+    if r > e || e >= bits {
+        refuse(&mut m,b"rotated or reserved signed bitfield");
+        return None;
+    }
+    let a = get(&mut m,&mut s,((w >> 5) & 31) as usize,bits)?;
+    let low = shift(&mut m,a,1,r)?;
+    let field = resize(&mut m.terms,low,e-r+1)?;
+    let out = extend(&mut m.terms,field,bits,true)?;
+    put(&mut m,&mut s,(w & 31) as usize,out)?;
+    Some(())
+}
+
+fn variable_shift(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()> uses alloc {
+    let a = get(&mut m,&mut s,((w >> 5) & 31) as usize,bits)?;
+    let full = get(&mut m,&mut s,((w >> 16) & 31) as usize,bits)?;
+    let amount = masked(&mut m,full,(bits -% 1) as u128,bits)?;
+    let code = (w >> 10) & 3;
+    let mut out = a;
+    if code == 3 {
+        // The modulo negation gives the complementary rotation for zero too.
+        let negated = op(&mut m.terms,num(0,bits),b"-",amount)?;
+        let other = masked(&mut m,negated,(bits -% 1) as u128,bits)?;
+        let low = op(&mut m.terms,a,b">>>",amount)?;
+        let high = op(&mut m.terms,a,b"<<<",other)?;
+        out = op(&mut m.terms,low,b"|||",high)?;
+    } else if code == 0 {
+        out = op(&mut m.terms,a,b"<<<",amount)?;
+    } else {
+        out = op(&mut m.terms,a,b">>>",amount)?;
+    }
+    put(&mut m,&mut s,(w & 31) as usize,out)?;
+    Some(())
+}
+
+fn unsigned_field(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()> uses alloc {
+    let r = (w >> 16) & 63;
+    let e = (w >> 10) & 63;
+    if r >= bits || e >= bits {
+        refuse(&mut m,b"reserved bitfield");
+        return None;
+    }
+    let a = get(&mut m,&mut s,((w >> 5) & 31) as usize,bits)?;
+    let mut out = a;
+    if r <= e {
+        let low = shift(&mut m,a,1,r)?;
+        out = masked(&mut m,low,below(e-r+1),bits)?;
+    } else {
+        let low = masked(&mut m,a,below(e+1),bits)?;
+        out = shift(&mut m,low,0,bits-r)?;
+    }
+    put(&mut m,&mut s,(w & 31) as usize,out)?;
+    Some(())
+}
+
+fn extract_pair(m: &mut Model, s: &mut State, w: u32, bits: u32) -> Option<()> uses alloc {
+    let amount = (w >> 10) & 63;
+    let b = get(&mut m,&mut s,((w >> 16) & 31) as usize,bits)?;
+    let low = shift(&mut m,b,1,amount)?;
+    let mut out = low;
+    if amount != 0 {
+        let a = get(&mut m,&mut s,((w >> 5) & 31) as usize,bits)?;
+        let high = shift(&mut m,a,0,bits -% amount)?;
+        out = op(&mut m.terms,low,b"|||",high)?;
+    }
+    put(&mut m,&mut s,(w & 31) as usize,out)?;
+    Some(())
+}
+
+// Store the bytes of value from index+off onwards, bounding each address.
+fn store_bytes(m: &mut Model, s: &mut State, base: Word, off: u64, n: u32, value: Word) -> Option<()> uses alloc {
+    for j in 0u32..n {
+        if j > 7 { return None; }
+        let at = op(&mut m.terms,base,b"+",num((off +% j as u64) as u128,64))?;
+        inside(&mut m,&mut s,at)?;
+        let byte = extract(&mut m,value,8*j,8)?;
+        write_byte(&mut m,&mut s,at,byte)?;
+    }
+    Some(())
+}
+
+fn load_bytes(m: &mut Model, s: &mut State, base: Word, off: u64, n: u32) -> Option<Word> uses alloc {
+    let mut bytes: Vec<Word> = vec_new();
+    for j in 0u32..n {
+        let at = op(&mut m.terms,base,b"+",num((off +% j as u64) as u128,64))?;
+        inside(&mut m,&mut s,at)?;
+        let byte = byte_at(&mut m,&s,at)?;
+        let room = vec_try_reserve(&mut bytes,1);
+        if !room { return None; }
+        vec_push(&mut bytes,byte);
+    }
+    let w = join_bytes(&mut m,&bytes)?;
+    Some(w)
+}
+
+fn register_offset(m: &mut Model, x: &mut Machine, w: u32, base: Word) -> Option<()> uses alloc {
+    let rd = (w & 31) as usize;
+    let rm = ((w >> 16) & 31) as usize;
+    if (w & 0xffe0fc00) == 0x38206800 || (w & 0xffe0fc00) == 0x38606800 {
+        let mut ix = get(&mut m,&mut x.state,rm,64)?;
+        if !is_number(base,0) { ix = op(&mut m.terms,base,b"+",ix)?; }
+        let reads = (w >> 22) & 1 != 0;
+        if !reads { log_store(&m,&mut x,ix,1)?; }
+        inside(&mut m,&mut x.state,ix)?;
+        if reads {
+            let byte = byte_at(&mut m,&x.state,ix)?;
+            put(&mut m,&mut x.state,rd,byte)?;
+        } else {
+            let byte = get(&mut m,&mut x.state,rd,8)?;
+            write_byte(&mut m,&mut x.state,ix,byte)?;
+        }
+        return Some(());
+    }
+    let offset = get(&mut m,&mut x.state,rm,64)?;
+    let index = op(&mut m.terms,base,b"+",offset)?;
+    let n = 1u32 <<% (w >> 30);
+    let value = get(&mut m,&mut x.state,rd,8 *% n)?;
+    log_store(&m,&mut x,index,n as u64)?;
+    store_bytes(&mut m,&mut x.state,index,0,n,value)?;
+    Some(())
+}
+
+fn post_index(m: &mut Model, x: &mut Machine, w: u32, index: Word) -> Option<()> uses alloc {
+    let rd = (w & 31) as usize;
+    let rn = ((w >> 5) & 31) as usize;
+    if rn == rd {
+        refuse(&mut m,b"overlapping post-index byte access");
+        return None;
+    }
+    let reads = (w >> 22) & 1 != 0;
+    if !reads { log_store(&m,&mut x,index,1)?; }
+    inside(&mut m,&mut x.state,index)?;
+    if reads {
+        let byte = byte_at(&mut m,&x.state,index)?;
+        put(&mut m,&mut x.state,rd,byte)?;
+    } else {
+        let byte = get(&mut m,&mut x.state,rd,8)?;
+        write_byte(&mut m,&mut x.state,index,byte)?;
+    }
+    let advance = displacement(w,12,9)?;
+    let next = op(&mut m.terms,index,b"+",num((advance as% u64) as u128,64))?;
+    place(&mut x.state,rn,pointer(next))?;
+    Some(())
+}
+
+fn slot_load(m: &mut Model, s: &mut State, w: u32) -> Option<()> uses alloc {
+    let n = 1usize <<% (w >> 30);
+    let off = ((w >> 10) & 4095) as usize *% n;
+    if n > s.slot.len() || off > s.slot.len()-n {
+        refuse(&mut m,b"out-of-bounds aggregate load");
+        return None;
+    }
+    let mut bytes: Vec<Word> = vec_new();
+    for j in 0usize..n {
+        let p = off +% j;
+        if p >= s.slot.len() || s.slot[p].tag != 1 { return None; }
+        let room = vec_try_reserve(&mut bytes,1);
+        if !room { return None; }
+        vec_push(&mut bytes,s.slot[p].word);
+    }
+    let value = join_bytes(&mut m,&bytes)?;
+    put(&mut m,&mut s,(w & 31) as usize,value)?;
+    Some(())
+}
+
+fn field_pair(m: &mut Model, s: &mut State, w: u32) -> Option<()> uses alloc {
+    let rd = (w & 31) as usize;
+    let rn = ((w >> 5) & 31) as usize;
+    let rt = ((w >> 10) & 31) as usize;
+    if peek(&s,rn).tag == 2 {
+        if (w >> 15) & 127 != 0 || rd == rt || rd >= 18 || rt >= 18 {
+            refuse(&mut m,b"invalid slice descriptor pair");
+            return None;
+        }
+        let length = extent(&m,&s)?;
+        place(&mut s,rd,pointer(num(0,64)))?;
+        place(&mut s,rt,term(length))?;
+        return Some(());
+    }
+    let off = displacement(w,15,7)? *% 8;
+    if rd == rt {
+        refuse(&mut m,b"unpredictable register pair");
+        return None;
+    }
+    let a = field_load(&mut m,&s,rn,off as% u64,64)?;
+    let b = field_load(&mut m,&s,rn,(off +% 8) as% u64,64)?;
+    put(&mut m,&mut s,rd,a)?;
+    put(&mut m,&mut s,rt,b)?;
+    Some(())
+}
+
+// Memory accesses. Some(false) leaves an unknown instruction.
+fn memory(m: &mut Model, x: &mut Machine, w: u32) -> Option<bool> uses alloc {
+    let rd = (w & 31) as usize;
+    let rn = ((w >> 5) & 31) as usize;
+    let base = peek(&x.state,rn);
+    let n = 1u32 <<% (w >> 30);
+    let scaled = ((w >> 10) & 4095) as u64 *% n as u64;
+    if (w & 0xffc00000) == 0xf9400000 && base.tag == 2 {
+        if rd >= 18 || scaled > 8 {
+            refuse(&mut m,b"slice descriptor load");
+            return None;
+        }
+        if scaled == 0 {
+            place(&mut x.state,rd,pointer(num(0,64)))?;
+        } else {
+            let length = extent(&m,&x.state)?;
+            place(&mut x.state,rd,term(length))?;
+        }
+        return Some(true);
+    }
+    let shape = w & 0xffe0fc00;
+    if base.tag == 8 && (shape == 0x38206800 || shape == 0x38606800 || shape == 0xb8206800 || shape == 0xf8206800) {
+        register_offset(&mut m,&mut x,w,base.word)?;
+        return Some(true);
+    }
+    if (w & 0xffa00c00) == 0x38000400 && base.tag == 8 {
+        post_index(&mut m,&mut x,w,base.word)?;
+        return Some(true);
+    }
+    if (w & 0x3fc00000) == 0x39400000 && base.tag == 9 {
+        slot_load(&mut m,&mut x.state,w)?;
+        return Some(true);
+    }
+    if (w & 0x3fc00000) == 0x39400000 && base.tag == 8 {
+        let value = load_bytes(&mut m,&mut x.state,base.word,scaled,n)?;
+        put(&mut m,&mut x.state,rd,value)?;
+        return Some(true);
+    }
+    if (w & 0x3fc00000) == 0x39000000 {
+        let value = get(&mut m,&mut x.state,rd,8 *% n)?;
+        if base.tag == 8 {
+            let index = op(&mut m.terms,base.word,b"+",num(scaled as u128,64))?;
+            log_store(&m,&mut x,index,n as u64)?;
+            store_bytes(&mut m,&mut x.state,base.word,scaled,n,value)?;
+        } else {
+            slot_store(&mut m,&mut x.state,rn,scaled as% i64,value)?;
+        }
+        return Some(true);
+    }
+    if (w & 0x3fe00c00) == 0x38000000 {
+        let value = get(&mut m,&mut x.state,rd,8 *% n)?;
+        slot_store(&mut m,&mut x.state,rn,displacement(w,12,9)?,value)?;
+        return Some(true);
+    }
+    if (w & 0xffc00000) == 0xa9000000 {
+        let off = displacement(w,15,7)? *% 8;
+        let a = get(&mut m,&mut x.state,rd,64)?;
+        slot_store(&mut m,&mut x.state,rn,off,a)?;
+        let b = get(&mut m,&mut x.state,((w >> 10) & 31) as usize,64)?;
+        slot_store(&mut m,&mut x.state,rn,off +% 8,b)?;
+        return Some(true);
+    }
+    if (w & 0xffc00000) == 0xa9400000 {
+        field_pair(&mut m,&mut x.state,w)?;
+        return Some(true);
+    }
+    if shape == 0xf8606800 {
+        let off = get(&mut m,&mut x.state,((w >> 16) & 31) as usize,64)?;
+        if off.kind != 0 {
+            refuse(&mut m,b"dynamic field pointer");
+            return None;
+        }
+        let value = field_load(&mut m,&x.state,rn,off.literal,64)?;
+        put(&mut m,&mut x.state,rd,value)?;
+        return Some(true);
+    }
+    Some(false)
+}
+
+// Moves and arithmetic on pointers. Some(false) leaves other instructions.
+fn pointers(m: &mut Model, x: &mut Machine, w: u32) -> Option<bool> uses alloc {
+    let rd = (w & 31) as usize;
+    let rn = ((w >> 5) & 31) as usize;
+    let rm = ((w >> 16) & 31) as usize;
+    let n = peek(&x.state,rn);
+    let r = peek(&x.state,rm);
+    if (w & 0xffe0ffe0) == 0xaa0003e0 && (r.tag == 2 || r.tag == 8 || r.tag == 9 || r.tag == 7) {
+        if rd >= 18 {
+            refuse(&mut m,b"pointer move destination");
+            return None;
+        }
+        place(&mut x.state,rd,r)?;
+        return Some(true);
+    }
+    let shape = w & 0xff800000;
+    if (shape == 0x91000000 || shape == 0xd1000000) && n.tag == 8 {
+        if rd >= 18 {
+            refuse(&mut m,b"pointer immediate destination");
+            return None;
+        }
+        let imm = ((w >> 10) & 4095) as u128;
+        let step = num(if (w >> 22) & 1 != 0 { imm <<% 12 } else { imm },64);
+        let at = add_or_sub(&mut m,n.word,step,(w >> 30) & 1 != 0)?;
+        place(&mut x.state,rd,pointer(at))?;
+        return Some(true);
+    }
+    if (w & 0xffe0fc00) == 0x8b000000 && (r.tag == 8 || n.tag == 8) {
+        if rd >= 18 {
+            refuse(&mut m,b"pointer addition destination");
+            return None;
+        }
+        let from = if r.tag == 8 { r } else { n };
+        let index = get(&mut m,&mut x.state,if r.tag == 8 { rn } else { rm },64)?;
+        let at = op(&mut m.terms,index,b"+",from.word)?;
+        place(&mut x.state,rd,pointer(at))?;
+        return Some(true);
+    }
+    if w == 0xa9bf7bfd && x.state.flow.paired == 0 {
+        x.state.flow.paired = 1;
+        return Some(true);
+    }
+    if w == 0x910003fd && x.state.flow.paired == 1 {
+        x.state.flow.paired = 2;
+        return Some(true);
+    }
+    if w == 0xa8c17bfd && x.state.flow.paired != 0 {
+        x.state.flow.paired = 0;
+        return Some(true);
+    }
+    Some(false)
+}
+
+// Branches set the program counter themselves.
+fn control(m: &mut Model, x: &mut Machine, w: u32, bits: u32) -> Option<bool> uses alloc {
+    let rd = (w & 31) as usize;
+    let pc = x.state.flow.pc;
+    if (w & 0x7c000000) == 0x14000000 {
+        if w >> 31 != 0 {
+            refuse(&mut m,b"call");
+            return None;
+        }
+        x.state.flow.pc = pc +% displacement(w,0,26)?;
+        return Some(true);
+    }
+    if (w & 0xff000010) == 0x54000000 {
+        let take = condition(&mut m,&x.state,w & 15)?;
+        branch(&mut m,&mut x,pc +% displacement(w,5,19)?,take)?;
+        return Some(true);
+    }
+    if (w & 0x7e000000) == 0x34000000 || (w & 0x7e000000) == 0x36000000 {
+        let mut value = get(&mut m,&mut x.state,rd,bits)?;
+        let mut target = pc +% displacement(w,5,19)?;
+        if (w & 0x7e000000) == 0x36000000 {
+            let bit = (w >> 31) *% 32 | ((w >> 19) & 31);
+            value = masked(&mut m,value,1u128 <<% bit,bits)?;
+            target = pc +% displacement(w,5,14)?;
+        }
+        let mut take = truth(&mut m,value)?;
+        if (w >> 24) & 1 == 0 { take = inv(&mut m.terms,take)?; }
+        branch(&mut m,&mut x,target,take)?;
+        return Some(true);
+    }
+    Some(false)
+}
+
+fn image_address(m: &mut Model, x: &mut Machine, k: &Constants, w: u32) -> Option<bool> uses alloc {
+    let rd = (w & 31) as usize;
+    let n = peek(&x.state,((w >> 5) & 31) as usize);
+    if (w & 0x9f000000) == 0x90000000 {
+        if rd >= 18 {
+            refuse(&mut m,b"ADRP register");
+            return None;
+        }
+        let imm = ((w >> 5) & 0x7ffff) <<% 2 | ((w >> 29) & 3);
+        let pages = displacement(imm,0,21)?;
+        let page = (x.address +% ((x.state.flow.pc as% u64) *% 4)) & 0xfffffffffffff000;
+        place(&mut x.state,rd,marked(13,page +% ((pages as% u64) *% 4096)))?;
+        return Some(true);
+    }
+    if n.tag != 13 { return Some(false); }
+    if (w & 0xffc00000) == 0x91000000 {
+        if rd >= 18 {
+            refuse(&mut m,b"address result register");
+            return None;
+        }
+        place(&mut x.state,rd,marked(13,n.at +% ((w >> 10) & 4095) as u64))?;
+        return Some(true);
+    }
+    if (w & 0xffe0fc00) == 0xf8607800 {
+        table_load(&mut m,&mut x.state,&k,n.at,rd,((w >> 16) & 31) as usize)?;
+        return Some(true);
+    }
+    Some(false)
+}
+
+fn arithmetic(m: &mut Model, x: &mut Machine, w: u32, bits: u32) -> Option<bool> uses alloc {
+    let rd = (w & 31) as usize;
+    let n = peek(&x.state,((w >> 5) & 31) as usize);
+    let r = peek(&x.state,((w >> 16) & 31) as usize);
+    let paired = ((w >> 22) & 1) == (w >> 31);
+    if (w & 0x1f800000) == 0x12800000 {
+        wide_immediate(&mut m,&mut x.state,w,bits)?;
+    } else if (w & 0xdfe0fc00) == 0xcb000000 && n.tag == 10 && r.tag == 10 && x.state.flow.framed {
+        stack_difference(&mut m,&mut x.state,w,n.at as% i64,r.at as% i64)?;
+    } else if (w & 0x1f800000) == 0x11000000 || (w & 0x1f000000) == 0x0b000000 {
+        add_sub(&mut m,&mut x.state,w,bits)?;
+    } else if (w & 0x1f800000) == 0x12000000 || (w & 0x1f000000) == 0x0a000000 {
+        logical(&mut m,&mut x.state,w,bits)?;
+    } else if (w & 0x3fe00410) == 0x3a400000 {
+        conditional_compare(&mut m,&mut x.state,w,bits)?;
+    } else if (w & 0xffe00c00) == 0x9a800000 && n.tag == 10 && r.tag == 10 {
+        let take = condition(&mut m,&x.state,(w >> 12) & 15)?;
+        if take.kind != 0 || rd == 18 || rd == 30 || rd == 31 || !x.state.flow.framed {
+            refuse(&mut m,b"conditional private pointer select");
+            return None;
+        }
+        place(&mut x.state,rd,if take.literal != 0 { n } else { r })?;
+    } else if (w & 0x3fe00800) == 0x1a800000 {
+        conditional_select(&mut m,&mut x.state,w,bits)?;
+    } else if (w & 0x7fe0fc00) == 0x1ac00800 {
+        quotient(&mut m,&mut x,w,bits)?;
+    } else if (w & 0x7fe08000) == 0x1b008000 {
+        multiply_subtract(&mut m,&mut x.state,w,bits)?;
+    } else if (w & 0x7f800000) == 0x13000000 && paired {
+        signed_field(&mut m,&mut x.state,w,bits)?;
+    } else if (w & 0x7fe0fc00) == 0x1ac02000 || (w & 0x7fe0fc00) == 0x1ac02400 || (w & 0x7fe0fc00) == 0x1ac02c00 {
+        variable_shift(&mut m,&mut x.state,w,bits)?;
+    } else if (w & 0x7f800000) == 0x53000000 && paired {
+        unsigned_field(&mut m,&mut x.state,w,bits)?;
+    } else if (w & 0x7fa00000) == 0x13800000 && paired {
+        extract_pair(&mut m,&mut x.state,w,bits)?;
+    } else {
+        return Some(false);
+    }
+    Some(true)
+}
+
+fn spelled(w: u32) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    std::byte_writer::put(&mut out,b"instruction ");
+    std::byte_writer::hexadecimal(&mut out,w as u64,8);
+    finish(out)
+}
+
+pub fn execute(m: &mut Model, x: &mut Machine, k: &Constants) -> Option<Event> {
+    let pc = x.state.flow.pc;
+    if pc < 0 || pc as u64 >= x.words.len() as u64 { return None; }
+    let i = pc as usize;
+    if i >= x.words.len() { return None; }
+    let w = x.words[i];
+    let bits = if w >> 31 != 0 { 64u32 } else { 32u32 };
+    let private = stack_step(&mut m,&mut x.state,w)?;
+    if private { skip(&mut x); return Some(Event::Step); }
+    if (w & 0xfc000000) == 0x94000000 {
+        let far = displacement(w,0,26)? +% pc;
+        return Some(Event::Call(x.address +% ((far as% u64) *% 4)));
+    }
+    let lanes = vector(&mut m,&mut x.state,w)?;
+    if lanes { skip(&mut x); return Some(Event::Step); }
+    if (w & 0x7f800000) == 0x33000000 && ((w >> 22) & 1) == (w >> 31) {
+        insert_bits(&mut m,&mut x.state,w,bits)?;
+        skip(&mut x);
+        return Some(Event::Step);
+    }
+    let moved = pointers(&mut m,&mut x,w)?;
+    if moved { skip(&mut x); return Some(Event::Step); }
+    let jumped = control(&mut m,&mut x,w,bits)?;
+    if jumped { return Some(Event::Step); }
+    let addressed = image_address(&mut m,&mut x,&k,w)?;
+    if addressed { skip(&mut x); return Some(Event::Step); }
+    let computed = arithmetic(&mut m,&mut x,w,bits)?;
+    if computed { skip(&mut x); return Some(Event::Step); }
+    let accessed = memory(&mut m,&mut x,w)?;
+    if accessed { skip(&mut x); return Some(Event::Step); }
+    let text = spelled(w)?;
+    refuse(&mut m,&text);
+    None
+}
+
+pub fn returned(m: &mut Model, s: &mut State, o: &Observer, unit: bool, bits: u32, observe: bool) -> Option<Word> {
+    let encoded = o.option != 0 || o.aggregated || o.recorded;
+    let mut value = num(0,1);
+    if encoded {
+        value = native(&mut m,&mut s,&o)?;
+    } else if !unit {
+        value = get(&mut m,&mut s,0,bits)?;
+    }
+    if observe {
+        let at = var(&mut m.terms,b"observe",64,0)?;
+        let byte = byte_at(&mut m,&s,at)?;
+        if !encoded { return Some(byte); }
+        value = concat(&mut m,value,byte)?;
+    }
+    Some(value)
+}
+
+fn linked_call(m: &mut Model, x: &mut Machine, c: &mut Calls, linked: bool, to: u64) -> Option<()> uses alloc {
+    let mut agreed: Option<Word> = None;
+    if linked { agreed = invoke(&mut m,&mut c,&mut x.state,to); }
+    else { refuse(&mut m,b"call"); }
+    match agreed {
+        Some(g) => { resume(&mut m,&mut x,g,c.invocations)?; },
+        None => { reject(&mut m,&mut x)?; },
+    }
+    Some(())
+}
+
+pub fn run_machine(m: &mut Model, x: &mut Machine, k: &Constants, c: &mut Calls, linked: bool, o: &Observer,
+                   unit: bool, bits: u32, observe: bool) -> Option<Vec<Outcome>>
+{
+    let mut out: Vec<Outcome> = vec_new();
+    let mut left = usize::MAX;
+    while left > 0 decreases left {
+        left = left-1;
+        let event = next(&mut m,&mut x)?;
+        match event {
+            Event::Done => { return Some(out); },
+            Event::Return => {
+                let value = returned(&mut m,&mut x.state,&o,unit,bits,observe);
+                match value {
+                    Some(v) => {
+                        let room = vec_try_reserve(&mut out,1);
+                        if !room { return None; }
+                        vec_push(&mut out,Outcome { guard:x.state.flow.guard,value:v });
+                        let more = vec_try_reserve(&mut x.visits,1);
+                        if !more { return None; }
+                        let counts = mem_replace(&mut x.state.counts,vec_new());
+                        vec_push(&mut x.visits,Visit { guard:x.state.flow.guard,counts:counts });
+                        leave(&mut x);
+                    },
+                    None => { reject(&mut m,&mut x)?; },
+                }
+            },
+            Event::Fetch(_) => {
+                let done = execute(&mut m,&mut x,&k);
+                match done {
+                    Some(step) => {
+                        match step {
+                            Event::Call(to) => { linked_call(&mut m,&mut x,&mut c,linked,to)?; },
+                            _ => {},
+                        }
+                    },
+                    None => { reject(&mut m,&mut x)?; },
+                }
+            },
+            _ => { return None; },
+        }
+    }
+    None
+}

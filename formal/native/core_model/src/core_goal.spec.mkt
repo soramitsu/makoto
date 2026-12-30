@@ -1,0 +1,60 @@
+use core_value::Model;
+use core_value::blank_model;
+use core_value::no_word;
+use core_layout::Program;
+use core_arm::Constants;
+use core_arm::Machine;
+use core_arm::no_machine;
+use word_terms::Word;
+
+/// Where a Core function starts in the image, from the image reader's
+/// table of [function, address, file offset, byte count] rows.
+#[derive(Copy)]
+pub struct Range {
+    pub id: u64,
+    pub address: u64,
+    pub start: usize,
+    pub size: usize,
+}
+
+pub fn ranges(table: &[u8]) -> Option<Vec<Range>> uses alloc
+    ensures match result { Some(_) => table.len() > 0, None => true, };
+example ranges(b"") admits None;
+example ranges(b"") forbids Some([]);
+
+/// The row of a function. Repeated rows are rejected.
+pub fn range(rows: &[Range], id: u64) -> Option<Range>
+    ensures match result { Some(r) => r.id == id, None => true, };
+example range([],0) admits None;
+example range([],0) forbids Some(Range { id:0,address:0,start:0,size:0 });
+
+/// The mapped __TEXT segment of an image which the reader has accepted.
+pub fn constants(image: &[u8]) -> Option<Constants> uses alloc
+    ensures match result { Some(k) => k.bytes.len() <= image.len(), None => true, };
+example constants(b"") admits None;
+example constants(b"") forbids Some(Constants { address:0,bytes:[] });
+
+/// A function's name as module::name.
+pub fn qualified(p: &Program, id: usize) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => id < p.fns.len(), None => true, };
+example qualified(Program { doc:[],fns:[],types:[] },0) admits None;
+example qualified(Program { doc:[],fns:[],types:[] },0) forbids Some([]);
+
+/// The claim that a machine routine returns what its Core function
+/// returns, on every input satisfying the preconditions.
+pub struct Goal {
+    pub claim: Word,
+    /// The final machine, with its closed paths, stores and returns.
+    pub machine: Machine,
+}
+
+/// Build the claim with both interpreters. Selected payload callees that
+/// the routine really calls are replaced by arbitrary results. scoped
+/// assumes the preconditions from the start, which bounds their loops.
+pub fn equivalence(m: &mut Model, p: &Program, id: usize, image: &[u8], rows: &[Range], k: &Constants, scoped: bool)
+    -> Option<Goal> uses alloc
+    ensures match result { Some(g) => id < p.fns.len() && g.claim.width == 0, None => true, };
+example equivalence(blank_model() => blank_model(),Program { doc:[],fns:[],types:[] },0,b"",[],
+                    Constants { address:0,bytes:[] },false) admits None;
+example equivalence(blank_model() => blank_model(),Program { doc:[],fns:[],types:[] },0,b"",[],
+                    Constants { address:0,bytes:[] },false) forbids Some(Goal { claim:no_word(),machine:no_machine() });

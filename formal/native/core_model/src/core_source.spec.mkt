@@ -1,0 +1,91 @@
+use core_value::Model;
+use core_value::Value;
+use core_value::Env;
+use core_value::no_env;
+use core_value::blank_model;
+use core_value::no_value;
+use core_value::no_word;
+use core_state::State;
+use core_state::empty_state;
+use core_layout::Program;
+use core_layout::Layout;
+use core_layout::no_layout;
+use core_calls::Calls;
+use core_calls::no_calls;
+use word_terms::Word;
+
+/// The arguments of a function in Core locals and in registers.
+#[derive(Copy)]
+pub struct Entry {
+    pub env: Env,
+    pub domain: Word,
+    /// Local and fields of the only mutable record argument, if any.
+    pub recorded: bool,
+    pub local: usize,
+    pub record: Layout,
+}
+
+/// Give a function arbitrary arguments that follow the Darwin ABI. The
+/// domain bounds enumerations and the zero extension of narrow integers.
+pub fn inputs(m: &mut Model, p: &Program, id: usize, s: &mut State) -> Option<Entry> uses alloc
+    ensures match result { Some(e) => id < p.fns.len() && e.domain.width == 0, None => true, };
+example inputs(blank_model() => blank_model(),Program { doc:[],fns:[],types:[] },0,empty_state() => empty_state()) admits None;
+example inputs(blank_model() => blank_model(),Program { doc:[],fns:[],types:[] },0,empty_state() => empty_state())
+    forbids Some(Entry { env:no_env(),domain:no_word(),recorded:false,local:0,record:no_layout() });
+
+/// One way a Core function returns. The locals are kept when captured.
+#[derive(Copy)]
+pub struct Answer {
+    pub guard: Word,
+    pub value: Value,
+    pub env: Env,
+}
+
+/// What an answer holds. capture keeps the Core value and the final
+/// locals. Otherwise the value is a term with the observed result, the
+/// final mutable record and an arbitrary byte of the final buffer.
+#[derive(Copy)]
+pub struct Request {
+    pub capture: bool,
+    pub observe_unit: bool,
+    pub recorded: bool,
+    pub local: usize,
+    pub record: Layout,
+}
+
+/// The request for a plain scalar, Option or record result.
+pub fn plain_result() -> Request
+    ensures !result.capture && !result.observe_unit && !result.recorded;
+example plain_result() admits Request { capture:false,observe_unit:false,recorded:false,local:0,
+                                        record:no_layout() };
+example plain_result() forbids Request { capture:true,observe_unit:false,recorded:false,local:0,
+                                         record:no_layout() };
+
+/// Execute a Core function on every path from the start condition. Calls
+/// are inlined unless their callee is abstracted. Loops stop after ten
+/// rounds. Model.unfinished collects the paths left over.
+pub fn run_source(m: &mut Model, p: &Program, c: &mut Calls, id: usize, env: Env, start: Word, r: &Request)
+    -> Option<Vec<Answer>> uses alloc
+    ensures match result { Some(_) => id < p.fns.len(), None => true, };
+example run_source(blank_model() => blank_model(),Program { doc:[],fns:[],types:[] },
+    no_calls() => no_calls(),0,no_env(),no_word(),
+    Request { capture:false,observe_unit:false,recorded:false,local:0,record:no_layout() })
+    admits None;
+example run_source(blank_model() => blank_model(),Program { doc:[],fns:[],types:[] },
+    no_calls() => no_calls(),0,no_env(),no_word(),
+    Request { capture:false,observe_unit:false,recorded:false,local:0,record:no_layout() })
+    forbids Some([]);
+
+/// The ABI domain together with the function's preconditions. Unsigned
+/// Core arithmetic in a precondition is mathematical and never wraps.
+pub fn contract_domain(m: &mut Model, p: &Program, id: usize, env: Env, abi: Word) -> Option<Word> uses alloc
+    ensures match result { Some(_) => id < p.fns.len(), None => true, };
+example contract_domain(blank_model() => blank_model(),Program { doc:[],fns:[],types:[] },0,no_env(),no_word()) admits None;
+example contract_domain(blank_model() => blank_model(),Program { doc:[],fns:[],types:[] },0,no_env(),no_word())
+    forbids Some(no_word());
+
+/// Whether the function has a body in Core.
+pub fn has_body(p: &Program, id: usize) -> bool
+    ensures result ==> id < p.fns.len();
+example has_body(Program { doc:[],fns:[],types:[] },0) admits false;
+example has_body(Program { doc:[],fns:[],types:[] },0) forbids true;
