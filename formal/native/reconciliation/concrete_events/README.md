@@ -9,7 +9,7 @@ sh formal/native/reconciliation/concrete_events/test.sh
 Pass an executable as the first argument to reuse a build. For a complete
 [packet replay](../concrete.md#reproduction), set `CONCRETE_EVENTS` to its
 absolute path or let [the launcher](../concrete_replay.sh) build a private
-copy. The [host](../concrete_replay.py) still runs the external observers.
+copy. The launcher also runs the compiler, Sail and Lean.
 
 * [Selection](src/selection.mkt) derives the 2,090 targets from the joint
   inventory and checks the positional and call-site counts.

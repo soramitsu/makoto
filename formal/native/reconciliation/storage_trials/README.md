@@ -23,6 +23,6 @@ traces. These fixtures exercise the data formats and proofs. They do
 not attest to the provenance of a policy object.
 
 For the measured qualification see the [closure instructions](../closure_state.md).
-The [host](../closure_execution.py) selects `--run-storage`, binds the
+The [host](../closure_execution.sh) selects `--run-storage`, binds the
 parent execution and reconstructs the report with the original runtime,
 driver and archived or fresh observations.

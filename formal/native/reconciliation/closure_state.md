@@ -152,12 +152,12 @@ concrete="$q/qualification-concrete-20261222"
 work=$(mktemp -d)
 set -- --packet "$packet" --arm "$arm" --build "$q/armv9-policy-20261222" \
   --gmp /opt/homebrew/opt/gmp
-python3.12 -OBS "$d/closure_execution.py" --run-storage "$@" --execution "$p/execution" \
+sh "$d/closure_execution.sh" --run-storage "$@" --execution "$p/execution" \
   --lean-bin "$leanbin" --out "$work/storage"
 set -- "$@" --effects "$q/qualification-effects-20261221" \
   --switch "$switch" --z3 "$z3" --memo "$concrete/z3_problems"
-python3.12 -OBS "$d/closure_execution.py" "$@" --concrete "$concrete" \
+sh "$d/closure_execution.sh" "$@" --concrete "$concrete" \
   --out "$work/execution"
-python3.12 -OBS "$d/closure_execution.py" --run-atomic "$@" --execution "$work/execution" \
+sh "$d/closure_execution.sh" --run-atomic "$@" --execution "$work/execution" \
   --out "$work/atomic"
 ```

@@ -24,7 +24,7 @@ address wraparound and emits the certified Lean rows and ten controls.
 The small fixture checks independent byte digests. The Lean fixture
 repeats synthetic rows to reach the runner's required 4,180 children
 and 8,666 events. For the measured traces, follow the [packet replay
-instructions](../concrete_ram.md). The [host](../concrete_replay.py)
+instructions](../concrete_ram.md). The [host](../concrete_replay.sh)
 binds the model, C inputs, memory and report identities, links the
 observer and invokes Lean. The [plan](proof.json) lists the original
 report and memory digests, twelve false claims and the order of edits.

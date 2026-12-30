@@ -1,6 +1,6 @@
 # Atomic operation binding
 
-The `--run-atomic-proof` stage of [the closure reader](../closure_execution.py)
+The `--run-atomic-proof` stage of [the closure reader](../closure_execution.sh)
 supplies the Sail and generated C sections of `MemAtomic`. The Makoto
 checker parses the eleven alternatives in each source, checks guards and
 the order of the modeled effects, applies four changes to the input text

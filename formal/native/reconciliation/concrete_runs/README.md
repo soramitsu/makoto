@@ -8,8 +8,8 @@ The fixture deliberately fails the production report pin.
 
 Use [the launcher](../concrete_supplement.sh) with the paths in
 [the concrete replay](../concrete.md#reproduction). Set `CONCRETE_RUNS`
-to select a prebuilt checker. Set `PYTHON` to the interpreter for the
-remaining Clang and Sail bindings in [concrete_replay](../concrete_replay.py).
+to select a prebuilt checker. The Clang and Sail calls are in
+[concrete_host.sh](../concrete_host.sh).
 
 * [Target selection](src/targets.mkt) checks the complement against the
   joint CSV and effect table. Only the 64 count functions lack programs.
