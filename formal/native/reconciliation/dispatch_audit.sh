@@ -494,7 +494,7 @@ retail() {
             trusted=$(jq length "$work/parents.json")
             warm
         else
-            branch_replay "$work/all.json" "$work/lean" "$jobs" "$work/replayed.json"
+            branch_replay "$work/all.json" "$work/lean" "$jobs" "$work/replayed.json" >"$work/tmp/progress"
             branch_select "$work/replayed.json" "$work/extra.json" "$work/logs.json"
         fi
     else
@@ -563,6 +563,7 @@ fault_run() { # DIRECTORY SOURCE HEADER DRIVER
     mkdir "$folder"
     cp "$3" "$folder/thumb_abi.h"
     cp "$4" "$folder/$2.c"
+    dispatch_runtime "$folder"
     program_object=$object
     (
         cd "$folder"

@@ -5,7 +5,7 @@ Run from the repository root with Kamotsu from this checkout.
 ```sh
 d="$PWD/formal/native/reconciliation"
 sh "$d/pending_faults/test.sh"
-python3.12 -OBS "$d/dispatch_audit.py" --reset-faults --controls --packet "$prior" \
+sh "$d/dispatch_audit.sh" --reset-faults --controls --packet "$prior" \
   --reference "$packet/arm64/thumb/collection" --archive "$packet/arm64/compiler/pending"
 ```
 
@@ -19,7 +19,7 @@ compiling or executing anything from the packet.
 
 The [Makoto program](src/main.mkt) selects 23 cases from the 164,361
 dispatch probes, retaining the first occurrence of each word and ISA.
-The cases cover 19 tags. The [host](../dispatch_audit.py) stages the
+The cases cover 19 tags. The [host](../dispatch_audit.sh) stages the
 pinned Sail library, invokes the compiler and runs the two observers
 when asked for a fresh collection. Archive mode only reads data.
 

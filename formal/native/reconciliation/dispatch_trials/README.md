@@ -6,7 +6,7 @@ checker. The synthetic regression compares 69,760 trials and generated
 C bytes with independent reference hashes. It changes selectors,
 field widths, exception bits, the runtime pin and response framing.
 
-The [audit driver](../dispatch_audit.py) stages the authenticated Sail
+The [audit driver](../dispatch_audit.sh) stages the authenticated Sail
 runtime, supplies the ordered observations, invokes Clang and runs the
 probe. The Makoto program supplies the following operations.
 

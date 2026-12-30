@@ -221,17 +221,24 @@ dispatch_bindings() {
     dispatch_digests "$work/additional" >"$work/digests.json"
 }
 
+# dispatch_runtime DIRECTORY authenticates the runtime next to the sources
+# that are compiled with it. It unpacks lib/ from the packet when absent.
+dispatch_runtime() {
+    [ ! -e "$1/sail.c" ] || return 0
+    [ -d "$1/lib" ] || dispatch_library "$packet" "$1/lib"
+    jq -r '.runtime | to_entries[] | .value + " " + .key' "$here/top_probes/abi.json" >"$work/tmp/runtime"
+    while read -r dispatch_sum dispatch_name; do
+        dispatch_read "$1/$dispatch_name" "$1/lib/$dispatch_name" 16777216 "$dispatch_sum"
+    done <"$work/tmp/runtime"
+}
+
 # dispatch_machine DIRECTORY SOURCE PROGRAM OBJECT CLANG GMP [FLAG]
-# Authenticate the runtime of the packet and link the driver SOURCE.c in
-# DIRECTORY with it and with one compiled model.
+# Link the driver SOURCE.c in DIRECTORY with the runtime and with one
+# compiled model.
 dispatch_machine() {
     dispatch_dir=$1 dispatch_source_name=$2 dispatch_program=$3 dispatch_object=$4 dispatch_clang=$5 dispatch_gmp=$6
     shift 6
-    [ -d "$dispatch_dir/lib" ] || dispatch_library "$packet" "$dispatch_dir/lib"
-    jq -r '.runtime | to_entries[] | .value + " " + .key' "$here/top_probes/abi.json" >"$work/tmp/runtime"
-    while read -r dispatch_sum dispatch_name; do
-        dispatch_read "$dispatch_dir/$dispatch_name" "$dispatch_dir/lib/$dispatch_name" 16777216 "$dispatch_sum"
-    done <"$work/tmp/runtime"
+    dispatch_runtime "$dispatch_dir"
     (
         cd "$dispatch_dir"
         "$dispatch_clang" "$@" -O0 -DHAVE_SETCONFIG -I "$dispatch_gmp/include" "$dispatch_source_name.c" elf.c rts.c \
