@@ -18,11 +18,20 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-import semantics_image as image
-from operand_proofs import HERE, check, digest, read, serialized, validate
+from operand_proofs import HERE, check, digest, read, run_checker, serialized, validate
 
 MODULES = ("TrajectoryRefl", "SemanticsPending", "SemanticsMachine", "SemanticsImage", "SemanticsBodies")
 AUDITED = ("SemanticsMachine", "SemanticsBodies")
+# Digests of the listings of the model and of the two runtime files used here.
+LL = "8d91f21c8503f47c95eb1362e513fc6ac81464ada3f5f2ee127107d496e8ef9d"
+RUNTIME = {"sail.c": "92ccf522b662353e4a76f6dd53cddb674454dc2c145aae916bafb2173ca19a81",
+           "sail_failure.c": "8ee184d2d2c54af090e5e169541e734c1f63b08024a6b5734e454256953a7024"}
+HELPERS = {"safe_rshift": "sail.c", "update_fbits": "sail.c", "sail_assert": "sail_failure.c"}
+FLAGS = "zexecute_aarch64_instrs_integer_flags_"
+TARGETS = [FLAGS+"cfinv", FLAGS+"axflag", FLAGS+"xaflag",
+           "zexecute_aarch32_instrs_SETPAN_Op_A_txt",
+           "zexecute_aarch32_instrs_SEVL_Op_A_txt"]
+DECODERS = ["zdecode_aarch32_instrs_SEVL_%senc_A_txt" % k for k in ("A1", "T1", "T2")]
 MODEL = "74b5d1e22aca1a8baaeadbc633f640eac2c1a6bba1ddf7afcf3a1a37fca46014"
 CELLS = [("zPSTATE", "zC"), ("zPSTATE", "zZ"), ("zPSTATE", "zV"), ("zPSTATE", "zN"),
          ("zPSTATE", "zEL"), ("zEL0", None), ("zPSTATE", "zPAN"), ("zEventRegister", None),
@@ -129,10 +138,36 @@ MALFORMED = (
     ("SETPAN", "zext i1 %11 to i8", "sext i1 %11 to i8"),
     ("SEVL", "call i32 @zSendEventLocal(i32 noundef 0)", "call i32 @zSendEventLocal(i64 noundef 0)"),
     ("SEVL", "@zSendEventLocal(", "@zsail_unknown("),
-    (image.DECODERS[0], "ptr noundef @.str.", "ptr noundef @.str.9"),
+    (DECODERS[0], "ptr noundef @.str.", "ptr noundef @.str.9"),
     ("sail_assert", "@exit(i32 noundef 1)", "@exit(i32 noundef 0)"),
     ("safe_rshift", "icmp uge i64", "icmp sge i64"),
 )
+
+
+class Reject(Exception):
+    """The native reader named a line or definition outside its grammar."""
+
+
+def functions(text):
+    out = {}
+    for m in re.finditer(r"^define [^\n]*?@([\w.]+)\([^\n]*\{\n.*?^\}\n", text, re.M | re.S):
+        if m[1] in out:
+            raise Reject("duplicate function " + m[1])
+        out[m[1]] = m[0]
+    return out
+
+
+def lower(text, runtime, image="bodies"):
+    """The Lean table and its summary, translated by semantics_images."""
+    inputs = [x.encode() for x in (text, runtime["sail.c"], runtime["sail_failure.c"])]
+    try:
+        value = json.loads(run_checker("reconciliation/semantics_images", ["extracted", image], inputs))
+    except ValueError as e:
+        # Every refusal has a reason. Silence means that the reader failed.
+        if str(e) == "invalid Core inputs":
+            raise
+        raise Reject(str(e)) from e
+    return value["source"], value["summary"]
 
 
 def module(name):
@@ -163,7 +198,7 @@ def layout(summary, fields):
     offsets = []
     for symbol, field in CELLS:
         k = [s[0] for s in summary["symbols"]].index(symbol)
-        offsets.append((k, 8*fields.index(field) if field else 0, "i64"))
+        offsets.append([k, 8*fields.index(field) if field else 0, "i64"])
     check(summary["cells"] == offsets, "register layout")
 
 
@@ -173,28 +208,28 @@ def listings(folder):
         raw = gzip.decompress((folder/"ir"/(name+".ll.gz")).read_bytes())
         check(digest(raw) == want, "LLVM digest "+name)
         return raw.decode()
-    return load("armv9", image.LL), {n: load(n, want) for n, want in image.RUNTIME.items()}
+    return load("armv9", LL), {n: load(n, want) for n, want in RUNTIME.items()}
 
 
 def change(texts, function, left, right):
     """Edit one function of the model or of the runtime."""
     text, runtime = texts
-    if function in image.HELPERS:
-        name = image.HELPERS[function]
-        body = image.functions(runtime[name])[function]
+    if function in HELPERS:
+        name = HELPERS[function]
+        body = functions(runtime[name])[function]
         check(left in body, "missing control "+left)
         return text, runtime | {name: runtime[name].replace(body, body.replace(left, right, 1))}
-    names = [n for n in image.functions(text) if function in n and
-             (n in image.TARGETS or n == function)]
+    names = [n for n in functions(text) if function in n and
+             (n in TARGETS or n == function)]
     check(len(names) == 1, "control function "+function)
-    body = image.functions(text)[names[0]]
+    body = functions(text)[names[0]]
     check(left in body, "missing control "+left)
     return text.replace(body, body.replace(left, right, 1)), runtime
 
 
 def cut(text, names, rows=()):
     """The named functions with the given and their own top-level lines, unchanged."""
-    found = image.functions(text)
+    found = functions(text)
     names = [n for n in names if n in found]
     code = "\n".join(found[n] for n in names)
     head = [r for r in text.splitlines() if r.startswith("target ")]
@@ -211,7 +246,7 @@ def narrow(texts, summary):
     text, runtime = texts
     rows = ["%struct.zProcState"]+["@"+s for s, _ in summary["symbols"]]+summary["strings"]
     return cut(text, summary["functions"], rows), {
-        n: cut(t, [f for f in summary["functions"] if image.HELPERS.get(f) == n], ("@__stderrp", "@.str.1"))
+        n: cut(t, [f for f in summary["functions"] if HELPERS.get(f) == n], ("@__stderrp", "@.str.1"))
         for n, t in runtime.items()}
 
 
@@ -249,8 +284,8 @@ class Lean:
 def rejections(lean, texts, source):
     for function, left, right in MALFORMED:
         try:
-            image.lower(*change(texts, function, left, right))
-        except image.Reject as e:
+            lower(*change(texts, function, left, right))
+        except Reject as e:
             print("Reader rejected", function, "-", str(e)[:70], flush=True)
         else:
             check(False, "reader accepted "+right)
@@ -259,12 +294,12 @@ def rejections(lean, texts, source):
         changed = change(texts, function, left, right)
         if theorem is None:
             try:
-                image.lower(*changed)
-            except image.Reject:
+                lower(*changed)
+            except Reject:
                 print("Reader rejected a changed target in", function, flush=True)
                 continue
             check(False, "reader accepted "+right)
-        lean.good("SemanticsImage", image.lower(*changed)[0])
+        lean.good("SemanticsImage", lower(*changed)[0])
         lean.bad("SemanticsBodies", proofs, theorem)
         print("Changed body rejected by", theorem, flush=True)
     lean.good("SemanticsImage", source)
@@ -306,7 +341,7 @@ def main : IO Unit := do loop (← IO.getStdin) (← IO.getStdout)
 
 
 def native(fields, summary):
-    names = image.TARGETS+image.DECODERS
+    names = TARGETS+DECODERS
     check(names == summary["functions"][:len(names)], "function order")
     protos = "".join("int %s(%s);\n" % (n, "unsigned long long" if "SETPAN" in n or "A1enc" in n else "int")
                      for n in names)
@@ -321,7 +356,7 @@ def native(fields, summary):
             '    for (int i = 0; i < ' + str(n) + '; i++) if (scanf("%llu", c+i) != 1) return 2;\n' +
             "    for (int i = 0; i < 32; i++) zPSTATE[i] = 0xa5a5a5a5a5a5a500ull+i;\n" +
             "".join("    %s = c[%d];\n" % (p, i) for i, p in enumerate(place)) +
-            "    child = f >= %d;\n" % len(image.TARGETS) +
+            "    child = f >= %d;\n" % len(TARGETS) +
             "    if (child) { int s; fflush(stdout); pid_t p = fork(); if (p < 0) return 5;\n"
             "      if (p) { if (waitpid(p, &s, 0) != p || !WIFEXITED(s) || WEXITSTATUS(s) > 1) return 6;\n"
             '        if (WEXITSTATUS(s)) printf("aborted\\n");\n        continue; } }\n'
@@ -380,14 +415,21 @@ def conform(lean, small, fields, summary, cc):
     return {"cases": count, "stops": stops, "inputs": digest(rows.encode()), "outputs": digest(real.stdout.encode())}
 
 
-def report(source, summary, logs, native_result):
+def report(source, summary, logs, native_result, recorded=None):
+    driver = digest(read(Path(__file__), 1 << 20))
+    if recorded is not None:
+        # An issued report keeps the driver digest of its own run.
+        name = Path(__file__).name
+        driver = json.loads(run_checker("reconciliation/semantics_records",
+                                        ["bodies", HERE/"semantics_records/cases.json"],
+                                        [serialized({name: x}) for x in (driver, recorded)]))[name]
     files = {n: module(n) for n in AUDITED}
     claims = validate(files, {n: logs[n] for n in AUDITED})
     return serialized({"modules": {n: digest((source if n == "SemanticsImage" else module(n)).encode())
                                    for n in MODULES},
                        "logs": logs, "claims": claims, "summary": summary, "native": native_result,
                        "controls": [len(MALFORMED), len(BODIES), len(PROOFS)],
-                       "driver": digest(read(Path(__file__), 1 << 20))})
+                       "driver": driver})
 
 
 def main():
@@ -404,14 +446,13 @@ def main():
     check(bool(a.lean) == bool(a.out), "use --lean with --out")
     texts, fields = listings(a.semantics), model(a.model)
     clauses(a.sail)
-    source, summary = image.lower(*texts)
+    source, summary = lower(*texts)
     layout(summary, fields)
-    summary = json.loads(json.dumps(summary))
     print("Matched the LLVM bodies, C layout and Sail clauses.", flush=True)
     if a.archive:
         old = read(a.archive/"report.json", 1 << 20)
         value = json.loads(old)
-        check(report(source, summary, value["logs"], value["native"]) == old, "changed report")
+        check(report(source, summary, value["logs"], value["native"], value["driver"]) == old, "changed report")
         check(read(a.archive/"SemanticsImage.lean", 1 << 20) == source.encode(), "changed image")
         print("Matched", value["claims"], "proof records", digest(old))
         return
@@ -422,7 +463,7 @@ def main():
         print("Compiled and kernel-checked", len(logs), "modules.", flush=True)
         # The test and the controls use the extracted functions, which lower to the same data.
         small = narrow(texts, summary)
-        check(image.lower(*small)[0] == source, "extracted functions")
+        check(lower(*small)[0] == source, "extracted functions")
         result = conform(lean, small, fields, summary, a.cc)
         rejections(lean, small, source)
     data = report(source, summary, logs, result)

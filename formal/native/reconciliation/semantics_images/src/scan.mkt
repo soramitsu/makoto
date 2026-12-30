@@ -1,0 +1,153 @@
+// Tokens of the closed LLVM grammar. Every opcode has one production,
+// so a line is read from left to right without backtracking.
+use std::bytes::equal;
+use std::bytes::find;
+
+pub fn start(at: usize) -> Scan {
+    Scan { at: at, ok: true }
+}
+
+pub fn complete(s: &[u8], c: &Scan) -> bool {
+    c.ok && c.at == s.len()
+}
+
+fn ahead(s: &[u8], at: usize, text: &[u8]) -> bool
+    ensures result ==> at + text.len() <= s.len()
+{
+    at <= s.len() && text.len() <= s.len()-at && equal(&s[at..at+text.len()],&text)
+}
+
+pub fn optional(s: &[u8], c: &mut Scan, text: &[u8]) -> bool {
+    if !c.ok || !ahead(&s,c.at,&text) { return false; }
+    c.at += text.len();
+    true
+}
+
+pub fn literal(s: &[u8], c: &mut Scan, text: &[u8]) -> bool {
+    let found = optional(&s,&mut c,&text);
+    if !found { c.ok = false; }
+    found
+}
+
+fn member(x: u8, wide: bool) -> bool {
+    (x >= 48 && x <= 57) || (wide && (x == 46 || x == 95 || (x >= 65 && x <= 90) || (x >= 97 && x <= 122)))
+}
+
+fn run(s: &[u8], c: &mut Scan, wide: bool) -> Span
+    ensures result.start == old(c).at && result.end == c.at && result.next == c.at
+    ensures c.ok ==> old(c).ok && result.start < result.end && result.end <= s.len()
+{
+    let from = c.at;
+    let mut p = from;
+    if c.ok {
+        while p < s.len() && member(s[p],wide)
+            invariant from <= p
+            invariant p == from || p <= s.len()
+            decreases s.len()-p
+        {
+            p += 1;
+        }
+        if p == from { c.ok = false; }
+        c.at = p;
+    }
+    Span { start: from, end: p, next: p }
+}
+
+pub fn digits(s: &[u8], c: &mut Scan) -> Span {
+    run(&s,&mut c,false)
+}
+
+pub fn name(s: &[u8], c: &mut Scan) -> Span {
+    run(&s,&mut c,true)
+}
+
+pub fn one_of(s: &[u8], c: &mut Scan, words: &[u8]) -> usize {
+    let before = c.ok;
+    let mut from = 0usize;
+    let mut n = 0usize;
+    while from < words.len()
+        invariant n <= from
+        invariant c.ok == before
+        decreases words.len()-from
+    {
+        let end = find(&words,b"|",from);
+        if end <= from || end > words.len() { return 0; }
+        n += 1;
+        let found = optional(&s,&mut c,&words[from..end]);
+        if found { return n; }
+        if end == words.len() { return 0; }
+        from = end+1;
+    }
+    0
+}
+
+pub fn kind(s: &[u8], c: &mut Scan) -> u8 {
+    let found = one_of(&s,&mut c,b"i1|i8|i32|i64|ptr");
+    if found > 0 && found < 6 { return (found-1) as u8; }
+    c.ok = false;
+    9
+}
+
+fn none(at: usize) -> Span {
+    Span { start: at, end: at, next: at }
+}
+
+pub fn operand(s: &[u8], c: &mut Scan) -> Operand {
+    let from = c.at;
+    let found = optional(&s,&mut c,b"%");
+    if found {
+        let n = digits(&s,&mut c);
+        return Operand { form: 1, text: n };
+    }
+    let truth = one_of(&s,&mut c,b"true|false");
+    if truth > 0 {
+        return Operand { form: 3, text: Span { start: from, end: c.at, next: c.at } };
+    }
+    let found = optional(&s,&mut c,b"@.str");
+    if found {
+        // A dot belongs to the name only when digits follow it.
+        if c.at < s.len() && s[c.at] == 46 && s.len()-c.at > 1 && member(s[c.at+1],false) {
+            c.at += 1;
+            digits(&s,&mut c);
+        }
+        return Operand { form: 4, text: Span { start: from, end: c.at, next: c.at } };
+    }
+    if c.ok && from < s.len() && (s[from] == 45 || member(s[from],false)) {
+        optional(&s,&mut c,b"-");
+        let n = digits(&s,&mut c);
+        return Operand { form: 2, text: Span { start: from, end: n.end, next: n.end } };
+    }
+    c.ok = false;
+    Operand { form: 0, text: none(from) }
+}
+
+pub fn place(s: &[u8], c: &mut Scan) -> Place {
+    let from = c.at;
+    let found = optional(&s,&mut c,b"%");
+    if found {
+        let n = digits(&s,&mut c);
+        return Place { form: 1, text: Span { start: from, end: n.end, next: n.end },
+                       base: n, owner: none(0), index: none(0) };
+    }
+    let found = optional(&s,&mut c,b"@");
+    if found {
+        let n = name(&s,&mut c);
+        return Place { form: 2, text: Span { start: from, end: n.end, next: n.end },
+                       base: n, owner: none(0), index: none(0) };
+    }
+    let found = optional(&s,&mut c,b"getelementptr inbounds nuw (");
+    if found {
+        let head = c.at;
+        literal(&s,&mut c,b"%struct.");
+        let tail = name(&s,&mut c);
+        literal(&s,&mut c,b", ptr @");
+        let base = name(&s,&mut c);
+        literal(&s,&mut c,b", i32 0, i32 ");
+        let index = digits(&s,&mut c);
+        literal(&s,&mut c,b")");
+        return Place { form: 3, text: Span { start: from, end: c.at, next: c.at }, base: base,
+                       owner: Span { start: head, end: tail.end, next: tail.end }, index: index };
+    }
+    c.ok = false;
+    Place { form: 0, text: none(from), base: none(from), owner: none(from), index: none(from) }
+}

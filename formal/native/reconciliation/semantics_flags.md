@@ -148,8 +148,8 @@ of the body report. `--archive` compares all of it with the present sources.
 
 ## Trusted parts
 
-* The Lean kernel and the reader `semantics_flags_image.py`, which turns LLVM
-  text into the program data. It rejects every line outside its grammar.
+* The Lean kernel and the [LLVM reader](semantics_images/README.md), which turns
+  the text into the program data. It rejects every line outside its grammar.
 * The meaning that `SemanticsFlagMachine` and `SemanticsFlagMemory` give to
   LLVM instructions and to `malloc`, `free`, `realloc`, `strlen`,
   `__strcpy_chk` and `llvm.objectsize`.

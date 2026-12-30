@@ -22,11 +22,20 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 import semantics_bodies as bodies
-import semantics_flags_image as image
-import semantics_image
 import semantics_link as link
 from operand_proofs import HERE, check, digest, read, serialized
 
+FLAG = "zdecode_%s_aarch64_instrs_integer_flags_%s"
+DECODERS = [FLAG % (k, k) for k in ("cfinv", "axflag", "xaflag")]
+DECODERS += ["zdecode_aarch32_instrs_SETPAN_%senc_A_txt" % k for k in ("A1", "T1")]
+SAIL = ("safe_rshift", "kill_sail_string", "copy_sail_string", "create_sail_string", "sail_int_get_ui",
+        "convert_sail_int_of_mach_int", "recreate_sail_int", "sail_free", "sail_malloc")
+HELPERS = {n: "sail.c" for n in SAIL} | {"sail_assert": "sail_failure.c"}
+# Library functions that the block memory and the byte memory define.
+OUTSIDE = ("free", "malloc", "realloc", "strlen", "__strcpy_chk", "llvm.objectsize.i64.p0",
+           "__gmpz_set_ui", "__gmpz_set_si", "__gmpz_get_ui")
+# The native reader that lowers the image.
+READER = tuple("semantics_images/src/%s.mkt" % n for n in ("image", "listing", "main", "scan"))
 IMAGE = "SemanticsFlagImage"
 NEW = ("SemanticsFlagMachine", "SemanticsFlagMemory", "SemanticsFlagSimulation", IMAGE, "SemanticsFlagHeap",
        "SemanticsFlagInstance", "SemanticsFlagQuick", "SemanticsFlagRuns", "SemanticsFlagThumb",
@@ -143,7 +152,7 @@ MALFORMED = (
     ("convert_sail_int_of_mach_int", "@__gmpz_set_si(", "@__gmpz_set("),
     ("sail_assert", "@exit(i32 noundef 1)", "@exit(i32 noundef 0)"),
 )
-CFINV, _, _, _, SETPAN_T1 = image.DECODERS
+CFINV, _, _, _, SETPAN_T1 = DECODERS
 SIM, MEM = "SemanticsFlagSimulation", "SemanticsFlagMemory"
 # Function, original text, changed text, module and first theorem that must fail.
 IMAGES = (
@@ -224,7 +233,7 @@ class Listing:
     """A pinned LLVM text, split once into functions and top-level lines."""
 
     def __init__(self, text):
-        self.functions = image.functions(text)
+        self.functions = bodies.functions(text)
         self.calls = {n: list(dict.fromkeys(re.findall(r"(?:call|invoke)[^\n@]*@([\w.]+)\(", b)))
                       for n, b in self.functions.items()}
         self.rows, self.declared, self.attributes, self.target = {}, {}, {}, []
@@ -281,8 +290,8 @@ def below(calls, roots):
 
 def narrow(main, runtime, calls):
     """The functions of the earlier image and of this one."""
-    wanted = below(calls, [*image.DECODERS, *semantics_image.TARGETS, *semantics_image.DECODERS,
-                           *semantics_image.HELPERS])
+    wanted = below(calls, [*DECODERS, *bodies.TARGETS, *bodies.DECODERS,
+                           *bodies.HELPERS])
     return main.cut(wanted), {n: x.cut(wanted) for n, x in runtime.items()}
 
 
@@ -299,7 +308,7 @@ def census(calls, names):
                 new |= masks.get(y, 0)
             if new != masks[n]:
                 masks[n], changed = new, True
-    have = sum(code[n] for n in {*image.OUTSIDE, "fprintf", "exit"} if n in code)
+    have = sum(code[n] for n in {*OUTSIDE, "fprintf", "exit"} if n in code)
     done = [n for n in names if masks[n] | have == have]
     rows = [["modelled", 0, len(done)]]
     for title, row in LIBRARY:
@@ -308,14 +317,14 @@ def census(calls, names):
         have |= sum(code[n] for n in row)
         rows.append([title, len(row), sum(masks[n] | have == have for n in names)])
     check(rows[-1][2] == len(names) == 3909 and
-          sorted(done) == sorted(image.DECODERS+semantics_image.DECODERS), "decoder counts "+str(rows))
+          sorted(done) == sorted(DECODERS+bodies.DECODERS), "decoder counts "+str(rows))
     return rows
 
 
 def reach(calls, summary):
     """What each of the five decoders calls, directly or not."""
     out = {}
-    for name in image.DECODERS:
+    for name in DECODERS:
         seen = below(calls, [name])
         out[name] = {"functions": [n for n in seen if n in calls], "library": sorted(n for n in seen if n not in calls)}
     check({f for r in out.values() for f in r["functions"]} == set(summary["functions"]), "reached functions")
@@ -357,8 +366,8 @@ def until(text, theorem):
 def rejections(lean, small, source):
     for function, left, right in MALFORMED:
         try:
-            image.lower(*change(small, function, left, right))
-        except (image.Reject, semantics_image.Reject) as e:
+            bodies.lower(*change(small, function, left, right), "flags")
+        except bodies.Reject as e:
             print("Reader rejected", function, "-", str(e)[:70], flush=True)
         else:
             check(False, "reader accepted "+right)
@@ -385,7 +394,7 @@ def rejections(lean, small, source):
     check(not re.search(r"\b(program|p\d+)\b", "".join(module(n) for n in ("SemanticsFlagHeap", "SemanticsFlagInstance"))),
           "use of the program")
     for function, left, right, name, theorem in IMAGES:
-        changed = image.lower(*change(small, function, left, right))[0]
+        changed = bodies.lower(*change(small, function, left, right), "flags")[0]
         rows = [(a, b) for a, b in zip(source.splitlines(), changed.splitlines(), strict=True) if a != b]
         check(rows and all(re.match(r" |/-- SHA", a) for a, _ in rows), "changed table")
         r = lean.build(IMAGE, changed)
@@ -397,8 +406,8 @@ def rejections(lean, small, source):
 def change(texts, function, left, right):
     text, runtime = texts
     for name, listing in (("", text), *runtime.items()):
-        body = image.functions(listing).get(function)
-        if body and (name == "" or image.HELPERS.get(function) == name):
+        body = bodies.functions(listing).get(function)
+        if body and (name == "" or HELPERS.get(function) == name):
             check(left in body, "missing control "+left)
             new = listing.replace(body, body.replace(left, right, 1))
             return (new, runtime) if name == "" else (text, runtime | {name: new})
@@ -493,7 +502,7 @@ partial def loop (i o : IO.FS.Stream) : IO Unit := do
   o.putStrLn (step s.trimAscii.toString)
   loop i o
 def main : IO Unit := do loop (← IO.getStdin) (← IO.getStdout)
-""" % ",".join('"%s"' % n for n in image.DECODERS)
+""" % ",".join('"%s"' % n for n in DECODERS)
 
 NATIVE = """#include <stdbool.h>
 #include <stdio.h>
@@ -582,9 +591,9 @@ int main(void) {
 def native(fields):
     place = ["zPSTATE+%d" % fields.index(f) if f else "&"+s for s, f in bodies.CELLS]
     place += ["zPSTATE+%d" % fields.index(FIELDS[k]) for k in sorted(FIELDS)]
-    return (NATIVE.replace("/*PROTOTYPES*/", "\n".join("int %s(word);" % n for n in image.DECODERS))
+    return (NATIVE.replace("/*PROTOTYPES*/", "\n".join("int %s(word);" % n for n in DECODERS))
             .replace("/*CELLS*/", ", ".join(place))
-            .replace("/*CALLS*/", "\n".join("  case %d: r = %s(x); break;" % x for x in enumerate(image.DECODERS))))
+            .replace("/*CALLS*/", "\n".join("  case %d: r = %s(x); break;" % x for x in enumerate(DECODERS))))
 
 
 def inputs():
@@ -700,14 +709,14 @@ def rebuild(a, chosen, work, lean):
 def parents(a, small):
     """The earlier modules that this proof imports, with the digests of their own reports."""
     value = json.loads(read(a.bodies/"report.json", 1 << 20))["modules"]
-    source, summary = semantics_image.lower(*small)
+    source, summary = bodies.lower(*small)
     check(read(a.bodies/"SemanticsImage.lean", 1 << 20) == source.encode(), "earlier image")
     files = {n: source if n == "SemanticsImage" else module(n) for n in EARLIER}
     files[CONTRACTS] = module(CONTRACTS)
     want = {n: value[n] for n in EARLIER}
     want[CONTRACTS] = json.loads(read(a.runtime/"report.json", 8 << 20))["files"][CONTRACTS+".lean"]
     check({n: digest(t.encode()) for n, t in files.items()} == want, "changed earlier module")
-    return files, json.loads(json.dumps(summary))
+    return files, summary
 
 
 def audit(logs):
@@ -732,9 +741,9 @@ def audit(logs):
 
 
 def report(source, facts, logs, native_result, recorded=None):
-    drivers = {n: digest(read(HERE/n, 1 << 20)) for n in ("semantics_flags.py", "semantics_flags_image.py")}
+    drivers = {n: digest(read(HERE/n, 1 << 20)) for n in ("semantics_flags.py", *READER)}
     if recorded is not None:
-        # Compare old reports only after authenticating both active readers.
+        # Compare old reports only after authenticating the active driver and reader.
         drivers = json.loads(link.ir.record("flags", drivers, recorded, args=(link.ir.PLAN,)))
     check(states(inputs().splitlines()).items() <= native_result.items(), "changed test states")
     return serialized(facts | {
@@ -767,8 +776,7 @@ def main():
     clauses(a.sail)
     small = narrow(main_, runtime, calls)
     earlier, old = parents(a, small)
-    source, summary = image.lower(*small)
-    summary = json.loads(json.dumps(summary))
+    source, summary = bodies.lower(*small, "flags")
     fields = bodies.model(a.model)
     layout(a.model.read_text(), summary, fields, old)
     chosen = sources(a)

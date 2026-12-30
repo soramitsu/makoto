@@ -5318,6 +5318,40 @@ used only for the modeled positive cases. Replaying the historical packet
 and original no-fold model still requires those inputs. All eight packet
 schedules and three 2,573-row inventories passed after the launcher changes.
 
+### LLVM readers for the instruction bodies and flag decoders
+
+```sh
+d=formal/native/reconciliation
+sh "$d/semantics_images/test.sh"
+sh "$d/semantics_records/test.sh"
+rg --files formal -g '*.py' | wc -l
+```
+
+At this checkpoint 89 Python files remained under `formal/`. The
+[LLVM reader](../formal/native/reconciliation/semantics_images/README.md)
+replaced `semantics_image.py` and `semantics_flags_image.py`. Both tables
+and summaries matched the originals byte for byte on extracted listings.
+Both readers agreed on 4,246 changed listings for each image, 5,671
+translations and 2,744 refusals with the same text. In the other 77 cases
+the original stopped with an exception and the native reader refuses. The
+flag tables also matched on a retained 325 MB listing of the whole model,
+without the two calls that neither reader accepts.
+Release, independent verification and the locked rebuild accepted 4,016
+obligations, without a signed specification review. All 762 examples,
+including those of the library modules, passed under the address and
+thread sanitizers.
+The [body](../formal/native/reconciliation/semantics_bodies.md) and
+[flag](../formal/native/reconciliation/semantics_flags.md) drivers matched on
+all 22 malformed listings and 18 changed images. Lean was not run.
+
+**Open.** The pinned listings in `qualification-semantics-20261222` were not
+available. Repeat the archive checks of the body, flag and threaded drivers
+there before citing this reader in a new receipt. The self-hosted package
+driver does not compile this package yet, because it refuses an owned buffer
+in a record with two or more vectors. Three postconditions of
+`std::source_text::find_marker` stayed open with the verifier used here, so
+`semantics_records` was checked with the previous version of that module.
+
 ### Relocated sites and counter continuation
 
 The [relocation reader](../formal/native/reconciliation/relocation/README.md)

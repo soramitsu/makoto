@@ -15,7 +15,6 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 import semantics_bodies
-import semantics_image as image
 import semantics_link as link
 from operand_proofs import HERE, check, digest, read, serialized, validate
 
@@ -60,8 +59,8 @@ MUTATIONS = (
 # Compiled function, original text, changed text, module and first theorem that must fail.
 IMAGES = (
     ("zConditionHolds", "icmp eq i64 %56, 1", "icmp eq i64 %56, 0", "SemanticsCondition", "passed_seven"),
-    (image.DECODERS[0], "icmp ne i64 %14, 15", "icmp ne i64 %14, 14", "SemanticsDecoder", "call_a1"),
-    (image.DECODERS[1], "label %11, label %13", "label %13, label %11", "SemanticsDecoder", "skip_t1"),
+    (semantics_bodies.DECODERS[0], "icmp ne i64 %14, 15", "icmp ne i64 %14, 14", "SemanticsDecoder", "call_a1"),
+    (semantics_bodies.DECODERS[1], "label %11, label %13", "label %13, label %11", "SemanticsDecoder", "skip_t1"),
     ("sail_assert", "label %8, label %9", "label %9, label %8", "SemanticsDecoder", "call_a1"),
 )
 
@@ -124,7 +123,7 @@ def recompile(proof, semantics):
     """Change one compiled function and rebuild every proof up to the failure."""
     texts = semantics_bodies.listings(semantics)
     for function, left, right, module_, theorem in IMAGES:
-        changed = image.lower(*semantics_bodies.change(texts, function, left, right))[0]
+        changed = semantics_bodies.lower(*semantics_bodies.change(texts, function, left, right))[0]
         for name in ("SemanticsImage", "SemanticsBodies", "SemanticsBodyDuty", "SemanticsCondition"):
             text = changed if name == "SemanticsImage" else module(name)
             r = proof.build(name, text)

@@ -1,0 +1,46 @@
+mod scan;
+mod listing;
+mod image;
+
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use listing::Listing;
+use listing::index;
+
+fn pinned(position: usize, text: &[u8]) -> bool uses io {
+    let digest = std::sha256::hex(&text);
+    let same = if position == 0 {
+        equal(&digest,b"8d91f21c8503f47c95eb1362e513fc6ac81464ada3f5f2ee127107d496e8ef9d")
+    } else if position == 1 {
+        equal(&digest,b"92ccf522b662353e4a76f6dd53cddb674454dc2c145aae916bafb2173ca19a81")
+    } else {
+        equal(&digest,b"8ee184d2d2c54af090e5e169541e734c1f63b08024a6b5734e454256953a7024")
+    };
+    if !same { eprint_bytes(b"LLVM digest\n"); }
+    same
+}
+
+fn load(position: usize, check: bool) -> Option<Listing> uses alloc,env,fs,io {
+    if position > 2 { return None; }
+    let text = read_argument(position+3,536870912)?;
+    if check && !pinned(position,&text) { return None; }
+    index(text)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let inputs = path_argument(1)?;
+    let check = equal(&inputs,b"pinned");
+    if !check && !equal(&inputs,b"extracted") { return None; }
+    let mode = path_argument(2)?;
+    let wide = equal(&mode,b"flags");
+    if !wide && !equal(&mode,b"bodies") { return None; }
+    let model = load(0,check)?;
+    let sail = load(1,check)?;
+    let failure = load(2,check)?;
+    image::packet(wide,&model,&sail,&failure)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}
