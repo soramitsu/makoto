@@ -6,6 +6,7 @@
 # of each report with sorted keys, or the reason for a refusal. This check
 # does not run Lean. verify.sh does.
 set -euo pipefail
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 native=$(cd "$here/.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/closed-fixtures.XXXXXXXX")
@@ -54,7 +55,9 @@ check() {
             case $form in
                 units) value=$(jq -acjS '{rows,source}' out | hash) ;;
                 report) value=$(jq -acjS . out | hash) ;;
-                code) value="$(jq -acjS . out | hash) $(hash <code)" ;;
+                code)
+                    value=$(jq -acjS . out | hash)
+                    value="$value $(hash <code)" ;;
                 text) value=$(tr -d '\n' <out) ;;
             esac ;;
         1|3)
@@ -139,6 +142,14 @@ while read -r id pc index word; do
     check "slot $id $pc $index $word" text trace changed library core.json request
 done <"$here/fixture/slots"
 
+# rejects STATUS COMMAND...: a reason, and no report
+rejects() {
+    local expected=$1 status=0
+    shift
+    "$@" >out 2>err || status=$?
+    [ "$status" = "$expected" ] && [ ! -s out ] && [ -s err ] || fail "accepted malformed input: $*"
+}
+
 # The Text routines, whose loans another checker projects
 text() { bash "$native/fixture_trace.sh" text "$1" core.json; }
 check text report text text
@@ -156,6 +167,8 @@ word=0x54000089
 change text payload::byte_and_string_payloads 6 "$word" changed-visits
 check "changes 6 $word" text trace changes text core.json "$((word))" changed-0 changed-1 changed-2 changed-visits
 check 'changes text' text trace changes text core.json "$((word))" changed-0 text changed-2 changed-visits
+# A file that is no image breaks the observer. That is not a refused change.
+rejects 1 trace changes text core.json "$((word))" changed-0 names changed-2 changed-visits
 check mutations text bash "$native/core_closed.sh" mutations library core.json
 
 # Argument registers of callees with one narrow argument
@@ -178,12 +191,6 @@ else
 fi
 
 # An absent fixture is refused, and malformed inputs end without a report.
-rejects() {
-    local expected=$1 status=0
-    shift
-    "$@" >out 2>err || status=$?
-    [ "$status" = "$expected" ] && [ ! -s out ] && [ -s err ] || fail "accepted malformed input: $*"
-}
 echo '["payload::absent"]' >one
 rejects 3 observe units plain core.json library all one
 echo '["payload::scalar_payloads"' >one

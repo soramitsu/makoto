@@ -2,8 +2,9 @@
 # Exercise linked, Core and proof-level rejections. core_controls plans
 # each change and accepts only the expected refusal.
 set -euo pipefail
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() { echo 'usage: core_verify.sh --mutations --core CORE --object IMAGE [--proof-only]'; }
-bad() { echo "core_verify.sh --mutations: $1" >&2; usage >&2; exit 2; }
+bad() { printf 'core_verify.sh --mutations: %s\n' "$1" >&2; usage >&2; exit 2; }
 native=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 core='' image='' proof_only=
 while [ "$#" -gt 0 ]; do
@@ -81,17 +82,21 @@ if [ -z "$proof_only" ]; then
         tail -n +2 "$work/change" >"$work/mutant.dylib"
         [ "$(wc -c <"$work/mutant.dylib")" -eq "$size" ] || { echo 'invalid control image length' >&2; exit 1; }
         cp "$work/core" "$work/core.json"
-        if [ "$(jq -r .strict "$work/header")" = true ]; then "$control" strict "$work/core" >"$work/core.json"; fi
-        observe image "$(jq -er .label "$work/header")" "$work/results" --core "$work/core.json" \
-            --object "$work/mutant.dylib" --only "$(jq -er .name "$work/header")"
+        strict=$(jq -r .strict "$work/header")
+        label=$(jq -er .label "$work/header")
+        name=$(jq -er .name "$work/header")
+        if [ "$strict" = true ]; then "$control" strict "$work/core" >"$work/core.json"; fi
+        observe image "$label" "$work/results" --core "$work/core.json" --object "$work/mutant.dylib" --only "$name"
         last=$(jq -r .last "$work/header")
         index=$((index+1))
     done
 fi
 
 "$control" destination "$work/core" >"$work/changed"
-refused copy "$(jq -er .copy "$work/plan")" "$copies" "$work/changed"
-set -- --core "$work/core" --object "$work/image" --only "$(jq -er .entry "$work/plan")"
+label=$(jq -er .copy "$work/plan")
+refused copy "$label" "$copies" "$work/changed"
+name=$(jq -er .entry "$work/plan")
+set -- --core "$work/core" --object "$work/image" --only "$name"
 report=$work/archive/core-results.json
 bash "$native/core_verify.sh" "$@" --output "$work/archive" >/dev/null
 bash "$native/core_verify.sh" "$@" --replay "$report" --output "$work/replayed" >/dev/null
@@ -111,7 +116,7 @@ jq -j .proof "$work/plan" >"$work/proof.lrat"
 count=$(jq '.invalid|length' "$work/plan")
 for ((i=0; i<count; i++)); do
     jq -j --argjson i "$i" '.invalid[$i][1]' "$work/plan" >"$work/proof.lrat"
-    refused rup "$(jq -r --argjson i "$i" '.invalid[$i][0]' "$work/plan")" \
-        "$MAKOTO_RUP_CHECK" "$work/problem.cnf" "$work/proof.lrat"
+    label=$(jq -er --argjson i "$i" '.invalid[$i][0]' "$work/plan")
+    refused rup "$label" "$MAKOTO_RUP_CHECK" "$work/problem.cnf" "$work/proof.lrat"
 done
 finished=yes

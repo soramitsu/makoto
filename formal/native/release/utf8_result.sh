@@ -63,9 +63,13 @@ if [[ $mode = public || $mode = assign ]]; then
     export MAKOTO_MODULE_IDENTITY
 fi
 
+# This script needs process substitution, so it cannot use POSIX mode. A
+# step inside a command substitution then has to return its own failure.
 digest() {
-    printf '%s\n' "${1##*/}" >"$work/name"
-    (cd "$(dirname "$1")" && "$audit" hashes "$work/name") | jq -er '.[]'
+    local folder
+    folder=$(dirname "$1") || return 1
+    printf '%s\n' "${1##*/}" >"$work/name" || return 1
+    (cd "$folder" && "$audit" hashes "$work/name") | jq -er '.[]'
 }
 publish() {
     jq -cS . "$1" >"$work/sorted"
@@ -199,7 +203,9 @@ public_proof() {
     jq -er '.[][0]' "$work/modules" >"$work/names"
     printf '{}' >"$work/compiled"
     record() {
-        jq -cS --arg name "$1" --arg hash "$(digest "$2")" '.+{($name):$hash}' "$work/compiled" >"$work/next"
+        local hash
+        hash=$(digest "$2")
+        jq -cS --arg name "$1" --arg hash "$hash" '.+{($name):$hash}' "$work/compiled" >"$work/next"
         mv "$work/next" "$work/compiled"
     }
     record MakotoPkg.Defs "$saved/definitions"
@@ -244,10 +250,11 @@ public_proof() {
 # Check either consumer against the exact archived proof selected by its
 # public receipt. Both use the image and Core stored with that proof.
 dependent() {
-    local leaf
+    local leaf receipt
     cp "$1" "$work/public"
     leaf=$("$suite" directory "$work/public")
-    validator=$(dirname "$(realpath "$1")")/$leaf
+    receipt=$(realpath "$1")
+    validator=$(dirname "$receipt")/$leaf
     "$suite" canonical "$work/public" >"$work/selected"
     "$suite" canonical "$validator/utf8-result.json" >"$work/archived"
     cmp -s "$work/selected" "$work/archived" || { echo 'changed public UTF-8 receipt' >&2; exit 1; }
@@ -259,9 +266,10 @@ dependent() {
 }
 
 words_proof() {
-    local covered name pc word
+    local covered name pc word proof
     audit=${MAKOTO_PROGRESS_AUDIT:-$(literal_build release/progress_audit)}
-    dependent "$(cd -- "${args[0]}" && pwd -P)/utf8-result.json"
+    proof=$(cd -- "${args[0]}" && pwd -P)
+    dependent "$proof/utf8-result.json"
     local code=(release/utf8_result.sh utf8_machine/selection.json release/utf8_words_result.lean.inc)
     sources "${code[@]}" >"$work/code"
     entry simdutf8::utf8_words "$saved/image" private
@@ -363,7 +371,8 @@ assignment_proof() {
 }
 
 if [[ $mode = block ]]; then
-    verify_blocks "$(cd -- "${args[0]}" && pwd -P)" "$out"
+    inputs=$(cd -- "${args[0]}" && pwd -P)
+    verify_blocks "$inputs" "$out"
     jq -r .theorem "$work/block"
     finished=yes
     exit 0

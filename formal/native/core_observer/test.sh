@@ -6,6 +6,7 @@
 # each report with sorted keys, or the reason for a refusal. This check
 # does not run Lean. verify.sh does.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 native=$(CDPATH='' cd "$here/.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/core-observer.XXXXXXXX")
@@ -29,13 +30,18 @@ fail() { echo "$1" >&2; exit 1; }
 tab=$(printf '\t')
 : >seen
 # digest FILE: ignore key order and the order of the store events.
-digest() { jq -cS 'walk(if type=="object" and has("events") then .events|=sort else . end)' "$1" | shasum -a 256 | cut -d' ' -f1; }
+digest() {
+    jq -cS 'walk(if type=="object" and has("events") then .events|=sort else . end)' "$1" >sorted
+    shasum -a 256 <sorted | cut -d' ' -f1
+}
 # record LABEL FILE...: digests of complete reports
 record() {
     label=$1
     shift
+    : >digests
+    for report in "$@"; do digest "$report" >>digests; done
     printf '%s\t' "$label" >>seen
-    for report in "$@"; do digest "$report"; done | paste -sd' ' - >>seen
+    paste -sd' ' digests >>seen
 }
 # check LABEL COMMAND...: one report on standard output, or a refusal
 check() {
@@ -154,6 +160,23 @@ for call in 'terms image core' 'frame word image core' 'code scalar core image i
     # shellcheck disable=SC2086
     sh "$native/core_observe.sh" $call >out 2>err || status=$?
     [ "$status" = 2 ] && [ ! -s out ] || fail "accepted $call"
+done
+
+# The verifier has to stop at the first program that does not build, with
+# either shell, before it looks for the program.
+printf '#!/bin/sh\necho "no build" >&2\nexit 1\n' >broken
+chmod +x broken
+for shell in sh bash; do
+    for name in MAKOTO_IMAGE_READER MAKOTO_CORE_OBSERVER MAKOTO_CORE_EQUIVALENCE MAKOTO_RUP_CHECK; do
+        status=0
+        (
+            export KAMOTSU="$work/broken" MAKOTO_CORE_EQUIVALENCE=false MAKOTO_RUP_CHECK=false
+            unset "$name"
+            exec "$shell" "$native/core_verify.sh" --core core --object image --output unbuilt
+        ) >out 2>err || status=$?
+        [ "$status" = 1 ] && [ ! -s out ] && [ "$(cat err)" = 'no build' ] && [ -z "$(ls -A unbuilt)" ] ||
+            { cat err >&2; fail "$shell core_verify.sh went on without $name (status $status)"; }
+    done
 done
 echo "Matched $(grep -vc 'refused: ' seen) reports and $(grep -c 'refused: ' seen) refusals."
 finished=yes

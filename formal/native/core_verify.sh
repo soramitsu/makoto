@@ -3,6 +3,7 @@
 # linked ARM64 entries. core_equivalence states each theorem from both
 # symbolic evaluators. Lean, leanchecker and the RUP reader check it.
 set -euo pipefail
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 usage() {
     echo 'usage: core_verify.sh --core CORE --object IMAGE --output DIR [--only NAME]... [--replay REPORT]'
@@ -10,30 +11,33 @@ usage() {
     echo '       core_verify.sh --signed-abi [--compiler MAKOTOC]'
     echo '       core_verify.sh --effect-catalog'
 }
-bad() { echo "core_verify.sh: $1" >&2; usage >&2; exit 2; }
-fail() { echo "$1" >&2; exit 1; }
+bad() { printf 'core_verify.sh: %s\n' "$1" >&2; usage >&2; exit 2; }
+fail() { printf '%s\n' "$1" >&2; exit 1; }
 hash() { shasum -a 256 <"$1" | cut -d' ' -f1; }
 
 # check_one ID: state, prove and recheck one entry inside a private
 # directory. Print its report row last.
 check_one() {
-    local id=$1 row name address allow tactic heartbeats module proof
+    local id=$1 row name address kernel large start allow tactic heartbeats module proof goal cnf=null lrat=null
     row=$(jq -c --argjson id "$id" '.[]|select(.id==$id)' "$work/selected")
     name=$(jq -r .name <<<"$row")
     address=$(jq -r .address <<<"$row")
     allow=true
     tactic='bv_decide (config := { binaryProofs := false, trimProofs := false, timeout := 120 })'
-    if [ "$(jq -r .kernel <<<"$row")" = true ]; then
+    kernel=$(jq -r .kernel <<<"$row")
+    if [ "$kernel" = true ]; then
         allow=false
         tactic='first | rfl | (simp +zetaDelta <;> grind)'
     fi
     # Optimized tags and signed encoders expand their nested loops into a
     # single theorem.
     heartbeats=400000
-    if [ "$(jq -r .large <<<"$row")" = true ]; then heartbeats=2000000; fi
+    large=$(jq -r .large <<<"$row")
+    if [ "$large" = true ]; then heartbeats=2000000; fi
     module=CoreNative$id
     "$equivalence" "$work/core" "$work/ranges" "$work/image" "$id" "entry$id" "$tactic" >"$work/$id.goal"
-    if [ "$(head -c 13 "$work/$id.goal")" = 'Unsupported: ' ]; then
+    start=$(head -c 13 "$work/$id.goal")
+    if [ "$start" = 'Unsupported: ' ]; then
         cat "$work/$id.goal" >&2
         exit 1
     fi
@@ -63,13 +67,15 @@ check_one() {
             -o "$dest/$module.olean" "$dest/$module.lean" || exit 1
         leanchecker "$module" || exit 1
     ) || exit 1
-    set -- null null
     if [ "$allow" = true ]; then
         literal_rup "$proof" || exit 1
-        set -- "\"$(hash "$proof/problem.cnf")\"" "\"$(hash "$proof/refutation.lrat")\""
+        cnf=$(hash "$proof/problem.cnf")
+        lrat=$(hash "$proof/refutation.lrat")
+        cnf=\"$cnf\" lrat=\"$lrat\"
     fi
-    jq -c --slurpfile excluded "$work/$id.excluded" --arg goal "$(hash "$dest/$module.lean")" \
-        --argjson cnf "$1" --argjson lrat "$2" '
+    goal=$(hash "$dest/$module.lean")
+    jq -c --slurpfile excluded "$work/$id.excluded" --arg goal "$goal" \
+        --argjson cnf "$cnf" --argjson lrat "$lrat" '
         {id,name,address,bytes,machine_sha256,excluded_paths:$excluded[0],
          proof:(if .kernel then "lean-kernel" else "lean-and-lrat" end),obligation_sha256:$goal} +
         (if .scoped then {domain:"all ABI-valid inputs satisfying the Core preconditions"} else {} end) +
@@ -178,7 +184,8 @@ jq -r '.selected[]|[.id,.start,.bytes]|@tsv' "$work/plan" >"$work/rows"
 : >"$work/hashes"
 while read -r id start size; do
     head -c "$((start+size))" "$work/image" | tail -c "$size" >"$work/$id.code"
-    printf '["%s"]\n' "$(hash "$work/$id.code")" >>"$work/hashes"
+    code_hash=$(hash "$work/$id.code")
+    printf '["%s"]\n' "$code_hash" >>"$work/hashes"
 done <"$work/rows"
 jq -c --slurpfile hashes "$work/hashes" '[.selected|to_entries[]|.value+{machine_sha256:$hashes[.key][0]}]' \
     "$work/plan" >"$work/selected"
@@ -195,7 +202,8 @@ if [ -n "$previous" ]; then
         fail 'missing or duplicate replay entries'
     folder=$(jq -er '.proof_directory|select(type=="string" and startswith("proofs-") and
         (contains("/") or contains("\n")|not))' "$work/report") || fail 'invalid proof directory'
-    archive=$(dirname "$(realpath "$previous")")/$folder
+    previous=$(realpath "$previous")
+    archive=$(dirname "$previous")/$folder
 fi
 jq -r '.duplicate[0:1][]|"duplicate Core function "+.' "$work/plan" >"$work/fault"
 [ ! -s "$work/fault" ] || fail "$(cat "$work/fault")"
@@ -208,7 +216,8 @@ export cadical=$prefix/bin/cadical
 for family in write read; do
     key=put_prefix
     if [ "$family" = read ]; then key=get_prefix; fi
-    if jq -e --arg key "$key" 'any(.callees[];.==$key)' "$work/plan" >/dev/null; then
+    needed=$(jq --arg key "$key" 'any(.callees[];.==$key)' "$work/plan")
+    if [ "$needed" = true ]; then
         sh "$here/checked_workers/replay.sh" "${family}_prefixes" "$work/image" "$work/core" \
             "$dest/$family-prefix-dependency" >"$work/external"
         jq -e --arg key "payload::$key" 'has($key)' "$work/external" >/dev/null || fail "missing $key proof"

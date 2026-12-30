@@ -39,7 +39,7 @@ closed_cache() {
         if [ -z "$machine" ]; then machine=$(literal_build release/literal_machine) || return 1; fi
         jq -c '.fns|map(.name)' "$work/core" >"$work/helpers" || return 1
         checked "$work/helper" "$machine" symbol "$work/helpers" || return 1
-        cache=$(cat "$work/helper")
+        cache=$(cat "$work/helper") || return 1
     fi
 }
 
@@ -57,8 +57,9 @@ closed_id() {
         if length == 1 then .[0] else error("missing or ambiguous function") end' "$work/core"
 }
 
+# Lean refuses with status 1, so another failure needs another status.
 closed_compile() (
-    cd "$formal" || exit 1
+    cd "$formal" || exit 2
     export LEAN_PATH="$3"
     lean -DwarningAsError=true -R "$1" -o "$2/$4.olean" "$1/$4.lean"
 )
@@ -106,15 +107,15 @@ text_stack() {
     fixed=$(jq -r '.fixed // ""' "$work/packets") || return 2
     if [ -n "$fixed" ]; then echo "$fixed" >&2; return 1; fi
     copy=$(closed_address copy call) || return $?
-    printf '{"slot":%s,"guard":%s,"copy":%s}' "$slot" "$guard" "$copy" >"$work/found"
+    printf '{"slot":%s,"guard":%s,"copy":%s}' "$slot" "$guard" "$copy" >"$work/found" || return 2
     closed_run "$folder" stack package - "$id" "$work/linkage" "$work/found" "$kind" >"$work/stack" || return $?
     if [ "${5:-}" = closed ]; then
         failure=$(closed_address failure call) || return $?
-        printf '{"slot":%s,"guard":%s,"copy":%s,"failure":%s}' "$slot" "$guard" "$copy" "$failure" >"$work/found"
+        printf '{"slot":%s,"guard":%s,"copy":%s,"failure":%s}' "$slot" "$guard" "$copy" "$failure" >"$work/found" || return 2
         closed_run "$folder" stack package - "$id" "$work/linkage" "$work/found" "$kind" >"$work/stack" || return $?
         mode=--closed
     fi
-    echo "[$id]" >"$work/chosen"
+    echo "[$id]" >"$work/chosen" || return 2
     closed_run "$folder" code package - "$work/chosen" >"$work/instructions" || return 2
     checked "$plan" "$loans" "$mode" "$work/stack" "$work/instructions" "$release/text_loans/initial.lean.inc"
 }
@@ -122,7 +123,7 @@ text_stack() {
 # loan_controls literals|plan: every edited image must lose its proof.
 # The full plan also changes the evidence of the function inventory.
 loan_controls() {
-    local mode=$1 count=0 index id text label paths status changed=$work/edited
+    local mode=$1 count=0 index id text label paths status malformed changed=$work/edited
     local controls=${MAKOTO_IMAGE_CONTROLS:-}
     if [ -z "$controls" ]; then controls=$(literal_build image_controls) || return 1; fi
     closed_cache || return 1
@@ -143,7 +144,9 @@ loan_controls() {
             status=0
             text_stack "$changed" "$id" checked "$work/changed-plan" 2>"$work/verdict" || status=$?
             if [ "$status" = 0 ]; then echo "accepted $label" >&2; return 1; fi
-            if [ "$status" != 1 ] || grep -q '^invalid closed fixture observation$' "$work/verdict"; then
+            malformed=0
+            grep -q '^invalid closed fixture observation$' "$work/verdict" || malformed=$?
+            if [ "$status" != 1 ] || [ "$malformed" != 1 ]; then
                 cat "$work/verdict" >&2
                 return 1
             fi
@@ -167,7 +170,7 @@ identity_controls() {
             fns:($core[0].fns|map(if .intrinsic == null then .name else null end)),
             labels:keys_unsorted,groups:[.[]]};
         [null,(.[0]|packet)],(.[1:][]|[.[0],(.[1]|packet)])' "$work/identities" >"$work/packets" || return 1
-    total=$(wc -l <"$work/packets")
+    total=$(wc -l <"$work/packets") || return 1
     changes=0
     for ((i=1; i<=total; i++)); do
         sed -n "${i}p" "$work/packets" >"$work/row" || return 1

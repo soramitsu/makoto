@@ -3,8 +3,9 @@
 # probes are proved like library entries. The closed-call evaluator then
 # has to accept exactly the argument registers a Darwin caller can pass.
 set -euo pipefail
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() { echo 'usage: core_verify.sh --signed-abi [--compiler MAKOTOC]'; }
-bad() { echo "core_verify.sh --signed-abi: $1" >&2; usage >&2; exit 2; }
+bad() { printf 'core_verify.sh --signed-abi: %s\n' "$1" >&2; usage >&2; exit 2; }
 native=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 compiler=$native/../../target/release/makotoc
 while [ "$#" -gt 0 ]; do
@@ -42,6 +43,7 @@ bash "$native/core_verify.sh" --probes "$work/names" --core "$work/core" --objec
     --output "$work/proofs" >"$work/log" || { cat "$work/log" >&2; exit 1; }
 grep '^Checking ' "$work/log"
 closed_run "$work/given" arguments plain "$work/names" "$work/probes" >"$work/count"
-[ "$(cat "$work/count")" = "$(jq '[.[].cases[]]|length' "$work/probes")" ]
+cases=$(jq '[.[].cases[]]|length' "$work/probes")
+[ "$(cat "$work/count")" = "$cases" ]
 echo 'Verified real i8/i16 native callees and closed-call argument domains.'
 finished=yes

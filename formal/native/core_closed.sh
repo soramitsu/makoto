@@ -2,6 +2,7 @@
 # Closed Unit fixtures of a linked library, executed against summaries of
 # certified callees. Lean checks that every fixture returns.
 set -euo pipefail
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() {
     cat <<'EOF'
 usage: core_closed.sh checked IMAGE CORE OUT CALLEES RECORD
@@ -119,7 +120,7 @@ case $mode in
             status=0
             closed_units "$work/edited" "$work/proof$index" plain "$work/available" "$work/names" 2>"$work/reason" || status=$?
             case $status in
-                3) echo "Rejected $label $(cat "$work/reason")" ;;
+                3) reason=$(cat "$work/reason"); echo "Rejected $label $reason" ;;
                 4) cat "$work/reason" >&2; echo "Rejected $label (unprovable universal obligation)" ;;
                 0) echo "accepted $label" >&2; exit 1 ;;
                 *) cat "$work/reason" >&2; exit 1 ;;

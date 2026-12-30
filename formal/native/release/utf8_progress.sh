@@ -3,6 +3,7 @@
 # interpreter, the proof generators and the archive checker are native.
 # Compile their modules in dependency order and publish the report last.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 export LC_ALL=C
 usage() {
     echo 'usage: utf8_progress.sh [--mode vector|scalar|complete|imports] --image IMAGE --core CORE --out DIR'
@@ -208,7 +209,8 @@ publish() {
     jq -c '.report' "$work/plan" >"$work/report"
     jq -cS . "$work/report" >"$work/sorted"
     "$writer" pretty "$work/sorted" >"$out/.report-$$"
-    mv "$out/.report-$$" "$out/$(jq -er '.filename' "$work/plan")"
+    filename=$(jq -er '.filename' "$work/plan")
+    mv "$out/.report-$$" "$out/$filename"
 }
 # The rows share only the model and the code. Join after every row has replayed.
 parallel_rows() {

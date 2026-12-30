@@ -2,6 +2,7 @@
 # Check all eight UTF-8 lanes of a Core word. The independent interpreter
 # observes the packed block before the native renderer adds its predicates.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() { echo 'usage: utf8_core.sh CORE [--output DIRECTORY]'; }
 bad() { usage >&2; exit 2; }
 core='' out=''

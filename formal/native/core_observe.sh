@@ -3,6 +3,7 @@
 # for linked routines. core_observer evaluates. This script selects the
 # code and passes the reports on. The callers own every projection and proof.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() {
     echo 'usage: core_observe.sh terms IMAGE CORE IDS'
     echo '       core_observe.sh frame primitive IMAGE CORE SELECTION'
@@ -150,8 +151,8 @@ case $1 in
         i=0
         while [ "$i" -lt "$count" ]; do
             jq -r --argjson i "$i" '.[$i][1]|map(if .<0 or .>255 then error("byte") else . end)|
-                map([(./16|floor),.%16]|map("0123456789abcdef"[.:.+1])|join(""))|join("")' "$jobs/cases" |
-                xxd -r -p >"$work/code"
+                map([(./16|floor),.%16]|map("0123456789abcdef"[.:.+1])|join(""))|join("")' "$jobs/cases" >"$work/digits"
+            xxd -r -p "$work/digits" >"$work/code"
             i=$((i+1))
             observe initializer "[$id]" "$at" "$work/code" >"$work/one"
             jq -cjS '.[0]' "$work/one" >"$jobs/initializer-$i"

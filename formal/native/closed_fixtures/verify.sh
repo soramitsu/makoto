@@ -4,6 +4,7 @@
 # Lean also has to refuse the claim about a changed fixture that the
 # observer still executes. Lean 4.30 has to be on the path.
 set -euo pipefail
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 native=$(cd "$here/.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/closed-verify.XXXXXXXX")

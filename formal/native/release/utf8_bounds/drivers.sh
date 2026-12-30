@@ -8,6 +8,7 @@
 # minutes. This checks the driver and the generated text, not the theorems.
 # UTF8_BOUNDS_CHECK_LEAN=1 replays all of them with the pinned toolchain.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 temp=$(mktemp -d)
 finished=
@@ -123,9 +124,10 @@ cp "$temp/public/utf8-complete.json" "$temp/stale/"
 printf ' ' >>"$temp/stale/vector/Utf8Progress.lean"
 refuse 1 words --utf8 "$temp/stale"
 if [ "${UTF8_BOUNDS_CHECK_LEAN:-0}" != 1 ]; then
-    FIXTURE_FAIL=Utf8Progress refuse 1 vector
-    FIXTURE_UNCHECKED=Utf8ScalarProgress refuse 1 scalar
-    FIXTURE_SORRY=WordsImage refuse 1 words --utf8 "$temp/public"
+    # POSIX mode keeps an assignment before a function call.
+    (export FIXTURE_FAIL=Utf8Progress; refuse 1 vector)
+    (export FIXTURE_UNCHECKED=Utf8ScalarProgress; refuse 1 scalar)
+    (export FIXTURE_SORRY=WordsImage; refuse 1 words --utf8 "$temp/public")
 fi
 count=$(wc -l <"$temp/found" | tr -d ' ')
 echo "Matched $count recorded modules and reports. Refused the changed images, stale receipts and failed proofs."

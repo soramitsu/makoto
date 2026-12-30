@@ -5,6 +5,7 @@
 # obligation digest of each routine from the Python driver it replaces.
 # Lean 4.30 and cadical have to be on the path.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 native=$(CDPATH='' cd "$here/.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/core-verify-test.XXXXXXXX")

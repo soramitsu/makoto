@@ -5,32 +5,35 @@ formal=$native/../lean
 
 literal_copy() {
     if [ ! -d "$work/build/$1" ]; then
-        mkdir -p "$work/build/$1"
-        cp -R "$native/$1/Kamotsu.toml" "$native/$1/src" "$work/build/$1/"
+        mkdir -p "$work/build/$1" || return 1
+        cp -R "$native/$1/Kamotsu.toml" "$native/$1/src" "$work/build/$1/" || return 1
     fi
 }
 
+# Print the path of a program after its build has succeeded. Outside POSIX
+# mode bash goes on after a failed step in a command substitution, so each
+# step returns its failure.
 literal_build() {
     case "$1" in
-        frame_obligations) literal_copy frame_distance ;;
+        frame_obligations) literal_copy frame_distance || return 1 ;;
         frame_closed|ccitt_machine)
-            literal_copy frame_machine
-            literal_copy word_terms ;;
+            literal_copy frame_machine || return 1
+            literal_copy word_terms || return 1 ;;
         frame_trace)
-            literal_copy frame_distance
-            literal_copy frame_machine
-            literal_copy word_terms ;;
+            literal_copy frame_distance || return 1
+            literal_copy frame_machine || return 1
+            literal_copy word_terms || return 1 ;;
         release/literal_machine)
-            literal_copy word_terms
-            literal_copy frame_machine
-            literal_copy release/term_bindings ;;
-        release/slot_claims|release/frame_paths) literal_copy release/term_bindings ;;
+            literal_copy word_terms || return 1
+            literal_copy frame_machine || return 1
+            literal_copy release/term_bindings || return 1 ;;
+        release/slot_claims|release/frame_paths) literal_copy release/term_bindings || return 1 ;;
         core_equivalence|core_observer|closed_fixtures|encoder_preflight)
-            literal_copy word_terms
-            literal_copy core_model ;;
+            literal_copy word_terms || return 1
+            literal_copy core_model || return 1 ;;
     esac
-    literal_copy "$1"
-    "${KAMOTSU:-kamotsu}" --package "$work/build/$1" build >&2
+    literal_copy "$1" || return 1
+    "${KAMOTSU:-kamotsu}" --package "$work/build/$1" build >&2 || return 1
     printf '%s\n' "$work/build/$1/target/debug/${1##*/}"
 }
 
