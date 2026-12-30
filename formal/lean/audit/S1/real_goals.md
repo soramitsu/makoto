@@ -2056,8 +2056,22 @@ presence of an unconditional recursive call.
 clock threshold over observations and worlds for each invocation.
 [Execution on the host](HostFlowDynamicExecution.lean) supplies the
 corresponding local obligations. [The extension](HostFlowDynamicExtended.lean)
-handles declaration-only allocator entries. [The reverse direction](HostFlowDynamicRecover.lean)
-requires the extra allocator intrinsics to be absent.
+handles declaration-only allocator entries. The earlier [reverse
+direction](HostFlowDynamicRecover.lean) requires allocator intrinsics
+to be absent. [Agreement on a checked selection](HostFlowDynamicDeclared.lean)
+uses the stack invariant to exclude the invalid host step, allowing
+unused allocator declarations. This preserves limits, named faults
+and returned histories at any cursor, stock and oracle.
+
+[The row theorem](HostFlowDynamicRows.lean) recovers uniform execution
+from the selected allocation rows at any one cursor. [The residual
+list](HostFlowDynamicRest.lean) contains exactly the unselected bodies.
+Under the uniform checks the mixed task obligations are equivalent
+to checking that list at the requested cursor. [The rules-two
+implication](HostFlowDynamicMixed.lean) uses the observed answers or
+verified receipts for declarations. It still requires the selected
+execution rows at one cursor and the residual rows at every cursor.
+It does not derive execution from the answers alone.
 
 [Closed host selections](HostFlowDynamicSelection.lean) covered
 68 of the 74 bodies, including 39 ordinary and 29 service bodies.

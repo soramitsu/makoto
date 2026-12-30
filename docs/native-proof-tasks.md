@@ -37889,7 +37889,8 @@ and test the listener's startup inputs.
 
 ```sh
 export LEAN_PATH=/tmp/s1-task-levels
-for name in HostFlowDynamicInventoryProbe HostFlowDynamicServicesProbe; do
+for name in HostFlowDynamicInventoryProbe HostFlowDynamicServicesProbe \
+    HostFlowDynamicRowsProbe HostFlowDynamicMixedProbe; do
   lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
     "$audit/$name.lean" /tmp/s1-task/inputs || exit 1
 done
@@ -37902,7 +37903,29 @@ done
 [The host selection](../formal/lean/audit/S1/HostFlowDynamicSelection.lean)
 covered **68/74** bodies and 11 complete packages. Its controls
 refused the six omitted bodies, four incomplete packages and empty
-and out-of-range selections in each package. The [ordinary rule](../formal/lean/audit/S1/HostFlowDynamicRegular.lean)
+and out-of-range selections in each package.
+
+[The allocation converse](../formal/lean/audit/S1/HostFlowDynamicRows.lean)
+now allows unused allocator declarations. On a checked selection,
+verification at one initial cursor supplies the uniform conditions.
+[The run comparison](../formal/lean/audit/S1/HostFlowDynamicDeclared.lean)
+covers all oracles and stock lists. The probe accepted 30 unused
+declarations and rejected 30 attached bodies and two allocator calls.
+Gate matched 2,048 returns, 16 limits and eight faults across two
+cursors, both grants and both extra declarations.
+
+[The mixed split](../formal/lean/audit/S1/HostFlowDynamicRest.lean)
+leaves exactly the unselected bodies for the task rules.
+[The certificate implication](../formal/lean/audit/S1/HostFlowDynamicMixed.lean)
+links this split to rules-two answers or receipts. Execution of
+the selected rows at one cursor and the residual rows at every
+cursor remain premises. On the five rules-two inputs with 419
+questions the probe selected 29 of 32 bodies. Only Echo slots 7,
+10 and 14 remained. Removing each of the 29 selected entries
+changed exactly one residual position. All three forced admissions,
+five malformed observers and a rules-one control failed.
+
+The [ordinary rule](../formal/lean/audit/S1/HostFlowDynamicRegular.lean)
 derives [uniform execution](../formal/lean/audit/S1/HostFlowDynamicExecution.lean)
 from all 42 ordinary bodies under the decoded equations and
 checked answers. There are 39 bodies in both sets.
@@ -37979,8 +38002,8 @@ done
   12 short reads. Arbitrary launches, later worker rounds and
   the scheduler invariants are still open.
 
-The kernel replay checked 9,183 declarations and 2,335 named conclusions
-in 702 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 9,212 declarations and 2,350 named conclusions
+in 706 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
