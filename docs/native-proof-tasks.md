@@ -43288,6 +43288,16 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   reads the same Echo Core used for 233 claims per target and tests
   six service settings. A changed cursor, exhausted caller budget
   and omitted ARM64 evidence failed.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostGrantedRefusalProbe.lean" path/to/echo.json`.
+  [The allocation proof](../formal/lean/audit/S1/HostGrantedRefusalComplete.lean)
+  covers all four answer pairs in four service settings. The first
+  refusal takes three scheduler turns and the second takes six.
+  Shortened and padded deadlines and premature aliases failed.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostProjectedEdgeProbe.lean"`.
+  [The call checker](../formal/lean/audit/S1/HostProjectedEdgeTable.lean)
+  validated 12 closed preconditions across four visits and rejected
+  six altered transfers, a missing binder, two short bounds and
+  truncation. The six altered programs still ran successfully.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43327,8 +43337,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 43,905 declarations and 7,896 named conclusions
-in 2,710 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 44,074 declarations and 7,939 named conclusions
+in 2,729 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

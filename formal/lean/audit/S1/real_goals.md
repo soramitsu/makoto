@@ -6885,6 +6885,26 @@ handoff on two grants. In particular there is no finite termination
 bound. The absence of an exit alone cannot rule out blocking or
 establish fairness.
 
+[All four answer pairs](HostGrantedRefusalComplete.lean) now use
+the same heap policy on the original uncapped Echo input. The
+[combined reader](HostGrantedRefusalTimeBound.lean) consumes both
+Windows archives, the shared Core and the checked prelude. Every
+running cut balances for every allocation oracle. A task exit is
+reachable exactly when either allocation fails. On the first refusal
+every schedule returns byte 2 in three steps. On the second it takes
+six. All cleanup orders release every wrapper. Neither path issues a
+worker. These deadlines refer to scheduler steps from handoff.
+
+[Call-site preconditions](HostProjectedEdgeTable.lean) are generated
+at each covered direct call in the projected fragment. The checker
+constructs typed binders and closed precondition obligations, using
+slice carriers for vector arguments. [The execution proof](HostProjectedEdgeCorrect.lean)
+recovers the arguments actually lent at a reached call and establishes
+the callee requirements from validity of the generated obligations.
+This covers the tracked argument origins and supported control paths.
+The complete Ukehi transcript and general contract definedness still
+need independent proofs.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks
