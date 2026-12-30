@@ -2,7 +2,8 @@ import HostMixedShutdownRound
 import HostMixedShutdownDecode
 
 /-! Select the real parent through one or two admissions and the poll.
-    Supply a notification or cancellation explicitly when exercising
+    Check that plain dispatch falls through at PC 72, then
+    supply a notification or cancellation explicitly when exercising
     wakeup. Neither event changes the scheduled atomic word. -/
 open Makoto.S1 Raw Full HostLive StaticFlow CellStep Constructor
 open HostReserve.VC.Package.Echo.Parent (root emptyObs grant)
@@ -87,6 +88,14 @@ private def trial (p : Schema.Program) (plan : List Bool) (answer : Int) : IO Bo
         (Listener.Positive.finish p ⟨w.ctrl.ticks+3,3⟩ w).isNone do bad "exit control"
     return true
   let b : Budget := ⟨w.ctrl.ticks+3,3⟩
+  -- The plain task model has no park action. Check both budgets
+  -- separately from the cooperative wait and wake transitions below.
+  let .fault .limit := m.dispatch w | bad "expected plain PC 72 fallback"
+  let .fault .limit := rest.dispatch w | bad "expected base PC 72 fallback"
+  let large := Clock.renew p a 0 2000 ⟨107,4⟩
+  let plain := Coverage.Transcript.Startup.Offset.Alone.FirstPair.machineAt p 3 0 2000
+    ⟨107,4⟩ large a.budget grant
+  let .fault .limit := plain.dispatch w | bad "expected plain large-budget PC 72 fallback"
   let some (waiting,none) := Listener.Positive.sleep p b w 0 (status (.park false))
     | bad "wait"
   unless (Listener.Positive.wake p b w waiting).isNone &&
@@ -113,4 +122,5 @@ def main (files : List String) : IO Unit := do
     for plan in [[true],[false],[false,false],[false,true],[true,false]] do
       if ← trial p plan answer then exits := exits+1 else parks := parks+1
   unless exits == 4 && parks == 6 do bad "coverage"
-  IO.println "Echo selected 10 shutdown rounds with 4 exits and 6 parks, then checked 12 reloads after supplied notifications and cancellations."
+  IO.println "Echo selected 10 shutdown rounds with 4 exits and 6 park requests."
+  IO.println "Plain PC 72 dispatch hit the limit in 6 cases at each budget. Checked 12 explicit reloads."

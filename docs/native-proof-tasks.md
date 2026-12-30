@@ -38383,6 +38383,15 @@ done
   [Further launches](../formal/lean/audit/S1/HostMixedPollingScheduled.lean)
   retain safety during arbitrary worker delays, valid counter reads
   and safety after each response as explicit proof obligations.
+* [The later certificate](../formal/lean/audit/S1/HostMixedShutdownCertificate.lean)
+  uses the shutdown source and both reader depths.
+  [The installed driver](../formal/lean/audit/S1/HostMixedPollingPoolPreserve.lean)
+  preserves a valid shared counter through arbitrary worker turns.
+  [The wait proof](../formal/lean/audit/S1/HostMixedShutdownPool.lean)
+  reduces safety to worker delays and short reads. The six
+  short reads in the shutdown probe hit a limit fault at PC 72
+  on ordinary dispatch with each of two budgets. A proof for the
+  cooperative park and wake path must keep this distinction.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38422,8 +38431,8 @@ done
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 12,694 declarations and 3,193 named conclusions
-in 1,011 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 12,797 declarations and 3,242 named conclusions
+in 1,027 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

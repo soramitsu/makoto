@@ -5166,6 +5166,22 @@ safety during those delays, a valid counter at each atomic
 operation and safety in the resulting pools. No wake or fairness
 assumption is implicit.
 
+[The certificate](HostMixedShutdownCertificate.lean) carries the
+two reader depths through the first replies and the next parent
+turn. [The counter law](HostMixedPollingPoolPreserve.lean) keeps
+the shared word valid through all running steps of the installed
+driver. [Later work](HostMixedPollingWork.lean) uses that law to
+check delayed operations. Safety after a complete count requires
+only safety during worker delays before the read. At a short
+count the plain pool still has a safety obligation at PC 72.
+
+[Plain dispatch](HostMixedShutdownPlain.lean) delegates PC 72
+to the base machine. A limit fault there refutes ordinary pool
+safety. All six short reads in [the probe](HostMixedShutdownRoundProbe.lean)
+took that fault with slices 19 and 2,000. The cooperative sleep
+and wake checks use separate transitions. Those checks do not
+prove that the ordinary task pool can park.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
