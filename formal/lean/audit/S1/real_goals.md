@@ -6658,6 +6658,24 @@ every reached prefix even when recursion continues forever.
 [The return guarantee](HostProjectedCallsAll.lean) requires
 a checked call table and coverage over allocation responses.
 
+[Recursive preconditions](HostTypedGuardedSource.lean) now come
+from the original declarations. For each function the checker
+requires a concrete argument list satisfying those clauses. It
+then proves domain preservation for every admitted call. The
+[changed recursive edge](HostTypedGuardedNegative.lean) decreases
+the rank but violates a callee precondition at inputs (1, 1).
+The check handles affine comparisons with a nonnegative first
+argument. Each arithmetic implication uses up to two premise
+rows and a nonnegative constant.
+
+[A control bound](HostProjectedRankBytes.lean) uses the decoded
+program to track one false flag and follow the possible branches.
+A bound r suffices for the fuel and step limits at any depth
+strictly above r. With proved literal indices in fixed-size rows,
+[the stronger check](HostProjectedRankAll.lean) establishes return,
+ownership and correctness for every allocation policy without
+enumerating its outcomes. Other indices may still go out of bounds.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks

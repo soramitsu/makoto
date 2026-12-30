@@ -43161,6 +43161,20 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   eight Core edits, four invalid tables, two byte changes, shallow
   search, two subscript faults and six resource controls. Return
   still requires finite coverage over allocation responses.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedGuardedProbe.lean"`.
+  [The guarded reader](../formal/lean/audit/S1/HostTypedGuardedSource.lean)
+  checked eleven claims for mutual recursion and nine for direct
+  recursion. The 6,600-byte example includes six callee clauses on
+  two recursive edges. Both engines agreed on 14 sums. Invalid
+  calls, missing bounds, wrong returns, false coefficients and
+  empty domains failed. The rule still requires integer arguments,
+  affine expressions, domain witnesses and supported comparisons.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostProjectedRankProbe.lean"`.
+  [The control search](../formal/lean/audit/S1/HostProjectedRankBytes.lean)
+  covered 32 paths with an attained bound of 29 and rejected six
+  Core edits, four tables, two byte edits, two short searches
+  and three resource limits. Dynamic indices still require
+  separate range proofs. Arbitrary numeric descent remains open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43200,8 +43214,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 38,092 declarations and 7,194 named conclusions
-in 2,493 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 39,145 declarations and 7,293 named conclusions
+in 2,520 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
