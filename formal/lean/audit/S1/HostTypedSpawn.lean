@@ -43,7 +43,7 @@ def sourceType (p : Schema.Program) (f : Func) : Schema.Operand → Option Schem
 
 def compatible (p : Schema.Program) (s : Calls.State) (f g : Func) (dst : Nat)
     (ops : List Schema.Operand) : Bool :=
-  (f.effects.contains .Thread && g.effects.all f.effects.contains && g.intrinsic.isNone) &&
+  (f.effects.contains .Thread && f.effects.contains .Alloc && g.effects.all f.effects.contains && g.intrinsic.isNone) &&
   Calls.declared p g &&
   decide (ops.mapM (sourceType p f) = some ((g.locals.take g.params.length).map (·.ty))) &&
   (dst :: ops.flatMap Calls.moved).all (fun i => !(reserved s).contains i) &&

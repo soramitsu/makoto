@@ -1,4 +1,4 @@
-import HostTypedSpawn
+import HostTypedSpawnDenied
 import HostTypedForkResult
 
 /-! Append a parent to the decoded Windows Codec program. The child
@@ -57,7 +57,7 @@ private def parent (m : Mode) (child joinId : Nat) :=
   let src := if m == .moved then Schema.Ty.Box word else word
   procedure "parent" [src,.Option handle,.Bool,handle,word,word,word]
     [stmt 0 (.Spawn 1 child [m.operand]),stmt 1 (.Let 2 (.Use (.Const (.Bool true)))),
-     stmt 2 (.Switch (.Move 1) [⟨.Bind 1 [some 3],yes⟩,⟨.None,no⟩])] [.Thread]
+     stmt 2 (.Switch (.Move 1) [⟨.Bind 1 [some 3],yes⟩,⟨.None,no⟩])] [.Thread,.Alloc]
 
 private def programs (root : String) : IO (List (Mode × Program)) := do
   let file := System.FilePath.mk root / "codec.json"
@@ -94,7 +94,8 @@ private def controls {C : Type} (cur : Raw.Cursor C) (p : Program) (cfg : Raw.Co
   let atParent := fun f => {p with fns := p.fns.set s.live.fid f}
   let atChild := fun f => {p with fns := p.fns.set t.fid f}
   let slot := fun d => atParent {f with locals := f.locals.set 1 d}
-  for bad in [atParent {f with effects := []},slot {d with ghost := true},
+  for bad in [atParent {f with effects := []},atParent {f with effects := [.Thread]},
+      atParent {f with effects := [.Alloc]},slot {d with ghost := true},
       slot {d with ty := .Option (.Task .Bool)},atChild {g with params := [⟨0,.Ref⟩]},
       atChild {g with effects := [.Io]},atChild {g with body := none}] do
     if (Typed.Spawn.atSite cur bad cfg s).isSome then fail "invalid declaration accepted"
@@ -211,7 +212,10 @@ private def exercise {C : Type} (cur : Raw.Cursor C) (p : Program) (mode : Mode)
   let [(1,.handle handle)] := x.pool.log | fail "no handle"
   unless handle == (if grant then some 2 else none) && x.pool.current.id == 1 &&
       x.pool.spent == 1 && (x.stack 2).isSome == grant do fail "spawn result"
-  let mut data := t.parent
+  let mut data := if grant then t.parent else Typed.Spawn.decline t
+  if !grant then
+    unless Calls.shape p data && Calls.engine.books data == Calls.engine.books s &&
+        Calls.engine.gone data == (if moved then [71] else []) do fail "lost refused owner"
   let mut trace := [launch]
   let mut selected := false
   let mut joined := false
@@ -263,12 +267,12 @@ def main (args : List String) : IO Unit := do
   for (m,p) in ← programs root do
     for n in [0,1,4660,65535] do
       for seed in [0,197] do
-        for grant in (if m == .moved then [true] else [true,false]) do
+        for grant in [true,false] do
           let a ← exercise Raw.source p m n seed grant
           let b ← exercise Raw.machine p m n seed grant
           unless a == b do fail "cursor mismatch"
           runs := runs+2
           turns := turns+a+b
-  unless runs == 80 && turns == 2624 do fail "changed trace length"
+  unless runs == 96 && turns == 2688 do fail "changed trace length"
   IO.println s!"{runs} typed transfers and scheduler replays, {turns} answers."
-  IO.println "Completed 48 joins, exercised 32 refused launches and rejected 116 invalid transfers."
+  IO.println "Completed 48 joins, exercised 48 refused launches and rejected 128 invalid transfers."

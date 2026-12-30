@@ -6168,6 +6168,11 @@ sufficient budgets. On either cursor the scheduler reproduces
 the predicted result or [identifies a conflicting sleep](HostTypedClockRefusal.lean).
 This does not model a peer waking or cancelling the sleeper.
 
+[Refused spawns](HostTypedSpawnDenied.lean) move the
+arguments' owners to the retired list. No task identity is
+issued. The checked caller must declare both thread and
+allocation effects, as well as every effect of the callee.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

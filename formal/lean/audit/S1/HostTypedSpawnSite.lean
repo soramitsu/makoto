@@ -14,7 +14,7 @@ variable {C : Type} {p : Schema.Program} {s : Calls.State} {tr : Transfer}
 structure Captured (p : Schema.Program) (s : Calls.State) (tr : Transfer) : Prop where
   caller : ∃ f d, p.fns[s.live.fid]? = some f ∧ f.locals[tr.dst]? = some d ∧
     f.params.length ≤ tr.dst ∧ d.ghost = false ∧ d.ty = .Option (.Task tr.fn.ret) ∧
-    .Thread ∈ f.effects ∧ tr.fn.effects ⊆ f.effects ∧
+    .Thread ∈ f.effects ∧ .Alloc ∈ f.effects ∧ tr.fn.effects ⊆ f.effects ∧
     tr.ops.mapM (sourceType p f) = some ((tr.fn.locals.take tr.fn.params.length).map (·.ty))
   index : p.fns[tr.fid]? = some tr.fn
   body : tr.fn.body = some tr.code
@@ -33,7 +33,7 @@ theorem captured (ok : capture p s dst fid ops = some tr) :
   obtain ⟨f,caller,g,idx,body,fn,_,prior,_,pass,args,t,read,_,clear,u,init,rfl⟩ := ok
   simp only [compatible,Bool.and_eq_true,decide_eq_true_eq,List.all_eq_true,
     Option.isNone_iff_eq_none,Option.any_eq_true, Bool.not_eq_true'] at pass
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨thread,effects⟩,intrinsic⟩,decl⟩,types⟩,away⟩,dstClear⟩,high⟩,
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨thread,alloc⟩,effects⟩,intrinsic⟩,decl⟩,types⟩,away⟩,dstClear⟩,high⟩,
     ⟨d,atDst,real,ty⟩⟩,empty⟩ := pass
   simp only [Bool.and_eq_true,decide_eq_true_eq] at prior
   have separate : ∀ i ∈ dst :: ops.flatMap Calls.moved, i ∉ reserved s :=
@@ -45,6 +45,7 @@ theorem captured (ok : capture p s dst fid ops = some tr) :
     exact fun k mem hit => Bool.false_ne_true
       ((clear k mem).symm.trans (List.contains_iff_mem.mpr hit))
   refine ⟨rfl,rfl,rfl,⟨f,d,caller,atDst,high,real,ty,List.contains_iff_mem.mp thread,
+    List.contains_iff_mem.mp alloc,
     fun _ h => List.contains_iff_mem.mp (effects _ h),types⟩,idx,fn,intrinsic,child idx decl init,
     residue prior.1 prior.2 read rfl free apart,⟨separate dst (by simp),empty,?_⟩,free,prior⟩
   exact (Calls.operandsSame dstClear read).2.trans empty
