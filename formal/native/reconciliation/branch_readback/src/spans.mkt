@@ -1,0 +1,100 @@
+use std::byte_pattern::search;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+
+fn word(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+// The shortest text from the first literal through the last one. Both
+// scans resume after a match, so a second complete match is a refusal.
+fn section(text: &[u8], first: &[u8], last: &[u8], line: bool) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(part) => part.len() > 0 && part.len() <= text.len(), None => true, }
+{
+    let mut from = 0usize;
+    let mut start = 0usize;
+    let mut stop = 0usize;
+    while from < text.len()
+        invariant start <= stop && stop <= text.len()
+        decreases text.len()-from
+    {
+        let at = find(&text,&first,from);
+        if at >= text.len() || at < from || text.len()-at <= first.len() { break; }
+        let body = at+first.len();
+        from = at+1;
+        if line {
+            if at > 0 && text[at-1] != 10 { continue; }
+            if word(text[body]) { continue; }
+        }
+        let end = find(&text,&last,body);
+        if end >= text.len() || end < body || text.len()-end < last.len() { break; }
+        if stop != 0 { return None; }
+        start = at;
+        stop = end+last.len();
+        if stop <= start { return None; }
+        from = stop;
+    }
+    if start >= stop || stop > text.len() { return None; }
+    let part = copy(&text[start..stop])?;
+    if part.len() == 0 || part.len() > text.len() { return None; }
+    Some(part)
+}
+
+pub fn hint(stubs: &[u8]) -> Option<Vec<u8>> {
+    section(&stubs,b"function Hint_Branch",b"\n}",true)
+}
+
+pub fn reset(fetch: &[u8]) -> Option<Vec<u8>> {
+    section(&fetch,b"if Branchtypetaken == BranchType_RESET then {",b"__InstructionExecute()",false)
+}
+
+// The pattern reads any second name. Accept a match only when the
+// declaration starts a word, some space follows its semicolon, and the
+// assignment repeats the declared name.
+fn repeated(text: &[u8], start: usize, end: usize) -> bool {
+    if start >= end || end > text.len() || (start > 0 && word(text[start-1])) { return false; }
+    let semicolon = find(&text,b";",start);
+    if semicolon <= start || semicolon >= end || end-semicolon < 2 || semicolon-start < 6 { return false; }
+    let next = text[semicolon+1];
+    if next != 32 && (next < 9 || next > 13) { return false; }
+    let again = find(&text,b" = eq_zBranchType(",semicolon);
+    if again > end || again < semicolon || again-semicolon < semicolon-start-5 { return false; }
+    let name = again-(semicolon-start-5);
+    if name <= semicolon || !equal(&text[start+5..semicolon],&text[name..again]) { return false; }
+    let before = text[name-1];
+    before == 32 || (before >= 9 && before <= 13)
+}
+
+pub fn guard(code: &[u8]) -> usize {
+    let mut from = 0usize;
+    let mut found = code.len();
+    while from < code.len()
+        invariant found <= code.len()
+        decreases code.len()-from
+    {
+        let hit = match search(&code,b"bool zgaz3@d@;@s@@w@ = eq_zBranchType(zBranchtypetaken, zBranchType_RESET);",from) {
+            Some(h) => h, None => { return code.len(); },
+        };
+        if hit.start >= hit.end || hit.end <= from { break; }
+        from = hit.end;
+        if !repeated(&code,hit.start,hit.end) { continue; }
+        if found < code.len() { return code.len(); }
+        found = hit.start;
+    }
+    found
+}
+
+pub fn continuation(tail: &[u8]) -> usize {
+    let pattern = b"}@s@}@s@{@s@zgsz3@d@ = z__InstructionExecute(UNIT);";
+    let first = match search(&tail,&pattern,0) {
+        Some(h) => h, None => { return tail.len(); },
+    };
+    if first.start >= first.end || first.end > tail.len() { return tail.len(); }
+    let second = match search(&tail,&pattern,first.end) {
+        Some(h) => h, None => { return tail.len(); },
+    };
+    if second.start < second.end { return tail.len(); }
+    first.start
+}
