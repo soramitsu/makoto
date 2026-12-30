@@ -43383,6 +43383,18 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   matched 38 body obligations and refused six edits, two reorderings
   and three task slots. [Branch selection](../formal/lean/audit/S1/DataArithmeticBranching.lean)
   raised direct coverage to 642 of 847 public positions.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostScheduleResultWakeProbe.lean" /tmp/windows-pair/inputs`.
+  Repeat for `DataArithmeticBandProbe.lean`, `DataArithmeticDecisionProbe.lean`,
+  `HostProjectedAllPostsProbe.lean` and `HostProjectedAllPostsMutationProbe.lean`.
+  [Blocked joins](../formal/lean/audit/S1/HostScheduleResultWindowsTransfer.lean)
+  on an Echo variant gave 108 immediate and 56 delayed deliveries and
+  508 stored results over 128 schedules using both cursors. The
+  [direct arithmetic method](../formal/lean/audit/S1/DataArithmeticDecision.lean)
+  reached 658 public positions, including all 119 TLS rows.
+  [Postconditions](../formal/lean/audit/S1/HostProjectedAllPostsAnswers.lean)
+  checked all 30 bodies with nonempty postconditions, 72 clauses and 420
+  public body rows on the 15 original programs. Thirty pending-body edits,
+  72 invalid reads and an altered Octet return all failed.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43422,8 +43434,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 45,687 declarations and 8,343 named conclusions
-in 2,887 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 46,013 declarations and 8,410 named conclusions
+in 2,914 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

@@ -7057,6 +7057,30 @@ the direct method. Guarded substitution and reads brought its total to
 205 refer to this general method alone. The combined Windows checker
 continues to use the separate library proofs.
 
+[Join handoff](HostScheduleResultWindowsTransfer.lean) follows a worker
+return when the cooperative pool has a blocked joiner. The first waiter
+has no old result or wake. Its saved continuation remains available as
+the worker retires. The scheduler either delivers the value immediately
+or preserves it through each intervening live step and delivers it on
+the first selection of that waiter. A finite run can end with the value
+still queued. This proves neither fairness nor agreement with the Windows
+context switch.
+
+[Postcondition coverage](HostProjectedAllPostsPackage.lean) takes the Core
+bytes alone and checks each function with a body and at least one
+postcondition. [The return theorem](HostProjectedAllPostsAnswers.lean)
+assumes admissible inputs, the refined precondition and a meaning that
+satisfies the declaration equations. It gives a matching resource refusal
+or a replay of the return with the postconditions and recursive domains
+established. For nondivergent functions a sufficient budget works for all
+host and allocation replies. The four field cases use the separate field
+interpretation. Observer comparison is a separate check.
+
+[Interval and case analysis](DataArithmeticDecision.lean) discharges
+16 further public claims, including the last 15 in TLS. This brings
+the direct method to 658 of 847. The remaining 189 positions still
+use other proofs in the combined Windows checker.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks
