@@ -27,6 +27,11 @@ model=$(stage_pin formals/model)
 signatures=$(stage_pin formals/report)
 vector_pin() { proof_value "$plan" "/$1/report"; }
 
+stage_options() {
+    host_options 'packet arm root operands inner vector object gmp clang lean-bin jobs out archive' '' \
+        'packet arm root operands inner' "$@"
+}
+
 lean_option() {
     if [ -n "$opt_out" ] && [ -z "$opt_lean_bin" ] || [ -z "$opt_out" ] && [ -n "$opt_lean_bin" ]; then
         proof_die 'use --lean-bin with --out'
@@ -172,7 +177,8 @@ interleave() {
 }
 
 vector() {
-    host_options 'packet arm root operands inner lean-bin jobs out archive' '' 'packet arm root operands inner' "$@"
+    stage_options "$@"
+    [ -z "$opt_vector" ] || misuse 'use --vector with --run-predicate or --run-remaining'
     lean_option
     inner_modules
     site_parents
@@ -394,8 +400,8 @@ byte_controls() {
 observe() {
     kind=$1
     shift
-    host_options 'packet arm root operands inner vector object gmp clang lean-bin jobs out archive' '' \
-        'packet arm root operands inner vector' "$@"
+    stage_options "$@"
+    [ -n "$opt_vector" ] || misuse 'use --vector with --run-predicate or --run-remaining'
     lean_option
     pin=$(proof_value "$tables/stages.json" "/$kind/report")
     specialized "$kind"
@@ -465,7 +471,7 @@ search_program() {
 }
 
 run_search() {
-    host_options 'packet arm inner object gmp clang lean-bin archive out' '' 'packet arm inner' "$@"
+    host_options 'packet arm inner object gmp clang lean-bin archive out' '' 'inner packet arm' "$@"
     lean_option
     effect_inputs "$opt_packet" "$opt_arm" "$opt_inner" "$stage"
     target=$(proof_value "$search" /target)
