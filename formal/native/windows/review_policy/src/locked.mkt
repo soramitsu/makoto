@@ -11,26 +11,48 @@ use std::json::field;
 use std::json_value::string;
 use std::json_value::array_offsets;
 
-fn chain(lock: &[u8], nodes: &[Node], doc: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let table = get(&lock,&nodes,0,b"toolchain");
-    if !tomlv1_read::is_table(&nodes,table) { return None; }
+fn exact_table(nodes: &[Node], table: usize, count: usize) -> bool {
+    if !tomlv1_read::is_table(&nodes,table) { return false; }
     let mut at = first(&nodes,table);
-    for i in 0usize..8usize {
-        if at == ABSENT { return None; }
+    for i in 0usize..count {
+        if at == ABSENT { return false; }
         at = next(&nodes,at);
     }
-    let compiler = get(&lock,&nodes,table,b"makoto");
-    if at != ABSENT || !string_is(&lock,&nodes,compiler,b"0.1.0") { return None; }
-    let tool = field(&doc,0,b"toolchain");
-    let keys = b"[\"build\",\"kernel\",\"prelude\",\"proof_library\",\"portfolio\",\"ukehi_rules\",\"saniwa_profile\"]";
+    at == ABSENT
+}
+
+fn text_fields(lock: &[u8], nodes: &[Node], table: usize,
+               doc: &[u8], object: usize, keys: &[u8]) -> Option<()> uses alloc {
     let rows = array_offsets(&keys,0)?;
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
         let key = string(&keys,rows[i])?;
-        let value = string(&doc,field(&doc,tool,&key))?;
+        let value = string(&doc,field(&doc,object,&key))?;
         let node = get(&lock,&nodes,table,&key);
         if !string_is(&lock,&nodes,node,&value) { return None; }
     }
+    Some(())
+}
+
+fn chain(lock: &[u8], nodes: &[Node], doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let table = get(&lock,&nodes,0,b"toolchain");
+    let compiler = get(&lock,&nodes,table,b"makoto");
+    if !exact_table(&nodes,table,8) || !string_is(&lock,&nodes,compiler,b"0.1.0") { return None; }
+    let tool = field(&doc,0,b"toolchain");
+    let keys = b"[\"build\",\"prelude\",\"proof_library\",\"portfolio\",\"saniwa_profile\"]";
+    text_fields(&lock,&nodes,table,&doc,tool,&keys)?;
+
+    // Rules are integers in both formats. A quoted number is a different value.
+    let rules = tomlv1_read::integer(&lock,&nodes,get(&lock,&nodes,table,b"ukehi_rules"))?;
+    let version = std::json_value::signed(&doc,field(&doc,tool,b"ukehi_rules"))?;
+    if (rules != 1 && rules != 2) || rules != version { return None; }
+
+    // Compare the complete nested identity, including the kernel's own build.
+    let kernel = get(&lock,&nodes,table,b"kernel");
+    let identity = field(&doc,tool,b"kernel");
+    let fields = std::json_value::member_offsets(&doc,identity)?;
+    if !exact_table(&nodes,kernel,3) || fields.len() != 3 { return None; }
+    text_fields(&lock,&nodes,kernel,&doc,identity,b"[\"name\",\"version\",\"build\"]")?;
     let portfolio = string(&doc,field(&doc,tool,b"portfolio"))?;
     std::bytes::concat(b"portfolio/",&portfolio)
 }

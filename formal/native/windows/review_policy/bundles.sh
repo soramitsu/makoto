@@ -49,15 +49,24 @@ fixture() {
     "$ssl" pkeyutl -rawin -sign -inkey "$work/a.key" -in subject.json -out "reviews/$signer.sig"
     "$ssl" pkeyutl -rawin -verify -inkey "$work/$signer.pem" -pubin \
         -sigfile "reviews/$signer.sig" -in subject.json >/dev/null
+    # Lock format 1 pins the compiler separately from the source language.
+    # Exercise both released rule numbers and the nested kernel identity.
+    if [ "$version" = 1 ]; then
+        rules=1 profile=3
+    else
+        rules=2 profile=4
+    fi
     printf '%s\n' 'lock = 1' '[toolchain]' 'makoto = "0.1.0"' 'build = "build-id"' \
-        'kernel = "kernel-id"' 'prelude = "prelude-id"' 'proof_library = "library-id"' \
-        'portfolio = "test"' 'ukehi_rules = "rules"' 'saniwa_profile = "makoto-linear/3"' >Kamotsu.lock
+        'prelude = "prelude-id"' 'proof_library = "library-id"' \
+        "portfolio = \"linear-elimination/$profile\"" "ukehi_rules = $rules" \
+        "saniwa_profile = \"makoto-linear/$profile\"" '[toolchain.kernel]' \
+        'name = "makoto-linear"' "version = \"$profile\"" 'build = "kernel-id"' >Kamotsu.lock
     mkdir framed
     i=0
     while [ "$i" -lt "$count" ]; do
         printf 'makoto.evidence.v1\000proof %s' "$i" >"framed/$i"
-        printf '[[obligation]]\nid = "id-%s"\ngoal = "goal-%s"\nproof = "portfolio/test"\n' \
-            "$i" "$i" >>Kamotsu.lock
+        printf '[[obligation]]\nid = "id-%s"\ngoal = "goal-%s"\nproof = "portfolio/linear-elimination/%s"\n' \
+            "$i" "$i" "$profile" >>Kamotsu.lock
         i=$((i+1))
     done
     shasum -a 256 framed/* >pins
@@ -72,13 +81,16 @@ fixture() {
         provider=$(digest tool provider.lock)
     fi
     jq -cn --slurpfile r subject.json --slurpfile g goals --arg n "$name" --arg v "$version" \
+        --argjson rules "$rules" --arg profile "$profile" \
         --argjson count "$count" --arg a "$artifact" --arg p "$provider" '
         {package:{name:$n,kind:"bin"},stage:"S0",entry_points:["main::main"],
          artifact:{digest:("sha256:"+$a),size:15},edition:$r[0].edition,
          interfaces:$r[0].interfaces,capabilities:{granted:$r[0].grants},
          package_policy:{verdict:"pass",digest:$r[0].policy},assumptions:[],
-         toolchain:{makoto:"0.2.0",build:"build-id",kernel:"kernel-id",prelude:"prelude-id",
-                    proof_library:"library-id",portfolio:"test",ukehi_rules:"rules",saniwa_profile:"makoto-linear/3"},
+         toolchain:{makoto:"0.2.0",build:"build-id",prelude:"prelude-id",proof_library:"library-id",
+                    kernel:{name:"makoto-linear",version:$profile,build:"kernel-id"},
+                    portfolio:("linear-elimination/"+$profile),ukehi_rules:$rules,
+                    saniwa_profile:("makoto-linear/"+$profile)},
          codegen:{recipe:{id:("cc-windows-arm64/"+$v)},reproducible:true,
                   evidence_kind:"trusted-native-rebuild",target:"aarch64-pc-windows-msvc"},
          obligations:$g[0],summary:{total:$count,proved:$count,assumed:0,open:0}}
@@ -128,13 +140,45 @@ done
 mv original verify.json
 
 cp Kamotsu.lock baseline
-for edit in 's/lock = 1/lock = true/' 's/0.1.0/0.2.0/' 's/build-id/other/' 's/id-0/id-1/' \
-        's/goal-1/other/' 's@portfolio/test@portfolio/other@'; do
+for edit in 's/lock = 1/lock = true/' 's/makoto = "0\.1\.0"/makoto = "0.2.0"/' 's/build-id/other/' 's/id-0/id-1/' \
+        's/goal-1/other/' 's@portfolio/linear-elimination@portfolio/other@' \
+        's/name = "makoto-linear"/name = "other"/' 's/version = "4"/version = "3"/' \
+        's/version = "4"/version = 4/' 's/kernel-id/other/' '/kernel-id/d' \
+        's/ukehi_rules = 2/ukehi_rules = 1/' 's/ukehi_rules = 2/ukehi_rules = "2"/' \
+        's/ukehi_rules = 2/ukehi_rules = 2.0/'; do
     sed "$edit" baseline >Kamotsu.lock
     bundle locked request
 done
-mv baseline Kamotsu.lock
+for extra in toolchain.extra toolchain.kernel.extra; do
+    { cat baseline; printf '[%s]\nextra = 1\n' "$extra"; } >Kamotsu.lock
+    bundle locked request
+done
 cp crypto.ofuda certificate
+# Matching unsupported versions or types are still invalid.
+for rules in 3 '"2"'; do
+    sed "s/ukehi_rules = 2/ukehi_rules = $rules/" baseline >Kamotsu.lock
+    jq -c --argjson rules "$rules" '.toolchain.ukehi_rules=$rules' certificate >crypto.ofuda
+    verdict
+    bundle locked request
+done
+sed -e 's/^\[toolchain\.kernel\]$/kernel = "kernel-id"/' -e '/^name = /d' \
+    -e '/^version = /d' -e '/^build = "kernel-id"/d' baseline >Kamotsu.lock
+jq -c '.toolchain.kernel="kernel-id"' certificate >crypto.ofuda
+verdict
+bundle locked request
+mv baseline Kamotsu.lock
+# Rebind the verification record to each edited document before comparing it to the lock.
+for edit in '.toolchain.kernel.name="other"' '.toolchain.kernel.version="3"' \
+        '.toolchain.kernel.build="other"' '.toolchain.kernel.version=4' \
+        '.toolchain.kernel="kernel-id"' '.toolchain.kernel.extra=1' 'del(.toolchain.kernel.build)' \
+        '.toolchain.ukehi_rules=1' '.toolchain.ukehi_rules="2"' '.toolchain.ukehi_rules=true'; do
+    jq -c "$edit" certificate >crypto.ofuda
+    verdict
+    bundle locked request
+done
+sed 's/"ukehi_rules":2/"ukehi_rules":2.0/' certificate >crypto.ofuda
+verdict
+bundle locked request
 for edit in '.assumptions=["unchecked"]' '.entry_points=["main::other"]' '.interfaces=[]' \
         '.edition="other"' '.capabilities.granted=["env"]' '.toolchain.makoto="0.1.0"' \
         '.package_policy.digest="other"' '.codegen.evidence_kind="other"' '.summary.assumed=false' \

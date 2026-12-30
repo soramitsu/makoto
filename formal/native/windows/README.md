@@ -498,7 +498,13 @@ same inputs with another encoder can change the archive digest.
 The review-policy command checks [reviewed bundles](review_policy/src/bundles.mkt)
 for `gate`, `octet`, `crypto` and `tls`. The [lock reader](review_policy/src/locked.mkt)
 requires a unique ID for every obligation, its exact goal and the pinned
-portfolio. The [native ZIP reader](bundle_reader/README.md) rejects duplicate
+portfolio. It checks the integer Ukehi rule version (1 or 2) and compares
+the kernel name, version and build in `[toolchain.kernel]` with the Ofuda
+object. The version in that table is a string. Lock format 1 pins compiler
+`0.1.0` even when the Ofuda names language `0.2.0`. The bundle tests check
+both rule versions and reject changed fields and types in either file.
+
+The [native ZIP reader](bundle_reader/README.md) rejects duplicate
 names, invalid paths and mismatched headers. The host independently
 decodes every member in directory order with Python's ZIP reader.
 The ordered names, lengths and digests must agree before the host passes
