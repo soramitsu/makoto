@@ -3,17 +3,23 @@
 //! proofs. The separate live tests exercise actual elaboration and kernel replay.
 use super::*;
 use crate::{check, check_many, produce_many, Evidence};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 
 const IDS: [&str; 2] = ["main::test#s1.assert.1", "main::test#s2.assert.1"];
 
 fn worker(path: &Path, body: &str) {
-    fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(path.with_extension("body"), body).unwrap();
 }
 
 fn fixture(root: &Path) -> Toolchain {
     let tc = Toolchain::protocol_fixture(root);
+    // A child spawned by a parallel test can briefly inherit a writer until
+    // exec. On Linux that can make executing a freshly written script fail
+    // with ETXTBSY. Only the shell's input changes between protocol cases.
+    let launcher = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/worker.sh");
+    for path in [tc.frontend(), tc.replay()] {
+        symlink(&launcher, path).unwrap();
+    }
     worker(
         tc.frontend(),
         r#"test -s "$5"
@@ -73,10 +79,13 @@ fn admission_and_worker_failures_leave_no_receipt() {
         r#"echo '{"verdict":"rejected","reason":"wrong declarations"}'"#,
     );
     let rejected = build_pair(&tc, &IDS, Keep::Receipt).unwrap_err();
-    assert!(rejected.message.contains("wrong declarations"));
+    assert!(
+        rejected.message.contains("wrong declarations"),
+        "{rejected:?}"
+    );
     worker(tc.frontend(), "echo unexpected");
     let dirty = build_pair(&tc, &IDS, Keep::Receipt).unwrap_err();
-    assert!(dirty.message.contains("MakotoPkg.Defs"));
+    assert!(dirty.message.contains("MakotoPkg.Defs"), "{dirty:?}");
     assert!(!tmp.path().join("receipts").exists());
     assert_eq!(fs::read_dir(tmp.path().join("work")).unwrap().count(), 0);
 }
