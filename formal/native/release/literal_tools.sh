@@ -25,6 +25,9 @@ literal_build() {
             literal_copy frame_machine
             literal_copy release/term_bindings ;;
         release/slot_claims|release/frame_paths) literal_copy release/term_bindings ;;
+        core_equivalence|core_observer|encoder_preflight)
+            literal_copy word_terms
+            literal_copy core_model ;;
     esac
     literal_copy "$1"
     "${KAMOTSU:-kamotsu}" --package "$work/build/$1" build >&2
