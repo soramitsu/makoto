@@ -46,6 +46,7 @@ case $controls$isa$mutations in
     00?) [ -n "$image" ] && [ -z "$sail$proof$cadical" ] || invalid ;;
     *) invalid ;;
 esac
+case $engine in ''|/*) ;; *) engine=$PWD/$engine ;; esac
 [ "$kind" = chain ] || fail 'expected chain driver'
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 z3=$(command -v "${Z3:-z3}") || fail 'Z3 is not installed'
@@ -53,11 +54,8 @@ dir=$(mktemp -d "${TMPDIR:-/tmp}/vector-caller.XXXXXXXX")
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
-digest() {
-    if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -c1-64
-    else shasum -a 256 "$1" | cut -c1-64
-    fi
-}
+# The checked call of the SLEIGH engine, and digest. session is replaced below.
+. "$here/isa_checks/observe.sh"
 mkdir "$dir/tools"
 tool() {
     sh "$here/../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/$1" "$dir/tools/$1" >&2 || return 1
@@ -119,7 +117,11 @@ layout() {
     jq -c '{stack_bytes:.[0],panic_bytes:.[1],batch_bytes:.[2],separated_pairs:33}' "$dir/extents"
 }
 
+# translate WORDS PCODE ; both are names in the private directory.
+translate() { (cd "$dir" && sleigh "$1" "$2"); }
+
 if [ "$controls" = 1 ]; then
+    (cd "$dir" && model)
     gzip -dc "$here/vector_checks/fixtures/caller.gz" >"$dir/image"
     "$checks" requests caller >"$dir/requests"
     paths "$dir/image" "$dir/requests" "$dir/answers"
@@ -127,7 +129,7 @@ if [ "$controls" = 1 ]; then
     callers "$dir/image" "$dir/driver"
     jq -c .accesses "$dir/driver" >"$dir/accesses"
     "$caller" edited "$dir/image" "$dir/requests" >"$dir/words"
-    "$engine/translate" "$engine/AARCH64.sla" <"$dir/words" >"$dir/pcode"
+    translate words pcode
     session compare "$dir/compared" "$dir/image" "$dir/requests" "$dir/pcode"
     answered "$dir/compared"
     said() { if "$@" >"$dir/said" 2>"$dir/reason"; then cat "$dir/said"; else jq -Rsc 'rtrimstr("\n")' "$dir/reason"; fi; }
@@ -189,7 +191,7 @@ if [ "$isa" = 1 ]; then
     "$masks" decode "$dir/instrs64.sail" "$dir/request" >"$dir/decoded"
     "$checks" caller-masks "$dir/decoded" >/dev/null
     "$caller" words "$dir/image" "$dir/plan" >"$dir/words"
-    "$engine/translate" "$engine/AARCH64.sla" <"$dir/words" >"$dir/pcode"
+    translate words pcode
     session effects "$dir/effects" "$dir/image" "$dir/plan" "$dir/pcode"
     answered "$dir/effects"
     sed '1d' "$dir/effects" >"$dir/graphs"
@@ -197,14 +199,11 @@ if [ "$isa" = 1 ]; then
     set -- sleigh "$dir/graphs" "$dir/labels" "$proof" "$dir/receipts"
     PATH_CONTROLS=$files sh "$here/circuit_proofs.sh" "$@" ${cadical:+"$cadical"}
     sed -n 1p "$dir/effects" >"$dir/costs"
-    # engine.sh compiles the sources of this release after checking the
-    # processor description that has no copy in its output.
     jq -cn --slurpfile decoded "$dir/decoded" --slurpfile costs "$dir/costs" --slurpfile receipts "$dir/receipts" \
-        --arg sla "$(digest "$engine/AARCH64.sla")" --arg z3 "$version" \
-        '{model:{language:"AARCH64:LE:64:v8A",sla:$sla,
-            pspec:"45784c3d7374bc84aacba3707c5e21fc9b5ac36cce485167a22d72d96dde82c9"},
+        --slurpfile model "$dir/model.json" --arg z3 "$version" \
+        '{model:{language:"AARCH64:LE:64:v8A",sla:$model[0].sla,pspec:$model[0].pspec},
           decoded:$decoded[0],costs:$costs[0],certificates:$receipts[0],
-          versions:{pypcode:"4.1.0",z3:$z3}}' >"$dir/observed"
+          versions:{pypcode:$model[0].pypcode,z3:$z3}}' >"$dir/observed"
     "$checks" caller-report "$dir/image" "$dir/grouped/batch" "$dir/observed" >"$dir/report"
     jq --indent 2 . "$dir/report"
     finished=yes
