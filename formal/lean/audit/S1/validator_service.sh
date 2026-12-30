@@ -40,8 +40,10 @@ if [ "$nested" = yes ]; then
     observer=validator_nested.rs
     test=s1_nested_exits
     printf '%s\n' "$probe" >"$work/roots"
-    printf '%s\n' ValidatorBridgeJoinLog ValidatorBridgeJoinDeep ValidatorBridgeJoinDepth >"$work/layers"
-    for name in sequenced passed fixed branched inspected projected recorded original service; do
+    printf '%s\n' ValidatorBridgeJoinLog ValidatorBridgeJoinDeep ValidatorBridgeJoinDepth \
+        ValidatorBridgeJoinOrdered ValidatorBridgeJoinReport ValidatorBridgeJoinOuter >"$work/layers"
+    for name in sequenced passed fixed branched inspected projected recorded original service \
+        deeper aligned tracked ordered reviewed filtered ordinaryRows serviceRows; do
         echo "Makoto.S1.ValidatorBridge.Flow.Joins.Nested.$name"
     done >"$work/targets"
 else
@@ -143,7 +145,7 @@ for file in "$@"; do cmp "$join/$file" "$work/$file" || fail 'changed Windows in
 if [ "$nested" = yes ]; then
     cmp "$join/packages" "$work/packages" || fail 'changed release selection'
     cmp "$checked/echo.json" "$work/echo.json" || fail 'changed service input'
-    echo 'Checked 496 nested exits at depths one to three and seven refusal controls.'
+    echo 'Checked 74 entries, 807 outer exits, 496 nested exits and eight refusal controls.'
 else
     echo 'Checked all 46 Echo observations for slots 7, 10 and 14, with seven refusal controls.'
 fi

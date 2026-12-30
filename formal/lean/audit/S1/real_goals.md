@@ -2008,10 +2008,23 @@ loop. [Erasure](ValidatorBridgeJoinDeep.lean) recovers the complete
 result of the ordinary walk, including failure on exhausted fuel.
 [The projection](ValidatorBridgeJoinDepth.lean) pairs each state
 with its function, depth and site, and requires the two walks to
-agree on the order of all exits. The [probe](ValidatorBridgeJoinDepthProbe.lean)
-checks that an inner assignment bit can change while its containing
-branch's joined state stays the same. It also tests five malformed
-loops and insufficient fuel.
+agree on the order of all exits. [The order theorem](ValidatorBridgeJoinOrdered.lean)
+recovers the outer statement sites and their original static exits
+from a complete walk. [The report](ValidatorBridgeJoinReport.lean)
+starts at the original initial state. It matches each exit in both
+walks by depth and site. Each pair is absent on both sides or has
+equivalent store models and the five projected fields. The ghost
+bits use the bindings seen through that statement.
+
+[The projection check](ValidatorBridgeJoinOuter.lean) shares the
+original walk with the report and uses one separate marked walk.
+On success the depth-zero rows reproduce the previous ordinary and
+host reports for declared functions, or the service report with
+the service transfers. A deeper ghost binding can affect later
+flags, so the check rejects that case. [The probe](ValidatorBridgeJoinDepthProbe.lean)
+moves a synthetic ghost binding into a branch. It also tests a changed
+inner assignment with an unchanged outer join, five malformed loops
+and insufficient fuel.
 
 In a disposable validator build the [Makoto driver](../../../native/s1_validator/src/flow.mkt)
 instruments the single call to `Body::stmt` in `Body::block`. The
@@ -2020,8 +2033,8 @@ original method and records its return in order. It skips provisional
 loop rounds when the validator suppresses diagnostics. The source
 inventory must match the expected test and dispatch edits. Across
 all 15 inputs, 35 of 74 bodies had nested statements. Rust agreed
-on all 496 nested exits at depths one through three. Combined with
-the outer comparisons, this checks 74 entries and 1,303 exits.
+on all 1,377 ordered observations in one comparison, from 74 starts
+through 807 outer exits and 496 nested exits at depths one to three.
 This is a corpus comparison. General correspondence and runtime
 safety for the three service bodies still need proofs.
 
