@@ -5524,6 +5524,14 @@ requires one route and at most `2*l+1` terminal times. It still
 requires successful returns or notifications for every unsigned
 counter result.
 
+[The loop check](HostHeapLapCheck.lean) searches for a stable
+typed header across both branches and checked allocating calls.
+[The decoded entry theorem](HostHeapLapEntry.lean) uses the
+resulting bounds on ticks, stack depth and fuel. For any chosen
+number of visits, the run either returns a correct result or
+has a typed path to the next header. A prefix leaves termination
+open.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

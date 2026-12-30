@@ -38595,6 +38595,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   The worker probe compared all three times for one lock and
   all five times for two locks with the full branch enumeration
   under both capacity modes. Both scans refused shorter paths.
+* [The allocating loop](../formal/lean/audit/S1/HostHeapLapProbe.lean)
+  exercises a checked helper, both branches and repeated heap
+  updates. Run `lean -j1 -M6800 -s131072 -DwarningAsError=true
+  --run "$audit/HostHeapLapProbe.lean"` in the same environment.
+  The probe checked 65 exact runs, 260 cutoffs, fourteen refused
+  edits or exhausted searches and a trailing byte refusal.
+  The longest decoded run took 25 rounds and 51 draws.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38634,8 +38641,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 15,765 declarations and 4,067 named conclusions
-in 1,319 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 16,144 declarations and 4,086 named conclusions
+in 1,339 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
