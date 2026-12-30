@@ -6799,6 +6799,34 @@ depth. It tracks identities and reference counts, leaving payload
 values to the source semantics. The concrete check uses twelve
 dispatches and space for two workers.
 
+[Projected return obligations](HostProjectedGoalQuestions.lean)
+pair every symbolic return route with every original postcondition.
+A route names the parameter whose logical image is returned. Moves
+can change its slot. Reserving space at a projected address preserves
+that image even when the physical vector and retired names change.
+[The source implication](HostProjectedGoalCorrect.lean) applies the
+corresponding claim to the reached return under the given input
+conditions and budgets. The [table check](HostProjectedGoalTable.lean)
+does this for every executable declaration. The checker can compare
+fields, lengths and typed sequence reads under conjunction and
+universal quantification. It forgets an origin if the operation has
+no transfer rule. It assumes the modeled term interpretation and
+does not check general clause formation or production agreement.
+
+[The nested length check](HostProjectedRowsChain.lean) reads a strict
+upper bound on an index from the length of a selected sequence.
+It follows arbitrarily many index projections, matching the copied
+indices and the moved container to their original parameters.
+[The path theorem](HostProjectedRowsResolve.lean) follows the real
+tickets at the resolved offsets and proves that each logical read
+selects that same child. [Input admission](HostProjectedRowsInput.lean)
+rejects a missing element even if the logical default would make
+the final comparison true. [The execution rule](HostProjectedRowsAdmission.lean)
+retains the earlier literal and whole-row checks, the control price
+and exact allocation accounting. The extra rule concerns copied
+subscripts on index paths. Slices with computed endpoints and other
+projections still need their own bounds.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks
