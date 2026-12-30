@@ -5333,6 +5333,21 @@ even at positions skipped by a close. If the initial count plus
 paths fit the horizon. Failure of this conservative test leaves
 the precise branching check available.
 
+[Two successive worker selections](HostWorkerSharedTwoTurns.lean)
+after a nonpositive first receive increment the shared 64-bit
+counter modulo its width and retire the selected task. The proof
+starts at checked bytes and preserves every other cell and task.
+It assumes a live child at the cut and a valid counter cell.
+
+[Interruptible shutdown](HostMixedShutdownJointRestartSource.lean)
+now needs readiness of the original handoff and a drain invariant
+at the first park on each path. The [restart proof](HostMixedShutdownJointRestartSafe.lean)
+carries that invariant across either reply, including cancellation.
+[Replay](HostMixedShutdownJointRestartReplay.lean) preserves safety
+and accounts for worker notifications. Establishing the first
+park invariant and readiness for every input, and covering the
+other host observations, remain separate obligations.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

@@ -38477,6 +38477,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   failure counts at eight small horizons on each tape. At 4,096
   polls it accepted the predicted cap and refused its successor.
   It also refused zero and an out-of-range cap.
+* [The worker scheduler proof](../formal/lean/audit/S1/HostWorkerSharedTwoTurns.lean)
+  derives both scheduled turns from the checked first receive.
+  The probe exercised 48 continuations through the interruptible
+  dispatcher, including unsigned wrap and both waiter settings.
+  [Restart safety](../formal/lean/audit/S1/HostMixedShutdownJointRestartRuntime.lean)
+  reduces repeated parks to the first drain boundary and the
+  original handoff checks.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38516,8 +38523,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 13,575 declarations and 3,526 named conclusions
-in 1,126 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 13,703 declarations and 3,579 named conclusions
+in 1,149 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
