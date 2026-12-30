@@ -1966,6 +1966,35 @@ entry bit, exit bit and missing final row each failed at the expected
 position. Nested statement exits and the three excluded Echo bodies
 remain outside this trace comparison.
 
+Use the checked task library from the `task-levels` command and the
+completed join audit to compare the remaining Echo slots.
+
+```sh
+sh "$audit/validator_service.sh" --checked /tmp/s1-task-levels \
+  --join /tmp/s1-validator-join --work /tmp/s1-validator-service
+```
+
+The [service check](ValidatorBridgeJoinService.lean) follows the
+original loops and branches. It tracks initialization for mutex
+operations, atomic increments and loads, task signals, spawn and
+detach. The [handle check](ValidatorBridgeJoinHandles.lean) compares
+the definite and possible initialization flags for the listener's
+resource slots, the service's shared parameters and the closure's
+moves. It refuses a missing flag, unequal flags and holes on these
+handles. The [handoff theorem](ValidatorBridgeJoinServiceTransfer.lean)
+relates the closure's observed handle slots to the runtime move.
+
+[The probe](ValidatorBridgeJoinServiceProbe.lean) and the
+[independent validator](validator_service.rs) produced identical
+ordered states at 14 positions in `serve_connection`, 29 in `main`
+and three in the forwarding closure. The seven refusal controls cover
+an invalid mutex copy at the local and program checks, a repeated
+drop, an altered detach declaration, exhausted fuel, a mismatched bit
+and a hole. These 46 observations complete the outer statement
+comparison across all 74 bodies. They track static initialization
+only. The existing ordinary and host safety theorem still covers
+71 bodies.
+
 [The assignment check](ValidatorBridgePlaceStore.lean) retains a
 variant or vector-length fact only where the write cannot affect it.
 [The controls](ValidatorBridgePlaceCases.lean) include a write through

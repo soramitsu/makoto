@@ -36025,8 +36025,24 @@ on all **835** ordered observations across 15 released Windows inputs.
 All five state fields matched at each live position across 71 initial
 states and 764 outer statement exits. Rust detected a changed slot,
 initial bit, exit bit and a missing final row.
-Comparing nested statement exits on the original programs and covering
-the three excluded Echo bodies are still open.
+
+The [Echo transfer audit](../formal/lean/audit/S1/validator_service.sh)
+uses the checked task library and the join audit directory.
+
+```sh
+sh "$audit/validator_service.sh" --checked /tmp/s1-task-levels \
+  --join /tmp/s1-validator-join --work /tmp/s1-validator-service
+```
+
+The independent Rust validator agreed on another **46 of 46**
+observations across Echo slots 7, 10 and 14. Together the comparisons
+cover every executable body in the 15 Windows inputs, **74 of 74**
+starts and **807 of 807** outer statement exits. The [service rules](../formal/lean/audit/S1/ValidatorBridgeJoinService.lean)
+check the handle transfers separately, with 100 theorem declarations,
+11 named conclusions and seven refusal controls. The [handoff](../formal/lean/audit/S1/ValidatorBridgeJoinServiceTransfer.lean)
+connects the closure's two moved handles to its runtime residue. Full
+execution safety for the three bodies, observations of nested statement
+exits and a general implication from Rust acceptance remain open.
 
 The call audit checked 5,889 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
