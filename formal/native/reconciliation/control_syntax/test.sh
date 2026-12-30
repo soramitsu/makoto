@@ -2,6 +2,7 @@
 # Small C procedures for the control reader. The rows and the text of every
 # refusal in cases.json were recorded with the previous reader.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 finished=

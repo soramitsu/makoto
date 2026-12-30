@@ -7,6 +7,7 @@
 # All stubs are shell text. Set PYTHON to repo/calls/python to run the ones
 # that stand for a Python tool.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 from=$(dirname "$here")
 packets=$2

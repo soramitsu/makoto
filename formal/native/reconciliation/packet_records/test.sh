@@ -2,6 +2,7 @@
 # test.sh [READER]: read modeled packets, then refuse each change listed in
 # refusals.json with the text of the retired Python driver.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/packet-records.XXXXXXXX")
 # macOS /bin/sh ends with status 0 after an unset variable when an EXIT trap

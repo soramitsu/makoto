@@ -3,6 +3,7 @@
 # parent archives are authenticated before they are unpacked, and nothing
 # from a packet is executed.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd -- "$here/../../.." && pwd -P)
 manifest=$here/packets/manifest.json

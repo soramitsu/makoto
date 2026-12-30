@@ -53,13 +53,13 @@ packet_digest() {
 packet_unpack() {
     [ -f "$1" ] && [ "$(packet_digest "$1")" = "$2" ] || packet_die 'wrong parent archive'
     mkdir -p "$3"
-    packet_new=$(mktemp -d "$work/unpack.XXXXXXXX")
-    unzip -q "$1" -d "$packet_new" >&2 </dev/null
+    packet_new=$(mktemp -d "$work/unpack.XXXXXXXX") || exit 1
+    unzip -q "$1" -d "$packet_new" >&2 </dev/null || exit 1
     packet_top=$(ls -A "$packet_new")
     [ -d "$packet_new/$packet_top" ] && [ "$(ls -A "$packet_new" | wc -l | tr -d ' ')" = 1 ] ||
         packet_die 'wrong root directory'
     [ ! -e "$3/$packet_top" ] || packet_die 'wrong root directory'
-    mv "$packet_new/$packet_top" "$3/"
+    mv "$packet_new/$packet_top" "$3/" || exit 1
     rmdir "$packet_new"
     printf '%s\n' "$3/$packet_top"
 }
@@ -68,6 +68,7 @@ packet_unpack() {
 # name and last line. Leave the extension out to run X.sh, or X.py while no
 # shell driver exists. A packet cannot select a program: the folder must be
 # one of the three audit folders. On failure print the end of both streams.
+# Set packet_keep to a file name to keep the complete output of the check.
 packet_tool() {
     packet_path=$1
     shift
@@ -93,7 +94,11 @@ packet_tool() {
             esac ;;
     esac >"$packet_log/out" 2>"$packet_log/err" </dev/null || packet_code=$?
     # An older check can end with status 0 after an error of the shell itself.
-    if [ "$packet_code" = 0 ] && grep -Eq "$packet_broken" "$packet_log/err"; then packet_code=1; fi
+    if [ "$packet_code" = 0 ]; then
+        packet_shell=0
+        grep -Eq "$packet_broken" "$packet_log/err" || packet_shell=$?
+        [ "$packet_shell" = 1 ] || packet_code=1
+    fi
     if [ "$packet_code" != 0 ]; then
         printf '%s\n' "$packet_name" >&2
         tail -c 900 "$packet_log/out" >&2
@@ -101,7 +106,8 @@ packet_tool() {
         exit 1
     fi
     if [ "$packet_name" = loan_counter.sh ]; then
-        packet_last=$(jq -er .interpreter "$packet_log/out")
+        packet_last=$(jq -r -L "$here" 'include "shown"; .interpreter // error("missing summary") | shown' \
+            "$packet_log/out") || packet_die "$packet_name printed no summary"
     else
         packet_last=$(awk 'NF { line = $0; n++ }
             END { if (!n) exit 1; sub(/[ \t\r\f\v]+$/, "", line)
@@ -109,6 +115,7 @@ packet_tool() {
             packet_die "$packet_name printed nothing"
     fi
     printf '%s %s\n' "$packet_name" "$packet_last"
+    [ -z "${packet_keep:-}" ] || cp "$packet_log/out" "$packet_keep"
     rm -r "$packet_log"
 }
 

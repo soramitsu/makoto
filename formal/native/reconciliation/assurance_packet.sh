@@ -5,6 +5,7 @@
 # verifier then runs in a copy of the tree with those originals put back.
 # The ledger check builds its native reader. Lean and solvers are not used.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd -- "$here/../../.." && pwd -P)
 pins=$here/assurance_pins.json
@@ -94,19 +95,21 @@ before=$(packet_unpack "$folder/semantics.zip" "$semantics" "$work/parent")
 tree=$work/previous
 mkdir "$tree"
 (
-    cd "$root"
+    cd "$root" || exit 1
     tar -cf - --exclude .git --exclude target --exclude .lake --exclude site \
         --exclude __pycache__ --exclude node_modules --exclude ./libraries/norito \
-        --exclude ./libraries/sha2 --exclude ./libraries/simdutf8 .
+        --exclude ./libraries/sha2 --exclude ./libraries/simdutf8 . || : >"$work/incomplete"
 ) | tar -xf - -C "$tree"
+[ ! -e "$work/incomplete" ] || packet_die 'cannot copy the checkout'
 cp -R "$folder/superseded/." "$tree/"
 packet_record "$rows" restored "$before" "$tree"
 # The parent packet names its verifier. An older one names the Python driver.
 driver=formal/native/reconciliation/semantics_packet
 kind=py
-if jq -e --arg name "$driver.sh" '.source_files | has($name)' "$before/sources.json" >/dev/null; then kind=sh; fi
+shell_driver=$(jq --arg name "$driver.sh" '.source_files | has($name)' "$before/sources.json")
+[ "$shell_driver" != true ] || kind=sh
 (
-    cd "$tree"
+    cd "$tree" || exit 1
     set -- PATH="${PATH:-}" TMPDIR="$work"
     if [ -n "${KAMOTSU:-}" ]; then set -- "$@" KAMOTSU="$KAMOTSU"; fi
     if [ -n "${PYTHON:-}" ]; then set -- "$@" PYTHON="$PYTHON"; fi

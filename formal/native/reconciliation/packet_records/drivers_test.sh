@@ -4,6 +4,7 @@
 # Python drivers on the same model. READERS holds executables of packets,
 # packet_records, sail_archive and effect_index. Otherwise build them.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 from=$(dirname "$here")
 work=$(mktemp -d "${TMPDIR:-/tmp}/packet-drivers.XXXXXXXX")
@@ -56,18 +57,20 @@ drive() { # TITLE DRIVER ARGUMENTS
     { echo "== $title"; names <"$work/out"; } >>"$work/output.txt"
     [ -z "$(ls -A "$TMPDIR")" ] || { echo "$title left temporary files" >&2; exit 1; }
 }
-refuse() { # STATUS TEXT DRIVER ARGUMENTS
+refuse() { # STATUS TEXT DRIVER ARGUMENTS: the same refusal in sh and in bash
     status=$1
     text=$2
     driver=$3
     shift 3
-    code=0
-    sh "$native/$driver" "$@" >"$work/out" 2>"$work/err" || code=$?
-    if [ "$code" != "$status" ] || ! grep -qF -- "$text" "$work/err"; then
-        echo "expected status $status and \"$text\" from $driver $*, found $code and" >&2
-        cat "$work/err" >&2
-        exit 1
-    fi
+    for shell in sh bash; do
+        code=0
+        "$shell" "$native/$driver" "$@" >"$work/out" 2>"$work/err" || code=$?
+        if [ "$code" != "$status" ] || ! grep -qF -- "$text" "$work/err"; then
+            echo "expected status $status and \"$text\" from $shell $driver $*, found $code and" >&2
+            cat "$work/err" >&2
+            exit 1
+        fi
+    done
     refused=$((refused + 1))
 }
 refused=0
@@ -81,7 +84,7 @@ drive semantics semantics_packet.sh "$(at semantics)" --jobs 1
 # More workers make the same calls in another order.
 sed -n '/^== inner$/,/^== effects$/p' "$work/calls.txt" | sed '1d;$d' | LC_ALL=C sort >"$work/one"
 : >"$log"
-sh "$native/semantics_packet.sh" --stage inner --jobs 2 "$(at inner)" >"$work/out"
+bash "$native/semantics_packet.sh" --stage inner --jobs 2 "$(at inner)" >"$work/out"
 names <"$log" | LC_ALL=C sort | cmp - "$work/one"
 
 semantics=semantics_packet.sh
@@ -138,10 +141,13 @@ unset_variable() { # NAME LINE: leave out the lines of the host that set NAME
     hold "$native/packet_host.sh"
     sed "$2" "$work/held" >"$native/packet_host.sh"
     if cmp -s "$work/held" "$native/packet_host.sh"; then echo "no line sets $1" >&2; exit 1; fi
-    if sh "$native/$semantics" --stage retry "$packet" >"$work/out" 2>"$work/err" || ! grep -q "$1: " "$work/err"; then
-        echo "accepted a run without $1" >&2
-        exit 1
-    fi
+    for shell in sh bash; do
+        if "$shell" "$native/$semantics" --stage retry "$packet" >"$work/out" 2>"$work/err" ||
+            ! grep -q "$1: " "$work/err"; then
+            echo "accepted a run without $1" >&2
+            exit 1
+        fi
+    done
     back "$native/packet_host.sh"
     refused=$((refused + 1))
 }

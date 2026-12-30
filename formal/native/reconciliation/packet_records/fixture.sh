@@ -4,6 +4,7 @@
 # readers require. The contents are made up and qualify nothing. With pins,
 # only record the present digests of the release folders again.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 mkdir -p "$1"
 cd "$1"
 sha() {

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Regression fixtures for the execution signature and direct call readers.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 finished=
