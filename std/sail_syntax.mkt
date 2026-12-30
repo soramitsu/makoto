@@ -157,18 +157,33 @@ fn unsupported(s: &[u8], from: usize) -> Option<Vec<u8>> uses alloc {
     concat(b"unsupported token near ",&s[from..from+end])
 }
 
-fn scan(s: &[u8], c: bool, words: &mut Vec<Vec<u8>>, error: &mut Vec<u8>) -> Option<()> uses alloc {
+fn append(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    for i in 0usize..text.len() {
+        let room = vec_try_reserve(&mut out,1);
+        if !room { break; }
+        vec_push(&mut out,text[i]);
+    }
+}
+
+// Keep the first refusal.
+fn note(p: &mut Reader, reason: &[u8])
+    uses alloc
+    ensures p.pos == old(p).pos
+{
+    if p.error.len() == 0 { append(&mut p.error,&reason); }
+}
+
+// Read the words before the first text without a word and return its
+// position, or the length of the text.
+fn scan(s: &[u8], c: bool, words: &mut Vec<Vec<u8>>) -> Option<usize> uses alloc {
+    if !valid(&s) { return None; }
     let mut i = 0usize;
     while i < s.len()
         invariant i <= s.len()
         decreases s.len()-i
     {
         let end = word_end(&s,i);
-        if end == i {
-            let text = unsupported(&s,i)?;
-            error = text;
-            return None;
-        }
+        if end == i { return Some(i); }
         if !blank(s[i]) && !(c && s[i] == 47) {
             let word = copy(&s[i..end])?;
             push(&mut words,word)?;
@@ -176,37 +191,124 @@ fn scan(s: &[u8], c: bool, words: &mut Vec<Vec<u8>>, error: &mut Vec<u8>) -> Opt
         i = end;
     }
     let last = copy(b"<end>")?;
-    push(&mut words,last)
+    push(&mut words,last)?;
+    Some(s.len())
+}
+
+// The refusal is empty when every word was read.
+fn unread(s: &[u8], stop: Option<usize>) -> Option<Vec<u8>> uses alloc {
+    let end = match stop { Some(i) => i, None => { return copy(b"source text"); }, };
+    if end == s.len() { return copy(b""); }
+    unsupported(&s,end)
 }
 
 pub fn reader(text: &[u8], c: bool) -> Reader {
-    let mut words: Vec<Vec<u8>> = vec_new();
-    let mut error: Vec<u8> = vec_new();
-    let done = if valid(&text) { scan(&text,c,&mut words,&mut error) } else { None };
-    if done == None && error.len() == 0 {
-        match copy(b"source text") { Some(t) => { error = t; }, None => (), }
-    }
-    let mut p = Reader { c: c, execution: false, indexed: false, words: words, pos: 0, width: None,
+    let mut p = Reader { c: c, execution: false, indexed: false, words: vec_new(), pos: 0, width: None,
                          error: vec_new(), terms: table() };
-    p.error = error;
+    let stop = scan(&text,c,&mut p.words);
+    let reason = match unread(&text,stop) { Some(t) => t, None => { return p; }, };
+    append(&mut p.error,&reason);
     p
 }
 
-pub fn refuse(p: &mut Reader, reason: &[u8]) -> Option<usize> {
-    if p.error.len() == 0 {
-        match copy(&reason) { Some(t) => { p.error = t; }, None => (), }
+// Words of a phrase are separated by single spaces.
+fn phrase(text: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut i = 0usize;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        let end = find(&text,b" ",i);
+        if end <= i || end > text.len() { return None; }
+        let word = copy(&text[i..end])?;
+        push(&mut out,word)?;
+        if end == text.len() { break; }
+        i = end+1;
     }
-    None
+    Some(out)
 }
 
-fn refuse_word(p: &mut Reader, head: &[u8], word: &[u8]) -> Option<usize> uses alloc {
-    let text = concat(&head,&word)?;
-    refuse(&mut p,&text)
+// The last word marks the end and never takes part in a match.
+fn occurs(words: &[Vec<u8>], from: usize, phrase: &[Vec<u8>]) -> bool {
+    if phrase.len() == 0 || from >= words.len() || phrase.len() >= words.len()-from { return false; }
+    for i in 0usize..phrase.len() {
+        if i >= words.len()-from { return false; }
+        if !equal(&phrase[i],b"?") && !equal(&phrase[i],&words[from+i]) { return false; }
+    }
+    true
+}
+
+// The position in the phrase of the wildcard after the given one.
+fn wildcard(phrase: &[Vec<u8>], from: usize) -> usize {
+    let mut i = from;
+    while i < phrase.len() && !equal(&phrase[i],b"?")
+        decreases phrase.len()-i
+    {
+        i += 1;
+    }
+    i
+}
+
+// A question mark in the new text stands for the next matched word.
+fn put_phrase(out: &mut Vec<Vec<u8>>, words: &[Vec<u8>], from: usize, before: &[Vec<u8>],
+              after: &[Vec<u8>]) -> Option<()> uses alloc
+{
+    let mut next = wildcard(&before,0);
+    for i in 0usize..after.len() {
+        let mut w = writer();
+        let text = copy(&after[i])?;
+        for j in 0usize..text.len() {
+            if j >= text.len() { return None; }
+            if text[j] == 63 {
+                if next >= before.len() || from >= words.len() || next >= words.len()-from { return None; }
+                put(&mut w,&words[from+next]);
+                next = wildcard(&before,next+1);
+            } else { put(&mut w,&text[j..j+1]); }
+        }
+        let word = finish(w)?;
+        push(&mut out,word)?;
+    }
+    Some(())
+}
+
+fn rewritten(out: &mut Vec<Vec<u8>>, words: &[Vec<u8>], from: &[Vec<u8>], to: &[Vec<u8>])
+    -> Option<()> uses alloc
+{
+    let mut i = 0usize;
+    while i < words.len()
+        decreases words.len()-i
+    {
+        if occurs(&words,i,&from) && from.len() != 0 && from.len() <= words.len()-i {
+            put_phrase(&mut out,&words,i,&from,&to)?;
+            i += from.len();
+        } else {
+            let word = copy(&words[i])?;
+            push(&mut out,word)?;
+            i += 1;
+        }
+    }
+    Some(())
+}
+
+pub fn substitute(p: &Reader, before: &[u8], after: &[u8]) -> Option<Reader> {
+    let from = phrase(&before)?;
+    let to = phrase(&after)?;
+    let mut q = Reader { c: p.c, execution: p.execution, indexed: p.indexed, words: vec_new(), pos: 0,
+                         width: None, error: vec_new(), terms: table() };
+    append(&mut q.error,&p.error);
+    rewritten(&mut q.words,&p.words,&from,&to)?;
+    Some(q)
+}
+
+pub fn refuse(p: &mut Reader, reason: &[u8]) -> Option<usize> {
+    note(&mut p,&reason);
+    None
 }
 
 pub fn at(p: &Reader, offset: usize, word: &[u8]) -> bool {
     if p.pos >= p.words.len() || offset >= p.words.len()-p.pos { return false; }
-    equal(&p.words[p.pos+offset],&word)
+    let i = p.pos+offset;
+    equal(&p.words[i],&word)
 }
 
 pub fn complete(p: &Reader) -> bool {
@@ -250,7 +352,8 @@ fn mismatch(p: &Reader, word: &[u8]) -> Option<Vec<u8>> uses alloc {
     for i in 0usize..7 {
         if p.pos >= p.words.len() || i >= p.words.len()-p.pos { break; }
         if i != 0 { put(&mut out,b", "); }
-        put_word(&mut out,&p.words[p.pos+i]);
+        let k = p.pos+i;
+        put_word(&mut out,&p.words[k]);
     }
     put(&mut out,b"]");
     finish(out)
@@ -263,17 +366,18 @@ pub fn expect(p: &mut Reader, word: &[u8]) -> Option<()> {
         if found { return Some(()); }
     }
     let text = mismatch(&p,&word)?;
-    refuse(&mut p,&text);
+    note(&mut p,&text);
     None
 }
 
 pub fn take(p: &mut Reader) -> Option<Vec<u8>> {
     if p.error.len() != 0 || p.pos >= p.words.len() { return None; }
     if at(&p,0,b"<end>") {
-        refuse(&mut p,b"expected None, found ['<end>']");
+        note(&mut p,b"expected None, found ['<end>']");
         return None;
     }
-    let word = copy(&p.words[p.pos])?;
+    let i = p.pos;
+    let word = copy(&p.words[i])?;
     p.pos += 1;
     Some(word)
 }
@@ -282,7 +386,8 @@ pub fn identifier(p: &mut Reader) -> Option<Vec<u8>> {
     let word = take(&mut p)?;
     let from = if word.len() > 0 && word[0] == 39 { 1usize } else { 0usize };
     if from >= word.len() || !letter(word[from]) {
-        refuse_word(&mut p,b"bad identifier ",&word);
+        let text = concat(b"bad identifier ",&word)?;
+        note(&mut p,&text);
         return None;
     }
     copy(&word[from..word.len()])
@@ -359,7 +464,7 @@ fn first_byte(p: &Reader, offset: usize) -> u8 {
 // Looking past the last word ends the reading, as it always did.
 fn beyond(p: &mut Reader, offset: usize) -> Option<()> uses alloc {
     if p.pos < p.words.len() && offset < p.words.len()-p.pos { return Some(()); }
-    refuse(&mut p,b"list index out of range");
+    note(&mut p,b"list index out of range");
     None
 }
 
@@ -391,6 +496,21 @@ fn macro_name(p: &mut Reader, key: &[u8]) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
+fn function_name(p: &mut Reader) -> Option<Vec<u8>> uses alloc {
+    let key = identifier(&mut p)?;
+    if !macro_word(&key) { return Some(key); }
+    macro_name(&mut p,&key)
+}
+
+fn variable(p: &mut Reader, key: &[u8]) -> Option<usize> uses alloc {
+    let field = optional(&mut p,b".");
+    if !field { return leaf(&mut p,b"var",&key); }
+    let part = identifier(&mut p)?;
+    let prefix = concat(&key,b".")?;
+    let whole = concat(&prefix,&part)?;
+    leaf(&mut p,b"var",&whole)
+}
+
 fn precedence(op: &[u8], c: bool) -> u8 {
     let compare = equal(&op,b"<") || equal(&op,b">") || equal(&op,b"<=") || equal(&op,b">=");
     let same = equal(&op,b"==") || equal(&op,b"!=");
@@ -420,7 +540,8 @@ fn operator(p: &Reader) -> u8 {
     if p.error.len() != 0 || p.pos >= p.words.len() { return 0; }
     // "in" starts either a finite set constraint or a let body.
     if at(&p,0,b"in") && (!at(&p,1,b"{") || !digit(first_byte(&p,2))) { return 0; }
-    precedence(&p.words[p.pos],p.c)
+    let i = p.pos;
+    precedence(&p.words[i],p.c)
 }
 
 fn declares(p: &Reader) -> bool {
@@ -429,16 +550,27 @@ fn declares(p: &Reader) -> bool {
     || at(&p,0,b"sail_int") || at(&p,0,b"lbits") || at(&p,0,b"sail_string")
 }
 
+fn type_name(p: &mut Reader) -> Option<Vec<u8>> uses alloc {
+    let kind = take(&mut p)?;
+    if !equal(&kind,b"enum") && !equal(&kind,b"struct") { return Some(kind); }
+    let own = identifier(&mut p)?;
+    let head = concat(&kind,b":")?;
+    concat(&head,&own)
+}
+
 fn declaration(p: &mut Reader) -> Option<usize> uses alloc {
-    let mut ty = take(&mut p)?;
-    if equal(&ty,b"enum") || equal(&ty,b"struct") {
-        let own = identifier(&mut p)?;
-        let head = concat(&ty,b":")?;
-        ty = concat(&head,&own)?;
-    }
+    let ty = type_name(&mut p)?;
     let key = name(&mut p)?;
     let kind = word_text(&mut p,&ty)?;
     tree2(&mut p,b"declare",key,kind)
+}
+
+fn closed(p: &mut Reader, brace: bool) -> bool {
+    if brace { optional(&mut p,b"}") } else { optional(&mut p,b")") }
+}
+
+fn close(p: &mut Reader, brace: bool) -> Option<()> uses alloc {
+    if brace { expect(&mut p,b"}") } else { expect(&mut p,b")") }
 }
 
 fn names(p: &mut Reader, end: &[u8]) -> Option<usize> uses alloc {
@@ -468,7 +600,8 @@ fn skip_words(p: &mut Reader, end: &[u8]) -> Option<()> uses alloc {
         decreases fuel
     {
         fuel -= 1;
-        take(&mut p)?;
+        let word = take(&mut p)?;
+        if word.len() == 0 { return None; }
         let more = optional(&mut p,b",");
         if !more { break; }
     }
@@ -594,11 +727,10 @@ fn parse(p: &mut Reader, mode: u8, minimum: u8, depth: usize) -> Option<usize>
     }
 
     if mode == PARENTHESES || mode == BRACES || mode == ARMS || mode == TYPED_NAMES {
-        let mut close = copy(b")")?;
-        if mode == BRACES || mode == ARMS { close = copy(b"}")?; }
+        let brace = mode == BRACES || mode == ARMS;
         let part = if mode == ARMS { ARM } else if mode == TYPED_NAMES { TYPED } else { EXPRESSION };
         let mut ids: Vec<usize> = vec_new();
-        let done = optional(&mut p,&close);
+        let done = closed(&mut p,brace);
         if !done {
             let mut fuel = p.words.len();
             while fuel > 0
@@ -610,7 +742,7 @@ fn parse(p: &mut Reader, mode: u8, minimum: u8, depth: usize) -> Option<usize>
                 let more = optional(&mut p,b",");
                 if !more { break; }
             }
-            expect(&mut p,&close)?;
+            close(&mut p,brace)?;
         }
         return list(&mut p,&ids);
     }
@@ -661,8 +793,7 @@ fn parse(p: &mut Reader, mode: u8, minimum: u8, depth: usize) -> Option<usize>
             let items = parse(&mut p,BRACES,0,below)?;
             return tree1(&mut p,b"set",items);
         }
-        let mut key = identifier(&mut p)?;
-        if macro_word(&key) { key = macro_name(&mut p,&key)?; }
+        let key = function_name(&mut p)?;
         let mut x = 0usize;
         let call = optional(&mut p,b"(");
         if call {
@@ -670,13 +801,7 @@ fn parse(p: &mut Reader, mode: u8, minimum: u8, depth: usize) -> Option<usize>
             let id = word_text(&mut p,&key)?;
             x = tree2(&mut p,b"call",id,args)?;
         } else {
-            let field = optional(&mut p,b".");
-            if field {
-                let part = identifier(&mut p)?;
-                let prefix = concat(&key,b".")?;
-                key = concat(&prefix,&part)?;
-            }
-            x = leaf(&mut p,b"var",&key)?;
+            x = variable(&mut p,&key)?;
         }
         let index = optional(&mut p,b"[");
         if index {
@@ -960,10 +1085,14 @@ fn parameter(p: &mut Reader, wide: bool) -> Option<usize> uses alloc {
     if p.c && !wide { expect(&mut p,b"uint64_t")?; }
     if p.c && wide {
         let kind = take(&mut p)?;
-        if equal(&kind,b"enum") || equal(&kind,b"struct") { identifier(&mut p)?; }
+        if equal(&kind,b"enum") || equal(&kind,b"struct") {
+            let own = identifier(&mut p)?;
+            if own.len() == 0 { return None; }
+        }
         else if !equal(&kind,b"int64_t") && !equal(&kind,b"uint64_t") && !equal(&kind,b"bool")
             && !equal(&kind,b"sbits") && !equal(&kind,b"lbits") && !equal(&kind,b"sail_int") {
-            return refuse_word(&mut p,b"unsupported argument type ",&kind);
+            let text = concat(b"unsupported argument type ",&kind)?;
+            return refuse(&mut p,&text);
         }
     }
     name(&mut p)
@@ -1036,7 +1165,7 @@ fn lower(p: &mut Reader, f: &mut Flow, body: usize, depth: usize) -> Option<()>
     uses alloc
     decreases depth
 {
-    if depth == 0 { refuse(&mut p,b"nested source limit"); return None; }
+    if depth == 0 { note(&mut p,b"nested source limit"); return None; }
     let n = length(&p.terms,body)?;
     for i in 0usize..n {
         let row = get(&p.terms,body,i)?;
@@ -1048,16 +1177,19 @@ fn lower(p: &mut Reader, f: &mut Flow, body: usize, depth: usize) -> Option<()>
             lower(&mut p,&mut f,yes,depth-1)?;
             let skip = emit(&mut f,[2,0,0,0])?;
             if at >= f.rows.len() { return None; }
-            f.rows[at] = [1,test,f.rows.len(),0];
+            let other = f.rows.len();
+            f.rows[at][2] = other;
             lower(&mut p,&mut f,no,depth-1)?;
             if skip >= f.rows.len() { return None; }
-            f.rows[skip] = [2,0,f.rows.len(),0];
+            let end = f.rows.len();
+            f.rows[skip][2] = end;
         } else if has_tag(&p.terms,row,b"label") {
             let label = get(&p.terms,row,1)?;
-            if destination(&f,label) != None { refuse(&mut p,b"duplicate C label"); return None; }
+            if destination(&f,label) != None { note(&mut p,b"duplicate C label"); return None; }
             let room = vec_try_reserve(&mut f.labels,1);
             if !room { return None; }
-            vec_push(&mut f.labels,[label,f.rows.len()]);
+            let to = f.rows.len();
+            vec_push(&mut f.labels,[label,to]);
         } else if has_tag(&p.terms,row,b"goto") {
             let label = get(&p.terms,row,1)?;
             emit(&mut f,[3,label,0,0])?;
@@ -1083,20 +1215,25 @@ fn target(p: &mut Reader, f: &Flow, label: usize, from: usize) -> Option<usize> 
     refuse(&mut p,b"invalid C destination")
 }
 
+fn resolved(p: &mut Reader, f: &Flow, i: usize) -> Option<usize> uses alloc {
+    if i >= f.rows.len() { return None; }
+    let kind = f.rows[i][0];
+    let row = f.rows[i][1];
+    if kind == 0 { return Some(row); }
+    let mut to = f.rows[i][2];
+    if kind == 3 { to = target(&mut p,&f,row,i)?; }
+    let n = integer(&mut p.terms,to as BigInt)?;
+    if kind == 1 { return tree2(&mut p,b"test",row,n); }
+    tree1(&mut p,b"jump",n)
+}
+
 pub fn flatten(p: &mut Reader, body: usize) -> Option<usize> {
     if p.error.len() != 0 { return None; }
     let mut f = Flow { rows: vec_new(), labels: vec_new() };
     lower(&mut p,&mut f,body,DEPTH)?;
     let mut ids: Vec<usize> = vec_new();
     for i in 0usize..f.rows.len() {
-        if i >= f.rows.len() { return None; }
-        let row = f.rows[i];
-        let mut id = row[1];
-        if row[0] != 0 {
-            let to = if row[0] == 3 { target(&mut p,&f,row[1],i)? } else { row[2] };
-            let n = integer(&mut p.terms,to as BigInt)?;
-            id = if row[0] == 1 { tree2(&mut p,b"test",row[1],n)? } else { tree1(&mut p,b"jump",n)? };
-        }
+        let id = resolved(&mut p,&f,i)?;
         keep(&mut ids,id)?;
     }
     let out = list(&mut p,&ids)?;
