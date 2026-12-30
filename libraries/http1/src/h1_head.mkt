@@ -36,32 +36,13 @@ fn field_run(data: &[u8], lo: usize, hi: usize) -> usize
     p
 }
 
-pub fn line_end(data: &[u8], start: usize, end: usize, max_line: u32) -> i64 {
-    if start > end || end > data.len() || end > MAX_SCAN {
-        return E_ARGS;
-    }
-    let limit: usize = max_line as usize;
-    let mut stop: usize = end;
-    if end - start > limit {
-        stop = start + limit;
-    }
-    // A build that checks invariants reads every byte before `p` again on each pass, so
-    // the bytes are taken a block at a time.
-    let mut p: usize = start;
-    let mut full: bool = true;
-    while full && p < stop
-        invariant start <= p && p <= stop && stop <= end && end <= data.len()
-        invariant forall |k in start..p| is_field_byte(data[k])
-        decreases stop - p + (if full { 1 } else { 0 })
-    {
-        let mut next: usize = stop;
-        if stop - p > LINE_BLOCK {
-            next = p + LINE_BLOCK;
-        }
-        let q: usize = field_run(&data, p, next);
-        full = q == next;
-        p = q;
-    }
+/// Classify the byte that ends a run of field bytes at `p`: the offset of a CRLF,
+/// `SCAN_MORE` or an error. `long` says that the line already fills its limit.
+fn line_stop(data: &[u8], p: usize, end: usize, long: bool) -> i64
+    requires p <= end && end <= data.len() && end <= MAX_SCAN
+    ensures result >= 0 ==> result == p && p + 2 <= end && data[p] == 13 && data[p + 1] == 10
+    ensures result >= 0 || result == SCAN_MORE || (E_CTL <= result && result <= E_LINE_TOO_LONG)
+{
     if p == end {
         return SCAN_MORE;
     }
@@ -78,10 +59,40 @@ pub fn line_end(data: &[u8], start: usize, end: usize, max_line: u32) -> i64 {
     if b == 10 {
         return E_BARE_LF;
     }
-    if p - start >= limit {
+    if long {
         return E_LINE_TOO_LONG;
     }
     E_CTL
+}
+
+pub fn line_end(data: &[u8], start: usize, end: usize, max_line: u32) -> i64 {
+    if start > end || end > data.len() || end > MAX_SCAN {
+        return E_ARGS;
+    }
+    let limit: usize = max_line as usize;
+    let mut stop: usize = end;
+    if end - start > limit {
+        stop = start + limit;
+    }
+    // A build that checks invariants reads every byte before `p` again on each pass, so
+    // the bytes are taken a block at a time.
+    let mut p: usize = start;
+    while p < stop
+        invariant start <= p && p <= stop && stop <= end && end <= data.len()
+        invariant forall |k in start..p| is_field_byte(data[k])
+        decreases stop - p
+    {
+        let mut next: usize = stop;
+        if stop - p > LINE_BLOCK {
+            next = p + LINE_BLOCK;
+        }
+        let q: usize = field_run(&data, p, next);
+        if q < next {
+            return line_stop(&data, q, end, false);
+        }
+        p = q;
+    }
+    line_stop(&data, p, end, p - start >= limit)
 }
 
 /// Validate one complete, non-empty field line `data[s..c)` and write its four offsets
