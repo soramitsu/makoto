@@ -35969,8 +35969,8 @@ sh "$audit/validator_join.sh" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-join
 ```
 
-[The join audit](../formal/lean/audit/S1/validator_join.sh) checked 843
-theorem declarations including 72 named conclusions. [The merge proof](../formal/lean/audit/S1/ValidatorBridgeJoin.lean)
+[The join audit](../formal/lean/audit/S1/validator_join.sh) checked 910
+theorem declarations including 85 named conclusions. [The merge proof](../formal/lean/audit/S1/ValidatorBridgeJoin.lean)
 models the first mark retained per place, including conflicting
 duplicates. At a common continuation it permits a checked read or
 write from any modeled predecessor. A retained vector length alone
@@ -36002,8 +36002,8 @@ the nonempty list of checked slots. The check accepted **12 of 74**
 bodies in nine packages and **0 of 15** whole Windows packages.
 The two executions returned in 10 and 7 ticks. Rust agreed on the
 original and all five changed programs. Run
-`sh formal/native/s1_validator/test.sh` for the three saved tables
-and twelve changes.
+`sh formal/native/s1_validator/test.sh` for the four saved tables
+and sixteen changes.
 
 The same audit now runs the [call and loan transfer](../formal/lean/audit/S1/ValidatorBridgeJoinHostSlots.lean).
 The modeled check accepted **71 of 74** bodies and every executable
@@ -36013,6 +36013,20 @@ host callees failed. The check refused whole Echo and the additional
 slots 7, 10 and 14. Shared, atomic, mutex and task values, and a
 general link from Rust acceptance to the modeled static checks
 remain open.
+
+The [trace proof](../formal/lean/audit/S1/ValidatorBridgeJoinTrace.lean)
+recovers the original static walk after erasing the exit log. The
+[checked projection](../formal/lean/audit/S1/ValidatorBridgeJoinObserved.lean)
+retains the original index evidence, reports vector endpoints in
+insertion order and records ghost initialization separately from
+runtime values. It accepts a changed host initialization flag only
+when the declared type cannot own storage. The Rust validator agreed
+on all **835** ordered observations across 15 released Windows inputs.
+All five state fields matched at each live position across 71 initial
+states and 764 outer statement exits. Rust detected a changed slot,
+initial bit, exit bit and a missing final row.
+Comparing nested statement exits on the original programs and covering
+the three excluded Echo bodies are still open.
 
 The call audit checked 5,889 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It

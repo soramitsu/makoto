@@ -34,7 +34,7 @@ for file in roots layers targets; do "$validator" join-plan "$file" >"$work/$fil
 "$package" collect "$work/roots" "$here" "$work" >"$work/modules"
 {
     cat "$work/layers"
-    printf '%s\n' ValidatorBridgeJoinProbe ValidatorBridgeJoinBranchProbe ValidatorBridgeJoinNestedProbe ValidatorBridgeJoinHostProbe
+    printf '%s\n' ValidatorBridgeJoinProbe ValidatorBridgeJoinBranchProbe ValidatorBridgeJoinNestedProbe ValidatorBridgeJoinHostProbe ValidatorBridgeJoinTraceProbe
 } >"$work/local"
 while IFS= read -r module; do
     grep -Fqx "$module $module.lean" "$work/modules" || fail "missing join module $module"
@@ -76,6 +76,10 @@ cat "$work/selection"
 probe ValidatorBridgeJoinHostProbe "$@" >"$work/host-selection" || { tail -c 3500 "$work/host-selection" >&2; exit 1; }
 cmp "$fixtures/host.txt" "$work/host-selection" || fail 'changed call coverage or closure controls'
 cat "$work/host-selection"
+probe ValidatorBridgeJoinTraceProbe "$@" >"$work/windows" || { tail -c 3500 "$work/windows" >&2; exit 1; }
+gzip -dc "$fixtures/windows.jsonl.gz" >"$work/expected-windows"
+cmp "$work/expected-windows" "$work/windows" || fail 'changed Windows statement observations'
+"$validator" join-rows "$work/windows" 15 >"$work/original-windows" || fail 'incomplete Windows table'
 "$validator" join-rows "$work/joins" 11 >"$work/original-rows" || fail 'incomplete join table'
 "$validator" join-rows "$work/branches" 12 >"$work/original-branches" || fail 'incomplete branch table'
 
@@ -102,14 +106,17 @@ snapshot() {
 snapshot
 
 export CARGO_TARGET_DIR="$work/target"
+export MAKOTO_WINDOWS_DIR="$work" MAKOTO_WINDOWS_ROWS="$work/windows.jsonl"
 export MAKOTO_NESTED_ROWS="$work/nested.jsonl"
 export MAKOTO_JOIN_ROWS="$work/rows.jsonl" MAKOTO_BRANCH_ROWS="$work/branches.jsonl"
 compare() {
     cp "$work/original-rows" "$MAKOTO_JOIN_ROWS"
     cp "$work/original-branches" "$MAKOTO_BRANCH_ROWS"
+    cp "$work/original-windows" "$MAKOTO_WINDOWS_ROWS"
     cp "$work/original-nested" "$MAKOTO_NESTED_ROWS"
     case "$1" in
         11) ;;
+        16|17|18|19) "$validator" join-rows "$work/original-windows" "$1" >"$MAKOTO_WINDOWS_ROWS" ;;
         14) "$validator" join-rows "$work/original-nested" "$1" >"$MAKOTO_NESTED_ROWS" ;;
         7|8|9|10) "$validator" join-rows "$work/original-branches" "$1" >"$MAKOTO_BRANCH_ROWS" ;;
         *) "$validator" join-rows "$work/original-rows" "$1" >"$MAKOTO_JOIN_ROWS" ;;
@@ -126,7 +133,7 @@ compare() {
     }
 }
 compare 11
-for trial in 0 1 2 3 4 5 6 7 8 9 10 14; do compare "$trial"; done
+for trial in 0 1 2 3 4 5 6 7 8 9 10 14 16 17 18 19; do compare "$trial"; done
 compare 11 >/dev/null
 snapshot
 mkdir "$work/after"
@@ -140,3 +147,4 @@ done <"$work/modules"
 for file in "$@"; do cmp "$file" "$checked/${file##*/}" || fail 'changed Windows input'; done
 echo 'Rejected changes to both arm exits, the joined exit and the branch and nested verdicts.'
 echo 'Rejected an invented exit, five shortened state fields and a changed hole mark.'
+echo 'Rejected a changed Windows slot, initial bit, statement exit bit and missing last observation.'

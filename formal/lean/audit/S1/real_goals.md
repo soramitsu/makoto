@@ -1895,8 +1895,8 @@ Given the function slot, successful initialization and acceptance,
 limit, depth and evaluator fuel. The [example](ValidatorBridgeJoinBranchCases.lean)
 proves this for both values of the Boolean parameter.
 
-[The comparison](validator_join.sh) audits 72 named conclusions and
-843 theorem declarations including helpers. A disposable validator
+[The comparison](validator_join.sh) audits 85 named conclusions and
+910 theorem declarations including helpers. A disposable validator
 build compares all 4,225 ordered Rust joins of 65 optional states with
 the Lean results. It rejects an invented exit, five shortened state
 fields and a changed hole mark.
@@ -1942,6 +1942,29 @@ and 29 host bodies, including all bodies in 14 packages. It refused
 declarations use shared or task state. These are results for the
 modeled static checks. The comparison with Rust on arbitrary inputs
 remains open.
+
+[The trace theorem](ValidatorBridgeJoinTrace.lean) shows that erasing
+the outer exits recovers the original validation result. The [length
+projection](ValidatorBridgeJoinLengths.lean) reports only dynamic
+vector endpoints in insertion order and keeps every static index
+witness for validation. [The flag proof](ValidatorBridgeJoinFlags.lean)
+permits the host observation to change ownership bits only at types
+that own nothing. A sequence ghost declaration can change the reported
+initialization bit only for an empty runtime local. [The combined
+check](ValidatorBridgeJoinObserved.lean) requires a terminal block and
+one observation for entry and each outer statement.
+
+[The Windows probe](ValidatorBridgeJoinTraceProbe.lean) matched all 71
+initial states and 764 outer statement exits in order. The independent
+[Rust observer](validator_join.rs) ran `validate_partial` on all 15
+programs and `Body::stmt` on those 71 bodies. It compared both bit
+vectors, hole marks, variant facts and vector lengths at each live
+position. The 764 live rows have empty hole, variant and length lists.
+The 71 terminal positions have no successor state. Nonempty lists
+occur in the synthetic join controls. An edited function slot,
+entry bit, exit bit and missing final row each failed at the expected
+position. Nested statement exits and the three excluded Echo bodies
+remain outside this trace comparison.
 
 [The assignment check](ValidatorBridgePlaceStore.lean) retains a
 variant or vector-length fact only where the write cannot affect it.

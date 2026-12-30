@@ -96,17 +96,23 @@ echo 'Matched 1,036 declaration rows and 14 ordered edits. Checked malformed gra
 gzip -dc "$here/fixture/rows.jsonl.gz" >joins
 gzip -dc "$here/fixture/branches.jsonl.gz" >branches
 gzip -dc "$here/fixture/nested.jsonl.gz" >nested
+gzip -dc "$here/fixture/windows.jsonl.gz" >windows
 cp "$here/fixture/nested.txt" selection
 cp "$here/fixture/host.txt" host-selection
 for key in roots layers targets; do "$bin" join-plan "$key" >"$key"; done
-for n in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
-    case "$n" in 7|8|9|10|12) inputs=branches ;; 13|14) inputs=nested ;; *) inputs=joins ;; esac
+for n in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19; do
+    case "$n" in 7|8|9|10|12) inputs=branches ;; 13|14) inputs=nested ;; 15|16|17|18|19) inputs=windows ;; *) inputs=joins ;; esac
     "$bin" join-rows "$inputs" "$n" >"join$n"
 done
 shasum -a 256 -c "$here/fixture/joins.sha256"
 refuse join-plan other
 refuse join-rows joins 13
 refuse join-rows nested 15
+refuse join-rows windows 20
+refuse join-rows join19 15
+refuse join-rows join16 16
+refuse join-rows join17 17
+refuse join-rows join18 18
 refuse join-rows branches 14
 sed '1d' nested >bad
 refuse join-rows bad 13
@@ -125,13 +131,17 @@ refuse join-check positive 11 0
 echo 'Checked 48 Rust If traces and function verdicts (21 accepted, 27 refused).' >>positive
 refuse join-check positive 11 0
 echo 'Checked 6 Rust nested verdicts (1 accepted, 5 refused).' >>positive
+refuse join-check positive 11 0
+echo 'Checked 71 Windows starts and 764 statement exits in 15 Rust programs.' >>positive
 "$bin" join-check positive 11 0 >reported
 cmp positive reported
 refuse join-check positive 11 1
 refuse join-check positive 0 1
 i=0
-for what in 0/0 64/64 64/64 64/64 64/64 64/64 64/64 'branch 0/yes' 'branch 0/no' 'branch 0/joined' 'branch 0/verdict' 'nested 0/verdict'; do
+for what in 0/0 64/64 64/64 64/64 64/64 64/64 64/64 'branch 0/yes' 'branch 0/no' 'branch 0/joined' 'branch 0/verdict' 'nested 0/verdict' \
+    'windows identity' 'windows mask/5/0' 'windows mask/5/1' 'windows length'; do
     if [ "$i" = 11 ]; then i=14; fi
+    if [ "$i" = 15 ]; then i=16; fi
     echo "assertion failed: join mismatch at $what" >log
     "$bin" join-check log "$i" 101 >reply
     test ! -s reply
@@ -150,4 +160,4 @@ manifest "$(printf 'tests\nharness' | digest)" >expected
 cmp expected patched
 echo x >>original
 refuse join-source before original observer
-echo 'Matched the three Lean tables, all twelve changes and the instrumented Rust test digest.'
+echo 'Matched the four Lean tables, all sixteen changes and the instrumented Rust test digest.'
