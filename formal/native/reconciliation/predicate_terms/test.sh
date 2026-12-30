@@ -11,7 +11,8 @@ if [ "$#" = 0 ]; then
 else
     checker=$(CDPATH='' cd "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
-cd "$tmp"
+mkdir "$tmp/cases"
+cd "$tmp/cases"
 
 reject() {
     if "$checker" "$@" > out 2> err || [ -s out ]; then
