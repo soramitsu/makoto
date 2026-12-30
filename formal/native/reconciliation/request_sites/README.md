@@ -8,7 +8,7 @@ zero-argument request fails here even before Lean checks the list length.
 
 The [predicate reader](../predicate_terms/README.md) checks each pair of
 expressions at the corresponding source and C locations. The
-[packet runner](../operand_proofs.py) obtains shared expression
+[packet runner](../operand_proofs.sh) obtains shared expression
 definitions from [write_traces](../write_traces). The `render` command
 resolves every argument to one of those definitions and emits the counts
 and `RequestRows.lean`. The import list, false claims and expected packet
@@ -21,5 +21,5 @@ including 86 with requests. It checks the serialized requests, full Lean
 source and 28 changes to locations, calls, arguments and term bindings.
 For the pinned inputs use the [inner replay](../inner-paths.md) through
 `check_inner requests`. That command invokes
-`operand_proofs.py --run-requests` and checks the generated module with
+`operand_proofs.sh --run-requests` and checks the generated module with
 Lean and the independent replay checker.

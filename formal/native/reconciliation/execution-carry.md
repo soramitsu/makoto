@@ -58,7 +58,7 @@ tables and expands them into 262,144 expected bytes. With Kamotsu from
 this checkout, run `sh reply_rows/test.sh`, `sh reply_tables/test.sh` and
 `sh operand_trials/test.sh` from this directory to test the bindings,
 proof source, wire tables and observation buffers on synthetic inputs.
-The [packet host](operand_proofs.py) authenticates the parent inputs,
+The [packet host](operand_proofs.sh) authenticates the parent inputs,
 calls the generated-token checker and runs the selected replay.
 
 From `formal/native/reconciliation`, use the extracted Sail packet,
@@ -68,10 +68,10 @@ directory. Native replay requires the qualified Darwin arm64 toolchain.
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS operand_proofs.py --run-carry --packet "$packet" --arm "$arm" --root "$root" \
+sh operand_proofs.sh --run-carry --packet "$packet" --arm "$arm" --root "$root" \
     --writes "$writes" --object "$object" --gmp /opt/homebrew/opt/gmp \
     --lean-bin "$leanbin" --out "$out"
-python3.12 -OBS operand_proofs.py --run-carry --packet "$packet" --arm "$arm" --root "$root" \
+sh operand_proofs.sh --run-carry --packet "$packet" --arm "$arm" --root "$root" \
     --writes "$writes" --archive "$out"
 ```
 

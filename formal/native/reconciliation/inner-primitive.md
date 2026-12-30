@@ -71,11 +71,11 @@ directory `primitive`.
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS operand_proofs.py --run-primitive --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-primitive --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --paths "$paths" \
   --guarded "$guarded" --builtin "$builtin" --replies "$replies" \
   --out "$primitive" --lean-bin "$leanbin"
-python3.12 -OBS operand_proofs.py --run-primitive --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-primitive --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --paths "$paths" \
   --guarded "$guarded" --builtin "$builtin" --replies "$replies" \
   --archive "$primitive"

@@ -5,7 +5,7 @@ repository root with `jq`, `shasum` and a Kamotsu built from this checkout.
 A single optional argument selects an existing checker binary. The archive
 command is [documented with the execution sites](../execution-sites.md).
 
-The [driver](../operand_proofs.py) reads pinned scalar, write and helper
+The [driver](../operand_proofs.sh) reads pinned scalar, write and helper
 archives and calls `operand_catalog complete`. The input contains the
 family records, parent slot tables, calls, dimension bindings and formal
 execution sites. The checker also takes the parent Lean row file and

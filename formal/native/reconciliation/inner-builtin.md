@@ -114,10 +114,10 @@ Set `builtin` to a new directory.
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS operand_proofs.py --run-builtin --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-builtin --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --guarded "$guarded" \
   --paths "$paths" --out "$builtin" --lean-bin "$leanbin"
-python3.12 -OBS operand_proofs.py --run-builtin --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-builtin --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --guarded "$guarded" \
   --paths "$paths" --archive "$builtin"
 ```

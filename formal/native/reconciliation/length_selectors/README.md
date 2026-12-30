@@ -3,7 +3,7 @@
 Run `sh formal/native/reconciliation/length_selectors/test.sh` with the
 checkout's `kamotsu` and `makotoc` on PATH. A positional argument selects
 a previously built checker. The [packet replay](../inner-lengths.md)
-uses `operand_proofs.py --run-lengths`. The decoder join rebuilds the
+uses `operand_proofs.sh --run-lengths`. The decoder join rebuilds the
 same projection before importing it.
 
 The shared guarded-write parser supplies lexical paths in both languages.

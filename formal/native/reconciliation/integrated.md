@@ -146,7 +146,7 @@ python3.12 -OBS "$d/effect_graph.py" --joint --packet "$packet" --arm "$arm" \
   --effects "$effects" --inner "$inner" --out "$work/correspondence"
 python3.12 -OBS "$d/integrated_build.py" --run-policy --packet "$packet" --arm "$arm" \
   --constraints --lean-bin "$leanbin" --out "$work/constraints"
-python3.12 -OBS "$d/operand_proofs.py" --run-policy --packet "$packet" --arm "$arm" \
+sh "$d/operand_proofs.sh" --run-policy --packet "$packet" --arm "$arm" \
   --effects "$effects" --lean-bin "$leanbin" --out "$work/lookup"
 arm_check proof --effects "$effects" --lean-bin "$leanbin" --out "$work/proof"
 python3.12 -OBS "$d/integrated_proof.py" --run-memory --packet "$packet" --arm "$arm" \
