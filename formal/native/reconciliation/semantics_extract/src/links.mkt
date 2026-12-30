@@ -1,0 +1,132 @@
+use note::filled;
+use note::marks;
+use note::push;
+use note::push_pair;
+
+fn span(g: &Links, i: usize) -> Option<[usize;2]>
+    ensures match result { Some(r) => r[0] <= r[1] && r[1] <= g.calls.len() && i < g.first.len(), None => true, }
+{
+    if i >= g.first.len() { return None; }
+    let r = g.first[i];
+    if r[0] > r[1] || r[1] > g.calls.len() { return None; }
+    Some(r)
+}
+
+pub fn reversed(g: &Links) -> Option<Links> {
+    let n = g.first.len();
+    let mut starts = filled(n,0)?;
+    for k in 0usize..g.calls.len() {
+        let to = g.calls[k];
+        if to >= starts.len() { return None; }
+        let count = starts[to];
+        if count > 1099511627776 { return None; }
+        starts[to] = count+1;
+    }
+    let mut out = Links { first: vec_new(), calls: filled(g.calls.len(),0)? };
+    let mut total = 0usize;
+    let mut place: Vec<usize> = vec_new();
+    for i in 0usize..starts.len() {
+        if i >= starts.len() { return None; }
+        let count = starts[i];
+        if total > 1099511627776 || count > 1099511627776 { return None; }
+        push_pair(&mut out.first,[total,total+count])?;
+        push(&mut place,total)?;
+        total = total+count;
+    }
+    for i in 0usize..n {
+        let r = span(&g,i)?;
+        for k in r[0]..r[1] {
+            if k >= g.calls.len() { return None; }
+            let to = g.calls[k];
+            if to >= place.len() { return None; }
+            let at = place[to];
+            if at >= out.calls.len() { return None; }
+            out.calls[at] = i;
+            place[to] = at+1;
+        }
+    }
+    if out.first.len() != n { return None; }
+    Some(out)
+}
+
+pub fn reachable(g: &Links, seeds: &[bool]) -> Option<Vec<bool>> {
+    if seeds.len() != g.first.len() { return None; }
+    let mut seen = marks(seeds.len())?;
+    let mut order: Vec<usize> = vec_new();
+    for i in 0usize..seeds.len() {
+        if i >= seen.len() { return None; }
+        if seeds[i] {
+            seen[i] = true;
+            push(&mut order,i)?;
+        }
+    }
+    let mut p = 0usize;
+    let mut fuel = seeds.len();
+    while fuel > 0 && p < order.len()
+        decreases fuel
+    {
+        fuel -= 1;
+        let r = span(&g,order[p])?;
+        p += 1;
+        for k in r[0]..r[1] {
+            if k >= g.calls.len() { return None; }
+            let next = g.calls[k];
+            if next >= seen.len() { return None; }
+            if !seen[next] {
+                seen[next] = true;
+                push(&mut order,next)?;
+            }
+        }
+    }
+    if p < order.len() || seen.len() != g.first.len() { return None; }
+    Some(seen)
+}
+
+pub fn ranks(g: &Links, leaf: &[bool]) -> Option<Vec<usize>> {
+    let n = g.first.len();
+    if leaf.len() != n { return None; }
+    let callers = reversed(&g)?;
+    let mut open = filled(n,0)?;
+    let mut out = filled(n,0)?;
+    let mut order: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let r = span(&g,i)?;
+        let mut count = 0usize;
+        for k in r[0]..r[1] {
+            if k >= g.calls.len() || count > 1099511627776 { return None; }
+            if g.calls[k] != i { count += 1; }
+        }
+        if i >= open.len() || i >= leaf.len() || i >= out.len() { return None; }
+        open[i] = count;
+        if !leaf[i] { out[i] = 1; }
+        if count == 0 { push(&mut order,i)?; }
+    }
+    let mut p = 0usize;
+    let mut fuel = n;
+    while fuel > 0 && p < order.len()
+        decreases fuel
+    {
+        fuel -= 1;
+        let i = order[p];
+        p += 1;
+        let r = span(&callers,i)?;
+        if i >= out.len() { return None; }
+        let rank = out[i];
+        if rank > 1099511627776 { return None; }
+        for k in r[0]..r[1] {
+            if k >= callers.calls.len() { return None; }
+            let f = callers.calls[k];
+            if f == i { continue; }
+            if f >= out.len() || f >= open.len() || open[f] == 0 { return None; }
+            if out[f] <= rank { out[f] = rank+1; }
+            open[f] = open[f]-1;
+            if open[f] == 0 { push(&mut order,f)?; }
+        }
+    }
+    if p != n {
+        let none: Vec<usize> = vec_new();
+        return Some(none);
+    }
+    if out.len() != n { return None; }
+    Some(out)
+}

@@ -1,0 +1,67 @@
+/// A character at an offset of UTF-8 text: its length in bytes and its
+/// class. Class 1 is a letter, digit or underscore, class 0 any other
+/// character that the proof modules use, and class 2 an unknown one.
+pub fn character(text: &[u8], at: usize) -> [usize;2]
+    ensures at < text.len() ==> result[0] >= 1 && result[0] <= text.len()-at
+    ensures result[1] <= 2;
+example character(b"a",0) == [1,1];
+example character(b"(",0) == [1,0];
+example character([206,177],0) == [2,1];
+example character([226,134,146,32],0) == [3,0];
+example character([255],0) == [1,2];
+example character(b"a",0) != [0,1];
+
+/// The end of the run of word characters at an offset. Dots count if
+/// dotted is set. An unknown character ends the run.
+pub fn word_end(text: &[u8], from: usize, dotted: bool) -> usize
+    ensures from <= text.len() ==> from <= result && result <= text.len()
+    ensures from > text.len() ==> result == from;
+example word_end(b"ab.c d",0,false) == 2;
+example word_end(b"ab.c d",0,true) == 4;
+example word_end(b"(x",0,false) == 0;
+example word_end(b"(x",0,false) != 3;
+
+/// The module through a theorem, without the earlier theorems that
+/// nothing kept refers to. Blank lines separate the parts. A message
+/// names a theorem that is absent.
+pub fn until(text: &[u8], theorem: &[u8]) -> Option<Vec<u8>>
+    uses alloc,io
+    ensures match result { Some(out) => out.len() > 0, None => true, };
+example until(b"theorem a : A\n\ntheorem b : B := a\n",b"c") == None;
+example until(b"theorem a : A",b"a") forbids Some([]);
+
+/// Require that Lean refused a changed module first inside one theorem.
+/// Kind 0 is for the bodies, 1 for the flags and 2 for the threaded
+/// proofs. The kinds differ in the accepted exit status, in the headings
+/// that count and in the length of a quoted transcript.
+pub fn first_failure(kind: usize, name: &[u8], theorem: &[u8], status: u64, text: &[u8], log: &[u8])
+    -> Option<()>
+    uses alloc,io
+    ensures match result { Some(_) => status > 0 && log.len() > 0, None => true, };
+example first_failure(1,b"Changed",b"a",1,b"theorem a : A := b\n",b"Changed.lean:1:17: error: type\n")
+    admits Some(());
+example first_failure(1,b"Changed",b"a",0,b"theorem a : A := b\n",b"") forbids Some(());
+
+/// Count the theorems of a module after checking its transcript. Each one
+/// must be printed in order and depend on the three usual axioms at most.
+pub fn audited(name: &[u8], text: &[u8], log: &[u8]) -> Option<usize>
+    uses alloc,io
+    ensures match result { Some(n) => n > 0 && n <= text.len(), None => true, };
+example audited(b"M",b"def x := 1\n",b"") == None;
+example audited(b"M",b"theorem a : A := b\n#print axioms a\n",b"'NiuePay.M.a' does not depend on any axioms\n")
+    admits Some(1);
+example audited(b"M",b"",b"") forbids Some(1);
+
+/// Whether one of the given words occurs as a complete word.
+pub fn mentions(text: &[u8], words: &[Vec<u8>]) -> bool
+    uses alloc
+    ensures result ==> text.len() > 0 && words.len() > 0;
+example mentions(b"by admit",[[97,100,109,105,116]]) admits true;
+example mentions(b"x",[]) forbids true;
+
+/// Whether the word program, or p with a decimal number, occurs.
+pub fn mentions_program(text: &[u8]) -> bool
+    uses alloc
+    ensures result ==> text.len() > 0;
+example mentions_program(b"exact p12") admits true;
+example mentions_program(b"") forbids true;

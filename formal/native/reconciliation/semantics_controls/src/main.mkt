@@ -1,0 +1,311 @@
+// Controls and reports for the proofs about compiled instruction bodies.
+// The plan holds every altered function and statement with the theorem
+// that has to fail first. Its digest is fixed here.
+mod lean;
+
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_fields::text_line;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_object::get;
+use std::json_object::unique_names;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::source_text::replace_span;
+use lean::audited;
+use lean::first_failure;
+use lean::mentions;
+use lean::mentions_program;
+use lean::until;
+
+fn say(head: &[u8], detail: &[u8]) uses io {
+    eprint_bytes(&head);
+    eprint_bytes(&detail);
+    eprint_bytes(b"\n");
+}
+
+fn push_text(rows: &mut Vec<Vec<u8>>, text: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,text);
+    Some(())
+}
+
+fn parsed(raw: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    match compact(&raw) {
+        Some(doc) => if unique_names(&doc) { return Some(doc); },
+        None => (),
+    }
+    say(b"JSON input",b"");
+    None
+}
+
+fn document(position: usize) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    match read_argument(position,268435456) {
+        Some(raw) => parsed(&raw),
+        None => { say(b"JSON input",b""); None },
+    }
+}
+
+fn plan(position: usize) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let raw = read_argument(position,1048576)?;
+    let stamp = std::sha256::hex(&raw);
+    if !equal(&stamp,b"b43bcd85ad5f97ef1e0837b27a36e939e44e8687e1270f25e910fc14639233b4") {
+        say(b"different bytes for plan.json",b"");
+        return None;
+    }
+    parsed(&raw)
+}
+
+fn member(doc: &[u8], at: usize, name: &[u8]) -> Option<usize> uses alloc,io {
+    match std::json_object::index(&doc,at) {
+        Some(table) => match get(&table,&name) { Some(n) => { return Some(n); }, None => (), },
+        None => (),
+    }
+    say(b"missing field ",&name);
+    None
+}
+
+fn strings(doc: &[u8], at: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    let items = array_offsets(&doc,at)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        push_text(&mut out,string(&doc,items[i])?)?;
+    }
+    Some(out)
+}
+
+fn planned(doc: &[u8], section: &[u8], name: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc,io {
+    let at = member(&doc,0,&section)?;
+    strings(&doc,member(&doc,at,&name)?)
+}
+
+// Apply one altered statement. The bodies use the first match, except for
+// a control whose theorem repeats an earlier text. The others need one.
+fn statement(doc: &[u8], section: &[u8], number_: usize, text: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let group = member(&doc,0,&section)?;
+    let rows = array_offsets(&doc,member(&doc,group,b"proofs")?)?;
+    if number_ >= rows.len() { say(b"control number",b""); return None; }
+    let row = strings(&doc,rows[number_])?;
+    if row.len() < 4 { return None; }
+    let theorem = copy(&row[row.len()-1])?;
+    let count = occurrences(&text,&row[1]);
+    let bodies = equal(&section,b"bodies");
+    if (bodies && count == 0) || (!bodies && count != 1) {
+        if bodies { say(b"missing control ",&row[1]); return None; }
+        if equal(&section,b"flags") { eprint_bytes(b"control "); }
+        else { eprint_bytes(b"missing control "); }
+        eprint_bytes(&theorem);
+        let mut tail = writer();
+        number(&mut tail,count as u64);
+        let digits = finish(tail)?;
+        say(b" ",&digits);
+        return None;
+    }
+    let mut from = 0usize;
+    if bodies && equal(&theorem,b"setpan") && occurrences(&row[1],b"Writes") > 0 {
+        from = find(&text,b"theorem setpan ",0);
+    }
+    let at = find(&text,&row[1],from);
+    if at >= text.len() || row[1].len() > text.len()-at { say(b"missing control ",&row[1]); return None; }
+    replace_span(&text,at,at+row[1].len(),&row[2])
+}
+
+// Only table rows and the digests in comments may differ between images.
+fn same_shape(left: &[u8], right: &[u8]) -> bool {
+    let mut p = 0usize;
+    let mut q = 0usize;
+    let mut changed = false;
+    while p < left.len()
+        decreases left.len()-p
+    {
+        let a = match text_line(&left,p) { Some(x) => x, None => { return false; }, };
+        let b = match text_line(&right,q) { Some(x) => x, None => { return false; }, };
+        if a.start > a.end || a.end > left.len() || b.start > b.end || b.end > right.len() { return false; }
+        if a.next <= p || a.next > left.len() || b.next > right.len() { return false; }
+        if !equal(&left[a.start..a.end],&right[b.start..b.end]) {
+            changed = true;
+            if !starts_with(&left[a.start..a.end],b" ") && !starts_with(&left[a.start..a.end],b"/-- SHA") {
+                return false;
+            }
+        }
+        p = a.next;
+        q = b.next;
+    }
+    changed && q == right.len()
+}
+
+fn path_in(folder: &[u8], name: &[u8], ending: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let file = concat(&name,&ending)?;
+    match std::path::join(&folder,&file) { Ok(path) => Some(path), Err(_) => None, }
+}
+
+fn load(folder: &[u8], name: &[u8], ending: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let path = path_in(&folder,&name,&ending)?;
+    match std::fs::read(&path,67108864) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            let file = concat(&name,&ending)?;
+            say(b"bad input ",&file);
+            None
+        },
+    }
+}
+
+// The names after a position on the command line.
+fn names_from(first: usize) -> Option<Vec<Vec<u8>>> uses alloc,env {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    if first > 64 { return None; }
+    for i in first..first+512 {
+        match path_argument(i) {
+            Some(name) => { push_text(&mut out,name)?; },
+            None => { break; },
+        }
+    }
+    Some(out)
+}
+
+// The digests of named files as one object.
+fn digests(folder: &[u8], ending: &[u8], names: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let mut rows: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        let text = load(&folder,&names[i],&ending)?;
+        let stamp = std::sha256::hex(&text);
+        add(&mut rows,&names[i],&stamp,true)?;
+    }
+    let doc = object(&rows)?;
+    concat(&doc,b"\n")
+}
+
+fn log_of(logs: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let at = member(&logs,0,&name)?;
+    string(&logs,at)
+}
+
+fn contains(rows: &[Vec<u8>], name: &[u8]) -> bool {
+    for i in 0usize..rows.len() { if equal(&rows[i],&name) { return true; } }
+    false
+}
+
+// Every theorem of the flag modules, except those that only define.
+fn audit(doc: &[u8], logs: &[u8], folder: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let modules = planned(&doc,b"flags",b"modules")?;
+    let plain = planned(&doc,b"flags",b"plain")?;
+    let mut total = 0usize;
+    for i in 0usize..modules.len() {
+        if i >= modules.len() || total > 1073741824 { return None; }
+        if contains(&plain,&modules[i]) { continue; }
+        let text = load(&folder,&modules[i],b".lean")?;
+        let log = log_of(&logs,&modules[i])?;
+        let count = audited(&modules[i],&text,&log)?;
+        if count > 1073741824 { return None; }
+        total += count;
+    }
+    for i in 0usize..plain.len() {
+        if i >= plain.len() { return None; }
+        let log = log_of(&logs,&plain[i])?;
+        if log.len() > 0 { say(b"output of a module of definitions",b""); return None; }
+    }
+    let mut banned: Vec<Vec<u8>> = vec_new();
+    push_text(&mut banned,copy(b"sorry")?)?;
+    push_text(&mut banned,copy(b"admit")?)?;
+    push_text(&mut banned,copy(b"axiom")?)?;
+    push_text(&mut banned,copy(b"native_decide")?)?;
+    push_text(&mut banned,copy(b"bv_decide")?)?;
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        if equal(&modules[i],b"SemanticsFlagImage") { continue; }
+        let text = load(&folder,&modules[i],b".lean")?;
+        if mentions(&text,&banned) { say(b"forbidden proof step",b""); return None; }
+    }
+    let mut out = writer();
+    number(&mut out,total as u64);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn kind_of(section: &[u8]) -> Option<usize> {
+    if equal(&section,b"bodies") { return Some(0); }
+    if equal(&section,b"flags") { return Some(1); }
+    if equal(&section,b"threaded") { return Some(2); }
+    None
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"plan") {
+        let doc = plan(2)?;
+        return concat(&doc,b"\n");
+    }
+    if equal(&mode,b"statement") {
+        let doc = plan(2)?;
+        let section = path_argument(3)?;
+        let at = std::decimal::argument(4,4096)?;
+        let text = read_argument(5,1048576)?;
+        return statement(&doc,&section,at as usize,&text);
+    }
+    if equal(&mode,b"until") {
+        let text = read_argument(2,1048576)?;
+        let theorem = path_argument(3)?;
+        return until(&text,&theorem);
+    }
+    if equal(&mode,b"failure") {
+        let section = path_argument(2)?;
+        let kind = kind_of(&section)?;
+        let name = path_argument(3)?;
+        let theorem = path_argument(4)?;
+        let status = std::decimal::argument(5,255)?;
+        let text = read_argument(6,67108864)?;
+        let log = read_argument(7,67108864)?;
+        first_failure(kind,&name,&theorem,status,&text,&log)?;
+        return Some(vec_new());
+    }
+    if equal(&mode,b"table") {
+        let left = read_argument(2,67108864)?;
+        let right = read_argument(3,67108864)?;
+        if !same_shape(&left,&right) { say(b"changed table",b""); return None; }
+        return Some(vec_new());
+    }
+    if equal(&mode,b"apart") {
+        let names = names_from(3)?;
+        let folder = path_argument(2)?;
+        for i in 0usize..names.len() {
+            if i >= names.len() { return None; }
+            let text = load(&folder,&names[i],b".lean")?;
+            if mentions_program(&text) { say(b"use of the program",b""); return None; }
+        }
+        return Some(vec_new());
+    }
+    if equal(&mode,b"audit") {
+        let doc = plan(2)?;
+        let logs = document(3)?;
+        let folder = path_argument(4)?;
+        return audit(&doc,&logs,&folder);
+    }
+    let whole = equal(&mode,b"files");
+    if whole || equal(&mode,b"digests") {
+        let folder = path_argument(2)?;
+        let names = names_from(3)?;
+        if whole { return digests(&folder,b"",&names); }
+        return digests(&folder,b".lean",&names);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

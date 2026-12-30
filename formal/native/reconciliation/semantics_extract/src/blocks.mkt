@@ -1,0 +1,365 @@
+use std::byte_pool::locate;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use cells::cell_call;
+use listing::called;
+use listing::digits_end;
+use listing::line_end;
+use listing::name_end;
+use note::decimal;
+use note::push;
+use note::push_pair;
+use note::refuse;
+use summary::clears;
+use summary::raises;
+
+fn after(text: &[u8], p: usize, literal: &[u8]) -> Option<usize>
+    ensures match result { Some(q) => q == p+literal.len() && q <= text.len(), None => true, }
+{
+    if p > text.len() || text.len()-p < literal.len() { return None; }
+    let end = p+literal.len();
+    if !equal(&text[p..end],&literal) { return None; }
+    Some(end)
+}
+
+// A local name with a number, as in %12.
+fn local(text: &[u8], p: usize) -> Option<usize>
+    ensures match result { Some(q) => p < q && q <= text.len(), None => true, }
+{
+    let start = after(&text,p,b"%")?;
+    let end = digits_end(&text,start);
+    if end <= start { return None; }
+    Some(end)
+}
+
+fn same_at(text: &[u8], a: usize, end: usize, p: usize) -> Option<usize>
+    ensures match result { Some(q) => p <= q && q <= text.len(), None => true, }
+{
+    if a > end || end > text.len() { return None; }
+    after(&text,p,&text[a..end])
+}
+
+fn number_at(text: &[u8], a: usize, end: usize) -> Option<usize> {
+    if a > end || end > text.len() { return None; }
+    decimal(&text[a..end])
+}
+
+pub fn guard(text: &[u8], from: usize) -> Option<[usize;4]> {
+    let flag = after(&text,from,b"  ")?;
+    let flag_end = local(&text,flag)?;
+    let first = after(&text,flag_end,b" = load i8, ptr @have_exception, align 1")?;
+    let bit = after(&text,first,b"\n  ")?;
+    let bit_end = local(&text,bit)?;
+    let cast = after(&text,bit_end,b" = trunc i8 ")?;
+    let used = same_at(&text,flag,flag_end,cast)?;
+    let branch = after(&text,used,b" to i1\n  br i1 ")?;
+    let taken = same_at(&text,bit,bit_end,branch)?;
+    let left = after(&text,taken,b", label %")?;
+    let left_end = digits_end(&text,left);
+    let right = after(&text,left_end,b", label %")?;
+    let right_end = digits_end(&text,right);
+    if right_end > text.len() || first >= right_end || from >= first { return None; }
+    let a = number_at(&text,left,left_end)?;
+    let b = number_at(&text,right,right_end)?;
+    let parts = [first,a,b,right_end];
+    Some(parts)
+}
+
+// The last instruction: branch, switch, return or trap.
+fn terminator(line: &[u8]) -> usize
+    ensures result <= 4
+{
+    if line.len() < 4 || line[0] != 32 || line[1] != 32 { return 0; }
+    let end = name_end(&line,2,false);
+    if end < 2 || end > line.len() { return 0; }
+    if equal(&line[2..end],b"br") { return 1; }
+    if equal(&line[2..end],b"switch") { return 2; }
+    if equal(&line[2..end],b"ret") { return 3; }
+    if equal(&line[2..end],b"unreachable") { return 4; }
+    0
+}
+
+fn say_kinds(kinds: &[usize]) uses io {
+    eprint_bytes(b"block terminator [");
+    for i in 0usize..kinds.len() {
+        if i > 0 { eprint_bytes(b", "); }
+        let k = kinds[i];
+        if k == 1 { eprint_bytes(b"b'br'"); }
+        else if k == 2 { eprint_bytes(b"b'switch'"); }
+        else if k == 3 { eprint_bytes(b"b'ret'"); }
+        else { eprint_bytes(b"b'unreachable'"); }
+    }
+    eprint_bytes(b"]\n");
+}
+
+// The entry comes first and has no label. Later blocks normally have
+// increasing labels. Look at each one if the binary search fails.
+fn place(labels: &[usize], label: usize) -> Option<usize> {
+    let mut low = 1usize;
+    let mut high = labels.len();
+    while low < high
+        invariant 1 <= low && high <= labels.len()
+        decreases high-low
+    {
+        let middle = low+(high-low)/2;
+        if labels[middle] == label { return Some(middle); }
+        if labels[middle] < label { low = middle+1; } else { high = middle; }
+    }
+    if labels.len() < 2 { return None; }
+    for i in 1usize..labels.len() { if labels[i] == label { return Some(i); } }
+    None
+}
+
+// Whether two blocks have the same label.
+fn repeated(labels: &[usize]) -> bool {
+    if labels.len() < 2 { return false; }
+    for i in 1usize..labels.len() {
+        for j in 1usize..labels.len() { if i != j && labels[i] == labels[j] { return true; } }
+    }
+    false
+}
+
+// The label that a line defines, plus one.
+fn label(line: &[u8]) -> Option<usize> {
+    if line.len() < 2 || line[0] < 48 || line[0] > 57 { return None; }
+    let end = digits_end(&line,0);
+    if end == 0 || end >= line.len() || line[end] != 58 { return None; }
+    match decimal(&line[0..end]) { Some(n) => Some(n), None => Some(usize::MAX), }
+}
+
+fn white(text: &[u8]) -> bool {
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c != 32 && (c < 9 || c > 13) { return false; }
+    }
+    true
+}
+
+struct Head { kind: usize, line: [usize;2] }
+
+// Targets, last instruction and test of one block.
+fn head(text: &[u8], labels: &[usize], edges: &mut Vec<usize>) -> Option<Head> uses alloc,io {
+    let mut kinds: Vec<usize> = vec_new();
+    let first = edges.len();
+    let mut test = [0usize;5];
+    let mut p = 0usize;
+    let mut missing = false;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let end = line_end(&text,p);
+        if end < p || end > text.len() { return None; }
+        let kind = terminator(&text[p..end]);
+        if kind > 0 { push(&mut kinds,kind)?; }
+        let mut q = p;
+        while q < end
+            invariant p <= q
+            decreases end-q
+        {
+            if q >= text.len() { return None; }
+            if text[q] == 37 && q >= 6 && starts_with(&text[q-6..text.len()],b"label %") {
+                let stop = digits_end(&text,q+1);
+                if stop > q+1 && stop <= text.len() {
+                    match decimal(&text[q+1..stop]) {
+                        Some(n) => {
+                            match place(&labels,n) {
+                                Some(i) => { push(&mut edges,i)?; },
+                                None => { missing = true; },
+                            }
+                        },
+                        None => { missing = true; },
+                    }
+                }
+            }
+            q += 1;
+        }
+        if test[4] == 0 && end-p > 40 {
+            match guard(&text,p) {
+                Some(g) => { test = [p,g[0],g[1],g[2],g[3]]; },
+                None => (),
+            }
+        }
+        if end >= text.len() { break; }
+        p = end+1;
+    }
+    if kinds.len() != 1 { say_kinds(&kinds); return None; }
+    if missing { refuse(b"unknown block",b""); return None; }
+    let last = kinds[0];
+    let guarded = test[4] > 0;
+    if edges.len() > first {
+        if last > 2 { refuse(b"non-branch edge",b""); return None; }
+        if !guarded { return Some(Head { kind: 3, line: [0,0] }); }
+        let left = place(&labels,test[2]);
+        let right = place(&labels,test[3]);
+        if edges.len()-first != 2 || first+1 >= edges.len() || test[4] > text.len() {
+            refuse(b"flag transfer",b"");
+            return None;
+        }
+        if left != Some(edges[first]) || right != Some(edges[first+1]) || !white(&text[test[4]..text.len()]) {
+            refuse(b"flag transfer",b"");
+            return None;
+        }
+        return Some(Head { kind: 2, line: [test[0],test[1]] });
+    }
+    if last < 3 { refuse(b"missing target",b""); return None; }
+    Some(Head { kind: last-3, line: [0,0] })
+}
+
+fn symbol(names: &Summary, name: &[u8]) -> Option<usize> {
+    let id = locate(&names.names,&name)?;
+    if id >= names.symbol.len() { return None; }
+    let s = names.symbol[id];
+    if s >= 65532 { return None; }
+    Some(s)
+}
+
+fn index(cells: &Cells, name: &[u8], f: usize) -> Option<usize> {
+    let cell = locate(&cells.names,&name)?;
+    if cell >= cells.owner.len() || cell >= cells.place.len() { return None; }
+    if cells.owner[cell] != f || cells.place[cell] >= 65536 { return None; }
+    Some(cells.place[cell])
+}
+
+// Every use of a global that is not a call target comes before the call.
+fn references(line: &[u8], cells: &Cells, f: usize, acts: &mut Vec<usize>) -> Option<bool> uses alloc {
+    let mut p = 0usize;
+    while p < line.len()
+        decreases line.len()-p
+    {
+        if line[p] != 64 { p += 1; continue; }
+        let end = name_end(&line,p+1,true);
+        if end <= p+1 || end > line.len() { p += 1; continue; }
+        if end < line.len() && line[end] == 40 { p = end; continue; }
+        if starts_with(&line[p+1..end],b"zghz3") {
+            match index(&cells,&line[p+6..end],f) {
+                Some(k) => {
+                    if k >= 65536 { return None; }
+                    push(&mut acts,65536+k)?;
+                },
+                None => { return Some(false); },
+            }
+        } else if !starts_with(&line[p+1..end],b".str") && !starts_with(&line[p+1..end],b"__const.") &&
+                  !equal(&line[p+1..end],b"throw_location") {
+            push(&mut acts,0)?;
+        }
+        p = end;
+    }
+    Some(true)
+}
+
+// A reset of one cell is the whole line.
+fn reset(line: &[u8], cells: &Cells, names: &Summary, f: usize) -> Option<[usize;2]> {
+    let r = cell_call(&line,0,b"recreate_")?;
+    if r[4] != line.len() || r[0] < 9 { return None; }
+    let s = symbol(&names,&line[r[0]-9..r[1]])?;
+    let k = index(&cells,&line[r[2]..r[3]],f)?;
+    if s >= 65532 || k >= 65536 { return None; }
+    let pair = [4+s,131072+k];
+    Some(pair)
+}
+
+fn actions(text: &[u8], h: &Head, cells: &Cells, names: &Summary, f: usize, acts: &mut Vec<usize>) -> Option<()>
+    uses alloc,io
+{
+    let raise = raises();
+    let clear = clears();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let end = line_end(&text,p);
+        if end < p || end > text.len() { return None; }
+        let at = find(&text[p..end],b"@",0);
+        if at < end-p {
+            if find(&text[p..end],b"@have_exception",at) < end-p {
+                if equal(&text[p..end],&raise) { push(&mut acts,1)?; }
+                else if equal(&text[p..end],&clear) { push(&mut acts,2)?; }
+                else {
+                    let mut same = false;
+                    if h.line[0] < h.line[1] && h.line[1] <= text.len() {
+                        same = equal(&text[p..end],&text[h.line[0]..h.line[1]]);
+                    }
+                    if !same { refuse(b"unknown flag use",b""); return None; }
+                }
+            } else {
+                match reset(&text[p..end],&cells,&names,f) {
+                    Some(pair) => { push(&mut acts,pair[0])?; push(&mut acts,pair[1])?; },
+                    None => {
+                        let known = references(&text[p..end],&cells,f,&mut acts)?;
+                        if !known { refuse(b"unknown cell",b""); return None; }
+                        match called(&text[p..end],0) {
+                            Some(key) => {
+                                if key.end > end-p { return None; }
+                                match symbol(&names,&text[p+key.start..p+key.end]) {
+                                    Some(s) => {
+                                        if s >= 65532 { return None; }
+                                        push(&mut acts,4+s)?;
+                                    },
+                                    None => { refuse(b"unknown function",b""); return None; },
+                                }
+                            },
+                            None => (),
+                        }
+                    },
+                }
+            }
+        }
+        if end >= text.len() { break; }
+        p = end+1;
+    }
+    Some(())
+}
+
+fn record(rows: &mut Vec<[usize;3]>, row: [usize;3]) -> Option<()> uses alloc
+    ensures match result { Some(_) => rows.len() == old(rows).len()+1, None => true, }
+{
+    let before = rows.len();
+    if before == usize::MAX { return None; }
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,row);
+    if rows.len() != before+1 { return None; }
+    Some(())
+}
+
+pub fn blocks(text: &[u8], cells: &Cells, names: &Summary, f: usize) -> Option<Blocks> {
+    let mut labels: Vec<usize> = vec_new();
+    let mut spans: Vec<[usize;2]> = vec_new();
+    push(&mut labels,0)?;
+    let mut ordered = true;
+    let mut start = 0usize;
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let end = line_end(&text,p);
+        if end < p || end > text.len() { return None; }
+        match label(&text[p..end]) {
+            Some(n) => {
+                let count = labels.len();
+                if count == 0 { return None; }
+                if count > 1 && labels[count-1] >= n { ordered = false; }
+                push_pair(&mut spans,[start,p])?;
+                push(&mut labels,n)?;
+                start = end;
+            },
+            None => (),
+        }
+        if end >= text.len() { break; }
+        p = end+1;
+    }
+    push_pair(&mut spans,[start,text.len()])?;
+    let mut out = Blocks { rows: vec_new(), acts: vec_new(), edges: vec_new() };
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let span = spans[i];
+        if span[0] > span[1] || span[1] > text.len() { return None; }
+        let h = head(&text[span[0]..span[1]],&labels,&mut out.edges)?;
+        actions(&text[span[0]..span[1]],&h,&cells,&names,f,&mut out.acts)?;
+        record(&mut out.rows,[h.kind,out.acts.len(),out.edges.len()])?;
+    }
+    if out.rows.len() == 0 { return None; }
+    if !ordered && repeated(&labels) { refuse(b"duplicate block",b""); return None; }
+    Some(out)
+}
