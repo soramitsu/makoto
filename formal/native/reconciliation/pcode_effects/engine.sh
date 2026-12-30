@@ -4,6 +4,7 @@
 # pypcode 4.1.0 package contains. OUTPUT is a new directory for the program
 # translate and the AARCH64.sla that it must load.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 if [ "$#" != 2 ]; then
     echo 'usage: engine.sh PYPCODE OUTPUT' >&2

@@ -4,7 +4,7 @@ This library builds the terms that the instruction audits used to build with z3p
 
 - `solver_terms` has the constructors, substitution, evaluation of up to 128 bits, SMT-LIB text and graphs. `apply` checks the operand widths. Comparisons are not reordered. z3py puts a literal right operand of `==`, `!=` or an order relation first, so a caller that needs the same graph must do that itself.
 - `solver_text::read_term` reads one SMT-LIB term, including `let` and the `(_ repeat n)`, `(_ extract h l)` and extension operators.
-- `solver_session` sends definitions to a running Z3. `simplify` returns the solver's own simplified term. `decide` checks a conjunction with the `qfbv` tactic in its own scope and returns 0 for unsatisfiable, 1 for satisfiable and 2 for unknown. An error or an unknown operator in a reply is a refusal.
+- `solver_session` sends definitions to a running Z3. `simplify` returns the solver's own simplified term. `simplify_nested` keeps nested sums, where `simplify` would merge equal terms. `decide` checks a conjunction with the `qfbv` tactic in its own scope and returns 0 for unsatisfiable, 1 for satisfiable and 2 for unknown. An error or an unknown operator in a reply is a refusal.
 
 A program that uses a session writes requests to its standard output and reads replies from its standard input. [`run.sh`](run.sh) connects both to the Z3 command line.
 

@@ -3,6 +3,7 @@
 # Compare the terms of each fixture word with those of the Python classes
 # Effects (plain) and RuntimeEffects (runtime).
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 finished=

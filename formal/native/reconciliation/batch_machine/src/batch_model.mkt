@@ -1,0 +1,597 @@
+// The row and publication equations follow Spec.lean and DeltaLedger.lean.
+// They are written independently of the compiled code.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use solver_terms::choose;
+use solver_terms::extract;
+use solver_terms::literal;
+use solver_terms::pair;
+use solver_terms::resize;
+use solver_terms::variable;
+use batch_machine::deny;
+use batch_machine::loaded;
+use batch_machine::machine;
+use batch_machine::pointer;
+use batch_machine::same_place;
+use batch_machine::set_stack;
+use batch_machine::set_v;
+use batch_machine::set_x;
+use batch_machine::stacked;
+use batch_machine::term;
+use batch_words::against;
+use batch_words::copied;
+use batch_words::equate;
+use batch_words::every;
+use batch_words::flip;
+use batch_words::keep;
+use batch_words::wider;
+use batch_words::word;
+
+const WORD: u8 = 0;
+const DESC: u8 = 1;
+const DATA: u8 = 2;
+const TOTALS: u8 = 4;
+const UNSET: u8 = 9;
+const NONE: usize = 18446744073709551615;
+
+fn numbered(t: &mut Terms, prefix: &[u8], n: usize, bits: usize) -> Option<usize> uses alloc {
+    let mut out = writer();
+    put(&mut out,&prefix);
+    number(&mut out,n as u64);
+    let name = finish(out)?;
+    let a = variable(&mut t,&name,bits)?;
+    Some(a)
+}
+
+// The next space-separated name of a list, after the prefix.
+fn listed(t: &mut Terms, prefix: &[u8], names: &[u8], index: usize) -> Option<usize> uses alloc {
+    let mut first = 0usize;
+    let mut k = 0usize;
+    for i in 0usize..names.len() {
+        if names[i] != 32 { continue; }
+        if first > i { return None; }
+        if k == index { return joined(&mut t,&prefix,&names[first..i]); }
+        k = k +% 1;
+        first = i+1;
+    }
+    if k != index || first > names.len() { return None; }
+    joined(&mut t,&prefix,&names[first..names.len()])
+}
+
+fn joined(t: &mut Terms, prefix: &[u8], name: &[u8]) -> Option<usize> uses alloc {
+    let whole = std::bytes::concat(&prefix,&name)?;
+    let a = variable(&mut t,&whole,64)?;
+    Some(a)
+}
+
+// A bound on one or two ledger fields for each counter and sum.
+fn bounded(t: &mut Terms, m: &[usize], count: usize) -> Option<usize> uses alloc {
+    if m.len() < 12 { return None; }
+    let ones = word(&mut t,18446744073709551615,64)?;
+    let most = pair(&mut t,b"bvsub",ones,count)?;
+    let mut claims = [0usize;7];
+    let counters = [0usize,7,8,10];
+    let sums = [1usize,3,5];
+    for i in 0usize..4 {
+        let j = counters[i];
+        if j >= m.len() { return None; }
+        let r = pair(&mut t,b"bvule",m[j],most)?;
+        claims[i] = r;
+    }
+    for i in 0usize..3 {
+        let j = sums[i];
+        if j >= m.len() { return None; }
+        let r = against(&mut t,b"bvule",m[j],18446744073709420543)?;
+        claims[i+4] = r;
+    }
+    let r = every(&mut t,&claims)?;
+    Some(r)
+}
+
+pub fn model(t: &mut Terms) -> Option<Model> {
+    let mut opening = [0usize;12];
+    let mut live = [0usize;12];
+    for i in 0usize..12 {
+        let a = listed(&mut t,b"opening_",b"m sh sl ch cl wh wl p qh ql ph pl",i)?;
+        let b = listed(&mut t,b"live_",b"m sh sl ch cl wh wl p qh ql ph pl",i)?;
+        opening[i] = a;
+        live[i] = b;
+    }
+    let mut row = [0usize;8];
+    let mut lengths = [0usize;8];
+    let first = variable(&mut t,b"k",8)?;
+    let last = variable(&mut t,b"flags",8)?;
+    row[0] = first;
+    row[7] = last;
+    for i in 0usize..6 {
+        let a = listed(&mut t,b"row_",b"s c w n ac af",i)?;
+        row[i+1] = a;
+    }
+    for i in 0usize..8 {
+        let a = listed(&mut t,b"length_",b"kind s c w n ac af f",i)?;
+        lengths[i] = a;
+    }
+    let mut kinds: Vec<usize> = vec_new();
+    for i in 0usize..257 {
+        let a = numbered(&mut t,b"kind_",i,8)?;
+        keep(&mut kinds,a)?;
+    }
+    let index = variable(&mut t,b"index",64)?;
+    let sample = variable(&mut t,b"changes",64)?;
+    let zero = word(&mut t,0,64)?;
+    let mut equal = [0usize;8];
+    let small = against(&mut t,b"bvule",lengths[0],65535)?;
+    equal[0] = small;
+    for i in 1usize..8 {
+        let r = pair(&mut t,b"=",lengths[i],lengths[0])?;
+        equal[i] = r;
+    }
+    let valid = every(&mut t,&equal)?;
+    let room = bounded(&mut t,&opening,lengths[0])?;
+    let many = against(&mut t,b"bvuge",lengths[0],1024)?;
+    let changes = against(&mut t,b"bvuge",sample,96)?;
+    let both = [many,changes];
+    let mixed = every(&mut t,&both)?;
+    // The table holds 128 bits of a literal. The printers of the program
+    // give this 129-bit constant its value, 2^128.
+    let limit = variable(&mut t,b"two_to_128",129)?;
+    if kinds.len() != 257 { return None; }
+    Some(Model { opening:opening, live:live, row:row, lengths:lengths, kinds:kinds, index:index, sample:sample,
+                 zero:zero, valid:valid, room:room, mixed:mixed, limit:limit })
+}
+
+pub fn fixed(m: &Model, entry: bool) -> Option<Fixed> {
+    let kinds = copied(&m.kinds)?;
+    let lengths = if entry { m.lengths } else { [m.lengths[0];8] };
+    Some(Fixed { lengths:lengths, opening:m.opening, row:m.row, index:if entry { NONE } else { m.index }, kinds:kinds })
+}
+
+pub fn layout(count: usize) -> Layout {
+    if count == 989 { return Layout { frame:544, slow:84, regular:761, mixed:805 }; }
+    if count == 1001 { return Layout { frame:560, slow:90, regular:767, mixed:822 }; }
+    if count == 1008 { return Layout { frame:544, slow:85, regular:768, mixed:819 }; }
+    Layout { frame:0, slow:0, regular:0, mixed:0 }
+}
+
+// The arrays below have constant length twelve or thirteen, and every
+// index is checked once here.
+fn field(ledger: &[usize], i: usize) -> Option<usize> {
+    if i < ledger.len() { Some(ledger[i]) } else { None }
+}
+
+fn wide(t: &mut Terms, ledger: &[usize], j: usize) -> Option<usize> uses alloc {
+    if j > 11 { return None; }
+    let high = field(&ledger,j)?;
+    let low = field(&ledger,j+1)?;
+    let r = pair(&mut t,b"concat",high,low)?;
+    Some(r)
+}
+
+fn status(t: &mut Terms, m: &Model, counter: usize, full: &[usize]) -> Option<usize> uses alloc {
+    let mut limits: Vec<usize> = vec_new();
+    for i in 0usize..full.len() {
+        let r = pair(&mut t,b"bvult",full[i],m.limit)?;
+        keep(&mut limits,r)?;
+    }
+    let ok = every(&mut t,&limits)?;
+    let last = against(&mut t,b"=",counter,18446744073709551615)?;
+    let four = word(&mut t,4,64)?;
+    let five = word(&mut t,5,64)?;
+    let inner = choose(&mut t,ok,m.zero,five)?;
+    let r = choose(&mut t,last,four,inner)?;
+    Some(r)
+}
+
+fn masked(t: &mut Terms, flags: usize, mask: u64, wanted: u64) -> Option<usize> uses alloc {
+    let bits = against(&mut t,b"bvand",flags,mask)?;
+    let r = against(&mut t,b"=",bits,wanted)?;
+    Some(r)
+}
+
+pub fn row_step(t: &mut Terms, m: &Model, ledger: [usize;12], checked: bool) -> Option<[usize;13]> {
+    let k = m.row[0];
+    let s = m.row[1];
+    let c = m.row[2];
+    let w = m.row[3];
+    let n = m.row[4];
+    let spent = wider(&mut t,b"bvadd",c,w,65)?;
+    let scheduled = resize(&mut t,s,65)?;
+    let conserves = pair(&mut t,b"=",spent,scheduled)?;
+    let quiet = masked(&mut t,m.row[7],7,4)?;
+    let none = against(&mut t,b"=",n,0)?;
+    let service = [quiet,none];
+    let maintenance = every(&mut t,&service)?;
+    let paid = masked(&mut t,m.row[7],15,11)?;
+    let free = against(&mut t,b"=",w,0)?;
+    let some = against(&mut t,b"distinct",n,0)?;
+    let counted = pair(&mut t,b"=",m.row[5],n)?;
+    let charged = pair(&mut t,b"=",m.row[6],c)?;
+    let fee = [paid,free,some,counted,charged];
+    let payment = every(&mut t,&fee)?;
+    let slots = [1usize,3,5,8,10];
+    let amounts = [s,c,w,n,c];
+    let mut sums = [0usize;5];
+    for i in 0usize..5 {
+        let before = wide(&mut t,&ledger,slots[i])?;
+        let r = wider(&mut t,b"bvadd",before,amounts[i],129)?;
+        sums[i] = r;
+    }
+    let mut first = m.zero;
+    let mut second = m.zero;
+    if checked {
+        let serviced = [sums[0],sums[1],sums[2]];
+        first = status(&mut t,&m,ledger[0],&serviced)?;
+        let retail = [sums[3],sums[4]];
+        second = status(&mut t,&m,ledger[7],&retail)?;
+    }
+    let mut codes = [0usize;7];
+    for i in 0usize..7 {
+        let code = word(&mut t,i as u64,64)?;
+        codes[i] = code;
+    }
+    let kept = choose(&mut t,maintenance,first,codes[2])?;
+    let taken = choose(&mut t,payment,second,codes[3])?;
+    let kind0 = against(&mut t,b"=",k,0)?;
+    let kind1 = against(&mut t,b"=",k,1)?;
+    let either = choose(&mut t,kind1,taken,codes[6])?;
+    let kinds = choose(&mut t,kind0,kept,either)?;
+    let broken = flip(&mut t,conserves)?;
+    let code = choose(&mut t,broken,codes[1],kinds)?;
+    let mut next = [0usize;13];
+    next[0] = code;
+    for i in 0usize..12 { next[i+1] = ledger[i]; }
+    if checked {
+        let more = against(&mut t,b"bvadd",ledger[0],1)?;
+        let r = choose(&mut t,kind0,more,ledger[0])?;
+        next[1] = r;
+    }
+    let more = against(&mut t,b"bvadd",ledger[7],1)?;
+    let paid_count = choose(&mut t,kind0,ledger[7],more)?;
+    next[8] = paid_count;
+    let other = against(&mut t,b"distinct",k,0)?;
+    for i in 0usize..5 {
+        let j = slots[i];
+        if j > 10 || (!checked && j == 1) { continue; }
+        let total = resize(&mut t,sums[i],128)?;
+        let before = wide(&mut t,&ledger,j)?;
+        let r = choose(&mut t,if j <= 5 { kind0 } else { other },total,before)?;
+        let high = extract(&mut t,127,64,r)?;
+        let low = resize(&mut t,r,64)?;
+        next[j+1] = high;
+        next[j+2] = low;
+    }
+    Some(next)
+}
+
+// Addition of two limb pairs, as in DeltaLedger.merge.
+fn plus(t: &mut Terms, a: [usize;2], b: [usize;2]) -> Option<[usize;2]> uses alloc {
+    let v = wider(&mut t,b"bvadd",a[1],b[1],65)?;
+    let high = pair(&mut t,b"bvadd",a[0],b[0])?;
+    let bit = extract(&mut t,64,64,v)?;
+    let carry = resize(&mut t,bit,64)?;
+    let top = pair(&mut t,b"bvadd",high,carry)?;
+    let low = resize(&mut t,v,64)?;
+    Some([top,low])
+}
+
+pub fn publish(t: &mut Terms, m: &Model, d: [usize;12], count: usize) -> Option<[usize;12]> {
+    if d[7] == 18446744073709551615 { return None; }
+    let mut out = d;
+    let paid = pair(&mut t,b"bvsub",d[7],m.opening[7])?;
+    let serviced = pair(&mut t,b"bvsub",count,paid)?;
+    let total = pair(&mut t,b"bvadd",d[0],serviced)?;
+    out[0] = total;
+    let spent = plus(&mut t,[d[3],d[4]],[d[5],d[6]])?;
+    let scheduled = plus(&mut t,[d[1],d[2]],spent)?;
+    out[1] = scheduled[0];
+    out[2] = scheduled[1];
+    let collected = plus(&mut t,[m.opening[3],m.opening[4]],[d[3],d[4]])?;
+    out[3] = collected[0];
+    out[4] = collected[1];
+    let waived = plus(&mut t,[m.opening[5],m.opening[6]],[d[5],d[6]])?;
+    out[5] = waived[0];
+    out[6] = waived[1];
+    Some(out)
+}
+
+fn put_place(out: &mut Vec<Place>, stack: bool, at: i64, value: Value) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut out,1);
+    if !room { return None; }
+    vec_push(&mut out,Place { stack:stack, at:at, value:value });
+    Some(())
+}
+
+// Read locations written as PLACE=VALUE. A value is a data column (c), a
+// ledger field (l) or an opening field (o), each with its number.
+fn places(out: &mut Vec<Place>, m: &Model, ledger: [usize;12], low: i64, text: &[u8]) -> Option<()> uses alloc {
+    if text.len() > 4096 { return None; }
+    let mut place = 0i64;
+    let mut kind = 0u8;
+    let mut n = 0usize;
+    for i in 0usize..text.len()+1
+        invariant 0 <= place && place <= 4096 && n <= 4096
+    {
+        let b = if i < text.len() { text[i] } else { 32u8 };
+        if b >= 48 && b <= 57 {
+            if kind == 0 { place = place*10 + (b-48) as i64; } else { n = n*10 + (b-48) as usize; }
+            if place > 4096 || n > 4096 { return None; }
+        } else if b == 99 || b == 108 || b == 111 {
+            kind = b;
+        } else if b == 32 {
+            if n >= 12 { return None; }
+            let value = if kind == 99 { pointer(DATA,n,0) } else if kind == 108 { term(ledger[n]) } else { term(m.opening[n]) };
+            if low < -65536 || low > 0 { return None; }
+            put_place(&mut out,low < 0,low+place,value)?;
+            place = 0;
+            kind = 0;
+            n = 0;
+        } else if b != 61 { return None; }
+    }
+    Some(())
+}
+
+fn live_registers(out: &mut Vec<Place>, m: &Model, head: i64, ledger: [usize;12]) -> Option<()> uses alloc {
+    if head == 84 { return places(&mut out,&m,ledger,0,
+        b"13=c0 20=c1 21=c2 22=c3 23=c4 24=c5 5=c6 7=c7 9=l8 10=l9 14=l10 12=l11 30=l0 3=l1 27=l2 6=l5 2=l6 15=l7"); }
+    if head == 761 || head == 805 { return places(&mut out,&m,ledger,0,
+        b"13=c0 20=c1 21=c2 22=c3 23=c4 24=c5 5=c6 7=c7 9=l8 10=l9 14=l10 12=l11 15=o7 28=l7 27=l3 30=l4 25=l5 26=l6"); }
+    if head == 85 { return places(&mut out,&m,ledger,0,
+        b"20=c1 21=c2 22=c3 5=c4 23=c5 24=c6 7=c7 9=l8 10=l9 14=l10 12=l11 30=l0 27=l1 13=l4 6=l5 2=l6 15=l7"); }
+    if head == 768 || head == 819 { return places(&mut out,&m,ledger,0,
+        b"20=c1 21=c2 22=c3 5=c4 23=c5 24=c6 7=c7 9=l8 10=l9 14=l10 12=l11 6=c0 15=o7 28=l7 27=l3 30=l4 25=l5 26=l6"); }
+    if head == 90 { return places(&mut out,&m,ledger,0,b"15=l1 30=l3 28=l4 6=l5 2=l6 12=l7 14=l11"); }
+    places(&mut out,&m,ledger,0,b"15=o7 30=l7 27=l3 28=l4 25=l5 26=l6 14=l10 12=l11")
+}
+
+fn live_slots(out: &mut Vec<Place>, m: &Model, head: i64, ledger: [usize;12]) -> Option<()> uses alloc {
+    if head == 84 { return places(&mut out,&m,ledger,-544,b"360=c0 368=l3 376=l4"); }
+    if head == 761 || head == 805 { return places(&mut out,&m,ledger,-544,
+        b"360=c0 320=l2 328=l1 336=l0 344=o5 352=o6 368=o3 376=o4"); }
+    if head == 85 { return places(&mut out,&m,ledger,-544,b"360=l2 376=c0 368=l3"); }
+    if head == 768 || head == 819 { return places(&mut out,&m,ledger,-544,
+        b"360=l2 376=c0 320=l1 328=l0 336=o4 344=o5 352=o6 368=o3"); }
+    if head == 90 { return places(&mut out,&m,ledger,-560,b"376=c5 368=c6 392=c7 384=l0 352=l10"); }
+    if head == 767 { return places(&mut out,&m,ledger,-560,b"376=c5 368=c6 384=l0 312=l1 320=o3 328=o4 336=o5 344=o6"); }
+    places(&mut out,&m,ledger,-560,b"376=c5 368=c6 392=c7 384=l0 312=l1 320=o3 328=o4 336=o5 344=o6")
+}
+
+// The batch with 1,001 instructions keeps a constant in x1 at each head.
+fn adaptive_registers(t: &mut Terms, out: &mut Vec<Place>, m: &Model, head: i64, ledger: [usize;12]) -> Option<()> uses alloc {
+    places(&mut out,&m,ledger,0,b"24=c0 20=c1 21=c2 22=c3 5=c4 23=l2 9=l8 10=l9")?;
+    let kind = word(&mut t,if head == 90 { 3u64 } else if head == 767 { 2 } else { 1 },64)?;
+    put_place(&mut out,false,1,term(kind))?;
+    live_registers(&mut out,&m,head,ledger)?;
+    if head == 767 { return places(&mut out,&m,ledger,0,b"13=c7"); }
+    Some(())
+}
+
+fn saved(t: &mut Terms, out: &mut Vec<Place>) -> Option<()> uses alloc {
+    put_place(&mut out,true,0,pointer(DESC,7,0))?;
+    for i in 0usize..8 {
+        let a = numbered(&mut t,b"saved_d",15-i,64)?;
+        put_place(&mut out,true,(i as i64)*8-160,term(a))?;
+    }
+    let order = [28usize,27,26,25,24,23,22,21,20,19,29,30];
+    for i in 0usize..12 {
+        let a = numbered(&mut t,b"saved_x",order[i],64)?;
+        put_place(&mut out,true,(i as i64)*8-96,term(a))?;
+    }
+    Some(())
+}
+
+pub fn invariant_at(t: &mut Terms, m: &Model, head: i64, ledger: [usize;12], index: usize) -> Option<Vec<Place>> {
+    let wide = head == 90 || head == 767 || head == 822;
+    let known = head == 84 || head == 761 || head == 805 || head == 85 || head == 768 || head == 819;
+    if !wide && !known { return None; }
+    let mut out: Vec<Place> = vec_new();
+    put_place(&mut out,false,0,pointer(TOTALS,0,0))?;
+    put_place(&mut out,false,8,term(index))?;
+    put_place(&mut out,false,19,term(m.lengths[0]))?;
+    if wide { adaptive_registers(&mut t,&mut out,&m,head,ledger)?; }
+    else { live_registers(&mut out,&m,head,ledger)?; }
+    saved(&mut t,&mut out)?;
+    live_slots(&mut out,&m,head,ledger)?;
+    Some(out)
+}
+
+pub fn entry_machine(t: &mut Terms, frame: i64) -> Option<Machine> {
+    let mut s = machine(frame)?;
+    set_x(&mut s,0,pointer(TOTALS,0,0))?;
+    for r in 1usize..8 { set_x(&mut s,r,pointer(DESC,r-1,0))?; }
+    for r in 19usize..31 {
+        let a = numbered(&mut t,b"saved_x",r,64)?;
+        set_x(&mut s,r,term(a))?;
+    }
+    for r in 8usize..16 {
+        let a = numbered(&mut t,b"saved_d",r,64)?;
+        set_v(&mut s,r,term(a))?;
+    }
+    set_stack(&mut s,0,pointer(DESC,7,0))?;
+    if s.frame != frame || s.sp != 0 { return None; }
+    Some(s)
+}
+
+pub fn head_machine(t: &mut Terms, m: &Model, at: Layout, head: i64) -> Option<Machine> {
+    if at.frame <= 0 || at.frame > 65536 { return None; }
+    let mut s = machine(at.frame)?;
+    s.sp = 0i64-at.frame;
+    s.floor = s.sp;
+    let live = invariant_at(&mut t,&m,head,m.live,m.index)?;
+    for i in 0usize..live.len() {
+        if i >= live.len() { return None; }
+        let place = live[i];
+        if place.stack { set_stack(&mut s,place.at,place.value)?; }
+        else {
+            if place.at < 0 || place.at > 31 { return None; }
+            set_x(&mut s,place.at as usize,place.value)?;
+        }
+    }
+    if s.frame != at.frame { return None; }
+    Some(s)
+}
+
+// Two pointers agree or not. A pointer never equals a word.
+fn same(t: &mut Terms, a: Value, b: Value) -> Option<usize> uses alloc {
+    if a.space == UNSET || b.space == UNSET { return None; }
+    if a.space != WORD || b.space != WORD {
+        let r = literal(&mut t,if same_place(&a,&b) { 1u64 } else { 0u64 },0)?;
+        return Some(r);
+    }
+    let r = equate(&mut t,a.at,b.at)?;
+    Some(r)
+}
+
+fn at_head(t: &mut Terms, m: &Model, s: &mut Machine, head: i64, claims: &mut Vec<usize>, next: [usize;13]) -> Option<()> uses alloc {
+    let mut published = false;
+    for j in 0usize..s.out.len() { if loaded(s.out[j]).space != UNSET { published = true; } }
+    if s.sp != 0i64 -% s.frame || published { deny(&mut s,b"published or released before loop cut"); return None; }
+    let mut ledger = [0usize;12];
+    for i in 0usize..12 { ledger[i] = next[i+1]; }
+    let wanted = invariant_at(&mut t,&m,head,ledger,next[0])?;
+    for i in 0usize..wanted.len() {
+        if i >= wanted.len() { return None; }
+        let place = wanted[i];
+        let mut actual = pointer(UNSET,0,0);
+        if place.stack { actual = match stacked(&s,place.at) { Some(value) => value, None => actual, }; }
+        else if place.at >= 0 && place.at < 32 && (place.at as usize) < s.x.len() { actual = loaded(s.x[place.at as usize]); }
+        if actual.space == UNSET { deny(&mut s,b"missing location at loop cut"); return None; }
+        let r = same(&mut t,actual,place.value)?;
+        keep(&mut claims,r)?;
+    }
+    Some(())
+}
+
+// Check the restored ABI, the accepted count, the code and the ledger.
+fn returned(t: &mut Terms, m: &Model, s: &mut Machine, claims: &mut Vec<usize>, wanted: [usize;14]) -> Option<()> uses alloc {
+    let base = pointer(DESC,7,0);
+    let mut kept = false;
+    if s.stack.len() > 0 {
+        let bottom = loaded(s.stack[0]);
+        kept = same_place(&bottom,&base);
+    }
+    for i in 0usize..s.stack.len() { if i > 0 && loaded(s.stack[i]).space != UNSET { kept = false; } }
+    if s.sp != 0 || !kept { deny(&mut s,b"caller stack changed"); return None; }
+    let mut count = 0usize;
+    for j in 0usize..s.out.len() { if loaded(s.out[j]).space != UNSET { count = count +% 1; } }
+    if count != 0 && count != 12 { deny(&mut s,b"incomplete publication"); return None; }
+    if s.x.len() != 32 || s.v.len() != 32 || s.out.len() != 12 { return None; }
+    for r in 19usize..31 {
+        let a = numbered(&mut t,b"saved_x",r,64)?;
+        let claim = same(&mut t,loaded(s.x[r]),term(a))?;
+        keep(&mut claims,claim)?;
+    }
+    for r in 8usize..16 {
+        let a = numbered(&mut t,b"saved_d",r,64)?;
+        if r >= s.v.len() { return None; }
+        let value = loaded(s.v[r]);
+        if value.space != WORD { deny(&mut s,b"vector operation on opaque address"); return None; }
+        let low = resize(&mut t,value.at,64)?;
+        let claim = equate(&mut t,low,a)?;
+        keep(&mut claims,claim)?;
+    }
+    if s.x.len() < 2 { return None; }
+    let accepted = same(&mut t,loaded(s.x[0]),term(wanted[0]))?;
+    keep(&mut claims,accepted)?;
+    if s.x.len() < 2 { return None; }
+    let status = loaded(s.x[1]);
+    if status.space != WORD { deny(&mut s,b"word operation on opaque address"); return None; }
+    let actual = resize(&mut t,status.at,8)?;
+    let code = resize(&mut t,wanted[1],8)?;
+    let matched = equate(&mut t,actual,code)?;
+    keep(&mut claims,matched)?;
+    for j in 0usize..12 {
+        if j >= s.out.len() { return None; }
+        let value = if loaded(s.out[j]).space == UNSET { m.opening[j] } else { loaded(s.out[j]).at };
+        let claim = equate(&mut t,value,wanted[j+2])?;
+        keep(&mut claims,claim)?;
+    }
+    Some(())
+}
+
+// Paths from the entry end at a return with nothing accepted, or at one
+// of the three loops.
+fn first_part(t: &mut Terms, m: &Model, s: &mut Machine, route: Route, claims: &mut Vec<usize>) -> Option<()> uses alloc {
+    let at = route.layout;
+    let end = route.end;
+    if end == -1 {
+        let invalid = flip(&mut t,m.valid)?;
+        let empty = against(&mut t,b"=",m.lengths[0],0)?;
+        let either = pair(&mut t,b"or",invalid,empty)?;
+        keep(&mut claims,either)?;
+        let seven = word(&mut t,7,64)?;
+        let code = choose(&mut t,m.valid,m.zero,seven)?;
+        let mut wanted = [0usize;14];
+        wanted[0] = m.zero;
+        wanted[1] = code;
+        for i in 0usize..12 { wanted[i+2] = m.opening[i]; }
+        return returned(&mut t,&m,&mut s,&mut claims,wanted);
+    }
+    let mut initial = [0usize;13];
+    initial[0] = m.zero;
+    for i in 0usize..12 { initial[i+1] = if end != at.slow && i >= 3 && i < 7 { m.zero } else { m.opening[i] }; }
+    keep(&mut claims,m.valid)?;
+    let some = against(&mut t,b"distinct",m.lengths[0],0)?;
+    keep(&mut claims,some)?;
+    if end != at.slow && end != at.regular && end != at.mixed { return None; }
+    let mut chosen = 0usize;
+    if end == at.slow { chosen = flip(&mut t,m.room)?; }
+    else {
+        let mut third = m.mixed;
+        if end == at.regular { third = flip(&mut t,m.mixed)?; }
+        let both = [m.room,third];
+        chosen = every(&mut t,&both)?;
+    }
+    keep(&mut claims,chosen)?;
+    at_head(&mut t,&m,&mut s,end,&mut claims,initial)
+}
+
+pub fn obligations(t: &mut Terms, m: &Model, s: &mut Machine, route: Route, claims: &mut Vec<usize>) -> Option<()> {
+    let at = route.layout;
+    let start = route.start;
+    let end = route.end;
+    if start == 0 { return first_part(&mut t,&m,&mut s,route,&mut claims); }
+    let checked = start == at.slow;
+    let mut advanced = row_step(&mut t,&m,m.live,checked)?;
+    let code = advanced[0];
+    let after = against(&mut t,b"bvadd",m.index,1)?;
+    if end != -1 {
+        if start != end { deny(&mut s,b"changed loop"); return None; }
+        let fine = against(&mut t,b"=",code,0)?;
+        keep(&mut claims,fine)?;
+        let more = pair(&mut t,b"distinct",after,m.lengths[0])?;
+        keep(&mut claims,more)?;
+        advanced[0] = after;
+        return at_head(&mut t,&m,&mut s,end,&mut claims,advanced);
+    }
+    if s.x.len() < 2 { return None; }
+    let status = loaded(s.x[1]);
+    if status.space != WORD { deny(&mut s,b"word operation on opaque address"); return None; }
+    let short = resize(&mut t,status.at,8)?;
+    let accepted = against(&mut t,b"=",short,0)?;
+    let last = choose(&mut t,accepted,m.lengths[0],m.index)?;
+    let mut ledger = [0usize;12];
+    for i in 0usize..12 {
+        let r = choose(&mut t,accepted,advanced[i+1],m.live[i])?;
+        ledger[i] = r;
+    }
+    let mut wanted = [0usize;14];
+    wanted[0] = last;
+    wanted[1] = code;
+    for i in 0usize..12 { wanted[i+2] = ledger[i]; }
+    if !checked {
+        let published = publish(&mut t,&m,ledger,last)?;
+        for i in 0usize..12 { wanted[i+2] = published[i]; }
+    }
+    let done = pair(&mut t,b"=",after,m.lengths[0])?;
+    let finished = pair(&mut t,b"=>",accepted,done)?;
+    keep(&mut claims,finished)?;
+    returned(&mut t,&m,&mut s,&mut claims,wanted)
+}
+
+pub fn all_read(s: &Machine) -> bool {
+    if s.reads.len() != 257 { return false; }
+    for i in 0usize..s.reads.len() { if s.reads[i] == 0 { return false; } }
+    true
+}

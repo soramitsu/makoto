@@ -1,0 +1,107 @@
+use solver_terms::Terms;
+use solver_terms::blank;
+use batch_machine::Fixed;
+use batch_machine::Machine;
+use batch_machine::Value;
+use batch_machine::above;
+use batch_machine::empty;
+use batch_machine::refused;
+use batch_machine::unknown;
+
+/// The free constants of the local equations. A ledger has the twelve
+/// fields m sh sl ch cl wh wl p qh ql ph pl. The row has the fields k s c
+/// w n ac af f. sample replaces the count of changes in the kinds.
+pub struct Model {
+    pub opening: [usize;12],
+    pub live: [usize;12],
+    pub row: [usize;8],
+    pub lengths: [usize;8],
+    pub kinds: Vec<usize>,
+    pub index: usize,
+    pub sample: usize,
+    pub zero: usize,
+    pub valid: usize,
+    pub room: usize,
+    pub mixed: usize,
+    pub limit: usize,
+}
+
+/// A model without kinds, for examples.
+pub spec fn unnamed() -> Model {
+    Model { opening:[0,0,0,0,0,0,0,0,0,0,0,0], live:[0,0,0,0,0,0,0,0,0,0,0,0], row:[0,0,0,0,0,0,0,0], lengths:[0,0,0,0,0,0,0,0], kinds:[], index:0, sample:0, zero:0, valid:0,
+        room:0, mixed:0, limit:0 }
+}
+
+pub fn model(t: &mut Terms) -> Option<Model> uses alloc
+    ensures match result { Some(m) => m.kinds.len() == 257, None => true, };
+example model(blank() => blank()) admits None;
+example model(blank() => blank()) forbids Some(unnamed());
+
+/// The descriptor lengths and row of a run from the entry, or from a loop
+/// head, where every length is the first one.
+pub fn fixed(m: &Model, entry: bool) -> Option<Fixed> uses alloc
+    ensures match result { Some(f) => f.index == if entry { 18446744073709551615usize } else { m.index }, None => true, };
+example fixed(unnamed(),false) admits Some(unknown());
+example fixed(unnamed(),true) forbids Some(unknown());
+
+/// Frame size and loop heads of a batch with this many instructions, in
+/// the order slow, regular and mixed. A zero frame means an unknown batch.
+#[derive(Copy)]
+pub struct Layout { pub frame: i64, pub slow: i64, pub regular: i64, pub mixed: i64 }
+pub fn layout(count: usize) -> Layout
+    ensures count != 989 && count != 1001 && count != 1008 ==> result.frame == 0;
+example layout(989) admits Layout { frame:544, slow:84, regular:761, mixed:805 };
+example layout(990) forbids Layout { frame:544, slow:84, regular:761, mixed:805 };
+
+/// The row decision and next ledger, with 65- and 129-bit full sums.
+pub fn row_step(t: &mut Terms, m: &Model, ledger: [usize;12], checked: bool) -> Option<[usize;13]> uses alloc
+    ensures match result { Some(_) => ledger[7] != 18446744073709551615, None => true, };
+example row_step(blank() => blank(),unnamed(),[0,0,0,0,0,0,0,0,0,0,0,0],true) admits None;
+example row_step(blank() => blank(),unnamed(),[0,0,0,0,0,0,0,18446744073709551615,0,0,0,0],true)
+    forbids Some([0,0,0,0,0,0,0,0,0,0,0,0,0]);
+
+/// The ledger that the batch stores after count rows, from the live one.
+pub fn publish(t: &mut Terms, m: &Model, d: [usize;12], count: usize) -> Option<[usize;12]> uses alloc
+    ensures match result { Some(_) => d[7] != 18446744073709551615, None => true, };
+example publish(blank() => blank(),unnamed(),[0,0,0,0,0,0,0,0,0,0,0,0],0) admits None;
+example publish(blank() => blank(),unnamed(),[0,0,0,0,0,0,0,18446744073709551615,0,0,0,0],0)
+    forbids Some([0,0,0,0,0,0,0,0,0,0,0,0]);
+
+/// Live locations at a loop head, in the order of the original
+/// dictionaries: registers and then stack slots.
+#[derive(Copy)]
+pub struct Place { pub stack: bool, pub at: i64, pub value: Value }
+pub fn invariant_at(t: &mut Terms, m: &Model, head: i64, ledger: [usize;12], index: usize) -> Option<Vec<Place>> uses alloc
+    ensures match result { Some(_) => head == 84 || head == 761 || head == 805 || head == 85 || head == 768 || head == 819
+        || head == 90 || head == 767 || head == 822, None => true, };
+example invariant_at(blank() => blank(),unnamed(),0,[0,0,0,0,0,0,0,0,0,0,0,0],0) admits None;
+example invariant_at(blank() => blank(),unnamed(),0,[0,0,0,0,0,0,0,0,0,0,0,0],0) forbids Some([]);
+
+/// The registers of the caller at the entry of the batch.
+pub fn entry_machine(t: &mut Terms, frame: i64) -> Option<Machine> uses alloc
+    ensures match result { Some(m) => m.frame == frame && m.sp == 0, None => true, };
+example entry_machine(blank() => blank(),8) admits None;
+example entry_machine(blank() => blank(),16) forbids Some(empty());
+
+/// The machine at a loop head. Dead locations start unreadable.
+pub fn head_machine(t: &mut Terms, m: &Model, at: Layout, head: i64) -> Option<Machine> uses alloc
+    ensures match result { Some(state) => state.frame == at.frame && at.frame > 0, None => true, };
+example head_machine(blank() => blank(),unnamed(),Layout { frame:0, slow:0, regular:0, mixed:0 },84) admits None;
+example head_machine(blank() => blank(),unnamed(),Layout { frame:0, slow:0, regular:0, mixed:0 },84) forbids Some(empty());
+
+/// One path between two cut points of a layout. End -1 is the return.
+#[derive(Copy)]
+pub struct Route { pub layout: Layout, pub start: i64, pub end: i64 }
+
+/// Append the claims for one path. None with a reason in the machine is
+/// a refusal of the final state.
+pub fn obligations(t: &mut Terms, m: &Model, s: &mut Machine, route: Route, claims: &mut Vec<usize>) -> Option<()> uses alloc
+    ensures match result { Some(_) => route.start == 0 || route.end == -1 || route.start == route.end, None => true, };
+example obligations(blank() => blank(),unnamed(),empty() => refused(),Route { layout:Layout { frame:0, slow:0, regular:0, mixed:0 }, start:84, end:85 },[] => []) admits None;
+example obligations(blank() => blank(),unnamed(),empty() => empty(),Route { layout:Layout { frame:0, slow:0, regular:0, mixed:0 }, start:84, end:85 },[] => []) forbids Some(());
+
+/// Whether every selector byte has been read.
+pub fn all_read(s: &Machine) -> bool
+    ensures result ==> s.reads.len() == 257;
+example all_read(empty()) admits false;
+example all_read(empty()) forbids true;

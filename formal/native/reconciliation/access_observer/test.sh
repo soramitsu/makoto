@@ -3,6 +3,7 @@
 # Repeat the memory requests, a modeled batch, the real caller and the
 # edits of both, and compare every answer with the Python analysis.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 if [ "$#" -lt 1 ]; then
     echo 'usage: test.sh Z3 [EXECUTABLE]' >&2
@@ -14,6 +15,7 @@ finished=
 trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 bin=${2:-$tmp/access_observer}
+case $bin in /*) ;; *) bin=$PWD/$bin ;; esac
 if [ "$#" = 1 ]; then
     sh "$here/../../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin" >&2
 fi

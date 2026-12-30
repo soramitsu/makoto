@@ -1,9 +1,11 @@
 #!/bin/sh
 # Replay recorded external ARM observations without any optional solvers.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
+finished=
+trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
     bin="$dir/isa_checks"
@@ -96,3 +98,27 @@ for edit in '.[5][0]=null' '.[5][14]="other"' '.[5][4]+=" unknown"' 'del(.[5][1]
     refuse access-report batch bad
 done
 echo 'Checked eight span verdicts, seventeen edit sites and both access report modes.'
+
+# The programs that read the linked image refuse any other file before
+# they start a solver. The modeled bodies are not that image.
+other() {
+    name=$1
+    shift
+    status=0
+    PATH_CONTROLS=false sh "$here/$name.sh" sh "$dir" "$@" >partial 2>err || status=$?
+    test "$status" = 1
+    test ! -s partial
+    grep -Fxq 'unrecognized chain image' err
+}
+mkdir proof
+other access combined
+other layout combined combined
+other handler combined
+other paths combined proof
+other paths combined made --cadical sh
+other regions "$dir" combined combined proof
+other regions "$dir" combined combined made --cadical sh
+other relocated "$dir" combined combined proof made "$dir"
+test ! -e made
+echo 'Checked that six programs refuse another image.'
+finished=yes

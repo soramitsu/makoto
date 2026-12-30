@@ -3,6 +3,7 @@
 # against the Z3 command line. Standard error passes through. Requests
 # must not wait in the program's output buffer, hence stdbuf.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 if [ "$#" -lt 2 ]; then
     echo 'usage: run.sh Z3 PROGRAM ARGS...' >&2
     exit 2

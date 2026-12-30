@@ -1,0 +1,93 @@
+use solver_terms::apply;
+use solver_terms::constant;
+use solver_terms::extract;
+use solver_terms::literal;
+use solver_terms::pair;
+use solver_terms::resize;
+use solver_terms::width;
+
+pub fn word(t: &mut Terms, value: u64, bits: usize) -> Option<usize> {
+    let a = literal(&mut t,value,bits)?;
+    Some(a)
+}
+
+pub fn against(t: &mut Terms, name: &[u8], a: usize, value: u64) -> Option<usize> {
+    if a == MISSING { return None; }
+    let bits = width(&t,a)?;
+    let b = word(&mut t,value,bits)?;
+    let r = pair(&mut t,&name,a,b)?;
+    Some(r)
+}
+
+fn fixed(t: &Terms, a: usize) -> bool {
+    let value = constant(&t,a);
+    let bits = match width(&t,a) { Some(n) => n, None => 0, };
+    value != None && bits > 0
+}
+
+pub fn equate(t: &mut Terms, a: usize, b: usize) -> Option<usize> {
+    if a == MISSING || b == MISSING { return None; }
+    if fixed(&t,b) && !fixed(&t,a) {
+        let r = pair(&mut t,b"=",b,a)?;
+        return Some(r);
+    }
+    let r = pair(&mut t,b"=",a,b)?;
+    Some(r)
+}
+
+pub fn flip(t: &mut Terms, a: usize) -> Option<usize> {
+    if a == MISSING { return None; }
+    let args = [a];
+    let r = apply(&mut t,b"not",&args,0,0)?;
+    Some(r)
+}
+
+pub fn lane(t: &mut Terms, a: usize, index: usize, bits: usize) -> Option<usize> {
+    if a == MISSING || bits == 0 || bits > 128 || index > 128 { return None; }
+    let low = index *% bits;
+    if low > 16384 { return None; }
+    let r = extract(&mut t,low+bits-1,low,a)?;
+    Some(r)
+}
+
+pub fn packed(t: &mut Terms, lanes: &[usize]) -> Option<usize> {
+    let n = lanes.len();
+    if n == 0 { return None; }
+    let mut joined = lanes[n-1];
+    for k in 1usize..n {
+        let r = pair(&mut t,b"concat",joined,lanes[n-1-k])?;
+        joined = r;
+    }
+    Some(joined)
+}
+
+pub fn every(t: &mut Terms, claims: &[usize]) -> Option<usize> {
+    if claims.len() == 0 { return None; }
+    let r = apply(&mut t,b"and",&claims,0,0)?;
+    Some(r)
+}
+
+pub fn wider(t: &mut Terms, name: &[u8], a: usize, b: usize, bits: usize) -> Option<usize> {
+    if a == MISSING || b == MISSING { return None; }
+    let x = resize(&mut t,a,bits)?;
+    let y = resize(&mut t,b,bits)?;
+    let r = pair(&mut t,&name,x,y)?;
+    Some(r)
+}
+
+pub fn keep(list: &mut Vec<usize>, value: usize) -> Option<()> {
+    let before = list.len();
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    if list.len() == 0 || list.len()-1 != before { return None; }
+    Some(())
+}
+
+pub fn copied(list: &[usize]) -> Option<Vec<usize>> {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..list.len()
+        invariant out.len() == i
+    { keep(&mut out,list[i])?; }
+    Some(out)
+}
