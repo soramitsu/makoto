@@ -43325,6 +43325,25 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   changed call levels, missing substitution checks, truncated Core and
   exhausted computation failed. [Ordered file replay](../formal/lean/audit/S1/DataCompoundFiles.lean)
   accepted one test receipt and rejected six changes.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostGrantedPublishProbe.lean" path/to/echo.json`.
+  [The grant check](../formal/lean/audit/S1/HostGrantedPublishRelease.lean)
+  matched 24 trace decisions for eight configurations at three scheduler
+  minima. Six changed entries and a finite cap were refused.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostProjectedEnsureProbe.lean" path/to/inputs`
+  with Core and Ukehi files for Pair, Fill, Crypto and Echo.
+  [The ordinary proof](../formal/lean/audit/S1/HostProjectedEnsurePackage.lean)
+  checked 11 declaration rows, three returns and three resource limits.
+  Four Echo declaration rows used the separate parent route.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataEquationProbe.lean"`.
+  [Both equation directions](../formal/lean/audit/S1/DataEquationPackage.lean)
+  passed for a recursive predicate and a two-call integer expression.
+  Four changed arguments or operands and eight short bounds failed.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataEquationWindowsProbe.lean" path/to/inputs`
+  on the 15 Windows Core files.
+  [The direct check](../formal/lean/audit/S1/DataEquationGenerated.lean)
+  closes 79 of 847 public claims without receipt inputs and retains
+  768 original positions and Echo task 10. The full release check
+  continues to replay all 847 receipts per target.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43364,8 +43383,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 44,524 declarations and 8,061 named conclusions
-in 2,776 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 44,901 declarations and 8,143 named conclusions
+in 2,811 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

@@ -6960,6 +6960,33 @@ the existing arithmetic evidence on identical rows when both routes
 succeed. Its goal and base digests are inputs. The test files do not
 establish the identities of a release.
 
+[Automatic publication](HostGrantedPublishRelease.lean) derives the
+six startup observations from an accepted Echo handoff. Entry shape,
+depth, frame types, the two grant answers and the cap field suffice.
+[The scheduler result](HostGrantedPublishFair.lean) carries the direct
+account on the same original tables as the fair continuation, without
+a supplied startup trace.
+
+[Postcondition reads](HostProjectedEnsurePackage.lean) now use the
+entry arguments, the result and the returned versions of exclusive
+arguments. The ordinary checker connects the generated declaration
+rows to reached returns and resource limits. For the admitted
+clause grammar and nonslice results a successful call satisfies the
+postconditions, with sufficient budget thresholds for total bodies.
+For Echo's parent the [observer result](HostProjectedEnsureObserver.lean)
+establishes declaration correspondence separately.
+
+[Symbolic specification calls](DataEquationApply.lean) expand using
+the original parameter slots and actual arguments. Agreements between
+values and between predicates use separate renderings. The
+[checker](DataEquationPackage.lean) accepts a common expansion on
+either side of an equation, or a hypothesis yielding the same formula.
+[The host generator](DataEquationGenerated.lean) proves that the
+remaining positions suffice exactly for all its public claims. It
+retains every scheduler duty. [Receipt replay](DataEquationEvidence.lean)
+still binds the original bytes and statement at each position, also
+when the source check succeeds independently.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks
