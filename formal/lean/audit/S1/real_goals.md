@@ -5512,6 +5512,18 @@ Each replay checks its own evidence. The plan and rows are
 regenerated from the shared Core. The pairing probe checks the
 ordered public fields and is separate from the two replays.
 
+[The latest callback path](HostMixedShutdownWorkerLatest.lean)
+charges twenty-three ticks at each lock. [The clock comparison](HostMixedShutdownWorkerAllClocks.lean)
+proves every earlier callback sees the same host replies, data and
+control flow up to the increment. After `l` locks each possible
+arrival differs from the latest one only by a clock offset between
+zero and `2*l`.
+
+[The reduced test](HostMixedShutdownWorkerSingle.lean) therefore
+requires one route and at most `2*l+1` terminal times. It still
+requires successful returns or notifications for every unsigned
+counter result.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

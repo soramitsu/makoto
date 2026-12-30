@@ -1,4 +1,4 @@
-import HostMixedShutdownWorkerArrivals
+import HostMixedShutdownWorkerSingle
 import HostMixedShutdownWorkerFork
 import HostMixedShutdownPublicationBudget
 import HostTaskRoundWorkerCut
@@ -54,7 +54,15 @@ private def trial (p : Schema.Program) (capped : Bool) (status : Int) (locks : N
   let some rows := Workers.arrivals p b locks w | bad "worker routes"
   unless rows.length == 3^locks do bad "clock combinations"
   if (Workers.arrivals p b (locks-1) w).isSome then bad "insufficient lock budget"
+  let some (last,total) := Early.longest p b locks w | bad "latest route"
+  unless total == locks do bad "wrong number of locks"
+  if (Early.longest p b (locks-1) w).isSome then bad "short latest route"
+  let times := rows.map (·.after.ticks)
+  for offset in List.range (2*locks+1) do
+    unless times.contains (last.after.ticks - offset) do bad "missing callback time"
   for e in rows do
+    unless e.after.ticks ≤ last.after.ticks && last.after.ticks ≤ e.after.ticks + 2*locks do
+      bad "extra callback time"
     for old in ([0,2^64-1] : List Int) do
       let after := e.k 35 (EchoCounter.word old)
       if capped then
@@ -90,4 +98,4 @@ def main (files : List String) : IO Unit := do
     for status in ([1,2] : List Int) do
       trial p capped status 1
     trial p capped 1 2
-  IO.println "Echo checked six grants, twelve callbacks and sixty retirements across one and two locks."
+  IO.println "Echo checked six grants, twelve callbacks and sixty retirements and all latest-route times."
