@@ -1,0 +1,173 @@
+use solver_terms::terms;
+use solver_terms::size;
+use solver_terms::unseen;
+use solver_terms::definition;
+use solver_terms::reference;
+use solver_terms::constant;
+use solver_terms::is;
+use solver_terms::pair;
+use solver_terms::substitute;
+use solver_text::read_term;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+
+pub fn session() -> Session {
+    Session { terms:terms(), sent:vec_new(), simple:vec_new(), requests:0 }
+}
+
+// One reply ends with the line that closes its last parenthesis.
+fn receive() -> Option<Vec<u8>> uses alloc,io {
+    let mut text: Vec<u8> = vec_new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut some = false;
+    for fuel in 0usize..1073741824 {
+        let b = read_byte()?;
+        let room = vec_try_reserve(&mut text,1);
+        if !room { return None; }
+        vec_push(&mut text,b);
+        if b == 34 { quoted = !quoted; }
+        else if !quoted && b == 40 { if depth < usize::MAX { depth = depth+1; } }
+        else if !quoted && b == 41 { if depth == 0 { return None; } depth = depth-1; }
+        if b == 10 && some && depth == 0 && !quoted { return Some(text); }
+        if b != 10 { some = true; }
+    }
+    None
+}
+
+// Add zeros up to a length.
+fn extend(list: &mut Vec<usize>, length: usize) -> Option<()> uses alloc {
+    let start = list.len();
+    if start >= length { return Some(()); }
+    for i in start..length {
+        let room = vec_try_reserve(&mut list,1);
+        if !room { return None; }
+        vec_push(&mut list,0);
+    }
+    Some(())
+}
+
+// Declare and define everything below the roots that is new.
+fn publish(s: &mut Session, out: &mut Writer, roots: &[usize]) -> Option<()> uses alloc {
+    let order = unseen(&mut s.terms,&roots,&s.sent)?;
+    let n = size(&s.terms);
+    extend(&mut s.sent,n)?;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let a = order[i];
+        let text = definition(&s.terms,a)?;
+        put(&mut out,&text);
+        if a >= s.sent.len() { return None; }
+        s.sent[a] = 1;
+    }
+    Some(())
+}
+
+fn request(s: &mut Session, text: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    // The printer would otherwise merge nested associative operators.
+    if s.requests == 0 { print_bytes(b"(reset)\n(set-option :pp.flat_assoc false)\n"); }
+    print_bytes(&text);
+    println();
+    if s.requests == usize::MAX { return None; }
+    s.requests = s.requests+1;
+    let reply = receive()?;
+    if reply.len() >= 6 && equal(&reply[0..6],b"(error") {
+        eprint_bytes(&reply);
+        return None;
+    }
+    Some(reply)
+}
+
+pub fn solver_version(s: &mut Session) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"(get-info :version)");
+    let text = finish(out)?;
+    let reply = request(&mut s,&text)?;
+    let start = find(&reply,b"\"",0);
+    if start >= reply.len() { return None; }
+    let end = find(&reply,b"\"",start+1);
+    if end <= start+1 || end >= reply.len() { return None; }
+    let version = std::bytes::copy(&reply[start+1..end])?;
+    if version.len() == 0 { return None; }
+    Some(version)
+}
+
+pub fn simplify(s: &mut Session, a: usize) -> Option<usize> {
+    let before = size(&s.terms);
+    if a >= before { return None; }
+    extend(&mut s.simple,before)?;
+    if a >= s.simple.len() { return None; }
+    if is(&s.terms,a,b"literal") || is(&s.terms,a,b"input") { return Some(a); }
+    if s.simple[a] != 0 {
+        let known = s.simple[a]-1;
+        if known >= s.simple.len() { return None; }
+        return Some(known);
+    }
+    let mut out = writer();
+    let roots = [a];
+    publish(&mut s,&mut out,&roots)?;
+    let key = reference(&s.terms,a)?;
+    put(&mut out,b"(simplify ");
+    put(&mut out,&key);
+    put(&mut out,b")");
+    let text = finish(out)?;
+    let reply = request(&mut s,&text)?;
+    let r = read_term(&mut s.terms,&reply,true)?;
+    let n = size(&s.terms);
+    extend(&mut s.simple,n)?;
+    if r == usize::MAX || a >= s.simple.len() { return None; }
+    s.simple[a] = r+1;
+    if r >= s.simple.len() { return None; }
+    s.simple[r] = r+1;
+    if a >= s.simple.len() || r >= s.simple.len() { return None; }
+    Some(r)
+}
+
+pub fn settle(s: &mut Session, a: usize, from: &[usize], to: &[usize]) -> Option<usize> {
+    if from.len() != to.len() { return None; }
+    let b = substitute(&mut s.terms,a,&from,&to)?;
+    let r = simplify(&mut s,b)?;
+    Some(r)
+}
+
+pub fn decide(s: &mut Session, claims: &[usize], timeout: u64) -> Option<u8> {
+    if claims.len() == 0 { return None; }
+    let mut out = writer();
+    publish(&mut s,&mut out,&claims)?;
+    put(&mut out,b"(set-option :timeout ");
+    number(&mut out,timeout);
+    put(&mut out,b")\n(push)\n");
+    for i in 0usize..claims.len() {
+        let key = reference(&s.terms,claims[i])?;
+        put(&mut out,b"(assert ");
+        put(&mut out,&key);
+        put(&mut out,b")\n");
+    }
+    put(&mut out,b"(check-sat-using qfbv)\n(pop)");
+    let text = finish(out)?;
+    let reply = request(&mut s,&text)?;
+    if equal(&reply,b"unsat\n") { return Some(0); }
+    if equal(&reply,b"sat\n") { return Some(1); }
+    if equal(&reply,b"unknown\n") { return Some(2); }
+    None
+}
+
+pub fn holds(s: &mut Session, a: usize) -> Option<bool> {
+    let r = simplify(&mut s,a)?;
+    if !is(&s.terms,r,b"literal") { return Some(false); }
+    let value = constant(&s.terms,r)?;
+    Some(value[0] == 1)
+}
+
+pub fn distance(s: &mut Session, a: usize, b: usize) -> Option<Gap> {
+    let gap = pair(&mut s.terms,b"bvsub",a,b)?;
+    let r = simplify(&mut s,gap)?;
+    if !is(&s.terms,r,b"literal") { return Some(Gap { known:false, value:0 }); }
+    let value = constant(&s.terms,r)?;
+    Some(Gap { known:true, value:value[0] as% i64 })
+}
