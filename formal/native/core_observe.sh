@@ -150,7 +150,7 @@ case $1 in
         i=0
         while [ "$i" -lt "$count" ]; do
             jq -r --argjson i "$i" '.[$i][1]|map(if .<0 or .>255 then error("byte") else . end)|
-                map([./16|floor,.%16]|map("0123456789abcdef"[.:.+1])|join(""))|join("")' "$jobs/cases" |
+                map([(./16|floor),.%16]|map("0123456789abcdef"[.:.+1])|join(""))|join("")' "$jobs/cases" |
                 xxd -r -p >"$work/code"
             i=$((i+1))
             observe initializer "[$id]" "$at" "$work/code" >"$work/one"

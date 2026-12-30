@@ -82,7 +82,7 @@ set --
 if [ -n "$replay" ]; then set -- --replay "$replay"; fi
 (
     cd "$root"
-    "$py" -IB "$native/core_verify.py" --core "$core" --object "$image" --output "$job/core-proofs" "$@"
+    bash "$native/core_verify.sh" --core "$core" --object "$image" --output "$job/core-proofs" "$@"
     sh "$native/utf8_core.sh" "$core" --output "$job/utf8-block"
     sh "$root/formal/lean/audit/check_norito_crc16.sh" --package "$package"
 ) >"$job/native-checks.log" 2>&1

@@ -62,7 +62,7 @@ benchmark program and prerequisite proofs to the three stages. It checks
 the compiled modules and publishes a report for each stage. The
 [driver](../prepared_seal.sh) supplies the files and templates. The
 [projection driver](project.sh) compares the original and changed entries
-using the [ARM interpreter](../../core_verify.py) for the 40-byte
+using the [ARM interpreter](../../core_observe.sh) for the 40-byte
 initializer and [frame observer](../../frame_trace) for the callee refusal.
 The [replay driver](replay.sh) resolves the transitive imports, compiles
 the Lean modules, checks the retained and regenerated SAT evidence, and

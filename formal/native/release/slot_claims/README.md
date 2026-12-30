@@ -106,7 +106,7 @@ controls reject substituted archives without requiring the signed files.
 
 The [entry selector](../slot_stack/src/scalar.mkt) checks the requested
 names against the retained Core ranges and proposes indirect store PCs
-from the linked instructions. The [symbolic interpreter](../../core_verify.py)
+from the linked instructions. The [symbolic interpreter](../../core_observe.sh)
 supplies independent visits, guards and writes. The [scalar renderer](src/scalar.mkt)
 requires a finite return, one capacity variable across the observed
 stores and a matching static indirect store for each recorded site.

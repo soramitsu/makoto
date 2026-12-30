@@ -25,15 +25,16 @@ MAKOTO_IMAGE_READER=${MAKOTO_IMAGE_READER:-$(build_reader image)}
 MAKOTO_NATIVE_ENTRIES=${MAKOTO_NATIVE_ENTRIES:-$(build_reader saniwa/native_entries)}
 MAKOTO_PORTABLE_GOALS=${MAKOTO_PORTABLE_GOALS:-$(build_reader portable_goals)}
 MAKOTO_EVIDENCE_BUNDLE=${MAKOTO_EVIDENCE_BUNDLE:-$(build_reader saniwa/evidence_bundle)}
+MAKOTO_CORE_OBSERVER=${MAKOTO_CORE_OBSERVER:-$(build_reader core_observer)}
 export MAKOTO_IMAGE_READER MAKOTO_NATIVE_ENTRIES MAKOTO_PORTABLE_GOALS MAKOTO_EVIDENCE_BUNDLE
+export MAKOTO_CORE_OBSERVER
 "$MAKOTO_IMAGE_READER" ranges image core >./ranges
 "$MAKOTO_IMAGE_READER" index image >./index
 "$MAKOTO_NATIVE_ENTRIES" adapter >./adapter
 "$checks" prepare core image >./jobs
 count=0
 while read -r label; do
-    MACHO_IMAGE=$MAKOTO_IMAGE_READER "${PYTHON:-python3}" -IB "$here/../core_verify.py" \
-        --observe-terms "$label.dylib" core "$label.ids" >"$label.terms"
+    sh "$here/../core_observe.sh" terms "$label.dylib" core "$label.ids" >"$label.terms"
     (( count += 1 ))
 done <./jobs
 "$checks" module checks >ScalarCounterexamples.lean

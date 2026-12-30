@@ -50,6 +50,12 @@ jq -e -s '.[0] as $a | .[1] as $b | .[2] as $c |
   ($a["formal/native/encoder_frames/src/main.mkt"] != null) and
   ($a["formal/native/encoder_preflight/src/main.mkt"] != null) and
   ($a["formal/native/core_model/src/core_source.mkt"] != null) and
+  ($a["formal/native/core_equivalence/src/main.mkt"] != null) and
+  ($a["formal/native/core_observer/src/main.mkt"] != null) and
+  ($a["formal/native/core_verify.sh"] != null) and
+  ($a["formal/native/core_observe.sh"] != null) and
+  ($a["formal/native/core_mutations.sh"] != null) and
+  ($a["formal/native/core_entries.json"] != null) and
   ($a["formal/native/utf8_machine/src/scalar.mkt"] != null) and
   ($a["formal/native/utf8_machine/src/lanes.mkt"] != null) and
   ($a["formal/native/utf8_machine/selection.json"] != null) and

@@ -28,5 +28,5 @@ while read -r name id _ start stop; do
         "$claims" --change "$jobs/$id.code" >"$jobs/$id.changed"
     fi
 done <"$jobs/plan"
-"${PYTHON:-python3}" -IB "$native/core_verify.py" --observe-scalars "$mode" \
+sh "$native/core_observe.sh" scalars "$mode" \
     "$jobs/image" "$jobs/core" "$jobs/rows" "$jobs"

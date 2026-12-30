@@ -20,8 +20,8 @@ The container and memory groups send the selected bytes to independent
 native interpreters. Every container control must first lift the original.
 The domain controls also check the specific reason for each rejection.
 
-Frame, progress and scalar controls use Python 3.12 for the independent
-[ARM and Core symbolic executions](../../core_verify.py). The interpreter
+Frame, progress and scalar controls use the independent
+[ARM and Core symbolic executions](../../core_observe.sh). The interpreter
 receives both images and the function ID. Makoto selects the assignments,
 step bounds, expected verdicts and term projections. Lean and leanchecker
 replay each witness before the driver publishes the frame receipt.

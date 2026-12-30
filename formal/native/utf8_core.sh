@@ -27,6 +27,7 @@ work=$(CDPATH='' cd -- "$work" && pwd -P)
 # shellcheck source=formal/native/release/literal_tools.sh
 . "$native/release/literal_tools.sh"
 paths=${MAKOTO_UTF8_PATHS:-$(literal_build release/utf8_paths)}
+observer=${MAKOTO_CORE_OBSERVER:-$(literal_build core_observer)}
 MAKOTO_RUP_CHECK=${MAKOTO_RUP_CHECK:-$(literal_build rup_check)}
 export MAKOTO_RUP_CHECK
 cp -- "$core" "$work/core"
@@ -34,7 +35,7 @@ jq empty "$work/core"
 if [ -z "$out" ]; then out=$work/proof; fi
 mkdir -p -- "$out"
 out=$(CDPATH='' cd -- "$out" && pwd -P)
-"${PYTHON:-python3}" -IB "$native/utf8.py" "$work/core" >"$work/block"
+"$observer" block "$work/core" >"$work/block"
 "$paths" lanes "$work/block" "$native/core_axioms.lean.inc" >"$out/Utf8SourceBlock.lean"
 (cd "$formal" && lake build --wfail Makoto.Utf8Pairs)
 library=$(CDPATH='' cd -- "$formal" && pwd -P)/.lake/build/lib/lean

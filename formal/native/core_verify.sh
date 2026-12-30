@@ -56,10 +56,11 @@ check_one() {
             export MAKOTO_CORE_REPLAY_DIR=$archive/$module
             unset MAKOTO_CORE_CADICAL
         fi
-        cd "$formal"
+        # The || below turns errexit off in here, so each step has to stop.
+        cd "$formal" || exit 1
         lean -j1 "-Dsat.solver=$here/core_lrat.sh" -DwarningAsError=true -R "$dest" \
-            -o "$dest/$module.olean" "$dest/$module.lean"
-        leanchecker "$module"
+            -o "$dest/$module.olean" "$dest/$module.lean" || exit 1
+        leanchecker "$module" || exit 1
     ) || exit 1
     set -- null null
     if [ "$allow" = true ]; then
@@ -209,7 +210,8 @@ done
 jq -r '.[].id' "$work/selected" >"$work/jobs"
 xargs -P 3 -n 1 bash "$here/core_verify.sh" --check-one "$work" "$dest" "$archive" <"$work/jobs" || exit 1
 while read -r id; do cat "$work/$id.row"; done <"$work/jobs" >"$work/results"
-final=proofs-${stage##*.staging-}
+# Readers of the report accept only lower case in this name.
+final=proofs-$(printf '%s' "${stage##*.staging-}" | tr '[:upper:]' '[:lower:]')
 jq -s --arg image "$image_hash" --arg core "$core_hash" --arg folder "$final" '{image_sha256:$image,core_sha256:$core,
     domain:"all ABI-valid inputs satisfying the Core preconditions, plus every other normal Core return unless an entry specifies its domain",
     proof_directory:$folder,entries:.}' "$work/results" >"$work/core-results.json"
