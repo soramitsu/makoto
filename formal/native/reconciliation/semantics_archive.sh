@@ -131,7 +131,7 @@ decoder_parents() {
     joint "$packet" "$arm"
     mkdir "$work/base" "$work/dispatch" "$work/composed" "$work/tmp/decoder"
     # terminal_boot.py and dispatch_audit.py have no native replacement yet.
-    (cd "$here" && python3 -B -c '
+    (cd "$here" && "${PYTHON:-python3.12}" -OBS -c '
 import json, sys, dispatch_audit, terminal_boot
 from pathlib import Path
 packet, arm, model, out = map(Path, sys.argv[1:])

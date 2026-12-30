@@ -18,8 +18,8 @@ semantics_images pinned bodies MODEL SAIL FAILURE
 The three files are the uncompressed listings of the model, `sail.c` and
 `sail_failure.c`. `pinned` requires their recorded digests. `extracted` is
 for the reduced and edited listings that
-[semantics_bodies.py](../semantics_bodies.py) and
-[semantics_flags.py](../semantics_flags.py) build. The output is a JSON
+[semantics_bodies.sh](../semantics_bodies.sh) and
+[semantics_flags.sh](../semantics_flags.sh) build. The output is a JSON
 object with the Lean `source` and a `summary` of its symbols, cells,
 strings and functions.
 

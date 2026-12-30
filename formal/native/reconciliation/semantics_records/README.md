@@ -23,6 +23,8 @@ explains the unsatisfied premises of the earlier proofs.
 [The pinned cases](cases.json) include the original twenty flow and seven
 ABI controls, five proof edits, and issued and current driver identities
 for the body, threaded and flag reports. New runs record the current identities.
+The body and threaded reports have room for one digest. It covers the names and
+digests of all files that `current` lists for the driver.
 The archive path accepts an issued identity only after checking the active
 files. Both paths reconstruct all other fields.
 
