@@ -38207,6 +38207,7 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedPollingProbe HostMixedPollingAllProbe \
     HostTaskReplyProbe HostTaskReplyRepeatProbe \
     HostMixedPollingSendProbe HostMixedPollingCountProbe \
+    HostMixedPollingRecurringProbe \
     HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe \
     HostWorkerSharedFrameProbe HostWorkerSharedParserProbe; do
@@ -38355,6 +38356,14 @@ done
   All 27 short clocks failed. [The limit proof](../formal/lean/audit/S1/HostMixedPollingBoundary.lean)
   checks the comparison with the actual count. Shutdown and
   interleavings with active workers still need general proofs.
+* [Repeated polling](../formal/lean/audit/S1/HostMixedPollingRecurring.lean)
+  accounts for an earlier launch reply, the unsigned count and
+  the slots available to the next launch. The parent probe checked
+  24 launches, 16 refusals and eight retries. At a reached positive
+  limit [the exit](../formal/lean/audit/S1/HostMixedPollingExit.lean)
+  spends seven ticks before the close call. Its arguments require
+  the checked call site and an available result slot. The close,
+  worker wait and arbitrary schedules remain open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38394,8 +38403,8 @@ done
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 12,193 declarations and 3,064 named conclusions
-in 966 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 12,259 declarations and 3,085 named conclusions
+in 975 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

@@ -65,12 +65,23 @@ theorem quiet (base : Frame p f a) (live : Local p f s fd cap)
   cases finish
   exact Listener.Configured.Discovery.one step silent (by assumption)
 
-theorem beginLoop (base : Frame p f a) (live : Local p f s fd cap)
+theorem silentPrefix {i : Nat} {q v : Mutex.Start}
+    (first : Lead p b f [i] q v)
+    (off : HostReserve.VC.atTop Raw.machine (Machine.marked p) q.ctrl.live.stack = false)
+    (xs : List Nat) :
+    Listener.Positive.steps b p f (i::xs) q = Listener.Positive.steps b p f xs v := by
+  have hit : runPathAt b p f [i] q = some v := first.replay []
+  simp only [Listener.Positive.steps,off,hit,Bool.not_false,guard,if_true,
+    Option.bind_eq_bind,Option.bind_some,Option.pure_def]
+
+theorem beginSteps (base : Frame p f a) (live : Local p f s fd cap)
     (loop : Raw.Retry.listener body = some l)
     (paid : n < b.steps) (fresh : Bool)
     (ordinary : sharedCopy (Mutex.movedTo a (cursor l.body 0 (spine body l) (n+1)) s) = false) :
     Lead p b f [32,0,32] (Mutex.movedTo a (loopAt body l fresh n) s)
-      (Mutex.movedTo a (cursor l.body 0 (spine body l) (n+1)) s) := by
+      (Mutex.movedTo a (cursor l.body 0 (spine body l) (n+1)) s) ∧
+    ∀ xs, Listener.Positive.steps b p f (32::0::32::xs) (Mutex.movedTo a (loopAt body l fresh n) s) =
+      Listener.Positive.steps b p f xs (Mutex.movedTo a (cursor l.body 0 (spine body l) (n+1)) s) := by
   unfold Raw.Retry.listener at loop
   split at loop <;> try contradiction
   rename_i block limit loc seen
@@ -94,8 +105,20 @@ theorem beginLoop (base : Frame p f a) (live : Local p f s fd cap)
     refine quiet (ad := {condition := true}) base live rfl rfl rfl rfl ?_ rfl rfl ?_
     · rfl
     · exact ordinary
-  exact first.append (middle.append last)
+  refine ⟨first.append (middle.append last),fun xs => ?_⟩
+  exact (silentPrefix first rfl _).trans
+    ((silentPrefix middle rfl _).trans (silentPrefix last rfl xs))
 
+theorem beginLoop (base : Frame p f a) (live : Local p f s fd cap)
+    (loop : Raw.Retry.listener body = some l)
+    (paid : n < b.steps) (fresh : Bool)
+    (ordinary : sharedCopy (Mutex.movedTo a (cursor l.body 0 (spine body l) (n+1)) s) = false) :
+    Lead p b f [32,0,32] (Mutex.movedTo a (loopAt body l fresh n) s)
+      (Mutex.movedTo a (cursor l.body 0 (spine body l) (n+1)) s) :=
+  (beginSteps base live loop paid fresh ordinary).1
+
+#print axioms silentPrefix
+#print axioms beginSteps
 #print axioms quiet
 #print axioms beginLoop
 end Polling

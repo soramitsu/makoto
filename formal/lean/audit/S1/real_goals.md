@@ -5124,9 +5124,18 @@ declined fork. An admitted accept advances the count up to the
 unsigned maximum. [The stop check](HostMixedPollingBoundary.lean)
 succeeds exactly at a positive limit no greater than that count.
 [The next send](HostMixedPollingSendCount.lean) uses the recorded
-free slots. The two shutdown paths through the atomic poll are
-tested instances. A proof for the remaining shutdown instructions
-and live workers is still needed.
+free slots. [The recurring round](HostMixedPollingRecurring.lean)
+runs the parent dispatch again with an earlier launch reply in
+the frame. A retry keeps the count and a successful accept reaches
+the next fork. [The two replies](HostMixedPollingTraceCount.lean)
+from the first launch supply the corresponding states even after
+a finite retry prefix.
+
+At a reached positive limit [the exit](HostMixedPollingExit.lean)
+takes seven ticks to get to the close call. [Its arguments](HostMixedPollingReadyClose.lean)
+come from that frame, assuming a writable result slot and the
+checked close site. The remaining close, wait and worker
+interleavings still require proofs.
 
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
