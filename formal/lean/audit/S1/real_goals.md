@@ -6181,6 +6181,21 @@ clock updates and completed host effects. A conflicting sleep
 has a first position. [Windows safety](HostTypedClockPrefixWindows.lean)
 also keeps the service handoff distinct from an ordinary refusal.
 
+[Byte-level join replay](HostTypedForkVerify.lean) starts
+at the decoded entry and returns the actual worker and parent
+results. The hints supply only segment lengths and fuel.
+[Protected segments](HostTypedFloorFrame.lean) keep the handle
+in its activation across nested calls. On join, [the installed
+value](HostTypedRejoinInstall.lean) and the worker's retired
+owners come from the same execution. The worker uses the next
+input after the parent and [the parent resumes](HostTypedForkResume.lean)
+with the remaining input and global budget. Both cursors replay
+the return and the handle log. [The refusal checker](HostTypedDeclinedCheck.lean)
+covers the alternative arm from an active spawn site, including
+the task limit. This is a direct, single handle match and join
+with ordinary code before and after it. Echo takes a separate
+path through a result wrapper and detaches its worker.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

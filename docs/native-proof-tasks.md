@@ -39034,6 +39034,17 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   nested depth faults in unchanged Files, including precise
   site, ticks, time and logs. The controls included zero initial
   depth, truncated bytes and the first incompatible wake.
+* Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedRejoinProbe.lean" /tmp/windows-pair/inputs`.
+  [The entry probe](../formal/lean/audit/S1/HostTypedRejoinProbe.lean)
+  exercised 32 augmented Codec joins with 26 ordinary steps
+  after selection and 36 ticks in total. Half returned boxes.
+  The caller, worker and resumed caller read successive bytes.
+  Controls checked short budgets, changed messages and retirements.
+  Repeat with [HostTypedFloorProbe.lean](../formal/lean/audit/S1/HostTypedFloorProbe.lean)
+  for 12 nested segments, six reentries, six temporary writes
+  and 24 invalid cuts or slots. [HostTypedDeclinedProbe.lean](../formal/lean/audit/S1/HostTypedDeclinedProbe.lean)
+  checked 32 refusals including eight at task capacity. These
+  fixtures extend Codec. The Windows Echo service uses detach.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -39073,8 +39084,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 29,999 declarations and 5,757 named conclusions
-in 2,062 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 30,422 declarations and 5,843 named conclusions
+in 2,094 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
