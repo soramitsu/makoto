@@ -1,6 +1,6 @@
 import HostRegistryStacks
 
-/-! Check direct spawn targets once, including statements nested in
+/-! Check spawn targets and lock callbacks once, including statements nested in
     loop heads and switch arms. A target must have an actual body. -/
 namespace Makoto.S1.Cooperative.Network.Registry
 set_option autoImplicit false
@@ -18,7 +18,7 @@ def defined (p : Program) (i : Nat) := ((p.fns[i]?).bind Func.body).isSome
 def scan (p : Program) : Nat → Raw.Block → Bool
   | 0, _ => false
   | k+1, code => code.all fun stmt => match stmt.kind with
-    | .Spawn _ i _ => defined p i
+    | .Spawn _ i _ | .WithLock _ _ i _ => defined p i
     | .If _ yes no => scan p k yes && scan p k no
     | .Switch _ arms => arms.all fun arm => scan p k arm.body
     | .While head _ _ _ body _ => scan p k head && scan p k body

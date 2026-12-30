@@ -6017,6 +6017,40 @@ next scheduling attempt. The scheduler rejects this attempt exactly
 when another lock remains. A bodyless callee creates no callback
 frame, so the general bound is one-sided.
 
+The [registry scan](HostRegistryScan.lean) requires actual
+bodies for both spawn and lock targets. In particular a
+[lock call](HostLockTargets.lean) cannot silently fall through
+as an external primitive. [The exact stack theorem](HostLockTotal.lean)
+counts outstanding callback frames on every live trace of a
+checked entry. Each held cell accounts for one frame of the
+current task. All other tasks have zero unlock markers. The
+one-sided bound below still applies without the scan.
+
+[The control rule](DataStreamControl.lean) specializes
+conditional integers using facts from the regenerated branch
+or constructor path. It accepts a regular package when every
+question passes. For a checked finite optional-byte entry the
+[return proof](DataStreamReturn.lean) relates both executions
+and establishes eventual success on every stream.
+[Removing the EOF fallback](DataStreamCounterexample.lean)
+refutes the generated goals and the original package conclusion.
+
+[The Shared contract generator](HostFlowDynamicSharedSource.lean)
+derives the original promises and ownership partition from
+the generated goals for a checked public export. It retains
+the original preconditions and emits both branches of the match
+on the optional result. The logical image projects the payload.
+The ownership theorem tracks physical owners. This rule does
+not establish the identity of a production certificate.
+
+[The scalar receipt theorem](DataErasedCompoundRelease.lean)
+relates the original Core, prelude, Ofuda and ordered certificate
+bytes to the regenerated goals and Ranked.Correct. It checks
+each generated ID, class and statement digest. The recorded
+toolchain label remains an input. This checks neither a signature
+nor a rebuild. The scalar rule excludes examples, user types,
+constants, spec functions and unsupported operators.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

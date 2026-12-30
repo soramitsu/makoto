@@ -38917,6 +38917,31 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   Echo table. It checked 128 restored cells, 64 returns, 128 denied
   switches and 64 depth limits. Run
   `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostLockFrameProbe.lean" /tmp/s1-task/inputs/echo.json`.
+* [The callback scan probe](../formal/lean/audit/S1/HostLockTargetsProbe.lean)
+  scanned all 15 Windows programs. On the Echo table it accepted
+  four defined callback paths and rejected eight absent or external
+  targets at the top level, inside a branch and in both parts of
+  a loop. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostLockTargetsProbe.lean" /tmp/s1-task/inputs`.
+* [The conditional reader probe](../formal/lean/audit/S1/DataStreamControlProbe.lean)
+  exercised nested switches, early returns, EOF defaults and
+  budget cuts on both engines. It refused missing defaults,
+  a copy in the wrong arm and malformed bytes.
+  Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataStreamControlProbe.lean"`.
+* [The Shared contract probe](../formal/lean/audit/S1/HostFlowDynamicSharedProbe.lean)
+  checked six questions, 16 allocation paths and 48 cutoffs.
+  Six false contracts reopened exactly the expected branches.
+  It rejected 13 unsupported edits, one interface mutation
+  and two changed encodings. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicSharedProbe.lean"`.
+* [The compound release probe](../formal/lean/audit/S1/DataErasedCompoundReleaseProbe.lean)
+  checked two synthetic ledgers with three direct receipts and
+  two inferred laws each, rejecting 13 mutations. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataErasedCompoundReleaseProbe.lean"`.
+  Repeat with `--staged /tmp/windows-pair formal/lean/Makoto/Prelude.lean`
+  after paired replay. The two Windows builds of gate and files
+  matched 48 file identities. All four correctly failed the full
+  scalar route because those packages also have examples.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38956,8 +38981,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 27,728 declarations and 5,443 named conclusions
-in 1,946 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 28,754 declarations and 5,504 named conclusions
+in 1,970 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
