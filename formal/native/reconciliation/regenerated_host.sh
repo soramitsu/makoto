@@ -39,9 +39,7 @@ projection_witnesses() {
     module BranchCode branch_programs witness "$work/tmp/w-programs"
     module BranchProfileCode profiled_branches profile "$work/tmp/w-profile_paths"
     module BranchProfileGateCode profiled_branches guard "$work/tmp/w-profile_guards"
-    proof_call "$work/tmp/runtime" register_tables runtime "$work/tmp/w-registers"
-    proof_call "$work/tmp/reply" register_paths verify "$here/register_paths/library.json" "$work/tmp/runtime"
-    module RegisterTables register_tables witness "$work/tmp/w-registers" "$work/tmp/w-context"
+    projection_script "$work/tmp/lean/RegisterTables" witness "$work/tmp/w-registers" "$work/tmp/w-context"
     module BranchObservations branch_readback witness "$work/tmp/w-observed"
     jq -acS . "$work/tmp/fixed" >"$2"
     for path in "$work"/tmp/lean/*; do
@@ -203,39 +201,28 @@ projection_profiles() {
     proof_call "$4" profiled_branches combine "$work/tmp/views"
 }
 
-# projection_registers MODEL SPANS ROOT LIBRARY OUTPUT
-# Run the path checker once for each function group that a control needs.
-# Null stands for its refusal. Any other failure ends the run.
-projection_registers() {
-    projection_arm new "$3" src/impdefs.sail "$work/tmp/impdefs"
-    proof_call "$work/tmp/parts" register_tables parts "$work/new/base" "$work/tmp/impdefs" "$1" "$2"
-    proof_call "$work/tmp/modes" register_tables modes "$work/tmp/parts"
-    proof_reader register_paths
-    paths=$reader
-    echo '[]' >"$work/tmp/answers"
-    i=0
-    while [ "$i" -lt "$(jq length "$work/tmp/modes")" ]; do
-        jq -ac ".[$i][1]" "$work/tmp/modes" >"$work/tmp/mode"
-        code=0
-        "$paths" "$(jq -r ".[$i][0]" "$work/tmp/modes")" "$here/register_paths/modes.json" "$work/tmp/mode" \
-            >"$work/tmp/answer" 2>"$work/tmp/refusal" || code=$?
-        if [ "$code" != 0 ]; then
-            if [ "$code" != 1 ] || ! grep -Fxq 'invalid Arm register path' "$work/tmp/refusal"; then
-                proof_die 'the register path checker failed'
-            fi
-            echo null >"$work/tmp/answer"
-        fi
-        jq -ac --slurpfile v "$work/tmp/answer" '. + $v' "$work/tmp/answers" >"$work/tmp/next"
-        mv "$work/tmp/next" "$work/tmp/answers"
-        i=$((i + 1))
+# projection_script OUTPUT MODE FILE... runs the register script with the
+# readers that this run has already built.
+projection_script() {
+    script_output=$1
+    shift
+    for script_reader in compiler_views register_tables register_paths; do
+        proof_reader "$script_reader"
+        case $reader in /*) ;; *) reader=$PWD/$reader ;; esac
+        [ -x "$work/readers/$script_reader" ] || ln -s "$reader" "$work/readers/$script_reader"
     done
+    PROOF_READERS=$work/readers sh "$here/register_projection.sh" "$@" >"$script_output" || exit 1
+}
+
+# projection_registers MODEL ROOT LIBRARY OUTPUT
+projection_registers() {
+    projection_arm new "$2" src/impdefs.sail "$work/tmp/impdefs"
+    mkdir "$work/tmp/library"
     for name in sail.c sail_failure.c sail.h; do
-        projection_file "$work/tmp/$name" "$4/$name" 1048576 \
+        projection_file "$work/tmp/library/$name" "$3/$name" 1048576 \
             "$(jq -er --arg k "$name" '.inputs[$k]' "$here/register_paths/library.json")"
     done
-    proof_call "$work/tmp/library" register_paths project "$here/register_paths/library.json" "$work/tmp/sail.c" \
-        "$work/tmp/sail_failure.c" "$work/tmp/sail.h"
-    proof_call "$5" register_tables project "$work/tmp/parts" "$work/tmp/answers" "$work/tmp/library"
+    projection_script "$4" project "$work/new/base" "$work/tmp/impdefs" "$1" "$work/tmp/library"
 }
 
 # projection_callbacks MODEL ROOT LIBRARY OUTPUT
@@ -294,7 +281,7 @@ projection_extract() {
     jq -ac '.[0]' "$work/tmp/pair" >"$work/r/profile_paths"
     jq -ac '.[1]' "$work/tmp/pair" >"$work/r/profile_guards"
     proof_call "$work/spans" compiler_views index "$current"
-    projection_registers "$current" "$work/spans" "$2" "$5" "$work/r/registers"
+    projection_registers "$current" "$2" "$5" "$work/r/registers"
     projection_callbacks "$current" "$2" "$5" "$work/r/callbacks"
     proof_call "$work/r/context" translation_tables context project "$work/new/base" "$current" "$work/spans"
     proof_call "$work/r/address" translation_tables flow project "$work/old/base" "$work/new/base" "$archive" "$current"
