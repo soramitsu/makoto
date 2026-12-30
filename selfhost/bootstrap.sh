@@ -74,7 +74,9 @@ esac
 # Never pass a partial translation to the host compiler.
 build_stage() {
     "$1" < "$work/input" > "$work/seed.c"
-    "${CC:-cc}" -std=c11 -O2 -Werror=return-type "$work/seed.c" -o "$work/makoto-seed"
+    # Keep seed.c for the generation checks and link from the release basename.
+    cp "$work/seed.c" "$work/program.c"
+    "${CC:-cc}" -std=c11 -O2 -Werror=return-type "$work/program.c" -o "$work/makoto-seed"
 }
 # A previous seed may still emit the old runtime. Use it to build the
 # current compiler once, then qualify two generations of the current emitter.
