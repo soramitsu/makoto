@@ -15,6 +15,14 @@ trap 'exit 1' HUP INT TERM
 
 # check NAME LIBRARY/MODULE...: link the named modules with
 # long-input/NAME.mkt and compare the output with standard input.
+flags=
+accept=
+capabilities='[capabilities]
+io = true
+alloc = true
+net = true
+time = true
+thread = true'
 check() {
     name=$1
     dir="$tmp/$name"
@@ -25,15 +33,20 @@ check() {
         cp "$libraries/${module%/*}/src/${module#*/}".*mkt "$dir/library/src/"
         modules="$modules${modules:+, }\"${module#*/}\""
     done
+    if [ -n "$accept" ]; then
+        cat "$here/long-input/accept.mkt" >> "$dir/library/src/aw_conn.mkt"
+        printf '%s\n' 'pub fn test_accept(lis: &socket::TcpListener) -> Option<Conn> uses net, time;' \
+            >> "$dir/library/src/aw_conn.spec.mkt"
+    fi
     printf '%s\n' '[package]' 'name = "library"' 'version = "0.1.0"' 'edition = "2027"' \
-        '[toolchain]' 'makoto = "0.2.0"' '[library]' "modules = [$modules]" > "$dir/library/Kamotsu.toml"
+        '[toolchain]' 'makoto = "0.2.0"' '[library]' "modules = [$modules]" \
+        "$capabilities" > "$dir/library/Kamotsu.toml"
     cp "$here/long-input/$name.mkt" "$dir/src/main.mkt"
     printf '%s\n' '[package]' "name = \"long_$name\"" 'version = "0.1.0"' 'edition = "2027"' \
-        '[toolchain]' 'makoto = "0.2.0"' '[capabilities]' 'io = true' 'alloc = true' \
-        '[dependencies]' 'library = { path = "library" }' > "$dir/Kamotsu.toml"
+        '[toolchain]' 'makoto = "0.2.0"' "$capabilities" '[dependencies]' 'library = { path = "library" }' > "$dir/Kamotsu.toml"
     "$package" source "$dir" > "$dir/input"
     "$seed" < "$dir/input" > "$dir/program.c"
-    "${CC:-cc}" -std=c11 -O1 -Werror=return-type "$dir/program.c" -o "$dir/program"
+    "${CC:-cc}" -std=c11 -O1 -Werror=return-type "$dir/program.c" $flags -o "$dir/program"
     cat > "$dir/expected"
     code=0
     ( ulimit -t 10; "$dir/program" < /dev/null > "$dir/actual" 2> "$dir/log" ) || code=$?
@@ -76,4 +89,18 @@ check protobuf prost/prost prost/prost_utf8 tonic/tn_status <<'OUT'
 truetruefalsefalsefalse
 46
 66668 75 75 37 52 46
+OUT
+
+# The server links OpenSSL. Its test uses one loopback connection.
+accept=1
+flags="-pthread $(pkg-config --cflags --libs openssl)"
+check actix_web tokio/deadline tokio/socket tokio/tls_names tokio/wait tokio/semaphore \
+    http1/h1_bytes http1/h1_head http1/h1_request http1/h1_fields http1/h1_framing \
+    http1/h1_chunked http1/h1_response http1/h1_target http1/h1_writer http1/h1_cors \
+    actix_web/aw_date actix_web/aw_route actix_web/aw_response actix_web/aw_config \
+    actix_web/aw_request actix_web/aw_server actix_web/aw_conn <<'OUT'
+HTTP/1.1 204 No Content|||HTTP/1.1 200 OK||content-length: 2||ok
+HTTP/1.1 304 Not Modified|||HTTP/1.1 200 OK||content-length: 2||ok
+HTTP/1.1 200 OK||transfer-encoding: chunked||0||HTTP/1.1 200 OK||content-length: 2||ok
+100
 OUT

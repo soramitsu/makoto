@@ -19,6 +19,8 @@ use h1_chunked::chunked_decode;
 use h1_writer::write_status_line;
 use h1_writer::finish_response;
 use h1_writer::write_chunk;
+use h1_writer::write_decimal;
+use h1_writer::write_field;
 use h1_writer::write_last_chunk;
 use h1_cors::CORS_PREFLIGHT_OK;
 use h1_cors::E_CORS_MISSING_ORIGIN;
@@ -802,6 +804,56 @@ fn encode(out: &mut [u8], d: &RequestData, resp: &Response, cfg: &Settings, kind
     e
 }
 
+/// Bodies longer than this are joined to the head in one operation. The writers of
+/// `h1_writer` copy byte by byte under an invariant over the whole buffer, which a build
+/// that checks invariants pays for with the square of the length.
+const COPY_MAX: usize = 1024;
+
+/// The head of a fixed-length response, up to and including the empty line. The body
+/// is left to the caller.
+fn encode_long_head(out: &mut [u8], d: &RequestData, resp: &Response, cfg: &Settings, kind: u8, keep: bool, date: &[u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (result >= 0 && result <= out.len())
+{
+    let p: i64 = encode_head(&mut out, &d, &resp, &cfg, kind, keep, &date);
+    if p < 0 {
+        return -1;
+    }
+    let mut digits: [u8; 20] = [0u8; 20];
+    let w: i64 = write_decimal(&mut digits, 0, resp.body.len() as u64);
+    if w <= 0 || w > 20 {
+        return -1;
+    }
+    let f: i64 = write_field(&mut out, p as usize, b"content-length", &digits[0..w as usize]);
+    if f < 0 {
+        return -1;
+    }
+    put(&mut out, f as usize, b"\r\n")
+}
+
+/// `head` followed by `body`, or `None` when memory runs out.
+fn joined(head: &[u8], body: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(v) => v@ == head@.concat(body@), None => true }
+{
+    if head.len() > SIZE_CAP || body.len() > SIZE_CAP {
+        return None;
+    }
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, head.len() + body.len());
+    if !ok {
+        return None;
+    }
+    vec_extend_from_slice(&mut v, &head);
+    // Already reserved, so this only restates the room that is left.
+    let room: bool = vec_try_reserve(&mut v, body.len());
+    if !room {
+        return None;
+    }
+    vec_extend_from_slice(&mut v, &body);
+    Some(v)
+}
+
 /// Whether the connection can stay open after answering `d` with `resp`.
 /// Skips a request body that is unread but already fully buffered.
 fn decide_keep(st: &mut State, d: &RequestData, resp: &Response, cfg: &Settings, kind: u8) -> bool
@@ -857,6 +909,34 @@ fn flush(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut Sta
     ok
 }
 
+/// Write the head in `out[0..len)` and then `body` as one piece.
+fn flush_long(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, len: usize, body: &[u8], cfg: &Settings) -> bool
+    uses alloc, net, time
+{
+    if len > st.out.len() {
+        st.broken = true;
+        st.closing = true;
+        return false;
+    }
+    let made: Option<Vec<u8>> = joined(&st.out[0..len], &body);
+    match made {
+        Some(v) => {
+            let now: u64 = clock_now(&mut st);
+            let dl: u64 = deadline::after(now, cfg.write_timeout_ms);
+            let ok: bool = sock_write(&io, &v, dl);
+            if !ok {
+                st.broken = true;
+                st.closing = true;
+            }
+            ok
+        }
+        None => {
+            st.closing = true;
+            false
+        }
+    }
+}
+
 /// Encode and write a fixed-length response.
 fn send(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, d: &RequestData, resp: &Response, cfg: &Settings, kind: u8) -> bool
     uses alloc, net, thread, time
@@ -875,14 +955,19 @@ fn send(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut Stat
         st.closing = true;
         return false;
     }
-    let grown: bool = fill(&mut st.out, need);
+    let blen: usize = resp.body.len();
+    let long: bool = blen > COPY_MAX && !resp.failed && !no_body(resp.status);
+    let room: usize = if long && need > blen { need - blen } else { need };
+    let grown: bool = fill(&mut st.out, room);
     if !grown {
         st.closing = true;
         return false;
     }
     let failed: bool = resp.failed;
     let mut end: i64 = -1;
-    if !failed {
+    if long {
+        end = encode_long_head(&mut st.out, &d, &resp, &cfg, kind, keep, &date);
+    } else if !failed {
         end = encode(&mut st.out, &d, &resp, &cfg, kind, keep, &date);
     }
     if end < 0 {
@@ -896,8 +981,11 @@ fn send(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut Stat
         return flush(&io, &mut st, len0, &cfg);
     }
     let mut len: usize = end as usize;
-    let blen: usize = resp.body.len();
-    if d.is_head() && len >= blen {
+    if long && !d.is_head() {
+        let sent: bool = flush_long(&io, &mut st, len, &resp.body, &cfg);
+        return sent;
+    }
+    if d.is_head() && !long && len >= blen {
         len = len - blen;
     }
     flush(&io, &mut st, len, &cfg)
