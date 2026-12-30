@@ -6703,6 +6703,35 @@ values and resource limits. The universal result ranges over
 allocation choices and all named inputs that meet the preconditions.
 The checker forgets bounds at returns.
 
+[The ownership rule](HostPayloadSettled.lean) starts at the task
+pool reached by the decoded entry. Each edge can now request a
+sequence of allocations, binds, clones, moves and drops. The
+checker executes those requests with the original allocation
+oracle and compares the new reference counts with the next pool.
+[Every path](HostPayloadHistory.lean) has a corresponding heap
+history. At return the rule requires a single remaining task,
+a handle-free result and permission to release each occupied
+cell. [Any order](HostPayloadSwept.lean) containing each root once
+retires the same owners. This is a projection at return. The
+policy relating scheduler steps to heap operations and the initial
+heap are inputs to the proof.
+
+[Bounded search](HostTypedSearchSource.lean) proposes recursive
+equations using the origin and unit vectors. A shared first
+coordinate supplies the decreasing rank. The proof checker
+[reads the proposal](HostTypedSearchTransport.lean) independently,
+reconstructs the claims and checks every cut. Matching the samples
+is insufficient. A nonlinear edit multiplies two inputs and
+changes the result at (1, 1, 0) while agreeing on all samples.
+
+[Dynamic lengths](HostProjectedLengthAll.lean) extend the index
+check to strict comparisons against the length of a whole array,
+vector or slice. Moves and loans carry those facts along with
+the owner. A [general transfer rule](HostProjectedLengthTracker.lean)
+separates progress of the projected machine from the particular
+bound analysis. Facts about subranges and nested dynamic rows
+still require separate proofs.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks

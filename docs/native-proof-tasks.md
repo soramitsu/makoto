@@ -43192,6 +43192,24 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   covered 128 paths. Six Core edits, three invalid indices, two
   contract violations, two byte edits and four invalid requests
   failed. General arithmetic and variable row lengths remain open.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostPayloadSweepProbe.lean" path/to/echo.json`
+  on the released Echo Core. The [changing heap check](../formal/lean/audit/S1/HostPayloadSettled.lean)
+  accepted the three setup denials and rejected opposite oracle
+  responses, missing permissions and an abandoned worker.
+  All 120 orders for five roots preserved both nested owners.
+  An omitted root left a live entry and a repeated drop failed.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedSearchProbe.lean"`.
+  The [search and replay checks](../formal/lean/audit/S1/HostTypedSearchControls.lean)
+  accepted 15, 11 and 15 claims with pivot bounds 4, 0 and 9.
+  Rejected stale, malformed, incomplete and false evidence,
+  including a nonlinear edit agreeing on every interpolation
+  sample. Search still needs admissible samples and a common rank.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostProjectedLengthProbe.lean"`.
+  The [length checker](../formal/lean/audit/S1/HostProjectedLengthAdmission.lean)
+  replayed 96 vector and slice paths. It refused five faulty
+  programs, five bad indices, an unsupported contract, two byte
+  edits and three short budgets. General arithmetic and bounds
+  relative to subranges remain open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43231,8 +43249,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 40,197 declarations and 7,410 named conclusions
-in 2,555 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 41,071 declarations and 7,529 named conclusions
+in 2,589 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
