@@ -5419,6 +5419,19 @@ no additional execution assumption for other observations. The
 test still quantifies over all caller inputs, oracles and budgets
 and requires readiness on granted paths.
 
+[The worker proof](HostMixedShutdownWorkerRun.lean) tracks each granted
+child along a joint replay, including steps that select a different
+task. [The first receive](HostMixedShutdownWorkerSent.lean) supplies
+the local proof for a nonpositive reply at the checked budget.
+The counter result can lead to return or notification.
+
+[The listener proof](HostMixedShutdownPassageGrantSource.lean) reduces
+readiness to worker duties at grant time and two accounting conditions.
+At a short load a worker must still be live or an early wake available.
+A worker cannot return silently during the two pending listener
+positions. These are hypotheses on executions, including the case
+where the worker receives a payload.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
