@@ -33,4 +33,4 @@ library() {
     done
     printf '%s passed %s unit tests in both modes and %s checked examples. Module count %s.\n' "$1" "$3" "$4" "$2"
 }
-library webauthn 3 0 85 f54411a62149d008aa325d9b2cb647725453af4f7a3e80903181296e59ab71d6
+library webauthn 3 0 85 1782aab440b7578e1b207110ae0b6f0fc0a1f36f912f5046de5bac15c604500d

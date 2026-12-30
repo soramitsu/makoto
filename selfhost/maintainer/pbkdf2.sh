@@ -37,7 +37,7 @@ copy_local() {
     cp -R "$1/src" "$2/"
     "$pkg" verify-tree "$2" "$3" > /dev/null
 }
-copy_local "$src" "$original/pbkdf2" dc9d7b3f825c60ea77a9f4e5fdcb4792b0f03694e7efb4105cfae7e52a694eec
+copy_local "$src" "$original/pbkdf2" ee5fc0c4967444e58832d27614d4694392c768b9d46dd58ebdf20f2ff2f86c57
 copy_local "$src/$probe" "$original/pbkdf2/$probe" 9c202872bc69c7c25335e20e4d0fbf6d5741ff9b41dc6e6518dce56faa75ac64
 for lib in hmac sha2; do
     [ ! -L "$catalog/$lib" ]
@@ -51,7 +51,7 @@ snapshot() {
     [ "$(cat "$out/$2.lock")" = "makoto-seed/1 sha256:$3" ]
     "$pkg" locked "$1" "$out/$2.lock" > "$out/$2.input"
 }
-snapshot "$original/pbkdf2" published 2a2ccaa74ad75a7d032f3d055fcb79251f855df1e4f5db5484e1afa3600679b9
+snapshot "$original/pbkdf2" published 37fb25fefcfaec6c709e0456dad2ac5582bf08719ac2cacd051c66c976456198
 code=0
 "$bin/makoto-seed" < "$out/published.input" > "$out/published.c" 2> "$out/published.log" || code=$?
 [ "$code" = 1 ]
@@ -68,8 +68,8 @@ done
 code=0
 "$pkg" locked "$fixture/pbkdf2" "$out/published.lock" > "$out/stale" 2> "$out/stale.log" || code=$?
 [ "$code" = 1 ] && [ ! -s "$out/stale" ] || exit 1
-snapshot "$fixture/pbkdf2" library b751f437aa62c3dbc9d38fedf7268cd018a433eaf27fb30af4ff852616b8f8cf
-snapshot "$fixture/pbkdf2/$probe" lengths ddeb594abdfaccc5369b13a0817249ce5ca4be7b5c0792f52255a4a0c6a099cb
+snapshot "$fixture/pbkdf2" library bf45eba6bb4385dd81ef35325150ea755fae5f0fd8374c81c024b2c946daa750
+snapshot "$fixture/pbkdf2/$probe" lengths c8962e6bff773de5d7b54f3db0ffc2a5f4d1c2fdea9d2929fad2d9c9b85e19cd
 [ "$(grep -c '^#\[test\]' "$out/library.input")" -eq 10 ]
 
 for mode in seed checked; do

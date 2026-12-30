@@ -29,7 +29,7 @@ locked() {
     cmp "$tmp/source" "$tmp/locked" || fail drift
     [ "$(grep -c '^#file ' "$tmp/locked")" -eq 26 ] || fail modules
     [ "$(grep -c '^#spec ' "$tmp/locked")" -eq 26 ] || fail specifications
-    [ "$(grep -c '^example ' "$tmp/locked")" -eq 482 ] || fail examples
+    [ "$(grep -c '^example ' "$tmp/locked")" -eq 490 ] || fail examples
     [ "$(grep -c '^#\[test\]' "$tmp/locked")" -eq 17 ] || fail tests
 }
 # Compare bytes, including all eighteen unused bytes in the route list
@@ -90,7 +90,7 @@ for tool in "$regular" "$checked"; do
     "$tmp/program" > "$tmp/actual" || fail "library test"
     cmp "$tmp/expected" "$tmp/actual" || fail "library output"
 done
-[ "$(grep -c '^m_bool admitted=1;' "$tmp/server.c")" -eq 482 ] || fail coverage
+[ "$(grep -c '^m_bool admitted=1;' "$tmp/server.c")" -eq 490 ] || fail coverage
 # A separate application uses only public APIs. Its explicit second
 # dependency causes the resolver to place HTTP/1 after Tokio.
 for sub in actix_web http1 tokio; do
@@ -162,4 +162,4 @@ for tool in "$regular" "$checked"; do
     out=$("$tmp/program") || fail "client run"
     [ "$out" = '10false009030true' ] || fail "client output $out"
 done
-echo 'Actix passed 26 locked modules, 17 offline tests, 482 checked examples and the connection client.'
+echo 'Actix passed 26 locked modules, 17 offline tests, 490 checked examples and the connection client.'

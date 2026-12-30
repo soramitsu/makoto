@@ -9,7 +9,7 @@ catalog=$4
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-ciborium.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-printf '%s\n' 'makoto-seed/1 sha256:066bb000e13b10b7fdb4a17a59ff4aec6506c31c223d16c95d085c824cd95102' > "$tmp/lock"
+printf '%s\n' 'makoto-seed/1 sha256:6cdedb482cd8866680ce31a557cd024ff41f4e4f6bb42254550698fe81dbe1be' > "$tmp/lock"
 "$package" locked "$catalog/ciborium" "$tmp/lock" > "$tmp/input"
 test "$(grep -c '^example ' "$tmp/input")" -eq 41
 for tool in "$seed" "$checked"; do
