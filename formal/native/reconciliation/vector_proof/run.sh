@@ -26,7 +26,9 @@ here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 header=${VECTOR_SOURCE:-$here/../../../../crates/makoto-cgen/benchmarks/reconciliation/blocked.h}
 z3=${Z3:-z3}
 dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
+# An early end must not look like success, even where sh reports status 0.
+finished=
+trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 
 # An environment variable names a finished build of each package.
@@ -76,6 +78,7 @@ if test -n "$swap"; then
     answer "$dir/checks" "$dir/code"
     cat "$dir/checks.json"
     echo
+    finished=yes
     exit 0
 fi
 
@@ -104,6 +107,7 @@ if test -n "$controls"; then
     answer "$dir/checks" "$dir/code"
     "$paths" check "$suite" "$dir/checks.json"
     echo
+    finished=yes
     exit 0
 fi
 
@@ -153,3 +157,4 @@ if test -n "$mutations"; then
 fi
 version=$("$z3" --version | sed -e 's/^Z3 version //' -e 's/ .*//')
 "$proof" report "$suite" "$dir/image" "$kind" "$dir/bodies" "$dir/checks.json" "$dir/rejected" "$version"
+finished=yes
