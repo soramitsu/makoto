@@ -50,3 +50,8 @@ source against the corresponding checked file before loading its object.
 `theorems ROOTS MODULES TARGETS` consumes three files with whitespace-separated
 Lean names. It emits the Lean assumption audit used after `leanchecker` has
 replayed the definitions and generated modules.
+Large lists of modules and conclusions each use groups of up to 768
+names. The generated audit concatenates each list in input order before
+checking it. Separate declaration names keep the two lists distinct
+even when their group boundaries coincide. This limits literal size
+in Lean's code generator without truncating the audit.

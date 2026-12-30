@@ -770,6 +770,21 @@ for count in 768 769 1536 1537; do
       END { if (loops != 1 || groups != want) exit 1 }
     ' want="$((count > 768 ? (count + 767) / 768 : 0))" source >actual
     cmp long actual
+    # Equal offsets in both lists must not shadow a declaration.
+    "$bin" theorems roots long long >source
+    awk '
+      /^private def s1Modules/ { refs = refs sep $3; sep=" ++ "; groups++ }
+      /^private def s1Modules/ || /^  for mod in #/ {
+        n = split($0, names, "`")
+        for (i=2;i<=n;i++) {
+          sub(/[], ].*/, "", names[i])
+          print names[i]
+        }
+      }
+      /^  for mod in / { loops++; if (groups && $0 != "  for mod in " refs " do") exit 1 }
+      END { if (loops != 1 || groups != want) exit 1 }
+    ' want="$((count > 768 ? (count + 767) / 768 : 0))" source >actual
+    cmp long actual
 done
 reject theorems empty selected targets
 reject theorems roots empty targets

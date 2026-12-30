@@ -73,7 +73,7 @@ fn plan(p: &Plan) -> Option<Vec<u8>> uses alloc {
 
 // A large literal inside run_cmd can exhaust Lean's code generator.
 // Keep each group in a separate declaration and check the concatenation.
-fn target_list(out: &mut Writer, text: &[u8], prefix: &[u8]) -> Option<Vec<u8>> uses alloc {
+fn name_list(out: &mut Writer, text: &[u8], prefix: &[u8], separator: &[u8], stem: &[u8]) -> Option<Vec<u8>> uses alloc {
     let mut group = writer();
     let mut refs = writer();
     let mut pos = 0usize;
@@ -86,12 +86,12 @@ fn target_list(out: &mut Writer, text: &[u8], prefix: &[u8]) -> Option<Vec<u8>> 
     {
         let s = match word(&text,pos) { Some(t) => t, None => { break; }, };
         if used == 768 {
-            emit_group(&mut out,&mut refs,&mut group,pos,staged)?;
+            emit_group(&mut out,&mut refs,&mut group,pos,staged,&stem)?;
             staged = true;
             used = 0;
             put(&mut group,b"#[");
         }
-        if used != 0 { put(&mut group,b",\n               "); }
+        if used != 0 { put(&mut group,&separator); }
         put(&mut group,&prefix);
         put(&mut group,&text[s.start..s.end]);
         pos = s.next;
@@ -101,19 +101,20 @@ fn target_list(out: &mut Writer, text: &[u8], prefix: &[u8]) -> Option<Vec<u8>> 
         put(&mut group,b"]");
         return finish(group);
     }
-    emit_group(&mut out,&mut refs,&mut group,pos,true)?;
+    emit_group(&mut out,&mut refs,&mut group,pos,true,&stem)?;
     finish(refs)
 }
 
-fn emit_group(out: &mut Writer, refs: &mut Writer, group: &mut Writer, end: usize, previous: bool) -> Option<()> uses alloc {
+fn emit_group(out: &mut Writer, refs: &mut Writer, group: &mut Writer, end: usize, previous: bool, stem: &[u8]) -> Option<()> uses alloc {
     let items = take(&mut group)?;
-    put(&mut out,b"private def s1Targets");
+    put(&mut out,b"private def ");
+    put(&mut out,&stem);
     number(&mut out,end as u64);
     put(&mut out,b" : Array Name := ");
     put(&mut out,&items);
     put(&mut out,b"]\n");
     if previous { put(&mut refs,b" ++ "); }
-    put(&mut refs,b"s1Targets");
+    put(&mut refs,&stem);
     number(&mut refs,end as u64);
     Some(())
 }
@@ -123,21 +124,21 @@ fn emit_group(out: &mut Writer, refs: &mut Writer, group: &mut Writer, end: usiz
 // The fixed target list also requires the published conclusions to exist.
 fn theorem_audit(roots: &[u8], selected: &[u8], conclusions: &[u8], prefix: &[u8]) -> Option<Vec<u8>> uses alloc {
     let imports = names(&roots,b"\nimport ",b"",false)?;
-    let modules = names(&selected,b", ",b"\x60",false)?;
     let mut out = writer();
     put(&mut out,b"import Lean\n");
     put(&mut out,b"import ");
     put(&mut out,&imports);
     put(&mut out,b"\n");
     put(&mut out,b"open Lean\n");
-    let targets = target_list(&mut out,&conclusions,&prefix)?;
+    let targets = name_list(&mut out,&conclusions,&prefix,b",\n               ",b"s1Targets")?;
+    let modules = name_list(&mut out,&selected,b"\x60",b", ",b"s1Modules")?;
     put(&mut out,b"run_cmd do\n");
     put(&mut out,b"  let env := (\xe2\x86\x90 getEnv).setExporting false\n");
     put(&mut out,b"  let allowed := #[`propext, `Quot.sound, `Classical.choice]\n");
     put(&mut out,b"  let mut checked : Array Name := #[]\n");
-    put(&mut out,b"  for mod in #[");
+    put(&mut out,b"  for mod in ");
     put(&mut out,&modules);
-    put(&mut out,b"] do\n");
+    put(&mut out,b" do\n");
     put(&mut out,b"    let some i := env.getModuleIdx? mod | throwError \"missing module {mod}\"\n");
     put(&mut out,b"    let some data := env.header.moduleData[i]? | throwError \"missing declarations for {mod}\"\n");
     put(&mut out,b"    let before := checked.size\n");

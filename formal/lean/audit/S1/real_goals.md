@@ -6676,6 +6676,33 @@ strictly above r. With proved literal indices in fixed-size rows,
 ownership and correctness for every allocation policy without
 enumerating its outcomes. Other indices may still go out of bounds.
 
+[Slot accounting](HostPayloadCorrect.lean) checks the initial heap,
+the references in each reachable pool and the references in its
+result. A result check alone can miss [an abandoned worker or
+published cell](HostPayloadAbandoned.lean) even when that slot
+holds no references. The new rule requires both to be gone at
+return. The supplied handle interpretation, initial heap and
+response coverage are still premises. The Echo constructor
+retains cells on denial. A [separate drop proof](HostPayloadRetire.lean)
+shows that cleanup clears them while preserving the cell counter.
+
+[Weighted certificates](HostTypedWeightedSource.lean) allow linear
+combinations of premise rows and integer cuts when the divisor
+divides every variable coefficient. Replay checks the order of
+claims and branches. The [comparison](HostTypedWeightedGains.lean)
+keeps every success of the guarded checker at the same budget and
+checks two more claims in a mutual definition. Increasing the
+joint bound preserves descent but makes claim 4
+[false](HostTypedWeightedNegative.lean).
+
+[Checked indices](HostProjectedRangeAll.lean) can come from strict
+upper bounds on `usize` inputs in the decoded contract. The proof
+tracks copies, tickets and direct calls for fixed-length rows.
+[The entry check](HostProjectedRangeAdmit.lean) tests the supplied
+values and resource limits. The universal result ranges over
+allocation choices and all named inputs that meet the preconditions.
+The checker forgets bounds at returns.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks
