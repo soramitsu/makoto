@@ -1,0 +1,246 @@
+// Strict readers for the numeric extracts of three open recordings. All
+// measurements stay in their published units as binary64 bits.
+use std::float_parse::parse;
+use std::float_shortest::shortest;
+
+pub const KEPLER: usize = 0;
+pub const PARKFIELD: usize = 1;
+pub const EEG: usize = 2;
+
+pub fn credit() uses io {
+    eprint_bytes(b"Kepler light curve from NASA/MAST. Parkfield accelerograms from USGS NSMP.\nEEG from G. Schalk, EEG Motor Movement/Imagery Dataset v1.0.0 (PhysioNet, 2009)\nhttps://physionet.org/content/eegmmidb/1.0.0/ under ODC-By 1.0\nhttps://physionet.org/content/eegmmidb/view-license/1.0.0/\n");
+}
+
+pub fn count(source: usize) -> usize {
+    if source == KEPLER { 4925 } else if source == PARKFIELD { 8200 } else { 9600 }
+}
+
+// Columns including the leading time or sample number.
+pub fn columns(source: usize) -> usize { if source == KEPLER { 2 } else { 4 } }
+
+fn name(source: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if source == KEPLER { put(&mut out, b"/astronomy/kepler.csv"); }
+    else if source == PARKFIELD { put(&mut out, b"/seismology/parkfield.csv"); }
+    else { put(&mut out, b"/neuroscience/eeg.csv"); }
+    out
+}
+
+fn header(source: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if source == KEPLER { put(&mut out, b"time_bkjd,pdcsap_flux\n"); }
+    else if source == PARKFIELD { put(&mut out, b"time_s,north_cm_s2,east_cm_s2,up_cm_s2\n"); }
+    else { put(&mut out, b"sample,c3_uv,cz_uv,c4_uv\n"); }
+    out
+}
+
+fn put(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    assert vec_try_reserve(&mut out, text.len());
+    for i in 0usize..text.len() { vec_push(&mut out, text[i]); }
+}
+
+// Read a whole table in row order. The result is empty if the file cannot
+// be read or any field is unexpected.
+pub fn load(root: &[u8], source: usize) -> Vec<u64> uses alloc, fs {
+    let mut path: Vec<u8> = vec_new();
+    put(&mut path, &root);
+    let file = name(source);
+    put(&mut path, &file);
+    let data = match std::fs::read(&path, 1048576) {
+        Ok(bytes) => bytes,
+        Err(_) => { return vec_new(); },
+    };
+    table(&data, source)
+}
+
+fn table(data: &[u8], source: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    if fill(&data, source, &mut out) { out } else { vec_new() }
+}
+
+fn fill(data: &[u8], source: usize, out: &mut Vec<u64>) -> bool uses alloc {
+    let title = header(source);
+    if data.len() < title.len() { return false; }
+    for i in 0usize..title.len() { if data[i] != title[i] { return false; } }
+    let width = columns(source);
+    let cells = width * count(source);
+    assert vec_try_reserve(&mut out, cells);
+    let mut start = title.len();
+    for cell in 0usize..cells {
+        let mut end = start;
+        while end < data.len() && data[end] != 44 && data[end] != 10 { end += 1; }
+        // A comma separates fields and every row ends with a newline.
+        let column = cell % width;
+        if end == data.len() || (data[end] == 10) != (column == width - 1) { return false; }
+        if source == EEG && !integral(&data[start..end]) { return false; }
+        let bits = match parse(&data[start..end]) { Some(v) => v, None => { return false; }, };
+        if !allowed(source, cell / width, column, bits) { return false; }
+        if source == KEPLER && column == 0 && cell > 0 {
+            if key(bits) <= key(out[cell - width]) { return false; }
+        }
+        vec_push(&mut out, bits);
+        start = end + 1;
+    }
+    start == data.len()
+}
+
+fn integral(text: &[u8]) -> bool {
+    let first = if text.len() > 0 && text[0] == 45 { 1usize } else { 0 };
+    if text.len() == first || text.len() > 5 { return false; }
+    for i in first..text.len() { if text[i] < 48 || text[i] > 57 { return false; } }
+    true
+}
+
+fn allowed(source: usize, row: usize, column: usize, bits: u64) -> bool {
+    if source == KEPLER { return column == 0 || key(bits) > key(0); }
+    if column > 0 { return source != EEG || real::abs(bits) <= real::f(8092); }
+    let time = if source == EEG { real::f(row) } else { real::frac(row, 200) };
+    bits == time
+}
+
+// One scalar per row. CHANNEL + c selects a column after the time. NORM is
+// the Euclidean norm and SPREAD the largest minus the smallest channel.
+pub const NORM: usize = 0;
+pub const SPREAD: usize = 1;
+pub const CHANNEL: usize = 2;
+
+pub fn project(table: &[u64], source: usize, projection: usize) -> Vec<u64> uses alloc {
+    let width = columns(source);
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, count(source));
+    for row in 0usize..count(source) {
+        let at = row * width + 1;
+        let mut value = 0u64;
+        if projection >= CHANNEL { value = table[at + projection - CHANNEL]; }
+        else {
+            let a = table[at];
+            let b = table[at + 1];
+            let c = table[at + 2];
+            if projection == NORM {
+                value = real::sqrt(real::add(real::add(real::mul(a, a), real::mul(b, b)), real::mul(c, c)));
+            } else {
+                value = real::sub(real::max(real::max(a, b), c), real::min(real::min(a, b), c));
+            }
+        }
+        vec_push(&mut out, value);
+    }
+    out
+}
+
+// An unsigned key in numeric order. Both zeros share a key.
+pub fn key(bits: u64) -> u64 {
+    if real::abs(bits) == 0 { return 0x8000000000000000; }
+    if bits >= 0x8000000000000000 { 18446744073709551615 - bits } else { bits + 0x8000000000000000 }
+}
+
+// Dense ranks from one, with ties sharing a rank. A search over ranks takes
+// the same decisions as one over the measurements.
+pub fn ranks(values: &[u64]) -> Vec<u64> uses alloc {
+    let mut keys: Vec<u64> = vec_new();
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut keys, values.len()) && vec_try_reserve(&mut out, values.len());
+    for i in 0usize..values.len() { vec_push(&mut keys, key(values[i])); }
+    heap::sort(&mut keys);
+    let mut distinct = 0usize;
+    for i in 0usize..keys.len() {
+        let k = keys[i];
+        if distinct == 0 || keys[distinct - 1] != k {
+            keys[distinct] = k;
+            distinct += 1;
+        }
+    }
+    for i in 0usize..values.len() {
+        let k = key(values[i]);
+        let mut low = 0usize;
+        let mut high = distinct;
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            if keys[middle] <= k { low = middle; } else { high = middle; }
+        }
+        assert keys[low] == k;
+        vec_push(&mut out, (low + 1) as u64);
+    }
+    out
+}
+
+// Shortest decimal that parses back to the same value.
+pub fn show(bits: u64) uses alloc, io {
+    let text = shortest(bits);
+    match text {
+        Some(t) => {
+            let mut n = t.len();
+            if t[n - 2] == 46 && t[n - 1] == 48 { n -= 2; }
+            print_bytes(&t[0..n]);
+        },
+        None => { assert false; },
+    }
+}
+
+// The exact nonnegative value rounded to `places` decimals, ties to even.
+pub fn fixed(bits: u64, places: usize) -> u64 {
+    assert bits < 0x7ff0000000000000 && places < 13;
+    let e = (bits >> 52) as u32;
+    let mut scaled = (bits & 0xfffffffffffff) as u128;
+    if e > 0 { scaled += 0x10000000000000; }
+    for i in 0usize..places { scaled = scaled * 10; }
+    let shift = 1075 - if e > 0 { e } else { 1 };
+    if shift >= 128 { return 0; }
+    if shift == 0 { return scaled as u64; }
+    let whole = scaled >> shift;
+    let rest = scaled - (whole << shift);
+    let half = 1u128 << (shift - 1);
+    (if rest > half || (rest == half && whole % 2 == 1) { whole + 1 } else { whole }) as u64
+}
+
+#[test]
+fn keys_and_ranks_follow_numeric_order() uses alloc {
+    let one = real::f(1);
+    let row = [real::f(2), real::neg(0), real::neg(one), 0, one, real::neg(real::f(3)), one];
+    let r = ranks(&row);
+    let expected: [u64; 7] = [5, 3, 2, 3, 4, 1, 4];
+    for i in 0usize..7 { assert r[i] == expected[i]; }
+    assert fixed(real::frac(1, 8), 2) == 12 && fixed(real::frac(3, 8), 2) == 38;
+    assert fixed(real::frac(2, 3), 9) == 666666667 && fixed(0, 9) == 0 && fixed(1, 9) == 0;
+    assert fixed(real::f(3985), 0) == 3985;
+}
+
+#[test]
+fn malformed_tables_are_refused() uses alloc {
+    let mut good: Vec<u8> = vec_new();
+    put(&mut good, b"sample,c3_uv,cz_uv,c4_uv\n");
+    for i in 0usize..9600 {
+        let mut digits = [48u8; 4];
+        let mut n = i;
+        let mut first = 3usize;
+        for j in 0usize..4 {
+            digits[3 - j] = 48 + (n % 10) as u8;
+            if n % 10 > 0 { first = 3 - j; }
+            n = n / 10;
+        }
+        put(&mut good, &digits[first..4]);
+        put(&mut good, b",-1,2,0\n");
+    }
+    assert accepted(&good);
+    // Damage the first row one byte at a time.
+    let row = 25usize;
+    let bytes = b"\n,-.x1e ";
+    for at in 0usize..9 { for b in 0usize..8 {
+        let saved = good[row + at];
+        // Other digits may still form an allowed measurement.
+        let harmless = saved == bytes[b] || (at > 1 && at < 8 && bytes[b] == 49 && saved != 44)
+            || (bytes[b] == 45 && at == 2);
+        if !harmless {
+            good[row + at] = bytes[b];
+            assert !accepted(&good);
+            good[row + at] = saved;
+        }
+    } }
+    assert !accepted(&good[0..good.len() - 1]) && !accepted(&good[1..good.len()]);
+    put(&mut good, b"9600,1,1,1\n");
+    assert !accepted(&good);
+}
+
+fn accepted(data: &[u8]) -> bool uses alloc {
+    let rows = table(&data, EEG);
+    rows.len() == 38400
+}

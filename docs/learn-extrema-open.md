@@ -1,23 +1,32 @@
 # Searching scientific recordings in their original units
 
 The [series API](../crates/makoto-learn/src/extrema/series.rs) accepts
-arbitrary records and a scalar measurement to optimize. The
-[example](../crates/makoto-learn/examples/extrema_open.rs) and
-[benchmark](../crates/makoto-learn/benches/extrema_open.rs) use three
-small, pinned extracts. Both run offline from the repository root.
+arbitrary records and a scalar measurement to optimize. The Makoto
+[example](../selfhost/learn/extrema/open.mkt) and
+[benchmark](../selfhost/learn/extrema/open_policies.mkt) use three small,
+pinned extracts. Both run offline from the repository root with a
+[bootstrapped seed](../selfhost/README.md#start-without-rust). They rank the
+measurements first and search the ranks. This preserves every comparison
+and tie of the original values. Gaps and cutoffs are reported in the
+original units.
 For a comparison across 16 additional stars, 17 earthquake stations and
 20 EEG participants, see the [transfer benchmark](learn-extrema-transfer.md).
 
 ```sh
-cargo run --release --locked --offline -p makoto-learn --example extrema_open
-cargo bench --locked --offline -p makoto-learn --bench extrema_open > open.csv
+work=$(mktemp -d)
+data=crates/makoto-learn/examples/extrema/data
+sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/open" open
+sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/open_policies" open_policies
+"$work/open" "$data"
+"$work/open_policies" "$data" > open.csv
+sh selfhost/learn/extrema/check.sh target/selfhost/makoto-seed
 for file in crates/makoto-learn/examples/extrema/data/*/refresh.py
 do
     python3 -B "$file" --check || exit 1
 done
 ```
 
-The last command checks each CSV against its SHA-256 digest. Run an
+The loop checks each CSV against its SHA-256 digest. Run an
 individual script without `--check` to download its original source files
 and reproduce the extract. The scripts use the Python standard library,
 check the source digests and verify the output before replacing a CSV.
@@ -99,7 +108,8 @@ The two deterministic methods run once. The CSV reports the true
 optimum, actual reads, mean and 90th percentile absolute gap in native
 units, mean gap as a percentage of the observed range, exact hit rate
 and 1% tail hit rate. Both rates count ties favorably. Timing covers the
-in-memory search and projection, excluding parsing and reference scoring.
+in-memory search over ranks, excluding parsing, projection, ranking and
+reference scoring.
 `median_ns` is a single timing for a deterministic method. The seed trials
 measure sampling variability on these particular recordings, with no
 estimate of variation across stars, stations or participants.

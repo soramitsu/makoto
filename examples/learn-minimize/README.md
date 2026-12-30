@@ -8,13 +8,12 @@ want to replace a function body.
 
 ## Try the two calibration problems
 
-From the repository root, build the driver and search the entire unsigned
-128-bit range. The [implementation](src/calibration.mkt) measures distance
+From the repository root, use an installed legacy Kamotsu executable to
+search the entire unsigned 128-bit range. The [implementation](src/calibration.mkt) measures distance
 to a [fixed-point setpoint](src/calibration.spec.mkt).
 
 ```sh
-cargo build --release --locked -p kamotsu
-k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
+k=$(command -v kamotsu)
 "$k" --package examples/learn-minimize learn --item calibration::level \
     --minimize --probes 16 --at-most 0
 ```
@@ -67,20 +66,25 @@ no minimum at all.
 
 ## Continue a search later
 
-Keep the measurements in a file, look at them and add 8 more calls. No
-saved input is measured again except the best one, which confirms that the
-file matches the function.
+The self-hosted [search](search.sh) runs `cost::loss` from the big integer
+example. Keep its measurements in a file, look at them and add eight calls. No
+saved input is measured again except the best one. A different value
+stops the search. Both the search and [inspector](inspect.sh) need a C11 compiler and
+a [bootstrapped seed](../../selfhost/README.md) in `target/selfhost` or
+at `$MAKOTO_SEED`. Add `--json` to the inspection command for JSON output.
 
 ```sh
 run="$(mktemp -d)/run.json"
-"$k" --package examples/learn-minimize learn --item calibration::alignment \
-    --minimize --probes 4 --save "$run"
-"$k" learn --inspect "$run"
-"$k" --package examples/learn-minimize learn --item calibration::alignment \
-    --minimize --probes 8 --resume "$run" --save "$run"
+sh examples/learn-minimize/search.sh --probes 4 --save "$run"
+sh examples/learn-minimize/inspect.sh "$run"
+sh examples/learn-minimize/search.sh --probes 8 --resume "$run" --save "$run"
 ```
 
-For an expensive function, `--guide MODULE::FN` can also name a cheap
+Resume each file with the runner that created it. This example records
+a digest of the objective source and its companion. Kamotsu uses the
+checked model identity. The inspector reads both formats.
+
+In Kamotsu, `--guide MODULE::FN` can also name a cheap
 approximation with the same parameters. It proposes inputs. The result still
 comes from the original function. See [the details of both
 options](../../docs/learn-minimize.md#save-inspect-and-resume-a-search).

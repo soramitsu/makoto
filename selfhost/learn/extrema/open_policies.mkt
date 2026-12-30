@@ -1,0 +1,149 @@
+// Matched read budgets on three open recordings, one CSV row per method.
+// Scores are ranked before timing. open_policies DATA_DIRECTORY
+mod real;
+mod draws;
+mod heap;
+mod search;
+mod chance;
+mod recorded;
+
+const TRIALS: usize = 101;
+const SCAN: usize = 0;
+const PREFIX: usize = 1;
+const UNIFORM: usize = 2;
+const STRATIFIED: usize = 3;
+const REFINED: usize = 4;
+const RANK: usize = 5;
+
+fn field(value: u64, places: usize) uses io { print_str(","); chance::decimal(value, places); }
+
+fn percent(count: usize, trials: usize) uses io {
+    field(chance::rounded(100 * count as u128, trials as u128, 2), 2);
+}
+
+struct Series { values: Vec<u64>, ranks: Vec<u64>, sorted: Vec<u64> }
+
+fn measure(name: &[u8], unit: &[u8], s: &Series, minimum: bool, kind: usize, budget: usize) uses alloc, io, time {
+    let len = s.ranks.len();
+    let limit = len as u64 + 1;
+    let tail = (len + 99) / 100;
+    let best = s.sorted[if minimum { 0 } else { len - 1 }];
+    let cutoff = s.sorted[if minimum { tail - 1 } else { len - tail }];
+    let mut row = 0usize;
+    while s.ranks[row] != best { row += 1; }
+    let truth = s.values[row];
+    let trials = if kind <= PREFIX { 1usize } else { TRIALS };
+    let mut trace: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut trace, budget);
+    for i in 0usize..budget { vec_push(&mut trace, 0usize); }
+    let mut times = [0u64; 101];
+    let mut gaps = [0u64; 101];
+    let mut exact = 0usize;
+    let mut hits = 0usize;
+    let mut calls = 0usize;
+    for seed in 0usize..trials {
+        // The rank plan stops after enough draws for the top 1%.
+        let cap = if kind == RANK { chance::rank_budget(len, 1, 95) } else { budget };
+        let mut p = search::policy(minimum, if kind == REFINED { budget * 3 / 4 } else { cap }, cap, seed as u64);
+        p.limit = limit;
+        if kind <= PREFIX { p.order = search::FORWARD; }
+        if kind == STRATIFIED { p.order = search::BLOCKS; }
+        let start = os_steady_ns();
+        let r = search::run(&s.ranks, 0, len, p, &mut trace);
+        times[seed] = (os_steady_ns() - start) as u64;
+        let rank = s.ranks[r.time];
+        assert r.calls <= budget && r.score == if minimum { limit - rank } else { rank };
+        assert (r.gap == 0) == (r.calls == len) && (r.calls < len || rank == best);
+        gaps[seed] = real::abs(real::sub(truth, s.values[r.time]));
+        if rank == best { exact += 1; }
+        if (minimum && rank <= cutoff) || (!minimum && rank >= cutoff) { hits += 1; }
+        calls += r.calls;
+    }
+    heap::sort(&mut times[0..trials]);
+    heap::sort(&mut gaps[0..trials]);
+    let mut sum = 0u64;
+    for i in 0usize..trials { sum = real::add(sum, gaps[i]); }
+    let gap = real::div(sum, real::f(trials));
+    let low = first(&s, 0);
+    let high = first(&s, len - 1);
+    let span = real::sub(high, low);
+    let relative = if span == 0 { 0u64 } else { real::div(real::mul(real::f(100), gap), span) };
+
+    print_bytes(&name);
+    print_str(",");
+    print_bytes(&unit);
+    if minimum { print_str(",Min,"); } else { print_str(",Max,"); }
+    print_uint(len as u64);
+    print_str(",");
+    recorded::show(truth);
+    field(budget as u64, 0);
+    if kind == SCAN { print_str(",scan"); }
+    else if kind == PREFIX { print_str(",prefix"); }
+    else if kind == UNIFORM { print_str(",uniform"); }
+    else if kind == STRATIFIED { print_str(",stratified"); }
+    else if kind == REFINED { print_str(",refined"); }
+    else { print_str(",rank"); }
+    field(trials as u64, 0);
+    field((calls / trials) as u64, 0);
+    field(recorded::fixed(gap, 9), 9);
+    field(recorded::fixed(gaps[(9 * trials + 9) / 10 - 1], 9), 9);
+    field(recorded::fixed(relative, 5), 5);
+    percent(exact, trials);
+    percent(hits, trials);
+    field(times[trials / 2], 0);
+    print_str("\n");
+}
+
+// The measurement at a sorted position.
+fn first(s: &Series, position: usize) -> u64 {
+    let mut row = 0usize;
+    while s.ranks[row] != s.sorted[position] { row += 1; }
+    s.values[row]
+}
+
+fn compare(name: &[u8], unit: &[u8], table: &[u64], source: usize, projection: usize) uses alloc, io, time {
+    let values = recorded::project(&table, source, projection);
+    let ranks = recorded::ranks(&values);
+    let mut sorted = recorded::ranks(&values);
+    heap::sort(&mut sorted);
+    let len = ranks.len();
+    let s = Series { values: values, ranks: ranks, sorted: sorted };
+    for side in 0usize..2 {
+        measure(&name, &unit, &s, side == 0, SCAN, len);
+        for size in 0usize..3 {
+            let budget = if size == 0 { 64usize } else if size == 1 { 256 } else { 512 };
+            for kind in PREFIX..RANK { measure(&name, &unit, &s, side == 0, kind, budget); }
+        }
+        measure(&name, &unit, &s, side == 0, RANK, 512);
+    }
+}
+
+fn main() -> u8 uses alloc, env, fs, io, time {
+    let mut path = [0u8; 4096];
+    let n = os_arg(1, &mut path);
+    let mut more = [0u8; 1];
+    if n <= 0 || os_arg(2, &mut more) != -2 {
+        eprint_bytes(b"usage: open_policies DATA_DIRECTORY\n");
+        return 2;
+    }
+    let kepler = recorded::load(&path[0..n as usize], recorded::KEPLER);
+    let quake = recorded::load(&path[0..n as usize], recorded::PARKFIELD);
+    let eeg = recorded::load(&path[0..n as usize], recorded::EEG);
+    if kepler.len() == 0 || quake.len() == 0 || eeg.len() == 0 {
+        eprint_bytes(b"missing or malformed recording\n");
+        return 1;
+    }
+    recorded::credit();
+    print_str("series,unit,direction,len,optimum,budget,method,trials,calls,mean_gap,p90_gap,mean_gap_pct_span,exact_pct,rank_hit_pct,median_ns\n");
+    let channel = recorded::CHANNEL;
+    compare(b"kepler_flux", b"e-/s", &kepler, recorded::KEPLER, channel);
+    compare(b"parkfield_north", b"cm/s^2", &quake, recorded::PARKFIELD, channel);
+    compare(b"parkfield_east", b"cm/s^2", &quake, recorded::PARKFIELD, channel + 1);
+    compare(b"parkfield_up", b"cm/s^2", &quake, recorded::PARKFIELD, channel + 2);
+    compare(b"parkfield_norm", b"cm/s^2", &quake, recorded::PARKFIELD, recorded::NORM);
+    compare(b"eeg_c3", b"uV", &eeg, recorded::EEG, channel);
+    compare(b"eeg_cz", b"uV", &eeg, recorded::EEG, channel + 1);
+    compare(b"eeg_c4", b"uV", &eeg, recorded::EEG, channel + 2);
+    compare(b"eeg_spread", b"uV", &eeg, recorded::EEG, recorded::SPREAD);
+    0
+}

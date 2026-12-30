@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build an extrema program from this checkout with the self-hosted seed.
-# build.sh SEED NEW_EXECUTABLE panel|transits|policies|windows|tests
+# build.sh SEED NEW_EXECUTABLE panel|transits|policies|windows|open|open_policies|tests
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
@@ -12,18 +12,23 @@ if [ -e "$output" ] || [ -L "$output" ]; then
     exit 1
 fi
 flags=-O2
+standard=''
+floats='binary64 float_parse bytes decimal json hex little_endian byte_writer float_shortest fs'
 case $mode in
     panel|transits|policies|windows) ;;
-    tests) flags='-O2 -DMAKOTO_TEST' ;;
+    open|open_policies) standard=$floats ;;
+    tests) standard=$floats; flags='-O2 -DMAKOTO_TEST' ;;
     *) echo "unknown extrema program $mode" >&2; exit 2 ;;
 esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-extrema.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-modules=$(sed -n 's/^mod \([a-z]*\);$/\1/p' "$here/$mode.mkt")
-# The module list is split on purpose.
-sh "$root/selfhost/maintainer/reference-input.sh" "$here/$mode.mkt" "$tmp/src" \
-    -- $modules > "$tmp/input"
+mkdir "$tmp/all"
+cp "$here"/*.mkt "$here/../real.mkt" "$tmp/all/"
+modules=$(sed -n 's/^mod \([a-z_]*\);$/\1/p' "$here/$mode.mkt")
+# Both module lists are split on purpose.
+sh "$root/selfhost/maintainer/reference-input.sh" "$tmp/all/$mode.mkt" "$tmp/src" \
+    $standard -- $modules > "$tmp/input"
 "$seed" < "$tmp/input" > "$tmp/driver.c"
 if [ "$(uname -s)" = Darwin ]; then
     # The default clock on macOS advances in whole microseconds.

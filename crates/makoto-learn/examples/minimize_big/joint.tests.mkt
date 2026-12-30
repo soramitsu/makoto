@@ -1,0 +1,53 @@
+#[test]
+fn exhausted_box_and_fixed_axis() uses alloc, time, io {
+    // Place the minimum outside a two-by-two box. The fixed middle
+    // coordinate must not take a slot in either active line.
+    let mut bounds: Vec<Axis> = vec_new();
+    let mut obs: Vec<BigInt> = vec_new();
+    let inst = families::instance(4,0,8,3,0,&mut bounds,&mut obs);
+    for j in 0usize..3 {
+        obs[j] = 5;
+        bounds[j] = Axis { lo: 0, hi: 1, lower: true, upper: true };
+    }
+    bounds[1] = Axis { lo: -2, hi: -2, lower: true, upper: true };
+    let mut start: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut start,3);
+    for j in 0usize..3 {
+        let side = bounds[j];
+        vec_push(&mut start,domain::origin(&side));
+    }
+    let first = families::objective(&inst,&obs,&start);
+    let trial = score::new(first,inst.optimum,true,false);
+    let source = score::Source { trial: trial, inst: inst, other: inst, method: 2,
+                                 inputs: 3, length: obs.len(), prefix: obs.len() };
+    let mut r = run::new(source,&bounds,12,0);
+    assert explore(&mut r,&bounds,&mut obs,&start) == None;
+    assert r.stop == run::EXHAUSTED;
+    assert r.calls == 4 && r.best == 0 && r.source.trial.exact == 0;
+    for a in 0usize..2 {
+        for b in 0usize..2 {
+            start[0] = a as BigInt;
+            start[2] = b as BigInt;
+            assert run::known(&r,&obs,&start) != None;
+        }
+    }
+
+    // A line through observation zero cannot explain a move in an
+    // omitted coordinate, even if all its own knots still match.
+    let mut paths: Vec<Path> = vec_new();
+    let mut bank: Vec<Knot> = vec_new();
+    assert vec_try_reserve(&mut paths,1);
+    let empty = blank();
+    vec_push(&mut paths,empty);
+    let mut k: Vec<Knot> = vec_new();
+    let l = motion::axis(&r,&obs,0,0,&mut k);
+    let wells: Vec<Knot> = vec_new();
+    save(&mut paths,&mut bank,0,0,l,&k,&wells);
+    let axes = [0usize];
+    for i in 1usize..r.calls {
+        if run::input(&r,&obs,i,2) == 0 {
+            assert !recenter(&r,&obs,&axes,&mut paths,&mut bank,i);
+            assert paths[0].base == 0;
+        }
+    }
+}

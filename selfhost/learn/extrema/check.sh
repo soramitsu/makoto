@@ -4,11 +4,12 @@ set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
 seed=${1:-$root/target/selfhost/makoto-seed}
+data=$root/crates/makoto-learn/examples/extrema/data
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-extrema-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 jobs=''
-for mode in tests panel transits policies windows; do
+for mode in tests panel transits policies windows open open_policies; do
     sh "$here/build.sh" "$seed" "$tmp/$mode" "$mode" & jobs="$jobs $!"
 done
 for job in $jobs; do wait "$job"; done
@@ -19,6 +20,8 @@ for job in $jobs; do wait "$job"; done
 "$tmp/panel" > "$tmp/panel.out"
 "$tmp/panel" --csv > "$tmp/panel.csv"
 "$tmp/transits" > "$tmp/transits.out"
+"$tmp/open" "$data" > "$tmp/open.out" 2> "$tmp/credit"
+"$tmp/open_policies" "$data" > "$tmp/open.csv" 2> "$tmp/credit2"
 for job in "$tests" "$policies" "$windows"; do wait "$job"; done
 
 # These two reports were first checked against an exact calculation with
@@ -66,6 +69,40 @@ tides,refined,512.00,0.154,92.31
 tides,uniform,512.00,1.569,50.77
 END
 [ "$(wc -l < "$tmp/policies.csv")" -eq 97 ]
+
+# The reports on open recordings, checked the same way as the panel. The
+# checksum covers all 252 rows without their times.
+grep -q 'ODC-By 1.0' "$tmp/credit"
+cmp "$tmp/credit" "$tmp/credit2"
+cmp "$tmp/open.out" - <<'END'
+Kepler flux (electrons/s, BKJD) Min  397874.8125 at 144.99888316356373 (row 613)
+  Training threshold 398346.90625 over 985 rows, testing 3940 later rows
+  Uniform  33/101 hits, 216.2 mean reads
+  Stratified  30/101 hits, 185.0 mean reads
+  Refined after 192  90/101 hits, 191.7 mean reads
+Parkfield acceleration norm (cm/s², seconds) Max  5.3139460996513685 at 9.265 (row 1853)
+  Training threshold 1.5329642076708772 over 1640 rows, testing 6560 later rows
+  Uniform  101/101 hits, 7.9 mean reads
+  Stratified  101/101 hits, 4.6 mean reads
+  Refined after 192  101/101 hits, 7.9 mean reads
+EEG C3 (µV, sample) Max  269 at 6041 (row 6041)
+  Training threshold 103 over 1920 rows, testing 7680 later rows
+  Uniform  101/101 hits, 33.8 mean reads
+  Stratified  101/101 hits, 57.8 mean reads
+  Refined after 192  101/101 hits, 33.8 mean reads
+END
+[ "$(sed '1d;s/,[0-9]*$//' "$tmp/open.csv" | cksum)" = "3568735641 24604" ]
+# Refinement had the lowest mean gap of the three random methods in 51 of
+# 54 cases and stratification in the rest.
+awk -F, '
+    NR > 1 { gap[$7]=$10 }
+    $7 == "refined" {
+        cases++
+        if (gap["refined"] < gap["uniform"] && gap["refined"] < gap["stratified"]) refined++
+        else if (gap["stratified"] < gap["uniform"]) stratified++
+    }
+    END { if (cases != 54 || refined != 51 || stratified != 3) exit 1 }
+' "$tmp/open.csv"
 [ "$(wc -l < "$tmp/windows.csv")" -eq 11 ]
 
 reject() {
@@ -79,4 +116,17 @@ reject "$tmp/policies" 0
 reject "$tmp/policies" 6x
 reject "$tmp/policies" 10000
 reject "$tmp/policies" 3 3
+reject "$tmp/open"
+reject "$tmp/open_policies" "$data" extra
+mkdir "$tmp/bad" "$tmp/bad/astronomy" "$tmp/bad/seismology" "$tmp/bad/neuroscience"
+cp "$data/seismology/parkfield.csv" "$tmp/bad/seismology/"
+cp "$data/neuroscience/eeg.csv" "$tmp/bad/neuroscience/"
+# Repeat the first row in place of the second, so time stands still.
+awk 'NR == 3 { print first; next } { first=$0; print }' "$data/astronomy/kepler.csv" \
+    > "$tmp/bad/astronomy/kepler.csv"
+status=0
+"$tmp/open" "$tmp/bad" > "$tmp/out" 2> "$tmp/err" || status=$?
+[ "$status" -eq 1 ]
+[ ! -s "$tmp/out" ]
+grep -q malformed "$tmp/err"
 echo "extrema searches match"

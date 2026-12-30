@@ -1,0 +1,163 @@
+// Load whole recordings, one per row of a CSV file. Each row starts with a
+// unique ID and holds more than 512 finite measurements in source order.
+use std::float_parse::parse;
+
+pub const KEPLER: usize = 0;
+pub const EEG: usize = 1;
+pub const PARKFIELD: usize = 2;
+const LARGEST: usize = 8388608;
+const SHORTEST: usize = 512;
+
+// Recording r covers starts[r]..starts[r+1] of values and ranks. Its ID
+// covers ends[r]..ends[r+1] of names. Ranks are dense within a recording,
+// so comparing them gives the same answers as comparing measurements.
+pub struct Cohort {
+    pub count: usize,
+    pub names: Vec<u8>,
+    pub ends: Vec<usize>,
+    pub starts: Vec<usize>,
+    pub values: Vec<u64>,
+    pub ranks: Vec<u64>,
+}
+
+pub fn expected(source: usize) -> usize {
+    if source == KEPLER { 16 } else if source == EEG { 20 } else { 17 }
+}
+
+fn put(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    assert vec_try_reserve(&mut out, text.len());
+    for i in 0usize..text.len() { vec_push(&mut out, text[i]); }
+}
+
+// No recordings if the file is missing or any field is unexpected.
+pub fn load(root: &[u8], source: usize) -> Cohort uses alloc, fs {
+    let mut path: Vec<u8> = vec_new();
+    put(&mut path, &root);
+    if source == KEPLER { put(&mut path, b"/astronomy/cohort/series.csv"); }
+    else if source == EEG { put(&mut path, b"/neuroscience/cohort/series.csv"); }
+    else { put(&mut path, b"/seismology/cohort/series.csv"); }
+    let data = match std::fs::read(&path, LARGEST) {
+        Ok(bytes) => bytes,
+        Err(_) => { return read(b"", 1); },
+    };
+    read(&data, expected(source))
+}
+
+fn same(data: &[u8], a: usize, b: usize, n: usize) -> bool {
+    for i in 0usize..n { if data[a + i] != data[b + i] { return false; } }
+    true
+}
+
+// Finish the recording that starts at from. Its ID ends the name list.
+fn complete(names: &[u8], ends: &[usize], from: usize, total: usize) -> bool {
+    let last = ends.len() - 2;
+    let start = ends[last];
+    let size = ends[last + 1] - start;
+    if size == 0 || total - from <= SHORTEST { return false; }
+    for r in 0usize..last {
+        if ends[r + 1] - ends[r] == size && same(&names, ends[r], start, size) { return false; }
+    }
+    true
+}
+
+pub fn read(data: &[u8], count: usize) -> Cohort uses alloc {
+    let mut names: Vec<u8> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    let mut starts: Vec<usize> = vec_new();
+    let mut values: Vec<u64> = vec_new();
+    let mut good = data.len() > 0;
+    let mut commas = 0usize;
+    for i in 0usize..data.len() { if data[i] == 44 { commas += 1; } }
+    assert vec_try_reserve(&mut ends, count + 1) && vec_try_reserve(&mut starts, count + 1);
+    assert vec_try_reserve(&mut values, commas);
+    vec_push(&mut ends, 0usize);
+    vec_push(&mut starts, 0usize);
+    let mut found = 0usize;
+    let mut start = 0usize;
+    let mut leading = true;
+    while good && start < data.len() {
+        let mut end = start;
+        while end < data.len() && data[end] != 44 && data[end] != 10 { end += 1; }
+        let ended = end == data.len() || data[end] == 10;
+        if leading {
+            if ended || found == count { good = false; }
+            else {
+                put(&mut names, &data[start..end]);
+                vec_push(&mut ends, names.len());
+                leading = false;
+            }
+        } else {
+            match parse(&data[start..end]) {
+                Some(bits) => { vec_push(&mut values, bits); },
+                None => { good = false; },
+            }
+            if good && ended {
+                good = complete(&names, &ends, starts[found], values.len());
+                vec_push(&mut starts, values.len());
+                found += 1;
+                leading = true;
+            }
+        }
+        // A comma promises another field.
+        if !ended && end + 1 == data.len() { good = false; }
+        start = end + 1;
+    }
+    let kept = if good && found == count { count } else { 0 };
+    let mut ranks: Vec<u64> = vec_new();
+    if kept > 0 {
+        assert vec_try_reserve(&mut ranks, values.len());
+        for r in 0usize..count {
+            let row = recorded::ranks(&values[starts[r]..starts[r + 1]]);
+            for i in 0usize..row.len() { vec_push(&mut ranks, row[i]); }
+        }
+    }
+    Cohort { count: kept, names: names, ends: ends, starts: starts, values: values, ranks: ranks }
+}
+
+fn sample(rows: usize, width: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for r in 0usize..rows {
+        put(&mut out, b"A");
+        assert vec_try_reserve(&mut out, 1);
+        vec_push(&mut out, 65 + r as u8);
+        for i in 0usize..width {
+            if i % 3 == 0 { put(&mut out, b",-2.5"); } else { put(&mut out, b",10.0"); }
+        }
+        put(&mut out, b"\n");
+    }
+    out
+}
+
+#[test]
+fn rows_keep_their_order_and_ranks() uses alloc {
+    let text = sample(3, 513);
+    let c = read(&text, 3);
+    assert c.count == 3 && c.values.len() == 1539 && c.starts[2] == 1026 && c.ends[3] == 6;
+    assert c.names[2] == 65 && c.names[3] == 66;
+    assert c.values[513] == real::neg(real::frac(5, 2)) && c.values[514] == real::f(10);
+    assert c.ranks[513] == 1 && c.ranks[514] == 2 && c.ranks.len() == 1539;
+    // The last newline is optional.
+    let open = read(&text[0..text.len() - 1], 3);
+    assert open.count == 3;
+}
+
+#[test]
+fn unexpected_rows_are_refused() uses alloc {
+    let text = sample(3, 513);
+    let short = sample(3, 512);
+    let few = read(&text, 4);
+    let many = read(&text, 2);
+    let brief = read(&short, 3);
+    let cut = read(&text[0..text.len() - 5], 3);
+    let shifted = read(&text[2..text.len()], 3);
+    assert few.count == 0 && many.count == 0 && brief.count == 0;
+    assert cut.count == 0 && shifted.count == 0;
+    let mut twice = sample(3, 513);
+    for i in 0usize..twice.len() { if twice[i] == 67 { twice[i] = 65; } }
+    let repeated = read(&twice, 3);
+    assert repeated.count == 0;
+    let mut odd = sample(3, 513);
+    odd[4] = 120;
+    let word = read(&odd, 3);
+    assert word.count == 0;
+}

@@ -1,0 +1,89 @@
+// One-dimensional quadratic with a known center. Keep the same
+// objective interface and data prefix that the trial worker uses.
+fn test_run(center: BigInt, budget: usize, guide_limit: usize, bounds: &mut Vec<Axis>,
+            obs: &mut Vec<BigInt>) -> Run uses alloc {
+    let inst = families::instance(17,0,64,1,3,&mut bounds,&mut obs);
+    bounds[0] = Axis { lo: 0, hi: 0, lower: false, upper: false };
+    obs[0] = center;
+    let mut x: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut x,1);
+    vec_push(&mut x,0);
+    let first = families::objective(&inst,&obs,&x);
+    let trial = score::new(first,inst.optimum,true,false);
+    let method = if guide_limit == 0 { 2usize } else { 5usize };
+    let s = Source { trial: trial, inst: inst, other: inst, method: method,
+                     inputs: 1, length: obs.len(), prefix: obs.len() };
+    new(s,&bounds,budget,guide_limit)
+}
+
+#[test]
+fn known_points_remain_free_at_budget() uses alloc, time, io {
+    let mut bounds: Vec<Axis> = vec_new();
+    let mut obs: Vec<BigInt> = vec_new();
+    let mut x: Vec<BigInt> = vec_new();
+    let offset = 1BigInt << 256;
+    let mut r = test_run(offset+1,1,0,&mut bounds,&mut obs);
+    assert vec_try_reserve(&mut x,1);
+    vec_push(&mut x,offset);
+    assert probe(&mut r,&bounds,&mut obs,&x) == Some(0usize);
+    let size = obs.len();
+    x[0] += 1;
+    assert known(&r,&obs,&x) == None;
+    assert probe(&mut r,&bounds,&mut obs,&x) == None;
+    x[0] -= 1;
+    assert probe(&mut r,&bounds,&mut obs,&x) == Some(0usize);
+    assert obs.len() == size && r.calls == 1 && r.best == 0;
+    assert r.source.trial.calls == 1 && r.source.trial.exact == 0;
+}
+
+#[test]
+fn descent_requires_four_strict_records_on_an_open_side() uses alloc, time, io {
+    for sign in 0usize..2 {
+        let step = if sign == 0 { 1BigInt << 240 } else { -(1BigInt << 240) };
+        let mut bounds: Vec<Axis> = vec_new();
+        let mut obs: Vec<BigInt> = vec_new();
+        let mut x: Vec<BigInt> = vec_new();
+        let mut r = test_run(step*16,8,0,&mut bounds,&mut obs);
+        assert vec_try_reserve(&mut x,1);
+        vec_push(&mut x,0);
+        let moves = [0i64,1,3,7,14,15,-100,17];
+        for i in 0usize..8 {
+            x[0] = step*(moves[i] as BigInt);
+            assert probe(&mut r,&bounds,&mut obs,&x) == Some(i);
+            // 14 only doubles 7. A farther point on the other side is
+            // harmless. At 17 the cost ties the old best but passes it.
+            assert descent(&r,&bounds,&obs) == (i == 5 || i == 6);
+            if i == 5 {
+                assert steps(&r,&bounds,&obs,0) == 4;
+                let open = bounds[0];
+                let limit = domain::abs(step)*100;
+                bounds[0] = Axis { lo: -limit, hi: limit, lower: true, upper: true };
+                assert !descent(&r,&bounds,&obs);
+                bounds[0] = open;
+            }
+        }
+        assert r.best == 5 && value(&r,&obs,5) == value(&r,&obs,7);
+    }
+}
+
+#[test]
+fn growth_limits_and_oversized_guide() uses alloc, time, io {
+    let mut bounds: Vec<Axis> = vec_new();
+    let mut obs: Vec<BigInt> = vec_new();
+    let mut x: Vec<BigInt> = vec_new();
+    let mut r = test_run(5,1,65536,&mut bounds,&mut obs);
+    assert reach(&r) == 128;
+    let prefix = obs.len();
+    assert vec_try_reserve(&mut x,1);
+    vec_push(&mut x,1BigInt << 65536);
+    assert probe(&mut r,&bounds,&mut obs,&x) == None;
+    assert r.oversized && r.calls == 0 && obs.len() == prefix;
+    assert r.source.trial.calls == 0;
+    assert reach(&r) == 65537+256;
+    r.widest = 65535;
+    assert reach(&r) == 65535+4096;
+    r.widest = 4095;
+    assert reach(&r) == 8190;
+    r.loudest = 70000;
+    assert reach(&r) == 65536;
+}

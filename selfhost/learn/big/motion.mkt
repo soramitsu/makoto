@@ -2,7 +2,6 @@
 // Restore the ordered knots without scoring them as new predictions.
 use domain::Axis;
 use run::Run;
-use score::Source;
 use line::Line;
 use curve::Knot;
 
@@ -203,51 +202,4 @@ pub fn ridge(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>,
         }
     }
     Some(true)
-}
-
-#[test]
-fn displacement_and_axes_respect_the_budget() uses alloc, time, io {
-    // A signed (3,-5) direction passes through the known minimum.
-    for mode in 0usize..4 {
-        let mut bounds: Vec<Axis> = vec_new();
-        let mut obs: Vec<BigInt> = vec_new();
-        let mut x: Vec<BigInt> = vec_new();
-        let mut axes: Vec<usize> = vec_new();
-        let inst = families::instance(33,0,40,2,7,&mut bounds,&mut obs);
-        obs[0] = 300;
-        obs[1] = -500;
-        assert vec_try_reserve(&mut x,2) && vec_try_reserve(&mut axes,2);
-        for j in 0usize..2 {
-            bounds[j] = Axis { lo: -5000, hi: 5000, lower: true, upper: true };
-            vec_push(&mut x,0);
-            vec_push(&mut axes,j);
-        }
-        let first = families::objective(&inst,&obs,&x);
-        let trial = score::new(first,inst.optimum,true,false);
-        let source = Source { trial: trial, inst: inst, other: inst, method: 2, inputs: 2,
-                              length: obs.len(), prefix: obs.len() };
-        let budget = if mode == 3 { 1usize } else { 80usize };
-        let mut r = run::new(source,&bounds,budget,0);
-        assert run::probe(&mut r,&bounds,&mut obs,&x) == Some(0usize);
-        if mode == 0 {
-            x[0] = 3;
-            x[1] = -5;
-            assert run::probe(&mut r,&bounds,&mut obs,&x) == Some(1usize);
-            assert stride(&mut r,&bounds,&mut obs,0,12) == None;
-            assert r.calls == 5 && run::value(&r,&obs,r.best) == inst.optimum;
-        } else if mode == 1 {
-            assert cycle(&mut r,&bounds,&mut obs,&axes,12) == None;
-            assert r.calls == 9 && run::value(&r,&obs,r.best) == inst.optimum;
-        } else if mode == 2 {
-            assert ridge(&mut r,&bounds,&mut obs,&axes) == Some(true);
-            assert r.attempts == 1 && r.best > 0;
-        } else {
-            assert cycle(&mut r,&bounds,&mut obs,&axes,12) == None;
-            assert r.calls == 1 && r.best == 0;
-        }
-        let mut k: Vec<Knot> = vec_new();
-        let model = axis(&r,&obs,0,0,&mut k);
-        assert line::at(&k,0) == Some(first);
-        for i in 1usize..k.len() { assert k[i-1].t < k[i].t; }
-    }
 }
