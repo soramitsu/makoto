@@ -166,7 +166,7 @@ fi
 # Bind the link before the analysis: its layout, the moved words, the batch.
 files=${PATH_CONTROLS:-$(tool path_controls)}
 reader=${MACHO_IMAGE:-$(compiled image)}
-pins=${IMAGE_FIELDS:-$(tool image_fields)}
+pins=${IMAGE_FIELDS:-$(compiled image_fields)}
 trials=${VECTOR_TRIALS:-$(tool vector_trials)}
 "$files" file "$image" 1048576 >"$dir/image" 2>/dev/null || fail 'invalid grouped chain image'
 "$reader" index "$dir/image" >"$dir/index"

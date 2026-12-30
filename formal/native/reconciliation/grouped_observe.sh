@@ -87,7 +87,7 @@ fi
 
 sdk=${UNICORN_SDK:?set UNICORN_SDK to the installed Unicorn folder}
 VECTOR_CHECKS=${VECTOR_CHECKS:-$(compiled vector_checks)}
-IMAGE_FIELDS=${IMAGE_FIELDS:-$(tool image_fields)}
+IMAGE_FIELDS=${IMAGE_FIELDS:-$(compiled image_fields)}
 RETAIL_LINK=${RETAIL_LINK:-$(compiled retail_link)}
 IMAGE=$MACHO_IMAGE IMAGE_TOOL=$MACHO_IMAGE
 export VECTOR_CHECKS IMAGE_FIELDS RETAIL_LINK IMAGE IMAGE_TOOL

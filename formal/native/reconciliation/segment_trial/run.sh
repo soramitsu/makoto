@@ -29,6 +29,13 @@ tool() {
         "$here/../$1" "$work/$1" >&2 || return 1
     echo "$work/$1"
 }
+# The self-hosted driver cannot read these packages yet.
+compiled() {
+    mkdir "$work/$1.build" || return 1
+    cp -R "$here/../$1/src" "$here/../$1/Kamotsu.toml" "$work/$1.build/" || return 1
+    "${KAMOTSU:-kamotsu}" --package "$work/$1.build" build >&2 || return 1
+    echo "$work/$1.build/target/debug/$1"
+}
 refuse() { echo "$1" >&2; exit 1; }
 digest() {
     if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -c1-64
@@ -36,9 +43,9 @@ digest() {
     fi
 }
 native=${SEGMENT_TRIAL:-$(tool segment_trial)}
-checks=${VECTOR_CHECKS:-$(tool vector_checks)}
+checks=${VECTOR_CHECKS:-$(compiled vector_checks)}
 trials=${VECTOR_TRIALS:-$(tool vector_trials)}
-link=${RETAIL_LINK:-$(tool retail_link)}
+link=${RETAIL_LINK:-$(compiled retail_link)}
 mkdir "$output"
 
 "$link" snapshot "$image" >"$output/image"
