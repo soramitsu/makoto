@@ -1,0 +1,452 @@
+use std::bytes::copy;
+use std::bit_fields::sign_extend;
+use std::bit_fields::relative;
+use std::arm64_encoding::logical_mask;
+
+fn form0(op: &[u8], shape: &[u8], args: [u64;4], flags: bool) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    let name = copy(&op)?;
+    let kinds = copy(&shape)?;
+    Some(Form { op: name, shape: kinds, args: args, base: 0, disp: 0, index: None, lane: None, flags: flags })
+}
+
+fn plain(op: &[u8], shape: &[u8], args: [u64;4]) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    form0(&op,&shape,args,false)
+}
+
+fn transfer(op: &[u8], shape: &[u8], args: [u64;4], base: u64, disp: i64) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    if base >= 32 { return None; }
+    let mut f = plain(&op,&shape,args)?;
+    f.base = base as usize;
+    f.disp = disp;
+    Some(f)
+}
+
+fn bits(w: u32, low: u32, width: u32) -> u64 {
+    ((w >> (low % 32)) & ((1u32 <<% (width % 32)) -% 1)) as u64
+}
+
+// Two 32-bit and two 64-bit spellings of three register operands. Number
+// 31 is the zero register here.
+fn integer(op: &[u8], w: u32, flags: bool) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    let d = bits(w,0,5);
+    let n = bits(w,5,5);
+    let m = bits(w,16,5);
+    let args = [d,n,m,0];
+    let wide = w >> 31 == 1;
+    let nz = if n == 31 { 1usize } else { 0usize };
+    let mz = if m == 31 { 2usize } else { 0usize };
+    let dz = if d == 31 { 4usize } else { 0usize };
+    let which = nz+mz+dz;
+    if wide {
+        if which == 0 { return form0(&op,b"x x x",args,flags); }
+        if which == 1 { return form0(&op,b"x zr x",args,flags); }
+        if which == 2 { return form0(&op,b"x x zr",args,flags); }
+        if which == 4 { return form0(&op,b"zr x x",args,flags); }
+    } else {
+        if which == 0 { return form0(&op,b"w w w",args,flags); }
+        if which == 1 { return form0(&op,b"w zr w",args,flags); }
+        if which == 2 { return form0(&op,b"w w zr",args,flags); }
+        if which == 4 { return form0(&op,b"zr w w",args,flags); }
+    }
+    None
+}
+
+fn add_immediate(w: u32) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    if (w >> 22) & 3 != 0 { return None; }
+    let wide = w >> 31 == 1;
+    let minus = (w >> 30) & 1 == 1;
+    let flags = (w >> 29) & 1 == 1;
+    let d = bits(w,0,5);
+    let n = bits(w,5,5);
+    let args = [d,n,bits(w,10,12),0];
+    if flags {
+        if !minus || n == 31 { return None; }
+        if d == 31 {
+            let short = [n,bits(w,10,12),0,0];
+            return if wide { form0(b"cmp",b"x imm",short,true) } else { form0(b"cmp",b"w imm",short,true) };
+        }
+        return if wide { form0(b"subs",b"x x imm",args,true) } else { form0(b"subs",b"w w imm",args,true) };
+    }
+    // The assembler spells an addition of zero to or from SP as a move.
+    if !minus && bits(w,10,12) == 0 && (d == 31 || n == 31) { return None; }
+    let op: [u8;3] = if minus { [115,117,98] } else { [97,100,100] };
+    if wide {
+        if d == 31 && n == 31 { return plain(&op,b"sp sp imm",args); }
+        if d == 31 { return plain(&op,b"sp x imm",args); }
+        if n == 31 { return plain(&op,b"x sp imm",args); }
+        return plain(&op,b"x x imm",args);
+    }
+    if d == 31 || n == 31 { return None; }
+    plain(&op,b"w w imm",args)
+}
+
+fn add_register(w: u32) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    // Shift kind and amount.
+    if (w >> 22) & 3 != 0 || bits(w,10,6) != 0 { return None; }
+    let wide = w >> 31 == 1;
+    let minus = (w >> 30) & 1 == 1;
+    let flags = (w >> 29) & 1 == 1;
+    let d = bits(w,0,5);
+    if flags && d == 31 {
+        let args = [bits(w,5,5),bits(w,16,5),0,0];
+        if args[0] == 31 || args[1] == 31 { return None; }
+        if minus { return if wide { form0(b"cmp",b"x x",args,true) } else { form0(b"cmp",b"w w",args,true) }; }
+        return if wide { form0(b"cmn",b"x x",args,true) } else { form0(b"cmn",b"w w",args,true) };
+    }
+    // Negation has its own mnemonic.
+    if minus && bits(w,5,5) == 31 { return None; }
+    if flags { return if minus { integer(b"subs",w,true) } else { integer(b"adds",w,true) }; }
+    if minus { integer(b"sub",w,false) } else { integer(b"add",w,false) }
+}
+
+fn logical(w: u32) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    if (w >> 22) & 3 != 0 || bits(w,10,6) != 0 { return None; }
+    let wide = w >> 31 == 1;
+    let kind = bits(w,29,2);
+    if (w >> 21) & 1 == 1 {
+        if kind != 0 { return None; }
+        return integer(b"bic",w,false);
+    }
+    if kind == 1 && bits(w,5,5) == 31 {
+        let args = [bits(w,0,5),bits(w,16,5),0,0];
+        if args[0] == 31 || args[1] == 31 { return None; }
+        return if wide { plain(b"mov",b"x x",args) } else { plain(b"mov",b"w w",args) };
+    }
+    if kind == 0 { return integer(b"and",w,false); }
+    if kind == 1 { return integer(b"orr",w,false); }
+    if kind == 2 { return integer(b"eor",w,false); }
+    None
+}
+
+fn immediates(w: u32) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    let wide = w >> 31 == 1;
+    let d = bits(w,0,5);
+    let n = bits(w,5,5);
+    // MOVZ without a shifted halfword.
+    if (w >> 23) & 0xff == 0xa5 {
+        if bits(w,21,2) != 0 || d == 31 { return None; }
+        let args = [d,bits(w,5,16),0,0];
+        return if wide { plain(b"mov",b"x imm",args) } else { plain(b"mov",b"w imm",args) };
+    }
+    // ANDS with a bit mask and no destination.
+    if (w >> 23) & 0xff == 0xe4 {
+        if d != 31 || n == 31 { return None; }
+        let mask = logical_mask(w)?;
+        let args = [n,mask,0,0];
+        return if wide { form0(b"tst",b"x imm",args,true) } else { form0(b"tst",b"w imm",args,true) };
+    }
+    // The two shift aliases of UBFM.
+    if (w >> 23) & 0xff == 0xa6 && wide {
+        if (w >> 22) & 1 == 0 || d == 31 || n == 31 { return None; }
+        let rotate = bits(w,16,6);
+        let last = bits(w,10,6);
+        if last == 63 { return plain(b"lsr",b"x x imm",[d,n,rotate,0]); }
+        if rotate == last +% 1 { return plain(b"lsl",b"x x imm",[d,n,63 -% last,0]); }
+    }
+    None
+}
+
+fn carries(w: u32) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    let minus = (w >> 30) & 1 == 1;
+    let flags = (w >> 29) & 1 == 1;
+    if minus && bits(w,5,5) == 31 { return None; }
+    if minus { if flags { integer(b"sbcs",w,true) } else { integer(b"sbc",w,false) } }
+    else if flags { integer(b"adcs",w,true) } else { integer(b"adc",w,false) }
+}
+
+// CSINC as CINC or CSET. The assembler prints the opposite condition,
+// and only the carry tests occur here.
+fn conditional(w: u32) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    let wide = w >> 31 == 1;
+    let d = bits(w,0,5);
+    let n = bits(w,5,5);
+    if n != bits(w,16,5) || d == 31 { return None; }
+    let code = bits(w,12,4) ^ 1;
+    if code != 2 && code != 3 { return None; }
+    if n == 31 {
+        let args = [d,code,0,0];
+        return if wide { plain(b"cset",b"x",args) } else { plain(b"cset",b"w",args) };
+    }
+    let args = [d,n,code,0];
+    if wide { plain(b"cinc",b"x x",args) } else { plain(b"cinc",b"w w",args) }
+}
+
+fn memory(w: u32) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    let t = bits(w,0,5);
+    let n = bits(w,5,5);
+    let load = (w >> 22) & 1 == 1;
+    let top = w >> 24;
+    // One X register at an unsigned scaled offset.
+    if top == 0xf9 && (w >> 23) & 1 == 0 {
+        let disp = 8 *% bits(w,10,12);
+        if t == 31 || disp > 32760 { return None; }
+        return if load { transfer(b"ldr",b"x mem",[t,0,0,0],n,disp as i64) }
+               else { transfer(b"str",b"x mem",[t,0,0,0],n,disp as i64) };
+    }
+    // One D register at base plus index.
+    if w >> 21 == 0x7e3 && bits(w,10,6) == 0x1a {
+        if bits(w,16,5) == 31 { return None; }
+        let mut f = transfer(b"ldr",b"d mem",[t,0,0,0],n,0)?;
+        f.index = Some(bits(w,16,5) as usize);
+        return Some(f);
+    }
+    // Pairs at a signed scaled offset.
+    let kind = top & 0xfe;
+    if (kind == 0xa8 || kind == 0x6c || kind == 0xac) && (w >> 23) & 3 == 2 {
+        let second = bits(w,10,5);
+        let scale = if kind == 0xac { 16i64 } else { 8i64 };
+        let field = sign_extend(bits(w,15,7),7)?;
+        if field < -64 || field > 63 { return None; }
+        let disp = field*scale;
+        let args = [t,second,0,0];
+        if load && t == second { return None; }
+        if kind == 0xa8 {
+            if t == 31 || second == 31 { return None; }
+            return if load { transfer(b"ldp",b"x x mem",args,n,disp) } else { transfer(b"stp",b"x x mem",args,n,disp) };
+        }
+        if kind == 0x6c {
+            return if load { transfer(b"ldp",b"d d mem",args,n,disp) } else { transfer(b"stp",b"d d mem",args,n,disp) };
+        }
+        return if load { transfer(b"ldp",b"q q mem",args,n,disp) } else { transfer(b"stp",b"q q mem",args,n,disp) };
+    }
+    None
+}
+
+fn jumps(w: u32, at: u64) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    if w == 0xd503201f { return plain(b"nop",b"",[0u64;4]); }
+    if w == 0xd65f03c0 { return plain(b"ret",b"",[0u64;4]); }
+    if (w >> 26) & 31 == 5 {
+        let target = relative(at,bits(w,0,26),26,2)?;
+        let args = [target,0,0,0];
+        return if w >> 31 == 1 { plain(b"bl",b"imm",args) } else { plain(b"b",b"imm",args) };
+    }
+    if w >> 24 == 0x54 && (w >> 4) & 1 == 0 {
+        let target = relative(at,bits(w,5,19),19,2)?;
+        let args = [target,0,0,0];
+        let c = bits(w,0,4);
+        if c == 0 { return plain(b"b.eq",b"imm",args); }
+        if c == 1 { return plain(b"b.ne",b"imm",args); }
+        if c == 2 { return plain(b"b.hs",b"imm",args); }
+        if c == 3 { return plain(b"b.lo",b"imm",args); }
+        if c == 8 { return plain(b"b.hi",b"imm",args); }
+        if c == 9 { return plain(b"b.ls",b"imm",args); }
+        return None;
+    }
+    if (w >> 25) & 63 == 0x1a {
+        let target = relative(at,bits(w,5,19),19,2)?;
+        let args = [bits(w,0,5),target,0,0];
+        if args[0] == 31 { return None; }
+        let nonzero = (w >> 24) & 1 == 1;
+        if w >> 31 == 1 { return if nonzero { plain(b"cbnz",b"x imm",args) } else { plain(b"cbz",b"x imm",args) }; }
+        return if nonzero { plain(b"cbnz",b"w imm",args) } else { plain(b"cbz",b"w imm",args) };
+    }
+    if (w >> 25) & 63 == 0x1b {
+        let target = relative(at,bits(w,5,14),14,2)?;
+        let place = (32 *% bits(w,31,1)) | bits(w,19,5);
+        let args = [bits(w,0,5),place,target,0];
+        if args[0] == 31 { return None; }
+        let nonzero = (w >> 24) & 1 == 1;
+        if w >> 31 == 1 { return if nonzero { plain(b"tbnz",b"x imm imm",args) } else { plain(b"tbz",b"x imm imm",args) }; }
+        return if nonzero { plain(b"tbnz",b"w imm imm",args) } else { plain(b"tbz",b"w imm imm",args) };
+    }
+    None
+}
+
+// Three SIMD operands of one arrangement.
+fn lanes(op: &[u8], full: bool, size: u64, args: [u64;4]) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    if full {
+        if size == 0 { return plain(&op,b"16b 16b 16b",args); }
+        if size == 1 { return plain(&op,b"8h 8h 8h",args); }
+        if size == 2 { return plain(&op,b"4s 4s 4s",args); }
+        return plain(&op,b"2d 2d 2d",args);
+    }
+    if size == 0 { return plain(&op,b"8b 8b 8b",args); }
+    if size == 1 { return plain(&op,b"4h 4h 4h",args); }
+    if size == 2 { return plain(&op,b"2s 2s 2s",args); }
+    None
+}
+
+fn three_same(w: u32) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    let full = (w >> 30) & 1 == 1;
+    let upper = (w >> 29) & 1 == 1;
+    let size = bits(w,22,2);
+    let code = bits(w,11,5);
+    let args = [bits(w,0,5),bits(w,5,5),bits(w,16,5),0];
+    if code == 3 {
+        if !upper {
+            if size == 2 && args[1] == args[2] {
+                let two = [args[0],args[1],0,0];
+                return if full { plain(b"mov",b"16b 16b",two) } else { plain(b"mov",b"8b 8b",two) };
+            }
+            if size == 0 { return lanes(b"and",full,0,args); }
+            if size == 1 { return lanes(b"bic",full,0,args); }
+            if size == 2 { return lanes(b"orr",full,0,args); }
+            return lanes(b"orn",full,0,args);
+        }
+        if size == 0 { return lanes(b"eor",full,0,args); }
+        if size == 1 { return lanes(b"bsl",full,0,args); }
+        if size == 2 { return lanes(b"bit",full,0,args); }
+        return lanes(b"bif",full,0,args);
+    }
+    if code == 16 { return if upper { lanes(b"sub",full,size,args) } else { lanes(b"add",full,size,args) }; }
+    if code == 17 { return if upper { lanes(b"cmeq",full,size,args) } else { lanes(b"cmtst",full,size,args) }; }
+    if code == 6 { return if upper { lanes(b"cmhi",full,size,args) } else { lanes(b"cmgt",full,size,args) }; }
+    if code == 7 { return if upper { lanes(b"cmhs",full,size,args) } else { lanes(b"cmge",full,size,args) }; }
+    None
+}
+
+fn widening(w: u32) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    let full = (w >> 30) & 1 == 1;
+    let size = bits(w,22,2);
+    let args = [bits(w,0,5),bits(w,5,5),bits(w,16,5),0];
+    if (w >> 29) & 1 == 0 { return None; }
+    if full {
+        if size == 0 { return plain(b"uaddw2",b"8h 8h 16b",args); }
+        if size == 1 { return plain(b"uaddw2",b"4s 4s 8h",args); }
+        if size == 2 { return plain(b"uaddw2",b"2d 2d 4s",args); }
+    } else {
+        if size == 0 { return plain(b"uaddw",b"8h 8h 8b",args); }
+        if size == 1 { return plain(b"uaddw",b"4s 4s 4h",args); }
+        if size == 2 { return plain(b"uaddw",b"2d 2d 2s",args); }
+    }
+    None
+}
+
+fn shift_long(w: u32) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    let full = (w >> 30) & 1 == 1;
+    let field = bits(w,16,7);
+    let two = [bits(w,0,5),bits(w,5,5)];
+    if (w >> 29) & 1 == 0 || field < 8 || field >= 64 { return None; }
+    if field < 16 {
+        let args = [two[0],two[1],field-8,0];
+        return if full { plain(b"ushll2",b"8h 16b imm",args) } else { plain(b"ushll",b"8h 8b imm",args) };
+    }
+    if field < 32 {
+        let args = [two[0],two[1],field-16,0];
+        return if full { plain(b"ushll2",b"4s 8h imm",args) } else { plain(b"ushll",b"4s 4h imm",args) };
+    }
+    let args = [two[0],two[1],field-32,0];
+    if full { plain(b"ushll2",b"2d 4s imm",args) } else { plain(b"ushll",b"2d 2s imm",args) }
+}
+
+fn compare_zero(w: u32) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    let full = (w >> 30) & 1 == 1;
+    let size = bits(w,22,2);
+    let args = [bits(w,0,5),bits(w,5,5),0,0];
+    if (w >> 29) & 1 == 1 { return None; }
+    if full {
+        if size == 0 { return plain(b"cmeq",b"16b 16b imm",args); }
+        if size == 1 { return plain(b"cmeq",b"8h 8h imm",args); }
+        if size == 2 { return plain(b"cmeq",b"4s 4s imm",args); }
+        return plain(b"cmeq",b"2d 2d imm",args);
+    }
+    if size == 0 { return plain(b"cmeq",b"8b 8b imm",args); }
+    if size == 1 { return plain(b"cmeq",b"4h 4h imm",args); }
+    if size == 2 { return plain(b"cmeq",b"2s 2s imm",args); }
+    None
+}
+
+fn across(w: u32) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    let full = (w >> 30) & 1 == 1;
+    let args = [bits(w,0,5),bits(w,5,5),0,0];
+    let code = bits(w,12,5);
+    // Byte lanes only.
+    if (w >> 29) & 1 == 0 || bits(w,22,2) != 0 { return None; }
+    if code == 10 { return if full { plain(b"umaxv",b"b 16b",args) } else { plain(b"umaxv",b"b 8b",args) }; }
+    if code == 3 { return if full { plain(b"uaddlv",b"h 16b",args) } else { plain(b"uaddlv",b"h 8b",args) }; }
+    None
+}
+
+fn simd(w: u32) -> Option<Form> uses alloc
+    ensures match result { Some(f) => f.base < 32, None => true, }
+{
+    let args = [bits(w,0,5),bits(w,5,5),0,0];
+    if w >> 10 == 0x178ac6 && (w >> 22) & 3 == 2 { return None; }
+    // FMOV from the low lane to an integer register.
+    if w >> 10 == 0x78980 && args[0] != 31 { return plain(b"fmov",b"w s",args); }
+    if w >> 10 == 0x279980 && args[0] != 31 { return plain(b"fmov",b"x d",args); }
+    // Scalar ADDP of two doublewords.
+    if w >> 10 == 0x17bc6e { return plain(b"addp",b"d 2d",args); }
+    // UMOV of a byte or a doubleword.
+    if w >> 21 == 0x70 && bits(w,10,6) == 0x0f && (w >> 16) & 1 == 1 && args[0] != 31 {
+        let mut f = plain(b"umov",b"w 1b",args)?;
+        f.lane = Some(bits(w,17,4));
+        return Some(f);
+    }
+    if w >> 21 == 0x270 && bits(w,10,6) == 0x0f && bits(w,16,4) == 8 && args[0] != 31 {
+        let mut f = plain(b"mov",b"x 1d",args)?;
+        f.lane = Some(bits(w,20,1));
+        return Some(f);
+    }
+    if w >> 31 != 0 { return None; }
+    if (w >> 24) & 31 == 14 {
+        if (w >> 21) & 1 == 1 && (w >> 10) & 1 == 1 { return three_same(w); }
+        if (w >> 21) & 1 == 1 && bits(w,10,6) == 4 { return widening(w); }
+        if bits(w,17,5) == 16 && bits(w,10,7) == 0x26 { return compare_zero(w); }
+        if bits(w,17,5) == 24 && bits(w,10,2) == 2 { return across(w); }
+        return None;
+    }
+    if (w >> 23) & 63 == 30 {
+        // MOVI of byte lanes, or of a doubleword whose bytes are all clear.
+        if bits(w,19,4) == 0 && bits(w,10,6) == 0x39 {
+            let value = (32 *% bits(w,16,3)) | bits(w,5,5);
+            let row = [args[0],value,0,0];
+            let full = (w >> 30) & 1 == 1;
+            if (w >> 29) & 1 == 0 { return if full { plain(b"movi",b"16b imm",row) } else { plain(b"movi",b"8b imm",row) }; }
+            if full && value == 0 { return plain(b"movi",b"2d imm",row); }
+            return None;
+        }
+        if bits(w,10,6) == 0x29 { return shift_long(w); }
+    }
+    None
+}
+
+pub fn form(word: u32, at: u64) -> Option<Form> {
+    let w = word;
+    let group = (w >> 24) & 31;
+    if group == 17 { return add_immediate(w); }
+    if group == 11 && (w >> 21) & 1 == 0 { return add_register(w); }
+    if group == 10 && w >> 24 != 0x54 && (w >> 28) & 7 != 5 { return logical(w); }
+    if group == 18 || group == 19 { return immediates(w); }
+    if (w >> 21) & 255 == 0xd0 && bits(w,10,6) == 0 { return carries(w); }
+    if (w >> 21) & 1023 == 0xd4 && bits(w,10,2) == 1 { return conditional(w); }
+    match memory(w) { Some(f) => { return Some(f); }, None => (), }
+    match jumps(w,at) { Some(f) => { return Some(f); }, None => (), }
+    simd(w)
+}

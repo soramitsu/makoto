@@ -39,13 +39,14 @@ sh "$d/suffix_results/test.sh"
 
 The [entry, step and scalar checks](vector_paths/README.md) replay 89
 observations and 51 instruction edits. Repeat the first 33 edits with
-Capstone and Z3 on the pinned subranges. The remaining 18 require the
-two full scalar links for a live run.
+Z3 on the pinned subranges. The remaining 18 use Capstone as well and
+require the two full scalar links for a live run.
 
 ```sh
 sh "$d/vector_paths/test.sh"
-"$py" -OB "$d/vector_entry.py" --controls
-"$py" -OB "$d/vector_step.py" --controls
+sh "$d/vector_proof/test.sh"
+sh "$d/vector_proof/run.sh" entry --controls
+sh "$d/vector_proof/run.sh" step --controls
 "$py" -OB "$d/vector_scalar.py" --controls
 # With the grouped timing archives installed
 "$py" -OB "$d/vector_scalar.py" --controls target/services-02/niuepay-vector
@@ -271,9 +272,9 @@ leave the previous totals and cursor available for the scalar call.
 
 | Linked region | Coverage | Invariants checked |
 | --- | ---: | --- |
-| [Entry and return](vector_entry.py) | 0–71 and 412–421 | Eight shape decisions, 96-byte ledger, short path, register restoration and return count |
-| [Vector step](vector_step.py) | 72–279 | 26 loaded values, 400 input bytes per step, 11 vector accumulators, loop bounds, masks and exits |
-| [Commit and suffix](vector_commit.py) | 280–411 | Seven guards, rollback, two 64-bit counts, five 128-bit sums and all eight suffix arguments |
+| [Entry and return](vector_proof/src/entry.mkt) | 0–71 and 412–421 | Eight shape decisions, 96-byte ledger, short path, register restoration and return count |
+| [Vector step](vector_proof/src/step.mkt) | 72–279 | 26 loaded values, 400 input bytes per step, 11 vector accumulators, loop bounds, masks and exits |
+| [Commit and suffix](vector_proof/src/commit.mkt) | 280–411 | Seven guards, rollback, two 64-bit counts, five 128-bit sums and all eight suffix arguments |
 | [Scalar access](vector_scalar.py) | 1,527 words | Twelve impossible edges exclude 472 words. All 1,055 remaining words have access, stack and progress checks |
 | [Scalar arithmetic](suffix_results/README.md) | Same scalar function | 55 paths, 64 arithmetic refutations and two carry identities for the checked and fast loops |
 | [Scalar selector](vector_checks/src/selector.mkt) | 577 of the scalar words | 256 adjacent changes across 257 bytes and the exact 1,024-row and 96-change thresholds |

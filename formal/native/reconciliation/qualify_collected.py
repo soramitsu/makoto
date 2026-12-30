@@ -429,13 +429,10 @@ def grouped_observations(action, evidence, dest, sail=None, proofs=None):
     from tempfile import TemporaryDirectory
     import core_binding
     if __package__:
-        from . import (vector_entry, vector_step, vector_commit,
-                       vector_scalar, vector_caller, vector_isa,
+        from . import (vector_entry, vector_scalar, vector_caller, vector_isa,
                        vector_segments)
     else:
         import vector_entry
-        import vector_step
-        import vector_commit
         import vector_scalar
         import vector_caller
         import vector_isa
@@ -488,7 +485,21 @@ def grouped_observations(action, evidence, dest, sail=None, proofs=None):
             save(label+str(i), data)
 
     paths, other = json.loads((dest/"requests").read_bytes())
-    checkers = dict(entry=vector_entry.audit, step=vector_step.audit, commit=vector_commit.audit,
+
+    def native(suite):
+        """Run the grouped proof with its own solver process."""
+        env = dict(os.environ, IMAGE_TOOL=str(core_binding.checker_path("image")))
+        for package in ("vector_proof", "vector_paths", "timed_closure", "image_fields"):
+            env[package.upper()] = str(core_binding.checker_path("reconciliation/" + package))
+
+        def audit(image, kind, *, mutations):
+            command = ["sh", HERE/"vector_proof/run.sh", suite, "--image", image, "--kind", kind]
+            result = subprocess.run(command + ["--mutations"]*mutations, capture_output=True, env=env)
+            require(result.returncode == 0, result.stderr.decode().strip() or "incomplete vector proof")
+            return json.loads(result.stdout)
+        return audit
+
+    checkers = dict(entry=native("entry"), step=native("step"), commit=native("commit"),
                     scalar=vector_scalar.audit, result=vector_scalar.audit_result,
                     selector=vector_scalar.audit_selector, caller=vector_caller.audit)
     def fields():

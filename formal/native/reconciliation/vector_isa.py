@@ -10,7 +10,9 @@ from functools import cache
 from hashlib import sha256
 from importlib.metadata import version
 import json
+import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 
 import capstone as cs
@@ -29,6 +31,7 @@ check, const, lane, resize = spec.check, spec.const, spec.lane, spec.resize
 import core_binding
 
 cross = sl.cross
+HERE = Path(__file__).resolve().parent
 
 
 class Effects(spec.Effects):
@@ -431,16 +434,11 @@ def observe(model, command, *args):
                                              z.UDiv(y, x)], "vector")
         return [quotient == same, quotient == swapped]
     if command == "swap":
-        if __package__:
-            from . import vector_commit as commit
-        else:
-            import vector_commit as commit
-        state = commit.State({}, 0)
-        state.reg["x20"] = state.reg["x26"] = state.i+256
-        state.group_layout(state.i, state.old, entering=True)
-        left, right = args
-        state.mem[left], state.mem[right] = state.mem[right], state.mem[left]
-        return state.group_layout(state.i, state.old, entering=True)
+        from core_binding import checker_path
+        env = dict(os.environ, VECTOR_PROOF=str(checker_path("reconciliation/vector_proof")))
+        reason, = json.loads(subprocess.check_output(
+            ["sh", HERE/"vector_proof/run.sh", "commit", "--swap", *map(str, args)], env=env))
+        raise ValueError(reason)
     raise ValueError("unknown grouped instruction control")
 
 

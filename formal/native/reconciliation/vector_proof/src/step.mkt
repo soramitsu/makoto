@@ -1,0 +1,947 @@
+// Replay the linked record_batch NEON loop against blocked.h on symbolic
+// rows. Word numbers are relative to the public entry. The cuts are 72
+// (initial layout), 83 (group), 114 (eight rows), 270 (reduction), 280
+// and 368. Assume stable, readable input objects of the supplied lengths
+// and a separate writable stack frame. Addresses are checked before
+// symbolic load values are supplied. The decoder, these instruction
+// semantics, the transcription of blocked.h and the solver are trusted.
+// This is a local equivalence check, not an ISA model.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::ends_with;
+use std::little_endian::load32;
+use forms::Form;
+use forms::form;
+use cuts::layout;
+use script::symbol;
+use script::define;
+use script::gather;
+use script::prove;
+use script::refuse;
+use script::refuse_at;
+
+// Values by register number and by eight-byte stack slot. Zero marks a
+// location that is not live. Reading one ends the replay.
+#[derive(Copy)]
+struct State {
+    x: [usize;32],
+    v: [usize;32],
+    stack: [usize;56],
+}
+
+struct Replay {
+    code: Vec<Form>,
+    // The table described in cuts.
+    values: [usize;26],
+    pointers: [usize;8],
+    rows: [usize;64],
+    offsets: [usize;8],
+    reads: usize,
+    bytes: usize,
+    row: usize,
+    iteration: usize,
+    cursor: usize,
+    group: usize,
+    inside: usize,
+}
+
+fn column(j: usize) -> [u8;2] {
+    let names = [[107u8,95],[115,95],[99,95],[119,95],[110,95],[97,99],[97,102],[102,95]];
+    if j < 8 { names[j] } else { [63,63] }
+}
+
+// Append a column name. The two-letter names have no underscore.
+fn named(prefix: &[u8], j: usize, suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let name = column(j);
+    let n = if name[1] == 95 { 1usize } else { 2usize };
+    let head = concat(&prefix,&name[0..n])?;
+    concat(&head,&suffix)
+}
+
+fn with_number(prefix: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = copy(&prefix)?;
+    let ok = append_decimal(&mut out,n as u64);
+    if ok { Some(out) } else { None }
+}
+
+fn total(i: usize) -> [u8;2] {
+    let names = [[109u8,0],[115,104],[115,108],[99,104],[99,108],[119,104],
+                 [119,108],[112,0],[113,104],[113,108],[112,104],[112,108]];
+    if i < 12 { names[i] } else { [63,63] }
+}
+
+fn small(j: usize) -> bool { j == 0 || j == 7 }
+
+// The low and the carry register of the four row sums. The remaining
+// accumulators are the payments, the flags and the mismatch lanes.
+const ACCUMULATORS: [usize;11] = [5,6,24,17,18,7,16,21,23,20,22];
+const CONSTANTS: [u64;5] = [1,7,15,4,11];
+
+fn literal(s: &mut Script, value: u64, width: u32) -> Option<usize> uses alloc {
+    let none: [usize;0] = [];
+    let numbers = [value,width as u64];
+    let id = define(&mut s,width,b"(_ bv# #)",&none,&numbers)?;
+    Some(id)
+}
+
+fn unary(s: &mut Script, width: u32, pattern: &[u8], a: usize) -> Option<usize> uses alloc {
+    let values = [a];
+    let none: [u64;0] = [];
+    let id = define(&mut s,width,&pattern,&values,&none)?;
+    Some(id)
+}
+
+fn pair(s: &mut Script, width: u32, pattern: &[u8], a: usize, b: usize) -> Option<usize> uses alloc {
+    let values = [a,b];
+    let none: [u64;0] = [];
+    let id = define(&mut s,width,&pattern,&values,&none)?;
+    Some(id)
+}
+
+fn plus(s: &mut Script, a: usize, n: u64) -> Option<usize> uses alloc {
+    let values = [a];
+    let numbers = [n];
+    let id = define(&mut s,64,b"(bvadd % (_ bv# 64))",&values,&numbers)?;
+    Some(id)
+}
+
+fn slice(s: &mut Script, a: usize, low: u32, width: u32) -> Option<usize> uses alloc {
+    if width == 0 || width > 128 || low > 128 { return None; }
+    let values = [a];
+    let numbers = [(low+width-1) as u64,low as u64];
+    let id = define(&mut s,width,b"((_ extract # #) %)",&values,&numbers)?;
+    Some(id)
+}
+
+fn lane(s: &mut Script, a: usize, j: u32, width: u32) -> Option<usize> uses alloc {
+    if j > 16 || width > 64 { return None; }
+    let id = slice(&mut s,a,j*width,width)?;
+    Some(id)
+}
+
+fn wide(s: &mut Script, a: usize, from: u32, to: u32) -> Option<usize> uses alloc {
+    if from > to { return None; }
+    if from == to { return Some(a); }
+    let values = [a];
+    let numbers = [(to-from) as u64];
+    let id = define(&mut s,to,b"((_ zero_extend #) %)",&values,&numbers)?;
+    Some(id)
+}
+
+// Increasing lane numbers correspond to increasing addresses, so the
+// first item ends up in the low bits.
+fn pack(s: &mut Script, items: &[usize], width: u32) -> Option<usize> uses alloc {
+    if items.len() == 0 || items.len() > 16 || width > 64 { return None; }
+    if items.len() == 1 { return Some(items[0]); }
+    let mut order: Vec<usize> = vec_new();
+    let mut left = items.len();
+    while left > 0
+        invariant left <= items.len()
+        decreases left
+    {
+        left = left-1;
+        let room = vec_try_reserve(&mut order,1);
+        if !room { return None; }
+        vec_push(&mut order,items[left]);
+    }
+    let id = gather(&mut s,width *% (items.len() as% u32),b"concat",&order)?;
+    Some(id)
+}
+
+fn note(items: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut items,1);
+    if !room { return None; }
+    vec_push(&mut items,id);
+    Some(())
+}
+
+// All ones where the predicate holds.
+fn mask(s: &mut Script, test: usize, width: u32) -> Option<usize> uses alloc {
+    let values = [test];
+    let ones = if width == 64 { u64::MAX } else { 255u64 };
+    let numbers = [ones,width as u64,width as u64];
+    let id = define(&mut s,width,b"(ite % (_ bv# #) (_ bv0 #))",&values,&numbers)?;
+    Some(id)
+}
+
+fn vector(state: &State, n: u64) -> Option<usize> {
+    if n >= 32 { return None; }
+    let id = state.v[n as usize];
+    if id == 0 { None } else { Some(id) }
+}
+
+fn integer(state: &State, n: u64) -> Option<usize> {
+    if n >= 31 { return None; }
+    let id = state.x[n as usize];
+    if id == 0 { None } else { Some(id) }
+}
+
+fn lane_operation(s: &mut Script, op: &[u8], x: usize, y: usize, width: u32) -> Option<usize> uses alloc {
+    if equal(&op,b"add") { let id = pair(&mut s,width,b"(bvadd % %)",x,y)?; return Some(id); }
+    if equal(&op,b"sub") { let id = pair(&mut s,width,b"(bvsub % %)",x,y)?; return Some(id); }
+    let test = if equal(&op,b"cmhi") { pair(&mut s,0,b"(bvugt % %)",x,y)? }
+        else if equal(&op,b"cmtst") {
+            let both = pair(&mut s,width,b"(bvand % %)",x,y)?;
+            let values = [both];
+            let numbers = [width as u64];
+            define(&mut s,0,b"(not (= % (_ bv0 #)))",&values,&numbers)?
+        } else { pair(&mut s,0,b"(= % %)",x,y)? };
+    let id = mask(&mut s,test,width)?;
+    Some(id)
+}
+
+fn is(f: &Form, op: &[u8], shape: &[u8]) -> bool {
+    equal(&f.op,&op) && equal(&f.shape,&shape)
+}
+
+fn reduction(s: &mut Script, f: &Form, left: usize) -> Option<usize> uses alloc {
+    let top = is(&f,b"umaxv",b"b 8b") || is(&f,b"umaxv",b"b 16b");
+    if !top && !is(&f,b"uaddlv",b"h 8b") { refuse(&mut s,b"bad horizontal reduction"); return None; }
+    let n = if equal(&f.shape,b"b 16b") { 16u32 } else { 8u32 };
+    let width = if top { 8u32 } else { 16u32 };
+    let first = lane(&mut s,left,0,8)?;
+    let mut acc = wide(&mut s,first,8,width)?;
+    for j in 1u32..n {
+        let byte = lane(&mut s,left,j,8)?;
+        let item = wide(&mut s,byte,8,width)?;
+        if top {
+            let test = pair(&mut s,0,b"(bvugt % %)",acc,item)?;
+            let values = [test,acc,item];
+            let none: [u64;0] = [];
+            acc = define(&mut s,8,b"(ite % % %)",&values,&none)?;
+        } else { acc = pair(&mut s,16,b"(bvadd % %)",acc,item)?; }
+    }
+    let id = wide(&mut s,acc,width,128)?;
+    Some(id)
+}
+
+fn widen(s: &mut Script, f: &Form, left: usize) -> Option<usize> uses alloc {
+    let short = is(&f,b"ushll",b"8h 8b imm");
+    let low = is(&f,b"ushll",b"4s 4h imm");
+    let high = is(&f,b"ushll2",b"4s 8h imm");
+    if f.args[2] != 0 || !(short || low || high) {
+        refuse(&mut s,b"unexpected widen shape or shift");
+        return None;
+    }
+    let width = if short { 8u32 } else { 16u32 };
+    let n = if short { 8u32 } else { 4u32 };
+    let first = if high { 4u32 } else { 0u32 };
+    let mut items: Vec<usize> = vec_new();
+    for j in 0u32..n {
+        let part = lane(&mut s,left,first+j,width)?;
+        let item = wide(&mut s,part,width,2*width)?;
+        note(&mut items,item)?;
+    }
+    let id = pack(&mut s,&items,2*width)?;
+    Some(id)
+}
+
+fn widen_add(s: &mut Script, f: &Form, state: &State, left: usize) -> Option<usize> uses alloc {
+    let low = is(&f,b"uaddw",b"2d 2d 2s");
+    if !low && !is(&f,b"uaddw2",b"2d 2d 4s") { refuse(&mut s,b"unexpected widen-add shape"); return None; }
+    let right = vector(&state,f.args[2])?;
+    let first = if low { 0u32 } else { 2u32 };
+    let mut items: Vec<usize> = vec_new();
+    for j in 0u32..2 {
+        let x = lane(&mut s,left,j,64)?;
+        let part = lane(&mut s,right,first+j,32)?;
+        let y = wide(&mut s,part,32,64)?;
+        let item = pair(&mut s,64,b"(bvadd % %)",x,y)?;
+        note(&mut items,item)?;
+    }
+    let id = pack(&mut s,&items,64)?;
+    Some(id)
+}
+
+// Interpret the admitted SIMD forms, including the zeroed upper half of
+// a short destination.
+fn neon(s: &mut Script, f: &Form, state: &State) -> Option<usize> uses alloc {
+    if equal(&f.op,b"movi") {
+        if !(equal(&f.shape,b"8b imm") || equal(&f.shape,b"2d imm") && f.args[1] == 0) {
+            refuse(&mut s,b"invalid movi");
+            return None;
+        }
+        let bytes = literal(&mut s,(f.args[1] % 256) *% 0x0101010101010101,64)?;
+        let id = wide(&mut s,bytes,64,128)?;
+        return Some(id);
+    }
+    let left = vector(&state,f.args[1])?;
+    if is(&f,b"mov",b"8b 8b") {
+        let part = slice(&mut s,left,0,64)?;
+        let id = wide(&mut s,part,64,128)?;
+        return Some(id);
+    }
+    if equal(&f.op,b"umaxv") || equal(&f.op,b"uaddlv") { let id = reduction(&mut s,&f,left)?; return Some(id); }
+    if equal(&f.op,b"ushll") || equal(&f.op,b"ushll2") { let id = widen(&mut s,&f,left)?; return Some(id); }
+    if equal(&f.op,b"uaddw") || equal(&f.op,b"uaddw2") { let id = widen_add(&mut s,&f,&state,left)?; return Some(id); }
+
+    let short = equal(&f.shape,b"8b 8b 8b");
+    let full = equal(&f.shape,b"16b 16b 16b");
+    let double = equal(&f.shape,b"2d 2d 2d");
+    let zero = is(&f,b"cmeq",b"2d 2d imm");
+    if !(short || full || double || zero) { refuse(&mut s,b"unexpected SIMD shape"); return None; }
+    let right = if zero { literal(&mut s,0,128)? } else { vector(&state,f.args[2])? };
+    if short || full {
+        let bitwise = if equal(&f.op,b"and") { pair(&mut s,128,b"(bvand % %)",left,right)? }
+            else if equal(&f.op,b"orr") { pair(&mut s,128,b"(bvor % %)",left,right)? }
+            else if equal(&f.op,b"eor") { pair(&mut s,128,b"(bvxor % %)",left,right)? }
+            else if equal(&f.op,b"bic") { pair(&mut s,128,b"(bvand % (bvnot %))",left,right)? }
+            else if equal(&f.op,b"bsl") {
+                let keep = vector(&state,f.args[0])?;
+                let values = [keep,left,keep,right];
+                let none: [u64;0] = [];
+                define(&mut s,128,b"(bvor (bvand % %) (bvand (bvnot %) %))",&values,&none)?
+            } else { 0usize };
+        if bitwise != 0 {
+            if full { return Some(bitwise); }
+            let part = slice(&mut s,bitwise,0,64)?;
+            let id = wide(&mut s,part,64,128)?;
+            return Some(id);
+        }
+    }
+    let common = equal(&f.op,b"add") || equal(&f.op,b"cmeq");
+    let other = equal(&f.op,b"sub") || equal(&f.op,b"cmhi") || equal(&f.op,b"cmtst");
+    if !(double && (common || other) || short && common || zero) {
+        refuse(&mut s,b"unsupported lane operation");
+        return None;
+    }
+    let width = if short { 8u32 } else { 64u32 };
+    let n = if short { 8u32 } else { 2u32 };
+    let mut items: Vec<usize> = vec_new();
+    for j in 0u32..n {
+        let x = lane(&mut s,left,j,width)?;
+        let y = lane(&mut s,right,j,width)?;
+        let item = lane_operation(&mut s,&f.op,x,y,width)?;
+        note(&mut items,item)?;
+    }
+    let packed = pack(&mut s,&items,width)?;
+    let id = wide(&mut s,packed,width *% n,128)?;
+    Some(id)
+}
+
+// A decoder that stops early leaves the fragment incomplete. Words that
+// it reads but the replay does not admit have their own refusals.
+fn decode(s: &mut Script, fragment: &[u8]) -> Option<Vec<Form>> uses alloc {
+    if fragment.len() != 832 { refuse(&mut s,b"wrong vector fragment length"); return None; }
+    let mut out: Vec<Form> = vec_new();
+    for i in 0usize..208 {
+        let pc = (72+i) as u64;
+        let f = match form(load32(&fragment,4*i),4*pc) {
+            Some(f) => f,
+            None => { refuse(&mut s,b"incomplete ARM64 decoding"); return None; },
+        };
+        if f.flags != (pc == 95 || pc == 268 || pc == 276) { refuse_at(&mut s,b"unsupported mode at",pc); return None; }
+        let indexed = match f.lane { Some(n) => n == 0 && pc == 274, None => pc != 274, };
+        if !indexed { refuse(&mut s,b"bad lane index"); return None; }
+        if f.shape.len() == 0 { refuse_at(&mut s,b"unsupported operand-free instruction at",pc); return None; }
+        for k in 0usize..f.shape.len() {
+            // `sp` and `zr` have no register number.
+            if k+1 < f.shape.len() && (f.shape[k+1] == 112 || f.shape[k+1] == 114) {
+                refuse(&mut s,b"unhandled register");
+                return None;
+            }
+        }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,f);
+    }
+    Some(out)
+}
+
+fn blank() -> State {
+    State { x: [0usize;32], v: [0usize;32], stack: [0usize;56] }
+}
+
+fn place(state: &mut State, initial: bool, values: &[usize;26]) -> Option<()> {
+    for k in 0usize..32 {
+        match layout(initial,k) {
+            Some(p) => {
+                if p.at/8 >= 56 || p.value >= 26 || !p.stack && p.at >= 32 { return None; }
+                if p.stack { state.stack[p.at/8] = values[p.value]; }
+                else { state.x[p.at] = values[p.value]; }
+            },
+            None => { return Some(()); },
+        }
+    }
+    None
+}
+
+// The caller's table with another row number.
+fn at_row(s: &mut Script, values: [usize;26], row: usize) -> Option<[usize;26]> uses alloc {
+    let mut out = values;
+    let eight = unary(&mut s,64,b"(bvmul % (_ bv8 64))",row)?;
+    let limit = plus(&mut s,row,256)?;
+    out[22] = row;
+    out[23] = eight;
+    out[24] = limit;
+    Some(out)
+}
+
+fn group(s: &mut Script, values: [usize;26]) -> Option<State> uses alloc {
+    let mut state = blank();
+    place(&mut state,false,&values)?;
+    for n in 0usize..5 {
+        let low = literal(&mut s,CONSTANTS[n] *% 0x0101010101010101,64)?;
+        let id = wide(&mut s,low,64,128)?;
+        state.v[n] = id;
+    }
+    Some(state)
+}
+
+fn bias(j: usize) -> [usize;2] {
+    let rows = [[0usize,0],[9,48],[14,48],[30,32],[25,48],[12,32],[15,32],[0,0]];
+    if j < 8 { rows[j] } else { [0,0] }
+}
+
+// The layout at the head of the eight-row loop. The bound moves from x17
+// to x26 and the maintenance count to its spill.
+fn inner(s: &mut Script, m: &Replay, values: [usize;26], iteration: usize, acc: &[usize]) -> Option<State> uses alloc {
+    let mut state = group(&mut s,values)?;
+    state.stack[10] = state.x[28];
+    state.x[26] = state.x[17];
+    state.x[17] = 0;
+    let row = values[22];
+    state.x[20] = pair(&mut s,64,b"(bvadd % (bvmul (_ bv8 64) %))",row,iteration)?;
+    state.x[27] = m.pointers[0];
+    state.x[28] = m.pointers[7];
+    for j in 1usize..7 {
+        let b = bias(j);
+        let ids = [m.pointers[j],iteration];
+        let numbers = [b[1] as u64];
+        let id = define(&mut s,64,b"(bvadd (bvadd % (_ bv# 64)) (bvmul (_ bv64 64) %))",&ids,&numbers)?;
+        if b[0] >= 32 { return None; }
+        state.x[b[0]] = id;
+    }
+    if acc.len() == 11 {
+        for k in 0usize..11 {
+            let r = ACCUMULATORS[k];
+            if r >= 32 || k >= acc.len() { return None; }
+            state.v[r] = acc[k];
+        }
+    }
+    Some(state)
+}
+
+fn compare(s: &mut Script, label: &[u8], section: &[u8], actual: &[usize], expected: &[usize]) -> Option<()> uses alloc {
+    let text = concat(&label,&section)?;
+    let mut parts: Vec<usize> = vec_new();
+    for k in 0usize..expected.len() {
+        if expected[k] != 0 {
+            if k >= actual.len() || actual[k] == 0 {
+                let reason = concat(&text,b": missing location")?;
+                refuse(&mut s,&reason);
+                return None;
+            }
+            let same = pair(&mut s,0,b"(= % %)",actual[k],expected[k])?;
+            note(&mut parts,same)?;
+        }
+    }
+    if parts.len() == 0 { return Some(()); }
+    let claim = gather(&mut s,0,b"and",&parts)?;
+    let none: [usize;0] = [];
+    prove(&mut s,&none,claim,&text)?;
+    Some(())
+}
+
+fn compare_states(s: &mut Script, label: &[u8], actual: &State, expected: &State) -> Option<()> uses alloc {
+    compare(&mut s,&label,b" x",&actual.x,&expected.x)?;
+    compare(&mut s,&label,b" stack",&actual.stack,&expected.stack)?;
+    compare(&mut s,&label,b" v",&actual.v,&expected.v)?;
+    Some(())
+}
+
+// Spills and reloads. The number is the displacement, plus 1 for a load
+// and 2 for a pair.
+fn spill(pc: usize) -> Option<usize> {
+    if pc == 73 { return Some(0x108+1); }
+    if pc == 74 { return Some(0x58+2); }
+    if pc == 80 { return Some(0xe8+3); }
+    if pc == 81 { return Some(0x68+2); }
+    if pc == 82 { return Some(0x98); }
+    if pc == 97 { return Some(0x50); }
+    if pc == 99 { return Some(0x40+1); }
+    if pc == 270 { return Some(0x50+1); }
+    None
+}
+
+fn descriptor(pc: usize) -> Option<usize> {
+    if pc == 98 { return Some(0); }
+    if pc == 100 { return Some(7); }
+    if pc == 101 { return Some(2); }
+    if pc == 102 { return Some(1); }
+    if pc == 103 { return Some(4); }
+    if pc == 104 { return Some(3); }
+    if pc == 105 { return Some(5); }
+    if pc == 106 { return Some(6); }
+    None
+}
+
+fn load(pc: usize) -> Option<usize> {
+    if pc == 114 { return Some(0); }
+    if pc == 215 { return Some(7); }
+    if pc == 118 || pc == 186 { return Some(4); }
+    if pc == 121 || pc == 187 { return Some(5); }
+    if pc == 125 || pc == 189 { return Some(2); }
+    if pc == 126 || pc == 190 { return Some(6); }
+    if pc == 130 || pc == 193 { return Some(1); }
+    if pc == 135 || pc == 195 { return Some(3); }
+    None
+}
+
+fn on_stack(s: &mut Script, pc: usize, f: &Form, code: usize, state: &mut State) -> Option<()> uses alloc {
+    let loads = code % 2 == 1;
+    let two = code % 4 >= 2;
+    let disp = code - code%4;
+    let shape: bool = if two { equal(&f.shape,b"x x mem") } else { equal(&f.shape,b"x mem") };
+    let op = if two { if loads { equal(&f.op,b"ldp") } else { equal(&f.op,b"stp") } }
+        else if loads { equal(&f.op,b"ldr") } else { equal(&f.op,b"str") };
+    let plain = match f.index { Some(_) => false, None => true, };
+    if disp >= 65536 { return None; }
+    if !op || !shape || f.base != 31 || !plain || f.disp != disp as i64 {
+        refuse_at(&mut s,b"stack access at",pc as u64);
+        return None;
+    }
+    let n = if two { 2usize } else { 1usize };
+    for k in 0usize..n {
+        let at = disp/8+k;
+        if at >= 56 || f.args[k] >= 31 { return None; }
+        let r = f.args[k] as usize;
+        if r >= 32 { return None; }
+        if loads {
+            if state.stack[at] == 0 { return None; }
+            state.x[r] = state.stack[at];
+        } else {
+            if state.x[r] == 0 { return None; }
+            state.stack[at] = state.x[r];
+        }
+    }
+    Some(())
+}
+
+fn row_label(pc: usize, k: usize) -> Option<Vec<u8>> uses alloc {
+    let head = with_number(b"row address at ",pc)?;
+    let dotted = concat(&head,b".")?;
+    with_number(&dotted,k)
+}
+
+fn from_input(s: &mut Script, m: &mut Replay, pc: usize, f: &Form, state: &mut State) -> Option<()> uses alloc {
+    if f.base == 31 { refuse_at(&mut s,b"undefined register at",pc as u64); return None; }
+    let base = integer(&state,f.base as u64)?;
+    let mut address = plus(&mut s,base,f.disp as% u64)?;
+    match f.index {
+        Some(r) => {
+            let offset = integer(&state,r as u64)?;
+            address = pair(&mut s,64,b"(bvadd % %)",address,offset)?;
+        },
+        None => (),
+    }
+    let none: [usize;0] = [];
+    match descriptor(pc) {
+        Some(j) => {
+            if j >= 8 { return None; }
+            if !is(&f,b"ldr",b"x mem") { refuse_at(&mut s,b"descriptor load at",pc as u64); return None; }
+            let claim = pair(&mut s,0,b"(= % %)",address,m.values[j])?;
+            let label = named(b"address of ",j,b" descriptor")?;
+            prove(&mut s,&none,claim,&label)?;
+            if f.args[0] >= 31 { return None; }
+            state.x[f.args[0] as usize] = m.pointers[j];
+            return Some(());
+        },
+        None => (),
+    }
+    let j = load(pc)?;
+    if j >= 8 { return None; }
+    let bytes = small(j);
+    let shape = if bytes { is(&f,b"ldr",b"d mem") } else { is(&f,b"ldp",b"q q mem") };
+    if !shape { refuse_at(&mut s,b"vector load at",pc as u64); return None; }
+    let width = if bytes { 1usize } else { 8usize };
+    let count = if bytes { 8usize } else { 2usize };
+    let n = if bytes { 1usize } else { 2usize };
+    for k in 0usize..n {
+        let first = m.offsets[j];
+        if first > 8 || first+count > 8 {
+            let label = named(b"excess ",j,b" read")?;
+            refuse(&mut s,&label);
+            return None;
+        }
+        let ids = [address,m.pointers[j],m.cursor];
+        let numbers = [(k*width*count) as u64,width as u64,first as u64];
+        let claim = define(&mut s,0,b"(= (bvadd % (_ bv# 64)) (bvadd % (bvmul (_ bv# 64) (bvadd % (_ bv# 64)))))",&ids,&numbers)?;
+        let label = row_label(pc,k)?;
+        prove(&mut s,&none,claim,&label)?;
+        let mut items: Vec<usize> = vec_new();
+        for i in 0usize..count {
+            let at = 8*j+first+i;
+            if at >= 64 { return None; }
+            note(&mut items,m.rows[at])?;
+        }
+        let packed = pack(&mut s,&items,if bytes { 8u32 } else { 64u32 })?;
+        let id = wide(&mut s,packed,if bytes { 64u32 } else { 128u32 },128)?;
+        if k >= 4 || f.args[k] >= 32 { return None; }
+        state.v[f.args[k] as usize] = id;
+        m.offsets[j] = first+count;
+        if m.reads > 1000 || m.bytes > 100000 { return None; }
+        m.reads += 1;
+        m.bytes += count*width;
+    }
+    Some(())
+}
+
+// The branches at 96, 269 and 277 return the condition of the taken edge.
+fn branch(s: &mut Script, pc: usize, f: &Form, carry: usize, zero: usize) -> Option<usize> uses alloc {
+    let target = if pc == 96 { 271u64 } else if pc == 269 { 114u64 } else { 368u64 };
+    let op = if pc == 96 { equal(&f.op,b"b.hs") } else if pc == 269 { equal(&f.op,b"b.lo") } else { equal(&f.op,b"b.ne") };
+    if !op || !equal(&f.shape,b"imm") || f.args[0] != 4*target { refuse_at(&mut s,b"branch at",pc as u64); return None; }
+    if pc == 96 { return if carry == 0 { None } else { Some(carry) }; }
+    let id = unary(&mut s,0,b"(not %)",if pc == 277 { zero } else { carry })?;
+    Some(id)
+}
+
+fn unsupported(s: &mut Script, pc: usize, f: &Form) -> Option<()> uses alloc {
+    let head = with_number(b"unsupported instruction at ",pc)?;
+    let mut text = concat(&head,b": ")?;
+    let first = append(&mut text,&f.op);
+    let gap = append(&mut text,b" ");
+    let last = append(&mut text,&f.shape);
+    if first && gap && last { refuse(&mut s,&text); }
+    Some(())
+}
+
+fn integer_result(s: &mut Script, f: &Form, state: &State) -> Option<usize> uses alloc {
+    if is(&f,b"mov",b"w imm") {
+        let low = literal(&mut s,f.args[1],32)?;
+        let id = wide(&mut s,low,32,64)?;
+        return Some(id);
+    }
+    if is(&f,b"mov",b"x x") { return integer(&state,f.args[1]); }
+    if is(&f,b"add",b"x x imm") {
+        let a = integer(&state,f.args[1])?;
+        let id = plus(&mut s,a,f.args[2])?;
+        return Some(id);
+    }
+    if is(&f,b"add",b"x x x") || is(&f,b"orr",b"w w w") {
+        let a = integer(&state,f.args[1])?;
+        let b = integer(&state,f.args[2])?;
+        if equal(&f.op,b"add") { let id = pair(&mut s,64,b"(bvadd % %)",a,b)?; return Some(id); }
+        let both = pair(&mut s,64,b"(bvor % %)",a,b)?;
+        let low = slice(&mut s,both,0,32)?;
+        let id = wide(&mut s,low,32,64)?;
+        return Some(id);
+    }
+    let source = vector(&state,f.args[1])?;
+    let width = if equal(&f.op,b"fmov") { 32u32 } else { 8u32 };
+    let low = slice(&mut s,source,0,width)?;
+    let id = wide(&mut s,low,width,64)?;
+    Some(id)
+}
+
+fn integral(f: &Form) -> bool {
+    is(&f,b"mov",b"w imm") || is(&f,b"mov",b"x x") || is(&f,b"add",b"x x imm") || is(&f,b"add",b"x x x") ||
+    is(&f,b"orr",b"w w w") || is(&f,b"fmov",b"w s") || is(&f,b"umov",b"w 1b")
+}
+
+fn arranged(shape: &[u8]) -> bool {
+    if shape.len() < 2 { return false; }
+    let c = shape[0];
+    // 8b, 16b, 8h, 4s, 2d, b and h, not 4h, 2s, 1b or 1d.
+    if c == 98 || c == 104 { return shape[1] == 32; }
+    if c == 56 { return shape[1] == 98 || shape[1] == 104; }
+    if c == 49 { return shape[1] == 54; }
+    if c == 52 { return shape[1] == 115; }
+    c == 50 && shape[1] == 100
+}
+
+fn abi(f: &Form) -> bool {
+    // Memory bases may be SP. The slice neither uses the platform register
+    // nor the frame pointer, including through W aliases.
+    if f.shape.len() == 0 { return false; }
+    let c = f.shape[0];
+    if (c == 120 || c == 119) && (f.args[0] == 18 || f.args[0] == 29) { return false; }
+    !(is(&f,b"ldp",b"x x mem") && (f.args[1] == 18 || f.args[1] == 29))
+}
+
+fn fetch(code: &[Form], i: usize) -> Option<Form> uses alloc {
+    if i >= code.len() { return None; }
+    let op = copy(&code[i].op)?;
+    let shape = copy(&code[i].shape)?;
+    if i >= code.len() { return None; }
+    Some(Form { op: op, shape: shape, args: code[i].args, base: code[i].base, disp: code[i].disp,
+                index: code[i].index, lane: code[i].lane, flags: code[i].flags })
+}
+
+fn run(s: &mut Script, m: &mut Replay, first: usize, last: usize, start: State) -> Option<(State,usize)> uses alloc {
+    if first > last { return None; }
+    let mut state = start;
+    let mut taken = 0usize;
+    let mut carry = 0usize;
+    let mut zero = 0usize;
+    for pc in first..last {
+        if pc < 72 { return None; }
+        let f = fetch(&m.code,pc-72)?;
+        if !abi(&f) { refuse_at(&mut s,b"ABI register at",pc as u64); return None; }
+        let code = spill(pc);
+        let table = match descriptor(pc) { Some(_) => true, None => match load(pc) { Some(_) => true, None => false, }, };
+        let stacked = match code { Some(_) => true, None => false, };
+        if table || stacked {
+            if !ends_with(&f.shape,b"mem") { refuse_at(&mut s,b"missing memory operand at",pc as u64); return None; }
+            match code {
+                Some(c) => { on_stack(&mut s,pc,&f,c,&mut state)?; },
+                None => { from_input(&mut s,&mut m,pc,&f,&mut state)?; },
+            }
+        } else if pc == 95 || pc == 268 {
+            if !is(&f,b"cmp",b"x x") { refuse_at(&mut s,b"missing loop comparison at",pc as u64); return None; }
+            let a = integer(&state,f.args[0])?;
+            let b = integer(&state,f.args[1])?;
+            carry = pair(&mut s,0,b"(bvuge % %)",a,b)?;
+        } else if pc == 276 {
+            if !is(&f,b"tst",b"w imm") { refuse(&mut s,b"missing reduction test"); return None; }
+            let a = integer(&state,f.args[0])?;
+            let low = slice(&mut s,a,0,32)?;
+            let ids = [low];
+            let numbers = [f.args[1]];
+            zero = define(&mut s,0,b"(= (bvand % (_ bv# 32)) (_ bv0 32))",&ids,&numbers)?;
+        } else if pc == 96 || pc == 269 || pc == 277 {
+            taken = branch(&mut s,pc,&f,carry,zero)?;
+        } else if integral(&f) {
+            let id = integer_result(&mut s,&f,&state)?;
+            if f.args[0] >= 31 { return None; }
+            state.x[f.args[0] as usize] = id;
+        } else if arranged(&f.shape) {
+            let id = neon(&mut s,&f,&state)?;
+            if f.args[0] >= 32 { return None; }
+            state.v[f.args[0] as usize] = id;
+        } else {
+            unsupported(&mut s,pc,&f)?;
+            return None;
+        }
+    }
+    Some((state,taken))
+}
+
+fn segment(s: &mut Script, m: &mut Replay, first: usize, last: usize, start: State) -> Option<(State,usize)> uses alloc {
+    let got = run(&mut s,&mut m,first,last,start);
+    match got {
+        Some(x) => Some(x),
+        None => { refuse_at(&mut s,b"undefined register near",first as u64); None },
+    }
+}
+
+fn row_value(m: &Replay, j: usize, r: usize) -> Option<usize> {
+    if j >= 8 || r >= 8 { return None; }
+    Some(m.rows[8*j+r])
+}
+
+// Literal per-row transcription of blocked.h, independent of the
+// instruction schedule.
+fn reference(s: &mut Script, m: &Replay, acc: &[usize;11]) -> Option<[usize;11]> uses alloc {
+    let mut payments: Vec<usize> = vec_new();
+    let mut flags: Vec<usize> = vec_new();
+    let mut bad = [0usize;2];
+    let mut sums = [0usize;16];
+    for j in 0usize..2 {
+        bad[j] = lane(&mut s,acc[2],j as u32,64)?;
+        for k in 0usize..8 { sums[2*k+j] = lane(&mut s,acc[3+k],j as u32,64)?; }
+    }
+    for r in 0usize..8 {
+        let k = row_value(&m,0,r)?;
+        let sched = row_value(&m,1,r)?;
+        let c = row_value(&m,2,r)?;
+        let w = row_value(&m,3,r)?;
+        let n = row_value(&m,4,r)?;
+        let ac = row_value(&m,5,r)?;
+        let af = row_value(&m,6,r)?;
+        let f = row_value(&m,7,r)?;
+        let prior = lane(&mut s,acc[0],r as u32,8)?;
+        let paid = pair(&mut s,8,b"(bvadd % %)",prior,k)?;
+        note(&mut payments,paid)?;
+        let seen = lane(&mut s,acc[1],r as u32,8)?;
+        let none: [u64;0] = [];
+        let test = [seen,f,k,k];
+        let flag = define(&mut s,8,b"(bvor % (bvxor (bvand % (ite (= % (_ bv1 8)) (_ bv15 8) (_ bv7 8))) (ite (= % (_ bv1 8)) (_ bv11 8) (_ bv4 8))))",&test,&none)?;
+        note(&mut flags,flag)?;
+
+        let j = r % 2;
+        let positive = unary(&mut s,0,b"(bvugt % (_ bv0 64))",n)?;
+        let p = mask(&mut s,positive,64)?;
+        let over = pair(&mut s,0,b"(bvugt % %)",c,sched)?;
+        let above = mask(&mut s,over,64)?;
+        let values = [bad[j],sched,c,w,above,p,ac,n,af,c,w,k,p];
+        bad[j] = define(&mut s,64,b"(bvor % (bvor (bvxor (bvsub % %) %) % (bvand % (bvor (bvxor % %) (bvxor % %) %)) (bvadd ((_ zero_extend 56) %) %)))",&values,&none)?;
+        let taken = pair(&mut s,64,b"(bvand % %)",c,p)?;
+        let missed = pair(&mut s,64,b"(bvand % (bvnot %))",c,p)?;
+        let parts = [n,taken,missed,w];
+        for q in 0usize..4 {
+            let low = pair(&mut s,64,b"(bvadd % %)",sums[4*q+j],parts[q])?;
+            sums[4*q+j] = low;
+            let wrapped = pair(&mut s,0,b"(bvult % %)",low,parts[q])?;
+            let borrow = mask(&mut s,wrapped,64)?;
+            sums[4*q+2+j] = pair(&mut s,64,b"(bvsub % %)",sums[4*q+2+j],borrow)?;
+        }
+    }
+    let mut out = [0usize;11];
+    let paid = pack(&mut s,&payments,8)?;
+    out[0] = wide(&mut s,paid,64,128)?;
+    let seen = pack(&mut s,&flags,8)?;
+    out[1] = wide(&mut s,seen,64,128)?;
+    out[2] = pack(&mut s,&bad,64)?;
+    for k in 0usize..8 {
+        let halves = [sums[2*k],sums[2*k+1]];
+        out[3+k] = pack(&mut s,&halves,64)?;
+    }
+    Some(out)
+}
+
+fn context(s: &mut Script, code: Vec<Form>) -> Option<Replay> uses alloc {
+    let mut values = [0usize;26];
+    let mut pointers = [0usize;8];
+    let mut rows = [0usize;64];
+    let none: [u8;0] = [];
+    for j in 0usize..8 {
+        let name = named(b"desc_",j,&none)?;
+        values[j] = symbol(&mut s,&name,&none,64)?;
+        let data = named(b"data_",j,&none)?;
+        pointers[j] = symbol(&mut s,&data,&none,64)?;
+        let head = named(&none,j,b"_")?;
+        for r in 0usize..8 {
+            let row = with_number(&head,r)?;
+            rows[8*j+r] = symbol(&mut s,&row,&none,if small(j) { 8u32 } else { 64u32 })?;
+        }
+    }
+    values[20] = symbol(&mut s,b"length",&none,64)?;
+    for i in 0usize..12 {
+        let name = total(i);
+        let n = if name[1] == 0 { 1usize } else { 2usize };
+        values[8+i] = symbol(&mut s,b"total_",&name[0..n],64)?;
+    }
+    values[21] = symbol(&mut s,b"ledger",&none,64)?;
+    values[25] = literal(&mut s,0,64)?;
+    let row = symbol(&mut s,b"i",&none,64)?;
+    let iteration = symbol(&mut s,b"iteration",&none,64)?;
+    let cursor = pair(&mut s,64,b"(bvadd % (bvmul (_ bv8 64) %))",row,iteration)?;
+    let ids = [values[20],row,row,values[20]];
+    let numbers = [65535u64,65279,256];
+    let group = define(&mut s,0,b"(and (bvule % (_ bv# 64)) (bvule % (_ bv# 64)) (bvule (bvadd % (_ bv# 64)) %))",&ids,&numbers)?;
+    let inside = unary(&mut s,0,b"(bvult % (_ bv32 64))",iteration)?;
+    Some(Replay { code: code, values: values, pointers: pointers, rows: rows, offsets: [0usize;8],
+                  reads: 0, bytes: 0, row: row, iteration: iteration, cursor: cursor, group: group, inside: inside })
+}
+
+fn accumulators(s: &mut Script) -> Option<[usize;11]> uses alloc {
+    let mut acc = [0usize;11];
+    let none: [u8;0] = [];
+    for k in 0usize..11 {
+        let name = with_number(b"acc",ACCUMULATORS[k])?;
+        if k < 2 {
+            let low = symbol(&mut s,&name,&none,64)?;
+            acc[k] = wide(&mut s,low,64,128)?;
+        } else { acc[k] = symbol(&mut s,&name,&none,128)?; }
+    }
+    Some(acc)
+}
+
+// The sum of the eight payment counts in the reduced byte lanes.
+fn payment_sum(s: &mut Script, from: usize) -> Option<usize> uses alloc {
+    let first = lane(&mut s,from,0,8)?;
+    let mut sum = wide(&mut s,first,8,64)?;
+    for n in 1u32..8 {
+        let byte = lane(&mut s,from,n,8)?;
+        let item = wide(&mut s,byte,8,64)?;
+        sum = pair(&mut s,64,b"(bvadd % %)",sum,item)?;
+    }
+    Some(sum)
+}
+
+fn loop_step(s: &mut Script, m: &mut Replay, values: [usize;26], acc: &[usize;11]) -> Option<()> uses alloc {
+    let head = inner(&mut s,&m,values,m.iteration,&acc[0..11])?;
+    let ended = segment(&mut s,&mut m,114,270,head)?;
+    let step = ended.0;
+    let again = ended.1;
+    for j in 0usize..8 { if m.offsets[j] != 8 { refuse(&mut s,b"incomplete row reads"); return None; } }
+    if m.reads != 26 || m.bytes != 400 || again == 0 { refuse(&mut s,b"incomplete row reads"); return None; }
+    let facts = [m.group,m.inside];
+    let none: [u64;0] = [];
+    let ids = [m.row,m.cursor,m.cursor,m.cursor,m.cursor,m.row,m.cursor,values[20]];
+    let range = define(&mut s,0,b"(and (bvule % %) (bvult % (bvadd % (_ bv8 64))) (bvule (bvadd % (_ bv8 64)) (bvadd % (_ bv256 64))) (bvule (bvadd % (_ bv8 64)) %))",&ids,&none)?;
+    prove(&mut s,&facts,range,b"row range")?;
+    let edge = pair(&mut s,0,b"(= % (bvult % (_ bv31 64)))",again,m.iteration)?;
+    prove(&mut s,&facts,edge,b"step back edge")?;
+    let next = plus(&mut s,m.iteration,1)?;
+    let empty: [usize;0] = [];
+    let target = inner(&mut s,&m,values,next,&empty)?;
+    compare_states(&mut s,b"next step",&step,&target)?;
+    let expected = reference(&mut s,&m,&acc)?;
+    for k in 0usize..11 {
+        let r = ACCUMULATORS[k];
+        if r >= 32 || step.v[r] == 0 { return None; }
+        let claim = pair(&mut s,0,b"(= % %)",step.v[r],expected[k])?;
+        let label = with_number(b"accumulator v",r)?;
+        prove(&mut s,&empty,claim,&label)?;
+    }
+    Some(())
+}
+
+pub fn replay(s: &mut Script, fragment: &[u8]) -> Option<Coverage> {
+    if fragment.len() != 832 { refuse(&mut s,b"wrong vector fragment length"); return None; }
+    let code = decode(&mut s,&fragment)?;
+    let mut m = context(&mut s,code)?;
+    let acc = accumulators(&mut s)?;
+    let zero = m.values[25];
+    let clear = literal(&mut s,0,128)?;
+    let nothing = [clear;11];
+
+    // Only the live inputs are populated at each cut. Reading stale
+    // scratch state ends the replay instead of treating it as zero.
+    let mut start = blank();
+    place(&mut start,true,&m.values)?;
+    let opened = segment(&mut s,&mut m,72,83,start)?;
+    let first = opened.0;
+    let top = at_row(&mut s,m.values,zero)?;
+    let entry = group(&mut s,top)?;
+    compare_states(&mut s,b"initial group",&first,&entry)?;
+    let here = at_row(&mut s,m.values,m.row)?;
+    let state = group(&mut s,here)?;
+    let prepared = segment(&mut s,&mut m,83,114,state)?;
+    let head = prepared.0;
+    let skipped = prepared.1;
+    let kept = unary(&mut s,0,b"(not %)",skipped)?;
+    let facts = [m.group];
+    prove(&mut s,&facts,kept,b"empty group bypass")?;
+    let begin = inner(&mut s,&m,here,zero,&nothing)?;
+    compare_states(&mut s,b"first step",&head,&begin)?;
+    loop_step(&mut s,&mut m,here,&acc)?;
+
+    // The induction result reaches iteration 32. Check the reductions for
+    // every accumulator, including noncanonical tag bytes and both 64-bit
+    // mismatch lanes.
+    let last = literal(&mut s,32,64)?;
+    let done = inner(&mut s,&m,here,last,&acc)?;
+    let tested = segment(&mut s,&mut m,270,278,done)?;
+    let reduced = tested.0;
+    let fallback = tested.1;
+    let none: [usize;0] = [];
+    let empty: [u64;0] = [];
+    let ids = [fallback,acc[1],acc[2]];
+    let claim = define(&mut s,0,b"(= % (or (not (= % (_ bv0 128))) (not (= % (_ bv0 128)))))",&ids,&empty)?;
+    prove(&mut s,&none,claim,b"group rejection")?;
+    let mut target = group(&mut s,here)?;
+    target.x[17] = 0;
+    let bound = plus(&mut s,m.row,256)?;
+    target.x[20] = bound;
+    target.x[26] = bound;
+    target.stack[10] = target.x[28];
+    compare_states(&mut s,b"rejected group",&reduced,&target)?;
+    let summed = segment(&mut s,&mut m,278,280,reduced)?;
+    let ready = summed.0;
+    target.x[9] = payment_sum(&mut s,acc[0])?;
+    for k in 2usize..11 {
+        let r = ACCUMULATORS[k];
+        if r >= 32 { return None; }
+        target.v[r] = acc[k];
+    }
+    compare_states(&mut s,b"accepted group",&ready,&target)?;
+    if m.reads != 26 || m.bytes != 400 { return None; }
+    Some(Coverage { loads: 14, reads: m.reads, bytes: m.bytes })
+}

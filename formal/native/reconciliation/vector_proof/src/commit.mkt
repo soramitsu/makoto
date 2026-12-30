@@ -1,0 +1,746 @@
+// Check the linked grouped merge, all seven overflow guards and the call
+// that hands the remaining rows to the scalar function.
+//
+// The input cut at 280 is the successful vector reduction. The cut at 368
+// admits any previously committed prefix, including an initial invalid
+// group. Short inputs join at 381. Words are counted from the linked batch
+// symbol. Trust the decoder, the solver and this integer model of the
+// selected A64 instructions. Assume intact descriptors, nonwrapping column
+// ranges, ordinary memory and a separate 448-byte frame. The call check
+// ends at entry to the scalar function.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::append_decimal;
+use std::bytes::ends_with;
+use std::little_endian::load32;
+use forms::Form;
+use forms::form;
+use cuts::layout;
+use script::symbol;
+use script::define;
+use script::gather;
+use script::prove;
+use script::possible;
+use script::refuse;
+
+// Ledger words at the vector header and at the scalar exit. The
+// maintenance count is in x28. Its spill at +0x50 becomes scratch after
+// word 270. Numbers from 32 on are stack slots, counted in words.
+const LIVE: [usize;12] = [28,11,23,50,49,48,47,51,45,46,44,43];
+
+struct Machine {
+    // Number 31 is SP, the last entry the zero register.
+    x: [usize;33],
+    w: [usize;32],
+    // Lane j of register r is at 2r+j.
+    v: [usize;64],
+    slots: [usize;64],
+    facts: Vec<usize>,
+    start: [usize;33],
+    totals: [usize;12],
+    data: [usize;8],
+    descriptors: [usize;8],
+    flags: usize,
+    row: usize,
+    size: usize,
+    carry: usize,
+    zero: usize,
+    code: Vec<Form>,
+    base: u64,
+}
+
+fn total(i: usize) -> [u8;2] {
+    let names = [[109u8,0],[115,104],[115,108],[99,104],[99,108],[119,104],
+                 [119,108],[112,0],[113,104],[113,108],[112,104],[112,108]];
+    if i < 12 { names[i] } else { [63,63] }
+}
+
+fn column(j: usize) -> [u8;2] {
+    let names = [[107u8,0],[115,0],[99,0],[119,0],[110,0],[97,99],[97,102],[102,0]];
+    if j < 8 { names[j] } else { [63,63] }
+}
+
+fn length(name: [u8;2]) -> usize
+    ensures result == 1 || result == 2
+{
+    if name[1] == 0 { 1 } else { 2 }
+}
+
+fn bytes(j: usize) -> u64 { if j == 0 || j == 7 { 1 } else { 8 } }
+
+fn unary(s: &mut Script, width: u32, pattern: &[u8], a: usize) -> Option<usize> uses alloc {
+    let values = [a];
+    let none: [u64;0] = [];
+    let id = define(&mut s,width,&pattern,&values,&none)?;
+    Some(id)
+}
+
+fn pair(s: &mut Script, width: u32, pattern: &[u8], a: usize, b: usize) -> Option<usize> uses alloc {
+    let values = [a,b];
+    let none: [u64;0] = [];
+    let id = define(&mut s,width,&pattern,&values,&none)?;
+    Some(id)
+}
+
+fn scaled(s: &mut Script, pattern: &[u8], a: usize, n: u64) -> Option<usize> uses alloc {
+    let values = [a];
+    let numbers = [n];
+    let id = define(&mut s,1000,&pattern,&values,&numbers)?;
+    Some(id)
+}
+
+fn number(s: &mut Script, n: u64) -> Option<usize> uses alloc {
+    let none: [usize;0] = [];
+    let numbers = [n];
+    let id = define(&mut s,1000,b"#",&none,&numbers)?;
+    Some(id)
+}
+
+fn note(items: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut items,1);
+    if !room { return None; }
+    vec_push(&mut items,id);
+    Some(())
+}
+
+fn same(s: &mut Script, items: &mut Vec<usize>, a: usize, b: usize) -> Option<()> uses alloc {
+    if a == 0 || b == 0 { refuse(&mut s,b"undefined value"); return None; }
+    let id = pair(&mut s,0,b"(= % %)",a,b)?;
+    note(&mut items,id)?;
+    Some(())
+}
+
+// A free word below 2^64 unless another pattern limits it.
+fn word(s: &mut Script, facts: &mut Vec<usize>, name: &[u8], suffix: &[u8], limit: &[u8]) -> Option<usize> uses alloc {
+    let id = symbol(&mut s,&name,&suffix,1000)?;
+    let low = unary(&mut s,0,b"(>= % 0)",id)?;
+    note(&mut facts,low)?;
+    let high = unary(&mut s,0,&limit,id)?;
+    note(&mut facts,high)?;
+    Some(id)
+}
+
+fn free(s: &mut Script, m: &mut Machine, name: &[u8], suffix: &[u8]) -> Option<usize> uses alloc {
+    let id = word(&mut s,&mut m.facts,&name,&suffix,b"(< % 18446744073709551616)")?;
+    Some(id)
+}
+
+fn fact(s: &mut Script, m: &mut Machine, pattern: &[u8], a: usize, b: usize) -> Option<()> uses alloc {
+    let id = pair(&mut s,0,&pattern,a,b)?;
+    note(&mut m.facts,id)?;
+    Some(())
+}
+
+fn live(m: &Machine, k: usize) -> usize {
+    if k >= 12 { return 0; }
+    let at = LIVE[k];
+    if at < 32 { m.x[at] } else if at-32 < 64 { m.slots[at-32] } else { 0 }
+}
+
+fn machine(s: &mut Script, code: Vec<Form>, base: u64) -> Option<Machine> uses alloc {
+    let none: [u8;0] = [];
+    let row = symbol(&mut s,b"i",&none,1000)?;
+    let size = symbol(&mut s,b"len",&none,1000)?;
+    let mut m = Machine { x: [0usize;33], w: [0usize;32], v: [0usize;64], slots: [0usize;64], facts: vec_new(),
+        start: [0usize;33], totals: [0usize;12], data: [0usize;8], descriptors: [0usize;8], flags: 0,
+        row: row, size: size, carry: 0, zero: 0, code: code, base: base };
+    let first = unary(&mut s,0,b"(>= % 0)",row)?;
+    note(&mut m.facts,first)?;
+    fact(&mut s,&mut m,b"(<= % %)",row,size)?;
+    let bound = unary(&mut s,0,b"(<= % 65535)",size)?;
+    note(&mut m.facts,bound)?;
+    m.x[0] = size;
+    m.x[22] = row;
+    m.x[24] = scaled(&mut s,b"(* # %)",row,8)?;
+    m.x[32] = number(&mut s,0)?;
+    m.x[31] = free(&mut s,&mut m,b"stack",&none)?;
+    let top = unary(&mut s,0,b"(< (+ % 448) 18446744073709551616)",m.x[31])?;
+    note(&mut m.facts,top)?;
+    for k in 0usize..12 {
+        let name = total(k);
+        let id = free(&mut s,&mut m,b"old_",&name[0..length(name)])?;
+        m.totals[k] = id;
+        let at = LIVE[k];
+        if at < 32 { m.x[at] = id; } else if at-32 < 64 { m.slots[at-32] = id; }
+    }
+    for j in 0usize..8 {
+        let name = column(j);
+        m.data[j] = free(&mut s,&mut m,b"data_",&name[0..length(name)])?;
+    }
+    for j in 0usize..8 {
+        let name = column(j);
+        let id = free(&mut s,&mut m,b"desc_",&name[0..length(name)])?;
+        let ids = [m.data[j],size];
+        let numbers = [bytes(j)];
+        let end = define(&mut s,0,b"(<= (+ % (* # %)) 18446744073709551616)",&ids,&numbers)?;
+        note(&mut m.facts,end)?;
+        m.descriptors[j] = id;
+        if j < 7 { m.x[j+1] = id; } else { m.slots[8] = id; }
+    }
+    m.x[18] = free(&mut s,&mut m,b"preserve_x",b"18")?;
+    m.x[19] = free(&mut s,&mut m,b"preserve_x",b"19")?;
+    m.x[29] = free(&mut s,&mut m,b"preserve_x",b"29")?;
+    m.start = m.x;
+    m.flags = m.slots[8];
+    Some(m)
+}
+
+fn ask(s: &mut Script, m: &Machine, label: &[u8], parts: &[usize]) -> Option<()> uses alloc {
+    let claim = gather(&mut s,0,b"and",&parts)?;
+    prove(&mut s,&m.facts,claim,&label)?;
+    Some(())
+}
+
+fn single(s: &mut Script, m: &Machine, label: &[u8], claim: usize) -> Option<()> uses alloc {
+    let parts = [claim];
+    ask(&mut s,&m,&label,&parts)?;
+    Some(())
+}
+
+fn numbered(prefix: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = copy(&prefix)?;
+    let ok = append_decimal(&mut out,n as u64);
+    if ok { Some(out) } else { None }
+}
+
+// Use the loop checker's own cut, on mathematical integers. The step uses
+// x17 only on entry. Its bound moves to x20 and x26 at word 84.
+fn group_layout(s: &mut Script, m: &Machine, row: usize, values: &[usize;12], entering: bool) -> Option<()> uses alloc {
+    let eight = scaled(&mut s,b"(* % #)",row,8)?;
+    let limit = scaled(&mut s,b"(+ % #)",row,256)?;
+    let mut table = [0usize;26];
+    for j in 0usize..8 { table[j] = m.descriptors[j]; }
+    for k in 0usize..12 { table[8+k] = values[k]; }
+    table[20] = m.size;
+    table[21] = m.start[19];
+    table[22] = row;
+    table[23] = eight;
+    table[24] = limit;
+    table[25] = m.x[32];
+    let mut parts: Vec<usize> = vec_new();
+    for k in 0usize..32 {
+        match layout(false,k) {
+            Some(p) => {
+                if p.value >= 26 { return None; }
+                let value = table[p.value];
+                if p.stack {
+                    if p.at/8 >= 64 { return None; }
+                    same(&mut s,&mut parts,m.slots[p.at/8],value)?;
+                } else if p.at == 17 && entering {
+                    same(&mut s,&mut parts,m.x[20],value)?;
+                    same(&mut s,&mut parts,m.x[26],value)?;
+                } else {
+                    if p.at >= 32 { return None; }
+                    same(&mut s,&mut parts,m.x[p.at],value)?;
+                }
+            },
+            None => (),
+        }
+    }
+    if entering { ask(&mut s,&m,b"reduction layout",&parts)?; }
+    else { ask(&mut s,&m,b"loop layout",&parts)?; }
+    Some(())
+}
+
+fn preserved(s: &mut Script, m: &Machine, parts: &mut Vec<usize>) -> Option<()> uses alloc {
+    same(&mut s,&mut parts,m.x[18],m.start[18])?;
+    same(&mut s,&mut parts,m.x[19],m.start[19])?;
+    same(&mut s,&mut parts,m.x[29],m.start[29])?;
+    same(&mut s,&mut parts,m.x[31],m.start[31])?;
+    Some(())
+}
+
+fn header(s: &mut Script, m: &Machine, parts: &mut Vec<usize>, row: usize) -> Option<()> uses alloc {
+    preserved(&mut s,&m,&mut parts)?;
+    same(&mut s,&mut parts,m.slots[8],m.flags)?;
+    same(&mut s,&mut parts,m.x[22],row)?;
+    let eight = scaled(&mut s,b"(* # %)",row,8)?;
+    same(&mut s,&mut parts,m.x[24],eight)?;
+    for r in 0usize..8 { same(&mut s,&mut parts,m.x[r],m.start[r])?; }
+    Some(())
+}
+
+fn is(f: &Form, op: &[u8], shape: &[u8]) -> bool {
+    equal(&f.op,&op) && equal(&f.shape,&shape)
+}
+
+fn fetch(code: &[Form], index: usize) -> Option<Form> uses alloc {
+    if index < 280 || index-280 >= code.len() { return None; }
+    let i = index-280;
+    let op = copy(&code[i].op)?;
+    let shape = copy(&code[i].shape)?;
+    if i >= code.len() { return None; }
+    Some(Form { op: op, shape: shape, args: code[i].args, base: code[i].base, disp: code[i].disp,
+                index: code[i].index, lane: code[i].lane, flags: code[i].flags })
+}
+
+fn stop(s: &mut Script, reason: &[u8], index: usize, op: &[u8]) -> Option<()> uses alloc {
+    let mut out = copy(&reason)?;
+    let ok = append_decimal(&mut out,index as u64);
+    if !ok { return None; }
+    let gap = concat(&out,b" ")?;
+    let text = concat(&gap,&op)?;
+    refuse(&mut s,&text);
+    Some(())
+}
+
+fn get(s: &mut Script, m: &Machine, r: u64) -> Option<usize> uses alloc {
+    let id = if r < 32 { m.x[r as usize] } else { 0 };
+    if id == 0 { refuse(&mut s,b"undefined value"); return None; }
+    Some(id)
+}
+
+fn put(m: &mut Machine, r: u64, value: usize) -> Option<()> {
+    if r >= 31 { return None; }
+    m.x[r as usize] = value;
+    m.w[r as usize] = 0;
+    Some(())
+}
+
+// A W result must already lie below 2^32, so the upper half is clear.
+fn put_short(s: &mut Script, m: &mut Machine, index: usize, r: u64, value: usize) -> Option<()> uses alloc {
+    if r >= 31 { return None; }
+    let label = numbered(b"zero extension ",index)?;
+    let low = unary(&mut s,0,b"(>= % 0)",value)?;
+    let high = unary(&mut s,0,b"(< % 4294967296)",value)?;
+    let parts = [low,high];
+    ask(&mut s,&m,&label,&parts)?;
+    m.x[r as usize] = value;
+    m.w[r as usize] = value;
+    Some(())
+}
+
+fn transfer(s: &mut Script, m: &mut Machine, index: usize, f: &Form) -> Option<()> uses alloc {
+    let store = f.op.len() > 0 && f.op[0] == 115;
+    let two = equal(&f.shape,b"x x mem");
+    let plain = match f.index { Some(_) => false, None => true, };
+    if !plain || !two && !equal(&f.shape,b"x mem") { refuse(&mut s,b"unexpected transfer"); return None; }
+    let n = if two { 2usize } else { 1usize };
+    if f.base != 31 {
+        if !equal(&f.op,b"ldr") || f.disp != 0 || index < 384 { refuse(&mut s,b"unexpected external load"); return None; }
+        let base = get(&mut s,&m,f.base as u64)?;
+        for j in 0usize..8 {
+            if base == m.descriptors[j] { let value = m.data[j]; put(&mut m,f.args[0],value)?; return Some(()); }
+        }
+        refuse(&mut s,b"unexpected external load");
+        return None;
+    }
+    let mut loaded = [0usize;2];
+    for k in 0usize..n {
+        if k >= 2 || f.disp < -65536 || f.disp > 65536 { return None; }
+        let slot = f.disp+8*(k as i64);
+        if slot < 0 || slot >= 288 || slot%8 != 0 { refuse(&mut s,b"outside private locals"); return None; }
+        let i = (slot as usize)/8;
+        if i >= 64 { return None; }
+        if store { m.slots[i] = get(&mut s,&m,f.args[k])?; }
+        else {
+            loaded[k] = m.slots[i];
+            if loaded[k] == 0 { refuse(&mut s,b"undefined value"); return None; }
+        }
+    }
+    if !store { for k in 0usize..n { if k >= 2 { return None; } put(&mut m,f.args[k],loaded[k])?; } }
+    Some(())
+}
+
+// The difference or sum, with the carry that A64 defines for it.
+fn arithmetic(s: &mut Script, m: &mut Machine, f: &Form) -> Option<bool> uses alloc {
+    let a = f.args;
+    let test = equal(&f.op,b"cmp");
+    let quiet = equal(&f.shape,b"zr x x");
+    let full = equal(&f.shape,b"x x x");
+    let short = test && equal(&f.shape,b"x x");
+    let near = equal(&f.shape,b"x x imm") || equal(&f.shape,b"x sp imm") || equal(&f.shape,b"sp sp imm");
+    let close = test && equal(&f.shape,b"x imm");
+    if !(quiet || full || short || near || close) { return Some(false); }
+    let x = if short || close { get(&mut s,&m,a[0])? } else { get(&mut s,&m,a[1])? };
+    let y = if short { get(&mut s,&m,a[1])? } else if near { number(&mut s,a[2])? }
+        else if close { number(&mut s,a[1])? } else { get(&mut s,&m,a[2])? };
+    let up = f.op.len() > 0 && f.op[0] == 97;
+    let uses_carry = equal(&f.op,b"adc") || equal(&f.op,b"adcs") || equal(&f.op,b"sbcs");
+    if uses_carry && m.carry == 0 { refuse(&mut s,b"undefined value"); return None; }
+    let none: [u64;0] = [];
+    let ids = [x,y,m.carry];
+    let value = if up {
+            if uses_carry { define(&mut s,1000,b"(+ % % (ite % 1 0))",&ids,&none)? } else { pair(&mut s,1000,b"(+ % %)",x,y)? }
+        } else if uses_carry { define(&mut s,1000,b"(- % % (ite % 0 1))",&ids,&none)? } else { pair(&mut s,1000,b"(- % %)",x,y)? };
+    let carry = if up { unary(&mut s,0,b"(>= % 18446744073709551616)",value)? } else { unary(&mut s,0,b"(>= % 0)",value)? };
+    let held = if up { pair(&mut s,1000,b"(- % (* 18446744073709551616 (ite % 1 0)))",value,carry)? }
+        else { pair(&mut s,1000,b"(+ % (* 18446744073709551616 (ite % 0 1)))",value,carry)? };
+    if test || f.op.len() == 4 {
+        m.carry = carry;
+        m.zero = unary(&mut s,0,b"(= % 0)",held)?;
+    }
+    if !test && !quiet { put(&mut m,a[0],held)?; }
+    Some(true)
+}
+
+fn moves(s: &mut Script, m: &mut Machine, index: usize, f: &Form) -> Option<bool> uses alloc {
+    let a = f.args;
+    if equal(&f.op,b"mov") && (equal(&f.shape,b"x imm") || equal(&f.shape,b"w imm")) {
+        let value = number(&mut s,a[1])?;
+        if equal(&f.shape,b"x imm") { put(&mut m,a[0],value)?; } else { put_short(&mut s,&mut m,index,a[0],value)?; }
+        return Some(true);
+    }
+    if is(&f,b"mov",b"x x") { let value = get(&mut s,&m,a[1])?; put(&mut m,a[0],value)?; return Some(true); }
+    if is(&f,b"mov",b"x 1d") || is(&f,b"fmov",b"x d") {
+        let lane = match f.lane { Some(n) => n, None => 0u64, };
+        if a[1] >= 32 || lane >= 2 { refuse(&mut s,b"bad lane"); return None; }
+        let value = m.v[2*(a[1] as usize)+lane as usize];
+        if value == 0 { refuse(&mut s,b"undefined value"); return None; }
+        put(&mut m,a[0],value)?;
+        return Some(true);
+    }
+    if is(&f,b"addp",b"d 2d") {
+        if a[1] >= 32 { return None; }
+        let halves = [m.v[2*(a[1] as usize)],m.v[2*(a[1] as usize)+1]];
+        if halves[0] == 0 || halves[1] == 0 { refuse(&mut s,b"undefined value"); return None; }
+        let value = pair(&mut s,1000,b"(+ % %)",halves[0],halves[1])?;
+        let claim = unary(&mut s,0,b"(< % 18446744073709551616)",value)?;
+        let label = numbered(b"pair reduction ",index)?;
+        single(&mut s,&m,&label,claim)?;
+        if a[0] != 5 { refuse(&mut s,b"changed vector live state"); return None; }
+        m.v[10] = value;
+        m.v[11] = m.x[32];
+        return Some(true);
+    }
+    let step = equal(&f.op,b"cinc");
+    if step && equal(&f.shape,b"x x") || equal(&f.op,b"cset") {
+        let code = if step { a[2] } else { a[1] };
+        if code != 2 { refuse(&mut s,b"wrong carry condition"); return None; }
+        if m.carry == 0 { refuse(&mut s,b"undefined value"); return None; }
+        let source = if step { get(&mut s,&m,a[1])? } else { m.x[32] };
+        let value = pair(&mut s,1000,b"(+ (ite % 1 0) %)",m.carry,source)?;
+        let ids = [value,value,value];
+        let none: [u64;0] = [];
+        let held = define(&mut s,1000,b"(ite (>= % 18446744073709551616) (- % 18446744073709551616) %)",&ids,&none)?;
+        if equal(&f.shape,b"w") { put_short(&mut s,&mut m,index,a[0],held)?; } else { put(&mut m,a[0],held)?; }
+        return Some(true);
+    }
+    if is(&f,b"lsl",b"x x imm") {
+        if a[2] != 3 { refuse(&mut s,b"wrong scale"); return None; }
+        let source = get(&mut s,&m,a[1])?;
+        let value = scaled(&mut s,b"(* % #)",source,8)?;
+        let claim = unary(&mut s,0,b"(< % 18446744073709551616)",value)?;
+        single(&mut s,&m,b"scaled index",claim)?;
+        put(&mut m,a[0],value)?;
+        return Some(true);
+    }
+    Some(false)
+}
+
+fn known(op: &[u8]) -> bool {
+    equal(&op,b"add") || equal(&op,b"adds") || equal(&op,b"adc") || equal(&op,b"adcs") || equal(&op,b"sub") ||
+    equal(&op,b"subs") || equal(&op,b"cmp") || equal(&op,b"sbcs")
+}
+
+fn execute(s: &mut Script, m: &mut Machine, index: usize) -> Option<()> uses alloc {
+    let f = fetch(&m.code,index)?;
+    if ends_with(&f.shape,b"mem") { transfer(&mut s,&mut m,index,&f)?; return Some(()); }
+    let done = moves(&mut s,&mut m,index,&f)?;
+    if done { return Some(()); }
+    if known(&f.op) {
+        let held = arithmetic(&mut s,&mut m,&f)?;
+        if held { return Some(()); }
+    }
+    stop(&mut s,b"unexpected operation ",index,&f.op)?;
+    None
+}
+
+fn branch(s: &mut Script, m: &Machine, index: usize, target: usize) -> Option<usize> uses alloc {
+    let f = fetch(&m.code,index)?;
+    let one = equal(&f.op,b"tbnz");
+    let bit = one || equal(&f.op,b"tbz");
+    let to = if bit { f.args[2] } else { f.args[0] };
+    if to != m.base +% 4*(target as u64 % 1048576) || !bit && !equal(&f.shape,b"imm") { refuse(&mut s,b"wrong branch target"); return None; }
+    if bit {
+        if f.args[1] != 0 { refuse(&mut s,b"unexpected test bit"); return None; }
+        if f.args[0] >= 32 { return None; }
+        let r = f.args[0] as usize;
+        let value = if equal(&f.shape,b"w imm imm") { m.w[r] } else { m.x[r] };
+        if value == 0 { refuse(&mut s,b"undefined value"); return None; }
+        let id = if one { unary(&mut s,0,b"(= (mod % 2) 1)",value)? } else { unary(&mut s,0,b"(= (mod % 2) 0)",value)? };
+        return Some(id);
+    }
+    if m.carry == 0 { refuse(&mut s,b"undefined value"); return None; }
+    if equal(&f.op,b"b.hs") { return Some(m.carry); }
+    if equal(&f.op,b"b.lo") { let id = unary(&mut s,0,b"(not %)",m.carry)?; return Some(id); }
+    if equal(&f.op,b"b.hi") { let id = pair(&mut s,0,b"(and % (not %))",m.carry,m.zero)?; return Some(id); }
+    if equal(&f.op,b"b.ls") { let id = pair(&mut s,0,b"(or (not %) %)",m.carry,m.zero)?; return Some(id); }
+    stop(&mut s,b"unexpected operation ",index,&f.op)?;
+    None
+}
+
+// The seven quantities that a group changes.
+fn quantity(k: usize) -> Option<Vec<u8>> uses alloc {
+    if k == 0 { return copy(b"maintenance"); }
+    if k == 1 { return copy(b"scheduled"); }
+    if k == 2 { return copy(b"collected"); }
+    if k == 3 { return copy(b"waived"); }
+    if k == 4 { return copy(b"payments"); }
+    if k == 5 { return copy(b"count"); }
+    if k == 6 { return copy(b"fees"); }
+    None
+}
+
+fn wide(s: &mut Script, values: &[usize;12]) -> Option<[usize;7]> uses alloc {
+    let mut out = [0usize;7];
+    out[0] = values[0];
+    out[1] = pair(&mut s,1000,b"(+ (* 18446744073709551616 %) %)",values[1],values[2])?;
+    out[2] = pair(&mut s,1000,b"(+ (* 18446744073709551616 %) %)",values[3],values[4])?;
+    out[3] = pair(&mut s,1000,b"(+ (* 18446744073709551616 %) %)",values[5],values[6])?;
+    out[4] = values[7];
+    out[5] = pair(&mut s,1000,b"(+ (* 18446744073709551616 %) %)",values[8],values[9])?;
+    out[6] = pair(&mut s,1000,b"(+ (* 18446744073709551616 %) %)",values[10],values[11])?;
+    Some(out)
+}
+
+fn guard(index: usize) -> Option<usize> {
+    if index == 283 { return Some(0); }
+    if index == 286 { return Some(4); }
+    if index == 305 { return Some(1); }
+    if index == 311 { return Some(2); }
+    if index == 318 { return Some(3); }
+    if index == 331 { return Some(5); }
+    if index == 355 { return Some(6); }
+    None
+}
+
+fn current(m: &Machine) -> [usize;12] {
+    let mut out = [0usize;12];
+    for k in 0usize..12 { out[k] = live(&m,k); }
+    out
+}
+
+// One pair of 64-bit lanes and one pair of carry lanes from the loop.
+fn lanes(s: &mut Script, m: &mut Machine, low: usize, high: usize) -> Option<usize> uses alloc {
+    if low >= 32 || high >= 32 { return None; }
+    let first = numbered(b"low_",low)?;
+    let second = numbered(b"high_",high)?;
+    for j in 0usize..2 {
+        let suffix = if j == 0 { [95u8,48] } else { [95,49] };
+        let a = free(&mut s,&mut m,&first,&suffix)?;
+        m.v[2*low+j] = a;
+    }
+    for j in 0usize..2 {
+        let suffix = if j == 0 { [95u8,48] } else { [95,49] };
+        let b = word(&mut s,&mut m.facts,&second,&suffix,b"(< % 128)")?;
+        m.v[2*high+j] = b;
+    }
+    let ids = [m.v[2*high],m.v[2*high+1],m.v[2*low],m.v[2*low+1]];
+    let none: [u64;0] = [];
+    let id = define(&mut s,1000,b"(+ (* 18446744073709551616 (+ % %)) (+ % %))",&ids,&none)?;
+    Some(id)
+}
+
+fn merge(s: &mut Script, m: &mut Machine) -> Option<()> uses alloc {
+    let row = m.row;
+    let old_values = m.totals;
+    let next = scaled(&mut s,b"(+ % #)",row,256)?;
+    let size = m.size;
+    fact(&mut s,&mut m,b"(<= % %)",next,size)?;
+    m.x[20] = next;
+    m.x[26] = next;
+    group_layout(&mut s,&m,row,&old_values,true)?;
+    let empty: [u8;0] = [];
+    let paid = word(&mut s,&mut m.facts,b"paid",&empty,b"(< % 257)")?;
+    m.x[9] = paid;
+    let count = lanes(&mut s,&mut m,17,18)?;
+    let fees = lanes(&mut s,&mut m,7,16)?;
+    let collected = lanes(&mut s,&mut m,21,23)?;
+    let waived = lanes(&mut s,&mut m,20,22)?;
+    let kept = unary(&mut s,1000,b"(- 256 %)",paid)?;
+    let scheduled = pair(&mut s,1000,b"(+ % %)",collected,waived)?;
+    let delta = [kept,scheduled,collected,waived,paid,count,fees];
+    let before = wide(&mut s,&old_values)?;
+    let mut expected = [0usize;7];
+    for k in 0usize..7 { expected[k] = pair(&mut s,1000,b"(+ % %)",before[k],delta[k])?; }
+    possible(&mut s,&m.facts,b"empty cut assumptions")?;
+    for index in 280usize..367 {
+        match guard(index) {
+            None => { execute(&mut s,&mut m,index)?; },
+            Some(k) => {
+                if k >= 7 { return None; }
+                let taken = branch(&mut s,&m,index,368)?;
+                let overflow = if index < 300 { unary(&mut s,0,b"(>= % 18446744073709551616)",expected[k])? }
+                    else { unary(&mut s,0,b"(>= % 340282366920938463463374607431768211456)",expected[k])? };
+                let claim = pair(&mut s,0,b"(= % %)",taken,overflow)?;
+                let head = numbered(b"overflow ",index)?;
+                let gap = concat(&head,b" ")?;
+                let name = quantity(k)?;
+                let label = concat(&gap,&name)?;
+                single(&mut s,&m,&label,claim)?;
+                let mut parts: Vec<usize> = vec_new();
+                header(&mut s,&m,&mut parts,row)?;
+                for j in 0usize..12 { let value = live(&m,j); same(&mut s,&mut parts,value,old_values[j])?; }
+                let back = numbered(b"rollback ",index)?;
+                ask(&mut s,&m,&back,&parts)?;
+            },
+        }
+    }
+    // Check each field with just its own bound. This also admits any
+    // order of valid additions inside the group.
+    let now = current(&m);
+    let after = wide(&mut s,&now)?;
+    let order = [0usize,1,2,3,4,5,6];
+    for i in 0usize..7 {
+        let k = order[i];
+        if k >= 7 { return None; }
+        let ids = [expected[k],after[k],expected[k]];
+        let none: [u64;0] = [];
+        let claim = if k == 0 || k == 4 { define(&mut s,0,b"(=> (< % 18446744073709551616) (= % %))",&ids,&none)? }
+            else { define(&mut s,0,b"(=> (< % 340282366920938463463374607431768211456) (= % %))",&ids,&none)? };
+        let name = quantity(k)?;
+        let label = concat(b"commit ",&name)?;
+        single(&mut s,&m,&label,claim)?;
+    }
+    let mut parts: Vec<usize> = vec_new();
+    header(&mut s,&m,&mut parts,next)?;
+    let far = scaled(&mut s,b"(+ % #)",row,512)?;
+    same(&mut s,&mut parts,m.x[17],far)?;
+    let again = branch(&mut s,&m,367,83)?;
+    let ids = [again,far,size];
+    let none: [u64;0] = [];
+    let edge = define(&mut s,0,b"(= % (<= % %))",&ids,&none)?;
+    note(&mut parts,edge)?;
+    ask(&mut s,&m,b"advance",&parts)?;
+    group_layout(&mut s,&m,next,&now,false)?;
+    Some(())
+}
+
+fn prefix(s: &mut Script, m: &Machine, parts: &mut Vec<usize>) -> Option<()> uses alloc {
+    for j in 0usize..12 { same(&mut s,&mut parts,m.slots[22+j],m.totals[j])?; }
+    Some(())
+}
+
+fn suffix(s: &mut Script, m: &mut Machine, short: bool) -> Option<()> uses alloc {
+    let row = m.row;
+    let size = m.size;
+    if short {
+        let first = unary(&mut s,0,b"(= % 0)",row)?;
+        note(&mut m.facts,first)?;
+        let few = unary(&mut s,0,b"(< % 256)",size)?;
+        note(&mut m.facts,few)?;
+        m.x[16] = m.flags;
+        for j in 0usize..12 { m.slots[22+j] = m.totals[j]; }
+    }
+    let start = if short { 381usize } else { 368 };
+    for index in start..383 { execute(&mut s,&mut m,index)?; }
+    let mut parts: Vec<usize> = vec_new();
+    preserved(&mut s,&m,&mut parts)?;
+    same(&mut s,&mut parts,m.x[0],size)?;
+    same(&mut s,&mut parts,m.x[22],row)?;
+    let finished = branch(&mut s,&m,383,414)?;
+    let ids = [finished,row,size];
+    let none: [u64;0] = [];
+    let edge = define(&mut s,0,b"(= % (= % %))",&ids,&none)?;
+    note(&mut parts,edge)?;
+    prefix(&mut s,&m,&mut parts)?;
+    ask(&mut s,&m,b"prefix at exit",&parts)?;
+    fact(&mut s,&mut m,b"(< % %)",row,size)?;
+    possible(&mut s,&m.facts,b"empty cut assumptions")?;
+    for index in 384usize..411 { execute(&mut s,&mut m,index)?; }
+    let mut frame: Vec<usize> = vec_new();
+    preserved(&mut s,&m,&mut frame)?;
+    let ledger = scaled(&mut s,b"(+ % #)",m.x[31],176)?;
+    same(&mut s,&mut frame,m.x[0],ledger)?;
+    let kinds = scaled(&mut s,b"(+ % #)",m.x[31],160)?;
+    same(&mut s,&mut frame,m.x[1],kinds)?;
+    same(&mut s,&mut frame,m.x[22],row)?;
+    prefix(&mut s,&m,&mut frame)?;
+    ask(&mut s,&m,b"call frame",&frame)?;
+    for j in 0usize..8 {
+        let place = if j == 0 { 20usize } else if j >= 4 { 2*(j-4) } else { 0usize };
+        let held = j >= 1 && j <= 3;
+        let pointer = if held { m.x[2*j] } else { m.slots[place] };
+        let rest = if held { m.x[2*j+1] } else { m.slots[place+1] };
+        if pointer == 0 || rest == 0 { refuse(&mut s,b"undefined value"); return None; }
+        let width = bytes(j);
+        let values = [pointer,m.data[j],row,rest,size,row,pointer,rest];
+        let numbers = [width,width];
+        let claim = define(&mut s,0,b"(and (= % (+ % (* # %))) (= % (- % %)) (<= (+ % (* # %)) 18446744073709551616))",&values,&numbers)?;
+        let name = column(j);
+        let label = concat(b"suffix ",&name[0..length(name)])?;
+        prove(&mut s,&m.facts,claim,&label)?;
+    }
+    Some(())
+}
+
+fn decode(s: &mut Script, code: &[u8], base: u64) -> Option<Vec<Form>> uses alloc {
+    if code.len() != 528 { refuse(&mut s,b"undecoded commit instruction"); return None; }
+    let mut out: Vec<Form> = vec_new();
+    for i in 0usize..132 {
+        match form(load32(&code,4*i),base +% 4*((280+i) as u64)) {
+            Some(f) => {
+                let room = vec_try_reserve(&mut out,1);
+                if !room { return None; }
+                vec_push(&mut out,f);
+            },
+            None => { refuse(&mut s,b"undecoded commit instruction"); return None; },
+        }
+    }
+    Some(out)
+}
+
+pub fn check(s: &mut Script, code: &[u8], base: u64, target: u64, part: u8) -> Option<()> {
+    if code.len() != 528 || part >= 3 { refuse(&mut s,b"undecoded commit instruction"); return None; }
+    let forms = decode(&mut s,&code,base)?;
+    let call = fetch(&forms,411)?;
+    if !equal(&call.op,b"bl") || call.args[0] != target { refuse(&mut s,b"wrong scalar target"); return None; }
+    let mut m = machine(&mut s,forms,base)?;
+    if part == 0 { merge(&mut s,&mut m)?; } else { suffix(&mut s,&mut m,part == 2)?; }
+    Some(())
+}
+
+// The layout has to notice two exchanged stack slots.
+pub fn swap(s: &mut Script, left: usize, right: usize) -> Option<()> {
+    if left >= 512 || right >= 512 || left%8 != 0 || right%8 != 0 { return None; }
+    let code: Vec<Form> = vec_new();
+    let mut m = machine(&mut s,code,0)?;
+    let row = m.row;
+    let values = m.totals;
+    let next = scaled(&mut s,b"(+ % #)",row,256)?;
+    m.x[20] = next;
+    m.x[26] = next;
+    group_layout(&mut s,&m,row,&values,true)?;
+    let a = m.slots[left/8];
+    let b = m.slots[right/8];
+    if a == 0 || b == 0 { return None; }
+    m.slots[left/8] = b;
+    m.slots[right/8] = a;
+    group_layout(&mut s,&m,row,&values,true)?;
+    Some(())
+}
+
+fn change(word: usize, mask: u32, label: &[u8]) -> Option<Edit> uses alloc
+    ensures match result { Some(e) => 280 <= e.word && e.word < 412, None => true, }
+{
+    if word < 280 || word >= 412 { return None; }
+    let text = copy(&label)?;
+    Some(Edit { word: word, mask: mask, label: text })
+}
+
+// Change decoded words after authenticating the original region. Each edit
+// must fail the intended arithmetic, control flow or descriptor obligation.
+pub fn edit(k: usize) -> Option<Edit> {
+    if k == 0 { return change(281,0x20,b"overflow 283"); }
+    if k == 1 { return change(283,1,b"overflow 283"); }
+    if k == 2 { return change(286,1,b"overflow 286"); }
+    if k == 3 { return change(290,0x100000,b"overflow 305"); }
+    if k == 4 { return change(304,0x10000,b"overflow 305"); }
+    if k == 5 { return change(305,1,b"overflow 305"); }
+    if k == 6 { return change(311,0x1000000,b"overflow 311"); }
+    if k == 7 { return change(312,0x400,b"rollback 318"); }
+    if k == 8 { return change(318,0x1000000,b"overflow 318"); }
+    if k == 9 { return change(331,1,b"overflow 331"); }
+    if k == 10 { return change(355,1,b"overflow 355"); }
+    if k == 11 { return change(358,0x400,b"advance"); }
+    if k == 12 { return change(361,1,b"commit count"); }
+    if k == 13 { return change(367,1,b"advance"); }
+    if k == 14 { return change(371,1,b"prefix at exit"); }
+    if k == 15 { return change(383,1,b"prefix at exit"); }
+    if k == 16 { return change(403,0x400,b"call frame"); }
+    if k == 17 { return change(406,0x20000,b"suffix w"); }
+    if k == 18 { return change(411,1,b"wrong scalar target"); }
+    None
+}

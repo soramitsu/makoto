@@ -1,0 +1,317 @@
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_fields::line;
+use std::byte_fields::column;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::canonical_u64;
+use std::hex::decode;
+use std::json::field;
+use std::json_text::compact;
+use std::json_text::indented;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::sha256::hex;
+use commit::edit;
+
+fn chain() -> [u8;64] { b"f64bd79044fdaa23181b7fc7f4b5566fda343d8e1c47e4facb594387354c872d" }
+fn slices() -> [u8;64] { b"22376febd1da629fd9247640c5f3591c03f9e3c8e35d24a6d197c6f4cef23814" }
+
+fn yes(data: &[u8]) -> Option<Page> uses alloc
+    ensures match result { Some(p) => p.data.len() > 0, None => true, }
+{
+    if data.len() == 0 { return None; }
+    let out = copy(&data)?;
+    if out.len() == 0 { return None; }
+    Some(Page { refused: false, data: out })
+}
+
+fn no(reason: &[u8]) -> Option<Page> uses alloc
+    ensures match result { Some(p) => p.data.len() > 0 && p.refused, None => true, }
+{
+    if reason.len() == 0 { return None; }
+    let out = copy(&reason)?;
+    if out.len() == 0 { return None; }
+    Some(Page { refused: true, data: out })
+}
+
+
+pub fn text_size(index: &[u8]) -> Option<u64> {
+    let doc = compact(&index)?;
+    let k = unsigned(&doc,field(&doc,0,b"text"))?;
+    let sections = array_offsets(&doc,field(&doc,0,b"sections"))?;
+    if k >= sections.len() as u64 { return None; }
+    let row = array_offsets(&doc,sections[k as usize])?;
+    if row.len() != 6 { return None; }
+    let size = unsigned(&doc,row[3])?;
+    if size == 0 { None } else { Some(size) }
+}
+
+struct Linked { entry: u64, target: u64, start: usize }
+
+fn opened(data: &[u8]) -> Option<Linked> uses alloc {
+    let at = line(&data,0)?;
+    let head = copy(&data[at.start..at.end])?;
+    let a = column(&head,0,32)?;
+    let b = column(&head,1,32)?;
+    let entry = canonical_u64(&head[a.start..a.end])?;
+    let target = canonical_u64(&head[b.start..b.end])?;
+    Some(Linked { entry: entry, target: target, start: at.next })
+}
+
+fn pinned(suite: u8, kind: &[u8], batch: &[u8], entry: u64) -> Option<Vec<u8>> uses alloc {
+    let first = equal(&kind,b"chain");
+    if !first && !equal(&kind,b"slices") {
+        return if suite == 0 { copy(b"unknown vector driver") } else { copy(b"unknown driver") };
+    }
+    let digest = hex(&batch);
+    let pin = if first { chain() } else { slices() };
+    let base = if first { 0x1000449d0u64 } else { 0x1000355b0 };
+    if !equal(&digest,&pin) || suite == 1 && entry != base {
+        return if suite == 1 { copy(b"wrong grouped batch") } else { copy(b"wrong batch") };
+    }
+    if suite == 0 {
+        if batch.len() != 1688 { return copy(b"wrong batch"); }
+        let step = hex(&batch[288..1120]);
+        let inner = hex(&batch[456..1080]);
+        if !equal(&step,b"6ff045437b6a82f66b28579545781b722d7208000a67117c71d7992599e3716b") ||
+           !equal(&inner,b"7bbe862323e7e9799c2473526af75d938fb33f58d8b296b6c99ca80cac4ee2ab") { return copy(b"wrong vector fragment"); }
+    }
+    Some(vec_new())
+}
+
+// A refused check has a string where its report should be.
+fn refusal(doc: &[u8], items: &[usize]) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..items.len() {
+        if items[i] >= doc.len() { return None; }
+        if doc[items[i]] == 34 { return string(&doc,items[i]); }
+    }
+    Some(vec_new())
+}
+
+fn dotted(version: &[u8]) -> bool {
+    for i in 0usize..version.len() {
+        if version[i] != 46 && !(48 <= version[i] && version[i] <= 57) { return false; }
+    }
+    version.len() > 0
+}
+
+// The members that name the inputs, before the solver's results.
+fn identity(suite: u8, kind: &[u8], image: &[u8], batch: &[u8], scalar: &[u8], at: &Linked) -> Option<Vec<u8>> uses alloc {
+    let whole = hex(&image);
+    let digest = hex(&batch);
+    let mut out = writer();
+    put(&mut out,b"\"kind\":\"");
+    put(&mut out,&kind);
+    if suite != 1 { put(&mut out,b"\",\"entry\":"); number(&mut out,at.entry); put(&mut out,b",\"image_sha256\":\""); }
+    else { put(&mut out,b"\",\"image_sha256\":\""); }
+    put(&mut out,&whole);
+    if suite == 0 { put(&mut out,b"\",\"source_sha256\":\"4e714664b367140fc5dfa92df2ad18bfb73405fcb6c6ddda42a8c436dc8aefad"); }
+    put(&mut out,b"\",\"batch_sha256\":\"");
+    put(&mut out,&digest);
+    if suite == 0 {
+        put(&mut out,b"\",\"fragment_sha256\":\"6ff045437b6a82f66b28579545781b722d7208000a67117c71d7992599e3716b\",\"inner_sha256\":\"7bbe862323e7e9799c2473526af75d938fb33f58d8b296b6c99ca80cac4ee2ab\"");
+    } else if suite == 1 {
+        put(&mut out,b"\",\"entry\":");
+        number(&mut out,at.entry);
+        put(&mut out,b",\"frame_including_scalar\":1088");
+    } else {
+        let body = hex(&scalar);
+        put(&mut out,b"\",\"scalar_sha256\":\"");
+        put(&mut out,&body);
+        put(&mut out,b"\",\"scalar_entry\":");
+        number(&mut out,at.target);
+        put(&mut out,b",\"words\":132,\"guards\":{\"283\":\"maintenance\",\"286\":\"payments\",\"305\":\"scheduled\",\"311\":\"collected\",\"318\":\"waived\",\"331\":\"count\",\"355\":\"fees\"}");
+    }
+    finish(out)
+}
+
+// The refused edits as an object from the key to the reason.
+fn reasons(rejected: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let table = compact(&rejected)?;
+    let rows = array_offsets(&table,0)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&table,rows[i])?;
+        if row.len() != 3 { return None; }
+        let key = encoded(&table,row[0])?;
+        let why = encoded(&table,row[2])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&key);
+        put(&mut out,b":");
+        put(&mut out,&why);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// Join the parts in the member order of the archived reports.
+fn joined(suite: u8, names: &[u8], doc: &[u8], items: &[usize], refused: &[u8], solver: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if items.len() == 0 { return None; }
+    let first = encoded(&doc,items[0])?;
+    if first.len() < 2 { return None; }
+    let mut out = writer();
+    if suite == 1 {
+        put(&mut out,&first[0..first.len()-1]);
+        put(&mut out,b",");
+        put(&mut out,&names);
+        if refused.len() > 2 { put(&mut out,b",\"mutations\":"); put(&mut out,&refused); }
+    } else {
+        put(&mut out,b"{");
+        put(&mut out,&names);
+        if suite == 0 { put(&mut out,b","); put(&mut out,&first[1..first.len()-1]); }
+        else {
+            if items.len() != 3 { return None; }
+            let second = encoded(&doc,items[1])?;
+            let third = encoded(&doc,items[2])?;
+            put(&mut out,b",\"checks\":{\"merge\":");
+            put(&mut out,&first);
+            put(&mut out,b",\"suffix\":");
+            put(&mut out,&second);
+            put(&mut out,b",\"short\":");
+            put(&mut out,&third);
+            put(&mut out,b"}");
+        }
+        put(&mut out,b",\"solver\":\"");
+        put(&mut out,&solver);
+        put(&mut out,b"\",\"rejected\":");
+        put(&mut out,&refused);
+    }
+    put(&mut out,b"}");
+    let text = finish(out)?;
+    let pretty = indented(&text,2)?;
+    concat(&pretty,b"\n")
+}
+
+pub fn bodies(suite: u8, kind: &[u8], selected: &[u8]) -> Option<Page> {
+    if suite >= 3 { return None; }
+    let doc = compact(&selected)?;
+    let items = array_offsets(&doc,0)?;
+    if items.len() != 2 { return None; }
+    let first = array_offsets(&doc,items[0])?;
+    let second = array_offsets(&doc,items[1])?;
+    if first.len() != 2 || second.len() != 2 { return None; }
+    let entry = unsigned(&doc,first[0])?;
+    let target = unsigned(&doc,second[0])?;
+    let text = string(&doc,first[1])?;
+    let more = string(&doc,second[1])?;
+    let batch = decode(&text)?;
+    let scalar = decode(&more)?;
+    let wrong = pinned(suite,&kind,&batch,entry)?;
+    if wrong.len() != 0 { return no(&wrong); }
+    let mut out: Vec<u8> = vec_new();
+    let a = append_decimal(&mut out,entry);
+    let b = append(&mut out,b" ");
+    let c = append_decimal(&mut out,target);
+    let d = append(&mut out,b"\n");
+    let e = append(&mut out,&batch);
+    let f = append(&mut out,&scalar);
+    if a && b && c && d && e && f && scalar.len() > 0 { yes(&out) } else { None }
+}
+
+pub fn report(suite: u8, kind: &[u8], image: &[u8], linked: &[u8], results: &[u8], rejected: &[u8], solver: &[u8]) -> Option<Page> {
+    if suite >= 3 || !dotted(&solver) { return None; }
+    let at = opened(&linked)?;
+    if at.start > linked.len() || linked.len()-at.start < 1688 { return no(b"wrong batch"); }
+    let batch = copy(&linked[at.start..at.start+1688])?;
+    let scalar = copy(&linked[at.start+1688..linked.len()])?;
+    let wrong = pinned(suite,&kind,&batch,at.entry)?;
+    if wrong.len() != 0 { return no(&wrong); }
+    let doc = compact(&results)?;
+    let items = array_offsets(&doc,0)?;
+    let reason = refusal(&doc,&items)?;
+    if reason.len() != 0 { return no(&reason); }
+    let wanted = if suite == 2 { 3usize } else { 1 };
+    if items.len() != wanted { return None; }
+    let names = identity(suite,&kind,&image,&batch,&scalar,&at)?;
+    let refused = reasons(&rejected)?;
+    let text = joined(suite,&names,&doc,&items,&refused,&solver)?;
+    yes(&text)
+}
+
+pub fn plan(code: &[u8]) -> Option<Vec<u8>> {
+    if code.len() != 1688 { return None; }
+    let mut out = writer();
+    for k in 0usize..19 {
+        let e = edit(k)?;
+        if e.word >= 422 { return None; }
+        put(&mut out,b"edit ");
+        number(&mut out,e.word as u64);
+        put(&mut out,b" - ");
+        number(&mut out,e.word as u64);
+        put(&mut out,b" ");
+        number(&mut out,(load32(&code,4*e.word) ^ e.mask) as u64);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn complaint(before: &[u8], word: usize, reason: &[u8]) -> Option<Page> uses alloc
+    ensures match result { Some(p) => p.data.len() > 0 && p.refused, None => true, }
+{
+    let mut out = copy(&before)?;
+    let ok = append_decimal(&mut out,word as u64);
+    if !ok { return None; }
+    if reason.len() > 0 {
+        let gap = append(&mut out,b": ");
+        let last = append(&mut out,&reason);
+        if !gap || !last { return None; }
+    }
+    no(&out)
+}
+
+pub fn rejections(rows: &[u8]) -> Option<Page> {
+    let doc = compact(&rows)?;
+    let items = array_offsets(&doc,0)?;
+    if items.len() != 19 { return None; }
+    for k in 0usize..19 {
+        if k >= items.len() { return None; }
+        let e = edit(k)?;
+        let row = array_offsets(&doc,items[k])?;
+        if row.len() != 3 { return None; }
+        let key = string(&doc,row[0])?;
+        let word = canonical_u64(&key)?;
+        let reached = boolean(&doc,row[1])?;
+        if word != e.word as u64 || !reached || row[2] >= doc.len() { return None; }
+        if doc[row[2]] != 34 { return complaint(b"unobserved commit edit ",e.word,b""); }
+        let reason = string(&doc,row[2])?;
+        let model = find(&reason,b"(sat)",0) < reason.len() || e.word == 411;
+        if !starts_with(&reason,&e.label) || !model { return complaint(b"unexpected rejection at ",e.word,&reason); }
+    }
+    yes(&rows)
+}
+
+pub fn tally(suite: u8, rows: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&rows)?;
+    let items = array_offsets(&doc,0)?;
+    let mut models = 0usize;
+    for i in 0usize..items.len()
+        invariant models <= i
+    {
+        if i >= items.len() { return None; }
+        let row = array_offsets(&doc,items[i])?;
+        if row.len() != 3 { return None; }
+        let reason = string(&doc,row[2])?;
+        if ends_with(&reason,b" sat") { models += 1; }
+    }
+    let mut out = writer();
+    if suite == 0 { put(&mut out,b"["); }
+    number(&mut out,items.len() as u64);
+    if suite == 0 { put(&mut out,b","); number(&mut out,models as u64); put(&mut out,b"]"); }
+    let text = finish(out)?;
+    if text.len() == 0 { None } else { Some(text) }
+}
