@@ -66,9 +66,22 @@ while IFS=$tab read -r id edit digest reason; do
     compare "$id $edit" edited image "$id" "$digest" "$reason"
 done <"$here/fixtures/edits"
 
+# The returns with their visits and the stores into the buffer. Routine 96
+# spills to its stack, where the concrete mode keeps literals. The digests
+# cover the offsets of the stores, since the linker chooses the addresses.
+traces=0
+while IFS=$tab read -r id mode digest; do
+    "$model" core ranges image "$id" x T "$mode" >out
+    sed '$d' out >shown
+    start=$(jq --argjson id "$id" '.[]|select(.[0]==$id)|.[1]' ranges)
+    tail -n 1 out | jq -c --argjson start "$start" '.stores|=map(.[0]-=$start)' >>shown
+    [ "$(shasum -a 256 <shown | cut -d' ' -f1)" = "$digest" ] || fail "other $mode of $id"
+    traces=$((traces+1))
+done <"$here/fixtures/traces"
+
 malformed=0
 for command in 'core ranges image 11 x' 'core ranges image 12 x T' 'core ranges image 999 x T' \
-    'core ranges image -1 x T' 'core ranges core 11 x T' 'core core image 11 x T' 'ranges ranges image 11 x T'; do
+    'core ranges image 11 x T other' 'core ranges image -1 x T' 'core ranges core 11 x T' 'core core image 11 x T' 'ranges ranges image 11 x T'; do
     # shellcheck disable=SC2086
     if "$model" $command >out 2>err || [ -s out ]; then fail "accepted $command"; fi
     malformed=$((malformed+1))
@@ -80,4 +93,4 @@ for edit in '.+[.[0]]' '.[0][2]=999999999' '.[0][3]=95' '.[0]|=.[:3]' 'map(selec
     fi
     malformed=$((malformed+1))
 done
-echo "Matched $total theorems, $((accepted-total)) changed theorems and $refused refusals. Rejected $malformed malformed inputs."
+echo "Matched $total theorems, $((accepted-total)) changed theorems, $refused refusals and $traces traces. Rejected $malformed malformed inputs."

@@ -1,6 +1,9 @@
 // Print the Lean statement that a linked ARM64 routine agrees with its Core
 // function, followed by the reasons for which machine paths were closed.
 // A program outside the supported fragment prints the refusal instead.
+// The last argument is optional. "trace" adds the returns with the visits
+// to each instruction, and the stores into the buffer. "concrete" does the
+// same and keeps literals on the machine stack.
 use core_value::Model;
 use core_value::model;
 use core_value::refusal;
@@ -11,13 +14,18 @@ use core_goal::ranges;
 use core_goal::constants;
 use core_goal::qualified;
 use core_goal::equivalence;
+use core_arm::Machine;
+use word_terms::Terms;
+use word_terms::Word;
 use word_terms::theorem;
+use word_terms::name;
 use std::file_args::read_argument;
 use std::file_args::path_argument;
 use std::bytes::equal;
 use std::json_string::encode;
 use std::byte_writer::writer;
 use std::byte_writer::put;
+use std::byte_writer::number;
 use std::byte_writer::finish;
 
 fn natural(text: &[u8]) -> Option<usize> {
@@ -42,6 +50,55 @@ fn closed(goal: &Goal) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
+fn quoted(t: &Terms, w: Word) -> Option<Vec<u8>> uses alloc {
+    let text = name(&t,w)?;
+    encode(&text)
+}
+
+fn returns(t: &Terms, x: &Machine) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"returns\":[");
+    for i in 0usize..x.visits.len() {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        let guard = quoted(&t,x.visits[i].guard)?;
+        put(&mut out,&guard);
+        put(&mut out,b",[");
+        for j in 0usize..x.visits[i].counts.len() {
+            if j > 0 { put(&mut out,b","); }
+            number(&mut out,x.visits[i].counts[j] as u64);
+        }
+        put(&mut out,b"]]");
+    }
+    put(&mut out,b"],");
+    finish(out)
+}
+
+fn stores(t: &Terms, x: &Machine) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"\"stores\":[");
+    for i in 0usize..x.stores.len() {
+        if i > 0 { put(&mut out,b","); }
+        let row = x.stores[i];
+        put(&mut out,b"[");
+        number(&mut out,row.address);
+        put(&mut out,b",");
+        let guard = quoted(&t,row.guard)?;
+        put(&mut out,&guard);
+        put(&mut out,b",");
+        let index = quoted(&t,row.index)?;
+        put(&mut out,&index);
+        put(&mut out,b",");
+        number(&mut out,row.count);
+        put(&mut out,b",");
+        let capacity = quoted(&t,row.capacity)?;
+        put(&mut out,&capacity);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]}\n");
+    finish(out)
+}
+
 fn run() -> Option<Vec<u8>> uses env, fs, alloc {
     let core = read_argument(1,268435456)?;
     let table = read_argument(2,16777216)?;
@@ -53,9 +110,19 @@ fn run() -> Option<Vec<u8>> uses env, fs, alloc {
     let p = program(&core)?;
     let rows = ranges(&table)?;
     let k = constants(&image)?;
-    let name = qualified(&p,id)?;
-    let scoped = equal(&name,b"payload::put_le") || equal(&name,b"payload::get_le");
-    let mut m = model(false);
+    let title = qualified(&p,id)?;
+    let scoped = equal(&title,b"payload::put_le") || equal(&title,b"payload::get_le");
+    let mut traced = false;
+    let mut concrete = false;
+    match path_argument(7) {
+        Some(text) => {
+            concrete = equal(&text,b"concrete");
+            traced = concrete || equal(&text,b"trace");
+            if !traced { return None; }
+        },
+        None => {},
+    }
+    let mut m = model(concrete);
     let mut out = writer();
     let goal = equivalence(&mut m,&p,id,&image,&rows,&k,scoped);
     match goal {
@@ -64,6 +131,12 @@ fn run() -> Option<Vec<u8>> uses env, fs, alloc {
             put(&mut out,&text);
             let reasons = closed(&g)?;
             put(&mut out,&reasons);
+            if traced {
+                let first = returns(&m.terms,&g.machine)?;
+                put(&mut out,&first);
+                let second = stores(&m.terms,&g.machine)?;
+                put(&mut out,&second);
+            }
         },
         None => {
             let why = refusal(&mut m);
