@@ -11,7 +11,10 @@ here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 names=$here/../decode_programs
 work=$(mktemp -d "${TMPDIR:-/tmp}/body-execution.XXXXXXXX")
 solver=
-trap '[ -z "$solver" ] || kill "$solver" 2>/dev/null || :; rm -rf "$work"' EXIT
+# sh can end with status 0 at an unset variable. Only a complete run
+# sets the marker.
+finished=
+trap 'status=$?; [ -z "$solver" ] || kill "$solver" 2>/dev/null || :; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 mkfifo "$work/ask" "$work/answer"
 "${Z3:-z3}" -in < "$work/ask" > "$work/answer" &
@@ -23,3 +26,4 @@ wait "$solver" || :
 solver=
 if [ "$status" != 0 ]; then exit "$status"; fi
 cat "$work/result"
+finished=yes

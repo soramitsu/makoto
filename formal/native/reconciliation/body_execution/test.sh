@@ -5,7 +5,10 @@
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+# sh can end with status 0 at an unset variable. Only a complete run
+# sets the marker.
+finished=
+trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
     bin=$tmp/body_execution
@@ -69,3 +72,4 @@ for text in '[' '{}' '[[2,[3],["",""],true]]' '[[0,[3],["",""],true,[]]]' '[[36,
     refuse states bad
 done
 echo "Compared $jobs jobs, $refused of them refusals, $trees sets of trees and five requests."
+finished=yes

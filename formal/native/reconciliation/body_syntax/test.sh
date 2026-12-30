@@ -4,7 +4,10 @@
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+# sh can end with status 0 at an unset variable. Only a complete run
+# sets the marker.
+finished=
+trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
     cp -R "$here/src" "$here/Kamotsu.toml" "$tmp/"
@@ -60,3 +63,4 @@ for bad in '[["tokens","c"]]' '[["tokens","lean",""]]' '[["tokens","c",1]]' '[' 
     refuse batch text
 done
 echo "Compared $total readings, $refused of them refusals, and four with edited words."
+finished=yes
