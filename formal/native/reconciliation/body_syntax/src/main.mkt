@@ -1,0 +1,157 @@
+// Print one parsed source, or answer a JSON batch of parsing requests.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_pool::Table;
+use std::json_pool::array;
+use std::json_pool::encoded;
+use std::json_pool::get;
+use std::json_pool::length;
+use std::json_pool::load;
+use std::json_pool::table;
+use std::json_pool::text;
+use std::json_value::string;
+use std::sail_syntax::Reader;
+use std::sail_syntax::block;
+use std::sail_syntax::complete;
+use std::sail_syntax::definition;
+use std::sail_syntax::expression;
+use std::sail_syntax::flatten;
+use std::sail_syntax::reader;
+use std::sail_syntax::refuse;
+
+fn keep(ids: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut ids,1);
+    if !room { return None; }
+    vec_push(&mut ids,id);
+    Some(())
+}
+
+fn words(p: &mut Reader) -> Option<usize> uses alloc {
+    if p.error.len() != 0 || p.words.len() == 0 { return None; }
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..p.words.len()-1 {
+        if i >= p.words.len() { return None; }
+        let id = text(&mut p.terms,&p.words[i])?;
+        keep(&mut ids,id)?;
+    }
+    array(&mut p.terms,&ids)
+}
+
+fn whole(p: &mut Reader, id: usize) -> Option<usize> uses alloc {
+    if !complete(&p) { return refuse(&mut p,b"trailing source text"); }
+    Some(id)
+}
+
+fn read(p: &mut Reader, mode: &[u8]) -> Option<usize> uses alloc {
+    if equal(&mode,b"tokens") { return words(&mut p); }
+    if equal(&mode,b"function") {
+        let id = definition(&mut p)?;
+        if !p.c { return Some(id); }
+        let key = get(&p.terms,id,0)?;
+        let params = get(&p.terms,id,1)?;
+        let body = get(&p.terms,id,2)?;
+        let code = flatten(&mut p,body)?;
+        let parts = [key,params,code];
+        return array(&mut p.terms,&parts);
+    }
+    if equal(&mode,b"definition") { return definition(&mut p); }
+    if equal(&mode,b"expression") {
+        let id = expression(&mut p,0)?;
+        return whole(&mut p,id);
+    }
+    if equal(&mode,b"indexed") { p.indexed = true; }
+    else if !equal(&mode,b"block") && !equal(&mode,b"code") { return refuse(&mut p,b"unknown source form"); }
+    let rows = block(&mut p)?;
+    let id = whole(&mut p,rows)?;
+    if equal(&mode,b"code") { return flatten(&mut p,id); }
+    Some(id)
+}
+
+fn language(name: &[u8]) -> Option<bool> {
+    if equal(&name,b"c") { return Some(true); }
+    if equal(&name,b"sail") { return Some(false); }
+    None
+}
+
+fn reason(p: &Reader) -> Option<Vec<u8>> uses alloc {
+    if p.error.len() == 0 { return copy(b"source reader storage"); }
+    copy(&p.error)
+}
+
+fn answer(t: &mut Table, verdict: usize, value: usize) -> Option<usize> uses alloc {
+    let parts = [verdict,value];
+    array(&mut t,&parts)
+}
+
+// Each request is [form, language, text]. Each answer is [true, tree] or
+// [false, refusal], in the order of the requests.
+fn batch(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut t = table();
+    let root = load(&mut t,&raw)?;
+    let n = length(&t,root)?;
+    let yes = load(&mut t,b"true")?;
+    let no = load(&mut t,b"false")?;
+    let mut answers: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let row = get(&t,root,i)?;
+        if length(&t,row) != Some(3) { return None; }
+        let mode = field(&t,row,0)?;
+        let name = field(&t,row,1)?;
+        let source = field(&t,row,2)?;
+        let c = language(&name)?;
+        let mut p = reader(&source,c);
+        let parsed = read(&mut p,&mode);
+        let id = match parsed {
+            Some(tree) => {
+                let data = encoded(&p.terms,tree)?;
+                let value = load(&mut t,&data)?;
+                answer(&mut t,yes,value)?
+            },
+            None => {
+                let why = reason(&p)?;
+                let value = text(&mut t,&why)?;
+                answer(&mut t,no,value)?
+            },
+        };
+        keep(&mut answers,id)?;
+    }
+    let out = array(&mut t,&answers)?;
+    encoded(&t,out)
+}
+
+fn field(t: &Table, row: usize, index: usize) -> Option<Vec<u8>> uses alloc {
+    let id = get(&t,row,index)?;
+    let raw = encoded(&t,id)?;
+    string(&raw,0)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"batch") {
+        let raw = read_argument(2,67108864)?;
+        return batch(&raw);
+    }
+    let name = path_argument(2)?;
+    let c = language(&name)?;
+    let source = read_argument(3,67108864)?;
+    let mut p = reader(&source,c);
+    let parsed = read(&mut p,&mode);
+    match parsed {
+        Some(id) => encoded(&p.terms,id),
+        None => {
+            let why = reason(&p)?;
+            eprint_bytes(&why);
+            eprint_bytes(b"\n");
+            None
+        },
+    }
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); print_bytes(b"\n"); 0 },
+        None => 1,
+    }
+}
