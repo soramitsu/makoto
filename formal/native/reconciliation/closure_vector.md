@@ -25,11 +25,12 @@ and [vector packets](concrete-vector.md).
 d=formal/native/reconciliation
 export KAMOTSU="$PWD/target/release/kamotsu"
 sh "$d/vector_fixed/test.sh"
+sh "$d/fixed_closure/test.sh"
 q=target/services-02
 packet="$q/qualification-sail-20261221"
 arm="$q/qualification-dispatch-20261221/arm64"
 concrete="$q/qualification-concrete-20261222"
-python3.12 -OBS "$d/closure_vector.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/integrated_float_trials.py" --run-fixed --packet "$packet" --arm "$arm" \
   --concrete "$concrete" --archive "$q/qualification-closure-20261222/vector"
 ```
 
@@ -41,11 +42,11 @@ Lean dependency logs and requires no native execution.
 For a fresh qualification, set `leanbin` to the Lean 4.30.0 `bin`
 directory. Use the original macOS ARM64 toolchain, GMP and the two
 qualified build trees. Both contain the two runtime repairs. The
-second also uses the [provisional constraint policy](integrated_policy.py).
+second also uses the [provisional constraint policy](constraint_guards/README.md).
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/closure_vector.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/integrated_float_trials.py" --run-fixed --packet "$packet" --arm "$arm" \
   --concrete "$concrete" --build "$q/armv9-integrated-20261222" \
   --policy-build "$q/armv9-policy-20261222" --gmp /opt/homebrew/opt/gmp \
   --lean-bin "$leanbin" --out "$work/vector"
@@ -113,7 +114,7 @@ effects of earlier completed lanes. In the invalid cases after lane
 zero, a preceding exact input of 1.5 raises sticky inexact before the
 trap. The implementation must also preserve the preexisting QC bit.
 Run `sh formal/native/reconciliation/simd_trials/test.sh` for the
-standalone control and exception fixtures. The [driver](closure_vector.py)
+standalone control and exception fixtures. The [trial reader](fixed_closure/README.md)
 checks both linked observers against the generated pages in order.
 
 | Suite | Programs | Steps | Snapshots |

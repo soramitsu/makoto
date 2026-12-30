@@ -1,6 +1,6 @@
 # Slice copy walks and saved return addresses
 
-The [driver](../link_slot_memory.py) runs the existing [copy
+The [driver](../copy_progress.sh) runs the existing [copy
 observer](../../text_copy) for the payload and Text routines. It
 replays each symbolic proof before asking Makoto to produce the return
 bounds or saved-address proofs. The Text assignment path also uses the
@@ -13,9 +13,10 @@ before the first replay.
 ```sh
 (cd formal/lean && lake build Makoto.NativeLoops)
 COPY_CHECK_LEAN=1 formal/native/release/copy_paths/test.sh
-python3 -B formal/native/release/link_slot_memory.py --copy-progress "$CORE" "$IMAGE" "$PROGRESS"
-python3 -B formal/native/release/link_slot_memory.py --copy-slots "$CORE" "$IMAGE" "$SLOTS"
-python3 -B formal/native/release/link_slot_memory.py --assign-progress "$CORE" "$UTF8" "$CONTROL" "$IMAGE" "$ASSIGN"
+sh formal/native/release/copy_entries/test.sh
+sh formal/native/release/copy_progress.sh --image "$IMAGE" --core "$CORE" --out "$PROGRESS"
+sh formal/native/release/copy_progress.sh --slots --image "$IMAGE" --core "$CORE" --out "$SLOTS"
+sh formal/native/release/copy_progress.sh --assign "$UTF8" "$CONTROL" --image "$IMAGE" --core "$CORE" --out "$ASSIGN"
 ```
 
 The fixture script accepts an optional prebuilt checker. It compares the
@@ -51,11 +52,12 @@ Adding the [public validator](../utf8_bounds/README.md) at the maximum
 permitted length gives 5,767,519 instructions including RET. The checker
 rejects repeated program counters and verifies returning call targets.
 
-Use the same linked image for every input to `--assign-progress`.
+Use the same linked image for every input to `--assign`.
 Prepare `$UTF8` with the validator's `--mode complete` and
 `$CONTROL` with `sh formal/native/release/control_bounds.sh
---image "$IMAGE" --core "$CORE" --out "$CONTROL"`. The host checks
-the input reports and validator source before compiling and replaying
+--image "$IMAGE" --core "$CORE" --out "$CONTROL"`. The
+[entry checker](../copy_entries) checks the input reports and validator
+source before the driver compiles and replays
 `TextAssign.lean`. Separate public directories can be selected with
 `--vector DIR` and `--scalar DIR`.
 
@@ -70,13 +72,17 @@ control directory via the image command above.
 Use the same signed image and Core for all commands. The
 [driver](../memory_domains.sh) reads the linked image and runs the
 independent [field](../field_trace), [slice](../../text_copy)
-and [finalizer](../sha_stream_bounds.py) observers. The [Makoto
+and [finalizer](../../sha_wrappers/) observers. The
+[entry checker](../memory_entries) combines the checked function
+IDs, linked ranges, copy traces, typed clear operations and finalizer
+walks into eight ordered observations. The [Makoto
 checker](src/darwin.mkt) decodes the import calls and generates
 `MemoryDomains.lean`. The host checks that module with Lean and
 `leanchecker` before writing `memory-domains.json`.
 
 ```sh
 release=formal/native/release
+sh "$release/memory_entries/test.sh"
 sh "$release/memory_domains.sh" --image "$IMAGE" --core "$CORE" --out "$OUT"
 sh "$release/memory_domains.sh" --image "$IMAGE" --core "$CORE" --out "$RECHECK" \
     --replay "$OUT/memory-domains.json"

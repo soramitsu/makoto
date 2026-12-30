@@ -378,3 +378,90 @@ pub fn finite_costs(steps: &[Step], weights: &[u128]) -> Option<Vec<u128>> {
     if costs.len() != steps.len() || weights.len() != steps.len() { return None; }
     Some(costs)
 }
+
+// Each frame retains the original edge index. Parallel edges can
+// therefore name different paths even when their endpoints coincide.
+fn record_path(paths: &mut Vec<Vec<usize>>, stack: &[usize], depth: usize, limit: usize)
+    -> Option<()> uses alloc
+{
+    if depth > stack.len() || paths.len() >= limit { return None; }
+    let mut path: Vec<usize> = vec_new();
+    for i in 0usize..depth {
+        if i >= stack.len() { return None; }
+        let room = vec_try_reserve(&mut path,1);
+        if !room { return None; }
+        vec_push(&mut path,stack[i]);
+    }
+    let room = vec_try_reserve(&mut paths,1);
+    if !room { return None; }
+    vec_push(&mut paths,path);
+    Some(())
+}
+
+pub fn edge_paths(vertices: usize, edges: &[[usize;2]], start: usize,
+                  stops: &[usize], limit: usize) -> Option<Vec<Vec<usize>>> {
+    if start >= vertices || limit == 0 || vertices == usize::MAX { return None; }
+    let mut graph = dependencies(vertices,&edges)?;
+    let mut stack: Vec<usize> = vec_new();
+    let mut stop: Vec<bool> = vec_new();
+    for i in 0usize..vertices {
+        let a = vec_try_reserve(&mut stack,1);
+        let b = vec_try_reserve(&mut stop,1);
+        if !a || !b { return None; }
+        vec_push(&mut stack,0usize);
+        vec_push(&mut stop,false);
+    }
+    for i in 0usize..stops.len() {
+        let v = stops[i];
+        if v >= stop.len() { return None; }
+        stop[v] = true;
+    }
+    let mut paths: Vec<Vec<usize>> = vec_new();
+    let mut node = start;
+    let mut depth = 0usize;
+    // One descent per edge of the unfolded tree, plus its root.
+    // A successful traversal fits in limit * (vertices + 1) visits.
+    let mut fuel = usize::MAX;
+    if limit <= usize::MAX/(vertices+1) { fuel = limit*(vertices+1); }
+    while node != vertices decreases fuel {
+        if fuel == 0 || node >= graph.nodes.len() || node >= stop.len() { return None; }
+        fuel -= 1;
+        let first = graph.nodes[node].first;
+        if first == 0 || (depth > 0 && stop[node]) {
+            record_path(&mut paths,&stack,depth,limit)?;
+            // Return to the innermost vertex with an untried edge.
+            node = vertices;
+            while depth > 0 decreases depth {
+                depth -= 1;
+                if depth >= stack.len() { return None; }
+                let chosen = stack[depth];
+                if chosen >= edges.len() || edges.len()-chosen > graph.links.len() { return None; }
+                let edge = edges[chosen];
+                let parent = edge[0];
+                if parent >= graph.nodes.len() { return None; }
+                let next = graph.links[edges.len()-chosen-1];
+                if next != 0 {
+                    if next > edges.len() { return None; }
+                    stack[depth] = edges.len()-next;
+                    let sibling = edges[edges.len()-next];
+                    node = sibling[1];
+                    break;
+                }
+                graph.nodes[parent].emitted = false;
+            }
+            if node != vertices {
+                if depth >= stack.len() { return None; }
+                depth += 1;
+            }
+        } else {
+            if graph.nodes[node].emitted || depth >= stack.len() || first > edges.len() { return None; }
+            graph.nodes[node].emitted = true;
+            stack[depth] = edges.len()-first;
+            depth += 1;
+            let child = edges[edges.len()-first];
+            node = child[1];
+        }
+    }
+    if paths.len() == 0 || paths.len() > limit { return None; }
+    Some(paths)
+}

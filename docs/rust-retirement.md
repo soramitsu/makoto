@@ -137,10 +137,11 @@ Native Windows execution remains with CI.
 The linked ARM64 helper text matched the two pinned hashes. Lean 4.30.0
 and leanchecker replayed the arithmetic, word equations and lifted traces
 from those instruction bytes. All 16 mutation controls were rejected.
-The complete [ARM audit](../formal/native/wide_division_arm.py) still needs
-the [Mach-O reader](../formal/native/image/src/main.mkt). The seed rejected
-its `Image` record and the installed Kamotsu 0.1 could not build its 0.2
-manifest. The separate Rust observer used by the compiler audit remains.
+The [ARM audit](../formal/native/wide_division_arm/check.sh) now lifts the
+paths in Makoto and uses the [Mach-O reader](../formal/native/image/src/main.mkt).
+Both tools need a Kamotsu built from this checkout. The seed rejected the
+reader's `Image` record and the installed Kamotsu 0.1 could not build its
+0.2 manifest. The separate Rust observer used by the compiler audit remains.
 
 The [service comparisons](services-niue-receipts.md) ran on macOS ARM64 in a
 standalone directory with the verified seed, Python 3.12 and a pinned receipt

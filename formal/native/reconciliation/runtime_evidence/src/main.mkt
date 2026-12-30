@@ -1,0 +1,316 @@
+// Generate the pending-exception observer and check both runtime transcripts.
+use std::byte_fields::text_line;
+use std::byte_fields::word;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::same_encoded;
+use std::source_text::replace_unique;
+use std::source_text::unique;
+use std::source_text::words;
+
+fn read(dir: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses fs,alloc {
+    let file = match std::path::join(&dir,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&file,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn kinds(declared: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let end = find(&declared,b"};",0);
+    if end >= declared.len() { return None; }
+    let tags = std::byte_pattern::all(&declared[0..end],b"Kind_z@w@")?;
+    let mut seen = std::byte_pool::pool();
+    let mut names = writer();
+    put(&mut names,b"{");
+    for i in 0usize..tags.len() {
+        if i >= tags.len() || tags[i].captures.len() != 1 { return None; }
+        let label = copy(&tags[i].captures[0])?;
+        let start = if starts_with(&label,b"Error_") && label.len() > 6 { 6usize } else { 0usize };
+        if start >= label.len() { return None; }
+        let slot = std::byte_pool::intern(&mut seen,&label[start..label.len()])?;
+        if slot != i { return None; }
+        if i > 0 { put(&mut names,b","); }
+        put(&mut names,b"\"");
+        put(&mut names,&label[start..label.len()]);
+        put(&mut names,b"\"");
+    }
+    let required = std::byte_pool::locate(&seen,b"ImplementationDefined")?;
+    put(&mut names,b"}");
+    finish(names)
+}
+
+fn program(model: &[u8], source: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let stop = find(&source,b"static unsigned step;",0);
+    let prefix = b"enum kind_zexception {";
+    if stop > source.len() || find(&source[0..stop],&prefix,0) < stop { return None; }
+    let declaration = std::source_text::section(&model,&prefix,b"\nstatic void CREATE(zexception)")?;
+    let labels = kinds(&declaration)?;
+    let mut regs = writer();
+    put(&mut regs,b"{");
+    for r in 0u64..31 {
+        if r > 0 { put(&mut regs,b", "); }
+        put(&mut regs,b"&zR");
+        number(&mut regs,r);
+    }
+    put(&mut regs,b"}");
+    let registers = finish(regs)?;
+    let listed = replace_unique(&template,b"{KINDS}",&labels)?;
+    let filled = replace_unique(&listed,b"{REGS}",&registers)?;
+    let base = concat(&source[0..stop],&declaration)?;
+    concat(&base,&filled)
+}
+
+fn trace(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let assignment = b"  size_t len = strlen(str2);\n  *str1 = (sail_string)realloc(*str1, len + 1);";
+    let head = b"void COPY(sail_string)(sail_string *str1";
+    let edit = concat(b"  if (str1 == throw_location) fprintf(stderr, \"throw %s\\n\", str2);\n",&assignment)?;
+    let declared = concat(b"extern sail_string *throw_location;\n",&head)?;
+    let logged = replace_unique(&source,&assignment,&edit)?;
+    replace_unique(&logged,&head,&declared)
+}
+
+// Hold CRm, op2 and Rt fixed. The ordinal enumerates L, op1 and CRn.
+fn instruction(i: u64) -> u64 {
+    0xd5080000u64 | (((i >> 7) & 1) << 21) | (((i >> 4) & 7) << 16) | ((i & 15) << 12) | (15 << 8) | (3 << 5) | 19
+}
+
+fn plan(sail: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let regs = read(&sail,b"sysregs.sail",16777216)?;
+    let fetch = read(&sail,b"fetch.sail",16777216)?;
+    let main = read(&sail,b"elfmain.sail",1048576)?;
+    if !unique(&regs,b"    if (Slice(op0, 0, 2) == 0b01 | Slice(op0, 0, 2) == 0b11) & (Slice(crn, 0, 4) == 0b1011 | Slice(crn, 0, 4) == 0b1111) then {\n        throw(Error_ImplementationDefined(\"\"))\n    };\n")
+        || !unique(&fetch,b"        e => throw(e) // Pass through other exceptions\n")
+        || !unique(&main,b"function step_model() = {\n  SEE = -1;\n  __TopLevel();\n  __CycleEnd();\n  ()\n}\n")
+        || !unique(&main,b"    Error_ImplementationDefined(s) => {\n      print(concat_str(\"Unsupported implementation defined behaviour: \", s));\n    }\n") {
+        return None;
+    }
+    if instruction(255) != 0xd52fff73 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0u64..256 {
+        let ok = std::hex::append_padded_u64(&mut out,instruction(i),8);
+        if !ok { return None; }
+        let line = std::bytes::append(&mut out,b"\n");
+        if !line { return None; }
+    }
+    Some(out)
+}
+
+fn coordinates(i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,(i/128) as u64);
+    put(&mut out,b",");
+    number(&mut out,((i/16)%8) as u64);
+    put(&mut out,b",");
+    number(&mut out,(i%16) as u64);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn pending(line: &[u8]) -> Option<bool> {
+    let mut start = 0usize;
+    for i in 0usize..3 { let col = word(&line,start)?; start = col.next; }
+    let flag = word(&line,start)?;
+    if !equal(&line[flag.start..flag.end],b"1") { return Some(false); }
+    let kind = word(&line,flag.next)?;
+    if !equal(&line[kind.start..kind.end],b"ImplementationDefined") { return None; }
+    Some(true)
+}
+
+fn sweep(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"ImplementationDefined\":[");
+    let mut pos = 0usize;
+    let mut comma = false;
+    for i in 0usize..256 {
+        let row = text_line(&raw,pos)?;
+        if pending(&raw[row.start..row.end])? {
+            let tuple = coordinates(i)?;
+            if comma { put(&mut out,b","); }
+            put(&mut out,&tuple);
+            comma = true;
+        }
+        pos = row.next;
+    }
+    if pos != raw.len() { return None; }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn diagnostic(lines: &[u8]) -> Option<bool> uses alloc {
+    let rows = array_offsets(&lines,0)?;
+    let mut found = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let message = string(&lines,rows[i])?;
+        if find(&message,b"Unsupported implementation defined behaviour:",0) < message.len() { found = true; }
+    }
+    Some(found)
+}
+
+fn suffix(row: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut pos = 0usize;
+    for i in 0usize..3 {
+        let token = word(&row,pos)?;
+        pos = token.next;
+    }
+    let begin = word(&row,pos)?;
+    words(&row[begin.start..row.len()])
+}
+
+fn settle(data: &[u8]) -> Option<()> uses alloc {
+    let d = std::json_order::sorted_ascii(&data)?;
+    let row = field(&d,0,b"candidate");
+    if !same_encoded(&d,row,&d,field(&d,0,b"original")) { return None; }
+    let scan = array_offsets(&d,field(&d,row,b"scan"))?;
+    if scan.len() != 2 { return None; }
+    let total = string(&d,scan[1])?;
+    let first = string(&d,scan[0])?;
+    let line = words(&first)?;
+    let expected = b"9546 d52fff73 67facd7cff0b4591 1 ImplementationDefined src/fetch.sail:376.13-376.21";
+    if !equal(&total,b"scanned 16000") || !starts_with(&line,&expected) || line.len() < expected.len() {
+        return None;
+    }
+    if line.len() > expected.len() && line[expected.len()] != 32 { return None; }
+    let zero = string(&d,field(&d,row,b"zero"))?;
+    let seeded = string(&d,field(&d,row,b"seeded"))?;
+    let baseline = suffix(&first)?;
+    let empty = suffix(&zero)?;
+    let random = suffix(&seeded)?;
+    if !equal(&baseline,&empty) || !equal(&baseline,&random) { return None; }
+    let locations = encoded(&d,field(&d,row,b"throws"))?;
+    if !equal(&locations,b"[\"src/sysregs.sail:934.8-934.46\",\"src/fetch.sail:261.15-261.25\",\"src/fetch.sail:376.13-376.21\"]") { return None; }
+    let main = field(&d,row,b"main");
+    if std::json_value::unsigned(&d,field(&d,main,b"status"))? != 0 { return None; }
+    let stdout = encoded(&d,field(&d,main,b"stdout"))?;
+    let stderr = encoded(&d,field(&d,main,b"stderr"))?;
+    let printed = diagnostic(&stdout)?;
+    let reported = diagnostic(&stderr)?;
+    if !printed && !reported { return None; }
+    let tests = field(&d,row,b"sweep");
+    let keys = std::json_value::member_offsets(&d,tests)?;
+    let thrown = array_offsets(&d,field(&d,tests,b"ImplementationDefined"))?;
+    if keys.len() != 1 || thrown.len() != 32 { return None; }
+    for j in 0usize..32 {
+        if j >= thrown.len() { return None; }
+        let entry = encoded(&d,thrown[j])?;
+        let wanted = coordinates((j/2)*16+11+(j%2)*4)?;
+        if !equal(&entry,&wanted) { return None; }
+    }
+    Some(())
+}
+
+fn one_line(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let line = text_line(&data,0)?;
+    if line.next != data.len() || line.end > data.len() { return None; }
+    copy(&data[line.start..line.end])
+}
+
+fn captured(dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&dir,b"scan",1048576)?;
+    let scan = std::json_lines::strings(&raw)?;
+    let raw_zero = read(&dir,b"zero",65536)?;
+    let zero = one_line(&raw_zero)?;
+    let raw_seed = read(&dir,b"seeded",65536)?;
+    let seed = one_line(&raw_seed)?;
+    let log = read(&dir,b"throws",1048576)?;
+    let mut at = 0usize;
+    let mut paths = writer();
+    while at < log.len() decreases log.len()-at {
+        let r = text_line(&log,at)?;
+        if starts_with(&log[r.start..r.end],b"throw ") {
+            if r.end-r.start < 6 { return None; }
+            put(&mut paths,&log[r.start+6..r.end]);
+            put(&mut paths,b"\n");
+        }
+        at = r.next;
+    }
+    let relevant = finish(paths)?;
+    let locations = std::json_lines::strings(&relevant)?;
+    let output = read(&dir,b"stdout",1048576)?;
+    let errors = read(&dir,b"stderr",1048576)?;
+    let status = read(&dir,b"status",16)?;
+    let stdout = std::json_lines::strings(&output)?;
+    let stderr = std::json_lines::strings(&errors)?;
+    let mut main: Vec<u8> = vec_new();
+    add(&mut main,b"stdout",&stdout,false)?;
+    add(&mut main,b"stderr",&stderr,false)?;
+    add(&mut main,b"status",&status,false)?;
+    let emulator = object(&main)?;
+    let rows = read(&dir,b"sweep",1048576)?;
+    let neighbors = sweep(&rows)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"scan",&scan,false)?;
+    add(&mut fields,b"zero",&zero,true)?;
+    add(&mut fields,b"seeded",&seed,true)?;
+    add(&mut fields,b"throws",&locations,false)?;
+    add(&mut fields,b"main",&emulator,false)?;
+    add(&mut fields,b"sweep",&neighbors,false)?;
+    object(&fields)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"plan") {
+        let folder = path_argument(2)?;
+        return plan(&folder);
+    }
+    if equal(&mode,b"word") {
+        let word = instruction(255);
+        let mut bytes: Vec<u8> = vec_new();
+        for i in 0u64..4 {
+            let ok = vec_try_reserve(&mut bytes,1);
+            if !ok { return None; }
+            vec_push(&mut bytes,((word >> ((8*i) as u32)) & 255) as u8);
+        }
+        return Some(bytes);
+    }
+    if equal(&mode,b"observe") {
+        let before = path_argument(2)?;
+        let after = path_argument(3)?;
+        let original = captured(&before)?;
+        let candidate = captured(&after)?;
+        let result_bytes = std::template::render_two(b"{\"candidate\":@0@,\"original\":@1@}",&candidate,&original)?;
+        settle(&result_bytes)?;
+        return Some(result_bytes);
+    }
+    let input = read_argument(2,1048576)?;
+    if equal(&mode,b"readers") {
+        let dir = path_argument(3)?;
+        let table = std::json_object::checked(&input)?;
+        let current = encoded(&table,field(&table,0,b"current"))?;
+        if !std::file_manifest::verify(&dir,&current,false,1048576) { return None; }
+        return encoded(&table,field(&table,0,b"issued"));
+    }
+    if equal(&mode,b"settle") {
+        settle(&input)?;
+        return copy(b"ok");
+    }
+    if equal(&mode,b"trace") { return trace(&input); }
+    if equal(&mode,b"program") {
+        let header = read_argument(3,1048576)?;
+        let model = read_argument(4,536870912)?;
+        return program(&model,&header,&input);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid pending exception evidence\n"); 1 },
+    }
+}

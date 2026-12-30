@@ -31,7 +31,7 @@ and the Lean toolchain pinned by `formal/lean`.
 ```sh
 sh formal/native/release/guard_writes/test.sh
 sh formal/native/release/failure_flow.sh --mode initial "$image" "$core" "$work/initial"
-python3 -B formal/native/release/guard_package.py "$image" "$core" "$work/updates" --mode updates
+sh formal/native/release/guard_package.sh "$image" "$core" "$work/updates" --mode updates
 ```
 
 The full guard package includes both families. The small constructor

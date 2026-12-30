@@ -1,0 +1,232 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::starts_with;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::array_offsets;
+
+// The generated declarations and their startup and finish hooks also
+// contain scratch references. Count them in the original bytes, including
+// comments, before handing the ranges to the independent lifetime reader.
+struct Counts { names: Pool, seen: Vec<u8>, need: Vec<u8> }
+
+fn counts() -> Counts uses alloc {
+    Counts { names:pool(),seen:vec_new(),need:vec_new() }
+}
+
+fn expect(c: &mut Counts, name: &[u8], n: u8) -> Option<()> uses alloc {
+    let i = intern(&mut c.names,&name)?;
+    if i != c.seen.len() { return None; }
+    let ok = vec_try_reserve(&mut c.seen,1);
+    if !ok { return None; }
+    vec_push(&mut c.seen,0);
+    let ready = vec_try_reserve(&mut c.need,1);
+    if !ready { return None; }
+    vec_push(&mut c.need,n);
+    Some(())
+}
+
+fn mark(c: &mut Counts, name: &[u8], strict: bool) -> Option<()> {
+    if let Some(i) = locate(&c.names,&name) {
+        if i >= c.seen.len() || c.seen[i] == 255 { return None; }
+        c.seen[i] += 1;
+        return Some(());
+    }
+    if strict { return None; }
+    Some(())
+}
+
+fn complete(c: &Counts) -> bool {
+    equal(&c.seen,&c.need)
+}
+
+// Match only decimal suffixes for scratch cells. The startup and finish
+// families have identifier suffixes. A longer name is a different hook.
+fn scan(text: &[u8], c: &mut Counts, prefix: &[u8], digits: bool, strict: bool) -> Option<()> {
+    let mut i = 0usize;
+    while i < text.len() decreases text.len()-i {
+        let p = find(&text,&prefix,i);
+        if p >= text.len() || prefix.len() == 0 || prefix.len() > text.len()-p { break; }
+        let start = p+prefix.len();
+        if digits {
+            if let Some(run) = std::byte_fields::digit_run(&text,start,10) {
+                if run.end <= p || run.end > text.len() { return None; }
+                mark(&mut c,&text[p..run.end],strict)?;
+                i = run.end;
+                continue;
+            }
+        } else if let Some(run) = std::byte_fields::identifier(&text,start) {
+            if run.start == start {
+                if run.end <= p || run.end > text.len() { return None; }
+                mark(&mut c,&text[p..run.end],strict)?;
+                i = run.end;
+                continue;
+            }
+        }
+        i = start;
+    }
+    Some(())
+}
+
+fn slot_start(text: &[u8], from: usize) -> usize
+    ensures result <= text.len()
+{
+    let mut p = from;
+    while p < text.len() decreases text.len()-p {
+        let start = find(&text,b"zghz3",p);
+        if start >= text.len() || text.len()-start < 6 { break; }
+        let n = text[start+5];
+        if n >= 48 && n <= 57 { return start; }
+        p = start+5;
+    }
+    text.len()
+}
+
+fn body_slots(text: &[u8], cells: &Pool) -> Option<()> uses alloc {
+    let mut offset = 0usize;
+    for i in 0usize..size(&cells) {
+        let want = entry(&cells,i)?;
+        let count = if i%2 == 0 { 2usize } else { 3usize };
+        for j in 0usize..count {
+            let at = slot_start(&text,offset);
+            if at >= text.len() || text.len()-at < 6 { return None; }
+            let run = std::byte_fields::digit_run(&text,at+5,10)?;
+            if run.end <= at || run.end > text.len() || !equal(&text[at..run.end],&want) { return None; }
+            offset = run.end;
+        }
+    }
+    if slot_start(&text,offset) != text.len() { return None; }
+    Some(())
+}
+
+fn back(text: &[u8], before: usize, head: &[u8]) -> Option<usize> {
+    if before > text.len() || head.len() == 0 || head.len() > before { return None; }
+    let mut pos = before-head.len();
+    while pos > 0 invariant pos <= before decreases pos {
+        if starts_with(&text[pos..before],&head) { return Some(pos); }
+        pos -= 1;
+    }
+    if starts_with(&text[0..before],&head) { return Some(0); }
+    None
+}
+
+fn region(code: &[u8], name: &[u8], start: usize, end: usize, slots: &mut Counts)
+    -> Option<[usize;2]> uses alloc
+{
+    if start >= end || end > code.len() { return None; }
+    body_slots(&code[start..end],&slots.names)?;
+    let head = std::template::render_one(b"\n\nvoid startup_@0@(void)\n{",&name)?;
+    let init = back(&code,start,&head)?;
+    let gap = back(&code,init,b"\n\n")?;
+    let last = find(&code,b"\n}",end);
+    if gap >= start || start-gap < 2 || last >= code.len() || code.len()-last < 2 { return None; }
+    let first = gap+2;
+    let stop = last+2;
+    if first > stop { return None; }
+    scan(&code[first..stop],&mut slots,b"zghz3",true,true)?;
+    if !complete(&slots) { return None; }
+    Some([first,stop])
+}
+
+fn inspect(code: &[u8], span: [usize;4], result_text: &[u8], names: &Pool, global: &mut Counts)
+    -> Option<[usize;2]> uses alloc
+{
+    let a = span[0];
+    let b = span[1];
+    let start = span[2];
+    let end = span[3];
+    if a >= b || b > code.len() || start >= end || end > code.len() { return None; }
+    let rows = array_offsets(&result_text,item(&result_text,0,0))?;
+    let cells = array_offsets(&result_text,item(&result_text,0,3))?;
+    if !is_value(&result_text,item(&result_text,0,1),b"null") {
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let target = string(&result_text,field(&result_text,rows[i],b"target"))?;
+            if locate(&names,&target) == None { return None; }
+        }
+        if cells.len()%2 != 0 || cells.len()/2 != rows.len() { return None; }
+    } else if cells.len() != 0 { return None; }
+    if cells.len() == 0 { return Some([start,end]); }
+    let mut slots = counts();
+    for i in 0usize..cells.len() {
+        if i >= cells.len() { return None; }
+        let name = string(&result_text,cells[i])?;
+        let count = if i%2 == 0 { 5u8 } else { 6u8 };
+        expect(&mut slots,&name,count)?;
+        expect(&mut global,&name,count)?;
+    }
+    let startup = concat(b"startup_",&code[a..b])?;
+    let shutdown = concat(b"finish_",&code[a..b])?;
+    expect(&mut global,&startup,2)?;
+    expect(&mut global,&shutdown,2)?;
+    region(&code,&code[a..b],start,end,&mut slots)
+}
+
+pub fn model(code: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 { return None; }
+    let spans = std::c_tokens::definition_spans(&code,b"z")?;
+    let mut names = pool();
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let a = spans[i][0];
+        let b = spans[i][1];
+        if a >= b || b > code.len() { return None; }
+        let idx = intern(&mut names,&code[a..b])?;
+        if idx != i { return None; }
+    }
+    let mut out = writer();
+    let mut global = counts();
+    let mut comma = false;
+    put(&mut out,b"{");
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let span = spans[i];
+        let a = span[0];
+        let b = span[1];
+        let start = span[2];
+        let end = span[3];
+        if a >= b || b > code.len() || start >= end || end > code.len() { return None; }
+        if !starts_with(&code[a..b],b"z__Decode") ||
+           starts_with(&code[a..b],b"z__DecodeExecute") { continue; }
+        if b-a <= 9 { return None; }
+        let group = a+9;
+        let result_text = reader::parse(&code[start..end],&code[group..b])?;
+        let bounds = inspect(&code,span,&result_text,&names,&mut global)?;
+        if comma { put(&mut out,b","); }
+        comma = true;
+        put(&mut out,b"\"");
+        put(&mut out,&code[group..b]);
+        put(&mut out,b"\":[");
+        put(&mut out,&result_text);
+        put(&mut out,b",[");
+        number(&mut out,start as u64);
+        put(&mut out,b",");
+        number(&mut out,end as u64);
+        put(&mut out,b"],[");
+        number(&mut out,bounds[0] as u64);
+        put(&mut out,b",");
+        number(&mut out,bounds[1] as u64);
+        put(&mut out,b"]]");
+    }
+    put(&mut out,b"}");
+    scan(&code,&mut global,b"zghz3",true,false)?;
+    scan(&code,&mut global,b"startup_z",false,false)?;
+    scan(&code,&mut global,b"finish_z",false,false)?;
+    if !complete(&global) { return None; }
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}

@@ -11,7 +11,7 @@ choices and the MOPS gate to the [ordered decoder paths](../inner-paths.md).
   through EL3. The host checks the enum order against the emitted model.
 * `gate` parses the three source predicates and matches each with its
   resolved C branch, throw payload and source span. The C read history
-  comes from [the predicate reader](../inner_predicates.py), and
+  comes from [the predicate reader](../predicate_terms/README.md), and
   [the transfer checker](../decoder_exits/README.md) supplies the exits.
   The separate `predicate` command also handles the Boolean and register
   expressions used in the transactional permission cases.

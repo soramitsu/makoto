@@ -44,16 +44,17 @@ reporting the differences. It does not replay evidence by itself.
 
 ### Replaying the archive
 
-The [shared host](../carry_run.py) still freezes inputs and tools, invokes
-the existing benchmark generators, checks evidence contents, runs Kamotsu
-and verifies the locked rebuild and linked function. The capacity variant
+The [launcher](../carry_run.sh) freezes inputs and tools and invokes
+the independent benchmark generators. The [release checks](../batch_release/README.md)
+bind the evidence and verify the locked rebuild and linked function.
+The capacity variant
 regenerates payment first. Use the original 844-goal package as the base.
 
 ```sh
-python3.12 -B "$audit/carry_run.py" --variant room --base run --payment pay-run \
+bash "$audit/carry_run.sh" --variant room --base run --payment pay-run \
     --archive room-run --tools "$TOOLS" --output room-replay.json
 for family in grouped count delta; do
-    python3.12 -B "$audit/carry_run.py" --variant "$family" --archive "$BUNDLE" \
+    bash "$audit/carry_run.sh" --variant "$family" --archive "$BUNDLE" \
         --tools "$TOOLS" --output "$family-replay.json"
 done
 ```

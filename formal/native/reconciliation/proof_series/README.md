@@ -9,11 +9,16 @@ The digest covers the original log, including wrapped lines. The
 [module list](modules.json) records the namespace, dependency targets and
 predecessor for each stage.
 
-The [build host](../projection_verify.py) supplies observations from the
+The [build host](../projection_verify.sh) supplies observations from the
 independent image decoders and invokes Lean and leanchecker on local
 sources. The default stage is projection. Boundary, refill, push, bridge
 and lifetime additionally require a fresh `--image`. Each rebuild starts
 in a new output directory and rechecks its predecessor before extending it.
+The Makoto `route` command follows the local module plan back to the
+stack proof. For each extension, `project` selects literal inputs from the
+independent observations and reads the remaining Lean files locally.
+After compilation, `inspect` reopens both proof trees, binds ordered
+dependency lines to the original log bytes and checks the full inventory.
 
 The [archive host](../lifetime_archive.py) checks the inventory and
 [fingerprint](archives.json) of every predecessor before reading its
@@ -50,7 +55,9 @@ leanbin=$(cd formal/lean && dirname "$(elan which lean)")
 sh formal/native/reconciliation/proof_series/test.sh "$leanbin"
 ```
 
-The test compares five image literals and 165 edited local sources
+The test checks the complete eight-stage route, all 110 projected modules,
+the inherited inventory and changed source and log bytes.
+It compares five image literals and 165 edited local sources
 and line ranges against independent reference digests. A small false
 claim checks both the Lean diagnostic and the named theorem’s failed
 axiom report. The full historical controls

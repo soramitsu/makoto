@@ -1,0 +1,474 @@
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::copy;
+use std::json_pool::Table;
+use std::json_pool::get;
+use std::json_pool::length;
+use std::json_pool::has_tag;
+use std::json_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use symbols::primitive;
+
+// Syntax trees arrive from the restricted Sail/C reader used for the
+// MemSingle proof too. Only arrays have children. Identical variable
+// names share a table ID but each helper owns its own local frame.
+struct Program {
+    tree: Table,
+    names: Vec<Vec<u8>>,
+    root: usize,
+    offsets: bool,
+}
+
+struct Frame {
+    vars: Vec<[u64;4]>,
+    c: bool,
+    positive: bool,
+    body: usize,
+    destination: usize,
+    answer: [u64;3],
+    read_index: u64,
+    returned: bool,
+}
+
+fn is(p: &Program, id: usize, text: &[u8]) -> bool {
+    id < p.names.len() && equal(&p.names[id],&text)
+}
+
+fn literal(text: &[u8]) -> Option<u64> {
+    if text.len() == 5 && starts_with(&text,b"0b") {
+        let bits = std::bit_text::masked_value(&text[2..5])?;
+        if bits[0] == 7 { return Some(bits[1]); }
+        return None;
+    }
+    std::decimal::parse_u64(&text)
+}
+
+fn enum_code(text: &[u8]) -> Option<u64> {
+    if equal(&text,b"ExtendType_UXTB") { return Some(0); }
+    if equal(&text,b"ExtendType_UXTH") { return Some(1); }
+    if equal(&text,b"ExtendType_UXTW") { return Some(2); }
+    if equal(&text,b"ExtendType_UXTX") { return Some(3); }
+    if equal(&text,b"ExtendType_SXTB") { return Some(4); }
+    if equal(&text,b"ExtendType_SXTH") { return Some(5); }
+    if equal(&text,b"ExtendType_SXTW") { return Some(6); }
+    if equal(&text,b"ExtendType_SXTX") { return Some(7); }
+    None
+}
+
+fn definition(p: &Program, name: &[u8], c: bool) -> Option<usize> {
+    let mut found = false;
+    let mut id = 0usize;
+    for i in 0usize..length(&p.tree,p.root)? {
+        let row = get(&p.tree,p.root,i)?;
+        if length(&p.tree,row)? != 3 { return None; }
+        if is(&p,get(&p.tree,row,0)?,&name) {
+            if found { return None; }
+            id = get(&p.tree,row,if c { 2 } else { 1 })?;
+            found = true;
+        }
+    }
+    if !found { return None; }
+    Some(id)
+}
+
+fn local(f: &mut Frame, slot: usize, value: [u64;3], boolean: bool) -> Option<()> {
+    if slot >= f.vars.len() { return None; }
+    f.vars[slot] = [value[0],value[1],value[2],if boolean { 2 } else { 1 }];
+    Some(())
+}
+
+fn assign(p: &Program, f: &mut Frame, slot: usize, value: [u64;3]) -> Option<()> {
+    if slot >= f.vars.len() || slot >= p.names.len() { return None; }
+    let ty = f.vars[slot][3];
+    if f.c && ty == 0 {
+        let span = std::byte_fields::prefixed_digits(&p.names[slot],0,b"zghz")?;
+        if span.start != 0 || span.end != p.names[slot].len() { return None; }
+    }
+    if ty == 2 && !((value[0] == 2 || value[0] == 1) && value[1] <= 1) { return None; }
+    local(&mut f,slot,value,ty == 2)
+}
+
+fn read(p: &Program, f: &Frame, slot: usize) -> Option<[u64;3]> {
+    if slot >= f.vars.len() || slot >= p.names.len() { return None; }
+    let v = f.vars[slot];
+    if v[3] != 0 {
+        if v[0] == 0 { return None; }
+        return Some([v[0],v[1],v[2]]);
+    }
+    if !f.c && is(&p,slot,b"undefined") { return Some([0,0,0]); }
+    if is(&p,slot,b"true") { return Some([2,1,0]); }
+    if is(&p,slot,b"false") { return Some([2,0,0]); }
+    if f.c && is(&p,slot,b"UNIT") { return Some([1,0,0]); }
+    let start = if f.c && starts_with(&p.names[slot],b"z") { 1usize } else { 0usize };
+    if start >= p.names[slot].len() || !p.offsets { return None; }
+    let tag = enum_code(&p.names[slot][start..p.names[slot].len()])?;
+    Some([3,tag,0])
+}
+
+fn frame(p: &Program, name: &[u8], args: &[[u64;3]], c: bool, positive: bool) -> Option<Frame> uses alloc {
+    let id = definition(&p,&name,c)?;
+    if length(&p.tree,id)? != 3 { return None; }
+    let formals = get(&p.tree,id,0)?;
+    let dest = get(&p.tree,id,1)?;
+    let body = get(&p.tree,id,2)?;
+    if length(&p.tree,formals)? != args.len() { return None; }
+    let mut vars: Vec<[u64;4]> = vec_new();
+    let room = vec_try_reserve(&mut vars,p.names.len());
+    if !room { return None; }
+    for _ in 0usize..p.names.len() {
+        if vars.len() >= vec_capacity(&vars) { return None; }
+        vec_push(&mut vars,[0,0,0,0]);
+    }
+    let mut f = Frame { vars:vars,c:c,positive:positive,body:body,destination:dest,
+                        answer:[0,0,0],read_index:32,returned:false };
+    for i in 0usize..args.len() {
+        let slot = get(&p.tree,formals,i)?;
+        if slot >= f.vars.len() || i >= args.len() || f.vars[slot][3] != 0 { return None; }
+        local(&mut f,slot,args[i],false)?;
+    }
+    if !is(&p,dest,b"null") {
+        if !c || dest >= f.vars.len() || f.vars[dest][3] != 0 { return None; }
+        local(&mut f,dest,[0,0,0],false)?;
+    }
+    // The Sail type variables are instantiated by the actual operands.
+    if !c && (equal(&name,b"Align_bits") || equal(&name,b"Extend")) {
+        let x = read(&p,&f,locate(&p.tree,b"\"x\"")?)?;
+        let param = if equal(&name,b"Extend") { locate(&p.tree,b"\"M\"")? }
+                    else { locate(&p.tree,b"\"n\"")? };
+        let args2 = [x];
+        let value = primitive(b"length_lbits",&args2,false)?;
+        local(&mut f,param,value,false)?;
+    }
+    Some(f)
+}
+
+fn outcome(p: &Program, f: &Frame) -> Option<[u64;3]> {
+    if !is(&p,f.destination,b"null") {
+        if f.returned || f.answer[0] != 0 { return None; }
+        return read(&p,&f,f.destination);
+    }
+    if f.returned != f.c || f.answer[0] == 0 { return None; }
+    Some(f.answer)
+}
+
+fn predicate(x: [u64;3]) -> Option<bool> {
+    if (x[0] != 2 && x[0] != 1) || x[1] > 1 { return None; }
+    Some(x[1] == 1)
+}
+
+fn arm(p: &Program, f: &Frame, arms: usize, key: [u64;3]) -> Option<usize> {
+    if key[0] != 3 { return None; }
+    for i in 0usize..length(&p.tree,arms)? {
+        let row = get(&p.tree,arms,i)?;
+        let pat = get(&p.tree,row,0)?;
+        if is(&p,pat,b"_") { return get(&p.tree,row,1); }
+        let v = read(&p,&f,pat)?;
+        if v[0] == 3 && key[1] == v[1] { return get(&p.tree,row,1); }
+    }
+    None
+}
+
+fn subroutine(p: &Program, c: bool, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !p.offsets && !c && equal(&name,b"Align") { return copy(b"Align_bits"); }
+    if !p.offsets && !c && equal(&name,b"Slice") { return copy(b"Slice_int"); }
+    let start = if c && starts_with(&name,b"z") { 1usize } else { 0usize };
+    if start >= name.len() { return None; }
+    let v = copy(&name[start..name.len()])?;
+    if p.offsets && equal(&v,b"Extend") { return Some(v); }
+    if !p.offsets && (equal(&v,b"Align_int") || equal(&v,b"Align_bits") ||
+                      equal(&v,b"Slice_int") || equal(&v,b"fdiv_int")) { return Some(v); }
+    Some(vec_new())
+}
+
+fn builtin(p: &Program, f: &mut Frame, op: &[u8], args: &[[u64;3]]) -> Option<[u64;3]> {
+    if (f.c && equal(&op,b"capture")) || (!f.c && equal(&op,b"return")) {
+        if f.answer[0] != 0 || args.len() != 1 || args[0][0] == 0 { return None; }
+        f.answer = args[0];
+        return Some([1,0,0]);
+    }
+    if p.offsets && (equal(&op,b"X_read") || (f.c && equal(&op,b"zX_read"))) {
+        if args.len() != 2 || f.read_index != 32 || args[0][0] != 1 || args[0][1] >= 32 ||
+           args[1][0] != 1 || args[1][1] != 64 { return None; }
+        f.read_index = args[0][1];
+        return Some([9,0,0]);
+    }
+    primitive(&op,&args,f.positive)
+}
+
+// The flattened C graph includes tests, direct jumps and explicit
+// returns. Sail blocks and calls recurse with a separate nesting limit.
+// Every entry (including nested calls) also consumes a shared step.
+fn step(p: &Program, f: &mut Frame, pc: usize, block: bool, fuel: &mut [usize;1],
+        depth: usize) -> Option<[u64;3]> uses alloc
+    decreases depth
+{
+    if depth == 0 || fuel[0] == 0 { return None; }
+    fuel[0] -= 1;
+    let count = length(&p.tree,pc)?;
+    if block {
+        let mut value = [1u64,0,0];
+        let mut cursor = 0usize;
+        // These are acyclic helper paths. Require every reached jump
+        // to advance. Unreachable backward cleanup labels may remain.
+        while cursor < count
+            decreases count-cursor
+        {
+            let stmt = get(&p.tree,pc,cursor)?;
+            let op = get(&p.tree,stmt,0)?;
+            let x = get(&p.tree,stmt,1)?;
+            let mut next = cursor+1;
+            if is(&p,op,b"jump") || is(&p,op,b"test") {
+                if !f.c { return None; }
+                let jump = is(&p,op,b"jump");
+                let mut take = jump;
+                if !jump {
+                    let flag = step(&p,&mut f,x,false,&mut fuel,depth-1)?;
+                    take = !predicate(flag)?;
+                }
+                if take {
+                    let label = if jump { x } else { get(&p.tree,stmt,2)? };
+                    if label >= p.names.len() { return None; }
+                    let n = std::decimal::parse_u64(&p.names[label])?;
+                    if n > count as u64 { return None; }
+                    next = n as usize;
+                }
+            } else if is(&p,op,b"declare") {
+                let boolean = is(&p,get(&p.tree,stmt,2)?,b"bool");
+                local(&mut f,x,[0,0,0],boolean)?;
+            } else if is(&p,op,b"assign") {
+                let y = get(&p.tree,stmt,2)?;
+                value = step(&p,&mut f,y,false,&mut fuel,depth-1)?;
+                assign(&p,&mut f,x,value)?;
+            } else if is(&p,op,b"match") {
+                let key = step(&p,&mut f,x,false,&mut fuel,depth-1)?;
+                let selected = arm(&p,&f,get(&p.tree,stmt,2)?,key)?;
+                value = step(&p,&mut f,selected,true,&mut fuel,depth-1)?;
+            } else if is(&p,op,b"eval") || is(&p,op,b"return") {
+                value = step(&p,&mut f,x,false,&mut fuel,depth-1)?;
+                if is(&p,op,b"return") {
+                    if !f.c { return None; }
+                    f.returned = true;
+                    if f.answer[0] == 0 { f.answer = value; }
+                    else if value[0] != 1 || value[1] != 0 { return None; }
+                    return Some(value);
+                }
+            } else { return None; }
+            if next <= cursor || next > count { return None; }
+            cursor = next;
+        }
+        return Some(value);
+    }
+    let tag = get(&p.tree,pc,0)?;
+    let a = get(&p.tree,pc,1)?;
+    if tag >= p.names.len() { return None; }
+    if is(&p,tag,b"var") { return read(&p,&f,a); }
+    if is(&p,tag,b"lit") {
+        if a >= p.names.len() { return None; }
+        return Some([1,literal(&p.names[a])?,0]);
+    }
+    if is(&p,tag,b"string") { return Some([0,0,0]); }
+    if is(&p,tag,b"block") { let item = step(&p,&mut f,a,true,&mut fuel,depth-1); return item; }
+    if is(&p,tag,b"call") {
+        let nodes = get(&p.tree,pc,2)?;
+        let n = length(&p.tree,nodes)?;
+        if n > 5 || a >= p.names.len() { return None; }
+        let mut dst = p.names.len();
+        let mut args: Vec<[u64;3]> = vec_new();
+        for i in 0usize..n {
+            let node = get(&p.tree,nodes,i)?;
+            if f.c && i == 0 && has_tag(&p.tree,node,b"ref") {
+                dst = get(&p.tree,node,1)?;
+            } else {
+                let value = step(&p,&mut f,node,false,&mut fuel,depth-1)?;
+                let room = vec_try_reserve(&mut args,1);
+                if !room { return None; }
+                vec_push(&mut args,value);
+            }
+        }
+        let helper = subroutine(&p,f.c,&p.names[a])?;
+        let mut answer = [0u64,0,0];
+        if helper.len() != 0 {
+            if equal(&helper,b"Extend") && (args.len() != 3 || args[1][0] != 1 ||
+               args[1][1] != 64 || args[2][0] != 2 || args[2][1] != 1) { return None; }
+            let mut callee = frame(&p,&helper,&args,f.c,f.positive)?;
+            let body = callee.body;
+            step(&p,&mut callee,body,true,&mut fuel,depth-1)?;
+            if callee.read_index != 32 { return None; }
+            answer = outcome(&p,&callee)?;
+        } else {
+            answer = builtin(&p,&mut f,&p.names[a],&args)?;
+        }
+        if dst != p.names.len() {
+            assign(&p,&mut f,dst,answer)?;
+            return Some([1,0,0]);
+        }
+        return Some(answer);
+    }
+    let x = step(&p,&mut f,a,false,&mut fuel,depth-1)?;
+    if is(&p,tag,b"if") {
+        let index = if predicate(x)? { 2usize } else { 3usize };
+        let chosen = get(&p.tree,pc,index)?;
+        let item = step(&p,&mut f,chosen,false,&mut fuel,depth-1); return item;
+    }
+    if count == 2 {
+        let args = [x];
+        return primitive(&p.names[tag],&args,f.positive);
+    }
+    if !f.c && (is(&p,tag,b"&") || is(&p,tag,b"|")) {
+        if predicate(x)? == is(&p,tag,b"|") { return Some(x); }
+        let item = step(&p,&mut f,get(&p.tree,pc,2)?,false,&mut fuel,depth-1); return item;
+    }
+    let y = step(&p,&mut f,get(&p.tree,pc,2)?,false,&mut fuel,depth-1)?;
+    if count == 3 {
+        let args = [x,y];
+        return primitive(&p.names[tag],&args,f.positive);
+    }
+    if count != 4 { return None; }
+    let z = step(&p,&mut f,get(&p.tree,pc,3)?,false,&mut fuel,depth-1)?;
+    let args = [x,y,z];
+    primitive(&p.names[tag],&args,f.positive)
+}
+
+fn execute(p: &Program, name: &[u8], args: &[[u64;3]], c: bool, positive: bool,
+           expected_read: u64) -> Option<[u64;3]> uses alloc {
+    let mut f = frame(&p,&name,&args,c,positive)?;
+    let body = f.body;
+    let mut fuel = [20000usize];
+    step(&p,&mut f,body,true,&mut fuel,64)?;
+    if f.read_index != expected_read { return None; }
+    outcome(&p,&f)
+}
+
+fn tokens(p: &Program, row: usize, start: usize, stop: usize, wanted: &[u8]) -> Option<()> uses alloc {
+    let mut out = writer();
+    if start > stop { return None; }
+    for i in start..stop {
+        let token = get(&p.tree,row,i)?;
+        if token >= p.names.len() { return None; }
+        if i != start { put(&mut out,b" "); }
+        put(&mut out,&p.names[token]);
+    }
+    let bytes = finish(out)?;
+    if !equal(&bytes,&wanted) { return None; }
+    Some(())
+}
+
+// The decoder is not assumed to be the identity. Read all eight Sail
+// arms, then run C from its entry with op=3, following its own jumps.
+fn decode(p: &Program) -> Option<()> uses alloc {
+    let row = definition(&p,b"DecodeRegExtend",false)?;
+    if length(&p.tree,row)? != 93 { return None; }
+    tokens(&p,row,0,8,b"function DecodeRegExtend op = { match op {")?;
+    tokens(&p,row,80,93,b"_ => { return ( undefined : ExtendType ) } } } <end>")?;
+    let mut seen = [false;8];
+    let mut sail = 8u64;
+    for i in 0usize..8 {
+        let pos = 8+9*i;
+        let code = get(&p.tree,row,pos)?;
+        if code >= p.names.len() || p.names[code].len() != 5 ||
+           !starts_with(&p.names[code],b"0b") { return None; }
+        let n = literal(&p.names[code])?;
+        if n >= 8 || seen[n as usize] { return None; }
+        seen[n as usize] = true;
+        tokens(&p,row,pos+1,pos+5,b"=> { return (")?;
+        tokens(&p,row,pos+6,pos+9,b") } ,")?;
+        let variant = get(&p.tree,row,pos+5)?;
+        if variant >= p.names.len() { return None; }
+        let value = enum_code(&p.names[variant])?;
+        if n == 3 { sail = value; }
+    }
+    let args = [[1u64,3,0]];
+    let c = execute(&p,b"DecodeRegExtend",&args,true,false,32)?;
+    if c[0] != 3 || c[1] != sail || sail != 3 { return None; }
+    Some(())
+}
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io {
+    eprint_bytes(&reason);
+    None
+}
+
+fn offsets(p: &Program) -> Option<Vec<u8>> uses alloc,io {
+    if length(&p.tree,p.root)? != 3 { return None; }
+    match decode(&p) { None => { return fail(b"wrong extension type\n"); }, Some(_) => {}, }
+    let mut out = writer();
+    put(&mut out,b"import MemoryCallsBound\nnamespace NiuePay.MemoryCalls.UXTX\n");
+    put(&mut out,b"abbrev Code := Nat × Nat × Nat\ndef observed : Bool → Nat → Nat → Option Code\n");
+    for side in 0usize..2 {
+        for reg in 0u64..32 {
+            for n in 0u64..2 {
+                let shift = 3*n;
+                let args = [[1u64,reg,0],[3,3,0],[1,shift,0],[1,64,0]];
+                let v = match execute(&p,b"ExtendReg",&args,side == 1,false,reg) {
+                    None => { return fail(b"wrong UXTX displacement\n"); }, Some(x) => x,
+                };
+                // These conditions prove the shift for every X_read value.
+                // LOW contains an exact extract, never its simplified value.
+                if v[0] != 10 || v[1] != 64-shift || v[2] != shift {
+                    return fail(b"wrong UXTX displacement\n");
+                }
+                if side == 0 { put(&mut out,b"  | false,"); } else { put(&mut out,b"  | true,"); }
+                number(&mut out,reg);
+                if shift == 0 { put(&mut out,b",1 => some ("); } else { put(&mut out,b",8 => some ("); }
+                number(&mut out,reg);
+                put(&mut out,b",");
+                number(&mut out,v[1]);
+                put(&mut out,b",");
+                number(&mut out,v[2]);
+                put(&mut out,b")\n");
+            }
+        }
+    }
+    put(&mut out,b"  | _,_,_ => none\nend NiuePay.MemoryCalls.UXTX\n");
+    finish(out)
+}
+
+fn matches(value: Option<[u64;3]>, expected: bool) -> bool {
+    match value { Some(x) => x[0] == 2 && x[1] == if expected { 1 } else { 0 }, None => false, }
+}
+
+fn alignment(p: &Program) -> Option<Vec<u8>> uses alloc,io {
+    if length(&p.tree,p.root)? != 7 { return None; }
+    for side in 0usize..2 {
+        for i in 0u64..2 {
+            let width = 3*i;
+            let args = [[1u64,width,0]];
+            let value = execute(&p,b"Zeros",&args,side == 1,false,32);
+            let valid = match value { Some(v) => v[0] == 8 && v[1] == width, None => false, };
+            if !valid { return fail(b"wrong zero extension helper\n"); }
+        }
+    }
+    let mut total = 0u64;
+    for route in 0usize..3 {
+        let c = route != 0;
+        let positive = route == 2;
+        for i in 0usize..3 {
+            let width = if i == 0 { 1u64 } else if i == 1 { 8u64 } else { 16u64 };
+            for r in 0u64..16 {
+                let args = [[4u64,r,0],[1,width,0],[1,16,0]];
+                let first = execute(&p,b"IsAligned__1",&args[0..2],c,positive,32);
+                if !matches(first,r%width == 0) { return fail(b"wrong alignment predicate IsAligned__1\n"); }
+                let second = execute(&p,b"AllInAlignedQuantity",&args,c,positive,32);
+                if !matches(second,r+width <= 16) {
+                    return fail(b"wrong alignment predicate AllInAlignedQuantity\n");
+                }
+                if total > 286 { return None; }
+                total += 2;
+            }
+        }
+    }
+    if total != 288 { return None; }
+    std::decimal::digits(total)
+}
+
+pub fn project(doc: &[u8], offset: bool) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let mut tree = std::json_pool::table();
+    let root = std::json_pool::load(&mut tree,&doc)?;
+    let names = std::json_pool::scalar_texts(&tree)?;
+    let p = Program { tree:tree,names:names,root:root,offsets:offset };
+    if offset { offsets(&p) } else { alignment(&p) }
+}

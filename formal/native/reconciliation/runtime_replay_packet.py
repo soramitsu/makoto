@@ -2,7 +2,7 @@
 
   --out      build and run everything here, except the executions of runtime_replay.py,
              whose result files are read from --runs
-  --archive  check a sealed folder. This executes no native code and needs no tool
+  --archive  check a sealed folder. Kamotsu checks the pending transcript
 
 The archive replay computes the helper cases, their expected values, the Lean table and
 the source scans again. It does not run the C programs or Lean.
@@ -10,19 +10,19 @@ the source scans again. It does not run the C programs or Lean.
 import argparse
 import gzip
 import json
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import integrated_policy as policy
+from integrated_build import Policy as policy
 import operand_proofs as proof
 import runtime_mixed as mixed
 import runtime_repair as repair
-import runtime_replay_pending as pending
 import semantics_bits as bits
-import semantics_choices as choices
+import integrated_proof as memory
 import semantics_ir as ir
-from execution_dimensions import check, read
-from operand_proofs import digest, serialized
+from core_binding import checker_path
+from operand_proofs import check, read, digest, serialized
 
 HERE = Path(__file__).resolve().parent
 CANDIDATE = "e06cd6c1dff1045ad8f76f38a5c2e97c2c78c97eb0480ac94b5c59ae61ed2b93"
@@ -61,9 +61,26 @@ NOT_REPEATED = {
     "concrete/vector hardware.bin":"an observation of an Apple processor. It does not use the runtime",
     "integrated/retail schedule":"its derivation needs capstone, z3 and Unicorn. The pinned instruction stream was used",
 }
-# This file is absent because it contains the report digest.
-SOURCES = ("runtime_replay.py","runtime_replay_pending.py","runtime_replay_pending.c",
-           "runtime_mixed.py","runtime_mixed.c","runtime_mixed_probe.c")
+# The issued report predates the migration. Check present sources separately.
+READER = "reconciliation/runtime_evidence"
+READERS = "3d6329b0c8904ec636739cd50b1fa0bfd324047ffad0eb7487b177b72dcd2348"
+
+
+def reader_sources():
+    raw = read(HERE/"runtime_evidence/readers.json",1<<20,READERS)
+    return json.loads(proof.run_checker(READER,["readers"],[raw],trailing=[HERE]))
+
+
+def pending_observations(work,gmp,model,obj,original,candidate,sail):
+    for name,data in (("model",model),("armv9.o",obj),("header",memory.memory_source(model)),("main.c",policy.build.MAIN)):
+        (work/name).write_bytes(data)
+    for name,files in (("original",original),("candidate",candidate)):
+        folder = work/("input-"+name)
+        folder.mkdir()
+        for path,data in files.items():
+            (folder/path).write_bytes(data)
+    return json.loads(subprocess.check_output(
+        ["sh",HERE/"runtime_evidence/run.sh",checker_path(READER),work,gmp,sail]))
 
 
 def executions(files):
@@ -113,6 +130,7 @@ def main():
     mode.add_argument("--archive",type=Path)
     a = p.parse_args()
     check(all(bool(a.out)==bool(x) for x in (a.gmp,a.lean_bin,a.runs)),"use --gmp, --lean-bin and --runs with --out")
+    sources = reader_sources()
     e = a.evidence
     packet,arm = e/"qualification-sail-20261221",e/"qualification-dispatch-20261221/arm64"
     model,original,_,_ = policy.inputs(packet,arm)
@@ -138,9 +156,9 @@ def main():
             work,gmp = Path(tmp).resolve(),a.gmp.resolve()
             obj = policy.verify_folder(e/"armv9-policy-20261222",model,original)
             print("pending word",flush=True)
-            stopped = pending.native(work,gmp,model,obj,original,candidate,packet/"inputs/new/arm-v9.4-a/src")
+            stopped = pending_observations(work,gmp,model,obj,original,candidate,packet/"inputs/new/arm-v9.4-a/src")
             print("mixed helpers",flush=True)
-            seen = mixed.native(work,gmp,obj,candidate,original,choices.harness(model))
+            seen = mixed.native(work,gmp,obj,candidate,original,memory.memory_source(model,"choices.c.in"))
             exe = work/"mixed/trial"
             compiled = mixed.execute(exe,table)[0]
             check(seen.pop("cases")==mixed.encode(rows) and seen.pop("extra")==mixed.encode(extra),"helper cases")
@@ -162,7 +180,7 @@ def main():
     result = mixed.decode(compiled)
     n = len(table)-len(extra)
     check(not mixed.failures(table[:n],result[:n]) and result[n:]==mixed.decode(outside),"Lean table input")
-    pending.settle(native["pending"])
+    proof.run_checker(READER,["settle"],[serialized(native["pending"])])
     check(sorted(native["wrong"])==sorted(mixed.WRONG) and
           all(sorted(native["wrong"][k])==v[2] for k,v in mixed.WRONG.items()),"wrong runtime bodies")
     observed = mixed.probe_table(probe)
@@ -171,7 +189,7 @@ def main():
     report = dict(model=policy.MODEL,object=policy.OBJECT,originalRuntime=digest(original["sail.c"]),candidateRuntime=CANDIDATE,
         transcriptions=quoted,contracts=contracts,shared=shared,calls=mixed.calls(listing),probe=observed,
         helperCases=len(rows),outsideCases=len(extra),leanRows=len(table),seed=mixed.SEED,
-        executions=executions(runs),notRepeated=NOT_REPEATED,sources={k:digest(read(HERE/k,1<<20)) for k in SOURCES},
+        executions=executions(runs),notRepeated=NOT_REPEATED,sources=sources,
         status="candidate runtime, not the qualified runtime")
     pack = lambda raw: gzip.compress(raw,compresslevel=9,mtime=0)
     proof.seal(a,REPORT,files,dict(controls=controls,native=native),report,mixed.IMPORTS,mixed.FALSE,

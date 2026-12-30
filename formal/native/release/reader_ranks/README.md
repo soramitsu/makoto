@@ -6,20 +6,21 @@ with a Kamotsu built from this checkout. Pass the path of a released
 The fixture exercises W3 at 18 prefix calls, a callee-save register, the
 UTF-8 handoff, the 142-instruction bound and 19 input mutations.
 The composed fixture checks 18 entries, 23 transfers, the cost of two
-nested calls and 15 further mutations.
+nested calls and 15 further mutations. Ten more controls check linked
+ranges, command options and receipt publication.
 
 For the linked library, use the image, Core and proof directory from the
 same library progress run. Write into a fresh directory.
 
 ```sh
-python3 -B formal/native/release/acyclic_progress.py --leaf-domains \
+bash formal/native/release/acyclic_progress.sh --leaf-domains \
   --image "$image" --core "$core" --control "$proofs/bounds" \
   --readers "$proofs/containers/reader-domains" \
   --prefix "$proofs/scalars/payload-get_prefix" --utf8 "$proofs/utf8" \
   --vector "$proofs/utf8/vector" --scalar "$proofs/utf8/scalar" \
   --out "$work/reader-progress-domains"
 
-python3 -B formal/native/release/acyclic_progress.py \
+bash formal/native/release/acyclic_progress.sh \
   --image "$image" --core "$core" --control "$proofs/bounds" \
   --readers "$proofs/containers/reader-domains" --fixtures "$proofs/fixtures" \
   --domains "$work/reader-progress-domains" \
@@ -28,11 +29,13 @@ python3 -B formal/native/release/acyclic_progress.py \
   --out "$work/reader-progress"
 ```
 
-The host checks the image identity and independently reconstructs the
-scalar program. Makoto checks the paths, matches the call sites to the
-reader loan inventory and emits `AcyclicDomains.lean`. The host replays the
-scalar refutation and runs Lean and `leanchecker` before writing the
-receipt. The composed return proof consumes the receipt and the compiled
+Makoto selects the prefix body by its Core ordinal and linked range,
+checks each predecessor receipt against the image and reconstructs the
+scalar proposition from the independent interpreter’s path terms.
+The driver compares the result with `ScalarProgress.lean` before
+replaying the 18 prefix handoffs and the UTF validator. It publishes
+`acyclic-domains.json` only after Lean, `leanchecker` and independent RUP
+replay succeed. The composed return proof consumes the receipt and the compiled
 module alongside the closed fixture domains. The native checker matches
 each call to its exact domain and uses `std::graph::weighted_costs` to
 charge both a returning callee and its continuation. Lean checks these

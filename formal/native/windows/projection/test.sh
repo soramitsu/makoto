@@ -43,7 +43,12 @@ for model in reader writer; do
         names=$writers kind=Writer tag=num
     fi
     "$generator" "$here/../projection_cases/$model-cases.json" >cases
-    "$bin" --controls "$model" cases
+    if [ "$model" = reader ]; then required='10 accepted of 88 projections'
+    else required='7 accepted of 63 projections'; fi
+    "$bin" --controls "$model" cases >found
+    printf '%s\n' "$required" >required
+    cmp required found
+    cat found
     jq -c '.[0][2]="different"' cases >bad
     refuse --controls "$model" bad
     jq -c '.[1:]' cases >bad

@@ -13,7 +13,7 @@ else
     bin=$1
 fi
 reject() {
-    if "$bin" "$1" "$tmp/input" >"$tmp/invalid" 2>"$tmp/error"; then
+    if "$bin" "$1" "$tmp/input" ${2:+"$2"} >"$tmp/invalid" 2>"$tmp/error"; then
         echo "Unexpected acceptance of $1 input" >&2
         exit 1
     else
@@ -72,3 +72,24 @@ do
     reject arithmetic
 done
 echo 'Matched 16 A32 traces and eight addition leaves. Refused 25 controls.'
+
+# Same prefix, different declarations. Neither file can supply the
+# other file's definitions.
+for name in Shift Shift_C LSL_C LSR_C ASR_C ROR_C RRX_C AddWithCarry IsZeroBit; do
+    printf 'function %s x = {\n    return(x)\n}\n' "$name"
+done > "$tmp/base"
+printf 'function Bit(b) = b[0]\nfunction IsZero(x) = x == 0\n' > "$tmp/prelude"
+"$bin" sources "$tmp/base" "$tmp/prelude" > "$tmp/sources"
+jq -e 'length==11 and .Bit=="function Bit(b) = b[0]" and
+       .Shift=="function Shift x = {\n    return(x)\n}" and
+       .Shift_C=="function Shift_C x = {\n    return(x)\n}"' "$tmp/sources" >/dev/null
+cat "$tmp/base" "$tmp/base" > "$tmp/input"
+reject sources "$tmp/prelude"
+sed 's/function Shift /function ShiftExtra /' "$tmp/base" > "$tmp/input"
+reject sources "$tmp/prelude"
+cp "$tmp/base" "$tmp/input"
+sed 's/function Bit(/function Bit (/' "$tmp/prelude" > "$tmp/bad"
+reject sources "$tmp/bad"
+cat "$tmp/prelude" "$tmp/prelude" > "$tmp/bad"
+reject sources "$tmp/bad"
+echo 'Checked 11 helper definitions and refused four source changes.'

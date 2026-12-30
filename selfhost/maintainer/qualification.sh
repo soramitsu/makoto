@@ -36,7 +36,7 @@ if [ "$#" = 4 ]; then cmp "$4" "$statements" >&2; fi
     "$artifact.evidence" "$pkg" "$statements" >&2
 # Replay every witness, including the compiler's arithmetic case splits
 # and the package driver's resolver bounds, before issuing a pin.
-"$bin/makoto-derive" replay-complete-v26 "$artifact.ofuda" "$pin" "$artifact" \
+"$bin/makoto-derive" replay-complete-v36 "$artifact.ofuda" "$pin" "$artifact" \
     "$artifact.evidence" "$pkg" >&2
 # One NUL follows the definitions and two follow each id-statement pair.
 fields=$(tr -cd '\000' < "$statements" | wc -c)

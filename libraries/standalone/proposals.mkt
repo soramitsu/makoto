@@ -1,0 +1,144 @@
+// Read the locked source with the Makoto lexer, then compare the checked
+// translation on stdin. Companion proposals appear in linked source order.
+// Only the generated test harness markers are examined, not C semantics.
+mod files;
+mod lex;
+use files::argument;
+use files::argument_absent;
+use files::bytes_equal;
+use files::read_file;
+use lex::at;
+use lex::ident;
+use lex::next;
+use lex::skip;
+
+fn relation(s: &[u8], subject: usize) -> usize {
+    let mut p = next(&s, subject);
+    if at(&s, p, b"::") {
+        let method = next(&s, p);
+        if !ident(&s, method) { return 0; }
+        p = next(&s, method);
+    } else if !ident(&s, subject) { return 0; }
+    if !at(&s, p, b"(") { return 0; }
+    let mut depth: usize = 0;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let after = next(&s, p);
+        if after <= p || after > s.len() { return 0; }
+        if at(&s, p, b"(") {
+            if depth >= s.len() { return 0; }
+            depth += 1;
+        } else if at(&s, p, b")") {
+            if depth == 0 { return 0; }
+            depth -= 1;
+            if depth == 0 { return after; }
+        }
+        p = after;
+    }
+    return 0;
+}
+
+fn declarations(s: &[u8], expected: &mut Vec<u8>) -> bool uses alloc {
+    let mut p = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let after = next(&s, p);
+        if after <= p || after > s.len() { return false; }
+        if at(&s, p, b"example") {
+            let op = relation(&s, after);
+            if op <= p || op >= s.len() { return false; }
+            let available = vec_try_reserve(&mut expected, 1);
+            if !available { return false; }
+            if at(&s, op, b"forbids") || at(&s, op, b"!=") {
+                vec_push(&mut expected, 2);
+            } else if at(&s, op, b"admits") || at(&s, op, b"==") || at(&s, op, b";") {
+                vec_push(&mut expected, 1);
+            } else { return false; }
+        }
+        p = after;
+    }
+    return true;
+}
+
+// Generated files can exceed the source reader's 16 MiB limit. Keep
+// only a short prefix of each line and require a complete final line.
+fn marker(line: &[u8]) -> u8 {
+    if bytes_equal(&line, b"check(admitted);") { return 1; }
+    if bytes_equal(&line, b"check(!admitted);") { return 2; }
+    if bytes_equal(&line, b"m_bool admitted=1;") { return 3; }
+    if bytes_equal(&line, b"check(fflush(stdout)==0);return code;}") { return 4; }
+    if line.len() >= 33 && bytes_equal(&line[0..33], b"#error unsupported Makoto example") { return 5; }
+    // Without a test runner the compiler emits the entry call and
+    // flush on the same line, for both unit and status-code entries.
+    if bytes_equal(&line, b"f_main();check(fflush(stdout)==0);return code;}")
+        || bytes_equal(&line, b"code = f_main();check(fflush(stdout)==0);return code;}") { return 6; }
+    return 0;
+}
+
+fn check_translation(expected: &[u8]) -> bool uses io {
+    let mut line: [u8; 64] = [0; 64];
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    let mut active = false;
+    let mut finished = false;
+    let mut remaining: usize = 1073741825;
+    while remaining > 0
+        invariant n <= 64
+        decreases remaining
+    {
+        remaining -= 1;
+        match read_byte() {
+            None => { return finished && !active && n == 0 && i == expected.len(); }
+            Some(byte) => {
+                if finished { return false; }
+                if byte == 10 {
+                    let kind = marker(&line[0..n]);
+                    if kind == 5 { return false; }
+                    if kind == 6 {
+                        if expected.len() != 0 { return false; }
+                        finished = true;
+                    }
+                    if kind == 4 { finished = true; }
+                    if kind == 3 {
+                        if active || i >= expected.len() { return false; }
+                        active = true;
+                    }
+                    if kind == 1 || kind == 2 {
+                        if !active || i >= expected.len() || expected[i] != kind { return false; }
+                        active = false;
+                        i += 1;
+                    }
+                    n = 0;
+                } else if n < 64 {
+                    line[n] = byte;
+                    n += 1;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn main() -> u8 uses io, env, alloc, fs {
+    let mut path: Vec<u8> = vec_new();
+    let supplied = argument(1, &mut path);
+    if !supplied || !argument_absent(2) { return 2; }
+    let mut source: Vec<u8> = vec_new();
+    let mut expected: Vec<u8> = vec_new();
+    let read = read_file(&path, &mut source);
+    if !read || source.len() == 0 { return 1; }
+    let found = declarations(&source, &mut expected);
+    if !found {
+        eprint_bytes(b"Cannot read linked example declarations.\n");
+        return 1;
+    }
+    if !check_translation(&expected) {
+        eprint_bytes(b"Checked translation differs from its ordered example declarations.\n");
+        return 1;
+    }
+    print_uint(expected.len() as u64);
+    print_str("\n");
+    return 0;
+}

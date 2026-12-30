@@ -6,8 +6,9 @@ name and the local ordinal, including non-helper events in the numbering.
 There must be exactly 88 distinct requests and 196 arguments. An extra
 zero-argument request fails here even before Lean checks the list length.
 
-The [packet runner](../operand_proofs.py) checks each pair of expressions
-with the source and generated-code readers. It obtains shared expression
+The [predicate reader](../predicate_terms/README.md) checks each pair of
+expressions at the corresponding source and C locations. The
+[packet runner](../operand_proofs.py) obtains shared expression
 definitions from [write_traces](../write_traces). The `render` command
 resolves every argument to one of those definitions and emits the counts
 and `RequestRows.lean`. The import list, false claims and expected packet

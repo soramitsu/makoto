@@ -4,16 +4,17 @@ set -eu
 export LC_ALL=C
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 usage() {
-    echo 'usage: text_object.sh ARTIFACT CORE [--output DIR] [--release]'
+    echo 'usage: text_object.sh ARTIFACT CORE [--output DIR] [--release] [--json]'
 }
 bad() { usage >&2; exit 2; }
-image='' core='' out='' mode=linked
+image='' core='' out='' mode=linked format=display
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --output) [ "$#" -ge 2 ] || bad; shift; out=$1 ;;
         --output=*) out=${1#*=} ;;
         --release) mode=optimized ;;
+        --json) format=json ;;
         -*) bad ;;
         *) if [ -z "$image" ]; then image=$1
            elif [ -z "$core" ]; then core=$1
@@ -51,13 +52,9 @@ MAKOTO_IMAGE_READER=$reader sh "$here/text_copy.sh" --image "$tmp/library" --cor
 "$tables" select "$tmp/core" "$here/text_object/core.json" "$tmp/ranges" "$tmp/library" > "$tmp/selected"
 "$object" bindings "$tmp/index" "$tmp/library" > "$tmp/bindings"
 "$object" "$mode" "$tmp/selected" "$tmp/linkage" "$tmp/bindings" "$here/TextObject.lean.inc" > "$tmp/result"
-tail -n +2 "$tmp/result" > "$out/TextObjectCandidate.lean"
-cd "$here/../lean"
-export LEAN_PATH="$out:$PWD/.lake/build/lib/lean"
-for module in TextCopy TextObject TextObjectCandidate; do
-    dir=$here
-    if [ "$module" = TextObjectCandidate ]; then dir=$out; fi
-    lake env lean -DwarningAsError=true -R "$dir" -o "$out/$module.olean" "$dir/$module.lean"
-done
-lake env leanchecker TextObjectCandidate
-head -n 1 "$tmp/result" | tr '"' "'"
+sh "$here/text_object/replay.sh" "$out" "$tmp/result"
+if [ "$format" = json ]; then
+    head -n 1 "$tmp/result"
+else
+    head -n 1 "$tmp/result" | tr '"' "'"
+fi

@@ -1,0 +1,186 @@
+// The independent image index supplies the raw offsets, and relink
+// supplies the branch and target. Neither input supplies a pathname.
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json::field;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::json_matrix::unsigned_row;
+
+fn path(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&folder,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&folder,&name)?;
+    match std::file_snapshot::read(&file,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn doc(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&folder,&name)?;
+    std::json_object::checked(&data)
+}
+
+fn number(data: &[u8], key: &[u8]) -> Option<u64> uses alloc {
+    let text = string(&data,field(&data,0,&key))?;
+    if text.len() <= 2 || !starts_with(&text,b"0x") { return None; }
+    std::hex::parse_u64(&text[2..text.len()])
+}
+
+fn wrapper(data: &[u8], index: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let symbols = array_offsets(&index,field(&index,0,b"symbols"))?;
+    let mut found: Vec<u8> = vec_new();
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        let row = unsigned_row(&index,symbols[i],4)?;
+        if row.len() != 4 || row[1] > data.len() as u64 { return None; }
+        let start = row[0] as usize;
+        let end = row[1] as usize;
+        if start > end || end > data.len() { return None; }
+        if std::bytes::ends_with(&data[start..end],b"_4main6corpus3ffi12record_batch") {
+            if found.len() > 0 { return None; }
+            found = copy(&data[start..end])?;
+        }
+    }
+    if found.len() == 0 { return None; }
+    Some(found)
+}
+
+fn layout(root: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&root,b"measure")?;
+    let index = doc(&work,b"index")?;
+    let verified = doc(&work,b"link")?;
+    if std::json_value::boolean(&verified,field(&verified,0,b"whole_file_identical")) != Some(true) {
+        return None;
+    }
+    let hash = string(&verified,field(&verified,0,b"image_sha256"))?;
+    let actual = std::sha256::hex(&data);
+    if !equal(&actual,&hash) { return None; }
+    let name = wrapper(&data,&index)?;
+    let text = unsigned(&index,field(&index,0,b"text"))?;
+    let sections = array_offsets(&index,field(&index,0,b"sections"))?;
+    if text >= sections.len() as u64 { return None; }
+    let mut last = 0u64;
+    let mut constant: Option<u64> = None;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..sections.len() {
+        if i >= sections.len() { return None; }
+        let row = unsigned_row(&index,sections[i],6)?;
+        if row.len() != 6 || row[1] > data.len() as u64 { return None; }
+        if row[5] != 1 { continue; }
+        let offset = row[4];
+        let size = row[3];
+        if size > u64::MAX-offset || offset+size > data.len() as u64 { return None; }
+        if last < offset+size { last = offset+size; }
+        let pos = row[1] as usize;
+        if pos > data.len() || data.len()-pos < 32 { return None; }
+        if starts_with(&data[pos..pos+16],b"__const\x00") && starts_with(&data[pos+16..pos+32],b"__TEXT\x00") {
+            if constant != None { return None; }
+            constant = Some(offset);
+        }
+        if i as u64 == text {
+            add_unsigned(&mut fields,b"addr",row[2])?;
+            add_unsigned(&mut fields,b"offset",offset)?;
+        }
+    }
+    if fields.len() == 0 { return None; }
+    add_unsigned(&mut fields,b"entry",number(&verified,b"entry")?)?;
+    add_unsigned(&mut fields,b"call",number(&verified,b"wrapper_call")?)?;
+    add_unsigned(&mut fields,b"constants",constant?)?;
+    add_unsigned(&mut fields,b"symbols",last)?;
+    add(&mut fields,b"batch",b"_makoto_23niue_fee_reconciliation_14reconciliation_record_batch",true)?;
+    add(&mut fields,b"wrapper",&name,true)?;
+    object(&fields)
+}
+
+fn first_evidence(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = doc(&work,b"manifest")?;
+    let files = member_offsets(&data,field(&data,0,b"files"))?;
+    let prefix = b"package/target/release/niue_fee_reconciliation.evidence/";
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let key = string(&data,files[i].key)?;
+        if !starts_with(&key,&prefix) { continue; }
+        let start = prefix.len();
+        if start > key.len() || key.len()-start != 64 || !std::hex::is_lowercase(&key[start..key.len()]) {
+            return None;
+        }
+        return concat(&key,b"\n");
+    }
+    None
+}
+
+fn count(work: &[u8], file: &[u8], expected: usize) -> Option<u64> uses alloc,fs {
+    let raw = read(&work,&file)?;
+    let data = std::json_lines::strings(&raw)?;
+    let names = array_offsets(&data,0)?;
+    if names.len() != expected { return None; }
+    let mut seen = std::byte_pool::pool();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let key = string(&data,names[i])?;
+        let id = std::byte_pool::intern(&mut seen,&key)?;
+        if id != i || key.len() == 0 { return None; }
+    }
+    Some(names.len() as u64)
+}
+
+fn controls(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut fields: Vec<u8> = vec_new();
+    add_unsigned(&mut fields,b"archive_mutations",count(&work,b"files",17)?)?;
+    add_unsigned(&mut fields,b"image_mutations",count(&work,b"images",7)?)?;
+    object(&fields)
+}
+
+fn release(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = doc(&work,b"changes")?;
+    let keys = b"[\"module\",\"spec\",\"artifact\",\"ofuda\",\"open\"]";
+    for i in 0usize..5usize {
+        let name = string(&keys,std::json::item(&keys,0,i))?;
+        let bytes = string(&data,field(&data,0,&name))?;
+        let file = path(&work,&name)?;
+        match std::fs::write_new(&file,&bytes) { Ok(_) => {}, Err(_) => { return None; }, }
+    }
+    let id = string(&data,field(&data,0,b"goal"))?;
+    if id.len() == 0 || std::bytes::find(&id,b"\n",0) != id.len() { return None; }
+    concat(&id,b"\n")
+}
+
+fn source(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let names = read(&work,b"rejected")?;
+    if !equal(&names,b"module\nspec\nopen\ncontract and matching digests\n") { return None; }
+    let syntax = doc(&work,b"syntax")?;
+    std::json_edit::disjoint_union(&syntax,b"{\"release_mutations\":4}")
+}
+
+pub fn command(mode: &[u8], root: &[u8], work: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || work.len() == 0 { return None; }
+    if equal(&mode,b"archive-layout") { return layout(&root,&work); }
+    if equal(&mode,b"archive-evidence") { return first_evidence(&work); }
+    if equal(&mode,b"archive-release") { return release(&work); }
+    if equal(&mode,b"archive-files") || equal(&mode,b"archive-tree") {
+        let table = std::file_manifest::tree(&root,65536,32,1099511627776)?;
+        if equal(&mode,b"archive-tree") { return Some(table); }
+        return std::json_members::omit_fields(&table,0,b"[\"manifest.json\"]");
+    }
+    if equal(&mode,b"archive-manifests") || equal(&mode,b"archive-images") {
+        let data = read(&work,b"edits")?;
+        if equal(&mode,b"archive-images") {
+            return std::binary_records::stage(&data,&work,b"image-",6,3);
+        }
+        return std::binary_records::stage(&data,&work,b"manifest-",7,3);
+    }
+    let results = if equal(&mode,b"archive-controls") { controls(&work)? }
+        else if equal(&mode,b"archive-source") { source(&work)? }
+        else { return None; };
+    let sorted = std::json_order::sorted_ascii(&results)?;
+    let reply = std::json_text::spaced(&sorted)?;
+    concat(&reply,b"\n")
+}

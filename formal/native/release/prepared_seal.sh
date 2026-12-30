@@ -56,7 +56,7 @@ build() {
     echo "$tmp/$package/target/debug/${2:-$package}"
 }
 checker=${MAKOTO_ENCODER_BINDING:-$(build encoder encoder_binding)}
-observer() { "${PYTHON:-python3}" -IB "$here/encoder/engines.py" "$@"; }
+
 : > "$work/replay"
 : > "$work/imports"
 archive() {
@@ -87,6 +87,7 @@ if [ "$mode" != join ]; then cp "$inputs/definitions" "$work/inputs/definitions"
 tables=${MAKOTO_CORE_TABLES:-$(build ../core_tables)}
 reader=${MAKOTO_IMAGE_READER:-$(build ../image)}
 revision=${MAKOTO_REVISION:-$(build revision)}
+export MAKOTO_IMAGE_READER="$reader" MAKOTO_CORE_TABLES="$tables"
 (
     cd "$work/inputs"
     "$tables" source core artifact ofuda source-replay.jsonl > ../identity
@@ -134,7 +135,7 @@ fi
 case $mode in
     start)
         "$checker" start-code "$work/code" "$work/address" > "$work/cases"
-        observer observe start "$work"
+        bash "$here/encoder/project.sh" start "$work" "$checker"
         "$checker" start "$work/projection" "$here/frame_primitives.lean.inc" "$here/encoder_start_bits.lean.inc" \
             "$here/encoder_start.lean.inc" "$here/encoder_start_control.lean.inc" > "$work/sources"
         cp "$here/prepared_start.lean.inc" "$work/PreparedStart"
@@ -153,8 +154,7 @@ case $mode in
                 -R "$stage" -o "$stage/MakotoPkg/Defs.olean" "$stage/MakotoPkg/Defs.lean"
             leanchecker MakotoPkg.Defs
         )
-        "$checker" child-code "$work/child" > "$work/altered"
-        observer observe seal "$work"
+        bash "$here/encoder/project.sh" seal "$work" "$checker"
         "$checker" seal "$work/projection" "$work/code" "$work/child" "$here/encoder_seal_machine.lean.inc" \
             "$here/encoder_seal_result.lean.inc" "$here/encoder_seal_controls.lean.inc" > "$work/sources"
         cp "$here/../Flow.lean" "$work/Flow"
@@ -170,7 +170,7 @@ case $mode in
         "$checker" render CHANGED_RETURN "$here/prepared_seal_controls.lean.inc" "$work/control" > "$work/PreparedSealControls"
         set -- PreparedSeal PreparedSealControls ;;
 esac
-observer proof "$work" "$stage" "$@"
+bash "$here/encoder/replay.sh" "$work" "$stage" "$@"
 "$checker" complete "$mode" "$work" "${stage##*/}" > "$tmp/$filename"
 cp "$tmp/$filename" "$stage/$filename"
 [ ! -e "$out/${stage##*/}" ] && [ ! -d "$out/$filename" ] || exit 1

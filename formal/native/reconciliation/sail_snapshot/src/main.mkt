@@ -1,0 +1,134 @@
+mod header;
+mod observer;
+use std::file_args::path_argument;
+use std::file_snapshot::read_verified;
+use std::fs::write_new;
+use std::bytes::equal;
+use std::path::join;
+
+fn load(input: &[u8], limit: usize, pin: &[u8], error: &[u8]) -> Option<Vec<u8>> uses fs,alloc,io {
+    match read_verified(&input,limit,&pin) {
+        Some(data) => Some(data),
+        None => { eprint_bytes(&error); eprint_bytes(b"\n"); None },
+    }
+}
+
+fn save(dest: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses fs,alloc {
+    let file = match join(&dest,&name) { Ok(file) => file, Err(_) => { return None; }, };
+    match write_new(&file,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn stage(root: &[u8], dest: &[u8], name: &[u8], hash: &[u8]) -> Option<()> uses fs,alloc,io {
+    let input = match join(&root,&name) { Ok(file) => file, Err(_) => { return None; }, };
+    let error = std::bytes::concat(b"wrong Sail runtime ",&name)?;
+    let data = load(&input,1048576,&hash,&error)?;
+    save(&dest,&name,&data)
+}
+
+fn runtime(root: &[u8], dest: &[u8]) -> Option<()> uses fs,alloc,io {
+    stage(&root,&dest,b"elf.c",b"686c15735203838b732729431df80f6a8cdec253be88611c7a7728ef006a55c4")?;
+    stage(&root,&dest,b"elf.h",b"d133974d920ce644dcb6e780672ea656faaa664f640f58e77fe7a45c089bba55")?;
+    stage(&root,&dest,b"rts.c",b"ecdfcbfcf674f5c85af4b16e08beb9764af8e1304876e9c958def296ed7bd73c")?;
+    stage(&root,&dest,b"rts.h",b"66f46afd28eb07b2d66596e728e3309e6c1cc561237ce017db3218d225f5c3f8")?;
+    stage(&root,&dest,b"sail.c",b"546a00028b7218bc2ce257f9d90472b7176f6463c72649e4b7295044704a8f17")?;
+    stage(&root,&dest,b"sail.h",b"db38a93d5ddf9517fe03e8c2772288cf51ff856988b2f64f9326a667cf7e0615")?;
+    stage(&root,&dest,b"sail_failure.c",b"bc74d349fa1d29fa218b52202b18fb71ae61127d656d507bd811fa6c2c42bc2e")?;
+    stage(&root,&dest,b"sail_failure.h",b"1169c3b9826ecb8c46f5d8eec2ce7c13a75dfe56d4ce3c5d764e98a8c27d84d8")?;
+    Some(())
+}
+
+fn sail(input: &[u8], root: &[u8], dest: &[u8], registers: bool) -> Option<()> uses fs,alloc,io {
+    let decoder = load(&input,3145728,b"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8",b"different Sail decoder")?;
+    save(&dest,b"instrs64.sail",&decoder)?;
+    let base = match join(&root,b"v8_base.sail") { Ok(p) => p, Err(_) => { return None; }, };
+    let bytes = load(&base,2097152,b"fd821c10dc096e4c4e5191f57aae5c73c6c90a686d7173509657b7f7dd379ee7",b"different Sail sources")?;
+    save(&dest,b"v8_base.sail",&bytes)?;
+    let prelude = match join(&root,b"prelude.sail") { Ok(p) => p, Err(_) => { return None; }, };
+    let bytes = load(&prelude,1048576,b"933e3d7529bc6a9518b6b2b346174f488a0517a3fd2383da1595ee71353c5ba2",b"different Sail sources")?;
+    save(&dest,b"prelude.sail",&bytes)?;
+    if registers {
+        let file = match join(&root,b"stubs.sail") { Ok(p) => p, Err(_) => { return None; }, };
+        let bytes = load(&file,1048576,b"8398ea2afc1a73d3b30c6a4106475986c65482eaa2b362c41027b2ae936cc494",b"different Sail stubs")?;
+        save(&dest,b"stubs.sail",&bytes)?;
+    }
+    Some(())
+}
+
+fn source(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let path = match join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&path,1048576) { Ok(bytes) => Some(bytes), Err(_) => None, }
+}
+
+fn observers(root: &[u8], dest: &[u8], continuous: bool) -> Option<()> uses fs,alloc {
+    let trace = source(&root,b"vector_trace.h")?;
+    let callbacks = source(&root,b"regenerated_run.h")?;
+    let stream = source(&root,b"step_stream.h")?;
+    let header = source(&root,b"vector_continuous.h")?;
+    let main = source(&root,b"vector_sail.c")?;
+    let wire = observer::stream(&stream)?;
+    if continuous {
+        let changed = observer::continuous(&header)?;
+        save(&dest,b"vector_continuous.h",&changed)?;
+        save(&dest,b"vector_sail.c",&main)?;
+    } else {
+        let changed = observer::segmented(&header,&main)?;
+        save(&dest,b"vector_sail.c",&changed)?;
+    }
+    save(&dest,b"vector_trace.h",&trace)?;
+    save(&dest,b"regenerated_run.h",&callbacks)?;
+    save(&dest,b"step_stream.h",&wire)
+}
+
+fn run() -> Option<()> uses fs,env,alloc,io {
+    let mode = path_argument(1)?;
+    let input = path_argument(2)?;
+    if equal(&mode,b"instrument") {
+        let rts = std::file_args::read_argument(2,1048576)?;
+        let changed = observer::instrument(&rts)?;
+        print_bytes(&changed);
+        return Some(());
+    }
+    if equal(&mode,b"continuous") || equal(&mode,b"segmented") {
+        let dest = path_argument(3)?;
+        return observers(&input,&dest,equal(&mode,b"continuous"));
+    }
+    if equal(&mode,b"adapter") {
+        let dest = path_argument(3)?;
+        let model = std::file_args::read_argument(2,536870912)?;
+        let kind = observer::kind(&model)?;
+        let generated = header::generate(&model)?;
+        save(&dest,b"kind.h",&kind)?;
+        return save(&dest,b"arm_snapshot.h",&generated);
+    }
+    if equal(&mode,b"header") {
+        let model = match std::file_snapshot::read(&input,268435456) {
+            Ok(data) => data, Err(_) => { return None; },
+        };
+        let output = header::generate(&model)?;
+        print_bytes(&output);
+        return Some(());
+    }
+    let dir = path_argument(3)?;
+    if equal(&mode,b"snapshot") {
+        let raw = load(&input,19000000,b"44b10531cb18ebbaebf8ac63f1b7a2f73950e693aeef874f216e759f31463d6e",b"different decoder snapshot")?;
+        return save(&dir,b"armv9.c.gz",&raw);
+    }
+    if equal(&mode,b"model") {
+        let model = load(&input,268435456,b"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa",b"different generated model")?;
+        let output = header::generate(&model)?;
+        let digest = std::sha256::hex(&output);
+        if !equal(&digest,b"73b15020d99bb38adebabc22c286dc2da873772a36c0774d7322bc3f9aeb6679") { return None; }
+        save(&dir,b"arm_snapshot.h",&output)?;
+        return save(&dir,b"armv9.c",&model);
+    }
+    if equal(&mode,b"runtime") { return runtime(&input,&dir); }
+    if equal(&mode,b"register") || equal(&mode,b"carry") {
+        let dest = path_argument(4)?;
+        return sail(&input,&dir,&dest,equal(&mode,b"register"));
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() { Some(_) => 0, None => 1, }
+}

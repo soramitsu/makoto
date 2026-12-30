@@ -141,3 +141,32 @@ for op in 'branch target' 'static address'; do
     sed "s/$op/unknown/" rejections >changed
     reject "accepted changed ${op% target}" linked changed
 done
+
+# Check the actual launcher and diagnostics using authenticated file
+# readers. An unrelated error must not count as a rejected mutation.
+export MODEL_STORAGE="$bin"
+driver=$here/../vector_storage.sh
+sh "$driver" --controls >report
+printf '{\n  "rejected_pins": 4\n}\n' | cmp - report
+echo changed >input
+ln -s input symlink
+reject 'wrong input' source input snapshot
+reject 'invalid input' source symlink snapshot
+test ! -e snapshot
+reject 'wrong input' audit input input input input
+reject 'wrong input' both input input input input input
+reject 'wrong input' perturb input input input 1
+reject 'wrong input' link-log input input input input
+refuse() {
+    if sh "$driver" "$@" >out 2>err; then exit 1; fi
+    test ! -s out
+    test -s err
+}
+refuse
+refuse --controls --model input
+refuse --controls --object input --support input
+refuse --controls --object input --support input --link input --link input
+refuse --controls --object input --support input --link input
+refuse --object input --support input --link input --model input
+refuse --link input --link input --link input
+echo 'Checked linked address pairs, graph projections and storage controls'

@@ -1,0 +1,106 @@
+// The fresh proof tree contains only generated files and trusted imports
+// before Lean starts. Check it again after all workers finish.
+use files::read;
+use files::write;
+use files::doc;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::member_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn snapshot(out: &[u8], work: &[u8], total: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let files = std::file_manifest::tree(&out,128,2,33554432)?;
+    let names = member_offsets(&files,0)?;
+    if names.len() != (if total == 54 { 58usize } else if total == 39 { 41usize } else { 21usize }) {
+        return None;
+    }
+    let mut order = writer();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let file = string(&files,names[i].key)?;
+        if !std::bytes::ends_with(&file,b".lean") { continue; }
+        if file.len() <= 5 || !std::lean_tokens::identifier(&file[0..file.len()-5],false) { return None; }
+        put(&mut order,&file[0..file.len()-5]);
+        put(&mut order,b"\n");
+    }
+    let modules = finish(order)?;
+    write(&work,b"source",&files)?;
+    Some(modules)
+}
+
+fn reports(work: &[u8], files: &[u8], total: usize) -> Option<Vec<u8>> uses alloc,fs,io {
+    let modules = match std::lean_project::reports(&work,&files,67108864) {
+        Some(data) => data,
+        None => { eprint_bytes(b"incomplete reports or different Lean versions\n"); return None; },
+    };
+    let entries = member_offsets(&modules,0)?;
+    if entries.len() != total { eprint_bytes(b"incomplete Lean modules\n"); return None; }
+    Some(modules)
+}
+
+// The selector emits destination keys in numeric order. Preserve that
+// order inside a report whose other objects use Unicode key ordering.
+fn restore(data: &[u8], raw: &[u8], pointer: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let labels = encoded(&raw,field(&raw,0,b"destinations"))?;
+    std::json_edit::replace_at(&data,0,&pointer,&labels)
+}
+
+fn report(out: &[u8], work: &[u8], total: usize) -> Option<Vec<u8>> uses alloc,fs,io {
+    let sources = doc(&work,b"source")?;
+    if !std::file_manifest::verify(&out,&sources,true,33554432) {
+        eprint_bytes(b"changed proof source\n"); return None;
+    }
+    let modules = reports(&work,&sources,total)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"source",&sources,false)?;
+    add(&mut fields,b"modules",&modules,false)?;
+    if total == 19 {
+        let data = object(&fields)?;
+        let call = doc(&work,b"grouped/meta")?;
+        let combined = std::json_edit::disjoint_union(&data,&call)?;
+        let sorted = std::json_order::sorted_ascii(&combined)?;
+        let entry = doc(&work,b"grouped/entry")?;
+        return restore(&sorted,&entry,b"/entry/destinations");
+    }
+    let base = doc(&work,b"prior")?;
+    add_value(&mut fields,b"original",&base,field(&base,0,b"original"))?;
+    add_value(&mut fields,b"carry",&base,field(&base,0,b"carry"))?;
+    add_value(&mut fields,b"payment",&base,field(&base,0,b"payment"))?;
+    let room = doc(&work,b"room/meta")?;
+    let projection = doc(&work,b"room/projection")?;
+    add(&mut fields,b"capacity",&room,false)?;
+    add(&mut fields,b"projection",&projection,false)?;
+    if total == 54 {
+        let group = doc(&work,b"grouped/meta")?;
+        let projected = doc(&work,b"grouped/projection")?;
+        add(&mut fields,b"grouped",&group,false)?;
+        add(&mut fields,b"grouped_projection",&projected,false)?;
+    }
+    let sorted = object(&fields)?;
+    let first = doc(&work,b"room/entry")?;
+    let earlier = restore(&sorted,&first,b"/capacity/entry/destinations")?;
+    if total == 39 { return Some(earlier); }
+    let last = doc(&work,b"grouped/entry")?;
+    restore(&earlier,&last,b"/grouped/entry/destinations")
+}
+
+pub fn command(mode: &[u8], root: &[u8], out: &[u8], work: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let study = read(&work,b"mode")?;
+    let total = if equal(&study,b"room") { 39usize }
+        else if equal(&study,b"grouped") { 54usize }
+        else if equal(&study,b"adapter") { 19usize } else { return None; };
+    if equal(&mode,b"select-snapshot") { return snapshot(&out,&work,total); }
+    if !equal(&mode,b"select-report") { return None; }
+    let combined = report(&out,&work,total)?;
+    let pretty = std::json_text::indented(&combined,2)?;
+    concat(&pretty,b"\n")
+}

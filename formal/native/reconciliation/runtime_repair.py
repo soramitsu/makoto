@@ -19,7 +19,7 @@ from tempfile import TemporaryDirectory
 import operand_proofs as proof
 import runtime_repair_sites as sites
 import semantics_bits as bits
-import semantics_choices as choices
+import integrated_proof as memory
 import semantics_ir as ir
 from operand_proofs import HERE, check, digest, read, serialized
 
@@ -316,6 +316,13 @@ def output(exe,*args):
     return cp.stdout
 
 
+def choice_header(harness):
+    template = read(HERE/"mops_observer/choices.c.in",1<<20)
+    prefix = template.split(b"@DECLARATIONS@\n")[1].split(b"@REGS@")[0]
+    check(prefix and harness.count(prefix)==1,"ambiguous reset driver")
+    return harness.split(prefix)[0]
+
+
 def complete(folder,gmp,model,runtime):
     """Compile the whole model beside the candidate headers and link the emulator."""
     folder.mkdir()
@@ -386,13 +393,18 @@ def imports(module):
     """Text of a driver and of the local modules it imports."""
     # Keep the issued names in the historical report. Inspect today's
     # entry points for the corresponding retail, storage, RAM and exception modes.
-    current = {"integrated_retail": "integrated_runner",
+    current = {"integrated_retail": "regenerated_run",
                "integrated_trials": "integrated_build",
                "integrated_policy_trials": "integrated_build",
-               "concrete_scalar_trials": "concrete_scalar",
+               "concrete_scalar_trials": "integrated_proof",
+               "concrete_vector": "integrated_float_trials",
+               "closure_vector": "integrated_float_trials",
                "semantics_abi": "semantics_ir",
+               "integrated_memory": "integrated_proof",
+               "semantics_choices": "integrated_proof",
                "closure_storage": "closure_execution",
-               "concrete_ram": "concrete_replay"}
+               "concrete_ram": "concrete_replay",
+               "concrete_supplement": "concrete_replay"}
     seen,todo = {},[current.get(module, module)]
     while todo:
         k = todo.pop()
@@ -401,14 +413,35 @@ def imports(module):
             continue
         seen[k] = path.read_text()
         todo += re.findall(r"^\s*(?:import|from) (\w+)",seen[k],re.M)
+    if "concrete_replay" in seen:
+        seen["concrete_trace.c"] = (HERE/"concrete_trace.c").read_text()
+        for path in sorted((HERE/"concrete_abi"/"src").glob("*.mkt")):
+            seen[str(path.relative_to(HERE))] = path.read_text()
+    if module in ("concrete_replay","concrete_ram"):
+        seen["concrete_replay.sh"] = (HERE/"concrete_replay.sh").read_text()
+        for path in sorted((HERE/"concrete_events"/"src").glob("*.mkt")):
+            seen[str(path.relative_to(HERE))] = path.read_text()
+    if module=="concrete_supplement":
+        for name in ("concrete_supplement.sh", "concrete_runs/src/main.mkt",
+                     "concrete_runs/src/targets.mkt", "concrete_runs/src/traces.mkt"):
+            seen[name] = (HERE/name).read_text()
+    if module=="integrated_retail":
+        for name in ("integrated_runner.sh", "retail_views/src/main.mkt", "sail_snapshot/src/observer.mkt"):
+            seen[name] = (HERE/name).read_text()
     if module=="integrated_policy_trials":
         seen["joint_trials/Trap.c.in"] = (HERE/"joint_trials/Trap.c.in").read_text()
+    if module in ("integrated_memory","semantics_choices"):
+        for path in sorted((HERE/"memory_receipt"/"src").glob("*.mkt")):
+            seen[str(path.relative_to(HERE))] = path.read_text()
     if module=="integrated_memory":
         seen["mops_observer/driver.c.in"] = (HERE/"mops_observer/driver.c.in").read_text()
     if module=="semantics_choices":
         seen["mops_observer/choices.c.in"] = (HERE/"mops_observer/choices.c.in").read_text()
+        seen["overlap_choices/src/main.mkt"] = (HERE/"overlap_choices/src/main.mkt").read_text()
     if module=="concrete_scalar_trials":
         seen["scalar_samples/driver.c.in"] = (HERE/"scalar_samples/driver.c.in").read_text()
+    if module=="closure_vector":
+        seen["fixed_closure/src/callers.mkt"] = (HERE/"fixed_closure/src/callers.mkt").read_text()
     return seen
 
 
@@ -444,14 +477,18 @@ def dependencies(mods,tags):
     check(all(recorded[k]["reaches"]==recorded[k]["entries"] for k in old),"misclassified execution")
     # These drivers read the generated listing or tables derived from it, and no runtime file.
     static = {}
+    text = (HERE/"semantics_link.py").read_text()
+    for package,plan in (("semantics_records","cases"),("pending_writes","claims"),
+                         ("decoder_cover","claims"),("flow_paths","claims")):
+        text += (HERE/package/"src/main.mkt").read_text()
+        text += (HERE/package/(plan+".json")).read_text()
+    for part in ("src/binary.mkt","Batch.lean.in","SemanticsLinkRows.lean.in"):
+        text += (HERE/"flow_paths"/part).read_text()
+    for suffix in ("Names","Chunk","Tables"):
+        text += (HERE/"decoder_cover"/("SemanticsDecode"+suffix+".lean.in")).read_text()
+    check(not re.search(r"sail\.c|SOURCES|RUNTIME|build\.link\(|usr/bin/clang|ir\.MODULES\.items",text),
+          "static driver reads the runtime")
     for k in ("semantics_flow","semantics_pending","semantics_decode","semantics_link","semantics_reached"):
-        module = "semantics_link" if k in ("semantics_flow","semantics_reached") else k
-        text = (HERE/(module+".py")).read_text()
-        if module=="semantics_link":
-            text += (HERE/"semantics_records/src/main.mkt").read_text()
-            text += (HERE/"semantics_records/cases.json").read_text()
-        check(not re.search(r"sail\.c|SOURCES|RUNTIME|build\.link\(|usr/bin/clang|ir\.MODULES\.items",text),
-              "static driver reads the runtime "+k)
         static[k] = "generated listing or flow table only"
     return dict(direct=len(direct),reaching=len(reaching),generated=len(generated),
                 runtimeCallers=sorted(inside),recorded=recorded,static=static)
@@ -515,8 +552,8 @@ def native(root,a,model,variant,original,candidate,proposal,obj,harness,expected
             (alt/name).write_bytes(data)
     subprocess.run(["/usr/bin/clang","-I",gmp/"include","-DHAVE_SETCONFIG","-O0","-w",
                     "-Dmain=armv9main","-c","armv9.c"],cwd=alt,check=True)
-    other = read(alt/"armv9.o",128<<20,choices.OBJECT)
-    result["resets"] = {k:choices.native(root/("reset-"+k),gmp,harness,o,candidate,expected[k])
+    other = read(alt/"armv9.o",128<<20,memory.MEMORY["alternate_object"])
+    result["resets"] = {k:memory.choice_native(root/("reset-"+k),gmp,harness,o,candidate,expected[k])
                         for k,o in (("policy",obj),("alternate",other))}
     print("helper trials",flush=True)
     text = read(HERE/"runtime_repair_helpers.c",1<<20)
@@ -556,7 +593,7 @@ def native(root,a,model,variant,original,candidate,proposal,obj,harness,expected
         result["mutants"][k] = failures
     print("operand probe",flush=True)
     probe = read(HERE/"runtime_repair_probe.c",1<<20).decode()
-    head = harness.split(choices.MAIN.split(b"REGS")[0])[0]
+    head = choice_header(harness)
     registers = ", ".join(f"&zR{r}" for r in range(31))
     program = head+probe.replace("REGS",registers).encode()
     exe = link(root/"probe",gmp,program,obj,candidate|{"sail.c":instrument(candidate["sail.c"],probe)})
@@ -664,12 +701,12 @@ def main():
     if a.out:
         work = Path(temporary.name).resolve()
         obj = policy.verify_folder(stage,model,original)
-        _,artifacts,_,_,variant,_ = choices.inputs(packet,arm,integrated)
+        _,artifacts,_,_,variant,_ = memory.choice_inputs(packet,arm,integrated)
         fresh = listing(work/"listing",a.gmp.resolve(),candidate)
         check(all(fresh[k]==before[k] for k in fresh if k!="sail.c.ll"),"unrelated listing changed")
         new = fresh["sail.c.ll"]
         results = native(work,a,model,variant,original,candidate,candidate|{"sail.c":further},obj,
-                         artifacts["trial.c"],choices.samples())
+                         artifacts["trial.c"],memory.choice_samples())
         tags = results.pop("tags.ll")
         rows,probe = results.pop("rows.txt"),results.pop("probe.txt")
     else:

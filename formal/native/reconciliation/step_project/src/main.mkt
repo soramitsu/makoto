@@ -1,0 +1,498 @@
+// Combine a fresh heap plan with the operational proof modules, check the
+// native runner's inputs and publish only a complete independent replay.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_fields::column;
+use std::decimal::digits;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::add_unsigned;
+use std::json_members::ordered_object;
+use std::json_edit::disjoint_union;
+use std::sha256::hex;
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn load(root: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::file_snapshot::read(&file,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn read_json(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = load(&root,&name,33554432)?;
+    checked(&raw)
+}
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::fs::write_new(&file,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn text(doc: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,0,&name))
+}
+
+fn part(doc: &[u8], i: usize, separator: u8) -> Option<Vec<u8>> uses alloc {
+    let span = column(&doc,i,separator)?;
+    copy(&doc[span.start..span.end])
+}
+
+fn options() -> Option<Vec<u8>> uses alloc,env,io {
+    let args = std::cli::arguments(2,32)?;
+    let mut at = 0usize;
+    let mut flags: Vec<u8> = vec_new();
+    let mut found = [false;9];
+    let mut correspondence = false;
+    let mut jobs = 1u64;
+    for i in 0usize..args.len() {
+        if i == at {
+            let mut next = at;
+            if i >= args.len() { return None; }
+            if equal(&args[i],b"--correspondence") {
+                if correspondence { return None; }
+                correspondence = true;
+                next = i+1;
+            }
+            for j in 0usize..9 {
+                let key = part(b"--evidence --output --lean-bin --jobs --snapshot --sail-source --archive --runtime --gmp",j,32)?;
+                match std::cli::value(&args,at,&key) {
+                    Some(v) => {
+                        if j >= 9 || found[j] { return None; }
+                        let name = part(b"evidence output lean_bin jobs snapshot sail_source archive runtime gmp",j,32)?;
+                        if j == 3 {
+                            jobs = std::decimal::parse_u64(&v.bytes)?;
+                        } else { add(&mut flags,&name,&v.bytes,true)?; }
+                        found[j] = true;
+                        next = v.next;
+                    },
+                    None => {},
+                }
+            }
+            if next <= at || next > args.len() { return None; }
+            at = next;
+        }
+    }
+    if !found[0] || !found[1] || !found[2] || !found[4] || !found[5] { return None; }
+    if jobs < 1 || jobs > 5 { return fail(b"choose one to five workers"); }
+    if found[6] == found[7] || found[7] != found[8] {
+        return fail(b"supply either --archive or both --runtime and --gmp");
+    }
+    if correspondence { add(&mut flags,b"correspondence",b"true",false)?; }
+    add_unsigned(&mut flags,b"jobs",jobs)?;
+    std::json_members::object(&flags)
+}
+
+fn boot() -> Option<Vec<u8>> uses alloc {
+    copy(b"eeeacff2fd1bbebe83e5f15a0f6f00f34b95dbe00135defb48bd09dc9ad45dec")
+}
+
+fn sources(root: &[u8], here: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let plan = read_json(&root,b"heap-plan")?;
+    let order = array_offsets(&plan,std::json::item(&plan,0,0))?;
+    let targets = std::json::item(&plan,0,2);
+    if order.len() != 10 { return fail(b"incomplete heap plan"); }
+    let mut schedule: Vec<u8> = vec_new();
+    let mut generated: Vec<u8> = vec_new();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = string(&plan,order[i])?;
+        add_value(&mut schedule,&name,&plan,field(&plan,targets,&name))?;
+        if equal(&name,b"HeapObserved") || equal(&name,b"HeapFirstData") {
+            let file = concat(&name,b".lean")?;
+            let data = load(&root,&file,201326592)?;
+            add(&mut generated,&name,&data,true)?;
+        }
+    }
+    let parts = ordered_object(&generated)?;
+    let names = member_offsets(&parts,0)?;
+    if names.len() != 2 { return fail(b"missing generated heap source"); }
+    let beginning = ordered_object(&schedule)?;
+    let extra = read_json(&here,b"step_project/prints.json")?;
+    let prints = match disjoint_union(&beginning,&extra) {
+        Some(data) => data, None => { return fail(b"module overlap"); },
+    };
+    let files = std::lean_project::collect(&here,&prints,&parts,201326592)?;
+    save(&root,b"prints",&prints)?;
+    let heap = encoded(&plan,std::json::item(&plan,0,3))?;
+    save(&root,b"heap",&heap)?;
+    Some(files)
+}
+
+fn runner(raw: &[u8], dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let files = checked(&raw)?;
+    let mut list = writer();
+    for i in 0usize..5 {
+        let name = part(b"RetailDecode RetailDelta RetailBytes RetailBackend RetailRunner",i,32)?;
+        let filename = concat(&name,b".lean")?;
+        let source = load(&dir,&filename,1048576)?;
+        let expected = text(&files,&name)?;
+        if !equal(&source,&expected) {
+            let error = concat(b"changed ",&name)?;
+            return fail(&error);
+        }
+        put(&mut list,&name);
+        put(&mut list,b"\n");
+    }
+    finish(list)
+}
+
+fn check_modules(root: &[u8], extra: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let version = if extra { load(&root,b"branch-version",4096)? } else { load(&root,b"version",4096)? };
+    let compiler = std::unicode::trim(&version)?;
+    let base = read_json(&root,b"seed")?;
+    let expected = text(&base,b"version")?;
+    let list = if extra { read_json(&root,b"branch-prints")? } else { read_json(&root,b"prints")? };
+    let modules = if extra { read_json(&root,b"branch-proved")? } else { read_json(&root,b"proved")? };
+    let rows = member_offsets(&modules,0)?;
+    let declarations = member_offsets(&list,0)?;
+    let mut ok = equal(&compiler,&expected) && rows.len() == declarations.len() && rows.len() > 0;
+    let mut total = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i >= declarations.len() ||
+            !std::json_value::same_encoded(&modules,rows[i].key,&list,declarations[i].key) { ok = false; }
+        let goals = array_offsets(&modules,field(&modules,rows[i].value,b"theorems"))?;
+        if goals.len() as u64 > u64::MAX-total { return None; }
+        total += goals.len() as u64;
+    }
+    if !ok {
+        if extra { return fail(b"incomplete Sail qualification"); }
+        return fail(b"incomplete step qualification");
+    }
+    let mut fields: Vec<u8> = vec_new();
+    if !extra { add(&mut fields,b"version",&compiler,true)?; }
+    add(&mut fields,b"modules",&modules,false)?;
+    add_unsigned(&mut fields,b"reports",total)?;
+    let verified = ordered_object(&fields)?;
+    if extra {
+        let branch = read_json(&root,b"branch-report")?;
+        return disjoint_union(&branch,&verified);
+    }
+    Some(verified)
+}
+
+fn publication(root: &[u8], output: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let checked_run = read_json(&root,b"verified")?;
+    let opts = read_json(&root,b"options")?;
+    let mut fields: Vec<u8> = vec_new();
+    let live = field(&opts,0,b"runtime") < opts.len();
+    if live {
+        let model = read_json(&root,b"model")?;
+        add(&mut fields,b"model",&model,false)?;
+        add(&mut fields,b"mode",b"live Sail",true)?;
+    } else {
+        add(&mut fields,b"model",b"null",false)?;
+        add(&mut fields,b"mode",b"archive replay without Sail execution",true)?;
+    }
+    let id = boot()?;
+    add(&mut fields,b"boot",&id,true)?;
+    for j in 0usize..5 {
+        let key = part(b"files controls execution heap counts",j,32)?;
+        let data = read_json(&root,&key)?;
+        add(&mut fields,&key,&data,false)?;
+    }
+    let bytes = load(&root,b"seed",33554432)?;
+    let digest = hex(&bytes);
+    let seed = checked(&bytes)?;
+    let modules = member_offsets(&seed,field(&seed,0,b"modules"))?;
+    add_unsigned(&mut fields,b"seed_modules",modules.len() as u64)?;
+    add_value(&mut fields,b"seed_reports",&seed,field(&seed,0,b"reports"))?;
+    add(&mut fields,b"retail_sha256",&digest,true)?;
+    let mut out = writer();
+    if std::json::is_value(&opts,field(&opts,0,b"correspondence"),b"true") {
+        let data = read_json(&root,b"correspondence")?;
+        add(&mut fields,b"correspondence",&data,false)?;
+        put(&mut out,b"Checked ");
+        number(&mut out,unsigned(&data,field(&data,0,b"ordinary"))?);
+        put(&mut out,b" projected decoder clauses and ");
+        number(&mut out,unsigned(&data,field(&data,0,b"branch_visits"))?);
+        put(&mut out,b" branch occurrences and ");
+        number(&mut out,unsigned(&data,field(&data,field(&data,0,b"entry"),b"steps"))?);
+        put(&mut out,b" caller instructions in ");
+        number(&mut out,unsigned(&data,field(&data,0,b"reports"))?);
+        put(&mut out,b" reports.\n");
+    }
+    let supplemental = ordered_object(&fields)?;
+    let report = disjoint_union(&checked_run,&supplemental)?;
+    let sorted = std::json_order::sorted_ascii(&report)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    let contents = concat(&pretty,b"\n")?;
+    let controls = member_offsets(&report,field(&report,0,b"controls"))?;
+    put(&mut out,b"Checked ");
+    number(&mut out,unsigned(&report,field(&report,field(&report,0,b"execution"),b"steps"))?);
+    put(&mut out,b" instructions, ");
+    number(&mut out,unsigned(&report,field(&report,0,b"reports"))?);
+    put(&mut out,b" additional theorem reports and ");
+    number(&mut out,controls.len() as u64);
+    put(&mut out,b" mutations.\n");
+    let summary = finish(out)?;
+    save(&output,b"report.json",&contents)?;
+    Some(summary)
+}
+
+fn size(file: &[u8]) -> Option<u64> uses fs {
+    let h = os_open(&file,file.len(),0);
+    if h < 0 { return None; }
+    let mut stamp = [0u8;64];
+    let got = os_file_snapshot(h,&mut stamp);
+    let closed = os_close(h);
+    if got != 64 || closed < 0 { return None; }
+    Some(std::little_endian::load64(&stamp,24))
+}
+
+fn numbered(root: &[u8], i: usize, leaf: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let index = digits(i as u64)?;
+    let folder = path(&root,&index)?;
+    path(&folder,&leaf)
+}
+
+fn sizes(archive: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..33 {
+        if i != 0 { put(&mut out,b","); }
+        let pc = numbered(&archive,i,b"pc.bin")?;
+        number(&mut out,size(&pc)?);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn checkpoint(archive: &[u8], i: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let file = numbered(&archive,i,b"out")?;
+    let data = match std::file_snapshot::prefix(&file,4992) {
+        Ok(data) => data, Err(_) => { return None; },
+    };
+    if data.len() != 4992 { return None; }
+    copy(&data[16..4992])
+}
+
+// The packet reader returns one line of (piece, index, length) triples
+// followed by the concatenated raw bytes of only the even pieces.
+fn pieces(root: &[u8], archive: &[u8], checks: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let raw = load(&root,b"slices",4194304)?;
+    let head = column(&raw,0,10)?;
+    let doc = checked(&raw[head.start..head.end])?;
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 17 { return fail(b"wrong caller piece count"); }
+    let mut offset = head.next;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..17 {
+        if i >= rows.len() || offset > raw.len() { return None; }
+        let triple = array_offsets(&doc,rows[i])?;
+        if triple.len() != 3 || unsigned(&doc,triple[0])? != 2*(i as u64) { return None; }
+        let index = unsigned(&doc,triple[1])?;
+        let count = unsigned(&doc,triple[2])?;
+        if count > 131072 || count > (raw.len()-offset) as u64 { return fail(b"incorrect stream coverage"); }
+        let stop = offset + count as usize;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"["); number(&mut out,2*(i as u64)); put(&mut out,b",");
+        number(&mut out,index); put(&mut out,b"]");
+        if checks {
+            if i == 16 {
+                save(&root,b"last",&raw[offset..stop])?;
+                let size = digits(count)?;
+                save(&root,b"last-size",&size)?;
+            }
+        } else {
+            let number = digits(2*(i as u64))?;
+            let dir = path(&root,&number)?;
+            let made = os_mkdir(&dir,dir.len());
+            if made < 0 { return None; }
+            let pos = digits(index)?;
+            save(&dir,b"index",&pos)?;
+            save(&dir,b"packet",&raw[offset..stop])?;
+            let state = checkpoint(&archive,2*i)?;
+            save(&dir,b"closing",&state)?;
+            if i != 0 {
+                let prior = checkpoint(&archive,2*i-1)?;
+                save(&dir,b"opening",&prior)?;
+            }
+        }
+        offset = stop;
+    }
+    if offset != raw.len() || head.next > offset { return fail(b"incorrect stream coverage"); }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    let count = digits((offset-head.next) as u64)?;
+    save(&root,b"piece-bytes",&count)?;
+    Some(data)
+}
+
+fn entry_sources(root: &[u8], here: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut files: Vec<u8> = vec_new();
+    let mut targets: Vec<u8> = vec_new();
+    let source = load(&here,b"SailEntry.lean",1048576)?;
+    add(&mut files,b"SailEntry",&source,true)?;
+    add(&mut targets,b"SailEntry",b"[\"SailEntry\",\"written erase independent\"]",false)?;
+    let mut observations = writer();
+    put(&mut observations,b"[");
+    for i in 0usize..17 {
+        let file = numbered(&root,i*2,b"observed")?;
+        let data = match std::file_snapshot::read(&file,4194304) {
+            Ok(data) => data, Err(_) => { return None; },
+        };
+        let head = column(&data,0,10)?;
+        if head.next >= data.len() { return None; }
+        let mut label = writer();
+        put(&mut label,b"SailPiece");
+        if i < 5 { put(&mut label,b"0"); }
+        number(&mut label,2*(i as u64));
+        let name = finish(label)?;
+        let list = std::template::render_one(b"[\"@0@\",\"schedule observed unobserved controls\"]",&name)?;
+        add(&mut targets,&name,&list,false)?;
+        add(&mut files,&name,&data[head.next..data.len()],true)?;
+        if i > 0 { put(&mut observations,b","); }
+        put(&mut observations,&data[head.start..head.end]);
+    }
+    put(&mut observations,b"]");
+    let extra = ordered_object(&files)?;
+    let prints = ordered_object(&targets)?;
+    save(&root,b"entry-files",&extra)?;
+    save(&root,b"entry-prints",&prints)?;
+    finish(observations)
+}
+
+fn branch(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let inputs = load(&root,b"branch",536870912)?;
+    let data = checked(&inputs)?;
+    let rows = array_offsets(&data,0)?;
+    if rows.len() != 3 { return None; }
+    let files = encoded(&data,rows[0])?;
+    let prints = encoded(&data,rows[1])?;
+    let report = encoded(&data,rows[2])?;
+    let additions = read_json(&root,b"entry-files")?;
+    let names = read_json(&root,b"entry-prints")?;
+    let entries = read_json(&root,b"entry")?;
+    let patch = std::template::render_one(b"{\"entry\":@0@}",&entries)?;
+    let goals = disjoint_union(&prints,&names)?;
+    let info = disjoint_union(&report,&patch)?;
+    save(&root,b"branch-prints",&goals)?;
+    save(&root,b"branch-report",&info)?;
+    disjoint_union(&files,&additions)
+}
+
+fn restore(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 96 { return None; }
+    let mut out = writer();
+    for i in 0usize..96 {
+        if i >= rows.len() { return None; }
+        let v = array_offsets(&doc,rows[i])?;
+        if v.len() != 2 { return None; }
+        let n = unsigned(&doc,v[0])?;
+        let literal = string(&doc,v[1])?;
+        if n > 4861 || literal.len() < 3 || !std::bytes::starts_with(&literal,b"0x") { return None; }
+        let digits = copy(&literal[2..literal.len()])?;
+        if digits.len() > (2*n) as usize { return None; }
+        let pad = std::bytes::repeat(48,(2*n) as usize-digits.len())?;
+        let padded = concat(&pad,&digits)?;
+        let bytes = std::hex::decode_le(&padded)?;
+        put(&mut out,&bytes);
+    }
+    finish(out)
+}
+
+fn instrument(root: &[u8], input: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let span = column(&input,0,0)?;
+    if span.next >= input.len() { return None; }
+    save(&root,b"header",&input[span.start..span.end])?;
+    save(&root,b"runtime",&input[span.next..input.len()])?;
+    copy(b"ok")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"options") { return options(); }
+    if equal(&mode,b"samples") {
+        let mut data = [0u8;8];
+        let ok = std::little_endian::store64(&mut data,0,20069980);
+        if !ok { return None; }
+        return copy(&data);
+    }
+    let root = path_argument(2)?;
+    if equal(&mode,b"model") { return std::file_manifest::tree(&root,4096,4,1073741824); }
+    if equal(&mode,b"instrument") {
+        let raw = read_argument(3,2097152)?;
+        return instrument(&root,&raw);
+    }
+    if equal(&mode,b"damaged") {
+        let raw = read_argument(2,131072)?;
+        return std::hex::decode(&raw);
+    }
+    if equal(&mode,b"restore") {
+        let raw = read_argument(2,131072)?;
+        let doc = checked(&raw)?;
+        return restore(&doc);
+    }
+    if equal(&mode,b"sizes") { return sizes(&root); }
+    if equal(&mode,b"pieces") || equal(&mode,b"last") {
+        let dir = path_argument(3)?;
+        return pieces(&root,&dir,equal(&mode,b"last"));
+    }
+    if equal(&mode,b"entries") {
+        let here = path_argument(3)?;
+        return entry_sources(&root,&here);
+    }
+    if equal(&mode,b"branch") { return branch(&root); }
+    if equal(&mode,b"sites") {
+        let raw = read_argument(2,33554432)?;
+        let data = checked(&raw)?;
+        return encoded(&data,field(&data,0,b"sites"));
+    }
+    if equal(&mode,b"sources") { let dir = path_argument(3)?; return sources(&root,&dir); }
+    if equal(&mode,b"runner") {
+        let data = read_argument(2,536870912)?;
+        let dir = path_argument(3)?;
+        return runner(&data,&dir);
+    }
+    if equal(&mode,b"boot") {
+        let expected = boot()?;
+        match std::file_snapshot::read_verified(&root,50542768,&expected) {
+            Some(_) => { return copy(b"ok"); }, None => { return fail(b"unexpected boot request"); },
+        }
+    }
+    if equal(&mode,b"expected") {
+        let input = read_argument(2,33554432)?;
+        let info = checked(&input)?;
+        let expected = boot()?;
+        let observed = text(&info,b"request_sha256")?;
+        if !equal(&observed,&expected) {
+            return fail(b"different verified boot image");
+        }
+        return text(&info,b"result");
+    }
+    if equal(&mode,b"verified") { return check_modules(&root,false); }
+    if equal(&mode,b"correspondence") { return check_modules(&root,true); }
+    if equal(&mode,b"complete") { let dir = path_argument(3)?; return publication(&root,&dir); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(out) => { print_bytes(&out); 0 }, None => 1, }
+}

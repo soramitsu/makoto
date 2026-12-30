@@ -1,0 +1,513 @@
+// Compare every native clock block with the independent benchmark
+// diagnostics. Only the benchmark computes position-adjusted intervals.
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::json::field;
+use std::json::item;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::same_encoded;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::sorted_keys;
+use std::json_object::checked;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use study_files::table;
+
+fn word(words: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    let span = std::byte_fields::column(&words,n,32)?;
+    if span.start >= span.end || span.end > words.len() { return None; }
+    copy(&words[span.start..span.end])
+}
+
+fn ratio(doc: &[u8], pos: usize) -> Option<u64> uses alloc {
+    let digits = encoded(&doc,pos)?;
+    let bits = std::float_parse::parse(&digits)?;
+    if bits >= 0x7ff0000000000000 { return None; }
+    Some(bits)
+}
+
+fn measurement(rows: &[u8], at: usize, host: &[u8], pos: usize, gate: bool)
+    -> Option<Vec<u8>> uses alloc,io
+{
+    let actual = item(&rows,at,2);
+    let delayed = unsigned(&rows,field(&rows,actual,b"over_twice_cpu"))?;
+    if delayed != unsigned(&host,field(&host,pos,b"over_twice_cpu"))? {
+        eprint_bytes(b"changed delayed-pair count\n");
+        return None;
+    }
+    let mut fields: Vec<u8> = vec_new();
+    add_unsigned(&mut fields,b"over_twice_cpu",delayed)?;
+    for i in 0usize..2usize {
+        let clock = word(b"wall cpu",i)?;
+        let result_at = field(&rows,actual,&clock);
+        let estimate = field(&host,pos,&clock);
+        let computed = ratio(&rows,field(&rows,result_at,b"rust_over_makoto"))?;
+        let pooled = ratio(&host,field(&host,estimate,b"pooled"))?;
+        if computed != pooled { eprint_bytes(b"changed paired median\n"); return None; }
+        if i == 0 && boolean(&rows,field(&rows,result_at,b"passed"))? != gate {
+            eprint_bytes(b"inconsistent elapsed gate\n");
+            return None;
+        }
+        let record = encoded(&rows,result_at)?;
+        let mut limits: Vec<u8> = vec_new();
+        add_value(&mut limits,b"order_adjusted",&host,field(&host,estimate,b"balanced"))?;
+        add_value(&mut limits,b"interval95",&host,field(&host,estimate,b"interval95"))?;
+        let diagnostics = object(&limits)?;
+        let merged = std::json_members::overlay(&record,&diagnostics)?;
+        add(&mut fields,&clock,&merged,false)?;
+    }
+    object(&fields)
+}
+
+fn range(loads: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let groups = member_offsets(&loads,0)?;
+    let mut low = loads.len();
+    let mut high = loads.len();
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let samples = array_offsets(&loads,groups[i].value)?;
+        for j in 0usize..samples.len() {
+            if j >= samples.len() { return None; }
+            let pos = samples[j];
+            let bits = match ratio(&loads,pos) {
+                Some(n) => n, None => { eprint_bytes(b"invalid load\n"); return None; },
+            };
+            if low == loads.len() || bits < ratio(&loads,low)? { low = pos; }
+            if high == loads.len() || bits > ratio(&loads,high)? { high = pos; }
+        }
+    }
+    let a = encoded(&loads,low)?;
+    let b = encoded(&loads,high)?;
+    std::template::render_two(b"[@0@,@1@]",&a,&b)
+}
+
+fn summary(cases: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let values = member_offsets(&cases,0)?;
+    if values.len() == 0 || values.len() > 31 { return None; }
+    let mut total = 0u64;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..values.len() {
+        if i >= values.len() || total > 3720 { return None; }
+        let delayed = unsigned(&cases,field(&cases,values[i].value,b"over_twice_cpu"))?;
+        if delayed > 120 { return None; }
+        total += delayed;
+    }
+    if values.len() > 31 { return None; }
+    add_unsigned(&mut fields,b"cases",values.len() as u64)?;
+    add_unsigned(&mut fields,b"pairs",120*(values.len() as u64))?;
+    add_unsigned(&mut fields,b"over_twice_cpu",total)?;
+    for c in 0usize..2usize {
+        let clock = word(b"wall cpu",c)?;
+        let mut failed: Vec<u8> = vec_new();
+        let mut passed = 0u64;
+        let mut above = 0u64;
+        for i in 0usize..values.len() {
+            if i >= values.len() || passed >= 32 || above >= 32 { return None; }
+            let row = field(&cases,values[i].value,&clock);
+            if boolean(&cases,field(&cases,row,b"passed"))? { passed += 1; }
+            else {
+                let name = string(&cases,values[i].key)?;
+                add(&mut failed,&name,b"true",false)?;
+            }
+            let interval = field(&cases,row,b"interval95");
+            if ratio(&cases,item(&cases,interval,0))? > 0x3ff0000000000000 { above += 1; }
+        }
+        let misses = object(&failed)?;
+        let list = sorted_keys(&misses)?;
+        let mut info: Vec<u8> = vec_new();
+        add_unsigned(&mut info,b"passed",passed)?;
+        add_unsigned(&mut info,b"interval_above_one",above)?;
+        add(&mut info,b"missed",&list,false)?;
+        let stats = object(&info)?;
+        add(&mut fields,&clock,&stats,false)?;
+    }
+    object(&fields)
+}
+
+struct Collection {
+    first: Vec<u8>,
+    second: Vec<u8>,
+    loads: Vec<u8>,
+    next: usize,
+}
+
+fn include(group: &mut Collection, index: usize, label: &[u8], record: &[u8])
+    -> Option<()> uses alloc
+{
+    if group.next >= 156 { return None; }
+    group.next += 1;
+    if index == 0 { add(&mut group.first,&label,&record,false)?; }
+    else if index == 1 { add(&mut group.second,&label,&record,false)?; }
+    else { return None; }
+    Some(())
+}
+
+fn missed(host: &[u8], load: usize, name: &[u8]) -> Option<bool> uses alloc {
+    let names = array_offsets(&host,field(&host,load,b"missed"))?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let label = string(&host,names[i])?;
+        if equal(&name,&label) { return Some(true); }
+    }
+    Some(false)
+}
+
+fn samples(group: &mut Collection, rows: &[u8], indices: &[usize], index: usize,
+           host: &[u8], slug: &[u8], load: usize, stats: usize, chain: bool) -> Option<()> uses alloc,io {
+    add_value(&mut group.loads,&slug,&host,field(&host,load,b"load"))?;
+    let entries = member_offsets(&host,stats)?;
+    let n = if chain { 1usize } else { 7usize };
+    if entries.len() != n { return None; }
+    for i in 0usize..n {
+        if group.next >= indices.len() { return None; }
+        let at = indices[group.next];
+        let label = string(&rows,item(&rows,at,0))?;
+        let mix = word(b"retail balanced payment95 maintenance95 carry mismatch overflow chain",if chain { 7usize } else { i })?;
+        let pos = field(&host,stats,&mix);
+        let gate = if chain { boolean(&host,field(&host,load,b"faster"))? }
+                   else { !missed(&host,load,&mix)? };
+        let score = measurement(&rows,at,&host,pos,gate)?;
+        include(&mut group,index,&label,&score)?;
+    }
+    Some(())
+}
+
+fn holdouts(group: &mut Collection, rows: &[u8], indices: &[usize], index: usize,
+            host: &[u8], name: &[u8], hold: usize, streams: usize) -> Option<()> uses alloc,io {
+    if !same_encoded(&host,field(&host,hold,b"trials_sha256"),&rows,field(&rows,streams,&name)) {
+        eprint_bytes(b"changed holdout clocks\n");
+        return None;
+    }
+    let values = array_offsets(&host,field(&host,hold,b"loads"))?;
+    let mut loads = writer();
+    put(&mut loads,b"[");
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        if i > 0 { put(&mut loads,b","); }
+        std::byte_writer::put_json(&mut loads,&host,item(&host,values[i],0))?;
+    }
+    put(&mut loads,b"]");
+    let data = finish(loads)?;
+    add(&mut group.loads,&name,&data,false)?;
+    let runs = array_offsets(&host,field(&host,hold,b"runs"))?;
+    if runs.len() != 15 { return None; }
+    for i in 0usize..runs.len() {
+        if i >= runs.len() || group.next >= indices.len() { return None; }
+        let at = indices[group.next];
+        let label = string(&rows,item(&rows,at,0))?;
+        let mix = string(&host,field(&host,runs[i],b"mix"))?;
+        let seed = encoded(&host,field(&host,runs[i],b"seed"))?;
+        let expected = std::template::render_two(b"seed-@0@/@1@",&seed,&mix)?;
+        if !equal(&expected,&label) { eprint_bytes(b"wrong holdout seeds\n"); return None; }
+        let gate = boolean(&host,field(&host,runs[i],b"faster"))?;
+        let score = measurement(&rows,at,&host,runs[i],gate)?;
+        include(&mut group,index,&label,&score)?;
+    }
+    Some(())
+}
+
+fn describe(fields: &mut Vec<u8>, group: &Collection, cpu: &[u8], streams: &[u8])
+    -> Option<Vec<u8>> uses alloc,io
+{
+    let loads = std::json_members::ordered_object(&group.loads)?;
+    let bounds = range(&loads)?;
+    add(&mut fields,b"cpu",&cpu,false)?;
+    add(&mut fields,b"loads",&loads,false)?;
+    add(&mut fields,b"load_range",&bounds,false)?;
+    add(&mut fields,b"streams",&streams,false)?;
+    let mut summaries: Vec<u8> = vec_new();
+    let mut reports: Vec<u8> = vec_new();
+    for i in 0usize..2usize {
+        let key = word(b"delta difference",i)?;
+        let batch = if i == 0 { object(&group.first)? } else { object(&group.second)? };
+        if batch.len() > 2 {
+            let totals = summary(&batch)?;
+            add(&mut summaries,&key,&totals,false)?;
+        }
+        add(&mut reports,&key,&batch,false)?;
+    }
+    let totals = object(&summaries)?;
+    add(&mut fields,b"controls",&totals,false)?;
+    object(&reports)
+}
+
+fn slug(key: &[u8], label: &[u8], chain: bool) -> Option<Vec<u8>> uses alloc {
+    if chain { return std::template::render_two(b"@0@/@1@/chain",&key,&label); }
+    std::template::render_two(b"@0@/@1@/slices",&key,&label)
+}
+
+struct Report {
+    summary: Vec<u8>,
+    cases: Vec<u8>,
+}
+
+fn full(root: &[u8], rows: &[u8], host: &[u8], at: usize) -> Option<Report> uses alloc,io,fs {
+    if at > 1 { return None; }
+    let start = table(&root,&host,b"study")?;
+    let indices = array_offsets(&rows,field(&rows,0,b"cases"))?;
+    let streams = item(&rows,field(&rows,0,b"streams"),at);
+    if unsigned(&host,field(&host,start,b"samples"))? != 120 { return None; }
+    let processor = field(&host,start,b"cpu");
+    let cpu = encoded(&host,processor)?;
+    let mut group = Collection { first:vec_new(),second:vec_new(),loads:vec_new(),next:62*at };
+    for i in 0usize..2usize {
+        let key = word(b"delta difference",i)?;
+        let control = field(&host,field(&host,start,b"controls"),&key);
+        for j in 0usize..4usize {
+            let label = word(b"first repeat",j/2)?;
+            let chain = j%2 == 1;
+            let name = slug(&key,&label,chain)?;
+            let source = if chain {
+                field(&host,field(&host,control,b"chain"),b"trials")
+            } else { field(&host,control,b"distribution") };
+            let load = field(&host,source,&label);
+            let stats = field(&host,field(&host,start,b"paired"),&name);
+            samples(&mut group,&rows,&indices,i,&host,&name,load,stats,chain)?;
+        }
+        let tag = concat(b"hold-",&key)?;
+        let held = table(&root,&host,&tag)?;
+        if !same_encoded(&host,field(&host,held,b"cpu"),&host,processor) ||
+            unsigned(&host,field(&host,held,b"samples"))? != 120 {
+            eprint_bytes(b"changed holdout context\n");
+            return None;
+        }
+        holdouts(&mut group,&rows,&indices,i,&host,&tag,held,streams)?;
+    }
+    if group.next != at*62+62 { return None; }
+    let stream_map = encoded(&rows,streams)?;
+    let mut fields: Vec<u8> = vec_new();
+    let cases = describe(&mut fields,&group,&cpu,&stream_map)?;
+    let record = object(&fields)?;
+    Some(Report {summary:record,cases:cases})
+}
+
+// Compare the same named workload and seed across the two full studies.
+fn changes(before: &[u8], after: &[u8], clock: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut wins = 0u64;
+    let mut failed: Vec<u8> = vec_new();
+    let mut newly: Vec<u8> = vec_new();
+    let mut missed: Vec<u8> = vec_new();
+    let cases = member_offsets(&before,0)?;
+    if cases.len() != 31 { return None; }
+    for i in 0usize..cases.len() {
+        if i >= cases.len() || wins > 31 { return None; }
+        let label = string(&before,cases[i].key)?;
+        let a = field(&before,cases[i].value,&clock);
+        let b = field(&after,field(&after,0,&label),&clock);
+        let first = boolean(&before,field(&before,a,b"passed"))?;
+        let second = boolean(&after,field(&after,b,b"passed"))?;
+        if first && second { wins += 1; }
+        else if first { add(&mut missed,&label,b"true",false)?; }
+        else if second { add(&mut newly,&label,b"true",false)?; }
+        else { add(&mut failed,&label,b"true",false)?; }
+    }
+    let failed_both = object(&failed)?;
+    let new_pass = object(&newly)?;
+    let new_miss = object(&missed)?;
+    let a = sorted_keys(&failed_both)?;
+    let b = sorted_keys(&new_pass)?;
+    let c = sorted_keys(&new_miss)?;
+    let mut fields: Vec<u8> = vec_new();
+    add_unsigned(&mut fields,b"passed_both",wins)?;
+    add(&mut fields,b"failed_both",&a,false)?;
+    add(&mut fields,b"new_pass",&b,false)?;
+    add(&mut fields,b"new_miss",&c,false)?;
+    object(&fields)
+}
+
+fn comparison(prior: &Report, repeat: &Report, rows: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if !same_encoded(&prior.summary,field(&prior.summary,0,b"cpu"),&repeat.summary,field(&repeat.summary,0,b"cpu")) {
+        eprint_bytes(b"different processors\n");
+        return None;
+    }
+    let mut differences: Vec<u8> = vec_new();
+    let mut chosen: Vec<u8> = vec_new();
+    for i in 0usize..2usize {
+        let key = word(b"delta difference",i)?;
+        let a = encoded(&prior.cases,field(&prior.cases,0,&key))?;
+        let b = encoded(&repeat.cases,field(&repeat.cases,0,&key))?;
+        let mut clocks: Vec<u8> = vec_new();
+        for j in 0usize..2usize {
+            let clock = word(b"wall cpu",j)?;
+            let diff = changes(&a,&b,&clock)?;
+            add(&mut clocks,&clock,&diff,false)?;
+        }
+        let summary = object(&clocks)?;
+        add(&mut differences,&key,&summary,false)?;
+        if i == 0 {
+            let names = member_offsets(&a,0)?;
+            for j in 0usize..names.len() {
+                if j >= names.len() { return None; }
+                let name = string(&a,names[j].key)?;
+                if ends_with(&name,b"/chain") || ends_with(&name,b"/retail") || ends_with(&name,b"/maintenance95") {
+                    let mut matched: Vec<u8> = vec_new();
+                    add_value(&mut matched,b"previous",&a,names[j].value)?;
+                    add_value(&mut matched,b"campaign",&b,field(&b,0,&name))?;
+                    let pair = object(&matched)?;
+                    add(&mut chosen,&name,&pair,false)?;
+                }
+            }
+        }
+    }
+    let selected = object(&chosen)?;
+    let diff = object(&differences)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"previous",&prior.summary,false)?;
+    add(&mut fields,b"campaign",&repeat.summary,false)?;
+    add(&mut fields,b"changes",&diff,false)?;
+    add(&mut fields,b"matched_cases",&selected,false)?;
+    add_value(&mut fields,b"primary_manifest",&rows,field(&rows,0,b"primary_manifest"))?;
+    let cases = array_offsets(&rows,field(&rows,0,b"cases"))?;
+    let streams = array_offsets(&rows,field(&rows,0,b"streams"))?;
+    if cases.len() != 124 || streams.len() != 2 { return None; }
+    let mut total = 1u64;
+    for i in 0usize..streams.len() {
+        if i >= streams.len() || total > 11 { return None; }
+        let files = member_offsets(&rows,streams[i])?;
+        if files.len() != 10 { return None; }
+        total += files.len() as u64;
+    }
+    if cases.len() != 124 { return None; }
+    add_unsigned(&mut fields,b"streams",total)?;
+    add_unsigned(&mut fields,b"shared_primary_pairs",120)?;
+    add_unsigned(&mut fields,b"comparison_pairs",(cases.len() as u64)*120)?;
+    add_unsigned(&mut fields,b"pairs",(cases.len() as u64)*120+120)?;
+    object(&fields)
+}
+
+// The third campaign is an ordered prefix. Only complete declared
+// stages count towards the number of new pairs.
+fn history(root: &[u8], rows: &[u8]) -> Option<Vec<u8>> uses fs,alloc,io {
+    let path = match std::path::join(&root,b"comparison.json") {
+        Ok(p) => p, Err(_) => { return None; },
+    };
+    let pin = b"a22e9c974ddf4d2d635b73d3ed9b866c43c434b800a91c06c02d8055a691b334";
+    let raw = match std::file_snapshot::read_verified(&path,16777216,&pin) {
+        Some(data) => data,
+        None => { eprint_bytes(b"changed previous comparison\n"); return None; },
+    };
+    let prior = std::json_order::sorted_ascii(&raw)?;
+    let a = field(&prior,0,b"previous");
+    let b = field(&prior,0,b"campaign");
+    let cpu = field(&prior,b,b"cpu");
+    if !same_encoded(&prior,field(&prior,a,b"cpu"),&prior,cpu) {
+        eprint_bytes(b"different processors\n");
+        return None;
+    }
+    let samples = field(&rows,0,b"streams");
+    for i in 0usize..2usize {
+        let record = if i == 0 { a } else { b };
+        if !same_encoded(&prior,field(&prior,record,b"streams"),&rows,item(&rows,samples,i)) {
+            eprint_bytes(b"changed previous clocks\n");
+            return None;
+        }
+    }
+    encoded(&prior,cpu)
+}
+
+fn prefix(previous: &[u8], root: &[u8], rows: &[u8], host: &[u8], plan: &[u8])
+    -> Option<Vec<u8>> uses fs,alloc,io
+{
+    let cpu = history(&previous,&rows)?;
+    let primary = field(&host,0,b"primary");
+    if !boolean(&host,field(&host,primary,b"thread_cpu"))? ||
+       unsigned(&host,field(&host,primary,b"samples"))? != 120 { return None; }
+    let declaration = string(&plan,field(&plan,0,b"declaration"))?;
+    let doc = checked(&declaration)?;
+    let stages = array_offsets(&plan,field(&plan,0,b"stages"))?;
+    let indices = array_offsets(&rows,field(&rows,0,b"cases"))?;
+    let mut group = Collection { first:vec_new(),second:vec_new(),loads:vec_new(),next:124 };
+    let mut expected = 0u64;
+    if stages.len() == 0 || stages.len() > 6 { return None; }
+    for i in 0usize..stages.len() {
+        if i >= stages.len() || expected > 32 { return None; }
+        let key = string(&plan,item(&plan,stages[i],0))?;
+        let index = if equal(&key,b"delta") { 0usize } else { 1usize };
+        let step = string(&plan,item(&plan,stages[i],1))?;
+        let chain = equal(&step,b"chain");
+        expected += if chain { 2u64 } else { 7u64 };
+        for j in 0usize..2usize {
+            let label = word(b"first repeat",j)?;
+            if !chain && !equal(&step,&label) { continue; }
+            let name = slug(&key,&label,chain)?;
+            let record = field(&host,field(&host,0,b"parts"),&name);
+            let data = field(&host,record,b"data");
+            let stats = field(&host,record,b"paired");
+            if !same_encoded(&host,field(&host,record,b"cpu"),&cpu,0) {
+                eprint_bytes(b"different processor\n");
+                return None;
+            }
+            if !chain && (unsigned(&host,field(&host,data,b"samples"))? != 120 ||
+               !same_encoded(&host,field(&host,data,b"platform"),&host,field(&host,primary,b"platform")) ||
+               !same_encoded(&host,field(&host,data,b"versions"),&host,field(&host,primary,b"versions"))) {
+                eprint_bytes(b"different slice environment\n");
+                return None;
+            }
+            samples(&mut group,&rows,&indices,index,&host,&name,data,stats,chain)?;
+        }
+    }
+    if stages.len() == 6 { let full_study = table(&root,&host,b"study")?; }
+    if group.next != indices.len() || expected > 32 || expected+124 != indices.len() as u64 {
+        eprint_bytes(b"incomplete clock blocks\n");
+        return None;
+    }
+    let streams = encoded(&rows,field(&rows,0,b"fresh"))?;
+    let mut fields: Vec<u8> = vec_new();
+    let cases = describe(&mut fields,&group,&cpu,&streams)?;
+    add_value(&mut fields,b"scope",&doc,field(&doc,0,b"scope"))?;
+    add_value(&mut fields,b"primary_manifest",&rows,field(&rows,0,b"primary_manifest"))?;
+    add_value(&mut fields,b"boundaries",&host,field(&host,0,b"boundaries"))?;
+    add(&mut fields,b"complete_campaign",b"false",false)?;
+    add(&mut fields,b"cases",&cases,false)?;
+    if expected > 32 { return None; }
+    add_unsigned(&mut fields,b"new_pairs",expected*120)?;
+    add_unsigned(&mut fields,b"pairs_including_previous",(expected+125)*120)?;
+    object(&fields)
+}
+
+pub fn run(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    let raw = read_argument(2,16777216)?;
+    let rows = checked(&raw)?;
+    if equal(&mode,b"--stats-history") {
+        let previous = path_argument(3)?;
+        return history(&previous,&rows);
+    }
+    let host_data = read_argument(3,67108864)?;
+    let host = checked(&host_data)?;
+    let root = path_argument(4)?;
+    if equal(&mode,b"--stats-single") {
+        let report = full(&root,&rows,&host,0)?;
+        return std::json_text::indented(&report.summary,2);
+    }
+    if equal(&mode,b"--stats-pair") {
+        let next_host = read_argument(5,67108864)?;
+        let other = checked(&next_host)?;
+        let repeat = path_argument(6)?;
+        let prior = full(&root,&rows,&host,0)?;
+        let fresh = full(&repeat,&rows,&other,1)?;
+        let output = comparison(&prior,&fresh,&rows)?;
+        return std::json_text::indented(&output,2);
+    }
+    if equal(&mode,b"--stats-prefix") {
+        let previous = path_argument(5)?;
+        let scope = read_argument(6,1048576)?;
+        let plan = checked(&scope)?;
+        let report = prefix(&previous,&root,&rows,&host,&plan)?;
+        return std::json_text::indented(&report,2);
+    }
+    None
+}

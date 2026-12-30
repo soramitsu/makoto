@@ -1,0 +1,269 @@
+// The external decoder and solver see only fresh snapshots. This driver
+// binds their replies to both builds and the published Core and C inputs.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::ordered_object;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::sha256::hex;
+
+fn fail(text: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn snapshot(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&path,0x20000) {
+        Ok(data) => Some(data), Err(_) => fail(b"bad grouped input"),
+    }
+}
+
+fn source(root: &[u8], original: &[u8], generated: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let digest = hex(&generated);
+    if !equal(&digest,b"c72aab979864ca77757d742c94b8b2e78ddc5f9be32acc59b18bfb97ab4a4c29") {
+        return fail(b"changed grouped source");
+    }
+    let object = b"1e3c0a8aebb40489160e4dd2378d9af81560c05340c88843e95dd9a56ca0e96d";
+    for i in 0usize..4 {
+        let build = if i < 2 { concat(&root,b"/niuepay-vector/")? }
+            else { concat(&root,b"/niuepay-vector-rebuild/")? };
+        let dir = if i%2 == 0 { concat(&build,b"chain")? } else { concat(&build,b"slices")? };
+        let c = snapshot(&dir,b"kernel.c")?;
+        let c_hash = hex(&c);
+        if !equal(&c_hash,&digest) { return fail(b"changed grouped input"); }
+        let obj = snapshot(&dir,b"kernel.o")?;
+        let obj_hash = hex(&obj);
+        if !equal(&obj_hash,&object) { return fail(b"changed grouped input"); }
+    }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"original",&original,false)?;
+    add(&mut fields,b"emitted",b"41930ec098fd8b8d4d531bd22d15e8990cfc7ccc5668a635fe8fd79f7c51e306",true)?;
+    add(&mut fields,b"grouped",&digest,true)?;
+    add(&mut fields,b"object_sha256",&object,true)?;
+    ordered_object(&fields)
+}
+
+fn core(raw: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let tagged = concat(b"makoto.core.v1\0",&raw)?;
+    let tagged_hash = hex(&tagged);
+    if !equal(&tagged_hash,b"1ec79b56f10693b39244fbd30f0a8d396d02d0e4b9c0302f62f265a7e15cd1e4") {
+        return fail(b"changed reconciliation Core");
+    }
+    std::json_order::sorted_utf8(&raw)
+}
+
+// The study catalog is supplied by the checkout, never by the archive.
+fn image_pin(catalog: &[u8], kind: &[u8], index: usize) -> Option<Vec<u8>> uses alloc {
+    if index > 1 || !equal(&kind,b"chain") && !equal(&kind,b"slices") { return None; }
+    let images = field(&catalog,0,b"images");
+    let pair = item(&catalog,images,index);
+    let pin = string(&catalog,field(&catalog,pair,&kind))?;
+    if pin.len() == 64 { Some(pin) } else { None }
+}
+
+fn project(root: &[u8], schedule: &[u8], catalog: &[u8], checked: &[u8],
+           digests: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let checked_hash = hex(&checked);
+    if !equal(&checked_hash,b"4cea55c5f52fe746f2119749b94e9374b111a8708ca8f2c79cd94289cfbb0df0") {
+        return fail(b"different checked Core expressions");
+    }
+    let hashes = array_offsets(&digests,0)?;
+    if hashes.len() != 4 { return None; }
+    let first = read_argument(7,65536)?;
+    if first.len() == 0 { return None; }
+    for i in 0usize..4 {
+        if i >= hashes.len() { return None; }
+        let expected = if i%2 == 0 { image_pin(&catalog,b"chain",i/2)? }
+            else { image_pin(&catalog,b"slices",i/2)? };
+        let actual = string(&digests,hashes[i])?;
+        if !equal(&actual,&expected) { return fail(b"different helper image"); }
+        if i > 0 {
+            let other = read_argument(7+i,65536)?;
+            if !equal(&first,&other) { return fail(b"different linked helper instructions"); }
+        }
+    }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"DeltaChecked",&checked,true)?;
+    add(&mut fields,b"BlockedWords",&first,true)?;
+    let generated = ordered_object(&fields)?;
+    std::lean_project::collect(&root,&schedule,&generated,1048576)
+}
+
+fn link(catalog: &[u8], data: &[u8], image: &[u8], batch: &[u8], scalar: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let rows = array_offsets(&data,0)?;
+    if rows.len() < 6 { return None; }
+    let kind = string(&data,rows[0])?;
+    let index = unsigned(&data,rows[1])?;
+    if index > 1 || rows.len() != 6+index as usize { return fail(b"unknown link"); }
+    let pin = image_pin(&catalog,&kind,index as usize)?;
+    let digest = hex(&image);
+    if !equal(&digest,&pin) { return fail(b"changed grouped image"); }
+    let after = field(&data,rows[5],b"after");
+    let linked = string(&data,field(&data,after,b"image_sha256"))?;
+    let rust = string(&data,field(&data,after,b"rust_sha256"))?;
+    let good = if equal(&kind,b"chain") {
+        equal(&rust,b"8f3aec809a6cbe9f0454a175dae93fc1f0e8af638d24f00248f7881762a1aba8")
+    } else { equal(&rust,b"33e8f46e22dae499a1fcae832635998f09d51731ded88809836bae92f71cf550") };
+    if !equal(&linked,&digest) || !good { return fail(b"wrong comparison"); }
+    if unsigned(&data,rows[4])? != 1088 { return fail(b"incorrect stack depth"); }
+    if batch.len() != 1688 || scalar.len() != 6108 { return None; }
+    unsigned(&data,rows[2])?;
+    unsigned(&data,rows[3])?;
+    let mut hashes: Vec<u8> = vec_new();
+    let batch_hash = hex(&batch);
+    add(&mut hashes,b"batch",&batch_hash,true)?;
+    let scalar_hash = hex(&scalar);
+    add(&mut hashes,b"scalar",&scalar_hash,true)?;
+    let bodies = ordered_object(&hashes)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"image_sha256",&digest,true)?;
+    add(&mut fields,b"kind",&kind,true)?;
+    add(&mut fields,b"hashes",&bodies,false)?;
+    add_value(&mut fields,b"entry",&data,rows[2])?;
+    add_value(&mut fields,b"scalar_entry",&data,rows[3])?;
+    add_value(&mut fields,b"frame",&data,rows[4])?;
+    add_value(&mut fields,b"rust",&data,rows[5])?;
+    if index == 1 {
+        if rows.len() != 7 { return None; }
+        add_value(&mut fields,b"comparison",&data,rows[6])?;
+    }
+    ordered_object(&fields)
+}
+
+fn lean(version: &[u8], modules: &[u8], schedule: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let compiler = std::unicode::trim(&version)?;
+    if compiler.len() == 0 { return None; }
+    let table = std::json_object::index(&modules,0)?;
+    let names = member_offsets(&schedule,0)?;
+    if names.len() != 15 || table.keys.len() != names.len() { return None; }
+    let mut total = 0u64;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&schedule,names[i].key)?;
+        let pos = std::json_object::get(&table,&name)?;
+        let rows = array_offsets(&modules,field(&modules,pos,b"theorems"))?;
+        if total > 65536 || rows.len() > 65536 { return None; }
+        total += rows.len() as u64;
+    }
+    let count = std::decimal::digits(total)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"version",&compiler,true)?;
+    add(&mut fields,b"modules",&modules,false)?;
+    add(&mut fields,b"reports",&count,false)?;
+    ordered_object(&fields)
+}
+
+fn summary(source: &[u8], lean: &[u8], chain: &[u8], slices: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"source",&source,false)?;
+    add_value(&mut fields,b"lean_reports",&lean,field(&lean,0,b"reports"))?;
+    add_value(&mut fields,b"lean",&lean,field(&lean,0,b"version"))?;
+    add(&mut fields,b"chain",&chain,false)?;
+    add(&mut fields,b"slices",&slices,false)?;
+    ordered_object(&fields)
+}
+
+// The chain also has the full retail caller, its ISA audit and execution.
+fn requests(kind: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let chain = equal(&kind,b"chain");
+    if !chain && !equal(&kind,b"slices") { return None; }
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[[\"entry\",\"step\",\"commit\",\"scalar\",\"result\",\"selector\"");
+    if chain { std::byte_writer::put(&mut out,b",\"caller\""); }
+    std::byte_writer::put(&mut out,b"],[\"execution\",\"fields\",\"isa\"");
+    if chain { std::byte_writer::put(&mut out,b",\"caller_isa\",\"retail\",\"fixture\""); }
+    std::byte_writer::put(&mut out,b"]]");
+    std::byte_writer::finish(out)
+}
+
+fn compact(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let data = read_argument(i,16777216)?;
+    let doc = std::json_text::compact(&data)?;
+    if !std::json_object::unique_names(&doc) { return None; }
+    Some(doc)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"core") {
+        let raw = read_argument(2,67108864)?;
+        return core(&raw);
+    }
+    if equal(&mode,b"source") {
+        let root = path_argument(2)?;
+        let original = compact(3)?;
+        let generated = read_argument(4,0x20000)?;
+        return source(&root,&original,&generated);
+    }
+    if equal(&mode,b"project") {
+        let root = path_argument(2)?;
+        let schedule = compact(3)?;
+        let catalog = compact(4)?;
+        let checked = read_argument(5,1048576)?;
+        let digests = compact(6)?;
+        return project(&root,&schedule,&catalog,&checked,&digests);
+    }
+    if equal(&mode,b"link") {
+        let catalog = compact(2)?;
+        let data = compact(3)?;
+        let image = read_argument(4,1048576)?;
+        let batch = read_argument(5,1688)?;
+        let scalar = read_argument(6,6108)?;
+        return link(&catalog,&data,&image,&batch,&scalar);
+    }
+    if equal(&mode,b"requests") {
+        let kind = path_argument(2)?;
+        return requests(&kind);
+    }
+    if equal(&mode,b"lean") {
+        let version = read_argument(2,4096)?;
+        let modules = compact(3)?;
+        let schedule = compact(4)?;
+        return lean(&version,&modules,&schedule);
+    }
+    if equal(&mode,b"summary") {
+        let original = compact(2)?;
+        let proved = compact(3)?;
+        let chain = compact(4)?;
+        let slices = compact(5)?;
+        return summary(&original,&proved,&chain,&slices);
+    }
+    if equal(&mode,b"bind") {
+        let reports = compact(2)?;
+        let first = compact(3)?;
+        let second = compact(4)?;
+        let mut out = std::byte_writer::writer();
+        std::byte_writer::put(&mut out,b"{\"links\":[");
+        std::byte_writer::put(&mut out,&first);
+        std::byte_writer::put(&mut out,b",");
+        std::byte_writer::put(&mut out,&second);
+        std::byte_writer::put(&mut out,b"]}");
+        let links = std::byte_writer::finish(out)?;
+        let joined = std::json_edit::disjoint_union(&links,&reports)?;
+        return std::json_order::sorted_ascii(&joined);
+    }
+    if equal(&mode,b"archive") || equal(&mode,b"display") {
+        let data = compact(2)?;
+        let json = if equal(&mode,b"archive") { std::json_order::sorted_ascii(&data)? }
+            else { std::json_order::compact_ascii(&data)? };
+        let text = std::json_text::indented(&json,2)?;
+        return concat(&text,b"\n");
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(bytes) => { print_bytes(&bytes); 0 }, None => 1, }
+}

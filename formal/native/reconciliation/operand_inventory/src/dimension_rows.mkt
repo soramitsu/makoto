@@ -1,0 +1,212 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::frequency::Entry;
+use std::frequency::record;
+use std::frequency::frequency;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_string::encode;
+use std::source_text::replace_unique;
+use std::source_text::replace_first;
+
+fn runtime_ok(prelude: &[u8], runtime: &[u8]) -> bool {
+    find(&prelude,b"type is_VL('vl : Int) -> Bool = ('vl in {128, 256, 512, 1024, 2048})",0) < prelude.len()
+    && find(&prelude,b"c: \"ediv_int\",\n  coq: \"ZEuclid.div\",\n  lean: \"Int.ediv\"",0) < prelude.len()
+    && find(&prelude,b"overload DIV = {ediv_nat, fdiv_int}",0) < prelude.len()
+    && find(&runtime,b"if (mpz_sgn(op2) >= 0) {\n    mpz_fdiv_q(*rop, op1, op2);",0) < runtime.len()
+    && find(&runtime,b"void mult_int(sail_int *rop, const sail_int op1, const sail_int op2)\n{\n  mpz_mul(*rop, op1, op2);\n}",0) < runtime.len()
+}
+
+fn slot(out: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let kind = string(&d,item(&d,p,0))?;
+    let v = item(&d,p,1);
+    if equal(&kind,b"boolVal") {
+        let value = string(&d,v)?;
+        if count(&d,p)? != 2 || (!equal(&value,b"true") && !equal(&value,b"false")) { return None; }
+        put(&mut out,b".boolVal ");
+        put(&mut out,&value);
+    } else if equal(&kind,b"local_literal") {
+        if count(&d,p)? != 2 { return None; }
+        put(&mut out,b".constant ");
+        number(&mut out,unsigned(&d,v)?);
+        put(&mut out,b" (by decide)");
+    } else {
+        if count(&d,p)? != 3 { return None; }
+        if equal(&kind,b"bits") { put(&mut out,b".bits "); }
+        else if equal(&kind,b"unsigned") { put(&mut out,b".integer false "); }
+        else { return None; }
+        let bit = unsigned(&d,v)?;
+        let width = unsigned(&d,item(&d,p,2))?;
+        if bit >= 32 || width == 0 || width > 32-bit { return None; }
+        put(&mut out,b"\xe2\x9f\xa8");
+        number(&mut out,bit);
+        put(&mut out,b",");
+        number(&mut out,width);
+        put(&mut out,b",by decide,by decide\xe2\x9f\xa9");
+    }
+    Some(())
+}
+
+fn arms(out: &mut Writer, d: &[u8], pos: usize, computed: bool) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,pos)?;
+    if rows.len() != 5 { return None; }
+    for j in 0usize..5usize {
+        if j >= rows.len() || count(&d,rows[j])? != 2 { return None; }
+        if j != 0 { put(&mut out,b","); }
+        let n = unsigned(&d,item(&d,rows[j],0))?;
+        let folded = item(&d,rows[j],1);
+        if n != (128u64 <<% (j as u32)) || computed != is_value(&d,folded,b"null") { return None; }
+        put(&mut out,b"\xe2\x9f\xa8");
+        number(&mut out,n);
+        if computed { put(&mut out,b",none"); }
+        else { put(&mut out,b",some "); number(&mut out,unsigned(&d,folded)?); }
+        put(&mut out,b"\xe2\x9f\xa9");
+    }
+    Some(())
+}
+
+fn histogram(out: &mut Writer, entries: &[Entry]) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let key = encode(&entries[i].key)?;
+        put(&mut out,&key);
+        put(&mut out,b":");
+        number(&mut out,entries[i].count);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn table(d: &[u8], template: &[u8], prelude: &[u8], runtime: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || template.len() == 0 || !runtime_ok(&prelude,&runtime) { return None; }
+    let rows = member_offsets(&d,0)?;
+    if rows.len() != 39 { return None; }
+    let mut targets = pool();
+    let mut lengths: Vec<Entry> = vec_new();
+    let mut features: Vec<Entry> = vec_new();
+    let mut sizes: Vec<Entry> = vec_new();
+    let mut modes: Vec<Entry> = vec_new();
+    let mut statements = 0u64;
+    let mut definitions = writer();
+    for i in 0usize..39usize {
+        if i >= rows.len() { return None; }
+        let p = rows[i].value;
+        let target = field(&d,p,b"target");
+        let callee = string(&d,target)?;
+        let serial = intern(&mut targets,&callee)?;
+        if serial != i { return None; }
+        let feature = string(&d,field(&d,p,b"feature"))?;
+        let length = string(&d,field(&d,p,b"length"))?;
+        if !equal(&length,b"VL") && !equal(&length,b"SVL") { return None; }
+        let size = unsigned(&d,field(&d,p,b"size"))?;
+        let digits = std::decimal::digits(size)?;
+        let size_slot = field(&d,p,b"size_slot");
+        let computed = !is_value(&d,size_slot,b"null");
+        let tail = array_offsets(&d,field(&d,p,b"tail"))?;
+        if computed {
+            let index = unsigned(&d,size_slot)? as usize;
+            if index < 2 || index-2 >= tail.len() { return None; }
+            let operand = tail[index-2];
+            if !is_value(&d,item(&d,operand,0),b"\"local_literal\"")
+                || unsigned(&d,item(&d,operand,1))? != size { return None; }
+            std::frequency::add(&mut modes,b"computed",5)?;
+        } else {
+            std::frequency::add(&mut modes,b"folded",5)?;
+        }
+        record(&mut features,&feature)?;
+        record(&mut lengths,&length)?;
+        record(&mut sizes,&digits)?;
+        let ops = unsigned(&d,field(&d,p,b"instructions"))?;
+        if ops > 11132 || statements > 11132 { return None; }
+        statements = statements+ops;
+        if i != 0 { put(&mut definitions,b",\n"); }
+        put(&mut definitions,b"  \xe2\x9f\xa8");
+        put_json(&mut definitions,&d,rows[i].key)?;
+        put(&mut definitions,b",\"Current");
+        put(&mut definitions,&length);
+        put(&mut definitions,b"_read\",");
+        put_json(&mut definitions,&d,field(&d,p,b"feature"))?;
+        put(&mut definitions,b",");
+        put_json(&mut definitions,&d,target)?;
+        put(&mut definitions,b",");
+        put(&mut definitions,&digits);
+        put(&mut definitions,b",[");
+        arms(&mut definitions,&d,field(&d,p,b"arms"),computed)?;
+        put(&mut definitions,b"],[");
+        for j in 0usize..tail.len() {
+            if j >= tail.len() { return None; }
+            if j > 0 { put(&mut definitions,b","); }
+            slot(&mut definitions,&d,tail[j])?;
+        }
+        put(&mut definitions,b"]\xe2\x9f\xa9");
+    }
+    if frequency(&modes,b"computed") != 165 || frequency(&modes,b"folded") != 30
+        || statements != 11132 { return None; }
+    let body = finish(definitions)?;
+    let lean = replace_unique(&template,b"@ROWS@",&body)?;
+    let mut out = writer();
+    put(&mut out,b"{\"decoders\":");
+    number(&mut out,rows.len() as u64);
+    put(&mut out,b",\"statements\":");
+    number(&mut out,statements);
+    put(&mut out,b",\"counts\":");
+    histogram(&mut out,&modes)?;
+    put(&mut out,b",\"lengths\":");
+    histogram(&mut out,&lengths)?;
+    put(&mut out,b",\"features\":");
+    histogram(&mut out,&features)?;
+    put(&mut out,b",\"sizes\":");
+    histogram(&mut out,&sizes)?;
+    put(&mut out,b"}\n");
+    put(&mut out,&lean);
+    finish(out)
+}
+
+pub fn edits(examples: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    if examples.len() == 0 || plan.len() == 0 { return None; }
+    let edits = array_offsets(&plan,0)?;
+    if edits.len() != 20 { return None; }
+    let mut out = writer();
+    let mut names = pool();
+    put(&mut out,b"[");
+    for i in 0usize..edits.len() {
+        if i >= edits.len() || count(&plan,edits[i])? != 4 { return None; }
+        let row = edits[i];
+        let title = string(&plan,item(&plan,row,0))?;
+        let index = intern(&mut names,&title)?;
+        if index != i { return None; }
+        let kind = string(&plan,item(&plan,row,1))?;
+        let original = string(&examples,field(&examples,0,&kind))?;
+        let before = string(&plan,item(&plan,row,2))?;
+        let after = string(&plan,item(&plan,row,3))?;
+        if equal(&before,&after) { return None; }
+        let changed = replace_first(&original,&before,&after)?;
+        let quoted = encode(&changed)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&plan,item(&plan,row,0))?;
+        put(&mut out,b",");
+        put_json(&mut out,&plan,item(&plan,row,1))?;
+        put(&mut out,b",");
+        put(&mut out,&quoted);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}

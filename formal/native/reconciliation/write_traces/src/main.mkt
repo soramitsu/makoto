@@ -1,6 +1,22 @@
+mod bindings;
+mod consumers;
 mod ranges;
 mod project;
 use project::project;
+use std::bytes::find;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::bytes::occurrences;
+use std::byte_fields::split_ranges;
+use std::byte_fields::trim_ascii;
+use std::byte_fields::identifier;
+use std::byte_writer::put_json;
+use std::source_text::replace_all;
+use std::source_text::replace_first;
+use std::source_text::find_last;
+use std::source_text::unique_declaration;
+use std::decimal::parse_u64;
 // Projections use compact, ASCII-escaped JSON from the independent Sail and
 // C readers. Equal subexpressions share a name in first postorder occurrence.
 use std::byte_pool::Pool;
@@ -560,9 +576,158 @@ fn selectors(d: &[u8]) -> Option<Vec<u8>> uses alloc {
     finish(ids)
 }
 
+// Keep Sail enum order as the source of ordinal values. The emitted C
+// declaration must have exactly that order including name escaping.
+fn constraints(source: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let head = b"enum Constraint = {";
+    let at = find(&source,&head,0);
+    if at >= source.len() || head.len() >= source.len()-at || occurrences(&source,&head) != 1 {
+        return None;
+    }
+    let start = at+head.len();
+    let stop = find(&source,b"}",start);
+    if start >= stop || stop >= source.len() { return None; }
+    let names = copy(&source[start..stop])?;
+    let items = split_ranges(&names,b",")?;
+    let mut keys = pool();
+    let mut out = writer();
+    let mut target = writer();
+    put(&mut out,b"[");
+    put(&mut target,b"enum zConstraint { ");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let lo = items[i].start;
+        let hi = items[i].end;
+        if lo >= hi || hi > names.len() { return None; }
+        let part = copy(&names[lo..hi])?;
+        let key = trim_ascii(&part);
+        if key.start >= key.end || key.end > part.len() { return None; }
+        let name = copy(&part[key.start..key.end])?;
+        let token = identifier(&name,0)?;
+        let index = intern(&mut keys,&name)?;
+        if token.start != 0 || token.end != name.len() || !starts_with(&name,b"Constraint_") ||
+           i != index { return None; }
+        if i > 0 { put(&mut out,b","); put(&mut target,b", "); }
+        let escaped = replace_all(&name,b"z",b"zz")?;
+        put(&mut target,b"z");
+        put(&mut target,&escaped);
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\"");
+    }
+    put(&mut target,b" };");
+    let decl = finish(target)?;
+    if items.len() == 0 || find(&model,&decl,0) >= model.len() { return None; }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn defaults(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    let mut out = writer();
+    let mut names = pool();
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || count(&d,rows[i])? != 3 { return None; }
+        let row = rows[i];
+        let key = string(&d,item(&d,row,0))?;
+        let body = string(&d,item(&d,row,1))?;
+        let tag = string(&d,item(&d,row,2))?;
+        let index = intern(&mut names,&key)?;
+        if i != index || !starts_with(&tag,b"z") { return None; }
+        let assignment = find(&body,b" = z",0);
+        if assignment >= body.len() { return None; }
+        let start = find_last(&body[0..assignment],b"zcbz3");
+        if start >= assignment || assignment-start <= 5 { return None; }
+        parse_u64(&body[start+5..assignment])?;
+        let dest = copy(&body[start..assignment])?;
+        let prefix = concat(&dest,b" = ")?;
+        let right = concat(&tag,b";")?;
+        let write = concat(&prefix,&right)?;
+        let ret = find(&body,b"return ",0);
+        let value = concat(&dest,b";")?;
+        if occurrences(&body,&prefix) != 1 || find(&body,&write,0) != start ||
+           ret <= assignment || ret >= body.len() || body.len()-ret < 7 ||
+           !starts_with(&body[ret+7..body.len()],&value) { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&d,item(&d,row,0))?;
+        put(&mut out,b":");
+        put_json(&mut out,&d,item(&d,row,2))?;
+    }
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn edit(out: &mut Writer, label: &[u8], source: bool, original: &[u8], changed: &[u8])
+    -> Option<()> uses alloc {
+    if equal(&original,&changed) { return None; }
+    put(&mut out,b"[\"");
+    put(&mut out,&label);
+    if source { put(&mut out,b"\",0,"); } else { put(&mut out,b"\",1,"); }
+    let text = encode(&changed)?;
+    put(&mut out,&text);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn control_edits(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if count(&d,0)? != 2 { return None; }
+    let s = string(&d,item(&d,0,0))?;
+    let c = string(&d,item(&d,0,1))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let source = replace_all(&s,b"if o1 == 0b1",b"if o1 == 0b0")?;
+    edit(&mut out,b"source test",true,&s,&source)?;
+    put(&mut out,b",");
+    let target = replace_all(&c,b"zo1 == UINT64_C(0b1)",b"zo1 == UINT64_C(0b0)")?;
+    edit(&mut out,b"emitted test",false,&c,&target)?;
+    put(&mut out,b",");
+    if find(&s,b"@SWAP@",0) < s.len() { return None; }
+    let a = replace_all(&s,b"ReduceOp_FMINNUM",b"@SWAP@")?;
+    let b = replace_all(&a,b"ReduceOp_FMAXNUM",b"ReduceOp_FMINNUM")?;
+    let swap = replace_all(&b,b"@SWAP@",b"ReduceOp_FMAXNUM")?;
+    edit(&mut out,b"source alternatives",true,&s,&swap)?;
+    put(&mut out,b",");
+    let value = replace_all(&c,b"zReduceOp_FMINNUM",b"zReduceOp_FMAXNUM")?;
+    edit(&mut out,b"emitted assignment",false,&c,&value)?;
+    put(&mut out,b",");
+    let head = b"goto finish_match_";
+    let start = find(&c,&head,0);
+    if start >= c.len() || head.len() >= c.len()-start { return None; }
+    let stop = find(&c,b";",start);
+    if stop <= start+head.len() || stop >= c.len() { return None; }
+    parse_u64(&c[start+head.len()..stop])?;
+    let exit = replace_first(&c,&c[start..stop+1],b"goto end_block_exception_0;")?;
+    edit(&mut out,b"match exit",false,&c,&exit)?;
+    put(&mut out,b",");
+    let jump = replace_all(&c,b"if (have_exception)",b"if (have_exception) goto other;")?;
+    edit(&mut out,b"unmatched transfer",false,&c,&jump)?;
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
     let input = read_argument(2, 128*1024*1024)?;
+    if equal(&mode,b"constraints") {
+        let model = read_argument(3,512*1024*1024)?;
+        return constraints(&input,&model);
+    }
+    if equal(&mode,b"feature") {
+        let declaration = unique_declaration(&input,b"function HaveFP16Ext",false)?;
+        if !equal(&declaration,b"function HaveFP16Ext() = true") { return None; }
+        return copy(b"ok\n");
+    }
+    if equal(&mode,b"runtime") {
+        let zeros = b"void UNDEFINED(lbits)(lbits *rop, const sail_int len)\n{\n  zeros(rop, len);\n}";
+        if find(&input,&zeros,0) >= input.len() { return None; }
+        return copy(b"ok\n");
+    }
     let d = compact(&input)?;
+    if equal(&mode,b"inventory") { return bindings::inventory(&d); }
+    if equal(&mode,b"defaults") { return defaults(&d); }
+    if equal(&mode,b"edits") { return control_edits(&d); }
+    if equal(&mode,b"consumers") { return consumers::uses_of(&d); }
+    if equal(&mode,b"prefixes") { return consumers::prefixes(&d); }
     if equal(&mode, b"project") { return project(&d, false); }
     if equal(&mode, b"contracts") { return project(&d, true); }
     if equal(&mode, b"terms") { return terms(&d); }

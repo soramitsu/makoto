@@ -1,0 +1,540 @@
+// Reconstruct the operands from the named fields of the first matching
+// Sail clause. Consume even constant selectors. Reject both missing fields
+// and unconsumed fields. No Capstone output enters this translation.
+use std::json_object::Index;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer128;
+use std::byte_writer::finish;
+use std::bytes::copy;
+
+fn read(doc: &[u8], t: &mut Index, key: &[u8], upper: u64) -> Option<u64>
+    ensures match result { Some(n) => n <= upper, None => true, }
+{
+    let pos = std::json_object::take(&mut t,&key)?;
+    let n = std::json_value::unsigned(&doc,pos)?;
+    if n > upper { return None; }
+    Some(n)
+}
+
+fn fixed(doc: &[u8], t: &mut Index, key: &[u8], expected: u64) -> Option<()> {
+    let value = read(&doc,&mut t,&key,expected)?;
+    if value != expected { return None; }
+    Some(())
+}
+
+fn choice(test: bool, yes: &[u8], no: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if test { return copy(&yes); }
+    copy(&no)
+}
+
+fn register(kind: &[u8], index: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"\"");
+    put(&mut out,&kind);
+    number(&mut out,index);
+    put(&mut out,b"\"");
+    finish(out)
+}
+
+fn general(index: u64, sf: u64, stack: bool) -> Option<Vec<u8>> uses alloc {
+    if index != 31 {
+        if sf == 0 { return register(b"w",index); }
+        return register(b"x",index);
+    }
+    if stack { return choice(sf == 1,b"\"sp\"",b"\"wsp\""); }
+    choice(sf == 1,b"\"xzr\"",b"\"wzr\"")
+}
+
+fn immediate(value: i128, shift: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[\"imm\",");
+    integer128(&mut out,value);
+    put(&mut out,b",");
+    number(&mut out,shift);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn vector(index: u64, bits: u64, q: u64, lane: i128) -> Option<Vec<u8>> uses alloc {
+    if bits == 0 || bits > 64 { return None; }
+    let count = if lane >= 0 { 1u64 } else if q == 1 { 128/bits } else { 64/bits };
+    let mut out = writer();
+    put(&mut out,b"[\"vec\",\"v");
+    number(&mut out,index);
+    put(&mut out,b"\",");
+    number(&mut out,count);
+    put(&mut out,b",");
+    number(&mut out,bits);
+    put(&mut out,b",");
+    integer128(&mut out,lane);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn memory(rn: u64, rm: u64, displacement: i128, scale: u64) -> Option<Vec<u8>> uses alloc {
+    let base = general(rn,1,true)?;
+    let mut out = writer();
+    put(&mut out,b"[\"mem\",");
+    put(&mut out,&base);
+    put(&mut out,b",");
+    if rm == 32 { put(&mut out,b"null"); }
+    else {
+        let index = general(rm,1,false)?;
+        put(&mut out,&index);
+    }
+    put(&mut out,b",");
+    integer128(&mut out,displacement);
+    put(&mut out,b",");
+    number(&mut out,scale);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Bit 0 updates flags, bit 1 writes back and bit 2 is post-indexed.
+// A zero condition denotes no condition. Otherwise use ARM condition + 1.
+fn ins(name: &[u8], args: &[Vec<u8>], mode: u64, cc: u64) -> Option<Vec<u8>> uses alloc {
+    if cc != 0 && cc != 1 && cc != 2 && cc != 3 && cc != 4 && cc != 9 && cc != 10 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",[");
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&args[i]);
+    }
+    put(&mut out,b"],");
+    number(&mut out,mode);
+    put(&mut out,b",");
+    number(&mut out,cc);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn branch(doc: &[u8], t: &mut Index, tag: u64, pc: u64) -> Option<Vec<u8>> uses alloc {
+    if tag == 94 {
+        fixed(&doc,&mut t,b"Rm",0)?;
+        fixed(&doc,&mut t,b"Rn",30)?;
+        fixed(&doc,&mut t,b"M",0)?;
+        fixed(&doc,&mut t,b"A",0)?;
+        fixed(&doc,&mut t,b"op",2)?;
+        fixed(&doc,&mut t,b"Z",0)?;
+        let empty: Vec<Vec<u8>> = vec_new();
+        return ins(b"ret",&empty,0,0);
+    }
+    if tag == 67 || tag == 68 {
+        fixed(&doc,&mut t,b"op",tag-67)?;
+        let imm26 = read(&doc,&mut t,b"imm26",67108863)?;
+        let dest = std::bit_fields::relative(pc,imm26,26,2)?;
+        let name = choice(tag == 68,b"bl",b"b")?;
+        let args = [immediate(dest as i128,0)?];
+        return ins(&name,&args,0,0);
+    }
+    if tag == 1009 || tag == 1010 {
+        fixed(&doc,&mut t,b"op",1010-tag)?;
+        let b5 = read(&doc,&mut t,b"b5",1)?;
+        let b40 = read(&doc,&mut t,b"b40",31)?;
+        let rt = read(&doc,&mut t,b"Rt",31)?;
+        let imm14 = read(&doc,&mut t,b"imm14",16383)?;
+        let dest = std::bit_fields::relative(pc,imm14,14,2)?;
+        let name = choice(tag == 1009,b"tbnz",b"tbz")?;
+        let args = [general(rt,b5,false)?,immediate((b5*32+b40) as i128,0)?,immediate(dest as i128,0)?];
+        return ins(&name,&args,0,0);
+    }
+    let imm19 = read(&doc,&mut t,b"imm19",524287)?;
+    let dest = std::bit_fields::relative(pc,imm19,19,2)?;
+    if tag == 69 {
+        let cond = read(&doc,&mut t,b"cond",15)?;
+        let name = match cond {
+            0 => copy(b"b.eq")?, 1 => copy(b"b.ne")?, 2 => copy(b"b.hs")?,
+            3 => copy(b"b.lo")?, 8 => copy(b"b.hi")?, 9 => copy(b"b.ls")?,
+            _ => { return None; },
+        };
+        let args = [immediate(dest as i128,0)?];
+        return ins(&name,&args,0,cond+1);
+    }
+    if tag != 117 && tag != 118 { return None; }
+    fixed(&doc,&mut t,b"op",118-tag)?;
+    let sf = read(&doc,&mut t,b"sf",1)?;
+    let rt = read(&doc,&mut t,b"Rt",31)?;
+    let name = choice(tag == 117,b"cbnz",b"cbz")?;
+    let args = [general(rt,sf,false)?,immediate(dest as i128,0)?];
+    ins(&name,&args,0,0)
+}
+
+fn add_sub(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
+    let flag = tag == 7 || tag == 9 || tag == 15 || tag == 17 || tag == 19 || tag == 21;
+    let subtract = tag == 9 || tag == 16 || tag == 17 || tag == 20 || tag == 21;
+    let mode = if flag { 1u64 } else { 0u64 };
+    let sub = if subtract { 1u64 } else { 0u64 };
+    fixed(&doc,&mut t,b"S",mode)?;
+    fixed(&doc,&mut t,b"op",sub)?;
+    let sf = read(&doc,&mut t,b"sf",1)?;
+    let rd = read(&doc,&mut t,b"Rd",31)?;
+    let rn = read(&doc,&mut t,b"Rn",31)?;
+    let constant = tag >= 18;
+    let dst = general(rd,sf,constant && !flag)?;
+    let left = general(rn,sf,constant)?;
+    if tag == 6 || tag == 7 || tag == 9 {
+        let rm = read(&doc,&mut t,b"Rm",31)?;
+        let name = if tag == 6 { copy(b"adc")? } else { choice(tag == 7,b"adcs",b"sbcs")? };
+        let args = [dst,left,general(rm,sf,false)?];
+        return ins(&name,&args,mode,0);
+    }
+    if tag < 14 || tag > 21 { return None; }
+    let right = if constant {
+        let imm12 = read(&doc,&mut t,b"imm12",4095)?;
+        let sh = read(&doc,&mut t,b"sh",1)?;
+        immediate(imm12 as i128,12*sh)?
+    } else {
+        fixed(&doc,&mut t,b"imm6",0)?;
+        fixed(&doc,&mut t,b"shift",0)?;
+        let rm = read(&doc,&mut t,b"Rm",31)?;
+        general(rm,sf,false)?
+    };
+    if flag && rd == 31 {
+        let name = choice(subtract,b"cmp",b"cmn")?;
+        let args = [left,right];
+        return ins(&name,&args,1,0);
+    }
+    let name = if flag { choice(subtract,b"subs",b"adds")? } else { choice(subtract,b"sub",b"add")? };
+    let args = [dst,left,right];
+    ins(&name,&args,mode,0)
+}
+
+fn scalar(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
+    let sf = read(&doc,&mut t,b"sf",1)?;
+    if tag == 698 {
+        fixed(&doc,&mut t,b"hw",0)?;
+        fixed(&doc,&mut t,b"opc",2)?;
+        let rd = read(&doc,&mut t,b"Rd",31)?;
+        let imm16 = read(&doc,&mut t,b"imm16",65535)?;
+        let args = [general(rd,sf,false)?,immediate(imm16 as i128,0)?];
+        return ins(b"mov",&args,0,0);
+    }
+    let rn = read(&doc,&mut t,b"Rn",31)?;
+    let left = general(rn,sf,false)?;
+    if tag == 120 || tag == 122 {
+        fixed(&doc,&mut t,b"op",1)?;
+        let right = if tag == 122 {
+            let imm5 = read(&doc,&mut t,b"imm5",31)?;
+            immediate(imm5 as i128,0)?
+        } else {
+            let rm = read(&doc,&mut t,b"Rm",31)?;
+            general(rm,sf,false)?
+        };
+        let nzcv = read(&doc,&mut t,b"nzcv",15)?;
+        let cond = read(&doc,&mut t,b"cond",15)?;
+        let args = [left,right,immediate(nzcv as i128,0)?];
+        return ins(b"ccmp",&args,1,cond+1);
+    }
+    let rd = read(&doc,&mut t,b"Rd",31)?;
+    let dst = general(rd,sf,false)?;
+    if tag == 40 || tag == 41 {
+        let opc = if tag == 40 { 0u64 } else { 3u64 };
+        fixed(&doc,&mut t,b"opc",opc)?;
+        let n = read(&doc,&mut t,b"N",1)?;
+        let immr = read(&doc,&mut t,b"immr",63)?;
+        let imms = read(&doc,&mut t,b"imms",63)?;
+        let fields = (sf <<% 31) | (n <<% 22) | (immr <<% 16) | (imms <<% 10);
+        if fields > 0xffffffff { return None; }
+        let mask = std::arm64_encoding::logical_mask(fields as u32)?;
+        let last = immediate(mask as i128,0)?;
+        if tag == 41 {
+            if rd != 31 { return None; }
+            let args = [left,last];
+            return ins(b"tst",&args,1,0);
+        }
+        let args = [dst,left,last];
+        return ins(b"and",&args,0,0);
+    }
+    if tag == 78 {
+        if sf != 1 { return None; }
+        fixed(&doc,&mut t,b"N",1)?;
+        fixed(&doc,&mut t,b"opc",2)?;
+        let immr = read(&doc,&mut t,b"immr",63)?;
+        let imms = read(&doc,&mut t,b"imms",63)?;
+        if imms != 63 && imms+1 != immr { return None; }
+        let name = choice(imms == 63,b"lsr",b"lsl")?;
+        let amount = if imms == 63 { immr } else { 64-immr };
+        let args = [dst,left,immediate(amount as i128,0)?];
+        return ins(&name,&args,0,0);
+    }
+    let rm = read(&doc,&mut t,b"Rm",31)?;
+    let right = general(rm,sf,false)?;
+    if tag == 54 || tag == 55 {
+        fixed(&doc,&mut t,b"N",55-tag)?;
+        fixed(&doc,&mut t,b"shift",0)?;
+        fixed(&doc,&mut t,b"imm6",0)?;
+        fixed(&doc,&mut t,b"opc",1)?;
+        if rn == 31 {
+            let name = choice(tag == 54,b"mvn",b"mov")?;
+            let args = [dst,right];
+            return ins(&name,&args,0,0);
+        }
+        if tag != 55 { return None; }
+        let args = [dst,left,right];
+        return ins(b"orr",&args,0,0);
+    }
+    if tag == 187 || tag == 188 {
+        fixed(&doc,&mut t,b"op",0)?;
+        fixed(&doc,&mut t,b"o2",tag-187)?;
+        let cond = read(&doc,&mut t,b"cond",15)?;
+        if tag == 188 && rn == rm {
+            let inverse = cond^1;
+            if inverse > 15 { return None; }
+            if rn == 31 {
+                let args = [dst];
+                return ins(b"cset",&args,0,inverse+1);
+            }
+            let args = [dst,left];
+            return ins(b"cinc",&args,0,inverse+1);
+        }
+        let name = choice(tag == 188,b"csinc",b"csel")?;
+        let args = [dst,left,right];
+        return ins(&name,&args,0,cond+1);
+    }
+    if tag == 691 {
+        fixed(&doc,&mut t,b"o0",1)?;
+        let ra = read(&doc,&mut t,b"Ra",31)?;
+        let args = [dst,left,right,general(ra,sf,false)?];
+        return ins(b"msub",&args,0,0);
+    }
+    if tag != 782 { return None; }
+    fixed(&doc,&mut t,b"o1",0)?;
+    let args = [dst,left,right];
+    ins(b"udiv",&args,0,0)
+}
+
+fn transfer(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
+    let rt = read(&doc,&mut t,b"Rt",31)?;
+    let rn = read(&doc,&mut t,b"Rn",31)?;
+    if tag == 485 {
+        fixed(&doc,&mut t,b"size",0)?;
+        fixed(&doc,&mut t,b"S",0)?;
+        fixed(&doc,&mut t,b"opcode",6)?;
+        fixed(&doc,&mut t,b"Rm",31)?;
+        fixed(&doc,&mut t,b"R",0)?;
+        fixed(&doc,&mut t,b"L",1)?;
+        fixed(&doc,&mut t,b"Q",1)?;
+        let args = [vector(rt,8,1,-1)?,memory(rn,32,0,0)?,immediate(1,0)?];
+        return ins(b"ld1r",&args,6,0);
+    }
+    if tag == 603 || tag == 605 || tag == 607 || tag == 608 || tag == 611 || tag == 617 {
+        let load = tag == 603 || tag == 605 || tag == 611;
+        let selector = if load { 1u64 } else { 0u64 };
+        fixed(&doc,&mut t,b"L",selector)?;
+        let opc = read(&doc,&mut t,b"opc",3)?;
+        let rt2 = read(&doc,&mut t,b"Rt2",31)?;
+        let imm7 = read(&doc,&mut t,b"imm7",127)?;
+        let integer = tag == 611 || tag == 617;
+        if (integer && opc != 2) || (opc != 1 && opc != 2) { return None; }
+        let prefix = choice(opc == 1,b"d",b"q")?;
+        let first = if integer { general(rt,1,false)? } else { register(&prefix,rt)? };
+        let next = if integer { general(rt2,1,false)? } else { register(&prefix,rt2)? };
+        let offset = std::bit_fields::sign_extend(imm7,7)?;
+        let scale = if integer || opc == 1 { 8i128 } else { 16i128 };
+        let step = scale*(offset as i128);
+        if tag == 603 {
+            let args = [first,next,memory(rn,32,0,0)?,immediate(step,0)?];
+            return ins(b"ldp",&args,6,0);
+        }
+        let name = choice(load,b"ldp",b"stp")?;
+        let args = [first,next,memory(rn,32,step,0)?];
+        return ins(&name,&args,if tag == 607 { 2 } else { 0 },0);
+    }
+    if tag == 655 || tag == 656 || tag == 665 {
+        let size = if tag == 656 { 0u64 } else { 3u64 };
+        fixed(&doc,&mut t,b"size",size)?;
+        fixed(&doc,&mut t,b"option_name",3)?;
+        fixed(&doc,&mut t,b"opc",1)?;
+        let rm = read(&doc,&mut t,b"Rm",31)?;
+        let s = read(&doc,&mut t,b"S",1)?;
+        if s != 0 && tag == 656 { return None; }
+        let first = if tag == 665 { register(b"d",rt)? }
+            else { general(rt,if tag == 656 { 0 } else { 1 },false)? };
+        let name = choice(tag == 656,b"ldrb",b"ldr")?;
+        let args = [first,memory(rn,rm,0,3*s)?];
+        return ins(&name,&args,0,0);
+    }
+    if tag == 678 {
+        fixed(&doc,&mut t,b"size",0)?;
+        fixed(&doc,&mut t,b"opc",3)?;
+        let imm9 = read(&doc,&mut t,b"imm9",511)?;
+        let offset = std::bit_fields::sign_extend(imm9,9)?;
+        let args = [register(b"q",rt)?,memory(rn,32,offset as i128,0)?];
+        return ins(b"ldur",&args,0,0);
+    }
+    if tag != 620 && tag != 623 && tag != 630 && tag != 648 { return None; }
+    let simd = tag == 620 || tag == 623;
+    let load = tag == 620 || tag == 630;
+    let size = if simd { 0u64 } else { 3u64 };
+    let opc = if simd { 2u64 } else { 0u64 };
+    let selected = opc + if load { 1u64 } else { 0u64 };
+    fixed(&doc,&mut t,b"size",size)?;
+    fixed(&doc,&mut t,b"opc",selected)?;
+    let imm12 = read(&doc,&mut t,b"imm12",4095)?;
+    let first = if simd { register(b"q",rt)? } else { general(rt,1,false)? };
+    let distance = imm12 * if simd { 16u64 } else { 8u64 };
+    let name = choice(load,b"ldr",b"str")?;
+    let args = [first,memory(rn,32,distance as i128,0)?];
+    ins(&name,&args,0,0)
+}
+
+fn simd(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
+    let rd = read(&doc,&mut t,b"Rd",31)?;
+    if tag == 83 {
+        fixed(&doc,&mut t,b"cmode",14)?;
+        let q = read(&doc,&mut t,b"Q",1)?;
+        let op = read(&doc,&mut t,b"op",1)?;
+        if op == 1 && q != 1 { return None; }
+        let keys = b"hgfedcba";
+        let mut value = 0u64;
+        for j in 0usize..8usize {
+            let bit = read(&doc,&mut t,&keys[j..j+1],1)?;
+            if bit != 0 {
+                let mask = if op == 1 { 255u64 <<% (8*(j as u32)) } else { 1u64 <<% (j as u32) };
+                value = value | mask;
+            }
+        }
+        let bits = if op == 1 { 64u64 } else { 8u64 };
+        let args = [vector(rd,bits,q,-1)?,immediate(value as i128,0)?];
+        return ins(b"movi",&args,0,0);
+    }
+    let rn = read(&doc,&mut t,b"Rn",31)?;
+    if tag == 32 {
+        fixed(&doc,&mut t,b"size",3)?;
+        let args = [register(b"d",rd)?,vector(rn,64,1,-1)?];
+        return ins(b"addp",&args,0,0);
+    }
+    if tag == 295 {
+        let sf = read(&doc,&mut t,b"sf",1)?;
+        fixed(&doc,&mut t,b"opcode",6)?;
+        fixed(&doc,&mut t,b"rmode",0)?;
+        fixed(&doc,&mut t,b"ftype",sf)?;
+        let prefix = choice(sf == 1,b"d",b"s")?;
+        let args = [general(rd,sf,false)?,register(&prefix,rn)?];
+        return ins(b"fmov",&args,0,0);
+    }
+    let q = read(&doc,&mut t,b"Q",1)?;
+    if tag == 11 || tag == 13 || tag == 130 || tag == 138 || tag == 140 || tag == 146 {
+        let selector = if tag == 13 || tag == 138 || tag == 146 { 1u64 } else { 0u64 };
+        fixed(&doc,&mut t,b"U",selector)?;
+        let size = read(&doc,&mut t,b"size",3)?;
+        let bits = 8u64 <<% (size as u32);
+        if bits >= 64 && q == 0 { return None; }
+        let dst = vector(rd,bits,q,-1)?;
+        let left = vector(rn,bits,q,-1)?;
+        if tag == 130 {
+            fixed(&doc,&mut t,b"op",1)?;
+            let args = [dst,left,immediate(0,0)?];
+            return ins(b"cmeq",&args,0,0);
+        }
+        if tag == 146 { fixed(&doc,&mut t,b"eq",0)?; }
+        let rm = read(&doc,&mut t,b"Rm",31)?;
+        let name = match tag {
+            11 => copy(b"add")?, 13 => copy(b"sub")?, 138 => copy(b"cmeq")?,
+            140 => copy(b"cmtst")?, _ => copy(b"cmhi")?,
+        };
+        let args = [dst,left,vector(rm,bits,q,-1)?];
+        return ins(&name,&args,0,0);
+    }
+    if tag == 44 || tag == 45 || tag == 47 || tag == 88 || tag == 89 || tag == 205 || tag == 707 {
+        let dst = vector(rd,8,q,-1)?;
+        let left = vector(rn,8,q,-1)?;
+        if tag == 707 {
+            let args = [dst,left];
+            return ins(b"mvn",&args,0,0);
+        }
+        let rm = read(&doc,&mut t,b"Rm",31)?;
+        let right = vector(rm,8,q,-1)?;
+        if tag == 205 {
+            let imm4 = read(&doc,&mut t,b"imm4",15)?;
+            if q == 0 && imm4 >= 8 { return None; }
+            let args = [dst,left,right,immediate(imm4 as i128,0)?];
+            return ins(b"ext",&args,0,0);
+        }
+        if tag == 88 || tag == 89 {
+            fixed(&doc,&mut t,b"opc2",89-tag)?;
+        } else {
+            let size = if tag == 44 { 0u64 } else if tag == 45 { 1u64 } else { 2u64 };
+            fixed(&doc,&mut t,b"size",size)?;
+        }
+        if tag == 47 && rn == rm {
+            let args = [dst,left];
+            return ins(b"mov",&args,0,0);
+        }
+        let name = match tag {
+            44 => copy(b"and")?, 45 => copy(b"bic")?, 47 => copy(b"orr")?,
+            88 => copy(b"bsl")?, _ => copy(b"eor")?,
+        };
+        let args = [dst,left,right];
+        return ins(&name,&args,0,0);
+    }
+    if tag == 201 {
+        fixed(&doc,&mut t,b"imm5",8)?;
+        if q != 1 { return None; }
+        let args = [vector(rd,64,1,-1)?,general(rn,1,false)?];
+        return ins(b"dup",&args,0,0);
+    }
+    if tag == 763 || tag == 844 {
+        fixed(&doc,&mut t,b"size",0)?;
+        fixed(&doc,&mut t,b"U",1)?;
+        if tag == 844 { fixed(&doc,&mut t,b"op",0)?; }
+        let name = choice(tag == 844,b"umaxv",b"uaddlv")?;
+        let prefix = choice(tag == 844,b"b",b"h")?;
+        let args = [register(&prefix,rd)?,vector(rn,8,q,-1)?];
+        return ins(&name,&args,0,0);
+    }
+    if tag == 766 {
+        fixed(&doc,&mut t,b"o1",0)?;
+        fixed(&doc,&mut t,b"size",2)?;
+        fixed(&doc,&mut t,b"U",1)?;
+        let rm = read(&doc,&mut t,b"Rm",31)?;
+        let name = choice(q == 1,b"uaddw2",b"uaddw")?;
+        let args = [vector(rd,64,1,-1)?,vector(rn,64,1,-1)?,vector(rm,32,q,-1)?];
+        return ins(&name,&args,0,0);
+    }
+    if tag == 968 {
+        fixed(&doc,&mut t,b"U",1)?;
+        let immh = read(&doc,&mut t,b"immh",7)?;
+        let immb = read(&doc,&mut t,b"immb",7)?;
+        if immh == 0 { return None; }
+        let bits = if immh < 2 { 8u64 } else if immh < 4 { 16u64 } else { 32u64 };
+        let raw = 8*immh+immb;
+        if raw < bits { return None; }
+        let name = choice(q == 1,b"ushll2",b"ushll")?;
+        let args = [vector(rd,2*bits,1,-1)?,vector(rn,bits,q,-1)?,immediate((raw-bits) as i128,0)?];
+        return ins(&name,&args,0,0);
+    }
+    if tag != 1022 { return None; }
+    let imm5 = read(&doc,&mut t,b"imm5",31)?;
+    let bits = 8*(imm5 & (0u64 -% imm5));
+    if (bits != 8 || q != 0) && (bits != 64 || q != 1) { return None; }
+    let lane = 4*imm5 / bits;
+    let name = choice(q == 1,b"mov",b"umov")?;
+    let args = [general(rd,q,false)?,vector(rn,bits,q,lane as i128)?];
+    ins(&name,&args,0,0)
+}
+
+pub fn reconstruct(doc: &[u8], pos: usize, tag: u64, pc: u64) -> Option<Vec<u8>> {
+    if tag == 0 || tag > 1036 { return None; }
+    let mut t = std::json_object::index(&doc,pos)?;
+    let mut record: Vec<u8> = vec_new();
+    if tag == 67 || tag == 68 || tag == 69 || tag == 94 || tag == 117 || tag == 118 || tag == 1009 || tag == 1010 {
+        record = branch(&doc,&mut t,tag,pc)?;
+    } else if tag == 6 || tag == 7 || tag == 9 || (tag >= 14 && tag <= 21) {
+        record = add_sub(&doc,&mut t,tag)?;
+    } else if tag == 40 || tag == 41 || tag == 54 || tag == 55 || tag == 78 || tag == 120 ||
+              tag == 122 || tag == 187 || tag == 188 || tag == 691 || tag == 698 || tag == 782 {
+        record = scalar(&doc,&mut t,tag)?;
+    } else if tag == 485 || (tag >= 603 && tag <= 678) {
+        record = transfer(&doc,&mut t,tag)?;
+    } else {
+        record = simd(&doc,&mut t,tag)?;
+    }
+    if t.keys.len() != 0 { return None; }
+    Some(record)
+}

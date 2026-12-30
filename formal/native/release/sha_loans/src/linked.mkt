@@ -1,0 +1,491 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use std::decimal::digits;
+use std::sha256::hex;
+
+fn read(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&path,67108864) { Ok(d) => Some(d), Err(_) => None, }
+}
+
+fn json(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&path)?;
+    std::json_text::compact(&data)
+}
+
+fn at(d: &[u8], r: usize, i: usize) -> Option<u64> {
+    unsigned(&d,item(&d,r,i))
+}
+
+fn num(d: &[u8], r: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,r,&key))
+}
+
+fn text(d: &[u8], r: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&d,field(&d,r,&key))
+}
+
+fn value(data: &[u8], pos: usize, expected: &[u8]) -> Option<()> uses alloc {
+    let actual = encoded(&data,pos)?;
+    let canonical = sorted_ascii(&actual)?;
+    if !equal(&canonical,&expected) { return None; }
+    Some(())
+}
+
+fn compressor(d: &[u8], r: usize, wide: bool) -> Option<()> uses alloc {
+    let params = b"[{\"local\":0,\"mode\":\"RefMut\"},{\"local\":1,\"mode\":\"Ref\"}]";
+    value(&d,field(&d,r,b"params"),&params)?;
+    value(&d,field(&d,r,b"effects"),b"[]")?;
+    value(&d,field(&d,r,b"requires"),b"[]")?;
+    value(&d,field(&d,r,b"ret"),b"\"Unit\"")?;
+    let vars = field(&d,r,b"locals");
+    let state = field(&d,item(&d,vars,0),b"ty");
+    let block = field(&d,item(&d,vars,1),b"ty");
+    if wide {
+        value(&d,state,b"{\"Array\":[{\"Int\":\"U64\"},8]}")?;
+        value(&d,block,b"{\"Array\":[{\"Int\":\"U8\"},128]}")
+    } else {
+        value(&d,state,b"{\"Array\":[{\"Int\":\"U32\"},8]}")?;
+        value(&d,block,b"{\"Array\":[{\"Int\":\"U8\"},64]}")
+    }
+}
+
+fn called(name: &[u8]) -> bool {
+    equal(&name,b"sha2::finalize") || equal(&name,b"sha512::finalize") ||
+    equal(&name,b"sha2::digest") || equal(&name,b"sha2::digest224") ||
+    equal(&name,b"sha512::digest") || equal(&name,b"sha256::schema_hash")
+}
+
+fn bindings(domains: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let core = json(b"core")?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let ranges = json(b"ranges")?;
+    let offsets = array_offsets(&ranges,0)?;
+    let mut functions = writer();
+    let mut targets = writer();
+    put(&mut functions,b"[");
+    put(&mut targets,b"[");
+    let mut previous = 0u64;
+    let mut comma = false;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let r = offsets[i];
+        let fid = at(&ranges,r,0)? as usize;
+        let pc = at(&ranges,r,1)?;
+        if fid >= fns.len() || pc <= previous { return None; }
+        previous = pc;
+        let f = fns[fid];
+        let path = field(&core,f,b"name");
+        let prefix = text(&core,path,b"module")?;
+        let local = text(&core,path,b"name")?;
+        let root = concat(&prefix,b"::")?;
+        let name = concat(&root,&local)?;
+        let quoted = encode(&name)?;
+        if i != 0 { put(&mut functions,b","); }
+        put(&mut functions,b"[");
+        number(&mut functions,pc);
+        put(&mut functions,b",");
+        number(&mut functions,at(&ranges,r,3)?);
+        put(&mut functions,b",");
+        put(&mut functions,&quoted);
+        put(&mut functions,b"]");
+        if domains {
+            if !called(&name) { continue; }
+            if comma { put(&mut targets,b","); }
+            number(&mut targets,pc);
+        } else {
+            let wide = equal(&name,b"sha512::compress");
+            if !wide && !equal(&name,b"sha2::compress") { continue; }
+            compressor(&core,f,wide)?;
+            if comma { put(&mut targets,b","); }
+            put(&mut targets,b"[");
+            number(&mut targets,pc);
+            if wide { put(&mut targets,b",64]"); } else { put(&mut targets,b",32]"); }
+        }
+        comma = true;
+    }
+    put(&mut targets,b"]");
+    put(&mut functions,b"]");
+    let routines = finish(functions)?;
+    let selected = finish(targets)?;
+    let expected = if domains {6usize} else {2usize};
+    if count(&selected,0)? != expected { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"names",&routines,false)?;
+    add(&mut fields,b"targets",&selected,false)?;
+    object(&fields)
+}
+
+fn position(d: &[u8], rows: &[usize], pc: u64) -> Option<usize> {
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if at(&d,rows[i],0)? == pc { return Some(rows[i]); }
+    }
+    None
+}
+
+fn incoming(d: &[u8], trace: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let functions = array_offsets(&d,field(&d,0,b"names"))?;
+    let edges = array_offsets(&trace,item(&trace,0,1))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..edges.len() {
+        if i >= edges.len() { return None; }
+        let r = edges[i];
+        let target = at(&trace,r,1)?;
+        let callee = position(&d,&functions,target)?;
+        let caller = position(&d,&functions,at(&trace,r,2)?)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,at(&trace,r,0)?);
+        put(&mut out,b",");
+        number(&mut out,target);
+        put(&mut out,b",");
+        put_json(&mut out,&d,item(&d,caller,2))?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,item(&d,callee,2))?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn scan(domains: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"bindings")?;
+    let layout = json(b"layout")?;
+    let code = read(b"code")?;
+    let size = digits(code.len() as u64)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"text_size",&size,false)?;
+    add_value(&mut fields,b"units",&layout,field(&layout,0,b"functions"))?;
+    add_value(&mut fields,b"targets",&d,field(&d,0,b"targets"))?;
+    if domains {
+        let trace = json(b"trace")?;
+        let calls = incoming(&d,&trace)?;
+        add(&mut fields,b"incoming",&calls,false)?;
+    }
+    let data = object(&fields)?;
+    sorted_ascii(&data)
+}
+
+fn constants(layout: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let env = json(b"environment")?;
+    let mut out = writer();
+    put(&mut out,b"def env : Env := ⟨#");
+    put_json(&mut out,&env,field(&env,0,b"starts"))?;
+    put(&mut out,b",#");
+    put_json(&mut out,&layout,field(&layout,0,b"imports"))?;
+    put(&mut out,b",#");
+    put_json(&mut out,&layout,field(&layout,0,b"fatal"))?;
+    put(&mut out,b",#");
+    put_json(&mut out,&layout,field(&layout,0,b"probes"))?;
+    put(&mut out,b"⟩");
+    finish(out)
+}
+
+fn tasks() -> Option<Vec<u8>> uses alloc,fs {
+    let packet = json(b"scanned")?;
+    let groups = array_offsets(&packet,item(&packet,0,1))?;
+    let d = json(b"bindings")?;
+    let rows = array_offsets(&d,field(&d,0,b"names"))?;
+    let layout = json(b"layout")?;
+    let start = num(&layout,0,b"base")?;
+    let depths = read(b"depths")?;
+    let basis = constants(&layout)?;
+    let mut out = writer();
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let g = groups[i];
+        let pc = at(&packet,g,0)?;
+        let row = position(&d,&rows,pc)?;
+        let size = at(&d,row,1)?;
+        if pc < start || pc-start > 67108864 || size == 0 || size > 67108864 ||
+           size%4 != 0 || (pc-start)%4 != 0 { return None; }
+        let lo = (pc-start) as usize;
+        let hi = lo + (size as usize);
+        if hi > depths.len() || hi < lo { return None; }
+        let mut stack = writer();
+        std::byte_writer::decimal_words_le(&mut stack,&depths[lo..hi],false);
+        let observed = finish(stack)?;
+        let mut fields: Vec<u8> = vec_new();
+        let address = digits(pc)?;
+        add(&mut fields,b"start",&address,false)?;
+        add(&mut fields,b"constants",&basis,true)?;
+        add(&mut fields,b"depths",&observed,false)?;
+        add_value(&mut fields,b"calls",&packet,item(&packet,g,1))?;
+        add_value(&mut fields,b"name",&d,item(&d,row,2))?;
+        add_value(&mut fields,b"targets",&d,field(&d,0,b"targets"))?;
+        let data = object(&fields)?;
+        let request = sorted_ascii(&data)?;
+        number(&mut out,pc);
+        put(&mut out,b" ");
+        number(&mut out,(lo/4) as u64);
+        put(&mut out,b" ");
+        number(&mut out,size/4);
+        put(&mut out,b" ");
+        put(&mut out,&request);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+fn publish(data: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let n = count(&data,field(&data,0,b"sites"))?;
+    let sorted = sorted_ascii(&data)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    let mut out = writer();
+    put(&mut out,b"Checked ");
+    number(&mut out,n as u64);
+    put(&mut out,&suffix);
+    put(&mut out,b"\n");
+    put(&mut out,&pretty);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn hashes() -> Option<Vec<u8>> uses alloc,fs {
+    let names = match std::directory::names(b"out",4096) {
+        Ok(names) => names,
+        Err(_) => { return None; },
+    };
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = copy(&names[i])?;
+        if !std::bytes::ends_with(&name,b".lean") { continue; }
+        let path = concat(b"out/",&name)?;
+        let data = read(&path)?;
+        let hash = hex(&data);
+        add(&mut fields,&name,&hash,true)?;
+    }
+    object(&fields)
+}
+
+fn accept(file: &[u8], packet: &[u8], pos: usize) -> Option<()> uses alloc,fs {
+    let source = read(&file)?;
+    let expected = string(&packet,pos)?;
+    if !equal(&expected,&source) { return None; }
+    Some(())
+}
+
+fn receipt() -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"bindings")?;
+    let targets = field(&d,0,b"targets");
+    let first = at(&d,item(&d,targets,0),0)?;
+    let second = at(&d,item(&d,targets,1),0)?;
+    let scanned = json(b"scanned")?;
+    accept(b"out/ShaLoanInventory.lean",&scanned,item(&scanned,0,0))?;
+    let groups = array_offsets(&scanned,item(&scanned,0,1))?;
+    let mut calls = writer();
+    let mut controls = writer();
+    put(&mut calls,b"[");
+    put(&mut controls,b"[");
+    let mut a = false;
+    let mut b = false;
+    let mut comma = false;
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let start = at(&scanned,groups[i],0)?;
+        let tag = digits(start)?;
+        let packet_file = concat(b"result-",&tag)?;
+        let packet = json(&packet_file)?;
+        let name = concat(b"out/ShaLoansAt",&tag)?;
+        let file = concat(&name,b".lean")?;
+        accept(&file,&packet,item(&packet,0,0))?;
+        let rows = array_offsets(&packet,item(&packet,0,1))?;
+        let edits = array_offsets(&packet,item(&packet,0,2))?;
+        if rows.len() == 0 || rows.len() != count(&scanned,item(&scanned,groups[i],1))? { return None; }
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let target = num(&packet,rows[j],b"target")?;
+            if target == first { a = true; }
+            else if target == second { b = true; }
+            else { return None; }
+            if i != 0 || j != 0 { put(&mut calls,b","); }
+            put_json(&mut calls,&packet,rows[j])?;
+        }
+        for j in 0usize..edits.len() {
+            if j >= edits.len() { return None; }
+            if comma { put(&mut controls,b","); }
+            put_json(&mut controls,&packet,edits[j])?;
+            comma = true;
+        }
+    }
+    if !a || !b { return None; }
+    put(&mut calls,b"]");
+    put(&mut controls,b"]");
+    let sites = finish(calls)?;
+    let mutations = finish(controls)?;
+    if count(&mutations,0)? != 5 { return None; }
+    let image = read(b"image")?;
+    let program = json(b"core")?;
+    let sorted = sorted_ascii(&program)?;
+    let binary = hex(&image);
+    let core = hex(&sorted);
+    let sources = hashes()?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"image_sha256",&binary,true)?;
+    add(&mut fields,b"sorted_core_json_sha256",&core,true)?;
+    add(&mut fields,b"sites",&sites,false)?;
+    add(&mut fields,b"mutation_controls",&mutations,false)?;
+    add_value(&mut fields,b"linked_instructions_checked_for_incoming_calls",&scanned,item(&scanned,0,2))?;
+    add(&mut fields,b"domain",b"valid, aligned Darwin private stack and returning callees preserving X29",true)?;
+    add(&mut fields,b"property",b"state and block addresses form aligned, bounded, nonoverlapping ranges in the caller frame",true)?;
+    add(&mut fields,b"lean_sha256",&sources,false)?;
+    let report = object(&fields)?;
+    publish(&report,b" SHA compressor calls")
+}
+fn controls() -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"edges")?;
+    let edits = array_offsets(&d,item(&d,0,2))?;
+    if edits.len() != 4 { return None; }
+    let mut out = writer();
+    let mut alias = false;
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let reason = text(&d,edits[i],b"rejected")?;
+        if equal(&reason,b"output overlaps context") {
+            if alias { return None; }
+            alias = true;
+            put(&mut out,b"alias ");
+        } else {
+            put(&mut out,b"reject ");
+        }
+        put_json(&mut out,&d,edits[i])?;
+        put(&mut out,b"\n");
+    }
+    if !alias { return None; }
+    finish(out)
+}
+
+fn changed() -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"edit")?;
+    let layout = json(b"layout")?;
+    let pc = num(&d,0,b"address")?;
+    let original = num(&d,0,b"from")?;
+    let replacement = num(&d,0,b"to")?;
+    let base = num(&layout,0,b"base")?;
+    let file = num(&layout,0,b"file")?;
+    let mut image = read(b"image")?;
+    let code = read(b"code")?;
+    if pc < base || pc-base > 67108864 || file > 67108864 ||
+       (pc-base)%4 != 0 || replacement > 0xffffffff || replacement == original { return None; }
+    let start = (pc-base) as usize;
+    let pos = start+(file as usize);
+    if pos+4 > image.len() || start+4 > code.len() ||
+       std::little_endian::load32(&image,pos) as u64 != original ||
+       std::little_endian::load32(&code,start) as u64 != original { return None; }
+    let ok = std::little_endian::store32(&mut image,pos,replacement as u32);
+    if !ok { return None; }
+    Some(image)
+}
+
+fn rejected() -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"edit")?;
+    let expected = text(&d,0,b"rejected")?;
+    if equal(&expected,b"output overlaps context") { return None; }
+    let error = read(b"rejection")?;
+    let line = std::byte_fields::line(&error,0)?;
+    if line.end > error.len() || !equal(&error[0..line.end],&expected) { return None; }
+    copy(b"true")
+}
+
+// The bounds and alignment checks accept this edit. Give Lean the
+// re-observed argument ranges for the specific overlapping call.
+fn alias_case() -> Option<Vec<u8>> uses alloc,fs {
+    let edit = json(b"edit")?;
+    let reason = text(&edit,0,b"rejected")?;
+    if !equal(&reason,b"output overlaps context") { return None; }
+    let pc = num(&edit,0,b"address")?;
+    if pc > u64::MAX-4 { return None; }
+    let d = json(b"mutant")?;
+    let cases = array_offsets(&d,item(&d,0,0))?;
+    let mut found = d.len();
+    for i in 0usize..cases.len() {
+        if i >= cases.len() || pc > u64::MAX-4 { return None; }
+        if at(&d,cases[i],0)? == pc+4 {
+            if found != d.len() { return None; }
+            found = cases[i];
+        }
+    }
+    if found >= d.len() { return None; }
+    let n = count(&d,found)?;
+    if n == 0 { return None; }
+    let selected = encoded(&d,item(&d,found,n-1))?;
+    sorted_ascii(&selected)
+}
+
+fn metadata() -> Option<Vec<u8>> uses alloc,fs {
+    let trace = json(b"trace")?;
+    let calls = json(b"transfers")?;
+    let edges = json(b"edges")?;
+    let proposals = json(b"proposals")?;
+    let n = count(&trace,item(&trace,0,0))?;
+    if n != count(&proposals,item(&proposals,0,1))? { return None; }
+    let image = read(b"image")?;
+    let hash = hex(&image);
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"image_sha256",&hash,true)?;
+    add_value(&mut fields,b"records",&trace,item(&trace,0,0))?;
+    add_value(&mut fields,b"incoming",&calls,field(&calls,0,b"incoming"))?;
+    add_value(&mut fields,b"count",&edges,item(&edges,0,1))?;
+    add_value(&mut fields,b"controls",&edges,item(&edges,0,2))?;
+    let data = object(&fields)?;
+    sorted_ascii(&data)
+}
+
+fn domain_report() -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"report")?;
+    let edges = json(b"edges")?;
+    accept(b"out/FinalizerTransfers.lean",&edges,item(&edges,0,0))?;
+    let proposals = json(b"proposals")?;
+    let first = string(&proposals,item(&proposals,0,0))?;
+    let alias = read(b"alias")?;
+    let expected = concat(&first,&alias)?;
+    let claims = read(b"out/FinalizerDomains.lean")?;
+    if !equal(&claims,&expected) { return None; }
+    publish(&d,b" SHA finalizer, digest and schema calls")
+}
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if equal(&mode,b"compressors") { return bindings(false); }
+    if equal(&mode,b"entries") { return bindings(true); }
+    if equal(&mode,b"calls") { return scan(false); }
+    if equal(&mode,b"incoming") { return scan(true); }
+    if equal(&mode,b"receipt") { return receipt(); }
+    if equal(&mode,b"records") {
+        let trace = json(b"trace")?;
+        let rows = encoded(&trace,item(&trace,0,0))?;
+        return sorted_ascii(&rows);
+    }
+    if equal(&mode,b"controls") { return controls(); }
+    if equal(&mode,b"change") { return changed(); }
+    if equal(&mode,b"rejected") { return rejected(); }
+    if equal(&mode,b"alias") { return alias_case(); }
+    if equal(&mode,b"metadata") { return metadata(); }
+    if equal(&mode,b"report") { return domain_report(); }
+    if equal(&mode,b"tasks") { return tasks(); }
+    None
+}
+
+pub fn projection(mode: &[u8]) -> Option<Vec<u8>> {
+    let data = run(&mode)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

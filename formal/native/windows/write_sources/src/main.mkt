@@ -1,3 +1,12 @@
+mod controls;
+mod schedule;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::add_unsigned;
+use std::json_members::ordered_object;
+use std::json_value::encoded;
+use std::json_array::array;
+use std::bytes::equal;
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
 use std::byte_writer::put;
@@ -539,13 +548,427 @@ fn mixed(d: &[u8]) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
+
+// All names in a compilation job originate in plan(), a declaration
+// generated here or one of this checkout's other source printers. The
+// host compiles jobs within a wave in parallel and joins before the next.
+fn job(module: &[u8], code: &[u8], names: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut items:Vec<u8> = vec_new();
+    std::json_array::add(&mut items,&module,true)?;
+    std::json_array::add(&mut items,&code,false)?;
+    std::json_array::add(&mut items,&names,false)?;
+    array(&items)
+}
+
+fn one_job(module: &[u8], code: &[u8], theorem: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut declarations:Vec<u8> = vec_new();
+    if theorem.len() > 0 { std::json_array::add(&mut declarations,&theorem,true)?; }
+    let names = array(&declarations)?;
+    job(&module,&code,&names)
+}
+
+fn indexed(d: &[u8], key: &[u8], name: &[u8]) -> usize {
+    field(&d,field(&d,0,&key),&name)
+}
+
+fn in_list(d: &[u8], key: &[u8], label_text: &[u8]) -> Option<bool> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,&key))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let candidate = string(&d,rows[i])?;
+        if equal(&candidate,&label_text) { return Some(true); }
+    }
+    Some(false)
+}
+
+fn split_entry(d:&[u8], name:&[u8], cfg:&[u8], row:usize, err:&mut Writer)
+    -> Option<Vec<u8>> uses alloc {
+    let entry = indexed(&d,b"entries",&name);
+    // Archive comparison has already matched the chunks to the parent
+    // observations. Production always starts from the parent byte stream.
+    if is_value(&d,field(&d,0,b"mode"),b"\"reconstruct\"") {
+        return encoded(&d,field(&d,entry,b"chunks"));
+    }
+    let mut request:Vec<u8> = vec_new();
+    add_value(&mut request,b"lengths",&cfg,item(&cfg,row,1))?;
+    add_value(&mut request,b"data",&d,field(&d,entry,b"stdout_hex"))?;
+    let req = ordered_object(&request)?;
+    match split(&req) {
+        Some(c) => Some(c),
+        None => {
+            put(&mut err,b"unexpected output length for ");
+            put(&mut err,&name);
+            None
+        },
+    }
+}
+
+// Prepare a graph request and the corresponding generator arm from the
+// same checked image, linked write lengths or reached diagnostic trigger.
+fn prepare(d:&[u8], err:&mut Writer) -> Option<Vec<u8>> uses alloc {
+    let kind = text(&d,b"kind")?;
+    let cfg = schedule::plan(&kind)?;
+    let diagnostic = equal(&kind,b"diagnostics");
+    let target = text(&d,b"arch")?;
+    arch(&d)?;
+    let inputs = array_offsets(&cfg,field(&cfg,0,b"inputs"))?;
+    let cases = array_offsets(&cfg,field(&cfg,0,b"cases"))?;
+    let prelude = text(&cfg,b"prelude")?;
+    let mut images:Vec<u8> = vec_new();
+    let mut events:Vec<u8> = vec_new();
+    let mut tables:Vec<u8> = vec_new();
+    let mut outputs:Vec<u8> = vec_new();
+    let mut probes:Vec<u8> = vec_new();
+    for i in 0usize..inputs.len() {
+        if i >= inputs.len() { return None; }
+        let name = string(&cfg,inputs[i])?;
+        let mut image:Vec<u8> = vec_new();
+        std::json_array::add(&mut image,&name,true)?;
+        std::json_array::add_value(&mut image,&d,indexed(&d,b"images",&name))?;
+        if !diagnostic {
+            if i >= cases.len() { return None; }
+            let rows = split_entry(&d,&name,&cfg,cases[i],&mut err)?;
+            std::json_array::add(&mut image,&rows,false)?;
+        }
+        let row = array(&image)?;
+        std::json_array::add(&mut images,&row,false)?;
+    }
+    let binaries = array(&images)?;
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let row = cases[i];
+        let id = string(&cfg,item(&cfg,row,0))?;
+        let name = string(&cfg,item(&cfg,row,if diagnostic { 1usize } else { 0usize }))?;
+        let module = string(&cfg,indexed(&cfg,b"modules",&id))?;
+        let nested = diagnostic && in_list(&cfg,b"failures",&id)?;
+        let scope = if nested { std::template::render_two(b"@0@namespace @1@\n",&prelude,&module)? }
+                    else { std::bytes::copy(&prelude)? };
+        let mut fields:Vec<u8> = vec_new();
+        add(&mut fields,b"case",&id,true)?;
+        add(&mut fields,b"name",&name,true)?;
+        add(&mut fields,b"module",&module,true)?;
+        add(&mut fields,b"scope",&scope,true)?;
+        add(&mut fields,b"prelude",&prelude,true)?;
+        add(&mut fields,b"arch",&target,true)?;
+        let flag = if diagnostic { std::bytes::copy(b"true")? } else { std::bytes::copy(b"false")? };
+        add(&mut fields,b"diagnostic",&flag,false)?;
+        add_value(&mut fields,b"part",&cfg,field(&cfg,0,b"part"))?;
+        add_value(&mut fields,b"batch",&cfg,field(&cfg,0,b"batch"))?;
+        add_value(&mut fields,b"binary",&d,indexed(&d,b"images",&name))?;
+        if !is_value(&d,field(&d,0,b"mode"),b"\"reconstruct\"") {
+            let parent = indexed(&d,b"entries",&name);
+            add_value(&mut fields,b"artifact",&d,field(&d,parent,b"artifact"))?;
+        }
+        if diagnostic {
+            let trigger = item(&cfg,row,2);
+            let msg = string(&cfg,item(&cfg,row,3))?;
+            let bytes = decode(&msg)?;
+            let message = std::json_array::from_little_endian_words(&bytes,1)?;
+            let live = item(&cfg,row,4);
+            add_value(&mut fields,b"fields",&cfg,trigger)?;
+            add(&mut fields,b"message",&message,false)?;
+            add(&mut fields,b"message_hex",&msg,true)?;
+            add_value(&mut fields,b"live",&cfg,live)?;
+            let title = label(&id,b"_diagnostic")?;
+            add(&mut fields,b"title",&title,true)?;
+            let mut event:Vec<u8> = vec_new();
+            std::json_array::add(&mut event,&id,true)?;
+            std::json_array::add(&mut event,&name,true)?;
+            std::json_array::add_value(&mut event,&cfg,trigger)?;
+            std::json_array::add(&mut event,&message,false)?;
+            std::json_array::add_value(&mut event,&cfg,live)?;
+            let e = array(&event)?;
+            std::json_array::add(&mut events,&e,false)?;
+        } else {
+            let image = item(&binaries,0,i);
+            let source = string(&binaries,item(&binaries,image,0))?;
+            if !equal(&source,&name) { return None; }
+            add_value(&mut fields,b"chunks",&binaries,item(&binaries,image,2))?;
+        }
+        let table = ordered_object(&fields)?;
+        add(&mut tables,&id,&table,false)?;
+        if !diagnostic {
+            let writes = output(&table)?;
+            let decls = std::json_array::subarray(&writes,0,0,2)?;
+            let source = encoded(&writes,item(&writes,0,2))?;
+            let unit = label(&module,b"Writes")?;
+            let work = job(&unit,&source,&decls)?;
+            std::json_array::add(&mut outputs,&work,false)?;
+            let check = mixed(&table)?;
+            let claim = string(&check,item(&check,0,0))?;
+            let lean = encoded(&check,item(&check,0,1))?;
+            let probe = label(&module,b"Mixed")?;
+            let task = one_job(&probe,&lean,&claim)?;
+            std::json_array::add(&mut probes,&task,false)?;
+        }
+    }
+    let mut request:Vec<u8> = vec_new();
+    add(&mut request,b"arch",&target,true)?;
+    add(&mut request,b"prelude",&prelude,true)?;
+    add(&mut request,b"images",&binaries,false)?;
+    let cases_json = array(&events)?;
+    add(&mut request,b"cases",&cases_json,false)?;
+    let command = ordered_object(&request)?;
+    let main_source = generator(&command,diagnostic)?;
+    let graph_tables = ordered_object(&tables)?;
+    let writes = array(&outputs)?;
+    let mixed_jobs = array(&probes)?;
+    let mut result_fields:Vec<u8> = vec_new();
+    add(&mut result_fields,b"main",&main_source,false)?;
+    add(&mut result_fields,b"tables",&graph_tables,false)?;
+    add(&mut result_fields,b"outputs",&writes,false)?;
+    add(&mut result_fields,b"mixed",&mixed_jobs,false)?;
+    ordered_object(&result_fields)
+}
+
+
+fn entry_report(d:&[u8], diagnostic:bool, size:usize, edges:usize) -> Option<Vec<u8>> uses alloc {
+    let mut fields:Vec<u8> = vec_new();
+    add_value(&mut fields,b"artifact",&d,field(&d,0,b"artifact"))?;
+    if diagnostic {
+        add_value(&mut fields,b"trigger",&d,field(&d,0,b"fields"))?;
+        add_value(&mut fields,b"message_hex",&d,field(&d,0,b"message_hex"))?;
+        add_value(&mut fields,b"live",&d,field(&d,0,b"live"))?;
+    } else { add_value(&mut fields,b"chunks",&d,field(&d,0,b"chunks"))?; }
+    add_unsigned(&mut fields,b"frames",size as u64)?;
+    add_unsigned(&mut fields,b"responses",edges as u64)?;
+    if diagnostic {
+        add_value(&mut fields,b"theorem",&d,field(&d,0,b"title"))?;
+    } else {
+        let name = text(&d,b"name")?;
+        let all = label(&name,b"_writes")?;
+        let full = label(&name,b"_successful_writes")?;
+        let theorem = label(&name,b"_mixed_writes")?;
+        add(&mut fields,b"theorem",&all,true)?;
+        add(&mut fields,b"success_theorem",&full,true)?;
+        add(&mut fields,b"mixed_theorem",&theorem,true)?;
+    }
+    ordered_object(&fields)
+}
+
+fn qualified(module:&[u8], title_text:&[u8]) -> Option<Vec<u8>> uses alloc {
+    std::template::render_two(b"@0@.@1@",&module,&title_text)
+}
+
+fn append_jobs(out:&mut Vec<u8>, jobs:&[u8]) -> Option<()> uses alloc {
+    let offsets = array_offsets(&jobs,0)?;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        std::json_array::add_value(&mut out,&jobs,offsets[i])?;
+    }
+    Some(())
+}
+
+// Keep the range union in enumeration order even when the host finishes
+// individual modules out of order. Never trust an enumerator's edge total.
+fn table(d:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let diagnostic = boolean(&d,field(&d,0,b"diagnostic"))?;
+    let module = text(&d,b"module")?;
+    let rows = array_offsets(&d,field(&d,0,b"links"))?;
+    let frames = array_offsets(&d,field(&d,0,b"frames"))?;
+    let size = rows.len();
+    let width = value(&d,b"part")?;
+    if size == 0 || size != frames.len() || width == 0 { return None; }
+    let mut edges = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let links = array_offsets(&d,rows[i])?;
+        for j in 0usize..links.len() {
+            if j >= links.len() || unsigned(&d,links[j])? >= (size as u64) { return None; }
+        }
+        if edges > usize::MAX-links.len() { return None; }
+        edges = edges + links.len();
+    }
+    let entry = entry_report(&d,diagnostic,size,edges)?;
+    let raw = data(&d)?;
+    let initial = label(&module,b"Data")?;
+    let first = one_job(&initial,&raw,b"")?;
+    let mut work:Vec<u8> = vec_new();
+    let mut modules:Vec<u8> = vec_new();
+    let mut names:Vec<u8> = vec_new();
+    let mut base:Vec<u8> = vec_new();
+    add_value(&mut base,b"diagnostic",&d,field(&d,0,b"diagnostic"))?;
+    add_value(&mut base,b"scope",&d,field(&d,0,b"scope"))?;
+    add_value(&mut base,b"batch",&d,field(&d,0,b"batch"))?;
+    add(&mut base,b"module",&module,true)?;
+    add_unsigned(&mut base,b"size",size as u64)?;
+    let mut start = 0usize;
+    while start < size decreases size-start {
+        let stop = if width > size-start { size } else { start+width };
+        if stop <= start || stop > size || stop > rows.len() || start >= rows.len() { return None; }
+        let offset = rows[start];
+        let limit = std::json::end(&d,rows[stop-1]);
+        if offset >= limit || limit > d.len() { return None; }
+        let slice = std::template::render_one(b"[@0@]",&d[offset..limit])?;
+        let mut request = std::bytes::copy(&base)?;
+        add_unsigned(&mut request,b"start",start as u64)?;
+        add(&mut request,b"links",&slice,false)?;
+        let cmd = ordered_object(&request)?;
+        let generated = part(&cmd)?;
+        let lean = encoded(&generated,item(&generated,0,0))?;
+        let ranges = encoded(&generated,item(&generated,0,1))?;
+        let digits = std::decimal::digits(start as u64)?;
+        let name = std::template::render_two(b"@0@Part@1@",&module,&digits)?;
+        let task = one_job(&name,&lean,b"")?;
+        std::json_array::add(&mut modules,&name,true)?;
+        std::json_array::add(&mut work,&task,false)?;
+        append_jobs(&mut names,&ranges)?;
+        start = stop;
+    }
+    let all_modules = array(&modules)?;
+    let all_names = array(&names)?;
+    add(&mut base,b"modules",&all_modules,false)?;
+    add(&mut base,b"names",&all_names,false)?;
+    let mut claim = std::bytes::copy(b"closed_graph")?;
+    if diagnostic {
+        let title_text = text(&d,b"title")?;
+        let scope = text(&d,b"scope")?;
+        let prelude = text(&d,b"prelude")?;
+        add(&mut base,b"title",&title_text,true)?;
+        claim = if equal(&scope,&prelude) { title_text } else { qualified(&module,&title_text)? };
+    }
+    let request = ordered_object(&base)?;
+    let joined = join(&request)?;
+    let name = if diagnostic { label(&module,b"Result")? } else { label(&module,b"Graph")? };
+    let last = one_job(&name,&joined,&claim)?;
+    let parts = array(&work)?;
+    let waves = std::template::render_three(b"[[@0@],@1@,[@2@]]",&first,&parts,&last)?;
+    std::template::render_two(b"{\"entry\":@0@,\"waves\":@1@}",&entry,&waves)
+}
+
+
+fn source_jobs(out:&mut Vec<u8>, d:&[u8], plan:usize, writes:bool, release:bool) -> Option<()> uses alloc {
+    let at = if release { field(&d,plan,b"release") } else { field(&d,plan,b"theorems") };
+    let names = std::json_value::member_offsets(&d,at)?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&d,names[i].key)?;
+        let mut fields:Vec<u8> = vec_new();
+        add(&mut fields,b"name",&name,true)?;
+        let mut module = writer();
+        title(&mut module,&name)?;
+        let mut code = std::bytes::copy(b"null")?;
+        if release {
+            put(&mut module,b"Release");
+            code = encoded(&d,indexed(&d,b"releases",&name))?;
+            add(&mut fields,b"stage",b"release",true)?;
+        } else {
+            put(&mut module,b"Source");
+            add(&mut fields,b"stage",b"core",true)?;
+            if writes {
+                let request = ordered_object(&fields)?;
+                code = core(&request)?;
+            }
+        }
+        let unit = finish(module)?;
+        let checks = ordered_object(&fields)?;
+        let task = job(&unit,&code,&checks)?;
+        std::json_array::add(&mut out,&task,false)?;
+    }
+    Some(())
+}
+
+// Only the release generator and the selected checkout supply code.
+// In particular an archive cannot provide a Lean file or a module path.
+fn proof_jobs(d:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let kind = text(&d,b"kind")?;
+    let cfg = schedule::plan(&kind)?;
+    let writes = equal(&kind,b"writes");
+    let core_name = text(&cfg,b"core")?;
+    let programs_name = text(&cfg,b"programs")?;
+    let programs = encoded(&d,field(&d,0,b"programs"))?;
+    let mut jobs:Vec<u8> = vec_new();
+    let intro = one_job(&core_name,b"null",b"")?;
+    let terms = one_job(&programs_name,&programs,b"")?;
+    std::json_array::add(&mut jobs,&intro,false)?;
+    std::json_array::add(&mut jobs,&terms,false)?;
+    let plan = field(&d,0,b"core");
+    source_jobs(&mut jobs,&d,plan,writes,false)?;
+    let modules = array_offsets(&d,field(&d,plan,b"modules"))?;
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let name = string(&d,modules[i])?;
+        let task = one_job(&name,b"null",b"")?;
+        std::json_array::add(&mut jobs,&task,false)?;
+    }
+    source_jobs(&mut jobs,&d,plan,writes,true)?;
+    array(&jobs)
+}
+
+
+// The archive comparison starts with recovered observations and the PE
+// literal. It never imports archived Lean modules or executes an image.
+fn recover_table(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let kind = text(&d,b"kind")?;
+    let cfg = schedule::plan(&kind)?;
+    let diagnostic = equal(&kind,b"diagnostics");
+    let id = text(&d,b"case")?;
+    let module = string(&cfg,indexed(&cfg,b"modules",&id))?;
+    let prelude = text(&cfg,b"prelude")?;
+    let nested = diagnostic && in_list(&cfg,b"failures",&id)?;
+    let scope = if nested { std::template::render_two(b"@0@namespace @1@\n",&prelude,&module)? }
+                else { std::bytes::copy(&prelude)? };
+    let entry = field(&d,0,b"entry");
+    let mut fields:Vec<u8> = vec_new();
+    add_value(&mut fields,b"arch",&d,field(&d,0,b"arch"))?;
+    add_value(&mut fields,b"artifact",&d,field(&d,entry,b"artifact"))?;
+    add_value(&mut fields,b"binary",&d,field(&d,0,b"binary"))?;
+    add_value(&mut fields,b"frames",&d,field(&d,0,b"frames"))?;
+    add_value(&mut fields,b"links",&d,field(&d,0,b"links"))?;
+    add_value(&mut fields,b"part",&cfg,field(&cfg,0,b"part"))?;
+    add_value(&mut fields,b"batch",&cfg,field(&cfg,0,b"batch"))?;
+    add(&mut fields,b"module",&module,true)?;
+    add(&mut fields,b"prelude",&prelude,true)?;
+    add(&mut fields,b"scope",&scope,true)?;
+    if diagnostic {
+        add(&mut fields,b"diagnostic",b"true",false)?;
+        let msg = string(&d,field(&d,entry,b"message_hex"))?;
+        let bytes = decode(&msg)?;
+        let message = std::json_array::from_little_endian_words(&bytes,1)?;
+        add(&mut fields,b"message",&message,false)?;
+        add(&mut fields,b"message_hex",&msg,true)?;
+        add_value(&mut fields,b"live",&d,field(&d,entry,b"live"))?;
+        add_value(&mut fields,b"fields",&d,field(&d,entry,b"trigger"))?;
+        let title_text = label(&id,b"_diagnostic")?;
+        add(&mut fields,b"title",&title_text,true)?;
+    } else {
+        add(&mut fields,b"diagnostic",b"false",false)?;
+        add(&mut fields,b"name",&id,true)?;
+        add_value(&mut fields,b"chunks",&d,field(&d,entry,b"chunks"))?;
+    }
+    let request = ordered_object(&fields)?;
+    let output = table(&request)?;
+    let expected = encoded(&d,entry)?;
+    let actual = encoded(&output,field(&output,0,b"entry"))?;
+    let a = std::json_order::sorted_ascii(&expected)?;
+    let b = std::json_order::sorted_ascii(&actual)?;
+    if !equal(&a,&b) { return None; }
+    encoded(&output,field(&output,0,b"waves"))
+}
+
 fn run(err: &mut Writer) -> Option<Vec<u8>> uses env, fs, alloc {
     let mut extra = [0u8; 1];
     let last = os_arg(2, &mut extra);
-    if last != -2 { return None; }
     let request = read_argument(1, 67108864)?;
     let d = compact(&request)?;
+    if is_value(&d,field(&d,0,b"mode"),b"\"report\"") {
+        let parent = read_argument(2,67108864)?;
+        let argc = os_arg(3,&mut extra);
+        if argc != -2 { return None; }
+        return schedule::report(&d,&parent);
+    }
+    if last != -2 { return None; }
     let mode = field(&d, 0, b"mode");
+    if is_value(&d,mode,b"\"requests\"") || is_value(&d,mode,b"\"waves\"") {
+        let cfg = schedule::plan(b"diagnostics")?;
+        if is_value(&d,mode,b"\"requests\"") { return controls::requests(&d,&cfg); }
+        return controls::waves(&d,&cfg);
+    }
+    if is_value(&d,mode,b"\"proofs\"") { return proof_jobs(&d); }
+    if is_value(&d,mode,b"\"audit\"") { return recover_table(&d); }
+    if is_value(&d,mode,b"\"table\"") { return table(&d); }
+    if is_value(&d,mode,b"\"plan\"") { let kind = text(&d,b"kind")?; return schedule::plan(&kind); }
+    if is_value(&d,mode,b"\"prepare\"") || is_value(&d,mode,b"\"reconstruct\"") { return prepare(&d,&mut err); }
     if is_value(&d, mode, b"\"split\"") {
         let name = text(&d, b"name")?;
         put(&mut err, b"unexpected output length for ");

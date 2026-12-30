@@ -1,0 +1,303 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_fields::identifier;
+use std::byte_fields::trim_ascii;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::parse_u64;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same;
+use std::json_value::same_encoded;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::source_text::find_last;
+use std::source_text::replace_unique;
+use std::source_text::words;
+
+fn location(out: &mut Writer, d: &[u8], fields: usize, name: &[u8]) -> Option<u64> uses alloc {
+    let pair = field(&d,fields,&name);
+    if count(&d,pair)? != 2 { return None; }
+    let lo = unsigned(&d,item(&d,pair,0))?;
+    let n = unsigned(&d,item(&d,pair,1))?;
+    if lo >= 32 || n == 0 || n > 32-lo { return None; }
+    put(&mut out,b"\xe2\x9f\xa8");
+    number(&mut out,lo);
+    put(&mut out,b",");
+    number(&mut out,n);
+    put(&mut out,b",by decide,by decide\xe2\x9f\xa9");
+    Some(n)
+}
+
+fn piece(out: &mut Writer, d: &[u8], pos: usize, fields: usize, depth: usize)
+    -> Option<()> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let op = item(&d,pos,0);
+    if is_value(&d,op,b"\"id\"") && count(&d,pos)? == 2 {
+        let name = string(&d,item(&d,pos,1))?;
+        put(&mut out,b"(.field ");
+        location(&mut out,&d,fields,&name)?;
+        put(&mut out,b")");
+    } else if is_value(&d,pos,b"[\"lit\",\"0b0\"]") {
+        put(&mut out,b"(.literal 1 0 (by decide))");
+    } else if is_value(&d,pos,b"[\"lit\",\"0b1\"]") {
+        put(&mut out,b"(.literal 1 1 (by decide))");
+    } else {
+        if !is_value(&d,op,b"\"concat\"") || count(&d,pos)? != 3 { return None; }
+        put(&mut out,b"(.join ");
+        piece(&mut out,&d,item(&d,pos,1),fields,depth-1)?;
+        put(&mut out,b" ");
+        piece(&mut out,&d,item(&d,pos,2),fields,depth-1)?;
+        put(&mut out,b")");
+    }
+    Some(())
+}
+
+fn part(out: &mut Writer, d: &[u8], pos: usize, fields: usize) -> Option<()> uses alloc {
+    let source = item(&d,pos,1);
+    if count(&d,pos)? != 3 || !is_value(&d,item(&d,pos,0),b"\"bit\"") ||
+       count(&d,source)? != 2 || !is_value(&d,item(&d,source,0),b"\"id\"") { return None; }
+    let name = string(&d,item(&d,source,1))?;
+    let index = unsigned(&d,item(&d,pos,2))?;
+    put(&mut out,b"\xe2\x9f\xa8");
+    let width = location(&mut out,&d,fields,&name)?;
+    if index >= width { return None; }
+    put(&mut out,b",");
+    number(&mut out,index);
+    put(&mut out,b",1,by decide,by decide\xe2\x9f\xa9");
+    Some(())
+}
+
+fn selector(out: &mut Writer, d: &[u8], pos: usize, fields: usize) -> Option<()> uses alloc {
+    let hi = item(&d,pos,1);
+    if is_value(&d,item(&d,pos,0),b"\"concat\"") && is_value(&d,item(&d,hi,0),b"\"bit\"") {
+        if count(&d,pos)? != 3 { return None; }
+        let lo = item(&d,pos,2);
+        let inv = is_value(&d,item(&d,lo,0),b"\"not_vec\"");
+        if inv && count(&d,lo)? != 2 { return None; }
+        put(&mut out,b" (.pair ");
+        part(&mut out,&d,hi,fields)?;
+        put(&mut out,b" ");
+        part(&mut out,&d,if inv { item(&d,lo,1) } else { lo },fields)?;
+        if inv { put(&mut out,b" (by decide) true)"); }
+        else { put(&mut out,b" (by decide) false)"); }
+    } else {
+        put(&mut out,b" (.assembled ");
+        piece(&mut out,&d,pos,fields,8)?;
+        put(&mut out,b" (by decide))");
+    }
+    Some(())
+}
+
+// Bind every helper failure to the decoder's final exceptional return.
+fn jump(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = find_last(&raw,b"end_block_exception_");
+    if start >= raw.len() { return None; }
+    let label = identifier(&raw,start)?;
+    let end = label.end;
+    if label.start != start || end <= start || end > raw.len() || end-start <= 20 { return None; }
+    parse_u64(&raw[start+20..end])?;
+    let tail = words(&raw[end..raw.len()])?;
+    if !equal(&tail,b": ; return UNIT; }") { return None; }
+    let target = concat(b"goto ",&raw[start..end])?;
+    concat(&target,b";")
+}
+
+fn simd_exit(raw: &[u8]) -> Option<()> uses alloc {
+    let label = jump(&raw)?;
+    let call = find(&raw,b"zAdvSIMDExpandImm(",0);
+    let end = find(&raw,b";",call);
+    if call >= end || end >= raw.len() || raw[end-1] != 41 { return None; }
+    let rest = copy(&raw[end+1..raw.len()])?;
+    let at = trim_ascii(&rest);
+    let first = concat(b"if (have_exception) {  ",&label)?;
+    let test = concat(&first,b"  }")?;
+    if at.start > rest.len() || !starts_with(&rest[at.start..rest.len()],&test) { return None; }
+    Some(())
+}
+
+fn signedness(out: &mut Writer, d: &[u8], extra: usize) -> Option<()> uses alloc {
+    let src = item(&d,extra,0);
+    let tree = item(&d,extra,1);
+    let raw = string(&d,item(&d,extra,2))?;
+    let sign = if is_value(&d,src,b"[\"true\"]") && is_value(&d,tree,b"[\"bool\",\"true\"]") {
+        put(&mut out,b".byte true");
+        copy(b"zis_unsigned = true;")?
+    } else {
+        if !is_value(&d,src,b"[\"false\"]") || !is_value(&d,tree,b"[\"bool\",\"false\"]") {
+            return None;
+        }
+        put(&mut out,b".byte false");
+        copy(b"zis_unsigned = false;")?
+    };
+    let start = find(&raw,&sign,0);
+    if start >= raw.len() || sign.len() > raw.len()-start { return None; }
+    let next = find(&raw,b";",start+sign.len());
+    if next <= start+sign.len() || next >= raw.len() { return None; }
+    let call = find(&raw,b"zasl_Int(",next+1);
+    let last = find(&raw,b";",call);
+    if call <= next+1 || call >= last || last >= raw.len() ||
+       !ends_with(&raw[call..last],b"zis_unsigned)") { return None; }
+    Some(())
+}
+
+fn vector(out: &mut Writer, d: &[u8], width: usize, fields: usize, extra: usize)
+    -> Option<()> uses alloc {
+    if is_value(&d,width,b"[\"id\",\"datasize\"]") {
+        put(&mut out,b".vector true (.assembled (.field ");
+        location(&mut out,&d,fields,b"ftype")?;
+    } else {
+        if !is_value(&d,width,b"[\"id\",\"esize\"]") ||
+           !is_value(&d,item(&d,extra,0),b"[\"shl\",[\"lit\",\"8\"],[\"unsigned\",[\"id\",\"size\"]]]") ||
+           !is_value(&d,item(&d,extra,1),b"[\"shl\",[\"lit\",\"8\"],[\"unsigned\",[\"id\",\"zsizze\"]]]") {
+            return None;
+        }
+        put(&mut out,b".vector false (.assembled (.field ");
+        location(&mut out,&d,fields,b"size")?;
+    }
+    put(&mut out,b") (by decide))");
+    Some(())
+}
+
+fn carrier(op: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&op,b"undefined") || equal(&op,b"asl") { return copy(b"sail_int"); }
+    if equal(&op,b"undefined_enum") || equal(&op,b"reg_shift") { return copy(b"enum zSRType"); }
+    if equal(&op,b"reg_extend") { return copy(b"enum zExtendType"); }
+    if equal(&op,b"decode_shift") { return copy(b"enum zShiftType"); }
+    if equal(&op,b"round_mode") || equal(&op,b"fp_rm") || equal(&op,b"rounding") {
+        return copy(b"enum zFPRounding");
+    }
+    if equal(&op,b"vfp_imm") { return copy(b"sbits"); }
+    copy(b"uint64_t")
+}
+
+fn selector_rule(d: &[u8], op: &[u8], expr: usize, fields: usize, extra: usize)
+    -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let n = count(&d,expr)?;
+    if equal(&op,b"simd_imm") {
+        if n != 4 { return None; }
+        let raw = string(&d,extra)?;
+        simd_exit(&raw)?;
+        put(&mut out,b".simd");
+        for i in 1usize..4 { selector(&mut out,&d,item(&d,expr,i),fields)?; }
+        return finish(out);
+    }
+    if equal(&op,b"asl") {
+        if n != 3 || !is_value(&d,item(&d,expr,2),b"[\"id\",\"is_unsigned\"]") { return None; }
+        signedness(&mut out,&d,extra)?;
+    } else if equal(&op,b"vfp_imm") {
+        if n != 3 { return None; }
+        vector(&mut out,&d,item(&d,expr,2),fields,extra)?;
+    } else {
+        if n != 2 { return None; }
+        if equal(&op,b"a32_imm") { put(&mut out,b".immediate false"); }
+        else if equal(&op,b"t32_imm") { put(&mut out,b".immediate true"); }
+        else if equal(&op,b"reg_shift") { put(&mut out,b".lookup .regShift"); }
+        else if equal(&op,b"decode_shift") { put(&mut out,b".lookup .shift"); }
+        else if equal(&op,b"reg_extend") { put(&mut out,b".lookup .regExtend"); }
+        else if equal(&op,b"rounding") { put(&mut out,b".lookup .rounding"); }
+        else if equal(&op,b"fp_rm") { put(&mut out,b".lookup .rm"); }
+        else { return None; }
+    }
+    selector(&mut out,&d,item(&d,expr,1),fields)?;
+    finish(out)
+}
+
+// A record carries the pinned row, freshly recovered writer trees and
+// binding kind, target parameter carrier, slices and any extra source reads.
+pub fn rule(d: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= d.len() || count(&d,pos)? != 7 { return None; }
+    let row = array_offsets(&d,item(&d,pos,0))?;
+    if row.len() != 8 || !same(&d,row[5],item(&d,pos,1)) || !same(&d,row[6],item(&d,pos,2)) ||
+       !same(&d,row[7],item(&d,pos,3)) { return None; }
+    // A substituted literal must fail the same writer comparison at every slot.
+    if same_encoded(&d,item(&d,pos,3),b"[\"lit\",\"1\"]",0) { return None; }
+    let expr = row[6];
+    let actual = row[7];
+    let op = string(&d,item(&d,expr,0))?;
+    let typ = string(&d,item(&d,pos,4))?;
+    let expected = carrier(&op)?;
+    if !equal(&typ,&expected) { return None; }
+    let extra = item(&d,pos,6);
+    if equal(&op,b"undefined") {
+        if !is_value(&d,expr,b"[\"undefined\"]") || !is_value(&d,actual,b"[\"lit\",\"0\"]") ||
+           !(is_value(&d,extra,b"[\"undefined\"]") || is_value(&d,extra,b"[\"__UNKNOWN_integer()\"]")) {
+            return None;
+        }
+        return copy(b".unknownInt");
+    }
+    if equal(&op,b"undefined_enum") {
+        if !same(&d,expr,actual) || !is_value(&d,actual,b"[\"undefined_enum\",\"zundefined_SRType\"]") ||
+           !is_value(&d,extra,b"\"SRType\"") { return None; }
+        return copy(b".unknownShift");
+    }
+    if is_value(&d,expr,b"[\"carry\"]") { return copy(b".carry"); }
+    if is_value(&d,expr,b"[\"round_mode\",[\"fpcr\"]]") { return copy(b".current"); }
+    selector_rule(&d,&op,expr,item(&d,pos,5),extra)
+}
+
+// Select the exact fragment for the independent generated-token comparison.
+// The SVE width failure and the earlier feature failure have distinct sites.
+fn sve_pattern(template: &[u8], block: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = b"src/instrs64_sve.sail:23461.8-23461.32";
+    let b = b"src/instrs64_sve.sail:23399.8-23399.32";
+    if occurrences(&block,&a) == 1 { return replace_unique(&template,b"@",&a); }
+    if occurrences(&block,&b) == 1 { return replace_unique(&template,b"@",&b); }
+    None
+}
+
+pub fn width_block(d: &[u8], templates: &[u8], fixed: bool) -> Option<Vec<u8>> {
+    if d.len() == 0 || templates.len() == 0 || count(&d,0)? != 2 ||
+       count(&templates,0)? != 4 { return None; }
+    let source = string(&d,item(&d,0,0))?;
+    let c = string(&d,item(&d,0,1))?;
+    let normalized = words(&source)?;
+    let i = if fixed { 0usize } else { 1usize };
+    let arm = string(&templates,item(&templates,0,i))?;
+    let template = string(&templates,item(&templates,0,i+2))?;
+    let label = jump(&c)?;
+    let start = if fixed {
+        if !equal(&normalized,&arm) || occurrences(&c,b"int64_t zdatasizze;") != 1 { return None; }
+        find(&c,b"int64_t zdatasizze;",0)
+    } else {
+        if find(&normalized,&arm,0) >= normalized.len() || occurrences(&c,b" = (zsizze == ") != 1 {
+            return None;
+        }
+        let mark = find(&c,b" = (zsizze == ",0);
+        if mark >= c.len() { return None; }
+        let pos = find_last(&c[0..mark],b"bool zgaz3");
+        if pos >= mark { return None; }
+        pos
+    };
+    let call = if fixed { find(&c,b"zVFPExpandImm(",start) }
+               else { find(&c,b"shl_mach_int(",start) };
+    let close = find(&c,b";",call);
+    if start >= call || call >= close || close >= c.len() { return None; }
+    let block = copy(&c[start..close+1])?;
+    if find(&block,&label,0) == block.len() { return None; }
+    let pattern = if fixed { copy(&template)? } else { sve_pattern(&template,&block)? };
+    let expected = encode(&pattern)?;
+    let actual = encode(&block)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&expected);
+    put(&mut out,b",");
+    put(&mut out,&actual);
+    put(&mut out,b"]\n");
+    finish(out)
+}

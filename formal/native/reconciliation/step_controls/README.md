@@ -14,11 +14,10 @@ entire 80,444,388-byte result and the Lean runner's publication format.
 The ordinary test checks the pinned C observer and a small runtime fixture,
 including missing and doubled hooks, along with malformed replay results.
 
-In the [vector audit environment](../grouped-arm64.md), run the live
-file controls with
+Run the file controls with Kamotsu and jq.
 
 ```sh
-"$py" -OB "$d/step_replay.py" --controls
+sh "$d/step_replay.sh" --controls
 ```
 
 The [segment driver](../vector_segmented.py) supplies the authenticated
@@ -29,7 +28,7 @@ replacement requires a unique site, except for exactly three vector reads.
 These files are for trusted local builds. The launcher never runs a
 saved observer from an archive.
 
-The [observer](../step_replay.py) copies the archive through bounded
+The [recording reader](../step_archive) copies the archive through bounded
 file descriptors, exercises replacement during open, and collects
 framing, instrumentation and mode-selection errors. The [Makoto
 checker](src/main.mkt) checks the private snapshot identity and 22

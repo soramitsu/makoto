@@ -1,0 +1,81 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::field;
+use std::json::count;
+use std::json_value::encoded;
+use std::json_members::add;
+use std::json_order::sorted_ascii;
+use std::sha256::hex;
+
+fn pinned(registers: &[u8], graph: &[u8]) -> bool {
+    let r = hex(&registers);
+    let g = hex(&graph);
+    equal(&r,b"bd3cc0fadb7d86221c9f093859aaecc31c446f2d8ac79b9d11f7636d5b0cc43d") &&
+        equal(&g,b"d284d8555fa3f94a913ad3f7d5231ee551acfa3ebd00c392b93fa8a53b92a3dd")
+}
+
+pub fn record(report: &[u8], image: &[u8], registers: &[u8], graph: &[u8]) -> Option<Vec<u8>> {
+    if !trace::recognized(&image,false) || !pinned(&registers,&graph) { return None; }
+    let image_id = hex(&image);
+    let registers_id = hex(&registers);
+    let graph_id = hex(&graph);
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"snapshot",b"44b10531cb18ebbaebf8ac63f1b7a2f73950e693aeef874f216e759f31463d6e",true)?;
+    add(&mut fields,b"model",b"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa",true)?;
+    add(&mut fields,b"sail",b"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8",true)?;
+    add(&mut fields,b"image",&image_id,true)?;
+    add(&mut fields,b"pc_sha256",b"e45c62c5aa623a6dc734502082919ff19d0f523e3aa8950922a346ef53d03288",true)?;
+    add(&mut fields,b"lean_sha256",&registers_id,true)?;
+    add(&mut fields,b"graph_sha256",&graph_id,true)?;
+    add(&mut fields,b"scope",b"conservative source identifier closure under generated C reference assumptions",true)?;
+    let extras = std::json_members::object(&fields)?;
+    let merged = std::json_members::overlay(&report,&extras)?;
+    let sorted = sorted_ascii(&merged)?;
+    let lines = std::json_text::indented(&sorted,2)?;
+    let data = concat(&lines,b"\n")?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+pub fn summary(report: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"{\"registers\": "); number(&mut out,count(&report,field(&report,0,b"registers"))? as u64);
+    put(&mut out,b", \"sites\": "); number(&mut out,count(&report,field(&report,0,b"sites"))? as u64);
+    put(&mut out,b", \"decoders\": "); number(&mut out,count(&report,field(&report,0,b"decoders"))? as u64);
+    put(&mut out,b", \"excluded\": "); number(&mut out,count(&report,field(&report,0,b"excluded"))? as u64);
+    put(&mut out,b", \"excluded_all\": "); number(&mut out,count(&report,field(&report,0,b"excluded_all"))? as u64);
+    put(&mut out,b", \"lean\": \"bd3cc0fadb7d86221c9f093859aaecc31c446f2d8ac79b9d11f7636d5b0cc43d\"}\n");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+pub fn sites(report: &[u8], registers: &[u8], graph: &[u8]) -> Option<Vec<u8>> {
+    if !pinned(&registers,&graph) { return None; }
+    encoded(&report,field(&report,0,b"sites"))
+}
+
+fn check(saved: &[u8], fresh: &[u8], ordinary: &[u8], gated: &[u8]) -> Option<()> uses alloc {
+    let graph = field(&saved,0,b"graph");
+    let a = encoded(&saved,graph)?;
+    let b = encoded(&fresh,field(&fresh,0,b"graph"))?;
+    let expected = sorted_ascii(&a)?;
+    let actual = sorted_ascii(&b)?;
+    if !equal(&expected,&actual) { return None; }
+    let original = encoded(&saved,field(&saved,0,b"decoders"))?;
+    let selected = encoded(&fresh,field(&fresh,0,b"decoders"))?;
+    if !equal(&original,&selected) || count(&selected,0)? != 65 { return None; }
+    let calls = encoded(&saved,field(&saved,graph,b"ordinary"))?;
+    let cuts = encoded(&saved,field(&saved,graph,b"gated"))?;
+    if !equal(&calls,&ordinary) || !equal(&cuts,&gated) { return None; }
+    Some(())
+}
+
+pub fn compare(saved: &[u8], fresh: &[u8], ordinary: &[u8], gated: &[u8]) -> bool {
+    if saved.len() == 0 || fresh.len() == 0 { return false; }
+    check(&saved,&fresh,&ordinary,&gated) != None
+}

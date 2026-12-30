@@ -1,0 +1,651 @@
+// One decoder supplies field ranges, ordered C writes, enum declarations
+// and the paired actual arguments at each call. Walk backwards from each
+// use, checking line order and scratch lifetimes before classifying it.
+use std::byte_pattern::full_match;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::decimal::parse_u64;
+use std::json::count;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::source_text::escape_identifier;
+use std::source_text::unescape_identifier;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+struct Decoder {
+    fields: Index,
+    locals: Index,
+    enums: usize,
+}
+
+struct Assignment {
+    line: u64,
+    op: Vec<u8>,
+    rhs: Vec<u8>,
+    tree: usize,
+}
+
+struct Numeric {
+    name: Vec<u8>,
+    signed: bool,
+    source: Vec<u8>,
+    width: u64,
+    point: u64,
+    tree: usize,
+}
+
+fn require(ok: bool, reason: &[u8]) -> Option<()> uses io {
+    if ok { return Some(()); }
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn label(d: &[u8], p: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    string(&d,item(&d,p,i))
+}
+
+fn tagged(d: &[u8], p: usize, op: &[u8]) -> bool uses alloc {
+    match label(&d,p,0) { Some(tag) => equal(&tag,&op), None => false, }
+}
+
+fn number_at(d: &[u8], p: usize, i: usize) -> Option<u64> uses alloc {
+    unsigned(&d,item(&d,p,i))
+}
+
+fn truth(out: &mut Writer, value: bool) uses alloc {
+    if value { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+fn comma(out: &mut Writer, value: u64) uses alloc {
+    put(&mut out,b",");
+    number(&mut out,value);
+}
+
+fn open(out: &mut Writer, op: &[u8]) uses alloc {
+    put(&mut out,b"[\"");
+    put(&mut out,&op);
+    put(&mut out,b"\"");
+}
+
+fn local(d: &[u8], c: &Decoder, key: &[u8], limit: u64) -> Option<Vec<usize>> uses alloc,io {
+    let var = get(&c.locals,&key)?;
+    let rows = array_offsets(&d,item(&d,var,2))?;
+    if rows.len() == 0 { return None; }
+    let first = number_at(&d,rows[0],0)?;
+    let mut last = first;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let line = number_at(&d,rows[i],0)?;
+        require(last <= line && line < limit,b"unordered or missing writes")?;
+        last = line;
+    }
+    if starts_with(&key,b"zghz3") {
+        let marks = array_offsets(&d,item(&d,var,1))?;
+        require(marks.len() == 1 && number_at(&d,marks[0],0)? < first,
+                b"missing or repeated scratch initialization")?;
+    }
+    Some(rows)
+}
+
+fn one(d: &[u8], c: &Decoder, key: &[u8], limit: u64, op: &[u8]) -> Option<Assignment> uses alloc,io {
+    let writes = local(&d,&c,&key,limit)?;
+    if writes.len() != 1 { return None; }
+    let p = writes[0];
+    let kind = label(&d,p,1)?;
+    if op.len() > 0 && !equal(&kind,&op) {
+        let why = render_one(b"expected @0@ assignment",&op)?;
+        require(false,&why)?;
+    }
+    Some(Assignment {line:number_at(&d,p,0)?,op:kind,rhs:label(&d,p,2)?,tree:item(&d,p,4)})
+}
+
+fn marked(d: &[u8], c: &Decoder, key: &[u8], n: usize, typ: &[u8], line: u64) -> bool uses alloc {
+    let var = match get(&c.locals,&key) { Some(v) => v, None => { return false; }, };
+    let entries = item(&d,var,n);
+    let entry = item(&d,entries,0);
+    let t = match label(&d,entry,1) { Some(v) => v, None => { return false; }, };
+    if count(&d,entries) != Some(1) || !equal(&t,&typ) { return false; }
+    line == 0 || unsigned(&d,item(&d,entry,0)) == Some(line-1)
+}
+
+// Peel the optional widening of a machine integer to a Sail integer.
+fn integer(d: &[u8], c: &Decoder, y: &[u8], limit: u64, typ: &[u8])
+    -> Option<Assignment> uses alloc,io
+{
+    if equal(&typ,b"sail_int") {
+        return one(&d,&c,&y,limit,b"CONVERT_OF(sail_int, mach_int)");
+    }
+    require(equal(&typ,b"int64_t"),b"wrong numeric carrier")?;
+    Some(Assignment {line:limit,op:vec_new(),rhs:copy(&y)?,tree:d.len()})
+}
+
+fn conversion(d: &[u8], c: &Decoder, temp: &[u8], limit: u64) -> Option<Numeric> uses alloc,io {
+    let narrow = one(&d,&c,&temp,limit,b"=")?;
+    let names = full_match(&narrow.rhs,b"CONVERT_OF(mach_int, sail_int)(zghz3@d@)")?;
+    if names.len() != 1 { return None; }
+    let integer_name = concat(b"zghz3",&names[0])?;
+    let read = one(&d,&c,&integer_name,narrow.line,b"")?;
+    let signed = equal(&read.op,b"sail_signed");
+    require(signed || equal(&read.op,b"sail_unsigned"),b"wrong integer conversion")?;
+    let bits = one(&d,&c,&read.rhs,read.line,b"CONVERT_OF(lbits, fbits)")?;
+    let args = full_match(&bits.rhs,b"@w@, UINT64_C(@d@) , true")?;
+    if args.len() != 2 { return None; }
+    require(starts_with(&args[0],b"z") && bits.line > 0 && read.line > 0 &&
+            marked(&d,&c,&read.rhs,1,b"lbits",bits.line) &&
+            marked(&d,&c,&integer_name,1,b"sail_int",read.line),b"bad bit producer")?;
+    require(marked(&d,&c,&temp,0,b"int64_t",0),b"numeric local")?;
+    Some(Numeric {name:copy(&temp)?,signed:signed,source:copy(&args[0])?,
+                  width:parse_u64(&args[1])?,point:bits.line,tree:bits.tree})
+}
+
+fn path(d: &[u8], c: &Decoder, y: &[u8], limit: u64, typ: &[u8]) -> Option<Numeric> uses alloc,io {
+    let slot = integer(&d,&c,&y,limit,&typ)?;
+    let named = one(&d,&c,&slot.rhs,slot.line,b"=")?;
+    require(named.line > 0 && marked(&d,&c,&slot.rhs,0,b"int64_t",named.line),b"machine local")?;
+    let mut value = conversion(&d,&c,&named.rhs,named.line)?;
+    value.name = copy(&slot.rhs)?;
+    Some(value)
+}
+
+fn details(out: &mut Writer, n: &Numeric) uses alloc {
+    open(&mut out,&n.name);
+    put(&mut out,b",\"");
+    if n.signed { put(&mut out,b"signed"); } else { put(&mut out,b"unsigned"); }
+    put(&mut out,b"\",\"");
+    put(&mut out,&n.source);
+    put(&mut out,b"\"");
+    comma(&mut out,n.width);
+    comma(&mut out,n.point);
+    put(&mut out,b"]");
+}
+
+fn binary(text: &[u8]) -> Option<u64> uses alloc {
+    if text.len() < 3 || !starts_with(&text,b"0b") { return None; }
+    std::bit_text::parse_u64(&text[2..text.len()])
+}
+
+fn range(d: &[u8], p: usize) -> Option<[u64;2]> uses alloc {
+    let low = number_at(&d,p,0)?;
+    let width = number_at(&d,p,1)?;
+    if low >= 32 || width == 0 || width > 32-low { return None; }
+    Some([low,width])
+}
+
+fn located(out: &mut Writer, op: &[u8], bits: &[u64;2]) uses alloc {
+    open(&mut out,&op);
+    comma(&mut out,bits[0]);
+    comma(&mut out,bits[1]);
+}
+
+// A missing field or a computed child leaves the entire join open.
+// A successful projection preserves the exact tree, not just the width.
+fn pieces(out: &mut Writer, d: &[u8], c: &Decoder, p: usize, emitted: bool, depth: usize)
+    -> Option<u64> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let op = label(&d,p,0)?;
+    if equal(&op,b"id") {
+        let id = label(&d,p,1)?;
+        let key = if emitted { id } else { escape_identifier(&id,122)? };
+        let pos = match get(&c.fields,&key) { Some(n) => n, None => { return Some(0); }, };
+        let bits = range(&d,pos)?;
+        located(&mut out,b"field",&bits);
+        put(&mut out,b"]");
+        return Some(bits[1]);
+    }
+    if equal(&op,b"concat") {
+        put(&mut out,b"[\"join\",");
+        let left = pieces(&mut out,&d,&c,item(&d,p,1),emitted,depth-1)?;
+        put(&mut out,b",");
+        let right = pieces(&mut out,&d,&c,item(&d,p,2),emitted,depth-1)?;
+        put(&mut out,b"]");
+        if left == 0 || left > 32 || right == 0 || right > 32-left { return Some(0); }
+        return Some(left+right);
+    }
+    let mut width = 0u64;
+    let mut n = 0u64;
+    if equal(&op,b"bits_zero") { width = number_at(&d,p,1)?; }
+    else if equal(&op,b"lit") {
+        let text = label(&d,p,1)?;
+        if text.len() < 3 || !starts_with(&text,b"0b") { return Some(0); }
+        width = (text.len()-2) as u64;
+        n = binary(&text)?;
+    } else { return Some(0); }
+    open(&mut out,b"literal");
+    comma(&mut out,width);
+    comma(&mut out,n);
+    put(&mut out,b"]");
+    Some(width)
+}
+
+fn relation(eq: bool) -> Option<Vec<u8>> uses alloc {
+    if eq { return copy(b"=="); }
+    copy(b"!=")
+}
+
+fn branch(out: &mut Writer, d: &[u8], c: &Decoder, limit: u64, y: &[u8], typ: &[u8], bindings: usize)
+    -> Option<bool> uses alloc,io
+{
+    if count(&d,bindings)? != 1 { return Some(false); }
+    let text = label(&d,bindings,0)?;
+    let m = match full_match(&text,b"if @w@ @*@ @w@ then @d@ else @d@") {
+        Some(found) => found, None => { return Some(false); },
+    };
+    if m.len() != 5 { return None; }
+    let eq = equal(&m[1],b"==");
+    if !eq && !equal(&m[1],b"!=") { return Some(false); }
+    let n = match binary(&m[2]) { Some(value) => value, None => { return Some(false); }, };
+    let name = escape_identifier(&m[0],122)?;
+    let key = match get(&c.fields,&name) { Some(f) => f, None => { return Some(false); }, };
+    let bits = range(&d,key)?;
+    let slot = integer(&d,&c,&y,limit,&typ)?;
+    let assign = one(&d,&c,&slot.rhs,slot.line,b"=")?;
+    let rows = local(&d,&c,&assign.rhs,assign.line)?;
+    if rows.len() != 2 { return None; }
+    let line = number_at(&d,rows[0],0)?;
+    require(line == number_at(&d,rows[1],0)?,b"missing two-way choice")?;
+    let stmt = label(&d,rows[0],3)?;
+    let parts = full_match(&stmt,b"if (@w@) {  @w@ = INT64_C(@d@);  } else {  @w@ = INT64_C(@d@);  }")?;
+    if parts.len() != 5 { return None; }
+    require(starts_with(&parts[0],b"z") && equal(&parts[1],&assign.rhs) && equal(&parts[3],&assign.rhs)
+            && equal(&parts[2],&m[3]) && equal(&parts[4],&m[4]),b"different selected literals")?;
+    let cond = one(&d,&c,&parts[0],line,b"=")?;
+    let expected = render_three(b"(@0@ @1@ UINT64_C(@2@))",&name,&m[1],&m[2])?;
+    require(equal(&cond.rhs,&expected) && m[2].len() >= 2 &&
+            (m[2].len()-2) as u64 == bits[1],b"different literal guard")?;
+    located(&mut out,b"branch",&bits);
+    put(&mut out,b",");
+    truth(&mut out,eq);
+    comma(&mut out,n);
+    comma(&mut out,parse_u64(&m[3])?);
+    comma(&mut out,parse_u64(&m[4])?);
+    put(&mut out,b"]");
+    Some(true)
+}
+
+fn increment(d: &[u8], c: &Decoder, y: &[u8], limit: u64, field_name: &[u8], width: u64, n: u64)
+    -> Option<()> uses alloc,io
+{
+    let named = one(&d,&c,&y,limit,b"=")?;
+    let narrow = one(&d,&c,&named.rhs,named.line,b"=")?;
+    let id = full_match(&narrow.rhs,b"CONVERT_OF(mach_int, sail_int)(zghz3@d@)")?;
+    if id.len() != 1 { return None; }
+    let target = concat(b"zghz3",&id[0])?;
+    let add = one(&d,&c,&target,narrow.line,b"add_int")?;
+    let parts = full_match(&add.rhs,b"@w@, @w@")?;
+    if parts.len() != 2 { return None; }
+    let lhs = one(&d,&c,&parts[0],add.line,b"CONVERT_OF(sail_int, mach_int)")?;
+    let rhs = one(&d,&c,&parts[1],add.line,b"CONVERT_OF(sail_int, mach_int)")?;
+    let value = conversion(&d,&c,&lhs.rhs,lhs.line)?;
+    let numeral = std::decimal::digits(n)?;
+    let literal = render_one(b"INT64_C(@0@)",&numeral)?;
+    require(!value.signed && equal(&value.source,&field_name) && value.width == width &&
+            equal(&rhs.rhs,&literal),b"different increment")
+}
+
+struct Part {
+    name: Vec<u8>,
+    bits: [u64;2],
+    offset: u64,
+    width: u64,
+    bit: bool,
+}
+
+fn part(d: &[u8], c: &Decoder, p: usize) -> Option<Part> uses alloc {
+    let bit = tagged(&d,p,b"bit");
+    if !bit && !tagged(&d,p,b"slice") { return None; }
+    let id = item(&d,p,1);
+    if !tagged(&d,id,b"id") { return None; }
+    let field_name = label(&d,id,1)?;
+    let key = escape_identifier(&field_name,122)?;
+    let parent = range(&d,get(&c.fields,&key)?)?;
+    if bit {
+        let low = number_at(&d,p,2)?;
+        return Some(Part {name:key,bits:parent,offset:low,width:1,bit:true});
+    }
+    let hi = item(&d,p,2);
+    let lo = item(&d,p,3);
+    if !tagged(&d,hi,b"lit") || !tagged(&d,lo,b"lit") { return None; }
+    let a = label(&d,hi,1)?;
+    let b = label(&d,lo,1)?;
+    let high = parse_u64(&a)?;
+    let low = parse_u64(&b)?;
+    if high < low || high >= 64 { return None; }
+    Some(Part {name:key,bits:parent,offset:low,width:high-low+1,bit:false})
+}
+
+fn same_part(d: &[u8], actual: usize, selected: &Part) -> Option<()> uses alloc,io {
+    let base = item(&d,actual,1);
+    let name = label(&d,base,1)?;
+    require(tagged(&d,base,b"id") && equal(&name,&selected.name),b"different subfield source")?;
+    if selected.bit {
+        return require(tagged(&d,actual,b"bit") && number_at(&d,actual,2)? == selected.offset,
+                       b"different bit offset");
+    }
+    require(tagged(&d,actual,b"slice"),b"different subfield selection")?;
+    let hi = label(&d,item(&d,actual,2),1)?;
+    let lo = label(&d,item(&d,actual,3),1)?;
+    let p = parse_u64(&lo)?;
+    let q = parse_u64(&hi)?;
+    require(p == selected.offset && q >= p && q < 64 && q-p+1 == selected.width,
+            b"different bit offset")
+}
+
+fn temporary(key: &[u8]) -> bool uses alloc {
+    if key.len() <= 5 || (!starts_with(&key,b"zgaz3") && !starts_with(&key,b"zgsz3") &&
+       !starts_with(&key,b"zghz3")) { return false; }
+    match full_match(&key[5..key.len()],b"@d@") { Some(_) => true, None => false, }
+}
+
+fn comparison(out: &mut Writer, d: &[u8], c: &Decoder, limit: u64, slot: usize,
+              lhs: usize, rhs: usize, eq: bool) -> Option<bool> uses alloc,io {
+    if !tagged(&d,rhs,b"lit") { return Some(false); }
+    let literal = label(&d,rhs,1)?;
+    let y = label(&d,slot,1)?;
+    let typ = label(&d,slot,3)?;
+    let op = relation(eq)?;
+    match part(&d,&c,lhs) {
+        Some(selected) => {
+            let row = one(&d,&c,&y,limit,b"=")?;
+            let m = full_match(&row.rhs,b"(@w@ @*@ UINT64_C(@w@))")?;
+            if m.len() != 3 { return None; }
+            require(equal(&typ,b"bool") && starts_with(&m[0],b"z") && equal(&op,&m[1]) &&
+                    equal(&literal,&m[2]) && literal.len() >= 2 &&
+                    (literal.len()-2) as u64 == selected.width,b"different subfield comparison")?;
+            same_part(&d,row.tree,&selected)?;
+            located(&mut out,b"partTest",&selected.bits);
+            comma(&mut out,selected.offset);
+            comma(&mut out,selected.width);
+            put(&mut out,b",");
+            truth(&mut out,eq);
+        },
+        None => {
+            if !tagged(&d,lhs,b"id") { return Some(false); }
+            let name = label(&d,lhs,1)?;
+            let source = escape_identifier(&name,122)?;
+            let pos = match get(&c.fields,&source) { Some(f) => f, None => { return Some(false); }, };
+            let bits = range(&d,pos)?;
+            let row = one(&d,&c,&y,limit,b"=")?;
+            let expected = render_three(b"(@0@ @1@ UINT64_C(@2@))",&source,&op,&literal)?;
+            require(equal(&row.rhs,&expected) && equal(&typ,b"bool") && literal.len() >= 2 &&
+                    (literal.len()-2) as u64 == bits[1],b"different field comparison")?;
+            if eq { located(&mut out,b"eq",&bits); } else { located(&mut out,b"ne",&bits); }
+        },
+    }
+    comma(&mut out,binary(&literal)?);
+    put(&mut out,b"]");
+    Some(true)
+}
+
+fn scaled(out: &mut Writer, d: &[u8], c: &Decoder, limit: u64, slot: usize, lhs: usize, rhs: usize)
+    -> Option<bool> uses alloc,io
+{
+    let left = item(&d,rhs,1);
+    if !tagged(&d,lhs,b"lit") || !tagged(&d,rhs,b"unsigned") || !tagged(&d,left,b"id") {
+        return Some(false);
+    }
+    let digits = label(&d,lhs,1)?;
+    let amount = match parse_u64(&digits) { Some(n) => n, None => { return Some(false); }, };
+    let key = label(&d,left,1)?;
+    let name = escape_identifier(&key,122)?;
+    let pos = match get(&c.fields,&name) { Some(f) => f, None => { return Some(false); }, };
+    let bits = range(&d,pos)?;
+    if amount > 64 || bits[1] > 4 { return Some(false); }
+    let y = label(&d,slot,1)?;
+    let typ = label(&d,slot,3)?;
+    let alias = one(&d,&c,&y,limit,b"=")?;
+    let shift = one(&d,&c,&alias.rhs,alias.line,b"=")?;
+    let parts = match full_match(&shift.rhs,b"shl_mach_int(INT64_C(@d@), @w@)") {
+        Some(values) => values,
+        None => { require(false,b"different scaled operand")?; return None; },
+    };
+    if parts.len() != 2 { return None; }
+    require(equal(&typ,b"int64_t") && parse_u64(&parts[0])? == amount && starts_with(&parts[1],b"z"),
+            b"different scaled operand")?;
+    let x = conversion(&d,&c,&parts[1],shift.line)?;
+    require(!x.signed && equal(&name,&x.source) && x.width == bits[1],b"different scaled operand")?;
+    located(&mut out,b"shift",&bits);
+    comma(&mut out,amount);
+    put(&mut out,b"]");
+    Some(true)
+}
+
+fn numeric(out: &mut Writer, d: &[u8], c: &Decoder, limit: u64, slot: usize, lhs: usize, signed: bool)
+    -> Option<bool> uses alloc,io
+{
+    let x = label(&d,slot,0)?;
+    let y = label(&d,slot,1)?;
+    let typ = label(&d,slot,3)?;
+    let local_name = escape_identifier(&x,122)?;
+    if !signed {
+        match part(&d,&c,lhs) {
+            Some(selected) => {
+                let n = path(&d,&c,&y,limit,&typ)?;
+                require(!n.signed && n.width == selected.width && temporary(&n.source),
+                        b"different subfield conversion")?;
+                same_part(&d,n.tree,&selected)?;
+                located(&mut out,b"partVal",&selected.bits);
+                comma(&mut out,selected.offset);
+                comma(&mut out,selected.width);
+                put(&mut out,b"]");
+                return Some(true);
+            },
+            None => {},
+        }
+    }
+    if tagged(&d,lhs,b"id") {
+        let key = label(&d,lhs,1)?;
+        let name = escape_identifier(&key,122)?;
+        let pos = match get(&c.fields,&name) { Some(f) => f, None => { return Some(false); }, };
+        let bits = range(&d,pos)?;
+        let n = path(&d,&c,&y,limit,&typ)?;
+        require(equal(&n.name,&local_name) && n.signed == signed && equal(&n.source,&name) &&
+                n.width == bits[1],b"different direct integer source")?;
+        if signed { located(&mut out,b"signed",&bits); }
+        else { located(&mut out,b"unsigned",&bits); }
+        put(&mut out,b"]");
+        return Some(true);
+    }
+    if !tagged(&d,lhs,b"concat") { return Some(false); }
+    let mut sail = writer();
+    let width = pieces(&mut sail,&d,&c,lhs,false,64)?;
+    if width == 0 { return Some(false); }
+    let source = finish(sail)?;
+    let n = path(&d,&c,&y,limit,&typ)?;
+    require(equal(&n.name,&local_name) && n.signed == signed && n.width == width,b"different joined field")?;
+    let mut target = writer();
+    let actual = pieces(&mut target,&d,&c,n.tree,true,64)?;
+    let expression = finish(target)?;
+    require(actual == width && equal(&source,&expression),b"different joined field")?;
+    if signed { open(&mut out,b"joined_signed"); } else { open(&mut out,b"joined_unsigned"); }
+    put(&mut out,b",");
+    put(&mut out,&source);
+    put(&mut out,b"]");
+    Some(true)
+}
+
+fn named(out: &mut Writer, d: &[u8], c: &Decoder, limit: u64, slot: usize, tree: usize)
+    -> Option<bool> uses alloc,io
+{
+    let y = label(&d,slot,1)?;
+    let typ = label(&d,slot,3)?;
+    let id = label(&d,tree,1)?;
+    let name = escape_identifier(&id,122)?;
+    if equal(&typ,b"uint64_t") {
+        let pos = match get(&c.fields,&name) { Some(f) => f, None => { return Some(false); }, };
+        let bits = range(&d,pos)?;
+        let row = one(&d,&c,&y,limit,b"=")?;
+        require(equal(&row.rhs,&name),b"field copy")?;
+        located(&mut out,b"bits",&bits);
+        put(&mut out,b"]");
+        return Some(true);
+    }
+    if typ.len() < 7 || !starts_with(&typ,b"enum z") || is_value(&d,c.enums,b"null") {
+        return Some(false);
+    }
+    let key = unescape_identifier(&typ[5..typ.len()],122)?;
+    let names = array_offsets(&d,field(&d,c.enums,&key))?;
+    let row = one(&d,&c,&y,limit,b"=")?;
+    require(equal(&row.rhs,&name),b"enum constructor")?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let literal = string(&d,names[i])?;
+        if equal(&literal,&id) {
+            put(&mut out,b"[\"enumVal\",\"");
+            put(&mut out,&key);
+            put(&mut out,b"\"");
+            comma(&mut out,i as u64);
+            put(&mut out,b"]");
+            return Some(true);
+        }
+    }
+    require(false,b"enum constructor")?;
+    None
+}
+
+fn classify_slot(out: &mut Writer, d: &[u8], c: &Decoder, limit: u64, slot: usize)
+    -> Option<bool> uses alloc,io
+{
+    if count(&d,slot)? != 6 { return None; }
+    let x = label(&d,slot,0)?;
+    let y = label(&d,slot,1)?;
+    let kind = label(&d,slot,2)?;
+    let typ = label(&d,slot,3)?;
+    let tree = item(&d,slot,4);
+    let bindings = item(&d,slot,5);
+    if equal(&kind,b"literal") {
+        let literal = render_one(b"INT64_C(@0@)",&x)?;
+        require(equal(&typ,b"int64_t") && equal(&literal,&y),b"literal slot")?;
+        open(&mut out,b"integer_literal");
+        comma(&mut out,parse_u64(&x)?);
+        put(&mut out,b"]");
+        return Some(true);
+    }
+    let is_name = equal(&kind,b"name");
+    if !is_name && !equal(&kind,b"anonymous") && !equal(&kind,b"shadow") { return Some(false); }
+    match get(&c.fields,&y) {
+        Some(f) => {
+            let name = escape_identifier(&x,122)?;
+            require(equal(&name,&y) && equal(&typ,b"uint64_t"),b"unconverted field")?;
+            let bits = range(&d,f)?;
+            located(&mut out,b"bits",&bits);
+            put(&mut out,b"]");
+            return Some(true);
+        },
+        None => {},
+    }
+    let op = label(&d,tree,0)?;
+    let lhs = item(&d,tree,1);
+    let rhs = item(&d,tree,2);
+    if equal(&op,b"id") && is_name { return named(&mut out,&d,&c,limit,slot,tree); }
+    if equal(&op,b"writes") { return branch(&mut out,&d,&c,limit,&y,&typ,bindings); }
+    if equal(&op,b"unsigned") || equal(&op,b"signed") {
+        return numeric(&mut out,&d,&c,limit,slot,lhs,equal(&op,b"signed"));
+    }
+    if equal(&op,b"eq") || equal(&op,b"ne") {
+        return comparison(&mut out,&d,&c,limit,slot,lhs,rhs,equal(&op,b"eq"));
+    }
+    if equal(&op,b"shl") && is_name { return scaled(&mut out,&d,&c,limit,slot,lhs,rhs); }
+    if equal(&op,b"add") && tagged(&d,lhs,b"unsigned") && tagged(&d,rhs,b"lit") &&
+       tagged(&d,item(&d,lhs,1),b"id") && equal(&typ,b"int64_t") {
+        let digits = label(&d,rhs,1)?;
+        let n = match parse_u64(&digits) { Some(value) => value, None => { return Some(false); }, };
+        if n > 64 { return Some(false); }
+        let key = label(&d,item(&d,lhs,1),1)?;
+        let name = escape_identifier(&key,122)?;
+        let pos = match get(&c.fields,&name) { Some(f) => f, None => { return Some(false); }, };
+        let bits = range(&d,pos)?;
+        increment(&d,&c,&y,limit,&name,bits[1],n)?;
+        located(&mut out,b"increment",&bits);
+        comma(&mut out,n);
+        put(&mut out,b"]");
+        return Some(true);
+    }
+    if (!equal(&op,b"bool") && !equal(&op,b"lit")) || count(&d,bindings)? != 1 {
+        return Some(false);
+    }
+    let literal = string(&d,lhs)?;
+    let bound = label(&d,bindings,0)?;
+    if !equal(&literal,&bound) { return Some(false); }
+    if equal(&op,b"bool") {
+        let row = one(&d,&c,&y,limit,b"=")?;
+        require(equal(&typ,b"bool") && equal(&row.rhs,&literal) &&
+                (equal(&literal,b"true") || equal(&literal,b"false")),b"boolean literal")?;
+        put(&mut out,b"[\"boolVal\",\"");
+        put(&mut out,&literal);
+        put(&mut out,b"\"]");
+    } else {
+        let n = match parse_u64(&literal) { Some(value) => value, None => { return Some(false); }, };
+        let local_slot = integer(&d,&c,&y,limit,&typ)?;
+        let row = one(&d,&c,&local_slot.rhs,local_slot.line,b"=")?;
+        let expected = render_one(b"INT64_C(@0@)",&literal)?;
+        require(equal(&row.rhs,&expected),b"integer literal")?;
+        open(&mut out,b"local_literal");
+        comma(&mut out,n);
+        put(&mut out,b"]");
+    }
+    Some(true)
+}
+
+pub fn classify(d: &[u8], inspect: bool) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let entries = array_offsets(&d,0)?;
+    if entries.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let group = entries[i];
+        let c = Decoder {fields:index(&d,item(&d,group,0))?,locals:index(&d,item(&d,group,1))?,
+                         enums:item(&d,group,2)};
+        let calls = array_offsets(&d,item(&d,group,3))?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for j in 0usize..calls.len() {
+            if j >= calls.len() { return None; }
+            let limit = number_at(&d,calls[j],0)?;
+            let args = array_offsets(&d,item(&d,calls[j],1))?;
+            if j > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            if args.len() == 0 { put(&mut out,b"[\"unit\"]"); }
+            for k in 0usize..args.len() {
+                if k >= args.len() { return None; }
+                if k > 0 { put(&mut out,b","); }
+                let slot = args[k];
+                if inspect {
+                    let y = label(&d,slot,1)?;
+                    let typ = label(&d,slot,3)?;
+                    let n = path(&d,&c,&y,limit,&typ)?;
+                    details(&mut out,&n);
+                } else {
+                    let handled = classify_slot(&mut out,&d,&c,limit,slot)?;
+                    if !handled { put(&mut out,b"[\"other\"]"); }
+                }
+            }
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}

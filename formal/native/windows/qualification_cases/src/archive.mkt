@@ -1,0 +1,205 @@
+// Construct paired test reports without asking the validator for
+// observed instruction counts, schedules, module hashes or digests.
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn read(path:&[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    match std::file_snapshot::read(&path,16777216) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn write(path:&[u8], data:&[u8]) -> Option<()> uses fs {
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn join(dir:&[u8], leaf:&[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&leaf) { Ok(path) => Some(path), Err(_) => None, }
+}
+
+fn sources(modules:&[u8], row:usize, root:&[u8], dest:&[u8], shared:bool) -> Option<()> uses alloc,fs {
+    let start = if shared { field(&modules,row,b"static") } else { field(&modules,row,b"generated") };
+    let names = array_offsets(&modules,start)?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&modules,names[i])?;
+        let leaf = concat(&name,b".lean")?;
+        let safe = std::lean_sources::module_name(&leaf)?;
+        if !equal(&safe,&name) { return None; }
+        let path = join(&dest,&leaf)?;
+        if shared {
+            let input = if equal(&name,b"CoreJson") { join(&root,b"../../lean/audit/NativeProof/CoreJson.lean")? }
+                        else { join(&root,&leaf)? };
+            let text = read(&input)?;
+            write(&path,&text)?;
+        } else { write(&path,&name)?; }
+    }
+    Some(())
+}
+
+fn digest(label:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let hash = std::sha256::hex(&label);
+    concat(b"sha256:",&hash)
+}
+
+fn chunks(doc:&[u8], name:&[u8], print_hex:bool) -> Option<Vec<u8>> uses alloc {
+    let plans = array_offsets(&doc,field(&doc,0,b"writes"))?;
+    let mut out = writer();
+    if !print_hex { put(&mut out,b"["); }
+    for i in 0usize..plans.len() {
+        if i >= plans.len() { return None; }
+        let row = plans[i];
+        let label = string(&doc,item(&doc,row,0))?;
+        if !equal(&label,&name) { continue; }
+        let lengths = array_offsets(&doc,item(&doc,row,1))?;
+        for j in 0usize..lengths.len() {
+            if j >= lengths.len() { return None; }
+            let n = unsigned(&doc,lengths[j])?;
+            if n == 0 || n > 256 { return None; }
+            let mut bytes = std::bytes::repeat(97,n as usize)?;
+            let size = bytes.len();
+            if size == 0 { return None; }
+            if equal(&name,b"mask") { bytes[size-1] = 10; }
+            if print_hex {
+                std::byte_writer::hex_bytes(&mut out,&bytes,false);
+            } else {
+                if j > 0 { put(&mut out,b","); }
+                std::byte_writer::decimal_bytes(&mut out,&bytes,false);
+            }
+        }
+    }
+    if !print_hex { put(&mut out,b"]"); }
+    finish(out)
+}
+
+fn artifact(name:&[u8], ext:&[u8]) -> Option<Vec<u8>> uses alloc {
+    // The original archive fixture shares one set of logical observations
+    // across both architectures. Its synthetic file labels start at x86_64.
+    let base = concat(b"x86_64/",&name)?;
+    let file = concat(&base,&ext)?;
+    digest(&file)
+}
+
+fn entries(doc:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let members = member_offsets(&doc,field(&doc,0,b"fixtures"))?;
+    let observations = field(&doc,0,b"observations");
+    let tool = digest(b"x86_64")?;
+    let mut rows:Vec<u8> = vec_new();
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let obligation = members[i].value;
+        let name = string(&doc,members[i].key)?;
+        let sample = field(&doc,observations,&name);
+        let cases = array_offsets(&doc,item(&doc,sample,2))?;
+        let mut counts:Vec<u8> = vec_new();
+        for j in 0usize..cases.len() {
+            if j >= cases.len() { return None; }
+            let title = string(&doc,cases[j])?;
+            add_unsigned(&mut counts,&title,20)?;
+        }
+        let steps = object(&counts)?;
+        let core = digest(&name)?;
+        let cert = artifact(&name,b".ofuda")?;
+        let image = artifact(&name,b".exe")?;
+        let output = chunks(&doc,&name,true)?;
+        let mut row:Vec<u8> = vec_new();
+        add(&mut row,b"core",&core,true)?;
+        add_value(&mut row,b"obligations",&doc,obligation)?;
+        add(&mut row,b"toolchain",&tool,true)?;
+        add(&mut row,b"artifact",&image,true)?;
+        add(&mut row,b"ofuda",&cert,true)?;
+        add(&mut row,b"stdout_hex",&output,true)?;
+        add_value(&mut row,b"exit_status",&doc,item(&doc,sample,0))?;
+        add_value(&mut row,b"reference_cases",&doc,item(&doc,sample,1))?;
+        add(&mut row,b"steps",&steps,false)?;
+        let record = object(&row)?;
+        add(&mut rows,&name,&record,false)?;
+    }
+    object(&rows)
+}
+
+fn theorem(row:&mut Vec<u8>, key:&[u8], name:&[u8], suffix:&[u8]) -> Option<()> uses alloc {
+    let title = concat(&name,&suffix)?;
+    add(&mut row,&key,&title,true)
+}
+
+fn schedules(doc:&[u8], kind:&[u8], writes:bool) -> Option<Vec<u8>> uses alloc {
+    let samples = array_offsets(&doc,field(&doc,0,&kind))?;
+    let mut rows:Vec<u8> = vec_new();
+    for i in 0usize..samples.len() {
+        if i >= samples.len() { return None; }
+        let sample = samples[i];
+        let name = string(&doc,item(&doc,sample,0))?;
+        let program = string(&doc,item(&doc,sample,if writes { 0 } else { 1 }))?;
+        let image = artifact(&program,b".exe")?;
+        let mut row:Vec<u8> = vec_new();
+        add(&mut row,b"artifact",&image,true)?;
+        add_unsigned(&mut row,b"frames",37)?;
+        add_unsigned(&mut row,b"responses",80)?;
+        if writes {
+            let data = chunks(&doc,&name,false)?;
+            add(&mut row,b"chunks",&data,false)?;
+            theorem(&mut row,b"theorem",&name,b"_writes")?;
+            theorem(&mut row,b"success_theorem",&name,b"_successful_writes")?;
+            theorem(&mut row,b"mixed_theorem",&name,b"_mixed_writes")?;
+        } else {
+            add_value(&mut row,b"trigger",&doc,item(&doc,sample,2))?;
+            add_value(&mut row,b"message_hex",&doc,item(&doc,sample,3))?;
+            add_value(&mut row,b"live",&doc,item(&doc,sample,4))?;
+            theorem(&mut row,b"theorem",&name,b"_diagnostic")?;
+        }
+        let record = object(&row)?;
+        add(&mut rows,&name,&record,false)?;
+    }
+    object(&rows)
+}
+
+pub fn build(kind:&[u8], root:&[u8], dest:&[u8], fixtures:&[u8], modules:&[u8], origin:&[u8], plan:&[u8]) -> Option<()> {
+    let row = field(&modules,0,&kind);
+    if row >= modules.len() || dest.len() == 0 { return None; }
+    sources(&modules,row,&root,&dest,true)?;
+    sources(&modules,row,&root,&dest,false)?;
+    let manifest = std::file_manifest::tree(&dest,512,1,16777216)?;
+    let mut fields:Vec<u8> = vec_new();
+    add(&mut fields,b"source_sha256",&manifest,false)?;
+    add_value(&mut fields,b"architecture",&origin,field(&origin,0,b"arch"))?;
+    if equal(&kind,b"entries") {
+        let records = entries(&fixtures)?;
+        add(&mut fields,b"entries",&records,false)?;
+        add(&mut fields,b"provenance",&origin,false)?;
+        add(&mut fields,b"mutations",b"true",false)?;
+        add_value(&mut fields,b"read_theorems",&fixtures,field(&fixtures,0,b"read_theorems"))?;
+        add_value(&mut fields,b"stream_theorems",&fixtures,field(&fixtures,0,b"stream_theorems"))?;
+    } else {
+        let writes = equal(&kind,b"writes");
+        if !writes && !equal(&kind,b"diagnostics") { return None; }
+        let parent = read(b"entries/results.json")?;
+        let hash = std::sha256::hex(&parent);
+        add(&mut fields,b"report_sha256",&hash,true)?;
+        let records = schedules(&fixtures,&kind,writes)?;
+        add(&mut fields,b"entries",&records,false)?;
+        add_value(&mut fields,b"core_theorems",&plan,field(&plan,0,b"theorems"))?;
+        add_value(&mut fields,b"contract_theorems",&plan,field(&plan,0,b"contract"))?;
+        add_value(&mut fields,b"release_theorems",&plan,field(&plan,0,b"release"))?;
+        if !writes { add_value(&mut fields,b"controls",&fixtures,field(&fixtures,0,b"controls"))?; }
+    }
+    let report = object(&fields)?;
+    let results = join(&dest,b"results.json")?;
+    let pin = join(&root,b"../../lean/lean-toolchain")?;
+    let toolchain = read(&pin)?;
+    let tool = join(&dest,b"lean-toolchain")?;
+    write(&tool,&toolchain)?;
+    write(&results,&report)
+}

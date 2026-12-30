@@ -1,0 +1,240 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::byte_pattern::search;
+use std::byte_pattern::match_at;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_object::Index;
+use std::json_object::get;
+use std::template::render_one;
+use std::template::render_two;
+
+fn assertion(doc: &[u8]) -> Option<()> uses alloc {
+    let head = item(&doc,0,0);
+    let steps = item(&doc,0,1);
+    let args = item(&doc,head,2);
+    if count(&doc,0)? != 2 || count(&doc,head)? != 3 ||
+       !is_value(&doc,item(&doc,head,0),b"\"unit\"") ||
+       !is_value(&doc,item(&doc,head,1),b"\"zUnreachable\"") || count(&doc,args)? != 1 ||
+       !is_value(&doc,item(&doc,item(&doc,args,0),0),b"\"unit\"") || count(&doc,steps)? != 4 {
+        return None;
+    }
+    let declaration = item(&doc,steps,0);
+    let call = item(&doc,steps,1);
+    let variable = string(&doc,item(&doc,declaration,1))?;
+    let decl = render_one(b"[\"declare\",\"@0@\",\"unit\"]",&variable)?;
+    let name = string(&doc,item(&doc,call,1))?;
+    let ret = render_one(b"[\"return\",[\"var\",\"@0@\"]]",&variable)?;
+    let rhs = item(&doc,call,2);
+    let inputs = item(&doc,rhs,2);
+    if !is_value(&doc,declaration,&decl) || !equal(&variable,&name) ||
+       !is_value(&doc,item(&doc,call,0),b"\"assign\"") ||
+       !is_value(&doc,item(&doc,rhs,0),b"\"call\"") ||
+       !is_value(&doc,item(&doc,rhs,1),b"\"sail_assert\"") || count(&doc,inputs)? != 2 ||
+       !is_value(&doc,item(&doc,inputs,0),b"[\"var\",\"false\"]") ||
+       !is_value(&doc,item(&doc,item(&doc,inputs,1),0),b"\"string\"") ||
+       !is_value(&doc,item(&doc,steps,2),&ret) ||
+       !is_value(&doc,item(&doc,steps,3),b"[\"return\",[\"var\",\"UNIT\"]]") { return None; }
+    Some(())
+}
+
+fn level(code: &[u8]) -> Option<()> uses alloc {
+    let hit = search(&code,b"uint64_t zEL2;@s@static void create_letbind_@d@(void) {@s@uint64_t zgsz3@d@;@s@zgsz3@d@ = UINT64_C(0b10);@s@zEL2 = zgsz3@d@;@s@let_end_@d@: ;@s@}",0)?;
+    if hit.captures.len() != 5 || !equal(&hit.captures[1],&hit.captures[2]) ||
+       !equal(&hit.captures[1],&hit.captures[3]) { return None; }
+    let call = render_one(b"\n  create_letbind_@0@();",&hit.captures[0])?;
+    if !std::source_text::unique(&code,&call) { return None; }
+    Some(())
+}
+
+pub fn declarations(base: &[u8], code: &[u8], fail: &[u8]) -> Option<Vec<u8>> {
+    let head = b"enum Exception = {";
+    let start = find(&base,&head,0);
+    if start >= base.len() || (start > 0 && base[start-1] != 10) ||
+       !std::source_text::unique(&base,&head) || head.len() > base.len()-start { return None; }
+    let i = start+head.len();
+    let end = find(&base,b"}",i);
+    if end <= i || end >= base.len() { return None; }
+    let raw = copy(&base[i..end])?;
+    let names = std::byte_fields::split_ranges(&raw,b",")?;
+    if names.len() != 41 { return None; }
+    let mut expected = writer();
+    put(&mut expected,b"enum zException { ");
+    let mut tags: Vec<u8> = vec_new();
+    let mut generated: Vec<u8> = vec_new();
+    for j in 0usize..41 {
+        if j >= names.len() { return None; }
+        let a = names[j].start;
+        let b = names[j].end;
+        if a >= b || b > raw.len() { return None; }
+        let part = copy(&raw[a..b])?;
+        let range = std::byte_fields::trim_ascii(&part);
+        let key = copy(&part[range.start..range.end])?;
+        let captures = std::byte_pattern::full_match(&key,b"Exception_@w@")?;
+        if captures.len() != 1 { return None; }
+        let escaped = std::source_text::escape_identifier(&key,122)?;
+        let value = std::decimal::digits(j as u64)?;
+        std::json_members::add(&mut tags,&key,&value,false)?;
+        std::json_members::add(&mut generated,&escaped,&value,false)?;
+        if j > 0 { put(&mut expected,b", "); }
+        put(&mut expected,&escaped);
+    }
+    put(&mut expected,b" };");
+    let binding = finish(expected)?;
+    if !std::source_text::unique(&code,&binding) ||
+       find(&base,b"let EL2 : bits(2) = 0b10",0) == base.len() ||
+       find(&base,b"function Unreachable () = {\n    assert(false)\n}",0) == base.len() { return None; }
+    level(&code)?;
+    assertion(&fail)?;
+    let out = render_two(b"[{@0@},{@1@}]",&tags,&generated)?;
+    if out.len() < 3 || !std::json_object::unique_names(&out) { return None; }
+    Some(out)
+}
+
+fn consume(text: &[u8], at: usize, key: &[u8]) -> Option<usize> {
+    if at > text.len() || key.len() > text.len()-at ||
+       !equal(&text[at..at+key.len()],&key) { return None; }
+    Some(at+key.len())
+}
+
+fn hex(value: &[u8]) -> Option<u64> {
+    for i in 0usize..value.len() {
+        if (value[i] < 48 || value[i] > 57) && (value[i] < 65 || value[i] > 70) { return None; }
+    }
+    std::hex::parse_u64(&value)
+}
+
+fn arms(out: &mut Writer, doc: &[u8], tags: &Index, text: &[u8], first: usize)
+    -> Option<usize> uses alloc
+{
+    let mut seen = std::byte_pool::pool();
+    let mut pos = first;
+    let mut n = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        if let Some(end) = consume(&text,pos,b"_=>{Unreachable()}};") { return Some(end); }
+        let arm = match_at(&text,b"@w@=>{ec=UInt(0x@w@)",pos)?;
+        if arm.captures.len() != 2 || n > 41 { return None; }
+        let uid = std::byte_pool::intern(&mut seen,&arm.captures[0])?;
+        if uid != n { return None; }
+        let tag = unsigned(&doc,get(&tags,&arm.captures[0])?)?;
+        let ec = hex(&arm.captures[1])?;
+        if n != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,tag);
+        put(&mut out,b",");
+        number(&mut out,ec);
+        let mut next = arm.end;
+        if let Some(stop) = consume(&text,next,b";il_is_valid=false") {
+            put(&mut out,b",false,");
+            next = stop;
+        } else {
+            put(&mut out,b",true,");
+        }
+        if let Some(stop) = consume(&text,next,b";assert(from_32)") {
+            put(&mut out,b"\"a32\"]");
+            next = stop;
+        } else if let Some(stop) = consume(&text,next,b";assert(not_bool(from_32))") {
+            put(&mut out,b"\"a64\"]");
+            next = stop;
+        } else {
+            put(&mut out,b"\"either\"]");
+        }
+        let end = consume(&text,next,b"},")?;
+        if end <= pos || end > text.len() { return None; }
+        pos = end;
+        n += 1;
+    }
+    None
+}
+
+fn guard(kind: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&kind,b"target_el==PSTATE.EL") {
+        return copy(b"[\"eq\",[\"targetEL\"],[\"currentEL\"]]");
+    }
+    if equal(&kind,b"PSTATE.EL==EL2") {
+        return copy(b"[\"eq\",[\"currentEL\"],[\"lit\",2]]");
+    }
+    if equal(&kind,b"not_bool(from_32)") {
+        return copy(b"[\"eq\",[\"from32\"],[\"lit\",0]]");
+    }
+    None
+}
+
+fn adjustment(out: &mut Writer, text: &[u8], first: usize) -> Option<usize> uses alloc {
+    let mut pos = consume(&text,first,b"if(")?;
+    let mut terms: Vec<u64> = vec_new();
+    while pos < text.len() decreases text.len()-pos {
+        let test = match_at(&text,b"ec==UInt(0x@w@)",pos)?;
+        if test.captures.len() != 1 { return None; }
+        let value = hex(&test.captures[0])?;
+        let ok = vec_try_reserve(&mut terms,1);
+        if !ok { return None; }
+        vec_push(&mut terms,value);
+        pos = test.end;
+        if pos == text.len() || text[pos] != 124 { break; }
+        pos += 1;
+    }
+    let start = consume(&text,pos,b")&")?;
+    let mid = find(&text,b"then{",start);
+    if mid <= start || mid >= text.len() || terms.len() == 0 { return None; }
+    let condition = guard(&text[start..mid])?;
+    let close = match_at(&text,b"then{ec=ec+@d@};",mid)?;
+    if close.captures.len() != 1 { return None; }
+    let increment = std::decimal::parse_u64(&close.captures[0])?;
+    for i in 0usize..terms.len() {
+        if i >= terms.len() { return None; }
+        put(&mut out,b"[\"choose\",[\"eq\",[\"x\"],[\"lit\",");
+        number(&mut out,terms[i]);
+        put(&mut out,b"]],[\"choose\",");
+        put(&mut out,&condition);
+        put(&mut out,b",[\"plus\",[\"x\"],[\"lit\",");
+        number(&mut out,increment);
+        put(&mut out,b"]],[\"x\"]],");
+    }
+    put(&mut out,b"[\"x\"]");
+    for i in 0usize..terms.len() { put(&mut out,b"]"); }
+    Some(close.end)
+}
+
+pub fn sail(doc: &[u8], source: &[u8], a64: bool) -> Option<Vec<u8>> {
+    let tags = std::json_object::index(&doc,0)?;
+    let text = std::source_text::compact(&source)?;
+    let head = if a64 {
+        consume(&text,0,b"functionAArch64_ExceptionClass(exceptype,target_el)={il_is_valid:bool=true;letfrom_32:bool=UsingAArch32();")?
+    } else {
+        consume(&text,0,b"functionAArch32_ExceptionClassexceptype={il_is_valid:bool=true;")?
+    };
+    let first = consume(&text,head,b"ec:int=undefined;matchexceptype{")?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    let mut pos = arms(&mut out,&doc,&tags,&text,first)?;
+    put(&mut out,b"],[");
+    let mut n = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        if !starts_with(&text[pos..text.len()],b"if(") { break; }
+        if n > 2 { return None; }
+        if n > 0 { put(&mut out,b","); }
+        let end = adjustment(&mut out,&text,pos)?;
+        if end <= pos || end > text.len() { return None; }
+        pos = end;
+        n += 1;
+    }
+    let _tail = consume(&text,pos,b"let'ec=ec;il:bits(1)=undefined;")?;
+    put(&mut out,b"]]");
+    let data = finish(out)?;
+    if data.len() <= 4 { return None; }
+    let rows = count(&data,item(&data,0,0))?;
+    if a64 && (rows != 39 || n != 2) { return None; }
+    if !a64 && (rows != 22 || n != 1) { return None; }
+    Some(data)
+}

@@ -1,0 +1,58 @@
+#!/bin/sh
+# Authenticate packet inputs before exposing any of them to independent
+# replay. Only repository scripts run during the saved evidence check.
+set -eu
+here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
+root=$(CDPATH='' cd -- "$here/../../.." && pwd -P)
+s1=$root/formal/lean/audit/S1
+usage() {
+    echo 'usage: regenerated_archive.sh --packet DIR [--recordings ZIP] [--reextract]'
+}
+case ${1:-} in -h|--help) usage; exit 0 ;; esac
+work=$(mktemp -d)
+work=$(CDPATH='' cd -- "$work" && pwd -P)
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+reader=${SAIL_ARCHIVE:-}
+if [ -z "$reader" ]; then
+    cp -R "$here/sail_archive/src" "$here/sail_archive/Kamotsu.toml" "$work/"
+    "${KAMOTSU:-kamotsu}" --package "$work" build >&2
+    reader=$work/target/debug/sail_archive
+fi
+if ! "$reader" options "$@" >"$work/options"; then usage >&2; exit 2; fi
+packet=$(jq -er '.packet' "$work/options")
+packet=$(CDPATH='' cd -- "$packet" && pwd -P)
+"$reader" files "$packet" "$root"
+"$reader" inputs "$packet" >"$work/base.zip"
+unset UNZIP UNZIPOPT ZIPINFO ZIPINFOOPT
+mkdir "$work/unpacked"
+unzip -q "$work/base.zip" -d "$work/unpacked"
+bundle=$work/unpacked/qualification-field-20261220
+test -d "$bundle"
+e=$packet/s1
+(
+    cd "$root"
+    sh "$s1/corevc_scalar.sh" identity --bundle "$bundle" --check-report "$e/scalar/identity.json"
+    sh "$s1/corevc_entry.sh" --bundle "$bundle" --check-report "$e/entry/entry.json"
+    bash "$s1/corevc_mixed.sh" --bundle "$e/mixed" --check-report "$e/mixed/report.json"
+    bash "$s1/corevc_structured.sh" --bundle "$e/structured/bundle" --check-report "$e/structured/structured.json"
+    bash "$s1/nested_loan/borrow_chain.sh" --audit archive --bundle "$e/ownership"
+    bash "$s1/nested_loan/borrow_certificate.sh" --bundle "$e/ownership"
+    bash "$s1/nested_loan/borrow_certificate_link.sh" --bundle "$e/ownership"
+)
+"$reader" generation "$packet/toolchain" >"$work/generation"
+"$reader" helpers "$packet/arm64/replay/observations.json" "$packet/arm64/helper-new.json" >/dev/null
+"${PYTHON:-python3.12}" -OBS "$here/regenerated_projection.py" --archive-proofs "$packet" "$bundle" "$work/generation"
+"$reader" recordings "$packet" "$here"
+if jq -e 'has("recordings")' "$work/options" >/dev/null; then
+    zip=$(jq -er '.recordings' "$work/options")
+    cp -- "$zip" "$work/recordings.zip"
+    member=$("$reader" companion "$packet" "$work/recordings.zip")
+    LC_ALL=C unzip -Z -t "$work/recordings.zip" >"$work/listing"
+    unzip -p "$work/recordings.zip" "$member" >"$work/manifest"
+    "$reader" listing "$packet" "$work/listing" "$work/manifest"
+fi
+if jq -e '.reextract' "$work/options" >/dev/null; then
+    "${PYTHON:-python3.12}" -OB "$here/regenerated_projection.py" --reextract "$packet" "$bundle"
+fi
+printf '%s\n' 'Saved bindings checked. No compiler, prover or emulator executed.'

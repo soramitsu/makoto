@@ -79,7 +79,7 @@ reject 'unexpected archive control verdict' archive bad
 sed 's/105/104/' "$fixtures/archive.json" >bad
 reject 'different private snapshot' archive bad
 zeros 8260 >entry
-zeros 2720 >tail
+zeros 2720 >./tail
 "$bin" callers "$fixtures/callers.json" entry entry tail tail
 reject 'different entry records' callers "$fixtures/callers.json" entry short tail tail
 reject 'different caller bytes' callers "$fixtures/callers.json" entry entry tail short
@@ -108,6 +108,12 @@ done
 zeros 4992 >state
 zeros 4 >pc
 reject 'invalid replay boundary' history state pc
+mkdir 0
+cp state 0/out
+cp pc 0/pc.bin
+reject 'invalid segment 0 memory.bin' recording .
+printf a >0/memory.bin
+reject 'invalid replay boundary' recording .
 zeros 96 >publication
 printf '911' >size
 printf '13958643712 50923864 418392 217952040 18993364 911\n' >totals
@@ -124,7 +130,7 @@ if test -n "${MAKOTO_TEST_STEP_HISTORY:-}"; then
     { zeros 8; printf '\300\047\011\000\000\000\000\000'; zeros 4976; } >state
     { zeros 8; printf '\133\106\015\000\000\000\000\000'; zeros 4976; } >last
     zeros 2400000 >pc
-    zeros 3479916 >tail
+    zeros 3479916 >./tail
     set --
     while test "$#" -lt 64; do set -- "$@" state pc; done
     "$bin" history "$@" last tail >schedule

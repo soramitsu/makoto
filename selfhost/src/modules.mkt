@@ -831,13 +831,50 @@ fn proof_model(catalog: &[u64], s: &[u8], file: usize, owner: usize, name: usize
     return s.len();
 }
 
+// The entry point has no #file marker. Its own contract models live
+// in #spec main. Keep proof frames and other modules out of this lookup.
+fn binary_model(catalog: &[u64], s: &[u8], name: usize) -> usize {
+    if catalog.len() != 0 {
+        let mut i: usize = 1;
+        if catalog[0] > 0 && catalog[0] <= catalog.len() as u64 { i = catalog[0] as usize; }
+        while i < catalog.len()
+            decreases catalog.len() - i
+        {
+            let mark = catalog[i] as usize;
+            if mark >= s.len() { return s.len(); }
+            if s[mark] == 35 && at(&s, next(&s, mark), b"spec") {
+                let file = next(&s, next(&s, mark));
+                if at(&s, file, b"main") { return local_spec(&s, file, name); }
+            }
+            i += 1;
+        }
+        return s.len();
+    }
+    let mut p = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let prior = p;
+        if frame_marker(&s, p) && at(&s, next(&s, p), b"spec") {
+            let file = next(&s, next(&s, p));
+            if at(&s, file, b"main") { return local_spec(&s, file, name); }
+        }
+        if at(&s, p, b"{") { p = body_close(&s, p); }
+        p = next(&s, p);
+        if p <= prior { return s.len(); }
+    }
+    return s.len();
+}
+
 pub fn spec_target(catalog: &[u64], s: &[u8], owner: usize, name: usize) -> usize {
     if owner >= s.len() || name >= s.len() { return s.len(); }
     let file: usize = file_of(&catalog, &s, owner);
     if file == 0 {
         let root = local_spec(&s, 0, name);
-        if root >= s.len() { return s.len(); }
-        return root;
+        if root < s.len() { return root; }
+        let contract = binary_model(&catalog, &s, name);
+        if contract < s.len() { return contract; }
+        return s.len();
     }
     if file >= s.len() { return s.len(); }
     let local: usize = local_spec(&s, interface(&catalog, &s, file, false), name);
@@ -930,7 +967,7 @@ pub fn predicate_item(catalog: &[u64], s: &[u8], keyword: usize) -> usize {
         return closing(&s, body_start_in(&catalog, &s, name));
     }
     if module == 0 {
-        // The root has no companion or outward visibility. Reject an
+        // Inline root models have no outward visibility. Reject an
         // imported, executable or repeated name before checking its body.
         if item == keyword || at(&s, name, b"main") || imported_path(&catalog, &s, 0, name) < s.len()
             || local_conflict(&s, 0, name, name)

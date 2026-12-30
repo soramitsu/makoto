@@ -1,0 +1,153 @@
+use std::byte_fields::line;
+use std::byte_fields::column;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::source_text::replace_first;
+use std::source_text::replace_unique;
+use std::template::render_one;
+use std::template::render_two;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::decimal::parse_u64;
+use std::json_members::add_unsigned;
+
+fn reasons() -> Option<Vec<u8>> uses alloc {
+    std::bytes::copy(b"[\"different _Z\",\"terminal ok vs Error_ExceptionTaken\",\"different _Z\",\"different __ExclusiveMonitorSet\",\"different SPERecordData\",\"different TSTATE\",\"different _Z\",\"missing predecessor\"]")
+}
+
+fn seeded(text: &[u8], key: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let head = line(&text,0)?;
+    if head.end > text.len() { return None; }
+    let prefix = render_one(b" reg @0@ ",&key)?;
+    let a = find(&text,&prefix,0);
+    if a >= head.end || prefix.len() >= head.end-a { return None; }
+    let start = a+prefix.len();
+    let stop = find(&text,b" reg ",start);
+    if stop <= start || stop > head.end { return None; }
+    let value = replace_first(&text[start..stop],&before,&after)?;
+    render_two(b" reg @0@ @1@ .",&key,&value)
+}
+
+fn edit(seeds: &[u8], row: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let a = find(&row,b" ",0);
+    if a >= row.len() { return None; }
+    let body = std::bytes::copy(&row[a+1..row.len()])?;
+    if i == 0 { return replace_unique(&body,b"b2048:e101221 ",b"b2048:e101220 "); }
+    if i == 1 { return replace_unique(&body,b" end -1 ",b" end 1 "); }
+    if i == 2 { return replace_unique(&body,b"i32 i2 i1 ",b"i32 i2 i2 "); }
+    if i == 3 { return replace_unique(&body,b" .",b" reg __ExclusiveMonitorSet t ."); }
+    if i == 4 || i == 5 {
+        let value = if i == 4 { seeded(&seeds,b"SPERecordData",b"v64 b8:0",b"v64 b8:1")? }
+                    else { seeded(&seeds,b"TSTATE",b"A b1:0",b"A b1:1")? };
+        return replace_unique(&body,b" .",&value);
+    }
+    if i == 6 { return replace_unique(&body,b" 1 execute_",b" 0 execute_"); }
+    replace_unique(&body,b" 1 execute_",b" 2 execute_")
+}
+
+pub fn controls(seeds: &[u8], bank: &[u8]) -> Option<Vec<u8>> {
+    let first = line(&bank,0)?;
+    let mut start = 0usize;
+    let mut stop = 0usize;
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while pos < bank.len()
+        decreases bank.len()-pos
+    {
+        let row = line(&bank,pos)?;
+        if row.next <= pos || count >= bank.len() { return None; }
+        if count == 5147 { start = pos; stop = row.end; }
+        count += 1;
+        pos = row.next;
+    }
+    if start >= stop || stop > bank.len() || first.end > bank.len() || count > 67108864 { return None; }
+    let mut out = writer();
+    let names = reasons()?;
+    put(&mut out,&names);
+    put(&mut out,b"\n");
+    put(&mut out,&bank);
+    for i in 0usize..8usize {
+        if i >= 8 { return None; }
+        let changed = if i < 6 { edit(&seeds,&bank[0..first.end],i)? }
+                      else { edit(&seeds,&bank[start..stop],i)? };
+        number(&mut out,(count+i) as u64);
+        put(&mut out,b" ");
+        put(&mut out,&changed);
+        put(&mut out,b"\n");
+    }
+    let data = finish(out)?;
+    if data.len() <= bank.len() { return None; }
+    Some(data)
+}
+
+fn answer(text: &[u8], i: usize, expected: &[u8], control: bool, counts: &mut [u64;4]) -> Option<()> {
+    let ordinal = column(&text,0,32)?;
+    if ordinal.end > text.len() || std::decimal::canonical_u64(&text[0..ordinal.end])? != i as u64 {
+        return None;
+    }
+    let mut start = ordinal.next;
+    for j in 0usize..4usize {
+        if j >= 4 { return None; }
+        let k = find(&text,b" ",start);
+        if start >= k || k >= text.len() { return None; }
+        if j == 0 || !control {
+            let n = parse_u64(&text[start..k])?;
+            if !control {
+                if (j == 0 && n == 0) || n > 18446744073709551615u64-counts[j] { return None; }
+                counts[j] += n;
+            }
+        }
+        start = k+1;
+    }
+    if start >= text.len() { return None; }
+    if !control {
+        if !equal(&text[start..text.len()],&expected) { return None; }
+    } else {
+        if !std::bytes::starts_with(&text[start..text.len()],b"FAILED ") { return None; }
+        let stop = text.len();
+        if expected.len() > stop-start || stop-start-expected.len() < 11 { return None; }
+        let a = stop-expected.len()-11;
+        if !equal(&text[a..a+9],b"Failure(\"") || !equal(&text[a+9..stop-2],&expected) ||
+           !equal(&text[stop-2..stop],b"\")") { return None; }
+    }
+    Some(())
+}
+
+pub fn verdicts(ordered: &[u8], text: &[u8]) -> Option<Vec<u8>> {
+    let results = array_offsets(&ordered,0)?;
+    let labels = reasons()?;
+    let controls_at = array_offsets(&labels,0)?;
+    let mut counts = [0u64;4];
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let row = line(&text,pos)?;
+        if row.next <= pos || row.end <= pos || row.end > text.len() || i >= text.len() { return None; }
+        let control = i >= results.len();
+        let expected = if i < results.len() {
+            string(&ordered,results[i])?
+        } else {
+            let j = i-results.len();
+            if j >= controls_at.len() { return None; }
+            string(&labels,controls_at[j])?
+        };
+        answer(&text[pos..row.end],i,&expected,control,&mut counts)?;
+        i += 1;
+        pos = row.next;
+    }
+    if i < results.len() || i-results.len() != controls_at.len() || results.len() == 0 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add_unsigned(&mut fields,b"steps",counts[0])?;
+    add_unsigned(&mut fields,b"calls",counts[1])?;
+    add_unsigned(&mut fields,b"reads",counts[2])?;
+    add_unsigned(&mut fields,b"writes",counts[3])?;
+    let data = std::json_members::object(&fields)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

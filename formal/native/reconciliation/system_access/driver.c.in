@@ -1,0 +1,45 @@
+
+#include <unistd.h>
+#include <sys/wait.h>
+extern struct zHCR_EL2_Type zHCR_EL2;
+extern bool zCheckTransactionalSystemAccess(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static bool test(unsigned x) {
+    return zCheckTransactionalSystemAccess((x>>14)&3,(x>>11)&7,(x>>7)&15,(x>>3)&15,x&7,x>>16);
+}
+static unsigned char skip_fault[1<<17];
+int main(void) {
+    if(fread(skip_fault,1,sizeof skip_fault,stdin)!=sizeof skip_fault) return 2;
+    model_init();
+    if(z__InitSystem(UNIT)!=UNIT || have_exception) return 3;
+    int err[2];
+    if(pipe(err)) return 4;
+    pid_t child=fork();
+    if(child<0) return 5;
+    if(!child) {
+        close(err[0]);
+        if(dup2(err[1],STDERR_FILENO)<0 || !freopen("/dev/null","w",stdout)) _exit(6);
+        close(err[1]);
+        for(unsigned i=0;i<sizeof skip_fault;i++) if(skip_fault[i]) {
+            (void)test(i);
+            _exit(7);
+        }
+        _exit(8);
+    }
+    close(err[1]);
+    int status;
+    if(waitpid(child,&status,0)!=child || !WIFEXITED(status) || WEXITSTATUS(status)!=EXIT_FAILURE) return 9;
+    char msg[512]={0};
+    ssize_t n=read(err[0],msg,sizeof(msg)-1);
+    close(err[0]);
+    if(n<=0 || !strstr(msg,"Assertion failed: src/impdefs.sail:694.20-694.21")) return 10;
+    for(unsigned el=0;el<4;el++) for(unsigned h=0;h<2;h++) {
+        zPSTATE.zEL=el;
+        zHCR_EL2.zbits=(uint64_t)h<<34;
+        for(unsigned i=0;i<sizeof skip_fault;i++) {
+            if(skip_fault[i]) continue;
+            int result=test(i);
+            if(have_exception || putchar(result)==EOF) return 11;
+        }
+    }
+    return fflush(stdout)!=0;
+}

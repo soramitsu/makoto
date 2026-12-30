@@ -9,6 +9,12 @@ use std::byte_writer::number;
 use std::byte_writer::finish;
 use std::bytes::equal;
 use std::bytes::find;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_order::sorted_ascii;
 use std::file_args::read_argument;
 use std::file_args::path_argument;
 use std::json::field;
@@ -195,7 +201,7 @@ fn crc_modules(d: &[u8], crc: usize, artifacts: usize) -> Option<()> uses alloc 
     if count(&d, sources)? != 10 || count(&d, objects)? != 10 || count(&d, artifacts)? != 10 {
         return None;
     }
-    let required = b"CrcCopyMemory CrcCopyBytes CrcScalarBytes CrcAffine CrcEdgeRegs CrcLaneStep CrcLaneImage CrcLaneDecode CrcCopyResult CrcStoreMutants";
+    let required = crc_names()?;
     let names = split_ranges(&required, b" ")?;
     for i in 0usize..names.len() {
         if i >= names.len() { return None; }
@@ -289,9 +295,710 @@ fn range_source(d: &[u8], generated: &[u8], supplied: &[u8]) -> Option<Vec<u8>> 
     finish(out)
 }
 
+// The archived inputs are names within the same frame proof tree.
+// Derive the module list from the checker, never from receipt paths.
+fn crc_names() -> Option<Vec<u8>> uses alloc {
+    copy(b"CrcCopyMemory CrcCopyBytes CrcScalarBytes CrcAffine CrcEdgeRegs CrcLaneStep CrcLaneImage CrcLaneDecode CrcCopyResult CrcStoreMutants")
+}
+
+fn file(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn digest(dir: &[u8], name: &[u8]) -> Option<[u8;64]> uses fs,alloc {
+    let path = file(&dir,&name)?;
+    match std::file_snapshot::digest(&path,0x1fffffffffffffff) {
+        Ok(record) => Some(record.hash),
+        Err(_) => None,
+    }
+}
+
+fn load(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let path = file(&dir,&name)?;
+    let raw = match std::file_snapshot::read(&path,67108864) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    sorted_ascii(&raw)
+}
+
+fn pin(fields: &mut Vec<u8>, key: &[u8], dir: &[u8], name: &[u8]) -> Option<()> uses fs,alloc {
+    let hash = digest(&dir,&name)?;
+    add(&mut fields,&key,&hash,true)
+}
+
+fn archive_leaf(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let record = std::json_object::checked(&d)?;
+    let pos = field(&record,0,b"proof_directory");
+    if pos == record.len() { return copy(b"."); }
+    let name = string(&record,pos)?;
+    if !std::bytes::starts_with(&name,b"proofs-") { return None; }
+    for i in 0usize..name.len() {
+        if i >= name.len() || name[i] == 47 || name[i] <= 13 { return None; }
+    }
+    Some(name)
+}
+
+fn open_entry(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"fns"))?;
+    let mut index = rows.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if named(&d,rows[i],b"\"open_frame\"") {
+            if index != rows.len() { return None; }
+            index = i;
+        }
+    }
+    if index >= rows.len() { return None; }
+    std::decimal::digits(index as u64)
+}
+
+fn crc_input(work: &[u8], directory: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let ids = load(&work,b"ids")?;
+    let frame = load(&work,b"prior")?;
+    let public = load(&work,b"public")?;
+    let crc = load(&work,b"crc")?;
+    let links = load(&work,b"links")?;
+    let pair = item(&links,0,0);
+    let body = string(&links,item(&links,pair,1))?;
+    if body.len() == 0 || body.len()%8 != 0 || count(&links,0)? != 1 { return None; }
+    let size = std::decimal::digits((body.len()/2) as u64)?;
+    let required = crc_names()?;
+    let names = split_ranges(&required,b" ")?;
+    let mut entries: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let a = names[i].start;
+        let b = names[i].end;
+        if a >= b || b > required.len() { return None; }
+        let source = concat(&required[a..b],b".lean")?;
+        let object_file = concat(&required[a..b],b".olean")?;
+        let src = digest(&directory,&source)?;
+        let obj = digest(&directory,&object_file)?;
+        let hashes = std::template::render_two(b"[\"@0@\",\"@1@\"]",&src,&obj)?;
+        add(&mut entries,&required[a..b],&hashes,false)?;
+    }
+    let artifacts = object(&entries)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"ids",&ids,false)?;
+    add(&mut fields,b"frame",&frame,false)?;
+    add(&mut fields,b"public",&public,false)?;
+    add(&mut fields,b"crc",&crc,false)?;
+    add(&mut fields,b"artifacts",&artifacts,false)?;
+    pin(&mut fields,b"success_sha256",&work,b"public")?;
+    pin(&mut fields,b"machine",&directory,b"machine/Crc64Image.olean")?;
+    add_value(&mut fields,b"address",&links,item(&links,pair,0))?;
+    add(&mut fields,b"bytes",&size,false)?;
+    object(&fields)
+}
+
+fn open_input(work: &[u8], linked: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let ids = load(&work,b"ids")?;
+    let prior = load(&work,b"prior")?;
+    let frame = load(&work,b"writers")?;
+    let modules = field(&frame,0,b"module_sha256");
+    for i in 0usize..2 {
+        let name = if i == 0 { copy(b"FrameSuccessCrc")? } else { copy(b"FrameOpenChecksum")? };
+        let module_path = concat(&name,b".olean")?;
+        let hash = digest(&linked,&module_path)?;
+        let expected = string(&frame,field(&frame,modules,&name))?;
+        if !equal(&hash,&expected) { return None; }
+    }
+    let hash = digest(&work,b"writers")?;
+    let binding = std::template::render_one(b"{\"native_frame\":\"@0@\"}",&hash)?;
+    let marked = std::json_edit::disjoint_union(&ids,&binding)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"prior",&prior,false)?;
+    add(&mut fields,b"frame",&frame,false)?;
+    add(&mut fields,b"ids",&marked,false)?;
+    object(&fields)
+}
+
+fn report(work: &[u8], out: &[u8], opening: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let base = load(&work,b"base")?;
+    let mut fields: Vec<u8> = vec_new();
+    let mut modules: Vec<u8> = vec_new();
+    let mut objects: Vec<u8> = vec_new();
+    let required = if opening { copy(b"FrameOpenObserved FrameOpenCalls FrameOpenSource FrameOpenLink FrameOpenMemory")? }
+        else { copy(b"FrameSuccessLink FrameSuccessPhysical FrameSuccessCalls FrameSuccessCrc FrameOpenChecksum")? };
+    let names = split_ranges(&required,b" ")?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let a = names[i].start;
+        let b = names[i].end;
+        if a >= b || b > required.len() { return None; }
+        let source = concat(&required[a..b],b".lean")?;
+        if opening {
+            let directory = if i == 0 { file(&out,b"observed")? }
+                else if i == 1 { file(&out,b"calls")? } else { copy(&out)? };
+            let row = module_hashes(&directory,&source,i < 2)?;
+            add(&mut modules,&required[a..b],&row,false)?;
+        } else {
+            let compiled = concat(&required[a..b],b".olean")?;
+            pin(&mut modules,&required[a..b],&out,&source)?;
+            pin(&mut objects,&required[a..b],&out,&compiled)?;
+        }
+    }
+    let proofs = object(&modules)?;
+    add(&mut fields,b"modules",&proofs,false)?;
+    if opening {
+        let native = load(&work,b"native")?;
+        let changes = load(&work,b"mutations")?;
+        pin(&mut fields,b"open_post_sha256",&work,b"post")?;
+        add(&mut fields,b"native",&native,false)?;
+        add(&mut fields,b"mutations",&changes,false)?;
+    } else {
+        let ids = load(&work,b"ids")?;
+        let objects = object(&objects)?;
+        let mut deps: Vec<u8> = vec_new();
+        pin(&mut deps,b"frame",&out,b"frame-caller.json")?;
+        pin(&mut deps,b"native_crc",&work,b"crc")?;
+        pin(&mut deps,b"public_writers",&work,b"public")?;
+        let prerequisites = object(&deps)?;
+        let controls = missing(&work)?;
+        add(&mut fields,b"missing_call_controls",&controls,false)?;
+        add(&mut fields,b"dependencies",&prerequisites,false)?;
+        add(&mut fields,b"module_sha256",&objects,false)?;
+        add_value(&mut fields,b"core",&ids,field(&ids,0,b"core"))?;
+        add_value(&mut fields,b"ofuda",&ids,field(&ids,0,b"ofuda"))?;
+        add_value(&mut fields,b"image_sha256",&ids,field(&ids,0,b"image_sha256"))?;
+    }
+    let extra = object(&fields)?;
+    let merged = std::json_edit::disjoint_union(&base,&extra)?;
+    pretty(&merged)
+}
+
+// Canonical assembly keeps the byte hashes used by later stages independent
+// of the host's JSON parser and representation of wide integers.
+fn pretty(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sorted = sorted_ascii(&doc)?;
+    let indented = std::json_text::indented(&sorted,2)?;
+    concat(&indented,b"\n")
+}
+
+fn member(out: &mut Vec<u8>, key: &[u8], d: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    add_value(&mut out,&key,&d,field(&d,0,&name))
+}
+
+fn check_value(d: &[u8], key: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let value = string(&d,field(&d,0,&key))?;
+    if !equal(&value,&expected) { return None; }
+    Some(())
+}
+
+fn labelled(dir: &[u8], name: &[u8], prefix: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let p = file(&dir,&name)?;
+    let raw = match std::file_snapshot::read(&p,67108864) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let bytes = concat(&prefix,&raw)?;
+    let hash = hex(&bytes);
+    concat(b"sha256:",&hash)
+}
+
+fn build_record(stage: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let build = load(&stage,b"inputs/build")?;
+    let image = digest(&stage,b"inputs/image")?;
+    let core = labelled(&stage,b"inputs/artifact",b"makoto.core.v1\x00")?;
+    let ofuda = labelled(&stage,b"inputs/ofuda",b"makoto.ofuda.v1\x00")?;
+    check_value(&build,b"image_sha256",&image)?;
+    check_value(&build,b"canonical_core",&core)?;
+    check_value(&build,b"source_certificate",&ofuda)?;
+    Some(build)
+}
+
+fn check_parent(stage: &[u8], parent: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let build = build_record(&stage)?;
+    let p = sorted_ascii(&parent)?;
+    let expected = std::json_value::encoded(&p,field(&p,0,b"build"))?;
+    if !equal(&expected,&build) { return None; }
+    Some(build)
+}
+
+fn success_report(work: &[u8], out: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let base = load(&work,b"base")?;
+    let ids = load(&work,b"ids")?;
+    let mut fields: Vec<u8> = vec_new();
+    member(&mut fields,b"image_sha256",&ids,b"image_sha256")?;
+    member(&mut fields,b"core",&ids,b"core")?;
+    member(&mut fields,b"ofuda",&ids,b"ofuda")?;
+    member(&mut fields,b"definitions_sha256",&ids,b"source_sha256")?;
+    pin(&mut fields,b"generated_some_clauses_sha256",&work,b"post")?;
+    let mut deps: Vec<u8> = vec_new();
+    pin(&mut deps,b"header",&work,b"header")?;
+    pin(&mut deps,b"word",&work,b"word")?;
+    pin(&mut deps,b"primitives",&work,b"primitives")?;
+    pin(&mut deps,b"writer",&work,b"writer")?;
+    let bound = object(&deps)?;
+    add(&mut fields,b"dependencies",&bound,false)?;
+    let controls = missing(&work)?;
+    add(&mut fields,b"missing_call_controls",&controls,false)?;
+    let parts = b"FrameSuccessParts FrameSuccessClauses FrameSuccessMemory FrameSuccessLink FrameSuccessPhysical FrameSealActions FrameSealAdmission FrameCopyActions FrameCopyAdmission";
+    let names = split_ranges(&parts,b" ")?;
+    let mut records: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let a = names[i].start;
+        let b = names[i].end;
+        if a >= b || b > parts.len() { return None; }
+        let directory = if i < 5 { copy(&out)? }
+            else if i == 5 { file(&out,b"seal_frame-actions")? }
+            else if i == 6 { file(&out,b"seal_frame-domain")? }
+            else if i == 7 { file(&out,b"write_frame-actions")? }
+            else { file(&out,b"write_frame-domain")? };
+        let source = concat(&parts[a..b],b".lean")?;
+        let info = module_hashes(&directory,&source,i >= 5)?;
+        add(&mut records,&parts[a..b],&info,false)?;
+    }
+    let all = object(&records)?;
+    add(&mut fields,b"modules",&all,false)?;
+    let info = object(&fields)?;
+    let merged = std::json_edit::disjoint_union(&base,&info)?;
+    pretty(&merged)
+}
+
+fn missing(work: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let mut changes: Vec<u8> = vec_new();
+    for i in 0usize..2 {
+        let mode = if i == 0 { copy(b"seal_frame")? } else { copy(b"write_frame")? };
+        let value = load(&work,&mode)?;
+        add(&mut changes,&mode,&value,false)?;
+    }
+    object(&changes)
+}
+
+fn module_hashes(directory: &[u8], source: &[u8], sat: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let mut record: Vec<u8> = vec_new();
+    pin(&mut record,b"source",&directory,&source)?;
+    if sat {
+        pin(&mut record,b"cnf",&directory,b"problem.cnf")?;
+        pin(&mut record,b"lrat",&directory,b"refutation.lrat")?;
+    }
+    object(&record)
+}
+
+fn frame_summary(stage: &[u8], linked: bool, closed: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let build = build_record(&stage)?;
+    let image = string(&build,field(&build,0,b"image_sha256"))?;
+    let header = load(&stage,b"header/header-source.json")?;
+    let primitives = load(&stage,b"primitives/frame-primitives.json")?;
+    let writers = load(&stage,b"writers/header-writer.json")?;
+    let word = load(&stage,b"word/frame-word.json")?;
+    let crc = load(&stage,b"range-source/source-bridge.json")?;
+    let defs = string(&header,field(&header,0,b"source_sha256"))?;
+    let original = string(&header,field(&header,0,b"core_sha256"))?;
+    check_value(&primitives,b"image_sha256",&image)?;
+    check_value(&header,b"image_sha256",&image)?;
+    check_value(&crc,b"image_sha256",&image)?;
+    check_value(&primitives,b"definitions_sha256",&defs)?;
+    check_value(&crc,b"source_defs_sha256",&defs)?;
+    check_value(&crc,b"core_sha256",&original)?;
+    let mut fields: Vec<u8> = vec_new();
+    let mut entries: Vec<u8> = vec_new();
+    let mut receipts: Vec<u8> = vec_new();
+    member(&mut fields,b"source",&header,b"source")?;
+    member(&mut fields,b"definitions",&header,b"definitions")?;
+    member(&mut fields,b"image_sha256",&build,b"image_sha256")?;
+    member(&mut fields,b"compiler_sha256",&build,b"compiler_sha256")?;
+    member(&mut fields,b"core",&build,b"canonical_core")?;
+    member(&mut fields,b"ofuda",&build,b"source_certificate")?;
+    member(&mut fields,b"private_writer",&writers,b"private_writer")?;
+    member(&mut fields,b"private_word",&word,b"theorem")?;
+    pin(&mut receipts,b"headers",&stage,b"header/header-source.json")?;
+    pin(&mut receipts,b"primitives",&stage,b"primitives/frame-primitives.json")?;
+    pin(&mut receipts,b"crc_range",&stage,b"range-source/source-bridge.json")?;
+    pin(&mut receipts,b"writers",&stage,b"writers/header-writer.json")?;
+    pin(&mut receipts,b"word",&stage,b"word/frame-word.json")?;
+    pin(&mut receipts,b"success",&stage,b"success/frame-success.json")?;
+    let theorems = field(&header,0,b"theorems");
+    let sources = field(&primitives,0,b"theorems");
+    add_value(&mut entries,b"frame::inspect_header",&header,item(&header,theorems,3))?;
+    add_value(&mut entries,b"frame::inspect_header_bounded",&header,item(&header,theorems,0))?;
+    add_value(&mut entries,b"frame::payload_start",&primitives,item(&primitives,sources,0))?;
+    add_value(&mut entries,b"frame::extend_crc",&primitives,item(&primitives,sources,1))?;
+    member(&mut entries,b"frame::extend_crc_range",&crc,b"theorem")?;
+    let success = if linked { load(&stage,b"native-frame/frame-success-crc.json")? }
+        else { load(&stage,b"success/frame-success.json")? };
+    let core = string(&build,field(&build,0,b"canonical_core"))?;
+    let cert = string(&build,field(&build,0,b"source_certificate"))?;
+    check_value(&success,b"core",&core)?;
+    check_value(&success,b"ofuda",&cert)?;
+    check_value(&success,b"image_sha256",&image)?;
+    if linked {
+        member(&mut fields,b"reader_checksum",&success,b"reader_checksum")?;
+        member(&mut fields,b"public_writer_crc_boundary",&success,b"domain")?;
+        pin(&mut receipts,b"native_frame",&stage,b"native-frame/frame-success-crc.json")?;
+        pin(&mut receipts,b"native_crc",&stage,b"native/crc-copy/crc64-copy-result.json")?;
+    } else {
+        member(&mut fields,b"public_writer_crc_boundary",&success,b"crc_boundary")?;
+    }
+    let mut results: Vec<u8> = vec_new();
+    let writers_pos = field(&writers,0,b"public_writers");
+    let outcomes = field(&success,0,b"entries");
+    if count(&writers,writers_pos)? != 2 || count(&success,outcomes)? != 2 { return None; }
+    for i in 0usize..2 {
+        let key = if i == 0 { copy(b"frame::seal_frame")? } else { copy(b"frame::write_frame")? };
+        let row = field(&writers,writers_pos,&key);
+        if count(&writers,row)? != 2 { return None; }
+        let a = std::json_value::encoded(&writers,item(&writers,row,0))?;
+        let b = std::json_value::encoded(&writers,item(&writers,row,1))?;
+        let c = std::json_value::encoded(&success,field(&success,outcomes,&key))?;
+        let parts = std::template::render_two(b"@0@,@1@",&a,&b)?;
+        let all = std::template::render_two(b"[@0@,@1@]",&parts,&c)?;
+        add(&mut results,&key,&all,false)?;
+        if linked { add(&mut entries,&key,&c,false)?; }
+    }
+    let public = object(&results)?;
+    add(&mut fields,b"public_writer_results",&public,false)?;
+    if closed {
+        let opened = load(&stage,b"frame-reader/open-frame-source.json")?;
+        let caller_hash = digest(&stage,b"native-frame/frame-success-crc.json")?;
+        let header_hash = digest(&stage,b"header/header-source.json")?;
+        check_value(&opened,b"image_sha256",&image)?;
+        check_value(&opened,b"core",&core)?;
+        check_value(&opened,b"ofuda",&cert)?;
+        check_value(&opened,b"crc_caller_sha256",&caller_hash)?;
+        check_value(&opened,b"signed_headers_sha256",&header_hash)?;
+        check_value(&opened,b"entry",b"frame::open_frame")?;
+        pin(&mut receipts,b"opened",&stage,b"frame-reader/open-frame-source.json")?;
+        member(&mut entries,b"frame::open_frame",&opened,b"theorem")?;
+    }
+    let checked = object(&entries)?;
+    let hashes = object(&receipts)?;
+    add(&mut fields,b"receipts",&hashes,false)?;
+    add(&mut fields,b"entries",&checked,false)?;
+    let summary = object(&fields)?;
+    pretty(&summary)
+}
+
+// The primitive observer sees Core ordinals. Recover each machine range from
+// the checked table again when pinning the theorem and resolution evidence.
+fn raw_file(work: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let path = file(&work,&name)?;
+    match std::file_snapshot::read(&path,67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn numeric(out: &mut Vec<u8>, key: &[u8], n: u64) -> Option<()> uses alloc {
+    let digits = std::decimal::digits(n)?;
+    add(&mut out,&key,&digits,false)
+}
+
+fn primitive_report(work: &[u8], out: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let image = raw_file(&work,b"image")?;
+    let ranges = load(&work,b"ranges")?;
+    let data = raw_file(&work,b"artifact")?;
+    let core = compact(&data)?;
+    let selected = entries(&core,false)?;
+    let mut items: Vec<u8> = vec_new();
+    let mut checks: Vec<u8> = vec_new();
+    for i in 0usize..2 {
+        let row = item(&selected,0,i);
+        let fid = unsigned(&selected,item(&selected,row,0))?;
+        let name = string(&selected,item(&selected,row,1))?;
+        let body = std::core_ranges::find(&ranges,fid,image.len())?;
+        if body.start >= body.end || body.end > image.len() { return None; }
+        let hash = hex(&image[body.start..body.end]);
+        let mut info: Vec<u8> = vec_new();
+        numeric(&mut info,b"id",fid)?;
+        numeric(&mut info,b"address",body.pc)?;
+        numeric(&mut info,b"bytes",(body.end-body.start) as u64)?;
+        add(&mut info,b"machine_sha256",&hash,true)?;
+        let encoded = object(&info)?;
+        add(&mut items,&name,&encoded,false)?;
+        let first = equal(&name,b"payload_start");
+        let label = if first { copy(b"offset")? } else { copy(b"crc")? };
+        let stage = file(&out,&label)?;
+        let source = if first { copy(b"NativeOffset.lean")? } else { copy(b"NativeCrc.lean")? };
+        let mut certs: Vec<u8> = vec_new();
+        pin(&mut certs,b"theorem_sha256",&stage,&source)?;
+        pin(&mut certs,b"cnf_sha256",&stage,b"problem.cnf")?;
+        pin(&mut certs,b"lrat_sha256",&stage,b"refutation.lrat")?;
+        let record = object(&certs)?;
+        add(&mut checks,&label,&record,false)?;
+    }
+    let rows = object(&items)?;
+    let assertions = object(&checks)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"entries",&rows,false)?;
+    add(&mut fields,b"checks",&assertions,false)?;
+    pin(&mut fields,b"image_sha256",&work,b"image")?;
+    pin(&mut fields,b"definitions_sha256",&work,b"definitions")?;
+    pin(&mut fields,b"source_join_sha256",&out,b"FramePrimitiveSource.lean")?;
+    add(&mut fields,b"theorems",b"[\"Norito.Release.FramePrimitives.linkedPayloadStart\",\"Norito.Release.FramePrimitives.linkedExtendCrc\"]",false)?;
+    let output = object(&fields)?;
+    pretty(&output)
+}
+
+// Change the signed magic byte before regenerating the independent equation.
+// Check the private interface and the exact typed literal before any edit.
+fn changed_magic(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fid = std::core_ranges::function_id(&d,b"frame",b"write_header")?;
+    let f = item(&d,field(&d,0,b"fns"),fid as usize);
+    if !is_value(&d,field(&d,f,b"ret"),b"\"Unit\"")
+        || !is_value(&d,field(&d,f,b"public"),b"false") { return None; }
+    let params = array_offsets(&d,field(&d,f,b"params"))?;
+    if params.len() != 5 { return None; }
+    for i in 0usize..5 {
+        if i >= params.len() { return None; }
+        let mode = field(&d,params[i],b"mode");
+        if i == 0 {
+            if !is_value(&d,mode,b"\"RefMut\"") { return None; }
+        } else if i == 1 {
+            if !is_value(&d,mode,b"\"Ref\"") { return None; }
+        } else if !is_value(&d,mode,b"\"Value\"") { return None; }
+    }
+    let literal = std::json_pointer::resolve(&d,f,b"/body/1/kind/Assign/src/Const/Int")?;
+    if count(&d,literal)? != 2 || !is_value(&d,field(&d,literal,b"ty"),b"\"U8\"") { return None; }
+    let p = field(&d,literal,b"value");
+    if !is_value(&d,p,b"\"78\"") { return None; }
+    std::json_edit::replace_value(&d,p,b"\"77\"")
+}
+
+fn changed_model(model: &[u8], control: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !unique(&model,b"theorem source_effect") { return None; }
+    let cut = find(&model,b"theorem source_effect",0);
+    if cut >= model.len() { return None; }
+    let start = std::source_text::replace_all(&model[0..cut],b"Norito.Release.HeaderWriter",
+                                              b"Norito.Release.HeaderWriterControl")?;
+    let mut text = writer();
+    put(&mut text,&start);
+    put(&mut text,b"\n");
+    put(&mut text,&control);
+    finish(text)
+}
+
+// A changed instruction is admissible only at the exact source-value store
+// identified by the independent projection. Replay the same edit for the receipt.
+fn word_bytes(work: &[u8], words: bool, record: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let raw = raw_file(&work,b"artifact")?;
+    let core = compact(&raw)?;
+    let image = raw_file(&work,b"image")?;
+    let ranges = load(&work,b"ranges")?;
+    let id = std::core_ranges::function_id(&core,b"frame",b"write_word")?;
+    let body = std::core_ranges::find(&ranges,id,image.len())?;
+    if body.start >= body.end || body.end > image.len() || (body.end-body.start)%4 != 0 { return None; }
+    let mut code = copy(&image[body.start..body.end])?;
+    if words {
+        let mut list = writer();
+        std::byte_writer::decimal_words_le(&mut list,&code,false);
+        return finish(list);
+    }
+    let edit = load(&work,b"edit")?;
+    let index = unsigned(&edit,field(&edit,0,b"index"))?;
+    let original = unsigned(&edit,field(&edit,0,b"original"))?;
+    let new = unsigned(&edit,field(&edit,0,b"altered"))?;
+    if index >= (code.len()/4) as u64 || original != 0xf8216902 || new != 0xf8216901 { return None; }
+    let offset = (index as usize)*4;
+    if std::little_endian::load32(&code,offset) != original as u32 { return None; }
+    let changed = std::little_endian::store32(&mut code,offset,new as u32);
+    if !changed { return None; }
+    if !record { return Some(code); }
+    let observed = raw_file(&work,b"changed-code")?;
+    if !equal(&observed,&code) || body.pc > u64::MAX-offset as u64 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    numeric(&mut fields,b"pc",body.pc+offset as u64)?;
+    numeric(&mut fields,b"original",original)?;
+    numeric(&mut fields,b"altered",new)?;
+    object(&fields)
+}
+
+fn signed_fields(work: &[u8], fields: &mut Vec<u8>) -> Option<()> uses fs,alloc {
+    let ids = load(&work,b"ids")?;
+    member(&mut fields,b"core",&ids,b"core")?;
+    member(&mut fields,b"ofuda",&ids,b"ofuda")?;
+    member(&mut fields,b"image_sha256",&ids,b"image_sha256")?;
+    let signed = load(&work,b"signed")?;
+    add(&mut fields,b"source",&signed,false)
+}
+
+fn word_report(work: &[u8], out: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let base = load(&work,b"word-base")?;
+    let mut fields: Vec<u8> = vec_new();
+    signed_fields(&work,&mut fields)?;
+    pin(&mut fields,b"proof",&out,b"FrameWordSource.lean")?;
+    let dir = file(&out,b"native")?;
+    let native = module_hashes(&dir,b"FrameWordRange.lean",true)?;
+    add(&mut fields,b"native",&native,false)?;
+    let mutation = word_bytes(&work,false,true)?;
+    let digest = digest(&out,b"FrameWordRangeControl.lean")?;
+    let source = encode(&digest)?;
+    let control = std::json_edit::set_member(&mutation,0,b"source",&source)?;
+    add(&mut fields,b"control",&control,false)?;
+    let report = object(&fields)?;
+    let merged = std::json_edit::disjoint_union(&base,&report)?;
+    pretty(&merged)
+}
+
+fn writer_posts(d: &[u8], rows: &[usize], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let stem = concat(b"frame::",&name)?;
+    let prefix = concat(&stem,b"#")?;
+    let mut list = writer();
+    let mut first = true;
+    put(&mut list,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let id = string(&d,field(&d,row,b"id"))?;
+        if std::bytes::starts_with(&id,&prefix) && is_value(&d,field(&d,row,b"class"),b"\"postcondition\"") {
+            if !first { put(&mut list,b","); }
+            first = false;
+            quoted(&mut list,&id)?;
+        }
+    }
+    if first { return None; }
+    put(&mut list,b"]");
+    finish(list)
+}
+
+fn writer_inputs(work: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let ids = load(&work,b"ids")?;
+    let image = string(&ids,field(&ids,0,b"image_sha256"))?;
+    let header = load(&work,b"header")?;
+    let primitive = load(&work,b"primitive")?;
+    check_value(&header,b"image_sha256",&image)?;
+    check_value(&primitive,b"image_sha256",&image)?;
+    let cert = raw_file(&work,b"ofuda")?;
+    let d = compact(&cert)?;
+    let rows = array_offsets(&d,field(&d,0,b"obligations"))?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..3 {
+        let name = if i == 0 { copy(b"write_header")? }
+            else if i == 1 { copy(b"seal_frame")? } else { copy(b"write_frame")? };
+        let ids = writer_posts(&d,&rows,&name)?;
+        add(&mut fields,&name,&ids,false)?;
+    }
+    object(&fields)
+}
+
+fn writer_modules(out: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let modules = b"HeaderWriterModel HeaderWriterPost HeaderWriterRefusal HeaderWriterLink HeaderWriterClauses HeaderWordStore HeaderStoreWordBits WrittenPlain WrittenPadded SealWriterRefusal CopyWriterRefusal";
+    let names = split_ranges(&modules,b" ")?;
+    let mut records: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let a = names[i].start;
+        let b = names[i].end;
+        if a >= b || b > modules.len() { return None; }
+        let directory = if i < 5 { copy(&out)? }
+            else if i == 5 { file(&out,b"word")? }
+            else if i == 6 { file(&out,b"bits")? }
+            else if i == 7 { file(&out,b"Plain")? }
+            else if i == 8 { file(&out,b"Padded")? }
+            else if i == 9 { file(&out,b"seal_frame")? }
+            else { file(&out,b"write_frame")? };
+        let source = concat(&modules[a..b],b".lean")?;
+        let info = module_hashes(&directory,&source,i >= 5)?;
+        add(&mut records,&modules[a..b],&info,false)?;
+    }
+    object(&records)
+}
+
+fn writer_report(work: &[u8], out: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let template = load(&work,b"writer-contract")?;
+    let ids = load(&work,b"ids")?;
+    let image = string(&ids,field(&ids,0,b"image_sha256"))?;
+    let physical = load(&out,b"physical/link-slot-header.json")?;
+    check_value(&physical,b"image_sha256",&image)?;
+    let mut fields: Vec<u8> = vec_new();
+    signed_fields(&work,&mut fields)?;
+    member(&mut fields,b"definitions_sha256",&ids,b"source_sha256")?;
+    pin(&mut fields,b"generated_clauses_sha256",&work,b"post")?;
+    pin(&mut fields,b"physical_receipt_sha256",&out,b"physical/link-slot-header.json")?;
+    let posts = writer_inputs(&work)?;
+    add(&mut fields,b"source_postconditions",&posts,false)?;
+    let modules = writer_modules(&out)?;
+    add(&mut fields,b"modules",&modules,false)?;
+    let mut changes: Vec<u8> = vec_new();
+    for i in 0usize..3 {
+        let name = if i == 0 { copy(b"native_header")? }
+            else if i == 1 { copy(b"seal_frame")? } else { copy(b"write_frame")? };
+        let controls = load(&work,&name)?;
+        let n = unsigned(&controls,0)?;
+        numeric(&mut changes,&name,n)?;
+    }
+    pin(&mut changes,b"changed_core_magic",&out,b"HeaderWriterControl.lean")?;
+    let controls = object(&changes)?;
+    add(&mut fields,b"controls",&controls,false)?;
+    let mut counts: Vec<u8> = vec_new();
+    numeric(&mut counts,b"reached",count(&physical,field(&physical,0,b"reached_indirect_stores"))? as u64)?;
+    numeric(&mut counts,b"source_unreachable",count(&physical,field(&physical,0,b"unreachable_on_source_domain"))? as u64)?;
+    let indirect = object(&counts)?;
+    add(&mut fields,b"indirect_stores",&indirect,false)?;
+    let report = object(&fields)?;
+    let merged = std::json_edit::disjoint_union(&template,&report)?;
+    pretty(&merged)
+}
+
 fn run() -> Option<Vec<u8>> uses env, fs, alloc {
     let mode = path_argument(1)?;
-    let short = equal(&mode, b"range-entry") || equal(&mode, b"primitives");
+    if equal(&mode,b"word-bytes") || equal(&mode,b"word-change") || equal(&mode,b"writer-inputs") {
+        let mut tail = [0u8;1];
+        let extra = os_arg(3,&mut tail);
+        if extra != -2 { return None; }
+        let work = path_argument(2)?;
+        if equal(&mode,b"writer-inputs") { return writer_inputs(&work); }
+        return word_bytes(&work,equal(&mode,b"word-bytes"),false);
+    }
+    if equal(&mode,b"primitive-report") || equal(&mode,b"word-report")
+        || equal(&mode,b"writer-report") || equal(&mode,b"sat-report")
+        || equal(&mode,b"header-model") || equal(&mode,b"header-bits") || equal(&mode,b"header-control") {
+        let mut tail = [0u8;1];
+        let extra = os_arg(4,&mut tail);
+        if extra != -2 { return None; }
+        if equal(&mode,b"header-model") || equal(&mode,b"header-bits") || equal(&mode,b"header-control") {
+            let template = read_argument(2,1048576)?;
+            let body = read_argument(3,1048576)?;
+            if equal(&mode,b"header-model") { return replace_unique(&template,b"CORE_BODY",&body); }
+            if equal(&mode,b"header-bits") { return replace_unique(&template,b"CORE_AUDIT",&body); }
+            return changed_model(&template,&body);
+        }
+        let work = path_argument(2)?;
+        let dir = path_argument(3)?;
+        if equal(&mode,b"primitive-report") { return primitive_report(&work,&dir); }
+        if equal(&mode,b"word-report") { return word_report(&work,&dir); }
+        if equal(&mode,b"sat-report") { return module_hashes(&work,&dir,true); }
+        return writer_report(&work,&dir);
+    }
+    if equal(&mode,b"build") || equal(&mode,b"partial") || equal(&mode,b"linked")
+        || equal(&mode,b"complete") {
+        let mut tail = [0u8;1];
+        let extra = os_arg(3,&mut tail);
+        if extra != -2 { return None; }
+        let stage = path_argument(2)?;
+        if equal(&mode,b"build") { return build_record(&stage); }
+        return frame_summary(&stage,!equal(&mode,b"partial"),equal(&mode,b"complete"));
+    }
+    if equal(&mode,b"success-report") || equal(&mode,b"success-source") || equal(&mode,b"parent")
+        || equal(&mode,b"crc-input") || equal(&mode,b"open-input")
+        || equal(&mode,b"open-report") || equal(&mode,b"crc-report")
+        || equal(&mode,b"open-source") {
+        let mut excess = [0u8;1];
+        let next_arg = os_arg(4,&mut excess);
+        if next_arg != -2 { return None; }
+        if equal(&mode,b"parent") {
+            let stage = path_argument(2)?;
+            let parent = read_argument(3,67108864)?;
+            return check_parent(&stage,&parent);
+        }
+        if equal(&mode,b"open-source") || equal(&mode,b"success-source") {
+            let source = read_argument(2,1048576)?;
+            let clause = read_argument(3,1048576)?;
+            if equal(&mode,b"success-source") { return replace_unique(&source,b"SIGNED_SOME",&clause); }
+            return replace_unique(&source,b"SIGNED_POST",&clause);
+        }
+        let work = path_argument(2)?;
+        let dir = path_argument(3)?;
+        if equal(&mode,b"success-report") { return success_report(&work,&dir); }
+        if equal(&mode,b"crc-input") { return crc_input(&work,&dir); }
+        if equal(&mode,b"open-input") { return open_input(&work,&dir); }
+        return report(&work,&dir,equal(&mode,b"open-report"));
+    }
+    let short = equal(&mode,b"changed-magic") || equal(&mode,b"archive") || equal(&mode,b"open-entry")
+        || equal(&mode, b"range-entry") || equal(&mode, b"primitives");
     let mut extra = [0u8;1];
     let next = if short { 3usize } else { 5usize };
     let more = os_arg(next, &mut extra);
@@ -303,6 +1010,9 @@ fn run() -> Option<Vec<u8>> uses env, fs, alloc {
         return modules(&input, &model, &audit);
     }
     let d = compact(&input)?;
+    if equal(&mode,b"changed-magic") { return changed_magic(&d); }
+    if equal(&mode,b"archive") { return archive_leaf(&d); }
+    if equal(&mode,b"open-entry") { return open_entry(&d); }
     if equal(&mode, b"primitives") { return entries(&d, false); }
     if equal(&mode, b"range-entry") { return entries(&d, true); }
     if equal(&mode, b"range-source") {

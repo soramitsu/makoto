@@ -8,10 +8,10 @@ d=formal/native/reconciliation
 sh "$d/seed_checks/test.sh"
 ```
 
-In the [vector audit environment](../grouped-arm64.md), run
+Run the [seed project](../seed_project) controls with sh, jq and Kamotsu.
 
 ```sh
-"$py" -OB "$d/retail_seed_audit.py" --controls
+sh "$d/retail_seed_audit.sh" --controls
 ```
 
 The [Makoto reader](src/main.mkt) checks the seed cursor and batch

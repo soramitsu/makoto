@@ -207,3 +207,61 @@ sed 's/"exit":0/"exit":2/' gate >nonzero
 golden c522cff58628d0c0edc38e4c38c0e78ab808c0919f3c42b656f34b1e23a9b68f chain reference kernel.c kernel.o nonzero
 reject "$reason" chain reference kernel.c kernel.o files
 echo 'Checked receipt, manifest and linked edits, 299 LLVM rows, 79 adapter changes and both timing gates.'
+
+
+# The archived mutation driver is data. Exercise both declaration forms
+# and every generated header through the same reader as the replay.
+mkdir -p model/package/rejection model/mutations model/checks
+script=model/package/rejection/mutants.py
+table=model/checks/mutations.log
+prefix=model/mutations
+releases=$here/../goal_transitions/releases.json
+printf 'baseline\tACCEPTED\texit=0\t0 open\t-\t-\t-\n' >"$table"
+owner=reconciliation::record_batch
+i=0
+while test "$i" -lt 54; do
+    i=$((i+1))
+    name=case-$i
+    if test "$i" -lt 22; then
+        printf "    {'name': '%s', 'function': '%s'},\n" "$name" "$owner" >>"$script"
+    else
+        printf '    dict(\n        name="%s", function="%s"),\n' "$name" "$owner" >>"$script"
+    fi
+    {
+        printf '# mutant: %s\n# function changed: %s\n# exit status: 1\n' "$name" "$owner"
+        printf 'front end checked (Core sha256:%064x)\n' "$i"
+        printf 'error[K0201]: open obligation \140%s#s1\140 (postcondition)\n' "$owner"
+        printf 'error[K0201]: open obligation \140%s#s2\140 (bounds)\n' "$owner"
+        printf 'error[K0208]: failed\n'
+    } >"$prefix/$name.log"
+    printf '%s\tREJECTED\texit=1\t2 open\t2 of %s [bounds x1, postcondition x1]\tK0201x2 K0208x1\t%s#s1 (postcondition), %s#s2 (bounds)\n' \
+        "$name" "$owner" "$owner" "$owner" >>"$table"
+    case $i in
+        38)
+            cp "$table" model/checks/source-mutations.log
+            test "$("$bin" source-room model)" = 38
+            ;;
+        43|54)
+            if test "$i" = 43; then variant="count"; else variant="delta"; fi
+            jq -r --arg key "$variant" '.[$key] |
+                "# exit status: 0\n(Core \(.core))\nproof replay accepted all \(.total) obligations (makoto-linear/4)"' \
+                "$releases" >"$prefix/baseline.log"
+            { echo header; cat "$table"; } >"$prefix/summary.tsv"
+            if test "$variant" = count; then test "$("$bin" source-grouped model)" = 43; fi
+            reject 'different diagnostic identities' "source-$variant" model "$releases"
+            ;;
+    esac
+done
+"$bin" source-row "$prefix/case-1.log" case-1 "$owner" >row
+test "$(cat row)" = "$(sed -n '2p' "$table")"
+sed 's/record_batch#s2/other#s2/' "$prefix/case-1.log" >bad
+reject 'no matching rejection in edited function' source-row bad case-1 "$owner"
+sed 's/K0208/K0201/' "$prefix/case-1.log" >bad
+reject 'no matching rejection in edited function' source-row bad case-1 "$owner"
+sed 's/0001)/0002)/' "$prefix/case-1.log" >bad
+mv bad "$prefix/case-1.log"
+reject 'repeated mutation Core' source-delta model "$releases"
+sed 's/case-54/case-2/' "$script" >bad
+mv bad "$script"
+reject 'mutation inventory changed' source-delta model "$releases"
+echo 'Checked four source-control formats, both release pins and six altered inputs.'

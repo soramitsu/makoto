@@ -1,0 +1,35 @@
+mod events;
+mod callers;
+use std::bytes::equal;
+use std::json_object::checked;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    let raw_plan = read_argument(2,16384)?;
+    let digest = std::sha256::hex(&raw_plan);
+    if !equal(&digest,b"3120c66d46977e86ae43da83d0940958880da1b371acddd5fdbcc948b34f6bff") { return None; }
+    let plan = checked(&raw_plan)?;
+    let raw = read_argument(3,8*1024*1024)?;
+    if equal(&mode,b"traces") {
+        let input = read_argument(4,65536)?;
+        let forms = checked(&input)?;
+        return events::traces(&plan,&raw,&forms);
+    }
+    let rows = checked(&raw)?;
+    if equal(&mode,b"names") { return callers::join(&plan,&rows,b""); }
+    if equal(&mode,b"bind") {
+        let definitions = read_argument(4,16*1024*1024)?;
+        let code = checked(&definitions)?;
+        return callers::join(&plan,&rows,&code);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid FPToFixed evidence, caller or trace\n"); 1 },
+    }
+}

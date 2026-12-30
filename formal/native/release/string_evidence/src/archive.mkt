@@ -1,0 +1,45 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_order::sorted_ascii;
+
+pub fn directory(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 2 { return None; }
+    let report = sorted_ascii(&raw)?;
+    if report.len() < 2 || report[0] != 123 { return None; }
+    let offset = field(&report,0,b"proof_directory");
+    if offset == report.len() { return std::bytes::copy(b"."); }
+    let leaf = string(&report,offset)?;
+    if equal(&leaf,b".") { return Some(leaf); }
+    if !std::bytes::starts_with(&leaf,b"proofs-") { return None; }
+    for i in 0usize..leaf.len() {
+        if i >= leaf.len() || leaf[i] == 0 || leaf[i] == 10 || leaf[i] == 13 || leaf[i] == 47 { return None; }
+    }
+    Some(leaf)
+}
+
+pub fn filename(name: &[u8], qualified: bool) -> Option<Vec<u8>> {
+    if name.len() == 0 || name[0] == 46 || name[name.len()-1] == 46 { return None; }
+    let mut path = std::bytes::copy(&name)?;
+    for i in 0usize..path.len() {
+        if i >= path.len() { return None; }
+        let c = path[i];
+        if c == 0 || c == 10 || c == 13 || c == 47 { return None; }
+        if c == 46 {
+            if !qualified || i == 0 || path[i-1] == 47 { return None; }
+            path[i] = 47;
+        }
+    }
+    std::bytes::concat(&path,b".lean")
+}
+
+pub fn identity(raw: &[u8], source: &[u8], hash: &[u8]) -> Option<()> {
+    if raw.len() == 0 || source.len() == 0 || hash.len() != 64 { return None; }
+    let report = sorted_ascii(&raw)?;
+    let expected = sorted_ascii(&source)?;
+    let signed = encoded(&report,field(&report,0,b"signed"))?;
+    let image = string(&report,field(&report,0,b"image_sha256"))?;
+    if !equal(&signed,&expected) || !equal(&image,&hash) { return None; }
+    Some(())
+}

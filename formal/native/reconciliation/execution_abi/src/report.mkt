@@ -1,0 +1,232 @@
+use std::byte_map::Map;
+use std::byte_map::empty;
+use std::byte_map::contains;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::frequency::Entry;
+use std::frequency::record;
+use std::frequency::frequency;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+
+struct Counts {
+    modules: Vec<Entry>, arities: Vec<Entry>, formals: Vec<Entry>,
+    actuals: Vec<Entry>, syntax: Vec<Entry>,
+    parameters: u64, copies: u64, escaped: u64, removed: u64, sites: u64,
+    slots: u64, anonymous: u64, bodies: u64, shared: u64, ambiguous: u64,
+}
+
+fn table(out: &mut Writer, rows: &[Entry]) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = std::json_string::encode(&rows[i].key)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&name);
+        put(&mut out,b":");
+        number(&mut out,rows[i].count);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn signature(t: &mut Counts, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let file = string(&d,field(&d,p,b"file"))?;
+    record(&mut t.modules,&file)?;
+    let args = array_offsets(&d,field(&d,p,b"parameters"))?;
+    let mut text = writer();
+    number(&mut text,args.len() as u64);
+    let arity = finish(text)?;
+    record(&mut t.arities,&arity)?;
+    for i in 0usize..args.len() {
+        if i >= args.len() || t.parameters == u64::MAX { return None; }
+        let name = string(&d,item(&d,args[i],0))?;
+        let typ = string(&d,item(&d,args[i],3))?;
+        record(&mut t.formals,&typ)?;
+        t.parameters += 1;
+        if ends_with(&name,b"__arg") {
+            if t.copies == u64::MAX { return None; }
+            t.copies += 1;
+        }
+        if find(&name,b"z",0) < name.len() {
+            if t.escaped == u64::MAX { return None; }
+            t.escaped += 1;
+        }
+    }
+    Some(())
+}
+
+fn site(t: &mut Counts, names: &mut Map, d: &[u8], row: usize, types: &[usize]) -> Option<bool> uses alloc {
+    if count(&d,row)? != 3 || t.sites == u64::MAX { return None; }
+    t.sites += 1;
+    let args = array_offsets(&d,item(&d,row,0))?;
+    let params = array_offsets(&d,item(&d,row,1))?;
+    let labels = array_offsets(&d,item(&d,row,2))?;
+    if args.len() != types.len() || labels.len() != params.len() { return None; }
+    let mut unknown = false;
+    let mut group: Vec<Entry> = vec_new();
+    for i in 0usize..params.len() {
+        if i >= params.len() || i >= labels.len() || t.slots == u64::MAX { return None; }
+        t.slots += 1;
+        let kind = string(&d,labels[i])?;
+        record(&mut t.syntax,&kind)?;
+        if args.len() == 0 {
+            if params.len() != 1 || !equal(&kind,b"unit") { return None; }
+            record(&mut t.actuals,b"unit")?;
+            continue;
+        }
+        if i >= types.len() || i >= args.len() || params.len() != types.len() { return None; }
+        let typ = string(&d,item(&d,types[i],3))?;
+        record(&mut t.actuals,&typ)?;
+        let anon = equal(&kind,b"anonymous");
+        if anon { unknown = true; }
+        if anon || equal(&kind,b"dimension_temp") {
+            let x = string(&d,args[i])?;
+            let y = string(&d,params[i])?;
+            record(&mut group,&typ)?;
+            if contains(&names,&y) {
+                let prior = std::byte_map::get(&names,&y)?;
+                if !equal(&prior,&x) { return None; }
+            } else { std::byte_map::insert(&mut names,&y,&x)?; }
+        }
+    }
+    let mut shared = false;
+    for i in 0usize..group.len() {
+        if i >= group.len() { return None; }
+        let n = group[i].count;
+        if n > 1 {
+            if n > u64::MAX-t.ambiguous { return None; }
+            t.ambiguous += n;
+            shared = true;
+        }
+    }
+    if shared {
+        if t.shared == u64::MAX { return None; }
+        t.shared += 1;
+    }
+    if unknown {
+        if t.anonymous == u64::MAX { return None; }
+        t.anonymous += 1;
+    }
+    Some(unknown)
+}
+
+fn decoder(t: &mut Counts, d: &[u8], p: usize, profile: usize) -> Option<()> uses alloc {
+    let types = array_offsets(&d,field(&d,profile,b"parameters"))?;
+    let sites = array_offsets(&d,field(&d,p,b"calls"))?;
+    let pruned = count(&d,field(&d,p,b"pruned"))? as u64;
+    if sites.len() == 0 || pruned > u64::MAX-t.removed { return None; }
+    t.removed += pruned;
+    let mut aliases = empty();
+    let mut unknown = false;
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let anon = site(&mut t,&mut aliases,&d,sites[i],&types)?;
+        if anon { unknown = true; }
+    }
+    if unknown {
+        if t.bodies == u64::MAX { return None; }
+        t.bodies += 1;
+    }
+    Some(())
+}
+
+fn emit(t: &Counts) -> Option<Vec<u8>> uses alloc {
+    if t.parameters != 16121 || frequency(&t.arities,b"0") != 19 ||
+       t.slots != 74449 || frequency(&t.syntax,b"unit") != 31 ||
+       frequency(&t.syntax,b"dimension_temp") != 165 || t.sites != 11235 ||
+       t.removed != 4 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"definitions\":2573,\"decoders\":3909,\"parameters\":");
+    number(&mut out,t.parameters);
+    put(&mut out,b",\"formals\":");
+    table(&mut out,&t.formals)?;
+    put(&mut out,b",\"arities\":");
+    table(&mut out,&t.arities)?;
+    put(&mut out,b",\"mutable_copies\":");
+    number(&mut out,t.copies);
+    put(&mut out,b",\"escaped\":");
+    number(&mut out,t.escaped);
+    put(&mut out,b",\"anonymous_calls\":");
+    number(&mut out,t.anonymous);
+    put(&mut out,b",\"anonymous_callers\":");
+    number(&mut out,t.bodies);
+    put(&mut out,b",\"modules\":");
+    table(&mut out,&t.modules)?;
+    put(&mut out,b",\"calls\":");
+    number(&mut out,t.sites);
+    put(&mut out,b",\"operands\":");
+    number(&mut out,t.slots);
+    put(&mut out,b",\"actuals\":");
+    table(&mut out,&t.actuals)?;
+    put(&mut out,b",\"syntax\":");
+    table(&mut out,&t.syntax)?;
+    put(&mut out,b",\"same_abi_temps_sites\":");
+    number(&mut out,t.shared);
+    put(&mut out,b",\"same_abi_temps_slots\":");
+    number(&mut out,t.ambiguous);
+    put(&mut out,b",\"pruned\":");
+    number(&mut out,t.removed);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+pub fn totals(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || count(&d,0)? != 5 { return None; }
+    let profiles = item(&d,0,0);
+    let declarations = index(&d,profiles)?;
+    let params = member_offsets(&d,profiles)?;
+    let sites = member_offsets(&d,item(&d,0,1))?;
+    let hidden = array_offsets(&d,item(&d,0,2))?;
+    let erased = member_offsets(&d,item(&d,0,3))?;
+    if params.len() != 2573 || sites.len() != 3909 || hidden.len() != 15 || erased.len() != 30 ||
+       count(&d,item(&d,0,4))? != 30 { return None; }
+    let mut omitted = std::byte_pool::pool();
+    for i in 0usize..hidden.len() {
+        if i >= hidden.len() { return None; }
+        let key = string(&d,hidden[i])?;
+        if let Some(_) = get(&declarations,&key) { return None; }
+        let n = std::byte_pool::intern(&mut omitted,&key)?;
+        if i != n { return None; }
+    }
+    let mut discarded = std::byte_pool::pool();
+    for i in 0usize..erased.len() {
+        if i >= erased.len() { return None; }
+        let key = string(&d,erased[i].value)?;
+        std::byte_pool::locate(&omitted,&key)?;
+        std::byte_pool::intern(&mut discarded,&key)?;
+    }
+    if std::byte_pool::size(&discarded) != 15 { return None; }
+    let mut totals = Counts {modules:vec_new(),arities:vec_new(),formals:vec_new(),
+        actuals:vec_new(),syntax:vec_new(),parameters:0,copies:0,escaped:0,removed:0,sites:0,
+        slots:0,anonymous:0,bodies:0,shared:0,ambiguous:0};
+    for i in 0usize..params.len() {
+        if i >= params.len() { return None; }
+        signature(&mut totals,&d,params[i].value)?;
+    }
+    let mut live = std::byte_pool::pool();
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let p = sites[i].value;
+        let target = string(&d,field(&d,p,b"target"))?;
+        let profile = get(&declarations,&target)?;
+        std::byte_pool::intern(&mut live,&target)?;
+        decoder(&mut totals,&d,p,profile)?;
+    }
+    if std::byte_pool::size(&live) != 2573 { return None; }
+    let raw = emit(&totals)?;
+    if raw.len() == 0 { return None; }
+    Some(raw)
+}

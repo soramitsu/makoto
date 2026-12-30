@@ -19,7 +19,6 @@ import paired_stats
 import room_chain
 import room_controls
 from run import check_timing
-import verify
 
 require = mixes.require
 ORIGINAL = mixes.Fixture(
@@ -164,7 +163,8 @@ def main():
         (root / "base", 1796, "e0676329e6faa0ad46b6b46fbca14def0bcfb84dfa90a65da9e36da843bf061d"),
     ]:
         require(mixes.digest(folder / "manifest.json") == digest, "different primary archive")
-        verify.inputs(folder, root / "tools", expected_obligations=expected)
+        mixes.arm.run_checker("reconciliation/baseline_checks", ["inputs", folder, root / "tools", str(expected)],
+                              [mixes.arm.encoded(mixes.recipe())])
     seen = set()
     paired_stats.read_blocks(args.base / "trials.csv", 120, seen=seen)
     paired_stats.read_blocks(root / "base/trials.csv", 120, seen=seen)

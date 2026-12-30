@@ -135,18 +135,20 @@ pub fn propose_case_plan(s: &[u8], branch: usize, kind: usize, grounded: bool,
     }
     if span == 0 || span > 8 - branch || branch % span != 0 { return false; }
     next[0] = (branch + span) as u64;
-    if kind == 1 { return leaf_contradiction(&m, &g); }
+    if kind == 1 { return leaf_contradiction(&m, &g) || leaf_length(&m, &g); }
     // Kind 12 proposes the ordinary congruence selector only if the
     // specialized leaf closes within the source class and split budgets.
     if kind == 12 {
         return grounded && candidate_refutation(false, &s, &mut m, &mut ctx, &g);
     }
     if kind == 2 && grounded { return leaf_congruence(&mut m, &mut ctx, &mut g); }
+    if kind == 13 { return scaled_class_source(&s, &mut m, &mut ctx, &g, &mut plan); }
     if kind == 4 { return control_class_source(&s, &mut m, &mut ctx, &g, &mut plan); }
     if kind == 2 || kind == 3 {
         return propose_case_relation(&s, &mut m, &mut ctx, &g, kind, &mut plan);
     }
     if kind == 11 { return direct_case_graph(&s, &m, &mut g, &mut plan); }
+    if kind == 5 && g[0] <= 40 { return compact_vectors(&s, &mut m, &mut ctx, &g, &mut plan); }
     if kind == 5 { return case_observations(false, true, &s, &mut m, &mut ctx, &mut g, &mut plan); }
     m[2] = last;
     if kind == 6 {
@@ -230,4 +232,91 @@ pub fn sliced_class(s: &[u8]) -> bool {
     let known = ground_values(&s, &mut m, &mut ctx, &mut g);
     if !known { return false; }
     return candidate_refutation(true, &s, &mut m, &mut ctx, &g);
+}
+
+// A single comparison under the control profile. Each candidate is
+// reconstructed from the input statement, never from a previous proof.
+pub fn control_comparison_plan(s: &[u8], choice: usize, plan: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || plan.len() != 0 { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !control_source(false, &s, &mut m, &mut ctx, &mut g) { return false; }
+    let root = g[1] as usize;
+    if root < 4 || root > 65531 || (m[root] != 18 && m[root] != 19) { return false; }
+    if choice == 10 {
+        let mut base: [u64; 1026] = [0; 1026];
+        if !focus_context(&s, &mut m, &mut ctx, &g, &mut base) { return false; }
+        if base[0] > 14 && !select_premises(&m, &mut base, 14) { return false; }
+        return lowered_graph(&s, &mut m, &mut ctx, &mut base, &mut plan, 1);
+    }
+    if choice == 11 { return control_class_source(&s, &mut m, &mut ctx, &g, &mut plan); }
+    if choice != 12 { return false; }
+    m[2] = 0;
+    if !case_rewrite(false, &mut m, &mut ctx, &mut g, 0) { return false; }
+    if !leaf_compute(true, &s, &mut m, &mut ctx, &mut g) { return false; }
+    if !case_rewrite(false, &mut m, &mut ctx, &mut g, 0) { return false; }
+    return propose_case_relation(&s, &mut m, &mut ctx, &g, 3, &mut plan);
+}
+
+pub fn polynomial_plan(s: &[u8], plan: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || plan.len() != 0 { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !focus_source(&s, &mut m, &mut ctx, &mut g) { return false; }
+    m[2] = 0;
+    if !case_rewrite(false, &mut m, &mut ctx, &mut g, 0) || mixed_choice(&m, &g, true) != 0 { return false; }
+    return propose_polynomial(&m, &g, &mut plan);
+}
+
+pub fn propose_control_half(s: &[u8], part: usize, bounds: bool, plan: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || part > 1 || plan.len() != 0 { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !control_source(false, &s, &mut m, &mut ctx, &mut g) { return false; }
+    let root = g[1] as usize;
+    if root < 4 || root > 65531 || m[root] != 22 { return false; }
+    let side = m[root+1+part] as usize;
+    if side < 4 || side >= root || m[side] != 19 { return false; }
+    g[1] = side as u64;
+    if bounds { return leaf_contradiction(&m, &g) || control_ranges(&m, &g); }
+    return scaled_class_source(&s, &mut m, &mut ctx, &g, &mut plan);
+}
+
+// Only source implications which close an explicit leaf may produce a
+// singleton. The frames selector instead returns its entire source graph.
+pub fn root_leaf_source(kind: usize, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535],
+    g: &mut [u64; 1026], graph: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || graph.len() != 0 { return false; }
+    if kind == 1 { return leaf_contradiction(&m, &g) || tree_interval(&m, &g) || tree_ranges(&m, &g); }
+    if kind == 6 { return frame_rows(true, true, true, true, &s, &mut m, &mut ctx, &mut g, &mut graph); }
+    if kind == 2 { return propose_case_relation(&s, &mut m, &mut ctx, &g, 2, &mut graph); }
+    if kind != 7 { return false; }
+    m[2] = 0;
+    if !case_rewrite(false, &mut m, &mut ctx, &mut g, 0) { return false; }
+    if !leaf_compute(true, &s, &mut m, &mut ctx, &mut g) { return false; }
+    if !case_rewrite(false, &mut m, &mut ctx, &mut g, 0) { return false; }
+    return propose_case_relation(&s, &mut m, &mut ctx, &g, 3, &mut graph);
+}
+
+// The first comparison receives definite assignments before the
+// concrete graph is lowered. The second comparison must separately
+// close in the unmodified control context.
+pub fn control_encoding_plan(s: &[u8], graph: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || graph.len() != 0 { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !control_input(false, true, &s, &mut m, &mut ctx, &mut g) { return false; }
+    let root = g[1] as usize;
+    if root < 4 || root > 65531 || m[root] != 22 { return false; }
+    let side = m[root+1] as usize;
+    if side < 4 || side >= root || m[side] != 19 { return false; }
+    let x = m[side+2] as usize;
+    if x < 4 || x >= side || m[x] != 11 { return false; }
+    g[1] = side as u64;
+    if !ground_pass(true, &s, &mut m, &mut ctx, &mut g) { return false; }
+    return lowered_graph(&s, &mut m, &mut ctx, &mut g, &mut graph, 1);
 }

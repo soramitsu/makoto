@@ -517,6 +517,200 @@ fn indexed(work: &[u8], subset: bool) -> Option<Vec<u8>> uses alloc,fs {
 
 // Generate the work list independently of any evidence directory. Thirteen
 // base components share a two-worker pool. The rest consume their artifacts.
+// Each command is selected from checkout drivers. The manifest supplies
+// individual arguments, never shell fragments. Expand the checked guard
+// directory and the earlier SHA receipts only after those workers finish.
+fn driver(name: &[u8]) -> bool uses alloc {
+    std::byte_fields::contains_word(b"array_read_progress fields control_bounds copy_progress scalar_progress sha_ranks crc64_progress crc16_progress utf8_progress literal_format_progress link_slot_memory_header frame_seal_progress streaming_range_contract containers closed_calls acyclic_progress guard_package literal_fixture_progress text_fixture_progress sha_loans sha_tests failure_flow return_sites",&name)
+}
+
+fn valid_job(doc: &[u8], row: usize) -> Option<()> uses alloc {
+    if std::json::count(&doc,row)? != 4 { return None; }
+    let file = string(&doc,item(&doc,row,1))?;
+    let target = string(&doc,item(&doc,row,2))?;
+    if !driver(&target) { return None; }
+    if file.len() == 0 {
+        if !equal(&target,b"containers") && !equal(&target,b"sha_tests") { return None; }
+    } else if !std::path::is_normal_relative(&file) || !std::bytes::ends_with(&file,b".json") { return None; }
+    let params = array_offsets(&doc,item(&doc,row,3))?;
+    if params.len() == 0 { return None; }
+    for j in 0usize..params.len() {
+        if j >= params.len() { return None; }
+        let arg = string(&doc,params[j])?;
+        if arg.len() == 0 || std::bytes::find(&arg,b"\0",0) < arg.len() { return None; }
+    }
+    Some(())
+}
+
+fn save(work: &[u8], key: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let name = path(&work,&key)?;
+    match std::fs::write_new(&name,&value) {
+        Ok(_) => Some(name),
+        Err(_) => None,
+    }
+}
+
+fn sha_names(stage: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let sources = b"sha/stream-bounds.json sha/sha-entry-progress.json sha512-digest/sha512-digest-progress.json sha/finalize-progress.json sha512-final/sha512-final-progress.json";
+    let files = std::byte_fields::split_ranges(&sources,b" ")?;
+    let mut names = pool();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let a = files[i].start;
+        let b = files[i].end;
+        if a >= b || b > sources.len() { return None; }
+        let data = json(&stage,&sources[a..b])?;
+        if i < 3 {
+            let rows = member_offsets(&data,field(&data,0,b"entries"))?;
+            for j in 0usize..rows.len() {
+                if j >= rows.len() { return None; }
+                let name = string(&data,rows[j].key)?;
+                let id = intern(&mut names,&name)?;
+            }
+        } else {
+            let name = text(&data,0,b"entry")?;
+            let id = intern(&mut names,&name)?;
+        }
+    }
+    let order = ordered(&names)?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = entry(&names,order[i])?;
+        list_add(&mut out,&name,true)?;
+    }
+    render_one(b"[@0@]",&out)
+}
+
+fn guards(stage: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = json(&stage,b"guard-package/guards.json")?;
+    let generation = text(&data,0,b"proof_directory")?;
+    let base = std::path::file_name(&generation)?;
+    if !equal(&generation,&base) || !std::bytes::starts_with(&base,b"proofs-") { return None; }
+    let parent = path(&stage,b"guard-package")?;
+    path(&parent,&generation)
+}
+
+fn argument(work: &[u8], stage: &[u8], arg: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if arg.len() == 0 { return None; }
+    if arg[0] != 36 { return copy(&arg); }
+    if equal(&arg,b"$image") { return path(&work,b"image"); }
+    if equal(&arg,b"$raw") { return path(&work,b"core"); }
+    if equal(&arg,b"$core") { return path(&work,b"program"); }
+    if equal(&arg,b"$utf8_exception") { return save(&work,b"utf8-only",b"[\"simdutf8::valid_utf8\"]"); }
+    if equal(&arg,b"$compress") {
+        let bounds = json(&stage,b"sha/stream-bounds.json")?;
+        let rows = field(&bounds,0,b"entries");
+        let compressor = encoded(&bounds,field(&bounds,rows,b"sha2::compress"))?;
+        return save(&work,b"compressor",&compressor);
+    }
+    if equal(&arg,b"$available") {
+        let names = sha_names(&stage)?;
+        return save(&work,b"available",&names);
+    }
+    if equal(&arg,b"$proofs") { return guards(&stage); }
+    if arg.len() > 8 && std::bytes::starts_with(&arg,b"$proofs/") {
+        let parent = guards(&stage)?;
+        if arg.len() <= 8 || !std::path::is_normal_relative(&arg[8..arg.len()]) { return None; }
+        return path(&parent,&arg[8..arg.len()]);
+    }
+    if arg.len() <= 7 || !std::bytes::starts_with(&arg,b"$stage/") { return None; }
+    if !std::path::is_normal_relative(&arg[7..arg.len()]) { return None; }
+    path(&stage,&arg[7..arg.len()])
+}
+
+fn command(work: &[u8], phase: &[u8], ordinal: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let index = std::decimal::canonical_u64(&ordinal)?;
+    let plan = json(&work,b"plan")?;
+    let stage = read(&work,b"stage")?;
+    if index >= 51 || stage.len() == 0 { return None; }
+    let row = item(&plan,field(&plan,0,&phase),index as usize);
+    valid_job(&plan,row)?;
+    let tool = string(&plan,item(&plan,row,2))?;
+    let args = array_offsets(&plan,item(&plan,row,3))?;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,&tool);
+    std::byte_writer::put(&mut out,b"\0");
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        let arg = string(&plan,args[i])?;
+        if equal(&arg,b"$scalar_replay") {
+            let folder = read(&work,b"replay")?;
+            if folder.len() == 0 { continue; }
+            std::byte_writer::put(&mut out,b"--replay\0");
+            std::byte_writer::put(&mut out,&folder);
+        } else {
+            let value = argument(&work,&stage,&arg)?;
+            std::byte_writer::put(&mut out,&value);
+        }
+        std::byte_writer::put(&mut out,b"\0");
+    }
+    std::byte_writer::finish(out)
+}
+
+fn collect(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let plan = json(&work,b"plan")?;
+    let stage = read(&work,b"stage")?;
+    let mut reports: Vec<u8> = vec_new();
+    let mut observed: Vec<u8> = vec_new();
+    for i in 0usize..2 {
+        let at = if i == 0 { field(&plan,0,b"parallel") } else { field(&plan,0,b"serial") };
+        let rows = array_offsets(&plan,at)?;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let row = rows[j];
+            valid_job(&plan,row)?;
+            let name = string(&plan,item(&plan,row,0))?;
+            let file = string(&plan,item(&plan,row,1))?;
+            if file.len() == 0 {
+                if name.len() != 0 { return None; }
+                let tool = string(&plan,item(&plan,row,2))?;
+                let packet = json(&work,&tool)?;
+                continue;
+            }
+            let result_data = json(&stage,&file)?;
+            if name.len() == 0 { continue; }
+            if equal(&name,b"@guard_run") {
+                let dir = guards(&stage)?;
+            } else if name[0] == 64 {
+                add(&mut observed,&name[1..name.len()],&result_data,false)?;
+            } else { add(&mut reports,&name,&result_data,false)?; }
+        }
+    }
+    let extra = object(&observed)?;
+    let saved = save(&work,b"observations",&extra)?;
+    object(&reports)
+}
+
+
+fn preflight(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let replay = read(&work,b"replay")?;
+    if replay.len() > 0 {
+        let catalog = json(&work,b"catalog")?;
+        let leaves = array_offsets(&catalog,field(&catalog,0,b"leaves"))?;
+        for i in 0usize..leaves.len() {
+            if i >= leaves.len() { return None; }
+            let name = string(&catalog,leaves[i])?;
+            let cut = std::bytes::find(&name,b"::",0);
+            if cut == 0 || cut >= name.len() || name.len()-cut <= 2 { return None; }
+            let base = concat(&name[0..cut],b"-")?;
+            let key = concat(&base,&name[cut+2..name.len()])?;
+            if !std::path::is_normal_relative(&key) { return None; }
+            let folder = path(&replay,&key)?;
+            match read(&folder,b"ScalarProgress.lean") {
+                Some(_) => {},
+                None => {
+                    eprint_bytes(b"missing scalar proof directory for ");
+                    eprint_bytes(&name);
+                    eprint_bytes(b"\n");
+                    return None;
+                },
+            }
+        }
+    }
+    schedule(&work)
+}
+
 fn schedule(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     let image = read(&work,b"image")?;
     let core = read(&work,b"core")?;
@@ -530,6 +724,7 @@ fn schedule(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     for i in 0usize..tasks.len() {
         if i >= tasks.len() { return None; }
         let row = tasks[i];
+        valid_job(&doc,row)?;
         let name = string(&doc,item(&doc,row,0))?;
         if !streaming && (equal(&name,b"streaming_header") || equal(&name,b"streaming_range")) { continue; }
         if name.len() > 0 {
@@ -631,16 +826,24 @@ fn fresh(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     emit(&doc)
 }
 
-fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
     let work = path_argument(2)?;
     let mut more = [0u8;1];
+    if equal(&mode,b"parallel") || equal(&mode,b"serial") {
+        let ordinal = path_argument(3)?;
+        let end = os_arg(4,&mut more);
+        if end != -2 { return None; }
+        return command(&work,&mode,&ordinal);
+    }
     let end = os_arg(3,&mut more);
     if end != -2 { return None; }
     if equal(&mode,b"canonical") {
         let raw = input(&work)?;
         return sorted_ascii(&raw);
     }
+    if equal(&mode,b"prepare") { return preflight(&work); }
+    if equal(&mode,b"collect") { return collect(&work); }
     if equal(&mode,b"plan") { return schedule(&work); }
     if equal(&mode,b"fresh") { return fresh(&work); }
     if equal(&mode,b"requests") { return requests(&work,false); }

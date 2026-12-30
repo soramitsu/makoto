@@ -1,3 +1,24 @@
+use focused::contextual_sum;
+use focused::contextual_masks;
+use focused::control_encoding_plan;
+use focused::frame_graph_nested;
+use focused::frame_graph_indices;
+use focused::focused_scale;
+use ranges::guarded_reads;
+use lower::expanded_quotient;
+use focused::focused_quotients;
+use focused::focused_selection;
+use focused::root_leaf_source;
+use ranges::decided_bounds;
+use focus::propose_component;
+use focused::propose_control_half;
+use focused::polynomial_plan;
+use focused::control_comparison_plan;
+use logic::prepared_sequence;
+use logic::sliced_alternative;
+use component::sliced_only;
+use component::infix_only;
+use focus::propose_products;
 mod abstracted;
 mod optional;
 mod examples;
@@ -54,6 +75,8 @@ use proof_frames::read_size;
 use proof_frames::save_frame;
 use projection::focus_source;
 use projection::tree_case;
+use projection::single_introduction;
+use ranges::introduced_bounds;
 use focused::premise_source;
 use focused::premise_unit;
 use focus::case_relation;
@@ -91,15 +114,19 @@ use component::scalar_premises;
 use focused::prepared_context_graph;
 use focused::frame_graph_open;
 use focused::sparse_graph;
+use focused::thin_graph;
 use focused::slice_length;
 use logic::congruence_only;
+use ranges::fixed_read_bounds;
 use ranges::bounds_only;
 use receipts::checked_receipt;
+use receipts::receipt_v34;
 use focused::focused_graph;
 use focused::focused_singleton;
 use focused::grounded_graph;
 use focused::contextual_graph;
 use focused::computed_graph;
+use focused::computed_update_graph;
 use focused::relational_graph;
 use observed::observed_graph;
 use observed::quotient_graph;
@@ -253,8 +280,7 @@ fn constructor_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], cert: &mut 
 // Search for rows on the graph selected by a source translation. Only
 // copy the proposed weights into the candidate. The receipt checker
 // must regenerate the graph and validate the complete new envelope.
-fn matrix_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], choice: usize, cert: &mut Vec<u8>) -> bool uses alloc {
-    let mut graph: Vec<u8> = vec_new();
+fn matrix_graph(s: &[u8], choice: usize, graph: &mut Vec<u8>) -> bool uses alloc {
     let mut ready = false;
     if choice == 1 { ready = contextual_graph(&s, &mut graph); }
     else if choice == 2 { ready = focused_graph(&s, &mut graph); }
@@ -271,6 +297,12 @@ fn matrix_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], choice: usize, c
     }
     else if choice == 7 { ready = relational_graph(&s, &mut graph); }
     else if choice == 8 { ready = frame_graph_open(&s, &mut graph); }
+    else if choice == 16 { ready = frame_graph_nested(&s, &mut graph); }
+    else if choice == 17 { ready = frame_graph_indices(&s, &mut graph); }
+    else if choice == 18 { ready = expanded_quotient(&s, &mut graph); }
+    else if choice == 19 { ready = contextual_masks(&s, &mut graph); }
+    else if choice == 13 { ready = focused_quotients(&s, &mut graph); }
+    else if choice == 14 || choice == 15 { ready = focused_selection(&s, choice == 15, &mut graph); }
     else if choice == 9 { ready = prepared_context_graph(&s, &mut graph); }
     else if choice == 10 { ready = sparse_graph(&s, &mut graph); }
     else if choice == 11 {
@@ -278,6 +310,13 @@ fn matrix_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], choice: usize, c
         let smaller = scalar_premises(&s, &mut reduced);
         if smaller { ready = grounded_graph(&reduced, &mut graph); }
     }
+    else if choice == 12 { ready = thin_graph(&s, &mut graph); }
+    return ready;
+}
+
+fn matrix_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], choice: usize, cert: &mut Vec<u8>) -> bool uses alloc {
+    let mut graph: Vec<u8> = vec_new();
+    let ready = matrix_graph(&s, choice, &mut graph);
     if !ready { return false; }
     let mut rows: Vec<u8> = vec_new();
     let found = produce_as(&graph, &base, &goal, &id, false, &mut rows);
@@ -287,16 +326,18 @@ fn matrix_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], choice: usize, c
     let header = envelope(choice == 9, &base, &goal, &id, &mut cert);
     if !header { return false; }
     let mut rule = false;
-    if choice == 1 { rule = append_bytes(&mut cert, b"contextual"); }
-    else if choice <= 3 { rule = append_bytes(&mut cert, b"focused"); }
+    if choice == 1 || choice == 19 { rule = append_bytes(&mut cert, b"contextual"); }
+    else if choice <= 3 || (choice >= 13 && choice <= 15) { rule = append_bytes(&mut cert, b"focused"); }
     else if choice == 4 { rule = append_bytes(&mut cert, b"computed"); }
     else if choice == 5 { rule = append_bytes(&mut cert, b"grounded"); }
     else if choice == 6 { rule = append_bytes(&mut cert, b"abstract"); }
     else if choice == 7 { rule = append_bytes(&mut cert, b"relational"); }
-    else if choice == 8 { rule = append_bytes(&mut cert, b"frames"); }
+    else if choice == 8 || choice == 16 || choice == 17 { rule = append_bytes(&mut cert, b"frames"); }
+    else if choice == 18 { rule = append_bytes(&mut cert, b"expanded"); }
     else if choice == 9 { rule = append_bytes(&mut cert, b"contextual"); }
     else if choice == 10 { rule = append_bytes(&mut cert, b"sparse"); }
     else if choice == 11 { rule = append_bytes(&mut cert, b"sliced"); }
+    else if choice == 12 { rule = append_bytes(&mut cert, b"thin"); }
     if !rule { return false; }
     let field = append_bytes(&mut cert, b"\",\"weights\":");
     if !field { return false; }
@@ -313,6 +354,19 @@ fn ordered_component(s: &[u8]) -> bool uses alloc {
     return smaller && sliced_order(&reduced) && sliced_class(&reduced);
 }
 
+// For a disjunction guarding a pair of claims, first isolate the
+// connected component. Closing the entire context by integer relations
+// can exhaust the order budget before the final guard is split.
+fn sliced_guard(s: &[u8]) -> bool uses alloc {
+    let mut a: [u64; 65535] = [0; 65535];
+    let claim = statement_tree(&s, &mut a);
+    if claim < 6 || claim > 65529 || a[claim] != 24 { return false; }
+    let left = a[claim+1] as usize;
+    let right = a[claim+2] as usize;
+    if left < 6 || left >= claim || right < 6 || right >= claim { return false; }
+    return a[left] == 23 && a[right] == 22 && sliced_only(&s);
+}
+
 // A closed bounded quantifier cannot be sent to direct arithmetic.
 // The closed checker must prove it before checking a singleton row.
 fn singleton_record(reduced_rule: bool, s: &[u8], base: &[u8], goal: &[u8], id: &[u8], cert: &mut Vec<u8>) -> bool uses alloc {
@@ -321,10 +375,17 @@ fn singleton_record(reduced_rule: bool, s: &[u8], base: &[u8], goal: &[u8], id: 
     let mut rule: bool = false;
     if reduced_rule {
         if ordered_only(&s) && singleton_class(&s, true) { rule = append_bytes(&mut cert, b"affine"); }
-    } else if scalar_context(&s) || repeated_context(&s) { rule = append_bytes(&mut cert, b"contextual"); }
-    else if bounds_only(&s) { rule = append_bytes(&mut cert, b"bounds"); }
+    } else if scalar_context(&s) || introduced_bounds(&s) { rule = append_bytes(&mut cert, b"contextual"); }
+    // A scale proof may use the entire list's element bound at a
+    // variable index. Propose it directly, before the narrower bounds
+    // selector. The generic interval pass is only a search filter here.
+    else if bounds_only(&s) && focused_scale(&s) { rule = append_bytes(&mut cert, b"focused"); }
+    else if fixed_read_bounds(&s) { rule = append_bytes(&mut cert, b"bounds"); }
     else if congruence_only(&s) && singleton_class(&s, false) { rule = append_bytes(&mut cert, b"congruence"); }
-    else if integer_only(&s) && singleton_class(&s, true) { rule = append_bytes(&mut cert, b"integer_relations"); }
+    else if integer_only(&s) && singleton_class(&s, true) {
+        if sliced_guard(&s) { rule = append_bytes(&mut cert, b"sliced"); }
+        else { rule = append_bytes(&mut cert, b"integer_relations"); }
+    }
     if !rule { return false; }
     let finish = append_bytes(&mut cert, b"\",\"weights\":[[1]]}");
     return finish;
@@ -343,6 +404,10 @@ fn class_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], choice: usize, ce
         if !control_leaf(&s) || !congruence_only(&s) { return false; }
         let unit = append_bytes(&mut rows, b"[1]");
         if !unit { return false; }
+    } else if choice >= 10 && choice <= 12 {
+        if !control_comparison_plan(&s, choice, &mut plan) { return false; }
+        if choice == 10 && !produce_graph_rows(&plan, &mut rows) { return false; }
+        if choice == 12 && !append_bytes(&mut rows, b"[1]") { return false; }
     } else if choice == 5 || choice == 6 {
         let mut graph: Vec<u8> = vec_new();
         let mut formed = false;
@@ -355,13 +420,13 @@ fn class_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], choice: usize, ce
         let built = propose_classes(&s, choice, &mut plan);
         if !built { return false; }
     }
-    if choice != 7 {
+    if choice != 7 && choice != 10 && choice != 12 {
         let solved = produce_class_rows(&plan, &mut rows);
         if !solved { return false; }
     }
     if rows.len() == 0 { return false; }
-    if choice <= 3 {
-        let header = envelope(choice == 3, &base, &goal, &id, &mut cert);
+    if choice <= 3 || choice == 8 || choice == 9 || (choice >= 13 && choice <= 15) {
+        let header = envelope(choice == 3 || choice == 15, &base, &goal, &id, &mut cert);
         if !header { return false; }
         let rule = append_bytes(&mut cert, b"arithmetic_classes\",\"weights\":[");
         if !rule { return false; }
@@ -373,6 +438,9 @@ fn class_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], choice: usize, ce
         let mut tags = false;
         if choice == 4 { tags = append_bytes(&mut cert, b"\",\"components\":[\"arithmetic_classes\",\"arithmetic_classes\"],\"goal\":\""); }
         else if choice == 7 { tags = append_bytes(&mut cert, b"\",\"components\":[\"congruence\"],\"goal\":\""); }
+        else if choice == 10 { tags = append_bytes(&mut cert, b"\",\"components\":[\"sparse\"],\"goal\":\""); }
+        else if choice == 11 { tags = append_bytes(&mut cert, b"\",\"components\":[\"arithmetic_classes\"],\"goal\":\""); }
+        else if choice == 12 { tags = append_bytes(&mut cert, b"\",\"components\":[\"integer_relations\"],\"goal\":\""); }
         else { tags = append_bytes(&mut cert, b"\",\"components\":[\"sparse\",\"arithmetic_classes\"],\"goal\":\""); }
         if !tags { return false; }
         let digest = append_bytes(&mut cert, &goal);
@@ -382,7 +450,7 @@ fn class_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], choice: usize, ce
         let item = append_bytes(&mut cert, &id);
         if !item { return false; }
         let mut tag = false;
-        if choice == 6 || choice == 7 { tag = append_bytes(&mut cert, b"\",\"profile\":\"makoto-linear/4\",\"translation\":\"control\",\"weights\":["); }
+        if choice == 6 || choice == 7 || choice >= 10 { tag = append_bytes(&mut cert, b"\",\"profile\":\"makoto-linear/4\",\"translation\":\"control\",\"weights\":["); }
         else { tag = append_bytes(&mut cert, b"\",\"profile\":\"makoto-linear/4\",\"translation\":\"components\",\"weights\":["); }
         if !tag { return false; }
         if choice == 5 || choice == 6 {
@@ -421,7 +489,7 @@ fn branch_source(strategy: usize, s: &[u8], route: &[u64], m: &mut [u64; 65535],
     let claim = g[1] as usize;
     if claim < 4 || claim > 65531 { return false; }
     let mut mode: u64 = 0;
-    if m[claim] == 24 {
+    if strategy != 8 && m[claim] == 24 {
         if strategy == 5 || g[0] >= 1024 { return false; }
         let premise = m[claim + 1];
         let body = m[claim + 2];
@@ -440,7 +508,7 @@ fn branch_source(strategy: usize, s: &[u8], route: &[u64], m: &mut [u64; 65535],
         if choice >= 2048 { return false; }
         let mut slot: usize = 1;
         let mut connective: u64 = 22;
-        if i > 0 {
+        if i > 0 || strategy == 8 {
             let hypothesis = choice % 1024;
             if hypothesis >= g[0] { return false; }
             slot = hypothesis as usize + 2;
@@ -496,6 +564,17 @@ fn search_leaf(strategy: usize, s: &[u8], route: &[u64], kind: usize, next: &mut
     let mut g: [u64; 1026] = [0; 1026];
     if !branch_source(strategy, &s, &route, &mut m, &mut ctx, &mut g, &mut next) { return false; }
     let mut graph: Vec<u8> = vec_new();
+    if strategy == 8 {
+        next[0] = split_slot(&m, &g);
+        if kind != 1 && length_alternatives(&m, &g, next[0] as usize) { return false; }
+        if kind == 3 {
+            if !control_class_source(&s, &mut m, &mut ctx, &g, &mut graph) { return false; }
+            return produce_class_rows(&graph, &mut rows);
+        }
+        if !root_leaf_source(kind, &s, &mut m, &mut ctx, &mut g, &mut graph) { return false; }
+        if kind == 6 { return produce_graph_rows(&graph, &mut rows); }
+        return append_bytes(&mut rows, b"[1]");
+    }
     if strategy == 7 && (kind == 7 || kind == 8) {
         if kind == 8 { next[0] = split_slot(&m, &g); }
         if !premise_unit(kind == 7, &s, &mut m, &mut ctx, &mut g) { return false; }
@@ -541,8 +620,21 @@ fn save_leaf(kind: usize, steps: &mut Vec<u8>) -> bool uses alloc {
 // Build a preorder derivation and a separate list of matrix rows.
 // Search failures, including fuel exhaustion, never publish a prefix.
 fn search_premises(strategy: usize, s: &[u8], steps: &mut Vec<u8>, weights: &mut Vec<u8>) -> bool uses alloc {
-    if strategy < 5 || strategy > 7 { return false; }
+    if strategy < 5 || strategy > 8 { return false; }
     let mut route: [u64; 12] = [0; 12];
+    if strategy == 8 {
+        // A root premise split has no introductory conjunction. Explore
+        // both alternatives, rediscovering all later slots in their own
+        // normalized branch. Slot order is determined by the source.
+        let mut m: [u64; 65535] = [0; 65535];
+        let mut ctx: [u64; 65535] = [0; 65535];
+        let mut g: [u64; 1026] = [0; 1026];
+        if !focus_source(&s, &mut m, &mut ctx, &mut g) { return false; }
+        if !tree_case(true, &mut m, &mut ctx, &mut g) { return false; }
+        route[0] = split_slot(&m, &g);
+        if route[0] >= 1024 || !append_bytes(&mut steps, b"{\"premise\":") { return false; }
+        if !put_decimal(&mut steps, route[0]) || !append_bytes(&mut steps, b"}") { return false; }
+    }
     let mut depth: usize = 0;
     let mut used_classes = false;
     let mut fuel: usize = 127;
@@ -579,6 +671,12 @@ fn search_premises(strategy: usize, s: &[u8], steps: &mut Vec<u8>, weights: &mut
                 else if priority == 2 { kind = 7; }
                 else if priority == 3 { kind = 1; }
                 else { kind = 8; terminal = true; }
+            }
+            if strategy == 8 {
+                kind = priority;
+                if priority == 3 { kind = 7; }
+                if priority == 4 { kind = 6; }
+                if priority >= 5 { kind = 3; terminal = true; }
             }
             let mut rows: Vec<u8> = vec_new();
             let made = search_leaf(strategy, &s, &route[0..depth+1], kind, &mut next, &mut rows);
@@ -676,7 +774,8 @@ fn tree_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], strategy: usize, c
     let mut rows: Vec<u8> = vec_new();
     let mut made = false;
     if strategy == 4 {
-        if !intro_leaves(&s, false) || !save_leaf(2, &mut steps) { return false; }
+        if !intro_leaves(&s, false) && !single_introduction(&s) { return false; }
+        if !save_leaf(2, &mut steps) { return false; }
         made = append_bytes(&mut rows, b"[1]");
     } else if strategy < 2 { made = introduction_rows(&s, strategy == 1, &mut steps, &mut rows); }
     else if strategy == 2 { made = guard_rows(&s, &mut steps, &mut rows); }
@@ -684,7 +783,8 @@ fn tree_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], strategy: usize, c
     else { made = search_premises(strategy, &s, &mut steps, &mut rows); }
     if !made || rows.len() == 0 { return false; }
     if !receipt_header(false, &base, &goal, &id, &mut cert) { return false; }
-    if !append_bytes(&mut cert, b",\"steps\":[\"intro\"") { return false; }
+    if !append_bytes(&mut cert, b",\"steps\":[") { return false; }
+    if strategy != 8 && !append_bytes(&mut cert, b"\"intro\"") { return false; }
     if !append_bytes(&mut cert, &steps) { return false; }
     if !append_bytes(&mut cert, b"],\"translation\":\"tree\",\"weights\":[") { return false; }
     if !append_bytes(&mut cert, &rows) { return false; }
@@ -719,14 +819,29 @@ fn case_branch(s: &[u8], branch: usize, mode: usize, leading: usize, next: &mut 
         let mut kind = order[i] as usize;
         let mut plan: Vec<u8> = vec_new();
         let mut built = false;
-        if mode == 0 || mode == 3 {
+        if mode == 0 || mode == 3 || mode == 4 {
             if mode == 3 {
                 if i >= 3 { return 0; }
                 if i == 1 && leading == 7 { kind = 12; }
                 if i == 2 { kind = 7; }
             }
+            if mode == 4 {
+                if i != 0 { return 0; }
+                kind = 1;
+                if branch == 0 { kind = 13; }
+            }
             built = propose_case_plan(&s, branch, kind, leading == 7, &mut next, &mut plan);
+            if kind == 13 { kind = 4; }
             if kind == 12 { kind = 2; }
+        } else if mode >= 7 && mode <= 9 {
+            if i > 1 || branch > 1 { return 0; }
+            if branch == 1 && i > 0 { return 0; }
+            let bound = i == 0 && branch == 0;
+            kind = 4;
+            if bound { kind = 1; }
+            next[0] = (branch + 1) as u64;
+            if mode == 9 { built = propose_control_half(&s, branch, bound, &mut plan); }
+            else { built = propose_component(&s, branch, bound, mode == 8, &mut plan); }
         } else {
             if i >= 5 { return 0; }
             kind = pair[i] as usize;
@@ -771,13 +886,51 @@ fn case_record(mode: usize, s: &[u8], base: &[u8], goal: &[u8], id: &[u8], cert:
     let mut count: usize = 8;
     if mode == 1 { count = 2; }
     if mode == 2 { count = 4; }
-    if mode > 3 { return false; }
+    if mode > 12 { return false; }
+    if mode >= 7 && mode <= 11 { count = 2; }
+    if mode == 11 {
+        let mut left: Vec<u8> = vec_new();
+        let mut right: Vec<u8> = vec_new();
+        if !control_encoding_plan(&s, &mut left) || !propose_control_half(&s, 1, true, &mut right) { return false; }
+        if !produce_graph_rows(&left, &mut rows) || !append_bytes(&mut rows, b",[1]") { return false; }
+        if !append_bytes(&mut selectors, b"\"concrete_encodings\",\"bounds\"") { return false; }
+        count = 0;
+    }
+    if mode == 10 {
+        if !repeated_context(&s) { return false; }
+        let total = repeated_count(&s);
+        if total < 2 || total > 32 { return false; }
+        count = 0;
+        let mut i = 0usize;
+        while i < total
+            decreases total - i
+        {
+            if i > 0 && (!append_bytes(&mut selectors, b",") || !append_bytes(&mut rows, b",")) { return false; }
+            if !case_selector(1, &mut selectors) || !append_bytes(&mut rows, b"[1]") { return false; }
+            i += 1;
+        }
+    }
+    if mode == 5 {
+        if !decided_bounds(&s) || !case_selector(1, &mut selectors) || !append_bytes(&mut rows, b"[1]") { return false; }
+        count = 0;
+    }
+    if mode == 6 {
+        if !polynomial_plan(&s, &mut rows) { return false; }
+        if !append_bytes(&mut selectors, b"\"polynomial\"") { return false; }
+        count = 0;
+    }
     let mut another = false;
     while branch < count
         decreases count - branch
     {
         let mut next: [u64; 1] = [0; 1];
-        let kind = case_branch(&s, branch, mode, leading, &mut next, &mut selectors, &mut rows);
+        // For a fully split context prefer a class proof of the first
+        // branch. If a prefix closes before all three decisions, leave
+        // the choice to the ordinary Boolean search instead.
+        let mut plan = mode;
+        if mode == 12 { plan = 4; }
+        let kind = case_branch(&s, branch, plan, leading, &mut next, &mut selectors, &mut rows);
+        if mode == 12 && next[0] != (branch + 1) as u64 { return false; }
         if kind == 0 || next[0] <= branch as u64 || next[0] > count as u64 { return false; }
         if branch == 0 {
             if mode == 3 && kind != 2 && kind != 7 { return false; }
@@ -805,8 +958,9 @@ fn case_record(mode: usize, s: &[u8], base: &[u8], goal: &[u8], id: &[u8], cert:
     let profile = append_bytes(&mut cert, b"\",\"profile\":\"makoto-linear/4\",\"translation\":\"");
     if !profile { return false; }
     let mut tagged = false;
-    if mode == 0 || mode == 3 { tagged = append_bytes(&mut cert, b"cases"); }
-    else if mode == 1 { tagged = append_bytes(&mut cert, b"components"); }
+    if mode == 0 || mode == 12 || (mode >= 3 && mode <= 6) { tagged = append_bytes(&mut cert, b"cases"); }
+    else if mode == 9 || mode == 11 { tagged = append_bytes(&mut cert, b"control"); }
+    else if mode == 1 || mode == 7 || mode == 8 || mode == 10 { tagged = append_bytes(&mut cert, b"components"); }
     else { tagged = append_bytes(&mut cert, b"case_components"); }
     if !tagged { return false; }
     let section = append_bytes(&mut cert, b"\",\"weights\":[");
@@ -843,7 +997,36 @@ fn prefer_arithmetic(s: &[u8], interval: bool) -> bool uses alloc {
     return m[value] == 10 || m[value] == 11;
 }
 
+
+// Propose a fresh multiplier vector for every derived product branch.
+// The caller replays the entire serialized record before publishing it.
+fn lifted_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut rows: Vec<u8> = vec_new();
+    let shape = propose_products(&s, &mut rows);
+    if shape == 0 { return false; }
+    if shape == 1 {
+        if !receipt_identity(&base, &goal, &id, &mut dst) { return false; }
+    } else if shape == 2 {
+        if !append_bytes(&mut dst, b"{\"base\":\"")
+            || !append_bytes(&mut dst, &base)
+            || !append_bytes(&mut dst, b"\",\"components\":[\"lifted_products\"],\"goal\":\"")
+            || !append_bytes(&mut dst, &goal)
+            || !append_bytes(&mut dst, b"\",\"id\":\"")
+            || !append_bytes(&mut dst, &id) { return false; }
+    } else { return false; }
+    if !append_bytes(&mut dst, b"\",\"prepared\":true,\"profile\":\"makoto-linear/4-big-integers/1\",\"translation\":\"") { return false; }
+    if shape == 1 {
+        if !append_bytes(&mut dst, b"lifted_products") { return false; }
+    } else if !append_bytes(&mut dst, b"control") { return false; }
+    return append_bytes(&mut dst, b"\",\"weights\":[")
+        && append_bytes(&mut dst, &rows)
+        && append_bytes(&mut dst, b"]}");
+}
 fn record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut products: Vec<u8> = vec_new();
+    if lifted_record(&s, &base, &goal, &id, &mut products) {
+        return checked_record(&s, &base, &goal, &id, &products, &mut dst);
+    }
     if has_constructor(&s) {
         let mut constructor: Vec<u8> = vec_new();
         let built = constructor_record(&s, &base, &goal, &id, &mut constructor);
@@ -862,6 +1045,23 @@ fn record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> b
         let selected = checked_record(&s, &base, &goal, &id, &alternate, &mut dst);
         return selected;
     }
+    if repeated_context(&s) {
+        let mut groups: Vec<u8> = vec_new();
+        if !compact_repeats(&s) {
+            if !case_record(10, &s, &base, &goal, &id, &mut groups) { return false; }
+            return checked_record(&s, &base, &goal, &id, &groups, &mut dst);
+        }
+        let mut fixed: Vec<u8> = vec_new();
+        if envelope(false, &base, &goal, &id, &mut fixed)
+            && append_bytes(&mut fixed, b"computed\",\"weights\":[[1]]}")
+            && replay_one(&s, &base, &goal, &id, &fixed) {
+            return checked_record(&s, &base, &goal, &id, &fixed, &mut dst);
+        }
+    }
+    let mut local: Vec<u8> = vec_new();
+    if guarded_choice(0, &s, &base, &goal, &id, &mut local) && replay_one(&s, &base, &goal, &id, &local) {
+        return checked_record(&s, &base, &goal, &id, &local, &mut dst);
+    }
     let mut closed: Vec<u8> = vec_new();
     let produced = singleton_record(false, &s, &base, &goal, &id, &mut closed);
     if produced && replay_one(&s, &base, &goal, &id, &closed) {
@@ -876,11 +1076,24 @@ fn record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> b
         let accepted = checked_record(&s, &base, &goal, &id, &closed, &mut dst);
         return accepted;
     }
+    let mut expanded: Vec<u8> = vec_new();
+    if matrix_record(&s, &base, &goal, &id, 18, &mut expanded) && replay_one(&s, &base, &goal, &id, &expanded) {
+        return checked_record(&s, &base, &goal, &id, &expanded, &mut dst);
+    }
     let mut choice: usize = 0;
     while choice < 11
         decreases 11 - choice
     {
         choice += 1;
+        // Keep small scalar, focused and grounded solutions ahead of
+        // component or control decompositions with many premises.
+        if choice == 6 || choice == 8 {
+            let mut leaves: Vec<u8> = vec_new();
+            if guarded_choice(choice, &s, &base, &goal, &id, &mut leaves)
+                && replay_one(&s, &base, &goal, &id, &leaves) {
+                return checked_record(&s, &base, &goal, &id, &leaves, &mut dst);
+            }
+        }
         if choice == 6 && ordered_component(&s) {
             // A disjunctive guard can exhaust the ordered branch budget
             // even on a reduced context. Prefer two independently proved
@@ -896,6 +1109,24 @@ fn record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> b
             let tail = append_bytes(&mut single, b"sliced\",\"weights\":[[1]]}");
             if tail && replay_one(&s, &base, &goal, &id, &single) {
                 return checked_record(&s, &base, &goal, &id, &single, &mut dst);
+            }
+        }
+        if choice == 8 {
+            if guarded_reads(&s) {
+                let mut guarded: Vec<u8> = vec_new();
+                if envelope(false, &base, &goal, &id, &mut guarded)
+                    && append_bytes(&mut guarded, b"frames\",\"weights\":[[1],[1]]}")
+                    && replay_one(&s, &base, &goal, &id, &guarded) {
+                    return checked_record(&s, &base, &goal, &id, &guarded, &mut dst);
+                }
+            }
+            let mut class: Vec<u8> = vec_new();
+            if class_record(&s, &base, &goal, &id, 8, &mut class) && replay_one(&s, &base, &goal, &id, &class) {
+                return checked_record(&s, &base, &goal, &id, &class, &mut dst);
+            }
+            let mut full: Vec<u8> = vec_new();
+            if matrix_record(&s, &base, &goal, &id, 16, &mut full) && replay_one(&s, &base, &goal, &id, &full) {
+                return checked_record(&s, &base, &goal, &id, &full, &mut dst);
             }
         }
         let mut matrix: Vec<u8> = vec_new();
@@ -928,6 +1159,7 @@ fn record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> b
     let cut = produce_pruned(&s, &base, &goal, &id, &mut pruned);
     if cut { return checked_record(&s, &base, &goal, &id, &pruned, &mut dst); }
     let mut strategy: usize = 0;
+    if single_introduction(&s) { strategy = 4; }
     while strategy < 6
         decreases 6 - strategy
     {
@@ -946,6 +1178,24 @@ fn record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> b
             return checked_record(&s, &base, &goal, &id, &tree, &mut dst);
         }
         strategy += 1;
+    }
+    // Control projections are only appropriate for actual guarded
+    // contexts. A plain order graph retains its own search budget.
+    if has_control_guard(&s) {
+        let mut control_mode = 10usize;
+        while control_mode <= 12
+            decreases 13 - control_mode
+        {
+            let mut leaf: Vec<u8> = vec_new();
+            if class_record(&s, &base, &goal, &id, control_mode, &mut leaf) && replay_one(&s, &base, &goal, &id, &leaf) {
+                return checked_record(&s, &base, &goal, &id, &leaf, &mut dst);
+            }
+            control_mode += 1;
+        }
+    }
+    let mut root: Vec<u8> = vec_new();
+    if tree_record(&s, &base, &goal, &id, 8, &mut root) && replay_one(&s, &base, &goal, &id, &root) {
+        return checked_record(&s, &base, &goal, &id, &root, &mut dst);
     }
     let mut mode: usize = 0;
     while mode < 3
@@ -991,7 +1241,22 @@ fn record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> b
         }
         fallback += 1;
     }
-    return false;
+    // Preserve every earlier successful choice. Replay the new envelope
+    // through the ordinary checker before appending any bytes.
+    let mut thin: Vec<u8> = vec_new();
+    let selected = matrix_record(&s, &base, &goal, &id, 12, &mut thin);
+    if selected && replay_one(&s, &base, &goal, &id, &thin) {
+        return checked_record(&s, &base, &goal, &id, &thin, &mut dst);
+    }
+    let mut projection: Vec<u8> = vec_new();
+    let projected = computed_update_graph(&s, &mut projection);
+    if !projected { return extended_record(&s, &base, &goal, &id, &mut dst); }
+    let mut updated: Vec<u8> = vec_new();
+    let header = envelope(false, &base, &goal, &id, &mut updated);
+    if !header { return false; }
+    let written = append_bytes(&mut updated, b"computed\",\"weights\":[[1]]}");
+    if !written { return false; }
+    return checked_record(&s, &base, &goal, &id, &updated, &mut dst);
 }
 
 // Search on the projected statement. The original identity and a
@@ -1136,7 +1401,8 @@ fn propose_record_library(vectors: bool, s: &[u8], defs: &[u8], base: &[u8], goa
     return extended_formula(&s, &defs, &mut option) && nested_record(&option, &base, &goal, &id, 2, &mut dst);
 }
 
-fn inventory(profile: usize, s: &[u8], base: &[u8], produce: bool, report: bool, evidence: &[u8], dst: &mut Vec<u8>) -> usize uses alloc, io {
+fn inventory(profile: usize, s: &[u8], base: &[u8], produce: bool, report: bool, historical: bool, evidence: &[u8], dst: &mut Vec<u8>) -> usize uses alloc, io {
+    if historical && (profile != 0 || produce || report) { return 0; }
     let library = profile != 0;
     let end = statement_stop(&s, 0);
     if end >= s.len() || base.len() != 71 { return 0; }
@@ -1196,7 +1462,10 @@ fn inventory(profile: usize, s: &[u8], base: &[u8], produce: bool, report: bool,
                 next += 1;
             }
             if next <= pos || next >= evidence.len() { return 0; }
-            if !replay_one(&s[start..stop], &base, &goal, &s[p..id_end], &evidence[pos..next]) { return 0; }
+            if historical {
+                if !matches_statement(&s[start..stop], &goal)
+                    || !receipt_v34(&s[start..stop], &evidence[pos..next], &base, &goal, &s[p..id_end]) { return 0; }
+            } else if !replay_one(&s[start..stop], &base, &goal, &s[p..id_end], &evidence[pos..next]) { return 0; }
             pos = next + 1;
         }
         p = stop + 1;
@@ -1355,7 +1624,7 @@ fn repack(path: &[u8], pin: &[u8]) -> u8 uses alloc, fs, env, io {
     let received = read_file(&wire_path, &mut wire);
     if !received { return 1; }
     let mut empty: Vec<u8> = vec_new();
-    let checked = inventory(0, &claims, &source[base+1..base+72], false, false, &wire, &mut empty);
+    let checked = inventory(0, &claims, &source[base+1..base+72], false, false, false, &wire, &mut empty);
     if checked == 0 { return 1; }
     let mut out: Vec<u8> = vec_new();
     let valid = replace_evidence(&source, &wire, &mut out);
@@ -1382,7 +1651,7 @@ fn issue(pin_path: &[u8], path: &[u8], library: bool) -> u8 uses fs, alloc, io {
     if library { count = library_base(&pin, &claims, &mut base); }
     else { count = source_base(&pin, &claims, &mut base); }
     if count == 0 { return 1; }
-    let made = inventory(library_profile(&pin), &claims, &base, true, false, b"", &mut out);
+    let made = inventory(library_profile(&pin), &claims, &base, true, false, false, b"", &mut out);
     if made as u64 != count { return 1; }
     if library {
         if !library_evidence(&pin, &claims, &out) { return 1; }
@@ -1541,11 +1810,12 @@ fn main() -> u8 uses alloc, io, fs, env {
     if bytes_equal(&mode, b"repack") { return repack(&base, &path); }
     let produce = bytes_equal(&mode, b"produce");
     let report = bytes_equal(&mode, b"coverage");
+    let historical = bytes_equal(&mode, b"verify-v34");
     if produce || report {
         if !argument_absent(4) { return 2; }
     } else {
         let has_wire = argument(4, &mut wire);
-        if !bytes_equal(&mode, b"verify") || !has_wire || !argument_absent(5) { return 2; }
+        if (!historical && !bytes_equal(&mode, b"verify")) || !has_wire || !argument_absent(5) { return 2; }
     }
     let mut claims: Vec<u8> = vec_new();
     let mut evidence: Vec<u8> = vec_new();
@@ -1556,11 +1826,11 @@ fn main() -> u8 uses alloc, io, fs, env {
         let loaded = read_file(&wire, &mut evidence);
         if !loaded { return 1; }
     }
-    let checked = inventory(0, &claims, &base, produce, report, &evidence, &mut out);
+    let checked = inventory(0, &claims, &base, produce, report, historical, &evidence, &mut out);
     if checked == 0 { return 1; }
     if produce {
         let mut unused: Vec<u8> = vec_new();
-        let replayed = inventory(0, &claims, &base, false, false, &out, &mut unused);
+        let replayed = inventory(0, &claims, &base, false, false, false, &out, &mut unused);
         if replayed != checked { return 1; }
         print_bytes(&out);
     } else if !report {
@@ -1568,4 +1838,234 @@ fn main() -> u8 uses alloc, io, fs, env {
         println();
     }
     return 0;
+}
+
+// A prepared sequence guard may require its own named push profile.
+// A singleton is emitted only after the original source test succeeds.
+fn sequence_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], cert: &mut Vec<u8>) -> bool uses alloc {
+    let push = prepared_sequence(&s, true);
+    if push {
+        if !receipt_identity(&base, &goal, &id, &mut cert) { return false; }
+        return append_bytes(&mut cert, b"\",\"prepared\":true,\"profile\":\"makoto-linear/4-guarded-push/1\",\"translation\":\"sliced\",\"weights\":[[1]]}");
+    }
+    let prepared = prepared_sequence(&s, false);
+    if !prepared && !has_control_guard(&s) {
+        let mut reduced: Vec<u8> = vec_new();
+        if scalar_premises(&s, &mut reduced) && sliced_order(&reduced) && !sliced_class(&reduced) { return false; }
+    }
+    if !prepared && !sliced_only(&s) && !infix_only(&s) {
+        let mut smaller: Vec<u8> = vec_new();
+        if !scalar_premises(&s, &mut smaller)
+            || (!sliced_order(&smaller) && !sliced_alternative(&smaller)) { return false; }
+    }
+    if !envelope(prepared, &base, &goal, &id, &mut cert) { return false; }
+    return append_bytes(&mut cert, b"sliced\",\"weights\":[[1]]}");
+}
+
+// Fresh proposals for class frontiers and comparison leaves.
+// Every successful candidate is serialized and passed to replay_one
+// before any bytes are committed.
+fn extended_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    // Modes 8 and 10..12 were already attempted in the guarded search.
+    let mut method = 9usize;
+    while method <= 15
+        decreases 16 - method
+    {
+        let mut trial: Vec<u8> = vec_new();
+        if (method == 9 || method > 12) && class_record(&s, &base, &goal, &id, method, &mut trial)
+            && replay_one(&s, &base, &goal, &id, &trial) {
+            return checked_record(&s, &base, &goal, &id, &trial, &mut dst);
+        }
+        method += 1;
+    }
+    let mut choice = 13usize;
+    while choice <= 17
+        decreases 18 - choice
+    {
+        let mut focused: Vec<u8> = vec_new();
+        if choice != 16 && matrix_record(&s, &base, &goal, &id, choice, &mut focused)
+            && replay_one(&s, &base, &goal, &id, &focused) {
+            return checked_record(&s, &base, &goal, &id, &focused, &mut dst);
+        }
+        choice += 1;
+    }
+    let mut mode = 4usize;
+    while mode <= 9
+        decreases 10 - mode
+    {
+        let mut split: Vec<u8> = vec_new();
+        if case_record(mode, &s, &base, &goal, &id, &mut split)
+            && replay_one(&s, &base, &goal, &id, &split) {
+            return checked_record(&s, &base, &goal, &id, &split, &mut dst);
+        }
+        mode += 1;
+    }
+    let mut sequence: Vec<u8> = vec_new();
+    if !sequence_record(&s, &base, &goal, &id, &mut sequence) { return false; }
+    return checked_record(&s, &base, &goal, &id, &sequence, &mut dst);
+}
+
+// The ground evaluator can enumerate a bounded predicate only when
+// its interval contains at most 4096 entries. For a larger repeated
+// block, emit separate range components rather than a computed row.
+// A scalar observation (length or indexed read) needs no enumeration.
+fn compact_repeats(s: &[u8]) -> bool {
+    let mut a: [u64; 65535] = [0; 65535];
+    let root = statement_tree(&s, &mut a);
+    if root < 6 || root > 65529 || a[2] != 6 || a[0] > 3078 { return false; }
+    let end = a[0] as usize;
+    let mut range = false;
+    let mut large = false;
+    let mut i = 6usize;
+    while i < end
+        decreases end - i
+    {
+        if a[i] == 2 && a[i+3] == 1 { range = true; }
+        if a[i] == 41 {
+            let n = a[i+1] as usize;
+            if n < 6 || n >= i || a[n] != 1 { return false; }
+            if a[n+1] > 4096 { large = true; }
+        }
+        i += 6;
+    }
+    return !range || !large;
+}
+
+// Count the actual closed scalar and bounded observations on the source.
+fn repeated_count(s: &[u8]) -> usize {
+    let mut a: [u64; 65535] = [0; 65535];
+    let mut p: usize = statement_tree(&s, &mut a);
+    if a[2] != 6 || a[0] > 3078 || p < 6 || p > 65529 { return 0; }
+    let mut count: usize = 0;
+    let mut compact = true;
+    let mut ranged = false;
+    while count < 32
+        decreases 32 - count
+    {
+        if p < 6 || p > 65529 { return 0; }
+        if a[p] == 16 && ranged { return count + 1; }
+        if a[p] != 22 { return 0; }
+        let group = a[p+1] as usize;
+        let next = a[p+2] as usize;
+        if group < 6 || group >= p || next < 6 || next >= p { return 0; }
+        p = next;
+        let mut step: usize = 1;
+        if a[group] != 16 {
+            if a[group] != 22 { return 0; }
+            let x = a[group+1] as usize;
+            let y = a[group+2] as usize;
+            if x < 6 || x >= group || y < 6 || y >= group { return 0; }
+            if a[x] == 19 && a[y] == 19 {
+                if !compact { step = 2; }
+            } else if a[x] == 19 {
+                if a[y] != 22 || count != 0 { return 0; }
+                let hi = a[y+1] as usize;
+                let range = a[y+2] as usize;
+                if hi < 6 || hi >= y || range < 6 || range >= y || a[hi] != 19 { return 0; }
+                if a[range] != 2 || a[range+1] != 1 || a[range+3] != 1 { return 0; }
+            } else {
+                if a[x] != 16 || a[y] != 2 || a[y+1] != 1 || a[y+3] != 1 { return 0; }
+                let n = a[x+2] as usize;
+                let length = a[x+1] as usize;
+                if n < 6 || n >= x || length < 6 || length >= x || a[n] != 1 || a[length] != 8 { return 0; }
+                let xs = a[length+1] as usize;
+                if xs < 6 || xs >= length || a[xs] != 41 { return 0; }
+                ranged = true;
+                if compact && a[n+1] <= 4096 { compact = false; }
+                else { step = 3; }
+            }
+        }
+        if step == 0 || step > 32 - count { return 0; }
+        count += step;
+    }
+    return 0;
+}
+
+// A cheap rejection before the typed projections. In particular a
+// plain inequality sequence cannot use a control comparison to bypass
+// the order budget. This scan does not itself establish any claim.
+fn has_control_guard(s: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        if s.len() - i >= 3 && s[i] == 226 && s[i+1] == 136 && s[i+2] == 168 { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+// Preserve a source read with its contextual range before attempting a
+// singleton interval. If the small context does not fit, retain the
+// focused projection. These choices still require complete matrix replay.
+fn guarded_choice(phase: usize, s: &[u8], base: &[u8], goal: &[u8], id: &[u8], cert: &mut Vec<u8>) -> bool uses alloc {
+    if s.len() < 16 || s.len() > 262143 || !has_control_guard(&s) { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !focus_source(&s, &mut m, &mut ctx, &mut g) { return false; }
+    let root = g[1] as usize;
+    if root < 4 || root > 65531 { return false; }
+    let x = m[root+1] as usize;
+    let y = m[root+2] as usize;
+    if x < 4 || x >= root || y < 4 || y >= root { return false; }
+    if phase == 0 && m[root] == 19 && m[x] == 9 && m[y] == 1 {
+        if g[0] <= 96 { return matrix_record(&s, &base, &goal, &id, 1, &mut cert); }
+        if g[0] <= 128 { return matrix_record(&s, &base, &goal, &id, 14, &mut cert); }
+    }
+    if phase == 6 && m[root] == 18 && m[x] == 5 && m[y] == 8 && g[0] > 96 && g[0] <= 128 {
+        return matrix_record(&s, &base, &goal, &id, 13, &mut cert);
+    }
+    if phase == 0 && m[root] == 18 && m[x] == 5 && m[y] == 8 && g[0] <= 96 {
+        return matrix_record(&s, &base, &goal, &id, 19, &mut cert);
+    }
+    if phase == 6 && m[root] == 18 && m[x] == 1 && m[x+1] > 0 && m[y] == 8 && g[0] > 128 {
+        // Up to three nested Boolean choices. With all eight arms,
+        // prefer an explicit class frontier over one congruence leaf.
+        let mut full: Vec<u8> = vec_new();
+        if case_record(12, &s, &base, &goal, &id, &mut full) { return append_bytes(&mut cert, &full); }
+        return case_record(0, &s, &base, &goal, &id, &mut cert);
+    }
+    if phase == 6 && m[root] == 22 && m[x] == 19 && m[y] == 18 {
+        return class_record(&s, &base, &goal, &id, 5, &mut cert);
+    }
+    if m[root] != 22 || m[x] != 19 || m[y] != 19 { return false; }
+    let value = m[x+2] as usize;
+    if value < 4 || value >= x || m[y+1] != value as u64 { return false; }
+    if phase == 0 && m[value] == 10 && contextual_sum(&s) {
+        if !envelope(false, &base, &goal, &id, &mut cert) { return false; }
+        return append_bytes(&mut cert, b"contextual\",\"weights\":[[1]]}");
+    }
+    if phase == 6 && m[value] == 29 && g[0] > 96 && g[0] <= 128 {
+        return case_record(8, &s, &base, &goal, &id, &mut cert);
+    }
+    // Preserve relational graphs for variable differences before
+    // trying the more specialized control or frame encoding.
+    if phase == 8 && m[value] == 11 && g[0] > 128 {
+        let a = m[value+1] as usize;
+        if a < 4 || a >= value { return false; }
+        if m[a] == 1 { return matrix_record(&s, &base, &goal, &id, 17, &mut cert); }
+        return case_record(11, &s, &base, &goal, &id, &mut cert);
+    }
+    return false;
+}
+
+// A terminal cursor can denote either the end of an input list or the
+// result of a successful prefix read. Split on the original disjunction
+// before asking equality propagation to prove either branch.
+fn length_alternatives(m: &[u64], g: &[u64], slot: usize) -> bool {
+    if m.len() != 65535 || g.len() != 1026 || slot >= 1024 || slot as u64 >= g[0] { return false; }
+    let root = g[1] as usize;
+    if root < 4 || root > 65531 || m[root] != 18 { return false; }
+    let index = m[root+1] as usize;
+    let len = m[root+2] as usize;
+    if index < 4 || index >= root || m[index] != 1 || len < 4 || len >= root || m[len] != 8 { return false; }
+    let choice = g[slot+2] as usize;
+    if choice < 4 || choice > 65531 || m[choice] != 23 { return false; }
+    let a = m[choice+1] as usize;
+    let b = m[choice+2] as usize;
+    if a < 4 || a >= choice || b < 4 || b >= choice || m[a] != 16 || m[b] != 16 || m[a+1] != m[b+1] { return false; }
+    let end = m[a+2] as usize;
+    let moved = m[b+2] as usize;
+    return end >= 4 && end < a && moved >= 4 && moved < b && m[end] == 8 && m[moved] == 10;
 }

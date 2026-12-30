@@ -34,7 +34,7 @@ BOOLS = (False, True)
 
 def helpers(sail, model, spans):
     base = ms.read_regular(sail.parent/"v8_base.sail", 6 << 20, "missing base helpers")
-    check(ms.digest(base) == ms.sc.BASE, "changed base helpers")
+    check(ms.digest(base) == ms.bodies.BASE_SHA256, "changed base helpers")
     text = base.decode("ascii")
     check_profile(profile_sources(text, model, spans))
     return {name: ms.bodies.extract(text, model, spans, "z"+name) for name in ROUTINES}
@@ -135,7 +135,16 @@ class HelperReader(syntax.Reader):
 
 @lru_cache(maxsize=64)
 def parse(text, c, name):
-    return HelperReader(text, c).helper(name)
+    if name != "DecodeRegExtend":
+        return HelperReader(text, c).helper(name)
+    reader = syntax.Reader(text, c)
+    if not c:
+        return reader.tokens
+    for token in "enum zExtendType zDecodeRegExtend ( uint64_t zop )".split():
+        reader.take(token)
+    body = syntax.flatten(reader.block())
+    check(reader.peek() == "<end>", "incomplete C decoder")
+    return ("zop",), None, body
 
 
 class Helper(ex.Execution):
@@ -341,9 +350,9 @@ class Profile(Helper):
 
 def check_profile(pairs):
     if __package__:
-        from .vector_continuous import CONTROLS
+        from .regenerated_run import CONTROLS
     else:
-        from vector_continuous import CONTROLS
+        from regenerated_run import CONTROLS
     check(CONTROLS["EL"] == CONTROLS["nRW"] == CONTROLS["SM"] == 0 and
           CONTROLS["HCR_EL2"] == 1 << 31 and CONTROLS["SCR_EL3"] == 0x501 and
           CONTROLS["SCTLR_EL1"] == 0x30d00805 and CONTROLS["SCTLR_EL1"] & 2 == 0,

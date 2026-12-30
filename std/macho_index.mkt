@@ -1,0 +1,63 @@
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+struct Symbol {
+    address: u64,
+    present: bool,
+}
+
+pub fn text_symbols(image: &[u8], index: &[u8]) -> Option<Vec<u8>> {
+    let section = unsigned(&index,field(&index,0,b"text"))?;
+    let rows = array_offsets(&index,field(&index,0,b"symbols"))?;
+    let mut names = pool();
+    let mut entries: Vec<Symbol> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let start = unsigned(&index,item(&index,row,0))?;
+        let stop = unsigned(&index,item(&index,row,1))?;
+        let address = unsigned(&index,item(&index,row,2))?;
+        let sec = unsigned(&index,item(&index,row,3))?;
+        if item(&index,row,4) != index.len() || start >= stop || stop > image.len() as u64 { return None; }
+        let a = start as usize;
+        let b = stop as usize;
+        if a >= b || b > image.len() { return None; }
+        let id = intern(&mut names,&image[a..b])?;
+        if id == entries.len() {
+            let ok = vec_try_reserve(&mut entries,1);
+            if !ok { return None; }
+            vec_push(&mut entries,Symbol { address:address, present:sec == section });
+        } else {
+            // An occurrence in another section also makes the name ambiguous.
+            if id >= entries.len() { return None; }
+            entries[id].present = false;
+        }
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut comma = false;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if !entries[i].present { continue; }
+        let name = entry(&names,i)?;
+        let quoted = std::json_string::encode_ascii(&name)?;
+        if comma { put(&mut out,b","); }
+        comma = true;
+        put(&mut out,b"[");
+        number(&mut out,entries[i].address);
+        put(&mut out,b",");
+        put(&mut out,&quoted);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

@@ -18,8 +18,13 @@ sh "$release/encoder/test.sh"
 ```
 
 The [driver](drive.sh) freezes the image and library Core for the run.
-[The binder](src/main.mkt) checks their identities against the
-[independent proof results](engines.py) before publishing a report.
+[The binder](src/main.mkt) rejects duplicate Core fields and binds
+[the ten frame observations](observe.sh) by name before publishing the
+receipt. It checks the original program, benchmark log and instruction
+identities. The [independent interpreter](../../prepared_frame.py) still
+supplies the preflight equations and execution paths. The driver invokes
+the [CRC proof](../../crc64_edges.sh) and
+[progress check](../crc64_progress.sh) directly.
 Replacing the transcript path with `--no-log` requests the encoder binding
 used by the prepared-library build. This omits the benchmark build-log
 claim. Omitting `--replay-frame` requests fresh frame proofs.
@@ -56,9 +61,12 @@ instruction sites. The [receipt checker](src/receipt.mkt) ties the image, source
 benchmark program and prerequisite proofs to the three stages. It checks
 the compiled modules and publishes a report for each stage. The
 [driver](../prepared_seal.sh) supplies the files and templates. The
-[independent observer](engines.py) executes the original and changed
-machine entries, compiles the generated Lean modules and invokes the
-object and SAT evidence checks.
+[projection driver](project.sh) compares the original and changed entries
+using the [ARM interpreter](../../core_verify.py) for the 40-byte
+initializer and [frame observer](../../frame_trace) for the callee refusal.
+The [replay driver](replay.sh) resolves the transitive imports, compiles
+the Lean modules, checks the retained and regenerated SAT evidence, and
+rejects a substituted proof object.
 
 For the signed proof, follow the [release instructions](../../README.md)
 to prepare the validator, owned Text and benchmark receipts. Use the

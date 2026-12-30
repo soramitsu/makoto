@@ -168,7 +168,7 @@ pair of newer models, `BranchSegments.fixed` gives the same unique local
 streams for the 33 actual instruction counts. The spliced wire has
 20,069,980 samples, starting with RESET and taken (11) and ending at the
 return PC with RET and taken (10). The two proofs are included in
-[the branch proof replay](regenerated_replay.py).
+[the branch proof replay](regenerated_replay.sh).
 
 The regenerated `segments` report keeps the raw process observations
 separate from `derived_splice`. The latter drops duplicate openings and

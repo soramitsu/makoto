@@ -1,0 +1,65 @@
+// Use the generated record declarations themselves in the second C unit.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::find;
+use std::byte_fields::column;
+
+fn declaration(out: &mut Writer, model: &[u8], tag: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let mut prefix = writer();
+    put(&mut prefix,b"\nstruct ");
+    put(&mut prefix,&tag);
+    put(&mut prefix,b" {");
+    let key = finish(prefix)?;
+    let first = find(&model,&key,0);
+    if first >= model.len() { return None; }
+    let stop = find(&model,b"};",first+1);
+    if stop <= first || stop >= model.len() || model.len()-stop < 2 { return None; }
+    let definition = std::bytes::copy(&model[first+1..stop+2])?;
+    if !std::utf8::valid(&definition) { return None; }
+    put(&mut out,&definition);
+    put(&mut out,b"\nextern struct ");
+    put(&mut out,&tag);
+    put(&mut out,b" ");
+    put(&mut out,&name);
+    put(&mut out,b";\n");
+    Some(())
+}
+
+pub fn generate(model: &[u8]) -> Option<Vec<u8>> {
+    if model.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"extern void model_init(void), model_fini(void);\n");
+    put(&mut out,b"extern unit z__InitSystem(unit), zstep_model(unit);\n");
+    put(&mut out,b"extern bool have_exception;\n");
+    declaration(&mut out,&model,b"zProcState",b"zPSTATE")?;
+    declaration(&mut out,&model,b"zz5vecz8z5bvz9",b"z_Z")?;
+    let names = b"SCR_EL3 HCR_EL2 CPTR_EL3 CPTR_EL2 CPACR_EL1 MAIR_EL1 TCR_EL1 _TTBR0_EL1 SCTLR_EL1 ID_AA64MMFR0_EL1 ESR_EL1 ESR_EL2 ESR_EL3";
+    for i in 0usize..13usize {
+        let s = column(&names,i,32)?;
+        if s.start >= s.end || s.end > names.len() { return None; }
+        let start = if names[s.start] == 95 { s.start+1 } else { s.start };
+        if start > s.end { return None; }
+        let prefix = std::bytes::concat(b"z",&names[start..s.end])?;
+        let tag = std::bytes::concat(&prefix,b"_Type")?;
+        let name = std::bytes::concat(b"z",&names[s.start..s.end])?;
+        declaration(&mut out,&model,&tag,&name)?;
+    }
+    put(&mut out,b"extern uint64_t z_PC, zSP_EL0, zFAR_EL1, zFAR_EL2, zFAR_EL3");
+    for i in 0u64..31u64 {
+        put(&mut out,b", zR");
+        number(&mut out,i);
+    }
+    put(&mut out,b";\nstatic uint64_t *const gprs[] = {");
+    for i in 0u64..31u64 {
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"&zR");
+        number(&mut out,i);
+    }
+    put(&mut out,b"};\n");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

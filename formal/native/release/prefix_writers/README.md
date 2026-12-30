@@ -14,7 +14,7 @@ Lean checks every recorded comparison over the full interval.
 
 * `writers` requires all seven declarations once and returns their
   instruction counts and 78 distinct path lemmas. `leaf` checks an
-  individual entry. The [shared host](../span_writer_result.py) binds
+  individual entry. The [container driver](../container_entries/README.md) binds
   the Core and ABI before replaying the width partition and path lemmas.
 * `control` follows the two-byte Compact path used by the release
   mutation checks. Both the lost continuation bit and changed final

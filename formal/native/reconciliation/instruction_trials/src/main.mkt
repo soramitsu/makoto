@@ -1,0 +1,181 @@
+mod program;
+mod seeds;
+mod prediction;
+mod transfer;
+
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::bytes::equal;
+use std::little_endian::load32;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+struct Counts {
+    reads: usize,
+    writes: usize,
+    conditional: usize,
+    memory: usize,
+}
+
+// Both passes make the same deterministic choices. Only the independent
+// evaluator consumes the plan. It returns just accesses and changed registers.
+fn instruction(op: &program::Instruction, offset: usize, samples: &[u8], mode: u8, family: u8,
+               evidence: &[u8], start: usize, counts: &mut Counts) -> Option<usize> uses io,alloc
+{
+    let n = if family == 1 { 16usize } else { 1usize };
+    let mut at = start;
+    let mut first = 0u64;
+    let mut second = 0u64;
+    for i in 0usize..n {
+        let trial = if family == 0 { 8+offset%8 } else { i };
+        let data = program::prepare(&op,&samples,trial)?;
+        if mode == 0 { print_bytes(&data); }
+        else {
+            let p = prediction::predict(&data,&evidence,at,op.accesses)?;
+            at = p.next;
+            if mode == 2 {
+                if family != 2 || p.expected.len() != 784 { return None; }
+                print_bytes(&p.expected);
+                print_bytes(&op.code);
+            } else {
+                transfer::execute(&op,trial,&p)?;
+            }
+            if p.loads > 4096 || p.stores > 4096 || counts.reads > 1000000000 ||
+                counts.writes > 1000000000 { return None; }
+            counts.reads += p.loads;
+            counts.writes += p.stores;
+            // RET and BLR have trial-dependent targets. Only conditional
+            // branches have exactly two destinations across the suite.
+            if op.conditional {
+                if first == 0 { first = p.destination; }
+                else if first != p.destination {
+                    if second != 0 && second != p.destination {
+                        eprint_bytes(&op.label);
+                        eprint_bytes(b": missed conditional edge\n");
+                        return None;
+                    }
+                    second = p.destination;
+                }
+            }
+        }
+    }
+    if counts.conditional > 65536 || counts.memory > 65536 { return None; }
+    if op.conditional {
+        if family == 1 && mode == 1 && second == 0 {
+            eprint_bytes(&op.label);
+            eprint_bytes(b": missed conditional edge\n");
+            return None;
+        }
+        counts.conditional += 1;
+    }
+    if op.accesses > 0 { counts.memory += 1; }
+    Some(at)
+}
+
+fn summarize(out: &mut Writer, name: &[u8], code: &[u8], counts: &Counts, extended: bool) uses alloc {
+    let words = code.len()/4;
+    if words > 65536 { return; }
+    let digest = std::sha256::hex(&code);
+    put(&mut out,b"\"");
+    put(&mut out,&name);
+    put(&mut out,b"\":{\"steps\":");
+    number(&mut out,if extended { (words*16) as u64 } else { words as u64 });
+    put(&mut out,b",\"read_bytes\":");
+    number(&mut out,counts.reads as u64);
+    put(&mut out,b",\"written_bytes\":");
+    number(&mut out,counts.writes as u64);
+    put(&mut out,b",\"words\":");
+    number(&mut out,words as u64);
+    put(&mut out,b",\"conditional_branches\":");
+    number(&mut out,counts.conditional as u64);
+    put(&mut out,b",\"both_outcomes\":");
+    number(&mut out,if extended { counts.conditional as u64 } else { 0u64 });
+    put(&mut out,b",\"memory_instructions\":");
+    number(&mut out,counts.memory as u64);
+    put(&mut out,b",\"sha256\":\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\"}");
+}
+
+fn replay(meta: &[u8], evidence: &[u8], mode: u8) -> Option<()> uses alloc,io {
+    if meta.len() < 2 { return None; }
+    let family = meta[0];
+    let regions = meta[1] as usize;
+    if family > 2 || regions == 0 || regions > 32 || (family == 2 && regions != 1) ||
+       (mode == 2 && family != 2) { return None; }
+    let samples = seeds::inputs(16)?;
+    let mut names = pool();
+    let mut addresses = pool();
+    let mut results = writer();
+    let mut at = 2usize;
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    for i in 0usize..regions {
+        if at >= meta.len() { return None; }
+        let length = meta[at] as usize;
+        at += 1;
+        if length == 0 || length > 64 || length > meta.len()-at || meta.len()-at-length < 4 { return None; }
+        let name = std::bytes::copy(&meta[at..at+length])?;
+        let ordinal = intern(&mut names,&name)?;
+        if ordinal != i { return None; }
+        at += length;
+        let words = load32(&meta,at) as usize;
+        at += 4;
+        if words == 0 || total > 65536 || words > 65536-total ||
+            (family == 2 && (words != 1 || !equal(&name,b"BSL"))) { return None; }
+        let mut code = writer();
+        let mut counts = Counts { reads:0, writes:0, conditional:0, memory:0 };
+        for j in 0usize..words {
+            let op = program::parse(&meta,at,&name,j,family == 2)?;
+            if at > meta.len() || meta.len()-at < 8 || total >= 65536 { return None; }
+            let index = intern(&mut addresses,&meta[at..at+8])?;
+            if index != total {
+                eprint_bytes(b"duplicate instruction address\n");
+                return None;
+            }
+            total += 1;
+            at = op.next;
+            put(&mut code,&op.code);
+            pos = instruction(&op,j,&samples,mode,family,&evidence,pos,&mut counts)?;
+        }
+        let raw = finish(code)?;
+        if i > 0 { put(&mut results,b","); }
+        summarize(&mut results,&name,&raw,&counts,family == 1);
+    }
+    if at != meta.len() || pos != evidence.len() || total > 65536 { return None; }
+    if mode == 1 {
+        let rows = finish(results)?;
+        let mut out = writer();
+        put(&mut out,b"0\n{\"seed\":8923061,\"trials\":");
+        number(&mut out,if family == 1 { 16u64 } else { 1u64 });
+        put(&mut out,b",\"words\":");
+        number(&mut out,total as u64);
+        put(&mut out,b",\"steps\":");
+        number(&mut out,if family == 1 { (total*16) as u64 } else { total as u64 });
+        put(&mut out,b",\"registers_per_step\":66,\"regions\":{");
+        put(&mut out,&rows);
+        put(&mut out,b"}}");
+        let report = finish(out)?;
+        print_bytes(&report);
+    }
+    Some(())
+}
+
+fn run() -> Option<()> uses io,env,fs,alloc {
+    let mode = path_argument(1)?;
+    let meta = read_argument(2,1048576)?;
+    if equal(&mode,b"plan") { return replay(&meta,b"",0); }
+    let evidence = read_argument(3,67108864)?;
+    if equal(&mode,b"steps") { return replay(&meta,&evidence,1); }
+    if equal(&mode,b"probe") { return replay(&meta,&evidence,2); }
+    None
+}
+
+fn main() -> u8 uses io,env,fs,alloc {
+    match run() { Some(_) => 0, None => 1, }
+}

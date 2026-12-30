@@ -1,6 +1,6 @@
 # SVE predicate-count execution effects
 
-The [qualification](inner_effects.py) selects each surviving execution
+The [native qualification](count_sites/README.md) selects each surviving execution
 callee with a direct call to `DecodePredCount`. The Sail and repaired
 Armv9.4-A C searches independently find the same 64 of 2,573 execution
 targets. The [site inventory](execution-sites.md) associates them with
@@ -71,7 +71,7 @@ and all five branch assignments per body. They check both classifications
 and the original instruction and visit counts. The pinned model and
 whole-helper observations below require the separate Arm packet.
 
-The [helper checks](inner_effects_helpers.py) read 20 helper bodies
+The [native helper checks](reply_tables/README.md) read 20 helper bodies
 per language. They use syntax checks for supported Sail register
 operations and scans, interpret the count tables and test sign,
 extension and saturation with symbolic bits or integer regions. They
@@ -80,7 +80,7 @@ X, Z and P accesses at every applicable register index. The 281
 negative controls cover changed source operands, exception and loop
 tests, scaling, directions, signedness, flag writes and helper bodies.
 
-The Python readers, binding to model coordinates, helper projections and
+The shared grammar, binding to model coordinates, helper projections and
 transcription into Lean remain trusted. The model assumes the same
 state after the enable check, stable current length, successful storage
 and runtime operations, and the supplied semantics for registers, GMP
@@ -91,7 +91,7 @@ whole-model equivalence or general source soundness.
 
 ## Native evidence
 
-The [driver](inner_effects.py) generates the [trial streams](count_trials/src/main.mkt) and links the repaired object with
+The [driver](operand_proofs.py) generates the [trial streams](count_trials/src/main.mkt) and links the repaired object with
 the pinned runtime. It initializes a non-streaming EL3 state, enables
 SVE and sets ZCR_EL3 for each length. Each target runs for every
 applicable length, size and pattern with eight samples varying
@@ -120,6 +120,8 @@ specific signed inputs and native execution.
 
 ```sh
 r=formal/native/reconciliation
+sh "$r/count_sites/test.sh"
+sh "$r/reply_tables/test.sh"
 sh "$r/count_trials/test.sh"
 sh "$r/count_chain/test.sh"
 ```
@@ -139,10 +141,10 @@ packet="$e/qualification-sail-20261221"
 arm="$e/qualification-dispatch-20261221/arm64"
 root="$e/qualification-retry-20261221"
 operands="$e/qualification-operands-20261221"
-python3.12 -OBS "$d/inner_effects.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/operand_proofs.py" --run-effects --packet "$packet" --arm "$arm" \
     --root "$root" --operands "$operands" --object "$object" \
     --gmp /opt/homebrew/opt/gmp --lean-bin "$leanbin" --out "$out"
-python3.12 -OBS "$d/inner_effects.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/operand_proofs.py" --run-effects --packet "$packet" --arm "$arm" \
     --root "$root" --operands "$operands" --archive "$out"
 ```
 

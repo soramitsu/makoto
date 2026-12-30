@@ -1,0 +1,72 @@
+mod mutations;
+mod carriers;
+mod report;
+mod source;
+mod scope;
+mod calls;
+mod surface;
+
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses fs,env,alloc,io {
+    let raw = read_argument(2,33554432)?;
+    let input = checked(&raw)?;
+    if equal(&mode,b"source") || equal(&mode,b"sample") {
+        return source::read(&input,equal(&mode,b"source"));
+    }
+    if equal(&mode,b"report") { return report::totals(&input); }
+    if equal(&mode,b"enums") {
+        let sail = read_argument(3,67108864)?;
+        let c = read_argument(4,536870912)?;
+        return carriers::enums(&input,&sail,&c);
+    }
+    if equal(&mode,b"fragment") {
+        let template = read_argument(3,65536)?;
+        return carriers::fragment(&input,&template);
+    }
+    if equal(&mode,b"controls") { return mutations::controls(&input); }
+    let roots = array_offsets(&input,0)?;
+    if roots.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..roots.len() {
+        if i >= roots.len() { return None; }
+        let p = roots[i];
+        let row = if equal(&mode,b"signature") {
+            surface::signature(&input,p)?
+        } else if equal(&mode,b"dimension") {
+            carriers::dimension(&input,p)?
+        } else if equal(&mode,b"scope") {
+            scope::inspect(&input,p)?
+        } else if equal(&mode,b"header") {
+            calls::header(&input,p)?
+        } else if equal(&mode,b"pair") {
+            calls::pair(&input,p)?
+        } else if equal(&mode,b"site") {
+            calls::site(&input,p)?
+        } else {
+            if !equal(&mode,b"finite") { return None; }
+            surface::finite(&input,p)?
+        };
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&row);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    let mut mode = [0u8;24];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(output) => { print_bytes(&output); 0 },
+        None => 1,
+    }
+}

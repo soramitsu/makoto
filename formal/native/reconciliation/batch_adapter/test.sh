@@ -85,4 +85,12 @@ for format in empty wrapped; do
     reject 'unexpected dependencies' call-axioms "$tmp/names" "$tmp/$format"
     "$bin" axioms "$tmp/names" "$tmp/$format" | jq -e 'length==10' >/dev/null
 done
+printf '[]' >"$tmp/none"
+: >"$tmp/empty"
+test "$("$bin" axioms "$tmp/none" "$tmp/empty")" = '[]'
+reject 'unexpected dependencies' call-axioms "$tmp/none" "$tmp/empty"
+reject 'unexpected dependencies' axioms "$tmp/names" "$tmp/empty"
+printf '["M.first\\nM.second"]' >"$tmp/invalid"
+printf "%s\n" "'M.first' depends on axioms: [propext]" "'M.second' depends on axioms: [propext]" >"$tmp/log"
+reject 'unexpected dependencies' axioms "$tmp/invalid" "$tmp/log"
 echo 'Checked both BL directions, 4,928 bit changes, guard, descriptors, return, entry and ten Lean dependencies.'

@@ -37,14 +37,14 @@ for stage in retry operands inner effects integrated concrete closure semantics;
     done
     # Check each stage independently so a recipe edit can be reviewed in isolation.
     case "$stage" in
-        retry) matches trace 06fc352704f0c7ee52137c20342d602a7b492a3cffae62880409307d8ebfa13a ;;
-        operands) matches trace 45248c2f8dad23ff7805e129df6518af25ebbf98bf9f0bbc7aee707377e58b57 ;;
-        inner) matches trace 799a5100c985ac98bb64ad841ee01edc4a641c8e067dad4441492c8b9c385d18 ;;
-        effects) matches trace ab91c39dc96834331d7cd417e28c5dfd24555a747c809c2ebc247f4a93b35787 ;;
-        integrated) matches trace 6577fd1e1ae5fef75f0d8da2623201689d0ac31c586b3f9bd8800244b3e8800d ;;
-        concrete) matches trace 48c366f7f624fec173bd4076a7a7ce8c8903b2632d0410e2f920491205ad7a17 ;;
-        closure) matches trace 88aa367647c36252717865bd3ea73ca34665c39ff94dd0136fba7f690a2ff5c4 ;;
-        semantics) matches trace 31a400e0489cc7a1303eee38e1ddac8d1a03fd389cfb25e94038121b440024e0 ;;
+        retry) matches trace e393754581842b1479c622d574c066b414d8c5bb4dddecc26c739943af9b59bd ;;
+        operands) matches trace b35d8f06f353ff3f83f9114aed919f75f9efc17324399b67680b7447c081bdb0 ;;
+        inner) matches trace 86c30b100889452664179f33974c37a031eb2c185b3de407c1a3f3627ac8a559 ;;
+        effects) matches trace 1d55223e798c32b3f9aa3e08748328fb6458cd999f9006b3cea13788cb77463e ;;
+        integrated) matches trace 8a0db0f16681d2838b01244af84f4fec688ee828f0b6d153b4059286014e43c9 ;;
+        concrete) matches trace bd91bdfc477fa91ab51061937504b3b55581f4fb14c5c2be72568ac9322a052c ;;
+        closure) matches trace 8c867fdf9bff61eaffc31293ecbb879c862c1e7cf6526306e7b16918217b4b9a ;;
+        semantics) matches trace f2f2e0811e524df97107b6d28d10e0f84d5f41b6220608d0eeebdffadc5f115a ;;
         *) exit 1 ;;
     esac
     jq '.[0] |= .[1:]' "$here/$stage.json" > short
@@ -109,14 +109,14 @@ BEGIN {
     for (j=0; j<8; j++) print "tail" > "verdicts"
     printf "{\"comparisons\":%d}\n",5152*1391 > "report"
 }'
-"$checker" inventory integrated "$plan" effects > integrated
-matches integrated 60e9329e7de49894b6a1f148be05bfc7de9c9ea5e8a6c88c09a71ed021abb8b4
+"$checker" inventory integrated "$plan" effects > integrated.json
+matches integrated.json 60e9329e7de49894b6a1f148be05bfc7de9c9ea5e8a6c88c09a71ed021abb8b4
 for edit in 's/14,56/15,56/' 's/14,446/14,447/' 's/zexecute_aarch64_instrs_float_convert_int/other/'; do
     sed "$edit" effects > wrong
     refuse inventory integrated "$plan" wrong
 done
-"$checker" inventory concrete "$plan" integrated scalar vector cases replay supplement > concrete
-matches concrete 597be00175c654964ad068156418ceacdb649b77a3fe8ab09e14f3b2c5eb751c
+"$checker" inventory concrete "$plan" integrated.json scalar vector cases replay supplement > concrete.json
+matches concrete.json 597be00175c654964ad068156418ceacdb649b77a3fe8ab09e14f3b2c5eb751c
 reject_change() {
     file=$1
     edit=$2
@@ -127,22 +127,22 @@ reject_change() {
     mv before "$file"
 }
 bad_trial() {
-    reject_change "$1" "$2" concrete "$plan" integrated scalar vector cases replay supplement
+    reject_change "$1" "$2" concrete "$plan" integrated.json scalar vector cases replay supplement
 }
-bad_trial integrated 's/zexec2572/zexec2571/'
+bad_trial integrated.json 's/zexec2572/zexec2571/'
 bad_trial scalar 's/zexec0000/unknown/'
 bad_trial vector 's/zexec0127/zexec0001/'
 bad_trial cases 's/zexec2089/zexec2088/'
 bad_trial cases 's/^\[\[[^]]*],/[/'
 bad_trial cases 's/"ok"/"bad"/'
 bad_trial replay '1s/^0/1/'
-bad_trial supplement '$d'
-"$checker" inventory closure "$plan" concrete report bank memory verdicts first last > closure
-matches closure 4aebb27aebe0d499eb3c50560d55c6bb2eab39f28bd629bcb6caaa9e37ac8d8b
+bad_trial supplement "\$d"
+"$checker" inventory closure "$plan" concrete.json report bank memory verdicts first last > closure.json
+matches closure.json 4aebb27aebe0d499eb3c50560d55c6bb2eab39f28bd629bcb6caaa9e37ac8d8b
 bad_bank() {
-    reject_change "$1" "$2" closure "$plan" concrete report bank memory verdicts first last
+    reject_change "$1" "$2" closure "$plan" concrete.json report bank memory verdicts first last
 }
-bad_bank concrete 's/exec2572/exec2571/'
+bad_bank concrete.json 's/exec2572/exec2571/'
 bad_bank report 's/[0-9][0-9]*/1/'
 bad_bank bank '1s/x 0/x 1/'
 bad_bank bank 's/^5147 x 1/5147 x 0/'
@@ -151,5 +151,5 @@ bad_bank memory '1s/R 23 1/W 23 1/'
 bad_bank verdicts '1s/ok/bad/'
 bad_bank first '1s/W 23 3/R 23 3/'
 bad_bank first '1s/R 23 0/R 23 3/'
-bad_bank last '$d'
+bad_bank last "\$d"
 echo 'Matched eight schedules, source bindings and three 2,573-row inventories.'

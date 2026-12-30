@@ -1,0 +1,40 @@
+mod traces;
+mod observations;
+mod catalogue;
+use std::bytes::equal;
+use std::json_object::checked;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    let raw = read_argument(2,16384)?;
+    let digest = std::sha256::hex(&raw);
+    if !equal(&digest,b"b75bf7eed0907d5ade953f67ea511375d3e05b59ff58735427c335f64318b87a") { return None; }
+    let plan = checked(&raw)?;
+    let data = read_argument(3,12*1024*1024)?;
+    if equal(&mode,b"receipt") {
+        let raw_parents = read_argument(4,65536)?;
+        let parents = checked(&raw_parents)?;
+        return traces::receipt(&plan,&data,&parents);
+    }
+    let rows = checked(&data)?;
+    if equal(&mode,b"select") { return catalogue::select(&rows); }
+    if equal(&mode,b"classify") {
+        let raw_choices = read_argument(4,65536)?;
+        let choices = checked(&raw_choices)?;
+        return catalogue::classify(&rows,&choices);
+    }
+    if equal(&mode,b"prepare") {
+        let bundle = read_argument(4,2*1024*1024)?;
+        return observations::prepare(&rows,&bundle);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid vector selection, observations or traces\n"); 1 },
+    }
+}

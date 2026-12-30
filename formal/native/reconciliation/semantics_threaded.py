@@ -153,7 +153,7 @@ def report(logs, folder, recorded=None):
 def closure(a, work, lean):
     inputs = a.semantics, a.packet, a.arm, a.integrated
     (parents, _, _, _), added, _, _ = link.inputs(a.semantics, a.integrated)
-    old, _, _, _ = link.decode.inputs(a.packet, a.arm, a.integrated)
+    old, _, _, _ = link.decode_inputs(a.packet, a.arm, a.integrated)
     modules = old | parents | added | {n: read(HERE/(n+".lean"), 1 << 20).decode()
                                       for n in ("SemanticsPending", "SemanticsABI", link.NAME)}
     # leanchecker starts lean by name.

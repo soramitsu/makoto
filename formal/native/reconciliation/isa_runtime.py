@@ -4,6 +4,8 @@ Observe the thunk that makes the measured call and the assertion path.
 The private prefix ends before shared panic state. The extension models
 one relaxed increment. Each pc is an offset in the primary linked image.
 """
+from functools import lru_cache
+import json
 import struct
 
 import capstone
@@ -16,6 +18,8 @@ else:
     import isa_memory as mem
     import isa_crosscheck as cross
     from isa_crosscheck_spec import Access, Effects, check, const, resize
+
+from core_binding import encoded, run_checker
 
 THUNK = 0x3628
 PANIC = 0x45b78
@@ -195,3 +199,321 @@ def controls(data):
             raise ValueError(f"missed edit at {at:#x}")
     return rejected
 
+
+# Keep Capstone effects and symbolic memory reads independent of the Makoto
+# reader. Both links consume the same steps, with only image pointers moved.
+HANDLER = "reconciliation/handler_checks"
+
+
+def _contract():
+    return json.loads(run_checker(HANDLER, ["steps"], ()))
+
+
+def _arguments(spec, move):
+    def value(tag, n):
+        if tag == 0:
+            return n
+        if tag == 1:
+            return STACK + n
+        if tag == 2:
+            return BASE + move(n)
+        if tag == 3:
+            return mem.SAVED[f"x{n}"]
+        raise ValueError("unknown handler operand")
+    return [value(*item) for item in spec]
+
+
+def _registers(spec, move):
+    return {**mem.SAVED, **dict(zip(spec, _arguments(spec.values(), move), strict=True))}
+
+
+def _handoff(state, spec, move):
+    values = _registers(spec, move)
+    check(state.regs.keys() == values.keys() and not state.facts, "handler live set")
+    for key, value in values.items():
+        equal(state.regs[key], value, "handler register " + key)
+
+
+def check_transfers(state, op, write, record):
+    at, size, *values = record
+    check(len(op.memory) == len(values), "handler transfer count")
+    env = [(v, state.regs[k]) for k, v in op.inputs.items()]
+    for item, expected in zip(op.memory, values, strict=True):
+        check(item.write is write and item.value.size() == 8*size, "handler transfer type")
+        equal(mem.evaluate(item.address, env), STACK+at, "handler address")
+        value = mem.evaluate(item.value, env) if write else state.read(at, size)
+        equal(value, expected, "handler transfer value")
+        at += size
+
+
+def _replay(plan, ops, move, entry=None):
+    stores, loads = ({pc:(at, size, *_arguments(values, move))
+                      for pc, at, size, *values in group} for group in plan["transfers"])
+    regs = _registers(plan["entry"], move)
+    regs["x30"] = const(regs["x30"])
+    state = mem.State(regs, {}, ())
+    reads = writes = 0
+    for (offset, after, depth, *edge), op in zip(plan["steps"], ops, strict=True):
+        pc = move(offset)
+        if edge:
+            name, target = edge
+            check(op.ins.mnemonic == name and op.ins.operands[-1].imm == BASE+move(target),
+                  "wrong handler edge")
+        if offset in stores:
+            check_transfers(state, op, True, stores[offset])
+            writes += len(op.memory)
+        elif offset in loads:
+            check_transfers(state, op, False, loads[offset])
+            reads += len(op.memory)
+        else:
+            check(not op.memory, "unexpected handler transfer")
+        equal(step(state, op, plan["steps"][-1][2]), BASE+move(after), "handler successor")
+        if op.ins.mnemonic == "bl":
+            equal(state.regs["x30"], BASE+pc+4, "handler return address")
+        equal(state.regs["sp"], STACK+depth, "handler SP")
+    _handoff(state, plan["handoff"], move)
+    if entry is not None:
+        check(state.memory.keys() == entry.memory.keys(), "handler live bytes")
+        for at, (value, lane) in state.memory.items():
+            other, index = entry.memory[at]
+            check(lane == index and value.eq(other), "handler byte or lane")
+    return state, [reads, writes, -depth, len(state.memory)]
+
+
+def handler_inventory():
+    return json.loads(run_checker(HANDLER, ["expected"], ()))
+
+
+def relocated_handler(data, move):
+    plan = _contract()
+    ops = (instruction(data, move(row[0])) for row in plan["steps"])
+    state, counts = _replay(plan, ops, move)
+    expected = handler_inventory()
+    check(counts == [expected[k] for k in ("loads", "stores", "stack_bytes", "initialized_bytes")],
+          "handler inventory")
+    return state
+
+
+def _trace(ops):
+    observed = []
+    for op in ops:
+        ins = op.ins
+        target = ins.operands[-1].imm if ins.mnemonic in ("b", "bl", "tbnz", "cbnz") else None
+        observed.append([ins.address, ins.bytes.hex(), ins.mnemonic, target,
+                         op.conditional, "x30" in op.changes])
+    return encoded([STOP, observed])
+
+
+def _same(pc):
+    return pc
+
+
+def _handler_edit(plan, data, ops, entry, command, index, value=None):
+    from copy import copy
+    from dataclasses import replace
+    if command == "drop":
+        return run_checker(HANDLER, ["bind"], [data, _trace(ops[:-index])])
+    if command == "target":
+        changed = bytearray(data)
+        changed[index] ^= value
+        other = list(ops)
+        position = next(i for i, row in enumerate(plan["steps"]) if row[0] == index)
+        other[position] = instruction(bytes(changed), index)
+        return run_checker(HANDLER, ["bind"], [changed, _trace(other)])
+    if command in ("reverse", "truncate", "spill"):
+        other = list(ops)
+        op = other[index] = copy(ops[index])
+        op.memory = list(op.memory)
+        if command == "reverse":
+            op.memory.reverse()
+        elif command == "truncate":
+            op.memory.pop()
+        else:
+            op.memory[0] = replace(op.memory[0], value=const(0, value))
+        return _replay(plan, other, _same, entry)
+    changed = copy(entry)
+    if command == "register":
+        changed.regs = {**entry.regs, f"x{index}":const(value)}
+        return _handoff(changed, plan["handoff"], _same)
+    if command == "lane":
+        changed.memory = dict(entry.memory)
+        changed.memory[index] = (entry.memory[index][0], value)
+        return _replay(plan, ops, _same, changed)
+    raise ValueError("unknown handler control")
+
+
+def handler_report(data, ops, entry, mutations=False, *, stack=False):
+    trace = _trace(ops)
+    run_checker(HANDLER, ["bind"], [data, trace])
+    plan = _contract()
+    results = [_replay(plan, ops, _same, entry)[1]]
+    for suite in (["audit", "stack"] if stack else ["audit"] if mutations else []):
+        failures = []
+        for edit in json.loads(run_checker(HANDLER, ["requests", suite], ())):
+            try:
+                _handler_edit(plan, data, ops, entry, *edit)
+            except ValueError as error:
+                failures.append(str(error))
+            else:
+                failures.append(None)
+        results.append(failures)
+    return json.loads(run_checker(HANDLER, ["report"], [data, trace, encoded(results)]))
+
+
+RELOCATION = "reconciliation/relocation"
+
+
+@lru_cache(maxsize=1)
+def counter_plan():
+    return json.loads(run_checker(RELOCATION, ["plan"], []))
+
+
+def counter_instructions(data):
+    return [instruction(data, pc) for pc in counter_plan()["pcs"]]
+
+
+def shared_read(s, op, address, source, *, atomic=False):
+    """Supply a single 64-bit read, checking the full event at the boundary."""
+    check(op.inputs.keys() <= s.regs.keys() and set(op.changes) == {"pc", "x9"},
+          "shared transfer register set")
+    env = [(v, s.regs[key]) for key, v in op.inputs.items()]
+    ev = lambda x: mem.evaluate(x, env)
+    check([(item.write, item.size) for item in op.memory] ==
+          ([(False, 8), (True, 8)] if atomic else [(False, 8)]), "shared event shape")
+    for item in op.memory:
+        equal(ev(item.address), BASE+address, "shared address")
+    env.append((op.memory[0].value, source))
+    if atomic:
+        equal(ev(op.memory[1].value), source+1, "atomic increment")
+    s.regs["x9"] = ev(op.changes["x9"])
+    equal(s.regs["x9"], source, "shared result")
+    return ev(op.changes["pc"])
+
+
+def counter_continuation(entry, ops):
+    """Follow both possible edges with arbitrary old value and resolver."""
+    plan = counter_plan()
+    pcs, boundary = plan["pcs"], plan["boundaries"]
+    bottom = -boundary["panic_frame"]
+    check([o.ins.address-BASE for o in ops] == pcs, "counter pc sequence")
+    old, resolver = z.BitVecs("event_old tlv_bootstrap", 64)
+    s = entry.fork(z.BoolVal(True))
+    dst = shared_read(s, ops[0], plan["counter"], old, atomic=True)
+    equal(dst, BASE+pcs[1], "atomic next")
+    high = z.UGE(old, const(1 << 63))
+    dst = step(s, ops[1], bottom)
+    choice = z.If(high, const(BASE+pcs[9]), const(BASE+pcs[2]))
+    solver = z.SolverFor("QF_BV")
+    solver.set(timeout=10000)
+    solver.add(dst != choice)
+    check(solver.check() == z.unsat, "counter dispatch")
+    for n in plan["old"]:
+        equal(z.substitute(dst, (old, const(n))),
+                 BASE+(pcs[9] if n >> 63 else pcs[2]), "old counter boundary")
+
+    for stop, arm in ((False, ops[2:9]), (True, ops[9:])):
+        t = s.fork(high if stop else z.Not(high))
+        events = []
+        for op in arm:
+            pc = op.ins.address-BASE
+            if pc == pcs[7]:
+                dest = shared_read(t, op, plan["resolver"], resolver)
+            else:
+                for item in op.memory:
+                    env = [(v, t.regs[k]) for k, v in op.inputs.items()]
+                    at = mem.offset(mem.evaluate(item.address, env), STACK)
+                    events.append((item.write, at, item.size))
+                dest = step(t, op, bottom)
+            if op is not arm[-1]:
+                equal(dest, BASE+pc+4, "counter fallthrough")
+        equal(t.regs["sp"], STACK+bottom, "counter SP")
+        equal(t.regs["x18"], mem.SAVED["x18"], "platform register")
+        equal(t.regs["x30"], arm[-1].ins.address+4, "counter LR")
+        offsets = plan["slots"] if stop else []
+        check(events == [(True, at, 8) for at in offsets], "counter stack stores")
+        if stop:
+            equal(dest, BASE+boundary["high"], "diagnostic call")
+            equal(t.regs["x1"], BASE+plan["constant"], "diagnostic constant")
+            pointers = [(STACK if n < 0 else BASE) + n for n in plan["diagnostic"]]
+            for at, value in zip(offsets, pointers, strict=True):
+                equal(t.read(at, 8), value, "diagnostic pointer")
+        else:
+            equal(dest, resolver, "TLV call")
+            for reg, value in dict(x0=BASE+plan["resolver"], x8=STACK-368, x19=1, x23=0).items():
+                equal(t.regs[reg], value, "TLV argument")
+    return dst != choice
+
+
+LAYOUT = "reconciliation/object_layout"
+
+
+def memory_operands(code):
+    return [[owner, pc, access.write, access.size]
+            for owner, body in code.items()
+            for pc, op in enumerate(cross.decode(body, BASE + cross.REGIONS[owner][0]))
+            for access in op.memory]
+
+
+def address_checks(*inputs):
+    """Solve the native layout queries over mathematical integers."""
+    request = encoded([[BASE, mem.FRAME, mem.STRIDE], *inputs])
+    declarations, assumptions, queries = json.loads(run_checker(LAYOUT, ["queries"], [request]))
+    solver = z.Solver()
+    solver.set(timeout=30000)
+    solver.add(*z.parse_smt2_string(declarations + assumptions))
+    results = []
+    for query in queries:
+        solver.push()
+        solver.add(*z.parse_smt2_string(declarations + query))
+        results.append(str(solver.check()))
+        solver.pop()
+    return json.loads(run_checker(LAYOUT, ["report"], [request, encoded(results)]))
+
+
+def audit_layout(safety, image):
+    digest, code = cross.image(image)
+    return address_checks(safety, digest, memory_operands(code))
+
+
+class Reader:
+    """Expose the runtime, decoder, solver and Sail observations to the controls."""
+
+    def observe(self, command, *args):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        if command == "layout":
+            return json.loads(run_checker(LAYOUT, ["layout"], [encoded(args)]))
+        if command == "footprints":
+            return json.loads(run_checker(LAYOUT, ["ranges"], [encoded(args[0])]))
+        if command == "addresses":
+            return address_checks(*args)["separated_pairs"]
+        if command == "sail":
+            with TemporaryDirectory() as folder:
+                path = Path(folder) / "instrs64.sail"
+                path.write_text(args[0])
+                return cross.compare_sail(path, {})
+        if command == "extract":
+            return cross.sail_query("extract", dict(clause=args[:-1], word=args[-1],
+                                                    spellings=cross.spellings()))
+        raw = struct.pack("<I", int(args[0], 16))
+        if command == "inventory":
+            report = dict(image_sha256="test", batch=dict(accesses=args[1]), caller=dict(accesses=[]))
+            data = encoded([report, "test", memory_operands({"batch": raw})])
+            return json.loads(run_checker(LAYOUT, ["inventory"], [data]))
+        op, = cross.decode(raw, 0x1000)
+        if command == "ext":
+            parts = dict(zip(("Q", "imm4", "Rd", "Rn", "Rm"), args[1:], strict=True))
+            return cross.compare_ext(op, parts)
+        if command == "load":
+            state = mem.State(dict(x0=STACK + args[1], sp=STACK), {}, ())
+            return step(state, op, args[2])
+        raise ValueError("unknown architecture request")
+
+
+if __name__ == "__main__":
+    import sys
+    if sys.argv[1:] != ["--handler-controls"]:
+        raise SystemExit("usage: isa_runtime.py --handler-controls")
+    data = run_checker(HANDLER, ["fixture"], ())
+    ops, entry = handler_exit(data)
+    print(json.dumps(handler_report(data, ops, entry, stack=True), sort_keys=True))

@@ -1,0 +1,125 @@
+use std::byte_fields::trim_ascii;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::occurrences;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::sha256::hex;
+
+pub fn instrument(code: &[u8], probe: &[u8], driver: &[u8]) -> Option<Vec<u8>> {
+    let signature = b"\nunit zexecute_aarch64_instrs_float_convert_int(int64_t zd, int64_t zfltsizze, int64_t zintsizze, int64_t zn, enum zFPConvOp zop, int64_t zpart, enum zFPRounding zrounding, bool zis_unsigned)\n{";
+    if code.len() == 0 || probe.len() == 0 || driver.len() == 0 || occurrences(&code,&signature) != 1 {
+        return None;
+    }
+    let a = find(&code,&signature,0);
+    if a >= code.len() || signature.len() > code.len()-a { return None; }
+    let b = find(&code,b"\n}",a+signature.len());
+    if b >= code.len() { return None; }
+    let mut out = writer();
+    put(&mut out,&code[0..a]);
+    put(&mut out,b"\n");
+    put(&mut out,&probe);
+    put(&mut out,&signature);
+    put(&mut out,b"\n  return capture_call(zd,zfltsizze,zintsizze,zn,zop,zpart,zrounding,zis_unsigned);");
+    put(&mut out,&code[b..code.len()]);
+    put(&mut out,b"\n");
+    put(&mut out,&driver);
+    finish(out)
+}
+
+fn dispatch(src: &[u8], generated: &[u8]) -> Option<()> uses alloc {
+    let a = array_offsets(&src,0)?;
+    let b = array_offsets(&generated,0)?;
+    if a.len() != 3 || b.len() != 4 || !is_value(&generated,b[3],b"null") ||
+       !same_encoded(&src,a[1],&generated,b[1]) || !same_encoded(&src,a[2],&generated,b[2]) { return None; }
+    let roots = array_offsets(&src,a[0])?;
+    let actual = array_offsets(&generated,b[0])?;
+    if roots.len() == 0 || roots.len() != actual.len() { return None; }
+    for i in 0usize..roots.len() {
+        if i >= roots.len() || i >= actual.len() { return None; }
+        if i+1 == roots.len() {
+            // The final C arm is unconditional. The separate Sail route
+            // walk checks the source guard for each of the 129 seeds.
+            let last = array_offsets(&generated,actual[i])?;
+            if last.len() != 2 || !is_value(&generated,last[0],b"[]") ||
+               !same_encoded(&src,item(&src,roots[i],1),&generated,last[1]) { return None; }
+        } else if !same_encoded(&src,roots[i],&generated,actual[i]) { return None; }
+    }
+    Some(())
+}
+
+fn declaration(text: &[u8], key: &[u8], wanted: &[u8]) -> Option<()> uses alloc {
+    let sig = std::template::render_one(b"function @0@ ",&key)?;
+    let a = find(&text,&sig,0);
+    if a >= text.len() || (a > 0 && text[a-1] != 10) || sig.len() >= text.len()-a ||
+       find(&text,&sig,a+1) < text.len() { return None; }
+    let b = find(&text,b"\n}",a+sig.len());
+    if b <= a || b >= text.len() || text.len()-b < 2 { return None; }
+    let digest = hex(&text[a..b+2]);
+    if !equal(&digest,&wanted) { return None; }
+    Some(())
+}
+
+fn helpers(plan: &[u8], sail: &[u8], bodies: &[u8]) -> Option<()> uses alloc {
+    let pins = member_offsets(&plan,field(&plan,0,b"helpers"))?;
+    for i in 0usize..pins.len() {
+        if i >= pins.len() { return None; }
+        let key = string(&plan,pins[i].key)?;
+        let pair = array_offsets(&plan,pins[i].value)?;
+        if pair.len() != 2 { return None; }
+        if !is_value(&plan,pair[0],b"null") {
+            let source_pin = string(&plan,pair[0])?;
+            declaration(&sail,&key,&source_pin)?;
+        }
+        let name = concat(b"z",&key)?;
+        let raw = string(&bodies,field(&bodies,0,&name))?;
+        let range = trim_ascii(&raw);
+        if range.start >= range.end || range.end > raw.len() { return None; }
+        let digest = hex(&raw[range.start..range.end]);
+        let wanted = string(&plan,pair[1])?;
+        if !equal(&digest,&wanted) { return None; }
+    }
+    Some(())
+}
+
+fn flags(bodies: &[u8], masks: &[u8]) -> Option<()> uses alloc {
+    let decoders = array_offsets(&masks,0)?;
+    if decoders.len() != 14 { return None; }
+    for i in 0usize..decoders.len() {
+        if i >= decoders.len() { return None; }
+        let name = string(&masks,item(&masks,decoders[i],1))?;
+        let encoded = std::source_text::replace_all(&name,b"z",b"zz")?;
+        let key = concat(b"z",&encoded)?;
+        let body = string(&bodies,field(&bodies,0,&key))?;
+        if occurrences(&body,b"zis_unsigned = false;") != 1 { return None; }
+    }
+    Some(())
+}
+
+pub fn check(plan: &[u8], sail: &[u8], source: &[u8], generated: &[u8], bodies: &[u8],
+             enums: &[u8], tree: &[u8], masks: &[u8]) -> Option<Vec<u8>> {
+    if sail.len() == 0 || tree.len() == 0 || !same_encoded(&plan,field(&plan,0,b"enums"),&enums,0) {
+        return None;
+    }
+    let digest = hex(&tree);
+    let projection = string(&plan,field(&plan,0,b"projection"))?;
+    if !equal(&projection,&digest) { return None; }
+    let target = string(&plan,field(&plan,0,b"target"))?;
+    let assertions = string(&plan,field(&plan,0,b"assertions"))?;
+    if target.len() < 2 || target[0] != 122 { return None; }
+    declaration(&sail,&target[1..target.len()],&assertions)?;
+    dispatch(&source,&generated)?;
+    flags(&bodies,&masks)?;
+    helpers(&plan,&sail,&bodies)?;
+    copy(b"checked\n")
+}

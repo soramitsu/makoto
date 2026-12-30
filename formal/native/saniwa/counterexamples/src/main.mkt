@@ -1,6 +1,16 @@
 // Mutation inputs are fixed by the suite. The observer provides the
 // checked entry ranges and regenerates propositions from changed bytes.
 // This tool never invokes the verifier or executes the image.
+use std::bytes::concat;
+use std::bytes::copy;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::add_unsigned;
+use std::json_members::ordered_object;
+use std::json_pointer::resolve;
+use std::byte_writer::put_json;
+
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
 use std::byte_writer::put;
@@ -404,6 +414,426 @@ fn abi(data: &[u8]) -> Option<Vec<u8>>
     finish(out)
 }
 
+fn load(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&path,67108864) {
+        Ok(data) => Some(data), Err(_) => None,
+    }
+}
+
+fn document(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = load(&path)?;
+    compact(&raw)
+}
+
+fn save(path: &[u8], data: &[u8]) -> Option<()> uses fs {
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn digest(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::digest(&path,67108864) {
+        Ok(d) => copy(&d.hash), Err(_) => None,
+    }
+}
+
+fn pretty(doc: &[u8], sorted: bool) -> Option<Vec<u8>> uses alloc {
+    let json = if sorted { std::json_order::sorted_ascii(&doc)? } else { std::json_order::compact_ascii(&doc)? };
+    let body = std::json_text::indented(&json,2)?;
+    concat(&body,b"\n")
+}
+
+fn token(name: &[u8]) -> Option<()> {
+    let span = std::byte_fields::identifier(&name,0)?;
+    if span.start != 0 || span.end != name.len() { return None; }
+    Some(())
+}
+
+fn task(out: &mut Writer, op: &[u8], label: &[u8], candidate: &[u8]) uses alloc {
+    put(&mut out,&op);
+    put(&mut out,b" ");
+    put(&mut out,&label);
+    put(&mut out,b" ");
+    put(&mut out,&candidate);
+    put(&mut out,b"\n");
+}
+
+fn address(doc: &[u8], key: &[u8]) -> Option<u64> uses alloc {
+    let row = field(&doc,0,&key);
+    num(&doc,field(&doc,row,b"address"))
+}
+
+fn context(i: usize, name: &[u8], ranges: &[u8], row: usize, family: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let range = std::json_array::subarray(&ranges,row,1,4)?;
+    let mut entries: Vec<u8> = vec_new();
+    add(&mut entries,&name,&range,false)?;
+    let table = ordered_object(&entries)?;
+    let mut fields: Vec<u8> = vec_new();
+    add_unsigned(&mut fields,b"case",i as u64)?;
+    add(&mut fields,b"entries",&table,false)?;
+    if equal(&family,b"widths") {
+        let loops = document(b"loops")?;
+        let pc = address(&loops,b"encoder::write_length/length-loop-1")?;
+        add_unsigned(&mut fields,b"loop",pc)?;
+    }
+    if equal(&family,b"padding") {
+        let links = document(b"links")?;
+        let imports = array_offsets(&links,field(&links,0,b"imports"))?;
+        let mut selected = links.len();
+        for k in 0usize..imports.len() {
+            if k >= imports.len() { return None; }
+            if is_value(&links,item(&links,imports[k],1),b"\"_memcpy\"") {
+                if selected != links.len() { return None; }
+                selected = imports[k];
+            }
+        }
+        add_value(&mut fields,b"memcpy",&links,item(&links,selected,0))?;
+    }
+    ordered_object(&fields)
+}
+
+fn last_statement(core: &[u8], f: usize, index: usize) -> Option<usize> uses alloc {
+    let body = array_offsets(&core,field(&core,f,b"body"))?;
+    if index == 0 || index > body.len() { return None; }
+    let offset = body.len()-index;
+    if offset >= body.len() { return None; }
+    Some(body[offset])
+}
+
+// Feed all three changed parameter lists through the actual tail decoder.
+fn abi_input(out: &mut Writer, core: &[u8], at: usize, side: &[u8]) -> Option<()> uses alloc,fs {
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"side",&side,true)?;
+    add_value(&mut fields,b"values",&core,at)?;
+    let request = ordered_object(&fields)?;
+    let replacement = abi(&request)?;
+    let altered = std::json_edit::replace_value(&core,at,&replacement)?;
+    let file = concat(&side,b".core")?;
+    save(&file,&altered)?;
+    task(&mut out,b"abi",&side,&file);
+    Some(())
+}
+
+fn tail_inputs(out: &mut Writer, core: &[u8], f: usize) -> Option<()> uses alloc,fs {
+    let call = last_statement(&core,f,2)?;
+    let callee = num(&core,resolve(&core,call,b"/kind/Call/callee/Fn")?)? as usize;
+    let target = item(&core,field(&core,0,b"fns"),callee);
+    let id = num(&core,resolve(&core,f,b"/locals/3/ty/Enum")?)? as usize;
+    let ty = item(&core,field(&core,0,b"types"),id);
+    abi_input(&mut out,&core,field(&core,f,b"params"),b"wrapper")?;
+    abi_input(&mut out,&core,field(&core,target,b"params"),b"callee")?;
+    abi_input(&mut out,&core,resolve(&core,ty,b"/Enum/variants")?,b"enum")
+}
+
+fn change_source(out: &mut Writer, d: &[u8], i: usize, label_name: &[u8], id: u64, tails: bool) -> Option<()> uses alloc,fs {
+    let core = document(b"core")?;
+    let f = item(&core,field(&core,0,b"fns"),id as usize);
+    let mut at = core.len();
+    if tails {
+        tail_inputs(&mut out,&core,f)?;
+        at = resolve(&core,f,b"/body/0/kind/Let/rv/Variant/index")?;
+    } else {
+        let ret = last_statement(&core,f,1)?;
+        let value = resolve(&core,ret,b"/kind/Return/value")?;
+        let one = std::json::only_member(&core,value)?;
+        at = field(&core,value,b"Copy");
+    }
+    let mut fields: Vec<u8> = vec_new();
+    add_unsigned(&mut fields,b"case",i as u64)?;
+    add_value(&mut fields,b"observed",&core,at)?;
+    let request = ordered_object(&fields)?;
+    let value = source_edit(&d,&request)?;
+    let changed = std::json_edit::replace_value(&core,at,&value)?;
+    if tails {
+        let ascii = std::json_order::compact_ascii(&changed)?;
+        let data = std::json_text::spaced(&ascii)?;
+        save(b"out/count-layout.core.json",&data)?;
+        task(&mut out,b"source",&label_name,b"out/count-layout.core.json");
+    } else {
+        let data = pretty(&changed,true)?;
+        save(b"out/changed.core.json",&data)?;
+        task(&mut out,b"source",&label_name,b"out/changed.core.json");
+    }
+    Some(())
+}
+
+fn prepare(d: &[u8], family: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let requested = lookup(&d,b"family")?;
+    if !equal(&requested,&family) { return None; }
+    let module_name = lookup(&d,b"module")?;
+    token(&module_name)?;
+    let report = lookup(&d,b"report")?;
+    let mut tasks = writer();
+    put(&mut tasks,&module_name);
+    if !equal(&family,b"guards") {
+        let expected = std::path::file_name(&report)?;
+        if !equal(&expected,&report) || !std::path::is_normal_relative(&report) { return None; }
+        put(&mut tasks,b" ");
+        put(&mut tasks,&report);
+    }
+    put(&mut tasks,b"\n");
+    if equal(&family,b"guards") { return finish(tasks); }
+    let core = document(b"core")?;
+    let ranges = document(b"ranges")?;
+    let names = std::core_ranges::function_names(&core)?;
+    let slots = array_offsets(&ranges,0)?;
+    let cases = array_offsets(&d,field(&d,0,b"cases"))?;
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let row = cases[i];
+        let key = label(&d,row,0)?;
+        token(&key)?;
+        let name = label(&d,row,1)?;
+        let mut selected = ranges.len();
+        for j in 0usize..slots.len() {
+            if j >= slots.len() { return None; }
+            let id = num(&ranges,item(&ranges,slots[j],0))?;
+            let actual = string(&names,item(&names,0,id as usize))?;
+            if equal(&name,&actual) {
+                if selected != ranges.len() { return None; }
+                selected = slots[j];
+            }
+        }
+        let id = num(&ranges,item(&ranges,selected,0))?;
+        if is_value(&d,item(&d,row,3),b"\"source\"") {
+            change_source(&mut tasks,&d,i,&key,id,equal(&family,b"tails"))?;
+            continue;
+        }
+        let mut image = load(b"image")?;
+        let packet = context(i,&name,&ranges,selected,&family)?;
+        let edit = patch(&mut image,&d,&packet)?;
+        let metadata = concat(&key,b".edit")?;
+        save(&metadata,&edit)?;
+        let base = concat(b"out/",&key)?;
+        let file = concat(&base,b".dylib")?;
+        save(&file,&image)?;
+        if equal(&family,b"entry") {
+            let mut ids = writer();
+            put(&mut ids,b"[");
+            number(&mut ids,id);
+            put(&mut ids,b"]");
+            let plan = finish(ids)?;
+            let path = concat(&key,b".ids")?;
+            save(&path,&plan)?;
+            task(&mut tasks,b"terms",&key,&file);
+        } else if equal(&family,b"widths") && equal(&name,b"encoder::write_length") {
+            task(&mut tasks,b"loop",&key,&file);
+        } else {
+            task(&mut tasks,b"image",&key,&file);
+        }
+    }
+    finish(tasks)
+}
+
+
+// Claims come only from regenerated outputs. Match the exact guard keys,
+// the interpreter's requested ID and every tail rejection before rendering.
+fn abi_rejection(side: &[u8], diagnostic: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = concat(&side,b".reason")?;
+    let raw = load(&path)?;
+    let keep = std::byte_fields::trim_ascii(&raw);
+    if keep.start > keep.end || keep.end > raw.len() { return None; }
+    let text = copy(&raw[keep.start..keep.end])?;
+    if find(&text,&diagnostic,0) == text.len() { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"input",&side,true)?;
+    add(&mut fields,b"rejection",&text,true)?;
+    ordered_object(&fields)
+}
+
+fn abi_receipts() -> Option<Vec<u8>> uses alloc,fs {
+    let wrapper = abi_rejection(b"wrapper",b"stack-passed arguments")?;
+    let callee = abi_rejection(b"callee",b"stack-passed arguments")?;
+    let variant = abi_rejection(b"enum",b"unsupported tail argument type")?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&wrapper);
+    put(&mut out,b",");
+    put(&mut out,&callee);
+    put(&mut out,b",");
+    put(&mut out,&variant);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn scalar_claim(out: &mut Writer, key: &[u8], terms: &[u8]) -> Option<()> uses alloc,fs {
+    let path = concat(&key,b".ids")?;
+    let ids = document(&path)?;
+    let id = num(&ids,item(&ids,0,0))?;
+    let row = item(&terms,0,0);
+    if num(&terms,field(&terms,row,b"id"))? != id || item(&terms,0,1) != terms.len() { return None; }
+    let memory = field(&terms,row,b"memory");
+    let count = if std::json_value::boolean(&terms,memory)? { 1u64 } else { 0u64 };
+    if num(&terms,field(&terms,row,b"memories"))? != count { return None; }
+    let args = string(&terms,field(&terms,row,b"args"))?;
+    let claim = string(&terms,field(&terms,row,b"claim"))?;
+    let mut text = writer();
+    put(&mut text,b"\xe2\x88\x80 ");
+    put(&mut text,&args);
+    put(&mut text,b",\n  ");
+    put(&mut text,&claim);
+    let formula = finish(text)?;
+    let value = std::json_string::encode(&formula)?;
+    put(&mut out,&value);
+    put(&mut out,b",0,0,");
+    put_json(&mut out,&terms,field(&terms,row,b"variables"))?;
+    put(&mut out,b",");
+    put_json(&mut out,&terms,memory)
+}
+
+fn claim(out: &mut Writer, family: &[u8], key: &[u8], name: &[u8]) -> Option<()> uses alloc,fs {
+    let path = concat(&key,b".goal")?;
+    let actual = document(&path)?;
+    if equal(&family,b"entry") { return scalar_claim(&mut out,&key,&actual); }
+    if equal(&family,b"widths") && equal(&name,b"encoder::write_length") {
+        let row = field(&actual,0,b"encoder::write_length/length-loop-1");
+        put_json(&mut out,&actual,field(&actual,row,b"proposition"))?;
+        let edited = concat(&key,b".edit")?;
+        let record = document(&edited)?;
+        put(&mut out,b",");
+        put_json(&mut out,&record,field(&record,0,b"before"))?;
+        put(&mut out,b",");
+        return put_json(&mut out,&record,field(&record,0,b"register"));
+    }
+    let row = field(&actual,0,&name);
+    put_json(&mut out,&actual,field(&actual,row,b"proposition"))
+}
+
+fn render_proof(d: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let family = lookup(&d,b"family")?;
+    let cases = array_offsets(&d,field(&d,0,b"cases"))?;
+    if equal(&family,b"tails") { let abi = abi_receipts()?; }
+    let mut guards = copy(b"{}")?;
+    if equal(&family,b"guards") { guards = document(b"guards")?; }
+    let members = std::json_value::member_offsets(&guards,0)?;
+    if equal(&family,b"guards") && cases.len() != members.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let row = cases[i];
+        let key = label(&d,row,0)?;
+        token(&key)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        if equal(&family,b"guards") {
+            if i >= members.len() { return None; }
+            let actual = string(&guards,members[i].key)?;
+            if !equal(&key,&actual) { return None; }
+            put_json(&mut out,&guards,members[i].value)?;
+        } else {
+            let name = label(&d,row,1)?;
+            claim(&mut out,&family,&key,&name)?;
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let observations = finish(out)?;
+    render(&d,&observations)
+}
+
+fn mutation(d: &[u8], row: usize, key: &[u8], family: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let original = is_value(&d,item(&d,row,3),b"\"source\"");
+    let base = concat(b"out/",&key)?;
+    let path = concat(&base,b".dylib")?;
+    let image = if original { digest(b"image")? } else { digest(&path)? };
+    let mut fields: Vec<u8> = vec_new();
+    if equal(&family,b"crc-step") {
+        let core = if original { digest(b"out/changed.core.json")? } else { digest(b"core")? };
+        add(&mut fields,b"image_sha256",&image,true)?;
+        add(&mut fields,b"core_sha256",&core,true)?;
+        return ordered_object(&fields);
+    }
+    let changed = concat(&key,b".edit")?;
+    let edit = document(&changed)?;
+    let name = label(&d,row,1)?;
+    if equal(&family,b"tails") {
+        add(&mut fields,b"property",&key,true)?;
+        add(&mut fields,b"name",&name,true)?;
+        add_value(&mut fields,b"pc",&edit,field(&edit,0,b"pc"))?;
+        add_value(&mut fields,b"old",&edit,field(&edit,0,b"before"))?;
+        add_value(&mut fields,b"new",&edit,field(&edit,0,b"after"))?;
+    } else if equal(&family,b"padding") {
+        add(&mut fields,b"label",&key,true)?;
+        add(&mut fields,b"name",&name,true)?;
+        add_value(&mut fields,b"pc",&edit,field(&edit,0,b"pc"))?;
+        add_value(&mut fields,b"original",&edit,field(&edit,0,b"original"))?;
+        add_value(&mut fields,b"changed",&edit,field(&edit,0,b"replacement"))?;
+        add_value(&mut fields,b"observed_byte",&d,item(&d,row,6))?;
+        add_value(&mut fields,b"start",&d,item(&d,row,7))?;
+    } else {
+        add(&mut fields,b"label",&key,true)?;
+        add_value(&mut fields,b"address",&edit,field(&edit,0,b"pc"))?;
+        add_value(&mut fields,b"original",&edit,field(&edit,0,b"original"))?;
+        add_value(&mut fields,b"replacement",&edit,field(&edit,0,b"replacement"))?;
+    }
+    add(&mut fields,b"image_sha256",&image,true)?;
+    if equal(&family,b"entry") { add(&mut fields,b"entry",&name,true)?; }
+    ordered_object(&fields)
+}
+
+fn receipt(d: &[u8], display: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let family = lookup(&d,b"family")?;
+    let module_name = lookup(&d,b"module")?;
+    token(&module_name)?;
+    let base = concat(b"out/",&module_name)?;
+    let module_path = concat(&base,b".lean")?;
+    let source_hash = digest(&module_path)?;
+    if equal(&family,b"guards") {
+        let guards = document(b"guards")?;
+        let keys = std::json_members::sorted_keys(&guards)?;
+        if !display { return pretty(&keys,true); }
+        let text = std::json_display::diagnostic(&keys)?;
+        return concat(&text,b"\n");
+    }
+    let tails = equal(&family,b"tails");
+    let crc = equal(&family,b"crc-step");
+    let image = digest(b"image")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"image_sha256",&image,true)?;
+    if tails || crc || equal(&family,b"entry") {
+        let core = digest(b"core")?;
+        add(&mut fields,b"core_sha256",&core,true)?;
+    }
+    if tails {
+        let rejected = abi_receipts()?;
+        let changed = digest(b"out/count-layout.core.json")?;
+        add(&mut fields,b"rejected_abi_shapes",&rejected,false)?;
+        add(&mut fields,b"changed_core_sha256",&changed,true)?;
+    }
+    add(&mut fields,b"proof_sha256",&source_hash,true)?;
+    let cases = array_offsets(&d,field(&d,0,b"cases"))?;
+    let mut counter = writer();
+    let mut examples: Vec<u8> = vec_new();
+    let mut comma = false;
+    put(&mut counter,b"[");
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let row = cases[i];
+        if tails && is_value(&d,item(&d,row,3),b"\"source\"") { continue; }
+        let key = label(&d,row,0)?;
+        token(&key)?;
+        let record = mutation(&d,row,&key,&family)?;
+        if crc { add(&mut examples,&key,&record,false)?; }
+        else {
+            if comma { put(&mut counter,b","); }
+            put(&mut counter,&record);
+            comma = true;
+        }
+    }
+    put(&mut counter,b"]");
+    if crc {
+        let changes = ordered_object(&examples)?;
+        add(&mut fields,b"counterexamples",&changes,false)?;
+        add_unsigned(&mut fields,b"previous",0)?;
+        add_unsigned(&mut fields,b"byte",0)?;
+    } else {
+        let changes = finish(counter)?;
+        if tails { add(&mut fields,b"native_mutations",&changes,false)?; }
+        else { add(&mut fields,b"counterexamples",&changes,false)?; }
+    }
+    let receipt = ordered_object(&fields)?;
+    pretty(&receipt,!display)
+}
+
 fn main() -> u8
     uses alloc, env, fs, io
 {
@@ -421,6 +851,13 @@ fn run() -> Option<Vec<u8>>
     if n <= 0 { return None; }
     let input = read_arg(2)?;
     let d = compact(&input)?;
+    if equal(&cmd[0..n as usize],b"prepare") {
+        let family = std::file_args::path_argument(3)?;
+        return prepare(&d,&family);
+    }
+    if equal(&cmd[0..n as usize],b"proof") { return render_proof(&d); }
+    if equal(&cmd[0..n as usize],b"receipt") { return receipt(&d,false); }
+    if equal(&cmd[0..n as usize],b"display") { return receipt(&d,true); }
     let obs = read_arg(3)?;
     let data = compact(&obs)?;
     if equal(&cmd[0..n as usize], b"abi") { return abi(&data); }

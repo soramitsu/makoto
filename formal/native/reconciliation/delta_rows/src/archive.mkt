@@ -1,0 +1,347 @@
+// Reconstruct the Delta study using checked proof sources, the retained
+// image and independent host observations. All archive paths are fixed.
+use audit::read;
+use audit::document;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::hexadecimal;
+use std::file_args::path_argument;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::sha256::hex;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn check(base: &[u8], name: &[u8], expected: &[u8]) -> Option<()> uses alloc,fs,io {
+    let saved = document(&base,&name)?;
+    let a = std::json_order::sorted_utf8(&saved)?;
+    let b = std::json_order::sorted_utf8(&expected)?;
+    if !equal(&a,&b) { eprint_bytes(b"changed report "); eprint_bytes(&name); eprint_bytes(b"\n"); return None; }
+    Some(())
+}
+
+fn member(out: &mut Vec<u8>, key: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    add_value(&mut out,&key,&data,field(&data,0,&key))
+}
+
+fn start(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let doc = document(&work,b"identity")?;
+    let pin = string(&doc,field(&doc,0,b"fingerprint"))?;
+    if !equal(&pin,b"c84899f0747b2d476aea65e913c4e02cfba1b3bed6b12621fec783ea87f994f3") {
+        eprint_bytes(b"different retained Delta study\n");
+        return None;
+    }
+    copy(b"[\"*_4main6corpus3ffi12record_batch\",\"_makoto_23niue_fee_reconciliation_14reconciliation_record_batch\"]")
+}
+
+// image code extracted both unique, unpatched functions from one snapshot.
+fn parts(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let code = document(&work,b"code")?;
+    let rows = array_offsets(&code,0)?;
+    if rows.len() != 2 { return None; }
+    let mut out = writer();
+    for i in 0usize..2usize {
+        let entry = item(&code,0,i);
+        let pc = unsigned(&code,item(&code,entry,0))?;
+        let bytes = string(&code,item(&code,entry,1))?;
+        let raw = std::hex::decode(&bytes)?;
+        if i == 1 && raw.len() != 1416 { return None; }
+        let file = if i == 0 { path(&work,b"bridge")? } else { path(&work,b"body")? };
+        match std::fs::write_new(&file,&raw) { Ok(_) => {}, Err(_) => { return None; }, }
+        if i == 1 { put(&mut out,b" "); }
+        number(&mut out,pc);
+    }
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn rebuild(work: &[u8], host: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let frame = read(&work,b"frame")?;
+    let height = std::unicode::trim(&frame)?;
+    if !equal(&height,b"144") { return None; }
+    let raw = read(&work,b"body")?;
+    let code = document(&work,b"code")?;
+    let address = unsigned(&code,item(&code,item(&code,0,1),0))?;
+    let mut pc = writer();
+    put(&mut pc,b"0x");
+    hexadecimal(&mut pc,address,1);
+    let entry = finish(pc)?;
+    let digest = hex(&raw);
+    let adapter = document(&work,b"adapter")?;
+    let index = document(&work,b"index")?;
+    let sections = array_offsets(&index,field(&index,0,b"sections"))?;
+    let text = unsigned(&index,field(&index,0,b"text"))?;
+    if text >= sections.len() as u64 { return None; }
+    let i = text as usize;
+    if i >= sections.len() { return None; }
+    let size = unsigned(&index,item(&index,sections[i],3))?;
+    let relink = b"dd1c8f5901e0f8a6afc883d978d335f0722c6508d8b89238382c7f5d9dfe6267";
+    let image = string(&host,field(&host,0,b"image_sha256"))?;
+    let mut out: Vec<u8> = vec_new();
+    member(&mut out,b"object_sha256",&host)?;
+    add(&mut out,b"function_sha256",&digest,true)?;
+    add(&mut out,b"image_sha256",&image,true)?;
+    add(&mut out,b"entry",&entry,true)?;
+    add_value(&mut out,b"wrapper_call",&adapter,field(&adapter,0,b"call"))?;
+    add_unsigned(&mut out,b"sections",sections.len() as u64)?;
+    add_unsigned(&mut out,b"text_bytes",size)?;
+    add(&mut out,b"rebuild_sha256",&relink,true)?;
+    if equal(&image,&relink) { add(&mut out,b"whole_file_identical",b"true",false)?; }
+    else { add(&mut out,b"whole_file_identical",b"false",false)?; }
+    object(&out)
+}
+
+fn source(root: &[u8], archive: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let generated = path(&work,b"package")?;
+    let saved = path(&archive,b"package")?;
+    let files = std::file_manifest::tree(&generated,128,16,16777216)?;
+    let keys = member_offsets(&files,0)?;
+    let retained = std::file_manifest::tree(&saved,128,16,16777216)?;
+    if keys.len() != 8 || !equal(&files,&retained) {
+        eprint_bytes(b"changed package or source controls\n"); return None;
+    }
+    let release = path(&archive,b"delta-run/package/target/release")?;
+    let catalog = document(&root,b"goal_transitions/releases.json")?;
+    let total = unsigned(&catalog,field(&catalog,field(&catalog,0,b"delta"),b"total"))?;
+    let target = std::file_tree::files(&release,65536,32)?;
+    if total > 65536 || target.len() > 65536 || target.len() as u64 != total+2 { return None; }
+    let host = document(&work,b"observed")?;
+    let observations = encoded(&host,field(&host,0,b"source"))?;
+    let mut extra: Vec<u8> = vec_new();
+    member(&mut extra,b"c_sha256",&host)?;
+    add_unsigned(&mut extra,b"locked_files",total+3)?;
+    let more = object(&extra)?;
+    let original = std::json_members::overlay(&observations,&more)?;
+    let link = rebuild(&work,&host)?;
+    let plan = document(&root,b"proof_series/derivations.json")?;
+    let pins = field(&plan,0,b"manifests");
+    let mut out: Vec<u8> = vec_new();
+    add_value(&mut out,b"baseline_manifest_sha256",&plan,field(&plan,pins,b"run"))?;
+    add_value(&mut out,b"count_manifest_sha256",&plan,field(&plan,pins,b"count-run"))?;
+    add_value(&mut out,b"manifest_sha256",&plan,field(&plan,pins,b"delta-run"))?;
+    member(&mut out,b"timing",&host)?;
+    add(&mut out,b"source",&original,false)?;
+    add(&mut out,b"rebuild",&link,false)?;
+    let replay = object(&out)?;
+    check(&archive,b"replay.json",&replay)?;
+    encoded(&observations,field(&observations,0,b"summary"))
+}
+
+fn items(doc: &[u8], owner: usize, key: &[u8]) -> Option<u64> uses alloc {
+    let rows = array_offsets(&doc,field(&doc,owner,&key))?;
+    Some(rows.len() as u64)
+}
+
+fn add_file(out: &mut Vec<Vec<u8>>, name: &[u8], ext: &[u8]) -> Option<()> uses alloc {
+    let full = concat(&name,&ext)?;
+    let ready = vec_try_reserve(&mut out,1);
+    if !ready { return None; }
+    vec_push(&mut out,full);
+    Some(())
+}
+
+fn proof_record(archive: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let evidence = document(&work,b"proof-report")?;
+    check(&archive,b"proof/report.json",&evidence)?;
+    let rows = member_offsets(&evidence,field(&evidence,0,b"modules"))?;
+    let mut files: Vec<Vec<u8>> = vec_new();
+    add_file(&mut files,b"report",b".json")?;
+    let mut reports = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&evidence,rows[i].key)?;
+        add_file(&mut files,&key,b".lean")?;
+        add_file(&mut files,&key,b".olean")?;
+        add_file(&mut files,&key,b".log")?;
+        let n = items(&evidence,rows[i].value,b"theorems")?;
+        if reports > 65536 || n > 65536 { return None; }
+        reports += n;
+    }
+    let dir = path(&archive,b"proof")?;
+    if !std::file_tree::exact(&dir,&files) { eprint_bytes(b"unexpected proof files\n"); return None; }
+    let core = field(&evidence,0,b"projection");
+    let counts = member_offsets(&evidence,field(&evidence,core,b"sites"))?;
+    let mut sites = 0u64;
+    for i in 0usize..counts.len() {
+        if i >= counts.len() { return None; }
+        let n = unsigned(&evidence,counts[i].value)?;
+        if sites > 65536 || n > 65536 { return None; }
+        sites += n;
+    }
+    let mut out: Vec<u8> = vec_new();
+    add_unsigned(&mut out,b"modules",rows.len() as u64)?;
+    add_unsigned(&mut out,b"reports",reports)?;
+    add_unsigned(&mut out,b"sites",sites)?;
+    add_unsigned(&mut out,b"controls",items(&evidence,core,b"controls")?)?;
+    add_unsigned(&mut out,b"row_counterexamples",items(&evidence,field(&evidence,core,b"row"),b"controls")?)?;
+    add_unsigned(&mut out,b"column_controls",items(&evidence,field(&evidence,core,b"columns"),b"controls")?)?;
+    object(&out)
+}
+
+fn correctness(archive: &[u8], work: &[u8], independent: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let report = document(&work,b"seeds")?;
+    let seeds = if independent {
+        let flag = std::json_value::boolean(&report,field(&report,0,b"independent"))?;
+        if !flag { return None; }
+        std::json_members::omit_fields(&report,0,b"[\"independent\"]")?
+    } else { copy(&report)? };
+    check(&archive,b"checks/seeds.json",&seeds)?;
+    // The benchmark's independent full-ledger oracle selects successes
+    // in seed order. Both timing comparisons must use exactly these rows.
+    let prefixes = read(&work,b"prefixes")?;
+    let delta = read(&archive,b"hold-delta/prefixes.csv")?;
+    let difference = read(&archive,b"hold-difference/prefixes.csv")?;
+    if prefixes.len() == 0 || !equal(&prefixes,&delta) || !equal(&prefixes,&difference) {
+        eprint_bytes(b"timed prefixes differ from the full seed oracle\n");
+        return None;
+    }
+    let threshold = document(&work,b"threshold")?;
+    check(&archive,b"checks/threshold.json",&threshold)?;
+    let mut out: Vec<u8> = vec_new();
+    member(&mut out,b"rows",&seeds)?;
+    member(&mut out,b"snapshots",&seeds)?;
+    if independent { add(&mut out,b"independent",b"true",false)?; }
+    else { add(&mut out,b"independent",b"false",false)?; }
+    add_value(&mut out,b"threshold_snapshots",&threshold,field(&threshold,0,b"snapshots"))?;
+    add_unsigned(&mut out,b"controls",items(&threshold,0,b"rejected")?)?;
+    object(&out)
+}
+
+pub fn trial_count(bytes: &[u8]) -> Option<u64> {
+    let mut at = 0usize;
+    let mut n = 0u64;
+    while at < bytes.len()
+        decreases bytes.len()-at
+    {
+        let row = std::byte_fields::line(&bytes,at)?;
+        if row.next <= at || row.next > bytes.len() || n > 9600 { return None; }
+        at = row.next;
+        n += 1;
+    }
+    if n == 0 || n > 9601 { return None; }
+    Some(n-1)
+}
+
+// The older run/ is source input only. Its trials never enter this study.
+fn streams(archive: &[u8], missed: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let roots = b"[\"count-run\",\"delta-run\",\"quiet\",\"study\",\"hold-delta\",\"hold-difference\"]";
+    let mut hashes = std::byte_pool::pool();
+    let mut count = 0usize;
+    let mut pairs = 0u64;
+    for i in 0usize..6usize {
+        let key = string(&roots,item(&roots,0,i))?;
+        let dir = path(&archive,&key)?;
+        let files = std::file_tree::files(&dir,65536,64)?;
+        for j in 0usize..files.len() {
+            if j >= files.len() { return None; }
+            if !equal(&files[j],b"trials.csv") && !std::bytes::ends_with(&files[j],b"/trials.csv") { continue; }
+            let raw = read(&dir,&files[j])?;
+            let h = hex(&raw);
+            let id = std::byte_pool::intern(&mut hashes,&h)?;
+            if count >= 16 || id != count { eprint_bytes(b"repeated or extra trial file\n"); return None; }
+            count += 1;
+            let n = trial_count(&raw)?;
+            if n > 9600 || pairs > 9600 { return None; }
+            pairs += n;
+        }
+    }
+    if pairs != 9600 || count != 16 { eprint_bytes(b"wrong observation count\n"); return None; }
+    let mut out: Vec<u8> = vec_new();
+    add_unsigned(&mut out,b"pairs",pairs)?;
+    add_unsigned(&mut out,b"streams",count as u64)?;
+    add(&mut out,b"missed",&missed,false)?;
+    object(&out)
+}
+
+fn timings(archive: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let quiet = document(&work,b"quiet")?;
+    let cpu = string(&quiet,field(&quiet,0,b"cpu"))?;
+    let host = document(&work,b"timings")?;
+    let names = b"[\"quiet\",\"study\",\"hold-delta\",\"hold-difference\"]";
+    let mut missed: Vec<u8> = vec_new();
+    for i in 0usize..4usize {
+        let key = string(&names,item(&names,0,i))?;
+        let pos = field(&host,0,&key);
+        let record = if i == 0 { copy(&quiet)? } else { encoded(&host,item(&host,pos,0))? };
+        let table = if i == 0 { read(&work,b"quiet.md")? } else { string(&host,item(&host,pos,1))? };
+        let json = concat(&key,b".json")?;
+        check(&archive,&json,&record)?;
+        let markdown = concat(&key,b".md")?;
+        let saved = read(&archive,&markdown)?;
+        let text = std::byte_fields::normalize_newlines(&saved)?;
+        if !equal(&text,&table) { eprint_bytes(b"changed timing table\n"); return None; }
+        let host_cpu = string(&record,field(&record,0,b"cpu"))?;
+        if !equal(&cpu,&host_cpu) { eprint_bytes(b"different timing processors\n"); return None; }
+        if i < 2 {
+            if unsigned(&record,field(&record,0,b"samples"))? != 120 { return None; }
+        } else if unsigned(&record,field(&record,0,b"pairs"))? != 1800 { return None; }
+        add_value(&mut missed,&key,&record,field(&record,0,b"missed"))?;
+    }
+    let reports = object(&missed)?;
+    streams(&archive,&reports)
+}
+
+fn summary(archive: &[u8], work: &[u8], independent: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let info = document(&work,b"identity")?;
+    let source = read(&work,b"source")?;
+    let log = read(&work,b"mutations")?;
+    let count = std::unicode::trim(&log)?;
+    if !equal(&count,b"54") { return None; }
+    let evidence = proof_record(&archive,&work)?;
+    let checks = correctness(&archive,&work,independent)?;
+    let reports = timings(&archive,&work)?;
+    let mut out: Vec<u8> = vec_new();
+    member(&mut out,b"files",&info)?;
+    add(&mut out,b"source",&source,false)?;
+    add(&mut out,b"mutations",&count,false)?;
+    add(&mut out,b"proof",&evidence,false)?;
+    add(&mut out,b"correctness",&checks,false)?;
+    add(&mut out,b"measurements",&reports,false)?;
+    let report_data = object(&out)?;
+    let sorted = std::json_order::sorted_ascii(&report_data)?;
+    let text = std::json_text::indented(&sorted,2)?;
+    concat(&text,b"\n")
+}
+
+pub fn command(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    let first = path_argument(2)?;
+    let limit = if equal(&mode,b"retained-source") { 5usize }
+        else if equal(&mode,b"retained-summary") || equal(&mode,b"retained-independent") { 4usize }
+        else { 3usize };
+    let mut extra = [0u8;1];
+    let check = os_arg(limit,&mut extra);
+    if check != -2 { return None; }
+    if equal(&mode,b"retained-start") { return start(&first); }
+    if equal(&mode,b"retained-parts") { return parts(&first); }
+    if equal(&mode,b"retained-version") {
+        let report = document(&first,b"proof/report.json")?;
+        return string(&report,field(&report,0,b"lean"));
+    }
+    if equal(&mode,b"retained-source") {
+        let archive = path_argument(3)?;
+        let work = path_argument(4)?;
+        return source(&first,&archive,&work);
+    }
+    if limit == 4 {
+        let work = path_argument(3)?;
+        return summary(&first,&work,equal(&mode,b"retained-independent"));
+    }
+    None
+}

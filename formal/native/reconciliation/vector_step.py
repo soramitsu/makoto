@@ -19,10 +19,11 @@ from capstone import arm64 as a
 import z3 as z
 
 if __package__:
-    from . import arm, path_evidence
+    from . import arm
 else:
     import arm
-    import path_evidence
+
+import core_binding
 
 HEADER = Path(__file__).resolve().parents[3] / "crates/makoto-cgen/benchmarks/reconciliation/blocked.h"
 SOURCE_SHA = "4e714664b367140fc5dfa92df2ad18bfb73405fcb6c6ddda42a8c436dc8aefad"
@@ -462,19 +463,23 @@ def controls(fragment):
 def path_cases(suite, observe):
     """Read native requests and supply Capstone, Z3 and file observations."""
     from core_binding import encoded, run_checker
+    # The three timing suites request observations directly. The path
+    # suites pass a reconstructed code fixture as the first argument.
+    direct = suite in ("caller", "selector", "result")
+    package = "reconciliation/vector_checks" if direct else PATHS
     raw = None
-    if suite != "retained":
+    if not direct and suite != "retained":
         inputs = [(Path(__file__).with_name("vector_paths") / "fixtures" / (suite + ".hex")).read_bytes()]
         if suite == "step":
-            inputs.append(path_evidence.read_regular(HEADER, 0x10000, "invalid vector source"))
+            inputs.append(core_binding.read_regular(HEADER, 0x10000, "invalid vector source"))
         raw = run_checker(PATHS, ["fixture", suite], inputs)
     rows = []
-    for request in json.loads(run_checker(PATHS, ["requests", suite], [])):
+    for request in json.loads(run_checker(package, ["requests", suite], [])):
         try:
-            rows.append(observe(raw, *request))
+            rows.append(observe(*request) if direct else observe(raw, *request))
         except ValueError as exc:
             rows.append(str(exc))
-    return run_checker(PATHS, ["check", suite], [encoded(rows)]).decode()
+    return run_checker(package, ["check", suite], [encoded(rows)]).decode()
 
 
 class StepObserver:
@@ -523,9 +528,9 @@ class StepObserver:
 
 def audit(image: Path, kind: str, *, mutations=False):
     require(kind in BATCH_SHA, "unknown vector driver")
-    header = path_evidence.read_regular(HEADER, 0x10000, "invalid vector source")
+    header = core_binding.read_regular(HEADER, 0x10000, "invalid vector source")
     require(sha256(header).hexdigest() == SOURCE_SHA, "different vector source")
-    data = path_evidence.read_regular(image, 0x100000, "invalid vector image")
+    data = core_binding.read_regular(image, 0x100000, "invalid vector image")
     with TemporaryDirectory(prefix="vector-step-") as tmp:
         p = Path(tmp) / "measure"
         p.write_bytes(data)
@@ -552,4 +557,3 @@ if __name__ == "__main__":
     parser.add_argument("--kind", choices=BATCH_SHA, required=True)
     parser.add_argument("--mutations", action="store_true")
     print(json.dumps(audit(**vars(parser.parse_args())), indent=2))
-

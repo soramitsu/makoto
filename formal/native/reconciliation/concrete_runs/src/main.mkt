@@ -1,0 +1,228 @@
+mod targets;
+mod traces;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+use std::bytes::copy;
+use std::bytes::concat;
+use std::file_snapshot::read_verified;
+use std::json::field;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_object::checked;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_members::object;
+use std::json_members::add;
+use std::sha256::hex;
+
+fn options() -> Option<Vec<u8>> uses alloc,env {
+    let args = std::cli::arguments(2,24)?;
+    let doc = std::cli_options::object(&args,
+        b"packet arm effects joint replay build gmp switch z3 memo archive out",b"")?;
+    let opts = index(&doc,0)?;
+    let packet = get(&opts,b"packet")?;
+    let arm = get(&opts,b"arm")?;
+    let effects = get(&opts,b"effects")?;
+    let joint = get(&opts,b"joint")?;
+    let replay = get(&opts,b"replay")?;
+    if get(&opts,b"archive") == None {
+        let dest = get(&opts,b"out")?;
+        let build = get(&opts,b"build")?;
+        let gmp = get(&opts,b"gmp")?;
+        let switch_dir = get(&opts,b"switch")?;
+        let z3 = get(&opts,b"z3")?;
+    } else if get(&opts,b"out") != None { return None; }
+    Some(doc)
+}
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(root: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::file_snapshot::read(&file,limit) { Ok(bytes) => Some(bytes), Err(_) => None, }
+}
+
+fn write(root: &[u8], name: &[u8], bytes: &[u8]) -> Option<()> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::fs::write_new(&file,&bytes) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn archived(root: &[u8], doc: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&root,&name)?;
+    let tag = string(&doc,field(&doc,field(&doc,0,b"files"),&name))?;
+    read_verified(&file,limit,&tag)
+}
+
+fn pin() -> Option<Vec<u8>> uses alloc {
+    copy(b"51ad63a35145c56f4ffa1b0dfc6ae71a5a62d012a94355035d894b5c182b9fb3")
+}
+
+// The regular runtime replay needs the same code generator and inputs.
+// Keep that entry independent of the supplemental archive.
+fn inputs(work: &[u8], joint: &[u8], effects: &[u8], replay: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let rows = path(&joint,b"targets.csv")?;
+    let source = path(&effects,b"values/targets.json")?;
+    let prior = path(&replay,b"report.json")?;
+    let csv = read_verified(&rows,2097152,b"6884375d44a0f2890bae04affa45d31a18135c34870170f85c7127ba31560c36")?;
+    let programs = read_verified(&source,67108864,b"95f2528c87763a910a3fb76a1e8454ae492035e16355665ef9de5b74bc87ddfc")?;
+    let table = targets::complement(&csv,&programs)?;
+    let report = read_verified(&prior,1048576,b"536f2bd351763b9fe0d3bee488bdbf6f082b178dbe05496a0ff1d83007c348bc")?;
+    let meta = checked(&report)?;
+    let seeds = archived(&replay,&meta,b"seeds.txt",1048576)?;
+    write(&work,b"seeds.txt",&seeds)?;
+    write(&work,b"programs.json",&programs)?;
+    write(&work,b"keys.json",&table)?;
+    Some(table)
+}
+
+fn restore(work: &[u8], root: &[u8]) -> Option<()> uses alloc,fs {
+    let report = path(&root,b"report.json")?;
+    let expected = pin()?;
+    let raw = read_verified(&report,1048576,&expected)?;
+    let doc = checked(&raw)?;
+    let names = b"[\"direct.log\",\"independent.txt\",\"c-memory.txt\",\"sail-memory.txt\"]";
+    let offsets = std::json_value::array_offsets(&names,0)?;
+    let dest = path(&work,b"data")?;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let name = string(&names,offsets[i])?;
+        let body = archived(&root,&doc,&name,33554432)?;
+        write(&dest,&name,&body)?;
+    }
+    let rejected = encoded(&doc,field(&doc,field(&doc,0,b"abi"),b"rejected"))?;
+    write(&work,b"rejected.json",&rejected)
+}
+
+fn prepare(work: &[u8], opts: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let joint = string(&opts,field(&opts,0,b"joint"))?;
+    let effects = string(&opts,field(&opts,0,b"effects"))?;
+    let replay = string(&opts,field(&opts,0,b"replay"))?;
+    let table = inputs(&work,&joint,&effects,&replay)?;
+    let options_index = index(&opts,0)?;
+    match get(&options_index,b"archive") {
+        Some(pos) => {
+            let root = string(&opts,pos)?;
+            restore(&work,&root)?;
+        },
+        None => {},
+    }
+    Some(table)
+}
+
+fn hash(work: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&work,&name)?;
+    match std::file_snapshot::digest(&file,134217728) {
+        Ok(digest) => copy(&digest.hash),
+        Err(_) => None,
+    }
+}
+
+// Only hash files under our control. Never consume names from the packet
+// when opening recorded inputs. In archive mode the entire tree, including
+// generated files that were never read, must equal the rebuilt one.
+fn assemble(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let dest = path(&work,b"data")?;
+    let names = read(&work,b"keys.json",1048576)?;
+    let direct = read(&dest,b"direct.log",33554432)?;
+    let verdicts = read(&dest,b"independent.txt",33554432)?;
+    let c = read(&dest,b"c-memory.txt",33554432)?;
+    let traffic = read(&dest,b"sail-memory.txt",33554432)?;
+    if !equal(&c,&traffic) { return None; }
+    let runs = traces::replay(&names,&direct,&verdicts)?;
+    let driver = hash(&work,b"driver.c")?;
+    let seeds = hash(&work,b"seeds.txt")?;
+    let bank = hash(&work,b"bank")?;
+    let plugin = hash(&work,b"plugin.ml")?;
+    let abi_raw = read(&work,b"abi.json",1048576)?;
+    let abi = checked(&abi_raw)?;
+    let rejected = encoded(&abi,field(&abi,0,b"rejected"))?;
+    let mem_raw = read(&work,b"memory.json",1048576)?;
+    let memory = checked(&mem_raw)?;
+    write(&dest,b"inventory.json",&runs.inventory)?;
+    let files = std::file_manifest::tree(&dest,7,1,33554432)?;
+    let required = std::json_members::select_fields(&files,0,
+        b"[\"cases.bin\",\"direct.log\",\"calls.sail\",\"c-memory.txt\",\"sail-memory.txt\",\"independent.txt\",\"inventory.json\"]")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"driver",&driver,true)?;
+    add(&mut fields,b"seeds",&seeds,true)?;
+    add(&mut fields,b"model",b"74b5d1e22aca1a8baaeadbc633f640eac2c1a6bba1ddf7afcf3a1a37fca46014",true)?;
+    add(&mut fields,b"object",b"b57f60bd865fd8bcedba88e2282fe183bb0b1cb9c56525123e33538e569a1ec1",true)?;
+    add(&mut fields,b"abi",&abi,false)?;
+    add(&mut fields,b"targets",b"483",false)?;
+    add(&mut fields,b"counts",&runs.counts,false)?;
+    add(&mut fields,b"outcomes",&runs.outcomes,false)?;
+    add(&mut fields,b"bank",&bank,true)?;
+    add(&mut fields,b"plugin",&plugin,true)?;
+    add(&mut fields,b"memory",&memory,false)?;
+    add(&mut fields,b"files",&files,false)?;
+    let summary = object(&fields)?;
+    let line = concat(&summary,b"\n")?;
+    write(&dest,b"report.json",&line)?;
+    Some(line)
+}
+
+fn finish(work: &[u8], opts: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let report = assemble(&work)?;
+    let measured = hex(&report);
+    let expected = pin()?;
+    if !equal(&measured,&expected) { return None; }
+    let keys = index(&opts,0)?;
+    match get(&keys,b"archive") {
+        Some(pos) => {
+            let archive = string(&opts,pos)?;
+            let dest = path(&work,b"data")?;
+            let observed = std::file_manifest::tree(&archive,8,1,33554432)?;
+            let regenerated = std::file_manifest::tree(&dest,8,1,33554432)?;
+            if !equal(&observed,&regenerated) { return None; }
+        },
+        None => { let out = get(&keys,b"out")?; },
+    }
+    std::template::render_one(b"483 additional targets, 966 independent executions @0@\n",&measured)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"options") { return options(); }
+    if equal(&mode,b"inputs") {
+        let work = path_argument(2)?;
+        let joint = path_argument(3)?;
+        let effects = path_argument(4)?;
+        let replay = path_argument(5)?;
+        return inputs(&work,&joint,&effects,&replay);
+    }
+    if equal(&mode,b"prepare") || equal(&mode,b"finish") {
+        let work = path_argument(2)?;
+        let raw = read_argument(3,1048576)?;
+        let opts = checked(&raw)?;
+        if equal(&mode,b"prepare") { return prepare(&work,&opts); }
+        return finish(&work,&opts);
+    }
+    if equal(&mode,b"report") {
+        let work = path_argument(2)?;
+        return assemble(&work);
+    }
+    if equal(&mode,b"select") {
+        let rows = read_argument(2,2097152)?;
+        let programs = read_argument(3,67108864)?;
+        return targets::complement(&rows,&programs);
+    }
+    if equal(&mode,b"inventory") {
+        let names = read_argument(2,1048576)?;
+        let direct = read_argument(3,33554432)?;
+        let verdicts = read_argument(4,33554432)?;
+        let run = traces::replay(&names,&direct,&verdicts)?;
+        return std::bytes::copy(&run.inventory);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid supplemental execution evidence\n"); 1 },
+    }
+}

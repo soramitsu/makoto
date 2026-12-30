@@ -59,3 +59,48 @@ example matches_axioms(b"'x' depends on axioms: [a]",b"x",b"") == false;
 example matches_axioms(b"'x' depends on axioms: [a,]",b"x",b"a,") == false;
 example matches_axioms(b"'x' depends on axioms: []",b"x",b"") == false;
 example matches_axioms(b"",b"x",b"") != true;
+
+/// Match every #print axioms line in order. Supply one full declaration
+/// name per line and one allowed comma-space dependency list per line.
+/// Set allow_empty to admit "does not depend on any axioms". This reader
+/// requires single-line reports and rejects missing or extra output.
+pub fn ordered_axioms(log: &[u8], declarations: &[u8], allowed: &[u8], allow_empty: bool)
+    -> Option<Vec<Span>> uses alloc
+    ensures match result {
+        Some(lines) => log.len() != 0 || (lines.len() == 0 && declarations.len() == 0),
+        None => true,
+    };
+
+example ordered_axioms(b"'x' depends on axioms: [a]\n'y' does not depend on any axioms",
+    b"x\ny\n", b"a, b\na", true) == Some([
+        Span { start:0, end:26, next:27 }, Span { start:27, end:60, next:60 },
+    ]);
+example ordered_axioms(b"",b"",b"",false) == Some([]);
+example ordered_axioms(b"'x' depends on axioms: [a, b]",b"x",b"b, a",true) == None;
+example ordered_axioms(b"'x' does not depend on any axioms",b"x",b"",false) == None;
+example ordered_axioms(b"'x' depends on axioms: [a]",b"X",b"a",true) == None;
+example ordered_axioms(b"'x' depends on axioms: [a]",b"x\ny",b"a",false) == None;
+example ordered_axioms(b"'x' depends on axioms: [a]\n\n",b"x",b"a",false) == None;
+example ordered_axioms(b"",b"x",b"",true) forbids Some([]);
+
+/// Select exactly one #print axioms line from a mixed log. Use the
+/// dependency policy of ordered_axioms. Ignore unrelated output, but
+/// reject a second line beginning with the same quoted declaration and
+/// space even if that line's dependency list is malformed.
+pub fn unique_axiom(log: &[u8], declaration: &[u8], allowed: &[u8], allow_empty: bool)
+    -> Option<Span> uses alloc
+    ensures match result {
+        Some(row) => row.start < row.end && row.end <= row.next && row.next <= log.len(),
+        None => true,
+    };
+
+example unique_axiom(b"warn\r\n'x' depends on axioms: [a]\r\n'y' ?",b"x",b"b\na",false)
+    == Some(Span { start:6, end:32, next:34 });
+example unique_axiom(b"'x'' does not depend on any axioms",b"x'",b"",true)
+    == Some(Span { start:0, end:34, next:34 });
+example unique_axiom(b"'x' depends on axioms: [a]\n'x' ?",b"x",b"a",true) == None;
+example unique_axiom(b"'x' depends on axioms: [a]\n'x' depends on axioms: [a]",b"x",b"a",true) == None;
+example unique_axiom(b"'xy' depends on axioms: [a]",b"x",b"a",true) == None;
+example unique_axiom(b"'x' does not depend on any axioms",b"x",b"",false) == None;
+example unique_axiom(b"'x' depends on axioms: [a, b]",b"x",b"b, a",false) == None;
+example unique_axiom(b"",b"x",b"",false) forbids Some(Span { start:0,end:0,next:0 });

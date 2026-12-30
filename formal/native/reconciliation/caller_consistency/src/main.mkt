@@ -1,7 +1,13 @@
-// Replay the raw clocks shared by the three deferred timing studies.
-// Keep samples as integers through the strict median and majority gates.
-// The benchmark and its statistics code are not used in this reader.
+// Read raw clocks independently. The repeatability and four-study
+// gates compare exact rational medians. The earlier campaign reports
+// also check the benchmark's original per-observation rounding.
 mod groups;
+mod campaign;
+mod study_files;
+mod studies;
+use std::bytes::concat;
+use std::json::field;
+use std::json_value::encoded;
 use groups::trials;
 use std::bigint::parse;
 use std::byte_fields::column;
@@ -205,7 +211,7 @@ struct Summary {
     delayed: usize,
 }
 
-fn clock(block: &Block, cpu: bool) -> Option<Clock> uses alloc {
+fn clock(block: &Block, cpu: bool, rounded: bool) -> Option<Clock> uses alloc {
     let mut values: Vec<Fraction> = vec_new();
     let n = block.rows.len();
     let reserved = vec_try_reserve(&mut values,n);
@@ -223,12 +229,23 @@ fn clock(block: &Block, cpu: bool) -> Option<Clock> uses alloc {
         vec_push(&mut values,Fraction { numerator:r, denominator:m });
     }
     let middle = median(&mut values)?;
+    if rounded {
+        // Rounding to nearest is monotone, so the exact ordering gives
+        // the same middle pair as sorting the rounded observations.
+        let i = n/2;
+        if n != SAMPLES || i == 0 || i >= values.len() { return None; }
+        let lo = binary64(values[i-1].numerator,values[i-1].denominator)?;
+        let hi = binary64(values[i].numerator,values[i].denominator)?;
+        let sum = std::binary64::add(lo,hi)?;
+        let bits = std::binary64::mul(sum,0x3fe0000000000000)?;
+        return Some(Clock { wins:wins, bits:bits, passed:bits > 0x3ff0000000000000 && wins > n/2 });
+    }
     let passed = middle.numerator > middle.denominator && wins > n/2;
     let bits = binary64(middle.numerator,middle.denominator)?;
     Some(Clock { wins:wins, bits:bits, passed:passed })
 }
 
-fn summary(block: &Block) -> Option<Summary> uses alloc {
+fn summary(block: &Block, rounded: bool) -> Option<Summary> uses alloc {
     let mut delayed = 0usize;
     for i in 0usize..block.rows.len() {
         if i >= block.rows.len() { return None; }
@@ -237,8 +254,8 @@ fn summary(block: &Block) -> Option<Summary> uses alloc {
             delayed += 1;
         }
     }
-    let wall = clock(&block,false)?;
-    let cpu = clock(&block,true)?;
+    let wall = clock(&block,false,rounded)?;
+    let cpu = clock(&block,true,rounded)?;
     Some(Summary { wall:wall, cpu:cpu, delayed:delayed })
 }
 
@@ -317,7 +334,7 @@ fn duration_token(doc: &[u8], pos: usize) -> Option<BigUint> uses io {
 
 // The fourth campaign also has holdout blocks with a separate CSV
 // schema. Accept their ordered clocks through the same exact gate.
-fn check_block(data: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+fn check_block(data: &[u8], rounded: bool) -> Option<Vec<u8>> uses alloc,io {
     let doc = compact(&data)?;
     let items = array_offsets(&doc,0)?;
     let mut rows: Vec<Pair> = vec_new();
@@ -334,7 +351,7 @@ fn check_block(data: &[u8]) -> Option<Vec<u8>> uses alloc,io {
         vec_push(&mut rows,Pair { m:m,r:r,mc:mc,rc:rc });
     }
     let block = Block { rows:rows };
-    let record = summary(&block)?;
+    let record = summary(&block,rounded)?;
     let mut out = writer();
     write_summary(&mut out,&record)?;
     finish(out)
@@ -377,7 +394,7 @@ fn gather(root: &[u8], key: &[u8], seen: &mut Pool) -> Option<Vec<Summary>> uses
                     let n = size(&seen);
                     let id = intern(&mut seen,&identity)?;
                     if id != n { eprint_bytes(b"repeated timing block\n"); return None; }
-                    let row = summary(&blocks[i])?;
+                    let row = summary(&blocks[i],false)?;
                     let room = vec_try_reserve(&mut summaries,1);
                     if !room { return None; }
                     vec_push(&mut summaries,row);
@@ -484,8 +501,355 @@ fn check(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
     indented(&ordered,2)
 }
 
+
+// The stack campaign adds a fourth study and three fresh-seed rounds.
+// Each raw stream is read once for both its digest and its paired clocks.
+// Never count the Rust receipt arm when identifying duplicate blocks.
+struct Observations {
+    seen: Pool,
+    streams: Pool,
+    cases: Writer,
+    rounded: bool,
+}
+
+fn regular(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&path,67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn joined(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&file) {
+        Ok(path) => Some(path),
+        Err(_) => None,
+    }
+}
+
+fn remember(pool: &mut Pool, data: &[u8]) -> Option<()> uses alloc {
+    let n = size(&pool);
+    let slot = intern(&mut pool,&data)?;
+    if slot != n { return None; }
+    Some(())
+}
+
+// Keep the raw block in the private request for the independent position
+// diagnostics. Only the native integer reader decides the pass/fail gate.
+fn observed(observations: &mut Observations, name: &[u8], block: &[u8], hold: bool)
+    -> Option<()> uses alloc,io
+{
+    let n = size(&observations.seen);
+    let added = remember(&mut observations.seen,&block);
+    match added {
+        Some(_) => {},
+        None => {
+            if hold || observations.rounded { eprint_bytes(b"incomplete or repeated clocks\n"); }
+            else { eprint_bytes(b"repeated timing block\n"); }
+            return None;
+        },
+    }
+    if n < 1 || n > 218 { return None; }
+    let record = check_block(&block,observations.rounded)?;
+    if n > 1 { put(&mut observations.cases,b","); }
+    put(&mut observations.cases,b"[\"");
+    put(&mut observations.cases,&name);
+    put(&mut observations.cases,b"\",");
+    put(&mut observations.cases,&block);
+    put(&mut observations.cases,b",");
+    put(&mut observations.cases,&record);
+    put(&mut observations.cases,b"]");
+    Some(())
+}
+
+// The harness rotates the five valid mixes by two places per seed
+// round. Compute the same labels from their public derivation.
+fn hold_label(doc: &[u8], pos: usize, i: usize) -> Option<Vec<u8>> uses alloc,io {
+    if i >= 15 { return None; }
+    let round = i/5;
+    let name = mix((i%5 + 2*round)%5)?;
+    let mut tag = writer();
+    put(&mut tag,b"makoto/reconciliation/holdout/v1/");
+    put(&mut tag,&name);
+    put(&mut tag,b"/");
+    number(&mut tag,round as u64);
+    let text = finish(tag)?;
+    let hash = std::sha256::digest(&text)?;
+    let seed = std::big_endian::load_uint(&hash,0,8)?;
+    if seed == 0 || seed > 18446744073709551615 { return None; }
+    let decimal = digits(seed as u64)?;
+    let actual = std::json_value::string(&doc,std::json::item(&doc,pos,0))?;
+    let recorded = std::json_value::string(&doc,std::json::item(&doc,pos,1))?;
+    if !equal(&actual,&name) || !equal(&recorded,&decimal) {
+        eprint_bytes(b"wrong holdout seeds\n");
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,b"seed-");
+    put(&mut out,&decimal);
+    put(&mut out,b"/");
+    put(&mut out,&name);
+    finish(out)
+}
+
+fn read_cases(obs: &mut Observations, data: &[u8], stream: usize)
+    -> Option<()> uses alloc,io
+{
+    if stream == 4 {
+        let rows = records(&data)?;
+        let doc = trials(&rows,SAMPLES,b"holdout")?;
+        let groups = array_offsets(&doc,0)?;
+        if groups.len() != 15 { eprint_bytes(b"wrong holdout seeds\n"); return None; }
+        for i in 0usize..groups.len() {
+            if i >= groups.len() { return None; }
+            let name = hold_label(&doc,groups[i],i)?;
+            let block = encoded(&doc,std::json::item(&doc,groups[i],2))?;
+            observed(&mut obs,&name,&block,true)?;
+        }
+        return Some(());
+    }
+    let chain = stream%2 == 1;
+    let batch = clocks(&data,chain)?;
+    let trial = label(stream/2)?;
+    let prefix = concat(&trial,b"/")?;
+    for i in 0usize..batch.len() {
+        if i >= batch.len() { return None; }
+        let name = mix(if chain { 7usize } else { i })?;
+        let key = concat(&prefix,&name)?;
+        let block = write_block(&batch[i])?;
+        observed(&mut obs,&key,&block,false)?;
+    }
+    Some(())
+}
+
+fn clock_file(key: &[u8], stream: usize, path: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if stream == 4 {
+        put(&mut out,b"hold-");
+        put(&mut out,&key);
+    } else {
+        let name = label(stream/2)?;
+        let chain = stream%2 == 1;
+        if path { put(&mut out,b"study/comparisons/"); }
+        put(&mut out,&key);
+        if path && chain { put(&mut out,b"/chain"); }
+        put(&mut out,b"/");
+        put(&mut out,&name);
+        if !path {
+            if chain { put(&mut out,b"/chain"); } else { put(&mut out,b"/slices"); }
+        }
+    }
+    if path { put(&mut out,b"/trials.csv"); }
+    finish(out)
+}
+
+fn study_clocks(root: &[u8], complete: bool, obs: &mut Observations)
+    -> Option<Vec<u8>> uses alloc,fs,io
+{
+    let mut names: Vec<u8> = vec_new();
+    for i in 0usize..2usize {
+        let key = item(b"delta difference",i)?;
+        let count = if complete { 5usize } else { 4usize };
+        for j in 0usize..count {
+            let path = clock_file(&key,j,true)?;
+            let file = joined(&root,&path)?;
+            let data = regular(&file)?;
+            read_cases(&mut obs,&data,j)?;
+            let digest = std::sha256::hex(&data);
+            remember(&mut obs.streams,&digest)?;
+            let name = clock_file(&key,j,false)?;
+            std::json_members::add(&mut names,&name,&digest,true)?;
+        }
+    }
+    std::json_members::object(&names)
+}
+
+fn series() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let prior = path_argument(2)?;
+    let fresh = path_argument(3)?;
+    campaign::inventory(&fresh)?;
+    let base = joined(&prior,b"arm/validation/delta-run/trials.csv")?;
+    let samples = regular(&base)?;
+    let digest = std::sha256::hex(&samples);
+    let history = campaign::history(&prior,&digest)?;
+    let mut obs = Observations { seen:pool(), streams:pool(), cases:writer(), rounded:false };
+    let primary = clocks(&samples,true)?;
+    if primary.len() != 1 { return None; }
+    let first = write_block(&primary[0])?;
+    remember(&mut obs.seen,&first)?;
+    remember(&mut obs.streams,&digest)?;
+    let mut out = writer();
+    put(&mut out,b"{\"history\":");
+    put(&mut out,&history);
+    put(&mut out,b",\"streams\":[");
+    for i in 0usize..4usize {
+        let root = if i == 3 { copy(&fresh)? } else {
+            let path = study(i)?;
+            joined(&prior,&path)?
+        };
+        let streams = study_clocks(&root,i != 2,&mut obs)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&streams);
+    }
+    if size(&obs.seen) != 219 || size(&obs.streams) != 39 { return None; }
+    let rows = std::byte_writer::take(&mut obs.cases)?;
+    put(&mut out,b"],\"cases\":[");
+    put(&mut out,&rows);
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+// Re-run the same CSV reader on a single changed stream. Its peers and
+// the primary block supply the canonical identities for duplicate checks.
+fn edit() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let primary = path_argument(2)?;
+    let rows = read_argument(3,67108864)?;
+    let controls = read_argument(4,16777216)?;
+    let i = std::decimal::argument(5,11)?;
+    let edit = std::json::item(&controls,0,i as usize);
+    let key = std::json_value::string(&controls,std::json::item(&controls,edit,0))?;
+    let csv = std::json_value::string(&controls,std::json::item(&controls,edit,3))?;
+    let stream = if equal(&key,b"slices") { 0usize }
+        else if equal(&key,b"chain") { 1usize }
+        else if equal(&key,b"hold") { 4usize } else { return None; };
+    let mut obs = Observations { seen:pool(), streams:pool(), cases:writer(), rounded:false };
+    let samples = regular(&primary)?;
+    let batch = clocks(&samples,true)?;
+    if batch.len() != 1 { return None; }
+    let first = write_block(&batch[0])?;
+    remember(&mut obs.seen,&first)?;
+    let offsets = array_offsets(&rows,field(&rows,0,b"cases"))?;
+    if offsets.len() != 218 { return None; }
+    // The edits target the first full-study control only.
+    let start = if stream == 4 { 172usize } else if stream == 1 { 163usize } else { 156usize };
+    let count = if stream == 4 { 15usize } else if stream == 1 { 1usize } else { 7usize };
+    for j in 0usize..offsets.len() {
+        if j >= offsets.len() { return None; }
+        if j < start || j >= start+count {
+            let block = encoded(&rows,std::json::item(&rows,offsets[j],1))?;
+            remember(&mut obs.seen,&block)?;
+        }
+    }
+    read_cases(&mut obs,&csv,stream)?;
+    let name = clock_file(b"delta",stream,false)?;
+    let full = std::json::item(&rows,field(&rows,0,b"streams"),3);
+    let original = std::json_value::string(&rows,field(&rows,full,&name))?;
+    let digest = std::sha256::hex(&csv);
+    if !equal(&original,&digest) { eprint_bytes(b"changed clock files\n"); return None; }
+    copy(b"accepted")
+}
+
+// Reuse the same CSV readers for the earlier campaigns. The benchmark
+// rounds every ratio before taking its median. The independent --archive
+// and --series paths continue to use the exact rational gate.
+fn prefix_clocks(root: &[u8], plan: &[u8], obs: &mut Observations)
+    -> Option<Vec<u8>> uses alloc,fs,io
+{
+    let stages = array_offsets(&plan,field(&plan,0,b"stages"))?;
+    if stages.len() == 0 || stages.len() > 6 { return None; }
+    let mut names: Vec<u8> = vec_new();
+    for i in 0usize..stages.len() {
+        if i >= stages.len() { return None; }
+        let key = std::json_value::string(&plan,std::json::item(&plan,stages[i],0))?;
+        let step = std::json_value::string(&plan,std::json::item(&plan,stages[i],1))?;
+        let chain = equal(&step,b"chain");
+        for j in 0usize..2usize {
+            let label = label(j)?;
+            if !chain && !equal(&step,&label) { continue; }
+            let stream = if chain { 2*j+1 } else { 2*j };
+            let path = clock_file(&key,stream,true)?;
+            let file = joined(&root,&path)?;
+            let data = regular(&file)?;
+            read_cases(&mut obs,&data,stream)?;
+            let digest = std::sha256::hex(&data);
+            remember(&mut obs.streams,&digest)?;
+            let name = clock_file(&key,stream,false)?;
+            std::json_members::add(&mut names,&name,&digest,true)?;
+        }
+    }
+    std::json_members::object(&names)
+}
+
+fn earlier() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(2)?;
+    let root = path_argument(3)?;
+    let fresh = path_argument(4)?;
+    let prefix = equal(&mode,b"prefix");
+    let single = equal(&mode,b"single");
+    if !single && !prefix && !equal(&mode,b"pair") { return None; }
+    let prior = if prefix { joined(&root,b"validation")? } else { copy(&root)? };
+    let base = joined(&prior,b"delta-run")?;
+    let file = joined(&base,b"trials.csv")?;
+    let samples = regular(&file)?;
+    let digest = std::sha256::hex(&samples);
+    let path = joined(&base,b"manifest.json")?;
+    let manifest = regular(&path)?;
+    let primary = std::sha256::hex(&manifest);
+    if !equal(&primary,b"e0676329e6faa0ad46b6b46fbca14def0bcfb84dfa90a65da9e36da843bf061d") {
+        eprint_bytes(b"changed primary manifest\n");
+        return None;
+    }
+    let mut obs = Observations { seen:pool(), streams:pool(), cases:writer(), rounded:true };
+    let blocks = clocks(&samples,true)?;
+    if blocks.len() != 1 { return None; }
+    let first = write_block(&blocks[0])?;
+    remember(&mut obs.seen,&first)?;
+    remember(&mut obs.streams,&digest)?;
+    let mut out = writer();
+    put(&mut out,b"{\"primary_manifest\":\"");
+    put(&mut out,&primary);
+    put(&mut out,b"\",\"streams\":[");
+    if !single {
+        let streams = study_clocks(&prior,true,&mut obs)?;
+        put(&mut out,&streams);
+        put(&mut out,b",");
+    }
+    let second = if prefix { joined(&root,b"retest")? } else { copy(&fresh)? };
+    let streams = study_clocks(&second,true,&mut obs)?;
+    put(&mut out,&streams);
+    let expected = if single { 63usize } else { 125usize };
+    let files = if single { 11usize } else { 21usize };
+    if size(&obs.seen) != expected || size(&obs.streams) != files {
+        eprint_bytes(b"incomplete or repeated campaign\n");
+        return None;
+    }
+    put(&mut out,b"]");
+    if prefix {
+        let raw = read_argument(5,1048576)?;
+        let plan = std::json_object::checked(&raw)?;
+        let added = prefix_clocks(&fresh,&plan,&mut obs)?;
+        put(&mut out,b",\"fresh\":");
+        put(&mut out,&added);
+    }
+    let rows = std::byte_writer::take(&mut obs.cases)?;
+    put(&mut out,b",\"cases\":[");
+    put(&mut out,&rows);
+    put(&mut out,b"]}");
+    finish(out)
+}
+
 fn command() -> Option<Vec<u8>> uses env,alloc,fs,io {
     let mode = path_argument(1)?;
+    if equal(&mode,b"--timing") || equal(&mode,b"--validate-history") {
+        let rows = read_argument(2,67108864)?;
+        let data = read_argument(3,16777216)?;
+        let host = sorted_ascii(&data)?;
+        return campaign::report(&rows,&host,equal(&mode,b"--validate-history"));
+    }
+    if std::bytes::starts_with(&mode,b"--stats-") { return studies::run(&mode); }
+    if std::bytes::starts_with(&mode,b"--study-") { return study_files::run(&mode); }
+    if equal(&mode,b"--earlier") { return earlier(); }
+    if equal(&mode,b"--series") { return series(); }
+    if equal(&mode,b"--edit") { return edit(); }
+    if equal(&mode,b"--inventory") {
+        let root = path_argument(2)?;
+        campaign::inventory(&root)?;
+        return copy(b"ok");
+    }
+    if equal(&mode,b"--labels") {
+        let edits = read_argument(2,16777216)?;
+        let errors = path_argument(3)?;
+        return campaign::labels(&edits,&errors);
+    }
     if equal(&mode,b"--archive") {
         let root = path_argument(2)?;
         return check(&root);
@@ -502,7 +866,8 @@ fn command() -> Option<Vec<u8>> uses env,alloc,fs,io {
     }
     if equal(&mode,b"--slices") { return write_clocks(&raw,false); }
     if equal(&mode,b"--chain") { return write_clocks(&raw,true); }
-    if equal(&mode,b"--summary") { return check_block(&raw); }
+    if equal(&mode,b"--summary") { return check_block(&raw,false); }
+    if equal(&mode,b"--rounded-summary") { return check_block(&raw,true); }
     None
 }
 

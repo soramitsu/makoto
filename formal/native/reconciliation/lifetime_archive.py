@@ -14,35 +14,107 @@ import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import caller_archive as caller, projection_verify as audit
-    from . import room_archive, stack_archive
+    from . import arm
 else:
-    import caller_archive as caller
-    import projection_verify as audit
-    import room_archive
-    import stack_archive
+    import arm
 
 BENCH = Path(__file__).resolve().parents[3] / "crates/makoto-cgen/benchmarks/reconciliation"
 sys.path.insert(0, str(BENCH))
 import projection
 sys.path.pop(0)
 
-require, expect = audit.require, audit.expect
-fingerprint, compare = caller.prior.fingerprint, caller.prior.compare
-ARCHIVES = json.loads((audit.SERIES / "archives.json").read_bytes())
+require, checker_path = arm.require, arm.checker_path
+HERE = Path(__file__).resolve().parent
+SERIES = HERE / "proof_series"
+PLAN = json.loads((SERIES / "modules.json").read_bytes())
+IMAGES = ("refill", "push", "bridge", "lifetime")
+RUN = "caller/arm/validation/delta-run"
+ARCHIVES = json.loads((SERIES / "archives.json").read_bytes())
 SEED = "reconciliation/seed_words"
 CAPTURE = "reconciliation/capture_rows"
 INPUTS = "reconciliation/projection_inputs"
 
 
+def inventory(path):
+    return json.loads(arm.run_checker("reconciliation/baseline_checks", ["archive-tree", path, path], ()))
+
+
+def expect(label, actual, expected):
+    require(arm.encoded(actual) == arm.encoded(expected), "reconciliation " + label + " changed")
+
+
+def proof_bytes(record):
+    return (json.dumps(record, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+
+
+def compare(path, record):
+    require(path.read_bytes() == proof_bytes(record), "changed data in " + path.name)
+
+
+def compare_proofs(retained, fresh):
+    return int(arm.run_checker("reconciliation/stack_checks", ["archive-rebuild", retained, fresh], ()))
+
+
+def image_tools(stage, controls=False):
+    packages = {"PROOF_SERIES": "reconciliation/proof_series"}
+    if stage != "projection":
+        packages["MAKOTO_IMAGE_READER"] = "image"
+        names = ["measured_code"] if stage in ("capture", "seed") else ["boundary_bindings"]
+        if stage == "capture" and controls:
+            names.append("capture_rows")
+        if stage == "boundary" and not controls:
+            names.extend(["bounded_words", "timed_closure"])
+        if stage == "lifetime":
+            names.extend(["acquire_words", "lifetime_words"])
+        packages.update({name.upper(): "reconciliation/" + name for name in names})
+    return dict(os.environ, **{key: str(checker_path(name)) for key, name in packages.items()})
+
+
+def image_record(stage, path, *, controls=False):
+    if stage in ("capture", "seed"):
+        command = [HERE / "measured_image.sh", stage, "--run", path]
+    else:
+        require(stage in ("boundary", *IMAGES), "unknown linked image stage")
+        command = [HERE / (stage + "_image.sh"), "--image", path]
+    if controls:
+        command.append("--controls")
+    result = subprocess.run(["bash", *command], env=image_tools(stage, controls), capture_output=True)
+    require(not result.returncode, result.stderr.decode().strip() or "invalid image")
+    data = json.loads(result.stdout)
+    return data["controls"] if controls and stage in ("seed", *IMAGES) else data
+
+
+def generated(stage, image, previous):
+    with TemporaryDirectory(prefix="projection-inputs-") as temp:
+        dest = Path(temp) / "inputs"
+        command = ["bash", HERE / "projection_verify.sh", "--emit", "--stage", stage,
+                   "--archive", previous, "--output", dest]
+        if image is not None:
+            command.extend(["--image", image])
+        result = subprocess.run(command, env=image_tools(stage), capture_output=True)
+        require(not result.returncode, result.stderr.decode().strip() or "invalid proof observations")
+        sources = json.loads((dest / "sources").read_bytes())
+        return {k: v.encode() for k, v in sources.items()}, json.loads((dest / "machine").read_bytes())
+
+
+def proof_record(previous, out, modules, machine, *, stage):
+    sources = {name: text.decode() for name, text in modules.items()}
+    try:
+        return json.loads(arm.run_checker(
+            "reconciliation/proof_series", ["inspect", stage, SERIES / "modules.json", previous / "proof", out],
+            [arm.encoded(sources), arm.encoded(machine)]))
+    except ValueError as exc:
+        require(False, f"{stage} report: {exc}")
+
+
 def observer(stage, run, *args):
     reader = {"boundary": "boundary_words", "bridge": "bridge_calls", "lifetime": "lifetime_events"}[stage]
-    env = dict(os.environ, CAPTURE_ROWS=str(audit.checker_path(CAPTURE)),
-               PROJECTION_INPUTS=str(audit.checker_path(INPUTS)))
-    env[reader.upper()] = str(audit.checker_path("reconciliation/" + reader))
+    env = dict(os.environ, CAPTURE_ROWS=str(checker_path(CAPTURE)),
+               PROJECTION_INPUTS=str(checker_path(INPUTS)))
+    env[reader.upper()] = str(checker_path("reconciliation/" + reader))
     if stage == "bridge":
-        env["MAKOTO_IMAGE_READER"] = str(audit.checker_path("image"))
-    command = ["bash", audit.HERE / (stage + "_probe.sh"), "--run", run, *args]
+        env["MAKOTO_IMAGE_READER"] = str(checker_path("image"))
+    command = ["bash", HERE / (stage + "_probe.sh"), "--run", run, *args]
     result = subprocess.run(command, env=env, capture_output=True)
     require(result.returncode == 0, result.stderr.decode().strip() or "invalid " + stage + " observation")
     return json.loads(result.stdout)
@@ -51,12 +123,12 @@ def observer(stage, run, *args):
 def measured(stage, run, path, independent=False, *, controls=False):
     env = dict(os.environ)
     if stage == "seed":
-        env.update(MAKOTO_IMAGE_READER=str(audit.checker_path("image")),
-                   SEED_WORDS=str(audit.checker_path(SEED)))
+        env.update(MAKOTO_IMAGE_READER=str(checker_path("image")),
+                   SEED_WORDS=str(checker_path(SEED)))
     else:
         require(stage == "capture", "unknown measured probe")
-        env.update(CAPTURE_ROWS=str(audit.checker_path(CAPTURE)))
-    command = ["bash", audit.HERE / (stage + "_probe.sh"), "--run", run, "--report", path,
+        env.update(CAPTURE_ROWS=str(checker_path(CAPTURE)))
+    command = ["bash", HERE / (stage + "_probe.sh"), "--run", run, "--report", path,
                "--labels" if controls else "--checked"]
     if independent:
         command.append("--independent")
@@ -66,7 +138,7 @@ def measured(stage, run, path, independent=False, *, controls=False):
 
 
 def capture_observation(previous, path, independent=False, fresh=None):
-    data = measured("capture", audit.capture_path(previous), path, independent)
+    data = measured("capture", previous / RUN, path, independent)
     compare(path, data)
     retail, edges = data["retail"], data["edges"]
     expect("final capacity", retail["capacities"], [1048576] * 8)
@@ -96,8 +168,8 @@ def capture_observation(previous, path, independent=False, fresh=None):
 
 def seed_observation(previous, path, driver, earlier, independent=False, fresh=None):
     raw = path.read_bytes()
-    data = measured("seed", audit.seed_path(previous), path, independent)
-    require(audit.encoded(data) == raw, "noncanonical generator report")
+    data = measured("seed", previous / "stack" / RUN, path, independent)
+    require(proof_bytes(data) == raw, "noncanonical generator report")
     expect("measured generator", [data["seed"], data["exit"], data["image_sha256"], data["words"]],
            [driver["seed"], driver["exit"], driver["image_sha256"], driver["words"]])
     expect("capture results", [data["rows"], data["sums"]], [earlier["retail_rows"], earlier["retail_totals"]])
@@ -116,7 +188,7 @@ def seed_observation(previous, path, driver, earlier, independent=False, fresh=N
 
 def study(root, source, observed):
     seeded = root / "seeded"
-    run = audit.seed_path(seeded / "capture")
+    run = seeded / "capture/stack" / RUN
     report, clocks = projection.replay(run, root / "study", 40, independent=True)
     expect("generator sums", report["sums"], source["sums"])
     expect("workload seed", source["seed"], projection.SEED)
@@ -134,9 +206,9 @@ def study(root, source, observed):
 
 
 def boundary_observation(previous, observed):
-    files = audit.verify.inventory(observed)
+    files = inventory(observed)
     expect("observation files", sorted(files), ["allocation.json", "observation.json", "project"])
-    expected = observer("boundary", audit.run_path(previous), "--expected")
+    expected = observer("boundary", previous / "seeded/capture/stack" / RUN, "--expected")
     require((observed / "allocation.json").read_bytes() == projection.encode(expected),
             "changed allocation report")
     require((observed / "observation.json").read_bytes() == (previous / "study/observation.json").read_bytes(),
@@ -174,11 +246,11 @@ def changed_file(tested, path, data, check, label, reason):
 def capture_controls(root):
     """Apply native mutations to private Mach-O and proof observations."""
     previous, out = root / "stack", root / "proof"
-    run = audit.capture_path(previous)
+    run = previous / RUN
     prior = {"modules": 78, "reports": 290}
     _, modules, machine = extension("capture", previous, out, prior)
     require(sum(machine["rejected_bits"].values()) == 8288, "instruction edit coverage")
-    tested = audit.measured("capture", run, controls=True)
+    tested = image_record("capture", run, controls=True)
     require(len(tested) == 8, "driver image mutations")
 
     with TemporaryDirectory(prefix="capture-tests-") as temp:
@@ -189,29 +261,29 @@ def capture_controls(root):
             shutil.copyfile(run / name, work / name)
         for name in files:
             path = work / name
-            changed_file(tested, path, path.read_bytes() + b" ", lambda: audit.measured("capture", work), name, "changed measured")
+            changed_file(tested, path, path.read_bytes() + b" ", lambda: image_record("capture", work), name, "changed measured")
         (work / "main.rs").unlink()
         (work / "main.rs").symlink_to((run / "main.rs").resolve())
-        reject(lambda: audit.measured("capture", work), "missing measured file")
+        reject(lambda: image_record("capture", work), "missing measured file")
         tested.append("indirect source")
 
         tree = shutil.copytree(out, work / "proof")
-        caller.compare_proofs(out, tree)
+        compare_proofs(out, tree)
 
         def report():
-            return audit.report(previous, tree, modules, machine, stage="capture")
+            return proof_record(previous, tree, modules, machine, stage="capture")
 
-        sources = audit.compact({name: text.decode() for name, text in modules.items()})
-        plan = (audit.SERIES / "capture.json").read_bytes()
+        sources = arm.encoded({name: text.decode() for name, text in modules.items()})
+        plan = (SERIES / "capture.json").read_bytes()
         log = tree / "CaptureDriver.log"
-        edits = json.loads(audit.run_checker(CAPTURE, ["reader"], [sources, plan, log.read_bytes()]))
+        edits = json.loads(arm.run_checker(CAPTURE, ["reader"], [sources, plan, log.read_bytes()]))
         require(len(edits) == 22, "driver proof mutations")
         for filename, label, text in edits:
             require(Path(filename).name == filename, "unexpected mutation path")
             changed_file(tested, tree / filename, text.encode(), report, label, "capture report: invalid proof extension")
         record = tree / "capture-report.json"
         changed_file(tested, tree / "CaptureReceipt.olean", b"", lambda: compare(record, report()), "object", "changed data")
-        changed_file(tested, log, b"", lambda: caller.compare_proofs(out, tree), "rebuild", "different proof rebuild")
+        changed_file(tested, log, b"", lambda: compare_proofs(out, tree), "rebuild", "different proof rebuild")
         (tree / "extra.log").touch()
         reject(lambda: extension("capture", previous, tree, prior), "driver proof inventory")
         tested.append("unexpected file")
@@ -233,14 +305,14 @@ def seed_controls(root):
         tree = shutil.copytree(out, Path(temp) / "proof")
 
         def report():
-            return audit.report(previous, tree, modules, machine, stage="seed")
+            return proof_record(previous, tree, modules, machine, stage="seed")
 
         record = tree / "seed-report.json"
         baseline = report()
         compare(record, baseline)
-        sources = audit.compact({name: text.decode() for name, text in modules.items()})
+        sources = arm.encoded({name: text.decode() for name, text in modules.items()})
         log = (tree / "SeedArithmetic.log").read_bytes()
-        edits = json.loads(audit.run_checker(SEED, ["reader"], [sources, log]))
+        edits = json.loads(arm.run_checker(SEED, ["reader"], [sources, log]))
         require(len(edits) == 20, "generator source mutation coverage")
         for filename, label, text in edits:
             changed_file(tested, tree / filename, text.encode(), report, label, "seed report: invalid proof extension")
@@ -260,11 +332,11 @@ def seed_controls(root):
         reject(lambda: validate(tree), "archive contains a symlink")
         tested.extend(["extra file", "missing object", "indirect object"])
 
-    run = audit.seed_path(previous)
+    run = previous / "stack" / RUN
     path = root / "probe.json"
     probe = json.loads(path.read_bytes())
     compare(path, probe)
-    return {"reader_changes": tested, "image_changes": audit.measured("seed", run, controls=True),
+    return {"reader_changes": tested, "image_changes": image_record("seed", run, controls=True),
             "probe_changes": measured("seed", run, path, controls=True)}
 
 
@@ -283,7 +355,7 @@ def boundary_controls(root):
         def check():
             return boundary_observation(prior, dest)
 
-        edits = json.loads(audit.run_checker("reconciliation/boundary_bindings", ["observations"], [raw]))
+        edits = json.loads(arm.run_checker("reconciliation/boundary_bindings", ["observations"], [raw]))
         for changed in edits:
             allocation.write_bytes(projection.encode(changed))
             count += reject(check, "changed allocation report")
@@ -300,26 +372,26 @@ def boundary_controls(root):
         allocation.unlink()
         allocation.symlink_to(obs.name)
         count += reject(check, "symlink")
-    bindings = audit.boundary(observed / "project")
+    bindings = image_record("boundary", observed / "project", controls=True)
     require(count == 10 and bindings == 37, "incomplete negative controls")
     return {"observations": count, "bindings": bindings}
 
 
 def interpreter(mode, *inputs):
-    return audit.run_checker("reconciliation/refill_words", [mode], inputs)
+    return arm.run_checker("reconciliation/refill_words", [mode], inputs)
 
 
 def packed(machine, push=False):
-    native = audit.compact(machine)
+    native = arm.encoded(machine)
     if push:
-        interpreter("push-inputs", native, (audit.HERE / "push_probe.rs").read_bytes())
-    interpreter("inputs", native, (audit.HERE / "refill_probe.rs").read_bytes())
+        interpreter("push-inputs", native, (HERE / "push_probe.rs").read_bytes())
+    interpreter("inputs", native, (HERE / "refill_probe.rs").read_bytes())
 
 
 def refill_observation(boundary, machine, path, replay=None):
     raw = path.read_bytes()
     packed(machine)
-    require(audit.encoded(json.loads(raw)) == raw, "noncanonical refill observation")
+    require(proof_bytes(json.loads(raw)) == raw, "noncanonical refill observation")
     if replay is not None:
         require(raw == replay.read_bytes(), "different fresh generator replay")
     # The seeded capture stores an array of receipts. Physical bytes in
@@ -334,7 +406,7 @@ def refill_observation(boundary, machine, path, replay=None):
 def refill_controls(root):
     """Check the logical claims before testing the two replay file guards."""
     boundary = root / "boundary"
-    machine = audit.linked("refill", boundary / "observed/project")
+    machine = image_record("refill", boundary / "observed/project")
     raw = (root / "replay.json").read_bytes()
     with TemporaryDirectory(prefix="refill-data-") as tmp:
         replay, fresh = Path(tmp) / "replay.json", Path(tmp) / "fresh.json"
@@ -366,7 +438,7 @@ def push_observation(refill, machine, path, replay=None):
     inputs.update({key: machine[key] for key in ("start", "words")})
     packed(inputs, push=True)
     prior = (refill / "replay.json").read_bytes()
-    paths = audit.compact(machine["paths"])
+    paths = arm.encoded(machine["paths"])
     if replay is None:
         return json.loads(interpreter("push-archive", raw, prior, paths))
     return json.loads(interpreter("push-archive-fresh", raw, prior, paths, replay.read_bytes()))
@@ -375,22 +447,22 @@ def push_observation(refill, machine, path, replay=None):
 def push_controls(root):
     """Bind both independent image walks before changing the observations."""
     image = root / "refill/boundary/observed/project"
-    machine = audit.linked("refill", image)
-    symbols = (audit.HERE / "projection_inputs/push.json").read_bytes()
-    code = audit.run_checker("image", ["code"], [image.read_bytes(), symbols])
-    machine.update(json.loads(audit.run_checker(INPUTS, ["push"], [code])))
-    decoded = audit.linked("push", image)
+    machine = image_record("refill", image)
+    symbols = (HERE / "projection_inputs/push.json").read_bytes()
+    code = arm.run_checker("image", ["code"], [image.read_bytes(), symbols])
+    machine.update(json.loads(arm.run_checker(INPUTS, ["push"], [code])))
+    decoded = image_record("push", image)
     require(all(machine[k] == decoded[k] for k in ("start", "words")), "different push program")
     packed(machine, push=True)
     report = (root / "push.json").read_bytes()
     prior = (root / "refill/replay.json").read_bytes()
     interpreter("push-summary", report)
     interpreter("summary", prior)
-    edits = json.loads(interpreter("push-images", audit.compact(machine)))
+    edits = json.loads(interpreter("push-images", arm.encoded(machine)))
     for reason, changed in edits:
         reject(lambda: packed(changed, push=True), reason)
     counts = dict(comparisons=json.loads(interpreter("push-compare-controls", report, prior)),
-                  visits=json.loads(interpreter("push-visits", report, audit.compact(decoded["paths"]))),
+                  visits=json.loads(interpreter("push-visits", report, arm.encoded(decoded["paths"]))),
                   inputs=len(edits))
     require(counts == {"comparisons": 55, "inputs": 5, "visits": 286}, "incomplete push controls")
     return counts
@@ -448,7 +520,7 @@ def lifetime_observation(root, drops=None):
 
 
 def parent(stage, root):
-    earlier = audit.PLAN[stage]["parent"]
+    earlier = PLAN[stage]["parent"]
     return earlier, root / ("seeded" if earlier == "seed" else earlier)
 
 
@@ -459,19 +531,20 @@ def linked_image(stage, root):
 
 
 def extension(stage, previous, out, prior, image=None):
-    modules, machine = audit.generate(stage, image, previous)
+    modules, machine = generated(stage, image, previous)
     if stage in ("capture", "seed"):
-        inherited = set(audit.verify.inventory(previous / "proof"))
+        inherited = set(inventory(previous / "proof"))
         new = {n + "." + ext for n in modules for ext in ("lean", "olean", "log")}
         require(inherited.isdisjoint(new), "shadows a qualified module")
-        require(set(audit.verify.inventory(out)) == inherited | new | {stage + "-report.json"},
+        require(set(inventory(out)) == inherited | new | {stage + "-report.json"},
                 "driver proof inventory" if stage == "capture" else "generator proof inventory")
-    record = audit.report(previous, out, modules, machine, stage=stage)
+    record = proof_record(previous, out, modules, machine, stage=stage)
     compare(out / (stage + "-report.json"), record)
-    controls = audit.linked(stage, image, controls=True) if stage in audit.IMAGES else None
+    controls = image_record(stage, image, controls=True) if stage in IMAGES else None
     request = dict(prior=prior, expected=ARCHIVES[stage]["combined"], modules=record["modules"],
                    machine=machine, controls=controls)
-    current = json.loads(audit.native("coverage", stage, request))
+    current = json.loads(arm.run_checker("reconciliation/proof_series", ["coverage", stage],
+                                           [arm.encoded(request)]))
     if controls is not None:
         current["controls"] = controls
     return current, modules, machine
@@ -521,17 +594,22 @@ def check(root, rebuilt=None, observed=None, generator_report=None, replay=None,
     pending = []
     at, folder = stage, root
     while at != "stack":
-        count = room_archive.check_inventory(folder)
-        expect(at + " evidence", fingerprint(folder), ARCHIVES[at]["fingerprint"])
-        pending.append((at, folder, count))
+        info = json.loads(arm.run_checker("reconciliation/stack_checks", ["archive-identity", folder], ()))
+        expect(at + " evidence", info["fingerprint"], ARCHIVES[at]["fingerprint"])
+        pending.append((at, folder, info["files"]))
         at, folder = parent(at, folder)
-    old = stack_archive.check(folder, independent)
+    command = ["bash", HERE / "stack_archive.sh", "--archive", folder]
+    if independent:
+        command.append("--independent")
+    parent_result = subprocess.run(command, capture_output=True, env=dict(os.environ, PYTHON=sys.executable))
+    require(not parent_result.returncode, parent_result.stderr.decode().strip() or "invalid stack archive")
+    old = json.loads(parent_result.stdout)
     reports = {"refill": replay if stage == "refill" else generator_report,
                "push": replay, "bridge": compiled, "lifetime": drops}
     for at, folder, count in reversed(pending):
         _, previous = parent(at, folder)
         out = folder / "proof"
-        image = linked_image(at, folder) if at in ("boundary", *audit.IMAGES) else None
+        image = linked_image(at, folder) if at in ("boundary", *IMAGES) else None
         current, modules, machine = extension(at, previous, out, old["combined"], image)
         fresh = observed if at == stage else None
         result = dict(files=count, combined=ARCHIVES[at]["combined"], source=old["source"])
@@ -564,21 +642,22 @@ def check(root, rebuilt=None, observed=None, generator_report=None, replay=None,
                                         matched_sections=len(machine["sections"]))
             result.update(boundary=current, projection=old["projection"], study_cases=old["study"]["cases"],
                           object_sha256=old["study"]["object_sha256"])
-        elif at in audit.IMAGES:
+        elif at in IMAGES:
             linked(at, folder, previous, current, machine, reports[at])
             result = {**old, **result, at: current}
             if at == "refill":
                 del result["projection"]
         if image is not None and observed is not None:
-            other, details = audit.generate(at, observed / "project", previous)
+            other, details = generated(at, observed / "project", previous)
             require(other == modules and details == machine, "different fresh " + at + " image")
             if at != "boundary":
                 current["fresh_image_match"] = True
         if at == stage and rebuilt is not None:
             if at == "lifetime":
-                audit.separate_rebuild(folder, rebuilt)
+                require(not rebuilt.resolve().is_relative_to(folder.resolve()),
+                        "supply a trusted rebuild outside the archive")
             item = result if image is None else current
-            item["identical_rebuild_files"] = caller.compare_proofs(out, rebuilt)
+            item["identical_rebuild_files"] = compare_proofs(out, rebuilt)
         old = result
     return old
 

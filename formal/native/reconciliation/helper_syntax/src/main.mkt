@@ -25,6 +25,7 @@ use std::json_value::string;
 
 // Grammar 0 reads helper C with flattened labels. Grammar 1 preserves
 // structured execution C. Grammar 2 reads the corresponding Sail block.
+// Grammars 3 and 4 read Sail helper definitions and enable decisions.
 struct Cursor {
     grammar: u8,
     words: Vec<Vec<u8>>,
@@ -454,6 +455,41 @@ fn parse(p: &mut Cursor, mode: u8, minimum: u8, depth: usize)
         return array2(&name,&width);
     }
     if mode == STATEMENT {
+        if p.grammar >= 3 && equal(&token,b"return") {
+            expect(&mut p,b"return")?;
+            if !at(&p,0,b"(") { return None; }
+            let result_cell = parse(&mut p,EXPRESSION,1,depth-1)?;
+            return unary(b"return",&result_cell);
+        }
+        if p.grammar == 3 && equal(&token,b"(") &&
+           (at(&p,1,b"sail_shiftleft") || at(&p,1,b"sail_shiftright") ||
+            at(&p,1,b"sail_arith_shiftright")) {
+            let value = parse(&mut p,EXPRESSION,1,depth-1)?;
+            if !tag(&value,b"\"pair\"") { return None; }
+            return unary(b"return",&value);
+        }
+        if p.grammar == 4 && equal(&token,b"throw") {
+            expect(&mut p,b"throw")?;
+            expect(&mut p,b"(")?;
+            expect(&mut p,b"Error_Undefined")?;
+            expect(&mut p,b"(")?;
+            expect(&mut p,b")")?;
+            expect(&mut p,b")")?;
+            return copy(b"[\"undefined\"]");
+        }
+        if p.grammar == 4 && equal(&token,b"except") && at(&p,1,b".") {
+            expect(&mut p,b"except")?;
+            expect(&mut p,b".")?;
+            expect(&mut p,b"syndrome")?;
+            expect(&mut p,b"[")?;
+            let hi = parse(&mut p,EXPRESSION,1,depth-1)?;
+            expect(&mut p,b"..")?;
+            let lo = parse(&mut p,EXPRESSION,1,depth-1)?;
+            expect(&mut p,b"]")?;
+            expect(&mut p,b"=")?;
+            let value = parse(&mut p,EXPRESSION,1,depth-1)?;
+            return triple(b"patch",&hi,&lo,&value);
+        }
         if equal(&token,b"while") {
             expect(&mut p,b"while")?;
             let test = parse(&mut p,EXPRESSION,1,depth-1)?;
@@ -586,6 +622,10 @@ fn parse(p: &mut Cursor, mode: u8, minimum: u8, depth: usize)
         let width = part(&decl,1)?;
         expect(&mut p,b"=")?;
         let mut rhs = parse(&mut p,EXPRESSION,1,depth-1)?;
+        if p.grammar >= 3 {
+            if local { return triple(b"assign",&name,&rhs,b"true"); }
+            return triple(b"assign",&name,&rhs,b"false");
+        }
         if !equal(&width,b"null") && equal(&rhs,b"[\"var\",\"undefined\"]") {
             rhs = unary(b"undef",&width)?;
         }
@@ -612,11 +652,16 @@ fn parse(p: &mut Cursor, mode: u8, minimum: u8, depth: usize)
     if equal(&token,b"(") {
         expect(&mut p,b"(")?;
         if at(&p,0,b")") {
-            if p.grammar == 0 { x = atom(b"lit",b"0")?; }
+            if p.grammar == 0 || p.grammar >= 3 { x = atom(b"lit",b"0")?; }
             else { x = copy(b"[\"unit\"]")?; }
         }
         else {
             x = parse(&mut p,EXPRESSION,1,depth-1)?;
+            if p.grammar == 3 && at(&p,0,b",") {
+                expect(&mut p,b",")?;
+                let second = parse(&mut p,EXPRESSION,1,depth-1)?;
+                x = binary(b"pair",&x,&second)?;
+            }
             if p.grammar == 2 && at(&p,0,b":") {
                 expect(&mut p,b":")?;
                 let ty = ident(&mut p)?;
@@ -653,14 +698,14 @@ fn parse(p: &mut Cursor, mode: u8, minimum: u8, depth: usize)
         let term = parse(&mut p,EXPRESSION,level,depth-1)?;
         x = unary(b"not",&term)?;
     } else if equal(&token,b"&") {
-        if p.grammar == 2 { return None; }
+        if p.grammar >= 2 { return None; }
         x = address(&mut p)?;
     } else if p.grammar != 0 && equal(&token,b"-") {
         expect(&mut p,b"-")?;
         let term = parse(&mut p,EXPRESSION,22,depth-1)?;
         x = unary(b"neg",&term)?;
     } else if equal(&token,b"if") {
-        if p.grammar != 2 { return None; }
+        if p.grammar < 2 { return None; }
         expect(&mut p,b"if")?;
         let test = parse(&mut p,EXPRESSION,1,depth-1)?;
         expect(&mut p,b"then")?;
@@ -687,7 +732,7 @@ fn parse(p: &mut Cursor, mode: u8, minimum: u8, depth: usize)
         if p.grammar == 1 { return None; }
         expect(&mut p,b"[")?;
         let term = parse(&mut p,EXPRESSION,1,depth-1)?;
-        if p.grammar == 0 { x = term; }
+        if p.grammar == 0 || p.grammar >= 3 { x = term; }
         else if at(&p,0,b"with") {
             expect(&mut p,b"with")?;
             let pos = parse(&mut p,EXPRESSION,1,depth-1)?;
@@ -748,7 +793,7 @@ fn parse(p: &mut Cursor, mode: u8, minimum: u8, depth: usize)
                 x = binary(b"call",&name,&row)?;
             }
         } else {
-            if p.grammar == 0 && at(&p,0,b".") {
+            if (p.grammar == 0 || p.grammar >= 3) && at(&p,0,b".") {
                 expect(&mut p,b".")?;
                 let field = ident(&mut p)?;
                 let prefix = concat(&key,b".")?;
@@ -756,7 +801,7 @@ fn parse(p: &mut Cursor, mode: u8, minimum: u8, depth: usize)
             }
             x = atom(b"var",&key)?;
         }
-        if p.grammar == 0 && !set && at(&p,0,b"[") {
+        if (p.grammar == 0 || p.grammar >= 3) && !set && at(&p,0,b"[") {
             expect(&mut p,b"[")?;
             let high = parse(&mut p,EXPRESSION,1,depth-1)?;
             let mut low = copy(&high)?;
@@ -769,7 +814,7 @@ fn parse(p: &mut Cursor, mode: u8, minimum: u8, depth: usize)
             x = slice;
         }
     }
-    if p.grammar != 0 {
+    if p.grammar == 1 || p.grammar == 2 {
         let mut fuel = p.words.len();
         while fuel > 0
             decreases fuel
@@ -1100,9 +1145,85 @@ fn arguments(p: &mut Cursor) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
+// The A32 effect reader consumes program counters, including a jump
+// across the false arm even if that arm is empty. Keep match and tuple
+// bodies nested, as they are operands of a single instruction.
+fn flat_sail(code: &mut Code, body: &[u8], depth: usize) -> Option<()> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let rows = std::json_value::array_offsets(&body,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = std::json_value::encoded(&body,rows[i])?;
+        if tag(&row,b"\"if\"") {
+            let cond = part(&row,1)?;
+            let yes = part(&row,2)?;
+            let no = part(&row,3)?;
+            let test = emit(&mut code,vec_new())?;
+            flat_sail(&mut code,&yes,depth-1)?;
+            let exit = emit(&mut code,vec_new())?;
+            let other = digits(code.length as u64)?;
+            flat_sail(&mut code,&no,depth-1)?;
+            if test >= code.rows.len() { return None; }
+            code.rows[test] = binary(b"test",&cond,&other)?;
+            if exit >= code.rows.len() { return None; }
+            code.rows[exit] = jump(code.length)?;
+        } else { emit(&mut code,row)?; }
+    }
+    Some(())
+}
+
+fn sail_definition(raw: &[u8], enable: bool, flat: bool) -> Option<Vec<u8>> uses alloc {
+    let words = lexer::helper(&raw,enable)?;
+    let mut p = Cursor { words:words, pos:0, grammar:if enable { 4u8 } else { 3u8 } };
+    expect(&mut p,b"function")?;
+    let key = ident(&mut p)?;
+    if enable && equal(&key,b"HaveEL") && !equal(&raw,b"function HaveEL(el) = true") {
+        return None;
+    }
+    let name = encode(&key)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&name);
+    put(&mut out,b",[");
+    let multiple = at(&p,0,b"(");
+    if multiple { expect(&mut p,b"(")?; }
+    if !multiple || !at(&p,0,b")") {
+        let mut fuel = p.words.len();
+        while fuel > 0
+            decreases fuel
+        {
+            fuel -= 1;
+            let arg = ident(&mut p)?;
+            let text = encode(&arg)?;
+            put(&mut out,&text);
+            if !multiple || !at(&p,0,b",") { break; }
+            expect(&mut p,b",")?;
+            put(&mut out,b",");
+        }
+    }
+    if multiple { expect(&mut p,b")")?; }
+    expect(&mut p,b"=")?;
+    let body = parse(&mut p,BLOCK,1,256)?;
+    if p.pos != p.words.len() { return None; }
+    put(&mut out,b"],");
+    if flat {
+        let mut code = Code { rows:vec_new(), length:0, labels:pool(), targets:vec_new() };
+        flat_sail(&mut code,&body,128)?;
+        let instructions = resolve(&code)?;
+        put(&mut out,&instructions);
+    } else { put(&mut out,&body); }
+    put(&mut out,b"]");
+    finish(out)
+}
+
 fn run() -> Option<Vec<u8>> uses alloc,env,fs {
     let key = read_argument(1,1048576)?;
     let raw = read_argument(2,16777216)?;
+    if equal(&key,b":helper-s") || equal(&key,b":enable-s") || equal(&key,b":flat-s") {
+        return sail_definition(&raw,equal(&key,b":enable-s"),equal(&key,b":flat-s"));
+    }
     if equal(&key,b":effect-s") {
         let source = execution(&raw,true)?;
         let mut sail = Cursor { words: source, pos: 0, grammar: 2 };

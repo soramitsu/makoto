@@ -1,0 +1,391 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_object::checked;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::ordered_object;
+use std::json_members::overlay;
+use std::sha256::hex;
+
+fn path(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&file) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&dir,&file)?;
+    match std::file_snapshot::read(&p,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn write(dir: &[u8], file: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let p = path(&dir,&file)?;
+    match std::fs::write_new(&p,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn document(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&dir,&file)?;
+    checked(&data)
+}
+
+fn catalog(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    document(&root,b"proof_series/derivations.json")
+}
+
+// The archive contributes a manifest and an immutable image snapshot.
+// Never resolve tools, sources or compiled modules from the bundle.
+fn snapshot(root: &[u8], bundle: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let plan = catalog(&root)?;
+    let expected = string(&plan,field(&plan,field(&plan,0,b"manifests"),b"delta-run"))?;
+    let manifest = read(&bundle,b"delta-run/manifest.json")?;
+    let digest = hex(&manifest);
+    if !equal(&digest,&expected) { eprint_bytes(b"changed delta-run manifest\n"); return None; }
+    let data = checked(&manifest)?;
+    let target = string(&data,field(&data,field(&data,0,b"files"),b"measure"))?;
+    let file = path(&bundle,b"delta-run/measure")?;
+    let image = match std::file_snapshot::read(&file,536870912) {
+        Ok(bytes) => bytes, Err(_) => { return None; },
+    };
+    let hash = hex(&image);
+    if !equal(&hash,&target) { eprint_bytes(b"different measured executable\n"); return None; }
+    Some(image)
+}
+
+fn address(code: &[u8], i: usize) -> Option<u64> {
+    unsigned(&code,item(&code,item(&code,0,i),0))
+}
+
+fn bytes(code: &[u8], i: usize, n: usize) -> Option<Vec<u8>> uses alloc {
+    let value = string(&code,item(&code,item(&code,0,i),1))?;
+    let raw = std::hex::decode(&value)?;
+    if raw.len() != n { return None; }
+    Some(raw)
+}
+
+fn location(n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"0x");
+    hexadecimal(&mut out,n,1);
+    finish(out)
+}
+
+// image code has already required four unique unpatched function extents.
+fn split(root: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let code = document(&work,b"code")?;
+    let rows = array_offsets(&code,0)?;
+    if rows.len() != 4 { return None; }
+    let closure = bytes(&code,0,1124)?;
+    let bridge = bytes(&code,1,308)?;
+    let body = bytes(&code,2,1416)?;
+    let plan = catalog(&root)?;
+    let expected = string(&plan,field(&plan,0,b"body"))?;
+    let hash = hex(&body);
+    if !equal(&hash,&expected) { eprint_bytes(b"different deferred batch\n"); return None; }
+    let mut out = writer();
+    for i in 0usize..4usize {
+        let pc = address(&code,i)?;
+        if pc%4 != 0 { return None; }
+        if i > 0 { put(&mut out,b" "); }
+        number(&mut out,pc);
+    }
+    put(&mut out,b"\n");
+    write(&work,b"closure",&closure)?;
+    write(&work,b"bridge",&bridge)?;
+    write(&work,b"body",&body)?;
+    finish(out)
+}
+
+fn closure(work: &[u8], adapter: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let code = document(&work,b"code")?;
+    let raw = bytes(&code,0,1124)?;
+    let bridge = bytes(&code,1,308)?;
+    let calls = document(&work,b"calls")?;
+    let schedule = array_offsets(&calls,0)?;
+    if schedule.len() != 16 || bridge.len() != 308 { return None; }
+    let first = location(address(&code,1)?)?;
+    let last = location(address(&code,2)?)?;
+    let start = string(&adapter,field(&adapter,0,b"start"))?;
+    let dest = string(&adapter,field(&adapter,0,b"target"))?;
+    let pin = string(&adapter,field(&adapter,0,b"sha256"))?;
+    let digest = hex(&bridge);
+    if !equal(&first,&start) || !equal(&last,&dest) || !equal(&pin,&digest)
+        || unsigned(&adapter,field(&adapter,0,b"instructions"))? != 77
+        || unsigned(&adapter,field(&adapter,0,b"frame_bytes"))? != 160 { return None; }
+    let adjacent = concat(&bridge[0..284],&bridge[288..308])?;
+    let surround = hex(&adjacent);
+    let body = hex(&raw);
+    let word = std::little_endian::load32(&bridge,284);
+    let bl = std::decimal::digits(word as u64)?;
+    let mut result_data: Vec<u8> = vec_new();
+    add_value(&mut result_data,b"start",&code,item(&code,item(&code,0,0),0))?;
+    add_value(&mut result_data,b"adapter",&code,item(&code,item(&code,0,1),0))?;
+    add_value(&mut result_data,b"batch",&code,item(&code,item(&code,0,2),0))?;
+    add_value(&mut result_data,b"panic",&code,item(&code,item(&code,0,3),0))?;
+    add(&mut result_data,b"calls",&calls,false)?;
+    add(&mut result_data,b"sha256",&body,true)?;
+    add(&mut result_data,b"adapter_sha256",&digest,true)?;
+    add(&mut result_data,b"surround",&surround,true)?;
+    add(&mut result_data,b"bl",&bl,false)?;
+    ordered_object(&result_data)
+}
+
+pub fn operand_hash(ops: &[u8]) -> Option<Vec<u8>> {
+    if ops.len() == 0 { return None; }
+    let rows = array_offsets(&ops,0)?;
+    if rows.len() != 354 { return None; }
+    let joined = std::json_array::join_strings(&ops,0,b"\n")?;
+    let names = concat(&joined,b"\n")?;
+    let hash = hex(&names);
+    if hash.len() != 64 { return None; }
+    std::bytes::copy(&hash)
+}
+
+fn listing(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let ops = document(&work,b"ops")?;
+    let hash = operand_hash(&ops)?;
+    if !equal(&hash,b"00f1ce4720848787880eae36f034225c54f7974ba5ee36d848ede6d28a7a174f") {
+        eprint_bytes(b"changed deferred LLVM operands\n");
+        return None;
+    }
+    Some(ops)
+}
+
+fn contents(root: &[u8], stage: &[u8], generated: &[u8], meta: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let plan = catalog(&root)?;
+    let modules = encoded(&plan,field(&plan,0,&stage))?;
+    let files = std::lean_project::collect(&root,&modules,&generated,16777216)?;
+    std::template::render_two(b"[@0@,@1@]",&files,&meta)
+}
+
+fn plan(root: &[u8], work: &[u8], adapter: &[u8], details: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let edits = document(&work,b"gap")?;
+    if unsigned(&edits,item(&edits,0,0))? != 17 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"guard",&adapter,field(&adapter,0,b"expression"))?;
+    add_value(&mut fields,b"calls",&details,field(&details,0,b"calls"))?;
+    add_value(&mut fields,b"gap",&edits,item(&edits,0,1))?;
+    let doc = ordered_object(&fields)?;
+    let template = read(&root,b"DeferredPlan.lean.in")?;
+    code::plan(&doc,&template)
+}
+
+fn machine_plan(adapter: &[u8], details: &[u8], controls: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let checks = std::json_order::sorted_ascii(&controls)?;
+    if !equal(&checks,b"{\"wrapper_binding_mutations\":3,\"wrapper_bit_mutations\":2464}") { return None; }
+    let tests = overlay(&checks,b"{\"caller\":17,\"gap\":1}")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"closure",&details,false)?;
+    add(&mut fields,b"adapter",&adapter,false)?;
+    add(&mut fields,b"controls",&tests,false)?;
+    ordered_object(&fields)
+}
+
+fn batch(root: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let body = read(&work,b"body")?;
+    let ops = listing(&work)?;
+    let raw = read(&work,b"listing")?;
+    let log = std::byte_fields::normalize_newlines(&raw)?;
+    let template = read(&root,b"DeferredCode.lean.in")?;
+    let projected = code::project(&body,&ops,&log,&template)?;
+    let machine = field(&projected,0,b"machine");
+    let hash = string(&projected,field(&projected,machine,b"body_sha256"))?;
+    let catalog_data = catalog(&root)?;
+    let pin = string(&catalog_data,field(&catalog_data,0,b"body"))?;
+    let changes = array_offsets(&projected,field(&projected,machine,b"changes"))?;
+    let invalid = array_offsets(&projected,field(&projected,machine,b"invalid"))?;
+    if !equal(&hash,&pin) || changes.len() != 32 || invalid.len() != 23
+        || unsigned(&projected,field(&projected,machine,b"instructions"))? != 354
+        || unsigned(&projected,field(&projected,machine,b"branches"))? != 67
+        || unsigned(&projected,field(&projected,machine,b"constructors"))? != 37 { return None; }
+    let adapter = document(&work,b"adapter")?;
+    let details = closure(&work,&adapter)?;
+    let controls = document(&work,b"controls")?;
+    let schedule = plan(&root,&work,&adapter,&details)?;
+    let machine_data = machine_plan(&adapter,&details,&controls)?;
+    let mut more: Vec<u8> = vec_new();
+    add(&mut more,b"plan",&machine_data,false)?;
+    let extra = ordered_object(&more)?;
+    let earlier = encoded(&projected,machine)?;
+    let meta = overlay(&earlier,&extra)?;
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"DeferredCode",&projected,field(&projected,0,b"source"))?;
+    add(&mut fields,b"DeferredPlan",&schedule,true)?;
+    let generated = ordered_object(&fields)?;
+    contents(&root,b"deferred",&generated,&meta)
+}
+
+
+fn common(root: &[u8], details: &[u8], adapter: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = catalog(&root)?;
+    let modules = field(&data,0,b"caller");
+    let entry = field(&data,modules,b"AdapterCall");
+    let names = string(&data,item(&data,entry,1))?;
+    let lines = std::source_text::replace_all(&names,b" ",b"\n")?;
+    let prints = std::json_lines::strings(&lines)?;
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"guard",&adapter,field(&adapter,0,b"expression"))?;
+    add(&mut fields,b"prints",&prints,false)?;
+    let extra = ordered_object(&fields)?;
+    overlay(&details,&extra)
+}
+
+fn prepare(root: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let adapter = document(&work,b"adapter")?;
+    let details = closure(&work,&adapter)?;
+    let calls = array_offsets(&details,field(&details,0,b"calls"))?;
+    if calls.len() != 16 { return None; }
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let site = unsigned(&details,item(&details,calls[i],0))?;
+        if (site <= 33) != (i < 2) { return None; }
+    }
+    let edits = document(&work,b"edits")?;
+    let tests = item(&edits,0,1);
+    let widths = array_offsets(&edits,field(&edits,tests,b"movz_widths"))?;
+    let examples = field(&edits,tests,b"lean_edits");
+    let lean = array_offsets(&edits,examples)?;
+    if widths.len() != 42 || lean.len() != 27
+        || unsigned(&edits,field(&edits,tests,b"rejected"))? != 8950 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"alternate",&edits,item(&edits,0,0))?;
+    add_value(&mut fields,b"lean_edits",&edits,examples)?;
+    let extra = ordered_object(&fields)?;
+    let image = overlay(&details,&extra)?;
+    write(&work,b"altered",&image)?;
+    let mut meta: Vec<u8> = vec_new();
+    add(&mut meta,b"image",&details,false)?;
+    add_value(&mut meta,b"controls",&edits,tests)?;
+    let record = ordered_object(&meta)?;
+    write(&work,b"record",&record)?;
+    common(&root,&details,&adapter)
+}
+
+fn caller(root: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let generated = document(&work,b"common")?;
+    let image = read(&work,b"DeferredImage.lean")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"DeferredImage",&image,true)?;
+    let extra = ordered_object(&fields)?;
+    let replacements = overlay(&generated,&extra)?;
+    let meta = document(&work,b"record")?;
+    contents(&root,b"caller",&replacements,&meta)
+}
+
+fn stage(work: &[u8], output: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let packet = document(&work,b"result")?;
+    let names = encoded(&packet,item(&packet,0,0))?;
+    write(&work,b"sources",&names)?;
+    std::lean_project::stage(&output,&names)
+}
+
+fn metadata(work: &[u8], output: &[u8], is_caller: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let packet = document(&work,b"result")?;
+    let version = read(&work,b"version")?;
+    let lean = std::unicode::trim(&version)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"lean",&lean,true)?;
+    if is_caller {
+        let previous = document(&output,b"deferred-report.json")?;
+        add(&mut fields,b"prior",&previous,false)?;
+        add_value(&mut fields,b"caller",&packet,item(&packet,0,1))?;
+    } else {
+        // RoomComplete has a more specific dependency set than the
+        // proof-series reader's list of admissible Lean axioms.
+        let raw = read(&output,b"RoomComplete.log")?;
+        let text = std::byte_fields::normalize_newlines(&raw)?;
+        std::lean_reports::ordered_axioms(&text,b"NiuePay.Batch.validBatch",b"propext, Quot.sound",false)?;
+        let previous = document(&output,b"report.json")?;
+        add(&mut fields,b"prior",&previous,false)?;
+        add_value(&mut fields,b"machine",&packet,item(&packet,0,1))?;
+    }
+    ordered_object(&fields)
+}
+
+pub fn summary(doc: &[u8], is_caller: bool) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let modules = member_offsets(&doc,field(&doc,0,b"modules"))?;
+    if modules.len() != (if is_caller { 30usize } else { 17usize }) { return None; }
+    let mut count = 0u64;
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let names = array_offsets(&doc,field(&doc,modules[i].value,b"theorems"))?;
+        if names.len() > 65536 || count > 65536 { return None; }
+        count += names.len() as u64;
+    }
+    let mut out = writer();
+    if is_caller { put(&mut out,b"Caller modules "); }
+    else {
+        let machine = field(&doc,0,b"machine");
+        let n = unsigned(&doc,field(&doc,machine,b"instructions"))?;
+        put(&mut out,b"Linked instructions ");
+        number(&mut out,n);
+        put(&mut out,b"\nAdditional modules ");
+    }
+    number(&mut out,modules.len() as u64);
+    if is_caller { put(&mut out,b"\nCaller dependency reports "); }
+    else { put(&mut out,b"\nAdditional dependency reports "); }
+    number(&mut out,count);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+// Reuse the same report metadata for an offline archive. The original
+// tool version is part of the retained parent report, not the local PATH.
+fn offline(work: &[u8], out: &[u8], caller: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let prior = if caller { document(&out,b"deferred-report.json")? } else { document(&out,b"report.json")? };
+    let lean = string(&prior,field(&prior,0,b"lean"))?;
+    let packet = document(&work,b"result")?;
+    let names = encoded(&packet,item(&packet,0,0))?;
+    let details = encoded(&packet,item(&packet,0,1))?;
+    write(&work,b"version",&lean)?;
+    write(&work,b"sources",&names)?;
+    write(&work,b"details",&details)?;
+    metadata(&work,&out,caller)
+}
+
+pub fn command(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    if equal(&mode,b"audit-select") {
+        let root = path_argument(2)?;
+        let plan = read_argument(3,16777216)?;
+        let replacements = read_argument(4,16777216)?;
+        let mut tail = [0u8;1];
+        let check = os_arg(5,&mut tail);
+        if check != -2 { return None; }
+        return std::lean_project::collect(&root,&plan,&replacements,16777216);
+    }
+    let first = path_argument(2)?;
+    let second = path_argument(3)?;
+    let mut extra = [0u8;1];
+    let check = os_arg(4,&mut extra);
+    if check != -2 { return None; }
+    if equal(&mode,b"audit-image") { return snapshot(&first,&second); }
+    if equal(&mode,b"audit-parts") { return split(&first,&second); }
+    if equal(&mode,b"audit-deferred") { return batch(&first,&second); }
+    if equal(&mode,b"audit-prepare") { return prepare(&first,&second); }
+    if equal(&mode,b"audit-caller") { return caller(&first,&second); }
+    if equal(&mode,b"audit-offline") || equal(&mode,b"audit-offline-caller") {
+        return offline(&first,&second,equal(&mode,b"audit-offline-caller"));
+    }
+    if equal(&mode,b"audit-stage") { return stage(&first,&second); }
+    if equal(&mode,b"audit-meta") || equal(&mode,b"audit-caller-meta") {
+        return metadata(&first,&second,equal(&mode,b"audit-caller-meta"));
+    }
+    if equal(&mode,b"audit-summary") {
+        let report = document(&first,b"report")?;
+        return summary(&report,equal(&second,b"caller"));
+    }
+    None
+}

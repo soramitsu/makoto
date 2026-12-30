@@ -52,7 +52,7 @@ if [ -n "$index" ]; then
 else
     "$check" archive "$stage" "$archive" "$sources" "$tmp/core"
 fi
-"${PYTHON:-python3}" -IB "$here/composition.py" --control-observations "$tmp/image" "$tmp/core" "$stage"
+bash "$here/guard_inventory/replay.sh" controls "$tmp/image" "$tmp/core" "$stage"
 cmp "$tmp/image" "$image"
 cmp "$tmp/core" "$core"
 "$check" finish "$stage"

@@ -1,0 +1,391 @@
+// Check the complete inherited proof inventory against the trusted rebuild.
+// The suite's proof-series reader checks each module's own three files.
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::json_members::add_unsigned;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::file_args::path_argument;
+
+fn read(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match std::path::join(&dir,&file) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&path,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn doc(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&dir,&file)?;
+    std::json_object::checked(&data)
+}
+
+
+fn member(out: &mut Vec<u8>, key: &[u8], doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    add_value(&mut out,&key,&doc,field(&doc,pos,&key))
+}
+
+fn names(list: &mut Vec<u8>, sources: &[u8], earlier: &[u8]) -> Option<()> uses alloc,io {
+    let rows = member_offsets(&sources,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&sources,rows[i].key)?;
+        for j in 0usize..3usize {
+            let endings = b"[\".lean\",\".olean\",\".log\"]";
+            let suffix = string(&endings,std::json::item(&endings,0,j))?;
+            let filename = concat(&name,&suffix)?;
+            if field(&earlier,0,&filename) < earlier.len() {
+                eprint_bytes(b"caller shadows a batch module\n");
+                return None;
+            }
+            add(&mut list,&filename,b"true",false)?;
+        }
+    }
+    Some(())
+}
+
+fn inventory(work: &[u8], out: &[u8], prior: &[u8], caller: bool) -> Option<Vec<u8>> uses fs,alloc,io {
+    let files = std::file_manifest::tree(&out,65536,48,1073741824)?;
+    let sources = doc(&work,b"input/sources")?;
+    let mut fields: Vec<u8> = vec_new();
+    if caller {
+        let inherited = std::file_manifest::tree(&prior,65536,48,1073741824)?;
+        let rows = member_offsets(&inherited,0)?;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let name = string(&inherited,rows[i].key)?;
+            if !std::json_value::same_encoded(&inherited,rows[i].value,&files,field(&files,0,&name)) {
+                eprint_bytes(b"changed batch rebuild\n");
+                return None;
+            }
+            add(&mut fields,&name,b"true",false)?;
+        }
+        names(&mut fields,&sources,&inherited)?;
+        add(&mut fields,b"caller-report.json",b"true",false)?;
+    } else {
+        let typed = doc(&work,b"typed-sources")?;
+        names(&mut fields,&typed,b"{}")?;
+        names(&mut fields,&sources,b"{}")?;
+        add(&mut fields,b"report.json",b"true",false)?;
+        add(&mut fields,b"deferred-report.json",b"true",false)?;
+        add(&mut fields,b"deferred-llvm.txt",b"true",false)?;
+    }
+    let expected = object(&fields)?;
+    let required = std::json_members::sorted_keys(&expected)?;
+    let seen = std::json_members::sorted_keys(&files)?;
+    if !equal(&required,&seen) {
+        if caller { eprint_bytes(b"caller proof inventory\n"); }
+        else { eprint_bytes(b"unexpected proof inventory\n"); }
+        return None;
+    }
+    std::bytes::copy(b"ok")
+}
+
+fn counts(data: &[u8]) -> Option<[u64;2]> uses alloc {
+    let rows = member_offsets(&data,field(&data,0,b"modules"))?;
+    let mut total = 0u64;
+    if rows.len() == 0 || rows.len() > 65536 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let lines = array_offsets(&data,field(&data,rows[i].value,b"theorems"))?;
+        if lines.len() > 65536 || total > 65536 { return None; }
+        total += lines.len() as u64;
+    }
+    Some([rows.len() as u64,total])
+}
+
+fn linked(work: &[u8], report: &[u8], caller: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let local = counts(&report)?;
+    let mut fields: Vec<u8> = vec_new();
+    if caller {
+        let details = field(&report,0,b"caller");
+        let image = field(&report,details,b"image");
+        let checks = field(&report,details,b"controls");
+        let calls = array_offsets(&report,field(&report,image,b"calls"))?;
+        let widths = array_offsets(&report,field(&report,checks,b"movz_widths"))?;
+        add_unsigned(&mut fields,b"modules",local[0])?;
+        add_unsigned(&mut fields,b"reports",local[1])?;
+        add_unsigned(&mut fields,b"calls",calls.len() as u64)?;
+        add_unsigned(&mut fields,b"equivalent_widths",widths.len() as u64)?;
+        member(&mut fields,b"adapter_sha256",&report,image)?;
+        member(&mut fields,b"rejected",&report,checks)?;
+        add_value(&mut fields,b"closure_sha256",&report,field(&report,image,b"sha256"))?;
+    } else {
+        let prior = doc(&work,b"typed")?;
+        let base = counts(&prior)?;
+        if base[0] > 65536 || base[1] > 65536 || local[0] > 65536 || local[1] > 65536 { return None; }
+        let details = field(&report,0,b"machine");
+        let changed = array_offsets(&report,field(&report,details,b"changes"))?;
+        let invalid = array_offsets(&report,field(&report,details,b"invalid"))?;
+        add_unsigned(&mut fields,b"modules",base[0]+local[0])?;
+        add_unsigned(&mut fields,b"reports",base[1]+local[1])?;
+        add_unsigned(&mut fields,b"changed",changed.len() as u64)?;
+        add_unsigned(&mut fields,b"invalid",invalid.len() as u64)?;
+        member(&mut fields,b"core",&report,0)?;
+        member(&mut fields,b"body_sha256",&report,details)?;
+        member(&mut fields,b"instructions",&report,details)?;
+        member(&mut fields,b"branches",&report,details)?;
+    }
+    object(&fields)
+}
+
+// The benchmark rounds each pair before averaging the middle two. The
+// independent gate instead compares exact ratios. Compare gate and win
+// counts exactly and allow the original relative tolerance for display.
+fn close(a: &[u8], b: &[u8]) -> Option<()> {
+    let x = std::float_parse::parse(&a)?;
+    let y = std::float_parse::parse(&b)?;
+    if x >= 0x7ff0000000000000 || y >= 0x7ff0000000000000 { return None; }
+    let larger = if x >= y { x } else { y };
+    let smaller = if x >= y { y } else { x };
+    let difference = std::binary64::sub(larger,smaller)?;
+    let tolerance = std::float_parse::parse(b"1e-15")?;
+    let allowed = std::binary64::mul(larger,tolerance)?;
+    if difference > allowed { return None; }
+    Some(())
+}
+
+fn workload(common: &[u8], actual: usize, study: &[u8], expected: usize) -> Option<()> uses alloc,io {
+    let a = unsigned(&common,field(&common,actual,b"over_twice_cpu"))?;
+    let b = unsigned(&study,field(&study,expected,b"over_twice_cpu"))?;
+    if a != b { eprint_bytes(b"different delayed pairs\n"); return None; }
+    for i in 0usize..2usize {
+        let clock = if i == 0 { std::bytes::copy(b"wall")? } else { std::bytes::copy(b"cpu")? };
+        let first = field(&common,actual,&clock);
+        let second = field(&study,expected,&clock);
+        let left = std::json_members::select_fields(&common,first,b"[\"passed\",\"wins\"]")?;
+        let right = std::json_members::select_fields(&study,second,b"[\"passed\",\"wins\"]")?;
+        if !equal(&left,&right) { eprint_bytes(b"different gate and wins\n"); return None; }
+        let x = encoded(&common,field(&common,first,b"rust_over_makoto"))?;
+        let y = encoded(&study,field(&study,second,b"rust_over_makoto"))?;
+        if close(&x,&y) == None { eprint_bytes(b"different paired median\n"); return None; }
+    }
+    Some(())
+}
+
+fn clocks(study: &[u8], common: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if unsigned(&study,field(&study,0,b"new_pairs"))? != 3840 ||
+       unsigned(&study,field(&study,0,b"pairs_including_previous"))? != 18840 ||
+       unsigned(&common,field(&common,0,b"pairs"))? != 11520 { return None; }
+    let mut controls: Vec<u8> = vec_new();
+    for i in 0usize..2usize {
+        let key = if i == 0 { std::bytes::copy(b"delta")? } else { std::bytes::copy(b"difference")? };
+        let group = field(&common,field(&common,0,b"controls"),&key);
+        let cases = member_offsets(&common,field(&common,group,b"cases"))?;
+        let obs = field(&study,field(&study,0,b"cases"),&key);
+        if cases.len() != 16 { return None; }
+        for j in 0usize..cases.len() {
+            if j >= cases.len() { return None; }
+            let name = string(&common,cases[j].key)?;
+            workload(&common,field(&common,cases[j].value,b"chains"),&study,field(&study,obs,&name))?;
+        }
+        let mut total: Vec<u8> = vec_new();
+        for k in 0usize..2usize {
+            let clock = if k == 0 { std::bytes::copy(b"wall")? } else { std::bytes::copy(b"cpu")? };
+            add_value(&mut total,&clock,&common,field(&common,field(&common,group,&clock),b"passed_every_time"))?;
+        }
+        let counts = object(&total)?;
+        add(&mut controls,&key,&counts,false)?;
+    }
+    let passed = object(&controls)?;
+    let mut fields: Vec<u8> = vec_new();
+    member(&mut fields,b"controls",&study,0)?;
+    member(&mut fields,b"new_pairs",&study,0)?;
+    member(&mut fields,b"pairs_including_previous",&study,0)?;
+    member(&mut fields,b"load_range",&study,0)?;
+    add(&mut fields,b"passed_in_all_three",&passed,false)?;
+    object(&fields)
+}
+
+fn summary(work: &[u8], caller: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let prior = doc(&work,b"prior")?;
+    let report = doc(&work,b"report")?;
+    let study = doc(&work,b"timing")?;
+    let verified = linked(&work,&report,caller)?;
+    let mut fields: Vec<u8> = vec_new();
+    let raw_count = read(&work,b"files")?;
+    let files = std::decimal::canonical_u64(&raw_count)?;
+    add_unsigned(&mut fields,b"files",files)?;
+    member(&mut fields,b"source",&prior,0)?;
+    member(&mut fields,b"correctness",&prior,0)?;
+    if caller {
+        let common = doc(&work,b"common")?;
+        let timing = clocks(&study,&common)?;
+        let base = field(&prior,0,b"proof");
+        let modules = unsigned(&prior,field(&prior,base,b"modules"))?;
+        let reports = unsigned(&prior,field(&prior,base,b"reports"))?;
+        if modules > 61 || reports > 247 ||
+           unsigned(&verified,field(&verified,0,b"modules"))? != 61-modules ||
+           unsigned(&verified,field(&verified,0,b"reports"))? != 247-reports { return None; }
+        add_value(&mut fields,b"batch",&prior,base)?;
+        add_value(&mut fields,b"previous_pairs",&prior,field(&prior,0,b"pairs"))?;
+        add(&mut fields,b"caller",&verified,false)?;
+        add(&mut fields,b"combined",b"{\"modules\":61,\"reports\":247}",false)?;
+        add(&mut fields,b"timing",&timing,false)?;
+        let fresh = read(&work,b"fresh")?;
+        if fresh.len() > 0 {
+            let n = std::decimal::canonical_u64(&fresh)?;
+            add_unsigned(&mut fields,b"identical_rebuild_files",n)?;
+        }
+    } else {
+        add(&mut fields,b"proof",&verified,false)?;
+        member(&mut fields,b"pairs",&study,0)?;
+        member(&mut fields,b"changes",&study,0)?;
+    }
+    let packet = object(&fields)?;
+    let pretty = std::json_text::indented(&packet,2)?;
+    concat(&pretty,b"\n")
+}
+
+// Write all emitted mutations below a private directory. The runner
+// supplies each one to the unmodified production reader.
+fn save(work: &[u8], group: &[u8], i: usize, value: &[u8]) -> Option<()> uses alloc,fs {
+    let n = std::decimal::digits(i as u64)?;
+    let file = concat(&group,&n)?;
+    let p = match std::path::join(&work,&file) { Ok(path) => path, Err(_) => { return None; }, };
+    match std::fs::write_new(&p,&value) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn mutations(labels: &mut Writer, work: &[u8], data: &[u8], key: &[u8], n: usize, caller: bool)
+    -> Option<()> uses alloc,fs
+{
+    let rows = array_offsets(&data,field(&data,0,&key))?;
+    if rows.len() != n { return None; }
+    let reason_key = if caller && equal(&key,b"proof") {
+        std::bytes::copy(b"proof-file")?
+    } else { concat(&key,b"-reason")? };
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&data,rows[i])?;
+        if row.len() != 3 { return None; }
+        let value = string(&data,row[2])?;
+        save(&work,&key,i,&value)?;
+        let text = string(&data,if caller { row[0] } else { row[1] })?;
+        if text.len() == 0 { return None; }
+        save(&work,&reason_key,i,&text)?;
+        if i != 0 || (!equal(&key,b"listings") && !(caller && equal(&key,b"proof"))) { put(&mut labels,b","); }
+        std::byte_writer::put_json(&mut labels,&data,if caller { row[1] } else { row[0] })?;
+    }
+    Some(())
+}
+
+fn prepare(work: &[u8], caller: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let edits = doc(&work,b"edits")?;
+    let mut labels = std::byte_writer::writer();
+    put(&mut labels,b"[");
+    if caller {
+        mutations(&mut labels,&work,&edits,b"proof",8,true)?;
+        put(&mut labels,b",\"object\",\"rebuild object\",\"batch\",\"inventory\",\"schedule\"");
+        mutations(&mut labels,&work,&edits,b"clocks",4,true)?;
+        let meta = doc(&work,b"meta")?;
+        let schedule = encoded(&edits,field(&edits,0,b"schedule"))?;
+        let edited = std::json_edit::replace_value(&meta,field(&meta,0,b"caller"),&schedule)?;
+        save(&work,b"meta",1,&edited)?;
+        let tie = encoded(&edits,field(&edits,0,b"tie"))?;
+        save(&work,b"tie",0,&tie)?;
+    } else {
+        let llvm = doc(&work,b"llvm")?;
+        let words = array_offsets(&llvm,field(&llvm,0,b"words"))?;
+        if words.len() != 354 { return None; }
+        for i in 0usize..words.len() {
+            if i >= words.len() { return None; }
+            let data = string(&llvm,words[i])?;
+            let raw = std::hex::decode(&data)?;
+            if raw.len() != 1416 { return None; }
+            save(&work,b"word",i,&raw)?;
+        }
+        mutations(&mut labels,&work,&llvm,b"listings",4,false)?;
+        mutations(&mut labels,&work,&llvm,b"operands",3,false)?;
+        mutations(&mut labels,&work,&edits,b"proof",3,false)?;
+        put(&mut labels,b",\"object\"");
+        mutations(&mut labels,&work,&edits,b"clocks",2,false)?;
+    }
+    put(&mut labels,b"]");
+    std::byte_writer::finish(labels)
+}
+
+// Match the benchmark's uniqueness check on all 120 pairs. The labels
+// and seeds are deliberately excluded from the key.
+fn trials(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let mut seen = std::byte_pool::pool();
+    for i in 0usize..2usize {
+        let data = if i == 0 { doc(&work,b"baseline")? } else { doc(&work,b"observed")? };
+        let groups = array_offsets(&data,0)?;
+        if groups.len() == 0 { return None; }
+        for j in 0usize..groups.len() {
+            if j >= groups.len() { return None; }
+            let pos = std::json::item(&data,groups[j],2);
+            let pairs = array_offsets(&data,pos)?;
+            let block = encoded(&data,pos)?;
+            let before = std::byte_pool::size(&seen);
+            let id = std::byte_pool::intern(&mut seen,&block)?;
+            if pairs.len() != 120 || id < before {
+                eprint_bytes(b"incomplete or repeated clocks\n");
+                return None;
+            }
+        }
+    }
+    std::bytes::copy(b"ok")
+}
+
+fn controls(work: &[u8], caller: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let edits = doc(&work,b"labels")?;
+    let labels = array_offsets(&edits,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    if caller {
+        if labels.len() != 17 { return None; }
+        let tied = doc(&work,b"tie")?;
+        let wall = field(&tied,0,b"wall");
+        let cpu = field(&tied,0,b"cpu");
+        let ratio = encoded(&tied,field(&tied,wall,b"rust_over_makoto"))?;
+        let value = std::float_parse::parse(&ratio)?;
+        if value <= 0x3ff0000000000000 || value >= 0x7ff0000000000000 ||
+           std::json_value::boolean(&tied,field(&tied,wall,b"passed"))? ||
+           std::json_value::boolean(&tied,field(&tied,cpu,b"passed"))? { return None; }
+        let prefix = doc(&work,b"prefix")?;
+        let details = doc(&work,b"input/details")?;
+        let checks = field(&details,0,b"controls");
+        let widths = array_offsets(&details,field(&details,checks,b"movz_widths"))?;
+        let lean = array_offsets(&details,field(&details,checks,b"lean_edits"))?;
+        add(&mut fields,b"reader_changes",&edits,false)?;
+        add(&mut fields,b"timing_changes",&prefix,false)?;
+        add_value(&mut fields,b"rejected_bits",&details,field(&details,checks,b"rejected"))?;
+        add_unsigned(&mut fields,b"equivalent_bits",widths.len() as u64)?;
+        add_unsigned(&mut fields,b"lean_instruction_edits",lean.len() as u64)?;
+    } else {
+        if labels.len() != 13 { return None; }
+        add_unsigned(&mut fields,b"word_edits",354)?;
+        add(&mut fields,b"other_edits",&edits,false)?;
+        add_unsigned(&mut fields,b"total",367)?;
+    }
+    let packet = std::json_members::ordered_object(&fields)?;
+    let pretty = std::json_text::indented(&packet,2)?;
+    concat(&pretty,b"\n")
+}
+
+pub fn run(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    let work = path_argument(2)?;
+    if equal(&mode,b"offline-trials") { return trials(&work); }
+    if equal(&mode,b"offline-edits") || equal(&mode,b"offline-caller-edits") {
+        return prepare(&work,equal(&mode,b"offline-caller-edits"));
+    }
+    if equal(&mode,b"offline-controls") || equal(&mode,b"offline-caller-controls") {
+        return controls(&work,equal(&mode,b"offline-caller-controls"));
+    }
+    if equal(&mode,b"offline-summary") || equal(&mode,b"offline-caller-summary") {
+        return summary(&work,equal(&mode,b"offline-caller-summary"));
+    }
+    if equal(&mode,b"offline-inventory") || equal(&mode,b"offline-caller-inventory") {
+        let out = path_argument(3)?;
+        let prior = path_argument(4)?;
+        return inventory(&work,&out,&prior,equal(&mode,b"offline-caller-inventory"));
+    }
+    None
+}

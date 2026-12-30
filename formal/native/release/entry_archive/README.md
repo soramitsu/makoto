@@ -5,12 +5,22 @@ linked image, signed Core and upstream proof files. The assignment
 check also binds both theorem endpoints to their compiled sources and
 compares the prepared frame proof with the current Lean template.
 
-The [Lean host](../frame_success_imports.py) replays the reflected SAT
-proofs, loads each import closure and asks the checker to merge their
-identities in search order. A shared module must have identical source
-and object hashes. The host copies the first matching files, compiles
-the theorem and controls, and compares the objects Lean actually
-resolved with the checker’s selection from the verified inputs.
+The [driver](compose.sh) checks the original and downstream search paths
+through the [module reader](../module_identity/resolve.sh). The checker
+binds the exact receipt bytes, checks the frame theorem, and verifies
+that every module containing a reflected assertion has its recorded
+DIMACS and LRAT files. [Frame qualification](../frame_success_imports.sh)
+rebuilds each module in the signed closure. The [publication checks](src/publication.mkt)
+compare the regenerated Lean sources and the frame inputs with the
+archived receipts. For each reflected assertion, Lean regenerates the
+DIMACS input and replays the retained LRAT proof. The independent RUP
+checker reads the regenerated problem and proof as well.
+
+The [import driver](imports.sh) uses
+the checker's ordered module selection to copy verified objects and
+their sources. It compiles the theorem and controls, then checks
+the actual transitive imports and rejects a substituted object before
+publishing the new receipt.
 
 Run the local receipt and import controls with a Kamotsu built from
 this checkout.

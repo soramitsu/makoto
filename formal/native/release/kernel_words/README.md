@@ -18,9 +18,13 @@ The variable-offset comparison imports the archived compiled module from the sam
 The [native audit](src/audit.mkt) binds the receipt to the release pins and
 the archived source and object hashes. It orders the affected importers,
 selects the five replacement proofs and checks both axiom inventories.
-The [observer](../encoder/engines.py) gathers the live Lean dependency
-graph, runs Lean and leanchecker on the affected declarations and replays
-the two dependent SAT obligations. The resulting `kernel-words.json`
+The [project driver](project.sh) calls the independent symbolic interpreter
+for the original and changed stores. Makoto extracts the instruction range,
+edits the register and reconstructs both Lean sources. The [closure driver](replay.sh)
+asks the [module reader](../module_identity/README.md) for its live import
+graph and file identities, runs Lean and leanchecker on the scheduled
+declarations and replays the two dependent SAT obligations.
+The resulting `kernel-words.json`
 records the replacement names, removed axioms, retained assumptions and
 source and object digests.
 

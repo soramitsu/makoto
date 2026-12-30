@@ -1,0 +1,296 @@
+// Compose the ordered source clauses with the inner and terminal programs.
+// The row hints are untrusted. Lean's covered theorem checks each one.
+use std::byte_fields::identifier;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::source_text::replace_unique;
+
+struct Proof {
+    seen: Pool,
+    parts: Vec<Writer>,
+    covers: Writer,
+    cases: Writer,
+    next: usize,
+}
+
+fn insert(p: &mut Pool, key: &[u8]) -> Option<()> uses alloc {
+    let i = size(&p);
+    let pos = intern(&mut p, &key)?;
+    if pos != i { return None; }
+    Some(())
+}
+
+// The IT marker must follow the quoted name on the same generated line.
+// Multiple records can share one line. Resume after each marker.
+fn scan(p: &mut Pool, text: &[u8], prefix: &[u8], suffix: &[u8], it: bool)
+    -> Option<()> uses alloc
+{
+    if prefix.len() == 0 { return None; }
+    let mut cursor = 0usize;
+    while cursor < text.len()
+        decreases text.len() - cursor
+    {
+        let at = find(&text, &prefix, cursor);
+        if at >= text.len() { break; }
+        if at < cursor || prefix.len() > text.len() - at { return None; }
+        let start = at + prefix.len();
+        cursor = start;
+        if start >= text.len() || !starts_with(&text[start..text.len()], b"zdecode_") { continue; }
+        let key = identifier(&text, start)?;
+        let end = key.end;
+        if start >= end || end > text.len() { return None; }
+        if end - start <= 8 || !starts_with(&text[end..text.len()], &suffix) { continue; }
+        if suffix.len() > text.len() - end { return None; }
+        cursor = end + suffix.len();
+        if it {
+            let lf = find(&text, b"\n", cursor);
+            if lf < cursor || lf > text.len() { return None; }
+            let hit = find(&text[0..lf], b",.it,", cursor);
+            if hit >= lf || hit >= text.len() {
+                if lf <= start { return None; }
+                cursor = lf;
+                continue;
+            }
+            if hit < end || text.len() - hit < 5 { return None; }
+            cursor = hit + 5;
+        }
+        insert(&mut p, &text[start..end])?;
+    }
+    Some(())
+}
+
+fn names(dec: &Pool, deps: &Pool, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if size(&dec) != 3939 || size(&deps) != 24 { return None; }
+    let mut pages = writer();
+    for i in 0usize..62 {
+        if i > 0 { put(&mut pages, b","); }
+        put(&mut pages, b"InnerJoin.p");
+        number(&mut pages, (i * 64) as u64);
+    }
+    let mut leaves = writer();
+    put(&mut leaves, b"[");
+    for i in 3909usize..3939 {
+        if i > 3909 { put(&mut leaves, b", "); }
+        let key = entry(&dec, i)?;
+        let quoted = encode(&key)?;
+        put(&mut leaves, &quoted);
+    }
+    put(&mut leaves, b"]");
+    let mut it = writer();
+    put(&mut it, b"[");
+    let ids = ordered(&deps)?;
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        if i > 0 { put(&mut it, b", "); }
+        let key = entry(&deps, ids[i])?;
+        let quoted = encode(&key)?;
+        put(&mut it, &quoted);
+    }
+    put(&mut it, b"]");
+    let blocks = finish(pages)?;
+    let listed = finish(leaves)?;
+    let preconditions = finish(it)?;
+    let a = replace_unique(&template, b"@BLOCKS@", &blocks)?;
+    let b = replace_unique(&a, b"@IT@", &preconditions)?;
+    replace_unique(&b, b"@LEAVES@", &listed)
+}
+
+fn title(out: &mut Writer, name: &[u8], thumb: bool) uses alloc {
+    put(&mut out, b"theorem cover");
+    put(&mut out, &name);
+    put(&mut out, b" : Covers ");
+    if thumb { put(&mut out, b"true"); }
+    else { put(&mut out, b"false"); }
+    put(&mut out, b" source");
+    put(&mut out, &name);
+    put(&mut out, b" :=");
+}
+
+fn audit(out: &mut Writer, name: &[u8]) uses alloc {
+    put(&mut out, b"\n#print axioms cover");
+    put(&mut out, &name);
+    put(&mut out, b"\n");
+}
+
+// Positions in the last, partial block are inner entries. The terminal
+// program starts at the next block and preserves its own source order.
+fn hints(data: &[u8], rows: &[usize], dec: &Pool, seen: &mut Pool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut refs = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&data, field(&data, rows[i], b"target"))?;
+        let pos = locate(&dec, &key)?;
+        insert(&mut seen, &key)?;
+        if i > 0 { put(&mut refs, b","); }
+        put(&mut refs, b"(");
+        if pos < 3909 {
+            number(&mut refs, (pos / 64) as u64);
+            put(&mut refs, b",");
+            number(&mut refs, (pos % 64) as u64);
+        } else {
+            put(&mut refs, b"62,");
+            number(&mut refs, (pos - 3909) as u64);
+        }
+        put(&mut refs, b")");
+    }
+    finish(refs)
+}
+
+fn theorem(out: &mut Writer, name: &[u8], thumb: bool, refs: &[u8]) uses alloc {
+    title(&mut out, &name, thumb);
+    put(&mut out, b"\n  covered _ _ [");
+    put(&mut out, &refs);
+    put(&mut out, b"] (by decide +kernel)");
+    audit(&mut out, &name);
+}
+
+fn part(book: &mut Proof, name: &[u8], thumb: bool, refs: &[u8]) -> Option<()> uses alloc {
+    let k = book.next;
+    if k >= book.parts.len() || k >= 12 { return None; }
+    theorem(&mut book.parts[k], &name, thumb, &refs);
+    book.next = (k + 1) % 12;
+    Some(())
+}
+
+fn group(book: &mut Proof, dec: &Pool, data: &[u8], name: &[u8], rows: &[usize])
+    -> Option<()> uses alloc
+{
+    let id = identifier(&name, 0)?;
+    if id.start != 0 || id.end != name.len() || rows.len() > 3939 { return None; }
+    let thumb = equal(&name, b"T16");
+    title(&mut book.covers, &name, thumb);
+    put(&mut book.covers, b" ");
+    // Even the empty group has a Part0. Nonempty groups use a left fold
+    // over 128-row chunks, as in DispatchProgram's append expressions.
+    let mut n = 1usize;
+    if rows.len() > 0 { n = (rows.len() + 127) / 128; }
+    if n > 31 { return None; }
+    for i in 1usize..n { put(&mut book.covers, b"combine ("); }
+    for i in 0usize..n {
+        if i >= 31 { return None; }
+        let lo = 128 * i;
+        let mut hi = lo + 128;
+        if hi > rows.len() { hi = rows.len(); }
+        if lo > hi || hi > rows.len() { return None; }
+        let refs = hints(&data, &rows[lo..hi], &dec, &mut book.seen)?;
+        let mut label = writer();
+        put(&mut label, &name);
+        put(&mut label, b"Part");
+        number(&mut label, i as u64);
+        let token = finish(label)?;
+        part(&mut book, &token, thumb, &refs)?;
+        if i > 0 { put(&mut book.covers, b") "); }
+        put(&mut book.covers, b"cover");
+        put(&mut book.covers, &token);
+    }
+    audit(&mut book.covers, &name);
+    put(&mut book.cases, b"  by_cases h : g = \"");
+    put(&mut book.cases, &name);
+    put(&mut book.cases, b"\"\n  \xc2\xb7 rw [if_pos h] at hit\n    subst g\n    exact traced cover");
+    put(&mut book.cases, &name);
+    put(&mut book.cases, b" hit\n  rw [if_neg h] at hit\n  clear h\n");
+    Some(())
+}
+
+fn tables(data: &[u8], dec: &Pool) -> Option<Proof> uses alloc {
+    let mut book = Proof { seen: pool(), parts: vec_new(), covers: writer(),
+                           cases: writer(), next: 0 };
+    for i in 0usize..12 {
+        let ok = vec_try_reserve(&mut book.parts, 1);
+        if !ok { return None; }
+        vec_push(&mut book.parts, writer());
+    }
+    let mut labels = pool();
+    let groups = member_offsets(&data, 0)?;
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let name = string(&data, groups[i].key)?;
+        insert(&mut labels, &name)?;
+        let rows = array_offsets(&data, groups[i].value)?;
+        group(&mut book, &dec, &data, &name, &rows)?;
+    }
+    if size(&book.seen) != size(&dec) { return None; }
+    Some(book)
+}
+
+fn modules(book: &mut Proof, index: &[u8], chunk: &[u8], template: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let covers = take(&mut book.covers)?;
+    let cases = take(&mut book.cases)?;
+    let a = replace_unique(&template, b"@COVERS@", &covers)?;
+    let expanded = replace_unique(&a, b"@CASES@", &cases)?;
+    let mut out = writer();
+    put(&mut out, b"{");
+    for i in 0usize..12 {
+        if i >= book.parts.len() { return None; }
+        let parts = take(&mut book.parts[i])?;
+        let source = replace_unique(&chunk, b"@PARTS@", &parts)?;
+        let text = encode(&source)?;
+        put(&mut out, b"\"SemanticsDecodeChunk");
+        number(&mut out, i as u64);
+        put(&mut out, b"\":");
+        put(&mut out, &text);
+        put(&mut out, b",");
+    }
+    let names_text = encode(&index)?;
+    put(&mut out, b"\"SemanticsDecodeNames\":");
+    put(&mut out, &names_text);
+    let table_text = encode(&expanded)?;
+    put(&mut out, b",\"SemanticsDecodeTables\":");
+    put(&mut out, &table_text);
+    put(&mut out, b"}\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let raw = read_argument(1, 16*1024*1024)?;
+    let data = compact(&raw)?;
+    let inner = read_argument(2, 16*1024*1024)?;
+    let terminal = read_argument(3, 1024*1024)?;
+    let mut dec = pool();
+    scan(&mut dec, &inner, b"\xe2\x9f\xa8\"", b"\",\"zexecute_", false)?;
+    if size(&dec) != 3909 { return None; }
+    scan(&mut dec, &terminal, b"if fn = \"", b"\" then some", false)?;
+    let mut deps = pool();
+    for i in 4usize..7 {
+        let rows = read_argument(i, 64*1024*1024)?;
+        scan(&mut deps, &rows, b"\"", b"\"", true)?;
+    }
+    let heads = read_argument(7, 65536)?;
+    let chunk = read_argument(8, 65536)?;
+    let template = read_argument(9, 65536)?;
+    let index = names(&dec, &deps, &heads)?;
+    let mut book = tables(&data, &dec)?;
+    modules(&mut book, &index, &chunk, &template)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid decoder cover\n"); 1 },
+    }
+}

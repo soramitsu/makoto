@@ -9,6 +9,7 @@ import argparse
 from hashlib import sha256
 import json
 from math import isfinite
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,8 +17,7 @@ from tempfile import TemporaryDirectory
 
 import collected
 import order_gate
-import vector_control
-from path_evidence import read_regular
+from core_binding import checker_path, read_regular
 
 matched = collected.matched
 require = matched.require
@@ -73,6 +73,18 @@ def sanitize(evidence):
         return dict(matched=79832, source=BUILD.source, test_sha256=sha256(check).hexdigest())
 
 
+def rust_control(before, after, kind):
+    """Compare retained links without executing either image."""
+    driver = HERE.parents[3] / "formal/native/reconciliation/vector_control.sh"
+    tools = dict(os.environ, IMAGE=str(checker_path("image")),
+                 IMAGE_FIELDS=str(checker_path("reconciliation/image_fields")),
+                 VECTOR_CHECKS=str(checker_path("reconciliation/vector_checks")))
+    result = subprocess.run(["sh", driver, "--kind", kind, "--before", before, "--after", after],
+                            capture_output=True, env=tools)
+    require(result.returncode == 0, result.stderr.decode().strip() or "invalid Rust control")
+    return json.loads(result.stdout)
+
+
 def compare(evidence, study, *, prior_windows=None):
     """Recheck signed reference loops, both public entries and scalar targets."""
     source = kernel(evidence)
@@ -87,7 +99,7 @@ def compare(evidence, study, *, prior_windows=None):
             require(read_regular(root/kind/"kernel.c", 65536, "invalid grouped C") == source,
                     "different grouped source")
             require(matched.mixes.arm.frame_bytes(after) == 1088, "unexpected nested frames")
-            audit = vector_control.audit(before, after, kind)
+            audit = rust_control(before, after, kind)
             require(audit["after"]["image_sha256"] == build["images"][kind]
                     and audit["after"]["rust_sha256"] == BUILD.rust[kind],
                     "unbound Rust comparison")
@@ -184,4 +196,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

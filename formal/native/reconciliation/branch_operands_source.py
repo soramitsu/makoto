@@ -6,11 +6,11 @@ import z3 as z
 
 if __package__:
     from . import decode_bodies as bodies, execute_bodies
-    from . import sail_correspondence as sc
+    from . import isa_crosscheck, vector_sail
 else:
     import decode_bodies as bodies
     import execute_bodies
-    import sail_correspondence as sc
+    import isa_crosscheck, vector_sail
 
 check = bodies.check
 NAMES = {i: n for n, i in bodies.TARGETS.items() if 1 <= i <= 5}
@@ -18,10 +18,10 @@ NAMES = {i: n for n, i in bodies.TARGETS.items() if 1 <= i <= 5}
 
 def inputs(sail, snapshot, obs):
     raw = bodies.read(sail, 3 << 20, "no Sail source")
-    check(bodies.digest(raw) == sc.SAIL_SHA256, "not the declared instruction source")
+    check(bodies.digest(raw) == isa_crosscheck.SAIL_SHA256, "not the declared instruction source")
     text = raw.decode()
-    model = sc.hidden_dispatch.model(snapshot)
-    spans = sc.vector_hidden.boundaries(model)
+    model = vector_sail.model(snapshot)
+    spans = vector_sail.boundaries(model)
     pairs = {}
     for i, name in NAMES.items():
         pair = bodies.extract(text, model, spans, execute_bodies.symbol(name))
@@ -419,3 +419,88 @@ def controls(pairs, obs):
         else:
             raise ValueError("mutation survived: "+name)
     return "\n".join(lines), details, refused
+
+
+def _observer(mode, work):
+    """Report Z3 terms and the two independent interpreters' observations."""
+    import json
+    import os
+    from pathlib import Path
+
+    def load(name):
+        return json.loads((work/name).read_bytes())
+
+    def emit(name, value):
+        (work/name).write_bytes(bodies.canonical(value))
+
+    if mode == "--project":
+        args = load("options")
+        obs = load("observations")
+        pairs = inputs(Path(args["sail"]), Path(args["snapshot"]), obs)
+        rows, counts = observed(pairs, obs)
+        changed_rows, changed_sites, refused = controls(pairs, obs)
+        emit("generated", {"BranchOperandsObserved": rows, "BranchOperandsControls": changed_rows})
+        emit("metadata", dict(instrs64_sha256=isa_crosscheck.SAIL_SHA256,
+                              snapshot_sha256=vector_sail.SNAPSHOT, armv9_c_sha256=vector_sail.MODEL,
+                              z3=z.get_version_string(), per_side=counts,
+                              execution={name: obs["definitions"]["execution"][str(tag)]
+                                         for tag, name in NAMES.items()},
+                              coordinated_edits=changed_sites, projection_rejections=refused))
+        return
+
+    check(mode == "--observe-controls", "unknown symbolic observation")
+    def expression(node):
+        if not isinstance(node, list):
+            return node
+        op, *parts = node
+        args = list(map(expression, parts))
+        if op == "var":
+            return z.BitVec(*args)
+        if op == "bool":
+            return z.Bool(*args)
+        if op == "val":
+            return z.BitVecVal(*args)
+        left, right = args
+        if op == "bit":
+            return z.Extract(left, left, right) == 1
+        if op == "+":
+            return left + right
+        if op == "&":
+            return left & right
+        raise ValueError("unknown symbolic expression "+op)
+
+    def observe(test, *args):
+        try:
+            return True, str(test(*args))
+        except ValueError as error:
+            return False, str(error)
+
+    observations = []
+    for c, cases in load("expressions"):
+        paths = {}
+        for bits, calls, tests in cases:
+            paths[tuple(bits)] = ([tuple(map(expression, call)) for call in calls],
+                                  list(map(expression, tests)))
+        observations.append(observe(program, paths, c))
+    for tag, args, pairs in load("features"):
+        baseline = read_pair(tuple(pairs[0]), tag, tuple(args))[0]
+        for pair in pairs:
+            observations.append(observe(feature_check, tuple(pair), tag, tuple(args), baseline))
+
+    pins = live = None
+    if (work/"pins").exists():
+        pins = (work/"pins").read_text().splitlines()
+    if (work/"observations").exists():
+        obs = load("observations")
+        pairs = inputs(Path(os.environ["MAKOTO_TEST_SAIL_SOURCE"]),
+                       Path(os.environ["MAKOTO_TEST_SAIL_SNAPSHOT"]), obs)
+        _, counts = observed(pairs, obs)
+        live = counts["gcs_queries"], gcs_controls(pairs)
+    emit("transcript", [observations, pins, live])
+
+
+if __name__ == "__main__":
+    from pathlib import Path
+    import sys
+    check(len(sys.argv) == 3, "expected symbolic observation and directory")
+    _observer(sys.argv[1], Path(sys.argv[2]))

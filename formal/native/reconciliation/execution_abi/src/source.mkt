@@ -1,0 +1,251 @@
+use std::byte_fields::line;
+use std::byte_fields::identifier;
+use std::byte_fields::split_top_level;
+use std::byte_fields::trim_ascii;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::json::count;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_string::encode;
+use std::source_text::escape_identifier;
+
+struct Input {
+    declarations: Pool,
+    targets: Pool,
+    callers: Pool,
+    defs: Writer,
+    calls: Writer,
+    positions: Writer,
+    references: usize,
+    sites: usize,
+}
+
+fn unique(keys: &mut Pool, key: &[u8]) -> Option<usize> uses alloc {
+    let before = size(&keys);
+    let rank = intern(&mut keys,&key)?;
+    if rank != before { return None; }
+    Some(rank)
+}
+
+fn object_key(out: &mut Writer, key: &[u8], i: usize) -> Option<()> uses alloc {
+    let label = encode(&key)?;
+    if i > 0 { put(&mut out,b","); }
+    put(&mut out,&label);
+    put(&mut out,b":[");
+    Some(())
+}
+
+fn signatures(text: &[u8]) -> Option<std::byte_map::Map> uses alloc {
+    let mut vals = std::byte_map::empty();
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let row = line(&text,pos)?;
+        pos = row.next;
+        if !starts_with(&text[row.start..row.end],b"val execute_") { continue; }
+        if row.end-row.start <= 12 { return None; }
+        let id = identifier(&text,row.start+4)?;
+        if id.start != row.start+4 || id.end >= row.end || row.end-id.end <= 3 ||
+            !equal(&text[id.end..id.end+3],b" : ") { return None; }
+        let name = copy(&text[id.start..id.end])?;
+        let mut end = row.end;
+        let mut cursor = row.next;
+        while cursor < text.len() decreases text.len()-cursor {
+            let part = line(&text,cursor)?;
+            if part.end-part.start <= 2 || !starts_with(&text[part.start..part.end],b"  ") { break; }
+            end = part.end;
+            cursor = part.next;
+        }
+        if end <= id.end+3 || end > text.len() || std::byte_map::contains(&vals,&name) { return None; }
+        std::byte_map::insert(&mut vals,&name,&text[id.end+3..end])?;
+    }
+    Some(vals)
+}
+
+fn declaration(data: &mut Input, vals: &mut std::byte_map::Map, file: &[u8], name: &[u8],
+               pattern: &[u8], body: &[u8]) -> Option<()> uses alloc {
+    let sig = std::byte_map::get(&vals,&name)?;
+    let removed = std::byte_map::remove(&mut vals,&name);
+    if !removed { return None; }
+    let key = escape_identifier(&name,122)?;
+    let index = unique(&mut data.declarations,&key)?;
+    object_key(&mut data.defs,&key,index)?;
+    let id = encode(&name)?;
+    let types = encode(&sig)?;
+    let binder = encode(&pattern)?;
+    let code = encode(&body)?;
+    put(&mut data.defs,&file);
+    put(&mut data.defs,b",");
+    put(&mut data.defs,&id);
+    put(&mut data.defs,b",");
+    put(&mut data.defs,&types);
+    put(&mut data.defs,b",");
+    put(&mut data.defs,&binder);
+    put(&mut data.defs,b",");
+    put(&mut data.defs,&code);
+    put(&mut data.defs,b"]");
+    Some(())
+}
+
+fn actuals(out: &mut Writer, raw: &[u8]) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    if raw.len() > 0 {
+        let fields = split_top_level(&raw,b", ")?;
+        for i in 0usize..fields.len() {
+            if i >= fields.len() { return None; }
+            let first = fields[i].start;
+            let last = fields[i].end;
+            if first >= last || last > raw.len() { return None; }
+            let value = encode(&raw[first..last])?;
+            if i > 0 { put(&mut out,b","); }
+            put(&mut out,&value);
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn decoder(data: &mut Input, file: &[u8], floor: usize, name: &[u8], body: &[u8], location: usize)
+    -> Option<()> uses alloc
+{
+    let key = escape_identifier(&name,122)?;
+    let rank = unique(&mut data.callers,&key)?;
+    object_key(&mut data.positions,&key,rank)?;
+    put(&mut data.positions,&file);
+    put(&mut data.positions,b",");
+    number(&mut data.positions,location as u64);
+    put(&mut data.positions,b"]");
+    object_key(&mut data.calls,&key,rank)?;
+    let mut target: Vec<u8> = vec_new();
+    let mut seen = 0usize;
+    let mut pos = 0usize;
+    while pos < body.len() decreases body.len()-pos {
+        let row = line(&body,pos)?;
+        pos = row.next;
+        let text = copy(&body[row.start..row.end])?;
+        if find(&text,b"execute_",0) == text.len() { continue; }
+        let trimmed = trim_ascii(&text);
+        let start = trimmed.start;
+        if start == 0 || start >= text.len() || !starts_with(&text[start..text.len()],b"execute_") ||
+           !ends_with(&text,b")") { return None; }
+        let id = identifier(&text,start)?;
+        if id.start != start || id.end >= text.len() || text[id.end] != 40 || text.len()-id.end < 2 {
+            return None;
+        }
+        let called = escape_identifier(&text[start..id.end],122)?;
+        if seen == 0 {
+            if locate(&data.declarations,&called)? < floor { return None; }
+            intern(&mut data.targets,&called)?;
+            let label = encode(&called)?;
+            put(&mut data.calls,&label);
+            put(&mut data.calls,b",[");
+            target = called;
+        } else {
+            if !equal(&target,&called) { return None; }
+            put(&mut data.calls,b",");
+        }
+        actuals(&mut data.calls,&text[id.end+1..text.len()-1])?;
+        if seen >= body.len() || data.sites == usize::MAX { return None; }
+        seen += 1;
+        data.sites += 1;
+    }
+    if seen == 0 || std::bytes::occurrences(&body,b"execute_") != seen { return None; }
+    let code = encode(&body)?;
+    put(&mut data.calls,b"],");
+    put(&mut data.calls,&code);
+    put(&mut data.calls,b"]");
+    Some(())
+}
+
+fn functions(data: &mut Input, file: &[u8], text: &[u8], floor: usize, declarations: bool)
+    -> Option<()> uses alloc
+{
+    let mut vals = if declarations { signatures(&text)? } else { std::byte_map::empty() };
+    let mut pos = 0usize;
+    let mut n = 1usize;
+    while pos < text.len() decreases text.len()-pos {
+        let row = line(&text,pos)?;
+        pos = row.next;
+        if n == usize::MAX { return None; }
+        n += 1;
+        let header = copy(&text[row.start..row.end])?;
+        if declarations {
+            if !starts_with(&header,b"function execute_") { continue; }
+        } else if !starts_with(&header,b"function decode_") { continue; }
+        if !ends_with(&header,b" = {") || header.len() <= 13 { return None; }
+        let id = identifier(&header,9)?;
+        if id.start != 9 || id.end >= header.len()-5 || header[id.end] != 32 { return None; }
+        let end = find(&text,b"\n}",row.end);
+        if end < row.next || end >= text.len() { return None; }
+        let name = copy(&header[id.start..id.end])?;
+        if declarations {
+            declaration(&mut data,&mut vals,&file,&name,&header[id.end+1..header.len()-4],
+                        &text[row.end..end+1])?;
+        } else {
+            decoder(&mut data,&file,floor,&name,&text[row.next..end+1],n)?;
+        }
+    }
+    if std::byte_map::size(&vals) != 0 { return None; }
+    Some(())
+}
+
+fn references(text: &[u8]) -> Option<usize> uses alloc {
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let hit = std::byte_pattern::search(&text,b"execute_@w@",pos)?;
+        if hit.start == hit.end { break; }
+        pos = hit.end;
+        if let Some(_) = std::byte_fields::identifier_before(&text,hit.start) { continue; }
+        if total >= text.len() { return None; }
+        total += 1;
+    }
+    Some(total)
+}
+
+pub fn read(doc: &[u8], complete: bool) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() == 0 { return None; }
+    let mut data = Input { declarations:pool(),targets:pool(),callers:pool(),defs:writer(),
+        calls:writer(),positions:writer(),references:0,sites:0 };
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || count(&doc,rows[i])? != 2 { return None; }
+        let path = string(&doc,item(&doc,rows[i],0))?;
+        let file = encode(&path)?;
+        let text = string(&doc,item(&doc,rows[i],1))?;
+        let floor = size(&data.declarations);
+        functions(&mut data,&file,&text,floor,true)?;
+        functions(&mut data,&file,&text,floor,false)?;
+        let n = references(&text)?;
+        if n > usize::MAX-data.references { return None; }
+        data.references += n;
+    }
+    let routines = size(&data.declarations);
+    if routines == 0 || size(&data.targets) != routines || data.references < data.sites ||
+       routines > usize::MAX/2 || data.references-data.sites != 2*routines { return None; }
+    if complete && (size(&data.callers) != 3939 || data.sites != 11269 || routines != 2588) {
+        return None;
+    }
+    let defs = take(&mut data.defs)?;
+    let calls = take(&mut data.calls)?;
+    let positions = take(&mut data.positions)?;
+    let raw = std::template::render_three(b"[{@0@},{@1@},{@2@}]",&defs,&calls,&positions)?;
+    if raw.len() == 0 { return None; }
+    Some(raw)
+}

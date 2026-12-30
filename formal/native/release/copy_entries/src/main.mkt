@@ -1,0 +1,337 @@
+use std::core_ranges::Entry;
+use std::core_ranges::function_id;
+use std::core_ranges::find;
+use std::json_members::add_value;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_order::sorted_ascii;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_value::array_offsets;
+use std::json::count;
+use std::json_display::diagnostic;
+use std::byte_writer::number;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::sha256::hex;
+
+fn read(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&file,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn json(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&file)?;
+    std::json_text::compact(&data)
+}
+
+fn text(d: &[u8], r: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&d,field(&d,r,&key))
+}
+
+fn num(d: &[u8], r: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,r,&key))
+}
+
+fn compare(d: &[u8], r: usize, key: &[u8], actual: &[u8]) -> Option<()> uses alloc {
+    let claimed = text(&d,r,&key)?;
+    if !equal(&claimed,&actual) { return None; }
+    Some(())
+}
+
+fn attr(fields: &mut Vec<u8>, key: &[u8], n: u64) -> Option<()> uses alloc {
+    let value = digits(n)?;
+    add(&mut fields,&key,&value,false)
+}
+
+fn file_hash(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&file)?;
+    let digest = hex(&data);
+    copy(&digest)
+}
+
+fn entry(id: u64) -> Option<Entry> uses alloc,fs {
+    let table = json(b"ranges")?;
+    let image = read(b"image")?;
+    let site = find(&table,id,image.len())?;
+    if site.pc%4 != 0 || site.start%4 != 0 || site.end%4 != 0 { return None; }
+    Some(site)
+}
+
+fn body(site: &Entry) -> Option<Vec<u8>> uses alloc,fs {
+    let image = read(b"image")?;
+    if site.start >= site.end || site.end > image.len() { return None; }
+    copy(&image[site.start..site.end])
+}
+
+fn by_name(scope: &[u8], name: &[u8]) -> Option<u64> uses alloc,fs {
+    let core = json(b"core")?;
+    function_id(&core,&scope,&name)
+}
+
+fn routine(full: bool) -> Option<Entry> uses alloc,fs {
+    let id = if full { by_name(b"payload",b"copy_bytes")? } else { by_name(b"text",b"copy")? };
+    let header = if full { json(b"payload.header")? } else { json(b"text.header")? };
+    if num(&header,0,b"id")? != id { return None; }
+    let image = file_hash(b"image")?;
+    compare(&header,0,b"image_sha256",&image)?;
+    let selected = entry(id)?;
+    if selected.start >= selected.end || (selected.end-selected.start)/4 != num(&header,0,b"symbol_instructions")? as usize { return None; }
+    Some(selected)
+}
+
+fn validation() -> Option<Entry> uses alloc,fs {
+    let id = by_name(b"simdutf8",b"valid_utf8")?;
+    entry(id)
+}
+
+fn assign() -> Option<Entry> uses alloc,fs {
+    let id = by_name(b"text",b"assign")?;
+    entry(id)
+}
+
+fn returning(fields: &mut Vec<u8>, all: bool) -> Option<()> uses alloc,fs {
+    let links = json(b"links")?;
+    let imports = array_offsets(&links,field(&links,0,b"imports"))?;
+    let mut named = false;
+    let mut first = true;
+    let mut prior = 0u64;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        let row = imports[i];
+        let site = unsigned(&links,item(&links,row,0))?;
+        if i != 0 && site <= prior { return None; }
+        prior = site;
+        let name = string(&links,item(&links,row,1))?;
+        if equal(&name,b"_memcpy") {
+            if named { return None; }
+            attr(&mut fields,b"memcpy",site)?;
+            named = true;
+        }
+        if equal(&name,b"___stack_chk_fail") || equal(&name,b"_exit") { continue; }
+        if !first { put(&mut out,b","); }
+        first = false;
+        number(&mut out,site);
+    }
+    if !named { return None; }
+    put(&mut out,b"]");
+    let calls = finish(out)?;
+    if all { add(&mut fields,b"imports",&calls,false)?; }
+    Some(())
+}
+
+fn metadata(full: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let linked = routine(full)?;
+    let links = json(b"links")?;
+    let mut fields: Vec<u8> = vec_new();
+    attr(&mut fields,b"pc",linked.pc)?;
+    add_value(&mut fields,b"imports",&links,field(&links,0,b"imports"))?;
+    if full { add(&mut fields,b"payload",b"true",false)?; }
+    else { add(&mut fields,b"payload",b"false",false)?; }
+    object(&fields)
+}
+
+fn assignment() -> Option<Vec<u8>> uses alloc,fs {
+    let site = assign()?;
+    let validator = validation()?;
+    let bytes = body(&site)?;
+    let links = json(b"links")?;
+    let mut out = writer();
+    std::byte_writer::decimal_words_le(&mut out,&bytes,false);
+    let code = finish(out)?;
+    let mut fields: Vec<u8> = vec_new();
+    attr(&mut fields,b"base",site.pc)?;
+    attr(&mut fields,b"validator",validator.pc)?;
+    add(&mut fields,b"code",&code,false)?;
+    add(&mut fields,b"copy",b"null",false)?;
+    add_value(&mut fields,b"imports",&links,field(&links,0,b"imports"))?;
+    object(&fields)
+}
+
+// The independent copy observer returns predicates, goals, word visits,
+// memory effect and branch outcomes. Preserve everything except the goal
+// list itself, which copy_paths consumes as a count.
+fn path(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if count(&data,0)? != 5 { return None; }
+    let start = item(&data,0,1);
+    let goals = array_offsets(&data,start)?;
+    let length = digits(goals.len() as u64)?;
+    std::json_edit::replace_value(&data,start,&length)
+}
+
+fn observation(full: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let site = routine(full)?;
+    let header = if full { json(b"payload.header")? } else { json(b"text.header")? };
+    let empty = if full { json(b"payload.zero")? } else { json(b"text.zero")? };
+    let copied = if full { json(b"payload.positive")? } else { json(b"text.positive")? };
+    let left = path(&empty)?;
+    let right = path(&copied)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&left);
+    put(&mut out,b",");
+    put(&mut out,&right);
+    put(&mut out,b"]");
+    let rows = finish(out)?;
+    let mut fields: Vec<u8> = vec_new();
+    attr(&mut fields,b"pc",site.pc)?;
+    returning(&mut fields,false)?;
+    add_value(&mut fields,b"domain",&header,field(&header,0,b"domain"))?;
+    add(&mut fields,b"rows",&rows,false)?;
+    object(&fields)
+}
+
+fn assigned() -> Option<Vec<u8>> uses alloc,fs {
+    let site = assign()?;
+    let validator = validation()?;
+    let observed = json(b"observed")?;
+    let row = field(&observed,0,b"observed");
+    let mut fields: Vec<u8> = vec_new();
+    attr(&mut fields,b"pc",site.pc)?;
+    attr(&mut fields,b"validator",validator.pc)?;
+    attr(&mut fields,b"shift",num(&observed,row,b"shift")?)?;
+    attr(&mut fields,b"used",num(&observed,row,b"used")?)?;
+    add_value(&mut fields,b"seen",&observed,field(&observed,0,b"seen"))?;
+    object(&fields)
+}
+
+fn claims(slots: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let payload = observation(true)?;
+    let text = observation(false)?;
+    let image = file_hash(b"image")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"image_sha256",&image,true)?;
+    add(&mut fields,b"payload",&payload,false)?;
+    add(&mut fields,b"text",&text,false)?;
+    if slots {
+        let core = file_hash(b"core")?;
+        let observer = assigned()?;
+        add(&mut fields,b"core_sha256",&core,true)?;
+        add(&mut fields,b"assign",&observer,false)?;
+    }
+    object(&fields)
+}
+
+fn report(file: &[u8], image: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = json(&file)?;
+    compare(&data,0,b"image_sha256",&image)?;
+    Some(data)
+}
+
+fn bound() -> Option<Vec<u8>> uses alloc,fs {
+    let image = file_hash(b"image")?;
+    let utf8 = report(b"utf8/utf8-complete.json",&image)?;
+    let vector = report(b"vector/utf8-progress.json",&image)?;
+    let scalar = report(b"scalar/utf8-scalar-progress.json",&image)?;
+    let control = report(b"control/bounds.json",&image)?;
+    let code = file_hash(b"utf8/Utf8Complete.lean")?;
+    compare(&utf8,0,b"source_sha256",&code)?;
+    let validator = validation()?;
+    if num(&utf8,0,b"start")? != validator.pc { return None; }
+    let site = assign()?;
+    let mut fields: Vec<u8> = vec_new();
+    attr(&mut fields,b"pc",site.pc)?;
+    attr(&mut fields,b"validator",validator.pc)?;
+    add(&mut fields,b"image_sha256",&image,true)?;
+    add_value(&mut fields,b"bound",&utf8,field(&utf8,0,b"main_instruction_bound"))?;
+    returning(&mut fields,true)?;
+    object(&fields)
+}
+fn check_file(data: &[u8], pos: usize, name: &[u8]) -> Option<()> uses alloc,fs {
+    let actual = file_hash(&name)?;
+    compare(&data,pos,b"proof_sha256",&actual)
+}
+
+fn walk(data: &[u8], pos: usize, name: &[u8], full: bool) -> Option<()> uses alloc,fs {
+    let dir = if full { copy(b"out/payload/")? } else { copy(b"out/text/")? };
+    let path = concat(&dir,b"CopyProgress.lean")?;
+    let symbolic = concat(&dir,b"CopyCandidate.lean")?;
+    let actual = file_hash(&symbolic)?;
+    let row = field(&data,pos,&name);
+    compare(&data,row,b"symbolic_path_sha256",&actual)?;
+    check_file(&data,row,&path)
+}
+
+fn store(data: &[u8], pos: usize, name: &[u8], module_name: &[u8], summary: &mut Vec<u8>)
+    -> Option<()> uses alloc,fs {
+    let row = field(&data,pos,&name);
+    check_file(&data,row,&module_name)?;
+    let stores = array_offsets(&data,field(&data,row,b"indirect_store_pcs"))?;
+    attr(&mut summary,&name,stores.len() as u64)
+}
+
+fn receipt() -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"packet")?;
+    let mode = read(b"kind")?;
+    let at = if equal(&mode,b"assign") { 1usize } else if equal(&mode,b"slots") { 3usize } else { 2usize };
+    let report = item(&d,0,at);
+    let entries = field(&d,report,b"entries");
+    let image = file_hash(b"image")?;
+    compare(&d,report,b"image_sha256",&image)?;
+    let mut out = writer();
+    let mut summary = encoded(&d,entries)?;
+    if equal(&mode,b"assign") {
+        check_file(&d,report,b"out/TextAssign.lean")?;
+        let row = field(&d,entries,b"text::assign");
+        let lengths = encoded(&d,field(&d,row,b"caller_path_lengths"))?;
+        let detail = diagnostic(&lengths)?;
+        put(&mut out,b"Caller instructions for oversized, invalid, empty and copied strings: ");
+        put(&mut out,&detail);
+        put(&mut out,b"\n");
+    } else if equal(&mode,b"progress") {
+        walk(&d,entries,b"payload::copy_bytes",true)?;
+        walk(&d,entries,b"text::copy",false)?;
+    } else if equal(&mode,b"slots") {
+        let core = file_hash(b"core")?;
+        compare(&d,report,b"core_sha256",&core)?;
+        let mut rows: Vec<u8> = vec_new();
+        store(&d,entries,b"payload::copy_bytes",b"out/payload/CopySlot.lean",&mut rows)?;
+        store(&d,entries,b"text::copy",b"out/text/CopySlot.lean",&mut rows)?;
+        store(&d,entries,b"text::assign",b"out/assign/AssignSlot.lean",&mut rows)?;
+        summary = std::json_members::ordered_object(&rows)?;
+    } else { return None; }
+    let printed = diagnostic(&summary)?;
+    put(&mut out,&printed);
+    put(&mut out,b"\n");
+    let record = encoded(&d,report)?;
+    let sorted = sorted_ascii(&record)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    put(&mut out,&pretty);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if equal(&mode,b"payload") { let site = routine(true)?; return body(&site); }
+    if equal(&mode,b"text") { let site = routine(false)?; return body(&site); }
+    if equal(&mode,b"assign") { let site = assign()?; return body(&site); }
+    if equal(&mode,b"payload-metadata") { return metadata(true); }
+    if equal(&mode,b"text-metadata") { return metadata(false); }
+    if equal(&mode,b"assignment") { return assignment(); }
+    if equal(&mode,b"bound") { return bound(); }
+    if equal(&mode,b"slots") { return claims(true); }
+    if equal(&mode,b"progress") { return claims(false); }
+    if equal(&mode,b"receipt") { return receipt(); }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    let mut args = [0u8;32];
+    let mut extra = [0u8;1];
+    let n = os_arg(1,&mut args);
+    let last = os_arg(2,&mut extra);
+    if n <= 0 || last != -2 { return 1; }
+    match run(&args[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid linked copy evidence\n"); 1 },
+    }
+}

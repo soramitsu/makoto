@@ -9,11 +9,25 @@ usage() {
 usage: sh verify.sh {produce|replay} --image FILE --core FILE --ofuda FILE --evidence FILE
        [--package DIR] [--kamotsu FILE] [--policy FILE --reviews DIR]
        [--guards|--widths|--loops|--padding|--tails|--spans|--crc-step]
+       sh verify.sh --span-replay PUBLIC WRITER EVIDENCE OUT
+       sh verify.sh --span-transfer-replay PUBLIC OFUDA ARTIFACT OUT --package DIR --kamotsu FILE
+          [--evidence FILE] [--policy FILE --reviews DIR]
+       sh verify.sh --scalar-controls --image FILE --core FILE --ofuda FILE --evidence FILE
+       sh verify.sh --emit FAMILY IMAGE CORE
+       sh verify.sh --controls FAMILY IMAGE CORE OUT [--receipt FILE]
 EOF
 }
 bad() { usage >&2; exit 2; }
 operation=${1:-}
-case "$operation" in produce|replay) shift ;; --help|-h) usage; exit ;; *) bad ;; esac
+case "$operation" in
+    produce|replay) shift ;;
+    --observe-span-effects|--span-replay|--span-transfer-replay) exec bash "$here/span_checks/replay.sh" "$@" ;;
+    --scalar-controls) shift; exec bash "$here/scalar_checks/check.sh" "$@" ;;
+    --controls) shift; exec bash "$here/counterexamples/check.sh" "$@" ;;
+    --emit) shift; exec bash "$here/goals.sh" "$@" ;;
+    --help|-h) usage; exit ;;
+    *) bad ;;
+esac
 absolute() {
     case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac
 }

@@ -1,0 +1,374 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pattern::full_match;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::digits;
+use std::json::item;
+use std::json::field;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same;
+use std::json_value::encoded;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_string::encode;
+use std::source_text::escape_identifier;
+use std::template::render_one;
+use std::template::render_two;
+
+struct Inputs {
+    source: Index,
+    writes: Index,
+    trees: Index,
+    deps: Index,
+    errors: Index,
+    first: usize,
+    copies: usize,
+    fields: usize,
+    calls: usize,
+    points: usize,
+}
+
+struct Slot {
+    x: Vec<u8>,
+    y: Vec<u8>,
+    id: Vec<u8>,
+    point: u64,
+    call: usize,
+}
+
+fn require(ok: bool, reason: &[u8]) -> Option<()> uses io {
+    if ok { return Some(()); }
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn source(d: &[u8], data: &Inputs, name: &[u8]) -> Option<usize> uses alloc,io {
+    let pos = match get(&data.source,&name) {
+        Some(p) => p,
+        None => {
+            let why = concat(b"missing source binding ",&name)?;
+            require(false,&why)?;
+            return None;
+        },
+    };
+    require(!is_value(&d,pos,b"null"),b"unresolved source operand")?;
+    Some(pos)
+}
+
+fn compare(d: &[u8], data: &Inputs, a: usize, b: usize, name: &[u8], path: &[u8],
+           fuel: usize) -> Option<()> uses alloc,io decreases fuel
+{
+    if fuel == 0 || a >= d.len() || b >= d.len() { return None; }
+    let op = string(&d,item(&d,a,0))?;
+    if equal(&op,b"id") {
+        let local = string(&d,item(&d,a,1))?;
+        let id = escape_identifier(&local,122)?;
+        let token = render_one(b"[\"id\",\"@0@\"]",&id)?;
+        if is_value(&d,b,&token) || (is_value(&d,b,b"[\"self\"]") && equal(&local,&name)) {
+            return Some(());
+        }
+        let step = render_one(b"|@0@|",&local)?;
+        require(find(&path,&step,0) == path.len(),b"cyclic source binding")?;
+        let trail = concat(&path,&step)?;
+        let definition = source(&d,&data,&local)?;
+        return compare(&d,&data,definition,b,&local,&trail,fuel-1);
+    }
+    if is_value(&d,a,b"[\"undefined\"]") {
+        return require(is_value(&d,b,b"[\"lit\",\"0\"]"),b"different undefined choice");
+    }
+    if equal(&op,b"lit") || equal(&op,b"bool") {
+        return require(same(&d,a,b),b"different literal");
+    }
+    let other = string(&d,item(&d,b,0))?;
+    let n = count(&d,a)?;
+    if !equal(&op,&other) || n != count(&d,b)? {
+        let why = render_two(b"different operand operation @0@ vs @1@",&op,&other)?;
+        return require(false,&why);
+    }
+    if n == 0 { return None; }
+    for i in 1usize..n {
+        let p = item(&d,a,i);
+        let q = item(&d,b,i);
+        if p >= d.len() || q >= d.len() { return None; }
+        if d[p] == 91 {
+            compare(&d,&data,p,q,&name,&path,fuel-1)?;
+        } else {
+            require(same(&d,p,q),b"different bit offset")?;
+        }
+    }
+    Some(())
+}
+
+fn before(d: &[u8], data: &Inputs, name: &[u8], limit: u64)
+    -> Option<usize> uses alloc,io
+{
+    if let Some(pos) = get(&data.writes,&name) {
+        let n = count(&d,pos)?;
+        if n > 0 {
+            let last = item(&d,pos,n-1);
+            if unsigned(&d,item(&d,last,0))? < limit { return Some(pos); }
+        }
+    }
+    let why = concat(b"unordered or missing writes ",&name)?;
+    require(false,&why)?;
+    None
+}
+
+fn tree(d: &[u8], data: &Inputs, name: &[u8], limit: u64, seen: &mut Pool)
+    -> Option<usize> uses alloc,io
+{
+    before(&d,&data,&name,limit)?;
+    let pos = get(&data.trees,&name)?;
+    if is_value(&d,pos,b"null") {
+        let reason = string(&d,get(&data.errors,&name)?)?;
+        require(false,&reason)?;
+        return None;
+    }
+    let ids = array_offsets(&d,get(&data.deps,&name)?)?;
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let id = string(&d,ids[i])?;
+        intern(&mut seen,&id)?;
+    }
+    Some(pos)
+}
+
+fn original(d: &[u8], data: &Inputs, slot: &Slot, seen: &mut Pool) -> Option<usize> uses alloc,io {
+    let writes = before(&d,&data,&slot.y,slot.point)?;
+    require(count(&d,writes)? == 1,b"repeated argument write")?;
+    intern(&mut seen,&slot.y)?;
+    let write = item(&d,writes,0);
+    let mut base = copy(&slot.y)?;
+    let mut limit = slot.point;
+    if is_value(&d,item(&d,write,1),b"\"CONVERT_OF(sail_int, mach_int)\"") {
+        let raw = string(&d,item(&d,write,2))?;
+        if let Some(_) = full_match(&raw,b"@w@") {
+            base = raw;
+            limit = unsigned(&d,item(&d,write,0))?;
+        }
+    }
+    let name = packing::base_name(&base)?;
+    require(equal(&base,&slot.y) || equal(&name,&slot.id),b"different cast source")?;
+    let mut actual = tree(&d,&data,&base,limit,&mut seen)?;
+    let label = render_one(b"[\"id\",\"@0@\"]",&slot.id)?;
+    if !equal(&name,&base) && is_value(&d,actual,&label) {
+        let first = item(&d,get(&data.writes,&base)?,0);
+        let at = unsigned(&d,item(&d,first,0))?;
+        actual = tree(&d,&data,&slot.id,at,&mut seen)?;
+    }
+    Some(actual)
+}
+
+fn producers(d: &[u8], data: &Inputs, names: &Pool, out: &mut Writer) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..size(&names) {
+        let key = entry(&names,i)?;
+        let label = encode(&key)?;
+        let writes = array_offsets(&d,get(&data.writes,&key)?)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&label);
+        put(&mut out,b":[");
+        for j in 0usize..writes.len() {
+            if j >= writes.len() { return None; }
+            let row = writes[j];
+            let n = unsigned(&d,item(&d,row,0))?;
+            if n == u64::MAX { return None; }
+            if j > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,n+1);
+            put(&mut out,b",");
+            put_json(&mut out,&d,item(&d,row,1))?;
+            put(&mut out,b",");
+            put_json(&mut out,&d,item(&d,row,2))?;
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn trace(d: &[u8], data: &Inputs, slot: &Slot, anonymous: bool, details: bool)
+    -> Option<Vec<u8>> uses alloc,io
+{
+    let expected = source(&d,&data,&slot.x)?;
+    let mut seen = pool();
+    let actual = if anonymous {
+        let p = original(&d,&data,&slot,&mut seen)?;
+        p
+    } else {
+        let p = tree(&d,&data,&slot.id,slot.point,&mut seen)?;
+        p
+    };
+    let trail = render_one(b"|@0@|",&slot.x)?;
+    compare(&d,&data,expected,actual,&slot.x,&trail,128)?;
+    let mut out = writer();
+    if !details { put(&mut out,b"["); }
+    put_json(&mut out,&d,expected)?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,actual)?;
+    if details {
+        put(&mut out,b",");
+        producers(&d,&data,&seen,&mut out)?;
+    } else {
+        put(&mut out,b"]");
+    }
+    finish(out)
+}
+
+fn binding(d: &[u8], data: &Inputs, slot: &Slot) -> Option<Vec<u8>> uses alloc,io {
+    let first = field(&d,data.first,&slot.x);
+    if field(&d,data.fields,&slot.y) < d.len() {
+        require(equal(&slot.id,&slot.y) && first == d.len() &&
+                get(&data.writes,&slot.y) == None,b"overwritten entry argument")?;
+        return copy(b"\"entry\"");
+    }
+    let call = unsigned(&d,item(&d,data.calls,slot.call))?;
+    let base = packing::base_name(&slot.y)?;
+    require(equal(&base,&slot.id) && first < d.len() &&
+            unsigned(&d,first)? < call,b"source binder position")?;
+    let mut name = copy(&slot.y)?;
+    let mut limit = slot.point;
+    let mut depth = 0usize;
+    let max = data.writes.keys.len();
+    while !equal(&name,&slot.id) && depth < max decreases max-depth {
+        let rows = before(&d,&data,&name,limit)?;
+        let row = item(&d,rows,0);
+        require(count(&d,rows)? == 1 && is_value(&d,item(&d,row,1),b"\"=\""),
+                b"expected = assignment")?;
+        let other = string(&d,item(&d,row,2))?;
+        let short = packing::base_name(&other)?;
+        require(equal(&short,&slot.id),b"different shadow")?;
+        limit = unsigned(&d,item(&d,row,0))?;
+        name = other;
+        depth += 1;
+    }
+    if !equal(&name,&slot.id) { return None; }
+    if depth > 0 {
+        let copies = array_offsets(&d,field(&d,data.copies,&slot.x))?;
+        require(copies.len() == depth,b"different shadow depth")?;
+        for i in 0usize..copies.len() {
+            if i >= copies.len() { return None; }
+            require(unsigned(&d,copies[i])? < call,b"different shadow depth")?;
+        }
+    }
+    before(&d,&data,&name,limit)?;
+    if depth > 0 { return copy(b"\"shadow\""); }
+    copy(b"\"name\"")
+}
+
+fn slot(d: &[u8], data: &Inputs, x: usize, y: usize, i: usize) -> Option<Slot> uses alloc {
+    let x_name = string(&d,x)?;
+    let y_name = string(&d,y)?;
+    let id = escape_identifier(&x_name,122)?;
+    let point = unsigned(&d,item(&d,data.points,i))?;
+    Some(Slot { x:x_name,y:y_name,id:id,point:point,call:i })
+}
+
+fn query(d: &[u8], data: &Inputs, p: usize) -> Option<Vec<u8>> uses alloc,io {
+    if count(&d,p)? != 4 { return None; }
+    let tag = string(&d,item(&d,p,0))?;
+    let i = unsigned(&d,item(&d,p,3))? as usize;
+    let s = slot(&d,&data,item(&d,p,1),item(&d,p,2),i)?;
+    if equal(&tag,b"binding") { return binding(&d,&data,&s); }
+    if equal(&tag,b"named") { return trace(&d,&data,&s,false,false); }
+    if equal(&tag,b"trace") { return trace(&d,&data,&s,true,false); }
+    None
+}
+
+fn call(d: &[u8], data: &Inputs, p: usize, i: usize, seen: &mut Pool) -> Option<Vec<u8>> uses alloc,io {
+    if count(&d,p)? != 3 { return None; }
+    let xs = array_offsets(&d,item(&d,p,0))?;
+    let ys = array_offsets(&d,item(&d,p,1))?;
+    let kinds = array_offsets(&d,item(&d,p,2))?;
+    if xs.len() == 0 { return copy(b"[[\"\",\"\",\"unit\"]]"); }
+    if xs.len() != ys.len() || xs.len() != kinds.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for j in 0usize..xs.len() {
+        if j >= xs.len() || j >= ys.len() || j >= kinds.len() { return None; }
+        let kind = string(&d,kinds[j])?;
+        if j > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&d,xs[j])?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,ys[j])?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,kinds[j])?;
+        if equal(&kind,b"anonymous") {
+            let a = slot(&d,&data,xs[j],ys[j],i)?;
+            let result_text = trace(&d,&data,&a,true,true)?;
+            put(&mut out,b",");
+            put(&mut out,&result_text);
+        } else if equal(&kind,b"name") || equal(&kind,b"shadow") {
+            let a = slot(&d,&data,xs[j],ys[j],i)?;
+            let category = binding(&d,&data,&a)?;
+            put(&mut out,b",");
+            put(&mut out,&category);
+            put(&mut out,b",");
+            if equal(&category,b"\"entry\"") || locate(&seen,&a.y) != None {
+                put(&mut out,b"null");
+            } else {
+                let note = trace(&d,&data,&a,false,false)?;
+                intern(&mut seen,&a.y)?;
+                put(&mut out,&note);
+            }
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn check(doc: &[u8], pos: usize, selected: bool) -> Option<Vec<u8>> {
+    if pos >= doc.len() || count(&doc,pos)? != 4 { return None; }
+    let s = item(&doc,pos,0);
+    let t = item(&doc,pos,1);
+    if count(&doc,s)? != 7 || count(&doc,t)? != 7 { return None; }
+    let data = Inputs { source:index(&doc,item(&doc,s,6))?,writes:index(&doc,item(&doc,t,0))?,
+        trees:index(&doc,item(&doc,t,4))?,deps:index(&doc,item(&doc,t,5))?,
+        errors:index(&doc,item(&doc,t,6))?,first:item(&doc,s,4),copies:item(&doc,s,3),
+        calls:item(&doc,s,5),points:item(&doc,t,3),fields:item(&doc,pos,2) };
+    let requests = array_offsets(&doc,item(&doc,pos,3))?;
+    if requests.len() == 0 { return None; }
+    if !selected {
+        require(count(&doc,data.calls)? >= requests.len() &&
+                count(&doc,data.points)? == requests.len(),b"call inventory")?;
+    }
+    let mut out = writer();
+    let mut seen = pool();
+    put(&mut out,b"[");
+    for i in 0usize..requests.len() {
+        if i >= requests.len() { return None; }
+        let result_text = if selected { query(&doc,&data,requests[i])? } else {
+            let row = call(&doc,&data,requests[i],i,&mut seen)?;
+            row
+        };
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&result_text);
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}

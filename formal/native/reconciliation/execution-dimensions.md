@@ -20,11 +20,13 @@ to 1,862 of 2,573. All counts are static.
 
 ## Source and generated C
 
-[execution_dimensions.py](execution_dimensions.py) reads the authenticated
-Sail sources, complete repaired C, runtime and sealed signature and operand
-files. It checks the current length read, feature gate, throw site, local
-bindings, case guards, calls, fallback and return edges. The C reader
-flattens 11,132 instructions, including dead jumps and cleanup. The
+The [packet reader](operand_proofs.py) reads the authenticated Sail sources,
+complete repaired C, runtime and sealed signature and operand files.
+The [Makoto checker](operand_inventory/src/dimensions.mkt) parses the
+source guard and compares the five calls to the typed sites and parent
+shapes. It checks the current length read, feature gate, throw site, local
+bindings, case guards, calls, fallback and return edges. The independent
+C reader flattens 11,132 instructions, including dead jumps and cleanup. The
 `dimensions.json` rows give the original call shape indices, ordered
 length alternatives, any folded values, size, named size position,
 predicate, target and remaining arguments.
@@ -39,7 +41,8 @@ the Sail binding, the C initializer, the call position and the operands
 of both divisions and the final multiplication. No assumption of equal
 element sizes is required.
 
-For the computed arguments the [signature reader](execution_formals.py)
+For the computed arguments Makoto traces all four operations and their
+scratch operands. The [signature reader](execution_abi/README.md) independently
 checks the exact `dimension_block` including the two `ediv_int` calls,
 two `mult_int` calls, conversions and transfer into the actual argument.
 For folded constants the supplement checks the emitted integer against
@@ -87,12 +90,13 @@ The offline check uses the extracted `execution-dimensions` directory
 as `archive`.
 
 ```sh
-python3.12 -OBS execution_dimensions.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-dimensions --packet "$packet" --arm "$arm" \
     --operands "$operands" --out "$out" --lean-bin "$leanbin"
-python3.12 -OBS execution_dimensions.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-dimensions --packet "$packet" --arm "$arm" \
     --operands "$operands" --archive "$archive"
 ```
 
+Both commands use Kamotsu to build the [native reader](operand_inventory/README.md).
 The first command runs Lean and `leanchecker` on three modules with one
 worker. It checks 31 dependencies including 21 from the operand theorem.
 Five negative examples cover zero division, overflow, incorrect results,

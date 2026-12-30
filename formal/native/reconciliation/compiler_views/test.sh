@@ -26,6 +26,16 @@ digest() {
     fi
 }
 
+printf 'return zcbz31;' >first
+printf 'return  zcbz31;' >spaces
+printf 'return zcbz32;' >renamed
+printf 'return zghz32;' >changed
+test "$("$bin" category first first)" = '"identical"'
+test "$("$bin" category first spaces)" = '"lexical"'
+test "$("$bin" category first renamed)" = '"renumbered"'
+test "$("$bin" category first changed)" = '"other"'
+reject category first absent
+
 cat >stock <<'C'
 int zA(void) {
   return zcbz31 + zcbz32;

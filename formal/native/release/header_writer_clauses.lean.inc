@@ -42,7 +42,25 @@ theorem copyNonePost (l : T_Layout) (arg a cap out schema src sch sl n : BitVec 
   by_cases use : n.toNat ≤ sl.toNat
   · exact Or.inr (fun f => rejected ⟨use,f⟩)
   · exact Or.inl (by omega)
-PHYSICAL_SOURCE_POST
+theorem plainPost (od sd out schema : BitVec 64) (packed : BitVec 128) (cap reg start n : BitVec 64)
+    (xs ys : List Byte) (mem : BitVec 64 → Byte) (l : T_Layout) (capABI : xs.length = cap.toNat) (schemaABI : ys.length = 16)
+    (layoutABI : tag l = reg.toNat) (memoryABI : represented xs ys mem out packed) (valid : HeaderSlotPlain.domain od sd out schema packed cap reg start n = true) :
+    ∃ post : List Byte, privatePost (asSource xs) (asSource post) (asSource ys) l start.toNat n.toNat ∧
+      (∀ p, WrittenPlain.observed od sd out schema packed cap reg start n p (mem p) =
+      (if (p-out).toNat < xs.length then atByte post (p-out).toNat else mem p)) ∧
+      HeaderSlotPlain.guards od sd out schema packed cap reg start n = true ∧ (HeaderSlotPlain.windows od sd out schema packed cap reg start n).all (HeaderSlotPlain.fits out cap) = true := by
+  obtain ⟨checked,bytes,guards,windows⟩ := linkedPlain od sd out schema packed cap reg start n xs ys mem l capABI schemaABI layoutABI memoryABI valid
+  exact ⟨_,exactPrivatePost _ _ _ _ _ _ checked,bytes,guards,windows⟩
+
+theorem paddedPost (od sd out schema : BitVec 64) (packed : BitVec 128) (cap reg start n : BitVec 64)
+    (xs ys : List Byte) (mem : BitVec 64 → Byte) (l : T_Layout) (capABI : xs.length = cap.toNat) (schemaABI : ys.length = 16)
+    (layoutABI : tag l = reg.toNat) (memoryABI : represented xs ys mem out packed) (valid : HeaderSlotPadded.domain od sd out schema packed cap reg start n = true) :
+    ∃ post : List Byte, privatePost (asSource xs) (asSource post) (asSource ys) l start.toNat n.toNat ∧
+      (∀ p, WrittenPadded.observed od sd out schema packed cap reg start n p (mem p) =
+      (if (p-out).toNat < xs.length then atByte post (p-out).toNat else mem p)) ∧
+      HeaderSlotPadded.guards od sd out schema packed cap reg start n = true ∧ (HeaderSlotPadded.windows od sd out schema packed cap reg start n).all (HeaderSlotPadded.fits out cap) = true := by
+  obtain ⟨checked,bytes,guards,windows⟩ := linkedPadded od sd out schema packed cap reg start n xs ys mem l capABI schemaABI layoutABI memoryABI valid
+  exact ⟨_,exactPrivatePost _ _ _ _ _ _ checked,bytes,guards,windows⟩
 end Norito.Release.HeaderWriter
 
 open Lean in

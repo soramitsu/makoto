@@ -1,0 +1,187 @@
+// Trace IDs follow the first occurrence in the combined stream of direct
+// arguments and local selector reads. Retain the two caller line numbers
+// and the original assignment paths even when two traces are identical.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+
+struct Inventory {
+    programs: Pool,
+    defaults: Pool,
+    bindings: Writer,
+    locals: Writer,
+    erasures: Writer,
+    first: bool,
+    direct: usize,
+    indirect: usize,
+}
+
+fn replies(out: &mut Writer, d: &[u8], pos: usize, gated: bool) -> Option<()> uses alloc {
+    let needs = array_offsets(&d,pos)?;
+    put(&mut out,b"[");
+    for i in 0usize..needs.len() {
+        if i >= needs.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&d,needs[i])?;
+    }
+    if gated {
+        if needs.len() > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"ConditionPassed\"");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn guard(out: &mut Writer, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    let steps = array_offsets(&d,pos)?;
+    put(&mut out,b"[");
+    for i in 0usize..steps.len() {
+        if i >= steps.len() || count(&d,steps[i])? != 4 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let test = steps[i];
+        put(&mut out,b"[");
+        number(&mut out,unsigned(&d,item(&d,test,2))?);
+        put(&mut out,b",");
+        number(&mut out,unsigned(&d,item(&d,test,3))?);
+        if boolean(&d,item(&d,test,1))? { put(&mut out,b",true]"); }
+        else { put(&mut out,b",false]"); }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn events(state: &mut Inventory, d: &[u8], xs: &[usize], direct: bool)
+    -> Option<()> uses alloc {
+    if direct { put(&mut state.bindings,b",["); }
+    for i in 0usize..xs.len() {
+        if i >= xs.len() || count(&d,xs[i])? != 5 { return None; }
+        let event = xs[i];
+        let term = item(&d,event,3);
+        if is_value(&d,item(&d,term,0),b"\"undefined_enum\"") {
+            let name = encoded(&d,item(&d,term,1))?;
+            let ignored = intern(&mut state.defaults,&name)?;
+        }
+        let erased = item(&d,event,4);
+        let codes = array_offsets(&d,erased)?;
+        for j in 0usize..codes.len() {
+            if j >= codes.len() { return None; }
+            if !state.first { put(&mut state.erasures,b","); }
+            put_json(&mut state.erasures,&d,codes[j])?;
+            state.first = false;
+        }
+        if direct {
+            if i > 0 { put(&mut state.bindings,b","); }
+            put(&mut state.bindings,b"[");
+            number(&mut state.bindings,unsigned(&d,item(&d,event,1))?);
+            put(&mut state.bindings,b",");
+            number(&mut state.bindings,unsigned(&d,item(&d,event,2))?);
+            put(&mut state.bindings,b",");
+            guard(&mut state.bindings,&d,item(&d,event,0))?;
+            put(&mut state.bindings,b",");
+            put_json(&mut state.bindings,&d,erased)?;
+            put(&mut state.bindings,b"]");
+        }
+    }
+    if direct { put(&mut state.bindings,b"]]"); }
+    Some(())
+}
+
+fn bind(state: &mut Inventory, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    let parts = array_offsets(&d,pos)?;
+    if parts.len() != 8 { return None; }
+    let direct = !is_value(&d,parts[2],b"-1");
+    let program = encoded(&d,parts[6])?;
+    let index = intern(&mut state.programs,&program)?;
+    let gated = boolean(&d,item(&d,parts[6],0))?;
+    let writes = array_offsets(&d,parts[5])?;
+    if writes.len() == 0 { return None; }
+    if direct {
+        if state.direct >= 2810 { return None; }
+        if state.direct > 0 { put(&mut state.bindings,b","); }
+        state.direct += 1;
+        put(&mut state.bindings,b"[");
+        for i in 0usize..5 {
+            if i >= parts.len() { return None; }
+            put_json(&mut state.bindings,&d,parts[i])?;
+            put(&mut state.bindings,b",");
+        }
+        number(&mut state.bindings,index as u64);
+        put(&mut state.bindings,b",");
+        if parts.len() != 8 { return None; }
+        replies(&mut state.bindings,&d,parts[7],gated)?;
+    } else {
+        if state.indirect >= 576 { return None; }
+        if state.indirect > 0 { put(&mut state.locals,b","); }
+        state.indirect += 1;
+        put(&mut state.locals,b"[");
+        put_json(&mut state.locals,&d,parts[0])?;
+        put(&mut state.locals,b",");
+        put_json(&mut state.locals,&d,parts[3])?;
+        put(&mut state.locals,b",");
+        put_json(&mut state.locals,&d,parts[4])?;
+        put(&mut state.locals,b",");
+        number(&mut state.locals,index as u64);
+        put(&mut state.locals,b",");
+        number(&mut state.locals,writes.len() as u64);
+        put(&mut state.locals,b",");
+        replies(&mut state.locals,&d,parts[7],gated)?;
+        put(&mut state.locals,b"]");
+    }
+    events(&mut state,&d,&writes,direct)
+}
+
+fn emit(out: &mut Writer, items: &Pool) -> Option<()> uses alloc {
+    put(&mut out,b",[");
+    for i in 0usize..size(&items) {
+        if i > 0 { put(&mut out,b","); }
+        let text = entry(&items,i)?;
+        put(&mut out,&text);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn inventory(d: &[u8]) -> Option<Vec<u8>> {
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 3386 { return None; }
+    let mut state = Inventory { programs:pool(), defaults:pool(), bindings:writer(),
+        locals:writer(), erasures:writer(), first:true, direct:0, indirect:0 };
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        bind(&mut state,&d,rows[i])?;
+    }
+    if state.direct != 2810 || state.indirect != 576 { return None; }
+    let direct = take(&mut state.bindings)?;
+    let local = take(&mut state.locals)?;
+    let erased = take(&mut state.erasures)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    put(&mut out,&direct);
+    put(&mut out,b"],[");
+    put(&mut out,&local);
+    put(&mut out,b"],[");
+    put(&mut out,&erased);
+    put(&mut out,b"]");
+    emit(&mut out,&state.programs)?;
+    emit(&mut out,&state.defaults)?;
+    put(&mut out,b"]\n");
+    let bytes = finish(out)?;
+    if bytes.len() < 16 { return None; }
+    Some(bytes)
+}

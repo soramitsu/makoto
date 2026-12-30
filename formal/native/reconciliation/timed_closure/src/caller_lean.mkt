@@ -1,0 +1,222 @@
+use caller::Caller;
+use caller::parse;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+use std::byte_fields::line;
+use std::byte_fields::column;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+use std::lean_reports::matches_axioms;
+
+fn load(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match std::path::join(&root,&file) {
+        Ok(p) => p, Err(_) => { return None; },
+    };
+    let data = match std::file_snapshot::read(&path,1048576) {
+        Ok(v) => v, Err(_) => { return None; },
+    };
+    if !std::utf8::valid(&data) { return None; }
+    replace_all(&data,b"\r\n",b"\n")
+}
+
+fn part(root: &[u8], file: &[u8], start: &[u8], stop: &[u8]) -> Option<Vec<u8>> uses fs,alloc,io {
+    let data = load(&root,&file)?;
+    let selected = match std::source_text::unique_section(&data,&start,&stop) {
+        Some(text) => text,
+        None => {
+            eprint_bytes(b"changed shared reader in ");
+            eprint_bytes(&file);
+            eprint_bytes(b"\n");
+            return None;
+        },
+    };
+    let span = std::byte_fields::trim_ascii(&selected);
+    copy(&selected[0..span.end])
+}
+
+fn ranges() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0u64..16 {
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"(");
+        number(&mut out,i*65535);
+        put(&mut out,b", ");
+        number(&mut out,if i == 15 { 1000000u64 } else { (i+1)*65535 });
+        put(&mut out,b")");
+    }
+    finish(out)
+}
+
+fn literal(n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"0x");
+    hexadecimal(&mut out,n,1);
+    finish(out)
+}
+
+fn bytes(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..data.len() {
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,data[i] as u64);
+    }
+    finish(out)
+}
+
+fn words(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if data.len() != 1124 { return None; }
+    let mut out = writer();
+    for i in 0usize..281 {
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"0x");
+        hexadecimal(&mut out,load32(&data,4*i) as u64,1);
+    }
+    finish(out)
+}
+
+fn tail(template: &[u8], c: &Caller, candidate: bool) -> Option<Vec<u8>> uses alloc {
+    if c.closure.len() != 1124 { return None; }
+    let panic = literal(c.panic)?;
+    let suffix = bytes(&c.closure[1120..1124])?;
+    let word = literal(load32(&c.closure,1120) as u64)?;
+    if candidate {
+        let a = replace_unique(&template,b"@CANDIDATE_PANIC@",&panic)?;
+        let b = replace_unique(&a,b"@CANDIDATE_TAIL@",&suffix)?;
+        return replace_unique(&b,b"@CANDIDATE_WORD@",&word);
+    }
+    let a = replace_unique(&template,b"@OLD_PANIC@",&panic)?;
+    let b = replace_unique(&a,b"@OLD_TAIL@",&suffix)?;
+    replace_unique(&b,b"@OLD_WORD@",&word)
+}
+
+fn reader(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let stop = find(&data,b"def priorPanic :",0);
+    if stop >= data.len() { return None; }
+    let mut out = writer();
+    let mut at = 0usize;
+    while at < stop decreases stop-at {
+        let span = line(&data,at)?;
+        if span.next > stop || span.next <= at || span.end > stop { return None; }
+        if !starts_with(&data[at..span.end],b"#print ") {
+            put(&mut out,&data[at..span.end]);
+            put(&mut out,b"\n");
+        }
+        at = span.next;
+    }
+    put(&mut out,b"end NiuePay.A64.AdaptiveCaller\n");
+    let filtered = finish(out)?;
+    replace_all(&filtered,b"NiuePay.",b"CallerInput.")
+}
+
+fn common(root: &[u8], c: &Caller) -> Option<Vec<u8>> uses fs,alloc,io {
+    let mut t = load(&root,b"AdaptiveCaller.lean.in")?;
+    let calls = load(&root,b"ClosureCalls.lean")?;
+    let imports = b"import AdapterCall\nimport Timed\n";
+    if calls.len() < imports.len() || !starts_with(&calls,&imports) {
+        eprint_bytes(b"changed closure imports\n");
+        return None;
+    }
+    t = replace_unique(&t,b"@CALLS@",&calls[imports.len()..calls.len()])?;
+    let rows = ranges()?;
+    t = replace_unique(&t,b"@RANGES@",&rows)?;
+    let covers = part(&root,b"Wrapper.lean.in",b"def covers :",b"variable {ranges :")?;
+    t = replace_unique(&t,b"@COVERS@",&covers)?;
+    let read = part(&root,b"Machine.lean",b"def readWords :",b"/-- A failed read")?;
+    t = replace_unique(&t,b"@READ@",&read)?;
+    let setup = part(&root,b"DescriptorMemory.lean",b"def adapterWords :",b"structure Arguments where")?;
+    t = replace_unique(&t,b"@SETUP@",&setup)?;
+    let guard = part(&root,b"AdapterGuard.lean",b"def guardWords :",b"inductive Decision where")?;
+    t = replace_unique(&t,b"@GUARD@",&guard)?;
+    let exit = part(&root,b"AdapterExit.lean",b"def returnWords :",b"variable {x : Regs}")?;
+    t = replace_unique(&t,b"@EXIT@",&exit)?;
+    let code = part(&root,b"AdapterCall.lean.in",b"def signedImmediate",b"structure Handoff where")?;
+    let bridge = bytes(&c.bridge)?;
+    let adapter = replace_unique(&code,b"@BYTES@",&bridge)?;
+    t = replace_unique(&t,b"@ADAPTER@",&adapter)?;
+    let single = part(&root,b"AdapterCall.lean.in",b"theorem singleBit",b"example (z : Regs)")?;
+    t = replace_unique(&t,b"@SINGLE@",&single)?;
+    let frame = part(&root,b"ClosureFrame.lean",b"def prefixWords :",b"def sp (x : Regs)")?;
+    t = replace_unique(&t,b"@FRAME@",&frame)?;
+    let first = literal(c.first)?;
+    let panic = literal(c.panic)?;
+    let start = literal(c.adapter)?;
+    let target = literal(c.batch)?;
+    let word = literal(load32(&c.bridge,284) as u64)?;
+    t = replace_unique(&t,b"@FIRST@",&first)?;
+    t = replace_unique(&t,b"@PANIC@",&panic)?;
+    t = replace_unique(&t,b"@START@",&start)?;
+    t = replace_unique(&t,b"@BATCH@",&target)?;
+    replace_unique(&t,b"@WORD@",&word)
+}
+
+pub fn source(doc: &[u8], root: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || doc.len() == 0 { return None; }
+    let rows = std::json_value::array_offsets(&doc,0)?;
+    if rows.len() == 0 || rows.len() > 3 { return None; }
+    let c = parse(&doc,rows[0])?;
+    let mut t = common(&root,&c)?;
+    if rows.len() == 1 { return reader(&t); }
+    let previous = parse(&doc,rows[1])?;
+    let body = bytes(&c.closure)?;
+    let image = words(&c.closure)?;
+    t = replace_unique(&t,b"@BYTES@",&body)?;
+    t = replace_unique(&t,b"@WORDS@",&image)?;
+    t = tail(&t,&previous,false)?;
+    if rows.len() == 2 { return replace_unique(&t,b"@CANDIDATE@\n",b""); }
+    if rows.len() != 3 { return None; }
+    let candidate = parse(&doc,rows[2])?;
+    let extra = load(&root,b"AdaptiveCallerCandidate.lean.in")?;
+    let expanded = tail(&extra,&candidate,true)?;
+    replace_unique(&t,b"@CANDIDATE@\n",&expanded)
+}
+
+fn declaration(i: usize) -> Option<Vec<u8>> uses alloc {
+    let names = b"signedExact relocate endian binding singleBit ranges linked arguments lowByte checked rejected firstFailure stop guarded baseline partition links tests frames splitStack missedRow wrongTarget optimized distinctTargets";
+    let span = column(&names,i,32)?;
+    let mut out = writer();
+    put(&mut out,b"NiuePay.A64.");
+    if i < 5 { put(&mut out,b"AdapterCall."); }
+    else if i < 13 { put(&mut out,b"ClosureCalls."); }
+    else { put(&mut out,b"AdaptiveCaller."); }
+    put(&mut out,&names[span.start..span.end]);
+    finish(out)
+}
+
+fn allowed(row: &[u8], name: &[u8]) -> bool uses alloc {
+    matches_axioms(&row,&name,b"") || matches_axioms(&row,&name,b"propext") ||
+    matches_axioms(&row,&name,b"propext, Quot.sound") ||
+    matches_axioms(&row,&name,b"propext, Classical.choice, Quot.sound")
+}
+
+pub fn replay(source: &[u8], log: &[u8], candidate: bool) -> Option<Vec<u8>> {
+    if source.len() == 0 || log.len() == 0 { return None; }
+    let n = if candidate { 24usize } else { 22usize };
+    let flat = replace_all(&log,b",\n ",b", ")?;
+    let mut pos = 0usize;
+    for i in 0usize..n {
+        let span = line(&flat,pos)?;
+        let name = declaration(i)?;
+        if span.start > span.end || span.end > flat.len() || !allowed(&flat[span.start..span.end],&name) {
+            eprint_bytes(b"unexpected axioms\n");
+            return None;
+        }
+        pos = span.next;
+    }
+    if pos != flat.len() { eprint_bytes(b"unexpected Lean reports\n"); return None; }
+    let hash = std::sha256::hex(&source);
+    let mut out = writer();
+    put(&mut out,b"{\"source_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"axiom_reports\":");
+    number(&mut out,n as u64);
+    put(&mut out,b",\"leanchecker\":true}");
+    finish(out)
+}

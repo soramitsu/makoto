@@ -16,7 +16,8 @@ import paired_stats
 from run import compile_commands
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[3] / "formal/native/reconciliation"))
+READERS = HERE.parents[3] / "formal/native/reconciliation"
+sys.path.insert(0, str(READERS))
 import arm
 
 # Tie the comparison to the archived release even when the source checkout moves.
@@ -105,19 +106,20 @@ def carry_fixture(base):
                    digest(base / "measure"))
 
 
-def matching_reference(base, reference=MATCHED):
+def matching_reference(base, reference=MATCHED, *, templates=None):
     """Apply the payment shortcut and optionally the same batch bound to Rust."""
+    templates = templates or HERE
     before = (base / "selfcheck.rs").read_bytes()
     require(sha256(before).hexdigest() == SOURCES["selfcheck.rs"], "different Rust reference")
     start = before.index(b"fn ref_code(")
     end = before.index(b"\n}\n", start) + 3
-    after = before[:start] + (HERE / "matched.rs").read_bytes() + before[end:]
+    after = before[:start] + (templates / "matched.rs").read_bytes() + before[end:]
     require(sha256(after).hexdigest() == MATCHED, "changed matched reference")
     import local_ref
     if reference in (HEADROOM, local_ref.LOCAL, local_ref.DIFFERENCE, local_ref.DELTA):
         # Keep the original checked loop intact as the fallback.
         at = after.index(b"    for i in 0..len {", after.index(b"fn ref_record("))
-        after = after[:at] + (HERE / "room.rs").read_bytes() + after[at:]
+        after = after[:at] + (templates / "room.rs").read_bytes() + after[at:]
     if reference == local_ref.LOCAL:
         after = local_ref.local_reference(after)
     elif reference == local_ref.DIFFERENCE:
@@ -282,17 +284,49 @@ def select_fixture(parser):
     return args, rebuilt_fixture(args.baseline) if args.rebuilt else ORIGINAL
 
 
+def recipe():
+    drivers = {name: value for name, value in SOURCES.items() if name.endswith(".rs")}
+    drivers["main.rs"] = "efd58cf6c62a1c7958d48506e005e1a535462fc51cf2ba24a41792c6837ecd45"
+    return dict(drivers=drivers, plain=compile_commands(False), thread=compile_commands(True))
+
+
 def main():
+    if sys.argv[1:] == ["--recipe"]:
+        sys.stdout.buffer.write(arm.encoded(recipe()))
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path, help="primary run directory from run.py")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--out", type=Path, help="new measurement directory")
     group.add_argument("--replay", type=Path, help="check existing archive without running binaries")
+    # File-oriented observations for the native archive readers. These
+    # use the very same independent references as fresh measurements.
+    group.add_argument("--check-inputs", action="store_true", help=argparse.SUPPRESS)
+    group.add_argument("--reference", action="store_true", help=argparse.SUPPRESS)
+    group.add_argument("--fixture", action="store_true", help=argparse.SUPPRESS)
+    group.add_argument("--profiles", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--templates", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--samples", type=int, help="pairs per mix, multiple of four, default 120")
     parser.add_argument("--require-faster", action="store_true",
                         help="require a lower elapsed median ratio and majority of wins in every profile")
     args, fixture = select_fixture(parser)
+    if args.templates and not args.reference:
+        parser.error("--templates requires --reference")
+    if args.reference:
+        sys.stdout.buffer.write(matching_reference(args.baseline, fixture.reference, templates=args.templates))
+        return
+    if args.fixture:
+        print(json.dumps(dict(image_sha256=fixture.image, object_sha256=fixture.obj, c_sha256=fixture.source,
+                              function_sha256=fixture.body, reference=fixture.reference, headroom=HEADROOM)))
+        return
     body = check_inputs(args.baseline, fixture)
+    if args.check_inputs:
+        sys.stdout.buffer.write(body)
+        return
+    if args.profiles:
+        report, samples = replay(args.profiles, body, fixture)
+        print(json.dumps(dict(samples=samples, slower=slower_profiles(report, samples))))
+        return
     # A standalone slice comparison also has a primary chain. Exclude its
     # clocks just as the multi-control study readers do.
     primary = json.loads((args.baseline / "manifest.json").read_bytes())

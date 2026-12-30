@@ -1,0 +1,330 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_pattern::match_at;
+
+fn quote(out: &mut Writer, name: &[u8]) uses alloc {
+    // Only names taken from ASCII identifier spans are used as keys.
+    put(&mut out,b"\"");
+    put(&mut out,&name);
+    put(&mut out,b"\"");
+}
+
+fn external(line: &[u8]) -> bool {
+    starts_with(&line,b"static ") || starts_with(&line,b"void startup_") ||
+    starts_with(&line,b"void finish_") || starts_with(&line,b"void model_") ||
+    starts_with(&line,b"int model_") || starts_with(&line,b"int main(")
+}
+
+pub fn functions(code: &[u8]) -> Option<Vec<[usize;4]>> {
+    let spans = std::c_tokens::definition_spans(&code,b"z")?;
+    if spans.len() != 14632 { return None; }
+    let mut next = 0usize;
+    let mut step = false;
+    let mut pos = 0usize;
+    while pos < code.len()
+        decreases code.len()-pos
+    {
+        let marker = find(&code,b")\n{\n",pos);
+        if marker >= code.len() { break; }
+        if marker < pos { return None; }
+        pos = marker+1;
+        let mut a = marker;
+        while a > 0 && a <= code.len() && code[a-1] != 10
+            decreases a
+        { a -= 1; }
+        if a > marker { return None; }
+        if next < spans.len() && spans[next][2] == a {
+            let lo = spans[next][0];
+            let hi = spans[next][1];
+            if lo >= hi || hi > marker { return None; }
+            if equal(&code[lo..hi],b"zstep_model") { step = true; }
+            next += 1;
+        } else if !external(&code[a..marker]) { return None; }
+    }
+    if spans.len() != 14632 || next != spans.len() || !step { return None; }
+    Some(spans)
+}
+
+pub fn index(model: &[u8]) -> Option<Vec<u8>> {
+    let spans = functions(&model)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let row = spans[i];
+        if row[0] >= row[1] || row[1] > model.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        quote(&mut out,&model[row[0]..row[1]]);
+        put(&mut out,b","); number(&mut out,row[2] as u64);
+        put(&mut out,b","); number(&mut out,row[3] as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let bytes = finish(out)?;
+    if bytes.len() < 2 { return None; }
+    Some(bytes)
+}
+
+fn declaration(text: &[u8], at: usize) -> Option<std::byte_pattern::Hit> uses alloc {
+    match match_at(&text,b"// register @w@\n@w@ @w@;",at) {
+        Some(m) => Some(m),
+        None => match_at(&text,b"// register @w@\n@w@ @w@ @w@;",at),
+    }
+}
+
+fn registers(text: &[u8]) -> Option<Pool> uses alloc {
+    let mut names = pool();
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let at = find(&text,b"// register ",pos);
+        if at >= text.len() { break; }
+        let m = declaration(&text,at)?;
+        if m.end <= pos || m.captures.len() < 3 { return None; }
+        pos = m.end;
+        let last = m.captures.len()-1;
+        let doubled = std::source_text::replace_all(&m.captures[0],b"z",b"zz")?;
+        let expected = std::bytes::concat(b"z",&doubled)?;
+        if !equal(&expected,&m.captures[last]) { return None; }
+        let n = size(&names);
+        let id = intern(&mut names,&m.captures[0])?;
+        if n != id { return None; }
+    }
+    if size(&names) != 1391 { return None; }
+    Some(names)
+}
+
+fn add_id(items: &mut Vec<u64>, id: usize) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut items,1);
+    if !ok { return None; }
+    vec_push(&mut items,id as u64);
+    Some(())
+}
+
+// Scan every spelling, including shadows, comments and dead statements.
+// An address use counts even inside a lifetime routine.
+fn scan(text: &[u8], symbols: &Pool, address: bool) -> Option<Vec<u64>> uses alloc {
+    let mut seen: Vec<u64> = vec_new();
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let mut start = pos;
+        if address {
+            let at = find(&text,b"&",pos);
+            if at >= text.len() { break; }
+            if at < pos { return None; }
+            pos = at+1;
+            start = pos;
+            while start < text.len()
+                decreases text.len()-start
+            {
+                let c = text[start];
+                if c != 32 && (c < 9 || c > 13) { break; }
+                start += 1;
+            }
+            if start >= text.len() || text[start] != 122 { continue; }
+        }
+        let span = match std::byte_fields::prefixed_identifier(&text,start,b"z") {
+            Some(s) => s, None => { break; },
+        };
+        if address && span.start != start { continue; }
+        if span.end <= pos || span.start >= span.end || span.end > text.len() { return None; }
+        pos = span.end;
+        match locate(&symbols,&text[span.start..span.end]) {
+            Some(id) => { add_id(&mut seen,id)?; },
+            None => {},
+        }
+    }
+    Some(seen)
+}
+
+fn helpers(text: &[u8], spans: &[[usize;4]]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut end = 0usize;
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let a = spans[i][2];
+        let b = spans[i][3];
+        if a < end || a >= b || b > text.len() { return None; }
+        put(&mut out,&text[end..a]);
+        put(&mut out,b"\n");
+        end = b;
+    }
+    if end > text.len() { return None; }
+    put(&mut out,&text[end..text.len()]);
+    let rest = finish(out)?;
+    let mut filtered = writer();
+    let mut pos = 0usize;
+    let init = find(&rest,b"void model_init(",0);
+    let fini = find(&rest,b"void model_fini(",0);
+    if init >= rest.len() || fini >= rest.len() ||
+       find(&rest,b"void model_init(",init+1) < rest.len() ||
+       find(&rest,b"void model_fini(",fini+1) < rest.len() { return None; }
+    while pos < rest.len()
+        decreases rest.len()-pos
+    {
+        let mark = find(&rest,b"// register ",pos);
+        let mut first = mark;
+        if init >= pos && init < first { first = init; }
+        if fini >= pos && fini < first { first = fini; }
+        if first < pos || first > rest.len() { return None; }
+        put(&mut filtered,&rest[pos..first]);
+        if first == rest.len() { break; }
+        if first == mark {
+            let d = declaration(&rest,first)?;
+            if d.end <= pos { return None; }
+            pos = d.end;
+        } else {
+            let stop = find(&rest,b"\n}\n",first);
+            if stop < pos || stop >= rest.len() || rest.len()-stop < 3 { return None; }
+            pos = stop+3;
+        }
+    }
+    finish(filtered)
+}
+
+fn comma(out: &mut Writer, count: usize) uses alloc {
+    if count != 0 { put(&mut out,b","); }
+}
+
+fn display(out: &mut Writer, values: &mut Vec<u64>, skip: usize, labels: &Pool) -> Option<()> uses alloc {
+    let n = std::u64_set::normalize(&mut values);
+    put(&mut out,b"[");
+    let mut used = 0usize;
+    for i in 0usize..n {
+        if i >= values.len() { return None; }
+        if values[i] < skip as u64 { continue; }
+        comma(&mut out,used);
+        used = i+1;
+        let id = values[i] - (skip as u64);
+        if size(&labels) == 0 { number(&mut out,id); }
+        else {
+            if id >= size(&labels) as u64 { return None; }
+            let name = entry(&labels,id as usize)?;
+            quote(&mut out,&name);
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn pair(out: &mut Writer, i: usize, j: u64) -> Option<()> uses alloc {
+    let len = std::byte_writer::length(&out)?;
+    comma(&mut out,len);
+    put(&mut out,b"["); number(&mut out,i as u64);
+    put(&mut out,b","); number(&mut out,j);
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn references(model: &[u8]) -> Option<Vec<u8>> {
+    let regs = registers(&model)?;
+    let spans = functions(&model)?;
+    let mut names = pool();
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let row = spans[i];
+        if row[0] >= row[1] || row[1] > model.len() { return None; }
+        let id = intern(&mut names,&model[row[0]..row[1]])?;
+        if i != id { return None; }
+    }
+    let order = ordered(&names)?;
+    let mut index = pool();
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let key = entry(&names,order[i])?;
+        let id = intern(&mut index,&key)?;
+        if i != id { return None; }
+        comma(&mut out,i); quote(&mut out,&key);
+    }
+    put(&mut out,b"],[");
+    let ids = ordered(&regs)?;
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let key = entry(&regs,ids[i])?;
+        let escaped = std::source_text::replace_all(&key,b"z",b"zz")?;
+        let spelling = std::bytes::concat(b"z",&escaped)?;
+        let n = size(&index);
+        let id = intern(&mut index,&spelling)?;
+        if n != id { return None; }
+        comma(&mut out,i); quote(&mut out,&key);
+    }
+    let mut calls = writer();
+    let mut refs = writer();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        if order[i] >= spans.len() { return None; }
+        let row = spans[order[i]];
+        if row[2] >= row[3] || row[3] > model.len() { return None; }
+        let mut hit = scan(&model[row[2]..row[3]],&index,false)?;
+        let count = std::u64_set::normalize(&mut hit);
+        for j in 0usize..count {
+            if j >= hit.len() { return None; }
+            let target = hit[j];
+            if target < order.len() as u64 { pair(&mut calls,i,target)?; }
+            else { pair(&mut refs,i,target - (order.len() as u64))?; }
+        }
+    }
+    let first = finish(calls)?;
+    let second = finish(refs)?;
+    put(&mut out,b"],["); put(&mut out,&first);
+    put(&mut out,b"],["); put(&mut out,&second); put(&mut out,b"],");
+    let mut escaped = scan(&model,&index,true)?;
+    let rest = helpers(&model,&spans)?;
+    let mut extra = scan(&rest,&index,false)?;
+    let none = pool();
+    display(&mut out,&mut escaped,order.len(),&none)?;
+    put(&mut out,b",");
+    display(&mut out,&mut extra,order.len(),&none)?;
+    put(&mut out,b"]");
+    let bytes = finish(out)?;
+    if bytes.len() < 2 { return None; }
+    Some(bytes)
+}
+
+pub fn observations(changed: bool) -> Option<Vec<u8>> {
+    if !changed { return None; }
+    match registers(b"// register SEE\nsail_int zSEE;\n") { Some(_) => { return None; }, None => {}, }
+    match functions(b"unit zstep_model(void)\n{\n}\n") { Some(_) => { return None; }, None => {}, }
+    let mut labels = pool();
+    let mut keys = pool();
+    intern(&mut keys,b"zalias")?; intern(&mut labels,b"A")?;
+    intern(&mut keys,b"zoutside")?; intern(&mut labels,b"O")?;
+    intern(&mut keys,b"zvisible")?; intern(&mut labels,b"V")?;
+    let body = b"zstart(zvisible);";
+    let text = std::bytes::concat(&body,b"void helper(void) { touch(&zoutside); }\nvoid model_init(void) {\n  init(&zalias);\n}\nvoid model_fini(void) {\n}\n")?;
+    let spans = [[0usize,6,0,body.len()]];
+    let rest = helpers(&text,&spans)?;
+    let mut refs = scan(&body,&keys,false)?;
+    let mut escaped = scan(&text,&keys,true)?;
+    let mut extra = scan(&rest,&keys,false)?;
+    let mut out = writer();
+    put(&mut out,b"[\"wrong model snapshot\",\"missing Sail register\",\"incomplete function index\",");
+    display(&mut out,&mut refs,0,&labels)?;
+    put(&mut out,b",");
+    display(&mut out,&mut escaped,0,&labels)?;
+    put(&mut out,b",");
+    display(&mut out,&mut extra,0,&labels)?;
+    put(&mut out,b"]");
+    let bytes = finish(out)?;
+    if bytes.len() == 0 { return None; }
+    Some(bytes)
+}

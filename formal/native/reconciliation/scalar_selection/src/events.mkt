@@ -1,0 +1,120 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_string::encode_ascii;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+
+struct Totals {
+    keys: Pool,
+    sums: Vec<u64>,
+}
+
+fn add(t: &mut Totals, doc: &[u8], at: usize) -> Option<()> uses alloc {
+    let values = member_offsets(&doc,at)?;
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let label = string(&doc,values[i].key)?;
+        let amount = unsigned(&doc,values[i].value)?;
+        let id = intern(&mut t.keys,&label)?;
+        if id == t.sums.len() {
+            let room = vec_try_reserve(&mut t.sums,1);
+            if !room { return None; }
+            vec_push(&mut t.sums,0);
+        }
+        if id >= t.sums.len() || amount > u64::MAX-t.sums[id] { return None; }
+        t.sums[id] += amount;
+    }
+    Some(())
+}
+
+fn counters(out: &mut Writer, t: &Totals) -> Option<()> uses alloc {
+    let mut first = true;
+    put(&mut out,b"{");
+    for i in 0usize..t.sums.len() {
+        if i >= t.sums.len() { return None; }
+        if t.sums[i] == 0 { continue; }
+        let name = entry(&t.keys,i)?;
+        let key = encode_ascii(&name)?;
+        if !first { put(&mut out,b","); }
+        first = false;
+        put(&mut out,&key);
+        put(&mut out,b":");
+        number(&mut out,t.sums[i]);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn add_column(doc: &[u8], row: usize, name: &[u8], previous: u64) -> Option<u64> uses alloc {
+    let raw = string(&doc,field(&doc,row,&name))?;
+    let value = std::decimal::parse_u64(&raw)?;
+    if value > u64::MAX-previous { return None; }
+    Some(previous+value)
+}
+
+pub fn report(doc: &[u8]) -> Option<Vec<u8>> {
+    let targets = index(&doc,item(&doc,0,0))?;
+    let counts = index(&doc,item(&doc,0,1))?;
+    let calls = index(&doc,item(&doc,0,2))?;
+    if targets.keys.len() != 127 || counts.keys.len() != 127 || calls.keys.len() != 127 {
+        return None;
+    }
+    let mut totals = Totals { keys:pool(), sums:vec_new() };
+    let mut sites = 0u64;
+    let mut positions = 0u64;
+    let mut helpers = 0u64;
+    let mut out = writer();
+    put(&mut out,b"[{");
+    for i in 0usize..127 {
+        if i >= targets.keys.len() { return None; }
+        let start = targets.keys[i].start;
+        let stop = targets.keys[i].end;
+        let at = targets.keys[i].value;
+        if stop > targets.names.len() || start >= stop { return None; }
+        let key = std::bytes::copy(&targets.names[start..stop])?;
+        let label = encode_ascii(&key)?;
+        let observed = get(&counts,&key)?;
+        let n = count(&doc,get(&calls,&key)?)?;
+        if n > 67108864 || helpers > 8589934592 { return None; }
+        helpers += n as u64;
+        let row = field(&doc,at,b"row");
+        sites = add_column(&doc,row,b"call_sites",sites)?;
+        positions = add_column(&doc,row,b"c_positions",positions)?;
+        add(&mut totals,&doc,observed)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&label);
+        let end = std::json::end(&doc,at);
+        if end <= at || end > doc.len() || doc[end-1] != 125 { return None; }
+        put(&mut out,b":");
+        put(&mut out,&doc[at..end-1]);
+        put(&mut out,b",\"events\":");
+        put_json(&mut out,&doc,observed)?;
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"},{\"targets\":127,\"a32\":88,\"a64\":39,\"states\":24384,\"events\":");
+    counters(&mut out,&totals)?;
+    put(&mut out,b",\"sites\":");
+    number(&mut out,sites);
+    put(&mut out,b",\"positions\":");
+    number(&mut out,positions);
+    put(&mut out,b",\"helpers\":");
+    number(&mut out,helpers);
+    put(&mut out,b"}]");
+    let result_bytes = finish(out)?;
+    if result_bytes.len() <= 2 { return None; }
+    Some(result_bytes)
+}

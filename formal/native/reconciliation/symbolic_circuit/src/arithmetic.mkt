@@ -1,0 +1,149 @@
+use gates::gate;
+use gates::select_bit;
+use std::bytes::equal;
+
+fn append(out: &mut Vec<i64>, bit: i64) -> Option<()> uses alloc {
+    if bit == 0 || bit == i64::MIN { return None; }
+    let ok = vec_try_reserve(&mut out,1);
+    if !ok { return None; }
+    vec_push(&mut out,bit);
+    Some(())
+}
+
+pub fn equality(c: &mut Network, left: &[i64], right: &[i64]) -> Option<i64> {
+    if left.len() != right.len() || left.len() == 0 { return None; }
+    // Interleave the XOR and reduction gates to retain the original
+    // generator's order of literal allocation.
+    let mut all = 1i64;
+    for i in 0usize..left.len() {
+        if i >= left.len() || i >= right.len() { return None; }
+        let differs = gate(&mut c,left[i],right[i],true)?;
+        all = gate(&mut c,all,-differs,false)?;
+    }
+    if all == 0 || all == i64::MIN { return None; }
+    Some(all)
+}
+
+fn compare(c: &mut Network, x: &[i64], y: &[i64], signed: bool, inclusive: bool)
+    -> Option<i64> uses alloc
+{
+    let mut value = if inclusive { 1i64 } else { -1i64 };
+    for i in 0usize..x.len() {
+        if i >= x.len() || i >= y.len() || i == usize::MAX { return None; }
+        let a = x[i];
+        let b = y[i];
+        if b == i64::MIN { return None; }
+        // The most significant differing position wins. Only the sign
+        // position reverses the order for signed comparisons.
+        let choice = if signed && i+1 == x.len() { -b } else { b };
+        let unequal = gate(&mut c,a,b,true)?;
+        value = select_bit(&mut c,unequal,choice,value)?;
+    }
+    Some(value)
+}
+
+// Modular product for the 8-bit SLEIGH and 64-bit grouped models. Each bit
+// contributes one shifted partial product. Ignore the final carry.
+fn multiply(c: &mut Network, a: &[i64], b: &[i64]) -> Option<Vec<i64>> uses alloc,io {
+    let width = a.len();
+    if (width != 8 && width != 64) || width != b.len() {
+        eprint_bytes(b"unexpected multiplication width\n");
+        return None;
+    }
+    let mut out = [-1i64;64];
+    for j in 0usize..width {
+        if j >= b.len() { return None; }
+        if width == 64 && b[j] == -1 { continue; }
+        let mut carry = -1i64;
+        for i in j..width {
+            if i < j || i >= 64 || i-j >= a.len() || j >= b.len() { return None; }
+            let current = out[i];
+            let product = gate(&mut c,a[i-j],b[j],false)?;
+            let differs = gate(&mut c,current,product,true)?;
+            let bit = gate(&mut c,differs,carry,true)?;
+            carry = select_bit(&mut c,differs,carry,current)?;
+            out[i] = bit;
+        }
+    }
+    let mut result_bits: Vec<i64> = vec_new();
+    for i in 0usize..width {
+        if i >= 64 { return None; }
+        append(&mut result_bits,out[i])?;
+    }
+    Some(result_bits)
+}
+
+fn pairwise(c: &mut Network, name: &[u8], a: &[i64], b: &[i64]) -> Option<Vec<i64>> uses alloc {
+    let mut out: Vec<i64> = vec_new();
+    let minus = equal(&name,b"bvsub");
+    let mut carry = if minus { 1i64 } else { -1i64 };
+    for i in 0usize..a.len() {
+        if i >= a.len() || i >= b.len() { return None; }
+        let x = a[i];
+        let y = b[i];
+        if x == i64::MIN || y == i64::MIN { return None; }
+        if equal(&name,b"bvxor") {
+            let bit = gate(&mut c,x,y,true)?;
+            append(&mut out,bit)?;
+        } else if equal(&name,b"bvand") {
+            let bit = gate(&mut c,x,y,false)?;
+            append(&mut out,bit)?;
+        } else if equal(&name,b"bvor") {
+            let neither = gate(&mut c,-x,-y,false)?;
+            append(&mut out,-neither)?;
+        } else if minus || equal(&name,b"bvadd") {
+            let operand = if minus { -y } else { y };
+            let parity = gate(&mut c,x,operand,true)?;
+            let sum = gate(&mut c,parity,carry,true)?;
+            append(&mut out,sum)?;
+            carry = select_bit(&mut c,parity,carry,x)?;
+        } else { return None; }
+    }
+    Some(out)
+}
+
+pub fn binary(c: &mut Network, name: &[u8], a: &[i64], b: &[i64],
+              boolean: bool, proposition: bool, profile: u8) -> Option<Vec<i64>> {
+    if profile > 3 { return None; }
+    let sleigh = profile >= 2;
+    if a.len() == 0 || a.len() != b.len() || (boolean && a.len() != 1) { return None; }
+    if !proposition {
+        if boolean { return None; }
+        if sleigh && equal(&name,b"bvmul") {
+            if profile < 3 && a.len() != 8 {
+                eprint_bytes(b"unexpected multiplication width\n");
+                return None;
+            }
+            return multiply(&mut c,&a,&b);
+        }
+        if profile != 3 && equal(&name,b"bvxor") { return None; }
+        return pairwise(&mut c,&name,&a,&b);
+    }
+    let mut out: Vec<i64> = vec_new();
+    if equal(&name,b"=") || equal(&name,b"distinct") {
+        let bit = equality(&mut c,&a,&b)?;
+        append(&mut out,if equal(&name,b"=") { bit } else { -bit })?;
+    } else if boolean {
+        if a.len() != 1 || b.len() != 1 || b[0] == i64::MIN { return None; }
+        if equal(&name,b"=>") {
+            let bad = gate(&mut c,a[0],-b[0],false)?;
+            append(&mut out,-bad)?;
+        } else if sleigh && equal(&name,b"xor") {
+            let v = gate(&mut c,a[0],b[0],true)?;
+            append(&mut out,v)?;
+        } else { return None; }
+    } else {
+        let signed = sleigh && (equal(&name,b"bvslt") || equal(&name,b"bvsgt"));
+        let greater = equal(&name,b"bvugt") || equal(&name,b"bvuge") || (signed && equal(&name,b"bvsgt"));
+        let inclusive = equal(&name,b"bvuge") || equal(&name,b"bvule");
+        if !signed && !greater && !inclusive && !equal(&name,b"bvult") { return None; }
+        if greater {
+            let v = compare(&mut c,&b,&a,signed,inclusive)?;
+            append(&mut out,v)?;
+        } else {
+            let v = compare(&mut c,&a,&b,signed,inclusive)?;
+            append(&mut out,v)?;
+        }
+    }
+    Some(out)
+}

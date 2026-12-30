@@ -1,0 +1,262 @@
+// Recover reads of local selectors from the assignment that consumes
+// each value. A final decoder binding can be later than that assignment.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_fields::identifier;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::bytes::ends_with;
+use std::bytes::starts_with;
+use std::source_text::replace_all;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same;
+use std::json_value::array_offsets;
+
+struct Reads {
+    out: Writer,
+    first: bool,
+}
+
+fn record(reads: &mut Reads, d: &[u8], source: usize, key: usize, line: usize,
+          chain: &[usize], n: usize) -> Option<()> uses alloc {
+    if !reads.first { put(&mut reads.out,b","); }
+    reads.first = false;
+    put(&mut reads.out,b"[");
+    put_json(&mut reads.out,&d,key)?;
+    for i in 0usize..2 {
+        put(&mut reads.out,b",");
+        number(&mut reads.out,unsigned(&d,item(&d,source,i))?);
+    }
+    put(&mut reads.out,b",");
+    number(&mut reads.out,unsigned(&d,line)?);
+    put(&mut reads.out,b",[");
+    for i in 0usize..n {
+        if i >= chain.len() { return None; }
+        if i != 0 { put(&mut reads.out,b","); }
+        put_json(&mut reads.out,&d,chain[i])?;
+    }
+    put(&mut reads.out,b"]]");
+    Some(())
+}
+
+fn visit(reads: &mut Reads, d: &[u8], row: usize, source: usize, term: usize, line: usize,
+         chain: &mut [usize], n: usize, depth: usize) -> Option<()> uses alloc
+    decreases depth
+{
+    if depth == 0 || term >= d.len() { return None; }
+    if d[term] != 91 { return Some(()); }
+    let xs = array_offsets(&d,term)?;
+    if xs.len() == 0 { return None; }
+    if !is_value(&d,xs[0],b"\"id\"") {
+        for i in 1usize..xs.len() {
+            if i >= xs.len() { return None; }
+            visit(&mut reads,&d,row,source,xs[i],line,&mut chain,n,depth-1)?;
+        }
+        return Some(());
+    }
+    if xs.len() != 2 || n >= chain.len() { return None; }
+    let key = xs[1];
+    let name = string(&d,key)?;
+    let escaped = replace_all(&name,b"z",b"zz")?;
+    let c = concat(b"z",&escaped)?;
+    if field(&d,item(&d,row,0),&c) < d.len() || field(&d,item(&d,row,1),&name) < d.len() {
+        return Some(());
+    }
+    for i in 0usize..n {
+        if i >= chain.len() || same(&d,chain[i],key) { return None; }
+    }
+    let expr = field(&d,item(&d,row,2),&name);
+    let positions = array_offsets(&d,field(&d,item(&d,row,3),&name))?;
+    if expr >= d.len() || d[expr] != 91 || positions.len() == 0 { return None; }
+    let multiple = is_value(&d,item(&d,expr,0),b"\"writes\"");
+    if multiple {
+        record(&mut reads,&d,source,key,line,&chain,n)?;
+        if positions.len() == usize::MAX || count(&d,expr)? != positions.len()+1 { return None; }
+    } else if positions.len() != 1 { return None; }
+    if n >= chain.len() { return None; }
+    chain[n] = key;
+    for i in 0usize..positions.len() {
+        if i >= positions.len() || n >= chain.len() { return None; }
+        let part = if multiple { item(&d,expr,i+1) } else { expr };
+        visit(&mut reads,&d,row,source,part,positions[i],&mut chain,n+1,depth-1)?;
+    }
+    Some(())
+}
+
+pub fn uses_of(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let rows = array_offsets(&d,0)?;
+    let mut records = Reads { out:writer(), first:true };
+    let mut chain = [0usize;32];
+    put(&mut records.out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || count(&d,rows[i])? != 5 { return None; }
+        if i != 0 { put(&mut records.out,b","); }
+        records.first = true;
+        put(&mut records.out,b"[");
+        let row = rows[i];
+        let scalar = array_offsets(&d,item(&d,row,4))?;
+        for j in 0usize..scalar.len() {
+            if j >= scalar.len() || count(&d,scalar[j])? != 4 { return None; }
+            let source = scalar[j];
+            let root = item(&d,source,2);
+            let name = string(&d,root)?;
+            let positions = array_offsets(&d,field(&d,item(&d,row,3),&name))?;
+            if positions.len() == 0 { return None; }
+            chain[0] = root;
+            visit(&mut records,&d,row,source,item(&d,source,3),positions[positions.len()-1],
+                  &mut chain,1,64)?;
+        }
+        put(&mut records.out,b"]");
+    }
+    put(&mut records.out,b"]\n");
+    let bytes = std::byte_writer::take(&mut records.out)?;
+    if bytes.len() < 3 { return None; }
+    Some(bytes)
+}
+
+fn token(c: u8) -> bool {
+    c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn mentions(line: &[u8], key: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < line.len()
+        invariant pos <= line.len()
+        decreases line.len()-pos
+    {
+        let start = find(&line,&key,pos);
+        if start < pos || start >= line.len() || key.len() > line.len()-start { return false; }
+        let end = start+key.len();
+        if (start == 0 || !token(line[start-1])) && (end == line.len() || !token(line[end])) {
+            return true;
+        }
+        pos = start+1;
+    }
+    false
+}
+
+fn scale_copy(d: &[u8], lines: &[usize], pos: usize, line: &[u8], key: &[u8])
+    -> Option<()> uses alloc {
+    let prefix = b"COPY(sail_int)(&";
+    if !starts_with(&line,&prefix) || pos >= lines.len() { return None; }
+    let dest = identifier(&line,prefix.len())?;
+    let rest = concat(b", ",&key)?;
+    let tail = concat(&rest,b");")?;
+    if dest.start != prefix.len() || dest.start >= dest.end || dest.end > line.len() ||
+       line[dest.start] != 122 || !equal(&line[dest.end..line.len()],&tail) { return None; }
+    let op = concat(b"= eq_int(",&line[dest.start..dest.end])?;
+    let comparison = concat(&op,b", ")?;
+    for j in 1usize..8 {
+        if j >= lines.len()-pos { break; }
+        let next = string(&d,lines[pos+j])?;
+        if find(&next,&comparison,0) < next.len() { return Some(()); }
+    }
+    None
+}
+
+fn store(d: &[u8], events: &[usize], line: usize) -> Option<bool> uses alloc {
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        if unsigned(&d,item(&d,events[i],1))? == line as u64 { return Some(true); }
+    }
+    Some(false)
+}
+
+fn first_read(d: &[u8], events: &[usize], lines: &[usize], key: &[u8], scale: bool)
+    -> Option<usize> uses alloc {
+    let name = concat(b" ",&key)?;
+    let decl = concat(&name,b";")?;
+    let mut copies = 0usize;
+    let mut first = lines.len();
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let line = string(&d,lines[i])?;
+        if !mentions(&line,&key) || starts_with(&line,b"RECREATE(") ||
+           (ends_with(&line,&decl) && find(&line,b" = ",0) >= line.len()) ||
+           store(&d,&events,i)? { continue; }
+        if !scale { return Some(i); }
+        if copies >= 5 { return None; }
+        if copies < 4 { scale_copy(&d,&lines,i,&line,&key)?; }
+        first = i;
+        copies += 1;
+    }
+    if copies != 5 { return None; }
+    Some(first)
+}
+
+fn preceding(d: &[u8], events: &[usize], which: usize, limit: u64) -> Option<usize> uses alloc {
+    let mut n = 0usize;
+    for i in 0usize..events.len() {
+        if i >= events.len() || n >= events.len() || count(&d,events[i])? != 2 { return None; }
+        if unsigned(&d,item(&d,events[i],which))? < limit { n += 1; }
+    }
+    Some(n)
+}
+
+fn prefix(out: &mut Writer, d: &[u8], row: usize) -> Option<()> uses alloc {
+    if count(&d,row)? != 6 { return None; }
+    let name = string(&d,item(&d,row,0))?;
+    let slot = string(&d,item(&d,row,1))?;
+    let events = array_offsets(&d,item(&d,row,2))?;
+    let reads = array_offsets(&d,item(&d,row,3))?;
+    let lines = array_offsets(&d,item(&d,row,4))?;
+    let tag = array_offsets(&d,item(&d,row,5))?;
+    let word = identifier(&slot,0)?;
+    if word.start != 0 || word.end != slot.len() || reads.len() == 0 || events.len() == 0 {
+        return None;
+    }
+    let pos = first_read(&d,&events,&lines,&slot,equal(&name,b"scale"))?;
+    let visible = preceding(&d,&events,1,pos as u64)?;
+    let early = equal(&name,b"wback");
+    if early {
+        if visible != 1 || events.len() != 2 || tag.len() == 0 || pos >= lines.len() ||
+           !is_value(&d,lines[pos],b"\"if (zwback) {\"") { return None; }
+        let first = unsigned(&d,tag[0])?;
+        let last = unsigned(&d,tag[tag.len()-1])?;
+        if first <= pos as u64 || first > last || last >= unsigned(&d,item(&d,events[1],1))? {
+            return None;
+        }
+    } else if visible != events.len() { return None; }
+    for i in 0usize..reads.len() {
+        if i >= reads.len() || count(&d,reads[i])? != 4 { return None; }
+        let limit = unsigned(&d,item(&d,reads[i],2))?;
+        let source = preceding(&d,&events,0,limit)?;
+        // The second wback store must still be invisible at the tag check.
+        if early && (source == events.len() ||
+           !is_value(&d,item(&d,reads[i],3),b"[\"tagchecked\"]")) { return None; }
+        if source != visible { return None; }
+    }
+    put(&mut out,b"[");
+    number(&mut out,pos as u64);
+    put(&mut out,b",");
+    number(&mut out,visible as u64);
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn prefixes(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let rows = array_offsets(&d,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        prefix(&mut out,&d,rows[i])?;
+    }
+    put(&mut out,b"]\n");
+    let bytes = finish(out)?;
+    if bytes.len() < 3 { return None; }
+    Some(bytes)
+}

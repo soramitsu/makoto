@@ -1,0 +1,464 @@
+// Read only data from an issued evidence packet. Never run a program,
+// object file or build command found in the packet.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::file_args::path_argument;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::same_encoded;
+use std::json_order::sorted_ascii;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn load(root: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::file_snapshot::read(&file,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn pinned(root: &[u8], name: &[u8], limit: usize, digest: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&root,&name)?;
+    std::file_snapshot::read_verified(&file,limit,&digest)
+}
+
+fn stamp(root: &[u8], name: &[u8], digest: &[u8]) -> Option<u64> uses alloc,fs {
+    let file = path(&root,&name)?;
+    let entry = match std::file_snapshot::digest(&file,1099511627776) {
+        Ok(d) => d, Err(_) => { return None; },
+    };
+    if !equal(&digest,&entry.hash) { return None; }
+    Some(entry.size)
+}
+
+fn files(folder: &[u8], repo: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = load(&folder,b"SHA256SUMS",2097152)?;
+    let expected = std::file_manifest::sha256sums(&raw)?;
+    let tree = std::file_manifest::tree(&folder,65536,64,1099511627776)?;
+    let actual = std::json_members::omit_fields(&tree,0,b"[\"SHA256SUMS\"]")?;
+    if !equal(&actual,&expected) { return None; }
+    let rows = member_offsets(&expected,0)?;
+    let data = load(&folder,b"sources.json",1048576)?;
+    let doc = sorted_ascii(&data)?;
+    let entries = std::json_value::encoded(&doc,field(&doc,0,b"source_files"))?;
+    let sources = member_offsets(&entries,0)?;
+    if !std::file_manifest::verify(&repo,&entries,false,33554432) { return None; }
+    let mut out = writer();
+    put(&mut out,b"Matched ");
+    number(&mut out,rows.len() as u64);
+    put(&mut out,b" files and ");
+    number(&mut out,sources.len() as u64);
+    put(&mut out,b" source hashes.\n");
+    finish(out)
+}
+
+// Check that the independently recorded command is exactly the Arm
+// project's second invocation. Reading the command does not evaluate it.
+fn recipe(doc: &[u8]) -> Option<()> uses alloc {
+    let arm = field(&doc,0,b"arm");
+    let release = field(&doc,0,b"release");
+    let revision = string(&doc,field(&doc,arm,b"revision"))?;
+    let archive = string(&doc,field(&doc,release,b"archive"))?;
+    if !equal(&revision,b"329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8") ||
+       !equal(&archive,b"5458e69ac0a5d9f52738d1946509c501897f5487accb9610b1f20c30305d23e0") ||
+       !boolean(&doc,field(&doc,0,b"empty_initial_cache"))? { return None; }
+    let text = string(&doc,item(&doc,field(&doc,arm,b"commands"),1))?;
+    let flat = std::source_text::words(&text)?;
+    let words = std::byte_fields::split_ranges(&flat,b" ")?;
+    let args = array_offsets(&doc,field(&doc,0,b"command"))?;
+    if args.len() != words.len() || args.len() == 0 { return None; }
+    for i in 0usize..args.len() {
+        if i >= words.len() || i >= args.len() { return None; }
+        let a = words[i].start;
+        let b = words[i].end;
+        let value = string(&doc,args[i])?;
+        if a >= b || b > flat.len() || !equal(&flat[a..b],&value) { return None; }
+    }
+    Some(())
+}
+
+fn generation(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let build = b"d380f1f1990f292ebc5477c9a2a55cdcf7c1c8fe6185a1f400cd1b02eefed96f";
+    let model = b"ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748";
+    let input = pinned(&root,b"inputs.json",1048576,&build)?;
+    let source = sorted_ascii(&input)?;
+    recipe(&source)?;
+    let raw = load(&root,b"generation.json",1048576)?;
+    let doc = sorted_ascii(&raw)?;
+    let id = string(&doc,field(&doc,0,b"inputs_sha256"))?;
+    let output = string(&doc,field(&doc,0,b"output_sha256"))?;
+    if !equal(&id,&build) || !equal(&output,&model) { return None; }
+    let generated = path(&root,b"arm-v9.4-a")?;
+    let license = pinned(&generated,b"LICENSE",65536,
+        b"121df4677b246ccb78e33f257c131ee6164067a52c01235bd3d272c82e44dcc4")?;
+    let upstream = pinned(&generated,b"UPSTREAM-LICENSE",65536,
+        b"470baad1c30585afbc64c987c08e122895c89a597052a09df50f1a640b12e2c1")?;
+    let size = stamp(&generated,b"armv9.c",&model)?;
+    if size != unsigned(&doc,field(&doc,0,b"output_bytes"))? { return None; }
+    let log = string(&doc,field(&doc,0,b"build_log_sha256"))?;
+    let length = stamp(&root,b"build.log",&log)?;
+    Some(doc)
+}
+
+fn inputs(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let early = pinned(&root,b"inputs/releases/sail-0.17.1.tbz",33554432,
+        b"11463fe0bb4a494dab408598d37e7a065ffab348753e3134e964edb56da896a2")?;
+    let later = pinned(&root,b"inputs/releases/sail-0.19.tbz",33554432,
+        b"5458e69ac0a5d9f52738d1946509c501897f5487accb9610b1f20c30305d23e0")?;
+    let model = pinned(&root,b"inputs/new/arm-v9.4-a/snapshots/c/armv9.c.gz",33554432,
+        b"44b10531cb18ebbaebf8ac63f1b7a2f73950e693aeef874f216e759f31463d6e")?;
+    pinned(&root,b"base.zip",16777216,
+        b"92f958a03450a49cef492174f7e48eed487fd7d5a93d2eabdceb7096c4b4bbac")
+}
+
+fn helpers(record: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let archive = string(&record,field(&record,0,b"old_sha256"))?;
+    if !equal(&archive,b"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa") { return None; }
+    let recorded = field(&record,0,b"recording");
+    let checked = field(&data,0,b"controls");
+    let removed = std::json_members::omit_fields(&data,0,b"[\"controls\",\"location_offsets\"]")?;
+    if !same_encoded(&record,field(&record,recorded,b"binding"),&removed,0) ||
+       !same_encoded(&record,field(&record,recorded,b"locations"),&data,field(&data,0,b"location_offsets")) ||
+       !same_encoded(&data,field(&data,checked,b"synthetic"),
+           b"{\"relocated_assertions\":55,\"renumbered\":2694,\"static_cells\":932}",0) { return None; }
+    let changes = array_offsets(&data,field(&data,checked,b"rejected"))?;
+    let mut unique = std::byte_pool::pool();
+    for i in 0usize..changes.len() {
+        if i >= changes.len() { return None; }
+        let name = string(&data,changes[i])?;
+        let id = std::byte_pool::intern(&mut unique,&name)?;
+    }
+    if std::byte_pool::size(&unique) != 15 { return None; }
+    Some(())
+}
+
+
+fn matches(d: &[u8], pos: usize, name: &[u8], expected: &[u8]) -> bool uses alloc {
+    match string(&d,field(&d,pos,&name)) { Some(s) => equal(&s,&expected), None => false, }
+}
+
+fn keys(a: &[u8], left: usize, b: &[u8], right: usize, names: &[u8]) -> Option<()> uses alloc {
+    let ranges = std::byte_fields::split_ranges(&names,b" ")?;
+    for i in 0usize..ranges.len() {
+        if i >= ranges.len() { return None; }
+        let x = ranges[i].start;
+        let y = ranges[i].end;
+        if x >= y || y > names.len() { return None; }
+        let first = field(&a,left,&names[x..y]);
+        let second = field(&b,right,&names[x..y]);
+        if !same_encoded(&a,first,&b,second) { return None; }
+    }
+    Some(())
+}
+
+fn source(base: &[u8], doc: &[u8], pos: usize, name: &[u8], limit: usize) -> Option<()> uses fs,alloc {
+    let hash = string(&doc,field(&doc,pos,&name))?;
+    let bytes = pinned(&base,&name,limit,&hash)?;
+    Some(())
+}
+
+fn identity(info: &[u8], base: &[u8]) -> Option<()> uses alloc,fs {
+    let value = string(&info,field(&info,0,b"result"))?;
+    let bytes = std::hex::decode_spaced(&value)?;
+    let digest = std::sha256::hex(&bytes);
+    if bytes.len() != 96 || !equal(&digest,b"66a7bcec79e9e38a82302f156ae1e215bceede3b21f9340c361c49dacf31e72a") ||
+       !matches(&info,0,b"instruction_sha256",b"365bb50d3349777e42fa3f2c55e4c2510e9e90604680e1ef13b5c2563db6fd27") ||
+       unsigned(&info,field(&info,0,b"steps"))? != 20069979 ||
+       unsigned(&info,field(&info,0,b"final_pc"))? != 0x340000000 ||
+       unsigned(&info,field(&info,0,b"packet_bytes"))? != 1303714456 ||
+       unsigned(&info,field(&info,0,b"differing_kinds_segmented"))? != 20068840 ||
+       unsigned(&info,field(&info,0,b"differing_kinds_continuous"))? != 20068072 ||
+       unsigned(&info,field(&info,0,b"differing_flag_bits"))? != 0 { return None; }
+    let proof_hash = string(&info,field(&info,0,b"proof_sha256"))?;
+    let lean = pinned(&base,b"BranchSegments.lean",1048576,&proof_hash)?;
+    let observations = std::json_value::encoded(&info,field(&info,0,b"observations"))?;
+    if !std::file_manifest::verify(&base,&observations,true,1048576) { return None; }
+    Some(())
+}
+
+fn profile(doc: &[u8], base: &[u8], object: &[u8], model: &[u8]) -> Option<()> uses alloc,fs {
+    let seen = field(&doc,0,b"observed");
+    if !matches(&doc,0,b"object",&object) || !matches(&doc,0,b"model",&model) ||
+       boolean(&doc,field(&doc,0,b"trusted_object"))? ||
+       !same_encoded(&doc,field(&doc,seen,b"cases"),b"[320,768,768]",0) ||
+       !same_encoded(&doc,field(&doc,seen,b"changes"),b"[160,192,192]",0) { return None; }
+    let branch = unsigned(&doc,field(&doc,seen,b"BRBFCR_EL1"))?;
+    let debug = unsigned(&doc,field(&doc,seen,b"MDCR_EL3"))?;
+    let limit = unsigned(&doc,field(&doc,seen,b"PMBLIMITR_EL1"))?;
+    if (branch & 128) != 0 || (debug & 0x300000000) != 0 || (limit & 1) != 0 { return None; }
+    let sources = field(&doc,0,b"sources");
+    source(&base,&doc,sources,b"branch_profile_probe.c",1048576)?;
+    source(&base,&doc,sources,b"vector_sail.c",1048576)
+}
+
+fn callbacks(doc: &[u8], base: &[u8], model: &[u8], guards: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let passed = field(&doc,0,b"accepted");
+    let refused = array_offsets(&doc,field(&doc,0,b"refused"))?;
+    if !matches(&doc,0,b"model",&model) || refused.len() != 16 ||
+       unsigned(&doc,field(&doc,passed,b"events"))? != 17315 ||
+       unsigned(&doc,field(&doc,passed,b"delta_sizes"))? != 98 ||
+       unsigned(&doc,field(&doc,passed,b"fetch_orders"))? != 24 ||
+       unsigned(&doc,field(&doc,passed,b"lengths_by_direction"))? != 130 ||
+       unsigned(&doc,field(&doc,passed,b"branch_forms"))? != 40 { return None; }
+    let inputs = field(&doc,0,b"inputs");
+    keys(&doc,inputs,&guards,field(&guards,0,b"sources"),b"kind.h")?;
+    source(&base,&doc,inputs,b"callback_fixture.c",65536)?;
+    std::json_value::encoded(&doc,field(&doc,passed,b"streams"))
+}
+
+fn correction(info: &[u8], part: usize, fresh: bool) -> Option<()> uses alloc {
+    if unsigned(&info,field(&info,part,b"continuous_samples"))? != 20069980 ||
+       unsigned(&info,field(&info,part,b"segmented_samples"))? != 20070012 ||
+       unsigned(&info,field(&info,part,b"repeated_openings"))? != 32 { return None; }
+    let edits = array_offsets(&info,field(&info,part,b"changed_fallthroughs"))?;
+    let mut sum = 0u64;
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let n = unsigned(&info,edits[i])?;
+        if n > 800 || sum > 800-n { return None; }
+        sum += n;
+    }
+    if sum != (if fresh { 800u64 } else { 0u64 }) { return None; }
+    Some(())
+}
+
+fn history(row: &[u8], info: &[u8], part: usize, fresh: bool, continuous: bool)
+    -> Option<()> uses alloc
+{
+    let observations = array_offsets(&row,field(&row,0,b"observations"))?;
+    let n = observations.len();
+    if n == 0 || n != (if continuous { 1usize } else { 33usize }) { return None; }
+    if fresh {
+        if !matches(&row,observations[0],b"boot",b"RESET") ||
+           !matches(&row,observations[n-1],b"final",b"RET") { return None; }
+    } else {
+        if !matches(&row,observations[0],b"boot",b"DIRCALL") ||
+           !matches(&row,observations[n-1],b"final",b"DIRCALL") { return None; }
+    }
+    let mut steps = 0u64;
+    for i in 0usize..n {
+        if i >= observations.len() { return None; }
+        let count = unsigned(&row,field(&row,observations[i],b"steps"))?;
+        if count > 20069979 || steps > 20069979-count { return None; }
+        steps += count;
+    }
+    if steps != 20069979 || observations.len() == 0 { return None; }
+    if continuous || fresh {
+        let stream = if continuous { observations[0] } else { field(&row,0,b"derived_splice") };
+        if !same_encoded(&row,field(&row,stream,b"branch_sha256"),&info,field(&info,part,b"continuous_sha256")) {
+            return None;
+        }
+        if !continuous { keys(&row,stream,&info,part,b"changed_fallthroughs")?; }
+    }
+    Some(())
+}
+
+// A segmented channel includes request identities. Drop exactly that
+// field before comparing visible outputs with an uninterrupted run.
+fn visibility(row: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&row,field(&row,0,b"visible"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    std::byte_writer::put_json(&mut out,&row,field(&row,0,b"matched_packets"))?;
+    put(&mut out,b",[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let event = std::json_value::encoded(&row,rows[i])?;
+        let members = member_offsets(&event,0)?;
+        if i > 0 { put(&mut out,b","); }
+        if field(&event,0,b"request") < event.len() {
+            let visible = std::json_edit::remove_member(&event,0,b"request")?;
+            put(&mut out,&visible);
+        } else { put(&mut out,&event); }
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+
+fn metadata(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = pinned(&root,b"recordings-metadata.json",1048576,
+        b"9863d270872a81a283b2026b71e3d545f113f476171c35aa3a31fb04e563df42")?;
+    let doc = sorted_ascii(&raw)?;
+    let files = field(&doc,0,b"recordings");
+    if !matches(&doc,files,b"recordings/comparison.json",
+        b"994b68ff2f39fdc8d6bece3811fc5ea221078fcebbaebaa0a90183563e9bcc85") { return None; }
+    Some(doc)
+}
+
+// Check the archive before asking unzip for the directory summary and
+// the one manifest member. The channel data can be many gigabytes.
+fn companion(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let native = path(&root,b"native")?;
+    let meta = metadata(&native)?;
+    let hash = string(&meta,field(&meta,0,b"sha256"))?;
+    let details = match std::file_snapshot::digest(&file,u64::MAX) {
+        Ok(d) => d, Err(_) => { return None; },
+    };
+    if !equal(&hash,&details.hash) || details.size != unsigned(&meta,field(&meta,0,b"bytes"))? { return None; }
+    let prefix = string(&meta,field(&meta,0,b"prefix"))?;
+    let member = std::bytes::concat(&prefix,b"contents.sha256")?;
+    if !std::path::is_normal_relative(&member) { return None; }
+    Some(member)
+}
+
+fn listing(meta: &[u8], text: &[u8], manifest: &[u8]) -> Option<()> uses alloc {
+    let summary = std::source_text::words(&text)?;
+    let a = std::byte_fields::column(&summary,0,32)?;
+    let b = std::byte_fields::column(&summary,1,32)?;
+    let c = std::byte_fields::column(&summary,2,32)?;
+    if a.start >= a.end || a.end > summary.len() || b.start >= b.end || b.end > summary.len() ||
+        c.start >= c.end || c.end > summary.len() { return None; }
+    let count = std::decimal::parse_u64(&summary[a.start..a.end])?;
+    let bytes = std::decimal::parse_u64(&summary[c.start..c.end])?;
+    let digest = std::sha256::hex(&manifest);
+    if (!equal(&summary[b.start..b.end],b"files,") && !equal(&summary[b.start..b.end],b"file,")) ||
+       count != unsigned(&meta,field(&meta,0,b"entries"))? ||
+       bytes != unsigned(&meta,field(&meta,0,b"unpacked_bytes"))? ||
+       !matches(&meta,0,b"manifest_sha256",&digest) { return None; }
+    Some(())
+}
+
+fn checked_file(root: &[u8], companion: &[u8], file: &[u8], entry: &[u8], key: &[u8], comparison: &[u8], pos: usize)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let pin = string(&comparison,field(&comparison,pos,&key))?;
+    let qualified = std::template::render_two(b"recordings/@0@/@1@",&entry,&file)?;
+    let files = field(&companion,0,b"recordings");
+    if !matches(&companion,files,&qualified,&pin) { return None; }
+    let folder = path(&root,&entry)?;
+    let limit = if equal(&file,b"build.json") { 1048576usize } else { 2097152usize };
+    let raw = pinned(&folder,&file,limit,&pin)?;
+    sorted_ascii(&raw)
+}
+
+fn run_report(root: &[u8], companion: &[u8], info: &[u8], key: &[u8], observed: &[u8], fresh: bool, continuous: bool)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let mode = if continuous { copy(b"continuous")? } else { copy(b"segments")? };
+    let folder = if fresh { copy(&mode)? } else { std::bytes::concat(b"snapshot-",&mode)? };
+    let part = field(&info,0,&key);
+    let record = field(&info,field(&info,part,b"recordings"),&mode);
+    let build = checked_file(&root,&companion,b"build.json",&folder,b"build_sha256",&info,record)?;
+    let row = checked_file(&root,&companion,b"report.json",&folder,b"report_sha256",&info,record)?;
+    let inputs = field(&build,0,b"inputs");
+    keys(&observed,field(&observed,0,b"inputs"),&build,inputs,b"step_stream.h regenerated_run.h kind.h")?;
+    keys(&build,0,&info,part,b"object_sha256")?;
+    keys(&build,0,&info,record,b"executable_sha256")?;
+    keys(&row,0,&info,part,b"model_sha256")?;
+    keys(&row,0,&info,0,b"steps final_pc result packet_bytes")?;
+    if !same_encoded(&build,field(&build,inputs,b"armv9.c"),&info,field(&info,part,b"model_sha256")) ||
+       !boolean(&row,field(&row,0,b"full_schedule"))? ||
+       !matches(&row,0,b"mode",&mode) || !matches(&row,0,b"profile",&key) ||
+       boolean(&row,field(&row,0,b"uninterrupted"))? != continuous ||
+       !same_encoded(&row,field(&row,0,b"observation_sources"),&info,field(&info,0,b"observations")) ||
+       !same_encoded(&row,field(&row,0,b"packet_reference_sha256"),&info,field(&info,0,b"instruction_sha256")) {
+        return None;
+    }
+    history(&row,&info,part,fresh,continuous)?;
+    visibility(&row)
+}
+
+fn trial(root: &[u8], companion: &[u8], arm: &[u8], base: &[u8], info: &[u8], key: &[u8], fresh: bool)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let part = field(&info,0,&key);
+    correction(&info,part,fresh)?;
+    let probe_raw = if fresh { load(&arm,b"probe-new.json",1048576)? }
+                    else { load(&arm,b"probe-old.json",1048576)? };
+    let probe = sorted_ascii(&probe_raw)?;
+    let object = string(&probe,field(&probe,0,b"object"))?;
+    let model = if fresh { b"ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748" }
+                else { b"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa" };
+    if !matches(&info,part,b"model_sha256",&model) || !matches(&info,part,b"object_sha256",&object) {
+        return None;
+    }
+    let guard_raw = if fresh { pinned(&arm,b"profile-new.json",65536,
+                        b"0bf2777216f3632854096d96bdebb23fd634475d913b19ebf4920119d79bff27")? }
+                    else { pinned(&arm,b"profile-old.json",65536,
+                        b"3ab2957f589b58e671f71ee6983c401b9d0f02fb0f658d6f5068fddaafac31bd")? };
+    let guards = sorted_ascii(&guard_raw)?;
+    profile(&guards,&base,&object,&model)?;
+    let callback_raw = if fresh { pinned(&arm,b"callbacks-new.json",65536,
+                           b"d07825564375ff439f090f4f19c78c25d85256e45dc0fe30bf2241872fcf5d24")? }
+                       else { pinned(&arm,b"callbacks-old.json",65536,
+                           b"8b076bed6a29e7a633a3dcbd47e493e31a999e43b4d33380842dbde4ec59a338")? };
+    let observed = sorted_ascii(&callback_raw)?;
+    let streams = callbacks(&observed,&base,&model,&guards)?;
+    let pieces = run_report(&root,&companion,&info,&key,&observed,fresh,false)?;
+    let live = run_report(&root,&companion,&info,&key,&observed,fresh,true)?;
+    if !equal(&pieces,&live) { return None; }
+    std::template::render_two(b"[@0@,@1@]",&streams,&live)
+}
+
+fn recordings(root: &[u8], base: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let native = path(&root,b"native")?;
+    let arm = path(&root,b"arm64")?;
+    let raw = pinned(&native,b"comparison.json",2097152,
+        b"994b68ff2f39fdc8d6bece3811fc5ea221078fcebbaebaa0a90183563e9bcc85")?;
+    let info = sorted_ascii(&raw)?;
+    identity(&info,&base)?;
+    let companion = metadata(&native)?;
+    let first = trial(&native,&companion,&arm,&base,&info,b"snapshot",false)?;
+    let second = trial(&native,&companion,&arm,&base,&info,b"regenerated",true)?;
+    if !equal(&first,&second) { return None; }
+    copy(b"Matched four recording reports and their build identities.\n")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"options") {
+        let args = std::cli::arguments(2,5)?;
+        let doc = std::cli_options::object(&args,b"packet recordings",b"reextract")?;
+        if field(&doc,0,b"packet") == doc.len() { return None; }
+        return Some(doc);
+    }
+    let root = path_argument(2)?;
+    if equal(&mode,b"files") {
+        let repo = path_argument(3)?;
+        return files(&root,&repo);
+    }
+    if equal(&mode,b"companion") {
+        let zip = path_argument(3)?;
+        return companion(&root,&zip);
+    }
+    if equal(&mode,b"listing") {
+        let native = path(&root,b"native")?;
+        let meta = metadata(&native)?;
+        let text = std::file_args::read_argument(3,65536)?;
+        let manifest = std::file_args::read_argument(4,16777216)?;
+        listing(&meta,&text,&manifest)?;
+        return copy(b"Matched the complete recording ZIP and its file list.\n");
+    }
+    if equal(&mode,b"recordings") {
+        let base = path_argument(3)?;
+        return recordings(&root,&base);
+    }
+    if equal(&mode,b"generation") { return generation(&root); }
+    if equal(&mode,b"inputs") { return inputs(&root); }
+    if equal(&mode,b"helpers") {
+        let raw = std::file_args::read_argument(2,2097152)?;
+        let other = std::file_args::read_argument(3,1048576)?;
+        let record = sorted_ascii(&raw)?;
+        let evidence = sorted_ascii(&other)?;
+        helpers(&record,&evidence)?;
+        return copy(b"ok\n");
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Sail archive or source binding\n"); 1 },
+    }
+}

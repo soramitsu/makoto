@@ -1,0 +1,62 @@
+mod forms;
+mod clauses;
+mod routes;
+mod bindings;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_object::checked;
+
+fn doc(pos: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(pos,16*1024*1024)?;
+    checked(&raw)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    let profile = read_argument(2,16384)?;
+    let pin = std::sha256::hex(&profile);
+    if !equal(&pin,b"13a666624cc2f60e8ffef143419ef475e9b0a80a46c4b3cad426393ed405cc77") { return None; }
+    let plan = checked(&profile)?;
+    if equal(&mode,b"clauses") {
+        let sites = doc(3)?;
+        let src = read_argument(4,12*1024*1024)?;
+        let sail = read_argument(5,64*1024*1024)?;
+        let template = read_argument(6,65536)?;
+        let routes = doc(7)?;
+        let masks = clauses::read(&plan,&sites,&src,&sail,&template)?;
+        let inputs = forms::requests(&masks)?;
+        routes::verify(&plan,&routes,&masks,&inputs)?;
+        return Some(masks);
+    }
+    if equal(&mode,b"instrument") {
+        let code = read_argument(3,512*1024*1024)?;
+        let probe = read_argument(4,65536)?;
+        let driver = read_argument(5,65536)?;
+        return bindings::instrument(&code,&probe,&driver);
+    }
+    let masks = doc(3)?;
+    if equal(&mode,b"bindings") {
+        let sail = read_argument(4,64*1024*1024)?;
+        let source = doc(5)?;
+        let generated = doc(6)?;
+        let bodies = doc(7)?;
+        let enums = doc(8)?;
+        let tree = read_argument(9,16*1024*1024)?;
+        return bindings::check(&plan,&sail,&source,&generated,&bodies,&enums,&tree,&masks);
+    }
+    if equal(&mode,b"requests") { return forms::requests(&masks); }
+    if equal(&mode,b"observations") {
+        let raw = read_argument(4,65536)?;
+        let template = read_argument(5,65536)?;
+        return forms::observations(&plan,&masks,&raw,&template);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid scalar conversion decoder or observation\n"); 1 },
+    }
+}

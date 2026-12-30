@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from hashlib import sha256
 import json
 from pathlib import Path
 import platform
@@ -10,13 +11,28 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[2] / "formal/native"))
-from norito import digest, sha, write_json
 sys.path.insert(0, str(HERE.parent / "benchmark"))
 from strict_scalar import SANITIZE, SEED, SELFHOST, bind
 
 # Both original 7,044-case comparisons at Iroha 89227f74 have this digest.
 ARCHIVE = "be446dc149de46366ed4124d06971e5be5a69fcb134fcaedd41b8239d3f84db8"
+
+
+def sha(data):
+    return sha256(data).hexdigest()
+
+
+def write_json(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temp:
+        name = Path(temp.name)
+        try:
+            json.dump(value, temp, indent=2, sort_keys=True)
+            temp.write("\n")
+            temp.close()
+            name.replace(path)
+        finally:
+            name.unlink(missing_ok=True)
+
 
 ENTRIES = ("text::empty", "text::assign", "text::length", "encoder::start", "encoder::write_text", "encoder::seal")
 ALIGNMENTS = (1, 8, 16, 32, 64, 128)
@@ -61,7 +77,7 @@ def check_abi(core, names):
 
 def entry_indices(core_bytes, build, entries=ENTRIES, validate=check_abi):
     canonical = core_bytes.removesuffix(b"\n")
-    if digest("core", canonical) != build["canonical_core"]:
+    if "sha256:" + sha(b"makoto.core.v1\0" + canonical) != build["canonical_core"]:
         raise ValueError("Core differs from the library build receipt")
     core = json.loads(canonical)
     functions = core["fns"]

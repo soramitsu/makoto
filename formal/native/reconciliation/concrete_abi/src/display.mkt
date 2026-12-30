@@ -1,0 +1,619 @@
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::ordered;
+use std::json::field;
+use std::json::item;
+use std::source_text::replace_unique;
+use access::Plan;
+use std::byte_pool::Pool;
+use std::byte_writer::Writer;
+use std::json_object::Index;
+
+struct Types {
+    enums: Index,
+    structs: Index,
+    globals: Index,
+    registers: Index,
+    fields: Index,
+    vals: Index,
+    widths: Index,
+}
+
+/// Keep C functions in dependency order across helpers and targets.
+struct Definitions {
+    names: Pool,
+    code: Writer,
+}
+
+// Render the typed Sail values at the helper boundary. Nested record
+// definitions must precede the functions that call them.
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::find;
+use std::byte_fields::identifier;
+use std::byte_fields::split_ranges;
+use std::byte_fields::trim_ascii;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::template::render_one;
+use std::template::render_two;
+use std::decimal::digits;
+
+fn types(doc: &[u8]) -> Option<Types> uses alloc {
+    let t = index(&doc,0)?;
+    Some(Types {
+        enums:index(&doc,get(&t,b"enums")?)?,
+        structs:index(&doc,get(&t,b"structs")?)?,
+        globals:index(&doc,get(&t,b"globals")?)?,
+        registers:index(&doc,get(&t,b"registers")?)?,
+        fields:index(&doc,get(&t,b"fields")?)?,
+        vals:index(&doc,get(&t,b"vals")?)?,
+        widths:index(&doc,get(&t,b"widths")?)?,
+    })
+}
+
+pub fn name(key: &[u8]) -> Option<Vec<u8>> {
+    if key.len() < 2 || key[0] != 122 { return None; }
+    let part = identifier(&key,0)?;
+    if part.start != 0 || part.end != key.len() { return None; }
+    std::source_text::replace_all(&key[1..key.len()],b"zz",b"z")
+}
+
+fn width(doc: &[u8], s: &Types, ty: &[u8]) -> Option<u64> {
+    match get(&s.widths,&ty) {
+        Some(pos) => { return std::json_value::unsigned(&doc,pos); },
+        None => {},
+    }
+    if ty.len() < 7 || !starts_with(&ty,b"bits(") || ty[ty.len()-1] != 41 { return None; }
+    std::decimal::parse_u64(&ty[5..ty.len()-1])
+}
+
+fn scalar(ty: &[u8], x: &[u8], bits: u64) -> Option<Vec<u8>> uses alloc {
+    if equal(&ty,b"uint64_t") || equal(&ty,b"fbits") {
+        if bits == 0 || bits > 64 { return None; }
+        let n = digits(bits)?;
+        return render_two(b"out(\"b@0@:%llx \",(unsigned long long)(@1@));",&n,&x);
+    }
+    if equal(&ty,b"real") { return render_one(b"gmp_fprintf(stream,\"q%Qd \",@0@);",&x); }
+    if equal(&ty,b"sail_int") { return render_one(b"gmp_fprintf(stream,\"i%Zd \",@0@);",&x); }
+    if equal(&ty,b"int64_t") { return render_one(b"out(\"i%lld \",(long long)(@0@));",&x); }
+    if equal(&ty,b"sbits") {
+        return render_one(b"out(\"b%llu:%llx \",(unsigned long long)(@0@).len,(unsigned long long)(@0@).bits);",&x);
+    }
+    if equal(&ty,b"lbits") {
+        return render_one(b"gmp_fprintf(stream,\"b%lu:%Zx \",(unsigned long)(@0@).len,*(@0@).bits);",&x);
+    }
+    if equal(&ty,b"unit") { return render_one(b"if((@0@)!=UNIT) _exit(61); out(\"u \");",&x); }
+    if equal(&ty,b"bool") { return render_one(b"out((@0@)?\"t \":\"f \");",&x); }
+    None
+}
+
+fn enumeration(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let cases = array_offsets(&doc,pos)?;
+    let mut out = writer();
+    put(&mut out,b"switch(v) {\n");
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let symbol = string(&doc,cases[i])?;
+        let label = name(&symbol)?;
+        let arm = render_two(b"case @0@: out(\"e@1@ \"); break;\n",&symbol,&label)?;
+        put(&mut out,&arm);
+    }
+    put(&mut out,b"default: _exit(62); }");
+    finish(out)
+}
+
+fn tuple(key: &[u8]) -> Option<[u64;2]> {
+    if equal(&key,b"ztuple_z8z5bvzCz0z5bv4z9") { return Some([0u64,4u64]); }
+    if equal(&key,b"ztuple_z8z5sbv64zCz0z5bv1z9") { return Some([0u64,1u64]); }
+    if equal(&key,b"ztuple_z8z5bv4zCz0z5bvz9") { return Some([4u64,0u64]); }
+    if equal(&key,b"ztuple_z8z5bvzCz0z5boolz9") { return Some([0u64,0u64]); }
+    None
+}
+
+fn member_width(doc: &[u8], s: &Types, key: &[u8], label: &[u8], slot: usize) -> Option<u64> uses alloc {
+    match tuple(&key) {
+        Some(widths) => { if slot >= 2 { return None; } return Some(widths[slot]); },
+        None => {},
+    }
+    let record = name(&key)?;
+    if equal(&label,b"bits") { return width(&doc,&s,&record); }
+    let members = index(&doc,get(&s.fields,&record)?)?;
+    let ty = string(&doc,get(&members,&label)?)?;
+    width(&doc,&s,&ty)
+}
+
+struct Member {
+    ty: Vec<u8>,
+    symbol: Vec<u8>,
+}
+
+fn members(key: &[u8], text: &[u8]) -> Option<Vec<Member>> uses alloc {
+    let spans = split_ranges(&text,b";")?;
+    let mut result_rows: Vec<Member> = vec_new();
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let a = spans[i].start;
+        let b = spans[i].end;
+        if a > b || b > text.len() { return None; }
+        let trim = trim_ascii(&text[a..b]);
+        if trim.start >= trim.end { continue; }
+        if trim.end > b-a { return None; }
+        let stop = a+trim.end;
+        let mut k = stop;
+        while k > a+trim.start && k <= text.len() && text[k-1] != 32
+            decreases k
+        { k -= 1; }
+        if k <= a+trim.start || k >= stop { return None; }
+        let symbol = copy(&text[k..stop])?;
+        if equal(&key,b"zTMState") && !std::byte_fields::contains_word(b"zdepth zRt znPC",&symbol) { continue; }
+        let ty = copy(&text[a+trim.start..k-1])?;
+        let ok = vec_try_reserve(&mut result_rows,1);
+        if !ok { return None; }
+        vec_push(&mut result_rows,Member {ty:ty,symbol:symbol});
+    }
+    if equal(&key,b"zTMState") && result_rows.len() != 3 { return None; }
+    Some(result_rows)
+}
+
+fn value(defs: &mut Definitions, doc: &[u8], s: &Types, ty: &[u8], x: &[u8], bits: u64, depth: usize)
+    -> Option<Vec<u8>> uses alloc decreases depth {
+    let tag = starts_with(&ty,b"enum ");
+    if !tag && !starts_with(&ty,b"struct ") { return scalar(&ty,&x,bits); }
+    if depth == 0 { return None; }
+    let offset = find(&ty,b" ",0);
+    if offset >= ty.len() { return None; }
+    let key = copy(&ty[offset+1..ty.len()])?;
+    let call = render_two(b"dump_@0@(@1@);",&key,&x)?;
+    if locate(&defs.names,&key) != None { return Some(call); }
+    let mut body = writer();
+    if tag {
+        let rows = enumeration(&doc,get(&s.enums,&key)?)?;
+        put(&mut body,&rows);
+    } else {
+        let decl = string(&doc,get(&s.structs,&key)?)?;
+        let rows = members(&key,&decl)?;
+        let pair = tuple(&key) != None;
+        if pair && rows.len() != 2 { return None; }
+        if pair { put(&mut body,b"out(\"p"); } else { put(&mut body,b"out(\"r"); }
+        number(&mut body,rows.len() as u64);
+        put(&mut body,b" \");");
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let label = name(&rows[i].symbol)?;
+            if !pair {
+                let line = render_one(b"\nout(\"@0@ \");",&label)?;
+                put(&mut body,&line);
+            }
+            let w = if equal(&rows[i].ty,b"uint64_t") {
+                member_width(&doc,&s,&key,&label,i)?
+            } else { 0u64 };
+            let access = concat(b"v.",&rows[i].symbol)?;
+            let stmt = value(&mut defs,&doc,&s,&rows[i].ty,&access,w,depth-1)?;
+            put(&mut body,b"\n");
+            put(&mut body,&stmt);
+        }
+    }
+    let text = finish(body)?;
+    let header = render_two(b"static void dump_@0@(@1@ v) {\n",&key,&ty)?;
+    if size(&defs.names) > 0 { put(&mut defs.code,b"\n"); }
+    let _id = intern(&mut defs.names,&key)?;
+    put(&mut defs.code,&header);
+    put(&mut defs.code,&text);
+    put(&mut defs.code,b"\n}");
+    Some(call)
+}
+
+fn show(defs: &mut Definitions, doc: &[u8], s: &Types, ty: &[u8], expr: &[u8], bits: u64)
+    -> Option<Vec<u8>> uses alloc {
+    value(&mut defs,&doc,&s,&ty,&expr,bits,32)
+}
+
+fn observations(defs: &mut Definitions, doc: &[u8], s: &Types, p: &Plan)
+    -> Option<Vec<u8>> uses alloc {
+    let keys = ordered(&p.globals)?;
+    let mut out = writer();
+    put(&mut out,b"static void observe(void) {\n");
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let key = entry(&p.globals,keys[i])?;
+        let ty = string(&doc,get(&s.globals,&key)?)?;
+        let label = name(&key)?;
+        let bits = if equal(&ty,b"uint64_t") {
+            let reg = string(&doc,get(&s.registers,&label)?)?;
+            width(&doc,&s,&reg)?
+        } else { 0u64 };
+        put(&mut out,b"switch(target) {\n");
+        let mut any = false;
+        let mut last = 0usize;
+        for j in 0usize..p.sites.len() {
+            if j >= p.sites.len() || i >= keys.len() { return None; }
+            let pair = p.sites[j];
+            if pair[0] != keys[i] || (any && pair[1] == last) { continue; }
+            if any { put(&mut out,b" "); }
+            put(&mut out,b"case ");
+            number(&mut out,pair[1] as u64);
+            put(&mut out,b":");
+            last = pair[1];
+            any = true;
+        }
+        let stmt = show(&mut defs,&doc,&s,&ty,&key,bits)?;
+        let text = render_two(b"\nout(\"reg @0@ \");\n@1@\nbreak; }\n",&label,&stmt)?;
+        put(&mut out,&text);
+    }
+    put(&mut out,b"out(\". \");\n}");
+    finish(out)
+}
+
+fn dynamic(d: &[u8], params: &[usize], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut pos = params.len();
+    for i in 0usize..params.len() {
+        if i >= params.len() { return None; }
+        let label = string(&d,item(&d,params[i],0))?;
+        if equal(&label,&key) {
+            if pos < params.len() { return None; }
+            pos = i;
+        }
+    }
+    if pos == params.len() { return None; }
+    let index_text = digits(pos as u64)?;
+    render_one(b"args[@0@]",&index_text)
+}
+
+fn argument(defs: &mut Definitions, doc: &[u8], s: &Types, d: &[u8], params: &[usize], j: usize)
+    -> Option<[Vec<u8>;2]> uses alloc {
+    if j >= params.len() { return None; }
+    let c = string(&d,item(&d,params[j],3))?;
+    let index_text = digits(j as u64)?;
+    let mut x = render_one(b"args[@0@]",&index_text)?;
+    let mut bits = 0u64;
+    if equal(&c,b"sail_int") {
+        x = render_one(b"number[@0@]",&index_text)?;
+    } else if equal(&c,b"sbits") || equal(&c,b"lbits") || equal(&c,b"uint64_t") {
+        let ty = string(&d,item(&d,params[j],2))?;
+        if ty.len() < 7 || !starts_with(&ty,b"bits(") || ty[ty.len()-1] != 41 { return None; }
+        let w = if ty[5] == 39 {
+            if equal(&c,b"uint64_t") { return None; }
+            dynamic(&d,&params,&ty[6..ty.len()-1])?
+        } else {
+            bits = std::decimal::parse_u64(&ty[5..ty.len()-1])?;
+            digits(bits)?
+        };
+        if equal(&c,b"sbits") { x = render_two(b"((sbits){@0@,@1@})",&w,&x)?; }
+        if equal(&c,b"lbits") { x = render_two(b"((lbits){@0@,&number[@1@]})",&w,&index_text)?; }
+    }
+    let stmt = show(&mut defs,&doc,&s,&c,&x,bits)?;
+    Some([x,stmt])
+}
+
+fn cases(defs: &mut Definitions, doc: &[u8], s: &Types, d: &[u8], rows: &[usize], tracing: bool)
+    -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let k = string(&d,item(&d,rows[i],0))?;
+        let sig = item(&d,rows[i],1);
+        let label = string(&d,field(&d,sig,b"name"))?;
+        let expected = name(&k)?;
+        if !equal(&label,&expected) { return None; }
+        let formal = field(&d,sig,b"unit_formal");
+        let unit = if std::json::is_value(&d,formal,b"null") { false }
+            else if formal < d.len() && d[formal] == 34 {
+                let symbol = string(&d,formal)?;
+                symbol.len() != 0
+            } else { std::json_value::boolean(&d,formal)? };
+        let params = array_offsets(&d,field(&d,sig,b"parameters"))?;
+        if params.len() > 32 || unit != (params.len() == 0) { return None; }
+        if i > 0 { put(&mut out,b"\n"); }
+        put(&mut out,b"case ");
+        number(&mut out,i as u64);
+        put(&mut out,b":\nout(\"");
+        put(&mut out,&label);
+        put(&mut out,b" ");
+        let mut args = writer();
+        if unit {
+            put(&mut args,b"UNIT");
+            put(&mut out,b"1 \"); out(\"u \");");
+        } else {
+            number(&mut out,params.len() as u64);
+            put(&mut out,b" \");");
+            for j in 0usize..params.len() {
+                let pair = argument(&mut defs,&doc,&s,&d,&params,j)?;
+                if j > 0 { put(&mut args,b","); }
+                put(&mut args,&pair[0]);
+                put(&mut out,b" ");
+                put(&mut out,&pair[1]);
+            }
+        }
+        let arguments = finish(args)?;
+        let call = render_two(b"@0@(@1@)",&k,&arguments)?;
+        put(&mut out,b" observe();\nresult=");
+        if tracing {
+            put(&mut out,b"traced ? trace_");
+            put(&mut out,&call);
+            put(&mut out,b" : ");
+        }
+        put(&mut out,&call);
+        put(&mut out,b"; break;");
+    }
+    finish(out)
+}
+
+fn prelude(out: &mut Writer, doc: &[u8], s: &Types, key: &[u8], alias: bool) -> Option<()> uses alloc {
+    match get(&s.enums,&key) {
+        Some(pos) => {
+            let items = std::json_array::join_strings(&doc,pos,b", ")?;
+            let line = render_two(b"enum @0@ { @1@ };\n",&key,&items)?;
+            put(&mut out,&line);
+        },
+        None => {
+            let fields = string(&doc,get(&s.structs,&key)?)?;
+            let line = render_two(b"struct @0@ {@1@};\n",&key,&fields)?;
+            put(&mut out,&line);
+        },
+    }
+    if alias {
+        let line = render_one(b"typedef struct @0@ @0@;\n",&key)?;
+        put(&mut out,&line);
+    }
+    Some(())
+}
+
+fn gpr(i: usize) -> Option<Vec<u8>> uses alloc {
+    let j = digits(i as u64)?;
+    concat(b"zR",&j)
+}
+
+// The direct program links against the original object. Declare only
+// observed globals, the fixed reset bank and the selected entry points.
+fn external(out: &mut Writer, doc: &[u8], s: &Types, uses_list: &mut Pool, names: &mut Pool,
+            model: &[u8], spans: &[[usize;2]]) -> Option<()> uses alloc {
+    let fixed = b"zCPTR_EL3 zZCR_EL3 zSMCR_EL3 zTCR_EL3 zCPACR_EL1 zFPEXC32_EL2 zPSTATE z__currentCond z__ThisInstr z__ThisInstrEnc z__BranchTaken z_PC zSP_EL0 z_Z z_P z_ZA z_ZT0 zFPSR";
+    let tags = split_ranges(&fixed,b" ")?;
+    for i in 0usize..tags.len() {
+        if i >= tags.len() { return None; }
+        let a = tags[i].start;
+        let b = tags[i].end;
+        if a >= b || b > fixed.len() { return None; }
+        let _id = intern(&mut uses_list,&fixed[a..b])?;
+    }
+    for i in 0usize..31usize {
+        let key = gpr(i)?;
+        let _id = intern(&mut uses_list,&key)?;
+    }
+    let mut globals = writer();
+    let order = ordered(&uses_list)?;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let key = entry(&uses_list,order[i])?;
+        let ty = string(&doc,get(&s.globals,&key)?)?;
+        let pos = find(&ty,b" ",0);
+        if pos < ty.len() {
+            let _id = intern(&mut names,&ty[pos+1..ty.len()])?;
+        }
+        let line = render_two(b"extern @0@ @1@;\n",&ty,&key)?;
+        put(&mut globals,&line);
+    }
+    put(&mut out,b"#include \"sail.h\"\n#include <stdio.h>\n#include <stdlib.h>\n");
+    prelude(&mut out,&doc,&s,b"zz5vecz8z5bvz9",true)?;
+    prelude(&mut out,&doc,&s,b"zz5vecz8z5bv64z9",true)?;
+    let types_used = ordered(&names)?;
+    for i in 0usize..types_used.len() {
+        if i >= types_used.len() { return None; }
+        let key = entry(&names,types_used[i])?;
+        prelude(&mut out,&doc,&s,&key,false)?;
+    }
+    let start = find(&model,b"enum kind_zexception {",0);
+    let end = find(&model,b"static void CREATE(zexception)",start);
+    if start >= end || end >= model.len() { return None; }
+    put(&mut out,&model[start..end]);
+    put(&mut out,b"\nextern bool have_exception;\nextern struct zexception *current_exception;\n");
+    put(&mut out,b"extern void model_init(void);\nextern void model_fini(void);\nextern unit z__InitSystem(unit);\n");
+    let rows = finish(globals)?;
+    put(&mut out,&rows);
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let a = spans[i][0];
+        let b = spans[i][1];
+        if a >= b || b > model.len() { return None; }
+        let stop = find(&model,b"\n",a);
+        if stop <= a || stop >= b { return None; }
+        put(&mut out,&model[a..stop]);
+        put(&mut out,b";\n");
+    }
+    Some(())
+}
+
+// A void helper takes its return value by pointer in the first slot.
+// Include the pointer in the C call, but exclude it from Sail arity and
+// argument numbering.
+fn wrapper(defs: &mut Definitions, doc: &[u8], s: &Types, source: &[u8], key: &[u8], header: &[u8])
+    -> Option<Vec<u8>> uses alloc {
+    let label = name(&key)?;
+    let pattern = render_one(b" @0@(",&key)?;
+    let stop = find(&header,&pattern,0);
+    if stop == 0 || stop >= header.len() || pattern.len() >= header.len()-stop ||
+       header[header.len()-1] != 41 { return None; }
+    let result_type = copy(&header[0..stop])?;
+    let pointer = equal(&result_type,b"void");
+    let args = copy(&header[stop+pattern.len()..header.len()-1])?;
+    let params = split_ranges(&args,b", ")?;
+    let skip = if pointer { 1usize } else { 0usize };
+    if params.len() < skip || params.len() == 0 { return None; }
+    let mut result_ty = copy(&result_type)?;
+    let mut answer = copy(b"answer")?;
+    let mut out = writer();
+    let mut ids = writer();
+    let prefix = render_one(b" trace_@0@(",&key)?;
+    let signature = replace_unique(&header,&pattern,&prefix)?;
+    put(&mut out,&signature);
+    put(&mut out,b" {\nobserve();\nout(\"call ");
+    put(&mut out,&label);
+    put(&mut out,b" ");
+    number(&mut out,(params.len()-skip) as u64);
+    put(&mut out,b" \");\n");
+    for i in 0usize..params.len() {
+        if i >= params.len() { return None; }
+        let a = params[i].start;
+        let b = params[i].end;
+        if a >= b || b > args.len() { return None; }
+        let mut split = b;
+        while split > a && split <= args.len() && args[split-1] != 32
+            decreases split
+        { split -= 1; }
+        if split <= a || split >= b { return None; }
+        let ty = copy(&args[a..split-1])?;
+        let id = copy(&args[split..b])?;
+        let star = starts_with(&id,b"*");
+        if star != (i < skip) { return None; }
+        if i > 0 { put(&mut ids,b","); }
+        if star {
+            if id.len() < 2 { return None; }
+            result_ty = copy(&ty)?;
+            answer = copy(&id)?;
+            put(&mut ids,&id[1..id.len()]);
+        } else {
+            put(&mut ids,&id);
+            if i < skip { return None; }
+            let bits = if equal(&ty,b"uint64_t") || equal(&ty,b"fbits") {
+                widths::input_width(&doc,&s.widths,&s.vals,&source,&label,i-skip)?
+            } else { 0u64 };
+            let stmt = show(&mut defs,&doc,&s,&ty,&id,bits)?;
+            put(&mut out,&stmt);
+            put(&mut out,b"\n");
+        }
+    }
+    let arguments = finish(ids)?;
+    if !pointer {
+        put(&mut out,&result_type);
+        put(&mut out,b" answer = ");
+    }
+    let call = render_two(b"@0@(@1@);\n",&key,&arguments)?;
+    put(&mut out,&call);
+    put(&mut out,b"if(have_exception) out(\"fault %d \",(int)current_exception->kind); else {\n");
+    let mut w = 0u64;
+    if equal(&result_ty,b"uint64_t") || equal(&result_ty,b"fbits") {
+        let sig = string(&doc,get(&s.vals,&label)?)?;
+        let arrow = find(&sig,b"->",0);
+        if arrow >= sig.len() || sig.len()-arrow < 3 { return None; }
+        let result_name = std::source_text::words(&sig[arrow+2..sig.len()])?;
+        w = width(&doc,&s,&result_name)?;
+    }
+    let stmt = show(&mut defs,&doc,&s,&result_ty,&answer,w)?;
+    put(&mut out,&stmt);
+    put(&mut out,b"\n}\nobserve();\n");
+    if !pointer { put(&mut out,b"return answer;\n"); }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn helpers(out: &mut Writer, wrappers: &mut Writer, defs: &mut Definitions, doc: &[u8],
+           s: &Types, source: &[u8], p: &Plan, model: &[u8], spans: &[[usize;2]], count: usize)
+    -> Option<()> uses alloc {
+    let order = ordered(&p.helpers)?;
+    if count > spans.len() || order.len() != spans.len()-count { return None; }
+    let mut labels = pool();
+    for i in 0usize..order.len() {
+        if i >= order.len() || order[i] >= spans.len()-count { return None; }
+        let span = spans[count+order[i]];
+        let a = span[0];
+        let b = span[1];
+        if a >= b || b > model.len() { return None; }
+        let stop = find(&model,b"\n",a);
+        if stop <= a || stop >= b { return None; }
+        let key = entry(&p.helpers,order[i])?;
+        let label = name(&key)?;
+        let id = intern(&mut labels,&label)?;
+        if id != i { return None; }
+        let code = wrapper(&mut defs,&doc,&s,&source,&key,&model[a..stop])?;
+        if i > 0 { put(&mut wrappers,b"\n"); }
+        put(&mut wrappers,&code);
+    }
+    // The wrapper definitions are ordered by their C names. The helper
+    // file is independently sorted by decoded Sail names.
+    let decoded = ordered(&labels)?;
+    for i in 0usize..decoded.len() {
+        if i >= decoded.len() { return None; }
+        let label = entry(&labels,decoded[i])?;
+        put(&mut out,&label);
+        put(&mut out,b"\n");
+    }
+    put(&mut out,b"\0");
+    Some(())
+}
+
+fn instrument(out: &mut Writer, p: &mut Plan, rows: &[u8], offsets: &[usize],
+              model: &[u8], spans: &[[usize;2]]) -> Option<()> uses alloc {
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() || i >= spans.len() { return None; }
+        let key = string(&rows,item(&rows,offsets[i],0))?;
+        let a = spans[i][0];
+        let b = spans[i][1];
+        if a >= b || b > model.len() { return None; }
+        let code = access::instrument(&mut p,&model[a..b],&key)?;
+        if i > 0 { put(&mut out,b"\n"); }
+        put(&mut out,&code);
+    }
+    for j in 0usize..p.counts.len() {
+        if j >= p.counts.len() || p.counts[j] != 0 { return None; }
+    }
+    Some(())
+}
+
+pub fn generate(model: &[u8], source: &[u8], rows: &[u8], template: &[u8], tracing: bool, fpsr: bool)
+    -> Option<Vec<u8>> {
+    if template.len() == 0 || source.len() == 0 { return None; }
+    let end = find(&model,b"unit zexecute_",0);
+    if end == 0 || end >= model.len() { return None; }
+    let doc = declarations::extract(&model[0..end],&source,false)?;
+    let s = types(&doc)?;
+    let mut defs = Definitions {names:pool(),code:writer()};
+    let mut p = access::plan(&rows,tracing)?;
+    let spans = std::c_tokens::selected_definitions(&model,b"z",&p.symbols)?;
+    let offsets = array_offsets(&rows,0)?;
+    let mut out = writer();
+    if fpsr {
+        let _call = show(&mut defs,&doc,&s,b"struct zFPSR_Type",b"zFPSR",0)?;
+    }
+    let mut wrappers = writer();
+    let mut bodies = writer();
+    if tracing {
+        helpers(&mut out,&mut wrappers,&mut defs,&doc,&s,&source,&p,&model,&spans,offsets.len())?;
+        instrument(&mut bodies,&mut p,&rows,&offsets,&model,&spans)?;
+    }
+    let observe = observations(&mut defs,&doc,&s,&p)?;
+    let dispatch = cases(&mut defs,&doc,&s,&rows,&offsets,tracing)?;
+    if !tracing {
+        external(&mut out,&doc,&s,&mut p.globals,&mut defs.names,&model,&spans)?;
+    }
+    let definitions = std::byte_writer::take(&mut defs.code)?;
+    let calls = finish(wrappers)?;
+    let traced = finish(bodies)?;
+    let mut pointers = writer();
+    for i in 0usize..31usize {
+        if i > 0 { put(&mut pointers,b","); }
+        put(&mut pointers,b"&");
+        let key = gpr(i)?;
+        put(&mut pointers,&key);
+    }
+    let gprs = finish(pointers)?;
+    let a = replace_unique(&template,b"/* definitions */",&definitions)?;
+    let b = replace_unique(&a,b"/* observe */",&observe)?;
+    let c = replace_unique(&b,b"/* wrappers */",&calls)?;
+    let d = replace_unique(&c,b"/* bodies */",&traced)?;
+    let e = replace_unique(&d,b"/* cases */",&dispatch)?;
+    let f = replace_unique(&e,b"/* gprs */",&gprs)?;
+    put(&mut out,&f);
+    finish(out)
+}

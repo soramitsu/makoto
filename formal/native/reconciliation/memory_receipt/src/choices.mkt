@@ -1,0 +1,119 @@
+use std::bytes::equal;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+
+fn hashes(doc: &[u8], pos: usize, count: usize) -> Option<()> uses alloc {
+    let rows = member_offsets(&doc,pos)?;
+    if rows.len() != count { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let digest = string(&doc,rows[i].value)?;
+        if digest.len() != 64 || !std::hex::is_lowercase(&digest) { return None; }
+    }
+    Some(())
+}
+
+pub fn report(plan: &[u8], claims: &[u8], uses_doc: &[u8], modules: &[u8]) -> Option<Vec<u8>> {
+    if uses_doc.len() <= 2 || modules.len() <= 2 { return None; }
+    let pin = string(&plan,field(&plan,0,b"claims"))?;
+    let actual = std::sha256::hex(&claims);
+    if !equal(&pin,&actual) { return None; }
+    let controls = std::json_object::checked(&claims)?;
+    hashes(&modules,0,80)?;
+    if field(&modules,0,b"SemanticsChoices") == modules.len() { return None; }
+    let sites = array_offsets(&uses_doc,0)?;
+    if sites.len() != 37 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"key\":\"Unpredictable_LDPOVERLAP\",\"uses\":");
+    put(&mut out,&uses_doc);
+    put(&mut out,b",\"policy\":");
+    put_json(&mut out,&plan,field(&plan,0,b"constrained"))?;
+    put(&mut out,b",\"alternate\":");
+    put_json(&mut out,&plan,field(&plan,0,b"variant"))?;
+    put(&mut out,b",\"policy_object\":");
+    put_json(&mut out,&plan,item(&plan,field(&plan,0,b"objects"),1))?;
+    put(&mut out,b",\"alternate_object\":");
+    put_json(&mut out,&plan,field(&plan,0,b"alternate_object"))?;
+    put(&mut out,b",\"runtime\":");
+    put_json(&mut out,&plan,field(&plan,0,b"runtime"))?;
+    put(&mut out,b",\"inner\":");
+    put_json(&mut out,&plan,field(&plan,0,b"inner"))?;
+    put(&mut out,b",\"constraints\":");
+    put_json(&mut out,&plan,field(&plan,0,b"constraints"))?;
+    put(&mut out,b",\"modules\":");
+    put(&mut out,&modules);
+    put(&mut out,b",\"negative\":");
+    put_json(&mut out,&controls,field(&controls,0,b"controls"))?;
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+pub fn resets(expected: &[u8], replies: &[u8]) -> Option<()> {
+    if replies.len() == 0 { return None; }
+    let cases = member_offsets(&expected,0)?;
+    if cases.len() != 5 { return None; }
+    let mut pos = 0usize;
+    for i in 0usize..5 {
+        if i >= cases.len() { return None; }
+        let text = string(&expected,cases[i].value)?;
+        let pair = std::binary_frames::read(&replies,pos,8)?;
+        let err = std::binary_frames::read(&replies,pair.end,8)?;
+        if pair.start > pair.end || pair.end > replies.len() ||
+           err.start != err.end || !equal(&replies[pair.start..pair.end],&text) { return None; }
+        pos = err.end;
+    }
+    if pos != replies.len() { return None; }
+    Some(())
+}
+
+fn log_names(data: &[u8], names: usize, modules: usize) -> Option<()> uses alloc {
+    let logs = member_offsets(&data,names)?;
+    if logs.len() != 80 { return None; }
+    hashes(&data,modules,80)?;
+    for i in 0usize..80 {
+        if i >= logs.len() { return None; }
+        let key = string(&data,logs[i].key)?;
+        if field(&data,modules,&key) == data.len() { return None; }
+    }
+    Some(())
+}
+
+pub fn seal(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() <= 2 { return None; }
+    let parts = array_offsets(&data,0)?;
+    if parts.len() != 5 || unsigned(&data,parts[1])? == 0 { return None; }
+    let header = std::json_value::encoded(&data,parts[0])?;
+    if header.len() < 2 || header[0] != 123 || header[header.len()-1] != 125 { return None; }
+    let modules = field(&data,parts[0],b"modules");
+    log_names(&data,parts[2],modules)?;
+    let links = parts[3];
+    let files = parts[4];
+    hashes(&data,links,2)?;
+    hashes(&data,files,4)?;
+    if field(&data,links,b"policy") == data.len() || field(&data,links,b"alternate") == data.len() ||
+       field(&data,files,b"choices.patch") == data.len() || field(&data,files,b"trial.c") == data.len() ||
+       field(&data,files,b"observations.json") == data.len() ||
+       !std::json_value::same(&data,field(&data,files,b"SemanticsChoices.lean"),field(&data,modules,b"SemanticsChoices")) {
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,&header[0..header.len()-1]);
+    put(&mut out,b",\"audited\":");
+    put_json(&mut out,&data,parts[1])?;
+    put(&mut out,b",\"logs\":");
+    put_json(&mut out,&data,parts[2])?;
+    put(&mut out,b",\"executables\":");
+    put_json(&mut out,&data,links)?;
+    put(&mut out,b",\"artifacts\":");
+    put_json(&mut out,&data,files)?;
+    put(&mut out,b"}\n");
+    finish(out)
+}

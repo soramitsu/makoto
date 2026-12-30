@@ -1,0 +1,66 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+
+// The range proof names the linked entry. The real executable reader
+// supplies its extent, independently of the domain's instruction count.
+fn extent(index: &[u8], pc: u64) -> Option<u64> uses alloc {
+    let functions = array_offsets(&index,field(&index,0,b"functions"))?;
+    let mut words = 0u64;
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let row = functions[i];
+        if unsigned(&index,item(&index,row,0))? == pc {
+            let size = unsigned(&index,item(&index,row,2))?;
+            if words != 0 || size == 0 || size % 4 != 0 { return None; }
+            words = size / 4;
+        }
+    }
+    if words == 0 { return None; }
+    Some(words)
+}
+
+pub fn results(raw: &[u8], bounds: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || bounds.len() == 0 { return None; }
+    let d = std::json_order::sorted_ascii(&raw)?;
+    let index = std::json_text::compact(&bounds)?;
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 3 { return None; }
+    let header = rows[0];
+    let crc = rows[1];
+    let bridge = rows[2];
+    let pc = unsigned(&d,field(&d,crc,b"start"))?;
+    let words = extent(&index,pc)?;
+    let reachable = unsigned(&d,field(&d,header,b"reachable_header_words"))?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let at = field(&d,rows[i],b"image_sha256");
+        std::json_value::string(&d,at)?;
+        put_json(&mut out,&d,at)?;
+    }
+    put(&mut out,b"],[{\"name\":\"frame::inspect_header\",\"reachable_words\":2,\"assumes\":[\"inspect_header_bounded\"],\"domain\":");
+    put_json(&mut out,&d,field(&d,header,b"domain"))?;
+    put(&mut out,b"},{\"name\":\"frame::inspect_header_bounded\",\"assumes\":[\"read_word\"],\"reachable_words\":");
+    number(&mut out,reachable);
+    put(&mut out,b",\"domain\":");
+    put_json(&mut out,&d,field(&d,header,b"domain"))?;
+    put(&mut out,b"},{\"name\":");
+    put_json(&mut out,&d,field(&d,crc,b"name"))?;
+    put(&mut out,b",\"assumes\":[],\"reachable_words\":");
+    number(&mut out,words);
+    put(&mut out,b",\"domain\":");
+    put_json(&mut out,&d,field(&d,crc,b"domain"))?;
+    put(&mut out,b",\"theorem\":");
+    put_json(&mut out,&d,field(&d,bridge,b"theorem"))?;
+    put(&mut out,b"}]]");
+    finish(out)
+}

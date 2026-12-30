@@ -17,6 +17,23 @@ else
 fi
 cd "$tmp"
 
+# Reject invalid combinations before creating output or launching the observer.
+invalid_request() {
+    if MAKOTO_SLOT_CLAIMS="$exe" sh "$here/../scalar_progress.sh" missing missing out "$@" >result 2>error; then
+        echo 'accepted invalid scalar request' >&2
+        exit 1
+    else
+        test "$?" = 2
+    fi
+    test ! -s result
+    test ! -e out
+}
+invalid_request --only payload::write_bool
+invalid_request --physical direct
+invalid_request --slots --replay reference
+invalid_request --slots --only payload::read_word
+invalid_request --slots --only payload::write_bool --only unknown
+
 # One private trace has a byte store, a copy and a return. The final
 # store is present in the linked routine but no sampled path visits it.
 echo '0100003913000094c0035fd602000039' | xxd -r -p > words
@@ -182,7 +199,13 @@ done
 reject_claim --finish returns leaf leaf
 printf 'c0035fd609692138' | xxd -r -p > store
 "$exe" --mutate store | jq -e '.==[4,"0x38216909","0x38226909"]' >/dev/null
+"$exe" --change store > changed
+printf 'c0035fd609692238' | xxd -r -p > expected
+cmp changed expected
+test "$("$exe" --digest store)" = "$(shasum -a 256 store | cut -d' ' -f1)"
+reject_claim --change changed
 cat store store > twice
+reject_claim --change twice
 reject_claim --mutate twice
 reject_claim --mutate leaf
 

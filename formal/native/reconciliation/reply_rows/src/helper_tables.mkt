@@ -1,0 +1,229 @@
+// Preserve the first use of each wire and selector. The two banks are
+// evaluated separately, then Lean compares the resulting table values.
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_fields::identifier;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::json_value::same;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::source_text::replace_unique;
+use helper_rules::rule;
+
+fn tags(out: &mut Writer, d: &[u8], side: usize, name: &[u8], n: usize)
+    -> Option<()> uses alloc {
+    let rows = array_offsets(&d,field(&d,item(&d,0,2),&name))?;
+    if rows.len() != n || side > 1 { return None; }
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || count(&d,rows[i])? != 2 { return None; }
+        let value = item(&d,rows[i],side);
+        let tag = string(&d,value)?;
+        let len = find(&tag,b"_",0);
+        if len == 0 || len >= tag.len() { return None; }
+        let order = array_offsets(&d,field(&d,item(&d,0,1),&tag[0..len]))?;
+        let mut index = order.len();
+        for j in 0usize..order.len() {
+            if j >= order.len() { return None; }
+            if same(&d,order[j],value) { index = j; }
+        }
+        if index == order.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,index as u64);
+    }
+    put(&mut out,b"]\n");
+    Some(())
+}
+
+fn pattern(defs: &mut Writer, table: &mut Writer, wires: &mut Pool, d: &[u8], pos: usize)
+    -> Option<()> uses alloc {
+    if is_value(&d,pos,b"\"reserved\"") {
+        put(&mut table,b"[]");
+        return Some(());
+    }
+    let bits = array_offsets(&d,pos)?;
+    if bits.len() != 16 && bits.len() != 32 && bits.len() != 64 { return None; }
+    for i in 0usize..bits.len() {
+        if i >= bits.len() { return None; }
+        let bit = signed(&d,bits[i])?;
+        if bit < -8 || bit > 9 { return None; }
+    }
+    let raw = encoded(&d,pos)?;
+    let n = size(&wires);
+    let key = intern(&mut wires,&raw)?;
+    if key == n {
+        put(&mut defs,b"def wire");
+        number(&mut defs,key as u64);
+        put(&mut defs,b" : Pattern := ");
+        put(&mut defs,&raw);
+        put(&mut defs,b"\n");
+    }
+    put(&mut table,b"wire");
+    number(&mut table,key as u64);
+    Some(())
+}
+
+fn view(defs: &mut Writer, table: &mut Writer, wires: &mut Pool, d: &[u8],
+        side: usize, name: &[u8], n: usize, simd: bool) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,field(&d,item(&d,0,3),&name))?;
+    if rows.len() != n || side > 1 { return None; }
+    put(&mut table,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || count(&d,rows[i])? != 2 { return None; }
+        let cell = item(&d,rows[i],side);
+        if i != 0 { put(&mut table,b","); }
+        if simd && is_value(&d,cell,b"\"assertion\"") {
+            put(&mut table,b"none");
+        } else {
+            if simd { put(&mut table,b"(some "); }
+            pattern(&mut defs,&mut table,&mut wires,&d,cell)?;
+            if simd { put(&mut table,b")"); }
+        }
+    }
+    put(&mut table,b"]\n");
+    Some(())
+}
+
+fn banks(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut wires = pool();
+    let mut defs = writer();
+    for side in 0usize..2 {
+        let mut table = writer();
+        if side == 0 { put(&mut table,b"def fromSail : Tables where\n"); }
+        else { put(&mut table,b"def fromC : Tables where\n"); }
+        put(&mut table,b"  tags := fun k => match k with\n    | .regShift => ");
+        tags(&mut table,&d,side,b"DecodeRegShift",4)?;
+        put(&mut table,b"    | .shift => ");
+        tags(&mut table,&d,side,b"DecodeShift",4)?;
+        put(&mut table,b"    | .regExtend => ");
+        tags(&mut table,&d,side,b"DecodeRegExtend",8)?;
+        put(&mut table,b"    | .rounding => ");
+        tags(&mut table,&d,side,b"FPDecodeRounding",4)?;
+        put(&mut table,b"    | .rm => ");
+        tags(&mut table,&d,side,b"FPDecodeRM",4)?;
+        put(&mut table,b"  arm := ");
+        view(&mut defs,&mut table,&mut wires,&d,side,b"A32ExpandImm",32,false)?;
+        put(&mut table,b"  thumb := ");
+        view(&mut defs,&mut table,&mut wires,&d,side,b"T32ExpandImm",32,false)?;
+        put(&mut table,b"  vector := ");
+        view(&mut defs,&mut table,&mut wires,&d,side,b"VFPExpandImm",3,false)?;
+        put(&mut table,b"  simd := fun a support => if a then ");
+        view(&mut defs,&mut table,&mut wires,&d,side,b"AdvSIMDExpandImm1",32,true)?;
+        put(&mut table,b"    else if support then ");
+        view(&mut defs,&mut table,&mut wires,&d,side,b"AdvSIMDExpandImm0",32,true)?;
+        put(&mut table,b"    else ");
+        view(&mut defs,&mut table,&mut wires,&d,side,b"AdvSIMDExpandImmblocked",32,true)?;
+        let body = finish(table)?;
+        put(&mut defs,&body);
+    }
+    finish(defs)
+}
+
+fn coordinate(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..3 {
+        let part = encoded(&d,item(&d,pos,i))?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&part);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+pub fn render(d: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || template.len() == 0 || count(&d,0)? != 4 { return None; }
+    let entries = array_offsets(&d,item(&d,0,0))?;
+    if entries.len() != 372 { return None; }
+    let mut rules = pool();
+    let mut positions = pool();
+    let mut decoders = pool();
+    let mut fixed = writer();
+    let mut choices = writer();
+    let mut nchoices = 0usize;
+    let mut nfixed = 0usize;
+    let mut defs = writer();
+    let mut sites = writer();
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let record = entries[i];
+        let pos = item(&d,record,0);
+        let name = string(&d,item(&d,pos,0))?;
+        let id = identifier(&name,0)?;
+        if id.start != 0 || id.end != name.len() || !starts_with(&name,b"zdecode_") { return None; }
+        let text = rule(&d,record)?;
+        let triplet = coordinate(&d,pos)?;
+        let unique = intern(&mut positions,&triplet)?;
+        if unique != i { return None; }
+        intern(&mut decoders,&name)?;
+        let op = item(&d,item(&d,pos,6),0);
+        if is_value(&d,op,b"\"undefined\"") || is_value(&d,op,b"\"undefined_enum\"") {
+            if nchoices >= 102 { return None; }
+            if nchoices != 0 { put(&mut choices,b","); }
+            put(&mut choices,&triplet);
+            nchoices += 1;
+        } else {
+            if nfixed >= 270 { return None; }
+            if nfixed != 0 { put(&mut fixed,b","); }
+            put(&mut fixed,&triplet);
+            nfixed += 1;
+        }
+        let n = size(&rules);
+        let index = intern(&mut rules,&text)?;
+        if n == index {
+            put(&mut defs,b"def rule");
+            number(&mut defs,index as u64);
+            put(&mut defs,b" : Rule := ");
+            put(&mut defs,&text);
+            put(&mut defs,b"\n");
+        }
+        if i != 0 { put(&mut sites,b",\n"); put(&mut out,b","); }
+        let quoted = encode(&text)?;
+        put(&mut out,&quoted);
+        put(&mut sites,b"  \xe2\x9f\xa8\"");
+        put(&mut sites,&name);
+        put(&mut sites,b"\",");
+        number(&mut sites,unsigned(&d,item(&d,pos,1))?);
+        put(&mut sites,b",");
+        number(&mut sites,unsigned(&d,item(&d,pos,2))?);
+        put(&mut sites,b",rule");
+        number(&mut sites,index as u64);
+        put(&mut sites,b"\xe2\x9f\xa9");
+    }
+    if size(&rules) != 26 { return None; }
+    let declarations = finish(defs)?;
+    let positions = finish(sites)?;
+    let values = banks(&d)?;
+    let first = replace_unique(&template,b"@BANKS@",&values)?;
+    let second = replace_unique(&first,b"@RULES@",&declarations)?;
+    let source = replace_unique(&second,b"@SITES@",&positions)?;
+    let quoted = encode(&source)?;
+    if nfixed != 270 || nchoices != 102 || size(&decoders) != 236 { return None; }
+    let deterministic = finish(fixed)?;
+    let unspecified = finish(choices)?;
+    put(&mut out,b"],[");
+    put(&mut out,&deterministic);
+    put(&mut out,b"],[");
+    put(&mut out,&unspecified);
+    put(&mut out,b"],");
+    put(&mut out,&quoted);
+    put(&mut out,b"]\n");
+    finish(out)
+}

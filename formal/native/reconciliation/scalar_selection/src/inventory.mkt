@@ -1,0 +1,109 @@
+use std::csv_record::record;
+use std::csv_record::position;
+use std::csv_json::object;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json::field;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_string::encode_ascii;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+pub fn projected(csv: &[u8]) -> Option<Vec<u8>> {
+    let header = record(&csv,0)?;
+    let family = position(&header,b"family_packet")?;
+    let generated = position(&header,b"generated_c_function")?;
+    let mut names = pool();
+    let mut at = header.next;
+    let mut n = 0usize;
+    let mut out = writer();
+    put(&mut out,b"{");
+    while at < csv.len()
+        decreases csv.len()-at
+    {
+        let row = record(&csv,at)?;
+        at = row.next;
+        if family >= row.fields.len() || generated >= row.fields.len() { return None; }
+        if !equal(&row.fields[family],b"projection only") { continue; }
+        let id = intern(&mut names,&row.fields[generated])?;
+        if n >= 2090 || id != n { return None; }
+        let key = encode_ascii(&row.fields[generated])?;
+        let value = object(&header,&row)?;
+        if n > 0 { put(&mut out,b","); }
+        n += 1;
+        put(&mut out,&key);
+        put(&mut out,b":");
+        put(&mut out,&value);
+    }
+    if n != 2090 { return None; }
+    put(&mut out,b"}");
+    let bytes = finish(out)?;
+    if bytes.len() <= 2 { return None; }
+    Some(bytes)
+}
+
+pub fn select(plan: &[u8], csv: &[u8], calls: &[u8]) -> Option<Vec<u8>> {
+    let raw = projected(&csv)?;
+    let rows = index(&raw,0)?;
+    let programs = index(&calls,0)?;
+    let entries = array_offsets(&plan,field(&plan,0,b"allowed"))?;
+    let mut allowed = pool();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&plan,entries[i])?;
+        let slot = intern(&mut allowed,&name)?;
+    }
+    let mut a32 = 0usize;
+    let mut a64 = 0usize;
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..rows.keys.len() {
+        if i >= rows.keys.len() { return None; }
+        let position = rows.keys[i].value;
+        let start = rows.keys[i].start;
+        let stop = rows.keys[i].end;
+        if start >= stop || stop > rows.names.len() { return None; }
+        let key = copy(&rows.names[start..stop])?;
+        let first = a32 == 0 && a64 == 0;
+        if starts_with(&key,b"zexecute_aarch32_instrs_") {
+            let used = array_offsets(&calls,get(&programs,&key)?)?;
+            let mut written = false;
+            let mut valid = true;
+            for j in 0usize..used.len() {
+                if j >= used.len() { return None; }
+                let name = string(&calls,used[j])?;
+                if equal(&name,b"zR_set") { written = true; }
+                match locate(&allowed,&name) { Some(_) => {}, None => { valid = false; }, }
+            }
+            if !written || !valid { continue; }
+            if a32 >= 88 { return None; }
+            a32 += 1;
+        } else {
+            if !starts_with(&key,b"zexecute_aarch64_instrs_integer_") ||
+               starts_with(&key,b"zexecute_aarch64_instrs_integer_pac") ||
+               starts_with(&key,b"zexecute_aarch64_instrs_integer_tags") ||
+               starts_with(&key,b"zexecute_aarch64_instrs_integer_crc") { continue; }
+            if a64 >= 39 { return None; }
+            a64 += 1;
+        }
+        if !first { put(&mut out,b","); }
+        let label = encode_ascii(&key)?;
+        put(&mut out,&label);
+        put(&mut out,b":");
+        put_json(&mut out,&raw,position)?;
+    }
+    if a32 != 88 || a64 != 39 { return None; }
+    put(&mut out,b"}");
+    let bytes = finish(out)?;
+    if bytes.len() <= 2 { return None; }
+    Some(bytes)
+}

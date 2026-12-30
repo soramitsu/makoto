@@ -9,10 +9,14 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/word-interfaces.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 2 ]; then cp "$1" "$tmp/header"; cp "$2" "$tmp/frame"; fi
-cp -R "$here/src" "$here/Kamotsu.toml" "$tmp/"
+if [ -n "${MAKOTO_KERNEL_WORDS:-}" ]; then
+    check=$(realpath "$MAKOTO_KERNEL_WORDS")
+else
+    cp -R "$here/src" "$here/Kamotsu.toml" "$tmp/"
+    "${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
+    check=$tmp/target/debug/kernel_words
+fi
 cd "$tmp"
-"${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
-check=./target/debug/kernel_words
 reject() {
     if "$check" "$@" > partial 2> err || [ -s partial ]; then
         echo 'accepted invalid word-store evidence' >&2
@@ -26,7 +30,20 @@ printf '\001\151\041\370' > altered
 printf '[4096,0,4096]' > layout
 cat code code > duplicate
 echo '{"image_sha256":"wrong"}' > receipt
+printf '{"fns":[{"name":{"module":"frame","name":"write_word"}}]}' > core
+printf '[[0,4096,4,4]]' > ranges
+printf '[[0,4096,6,4]]' > bad
+printf 'skip' > image
+cat code >> image
+printf '[4096,4,4096]\n' > expected
+cat code >> expected
+[ "$("$check" digest code)" = "$(digest code)" ]
 for mode in header frame; do
+    "$check" routine "$mode" image core ranges > extracted
+    cmp expected extracted
+    reject routine "$mode" image core bad
+    reject routine "$mode" image receipt ranges
+    reject routine "$mode" image core ranges extra
     "$check" mutate "$mode" code code layout > packet
     tail -c 4 packet | cmp - altered
     head -n 1 packet | jq -e --arg h "$(digest altered)" '.pc==4096 and .image_sha256==$h and .expected==165' >/dev/null

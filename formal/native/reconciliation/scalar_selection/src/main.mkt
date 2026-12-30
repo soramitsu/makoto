@@ -1,0 +1,46 @@
+mod helpers;
+mod controls;
+mod events;
+mod readback;
+mod inventory;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::json_text::compact;
+use std::bytes::equal;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    let raw_plan = read_argument(2,65536)?;
+    let digest = std::sha256::hex(&raw_plan);
+    if !equal(&digest,b"0f9453f281e411f4772739f7aecdc57c4d0fdfb7cc48ec6b05d9a0879e03a6a3") { return None; }
+    let plan = compact(&raw_plan)?;
+    let raw = read_argument(3,64*1024*1024)?;
+    if equal(&mode,b"pool") { return inventory::projected(&raw); }
+    if equal(&mode,b"select") {
+        let rows = read_argument(4,64*1024*1024)?;
+        let calls = compact(&rows)?;
+        return inventory::select(&plan,&raw,&calls);
+    }
+    let doc = compact(&raw)?;
+    if equal(&mode,b"helpers") {
+        let base = read_argument(4,12*1024*1024)?;
+        return helpers::compare(&doc,&base);
+    }
+    if equal(&mode,b"ordinals") { return helpers::ordinals(&doc); }
+    if equal(&mode,b"edits") { return controls::edits(&plan,&doc); }
+    if equal(&mode,b"mismatch") {
+        let expected = read_argument(4,16*1024*1024)?;
+        let i = std::decimal::argument(5,4)?;
+        return controls::mismatch(&plan,&doc,&expected,i as usize);
+    }
+    if equal(&mode,b"report") { return events::report(&doc); }
+    if equal(&mode,b"readback") { return readback::join(&doc); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid scalar selection or evidence\n"); 1 },
+    }
+}

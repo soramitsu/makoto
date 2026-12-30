@@ -8,10 +8,12 @@ cases, missing and repeated mutation sites, changed partitions,
 missing aborts and incorrect diagnoses.
 
 For the full run use the [memory reproduction commands](../memory-calls.md).
-[memory_controls.py](../memory_controls.py) authenticates the archive and
-source files, then passes the original bodies and decoded requests to
-the [Makoto driver](src/main.mkt). Its `edits` command selects requests
-and produces six coordinated changes and twelve one-sided changes.
+[memory_controls.sh](../memory_controls.sh) uses the
+[native argument reader](../memory_challenges/README.md) and
+[symbolic observer](../memory_sources.py) to obtain authenticated
+source files and decoded requests. The [Makoto driver](src/main.mkt)
+uses its `edits` command to select requests and produce six coordinated
+changes and twelve one-sided changes.
 Each coordinated pair still has to agree under symbolic execution
 before the request check can reject it.
 

@@ -1,0 +1,139 @@
+// Check each concrete observation from the independent bit-vector
+// interpreter before using it. The interpreter does not see Sail replies.
+use std::bytes::copy;
+use std::little_endian::load64;
+use std::little_endian::store64;
+use std::little_endian::load_uint;
+use std::little_endian::store_uint;
+
+const DATA: u64 = 0x230000000;
+
+pub fn position(id: usize) -> Option<usize> {
+    if id < 31 { return Some(8+8*id); }
+    if id < 63 { return Some(272+16*(id-31)); }
+    if id == 63 { return Some(256); }
+    if id == 64 { return Some(264); }
+    if id == 65 { return Some(0); }
+    None
+}
+
+fn shift(data: &mut [u8]) -> Option<()> {
+    if data.len() < 784 { return None; }
+    let flags = load64(&data,264);
+    if flags > 15 { return None; }
+    let ok = store64(&mut data,264,flags << 28);
+    if ok { Some(()) } else { None }
+}
+
+// Byte flags record reads and writes separately. A pure store that
+// preserves a byte would otherwise evade comparison. Complement that
+// input byte, but never change a byte consumed by an earlier load.
+fn events(before: &mut [u8], expected: &mut [u8], evidence: &[u8], pos: usize, n: usize)
+    -> Option<[usize;3]> uses io
+{
+    if n > 64 || before.len() != 4880 || expected.len() != 4880 { return None; }
+    let mut flags = [0u8;4096];
+    let mut loads = 0usize;
+    let mut stores = 0usize;
+    let mut at = pos;
+    for k in 0usize..n {
+        if at > evidence.len() || evidence.len()-at < 26 { return None; }
+        let address = load64(&evidence,at);
+        let width = evidence[at+8] as usize;
+        let kind = evidence[at+9];
+        if width == 0 || width > 16 || kind > 1 || address < DATA || address >= DATA+4096 ||
+           (width as u64) > DATA+4096-address {
+            eprint_bytes(b"invalid data address or width\n");
+            return None;
+        }
+        // The fixed record pads values to the largest register. Never
+        // discard a nonzero high byte outside the declared access.
+        for j in width..16usize {
+            if j >= 16 || at > evidence.len() || evidence.len()-at < 26 ||
+               evidence[at+10+j] != 0 { return None; }
+        }
+        let offset = (address-DATA) as usize;
+        if offset > 4096 || width > 4096-offset { return None; }
+        if kind == 0 && stores != 0 {
+            eprint_bytes(b"unexpected read after store\n");
+            return None;
+        }
+        for j in 0usize..width {
+            if j >= 16 || offset > 4096 || j >= 4096-offset || at > evidence.len() || evidence.len()-at < 26 {
+                return None;
+            }
+            let i = offset+j;
+            if i >= 4096 || loads > 4096 || stores > 4096 { return None; }
+            let value = evidence[at+10+j];
+            if kind == 0 {
+                if value != before[784+i] {
+                    eprint_bytes(b"different lifted input byte\n");
+                    return None;
+                }
+                if flags[i] == 0 { loads += 1; }
+                flags[i] = 1;
+            } else {
+                if flags[i] == 2 {
+                    eprint_bytes(b"overlapping stores\n");
+                    return None;
+                }
+                if flags[i] == 0 && before[784+i] == value {
+                    before[784+i] = value ^ 255;
+                }
+                expected[784+i] = value;
+                flags[i] = 2;
+                stores += 1;
+            }
+        }
+        at += 26;
+    }
+    Some([at,loads,stores])
+}
+
+fn changes(expected: &mut [u8], evidence: &[u8], start: usize) -> Option<usize> uses io {
+    if start >= evidence.len() { return None; }
+    let n = evidence[start] as usize;
+    if n > 66 { return None; }
+    let mut seen = [false;66];
+    let mut at = start+1;
+    for j in 0usize..n {
+        if at > evidence.len() || evidence.len()-at < 17 { return None; }
+        let id = evidence[at] as usize;
+        if id >= 66 || seen[id] {
+            eprint_bytes(b"unknown register\n");
+            return None;
+        }
+        seen[id] = true;
+        let value = load_uint(&evidence,at+1,16)?;
+        let width = if id >= 31 && id < 63 { 16usize } else { 8usize };
+        if width == 8 && value > (u64::MAX as u128) { return None; }
+        let offset = position(id)?;
+        let wrote = store_uint(&mut expected,offset,width,value);
+        if !wrote { return None; }
+        at += 17;
+    }
+    if !seen[65] { return None; }
+    Some(at)
+}
+
+pub fn predict(opening: &[u8], evidence: &[u8], pos: usize, accesses: usize) -> Option<Prediction> {
+    if pos >= evidence.len() || accesses > 64 ||
+       (accesses == 0 && opening.len() != 784) || (accesses > 0 && opening.len() != 4880) {
+        return None;
+    }
+    let mut initial = copy(&opening)?;
+    let mut expected = copy(&opening)?;
+    let mut counts = [pos,0usize,0usize];
+    if accesses > 0 { counts = events(&mut initial,&mut expected,&evidence,pos,accesses)?; }
+    let end = changes(&mut expected,&evidence,counts[0])?;
+    if end <= pos || end > evidence.len() || expected.len() < 784 { return None; }
+    let pc = load64(&expected,0);
+    if pc == 0 || pc >= 0x10000000000 || pc%4 != 0 {
+        eprint_bytes(b"invalid instruction address\n");
+        return None;
+    }
+    shift(&mut initial)?;
+    shift(&mut expected)?;
+    Some(Prediction { initial:initial, expected:expected, next:end,
+                      loads:counts[1], stores:counts[2], destination:pc })
+}

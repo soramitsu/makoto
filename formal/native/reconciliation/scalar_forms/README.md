@@ -11,8 +11,9 @@ SCALAR_CHECK_LEAN=1 sh formal/native/reconciliation/scalar_forms/test.sh
 
 [The packet driver](../operand_proofs.py) uses `--run-scalar` with
 [the execution-site paths](../execution-sites.md). The driver obtains
-the Sail and C syntax from the pinned input readers, invokes Makoto
-and replays the generated Lean proofs.
+the Sail and C syntax from the pinned input readers, checks
+[the scalar bindings](../scalar_bindings/README.md), invokes the
+renderer and replays the generated Lean proofs.
 
 * `expand` substitutes fields, constants and locals. [The resolver](src/resolve.mkt)
   preserves the order of writes and rejects unresolved names, unmatched

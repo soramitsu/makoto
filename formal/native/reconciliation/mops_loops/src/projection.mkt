@@ -1,0 +1,669 @@
+// Compare terms by their IDs in one JSON pool. Only directional
+// branches and the indicated carry/reply slots can be substituted.
+use std::json_pool::Table;
+use std::json_pool::table;
+use std::json_pool::at_path;
+use std::json_pool::replace_path;
+use std::json_pool::has_tag;
+use std::json_pool::encoded;
+use std::json_pool::array;
+use std::json_pool::text;
+use std::json_pool::load;
+use std::json_pool::locate;
+use std::json_pool::length;
+use std::json_pool::get;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::json_value::unsigned;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+struct Frame {
+    source: [usize;8],
+    names: [usize;8],
+    cond: usize,
+    reverse: bool,
+}
+
+struct State {
+    pool: Table,
+    reason: u8,
+}
+
+fn at2(t: &Table, id: usize, a: usize, b: usize) -> Option<usize> {
+    let path = [a,b];
+    at_path(&t,id,&path)
+}
+
+fn at3(t: &Table, id: usize, a: usize, b: usize, c: usize) -> Option<usize> {
+    let path = [a,b,c];
+    at_path(&t,id,&path)
+}
+
+fn same(t: &Table, id: usize, expected: &[u8]) -> bool {
+    match locate(&t,&expected) { Some(n) => n == id, None => false, }
+}
+
+fn child(t: &Table, id: usize, pos: usize, raw: &[u8]) -> bool {
+    match get(&t,id,pos) { Some(n) => same(&t,n,&raw), None => false, }
+}
+
+fn shape(t: &Table, id: usize, tag: &[u8], n: usize) -> bool uses alloc {
+    match length(&t,id) {
+        Some(count) => count == n && has_tag(&t,id,&tag),
+        None => false,
+    }
+}
+
+fn push(ids: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut ids,1);
+    if !room { return None; }
+    vec_push(&mut ids,id);
+    Some(())
+}
+
+fn cursor(k: usize, j: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"r"); }
+    if j == 1 && i == 1 { return copy(b"d"); }
+    if j == 1 && k < 2 && i == 2 { return copy(b"s"); }
+    if k < 2 && i == (if j == 0 { 2usize } else { 4usize }) { return copy(b"buf"); }
+    copy(b"n")
+}
+
+fn arity(k: usize, j: usize) -> usize {
+    if k < 2 { return if j == 0 { 3usize } else { 5usize }; }
+    if j == 0 { 2usize } else { 3usize }
+}
+
+fn build_frame(t: &mut Table, k: usize, j: usize, loops: &[usize;2],
+               choice: usize, dir: usize, reverse: bool) -> Option<Frame> uses alloc {
+    if j > 1 { return None; }
+    let mut frame = Frame { source:[usize::MAX;8],names:[usize::MAX;8],cond:dir,reverse:reverse };
+    let lo = get(&t,loops[j],1)?;
+    for i in 0usize..arity(k,j) {
+        if i >= 5 { return None; }
+        let slot = std::json_pool::integer(&mut t,i as BigInt)?;
+        let pair = [lo,slot];
+        let term = std::json_pool::tagged(&mut t,b"carry",&pair)?;
+        let letter = cursor(k,j,i)?;
+        let name = text(&mut t,&letter)?;
+        frame.source[i] = term;
+        frame.names[i] = name;
+    }
+    let one = [choice];
+    let reply = std::json_pool::tagged(&mut t,b"reply",&one)?;
+    let b = text(&mut t,b"b")?;
+    frame.source[5] = reply;
+    frame.names[5] = b;
+    if j == 0 {
+        let d = text(&mut t,b"d")?;
+        frame.source[6] = at2(&t,loops[1],5,1)?;
+        frame.names[6] = d;
+        if k < 2 {
+            let s = text(&mut t,b"s")?;
+            frame.source[7] = at2(&t,loops[1],5,2)?;
+            frame.names[7] = s;
+        }
+    }
+    Some(frame)
+}
+
+fn normalize(t: &mut Table, id: usize, f: &Frame, fuel: usize)
+    -> Option<usize> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    for i in 0usize..8 {
+        if f.source[i] == id { return Some(f.names[i]); }
+    }
+    let n = match length(&t,id) { Some(x) => x, None => { return Some(id); }, };
+    if n == 0 { return Some(id); }
+    if n == 4 && f.cond != usize::MAX && get(&t,id,1)? == f.cond &&
+       (has_tag(&t,id,b"ite") || has_tag(&t,id,b"branch")) {
+        let arm = get(&t,id,if f.reverse { 3usize } else { 2usize })?;
+        return normalize(&mut t,arm,&f,fuel-1);
+    }
+    let mut terms: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let part = get(&t,id,i)?;
+        let x = normalize(&mut t,part,&f,fuel-1)?;
+        push(&mut terms,x)?;
+    }
+    array(&mut t,&terms)
+}
+
+fn block(t: &mut Table, raw: usize, split: usize, frame: &Frame) -> Option<Vec<usize>> uses alloc {
+    let n = length(&t,raw)?;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let elem = get(&t,raw,i)?;
+        if i == split {
+            let pos = if frame.reverse { 3usize } else { 2usize };
+            let arm = get(&t,elem,pos)?;
+            let count = length(&t,arm)?;
+            for q in 0usize..count {
+                let op = get(&t,arm,q)?;
+                let event = normalize(&mut t,op,&frame,256)?;
+                push(&mut out,event)?;
+            }
+        } else {
+            let event = normalize(&mut t,elem,&frame,256)?;
+            push(&mut out,event)?;
+        }
+    }
+    Some(out)
+}
+
+fn outer(t: &Table, id: usize, fuel: usize) -> Option<usize> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    if has_tag(&t,id,b"loop") { return Some(1); }
+    let n = match length(&t,id) { Some(x) => x, None => { return Some(0); }, };
+    let mut count = 0usize;
+    for i in 0usize..n {
+        let x = get(&t,id,i)?;
+        let add = outer(&t,x,fuel-1)?;
+        if count > 2 || add > 2 { return None; }
+        count += add;
+    }
+    Some(count)
+}
+
+fn flag(t: &Table, op: usize, z: usize, bit: usize) -> Option<()> uses alloc {
+    if !shape(&t,op,b"write",3) { return None; }
+    let loc = get(&t,op,1)?;
+    if (bit == 0 && !same(&t,loc,b"\"zPSTATE.zV\"")) ||
+       (bit == 1 && !same(&t,loc,b"\"zPSTATE.zC\"")) ||
+       (bit == 2 && !same(&t,loc,b"\"zPSTATE.zZ\"")) ||
+       (bit == 3 && !same(&t,loc,b"\"zPSTATE.zN\"")) { return None; }
+    let slice = get(&t,op,2)?;
+    let k = digits(bit as u64)?;
+    if !shape(&t,slice,b"slice",4) || get(&t,slice,1)? != z ||
+       !child(&t,slice,2,&k) || !child(&t,slice,3,&k) { return None; }
+    Some(())
+}
+
+fn write(t: &Table, row: usize, reg: usize) -> Option<usize> uses alloc {
+    if !shape(&t,row,b"call",4) || !child(&t,row,2,b"\"zX_set\"") { return None; }
+    let args = get(&t,row,3)?;
+    let r = digits(reg as u64)?;
+    let arg = render_one(b"[\"arg\",@0@]",&r)?;
+    if length(&t,args)? != 3 || !child(&t,args,0,&arg) || !child(&t,args,1,b"64") { return None; }
+    get(&t,args,2)
+}
+
+// Read the final conditional writeback. The signed branch writes only
+// the count inside the loop. The common exit also sets NZCV.
+fn finish_values(t: &Table, end: usize, k: usize, unsigned: usize) -> Option<usize> uses alloc {
+    if !shape(&t,end,b"branch",4) || !child(&t,end,1,b"[\"==\",[\"arg\",4],\"zMOPSStage_Prologue\"]") ||
+       !child(&t,end,3,b"[]") { return None; }
+    let writes = get(&t,end,2)?;
+    let n = length(&t,writes)?;
+    if n != (if k < 2 { 7usize } else { 6usize }) || n < 6 { return None; }
+    let z = at3(&t,writes,n-1,2,1)?;
+    for bit in 0usize..4 {
+        flag(&t,get(&t,writes,n-1-bit)?,z,bit)?;
+    }
+    let id = get(&t,unsigned,1)?;
+    let index = encoded(&t,id)?;
+    for i in 0usize..n-4 {
+        let pos = if i == 0 { 1usize } else if i == 1 { 0usize } else { 3usize };
+        let slot = if i == 0 { if k < 2 { 3usize } else { 2usize } } else { i };
+        let part = digits(slot as u64)?;
+        let exit = render_two(b"[\"exit\",@0@,@1@]",&index,&part)?;
+        let x = write(&t,get(&t,writes,i)?,pos)?;
+        if !shape(&t,x,b"ite",4) || !child(&t,x,1,b"[\"reply\",7]") || !child(&t,x,3,&exit) {
+            return None;
+        }
+        if i == 0 {
+            if !child(&t,x,2,b"[\"exit\",0,1]") { return None; }
+        } else if get(&t,x,2)? != at2(&t,unsigned,5,i)? { return None; }
+    }
+    Some(z)
+}
+
+// The call ordinal is kept for references to its reply. The actions
+// expose just the symbol and normalized operands.
+struct Actions {
+    items: usize,
+    requests: Vec<u8>,
+    buffer: usize,
+}
+
+fn tag_loop(t: &Table, event: usize, exit: usize, dst: &[u8], tag: usize, j: usize)
+    -> Option<()> uses alloc
+{
+    let reply = encoded(&t,tag)?;
+    let number = unsigned(&reply,0)?;
+    if j > 1 || number == u64::MAX { return None; }
+    let index = digits(if j == 0 { 1u64 } else { 3u64 })?;
+    let store = digits(number+1)?;
+    let carry = render_one(b"[\"carry\",@0@,0]",&index)?;
+    let offset = render_two(b"[\"+\",@0@,[\"*\",[\"-\",@1@,1],16]]",&dst,&carry)?;
+    let call = render_three(b"[\"call\",@0@,\"zAArch64_MemTag_set\",[@1@,[\"reply\",10],[\"reply\",@2@]]]",&store,&offset,&reply)?;
+    let guard = render_one(b"[\">\",[\"carry\",@0@,0],0]",&index)?;
+    let expected = render_three(b"[\"loop\",@0@,0,[\"-\",[\"budget\",@0@],1],1,[[\"DIV\",\"b\",16]],[[\"branch\",@1@,[@2@],[]]],[[\"ite\",@1@,[\"-\",[\"carry\",@0@,0],1],[\"carry\",@0@,0]]]]",&index,&guard,&call)?;
+    let cutoff = render_one(b"[\"branch\",[\">\",[\"exit\",@0@,0],0],[[\"cutoff\"]],[]]",&index)?;
+    if !same(&t,event,&expected) || !same(&t,exit,&cutoff) { return None; }
+    Some(())
+}
+
+fn choice_ok(t: &Table, event: usize, k: usize) -> bool {
+    if k < 2 { return same(&t,event,b"[\"call\",\"zCPYSizzeChoice\",[\"d\",\"s\",\"n\"]]"); }
+    if k == 2 { return same(&t,event,b"[\"call\",\"zSETSizzeChoice\",[\"d\",\"n\",1]]"); }
+    same(&t,event,b"[\"call\",\"zSETSizzeChoice\",[\"d\",\"n\",16]]")
+}
+
+fn limit_ok(t: &Table, event: usize, j: usize, rev: bool) -> bool {
+    if j == 1 { return same(&t,event,b"[\"call\",\"assert\",[[\"<=\",\"b\",[\"UInt\",\"r\"]]]]"); }
+    if rev { return same(&t,event,b"[\"call\",\"assert\",[[\"<=\",\"b\",[\"SInt\",\"r\"]]]]"); }
+    same(&t,event,b"[\"call\",\"assert\",[[\"<=\",\"b\",[\"*\",-1,[\"SInt\",\"r\"]]]]]")
+}
+
+fn actions(s: &mut State, events: &[usize], k: usize, j: usize, reverse: bool)
+    -> Option<Actions> uses alloc
+{
+    s.reason = 1;
+    let n = if k == 0 { 5usize } else if k == 1 { 6usize } else if k == 2 { 4usize } else { 8usize };
+    if events.len() != n+1 { return None; }
+    let mut ops: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        if i >= events.len() { return None; }
+        let event = events[i];
+        if shape(&s.pool,event,b"call",4) {
+            let name = get(&s.pool,event,2)?;
+            let args = get(&s.pool,event,3)?;
+            let pair = [name,args];
+            let item = std::json_pool::tagged(&mut s.pool,b"call",&pair)?;
+            push(&mut ops,item)?;
+        } else { push(&mut ops,event)?; }
+    }
+    if ops.len() != n || ops.len() < 4 { return None; }
+    if !choice_ok(&s.pool,ops[0],k) {
+        if k >= 2 { s.reason = 2; }
+        return None;
+    }
+    if !limit_ok(&s.pool,ops[1],j,reverse) { return None; }
+    let mut requests = writer();
+    put(&mut requests,b"[");
+    let mut buffer = usize::MAX;
+    let at = if k == 0 { 4usize } else if k == 1 { 5usize } else if k == 2 { 3usize } else { 4usize };
+    if at >= ops.len() { return None; }
+    let dst = at2(&s.pool,ops[at],2,0)?;
+    let addr = encoded(&s.pool,dst)?;
+    if !same(&s.pool,at2(&s.pool,ops[at],2,1)?,b"\"b\"") {
+        s.reason = 7;
+        return None;
+    }
+    if k < 2 {
+        if events.len() < 4 { return None; }
+        if !same(&s.pool,ops[2],b"[\"call\",\"assert\",[[\"andThen\",[\"<=\",0,[\"-\",[\"*\",\"b\",8],1]],[\"<\",[\"-\",[\"*\",\"b\",8],1],8]]]]") ||
+           (k == 1 && (ops.len() < 5 || ops[4] != ops[2])) { return None; }
+        let src = encoded(&s.pool,at2(&s.pool,ops[3],2,0)?)?;
+        let fetch = render_one(b"[\"call\",\"zMem_read\",[@0@,\"b\",[\"reply\",12]]]",&src)?;
+        if !same(&s.pool,ops[3],&fetch) { return None; }
+        let ordinal = encoded(&s.pool,get(&s.pool,events[3],1)?)?;
+        let buf = render_one(b"[\"with\",\"buf\",[\"-\",[\"*\",\"b\",8],1],0,[\"reply\",@0@]]",&ordinal)?;
+        let store = render_two(b"[\"call\",\"zMem_set\",[@0@,\"b\",[\"reply\",13],[\"slice\",@1@,[\"-\",[\"*\",\"b\",8],1],0]]]",&addr,&buf)?;
+        if !same(&s.pool,ops[at],&store) { return None; }
+        buffer = locate(&s.pool,&buf)?;
+        put(&mut requests,b"[\"load\",");
+        put(&mut requests,&src);
+        put(&mut requests,b"],[\"write\",");
+        put(&mut requests,&addr);
+        put(&mut requests,b",1,\"fetched\"]");
+    } else {
+        if at == 0 || !same(&s.pool,ops[at-1],b"[\"call\",\"assert\",[[\">=\",[\"*\",\"b\",8],0]]]") { return None; }
+        let store = render_one(b"[\"call\",\"zMem_set\",[@0@,\"b\",[\"reply\",10],[\"Replicate\",[\"reply\",2],\"b\"]]]",&addr)?;
+        if !same(&s.pool,ops[at],&store) { return None; }
+        put(&mut requests,b"[\"write\",");
+        put(&mut requests,&addr);
+        if k == 3 {
+            if ops.len() != 8 || events.len() < 6 ||
+               !same(&s.pool,ops[2],b"[\"call\",\"assert\",[[\"==\",[\"slice\",\"b\",3,0],0]]]") { return None; }
+            let allocate = render_one(b"[\"call\",\"zAArch64_AllocationTagFromAddress\",[@0@]]",&addr)?;
+            if !same(&s.pool,ops[5],&allocate) { return None; }
+            tag_loop(&s.pool,ops[6],ops[7],&addr,get(&s.pool,events[5],1)?,j)?;
+            put(&mut requests,b",16,\"literal\"],[\"tag\",");
+            put(&mut requests,&addr);
+            put(&mut requests,b"]");
+        } else { put(&mut requests,b",1,\"literal\"]"); }
+    }
+    put(&mut requests,b"]");
+    let values = array(&mut s.pool,&ops)?;
+    Some(Actions { items:values,requests:finish(requests)?,buffer:buffer })
+}
+
+
+fn saved(t: &Table, event: usize, k: usize, j: usize) -> Option<Vec<u8>> uses alloc {
+    if !shape(&t,event,b"branch",4) || !child(&t,event,1,b"[\"!=\",[\"arg\",4],\"zMOPSStage_Prologue\"]") ||
+       !child(&t,event,3,b"[]") { return None; }
+    let writes = get(&t,event,2)?;
+    let n = length(&t,writes)?;
+    if n != (if j == 0 { 1usize } else if k < 2 { 3usize } else { 2usize }) { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..n {
+        let reg = if i == 0 { 1usize } else if i == 1 { 0usize } else { 3usize };
+        let term = write(&t,get(&t,writes,i)?,reg)?;
+        let raw = encoded(&t,term)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,reg as u64);
+        put(&mut out,b",");
+        put(&mut out,&raw);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn updates(t: &mut Table, id: usize, guard: usize, frame: &Frame, buffer: usize,
+           k: usize, j: usize) -> Option<Vec<u8>> uses alloc {
+    let n = length(&t,id)?;
+    if n != arity(k,j) { return None; }
+    let d = text(&mut t,b"d")?;
+    let s = text(&mut t,b"s")?;
+    let mut values = [d,usize::MAX,usize::MAX,s];
+    for i in 0usize..n {
+        let row = get(&t,id,i)?;
+        if i >= 5 || !shape(&t,row,b"ite",4) || get(&t,row,1)? != guard ||
+           get(&t,row,3)? != frame.source[i] { return None; }
+        let yes = get(&t,row,2)?;
+        let part = normalize(&mut t,yes,&frame,256)?;
+        if k < 2 && i+1 == n {
+            if part != buffer { return None; }
+        } else if i == 0 { values[2] = part; }
+        else if j == 1 && i == 1 { values[0] = part; }
+        else if j == 1 && k < 2 && i == 2 { values[3] = part; }
+        else { values[1] = part; }
+    }
+    let keys = [100u8,110,114,115];
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..4 {
+        if i != 0 { put(&mut out,b","); }
+        let value = encoded(&t,values[i])?;
+        put(&mut out,b"\"");
+        put(&mut out,&keys[i..i+1]);
+        put(&mut out,b"\":");
+        put(&mut out,&value);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn kind(k: usize) -> Option<Vec<u8>> uses alloc {
+    if k == 0 { return copy(b"cpy"); }
+    if k == 1 { return copy(b"cpyf"); }
+    if k == 2 { return copy(b"set"); }
+    if k == 3 { return copy(b"setg"); }
+    None
+}
+
+fn arm(s: &mut State, loops: &[usize;2], z: usize, k: usize, j: usize, rev: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    if j > 1 { return None; }
+    let node = loops[j];
+    let slot = encoded(&s.pool,get(&s.pool,node,1)?)?;
+    let branch = at2(&s.pool,node,6,0)?;
+    let guard = get(&s.pool,branch,1)?;
+    let raw = get(&s.pool,branch,2)?;
+    let reply = at2(&s.pool,raw,0,1)?;
+    let mut dir = usize::MAX;
+    let mut split = usize::MAX;
+    if k == 0 {
+        s.reason = 5;
+        split = if j == 0 { 1usize } else { 2usize };
+        let fork = get(&s.pool,raw,split)?;
+        if !shape(&s.pool,fork,b"branch",4) { return None; }
+        dir = get(&s.pool,fork,1)?;
+        if j == 0 {
+            if !same(&s.pool,dir,b"[\"<\",[\"SInt\",[\"carry\",0,1]],0]") { return None; }
+        } else {
+            let flags = encoded(&s.pool,z)?;
+            let test = render_one(b"[\"==\",[\"slice\",@0@,3,3],0]",&flags)?;
+            if !same(&s.pool,dir,&test) { return None; }
+        }
+    }
+    let frame = build_frame(&mut s.pool,k,j,&loops,reply,dir,rev)?;
+    let events = block(&mut s.pool,raw,split,&frame)?;
+    if events.len() == 0 { return None; }
+    s.reason = 4;
+    let stores = saved(&s.pool,events[events.len()-1],k,j)?;
+    let ops = actions(&mut s,&events,k,j,rev)?;
+    s.reason = 6;
+    let back = get(&s.pool,node,7)?;
+    let after = updates(&mut s.pool,back,guard,&frame,ops.buffer,k,j)?;
+    let live = normalize(&mut s.pool,guard,&frame,256)?;
+    let condition = encoded(&s.pool,live)?;
+    let items = encoded(&s.pool,ops.items)?;
+    let name = kind(k)?;
+    let mut out = writer();
+    put(&mut out,b"{\"actions\":");
+    put(&mut out,&items);
+    put(&mut out,b",\"after\":");
+    put(&mut out,&after);
+    put(&mut out,b",\"guard\":");
+    put(&mut out,&condition);
+    put(&mut out,b",\"index\":");
+    put(&mut out,&slot);
+    put(&mut out,b",\"kind\":\"");
+    put(&mut out,&name);
+    if j == 0 { put(&mut out,b"\",\"option\":\"signed\""); }
+    else { put(&mut out,b"\",\"option\":\"unsigned\""); }
+    put(&mut out,b",\"requests\":");
+    put(&mut out,&ops.requests);
+    if rev { put(&mut out,b",\"reverse\":true"); }
+    else { put(&mut out,b",\"reverse\":false"); }
+    put(&mut out,b",\"stores\":");
+    put(&mut out,&stores);
+    if k == 3 { put(&mut out,b",\"width\":16}"); }
+    else { put(&mut out,b",\"width\":1}"); }
+    finish(out)
+}
+
+fn operands(t: &Table, program: usize, k: usize) -> bool {
+    if !child(&t,program,0,b"[\"call\",0,\"zX_read\",[[\"arg\",0],64]]") { return false; }
+    if k < 2 {
+        return child(&t,program,1,b"[\"call\",1,\"zX_read\",[[\"arg\",3],64]]") &&
+               child(&t,program,2,b"[\"call\",2,\"zX_read\",[[\"arg\",1],64]]");
+    }
+    child(&t,program,1,b"[\"call\",1,\"zX_read\",[[\"arg\",1],64]]") &&
+    child(&t,program,2,b"[\"call\",2,\"zX_read\",[[\"arg\",3],8]]")
+}
+
+fn segment(s: &mut State, pair: usize, k: usize, j: usize) -> Option<usize> uses alloc {
+    if length(&s.pool,pair)? != 2 { return None; }
+    let node = get(&s.pool,pair,0)?;
+    let index = digits(if j == 0 { 0u64 } else if k == 3 { 2u64 } else { 1u64 })?;
+    let budget = render_one(b"[\"-\",[\"budget\",@0@],1]",&index)?;
+    if !shape(&s.pool,node,b"loop",8) || !child(&s.pool,node,1,&index) ||
+       !child(&s.pool,node,2,b"0") || !child(&s.pool,node,3,&budget) || !child(&s.pool,node,4,b"1") {
+        return None;
+    }
+    let inputs = get(&s.pool,node,5)?;
+    let n = length(&s.pool,inputs)?;
+    if n == 0 || n != arity(k,j) || (k < 2 && !child(&s.pool,inputs,n-1,b"0")) { return None; }
+    let terms = get(&s.pool,node,6)?;
+    let event = get(&s.pool,terms,0)?;
+    let guard = get(&s.pool,event,1)?;
+    s.reason = 3;
+    let op = if j == 1 { copy(b">")? } else if k < 2 { copy(b"!=")? } else { copy(b"<")? };
+    let coerce = if j == 1 { copy(b"UInt")? } else { copy(b"SInt")? };
+    let live = render_three(b"[\"@0@\",[\"@1@\",[\"carry\",@2@,0]],0]",&op,&coerce,&index)?;
+    if length(&s.pool,terms)? != 1 || !shape(&s.pool,event,b"branch",4) ||
+       !same(&s.pool,guard,&live) || !child(&s.pool,event,3,b"[]") { return None; }
+    s.reason = 8;
+    let exit = render_three(b"[\"branch\",[\"@0@\",[\"@1@\",[\"exit\",@2@,0]],0],[[\"cutoff\"]],[]]",&op,&coerce,&index)?;
+    if !child(&s.pool,pair,1,&exit) { return None; }
+    Some(node)
+}
+
+fn project(s: &mut State, program: usize, k: usize) -> Option<Vec<u8>> uses alloc {
+    s.reason = 0;
+    let n = length(&s.pool,program)?;
+    if n < 5 || !operands(&s.pool,program,k) || outer(&s.pool,program,256)? != 2 { return None; }
+    let dispatch = get(&s.pool,program,n-2)?;
+    if !shape(&s.pool,dispatch,b"branch",4) || !child(&s.pool,dispatch,1,b"[\"reply\",7]") { return None; }
+    let left = get(&s.pool,dispatch,2)?;
+    let right = get(&s.pool,dispatch,3)?;
+    let signed = segment(&mut s,left,k,0)?;
+    let unsigned_loop = segment(&mut s,right,k,1)?;
+    let loops = [signed,unsigned_loop];
+    let count = if k < 2 { 3usize } else { 2usize };
+    if at2(&s.pool,signed,5,0)? != at2(&s.pool,unsigned_loop,5,0)? ||
+       at2(&s.pool,signed,5,1)? != at2(&s.pool,unsigned_loop,5,count)? { return None; }
+    let end = get(&s.pool,program,n-1)?;
+    let z = finish_values(&s.pool,end,k,unsigned_loop)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for j in 0usize..2 {
+        if j != 0 { put(&mut out,b","); }
+        let a = arm(&mut s,&loops,z,k,j,false)?;
+        put(&mut out,&a);
+        if k == 0 {
+            let b = arm(&mut s,&loops,z,k,j,true)?;
+            put(&mut out,b",");
+            put(&mut out,&b);
+        }
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+pub fn rows(doc: &[u8], k: usize, controls: bool) -> Option<Vec<u8>> {
+    if k >= 4 || doc.len() == 0 { return None; }
+    let mut s = State { pool:table(),reason:0 };
+    let program = load(&mut s.pool,&doc)?;
+    let out = project(&mut s,program,k)?;
+    if controls { return negatives(&mut s,program,k); }
+    Some(out)
+}
+
+// The negative cases change a single child of the original event tree.
+// Shared subexpressions elsewhere must remain unchanged.
+fn change(t: &mut Table, program: usize, k: usize, j: usize, test: usize)
+    -> Option<usize> uses alloc
+{
+    let n = length(&t,program)?;
+    if j > 1 || n < 2 { return None; }
+    let d = n-2;
+    let side = j+2;
+    let zero = locate(&t,b"0")?;
+    let one = locate(&t,b"1")?;
+    if test == 0 {
+        let path = [d,side,0,6,0,2,0,3,2];
+        return replace_path(&mut t,program,&path,zero);
+    }
+    if test == 1 {
+        let path = [d,side,0,6,0,1,2];
+        return replace_path(&mut t,program,&path,one);
+    }
+    if test == 2 {
+        let path = [d,side,0,7,0,3,2];
+        return replace_path(&mut t,program,&path,one);
+    }
+    if test == 3 || test == 6 {
+        let mut path = [d,side,0,6,0,2,0,0,0,0,0,0,0];
+        let mut pos = 7usize;
+        if k == 0 {
+            // Select the last write in the reverse arm.
+            path[6] = j+1;
+            path[7] = 3;
+            path[8] = 3-j;
+            pos = 9;
+        } else {
+            path[6] = if k == 1 { 5usize } else if k == 2 { 3usize } else { 4usize };
+        }
+        if pos > 9 { return None; }
+        path[pos] = 3;
+        path[pos+1] = 1;
+        if test == 3 { return replace_path(&mut t,program,&path[0..pos+2],zero); }
+        path[pos+1] = 3;
+        path[pos+2] = 1;
+        path[pos+3] = 4;
+        return replace_path(&mut t,program,&path[0..pos+4],zero);
+    }
+    if test == 4 {
+        let gate = if k == 0 { j+2 } else if k == 1 { 6usize } else if k == 2 { 4usize } else { 8usize };
+        let last = if j == 0 { 0usize } else if k < 2 { 2usize } else { 1usize };
+        let path = [d,side,0,6,0,2,gate,2,last,3,0];
+        let arg = load(&mut t,b"[\"arg\",4]")?;
+        return replace_path(&mut t,program,&path,arg);
+    }
+    if test == 5 {
+        let path = [d,side,1,1,2];
+        return replace_path(&mut t,program,&path,one);
+    }
+    if test == 7 {
+        let path = [d,side,0,6,0,2,j+1,1,2];
+        return replace_path(&mut t,program,&path,one);
+    }
+    if test == 8 {
+        let path = [d,side,0,6,0,2,6,6,0,2,0,3,0];
+        return replace_path(&mut t,program,&path,zero);
+    }
+    None
+}
+
+fn test_name(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"choice"); }
+    if i == 1 { return copy(b"guard"); }
+    if i == 2 { return copy(b"back"); }
+    if i == 3 { return copy(b"write-width"); }
+    if i == 4 { return copy(b"register"); }
+    if i == 5 { return copy(b"exit"); }
+    if i == 6 { return copy(b"copy-buffer"); }
+    if i == 7 { return copy(b"direction"); }
+    if i == 8 { return copy(b"tag-address"); }
+    None
+}
+
+fn diagnostic(code: u8) -> Option<Vec<u8>> uses alloc {
+    if code == 1 { return copy(b"unexpected actions"); }
+    if code == 2 { return copy(b"choice"); }
+    if code == 3 { return copy(b"unexpected live"); }
+    if code == 4 { return copy(b"unexpected register"); }
+    if code == 5 { return copy(b"unexpected direction"); }
+    if code == 6 { return copy(b"unexpected loop back guard"); }
+    if code == 7 { return copy(b"memory width"); }
+    if code == 8 { return copy(b"unexpected exit guard"); }
+    None
+}
+
+fn negatives(s: &mut State, program: usize, k: usize) -> Option<Vec<u8>> uses alloc {
+    let name = kind(k)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for j in 0usize..2 {
+        for test in 0usize..9 {
+            if (test == 6 && k >= 2) || (test == 7 && k != 0) || (test == 8 && k != 3) { continue; }
+            let altered = change(&mut s.pool,program,k,j,test)?;
+            if altered == program { return None; }
+            let trial = project(&mut s,altered,k);
+            match trial {
+                Some(_) => { return None; },
+                None => (),
+            }
+            let what = test_name(test)?;
+            let why = diagnostic(s.reason)?;
+            if j != 0 || test != 0 { put(&mut out,b","); }
+            put(&mut out,b"[\"zexecute_aarch64_instrs_memory_mcpymset_");
+            put(&mut out,&name);
+            put(&mut out,b"\",");
+            number(&mut out,j as u64);
+            put(&mut out,b",\"");
+            put(&mut out,&what);
+            put(&mut out,b"\",\"");
+            put(&mut out,&why);
+            put(&mut out,b"\"]");
+        }
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}

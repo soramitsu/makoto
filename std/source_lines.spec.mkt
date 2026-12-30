@@ -1,0 +1,37 @@
+use std::byte_fields::Span;
+
+/// Return spans of complete lines containing a nonempty byte sequence,
+/// once per matching line, in source order. Like byte_fields::text_line,
+/// exclude line terminators and retain the next byte offset.
+pub fn containing(text: &[u8], part: &[u8]) -> Option<Vec<Span>>
+    uses alloc
+    ensures match result { Some(_) => part.len() > 0, None => true, };
+
+example containing(b"ab ab\r\nx\nyab",b"ab") admits Some([Span { start:0,end:5,next:7 },Span { start:9,end:12,next:12 }]);
+example containing(b"ab\nba",b"b\nb") admits Some([]);
+example containing(b"x",b"") admits None;
+example containing(b"",b"x") admits Some([]);
+example containing(b"a",b"") forbids Some([]);
+
+/// Find a unique column-zero header prefix at the start of the file or
+/// following LF. The prefix may include newlines. Return the block through
+/// the first column-zero closing brace following that prefix. Optionally
+/// ignore matches whose first line ends in a semicolon after ASCII trimming.
+/// This is a byte layout convention for generated code. Comments, strings
+/// and nested braces are not parsed. The returned next offset equals end.
+pub fn definition(text: &[u8], head: &[u8], skip_prototypes: bool) -> Option<Span>
+    ensures match result {
+        Some(s) => head.len() > 0 && s.start < s.end && s.end == s.next && s.end <= text.len(),
+        None => true,
+    };
+
+example definition(b"f() {\n}\n",b"f(",false) == Some(Span { start:0,end:7,next:7 });
+example definition(b"x\nf()\n{\n  }\n}\n",b"f()\n{",false) == Some(Span { start:2,end:13,next:13 });
+example definition(b"f(); \r\nf()\n{\n}",b"f(",true) == Some(Span { start:7,end:14,next:14 });
+example definition(b"f(); \r\nf()\n{\n}",b"f(",false) == None;
+example definition(b"f()\n}\nf()\n}",b"f(",true) == None;
+example definition(b" f()\n}",b"f(",false) == None;
+example definition(b"f()\n  }",b"f(",false) == None;
+example definition(b"f();\n}",b"f(",true) == None;
+example definition(b"f()\n}",b"",false) == None;
+example definition(b"f()\n}",b"f(",false) != Some(Span { start:0,end:7,next:7 });

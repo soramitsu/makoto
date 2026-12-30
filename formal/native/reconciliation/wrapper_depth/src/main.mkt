@@ -288,9 +288,36 @@ fn report(data: &Inputs) -> Option<Vec<u8>> uses alloc,io,env,fs {
     pretty(out)
 }
 
+// The variant archive flattens both reader packages beside the host.
+fn pinned(root: &[u8], flat: bool, name: &[u8], path: &[u8], pin: &[u8])
+    -> Option<()> uses alloc,fs
+{
+    let file = if flat { load(&root,&name)? } else { load(&root,&path)? };
+    let digest = hex(&file);
+    if !equal(&digest,&pin) { return None; }
+    Some(())
+}
+
+fn probe_sources(root: &[u8], flat: bool) -> Option<()> uses alloc,fs {
+    pinned(&root,flat,b"top_probes.mkt",b"top_probes/src/main.mkt",
+        b"de11fa83c4ad4f6460aafe9c86a3175c7c2ea36f9129c3204f9df1040c3aa134")?;
+    pinned(&root,flat,b"top_probes.toml",b"top_probes/Kamotsu.toml",
+        b"5e496d039304c04b799c4fe41e978c7b0c0e0226b21e9f0bd52e1eb88a8573e0")?;
+    pinned(&root,flat,b"top_probes.json",b"top_probes/abi.json",
+        b"094e9296af96fdfb11efa69fa45eb8a9d78c2abb57e45bcd9b5550736dbc6412")?;
+    pinned(&root,flat,b"wrapper_repair.mkt",b"wrapper_repair/src/main.mkt",
+        b"1c9a49546bc7c757bddc9b3eb16db7bdb4c2e9d6c313ce33d2e9258d34e4277e")?;
+    pinned(&root,flat,b"wrapper_repair.toml",b"wrapper_repair/Kamotsu.toml",
+        b"a2faa7bb6f2fe9f7c0e14fe9cee8524a1dfe369b1cf995dd37121502f3a6bdbe")?;
+    pinned(&root,flat,b"wrapper_repair.json",b"wrapper_repair/plan.json",
+        b"14e6b953c59fccb835bb9c4074e69bd496c217a88583c8a642857d08ca5b6c33")?;
+    pinned(&root,flat,b"wrapper_repair.lean.in",b"wrapper_repair/corrected.lean.in",
+        b"75341ce9ee66fa7952be7dc02402151973938d8f191908cf7c155ded2b526cc5")
+}
+
 // The signed archives contain the old drivers as measured data.
-// Accept only the pin-preserving change of constants and imports. Any
-// other byte change on either side requires a new correspondence check.
+// Reconstruct the exact depth migration before checking the variant
+// launcher that delegates exception classifiers to the native reader.
 fn historical(data: &Inputs, variant: bool) -> Option<Vec<u8>> uses alloc,env,fs {
     let archive = path_argument(3)?;
     let current = path_argument(4)?;
@@ -303,7 +330,18 @@ fn historical(data: &Inputs, variant: bool) -> Option<Vec<u8>> uses alloc,env,fs
     let terms = replace_unique(&no_import,b"top_depth.THEOREMS",b"depth_plan()[\"theorems\"]")?;
     let source = replace_unique(&terms,b"\"top_depth.py\"",b"\"top_depth.json\"")?;
     let after = load(&current,b"top_control.py")?;
-    if !equal(&after,&source) { return None; }
+    // Bind the exact intermediate depth edit and both versions of the
+    // probe driver. The variant reader checks a flat staging directory.
+    let intermediate_driver = hex(&source);
+    let current_driver = hex(&after);
+    let original_probe = load(&archive,b"top_native.py")?;
+    let archived_driver = hex(&original_probe);
+    if !equal(&intermediate_driver,b"ca09187b9f3859fcb971a8ea64b5371b98a17a9a62f797d7e2fb8bad6543a307") ||
+       !equal(&current_driver,b"9fab94ec680ddc26db0ef46d82ae4761677bbc2510ef4bc9de2978ea98d3b040") ||
+       !equal(&archived_driver,b"38bc7227513415d9d8eafc2b3cb0a95c09af9496ff838bc709dc094773441094") {
+        return None;
+    }
+    probe_sources(&current,variant)?;
     if !variant { return copy(b"ok"); }
     let driver = load(&archive,b"top_variant.py")?;
     let b = hex(&driver);
@@ -311,7 +349,12 @@ fn historical(data: &Inputs, variant: bool) -> Option<Vec<u8>> uses alloc,env,fs
     let changed = replace_unique(&driver,b"from top_depth import MODULES",b"\nMODULES = original.depth_plan()[\"modules\"]")?;
     let adapted = replace_unique(&changed,b"\"top_depth.py\"",b"\"top_depth.json\"")?;
     let local = load(&current,b"top_variant.py")?;
-    if !equal(&local,&adapted) { return None; }
+    let intermediate = hex(&adapted);
+    let launcher = hex(&local);
+    if !equal(&intermediate,b"1dab38b79c2b11c878dc5e48b07790a16af1b385032674197167d7f750840510") ||
+       !equal(&launcher,b"8da4888fc9ef5cdb79dc7dfcbd9da936c6b7b662d739800f0ba447e1281c348a") {
+        return None;
+    }
     let prior = load(&archive,b"top_depth.py")?;
     let c = hex(&prior);
     if !equal(&c,b"30ebe82cadb7b53b3c8ee45f91b6727c804cc21c62aea3b5dafe5cf5e324bae2") { return None; }

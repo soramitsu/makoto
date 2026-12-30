@@ -1,0 +1,146 @@
+// Detached signatures are public bytes. Only a separately supplied
+// policy can authorize a key. Validate every generated relative path
+// and the complete inventory before creating the first directory.
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_members::sorted_keys;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_order::sorted_ascii;
+
+fn digest(text: &[u8]) -> bool {
+    text.len() == 64 && std::hex::is_lowercase(&text)
+}
+
+fn join(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn directory(path: &[u8]) -> Option<()> uses fs {
+    match std::fs::create_dir_new(&path) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let file = join(&root,&name)?;
+    match std::fs::write_new(&file,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn expand(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let d = sorted_ascii(&raw)?;
+    let signer = string(&d,field(&d,0,b"reviewer"))?;
+    if !digest(&signer) { return None; }
+    let records = std::json_value::encoded(&d,field(&d,0,b"approvals"))?;
+    let keys = sorted_keys(&records)?;
+    if !equal(&keys,b"[\"codec\",\"divrem\",\"echo\",\"files\",\"fill\",\"gate\",\"ledger\",\"mask\",\"octet\",\"pair\",\"search\",\"transfer\",\"workspace\"]") { return None; }
+    let rows = member_offsets(&records,0)?;
+    let mut out:Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let at = rows[i].value;
+        let pin = string(&records,field(&records,at,b"digest"))?;
+        let signature = string(&records,field(&records,at,b"signature"))?;
+        let mut inner:Vec<u8> = vec_new();
+        add(&mut inner,&signer,&signature,true)?;
+        let group = object(&inner)?;
+        add(&mut out,&pin,&group,false)?;
+    }
+    object(&out)
+}
+
+fn transfer(root: &[u8], d: &[u8], write: bool) -> Option<()> uses alloc,fs {
+    let groups = member_offsets(&d,0)?;
+    if groups.len() == 0 { return None; }
+    if write { directory(&root)?; }
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let pin = string(&d,groups[i].key)?;
+        if !digest(&pin) { return None; }
+        let folder = join(&root,&pin)?;
+        let keys = member_offsets(&d,groups[i].value)?;
+        if keys.len() == 0 { return None; }
+        if write { directory(&folder)?; }
+        for j in 0usize..keys.len() {
+            if j >= keys.len() { return None; }
+            let key = string(&d,keys[j].key)?;
+            let sig = string(&d,keys[j].value)?;
+            if !digest(&key) || sig.len() != 128 || !std::hex::is_lowercase(&sig) { return None; }
+            if write {
+                let name = concat(&key,b".sig")?;
+                let data = std::hex::decode(&sig)?;
+                save(&folder,&name,&data)?;
+            }
+        }
+    }
+    Some(())
+}
+
+pub fn unpack(root: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let d = expand(&raw)?;
+    transfer(&root,&d,false)?;
+    transfer(&root,&d,true)?;
+    std::bytes::copy(b"true")
+}
+
+pub fn operator(root: &[u8], text: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let rules = sorted_ascii(&text)?;
+    let keys = sorted_keys(&rules)?;
+    if !equal(&keys,b"[\"console\",\"crypto\",\"echo\",\"files\",\"gate\",\"tls\"]") { return None; }
+    let rows = member_offsets(&rules,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        string(&rules,rows[i].value)?;
+    }
+    let d = sorted_ascii(&raw)?;
+    let signatures = join(&root,b"signatures")?;
+    transfer(&signatures,&d,false)?;
+    let policies = join(&root,b"policies")?;
+    directory(&policies)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let stem = string(&rules,rows[i].key)?;
+        let name = concat(&stem,b".toml")?;
+        let policy = string(&rules,rows[i].value)?;
+        save(&policies,&name,&policy)?;
+    }
+    transfer(&signatures,&d,true)?;
+    std::bytes::copy(b"true")
+}
+
+// A ZIP reader supplies uncompressed bytes, never generated disk paths.
+// Require a one-to-one mapping onto the freshly reproduced generation.
+fn same(root: &[u8], name: &[u8], index: usize) -> Option<Vec<u8>> uses alloc,fs,env {
+    let path = join(&root,&name)?;
+    let data = match std::file_snapshot::read(&path,usize::MAX) { Ok(d) => d, Err(_) => { return None; }, };
+    let archived = std::file_args::read_argument(index,usize::MAX)?;
+    if !equal(&archived,&data) { return None; }
+    Some(data)
+}
+
+pub fn compare(package: &[u8], generation: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    if package.len() == 0 || generation.len() == 0 { return None; }
+    let d = sorted_ascii(&raw)?;
+    let rows = std::json_value::array_offsets(&d,0)?;
+    let files = std::file_tree::files(&generation,8192,32)?;
+    if rows.len() != files.len() || files.len() == 0 || files.len() > 8192 { return None; }
+    let mut names = std::byte_pool::pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= 8192 { return None; }
+        let name = string(&d,rows[i])?;
+        if !std::path::is_normal_relative(&name) { return None; }
+        let id = std::byte_pool::intern(&mut names,&name)?;
+        if id != i { return None; }
+    }
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let id = std::byte_pool::locate(&names,&files[i])?;
+        if id >= 8192 { return None; }
+        same(&generation,&files[i],id+7)?;
+    }
+    same(&package,b"Kamotsu.lock",6)?;
+    same(&package,b"subject.json",5)
+}

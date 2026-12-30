@@ -15,7 +15,7 @@ number of prefix calls and all iterator updates. Both possible in-bounds
 length comparisons must agree on success. Three absent-prefix cases and
 the oversized length must agree on failure.
 
-[The release host](../normal_effects.py) passes the kind index in READERS,
+[The linked observer](../reader_entries/src/main.mkt) passes the kind index,
 entry PC, prefix PC, UTF-8 validator PC and unmodified instruction bytes.
 Each response contains projected rows, covered instruction offsets,
 pre-call observations and collection axes. The host checks the exact

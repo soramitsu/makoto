@@ -1,0 +1,65 @@
+use std::byte_multimap::MultiMap;
+use std::byte_multimap::count;
+use std::byte_multimap::size;
+use std::byte_multimap::key_at;
+use std::byte_multimap::at;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::find;
+use std::json_string::encode;
+
+pub fn last(data: &MultiMap, key: &[u8]) -> Option<Vec<u8>> {
+    let n = count(&data,&key);
+    if n == 0 { return None; }
+    let token = at(&data,&key,n-1)?;
+    if token.len() == 0 { return None; }
+    Some(token)
+}
+
+pub fn table(data: &MultiMap, list: bool) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..size(&data) {
+        let key = key_at(&data,i)?;
+        let label = encode(&key)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&label);
+        put(&mut out,b":");
+        if list {
+            put(&mut out,b"[");
+            for j in 0usize..count(&data,&key) {
+                let value = at(&data,&key,j)?;
+                if j > 0 { put(&mut out,b","); }
+                put(&mut out,&value);
+            }
+            put(&mut out,b"]");
+        } else {
+            let value = last(&data,&key)?;
+            put(&mut out,&value);
+        }
+    }
+    put(&mut out,b"}");
+    let doc = finish(out)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}
+
+pub fn strip(text: &[u8]) -> Option<Vec<u8>> {
+    let p = std::byte_fields::trim_ascii(&text);
+    copy(&text[p.start..p.end])
+}
+
+pub fn opcode(table: &[u8], text: &[u8]) -> Option<Vec<u8>> {
+    if text.len() == 0 || find(&text,b" ",0) < text.len() { return None; }
+    let key = std::template::render_one(b" @0@=",&text)?;
+    let pos = find(&table,&key,0);
+    if pos >= table.len() || key.len() >= table.len()-pos { return None; }
+    let start = pos+key.len();
+    let end = find(&table,b" ",start);
+    if end <= start || end > table.len() { return None; }
+    let value = copy(&table[start..end])?;
+    if value.len() == 0 { return None; }
+    Some(value)
+}

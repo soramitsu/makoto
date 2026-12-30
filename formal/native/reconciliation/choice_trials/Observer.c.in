@@ -1,0 +1,66 @@
+
+static void selected(sail_int *n, unsigned align) {
+    if (++ticks>128 || have_exception || mpz_sgn(*n)<0 || mpz_cmp_ui(*n,16)>0) exit(11);
+    event(1,mpz_get_ui(*n),align,0);
+}
+static void copyChoice(sail_int *n,uint64_t to,uint64_t from,uint64_t size) {
+    if (candidate) new_zCPYSizzeChoice(n,to,from,size);
+    else zCPYSizzeChoice(n,to,from,size);
+    selected(n,1);
+}
+static void setChoice(sail_int *n,uint64_t to,uint64_t size,sail_int align) {
+    if (candidate) new_zSETSizzeChoice(n,to,size,align);
+    else zSETSizzeChoice(n,to,size,align);
+    selected(n,mpz_get_ui(align));
+}
+static void getByte(lbits *x, uint64_t a,sail_int b) {
+    if (mpz_cmp_ui(b,1)) exit(12);
+    uint64_t v = (a*37 + 23) & 255;
+    CONVERT_OF(lbits, fbits)(x,v,8,true);
+    event(2,a,1,v);
+}
+static unit putBlock(uint64_t a,sail_int b,lbits x) {
+    if (mpz_sgn(b)==0) {
+        /* Intercept the invalid call before alignment by zero. */
+        event(8,a,0,x.len);
+        longjmp(stop,2);
+    }
+    if (mpz_cmp_ui(b,1) && mpz_cmp_ui(b,16)) exit(13);
+    lbits address;
+    CREATE(lbits)(&address);
+    CONVERT_OF(lbits, fbits)(&address,a,64,true);
+    bool ok = zIsAligned__1(address,b);
+    KILL(lbits)(&address);
+    if (!ok || have_exception || x.len != 8*mpz_get_ui(b)) exit(14);
+    unsigned v = mpz_get_ui(*x.bits)&255;
+    for (unsigned i=0;i<x.len;i++)
+        if (mpz_tstbit(*x.bits,i)!=((v>>(i%8))&1)) exit(15);
+    event(3,a,mpz_get_ui(b),v);
+    return UNIT;
+}
+static unit tagBlock(uint64_t a,uint64_t v) {
+    event(4,a,v,0);
+    return UNIT;
+}
+static unit setX(sail_int r, int64_t w, sbits v) {
+    if (w!=64 || v.len!=64) exit(16);
+    event(5,mpz_get_ui(r),v.bits,w);
+    return UNIT;
+}
+static unit assertion(bool pass,const char *location) {
+    checks++;
+    if (!pass) {
+        unsigned line = 0;
+        if (sscanf(location,"src/instrs64.sail:%u.",&line)!=1) exit(17);
+        event(7,line,0,0);
+        longjmp(stop,1);
+    }
+    return UNIT;
+}
+#define zCPYSizzeChoice copyChoice
+#define zSETSizzeChoice setChoice
+#define zMem_read(p,a,b,desc) getByte(p,a,b)
+#define zMem_set(a,b,desc,data) putBlock(a,b,data)
+#define zAArch64_MemTag_set(a,desc,v) tagBlock(a,v)
+#define zX_set setX
+#define sail_assert assertion

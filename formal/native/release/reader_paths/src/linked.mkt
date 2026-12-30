@@ -1,0 +1,112 @@
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::decimal_words_le;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::field;
+use std::json_text::compact;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_members::object;
+use std::json_members::add;
+use std::decimal::digits;
+use std::template::render_one;
+use mutate::alternate;
+
+fn ordinal(ids: &[u8], name: &[u8]) -> Option<u64> uses alloc {
+    let label = render_one(b"payload::@0@",&name)?;
+    unsigned(&ids,field(&ids,0,&label))
+}
+
+fn change(core: &[u8], ids: &[u8], name: &[u8], lengths: bool) -> Option<Vec<u8>> uses alloc {
+    let id = ordinal(&ids,&name)?;
+    let fn_at = item(&core,field(&core,0,b"fns"),id as usize);
+    let label = field(&core,fn_at,b"name");
+    let scope = string(&core,field(&core,label,b"module"))?;
+    let key = string(&core,field(&core,label,b"name"))?;
+    if !equal(&scope,b"payload") || !equal(&key,&name) { return None; }
+    let pos = field(&core,fn_at,b"ensures");
+    let prior = encoded(&core,pos)?;
+    let changed = alternate(&prior,lengths)?;
+    std::json_edit::replace_value(&core,pos,&changed)
+}
+
+pub fn variant(raw: &[u8], selection: &[u8], kind: usize) -> Option<Vec<u8>> {
+    if kind > 2 || raw.len() == 0 { return None; }
+    let core = compact(&raw)?;
+    let ids = compact(&selection)?;
+    if kind == 1 { return change(&core,&ids,b"read_length",true); }
+    if kind == 2 { return change(&core,&ids,b"read_count",true); }
+    let first = change(&core,&ids,b"get_span",false)?;
+    let second = change(&first,&ids,b"read_field",false)?;
+    change(&second,&ids,b"read_bytes",false)
+}
+
+fn observe(request: &mut Vec<u8>, entries: &mut Vec<u8>, ids: &[u8], ranges: &[u8],
+           image: &[u8], name: &[u8], target: &[u8], lengths: bool) -> Option<()> uses alloc {
+    let id = ordinal(&ids,&name)?;
+    let site = std::core_ranges::find(&ranges,id,image.len())?;
+    if site.start >= site.end || site.end > image.len() || site.pc%4 != 0
+        || site.start%4 != 0 || site.end%4 != 0 || site.end-site.start > 1024 { return None; }
+    let mut out = writer();
+    decimal_words_le(&mut out,&image[site.start..site.end],false);
+    let code = finish(out)?;
+    let start = digits(site.pc)?;
+    let count = digits(((site.end-site.start)/4) as u64)?;
+    let hash = std::sha256::hex(&image[site.start..site.end]);
+    let mut program: Vec<u8> = vec_new();
+    add(&mut program,b"pc",&start,false)?;
+    add(&mut program,b"code",&code,false)?;
+    let machine = object(&program)?;
+    add(&mut request,&name,&machine,false)?;
+    let mut metadata: Vec<u8> = vec_new();
+    add(&mut metadata,b"start",&start,false)?;
+    add(&mut metadata,b"words",&count,false)?;
+    add(&mut metadata,b"machine_sha256",&hash,true)?;
+    if lengths { add(&mut metadata,b"target",&target,false)?; }
+    let entry = object(&metadata)?;
+    add(&mut entries,&name,&entry,false)
+}
+
+pub fn projection(selection: &[u8], table: &[u8], image: &[u8], lengths: bool) -> Option<Vec<u8>> {
+    if image.len() == 0 { return None; }
+    let ids = compact(&selection)?;
+    let ranges = compact(&table)?;
+    let prefix = ordinal(&ids,b"get_prefix")?;
+    let site = std::core_ranges::find(&ranges,prefix,image.len())?;
+    if site.start%4 != 0 || site.end%4 != 0 || site.pc%4 != 0 { return None; }
+    let target = digits(site.pc)?;
+    let mut request: Vec<u8> = vec_new();
+    let mut entries: Vec<u8> = vec_new();
+    add(&mut request,b"target",&target,false)?;
+    if lengths {
+        observe(&mut request,&mut entries,&ids,&ranges,&image,b"read_length",&target,true)?;
+        observe(&mut request,&mut entries,&ids,&ranges,&image,b"read_count",&target,true)?;
+    } else {
+        observe(&mut request,&mut entries,&ids,&ranges,&image,b"get_span",&target,false)?;
+        observe(&mut request,&mut entries,&ids,&ranges,&image,b"read_field",&target,false)?;
+        observe(&mut request,&mut entries,&ids,&ranges,&image,b"read_bytes",&target,false)?;
+    }
+    let inputs = object(&request)?;
+    let records = object(&entries)?;
+    let mut packet: Vec<u8> = vec_new();
+    add(&mut packet,b"request",&inputs,false)?;
+    add(&mut packet,b"entries",&records,false)?;
+    object(&packet)
+}
+
+pub fn prefix(raw: &[u8], image: &[u8]) -> Option<()> {
+    if image.len() == 0 { return None; }
+    let doc = compact(&raw)?;
+    let hash = std::sha256::hex(&image);
+    let declared = string(&doc,field(&doc,0,b"image_sha256"))?;
+    if !equal(&hash,&declared) { return None; }
+    let flow = field(&doc,0,b"prefix_control_flow");
+    let reached = unsigned(&doc,field(&doc,flow,b"reachable_words"))?;
+    let missing = std::json_value::array_offsets(&doc,field(&doc,flow,b"unreachable_word_offsets"))?;
+    let entry = field(&doc,field(&doc,0,b"entries"),b"get_prefix");
+    let total = unsigned(&doc,field(&doc,entry,b"function_words"))?;
+    if reached > total || total-reached != missing.len() as u64 { return None; }
+    Some(())
+}

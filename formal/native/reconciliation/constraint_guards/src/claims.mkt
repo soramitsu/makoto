@@ -1,0 +1,141 @@
+use std::byte_fields::identifier;
+use std::byte_fields::trim_ascii;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json::is_value;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn present(text: &[u8], token: &[u8]) -> bool {
+    find(&text,&token,0) < text.len()
+}
+
+fn processor_mode(text: &[u8], code: &[u8], name: &[u8], value: &[u8]) -> Option<()> uses alloc {
+    let definition = render_two(b"let M32_@0@ : bits(5) = @1@\n",&name,&value)?;
+    let target = render_one(b"zM32_@0@ = ",&name)?;
+    if !present(&text,&definition) || occurrences(&code,&target) != 1 { return None; }
+    let start = find(&code,&target,0);
+    if start >= code.len() || target.len() >= code.len()-start { return None; }
+    let pos = start+target.len();
+    let temp = identifier(&code,pos)?;
+    if temp.end <= pos || temp.end > code.len() || pos >= code.len() || code[pos] != 122 || temp.end-pos < 2 {
+        return None;
+    }
+    let statement = render_three(b"@0@ = UINT64_C(@1@);\n  zM32_@2@ = @0@;",&code[pos..temp.end],&value,&name)?;
+    if !present(&code,&statement) { return None; }
+    Some(())
+}
+
+pub fn assumptions(exits: &[u8], text: &[u8], code: &[u8], header: &[u8], failure: &[u8],
+                   function: &[u8]) -> Option<Vec<u8>> {
+    let area = trim_ascii(&function);
+    if text.len() == 0 || code.len() == 0 || area.start >= area.end { return None; }
+    if occurrences(&text,&function[area.start..area.end]) != 1 ||
+       !present(&text,b"function HaveAArch32EL(el) = (el == EL0)") ||
+       !present(&header,b"#define EQUAL(type) eq_ ## type\n") ||
+       !present(&code,b"static bool EQUAL(zConstraint)(enum zConstraint op1, enum zConstraint op2) {\n  return op1 == op2;\n}") ||
+       !present(&failure,b"unit sail_assert(bool b, const_sail_string msg)\n{\n  if (b) return UNIT;") { return None; }
+    processor_mode(&text,&code,b"User",b"0b10000")?;
+    processor_mode(&text,&code,b"System",b"0b11111")?;
+    let facts = array_offsets(&exits,0)?;
+    if facts.len() != 2 || !is_value(&exits,facts[0],b"[[\"Undefined\",\"\",\"src/v8_base.sail:42341.8-42341.32\",0],[\"Undefined\",\"\",\"src/v8_base.sail:42347.14-42347.38\",0]]") ||
+        !is_value(&exits,facts[1],b"[\"zgsz319970 = zEndOfInstruction(UNIT);\",\"zcbz33532 = zAArch32_ExceptionReturn(zaddress, zgaz322990);\"]") {
+        return None;
+    }
+    std::bytes::copy(b"checked\n")
+}
+
+fn labels(doc: &[u8], pos: usize, count: usize) -> Option<Pool> uses alloc {
+    let values = array_offsets(&doc,pos)?;
+    if values.len() != count { return None; }
+    let mut names = pool();
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let text = string(&doc,values[i])?;
+        let k = intern(&mut names,&text)?;
+        if k != i { return None; }
+    }
+    Some(names)
+}
+
+fn index(out: &mut Writer, names: &Pool, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let text = string(&doc,pos)?;
+    let idx = locate(&names,&text)?;
+    number(&mut out,idx as u64);
+    Some(())
+}
+
+fn options(out: &mut Writer, values: &Pool, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let names = array_offsets(&doc,pos)?;
+    put(&mut out,b"[");
+    for j in 0usize..names.len() {
+        if j >= names.len() { return None; }
+        if j > 0 { put(&mut out,b", "); }
+        index(&mut out,&values,&doc,names[j])?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn render(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || template.len() == 0 || occurrences(&template,b"@0@") != 1 { return None; }
+    let inputs = array_offsets(&doc,0)?;
+    if inputs.len() != 5 { return None; }
+    let guards = array_offsets(&doc,inputs[0])?;
+    let rules = array_offsets(&doc,inputs[1])?;
+    let keys = labels(&doc,inputs[2],79)?;
+    let values = labels(&doc,inputs[3],29)?;
+    let other = array_offsets(&doc,inputs[4])?;
+    let mut out = writer();
+    put(&mut out,b"def rules : Rules := [");
+    for i in 0usize..rules.len() {
+        if i >= rules.len() { return None; }
+        let pair = array_offsets(&doc,rules[i])?;
+        if pair.len() != 2 { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"(");
+        index(&mut out,&keys,&doc,pair[0])?;
+        put(&mut out,b",");
+        index(&mut out,&values,&doc,pair[1])?;
+        put(&mut out,b")");
+    }
+    put(&mut out,b"]\ndef sites : List Site := [\n  ");
+    for j in 0usize..guards.len() {
+        if j >= guards.len() { return None; }
+        let site = array_offsets(&doc,guards[j])?;
+        if site.len() != 6 { return None; }
+        if j > 0 { put(&mut out,b",\n  "); }
+        put(&mut out,b"\xe2\x9f\xa8");
+        index(&mut out,&keys,&doc,site[3])?;
+        put(&mut out,b",");
+        options(&mut out,&values,&doc,site[4])?;
+        put(&mut out,b",");
+        options(&mut out,&values,&doc,site[5])?;
+        put(&mut out,b"\xe2\x9f\xa9");
+    }
+    put(&mut out,b"]\ndef others : List Key := [");
+    for j in 0usize..other.len() {
+        if j >= other.len() { return None; }
+        let pair = array_offsets(&doc,other[j])?;
+        if pair.len() != 2 { return None; }
+        if j > 0 { put(&mut out,b", "); }
+        index(&mut out,&keys,&doc,pair[1])?;
+    }
+    put(&mut out,b"]\ndef aluKey : Key := ");
+    let key = locate(&keys,b"Unpredictable_ALUEXCEPTIONRETURN")?;
+    number(&mut out,key as u64);
+    let rows = finish(out)?;
+    render_one(&template,&rows)
+}

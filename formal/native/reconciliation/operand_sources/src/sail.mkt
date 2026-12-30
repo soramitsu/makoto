@@ -1,0 +1,285 @@
+use std::byte_multimap::MultiMap;
+use std::byte_multimap::append;
+use std::byte_multimap::empty;
+use std::byte_multimap::count;
+use std::byte_fields::text_line;
+use std::byte_fields::contains_word;
+use std::byte_pattern::search;
+use std::byte_pattern::match_at;
+use std::byte_pattern::full_match;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::json_string::encode;
+use std::decimal::digits;
+use std::source_text::escape_identifier;
+use std::source_text::replace_all;
+use std::template::render_three;
+
+struct Source {
+    widths: MultiMap,
+    initial: MultiMap,
+    bindings: MultiMap,
+    copies: MultiMap,
+    first: MultiMap,
+    calls: Writer,
+    called: bool,
+}
+
+fn bind(s: &mut Source, name: &[u8], raw: &[u8]) -> Option<()> uses alloc {
+    let rhs = encode(&raw)?;
+    append(&mut s.bindings,&name,&rhs)
+}
+
+// The generated source spells some alternatives across several lines.
+// Keep all three values in lexical order.
+fn alternatives(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pattern = b"let 'esize = if (match immh {@s@[bitone, _, _, _] => true,@s@_ => false@s@}) : bool then@s@@d@@s@else@s@if (match immh {@s@[bitzero, bitone, _, _] => true,@s@_ => false@s@}) : bool then@s@@d@@s@else@s@@d@;";
+    let mut out = writer();
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let m = search(&text,&pattern,pos)?;
+        put(&mut out,&text[pos..m.start]);
+        if m.start == m.end { break; }
+        if m.end <= pos || m.captures.len() != 3 { return None; }
+        let row = render_three(b"let 'esize = @0@;\nesize = @1@;\nesize = @2@;",
+            &m.captures[0],&m.captures[1],&m.captures[2])?;
+        put(&mut out,&row);
+        pos = m.end;
+    }
+    finish(out)
+}
+
+fn fp_constants(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pattern = b"{@s@assert(constraint('esize in {16, 32, 64}));@s@FP@w@(0b0, esize)@s@}";
+    let mut out = writer();
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let m = search(&text,&pattern,pos)?;
+        put(&mut out,&text[pos..m.start]);
+        if m.start == m.end { break; }
+        if m.end <= pos || m.captures.len() != 1 { return None; }
+        if contains_word(b"PointFive One Two",&m.captures[0]) {
+            put(&mut out,b"FP");
+            put(&mut out,&m.captures[0]);
+            put(&mut out,b"(0b0, esize)");
+        } else {
+            put(&mut out,&text[m.start..m.end]);
+        }
+        pos = m.end;
+    }
+    finish(out)
+}
+
+fn wrapped(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let next = find(&text,b" else\n ",pos);
+        if next < pos || next >= text.len() {
+            put(&mut out,&text[pos..text.len()]);
+            break;
+        }
+        let mut begin = next;
+        while begin > pos decreases begin {
+            if begin > text.len() || text[begin-1] != 32 { break; }
+            begin -= 1;
+        }
+        if begin > pos && begin <= text.len() && text[begin-1] == 10 { begin -= 1; }
+        else { begin = next; }
+        if begin < pos || begin > text.len() || text.len()-next < 7 { return None; }
+        put(&mut out,&text[pos..begin]);
+        put(&mut out,b" else ");
+        pos = next+7;
+        while pos < text.len() && text[pos] == 32 decreases text.len()-pos {
+            pos += 1;
+        }
+        if pos > text.len() || pos <= next { return None; }
+    }
+    finish(out)
+}
+
+fn normalize(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = alternatives(&text)?;
+    let b = fp_constants(&a)?;
+    let c = wrapped(&b)?;
+    replace_all(&c,b"regs : {'regs, 'regs == 1. int('regs)} = 1;",b"regs : int = 1;")
+}
+
+fn initial_type(ty: &[u8]) -> bool uses alloc {
+    if let Some(_) = full_match(&ty,b"@w@") { return true; }
+    if let Some(_) = full_match(&ty,b"@w@(@w@)") { return true; }
+    if let Some(_) = full_match(&ty,b"@w@('@w@)") { return true; }
+    false
+}
+
+fn originals(s: &mut Source, line: &[u8], predicates: bool) -> Option<()> uses alloc {
+    if line.len() == 0 || line[0] != 32 { return Some(()); }
+    let raw = events::strip(&line)?;
+    let offset = if starts_with(&raw,b"let ") { 4usize } else { 0usize };
+    if let Some(m) = match_at(&raw,b"@w@ : bits(@d@) = ",offset) {
+        if m.captures.len() != 2 { return None; }
+        let name = copy(&m.captures[0])?;
+        let bits = copy(&m.captures[1])?;
+        let allow = b"tsize imm16 imm64 Rmhi Rm I1 I2 imm imm5 S10 registers";
+        if contains_word(&allow,&name) ||
+           (predicates && equal(&bits,b"2") && contains_word(b"op min_EL",&name)) {
+            let key = escape_identifier(&name,122)?;
+            let n = digits(std::decimal::parse_u64(&bits)?)?;
+            append(&mut s.widths,&key,&n)?;
+        }
+    }
+    if let Some(m) = match_at(&raw,b"@w@ : @*@ = undefined;",0) {
+        if m.captures.len() != 2 { return None; }
+        let ty = copy(&m.captures[1])?;
+        if initial_type(&ty) {
+            let value = encode(&ty)?;
+            append(&mut s.initial,&m.captures[0],&value)?;
+        }
+    }
+    Some(())
+}
+
+fn tuple_masks(s: &mut Source, text: &[u8]) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    let prefix = b"let (__tup_0 : bits(@*@), _) =@s@DecodeBitMasks(";
+    while pos < text.len() decreases text.len()-pos {
+        let m = search(&text,&prefix,pos)?;
+        if m.start == m.end { break; }
+        if m.end <= pos || m.captures.len() != 1 { return None; }
+        pos = m.end;
+        if !contains_word(b"'datasize 'esize 64",&m.captures[0]) { continue; }
+        let marker = search(&text,b")@s@in",pos)?;
+        if marker.start == marker.end || marker.start <= pos || pos < 15 { return None; }
+        let start = pos-15;
+        if !starts_with(&text[start..marker.start+1],b"DecodeBitMasks(") { return None; }
+        bind(&mut s,b"__tup_0",&text[start..marker.start+1])?;
+    }
+    Some(())
+}
+
+fn terms(line: &[u8], first: &[u8], last: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if first.len() >= line.len() || last.len() >= line.len()-first.len() ||
+       !starts_with(&line,&first) || !ends_with(&line,&last) { return None; }
+    copy(&line[first.len()..line.len()-last.len()])
+}
+
+fn pair(s: &mut Source, x: &[u8], y: &[u8], rhs: &[u8]) -> Option<()> uses alloc {
+    let a = concat(b"first ",&rhs)?;
+    let b = concat(b"second ",&rhs)?;
+    bind(&mut s,&x,&a)?;
+    bind(&mut s,&y,&b)
+}
+
+fn assignment(s: &mut Source, line: &[u8], n: usize) -> Option<()> uses alloc {
+    let offset = if starts_with(&line,b"let '") { 5usize }
+                 else if starts_with(&line,b"let ") { 4usize } else { 0usize };
+    let m = match match_at(&line,b"@w@",offset) { Some(v) => v, None => { return Some(()); }, };
+    if m.captures.len() != 1 || m.end > line.len() { return None; }
+    let eq = find(&line,b" = ",m.end);
+    if eq < m.end || eq >= line.len() || line.len()-eq <= 3 { return Some(()); }
+    if eq != m.end && (!starts_with(&line[m.end..eq],b" : ") || eq-m.end <= 3 ||
+                       find(&line,b"=",m.end) < eq) { return Some(()); }
+    let key = copy(&m.captures[0])?;
+    let rhs = copy(&line[eq+3..line.len()])?;
+    let index = digits(n as u64)?;
+    if offset != 0 && equal(&key,&rhs) {
+        append(&mut s.copies,&key,&index)?;
+    } else {
+        bind(&mut s,&key,&rhs)?;
+        if count(&s.first,&key) == 0 { append(&mut s.first,&key,&index)?; }
+    }
+    Some(())
+}
+
+fn statement(s: &mut Source, row: &[u8], n: usize) -> Option<()> uses alloc {
+    let raw = events::strip(&row)?;
+    let line = if raw.len() > 0 && ends_with(&raw,b";") { copy(&raw[0..raw.len()-1])? } else { raw };
+    if starts_with(&line,b"execute_") {
+        if s.called { put(&mut s.calls,b","); }
+        number(&mut s.calls,n as u64);
+        s.called = true;
+    }
+    if let Some(expr) = terms(&line,b"let (_, __tup_1 : int) = ",b" in") {
+        if starts_with(&expr,b"DecodeImmShift(") && ends_with(&expr,b")") {
+            return bind(&mut s,b"__tup_1",&expr);
+        }
+    }
+    if let Some(rhs) = terms(&line,b"(shift_t, shift_n) = ",b"") {
+        if let Some(value) = terms(&rhs,b"(SRType_LSL, ",b")") {
+            bind(&mut s,b"shift_t",b"SRType_LSL")?;
+            return bind(&mut s,b"shift_n",&value);
+        }
+        let a = concat(b"first ",&rhs)?;
+        bind(&mut s,b"shift_t",&a)?;
+        return bind(&mut s,b"shift_n",&rhs);
+    }
+    if let Some(rhs) = terms(&line,b"(imm32, carry) = ",b"") {
+        if (starts_with(&rhs,b"A32ExpandImm_C(") || starts_with(&rhs,b"T32ExpandImm_C(")) &&
+            ends_with(&rhs,b")") { return pair(&mut s,b"imm32",b"carry",&rhs); }
+    }
+    if let Some(rhs) = terms(&line,b"(wmask, tmask) = ",b"") {
+        if starts_with(&rhs,b"DecodeBitMasks(") && ends_with(&rhs,b")") {
+            return pair(&mut s,b"wmask",b"tmask",&rhs);
+        }
+    }
+    assignment(&mut s,&line,n)
+}
+
+pub fn read(text: &[u8], predicates: bool) -> Option<Vec<u8>> {
+    let mut s = Source { widths:empty(),initial:empty(),bindings:empty(),copies:empty(),
+                         first:empty(),calls:writer(),called:false };
+    put(&mut s.calls,b"[");
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let row = text_line(&text,pos)?;
+        originals(&mut s,&text[row.start..row.end],predicates)?;
+        pos = row.next;
+    }
+    tuple_masks(&mut s,&text)?;
+    let source = normalize(&text)?;
+    let mut n = 0usize;
+    pos = 0;
+    while pos < source.len() decreases source.len()-pos {
+        let row = text_line(&source,pos)?;
+        statement(&mut s,&source[row.start..row.end],n)?;
+        pos = row.next;
+        if n == usize::MAX { return None; }
+        n += 1;
+    }
+    put(&mut s.calls,b"]");
+    let widths = events::table(&s.widths,false)?;
+    let initial = events::table(&s.initial,false)?;
+    let bindings = events::table(&s.bindings,true)?;
+    let copies = events::table(&s.copies,true)?;
+    let first = events::table(&s.first,false)?;
+    let calls = std::byte_writer::take(&mut s.calls)?;
+    let trees = sail_terms::locals(&s.bindings,&s.initial)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&widths);
+    put(&mut out,b",");
+    put(&mut out,&initial);
+    put(&mut out,b",");
+    put(&mut out,&bindings);
+    put(&mut out,b",");
+    put(&mut out,&copies);
+    put(&mut out,b",");
+    put(&mut out,&first);
+    put(&mut out,b",");
+    put(&mut out,&calls);
+    put(&mut out,b",");
+    put(&mut out,&trees);
+    put(&mut out,b"]");
+    let doc = finish(out)?;
+    if doc.len() == 0 { return None; }
+    Some(doc)
+}

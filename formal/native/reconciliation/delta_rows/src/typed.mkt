@@ -33,6 +33,11 @@ fn accepted(doc: &[u8], fid: usize, signature: &[u8]) -> Option<usize> uses allo
         let same = same_encoded(&doc,field(&doc,fns[j],b"name"),&signature,key);
         if same != (j == fid) { return None; }
     }
+    matches_signature(&doc,p,&signature)
+}
+
+fn matches_signature(doc: &[u8], p: usize, signature: &[u8]) -> Option<usize> uses alloc {
+    check_field(&doc,p,&signature,0,b"name")?;
     check_field(&doc,p,&signature,0,b"ret")?;
     check_field(&doc,p,&signature,0,b"public")?;
     check_field(&doc,p,&signature,0,b"test")?;
@@ -201,4 +206,62 @@ pub fn adaptive(doc: &[u8], previous: &[u8], reference: &[u8], edits: &[u8],
     let out = report(&doc,&reference,&edits,&caller)?;
     if out.len() == 0 { return None; }
     Some(out)
+}
+
+// The caller validates the unchanged routines and old interface with
+// the baseline grammar. Only the new locals and body come from the
+// independently constructed carry pattern, never the release under test.
+pub fn carry(doc: &[u8], prior: &[u8], reference: &[u8]) -> Option<usize> {
+    let pattern = definition(&reference,13);
+    check_field(&doc,0,&prior,0,b"name")?;
+    check_field(&doc,0,&prior,0,b"params")?;
+    check_field(&doc,0,&prior,0,b"ret")?;
+    check_field(&doc,0,&prior,0,b"effects")?;
+    check_field(&doc,0,&prior,0,b"public")?;
+    check_field(&doc,0,&prior,0,b"test")?;
+    check_field(&doc,0,&prior,0,b"intrinsic")?;
+    check_field(&doc,0,&prior,0,b"requires")?;
+    let a = field(&doc,0,b"locals");
+    let b = field(&prior,0,b"locals");
+    for i in 0usize..2 {
+        check_field(&doc,item(&doc,a,i),&prior,item(&prior,b,i),b"origin")?;
+    }
+    if !std::core_body::same_locals(&doc,0,&reference,pattern,2)? { return None; }
+    let body = field(&doc,0,b"body");
+    if !std::core_body::same(&doc,body,&reference,field(&reference,pattern,b"body"))? { return None; }
+    let index = std::core_sites::scan(&doc,body)?;
+    if index.statements.len() != 16 { return None; }
+    Some(index.statements.len())
+}
+
+
+pub fn record(doc: &[u8], reference: &[u8], grouped: bool) -> Option<usize> {
+    let pattern = if grouped { encoded(&reference,definition(&reference,6))? }
+        else { encoded(&reference,0)? };
+    let n = matches_signature(&doc,0,&pattern)?;
+    let expected = if grouped { 131usize } else { 132usize };
+    if n != expected { return None; }
+    Some(n)
+}
+
+pub fn headroom(doc: &[u8], profile: &[u8], reference: &[u8], rows: &[u8], payment: &[u8]) -> Option<usize> {
+    let count = equal(&profile,b"count");
+    let regular = equal(&profile,b"room");
+    if !count && !regular && !equal(&profile,b"grouped") { return None; }
+    let h = encoded(&rows,field(&rows,0,b"has"))?;
+    let add = encoded(&rows,field(&rows,0,b"add"))?;
+    let batch = if count { encoded(&rows,field(&rows,0,b"count_batch"))? }
+        else { encoded(&rows,field(&rows,0,b"batch"))? };
+    let record = if regular { encoded(&rows,field(&rows,0,b"regular"))? }
+        else { encoded(&rows,field(&rows,0,&profile))? };
+    let expected = if regular { 99usize } else { 98usize };
+    if accepted(&doc,15,&h)? != 31 || accepted(&doc,16,&add)? != 11
+        || accepted(&doc,17,&record)? != expected || accepted(&doc,7,&batch)? != 163
+        || function(&doc,13,&reference)? != 16 { return None; }
+    if regular {
+        if accepted(&doc,6,&payment)? != 132 { return None; }
+        return Some(452);
+    }
+    if function(&doc,6,&reference)? != 131 { return None; }
+    Some(450)
 }

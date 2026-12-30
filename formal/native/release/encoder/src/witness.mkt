@@ -361,9 +361,36 @@ fn seal(d: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
     finish(out)
 }
 
+// Keep the observer's selected address, helpers and all other functions
+// unchanged. Only the single X1 refusal in the admitted child may differ.
+fn child_view(code: &[u8], table: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_object::checked(&table)?;
+    let entries = field(&doc,0,b"entries");
+    let seal = field(&doc,entries,b"frame::seal_frame");
+    let pos = field(&doc,seal,b"code");
+    let mut words = writer();
+    decimal_words_le(&mut words,&code,false);
+    let original = finish(words)?;
+    if !is_value(&doc,pos,&original) { return None; }
+    let changed = change(&code,site(&code,false)?,0xd2800001,0xd2800021)?;
+    let mut payload = writer();
+    decimal_words_le(&mut payload,&changed,false);
+    let value = finish(payload)?;
+    std::json_edit::replace_value(&doc,pos,&value)
+}
+
 pub fn witness(mode: &[u8]) -> Option<Vec<u8>> {
     if mode.len() < 4 { return None; }
     let data = source(2)?;
+    if equal(&mode,b"child-view") {
+        let table = source(3)?;
+        return child_view(&data,&table);
+    }
+    if equal(&mode,b"changed") {
+        let doc = compact(&data)?;
+        if count(&doc,0)? != 3 { return None; }
+        return std::json_value::encoded(&doc,std::json::item(&doc,0,2));
+    }
     if equal(&mode, b"child-code") {
         return change(&data, site(&data, false)?,0xd2800001,0xd2800021);
     }

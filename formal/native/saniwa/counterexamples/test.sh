@@ -14,10 +14,14 @@ fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/saniwa-controls.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
+if [ -n "${MAKOTO_COUNTEREXAMPLES:-}" ]; then
+    tool=$(realpath "$MAKOTO_COUNTEREXAMPLES")
+else
+    cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
+    "${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
+    tool=$tmp/target/debug/counterexamples
+fi
 cd "$tmp"
-"${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
-tool=./target/debug/counterexamples
 refuse() {
     if "$tool" "$@" > out 2> err || [ -s out ]; then
         echo "unexpected output for $1" >&2
@@ -61,7 +65,7 @@ for group in guards widths tails padding crc-step entry; do
     jq '.[0:-1]' sample > short
     refuse render "$table" short
     if [ "$#" -eq 2 ]; then
-        python3 -IB "$here/../verify.py" --controls "$group" "$image" "$core" "$tmp/$group"
+        MAKOTO_COUNTEREXAMPLES="$tool" sh "$here/../verify.sh" --controls "$group" "$image" "$core" "$tmp/$group"
     fi
 done
 echo 'Saniwa counterexample fixtures and refusal checks passed'

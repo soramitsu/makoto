@@ -1,0 +1,202 @@
+use caller::Caller;
+use caller::parse;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::bytes::equal;
+use std::sha256::hex;
+
+pub fn group(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 5 && rows.len() != 6 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&doc,item(&doc,rows[4],0))?;
+    put(&mut out,b",");
+    put_json(&mut out,&doc,item(&doc,rows[3],0))?;
+    if rows.len() == 6 {
+        put(&mut out,b",");
+        put_json(&mut out,&doc,item(&doc,rows[5],0))?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn relocation(c: &Caller, base: &Caller, offset: u64) -> bool {
+    c.first == base.first && c.adapter == base.adapter && c.batch == base.batch &&
+    c.closure.len() == 1124 && base.closure.len() == 1124 &&
+    equal(&c.bridge,&base.bridge) && equal(&c.closure[0..1120],&base.closure[0..1120]) &&
+    c.panic >= base.panic && c.panic-base.panic == offset
+}
+
+fn address(n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut text = writer();
+    put(&mut text,b"0x");
+    hexadecimal(&mut text,n,1);
+    finish(text)
+}
+
+fn adapter(c: &Caller, data: &[u8], pos: usize) -> Option<()> uses alloc {
+    if c.adapter > u64::MAX-284 { return None; }
+    let start = address(c.adapter)?;
+    let dest = address(c.batch)?;
+    let site = address(c.adapter+284)?;
+    let digest = hex(&c.bridge);
+    let a = string(&data,field(&data,pos,b"start"))?;
+    let b = string(&data,field(&data,pos,b"target"))?;
+    let p = string(&data,field(&data,pos,b"call"))?;
+    let hash = string(&data,field(&data,pos,b"sha256"))?;
+    if !equal(&a,&start) || !equal(&b,&dest) || !equal(&p,&site) || !equal(&digest,&hash) ||
+       unsigned(&data,field(&data,pos,b"instructions"))? != 77 ||
+       unsigned(&data,field(&data,pos,b"frame_bytes"))? != 160 ||
+       unsigned(&data,field(&data,pos,b"paths"))? != 11 { return None; }
+    Some(())
+}
+
+fn row(out: &mut Writer, c: &Caller, pins: &[u8], pin: usize, doc: &[u8], plan: usize)
+    -> Option<()> uses alloc
+{
+    adapter(&c,&doc,plan)?;
+    let closure = hex(&c.closure);
+    let frame = unsigned(&pins,item(&pins,pin,3))?;
+    if frame > 4096 { return None; }
+    put_json(&mut out,&pins,item(&pins,pin,0))?;
+    put(&mut out,b":{\"image_sha256\":");
+    put_json(&mut out,&pins,item(&pins,pin,1))?;
+    put(&mut out,b",\"batch_sha256\":");
+    put_json(&mut out,&pins,item(&pins,pin,2))?;
+    put(&mut out,b",\"closure_sha256\":\"");
+    put(&mut out,&closure);
+    put(&mut out,b"\",\"adapter_sha256\":");
+    put_json(&mut out,&doc,field(&doc,plan,b"sha256"))?;
+    put(&mut out,b",\"first\":\"0x");
+    hexadecimal(&mut out,c.first,1);
+    put(&mut out,b"\",\"assertion\":\"0x");
+    hexadecimal(&mut out,c.panic,1);
+    put(&mut out,b"\",\"adapter\":");
+    put_json(&mut out,&doc,field(&doc,plan,b"start"))?;
+    put(&mut out,b",\"batch_call\":");
+    put_json(&mut out,&doc,field(&doc,plan,b"call"))?;
+    put(&mut out,b",\"batch\":");
+    put_json(&mut out,&doc,field(&doc,plan,b"target"))?;
+    put(&mut out,b",\"batch_frame\":");
+    number(&mut out,frame);
+    put(&mut out,b",\"stack_bytes\":");
+    number(&mut out,frame+336);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn check(doc: &[u8], packet: usize, reference: usize, verdict: usize) -> Option<Vec<u8>> uses alloc,io {
+    let mut request = writer();
+    put(&mut request,b"[");
+    put_json(&mut request,&doc,packet)?;
+    put(&mut request,b",");
+    put_json(&mut request,&doc,reference)?;
+    if verdict < doc.len() {
+        put(&mut request,b",");
+        put_json(&mut request,&doc,verdict)?;
+    }
+    put(&mut request,b"]");
+    let data = finish(request)?;
+    if verdict < doc.len() { return caller::check(b"caller-controls",&data); }
+    caller::check(b"caller-compare",&data)
+}
+
+fn assumptions(out: &mut Writer, doc: &[u8], plan: usize) -> Option<()> uses alloc {
+    put(&mut out,b",\"assertion_word\":278,\"assertion_call_word\":280,\"adapter_paths\":11,\"descriptors\":");
+    put_json(&mut out,&doc,field(&doc,plan,b"descriptors"))?;
+    put(&mut out,b",\"return_order\":[\"sl\",\"sh\",\"cl\",\"ch\",\"wl\",\"wh\",\"ql\",\"qh\",\"m\",\"p\",\"pl\",\"ph\"],\"requires\":[");
+    let items = array_offsets(&doc,field(&doc,plan,b"requires"))?;
+    if items.len() != 5 { return None; }
+    for i in 0usize..5 {
+        if i >= items.len() { return None; }
+        put_json(&mut out,&doc,items[i])?;
+        put(&mut out,b",");
+    }
+    put(&mut out,b"\"Darwin ARM64 closure x0 points to a Columns reference, x8 to a disjoint 96-byte result\",");
+    put(&mut out,b"\"Aligned private stack for closure (176), adapter (160) and the listed batch frame\",");
+    put(&mut out,b"\"Batch respects the ABI and memory separation, returns count in x0 and code in w1 low byte\",");
+    put(&mut out,b"\"Execution stops at the assertion handler entry. Batch semantics are outside this check.\"]");
+    Some(())
+}
+
+pub fn report(doc: &[u8], pins: &[u8], controls: bool) -> Option<Vec<u8>> {
+    if doc.len() == 0 || pins.len() == 0 { return None; }
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 5 && rows.len() != 6 { return None; }
+    let reference = item(&doc,rows[0],0);
+    let guarded = parse(&doc,item(&doc,rows[4],0))?;
+    let plan = item(&doc,rows[4],1);
+    let mut out = writer();
+    let mut results = writer();
+    let mut offsets = writer();
+    put(&mut out,b"{\"images\":{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let members = array_offsets(&doc,rows[i])?;
+        let edit = controls && i >= 3;
+        if members.len() < 2 || members.len() != (if edit { 3usize } else { 2usize }) { return None; }
+        let c = parse(&doc,members[0])?;
+        let selected = if members.len() == 3 { members[2] } else { doc.len() };
+        let checked = check(&doc,members[0],reference,selected)?;
+        let pin = item(&pins,0,i);
+        if i > 0 { put(&mut out,b","); }
+        row(&mut out,&c,&pins,pin,&doc,members[1])?;
+        if i >= 3 {
+            let offset = if i == 3 { 328u64 } else if i == 4 { 0u64 } else { 28u64 };
+            if !relocation(&c,&guarded,offset) {
+                eprint_bytes(b"unexpected adaptive relocation\n");
+                return None;
+            }
+            if i > 3 { put(&mut offsets,b","); }
+            put_json(&mut offsets,&pins,item(&pins,pin,0))?;
+            put(&mut offsets,b":");
+            number(&mut offsets,offset);
+            if controls {
+                if i > 3 { put(&mut results,b","); }
+                put_json(&mut results,&pins,item(&pins,pin,0))?;
+                put(&mut results,b":");
+                put(&mut results,&checked);
+            }
+        }
+    }
+    put(&mut out,b"},\"closure_words\":281,\"adapter_words\":77,\"closure_frame\":176,\"adapter_frame\":160,\"assertion_offsets_from_guarded\":{");
+    let positions = finish(offsets)?;
+    put(&mut out,&positions);
+    put(&mut out,b"},\"calls\":[");
+    let mut code = [0u32;281];
+    for pc in 0usize..281 { code[pc] = std::little_endian::load32(&guarded.closure,4*pc); }
+    let link = decode::Link { base:guarded.first, adapter:guarded.adapter, panic:guarded.panic };
+    let schedule = decode::read(&code,&link,false)?;
+    for i in 0usize..16 {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,schedule.calls[i].site as u64);
+        put(&mut out,b",");
+        number(&mut out,schedule.calls[i].lo as u64);
+        put(&mut out,b",");
+        number(&mut out,schedule.calls[i].hi as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    assumptions(&mut out,&doc,plan)?;
+    if controls {
+        let summary = finish(results)?;
+        put(&mut out,b",\"controls\":{");
+        put(&mut out,&summary);
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"}");
+    finish(out)
+}

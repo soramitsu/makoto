@@ -1,0 +1,127 @@
+use std::byte_pattern::search;
+use std::byte_pattern::all;
+use std::byte_pool::pool;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::ordered;
+use std::byte_pool::intern;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+
+fn add(items: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> uses alloc {
+    let value = copy(&text)?;
+    let ok = vec_try_reserve(&mut items,1);
+    if !ok { return None; }
+    vec_push(&mut items,value);
+    Some(())
+}
+
+// A generated outer loop references two temporaries declared above it.
+// Locals declared within the text must stay local to the original block.
+fn locals(body: &[u8], fields: &mut Vec<Vec<u8>>) -> Option<()> uses alloc {
+    let refs = all(&body,b"zgsz3@d@")?;
+    let mut declared = pool();
+    let mut names = pool();
+    for i in 0usize..refs.len() {
+        if i >= refs.len() { return None; }
+        let a = refs[i].start;
+        let b = refs[i].end;
+        if a >= b || b > body.len() { return None; }
+        let id = intern(&mut names,&body[a..b])?;
+        if a >= 2 && b < body.len() && body[b] == 59 && body[a-1] == 32 {
+            let c = body[a-2];
+            if c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+                let local = intern(&mut declared,&body[a..b])?;
+            }
+        }
+    }
+    let order = ordered(&names)?;
+    let mut found = 0usize;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = entry(&names,order[i])?;
+        match locate(&declared,&name) {
+            Some(_) => {},
+            None => {
+                if found >= 2 { return None; }
+                add(&mut fields,&name)?;
+                found += 1;
+            },
+        }
+    }
+    if found != 2 { return None; }
+    Some(())
+}
+
+fn escape(body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let jumps = all(&body,b"goto end_block_exception_@d@;")?;
+    let mut labels = pool();
+    for i in 0usize..jumps.len() {
+        if i >= jumps.len() || jumps[i].captures.len() != 1 { return None; }
+        let idx = intern(&mut labels,&jumps[i].captures[0])?;
+    }
+    if size(&labels) != 1 { return None; }
+    entry(&labels,0)
+}
+
+fn wrapper(index: usize, body: &[u8], first: &[u8], last: &[u8], template: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut fields: Vec<Vec<u8>> = vec_new();
+    let num = digits(index as u64)?;
+    let target = escape(&body)?;
+    add(&mut fields,&num)?;
+    add(&mut fields,&first)?;
+    add(&mut fields,&last)?;
+    add(&mut fields,&target)?;
+    locals(&body,&mut fields)?;
+    if index < 4 {
+        add(&mut fields,b"cpy")?;
+        let n = if index < 2 { 117426u64 } else { 117733u64 };
+        let a = digits(n)?;
+        let b = digits(n+1)?;
+        let setup = render_two(
+            b"mpz_set_ui(zghz3@0@,1);\nCONVERT_OF(lbits, fbits)(&zghz3@1@,0,8,true);\n",&a,&b)?;
+        add(&mut fields,&setup)?;
+    } else {
+        add(&mut fields,b"set")?;
+        add(&mut fields,b"")?;
+    }
+    add(&mut fields,&body)?;
+    render(&template,&fields)
+}
+
+pub fn pair(source: &[u8], index: usize, template: &[u8]) -> Option<Vec<u8>> {
+    if index >= 4 { return None; }
+    let mut cursor = 0usize;
+    let mut out = writer();
+    for i in 0usize..2 {
+        let start = search(&source,b"while_@d@: ;",cursor)?;
+        if start.captures.len() != 1 { return None; }
+        let first = copy(&start.captures[0])?;
+        let back = render_one(b"goto while_@0@;",&first)?;
+        let pattern = concat(&back,b"@s@}@s@wend_@d@: ;")?;
+        let stop = search(&source,&pattern,start.start)?;
+        if stop.captures.len() != 1 || start.start >= stop.end || stop.end > source.len() {
+            return None;
+        }
+        let last = copy(&stop.captures[0])?;
+        if index >= 4 { return None; }
+        let code = wrapper(index*2+i,&source[start.start..stop.end],&first,&last,&template)?;
+        put(&mut out,&code);
+        cursor = stop.end;
+    }
+    let extra = search(&source,b"while_@d@: ;",cursor)?;
+    if extra.start != source.len() { return None; }
+    let raw = finish(out)?;
+    if raw.len() <= 2 { return None; }
+    Some(raw)
+}

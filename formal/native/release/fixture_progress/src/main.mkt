@@ -1,3 +1,4 @@
+mod linked;
 mod formatter;
 mod walk;
 mod context;
@@ -339,6 +340,88 @@ fn text_run() -> Option<Vec<u8>> uses alloc,env,fs {
 fn run() -> Option<Vec<u8>> uses alloc,env,io,fs {
     let mut mode = [0u8;8];
     let n = os_arg(1,&mut mode);
+    let mut extra = [0u8;1];
+    if n == 8 && std::bytes::equal(&mode,b"--layout") {
+        let trailing = os_arg(4,&mut extra);
+        if trailing != -2 { return None; }
+        let index = read_argument(2,16777216)?;
+        let links = read_argument(3,16777216)?;
+        return linked::layout(&index,&links);
+    }
+    if n == 8 && std::bytes::equal(&mode,b"--change") {
+        let trailing = os_arg(4,&mut extra);
+        if trailing != -2 { return None; }
+        let raw = read_argument(2,1048576)?;
+        let doc = std::json_object::checked(&raw)?;
+        let at = value(&doc,0,b"offset")?;
+        let word = value(&doc,0,b"word")?;
+        let mut image = read_argument(3,134217728)?;
+        if word > 0xffffffff || at%4 != 0 || at >= image.len() as u64 { return None; }
+        let patched = std::little_endian::store32(&mut image,at as usize,word as u32);
+        if !patched { return None; }
+        return Some(image);
+    }
+    // Read the bound and the first member of a generated pair without
+    // sending the potentially 128-bit instruction counts through a float.
+    let bound = n == 7 && std::bytes::equal(&mode[0..7],b"--bound");
+    if bound || (n == 8 && std::bytes::equal(&mode,b"--record")) {
+        let trailing = os_arg(3,&mut extra);
+        if trailing != -2 { return None; }
+        let raw = read_argument(2,67108864)?;
+        let doc = std::json_object::checked(&raw)?;
+        if bound {
+            let at = field(&doc,0,b"whole_instruction_bound");
+            let value = std::json_value::unsigned128(&doc,at)?;
+            let mut out = writer();
+            std::byte_writer::number128(&mut out,value);
+            put(&mut out,b"\n");
+            return finish(out);
+        }
+        if count(&doc,0)? != 2 { return None; }
+        let first = item(&doc,0,0);
+        if first >= doc.len() || doc[first] != 123 { return None; }
+        return std::json_value::encoded(&doc,first);
+    }
+    let domain = n == 8 && std::bytes::equal(&mode,b"--closed");
+    let compiled = n == 8 && std::bytes::equal(&mode,b"--object");
+    if domain || compiled || (n == 8 && std::bytes::equal(&mode,b"--report")) {
+        let doc = read_argument(2,16777216)?;
+        let empty = b"";
+        if !domain && !compiled {
+            let trailing = os_arg(3,&mut extra);
+            if trailing != -2 { return None; }
+            return linked::publish(&doc,&empty,&empty);
+        }
+        let object = read_argument(3,134217728)?;
+        if object.len() == 0 { return None; }
+        if compiled {
+            let trailing = os_arg(4,&mut extra);
+            if trailing != -2 { return None; }
+            return linked::publish(&doc,&object,&empty);
+        }
+        let binary = read_argument(4,134217728)?;
+        let trailing = os_arg(5,&mut extra);
+        if trailing != -2 || binary.len() == 0 { return None; }
+        return linked::publish(&doc,&object,&binary);
+    }
+    let short = n == 7 && std::bytes::equal(&mode[0..7],b"--short");
+    let details = n == 7 && std::bytes::equal(&mode[0..7],b"--views");
+    let code = n == 6 && std::bytes::equal(&mode[0..6],b"--body");
+    if short || details || code {
+        let core = read_argument(2,134217728)?;
+        let ranges = read_argument(3,16777216)?;
+        let image = read_argument(4,134217728)?;
+        if details {
+            let trailing = os_arg(7,&mut extra);
+            if trailing != -2 { return None; }
+            let index = read_argument(5,16777216)?;
+            let links = read_argument(6,16777216)?;
+            return linked::text(&core,&ranges,&image,&index,&links);
+        }
+        let trailing = os_arg(5,&mut extra);
+        if trailing != -2 { return None; }
+        return linked::body(&core,&ranges,&image,short);
+    }
     if n == 6 && std::bytes::equal(&mode[0..6],b"--text") { return text_run(); }
     let format_mode = n == 8 && std::bytes::equal(&mode,b"--format");
     let parse_mode = n == 7 && std::bytes::equal(&mode[0..7],b"--parse");

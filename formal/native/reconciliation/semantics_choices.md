@@ -6,7 +6,7 @@ The [Lean proof](SemanticsChoices.lean) changes just this key in the provisional
 
 ## Reset experiment
 
-The [driver and replay](semantics_choices.py) use the complete provisional object and a second compilation differing only in the single `LDPOVERLAP` switch value. Each process runs `model_init` and `__InitSystem`, installs one little-endian instruction at reset PC zero and invokes `step_model` once. The driver checks every general register, PC, instruction, SEE, EL, SP selector, nRW, ESR_EL3, ELR_EL3, SPSR_EL3 and FAR_EL3 before and after each step. It requires the wrapper to return with no pending exception.
+The [Makoto reader](overlap_choices/src/main.mkt) and [process host](integrated_proof.py) use the complete provisional object and a second compilation differing only in the single `LDPOVERLAP` switch value. Each process runs `model_init` and `__InitSystem`, installs one little-endian instruction at reset PC zero and invokes `step_model` once. The driver checks every general register, PC, instruction, SEE, EL, SP selector, nRW, ESR_EL3, ELR_EL3, SPSR_EL3 and FAR_EL3 before and after each step. It requires the wrapper to return with no pending exception.
 
 | Word | Instruction fields | SEE | Provisional PC | Alternate PC |
 | --- | --- | ---: | ---: | ---: |
@@ -23,16 +23,24 @@ The native observations establish reachable differing post-states on these two b
 ## Replay
 
 Use Kamotsu built from this checkout. The [observer fixture](mops_observer/README.md)
-checks the driver without an archive. From the repository root with
-the qualified inputs present, run
+checks the driver without an archive. From the repository root, check
+the single switch edit, all 37 uses, both path locations, ten reset
+observations and twelve refusals with
+
+```sh
+sh formal/native/reconciliation/overlap_choices/test.sh
+sh formal/native/reconciliation/memory_receipt/test.sh
+```
+
+With the qualified inputs present, run
 
 ```sh
 e=target/services-02
 d=formal/native/reconciliation
-python3.12 -OBS "$d/semantics_choices.py" \
+python3.12 -OBS "$d/integrated_proof.py" --run-memory \
   --packet "$e/qualification-sail-20261221" \
   --arm "$e/qualification-dispatch-20261221/arm64" \
-  --integrated "$e/qualification-integrated-20261222" \
+  --choices "$e/qualification-integrated-20261222" \
   --archive "$e/qualification-semantics-20261222/choices"
 ```
 
@@ -44,13 +52,34 @@ provisional build and GMP.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/semantics_choices.py" \
+python3.12 -OBS "$d/integrated_proof.py" --run-memory \
   --packet "$e/qualification-sail-20261221" \
   --arm "$e/qualification-dispatch-20261221/arm64" \
-  --integrated "$e/qualification-integrated-20261222" \
+  --choices "$e/qualification-integrated-20261222" \
   --policy-build "$e/armv9-policy-20261222" \
   --lean-bin "$(lean --print-prefix)/bin" --gmp /opt/homebrew/opt/gmp \
   --jobs 3 --out "$work/choices"
 ```
 
 The fresh run checks 80 modules, nine false claims and ten one-step programs. The false claims cover swapped policy outputs, rejected or removed permission to answer NOP, a changed destination field, an acquire-bit change, merged fault constructors and a changed source location.
+
+## Port comparison
+
+The two readers agreed on 14 accepted cases and 47 refusals. A
+controlled host run matched all five files byte for byte, including
+the 200-byte patch and the proof report, and rejected all six archive
+mutations. Lean and `leanchecker` covered 80 modules, reusing 68
+identical dispatch modules from the decoder replay. The log audit
+validated 214 declarations including 13 in `SemanticsChoices`.
+Lean rejected all nine false claims and the seven constraint controls.
+
+The available C listing came from an earlier station. Its raw dispatch
+retained a match-failure call rejected by today's reader. The comparison
+used controlled dispatch records, the 3,909-name join fixture and the
+two selected path locations. Matching source lines supplied adjusted
+guard locations. The local C build used the nine policy rules, the
+current temporary name and four missing option declarations. The two
+hosts independently linked both objects against the pinned runtime,
+produced identical executable digests for each object and passed all
+ten reset trials. These checks leave reproduction with the issued
+provisional and alternate objects to the qualified commands above.

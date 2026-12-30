@@ -9,7 +9,8 @@ with `--run-primitive` to replay those inputs.
 * `route` compares the two fetch and dispatch trees. It checks the IT mode
   definitions, the halfword test, encoding tag, wrapper links, both decode
   attempts and the argument passed to T16. The host extracts the wrapper
-  call indices with `thumb_gate.links` and checks the C mode definitions.
+  call indices with [the fetch reader](../thumb_predicates/README.md) and
+  checks the C mode definitions.
 * `tickets` resolves each use against the guarded, builtin or reply row
   selected by the availability partition and the decoder's path index.
 * `bind` matches the actual call arguments, instruction group and body

@@ -1,0 +1,162 @@
+// All six manifest pins and the Lean declaration order are local input.
+// Neither symbol addresses nor bytes in a retained report are trusted.
+use files::read;
+use files::write;
+use files::doc;
+use files::path;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::item;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::sha256::hex;
+
+fn image(root: &[u8], pins: &[u8], key: &[u8]) -> Option<Vec<u8>> uses fs,alloc,io {
+    let dir = path(&root,&key)?;
+    let manifest = read(&dir,b"manifest.json")?;
+    let expected = string(&pins,field(&pins,field(&pins,0,b"manifests"),&key))?;
+    let digest = hex(&manifest);
+    if !equal(&expected,&digest) { eprint_bytes(b"different release manifest\n"); return None; }
+    let data = std::json_object::checked(&manifest)?;
+    let target = string(&data,field(&data,field(&data,0,b"files"),b"measure"))?;
+    let bytes = read(&dir,b"measure")?;
+    let actual = hex(&bytes);
+    if !equal(&target,&actual) { eprint_bytes(b"different measured executable\n"); return None; }
+    Some(bytes)
+}
+
+fn pc(code: &[u8], i: usize) -> Option<u64> uses alloc {
+    let addr = unsigned(&code,item(&code,item(&code,0,i),0))?;
+    if addr%4 != 0 { return None; }
+    Some(addr)
+}
+
+fn region(code: &[u8], i: usize, size: usize) -> Option<Vec<u8>> uses alloc {
+    let data = string(&code,item(&code,item(&code,0,i),1))?;
+    let raw = std::hex::decode(&data)?;
+    if raw.len() != size { return None; }
+    Some(raw)
+}
+
+fn split(dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let code = doc(&dir,b"code")?;
+    let rows = array_offsets(&code,0)?;
+    if rows.len() != 4 { return None; }
+    let raw = region(&code,0,1124)?;
+    let mut out = writer();
+    number(&mut out,pc(&code,0)?);
+    put(&mut out,b" ");
+    number(&mut out,pc(&code,1)?);
+    put(&mut out,b" ");
+    number(&mut out,pc(&code,3)?);
+    put(&mut out,b"\n");
+    write(&dir,b"body",&raw)?;
+    finish(out)
+}
+
+fn entry(dir: &[u8], body: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let code = doc(&dir,b"code")?;
+    let calls = doc(&dir,b"calls")?;
+    let targets = array_offsets(&calls,0)?;
+    let bridge = region(&code,1,308)?;
+    if targets.len() != 16 || bridge.len() != 308 { return None; }
+    let fixed = concat(&bridge[0..284],&bridge[288..308])?;
+    let h = hex(&body);
+    let a = hex(&bridge);
+    let b = hex(&fixed);
+    let mut row: Vec<u8> = vec_new();
+    add_unsigned(&mut row,b"start",pc(&code,0)?)?;
+    add_unsigned(&mut row,b"adapter",pc(&code,1)?)?;
+    add_unsigned(&mut row,b"batch",pc(&code,2)?)?;
+    add_unsigned(&mut row,b"panic",pc(&code,3)?)?;
+    add_unsigned(&mut row,b"bl",std::little_endian::load32(&bridge,284) as u64)?;
+    add(&mut row,b"calls",&calls,false)?;
+    add(&mut row,b"sha256",&h,true)?;
+    add(&mut row,b"adapter_sha256",&a,true)?;
+    add(&mut row,b"surround",&b,true)?;
+    object(&row)
+}
+
+fn address(data: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let n = unsigned(&data,field(&data,0,&name))?;
+    let mut out = writer();
+    put(&mut out,b"0x");
+    std::byte_writer::hexadecimal(&mut out,n,1);
+    finish(out)
+}
+
+fn bind(count: &[u8], current: &[u8]) -> Option<()> uses alloc,fs,io {
+    let prior = doc(&count,b"report.json")?;
+    let driver = field(&prior,0,b"driver");
+    let call = field(&prior,0,b"call");
+    let base = address(&current,b"start")?;
+    let start = string(&prior,field(&prior,driver,b"timed_entry"))?;
+    let adapter = address(&current,b"adapter")?;
+    let target = string(&prior,field(&prior,call,b"start"))?;
+    let digest = string(&current,field(&current,0,b"sha256"))?;
+    let hash = string(&prior,field(&prior,driver,b"sha256"))?;
+    let bridge = string(&current,field(&current,0,b"adapter_sha256"))?;
+    let other = string(&prior,field(&prior,call,b"adapter_sha256"))?;
+    let calls = encoded(&current,field(&current,0,b"calls"))?;
+    let schedule = encoded(&prior,field(&prior,driver,b"calls"))?;
+    if !equal(&base,&start) || !equal(&digest,&hash) || !equal(&calls,&schedule) {
+        eprint_bytes(b"different count-first caller\n"); return None;
+    }
+    if !equal(&adapter,&target) || !equal(&bridge,&other) {
+        eprint_bytes(b"different count-first adapter\n"); return None;
+    }
+    Some(())
+}
+
+// Send only the observed calls and code to the independent family checker.
+fn assemble(plan: &[u8], work: &[u8], count: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let rows = member_offsets(&plan,field(&plan,0,b"manifests"))?;
+    if rows.len() != 6 { return None; }
+    let mut records: Vec<u8> = vec_new();
+    let mut bytes = writer();
+    let mut family = writer();
+    put(&mut family,b"[");
+    for i in 0usize..6usize {
+        if i >= rows.len() { return None; }
+        let name = string(&plan,rows[i].key)?;
+        let dir = path(&work,&name)?;
+        let body = read(&dir,b"body")?;
+        if body.len() != 1124 { return None; }
+        let row = entry(&dir,&body)?;
+        if i == 5 {
+            if !equal(&name,b"count-run") { return None; }
+            bind(&count,&row)?;
+        }
+        if i != 0 { put(&mut family,b","); }
+        put(&mut family,&row);
+        put(&mut bytes,&body);
+        add(&mut records,&name,&row,false)?;
+    }
+    put(&mut family,b"]");
+    let images = finish(bytes)?;
+    let fields = finish(family)?;
+    write(&work,b"images",&images)?;
+    write(&work,b"bindings",&fields)?;
+    object(&records)
+}
+
+pub fn command(mode: &[u8], first: &[u8], second: &[u8]) -> Option<Vec<u8>> {
+    if first.len() == 0 { return None; }
+    if equal(&mode,b"parts") { return split(&first); }
+    let plan = doc(&first,b"closure_checks/plan.json")?;
+    let third = std::file_args::path_argument(4)?;
+    if equal(&mode,b"image") { return image(&second,&plan,&third); }
+    if equal(&mode,b"assemble") { return assemble(&plan,&second,&third); }
+    None
+}

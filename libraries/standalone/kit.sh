@@ -1,5 +1,5 @@
 #!/bin/sh
-# Assemble an offline source kit from current-sources.sh --ports --local-locale.
+# Assemble from current-sources.sh with --ports --local-locale --local-x25519.
 # All package resolution and digest checks run in Makoto.
 set -eu
 if [ "$#" != 2 ]; then
@@ -21,6 +21,7 @@ test -x "$driver"
 # the kit. Independent conformance projects stay in the original exports.
 test -f "$src/ports"
 test -f "$src/locale.pin"
+test -f "$src/original-x25519.toml" && test ! -L "$src/original-x25519.toml" || exit 1
 find "$src/makoto" ! -type d ! -type f -print > "$out/nonregular"
 if [ -s "$out/nonregular" ]; then
     echo "Expected a frozen source tree of regular files." >&2
@@ -46,6 +47,7 @@ cp "$repo/libraries/iroha_json/LICENSE" "$kit/libraries/iroha_json/"
 cp "$repo/LICENSE" "$here/README.md" "$kit/"
 cp "$src/pins" "$kit/revisions.txt"
 cp "$src/ports" "$kit/patches.txt"
+cp "$src/original-x25519.toml" "$kit/"
 mkdir "$kit/locks"
 # Preserve the original 113 source locks. The locale and four nested
 # packages also have their own locks so every manifest is addressable.

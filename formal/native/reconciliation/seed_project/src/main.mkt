@@ -1,0 +1,604 @@
+// Rebuild the seed project from fresh observations and checked module bytes.
+// Only files under the private work directory are inputs to proof assembly.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::byte_fields::column;
+use std::decimal::digits;
+use std::decimal::argument;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::add_unsigned;
+use std::json_members::ordered_object;
+use std::json_edit::disjoint_union;
+use std::sha256::hex;
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn load(root: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::file_snapshot::read(&file,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn read_json(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = load(&root,&name,33554432)?;
+    checked(&raw)
+}
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::fs::write_new(&file,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn label(prefix: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let n = digits(i as u64)?;
+    concat(&prefix,&n)
+}
+
+fn member(doc: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    encoded(&doc,field(&doc,0,&name))
+}
+
+fn text(doc: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,0,&name))
+}
+
+fn part(doc: &[u8], i: usize, separator: u8) -> Option<Vec<u8>> uses alloc {
+    let span = column(&doc,i,separator)?;
+    copy(&doc[span.start..span.end])
+}
+
+fn options() -> Option<Vec<u8>> uses alloc,env,io {
+    let args = std::cli::arguments(2,32)?;
+    let mut at = 0usize;
+    let mut flags: Vec<u8> = vec_new();
+    let mut found = [false;7];
+    let mut jobs = 1u64;
+    for i in 0usize..args.len() {
+        if i == at {
+            let mut next = at;
+            for j in 0usize..7 {
+                let key = part(b"--evidence --output --lean-bin --jobs --snapshot --sail-source --archive",j,32)?;
+                match std::cli::value(&args,at,&key) {
+                    Some(v) => {
+                        if j >= 7 || found[j] { return None; }
+                        let name = part(b"evidence output lean_bin jobs snapshot sail_source archive",j,32)?;
+                        if j == 3 {
+                            jobs = std::decimal::parse_u64(&v.bytes)?;
+                        } else { add(&mut flags,&name,&v.bytes,true)?; }
+                        found[j] = true;
+                        next = v.next;
+                    },
+                    None => {},
+                }
+            }
+            if next <= at || next > args.len() { return None; }
+            at = next;
+        }
+    }
+    if !found[0] || !found[1] || !found[2] { return None; }
+    if jobs < 1 || jobs > 5 { return fail(b"choose one to five workers"); }
+    if found[4] != found[5] || found[5] != found[6] {
+        return fail(b"use --snapshot, --sail-source and --archive together");
+    }
+    add_unsigned(&mut flags,b"jobs",jobs)?;
+    std::json_members::object(&flags)
+}
+
+fn drivers(evidence: &[u8], pins: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    for j in 0usize..2 {
+        let variant = if j == 0 { copy(b"niuepay-vector/chain")? }
+                      else { copy(b"niuepay-vector-rebuild/chain")? };
+        let root = path(&evidence,&variant)?;
+        for k in 0usize..2 {
+            let name = part(b"main.rs selfcheck.rs",k,32)?;
+            let data = match load(&root,&name,131072) {
+                Some(data) => data, None => { return fail(b"bad retail driver"); },
+            };
+            let pin = text(&pins,&name)?;
+            let hash = hex(&data);
+            if !equal(&hash,&pin) { return fail(b"changed retail driver"); }
+        }
+    }
+    copy(b"ok")
+}
+
+// Bind each byte column to the corresponding position in the proposed plan.
+fn workload(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let plan = read_json(&root,b"plan")?;
+    let seed = text(&plan,b"seed")?;
+    let columns = array_offsets(&plan,field(&plan,0,b"columns"))?;
+    if !equal(&seed,b"0x123456789abcdef") || columns.len() != 8 ||
+       unsigned(&plan,field(&plan,0,b"rows"))? != 1000000 ||
+       unsigned(&plan,field(&plan,0,b"steps"))? != 20069979 {
+        return fail(b"different retail workload");
+    }
+    for i in 0usize..8 {
+        if i >= columns.len() { return None; }
+        let name = label(b"c",i)?;
+        let data = load(&root,&name,8000000)?;
+        let digest = hex(&data);
+        let pin = string(&plan,columns[i])?;
+        if !equal(&digest,&pin) { return fail(b"different retail workload"); }
+    }
+    copy(b"ok")
+}
+
+fn unpack(root: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let span = column(&data,0,0)?;
+    if span.end == 0 || span.next >= data.len() { return fail(b"missing proof inputs"); }
+    save(&root,b"table",&data[0..span.end])?;
+    save(&root,b"modules",&data[span.next..data.len()])?;
+    copy(b"ok")
+}
+
+fn same_names(a: &[u8], b: &[u8]) -> bool uses alloc {
+    match member_offsets(&a,0) {
+        Some(left) => {
+            match member_offsets(&b,0) {
+                Some(right) => {
+                    if left.len() != right.len() { return false; }
+                    for i in 0usize..left.len() {
+                        if i >= left.len() || i >= right.len() ||
+                           !std::json_value::same_encoded(&a,left[i].key,&b,right[i].key) { return false; }
+                    }
+                    return true;
+                },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    false
+}
+
+fn cursors(table: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&table,0)?;
+    if rows.len() != 17 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..17 {
+        if i >= rows.len() { return None; }
+        let cursor = unsigned(&table,std::json::item(&table,rows[i],0))?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"0x");
+        hexadecimal(&mut out,cursor,0);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn generate(name: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,&name,&source,true)?;
+    ordered_object(&fields)
+}
+
+fn batches(root: &[u8], schedule: &[u8], data: &[u8]) -> Option<u64> uses alloc,fs {
+    let names = read_json(&root,b"names")?;
+    let keys = array_offsets(&names,0)?;
+    let targets = member_offsets(&schedule,0)?;
+    if keys.len() != 16 || targets.len() != 16 { return None; }
+    let mut reductions = 0u64;
+    for i in 0usize..16 {
+        if i >= keys.len() || i >= targets.len() { return None; }
+        let name = string(&names,keys[i])?;
+        let expected = string(&schedule,targets[i].key)?;
+        if !equal(&name,&expected) { return None; }
+        let source = part(&data,i,0)?;
+        let count = std::bytes::occurrences(&source,b"decide +kernel") as u64;
+        if count > u64::MAX-reductions { return None; }
+        reductions += count;
+        let file = label(b"phase",i+1)?;
+        let module = generate(&name,&source)?;
+        save(&root,&file,&module)?;
+    }
+    Some(reductions)
+}
+
+// Use the ordered source inventories of the shared grouped and segment
+// readers. The minimal run imports three continuous lemmas without a graph.
+fn prepare(root: &[u8], here: &[u8], archive: bool) -> Option<Vec<u8>> uses alloc,io,fs {
+    let defs = read_json(&here,b"seed_project/proofs.json")?;
+    let grouped = read_json(&here,b"grouped_project/prints.json")?;
+    let segments = read_json(&here,b"segment_replay/modules.json")?;
+    let shared = disjoint_union(&grouped,&segments)?;
+    let basic = member(&defs,b"basic")?;
+    let seed = member(&defs,b"shared")?;
+    let prefix = if archive {
+        let all = read_json(&here,b"sail_packets/continuous.json")?;
+        disjoint_union(&shared,&all)?
+    } else { copy(&shared)? };
+    let added = if archive { copy(&seed)? } else { disjoint_union(&basic,&seed)? };
+    let inputs = read_json(&root,b"base")?;
+    if !same_names(&inputs,&prefix) { return fail(b"missing proof inputs"); }
+    let local = std::lean_project::collect(&here,&added,b"{}",16777216)?;
+    let first = disjoint_union(&inputs,&local)?;
+    let plan = read_json(&root,b"plan")?;
+    let ledgers = read_json(&root,b"prefixes")?;
+    if !std::json_value::same_encoded(&plan,field(&plan,0,b"prefixes"),&ledgers,0) {
+        return fail(b"seeded prefix mismatch");
+    }
+    let modules = load(&root,b"modules",67108864)?;
+    let batch_order = member(&defs,b"batches")?;
+    let reductions = batches(&root,&batch_order,&modules)?;
+    let certificate = part(&modules,16,0)?;
+    let generated = generate(b"RetailCertificate",&certificate)?;
+    let last = member(&defs,b"final")?;
+    let ending = if archive {
+        let support = member(&defs,b"support")?;
+        disjoint_union(&last,&support)?
+    } else { copy(&last)? };
+    let final_sources = std::lean_project::collect(&here,&ending,&generated,16777216)?;
+    let programs = if archive {
+        let extra = read_json(&root,b"extra")?;
+        disjoint_union(&final_sources,&extra)?
+    } else { copy(&final_sources)? };
+    let final_order = if archive {
+        let targets = member(&defs,b"execution")?;
+        disjoint_union(&ending,&targets)?
+    } else { copy(&ending)? };
+    if !same_names(&programs,&final_order) { return fail(b"repeated module"); }
+    let beginning = disjoint_union(&prefix,&added)?;
+    let before = disjoint_union(&beginning,&batch_order)?;
+    let prints = disjoint_union(&before,&final_order)?;
+    save(&root,b"phase0",&first)?;
+    save(&root,b"phase17",&programs)?;
+    save(&root,b"prints",&prints)?;
+
+    let source = read_json(&root,b"source")?;
+    let pins = read_json(&here,b"seed_project/drivers.json")?;
+    let images = read_json(&root,b"images")?;
+    let table = read_json(&root,b"table")?;
+    let states = cursors(&table)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"source",&source,false)?;
+    add(&mut fields,b"driver_sha256",&pins,false)?;
+    add(&mut fields,b"images",&images,false)?;
+    add(&mut fields,b"schedule",&plan,false)?;
+    add(&mut fields,b"cursors",&states,false)?;
+    add_unsigned(&mut fields,b"max_chunk",512)?;
+    add_unsigned(&mut fields,b"reductions",reductions)?;
+    add(&mut fields,b"scope",b"seeded source, ordered initial bytes and conditional continuous machine theorems",true)?;
+    let base = ordered_object(&fields)?;
+    if !archive { return Some(base); }
+    let execution = read_json(&root,b"execution")?;
+    disjoint_union(&base,&execution)
+}
+
+fn version(root: &[u8], i: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let file = label(b"version",i)?;
+    let raw = load(&root,&file,4096)?;
+    std::unicode::trim(&raw)
+}
+
+fn complete(root: &[u8], output: &[u8]) -> Option<Vec<u8>> uses alloc,io,fs {
+    let compiler = version(&root,0)?;
+    if std::bytes::find(&compiler,b"Lean (version 4.30.0,",0) != 0 {
+        return fail(b"requires Lean 4.30.0");
+    }
+    let mut modules = copy(b"{}")?;
+    for i in 0usize..18 {
+        let current = version(&root,i)?;
+        if !equal(&compiler,&current) {
+            if i == 17 { return fail(b"incomplete seed qualification"); }
+            return fail(b"changed Lean compiler");
+        }
+        let name = label(b"proved",i)?;
+        let observed = read_json(&root,&name)?;
+        let phase = label(b"phase",i)?;
+        let sources = read_json(&root,&phase)?;
+        if !same_names(&observed,&sources) { return fail(b"incomplete seed qualification"); }
+        modules = disjoint_union(&modules,&observed)?;
+    }
+    let order = read_json(&root,b"prints")?;
+    if !same_names(&modules,&order) { return fail(b"incomplete seed qualification"); }
+    let rows = member_offsets(&modules,0)?;
+    let mut total = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let theorems = array_offsets(&modules,field(&modules,rows[i].value,b"theorems"))?;
+        if theorems.len() as u64 > u64::MAX-total { return None; }
+        total += theorems.len() as u64;
+    }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"version",&compiler,true)?;
+    add(&mut fields,b"modules",&modules,false)?;
+    add_unsigned(&mut fields,b"reports",total)?;
+    let evidence = ordered_object(&fields)?;
+    let base = read_json(&root,b"report")?;
+    let reductions = unsigned(&base,field(&base,0,b"reductions"))?;
+    let report = disjoint_union(&base,&evidence)?;
+    let sorted = std::json_order::sorted_ascii(&report)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    let bytes = concat(&pretty,b"\n")?;
+    save(&output,b"report.json",&bytes)?;
+    let mut out = writer();
+    put(&mut out,b"Checked ");
+    number(&mut out,rows.len() as u64);
+    put(&mut out,b" modules, ");
+    number(&mut out,total);
+    put(&mut out,b" theorem reports, ");
+    number(&mut out,reductions);
+    put(&mut out,b" kernel reductions for 1000000 rows.\n");
+    finish(out)
+}
+
+fn recordings(root: &[u8], archive: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    for i in 0usize..33 {
+        let n = digits(i as u64)?;
+        let name = concat(&n,b"/pc.bin")?;
+        let data = match load(&archive,&name,8000000) {
+            Some(raw) => raw,
+            None => {
+                let message = concat(b"bad PC recording ",&n)?;
+                return fail(&message);
+            },
+        };
+        let output = label(b"pc",i)?;
+        save(&root,&output,&data)?;
+    }
+    copy(b"ok")
+}
+
+fn image(data: &[u8], pins: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let rows = array_offsets(&pins,0)?;
+    let digest = hex(&data);
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let expected = string(&pins,rows[i])?;
+        if equal(&expected,&digest) { return copy(b"ok"); }
+    }
+    fail(b"wrong retail image")
+}
+
+fn monitor(root: &[u8], here: &[u8], archive: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let pins = read_json(&here,b"sail_packets/adapter.json")?;
+    let names = member_offsets(&pins,0)?;
+    if names.len() != 3 { return fail(b"changed observation adapter"); }
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&pins,names[i].key)?;
+        let data = load(&here,&name,1048576)?;
+        let digest = hex(&data);
+        let expected = string(&pins,names[i].value)?;
+        if !equal(&digest,&expected) { return fail(b"changed observation adapter"); }
+    }
+    let raw = match load(&archive,b"control.bin",712) {
+        Some(data) => data, None => { return fail(b"missing runtime control record"); },
+    };
+    let request = load(&root,b"request",67115000)?;
+    if request.len() < 1024 { return None; }
+    save(&root,b"header",&request[0..1024])?;
+    save(&root,b"controls",&raw)?;
+    let sent = hex(&request);
+    let observed = hex(&raw);
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"request",&sent,true)?;
+    add(&mut fields,b"controls",&observed,true)?;
+    add(&mut fields,b"adapter",&pins,false)?;
+    add(&mut fields,b"scope",b"counter arithmetic and boot descriptor layout under the monitor correspondence",true)?;
+    ordered_object(&fields)
+}
+
+// retail_trace emits one JSON line followed by the regenerated Lean module.
+fn execution(root: &[u8], here: &[u8], output: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let dispatch = load(&root,b"dispatch",33554432)?;
+    let fetch = load(&root,b"fetch",67108864)?;
+    let boot = load(&root,b"boot",1048576)?;
+    let line = column(&fetch,0,10)?;
+    if line.next >= fetch.len() { return None; }
+    let mut generated: Vec<u8> = vec_new();
+    add(&mut generated,b"HiddenDispatchData",&dispatch,true)?;
+    add(&mut generated,b"RetailTraceData",&fetch[line.next..fetch.len()],true)?;
+    add(&mut generated,b"RetailBoot",&boot,true)?;
+    let inputs = ordered_object(&generated)?;
+    let catalog = read_json(&here,b"seed_project/proofs.json")?;
+    let targets = member(&catalog,b"execution")?;
+    let extra = std::lean_project::collect(&here,&targets,&inputs,33554432)?;
+    let settings = read_json(&root,b"monitor")?;
+    let sent = text(&settings,b"request")?;
+    let observed = text(&settings,b"controls")?;
+    let raw = load(&output,b"checked.json",16777216)?;
+    let record = checked(&raw)?;
+    let request = text(&record,b"request_sha256")?;
+    let controls = member(&record,b"controls")?;
+    let digest = text(&controls,b"sha256")?;
+    if !equal(&sent,&request) || !equal(&observed,&digest) { return fail(b"changed monitor inputs"); }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"trace",&fetch[0..line.end],false)?;
+    add(&mut fields,b"monitor",&settings,false)?;
+    let details = ordered_object(&fields)?;
+    let registers = member(&record,b"registers")?;
+    let support = text(&registers,b"sha256")?;
+    let id = hex(&raw);
+    let mut report: Vec<u8> = vec_new();
+    add(&mut report,b"support_sha256",&support,true)?;
+    add(&mut report,b"execution",&details,false)?;
+    add(&mut report,b"checked_sha256",&id,true)?;
+    add(&mut report,b"mode",b"archive consistency and conditional proof, no live execution",true)?;
+    save(&root,b"extra",&extra)?;
+    ordered_object(&report)
+}
+
+// Turn the independent seed checker requests into files for seed_chunks.
+// The full input is eight concatenated columns with widths 1,8,...,8,1.
+fn columns(root: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    if data.len() != 50000000 { return fail(b"wrong column length"); }
+    for i in 0usize..8 {
+        let name = label(b"c",i)?;
+        let start = if i == 0 { 0usize } else { 1000000+(i-1)*8000000 };
+        let n = if i == 0 || i == 7 { 1000000usize } else { 8000000usize };
+        if start > 49000000 || start+n > data.len() { return None; }
+        save(&root,&name,&data[start..start+n])?;
+    }
+    save(&root,b"kinds",&data[65280..65535])?;
+    copy(b"ok")
+}
+
+fn probe(root: &[u8], doc: &[u8], i: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let rows = std::json::item(&doc,0,2);
+    let at = std::json::item(&doc,rows,i);
+    let entries = array_offsets(&doc,at)?;
+    if entries.len() != 8 { return None; }
+    for j in 0usize..8 {
+        if j >= entries.len() { return None; }
+        let raw = std::json_array::octets(&doc,entries[j])?;
+        let file = label(b"c",j)?;
+        save(&root,&file,&raw)?;
+    }
+    copy(b"ok")
+}
+
+// No JSON number is passed through a floating-point CLI parser.
+fn observed_seed(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let args = read_json(&root,b"args")?;
+    let errors = read_json(&root,b"errors")?;
+    let first = read_json(&root,b"first")?;
+    let table = read_json(&root,b"table")?;
+    let last = encoded(&table,std::json::item(&table,0,16))?;
+    let names = read_json(&root,b"names")?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    put(&mut out,&args);
+    put(&mut out,b"],");
+    put(&mut out,&errors);
+    put(&mut out,b",");
+    put(&mut out,&first);
+    put(&mut out,b",");
+    put(&mut out,&last);
+    put(&mut out,b",");
+    put(&mut out,&names);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn observed_trace(root: &[u8]) -> Option<Vec<u8>> uses alloc,io,fs {
+    let a = load(&root,b"fetch",67108864)?;
+    let b = load(&root,b"rebuilt",67108864)?;
+    let line = column(&a,0,10)?;
+    let other = column(&b,0,10)?;
+    if line.next >= a.len() || other.next >= b.len() { return None; }
+    let first = checked(&a[0..line.end])?;
+    let second = checked(&b[0..other.end])?;
+    let source = copy(&a[line.next..a.len()])?;
+    if !equal(&source,&b[other.next..b.len()]) { return fail(b"different linked sources or pages"); }
+    save(&root,b"trace-source",&source)?;
+    let left = member(&first,b"pages_sha256")?;
+    let right = member(&second,b"pages_sha256")?;
+    let ranges = member(&first,b"ranges")?;
+    let durations = member(&first,b"durations")?;
+    let errors = read_json(&root,b"trace-errors")?;
+    let mut out = writer();
+    put(&mut out,b"[true,");
+    put(&mut out,&left);
+    put(&mut out,b",");
+    put(&mut out,&right);
+    put(&mut out,b",");
+    put(&mut out,&ranges);
+    put(&mut out,b",");
+    put(&mut out,&durations);
+    put(&mut out,b",");
+    put(&mut out,&errors);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn mutations(root: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if data.len() == 0 { return None; }
+    save(&root,b"short",&data[0..data.len()-1])?;
+    let mut edited = copy(&data)?;
+    if edited.len() == 0 { return None; }
+    edited[0] = edited[0] ^ 4;
+    save(&root,b"flip",&edited)?;
+    copy(b"ok")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,io,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"options") { return options(); }
+    let root = path_argument(2)?;
+    if equal(&mode,b"columns") {
+        let data = read_argument(3,50000000)?;
+        return columns(&root,&data);
+    }
+    if equal(&mode,b"probe") {
+        let raw = read_argument(3,65536)?;
+        let doc = checked(&raw)?;
+        return probe(&root,&doc,argument(4,8)? as usize);
+    }
+    if equal(&mode,b"case") {
+        let raw = read_argument(2,65536)?;
+        return part(&raw,argument(3,2)? as usize,0);
+    }
+    if equal(&mode,b"observed-seed") { return observed_seed(&root); }
+    if equal(&mode,b"observed-trace") { return observed_trace(&root); }
+    if equal(&mode,b"mutations") {
+        let data = read_argument(3,8000000)?;
+        return mutations(&root,&data);
+    }
+    if equal(&mode,b"drivers") {
+        let raw = read_argument(3,4096)?;
+        let pins = checked(&raw)?;
+        return drivers(&root,&pins);
+    }
+    if equal(&mode,b"recordings") {
+        let archive = path_argument(3)?;
+        return recordings(&root,&archive);
+    }
+    if equal(&mode,b"image") {
+        let data = read_argument(2,1048576)?;
+        let pins = read_argument(3,4096)?;
+        let valid = checked(&pins)?;
+        return image(&data,&valid);
+    }
+    if equal(&mode,b"monitor") || equal(&mode,b"execution") {
+        let here = path_argument(3)?;
+        let folder = path_argument(4)?;
+        if equal(&mode,b"monitor") { return monitor(&root,&here,&folder); }
+        return execution(&root,&here,&folder);
+    }
+    if equal(&mode,b"prepare") {
+        let here = path_argument(3)?;
+        return prepare(&root,&here,argument(4,1)? != 0);
+    }
+    if equal(&mode,b"complete") {
+        let dest = path_argument(3)?;
+        return complete(&root,&dest);
+    }
+    if equal(&mode,b"workload") { return workload(&root); }
+    if equal(&mode,b"unpack") {
+        let raw = read_argument(3,67108864)?;
+        return unpack(&root,&raw);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,io,fs {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

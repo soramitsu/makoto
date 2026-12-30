@@ -1,0 +1,104 @@
+use std::byte_pattern::all;
+use std::byte_pattern::search;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::source_text::words;
+
+fn fallback(body: &[u8], done: &[u8], exception: &[u8]) -> Option<()> uses alloc {
+    let loc = search(&body,b"\"src/decode_end.sail:@d@.@d@-@d@.@d@\"",0)?;
+    if loc.captures.len() != 4 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{ struct zexception @a_err@; CREATE(zexception)(&@a_err@); ");
+    put(&mut out,b"zError_Undefined(&@a_err@, UNIT); COPY(zexception)(current_exception, @a_err@); ");
+    put(&mut out,b"have_exception = true; COPY(sail_string)(throw_location, ");
+    put(&mut out,&body[loc.start..loc.end]);
+    put(&mut out,b"); KILL(ztuple_z8z5izCz0z5bv32z9)(&zmergez3var); KILL(zexception)(&@a_err@); goto ");
+    put(&mut out,&exception);
+    put(&mut out,b"; /* unreachable after throw */ KILL(zexception)(&@a_err@); goto ");
+    put(&mut out,&done);
+    put(&mut out,b"; }");
+    let pattern = finish(out)?;
+    shape::capture(&body,&pattern)?;
+    Some(())
+}
+
+fn exit(body: &[u8], group: &[u8], names: &[Vec<u8>], current: bool) -> Option<()> uses alloc {
+    if names.len() != 6 { return None; }
+    let mut out = writer();
+    if !current {
+        put(&mut out,b"sail_match_failure(\"__DecodeA64_");
+        put(&mut out,&group);
+        put(&mut out,b"\"); ");
+    }
+    put(&mut out,&names[2]);
+    put(&mut out,b": ; KILL(ztuple_z8z5izCz0z5bv32z9)(&zmergez3var); ");
+    put(&mut out,&names[3]);
+    put(&mut out,b": ; return ");
+    put(&mut out,&names[5]);
+    put(&mut out,b"; ");
+    put(&mut out,&names[4]);
+    put(&mut out,b": ; return UNIT; }");
+    let pattern = finish(out)?;
+    let actual = words(&body)?;
+    if !equal(&pattern,&actual) { return None; }
+    Some(())
+}
+
+pub fn cases(text: &[u8], group: &[u8], current: bool) -> Option<Flow> {
+    let n = fields::size(&group)?;
+    let labels = all(&text,b"\ncase_@d@: ;\n")?;
+    if labels.len() != n+1 || n >= labels.len() || n == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"unit z__DecodeA64_");
+    put(&mut out,&group);
+    put(&mut out,b"(sail_int @s_pc@, uint64_t @s_word@) { __label__ ");
+    let mut seen = std::byte_pool::pool();
+    for i in 0usize..labels.len() {
+        if i >= labels.len() { return None; }
+        let a = labels[i].start;
+        let b = labels[i].end;
+        if a >= b || b > text.len() || b-a < 11 { return None; }
+        let id = std::byte_pool::intern(&mut seen,&text[a+1..b-4])?;
+        if id != i { return None; }
+        put(&mut out,&text[a+1..b-4]);
+        put(&mut out,b", ");
+    }
+    put(&mut out,b"@finish@, @exit@, @error@; unit @result@; struct ztuple_z8z5izCz0z5bv32z9 zmergez3var; ");
+    put(&mut out,b"CREATE(ztuple_z8z5izCz0z5bv32z9)(&zmergez3var); ");
+    put(&mut out,b"COPY(sail_int)(&((&zmergez3var)->ztup0), @s_pc@); zmergez3var.ztup1 = @s_word@;");
+    // Sail 0.19 omits the marker and the final diagnostic.
+    if !current {
+        put(&mut out,b" /* Case with num_cases: ");
+        number(&mut out,labels.len() as u64);
+        put(&mut out,b" */");
+    }
+    let expected = finish(out)?;
+    let boundary = if current { search(&text,b"zmergez3var.ztup1 = zgsz@d@;",0)? }
+                   else { search(&text,b"*/",0)? };
+    let entry = shape::capture(&text[0..boundary.end],&expected)?;
+    let mut start = boundary.end;
+    let mut rows: Vec<[usize;4]> = vec_new();
+    for i in 0usize..n {
+        if i >= labels.len() { return None; }
+        let a = labels[i].start;
+        let b = labels[i].end;
+        if start >= a || a >= b || b > text.len() || b-a < 11 { return None; }
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,[start,a+1,a+1,b-4]);
+        start = b;
+    }
+    if n >= labels.len() || entry.values.len() != 6 { return None; }
+    let end = labels[n].start;
+    let last = labels[n].end;
+    if start >= end || end >= last || last > text.len() { return None; }
+    fallback(&text[start..end],&entry.values[2],&entry.values[4])?;
+    exit(&text[last..text.len()],&group,&entry.values,current)?;
+    if rows.len() == 0 || rows.len() > 575 { return None; }
+    Some(Flow { rows:rows, finish:copy(&entry.values[2])?, exception:copy(&entry.values[4])?,
+                output:copy(&entry.values[5])? })
+}

@@ -3,11 +3,15 @@ use focused::control_comparison;
 use focused::control_encoding;
 use focused::abstract_arrays;
 use focused::sparse_graph;
+use focused::thin_graph;
 use focused::nested_premises;
 use focused::implication_tree;
 use focused::root_premises;
 use focused::computed_graph;
+use focused::computed_update_graph;
 use focus::replay_prepared_classes;
+use focus::guarded_products;
+use focus::control_products;
 use observed::prefix_graph;
 use branches::replay_prefixes;
 use statement::statement_tree;
@@ -28,12 +32,16 @@ use focused::wide_cases;
 use focused::countdown_cases;
 use focused::length_cases;
 use focused::vector_cases;
+use focused::limited_cases;
+use focused::scaled_cases;
 use focused::polynomial_case;
 use focused::frame_conjunction;
+use focused::single_frame;
 use focus::replay_constants;
 use focus::replay_bound_rows;
 use focus::replay_pair_rows;
 use intro::intro_leaves;
+use projection::single_introduction;
 use focus::replay_components;
 use focus::replay_splits;
 use focus::replay_scaled_splits;
@@ -52,6 +60,8 @@ use focused::focused_scale;
 use focused::focused_graph;
 use focused::prepared_context_graph;
 use focused::contextual_graph;
+use focused::contextual_sum;
+use focused::contextual_masks;
 use focused::focused_singleton;
 use focused::grounded_graph;
 use focused::relational_graph;
@@ -68,19 +78,29 @@ use focus::replay_component;
 use branches::replay_constant;
 use component::focused_countdown;
 use component::sliced_only;
+use component::component_statement;
+use focused::ordered_slice;
+use focused::integer_budget;
 use component::infix_only;
 use component::sliced_premises;
 use logic::sliced_order;
+use logic::sliced_alternative;
 use claim::contextual_closed;
 use claim::scalar_context;
 use component::scalar_premises;
 use witness::witness_text;
+use witness::witness_binding;
+use witness::witness_arrays;
 use witness::witness_unsigned;
 use lower::expanded_quotient;
 use lower::statement_graph;
 use logic::congruence_only;
 use logic::integer_only;
+use logic::integer_difference;
+use logic::prepared_sequence;
 use ranges::bounds_only;
+use ranges::fixed_read_bounds;
+use ranges::introduced_bounds;
 use ranges::decided_bounds;
 use ranges::guarded_reads;
 use branches::replay_singleton;
@@ -162,9 +182,11 @@ fn slice_matrix_pair(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
 // Level 63 adds focused fixed-range and consequent selection in makoto-focused-data/3.
 // Level 61 adds sparse and grounded measures in makoto-class-components/5.
 // Level 62 adds unsigned mask congruence in makoto-class-splits/5.
-// Result 13 checks all branches of a non-singleton focused graph.
+// Result 13 checks a focused graph or an independently proved singleton.
 // Results 14 and 15 check the contextual and additional focused
 // singleton graphs of makoto-context-data/1 on unprepared goals.
+// Level 64 adds unsigned masked indices and bounded sums of reads
+// to result 14 under makoto-context-data/3.
 // Result 16 replays the grounded graph using makoto-grounded-data/1.
 // Result 17 checks all eight ordered leaves of makoto-boolean-cases/1.
 // Level 22 also checks each component of makoto-boolean-cases/2.
@@ -175,6 +197,7 @@ fn slice_matrix_pair(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
 // Level 55 checks root premise splits in makoto-tree-intro/7.
 // Level 56 checks whole control comparisons in makoto-control-components/2.
 // Level 57 adds concrete control bindings in makoto-control-components/3.
+// Level 73 checks the original minuend binding in makoto-control-components/4.
 // Level 58 covers array observations in makoto-observed-data/4.
 // Level 43 adds makoto-closed-context/2 and makoto-sliced-infix/4.
 // Level 44 allows multiple class matrices per leaf in makoto-boolean-cases/6.
@@ -184,6 +207,7 @@ fn slice_matrix_pair(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
 // Level 49 checks exact lengths and ordered affine leaves in makoto-boolean-cases/10.
 // Level 50 checks small vector abstractions and two polynomial branches
 // of a single selector in makoto-boolean-cases/11.
+// Level 73 bounds each congruence and order refutation in makoto-boolean-cases/12.
 // Level 45 adds closed repeated lists in makoto-closed-context/3
 // and makoto-computed-data/2.
 // Result 18 checks the scalar frame matrices of makoto-scalar-frames/1,
@@ -193,6 +217,7 @@ fn slice_matrix_pair(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
 // Level 47 checks forced conjuncts in makoto-scalar-frames/5.
 // Level 48 checks both guarded list arms in makoto-scalar-frames/6.
 // Level 51 considers index variables and updated lists in makoto-scalar-frames/7.
+// Level 73 splits read conjunctions in makoto-scalar-frames/8.
 // Result 19 checks the arithmetic class matrices of makoto-class-matrices/1.
 // Result 20 checks the ordered branches of makoto-class-splits/1.
 // Level 52 adds wide class trees and scaled bounds in makoto-class-splits/3.
@@ -213,6 +238,27 @@ fn slice_matrix_pair(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
 // Result 26 checks guarded byte correlations through makoto-observed-bytes/1.
 // Result 27 checks focused rows of makoto-relational-context/1.
 // Result 29 checks sparse witnesses under makoto-sparse-data/1 at level 34.
+// Level 65 also checks unprepared thin witnesses under makoto-sparse-data/2.
+// Level 66 checks scaled lengths of updated lists under makoto-computed-data/3.
+// Level 67 adds positive disjunct selection under makoto-sliced-infix/5.
+// Level 68 adds makoto-integer-difference/1 and prepared sequence
+// singletons under makoto-sliced-infix/6.
+// At level 69 result 5 includes all four lifted branches from
+// makoto-guarded-products/1. Control components are a different case.
+// At level 70 result 22 checks a prepared control selector containing
+// a single lifted component under makoto-control-products/1.
+// At level 71 result 17 checks the unprepared class and bounds fork
+// under makoto-scaled-cases/1.
+// At level 72 makoto-closed-context/4 excludes nonempty quantified
+// replicated reads. makoto-context-data/4 checks open scalar bounds
+// after right introduction and before constructing arithmetic rows.
+// makoto-tree-intro/8 rejects trailing leaves after normalization.
+// At level 73 makoto-integer-difference/2 also charges the full
+// propagation tree for implications with a disjunctive guard.
+// At level 73 makoto-sliced-order/1 also requires ordered closure
+// within the shared split and cubic budgets on the actual component.
+// makoto-fixed-reads/1 restricts enumerated element facts to literal
+// reads. A variable index requires its own bound.
 // Result 28 checks pruned prefixes of makoto-pruned-prefixes/1 at level 33.
 // Result 1 is a decoded envelope only.
 // Statement validity is checked independently for all translations.
@@ -222,6 +268,11 @@ fn slice_matrix_pair(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
 // No list is allocated. reduce_constants computes lengths and reads
 // directly, returning the specified zero outside the list.
 pub fn repeated_context(s: &[u8]) -> bool {
+    if s.len() < 16 || s.len() > 32768 { return false; }
+    return repeated_evaluation(&s, false);
+}
+
+fn repeated_evaluation(s: &[u8], contextual: bool) -> bool {
     if s.len() < 16 || s.len() > 32768 { return false; }
     let mut i: usize = 0;
     let mut repeated = false;
@@ -236,6 +287,7 @@ pub fn repeated_context(s: &[u8]) -> bool {
     let mut a: [u64; 65535] = [0; 65535];
     let claim = statement_tree(&s, &mut a);
     if claim == 0 || claim > 65529 || a[2] != 6 || a[0] > 3078 { return false; }
+    if contextual && a[5] != 0 { return false; }
     let end = a[0] as usize;
     i = 6;
     while i < end
@@ -264,6 +316,15 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
         if !ok || !verify_graph_as(&graph, &cert, &base, &goal, &id, prepared) { return 0; }
         return 2;
     }
+    if level >= 65 && !prepared && bundle_is(&cert, rule, b"\"thin\"") {
+        let head = witness_binding(&cert, &base, &goal, &id);
+        let start = witness_text(&cert, head, b"\"profile\":\"makoto-linear/4\",\"translation\":\"thin\",\"weights\":");
+        let pos = witness_arrays(&cert, start);
+        if pos >= cert.len() { return 0; }
+        let mut graph: Vec<u8> = vec_new();
+        if !thin_graph(&statement, &mut graph) || !replay_matrices(&graph, &cert, pos, false) { return 0; }
+        return 29;
+    }
     let by_bounds: bool = bundle_is(&cert, rule, b"\"bounds\"");
     let by_integer: bool = bundle_is(&cert, rule, b"\"integer_relations\"");
     if by_bounds || by_integer || bundle_is(&cert, rule, b"\"congruence\"") {
@@ -271,11 +332,16 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
         let pos: usize = other_weights(&cert, &base, &goal, &id);
         if pos >= cert.len() { return 0; }
         if by_integer {
-            if !integer_only(&statement) || !replay_singleton(&cert, pos) { return 0; }
+            if !integer_only(&statement) && (level < 68 || !integer_difference(&statement)) { return 0; }
+            if level >= 73 && !integer_budget(&statement) { return 0; }
+            if !replay_singleton(&cert, pos) { return 0; }
             return 5;
         }
         if by_bounds {
-            if !bounds_only(&statement) || !replay_singleton(&cert, pos) { return 0; }
+            if level >= 73 {
+                if !fixed_read_bounds(&statement) { return 0; }
+            } else if !bounds_only(&statement) { return 0; }
+            if !replay_singleton(&cert, pos) { return 0; }
             return 4;
         }
         if !congruence_only(&statement) || !replay_singleton(&cert, pos) { return 0; }
@@ -287,6 +353,7 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
         let constructor: bool = prepared && bundle_is(&cert, bundle_field(&cert, 0, b"profile"),
             b"\"makoto-linear/4-closed-constructor/1\"");
         if level >= 45 && !prepared && repeated_context(&statement) {
+            if level >= 72 && !repeated_evaluation(&statement, true) { return 0; }
             if !replay_singleton(&cert, pos) { return 0; }
             return 6;
         }
@@ -305,6 +372,22 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
                 return 14;
             }
         }
+        if level >= 64 && !prepared
+            && bundle_is(&cert, bundle_field(&cert, 0, b"profile"), b"\"makoto-linear/4\"") {
+            if level >= 72 && introduced_bounds(&statement) {
+                if !replay_singleton(&cert, pos) { return 0; }
+                return 14;
+            }
+            if contextual_sum(&statement) {
+                if !replay_singleton(&cert, pos) { return 0; }
+                return 14;
+            }
+            let mut masks: Vec<u8> = vec_new();
+            if contextual_masks(&statement, &mut masks) {
+                if !replay_matrices(&masks, &cert, pos, false) { return 0; }
+                return 14;
+            }
+        }
         if level >= 6 && !prepared {
             let mut contextual: Vec<u8> = vec_new();
             if contextual_graph(&statement, &mut contextual) {
@@ -318,6 +401,18 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
             pos = intro_weights(&cert, &base, &goal, &id);
         }
         if pos >= cert.len() { return 0; }
+        if level >= 69 && prepared && bundle_is(&cert, rule, b"\"lifted_products\"") {
+            if !bundle_is(&cert, bundle_field(&cert, 0, b"profile"), b"\"makoto-linear/4-big-integers/1\"")
+                || !guarded_products(&statement, &cert, pos) { return 0; }
+            return 5;
+        }
+        if level >= 70 && prepared && bundle_is(&cert, rule, b"\"control\"") {
+            let selectors = bundle_field(&cert, 0, b"components");
+            if witness_text(&cert, selectors, b"[\"lifted_products\"]") >= pos
+                || !bundle_is(&cert, bundle_field(&cert, 0, b"profile"), b"\"makoto-linear/4-big-integers/1\"")
+                || !control_products(&statement, &cert, pos) { return 0; }
+            return 22;
+        }
         if level >= 59 && bundle_is(&cert, rule, b"\"expanded\"") {
             let mut quotient: Vec<u8> = vec_new();
             if prepared || !bundle_is(&cert, bundle_field(&cert, 0, b"profile"), b"\"makoto-linear/4\"")
@@ -350,7 +445,7 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
                 return 22;
             }
             if level >= 57 && witness_text(&cert, selectors, b"[\"concrete_encodings\",\"bounds\"]") < pos {
-                if !control_encoding(&statement, &cert, selectors, pos) { return 0; }
+                if !control_encoding(level >= 73, &statement, &cert, selectors, pos) { return 0; }
                 return 22;
             }
             if level >= 56 && (witness_text(&cert, selectors, b"[\"sparse\"]") < pos
@@ -418,11 +513,15 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
             if level >= 48 && replay_constants(&cert, pos, 2) && guarded_reads(&statement) {
                 return 18;
             }
-            if level >= 47 && replay_constant(&cert, pos, 1) && frame_conjunction(&statement) {
-                return 18;
+            if level >= 47 && replay_constant(&cert, pos, 1) {
+                if level >= 73 && !single_frame(&statement) { return 0; }
+                if frame_conjunction(&statement) { return 18; }
             }
             if level >= 46 {
-                if frame_graph_nested(&statement, &mut frames)
+                // In makoto-scalar-frames/8, remove updates under
+                // length before choosing scalar and indexed premises.
+                // Only historical profiles try the earlier order.
+                if level < 73 && frame_graph_nested(&statement, &mut frames)
                     && replay_matrices(&frames, &cert, pos, false) { return 18; }
                 if level < 51 { return 0; }
                 let mut expanded: Vec<u8> = vec_new();
@@ -467,8 +566,13 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
         if level >= 22 && bundle_is(&cert, rule, b"\"cases\"") {
             let components = bundle_field(&cert, 0, b"components");
             if prepared { return 0; }
-            if level >= 50 {
-                if !vector_cases(&statement, &cert, components, pos) { return 0; }
+            if level >= 73 {
+                if !limited_cases(&statement, &cert, components, pos)
+                    && !scaled_cases(&statement, &cert, components, pos) { return 0; }
+            } else if level >= 50 {
+                if !vector_cases(&statement, &cert, components, pos) {
+                    if level < 71 || !scaled_cases(&statement, &cert, components, pos) { return 0; }
+                }
             } else if level >= 49 {
                 if !length_cases(&statement, &cert, components, pos) { return 0; }
             } else if level >= 47 {
@@ -570,6 +674,7 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
                 let paired = witness_text(&cert, steps, b"[\"intro\",{\"by\":\"arithmetic_classes\"},{\"by\":\"arithmetic_classes\"}],\"translation\":\"tree\",\"weights\":");
                 let mixed = witness_text(&cert, steps, b"[\"intro\",{\"by\":\"congruence\"},{\"by\":\"arithmetic_classes\"}],\"translation\":\"tree\",\"weights\":");
                 if paired == pos || mixed == pos {
+                    if level >= 72 && single_introduction(&statement) { return 0; }
                     if !replay_intro_classes(&statement, &cert, pos, mixed == pos) { return 0; }
                     return 11;
                 }
@@ -577,6 +682,7 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
             if level >= 20 {
                 let two = witness_text(&cert, steps, b"[\"intro\",{\"by\":\"congruence\"},{\"by\":\"congruence\"}],\"translation\":\"tree\",\"weights\":");
                 if end == pos || two == pos {
+                    if level >= 72 && two == pos && single_introduction(&statement) { return 0; }
                     if !intro_leaves(&statement, two == pos) {
                         if level < 42 || two == pos || !implication_tree(&statement, &cert, steps, pos) { return 0; }
                         return 11;
@@ -605,8 +711,16 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
                 return 13;
             }
             let mut graph: Vec<u8> = vec_new();
-            if cert[pos] != 91 || !computed_graph(&statement, &mut graph)
-                || !replay_matrices(&graph, &cert, pos, false) { return 0; }
+            if cert[pos] != 91 { return 0; }
+            if computed_graph(&statement, &mut graph) {
+                if !replay_matrices(&graph, &cert, pos, false) { return 0; }
+            } else {
+                // Preserve a selected matrix even if its weights are invalid.
+                // Only a distinct source proof authorizes a constant row.
+                let mut updated: Vec<u8> = vec_new();
+                if level < 66 || !computed_update_graph(&statement, &mut updated)
+                    || !replay_matrices(&updated, &cert, pos, false) { return 0; }
+            }
             return 13;
         }
         // makoto-ordered-affine/1 closes the original counterexample
@@ -671,6 +785,13 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
                 return 15;
             }
         }
+        if level >= 68 && prepared && bundle_is(&cert, rule, b"\"sliced\"") {
+            let profile = bundle_field(&cert, 0, b"profile");
+            let push = bundle_is(&cert, profile, b"\"makoto-linear/4-guarded-push/1\"");
+            if !push && !bundle_is(&cert, profile, b"\"makoto-linear/4\"") { return 0; }
+            if !prepared_sequence(&statement, push) || !replay_singleton(&cert, pos) { return 0; }
+            return 23;
+        }
         if !prepared && bundle_is(&cert, rule, b"\"sliced\"") {
             let ordered: bool = sliced_only(&statement);
             if ordered {
@@ -678,6 +799,11 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
                     let full: usize = replay_component(&statement, &cert, pos);
                     if full == 1 { return 0; }
                     if full == 2 { return 9; }
+                }
+                if level >= 73 {
+                    let mut component: Vec<u8> = vec_new();
+                    if !component_statement(&statement, &mut component)
+                        || !ordered_slice(&component) { return 0; }
                 }
                 if replay_singleton(&cert, pos) { return 7; }
                 return 0;
@@ -704,10 +830,16 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
                         let mut graph: Vec<u8> = vec_new();
                         if !grounded_graph(&smaller, &mut graph)
                             || !replay_matrices(&graph, &cert, pos, false) { return 0; }
-                    } else if !sliced_order(&smaller) || !replay_singleton(&cert, pos) { return 0; }
+                    } else {
+                        if sliced_order(&smaller) {
+                            if level >= 73 && !ordered_slice(&smaller) { return 0; }
+                        } else if level < 67 || !sliced_alternative(&smaller) { return 0; }
+                        if !replay_singleton(&cert, pos) { return 0; }
+                    }
                     return 23;
                 }
                 if sliced_order(&reduced) {
+                    if level >= 73 && !ordered_slice(&reduced) { return 0; }
                     if !replay_singleton(&cert, pos) { return 0; }
                 } else {
                     let mut graph: Vec<u8> = vec_new();
@@ -790,11 +922,19 @@ pub fn replay_receipts(s: &[u8], dir: &[u8], claims: &[u8], first: usize, totals
     return true;
 }
 
+// The historical read-only command selects the same receipt rules as
+// replay-complete-v34. Fresh production always uses checked_receipt.
+pub fn receipt_v34(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> bool {
+    if statement.len() == 0 || cert.len() == 0 || id.len() == 0 || base.len() != 71 || goal.len() != 71 { return false; }
+    let kind = receipt_kind(&statement, &cert, &base, &goal, &id, 71);
+    return kind >= 2 && kind <= 29;
+}
+
 // Require full replay for standalone candidate generation too. A
 // recognized envelope with no proof rule has kind 1 and is refused.
 pub fn checked_receipt(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> bool {
     if statement.len() == 0 || cert.len() == 0 || id.len() == 0 || base.len() != 71 || goal.len() != 71 { return false; }
-    let kind = receipt_kind(&statement, &cert, &base, &goal, &id, 63);
+    let kind = receipt_kind(&statement, &cert, &base, &goal, &id, 73);
     return kind >= 2 && kind <= 29;
 }
 

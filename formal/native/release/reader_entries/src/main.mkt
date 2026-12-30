@@ -1,0 +1,308 @@
+// Transfer checked reader histories to the independent domain checker.
+// The ordinals are the reader_calls interpreter's dispatch indices.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::item;
+use std::json::field;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::ordered_object;
+use std::json_members::object;
+use std::json_order::sorted_ascii;
+use std::decimal::digits;
+use std::core_ranges::Entry;
+use std::sha256::hex;
+
+fn read(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&file,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn json(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&file)?;
+    std::json_text::compact(&data)
+}
+
+fn label(kind: usize, full: bool) -> Option<Vec<u8>> uses alloc {
+    let catalog = b"[\"get_span\",\"next_element\",\"next_entry\",\"open_entries\",\"open_map\",\"open_sequence\",\"read_bytes\",\"read_field\",\"get_tagged\",\"read_option\",\"read_result\",\"read_string\"]";
+    if kind >= 12 { return None; }
+    let short = string(&catalog,item(&catalog,0,kind))?;
+    if !full { return Some(short); }
+    if kind > 0 && kind < 6 { return concat(b"collections::",&short); }
+    concat(b"payload::",&short)
+}
+
+fn entry(key: &[u8], limit: usize) -> Option<Entry> uses alloc,fs {
+    let ids = json(b"ids")?;
+    let id = unsigned(&ids,field(&ids,0,&key))?;
+    let ranges = json(b"ranges")?;
+    let site = std::core_ranges::find(&ranges,id,limit)?;
+    if site.pc%4 != 0 || site.start%4 != 0 || site.end%4 != 0 || site.start >= site.end || site.end > limit { return None; }
+    Some(site)
+}
+
+fn request(body: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"kind")?;
+    let i = unsigned(&d,0)?;
+    if i >= 12 { return None; }
+    let key = label(i as usize,true)?;
+    let image = read(b"image")?;
+    let site = entry(&key,image.len())?;
+    if site.start >= site.end || site.end > image.len() { return None; }
+    if body { return copy(&image[site.start..site.end]); }
+    let prefix = entry(b"payload::get_prefix",image.len())?;
+    let utf8 = entry(b"simdutf8::valid_utf8",image.len())?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,i);
+    put(&mut out,b",");
+    number(&mut out,site.pc);
+    put(&mut out,b",");
+    number(&mut out,prefix.pc);
+    put(&mut out,b",");
+    number(&mut out,utf8.pc);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn plan(i: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let index = digits(i as u64)?;
+    let file = concat(b"plan.",&index)?;
+    let d = json(&file)?;
+    if count(&d,0)? != 4 { return None; }
+    Some(d)
+}
+
+fn collections(counts: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..8 {
+        let d = plan(i)?;
+        let key = label(i,counts)?;
+        if counts {
+            let n = count(&d,item(&d,0,1))?;
+            let size = digits(n as u64)?;
+            add(&mut fields,&key,&size,false)?;
+        } else {
+            let mut row: Vec<u8> = vec_new();
+            add_value(&mut row,b"axes",&d,item(&d,0,3))?;
+            add_value(&mut row,b"records",&d,item(&d,0,0))?;
+            let data = object(&row)?;
+            add(&mut fields,&key,&data,false)?;
+        }
+    }
+    if counts { return ordered_object(&fields); }
+    object(&fields)
+}
+
+fn projection(i: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let d = plan(i)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&d,item(&d,0,0))?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,item(&d,0,1))?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,item(&d,0,3))?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// The tag checker must use the same linked words and prefix entry as
+// the reader interpreter. Check the complete body as well as its ID.
+fn same(d: &[u8], name: &[u8], image: &[u8]) -> Option<()> uses alloc,fs {
+    let ids = json(b"ids")?;
+    let expected = unsigned(&ids,field(&ids,0,&name))?;
+    if expected != unsigned(&d,field(&d,field(&d,0,b"ids"),&name))? { return None; }
+    let row = field(&d,field(&d,0,b"entries"),&name);
+    let site = entry(&name,image.len())?;
+    if site.start >= site.end || site.end > image.len() || site.pc != unsigned(&d,field(&d,row,b"base"))? { return None; }
+    let bytes = std::json_array::little_endian_words(&d,field(&d,row,b"code"),4)?;
+    if !equal(&image[site.start..site.end],&bytes) { return None; }
+    Some(())
+}
+
+fn tags() -> Option<Vec<u8>> uses alloc,fs {
+    let image = read(b"image")?;
+    let selected = json(b"tag-selection")?;
+    same(&selected,b"payload::get_prefix",&image)?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 8usize..11 {
+        let key = label(i,true)?;
+        same(&selected,&key,&image)?;
+        let row = projection(i)?;
+        add(&mut fields,&key,&row,false)?;
+    }
+    object(&fields)
+}
+
+fn encoder() -> Option<Vec<u8>> uses alloc,fs {
+    let image = read(b"image")?;
+    let site = entry(b"encoder::write_text",image.len())?;
+    let target = entry(b"text::write",image.len())?;
+    if site.start >= site.end || site.end > image.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"routines\":[{\"base\":");
+    number(&mut out,site.pc);
+    put(&mut out,b",\"code\":");
+    std::byte_writer::decimal_words_le(&mut out,&image[site.start..site.end],false);
+    put(&mut out,b",\"name\":\"write_text\",\"target\":");
+    number(&mut out,target.pc);
+    put(&mut out,b"}]}");
+    finish(out)
+}
+
+fn histories(out: &mut Writer) -> Option<()> uses alloc,fs {
+    let mut comma = false;
+    put(&mut out,b"[");
+    for i in 0usize..12 {
+        let key = label(i,true)?;
+        let d = plan(i)?;
+        let rows = array_offsets(&d,item(&d,0,2))?;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let row = encoded(&d,rows[j])?;
+            if row.len() < 3 || row[0] != 91 || count(&row,0)? != 19 { return None; }
+            if comma { put(&mut out,b","); }
+            comma = true;
+            put(&mut out,b"[\"");
+            put(&mut out,&key);
+            put(&mut out,b"\",");
+            put(&mut out,&row[1..row.len()]);
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The domain checker addresses routines by cumulative byte length in a
+// packed buffer. Use retained ABI order for both the index and the code.
+fn domain(raw: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let ranges = json(b"ranges")?;
+    let image = read(b"image")?;
+    let core = json(b"core")?;
+    let rows = array_offsets(&ranges,0)?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let mut out = writer();
+    let mut total = 0u64;
+    if !raw { put(&mut out,b"{\"routines\":["); }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let id = unsigned(&ranges,item(&ranges,row,0))?;
+        if id >= fns.len() as u64 || id as usize >= fns.len() { return None; }
+        let site = std::core_ranges::find(&ranges,id,image.len())?;
+        if site.pc%4 != 0 || site.start%4 != 0 || site.end%4 != 0 || site.start >= site.end || site.end > image.len() { return None; }
+        if raw {
+            put(&mut out,&image[site.start..site.end]);
+        } else {
+            let label = field(&core,fns[id as usize],b"name");
+            let scope = string(&core,field(&core,label,b"module"))?;
+            let name = string(&core,field(&core,label,b"name"))?;
+            let key = std::template::render_two(b"@0@::@1@",&scope,&name)?;
+            let quoted = std::json_string::encode(&key)?;
+            let n = (site.end-site.start) as u64;
+            if total > u64::MAX-n { return None; }
+            total += n;
+            if i != 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            put(&mut out,&quoted);
+            put(&mut out,b",");
+            number(&mut out,site.pc);
+            put(&mut out,b",");
+            number(&mut out,total);
+            put(&mut out,b"]");
+        }
+    }
+    if raw { return finish(out); }
+    let ordered = sorted_ascii(&core)?;
+    let digest = hex(&ordered);
+    let linked = hex(&image);
+    put(&mut out,b"],\"core\":\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"image\":\"");
+    put(&mut out,&linked);
+    put(&mut out,b"\",\"observed\":");
+    histories(&mut out)?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn summary() -> Option<Vec<u8>> uses alloc,fs {
+    let first = collections(true)?;
+    let second = json(b"tag-counts")?;
+    let spans = json(b"span-counts")?;
+    let image = read(b"image")?;
+    let site = entry(b"encoder::write_text",image.len())?;
+    if site.start >= site.end { return None; }
+    let doc = std::json_value::member_offsets(&spans,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..doc.len() {
+        if i >= doc.len() { return None; }
+        let key = string(&spans,doc[i].key)?;
+        add_value(&mut fields,&key,&spans,field(&spans,0,&key))?;
+    }
+    let words = digits(((site.end-site.start)/4) as u64)?;
+    add(&mut fields,b"encoder::write_text",&words,false)?;
+    let last = ordered_object(&fields)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&first);
+    put(&mut out,b",");
+    put(&mut out,&second);
+    put(&mut out,b",");
+    put(&mut out,&last);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn manifest(replay: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"packet")?;
+    if count(&d,0)? != 2 { return None; }
+    let data = encoded(&d,item(&d,0,0))?;
+    let ordered = sorted_ascii(&data)?;
+    if replay {
+        let previous = json(b"previous")?;
+        let prior = sorted_ascii(&previous)?;
+        if !equal(&ordered,&prior) { return None; }
+    }
+    std::json_text::indented(&ordered,2)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if equal(&mode,b"metadata") { return request(false); }
+    if equal(&mode,b"body") { return request(true); }
+    if equal(&mode,b"collections") { return collections(false); }
+    if equal(&mode,b"tags") { return tags(); }
+    if equal(&mode,b"span") { return projection(11); }
+    if equal(&mode,b"encoder") { return encoder(); }
+    if equal(&mode,b"values") { let d = json(b"rows")?; return std::json_array::octets(&d,0); }
+    if equal(&mode,b"domains") { return domain(false); }
+    if equal(&mode,b"code") { return domain(true); }
+    if equal(&mode,b"summary") { return summary(); }
+    if equal(&mode,b"manifest") { return manifest(false); }
+    if equal(&mode,b"replay") { return manifest(true); }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    let mut args = [0u8;32];
+    let mut extra = [0u8;1];
+    let n = os_arg(1,&mut args);
+    let last = os_arg(2,&mut extra);
+    if n <= 0 || last != -2 { return 1; }
+    match run(&args[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid linked reader evidence\n"); 1 },
+    }
+}

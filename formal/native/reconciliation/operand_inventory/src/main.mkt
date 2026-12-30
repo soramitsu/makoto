@@ -1,3 +1,5 @@
+mod dimension_rows;
+mod dimensions;
 // Read the remaining operand arguments in the parent proof's decoder
 // and call order. JSON offsets are local to the file named by a Table.
 use std::byte_fields::contains_word;
@@ -250,8 +252,43 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs {
     complement(&inputs)
 }
 
+fn tables() -> Option<Vec<u8>> uses env,fs,alloc {
+    let rows = read(2)?;
+    let template = read_argument(3,65536)?;
+    let prelude = read_argument(4,2097152)?;
+    let runtime = read_argument(5,2097152)?;
+    dimension_rows::table(&rows,&template,&prelude,&runtime)
+}
+
+fn changes() -> Option<Vec<u8>> uses env,fs,alloc {
+    let examples = read(2)?;
+    let plan = read(3)?;
+    dimension_rows::edits(&examples,&plan)
+}
+
+
 fn main() -> u8 uses alloc,env,fs,io {
-    match run() {
+    let mut mode = [0u8;16];
+    let n = os_arg(1, &mut mode);
+    if n == 10 && equal(&mode[0..10],b":dimension") {
+        match read(2) {
+            Some(doc) => {
+                match dimensions::decoder(&doc) {
+                    Ok(output) => { print_bytes(&output); return 0; },
+                    Err(note) => {
+                        if note.len() > 0 { eprint_bytes(&note); eprint_bytes(b"\n"); return 1; }
+                    },
+                }
+            },
+            None => {},
+        }
+        eprint_bytes(b"invalid SME dimension\n");
+        return 1;
+    }
+    let data = if n == 15 && equal(&mode[0..15],b":dimension-rows") { tables() }
+        else if n == 16 && equal(&mode[0..16],b":dimension-edits") { changes() }
+        else { run() };
+    match data {
         Some(output) => { print_bytes(&output); 0 },
         None => { eprint_bytes(b"invalid operand inventory\n"); 1 },
     }

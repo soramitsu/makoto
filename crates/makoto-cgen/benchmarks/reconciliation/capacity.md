@@ -72,13 +72,13 @@ fixture=../niue-payments/niue-makoto/money/reconciliation
 python3.12 -OB "$bench/room.py" --checkout "$fixture" room-package
 python3.12 -OB "$bench/run.py" room-package --tools "$TOOLS" \
   --thread-cpu --samples 120 --mutations --archive room-run
-python3.12 -OB "$audit/carry_run.py" --variant room --archive room-run --tools "$TOOLS" \
+bash "$audit/carry_run.sh" --variant room --archive room-run --tools "$TOOLS" \
   --base batch-run --payment pay-run --output replay.json
-python3.12 -OB "$audit/room_archive.py" --controls --archive room-run --tools "$TOOLS" \
+bash "$audit/room_archive.sh" --controls --archive room-run --tools "$TOOLS" \
   --base batch-run --payment pay-run --output projection-controls.json
-python3.12 -OB "$audit/room_archive.py" --inputs --archive room-run --tools "$TOOLS" \
+bash "$audit/room_archive.sh" --inputs --archive room-run --tools "$TOOLS" \
   --base batch-run --carry carry-run --payment pay-run
-python3.12 -OB "$audit/room_verify.py" --archive room-run --tools "$TOOLS" \
+bash "$audit/room_verify.sh" --archive room-run --tools "$TOOLS" \
   --base batch-run --carry carry-run --payment pay-run \
   --lean-bin "$LEAN_BIN" --output room-proof
 sh "$audit/column_tests.sh" --imports room-proof \
@@ -154,7 +154,7 @@ The offline reader checks all 240 trials and rejects duplicate data.
 ```sh
 python3.12 -OB "$bench/room_chain.py" room-run --out chain
 python3.12 -OB "$bench/room_chain.py" room-run --replay chain --require-faster
-python3.12 -OB "$audit/room_archive.py" --archive room-run --chain chain
+bash "$audit/room_archive.sh" --archive room-run --chain chain
 ```
 
 ### Workloads with each slice reset

@@ -61,3 +61,63 @@ for edit in 'del(.[0])' '.[0][2]=[]' '.[0][2]+=[["arg",9]]' '.[0][2]+=[["arg",0]
     reject bindings bad "$here/Bindings.lean.in"
 done
 echo "Matched PNEXT, 2,509 targets, 46,669 uses and 33,300 transpositions"
+
+# The checked plan carries the historical loop text, labels and mutations.
+# Synthetic surrounding statements isolate each admission check.
+plan=$here/pnext.json
+theorem=$here/../EffectSearch.lean
+"$bin" search-bind "$plan" "$here/search.json" "$theorem" > actual
+jq -cj '.table' "$plan" > table
+cmp actual table
+for edit in 's/def e36/def e35/' 's/loop 0 true/loop 1 true/' \
+            's/action 6 /action 7 /' 's/seq emitted/seq .skip/'; do
+    sed "$edit" "$theorem" > bad
+    reject search-bind "$plan" "$here/search.json" bad
+done
+sed 's/while next/while index/' "$plan" > changed
+reject search-bind changed "$here/search.json" "$theorem"
+
+jq -r '.sailLoop, .mutations[3:6][][1]' "$plan" > sail
+jq -r '.cLoop, .mutations[10:13][][1]' "$plan" > c
+jq -cn '[range(0;9)|[]] | .[8]=["while"]' > source
+jq -cn '[range(0;79)|[]] |
+    .[3]=["if",["var","have_exception"],[["goto","end_block_exception_96370"]],[]] |
+    .[60]=["label","while_96365"] | .[61]=["goto","wend_96366"] |
+    .[62]=["goto","while_96365"] | .[63]=["goto","finish_match_1"] |
+    .[74]=["label","wend_96366"] | .[77]=["label","end_block_exception_96370"] |
+    .[78]=["return",["var","UNIT"]]' > block
+"$bin" search-sail "$plan" source sail > /dev/null
+"$bin" search-c "$plan" block c > /dev/null
+"$bin" search-edits "$plan" sail c > changes
+jq -e 'length==13' changes > /dev/null
+jq -r '.[0]' changes > modified
+reject search-sail "$plan" source modified
+jq -r '.[6]' changes > modified
+reject search-c "$plan" block modified
+cat sail sail > modified
+reject search-edits "$plan" modified c
+jq -c '.[0]=["while"]' source > bad
+reject search-sail "$plan" bad sail
+for edit in '.[3][1][1]="false"' '.[61]=[]' '.[60][1]="loop"' '.[74][1]="end"' \
+            '.[63][1]="end"' '.[77]=[]' '.[78][1][1]="wrong"'; do
+    jq -c "$edit" block > bad
+    reject search-c "$plan" bad c
+done
+
+jq -c '{finite,parameters}' "$plan" > sig
+"$bin" search-driver "$plan" sig > driver
+jq -e '(.domain.d|length)==16 and .domain.d==.domain.g and
+    .parameters==[["VL","zVL"],["d","zdn"],["esize","zesizze"],["g","zv"]]' driver > /dev/null
+jq -c --rawfile sail sail --rawfile c c --slurpfile sig sig '
+    . as $p | [[["other","meanwhile","labelwhile_2:"],[.target,$sail,$c]], $sig[0],
+    ([range(4749)|["id",0,"other"]]+[range(5)|[$p.decoder,.,$p.target]]), .calls]' "$plan" > inputs
+"$bin" search-inventory "$plan" inputs > selected
+jq -e 'length==5 and .[0][0]==4749 and .[4][0]==4753' selected > /dev/null
+for edit in '.[0][0][1]="while"' '.[0][0][2]="while_2:"' '.[0] |= .[:1]' \
+            '.[1].finite.VL[1]=128' '.[1].parameters[0][1]="other"' \
+            '.[2][1]=.[2][4753]' '.[2][4749][1]=1' '.[2][4753][0]="wrong"' \
+            '.[3][0][1][1]="zv"' '.[3][1][2][0]="name"'; do
+    jq -c "$edit" inputs > bad
+    reject search-inventory "$plan" bad
+done
+echo 'Checked the PNEXT domain, five calls, both loops, 37 expressions and 26 refusals.'

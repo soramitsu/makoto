@@ -21,12 +21,12 @@ import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import vector_continuous as whole
+    from . import vector_segmented as split
 else:
-    import vector_continuous as whole
+    import vector_segmented as split
 
-sail, split = whole.sail, whole.split
-check, digest, read = whole.check, whole.digest, whole.read
+sail = split.sail
+check, digest, read = split.check, split.digest, split.read
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from core_binding import encoded, run_checker
@@ -198,8 +198,21 @@ def branch_samples(trial, indices):
     return states[:size], states[size:], json.loads(header)
 
 
+# Independent control profile used by the regenerated-model encoder
+# and the memory-alignment proof. The packet reader has its own table.
+FIELDS = ("A ALLINT BTYPE D DIT E EL EXLOCK F GE I IL IT J M PAN PM PPEND Q SM SP SS SSBS "
+          "T TCO UAO ZA nRW SCR_EL3 HCR_EL2 CPTR_EL3 CPTR_EL2 CPACR_EL1 MAIR_EL1 "
+          "TCR_EL1 SCTLR_EL1 ID_AA64MMFR0_EL1 FPCR FPSR TTBR0_EL1_len TTBR0_EL1_lo "
+          "TTBR0_EL1_hi Z_count have_exception").split()
+CONTROLS = dict.fromkeys(FIELDS, 0)
+CONTROLS.update(A=1, D=1, F=1, I=1, SCR_EL3=0x501, HCR_EL2=1 << 31,
+                CPTR_EL2=0x33ff, CPACR_EL1=3 << 20, MAIR_EL1=0xff, TCR_EL1=0x0280993519,
+                SCTLR_EL1=0x30d00805, ID_AA64MMFR0_EL1=0x2200132310201127,
+                TTBR0_EL1_len=128, TTBR0_EL1_lo=0x40000000, Z_count=32)
+
+
 def controls(samples):
-    return sail.pack(samples, *(whole.CONTROLS[k] for k in whole.FIELDS), *([0]*44))
+    return sail.pack(samples, *(CONTROLS[k] for k in FIELDS), *([0]*44))
 
 
 def reference(trial, folder):
@@ -207,7 +220,7 @@ def reference(trial, folder):
     prior = json.loads(pinned(folder/"checked.json", 1 << 20, CHECKED))
     # This subreport is about the original object graph only.
     del prior["registers"]
-    check(whole.verify(trial, folder/"run") == prior, "different native reference")
+    check(split.verify_continuous(trial, folder/"run") == prior, "different native reference")
     return prior
 
 
@@ -226,8 +239,8 @@ def cases(mode):
 
 def execute(prog, trial, folder, mode, jobs):
     if mode == "continuous":
-        image, _ = whole.boot_image(trial.live, trial.columns)
-        whole.execute(prog, folder, image)
+        image, _ = split.boot_image(trial.live, trial.columns)
+        split.execute_continuous(prog, folder, image)
         return
     folder.mkdir()
 
@@ -283,7 +296,7 @@ def packet_check(archive, trial, root, indices, continuous):
     """The reference is read only after child termination. It never steers execution."""
     reports = []
     counts = [s["steps"] for s in trial.plan["segments"]]
-    check(len(counts) == split.N and sum(counts) == whole.STEPS, "schedule size")
+    check(len(counts) == split.N and sum(counts) == split.STEPS, "schedule size")
     check(not continuous or indices == list(range(split.N)), "incomplete continuous run")
     with ExitStack() as files:
         source = files.enter_context(open_stream(archive/"run"/"instructions.bin"))
@@ -349,7 +362,7 @@ def check_stitch(trial, root, observed):
 
     derived, changed = stitch(streams())
     _, predicted, taken = branch_samples(trial, list(range(split.N)))
-    check(len(derived) == whole.STEPS+1 and derived == predicted, "wrong spliced wire")
+    check(len(derived) == split.STEPS+1 and derived == predicted, "wrong spliced wire")
     return dict(proof_sha256=SEGMENTS, schedule_sha256=trial.plan["sha256"],
                 steps=cuts, omitted_resets=len(cuts)-1, changed_fallthroughs=changed,
                 samples=len(derived), branch_sha256=digest(derived), taken=taken)
@@ -359,11 +372,11 @@ def verify(trial, prior, original, packets, root, mode, recent):
     indices = cases(mode)
     continuous = mode == "continuous"
     if continuous:
-        request, opening = whole.boot_image(trial.live, trial.columns)
+        request, opening = split.boot_image(trial.live, trial.columns)
         check(digest(request) == prior["request_sha256"], "different boot data")
         check(read(root/"opening.bin", len(opening), "bad boot") == opening,
               "different opening state")
-        whole.check_stops(trial.plan, read(root/"steps.log", 4096, "invalid stops"))
+        split.check_stops(trial.plan, read(root/"steps.log", 4096, "invalid stops"))
     records = []
     for i in indices:
         trace = same_trace(root/str(i), original/"run"/str(i))
@@ -414,7 +427,7 @@ def measure(trial, args, recent):
         prog = link(work, args.gmp, continuous)
         build = dict(inputs=inputs, object_sha256=digest((work/"armv9.o").read_bytes()),
                      executable_sha256=digest(prog.read_bytes()))
-        whole.write(args.out/"build.json", build)
+        split.write(args.out/"build.json", build)
         execute(prog, trial, args.out/"run", args.mode, args.jobs)
 
 
@@ -579,7 +592,7 @@ def observe():
     both = first+last
     trial = SimpleNamespace(plan={"segments": [{"steps": 1}, {"steps": 1}]})
     with (TemporaryDirectory(prefix="packet-recordings-") as tmp, patch.object(split, "N", 2),
-          patch.object(whole, "STEPS", 2), patch.object(run, "PACKET_BYTES", len(both)),
+          patch.object(split, "STEPS", 2), patch.object(run, "PACKET_BYTES", len(both)),
           patch.object(run, "PACKETS", digest(both))):
         root = Path(tmp)
         (root/"run").mkdir()
@@ -697,7 +710,7 @@ def probe_cli():
         with TemporaryDirectory(prefix="profile-probe-") as tmp:
             report = profile_trial(args, Path(tmp).resolve(), model, runtime)
         if args.out:
-            whole.write(args.out, report)
+            split.write(args.out, report)
         print("Checked" if args.check_report else "Observed", report["observed"])
         return
     if __package__:
@@ -714,11 +727,28 @@ def probe_cli():
         (work/"arm_snapshot.h").write_text(sail.header(model))
         (work/"vector_sail.c").write_bytes((HERE/"vector_sail.c").read_bytes())
         report = run_probe(work, model, raw, not args.old, runtime, args.gmp, args.trusted_object)
-    whole.write(args.out, report)
+    split.write(args.out, report)
     print(report["model"], report["observed"])
 
 
+def observe_continuous(evidence, root, work, mode):
+    """Supply the existing Unicorn and packet observations to retail_views."""
+    machine = evidence/"niuepay-machine"
+    original = machine/"continuous"
+    trial = split.propose(evidence)
+    prior = reference(trial, original)
+    if mode == "measured":
+        print("Starting integrated continuous run", flush=True)
+        execute(work/"input/sail-steps", trial, root/"run", "continuous", 1)
+    stats = verify(trial, prior, original, machine/"retail-steps", root/"run", "continuous", True)
+    split.write(work/"versions", versions(True))
+    split.write(work/"stats", stats)
+
+
 def main():
+    if sys.argv[1:2] == ["--observe-continuous"]:
+        check(len(sys.argv) == 6 and sys.argv[5] in ("measured", "saved"), "bad observation request")
+        return observe_continuous(*map(Path, sys.argv[2:5]), sys.argv[5])
     if "--branch-probe" in sys.argv[1:] or "--branch-profile" in sys.argv[1:]:
         probe_cli()
         return
@@ -761,7 +791,7 @@ def main():
     report = versions(recent) | verify(trial, prior, original, machine/"retail-steps",
                                        (args.out or args.archive)/"run", args.mode, recent)
     if args.out:
-        whole.write(args.out/"report.json", report)
+        split.write(args.out/"report.json", report)
     else:
         saved = read(args.archive/"report.json", 1 << 20, "invalid report")
         expected = json.dumps(report, sort_keys=True, indent=2, allow_nan=False)+"\n"

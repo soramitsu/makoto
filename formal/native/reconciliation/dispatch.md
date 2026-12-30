@@ -9,7 +9,8 @@ about the instruction selectors and the calls they make.
 ## Proof boundary
 
 [The Makoto reader](dispatch_clauses/README.md) consumes the scattered Sail clauses.
-[A second reader](dispatch_c.py) consumes C tokens. They extract the
+[The independent C reader](dispatch_decode/README.md) consumes the generated
+tokens. They extract the
 four entry modes A64, A32, T32 and T16, including SVE and SME routes.
 All 19 groups and 3,939 numbered clauses are represented in order.
 The two tables carry their own predicates, argument extractions,
@@ -143,7 +144,8 @@ loader remain outside the theorem.
 
 ## Reproduction
 
-With Kamotsu built from this checkout, run the [source reader](dispatch_clauses/README.md),
+With Kamotsu built from this checkout, run the [Sail reader](dispatch_clauses/README.md),
+[C reader](dispatch_decode/README.md),
 [table comparison](dispatch_tables/README.md), [recording probe](dispatch_trials/README.md),
 [signature](dispatch_formals/README.md) and [linked proof](dispatch_links/README.md)
 regressions before the full packet checks.
@@ -151,6 +153,7 @@ regressions before the full packet checks.
 ```sh
 export KAMOTSU="$PWD/target/release/kamotsu"
 sh formal/native/reconciliation/dispatch_clauses/test.sh
+sh formal/native/reconciliation/dispatch_decode/test.sh
 sh formal/native/reconciliation/dispatch_tables/test.sh
 sh formal/native/reconciliation/dispatch_trials/test.sh
 sh formal/native/reconciliation/dispatch_formals/test.sh

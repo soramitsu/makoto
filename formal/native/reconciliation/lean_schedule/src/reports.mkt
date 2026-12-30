@@ -1,0 +1,64 @@
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+
+// Earlier proofs pin the entire dependency line, but can contain repeated
+// reports. Grouped proofs permit four lists, with a single line per name.
+// Neither policy depends on log order. Return the original lines in the
+// theorem order of the trusted plan.
+fn message(grouped: bool, target: &[u8], log: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !grouped {
+        std::lean_reports::axiom_line(&target)?;
+        if !std::byte_fields::contains_line(&log,&target) { return None; }
+        return encode(&target);
+    }
+    let allowed = b"propext\npropext, Quot.sound\npropext, Classical.choice, Quot.sound";
+    let row = std::lean_reports::unique_axiom(&log,&target,&allowed,true)?;
+    encode(&log[row.start..row.end])
+}
+
+pub fn select(grouped: bool, plan: &[u8], name: &[u8], log: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 || !std::utf8::valid(&log) || find(&log,b"sorry",0) < log.len() ||
+       find(&log,b"error:",0) < log.len() {
+        eprint_bytes(b"incomplete proof in ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    let doc = std::json_object::checked(&plan)?;
+    let root = index(&doc,0)?;
+    let policy = if grouped { get(&root,b"grouped")? } else { get(&root,b"exact")? };
+    let modules = index(&doc,policy)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    match get(&modules,&name) {
+        Some(pos) => {
+            let labels = array_offsets(&doc,pos)?;
+            for i in 0usize..labels.len() {
+                if i >= labels.len() { return None; }
+                let target = string(&doc,labels[i])?;
+                let line = match message(grouped,&target,&log) {
+                    Some(value) => value,
+                    None => {
+                        eprint_bytes(b"unexpected proof dependencies in ");
+                        eprint_bytes(&target);
+                        eprint_bytes(b"\n");
+                        return None;
+                    },
+                };
+                if i > 0 { put(&mut out,b","); }
+                put(&mut out,&line);
+            }
+        },
+        // Baseline projects also compile imports with no declared targets.
+        None => { if grouped { return None; } },
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

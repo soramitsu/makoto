@@ -111,12 +111,32 @@ fn instrument(header: &[u8], model: &[u8], trace: &[u8], runtime: &[u8])
 
 // Only the first 4,992 state bytes participate. Reconstruct all packet
 // boundaries from the untrusted count and the independent PC file size.
-fn history() -> Option<Vec<u8>> uses alloc,env,fs,io {
+fn recording(root: &[u8], i: usize, name: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs,io {
+    let index = std::decimal::digits(i as u64)?;
+    let folder = match std::path::join(&root,&index) { Ok(p) => p, Err(_) => { return None; }, };
+    let file = match std::path::join(&folder,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&file,limit) {
+        Ok(data) => Some(data),
+        Err(_) => {
+            eprint_bytes(b"invalid segment ");
+            eprint_bytes(&index);
+            eprint_bytes(b" ");
+            fail(&name)
+        },
+    }
+}
+
+fn history(root: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mut data = writer();
     for i in 0usize..33 {
         if i >= 33 { return None; }
-        let state = read_argument(2+2*i,4000000)?;
-        let pc = read_argument(3+2*i,8000000)?;
+        let state = if root.len() == 0 { read_argument(2+2*i,4000000)? }
+            else { recording(&root,i,b"out",4000000)? };
+        let pc = if root.len() == 0 { read_argument(3+2*i,8000000)? }
+            else { recording(&root,i,b"pc.bin",8000000)? };
+        // Like the recording reader, require the bounded memory trace
+        // even though the replay schedule uses only state and PCs.
+        if root.len() != 0 { recording(&root,i,b"memory.bin",4000000)?; }
         if state.len() < 4992 || pc.len() == 0 || pc.len()%4 != 0 ||
             load64(&state,8) != (pc.len()/4) as u64 {
             return fail(b"invalid replay boundary");
@@ -157,7 +177,10 @@ fn publication() -> Option<Vec<u8>> uses alloc,env,fs,io {
         Some(n) => n,
         None => { return fail(b"wrong step totals"); },
     };
-    let data = read_argument(4,96)?;
+    let path = path_argument(4)?;
+    let data = match std::file_snapshot::read(&path,96) {
+        Ok(bytes) => bytes, Err(_) => { return fail(b"missing execution output"); },
+    };
     let expected = read_argument(5,4096)?;
     let mut encoded = writer();
     hex_bytes(&mut encoded,&data,false);
@@ -423,7 +446,11 @@ fn callers(doc: &[u8], original: &[u8], restored: &[u8], tail: &[u8], final_piec
 
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
-    if equal(&mode,b"history") { return history(); }
+    if equal(&mode,b"history") { return history(b""); }
+    if equal(&mode,b"recording") {
+        let root = path_argument(2)?;
+        return history(&root);
+    }
     if equal(&mode,b"publication") { return publication(); }
     if equal(&mode,b"segmented") {
         let source = read_argument(2,1048576)?;

@@ -80,3 +80,78 @@ printf 'mix,seed\r\nretail,7\r\nbalanced,8\r\n' >"$dir/trials"
 jq -e '.proof[1][2]=="second\n" and .proof[2][2]=="sorryAx\n" and
     .clocks[0][2]=="mix,seed\nother,7\nother,8\n" and
     .clocks[1][2]=="mix,seed\nretail,7\n"' "$dir/read" >/dev/null
+
+# The same data reader drives a fresh linked build and the archive audit.
+# A modeled body and a replacement manifest must fail the release pins.
+mkdir -p "$dir/bundle/delta-run" "$dir/observe" "$dir/proof"
+printf '{}\n' >"$dir/bundle/delta-run/manifest.json"
+reject 'changed delta-run manifest' audit-image "$audit" "$dir/bundle"
+jq -nc '[[4096,"00"*1124],[8192,"00"*308],[12288,"00"*1416],[16384,"00"*4]]' >"$dir/observe/code"
+reject 'different deferred batch' audit-parts "$audit" "$dir/observe"
+cp "$dir/ops" "$dir/observe/ops"
+cp "$dir/body" "$dir/observe/body"
+reject 'changed deferred LLVM operands' audit-deferred "$audit" "$dir/observe"
+
+printf '{"Second":0,"First":0}' >"$dir/modules"
+printf '{"First":"a","Second":"b"}' >"$dir/emitted"
+"$bin" audit-select "$audit" "$dir/modules" "$dir/emitted" >"$dir/sources"
+test "$(cat "$dir/sources")" = '{"Second":"b","First":"a"}'
+printf '[%s,{"instructions":354}]\n' "$(cat "$dir/sources")" >"$dir/observe/result"
+"$bin" audit-stage "$dir/observe" "$dir/proof" >"$dir/order"
+printf 'Second\nFirst\n' >"$dir/expected"
+cmp "$dir/expected" "$dir/order"
+test "$(cat "$dir/proof/First.lean")" = a
+test "$(cat "$dir/proof/Second.lean")" = b
+
+printf 'Lean (version 4.30.0, fixture)\n' >"$dir/observe/version"
+printf '{"prior_test":true}' >"$dir/proof/report.json"
+printf "'NiuePay.Batch.validBatch' depends on axioms: [propext, Quot.sound]\n" >"$dir/proof/RoomComplete.log"
+"$bin" audit-meta "$dir/observe" "$dir/proof" >"$dir/metadata"
+jq -e '.machine.instructions==354 and .prior.prior_test and .lean=="Lean (version 4.30.0, fixture)"' \
+    "$dir/metadata" >/dev/null
+printf "'NiuePay.Batch.validBatch' depends on axioms: [propext]\n" >"$dir/proof/RoomComplete.log"
+if "$bin" audit-meta "$dir/observe" "$dir/proof" >"$dir/out" || test -s "$dir/out"; then
+    echo "accepted changed RoomComplete axioms" >&2
+    exit 1
+fi
+printf '{"earlier":true}' >"$dir/proof/deferred-report.json"
+"$bin" audit-caller-meta "$dir/observe" "$dir/proof" >"$dir/metadata"
+jq -e '.prior.earlier and .caller.instructions==354' "$dir/metadata" >/dev/null
+
+
+# Compare the caller's inherited module tree and all three artifacts of
+# each new module. A relabeled trial block must still be detected.
+mkdir -p "$dir/offline/input" "$dir/base" "$dir/copy"
+cp "$dir/observe/result" "$dir/offline/input/"
+printf '{"lean":"Lean archive version"}' >"$dir/base/deferred-report.json"
+cp "$dir/base/deferred-report.json" "$dir/copy/"
+"$bin" audit-offline-caller "$dir/offline/input" "$dir/copy" >"$dir/offline/meta"
+jq -e '.lean=="Lean archive version" and .caller.instructions==354' "$dir/offline/meta" >/dev/null
+cmp "$dir/sources" "$dir/offline/input/sources"
+for name in First Second; do
+    for ext in lean olean log; do
+        printf '%s\n' "$name" >"$dir/copy/$name.$ext"
+    done
+done
+: >"$dir/copy/caller-report.json"
+"$bin" offline-caller-inventory "$dir/offline" "$dir/copy" "$dir/base" >/dev/null
+: >"$dir/copy/extra.log"
+reject 'caller proof inventory' offline-caller-inventory "$dir/offline" "$dir/copy" "$dir/base"
+rm "$dir/copy/extra.log"
+: >"$dir/copy/deferred-report.json"
+reject 'changed batch rebuild' offline-caller-inventory "$dir/offline" "$dir/copy" "$dir/base"
+jq -nc '[["mix",3,[range(120)|[.,3,4,5]]]]' >"$dir/offline/baseline"
+jq '.[0][0]="other"' "$dir/offline/baseline" >"$dir/offline/observed"
+reject 'incomplete or repeated clocks' offline-trials "$dir/offline"
+jq '.[0][2][0][0]=1' "$dir/offline/baseline" >"$dir/offline/observed"
+"$bin" offline-trials "$dir/offline" >/dev/null
+jq '.[0][2]|=.[1:]' "$dir/offline/baseline" >"$dir/offline/observed"
+reject 'incomplete or repeated clocks' offline-trials "$dir/offline"
+
+cp "$dir/edits" "$dir/offline/llvm"
+cp "$dir/read" "$dir/offline/edits"
+"$bin" offline-edits "$dir/offline" >"$dir/offline/labels"
+"$bin" offline-controls "$dir/offline" >"$dir/offline/controls"
+jq -e '.word_edits==354 and .other_edits[8]=="omitted" and .total==367' "$dir/offline/controls" >/dev/null
+test "$(cat "$dir/offline/proof-reason1")" = "unexpected dependencies in DeferredLinked"
+test -f "$dir/offline/word353" && test ! -e "$dir/offline/word354"

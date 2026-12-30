@@ -368,7 +368,63 @@ fn record(d: &[u8]) -> Option<Reply> uses env,fs,alloc {
     Some(Reply::Data(next))
 }
 
-fn step(d: &[u8], r: &Roots) -> Option<Reply> uses env,fs,alloc {
+// The replacement audit needs exactly the edges seen by the same import
+// traversal that obtained the source and object hashes. Emit only direct
+// dependencies, with duplicate paths and Lean's builtins removed.
+fn direct_imports(d: &[u8], r: &Roots, row: usize) -> Option<Vec<u8>> uses alloc {
+    let refs = array_offsets(&d,item(&d,row,3))?;
+    let mut names = pool();
+    for i in 0usize..refs.len() {
+        if i >= refs.len() { return None; }
+        let file = string(&d,refs[i])?;
+        match relative_to(&file,&r.builtins) {
+            Some(_) => { continue; },
+            None => {},
+        }
+        let m = resolve(&r,&file)?;
+        let id = intern(&mut names,&m.name)?;
+    }
+    let order = ordered(&names)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = entry(&names,order[i])?;
+        if i > 0 { put(&mut out,b","); }
+        quoted(&mut out,&name)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn graph(d: &[u8], r: &Roots, inventory: &[u8]) -> Option<Reply> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"observations"))?;
+    let mut edges: Vec<u8> = vec_new();
+    let mut sources: Vec<u8> = vec_new();
+    let mut seen = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let file = string(&d,item(&d,row,0))?;
+        let m = resolve(&r,&file)?;
+        let count = size(&seen);
+        let id = intern(&mut seen,&m.name)?;
+        // A graph consumer must be able to choose a unique source path.
+        if id != count { return reject(b"ambiguous module origin ",&m.name); }
+        let deps = direct_imports(&d,&r,row)?;
+        std::json_members::add(&mut edges,&m.name,&deps,false)?;
+        std::json_members::add(&mut sources,&m.name,&m.source,true)?;
+    }
+    let imports = std::json_members::ordered_object(&edges)?;
+    let paths = std::json_members::ordered_object(&sources)?;
+    let mut out: Vec<u8> = vec_new();
+    std::json_members::add(&mut out,b"objects",&inventory,false)?;
+    std::json_members::add(&mut out,b"graph",&imports,false)?;
+    std::json_members::add(&mut out,b"sources",&paths,false)?;
+    Some(Reply::Data(std::json_members::ordered_object(&out)?))
+}
+
+fn step(d: &[u8], r: &Roots, include_graph: bool) -> Option<Reply> uses env,fs,alloc {
     let result_text = match advance(&d,&r)? {
         Reply::Data(data) => data,
         Reply::Error(reason) => { return Some(Reply::Error(reason)); },
@@ -379,6 +435,7 @@ fn step(d: &[u8], r: &Roots) -> Option<Reply> uses env,fs,alloc {
         let stop = std::json::end(&doc,archive);
         if stop <= archive || stop > doc.len() { return None; }
         let inventory = std::json_order::sorted_ascii(&doc[archive..stop])?;
+        if include_graph { return graph(&d,&r,&inventory); }
         return Some(Reply::Data(inventory));
     }
     let read = field(&doc,0,b"read");
@@ -398,9 +455,10 @@ fn run() -> Option<Reply> uses env, fs, alloc {
     let raw = read_argument(2,67108864)?;
     let d = compact(&raw)?;
     if equal(&mode[0..n],b"record") { return record(&d); }
-    if equal(&mode[0..n],b"step") && last(4) {
+    let with_edges = equal(&mode[0..n],b"graph");
+    if (equal(&mode[0..n],b"step") || with_edges) && last(4) {
         let r = roots(&d)?;
-        return step(&d,&r);
+        return step(&d,&r,with_edges);
     }
     if !last(3) { return None; }
     if equal(&mode[0..n],b"compare") { return compare(&d); }

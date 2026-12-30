@@ -8,7 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 import dispatch_archive as dispatch
-from operand_proofs import JOIN_REPORT, check, digest, read
+from operand_proofs import COUNT_REPORT, JOIN_REPORT, check, digest, read
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -101,10 +101,8 @@ def sources(stage, root, parent, previous):
 
 
 def effect_inventory(root, inner, arm):
-    import effect_a32, effect_graph, effect_mops, effect_search, effect_vector
-    import inner_effects
-    import execution_dimensions as dims
-    from execution_dimensions import abi
+    import effect_graph, effect_vector, integrated_build
+    from operand_proofs import abi, pinned
 
     # The checker takes original packet bytes. Only the signed parent
     # identities, file paths and order of the family inputs live here.
@@ -114,15 +112,15 @@ def effect_inventory(root, inner, arm):
         (inner/"join", JOIN_REPORT, "labels", "sites"),
         (root/"graph", effect_graph.REPORT, "targets", "graphs"),
         (root/"values", effect_graph.VALUE_REPORT, "targets", "indices"),
-        (root/"a32", effect_a32.REPORT, "targets", "calls"),
-        (inner/"effects", inner_effects.REPORT, "targets", "calls"),
-        (root/"mops", effect_mops.REPORT, "targets", "sites"),
+        (root/"a32", integrated_build.A32["report"], "targets", "calls"),
+        (inner/"effects", COUNT_REPORT, "targets", "calls"),
+        (root/"mops", integrated_build.MOPS["report"], "targets", "sites"),
         (root/"predicate", effect_vector.STAGES["predicate"]["report"], "targets", "calls"),
         (root/"remaining", effect_vector.STAGES["remaining"]["report"], "targets", "calls"),
-        (root/"search", effect_search.REPORT, "targets", "labels"),
+        (root/"search", effect_vector.SEARCH["report"], "targets", "labels"),
         (root/"vector", effect_vector.REPORT, "targets", "calls"),
     ]:
-        _, data = dims.pinned(directory, pin)
+        _, data = pinned(directory, pin)
         inputs.extend((data[first+".json"], data[second+".json"]))
     output = run_checker("reconciliation/effect_index", [], inputs)
     totals, rows = output.split(b"\n\n", 1)
@@ -185,6 +183,8 @@ def checks(stage, paths, jobs):
                     "raw_semantics.sh", "raw_data.sh", "open_core.sh", "counter_matrices.sh",
                     "counter.sh", "counter_goals.sh", "unified.sh", "aggregate.sh", "combined.sh",
                 }
+                launcher = launcher or path in (HERE / "integrated_runner.sh", HERE / "concrete_supplement.sh",
+                                                HERE / "concrete_replay.sh")
                 check(local or launcher, "expected a local audit")
                 dispatch.run(path, *args)
 
@@ -208,7 +208,7 @@ def main():
     if args.records and stage != "integrated":
         parser.error("--records requires --stage integrated")
     root = args.folder.resolve()
-    dispatch.base.verify_files(root)
+    dispatch.verify_files(root)
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
         paths = {stage: root, "arm": HERE, "s1": dispatch.S1, "work": work}

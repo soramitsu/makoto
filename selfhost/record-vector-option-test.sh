@@ -86,7 +86,46 @@ example make(b"") admits None;
 example make(b"a") forbids Some([]);
 example make(b"a") forbids Some([Row { n: 1 },Row { n: 2 }]);
 MKT
+cat > "$tmp/qualified" <<'MKT'
+mod table;
+mod other;
+fn build(n: usize) -> Option<Vec<table::Row>> uses alloc {
+    if n == 0 { return None; }
+    let mut rows: Vec<table::Row> = vec_new();
+    if !vec_try_reserve(&mut rows, 1) { return None; }
+    vec_push(&mut rows, table::Row { value: n });
+    Some(rows)
+}
+fn read(n: usize) -> usize uses alloc {
+    let slot: Option<Vec<table::Row> > = build(n);
+    let rows: Vec<table::Row> = match slot {
+        Some(items) => items,
+        None => { return 9; }
+    };
+    rows[0].value
+}
+fn main() uses alloc {
+    assert read(0) == 9;
+    assert read(3) == 3;
+}
+#file table
+#file other
+#spec table
+pub struct Row { pub value: usize }
+#spec other
+pub struct Row { pub value: usize }
+MKT
 for tool in "$seed" "$checked"; do
+    cp "$tmp/qualified" "$tmp/source"
+    build "$tmp/source"
+    "$tmp/out"
+    reject 's/slot: Option<Vec<table::Row>/slot: Option<Vec<other::Row>/'
+    reject 's/-> Option<Vec<table::Row>>/-> Option<Vec<other::Row>>/'
+    reject 's/table::Row/missing::Row/g'
+    reject 's/table::Row/table::sub::Row/g'
+    reject 's/pub struct Row/struct Row/'
+    reject 's/Option<Vec<table::Row>>/Option<Vec<table::Row>/'
+    reject 's/Option<Vec<table::Row>>/Option<Vec<u8::Row>>/'
     for fixture in owner copy proposals; do
         cp "$tmp/$fixture" "$tmp/source"
         build "$tmp/source"

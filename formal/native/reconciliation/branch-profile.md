@@ -1,8 +1,8 @@
 # Disabled branch recording and profiling
 
-The [profile projection](branch_profile.py) follows the three calls
+The [profile projection](profiled_branches/src/lower.mkt) follows the three calls
 from `BranchTo` and `BranchNotTaken` into `BRBEBranch`, `SPEBranch` and
-`SPEBranch__1`. The [guard projection](branch_guards.py) evaluates
+`SPEBranch__1`. The [guard projection](profiled_branches/src/tables.mkt) evaluates
 `BranchRecordAllowed`, `ProfilingBufferEnabled`,
 `StatisticalProfilingEnabled` and `StatisticalProfilingEnabled__1`
 on the non-secure AArch64 EL0 profile used by the probe.
@@ -77,6 +77,13 @@ and conversion width.
 
 ## Reproduction
 
+Run `sh formal/native/reconciliation/profiled_branches/test.sh` for the
+[path and guard fixtures](profiled_branches/README.md), including both
+Lean source digests, 24 projected edits and 26 refusals. Set
+`PROFILE_LEAN_BIN="$LEAN_BIN"` for a separate Lean 4.30.0 and leanchecker
+run of the closed path and layout theorems. Checking the three theorems
+that call into the branch machine requires the full archive.
+
 Use a Kamotsu built from this checkout, the pinned Python environment
 from the branch replay, the matching Sail runtimes and a native Apple
 ARM64 build environment.
@@ -123,7 +130,7 @@ does not execute C or establish its compilation history.
 The [paired projection](regenerated_projection.py) checks the old
 and new `v8_base.sail`, archived C and pinned fresh C. It requires the
 [binding ledger](regenerated_binding.py) for renamed C helpers and
-their scratch lifetimes. The [proof replay](regenerated_replay.py)
+their scratch lifetimes. The [proof replay](regenerated_replay.sh)
 regenerates both Lean inputs and runs Lean 4.30.0 and `leanchecker`.
 The four complete gate bodies and the four accessor bodies are
 checked against the archive as well.

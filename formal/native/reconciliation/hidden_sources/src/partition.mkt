@@ -1,0 +1,162 @@
+use std::byte_pool::Pool;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::json::item;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::bytes::equal;
+use std::bytes::starts_with;
+
+pub fn selector(model: &[u8]) -> Option<Vec<u8>> {
+    let spans = catalog::functions(&model)?;
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let row = spans[i];
+        if row[0] >= row[1] || row[1] > model.len() { return None; }
+        if !equal(&model[row[0]..row[1]],b"z__TryDecodeExecute") { continue; }
+        if row[2] >= row[3] || row[3] > model.len() { return None; }
+        let value = std::bytes::copy(&model[row[2]..row[3]])?;
+        if value.len() > model.len() { return None; }
+        return Some(value);
+    }
+    None
+}
+
+fn keys(graph: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let rows = array_offsets(&graph,field(&graph,0,b"functions"))?;
+    let mut values: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let n = unsigned(&graph,rows[i])?;
+        if n == 0 || n > 65535 { return None; }
+        let ok = vec_try_reserve(&mut values,1);
+        if !ok { return None; }
+        vec_push(&mut values,n as usize);
+    }
+    Some(values)
+}
+
+struct Edges {
+    gated: Vec<u64>,
+    ordinary: Vec<u64>,
+}
+
+fn add(v: &mut Vec<u64>, n: u64) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut v,1);
+    if !ok { return None; }
+    vec_push(&mut v,n);
+    Some(())
+}
+
+fn classify(data: &[u8], funcs: &Pool, ids: &[usize], selected: &[u8], modes: &Pool) -> Option<Edges> uses alloc {
+    let mut pairs = Edges { gated:vec_new(), ordinary:vec_new() };
+    let selector = locate(&funcs,b"z__TryDecodeExecute")? as u64;
+    let calls = array_offsets(&data,item(&data,0,2))?;
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let pair = array_offsets(&data,calls[i])?;
+        if pair.len() != 2 { return None; }
+        let src = unsigned(&data,pair[0])?;
+        let dst = unsigned(&data,pair[1])?;
+        if src == dst { continue; }
+        let a = src as usize;
+        let b = dst as usize;
+        if a >= ids.len() || b >= ids.len() || b >= selected.len() { return None; }
+        let from = entry(&funcs,a)?;
+        let to = entry(&funcs,b)?;
+        let cut = (src == selector && locate(&modes,&to) != None) ||
+                  (starts_with(&from,b"z__DecodeA64_") && starts_with(&to,b"zdecode_") && selected[b] == 0);
+        if ids[a] > 65535 || ids[b] > 65535 { return None; }
+        let value = ((ids[a] as u64) <<% 16) | (ids[b] as u64);
+        if cut { add(&mut pairs.gated,value)?; }
+        else { add(&mut pairs.ordinary,value)?; }
+    }
+    let n = std::u64_set::normalize(&mut pairs.gated);
+    let m = std::u64_set::normalize(&mut pairs.ordinary);
+    if n != 2750 || n != pairs.gated.len() || m != pairs.ordinary.len() { return None; }
+    Some(pairs)
+}
+
+fn packed(out: &mut Writer, rows: &[u64]) uses alloc {
+    put(&mut out,b"[[");
+    for i in 0usize..rows.len() {
+        if i > 0 { put(&mut out,b","); }
+        let word = rows[i];
+        number(&mut out,(word >> 16) | ((word & 65535) <<% 16));
+    }
+    put(&mut out,b"],32,256]");
+}
+
+fn append(out: &mut Writer, seen: &mut Pool, data: &selection::Masks, modes: &Pool, name: &[u8]) -> Option<()> uses alloc {
+    let count = size(&seen);
+    let id = intern(&mut seen,&name)?;
+    if id != count { return None; }
+    if count > 0 { put(&mut out,b","); }
+    if locate(&modes,&name) != None { put(&mut out,b"null"); return Some(()); }
+    let pos = locate(&data.calls,&name)?;
+    if pos >= data.bits.len() { return None; }
+    let row = data.bits[pos];
+    put(&mut out,b"["); number(&mut out,row[0]);
+    put(&mut out,b","); number(&mut out,row[1]);
+    put(&mut out,b","); number(&mut out,row[2]); put(&mut out,b"]");
+    Some(())
+}
+
+pub fn edges(net: &[u8], graph: &[u8], labels: &[u8], answers: &[u8], modes: &[u8]) -> Option<Vec<u8>> {
+    let gates = selection::names(&modes,0)?;
+    if size(&gates) != 3 { return None; }
+    locate(&gates,b"zExecuteA32")?;
+    locate(&gates,b"zExecuteT16")?;
+    locate(&gates,b"zExecuteT32__1")?;
+    let funcs = selection::names(&net,item(&net,0,0))?;
+    let ids = keys(&graph)?;
+    if ids.len() != size(&funcs) || ids.len() != 14632 { return None; }
+    let reverse = std::permutation::sparse_inverse(&ids,65536)?;
+    let keep = selection::flags(&net,item(&net,0,5),ids.len())?;
+    if std::json::count(&net,item(&net,0,5))? != 65 { return None; }
+    let sets = classify(&net,&funcs,&ids,&keep,&gates)?;
+    let masks = selection::masks(&labels,&answers)?;
+    let mut out = writer();
+    put(&mut out,b"["); packed(&mut out,&sets.ordinary);
+    put(&mut out,b","); packed(&mut out,&sets.gated);
+    put(&mut out,b",[");
+    let mut seen = pool();
+    for i in 0usize..sets.gated.len() {
+        if i >= sets.gated.len() { return None; }
+        let key = (sets.gated[i] & 65535) as usize;
+        if key >= reverse.len() { return None; }
+        let child = entry(&funcs,reverse[key])?;
+        append(&mut out,&mut seen,&masks,&gates,&child)?;
+    }
+    let mut indices = writer();
+    let mut first = true;
+    for i in 0usize..sets.ordinary.len() {
+        if i >= sets.ordinary.len() { return None; }
+        let key = (sets.ordinary[i] & 65535) as usize;
+        if key >= reverse.len() { return None; }
+        let j = reverse[key];
+        if j >= keep.len() { return None; }
+        if keep[j] == 0 { continue; }
+        let child = entry(&funcs,j)?;
+        append(&mut out,&mut seen,&masks,&gates,&child)?;
+        if !first { put(&mut indices,b","); }
+        first = false;
+        number(&mut indices,i as u64);
+    }
+    if size(&seen) != 2815 { return None; }
+    let selected = finish(indices)?;
+    put(&mut out,b"],["); put(&mut out,&selected); put(&mut out,b"]]");
+    let bytes = finish(out)?;
+    if bytes.len() == 0 { return None; }
+    Some(bytes)
+}

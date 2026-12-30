@@ -1,3 +1,7 @@
+mod caller_family;
+mod caller_links;
+mod caller_lean;
+mod caller;
 mod frames;
 mod decode;
 mod controls;
@@ -95,7 +99,81 @@ fn lift(raw: &[u8], words: &[u32], link: &Link, schedule: &Schedule, edits: bool
 
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
+    if equal(&mode,b"caller-file") {
+        let path = path_argument(2)?;
+        return match std::file_snapshot::read(&path,536870912) {
+            Ok(data) => Some(data), Err(_) => { eprint_bytes(b"invalid timing image\n"); None },
+        };
+    }
+    if equal(&mode,b"caller-select") || equal(&mode,b"caller-extract") {
+        let image = read_argument(2,536870912)?;
+        let data = read_argument(3,67108864)?;
+        let rows = compact(&data)?;
+        if equal(&mode,b"caller-select") { return caller_links::selectors(&image,&rows); }
+        let expected = read_argument(4,65536)?;
+        let row = compact(&expected)?;
+        return caller_links::extract(&image,&rows,&row);
+    }
     let raw = read_argument(2,1048576)?;
+    if equal(&mode,b"caller-fixture") {
+        let fixtures = caller_links::fixtures(&raw)?;
+        let i = argument(3,5)? as usize;
+        return std::json_value::encoded(&fixtures,std::json::item(&fixtures,0,i));
+    }
+    if equal(&mode,b"caller-bridge") || equal(&mode,b"caller-addresses") {
+        let packet = compact(&raw)?;
+        let c = caller::parse(&packet,0)?;
+        if equal(&mode,b"caller-bridge") { return std::bytes::copy(&c.bridge); }
+        let mut addresses = writer();
+        number(&mut addresses,c.adapter);
+        put(&mut addresses,b" ");
+        number(&mut addresses,c.batch);
+        put(&mut addresses,b"\n");
+        return finish(addresses);
+    }
+    if equal(&mode,b"caller-report") {
+        let pins = read_argument(3,65536)?;
+        let fixtures = caller_links::fixtures(&pins)?;
+        let controls = argument(4,1)?;
+        let doc = compact(&raw)?;
+        return caller_family::report(&doc,&fixtures,controls == 1);
+    }
+    if equal(&mode,b"caller-print") {
+        let base = compact(&raw)?;
+        let extra = argument(3,1)?;
+        let mut report = base;
+        if extra == 1 {
+            let lean = read_argument(4,1048576)?;
+            let data = compact(&lean)?;
+            if report.len() < 2 || report[report.len()-1] != 125 { return None; }
+            let mut out = writer();
+            put(&mut out,&report[0..report.len()-1]);
+            put(&mut out,b",\"lean\":");
+            put(&mut out,&data);
+            put(&mut out,b"}");
+            report = finish(out)?;
+        }
+        let pretty = std::json_text::indented(&report,2)?;
+        return std::bytes::concat(&pretty,b"\n");
+    }
+    if equal(&mode,b"caller-group") {
+        let doc = compact(&raw)?;
+        return caller_family::group(&doc);
+    }
+    if equal(&mode,b"caller-source") {
+        let root = path_argument(3)?;
+        let doc = compact(&raw)?;
+        return caller_lean::source(&doc,&root);
+    }
+    if equal(&mode,b"caller-replay") {
+        let log = read_argument(3,1048576)?;
+        let candidate = argument(4,1)?;
+        return caller_lean::replay(&raw,&log,candidate == 1);
+    }
+    if equal(&mode,b"caller-bind") || equal(&mode,b"caller-compare") || equal(&mode,b"caller-controls") {
+        let doc = compact(&raw)?;
+        return caller::check(&mode,&doc);
+    }
     if equal(&mode,b"frame") || equal(&mode,b"batch-frame") ||
        equal(&mode,b"grouped-frame") || equal(&mode,b"frame-edits") {
         return frames::inspect(&mode,&raw);

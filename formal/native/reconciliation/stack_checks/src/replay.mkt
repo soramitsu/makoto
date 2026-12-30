@@ -1,0 +1,265 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::ordered_object;
+use std::sha256::hex;
+
+fn path(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&file) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&dir,&file)?;
+    match std::file_snapshot::read(&p,33554432) { Ok(bytes) => Some(bytes), Err(_) => None, }
+}
+
+fn doc(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&dir,&file)?;
+    std::json_object::checked(&raw)
+}
+
+fn save(dir: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let p = path(&dir,&name)?;
+    match std::fs::write_new(&p,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn schema(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    doc(&root,b"proof_series/derivations.json")
+}
+
+fn modules(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    doc(&root,b"stack_checks/modules.json")
+}
+
+pub fn sources(root: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let plan = modules(&root)?;
+    let derived = schema(&root)?;
+    let caller = field(&derived,0,b"caller");
+    let mut fields: Vec<u8> = vec_new();
+    let suffixes = b"[\"Send\",\"Sequence\",\"Verdict\",\"Trace\",\"Failure\"]";
+    for i in 0usize..5usize {
+        let key = string(&suffixes,item(&suffixes,0,i))?;
+        let before = concat(b"Deferred",&key)?;
+        let after = concat(b"Spill",&key)?;
+        let old_prints = item(&derived,field(&derived,caller,&before),1);
+        let new_prints = item(&plan,field(&plan,0,&after),1);
+        if !std::json_value::same_encoded(&derived,old_prints,&plan,new_prints) { return None; }
+        let file = concat(&before,b".lean")?;
+        let raw = read(&root,&file)?;
+        let lifted = source::lift(&raw,&key)?;
+        add(&mut fields,&after,&lifted,true)?;
+    }
+    let raw = read(&root,b"DeferredStoreRun.lean")?;
+    let template = read(&root,b"SpillRun.lean.in")?;
+    let text = source::run_source(&raw,&template)?;
+    add(&mut fields,b"SpillRun",&text,true)?;
+    let replacements = ordered_object(&fields)?;
+    std::lean_project::collect(&root,&plan,&replacements,16777216)
+}
+
+fn append_modules(out: &mut Vec<u8>, data: &[u8], pos: usize) -> Option<()> uses alloc {
+    let rows = member_offsets(&data,pos)?;
+    if rows.len() == 0 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&data,rows[i].key)?;
+        if !std::lean_tokens::identifier(&name,false) { return None; }
+        std::json_members::add_value(&mut out,&name,&data,rows[i].value)?;
+    }
+    Some(())
+}
+
+// Require disjoint module sets before staging any Lean input.
+pub fn combine(deferred: &[u8], caller: &[u8], stack: &[u8]) -> Option<Vec<u8>> {
+    if deferred.len() == 0 || caller.len() == 0 || stack.len() == 0 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    append_modules(&mut fields,&deferred,0)?;
+    append_modules(&mut fields,&caller,0)?;
+    append_modules(&mut fields,&stack,0)?;
+    ordered_object(&fields)
+}
+
+fn linked(work: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let folder = path(&work,&name)?;
+    let packet = doc(&folder,b"result")?;
+    let data = encoded(&packet,item(&packet,0,0))?;
+    save(&folder,b"sources",&data)?;
+    Some(data)
+}
+
+fn graph(root: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let catalog = schema(&root)?;
+    let batch_plan = encoded(&catalog,field(&catalog,0,b"deferred"))?;
+    let caller_plan = encoded(&catalog,field(&catalog,0,b"caller"))?;
+    let physical = modules(&root)?;
+    let table = combine(&batch_plan,&caller_plan,&physical)?;
+    let plan = std::template::render_one(b"{\"stack\":{\"modules\":@0@}}",&table)?;
+    let plain = member_offsets(&batch_plan,0)?;
+    let mut rows = writer();
+    for i in 0usize..plain.len() {
+        if i >= plain.len() { return None; }
+        let name = string(&batch_plan,plain[i].key)?;
+        put(&mut rows,&name);
+        put(&mut rows,b"\n");
+    }
+    let ordinary = finish(rows)?;
+    let batch = linked(&work,b"deferred")?;
+    let caller = linked(&work,b"caller")?;
+    let stack = sources(&root)?;
+    let joined = combine(&batch,&caller,&stack)?;
+    let keys = std::json_members::sorted_keys(&joined)?;
+    let expected = std::json_members::sorted_keys(&table)?;
+    if !equal(&keys,&expected) { return None; }
+    save(&work,b"ordinary",&ordinary)?;
+    save(&work,b"catalog",&plan)?;
+    save(&work,b"stack",&stack)?;
+    Some(joined)
+}
+
+fn theorems(plan: &[u8], row: usize, raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let ns = string(&plan,item(&plan,row,0))?;
+    let names = string(&plan,item(&plan,row,1))?;
+    let mut expected = writer();
+    let mut at = 0usize;
+    while at < names.len() decreases names.len()-at {
+        let token = std::byte_fields::word(&names,at)?;
+        if token.start >= token.end || token.end > names.len() || token.next <= at { return None; }
+        put(&mut expected,b"NiuePay.");
+        put(&mut expected,&ns);
+        put(&mut expected,b".");
+        put(&mut expected,&names[token.start..token.end]);
+        put(&mut expected,b"\n");
+        at = token.next;
+    }
+    let declarations = finish(expected)?;
+    let text = std::byte_fields::normalize_newlines(&raw)?;
+    let log = std::source_text::replace_all(&text,
+        b"depends on axioms: [propext,\n Classical.choice,\n Quot.sound]",
+        b"depends on axioms: [propext, Classical.choice, Quot.sound]")?;
+    let allowed = b"propext\npropext, Quot.sound\npropext, Classical.choice, Quot.sound";
+    std::lean_reports::ordered_axioms(&log,&declarations,&allowed,true)?;
+    std::json_lines::strings(&log)
+}
+
+fn digest(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&dir,&name)?;
+    match std::file_snapshot::digest(&file,1073741824) {
+        Ok(meta) => std::bytes::copy(&meta.hash), Err(_) => None,
+    }
+}
+
+fn module_info(out: &[u8], plan: &[u8], row: usize, name: &[u8], source_text: &[u8])
+    -> Option<Vec<u8>> uses alloc,fs,io
+{
+    if !std::lean_tokens::identifier(&name,false) { return None; }
+    let file = concat(&name,b".lean")?;
+    let actual = read(&out,&file)?;
+    if !equal(&actual,&source_text) { eprint_bytes(b"changed stack source\n"); return None; }
+    let binary = concat(&name,b".olean")?;
+    let log_name = concat(&name,b".log")?;
+    let log = read(&out,&log_name)?;
+    let lines = match theorems(&plan,row,&log) {
+        Some(value) => value,
+        None => { eprint_bytes(b"unexpected dependencies\n"); return None; },
+    };
+    let lean_hash = hex(&actual);
+    let object_hash = digest(&out,&binary)?;
+    let log_hash = hex(&log);
+    let mut hashes: Vec<u8> = vec_new();
+    add(&mut hashes,b"lean",&lean_hash,true)?;
+    add(&mut hashes,b"olean",&object_hash,true)?;
+    add(&mut hashes,b"log",&log_hash,true)?;
+    let bindings = ordered_object(&hashes)?;
+    std::template::render_two(b"{\"sha256\":@0@,\"theorems\":@1@}",&bindings,&lines)
+}
+
+fn report(root: &[u8], prior: &[u8], out: &[u8], expected: &[u8], raw: &[u8], ops: &[u8])
+    -> Option<Vec<u8>> uses alloc,fs,io
+{
+    let inherited = std::file_manifest::tree(&prior,65536,48,1073741824)?;
+    if !std::file_manifest::verify(&out,&inherited,false,1073741824) {
+        eprint_bytes(b"changed caller proof\n");
+        return None;
+    }
+    let plan = modules(&root)?;
+    let rows = member_offsets(&plan,0)?;
+    let supplied = member_offsets(&expected,0)?;
+    if rows.len() != 17 || supplied.len() != rows.len() { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&plan,rows[i].key)?;
+        let source_text = string(&expected,field(&expected,0,&name))?;
+        let entry = module_info(&out,&plan,rows[i].value,&name,&source_text)?;
+        add(&mut fields,&name,&entry,false)?;
+    }
+    let verified = ordered_object(&fields)?;
+    let parent = digest(&out,b"caller-report.json")?;
+    let catalog = schema(&root)?;
+    let body = string(&catalog,field(&catalog,0,b"body"))?;
+    let observed = hex(&raw);
+    if !equal(&observed,&body) { eprint_bytes(b"different deferred batch\n"); return None; }
+    let stack = operand::inventory(&raw,&ops,false)?;
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"caller_sha256",&parent,true)?;
+    add(&mut data,b"body_sha256",&body,true)?;
+    add(&mut data,b"stack",&stack,false)?;
+    add(&mut data,b"modules",&verified,false)?;
+    ordered_object(&data)
+}
+
+pub fn summary(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let rows = member_offsets(&data,field(&data,0,b"modules"))?;
+    if rows.len() == 0 || rows.len() > 65536 { return None; }
+    let mut total = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let lines = array_offsets(&data,field(&data,rows[i].value,b"theorems"))?;
+        if total > 65536 || lines.len() > 65536 { return None; }
+        total += lines.len() as u64;
+    }
+    let mut out = writer();
+    put(&mut out,b"Additional modules ");
+    number(&mut out,rows.len() as u64);
+    put(&mut out,b"\nAdditional dependency reports ");
+    number(&mut out,total);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn input(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(i,33554432)?;
+    std::json_object::checked(&raw)
+}
+
+pub fn command(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    if equal(&mode,b"proof-summary") {
+        let data = input(2)?;
+        return summary(&data);
+    }
+    let root = path_argument(2)?;
+    if equal(&mode,b"proof-sources") { return sources(&root); }
+    let arg = path_argument(3)?;
+    if equal(&mode,b"proof-graph") { return graph(&root,&arg); }
+    if !equal(&mode,b"proof-report") { return None; }
+    let out = path_argument(4)?;
+    let src = input(5)?;
+    let raw = read_argument(6,1048576)?;
+    let ops = input(7)?;
+    report(&root,&arg,&out,&src,&raw,&ops)
+}

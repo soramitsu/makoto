@@ -1,0 +1,74 @@
+mod checks;
+mod traces;
+mod width;
+
+use std::file_args::read_argument;
+use std::bytes::equal;
+
+fn sources() -> Option<Vec<u8>> uses alloc,env,fs {
+    let fetch = read_argument(2,16777216)?;
+    let base = read_argument(3,16777216)?;
+    let instr = read_argument(4,16777216)?;
+    width::sail(&fetch,&base,&instr)?;
+    let key = b"ThisInstrLength()";
+    let mut total = 0usize;
+    let top = [std::bytes::occurrences(&fetch,&key),std::bytes::occurrences(&base,&key),
+               std::bytes::occurrences(&instr,&key)];
+    for i in 0usize..3 {
+        if total > 4 || top[i] > 4-total { return None; }
+        total += top[i];
+    }
+    for i in 5usize..9 {
+        let data = read_argument(i,16777216)?;
+        let count = std::bytes::occurrences(&data,&key);
+        if total > 4 || count > 4-total { return None; }
+        total += count;
+    }
+    if total != 4 { return None; }
+    std::bytes::copy(b"4")
+}
+
+fn read() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"sail") { return sources(); }
+    if equal(&mode,b"review") {
+        let commands = read_argument(2,65536)?;
+        let raw = read_argument(3,65536)?;
+        let targets = std::json_object::checked(&raw)?;
+        let log = read_argument(4,2097152)?;
+        let negative = read_argument(5,2097152)?;
+        return checks::review(&commands,&targets,&log,&negative);
+    }
+    if equal(&mode,b"emit") || equal(&mode,b"manifest") {
+        let raw = read_argument(2,1048576)?;
+        let hash = std::sha256::hex(&raw);
+        if !equal(&hash,b"6351a12087a3f337139a274ce4818c7c55c09fb9890934d1adc431f02a39830b") {
+            return None;
+        }
+        let plan = std::json_object::checked(&raw)?;
+        let supplied = read_argument(3,65536)?;
+        let config = std::json_object::checked(&supplied)?;
+        let rows = read_argument(4,2097152)?;
+        if equal(&mode,b"manifest") {
+            let doc = std::json_object::checked(&rows)?;
+            return checks::manifest(&plan,&config,&doc);
+        }
+        let doc = std::json_text::compact(&rows)?;
+        return traces::emit(&plan,&config,&doc);
+    }
+    if equal(&mode,b"choices") {
+        let code = read_argument(2,536870912)?;
+        let a32 = read_argument(3,1048576)?;
+        let a64 = read_argument(4,1048576)?;
+        let pc = read_argument(5,1048576)?;
+        return width::choices(&code,&a32,&a64,&pc);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match read() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Thumb width audit inputs\n"); 1 },
+    }
+}

@@ -27,7 +27,7 @@ sh formal/native/release/guard_bodies/test.sh
 
 For complete proof replay, use the pinned Lean toolchain, the image
 and Core JSON, and the eight body groups from a matching
-`guard_package.py` archive.
+`guard_package.sh` archive.
 
 ```sh
 sh formal/native/release/failure_flow.sh --mode bodies "$image" "$core" "$out" "$guards"

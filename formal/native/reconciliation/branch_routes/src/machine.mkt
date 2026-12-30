@@ -1,0 +1,504 @@
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::concat;
+use std::json_pool::Table;
+use std::json_pool::get;
+use std::json_pool::length;
+use std::json_pool::has_tag;
+use std::json_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use primitives::index;
+use primitives::primitive;
+
+// The eight named procedures share an interned syntax table. Each call
+// has its own frame. The trace and step budget belong to a complete run.
+struct Program {
+    tree: Table,
+    names: Vec<Vec<u8>>,
+    procs: [usize;8],
+    c: bool,
+}
+
+struct Frame {
+    vars: Vec<[u64;4]>,
+    owner: usize,
+    body: usize,
+}
+
+struct Event {
+    tag: usize,
+    args: Vec<[u64;3]>,
+}
+
+struct Run {
+    config: [u64;5],
+    effects: Vec<Event>,
+    visits: [usize;8],
+    fuel: usize,
+}
+
+fn helper(name: &[u8]) -> usize {
+    if equal(&name,b"BranchTo") { return 0; }
+    if equal(&name,b"BranchNotTaken") { return 1; }
+    if equal(&name,b"AArch64_BranchAddr") { return 2; }
+    if equal(&name,b"AddrTop") { return 3; }
+    if equal(&name,b"UsingAArch32") { return 4; }
+    if equal(&name,b"HaveBRBExt") { return 5; }
+    if equal(&name,b"HaveStatisticalProfiling") { return 6; }
+    if equal(&name,b"Hint_Branch") { return 7; }
+    8
+}
+
+fn is(p: &Program, id: usize, text: &[u8]) -> bool {
+    id < p.names.len() && equal(&p.names[id],&text)
+}
+
+fn decode(raw: &[u8], c: bool, pin: bool, hint_only: bool) -> Option<Program> uses alloc,io {
+    let mut tree = std::json_pool::table();
+    let root = std::json_pool::load(&mut tree,&raw)?;
+    let names = std::json_pool::scalar_texts(&tree)?;
+    let rows = length(&tree,root)?;
+    if rows != (if hint_only { 1 } else { 8 }) { return None; }
+    let mut procs = [root,root,root,root,root,root,root,root];
+    let mut declarations = writer();
+    put(&mut declarations,b"[");
+    let mut n = 0usize;
+    for i in 0usize..rows {
+        let row = get(&tree,root,i)?;
+        if length(&tree,row)? != 3 { return None; }
+        let id = get(&tree,row,0)?;
+        if id >= names.len() { return None; }
+        let owner = helper(&names[id]);
+        if owner >= 8 || procs[owner] != root || (hint_only && owner != 7) { return None; }
+        procs[owner] = row;
+        if c && pin {
+            let key = std::json_pool::encoded(&tree,id)?;
+            let body = get(&tree,row,2)?;
+            for j in 0usize..length(&tree,body)? {
+                let op = get(&tree,body,j)?;
+                if !has_tag(&tree,op,b"declare") { continue; }
+                if n != 0 { put(&mut declarations,b","); }
+                if n >= 75 { return None; }
+                n += 1;
+                let text = std::json_pool::encoded(&tree,op)?;
+                put(&mut declarations,b"[");
+                put(&mut declarations,&key);
+                put(&mut declarations,b",");
+                put(&mut declarations,&text);
+                put(&mut declarations,b"]");
+            }
+        }
+    }
+    if c && pin {
+        put(&mut declarations,b"]");
+        let data = finish(declarations)?;
+        let spaced = std::json_text::spaced(&data)?;
+        let pin = std::sha256::hex(&spaced);
+        if n != 75 || !equal(&pin,b"4a601c4af7afd3ad0126c53906e64684b474a052d667669050dcdc1e261a389a") {
+            eprint_bytes(b"changed C locals\n");
+            return None;
+        }
+    }
+    Some(Program { tree:tree,names:names,procs:procs,c:c })
+}
+
+fn frame(p: &Program, owner: usize, args: &[[u64;3]]) -> Option<Frame> uses alloc {
+    if owner >= 8 { return None; }
+    let row = p.procs[owner];
+    let params = get(&p.tree,row,1)?;
+    let block = get(&p.tree,row,2)?;
+    let n = length(&p.tree,params)?;
+    if args.len() != n && !(p.c && n == 0 && args.len() == 1 && args[0][0] == 1 && args[0][1] == 0) { return None; }
+    let mut vars: Vec<[u64;4]> = vec_new();
+    let room = vec_try_reserve(&mut vars,p.names.len());
+    if !room { return None; }
+    for _ in 0usize..p.names.len() {
+        if vars.len() >= vec_capacity(&vars) { return None; }
+        vec_push(&mut vars,[0,0,0,0]);
+    }
+    for i in 0usize..n {
+        if i >= args.len() { return None; }
+        let mut slot = get(&p.tree,params,i)?;
+        if slot >= p.names.len() { return None; }
+        if p.c {
+            // The parser retains the Sail formals. Unused parameters
+            // need not have an emitted C variable in the body.
+            let name = concat(b"z",&p.names[slot])?;
+            let key = std::json_string::encode(&name)?;
+            match locate(&p.tree,&key) { Some(j) => { slot = j; }, None => { continue; }, };
+        }
+        if slot >= vars.len() || vars[slot][3] != 0 { return None; }
+        vars[slot] = [args[i][0],args[i][1],args[i][2],1];
+    }
+    Some(Frame { vars:vars,owner:owner,body:block })
+}
+
+fn constant(name: &[u8], config: [u64;5], c: bool) -> Option<[u64;3]> {
+    if equal(&name,b"true") { return Some([2,1,0]); }
+    if equal(&name,b"false") { return Some([2,0,0]); }
+    if !c && equal(&name,b"N") { return Some([1,64,0]); }
+    if c && equal(&name,b"UNIT") { return Some([1,0,0]); }
+    if (c && equal(&name,b"zPSTATE.zEL")) || (!c && equal(&name,b"PSTATE.EL")) { return Some([1,config[0],0]); }
+    if (c && equal(&name,b"zPSTATE.znRW")) || (!c && equal(&name,b"PSTATE.nRW")) { return Some([1,0,0]); }
+    let i = if c { 1usize } else { 0usize };
+    if i >= name.len() || (c && !starts_with(&name,b"z")) { return None; }
+    if equal(&name[i..name.len()],b"EL0") { return Some([1,0,0]); }
+    if equal(&name[i..name.len()],b"EL1") { return Some([1,1,0]); }
+    if equal(&name[i..name.len()],b"FEAT_BRBE") { return Some([4,1,0]); }
+    if equal(&name[i..name.len()],b"FEAT_SPE") { return Some([4,2,0]); }
+    if equal(&name[i..name.len()],b"BranchType_DIR") { return Some([1,128,0]); }
+    if equal(&name[i..name.len()],b"BranchType_DIRCALL") { return Some([1,129,0]); }
+    if equal(&name[i..name.len()],b"BranchType_RET") { return Some([1,130,0]); }
+    if equal(&name[i..name.len()],b"BranchType_INDIR") { return Some([1,131,0]); }
+    if equal(&name[i..name.len()],b"BranchType_INDCALL") { return Some([1,132,0]); }
+    if equal(&name[i..name.len()],b"BranchType_RESET") { return Some([1,133,0]); }
+    None
+}
+
+fn read(p: &Program, f: &Frame, r: &Run, slot: usize) -> Option<[u64;3]> {
+    if slot >= f.vars.len() || slot >= p.names.len() { return None; }
+    let x = f.vars[slot];
+    if x[3] == 0 { return constant(&p.names[slot],r.config,p.c); }
+    if x[0] == 0 { return None; }
+    Some([x[0],x[1],x[2]])
+}
+
+fn emit(r: &mut Run, tag: usize, values: &[[u64;3]]) -> Option<()> uses alloc {
+    let mut args: Vec<[u64;3]> = vec_new();
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let ok = vec_try_reserve(&mut args,1);
+        if !ok { return None; }
+        vec_push(&mut args,values[i]);
+    }
+    let ok = vec_try_reserve(&mut r.effects,1);
+    if !ok { return None; }
+    vec_push(&mut r.effects,Event { tag:tag,args:args });
+    Some(())
+}
+
+fn write(p: &Program, f: &mut Frame, r: &mut Run, slot: usize, x: [u64;3]) -> Option<()> uses alloc {
+    if slot >= f.vars.len() || slot >= p.names.len() { return None; }
+    let arg = [x];
+    if is(&p,slot,b"_PC") || (p.c && is(&p,slot,b"z_PC")) { return emit(&mut r,4,&arg); }
+    if is(&p,slot,b"__BranchTaken") || (p.c && is(&p,slot,b"z__BranchTaken")) { return emit(&mut r,5,&arg); }
+    if is(&p,slot,b"Branchtypetaken") || (p.c && is(&p,slot,b"zBranchtypetaken")) { return emit(&mut r,0,&arg); }
+    let ty = f.vars[slot][3];
+    if p.c && ty == 0 && !(f.owner == 3 && is(&p,slot,b"zcbz3776")) { return None; }
+    if ty == 2 && !((x[0] == 2 || x[0] == 1) && x[1] <= 1) { return None; }
+    f.vars[slot] = [x[0],x[1],x[2],if ty == 2 { 2 } else { 1 }];
+    Some(())
+}
+
+fn literal(text: &[u8]) -> Option<u64> {
+    if text.len() > 2 && starts_with(&text,b"0x") { return std::hex::parse_u64(&text[2..text.len()]); }
+    if text.len() > 2 && (starts_with(&text,b"0b") || starts_with(&text,b"0B")) {
+        let mut value = 0u64;
+        for i in 2usize..text.len() {
+            if i >= text.len() || text[i] < 48 || text[i] > 49 || value > u64::MAX/2 { return None; }
+            value = value*2 + (text[i]-48) as u64;
+        }
+        return Some(value);
+    }
+    std::decimal::parse_u64(&text)
+}
+
+// Only generated helper and system names take the Sail C prefix.
+// In particular the runtime primitive zero_extend begins with a literal z.
+fn prefixed(op: &[u8]) -> bool {
+    helper(&op) < 8 || equal(&op,b"HaveAArch32") || equal(&op,b"HaveAArch64") ||
+    equal(&op,b"IsInHost") || equal(&op,b"IsFeatureImplemented") ||
+    equal(&op,b"__UNKNOWN_bits") || equal(&op,b"BRBEBranch") || equal(&op,b"SPEBranch") ||
+    equal(&op,b"HaveEL") || equal(&op,b"S1TranslationRegime") || equal(&op,b"ELUsingAArch32") ||
+    equal(&op,b"EffectiveTBI") || equal(&op,b"sail_branch_announce")
+}
+
+// Only forward edges are admitted. Recursive procedure entry consumes
+// a separate call budget. Expression descent and the overall work bound
+// also cover malformed trees and nested calls.
+fn step(p: &Program, f: &mut Frame, r: &mut Run, node: usize, block: bool,
+        calls: usize, depth: usize) -> Option<[u64;3]> uses alloc
+    decreases depth
+{
+    if depth == 0 || calls == 0 || r.fuel == 0 { return None; }
+    r.fuel -= 1;
+    let count = length(&p.tree,node)?;
+    if block {
+        if f.owner >= 8 || r.visits[f.owner] >= 1024 { return None; }
+        r.visits[f.owner] += 1;
+        let mut pc = 0usize;
+        let mut answer = [0u64,0,0];
+        while pc < count
+            decreases count-pc
+        {
+            let row = get(&p.tree,node,pc)?;
+            pc += 1;
+            let op = get(&p.tree,row,0)?;
+            let x = get(&p.tree,row,1)?;
+            if is(&p,op,b"declare") {
+                if x >= p.names.len() || x >= f.vars.len() || f.vars[x][3] != 0 { return None; }
+                match constant(&p.names[x],r.config,p.c) { Some(_) => { return None; }, None => {}, };
+                let ty = get(&p.tree,row,2)?;
+                f.vars[x] = [0,0,0,if is(&p,ty,b"bool") { 2 } else { 1 }];
+            } else if is(&p,op,b"assign") {
+                let y = get(&p.tree,row,2)?;
+                let value = step(&p,&mut f,&mut r,y,false,calls,depth-1)?;
+                write(&p,&mut f,&mut r,x,value)?;
+            } else if is(&p,op,b"return") || is(&p,op,b"eval") {
+                let value = step(&p,&mut f,&mut r,x,false,calls,depth-1)?;
+                if is(&p,op,b"return") || (has_tag(&p.tree,x,b"call") && is(&p,get(&p.tree,x,1)?,b"return")) {
+                    answer = value;
+                    break;
+                }
+            } else if is(&p,op,b"test") || is(&p,op,b"jump") {
+                let jump = is(&p,op,b"jump");
+                let pos = if jump { x } else { get(&p.tree,row,2)? };
+                if pos >= p.names.len() { return None; }
+                let target = std::decimal::parse_u64(&p.names[pos])?;
+                if target < pc as u64 || target > count as u64 { return None; }
+                if jump { pc = target as usize; }
+                else {
+                    let test = step(&p,&mut f,&mut r,x,false,calls,depth-1)?;
+                    if test[0] != 2 || test[1] > 1 { return None; }
+                    if test[1] == 0 { pc = target as usize; }
+                }
+            } else { return None; }
+        }
+        if p.c && f.owner == 3 { return read(&p,&f,&r,locate(&p.tree,b"\"zcbz3776\"")?); }
+        if answer[0] == 0 { return None; }
+        return Some(answer);
+    }
+    let tag = get(&p.tree,node,0)?;
+    let a = get(&p.tree,node,1)?;
+    if a >= p.names.len() || tag >= p.names.len() { return None; }
+    if is(&p,tag,b"var") { return read(&p,&f,&r,a); }
+    if is(&p,tag,b"lit") { return Some([1,literal(&p.names[a])?,0]); }
+    if is(&p,tag,b"string") { return Some([5,a as u64,0]); }
+    if is(&p,tag,b"call") {
+        let nodes = get(&p.tree,node,2)?;
+        let mut args: Vec<[u64;3]> = vec_new();
+        let mut dst = p.names.len();
+        for i in 0usize..length(&p.tree,nodes)? {
+            let child = get(&p.tree,nodes,i)?;
+            if i == 0 && p.c && has_tag(&p.tree,child,b"ref") {
+                dst = get(&p.tree,child,1)?;
+                if dst >= p.names.len() { return None; }
+            } else {
+                let value = step(&p,&mut f,&mut r,child,false,calls,depth-1)?;
+                let ok = vec_try_reserve(&mut args,1);
+                if !ok { return None; }
+                vec_push(&mut args,value);
+            }
+        }
+        if is(&p,a,b"RECREATE:sail_int") || is(&p,a,b"RECREATE:lbits") {
+            if dst >= f.vars.len() || dst >= p.names.len() || args.len() != 0 || f.vars[dst][3] != 0 { return None; }
+            let span = std::byte_fields::prefixed_digits(&p.names[dst],0,b"zghz")?;
+            if span.start != 0 || span.end != p.names[dst].len() { return None; }
+            f.vars[dst] = [0,0,0,1];
+            return Some([1,0,0]);
+        }
+        let end = p.names[a].len();
+        let start = if p.c && end > 1 && starts_with(&p.names[a],b"z") && prefixed(&p.names[a][1..end]) {
+            1usize
+        } else { 0usize };
+        if start >= end { return None; }
+        let op = std::bytes::copy(&p.names[a][start..end])?;
+        let owner = helper(&op);
+        let mut answer = [0u64,0,0];
+        if owner < 8 {
+            if (p.c && owner == 3) != (dst < p.names.len()) { return None; }
+            let mut next = frame(&p,owner,&args)?;
+            let code = next.body;
+            answer = step(&p,&mut next,&mut r,code,true,calls-1,depth-1)?;
+        } else if equal(&op,b"BRBEBranch") || equal(&op,b"SPEBranch") {
+            if dst != p.names.len() { return None; }
+            emit(&mut r,if equal(&op,b"BRBEBranch") { 1 } else { 2 },&args)?;
+            return Some([1,0,0]);
+        } else if equal(&op,b"sail_branch_announce") {
+            if dst != p.names.len() || args.len() != 2 || args[0][0] != 1 || args[0][1] != 64 || args[1][0] != 3 { return None; }
+            let values = [args[1]];
+            emit(&mut r,3,&values)?;
+            return Some([1,0,0]);
+        } else {
+            let reference = equal(&op,b"length_lbits") || equal(&op,b"CONVERT_OF:sail_int:mach_int") ||
+                equal(&op,b"COPY:sail_int") || equal(&op,b"z__id") || equal(&op,b"vector_subrange_lbits") ||
+                equal(&op,b"zero_extend") || equal(&op,b"sign_extend");
+            if reference && dst == p.names.len() { return None; }
+            if !reference && dst != p.names.len() && !starts_with(&op,b"CONVERT_OF:") { return None; }
+            answer = primitive(&op,&args,r.config,f.owner as u64,p.c)?;
+        }
+        if dst != p.names.len() {
+            write(&p,&mut f,&mut r,dst,answer)?;
+            return Some([1,0,0]);
+        }
+        return Some(answer);
+    }
+    let x = step(&p,&mut f,&mut r,a,false,calls,depth-1)?;
+    let logic = is(&p,tag,b"&") || is(&p,tag,b"|");
+    if logic {
+        if p.c || x[0] != 2 || x[1] > 1 || count != 3 { return None; }
+        if (x[1] == 1) == is(&p,tag,b"|") { return Some(x); }
+    }
+    if count != 3 && count != 4 { return None; }
+    let y = step(&p,&mut f,&mut r,get(&p.tree,node,2)?,false,calls,depth-1)?;
+    if logic { return Some(y); }
+    if count == 3 {
+        let args = [x,y];
+        return primitive(&p.names[tag],&args,r.config,f.owner as u64,p.c);
+    }
+    if !is(&p,tag,b"slice") { return None; }
+    let z = step(&p,&mut f,&mut r,get(&p.tree,node,3)?,false,calls,depth-1)?;
+    let args = [x,y,z];
+    primitive(&p.names[tag],&args,r.config,f.owner as u64,p.c)
+}
+
+fn execution(config: [u64;5]) -> Run uses alloc {
+    Run { config:config,effects:vec_new(),visits:[0,0,0,0,0,0,0,0],fuel:8192 }
+}
+
+fn invoke(p: &Program, r: &mut Run, owner: usize, args: &[[u64;3]]) -> Option<[u64;3]> uses alloc {
+    let mut f = frame(&p,owner,&args)?;
+    let body = f.body;
+    step(&p,&mut f,&mut r,body,true,8,128)
+}
+
+fn event(r: &Run, i: usize, tag: usize, args: &[[u64;3]]) -> bool {
+    if i >= r.effects.len() || r.effects[i].tag != tag || r.effects[i].args.len() != args.len() { return false; }
+    for j in 0usize..args.len() {
+        if j >= args.len() || j >= r.effects[i].args.len() { return false; }
+        let x = r.effects[i].args[j];
+        let y = args[j];
+        if x[0] != y[0] || x[1] != y[1] || x[2] != y[2] { return false; }
+    }
+    true
+}
+
+pub fn hint(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let p = decode(&raw,false,false,true)?;
+    let mut run = execution([0,0,0,0,0]);
+    let args = [[1u64,130,0]];
+    invoke(&p,&mut run,7,&args)?;
+    if run.effects.len() == 0 { return std::bytes::copy(b"[]"); }
+    if run.effects.len() == 1 && event(&run,0,0,&args) { return std::bytes::copy(b"[[\"hint\",130]]"); }
+    None
+}
+
+fn config(i: u64) -> [u64;5] {
+    [i/16,i/8%2,i/4%2,i/2%2,i%2]
+}
+
+pub fn tops(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let data = std::json_text::compact(&raw)?;
+    let rows = std::json_value::array_offsets(&data,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let fields = std::json_value::array_offsets(&data,rows[i])?;
+        if fields.len() != 5 { return None; }
+        let mut cfg = [0u64,0,0,0,0];
+        cfg[0] = std::json_value::unsigned(&data,fields[0])?;
+        if cfg[0] > 3 { return None; }
+        for j in 1usize..5 {
+            if j >= fields.len() { return None; }
+            if std::json::is_value(&data,fields[j],b"true") { cfg[j] = 1; }
+            else if !std::json::is_value(&data,fields[j],b"false") { return None; }
+        }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,index(cfg));
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn checked_trace(r: &Run, kind: u64, cond: u64, address: [u64;3]) -> Option<bool> {
+    let token = [[1u64,kind,0]];
+    let hint = event(&r,0,0,&token);
+    let mut at = if hint { 1usize } else { 0usize };
+    if kind != 133 {
+        let record = [[1u64,kind,0],[2,cond,0],address];
+        if !event(&r,at,1,&record) { return None; }
+        at += 1;
+    }
+    let sample = [[3u64,64,0],[1,kind,0],[2,cond,0],[2,1,0]];
+    let target = [address];
+    let taken = [[2u64,1,0]];
+    if at > 2 || r.effects.len() != at+4 || !event(&r,at,2,&sample) ||
+       !event(&r,at+1,3,&target) || !event(&r,at+2,4,&target) ||
+       !event(&r,at+3,5,&taken) || r.visits[7] != 1 { return None; }
+    Some(hint)
+}
+
+fn routes(p: &Program, cfg: [u64;5], address: [u64;3], visits: &mut [bool;8]) -> Option<bool> uses alloc {
+    let kinds = [128u64,128,129,130,133];
+    let mut hint = false;
+    for i in 0usize..5 {
+        let mut branch = execution(cfg);
+        let cond = if i == 0 { 1u64 } else { 0u64 };
+        let args = [[3u64,64,0],[1,kinds[i],0],[2,cond,0]];
+        let returned = invoke(&p,&mut branch,0,&args)?;
+        if returned[0] != 1 || returned[1] != 0 { return None; }
+        let observed = checked_trace(&branch,kinds[i],cond,address)?;
+        if i > 0 && hint != observed { return None; }
+        hint = observed;
+        for j in 0usize..8 {
+            if branch.visits[j] != 0 { visits[j] = true; }
+        }
+    }
+    let mut fall = execution(cfg);
+    let args = [[1u64,128,0],[2,1,0]];
+    let returned = invoke(&p,&mut fall,1,&args)?;
+    let expected = [[1u64,0,0],[1,128,0],[2,1,0],[2,0,0]];
+    if returned[0] != 1 || returned[1] != 0 || fall.effects.len() != 1 ||
+       !event(&fall,0,2,&expected) { return None; }
+    for j in 0usize..8 {
+        if fall.visits[j] != 0 { visits[j] = true; }
+    }
+    Some(hint)
+}
+
+pub fn project(raw: &[u8], dest: &[u8], c: bool, pin: bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let reset = equal(&dest,b"Branchtypetaken");
+    if !reset && !equal(&dest,b"BranchTaken") { return None; }
+    let p = decode(&raw,c,pin,false)?;
+    let mut table = writer();
+    put(&mut table,b"[");
+    let mut hint = false;
+    let mut visits = [false,false,false,false,false,false,false,false];
+    for i in 0u64..64 {
+        let cfg = config(i);
+        let mut run = execution(cfg);
+        let selector = [[3u64,64,0],[2,1,0],[1,cfg[0],0]];
+        let top = invoke(&p,&mut run,3,&selector)?;
+        if top[0] != 1 || top[1] != index(cfg) || run.effects.len() != 0 { return None; }
+        let args = [[3u64,64,0],[1,cfg[0],0]];
+        let address = invoke(&p,&mut run,2,&args)?;
+        if address[0] != 3 || run.effects.len() != 0 { return None; }
+        let observed = routes(&p,cfg,address,&mut visits)?;
+        if i > 0 && hint != observed { return None; }
+        hint = observed;
+        if i > 0 { put(&mut table,b","); }
+        put(&mut table,b"[");
+        number(&mut table,top[1]);
+        put(&mut table,b",");
+        number(&mut table,address[1]);
+        if address[2] == 0 { put(&mut table,b",false]"); }
+        else { put(&mut table,b",true]"); }
+    }
+    for i in 0usize..8 { if !visits[i] { return None; } }
+    put(&mut table,b"]");
+    let rows = finish(table)?;
+    let mut out = writer();
+    if hint { put(&mut out,b"{\"hint\":true"); } else { put(&mut out,b"{\"hint\":false"); }
+    if reset { put(&mut out,b",\"reset\":true"); } else { put(&mut out,b",\"reset\":false"); }
+    put(&mut out,b",\"table\":");
+    put(&mut out,&rows);
+    put(&mut out,b"}\n");
+    finish(out)
+}

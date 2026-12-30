@@ -79,6 +79,15 @@
 //! `--eighteen-eleven` runs all controls on the eleven misses from those sets
 //! in build 8081edca. `--nineteen-holdout` and `--nineteen-validation` each
 //! compare parity and full orderings on 1,408 more teachers.
+//! `--nineteen-three` runs all controls on the three misses from
+//! `--nineteen-holdout` in build 14fb2769. `--twenty-holdout` and
+//! `--twenty-validation` each compare parity and full orderings on 1,408 more teachers.
+//! `--twenty-three` runs all controls on the three misses from those
+//! two suites in build 40f83d47. `--twenty-one-holdout` and
+//! `--twenty-one-validation` each compare parity and full orderings on 1,408 new teachers.
+//! `--twenty-one-six` runs all controls on the six misses from those
+//! two suites in build a4e4f17a. `--twenty-two-holdout` and
+//! `--twenty-two-validation` each compare parity and full orderings on 1,408 new teachers.
 use makoto_core::{FnId, IntTy, Program};
 use makoto_front::{check_package, Options};
 use makoto_interp::{Interpreter, Outcome, Run, Value};
@@ -203,6 +212,15 @@ enum Suite {
     EighteenEleven,
     NineteenHoldout,
     NineteenValidation,
+    NineteenThree,
+    TwentyHoldout,
+    TwentyValidation,
+    TwentyThree,
+    TwentyOneHoldout,
+    TwentyOneValidation,
+    TwentyOneSix,
+    TwentyTwoHoldout,
+    TwentyTwoValidation,
 }
 
 impl Suite {
@@ -257,6 +275,12 @@ impl Suite {
                 | Self::EighteenValidation
                 | Self::NineteenHoldout
                 | Self::NineteenValidation
+                | Self::TwentyHoldout
+                | Self::TwentyValidation
+                | Self::TwentyOneHoldout
+                | Self::TwentyOneValidation
+                | Self::TwentyTwoHoldout
+                | Self::TwentyTwoValidation
         )
     }
 }
@@ -714,6 +738,34 @@ fn multiple_cases(trial: &Trial<'_>, panel: &[[u64; 2]], streams: &mut [u64; 4],
                 .collect(),
         };
         // Select by panel ID only after advancing the fixture streams.
+        if trial.suite == Suite::TwentyOneSix
+            && !matches!(
+                (case, w, trial.seed),
+                (
+                    "multi_wide",
+                    64,
+                    142026 | 143008 | 143068 | 143114 | 145016 | 146003
+                )
+            )
+        {
+            continue;
+        }
+        if trial.suite == Suite::TwentyThree
+            && !matches!(
+                (case, w, trial.seed),
+                ("multi_wide", 32, 136041 | 137001) | ("shared", 64, 140042)
+            )
+        {
+            continue;
+        }
+        if trial.suite == Suite::NineteenThree
+            && !matches!(
+                (case, w, trial.seed),
+                ("multi_wide", 64, 130023 | 131079) | ("multi_wide", 32, 131024)
+            )
+        {
+            continue;
+        }
         if trial.suite == Suite::EighteenEleven
             && !matches!(
                 (case, w, trial.seed),
@@ -1121,7 +1173,16 @@ fn main() {
         (Some(flag), None, None) if flag == "--eighteen-eleven" => (Suite::EighteenEleven, true),
         (Some(flag), None, None) if flag == "--nineteen-holdout" => (Suite::NineteenHoldout, true),
         (Some(flag), None, None) if flag == "--nineteen-validation" => (Suite::NineteenValidation, true),
-        _ => panic!("usage: counterexamples [--multiple] [--bit] | --audit-labels | --fresh | --parity-case | --paired | --held | --cancellations | --stress | --stress-held | --close-pairs | --two | --tight | --tight-stress | --tight-held | --random-two | --extra | --blind | --three | --follow | --holdout | --new-three | --extended | --unseen | --holdout-three | --validation | --reserve | --shared-case | --guard-holdout | --guard-test | --guard-three | --trio-holdout | --trio-six | --six-holdout | --six-three | --next-holdout | --next-validation | --next-seven | --seven-holdout | --seven-validation | --seven-eight | --eight-holdout | --eight-validation | --eight-one | --nine-holdout | --nine-validation | --nine-six | --ten-holdout | --ten-validation | --ten-eight | --eleven-holdout | --eleven-validation | --eleven-five | --twelve-holdout | --twelve-validation | --twelve-five | --thirteen-holdout | --thirteen-validation | --thirteen-three | --fourteen-holdout | --fourteen-validation | --fourteen-five | --fifteen-holdout | --fifteen-validation | --fifteen-two | --sixteen-holdout | --sixteen-validation | --sixteen-five | --seventeen-holdout | --seventeen-validation | --seventeen-five | --eighteen-holdout | --eighteen-validation | --eighteen-eleven | --nineteen-holdout | --nineteen-validation"),
+        (Some(flag), None, None) if flag == "--nineteen-three" => (Suite::NineteenThree, true),
+        (Some(flag), None, None) if flag == "--twenty-holdout" => (Suite::TwentyHoldout, true),
+        (Some(flag), None, None) if flag == "--twenty-validation" => (Suite::TwentyValidation, true),
+        (Some(flag), None, None) if flag == "--twenty-three" => (Suite::TwentyThree, true),
+        (Some(flag), None, None) if flag == "--twenty-one-holdout" => (Suite::TwentyOneHoldout, true),
+        (Some(flag), None, None) if flag == "--twenty-one-validation" => (Suite::TwentyOneValidation, true),
+        (Some(flag), None, None) if flag == "--twenty-one-six" => (Suite::TwentyOneSix, true),
+        (Some(flag), None, None) if flag == "--twenty-two-holdout" => (Suite::TwentyTwoHoldout, true),
+        (Some(flag), None, None) if flag == "--twenty-two-validation" => (Suite::TwentyTwoValidation, true),
+        _ => panic!("usage: counterexamples [--multiple] [--bit] | --audit-labels | --fresh | --parity-case | --paired | --held | --cancellations | --stress | --stress-held | --close-pairs | --two | --tight | --tight-stress | --tight-held | --random-two | --extra | --blind | --three | --follow | --holdout | --new-three | --extended | --unseen | --holdout-three | --validation | --reserve | --shared-case | --guard-holdout | --guard-test | --guard-three | --trio-holdout | --trio-six | --six-holdout | --six-three | --next-holdout | --next-validation | --next-seven | --seven-holdout | --seven-validation | --seven-eight | --eight-holdout | --eight-validation | --eight-one | --nine-holdout | --nine-validation | --nine-six | --ten-holdout | --ten-validation | --ten-eight | --eleven-holdout | --eleven-validation | --eleven-five | --twelve-holdout | --twelve-validation | --twelve-five | --thirteen-holdout | --thirteen-validation | --thirteen-three | --fourteen-holdout | --fourteen-validation | --fourteen-five | --fifteen-holdout | --fifteen-validation | --fifteen-two | --sixteen-holdout | --sixteen-validation | --sixteen-five | --seventeen-holdout | --seventeen-validation | --seventeen-five | --eighteen-holdout | --eighteen-validation | --eighteen-eleven | --nineteen-holdout | --nineteen-validation | --nineteen-three | --twenty-holdout | --twenty-validation | --twenty-three | --twenty-one-holdout | --twenty-one-validation | --twenty-one-six | --twenty-two-holdout | --twenty-two-validation"),
     };
     if suite == Suite::AuditLabels {
         println!("{}", labels::HEADER);
@@ -1193,7 +1254,16 @@ fn main() {
         | Suite::EighteenValidation
         | Suite::EighteenEleven
         | Suite::NineteenHoldout
-        | Suite::NineteenValidation => replay(suite),
+        | Suite::NineteenValidation
+        | Suite::NineteenThree
+        | Suite::TwentyHoldout
+        | Suite::TwentyValidation
+        | Suite::TwentyThree
+        | Suite::TwentyOneHoldout
+        | Suite::TwentyOneValidation
+        | Suite::TwentyOneSix
+        | Suite::TwentyTwoHoldout
+        | Suite::TwentyTwoValidation => replay(suite),
         // Keep dispatch exhaustive. Falling through to the default streams
         // can silently produce an empty report for a focused replay.
         Suite::Wide
@@ -1712,6 +1782,78 @@ fn replay(suite: Suite) {
                 0x14b7_221c_dfa0_3532,
             ],
         ),
+        (
+            Suite::TwentyHoldout,
+            135000,
+            0x743b_88e2_68db_8402,
+            0xfa34_42e0_4f3e_cdbe,
+            [
+                0x35c7_d74b_5338_82ed,
+                0xde2f_22cf_c53d_3fd6,
+                0x54fd_804e_413b_e9ad,
+                0x4abc_164c_8f23_1ac7,
+            ],
+        ),
+        (
+            Suite::TwentyValidation,
+            138000,
+            0xc157_b33f_6f03_e6a9,
+            0x7ed0_97a5_267b_42c4,
+            [
+                0x301e_2af0_6bf5_1481,
+                0x7589_f8dd_82f2_b305,
+                0x7703_00cc_1d6b_2f2f,
+                0x5fe1_5d31_c6b4_88ec,
+            ],
+        ),
+        (
+            Suite::TwentyOneHoldout,
+            141000,
+            0xe196_88b6_53a5_eb4d,
+            0xcd9b_48b8_d238_75bb,
+            [
+                0xed75_13d1_b834_e504,
+                0x02eb_fc43_eccb_4eaa,
+                0xf9eb_3062_b48a_ecce,
+                0x9ed9_257e_cc00_f9b2,
+            ],
+        ),
+        (
+            Suite::TwentyOneValidation,
+            144000,
+            0xd9f1_d047_4458_6435,
+            0x9a61_bdc6_0dd9_b048,
+            [
+                0x798b_ad7e_b5ca_1924,
+                0xe1f8_df82_e77a_eedd,
+                0x9598_696b_efef_3b14,
+                0xf62c_a378_32ee_b21f,
+            ],
+        ),
+        (
+            Suite::TwentyTwoHoldout,
+            147000,
+            0x1df6_7360_ba0e_5265,
+            0x2475_572d_c0fa_88fc,
+            [
+                0x4812_4c45_e0ef_809f,
+                0xfd58_4c9d_4b2b_575f,
+                0x4e61_05be_0b75_a8f7,
+                0xa8d1_6e0f_fcee_302c,
+            ],
+        ),
+        (
+            Suite::TwentyTwoValidation,
+            150000,
+            0x8f0e_3a2a_d171_44f9,
+            0xa513_9e7e_15aa_3be5,
+            [
+                0xa554_f358_36d9_edca,
+                0xc105_d45a_f6f7_2c07,
+                0xbe03_7775_5732_2b45,
+                0x8692_9665_3a33_9454,
+            ],
+        ),
     ] {
         let selected = match suite {
             Suite::Three => matches!(batch, Suite::Extra | Suite::Blind),
@@ -1741,6 +1883,11 @@ fn replay(suite: Suite) {
             }
             Suite::EighteenEleven => {
                 matches!(batch, Suite::EighteenHoldout | Suite::EighteenValidation)
+            }
+            Suite::NineteenThree => batch == Suite::NineteenHoldout,
+            Suite::TwentyThree => matches!(batch, Suite::TwentyHoldout | Suite::TwentyValidation),
+            Suite::TwentyOneSix => {
+                matches!(batch, Suite::TwentyOneHoldout | Suite::TwentyOneValidation)
             }
             _ => suite == batch,
         };

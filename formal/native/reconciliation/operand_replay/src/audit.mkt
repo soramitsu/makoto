@@ -1,0 +1,276 @@
+use std::byte_map::Map;
+use std::byte_map::empty;
+use std::byte_map::contains;
+use std::byte_map::insert;
+use std::byte_map::get;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::frequency::Entry;
+use std::frequency::record;
+use std::frequency::frequency;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+struct Totals {
+    coverage: Vec<Entry>,
+    bindings: Vec<Entry>,
+    roots: Vec<Entry>,
+    shared: Vec<Entry>,
+    failures: Vec<Entry>,
+    edge: Vec<u8>,
+    decoders: u64,
+    exchanges: u64,
+    sites: u64,
+    slots: u64,
+}
+
+struct Decoder {
+    names: Map,
+    traces: Writer,
+    bindings: Writer,
+    anonymous: bool,
+}
+
+fn counts(out: &mut Writer, entries: &[Entry]) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let key = std::json_string::encode(&entries[i].key)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&key);
+        put(&mut out,b":");
+        number(&mut out,entries[i].count);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn anonymous(t: &mut Totals, c: &mut Decoder, d: &[u8], slot: usize, call: usize) -> Option<()> uses alloc {
+    if count(&d,slot)? != 6 { return None; }
+    let source = item(&d,slot,3);
+    let root = string(&d,item(&d,source,0))?;
+    record(&mut t.coverage,b"anonymous_tree")?;
+    record(&mut t.roots,&root)?;
+    if c.anonymous { put(&mut c.traces,b","); }
+    c.anonymous = true;
+    put(&mut c.traces,b"{\"source\":");
+    put_json(&mut c.traces,&d,item(&d,slot,0))?;
+    put(&mut c.traces,b",\"slot\":");
+    put_json(&mut c.traces,&d,item(&d,slot,1))?;
+    put(&mut c.traces,b",\"call\":");
+    number(&mut c.traces,call as u64);
+    put(&mut c.traces,b",\"source_tree\":");
+    put_json(&mut c.traces,&d,source)?;
+    put(&mut c.traces,b",\"c_tree\":");
+    put_json(&mut c.traces,&d,item(&d,slot,4))?;
+    put(&mut c.traces,b",\"producers\":");
+    put_json(&mut c.traces,&d,item(&d,slot,5))?;
+    put(&mut c.traces,b"}");
+    Some(())
+}
+
+fn named(t: &mut Totals, c: &mut Decoder, d: &[u8], slot: usize) -> Option<()> uses alloc {
+    if count(&d,slot)? != 5 { return None; }
+    let kind = string(&d,item(&d,slot,3))?;
+    let note = item(&d,slot,4);
+    record(&mut t.bindings,&kind)?;
+    if equal(&kind,b"entry") {
+        if !is_value(&d,note,b"null") { return None; }
+        record(&mut t.coverage,b"entry")?;
+        return Some(());
+    }
+    if !equal(&kind,b"name") && !equal(&kind,b"shadow") { return None; }
+    record(&mut t.coverage,b"named_tree")?;
+    let x = item(&d,slot,0);
+    let y = item(&d,slot,1);
+    let key = string(&d,y)?;
+    let source = string(&d,x)?;
+    if contains(&c.names,&key) {
+        let prior = get(&c.names,&key)?;
+        if !equal(&prior,&source) || !is_value(&d,note,b"null") { return None; }
+    } else {
+        if count(&d,note)? != 2 { return None; }
+        if std::byte_map::size(&c.names) > 0 { put(&mut c.bindings,b","); }
+        insert(&mut c.names,&key,&source)?;
+        put_json(&mut c.bindings,&d,y)?;
+        put(&mut c.bindings,b":[");
+        put_json(&mut c.bindings,&d,x)?;
+        put(&mut c.bindings,b",");
+        put_json(&mut c.bindings,&d,item(&d,note,0))?;
+        put(&mut c.bindings,b",");
+        put_json(&mut c.bindings,&d,item(&d,note,1))?;
+        put(&mut c.bindings,b"]");
+    }
+    Some(())
+}
+
+fn slots(t: &mut Totals, c: &mut Decoder, d: &[u8], root: usize, i: usize) -> Option<()> uses alloc {
+    let args = array_offsets(&d,root)?;
+    if args.len() == 0 { return None; }
+    for j in 0usize..args.len() {
+        if j >= args.len() || t.slots == u64::MAX { return None; }
+        t.slots += 1;
+        let arg = args[j];
+        let kind = string(&d,item(&d,arg,2))?;
+        if equal(&kind,b"anonymous") {
+            anonymous(&mut t,&mut c,&d,arg,i)?;
+        } else if equal(&kind,b"name") || equal(&kind,b"shadow") {
+            named(&mut t,&mut c,&d,arg)?;
+        } else {
+            let unit = equal(&kind,b"unit") && args.len() == 1;
+            if count(&d,arg)? != 3 || (!unit && !equal(&kind,b"literal") &&
+               !equal(&kind,b"dimension_temp") && !equal(&kind,b"dimension_literal")) { return None; }
+            record(&mut t.coverage,&kind)?;
+        }
+    }
+    Some(())
+}
+
+fn boundary(d: &[u8], p: usize, pair: usize) -> Option<Vec<u8>> uses alloc {
+    let prior = std::json::field(&d,p,b"old");
+    let new = std::json::field(&d,p,b"new");
+    let why = string(&d,std::json::field(&d,p,b"rejection"))?;
+    if !equal(&why,b"undefined origin order") ||
+       !is_value(&d,std::json::field(&d,p,b"same_values"),b"true") ||
+       count(&d,pair)? != 2 || count(&d,prior)? != 2 || count(&d,new)? != 2 { return None; }
+    for i in 0usize..2 {
+        let part = item(&d,pair,i);
+        let x = string(&d,item(&d,part,0))?;
+        let y = item(&d,part,1);
+        let z = item(&d,item(&d,pair,1-i),1);
+        if (i == 0 && !equal(&x,b"m")) || (i == 1 && !equal(&x,b"shift_n")) ||
+           !std::json_value::same(&d,y,std::json::field(&d,prior,&x)) ||
+           !std::json_value::same(&d,z,std::json::field(&d,new,&x)) { return None; }
+    }
+    encoded(&d,p)
+}
+
+fn substitutions(t: &mut Totals, d: &[u8], root: usize, sites: usize, special: bool) -> Option<()> uses alloc {
+    let decisions = array_offsets(&d,root)?;
+    let mut prev = u64::MAX;
+    for j in 0usize..decisions.len() {
+        if j >= decisions.len() { return None; }
+        let row = decisions[j];
+        if count(&d,row)? != 5 { return None; }
+        let id = unsigned(&d,item(&d,row,0))?;
+        if id >= sites as u64 || (j > 0 && id < prev) { return None; }
+        if id != prev { record(&mut t.shared,b"calls")?; }
+        prev = id;
+        let pair = item(&d,row,1);
+        let n = count(&d,pair)?;
+        let reason = string(&d,item(&d,row,2))?;
+        if !equal(&reason,b"expression") && !equal(&reason,b"alias_identity") &&
+           !equal(&reason,b"undefined_identity") { return None; }
+        record(&mut t.shared,&reason)?;
+        std::frequency::add(&mut t.shared,b"slots",n as u64)?;
+        let failures = array_offsets(&d,item(&d,row,3))?;
+        if failures.len() as u64 != orders::alternatives(n)? { return None; }
+        for k in 0usize..failures.len() {
+            if k >= failures.len() || t.exchanges == u64::MAX { return None; }
+            let message = string(&d,failures[k])?;
+            if message.len() == 0 { return None; }
+            record(&mut t.failures,&message)?;
+            t.exchanges += 1;
+        }
+        let edge = item(&d,row,4);
+        if special {
+            if !equal(&reason,b"undefined_identity") || t.edge.len() != 0 { return None; }
+            t.edge = boundary(&d,edge,pair)?;
+        } else if !is_value(&d,edge,b"null") { return None; }
+    }
+    Some(())
+}
+
+fn valid(t: &Totals, decoders: usize) -> bool {
+    t.sites == 11235 && t.slots == 74449 && frequency(&t.coverage,b"anonymous_tree") == 2976 &&
+        frequency(&t.shared,b"calls") == 242 && frequency(&t.shared,b"slots") == 574 && t.exchanges == 896 &&
+        frequency(&t.shared,b"alias_identity") == 10 && frequency(&t.shared,b"undefined_identity") == 24 &&
+        t.edge.len() > 0 && frequency(&t.coverage,b"named_tree") == 61729 &&
+        frequency(&t.bindings,b"entry") == 35 && decoders == 3909 && t.decoders == 1189
+}
+
+fn report(t: &Totals, anon: &[u8], defs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[{\"coverage\":");
+    counts(&mut out,&t.coverage)?;
+    put(&mut out,b",\"bindings\":");
+    counts(&mut out,&t.bindings)?;
+    put(&mut out,b",\"anonymous_roots\":");
+    counts(&mut out,&t.roots)?;
+    put(&mut out,b",\"shared\":");
+    counts(&mut out,&t.shared)?;
+    put(&mut out,b",\"permutations\":");
+    counts(&mut out,&t.failures)?;
+    put(&mut out,b",\"sites\":");
+    number(&mut out,t.sites);
+    put(&mut out,b",\"ldrbt\":");
+    if t.edge.len() == 0 { put(&mut out,b"null"); } else { put(&mut out,&t.edge); }
+    put(&mut out,b"},{");
+    put(&mut out,&anon);
+    put(&mut out,b"},{");
+    put(&mut out,&defs);
+    put(&mut out,b"}]");
+    finish(out)
+}
+
+pub fn assemble(doc: &[u8], complete: bool) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let roots = array_offsets(&doc,0)?;
+    if roots.len() == 0 { return None; }
+    let mut t = Totals {coverage:vec_new(),bindings:vec_new(),roots:vec_new(),shared:vec_new(),
+        failures:vec_new(),edge:vec_new(),decoders:0,exchanges:0,sites:0,slots:0};
+    let mut keys = std::byte_pool::pool();
+    let mut defs = writer();
+    let mut anon = writer();
+    for k in 0usize..roots.len() {
+        if k >= roots.len() { return None; }
+        let root = roots[k];
+        if count(&doc,root)? != 3 { return None; }
+        let key = item(&doc,root,0);
+        let name = string(&doc,key)?;
+        let rank = std::byte_pool::intern(&mut keys,&name)?;
+        if name.len() == 0 || rank != k { return None; }
+        let special = equal(&name,b"zdecode_aarch32_instrs_LDRBT_A1enc_A_txt");
+        let mut c = Decoder {names:empty(),traces:writer(),bindings:writer(),anonymous:false};
+        let calls = array_offsets(&doc,item(&doc,root,1))?;
+        if calls.len() == 0 { return None; }
+        for i in 0usize..calls.len() {
+            if i >= calls.len() || t.sites == u64::MAX { return None; }
+            t.sites += 1;
+            slots(&mut t,&mut c,&doc,calls[i],i)?;
+        }
+        substitutions(&mut t,&doc,item(&doc,root,2),calls.len(),special)?;
+        if k > 0 { put(&mut defs,b","); }
+        put_json(&mut defs,&doc,key)?;
+        put(&mut defs,b":{");
+        let named = std::byte_writer::take(&mut c.bindings)?;
+        put(&mut defs,&named);
+        put(&mut defs,b"}");
+        if c.anonymous {
+            if t.decoders == u64::MAX { return None; }
+            if t.decoders > 0 { put(&mut anon,b","); }
+            t.decoders += 1;
+            put_json(&mut anon,&doc,key)?;
+            put(&mut anon,b":[");
+            let traces = std::byte_writer::take(&mut c.traces)?;
+            put(&mut anon,&traces);
+            put(&mut anon,b"]");
+        }
+    }
+    if complete && !valid(&t,roots.len()) { return None; }
+    let traces = finish(anon)?;
+    let bindings = finish(defs)?;
+    let data = report(&t,&traces,&bindings)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

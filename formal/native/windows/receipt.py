@@ -7,9 +7,10 @@ from pathlib import Path
 import subprocess
 from subprocess import run as interpret
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from core_binding import encoded, run_checker
+from core_binding import checker_path, encoded, run_checker
 
 CHECKER = "windows/receipt_checks"
 IDENTITY = "windows/build_identity"
@@ -37,10 +38,11 @@ def specifications(name):
     """Read the exact text passed to the console contract proofs."""
     here = Path(__file__).resolve().parent
     parent = here / "fixtures" if name in ("octet", "pair", "workspace", "escape") else here.parents[2] / "examples"
-    files = sorted((parent / name / "src").glob("*.spec.mkt"))
-    if not files or any(p.is_symlink() or not p.is_file() for p in files):
-        raise ValueError(f"missing or invalid specification files for {name}")
-    return {"src/" + p.name: p.read_bytes() for p in files}
+    try:
+        request = run_checker("windows/core_links", ["request", name], [], trailing=[parent / name])
+    except ValueError as exc:
+        raise ValueError(f"missing or invalid specification files for {name}") from exc
+    return {path: bytes.fromhex(data) for path, data in json.loads(request)["files"]}
 
 
 PROJECTION = "windows/projection"
@@ -49,6 +51,31 @@ CORE_SOURCES = "windows/core_sources"
 
 def core_plan(writers):
     return json.loads(run_checker(PROJECTION, ["--plan", "writer" if writers else "reader"], []))
+
+
+def core_links(mode, directory, entries, *, compiler=None, peer=None):
+    """Pass only checked tool paths, never archive-selected executables."""
+    script = Path(__file__).with_name("core_links") / "links.sh"
+    env = os.environ.copy()
+    names = ["core_links", "projection"]
+    if mode == "check":
+        names.extend(["core_sources", "write_sources"])
+    for name in names:
+        env["MAKOTO_" + name.upper()] = str(checker_path("windows/" + name))
+    with tempfile.TemporaryDirectory() as scratch:
+        path = Path(scratch) / "entries"
+        path.write_bytes(encoded(entries))
+        if mode == "export":
+            args = [compiler.resolve(), directory, path]
+        else:
+            prior = Path(scratch) / "peer"
+            prior.write_bytes(encoded(None if peer is None else {k: v.hex() for k, v in peer.items()}))
+            args = [directory, path, prior]
+        result = subprocess.run(["sh", script, mode, *args], env=env, capture_output=True)
+        if result.returncode:
+            raise ValueError(result.stderr.decode(errors="replace").strip())
+        if mode == "check":
+            return {k: bytes.fromhex(v) for k, v in json.loads(result.stdout).items()}
 
 
 def read_core(directory, entries, name):

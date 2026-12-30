@@ -1,0 +1,248 @@
+use std::byte_map::Map;
+use std::byte_map::empty;
+use std::byte_map::contains;
+use std::byte_map::insert;
+use std::byte_map::get;
+use std::byte_pattern::full_match;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::parse_u64;
+use std::json::item;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same;
+use std::source_text::escape_identifier;
+use std::template::render_one;
+
+fn require(ok: bool, message: &[u8]) -> Option<()> uses io {
+    if ok { return Some(()); }
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn text(d: &[u8], pos: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    string(&d,item(&d,pos,i))
+}
+
+fn matches(raw: &[u8], pattern: &[u8]) -> bool uses alloc {
+    match full_match(&raw,&pattern) { Some(_) => true, None => false, }
+}
+
+pub fn header(d: &[u8], p: usize) -> Option<Vec<u8>> {
+    if p >= d.len() || count(&d,p)? != 4 { return None; }
+    let args = array_offsets(&d,item(&d,p,0))?;
+    let proto = text(&d,p,1)?;
+    let defn = text(&d,p,2)?;
+    if args.len() == 0 {
+        let body = text(&d,p,3)?;
+        let why = b"unit carrier or used unit formal";
+        require(equal(&proto,b"unit") && matches(&defn,b"unit zgsz3@d@"),&why)?;
+        if defn.len() <= 5 { return None; }
+        let name = copy(&defn[5..defn.len()])?;
+        require(!std::byte_fields::contains_identifier(&body,&name),&why)?;
+        let data = std::json_string::encode(&name)?;
+        if data.len() == 0 { return None; }
+        return Some(data);
+    }
+    let mut types = writer();
+    let mut fields = writer();
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        if i > 0 { put(&mut types,b", "); put(&mut fields,b", "); }
+        let abi = text(&d,args[i],3)?;
+        let name = text(&d,args[i],1)?;
+        put(&mut types,&abi);
+        put(&mut fields,&abi);
+        put(&mut fields,b" ");
+        put(&mut fields,&name);
+    }
+    let expected = finish(types)?;
+    let actual = finish(fields)?;
+    require(equal(&expected,&proto),b"prototype ABI")?;
+    require(equal(&actual,&defn),b"definition order or ABI")?;
+    copy(b"null")
+}
+
+fn insertion(d: &[u8], p: usize, calls: &[usize], emitted: usize) -> Option<Vec<u8>> uses alloc,io {
+    let body = text(&d,p,3)?;
+    let guard = b"if size > 3 then {\n        throw(Error_Undefined())\n    };";
+    let shift = b"let 'esize = (8 << size);";
+    require(calls.len() == 12 && emitted == 8 && find(&body,&guard,0) != body.len() &&
+            find(&body,&shift,0) != body.len(),b"vector pruning")?;
+    let sizes = b"8 16 32 64 128 256";
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..12 {
+        if i >= calls.len() { return None; }
+        let width = if i % 2 == 0 { copy(b"64")? } else { copy(b"128")? };
+        let part = std::byte_fields::column(&sizes,i/2,32)?;
+        let row = std::template::render_two(
+            b"[\"d\",\"dst_index\",\"@0@\",\"@1@\",\"n\",\"src_index\"]",
+            &sizes[part.start..part.end],&width)?;
+        require(is_value(&d,calls[i],&row),b"vector pruning")?;
+        if i < emitted {
+            if i > 0 { put(&mut out,b","); }
+            put_json(&mut out,&d,calls[i])?;
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn pair(d: &[u8], p: usize) -> Option<Vec<u8>> {
+    if p >= d.len() || count(&d,p)? != 5 { return None; }
+    let key = text(&d,p,0)?;
+    let target = item(&d,p,1);
+    let source = item(&d,p,2);
+    let calls = array_offsets(&d,source)?;
+    let generated = array_offsets(&d,item(&d,p,4))?;
+    for i in 0usize..generated.len() {
+        if i >= generated.len() { return None; }
+        let actual = item(&d,generated[i],0);
+        require(same(&d,target,actual),b"wrong call destination")?;
+    }
+    if equal(&key,b"zdecode_ins_advsimd_elt_aarch64_instrs_vector_transfer_vector_insert") {
+        let body = insertion(&d,p,&calls,generated.len())?;
+        if body.len() == 0 { return None; }
+        return Some(body);
+    }
+    require(calls.len() > 0 && calls.len() == generated.len(),b"missing or extra call")?;
+    encoded(&d,source)
+}
+
+fn short(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let name = text(&d,p,0)?;
+    if name.len() >= 5 && ends_with(&name,b"__arg") { return copy(&name[0..name.len()-5]); }
+    Some(name)
+}
+
+fn allowed(d: &[u8], domains: usize, key: &[u8], value: u64) -> Option<bool> uses alloc {
+    let array = field(&d,domains,&key);
+    if array >= d.len() { return Some(false); }
+    let entries = array_offsets(&d,array)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if unsigned(&d,entries[i])? == value { return Some(true); }
+    }
+    Some(false)
+}
+
+struct Arguments {
+    named: Map,
+    domains: usize,
+    dimensions: usize,
+}
+
+fn dimension(d: &[u8], c: &Arguments, name: &[u8], parts: &[Vec<u8>], y: &[u8], abi: &[u8])
+    -> Option<Vec<u8>> uses alloc,io
+{
+    if parts.len() != 5 { return None; }
+    let p = field(&d,c.dimensions,&name);
+    require(p < d.len(),b"dimension indexing")?;
+    let length = text(&d,p,0)?;
+    let width = text(&d,p,1)?;
+    let vl = get(&c.named,&length)?;
+    let dynamic = equal(&width,b"'esize");
+    let base = if dynamic { copy(b"esize")? } else { copy(&width)? };
+    require(equal(&abi,b"int64_t") && equal(&vl,&parts[0]) && equal(&vl,&parts[2]) &&
+            equal(&base,&parts[1]) && equal(&base,&parts[3]) && equal(&base,&parts[4]),b"dimension indexing")?;
+    if dynamic {
+        require(matches(&y,b"zgaz3@d@"),b"dimension temporary")?;
+        return copy(b"dimension_temp");
+    }
+    let n = parse_u64(&vl)?;
+    let size = parse_u64(&base)?;
+    if n > 2048 || (size != 16 && size != 32) { return None; }
+    let value = surface::evaluate(n,size)?;
+    let mut out = writer();
+    put(&mut out,b"INT64_C(");
+    number(&mut out,value);
+    put(&mut out,b")");
+    let expected = finish(out)?;
+    require(allowed(&d,c.domains,&name,value)? && equal(&expected,&y),b"folded dimension")?;
+    copy(b"dimension_literal")
+}
+
+fn category(d: &[u8], c: &Arguments, name: &[u8], x: &[u8], y: &[u8], abi: &[u8])
+    -> Option<Vec<u8>> uses alloc,io
+{
+    if matches(&x,b"@d@") {
+        let expected = render_one(b"INT64_C(@0@)",&x)?;
+        let in_range = allowed(&d,c.domains,&name,parse_u64(&x)?)?;
+        require(equal(&abi,b"int64_t") && in_range && equal(&expected,&y),b"different literal")?;
+        return copy(b"literal");
+    }
+    if let Some(parts) = full_match(&x,b"DIV(@d@, @w@) * DIV(@d@, @w@) * @w@") {
+        return dimension(&d,&c,&name,&parts,&y,&abi);
+    }
+    require(equal(&x,&name),b"Sail actual position")?;
+    let exact = escape_identifier(&x,122)?;
+    if equal(&y,&exact) { return copy(b"name"); }
+    let alias = concat(&exact,b"shadowz3@d@")?;
+    if matches(&y,&alias) { return copy(b"shadow"); }
+    let general = matches(&y,b"zghz3@d@") && (equal(&abi,b"sail_int") || equal(&abi,b"lbits"));
+    let local = equal(&abi,b"int64_t") && (matches(&y,b"zgaz3@d@") || matches(&y,b"zgsz3@d@"));
+    require(general || local,b"different named actual")?;
+    copy(b"anonymous")
+}
+
+pub fn site(d: &[u8], p: usize) -> Option<Vec<u8>> {
+    if p >= d.len() || count(&d,p)? != 6 { return None; }
+    let params = array_offsets(&d,item(&d,p,0))?;
+    let sail = array_offsets(&d,item(&d,p,3))?;
+    let actual = array_offsets(&d,item(&d,p,4))?;
+    let types = array_offsets(&d,item(&d,p,5))?;
+    if params.len() == 0 {
+        require(sail.len() == 0 && is_value(&d,item(&d,p,4),b"[\"UNIT\"]") &&
+            is_value(&d,item(&d,p,5),b"[\"unit\"]"),b"nullary execution call")?;
+        return copy(b"[\"unit\"]");
+    }
+    require(sail.len() == params.len() && actual.len() == params.len() &&
+            types.len() == params.len(),b"call arity")?;
+    let mut c = Arguments {named:empty(),domains:item(&d,p,1),dimensions:item(&d,p,2)};
+    for i in 0usize..params.len() {
+        if i >= params.len() || i >= types.len() || i >= sail.len() { return None; }
+        require(same(&d,item(&d,params[i],3),types[i]),b"call ABI")?;
+        let name = short(&d,params[i])?;
+        let source = string(&d,sail[i])?;
+        if contains(&c.named,&name) { return None; }
+        insert(&mut c.named,&name,&source)?;
+    }
+    let mut seen = empty();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..params.len() {
+        if i >= params.len() || i >= types.len() || i >= actual.len() || i >= sail.len() { return None; }
+        let x = string(&d,sail[i])?;
+        let y = string(&d,actual[i])?;
+        let typ = string(&d,types[i])?;
+        let name = short(&d,params[i])?;
+        let kind = category(&d,&c,&name,&x,&y,&typ)?;
+        if equal(&kind,b"anonymous") || equal(&kind,b"dimension_temp") {
+            require(!contains(&seen,&y),b"aliased temporary arguments")?;
+            insert(&mut seen,&y,&x)?;
+        }
+        let label = std::json_string::encode(&kind)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&label);
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

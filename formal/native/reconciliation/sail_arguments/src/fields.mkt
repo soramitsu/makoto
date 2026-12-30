@@ -1,0 +1,68 @@
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+pub fn size(group: &[u8]) -> Option<usize> {
+    if equal(&group,b"Reserved") { return Some(1); }
+    if equal(&group,b"DataProcImm") { return Some(23); }
+    if equal(&group,b"BranchExcSys") { return Some(69); }
+    if equal(&group,b"LoadStore") { return Some(295); }
+    if equal(&group,b"DataProcReg") { return Some(73); }
+    if equal(&group,b"DataProcFPSIMD") { return Some(575); }
+    None
+}
+
+pub fn arguments(names: &Pool, values: &[[u64;2]], actual: &[u8]) -> Option<Vec<u8>> {
+    if std::byte_pool::size(&names) != values.len() { return None; }
+    if actual.len() == 0 {
+        if values.len() == 0 { return std::bytes::copy(b"[]"); }
+        return None;
+    }
+    let items = std::byte_fields::split_ranges(&actual,b", ")?;
+    if items.len() != values.len() { return None; }
+    let mut seen = pool();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let a = items[i].start;
+        let b = items[i].end;
+        if a >= b || b > actual.len() { return None; }
+        let k = locate(&names,&actual[a..b])?;
+        let order = intern(&mut seen,&actual[a..b])?;
+        if k >= values.len() || order != i { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,values[k][0]);
+        put(&mut out,b",");
+        number(&mut out,values[k][1]);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}
+
+pub fn groups() -> Option<Vec<u8>> {
+    let keys = b"Reserved DataProcImm BranchExcSys LoadStore DataProcReg DataProcFPSIMD";
+    let names = std::byte_fields::split_ranges(&keys,b" ")?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let a = names[i].start;
+        let b = names[i].end;
+        if a >= b || b > keys.len() { return None; }
+        let n = size(&keys[a..b])?;
+        let raw = std::decimal::digits(n as u64)?;
+        std::json_members::add(&mut out,&keys[a..b],&raw,false)?;
+    }
+    let doc = std::json_members::ordered_object(&out)?;
+    if doc.len() == 0 { return None; }
+    Some(doc)
+}

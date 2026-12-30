@@ -236,11 +236,15 @@ fn cover_reads(table: &[u64], xs: usize, length: u64) -> u64 {
     return upper;
 }
 
-fn list_bounds(a: &[u64], b: &mut [u64; 65535], limits: &mut [u64; 10926]) {
+// Structural facts about a constructed list (including the replacement
+// values in updates) apply to any read. Keep them separate from facts
+// assembled by visiting individual literal indices.
+fn list_bounds(a: &[u64], b: &mut [u64; 65535], limits: &mut [u64; 10926], fixed: bool, enumerate: bool) {
     if a.len() != 65535 || a[0] > 65535 { return; }
     let mut table: [u64; 49143] = [0; 49143];
     let end: usize = a[0] as usize;
     let mut phase: usize = 3;
+    if !enumerate { phase = 2; }
     while phase > 0
         decreases phase
     {
@@ -256,7 +260,8 @@ fn list_bounds(a: &[u64], b: &mut [u64; 65535], limits: &mut [u64; 10926]) {
                 let x: usize = b[a[i + 1] as usize] as usize;
                 let y: usize = b[a[i + 2] as usize] as usize;
                 if x > 65529 || y > 65529 { return; }
-                if phase == 3 && op == 9 && b[y + 1] == 1 && b[y + 3] == 1
+                if phase == 3 && op == 9 && (!fixed || a[y] == 1)
+                    && b[y + 1] == 1 && b[y + 3] == 1
                     && b[y + 2] == b[y + 4] && b[y + 2] < 64 {
                     let p: usize = 3 * ((x * 67 + b[y + 2] as usize) % 16381);
                     table[p] = x as u64;
@@ -279,12 +284,12 @@ fn list_bounds(a: &[u64], b: &mut [u64; 65535], limits: &mut [u64; 10926]) {
                         list_tighten(&mut limits, k, value);
                     }
                 }
-                if phase == 1 && op == 9 && limits[x / 6] != 0 {
+                if phase == 1 && op == 9 && limits[x / 6] != 0 && (!fixed || a[y] == 1) {
                     let upper: u64 = limits[x / 6] - 1;
                     range_upper(&mut b, k, upper);
                 }
             }
-            if phase == 2 && a[i + 4] == 3 {
+            if enumerate && phase == 2 && a[i + 4] == 3 {
                 let bound: u64 = cover_reads(&table, k, list_limit(&b, k));
                 list_tighten(&mut limits, k, bound);
             }
@@ -379,10 +384,52 @@ fn guarded_arm(a: &mut [u64; 65535], claim: usize, side: u64) -> bool {
     return true;
 }
 
-fn range_source(s: &[u8], mode: u64) -> bool {
+// Open the leading implications of a scalar conclusion. The tree
+// reader has checked the scope of every operand. Mark only the left
+// child on this right spine. In particular, no disjunct or premise
+// of an implication in a hypothesis becomes an assumption.
+fn open_scalar(a: &mut [u64; 65535], claim: usize) -> usize {
+    if claim < 6 || claim > 65529 || a[claim] != 24 || a[0] > 65535 { return 0; }
+    let end = a[0] as usize;
+    let mut i: usize = 6;
+    let mut count: usize = 0;
+    while i < end
+        invariant count <= 128
+        decreases end - i
+    {
+        if i > 65529 { return 0; }
+        let op = a[i];
+        if op > 25 && op != 29 && op != 44 && op != 45 { return 0; }
+        if a[i+4] != 1 && a[i+4] != 2 && a[i+4] != 4 { return 0; }
+        if op == 2 && a[i+3] != 0 { return 0; }
+        if a[i+5] == 1 {
+            if count >= 128 { return 0; }
+            count += 1;
+        }
+        i += 6;
+    }
+    let mut p = claim;
+    while p >= 6 && p <= 65529 && a[p] == 24
+        invariant count <= 128
+        decreases p
+    {
+        if count >= 128 { return 0; }
+        let premise = a[p+1] as usize;
+        let body = a[p+2] as usize;
+        if premise < 6 || premise >= p || body < 6 || body >= p { return 0; }
+        if a[premise+4] != 4 || a[body+4] != 4 { return 0; }
+        a[premise+5] = 1;
+        count += 1;
+        p = body;
+    }
+    return p;
+}
+
+fn range_source(s: &[u8], mode: u64, fixed: bool) -> bool {
     if s.len() == 0 || s.len() > 262143 { return false; }
     let mut a: [u64; 65535] = [0; 65535];
-    let claim: usize = statement_tree(&s, &mut a);
+    let mut claim: usize = statement_tree(&s, &mut a);
+    if mode == 2 { claim = open_scalar(&mut a, claim); }
     if claim == 0 || claim > 65529 || a[0] > 65535 { return false; }
     if mode == 1 && !decision_facts(&mut a) { return false; }
     if mode >= 3 && !guarded_arm(&mut a, claim, mode) { return false; }
@@ -391,7 +438,9 @@ fn range_source(s: &[u8], mode: u64) -> bool {
     if !ready || b[claim] == 0 || b[claim] > 65529 { return false; }
     let end: usize = a[0] as usize;
     let mut limits: [u64; 10926] = [0; 10926];
+    let mut structural: [u64; 10926] = [0; 10926];
     let mut rounds: usize = 6;
+    if mode == 2 { rounds = 3; }
     while rounds > 0
         decreases rounds
     {
@@ -425,7 +474,10 @@ fn range_source(s: &[u8], mode: u64) -> bool {
             }
             i += 6;
         }
-        if rounds > 1 { list_bounds(&a, &mut b, &mut limits); }
+        if rounds > 1 {
+            if fixed { list_bounds(&a, &mut b, &mut structural, false, false); }
+            list_bounds(&a, &mut b, &mut limits, fixed, true);
+        }
         let key = b[claim] as usize;
         if key == 0 || key > 65529 { return false; }
         if b[key + 5] != 0 { return true; }
@@ -436,17 +488,31 @@ fn range_source(s: &[u8], mode: u64) -> bool {
 
 pub fn bounds_only(s: &[u8]) -> bool {
     if s.len() == 0 || s.len() > 262143 { return false; }
-    return range_source(&s, 0);
+    return range_source(&s, 0, false);
+}
+
+// A bound proved at every literal index is available for fixed reads
+// through copies and updates. The bounds selector does not enumerate
+// those facts at a variable index. An assumption about that very read
+// can still prove its range by the ordinary term keys.
+pub fn fixed_read_bounds(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 262143 { return false; }
+    return range_source(&s, 0, true);
+}
+
+pub fn introduced_bounds(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 262143 { return false; }
+    return range_source(&s, 2, false);
 }
 
 pub fn decided_bounds(s: &[u8]) -> bool {
     if s.len() == 0 || s.len() > 262143 { return false; }
-    return range_source(&s, 1);
+    return range_source(&s, 1, false);
 }
 
 pub fn guarded_reads(s: &[u8]) -> bool {
     if s.len() == 0 || s.len() > 262143 { return false; }
-    return range_source(&s, 4) && range_source(&s, 3);
+    return range_source(&s, 4, false) && range_source(&s, 3, false);
 }
 
 // A tree path is already interned by exact syntax. Give every node its

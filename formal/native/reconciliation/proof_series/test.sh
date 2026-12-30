@@ -62,6 +62,82 @@ refuse render seed bad "$here/../SeedImage.lean.in"
 sed 's/@TABLE@/@TABLE@ @TABLE@/' "$here/../SeedImage.lean.in" > duplicate
 refuse render seed seed duplicate
 
+# The native build driver takes a predecessor archive. Check the
+# historical seeded/ spelling and the order that imports must be built.
+cat > route <<'ROUTE'
+capture ./push/refill/boundary/projection/seeded/capture/stack
+seed ./push/refill/boundary/projection/seeded/capture
+projection ./push/refill/boundary/projection/seeded
+boundary ./push/refill/boundary/projection
+refill ./push/refill/boundary
+push ./push/refill
+bridge ./push
+lifetime .
+ROUTE
+"$checker" route lifetime "$here/modules.json" > actual
+cmp route actual
+refuse route acquire "$here/modules.json"
+jq '.seed.parent="projection"' "$here/modules.json" > cyclic
+refuse route projection cyclic
+
+# Project the five image-derived modules alongside the 105 local files.
+# Compare the decoded literals with the independently pinned renderings.
+printf null > projection
+printf '%s\n' '{"refs":[1]}' > bridge
+printf '%s\n' '{"calls":[2]}' > lifetime
+for stage in boundary refill push; do
+    jq -n --arg stage "$stage" '
+        {boundary:["caller","kernel","adapter"],refill:["setup","body","table"],push:["words"]}[$stage]
+        | map({key:.,value:[0,15,16,4660,4294967295]}) | from_entries
+        | if $stage=="boundary" then [.,{"edits":1}] else . + {"edits":1} end' > observed
+    mv observed "$stage"
+done
+while read -r stage _; do
+    "$checker" project "$stage" "$here/modules.json" "$here/.." "$stage" "$stage.machine" > "$stage.src"
+    jq -e --slurpfile plan "$here/modules.json" --arg name "$stage" '
+        keys == ($plan[0][$name].modules|keys)' "$stage.src" >/dev/null
+    case $stage in
+        capture) name=CaptureCode ;;
+        seed) name=SeedImage ;;
+        boundary) name=BoundaryImage ;;
+        refill) name=RefillImage ;;
+        push) name=PushImage ;;
+        *) continue ;;
+    esac
+    jq -jr --arg name "$name" '.[$name]' "$stage.src" > selected
+    cmp "$name.lean" selected
+done < route
+grep -q 18446744073709551615 capture.machine
+grep -q 18446744073709551615 seed.machine
+test "$(cat boundary.machine)" = '{"edits":1}'
+refuse project capture "$here/modules.json" "$here/.." capture capture.machine
+for stage in capture seed projection boundary refill push bridge lifetime; do
+    printf '{}' > missing
+    refuse project "$stage" "$here/modules.json" "$here/.." missing missing.machine
+    test ! -e missing.machine
+done
+sed 's/4294967295/4294967296/' push > bad
+refuse project push "$here/modules.json" "$here/.." bad missing.machine
+
+# Regenerate the report from two private directories. Changes to the
+# inherited bytes, dependency log or emitted local source must all fail.
+mkdir prior sample
+printf '{}' > prior/seed-report.json
+cp prior/seed-report.json sample/
+printf '{"projection":{"parent":"seed","modules":{"Model":["Example","verified"]}}}' > sample-plan
+printf '{"Model":"source"}' > sample-sources
+printf 'source' > sample/Model.lean
+printf 'object' > sample/Model.olean
+printf "'NiuePay.Example.verified' does not depend on any axioms\n" > sample/Model.log
+"$checker" inspect projection sample-plan prior sample sample-sources projection.machine > sample-record
+jq -e '.modules.Model.theorems|length==1' sample-record >/dev/null
+for file in seed-report.json Model.log Model.lean; do
+    cp "sample/$file" backup
+    printf '!' >> "sample/$file"
+    refuse inspect projection sample-plan prior sample sample-sources projection.machine
+    mv backup "sample/$file"
+done
+
 # Derive local counts from the actual module lists. These small stand-ins
 # for image and proof observations exercise the same coverage gates.
 for stage in capture seed projection boundary refill push bridge lifetime; do
@@ -299,17 +375,17 @@ cp original local/One.lean
 cp original built/One.lean
 printf 'object\n' > built/One.olean
 printf "'NiuePay.Example.count' depends on axioms: [propext]\n" > built/One.log
-"$checker" sources acquire plan local empty > sources
+"$checker" sources acquire plan local empty > model-sources
 "$checker" inventory acquire inherited > previous
 "$checker" inventory acquire built > files
 "$checker" log acquire plan built One > theorem
-"$checker" collect acquire plan sources previous files built machine > result
+"$checker" collect acquire plan model-sources previous files built machine > result
 jq -e --slurpfile expected theorem '.modules.One.theorems == $expected[0]' result >/dev/null
 printf "unexpected\n" >> built/One.log
 refuse log acquire plan built One
-refuse collect acquire plan sources previous files built machine
+refuse collect acquire plan model-sources previous files built machine
 "$checker" inventory acquire built > changed
-refuse collect acquire plan sources previous changed built machine
+refuse collect acquire plan model-sources previous changed built machine
 ln -s Prior.olean built/Alias.olean
 refuse inventory acquire built
 echo 'Matched 165 theorem edits and checked report and diagnostic controls.'

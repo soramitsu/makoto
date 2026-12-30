@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Materialize a disposable carry experiment from a pinned 0.2 benchmark run."""
 import argparse
+import json
 from pathlib import Path
 import shutil
 
@@ -9,11 +10,18 @@ import mixes
 HERE = Path(__file__).resolve().parent
 
 
+def check_original(package, *, source_only=False):
+    folder = mixes.READERS / "baseline_checks"
+    pins = json.loads((folder / "proofs.json").read_bytes())
+    args = (["source-tree", package, pins["tree"]] if source_only else
+            ["source", package, folder / "syntax.json", pins["tree"], pins["core"]])
+    mixes.arm.run_checker("reconciliation/baseline_checks", args, ())
+
+
 def prepare(base, out, mutants=None):
     mixes.check_inputs(base, mixes.rebuilt_fixture(base))
-    import source
     package = base / "package"
-    source.check(package)
+    check_original(package)
     materialize(package, base, out, mutants)
 
 

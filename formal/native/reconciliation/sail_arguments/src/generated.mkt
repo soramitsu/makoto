@@ -1,0 +1,220 @@
+use std::byte_fields::split_ranges;
+use std::byte_pattern::search;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::copy;
+use std::decimal::canonical_u64;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::words;
+use std::bytes::starts_with;
+use std::bytes::occurrences;
+use std::byte_pattern::match_at;
+use std::byte_pattern::all;
+use std::byte_writer::Writer;
+use std::json_object::Index;
+use std::json_object::get;
+use std::source_text::find_last;
+use dispatch::Flow;
+
+fn word(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || (c >= 48 && c <= 57)
+}
+
+// A width or shift written 024 means octal in C. Reject ambiguous
+// decimal literals anywhere in the clause before projecting its fields.
+fn octal(text: &[u8]) -> Option<()> uses alloc {
+    let runs = all(&text,b"0@d@")?;
+    for i in 0usize..runs.len() {
+        if i >= runs.len() { return None; }
+        let a = runs[i].start;
+        let b = runs[i].end;
+        if a >= b || b > text.len() { return None; }
+        if (a == 0 || !word(text[a-1])) && (b == text.len() || !word(text[b])) { return None; }
+    }
+    Some(())
+}
+
+fn cleanup(before: &[u8], after: &[u8], flow: &Flow, exceptional: bool) -> Option<()> uses alloc {
+    let mut expected = writer();
+    let start = words(&before)?;
+    let block = std::bytes::concat(b"{ ",&flow.output)?;
+    if equal(&start,&block) {
+        put(&mut expected,b"if (have_exception) { KILL(ztuple_z8z5izCz0z5bv32z9)(&zmergez3var); goto ");
+        put(&mut expected,&flow.exception);
+        put(&mut expected,b"; } } ");
+    } else if !equal(&start,&flow.output) { return None; }
+    if exceptional { put(&mut expected,b"} "); }
+    put(&mut expected,b"goto ");
+    put(&mut expected,&flow.finish);
+    put(&mut expected,b"; }");
+    let want = finish(expected)?;
+    let tail = words(&after)?;
+    if !equal(&tail,&want) { return None; }
+    Some(())
+}
+
+fn check_exception(text: &[u8], dest: &[u8], args: &[u8]) -> Option<usize> uses alloc {
+    let end = find_last(&text,b"} else {");
+    if end >= text.len() || text.len()-end < 8 { return None; }
+    let jumps = all(&text[0..end],b"goto @w@;")?;
+    if jumps.len() != 1 || jumps[0].captures.len() != 1 ||
+       !equal(&jumps[0].captures[0],&dest) ||
+       occurrences(&text[0..end],b"zError_ConstrainedUnpredictable(") != 1 { return None; }
+    if args.len() > 0 {
+        let keys = split_ranges(&args,b", ")?;
+        for i in 0usize..keys.len() {
+            if i >= keys.len() { return None; }
+            let a = keys[i].start;
+            let b = keys[i].end;
+            if a >= b || b > args.len() ||
+                std::byte_fields::contains_identifier(&text[0..end],&args[a..b]) { return None; }
+        }
+    }
+    Some(end+8)
+}
+
+fn bindings(raw: &[u8], opcode: &[u8], args: &[u8], tail: &[u8], flow: &Flow,
+            exceptional: bool) -> Option<Vec<u8>> uses alloc {
+    let init = match_at(&raw,b"@s@unit zgsz@d@;@s@zgsz@d@ = UNIT;@s@}@s@",0)?;
+    if init.captures.len() != 2 || !equal(&init.captures[0],&init.captures[1]) { return None; }
+    let mut at = init.end;
+    let mut names = pool();
+    let mut params: Vec<[u64;2]> = vec_new();
+    while at < raw.len() decreases raw.len()-at {
+        if !starts_with(&raw[at..raw.len()],b"uint64_t ") { break; }
+        let decl = match_at(&raw,b"uint64_t @w@;@s@",at)?;
+        let assignment = match_at(&raw,b"@w@ = (safe_rshift(UINT64_MAX, 64 - @d@) & (@w@ >> INT64_C(@d@)));@s@",decl.end)?;
+        if decl.captures.len() != 1 || assignment.captures.len() != 4 ||
+           !equal(&decl.captures[0],&assignment.captures[0]) ||
+           !starts_with(&decl.captures[0],b"z") || equal(&decl.captures[0],&opcode) ||
+           !equal(&assignment.captures[2],&opcode) { return None; }
+        let id = intern(&mut names,&decl.captures[0])?;
+        let width = canonical_u64(&assignment.captures[1])?;
+        let shift = canonical_u64(&assignment.captures[3])?;
+        if id != params.len() || width == 0 || width > 32 || shift > 32-width { return None; }
+        let ok = vec_try_reserve(&mut params,1);
+        if !ok { return None; }
+        vec_push(&mut params,[64-width,shift]);
+        at = assignment.end;
+    }
+    if at > raw.len() { return None; }
+    let body = copy(&raw[at..raw.len()])?;
+    let start = if exceptional { check_exception(&body,&flow.exception,&args)? } else { 0usize };
+    if start > body.len() { return None; }
+    cleanup(&body[start..body.len()],&tail,&flow,exceptional)?;
+    fields::arguments(&names,&params,&args)
+}
+
+struct Directory {
+    calls: Index,
+    excluded: [bool;1037],
+}
+
+fn directory(tables: &[u8]) -> Option<Directory> uses alloc {
+    let items = array_offsets(&tables,0)?;
+    if items.len() != 3 { return None; }
+    let calls = std::json_object::index(&tables,items[1])?;
+    let tags = array_offsets(&tables,items[2])?;
+    if tags.len() != 37 || calls.keys.len() != 1036 { return None; }
+    let mut excluded = [false;1037];
+    for i in 0usize..tags.len() {
+        if i >= tags.len() { return None; }
+        let tag = unsigned(&tables,tags[i])? as usize;
+        if tag == 0 || tag > 1036 || excluded[tag] { return None; }
+        excluded[tag] = true;
+    }
+    Some(Directory { calls:calls, excluded:excluded })
+}
+
+fn clause(note: &mut Writer, rows: &mut Writer, tests: &mut Writer, text: &[u8], flow: &Flow, successor: &[u8],
+          doc: &[u8], names: &Directory, group: &[u8]) -> Option<()> uses alloc {
+    if octal(&text) == None {
+        put(&mut note,b"octal C decoder literal");
+        return None;
+    }
+    let calls = all(&text,b"= zdecode_@w@(@*@);")?;
+    if calls.len() != 1 || calls[0].captures.len() != 2 { return None; }
+    let target = std::bytes::concat(b"zdecode_",&calls[0].captures[0])?;
+    let pos = get(&names.calls,&target)?;
+    let info = array_offsets(&doc,pos)?;
+    if info.len() != 2 { return None; }
+    let owner = string(&doc,info[0])?;
+    let tag = unsigned(&doc,info[1])?;
+    if !equal(&group,&owner) || tag == 0 || tag > 1036 { return None; }
+    let actual = copy(&calls[0].captures[1])?;
+    let args = if equal(&actual,b"UNIT") { copy(b"")? } else { copy(&actual)? };
+    let a = calls[0].start;
+    let b = calls[0].end;
+    if a >= b || b > text.len() || occurrences(&text[0..a],b"&zSEE, INT64_C(") != 1 { return None; }
+    let split = search(&text,b"CONVERT_OF(sail_int, mach_int)(&zSEE, INT64_C(@d@));",0)?;
+    if split.captures.len() != 1 || canonical_u64(&split.captures[0])? != tag || split.end > a { return None; }
+    let guard = match guards::read(&text[0..split.start],tag,&successor) {
+        Some(value) => value,
+        None => { put(&mut note,b"wrong C SEE comparison or skip"); return None; },
+    };
+    let fields = bindings(&text[split.end..a],&guard.opcode,&args,&text[b..text.len()],&flow,
+                          names.excluded[tag as usize])?;
+    put(&mut rows,b"[");
+    number(&mut rows,tag);
+    put(&mut rows,b",");
+    put(&mut rows,&fields);
+    put(&mut rows,b"]");
+    put(&mut tests,&guard.packet);
+    Some(())
+}
+
+fn parse(note: &mut Writer, text: &[u8], key: &[u8], tables: &[u8], current: bool) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(d) => d.len() > 0 && text.len() > 0, None => true, }
+{
+    if text.len() == 0 { return None; }
+    let names = directory(&tables)?;
+    let flow = dispatch::cases(&text,&key,current)?;
+    let mut rows = writer();
+    let mut tests = writer();
+    put(&mut rows,b"[[");
+    for i in 0usize..flow.rows.len() {
+        if i >= flow.rows.len() { return None; }
+        let row = flow.rows[i];
+        if row[0] >= row[1] || row[1] != row[2] || row[2] >= row[3] || row[3] > text.len() { return None; }
+        if i > 0 { put(&mut rows,b","); put(&mut tests,b","); }
+        clause(&mut note,&mut rows,&mut tests,&text[row[0]..row[1]],&flow,&text[row[2]..row[3]],&tables,&names,&key)?;
+    }
+    let guards = finish(tests)?;
+    put(&mut rows,b"],[");
+    put(&mut rows,&guards);
+    put(&mut rows,b"]]");
+    let data = finish(rows)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+pub fn group(text: &[u8], key: &[u8], tables: &[u8], current: bool) -> Option<Vec<u8>> {
+    let mut note = writer();
+    let result_rows = parse(&mut note,&text,&key,&tables,current);
+    result_rows
+}
+
+pub fn probe(text: &[u8], tables: &[u8], baseline: &[u8], binding: bool) -> Option<Vec<u8>> {
+    if text.len() == 0 { return None; }
+    let mut note = writer();
+    let read = parse(&mut note,&text,b"BranchExcSys",&tables,false);
+    match read {
+        Some(d) => {
+            if !binding || equal(&d,&baseline) { return None; }
+            copy(b"accepted different row")
+        },
+        None => {
+            let reason = finish(note)?;
+            if reason.len() == 0 { return copy(b"ValueError: invalid generated clause"); }
+            std::bytes::concat(b"ValueError: ",&reason)
+        },
+    }
+}

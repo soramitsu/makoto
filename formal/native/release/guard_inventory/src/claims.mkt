@@ -1,0 +1,305 @@
+// Join a checker's rows to the actual decoded transfer sites. A second
+// proof at one address must agree with the first on reachability.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_edit::set_member;
+use std::json_string::encode;
+
+struct Site {
+    pc: u64,
+    pos: usize,
+    state: u8,
+    evidence: Writer,
+}
+
+fn sites(graph: &[u8], index: usize) -> Option<Vec<Site>> uses alloc {
+    let rows = array_offsets(&graph,item(&graph,0,index))?;
+    let mut result_set: Vec<Site> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pos = rows[i];
+        let pc = unsigned(&graph,field(&graph,pos,b"pc"))?;
+        let room = vec_try_reserve(&mut result_set,1);
+        if !room { return None; }
+        vec_push(&mut result_set,Site {pc:pc,pos:pos,state:0,evidence:writer()});
+    }
+    Some(result_set)
+}
+
+fn address(d: &[u8], row: usize) -> Option<u64> {
+    let pc = field(&d,row,b"pc");
+    if pc < d.len() { return unsigned(&d,pc); }
+    unsigned(&d,field(&d,row,b"address"))
+}
+
+fn is_unreachable(d: &[u8], row: usize, column: &[u8]) -> Option<bool> uses alloc {
+    let p = field(&d,row,&column);
+    if p >= d.len() { return Some(false); }
+    let status = string(&d,p)?;
+    Some(starts_with(&status,b"unreachable"))
+}
+
+fn outcome(d: &[u8], row: usize) -> Option<u8> uses alloc {
+    if is_unreachable(&d,row,b"outcome")? || is_unreachable(&d,row,b"status")? ||
+       is_unreachable(&d,row,b"admitted")? { return Some(2); }
+    Some(1)
+}
+
+fn reference(out: &mut Writer, check: &[u8], key: &[u8], index: usize) -> Option<()> uses alloc {
+    let label = encode(&check)?;
+    let field_name = encode(&key)?;
+    put(&mut out,b"[");
+    put(&mut out,&label);
+    put(&mut out,b",");
+    put(&mut out,&field_name);
+    put(&mut out,b",");
+    number(&mut out,index as u64);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn attach(site: &mut Site, state: u8, family: &[u8], check: &[u8], key: &[u8], index: usize)
+    -> Option<()> uses alloc,io
+{
+    if site.state != 0 && site.state != state {
+        eprint_bytes(b"inconsistent reachability evidence\n");
+        return None;
+    }
+    let label = encode(&family)?;
+    if site.state == 0 { put(&mut site.evidence,b"["); }
+    else { put(&mut site.evidence,b","); }
+    site.state = state;
+    put(&mut site.evidence,b"{\"proof\":");
+    put(&mut site.evidence,&label);
+    put(&mut site.evidence,b",\"outcome\":");
+    if state == 1 { put(&mut site.evidence,b"\"domain proved\""); }
+    else if state == 2 { put(&mut site.evidence,b"\"unreachable on admitted domain\""); }
+    else if state == 3 { put(&mut site.evidence,b"\"guard mismatch\""); }
+    else { return None; }
+    put(&mut site.evidence,b",\"checker_record\":");
+    reference(&mut site.evidence,&check,&key,index)?;
+    put(&mut site.evidence,b"}");
+    Some(())
+}
+
+fn location(pc: u64) -> Option<()> uses alloc,io {
+    let mut digits: Vec<u8> = vec_new();
+    let ok = std::hex::append_u64(&mut digits,pc);
+    if !ok { return None; }
+    eprint_bytes(b" at 0x");
+    eprint_bytes(&digits);
+    eprint_bytes(b"\n");
+    Some(())
+}
+
+fn annotate(table: &mut Vec<Site>, graph: &[u8], pc: u64, caller: &[u8], callee: &[u8], target: u64,
+            state: u8, family: &[u8], check: &[u8], key: &[u8], index: usize) -> Option<()> uses alloc,io {
+    for i in 0usize..table.len() {
+        if i >= table.len() { return None; }
+        if table[i].pc != pc { continue; }
+        let pos = table[i].pos;
+        let parent = string(&graph,field(&graph,pos,b"caller"))?;
+        let child = string(&graph,field(&graph,pos,b"callee"))?;
+        let actual = unsigned(&graph,field(&graph,pos,b"target"))?;
+        if !equal(&caller,&parent) {
+            eprint_bytes(&family); eprint_bytes(b" disagrees on caller"); location(pc)?; return None;
+        }
+        if !equal(&callee,&child) {
+            eprint_bytes(&family); eprint_bytes(b" disagrees on callee"); location(pc)?; return None;
+        }
+        if target != actual {
+            eprint_bytes(&family); eprint_bytes(b" disagrees on target"); location(pc)?; return None;
+        }
+        return attach(&mut table[i],state,&family,&check,&key,index);
+    }
+    eprint_bytes(&family); eprint_bytes(b" refers to a missing transfer"); location(pc)?;
+    None
+}
+
+fn group(table: &mut Vec<Site>, graph: &[u8], d: &[u8], check: &[u8], key: &[u8], family: &[u8])
+    -> Option<()> uses alloc,io
+{
+    let section = field(&d,0,&check);
+    let rows = array_offsets(&d,field(&d,section,&key))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let pc = address(&d,row)?;
+        let caller = string(&d,field(&d,row,b"caller"))?;
+        let callee = string(&d,field(&d,row,b"callee"))?;
+        let target = unsigned(&d,field(&d,row,b"target"))?;
+        let state = outcome(&d,row)?;
+        annotate(&mut table,&graph,pc,&caller,&callee,target,state,&family,&check,&key,i)?;
+    }
+    Some(())
+}
+
+fn lookup(d: &[u8], rows: &[usize], pc: u64) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if unsigned(&d,item(&d,rows[i],0))? == pc {
+            return string(&d,item(&d,rows[i],1));
+        }
+    }
+    None
+}
+
+fn crc_sites(table: &mut Vec<Site>, graph: &[u8], names: &[usize], d: &[u8]) -> Option<()> uses alloc,io {
+    let crc = field(&d,0,b"crc");
+    let rows = array_offsets(&d,field(&d,crc,b"sites"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let pc = address(&d,row)?;
+        let suffix = string(&d,field(&d,row,b"caller"))?;
+        let caller = std::bytes::concat(b"frame::",&suffix)?;
+        let target = unsigned(&d,field(&d,crc,b"target"))?;
+        let callee = lookup(&graph,&names,target)?;
+        let effect = string(&d,field(&d,row,b"effect"))?;
+        let state = if equal(&effect,b"unreachable on closed path") { 2u8 } else { 1u8 };
+        annotate(&mut table,&graph,pc,&caller,&callee,target,state,b"CRC64 source and destination",b"crc",b"sites",i)?;
+    }
+    Some(())
+}
+
+fn failure_sites(table: &mut Vec<Site>, graph: &[u8], names: &[usize], labels: &[u8], d: &[u8])
+    -> Option<()> uses alloc,io
+{
+    let guards = field(&d,0,b"guards");
+    let rows = array_offsets(&d,field(&d,guards,b"sites"))?;
+    let symbols = array_offsets(&labels,field(&labels,0,b"symbols"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let pc = unsigned(&d,field(&d,row,b"failure"))?;
+        let start = unsigned(&d,field(&d,row,b"start"))?;
+        let observed = lookup(&labels,&symbols,start)?;
+        let symbol = string(&d,field(&d,row,b"symbol"))?;
+        if !equal(&symbol,&observed) { eprint_bytes(b"guard evidence names another symbol\n"); return None; }
+        let caller = lookup(&graph,&names,start)?;
+        let target = unsigned(&d,field(&d,guards,b"failure_stub"))?;
+        annotate(&mut table,&graph,pc,&caller,b"___stack_chk_fail",target,3,
+                 b"stack canary comparison and Darwin failure exit",b"guards",b"sites",i)?;
+    }
+    Some(())
+}
+
+fn probe_rows(graph: &[u8], names: &[usize], d: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let pcs = array_offsets(&graph,item(&graph,0,3))?;
+    let rows = array_offsets(&d,field(&d,field(&d,0,b"probes"),b"sites"))?;
+    if pcs.len() != rows.len() { eprint_bytes(b"incomplete Darwin stack probe evidence\n"); return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let pc = unsigned(&d,field(&d,row,b"pc"))?;
+        let mut present = false;
+        for j in 0usize..pcs.len() {
+            if j >= pcs.len() { return None; }
+            if unsigned(&graph,pcs[j])? == pc { present = true; }
+        }
+        for j in 0usize..i {
+            if j >= rows.len() { return None; }
+            if unsigned(&d,field(&d,rows[j],b"pc"))? == pc { present = false; }
+        }
+        if !present { eprint_bytes(b"incomplete Darwin stack probe evidence\n"); return None; }
+        let mut start = 0u64;
+        for j in 0usize..names.len() {
+            if j >= names.len() { return None; }
+            let entry = unsigned(&graph,item(&graph,names[j],0))?;
+            if entry <= pc && entry >= start { start = entry; }
+        }
+        if unsigned(&d,field(&d,row,b"caller_start"))? != start ||
+           !is_value(&d,field(&d,row,b"target"),b"\"___chkstk_darwin\"") {
+            eprint_bytes(b"wrong Darwin stack probe binding\n");
+            return None;
+        }
+        let caller = lookup(&graph,&names,start)?;
+        let spelling = encode(&caller)?;
+        let actual = encoded(&d,row)?;
+        let bound = set_member(&actual,0,b"caller",&spelling)?;
+        let mut record = writer();
+        reference(&mut record,b"probes",b"sites",i)?;
+        let key = finish(record)?;
+        let complete = set_member(&bound,0,b"checker_record",&key)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&complete);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn assembled(site: &mut Site, graph: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if site.state == 0 {
+        let caller = string(&graph,field(&graph,site.pos,b"caller"))?;
+        let callee = string(&graph,field(&graph,site.pos,b"callee"))?;
+        eprint_bytes(b"no call-site proof for ");
+        eprint_bytes(&caller);
+        eprint_bytes(b" -> ");
+        eprint_bytes(&callee);
+        location(site.pc)?;
+        return None;
+    }
+    put(&mut site.evidence,b"]");
+    let entries = take(&mut site.evidence)?;
+    let body = encoded(&graph,site.pos)?;
+    set_member(&body,0,b"evidence",&entries)
+}
+
+fn publish(table: &mut Vec<Site>, graph: &[u8], out: &mut Writer) -> Option<()> uses alloc,io {
+    put(&mut out,b"[");
+    for i in 0usize..table.len() {
+        if i >= table.len() { return None; }
+        let record = assembled(&mut table[i],&graph)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&record);
+    }
+    put(&mut out,b"],");
+    Some(())
+}
+
+pub fn collect(graph: &[u8], labels: &[u8], d: &[u8]) -> Option<Vec<u8>> {
+    if graph.len() == 0 || labels.len() == 0 || d.len() == 0 { return None; }
+    let names = array_offsets(&graph,item(&graph,0,0))?;
+    let mut calls = sites(&graph,1)?;
+    let mut imports = sites(&graph,2)?;
+    group(&mut calls,&graph,&d,b"readers",b"sites",b"reader ABI and span")?;
+    group(&mut calls,&graph,&d,b"fixtures",b"sites",b"closed fixture ABI and loans")?;
+    group(&mut calls,&graph,&d,b"frame_fixtures",b"sites",b"closed frame fixture loans")?;
+    group(&mut calls,&graph,&d,b"sha",b"sites",b"SHA state and block loans")?;
+    group(&mut calls,&graph,&d,b"sha_final",b"sites",b"SHA digest and finalize loans")?;
+    group(&mut calls,&graph,&d,b"forward",b"sites",b"writer descriptor forwarding")?;
+    group(&mut calls,&graph,&d,b"frame",b"sites",b"public frame loans")?;
+    group(&mut calls,&graph,&d,b"literal",b"sites",b"literal length and cache loans")?;
+    group(&mut calls,&graph,&d,b"text",b"internal_sites",b"text and UTF-8 spans")?;
+    group(&mut calls,&graph,&d,b"text_fixtures",b"sites",b"closed text validation and private storage")?;
+    group(&mut imports,&graph,&d,b"frame",b"memory_imports",b"public frame memory operands")?;
+    group(&mut imports,&graph,&d,b"literal",b"memory_imports",b"private literal copy operands")?;
+    group(&mut imports,&graph,&d,b"text",b"memory_sites",b"text and UTF-8 memory operands")?;
+    group(&mut imports,&graph,&d,b"text_fixtures",b"memory_sites",b"closed text fixture copy")?;
+    group(&mut imports,&graph,&d,b"memory",b"sites",b"payload, text and SHA memory operands")?;
+    crc_sites(&mut calls,&graph,&names,&d)?;
+    failure_sites(&mut imports,&graph,&names,&labels,&d)?;
+    let probes = probe_rows(&graph,&names,&d)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    publish(&mut calls,&graph,&mut out)?;
+    publish(&mut imports,&graph,&mut out)?;
+    put(&mut out,&probes);
+    put(&mut out,b"]");
+    finish(out)
+}

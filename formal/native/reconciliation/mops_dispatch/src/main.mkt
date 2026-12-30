@@ -1,0 +1,76 @@
+mod clauses;
+mod checks;
+mod routes;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_object::checked;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn names() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[\"zPhysMemTagWrite\"");
+    for i in 0usize..11 {
+        if i == 5 || i == 8 { continue; }
+        let name = checks::symbol(i)?;
+        put(&mut out,b",\"");
+        put(&mut out,&name);
+        put(&mut out,b"\"");
+    }
+    for k in 0usize..4 {
+        let name = checks::target(k)?;
+        put(&mut out,b",\"");
+        put(&mut out,&name);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]\n");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn document(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let data = read_argument(i,4194304)?;
+    checked(&data)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"names") { return names(); }
+    if equal(&mode,b"choices") {
+        let mem = read_argument(2,12582912)?;
+        let stubs = read_argument(3,12582912)?;
+        let helpers = document(4)?;
+        let model = read_argument(5,268435456)?;
+        return checks::assumptions(&mem,&stubs,&helpers,&model);
+    }
+    if equal(&mode,b"labels") {
+        let src = read_argument(2,12582912)?;
+        let rows = document(3)?;
+        let sites = document(4)?;
+        let code = document(5)?;
+        return clauses::labels(&src,&rows,&sites,&code);
+    }
+    if equal(&mode,b"function") {
+        let name = path_argument(2)?;
+        let src = read_argument(3,12582912)?;
+        return checks::body(&src,&name);
+    }
+    if equal(&mode,b"paths") {
+        let root = document(2)?;
+        let rows = document(3)?;
+        let selectors = document(4)?;
+        let ops = document(5)?;
+        return routes::paths(&root,&rows,&selectors,&ops);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid MOPS dispatch or setup assumption\n"); 1 },
+    }
+}

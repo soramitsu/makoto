@@ -1,8 +1,8 @@
 # Scalar and helper trials
 
 The [scalar audit](../scalar-trials.md) invokes `operand_proofs.py --run-trials`.
-The [helper audit](../execution-helpers.md) uses the same package with
-the matched helper projection. Both use a Kamotsu built from this checkout.
+The [helper audit](../execution-helpers.md) and [carry audit](../execution-carry.md)
+use this package with their matched projections. Use Kamotsu built from this checkout.
 The host reads the pinned inputs, runs a trusted object for fresh trials
 and compares the report with its archive pin.
 
@@ -20,6 +20,11 @@ and compares the report with its archive pin.
   including constants, inverted input bits and the reserved case.
   It uses the declared constructor order for enumerations. The output
   contains the 34,353 expected little-endian helper observations.
+* `carry` checks both 32-bit results and both carry wires at each
+  selector in the four helper and carry-in banks. It rejects unequal
+  tuples, incorrect bank order and wires outside the low seven bits.
+  For every 12-bit immediate it writes the A32 result and flag followed
+  by the Thumb result and flag, all as little-endian 64-bit words.
 
 Run these checks from the repository root with jq and shasum. A checker
 binary can be passed as the only argument. The second command also
@@ -30,10 +35,11 @@ sh formal/native/reconciliation/operand_trials/test.sh
 TRIAL_CHECK_LEAN=1 sh formal/native/reconciliation/operand_trials/test.sh
 ```
 
-The portable checks compare both C sources, both observation buffers,
+The portable checks compare both C sources, all three observation buffers,
 the scalar answer tables and the complete proof source against the
 earlier independent generators. They reject 17 observation edits and
-25 changes to declarations, features, sources and projected helper data.
+25 changes to declarations, features, sources and projected helper data,
+and six additional changes to the 16,384 carry pairs.
 The model and helper projection are synthetic. The tests do not link the
 archived Arm object. The optional Lean run checks the 61 declarations
 in the five scalar modules.

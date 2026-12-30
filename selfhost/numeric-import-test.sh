@@ -43,7 +43,7 @@ fn main() {
     assert median_rank95(100) == 40;
 }
 EOF
-run 2 23
+run 2 29
 grep -q '^#file __std_binary64$' "$tmp/input"
 cat > "$tmp/src/main.mkt" <<'EOF'
 use std::bigint::pow;
@@ -66,4 +66,4 @@ fn main() {
 EOF
 run 1 73
 grep -q '^#proof __std_uint$' "$tmp/input"
-echo 'Statistics, big integer, U256 imports and 111 checked examples passed.'
+echo 'Statistics, big integer, U256 imports and 117 checked examples passed.'

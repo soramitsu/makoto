@@ -1,0 +1,140 @@
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::item;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::byte_fields::contains_word;
+
+fn scalar(out: &mut Writer, d: &[u8], at: usize, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let args = array_offsets(&d,at)?;
+    if args.len() == 0 { return None; }
+    let tag = string(&d,args[0])?;
+    if args.len() == 1 {
+        if !contains_word(b"x y valid from32 width currentEL targetEL",&tag) { return None; }
+        put(&mut out,b".");
+        put(&mut out,&tag);
+        return Some(());
+    }
+    put(&mut out,b"(.");
+    put(&mut out,&tag);
+    if args.len() == 2 && equal(&tag,b"lit") {
+        put(&mut out,b" ");
+        number(&mut out,unsigned(&d,args[1])?);
+    } else {
+        if equal(&tag,b"choose") {
+            if args.len() != 4 { return None; }
+        } else if args.len() != 3 || !contains_word(b"plus minus trunc lt gt lteq eq",&tag) {
+            return None;
+        }
+        for i in 1usize..args.len() {
+            if i >= args.len() { return None; }
+            put(&mut out,b" ");
+            scalar(&mut out,&d,args[i],fuel-1)?;
+        }
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+fn classifier(out: &mut Writer, d: &[u8], symbol: &[u8], source: &[u8], a64: bool)
+    -> Option<()> uses alloc
+{
+    if symbol.len() == 0 { return None; }
+    let position = field(&d,field(&d,0,&symbol),&source);
+    if count(&d,position)? != 2 { return None; }
+    let rules = array_offsets(&d,item(&d,position,0))?;
+    let adjustments = array_offsets(&d,item(&d,position,1))?;
+    if a64 && (rules.len() != 39 || adjustments.len() != 2) { return None; }
+    if !a64 && (rules.len() != 22 || adjustments.len() != 1) { return None; }
+    put(&mut out,b"\ndef Live.");
+    put(&mut out,&source);
+    put(&mut out,&symbol[1..symbol.len()]);
+    put(&mut out,b" : Live.Classifier where\n  rules := [\n");
+    for i in 0usize..rules.len() {
+        if i >= rules.len() { return None; }
+        let row = array_offsets(&d,rules[i])?;
+        if row.len() != 4 { return None; }
+        let origin = string(&d,row[3])?;
+        if !contains_word(b"either a32 a64",&origin) { return None; }
+        if i > 0 { put(&mut out,b",\n"); }
+        put(&mut out,b"    ⟨");
+        number(&mut out,unsigned(&d,row[0])?);
+        put(&mut out,b", ");
+        number(&mut out,unsigned(&d,row[1])?);
+        if boolean(&d,row[2])? { put(&mut out,b", true, ."); }
+        else { put(&mut out,b", false, ."); }
+        put(&mut out,&origin);
+        put(&mut out,b"⟩");
+    }
+    put(&mut out,b"]\n  adjustments := [\n");
+    for i in 0usize..adjustments.len() {
+        if i >= adjustments.len() { return None; }
+        if i > 0 { put(&mut out,b",\n"); }
+        put(&mut out,b"    ");
+        scalar(&mut out,&d,adjustments[i],64)?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn lean(d: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    classifier(&mut out,&d,b"zAArch32_ExceptionClass",b"sail",false)?;
+    put(&mut out,b"\n");
+    classifier(&mut out,&d,b"zAArch32_ExceptionClass",b"c",false)?;
+    put(&mut out,b"\n");
+    classifier(&mut out,&d,b"zAArch64_ExceptionClass",b"sail",true)?;
+    put(&mut out,b"\n");
+    classifier(&mut out,&d,b"zAArch64_ExceptionClass",b"c",true)?;
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn edit(out: &mut Writer, label: &[u8], text: &[u8], a64: bool,
+        pattern: &[u8], replacement: &[u8], length: usize) -> Option<()> uses alloc {
+    let hit = std::byte_pattern::search(&text,&pattern,0)?;
+    if hit.start >= hit.end || length > hit.end-hit.start { return None; }
+    let end = if length == 0 { hit.end } else { hit.start+length };
+    let changed = std::source_text::replace_span(&text,hit.start,end,&replacement)?;
+    if equal(&text,&changed) { return None; }
+    let value = std::json_string::encode(&changed)?;
+    if !equal(&label,b"class selector") { put(&mut out,b","); }
+    put(&mut out,b"[\"");
+    put(&mut out,&label);
+    if a64 { put(&mut out,b"\",\"zAArch64_ExceptionClass\","); }
+    else { put(&mut out,b"\",\"zAArch32_ExceptionClass\","); }
+    put(&mut out,&value);
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn edits(a32: &[u8], a64: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    edit(&mut out,b"class selector",&a32,false,
+         b"zException_SupervisorCall !=",b"zException_HypervisorCall !=",0)?;
+    edit(&mut out,b"class number",&a64,true,b"INT64_C(17)",b"INT64_C(18)",0)?;
+    edit(&mut out,b"origin assertion",&a64,true,b"not(zfrom_32)",b"zfrom_32",0)?;
+    edit(&mut out,b"class join",&a32,false,b"goto finish_match_@d@;",b"",0)?;
+    edit(&mut out,b"EL2 comparison",&a32,false,b" == zEL2",b" == zPSTATE.zEL",0)?;
+    edit(&mut out,b"target EL",&a64,true,b"(ztarget_el == ",b"(zPSTATE.zEL == ",0)?;
+    edit(&mut out,b"class adjustment",&a64,true,b"INT64_C(4));@s@add_int",b"INT64_C(3)",10)?;
+    edit(&mut out,b"class fallback",&a64,true,b"zUnreachable(UNIT)",b"UNIT",0)?;
+    edit(&mut out,b"class return",&a32,false,b"->ztup0), zghz3@d@",b"->ztup0), zSEE",0)?;
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 3 { return None; }
+    Some(data)
+}

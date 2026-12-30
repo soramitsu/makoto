@@ -7,7 +7,7 @@ exception tree, both forms of negative guard and 3,939 numbered
 handlers. The fixture compares the resulting bytes with independent
 reference hashes and changes individual clauses, routes and tags.
 
-The [packet reader](../dispatch_c.py) authenticates the complete input
+The [packet reader](../dispatch_audit.py) authenticates the complete input
 order with [the Sail preflight](../sail-preflight.md) and passes the
 file names and bytes to Makoto. The independent C reader sees only the
 generated translation unit. [The callee audit](../dispatch_formals/README.md)

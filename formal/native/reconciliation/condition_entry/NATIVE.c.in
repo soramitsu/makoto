@@ -1,0 +1,37 @@
+
+static unsigned flags(void) {
+  return 8*zPSTATE.zN + 4*zPSTATE.zZ + 2*zPSTATE.zC + zPSTATE.zV;
+}
+static void record(unsigned x) {
+  if (x > 255 || putchar(x) == EOF) exit(4);
+}
+
+int main(void) {
+  model_init();
+  z__InitSystem(UNIT);
+  if (have_exception) return 12;
+  for (unsigned f = 0; f < 16; ++f) {
+    zPSTATE.zN = f >> 3; zPSTATE.zZ = f >> 2 & 1;
+    zPSTATE.zC = f >> 1 & 1; zPSTATE.zV = f & 1;
+    for (unsigned d = 0; d < 16; ++d) {
+      z__currentCond = d;
+      unsigned current = zAArch32_CurrentCond(UNIT);
+      unsigned predicate = zConditionHolds(d);
+      unsigned pass = zConditionPassed(UNIT);
+      if (have_exception || flags() != f || z__currentCond != d) return 13;
+      record(current); record(predicate); record(pass);
+      if (pass) continue;
+      uint64_t pc = z_PC, x = zR0, y = zR1;
+      unsigned taken = z__BranchTaken;
+#define CHECK_SKIP(expr) do { \
+  unit status = (expr); \
+  if (status != UNIT || have_exception || flags() != f || z__currentCond != d || \
+      z_PC != pc || zR0 != x || zR1 != y || z__BranchTaken != taken) return 17; \
+  record(flags()); record(z__currentCond); \
+} while(0)
+      CALLS
+    }
+  }
+  model_fini();
+  return 0;
+}

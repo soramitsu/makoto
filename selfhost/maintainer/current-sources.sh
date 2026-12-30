@@ -11,9 +11,11 @@ clones=$(CDPATH='' cd "$1" && pwd -P)
 out=$2
 mode=${3:-current}
 locale=${4:-external}
+edition=${5:-original}
 case $mode in current|--ports) ;; *) exit 2 ;; esac
 case $locale in external|--local-locale) ;; *) exit 2 ;; esac
-[ "$#" -le 4 ] || exit 2
+case $edition in original|--local-x25519) ;; *) exit 2 ;; esac
+[ "$#" -le 5 ] || exit 2
 mkdir "$out"
 out=$(CDPATH='' cd "$out" && pwd -P)
 libs=$out/makoto/libraries
@@ -90,6 +92,23 @@ if [ "$locale" = --local-locale ]; then
     cmp "$out/locale.input" "$out/resolved"
 fi
 
+# The pinned X25519 client declares language 0.1 but now imports a 0.2
+# library. Keep both original refusals visible. The optional fixture
+# changes only the toolchain declaration in this private export.
+if [ "$edition" = --local-x25519 ]; then
+    client=$libs/x25519_dalek
+    "$pkg" verify-tree "$client" d9d572f8021ac0bec26c6b8f01f838928ebf75a08597fa4d8b2ae9836c5f8098 > /dev/null
+    for name in x25519_dalek iroha_p2p; do
+        code=0
+        "$pkg" lock "$libs/$name" > "$out/$name.unavailable" 2> "$out/$name.refusal" || code=$?
+        [ "$code" = 1 ] && [ ! -s "$out/$name.unavailable" ] || exit 1
+    done
+    cp "$client/Kamotsu.toml" "$out/original-x25519.toml"
+    sed 's/^makoto = "0\.1\.0"$/makoto = "0.2.0"/' "$out/original-x25519.toml" > "$client/Kamotsu.toml"
+    "$pkg" verify-tree "$client" 02750d03cce39403230d51d75136f94d57a1a8ce020dc2c4a7766a33a0755cfc > /dev/null
+    echo 'Rejected both original X25519 edges and staged the local 0.2 manifest.'
+fi
+
 count=0
 for dir in "$libs"/* "$std"/*; do
     name=${dir##*/}
@@ -107,6 +126,14 @@ for dir in "$libs"/* "$std"/*; do
     printf '%s\t%s\n' "$name" "$(cat "$pin")" >> "$out/resolved.tsv"
     count=$((count+1))
 done
+if [ "$edition" = --local-x25519 ]; then
+    peer=4cc461290e47e2888149eae914b1302adc71537dd8e59621e07157b7f89dc771
+    if [ "$mode" = --ports ]; then
+        peer=34d7a71c6b2e8781e4f8c067d07388bbd8af2af8feb3cac6ef904ac13795cc4a
+    fi
+    [ "$(cat "$out/locks/x25519_dalek")" = "makoto-seed/1 sha256:a7d38319529e59306117b240a508e7f3a4df21fcc9c9740bd067020fa745d0b0" ]
+    [ "$(cat "$out/locks/iroha_p2p")" = "makoto-seed/1 sha256:$peer" ]
+fi
 if [ "$locale" = --local-locale ]; then
     [ "$count" = 113 ]
     grep -qx 'makoto-seed/1 sha256:7aa36541776ab6ee1ab175e75c68bbb572b9f3be67f90a84cb80ebc482558fb6' "$out/locks/serde_urlencoded"

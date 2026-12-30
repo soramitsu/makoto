@@ -1,0 +1,243 @@
+// The C log carries absolute execution indices. Use a distinct memory
+// generation per chain, and a distinct phase for each call in the chain.
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_pool::pool;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::parse_u64;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_members::add_unsigned;
+
+struct Access {
+    index: u64,
+    write: bool,
+    address: u64,
+    id: usize,
+    value: u64,
+}
+
+struct Memory {
+    addresses: Pool,
+    initial: Vec<u64>,
+    cells: Vec<Access>,
+}
+
+struct Counters {
+    reads: u64,
+    writes: u64,
+    nonzero: u64,
+    forwarded: u64,
+    changed: u64,
+    pairs: u64,
+}
+
+fn address(m: &mut Memory, n: u64) -> Option<usize> uses alloc {
+    let mut key = [0u8;8];
+    let ok = std::little_endian::store64(&mut key,0,n);
+    if !ok { return None; }
+    let id = intern(&mut m.addresses,&key)?;
+    if id == m.initial.len() {
+        let room = vec_try_reserve(&mut m.initial,1);
+        if !room { return None; }
+        vec_push(&mut m.initial,0u64);
+    }
+    Some(id)
+}
+
+fn cell(m: &mut Memory, row: &[u8], last: u64) -> Option<u64> uses alloc {
+    let index = word(&row,0)?;
+    let op = word(&row,index.next)?;
+    let p = word(&row,op.next)?;
+    let v = word(&row,p.next)?;
+    match word(&row,v.next) { Some(_) => { return None; }, None => {}, }
+    if index.start >= index.end || index.end > row.len() ||
+       op.start >= op.end || op.end > row.len() || op.end-op.start != 1 ||
+       p.start >= p.end || p.end > row.len() || v.start >= v.end || v.end > row.len() { return None; }
+    let n = parse_u64(&row[index.start..index.end])?;
+    let key = parse_u64(&row[p.start..p.end])?;
+    let byte = parse_u64(&row[v.start..v.end])?;
+    let write = row[op.start] == 87;
+    if n < last || (!write && row[op.start] != 82) || byte > 255 { return None; }
+    let id = address(&mut m,key)?;
+    let ok = vec_try_reserve(&mut m.cells,1);
+    if !ok { return None; }
+    vec_push(&mut m.cells,Access {index:n,write:write,address:key,id:id,value:byte});
+    Some(n)
+}
+
+fn parse(plan: &[u8], raw: &[u8]) -> Option<Memory> uses alloc {
+    let mut m = Memory {addresses:pool(),initial:vec_new(),cells:vec_new()};
+    let image = array_offsets(&plan,item(&plan,0,1))?;
+    for i in 0usize..image.len() {
+        if i >= image.len() { return None; }
+        let pair = array_offsets(&plan,image[i])?;
+        if pair.len() != 2 { return None; }
+        let p = unsigned(&plan,pair[0])?;
+        let byte = unsigned(&plan,pair[1])?;
+        let id = address(&mut m,p)?;
+        if id != i || id >= m.initial.len() || byte > 255 { return None; }
+        m.initial[id] = byte;
+    }
+    let mut last = 0u64;
+    let mut pos = 0usize;
+    while pos < raw.len()
+        decreases raw.len()-pos
+    {
+        let span = line(&raw,pos)?;
+        if span.next <= pos || span.end <= pos || span.end > raw.len() { return None; }
+        last = cell(&mut m,&raw[pos..span.end],last)?;
+        pos = span.next;
+    }
+    Some(m)
+}
+
+fn events(out: &mut Writer, cells: &[Access], count: usize) -> Option<()> uses alloc {
+    let mut next = 0usize;
+    put(&mut out,b"[");
+    for i in 0usize..count {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        let mut first = true;
+        while next < cells.len() && cells[next].index == i as u64
+            decreases cells.len()-next
+        {
+            if !first { put(&mut out,b","); }
+            if cells[next].write { put(&mut out,b"[\"W\","); } else { put(&mut out,b"[\"R\","); }
+            number(&mut out,cells[next].address);
+            put(&mut out,b",");
+            number(&mut out,cells[next].value);
+            put(&mut out,b"]");
+            first = false;
+            next += 1;
+        }
+        put(&mut out,b"]");
+    }
+    if next != cells.len() { return None; }
+    put(&mut out,b"]\n");
+    Some(())
+}
+
+struct State {
+    // A writer records its chain origin, phase and byte.
+    writers: Vec<[u64;3]>,
+    ordinal: usize,
+    next: usize,
+    carried: bool,
+    totals: Counters,
+}
+
+fn state(n: usize) -> Option<State> uses alloc {
+    let mut writers: Vec<[u64;3]> = vec_new();
+    for i in 0usize..n {
+        let ok = vec_try_reserve(&mut writers,1);
+        if !ok { return None; }
+        vec_push(&mut writers,[0u64;3]);
+    }
+    let counts = Counters { reads:0,writes:0,nonzero:0,forwarded:0,changed:0,pairs:0 };
+    Some(State { writers:writers,ordinal:0,next:0,carried:false,totals:counts })
+}
+
+// False denotes precisely a stale read. An invalid row or an unobserved
+// pair remains a separate failure and cannot satisfy a negative control.
+fn step(s: &mut State, m: &Memory, origin: u64, phase: usize, omit: bool) -> Option<bool> {
+    while s.next < m.cells.len() && m.cells[s.next].index == s.ordinal as u64
+        decreases m.cells.len()-s.next
+    {
+        let at = s.next;
+        let id = m.cells[at].id;
+        let byte = m.cells[at].value;
+        if id >= s.writers.len() || id >= m.initial.len() { return None; }
+        s.next += 1;
+        if m.cells[at].write {
+            if s.totals.writes >= 67108864 { return None; }
+            s.totals.writes += 1;
+            s.writers[id] = [origin,phase as u64,byte];
+            continue;
+        }
+        let base = if omit { 0u64 } else { m.initial[id] };
+        let prior = s.writers[id];
+        let written = prior[0] == origin;
+        let expected = if written { prior[2] } else { base };
+        if byte != expected { return Some(false); }
+        if s.totals.reads >= 67108864 || s.totals.nonzero >= 67108864 ||
+           s.totals.forwarded >= 67108864 || s.totals.changed >= 67108864 { return None; }
+        s.totals.reads += 1;
+        if byte != 0 { s.totals.nonzero += 1; }
+        if written && prior[1] < phase as u64 {
+            s.totals.forwarded += 1;
+            if byte != base {
+                s.totals.changed += 1;
+                s.carried = true;
+            }
+        }
+    }
+    if s.ordinal >= 67108864 { return None; }
+    s.ordinal += 1;
+    Some(true)
+}
+
+fn simulate(s: &mut State, plan: &[u8], m: &Memory, omit: bool, reset: bool) -> Option<bool> uses alloc {
+    let schedule = array_offsets(&plan,item(&plan,0,0))?;
+    for i in 0usize..schedule.len() {
+        if i >= schedule.len() || s.ordinal >= 67108864 { return None; }
+        let chain = array_offsets(&plan,schedule[i])?;
+        if chain.len() == 0 || chain.len() > 2 { return None; }
+        s.carried = false;
+        let origin = (s.ordinal+1) as u64;
+        for j in 0usize..chain.len() {
+            if s.ordinal >= 67108864 { return None; }
+            let start = if reset { (s.ordinal+1) as u64 } else { origin };
+            let ok = step(&mut s,&m,start,j,omit)?;
+            if !ok { return Some(false); }
+        }
+        if chain.len() > 1 && !reset {
+            if !s.carried || s.totals.pairs >= 67108864 { return None; }
+            s.totals.pairs += 1;
+        }
+    }
+    if s.next != m.cells.len() { return None; }
+    Some(true)
+}
+
+fn stats(c: &Counters) -> Option<Vec<u8>> uses alloc {
+    let mut values: Vec<u8> = vec_new();
+    if c.reads > 0 {
+        add_unsigned(&mut values,b"R",c.reads)?;
+        add_unsigned(&mut values,b"nonzero",c.nonzero)?;
+    }
+    if c.writes > 0 { add_unsigned(&mut values,b"W",c.writes)?; }
+    if c.forwarded > 0 { add_unsigned(&mut values,b"forwarded",c.forwarded)?; }
+    if c.changed > 0 { add_unsigned(&mut values,b"changed",c.changed)?; }
+    if c.pairs > 0 { add_unsigned(&mut values,b"observing_pairs",c.pairs)?; }
+    std::json_members::object(&values)
+}
+
+pub fn replay(plan: &[u8], raw: &[u8], controls: bool) -> Option<Vec<u8>> {
+    let m = parse(&plan,&raw)?;
+    let mut s = state(m.initial.len())?;
+    let ok = simulate(&mut s,&plan,&m,false,false)?;
+    if !ok { return None; }
+    if controls {
+        let mut blank = state(m.initial.len())?;
+        let mut detached = state(m.initial.len())?;
+        let initial = simulate(&mut blank,&plan,&m,true,false)?;
+        let separate = simulate(&mut detached,&plan,&m,false,true)?;
+        if initial || separate { return None; }
+    }
+    let totals = stats(&s.totals)?;
+    let mut out = writer();
+    put(&mut out,&totals);
+    put(&mut out,b"\n");
+    events(&mut out,&m.cells,s.ordinal)?;
+    let data = finish(out)?;
+    if data.len() < 5 { return None; }
+    Some(data)
+}

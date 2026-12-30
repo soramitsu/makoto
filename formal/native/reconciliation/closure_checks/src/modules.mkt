@@ -1,0 +1,233 @@
+// The retained run never opens an imported object for execution. Fresh
+// builds stage imports exclusively from the two new proof directories.
+use files::doc;
+use files::path;
+use files::read;
+use files::write;
+use files::digest;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn inputs(root: &[u8], work: &[u8], count: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let plan = doc(&root,b"closure_checks/plan.json")?;
+    let modules = encoded(&plan,field(&plan,0,b"modules"))?;
+    let capture = doc(&work,b"projection")?;
+    let code = string(&capture,field(&capture,0,b"source"))?;
+    let mut edits: Vec<u8> = vec_new();
+    add(&mut edits,b"ClosureImage",&code,true)?;
+    let replacements = object(&edits)?;
+    let sources = std::lean_project::collect(&root,&modules,&replacements,16777216)?;
+    let archive = doc(&work,b"records")?;
+    let prior = digest(&count,b"report.json")?;
+    let mut meta: Vec<u8> = vec_new();
+    add(&mut meta,b"images",&archive,false)?;
+    add_value(&mut meta,b"controls",&capture,field(&capture,0,b"controls"))?;
+    add(&mut meta,b"count_sha256",&prior,true)?;
+    let fields = object(&meta)?;
+    write(&work,b"meta",&fields)?;
+    Some(sources)
+}
+
+fn source_hashes(out: &[u8], sources: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let rows = member_offsets(&sources,0)?;
+    let mut hashes: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let module = string(&sources,rows[i].key)?;
+        let raw = string(&sources,rows[i].value)?;
+        let file = concat(&module,b".lean")?;
+        let pin = std::sha256::hex(&raw);
+        let actual = digest(&out,&file)?;
+        if !equal(&actual,&pin) { eprint_bytes(b"changed closure proof source\n"); return None; }
+        add(&mut hashes,&file,&pin,true)?;
+    }
+    object(&hashes)
+}
+
+fn verify_prior(dir: &[u8], report: &[u8]) -> Option<()> uses alloc,fs,io {
+    let rows = member_offsets(&report,field(&report,0,b"source"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let file = string(&report,rows[i].key)?;
+        if file.len() == 0 || equal(&file,b".") || equal(&file,b"..") ||
+           std::bytes::find(&file,b"/",0) < file.len() || std::bytes::find(&file,b"\\",0) < file.len() { return None; }
+        let pin = string(&report,rows[i].value)?;
+        let actual = digest(&dir,&file)?;
+        if !equal(&actual,&pin) { eprint_bytes(b"changed earlier source\n"); return None; }
+    }
+    Some(())
+}
+
+fn imports(dir: &[u8], data: &[u8], version: &[u8], build: &[u8], first: bool) -> Option<()> uses alloc,fs,io {
+    let modules = member_offsets(&data,field(&data,0,b"modules"))?;
+    if modules.len() != (if first { 54usize } else { 8usize }) { return None; }
+    if build.len() != 0 { verify_prior(&dir,&data)?; }
+    let mut n = 0usize;
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let name = string(&data,modules[i].key)?;
+        if !std::lean_tokens::identifier(&name,false) { return None; }
+        let record = modules[i].value;
+        if build.len() == 0 {
+            let targets = array_offsets(&data,field(&data,record,b"theorems"))?;
+            if targets.len() > 256 || n > 256 { return None; }
+            n += targets.len();
+        } else {
+            let expected = string(&data,field(&data,record,b"lean"))?;
+            if !equal(&expected,&version) { eprint_bytes(b"different earlier Lean version\n"); return None; }
+            let file = concat(&name,b".olean")?;
+            let src = path(&dir,&file)?;
+            let dest = path(&build,&file)?;
+            let pin = match std::file_copy::inspect(&src) {
+                Ok(snapshot) => snapshot,
+                Err(_) => { eprint_bytes(b"unreadable closure import\n"); return None; },
+            };
+            match std::file_copy::copy_new(&src,&pin,&dest,1073741824) {
+                Ok(_) => {},
+                Err(_) => { eprint_bytes(b"missing or duplicate closure import\n"); return None; },
+            }
+        }
+    }
+    if build.len() == 0 && n != (if first { 166usize } else { 50usize }) { return None; }
+    Some(())
+}
+
+fn parents(base: &[u8], work: &[u8], fresh: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let grouped = path(&base,b"grouped-proof")?;
+    let count = path(&base,b"count-proof")?;
+    let earlier = doc(&grouped,b"report.json")?;
+    let prior = doc(&count,b"report.json")?;
+    let modules = field(&prior,0,b"modules");
+    let last = field(&prior,modules,b"CountLedger");
+    let version = string(&prior,field(&prior,last,b"lean"))?;
+    let mut build: Vec<u8> = vec_new();
+    if fresh {
+        let actual = digest(&grouped,b"report.json")?;
+        let pin = string(&prior,field(&prior,0,b"prior_sha256"))?;
+        if !equal(&actual,&pin) { eprint_bytes(b"different grouped proof\n"); return None; }
+        build = path(&work,b"build")?;
+    }
+    imports(&grouped,&earlier,&version,&build,true)?;
+    imports(&count,&prior,&version,&build,false)?;
+    Some(version)
+}
+
+fn dependencies(dir: &[u8], module: &[u8], plan: &[u8], row: usize) -> Option<Vec<u8>> uses alloc,fs,io {
+    let labels = array_offsets(&plan,row)?;
+    let mut names = writer();
+    for i in 0usize..labels.len() {
+        if i >= labels.len() { return None; }
+        let target = string(&plan,labels[i])?;
+        put(&mut names,&target);
+        put(&mut names,b"\n");
+    }
+    let ordered = finish(names)?;
+    let file = concat(&module,b".log")?;
+    let log = read(&dir,&file)?;
+    let text = std::byte_fields::normalize_newlines(&log)?;
+    let allowed = b"propext\npropext, Quot.sound\npropext, Classical.choice, Quot.sound";
+    match std::lean_reports::ordered_axioms(&text,&ordered,&allowed,true) {
+        Some(_) => {},
+        None => { eprint_bytes(b"unexpected dependencies in "); eprint_bytes(&module); eprint_bytes(b"\n"); return None; },
+    }
+    std::json_lines::strings(&text)
+}
+
+fn report(root: &[u8], work: &[u8], out: &[u8], fresh: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let version = read(&work,b"version")?;
+    if fresh {
+        let current = read(&work,b"compiler")?;
+        let text = std::unicode::trim(&current)?;
+        if !equal(&text,&version) { eprint_bytes(b"different Lean version\n"); return None; }
+    }
+    let plan = doc(&root,b"closure_checks/plan.json")?;
+    let entries = member_offsets(&plan,field(&plan,0,b"modules"))?;
+    if entries.len() != 11 { return None; }
+    let mut modules: Vec<u8> = vec_new();
+    let mut total = 0usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&plan,entries[i].key)?;
+        let lines = dependencies(&out,&name,&plan,entries[i].value)?;
+        let targets = array_offsets(&lines,0)?;
+        if total > 51 || targets.len() > 51 { return None; }
+        total += targets.len();
+        let mut info: Vec<u8> = vec_new();
+        add(&mut info,b"lean",&version,true)?;
+        add(&mut info,b"theorems",&lines,false)?;
+        let record = object(&info)?;
+        add(&mut modules,&name,&record,false)?;
+    }
+    if total != 51 { return None; }
+    let sources = doc(&work,b"sources")?;
+    let hashes = source_hashes(&out,&sources)?;
+    let meta = doc(&work,b"meta")?;
+    let checked = object(&modules)?;
+    let mut extra: Vec<u8> = vec_new();
+    add(&mut extra,b"source",&hashes,false)?;
+    add(&mut extra,b"modules",&checked,false)?;
+    let more = object(&extra)?;
+    let complete = std::json_members::overlay(&meta,&more)?;
+    if fresh { return files::pretty(&complete); }
+    files::check(&out,b"report.json",&complete)?;
+    let tree = std::file_manifest::tree(&out,34,0,1073741824)?;
+    let names = member_offsets(&tree,0)?;
+    if names.len() != 34 { return None; }
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&plan,entries[i].key)?;
+        let file = concat(&name,b".olean")?;
+        if field(&tree,0,&file) >= tree.len() { return None; }
+    }
+    let canonical = std::json_order::sorted_utf8(&tree)?;
+    let actual = std::sha256::hex(&canonical);
+    let expected = string(&plan,field(&plan,field(&plan,0,b"archives"),b"caller"))?;
+    if !equal(&actual,&expected) { eprint_bytes(b"different retained caller files\n"); return None; }
+    let controls = field(&meta,0,b"controls");
+    let rejected = std::json_value::unsigned(&meta,field(&meta,controls,b"rejected"))?;
+    let equivalent = array_offsets(&meta,field(&meta,controls,b"movz_widths"))?;
+    let mut text = writer();
+    put(&mut text,b"73 modules and 267 named dependency reports\nSix linked callers, ");
+    std::byte_writer::number(&mut text,rejected);
+    put(&mut text,b" one-bit changes rejected and ");
+    std::byte_writer::number(&mut text,equivalent.len() as u64);
+    put(&mut text,b" equivalent MOVZ widths\n");
+    finish(text)
+}
+
+pub fn command(mode: &[u8], first: &[u8], second: &[u8]) -> Option<Vec<u8>> {
+    if first.len() == 0 { return None; }
+    if equal(&mode,b"count-imports") {
+        let grouped = path(&first,b"grouped-proof")?;
+        let data = doc(&grouped,b"report.json")?;
+        let entries = field(&data,0,b"modules");
+        let version = string(&data,field(&data,field(&data,entries,b"GroupedEntry"),b"lean"))?;
+        let build = path(&second,b"build")?;
+        imports(&grouped,&data,&version,&build,true)?;
+        return Some(version);
+    }
+    if equal(&mode,b"parents") || equal(&mode,b"earlier") {
+        return parents(&first,&second,equal(&mode,b"parents"));
+    }
+    if equal(&mode,b"stage") {
+        let data = read(&first,b"sources")?;
+        return std::lean_project::stage(&second,&data);
+    }
+    let third = std::file_args::path_argument(4)?;
+    if equal(&mode,b"inputs") { return inputs(&first,&second,&third); }
+    if equal(&mode,b"report") || equal(&mode,b"retained") {
+        return report(&first,&second,&third,equal(&mode,b"report"));
+    }
+    None
+}

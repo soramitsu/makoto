@@ -20,22 +20,22 @@ The plan and caller conventions are the ones in that module.
 
 ## Reproduction
 
-Use Python 3.12 with the [reconciliation environment](README.md#reproduce-the-independent-checks)
-and the Lean 4.30.0 directory containing `lean` and `leanchecker`.
-The existing reader imports Z3. These arithmetic proofs use the Lean
-kernel. Set `src` to the `arm-v9.4-a/src` directory from sail-arm commit
+Use Kamotsu built from this checkout and the Lean 4.30.0 directory
+containing `lean` and `leanchecker`. Set `src` to the `arm-v9.4-a/src` directory from sail-arm commit
 `329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8`. It must contain
 `instrs64.sail`, `v8_base.sail` and `prelude.sail`. Set `snapshot`
 to the pinned `armv9.c.gz` from the [grouped qualification](grouped-arm64.md#sail-execution).
-Run from the repository root with `kamotsu` built from this checkout on PATH.
-The small `body_programs` test uses `jq` and synthetic bodies and does not
-require the Arm inputs.
+Run from the repository root with `kamotsu` on PATH. The small tests
+use `jq` and synthetic inputs. The full audit needs `gzip` and the Arm
+inputs.
 
 ```sh
 d=formal/native/reconciliation
 sh "$d/body_programs/test.sh"
+sh "$d/sail_arguments/test.sh"
+sh "$d/carry_audit/test.sh"
 work=$(mktemp -d)
-"$py" -B "$d/carry_body.py" --sail "$src/instrs64.sail" \
+sh "$d/carry_body.sh" --sail "$src/instrs64.sail" \
   --snapshot "$snapshot" --lean-bin "$LEAN_BIN" \
   --out "$work/body" --controls
 ```
@@ -49,7 +49,7 @@ The 72-module run covers this dependency set, the eight body modules
 and the controls. The remaining trajectory modules have their own replay.
 
 ```sh
-"$py" -B "$d/carry_body.py" --sail "$src/instrs64.sail" \
+sh "$d/carry_body.sh" --sail "$src/instrs64.sail" \
   --snapshot "$snapshot" --lean-bin "$LEAN_BIN" \
   --out "$work/sites" --controls --bundle "$bundle/trajectory.json"
 ```
@@ -62,8 +62,16 @@ bundle enter the replay.
 
 ## What is checked
 
-The [host](carry_body.py) authenticates the source and compressed and
-uncompressed C bytes. The [Makoto reader](body_programs/src/main.mkt)
+The [driver](carry_body.sh) uses [sail_snapshot](sail_snapshot/src/main.mkt)
+to authenticate the Sail sources and both forms of the model. The
+[decoder reader](sail_arguments/src/main.mkt) projects the Sail and C
+tables independently for standalone replay. With a bundle, the
+[audit](carry_audit/src/main.mkt) checks its digest, the twelve local
+handler modules and the complete import closure before selecting the
+dependencies of `SailAddSites`. The `--modules` mode returns the eight
+extension sources to the decoder audit without running Lean.
+
+The [body reader](body_programs/src/main.mkt)
 locates complete definitions using [the section boundaries](body_programs/carry-sections.json), verifies label
 uniqueness and forward jumps, and separates each trimmed nonempty line
 into string fragments. Concatenating these fragments must recover the

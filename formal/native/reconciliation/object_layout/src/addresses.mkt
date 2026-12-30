@@ -1,0 +1,277 @@
+use objects::Extents;
+use objects::region;
+use objects::Region;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_value::array_offsets;
+
+fn origin(out: &mut Writer, r: &Region) uses alloc {
+    put(&mut out,b"origin_");
+    put(&mut out,&r.name);
+}
+
+fn upper(out: &mut Writer, r: &Region) uses alloc {
+    put(&mut out,b"(+ ");
+    origin(&mut out,&r);
+    put(&mut out,b" ");
+    number(&mut out,r.size);
+    put(&mut out,b")");
+}
+
+fn exclusive(r: &Region, shared: bool) -> bool {
+    r.writable || (shared && std::bytes::equal(&r.name,b"image"))
+}
+
+// Unslid image in the private prefix. In the shared contract the image
+// moves by a page-aligned slide and contains a writable panic counter.
+fn premises(out: &mut Writer, shared: bool) -> Option<()> uses alloc {
+    put(&mut out,b"[\"(declare-const access_offset Int)(declare-const byte_address Int)");
+    for i in 0usize..13usize {
+        let r = region(i)?;
+        put(&mut out,b"(declare-const ");
+        origin(&mut out,&r);
+        put(&mut out,b" Int)");
+    }
+    put(&mut out,b"\",\"");
+    for i in 0usize..13usize {
+        let r = region(i)?;
+        put(&mut out,b"(assert (>= ");
+        origin(&mut out,&r);
+        put(&mut out,b" 4294967296))(assert (<= ");
+        upper(&mut out,&r);
+        put(&mut out,b" 18446744073709551616))(assert (= (mod ");
+        origin(&mut out,&r);
+        put(&mut out,b" ");
+        number(&mut out,r.alignment);
+        put(&mut out,b") 0))");
+    }
+    if !shared { put(&mut out,b"(assert (= origin_image 4294967296))"); }
+    put(&mut out,b"(assert (< (+ origin_stack 912) 18446744073709551616))");
+    Some(())
+}
+
+fn separated(out: &mut Writer, a: &Region, b: &Region) uses alloc {
+    put(&mut out,b"(assert (or (<= ");
+    upper(&mut out,&a);
+    put(&mut out,b" ");
+    origin(&mut out,&b);
+    put(&mut out,b") (<= ");
+    upper(&mut out,&b);
+    put(&mut out,b" ");
+    origin(&mut out,&a);
+    put(&mut out,b")))");
+}
+
+fn intersection(out: &mut Writer, a: &Region, b: &Region) uses alloc {
+    put(&mut out,b",\"(assert (<= ");
+    origin(&mut out,&a);
+    put(&mut out,b" byte_address))(assert (< byte_address ");
+    upper(&mut out,&a);
+    put(&mut out,b"))(assert (<= ");
+    origin(&mut out,&b);
+    put(&mut out,b" byte_address))(assert (< byte_address ");
+    upper(&mut out,&b);
+    put(&mut out,b"))\"");
+}
+
+// Derive the proposed separations, their counterexamples and their count
+// from the same traversal. Read-only objects can alias one another.
+fn pairs(out: &mut Writer, shared: bool, mode: u8) -> Option<usize> uses alloc {
+    let mut count = 0usize;
+    for i in 0usize..13usize {
+        let a = region(i)?;
+        for j in (i+1)..13usize {
+            let b = region(j)?;
+            if exclusive(&a,shared) || exclusive(&b,shared) {
+                if count >= 78 { return None; }
+                count += 1;
+                if mode == 0 { separated(&mut out,&a,&b); }
+                if mode == 1 { intersection(&mut out,&a,&b); }
+            }
+        }
+    }
+    Some(count)
+}
+
+fn witness(out: &mut Writer, shared: bool) -> Option<()> uses alloc {
+    put(&mut out,b"\",[\"");
+    let slide = if shared { 16384u64 } else { 0u64 };
+    if slide > 16384 { return None; }
+    for i in 0usize..13usize {
+        let r = region(i)?;
+        put(&mut out,b"(assert (= ");
+        origin(&mut out,&r);
+        put(&mut out,b" ");
+        number(&mut out,4294967296+(i as u64)*16777216+slide);
+        put(&mut out,b"))");
+    }
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn access(out: &mut Writer, r: &Region) uses alloc {
+    put(&mut out,b"(+ ");
+    origin(&mut out,&r);
+    put(&mut out,b" access_offset)");
+}
+
+fn hull(out: &mut Writer, r: &Region, lo: u64, hi: u64) uses alloc {
+    put(&mut out,b",\"(assert (>= access_offset ");
+    number(&mut out,lo);
+    put(&mut out,b"))(assert (< access_offset ");
+    number(&mut out,hi);
+    put(&mut out,b"))(assert (or (< ");
+    access(&mut out,&r);
+    put(&mut out,b" ");
+    origin(&mut out,&r);
+    put(&mut out,b") (>= ");
+    access(&mut out,&r);
+    put(&mut out,b" ");
+    upper(&mut out,&r);
+    put(&mut out,b") (>= ");
+    access(&mut out,&r);
+    put(&mut out,b" 18446744073709551616)))\"");
+}
+
+fn slots(out: &mut Writer) uses alloc {
+    put(&mut out,b",\"(assert (or (distinct (mod (+ origin_image 396496) 8) 0)");
+    put(&mut out,b" (distinct (mod (+ origin_image 396288) 8) 0)");
+    put(&mut out,b" (> (+ (+ origin_image 396288) 8) (+ origin_image 396496))");
+    put(&mut out,b" (< (+ origin_image 396288) (+ origin_image 396288))");
+    put(&mut out,b" (> (+ (+ origin_image 396288) 8) (+ (+ origin_image 396288) 120))");
+    put(&mut out,b" (< (+ origin_image 396496) (+ origin_image 396480))");
+    put(&mut out,b" (> (+ (+ origin_image 396496) 8) (+ (+ origin_image 396480) 152))");
+    put(&mut out,b" (> (+ (+ origin_image 396496) 8) 18446744073709551616)))\"");
+}
+
+fn emit(t: &Extents, shared: bool, limit: usize) -> Option<Vec<u8>> uses alloc {
+    if t.count != 12 { return None; }
+    let mut out = writer();
+    premises(&mut out,shared)?;
+    pairs(&mut out,shared,0)?;
+    witness(&mut out,shared)?;
+    for i in 0usize..12usize {
+        let id = t.order[i];
+        if id == 0 || id >= 13 || t.events[id] == 0 || t.first[id] >= t.end[id] { return None; }
+        let r = region(id)?;
+        hull(&mut out,&r,t.first[id],t.end[id]);
+    }
+    pairs(&mut out,shared,1)?;
+    if shared { slots(&mut out); }
+    put(&mut out,b"]]");
+    let raw = finish(out)?;
+    if raw.len() == 0 || raw.len() > limit { return None; }
+    Some(raw)
+}
+
+fn verdicts(doc: &[u8], shared: bool, count: usize) -> Option<()> uses alloc,io {
+    let row = array_offsets(&doc,0)?;
+    if count > 78 || row.len() != count + if shared { 14usize } else { 13usize } { return None; }
+    for i in 0usize..row.len() {
+        if i >= row.len() || count > 78 { return None; }
+        if i == 0 {
+            if !std::json::is_value(&doc,row[i],b"\"sat\"") {
+                eprint_bytes(b"impossible object contract\n");
+                return None;
+            }
+        } else if !std::json::is_value(&doc,row[i],b"\"unsat\"") {
+            if i <= 12 { eprint_bytes(b"wrapped or out-of-range byte\n"); }
+            else if i <= count+12 { eprint_bytes(b"writable alias\n"); }
+            else { eprint_bytes(b"invalid counter or TLV slot\n"); }
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn members(out: &mut Writer, t: &Extents, hulls: bool) -> Option<()> uses alloc {
+    for i in 0usize..12usize {
+        let id = t.order[i];
+        if id == 0 || id >= 13 { return None; }
+        let r = region(id)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&r.name);
+        put(&mut out,b"\":");
+        if hulls {
+            put(&mut out,b"[");
+            number(&mut out,t.first[id]);
+            put(&mut out,b",");
+            number(&mut out,t.end[id]);
+            put(&mut out,b"]");
+        } else { number(&mut out,t.events[id]); }
+    }
+    Some(())
+}
+
+fn report(t: &Extents, shared: bool, operands: &[u8], status: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if t.count != 12 { return None; }
+    let mut out = writer();
+    let count = pairs(&mut out,shared,2)?;
+    let answers = std::json_order::compact_ascii(&status)?;
+    verdicts(&answers,shared,count)?;
+    put(&mut out,b"{\"events\":{");
+    members(&mut out,&t,false)?;
+    put(&mut out,b"},\"hulls\":{");
+    members(&mut out,&t,true)?;
+    put(&mut out,b"},\"separated_pairs\":");
+    number(&mut out,count as u64);
+    put(&mut out,b",\"stack_bytes\":912,\"panic_bytes\":816");
+    if shared { put(&mut out,b",\"counter\":396496,\"resolver_slot\":396288,\"image_alignment\":16384"); }
+    if operands.len() != 0 {
+        put(&mut out,b",\"operands\":");
+        put(&mut out,&operands);
+    }
+    put(&mut out,b"}");
+    let raw = finish(out)?;
+    if raw.len() == 0 { return None; }
+    Some(raw)
+}
+
+// Match the live symbolic interpreter before applying the fixed frame
+// offsets, selector strides or unslid address used by this profile.
+fn profile(doc: &[u8], pos: usize) -> Option<()> uses alloc,io {
+    let values = array_offsets(&doc,pos)?;
+    if values.len() != 3 { return None; }
+    if std::json_value::unsigned(&doc,values[0])? != 4294967296 {
+        eprint_bytes(b"image base\n");
+        return None;
+    }
+    let frame = std::json_value::unsigned(&doc,values[1])?;
+    let stack = region(1)?;
+    if frame > 912 || frame+160+176+32 != stack.size || frame+160 < 608 {
+        eprint_bytes(b"stack extent\n");
+        return None;
+    }
+    let strides = array_offsets(&doc,values[2])?;
+    if strides.len() != 8 { return None; }
+    for i in 0usize..8usize {
+        if i >= strides.len() { return None; }
+        let column = region(i+5)?;
+        if std::json_value::unsigned(&doc,strides[i])? != column.alignment {
+            eprint_bytes(b"column stride\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+pub fn check(doc: &[u8], queries: bool, status: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let row = array_offsets(&doc,0)?;
+    // A shared/private whole-object control or a full access report
+    // with the digest and decoded operands from an independent read.
+    if row.len() < 3 || row.len() > 4 { return None; }
+    profile(&doc,row[0])?;
+    let shared = if row.len() == 3 { std::json_value::boolean(&doc,row[1])? } else { false };
+    let t = if row.len() == 3 { objects::objects(&doc,row[2])? }
+            else { objects::footprints(&doc,row[1])? };
+    let operands = if row.len() == 4 { inventory::compare(&doc,row[1],row[2],row[3])? }
+                   else { std::bytes::copy(b"")? };
+    let raw = if queries { emit(&t,shared,limit)? }
+              else { report(&t,shared,&operands,&status)? };
+    if raw.len() == 0 || raw.len() > limit { return None; }
+    Some(raw)
+}

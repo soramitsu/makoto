@@ -139,7 +139,10 @@ JSON
 jq '.modules += .bound' resolved > work/resolved
 set -- "$@" frame.json "$p"
 "$check" report "$@" > report
-jq -e '(.assertions|length)==4 and (.recompiled_reader|length)==13 and .native.paths==35' report >/dev/null
+jq -e '(.assertions|length)==4 and (.recompiled_reader|length)==13 and .native.paths==35 and
+       (.verifier_sources|has("frame_checks/src/main.mkt") and has("header_writer.sh") and has("literal_tools.sh") and
+        has("frame_checks/binding.sh") and has("entry_archive/rebuild.sh") and has("open_reader/replay.sh") and
+        has("open_reader/observe.sh") and has("entry_archive/imports.sh"))' report >/dev/null
 cp work/resolved saved
 for change in 'del(.modules.FrameOpenCalls)' '.bound.CrcWideResult="stale"' '.sat.lrat="wrong"'; do
     jq "$change" saved > work/resolved

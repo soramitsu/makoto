@@ -2,6 +2,7 @@
 """Run complete, unscripted Arm machines from reset using only RAM as input."""
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import shutil
@@ -10,8 +11,7 @@ from tempfile import TemporaryDirectory
 
 from decode_syntax import require
 from top_control import MODEL, SOURCES, checked, digest, write_json
-from top_correction import DERIVED, emission
-from top_native import NEW_RUNTIME
+from top_control import DERIVED, emission, NEW_RUNTIME, copy_probes
 
 
 HERE = Path(__file__).resolve().parent
@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 from core_binding import encoded, run_checker
 sys.path.pop(0)
 READER = "reconciliation/thumb_trials"
+WIDTH = "reconciliation/thumb_width"
 PLAN = checked(ROOT/READER/"plan.json",
                "6351a12087a3f337139a274ce4818c7c55c09fb9890934d1adc431f02a39830b")
 CONFIG = json.loads(PLAN)
@@ -28,6 +29,7 @@ SUPPORT = ["thumb_machine.c", "elf.c", "rts.c", "sail.c", "sail_failure.c", "sai
 
 
 def copy_reader(out):
+    copy_probes(out)
     shutil.copyfile(ROOT/"core_binding.py",out/"core_binding.py")
     for name in ("Kamotsu.toml","plan.json","src"):
         source = ROOT/READER/name
@@ -181,16 +183,108 @@ def collect(model, runtime, gmp, clang, out, jobs):
     write_json(out/"collection.json",report)
 
 
+def width(mode, *inputs):
+    return json.loads(run_checker(WIDTH, [mode], inputs))
+
+
+def width_proof(models, collection):
+    choices = {name:width("choices", code, *(body.encode() for body in bodies(code)))
+               for name, code in models.items()}
+    traces = {name:json.loads(checked(collection/(name+".json"), pin)) for name,pin in TRACE_PINS.items()}
+    return choices, width("emit", PLAN, encoded(choices), encoded(traces))
+
+
+def kernel(lean_bin, folder, inputs):
+    """Run Lean and its independent checker. Makoto checks the raw logs."""
+    (folder/"ThumbCases.lean").write_text(inputs["cases"])
+    (folder/"ThumbWidth.lean").write_bytes((HERE/"ThumbWidth.lean").read_bytes())
+    checks = []
+    flags = ["lean","-j1","-s262144","-M3000","-DwarningAsError=true"]
+    env = dict(os.environ, LEAN_PATH=str(folder), LEAN_NUM_THREADS="1",
+               PATH=str(lean_bin)+os.pathsep+os.environ["PATH"])
+
+    def execute(cmd, negative=False):
+        task = subprocess.run([str(lean_bin/cmd[0]),*cmd[1:]], cwd=folder, env=env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        checks.append({"command":cmd,"status":task.returncode,"output":task.stdout})
+        write_json(folder/"lean.json",checks)
+        require(task.returncode>0 if negative else task.returncode==0,
+                "unexpected prover status "+str(cmd)+" "+task.stdout[:500])
+        return task.stdout
+
+    version = execute(["lean","--version"]).strip()
+    for name in ("ThumbWidth","ThumbCases"):
+        execute([*flags,"-o",name+".olean",name+".lean"])
+        execute(["leanchecker",name])
+    (folder/"ThumbAxioms.lean").write_text(inputs["axioms"])
+    reports = execute([*flags,"ThumbAxioms.lean"])
+    wrong = folder/"ThumbWrong.lean"
+    wrong.write_text(inputs["negative"])
+    log = execute([*flags,wrong.name],True)
+    ledger = width("review", inputs["axioms"].encode(), encoded(inputs["targets"]),
+                   reports.encode(), log.encode())
+    wrong.unlink()
+    for name in ("ThumbWidth","ThumbCases"):
+        (folder/(name+".olean")).unlink()
+    return {"lean":version,"axioms":ledger,"false_observations":inputs["edits"]}
+
+
+def audit(arm, model, collection, lean_bin, out):
+    out.mkdir(parents=True, exist_ok=False)
+    manifest = (collection/"collection.json").read_bytes()
+    config = encoded({"model":MODELS,"runtime":NEW_RUNTIME})
+    for name,pin in width("manifest", PLAN, config, manifest).items():
+        checked(collection/name,pin)
+    order = ("fetch.sail","v8_base.sail","instrs32.sail","elfmain.sail",
+             "prelude.sail","impdefs.sail","reset.sail")
+    require(set(order)==set(ARM_INPUTS), "Sail source inventory")
+    uses = width("sail", *(checked(arm/"src"/k,ARM_INPUTS[k]) for k in order))
+    models,first,second,sites = versions(checked(model,MODEL))
+    require((collection/"wrapper.patch").read_text()==first and
+            (collection/"width.patch").read_text()==second,"wrong patch")
+    require(json.loads((collection/"sites.json").read_bytes())==sites,"width span identity")
+    require((collection/"thumb_abi.h").read_text()==abi(models["original"]),"changed ABI")
+    require((collection/"thumb_machine.c").read_bytes()==(HERE/"thumb_machine.c").read_bytes(),
+            "changed controller")
+    plans,inputs = width_proof(models, collection)
+    del models
+    write_json(out/"differences.json", inputs["differences"])
+    proof = kernel(lean_bin,out,inputs)
+    copy_reader(out)
+    shutil.copytree(ROOT/WIDTH/"src",out/WIDTH/"src")
+    shutil.copyfile(ROOT/WIDTH/"Kamotsu.toml",out/WIDTH/"Kamotsu.toml")
+    for file in ("thumb_reset.py","thumb_machine.c","top_control.py","top_lower.py","top_reader.py",
+                 "decode_syntax.py"):
+        shutil.copyfile(HERE/file,out/file)
+    report = {**inputs["summary"],"collection":digest(manifest),"model":MODELS,"sources":ARM_INPUTS,
+              "choices":plans,"source_width_uses":uses,"trace":TRACE_PINS,
+              "distinct_rows":inputs["distinct"],"proof":proof}
+    report["files"] = {str(p.relative_to(out)):digest(p.read_bytes())
+                       for p in sorted(out.rglob("*")) if p.is_file()}
+    write_json(out/"report.json",report)
+    print(f"{len(proof['axioms'])} proof checks, {report['trials']} complete reset trials, "
+          f"{report['states']} rows, {len(proof['false_observations'])} false observations rejected")
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model",required=True,type=Path)
-    parser.add_argument("--runtime",required=True,type=Path)
-    parser.add_argument("--gmp",required=True,type=Path)
-    parser.add_argument("--clang",required=True,type=Path)
+    parser.add_argument("--runtime",type=Path)
+    parser.add_argument("--gmp",type=Path)
+    parser.add_argument("--clang",type=Path)
+    parser.add_argument("--collection",type=Path,help="audit a previously recorded reset collection")
+    parser.add_argument("--arm",type=Path)
+    parser.add_argument("--lean-bin",type=Path)
     parser.add_argument("--output",required=True,type=Path)
     parser.add_argument("--jobs",type=int,choices=(1,2),default=1)
     parser.add_argument("--object",type=Path,help="execute an explicitly trusted local object as a variant")
     args=parser.parse_args()
+    if args.collection is not None:
+        if not args.arm or not args.lean_bin or args.object or args.runtime or args.gmp or args.clang:
+            parser.error("use --arm and --lean-bin with --collection, omitting recording options")
+        return audit(args.arm,args.model,args.collection,args.lean_bin.resolve(),args.output.resolve())
+    if args.arm or args.lean_bin or not (args.runtime and args.gmp and args.clang):
+        parser.error("recording requires --runtime, --gmp and --clang. Use --collection for an audit")
     if args.object is not None:
         print(record(args.model,args.object,args.runtime,args.gmp,args.clang,args.output))
         return

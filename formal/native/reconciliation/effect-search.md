@@ -1,6 +1,6 @@
 # PNEXT search and predicate update
 
-The [reader](effect_search.py) checks `zexecute_PNEXT_P_P_P__`, the
+The [reader](effect_programs/src/pnext.mkt) checks `zexecute_PNEXT_P_P_P__`, the
 only surviving SVE execution body with a `while` loop. Its five calls
 occupy zero-based positions 4,749 through 4,753 in the 11,235 ordered
 labels. The Sail and repaired C operands have the same order at all
@@ -65,6 +65,27 @@ the exceptional request and leaves the architecture's exception entry
 open. The ordered metadata check leaves the theorem connecting an
 arbitrary reached decoder call to the installed C runtime open.
 
+## Portable checks
+
+From the repository root with Kamotsu built from this checkout, run
+
+```sh
+for package in effect_programs predicate_trials vector_tables; do
+    sh "formal/native/reconciliation/$package/test.sh"
+done
+```
+
+The [plan](effect_programs/pnext.json) fixes the original domain, argument
+order, loop fragments, primitive numbering, thirteen body edits and seven
+false claims. The reader checks the plan digest before consuming its data.
+The [Lean comparison](effect_programs/src/search_lean.mkt) binds the
+isolated loop, suffix, complete statement and 37 expressions to their
+ordered definitions. The [vector reader](vector_tables/src/main.mkt)
+compares the two disabled observations and 5,120 expected records,
+then repeats the comparison after five individual byte changes.
+The [host](effect_vector.py) supplies each changed body to the ordinary
+parser and projection reader. Full replay also requires the inputs below.
+
 ## Direct trials and reproduction
 
 The [predicate driver](predicate_trials/README.md) invokes the
@@ -91,7 +112,7 @@ From this directory, use the Sail packet, dispatch packet's `arm64`
 directory and inner decoder packet as the three inputs.
 
 ```sh
-python3.12 -OBS effect_search.py --packet "$packet" --arm "$arm" --inner "$inner" \
+python3.12 -OBS effect_vector.py --run-search --packet "$packet" --arm "$arm" --inner "$inner" \
   --object "$object" --gmp "$gmp" --lean-bin "$leanbin" --out "$search"
 ```
 
@@ -101,6 +122,6 @@ source files, native driver and declaration reports against the pinned
 archive.
 
 ```sh
-python3.12 -OBS effect_search.py --packet "$packet" --arm "$arm" --inner "$inner" \
+python3.12 -OBS effect_vector.py --run-search --packet "$packet" --arm "$arm" --inner "$inner" \
   --archive "$search"
 ```

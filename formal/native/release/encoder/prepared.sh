@@ -116,6 +116,10 @@ jq '.fns[1].ensures[3].prop.kind.Binary[2].kind.Binary[2].kind={Int:"40"} |
     .fns += [{name:{module:"frame",name:"seal_frame"}}]' program >core
 "$bin" start-ids core | jq -e '.[0:2]==[1,2] and .[2].fns[1].ensures[3].prop.kind.Binary[2].kind.Binary[2].kind.Int=="41"' >/dev/null
 "$bin" seal-ids core | jq -e '.[0:2]==[3,4] and .[2].fns[3].ensures[1].prop.kind.Match[1][0].body.kind.Binary[2].kind.Let[1].kind.Int=="41"' >/dev/null
+"$bin" start-ids core >ids
+"$bin" changed ids | jq -e '.fns[1].ensures[3].prop.kind.Binary[2].kind.Binary[2].kind.Int=="41"' >/dev/null
+printf '[1,2]' >incomplete
+reject changed incomplete
 sed 's/"40"/"42"/g' core >wrong
 reject start-ids wrong
 reject seal-ids wrong
@@ -140,6 +144,11 @@ reject start-code start pc
 printf '\001\000\200\322' >callee
 printf '\041\000\200\322' >expected
 "$bin" child-code callee | cmp - expected
+printf '%s' '{"ids":{"frame::seal_frame":4},"entries":{"frame::seal_frame":{"base":4096,"code":[3531603969]}}}' >table
+"$bin" child-view callee table >mutant
+jq -e --slurpfile original table '.==($original[0]|.entries["frame::seal_frame"].code=[3531604001])' mutant >/dev/null
+reject child-view callee mutant
+reject child-view expected table
 reject child-code expected
 cat callee callee >wrong
 reject child-code wrong

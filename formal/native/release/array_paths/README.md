@@ -26,7 +26,7 @@ The checker limits a row to 100 steps, 10 data accesses and 512 distinct
 scalar terms of at most 8,192 bytes each. A rejected path emits no partial
 output. The [selector](src/selection.mkt) receives the complete,
 key-sorted Core and keeps the original declaration order. The
-[host](../link_slot_memory.py) looks up the selected indices in the
+[entry reader](../array_entries/README.md) looks up the selected indices in the
 image’s Core ABI table and supplies the qualified binding digest and
 container plan. It uses `reader`, `bound-writer` and `bound-encoder`
 for the signed runs, compiles the generated Lean module, replays it with
@@ -43,7 +43,9 @@ sh formal/native/release/array_read_progress.sh --encoder "$OUT" \
     --image "$IMAGE" --core "$CORE" --out "$ENCODER_OUT"
 sh formal/native/release/array_read_progress.sh \
     --image "$IMAGE" --core "$CORE" --out "$READER_OUT"
-python3 -B formal/native/release/link_slot_memory.py --array-slots "$CORE" "$IMAGE" "$SLOTS"
+sh formal/native/release/array_read_progress.sh --slots \
+    --core "$CORE" --image "$IMAGE" --out "$SLOTS"
+sh formal/native/release/array_entries/test.sh
 ```
 
 The fixture contains the 153 words and observed metadata of the linked
@@ -75,7 +77,7 @@ original image comparison rejected a one-bit change at each of the
 76 words, an extra word, a changed header plan, an incomplete visit set
 and a different Core binding.
 
-The [saved-slot driver](../link_slot_memory.py) reruns both progress
+The [saved-slot driver](../array_read_progress.sh) reruns both progress
 checks. Makoto compares their image, entry and body identities with
 the linked observations and projects the writer's store addresses.
 The [Lean proof](../link_slot_memory_arrays.lean.inc) checks every static

@@ -76,14 +76,16 @@ repair with SHA-256 `296a03192944291f21b8619ef83c49e3a71a9bd6b17910c5a5c58c46a4d
 
 ## The scalar computations
 
-[The input reader](scalar_inputs.py) rechecks the fields and ABI, follows
+[The Makoto input reader](scalar_bindings/README.md) rechecks the fields
+and ABI, follows
 named and anonymous producers, and reconstructs 576 multiple-write
 locals. There are 1,154 reads in 1,035 argument positions. All 68 early
 reads of `wback` are in `tagchecked`. The available prefix there contains
 one event. [The selection proof](OperandClosure.lean) shows that the
 index used in the two-alternative expression is zero even if the
 eventual argument sees a later store. The coverage checks compare
-multiplicity as well as names and arguments.
+multiplicity as well as names and arguments. Run `sh scalar_bindings/test.sh`
+from this directory for the standalone binding fixtures.
 
 [The renderer](scalar_forms/src/render.mkt) makes 201 typed expressions for 1,875
 calls in 1,261 decoders. Each expression pairs a source value with a
@@ -123,7 +125,7 @@ covers all 4,840 alternatives for the 1,378 integer positions. These
 are refinements of the earlier counts. The five nested vector reads
 are part of the scalar family.
 
-[The conditional entry reader](execution_condition.py) checks every
+[The conditional entry reader](condition_entry/README.md) checks every
 outer Sail and repaired C gate, the getter, the call to `ConditionHolds`,
 the false return, and the nesting of the execution calls inside the
 true block. It maps 39 local names and two labels bijectively for
@@ -175,11 +177,11 @@ check_operands() {
   python3.12 -OBS "$d/$script.py" "${common[@]}" --out "$work/$output" "$@"
 }
 check_operands scalar operand_proofs --run-scalar
-check_operands writes execution_writes
-check_operands helpers execution_helpers "${native[@]}"
+check_operands writes operand_proofs --run-writes
+check_operands helpers operand_proofs --run-helpers "${native[@]}"
 check_operands trials operand_proofs --run-trials "${native[@]}"
-check_operands condition execution_condition --writes "$work/writes" "${native[@]}"
-check_operands carry execution_carry --writes "$work/writes" "${native[@]}"
+check_operands condition operand_proofs --run-condition --writes "$work/writes" "${native[@]}"
+check_operands carry operand_proofs --run-carry --writes "$work/writes" "${native[@]}"
 check_operands replies operand_proofs --run-replies --writes "$work/writes"
 check_operands arithmetic operand_proofs --run-arithmetic \
   --writes "$work/writes" --replies "$work/replies"

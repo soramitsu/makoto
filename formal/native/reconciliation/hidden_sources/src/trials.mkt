@@ -1,0 +1,98 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::words64_le;
+use std::bytes::repeat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::little_endian::store64;
+use std::json_value::unsigned;
+use std::json::item;
+
+pub fn model(code: &[u8]) -> bool {
+    code.len() > 0 && find(&code,b"struct zEDSCR_Type {uint64_t zbits;};",0) < code.len() &&
+        find(&code,b"struct zEDSCR_Type z_EDSCR;",0) < code.len() &&
+        find(&code,b"uint64_t zTPIDR_EL0;",0) < code.len() &&
+        find(&code,b"bool zHalted(unit);",0) < code.len()
+}
+
+fn bank(out: &mut Writer) -> Option<()> uses alloc {
+    let mut data = repeat(0,776)?;
+    let saved = store64(&mut data,0,0x320000000);
+    if !saved { return None; }
+    let saved = store64(&mut data,8*8,0x330000fa0);
+    if !saved { return None; }
+    let saved = store64(&mut data,8*18,0x12345678);
+    if !saved { return None; }
+    let saved = store64(&mut data,8*30,0x340000000);
+    if !saved { return None; }
+    let saved = store64(&mut data,8*31,0x30ffff5b0);
+    if !saved { return None; }
+    put(&mut out,&data);
+    Some(())
+}
+
+fn memory(out: &mut Writer, image: &[u8]) -> Option<()> uses alloc {
+    let stack = repeat(0x5a,4096)?;
+    let result_area = repeat(0xa5,96)?;
+    put(&mut out,&stack); put(&mut out,&result_area);
+    let capture = [0x320002000u64];
+    words64_le(&mut out,&capture);
+    let bases = [0x201f0bdc0u64,0x20285ee00,0x20385ee00,0x20485ee00,
+                 0x20585ee00,0x20685ee00,0x20785ee00,0x208f0bdc0];
+    for i in 0usize..8 {
+        let row = [1000000u64,bases[i],1000000];
+        words64_le(&mut out,&row);
+    }
+    put(&mut out,&image);
+    Some(())
+}
+
+pub fn packet(image: &[u8], plan: &[u8], trial: usize) -> Option<Vec<u8>> {
+    if image.len() < 13868 || image.len() > 1048576 || trial > 4 ||
+       std::little_endian::load32(&image,13864) != 0xd10083ff { return None; }
+    if !equal(&plan,b"[[0,1],[2,1],[0,1024],[1,1024]]") { return None; }
+    let mut out = writer();
+    if trial == 0 {
+        let response = [0x5341494cu64,1,0x100177628];
+        words64_le(&mut out,&response);
+    } else {
+        let row = item(&plan,0,trial-1);
+        let mode = unsigned(&plan,item(&plan,row,0))?;
+        let bound = unsigned(&plan,item(&plan,row,1))?;
+        let header = [mode,0x100177628,0x1001b89d0,bound,5,5];
+        words64_le(&mut out,&header);
+    }
+    bank(&mut out)?;
+    if trial > 0 {
+        let spans = [0x30ffff000u64,4096,0x330000fa0,96,0x320000000,8,
+                     0x320002000,192,0x100174000,image.len() as u64];
+        words64_le(&mut out,&spans);
+        words64_le(&mut out,&spans);
+    }
+    memory(&mut out,&image)?;
+    if trial > 0 {
+        let stop = [0u64];
+        words64_le(&mut out,&stop);
+    }
+    let bytes = finish(out)?;
+    if image.len() < 13868 || bytes.len() <= image.len() { return None; }
+    Some(bytes)
+}
+
+pub fn summary(caller: &[u8]) -> Option<Vec<u8>> {
+    if caller.len() != 64 || !equal(&caller,b"9da3d737ee42ea64eee5022b9666d2ac43cddfa81158645372d6cbe1d9613b27") {
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,b"{\n  \"steps\": 96,\n  \"caller_sha256\": \"");
+    put(&mut out,&caller);
+    put(&mut out,b"\",\n  \"model\": \"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa\",");
+    put(&mut out,b"\n  \"tpidr_el0\": \"all bits flipped\",\n  \"boot_pc\": \"0x100177628\",");
+    put(&mut out,b"\n  \"next_pc\": \"0x10017762c\",\n  \"halted_pc\": \"0x100177628\",\n  \"debug_status\": 19,");
+    put(&mut out,b"\n  \"scope\": \"single-step debug halt outside the enabled profile and first caller segment\"\n}\n");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

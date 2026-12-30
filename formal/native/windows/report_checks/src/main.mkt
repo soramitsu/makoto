@@ -282,6 +282,54 @@ fn statuses(raw: &[u8]) -> Option<()> uses alloc, io {
     Some(())
 }
 
+
+// The producer identity is checked against attestation separately. Strip
+// only those fields that are verified independently for each architecture.
+fn observations(out:&mut Vec<u8>, d:&[u8], name:&[u8]) -> Option<()> uses alloc {
+    let at = field(&d,0,&name);
+    let mut claims:Vec<u8> = vec_new();
+    let members = std::json_value::member_offsets(&d,at)?;
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let key = string(&d,members[i].key)?;
+        if !equal(&key,b"source_sha256") && !equal(&key,b"provenance") {
+            std::json_members::add_value(&mut claims,&key,&d,members[i].value)?;
+        }
+    }
+    let body = std::json_members::object(&claims)?;
+    let ok = std::json_members::add(&mut out,&name,&body,false);
+    ok
+}
+
+fn check_proofs(d:&[u8], root:&[u8], core:&[u8]) -> Option<()> uses fs,alloc,io {
+    let kind = string(&d,field(&d,0,b"kind"))?;
+    let mut fields:Vec<u8> = vec_new();
+    if equal(&kind,b"entries") {
+        observations(&mut fields,&d,b"left")?;
+        observations(&mut fields,&d,b"right")?;
+        std::json_members::add_value(&mut fields,b"fixtures",&d,field(&d,0,b"fixtures"))?;
+        std::json_members::add_value(&mut fields,b"inputs",&d,field(&d,0,b"inputs"))?;
+        let request = std::json_members::object(&fields)?;
+        pair(&request)?;
+        module_set::verify(&d,b"left",&root,&core)?;
+        module_set::verify(&d,b"right",&root,&core)?;
+    } else {
+        let writes = equal(&kind,b"writes");
+        if !writes && !equal(&kind,b"diagnostics") { return None; }
+        observations(&mut fields,&d,b"parent")?;
+        observations(&mut fields,&d,b"report")?;
+        let plan = field(&d,0,b"plan");
+        let projection = field(&d,0,b"core");
+        std::json_members::add_value(&mut fields,b"cases",&d,field(&d,plan,b"cases"))?;
+        std::json_members::add_value(&mut fields,b"targets",&d,field(&d,projection,b"names"))?;
+        std::json_members::add_value(&mut fields,b"digest",&d,field(&d,0,b"digest"))?;
+        let request = std::json_members::object(&fields)?;
+        schedules(&request,writes)?;
+        module_set::verify(&d,b"report",&root,&core)?;
+    }
+    Some(())
+}
+
 fn check() -> Option<Vec<u8>> uses env, fs, alloc, io {
     let request = read_argument(1, 67108864)?;
     let d = std::json_object::checked(&request)?;
@@ -291,10 +339,11 @@ fn check() -> Option<Vec<u8>> uses env, fs, alloc, io {
         let root = std::file_args::path_argument(3)?;
         return archive::load(&root,&pin);
     }
-    if is_value(&d, mode, b"\"modules\"") {
+    if is_value(&d,mode,b"\"modules\"") || is_value(&d,mode,b"\"proofs\"") {
         let root = std::file_args::path_argument(2)?;
         let core = std::file_args::path_argument(3)?;
-        module_set::check(&d,&root,&core)?;
+        if is_value(&d,mode,b"\"proofs\"") { check_proofs(&d,&root,&core)?; }
+        else { module_set::check(&d,&root,&core)?; }
         return std::bytes::copy(b"ok");
     }
     if is_value(&d, mode, b"\"statuses\"") {

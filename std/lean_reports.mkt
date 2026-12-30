@@ -59,3 +59,69 @@ pub fn matches_axioms(line: &[u8], declaration: &[u8], dependencies: &[u8]) -> b
     if line.len() == 0 || start >= line.len()-1 { return false; }
     equal(&line[start..line.len()-1],&dependencies)
 }
+
+fn permitted(line: &[u8], name: &[u8], allowed: &[u8], allow_empty: bool) -> bool uses alloc {
+    let report = match axiom_line(&line) {
+        Some(row) => row,
+        None => { return false; },
+    };
+    let end = report.declaration.end;
+    if end <= 1 || end >= line.len() || !equal(&line[1..end],&name) { return false; }
+    if report.dependencies.len() == 0 { return allow_empty; }
+    let start = report.dependencies[0].start;
+    if line.len() == 0 || start >= line.len()-1 { return false; }
+    std::byte_fields::contains_line(&allowed,&line[start..line.len()-1])
+}
+
+pub fn ordered_axioms(log: &[u8], declarations: &[u8], allowed: &[u8], allow_empty: bool)
+    -> Option<Vec<Span>>
+{
+    let mut rows: Vec<Span> = vec_new();
+    if log.len() == 0 {
+        if declarations.len() != 0 { return None; }
+        return Some(rows);
+    }
+    let mut at = 0usize;
+    let mut expected = 0usize;
+    while at < log.len()
+        decreases log.len()-at
+    {
+        let line = std::byte_fields::text_line(&log,at)?;
+        let name = std::byte_fields::text_line(&declarations,expected)?;
+        if !permitted(&log[line.start..line.end],&declarations[name.start..name.end],&allowed,allow_empty) {
+            return None;
+        }
+        expected = name.next;
+        at = line.next;
+        let ok = vec_try_reserve(&mut rows,1);
+        if !ok { return None; }
+        vec_push(&mut rows,line);
+    }
+    if expected != declarations.len() { return None; }
+    Some(rows)
+}
+
+pub fn unique_axiom(log: &[u8], declaration: &[u8], allowed: &[u8], allow_empty: bool)
+    -> Option<Span>
+{
+    let mut selected = log.len();
+    let mut at = 0usize;
+    while at < log.len()
+        decreases log.len()-at
+    {
+        let row = std::byte_fields::text_line(&log,at)?;
+        at = row.next;
+        if row.start >= row.end || log[row.start] != 39 { continue; }
+        let stop = find(&log[0..row.end],b"' ",row.start+1);
+        if stop <= row.start+1 || stop >= row.end || !equal(&log[row.start+1..stop],&declaration) {
+            continue;
+        }
+        if selected != log.len() || !permitted(&log[row.start..row.end],&declaration,&allowed,allow_empty) {
+            return None;
+        }
+        selected = row.start;
+    }
+    let row = std::byte_fields::text_line(&log,selected)?;
+    if row.start >= row.end { return None; }
+    Some(row)
+}

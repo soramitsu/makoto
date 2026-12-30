@@ -1,0 +1,260 @@
+// The original register reader and the Lean axiom checker take different
+// packets. Keep the source extension, theorem lists and reported hashes
+// together so the standalone replay cannot silently omit one of the cases.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_order::sorted_ascii;
+use std::json_text::indented;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::file_args::path_argument;
+use std::sha256::hex;
+
+fn theorems() -> Option<Vec<u8>> uses alloc {
+    copy(b"[\"dispatch\",\"xRead\",\"xSet\",\"putXEq\",\"readBack\",\"vRead\",\"vPart\",\"vSet\",\"putVEq\",\"preservedZ\",\"differentZ\",\"fromLimbs\",\"importedZ\",\"stable\",\"sequence\"]")
+}
+
+fn load(dir: &[u8], name: &[u8], bound: usize) -> Option<Vec<u8>> uses fs,alloc {
+    let full = match std::path::join(&dir,&name) { Ok(bytes) => bytes, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&full,bound) { Ok(bytes) => Some(bytes), Err(_) => None, }
+}
+
+fn json(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let data = load(&dir,&name,33554432)?;
+    sorted_ascii(&data)
+}
+
+fn decimal(n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,n as u64);
+    finish(out)
+}
+
+fn pair(left: &[u8], right: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&left);
+    put(&mut out,b",");
+    put(&mut out,&right);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn projection(dir: &[u8], cells: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let doc = json(&dir,b"projection")?;
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 2 { return None; }
+    if !cells { return encoded(&doc,rows[0]); }
+    let keys = member_offsets(&doc,rows[1])?;
+    if keys.len() != 5 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let name = string(&doc,keys[i].key)?;
+        let names = array_offsets(&doc,keys[i].value)?;
+        let n = decimal(names.len())?;
+        add(&mut out,&name,&n,false)?;
+    }
+    object(&out)
+}
+
+// Empty controls are represented by []. The original reader returns
+// [Lean code, semantic labels, rejected labels, renamed labels].
+fn controls(dir: &[u8], i: usize) -> Option<Vec<u8>> uses fs,alloc {
+    let doc = json(&dir,b"controls")?;
+    let rows = array_offsets(&doc,0)?;
+    if i > 3 { return None; }
+    if rows.len() == 0 { return copy(b"[]"); }
+    if rows.len() != 4 { return None; }
+    if i == 0 { return string(&doc,rows[0]); }
+    let labels = array_offsets(&doc,rows[i])?;
+    let expected = [0usize,14,18,1];
+    if labels.len() != expected[i] { return None; }
+    encoded(&doc,rows[i])
+}
+
+fn source(out: &mut Vec<u8>, folder: &[u8], name: &[u8]) -> Option<()> uses alloc,fs {
+    let file = concat(&name,b".lean")?;
+    let text = load(&folder,&file,1048576)?;
+    add(&mut out,&name,&text,true)
+}
+
+fn files(dir: &[u8], folder: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let mut out: Vec<u8> = vec_new();
+    source(&mut out,&folder,b"RegisterBody")?;
+    source(&mut out,&folder,b"RegisterBodyChecked")?;
+    source(&mut out,&folder,b"RetailDecode")?;
+    source(&mut out,&dir,b"RegisterBodyObserved")?;
+    let extra = controls(&dir,0)?;
+    if !equal(&extra,b"[]") {
+        add(&mut out,b"RegisterBodyControls",&extra,true)?;
+    }
+    let raw = object(&out)?;
+    let canonical = sorted_ascii(&raw)?;
+    concat(&canonical,b"\n")
+}
+
+fn complete(dir: &[u8], lean: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let sources = json(&dir,b"files")?;
+    let names = std::json_members::sorted_keys(&sources)?;
+    let expected = array_offsets(&names,0)?;
+    if expected.len() != 4 && expected.len() != 5 { return None; }
+    let lines = load(&dir,b"completed",4096)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    for i in 0usize..expected.len() {
+        let row = std::byte_fields::text_line(&lines,at)?;
+        if row.start >= row.end || row.end > lines.len() { return None; }
+        add(&mut out,&lines[row.start..row.end],b"true",false)?;
+        at = row.next;
+    }
+    if at != lines.len() { return None; }
+    let present = object(&out)?;
+    let found = std::json_members::sorted_keys(&present)?;
+    if !equal(&names,&found) { return None; }
+    for i in 0usize..expected.len() {
+        if i >= expected.len() { return None; }
+        let key = string(&names,expected[i])?;
+        let file = concat(&key,b".log")?;
+        let log = load(&lean,&file,1048576)?;
+        if !std::utf8::valid(&log) { return None; }
+    }
+    copy(b"ok\n")
+}
+
+fn axioms(dir: &[u8], lean: &[u8], changed: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let labels = if changed { controls(&dir,1)? } else { theorems()? };
+    if equal(&labels,b"[]") { return None; }
+    let log = if changed { load(&lean,b"RegisterBodyControls.log",1048576)? }
+              else { load(&lean,b"RegisterBodyChecked.log",1048576)? };
+    let text = std::json_string::encode_ascii(&log)?;
+    let mut out = writer();
+    put(&mut out,b"[\"RegisterBody\",");
+    put(&mut out,&text);
+    put(&mut out,b",");
+    put(&mut out,&labels);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn hashes(dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let parts = json(&dir,b"parts")?;
+    let keys = member_offsets(&parts,0)?;
+    if keys.len() == 0 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let name = string(&parts,keys[i].key)?;
+        let text = string(&parts,keys[i].value)?;
+        let hash = hex(&text);
+        add(&mut out,&name,&hash,true)?;
+    }
+    object(&out)
+}
+
+fn adapters(dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let first = load(&dir,b"vector_sail.c",1048576)?;
+    let second = load(&dir,b"vector_continuous.h",1048576)?;
+    let a = hex(&first);
+    let b = hex(&second);
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"vector_sail.c",&a,true)?;
+    add(&mut out,b"vector_continuous.h",&b,true)?;
+    object(&out)
+}
+
+fn groups(dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let semantic = controls(&dir,1)?;
+    let rejected = controls(&dir,2)?;
+    let renamed = controls(&dir,3)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"semantic",&semantic,false)?;
+    add(&mut out,b"rejected",&rejected,false)?;
+    add(&mut out,b"renamed",&renamed,false)?;
+    object(&out)
+}
+
+fn version(dir: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let text = load(&dir,b"version",4096)?;
+    let range = std::byte_fields::trim_ascii(&text);
+    let data = copy(&text[range.start..range.end])?;
+    if !std::bytes::starts_with(&data,b"Lean (version 4.30.0,") { return None; }
+    Some(data)
+}
+
+fn report(dir: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let lean = version(&dir)?;
+    let sources = load(&dir,b"files",8388608)?;
+    let count = member_offsets(&sources,0)?;
+    let extra = controls(&dir,1)?;
+    let n = if equal(&extra,b"[]") { 4usize } else { 5usize };
+    if count.len() != n { return None; }
+    let modules = decimal(n)?;
+    let hash = hex(&sources);
+    let sections = hashes(&dir)?;
+    let context = adapters(&dir)?;
+    let cells = projection(&dir,true)?;
+    let names = theorems()?;
+    let changes = groups(&dir)?;
+    let observed = json(&dir,b"probe")?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"lean",&lean,true)?;
+    add(&mut out,b"leanchecker",b"true",false)?;
+    add(&mut out,b"model_sha256",b"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa",true)?;
+    add(&mut out,b"base_sha256",b"fd821c10dc096e4c4e5191f57aae5c73c6c90a686d7173509657b7f7dd379ee7",true)?;
+    add(&mut out,b"prelude_sha256",b"933e3d7529bc6a9518b6b2b346174f488a0517a3fd2383da1595ee71353c5ba2",true)?;
+    add(&mut out,b"stubs_sha256",b"8398ea2afc1a73d3b30c6a4106475986c65482eaa2b362c41027b2ae936cc494",true)?;
+    add(&mut out,b"adapter_sha256",&context,false)?;
+    add(&mut out,b"sections_sha256",&sections,false)?;
+    add(&mut out,b"files_sha256",&hash,true)?;
+    add(&mut out,b"modules",&modules,false)?;
+    add(&mut out,b"theorems",&names,false)?;
+    add(&mut out,b"cells",&cells,false)?;
+    add(&mut out,b"controls",&changes,false)?;
+    add(&mut out,b"probe",&observed,false)?;
+    let raw = object(&out)?;
+    let data = sorted_ascii(&raw)?;
+    let formatted = indented(&data,2)?;
+    concat(&formatted,b"\n")
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mode = path_argument(1)?;
+    let dir = path_argument(2)?;
+    if equal(&mode,b"adapter") {
+        let name = path_argument(3)?;
+        if !equal(&name,b"vector_sail.c") && !equal(&name,b"vector_continuous.h") &&
+           !equal(&name,b"register_body_probe.c") { return None; }
+        return load(&dir,&name,1048576);
+    }
+    if equal(&mode,b"version") { return version(&dir); }
+    if equal(&mode,b"bodies") { return projection(&dir,false); }
+    if equal(&mode,b"changes") {
+        let base = projection(&dir,false)?;
+        let cases = json(&dir,b"models")?;
+        return pair(&base,&cases);
+    }
+    if equal(&mode,b"report") { return report(&dir); }
+    let folder = path_argument(3)?;
+    if equal(&mode,b"files") { return files(&dir,&folder); }
+    if equal(&mode,b"complete") { return complete(&dir,&folder); }
+    if equal(&mode,b"axioms") { return axioms(&dir,&folder,false); }
+    if equal(&mode,b"controls") { return axioms(&dir,&folder,true); }
+    None
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid register audit input\n"); 1 },
+    }
+}

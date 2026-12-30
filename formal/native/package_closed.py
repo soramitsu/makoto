@@ -2,16 +2,20 @@
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
+if __name__ == "__main__" and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from core_arm import run as execute, signed
 from core_binding import encoded, run_checker
-from core_closed import ClosedCalls, FORMAL, run as closed_run
+from core_closed import ClosedCalls, FORMAL, abi_layout, closed_theorem, run as closed_run
 from core_expr import Term, Terms, Unsupported, boolean, num
 from core_binding import formatter_cache
-from macho import Image, proof_inventory, require
+from macho import Image, proof_inventory, require, words
 from core_stack import StackPointer, stack_read, stack_write
 
 NAMES = {
@@ -200,14 +204,21 @@ def add(image, core, work, results):
 def text_stack(routine, image, imports, probes, *, release=False, declaration=None):
     """Bind Flow's imports and the actual fetched words to the native stack checker."""
     import struct
-    from native_suite import linked_address
+
+    def linked_address(offset, register=None):
+        packet = dict(pc=routine.base + offset, code=[routine.get(offset)])
+        if register is not None:
+            packet["reg"] = register
+            packet["code"].append(routine.get(offset + 4))
+        mode = "call" if register is None else "got"
+        return int(run_checker("text_object", [mode], [encoded(packet)]))
 
     probe = routine.base + 0x20
-    slot, guard = linked_address(routine, 0x18, 16), linked_address(routine, 0x2c, 8)
+    slot, guard = linked_address(0x18, 16), linked_address(0x2c, 8)
     # Independently bind the memcpy byte count to the imported ABI and keep
     # the precise instruction diagnostic used by the domain controls.
     routine.fixed(0xac, [0x529fffe2])  # MOV W2, #65535
-    copy = linked_address(routine, 0xb0)
+    copy = linked_address(0xb0)
     require(probe in probes and image.bind_names.get(slot) == ("___chkstk_darwin", 1, 0),
             "unbound large frame probe")
     require(image.bind_names.get(guard) == ("___stack_chk_guard", 1, 0), "unbound guard")
@@ -216,7 +227,7 @@ def text_stack(routine, image, imports, probes, *, release=False, declaration=No
                 guard_slot=guard, memcpy=copy)
     mode = "--prefix"
     if declaration is not None:
-        failure = linked_address(routine, 4*len(routine.words)-4)
+        failure = linked_address(4*len(routine.words)-4)
         require(imports.get(failure) == "___stack_chk_fail", "unexpected epilogue")
         data.update(failure=failure, function={key: declaration[key] for key in ("ret", "params", "requires", "effects")})
         mode = "--closed"
@@ -354,7 +365,358 @@ def reject_bad_loans(image, core, *, literals_only=False):
     return len(plan["edits"]) + controls
 
 
+class FixtureDomains(PackageCalls):
+    """Expose the fetched instruction to the independent closed fixture evaluator."""
+    helper_total = True
+
+    def __init__(self, core, image, terms, available, address, raw):
+        super().__init__(core, image, terms, available)
+        self.start, self.code = address, words(raw)
+        self.calls = {}
+
+    def step(self, word, regs, get, put):
+        self.instruction = word
+        return super().step(word, regs, get, put)
+
+    def site(self, dest):
+        # Guard and progress observers need the exact PC before invocation.
+        word = self.instruction
+        require(word >> 26 == 37, "fixture handoff is not a BL instruction")
+        pc = dest - 4 * signed(word % 2**26, 26)
+        index = (pc - self.start) // 4
+        require(pc % 4 == 0 and 0 <= index < len(self.code) and self.code[index] == word,
+                "fixture call does not resolve to this callee")
+        return pc
+
+    def invoke(self, dest, regs, get):
+        condition = super().invoke(dest, regs, get)
+        self.calls.setdefault((self.instruction, dest), []).append(condition)
+        return condition
+
+
+class ChangedSlot(Exception):
+    """Stop the independent evaluator at the altered indirect return."""
+
+
+class UnitObserver(FixtureDomains):
+    """Capture fetch ancestry and ABI arguments from the forked evaluator."""
+    def __init__(self, core, image, t, names, start, raw, stop=None):
+        super().__init__(core, image, t, names, start, raw)
+        self.steps, self.visits, self.loans = [], {}, {}
+        self.stop = stop
+
+    def step(self, word, regs, get, put):
+        rn = word >> 5 & 31
+        base = StackPointer(0) if rn == 31 else regs.get(rn)
+        # Forks copy regs. Each child refers to the exact preceding fetch.
+        self.steps.append([regs.get("guardStep", 0), word, len(regs.get(-3, ())),
+                           base.offset if isinstance(base, StackPointer) else None])
+        regs["guardStep"] = len(self.steps)
+        return super().step(word, regs, get, put)
+
+    def invoke(self, dest, regs, get):
+        pc = self.site(dest)
+        cache = dest == self.cache_entry
+        callee = dest
+        if cache:
+            callee, = [a for a, (name, _) in self.entries.items() if name == "literal::format"]
+        name, fn = self.entries[callee]
+        self.visits.setdefault((pc, dest), []).append([regs["guardStep"], len(regs[-3])])
+        loans = self.loans.setdefault((pc, dest), set())
+
+        def add(pointer, size, label):
+            require(isinstance(pointer, StackPointer), "mutable loan lacks a private stack base")
+            if (pc, label) == self.stop:
+                raise ChangedSlot(pointer.offset, size)
+            loans.add((label, pointer.offset, size))
+
+        reg = 0
+        for param in fn["params"]:
+            mode, index = param["mode"], param["local"]
+            if mode == "Ghost":
+                continue
+            ty = fn["locals"][index]["ty"]
+            if isinstance(ty, dict) and "Slice" in ty:
+                if mode == "RefMut":
+                    desc = regs[reg].offset
+                    size = stack_read(self.t, regs, desc+8, 64).literal
+                    require(isinstance(size, int), "unbounded mutable slice")
+                    add(stack_read(self.t, regs, desc, 64), size, f"X{reg} mutable slice")
+                else:
+                    require(mode == "Ref", "unexpected slice ABI")
+                reg += 1
+            else:
+                layout = abi_layout(self.core, ty)
+                if mode == "RefMut" or mode == "Value" and layout.size > 16:
+                    add(regs[reg], layout.size, f"X{reg} writable object")
+                reg += 1 if mode != "Value" or layout.size > 16 else (layout.size+7)//8
+        result = abi_layout(self.core, fn["ret"])
+        if result.size > 16:
+            add(regs[8], result.size, "X8 indirect result")
+        if cache:
+            for r in (3, 4):
+                add(regs[r], 2, f"X{r} literal cache")
+        return super().invoke(dest, regs, get)
+
+
+def unit_steps(image, core, names, base, raw, stop=None):
+    t = Terms()
+    t.concrete_stack = True
+    observer = UnitObserver(core, image, t, names, base, raw, stop)
+    paths, excluded = execute(raw, {}, t, boolean(True), 1, True, base, image, calls=observer)
+    require(paths and not excluded, f"incomplete fixture execution: {excluded}")
+    total, _ = t.outcomes(paths, 1)
+    return observer, closed_theorem(t, f"complete{base}", total)
+
+
+def observe_guard_units(image, core, request, changed=False):
+    """Observe the requested Core executions and the stop reached by the X8 edit."""
+    names = {"::".join(fn["name"][k] for k in ("module", "name")) for fn in core["fns"]}
+    if changed:
+        header, raw = request.split(b"\n", 1)
+        start, pc = json.loads(header)
+        try:
+            unit_steps(image, core, names, start, raw, (pc, "X8 indirect result"))
+        except ChangedSlot as stop:
+            return stop.args
+        raise ValueError("missing hidden-return control")
+
+    observations = []
+    entries = image.core_entries(core)
+    for fid, start in json.loads(request):
+        base, raw = entries[fid]
+        require(start == base, "fixture starts at another PC")
+        trace, whole = unit_steps(image, core, names, base, raw)
+        calls = [[pc, dest, trace.entries[dest][0] if dest != trace.cache_entry else trace.cache_symbol,
+                  trace.visits[pc, dest], sorted(loans)] for (pc, dest), loans in sorted(trace.loans.items())]
+        observations.append([base, trace.steps, calls, whole])
+    return observations
+
+
+def literal_observations(image, core):
+    """Expose registers and stack cells before each transfer to the fixture proof generator."""
+    from core_stack import PointerByte
+
+    class StackTrace(FixtureDomains):
+        def invoke(self, dest, regs, get):
+            def slot(value):
+                return value.offset if isinstance(value, StackPointer) else None
+
+            def cell(byte):
+                if isinstance(byte, Term):
+                    return byte.literal
+                if isinstance(byte, PointerByte) and isinstance(byte.value, StackPointer):
+                    return [byte.value.offset, byte.index]
+                return False
+
+            cached = dest == self.cache_entry
+            self.frames.append(dict(pc=self.site(dest), target=dest, cache=cached,
+                                    callee=self.cache_symbol if cached else self.entries[dest][0],
+                                    pointers=[slot(regs.get(i)) for i in range(9)],
+                                    x1=getattr(regs.get(1), "literal", None),
+                                    cells=[cell(v) for v in regs[-3]]))
+            return super().invoke(dest, regs, get)
+
+    names = {'::'.join(fn['name'][k] for k in ('module', 'name')) for fn in core['fns']}
+    frames, bodies = [], bytearray()
+    for fid, (pc, body) in image.core_entries(core).items():
+        fn = core['fns'][fid]
+        if fn['name']['module'] != 'literal' or not fn['test']:
+            continue
+        terms = Terms()
+        terms.concrete_stack = True
+        trace = StackTrace(core, image, terms, names, pc, body)
+        trace.frames = []
+        paths, excluded = execute(body, {}, terms, boolean(True), 1, True, pc, image, calls=trace)
+        bodies.extend(body)
+        frames.append(dict(fid=fid, start=pc, end=len(bodies), paths=len(paths), excluded=len(excluded),
+                           frames=trace.frames, **{k: fn[k] for k in ('name','ret','params','requires','effects')}))
+    return frames, bodies
+
+
+def closed_observations(image, core):
+    from core_closed import CASES
+
+    selected = CASES | NAMES
+    entries = image.core_entries(core)
+    names = {i: "{module}::{name}".format(**core["fns"][i]["name"]) for i in entries}
+    targets = {pc: image.function(pc)[0] for pc in image.starts}
+    targets.update({pc: names[i] for i, (pc, _) in entries.items()})
+    fixtures, code = [], bytearray()
+    for fid, (base, body) in entries.items():
+        if names[fid] not in selected:
+            continue
+        fn = core["fns"][fid]
+        terms = Terms()
+        terms.concrete_stack = True
+        calls = FixtureDomains(core, image, terms, set(names.values()), base, body)
+        paths, excluded = execute(body, {}, terms, boolean(True), 1, True, base, image, calls=calls)
+        total, _ = terms.outcomes(paths, 1)
+        observed = []
+        for (word, dest), guards in calls.calls.items():
+            claim = boolean(True)
+            for guard in guards:
+                claim = terms.both(claim, guard)
+            observed.append([word, dest, claim.name])
+        code.extend(body)
+        fixtures.append([names[fid], base, len(code), fid, fn["ret"], fn["effects"], fn["params"],
+                         fn["requires"], len(paths), len(excluded), total.name, list(terms.vars.items()),
+                         [[v.name, v.width, expr] for v, expr in terms.lines], observed])
+    doc = dict(selected=sorted(selected), fixtures=fixtures,
+               targets=[[pc, name, pc in image.starts] for pc, name in sorted(targets.items())],
+               controls=reject_bad_loans(image, core, literals_only=True))
+    return doc, code
+
+
+TEXT_FIXTURE = "text::owns_validated_bytes_and_preserves_failures"
+
+
+def text_observations(image, core, *, visit=None):
+    """Observe the two closed routines through the independent ARM evaluator."""
+    entries = {"::".join(core["fns"][i]["name"][k] for k in ("module", "name")): (core["fns"][i], pc, raw)
+               for i, (pc, raw) in image.core_entries(core).items()}
+    short, base, raw = entries["payload::byte_and_string_payloads"]
+    writer, write, _ = entries["text::write"]
+    validator, utf, _ = entries["simdutf8::valid_utf8"]
+    _, start, code = entries[TEXT_FIXTURE]
+
+    def signature(fn):
+        return dict(modes=[a["mode"] for a in fn["params"]], ret=fn["ret"], requires=fn["requires"], effects=fn["effects"])
+
+    def integer(x):
+        return x.literal if isinstance(x, Term) else None
+
+    def pointer(x):
+        require(isinstance(x, StackPointer), "non-private stack reference")
+        return x.offset
+
+    def initialized(cells):
+        return all(isinstance(x, Term) and x.width == 8 for x in cells)
+
+    def project(mode, observations, body):
+        return json.loads(run_checker("release/text_loans", [mode], [encoded(observations), body]))
+
+    terms = Terms()
+    terms.concrete_stack = True
+    if visit is not None:
+        # Reachability is checked by executing the inverted branch, without
+        # imposing the original guard shape on the modified instruction.
+        class Witness(PackageCalls):
+            hits = 0
+
+            def step(self, word, regs, get, put):
+                Witness.hits += int(word == visit)
+                return super().step(word, regs, get, put)
+        execute(raw, {}, terms, boolean(True), 1, True, base, image, calls=Witness(core, image, terms, entries))
+        return Witness.hits
+
+    types = [writer["locals"][arg["local"]]["ty"] for arg in writer["params"]]
+    abi = dict(base=base, utf=utf, short=signature(short), writer=signature(writer), validator=signature(validator),
+               types=types, size=abi_layout(core, types[-1]).size if types else None)
+    spec = project("--setup", abi, raw)
+    sites, declarations, seen = {}, [], []
+
+    class TextCalls(PackageCalls):
+        def step(self, word, regs, get, put):
+            self.word = word
+            return super().step(word, regs, get, put)
+
+        def invoke(self, dest, regs, get):
+            pc = dest - 4*signed(self.word % 2**26, 26)
+            desc = pointer(regs[0])
+            data = pointer(stack_read(self.t, regs, desc, 64))
+            size = integer(stack_read(self.t, regs, desc+8, 64))
+            begin, arg = integer(get(1, 64)), integer(get(2, 64))
+            cells = regs[-3]
+            obs = dict(base=start, utf=utf, write=write, pc=pc, word=self.word, dest=dest, descriptor=desc, data=data,
+                       frame=len(cells), bytes=size, start=begin, arg=arg)
+            if dest == utf:
+                obs["octets"] = [integer(b) for b in cells[data+begin:data+arg]] if None not in (begin, arg) else []
+            elif dest == write:
+                obj = pointer(regs[3])
+                prefix = cells[obj:obj+65535]
+                valid = len(prefix) == 65535 and initialized(prefix)
+                obs.update(text=obj, initialized=valid, octets=[integer(b) for b in prefix[:2]],
+                           output=size is not None and initialized(cells[data:data+size]),
+                           used=integer(stack_read(self.t, regs, obj+65536, 64)) if valid else None)
+            row = project("--loan", obs, code)
+            require(sites.setdefault(pc, row) == row, "unresolved Text handoff")
+            guard = super().invoke(dest, regs, get)
+            declarations.append(closed_theorem(self.t, f"arguments{pc}", guard))
+            if dest == utf:
+                regs[0] = num(int(row["returns"]), 64)
+            return guard
+
+    class ShortCalls(PackageCalls):
+        def step(self, word, regs, get, put):
+            if word == spec["compare"]:
+                seen.append((get(8, 64), get(11, 64)))
+            require(word != spec["word"], "short buffer reached UTF-8 validation")
+            return super().step(word, regs, get, put)
+
+    text, proof = closed_text(image, core, entries.keys(), TextCalls, release=True)
+    require(not text["excluded_paths"], "incomplete closed Text proof")
+    declarations.append(proof)
+    paths, bad = execute(raw, {}, terms, boolean(True), 1, True, base, image,
+                         calls=ShortCalls(core, image, terms, entries.keys()))
+    require(paths and not bad and seen, "unaccounted short fixture path")
+    total, _ = terms.outcomes(paths, 1)
+    declarations.append(closed_theorem(terms, "shortReturns", total))
+    for i, (length, left) in enumerate(seen):
+        declarations.append(closed_theorem(terms, f"shortCompared{i}", terms.op(length, ">", left)))
+    spec["site"]["unsigned_length_and_room"] = sorted({(integer(n), integer(r)) for n, r in seen})
+    return [*sites.values(), spec["site"]], declarations, (base, raw), (start, code, write, utf), spec["word"]
+
+
+def fixture_trace(mode, binary, source, *paths):
+    """Expose the independent executions, leaving the site checks and evidence to Makoto."""
+    image = Image(Path(binary))
+    core = json.loads(Path(source).read_bytes())
+    if mode in ("units", "changed"):
+        request, = paths
+        result = observe_guard_units(image, core, Path(request).read_bytes(), mode == "changed")
+    elif mode in ("literal", "closed"):
+        body, = paths
+        observe = literal_observations if mode == "literal" else closed_observations
+        result, code = observe(image, core)
+        Path(body).write_bytes(code)
+    elif mode == "text":
+        sites, declarations, _, _, forbidden = text_observations(image, core)
+        result = dict(sites=sites, declarations=declarations, forbidden=forbidden)
+    elif mode == "changes":
+        from copy import copy
+
+        word, *changed = paths
+        require(len(changed) == 4, "missing Text fixture control")
+        diagnostics = []
+        for path in changed:
+            altered = copy(image)
+            altered.data = Path(path).read_bytes()
+            if len(diagnostics) == 3:
+                visits = text_observations(altered, core, visit=int(word))
+                result = dict(diagnostics=diagnostics, visited=visits)
+                break
+            try:
+                text_observations(altered, core)
+            except ValueError as exc:
+                diagnostics.append(str(exc))
+            else:
+                raise ValueError("fixture mutation survived")
+    else:
+        raise ValueError("unknown fixture trace")
+    sys.stdout.buffer.write(encoded(result))
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--observe-checked"]:
+        binary, source, work, inputs, record = map(Path, sys.argv[2:])
+        results = json.loads(inputs.read_bytes())
+        add(Image(binary), json.loads(source.read_bytes()), work, results)
+        record.write_text(json.dumps(results["package-closed"], separators=(",", ":")))
+        sys.exit(0)
+    if sys.argv[1:2] == ["--fixture-trace"]:
+        fixture_trace(*sys.argv[2:])
+        sys.exit(0)
     parser = argparse.ArgumentParser(description=reject_bad_loans.__doc__)
     parser.add_argument("--mutations", action="store_true", required=True)
     parser.add_argument("image", type=Path)

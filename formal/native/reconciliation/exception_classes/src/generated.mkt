@@ -1,0 +1,254 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::template::render_one;
+use std::template::render_two;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_object::Index;
+use std::byte_map::contains;
+use std::byte_map::insert;
+
+fn kind(d: &[u8], op: usize, tag: &[u8]) -> bool {
+    is_value(&d,item(&d,op,0),&tag)
+}
+
+fn integer(d: &[u8], op: usize, ec: &[u8]) -> Option<u64> uses alloc {
+    let call = item(&d,op,1);
+    let args = item(&d,call,2);
+    let dest = render_one(b"[\"ref\",\"@0@\"]",&ec)?;
+    let macro_call = item(&d,args,1);
+    let xs = item(&d,macro_call,2);
+    let lit = item(&d,xs,0);
+    if !kind(&d,op,b"\"eval\"") || !kind(&d,call,b"\"call\"") ||
+       !is_value(&d,item(&d,call,1),b"\"CONVERT_OF:sail_int:mach_int\"") ||
+       count(&d,args)? != 2 || !is_value(&d,item(&d,args,0),&dest) ||
+       !kind(&d,macro_call,b"\"call\"") ||
+       !is_value(&d,item(&d,macro_call,1),b"\"INT64_C\"") || count(&d,xs)? != 1 ||
+       !kind(&d,lit,b"\"lit\"") { return None; }
+    let value = string(&d,item(&d,lit,1))?;
+    if value.len() > 2 && std::bytes::starts_with(&value,b"0x") {
+        return std::hex::parse_u64(&value[2..value.len()]);
+    }
+    std::decimal::parse_u64(&value)
+}
+
+fn signature(d: &[u8], head: usize, prefix: usize, a64: bool) -> Option<Vec<u8>> uses alloc {
+    let name = item(&d,head,1);
+    let args = item(&d,head,2);
+    if count(&d,head)? != 3 || !kind(&d,head,b"\"void\"") ||
+       !kind(&d,item(&d,args,0),b"\"struct ztuple_z8z5izCz0z5bv1z9*\"") ||
+       !is_value(&d,item(&d,args,1),b"[\"enum zException\",\"zexceptype\"]") ||
+       !is_value(&d,item(&d,prefix,0),b"[\"declare\",\"zil_is_valid\",\"bool\"]") ||
+       !is_value(&d,item(&d,prefix,1),b"[\"assign\",\"zil_is_valid\",[\"var\",\"true\"],false]") {
+        return None;
+    }
+    let n = if a64 { 4usize } else { 2usize };
+    if count(&d,prefix)? != n+2 { return None; }
+    if a64 {
+        if !is_value(&d,name,b"\"zAArch64_ExceptionClass\"") || count(&d,args)? != 3 ||
+           !is_value(&d,item(&d,args,2),b"[\"uint64_t\",\"ztarget_el\"]") ||
+           !is_value(&d,item(&d,prefix,2),b"[\"declare\",\"zfrom_32\",\"bool\"]") ||
+           !is_value(&d,item(&d,prefix,3),b"[\"assign\",\"zfrom_32\",[\"call\",\"zUsingAArch32\",[[\"var\",\"UNIT\"]]],false]") {
+            return None;
+        }
+    } else if !is_value(&d,name,b"\"zAArch32_ExceptionClass\"") || count(&d,args)? != 2 {
+        return None;
+    }
+    let init = item(&d,prefix,n);
+    let pointer = item(&d,item(&d,item(&d,init,1),2),0);
+    let ec = string(&d,item(&d,pointer,1))?;
+    let slot = render_one(b"[\"eval\",[\"call\",\"RECREATE:sail_int\",[[\"ref\",\"@0@\"]]]]",&ec)?;
+    let name_parts = std::byte_pattern::full_match(&ec,b"zghz3@d@")?;
+    if name_parts.len() != 1 || !is_value(&d,init,&slot) ||
+       integer(&d,item(&d,prefix,n+1),&ec)? != 0 { return None; }
+    Some(ec)
+}
+
+// Check the value copied to the first result component. The separate
+// width reader covers the syndrome and the copy to the caller's slot.
+fn component(tail: &[u8], ec: &[u8]) -> Option<()> uses alloc {
+    let raw = std::source_text::compact(&tail)?;
+    let split = b"uint64_tzil;";
+    let pos = find(&raw,&split,0);
+    if !std::source_text::unique(&raw,&split) || pos >= raw.len() ||
+       split.len() > raw.len()-pos { return None; }
+    let names = std::byte_pattern::full_match(&raw[0..pos],
+        b"zgsz3@d@;CREATE(ztuple_z8z5izCz0z5bv1z9)(&zgsz3@d@);{__label__cleanup_@d@,end_cleanup_@d@;RECREATE(sail_int)(&zghz3@d@);COPY(sail_int)(&zghz3@d@,@w@);")?;
+    if names.len() != 7 || !equal(&names[0],&names[1]) || !equal(&names[4],&names[5]) ||
+       !equal(&names[6],&ec) { return None; }
+    let saved = render_one(b"zghz3@0@",&names[4])?;
+    let start = pos+split.len();
+    if equal(&saved,&ec) || !std::source_text::unique(&raw[start..raw.len()],&saved) { return None; }
+    let pattern = render_one(b"COPY(sail_int)(&((&zgsz3@@d@@)->ztup0),@0@);",&saved)?;
+    let hit = std::byte_pattern::search(&raw,&pattern,start)?;
+    if hit.captures.len() != 1 { return None; }
+    Some(())
+}
+
+fn temporary(name: &[u8]) -> bool uses alloc {
+    if let Some(a) = std::byte_pattern::full_match(&name,b"zgaz3@d@") { return a.len() == 1; }
+    if let Some(s) = std::byte_pattern::full_match(&name,b"zgsz3@d@") { return s.len() == 1; }
+    false
+}
+
+// Lower each arm independently. An origin assertion must depend on
+// from_32 itself or a local initialized to its negation on that path.
+fn arm(out: &mut Writer, d: &[u8], code: &[usize], start: usize, end: usize,
+       ec: &[u8], dest: &[u8], a64: bool) -> Option<()> uses alloc,io
+{
+    if start >= end || end > code.len() || end-start < 2 { return None; }
+    let value = integer(&d,code[start],&ec)?;
+    let mut valid = true;
+    let mut origin = 0usize;
+    let mut seen = std::byte_map::empty();
+    for i in start+1..end {
+        if i >= code.len() || i >= end { return None; }
+        let op = code[i];
+        let target = string(&d,item(&d,op,1))?;
+        let rhs = item(&d,op,2);
+        if kind(&d,op,b"\"declare\"") {
+            if contains(&seen,&target) || equal(&target,&dest) || !temporary(&target) { return None; }
+            let ty = string(&d,rhs)?;
+            if !equal(&ty,b"bool") && !equal(&ty,b"unit") { return None; }
+            insert(&mut seen,&target,&ty)?;
+            continue;
+        }
+        if !kind(&d,op,b"\"assign\"") { return None; }
+        if equal(&target,b"zil_is_valid") {
+            if !valid || !is_value(&d,rhs,b"[\"var\",\"false\"]") { return None; }
+            valid = false;
+        } else if equal(&target,&dest) {
+            if i+1 != end { return None; }
+            if !is_value(&d,rhs,b"[\"var\",\"UNIT\"]") {
+                let args = item(&d,rhs,2);
+                let pred = item(&d,args,0);
+                if !a64 || !kind(&d,rhs,b"\"call\"") ||
+                   !is_value(&d,item(&d,rhs,1),b"\"sail_assert\"") ||
+                   count(&d,args)? != 2 || !kind(&d,item(&d,args,1),b"\"string\"") ||
+                   !kind(&d,pred,b"\"var\"") { return None; }
+                let flag = string(&d,item(&d,pred,1))?;
+                if equal(&flag,b"zfrom_32") {
+                    origin = 1;
+                } else {
+                    let state = std::byte_map::get(&seen,&flag)?;
+                    if !equal(&state,b"negated") { return None; }
+                    origin = 2;
+                }
+            }
+        } else {
+            let ty = std::byte_map::get(&seen,&target)?;
+            if equal(&ty,b"bool") {
+                if !is_value(&d,rhs,b"[\"call\",\"not\",[[\"var\",\"zfrom_32\"]]]") {
+                    eprint_bytes(b"origin negation\n");
+                    return None;
+                }
+                insert(&mut seen,&target,b"negated")?;
+            } else {
+                if !equal(&ty,b"unit") || !is_value(&d,rhs,b"[\"var\",\"UNIT\"]") { return None; }
+                insert(&mut seen,&target,b"assigned")?;
+            }
+        }
+    }
+    if end == 0 || end > code.len() { return None; }
+    let last = string(&d,item(&d,code[end-1],1))?;
+    if !equal(&last,&dest) { return None; }
+    number(&mut out,value);
+    if valid { put(&mut out,b",true,"); } else { put(&mut out,b",false,"); }
+    if origin == 0 { put(&mut out,b"\"either\"]"); }
+    else if origin == 1 { put(&mut out,b"\"a32\"]"); }
+    else { put(&mut out,b"\"a64\"]"); }
+    Some(())
+}
+
+fn jump(d: &[u8], op: usize) -> Option<usize> {
+    if count(&d,op)? != 2 || !kind(&d,op,b"\"jump\"") { return None; }
+    let next = unsigned(&d,item(&d,op,1))?;
+    if next > d.len() as u64 { return None; }
+    Some(next as usize)
+}
+
+fn selector(out: &mut Writer, tags: &[u8], table: &Index, d: &[u8], code: &[usize],
+            ec: &[u8], a64: bool) -> Option<()> uses alloc,io
+{
+    if code.len() < 5 || !kind(&d,code[0],b"\"declare\"") ||
+       !is_value(&d,item(&d,code[0],2),b"\"unit\"") { return None; }
+    let dest = string(&d,item(&d,code[0],1))?;
+    let end = code.len()-2;
+    let mut j = 1usize;
+    let mut n = 0usize;
+    while j < end decreases end-j {
+        if j >= code.len() { return None; }
+        let op = code[j];
+        if !kind(&d,op,b"\"test\"") { break; }
+        let pred = item(&d,op,1);
+        let lhs = item(&d,pred,1);
+        if !kind(&d,pred,b"\"!=\"") || !kind(&d,lhs,b"\"var\"") ||
+           !is_value(&d,item(&d,pred,2),b"[\"var\",\"zexceptype\"]") { return None; }
+        let name = string(&d,item(&d,lhs,1))?;
+        let tag = unsigned(&tags,std::json_object::get(&table,&name)?)?;
+        if n >= 41 || code.len()-j < 4 || unsigned(&d,item(&d,op,2))? != (j+3) as u64 ||
+           jump(&d,code[j+2])? != j+3 { return None; }
+        let next = jump(&d,code[j+1])?;
+        if next <= j+3 || next >= end || next > code.len() || !kind(&d,code[next-1],b"\"jump\"") ||
+           jump(&d,code[next-1])? != end {
+            eprint_bytes(b"selector common join\n");
+            return None;
+        }
+        if n > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,tag);
+        put(&mut out,b",");
+        arm(&mut out,&d,&code,j+3,next-1,&ec,&dest,a64)?;
+        j = next;
+        n += 1;
+    }
+    let fallback = render_one(b"[\"assign\",\"@0@\",[\"call\",\"zUnreachable\",[[\"var\",\"UNIT\"]]],false]",&dest)?;
+    if j > end || end-j != 2 || j >= code.len() || j+1 >= code.len() ||
+       !is_value(&d,code[j],&fallback) || jump(&d,code[j+1])? != end {
+        eprint_bytes(b"fallback\n");
+        return None;
+    }
+    if end >= code.len() || code.len()-end < 2 || !kind(&d,code[end],b"\"declare\"") ||
+       !is_value(&d,item(&d,code[end],2),b"\"unit\"") { return None; }
+    let local = string(&d,item(&d,code[end],1))?;
+    let assignment = render_two(b"[\"assign\",\"@0@\",[\"var\",\"@1@\"],false]",&local,&dest)?;
+    if !is_value(&d,code[end+1],&assignment) || (a64 && n != 39) || (!a64 && n != 22) { return None; }
+    Some(())
+}
+
+pub fn read(tags: &[u8], d: &[u8], a64: bool) -> Option<Vec<u8>> {
+    if count(&d,0)? != 5 { return None; }
+    let table = std::json_object::index(&tags,0)?;
+    let ec = signature(&d,item(&d,0,0),item(&d,0,1),a64)?;
+    let code = array_offsets(&d,item(&d,0,2))?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    selector(&mut out,&tags,&table,&d,&code,&ec,a64)?;
+    put(&mut out,b"],[");
+    let blocks = array_offsets(&d,item(&d,0,3))?;
+    if (a64 && blocks.len() != 2) || (!a64 && blocks.len() != 1) { return None; }
+    for i in 0usize..blocks.len() {
+        if i >= blocks.len() || count(&d,blocks[i])? != 1 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put_json(&mut out,&d,item(&d,blocks[i],0))?;
+    }
+    put(&mut out,b"]]");
+    let tail = string(&d,item(&d,0,4))?;
+    match component(&tail,&ec) {
+        Some(_) => {},
+        None => { eprint_bytes(b"EC result component\n"); return None; },
+    }
+    let data = finish(out)?;
+    if data.len() < 5 { return None; }
+    Some(data)
+}

@@ -1,0 +1,155 @@
+// Verify the benchmark package layout and Ofuda evidence independently
+// of recompilation. Never open paths supplied by the manifest or receipt.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::json::field;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_members::sorted_keys;
+use std::json_order::sorted_ascii;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&root,&name)?;
+    match std::file_snapshot::read(&p,67108864) { Ok(raw) => Some(raw), Err(_) => None, }
+}
+
+fn document(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let raw = read(&root,b"manifest.json")?;
+    let doc = match sorted_ascii(&raw) {
+        Some(data) => data,
+        None => { eprint_bytes(b"Expecting a complete manifest\n"); return None; },
+    };
+    let formatted = std::json_text::indented(&doc,2)?;
+    let canonical = concat(&formatted,b"\n")?;
+    if !equal(&raw,&canonical) { eprint_bytes(b"noncanonical manifest\n"); return None; }
+    let keys = sorted_keys(&doc)?;
+    let required = b"[\"commands\",\"exit\",\"files\",\"format\",\"platform\",\"samples\",\"thread_cpu\",\"tools\",\"versions\"]";
+    if !equal(&keys,&required) || !std::json::is_value(&doc,field(&doc,0,b"format"),b"1") ||
+       std::json_value::boolean(&doc,field(&doc,0,b"thread_cpu")) == None {
+        eprint_bytes(b"unknown manifest schema\n"); return None;
+    }
+    Some(doc)
+}
+
+fn paths(root: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let tree = match std::file_manifest::tree(&root,65536,20,1099511627776) {
+        Some(files) => files,
+        None => { eprint_bytes(b"archive contains a symlink, special file or unreadable entry\n"); return None; },
+    };
+    let files = std::json_members::omit_fields(&tree,0,b"[\"manifest.json\"]")?;
+    let saved = encoded(&doc,field(&doc,0,b"files"))?;
+    if !equal(&files,&saved) { eprint_bytes(b"incomplete or changed archive\n"); return None; }
+    Some(files)
+}
+
+fn layout(files: &[u8], total: usize) -> Option<std::byte_pool::Pool> uses alloc {
+    let names = b"[\"main.rs\",\"oracles.rs\",\"selfcheck.rs\",\"timing.rs\",\"measure\",\"measurement.log\",\"trials.csv\",\"kernel.c\",\"kernel.o\",\"package/Kamotsu.lock\",\"package/Kamotsu.toml\",\"package/src/reconciliation.mkt\",\"package/src/reconciliation.proof.mkt\",\"package/src/reconciliation.spec.mkt\",\"package/target/release/niue_fee_reconciliation\",\"package/target/release/niue_fee_reconciliation.ofuda\"]";
+    let rows = array_offsets(&names,0)?;
+    let mut required = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&names,rows[i])?;
+        let id = intern(&mut required,&name)?;
+        if id != i { return None; }
+    }
+    let prefix = b"package/target/release/niue_fee_reconciliation.evidence/";
+    let all = member_offsets(&files,0)?;
+    if rows.len() != 16 || total > 65536 || all.len() != total+16 { return None; }
+    let mut leaves = pool();
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        let key = string(&files,all[i].key)?;
+        if locate(&required,&key) != None { continue; }
+        if !starts_with(&key,&prefix) || prefix.len() >= key.len() || key.len()-prefix.len() != 64 ||
+           !std::hex::is_lowercase(&key[prefix.len()..key.len()]) { return None; }
+        let id = concat(b"sha256:",&key[prefix.len()..key.len()])?;
+        let stored = intern(&mut leaves,&id)?;
+    }
+    if size(&leaves) != total { return None; }
+    Some(leaves)
+}
+
+fn ofuda(root: &[u8], supplied: &std::byte_pool::Pool) -> Option<()> uses alloc,fs {
+    let raw = read(&root,b"package/target/release/niue_fee_reconciliation.ofuda")?;
+    let doc = std::json_object::checked(&raw)?;
+    let claims = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    if claims.len() != size(&supplied) { return None; }
+    let mut seen = pool();
+    for i in 0usize..claims.len() {
+        if i >= claims.len() { return None; }
+        let digest = string(&doc,field(&doc,claims[i],b"evidence"))?;
+        let id = intern(&mut seen,&digest)?;
+        if locate(&supplied,&digest) == None || id != i { return None; }
+    }
+    Some(())
+}
+
+fn evidence(root: &[u8], files: &[u8], total: usize) -> Option<()> uses alloc,fs,io {
+    let addresses = match layout(&files,total) {
+        Some(keys) => keys,
+        None => { eprint_bytes(b"unexpected package layout\n"); return None; },
+    };
+    if ofuda(&root,&addresses) == None {
+        eprint_bytes(b"Ofuda evidence inventory mismatch\n"); return None;
+    }
+    let dir = path(&root,b"package/target/release/niue_fee_reconciliation.evidence")?;
+    for i in 0usize..total {
+        let expected = std::byte_pool::entry(&addresses,i)?;
+        let name = std::makoto_digest::key(&expected)?;
+        let raw = read(&dir,&name)?;
+        let actual = std::makoto_digest::v1(b"evidence",&raw)?;
+        if !equal(&expected,&actual) {
+            eprint_bytes(b"evidence digest mismatch "); eprint_bytes(&name); eprint_bytes(b"\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn trusted_tools(dir: &[u8], doc: &[u8]) -> Option<()> uses alloc,fs {
+    let values = encoded(&doc,field(&doc,0,b"tools"))?;
+    let keys = sorted_keys(&values)?;
+    if !equal(&keys,b"[\"kamotsu\",\"makotoc\"]") { return None; }
+    for i in 0usize..2usize {
+        let name = string(&keys,std::json::item(&keys,0,i))?;
+        let file = path(&dir,&name)?;
+        let saved = string(&values,field(&values,0,&name))?;
+        match std::file_snapshot::digest(&file,1099511627776) {
+            Ok(actual) => { if !equal(&actual.hash,&saved) { return None; } },
+            Err(_) => { return None; },
+        }
+    }
+    Some(())
+}
+
+// The independent benchmark supplies both compile command lists. Select
+// only after the manifest's discriminator has passed its type check.
+pub fn check(root: &[u8], tools: &[u8], total: u64, observer: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || tools.len() == 0 || total > 65536 { return None; }
+    let doc = document(&root)?;
+    let files = paths(&root,&doc)?;
+    evidence(&root,&files,total as usize)?;
+    let pins = sorted_ascii(&observer)?;
+    let drivers = encoded(&pins,field(&pins,0,b"drivers"))?;
+    let names = b"[\"main.rs\",\"oracles.rs\",\"selfcheck.rs\",\"timing.rs\"]";
+    let actual = std::json_members::select_fields(&files,0,&names)?;
+    if !equal(&actual,&drivers) { eprint_bytes(b"benchmark driver changed\n"); return None; }
+    if trusted_tools(&tools,&doc) == None { eprint_bytes(b"need the matching trusted tool pair\n"); return None; }
+    let cpu = std::json_value::boolean(&doc,field(&doc,0,b"thread_cpu"))?;
+    let required = if cpu { field(&pins,0,b"thread") } else { field(&pins,0,b"plain") };
+    let flags = encoded(&pins,required)?;
+    let observed = encoded(&doc,field(&doc,0,b"commands"))?;
+    if !equal(&flags,&observed) { eprint_bytes(b"unexpected compiler flags\n"); return None; }
+    Some(doc)
+}

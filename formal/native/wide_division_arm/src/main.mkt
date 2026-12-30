@@ -1,0 +1,368 @@
+mod machine;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::ordered_object;
+use std::source_text::replace_unique;
+
+fn read(path:&[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&path,1048576) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn write(path:&[u8], data:&[u8]) -> Option<()> uses fs {
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn rhs(out:&mut Writer, i:usize) uses alloc {
+    if i == 0 { put(&mut out,b"(n d : Nat) : zeroPath n d"); }
+    else if i == 1 { put(&mut out,b"(n d : Nat) : wordPath n d"); }
+    else if i == 2 { put(&mut out,b"(n d : Nat) (q : Pair) : callPath n d q"); }
+    else if i == 3 { put(&mut out,b"(n d : Pair) : unitPath n d"); }
+    else if i == 4 { put(&mut out,b"(n d : Pair) : smallPathArm n d"); }
+    else if i == 5 { put(&mut out,b"(n d : Pair) : largePath n d"); }
+    else if i == 6 { put(&mut out,b"(n d : Pair) : shortPath n d"); }
+    else if i == 7 { put(&mut out,b"(n d : Pair) : longPath n d"); }
+    else if i == 8 { put(&mut out,b"(n d : Pair) : (absArm n,absArm d)"); }
+    else { put(&mut out,b"(n d q : Pair) : signArm n d q"); }
+    put(&mut out,b" = ");
+}
+
+fn rows(bodies:&[Vec<u8>], start:usize, stop:usize) -> Option<Vec<u8>> uses alloc {
+    if start >= stop || stop > bodies.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[\n  ");
+    for i in start..stop {
+        if i > start { put(&mut out,b",\n  "); }
+        let directions = machine::directions(i)?;
+        put(&mut out,b"(");
+        put(&mut out,&directions);
+        put(&mut out,b", ");
+        put(&mut out,&bodies[i]);
+        put(&mut out,b")");
+    }
+    put(&mut out,b"]");
+    let raw = finish(out)?;
+    std::source_text::replace_all(&raw,b"\n  let",b"\n    let")
+}
+
+fn table(name:&[u8], bodies:&[Vec<u8>]) -> Option<Vec<u8>> uses alloc,fs {
+    let wrappers = rows(&bodies,0,3)?;
+    let leaves = rows(&bodies,3,8)?;
+    let template = read(b"dispatch.lean.inc")?;
+    std::template::render_three(&template,&name,&wrappers,&leaves)
+}
+
+fn trace_name(out:&mut Writer, name:&[u8], i:usize) uses alloc {
+    put(&mut out,&name);
+    put(&mut out,b"_trace");
+    number(&mut out,i as u64);
+}
+
+fn dispatch(out:&mut Writer, name:&[u8], code:&[u8], sign:bool) -> Option<()> uses alloc,fs {
+    let bodies = machine::lift(&code,0)?;
+    if bodies.len() != (if sign { 10usize } else { 8usize }) { return None; }
+    for i in 0usize..bodies.len() {
+        // In the signed model establish the cut points before using
+        // the five magnitude paths in the dispatch theorem.
+        let at = if sign && i >= 3 {
+            if i < 5 { i+5 } else { i-2 }
+        } else { i };
+        if at >= bodies.len() { return None; }
+        put(&mut out,b"theorem ");
+        trace_name(&mut out,&name,i);
+        put(&mut out,b" ");
+        rhs(&mut out,at);
+        put(&mut out,&bodies[at]);
+        put(&mut out,b" := rfl\n#print axioms ");
+        trace_name(&mut out,&name,i);
+        put(&mut out,b"\n\n");
+    }
+    let prefix = table(&name,&bodies)?;
+    put(&mut out,&prefix);
+    let theorem = if sign {
+        if bodies.len() != 10 { return None; }
+        let template = read(b"signed.lean.inc")?;
+        std::template::render_two(&template,&bodies[8],&bodies[9])?
+    } else { read(b"unsigned.lean.inc")? };
+    put(&mut out,&theorem);
+    put(&mut out,b"#print axioms result\nend ");
+    put(&mut out,&name);
+    put(&mut out,b"\n\n");
+    Some(())
+}
+
+fn control(header:&[u8], code:&[u8], sign:bool, edit:u8) -> Option<Vec<u8>> uses alloc,fs {
+    let mut out = writer();
+    put(&mut out,&header);
+    if edit == 8 {
+        // Leave each path equation intact. Reverse only one decision
+        // in the table and ask Lean to compare it against the model.
+        let bodies = machine::lift(&code,0)?;
+        let source = table(b"changed",&bodies)?;
+        let stop = find(&source,b"def leaf ",0);
+        if stop >= source.len() { return None; }
+        let prefix = replace_unique(&source[0..stop],b"([true],",b"([false],")?;
+        put(&mut out,&prefix);
+        put(&mut out,b"example (n d : Nat) (q : Pair) : wrapper n d q = pairs n d q := rfl\nend changed\n");
+    } else {
+        let bodies = machine::lift(&code,edit)?;
+        let at = if edit == 6 { 1usize } else if sign { 9usize } else { 3usize };
+        if at >= bodies.len() { return None; }
+        put(&mut out,b"example ");
+        rhs(&mut out,at);
+        put(&mut out,&bodies[at]);
+        put(&mut out,b" := rfl\n");
+    }
+    finish(out)
+}
+
+fn helper_bodies(source:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut at = 0usize;
+    let prefix = b"static inline mk_u128 mk_w_";
+    while at < source.len()
+        decreases source.len()-at
+    {
+        let start = find(&source,&prefix,at);
+        if start == source.len() { break; }
+        if start < at || start >= source.len() || prefix.len() == 0 || prefix.len() > source.len()-start {
+            return None;
+        }
+        let name = start + prefix.len();
+        at = name;
+        let stop = find(&source,b"(",name);
+        if stop <= name || stop >= source.len() { continue; }
+        if !std::byte_fields::contains_word(b"div udiv divrem udivrem quotient rem",&source[name..stop]) {
+            continue;
+        }
+        let end = find(&source,b"\n}",stop);
+        if end <= stop || end > source.len() || source.len()-end < 2 { return None; }
+        put(&mut out,&source[start..end+2]);
+        put(&mut out,b"\n");
+        at = end+2;
+    }
+    finish(out)
+}
+
+fn version() -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(b"version")?;
+    let span = std::byte_fields::trim_ascii(&data);
+    if span.start >= span.end || span.end > data.len() { return None; }
+    let lean = copy(&data[span.start..span.end])?;
+    if find(&lean,b"version 4.30.0,",0) == lean.len() { return None; }
+    Some(lean)
+}
+
+fn prepare(check_emitter:bool) -> Option<()> uses alloc,fs {
+    version()?;
+    let pair = read(b"pair.c")?;
+    let digest = std::sha256::hex(&pair);
+    if !equal(&digest,b"1079932e359429326ed12ac4a87f9b0c59f4c207c67b7ed3154d22dbfe745497") { return None; }
+    if check_emitter {
+        let raw = read(b"emitter")?;
+        let source = std::byte_fields::normalize_newlines(&raw)?;
+        let actual = helper_bodies(&source)?;
+        let expected = helper_bodies(&pair)?;
+        if expected.len() == 0 || !equal(&actual,&expected) { return None; }
+    }
+    let renamed = replace_unique(&pair,b"pair current(",b"pair signed_pair(")?;
+    let signed = replace_unique(&renamed,b"mk_w_div(a, b, 0), mk_w_rem(a, b, 0)",
+                               b"mk_w_div(a, b, 1), mk_w_rem(a, b, 1)")?;
+    write(b"current.c",&pair)?;
+    write(b"signed_pair.c",&signed)
+}
+
+fn suffix(name:&[u8], ext:&[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = std::bytes::concat(&name,&ext)?;
+    read(&path)
+}
+
+fn linked(name:&[u8], sign:bool) -> Option<Vec<u8>> uses alloc,fs {
+    let data = suffix(&name,b".index")?;
+    let funcs = array_offsets(&data,field(&data,0,b"functions"))?;
+    let patches = array_offsets(&data,field(&data,0,b"patches"))?;
+    let code = suffix(&name,b".code")?;
+    let symbols = array_offsets(&code,0)?;
+    if funcs.len() != 2 || symbols.len() != 2 || patches.len() != 0 { return None; }
+    let raw = suffix(&name,b".export")?;
+    let start = unsigned(&raw,0)?;
+    let mut words = writer();
+    for i in 0usize..2 {
+        if i >= funcs.len() || i >= symbols.len() { return None; }
+        let addr = unsigned(&data,item(&data,funcs[i],0))?;
+        let len = unsigned(&data,item(&data,funcs[i],2))?;
+        let pc = unsigned(&code,item(&code,symbols[i],0))?;
+        if addr != pc || addr < start || addr-start != 152*(i as u64) { return None; }
+        let text = string(&code,item(&code,symbols[i],1))?;
+        let bytes = std::hex::decode(&text)?;
+        let size = if i == 0 { 152usize } else if sign { 720usize } else { 656usize };
+        if bytes.len() != size || len != size as u64 { return None; }
+        put(&mut words,&bytes);
+    }
+    let text = finish(words)?;
+    let digest = std::sha256::hex(&text);
+    let ok = if sign {
+        equal(&digest,b"a5f338ef877f21da9d75e3353ad12a820668b3d28aa91f1f7ccc59deb8717790")
+    } else { equal(&digest,b"5ed929b4c25cbbfa1dadbaf75c22b260481908059bea9594d31118b6d5f8add0") };
+    if !ok { return None; }
+    Some(text)
+}
+
+fn bad_name(i:usize, ext:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"Bad");
+    number(&mut out,i as u64);
+    put(&mut out,&ext);
+    finish(out)
+}
+
+fn generate(mutations:bool) -> Option<()> uses alloc,fs {
+    let header = read(b"header.lean.inc")?;
+    let current = linked(b"current",false)?;
+    let signed = linked(b"signed_pair",true)?;
+    let mut out = writer();
+    put(&mut out,&header);
+    dispatch(&mut out,b"current",&current,false)?;
+    dispatch(&mut out,b"signed_pair",&signed,true)?;
+    let source = finish(out)?;
+    write(b"Checks.lean",&source)?;
+    if mutations {
+        for i in 0usize..6 {
+            let edit = (6+i%3) as u8;
+            let changed = if i < 3 { control(&header,&current,false,edit)? }
+                          else { control(&header,&signed,true,edit)? };
+            let path = bad_name(i,b".lean")?;
+            write(&path,&changed)?;
+        }
+    }
+    Some(())
+}
+
+fn check_axiom(line:&[u8]) -> Option<()> uses alloc {
+    let row = std::lean_reports::axiom_line(&line)?;
+    if row.dependencies.len() == 0 { return Some(()); }
+    let start = row.dependencies[0].start;
+    if line.len() == 0 || start >= line.len()-1 { return None; }
+    let allowed = b"propext\npropext, Quot.sound\npropext, Classical.choice, Quot.sound";
+    if !std::byte_fields::contains_line(&allowed,&line[start..line.len()-1]) { return None; }
+    Some(())
+}
+
+fn checked(name:&[u8], expected:usize) -> Option<Vec<u8>> uses alloc,fs {
+    let src = suffix(&name,b".lean")?;
+    let digest = std::sha256::hex(&src);
+    let log = suffix(&name,b".log")?;
+    let data = std::source_text::replace_all(&log,b",\n ",b", ")?;
+    let mut at = 0usize;
+    let mut count = 0usize;
+    while at < data.len()
+        decreases data.len()-at
+    {
+        let row = std::byte_fields::text_line(&data,at)?;
+        check_axiom(&data[row.start..row.end])?;
+        at = row.next;
+        if count >= expected { return None; }
+        count += 1;
+    }
+    if count != expected { return None; }
+    let mut fields:Vec<u8> = vec_new();
+    add_unsigned(&mut fields,b"dependencies_checked",count as u64)?;
+    add(&mut fields,b"source_sha256",&digest,true)?;
+    ordered_object(&fields)
+}
+
+fn image(name:&[u8], sign:bool, mutations:bool) -> Option<Vec<u8>> uses alloc,fs {
+    let code = linked(&name,sign)?;
+    let digest = std::sha256::hex(&code);
+    let mut fields:Vec<u8> = vec_new();
+    add_unsigned(&mut fields,b"pair_words",38)?;
+    add_unsigned(&mut fields,b"leaf_words",if sign { 180u64 } else { 164u64 })?;
+    add(&mut fields,b"text_sha256",&digest,true)?;
+    add_unsigned(&mut fields,b"wrapper_paths",3)?;
+    add_unsigned(&mut fields,b"quotient_paths",5)?;
+    add_unsigned(&mut fields,b"sign_blocks",if sign { 2u64 } else { 0u64 })?;
+    if mutations {
+        let mut names = writer();
+        put(&mut names,b"[\"return register\",\"call target\",\"branch target\",\"stack depth\",");
+        put(&mut names,b"\"output offset\",\"word quotient\",");
+        if sign { put(&mut names,b"\"sign\","); }
+        else { put(&mut names,b"\"quotient comparison\","); }
+        put(&mut names,b"\"reversed decision\"]");
+        let rejected = finish(names)?;
+        add(&mut fields,b"rejected",&rejected,false)?;
+    }
+    ordered_object(&fields)
+}
+
+fn report(mutations:bool) -> Option<Vec<u8>> uses alloc,fs {
+    let lean = version()?;
+    let model = checked(b"audit/WideDivision",21)?;
+    let arm = checked(b"audit/WideDivisionArm",10)?;
+    let checks = checked(b"Checks",24)?;
+    if mutations {
+        for i in 0usize..6 {
+            let name = bad_name(i,b".log")?;
+            let log = read(&name)?;
+            if find(&log,b"rfl",0) == log.len() ||
+               find(&log,b"error: Type mismatch",0) == log.len() { return None; }
+        }
+    }
+    let current = image(b"current",false,mutations)?;
+    let signed = image(b"signed_pair",true,mutations)?;
+    let mut modules:Vec<u8> = vec_new();
+    add(&mut modules,b"WideDivision",&model,false)?;
+    add(&mut modules,b"WideDivisionArm",&arm,false)?;
+    add(&mut modules,b"Checks",&checks,false)?;
+    let checked_modules = ordered_object(&modules)?;
+    let mut images:Vec<u8> = vec_new();
+    add(&mut images,b"current",&current,false)?;
+    add(&mut images,b"signed_pair",&signed,false)?;
+    let linked_images = ordered_object(&images)?;
+    let mut result_fields:Vec<u8> = vec_new();
+    add(&mut result_fields,b"lean",&lean,true)?;
+    add(&mut result_fields,b"modules",&checked_modules,false)?;
+    add(&mut result_fields,b"images",&linked_images,false)?;
+    let doc = ordered_object(&result_fields)?;
+    std::json_text::indented(&doc,2)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"options") {
+        let args = std::cli::arguments(2,3)?;
+        let options = std::cli_options::object(&args,b"lean-bin",b"mutations")?;
+        let bin = string(&options,field(&options,0,b"lean-bin"))?;
+        if bin.len() == 0 { return None; }
+        return Some(options);
+    }
+    let arg = std::file_args::path_argument(2)?;
+    if !equal(&arg,b"0") && !equal(&arg,b"1") { return None; }
+    let enabled = equal(&arg,b"1");
+    if equal(&mode,b"prepare") { prepare(enabled)?; }
+    else if equal(&mode,b"generate") { generate(enabled)?; }
+    else if equal(&mode,b"report") { return report(enabled); }
+    else { return None; }
+    Some(vec_new())
+}
+
+fn main() -> u8 uses alloc,io,env,fs {
+    match run() {
+        Some(data) => {
+            if data.len() > 0 { print_bytes(&data); print_str("\n"); }
+            0
+        },
+        None => { eprint_bytes(b"invalid linked division input or proof observations\n"); 1 },
+    }
+}

@@ -42,32 +42,36 @@ fn token(d: &[u8], names: &[usize; 10], slot: usize, out: &mut Vec<u8>) -> bool 
 fn schema(d: &[u8], names: &mut [usize; 10]) -> bool uses alloc {
     if d.len() < 256 || d.len() > 8192 { return false; }
     let pattern = b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\ninductive m_@0.T_@1 where\n  | v_@2\n  | v_@3 (p0 : Int)\n  | v_@4 (p0 : Int)\nderiving DecidableEq\ninstance : Inhabited MakotoPkg.m_@0.T_@1 :=\n  \xe2\x9f\xa8MakotoPkg.m_@0.T_@1.v_@2\xe2\x9f\xa9\ndef m_@0.tag_@1 : MakotoPkg.m_@0.T_@1 \xe2\x86\x92 Int\n  | .v_@2 => (0 : Int)\n  | .v_@3 _ => (1 : Int)\n  | .v_@4 _ => (2 : Int)\ndef m_@0.field_@1_1_0 : MakotoPkg.m_@0.T_@1 \xe2\x86\x92 Int\n  | .v_@3 p0 => p0\n  | _ => (0 : Int)\ndef m_@0.field_@1_2_0 : MakotoPkg.m_@0.T_@1 \xe2\x86\x92 Int\n  | .v_@4 p0 => p0\n  | _ => (0 : Int)\n\nend\nend MakotoPkg\n";
+    return declaration_names(&d, &pattern, &mut names) == d.len();
+}
+
+fn declaration_names(d: &[u8], pattern: &[u8], names: &mut [usize; 10]) -> usize uses alloc {
     let mut p: usize = 0;
     let mut i: usize = 0;
     while i < pattern.len()
         decreases pattern.len() - i
     {
-        if p >= d.len() { return false; }
+        if p >= d.len() { return 0; }
         if pattern[i] != 64 {
-            if d[p] != pattern[i] { return false; }
+            if d[p] != pattern[i] { return 0; }
             p += 1;
         } else {
             i += 1;
-            if i >= pattern.len() || pattern[i] < 48 || pattern[i] > 52 { return false; }
+            if i >= pattern.len() || pattern[i] < 48 || pattern[i] > 52 { return 0; }
             let index = (pattern[i] - 48) as usize;
-            if index > 4 { return false; }
+            if index > 4 { return 0; }
             let lo = index * 2;
             if names[lo+1] == 0 {
                 let stop = identifier(&d, p);
-                if stop <= p || stop > d.len() { return false; }
+                if stop <= p || stop > d.len() { return 0; }
                 names[lo] = p;
                 names[lo+1] = stop;
                 p = stop;
             } else {
                 let mut label: Vec<u8> = vec_new();
-                if !token(&d, &names, index, &mut label) { return false; }
+                if !token(&d, &names, index, &mut label) { return 0; }
                 let end = after(&d, p, &label);
-                if end <= p { return false; }
+                if end <= p { return 0; }
                 p = end;
             }
         }
@@ -76,8 +80,9 @@ fn schema(d: &[u8], names: &mut [usize; 10]) -> bool uses alloc {
     let mut a: Vec<u8> = vec_new();
     let mut b: Vec<u8> = vec_new();
     let mut c: Vec<u8> = vec_new();
-    return p == d.len() && token(&d, &names, 2, &mut a) && token(&d, &names, 3, &mut b)
-        && token(&d, &names, 4, &mut c) && !bytes_equal(&a, &b) && !bytes_equal(&a, &c) && !bytes_equal(&b, &c);
+    if token(&d, &names, 2, &mut a) && token(&d, &names, 3, &mut b)
+        && token(&d, &names, 4, &mut c) && !bytes_equal(&a, &b) && !bytes_equal(&a, &c) && !bytes_equal(&b, &c) { return p; }
+    return 0;
 }
 
 fn named(s: &[u8], p: usize, pat: &[u8], d: &[u8], names: &[usize; 10]) -> usize uses alloc {
@@ -303,7 +308,35 @@ fn contains(s: &[u8], word: &[u8]) -> bool {
     return false;
 }
 
+// A wide remainder equation can be irrelevant to a scalar goal.
+// Check a complete, unconditional hypothesis between two bound Int
+// variables. Removing it strengthens the obligation. The caller still
+// has to prove the original conclusion under the remaining premises.
+fn wide_remainder(s: &[u8], row: &[u8], first: usize) -> bool uses alloc {
+    let left = identifier(&row, first);
+    if left <= first || left > row.len() { return false; }
+    let operand = after(&row, left, b" = (");
+    if operand == 0 { return false; }
+    let right = identifier(&row, operand);
+    if right <= operand || right > row.len() { return false; }
+    let literal = after(&row, right, b" % ");
+    if literal == 0 || natural(&row, literal, b"18446744073709551615") != 0 { return false; }
+    let stop = unsigned_literal(&row, literal);
+    return stop > literal && after(&row, stop, b")) →") == row.len()
+        && vector_binder(&s, &row[first..left], b" : Int)")
+        && vector_binder(&s, &row[operand..right], b" : Int)");
+}
+
+pub fn weaken_remainders(s: &[u8], out: &mut Vec<u8>) -> bool {
+    return s.len() >= 64 && s.len() <= 32768 && contains(&s, b" % (")
+        && weaken_context(&s, true, &mut out);
+}
+
 pub fn weaken_words(s: &[u8], out: &mut Vec<u8>) -> bool {
+    return s.len() > 0 && s.len() <= 32768 && weaken_context(&s, false, &mut out);
+}
+
+fn weaken_context(s: &[u8], remainders: bool, out: &mut Vec<u8>) -> bool uses alloc {
     if s.len() > 32768 || out.len() != 0 || !starts(&s, 0, b"\xe2\x88\x80 (") { return false; }
     let header = eol(&s, 0);
     if header == 0 || header >= s.len() || s[header-1] != 44 || !append_bytes(&mut out, &s[0..header+1]) { return false; }
@@ -317,10 +350,13 @@ pub fn weaken_words(s: &[u8], out: &mut Vec<u8>) -> bool {
         if q == s.len() {
             return removed && starts(&s, p, b"  ") && append_bytes(&mut out, &s[p..q]);
         }
-        if hypothesis(&s[p..q]) == 0 { return false; }
-        if contains(&s[p..q], b"(340282366920938463463374607431768211455 : Int)") || contains(&s[p..q], b"(Makoto.pow2 ") {
-            removed = true;
-        } else if !append_bytes(&mut out, &s[p..q+1]) { return false; }
+        let first = hypothesis(&s[p..q]);
+        if first == 0 { return false; }
+        let mut drop = false;
+        if remainders { drop = wide_remainder(&s, &s[p..q], first); }
+        else { drop = contains(&s[p..q], b"(340282366920938463463374607431768211455 : Int)") || contains(&s[p..q], b"(Makoto.pow2 "); }
+        if drop { removed = true; }
+        else if !append_bytes(&mut out, &s[p..q+1]) { return false; }
         p = q + 1;
     }
     return false;
@@ -400,4 +436,3858 @@ pub fn nullary_return(s: &[u8], d: &[u8]) -> bool {
         p = q + 1;
     }
     return p == start && found;
+}
+
+// Parse the complete printed width-checked integer before computing
+// its value. Decimal conversion is checked independently of the parser.
+fn product_number(s: &[u8], start: usize, slot: usize, numbers: &mut [u64; 3]) -> usize {
+    if slot >= 3 || start >= s.len() { return 0; }
+    let stop = natural(&s, start, b"18446744073709551615");
+    if stop <= start || stop > s.len() { return 0; }
+    let mut p = start + 1;
+    let mut n = 0u64;
+    while p < stop && s[p] != 32
+        decreases stop - p
+    {
+        if s[p] < 48 || s[p] > 57 { return 0; }
+        let digit = (s[p]-48) as u64;
+        if n > 1844674407370955161u64 { return 0; }
+        let shifted = n*10;
+        if shifted > 18446744073709551615u64 - digit { return 0; }
+        n = shifted + digit;
+        p += 1;
+    }
+    numbers[slot] = n;
+    return stop;
+}
+
+fn wrapped_product(left: u64, right: u64) -> u64 {
+    return left *% right;
+}
+
+// The logical expression is the product modulo 2^64 of two closed
+// naturals, one obtained from index zero of a literal singleton.
+// Check its entire syntax before evaluating either polarity.
+pub fn closed_product(s: &[u8]) -> bool {
+    if s.len() < 64 || s.len() > 256 { return false; }
+    let mut nums: [u64; 3] = [0; 3];
+    let first = after(&s, 0, b"\xc2\xac(");
+    let lhs = product_number(&s, first, 0, &mut nums);
+    if lhs == 0 { return false; }
+    let array = after(&s, lhs, b" = (((Makoto.Seq.get ");
+    if array == 0 { return false; }
+    let mut item = after(&s, array, b"([");
+    let repeated = item == 0;
+    if repeated { item = after(&s, array, b"(List.replicate (1 : Nat) "); }
+    if item == 0 { return false; }
+    let stop = product_number(&s, item, 1, &mut nums);
+    if stop == 0 { return false; }
+    let mut factor = after(&s, stop, b"] : List Int) (0 : Int)) * ");
+    if repeated { factor = after(&s, stop, b") (0 : Int)) * "); }
+    if factor == 0 { return false; }
+    let right = product_number(&s, factor, 2, &mut nums);
+    if right == 0 { return false; }
+    let end = after(&s, right, b") % (18446744073709551616 : Int))");
+    if end == 0 { return false; }
+    if first == 0 {
+        if end != s.len() { return false; }
+    } else if after(&s, end, b")") != s.len() { return false; }
+    let product = wrapped_product(nums[1], nums[2]);
+    if first == 0 { return nums[0] == product; }
+    return nums[0] != product;
+}
+
+// Parse exactly one canonical Option Int literal. The payload range
+// and the absence of leading zeroes make byte equality sufficient.
+fn option_end(s: &[u8], start: usize) -> usize {
+    let value = after(&s, start, b"(some ");
+    if value == 0 { return after(&s, start, b"(none : Option Int)"); }
+    let end = natural(&s, value, b"18446744073709551615");
+    if end == 0 { return 0; }
+    return after(&s, end, b")");
+}
+
+// A closed guard is a comparison of naturals. Read both constructors
+// even when the guard is false. Return zero on unsupported syntax.
+fn guarded_options(s: &[u8], start: usize, expected: bool) -> usize {
+    let mut nums: [u64; 3] = [0; 3];
+    let first = after(&s, start, b"((");
+    if first == 0 { return 0; }
+    let sep = product_number(&s, first, 0, &mut nums);
+    if sep == 0 { return 0; }
+    let mut other = after(&s, sep, b" = ");
+    let equal = other != 0;
+    if !equal { other = after(&s, sep, b" > "); }
+    if other == 0 { return 0; }
+    let end = product_number(&s, other, 1, &mut nums);
+    if end == 0 { return 0; }
+    let a = after(&s, end, b") \xe2\x86\x92 (");
+    if a == 0 { return 0; }
+    let b = option_end(&s, a);
+    if b <= a || b > s.len() { return 0; }
+    let c = after(&s, b, b" = ");
+    if c == 0 { return 0; }
+    let d = option_end(&s, c);
+    if d <= c || d > s.len() { return 0; }
+    let premise = (equal && nums[0] == nums[1]) || (!equal && nums[0] > nums[1]);
+    if (!premise || bytes_equal(&s[a..b], &s[c..d])) != expected { return 0; }
+    return after(&s, d, b"))");
+}
+
+// Evaluate the full conjunction, applying an optional negation once
+// to the whole proposition. A malformed conjunct fails either polarity.
+pub fn closed_implication(s: &[u8]) -> bool {
+    if s.len() < 32 || s.len() > 32768 { return false; }
+    let mut p = after(&s, 0, b"\xc2\xac(");
+    let negated = p != 0;
+    let mut holds = true;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let before = p;
+        let mut end = guarded_options(&s, p, true);
+        if end == 0 {
+            end = guarded_options(&s, p, false);
+            if end == 0 { return false; }
+            holds = false;
+        }
+        if negated {
+            if after(&s, end, b")") == s.len() { return !holds; }
+        } else if end == s.len() { return holds; }
+        p = after(&s, end, b" \xe2\x88\xa7 ");
+        if p <= before { return false; }
+    }
+    return false;
+}
+
+// A closed Option<Int> with an unused payload has no substitutions.
+// The regenerated expression determines the arm, including beneath
+// negation. Parse both branches and keep the complete selected claim.
+pub fn option_claim(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 64 || s.len() > 32768 || out.len() != 0 { return false; }
+    let start = after(&s, 0, b"\xc2\xac(");
+    let mut yes = after(&s, start, b"match (none : Option Int) with | some _ => ");
+    let empty = yes > 0;
+    if !empty {
+        let first = after(&s, start, b"match (some ");
+        if first == 0 { return false; }
+        let close = natural(&s, first, b"340282366920938463463374607431768211455");
+        if close == 0 { return false; }
+        yes = after(&s, close, b") with | some _ => ");
+    }
+    if yes == 0 { return false; }
+    let middle = group_end(&s, yes);
+    if middle <= yes || middle > s.len() || contains(&s[yes..middle], b"|") { return false; }
+    let no = after(&s, middle, b" | none => ");
+    if no == 0 { return false; }
+    let stop = group_end(&s, no);
+    if stop <= no || stop > s.len() || contains(&s[no..stop], b"|") { return false; }
+    let mut first = yes;
+    let mut last = middle;
+    if empty { first = no; last = stop; }
+    if first >= last || last > s.len() { return false; }
+    if start == 0 { return stop == s.len() && append_bytes(&mut out, &s[first..last]); }
+    return after(&s, stop, b")") == s.len() && append_bytes(&mut out, b"\xc2\xac") && append_bytes(&mut out, &s[first..last]);
+}
+
+// Proving the unsigned byte range suffices for an unsigned 128-bit
+// cast. Keep the quantified context, remove only whole hypotheses,
+// and require the existing scalar checker to prove the tighter goal.
+pub fn byte_range(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 64 || s.len() > 32768 || out.len() != 0 || !starts(&s, 0, b"\xe2\x88\x80 (") { return false; }
+    let header = eol(&s, 0);
+    if header == 0 || header >= s.len() || s[header-1] != 44 || !append_bytes(&mut out, &s[0..header+1]) { return false; }
+    let mut p = header + 1;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q > s.len() { return false; }
+        if q == s.len() {
+            let first = after(&s, p, b"  ((0 : Int) \xe2\x89\xa4 ");
+            if first == 0 { return false; }
+            let last = identifier(&s, first);
+            if last <= first || last > s.len() { return false; }
+            let second = after(&s, last, b") \xe2\x88\xa7 (");
+            if second == 0 { return false; }
+            let end = after(&s, second, &s[first..last]);
+            return end > p && end <= q && after(&s, end, b" \xe2\x89\xa4 (340282366920938463463374607431768211455 : Int))") == q
+                && append_bytes(&mut out, &s[p..end]) && append_bytes(&mut out, b" \xe2\x89\xa4 (255 : Int))");
+        }
+        if hypothesis(&s[p..q]) == 0 { return false; }
+        if !contains(&s[p..q], b"(340282366920938463463374607431768211455 : Int)")
+            && !contains(&s[p..q], b"(340282366920938463463374607431768211456 : Int)")
+            && !append_bytes(&mut out, &s[p..q+1]) { return false; }
+        p = q + 1;
+    }
+    return false;
+}
+
+// Strengthen just the upper bound of a u128 difference to usize.
+// The remaining context and both occurrences of the subtraction
+// must survive the projection into the arithmetic checker.
+pub fn difference_range(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 64 || s.len() > 32768 || out.len() != 0 { return false; }
+    let mut context: Vec<u8> = vec_new();
+    if !weaken_words(&s, &mut context) { return false; }
+    let mut p: usize = 0;
+    while p < context.len()
+        decreases context.len() - p
+    {
+        let q = eol(&context, p);
+        if q <= p || q > context.len() { return false; }
+        if q == context.len() {
+            let left = after(&context, p, b"  ((0 : Int) \xe2\x89\xa4 (");
+            if left == 0 { return false; }
+            let end = identifier(&context, left);
+            if end <= left { return false; }
+            let right = after(&context, end, b" - ");
+            if right == 0 { return false; }
+            let last = identifier(&context, right);
+            if last <= right || last > context.len() || last <= left { return false; }
+            let again = after(&context, last, b")) \xe2\x88\xa7 ((");
+            if again == 0 { return false; }
+            let stop = after(&context, again, &context[left..last]);
+            return stop > p && stop < q && after(&context, stop, b") \xe2\x89\xa4 (340282366920938463463374607431768211455 : Int))") == q
+                && append_bytes(&mut out, &context[0..stop]) && append_bytes(&mut out, b") \xe2\x89\xa4 (18446744073709551615 : Int))");
+        }
+        p = q + 1;
+    }
+    return false;
+}
+
+// A positive match on some n requires its complete some arm at n.
+// Bind that same local under an explicit equality. This avoids any
+// textual substitution into the formula that remains to be proved.
+pub fn matched_value(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 64 || s.len() > 32768 || out.len() != 0 { return false; }
+    let value = after(&s, 0, b"match (some ");
+    if value == 0 { return false; }
+    let end = natural(&s, value, b"18446744073709551615");
+    if end <= value || end > s.len() { return false; }
+    let local = after(&s, end, b") with | some ");
+    if local == 0 { return false; }
+    let name = after(&s, local, b"b0_");
+    if name == 0 { return false; }
+    let stop = identifier(&s, name);
+    if stop <= local || stop <= name || stop > s.len() { return false; }
+    let branch = after(&s, stop, b" => ");
+    if branch == 0 { return false; }
+    let last = group_end(&s, branch);
+    if last <= branch || last > s.len() || after(&s, last, b" | none => True") != s.len()
+        || contains(&s[branch..last], b"|") || contains(&s[branch..last], b"h1") { return false; }
+    return append_bytes(&mut out, b"\xe2\x88\x80 (") && append_bytes(&mut out, &s[local..stop])
+        && append_bytes(&mut out, b" : Int),\n  (h1 : ") && append_bytes(&mut out, &s[local..stop])
+        && append_bytes(&mut out, b" = ") && append_bytes(&mut out, &s[value..end])
+        && append_bytes(&mut out, b") \xe2\x86\x92\n  ") && append_bytes(&mut out, &s[branch..last]);
+}
+
+// Literal lists below contain only canonical byte values. Reject a
+// malformed element even when the surrounding match is negated.
+fn literal_byte(s: &[u8], start: usize, dst: &mut Vec<u8>) -> usize uses alloc {
+    let end = natural(&s, start, b"255");
+    if end <= start || end > s.len() { return 0; }
+    let mut p = start + 1;
+    let mut n = 0usize;
+    while p < end && s[p] >= 48 && s[p] <= 57
+        invariant n <= 255
+        decreases end - p
+    {
+        let digit = (s[p] - 48) as usize;
+        n = n * 10 + digit;
+        if n > 255 { return 0; }
+        p += 1;
+    }
+    if !out_byte(&mut dst, n as u8) { return 0; }
+    return end;
+}
+
+fn literal_list(s: &[u8], start: usize, dst: &mut Vec<u8>) -> usize uses alloc {
+    let mut p = after(&s, start, b"([");
+    if p == 0 { return 0; }
+    if starts(&s, p, b"]") { return after(&s, p, b"] : List Int)"); }
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let prev = p;
+        let end = literal_byte(&s, p, &mut dst);
+        if end <= p { return 0; }
+        if starts(&s, end, b"]") { return after(&s, end, b"] : List Int)"); }
+        p = after(&s, end, b", ");
+        if p <= prev { return 0; }
+    }
+    return 0;
+}
+
+fn literal_vec(s: &[u8], start: usize, dst: &mut Vec<u8>) -> usize uses alloc {
+    if dst.len() != 0 { return 0; }
+    let list = after(&s, start, b"({ elems := ");
+    if list == 0 { return 0; }
+    let end = literal_list(&s, list, &mut dst);
+    if end == 0 { return 0; }
+    let mut suffix: Vec<u8> = vec_new();
+    if !append_bytes(&mut suffix, b", cap := ") || !ex_int(&mut suffix, dst.len() as u64)
+        || !append_bytes(&mut suffix, b" } : Makoto.V2.Vec Int)") { return 0; }
+    return after(&s, end, &suffix);
+}
+
+// Validate the payload and capacity of every member before counting it.
+fn literal_vecs(s: &[u8], start: usize, members: &mut Vec<u8>) -> usize uses alloc {
+    let mut p = after(&s, start, b"([");
+    if p == 0 { return 0; }
+    if starts(&s, p, b"]") { return after(&s, p, b"] : List (Makoto.V2.Vec Int))"); }
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let prev = p;
+        let mut item: Vec<u8> = vec_new();
+        let end = literal_vec(&s, p, &mut item);
+        if end <= p || !out_byte(&mut members, 0) { return 0; }
+        if starts(&s, end, b"]") { return after(&s, end, b"] : List (Makoto.V2.Vec Int))"); }
+        p = after(&s, end, b", ");
+        if p <= prev { return 0; }
+    }
+    return 0;
+}
+
+// Each @ in the fixed grammar is the same validated literal, including
+// its type. No surrounding operator or binder is part of the argument.
+fn repeated_literal(s: &[u8], start: usize, pattern: &[u8], literal: &[u8]) -> usize {
+    if start == 0 || literal.len() == 0 { return 0; }
+    let mut p = start;
+    let mut k = 0usize;
+    while k < pattern.len()
+        decreases pattern.len() - k
+    {
+        if pattern[k] == 64 {
+            p = after(&s, p, &literal);
+            if p == 0 { return 0; }
+        } else {
+            if p >= s.len() || s[p] != pattern[k] { return 0; }
+            p += 1;
+        }
+        k += 1;
+    }
+    return p;
+}
+
+// The domain of a literal List Int follows by checking every byte. For
+// List (Vec Int), each inner capacity must also be its exact byte count.
+fn literal_slice_domain(s: &[u8], start: usize, nested: bool) -> usize uses alloc {
+    let list = after(&s, start, b"(((0 : Int) \xe2\x89\xa4 (Makoto.Seq.len ");
+    if list == 0 { return 0; }
+    let mut data: Vec<u8> = vec_new();
+    let mut end = 0usize;
+    if nested { end = literal_vecs(&s, list, &mut data); }
+    else { end = literal_list(&s, list, &mut data); }
+    if end <= list || end > s.len() { return 0; }
+    let p = repeated_literal(&s, end, b")) \xe2\x88\xa7 (((Makoto.Seq.len @) \xe2\x89\xa4 (18446744073709551615 : Int)) \xe2\x88\xa7 (\xe2\x88\x80 w0 : Int, ((0 : Int) \xe2\x89\xa4 w0) \xe2\x86\x92 ((w0 < (Makoto.Seq.len @)) \xe2\x86\x92 ", &s[list..end]);
+    if nested {
+        return repeated_literal(&s, p, b"(((Makoto.Seq.len ((Makoto.Seq.get @ w0).elems)) \xe2\x89\xa4 (Makoto.V2.cap (Makoto.Seq.get @ w0))) \xe2\x88\xa7 (((Makoto.V2.cap (Makoto.Seq.get @ w0)) \xe2\x89\xa4 (18446744073709551615 : Int)) \xe2\x88\xa7 (\xe2\x88\x80 w1 : Int, ((0 : Int) \xe2\x89\xa4 w1) \xe2\x86\x92 ((w1 < (Makoto.Seq.len ((Makoto.Seq.get @ w0).elems))) \xe2\x86\x92 (((0 : Int) \xe2\x89\xa4 (Makoto.Seq.get ((Makoto.Seq.get @ w0).elems) w1)) \xe2\x88\xa7 ((Makoto.Seq.get ((Makoto.Seq.get @ w0).elems) w1) \xe2\x89\xa4 (255 : Int)))))))))))", &s[list..end]);
+    }
+    return repeated_literal(&s, p, b"(((0 : Int) \xe2\x89\xa4 (Makoto.Seq.get @ w0)) \xe2\x88\xa7 ((Makoto.Seq.get @ w0) \xe2\x89\xa4 (255 : Int)))))))", &s[list..end]);
+}
+
+fn literal_scalar_domain(s: &[u8], start: usize, maximum: &[u8]) -> usize {
+    let item = after(&s, start, b"(((0 : Int) \xe2\x89\xa4 ");
+    if item == 0 { return 0; }
+    let end = natural(&s, item, &maximum);
+    if end <= item || end > s.len() { return 0; }
+    let p = repeated_literal(&s, end, b") \xe2\x88\xa7 (@ \xe2\x89\xa4 (", &s[item..end]);
+    if p == 0 { return 0; }
+    let q = after(&s, p, &maximum);
+    if q == 0 { return 0; }
+    return after(&s, q, b" : Int)))");
+}
+
+// Injectivity of some substitutes this exact record for w0. Its
+// well-formedness follows from the byte and capacity checks above.
+fn literal_option_domain(s: &[u8]) -> bool uses alloc {
+    let mut p = literal_slice_domain(&s, 0, false);
+    let mut pair = false;
+    if p == 0 { p = literal_slice_domain(&s, 0, true); }
+    if p != 0 {
+        let next_input = after(&s, p, b" \xe2\x88\xa7 (");
+        if next_input != 0 {
+            let q = literal_slice_domain(&s, next_input, false);
+            if q != 0 { p = q; pair = true; }
+        }
+    } else {
+        let first = literal_scalar_domain(&s, 0, b"255");
+        if first == 0 { return false; }
+        let second = after(&s, first, b" \xe2\x88\xa7 (");
+        if second == 0 { return false; }
+        p = literal_scalar_domain(&s, second, b"18446744073709551615");
+        pair = true;
+    }
+    return literal_option_tail(&s, p, pair);
+}
+
+fn literal_option_tail(s: &[u8], p: usize, pair: bool) -> bool uses alloc {
+    if p == 0 { return false; }
+    let item = after(&s, p, b" \xe2\x88\xa7 (\xe2\x88\x80 w0 : Makoto.V2.Vec Int, ((some ");
+    if item == 0 { return false; }
+    let mut data: Vec<u8> = vec_new();
+    let end = literal_vec(&s, item, &mut data);
+    if end == 0 { return false; }
+    let stop = after(&s, end, b") = (some w0)) \xe2\x86\x92 (((Makoto.Seq.len w0.elems) \xe2\x89\xa4 (Makoto.V2.cap w0)) \xe2\x88\xa7 (((Makoto.V2.cap w0) \xe2\x89\xa4 (18446744073709551615 : Int)) \xe2\x88\xa7 (\xe2\x88\x80 w1 : Int, ((0 : Int) \xe2\x89\xa4 w1) \xe2\x86\x92 ((w1 < (Makoto.Seq.len w0.elems)) \xe2\x86\x92 (((0 : Int) \xe2\x89\xa4 (Makoto.Seq.get w0.elems w1)) \xe2\x88\xa7 ((Makoto.Seq.get w0.elems w1) \xe2\x89\xa4 (255 : Int))))))))");
+    if stop == 0 { return false; }
+    if pair { return after(&s, stop, b")") == s.len(); }
+    return stop == s.len();
+}
+
+
+// Option Unit has exactly one present payload. Both sides must be
+// complete constructors of this same type, including vacuous guards.
+fn unit_literal(s: &[u8], p: usize) -> usize {
+    let end = after(&s, p, b"(some ())");
+    if end != 0 { return end; }
+    return after(&s, p, b"(none : Option Unit)");
+}
+
+fn unit_conjunct(s: &[u8], start: usize, expected: bool) -> usize uses alloc {
+    let prefix = after(&s, start, b"(((Makoto.Seq.len ");
+    if prefix == 0 { return 0; }
+    let mut data: Vec<u8> = vec_new();
+    let end = literal_list(&s, prefix, &mut data);
+    if end == 0 { return 0; }
+    let mut rhs = after(&s, end, b") = ");
+    let equal = rhs != 0;
+    if !equal { rhs = after(&s, end, b") > "); }
+    if rhs == 0 { return 0; }
+    let mut nums = [0u64;3];
+    let stop = product_number(&s, rhs, 0, &mut nums);
+    if stop == 0 { return 0; }
+    let a = after(&s, stop, b") \xe2\x86\x92 (");
+    if a == 0 { return 0; }
+    let b = unit_literal(&s, a);
+    if b <= a || b > s.len() { return 0; }
+    let c = after(&s, b, b" = ");
+    if c == 0 { return 0; }
+    let d = unit_literal(&s, c);
+    if d <= c || d > s.len() { return 0; }
+    let n = data.len() as u64;
+    let premise = (equal && n == nums[0]) || (!equal && n > nums[0]);
+    if (!premise || bytes_equal(&s[a..b], &s[c..d])) != expected { return 0; }
+    return after(&s, d, b"))");
+}
+
+fn unit_guards(s: &[u8]) -> bool uses alloc {
+    let mut p = after(&s, 0, b"\xc2\xac(");
+    let negated = p != 0;
+    let mut holds = true;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let before = p;
+        let mut end = unit_conjunct(&s, p, true);
+        if end == 0 {
+            end = unit_conjunct(&s, p, false);
+            if end == 0 { return false; }
+            holds = false;
+        }
+        if negated {
+            if after(&s, end, b")") == s.len() { return !holds; }
+        } else if end == s.len() { return holds; }
+        p = after(&s, end, b" \xe2\x88\xa7 ");
+        if p <= before { return false; }
+    }
+    return false;
+}
+
+// Substitute a checked vector literal for its exact match binder.
+// Negation affects only the truth value after validating every token.
+fn counted_match(s: &[u8]) -> bool uses alloc {
+    let p = after(&s, 0, b"\xc2\xac(");
+    let vec = after(&s, p, b"match (some ");
+    if vec == 0 { return false; }
+    let mut bytes: Vec<u8> = vec_new();
+    let end = literal_vec(&s, vec, &mut bytes);
+    if end == 0 { return false; }
+    let name = after(&s, end, b") with | some b0_");
+    if name == 0 { return false; }
+    let last = identifier(&s, name);
+    if last <= name || last > s.len() { return false; }
+    let use_at = after(&s, last, b" => ((Makoto.Seq.len b0_");
+    if use_at == 0 { return false; }
+    let used = after(&s, use_at, &s[name..last]);
+    if used == 0 { return false; }
+    let count = after(&s, used, b".elems) = ");
+    if count == 0 { return false; }
+    let mut nums = [0u64;3];
+    let bound = product_number(&s, count, 0, &mut nums);
+    if bound == 0 { return false; }
+    let stop = after(&s, bound, b") | none => True");
+    if stop == 0 || (p == 0 && stop != s.len()) || (p != 0 && after(&s, stop, b")") != s.len()) { return false; }
+    return (bytes.len() as u64 == nums[0]) != (p != 0);
+}
+
+pub fn closed_frame(s: &[u8], mode: usize) -> bool {
+    if s.len() < 64 || s.len() > 32768 || mode > 2 { return false; }
+    if mode == 0 { return unit_guards(&s); }
+    if mode == 1 { return literal_option_tail(&s, literal_scalar_domain(&s, 0, b"18446744073709551615"), false); }
+    return counted_match(&s);
+}
+
+// Compare actual element strings as well as lengths for a closed
+// sequence equality. Repeated operands must agree with the length terms.
+fn literal_compare(s: &[u8], p: usize, data: &[u8], negated: bool) -> bool uses alloc {
+    let mut bytes: Vec<u8> = vec_new();
+    let only = after(&s, p, b"((Makoto.Seq.len b0_out.elems) = (Makoto.Seq.len ");
+    if only != 0 {
+        let end = literal_list(&s, only, &mut bytes);
+        if end == 0 || after(&s, end, b"))") != s.len() { return false; }
+        return (data.len() == bytes.len()) != negated;
+    }
+    let first = after(&s, p, b"(((Makoto.Seq.len b0_out.elems) = (Makoto.Seq.len ");
+    if first != 0 {
+        let end = literal_list(&s, first, &mut bytes);
+        if end <= first || end > s.len() || repeated_literal(&s, end, b")) \xe2\x88\xa7 (b0_out.elems = @))", &s[first..end]) != s.len() { return false; }
+        return bytes_equal(&data, &bytes) != negated;
+    }
+    let left = after(&s, p, b"(((Makoto.Seq.len b0_out.elems) = ((Makoto.Seq.len ");
+    if left == 0 { return false; }
+    let stop = literal_list(&s, left, &mut bytes);
+    if stop <= left || stop > s.len() { return false; }
+    let right = after(&s, stop, b") + (Makoto.Seq.len ");
+    if right == 0 { return false; }
+    let end = literal_list(&s, right, &mut bytes);
+    if end <= right || end > s.len() { return false; }
+    let pair = repeated_literal(&s, end, b"))) \xe2\x88\xa7 (b0_out.elems = (Makoto.Seq.concat @ ", &s[left..stop]);
+    if repeated_literal(&s, pair, b"@)))", &s[right..end]) != s.len() { return false; }
+    return bytes_equal(&data, &bytes) != negated;
+}
+
+fn literal_repeat(s: &[u8], p: usize, data: &[u8], negated: bool) -> bool uses alloc {
+    let n = after(&s, p, b"(((Makoto.Seq.len b0_out.elems) = ");
+    if n == 0 { return false; }
+    let end = natural(&s, n, b"18446744073709551615");
+    if end <= n || end > s.len() { return false; }
+    let byte = repeated_literal(&s, end, b") \xe2\x88\xa7 (\xe2\x88\x80 b1_j : Int, (((0 : Int) \xe2\x89\xa4 b1_j) \xe2\x88\xa7 (b1_j < @)) \xe2\x86\x92 ((Makoto.Seq.get b0_out.elems b1_j) = ", &s[n..end]);
+    if byte == 0 { return false; }
+    let mut item: Vec<u8> = vec_new();
+    let stop = literal_byte(&s, byte, &mut item);
+    if stop == 0 || after(&s, stop, b")))") != s.len() || item.len() != 1 { return false; }
+    let expected = item[0];
+    let mut size: Vec<u8> = vec_new();
+    if !ex_int(&mut size, data.len() as u64) { return false; }
+    // A different length alone falsifies the conjunction. Otherwise
+    // enumerate exactly the full range of the quantified equality.
+    if !bytes_equal(&s[n..end], &size) { return negated; }
+    let mut i = 0usize;
+    while i < data.len()
+        decreases data.len() - i
+    {
+        if data[i] != expected { return negated; }
+        i += 1;
+    }
+    return !negated;
+}
+
+fn literal_join(s: &[u8], p: usize, data: &[u8], negated: bool) -> bool uses alloc {
+    let first = after(&s, p, b"((((Makoto.Seq.len ");
+    if first == 0 { return false; }
+    let mut parts: Vec<u8> = vec_new();
+    let end = literal_vecs(&s, first, &mut parts);
+    if end <= first || end > s.len() { return false; }
+    let sep = repeated_literal(&s, end, b") = (0 : Int)) \xe2\x86\x92 ((Makoto.Seq.len b0_out.elems) = (0 : Int))) \xe2\x88\xa7 (((Makoto.Seq.len @) \xe2\x89\xa5 (2 : Int)) \xe2\x86\x92 ((Makoto.Seq.len b0_out.elems) \xe2\x89\xa5 (Makoto.Seq.len ", &s[first..end]);
+    if sep == 0 { return false; }
+    let mut separator: Vec<u8> = vec_new();
+    let stop = literal_list(&s, sep, &mut separator);
+    if stop == 0 || after(&s, stop, b"))))") != s.len() { return false; }
+    let empty = parts.len() != 0 || data.len() == 0;
+    let long = parts.len() < 2 || data.len() >= separator.len();
+    return (empty && long) != negated;
+}
+
+// Each selector accepts a single closed class. Match and negation
+// cover the entire proposition, including the unused none arm.
+pub fn closed_vectors(s: &[u8], mode: usize) -> bool {
+    if s.len() < 64 || s.len() > 32768 || mode > 3 { return false; }
+    if mode == 0 { return literal_option_domain(&s); }
+    let prefix = after(&s, 0, b"\xc2\xac(");
+    let item = after(&s, prefix, b"match (some ");
+    if item == 0 { return false; }
+    let mut data: Vec<u8> = vec_new();
+    let end = literal_vec(&s, item, &mut data);
+    if end == 0 { return false; }
+    let p = after(&s, end, b") with | some b0_out => ");
+    let mut suffix: Vec<u8> = vec_new();
+    if !append_bytes(&mut suffix, b" | none => True") { return false; }
+    if prefix != 0 && !out_byte(&mut suffix, 41) { return false; }
+    if p == 0 || suffix.len() > s.len() { return false; }
+    let stop = s.len() - suffix.len();
+    if p >= stop || !bytes_equal(&s[stop..s.len()], &suffix) { return false; }
+    if mode == 1 { return literal_compare(&s[0..stop], p, &data, prefix != 0); }
+    if mode == 2 { return literal_repeat(&s[0..stop], p, &data, prefix != 0); }
+    return literal_join(&s[0..stop], p, &data, prefix != 0);
+}
+
+// A literal vector proposal has exactly as much capacity as the
+// number of elements supplied. Parse every element at its source
+// width, including the empty case.
+fn index_list(s: &[u8], start: usize, sizes: &mut [u64; 2], which: usize, maximum: &[u8]) -> usize {
+    if which >= 2 { return 0; }
+    let mut p = after(&s, start, b"([");
+    if p == 0 { return 0; }
+    let mut count = 0u64;
+    while p < s.len() && s[p] != 93
+        decreases s.len() - p
+    {
+        let stop = natural(&s, p, &maximum);
+        if stop <= p || stop >= s.len() || count >= 65535 { return 0; }
+        count += 1;
+        if s[stop] == 93 { p = stop; }
+        else {
+            let next = after(&s, stop, b", ");
+            if next <= p || next >= s.len() || s[next] == 93 { return 0; }
+            p = next;
+        }
+    }
+    sizes[which] = count;
+    return after(&s, p, b"] : List Int)");
+}
+
+fn some_vector(s: &[u8], start: usize, narrow: bool, sizes: &mut [u64; 2]) -> usize uses alloc {
+    let first = after(&s, start, b"(some ({ elems := ");
+    if first == 0 { return 0; }
+    let mut end = 0usize;
+    if narrow { end = index_list(&s, first, &mut sizes, 0, b"4294967295"); }
+    else { end = index_list(&s, first, &mut sizes, 0, b"18446744073709551615"); }
+    if end == 0 { return 0; }
+    let cap = after(&s, end, b", cap := ");
+    let mut expected: Vec<u8> = vec_new();
+    if cap == 0 || !ex_int(&mut expected, sizes[0]) { return 0; }
+    let last = after(&s, cap, &expected);
+    if last == 0 { return 0; }
+    return after(&s, last, b" } : Makoto.V2.Vec Int))");
+}
+
+fn closed_vector_match(s: &[u8], narrow: bool, out: &mut Vec<u8>) -> bool uses alloc {
+    let mut sizes: [u64; 2] = [0; 2];
+    let p = after(&s, 0, b"\xc2\xac(");
+    let first = after(&s, p, b"match ");
+    if first == 0 { return false; }
+    let mut next = after(&s, first, b"(none : Option (Makoto.V2.Vec Int))");
+    let none = next > 0;
+    if !none { next = some_vector(&s, first, narrow, &mut sizes); }
+    if next == 0 { return false; }
+    let name = after(&s, next, b" with | some b0_");
+    if name == 0 { return false; }
+    let last = identifier(&s, name);
+    if last <= name || last > s.len() { return false; }
+    let use_at = after(&s, last, b" => ((Makoto.Seq.len b0_");
+    if use_at == 0 { return false; }
+    let used = after(&s, use_at, &s[name..last]);
+    if used == 0 { return false; }
+    let mut list = 0usize;
+    if narrow { list = after(&s, used, b".elems) ≤ (Makoto.Seq.len "); }
+    else { list = after(&s, used, b".elems) = (Makoto.Seq.len "); }
+    if list == 0 { return false; }
+    let mut end = 0usize;
+    if narrow { end = index_list(&s, list, &mut sizes, 1, b"255"); }
+    else { end = index_list(&s, list, &mut sizes, 1, b"18446744073709551615"); }
+    if end == 0 { return false; }
+    let stop = after(&s, end, b")) | none => True");
+    if stop == 0 || (p == 0 && stop != s.len()) || (p != 0 && after(&s, stop, b")") != s.len()) { return false; }
+    if none { return p == 0 && append_bytes(&mut out, b"True"); }
+    return (p == 0 || append_bytes(&mut out, b"\xc2\xac(")) && ex_int(&mut out, sizes[0])
+        && ((narrow && append_bytes(&mut out, b" ≤ ")) || (!narrow && append_bytes(&mut out, b" = "))) && ex_int(&mut out, sizes[1]) && (p == 0 || out_byte(&mut out, 41));
+}
+
+// A universally quantified Some domain is true by constructor
+// injectivity, the checked capacity and the checked elements. Preserve
+// all other terms for direct verification of the residual proposition.
+pub fn closed_index_vector(s: &[u8], out: &mut Vec<u8>) -> bool {
+    return closed_numeric_vector(&s, false, &mut out);
+}
+
+// A scalar vector uses the u32 domain and its source uses bytes.
+// The matched contract compares lengths with <= instead of equality.
+pub fn closed_u32_vector(s: &[u8], out: &mut Vec<u8>) -> bool {
+    return closed_numeric_vector(&s, true, &mut out);
+}
+
+fn closed_numeric_vector(s: &[u8], narrow: bool, out: &mut Vec<u8>) -> bool uses alloc
+    ensures result ==> s.len() >= 64 && s.len() <= 32768
+{
+    if s.len() < 64 || s.len() > 32768 || out.len() != 0 { return false; }
+    if starts(&s, 0, b"match ") || starts(&s, 0, b"\xc2\xac(match ") { return closed_vector_match(&s, narrow, &mut out); }
+    if s[0] != 40 { return false; }
+    let mut p: usize = 1;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let first = after(&s, p, b"(\xe2\x88\x80 w0 : Makoto.V2.Vec Int, (");
+        if first != 0 {
+            let mut sizes: [u64; 2] = [0; 2];
+            let next = some_vector(&s, first, narrow, &mut sizes);
+            if next == 0 || p < 5 || !starts(&s, p-5, b" \xe2\x88\xa7 ") { return false; }
+            let edge = after(&s, next, b" = (some w0)) \xe2\x86\x92 (((Makoto.Seq.len w0.elems) \xe2\x89\xa4 (Makoto.V2.cap w0)) \xe2\x88\xa7 (((Makoto.V2.cap w0) \xe2\x89\xa4 (18446744073709551615 : Int)) \xe2\x88\xa7 (\xe2\x88\x80 w1 : Int, ((0 : Int) \xe2\x89\xa4 w1) \xe2\x86\x92 ((w1 < (Makoto.Seq.len w0.elems)) \xe2\x86\x92 (((0 : Int) \xe2\x89\xa4 (Makoto.Seq.get w0.elems w1)) \xe2\x88\xa7 ((Makoto.Seq.get w0.elems w1) \xe2\x89\xa4 (");
+            if edge == 0 { return false; }
+            if narrow {
+                return after(&s, edge, b"4294967295 : Int))))))))") == s.len()
+                    && group_end(&s, 0) == p - 5 && group_end(&s, p) == s.len()
+                    && append_bytes(&mut out, &s[0..p]) && append_bytes(&mut out, b"True");
+            }
+            let end = after(&s, edge, b"18446744073709551615 : Int))))))))");
+            return end == s.len()-1 && s[end] == 41 && group_end(&s, p) == end
+                && append_bytes(&mut out, &s[0..p]) && append_bytes(&mut out, b"True)");
+        }
+        p += 1;
+    }
+    return false;
+}
+
+// Only unconditional hypotheses between the binder and the final
+// proposition may discharge a return equation.
+fn vector_conclusion(s: &[u8]) -> usize {
+    return vector_claim(&s, b"  (");
+}
+
+fn vector_claim(s: &[u8], marker: &[u8]) -> usize {
+    if s.len() < 64 || s.len() > 32768 || !starts(&s, 0, b"\xe2\x88\x80 (") { return 0; }
+    let head = eol(&s, 0);
+    if head == 0 || head >= s.len() || s[head-1] != 44 { return 0; }
+    let mut p = head + 1;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q > s.len() { return 0; }
+        if q == s.len() {
+            if starts(&s, p, &marker) { return p + 2; }
+            return 0;
+        }
+        if hypothesis(&s[p..q]) == 0 { return 0; }
+        p = q + 1;
+    }
+    return 0;
+}
+
+fn vector_binder(s: &[u8], name: &[u8], suffix: &[u8]) -> bool uses alloc {
+    let header = eol(&s, 0);
+    let mut declaration: Vec<u8> = vec_new();
+    return header <= s.len() && append_bytes(&mut declaration, b" (") && append_bytes(&mut declaration, &name)
+        && append_bytes(&mut declaration, &suffix) && contains(&s[0..header], &declaration);
+}
+
+// In a disjunction the right arm alone suffices. The matched
+// option must equal some n and the selected arm must demand
+// precisely that the captured value equals the same numeral.
+pub fn known_some_arm(s: &[u8]) -> bool {
+    if s.len() < 64 || s.len() > 32768 { return false; }
+    let goal = vector_conclusion(&s);
+    if goal < 2 { return false; }
+    let first = group_end(&s, goal);
+    if first == 0 { return false; }
+    let subject = after(&s, first, b" \xe2\x88\xa8 (match ");
+    if subject == 0 { return false; }
+    let stop = identifier(&s, subject);
+    if stop <= subject || stop > s.len() || !vector_binder(&s, &s[subject..stop], b" : Option Int)") { return false; }
+    let local = after(&s, stop, b" with | some b0_");
+    if local == 0 { return false; }
+    let end = identifier(&s, local);
+    if end <= local || end > s.len() { return false; }
+    let point = after(&s, end, b" => (b0_");
+    if point == 0 { return false; }
+    let use_end = after(&s, point, &s[local..end]);
+    if use_end == 0 { return false; }
+    let value = after(&s, use_end, b" = ");
+    if value == 0 { return false; }
+    let last = natural(&s, value, b"18446744073709551615");
+    if last <= value || last > s.len() || after(&s, last, b") | none => False)") != s.len() { return false; }
+    let mut wanted: Vec<u8> = vec_new();
+    if !append_bytes(&mut wanted, &s[subject..stop]) || !append_bytes(&mut wanted, b" = (some ")
+        || !append_bytes(&mut wanted, &s[value..last]) || !append_bytes(&mut wanted, b")) \xe2\x86\x92") { return false; }
+    let mut p = eol(&s, 0);
+    if p >= s.len() { return false; }
+    p += 1;
+    while p < goal-2
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= s.len() { return false; }
+        let body = hypothesis(&s[p..q]);
+        if body == 0 { return false; }
+        if after(&s[p..q], body, &wanted) == q-p { return true; }
+        p = q + 1;
+    }
+    return false;
+}
+
+// A length can be traced through a complete, unguarded alias,
+// concatenation with an empty left operand, or a single update.
+// Sequence update preserves length even outside the sequence.
+fn vector_update(s: &[u8], p: usize, stop: usize, name: &[u8]) -> bool uses alloc {
+    let first = after(&s, p, b" with elems := Makoto.Seq.update ");
+    if first == 0 { return false; }
+    let last = after(&s, first, &name);
+    if last == 0 { return false; }
+    let index = after(&s, last, b".elems ");
+    if index == 0 { return false; }
+    let end = identifier(&s, index);
+    if end <= index || end > s.len() || !vector_binder(&s, &s[index..end], b" : Int)") { return false; }
+    let value = after(&s, end, b" ");
+    if value == 0 { return false; }
+    let limit = identifier(&s, value);
+    return limit > value && limit <= s.len() && vector_binder(&s, &s[value..limit], b" : Int)")
+        && after(&s, limit, b" })") == stop;
+}
+
+fn vector_length_row(s: &[u8], begin: usize, limit: usize, source: &[u8], state: &mut [usize; 2]) -> bool uses alloc {
+    let subject = state[0];
+    let end = identifier(&s, subject);
+    if end <= subject || end > s.len() || begin >= limit || limit > s.len() { return false; }
+    if state[1] == 0 && s[begin] == 40 {
+        let left = group_end(&s, begin);
+        if left == 0 { return false; }
+        let rhs = after(&s, left, b" \xe2\x88\xa7 ((Makoto.Seq.len ");
+        if rhs == 0 { return true; }
+        let local = after(&s, rhs, &s[subject..end]);
+        if local == 0 { return true; }
+        let list = after(&s, local, b".elems) = (Makoto.Seq.len ");
+        if list == 0 { return true; }
+        let last = after(&s, list, &source);
+        if last != 0 && after(&s, last, b"))") == limit { state[1] = 2; }
+        return true;
+    }
+    let bound = after(&s, begin, &s[subject..end]);
+    if bound == 0 { return true; }
+    let mut next = after(&s, bound, b" = ");
+    let mut kind: usize = 0;
+    if next > 0 {
+        let record = after(&s, next, b"({ ");
+        if record > 0 { next = record; kind = 1; }
+    } else {
+        let rhs = after(&s, bound, b".elems = ");
+        if rhs == 0 { return true; }
+        if state[1] == 1 && after(&s, rhs, b"([] : List Int)") == limit {
+            state[1] = 2;
+            return true;
+        }
+        let concat = after(&s, rhs, b"(Makoto.Seq.concat ");
+        if concat > 0 && state[1] == 0 { next = concat; kind = 2; }
+        else { next = rhs; kind = 3; }
+    }
+    let stop = identifier(&s, next);
+    if stop <= next || stop > limit || !vector_binder(&s, &s[next..stop], b" : Makoto.V2.Vec Int)") { return true; }
+    if kind == 0 && stop != limit { return true; }
+    if kind == 1 && !vector_update(&s, stop, limit, &s[next..stop]) { return true; }
+    if kind == 2 {
+        let list = after(&s, stop, b".elems ");
+        if list == 0 { return true; }
+        let last = after(&s, list, &source);
+        if last == 0 || after(&s, last, b")") != limit { return true; }
+        state[1] = 1;
+    }
+    if kind == 3 && after(&s, stop, b".elems") != limit { return true; }
+    state[0] = next;
+    return true;
+}
+
+fn vector_length_path(s: &[u8], goal: usize, vector: usize, source: &[u8]) -> bool uses alloc {
+    let header = eol(&s, 0);
+    if goal < 3 || goal > s.len() || header >= goal - 3 { return false; }
+    let mut state: [usize; 2] = [0; 2];
+    state[0] = vector;
+    let mut p = goal - 3;
+    let mut seen = 0usize;
+    while p > header
+        invariant p <= s.len()
+        decreases p
+    {
+        let end = p;
+        while p > header && s[p-1] != 10
+            invariant p <= s.len()
+            decreases p
+        { p -= 1; }
+        if p == 0 || p <= header || p >= end || end > s.len() || end - p <= 5 || seen >= 256 { return false; }
+        let first = hypothesis(&s[p..end]);
+        if first == 0 || first >= end-p-5 || !vector_length_row(&s, p+first, end-5, &source, &mut state) { return false; }
+        if state[1] == 2 { return true; }
+        seen += 1;
+        p -= 1;
+    }
+    return false;
+}
+
+// First establish the exact right-hand length equality. Leave the
+// complete left conjunct and all hypotheses for arithmetic replay.
+pub fn vector_invariant(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 64 || s.len() > 32768 || out.len() != 0 { return false; }
+    let goal = vector_conclusion(&s);
+    if goal == 0 { return false; }
+    let first = group_end(&s, goal);
+    if first <= goal || first > s.len() { return false; }
+    let vector = after(&s, first, b" \xe2\x88\xa7 ((Makoto.Seq.len ");
+    if vector == 0 { return false; }
+    let stop = identifier(&s, vector);
+    if stop <= vector || stop > s.len() || !vector_binder(&s, &s[vector..stop], b" : Makoto.V2.Vec Int)") { return false; }
+    let list = after(&s, stop, b".elems) = (Makoto.Seq.len ");
+    if list == 0 { return false; }
+    let last = identifier(&s, list);
+    return last > list && last <= s.len() && after(&s, last, b"))") == s.len()
+        && vector_binder(&s, &s[list..last], b" : List Int)")
+        && vector_length_path(&s, goal, vector, &s[list..last]) && append_bytes(&mut out, &s[0..first]);
+}
+
+// Bind a complete source name. Distinct binders cannot alias, and the
+// x0_, b0_, b1_ and b2_ prefixes separate outer names from nested quantifiers.
+fn seq_binder(s: &[u8], p: usize, prefix: &[u8], names: &mut [usize; 10], slot: usize) -> usize {
+    if p == 0 || slot >= 5 { return 0; }
+    let q = after(&s, p, &prefix);
+    if q < p { return 0; }
+    let end = identifier(&s, q);
+    if end <= q || end > s.len() || end - p > 96 { return 0; }
+    let mut i = 0usize;
+    while i < slot
+        decreases slot - i
+    {
+        if i >= 5 { return 0; }
+        let lo = names[i*2];
+        let hi = names[i*2+1];
+        if lo >= hi || hi > p || bytes_equal(&s[lo..hi], &s[p..end]) { return 0; }
+        i += 1;
+    }
+    names[slot*2] = p;
+    names[slot*2+1] = end;
+    return end;
+}
+
+fn seq_arguments(s: &[u8], types: &[u8], names: &mut [usize; 10]) -> usize uses alloc {
+    let mut p = after(&s, 0, b"\xe2\x88\x80");
+    if p == 0 { return 0; }
+    let mut i = 0usize;
+    while i < types.len()
+        decreases types.len() - i
+    {
+        let start = after(&s, p, b" (");
+        let mut end = 0usize;
+        if types[i] == 112 { end = seq_binder(&s, start, b"b2_", &mut names, i); }
+        else { end = seq_binder(&s, start, b"x0_", &mut names, i); }
+        if end == 0 { return 0; }
+        if types[i] == 115 { p = after(&s, end, b" : List Int)"); }
+        else if types[i] == 105 || types[i] == 112 { p = after(&s, end, b" : Int)"); }
+        else { return 0; }
+        if p == 0 { return 0; }
+        i += 1;
+    }
+    return named(&s, p, b",\n  (h1 : \xe2\x88\x80 w0 : Int, ((0 : Int) \xe2\x89\xa4 w0) \xe2\x86\x92 ((w0 < (Makoto.Seq.len @0)) \xe2\x86\x92 (((0 : Int) \xe2\x89\xa4 (Makoto.Seq.get @0 w0)) \xe2\x88\xa7 ((Makoto.Seq.get @0 w0) \xe2\x89\xa4 (255 : Int))))) \xe2\x86\x92\n  ", &s, &names);
+}
+
+// Every index of a pushed sequence is either a previous index covered by
+// h3 or the singleton suffix, which is the very same value.
+fn seq_repeated(s: &[u8], p: usize, names: &mut [usize; 10]) -> bool uses alloc {
+    let q = named(&s, p, b"(h2 : ((0 : Int) \xe2\x89\xa4 @1) \xe2\x88\xa7 (@1 \xe2\x89\xa4 (255 : Int))) \xe2\x86\x92\n  (h3 : \xe2\x88\x80 ", &s, &names);
+    let previous = seq_binder(&s, q, b"b0_", &mut names, 2);
+    if previous == 0 { return false; }
+    let r = named(&s, previous, b" : Int, (((0 : Int) \xe2\x89\xa4 @2) \xe2\x88\xa7 (@2 < (Makoto.Seq.len @0))) \xe2\x86\x92 ((Makoto.Seq.get @0 @2) = @1)) \xe2\x86\x92\n  \xe2\x88\x80 ", &s, &names);
+    let fresh = seq_binder(&s, r, b"b1_", &mut names, 3);
+    return fresh != 0 && named(&s, fresh, b" : Int, (((0 : Int) \xe2\x89\xa4 @3) \xe2\x88\xa7 (@3 < (Makoto.Seq.len (Makoto.Seq.push @0 @1)))) \xe2\x86\x92 ((Makoto.Seq.get (Makoto.Seq.push @0 @1) @3) = @1)", &s, &names) == s.len();
+}
+
+// h5 exhibits a different byte. If the slice equalled the second
+// sequence, substituting into h7 and cancelling the offset would give
+// equality at the same index, contradicting h5.
+fn seq_distinguished(s: &[u8], p: usize, names: &[usize; 10]) -> bool uses alloc {
+    let q = named(&s, p, b"(h3 : ((0 : Int) \xe2\x89\xa4 @2) \xe2\x88\xa7 ((@2 + (Makoto.Seq.len @1)) \xe2\x89\xa4 (Makoto.Seq.len @0))) \xe2\x86\x92\n  (h4 : ((0 : Int) \xe2\x89\xa4 @3) \xe2\x88\xa7 (@3 < (Makoto.Seq.len @1))) \xe2\x86\x92\n  (h5 : (Makoto.Seq.get @0 (@2 + @3)) \xe2\x89\xa0 (Makoto.Seq.get @1 @3)) \xe2\x86\x92\n  ", &s, &names);
+    if q == 0 { return false; }
+    return named(&s, q, b"(h6 : (Makoto.Seq.len (Makoto.Seq.subrange @0 @2 (@2 + (Makoto.Seq.len @1)))) = (Makoto.Seq.len @1)) \xe2\x86\x92\n  (h7 : (Makoto.Seq.get (Makoto.Seq.subrange @0 @2 (@2 + (Makoto.Seq.len @1))) ((@2 + @3) - @2)) = (Makoto.Seq.get @0 (@2 + @3))) \xe2\x86\x92\n  (Makoto.Seq.subrange @0 @2 (@2 + (Makoto.Seq.len @1))) \xe2\x89\xa0 @1", &s, &names) == s.len();
+}
+
+// The hypothesis quantifies a fresh index distinct from the outer
+// query. Temporarily use the last slot for that local binder.
+fn seq_previous(s: &[u8], p: usize, names: &mut [usize; 10]) -> usize uses alloc {
+    let lo = names[8];
+    let hi = names[9];
+    let end = seq_binder(&s, p, b"b0_", &mut names, 4);
+    if end == 0 { return 0; }
+    let q = named(&s, end, b" : Int, ((@2 \xe2\x89\xa4 @4) \xe2\x88\xa7 (@4 < @3)) \xe2\x86\x92 (((@4 + (Makoto.Seq.len @1)) \xe2\x89\xa4 (Makoto.Seq.len @0)) \xe2\x86\x92 ((Makoto.Seq.subrange @0 @4 (@4 + (Makoto.Seq.len @1))) \xe2\x89\xa0 @1))) \xe2\x86\x92\n  ", &s, &names);
+    names[8] = lo;
+    names[9] = hi;
+    return q;
+}
+
+// Extend the range on which no slice equals a second sequence. The
+// first case applies h4 with the bounds from h6, h7 and h8. In the
+// second case h9 proves the earlier positions and h10 reduces the
+// remaining position to the last mismatch h5.
+fn seq_excluded(s: &[u8], p: usize, earlier: bool, names: &mut [usize; 10]) -> bool uses alloc {
+    let q = named(&s, p, b"(h3 : (((0 : Int) \xe2\x89\xa4 @2) \xe2\x88\xa7 (@2 \xe2\x89\xa4 @3)) \xe2\x88\xa7 ((@3 + (Makoto.Seq.len @1)) \xe2\x89\xa4 (Makoto.Seq.len @0))) \xe2\x86\x92\n  (h4 : \xe2\x88\x80 ", &s, &names);
+    let r = seq_previous(&s, q, &mut names);
+    if r == 0 { return false; }
+    let start = named(&s, r, b"(h5 : (Makoto.Seq.subrange @0 @3 (@3 + (Makoto.Seq.len @1))) \xe2\x89\xa0 @1) \xe2\x86\x92\n  (h6 : (@2 \xe2\x89\xa4 @4) \xe2\x88\xa7 (@4 < (@3 + (1 : Int)))) \xe2\x86\x92\n  (h7 : (@4 + (Makoto.Seq.len @1)) \xe2\x89\xa4 (Makoto.Seq.len @0)) \xe2\x86\x92\n  ", &s, &names);
+    if start == 0 { return false; }
+    let mut goal = 0usize;
+    if earlier {
+        goal = named(&s, start, b"(h8 : @4 < @3) \xe2\x86\x92\n  ", &s, &names);
+    } else {
+        goal = named(&s, start, b"(h8 : (@4 < @3) \xe2\x88\xa8 (\xc2\xac(@4 < @3))) \xe2\x86\x92\n  (h9 : (@4 < @3) \xe2\x86\x92 ((Makoto.Seq.subrange @0 @4 (@4 + (Makoto.Seq.len @1))) \xe2\x89\xa0 @1)) \xe2\x86\x92\n  (h10 : (\xc2\xac(@4 < @3)) \xe2\x86\x92 (@4 = @3)) \xe2\x86\x92\n  ", &s, &names);
+    }
+    return goal != 0 && named(&s, goal, b"(Makoto.Seq.subrange @0 @4 (@4 + (Makoto.Seq.len @1))) \xe2\x89\xa0 @1", &s, &names) == s.len();
+}
+
+// Unify the entire quantified statement with one selected list law.
+// The two byte domains are part of the statement even for laws that
+// hold for every integer list. No source or lemma name is consulted.
+pub fn sequence_law(s: &[u8], mode: usize) -> bool {
+    if mode > 5 || s.len() < 256 || s.len() > 8192 || !starts(&s, 0, b"\xe2\x88\x80 (x0_") { return false; }
+    let mut names: [usize; 10] = [0; 10];
+    let mut p = 0usize;
+    if mode == 0 { p = seq_arguments(&s, b"ss", &mut names); }
+    else if mode == 1 { p = seq_arguments(&s, b"si", &mut names); }
+    else if mode == 2 { p = seq_arguments(&s, b"siii", &mut names); }
+    else if mode == 3 { p = seq_arguments(&s, b"ssii", &mut names); }
+    else { p = seq_arguments(&s, b"ssiip", &mut names); }
+    if p == 0 { return false; }
+    if mode == 1 { return seq_repeated(&s, p, &mut names); }
+    if mode == 2 {
+        // In [i,j), dropping i shifts k to k-i. Taking j-i retains it.
+        return named(&s, p, b"(h2 : ((((0 : Int) \xe2\x89\xa4 @1) \xe2\x88\xa7 (@1 \xe2\x89\xa4 @3)) \xe2\x88\xa7 (@3 < @2)) \xe2\x88\xa7 (@2 \xe2\x89\xa4 (Makoto.Seq.len @0))) \xe2\x86\x92\n  (h3 : (@3 - @1) < (Makoto.Seq.len (Makoto.Seq.subrange @0 @1 @2))) \xe2\x86\x92\n  (Makoto.Seq.get (Makoto.Seq.subrange @0 @1 @2) (@3 - @1)) = (Makoto.Seq.get @0 @3)", &s, &names) == s.len();
+    }
+    let q = named(&s, p, b"(h2 : \xe2\x88\x80 w0 : Int, ((0 : Int) \xe2\x89\xa4 w0) \xe2\x86\x92 ((w0 < (Makoto.Seq.len @1)) \xe2\x86\x92 (((0 : Int) \xe2\x89\xa4 (Makoto.Seq.get @1 w0)) \xe2\x88\xa7 ((Makoto.Seq.get @1 w0) \xe2\x89\xa4 (255 : Int))))) \xe2\x86\x92\n  ", &s, &names);
+    if q == 0 { return false; }
+    if mode >= 4 { return seq_excluded(&s, q, mode == 5, &mut names); }
+    if mode == 3 { return seq_distinguished(&s, q, &names); }
+    // Seq.concat is list append. Seq.len embeds the list length in Int.
+    return named(&s, q, b"(Makoto.Seq.len (Makoto.Seq.concat @0 @1)) = ((Makoto.Seq.len @0) + (Makoto.Seq.len @1))", &s, &names) == s.len();
+}
+
+// The empty vector needs no read. Otherwise the contract demands
+// a final zero byte, with at most one extra byte over the input.
+fn terminator_tail(s: &[u8], start: usize, local: &[u8]) -> usize {
+    return repeated_literal(&s, start, b") + (1 : Int))) \xe2\x88\xa7 (((Makoto.Seq.len @.elems) = (0 : Int)) \xe2\x88\xa8 ((Makoto.Seq.get @.elems ((Makoto.Seq.len @.elems) - (1 : Int))) = (0 : Int)))) | none => True", &local);
+}
+
+pub fn closed_terminator(s: &[u8]) -> bool {
+    if s.len() < 64 || s.len() > 32768 { return false; }
+    let prefix = after(&s, 0, b"\xc2\xac(");
+    let item = after(&s, prefix, b"match (some ");
+    let mut data: Vec<u8> = vec_new();
+    let mut local = after(&s, prefix, b"match (none : Option (Makoto.V2.Vec Int)) with | some ");
+    if item != 0 {
+        let end = literal_vec(&s, item, &mut data);
+        if end == 0 { return false; }
+        local = after(&s, end, b") with | some ");
+    }
+    if local == 0 || !starts(&s, local, b"b0_") { return false; }
+    let stop = identifier(&s, local);
+    if stop <= local || stop > s.len() { return false; }
+    let arg = repeated_literal(&s, stop, b" => (((Makoto.Seq.len @.elems) \xe2\x89\xa4 ((Makoto.Seq.len ", &s[local..stop]);
+    if arg == 0 { return false; }
+    let mut input: Vec<u8> = vec_new();
+    let tail = literal_list(&s, arg, &mut input);
+    if tail == 0 || input.len() > 32768 { return false; }
+    let end = terminator_tail(&s, tail, &s[local..stop]);
+    if end == 0 || (prefix != 0 && after(&s, end, b")") != s.len()) || (prefix == 0 && end != s.len()) { return false; }
+    let valid = data.len() == 0 || (data.len() <= input.len() + 1 && data[data.len()-1] == 0);
+    return valid != (prefix != 0);
+}
+
+// The length of an element list is a natural number. The complete,
+// unguarded disequality therefore makes length minus one a valid index.
+pub fn nonempty_index(s: &[u8]) -> bool {
+    if s.len() < 64 || s.len() > 32768 { return false; }
+    let goal = vector_conclusion(&s);
+    if goal < 2 { return false; }
+    let name = after(&s, goal, b"((0 : Int) \xe2\x89\xa4 ((Makoto.Seq.len ");
+    if name == 0 { return false; }
+    let stop = identifier(&s, name);
+    if stop <= name || stop > s.len() || !vector_binder(&s, &s[name..stop], b" : Makoto.V2.Vec Int)")
+        || repeated_literal(&s, stop, b".elems) - (1 : Int))) \xe2\x88\xa7 (((Makoto.Seq.len @.elems) - (1 : Int)) < (Makoto.Seq.len @.elems))", &s[name..stop]) != s.len() { return false; }
+    let mut p = eol(&s, 0);
+    if p >= s.len() { return false; }
+    p += 1;
+    while p < goal-2
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= s.len() { return false; }
+        let body = hypothesis(&s[p..q]);
+        if body == 0 { return false; }
+        if repeated_literal(&s[p..q], body, b"\xc2\xac((Makoto.Seq.len @.elems) = (0 : Int))) \xe2\x86\x92", &s[name..stop]) == q-p { return true; }
+        p = q + 1;
+    }
+    return false;
+}
+
+fn captured_vector(s: &[u8], goal: usize, subject: &[u8]) -> usize {
+    let mut p = eol(&s, 0);
+    if p >= s.len() || goal < 2 { return 0; }
+    p += 1;
+    while p < goal-2
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= s.len() { return 0; }
+        let body = hypothesis(&s[p..q]);
+        if body == 0 { return 0; }
+        let name = repeated_literal(&s[p..q], body, b"@ = (some ", &subject);
+        if name != 0 {
+            let stop = identifier(&s[p..q], name);
+            if stop <= name || stop > q-p || after(&s[p..q], stop, b")) \xe2\x86\x92") != q-p { return 0; }
+            return p + name;
+        }
+        p = q + 1;
+    }
+    return 0;
+}
+
+// Parse the complete conditional read equation, retaining both guards,
+// the result and the actual index. All must be outer, typed binders.
+fn terminator_read(s: &[u8], row: &[u8], body: usize, owner: &[u8], names: &mut [usize; 10]) -> bool uses alloc {
+    let first = after(&row, body, b"(");
+    let a = seq_binder(&row, first, b"", &mut names, 0);
+    if a <= first || a > row.len() || !vector_binder(&s, &row[first..a], b" : Bool)") { return false; }
+    let second = after(&row, a, b" = false) \xe2\x86\x92 ((");
+    let b = seq_binder(&row, second, b"", &mut names, 1);
+    if b <= second || b > row.len() || !vector_binder(&s, &row[second..b], b" : Bool)") { return false; }
+    let value = after(&row, b, b" = true) \xe2\x86\x92 (");
+    let c = seq_binder(&row, value, b"", &mut names, 2);
+    if c <= value || c > row.len() || !vector_binder(&s, &row[value..c], b" : Int)") { return false; }
+    let index = repeated_literal(&row, c, b" = (Makoto.Seq.get @.elems ", &owner);
+    let d = seq_binder(&row, index, b"", &mut names, 3);
+    return d > index && d <= row.len() && vector_binder(&s, &row[index..d], b" : Int)")
+        && after(&row, d, b")))) \xe2\x86\x92") == row.len();
+}
+
+// Prove a stronger nonempty case with both original guards, equality
+// of the read index and length minus one, and a zero read result.
+fn terminator_goal(row: &[u8], names: &[usize; 10], owner: &[u8], input: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut length: Vec<u8> = vec_new();
+    return append_bytes(&mut length, b"(Makoto.Seq.len ") && append_bytes(&mut length, &owner)
+        && append_bytes(&mut length, b".elems)") && append_bytes(&mut out, b"((")
+        && append_bytes(&mut out, &length) && append_bytes(&mut out, b" \xe2\x89\xa4 ((Makoto.Seq.len ")
+        && append_bytes(&mut out, &input) && append_bytes(&mut out, b") + (1 : Int))) \xe2\x88\xa7 ((")
+        && append_bytes(&mut out, &length) && append_bytes(&mut out, b" = (0 : Int)) \xe2\x88\xa8 ((")
+        && token(&row, &names, 0, &mut out) && append_bytes(&mut out, b" = false) \xe2\x88\xa7 ((")
+        && token(&row, &names, 1, &mut out) && append_bytes(&mut out, b" = true) \xe2\x88\xa7 ((")
+        && token(&row, &names, 3, &mut out) && append_bytes(&mut out, b" = (")
+        && append_bytes(&mut out, &length) && append_bytes(&mut out, b" - (1 : Int))) \xe2\x88\xa7 (")
+        && token(&row, &names, 2, &mut out) && append_bytes(&mut out, b" = (0 : Int)))))))");
+}
+
+fn terminator_path(s: &[u8], goal: usize, owner: &[u8], input: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut p = eol(&s, 0);
+    if p >= s.len() || goal < 2 || goal >= s.len() { return false; }
+    p += 1;
+    while p < goal-2
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= s.len() { return false; }
+        let body = hypothesis(&s[p..q]);
+        if body == 0 { return false; }
+        let mut names: [usize; 10] = [0; 10];
+        if terminator_read(&s, &s[p..q], body, &owner, &mut names) {
+            return append_bytes(&mut out, &s[0..goal]) && terminator_goal(&s[p..q], &names, &owner, &input, &mut out);
+        }
+        p = q + 1;
+    }
+    return false;
+}
+
+pub fn guarded_terminator(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 64 || s.len() > 32768 || out.len() != 0 { return false; }
+    let goal = vector_claim(&s, b"  match ");
+    if goal < 2 { return false; }
+    let subject = after(&s, goal, b"match ");
+    if subject == 0 { return false; }
+    let end = identifier(&s, subject);
+    if end <= subject || end > s.len() || !vector_binder(&s, &s[subject..end], b" : Option (Makoto.V2.Vec Int))") { return false; }
+    let local = after(&s, end, b" with | some ");
+    if local == 0 || !starts(&s, local, b"b0_") { return false; }
+    let stop = identifier(&s, local);
+    if stop <= local || stop > s.len() { return false; }
+    let arg = repeated_literal(&s, stop, b" => (((Makoto.Seq.len @.elems) \xe2\x89\xa4 ((Makoto.Seq.len ", &s[local..stop]);
+    if arg == 0 { return false; }
+    let tail = identifier(&s, arg);
+    if tail <= arg || tail > s.len() || !vector_binder(&s, &s[arg..tail], b" : List Int)")
+        || bytes_equal(&s[local..stop], &s[arg..tail]) || terminator_tail(&s, tail, &s[local..stop]) != s.len() { return false; }
+    let owner = captured_vector(&s, goal, &s[subject..end]);
+    if owner == 0 { return false; }
+    let limit = identifier(&s, owner);
+    return limit > owner && limit <= s.len() && vector_binder(&s, &s[owner..limit], b" : Makoto.V2.Vec Int)")
+        && terminator_path(&s, goal, &s[owner..limit], &s[arg..tail], &mut out);
+}
+
+// A path uses only these source types. Check the full universal
+// telescope and exclude any repeated or shadowing declaration.
+fn path_header(s: &[u8], head: usize, nested: bool) -> bool {
+    return result_header(&s, head, nested, false);
+}
+
+fn result_header(s: &[u8], head: usize, nested: bool, exits: bool) -> bool {
+    let mut p = after(&s, 0, b"\xe2\x88\x80");
+    if p == 0 || head < 12 || head >= s.len() || s[head-1] != 44 { return false; }
+    while p < head-1
+        decreases head - p
+    {
+        let start = after(&s, p, b" (");
+        if start <= p || start >= head || start >= s.len() { return false; }
+        let end = identifier(&s, start);
+        if end <= start || end >= head-1 || end >= s.len() - 1 { return false; }
+        if !starts(&s, end, b" :") || contains(&s[0..p], &s[p..end+2]) { return false; }
+        let mut digit = start + 1;
+        if starts(&s, start, b"cw") || starts(&s, start, b"cr") || (exits && starts(&s, start, b"ex")) { digit = start + 2; }
+        else if s[start] != 120 && s[start] != 116 { return false; }
+        if digit >= end || digit >= s.len() || s[digit] < 48 || s[digit] > 57 { return false; }
+        let mut next = after(&s, end, b" : List Int)");
+        if next == 0 && nested { next = after(&s, end, b" : List (Makoto.V2.Vec Int))"); }
+        if next == 0 { next = after(&s, end, b" : Makoto.V2.Vec Int)"); }
+        if next == 0 { next = after(&s, end, b" : Option (Makoto.V2.Vec Int))"); }
+        if next == 0 { next = after(&s, end, b" : Int)"); }
+        if next == 0 { next = after(&s, end, b" : Bool)"); }
+        if next <= p { return false; }
+        p = next;
+    }
+    return p == head - 1;
+}
+
+// The append rules refer only to complete top-level hypotheses.
+// Restrict names to source locals, temporaries and call results, all
+// disjoint from the local option binder and the names of hypotheses.
+fn path_atom(s: &[u8], p: usize, ty: usize, slot: usize, labels: &mut [usize; 10]) -> usize uses alloc {
+    if p == 0 || slot >= 5 { return 0; }
+    let end = identifier(&s, p);
+    if end <= p || end > s.len() { return 0; }
+    if ty == 4 {
+        if !starts(&s, p, b"b0_") || end - p <= 3 { return 0; }
+    } else if ty == 7 {
+        if !starts(&s, p, b"b1_") || end - p <= 3 { return 0; }
+    } else if ty == 8 {
+        if !starts(&s, p, b"b2_") || end - p <= 3 { return 0; }
+    } else {
+        if !starts(&s, p, b"x") && !starts(&s, p, b"t") && !starts(&s, p, b"cw") && !starts(&s, p, b"cr") { return 0; }
+        let mut typed = false;
+        if ty == 0 { typed = vector_binder(&s, &s[p..end], b" : Makoto.V2.Vec Int)"); }
+        else if ty == 1 { typed = vector_binder(&s, &s[p..end], b" : Option (Makoto.V2.Vec Int))"); }
+        else if ty == 2 { typed = vector_binder(&s, &s[p..end], b" : List Int)"); }
+        else if ty == 3 { typed = vector_binder(&s, &s[p..end], b" : Bool)"); }
+        else if ty == 5 { typed = vector_binder(&s, &s[p..end], b" : Int)"); }
+        else if ty == 6 { typed = vector_binder(&s, &s[p..end], b" : List (Makoto.V2.Vec Int))"); }
+        if !typed { return 0; }
+    }
+    labels[slot*2] = p;
+    labels[slot*2+1] = end;
+    return end;
+}
+
+fn path_goal(s: &[u8], p: usize, mode: usize, labels: &mut [usize; 10]) -> bool uses alloc {
+    if mode == 0 {
+        let lhs = after(&s, p, b"(Makoto.Seq.concat ");
+        let stop = path_atom(&s, lhs, 0, 0, &mut labels);
+        if stop == 0 { return false; }
+        let rhs = after(&s, stop, b".elems ");
+        let end = path_atom(&s, rhs, 2, 2, &mut labels);
+        return end != 0 && named(&s, end, b") = @2", &s, &labels) == s.len();
+    }
+    let option = after(&s, p, b"match ");
+    let head = path_atom(&s, option, 1, 0, &mut labels);
+    if head == 0 { return false; }
+    let local = after(&s, head, b" with | some ");
+    let arm = path_atom(&s, local, 4, 1, &mut labels);
+    if arm == 0 { return false; }
+    if mode == 1 {
+        let arg = named(&s, arm, b" => (((Makoto.Seq.len @1.elems) = (Makoto.Seq.len ", &s, &labels);
+        let end = path_atom(&s, arg, 2, 2, &mut labels);
+        return end != 0 && named(&s, end, b")) \xe2\x88\xa7 (@1.elems = @2)) | none => True", &s, &labels) == s.len();
+    }
+    let a = named(&s, arm, b" => (((Makoto.Seq.len @1.elems) = ((Makoto.Seq.len ", &s, &labels);
+    let stop = path_atom(&s, a, 2, 2, &mut labels);
+    if stop == 0 { return false; }
+    let b = after(&s, stop, b") + (Makoto.Seq.len ");
+    let end = path_atom(&s, b, 2, 3, &mut labels);
+    return end != 0 && named(&s, end, b"))) \xe2\x88\xa7 (@1.elems = (Makoto.Seq.concat @2 @3))) | none => True", &s, &labels) == s.len();
+}
+
+// A guarded append requires an independent witness that its guard
+// equals true. Follow complete Boolean equalities forward, remembering
+// the parity of negations. An implication cannot serve as an alias.
+fn path_guard(s: &[u8], start: usize, stop: usize, guard: usize) -> bool uses alloc {
+    let mut names: [usize; 10] = [0; 10];
+    if path_atom(&s, guard, 3, 0, &mut names) == 0 { return false; }
+    let mut p = start;
+    let mut inverted = false;
+    while p < stop
+        decreases stop - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= stop || q >= s.len() { return false; }
+        let offset = hypothesis(&s[p..q]);
+        if offset == 0 || offset >= q-p { return false; }
+        let body = p + offset;
+        if (!inverted && named(&s, body, b"@0 = true) \xe2\x86\x92", &s, &names) == q)
+            || (inverted && named(&s, body, b"@0 = false) \xe2\x86\x92", &s, &names) == q) { return true; }
+        let left = path_atom(&s, body, 3, 1, &mut names);
+        if left != 0 {
+            let flip = named(&s, left, b" = (!@0)) \xe2\x86\x92", &s, &names) == q;
+            if flip || named(&s, left, b" = @0) \xe2\x86\x92", &s, &names) == q {
+                names[0] = names[2];
+                names[1] = names[3];
+                if flip { inverted = !inverted; }
+            }
+        }
+        p = q + 1;
+    }
+    return false;
+}
+
+// The target vector is unchanged by a vector equality or an equality
+// of its element lists. Consuming an append checks the exact operand
+// in order, from the rightmost append back to the empty prefix.
+fn path_alias(s: &[u8], p: usize, q: usize, names: &mut [usize; 10]) -> bool uses alloc {
+    let value = named(&s, p, b"@0 = ", &s, &names);
+    if value != 0 {
+        let end = path_atom(&s, value, 0, 4, &mut names);
+        return end != 0 && after(&s, end, b") \xe2\x86\x92") == q;
+    }
+    let list = named(&s, p, b"@0.elems = ", &s, &names);
+    let end = path_atom(&s, list, 0, 4, &mut names);
+    return end != 0 && after(&s, end, b".elems) \xe2\x86\x92") == q;
+}
+
+fn path_step(s: &[u8], p: usize, q: usize, goal: usize, stage: usize, names: &mut [usize; 10]) -> usize uses alloc {
+    if q == 0 || q >= goal { return 0; }
+    if stage == 4 || stage == 5 {
+        let value = named(&s, p, b"@0 = (some ", &s, &names);
+        let end = path_atom(&s, value, 0, 4, &mut names);
+        if end == 0 || after(&s, end, b")) \xe2\x86\x92") != q { return 0; }
+        if stage == 4 { return 1; }
+        return 3;
+    }
+    if stage == 6 && (named(&s, p, b"@0.elems = ([] : List Int)) \xe2\x86\x92", &s, &names) == q
+        || named(&s, p, b"(Makoto.Seq.len @0.elems) = (0 : Int)) \xe2\x86\x92", &s, &names) == q) { return 7; }
+    if path_alias(&s, p, q, &mut names) { return stage; }
+    if stage == 1 {
+        let guard = after(&s, p, b"(");
+        let stop = path_atom(&s, guard, 3, 1, &mut names);
+        if stop == 0 { return 0; }
+        let previous = named(&s, stop, b" = true) \xe2\x86\x92 (@0.elems = (Makoto.Seq.concat ", &s, &names);
+        let end = path_atom(&s, previous, 0, 4, &mut names);
+        if end != 0 && named(&s, end, b".elems @2))) \xe2\x86\x92", &s, &names) == q && path_guard(&s, q+1, goal, guard) { return 6; }
+    }
+    if stage == 2 || stage == 3 {
+        let previous = named(&s, p, b"@0.elems = (Makoto.Seq.concat ", &s, &names);
+        let end = path_atom(&s, previous, 0, 4, &mut names);
+        if end == 0 { return 0; }
+        if stage == 3 && named(&s, end, b".elems @3)) \xe2\x86\x92", &s, &names) == q { return 2; }
+        if stage == 2 && named(&s, end, b".elems @2)) \xe2\x86\x92", &s, &names) == q { return 6; }
+    }
+    return 0;
+}
+
+fn path_begin(s: &[u8], p: usize) -> usize {
+    if p > s.len() { return 0; }
+    let mut i = p;
+    while i > 0
+        decreases i
+    {
+        if i > s.len() { return 0; }
+        if s[i-1] == 10 { return i; }
+        i -= 1;
+    }
+    return 0;
+}
+
+// Stage 4 or 5 unwraps a known some result. Stage 1 requires a true
+// guard, stage 3 then 2 consumes two appends, and stage 6 establishes
+// an empty prefix. Equality of the resulting lists implies the length
+// equation by the length of append. Stage 7 is the sole accepting state.
+pub fn append_path(s: &[u8], mode: usize) -> bool {
+    if mode > 2 || s.len() < 128 || s.len() > 32768 || !starts(&s, 0, b"\xe2\x88\x80 (") { return false; }
+    let goal = path_begin(&s, s.len());
+    if goal < 2 || goal >= s.len() || !starts(&s, goal, b"  ") { return false; }
+    let mut names: [usize; 10] = [0; 10];
+    if !path_goal(&s, goal+2, mode, &mut names) { return false; }
+    let head = eol(&s, 0);
+    if head == 0 || head >= goal || head >= s.len() || !path_header(&s, head, false) { return false; }
+    let mut stage = 6usize;
+    if mode == 1 { stage = 4; }
+    if mode == 2 { stage = 5; }
+    let mut i = goal;
+    while i > head + 1
+        decreases i
+    {
+        if i > s.len() || i == 0 { return false; }
+        let q = i - 1;
+        let p = path_begin(&s, q);
+        if p <= head || p >= q { return false; }
+        let offset = hypothesis(&s[p..q]);
+        if offset == 0 || offset >= q - p { return false; }
+        if stage != 7 {
+            let next_stage = path_step(&s, p+offset, q, goal, stage, &mut names);
+            if next_stage != 0 {
+                stage = next_stage;
+                names[0] = names[8];
+                names[1] = names[9];
+            }
+        }
+        i = p;
+    }
+    return i == head+1 && stage == 7;
+}
+
+// Capture the typed names used by a list-of-vectors postcondition,
+// a separator bound, or a fixed repetition. Indices in comprehension
+// binders have a distinct scope from option payloads and source names.
+fn fill_goal(s: &[u8], p: usize, mode: usize, names: &mut [usize; 10]) -> bool uses alloc {
+    if mode == 1 {
+        let first = after(&s, p, b"(");
+        let count = path_atom(&s, first, 5, 1, &mut names);
+        if count == 0 { return false; }
+        let vector = after(&s, count, b" \xe2\x89\xa5 (2 : Int)) \xe2\x86\x92 ((Makoto.Seq.len ");
+        let end = path_atom(&s, vector, 0, 0, &mut names);
+        if end == 0 { return false; }
+        let length = after(&s, end, b".elems) \xe2\x89\xa5 (Makoto.Seq.len ");
+        let stop = path_atom(&s, length, 2, 2, &mut names);
+        return stop != 0 && after(&s, stop, b"))") == s.len();
+    }
+    let option = after(&s, p, b"match ");
+    let head = path_atom(&s, option, 1, 0, &mut names);
+    if head == 0 { return false; }
+    let local = after(&s, head, b" with | some ");
+    let arm = path_atom(&s, local, 4, 1, &mut names);
+    if arm == 0 { return false; }
+    if mode == 0 {
+        let list = after(&s, arm, b" => ((((Makoto.Seq.len ");
+        let end = path_atom(&s, list, 6, 2, &mut names);
+        if end == 0 { return false; }
+        let length = named(&s, end, b") = (0 : Int)) \xe2\x86\x92 ((Makoto.Seq.len @1.elems) = (0 : Int))) \xe2\x88\xa7 (((Makoto.Seq.len @2) \xe2\x89\xa5 (2 : Int)) \xe2\x86\x92 ((Makoto.Seq.len @1.elems) \xe2\x89\xa5 (Makoto.Seq.len ", &s, &names);
+        let sep = path_atom(&s, length, 2, 3, &mut names);
+        return sep != 0 && after(&s, sep, b")))) | none => True") == s.len();
+    }
+    let size = named(&s, arm, b" => (((Makoto.Seq.len @1.elems) = ", &s, &names);
+    let stop = path_atom(&s, size, 5, 2, &mut names);
+    if stop == 0 { return false; }
+    let index = after(&s, stop, b") \xe2\x88\xa7 (\xe2\x88\x80 ");
+    let finish = path_atom(&s, index, 7, 4, &mut names);
+    if finish == 0 { return false; }
+    let value = named(&s, finish, b" : Int, (((0 : Int) \xe2\x89\xa4 @4) \xe2\x88\xa7 (@4 < @2)) \xe2\x86\x92 ((Makoto.Seq.get @1.elems @4) = ", &s, &names);
+    let last = path_atom(&s, value, 5, 3, &mut names);
+    return last != 0 && after(&s, last, b"))) | none => True") == s.len();
+}
+
+// The option was copied from an empty list, so its some arm has
+// length zero. A successful test that the input is empty makes the
+// separate lower bound for two or more inputs vacuous.
+fn fill_empty(s: &[u8], p: usize, q: usize, stage: usize, names: &mut [usize; 10]) -> usize uses alloc {
+    if stage == 1 {
+        let source = named(&s, p, b"@0 = ", &s, &names);
+        let end = path_atom(&s, source, 1, 4, &mut names);
+        if end != 0 && after(&s, end, b") \xe2\x86\x92") == q {
+            names[0] = names[8];
+            names[1] = names[9];
+            return 2;
+        }
+    } else if stage == 2 {
+        let local = named(&s, p, b"match @0 with | some ", &s, &names);
+        let arm = path_atom(&s, local, 4, 1, &mut names);
+        if arm != 0 && named(&s, arm, b" => (((Makoto.Seq.len @1.elems) = (Makoto.Seq.len ([] : List Int))) \xe2\x88\xa7 (@1.elems = ([] : List Int))) | none => True) \xe2\x86\x92", &s, &names) == q { return 3; }
+    } else if stage == 3 {
+        let flag = path_atom(&s, p, 3, 1, &mut names);
+        if flag != 0 && after(&s, flag, b" = true) \xe2\x86\x92") == q { return 4; }
+    } else if stage == 4 {
+        let n = named(&s, p, b"@1 = (decide (", &s, &names);
+        let end = path_atom(&s, n, 5, 4, &mut names);
+        if end != 0 && after(&s, end, b" = (0 : Int)))) \xe2\x86\x92") == q { return 5; }
+    } else if stage == 5 && named(&s, p, b"@4 = (Makoto.Seq.len @2)) \xe2\x86\x92", &s, &names) == q { return 9; }
+    return stage;
+}
+
+// Appending an indexed vector cannot decrease the length after a
+// separator. Both append equations must have separately established
+// guards. No fact about the outer counter or previous length is needed.
+fn fill_separator(s: &[u8], p: usize, q: usize, goal: usize, stage: usize, names: &mut [usize; 10]) -> usize uses alloc {
+    if q >= goal { return stage; }
+    if path_alias(&s, p, q, &mut names) {
+        names[0] = names[8];
+        names[1] = names[9];
+        return stage;
+    }
+    if stage == 2 {
+        if path_step(&s, p, q, goal, 1, &mut names) == 6 { return 9; }
+        return stage;
+    }
+    let guard = after(&s, p, b"(");
+    let flag = path_atom(&s, guard, 3, 1, &mut names);
+    if flag == 0 { return stage; }
+    let base = named(&s, flag, b" = true) \xe2\x86\x92 (@0.elems = (Makoto.Seq.concat ", &s, &names);
+    let end = path_atom(&s, base, 0, 4, &mut names);
+    if end == 0 { return stage; }
+    let list = after(&s, end, b".elems ((Makoto.Seq.get ");
+    let stop = path_atom(&s, list, 6, 3, &mut names);
+    if stop == 0 { return stage; }
+    let index = after(&s, stop, b" ");
+    let tail = path_atom(&s, index, 5, 1, &mut names);
+    if tail != 0 && after(&s, tail, b").elems)))) \xe2\x86\x92") == q && path_guard(&s, q+1, goal, guard) {
+        names[0] = names[8];
+        names[1] = names[9];
+        return 2;
+    }
+    return stage;
+}
+
+// At loop exit the index is at most the requested length and its
+// strict comparison with that length is false. Substitute equality
+// into both the vector length invariant and the quantified value.
+fn fill_repeat(s: &[u8], p: usize, q: usize, stage: usize, names: &mut [usize; 10]) -> usize uses alloc {
+    if stage == 1 {
+        let value = named(&s, p, b"@0 = (some ", &s, &names);
+        let end = path_atom(&s, value, 0, 4, &mut names);
+        if end != 0 && after(&s, end, b")) \xe2\x86\x92") == q {
+            names[0] = names[8];
+            names[1] = names[9];
+            return 2;
+        }
+    } else if stage == 2 {
+        let flag = path_atom(&s, p, 3, 4, &mut names);
+        if flag != 0 && after(&s, flag, b" = false) \xe2\x86\x92") == q { return 3; }
+    } else if stage == 3 {
+        let index = named(&s, p, b"@4 = (decide (", &s, &names);
+        let end = path_atom(&s, index, 5, 1, &mut names);
+        if end != 0 && named(&s, end, b" < @2))) \xe2\x86\x92", &s, &names) == q { return 4; }
+    } else if stage == 4 {
+        let index = after(&s, p, b"\xe2\x88\x80 ");
+        let end = path_atom(&s, index, 8, 4, &mut names);
+        if end != 0 && named(&s, end, b" : Int, (((0 : Int) \xe2\x89\xa4 @4) \xe2\x88\xa7 (@4 < @1)) \xe2\x86\x92 ((Makoto.Seq.get @0.elems @4) = @3)) \xe2\x86\x92", &s, &names) == q { return 5; }
+    } else if stage == 5 {
+        if named(&s, p, b"(Makoto.Seq.len @0.elems) = @1) \xe2\x86\x92", &s, &names) == q { return 6; }
+    } else if stage == 6 && named(&s, p, b"@1 \xe2\x89\xa4 @2) \xe2\x86\x92", &s, &names) == q { return 9; }
+    return stage;
+}
+
+pub fn fill_path(s: &[u8], mode: usize) -> bool {
+    if mode > 2 || s.len() < 256 || s.len() > 32768 || !starts(&s, 0, b"\xe2\x88\x80 (") { return false; }
+    let goal = path_begin(&s, s.len());
+    if goal < 2 || goal >= s.len() || !starts(&s, goal, b"  ") { return false; }
+    let mut names: [usize; 10] = [0; 10];
+    if !fill_goal(&s, goal+2, mode, &mut names) { return false; }
+    let head = eol(&s, 0);
+    if head == 0 || head >= goal || head >= s.len() || !path_header(&s, head, mode != 2) { return false; }
+    let mut stage = 1usize;
+    let mut i = goal;
+    while i > head + 1
+        decreases i
+    {
+        if i > s.len() || i == 0 { return false; }
+        let q = i - 1;
+        let p = path_begin(&s, q);
+        if p <= head || p >= q { return false; }
+        let offset = hypothesis(&s[p..q]);
+        if offset == 0 || offset >= q - p { return false; }
+        if stage != 9 {
+            if mode == 0 { stage = fill_empty(&s, p+offset, q, stage, &mut names); }
+            else if mode == 1 { stage = fill_separator(&s, p+offset, q, goal, stage, &mut names); }
+            else { stage = fill_repeat(&s, p+offset, q, stage, &mut names); }
+        }
+        i = p;
+    }
+    return i == head+1 && stage == 9;
+}
+
+// Bind the three declared constructors and the exact binary predicate.
+// The declaration order supplies distinct codes, not comparison semantics.
+fn order_symbols(d: &[u8], names: &mut [usize; 10], ty: &mut Vec<u8>, rel: &mut Vec<u8>) -> bool uses alloc {
+    if d.len() < 256 || d.len() > 8192 { return false; }
+    let pattern = b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\ninductive m_@0.T_@1 where\n  | v_@2 | v_@3 | v_@4\nderiving DecidableEq\ninstance : Inhabited MakotoPkg.m_@0.T_@1 := \xe2\x9f\xa8MakotoPkg.m_@0.T_@1.v_@2\xe2\x9f\xa9\n\ndef m_@0.sf_0";
+    let start = declaration_names(&d, &pattern, &mut names);
+    if start == 0 || start >= d.len() { return false; }
+    let mut p = start;
+    while p < d.len() && ((d[p] >= 48 && d[p] <= 57) || (d[p] >= 97 && d[p] <= 102))
+        decreases d.len() - p
+    { p += 1; }
+    if p <= start || p > d.len() || (p-start) % 2 != 0
+        || after(&d, p, b" (x0_a : Int) (x0_b : Int) : Prop :=\n  x0_a \xe2\x89\xa4 x0_b\n\nend\nend MakotoPkg\n") != d.len() { return false; }
+    return append_bytes(&mut ty,b"MakotoPkg.m_") && token(&d,&names,0,&mut ty)
+        && append_bytes(&mut rel,&ty) && append_bytes(&mut rel,b".sf_0")
+        && append_bytes(&mut rel,&d[start..p]) && append_bytes(&mut rel,b" ")
+        && append_bytes(&mut ty,b".T_") && token(&d,&names,1,&mut ty);
+}
+
+fn order_operand(s: &[u8], p: usize) -> usize {
+    if p < s.len() && s[p] == 40 { return natural(&s, p, b"18446744073709551615"); }
+    return identifier(&s, p);
+}
+
+// Unfold only a complete application with two atomic arguments. No
+// binder is introduced. The scalar checker parses the result again.
+fn order_relation(s: &[u8], p: usize, out: &mut Vec<u8>) -> usize uses alloc {
+    let x = order_operand(&s, p);
+    if x <= p || x >= s.len() || s[x] != 32 { return 0; }
+    let y = order_operand(&s, x+1);
+    if y <= x+1 || y >= s.len() || s[y] != 41 { return 0; }
+    if !append_bytes(&mut out, &s[p..x]) || !append_bytes(&mut out,b" \xe2\x89\xa4 ")
+        || !append_bytes(&mut out, &s[x+1..y]) { return 0; }
+    return y;
+}
+
+fn order_constant(s: &[u8], p: usize, d: &[u8], names: &[usize; 10], out: &mut Vec<u8>) -> usize uses alloc {
+    let first = after(&s, p, b".v_");
+    if first <= p { return 0; }
+    let last = identifier(&s, first);
+    if last <= first || last >= s.len() || (s[last] != 41 && s[last] != 32) { return 0; }
+    let mut i = 0usize;
+    while i < 3
+        decreases 3 - i
+    {
+        let mut name: Vec<u8> = vec_new();
+        if !token(&d,&names,i+2,&mut name) { return 0; }
+        if bytes_equal(&s[first..last], &name) {
+            if !ex_int(&mut out, i as u64) { return 0; }
+            return last;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+// Replace binders of the declared nullary enum with unrestricted Int
+// binders. This strengthens the obligation. Equality of the distinct
+// constructor codes reflects equality in the original enum.
+pub fn scalar_order(s: &[u8], d: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 32 || s.len() > 32768 || out.len() != 0 || !contains(&s,b"MakotoPkg.m_") { return false; }
+    let mut names: [usize; 10] = [0; 10];
+    let mut ty: Vec<u8> = vec_new();
+    let mut rel: Vec<u8> = vec_new();
+    if !order_symbols(&d, &mut names, &mut ty, &mut rel) { return false; }
+    let header = eol(&s,0);
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        if starts(&s, i, b"MakotoPkg.") {
+            if i == 0 { return false; }
+            let mut end = after(&s, i, &ty);
+            if end > i && end < s.len() {
+                if s[end] == 41 && i < header && i >= 3 && starts(&s, i-3, b" : ") {
+                    if !append_bytes(&mut out,b"Int") { return false; }
+                } else {
+                    if s[i-1] != 32 && s[i-1] != 40 { return false; }
+                    end = order_constant(&s, end, &d, &names, &mut out);
+                    changed = true;
+                }
+            } else {
+                let start = after(&s, i, &rel);
+                if s[i-1] != 40 || start <= i { return false; }
+                end = order_relation(&s, start, &mut out);
+            }
+            if end <= i || end >= s.len() { return false; }
+            i = end;
+        } else {
+            if !out_byte(&mut out, s[i]) { return false; }
+            i += 1;
+        }
+    }
+    return changed;
+}
+
+// The row template binds complete identifiers, never arbitrary terms.
+// Each subsequent occurrence must denote the same token. All offsets
+// name the original, checked statement.
+fn progress_name(s: &[u8], p: usize, key: u8, slots: &mut [usize; 30]) -> usize {
+    if key < 97 || key > 111 || p == 0 { return 0; }
+    let i = ((key - 97) as usize) * 2;
+    let stop = identifier(&s, p);
+    if i > 28 || stop <= p || stop > s.len() { return 0; }
+    let start = slots[i];
+    let end = slots[i+1];
+    if start == 0 {
+        slots[i] = p;
+        slots[i+1] = stop;
+    } else if start >= end || end > s.len() || !bytes_equal(&s[start..end], &s[p..stop]) { return 0; }
+    return stop;
+}
+
+fn progress_row(s: &[u8], first: usize, pattern: &[u8], slots: &mut [usize; 30]) -> usize uses alloc {
+    if first == 0 || first >= s.len() { return 0; }
+    let q = eol(&s, first);
+    if q <= first || q >= s.len() { return 0; }
+    let body = hypothesis(&s[first..q]);
+    if body == 0 || body > q-first { return 0; }
+    if pattern.len() == 0 { return q + 1; }
+    let mut p = first + body;
+    let mut i = 0usize;
+    while i < pattern.len()
+        decreases pattern.len() - i
+    {
+        if p >= s.len() || p >= q { return 0; }
+        if pattern[i] == 64 {
+            i += 1;
+            if i >= pattern.len() { return 0; }
+            p = progress_name(&s, p, pattern[i], &mut slots);
+            if p == 0 { return 0; }
+        } else {
+            if s[p] != pattern[i] { return 0; }
+            p += 1;
+        }
+        i += 1;
+    }
+    if after(&s, p, b") \xe2\x86\x92") != q { return 0; }
+    return q + 1;
+}
+
+fn progress_token(s: &[u8], slots: &[usize; 30], i: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    if i > 28 { return false; }
+    let first = slots[i];
+    let end = slots[i+1];
+    return first > 0 && first < end && end <= s.len() && append_bytes(&mut out, &s[first..end]);
+}
+
+fn progress_type(s: &[u8], slots: &[usize; 30], i: usize, ty: &[u8]) -> bool uses alloc {
+    if i > 28 { return false; }
+    let first = slots[i];
+    let end = slots[i+1];
+    return first > 0 && first < end && end <= s.len() && vector_binder(&s, &s[first..end], &ty);
+}
+
+// All option aliases must share the same qualified record type,
+// and both unwrapped values must be bound at that exact type.
+fn progress_headers(s: &[u8], slots: &[usize; 30], option: &mut Vec<u8>, record: &mut Vec<u8>) -> bool uses alloc {
+    let header = eol(&s, 0);
+    let mut head: Vec<u8> = vec_new();
+    if header >= s.len() || !append_bytes(&mut head, b" (") || !progress_token(&s, &slots, 2, &mut head)
+        || !append_bytes(&mut head, b" : Option ") { return false; }
+    let mut p = 0usize;
+    while p < header && !starts(&s, p, &head)
+        decreases header - p
+    { p += 1; }
+    if p >= header || head.len() > header - p { return false; }
+    let start = p + head.len();
+    let name = after(&s, start, b"MakotoPkg.");
+    if name == 0 || !starts(&s, name, b"m_") { return false; }
+    let owner = identifier(&s, name);
+    if owner <= name { return false; }
+    let item = after(&s, owner, b".");
+    if item == 0 || !starts(&s, item, b"T_") { return false; }
+    let end = identifier(&s, item);
+    if end <= item || end >= header || !starts(&s, end, b")") { return false; }
+    if start > end || end >= s.len() { return false; }
+    return append_bytes(&mut option, b" : Option ") && append_bytes(&mut option, &s[start..end+1])
+        && append_bytes(&mut record, b" : ") && append_bytes(&mut record, &s[start..end+1]);
+}
+
+fn progress_types(s: &[u8], slots: &[usize; 30]) -> bool uses alloc {
+    let mut option: Vec<u8> = vec_new();
+    let mut record: Vec<u8> = vec_new();
+    return progress_headers(&s, &slots, &mut option, &mut record)
+        && progress_type(&s, &slots, 8, &option) && progress_type(&s, &slots, 10, &option)
+        && progress_type(&s, &slots, 12, &record) && progress_type(&s, &slots, 14, &record)
+        && progress_type(&s, &slots, 0, b" : Bool)") && progress_type(&s, &slots, 6, b" : Int)")
+        && progress_type(&s, &slots, 16, b" : Int)") && progress_type(&s, &slots, 26, b" : List Int)");
+}
+
+// The Some arm supplies a strict lower bound for field m, either
+// through d < l \xe2\x89\xa4 m, or through d + 2 < k < l \xe2\x89\xa4 m. The guard and
+// the complete alias path must agree, including the selected field.
+fn progress_path(s: &[u8], first: usize, wide: bool, slots: &mut [usize; 30]) -> bool uses alloc {
+    let mut p = 0usize;
+    if wide {
+        p = progress_row(&s, first, b"(@a = @o) \xe2\x86\x92 (match @b with | some @c => (((((@c.f_@j = @d) \xe2\x88\xa7 ((@d + (2 : Int)) < @c.f_@k)) \xe2\x88\xa7 (@c.f_@k < @c.f_@l)) \xe2\x88\xa7 (@c.f_@l \xe2\x89\xa4 @c.f_@m)) \xe2\x88\xa7 (@c.f_@m < (Makoto.Seq.len @n))) | none => True)", &mut slots);
+    } else {
+        p = progress_row(&s, first, b"(@a = @o) \xe2\x86\x92 (match @b with | some @c => ((((@c.f_@j = @d) \xe2\x88\xa7 (@d < @c.f_@l)) \xe2\x88\xa7 (@c.f_@l \xe2\x89\xa4 @c.f_@m)) \xe2\x88\xa7 (@c.f_@m < (Makoto.Seq.len @n))) | none => True)", &mut slots);
+    }
+    if p == 0 { return false; }
+    let flag = slots[28];
+    let stop = slots[29];
+    if flag >= stop || stop > s.len() || (!bytes_equal(&s[flag..stop], b"true") && !bytes_equal(&s[flag..stop], b"false")) { return false; }
+    let local = slots[4];
+    let end = slots[5];
+    if local >= end || end > s.len() || !starts(&s, local, b"b0_")
+        || starts(&s, slots[6], b"b0_") || starts(&s, slots[26], b"b0_") { return false; }
+    p = progress_row(&s, p, b"(@a = @o) \xe2\x86\x92 (@e = @b)", &mut slots);
+    p = progress_row(&s, p, b"(@a = @o) \xe2\x86\x92 (@f = @e)", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"(@a = @o) \xe2\x86\x92 ((Option.isSome @f) = true)", &mut slots);
+    p = progress_row(&s, p, b"(@a = @o) \xe2\x86\x92 (((Option.isSome @f) = true) \xe2\x86\x92 (@f = (some @g)))", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"(@a = @o) \xe2\x86\x92 (@h = @g)", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"(@a = @o) \xe2\x86\x92 (@i = @h.f_@m)", &mut slots);
+    return p != 0 && progress_types(&s, &slots);
+}
+
+// Weaken only a complete guarded match. The residual contains the
+// original goal and every other premise, for scalar replay.
+pub fn record_progress(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 256 || s.len() > 32768 || out.len() != 0 { return false; }
+    let goal = vector_claim(&s, b"  ");
+    let head = eol(&s, 0);
+    if goal < 2 || goal >= s.len() || head >= s.len() { return false; }
+    let mut p = head + 1;
+    let mut base = 0usize;
+    while p < goal - 2
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= s.len() { return false; }
+        if contains(&s[p..q], b" \xe2\x86\x92 (match ") {
+            let mut short: [usize; 30] = [0; 30];
+            let mut wide: [usize; 30] = [0; 30];
+            if progress_path(&s, p, false, &mut short) {
+                if !progress_fact(&s, base, p, q, &short, &mut out) { return false; }
+                base = q;
+            } else if progress_path(&s, p, true, &mut wide) {
+                if !progress_fact(&s, base, p, q, &wide, &mut out) { return false; }
+                base = q;
+            }
+        }
+        p = q + 1;
+    }
+    return base > 0 && base <= s.len() && append_bytes(&mut out, &s[base..s.len()]);
+}
+
+fn progress_fact(s: &[u8], base: usize, p: usize, q: usize, slots: &[usize; 30], out: &mut Vec<u8>) -> bool uses alloc {
+    if base > p || p >= q || q >= s.len() { return false; }
+    let start = hypothesis(&s[p..q]);
+    return start > 0 && start <= q-p && append_bytes(&mut out, &s[base..p+start]) && append_bytes(&mut out, b"(")
+        && progress_token(&s, &slots, 0, &mut out) && append_bytes(&mut out, b" = ")
+        && progress_token(&s, &slots, 28, &mut out) && append_bytes(&mut out, b") \xe2\x86\x92 (")
+        && progress_token(&s, &slots, 6, &mut out) && append_bytes(&mut out, b" < ")
+        && progress_token(&s, &slots, 16, &mut out) && append_bytes(&mut out, b")) \xe2\x86\x92");
+}
+
+// Follow the initial vector back through a successful option unwrap.
+// The two isSome hypotheses must concern that exact option. Aliases
+// carry the option to a contract on its some payload.
+fn copied_length(s: &[u8], p: usize, q: usize, stage: usize, names: &mut [usize; 10]) -> usize uses alloc {
+    if stage == 1 {
+        if path_alias(&s, p, q, &mut names) {
+            names[0] = names[8];
+            names[1] = names[9];
+            return stage;
+        }
+        let subject = after(&s, p, b"((Option.isSome ");
+        let end = path_atom(&s, subject, 1, 1, &mut names);
+        if end != 0 && named(&s, end, b") = true) \xe2\x86\x92 (@1 = (some @0))) \xe2\x86\x92", &s, &names) == q { return 2; }
+    } else if stage == 2 {
+        if named(&s, p, b"(Option.isSome @1) = true) \xe2\x86\x92", &s, &names) == q { return 3; }
+    } else if stage == 3 {
+        let value = named(&s, p, b"@1 = ", &s, &names);
+        let stop = path_atom(&s, value, 1, 4, &mut names);
+        if stop != 0 && after(&s, stop, b") \xe2\x86\x92") == q {
+            names[2] = names[8];
+            names[3] = names[9];
+            return stage;
+        }
+        let bind = named(&s, p, b"match @1 with | some ", &s, &names);
+        let arm = path_atom(&s, bind, 4, 4, &mut names);
+        if arm != 0 && named(&s, arm, b" => (((Makoto.Seq.len @4.elems) = (Makoto.Seq.len @2)) \xe2\x88\xa7 (@4.elems = @2)) | none => True) \xe2\x86\x92", &s, &names) == q { return 6; }
+    }
+    return stage;
+}
+
+// A Boolean merge chooses either an unchanged vector or an update
+// of that vector. List update preserves length at every index. The
+// guard, both branch assignments, base vector and old length must agree.
+fn merged_length(s: &[u8], p: usize, q: usize, stage: usize, names: &mut [usize; 10]) -> usize uses alloc {
+    if stage == 1 {
+        let flag = after(&s, p, b"(");
+        let stop = path_atom(&s, flag, 3, 1, &mut names);
+        if stop == 0 { return stage; }
+        let source = named(&s, stop, b" = false) \xe2\x86\x92 (@0 = ", &s, &names);
+        let end = path_atom(&s, source, 0, 3, &mut names);
+        if end != 0 && after(&s, end, b")) \xe2\x86\x92") == q { return 2; }
+    } else if stage == 2 {
+        let value = named(&s, p, b"(@1 = true) \xe2\x86\x92 (@0 = ", &s, &names);
+        let end = path_atom(&s, value, 0, 4, &mut names);
+        if end != 0 && after(&s, end, b")) \xe2\x86\x92") == q { return 3; }
+    } else if stage == 3 {
+        let index = named(&s, p, b"(@1 = true) \xe2\x86\x92 (@4 = ({ @3 with elems := Makoto.Seq.update @3.elems ", &s, &names);
+        let stop = path_atom(&s, index, 5, 0, &mut names);
+        if stop == 0 { return stage; }
+        let value = after(&s, stop, b" ");
+        let end = path_atom(&s, value, 5, 0, &mut names);
+        if end != 0 && after(&s, end, b" }))) \xe2\x86\x92") == q { return 4; }
+    } else if stage == 4 {
+        if named(&s, p, b"(@1 = true) \xe2\x88\xa8 (@1 = false)) \xe2\x86\x92", &s, &names) == q { return 5; }
+    } else if stage == 5 {
+        let index = after(&s, p, b"(");
+        let end = path_atom(&s, index, 5, 0, &mut names);
+        if end != 0 && named(&s, end, b" \xe2\x89\xa4 (Makoto.Seq.len @2)) \xe2\x88\xa7 ((Makoto.Seq.len @3.elems) = (Makoto.Seq.len @2))) \xe2\x86\x92", &s, &names) == q { return 6; }
+    }
+    return stage;
+}
+
+fn length_history(s: &[u8], goal: usize, mode: usize, names: &mut [usize; 10]) -> bool uses alloc {
+    let head = eol(&s, 0);
+    if head == 0 || goal < 3 || head >= goal-2 || head >= s.len() || !path_header(&s, head, false) { return false; }
+    let mut i = goal-2;
+    let mut stage = 1usize;
+    while i > head+1
+        decreases i
+    {
+        if i > s.len() || i == 0 { return false; }
+        let q = i - 1;
+        let p = path_begin(&s, q);
+        if p <= head || p >= q { return false; }
+        let offset = hypothesis(&s[p..q]);
+        if offset == 0 || offset >= q-p { return false; }
+        if stage != 6 {
+            if mode == 0 { stage = copied_length(&s, p+offset, q, stage, &mut names); }
+            else { stage = merged_length(&s, p+offset, q, stage, &mut names); }
+        }
+        i = p;
+    }
+    return i == head+1 && stage == 6;
+}
+
+// Only the rightmost length equality is discharged here. The entire
+// remaining conjunct with its original context goes to scalar replay.
+pub fn tracked_length(s: &[u8], mode: usize, out: &mut Vec<u8>) -> bool {
+    if mode > 1 || s.len() < 128 || s.len() > 32768 || out.len() != 0 { return false; }
+    let goal = vector_conclusion(&s);
+    if goal == 0 { return false; }
+    let first = group_end(&s, goal);
+    if first <= goal || first > s.len() { return false; }
+    let mut names: [usize; 10] = [0; 10];
+    let vector = after(&s, first, b" \xe2\x88\xa7 ((Makoto.Seq.len ");
+    let end = path_atom(&s, vector, 0, 0, &mut names);
+    if end == 0 { return false; }
+    let list = after(&s, end, b".elems) = (Makoto.Seq.len ");
+    let stop = path_atom(&s, list, 2, 2, &mut names);
+    return stop != 0 && after(&s, stop, b"))") == s.len() && length_history(&s, goal, mode, &mut names)
+        && append_bytes(&mut out, &s[0..first]);
+}
+
+// Capture the exact two results of a mutable call, including their
+// old vector. Success names a positive increase with an upper bound.
+// Failure requires preservation of both the contents and capacity.
+fn suffix_goal(s: &[u8], goal: usize, growth: bool, names: &mut [usize; 10]) -> bool uses alloc {
+    if !growth {
+        let flag = after(&s, goal, b"(\xc2\xac(");
+        let stop = path_atom(&s, flag, 3, 0, &mut names);
+        if stop == 0 { return false; }
+        let target = after(&s, stop, b" = true)) \xe2\x86\x92 ((");
+        let mid = path_atom(&s, target, 0, 2, &mut names);
+        if mid == 0 { return false; }
+        let source = after(&s, mid, b".elems = ");
+        let end = path_atom(&s, source, 0, 1, &mut names);
+        return end != 0 && named(&s, end, b".elems) \xe2\x88\xa7 ((Makoto.V2.cap @2) = (Makoto.V2.cap @1)))", &s, &names) == s.len();
+    }
+    let flag = after(&s, goal, b"(");
+    let stop = path_atom(&s, flag, 3, 0, &mut names);
+    if stop == 0 { return false; }
+    let source = after(&s, stop, b" = true) \xe2\x86\x92 (((Makoto.Seq.len ");
+    let mid = path_atom(&s, source, 0, 1, &mut names);
+    if mid == 0 { return false; }
+    let target = after(&s, mid, b".elems) < (Makoto.Seq.len ");
+    let end = path_atom(&s, target, 0, 2, &mut names);
+    if end == 0 { return false; }
+    let number = named(&s, end, b".elems)) \xe2\x88\xa7 ((Makoto.Seq.len @2.elems) \xe2\x89\xa4 ((Makoto.Seq.len @1.elems) + ", &s, &names);
+    if number == 0 { return false; }
+    let limit = natural(&s, number, b"18446744073709551615");
+    if limit <= number || limit >= s.len() || after(&s, limit, b")))") != s.len() { return false; }
+    names[8] = number;
+    names[9] = limit;
+    return true;
+}
+
+fn suffix_row(s: &[u8], p: usize, q: usize, stage: usize, growth: bool, names: &mut [usize; 10]) -> usize uses alloc {
+    if stage == 1 {
+        let flag = named(&s, p, b"@0 = ", &s, &names);
+        let end = path_atom(&s, flag, 3, 3, &mut names);
+        if end != 0 && after(&s, end, b") \xe2\x86\x92") == q {
+            names[0] = names[6];
+            names[1] = names[7];
+            return 2;
+        }
+    } else if stage == 2 {
+        let source = named(&s, p, b"@2 = ", &s, &names);
+        let end = path_atom(&s, source, 0, 3, &mut names);
+        if end != 0 && after(&s, end, b") \xe2\x86\x92") == q {
+            names[4] = names[6];
+            names[5] = names[7];
+            return 3;
+        }
+    } else if stage == 3 {
+        if !growth {
+            if named(&s, p, b"(\xc2\xac(@0 = true)) \xe2\x86\x92 ((@2.elems = @1.elems) \xe2\x88\xa7 ((Makoto.V2.cap @2) = (Makoto.V2.cap @1)))) \xe2\x86\x92", &s, &names) == q { return 4; }
+            return stage;
+        }
+        let list = named(&s, p, b"(@0 = true) \xe2\x86\x92 ((Makoto.Seq.len @2.elems) = ((Makoto.Seq.len @1.elems) + (Makoto.Seq.len (Makoto.V2.list_slice ", &s, &names);
+        if list == 0 { return stage; }
+        // Once this prefix matches the flag and both vectors are
+        // accounted for. Reuse those slots for the slice operands.
+        let mid = path_atom(&s, list, 2, 0, &mut names);
+        if mid == 0 { return 0; }
+        let low = after(&s, mid, b" ");
+        let stop = path_atom(&s, low, 5, 1, &mut names);
+        if stop == 0 { return 0; }
+        let high = after(&s, stop, b" ");
+        let end = path_atom(&s, high, 5, 2, &mut names);
+        if end == 0 || after(&s, end, b"))))) \xe2\x86\x92") != q { return 0; }
+        return 4;
+    }
+    return stage;
+}
+
+// list_slice drops lo elements, then takes hi-lo. With the residual
+// scalar bounds the take has length exactly hi-lo in [1, limit].
+fn suffix_bounds(s: &[u8], goal: usize, names: &[usize; 10], out: &mut Vec<u8>) -> bool uses alloc {
+    return goal < s.len() && append_bytes(&mut out, &s[0..goal])
+        && append_bytes(&mut out, b"(((0 : Int) \xe2\x89\xa4 ") && token(&s, &names, 1, &mut out)
+        && append_bytes(&mut out, b") \xe2\x88\xa7 (") && token(&s, &names, 1, &mut out)
+        && append_bytes(&mut out, b" < ") && token(&s, &names, 2, &mut out)
+        && append_bytes(&mut out, b")) \xe2\x88\xa7 ((") && token(&s, &names, 2, &mut out)
+        && append_bytes(&mut out, b" \xe2\x89\xa4 (Makoto.Seq.len ") && token(&s, &names, 0, &mut out)
+        && append_bytes(&mut out, b")) \xe2\x88\xa7 (") && token(&s, &names, 2, &mut out)
+        && append_bytes(&mut out, b" \xe2\x89\xa4 ") && token(&s, &names, 4, &mut out)
+        && append_bytes(&mut out, b"))");
+}
+
+pub fn append_suffix(s: &[u8], growth: bool, out: &mut Vec<u8>) -> bool {
+    if s.len() < 128 || s.len() > 32768 || out.len() != 0 { return false; }
+    let goal = vector_conclusion(&s);
+    if goal < 3 || goal >= s.len() { return false; }
+    let mut names: [usize; 10] = [0; 10];
+    if !suffix_goal(&s, goal, growth, &mut names) { return false; }
+    let head = eol(&s, 0);
+    if head >= goal-2 || head >= s.len() || !result_header(&s, head, false, true) { return false; }
+    let mut stage = 1usize;
+    let mut i = goal-2;
+    while i > head+1
+        decreases i
+    {
+        if i > s.len() || i == 0 { return false; }
+        let q = i - 1;
+        let p = path_begin(&s, q);
+        if p <= head || p >= q { return false; }
+        let offset = hypothesis(&s[p..q]);
+        if offset == 0 || offset >= q-p { return false; }
+        if stage != 4 {
+            stage = suffix_row(&s, p+offset, q, stage, growth, &mut names);
+            if stage == 0 { return false; }
+        }
+        i = p;
+    }
+    return i == head+1 && stage == 4 && (!growth || suffix_bounds(&s, goal, &names, &mut out));
+}
+
+// Consume the whole quantified "no earlier hit" formula, including
+// its subrange bound. The endpoints and the two lists remain available
+// for instantiating the preceding invariant or proving vacuity.
+fn search_excluded(s: &[u8], goal: usize, mode: usize, names: &mut [usize; 10]) -> bool uses alloc {
+    let mut binder = 0usize;
+    if mode == 1 {
+        let var = after(&s, goal, b"\xe2\x88\x80 ");
+        binder = path_atom(&s, var, 8, 4, &mut names);
+    } else {
+        let list = after(&s, goal, b"((Makoto.Seq.len ");
+        let end = path_atom(&s, list, 2, 1, &mut names);
+        if end == 0 { return false; }
+        let var = after(&s, end, b") > (0 : Int)) \xe2\x86\x92 (\xe2\x88\x80 ");
+        binder = path_atom(&s, var, 7, 4, &mut names);
+    }
+    if binder == 0 { return false; }
+    let start = after(&s, binder, b" : Int, ((");
+    let bound = path_atom(&s, start, 5, 2, &mut names);
+    if bound == 0 { return false; }
+    let stop = named(&s, bound, b" \xe2\x89\xa4 @4) \xe2\x88\xa7 (@4 < ", &s, &names);
+    let end = path_atom(&s, stop, 5, 3, &mut names);
+    if end == 0 { return false; }
+    let right = named(&s, end, b")) \xe2\x86\x92 (((@4 + (Makoto.Seq.len ", &s, &names);
+    if right == 0 { return false; }
+    let mut finish = 0usize;
+    if mode == 1 { finish = path_atom(&s, right, 2, 1, &mut names); }
+    else { finish = named(&s, right, b"@1", &s, &names); }
+    if finish == 0 { return false; }
+    let left = after(&s, finish, b")) \xe2\x89\xa4 (Makoto.Seq.len ");
+    let last = path_atom(&s, left, 2, 0, &mut names);
+    if last == 0 { return false; }
+    let close = named(&s, last, b")) \xe2\x86\x92 ((Makoto.Seq.subrange @0 @4 (@4 + (Makoto.Seq.len @1))) \xe2\x89\xa0 @1))", &s, &names);
+    if mode == 1 { return close == s.len(); }
+    return close != 0 && after(&s, close, b")") == s.len();
+}
+
+fn search_hit(s: &[u8], goal: usize, names: &mut [usize; 10]) -> bool uses alloc {
+    let position = after(&s, goal, b"(");
+    let stop = path_atom(&s, position, 5, 2, &mut names);
+    if stop == 0 { return false; }
+    let data = after(&s, stop, b" < (Makoto.Seq.len ");
+    let left = path_atom(&s, data, 2, 0, &mut names);
+    if left == 0 { return false; }
+    let binder = after(&s, left, b")) \xe2\x86\x92 (\xe2\x88\x80 ");
+    let end = path_atom(&s, binder, 4, 4, &mut names);
+    if end == 0 { return false; }
+    let needle = named(&s, end, b" : Int, (((0 : Int) \xe2\x89\xa4 @4) \xe2\x88\xa7 (@4 < (Makoto.Seq.len ", &s, &names);
+    let right = path_atom(&s, needle, 2, 1, &mut names);
+    return right != 0 && named(&s, right, b"))) \xe2\x86\x92 ((Makoto.Seq.get @0 (@2 + @4)) = (Makoto.Seq.get @1 @4)))", &s, &names) == s.len();
+}
+
+fn search_different(s: &[u8], goal: usize, names: &mut [usize; 10]) -> bool uses alloc {
+    let data = after(&s, goal, b"(Makoto.Seq.get ");
+    let left = path_atom(&s, data, 2, 0, &mut names);
+    if left == 0 { return false; }
+    let offset = after(&s, left, b" (");
+    let pos = path_atom(&s, offset, 5, 2, &mut names);
+    if pos == 0 { return false; }
+    let index = after(&s, pos, b" + ");
+    let end = path_atom(&s, index, 5, 3, &mut names);
+    if end == 0 { return false; }
+    let needle = after(&s, end, b")) \xe2\x89\xa0 (Makoto.Seq.get ");
+    let right = path_atom(&s, needle, 2, 1, &mut names);
+    return right != 0 && named(&s, right, b" @3)", &s, &names) == s.len();
+}
+
+// Match the preceding quantifier up to its binder. The extension
+// premise covers one additional position. At a successful return the
+// previous range uses the final index itself.
+fn search_prefix(s: &[u8], p: usize, q: usize, extend: bool, names: &mut [usize; 10]) -> bool uses alloc {
+    let index = after(&s, p, b"\xe2\x88\x80 ");
+    if index == 0 { return false; }
+    let mut end = 0usize;
+    if extend { end = path_atom(&s, index, 7, 4, &mut names); }
+    else { end = path_atom(&s, index, 8, 4, &mut names); }
+    if end == 0 { return false; }
+    let head = named(&s, end, b" : Int, ((@2 \xe2\x89\xa4 @4) \xe2\x88\xa7 (@4 < ", &s, &names);
+    if head == 0 { return false; }
+    let mut tail = 0usize;
+    if extend {
+        let limit = after(&s, head, b"(");
+        let stop = path_atom(&s, limit, 5, 3, &mut names);
+        if stop == 0 { return false; }
+        tail = after(&s, stop, b" + (1 : Int))");
+    } else { tail = named(&s, head, b"@3", &s, &names); }
+    return tail != 0 && named(&s, tail, b")) \xe2\x86\x92 (((@4 + (Makoto.Seq.len @1)) \xe2\x89\xa4 (Makoto.Seq.len @0)) \xe2\x86\x92 ((Makoto.Seq.subrange @0 @4 (@4 + (Makoto.Seq.len @1))) \xe2\x89\xa0 @1))) \xe2\x86\x92", &s, &names) == q;
+}
+
+fn search_equal(s: &[u8], p: usize, q: usize, names: &mut [usize; 10]) -> bool uses alloc {
+    let index = after(&s, p, b"\xe2\x88\x80 ");
+    if index == 0 || !starts(&s, index, b"b3_") { return false; }
+    let end = identifier(&s, index);
+    if end <= index || end > s.len() || end-index <= 3 { return false; }
+    names[8] = index;
+    names[9] = end;
+    let limit = named(&s, end, b" : Int, (((0 : Int) \xe2\x89\xa4 @4) \xe2\x88\xa7 (@4 < ", &s, &names);
+    let stop = path_atom(&s, limit, 5, 3, &mut names);
+    return stop != 0 && named(&s, stop, b")) \xe2\x86\x92 ((Makoto.Seq.get @0 (@2 + @4)) = (Makoto.Seq.get @1 @4))) \xe2\x86\x92", &s, &names) == q;
+}
+
+// A break can witness inequality only after scalar replay establishes
+// the named exit. Every equation under that exit must use the same
+// guard. Follow decide, the two reads, and both index computations.
+fn search_exit(s: &[u8], p: usize, q: usize, names: &mut [usize; 10], vars: &mut [usize; 10]) -> bool uses alloc {
+    let start = after(&s, p, b"(");
+    if start == 0 || !starts(&s, start, b"ex") { return false; }
+    let end = identifier(&s, start);
+    if end <= start || end > s.len() || end-start <= 2 || !vector_binder(&s, &s[start..end], b" : Int)") { return false; }
+    let decision = after(&s, end, b" = (1 : Int)) \xe2\x86\x92 (");
+    let flag = path_atom(&s, decision, 3, 0, &mut vars);
+    if flag == 0 || after(&s, flag, b" = true)) \xe2\x86\x92") != q { return false; }
+    names[8] = start;
+    names[9] = end;
+    return true;
+}
+
+fn search_reads(s: &[u8], p: usize, q: usize, stage: usize, names: &[usize; 10], vars: &mut [usize; 10]) -> usize uses alloc {
+    if stage == 2 {
+        let left = named(&s, p, b"@0 = (decide (", &s, &vars);
+        let mid = path_atom(&s, left, 5, 1, &mut vars);
+        if mid == 0 { return stage; }
+        let right = after(&s, mid, b" \xe2\x89\xa0 ");
+        let end = path_atom(&s, right, 5, 2, &mut vars);
+        if end != 0 && after(&s, end, b")))) \xe2\x86\x92") == q { return 3; }
+    } else if stage == 3 {
+        let from = named(&s, p, b"@2 = (Makoto.Seq.get ", &s, &vars);
+        if from == 0 { return stage; }
+        let index = named(&s, from, b"@1 ", &s, &names);
+        let end = path_atom(&s, index, 5, 3, &mut vars);
+        if end != 0 && after(&s, end, b"))) \xe2\x86\x92") == q { return 4; }
+    } else if stage == 4 {
+        let rhs = named(&s, p, b"@3 = ", &s, &vars);
+        if rhs != 0 && named(&s, rhs, b"@3)) \xe2\x86\x92", &s, &names) == q { return 5; }
+    } else if stage == 5 {
+        let from = named(&s, p, b"@1 = (Makoto.Seq.get ", &s, &vars);
+        if from == 0 { return stage; }
+        let index = named(&s, from, b"@0 ", &s, &names);
+        let end = path_atom(&s, index, 5, 4, &mut vars);
+        if end != 0 && after(&s, end, b"))) \xe2\x86\x92") == q { return 6; }
+    } else if stage == 6 {
+        let rhs = named(&s, p, b"@4 = ", &s, &vars);
+        let stop = path_atom(&s, rhs, 5, 3, &mut vars);
+        if stop != 0 && after(&s, stop, b")) \xe2\x86\x92") == q { return 7; }
+    } else if stage == 7 {
+        let rhs = named(&s, p, b"@3 = ", &s, &vars);
+        if rhs != 0 && named(&s, rhs, b"(@2 + @3))) \xe2\x86\x92", &s, &names) == q { return 8; }
+    }
+    return stage;
+}
+
+fn search_history(s: &[u8], line: usize, head: usize, mode: usize, names: &mut [usize; 10]) -> bool uses alloc {
+    if head >= s.len() { return false; }
+    let mut stage = 1usize;
+    if mode == 0 { stage = 8; }
+    let mut vars: [usize; 10] = [0; 10];
+    let mut i = line;
+    while i > head+1
+        decreases i
+    {
+        if i > s.len() || i == 0 { return false; }
+        let q = i - 1;
+        let p = path_begin(&s, q);
+        if p <= head || p >= q { return false; }
+        let offset = hypothesis(&s[p..q]);
+        if offset == 0 || offset >= q-p { return false; }
+        if stage != 8 {
+            let start = p+offset;
+            if mode == 1 || mode == 3 {
+                if search_prefix(&s, start, q, mode == 1, &mut names) { stage = 8; }
+            } else if mode == 2 {
+                if search_equal(&s, start, q, &mut names) { stage = 8; }
+            } else if stage == 1 {
+                if search_exit(&s, start, q, &mut names, &mut vars) { stage = 2; }
+            } else {
+                let body = named(&s, start, b"(@4 = (1 : Int)) \xe2\x86\x92 (", &s, &names);
+                if body != 0 { stage = search_reads(&s, body, q, stage, &names, &mut vars); }
+            }
+        }
+        i = p;
+    }
+    return stage == 8 && i == head+1;
+}
+
+// Directly transfer an identical invariant (mode 3). Otherwise keep
+// the full original context and require separate arithmetic replay of
+// vacuity, range containment, or the necessary branch guard.
+pub fn search_path(s: &[u8], mode: usize, out: &mut Vec<u8>) -> bool {
+    if mode > 4 || s.len() < 256 || s.len() > 32768 || out.len() != 0 || !starts(&s, 0, b"\xe2\x88\x80 (") { return false; }
+    let line = path_begin(&s, s.len());
+    if line < 2 || line >= s.len() || !starts(&s, line, b"  ") { return false; }
+    let goal = line+2;
+    if goal >= s.len() { return false; }
+    let mut names: [usize; 10] = [0; 10];
+    if mode == 4 {
+        if !search_different(&s, goal, &mut names) { return false; }
+    } else if mode == 2 {
+        if !search_hit(&s, goal, &mut names) { return false; }
+    } else if !search_excluded(&s, goal, mode, &mut names) { return false; }
+    let head = eol(&s, 0);
+    let lo = names[6];
+    let hi = names[7];
+    if head >= line || head >= s.len() || !result_header(&s, head, false, true)
+        || !search_history(&s, line, head, mode, &mut names) { return false; }
+    if mode == 3 { return true; }
+    if !append_bytes(&mut out, &s[0..goal]) { return false; }
+    if mode == 0 {
+        return append_bytes(&mut out, b"((Makoto.Seq.len ") && token(&s, &names, 1, &mut out)
+            && append_bytes(&mut out, b") > (0 : Int)) \xe2\x86\x92 (") && token(&s, &names, 2, &mut out)
+            && append_bytes(&mut out, b" \xe2\x89\xa5 ") && token(&s, &names, 3, &mut out) && out_byte(&mut out, 41);
+    }
+    if mode == 1 {
+        return lo < hi && hi <= s.len() && append_bytes(&mut out, &s[lo..hi])
+            && append_bytes(&mut out, b" \xe2\x89\xa4 (") && token(&s, &names, 3, &mut out)
+            && append_bytes(&mut out, b" + (1 : Int))");
+    }
+    if mode == 2 {
+        return append_bytes(&mut out, b"(Makoto.Seq.len ") && token(&s, &names, 1, &mut out)
+            && append_bytes(&mut out, b") \xe2\x89\xa4 ") && token(&s, &names, 3, &mut out);
+    }
+    return token(&s, &names, 4, &mut out) && append_bytes(&mut out, b" = (1 : Int)");
+}
+
+// Check the exact argument domains of a closed byte slice and vector
+// slice. A third index input also carries the returned option domain.
+// In the Some case the checked natural is the only possible payload.
+fn row_domain(s: &[u8]) -> bool uses alloc {
+    let plain = literal_slice_domain(&s, 0, false);
+    if plain != 0 {
+        let rows = after(&s, plain, b" \xe2\x88\xa7 ");
+        return rows != 0 && literal_slice_domain(&s, rows, true) == s.len();
+    }
+    let first = literal_slice_domain(&s, 0, true);
+    if first == 0 { return false; }
+    let bytes = after(&s, first, b" \xe2\x88\xa7 (");
+    if bytes == 0 { return false; }
+    let second = literal_slice_domain(&s, bytes, false);
+    if second == 0 { return false; }
+    let number = after(&s, second, b" \xe2\x88\xa7 (");
+    if number == 0 { return false; }
+    let third = literal_scalar_domain(&s, number, b"18446744073709551615");
+    if third == 0 { return false; }
+    let variant = after(&s, third, b" \xe2\x88\xa7 (\xe2\x88\x80 w0 : Int, (");
+    if variant == 0 { return false; }
+    let stop = option_end(&s, variant);
+    return stop != 0 && after(&s, stop, b" = (some w0)) \xe2\x86\x92 (((0 : Int) \xe2\x89\xa4 w0) \xe2\x88\xa7 (w0 \xe2\x89\xa4 (18446744073709551615 : Int))))))") == s.len();
+}
+
+// Read every literal before discharging even a false guard or None.
+// Negation, when present, ranges over the entire proposition.
+fn row_size(s: &[u8], first: usize, negated: bool) -> bool uses alloc {
+    let mut row = after(&s, first, b"(true = true) \xe2\x86\x92 ((Makoto.Seq.len ");
+    let guard = row != 0;
+    if !guard { row = after(&s, first, b"(false = true) \xe2\x86\x92 ((Makoto.Seq.len "); }
+    if row == 0 { return false; }
+    let mut rows: Vec<u8> = vec_new();
+    let a = literal_vecs(&s, row, &mut rows);
+    if a == 0 { return false; }
+    let list = after(&s, a, b") \xe2\x89\xa4 (Makoto.Seq.len ");
+    if list == 0 { return false; }
+    let mut bytes: Vec<u8> = vec_new();
+    let end = literal_list(&s, list, &mut bytes);
+    return end != 0 && after(&s, end, b"))") == s.len() && ((!guard || rows.len() <= bytes.len()) != negated);
+}
+
+fn row_result(s: &[u8], first: usize, negated: bool) -> bool uses alloc {
+    let mut nums: [u64; 3] = [0; 3];
+    let mut a = after(&s, first, b"match (none : Option Int)");
+    let none = a != 0;
+    if !none {
+        let index = after(&s, first, b"match (some ");
+        if index == 0 { return false; }
+        let end = product_number(&s, index, 0, &mut nums);
+        if end == 0 { return false; }
+        a = after(&s, end, b")");
+    }
+    if a == 0 { return false; }
+    let lower = after(&s, a, b" with | some b0_i => (((");
+    if lower == 0 { return false; }
+    let b = product_number(&s, lower, 1, &mut nums);
+    if b == 0 { return false; }
+    let row = after(&s, b, b" \xe2\x89\xa4 b0_i) \xe2\x88\xa7 (b0_i < (Makoto.Seq.len ");
+    if row == 0 { return false; }
+    let mut rows: Vec<u8> = vec_new();
+    let c = literal_vecs(&s, row, &mut rows);
+    if c == 0 { return false; }
+    let list = after(&s, c, b"))) \xe2\x88\xa7 ((Makoto.Seq.len ");
+    if list == 0 { return false; }
+    let mut bytes: Vec<u8> = vec_new();
+    let end = literal_list(&s, list, &mut bytes);
+    if end == 0 || after(&s, end, b") > (0 : Int))) | none => True") != s.len() { return false; }
+    return (none || (nums[1] <= nums[0] && nums[0] < rows.len() as u64 && bytes.len() > 0)) != negated;
+}
+
+pub fn closed_rows(s: &[u8], mode: usize) -> bool {
+    if s.len() < 64 || s.len() > 32768 || mode > 2 { return false; }
+    if mode == 0 { return row_domain(&s); }
+    let p = after(&s, 0, b"\xc2\xac(");
+    let mut end = s.len();
+    if p != 0 {
+        if end < 4 || s[end-1] != 41 { return false; }
+        end -= 1;
+    }
+    if end > s.len() { return false; }
+    if mode == 1 { return row_size(&s[0..end], p, p != 0); }
+    return row_result(&s[0..end], p, p != 0);
+}
+
+// The guarded read and the later read must index the same immutable
+// row list using copies of the very same index. Bound checks between
+// these equalities remain in the residual. Congruence gives equality
+// of the lengths under the original guard.
+fn row_alias(s: &[u8], first: usize, slots: &mut [usize; 30]) -> usize uses alloc {
+    let mut p = progress_row(&s, first, b"(@a = false) \xe2\x86\x92 (@b = @c)", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"(@a = false) \xe2\x86\x92 (@d = (Makoto.Seq.len ((Makoto.Seq.get @e @b).elems)))", &mut slots);
+    if p == 0 { return 0; }
+    while p < s.len()
+        decreases s.len() - p
+    {
+        slots[10] = 0;
+        slots[12] = 0;
+        let mut q = progress_row(&s, p, b"@f = @c", &mut slots);
+        q = progress_row(&s, q, b"", &mut slots);
+        q = progress_row(&s, q, b"", &mut slots);
+        if progress_row(&s, q, b"@g = (Makoto.Seq.len ((Makoto.Seq.get @e @f).elems))", &mut slots) != 0 {
+            if !progress_type(&s, &slots, 0, b" : Bool)") || !progress_type(&s, &slots, 2, b" : Int)")
+                || !progress_type(&s, &slots, 4, b" : Int)") || !progress_type(&s, &slots, 6, b" : Int)")
+                || !progress_type(&s, &slots, 8, b" : List (Makoto.V2.Vec Int))")
+                || !progress_type(&s, &slots, 10, b" : Int)") || !progress_type(&s, &slots, 12, b" : Int)") { return 0; }
+            return q;
+        }
+        let next = eol(&s, p);
+        if next <= p || next >= s.len() { return 0; }
+        p = next+1;
+    }
+    return 0;
+}
+
+// Replace the later length equation with a weaker guarded equality.
+// The entire resulting implication, including the original conclusion,
+// must still pass scalar replay.
+pub fn row_length(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 256 || s.len() > 32768 || out.len() != 0 { return false; }
+    let goal = vector_conclusion(&s);
+    let head = eol(&s, 0);
+    if goal < 2 || goal >= s.len() || head >= s.len() { return false; }
+    let mut p = head + 1;
+    while p < goal - 2
+        decreases s.len() - p
+    {
+        let mut slots: [usize; 30] = [0; 30];
+        let row = row_alias(&s, p, &mut slots);
+        if row != 0 {
+            let end = eol(&s, row);
+            if row >= end || end >= s.len() { return false; }
+            let start = hypothesis(&s[row..end]);
+            return start > 0 && start <= end-row && append_bytes(&mut out, &s[0..row+start])
+                && out_byte(&mut out, 40) && progress_token(&s, &slots, 0, &mut out)
+                && append_bytes(&mut out, b" = false) \xe2\x86\x92 (") && progress_token(&s, &slots, 12, &mut out)
+                && append_bytes(&mut out, b" = ") && progress_token(&s, &slots, 6, &mut out)
+                && append_bytes(&mut out, b")) \xe2\x86\x92") && append_bytes(&mut out, &s[end..s.len()]);
+        }
+        let next = eol(&s, p);
+        if next <= p || next >= s.len() { return false; }
+        p = next+1;
+    }
+    return false;
+}
+
+// Use only a complete, unconditional Int equality before the reads.
+// Both variables are bound in the original universal header. Retain
+// the equality, every guard and the full conclusion for scalar replay.
+fn offset_premise(s: &[u8], p: usize, q: usize, names: &mut [usize; 10], values: &mut [u64; 3]) -> bool uses alloc {
+    if p >= q || q >= s.len() { return false; }
+    let start = hypothesis(&s[p..q]);
+    if start == 0 || start >= q-p { return false; }
+    let lhs = path_atom(&s, p+start, 5, 0, &mut names);
+    let base = after(&s, lhs, b" = (");
+    if lhs <= p+start || lhs >= q || base <= lhs || base >= q { return false; }
+    let end = path_atom(&s, base, 5, 1, &mut names);
+    if end <= base || end >= q || bytes_equal(&s[p+start..lhs], &s[base..end]) { return false; }
+    let literal = after(&s, end, b" + ");
+    if literal <= end || literal >= q { return false; }
+    let stop = product_number(&s, literal, 0, &mut values);
+    return stop > literal && after(&s, stop, b")) \xe2\x86\x92") == q;
+}
+
+// For y = x + k, rewrite get xs y and get xs (y + j) at their
+// mathematically equal indices. An overflowing host sum is unsupported.
+fn offset_index(s: &[u8], p: usize, name: &[u8], values: &mut [u64; 3]) -> usize {
+    if p >= s.len() { return 0; }
+    values[1] = 0;
+    if s[p] != 40 {
+        let end = after(&s, p, &name);
+        if end <= p { return 0; }
+        return after(&s, end, b")");
+    }
+    let end = after(&s, p+1, &name);
+    let literal = after(&s, end, b" + ");
+    if end <= p || literal <= end { return 0; }
+    let stop = product_number(&s, literal, 1, &mut values);
+    if stop <= literal { return 0; }
+    return after(&s, stop, b"))");
+}
+
+fn offset_reads(s: &[u8], first: usize, names: &mut [usize; 10], values: &mut [u64; 3], out: &mut Vec<u8>) -> bool uses alloc {
+    if first >= s.len() { return false; }
+    if contains(&s[first..s.len()], b"\xe2\x88\x80") || contains(&s[first..s.len()], b"\xe2\x88\x83") || contains(&s[first..s.len()], b"let ")
+        || contains(&s[first..s.len()], b"match ") || contains(&s[first..s.len()], b"fun ") || contains(&s[first..s.len()], b"=>") { return false; }
+    let mut name: Vec<u8> = vec_new();
+    let mut base: Vec<u8> = vec_new();
+    if !token(&s,&names,0,&mut name) || !token(&s,&names,1,&mut base) { return false; }
+    let mut from = 0usize;
+    let mut i = first;
+    while i < s.len()
+        invariant from <= i
+        decreases s.len() - i
+    {
+        let list = after(&s, i, b"(Makoto.Seq.get ");
+        if list > i {
+            let last = path_atom(&s, list, 2, 2, &mut names);
+            if last <= list || last >= s.len() || s[last] != 32 { return false; }
+            let stop = offset_index(&s, last+1, &name, &mut values);
+            if stop > last && stop <= s.len() {
+                let k = values[0];
+                let j = values[1];
+                if k > 18446744073709551615u64 - j || from > last { return false; }
+                if !append_bytes(&mut out,&s[from..last+1]) || !append_bytes(&mut out,b"(")
+                    || !append_bytes(&mut out,&base) || !append_bytes(&mut out,b" + ")
+                    || !ex_int(&mut out, k+j) || !append_bytes(&mut out,b"))") { return false; }
+                from = stop;
+                i = stop;
+            } else { i = last+1; }
+        } else { i += 1; }
+    }
+    return from > 0 && from <= s.len() && append_bytes(&mut out,&s[from..s.len()]);
+}
+
+pub fn read_offsets(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 64 || s.len() > 32768 || out.len() != 0 || !contains(&s,b"(Makoto.Seq.get ") { return false; }
+    let head = eol(&s,0);
+    if head >= s.len() || !path_header(&s, head, false) { return false; }
+    let mut names: [usize; 10] = [0; 10];
+    let mut values: [u64; 3] = [0; 3];
+    let mut p = head+1;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let q = eol(&s,p);
+        if q <= p || q >= s.len() || hypothesis(&s[p..q]) == 0 { return false; }
+        if offset_premise(&s,p,q,&mut names,&mut values) {
+            return offset_reads(&s,q+1,&mut names,&mut values,&mut out);
+        }
+        p = q+1;
+    }
+    return false;
+}
+
+// Replace the second read of a checked two-element list by its exact
+// scalar binder. The original hypotheses and upper bound stay intact.
+pub fn second_element(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 64 || s.len() > 32768 || out.len() != 0 { return false; }
+    let goal = vector_conclusion(&s);
+    if goal < 2 || goal >= s.len() { return false; }
+    let name = after(&s, goal, b"(Makoto.Seq.get ");
+    if name == 0 { return false; }
+    let end = identifier(&s, name);
+    if end <= name || end >= s.len() || !vector_binder(&s, &s[name..end], b" : List Int)") { return false; }
+    let stop = after(&s, end, b" (1 : Int))");
+    let bound = after(&s, stop, b" < ");
+    if stop <= end || stop >= s.len() || bound <= stop || natural(&s, bound, b"18446744073709551615") != s.len() { return false; }
+    let head = eol(&s, 0);
+    if head >= s.len() { return false; }
+    let mut p = head + 1;
+    while p < goal - 2
+        decreases s.len() - p
+    {
+        let mut slots: [usize; 30] = [0; 30];
+        slots[0] = name;
+        slots[1] = end;
+        if progress_row(&s, p, b"@a = ([@b, @c] : List Int)", &mut slots) != 0 {
+            return progress_type(&s, &slots, 2, b" : Int)") && progress_type(&s, &slots, 4, b" : Int)")
+                && append_bytes(&mut out, &s[0..goal]) && progress_token(&s, &slots, 4, &mut out)
+                && append_bytes(&mut out, &s[stop..s.len()]);
+        }
+        let q = eol(&s, p);
+        if q <= p || q >= s.len() { return false; }
+        p = q + 1;
+    }
+    return false;
+}
+
+// A closed None proposal evaluates to the entire None arm. Both arms
+// must be complete groups of the regenerated expression.
+pub fn boolean_none(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 64 || s.len() > 32768 || out.len() != 0 { return false; }
+    let first = after(&s, 0, b"match (none : Option Bool) with | some _ => ");
+    if first == 0 { return false; }
+    let end = group_end(&s, first);
+    if end <= first || end >= s.len() || contains(&s[first..end], b"|") { return false; }
+    let last = after(&s, end, b" | none => ");
+    return last > end && last < s.len() && group_end(&s, last) == s.len()
+        && !contains(&s[last..s.len()], b"|") && append_bytes(&mut out, &s[last..s.len()]);
+}
+
+// A complete equality between lists implies equality of their lengths.
+// A vector equality also implies equal lengths of its element lists.
+// These replacements weaken only top-level premises. No length law for
+// concatenation is assumed here. It must follow from the other premises.
+fn length_term(s: &[u8], p: usize, names: &mut [usize; 10]) -> usize uses alloc {
+    let list = path_atom(&s, p, 2, 0, &mut names);
+    if list > p { return list; }
+    let vector = path_atom(&s, p, 0, 0, &mut names);
+    if vector <= p { return 0; }
+    return after(&s, vector, b".elems");
+}
+
+fn length_side(s: &[u8], p: usize, names: &mut [usize; 10]) -> usize uses alloc {
+    let first = after(&s, p, b"(Makoto.Seq.concat ");
+    if first <= p { return length_term(&s, p, &mut names); }
+    let space = length_term(&s, first, &mut names);
+    if space <= first || space >= s.len() || s[space] != 32 { return 0; }
+    let end = length_term(&s, space+1, &mut names);
+    if end <= space { return 0; }
+    return after(&s, end, b")");
+}
+
+fn length_premise(s: &[u8], p: usize, q: usize, names: &mut [usize; 10], out: &mut Vec<u8>) -> bool uses alloc {
+    if p >= q || q >= s.len() { return false; }
+    let start = hypothesis(&s[p..q]);
+    if start == 0 || start >= q-p { return false; }
+    let a = p+start;
+    let mut left = length_term(&s, a, &mut names);
+    let vector = left == 0;
+    if vector { left = path_atom(&s, a, 0, 0, &mut names); }
+    let b = after(&s, left, b" = ");
+    if left <= a || b <= left || b >= q { return false; }
+    let mut right = 0usize;
+    if vector { right = path_atom(&s, b, 0, 0, &mut names); }
+    else { right = length_side(&s, b, &mut names); }
+    if right <= b || right >= q || after(&s, right, b") \xe2\x86\x92") != q { return false; }
+    if !append_bytes(&mut out, &s[p..a]) || !append_bytes(&mut out,b"(Makoto.Seq.len ")
+        || !append_bytes(&mut out,&s[a..left]) { return false; }
+    if vector && !append_bytes(&mut out,b".elems") { return false; }
+    if !append_bytes(&mut out,b") = (Makoto.Seq.len ") || !append_bytes(&mut out,&s[b..right]) { return false; }
+    if vector && !append_bytes(&mut out,b".elems") { return false; }
+    return append_bytes(&mut out,b")") && append_bytes(&mut out,&s[right..q+1]);
+}
+
+pub fn length_consequences(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 64 || s.len() > 32768 || out.len() != 0 || !contains(&s,b"(Makoto.Seq.len ") { return false; }
+    let head = eol(&s,0);
+    if head >= s.len() || !path_header(&s, head, false) || !append_bytes(&mut out, &s[0..head+1]) { return false; }
+    let mut names: [usize; 10] = [0; 10];
+    let mut changed = false;
+    let mut p = head+1;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let q = eol(&s,p);
+        if q <= p || q > s.len() { return false; }
+        if q == s.len() { return changed && starts(&s,p,b"  ") && append_bytes(&mut out,&s[p..q]); }
+        if hypothesis(&s[p..q]) == 0 { return false; }
+        let prior = out.len();
+        if length_premise(&s,p,q,&mut names,&mut out) {
+            changed = true;
+        } else if prior != out.len() || !append_bytes(&mut out, &s[p..q+1]) { return false; }
+        p = q+1;
+    }
+    return false;
+}
+
+// Reduce closed byte stores without assuming any postcondition. Both
+// literal encodings denote a List Int. Every update must be in bounds,
+// and the scalar expressions here use nonnegative, exact arithmetic.
+fn store_list(s: &[u8], start: usize, data: &mut Vec<u8>) -> usize uses alloc {
+    if data.len() != 0 { return 0; }
+    if starts(&s, start, b"([") { return literal_list(&s, start, &mut data); }
+    let a = after(&s, start, b"(List.replicate (");
+    if a == 0 || a >= s.len() || s[a] < 49 || s[a] > 57 { return 0; }
+    let mut count = (s[a] - 48) as usize;
+    let mut p = a+1;
+    if p < s.len() && s[p] >= 48 && s[p] <= 57 {
+        count = count*10 + ((s[p]-48) as usize);
+        p += 1;
+    }
+    let value = after(&s, p, b" : Nat) ");
+    if value == 0 || count > 32 { return 0; }
+    let mut nums: [u64; 3] = [0; 3];
+    let end = product_number(&s, value, 0, &mut nums);
+    if end == 0 || nums[0] > 255 { return 0; }
+    let mut i = 0usize;
+    while i < count
+        decreases count - i
+    {
+        if !out_byte(&mut data, nums[0] as u8) { return 0; }
+        i += 1;
+    }
+    return after(&s, end, b")");
+}
+
+fn store_index(s: &[u8], start: usize, nums: &mut [u64; 3]) -> usize {
+    let mut p = after(&s, start, b" ");
+    if p == 0 { return 0; }
+    if !starts(&s, p, b"((") { return product_number(&s, p, 0, &mut nums); }
+    if p >= s.len() { return 0; }
+    p = product_number(&s, p+1, 0, &mut nums);
+    if p == 0 { return 0; }
+    p = after(&s, p, b" + ");
+    if p == 0 { return 0; }
+    p = product_number(&s, p, 1, &mut nums);
+    if p == 0 || nums[0] > 18446744073709551615u64 - nums[1] { return 0; }
+    nums[0] = nums[0] + nums[1];
+    return after(&s, p, b")");
+}
+
+fn store_value(s: &[u8], start: usize, nums: &mut [u64; 3]) -> usize {
+    let mut p = after(&s, start, b" (");
+    if p == 0 || p >= s.len() { return 0; }
+    let nested = starts(&s, p, b"((");
+    if nested { p += 1; }
+    p = product_number(&s, p, 1, &mut nums);
+    if p == 0 { return 0; }
+    let quotient = starts(&s, p, b" / ");
+    if quotient { p = after(&s, p, b" / "); }
+    else if !nested { p = after(&s, p, b" % "); }
+    else { return 0; }
+    if p == 0 { return 0; }
+    p = product_number(&s, p, 2, &mut nums);
+    if p == 0 || nums[2] == 0 { return 0; }
+    if quotient { nums[1] = nums[1] / nums[2]; }
+    else { nums[1] = nums[1] % nums[2]; }
+    if nested {
+        p = after(&s, p, b") % ");
+        if p == 0 { return 0; }
+        p = product_number(&s, p, 2, &mut nums);
+        if p == 0 || nums[2] == 0 { return 0; }
+        nums[1] = nums[1] % nums[2];
+    }
+    return after(&s, p, b"))");
+}
+
+// The innermost update is applied first. Repeated writes to one
+// index are permitted and untouched prefix/suffix bytes also count.
+fn store_equation(s: &[u8], start: usize, out: &mut Vec<u8>) -> usize uses alloc {
+    if start >= s.len() || s[start] != 40 { return 0; }
+    let mut left: Vec<u8> = vec_new();
+    let mut source: Vec<u8> = vec_new();
+    let end = store_list(&s, start+1, &mut left);
+    if end == 0 || left.len() > 32 { return 0; }
+    let mut p = after(&s, end, b" = ");
+    if p == 0 { return 0; }
+    let mut depth = 0usize;
+    while p < s.len() && starts(&s, p, b"(Makoto.Seq.update ")
+        decreases s.len() - p
+    {
+        let next = after(&s, p, b"(Makoto.Seq.update ");
+        if next <= p || depth >= 32 { return 0; }
+        p = next;
+        depth += 1;
+    }
+    p = store_list(&s, p, &mut source);
+    if p == 0 || source.len() > 32 { return 0; }
+    let mut image: [u8; 32] = [0; 32];
+    let mut i = 0usize;
+    while i < source.len()
+        decreases source.len() - i
+    {
+        if i >= 32 { return 0; }
+        image[i] = source[i];
+        i += 1;
+    }
+    let mut nums: [u64; 3] = [0; 3];
+    while depth > 0
+        decreases depth
+    {
+        p = store_index(&s, p, &mut nums);
+        if p == 0 { return 0; }
+        p = store_value(&s, p, &mut nums);
+        if p == 0 || nums[0] >= 32 || nums[1] > 255 { return 0; }
+        let index = nums[0] as usize;
+        if index >= source.len() || index >= 32 { return 0; }
+        image[index] = nums[1] as u8;
+        depth -= 1;
+    }
+    p = after(&s, p, b")");
+    if p == 0 || source.len() > 32 { return 0; }
+    if bytes_equal(&left, &image[0..source.len()]) {
+        if !append_bytes(&mut out, b"True") { return 0; }
+    } else if !append_bytes(&mut out, b"False") { return 0; }
+    return p;
+}
+
+pub fn closed_stores(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 64 || s.len() > 32768 || out.len() != 0 || !contains(&s, b"(Makoto.Seq.update ") { return false; }
+    let mut p = 0usize;
+    let mut changed = false;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if starts(&s, p, b"(([") || starts(&s, p, b"((List.replicate ") {
+            let end = store_equation(&s, p, &mut out);
+            if end <= p || end > s.len() { return false; }
+            p = end;
+            changed = true;
+        } else {
+            if !out_byte(&mut out, s[p]) { return false; }
+            p += 1;
+        }
+    }
+    return changed;
+}
+
+// Check both projection equations, including their fallback values,
+// against the regenerated declaration of Result<usize,i64>.
+fn read_schema(d: &[u8]) -> bool {
+    let start = after(&d, 0, b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\n");
+    let key = b"0526573756c743c7573697a652c6936343e";
+    return start != 0 && repeated_literal(&d, start, b"inductive m_prelude.T_@ where\n  | v_Ok (p0 : Int)\n  | v_Err (p0 : Int)\nderiving DecidableEq\ninstance : Inhabited MakotoPkg.m_prelude.T_@ :=\n  \xe2\x9f\xa8MakotoPkg.m_prelude.T_@.v_Ok (0 : Int)\xe2\x9f\xa9\ndef m_prelude.tag_@ : MakotoPkg.m_prelude.T_@ \xe2\x86\x92 Int\n  | .v_Ok _ => (0 : Int)\n  | .v_Err _ => (1 : Int)\ndef m_prelude.field_@_0_0 : MakotoPkg.m_prelude.T_@ \xe2\x86\x92 Int\n  | .v_Ok p0 => p0\n  | _ => (0 : Int)\ndef m_prelude.field_@_1_0 : MakotoPkg.m_prelude.T_@ \xe2\x86\x92 Int\n  | .v_Err p0 => p0\n  | _ => (0 : Int)\n\nend\nend MakotoPkg\n", &key) == d.len();
+}
+
+fn read_payload(s: &[u8], start: usize, local: bool, span: &mut [usize; 5]) -> usize uses alloc {
+    let mut item = after(&s, start, b"(MakotoPkg.m_prelude.T_0526573756c743c7573697a652c6936343e.v_Ok ");
+    let failure = item == 0;
+    span[0] = 0;
+    if failure {
+        item = after(&s, start, b"(MakotoPkg.m_prelude.T_0526573756c743c7573697a652c6936343e.v_Err ");
+        span[0] = 1;
+    }
+    if item == 0 { return 0; }
+    let mut stop = 0usize;
+    if local && starts(&s, item, b"x") {
+        stop = identifier(&s, item);
+        if stop <= item || stop > s.len() || !vector_binder(&s, &s[item..stop], b" : Int)") { return 0; }
+    } else if failure && starts(&s, item, b"(-") {
+        stop = group_end(&s, item);
+        let mut positive: Vec<u8> = vec_new();
+        if stop <= item || stop > s.len() || stop-item <= 2 || starts(&s, item, b"(-0")
+            || !out_byte(&mut positive, 40) || !append_bytes(&mut positive, &s[item+2..stop])
+            || natural(&positive, 0, b"9223372036854775808") != positive.len() { return 0; }
+    } else if failure { stop = natural(&s, item, b"9223372036854775807"); }
+    else { stop = natural(&s, item, b"18446744073709551615"); }
+    if stop <= item || stop > s.len() { return 0; }
+    span[1] = item;
+    span[2] = stop;
+    return after(&s, stop, b")");
+}
+
+// The unconditional equation introducing the returned temporary comes
+// immediately before its domain hypothesis. Leave both hypotheses in
+// the result. No local binder may intervene in the conclusion.
+fn read_temporary(s: &[u8], goal: usize, span: &mut [usize; 5]) -> bool uses alloc {
+    if goal < 4 || goal >= s.len() { return false; }
+    let domain = path_begin(&s, goal-3);
+    if domain == 0 || domain >= goal { return false; }
+    let p = path_begin(&s, domain-1);
+    if p >= domain-1 { return false; }
+    let offset = hypothesis(&s[p..domain-1]);
+    if offset == 0 || offset >= domain-p { return false; }
+    let name = p + offset;
+    let stop = identifier(&s, name);
+    if !starts(&s, name, b"t") || stop <= name || stop > s.len()
+        || !vector_binder(&s, &s[name..stop], b" : MakotoPkg.m_prelude.T_0526573756c743c7573697a652c6936343e)") { return false; }
+    let ctor = after(&s, stop, b" = ");
+    if ctor == 0 { return false; }
+    let end = read_payload(&s, ctor, true, &mut span);
+    if end == 0 || after(&s, end, b") \xe2\x86\x92") != domain-1 { return false; }
+    span[3] = name;
+    span[4] = stop;
+    return true;
+}
+
+fn read_projection(s: &[u8], start: usize, contextual: bool, span: &mut [usize; 5], out: &mut Vec<u8>) -> usize uses alloc {
+    let mut p = after(&s, start, b"(MakotoPkg.m_prelude.tag_0526573756c743c7573697a652c6936343e ");
+    let mut field = 2usize;
+    if p == 0 {
+        p = after(&s, start, b"(MakotoPkg.m_prelude.field_0526573756c743c7573697a652c6936343e_0_0 ");
+        field = 0;
+    }
+    if p == 0 {
+        p = after(&s, start, b"(MakotoPkg.m_prelude.field_0526573756c743c7573697a652c6936343e_1_0 ");
+        field = 1;
+    }
+    if p == 0 { return 0; }
+    if contextual {
+        let name = span[3];
+        let stop = span[4];
+        if name >= stop || stop > s.len() { return 0; }
+        p = after(&s, p, &s[name..stop]);
+    } else { p = read_payload(&s, p, false, &mut span); }
+    if p == 0 || p >= s.len() || s[p] != 41 { return 0; }
+    if field == span[0] {
+        let a = span[1];
+        let b = span[2];
+        if a >= b || b > s.len() || !append_bytes(&mut out, &s[a..b]) { return 0; }
+    } else if field == 2 {
+        if !ex_int(&mut out, span[0] as u64) { return 0; }
+    } else if !ex_int(&mut out, 0) { return 0; }
+    return p + 1;
+}
+
+// Apply only constructor computation. Retain every other byte for
+// the ordinary scalar, concrete or model replay of the entire goal.
+pub fn read_projection_goal(s: &[u8], d: &[u8], contextual: bool, out: &mut Vec<u8>) -> bool {
+    if s.len() < 64 || s.len() > 32768 || out.len() != 0 || !read_schema(&d) { return false; }
+    let mut span: [usize; 5] = [0; 5];
+    let mut p = 0usize;
+    if contextual {
+        p = vector_conclusion(&s);
+        if p == 0 || p >= s.len() || !read_temporary(&s, p, &mut span)
+            || contains(&s[p..s.len()], b"\xe2\x88\x80") || contains(&s[p..s.len()], b"\xe2\x88\x83")
+            || contains(&s[p..s.len()], b"|") || contains(&s[p..s.len()], b"let ") || contains(&s[p..s.len()], b"fun ")
+            || !append_bytes(&mut out, &s[0..p]) { return false; }
+    } else if contains(&s, b"\n") { return false; }
+    let mut changed = false;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if starts(&s, p, b"(MakotoPkg.m_prelude.tag_") || starts(&s, p, b"(MakotoPkg.m_prelude.field_") {
+            let next = read_projection(&s, p, contextual, &mut span, &mut out);
+            if next <= p { return false; }
+            p = next;
+            changed = true;
+        } else {
+            if !out_byte(&mut out, s[p]) { return false; }
+            p += 1;
+        }
+    }
+    return changed;
+}
+
+// A successful unwrap preserves the projection of a field through a
+// later call. All options and values use the same qualified record.
+fn forwarded_types(s: &[u8], slots: &[usize; 30]) -> bool uses alloc {
+    let mut option: Vec<u8> = vec_new();
+    let mut record: Vec<u8> = vec_new();
+    if !progress_headers(&s, &slots, &mut option, &mut record) || !starts(&s, slots[4], b"b0_")
+        || starts(&s, slots[6], b"b0_") || starts(&s, slots[14], b"b0_") || starts(&s, slots[18], b"b0_") { return false; }
+    return progress_type(&s, &slots, 6, &record) && progress_type(&s, &slots, 8, &option)
+        && progress_type(&s, &slots, 10, &option) && progress_type(&s, &slots, 12, &record)
+        && progress_type(&s, &slots, 14, &record) && progress_type(&s, &slots, 16, &option)
+        && progress_type(&s, &slots, 18, &record) && progress_type(&s, &slots, 20, &option);
+}
+
+fn forwarded_field(s: &[u8], first: usize, bridge: usize, goal: usize) -> bool uses alloc {
+    let mut slots: [usize; 30] = [0; 30];
+    let mut p = progress_row(&s, first, b"match @b with | some @c => (((@c.f_@a = @d.f_@a) ∧ (@c.f_@a > (0 : Int))) ∧ (@c.f_@a ≤ (64 : Int))) | none => True", &mut slots);
+    if p == 0 || p > s.len() { return false; }
+    let stop = p - 1;
+    p = progress_row(&s, p, b"@e = @b", &mut slots);
+    p = progress_row(&s, p, b"@f = @e", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"(Option.isSome @f) = true", &mut slots);
+    p = progress_row(&s, p, b"((Option.isSome @f) = true) → (@f = (some @g))", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"@h = @g", &mut slots);
+    if p == 0 || p > bridge || goal < 2 { return false; }
+    let last = progress_row(&s, bridge, b"match @i with | some @c => ((@c.f_@a = @h.f_@a) ∧ (@h.f_@a = @j.f_@a)) | none => True", &mut slots);
+    if last == 0 || progress_row(&s, last, b"@k = @i", &mut slots) != goal - 2 { return false; }
+    let subject = after(&s, goal, b"match ");
+    if subject == 0 { return false; }
+    let end = progress_name(&s, subject, 107, &mut slots);
+    let tail = slots[3];
+    // The conclusion has precisely the original Some and None arms.
+    // The earlier premise has a five-byte closing binder and arrow.
+    return end > subject && end < s.len() && stop >= 5 && tail < stop - 5
+        && bytes_equal(&s[tail..stop-5], &s[end..s.len()]) && forwarded_types(&s, &slots);
+}
+
+// If the final result is None the goal is True. In the Some case,
+// equality of the chosen field transfers the earlier range to it.
+pub fn record_forward(s: &[u8]) -> bool {
+    if s.len() < 256 || s.len() > 32768 { return false; }
+    let goal = vector_claim(&s, b"  match ");
+    let head = eol(&s, 0);
+    if goal < 2 || goal >= s.len() || head >= s.len() { return false; }
+    let mut previous = 0usize;
+    let mut bridge = 0usize;
+    let mut p = head + 1;
+    while p < goal - 2
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= s.len() { return false; }
+        bridge = previous;
+        previous = p;
+        p = q + 1;
+    }
+    p = head + 1;
+    while p < bridge
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= s.len() { return false; }
+        if contains(&s[p..q], b"match ") && forwarded_field(&s, p, bridge, goal) { return true; }
+        p = q + 1;
+    }
+    return false;
+}
+
+// Read a canonical signed decimal without giving it machine-width
+// bounds. Only the finite size of its containing statement is limited.
+fn integer_literal_end(s: &[u8], start: usize) -> usize {
+    let mut p = after(&s, start, b"(");
+    if p == 0 { return 0; }
+    let negative = starts(&s, p, b"-");
+    if negative {
+        if p >= s.len() { return 0; }
+        p += 1;
+    }
+    if p >= s.len() || s[p] < 48 || s[p] > 57 { return 0; }
+    let first = p;
+    while p < s.len() && s[p] >= 48 && s[p] <= 57
+        decreases s.len() - p
+    { p += 1; }
+    if s[first] == 48 && (negative || p != first + 1) { return 0; }
+    return after(&s, p, b" : Int)");
+}
+
+// State records the exact list length and the first entry's span.
+fn integer_list(s: &[u8], start: usize, state: &mut [usize; 3]) -> usize {
+    let mut p = after(&s, start, b"([");
+    if p == 0 { return 0; }
+    state[0] = 0;
+    state[1] = p;
+    state[2] = p;
+    while p < s.len() && s[p] != 93
+        decreases s.len() - p
+    {
+        let prior = p;
+        if state[0] != 0 {
+            p = after(&s, p, b", ");
+            if p == 0 { return 0; }
+        }
+        p = integer_literal_end(&s, p);
+        if p <= prior || state[0] >= 65535 { return 0; }
+        if state[0] == 0 { state[2] = p; }
+        state[0] += 1;
+    }
+    return after(&s, p, b"] : List Int)");
+}
+
+fn integer_option(s: &[u8], start: usize, state: &mut [usize; 3]) -> usize uses alloc {
+    let open = after(&s, start, b"(some ({ elems := ");
+    if open == 0 { return after(&s, start, b"(none : Option (Makoto.V2.Vec Int))"); }
+    let stop = integer_list(&s, open, &mut state);
+    if stop == 0 { return 0; }
+    let mut final: Vec<u8> = vec_new();
+    if !append_bytes(&mut final, b", cap := ") || !ex_int(&mut final, state[0] as u64)
+        || !append_bytes(&mut final, b" } : Makoto.V2.Vec Int))") { return 0; }
+    return after(&s, stop, &final);
+}
+
+fn integer_slice(s: &[u8], p: usize) -> usize uses alloc {
+    let start = after(&s, p, b"(((0 : Int) ≤ (Makoto.Seq.len ");
+    let mut state: [usize; 3] = [0; 3];
+    if start == 0 { return 0; }
+    let stop = integer_list(&s, start, &mut state);
+    if stop <= start || stop > s.len() { return 0; }
+    let mut final: Vec<u8> = vec_new();
+    if !append_bytes(&mut final, b")) ∧ ((Makoto.Seq.len ") || !append_bytes(&mut final, &s[start..stop])
+        || !append_bytes(&mut final, b") ≤ (18446744073709551615 : Int)))") { return 0; }
+    return after(&s, stop, &final);
+}
+
+// Each length is at most 65,535. The vector is either absent or a
+// constructor whose capacity equals the length of its literal list.
+pub fn integer_domains(s: &[u8]) -> bool {
+    if s.len() < 64 || s.len() > 32768 { return false; }
+    let first = integer_slice(&s, 0);
+    if first == 0 { return false; }
+    let rest = after(&s, first, b" ∧ ");
+    if rest == 0 { return false; }
+    if integer_slice(&s, rest) == s.len() { return true; }
+    let mut p = rest;
+    if starts(&s, p, b"((((") {
+        if p >= s.len() { return false; }
+        let second = integer_slice(&s, p+1);
+        if second == 0 { return false; }
+        p = after(&s, second, b" ∧ ");
+        if p == 0 { return false; }
+    }
+    let option = after(&s, p, b"(∀ w0 : Makoto.V2.Vec Int, (");
+    if option == 0 { return false; }
+    let mut state: [usize; 3] = [0; 3];
+    let end = integer_option(&s, option, &mut state);
+    if end == 0 { return false; }
+    let stop = after(&s, end, b" = (some w0)) → (((Makoto.Seq.len w0.elems) ≤ (Makoto.V2.cap w0)) ∧ ((Makoto.V2.cap w0) ≤ (18446744073709551615 : Int))))");
+    if stop == 0 { return false; }
+    if p == rest { return stop == s.len(); }
+    return after(&s, stop, b")") == s.len();
+}
+
+// Compare two unsigned canonical magnitudes, high = low + 1.
+// Their callers have already checked the decimal digits.
+fn plus_one(s: &[u8], low: usize, low_end: usize, high: usize, high_end: usize) -> bool {
+    if low >= low_end || low_end > s.len() || high >= high_end || high_end > s.len() { return false; }
+    let mut a = low_end;
+    let mut b = high_end;
+    let mut carry = true;
+    while a > low
+        invariant a <= s.len() && b <= s.len()
+        decreases a
+    {
+        if b <= high { return false; }
+        a -= 1;
+        b -= 1;
+        if !carry {
+            if s[a] != s[b] { return false; }
+        } else if s[a] == 57 {
+            if s[b] != 48 { return false; }
+        } else {
+            if s[a] >= 57 || s[b] != s[a] + 1 { return false; }
+            carry = false;
+        }
+    }
+    if carry { return b > high && b - 1 == high && s[high] == 49; }
+    return b == high;
+}
+
+// x = -1 - y iff the negative magnitude exceeds the nonnegative
+// magnitude by one. The suffix " : Int)" occupies seven bytes.
+fn complement_heads(s: &[u8], a: &[usize; 3], b: &[usize; 3]) -> bool {
+    if a[1] >= s.len() || b[1] >= s.len() || a[2] < 7 || b[2] < 7 { return false; }
+    if starts(&s, a[1], b"(-") {
+        return !starts(&s, b[1], b"(-") && a[1] < s.len()-1
+            && plus_one(&s, b[1]+1, b[2]-7, a[1]+2, a[2]-7);
+    }
+    return starts(&s, b[1], b"(-") && b[1] < s.len()-1
+        && plus_one(&s, a[1]+1, a[2]-7, b[1]+2, b[2]-7);
+}
+
+// Recognize the full closed match. Compare literal lengths and, when
+// present, the exact equation for element zero. An absent result takes
+// the True arm. The outside negation applies to the entire match.
+pub fn integer_matches(s: &[u8]) -> bool {
+    if s.len() < 64 || s.len() > 32768 { return false; }
+    let mut row: [usize; 3] = [0; 3];
+    let mut left: [usize; 3] = [0; 3];
+    let mut right: [usize; 3] = [0; 3];
+    let prefix = after(&s, 0, b"¬(");
+    let option = after(&s, prefix, b"match ");
+    if option == 0 { return false; }
+    let none = starts(&s, option, b"(none ");
+    let stop = integer_option(&s, option, &mut row);
+    if stop == 0 { return false; }
+    let name = after(&s, stop, b" with | some ");
+    let end = identifier(&s, name);
+    if name == 0 || !starts(&s, name, b"b0_") || end <= name || end >= s.len() { return false; }
+    let mut p = after(&s, end, b" => ");
+    if p == 0 { return false; }
+    let complement = starts(&s, p, b"((((");
+    let guard = starts(&s, p, b"(((");
+    let mut holds = true;
+    if guard {
+        if complement {
+            if p >= s.len() { return false; }
+            p += 1;
+        }
+        p = after(&s, p, b"(((Makoto.Seq.len ");
+        if p == 0 { return false; }
+        p = integer_list(&s, p, &mut left);
+        if p == 0 { return false; }
+        if starts(&s, p, b") > ") {
+            p = after(&s, p, b") > (0 : Int)) ∧ ");
+            holds = left[0] > 0;
+        } else {
+            if complement { return false; }
+            p = after(&s, p, b") = (Makoto.Seq.len ");
+            if p == 0 { return false; }
+            p = integer_list(&s, p, &mut right);
+            if p == 0 { return false; }
+            p = after(&s, p, b")) ∧ ");
+            holds = left[0] == right[0];
+        }
+        if p == 0 { return false; }
+    }
+    p = after(&s, p, b"((Makoto.Seq.len ");
+    if p == 0 { return false; }
+    p = after(&s, p, &s[name..end]);
+    if p == 0 { return false; }
+    p = after(&s, p, b".elems) = (Makoto.Seq.len ");
+    if p == 0 { return false; }
+    p = integer_list(&s, p, &mut right);
+    if p == 0 { return false; }
+    holds = holds && row[0] == right[0];
+    if guard { p = after(&s, p, b")))"); }
+    else { p = after(&s, p, b"))"); }
+    if p == 0 { return false; }
+    if complement {
+        p = after(&s, p, b" ∧ ((Makoto.Seq.get ");
+        if p == 0 { return false; }
+        p = after(&s, p, &s[name..end]);
+        if p == 0 { return false; }
+        p = after(&s, p, b".elems (0 : Int)) = ((-1 : Int) - (Makoto.Seq.get ");
+        if p == 0 { return false; }
+        p = integer_list(&s, p, &mut right);
+        if p == 0 || (!none && (row[0] == 0 || right[0] == 0)) { return false; }
+        p = after(&s, p, b" (0 : Int)))))");
+        if p == 0 { return false; }
+        holds = holds && complement_heads(&s, &row, &right);
+    }
+    if prefix == 0 { return after(&s, p, b" | none => True") == s.len() && (none || holds); }
+    return after(&s, p, b" | none => True)") == s.len() && !none && !holds;
+}
+
+// Build the complete expected conclusion exclusively from identifiers
+// already bound by matched premises. No new term is accepted here.
+fn integer_goal(s: &[u8], goal: usize, pattern: &[u8], slots: &[usize; 30]) -> bool uses alloc {
+    if goal == 0 || goal >= s.len() { return false; }
+    let mut out: Vec<u8> = vec_new();
+    let mut p = 0usize;
+    while p < pattern.len()
+        decreases pattern.len() - p
+    {
+        if pattern[p] == 64 {
+            p += 1;
+            if p >= pattern.len() || pattern[p] < 97 || pattern[p] > 111 { return false; }
+            if !progress_token(&s, &slots, ((pattern[p]-97) as usize)*2, &mut out) { return false; }
+        } else if !out_byte(&mut out, pattern[p]) { return false; }
+        p += 1;
+    }
+    return bytes_equal(&out, &s[goal..s.len()]);
+}
+
+// Nonzero length and the original callee postcondition suffice when
+// the returned optional vector is an alias of that callee's result.
+fn integer_forward(s: &[u8], first: usize, goal: usize) -> bool uses alloc {
+    if goal < 2 { return false; }
+    let mut slots: [usize; 30] = [0; 30];
+    let mut p = progress_row(&s, first, b"((0 : Int) ≤ (Makoto.Seq.len @a)) ∧ ((Makoto.Seq.len @a) ≤ (18446744073709551615 : Int))", &mut slots);
+    p = progress_row(&s, p, b"@b = (Makoto.Seq.len @a)", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"@c = (decide (@b = (0 : Int)))", &mut slots);
+    p = progress_row(&s, p, b"@c = false", &mut slots);
+    if p == 0 { return false; }
+    let mut before = 0usize;
+    let mut last = 0usize;
+    while p < goal-2
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= s.len() { return false; }
+        before = last;
+        last = p;
+        p = q + 1;
+    }
+    if last == 0 || progress_row(&s, before, b"match @d with | some @e => ((Makoto.Seq.len @e.elems) = (Makoto.Seq.len @a)) | none => True", &mut slots) != last
+        || progress_row(&s, last, b"@f = @d", &mut slots) != goal-2 { return false; }
+    return !starts(&s, slots[0], b"b0_") && starts(&s, slots[8], b"b0_")
+        && progress_type(&s, &slots, 0, b" : List Int)") && progress_type(&s, &slots, 2, b" : Int)")
+        && progress_type(&s, &slots, 4, b" : Bool)") && progress_type(&s, &slots, 6, b" : Option (Makoto.V2.Vec Int))")
+        && progress_type(&s, &slots, 10, b" : Option (Makoto.V2.Vec Int))")
+        && integer_goal(&s, goal, b"match @f with | some @e => (((Makoto.Seq.len @a) > (0 : Int)) ∧ ((Makoto.Seq.len @e.elems) = (Makoto.Seq.len @a))) | none => True", &slots);
+}
+
+// A successful result is copied, then updated at index zero. The
+// constructor preserves length, and both accesses are known in range.
+fn integer_update(s: &[u8], first: usize, goal: usize) -> bool uses alloc {
+    if goal < 2 { return false; }
+    let mut slots: [usize; 30] = [0; 30];
+    let mut p = progress_row(&s, first, b"match @b with | some @c => ((Makoto.Seq.len @c.elems) = (Makoto.Seq.len @a)) | none => True", &mut slots);
+    p = progress_row(&s, p, b"@d = @b", &mut slots);
+    p = progress_row(&s, p, b"@e = @d", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"(Option.isSome @e) = true", &mut slots);
+    p = progress_row(&s, p, b"((Option.isSome @e) = true) → (@e = (some @f))", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"@g = @f", &mut slots);
+    if p == 0 { return false; }
+    let mut i = 0usize;
+    while i < 5
+        decreases 5-i
+    {
+        p = progress_row(&s, p, b"", &mut slots);
+        i += 1;
+    }
+    p = progress_row(&s, p, b"@h = (0 : Int)", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"@h < (Makoto.Seq.len @g.elems)", &mut slots);
+    p = progress_row(&s, p, b"@i = (0 : Int)", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"@i < (Makoto.Seq.len @a)", &mut slots);
+    p = progress_row(&s, p, b"@j = (Makoto.Seq.get @a @i)", &mut slots);
+    p = progress_row(&s, p, b"@k = ((-1 : Int) - @j)", &mut slots);
+    p = progress_row(&s, p, b"@l = ({ @g with elems := Makoto.Seq.update @g.elems @h @k })", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"@m = (some @l)", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    return p > 0 && p == goal-2 && !starts(&s, slots[0], b"b0_") && starts(&s, slots[4], b"b0_")
+        && progress_type(&s, &slots, 0, b" : List Int)") && progress_type(&s, &slots, 2, b" : Option (Makoto.V2.Vec Int))")
+        && progress_type(&s, &slots, 6, b" : Option (Makoto.V2.Vec Int))") && progress_type(&s, &slots, 8, b" : Option (Makoto.V2.Vec Int))")
+        && progress_type(&s, &slots, 10, b" : Makoto.V2.Vec Int)") && progress_type(&s, &slots, 12, b" : Makoto.V2.Vec Int)")
+        && progress_type(&s, &slots, 14, b" : Int)") && progress_type(&s, &slots, 16, b" : Int)")
+        && progress_type(&s, &slots, 18, b" : Int)") && progress_type(&s, &slots, 20, b" : Int)")
+        && progress_type(&s, &slots, 22, b" : Makoto.V2.Vec Int)") && progress_type(&s, &slots, 24, b" : Option (Makoto.V2.Vec Int))")
+        && integer_goal(&s, goal, b"match @m with | some @c => ((((Makoto.Seq.len @a) > (0 : Int)) ∧ ((Makoto.Seq.len @c.elems) = (Makoto.Seq.len @a))) ∧ ((Makoto.Seq.get @c.elems (0 : Int)) = ((-1 : Int) - (Makoto.Seq.get @a (0 : Int))))) | none => True", &slots);
+}
+
+// Both projections follow from one push and an increment. The existing
+// length lemma is required at the same element and the same prior row.
+fn integer_push(s: &[u8], first: usize, goal: usize, capacity_goal: bool) -> bool uses alloc {
+    let mut slots: [usize; 30] = [0; 30];
+    let mut p = progress_row(&s, first, b"(Makoto.Seq.len @a.elems) = @b", &mut slots);
+    p = progress_row(&s, p, b"(Makoto.V2.cap @a) ≥ (Makoto.Seq.len @c)", &mut slots);
+    if p == 0 { return false; }
+    let mut found = 0usize;
+    while p < goal && found == 0
+        decreases s.len()-p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= s.len() { return false; }
+        if contains(&s[p..q], b"Makoto.Seq.push ") { found = p; }
+        p = q + 1;
+    }
+    p = progress_row(&s, found, b"(Makoto.Seq.len (Makoto.Seq.push @a.elems @d)) = ((Makoto.Seq.len @a.elems) + (1 : Int))", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"@e.elems = (Makoto.Seq.push @a.elems @d)", &mut slots);
+    p = progress_row(&s, p, b"(Makoto.V2.cap @e) = (Makoto.V2.cap @a)", &mut slots);
+    p = progress_row(&s, p, b"@f = @e", &mut slots);
+    p = progress_row(&s, p, b"@g = @b", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"@h = (@g + (1 : Int))", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"@i = @h", &mut slots);
+    if p == 0 || p >= goal || !progress_type(&s, &slots, 0, b" : Makoto.V2.Vec Int)")
+        || !progress_type(&s, &slots, 2, b" : Int)") || !progress_type(&s, &slots, 4, b" : List Int)")
+        || !progress_type(&s, &slots, 6, b" : Int)") || !progress_type(&s, &slots, 8, b" : Makoto.V2.Vec Int)")
+        || !progress_type(&s, &slots, 10, b" : Makoto.V2.Vec Int)") || !progress_type(&s, &slots, 12, b" : Int)")
+        || !progress_type(&s, &slots, 14, b" : Int)") || !progress_type(&s, &slots, 16, b" : Int)") { return false; }
+    if capacity_goal { return integer_goal(&s, goal, b"(Makoto.V2.cap @f) ≥ (Makoto.Seq.len @c)", &slots); }
+    return integer_goal(&s, goal, b"(Makoto.Seq.len @f.elems) = @i", &slots);
+}
+
+pub fn integer_steps(s: &[u8], mode: usize) -> bool {
+    if s.len() < 256 || s.len() > 32768 || mode > 3 { return false; }
+    let mut goal = vector_claim(&s, b"  match ");
+    if mode == 2 { goal = vector_claim(&s, b"  (Makoto.Seq.len "); }
+    if mode == 3 { goal = vector_claim(&s, b"  (Makoto.V2.cap "); }
+    let head = eol(&s, 0);
+    if goal < 2 || goal >= s.len() || head >= s.len() { return false; }
+    let mut p = head + 1;
+    if mode == 0 { return integer_forward(&s, p, goal); }
+    while p < goal - 2
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= s.len() { return false; }
+        if mode == 1 {
+            if contains(&s[p..q], b"match ") && integer_update(&s, p, goal) { return true; }
+        } else if contains(&s[p..q], b".elems) = ") && integer_push(&s, p, goal, mode == 3) { return true; }
+        p = q+1;
+    }
+    return false;
+}
+
+// A closed Some value in this match is an arbitrary-precision
+// nonnegative decimal. The other conjunct needs a nonempty byte
+// literal. Neither claim relies on evaluating the source function.
+pub fn integer_nonnegative(s: &[u8]) -> bool {
+    if s.len() < 64 || s.len() > 32768 { return false; }
+    let item = after(&s, 0, b"match (some ");
+    if item == 0 || starts(&s, item, b"(-") { return false; }
+    let close = integer_literal_end(&s, item);
+    // The source reader accepts 4,096 digits plus the surrounding Int syntax.
+    if close <= item || close - item > 4104 { return false; }
+    let binder = after(&s, close, b") with | some ");
+    if binder == 0 { return false; }
+    let name = after(&s, binder, b"b0_");
+    if name == 0 || starts(&s, name, b"_ ") { return false; }
+    let stop = identifier(&s, name);
+    if stop <= name || stop <= binder || stop > s.len() { return false; }
+    let start = after(&s, stop, b" => (((Makoto.Seq.len ");
+    if start == 0 { return false; }
+    let mut bytes: Vec<u8> = vec_new();
+    let end = literal_list(&s, start, &mut bytes);
+    return bytes.len() > 0 && end > start
+        && repeated_literal(&s, end, b") > (0 : Int)) ∧ (@ ≥ (0 : Int))) | none => True", &s[binder..stop]) == s.len();
+}
+
+// A successful fixed integer pair has exactly two canonical scalars.
+// The state records the same scalar boundaries as integer_list.
+fn range_option(s: &[u8], start: usize, state: &mut [usize; 3]) -> usize {
+    let p = after(&s, start, b"(some ");
+    if p == 0 { return after(&s, start, b"(none : Option (List Int))"); }
+    let q = integer_list(&s, p, &mut state);
+    if q == 0 || state[0] != 2 { return 0; }
+    return after(&s, q, b")");
+}
+
+fn range_domain(s: &[u8]) -> bool {
+    let p = literal_scalar_domain(&s, 0, b"4294967295");
+    if p == 0 { return false; }
+    let item = after(&s, p, b" ∧ (∀ w0 : List Int, (");
+    if item == 0 { return false; }
+    let mut state: [usize; 3] = [0; 3];
+    let stop = range_option(&s, item, &mut state);
+    return stop > item && after(&s, stop, b" = (some w0)) → ((Makoto.Seq.len w0) = (2 : Int)))") == s.len();
+}
+
+// Substitution into the exact two projections needs no machine
+// arithmetic, even for bounds larger than a machine word.
+fn range_literal(s: &[u8]) -> bool {
+    let prefix = after(&s, 0, b"¬(");
+    let item = after(&s, prefix, b"match ");
+    if item == 0 { return false; }
+    let mut state: [usize; 3] = [0; 3];
+    let close = range_option(&s, item, &mut state);
+    if close <= item { return false; }
+    let binder = after(&s, close, b" with | some ");
+    if binder == 0 { return false; }
+    let name = after(&s, binder, b"b0_");
+    if name == 0 || starts(&s, name, b"_ ") { return false; }
+    let stop = identifier(&s, name);
+    if stop <= name || stop <= binder || stop > s.len() { return false; }
+    let width = after(&s, stop, b" => (((((1 : Int) ≤ ");
+    if width == 0 { return false; }
+    let last = natural(&s, width, b"4294967295");
+    if last <= width || last > s.len() { return false; }
+    let p = repeated_literal(&s, last, b") ∧ (@ ≤ (128 : Int))) ∧ ", &s[width..last]);
+    if p == 0 { return false; }
+    let q = repeated_literal(&s, p, b"((Makoto.Seq.get @ (0 : Int)) ≤ (0 : Int))) ∧ ((Makoto.Seq.get @ (1 : Int)) ≥ (0 : Int))) | none => True", &s[binder..stop]);
+    if q == 0 { return false; }
+    let next = after(&s, state[2], b", ");
+    let valid = natural(&s, width, b"128") == last && !starts(&s, width, b"(0 : Int)")
+        && (starts(&s, state[1], b"(-") || starts(&s, state[1], b"(0 : Int)"))
+        && next > 0 && !starts(&s, next, b"(-");
+    if prefix == 0 { return q == s.len() && (state[0] == 0 || valid); }
+    return after(&s, q, b")") == s.len() && state[0] == 2 && !valid;
+}
+
+// Match the complete conclusion. Reuse the same captures as the
+// premises, including the type-checked subject and scalar operands.
+fn range_conclusion(s: &[u8], goal: usize, pattern: &[u8], slots: &mut [usize; 30]) -> bool uses alloc {
+    let mut p = goal;
+    let mut i = 0usize;
+    while i < pattern.len()
+        decreases pattern.len() - i
+    {
+        if p >= s.len() { return false; }
+        if pattern[i] == 64 {
+            i += 1;
+            if i >= pattern.len() { return false; }
+            p = progress_name(&s, p, pattern[i], &mut slots);
+            if p == 0 { return false; }
+        } else {
+            if s[p] != pattern[i] { return false; }
+            p += 1;
+        }
+        i += 1;
+    }
+    return p == s.len();
+}
+
+// The rejected disjunction excludes both zero and every value above
+// 128. The unsigned domain excludes the negative integers.
+fn range_guard(s: &[u8], first: usize, slots: &mut [usize; 30]) -> usize uses alloc {
+    let mut p = progress_row(&s, first, b"((0 : Int) ≤ @a) ∧ (@a ≤ (4294967295 : Int))", &mut slots);
+    p = progress_row(&s, p, b"@b = (decide (@a = (0 : Int)))", &mut slots);
+    p = progress_row(&s, p, b"(@b = true) ∨ (@b = false)", &mut slots);
+    p = progress_row(&s, p, b"(@b = true) → (@c = true)", &mut slots);
+    p = progress_row(&s, p, b"(@b = false) → (@d = (decide (@a > (128 : Int))))", &mut slots);
+    p = progress_row(&s, p, b"(@b = false) → (@e = @d)", &mut slots);
+    p = progress_row(&s, p, b"(@b = true) → (@f = @c)", &mut slots);
+    p = progress_row(&s, p, b"(@b = false) → (@f = @e)", &mut slots);
+    p = progress_row(&s, p, b"@f = false", &mut slots);
+    if p == 0 || !progress_type(&s, &slots, 0, b" : Int)") || starts(&s, slots[0], b"b0_") { return 0; }
+    let mut i = 2usize;
+    while i <= 10
+        decreases 12 - i
+    {
+        if !progress_type(&s, &slots, i, b" : Bool)") { return 0; }
+        i += 2;
+    }
+    return p;
+}
+
+// No interpretation of the shift or of powers is required. On this
+// path top is at least one, so -top and zero are nonpositive and
+// top - 1 is nonnegative. Both pair entries must be those exact terms.
+fn range_construct(s: &[u8], first: usize, goal: usize) -> bool uses alloc {
+    if goal < 2 { return false; }
+    let mut guard: [usize; 30] = [0; 30];
+    let mut p = range_guard(&s, first, &mut guard);
+    if p == 0 { return false; }
+    let mut pivot = 0usize;
+    while p < goal - 2 && pivot == 0
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= s.len() { return false; }
+        if contains(&s[p..q], b" = (decide (") { pivot = p; }
+        p = q + 1;
+    }
+    let mut slots: [usize; 30] = [0; 30];
+    slots[0] = guard[0];
+    slots[1] = guard[1];
+    p = progress_row(&s, pivot, b"@b = (decide (@c < (1 : Int)))", &mut slots);
+    p = progress_row(&s, p, b"@b = false", &mut slots);
+    p = progress_row(&s, p, b"(@d = true) ∨ (@d = false)", &mut slots);
+    p = progress_row(&s, p, b"(@d = true) → (@e = (-@c))", &mut slots);
+    p = progress_row(&s, p, b"(@d = false) → (@f = (0 : Int))", &mut slots);
+    p = progress_row(&s, p, b"(@d = true) → (@g = @e)", &mut slots);
+    p = progress_row(&s, p, b"(@d = false) → (@g = @f)", &mut slots);
+    p = progress_row(&s, p, b"@h = @g", &mut slots);
+    p = progress_row(&s, p, b"@i = (@c - (1 : Int))", &mut slots);
+    p = progress_row(&s, p, b"@j = ([@h, @i] : List Int)", &mut slots);
+    p = progress_row(&s, p, b"(Makoto.Seq.len @j) = (2 : Int)", &mut slots);
+    p = progress_row(&s, p, b"@k = (some @j)", &mut slots);
+    p = progress_row(&s, p, b"∀ w0 : List Int, (@k = (some w0)) → ((Makoto.Seq.len w0) = (2 : Int))", &mut slots);
+    if p == 0 || p != goal - 2 || !range_conclusion(&s, goal,
+        b"match @k with | some @l => (((((1 : Int) ≤ @a) ∧ (@a ≤ (128 : Int))) ∧ ((Makoto.Seq.get @l (0 : Int)) ≤ (0 : Int))) ∧ ((Makoto.Seq.get @l (1 : Int)) ≥ (0 : Int))) | none => True", &mut slots) { return false; }
+    let mut i = 8usize;
+    while i <= 16
+        decreases 18 - i
+    {
+        if !progress_type(&s, &slots, i, b" : Int)") { return false; }
+        i += 2;
+    }
+    return starts(&s, slots[22], b"b0_")
+        && progress_type(&s, &slots, 2, b" : Bool)") && progress_type(&s, &slots, 4, b" : Int)")
+        && progress_type(&s, &slots, 6, b" : Bool)") && progress_type(&s, &slots, 18, b" : List Int)")
+        && progress_type(&s, &slots, 20, b" : Option (List Int))");
+}
+
+// Project the two width facts through a successful option unwrap.
+// They do not depend on the values of the two sequence elements.
+fn range_unwrap(s: &[u8], first: usize, slots: &mut [usize; 30]) -> usize uses alloc {
+    let mut p = progress_row(&s, first, b"((0 : Int) ≤ @a) ∧ (@a ≤ (4294967295 : Int))", &mut slots);
+    p = progress_row(&s, p, b"∀ w0 : List Int, (@b = (some w0)) → ((Makoto.Seq.len w0) = (2 : Int))", &mut slots);
+    p = progress_row(&s, p,
+        b"match @b with | some @c => (((((1 : Int) ≤ @a) ∧ (@a ≤ (128 : Int))) ∧ ((Makoto.Seq.get @c (0 : Int)) ≤ (0 : Int))) ∧ ((Makoto.Seq.get @c (1 : Int)) ≥ (0 : Int))) | none => True", &mut slots);
+    p = progress_row(&s, p, b"@d = @b", &mut slots);
+    p = progress_row(&s, p, b"@e = @d", &mut slots);
+    p = progress_row(&s, p, b"∀ w0 : List Int, (@e = (some w0)) → ((Makoto.Seq.len w0) = (2 : Int))", &mut slots);
+    p = progress_row(&s, p, b"(Option.isSome @e) = true", &mut slots);
+    if p == 0 || starts(&s, slots[0], b"b0_") || !starts(&s, slots[4], b"b0_")
+        || !progress_type(&s, &slots, 0, b" : Int)") || !progress_type(&s, &slots, 2, b" : Option (List Int))")
+        || !progress_type(&s, &slots, 6, b" : Option (List Int))") || !progress_type(&s, &slots, 8, b" : Option (List Int))") { return 0; }
+    return p;
+}
+
+// One disjunct suffices. Either the result is Some of the original
+// integer or the negation of the wrapping flag was tested and false.
+fn range_convert(s: &[u8], first: usize, goal: usize, wrapping: bool) -> bool uses alloc {
+    if goal < 2 { return false; }
+    let mut slots: [usize; 30] = [0; 30];
+    let mut p = range_unwrap(&s, first, &mut slots);
+    if p == 0 || !range_conclusion(&s, goal,
+        b"match @f with | some @g => ((((1 : Int) ≤ @a) ∧ (@a ≤ (128 : Int))) ∧ ((@h = true) ∨ (@g = @i))) | none => True", &mut slots)
+        || !starts(&s, slots[12], b"b0_") || starts(&s, slots[14], b"b0_") || starts(&s, slots[16], b"b0_")
+        || !progress_type(&s, &slots, 10, b" : Option Int)") || !progress_type(&s, &slots, 14, b" : Bool)")
+        || !progress_type(&s, &slots, 16, b" : Int)") { return false; }
+    let mut last = 0usize;
+    let mut guard = 0usize;
+    while p < goal-2
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= s.len() { return false; }
+        last = p;
+        if contains(&s[p..q], b" = (!") { guard = p; }
+        p = q + 1;
+    }
+    if last == 0 || p != goal-2 { return false; }
+    if !wrapping { return progress_row(&s, last, b"@f = (some @i)", &mut slots) == p; }
+    let flag = progress_row(&s, guard, b"@j = (!@h)", &mut slots);
+    let end = progress_row(&s, flag, b"@j = false", &mut slots);
+    return end > 0 && end <= last && progress_type(&s, &slots, 18, b" : Bool)")
+        && progress_row(&s, last, b"@f = (some @k)", &mut slots) == p && progress_type(&s, &slots, 20, b" : Int)");
+}
+
+pub fn integer_ranges(s: &[u8], mode: usize) -> bool {
+    if s.len() < 64 || s.len() > 32768 || mode > 4 { return false; }
+    if mode == 0 { return range_domain(&s); }
+    if mode == 1 { return range_literal(&s); }
+    let goal = vector_claim(&s, b"  match ");
+    let head = eol(&s, 0);
+    if goal < 2 || goal >= s.len() || head >= s.len() { return false; }
+    if mode == 2 { return range_construct(&s, head + 1, goal); }
+    return range_convert(&s, head + 1, goal, mode == 4);
+}
+
+// A nonnegative BigUint can exceed every machine bound. Parse the
+// canonical Int without narrowing. The source reader caps a decimal
+// token at 4096 bytes, before the surrounding Int syntax is printed.
+fn unsigned_literal(s: &[u8], start: usize) -> usize {
+    if starts(&s, start, b"(-") { return 0; }
+    let end = integer_literal_end(&s, start);
+    if end <= start || end - start > 4104 { return 0; }
+    return end;
+}
+
+fn natural_domain(s: &[u8], p: usize) -> usize {
+    let item = after(&s, p, b"((0 : Int) ≤ ");
+    if item == 0 { return 0; }
+    let end = unsigned_literal(&s, item);
+    if end == 0 { return 0; }
+    return after(&s, end, b")");
+}
+
+// The scalar well-formedness check is independent of the result.
+// A present vector must have byte elements and the exact capacity
+// printed for its literal data. No vector can equal the absent result.
+fn natural_width_domain(s: &[u8]) -> bool uses alloc {
+    let head = natural_domain(&s, 0);
+    if head == 0 { return false; }
+    let width = after(&s, head, b" ∧ ");
+    if width == 0 { return false; }
+    if literal_scalar_domain(&s, width, b"18446744073709551615") == s.len() { return true; }
+    let nested = after(&s, width, b"(");
+    if nested == 0 { return false; }
+    let stop = literal_scalar_domain(&s, nested, b"18446744073709551615");
+    if stop == 0 { return false; }
+    if literal_option_tail(&s, stop, true) { return true; }
+    return after(&s, stop, b" ∧ (∀ w0 : Makoto.V2.Vec Int, ((none : Option (Makoto.V2.Vec Int)) = (some w0)) → (((Makoto.Seq.len w0.elems) ≤ (Makoto.V2.cap w0)) ∧ (((Makoto.V2.cap w0) ≤ (18446744073709551615 : Int)) ∧ (∀ w1 : Int, ((0 : Int) ≤ w1) → ((w1 < (Makoto.Seq.len w0.elems)) → (((0 : Int) ≤ (Makoto.Seq.get w0.elems w1)) ∧ ((Makoto.Seq.get w0.elems w1) ≤ (255 : Int)))))))))") == s.len();
+}
+
+// Evaluate both closed equalities, including when the implication
+// is vacuous. Lexical comparison with zero is exact after checking
+// unsigned canonical decimal syntax.
+fn natural_zero_tests(s: &[u8]) -> bool {
+    let first = after(&s, 0, b"(");
+    if first == 0 { return false; }
+    let left = unsigned_literal(&s, first);
+    if left == 0 { return false; }
+    let middle = after(&s, left, b" = (0 : Int)) ");
+    if middle == 0 { return false; }
+    let implication = starts(&s, middle, b"→ (");
+    let mut second = after(&s, middle, b"↔ (");
+    if implication { second = after(&s, middle, b"→ ("); }
+    if second == 0 { return false; }
+    let right = unsigned_literal(&s, second);
+    if right == 0 || after(&s, right, b" = (0 : Int))") != s.len() { return false; }
+    let a = starts(&s, first, b"(0 : Int)");
+    let b = starts(&s, second, b"(0 : Int)");
+    if implication { return !a || b; }
+    return a == b;
+}
+
+// Fully evaluate a closed option match. The compared name must be
+// the binder from the some arm. An outer negation flips the verdict
+// for the whole match, including the True arm of an absent result.
+fn byte_vector_width(s: &[u8]) -> bool uses alloc {
+    let neg = after(&s, 0, b"¬(");
+    let option = after(&s, neg, b"match ");
+    if option == 0 { return false; }
+    let mut bytes: Vec<u8> = vec_new();
+    let item = after(&s, option, b"(some ");
+    let mut end = after(&s, option, b"(none : Option (Makoto.V2.Vec Int))");
+    if item != 0 {
+        let stop = literal_vec(&s, item, &mut bytes);
+        if stop == 0 { return false; }
+        end = after(&s, stop, b")");
+    }
+    if end == 0 { return false; }
+    let name = after(&s, end, b" with | some ");
+    let last = identifier(&s, name);
+    if name == 0 || name >= last || last > s.len() || last - name <= 3 || !starts(&s, name, b"b0_") { return false; }
+    let width = repeated_literal(&s, last, b" => ((Makoto.Seq.len @.elems) = ", &s[name..last]);
+    if width == 0 { return false; }
+    let q = natural(&s, width, b"18446744073709551615");
+    if q <= width || q > s.len() { return false; }
+    let close = after(&s, q, b") | none => True");
+    if close == 0 { return false; }
+    if neg == 0 {
+        if close != s.len() { return false; }
+    } else if after(&s, close, b")") != s.len() { return false; }
+    let mut count: Vec<u8> = vec_new();
+    if !ex_int(&mut count, bytes.len() as u64) { return false; }
+    let holds = item == 0 || bytes_equal(&count, &s[width..q]);
+    return holds == (neg == 0);
+}
+
+pub fn natural_literals(s: &[u8], mode: usize) -> bool {
+    if s.len() < 32 || s.len() > 32768 { return false; }
+    if mode == 0 {
+        let first = literal_slice_domain(&s, 0, false);
+        if first == 0 { return false; }
+        let item = after(&s, first, b" ∧ ");
+        return item != 0 && natural_domain(&s, item) == s.len();
+    }
+    if mode == 1 { return natural_width_domain(&s); }
+    if mode == 2 { return natural_zero_tests(&s); }
+    if mode == 3 { return byte_vector_width(&s); }
+    return false;
+}
+
+// A standalone pair has no bounded scalar arguments. Both components
+// are mathematical integers. Its only domain condition is the shape.
+fn pair_shape(s: &[u8]) -> bool {
+    let item = after(&s, 0, b"∀ w0 : List Int, (");
+    if item == 0 { return false; }
+    let mut state: [usize; 3] = [0; 3];
+    let close = range_option(&s, item, &mut state);
+    return close > item && after(&s, close, b" = (some w0)) → ((Makoto.Seq.len w0) = (2 : Int))") == s.len();
+}
+
+// The ignored payload cannot contribute a premise. The same divisor
+// must occur in both arms, with complementary tests against zero.
+fn pair_divisor(s: &[u8]) -> bool {
+    let prefix = after(&s, 0, b"¬(");
+    let item = after(&s, prefix, b"match ");
+    if item == 0 { return false; }
+    let mut state: [usize; 3] = [0; 3];
+    let close = range_option(&s, item, &mut state);
+    if close <= item { return false; }
+    let arg = after(&s, close, b" with | some _ => (");
+    if arg == 0 { return false; }
+    let end = integer_literal_end(&s, arg);
+    if end <= arg || end > s.len() { return false; }
+    let stop = repeated_literal(&s, end, b" ≠ (0 : Int)) | none => (@ = (0 : Int))", &s[arg..end]);
+    let holds = (state[0] == 0) == starts(&s, arg, b"(0 : Int)");
+    if prefix == 0 { return stop == s.len() && holds; }
+    return stop > 0 && after(&s, stop, b")") == s.len() && !holds;
+}
+
+// Compare exact decimal digits. A signed minimum has one more unit
+// of magnitude than the positive maximum. No signed machine cast is
+// used by the verifier.
+fn magnitude_digits(s: &[u8], arg: usize, end: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    if end <= arg || end > s.len() || end - arg > 48 { return false; }
+    if starts(&s, arg, b"(-") {
+        let start = after(&s, arg, b"(-");
+        if start == 0 || start >= end || !out_byte(&mut out, 40) || !append_bytes(&mut out, &s[start..end]) { return false; }
+        return natural(&out, 0, b"170141183460469231731687303715884105728") == out.len();
+    }
+    return natural(&s, arg, b"170141183460469231731687303715884105727") == end && append_bytes(&mut out, &s[arg..end]);
+}
+
+fn magnitude_domain(s: &[u8]) -> bool uses alloc {
+    let arg = after(&s, 0, b"(((-170141183460469231731687303715884105728 : Int) ≤ ");
+    if arg == 0 { return false; }
+    let end = integer_literal_end(&s, arg);
+    let mut digits: Vec<u8> = vec_new();
+    if end <= arg || end > s.len() || !magnitude_digits(&s, arg, end, &mut digits) { return false; }
+    let p = repeated_literal(&s, end, b") ∧ (@ ≤ (170141183460469231731687303715884105727 : Int))) ∧ ", &s[arg..end]);
+    return p > 0 && literal_scalar_domain(&s, p, b"340282366920938463463374607431768211455") == s.len();
+}
+
+fn magnitude_closed(s: &[u8]) -> bool uses alloc {
+    let prefix = after(&s, 0, b"¬(");
+    let q = natural(&s, prefix, b"340282366920938463463374607431768211455");
+    if q <= prefix || q > s.len() { return false; }
+    let arg = after(&s, q, b" = (if ");
+    if arg == 0 { return false; }
+    let end = integer_literal_end(&s, arg);
+    let mut digits: Vec<u8> = vec_new();
+    if end <= arg || end > s.len() || !magnitude_digits(&s, arg, end, &mut digits) { return false; }
+    let stop = repeated_literal(&s, end, b" < (0 : Int) then (-@) else @)", &s[arg..end]);
+    let equal = bytes_equal(&s[prefix..q], &digits);
+    if prefix == 0 { return stop == s.len() && equal; }
+    return stop > 0 && after(&s, stop, b")") == s.len() && !equal;
+}
+
+// On the negative branch x lies in [-2^127,-1]. Thus x+1 lies
+// in [-2^127+1,0] and its negation lies in [0,2^127-1]. Converting
+// the latter to unsigned and then adding one gives exactly -x.
+fn magnitude_negative(s: &[u8], start: usize, goal: usize, slots: &mut [usize; 30]) -> bool uses alloc {
+    if goal < 2 || start == 0 { return false; }
+    let end = goal - 2;
+    if start == end {
+        return integer_goal(&s, goal, b"((-170141183460469231731687303715884105728 : Int) ≤ (@a + (1 : Int))) ∧ ((@a + (1 : Int)) ≤ (170141183460469231731687303715884105727 : Int))", &slots);
+    }
+    let mut p = progress_row(&s, start, b"@c = (@a + (1 : Int))", &mut slots);
+    p = progress_row(&s, p, b"((-170141183460469231731687303715884105728 : Int) ≤ @c) ∧ (@c ≤ (170141183460469231731687303715884105727 : Int))", &mut slots);
+    if p == 0 || !progress_type(&s, &slots, 4, b" : Int)") { return false; }
+    if p == end {
+        return integer_goal(&s, goal, b"((-170141183460469231731687303715884105728 : Int) ≤ (-@c)) ∧ ((-@c) ≤ (170141183460469231731687303715884105727 : Int))", &slots);
+    }
+    p = progress_row(&s, p, b"@d = (-@c)", &mut slots);
+    p = progress_row(&s, p, b"((-170141183460469231731687303715884105728 : Int) ≤ @d) ∧ (@d ≤ (170141183460469231731687303715884105727 : Int))", &mut slots);
+    if p == 0 || !progress_type(&s, &slots, 6, b" : Int)") { return false; }
+    if p == end {
+        return integer_goal(&s, goal, b"((0 : Int) ≤ @d) ∧ (@d ≤ (340282366920938463463374607431768211455 : Int))", &slots);
+    }
+    p = progress_row(&s, p, b"@e = @d", &mut slots);
+    p = progress_row(&s, p, b"((0 : Int) ≤ @e) ∧ (@e ≤ (340282366920938463463374607431768211455 : Int))", &mut slots);
+    if p == 0 || !progress_type(&s, &slots, 8, b" : Int)") { return false; }
+    if p == end {
+        return integer_goal(&s, goal, b"((0 : Int) ≤ (@e + (1 : Int))) ∧ ((@e + (1 : Int)) ≤ (340282366920938463463374607431768211455 : Int))", &slots);
+    }
+    p = progress_row(&s, p, b"@f = (@e + (1 : Int))", &mut slots);
+    p = progress_row(&s, p, b"((0 : Int) ≤ @f) ∧ (@f ≤ (340282366920938463463374607431768211455 : Int))", &mut slots);
+    return p != 0 && p == end && progress_type(&s, &slots, 10, b" : Int)")
+        && integer_goal(&s, goal, b"@f = (if @a < (0 : Int) then (-@a) else @a)", &slots);
+}
+
+// The nonnegative branch is bounded directly by the signed domain.
+// All rows between the branch and the conclusion are accounted for.
+fn magnitude_path(s: &[u8], negative: bool) -> bool uses alloc {
+    let head = eol(&s, 0);
+    let goal = vector_claim(&s, b"  ");
+    if head >= s.len() || goal < 2 || goal >= s.len() { return false; }
+    let mut slots: [usize; 30] = [0; 30];
+    let mut p = progress_row(&s, head + 1, b"((-170141183460469231731687303715884105728 : Int) ≤ @a) ∧ (@a ≤ (170141183460469231731687303715884105727 : Int))", &mut slots);
+    p = progress_row(&s, p, b"@b = (decide (@a < (0 : Int)))", &mut slots);
+    if p == 0 || !progress_type(&s, &slots, 0, b" : Int)") || !progress_type(&s, &slots, 2, b" : Bool)") { return false; }
+    if negative {
+        p = progress_row(&s, p, b"@b = true", &mut slots);
+        return magnitude_negative(&s, p, goal, &mut slots);
+    }
+    p = progress_row(&s, p, b"@b = false", &mut slots);
+    if p == 0 { return false; }
+    if p == goal - 2 {
+        return integer_goal(&s, goal, b"((0 : Int) ≤ @a) ∧ (@a ≤ (340282366920938463463374607431768211455 : Int))", &slots);
+    }
+    p = progress_row(&s, p, b"@c = @a", &mut slots);
+    p = progress_row(&s, p, b"((0 : Int) ≤ @c) ∧ (@c ≤ (340282366920938463463374607431768211455 : Int))", &mut slots);
+    return p > 0 && p == goal - 2 && progress_type(&s, &slots, 4, b" : Int)")
+        && integer_goal(&s, goal, b"@c = (if @a < (0 : Int) then (-@a) else @a)", &slots);
+}
+
+
+// A mutable vector supplied by an example has a literal list and
+// capacity equal to its entry count. Check both fields independently
+// before reusing that same literal in the rest of the proposition.
+fn integer_record(s: &[u8], start: usize, state: &mut [usize; 3]) -> usize uses alloc {
+    let open = after(&s, start, b"({ elems := ");
+    if open == 0 { return 0; }
+    let stop = integer_list(&s, open, &mut state);
+    if stop == 0 { return 0; }
+    let mut suffix: Vec<u8> = vec_new();
+    if !append_bytes(&mut suffix, b", cap := ") || !ex_int(&mut suffix, state[0] as u64)
+        || !append_bytes(&mut suffix, b" } : Makoto.V2.Vec Int)") { return 0; }
+    return after(&s, stop, &suffix);
+}
+
+fn integer_record_bound(s: &[u8], at: usize) -> usize uses alloc {
+    let start = after(&s, at, b"(((Makoto.Seq.len (");
+    if start == 0 { return 0; }
+    let mut state: [usize; 3] = [0; 3];
+    let end = integer_record(&s, start, &mut state);
+    if end <= start || end > s.len() || state[0] > 65535 { return 0; }
+    return repeated_literal(&s, end, b".elems)) ≤ (Makoto.V2.cap @)) ∧ ((Makoto.V2.cap @) ≤ (18446744073709551615 : Int)))", &s[start..end]);
+}
+
+fn integer_record_pair(s: &[u8]) -> bool uses alloc {
+    let bound = integer_record_bound(&s, 0);
+    if bound == 0 { return false; }
+    let next = after(&s, bound, b" ∧ ");
+    return next > 0 && integer_record_bound(&s, next) == s.len();
+}
+
+fn integer_growth(s: &[u8]) -> bool uses alloc {
+    let mut names: [usize; 10] = [0; 10];
+    let mut state: [usize; 3] = [0; 3];
+    let prefix = after(&s, 0, b"¬(");
+    names[4] = after(&s, prefix, b"((");
+    if names[4] == 0 { return false; }
+    names[5] = after(&s, names[4], b"true");
+    let success = names[5] > 0;
+    if !success { names[5] = after(&s, names[4], b"false"); }
+    if names[5] == 0 { return false; }
+    names[0] = after(&s, names[5], b" = true) → (((Makoto.Seq.len (");
+    if names[0] == 0 { return false; }
+    names[1] = integer_record(&s, names[0], &mut state);
+    let current = state[0];
+    if names[1] == 0 { return false; }
+    names[2] = after(&s, names[1], b".elems)) ≥ (Makoto.Seq.len (");
+    if names[2] == 0 { return false; }
+    names[3] = integer_record(&s, names[2], &mut state);
+    let previous = state[0];
+    if names[3] == 0 || previous > 65535 || current > 65535 { return false; }
+    let end = named(&s, names[3], b".elems))) ∧ ((Makoto.Seq.len (@0.elems)) ≤ ((Makoto.Seq.len (@1.elems)) + (1 : Int))))) ∧ ((¬(@2 = true)) → ((Makoto.Seq.len (@0.elems)) = (Makoto.Seq.len (@1.elems))))", &s, &names);
+    let holds = previous == current || (success && current == previous + 1);
+    if prefix == 0 { return end == s.len() && holds; }
+    return end != 0 && after(&s, end, b")") == s.len() && !holds;
+}
+
+// Reservation preserves the elements. Push appends one, as recorded
+// by the explicit push-length lemma. The reborrowed slice preserves
+// that length, and the record update installs precisely this slice.
+fn integer_reborrow(s: &[u8]) -> bool uses alloc {
+    let goal = vector_claim(&s, b"  (true = true) → ");
+    let head = eol(&s, 0);
+    if head >= s.len() || goal < 2 || goal >= s.len() { return false; }
+    let mut slots: [usize; 30] = [0; 30];
+    let mut p = head + 1;
+    let mut found = 0usize;
+    while p < goal && found == 0
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= s.len() { return false; }
+        if contains(&s[p..q], b".elems = ") { found = p; }
+        p = q + 1;
+    }
+    p = progress_row(&s, found, b"@b.elems = @a.elems", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"@c = @b", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"(Makoto.Seq.len (Makoto.Seq.push @c.elems @d)) = ((Makoto.Seq.len @c.elems) + (1 : Int))", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"@e.elems = (Makoto.Seq.push @c.elems @d)", &mut slots);
+    p = progress_row(&s, p, b"(Makoto.V2.cap @e) = (Makoto.V2.cap @c)", &mut slots);
+    p = progress_row(&s, p, b"@f = @e", &mut slots);
+    p = progress_row(&s, p, b"", &mut slots);
+    p = progress_row(&s, p, b"(Makoto.Seq.len @g) = (Makoto.Seq.len @f.elems)", &mut slots);
+    p = progress_row(&s, p, b"(Makoto.Seq.len @g) = (Makoto.Seq.len @f.elems)", &mut slots);
+    p = progress_row(&s, p, b"@h = ({ @f with elems := @g })", &mut slots);
+    if p == 0 || p != goal - 2 || !progress_type(&s, &slots, 0, b" : Makoto.V2.Vec Int)")
+        || !progress_type(&s, &slots, 2, b" : Makoto.V2.Vec Int)") || !progress_type(&s, &slots, 4, b" : Makoto.V2.Vec Int)")
+        || !progress_type(&s, &slots, 6, b" : Int)") || !progress_type(&s, &slots, 8, b" : Makoto.V2.Vec Int)")
+        || !progress_type(&s, &slots, 10, b" : Makoto.V2.Vec Int)") || !progress_type(&s, &slots, 12, b" : List Int)")
+        || !progress_type(&s, &slots, 14, b" : Makoto.V2.Vec Int)") { return false; }
+    return integer_goal(&s, goal, b"(true = true) → (((Makoto.Seq.len @h.elems) ≥ (Makoto.Seq.len @a.elems)) ∧ ((Makoto.Seq.len @h.elems) ≤ ((Makoto.Seq.len @a.elems) + (1 : Int))))", &slots);
+}
+
+pub fn integer_relations(s: &[u8], mode: usize) -> bool {
+    if s.len() < 64 || s.len() > 32768 || mode > 8 { return false; }
+    if mode == 0 { return pair_shape(&s); }
+    if mode == 1 { return pair_divisor(&s); }
+    if mode == 2 { return magnitude_domain(&s); }
+    if mode == 3 { return magnitude_closed(&s); }
+    if mode <= 5 { return magnitude_path(&s, mode == 4); }
+    if mode == 6 { return integer_record_pair(&s); }
+    if mode == 7 { return integer_growth(&s); }
+    return integer_reborrow(&s);
 }

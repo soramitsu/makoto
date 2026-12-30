@@ -8,7 +8,7 @@ boundary, empty groups, two top-level routes, 26 forced exceptions and
 of this fixture.
 
 [The audit driver](../dispatch_audit.py) passes ordered observations
-from the independent [Sail](../dispatch_clauses/README.md) and [C](../dispatch_c.py)
+from the independent [Sail](../dispatch_clauses/README.md) and [C](../dispatch_decode/README.md)
 readers. Both inputs contain group tables, catch-all locations and
 selector routes, in that order. The C input appends the number of calls
 whose exception flag is checked.

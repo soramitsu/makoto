@@ -7,10 +7,12 @@ original order. Only the declared inputs of the corresponding routine
 may contribute to a result. For the word store the only permitted read
 of the initial memory is at the observed byte.
 
-The [frame host](../frame_contracts.py) uses these projections to check
+The [frame host](../frame_contracts.sh) uses these projections to check
 both public writer outcomes and both offsets of the private word store.
 Makoto locates the three linked calls and the word store for the negative
-controls. The Python observers execute the altered instructions. The
+controls. The [independent ARM interpreter](../../core_verify.py) executes
+the altered store. [The native frame observer](../../frame_trace) checks
+the missing calls. The
 [encoder host](../prepared_seal.sh) sends all 40 returned bytes,
 including padding, and the instruction coverage of the initializer.
 Lean, leanchecker and LRAT replay remain independent checks of the
@@ -37,8 +39,8 @@ replay the word proof in a fresh output directory. The full frame
 command builds these prerequisites and the proofs for both public writers.
 
 ```sh
-python3 -B formal/native/release/header_writer.py "$archive" "$archive/writers" "$work/word"
-python3 -B formal/native/release/frame_contracts.py "$release" "$work/frames" --kamotsu "$kamotsu"
+bash formal/native/release/header_writer.sh "$archive" "$archive/writers" "$work/word"
+bash formal/native/release/frame_contracts.sh "$release" "$work/frames" --kamotsu "$kamotsu"
 ```
 
 ## Frame and header footprints

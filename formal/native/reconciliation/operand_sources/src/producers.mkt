@@ -1,0 +1,553 @@
+use std::byte_pattern::full_match;
+use std::byte_fields::split_top_level;
+use std::byte_fields::contains_word;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::occurrences;
+use std::bytes::find;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+use std::json::item;
+use std::json::field;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_string::encode;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+// Finish a producer only at its last write. A dependency must have been
+// finished strictly before the use. An assignment can refer to itself.
+struct Step { line: u64, row: usize }
+struct Write { line: u64, op: Vec<u8>, rhs: Vec<u8> }
+struct Trace { deps: Pool, error: Vec<u8> }
+struct ResultTree { end: u64, value: Vec<u8>, trace: Trace }
+struct Graph {
+    code: Vec<Vec<u8>>,
+    syntax: Vec<u8>,
+    writes: Index,
+    refresh: Index,
+    declared: Index,
+    widths: Vec<u8>,
+    scalar: bool,
+    scalar_byte: bool,
+    keys: Pool,
+    terms: Vec<ResultTree>,
+}
+
+fn stop(t: &mut Trace, reason: &[u8]) -> Option<Vec<u8>> uses alloc {
+    t.error = copy(&reason)?;
+    None
+}
+
+fn fail(t: &mut Trace, reason: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    t.error = concat(&reason,&key)?;
+    None
+}
+
+fn temporary(raw: &[u8]) -> bool uses alloc {
+    if equal(&raw,b"ztup__1") || equal(&raw,b"ztup__0") { return true; }
+    if raw.len() <= 5 || !contains_word(b"zgaz3 zgsz3 zghz3",&raw[0..5]) { return false; }
+    if let Some(_) = full_match(&raw[5..raw.len()],b"@d@") { return true; }
+    false
+}
+
+fn prior(g: &Graph, t: &mut Trace, name: &[u8], point: u64) -> Option<Vec<u8>> uses alloc {
+    let id = locate(&g.keys,&name)?;
+    if id >= g.terms.len() || g.terms[id].end >= point {
+        return fail(&mut t,b"unordered or missing writes ",&name);
+    }
+    if equal(&g.terms[id].value,b"null") { return stop(&mut t,&g.terms[id].trace.error); }
+    let n = size(&g.terms[id].trace.deps);
+    for i in 0usize..n {
+        if id >= g.terms.len() { return None; }
+        let k = entry(&g.terms[id].trace.deps,i)?;
+        intern(&mut t.deps,&k)?;
+    }
+    if id >= g.terms.len() { return None; }
+    copy(&g.terms[id].value)
+}
+
+fn reference(g: &Graph, t: &mut Trace, raw: &[u8], point: u64) -> Option<Vec<u8>> uses alloc {
+    if temporary(&raw) { return prior(&g,&mut t,&raw,point); }
+    if raw.len() > 6 && (ends_with(&raw,b".ztup0") || ends_with(&raw,b".ztup1")) {
+        let name = copy(&raw[0..raw.len()-6])?;
+        if !starts_with(&name,b"z") || name.len() < 2 { return None; }
+        full_match(&name,b"@w@")?;
+        let second = ends_with(&raw,b".ztup1");
+        if let Some(_) = get(&g.writes,&raw) {
+            if second {
+                let first = concat(&name,b".ztup0")?;
+                if count(&g.syntax,get(&g.writes,&first)?)? != 1 {
+                    return stop(&mut t,b"missing first tuple component");
+                }
+            }
+            return prior(&g,&mut t,&raw,point);
+        }
+        let inner = prior(&g,&mut t,&name,point)?;
+        if second { return render_one(b"[\"second\",@0@]",&inner); }
+        return render_one(b"[\"first\",@0@]",&inner);
+    }
+    if let Some(_) = full_match(&raw,b"@w@") {
+        if !starts_with(&raw,b"z") { return stop(&mut t,b"unexpected identifier"); }
+        let id = packing::base_name(&raw)?;
+        return render_one(b"[\"id\",\"@0@\"]",&id);
+    }
+    fail(&mut t,b"unknown operand expression ",&raw)
+}
+
+fn function(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let funcs = b" zAdvSIMDExpandImm=simd_imm zVFPExpandImm=vfp_imm zFPPointFive=half zFPOne=one zFPTwo=two zA32ExpandImm_C=a32_carry zT32ExpandImm_C=t32_carry not=not zFPDecodeRounding=rounding zFPRoundingMode=round_mode zDecodeRegShift=reg_shift zDecodeRegExtend=reg_extend zA32ExpandImm=a32_imm zT32ExpandImm=t32_imm zDecodeShift=decode_shift zFPDecodeRM=fp_rm zneq_int=ne zneq_anyzIEMemOpz5zK=ne shl_mach_int=shl ";
+    events::opcode(&funcs,&raw)
+}
+
+fn conversion(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if let Some(m) = full_match(&raw,b"CONVERT_OF(mach_int, sail_int)(@w@)") {
+        if m.len() != 1 || !starts_with(&m[0],b"z") { return None; }
+        return copy(&m[0]);
+    }
+    let end = find(&raw,b")(",0);
+    if end >= raw.len() || end < 11 || raw.len()-end <= 9 || !ends_with(&raw,b", true)") {
+        return None;
+    }
+    let types = copy(&raw[11..end])?;
+    if !equal(&types,b"sbits, lbits") && !equal(&types,b"fbits, lbits") &&
+       !equal(&types,b"fbits, sbits") { return None; }
+    let name = copy(&raw[end+2..raw.len()-7])?;
+    if !starts_with(&name,b"z") { return None; }
+    if let Some(_) = full_match(&name,b"@w@") { return Some(name); }
+    if let Some(_) = full_match(&name,b"@w@.ztup0") { return Some(name); }
+    if let Some(_) = full_match(&name,b"@w@.ztup1") { return Some(name); }
+    None
+}
+
+fn read(g: &Graph, t: &mut Trace, target: &[u8], raw: &[u8], point: u64,
+        fuel: usize) -> Option<Vec<u8>> uses alloc decreases fuel
+{
+    if fuel == 0 || raw.len() == 0 { return None; }
+    if equal(&raw,&target) { return copy(b"[\"self\"]"); }
+    if let Some(v) = packing::literal(&raw,g.scalar_byte) { return Some(v); }
+    if starts_with(&raw,b"CONVERT_OF(") {
+        let name = conversion(&raw)?;
+        return read(&g,&mut t,&target,&name,point,fuel-1);
+    }
+    if raw[0] == 40 {
+        if let Some(m) = full_match(&raw,b"(UINT64_C(1) & (@w@ >> INT64_C(@d@)))") {
+            if m.len() != 2 || !starts_with(&m[0],b"z") { return None; }
+            let base = read(&g,&mut t,&target,&m[0],point,fuel-1)?;
+            let n = parse_u64(&m[1])?;
+            if n >= packing::width(&base,&g.widths,g.scalar)? {
+                return stop(&mut t,b"bit out of range");
+            }
+            let label = digits(n)?;
+            return render_two(b"[\"bit\",@0@,@1@]",&base,&label);
+        }
+        if let Some(m) = full_match(&raw,b"(UINT64_C(1) & (@w@ >> @w@))") {
+            if m.len() != 2 || !starts_with(&m[0],b"z") || !starts_with(&m[1],b"z") { return None; }
+            let base = read(&g,&mut t,&target,&m[0],point,fuel-1)?;
+            let index = read(&g,&mut t,&target,&m[1],point,fuel-1)?;
+            return render_two(b"[\"dynamic_bit\",@0@,@1@]",&base,&index);
+        }
+        if let Some(m) = full_match(&raw,b"(~(@w@) & UINT64_C(0b1))") {
+            if m.len() != 1 || !starts_with(&m[0],b"z") { return None; }
+            let base = read(&g,&mut t,&target,&m[0],point,fuel-1)?;
+            if packing::width(&base,&g.widths,g.scalar)? != 1 { return stop(&mut t,b"not_vec width"); }
+            return render_one(b"[\"not_vec\",@0@]",&base);
+        }
+        if let Some(m) = full_match(&raw,b"(safe_rshift(UINT64_MAX, 64 - @d@) & (@w@ >> INT64_C(@d@)))") {
+            if m.len() != 3 || !starts_with(&m[1],b"z") { return None; }
+            let n = parse_u64(&m[0])?;
+            let lo = parse_u64(&m[2])?;
+            if n == 0 || n > u64::MAX-lo { return None; }
+            let hi = lo+n-1;
+            let base = read(&g,&mut t,&target,&m[1],point,fuel-1)?;
+            if hi >= packing::width(&base,&g.widths,g.scalar)? { return stop(&mut t,b"slice out of range"); }
+            let high = digits(hi)?;
+            let low = digits(lo)?;
+            return render_three(b"[\"slice\",@0@,[\"lit\",\"@1@\"],[\"lit\",\"@2@\"]]",&base,&high,&low);
+        }
+        if let Some(m) = full_match(&raw,b"(@*@ << @d@) | @l@") {
+            if m.len() != 3 || (!starts_with(&m[0],b"z") && !starts_with(&m[0],b"UINT64_C(0")) {
+                return None;
+            }
+            let left = read(&g,&mut t,&target,&m[0],point,fuel-1)?;
+            let right = read(&g,&mut t,&target,&m[2],point,fuel-1)?;
+            if packing::width(&right,&g.widths,g.scalar)? != parse_u64(&m[1])? {
+                return stop(&mut t,b"incorrect concatenation");
+            }
+            return render_two(b"[\"concat\",@0@,@1@]",&left,&right);
+        }
+        if raw.len() < 6 || !ends_with(&raw,b")") { return None; }
+        let id = std::byte_pattern::match_at(&raw,b"(@w@ ",0)?;
+        if id.captures.len() != 1 || !starts_with(&id.captures[0],b"z") { return None; }
+        let end = find(&raw,b" ",id.end);
+        if end <= id.end || end >= raw.len()-2 { return None; }
+        let op = events::opcode(b" +=add ^=xor ===eq !==ne ",&raw[id.end..end])?;
+        let left = read(&g,&mut t,&target,&id.captures[0],point,fuel-1)?;
+        let right = read(&g,&mut t,&target,&raw[end+1..raw.len()-1],point,fuel-1)?;
+        return render_three(b"[\"@0@\",@1@,@2@]",&op,&left,&right);
+    }
+    let end = find(&raw,b"(",0);
+    if end >= raw.len() { return reference(&g,&mut t,&raw,point); }
+    if end == 0 || raw.len()-end < 3 || !ends_with(&raw,b")") { return None; }
+    let name = copy(&raw[0..end])?;
+    let params = copy(&raw[end+1..raw.len()-1])?;
+    if equal(&params,b"UNIT") {
+        if let Some(op) = events::opcode(b" zInITBlock=in_it zFPCR_read=fpcr zFPSCR_read=fpscr ",&name) {
+            return render_one(b"[\"@0@\"]",&op);
+        }
+    }
+    let op = match function(&name) {
+        Some(v) => v, None => { return fail(&mut t,b"unknown operand expression ",&raw); },
+    };
+    let parts = split_top_level(&params,b", ")?;
+    if contains_word(b"not rounding round_mode reg_shift reg_extend a32_imm t32_imm decode_shift fp_rm",&op) {
+        if parts.len() != 1 { return None; }
+        full_match(&params,b"@w@")?;
+    }
+    if contains_word(b"a32_carry t32_carry ne",&op) { full_match(&params,b"z@w@, z@w@")?; }
+    if equal(&op,b"shl") { full_match(&params,b"INT64_C(@d@), z@w@")?; }
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&op);
+    put(&mut out,b"\"");
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let a = parts[i].start;
+        let b = parts[i].end;
+        if a >= b || b > params.len() { return None; }
+        let child = read(&g,&mut t,&target,&params[a..b],point,fuel-1)?;
+        put(&mut out,b",");
+        put(&mut out,&child);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn write(g: &Graph, t: &mut Trace, key: &[u8], row: &Write) -> Option<Vec<u8>> uses alloc {
+    if equal(&row.op,b"=") || equal(&row.op,b"CONVERT_OF(sail_int, mach_int)") ||
+       equal(&row.op,b"COPY(sail_int)") || equal(&row.op,b"z__id") {
+        return read(&g,&mut t,&key,&row.rhs,row.line,64);
+    }
+    if equal(&row.op,b"CONVERT_OF(lbits, sbits)") {
+        if row.rhs.len() <= 6 || !ends_with(&row.rhs,b", true") { return stop(&mut t,b"sbits order"); }
+        return read(&g,&mut t,&key,&row.rhs[0..row.rhs.len()-6],row.line,64);
+    }
+    if equal(&row.op,b"CONVERT_OF(lbits, fbits)") {
+        let m = full_match(&row.rhs,b"@w@, UINT64_C(@d@) , true")?;
+        if m.len() != 2 || !starts_with(&m[0],b"z") { return stop(&mut t,b"fbits layout"); }
+        let term = read(&g,&mut t,&key,&m[0],row.line,64)?;
+        if packing::width(&term,&g.widths,g.scalar)? != parse_u64(&m[1])? {
+            return stop(&mut t,b"incorrect bit width");
+        }
+        return Some(term);
+    }
+    let ops = b" ediv_int=div zfdiv_int=div emod_int=mod sail_unsigned=unsigned sail_signed=signed add_int=add sub_int=sub mult_int=mul shl_int=shl z_shl_int_general=shl zHighestSetBit=highest zLowestSetBit=lowest zasl_Int=asl zDecodeImmShift=shift_tuple replicate_bits=repeat vector_subrange_lbits=slice sign_extend=sign_extend zero_extend=zero_extend shiftl=lsl add_bits_int=add_bits zDecodeBitMasks=bitmasks zZeros=zeros UNDEFINED(lbits)=undefined_bits ";
+    let op = match events::opcode(&ops,&row.op) {
+        Some(v) => v, None => { return fail(&mut t,b"unknown operand operation ",&row.op); },
+    };
+    let parts = split_top_level(&row.rhs,b", ")?;
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&op);
+    put(&mut out,b"\"");
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let a = parts[i].start;
+        let b = parts[i].end;
+        if a >= b || b > row.rhs.len() { return None; }
+        let child = read(&g,&mut t,&key,&row.rhs[a..b],row.line,64)?;
+        put(&mut out,b",");
+        put(&mut out,&child);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn record(d: &[u8], p: usize) -> Option<Write> uses alloc {
+    let n = unsigned(&d,item(&d,p,0))?;
+    let op = string(&d,item(&d,p,1))?;
+    let raw = string(&d,item(&d,p,2))?;
+    Some(Write { line:n,op:op,rhs:raw })
+}
+
+fn line(g: &Graph, n: u64) -> Option<Vec<u8>> uses alloc {
+    if n >= g.code.len() as u64 { return None; }
+    let i = n as usize;
+    if i >= g.code.len() { return None; }
+    events::strip(&g.code[i])
+}
+
+struct Guard { raw: Vec<u8>, at: u64 }
+
+fn previous_guard(g: &Graph, first: u64, last: u64) -> Option<Guard> uses alloc {
+    if last >= g.code.len() as u64 { return None; }
+    let mut i = last as usize;
+    let mut level = 1usize;
+    while i > 0 decreases i {
+        i -= 1;
+        if i >= g.code.len() { return None; }
+        let opened = occurrences(&g.code[i],b"{");
+        let closed = occurrences(&g.code[i],b"}");
+        if closed > usize::MAX-level || level+closed < opened { return None; }
+        level = level+closed-opened;
+        if level == 0 {
+            if i as u64 >= first { return None; }
+            let raw = events::strip(&g.code[i])?;
+            let m = full_match(&raw,b"if (@w@) {")?;
+            if m.len() != 1 || !starts_with(&m[0],b"z") { return None; }
+            return Some(Guard { raw:copy(&m[0])?,at:i as u64 });
+        }
+    }
+    None
+}
+
+fn branch(g: &Graph, t: &mut Trace, key: &[u8], op: &[u8], guard: &[u8], side: &Write,
+          limit: u64) -> Option<Vec<u8>> uses alloc {
+    let condition = read(&g,&mut t,&key,&guard,limit,64)?;
+    let value = write(&g,&mut t,&key,&side)?;
+    render_three(b"[\"@0@\",@1@,@2@]",&op,&condition,&value)
+}
+
+fn pair(g: &Graph, t: &mut Trace, key: &[u8], a: &Write, b: &Write) -> Option<Vec<u8>> uses alloc {
+    let left = line(&g,a.line)?;
+    let right = line(&g,b.line)?;
+    if a.line == b.line {
+        if let Some(m) = full_match(&left,b"if (@w@) {  @w@ = @*@;  } else {  @w@ = @*@;  }") {
+            if m.len() == 5 && starts_with(&m[0],b"z") && equal(&m[1],&key) && equal(&m[3],&key) {
+                if equal(&b.rhs,b"false") { return branch(&g,&mut t,&key,b"and",&m[0],&a,a.line); }
+                if equal(&a.rhs,b"true") { return branch(&g,&mut t,&key,b"or",&m[0],&b,a.line); }
+            }
+        }
+    }
+    if equal(&a.rhs,b"true") {
+        if let Some(m) = full_match(&left,b"if (@w@) {  @w@ = true;  } else {") {
+            if m.len() == 2 && starts_with(&m[0],b"z") && equal(&m[1],&key) {
+                return branch(&g,&mut t,&key,b"or",&m[0],&b,a.line);
+            }
+        }
+    }
+    let end = render_one(b"} else {  @0@ = false;  }",&key)?;
+    if equal(&end,&right) {
+        if let Some(guard) = previous_guard(&g,a.line,b.line) {
+            return branch(&g,&mut t,&key,b"and",&guard.raw,&a,guard.at);
+        }
+    }
+    if equal(&a.rhs,b"UINT64_C(0b0)") && equal(&b.op,b"=") && starts_with(&b.rhs,b"update_fbits(") {
+        let m = full_match(&b.rhs,b"update_fbits(@w@, INT64_C(0), @w@)")?;
+        if m.len() != 2 || !equal(&m[0],&key) || !starts_with(&m[1],b"z") {
+            return stop(&mut t,b"single-bit packing");
+        }
+        return read(&g,&mut t,&key,&m[1],b.line,64);
+    }
+    let x = write(&g,&mut t,&key,&a)?;
+    let y = write(&g,&mut t,&key,&b)?;
+    let prefix = b"[\"writes\",";
+    if starts_with(&x,&prefix) || starts_with(&y,&prefix) {
+        return history(&g,&mut t,&key,get(&g.writes,&key)?);
+    }
+    render_two(b"[\"writes\",@0@,@1@]",&x,&y)
+}
+
+fn history(g: &Graph, t: &mut Trace, key: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&g.syntax,pos)?;
+    let mut out = writer();
+    put(&mut out,b"[\"writes\"");
+    let prefix = b"[\"writes\",";
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = record(&g.syntax,rows[i])?;
+        let term = write(&g,&mut t,&key,&row)?;
+        put(&mut out,b",");
+        if starts_with(&term,&prefix) && term.len() > prefix.len() {
+            put(&mut out,&term[prefix.len()..term.len()-1]);
+        } else { put(&mut out,&term); }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn fpcr(g: &Graph, key: &[u8], n: u64) -> bool {
+    let pos = match get(&g.declared,&key) { Some(i) => i, None => { return false; }, };
+    let row = item(&g.syntax,pos,0);
+    n > 0 && count(&g.syntax,pos) == Some(1) &&
+       unsigned(&g.syntax,item(&g.syntax,row,0)) == Some(n-1) &&
+       is_value(&g.syntax,item(&g.syntax,row,1),b"\"struct zFPCRType\"")
+}
+
+fn initialized(g: &Graph, key: &[u8], n: u64) -> Option<bool> {
+    let pos = match get(&g.refresh,&key) { Some(i) => i, None => { return Some(false); }, };
+    if count(&g.syntax,pos)? != 1 { return Some(false); }
+    let row = item(&g.syntax,pos,0);
+    Some(unsigned(&g.syntax,item(&g.syntax,row,0))? < n)
+}
+
+fn resolve(g: &Graph, t: &mut Trace, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pos = get(&g.writes,&key)?;
+    let n = count(&g.syntax,pos)?;
+    let first = record(&g.syntax,item(&g.syntax,pos,0))?;
+    if starts_with(&key,b"zghz3") && find(&key,b".",0) == key.len() {
+        if fpcr(&g,&key,first.line) {
+            if get(&g.refresh,&key) != None || n != 1 ||
+               (!equal(&first.rhs,b"zFPCR_read(UNIT)") && !equal(&first.rhs,b"zFPSCR_read(UNIT)")) {
+                return stop(&mut t,b"unexpected FPCR operand");
+            }
+        } else if !initialized(&g,&key,first.line)? {
+            return fail(&mut t,b"missing or repeated scratch initialization ",&key);
+        }
+    }
+    if n == 1 { return write(&g,&mut t,&key,&first); }
+    if n == 2 {
+        let second = record(&g.syntax,item(&g.syntax,pos,1))?;
+        return pair(&g,&mut t,&key,&first,&second);
+    }
+    history(&g,&mut t,&key,pos)
+}
+
+fn plan(g: &Graph) -> Option<Vec<Step>> uses alloc {
+    let mut steps: Vec<Step> = vec_new();
+    for i in 0usize..g.writes.keys.len() {
+        if i >= g.writes.keys.len() { return None; }
+        let writes = g.writes.keys[i].value;
+        let n = count(&g.syntax,writes)?;
+        if n == 0 { return None; }
+        let last = item(&g.syntax,writes,n-1);
+        let line = unsigned(&g.syntax,item(&g.syntax,last,0))?;
+        let ok = vec_try_reserve(&mut steps,1);
+        if !ok { return None; }
+        vec_push(&mut steps,Step { line:line,row:i });
+        if steps.len() == 0 { return None; }
+        let mut j = steps.len()-1;
+        while j > 0 decreases j {
+            if j >= steps.len() || steps[j-1].line <= line { break; }
+            slice_swap(&mut steps,j,j-1);
+            j -= 1;
+        }
+    }
+    Some(steps)
+}
+
+fn visit(g: &mut Graph, index: usize, last: u64) -> Option<()> uses alloc {
+    if index >= g.writes.keys.len() { return None; }
+    let a = g.writes.keys[index].start;
+    let b = g.writes.keys[index].end;
+    if a >= b || b > g.writes.names.len() { return None; }
+    let name = copy(&g.writes.names[a..b])?;
+    let mut trace = Trace { deps:pool(),error:vec_new() };
+    intern(&mut trace.deps,&name)?;
+    let result_tree = resolve(&g,&mut trace,&name);
+    let data = match result_tree {
+        Some(tree) => tree,
+        None => {
+            if trace.error.len() == 0 { trace.error = concat(b"unresolved operand ",&name)?; }
+            copy(b"null")?
+        },
+    };
+    let slot = intern(&mut g.keys,&name)?;
+    if slot != g.terms.len() { return None; }
+    let room = vec_try_reserve(&mut g.terms,1);
+    if !room { return None; }
+    vec_push(&mut g.terms,ResultTree { end:last,value:data,trace:trace });
+    Some(())
+}
+
+fn dependencies(out: &mut Writer, names: &Pool) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..size(&names) {
+        let id = entry(&names,i)?;
+        let label = encode(&id)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&label);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn emit(g: &Graph) -> Option<Vec<u8>> uses alloc {
+    let mut trees = writer();
+    let mut deps = writer();
+    let mut errors = writer();
+    let mut failed = false;
+    for i in 0usize..g.terms.len() {
+        if i >= g.terms.len() { return None; }
+        let key = entry(&g.keys,i)?;
+        let label = encode(&key)?;
+        if i > 0 { put(&mut trees,b","); put(&mut deps,b","); }
+        put(&mut trees,&label);
+        put(&mut trees,b":");
+        put(&mut trees,&g.terms[i].value);
+        put(&mut deps,&label);
+        put(&mut deps,b":");
+        dependencies(&mut deps,&g.terms[i].trace.deps)?;
+        if g.terms[i].trace.error.len() > 0 {
+            if failed { put(&mut errors,b","); }
+            let why = encode(&g.terms[i].trace.error)?;
+            put(&mut errors,&label);
+            put(&mut errors,b":");
+            put(&mut errors,&why);
+            failed = true;
+        }
+    }
+    let a = finish(trees)?;
+    let b = finish(deps)?;
+    let c = finish(errors)?;
+    let mut data = writer();
+    if g.syntax.len() <= 1 { return None; }
+    put(&mut data,&g.syntax[0..g.syntax.len()-1]);
+    put(&mut data,b",{");
+    put(&mut data,&a);
+    put(&mut data,b"},{");
+    put(&mut data,&b);
+    put(&mut data,b"},{");
+    put(&mut data,&c);
+    put(&mut data,b"}]");
+    finish(data)
+}
+
+pub fn inspect(text: &[u8], widths: &[u8], scalar: bool) -> Option<Vec<u8>> {
+    if widths.len() == 0 { return None; }
+    let source = generated::read(&text)?;
+    let writes = index(&source,item(&source,0,0))?;
+    let refresh = index(&source,item(&source,0,1))?;
+    let declared = index(&source,item(&source,0,2))?;
+    let mut lines: Vec<Vec<u8>> = vec_new();
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let row = std::byte_fields::text_line(&text,pos)?;
+        let raw = copy(&text[row.start..row.end])?;
+        let room = vec_try_reserve(&mut lines,1);
+        if !room { return None; }
+        vec_push(&mut lines,raw);
+        pos = row.next;
+    }
+    let scalar_byte = scalar && field(&widths,0,b"zimm8") < widths.len();
+    let mut g = Graph { code:lines,syntax:source,writes:writes,refresh:refresh,declared:declared,
+        widths:copy(&widths)?,scalar:scalar,scalar_byte:scalar_byte,keys:pool(),terms:vec_new() };
+    let steps = plan(&g)?;
+    for i in 0usize..steps.len() {
+        if i >= steps.len() { return None; }
+        visit(&mut g,steps[i].row,steps[i].line)?;
+    }
+    let data = emit(&g)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

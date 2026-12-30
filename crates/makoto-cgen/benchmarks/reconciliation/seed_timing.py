@@ -13,6 +13,7 @@ from itertools import islice
 import json
 from math import isfinite
 import os
+import sys
 from pathlib import Path
 import platform
 from statistics import median
@@ -318,6 +319,10 @@ def markdown(report):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--prefixes":
+        snapshots = Path(sys.argv[2]).read_bytes()
+        sys.stdout.buffer.write(expected(snapshots.decode("ascii").splitlines()))
+        raise SystemExit(0)
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("base", type=Path, help="primary measurement archive")
     p.add_argument("--delta", action="store_true", help="use the maintenance delta Makoto release")

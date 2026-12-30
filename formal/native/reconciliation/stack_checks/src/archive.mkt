@@ -1,0 +1,315 @@
+// The archive inventory, the combined proof and the clock accounting are
+// separate checks. Never resolve a path taken from a retained SHA256SUMS.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_order::sorted_ascii;
+use std::json_text::indented;
+
+fn data(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match std::path::join(&root,&file) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&path,67108864) { Ok(bytes) => Some(bytes), Err(_) => None, }
+}
+
+fn input(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(i,67108864)?;
+    std::json_object::checked(&raw)
+}
+
+fn count(fields: &mut Vec<u8>, name: &[u8], n: u64) -> Option<()> uses alloc {
+    let text = std::decimal::digits(n)?;
+    add(&mut fields,&name,&text,false)
+}
+
+fn member(fields: &mut Vec<u8>, name: &[u8], doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    add_value(&mut fields,&name,&doc,field(&doc,pos,&name))
+}
+
+fn pretty(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sorted = sorted_ascii(&doc)?;
+    let text = indented(&sorted,2)?;
+    concat(&text,b"\n")
+}
+
+fn verified(root: &[u8], stage: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let tree = std::file_manifest::tree(&root,65536,64,1099511627776)?;
+    let raw = data(&root,b"SHA256SUMS")?;
+    let sums = std::file_manifest::sha256sums(&raw)?;
+    let files = std::json_members::omit_fields(&tree,0,b"[\"SHA256SUMS\"]")?;
+    if !equal(&files,&sums) { eprint_bytes(b"archive inventory or digest mismatch\n"); return None; }
+    let rows = member_offsets(&files,0)?;
+    let mut evidence: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&files,rows[i].key)?;
+        if equal(&name,b"README.md") || starts_with(&name,b"reproduce/") { continue; }
+        add_value(&mut evidence,&name,&files,rows[i].value)?;
+    }
+    let doc = object(&evidence)?;
+    let utf8 = std::json_order::sorted_utf8(&doc)?;
+    let digest = std::sha256::hex(&utf8);
+    let n = std::decimal::digits(rows.len() as u64)?;
+    if equal(&stage,b"archive-identity") {
+        let mut summary: Vec<u8> = vec_new();
+        add(&mut summary,b"files",&n,false)?;
+        add(&mut summary,b"fingerprint",&digest,true)?;
+        return object(&summary);
+    }
+    if equal(&stage,b"archive-deferred") {
+        if !equal(&digest,b"65a57406564b3c07cfab061f91b43597c59d6596ac4c835f2b490e43dba262be") {
+            eprint_bytes(b"different retained deferred qualification\n");
+            return None;
+        }
+    } else if equal(&stage,b"archive-caller") {
+        if !equal(&digest,b"eb9ce9a06eee9e98504758443c5008a988451f5c0e6c7b5a91efacb099f8d525") {
+            eprint_bytes(b"different retained caller qualification\n");
+            return None;
+        }
+    } else if !equal(&stage,b"archive-check") ||
+              !equal(&digest,b"3b888e0468b0ddf8f6c92aaa14505295daa82ab24352f04b20e0df1150992b71") {
+        eprint_bytes(b"different retained stack qualification\n");
+        return None;
+    }
+    Some(n)
+}
+
+fn proof_tree(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    std::file_manifest::tree(&root,65536,48,1073741824)
+}
+
+fn rebuild(retained: &[u8], fresh: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let earlier = proof_tree(&retained)?;
+    let new = proof_tree(&fresh)?;
+    let rows = member_offsets(&earlier,0)?;
+    if !equal(&earlier,&new) {
+        let expected = std::json_members::sorted_keys(&earlier)?;
+        let actual = std::json_members::sorted_keys(&new)?;
+        if !equal(&expected,&actual) {
+            eprint_bytes(b"different proof rebuild inventory\n");
+            return None;
+        }
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let name = string(&earlier,rows[i].key)?;
+            if !std::json_value::same_encoded(&earlier,rows[i].value,&new,field(&new,0,&name)) {
+                eprint_bytes(b"different proof rebuild ");
+                eprint_bytes(&name);
+                eprint_bytes(b"\n");
+                return None;
+            }
+        }
+        return None;
+    }
+    std::decimal::digits(rows.len() as u64)
+}
+
+// replay::report has already matched every inherited byte, all local
+// sources, the disassembly and all dependency lines. Close the inventory
+// here, including the stored report itself, before returning the totals.
+fn qualification(prior: &[u8], root: &[u8], record: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let earlier = proof_tree(&prior)?;
+    let files = proof_tree(&root)?;
+    let modules = member_offsets(&record,field(&record,0,b"modules"))?;
+    if modules.len() != 17 { return None; }
+    let mut additions: Vec<u8> = vec_new();
+    let mut reports = 0u64;
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let name = string(&record,modules[i].key)?;
+        let lines = array_offsets(&record,field(&record,modules[i].value,b"theorems"))?;
+        if lines.len() > 65536 || reports > 65536 { return None; }
+        reports += lines.len() as u64;
+        let hashes = field(&record,modules[i].value,b"sha256");
+        for j in 0usize..3usize {
+            let extensions = b"[\"lean\",\"olean\",\"log\"]";
+            let ext = string(&extensions,item(&extensions,0,j))?;
+            let prefix = concat(&name,b".")?;
+            let file = concat(&prefix,&ext)?;
+            if field(&earlier,0,&file) < earlier.len() { eprint_bytes(b"stack proof shadows an earlier module\n"); return None; }
+            add_value(&mut additions,&file,&record,field(&record,hashes,&ext))?;
+        }
+    }
+    let raw = data(&root,b"stack-report.json")?;
+    let hash = std::sha256::hex(&raw);
+    add(&mut additions,b"stack-report.json",&hash,true)?;
+    let own = object(&additions)?;
+    let expected = std::json_members::overlay(&earlier,&own)?;
+    let ordered = sorted_ascii(&expected)?;
+    if !equal(&ordered,&files) { eprint_bytes(b"stack proof inventory\n"); return None; }
+    let text = pretty(&record)?;
+    if !equal(&text,&raw) { eprint_bytes(b"changed data in stack-report.json\n"); return None; }
+    let stack = field(&record,0,b"stack");
+    let sites = array_offsets(&record,field(&record,stack,b"sites"))?;
+    let mut fields: Vec<u8> = vec_new();
+    count(&mut fields,b"modules",modules.len() as u64)?;
+    count(&mut fields,b"reports",reports)?;
+    count(&mut fields,b"sites",sites.len() as u64)?;
+    member(&mut fields,b"body_sha256",&record,0)?;
+    member(&mut fields,b"changed_bits",&record,stack)?;
+    add_value(&mut fields,b"forms",&record,field(&record,stack,b"counts"))?;
+    object(&fields)
+}
+
+fn timing(raw: &[u8], prior: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let pairs = unsigned(&raw,field(&raw,0,b"pairs"))?;
+    let extra = unsigned(&raw,field(&raw,0,b"new_pairs"))?;
+    let before = unsigned(&prior,field(&prior,field(&prior,0,b"timing"),b"pairs_including_previous"))?;
+    if pairs != 26280 || extra != 7440 || before != pairs-extra ||
+       unsigned(&raw,field(&raw,0,b"streams"))? != 39 || unsigned(&raw,field(&raw,0,b"blocks"))? != 219 {
+        eprint_bytes(b"incorrect shared-primary accounting\n");
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    member(&mut out,b"streams",&raw,0)?;
+    member(&mut out,b"blocks",&raw,0)?;
+    member(&mut out,b"shared_primary_pairs",&raw,0)?;
+    member(&mut out,b"new_pairs",&raw,0)?;
+    member(&mut out,b"pairs",&raw,0)?;
+    let full = field(&raw,field(&raw,0,b"studies"),b"full");
+    add_value(&mut out,b"fourth",&raw,field(&raw,full,b"controls"))?;
+    for i in 0usize..2usize {
+        let name = if i == 0 { std::bytes::copy(b"common")? } else { std::bytes::copy(b"full")? };
+        let subset = field(&raw,0,&name);
+        let mut groups: Vec<u8> = vec_new();
+        for j in 0usize..2usize {
+            let key = if j == 0 { std::bytes::copy(b"delta")? } else { std::bytes::copy(b"difference")? };
+            let picked = std::json_members::select_fields(&raw,field(&raw,subset,&key),
+                b"[\"cases\",\"pairs\",\"wall\",\"cpu\"]")?;
+            add(&mut groups,&key,&picked,false)?;
+        }
+        let table = object(&groups)?;
+        add(&mut out,&name,&table,false)?;
+    }
+    object(&out)
+}
+
+fn combined(prior: &[u8], now: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let base = field(&prior,0,b"combined");
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..2usize {
+        let key = if i == 0 { std::bytes::copy(b"modules")? } else { std::bytes::copy(b"reports")? };
+        let earlier = unsigned(&prior,field(&prior,base,&key))?;
+        let new = unsigned(&now,field(&now,0,&key))?;
+        let total = if i == 0 { 78u64 } else { 290u64 };
+        if earlier > total || new != total-earlier { return None; }
+        count(&mut fields,&key,total)?;
+    }
+    object(&fields)
+}
+
+fn summary(root: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let base = data(&work,b"prior")?;
+    let prior = std::json_object::checked(&base)?;
+    let checked = data(&work,b"proof")?;
+    let now = std::json_object::checked(&checked)?;
+    let report = data(&work,b"timing")?;
+    let stored = data(&root,b"comparison.json")?;
+    if !equal(&report,&stored) { eprint_bytes(b"changed data in comparison.json\n"); return None; }
+    let doc = std::json_object::checked(&report)?;
+    let clocks = timing(&doc,&prior)?;
+    let totals = combined(&prior,&now)?;
+    let mut fields: Vec<u8> = vec_new();
+    let count = data(&work,b"files")?;
+    let n = std::decimal::canonical_u64(&count)?;
+    add(&mut fields,b"files",&count,false)?;
+    member(&mut fields,b"source",&prior,0)?;
+    member(&mut fields,b"correctness",&prior,0)?;
+    add(&mut fields,b"stack",&now,false)?;
+    add(&mut fields,b"combined",&totals,false)?;
+    add(&mut fields,b"timing",&clocks,false)?;
+    let fresh = data(&work,b"fresh")?;
+    if fresh.len() > 0 {
+        let files = std::decimal::canonical_u64(&fresh)?;
+        if files > n { return None; }
+        add(&mut fields,b"identical_rebuild_files",&fresh,false)?;
+    }
+    let doc_out = object(&fields)?;
+    pretty(&doc_out)
+}
+
+fn edit(edits: &[u8], index: usize, target: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let row = item(&edits,0,index);
+    let name = string(&edits,item(&edits,row,0))?;
+    let text = string(&edits,item(&edits,row,2))?;
+    if !std::path::is_normal_relative(&name) || std::bytes::find(&name,b"/",0) < name.len() {
+        return None;
+    }
+    if index < 11 {
+        if !starts_with(&name,b"Spill") || !ends_with(&name,b".lean") { return None; }
+    } else if index == 11 {
+        if !equal(&name,b"SpillImage.log") { return None; }
+    } else if index != 12 || !equal(&name,b"DeferredPreserve.olean") { return None; }
+    match std::fs::write_new(&target,&text) { Ok(_) => Some(name), Err(_) => None, }
+}
+
+fn controls(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let checked = data(&work,b"proof")?;
+    if unsigned(&checked,field(&checked,0,b"changed_bits"))? != 1120 { return None; }
+    let operands = data(&work,b"operands")?;
+    let edits = data(&work,b"edits")?;
+    let raw = data(&work,b"timing")?;
+    let clocks = std::json_text::compact(&raw)?;
+    let first = array_offsets(&operands,0)?;
+    let next = array_offsets(&edits,0)?;
+    let last = array_offsets(&clocks,0)?;
+    if first.len() != 8 || next.len() != 13 || last.len() != 14 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..first.len() {
+        if i >= first.len() { return None; }
+        std::byte_writer::put_json(&mut out,&operands,first[i])?;
+        put(&mut out,b",");
+    }
+    for i in 0usize..next.len() {
+        if i >= next.len() { return None; }
+        std::byte_writer::put_json(&mut out,&edits,item(&edits,next[i],1))?;
+        put(&mut out,b",");
+    }
+    put(&mut out,b"\"object\",\"rebuild\",\"inventory\"]");
+    let names = finish(out)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"reader_changes",&names,false)?;
+    member(&mut fields,b"changed_bits",&checked,0)?;
+    add(&mut fields,b"timing_changes",&clocks,false)?;
+    let doc = std::json_members::ordered_object(&fields)?;
+    let text = indented(&doc,2)?;
+    concat(&text,b"\n")
+}
+
+pub fn run(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    let root = path_argument(2)?;
+    if equal(&mode,b"archive-check") || equal(&mode,b"archive-deferred") ||
+       equal(&mode,b"archive-caller") || equal(&mode,b"archive-identity") {
+        return verified(&root,&mode);
+    }
+    if equal(&mode,b"archive-controls") { return controls(&root); }
+    let path = path_argument(3)?;
+    if equal(&mode,b"archive-rebuild") { return rebuild(&root,&path); }
+    if equal(&mode,b"archive-summary") { return summary(&root,&path); }
+    if equal(&mode,b"archive-proof") {
+        let report = input(4)?;
+        return qualification(&root,&path,&report);
+    }
+    if equal(&mode,b"archive-edit") {
+        let records = read_argument(2,67108864)?;
+        let index = std::decimal::argument(4,12)?;
+        return edit(&records,index as usize,&path);
+    }
+    None
+}

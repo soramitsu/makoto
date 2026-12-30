@@ -29,6 +29,7 @@ pub fn propose_classes(s: &[u8], choice: usize, plan: &mut Vec<u8>) -> bool {
     else if choice == 2 { built = split_plan(&s, &mut plan); }
     else if choice == 3 { built = prepared_plan(&s, &mut plan); }
     else if choice == 4 { built = component_plan(&s, &mut plan); }
+    else if choice == 8 || choice == 9 || (choice >= 13 && choice <= 15) { built = extended_split_plan(&s, choice, &mut plan); }
     return built && plan.len() > 0;
 }
 
@@ -137,4 +138,328 @@ fn proposal_refutation(ordered: bool, reserve: bool, s: &[u8], m: &mut [u64; 655
     // one pass per leaf if it covers spent plus the cost of one pass.
     if state[0] > 4096 || state[1] > 250000 { return false; }
     return 2 * state[1] >= 250000 - state[1] + state[0];
+}
+
+// Search a derived product matrix for a short contradiction with
+// small multipliers. Each of the 130 signed column lists stores a
+// count and up to 224 original row numbers (one-based). Exclude a
+// row if its magnitude exceeds the exact signed accumulator bound.
+// In particular the -2^120 bound is not a search operand. It still
+// has its own multiplier slot in the serialized evidence.
+fn index_product(m: &[u64], stride: usize, index: &mut [u64; 29250]) -> bool {
+    if stride == 0 || stride > 65 || m.len() < 2 || m[0] == 0 || m[0] > 224 || m[1] == 0 || m[1] > stride as u64 { return false; }
+    let mut r = 1usize;
+    while r <= m[0] as usize
+        decreases 225 - r
+    {
+        if r > 224 { return false; }
+        let p = stride*r;
+        if p > m.len() || stride > m.len()-p { return false; }
+        let mut j = 0usize;
+        while j < stride && magnitude(m[p+j]) <= 1099511627776u64
+            decreases stride - j
+        {
+            j += 1;
+        }
+        if j == stride {
+            j = 0;
+            while j < stride
+                decreases stride - j
+            {
+                if j >= 65 || p > m.len() || j >= m.len()-p { return false; }
+                let x = m[p+j];
+                if x != 0 {
+                    let mut slot = 450*j;
+                    if x >> 63 == 1 { slot += 225; }
+                    if slot > 29025 || index[slot] >= 224 { return false; }
+                    let last = index[slot] as usize;
+                    if last >= 224 { return false; }
+                    index[slot+1+last] = r as u64;
+                    index[slot] = (last + 1) as u64;
+                }
+                j += 1;
+            }
+        }
+        r += 1;
+    }
+    return true;
+}
+
+// State slots 0..64 are the signed sum, 65..69 hold selected rows,
+// 70 is the answer length and 71 charges a step for each explored
+// candidate. A selected row number uses the low byte and its positive
+// multiplier minus one uses the next byte. Summing at most 15 indexed
+// coefficients of magnitude <= 2^40 fits a signed word.
+fn alter_product(m: &[u64], stride: usize, row: usize, subtract: bool, st: &mut [u64; 72]) -> bool {
+    if row == 0 || row > 224 || stride == 0 || stride > 65 { return false; }
+    let mut p = 48*row;
+    if stride == 65 { p = 65*row; }
+    else if stride != 48 { return false; }
+    if p > m.len() || stride > m.len()-p { return false; }
+    let mut j = 0usize;
+    while j < stride
+        decreases stride - j
+    {
+        let mut x = m[p+j];
+        if magnitude(x) > 1099511627776u64 || magnitude(st[j]) > 16492674416640u64 { return false; }
+        if subtract { x = lift_neg(x); }
+        st[j] = lift_sum(st[j], x);
+        j += 1;
+    }
+    return true;
+}
+
+// Every negative contradiction needs a negative constant. At each
+// later step at least one summand must cancel a nonzero column.
+// Choose the shortest such list. Running out of depth or work only
+// discards this proposal, never establishes any part of the claim.
+fn seek_product(m: &[u64], stride: usize, weighted: bool, index: &[u64], st: &mut [u64; 72], depth: usize, left: usize) -> bool
+    decreases left
+{
+    if depth > 5 || left > 5 || index.len() != 29250 || stride == 0 || stride > 65 { return false; }
+    let mut choice = 225usize;
+    if depth > 0 {
+        let mut best = 225u64;
+        let mut j = 1usize;
+        while j < stride
+            decreases stride - j
+        {
+            if j >= 65 { return false; }
+            if st[j] != 0 {
+                let mut slot = 450*j;
+                if st[j] >> 63 == 0 { slot += 225; }
+                if slot > 29025 { return false; }
+                if index[slot] < best { best = index[slot]; choice = slot; }
+            }
+            j += 1;
+        }
+        if best == 225 && st[0] >> 63 == 1 {
+            st[70] = depth as u64;
+            return true;
+        }
+    }
+    if left == 0 || depth >= 5 || choice > 29025 { return false; }
+    let count = index[choice] as usize;
+    if count > 224 { return false; }
+    let mut i = 0usize;
+    while i < count
+        decreases count - i
+    {
+        if st[71] == 0 { return false; }
+        st[71] -= 1;
+        let r = index[choice+1+i];
+        let mut k = 0usize;
+        while k < depth && (st[65+k] & 255) != r
+            decreases depth - k
+        {
+            k += 1;
+        }
+        if k == depth {
+            let mut limit = 1usize;
+            if weighted { limit = 3; }
+            let mut applied = 0usize;
+            while applied < limit
+                decreases limit - applied
+            {
+                if st[71] == 0 || r > 224 || applied >= 3 { return false; }
+                if applied != 0 { st[71] -= 1; }
+                if !alter_product(&m, stride, r as usize, false, &mut st) { return false; }
+                st[65+depth] = r + 256 * (applied as u64);
+                if seek_product(&m, stride, weighted, &index, &mut st, depth + 1, left - 1) { return true; }
+                applied += 1;
+            }
+            while applied > 0
+                decreases applied
+            {
+                if !alter_product(&m, stride, r as usize, true, &mut st) { return false; }
+                applied -= 1;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn product_proposal(m: &[u64], stride: usize, weighted: bool, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut index: [u64; 29250] = [0; 29250];
+    if !index_product(&m, stride, &mut index) || m.len() < 2 || m[0] > 224 { return false; }
+    let mut st: [u64; 72] = [0; 72];
+    st[71] = 65536;
+    let mut n = 1usize;
+    let mut found = false;
+    while n <= 5 && !found
+        decreases 6 - n
+    {
+        found = seek_product(&m, stride, weighted, &index, &mut st, 0, n);
+        n += 1;
+    }
+    if !found || st[70] == 0 || st[70] > 5 || !append_bytes(&mut dst, b"[") { return false; }
+    let mut i = 0usize;
+    while i < m[0] as usize
+        decreases m[0] as usize - i
+    {
+        if i >= 224 { return false; }
+        if i != 0 && !append_bytes(&mut dst, b",") { return false; }
+        let mut j = 0usize;
+        while j < st[70] as usize && (st[65+j] & 255) != (i+1) as u64
+            decreases st[70] as usize - j
+        {
+            j += 1;
+        }
+        if j < st[70] as usize {
+            if j >= 5 || st[65+j] > 767 { return false; }
+            let k = st[65+j] >> 8;
+            if k == 0 {
+                if !append_bytes(&mut dst, b"1") { return false; }
+            } else if k == 1 {
+                if !append_bytes(&mut dst, b"2") { return false; }
+            } else if !append_bytes(&mut dst, b"3") { return false; }
+        } else if !append_bytes(&mut dst, b"0") { return false; }
+        i += 1;
+    }
+    return append_bytes(&mut dst, b"]");
+}
+
+fn guarded_proposals(dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut b = 0usize;
+    while b < 4
+        decreases 4 - b
+    {
+        let mut m: [u64; 10800] = [0; 10800];
+        if !product_grid(b, &mut m) { return false; }
+        if b > 0 && !append_bytes(&mut dst, b",") { return false; }
+        if !product_proposal(&m, 48, false, &mut dst) { return false; }
+        b += 1;
+    }
+    return true;
+}
+
+fn control_proposals(graph: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut nodes: [u64; 3074] = [0; 3074];
+    let mut data: [u64; 65535] = [0; 65535];
+    let mut out: [u64; 16512] = [0; 16512];
+    let count = derive(&graph, &mut nodes, &mut data, &mut out);
+    if count == 0 || count > 128 || nodes[0] != 35 { return false; }
+    let mut b = 0usize;
+    while b < count
+        decreases count - b
+    {
+        let mut m: [u64; 14625] = [0; 14625];
+        if !edge_input(&mut m, &data, &out, b) || !edge_extend(&mut m) { return false; }
+        if b > 0 && !append_bytes(&mut dst, b",") { return false; }
+        if !product_proposal(&m, 65, false, &mut dst) { return false; }
+        b += 1;
+    }
+    return true;
+}
+
+// Quick syntactic filter for the claim. The typed template matcher
+// validates the entire guard before search. No certificate, identifier,
+// digest, matrix archive or hints are inputs to proposal generation.
+pub fn propose_products(s: &[u8], dst: &mut Vec<u8>) -> usize {
+    if s.len() == 0 || s.len() > 65535 || dst.len() != 0 { return 0; }
+    let mut i = s.len();
+    let mut times = false;
+    while i > 0 && !times
+        decreases i
+    {
+        i -= 1;
+        if i >= s.len() || s[i] == 10 { return 0; }
+        if s[i] == 42 { times = true; }
+    }
+    if !times { return 0; }
+    if product_claim(&s) {
+        if guarded_proposals(&mut dst) { return 1; }
+        return 0;
+    }
+    let mut graph: Vec<u8> = vec_new();
+    if !edge_graph(&s, &mut graph) || !control_proposals(&graph, &mut dst) { return 0; }
+    return 2;
+}
+
+// Rebuild scaled or bitwise class plans from source, with the same
+// independent bounded traversal used for the first arithmetic leaf.
+pub fn scaled_class_source(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535],
+    g: &[u64], plan: &mut Vec<u8>) -> bool {
+    if g.len() != 1026 || plan.len() != 0 { return false; }
+    let built = class_branches_as(true, 1, &s, &mut m, &mut ctx, &g, &mut plan, 1, false, false);
+    return built && plan.len() > 0;
+}
+
+fn extended_split_plan(s: &[u8], choice: usize, plan: &mut Vec<u8>) -> bool uses alloc {
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !focus_source(&s, &mut m, &mut ctx, &mut g) { return false; }
+    if choice == 13 { return class_branches_as(true, 2, &s, &mut m, &mut ctx, &g, &mut plan, 2, false, false); }
+    if choice == 14 { return class_branches_as(true, 3, &s, &mut m, &mut ctx, &g, &mut plan, 2, false, false); }
+    if choice == 15 { return prepared_plan_as(true, &s, &mut plan); }
+    if choice == 8 { return class_branches_as(true, 1, &s, &mut m, &mut ctx, &g, &mut plan, 2, false, false); }
+    if choice == 9 { return class_branches_as(false, 4, &s, &mut m, &mut ctx, &g, &mut plan, 2, false, false); }
+    return false;
+}
+
+// Export both signs of a polynomial bound together, without inspecting
+// a certificate. Each matrix must fit the ordinary arithmetic checker.
+fn polynomial_matrix(m: &[u64], g: &[u64], second: bool, plan: &mut Vec<u8>) -> bool uses alloc {
+    let mut cells: [u64; 65535] = [0; 65535];
+    let rows = product_matrix(&m, &g, &mut cells, second);
+    if rows == 0 || rows > 128 { return false; }
+    // Retain the original row numbering even when a coefficient lies
+    // outside the search budget. A sentinel excludes that entire row
+    // from the index, so only exact signed cells enter the accumulator.
+    let mut matrix: [u64; 14625] = [0; 14625];
+    matrix[0] = rows as u64;
+    matrix[1] = 65;
+    let mut i = 0usize;
+    while i < rows * 65
+        decreases rows * 65 - i
+    {
+        if i >= 8320 { return false; }
+        let p = 3*i;
+        let mut x = cells[p+1];
+        if cells[p+2] != 0 || x > 1099511627776u64 { x = 1099511627777u64; }
+        else if cells[p] == 1 { x = lift_neg(x); }
+        else if cells[p] != 0 { return false; }
+        matrix[65+i] = x;
+        i += 1;
+    }
+    return product_proposal(&matrix, 65, true, &mut plan);
+}
+
+pub fn propose_polynomial(m: &[u64], g: &[u64], plan: &mut Vec<u8>) -> bool {
+    if m.len() != 65535 || g.len() != 1026 || plan.len() != 0 { return false; }
+    if !polynomial_matrix(&m, &g, false, &mut plan) { return false; }
+    if !append_bytes(&mut plan, b",") { return false; }
+    return polynomial_matrix(&m, &g, true, &mut plan);
+}
+
+// Prepare one of the two conjuncts with the same constant propagation
+// as the components translation. The bounds selector needs an actual
+// source derivation. Every class selector instead produces a fresh plan.
+pub fn propose_component(s: &[u8], part: usize, bounds: bool, scaled: bool, plan: &mut Vec<u8>) -> bool {
+    if s.len() < 16 || s.len() > 262143 || part > 1 || plan.len() != 0 { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut a: [u64; 1026] = [0; 1026];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !focus_source(&s, &mut m, &mut ctx, &mut a) { return false; }
+    if !component_constants(false, &mut m, &mut ctx, &mut a) { return false; }
+    if !focus_context(&s, &mut m, &mut ctx, &a, &mut g) { return false; }
+    let pair = g[1] as usize;
+    if pair < 4 || pair > 65531 || m[pair] != 22 { return false; }
+    let claim = m[pair+1+part] as usize;
+    if claim < 4 || claim >= pair || m[claim] != 19 { return false; }
+    g[1] = claim as u64;
+    if bounds {
+        let x = m[claim+1] as usize;
+        let y = m[claim+2] as usize;
+        if x < 4 || x >= claim || y < 4 || y >= claim { return false; }
+        if natural_part(&m, &g, x, y, 8) { return true; }
+        if m[x] != 11 || !natural_fact(&m, &g, m[x+1] as usize, y) { return false; }
+        let z = focus_make(&mut m, &mut ctx, 1, 0, 0);
+        return natural_part(&m, &g, z, m[x+2] as usize, 8);
+    }
+    if scaled { return scaled_class_source(&s, &mut m, &mut ctx, &g, &mut plan); }
+    return class_branches_as(true, 0, &s, &mut m, &mut ctx, &g, &mut plan, 1, false, false);
 }

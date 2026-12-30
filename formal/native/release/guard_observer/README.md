@@ -25,7 +25,7 @@ sh formal/native/release/guard_observer/test.sh
 
 For a full replay, set `image` and `core` to the linked library and its
 Core JSON, `guards` to a disposable copy of the eight body proof groups
-produced by `guard_package.py`, `control` to its matching control bounds
+produced by `guard_package.sh`, `control` to its matching control bounds
 directory and `work` to a fresh directory. The normal-return mode reads
 the reload proof from the same directory as the body groups.
 

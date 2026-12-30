@@ -25,6 +25,9 @@ reject() {
 }
 byte() { printf '%b' "$3" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null; }
 xxd -r -p "$here/../link_marks/crc.hex" > helper
+[ "$("$tool" digest helper)" = "$(digest <helper)" ]
+reject digest missing
+reject digest helper extra
 dd if=/dev/zero of=forms bs=76800 count=1 2>/dev/null
 byte forms 0 '\001'
 byte forms 6383 '\002'
@@ -84,6 +87,14 @@ jq -c . "$facts" >combined
 cat forms >>combined
 echo '{"start":41784}' >entrypoint
 jq -nc '[[48264,("00"*2048)]]' >constants
+table_hash=$(dd if=/dev/zero bs=2048 count=1 2>/dev/null | digest)
+[ "$("$tool" table-digest constants)" = "$table_hash" ]
+jq '.[0][0]+=4' constants >moved
+[ "$("$tool" table-digest moved)" = "$table_hash" ]
+for edit in '.[0][1]+="00"' '.[0][1]=("0g"*2048)' '.+.'; do
+    jq "$edit" constants >wrong-table
+    reject table-digest wrong-table
+done
 : >caller
 "$tool" linked helper entry combined constants "$here/.." caller entrypoint > linked-entry
 cmp emission linked-entry
@@ -161,4 +172,4 @@ for change in 'del(.compiled.PreparedFrame)' 'del(.compiled.CrcFullRead)' 'del(.
 done
 jq -c '.compiled.PreparedCrcCall=7' modules >changed
 reject imports changed
-echo 'Checked the scalar module, eight edits, composed call and loader receipts, imports and 23 rejections.'
+echo 'Checked the scalar module, eight edits, composed call and loader receipts, imports and 25 rejections.'

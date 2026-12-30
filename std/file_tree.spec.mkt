@@ -30,6 +30,21 @@ pub fn files_rejecting(root: &[u8], limit: usize, depth: usize, banned: &[u8]) -
 example files_rejecting(b"",0,0,b".git") admits None;
 example files_rejecting(b"test",16,129,b".git") forbids Some([]);
 
+/// Enumerate files and directories with the same bounds and path checks
+/// as files. Directory names end in "/" and follow their descendants.
+/// This includes empty directories and excludes the root itself.
+pub fn entries(root: &[u8], limit: usize, depth: usize) -> Option<Vec<Vec<u8>>>
+    uses fs, alloc
+    ensures match result {
+        Some(paths) => root.len() > 0 && depth <= 128 && paths.len() <= limit,
+        None => true,
+    };
+
+example entries(b"",0,0) admits None;
+example entries(b"",1,128) forbids Some([]);
+example entries(b"test",16,129) admits None;
+example entries(b"test",16,129) forbids Some([[97,47]]);
+
 /// Require a flat directory containing exactly the regular files in
 /// expected, comparing basenames byte for byte in any enumeration order.
 /// Subdirectories, links, duplicate entries and failed reads all fail.
@@ -40,3 +55,14 @@ pub fn exact(root: &[u8], expected: &Vec<Vec<u8>>) -> bool
 
 example exact(b"",[]) == false;
 example exact(b"",[[97]]) != true;
+
+/// Match immediate entry names, regardless of type, in any host order.
+/// Reject duplicate or missing names and stop at the first excess entry.
+/// No child is opened. Callers checking types or contents must do so
+/// separately, relative to the same directory.
+pub fn exact_names(root: &[u8], expected: &Vec<Vec<u8>>) -> bool
+    uses fs, alloc
+    ensures result ==> root.len() > 0;
+
+example exact_names(b"",[]) == false;
+example exact_names(b"",[[97],[97]]) != true;

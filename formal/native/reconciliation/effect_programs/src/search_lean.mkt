@@ -1,0 +1,61 @@
+use std::byte_fields::line;
+use std::byte_pattern::match_at;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::copy;
+use std::bytes::occurrences;
+use std::json::field;
+use std::json::is_value;
+use std::source_text::replace_unique;
+use std::unicode::words;
+
+fn statement(source: &[u8], prefix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if occurrences(&source,&prefix) != 1 { return None; }
+    let pos = find(&source,&prefix,0);
+    if pos >= source.len() || prefix.len() > source.len()-pos { return None; }
+    let start = pos + prefix.len();
+    let stop = find(&source,b"\n\n",start);
+    if start >= stop || stop > source.len() { return None; }
+    words(&source[start..stop])
+}
+
+fn expressions(source: &[u8], emitted: &[u8], start: usize) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    let mut next = start;
+    let mut found = 0usize;
+    while pos < source.len() decreases source.len()-pos {
+        let row = line(&source,pos)?;
+        match match_at(&source,b"def e@d@ : Expr := ",pos) {
+            Some(_) => {
+                let expected = line(&emitted,next)?;
+                if !equal(&source[row.start..row.end],&emitted[expected.start..expected.end]) {
+                    return None;
+                }
+                if found >= 37 { return None; }
+                next = expected.next;
+                found += 1;
+            },
+            None => {},
+        }
+        pos = row.next;
+    }
+    if found != 37 || next != emitted.len() { return None; }
+    Some(())
+}
+
+pub fn bind(plan: &[u8], source: &[u8], emitted: &[u8]) -> Option<Vec<u8>> {
+    let header = line(&emitted,0)?;
+    let table = copy(&emitted[header.start..header.end])?;
+    if !is_value(&plan,field(&plan,0,b"table"),&table) { return None; }
+    let isolated = line(&emitted,header.next)?;
+    let program = line(&emitted,isolated.next)?;
+    expressions(&source,&emitted,program.next)?;
+    let body = statement(&source,b"def emitted : Stmt :=")?;
+    if !equal(&body,&emitted[isolated.start..isolated.end]) { return None; }
+    let suffix = statement(&source,b"def suffixStmt : Stmt :=")?;
+    let pnext = statement(&source,b"def pnext : Stmt :=")?;
+    let looped = replace_unique(&pnext,b"emitted",&body)?;
+    let full = replace_unique(&looped,b"suffixStmt",&suffix)?;
+    if !equal(&full,&emitted[program.start..program.end]) || table.len() <= 2 { return None; }
+    Some(table)
+}

@@ -26,16 +26,15 @@ from unicorn import arm64_const as regs
 import z3 as z
 
 if __package__:
-    from .path_evidence import read_regular
     from . import isa_crosscheck_symbolic as symbolic
     from .isa_crosscheck_spec import Difference, Effects, check, const
 else:
-    from path_evidence import read_regular
     import isa_crosscheck_symbolic as symbolic
     from isa_crosscheck_spec import Difference, Effects, check, const
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core_binding import read_regular
 
 # Unslid addresses and file offsets are bound by LinkedMachProof and the
 # qualification report. Read directly from a complete pinned file here.
@@ -239,7 +238,6 @@ class StepReader:
         else:
             import isa_crosscheck_paths as paths
         self.paths = paths
-        self.gates = paths.Circuit()
 
     def observe(self, command, *args):
         from tempfile import TemporaryDirectory
@@ -275,11 +273,11 @@ class StepReader:
             state.out[args[1]] = symbolic.variable("unrecorded")
             return list(state.memory_state(prior))
         if command == "extend":
-            return self.gates.word(z.SignExt(args[1], const(args[0], 8)))
+            return self.paths.path_bits(z.SignExt(args[1], const(args[0], 8)))
         if command == "shift":
-            return self.gates.word(const(args[0], 8) << args[1])
+            return self.paths.path_bits(const(args[0], 8) << args[1])
         if command == "symbolic_shift":
-            return self.gates.word(const(1, 8) << z.BitVec("unknown_width", 8))
+            return self.paths.path_bits(const(1, 8) << z.BitVec("unknown_width", 8))
         if command == "selector":
             count, invert = args
             kinds = [z.BitVec(f"byte_{i}", 8) for i in range(257)]
@@ -290,7 +288,7 @@ class StepReader:
         if command == "proof":
             with TemporaryDirectory() as folder:
                 directory = Path(folder)
-                (directory / "problem.cnf").write_bytes(self.paths.Circuit().dimacs(z.BoolVal(False)))
+                (directory / "problem.cnf").write_bytes(self.paths.dimacs(z.BoolVal(False)))
                 (directory / "refutation.lrat").write_bytes(args[1].encode())
                 return self.paths.certify(z.BoolVal(args[0]), directory, None, 1)
         raise ValueError("unknown step request")
@@ -304,10 +302,10 @@ def exercise(suite):
         reader = StepReader()
     else:
         from importlib import import_module
-        module = {"safety": "isa_safety", "architecture": "isa_layout",
-                  "external": "isa_sleigh", "relocated": "isa_relocated"}[suite]
+        module = {"safety": "isa_memory", "architecture": "isa_runtime",
+                  "external": "isa_sleigh", "relocated": "isa_sleigh"}[suite]
         adapter = import_module("." + module, __package__) if __package__ else import_module(module)
-        reader = adapter.Reader()
+        reader = adapter.CounterReader() if suite == "relocated" else adapter.Reader()
     package = "reconciliation/isa_checks"
     fixture = Path(__file__).resolve().parent / "isa_checks/summary.json"
     inputs = [fixture.read_bytes()] if suite == "relocated" else []
@@ -358,6 +356,46 @@ def controls(bodies, effects):
     return {"unicorn": failures, "symbolic_counterexamples": sorted(counterexamples)}
 
 
+def audit_access(path, mutations=False):
+    """Observe the decoded effects and the mutations selected by Makoto."""
+    from core_binding import run_checker
+    if __package__:
+        from . import isa_caller as caller, isa_memory as mem
+    else:
+        import isa_caller as caller
+        import isa_memory as mem
+
+    digest, bodies = image(path)
+    code = {name:mem.decode(data, REGIONS[name][0]) for name, data in bodies.items()}
+    batch = mem.Analysis(code["batch"]).run()
+    chain = caller.Caller(code["closure"], code["adapter"]).run()
+    spans = mem.span_results()
+    mem.checked_spans(spans)
+    answers = [digest, z.get_version_string(), spans, batch, chain]
+    package = "reconciliation/isa_checks"
+    if mutations:
+        inputs = [bodies[key] for key in ("batch", "adapter", "closure")]
+        edits = json.loads(run_checker(package, ["access-edits"], inputs))
+        faults = []
+        for name, pc, word, start in edits:
+            modified = dict(code)
+            modified[name] = code[name].copy()
+            address = REGIONS[name][0]+4*pc
+            modified[name][pc], = mem.decode(struct.pack("<I", word), address)
+            try:
+                if name == "batch":
+                    mem.Analysis(modified[name]).explore(start)
+                else:
+                    caller.Caller(modified["closure"], modified["adapter"]).run()
+            except ValueError as error:
+                faults.append(str(error))
+            else:
+                faults.append(None)
+        answers.append(faults)
+    raw = run_checker(package, ["access-report"], [bodies["batch"], json.dumps(answers).encode()])
+    return json.loads(raw)
+
+
 def audit(path, mutations):
     digest, bodies = image(path)
     effects = {k: decode(v, BASE + REGIONS[k][0]) for k, v in bodies.items()}
@@ -391,7 +429,10 @@ if __name__ == "__main__":
     mode.add_argument("--controls", choices=("all", *suites),
                       help="run standalone checks on synthetic inputs with a current Kamotsu")
     parser.add_argument("--mutations", action="store_true")
+    parser.add_argument("--safety", action="store_true", help="check batch access, ABI and address spans")
     options = parser.parse_args()
+    if options.safety and not options.image:
+        parser.error("--safety requires --image")
     if options.controls:
         if options.mutations:
             parser.error("--mutations requires --image")
@@ -400,4 +441,5 @@ if __name__ == "__main__":
         else:
             print(exercise(options.controls))
     else:
-        print(json.dumps(audit(options.image, options.mutations), indent=2))
+        observe = audit_access if options.safety else audit
+        print(json.dumps(observe(options.image, options.mutations), indent=2))

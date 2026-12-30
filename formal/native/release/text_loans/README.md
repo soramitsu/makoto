@@ -1,6 +1,6 @@
 # Closed Text call domains
 
-The [Text fixture observer](../composition.py) independently
+The [Text fixture observer](../../package_closed.py) independently
 executes the two closed Core examples and records the concrete stack
 offsets, validator bytes and comparison operands. The [call checks](src/trace.mkt)
 bind the writer and validator signatures, verify the short-buffer branch
@@ -8,8 +8,8 @@ and compute the validator bits used by the next instruction. Makoto renders
 the Lean claims, reconstructs the stack-depth lookup, checks the initializer
 call target and computes the compact-write verdicts. It generates four
 instruction edits and checks the independent observer's three diagnostics
-and reachability witness before publishing the report. The observer runs
-Lean and leanchecker on every generated proof.
+and reachability witness before publishing the report. The [driver](../fixture_progress/check.sh)
+runs Lean and leanchecker on every generated proof.
 
 The [observation](fixture.json) comes from image
 `2b1150f4de4057b829f617219b8e24a08ff7dfcab16d70d21ad49e19c3a84e89`.
@@ -58,7 +58,7 @@ bytes at address 38488 in the linked checked image
 It uses a 131,216-byte frame. Reproducing this layout used the same Core
 (`0634f9612946ea10e07ad570ba506a08a607c50bd3a64cea68db1776d5713e59`),
 checked C from `makotoc emit-c` and the normal
-[link flags](../../norito.py) with Clang's `-mllvm -inline-threshold=160`.
+[link flags](../../linked_library/flags.txt) with Clang's `-mllvm -inline-threshold=160`.
 The default inline threshold on this host yields different frame offsets.
 
 The fixture above also needs `xxd`. It checks the exact initializer

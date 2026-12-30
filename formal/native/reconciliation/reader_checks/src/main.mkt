@@ -135,6 +135,55 @@ fn primitive_plan() -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
+// Activate the extra primitives only for this exact C emission. The
+// token reader and staged Sail library must still pass independently.
+fn nofold(model: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let hash = std::sha256::hex(&model);
+    if !equal(&hash,b"8663cfdfca7511dd98a635fe9d22a352c9ecd1a119ab4d77892419a225f39f5f") {
+        return fail(b"different control emission");
+    }
+    copy(b"{\"helpers\":[\"zZeros\",\"zHaveFP16Ext\"],\"cells\":{\"I\":1214,\"B\":509}}")
+}
+
+// Always edit the original input. In particular both goto sites change
+// in a single trial. A missing anchor cannot count as a rejected edit.
+fn edited(input: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let changed = replace_all(&input,&before,&after)?;
+    if equal(&input,&changed) { return fail(b"missing helper edit"); }
+    encode(&changed)
+}
+
+fn helper_edits(z: &[u8], fp: &[u8], implementation: &[u8], header: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let plan = primitive_plan()?;
+    let fields = array_offsets(&plan,0)?;
+    if fields.len() != 3 { return None; }
+    let edits = array_offsets(&plan,fields[2])?;
+    if edits.len() != 6 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let row = array_offsets(&plan,edits[i])?;
+        if row.len() != 3 { return None; }
+        let index = unsigned(&plan,row[0])?;
+        let before = string(&plan,row[1])?;
+        let after = string(&plan,row[2])?;
+        let value = if index == 0 { edited(&z,&before,&after)? }
+                    else if index == 1 { edited(&fp,&before,&after)? }
+                    else if index == 2 { edited(&implementation,&before,&after)? }
+                    else if index == 3 { edited(&header,&before,&after)? }
+                    else { return None; };
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        std::byte_writer::number(&mut out,index);
+        put(&mut out,b",");
+        put(&mut out,&value);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
 fn primitive_checks(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     let rows = array_offsets(&doc,0)?;
     if rows.len() != 3 || !is_value(&doc,rows[0],b"[false,[false],[false],[false],[false]]") {
@@ -312,7 +361,17 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
     if equal(&mode,b"references") { return references(); }
     if equal(&mode,b"primitive-plan") { return primitive_plan(); }
+    if equal(&mode,b"nofold") {
+        let model = read_argument(2,536870912)?;
+        return nofold(&model);
+    }
     let raw = read_argument(2,8388608)?;
+    if equal(&mode,b"helper-edits") {
+        let fp = read_argument(3,8388608)?;
+        let implementation = read_argument(4,8388608)?;
+        let header = read_argument(5,8388608)?;
+        return helper_edits(&raw,&fp,&implementation,&header);
+    }
     if equal(&mode,b"runtime") {
         let header = read_argument(3,8388608)?;
         return runtime(&raw,&header);

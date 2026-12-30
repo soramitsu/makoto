@@ -6,9 +6,13 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+
+if __name__ == "__main__" and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from core_arm import run as execute
 from core_arm import signed
@@ -424,7 +428,43 @@ def check_mutations(image, core):
                 raise ValueError("accepted " + case["label"])
 
 
+def observe_effects(mode, imagefile, corefile, names, available, out, record):
+    """Supply linked symbolic observations for Makoto's selected closed fixtures."""
+    import package_closed
+    from core_binding import encoded
+
+    image = Image(imagefile)
+    core = json.loads(Path(corefile).read_bytes())
+    selected = set(json.loads(Path(names).read_bytes()))
+    loans = set(json.loads(Path(available).read_bytes()))
+    if mode == "literals":
+        class WithCache(package_closed.PackageCalls):
+            helper_total = True
+
+        rows = run(image, core, Path(out) / "closed", loans, selected, WithCache)
+        controls = package_closed.reject_bad_loans(image, core, literals_only=True)
+        result = dict(closed=rows, controls=controls)
+    elif mode == "units":
+        result = run(image, core, Path(out) / "units", loans, selected, package_closed.PackageCalls)
+        result.append(package_closed.text_fixture(image, core, Path(out), loans, release=True))
+    else:
+        raise ValueError("unknown closed observation")
+    Path(record).write_bytes(encoded(result))
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--observe-checked"]:
+        binary, source, dest, names, record = map(Path, sys.argv[2:])
+        rows = run(Image(binary), json.loads(source.read_bytes()), dest, set(json.loads(names.read_bytes())))
+        record.write_text(json.dumps(rows, separators=(",", ":")))
+        sys.exit(0)
+    if sys.argv[1:] == ["--effect-catalog"]:
+        from package_closed import NAMES
+        json.dump(sorted(CASES | NAMES), sys.stdout)
+        sys.exit(0)
+    if sys.argv[1:2] == ["--observe-effects"]:
+        observe_effects(*sys.argv[2:])
+        sys.exit(0)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", type=Path, required=True)
     parser.add_argument("--object", type=Path, required=True)

@@ -1,7 +1,12 @@
+mod grammar;
+mod archive;
+mod inputs;
+mod receipt;
 mod machine;
 mod interpretation;
 mod projection;
 mod release;
+mod proofs;
 use std::file_args::read_argument;
 use std::file_args::path_argument;
 use std::bytes::equal;
@@ -10,9 +15,75 @@ fn file(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
     read_argument(i,67108864)
 }
 
-fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
+    if std::bytes::starts_with(&mode,b"archive-") {
+        let root = path_argument(2)?;
+        let work = path_argument(3)?;
+        let mut tail = [0u8;1];
+        let last = os_arg(4,&mut tail);
+        if last != -2 { return None; }
+        return archive::command(&mode,&root,&work);
+    }
+    if std::bytes::starts_with(&mode,b"proof-") {
+        let root = path_argument(2)?;
+        let dir = path_argument(3)?;
+        let out = path_argument(4)?;
+        let mut tail = [0u8;1];
+        let last = os_arg(5,&mut tail);
+        if last != -2 { return None; }
+        return proofs::command(&mode,&root,&dir,&out);
+    }
+    if equal(&mode,b"inputs") {
+        let mut extra = [0u8;1];
+        let more = os_arg(6,&mut extra);
+        if more != -2 { return None; }
+        let root = path_argument(2)?;
+        let tools = path_argument(3)?;
+        let total = std::decimal::argument(4,65536)?;
+        let observer = file(5)?;
+        return inputs::check(&root,&tools,total,&observer);
+    }
+    if equal(&mode,b"source-tree") {
+        let pkg = path_argument(2)?;
+        let tree = path_argument(3)?;
+        let mut extra = [0u8;1];
+        let end = os_arg(4,&mut extra);
+        if end != -2 { return None; }
+        return receipt::inventory(&pkg,&tree);
+    }
+    let source = equal(&mode,b"source");
+    let syntax = equal(&mode,b"syntax");
+    if source || syntax || equal(&mode,b"syntax-controls") {
+        let mut extra = [0u8;1];
+        let end = if source { 6usize } else { 4usize };
+        let more = os_arg(end,&mut extra);
+        if more != -2 { return None; }
+        let pattern = file(3)?;
+        let digest = std::sha256::hex(&pattern);
+        if !equal(&digest,b"943055f05cf9461647f745030fe165f3e108a813eaefb9885424e94d297a4f07") {
+            eprint_bytes(b"baseline syntax changed\n");
+            return None;
+        }
+        if source {
+            let pkg = path_argument(2)?;
+            let tree = path_argument(4)?;
+            let core = path_argument(5)?;
+            return receipt::check(&pkg,&pattern,&tree,&core);
+        }
+        let input = file(2)?;
+        let doc = std::json_order::sorted_utf8(&input)?;
+        if syntax {
+            grammar::check(&doc,&pattern)?;
+            return std::bytes::copy(b"ok");
+        }
+        return grammar::controls(&doc,&pattern);
+    }
     let raw = file(2)?;
+    if equal(&mode,b"machine-stage") {
+        let directory = path_argument(3)?;
+        return machine::stage(&raw,&directory);
+    }
     if equal(&mode,b"machine") { return machine::mutations(&raw); }
     if equal(&mode,b"translate") {
         let indices = file(3)?;

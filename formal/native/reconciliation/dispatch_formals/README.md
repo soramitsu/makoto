@@ -8,7 +8,7 @@ authenticated Arm source and the repaired Sail C translation unit.
 
 The Makoto checker keeps the declarations and actual arguments separate
 from the independent [dispatch clause](../dispatch_clauses/README.md)
-and [C table](../dispatch_c.py) readers. It reads the following inputs.
+and [C table](../dispatch_decode/README.md) readers. It reads the following inputs.
 
 * `source NAMES FILE...` parses the Sail signatures, formal patterns,
   slice assignments and calls in the named files. Each destination needs

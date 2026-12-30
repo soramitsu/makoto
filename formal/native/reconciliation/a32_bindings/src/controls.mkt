@@ -1,0 +1,77 @@
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode_ascii;
+use std::source_text::replace_first;
+
+fn emit(plan: &[u8], change: usize, doc: &[u8], pair: usize, id: usize,
+        out: &mut Writer, first: bool) -> Option<bool> uses alloc
+{
+    let side = unsigned(&plan,item(&plan,change,1))?;
+    let key = string(&plan,item(&plan,change,2))?;
+    let before = string(&plan,item(&plan,change,3))?;
+    let after = string(&plan,item(&plan,change,4))?;
+    if side > 1 || equal(&before,&after) { return None; }
+    let at = item(&doc,pair,side as usize);
+    let pos = if id == 68 { field(&doc,at,&key) } else { at };
+    let body = string(&doc,pos)?;
+    if id != 68 && key.len() != 0 && find(&body,&key,0) == body.len() { return Some(false); }
+    let changed = replace_first(&body,&before,&after)?;
+    let mutation = encode_ascii(&changed)?;
+    if !first { put(&mut out,b","); }
+    put(&mut out,b"[");
+    number(&mut out,id as u64);
+    put(&mut out,b",");
+    put_json(&mut out,&plan,item(&plan,change,0))?;
+    put(&mut out,b",");
+    number(&mut out,side);
+    put(&mut out,b",");
+    if id == 68 { put_json(&mut out,&plan,item(&plan,change,2))?; }
+    else { put(&mut out,b"null"); }
+    put(&mut out,b",");
+    put(&mut out,&mutation);
+    put(&mut out,b"]");
+    Some(true)
+}
+
+pub fn mutations(plan: &[u8], doc: &[u8]) -> Option<Vec<u8>> {
+    let changes = array_offsets(&plan,field(&plan,0,b"targets"))?;
+    let helpers = array_offsets(&plan,field(&plan,0,b"helpers"))?;
+    let targets = array_offsets(&doc,item(&doc,0,0))?;
+    let bodies = item(&doc,0,1);
+    if targets.len() != 68 || helpers.len() != 5 || changes.len() != 8 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut n = 0usize;
+    for i in 0usize..68 {
+        if i >= targets.len() { return None; }
+        for j in 0usize..8 {
+            if i >= targets.len() || j >= changes.len() { return None; }
+            let present = emit(&plan,changes[j],&doc,targets[i],i,&mut out,n == 0)?;
+            if present {
+                if n >= 351 { return None; }
+                n += 1;
+            }
+        }
+    }
+    if n != 351 { return None; }
+    for i in 0usize..5 {
+        if i >= helpers.len() { return None; }
+        let emitted = emit(&plan,helpers[i],&doc,bodies,68,&mut out,false)?;
+        if !emitted { return None; }
+    }
+    put(&mut out,b"]");
+    let raw = finish(out)?;
+    if raw.len() <= 2 { return None; }
+    Some(raw)
+}

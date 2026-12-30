@@ -68,6 +68,17 @@ trap_record() {
     printf '\001\000\000\000\000\000\000\000\000\000\000\146'
     dd if=/dev/zero bs=324 count=1 2>/dev/null
 }
+dd if=/dev/zero bs=40 count=5120 > search.expected 2>/dev/null
+{ trap_record; trap_record; cat search.expected; } > search
+test "$("$bin" verify-search search.expected search)" = '[336,672,703,704,205471]'
+for offset in 336 672 703 704 205471; do
+    cp search changed
+    printf '\003' | dd of=changed bs=1 seek=$offset conv=notrunc 2>/dev/null
+    reject verify-search search.expected changed
+done
+head -c 205471 search > changed
+reject verify-search search.expected changed
+echo 'Checked PNEXT access, every packed destination and flags, five changed bytes and truncation.'
 { trap_record; trap_record; trap_record; } > denied
 for mode in verify-predicate verify-remaining; do
     width=40

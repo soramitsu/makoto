@@ -1,0 +1,118 @@
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_fields::identifier;
+
+fn call(p: &mut Plan, key: &[u8]) -> Option<()> uses alloc {
+    if equal(&key,b"assert") || equal(&key,b"zError_Undefined") || equal(&key,b"zError_Unpredictable") {
+        return Some(());
+    }
+    let id = intern(&mut p.helpers,&key)?;
+    if id == p.counts.len() {
+        let ok = vec_try_reserve(&mut p.counts,1);
+        if !ok { return None; }
+        vec_push(&mut p.counts,0usize);
+    }
+    if id >= p.counts.len() || p.counts[id] >= 134217728 { return None; }
+    p.counts[id] += 1;
+    Some(())
+}
+
+fn walk(p: &mut Plan, d: &[u8], pos: usize, ordinal: usize, tracing: bool, depth: usize)
+    -> Option<()> uses alloc decreases depth {
+    if depth == 0 || pos >= d.len() { return None; }
+    if d[pos] != 91 { return Some(()); }
+    let nodes = array_offsets(&d,pos)?;
+    if nodes.len() == 0 { return Some(()); }
+    let first = nodes[0];
+    if first >= d.len() { return None; }
+    if d[first] == 34 {
+        let op = string(&d,first)?;
+        if equal(&op,b"read") || equal(&op,b"write") {
+            let slot = if equal(&op,b"read") { 2usize } else { 1usize };
+            if slot >= nodes.len() { return None; }
+            let path = string(&d,nodes[slot])?;
+            let end = find(&path,b".",0);
+            if end == 0 || end > path.len() { return None; }
+            let id = intern(&mut p.globals,&path[0..end])?;
+            let ok = vec_try_reserve(&mut p.sites,1);
+            if !ok { return None; }
+            vec_push(&mut p.sites,[id,ordinal]);
+        } else if tracing && equal(&op,b"call") {
+            if nodes.len() < 3 { return None; }
+            let key = string(&d,nodes[2])?;
+            call(&mut p,&key)?;
+        }
+    }
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        walk(&mut p,&d,nodes[i],ordinal,tracing,depth-1)?;
+    }
+    Some(())
+}
+
+pub fn plan(rows: &[u8], tracing: bool) -> Option<Plan> {
+    let mut p = Plan { globals:pool(),sites:vec_new(),helpers:pool(),counts:vec_new(),symbols:vec_new() };
+    let offsets = array_offsets(&rows,0)?;
+    let mut out = writer();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let key = string(&rows,item(&rows,offsets[i],0))?;
+        let name = identifier(&key,0)?;
+        if name.start != 0 || name.end != key.len() || key.len() < 2 || key[0] != 122 { return None; }
+        if i > 0 { put(&mut out,b" "); }
+        put(&mut out,&key);
+        walk(&mut p,&rows,item(&rows,offsets[i],2),i,tracing,128)?;
+    }
+    let n = size(&p.helpers);
+    for i in 0usize..n {
+        let key = entry(&p.helpers,i)?;
+        put(&mut out,b" ");
+        put(&mut out,&key);
+    }
+    let symbol_list = finish(out)?;
+    if symbol_list.len() == 0 { return None; }
+    p.symbols = symbol_list;
+    Some(p)
+}
+
+pub fn instrument(p: &mut Plan, body: &[u8], target: &[u8]) -> Option<Vec<u8>> {
+    if body.len() == 0 { return None; }
+    let mut at = 0usize;
+    let mut start = 0usize;
+    let mut seen = false;
+    let mut out = writer();
+    while at < body.len()
+        decreases body.len()-at
+    {
+        let tok = match identifier(&body,at) { Some(v) => v, None => { break; }, };
+        if tok.start < at || tok.start >= tok.end || tok.end > body.len() { return None; }
+        at = tok.end;
+        if at >= body.len() || body[at] != 40 || body[tok.start] != 122 { continue; }
+        if equal(&body[tok.start..at],&target) {
+            if seen { return None; }
+            seen = true;
+        } else {
+            let id = match locate(&p.helpers,&body[tok.start..at]) { Some(v) => v, None => { continue; }, };
+            if id >= p.counts.len() || p.counts[id] == 0 { return None; }
+            p.counts[id] -= 1;
+        }
+        if start > tok.start { return None; }
+        put(&mut out,&body[start..tok.start]);
+        put(&mut out,b"trace_");
+        start = tok.start;
+    }
+    if !seen || start > body.len() { return None; }
+    put(&mut out,&body[start..body.len()]);
+    finish(out)
+}

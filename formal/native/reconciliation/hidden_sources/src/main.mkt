@@ -1,0 +1,134 @@
+mod receipt;
+mod trace;
+mod trials;
+mod partition;
+mod support;
+mod selection;
+mod decoders;
+mod catalog;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+
+fn run() -> Option<Vec<u8>> uses env,fs,io,alloc {
+    let mode = path_argument(1)?;
+    let file = path_argument(2)?;
+    let raw = match std::file_snapshot::read(&file,180000000) { Ok(b) => b, Err(_) => { return None; }, };
+    if equal(&mode,b"decoder") {
+        if raw.len() > 3145728 { return None; }
+        let hash = std::sha256::hex(&raw);
+        if !equal(&hash,b"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8") { return None; }
+        return Some(raw);
+    }
+    if equal(&mode,b"dispatch") {
+        let out = path_argument(3)?;
+        let hash = std::sha256::hex(&raw);
+        if !equal(&hash,b"9cd411411343024440ed90e7a68ca8340e38518b82bdff254d0ce19a6347f335") { return None; }
+        match std::fs::write_new(&out,&raw) { Ok(_) => {}, Err(_) => { return None; }, }
+        return std::bytes::concat(&hash,b"\n");
+    }
+    if equal(&mode,b"column") {
+        let col = std::decimal::argument(3,3)? as usize;
+        let fields = std::json_value::array_offsets(&raw,0)?;
+        if fields.len() != 4 || col >= fields.len() { return None; }
+        return std::json_value::encoded(&raw,fields[col]);
+    }
+    if equal(&mode,b"record") {
+        let image = read_argument(3,1048576)?;
+        let registers = read_argument(4,1048576)?;
+        let graph = read_argument(5,2097152)?;
+        return receipt::record(&raw,&image,&registers,&graph);
+    }
+    if equal(&mode,b"summary") { return receipt::summary(&raw); }
+    if equal(&mode,b"support") {
+        if raw.len() > 3000000 { return None; }
+        return std::json_text::compact(&raw);
+    }
+    if equal(&mode,b"archived") {
+        let registers = read_argument(3,1048576)?;
+        let graph = read_argument(4,2097152)?;
+        return receipt::sites(&raw,&registers,&graph);
+    }
+    if equal(&mode,b"compare") {
+        let fresh = read_argument(3,4194304)?;
+        let ordinary = read_argument(4,4194304)?;
+        let gated = read_argument(5,4194304)?;
+        if !receipt::compare(&raw,&fresh,&ordinary,&gated) { return None; }
+        return std::bytes::copy(b"ok");
+    }
+    if equal(&mode,b"sites") {
+        let dir = path_argument(3)?;
+        return trace::sites(&raw,&dir);
+    }
+    if equal(&mode,b"fragment") {
+        let block = read_argument(3,8000000)?;
+        return trace::fragment(&raw,&block);
+    }
+    if equal(&mode,b"image") && trace::recognized(&raw,false) { return Some(raw); }
+    if equal(&mode,b"live-image") && trace::recognized(&raw,true) { return Some(raw); }
+    if equal(&mode,b"object") && raw.len() <= 80000000 {
+        let digest = std::sha256::hex(&raw);
+        if equal(&digest,b"3ce897f413404b580ddac980f4cca91d20a02844a4e4c1e732bcde0dccd21f1f") { return Some(raw); }
+        return None;
+    }
+    if equal(&mode,b"index") { return catalog::index(&raw); }
+    if equal(&mode,b"references") { return catalog::references(&raw); }
+    if equal(&mode,b"observations") { let digest = std::sha256::hex(&raw);
+        return catalog::observations(!equal(&digest,b"44b10531cb18ebbaebf8ac63f1b7a2f73950e693aeef874f216e759f31463d6e")); }
+    if equal(&mode,b"projection") { return decoders::project(&raw,true); }
+    if equal(&mode,b"group") { return decoders::project(&raw,false); }
+    if equal(&mode,b"guard") { return decoders::guard(&raw,1); }
+    if equal(&mode,b"tests") || equal(&mode,b"labels") {
+        let fields = std::json_value::array_offsets(&raw,0)?;
+        if fields.len() != 2 { return None; }
+        let col = if equal(&mode,b"tests") { 1usize } else { 0usize };
+        return std::json_value::encoded(&raw,fields[col]);
+    }
+    if equal(&mode,b"scope") || equal(&mode,b"partition") {
+        let labels = read_argument(3,1048576)?;
+        let values = read_argument(4,1048576)?;
+        let sites = read_argument(5,1048576)?;
+        let sail = if equal(&mode,b"scope") { read_argument(6,4194304)? } else { std::bytes::copy(b"")? };
+        if equal(&mode,b"scope") && sail.len() == 0 { return None; }
+        return selection::closure(&raw,&labels,&values,&sail,&sites);
+    }
+    if equal(&mode,b"inventory") {
+        let narrow = read_argument(3,1048576)?;
+        let broad = read_argument(4,1048576)?;
+        return support::inventory(&raw,&narrow,&broad);
+    }
+    if equal(&mode,b"report") {
+        let net = read_argument(3,16777216)?;
+        let narrow = read_argument(4,1048576)?;
+        let broad = read_argument(5,1048576)?;
+        let graph = read_argument(6,8388608)?;
+        let sites = read_argument(7,1048576)?;
+        return support::report(&raw,&net,&narrow,&broad,&graph,&sites);
+    }
+    if equal(&mode,b"registers") || equal(&mode,b"graph") {
+        return support::columns(&raw,equal(&mode,b"graph"));
+    }
+    if equal(&mode,b"selector") { return partition::selector(&raw); }
+    if equal(&mode,b"edges") {
+        let graph = read_argument(3,8388608)?;
+        let labels = read_argument(4,1048576)?;
+        let answers = read_argument(5,1048576)?;
+        let modes = read_argument(6,4096)?;
+        return partition::edges(&raw,&graph,&labels,&answers,&modes);
+    }
+    if equal(&mode,b"trial") {
+        let plan = read_argument(3,4096)?;
+        let trial = std::decimal::argument(4,4)?;
+        return trials::packet(&raw,&plan,trial as usize);
+    }
+    if equal(&mode,b"live-report") { return trials::summary(&raw); }
+    if equal(&mode,b"live-model") && trials::model(&raw) { return std::bytes::copy(b"ok"); }
+    None
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid generated C source or graph projection\n"); 1 },
+    }
+}

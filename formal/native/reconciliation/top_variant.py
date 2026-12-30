@@ -7,13 +7,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 import top_control as original
-import top_classes
-import top_native
 import top_variant_reader as live
-from decode_syntax import require
+from decode_syntax import flatten, require
 from top_control import ABI, PREDICATES, PROCS, ControlReader, checked, digest, source, write_json
 
 MODULES = original.depth_plan()["modules"]
@@ -25,6 +24,85 @@ ARITH = "c5c8cfc42b8c0fd139671a5b3a160f438c156ed84b4bb08b65b0708870f23a30"
 DEPTH = "b8b7a417fd62196130b7885d390c21ef73906a381e605f5b764cd04cac78d4a9"
 TRACE = "6d2134c6a027b078b74ab826be05755e624191f09041a58ee8feed86cc360f7d"
 WIDTH_TRACE = "8286a839b43800b14281f0ac2bd4c090d6f60f0e329904ba46488287cdfcca10"
+
+
+ROOT = HERE if (HERE/"core_binding.py").is_file() else HERE.parent
+sys.path.insert(0, str(ROOT))
+from core_binding import encoded, run_checker
+sys.path.pop(0)
+CLASSES = "reconciliation/exception_classes"
+
+
+def class_program(body, name):
+    """Project the classifier using the wrapper reader's statement syntax."""
+    first, tail = body.split("  struct ztuple_z8z5izCz0z5bv1z9 ", 1)
+    rd = ControlReader(first, True)
+    head = rd.c_head()
+    rd.take("{")
+    require(rd.peek() == "__label__" and not rd.c_stmt(), "function labels")
+    prefix = []
+    while rd.peek() != "{":
+        prefix.extend(rd.c_stmt())
+    code = flatten(rd.block())
+    try:
+        ec = prefix[-2][1][2][0][1]
+    except (IndexError, TypeError) as ex:
+        raise ValueError("EC register") from ex
+    blocks = []
+    while rd.peek() == "{":
+        env = {ec:("sail_int",("x",)), "zPSTATE.zEL":("uint64_t",("currentEL",))}
+        if name == live.IL[1]:
+            env.update({"ztarget_el":("uint64_t",("targetEL",)), "zfrom_32":("bool",("from32",))})
+        else:
+            env["zEL2"] = ("uint64_t", live.lit(2))
+        expressions, _ = live.evaluate(flatten(rd.block()), env, ec)
+        blocks.append(expressions)
+    require(rd.peek() == "<end>", "unexpected adjustment")
+    return [head, prefix, code, blocks, tail]
+
+
+def failure_program(text):
+    rd = ControlReader(text, True)
+    head = rd.c_head()
+    code = flatten(rd.block())
+    require(rd.peek() == "<end>", "Unreachable always fails")
+    return [head, code]
+
+
+def class_tags(base, code, unreachable):
+    return json.loads(run_checker(CLASSES, ["tags"],
+                      [base.encode(), code, encoded(failure_program(unreachable))]))
+
+
+def classify(name, tags, body, emitted):
+    size = "64" if name == live.IL[1] else "32"
+    text = encoded(class_program(body, name)) if emitted else body.encode()
+    return json.loads(run_checker(CLASSES, ["c" if emitted else "sail", size], [encoded(tags), text]))
+
+
+def classifiers(helpers, emitted, tags):
+    return {name:{"sail":classify(name, tags[0], helpers[name[1:]], False),
+                  "c":classify(name, tags[1], emitted[name], True)} for name in live.IL}
+
+
+def class_controls(bodies, data, tags):
+    edits = run_checker(CLASSES, ["edits"], [bodies[name].encode() for name in live.IL])
+    results = {}
+    for title, name, changed in json.loads(edits):
+        try:
+            result = classify(name, tags, changed, True)
+        except ValueError as exc:
+            results[title] = {"symbol": name, "reader_rejection": str(exc)}
+        else:
+            require(result != data[name]["c"], "undetected class mutation " + title)
+            results[title] = {"symbol": name, "changed_control_or_data": True}
+    return results
+
+
+def copy_classes(out):
+    shutil.copyfile(ROOT/"core_binding.py", out/"core_binding.py")
+    shutil.copytree(ROOT/CLASSES/"src", out/CLASSES/"src")
+    shutil.copyfile(ROOT/CLASSES/"Kamotsu.toml", out/CLASSES/"Kamotsu.toml")
 
 
 def scalar(t):
@@ -56,7 +134,7 @@ def render(arithmetic, sail, emitted, classes):
              f"  bounds := {scalar(arithmetic['bounds'])}", f"  high := {scalar(high)}",
              f"  low := {scalar(low)}", f"  il32 := {scalar(arithmetic['il32'])}",
              f"  il64 := {scalar(arithmetic['il64'])}", f"  legal := {scalar(arithmetic['legal'])}"]
-    lines += top_classes.lean(classes, scalar)
+    lines.append(run_checker(CLASSES, ["lean"], [encoded(classes)]).decode())
     # Give the independent extractions disjoint declaration names. The
     # comparison uses definitional equality in the kernel.
     for title, scope, program in (("freshSail", "SourceVersion", sail),
@@ -239,7 +317,7 @@ def controls(c, more, arithmetic, trees, classes, tags):
                                      "exposed freshSail .instruction := by rfl\n")
         results[label] = record
     require(len(bad) == 2, "missing semantic controls")
-    results.update(top_classes.controls(more, classes, tags[1], replace_one))
+    results.update(class_controls(more, classes, tags[1]))
     return results, bad
 
 
@@ -248,8 +326,8 @@ def probes(code, index, signatures, runtime, gmp, clang, out):
     with tempfile.TemporaryDirectory(prefix="live-width-") as directory:
         work = Path(directory)
         model = work / "top_model.c"
-        instrumentation = top_native.render(code, index, signatures, model, repaired=True)
-        for filename, pin in top_native.NEW_RUNTIME.items():
+        instrumentation = original.render_probe(code, index, signatures, model, repaired=True)
+        for filename, pin in original.NEW_RUNTIME.items():
             (work / filename).write_bytes(checked(runtime / filename, pin))
         header = replace_one((HERE / "top_probe.h").read_text(), r"int main\(void\)",
                              "static int wrapper_probe(void)")
@@ -271,7 +349,7 @@ def probes(code, index, signatures, runtime, gmp, clang, out):
             (out/filename).write_bytes(data.stdout)
         require(digest((out/"native.txt").read_bytes()) == TRACE, "wrapper observations changed")
         require(digest((out/"live.txt").read_bytes()) == WIDTH_TRACE, "helper observations changed")
-        return {"callbacks": len(instrumentation["declarations"]), "runtime": top_native.NEW_RUNTIME,
+        return {"callbacks": len(instrumentation["declarations"]), "runtime": original.NEW_RUNTIME,
                 "instrumented": digest(model.read_bytes()), "wrapper_trace": TRACE,
                 "width_trace": digest((out/"live.txt").read_bytes()),
                 "compiler": subprocess.check_output([str(clang), "--version"], text=True).splitlines()[0]}
@@ -339,12 +417,12 @@ CLAIMS = [
 
 def kernel(lean, out, bad):
     """Rebuild all imports from text and check proof terms and negative controls."""
-    probe, names = top_native.witnesses((out/"native.txt").read_text(), repaired=True)
+    probe, names = original.probe_witnesses((out/"native.txt").read_text(), repaired=True)
     require(probe.count("inspect corrected ") == len(names) == 11, "missing scripted probes")
     probe = probe.replace("import TopDepth", "import TopVariant").replace(
         "inspect corrected ", "inspect patched ")
     (out/"VariantProbe.lean").write_text(probe)
-    bad["BadPayload"] = top_native.wrong_payload(probe)
+    bad["BadPayload"] = original.wrong_payload(probe)
     live_probe, live_names = witnesses((out/"live.txt").read_text())
     (out/"LiveProbe.lean").write_text(live_probe)
     modules = [*MODULES, "TopDepth", "RuntimeWidth", "RuntimeClasses", "RuntimeEmission",
@@ -354,7 +432,8 @@ def kernel(lean, out, bad):
         "import VariantProbe\nimport LiveProbe\n"
         + "".join("#print axioms " + name + "\n" for name in claims))
     flags = ["lean", "-j1", "-s262144", "-M3000", "-DwarningAsError=true"]
-    env = dict(os.environ, LEAN_PATH=str(out), LEAN_NUM_THREADS="1")
+    env = dict(os.environ, LEAN_PATH=str(out), LEAN_NUM_THREADS="1",
+               PATH=str(lean)+os.pathsep+os.environ["PATH"])
     checks = []
 
     def execute(cmd, negative=False):
@@ -396,9 +475,10 @@ def prepare(reference, out):
         (out/filename).write_bytes(checked(reference/filename, pin))
     (out/"TopDepth.lean").write_bytes(checked(HERE/"TopDepth.lean", DEPTH))
     (out/"sail-runtime-reads.patch").write_bytes(checked(HERE/"sail-runtime-reads.patch", PATCH))
-    for name in ("TopVariant.lean", "RuntimeWidth.lean", "RuntimeClasses.lean", "top_classes.py",
+    original.copy_probes(out)
+    for name in ("TopVariant.lean", "RuntimeWidth.lean", "RuntimeClasses.lean",
                  "decode_syntax.py", "top_reader.py",
-                 "top_lower.py", "top_control.py", "top_depth.json", "top_native.py", "top_probe.h",
+                 "top_lower.py", "top_control.py", "top_depth.json", "top_probe.h",
                  "top_variant.py", "top_variant_reader.py", "top_variant_probe.h"):
         shutil.copyfile(HERE/name, out/name)
 
@@ -412,14 +492,15 @@ def main():
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     prepare(args.reference, out)
+    copy_classes(out)
     s, source_helpers, prelude = source_inputs(args.arm, args.runtime)
     code = checked(args.model, FIXED)
     index = original.c_index(code)
     c, more, signatures = c_inputs(code, index, prelude)
     arithmetic, trees, stats = recover(s, c, more)
     base = checked(args.arm/"src"/"v8_base.sail", original.SOURCES["v8_base.sail"]).decode()
-    tags = top_classes.declarations(base, code, code[index["zUnreachable"]].decode())
-    classes = top_classes.recover(source_helpers, more, tags)
+    tags = class_tags(base, code, code[index["zUnreachable"]].decode())
+    classes = classifiers(source_helpers, more, tags)
     storage = scratch(code, c, more)
     inputs = {"sail": {**s, **source_helpers}, "c": {**{"z" + k: v for k, v in c.items()}, **more}}
     slices = {}

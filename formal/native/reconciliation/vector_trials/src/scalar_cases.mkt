@@ -1,0 +1,284 @@
+// Reproduce the independent scalar corpus in its original draw order.
+// The first two words of each record give the row count and shape.
+// Tags 0..7 name one empty column, 8 is ordinary, 9 is oversized,
+// 10 and 11 continue a chain with the previous machine's ledger.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::repeat;
+use std::little_endian::load64;
+use std::little_endian::store64;
+use std::little_endian::store32;
+
+struct Stream {
+    state: [u32;624],
+    pos: [usize;1],
+}
+
+const MAX: u64 = u64::MAX;
+const ZERO: [u128;7] = [0;7];
+const PAYMENT: [u64;8] = [1,10,10,0,1,1,10,11];
+const FEE: [u64;8] = [0,30,20,10,0,0,0,4];
+
+fn sample(rng: &mut Stream, n: u64) -> Option<u64> {
+    std::mt19937::below64(&mut rng.state,&mut rng.pos,n)
+}
+
+fn word(rng: &mut Stream) -> Option<u64> {
+    std::mt19937::next64(&mut rng.state,&mut rng.pos)
+}
+
+fn pick(rng: &mut Stream) -> Option<u64> {
+    let extra = word(&mut rng)?;
+    let values = [0u64,1,MAX,MAX-1,extra];
+    let value_i = sample(&mut rng,5)?;
+    let i = value_i as usize;
+    if i >= 5 { return None; }
+    Some(values[i])
+}
+
+fn good(rng: &mut Stream, kind: u64) -> Option<[u64;8]> {
+    let credit = pick(&mut rng)?;
+    if kind != 0 {
+        let amount = pick(&mut rng)?;
+        let n = if amount == 0 { 1u64 } else { amount };
+        let flags = sample(&mut rng,16)?;
+        return Some([1,credit,credit,0,n,n,credit,11 | (flags <<% 4)]);
+    }
+    // randint includes its upper endpoint, even when that is 2^64-1.
+    let bounded = if credit == 0 {
+        let value = std::mt19937::below_power_of_two(&mut rng.state,&mut rng.pos,64)?;
+        if value > (MAX as u128) { return None; }
+        value as u64
+    } else { sample(&mut rng,MAX-credit+1)? };
+    let waivers = [0u64,MAX-credit,bounded];
+    let value_at = sample(&mut rng,3)?;
+    let at = value_at as usize;
+    if at >= 3 { return None; }
+    let waiver = waivers[at];
+    if waiver > MAX-credit { return None; }
+    let count = pick(&mut rng)?;
+    let fee = pick(&mut rng)?;
+    let flags = sample(&mut rng,32)?;
+    Some([0,credit+waiver,credit,waiver,0,count,fee,4 | (flags <<% 3)])
+}
+
+fn store(rows: &mut [u8], i: usize, row: &[u64;8]) -> Option<()> {
+    if i >= 65535 || row[0] > 255 || row[7] > 255 { return None; }
+    let start = 50*i;
+    if start+50 > rows.len() { return None; }
+    rows[start] = row[0] as u8;
+    for j in 1usize..7usize {
+        let saved = store64(&mut rows,start+1+(j-1)*8,row[j]);
+        if !saved { return None; }
+    }
+    rows[start+49] = row[7] as u8;
+    Some(())
+}
+
+fn wide(hi: u64, lo: u64) -> u128 {
+    ((hi as u128) << 64) | (lo as u128)
+}
+
+fn totals(words: &[u64;12]) -> [u128;7] {
+    [words[0] as u128,wide(words[1],words[2]),wide(words[3],words[4]),wide(words[5],words[6]),
+     words[7] as u128,wide(words[8],words[9]),wide(words[10],words[11])]
+}
+
+fn emit(out: &mut Writer, initial: &[u128;7], rows: &[u8], tag: u32) -> Option<ledger::Reply> uses alloc {
+    if rows.len() > 3276750 || rows.len()%50 != 0 || tag > 11 { return None; }
+    let answer = ledger::run(&rows,&initial,tag < 8 || tag == 9)?;
+    let ledger = ledger::publish(&initial)?;
+    let mut header = [0u8;8];
+    let length = store32(&mut header,0,(rows.len()/50) as u32);
+    let shape = store32(&mut header,4,tag);
+    if !length || !shape { return None; }
+    put(&mut out,&header);
+    put(&mut out,&ledger);
+    put(&mut out,&rows);
+    if answer.accepted > 65535 { return None; }
+    let count = store32(&mut header,0,answer.accepted as u32);
+    let code = store32(&mut header,4,answer.code);
+    if !count || !code { return None; }
+    put(&mut out,&header);
+    put(&mut out,&answer.ledger);
+    Some(answer)
+}
+
+fn random_rows(out: &mut Writer, rng: &mut Stream) -> Option<()> uses alloc {
+    let zero = ZERO;
+    emit(&mut out,&zero,b"",8)?;
+    emit(&mut out,&zero,b"",9)?;
+    for i in 0usize..8usize {
+        let row = good(&mut rng,0)?;
+        let mut data = [0u8;50];
+        store(&mut data,0,&row)?;
+        emit(&mut out,&zero,&data,i as u32)?;
+    }
+    for case in 0usize..500usize {
+        let mut opening = [0u64;12];
+        for j in 0usize..12usize {
+            opening[j] = if case%2 == 0 { word(&mut rng)? } else { pick(&mut rng)? };
+        }
+        let size = sample(&mut rng,6)?;
+        if size >= 6 { return None; }
+        let n = (size as usize)+1;
+        let mut rows = [0u8;300];
+        for i in 0usize..n {
+            let kind = sample(&mut rng,2)?;
+            let row = good(&mut rng,kind)?;
+            store(&mut rows,i,&row)?;
+        }
+        if case%3 != 0 {
+            let value_index = sample(&mut rng,n as u64)?;
+            let index = value_index as usize;
+            let value_col = sample(&mut rng,8)?;
+            let col = value_col as usize;
+            if index >= 6 || col >= 8 { return None; }
+            let start = index*50;
+            if col == 0 || col == 7 {
+                let value = sample(&mut rng,256)?;
+                if value > 255 { return None; }
+                let offset = if col == 0 { 0usize } else { 49usize };
+                rows[start+offset] = value as u8;
+            } else {
+                let value = pick(&mut rng)?;
+                let saved = store64(&mut rows,start+1+(col-1)*8,value);
+                if !saved { return None; }
+            }
+        }
+        let initial = totals(&opening);
+        if n > 6 { return None; }
+        emit(&mut out,&initial,&rows[0..n*50],8)?;
+    }
+    Some(())
+}
+
+fn bad(i: usize) -> [u64;8] {
+    if i == 0 { return [0,0,1,MAX,0,0,0,4]; }
+    if i == 1 { return [0,0,0,0,1,0,0,4]; }
+    if i == 2 { return [1,0,0,0,0,0,0,11]; }
+    return [2,0,0,0,0,0,0,0];
+}
+
+fn boundaries(out: &mut Writer, rng: &mut Stream) -> Option<()> uses alloc {
+    let counter = MAX-65535;
+    let high = MAX-131072;
+    let initial = [counter,high,MAX,high,MAX,high,MAX,counter,counter,MAX,counter,MAX];
+    let ordinary = totals(&initial);
+    let mut tight = initial;
+    tight[1] = MAX-131071;
+    let limited = totals(&tight);
+    let sizes = [1023usize,1024,1025,65535];
+    let changes = [0usize,95,96,256];
+    for s in 0usize..4usize {
+        let n = sizes[s];
+        if n > 65535 { return None; }
+        let mut rows = repeat(0,n*50)?;
+        for j in 0usize..4usize {
+            let limit = changes[j];
+            for i in 0usize..n {
+                let cut = if i < limit { i } else { limit };
+                let row = good(&mut rng,(cut%2) as u64)?;
+                store(&mut rows,i,&row)?;
+            }
+            emit(&mut out,&ordinary,&rows,8)?;
+            if n == 1024 {
+                let positions = [0usize,256,1023];
+                for p in 0usize..3usize {
+                    for k in 0usize..4usize {
+                        let mut edited = std::bytes::copy(&rows)?;
+                        let invalid = bad(k);
+                        store(&mut edited,positions[p],&invalid)?;
+                        emit(&mut out,&ordinary,&edited,8)?;
+                        emit(&mut out,&limited,&edited,8)?;
+                    }
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn part(kind: usize) -> Option<Vec<u8>> uses alloc {
+    let n = if kind == 0 { 0usize } else if kind == 3 { 1024usize } else if kind == 4 { 2usize }
+        else if kind == 5 || kind == 7 { 3usize } else if kind == 6 { 514usize } else { 1usize };
+    if n > 1024 { return None; }
+    let mut rows = repeat(0,50*n)?;
+    for i in 0usize..n {
+        let row = if kind == 5 && i == 1 { [1u64,10,10,0,1,1,11,11] }
+            else if kind == 1 || ((kind == 3 || kind == 4) && i%2 == 1) ||
+                    ((kind == 5 || kind == 7) && i == 0) { FEE } else { PAYMENT };
+        store(&mut rows,i,&row)?;
+    }
+    Some(rows)
+}
+
+fn chain(out: &mut Writer, opening: &[u128;7], chunks: &[usize], stop: u32) -> Option<()> uses alloc {
+    let mut all = writer();
+    let mut initial = [0u128;7];
+    for j in 0usize..7usize { initial[j] = opening[j]; }
+    let mut count = 0usize;
+    for i in 0usize..chunks.len() {
+        if i >= chunks.len() { return None; }
+        let rows = part(chunks[i])?;
+        let last = i+1 == chunks.len();
+        let tag = if i == 0 { 8u32 } else if last { 11u32 } else { 10u32 };
+        let reply = emit(&mut out,&initial,&rows,tag)?;
+        put(&mut all,&rows);
+        let expected = if last { stop } else { 0u32 };
+        if reply.code != expected || count > 65535 || reply.accepted > 65535 { return None; }
+        count += reply.accepted;
+        if last {
+            let flat = std::byte_writer::take(&mut all)?;
+            let whole = ledger::run(&flat,&opening,false)?;
+            if whole.code != stop || count != whole.accepted || whole.ledger != reply.ledger { return None; }
+        }
+        let mut words = [0u64;12];
+        for j in 0usize..12usize { words[j] = load64(&reply.ledger,8*j); }
+        initial = totals(&words);
+    }
+    Some(())
+}
+
+pub fn cases(count: usize) -> Option<Vec<u8>> {
+    if count != 622 && count != 635 { return None; }
+    let mut stream = Stream { state:[0u32;624], pos:[0usize;1] };
+    std::mt19937::seed(&mut stream.state,1925721);
+    let mut out = writer();
+    random_rows(&mut out,&mut stream)?;
+    boundaries(&mut out,&mut stream)?;
+    if count == 635 {
+        let counter = [0u128,0,0,0,(MAX-1025) as u128,0,0];
+        let carry = [0u128,0,0,0,0,0,wide(MAX,MAX-20)];
+        let zero = ZERO;
+        let ordinary = [0usize,1,3,2,0];
+        chain(&mut out,&zero,&ordinary,0)?;
+        let mismatch = [3usize,4,5];
+        chain(&mut out,&zero,&mismatch,3)?;
+        let depleted = [2usize,3,6];
+        chain(&mut out,&counter,&depleted,4)?;
+        let overflow = [2usize,7];
+        chain(&mut out,&carry,&overflow,5)?;
+    }
+    let data = finish(out)?;
+    if data.len() < 622*208 { return None; }
+    Some(data)
+}
+
+pub fn mutation_inputs(edit: usize) -> Option<Vec<u8>> {
+    if edit >= 6 { return None; }
+    let mut out = writer();
+    let zero = ZERO;
+    if edit == 0 || edit == 5 { emit(&mut out,&zero,b"",9)?; }
+    else {
+        let mut rows = [0u8;50];
+        let tested = [1u64,2,2,0,7,7,2,11];
+        store(&mut rows,0,&tested)?;
+        emit(&mut out,&zero,&rows,8)?;
+    }
+    let data = finish(out)?;
+    if data.len() < 208 || data.len() > 258 { return None; }
+    Some(data)
+}

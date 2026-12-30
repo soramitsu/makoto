@@ -1,13 +1,13 @@
 # Caller pieces from the recorded Sail stream
 
 Use Kamotsu built from this checkout. The portable fixture needs only
-the compiler and shell utilities. The second command runs the host
-archive controls in the [vector audit environment](../grouped-arm64.md).
+the compiler and shell utilities. The second command uses jq and runs
+the [native archive controls](../step_archive).
 
 ```sh
 d=formal/native/reconciliation
 sh "$d/entry_pieces/test.sh"
-"$py" -OB "$d/step_replay.py" --controls
+sh "$d/step_replay.sh" --controls
 ```
 
 Set `MAKOTO_TEST_STEP_RUN` to the frozen recording to include the 96

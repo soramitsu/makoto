@@ -1,9 +1,9 @@
 # AdvSIMD and scalar floating point from reset
 
-[The trial](concrete_vector.py) links the same observer as the
+[The trial](vector_replay/README.md) links the same observer as the
 [scalar conversion trial](integrated-float-trials.md) against each
 complete generated object. Both include the two runtime repairs. The
-second also includes the [provisional constraint policy](integrated_policy.py).
+second also includes the [provisional constraint policy](constraint_guards/README.md).
 Each program runs in a new process from `model_init` and `z__InitSystem`.
 Only the program words are loaded directly. MOVZ, MOVK, FMOV and MSR
 establish the inputs through `zstep_model`.
@@ -18,7 +18,7 @@ are identical in both models.
 Run from the repository root with a Kamotsu built from this checkout.
 The [trial generator](simd_trials/src/main.mkt) emits the setup instructions,
 exception states, all 111 words of each snapshot and the observer sources.
-The [driver](concrete_vector.py) supplies the authenticated selector
+The [host](integrated_float_trials.py) supplies the authenticated selector
 table and captured registers to the [extension reader](vector_extra/README.md).
 That reader checks hardware admission and generates the additional
 requests for instructions missing on the reference CPU. The
@@ -33,15 +33,16 @@ sh "$d/simd_trials/test.sh"
 sh "$d/vector_extra/test.sh"
 sh "$d/vector_selectors/test.sh"
 sh "$d/vector_elements/test.sh"
+sh "$d/vector_replay/test.sh"
 q=target/services-02
 packet="$q/qualification-sail-20261221"
 arm="$q/qualification-dispatch-20261221/arm64"
 root="$q/qualification-concrete-20261222"
-python3.12 -OBS "$d/concrete_vector.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/integrated_float_trials.py" --run-vectors --packet "$packet" --arm "$arm" \
   --archive "$root/vector"
-python3.12 -OBS "$d/concrete_vector.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/integrated_float_trials.py" --run-vectors --packet "$packet" --arm "$arm" \
   --vector "$root/vector" --archive "$root/vector-bits"
-python3.12 -OBS "$d/concrete_vector.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/integrated_float_trials.py" --run-vectors --packet "$packet" --arm "$arm" \
   --vector "$root/vector" --bits "$root/vector-bits" --archive "$root/vector-decode"
 ```
 
@@ -62,13 +63,13 @@ processor can implement additional optional instructions.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/concrete_vector.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/integrated_float_trials.py" --run-vectors --packet "$packet" --arm "$arm" \
   --build "$q/armv9-integrated-20261222" \
   --policy-build "$q/armv9-policy-20261222" --gmp /opt/homebrew/opt/gmp \
   --lean-bin "$leanbin" --out "$work/vector"
-python3.12 -OBS "$d/concrete_vector.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/integrated_float_trials.py" --run-vectors --packet "$packet" --arm "$arm" \
   --vector "$work/vector" --lean-bin "$leanbin" --out "$work/vector-bits"
-python3.12 -OBS "$d/concrete_vector.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/integrated_float_trials.py" --run-vectors --packet "$packet" --arm "$arm" \
   --vector "$work/vector" --bits "$work/vector-bits" \
   --lean-bin "$leanbin" --out "$work/vector-decode"
 ```

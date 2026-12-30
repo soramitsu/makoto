@@ -1,0 +1,68 @@
+use std::bytes::concat;
+use std::bytes::find;
+use std::source_text::replace_unique;
+use std::source_text::section;
+
+pub fn instrument(source: &[u8]) -> Option<Vec<u8>> {
+    let reads = replace_unique(&source,b"uint64_t read_mem(uint64_t address)",
+        b"static uint64_t observed_read_mem(uint64_t address)")?;
+    let stores = replace_unique(&reads,b"void write_mem(uint64_t address, uint64_t byte)",
+        b"static void observed_write_mem(uint64_t address, uint64_t byte)")?;
+    let result_bytes = concat(&stores,b"\nextern void observe_byte(uint64_t, uint64_t, bool);\nuint64_t read_mem(uint64_t address) {\n  uint64_t result = observed_read_mem(address);\n  observe_byte(address, result, false);\n  return result;\n}\nvoid write_mem(uint64_t address, uint64_t byte) {\n  observed_write_mem(address, byte);\n  observe_byte(address, byte, true);\n}\n")?;
+    if result_bytes.len() == 0 { return None; }
+    Some(result_bytes)
+}
+
+// Take the declaration directly from the model. Reject a second definition,
+// a nested block, and a declaration split across lines.
+pub fn kind(model: &[u8]) -> Option<Vec<u8>> {
+    let prefix = b"enum zBranchType { ";
+    let start = find(&model,&prefix,0);
+    if start >= model.len() || (start != 0 && model[start-1] != 10) ||
+        prefix.len() > model.len()-start || find(&model,&prefix,start+1) != model.len() { return None; }
+    let body = start+prefix.len();
+    let stop = find(&model,b" };",body);
+    if stop <= body || stop > model.len() || model.len()-stop < 3 { return None; }
+    if find(&model,b"{",body) < stop || find(&model,b"}",body) < stop ||
+       find(&model,b"\n",body) < stop { return None; }
+    let result_bytes = concat(&model[start..stop+3],b"\n")?;
+    if result_bytes.len() == 0 { return None; }
+    Some(result_bytes)
+}
+
+// This observer reads live GMP storage. Heap coverage is checked separately.
+pub fn stream(source: &[u8]) -> Option<Vec<u8>> {
+    let direct = replace_unique(&source,
+        b"size_t i = sail_heap_index(z_Z.data, z_Z.len, sizeof(*z_Z.data), r);",
+        b"require_ok(z_Z.data && r < 32 && z_Z.data[r].bits, \"vector storage\");\n    size_t i = r;")?;
+    let result_bytes = replace_unique(&direct,b"mpz_ptr z = sail_heap_bits(z_Z.data[i].bits, 0);",b"mpz_ptr z = *z_Z.data[i].bits;")?;
+    if result_bytes.len() == 0 { return None; }
+    Some(result_bytes)
+}
+
+pub fn continuous(header: &[u8]) -> Option<Vec<u8>> {
+    let setup = concat(b"#include \"regenerated_run.h\"\n",&header)?;
+    let opened = replace_unique(&setup,b"    initialize();",b"    initialize(); begin_cuts();")?;
+    let step = replace_unique(&opened,b"zstep_model(UNIT);",
+        b"step_start(); zstep_model(UNIT); step_save(); observe_cut();")?;
+    let result_bytes = replace_unique(&step,b"model_fini();",b"end_cuts(); model_fini();")?;
+    if result_bytes.len() == 0 { return None; }
+    Some(result_bytes)
+}
+
+pub fn segmented(header: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    let records = section(&header,b"extern struct zFPCR_Type",b"unsigned trace_index;")?;
+    let fields = section(&header,b"enum { CONTROLS",b"static void begin_observation")?;
+    let run = b"static void run(uint64_t pc) {";
+    let preamble = concat(b"#include \"regenerated_run.h\"\n#include <string.h>\n",&records)?;
+    let declarations = concat(&preamble,&fields)?;
+    let entry = concat(&declarations,&run)?;
+    let full = replace_unique(&source,&run,&entry)?;
+    let opened = replace_unique(&full,b"trace_begin(spans, inputs, stop);",
+        b"trace_begin(spans, inputs, stop);\n    observe_controls(); begin_cuts();")?;
+    let step = replace_unique(&opened,b"zstep_model(UNIT);",
+        b"step_start(); zstep_model(UNIT); step_save(); observe_controls(); observe_cut();")?;
+    let result_bytes = replace_unique(&step,b"trace_finish();",b"trace_finish();\n    end_cuts();\n    FILE *f = fopen(\"control.bin\", \"wbx\");\n    require_ok(f && fwrite(&samples, sizeof(samples), 1, f) == 1 &&\n               fwrite(baseline, sizeof(baseline), 1, f) == 1 &&\n               fwrite(deviations, sizeof(deviations), 1, f) == 1 &&\n               !fclose(f), \"write control samples\");")?;
+    if result_bytes.len() == 0 { return None; }
+    Some(result_bytes)
+}

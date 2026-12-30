@@ -21,6 +21,7 @@ reject() {
     grep -q 'differs from its reviewed source tree' "$work/err"
 }
 for file in roots.tsv locks/serde_urlencoded locale/Kamotsu.toml \
+    original-x25519.toml libraries/x25519_dalek/Kamotsu.toml \
     libraries/kasumi_client/files/src/kc_files.mkt \
     libraries/iroha_pasta/tools/vesta.wasm libraries/iroha_json/LICENSE; do
     cp -p "$tree/$file" "$work/original"
@@ -38,4 +39,4 @@ touch "$tree/Cargo.toml"
 reject
 rm "$tree/Cargo.toml"
 "$verify" "$tree"
-echo 'Library kit relocation and nine mutation checks passed.'
+echo 'Library kit relocation and eleven mutation checks passed.'

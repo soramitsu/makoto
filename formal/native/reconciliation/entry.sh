@@ -65,10 +65,18 @@ trap 'exit 1' HUP INT TERM
 tmp=$(CDPATH='' cd -- "$tmp" && pwd)
 mkdir "$tmp/original" "$tmp/edited"
 cat <"$image" >"$tmp/original/image"
-sh "$here/../image.sh" index "$tmp/original/image" >"$tmp/index"
-cp -R "$here/llvm_batch/src" "$here/llvm_batch/Kamotsu.toml" "$tmp/"
-"${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
-bin=$tmp/target/debug/llvm_batch
+if [ -n "${MACHO_IMAGE:-}" ]; then
+    "$MACHO_IMAGE" index "$tmp/original/image" >"$tmp/index"
+else
+    sh "$here/../image.sh" index "$tmp/original/image" >"$tmp/index"
+fi
+bin=${MAKOTO_LLVM_BATCH:-}
+if [ -z "$bin" ]; then
+    cp -R "$here/llvm_batch/src" "$here/llvm_batch/Kamotsu.toml" "$tmp/"
+    "${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
+    bin=$tmp/target/debug/llvm_batch
+fi
+case $bin in /*) ;; */*) bin=$PWD/$bin ;; esac
 "$bin" entry-edit "$family" "$tmp/original/image" "$tmp/index" >"$tmp/edited/image"
 symbol=_makoto_23niue_fee_reconciliation_14reconciliation_record_batch
 disassemble() {

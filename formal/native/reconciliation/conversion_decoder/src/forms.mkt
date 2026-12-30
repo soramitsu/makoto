@@ -1,0 +1,233 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::bytes::equal;
+use std::json::is_value;
+use std::bit_patterns::completions;
+use std::byte_writer::decimal_chunks;
+use std::little_endian::store32;
+
+struct Pattern {
+    base: u32,
+    tag: u32,
+    lines: [u16;6],
+}
+
+fn expand(masks: &[u8]) -> Option<Vec<Pattern>> uses alloc {
+    let entries = array_offsets(&masks,0)?;
+    if entries.len() != 14 { return None; }
+    let mut cases: Vec<Pattern> = vec_new();
+    for i in 0usize..14 {
+        if i >= entries.len() { return None; }
+        let row = array_offsets(&masks,entries[i])?;
+        if row.len() != 4 { return None; }
+        let tag = unsigned(&masks,row[0])?;
+        let bits = string(&masks,row[2])?;
+        if tag != 284+i as u64 || bits.len() != 32 || !equal(&bits[22..32],b"..........") { return None; }
+        let words = completions(&bits[0..22],129)?;
+        let faults = array_offsets(&masks,row[3])?;
+        if faults.len() != 6 { return None; }
+        let mut lines = [0u16;6];
+        for j in 0usize..6 {
+            if j >= faults.len() { return None; }
+            let line = unsigned(&masks,faults[j])?;
+            if line == 0 || line > 65535 { return None; }
+            lines[j] = line as u16;
+        }
+        for j in 0usize..words.len() {
+            if j >= words.len() || words[j] >= 4194304 || cases.len() >= 129 { return None; }
+            let seed = (words[j] as u32) <<% 10;
+            for k in 0usize..cases.len() {
+                if k >= cases.len() || cases[k].base == seed { return None; }
+            }
+            let room = vec_try_reserve(&mut cases,1);
+            if !room { return None; }
+            vec_push(&mut cases,Pattern { base:seed, tag:tag as u32, lines:lines });
+        }
+    }
+    if cases.len() != 129 { return None; }
+    Some(cases)
+}
+
+pub fn requests(masks: &[u8]) -> Option<Vec<u8>> {
+    if masks.len() <= 2 { return None; }
+    let cases = expand(&masks)?;
+    let mut out = writer();
+    for k in 0usize..cases.len() {
+        if k >= cases.len() { return None; }
+        let base = cases[k].base;
+        let tag = cases[k].tag;
+        for j in 0u32..8 {
+            let mut row = [0u8;16];
+            let a = store32(&mut row,0,base);
+            let b = store32(&mut row,4,tag);
+            let c = store32(&mut row,8,j >> 2);
+            let d = store32(&mut row,12,j & 3);
+            if !a || !b || !c || !d { return None; }
+            put(&mut out,&row);
+        }
+    }
+    finish(out)
+}
+
+fn fault(line: u16) -> [u8;7] {
+    [0,line as% u8,(line >> 8) as% u8,0,0,0,0]
+}
+
+// Keep the abstract decoder separate from the generated C and the
+// independent reset-to-execution oracle in float_trials.
+fn expected(p: &Pattern, js: bool, fpcr: u8) -> Option<[u8;7]> {
+    let f = match (p.base >> 22) & 3 { 0 => 32u8, 1 => 64u8, 2 => 128u8, _ => 16u8, };
+    let w = if p.base >> 31 == 0 { 32u8 } else { 64u8 };
+    let op = ((p.base >> 16) & 7) as% u8;
+    let mode = ((p.base >> 19) & 3) as% u8;
+    let k = ((op >> 1) <<% 2) | mode;
+    let u = op & 1;
+    if f == 128 && k != 13 { return Some(fault(p.lines[0])); }
+    if k == 12 || k == 13 {
+        if k == 12 && f != 16 && f != w { return Some(fault(p.lines[2])); }
+        if k == 13 && (w != 64 || f != 128) { return Some(fault(p.lines[3])); }
+        let width = if k == 13 { 64u8 } else { f };
+        return Some([1,width,w,2u8 +% u,k -% 12,0,0]);
+    }
+    if k == 15 && !js { return Some(fault(p.lines[4])); }
+    let kind = match k { 0 | 1 | 2 | 3 | 8 => 0u8, 4 => 1u8, 15 => 4u8, _ => { return None; }, };
+    let rounding = match k { 4 => fpcr, 8 => 4u8, 15 => 3u8, _ => mode, };
+    Some([1,f,w,kind,0,rounding,u])
+}
+
+struct Coverage {
+    count: [u64;6],
+    first_fault: usize,
+    reached: [bool;56],
+}
+
+fn account(t: &mut Coverage, p: &Pattern, row: &[u8], start: usize) -> Option<()> {
+    if row.len() != 7 || p.tag < 284 || p.tag >= 298 { return None; }
+    let mut kind = 5usize;
+    if row[0] == 0 {
+        if start >= 7224 { return None; }
+        if t.first_fault == 0 { t.first_fault = start+1; }
+    } else {
+        kind = row[3] as usize;
+        if kind >= 5 { return None; }
+        let i = p.tag as usize;
+        let j = match row[1] { 16 => 0usize, 32 => 1usize, 64 => 2usize, 128 => 3usize, _ => { return None; }, };
+        if i < 284 || i >= 298 || j >= 4 { return None; }
+        t.reached[(i-284)*4+j] = true;
+    }
+    if kind >= 6 || t.count[kind] > 1056768 { return None; }
+    t.count[kind] += 1024;
+    Some(())
+}
+
+fn measure(cases: &[Pattern], raw: &[u8]) -> Option<Coverage> {
+    if raw.len() != 7224 || cases.len() != 129 { return None; }
+    let mut t = Coverage { count:[0u64;6], first_fault:0, reached:[false;56] };
+    for i in 0usize..129 {
+        if i >= cases.len() { return None; }
+        for j in 0usize..8 {
+            let want = expected(&cases[i],j >= 4,(j & 3) as% u8)?;
+            let a = i*56+j*7;
+            if a+7 > raw.len() || !equal(&raw[a..a+7],&want) { return None; }
+            account(&mut t,&cases[i],&want,a)?;
+        }
+    }
+    Some(t)
+}
+
+fn control(cases: &[Pattern], raw: &[u8], pos: usize) -> Option<()> uses alloc {
+    let mut bad = std::bytes::copy(&raw)?;
+    if pos >= bad.len() { return None; }
+    bad[pos] = bad[pos] ^ 1;
+    match measure(&cases,&bad) { Some(_) => None, None => Some(()), }
+}
+
+fn calls(out: &mut Writer, t: &Coverage) -> Option<()> uses alloc {
+    let widths = [16u64,32,64,128];
+    let mut n = 0usize;
+    put(&mut out,b"[");
+    for i in 0usize..14 {
+        for j in 0usize..4 {
+            if !t.reached[i*4+j] { continue; }
+            if n >= 40 { return None; }
+            if n > 0 { put(&mut out,b","); }
+            n += 1;
+            put(&mut out,b"[");
+            number(&mut out,284 + i as u64);
+            put(&mut out,b",");
+            number(&mut out,widths[j]);
+            put(&mut out,b"]");
+        }
+    }
+    if n != 40 { return None; }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn report(plan: &[u8], t: &Coverage) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    calls(&mut out,&t)?;
+    put(&mut out,b",{\"policy\":");
+    put_json(&mut out,&plan,field(&plan,0,b"policy"))?;
+    put(&mut out,b",\"execution\":");
+    put_json(&mut out,&plan,field(&plan,0,b"execution"))?;
+    put(&mut out,b",\"abi\":");
+    put_json(&mut out,&plan,field(&plan,0,b"abi"))?;
+    put(&mut out,b",\"source\":");
+    put_json(&mut out,&plan,field(&plan,0,b"body"))?;
+    put(&mut out,b",\"model\":");
+    put_json(&mut out,&plan,field(&plan,0,b"probe"))?;
+    put(&mut out,b",\"exe\":");
+    put_json(&mut out,&plan,field(&plan,0,b"executable"))?;
+    put(&mut out,b",\"coverage\":{");
+    for k in 0usize..6 {
+        if k > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        if k == 5 { put(&mut out,b"undefined"); } else { number(&mut out,k as u64); }
+        put(&mut out,b"\":");
+        number(&mut out,t.count[k]);
+    }
+    put(&mut out,b"},\"controls\":[1,2,3,4,5,6,");
+    number(&mut out,t.first_fault as u64);
+    put(&mut out,b"],\"inputs\":1032,\"registers\":1024,\"decoders\":14,\"calls\":56,\"reached\":40}]\n");
+    finish(out)
+}
+
+pub fn observations(plan: &[u8], masks: &[u8], observed: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if observed.len() != 7224 || template.len() == 0 { return None; }
+    let cases = expand(&masks)?;
+    let counts = measure(&cases,&observed)?;
+    if counts.first_fault == 0 { return None; }
+    for k in 1usize..7 { control(&cases,&observed,k)?; }
+    control(&cases,&observed,counts.first_fault)?;
+    let mut out = writer();
+    for i in 0usize..129 {
+        if i >= cases.len() || i*56+56 > observed.len() { return None; }
+        if i != 0 { put(&mut out,b",\n  "); }
+        put(&mut out,b"\xe2\x9f\xa8");
+        number(&mut out,cases[i].base as u64);
+        put(&mut out,b",[");
+        for j in 0usize..6 {
+            if j > 0 { put(&mut out,b", "); }
+            number(&mut out,cases[i].lines[j] as u64);
+        }
+        put(&mut out,b"],");
+        decimal_chunks(&mut out,&observed[i*56..i*56+56],7,true);
+        put(&mut out,b"\xe2\x9f\xa9");
+    }
+    let body = finish(out)?;
+    let source = std::template::render_one(&template,&body)?;
+    let header = report(&plan,&counts)?;
+    std::bytes::concat(&header,&source)
+}

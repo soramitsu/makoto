@@ -1,3 +1,5 @@
+mod ledger;
+
 use std::lean_reports::axiom_line;
 use std::byte_fields::column;
 use std::byte_fields::text_line;
@@ -331,8 +333,48 @@ fn controls(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     finish(out)
 }
 
+
+fn replay(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    if equal(&mode,b"replay-options") { return ledger::options(); }
+    let root = path_argument(2)?;
+    let profile = ledger::plan(&root)?;
+    if equal(&mode,b"replay-plan") { return Some(profile); }
+    if equal(&mode,b"replay-sources") {
+        let generated = read_argument(3,67108864)?;
+        let parents = read_argument(4,1048576)?;
+        return ledger::sources(&root,&profile,&generated,&parents);
+    }
+    let archive = equal(&mode,b"replay-archive");
+    let count_only = equal(&mode,b"replay-count");
+    let raw = if archive {
+        let dir = path_argument(3)?;
+        ledger::read(&dir,b"reports.json",1048576)?
+    } else if count_only { read_argument(3,1048576)? }
+    else if equal(&mode,b"replay-write") { read_argument(6,1048576)? }
+    else { return None; };
+    let doc = std::json_object::checked(&raw)?;
+    let five = std::json_members::select_fields(&doc,0,
+        b"[\"BranchOperands\",\"BranchOperandsObserved\",\"BranchOperandsBound\",\"BranchOperandsRun\",\"BranchOperandsControls\"]")?;
+    let canonical = std::bytes::concat(&five,b"\n")?;
+    let digest = std::sha256::hex(&canonical);
+    if !equal(&digest,b"ef952a27a2dfd14b3c09f354a7df732fffc07e90be96fe6001d8bbeea85c4611") {
+        return fail(b"changed operand replay");
+    }
+    let observed = operands(&five)?;
+    let halt = string(&doc,std::json::field(&doc,0,b"BranchHalt"))?;
+    let prefixes = string(&doc,std::json::field(&doc,0,b"BranchPrefixes"))?;
+    if !ordered(&halt,b"BranchHalt",b"exitRequest lastSelector landing operandKind retail")? ||
+       !ordered(&prefixes,b"BranchPrefixes",b"cut count paired retail")? { return None; }
+    let base = std::json_members::select_fields(&doc,0,b"[\"BranchArbitrary\",\"BranchTransfer\"]")?;
+    let accepted = general(&base)?;
+    let total = ledger::extensions(&profile,&doc)?;
+    if count_only { return std::decimal::digits(total); }
+    ledger::record(&profile,&doc,total,archive)
+}
+
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
+    if starts_with(&mode,b"replay-") { return replay(&mode); }
     if equal(&mode,b"expressions") { return expressions(); }
     let raw = read_argument(2,2097152)?;
     if equal(&mode,b"halt") {

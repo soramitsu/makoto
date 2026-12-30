@@ -1,6 +1,6 @@
 # Last writes at Arm execution entry
 
-[The reader](execution_writes.py) reopens the pinned Sail definitions,
+[The packet host](operand_proofs.py) reopens the pinned Sail definitions,
 repaired C, dispatch slices, call signatures and [operand histories](execution-operands.md).
 It selects every `writes` root in the [remaining argument list](operand_inventory/src/main.mkt).
 There are 2,810 positions at 1,446 static calls in 984 decoders, with
@@ -16,11 +16,12 @@ scalar projection. Together the two lists touch 1,210 decoders.
 
 ## From syntax to the selected value
 
-[The path reader](execution_writes_paths.py) walks the two control
+[The Makoto path reader](decoder_syntax/README.md) walks the two control
 structures separately. On the Sail side it expands conditional right
 hand sides and records the ordered misses of prior match arms. On the
 C side it follows case tests, the failure label at the end of each
-block and the jump over later cases. It reconstructs short-circuit
+block and the jump over later cases. The [predicate reader](predicate_terms/README.md)
+reconstructs short-circuit
 temporaries, the first store behind copies and the sequence of writes
 to the underlying local. It compares the tests, branch polarity,
 assignment expressions, number and order of alternatives. A constraint
@@ -34,7 +35,7 @@ receive separate Lean exhaustiveness proofs. The `residual` theorem
 shows why the last test succeeds after all earlier misses. Another 34
 elisions rely on the pinned `HaveFP16Ext() = true` definition.
 
-[The value reader](execution_writes_values.py) resolves fields at their
+[The Makoto value reader](predicate_terms/README.md) resolves fields at their
 opcode offsets, enum members at their declared ordinals, and locals at
 the assignment or test where they are read. For instance, the scale
 switch has four tests on a copied integer. A store in an earlier arm
@@ -53,6 +54,9 @@ selected index. `terminal` gives an in-range ordinal and an
 requires `ConditionPassed` on the A32 paths with that outer condition.
 `equal` also covers the absent result if the condition fails.
 
+The [binding reader](write_traces/src/bindings.mkt) assigns each
+normalized program an index on first use. It records the source and C
+line numbers, guards, removed cases and required replies.
 The [generator](write_traces/src/main.mkt) emits 274 distinct traces.
 Every row starts with an initializer (2,502), two complementary branches
 (868), or three exhaustive branches (16). The proof covers arbitrary
@@ -64,7 +68,7 @@ in the trusted base for that binding.
 ## Reads before a later update
 
 There are 1,154 reads of the 576 locals in 1,035 scalar argument
-positions. The reader uses the assignment that reads the local to
+positions. The [reader](write_traces/src/consumers.mkt) uses the assignment that reads the local to
 bound the history. In 68 cases `tagchecked` reads `wback` before
 writeback can be suppressed. These reads select ordinal zero of a
 one-event prefix. The later `wback` argument at execution entry still
@@ -120,7 +124,9 @@ or that the execution body has the same effects.
 
 ## Reproduction
 
-Use `kamotsu` and `makotoc` built from this checkout on PATH. See the
+Use `kamotsu` and `makotoc` built from this checkout on PATH. Run
+`sh decoder_syntax/test.sh` and `sh predicate_terms/test.sh` from this directory to check the reader
+against the standalone write and predicate fixtures. See the
 [decoder regression commands](README.md#decoder-and-operand-regressions) for generated inputs.
 
 Run from this directory using Lean 4.30.0 and Python 3.12. Set `base`
@@ -136,9 +142,9 @@ ulimit -S -s 65520
 packet="$base/qualification-sail-20261221"
 arm="$base/qualification-dispatch-20261221/arm64"
 root="$base/qualification-retry-20261221"
-python3.12 -OBS execution_writes.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-writes --packet "$packet" --arm "$arm" \
   --root "$root" --out "$out" --lean-bin "$leanbin"
-python3.12 -OBS execution_writes.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-writes --packet "$packet" --arm "$arm" \
   --root "$root" --archive "$out"
 ```
 

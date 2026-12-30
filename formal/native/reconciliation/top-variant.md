@@ -20,7 +20,7 @@ In the emitted instruction wrapper, a nonmatching exception now exits through th
 
 [RuntimeWidth.lean](RuntimeWidth.lean) describes the signed arithmetic. [TopVariant.lean](TopVariant.lean) proves equality for both sign cases and all nonzero divisors, the two possible byte increments, and NextInstrAddr for every PC, encoding and requested width. Failed width assertions are tracked. Successful high indices lie between 0 and 63 and fit the signed machine conversion.
 
-[RuntimeClasses.lean](RuntimeClasses.lean) and [top_classes.py](top_classes.py) cover both ExceptionClass functions. The 41 exception tags, 22 AArch32 arms, 39 AArch64 arms and both catch-all assertions are read from the definitions. The proof includes source-state restrictions, exception level adjustments, the returned class and length, the AArch64 length assertion, and the distinction between valid and forced-one length fields. AArch64 uses the result of its UsingAArch32 call as an input.
+[RuntimeClasses.lean](RuntimeClasses.lean) and [the Makoto classifier reader](exception_classes/README.md) cover both ExceptionClass functions. The 41 exception tags, 22 AArch32 arms, 39 AArch64 arms and both catch-all assertions are read from the definitions. The proof includes source-state restrictions, exception level adjustments, the returned class and length, the AArch64 length assertion, and the distinction between valid and forced-one length fields. AArch64 uses the result of its UsingAArch32 call as an input.
 
 ## Theorems
 
@@ -36,6 +36,12 @@ The same executable in a separate process calls the real helpers directly, outsi
 
 ## Reproduce
 
+Use Kamotsu from this checkout. For the classifier fixture, run
+`sh formal/native/reconciliation/exception_classes/test.sh` from the
+repository root with `jq`, `gzip` and `shasum`. Append
+`--lean "$lean_bin" "$reference"` to check the two table equalities
+and the five edits that change a definition.
+
 Use the complete regenerated C emission, the matching Arm source tree, the authenticated 0.19 library, the previous final-corrected proof folder, the GNU GMP library prefix and Lean 4.30.0's executable directory. Each output directory must be new. Run from formal/native/reconciliation or the unpacked variant receipt. The receipt itself can serve as the reference because it includes all five pinned reference modules.
 
 ~~~bash
@@ -49,11 +55,13 @@ The checker reconstructs both programs from source, runs the native controls, co
 For an archive-only comparison, set packet to the unpacked original Sail qualification, fixed to the separate compiler output and receipt to the variant directory. Run from formal/native/reconciliation.
 The reader checks the archived depth driver and the current depth declarations
 against separate SHA-256 pins. It compares their module and theorem lists
-as data, without running the archived driver. All other prepared inputs
-still require identical bytes.
+as data, without running the archived driver. It also authenticates
+the original classifier script and verifies the current launcher,
+package and input adapter against separate hashes. All other prepared
+inputs still require identical bytes.
 
 ~~~bash
-sh wrapper_records/test.sh
+sh wrapper_records/test.sh --class-archive "$receipt"
 python3 -OBS dispatch_archive.py "$packet" --variant "$receipt" --model "$fixed"
 ~~~
 

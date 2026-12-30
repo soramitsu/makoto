@@ -1,0 +1,127 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::item;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::json_text::compact;
+use std::sha256::hex;
+
+const BASE: u64 = 0x100000000;
+const CLOSURE: [u8;64] = b"5dfa17216e9bafd1263743d121675b1995fbacb8e36c058eb35703136955fa73";
+const ADAPTER: [u8;64] = b"c077971cd52228f443ff1305a20ee05e044cbf8ad66f1279e7e21e0385f3c693";
+
+fn recognized(digest: &[u8]) -> bool {
+    equal(&digest,b"a53af1f7dcca9294ccf170d4cde4f04846d297b90104b02cc95ebbcde16d3a4f") ||
+    equal(&digest,b"217c1092f895f54c8d8ff79fd05fb857100483fa3fef1d2b1d623051bcd3a0e7")
+}
+
+pub fn snapshot(file: &[u8]) -> Option<Vec<u8>> {
+    if file.len() == 0 { return None; }
+    let raw = match std::file_snapshot::read(&file,0x100000) {
+        Ok(data) => data,
+        Err(_) => { eprint_bytes(b"invalid chain\n"); return None; },
+    };
+    let digest = hex(&raw);
+    if !recognized(&digest) {
+        eprint_bytes(b"unrecognized grouped image\n");
+        return None;
+    }
+    Some(raw)
+}
+
+pub fn pin(name: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 { return None; }
+    if equal(&name,b"leading") {
+        return copy(b"[\"caller\",\"1af12549c15987e8699567d90da69272d536b8147b5d218d3bf3c595a27182de\",\"9baf39932e17a3bc5dd23e142d7857de4ec81f5c544c26f7792f59b8c6a367e1\",544]");
+    }
+    if equal(&name,b"collected") {
+        return copy(b"[\"caller\",\"b4199e4afda2724dc80dbb2f1f7f5562a9a0cc3a167855d5a600a8e22bce6052\",\"d2b003f65dc8477d59f9f1b4d179100ed50fc7d04dda65b5062df362cf4d5180\",544]");
+    }
+    None
+}
+
+fn same(raw: &[u8], at: u64, encoded: &[u8], n: usize) -> Option<[u8;64]> uses alloc {
+    let body = std::hex::decode(&encoded)?;
+    if at < BASE || at >= BASE+0x84000 || n > 6108 || body.len() != n || at%4 != 0 { return None; }
+    let offset = (at-BASE) as usize;
+    if offset > 0x84000 || offset+n > raw.len() || !equal(&raw[offset..offset+n],&body) { return None; }
+    Some(hex(&body))
+}
+
+// The extractor, adapter checker and emulator all consume one snapshot.
+// The selected batch and suffix must agree with those very same bytes.
+pub fn bind(raw: &[u8], packet: &[u8], selected: &[u8], name: &[u8]) -> Option<[u64;6]> {
+    if raw.len() < 4096 || raw.len() > 536870912 || packet.len() == 0 || selected.len() == 0 { return None; }
+    let digest = hex(&raw);
+    let code = compact(&selected)?;
+    let first = item(&code,0,0);
+    let batch = unsigned(&code,item(&code,first,0))?;
+    let bytes = string(&code,item(&code,first,1))?;
+    if equal(&name,b"chain") {
+        if !recognized(&digest) {
+            eprint_bytes(b"unrecognized grouped image\n");
+            return None;
+        }
+        if batch != BASE+0x449d0 { return None; }
+        let second = item(&code,0,1);
+        let suffix = unsigned(&code,item(&code,second,0))?;
+        let tail = string(&code,item(&code,second,1))?;
+        same(&raw,batch,&bytes,1688)?;
+        same(&raw,suffix,&tail,6108)?;
+        chain_constants::check(&raw,&packet)?;
+        return Some([BASE+0x3080,BASE+0x1098c,batch,BASE+0x46a78,BASE+0x3628,suffix]);
+    }
+    let row = pin(&name)?;
+    let identity = string(&row,item(&row,0,1))?;
+    let expected = string(&row,item(&row,0,2))?;
+    let doc = compact(&packet)?;
+    let start = unsigned(&doc,item(&doc,0,0))?;
+    let bridge = unsigned(&doc,item(&doc,0,1))?;
+    let panic = unsigned(&doc,item(&doc,0,3))?;
+    let a = string(&doc,item(&doc,0,4))?;
+    let b = string(&doc,item(&doc,0,5))?;
+    let closure = same(&raw,start,&a,1124)?;
+    let adapter = same(&raw,bridge,&b,308)?;
+    let kernel = same(&raw,batch,&bytes,3956)?;
+    if !equal(&identity,&digest) || !equal(&expected,&kernel) || unsigned(&doc,item(&doc,0,2))? != batch ||
+       closure != CLOSURE || adapter != ADAPTER { return None; }
+    Some([start,bridge,batch,panic,0,0])
+}
+
+pub fn summary(leading: &[u8], collected: &[u8], version: &[u8]) -> Option<Vec<u8>> {
+    if (leading.len() == 0 && collected.len() == 0) || version.len() == 0 || version.len() > 64 { return None; }
+    let mut members: Vec<u8> = vec_new();
+    let mut first: Vec<u8> = vec_new();
+    for i in 0usize..2usize {
+        let name = if i == 0 { copy(b"leading")? } else { copy(b"collected")? };
+        if (i == 0 && leading.len() == 0) || (i == 1 && collected.len() == 0) { continue; }
+        let data = if i == 0 { compact(&leading)? } else { compact(&collected)? };
+        let row = pin(&name)?;
+        let image = string(&data,field(&data,0,b"image"))?;
+        let batch = string(&data,field(&data,0,b"batch"))?;
+        let expected_image = string(&row,item(&row,0,1))?;
+        let expected_batch = string(&row,item(&row,0,2))?;
+        if !equal(&image,&expected_image) || !equal(&batch,&expected_batch) { return None; }
+        let mut part: Vec<u8> = vec_new();
+        std::json_members::add_value(&mut part,b"cases",&data,field(&data,0,b"cases"))?;
+        let cases = object(&part)?;
+        if i == 0 { first = cases; }
+        else if first.len() != 0 && !equal(&first,&cases) { return None; }
+        add(&mut members,&name,&data,false)?;
+    }
+    let builds = object(&members)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"unicorn",&version,true)?;
+    add(&mut fields,b"closure",&CLOSURE,true)?;
+    add(&mut fields,b"adapter",&ADAPTER,true)?;
+    add_unsigned(&mut fields,b"rows",1000000)?;
+    add_unsigned(&mut fields,b"chunk",65535)?;
+    add(&mut fields,b"builds",&builds,false)?;
+    let report = object(&fields)?;
+    let pretty = std::json_text::indented(&report,2)?;
+    std::bytes::concat(&pretty,b"\n")
+}

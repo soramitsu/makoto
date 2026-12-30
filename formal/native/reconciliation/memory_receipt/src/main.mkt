@@ -1,0 +1,83 @@
+mod memory;
+mod choices;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+use std::json_object::checked;
+
+fn document(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(i,16*1024*1024)?;
+    checked(&raw)
+}
+
+fn prefix(doc: &[u8], a: &[usize], b: &[usize]) -> Option<()> {
+    for i in 0usize..9 {
+        if i >= a.len() || i >= b.len() || !std::json_value::same(&doc,a[i],b[i]) { return None; }
+    }
+    Some(())
+}
+
+// The C root ends in an unconditional branch to the last source target.
+// Every preceding route, plus all LoadStore rows and misses, must agree.
+fn routes(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fields = std::json_value::array_offsets(&doc,0)?;
+    if fields.len() != 7 || !std::json_value::same(&doc,fields[0],fields[1]) ||
+       !std::json_value::same(&doc,fields[2],fields[3]) ||
+       !std::json::is_value(&doc,fields[6],b"null") { return None; }
+    let a = std::json_value::array_offsets(&doc,fields[4])?;
+    let b = std::json_value::array_offsets(&doc,fields[5])?;
+    if a.len() != 10 || b.len() != 10 { return None; }
+    prefix(&doc,&a,&b)?;
+    let left = std::json_value::array_offsets(&doc,a[9])?;
+    let right = std::json_value::array_offsets(&doc,b[9])?;
+    if left.len() != 2 || right.len() != 2 || !std::json::is_value(&doc,right[0],b"[]") ||
+       !std::json_value::same(&doc,left[1],right[1]) { return None; }
+    std::json_value::encoded(&doc,fields[5])
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let bytes = read_argument(2,16384)?;
+    let pin = std::sha256::hex(&bytes);
+    if !equal(&pin,b"824fa6f14e090512d1bcb72e40c840423845531dd7a581ab17a7da9270bd4cb3") { return None; }
+    let plan = checked(&bytes)?;
+    if equal(&mode,b"routes") {
+        let rows = document(3)?;
+        return routes(&rows);
+    }
+    if equal(&mode,b"choice") {
+        let controls = read_argument(3,65536)?;
+        let sites = document(4)?;
+        let names = document(5)?;
+        return choices::report(&plan,&controls,&sites,&names);
+    }
+    if equal(&mode,b"resets") {
+        let expected = document(3)?;
+        let raw = read_argument(4,1024*1024)?;
+        choices::resets(&expected,&raw)?;
+        return std::bytes::copy(b"ok\n");
+    }
+    if equal(&mode,b"seal") {
+        let report = document(3)?;
+        return choices::seal(&report);
+    }
+    let packet = read_argument(3,32*1024*1024)?;
+    if equal(&mode,b"prepare") { return memory::prepare(&plan,&packet); }
+    if equal(&mode,b"compare") {
+        let replies = read_argument(4,64*1024*1024)?;
+        let changed = memory::compare(&packet,&replies)?;
+        if changed.len() != 0 {
+            eprint_bytes(&changed);
+            return None;
+        }
+        return std::bytes::copy(b"ok\n");
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid integrated memory packet or reply\n"); 1 },
+    }
+}

@@ -1,5 +1,6 @@
 // Bind the two public compositions to their signed bytes and actual
 // imported Lean objects. The host supplies canonical, sorted JSON.
+mod publication;
 use std::byte_pool::pool;
 use std::byte_pool::entry;
 use std::byte_pool::intern;
@@ -217,12 +218,167 @@ fn dependencies(d: &[u8], assign: bool) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
+// Reconcile the archived SAT list with the Lean sources in the closure.
+// A source is checked against its recorded hash before scanning it.
+fn uses_solver(text: &[u8]) -> Option<bool> {
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let span = std::byte_fields::line(&text,pos)?;
+        if span.next <= pos || span.end > text.len() { return None; }
+        let mut start = pos;
+        while start < span.end decreases span.end-start {
+            let c = text[start];
+            if c != 32 && (c < 9 || c > 13) { break; }
+            start += 1;
+        }
+        if start > span.end { return None; }
+        if std::bytes::starts_with(&text[start..span.end],b"bv_decide ") { return Some(true); }
+        pos = span.next;
+    }
+    Some(false)
+}
+
+fn join(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) {
+        Ok(path) => Some(path),
+        Err(_) => None,
+    }
+}
+
+fn digest(path: &[u8]) -> Option<[u8;64]> uses fs, alloc {
+    match std::file_snapshot::digest(&path,0x1fffffffffffffff) {
+        Ok(d) => Some(d.hash),
+        Err(_) => None,
+    }
+}
+
+fn evidence(d: &[u8], row: usize, folder: &[u8], key: &[u8], file: &[u8]) -> Option<()> uses fs,alloc {
+    let expected = string(&d,field(&d,row,&key))?;
+    let path = join(&folder,&file)?;
+    let found = digest(&path)?;
+    if !equal(&expected,&found) { return None; }
+    Some(())
+}
+
+fn manifest(d: &[u8], stage: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let root = join(&stage,b"modules")?;
+    let witnesses = join(&stage,b"assertions")?;
+    if !is_value(&d,field(&d,0,b"theorem"),b"\"Norito.Release.FrameSuccess.sealNative\"") { return None; }
+    let modules = field(&d,0,b"compiled_modules");
+    let table = index(&d,modules)?;
+    get(&table,b"FrameSuccessCrc")?;
+    let assertions = index(&d,field(&d,0,b"assertions"))?;
+    let compiled = std::json_value::encoded(&d,modules)?;
+    let ordered = std::json_members::sorted_keys(&compiled)?;
+    let names = std::json_value::encoded(&d,field(&d,0,b"recompiled_modules"))?;
+    let normalized = std::json_order::sorted_ascii(&names)?;
+    if !equal(&ordered,&normalized) { return None; }
+    let rows = member_offsets(&d,modules)?;
+    let mut count = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&d,rows[i].key)?;
+        let rel = std::lean_tokens::module_path(&name)?;
+        let file = join(&root,&rel)?;
+        let source = string(&d,field(&d,rows[i].value,b"source_sha256"))?;
+        let text = std::file_snapshot::read_verified(&file,67108864,&source)?;
+        if uses_solver(&text)? {
+            let row = get(&assertions,&name)?;
+            let dir = join(&witnesses,&name)?;
+            evidence(&d,row,&dir,b"cnf",b"problem.cnf")?;
+            evidence(&d,row,&dir,b"lrat",b"refutation.lrat")?;
+            if count > i { return None; }
+            count += 1;
+        }
+    }
+    if count != assertions.keys.len() { return None; }
+    Some(compiled)
+}
+
+fn upstream(out: &mut Vec<u8>, hashes: &mut Vec<u8>, folder: &[u8], key: &[u8]) -> Option<()> uses fs,alloc {
+    let file = join(&folder,&key)?;
+    let data = match std::file_snapshot::read(&file,67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    let doc = checked(&data)?;
+    let hash = hex(&data);
+    std::json_members::add(&mut out,&key,&doc,false)?;
+    std::json_members::add(&mut hashes,&key,&hash,true)
+}
+
+// Hash the exact receipt bytes used to bind the composition, including
+// the generation names in the upstream archives.
+fn request(folder: &[u8], assign: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let mut fields: Vec<u8> = vec_new();
+    let mut hashes: Vec<u8> = vec_new();
+    upstream(&mut fields,&mut hashes,&folder,b"prepared")?;
+    upstream(&mut fields,&mut hashes,&folder,b"frame")?;
+    if assign {
+        upstream(&mut fields,&mut hashes,&folder,b"assignment")?;
+    } else {
+        upstream(&mut fields,&mut hashes,&folder,b"public")?;
+        upstream(&mut fields,&mut hashes,&folder,b"text")?;
+        upstream(&mut fields,&mut hashes,&folder,b"start")?;
+        upstream(&mut fields,&mut hashes,&folder,b"seal")?;
+    }
+    let sums = std::json_members::object(&hashes)?;
+    std::json_members::add(&mut fields,b"hashes",&sums,false)?;
+    let doc = std::json_members::object(&fields)?;
+    if !assign && !linked(&doc,field(&doc,0,b"frame"),b"prepared_receipt_sha256",field(&doc,0,b"hashes"),b"prepared") {
+        return None;
+    }
+    Some(doc)
+}
+
+fn archive_inputs(folder: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let mut fields: Vec<u8> = vec_new();
+    let mut hashes: Vec<u8> = vec_new();
+    let names = b"outer inner prepared ids signed caller native_frame native_crc writers headers word primitives success physical";
+    let mut pos = 0usize;
+    while pos < names.len() decreases names.len()-pos {
+        let span = std::byte_fields::word(&names,pos)?;
+        if span.next <= pos || span.start >= span.end || span.end > names.len() { return None; }
+        upstream(&mut fields,&mut hashes,&folder,&names[span.start..span.end])?;
+        pos = span.next;
+    }
+    let sums = std::json_members::object(&hashes)?;
+    std::json_members::add(&mut fields,b"hashes",&sums,false)?;
+    let doc = std::json_members::object(&fields)?;
+    publication::inputs(&doc)?;
+    Some(doc)
+}
+
 fn run() -> Option<Vec<u8>> uses env, fs, alloc {
     let mut mode = [0u8; 16];
     let n = os_arg(1, &mut mode);
     if n <= 0 { return None; }
+    if equal(&mode[0..n as usize],b"frame-inputs") {
+        let folder = std::file_args::path_argument(2)?;
+        return archive_inputs(&folder);
+    }
+    if equal(&mode[0..n as usize],b"frame-request") || equal(&mode[0..n as usize],b"assign-request") {
+        let folder = std::file_args::path_argument(2)?;
+        let assign = equal(&mode[0..n as usize],b"assign-request");
+        let doc = request(&folder,assign)?;
+        return receipt(&doc,assign);
+    }
     let raw = read_argument(2, 67108864)?;
     let d = checked(&raw)?;
+    if equal(&mode[0..n as usize],b"assertions") {
+        let folder = std::file_args::path_argument(3)?;
+        let canonical = std::json_order::sorted_ascii(&d)?;
+        return publication::assertions(&canonical,&folder);
+    }
+    if equal(&mode[0..n as usize],b"manifest") {
+        let folder = std::file_args::path_argument(3)?;
+        return manifest(&d,&folder);
+    }
+    if equal(&mode[0..n as usize],b"pretty") {
+        let sorted = std::json_order::sorted_ascii(&d)?;
+        let pretty = std::json_text::indented(&sorted,2)?;
+        return std::bytes::concat(&pretty,b"\n");
+    }
     if equal(&mode[0..n as usize], b"merge") { return merge(&d); }
     if equal(&mode[0..n as usize], b"frame") { return receipt(&d, false); }
     if equal(&mode[0..n as usize], b"assign") { return receipt(&d, true); }

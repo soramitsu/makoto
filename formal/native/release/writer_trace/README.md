@@ -33,7 +33,7 @@ retains the relevant statements and observations. It drops source
 locations and type annotations and reindexes the sole specification
 function to zero. All six Lean modules must match the original generators.
 
-[The release host](../span_writer_result.py) passes the observed code,
+[The release host](../span_writer_result.sh) passes the observed code,
 ordered Core fields and signed clauses to these checks. It submits the
 result and the control to Lean and leanchecker. The span proof includes
 a separate instruction interpreter in Lean. The Text proof also checks

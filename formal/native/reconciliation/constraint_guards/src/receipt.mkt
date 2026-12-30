@@ -1,0 +1,143 @@
+// Close the same rule selection over the C patch, the archived JSON,
+// and the terms sent to Lean. All three use the order in the emitted switch.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::sha256::hex;
+
+// Each source observation has two fields for its location, then the
+// selector inputs, then the assertion width. Keep unguarded calls too.
+pub fn selectors(records: &[u8]) -> Option<Vec<u8>> {
+    if records.len() <= 2 { return None; }
+    let rows = array_offsets(&records,0)?;
+    if rows.len() != 288 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = array_offsets(&records,rows[i])?;
+        if r.len() != 5 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&records,r[2])?;
+        put(&mut out,b",");
+        put_json(&mut out,&records,r[3])?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// The LF emitted by policy::select also belongs to the hashed rules file.
+pub fn manifest(profile: &[u8], rules: &[u8], patch: &[u8]) -> Option<Vec<u8>> {
+    if patch.len() == 0 { return None; }
+    let changed = hex(&patch);
+    let selected = hex(&rules);
+    let mut out = writer();
+    put(&mut out,&rules);
+    put(&mut out,b"{\"executable\":");
+    put_json(&mut out,&profile,field(&profile,0,b"executable"))?;
+    put(&mut out,b",\"files\":{\"constraints.patch\":\"");
+    put(&mut out,&changed);
+    put(&mut out,b"\",\"rules.json\":\"");
+    put(&mut out,&selected);
+    put(&mut out,b"\"},\"model\":");
+    put_json(&mut out,&profile,field(&profile,0,b"model"))?;
+    put(&mut out,b",\"object\":");
+    put_json(&mut out,&profile,field(&profile,0,b"object"))?;
+    put(&mut out,b",\"parent\":");
+    put_json(&mut out,&profile,field(&profile,0,b"parent"))?;
+    put(&mut out,b",\"runtime\":");
+    put_json(&mut out,&profile,field(&profile,0,b"runtime"))?;
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+pub fn assumptions(profile: &[u8], claims: &[u8], observations: &[u8]) -> Option<Vec<u8>> {
+    if claims.len() == 0 { return None; }
+    let wanted = string(&profile,field(&profile,0,b"claims"))?;
+    let actual = hex(&claims);
+    if !equal(&actual,&wanted) { return None; }
+    let plan = std::json_object::checked(&claims)?;
+    let digest = string(&plan,field(&plan,0,b"alu"))?;
+    let meta = array_offsets(&observations,0)?;
+    if meta.len() != 4 { return None; }
+    let alu = string(&observations,meta[2])?;
+    if !equal(&alu,&digest) || count(&observations,meta[0])? != 79 ||
+       count(&observations,meta[1])? != 29 ||
+       !is_value(&observations,item(&observations,meta[1],2),b"\"Constraint_UNDEF\"") ||
+       !is_value(&observations,item(&observations,meta[1],4),b"\"Constraint_NOP\"") { return None; }
+    std::json_value::encoded(&observations,meta[3])
+}
+
+// Generate the ordered proof arguments once. Both the archive and the
+// Lean renderer consume these same arrays.
+pub fn tables(observations: &[u8], rules: &[u8], scan: &[u8]) -> Option<Vec<u8>> {
+    if rules.len() <= 2 { return None; }
+    let pairs = member_offsets(&rules,0)?;
+    if pairs.len() != 9 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&scan,item(&scan,0,0))?;
+    put(&mut out,b",[");
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&rules,pairs[i].key)?;
+        put(&mut out,b",");
+        put_json(&mut out,&rules,pairs[i].value)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],");
+    put_json(&mut out,&observations,item(&observations,0,0))?;
+    put(&mut out,b",");
+    put_json(&mut out,&observations,item(&observations,0,1))?;
+    put(&mut out,b",");
+    put_json(&mut out,&scan,item(&scan,0,1))?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn package(profile: &[u8], observations: &[u8], scan: &[u8], tables: &[u8],
+               module_text: &[u8]) -> Option<Vec<u8>> {
+    if module_text.len() == 0 { return None; }
+    let rows = array_offsets(&tables,0)?;
+    if rows.len() != 5 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[{\"guards\":");
+    put_json(&mut out,&tables,rows[0])?;
+    put(&mut out,b",\"unguarded\":");
+    put_json(&mut out,&tables,rows[4])?;
+    put(&mut out,b",\"rules\":");
+    put_json(&mut out,&tables,rows[1])?;
+    put(&mut out,b",\"keys\":");
+    put_json(&mut out,&tables,rows[2])?;
+    put(&mut out,b",\"values\":");
+    put_json(&mut out,&tables,rows[3])?;
+    put(&mut out,b"},{\"policy\":");
+    put_json(&mut out,&profile,field(&profile,0,b"report"))?;
+    put(&mut out,b",\"alu\":");
+    put_json(&mut out,&observations,item(&observations,0,2))?;
+    put(&mut out,b",\"assertions\":");
+    number(&mut out,count(&tables,rows[0])? as u64);
+    put(&mut out,b",\"unguarded\":");
+    number(&mut out,count(&tables,rows[4])? as u64);
+    put(&mut out,b",\"oldFailures\":");
+    put_json(&mut out,&scan,item(&scan,0,2))?;
+    put(&mut out,b",\"rejected\":");
+    put_json(&mut out,&scan,item(&scan,0,3))?;
+    put(&mut out,b"}]\n");
+    put(&mut out,&module_text);
+    finish(out)
+}

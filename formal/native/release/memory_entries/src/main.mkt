@@ -1,0 +1,211 @@
+// Observe linked Darwin memory calls in a fixed caller order. The copy,
+// field and finalizer checkers derive their own traces from full bodies.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::core_ranges::Entry;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_array::concat;
+
+fn read(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&file,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn json(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&file)?;
+    std::json_text::compact(&data)
+}
+
+// All callers, including SHA compression targets, use the same Core table
+// established by checked_calls. Offsets in ranges are file offsets.
+fn function(key: &[u8]) -> Option<u64> uses alloc,fs {
+    let ids = json(b"ids")?;
+    unsigned(&ids,field(&ids,0,&key))
+}
+
+fn entry(key: &[u8], limit: usize) -> Option<Entry> uses alloc,fs {
+    let id = function(&key)?;
+    let table = json(b"ranges")?;
+    let site = std::core_ranges::find(&table,id,limit)?;
+    if site.pc%4 != 0 || site.start%4 != 0 || site.end%4 != 0 { return None; }
+    Some(site)
+}
+
+fn clear(long: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let id = if long { function(b"sha512::clear_tail")? } else { function(b"sha2::clear_tail")? };
+    let core = json(b"core")?;
+    if id >= core.len() as u64 { return None; }
+    encoded(&core,item(&core,field(&core,0,b"fns"),id as usize))
+}
+
+fn finalize(long: bool, metadata: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let image = read(b"image")?;
+    let site = if long { entry(b"sha512::finalize",image.len())? } else { entry(b"sha2::finalize",image.len())? };
+    if site.start >= site.end || site.end > image.len() { return None; }
+    if !metadata { return copy(&image[site.start..site.end]); }
+    let compress = if long { entry(b"sha512::compress",image.len())? } else { entry(b"sha2::compress",image.len())? };
+    let mut out = writer();
+    put(&mut out,b"{\"compress\":");
+    number(&mut out,compress.pc);
+    put(&mut out,b",\"site\":null,\"start\":");
+    number(&mut out,site.pc);
+    put(&mut out,b",\"width\":");
+    number(&mut out,if long { 128u64 } else { 64u64 });
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn singleton(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let text = read(&file)?;
+    let value = std::json_string::encode(&text)?;
+    std::template::render_one(b"[@0@]",&value)
+}
+
+fn lemmas(bulk: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let widths = json(b"widths")?;
+    if !bulk {
+        let partition = singleton(b"partition")?;
+        let base = concat(&partition,&widths)?;
+        let guards = json(b"guards")?;
+        return concat(&base,&guards);
+    }
+    let span = json(b"span.bulk")?;
+    let text = json(b"text.bulk")?;
+    if count(&span,0)? != 2 || count(&text,0)? != 2 { return None; }
+    let left = encoded(&span,item(&span,0,1))?;
+    let right = encoded(&text,item(&text,0,1))?;
+    let first = concat(&widths,&left)?;
+    let both = concat(&first,&right)?;
+    let model = singleton(b"container")?;
+    concat(&both,&model)
+}
+
+fn visits() -> Option<Vec<u8>> uses alloc,fs {
+    let zero = json(b"payload.zero")?;
+    let positive = json(b"payload.positive")?;
+    if count(&zero,0)? != 5 || count(&positive,0)? != 5 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&zero,item(&zero,0,2))?;
+    put(&mut out,b",");
+    put_json(&mut out,&positive,item(&positive,0,2))?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn row(out: &mut std::byte_writer::Writer, image: &[u8], key: &[u8], extra: &[u8]) -> Option<()> uses alloc,fs {
+    let site = entry(&key,image.len())?;
+    if site.start >= site.end || site.end > image.len() { return None; }
+    put(&mut out,b"[\"");
+    put(&mut out,&key);
+    put(&mut out,b"\",");
+    number(&mut out,site.pc);
+    put(&mut out,b",\"");
+    std::byte_writer::hex_bytes(&mut out,&image[site.start..site.end],false);
+    put(&mut out,b"\",");
+    put(&mut out,&extra);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn sha_rows(out: &mut std::byte_writer::Writer, image: &[u8], long: bool) -> Option<()> uses alloc,fs {
+    let size = if long { json(b"sha512.clear")? } else { json(b"sha2.clear")? };
+    let trace = if long { json(b"sha512.zero")? } else { json(b"sha2.zero")? };
+    let expected = if long { 128u64 } else { 64u64 };
+    if unsigned(&size,0)? != expected { return None; }
+    put(&mut out,b",");
+    if long { row(&mut out,&image,b"sha512::clear_tail",&size)?; }
+    else { row(&mut out,&image,b"sha2::clear_tail",&size)?; }
+    put(&mut out,b",");
+    if long { row(&mut out,&image,b"sha512::finalize",&trace)?; }
+    else { row(&mut out,&image,b"sha2::finalize",&trace)?; }
+    Some(())
+}
+
+fn claims() -> Option<Vec<u8>> uses alloc,fs {
+    let image = read(b"image")?;
+    let links = json(b"links")?;
+    let imports = array_offsets(&links,field(&links,0,b"imports"))?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    let mut comma = false;
+    let mut prior = 0u64;
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        let pos = imports[i];
+        let pc = unsigned(&links,item(&links,pos,0))?;
+        if i != 0 && pc <= prior { return None; }
+        prior = pc;
+        let name = string(&links,item(&links,pos,1))?;
+        if equal(&name,b"_memcpy") || equal(&name,b"_memmove") || equal(&name,b"_bzero") {
+            if comma { put(&mut out,b","); }
+            comma = true;
+            put_json(&mut out,&links,pos)?;
+        }
+    }
+    put(&mut out,b"],[");
+    let indices = visits()?;
+    row(&mut out,&image,b"payload::copy_bytes",&indices)?;
+    put(&mut out,b",");
+    let observed = json(b"observed")?;
+    let seen = encoded(&observed,field(&observed,0,b"seen"))?;
+    row(&mut out,&image,b"payload::finish_field",&seen)?;
+    put(&mut out,b",");
+    row(&mut out,&image,b"payload::put_span",b"null")?;
+    sha_rows(&mut out,&image,false)?;
+    sha_rows(&mut out,&image,true)?;
+    put(&mut out,b",");
+    row(&mut out,&image,b"text::write",b"null")?;
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn receipt() -> Option<Vec<u8>> uses alloc,fs {
+    let report = json(b"report")?;
+    let sites = count(&report,field(&report,0,b"sites"))?;
+    let sorted = std::json_order::sorted_ascii(&report)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    let mut out = writer();
+    put(&mut out,b"Verified memory import domains: ");
+    number(&mut out,sites as u64);
+    put(&mut out,b"\n");
+    put(&mut out,&pretty);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if equal(&mode,b"sha2-clear") { return clear(false); }
+    if equal(&mode,b"sha512-clear") { return clear(true); }
+    if equal(&mode,b"sha2-meta") { return finalize(false,true); }
+    if equal(&mode,b"sha512-meta") { return finalize(true,true); }
+    if equal(&mode,b"sha2-body") { return finalize(false,false); }
+    if equal(&mode,b"sha512-body") { return finalize(true,false); }
+    if equal(&mode,b"field") { return lemmas(false); }
+    if equal(&mode,b"bulk") { return lemmas(true); }
+    if equal(&mode,b"claims") { return claims(); }
+    if equal(&mode,b"receipt") { return receipt(); }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    let mut args = [0u8;32];
+    let mut extra = [0u8;1];
+    let n = os_arg(1,&mut args);
+    let last = os_arg(2,&mut extra);
+    if n <= 0 || last != -2 { return 1; }
+    match run(&args[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid linked memory evidence\n"); 1 },
+    }
+}

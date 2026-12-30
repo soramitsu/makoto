@@ -1,0 +1,113 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::json::field;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::object;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn same(a: &[u8], key: &[u8], b: &[u8], other: &[u8]) -> Option<()> uses alloc {
+    let x = encoded(&a,field(&a,0,&key))?;
+    let y = encoded(&b,field(&b,0,&other))?;
+    let left = std::json_order::sorted_ascii(&x)?;
+    let right = std::json_order::sorted_ascii(&y)?;
+    if !equal(&left,&right) { return None; }
+    Some(())
+}
+
+pub fn manifest(plan: &[u8], config: &[u8], doc: &[u8]) -> Option<Vec<u8>> {
+    same(&doc,b"cases",&plan,b"cases")?;
+    same(&doc,b"fields",&plan,b"fields")?;
+    same(&doc,b"observations",&plan,b"profiles")?;
+    same(&doc,b"model",&config,b"model")?;
+    same(&doc,b"runtime",&config,b"runtime")?;
+    let at = field(&doc,0,b"files");
+    let files = std::json_value::member_offsets(&doc,at)?;
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let name = string(&doc,files[i].key)?;
+        let pin = string(&doc,files[i].value)?;
+        if !std::path::is_normal_relative(&name) || find(&name,b"/",0) != name.len() ||
+           pin.len() != 64 || !std::hex::is_lowercase(&pin) { return None; }
+    }
+    let out = encoded(&doc,at)?;
+    if out.len() < 2 { return None; }
+    Some(out)
+}
+
+fn entry(out: &mut Vec<u8>, line: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let report = std::lean_reports::axiom_line(&line)?;
+
+    if report.declaration.end >= line.len() || report.declaration.start >= report.declaration.end ||
+       !equal(&line[report.declaration.start..report.declaration.end],&name) { return None; }
+    let mut items = writer();
+    put(&mut items,b"[");
+    for i in 0usize..report.dependencies.len() {
+        if i >= report.dependencies.len() { return None; }
+        let a = report.dependencies[i].start;
+        let b = report.dependencies[i].end;
+        if a >= b || b > line.len() ||
+           !std::byte_fields::contains_word(b"propext Quot.sound Classical.choice",&line[a..b]) {
+            return None;
+        }
+        if i > 0 { put(&mut items,b","); }
+        put(&mut items,b"\"");
+        put(&mut items,&line[a..b]);
+        put(&mut items,b"\"");
+    }
+    put(&mut items,b"]");
+    let deps = finish(items)?;
+    add(&mut out,&name,&deps,false)
+}
+
+fn ledger(commands: &[u8], log: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let opening = b"import ThumbCases\n";
+    let prefix = b"#print axioms ";
+    if !std::bytes::starts_with(&commands,&opening) { return None; }
+    let mut a = opening.len();
+    let mut b = 0usize;
+    let mut items: Vec<u8> = vec_new();
+    for i in 0usize..49 {
+        let cmd = std::byte_fields::text_line(&commands,a)?;
+        let line = std::byte_fields::text_line(&log,b)?;
+        if cmd.end-cmd.start <= prefix.len() ||
+           !std::bytes::starts_with(&commands[cmd.start..cmd.end],&prefix) { return None; }
+        entry(&mut items,&log[line.start..line.end],&commands[cmd.start+prefix.len()..cmd.end])?;
+        a = cmd.next;
+        b = line.next;
+    }
+    if a != commands.len() || b != log.len() { return None; }
+    object(&items)
+}
+
+// A parser failure, a failed import or a different failed theorem cannot
+// substitute for a refutation of the edited observation on its own line.
+fn rejected(targets: &[u8], log: &[u8]) -> Option<()> uses alloc {
+    let positions = std::json_value::array_offsets(&targets,0)?;
+    if positions.len() != 9 || occurrences(&log,b"error:") != 9 ||
+       occurrences(&log,b"is false") != 9 { return None; }
+    let mut p = 0usize;
+    for i in 0usize..9 {
+        if i >= positions.len() { return None; }
+        let hit = std::byte_pattern::search(&log,
+            b"ThumbWrong.lean:@d@:@d@: error: Tactic `decide` proved that the proposition",p)?;
+        if hit.captures.len() != 2 || (hit.start > 0 && log[hit.start-1] != 10) ||
+           std::decimal::parse_u64(&hit.captures[0])? != unsigned(&targets,positions[i])? {
+            return None;
+        }
+        p = hit.end;
+    }
+    Some(())
+}
+
+pub fn review(commands: &[u8], targets: &[u8], log: &[u8], negative: &[u8]) -> Option<Vec<u8>> {
+    rejected(&targets,&negative)?;
+    let rows = ledger(&commands,&log)?;
+    if rows.len() <= 2 { return None; }
+    Some(rows)
+}

@@ -1,0 +1,265 @@
+use std::byte_fields::text_line;
+use std::byte_fields::trim_ascii;
+use std::byte_pattern::match_at;
+use std::byte_pattern::search;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::occurrences;
+use std::file_args::read_argument;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::line_diff::unified_hunks;
+use std::source_text::replace_span;
+use std::source_text::replace_unique;
+use std::utf8::scalars;
+
+fn has(text: &[u8], token: &[u8]) -> bool {
+    find(&text,&token,0) < text.len()
+}
+
+fn word(c: u8) -> bool {
+    c == 95 || (48 <= c && c <= 57) || (65 <= c && c <= 90) || (97 <= c && c <= 122)
+}
+
+// Consume the complete disjunction. A choice in a comment or an
+// unrelated expression cannot supply a missing assertion.
+fn options(out: &mut Writer, raw: &[u8]) -> Option<()> uses alloc {
+    let span = trim_ascii(&raw);
+    let row = copy(&raw[span.start..span.end])?;
+    let start = match_at(&row,b"assert(c == ",0)?;
+    let mut offset = start.end;
+    while offset < row.len()
+        decreases row.len() - offset
+    {
+        let item = match_at(&row,b"Constraint_@w@",offset)?;
+        if item.end <= offset || item.end > row.len() { return None; }
+        if offset > start.end { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&row[offset..item.end]);
+        put(&mut out,b"\"");
+        if equal(&row[item.end..row.len()],b");") { return Some(()); }
+        let next = match_at(&row,b" | c == ",item.end)?;
+        if next.end <= offset || next.end > row.len() { return None; }
+        offset = next.end;
+    }
+    None
+}
+
+struct Counts {
+    sites: usize,
+    guarded: usize,
+    functions: usize,
+    unknown: bool,
+}
+
+fn inspect(out: &mut Writer, counts: &mut Counts, file: &[u8], text: &[u8]) -> Option<()> uses alloc {
+    let stub = b"function ConstrainUnpredictable which = {\n    return(__UNKNOWN_Constraint())\n}";
+    let count = occurrences(&text,&stub);
+    if count > 1 || counts.functions > 1 { return None; }
+    counts.functions += count;
+    if has(&text,b"function __UNKNOWN_Constraint () = undefined\n") { counts.unknown = true; }
+    let mut pos = 0usize;
+    let mut line = 1u64;
+    while pos < text.len()
+        decreases text.len() - pos
+    {
+        let span = text_line(&text,pos)?;
+        if span.end < pos || span.end > text.len() || span.next <= pos || span.next > text.len() || line > 16777216 {
+            return None;
+        }
+        let first = pos;
+        pos = span.next;
+        line += 1;
+        if first > span.end || !has(&text[first..span.end],b"ConstrainUnpredictable(") { continue; }
+        let row = copy(&text[first..span.end])?;
+        let call = search(&row,b"ConstrainUnpredictable(Unpredictable_@w@)",0)?;
+        if call.start >= row.len() || (call.start > 0 && word(row[call.start-1])) { continue; }
+        if call.captures.len() != 1 || counts.sites >= 288 { return None; }
+        if counts.sites > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&file);
+        put(&mut out,b",");
+        number(&mut out,line);
+        put(&mut out,b",\"Unpredictable_");
+        put(&mut out,&call.captures[0]);
+        put(&mut out,b"\",[");
+        counts.sites += 1;
+        let spaces = trim_ascii(&row);
+        let mut width = 0usize;
+        if has(&row,b"let c : Constraint =") || starts_with(&row[spaces.start..spaces.end],b"c = ") {
+            let next = text_line(&text,pos)?;
+            if pos > next.end || next.end > text.len() || counts.guarded >= 277 { return None; }
+            let raw = copy(&text[pos..next.end])?;
+            options(&mut out,&raw)?;
+            let chars = scalars(&raw)?;
+            width = chars.len();
+            counts.guarded += 1;
+        } else if !has(&row,b"match ") && !has(&row,b" == Constraint_") && !has(&row,b"let constraint_name : Constraint =") {
+            return None;
+        }
+        put(&mut out,b"],");
+        number(&mut out,width as u64);
+        put(&mut out,b"]");
+    }
+    Some(())
+}
+
+pub fn source(files: &[u8]) -> Option<Vec<u8>> {
+    if files.len() <= 2 { return None; }
+    let names = array_offsets(&files,0)?;
+    let mut counts = Counts { sites:0, guarded:0, functions:0, unknown:false };
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..names.len() {
+        if i >= names.len() || i > 16384 { return None; }
+        let name = string(&files,names[i])?;
+        let key = encode(&name)?;
+        let text = read_argument(i+3,12*1024*1024)?;
+        inspect(&mut out,&mut counts,&key,&text)?;
+    }
+    if counts.functions != 1 || !counts.unknown || counts.sites != 288 || counts.guarded != 277 { return None; }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// Only three replies are candidates for this policy. Intersect their
+// presence across all guarded uses of each key before choosing a reply.
+pub fn select(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() <= 2 { return None; }
+    let sites = array_offsets(&doc,0)?;
+    let mut keys = pool();
+    let mut masks = [7u8;288];
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let row = array_offsets(&doc,sites[i])?;
+        if row.len() != 2 { return None; }
+        let options = array_offsets(&doc,row[1])?;
+        if options.len() == 0 { continue; }
+        let name = string(&doc,row[0])?;
+        let index = intern(&mut keys,&name)?;
+        if index >= 288 { return None; }
+        let mut mask = 0u8;
+        for j in 0usize..options.len() {
+            if j >= options.len() { return None; }
+            if is_value(&doc,options[j],b"\"Constraint_NONE\"") { mask = mask | 1; }
+            if is_value(&doc,options[j],b"\"Constraint_UNDEF\"") { mask = mask | 2; }
+            if is_value(&doc,options[j],b"\"Constraint_FAULT\"") { mask = mask | 4; }
+        }
+        masks[index] = masks[index] & mask;
+    }
+    let order = ordered(&keys)?;
+    let mut out = writer();
+    let mut count = 0usize;
+    put(&mut out,b"{");
+    for i in 0usize..order.len() {
+        if i >= order.len() || order[i] >= 288 { return None; }
+        let bits = masks[order[i]];
+        if bits & 1 != 0 { continue; }
+        let key = entry(&keys,order[i])?;
+        if count > 0 { put(&mut out,b","); }
+        if count >= 9 { return None; }
+        count += 1;
+        let quoted = encode(&key)?;
+        put(&mut out,&quoted);
+        if bits & 2 != 0 {
+            put(&mut out,b":\"Constraint_UNDEF\"");
+        } else if bits & 4 != 0 && equal(&key,b"Unpredictable_LS64UNSUPPORTED") {
+            put(&mut out,b":\"Constraint_FAULT\"");
+        } else { return None; }
+    }
+    if count != 9 { return None; }
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn switch_body(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let rules = member_offsets(&doc,pos)?;
+    let mut out = writer();
+    put(&mut out,b"  switch (zwhich) {\n");
+    for i in 0usize..rules.len() {
+        if i >= rules.len() { return None; }
+        let key = string(&doc,rules[i].key)?;
+        let reply = string(&doc,rules[i].value)?;
+        put(&mut out,b"    case z");
+        put(&mut out,&key);
+        put(&mut out,b": zcbz35791 = z");
+        put(&mut out,&reply);
+        put(&mut out,b"; break;\n");
+    }
+    put(&mut out,b"    default: zcbz35791 = z__UNKNOWN_Constraint(UNIT); break;\n  }");
+    finish(out)
+}
+
+pub fn edit(doc: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 { return None; }
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 3 { return None; }
+    let start = unsigned(&doc,fields[0])? as usize;
+    let stop = unsigned(&doc,fields[1])? as usize;
+    if start >= stop || stop > code.len() { return None; }
+    let body = copy(&code[start..stop])?;
+    let before = b"  zcbz35791 = z__UNKNOWN_Constraint(UNIT);";
+    if occurrences(&code,&before) != 1 { return None; }
+    let after = switch_body(&doc,fields[2])?;
+    let changed = replace_unique(&body,&before,&after)?;
+    let offset = occurrences(&code[0..start],b"\n");
+    let hunk = unified_hunks(&body,&changed,3,offset,offset)?;
+    let patch = concat(b"--- a/armv9.c\n+++ b/armv9.c\n", &hunk)?;
+    let head = encode(&patch)?;
+    let mut out = writer();
+    put(&mut out,&head);
+    put(&mut out,b"\n");
+    put(&mut out,&code[0..start]);
+    put(&mut out,&changed);
+    put(&mut out,&code[stop..code.len()]);
+    finish(out)
+}
+
+// Read the emitted cases back in order. Reconstruct the previous body
+// independently and compare the full translation unit on both sides.
+pub fn recover(doc: &[u8], code: &[u8], original: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || original.len() == 0 { return None; }
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 3 { return None; }
+    let start = unsigned(&doc,fields[0])? as usize;
+    let stop = unsigned(&doc,fields[1])? as usize;
+    if start >= stop || stop > code.len() { return None; }
+    let body = copy(&code[start..stop])?;
+    let header = b"  switch (zwhich) {\n";
+    let base = find(&body,&header,0);
+    if base >= body.len() || occurrences(&body,&header) != 1 { return None; }
+    let open = match_at(&body,&header,base)?;
+    let mut pos = open.end;
+    let rules = member_offsets(&doc,fields[2])?;
+    for i in 0usize..rules.len() {
+        if i >= rules.len() { return None; }
+        let row = match_at(&body,b"    case z@w@: zcbz35791 = z@w@; break;\n",pos)?;
+        if row.captures.len() != 2 { return None; }
+        let key = string(&doc,rules[i].key)?;
+        let value = string(&doc,rules[i].value)?;
+        if !starts_with(&key,b"Unpredictable_") || !starts_with(&value,b"Constraint_") ||
+           !equal(&row.captures[0],&key) || !equal(&row.captures[1],&value) { return None; }
+        pos = row.end;
+    }
+    let close = match_at(&body,b"    default: zcbz35791 = z__UNKNOWN_Constraint(UNIT); break;\n  }",pos)?;
+    let prior = replace_span(&body,base,close.end,b"  zcbz35791 = z__UNKNOWN_Constraint(UNIT);")?;
+    let restored = replace_span(&code,start,stop,&prior)?;
+    if !equal(&restored,&original) { return None; }
+    Some(prior)
+}

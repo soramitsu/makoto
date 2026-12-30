@@ -15,7 +15,6 @@ use std::partial_bits::repeat;
 use std::json_pool::Table;
 use std::json_pool::get;
 use std::json_pool::length;
-use std::json_pool::encoded;
 use std::byte_pool::Pool;
 use std::byte_pool::pool;
 use std::byte_pool::locate;
@@ -240,11 +239,13 @@ struct State {
     steps: u64,
     failure: u8,
     returned: bool,
+    pending: bool,
+    vectors: VectorState,
 }
 
 fn state() -> State {
     State { impdef:127, fpcr:Word { ones:0, unknown:u64::MAX, width:64 },
-            choice:0, steps:0, failure:0, returned:false }
+            choice:0, steps:0, failure:0, returned:false, pending:false, vectors:vector_state() }
 }
 
 fn primitive(s: &mut State, name: &[u8], args: &[Value]) -> Option<Value> {
@@ -394,20 +395,15 @@ fn slot(names: &mut Pool, key: &[u8]) -> Option<Slot> uses alloc {
 fn program(raw: &[u8], compiled: bool) -> Option<Program> uses alloc {
     let mut t = std::json_pool::table();
     let root = std::json_pool::load(&mut t,&raw)?;
-    let mut p = Program { t:t, compiled:compiled, text:vec_new(), locals:pool(),
+    let text = std::json_pool::scalar_texts(&t)?;
+    let mut p = Program { t:t, compiled:compiled, text:text, locals:pool(),
                           slots:vec_new(), names:pool(), functions:vec_new() };
-    for i in 0usize..std::json_pool::size(&p.t) {
-        let token = encoded(&p.t,i)?;
-        let s = if starts_with(&token,b"\"") { string(&token,0)? }
-                else if starts_with(&token,b"[") { copy(b"")? }
-                else { copy(&token)? };
-        let q = slot(&mut p.locals,&s)?;
+    for i in 0usize..p.text.len() {
+        if i >= p.text.len() { return None; }
+        let q = slot(&mut p.locals,&p.text[i])?;
         let room = vec_try_reserve(&mut p.slots,1);
         if !room { return None; }
         vec_push(&mut p.slots,q);
-        let space = vec_try_reserve(&mut p.text,1);
-        if !space { return None; }
-        vec_push(&mut p.text,s);
     }
     for n in 0usize..length(&p.t,root)? {
         let f = get(&p.t,root,n)?;
@@ -473,11 +469,29 @@ fn fetch(p: &Program, env: &[Value], index: usize) -> Option<Value> {
     Some(single(v.b))
 }
 
-fn variable(p: &Program, s: &State, frame: &[Value], i: usize) -> Option<Value> {
+fn variable(p: &Program, s: &mut State, frame: &[Value], i: usize) -> Option<Value> uses alloc {
     if i >= p.text.len() { return None; }
+    if s.vectors.scalar >= 3 {
+        if tagged(&p,i,b"have_exception") { return Some(flag(s.pending)); }
+        if tagged(&p,i,b"FPCR") || tagged(&p,i,b"zFPCR") { return Some(s.vectors.before); }
+        if tagged(&p,i,b"UINT64_MAX") { return constant_image(&mut s.vectors,-1,64); }
+        if tagged(&p,i,b"bitzero") { return constant_image(&mut s.vectors,0,1); }
+        if tagged(&p,i,b"zPSTATE.zC") || tagged(&p,i,b"PSTATE.C") {
+            let carry = origin(&mut s.vectors,1,8)?;
+            return widen(&mut s.vectors,carry,if p.compiled { 64 } else { 1 },false);
+        }
+        if tagged(&p,i,b"zPSTATE.znRW") || tagged(&p,i,b"PSTATE.nRW") {
+            let a32 = if s.vectors.a64 { 0i128 } else { 1i128 };
+            return constant_image(&mut s.vectors,a32,if p.compiled { 64 } else { 1 });
+        }
+    }
     if tagged(&p,i,b"true") { return Some(flag(true)); }
     if tagged(&p,i,b"false") || tagged(&p,i,b"have_exception") { return Some(flag(false)); }
     if tagged(&p,i,b"undefined") { return Some(blank()); }
+    if s.vectors.vl != 0 {
+        if tagged(&p,i,b"z_Z") { return Some(single(atom(17,1))); }
+        if tagged(&p,i,b"z_P") { return Some(single(atom(17,2))); }
+    }
     if tagged(&p,i,b"UNIT") { return Some(unit()); }
     if tagged(&p,i,b"UINT64_MAX") { return Some(bits(word(u64::MAX,0,64)?)); }
     if tagged(&p,i,b"zFPCR") || tagged(&p,i,b"FPCR") || tagged(&p,i,b"zFPCR.zbits") ||
@@ -492,6 +506,28 @@ fn variable(p: &Program, s: &State, frame: &[Value], i: usize) -> Option<Value> 
     let end = p.text[i].len();
     let start = if starts_with(&p.text[i],b"z") { 1usize } else { 0usize };
     if start > end { return None; }
+    if s.vectors.scalar >= 3 {
+        if starts_with(&p.text[i][start..end],b"FEAT_AA64EL") && end-start == 12 {
+            if end == 0 || end > p.text[i].len() { return None; }
+            let level = p.text[i][end-1];
+            if level < 48 || level > 51 { return None; }
+            return number_value(level as i128-48);
+        }
+        if starts_with(&p.text[i][start..end],b"ShiftType_") ||
+           starts_with(&p.text[i][start..end],b"ExtendType_") {
+            return Some(single(atom(5,i as i128)));
+        }
+    }
+    if s.vectors.scalar == 2 {
+        if p.compiled && register_name(&p.text[i]) {
+            return physical(&mut s.vectors,register_index(&p.text[i])?);
+        }
+        if equal(&p.text[i][start..end],b"M32_User") || equal(&p.text[i][start..end],b"PSTATE.M") ||
+           equal(&p.text[i][start..end],b"PSTATE.zM") { return number_value(16); }
+        if equal(&p.text[i][start..end],b"M32_Monitor") { return number_value(22); }
+        if equal(&p.text[i][start..end],b"SS_Secure") { return Some(single(atom(18,1))); }
+        if equal(&p.text[i][start..end],b"Unpredictable_ZEROUPPER") { return Some(single(atom(19,0))); }
+    }
     if starts_with(&p.text[i][start..end],b"SRType_") ||
        starts_with(&p.text[i][start..end],b"Constraint_") ||
        starts_with(&p.text[i][start..end],b"FPRounding_") {
@@ -502,7 +538,7 @@ fn variable(p: &Program, s: &State, frame: &[Value], i: usize) -> Option<Value> 
     Some(v)
 }
 
-fn frame(p: &Program, f: usize, args: &[Value]) -> Option<Vec<Value>> uses alloc {
+fn frame(p: &Program, s: &State, f: usize, args: &[Value]) -> Option<Vec<Value>> uses alloc {
     let fields = get(&p.t,f,1)?;
     if length(&p.t,fields)? != args.len() { return None; }
     let mut data: Vec<Value> = vec_new();
@@ -515,6 +551,22 @@ fn frame(p: &Program, f: usize, args: &[Value]) -> Option<Vec<Value>> uses alloc
         if i >= args.len() { return None; }
         let index = get(&p.t,fields,i)?;
         assign(&p,&mut data,index,args[i])?;
+    }
+    // Sail's implicit sizes are derived from the formal bitvector.
+    if !p.compiled && args.len() > 0 && args[0].a.kind == 10 {
+        let key = get(&p.t,f,0)?;
+        if s.vectors.scalar == 4 || (s.vectors.scalar == 3 &&
+           (tagged(&p,key,b"Shift_C") || tagged(&p,key,b"ROR_C"))) ||
+           tagged(&p,key,b"Elem_read") || tagged(&p,key,b"asl_Int") || tagged(&p,key,b"Extend") {
+            let letter = if tagged(&p,key,b"Extend") { copy(b"M")? } else { copy(b"N")? };
+            match locate(&p.locals,&letter) {
+                Some(i) => {
+                    if i >= data.len() { return None; }
+                    data[i] = number_value(width_of(&s.vectors,args[0])? as i128)?;
+                },
+                None => {},
+            }
+        }
     }
     Some(data)
 }
@@ -553,7 +605,7 @@ fn arm(p: &Program, choices: usize, v: Value) -> Option<usize> {
 }
 
 fn dispatch(p: &Program, s: &mut State, name: usize, args: &[Value], pointer: bool)
-    -> Option<Value> {
+    -> Option<Value> uses alloc {
     if name >= p.text.len() { return None; }
     if starts_with(&p.text[name],b"KILL:") || starts_with(&p.text[name],b"CREATE:") ||
        starts_with(&p.text[name],b"RECREATE:") {
@@ -564,12 +616,15 @@ fn dispatch(p: &Program, s: &mut State, name: usize, args: &[Value], pointer: bo
         if !pointer || args.len() != 1 { return None; }
         return Some(args[0]);
     }
+    if s.vectors.scalar >= 3 { return wire_primitive(&p,&mut s,&p.text[name],&args); }
+    if s.vectors.scalar != 0 { return scalar_primitive(&mut s,&p.text[name],&args); }
+    if s.vectors.vl != 0 { return count_primitive(&mut s,&p.text[name],&args); }
     let result_value = primitive(&mut s,&p.text[name],&args)?;
     Some(result_value)
 }
 
 // Expression calls and nested Sail blocks descend in the same fuel
-// measure. Generated jumps must move forward inside the current function.
+// measure. Only the four explicitly bounded count loops may jump backwards.
 fn run(p: &Program, s: &mut State, env: &mut [Value], code: usize, block: bool,
        depth: usize) -> Option<Value> uses alloc
     decreases depth
@@ -579,26 +634,42 @@ fn run(p: &Program, s: &mut State, env: &mut [Value], code: usize, block: bool,
     if block {
         let size = length(&p.t,code)?;
         let mut pc = 0usize;
+        let looping = s.vectors.vl != 0 && s.vectors.scalar < 3 && p.compiled && count_loop(&p,code);
+        let mut fuel = if looping { 20000usize } else { size };
+        let mut last = unit();
         while pc < size
-            decreases size-pc
+            decreases fuel
         {
+            if fuel == 0 { return None; }
+            fuel -= 1;
             if s.steps >= 100000000 { return None; }
             s.steps += 1;
             let st = get(&p.t,code,pc)?;
             pc += 1;
+            let lower = if looping { 0usize } else { pc };
             let op = get(&p.t,st,0)?;
             let lhs = get(&p.t,st,1)?;
             if tagged(&p,op,b"jump") {
-                let next = destination(&p,lhs,pc,size)?;
-                if next < pc || next > size { return None; }
+                let next = destination(&p,lhs,lower,size)?;
+                if next < lower || next > size { return None; }
                 pc = next;
             } else if tagged(&p,op,b"declare") {
-                assign(&p,&mut env,lhs,blank())?;
+                store_cell(&p,&mut s.vectors,&mut env,lhs,blank())?;
+            } else if s.vectors.vl != 0 && tagged(&p,op,b"tuple") {
+                let expr = get(&p.t,st,2)?;
+                let pair = run(&p,&mut s,&mut env,expr,false,depth-1)?;
+                if s.vectors.scalar >= 3 && s.failure != 0 { return Some(unit()); }
+                if !pair.pair || length(&p.t,lhs)? != 2 { return None; }
+                store_cell(&p,&mut s.vectors,&mut env,get(&p.t,lhs,0)?,single(pair.a))?;
+                store_cell(&p,&mut s.vectors,&mut env,get(&p.t,lhs,1)?,single(pair.b))?;
+                let body = get(&p.t,st,3)?;
+                last = run(&p,&mut s,&mut env,body,true,depth-1)?;
+                if s.returned || s.failure != 0 { return Some(last); }
             } else if tagged(&p,op,b"assign") {
                 let expr = get(&p.t,st,2)?;
                 let value = run(&p,&mut s,&mut env,expr,false,depth-1)?;
                 if s.failure != 0 { return Some(unit()); }
-                assign(&p,&mut env,lhs,value)?;
+                store_cell(&p,&mut s.vectors,&mut env,lhs,value)?;
             } else {
                 let value = run(&p,&mut s,&mut env,lhs,false,depth-1)?;
                 if s.failure != 0 { return Some(unit()); }
@@ -607,32 +678,43 @@ fn run(p: &Program, s: &mut State, env: &mut [Value], code: usize, block: bool,
                     return Some(value);
                 } else if tagged(&p,op,b"test") {
                     if !test(value)? {
-                        let next = destination(&p,get(&p.t,st,2)?,pc,size)?;
-                        if next < pc || next > size { return None; }
+                        let next = destination(&p,get(&p.t,st,2)?,lower,size)?;
+                        if next < lower || next > size { return None; }
                         pc = next;
                     }
                 } else if tagged(&p,op,b"if") || tagged(&p,op,b"match") {
                     let branch = if tagged(&p,op,b"if") {
                         get(&p.t,st,if test(value)? { 2 } else { 3 })?
                     } else {
-                        arm(&p,get(&p.t,st,2)?,value)?
+                        if s.vectors.scalar >= 3 {
+                            wire_arm(&p,&s.vectors,get(&p.t,st,2)?,value)?
+                        } else { arm(&p,get(&p.t,st,2)?,value)? }
                     };
                     let v = run(&p,&mut s,&mut env,branch,true,depth-1)?;
                     if s.returned || s.failure != 0 { return Some(v); }
+                    last = v;
                 } else if !tagged(&p,op,b"eval") { return None; }
+                else { last = value; }
             }
         }
-        return Some(unit());
+        if s.vectors.vl == 0 { return Some(unit()); }
+        return Some(last);
     }
     let op = get(&p.t,code,0)?;
     let first = get(&p.t,code,1)?;
-    if tagged(&p,op,b"var") { return variable(&p,&s,&env,first); }
+    if s.vectors.vl != 0 && tagged(&p,op,b"block") {
+        let v = run(&p,&mut s,&mut env,first,true,depth-1)?;
+        return Some(v);
+    }
+    if tagged(&p,op,b"var") { return variable(&p,&mut s,&env,first); }
     if first >= p.text.len() { return None; }
     if tagged(&p,op,b"string") {
         let is_flag = find(&p.text[first],b"IMPLEMENTED",0) < p.text[first].len();
         return Some(single(atom(if is_flag { 6 } else { 7 },first as i128)));
     }
-    if tagged(&p,op,b"lit") { return literal(&p.text[first],0); }
+    if tagged(&p,op,b"lit") {
+        return read_literal(&mut s.vectors,&p.text[first],0);
+    }
     if tagged(&p,op,b"call") {
         let group = get(&p.t,code,2)?;
         let argc = length(&p.t,group)?;
@@ -641,7 +723,12 @@ fn run(p: &Program, s: &mut State, env: &mut [Value], code: usize, block: bool,
             let index = get(&p.t,number,1)?;
             if argc != 1 || !label(&p,number,b"lit") || index >= p.text.len() { return None; }
             let ty = if tagged(&p,first,b"INT64_C") { 1usize } else { 2usize };
-            return literal(&p.text[index],ty);
+            return read_literal(&mut s.vectors,&p.text[index],ty);
+        }
+        if s.vectors.scalar == 1 && !p.compiled && argc == 0 && tagged(&p,first,b"Zeros") {
+            let index = locate(&p.locals,b"M")?;
+            if index >= env.len() { return None; }
+            return constant_image(&mut s.vectors,0,small(env[index])?);
         }
         let mut start = 0usize;
         let mut dest = 0usize;
@@ -652,20 +739,24 @@ fn run(p: &Program, s: &mut State, env: &mut [Value], code: usize, block: bool,
                 dest = get(&p.t,head,1)?;
             }
         }
-        let mut values = [blank();5];
-        if argc < start || argc-start > 5 { return None; }
+        if s.vectors.vl != 0 && tagged(&p,first,b"vector_update_zz5vecz8z5bvz9") {
+            let bank = get(&p.t,group,1)?;
+            if start != 1 || !label(&p,bank,b"var") || get(&p.t,bank,1)? != dest { return None; }
+        }
+        let mut values = [blank();8];
+        if argc < start || argc-start > 8 || (s.vectors.scalar != 2 && argc-start > 5) { return None; }
         let count = argc-start;
         for j in 0usize..count {
-            if j >= 5 || start > 1 { return None; }
+            if j >= 8 || start > 1 { return None; }
             let expr = get(&p.t,group,start+j)?;
             let v = run(&p,&mut s,&mut env,expr,false,depth-1)?;
             if s.failure != 0 { return Some(unit()); }
             values[j] = v;
         }
-        if first >= p.text.len() || count > 5 { return None; }
+        if first >= p.text.len() || count > 8 { return None; }
         let value = match called(&p,&p.text[first]) {
             Some(f) => {
-                let mut locals = frame(&p,f,&values[0..count])?;
+                let mut locals = frame(&p,&s,f,&values[0..count])?;
                 let body = get(&p.t,f,2)?;
                 let result_cell = run(&p,&mut s,&mut locals,body,true,depth-1)?;
                 if s.failure != 0 { return Some(unit()); }
@@ -679,7 +770,7 @@ fn run(p: &Program, s: &mut State, env: &mut [Value], code: usize, block: bool,
             },
         };
         if start != 0 {
-            assign(&p,&mut env,dest,value)?;
+            store_cell(&p,&mut s.vectors,&mut env,dest,value)?;
             return Some(unit());
         }
         return Some(value);
@@ -697,15 +788,19 @@ fn run(p: &Program, s: &mut State, env: &mut [Value], code: usize, block: bool,
         let c = get(&p.t,code,3)?;
         if label(&p,b,b"var") && label(&p,c,b"var") &&
            tagged(&p,get(&p.t,b,1)?,b"RMode") && tagged(&p,get(&p.t,c,1)?,b"RMode") {
+            if s.vectors.scalar >= 3 { return subrange(&mut s.vectors,x,23,22); }
             return Some(bits(extract(bitword(x)?,22,2)?));
         }
         let hi = run(&p,&mut s,&mut env,b,false,depth-1)?;
         let lo = run(&p,&mut s,&mut env,c,false,depth-1)?;
+        if s.vectors.vl != 0 { return count_slice(&mut s.vectors,x,hi,lo); }
         return sliced(x,small(hi)?,small(lo)?);
     }
     let y = run(&p,&mut s,&mut env,b,false,depth-1)?;
     if s.failure != 0 { return Some(unit()); }
     if op >= p.text.len() { return None; }
+    if s.vectors.scalar >= 3 { return wire_binary(&p,&mut s.vectors,&p.text[op],x,y); }
+    if s.vectors.vl != 0 { return count_binary(&mut s.vectors,&p.text[op],x,y); }
     binary(&p.text[op],x,y)
 }
 
@@ -713,7 +808,7 @@ fn invoke(p: &Program, s: &mut State, name: &[u8], args: &[Value]) -> Option<Val
     s.returned = false;
     s.failure = 0;
     let f = function(&p,&name)?;
-    let mut locals = frame(&p,f,&args)?;
+    let mut locals = frame(&p,&s,f,&args)?;
     let code = get(&p.t,f,2)?;
     let value = run(&p,&mut s,&mut locals,code,true,96)?;
     if s.failure != 0 { return Some(unit()); }
@@ -1197,7 +1292,47 @@ fn adapt(key: &[u8], raw: &[u8], compiled: bool) -> Option<Vec<u8>> uses alloc {
     copy(&raw)
 }
 
-fn prepare(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+// Bind each normalized program to the unique Sail definition. Twelve
+// primitives use source templates and independently executed generated C.
+fn count_sources(d: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !contains(&source,b"function ConstrainUnpredictableBool which = {\n    return(__UNKNOWN_boolean())\n}") ||
+       !contains(&source,b"function __UNKNOWN_boolean() : unit -> bool = undefined") { return None; }
+    let names = array_offsets(&d,item(&d,0,0))?;
+    let fixed = item(&d,0,1);
+    if names.len() != 20 { return None; }
+    let mut keys = pool();
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let key = string(&d,names[i])?;
+        let id = intern(&mut keys,&key)?;
+        if id != i { return None; }
+        let body = sail_definition(&source,&key)?;
+        if i >= 8 {
+            let reference = string(&d,std::json::field(&d,fixed,&key))?;
+            let normalized = std::source_text::words(&body)?;
+            if !equal(&normalized,&reference) { return None; }
+        }
+        let name = encode(&key)?;
+        let text = encode(&body)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&name);
+        put(&mut out,b":");
+        put(&mut out,&text);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn count_adapt(key: &[u8], raw: &[u8], compiled: bool) -> Option<Vec<u8>> uses alloc {
+    if !compiled { return replace_all(&raw,b"2 ^ (N - 1)",b"pow2(N - 1)"); }
+    if !equal(&key,b"FloorPow2") { return copy(&raw); }
+    if contains(&raw,b"for_start_") { return None; }
+    replace_all(&raw,b"while_",b"for_start_")
+}
+
+fn prepare(d: &[u8], mode: u8) -> Option<Vec<u8>> uses alloc {
     let rows = array_offsets(&d,0)?;
     let mut out = writer();
     put(&mut out,b"[");
@@ -1207,7 +1342,9 @@ fn prepare(d: &[u8]) -> Option<Vec<u8>> uses alloc {
         let key = string(&d,item(&d,row,0))?;
         let raw = string(&d,item(&d,row,1))?;
         let compiled = boolean(&d,item(&d,row,2))?;
-        let body = adapt(&key,&raw,compiled)?;
+        let body = if mode == 2 { scalar_adapt(&key,&raw,compiled)? }
+                   else if mode == 1 { count_adapt(&key,&raw,compiled)? }
+                   else { adapt(&key,&raw,compiled)? };
         let literal = encode(&body)?;
         if i > 0 { put(&mut out,b","); }
         put(&mut out,&literal);
@@ -1216,9 +1353,9 @@ fn prepare(d: &[u8]) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
-fn mutations(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+fn mutations(d: &[u8], expected: usize) -> Option<Vec<u8>> uses alloc {
     let rules = array_offsets(&d,item(&d,0,2))?;
-    if rules.len() != 8 { return None; }
+    if rules.len() != expected { return None; }
     let mut out = writer();
     put(&mut out,b"[");
     for i in 0usize..rules.len() {
@@ -1284,15 +1421,37 @@ fn probe(p: &Program, id: u64) -> Option<Vec<u8>> uses alloc {
     copy(b"true\n")
 }
 
-fn handle() -> Option<Vec<u8>> uses alloc,fs,env {
+fn handle(error: &mut Writer) -> Option<Vec<u8>> uses alloc,fs,env {
     let mut name = [0u8;32];
     let n = os_arg(1,&mut name);
     if n <= 0 { return None; }
     let mode = copy(&name[0..n as usize])?;
     let raw = read_argument(2,128*1024*1024)?;
     let d = compact(&raw)?;
-    if equal(&mode,b"prepare") { return prepare(&d); }
-    if equal(&mode,b"mutations") { return mutations(&d); }
+    if equal(&mode,b"prepare") { return prepare(&d,0); }
+    if equal(&mode,b"count-prepare") { return prepare(&d,1); }
+    if equal(&mode,b"scalar-prepare") { return prepare(&d,2); }
+    if equal(&mode,b"scalar-source") || equal(&mode,b"register-source") {
+        let base = read_argument(3,128*1024*1024)?;
+        let physical_bank = equal(&mode,b"register-source");
+        if physical_bank {
+            let model = read_argument(4,512*1024*1024)?;
+            check_register_source(&base,&model)?;
+        }
+        return scalar_sources(&d,&base,physical_bank);
+    }
+    if equal(&mode,b"scalar-helpers") || equal(&mode,b"scalar-bank") {
+        let c = boolean(&d,item(&d,0,0))?;
+        let body = std::json_value::encoded(&d,item(&d,0,1))?;
+        let p = program(&body,c)?;
+        return scalar_rows(&p,equal(&mode,b"scalar-bank"),&mut error);
+    }
+    if equal(&mode,b"count-source") {
+        let source = read_argument(3,128*1024*1024)?;
+        return count_sources(&d,&source);
+    }
+    if equal(&mode,b"mutations") { return mutations(&d,8); }
+    if equal(&mode,b"immediate-edits") { return mutations(&d,26); }
     if equal(&mode,b"probe") {
         let id = unsigned(&d,item(&d,0,0))?;
         let data = std::json_value::encoded(&d,item(&d,0,1))?;
@@ -1303,14 +1462,1788 @@ fn handle() -> Option<Vec<u8>> uses alloc,fs,env {
     let gen = std::json_value::encoded(&d,item(&d,0,1))?;
     let left = program(&src,false)?;
     let right = program(&gen,true)?;
+    if equal(&mode,b"shifts") { return shift_tables(&left,&right,&mut error); }
+    if equal(&mode,b"carry") { return carry_tables(&left,&right,&mut error); }
+    if equal(&mode,b"immediates") { return immediate_tables(&left,&right,&mut error); }
+    if equal(&mode,b"counts") { return count_helpers(&left,&right); }
     if equal(&mode,b"banks") { return banks(&left,&right,&d,item(&d,0,2)); }
     if equal(&mode,b"masks") { return paired(&left,&right); }
     None
 }
 
 fn main() -> u8 uses alloc,env,fs,io {
-    match handle() {
+    let mut error = writer();
+    let checked_programs = handle(&mut error);
+    match checked_programs {
         Some(out) => { print_bytes(&out); 0 },
-        None => { eprint_bytes(b"invalid reply programs\n"); 1 },
+        None => {
+            match finish(error) {
+                Some(msg) => {
+                    if msg.len() != 0 { eprint_bytes(&msg); eprint_bytes(b"\n"); return 1; }
+                },
+                None => {},
+            }
+            eprint_bytes(b"invalid reply programs\n");
+            1
+        },
     }
+}
+// Pattern-count vectors carry each bit's origin. Constants are 1 and 2,
+// symbols start at 3. Scalars keep their original machine-word semantics.
+// A vector cell (10) indexes a column-local arena. Tags 11 and 12 record
+// signed/unsigned interpretation. 13 is a symbolic integer, 14 is a wide
+// bound, 15 and 16 are their low slices, and 17 identifies a register bank.
+// Tags 18 and 19 distinguish the security state and the ZEROUPPER choice.
+struct VectorState {
+    images: Vec<Vec<u32>>,
+    vl: usize,
+    region: u8,
+    high: i128,
+    low: i128,
+    queries: usize,
+    bank: i128,
+    index: usize,
+    before: Value,
+    write: Value,
+    // 1 and 2 replay scalar helpers and physical registers. 3 and 4
+    // replay immediate and shift helpers with one symbol per input bit.
+    scalar: u8,
+    access: u8,
+    secure: bool,
+    a64: bool,
+}
+
+fn vector_state() -> VectorState {
+    VectorState { images:vec_new(), vl:0, region:0, high:0, low:0, queries:0,
+                  bank:0, index:0, before:blank(), write:blank(),
+                  scalar:0, access:0, secure:false, a64:false }
+}
+
+fn save_image(s: &mut VectorState, data: &[u32]) -> Option<Value> uses alloc {
+    let id = s.images.len();
+    if data.len() == 0 || data.len() > 2048 || id >= 8192 { return None; }
+    let mut cells: Vec<u32> = vec_new();
+    let room = vec_try_reserve(&mut cells,data.len());
+    if !room { return None; }
+    for i in 0usize..data.len() {
+        if i >= data.len() || data[i] == 0 { return None; }
+        let free = vec_try_reserve(&mut cells,1);
+        if !free { return None; }
+        vec_push(&mut cells,data[i]);
+    }
+    let space = vec_try_reserve(&mut s.images,1);
+    if !space { return None; }
+    vec_push(&mut s.images,cells);
+    Some(single(atom(10,id as i128)))
+}
+
+fn image(v: Value) -> Option<usize> {
+    if v.pair || v.a.kind != 10 || v.a.n < 0 || v.a.n >= 8192 { return None; }
+    Some(v.a.n as usize)
+}
+
+fn width_of(s: &VectorState, v: Value) -> Option<usize> {
+    let id = image(v)?;
+    if id >= s.images.len() { return None; }
+    Some(s.images[id].len())
+}
+
+fn origin(s: &mut VectorState, size: usize, first: usize) -> Option<Value> uses alloc {
+    if size == 0 || size > 2048 || first > 4096 { return None; }
+    let mut cells = [0u32;2048];
+    for i in 0usize..size {
+        if i >= 2048 { return None; }
+        cells[i] = (first+i+3) as u32;
+    }
+    save_image(&mut s,&cells[0..size])
+}
+
+fn vector_limit(v: Value) -> Option<usize> {
+    let n = integer(v)?;
+    if n < 0 || n > 2048 { return None; }
+    Some(n as usize)
+}
+
+fn subrange(s: &mut VectorState, v: Value, high: usize, low: usize) -> Option<Value> uses alloc {
+    let id = image(v)?;
+    if id >= s.images.len() || low > high || high >= 2048 { return None; }
+    let count = high-low+1;
+    let mut cells = [0u32;2048];
+    let room = std::symbolic_bits::transfer(&mut cells,0,&s.images[id],low,count);
+    if !room { return None; }
+    save_image(&mut s,&cells[0..count])
+}
+
+fn change_bits(s: &mut VectorState, x: Value, high: usize, low: usize, y: Value)
+    -> Option<Value> uses alloc {
+    let i = image(x)?;
+    let j = image(y)?;
+    if i >= s.images.len() || j >= s.images.len() { return None; }
+    let n = s.images[i].len();
+    if n > 2048 || low > high || high >= n || s.images[j].len() != high-low+1 { return None; }
+    let mut cells = [0u32;2048];
+    let initial = std::symbolic_bits::transfer(&mut cells,0,&s.images[i],0,n);
+    let patch = std::symbolic_bits::transfer(&mut cells,low,&s.images[j],0,high-low+1);
+    if !initial || !patch { return None; }
+    save_image(&mut s,&cells[0..n])
+}
+
+fn widen(s: &mut VectorState, x: Value, size: usize, sign: bool) -> Option<Value> uses alloc {
+    let id = image(x)?;
+    if id >= s.images.len() { return None; }
+    let n = s.images[id].len();
+    if n == 0 || n > size || size > 2048 { return None; }
+    let mut cells = [1u32;2048];
+    let room = std::symbolic_bits::transfer(&mut cells,0,&s.images[id],0,n);
+    if !room { return None; }
+    if sign {
+        for i in n..size {
+            if i >= 2048 { return None; }
+            cells[i] = cells[n-1];
+        }
+    }
+    save_image(&mut s,&cells[0..size])
+}
+
+// Independently check each output cell against its original position,
+// including the cells outside the written lane.
+fn preserved(s: &VectorState, value: Value, size: usize, start: usize, count: usize,
+             first: usize, replacement: usize) -> Option<()> {
+    let id = image(value)?;
+    if id >= s.images.len() || s.images[id].len() != size || size > 2048 ||
+       start > size || count > size-start || first > 4096 || replacement > 4096 { return None; }
+    for i in 0usize..size {
+        if i >= 2048 || id >= s.images.len() || i >= s.images[id].len() { return None; }
+        let k = if i >= start && i < start+count { replacement+(i-start) } else { first+i };
+        if s.images[id][i] != (k+3) as u32 { return None; }
+    }
+    Some(())
+}
+
+
+// Bound loop replay to the helpers where the generated code contains a
+// source iteration. Other reader modes continue to require forward jumps.
+fn body_of(p: &Program, key: &[u8]) -> Option<usize> {
+    get(&p.t,function(&p,&key)?,2)
+}
+
+fn count_loop(p: &Program, code: usize) -> bool {
+    body_of(&p,b"FirstActive") == Some(code) || body_of(&p,b"LastActive") == Some(code) ||
+    body_of(&p,b"NoneActive") == Some(code) || body_of(&p,b"FloorPow2") == Some(code)
+}
+
+fn magnitude(v: Value) -> Option<i128>
+    ensures match result { Some(n) => n >= -18446744073709551616i128 && n <= 18446744073709551616i128,
+                           None => true, }
+{
+    if v.pair || (v.a.kind != 1 && v.a.kind != 14) ||
+       v.a.n < -18446744073709551616i128 || v.a.n > 18446744073709551616i128 { return None; }
+    Some(v.a.n)
+}
+
+fn count_number(n: i128) -> Option<Value> {
+    if n < -18446744073709551616i128 || n > 18446744073709551616i128 { return None; }
+    if n < -9223372036854775808i128 || n > 9223372036854775807i128 { return Some(single(atom(14,n))); }
+    number_value(n)
+}
+
+fn count_slice(s: &mut VectorState, x: Value, hi: Value, lo: Value) -> Option<Value> uses alloc {
+    let a = vector_limit(hi)?;
+    let b = vector_limit(lo)?;
+    if x.a.kind == 10 { return subrange(&mut s,x,a,b); }
+    if a >= 64 || b != 0 || x.pair { return None; }
+    if s.scalar != 0 {
+        if x.a.kind == 13 { return origin(&mut s,a+1,0); }
+        return constant_image(&mut s,magnitude(x)?,a+1);
+    }
+    let mut cell = if x.a.kind == 13 { atom(16,0) } else { atom(15,magnitude(x)?) };
+    cell.bits.width = a+1;
+    Some(single(cell))
+}
+
+fn count_binary(s: &mut VectorState, key: &[u8], a: Value, b: Value) -> Option<Value> uses alloc {
+    if s.scalar != 0 {
+        if equal(&key,b"!=") { return Some(flag(!same_value(a,b)?)); }
+        if a.a.kind == 10 || b.a.kind == 10 {
+            if !equal(&key,b"pair") { return scalar_binary(&mut s,&key,a,b); }
+        }
+    }
+    if equal(&key,b"pair") && !a.pair && !b.pair {
+        return Some(Value { a:a.a, b:b.a, pair:true });
+    }
+    if equal(&key,b"==") || equal(&key,b"&") || equal(&key,b"|") ||
+       equal(&key,b"<<") || equal(&key,b"@") { return binary(&key,a,b); }
+    let y = magnitude(b)?;
+    let above = equal(&key,b">") || equal(&key,b"gt");
+    let below = equal(&key,b"<") || equal(&key,b"lt");
+    if a.a.kind == 13 && !a.pair {
+        // The arbitrary integer can lie above the maximum, below the
+        // minimum, or between them. Verify the exact questions asked.
+        if s.queries == 0 && above && y == s.high {
+            s.queries = 1;
+            return Some(flag(s.region == 1));
+        }
+        if s.queries == 1 && below && y == s.low {
+            s.queries = 2;
+            return Some(flag(s.region == 2));
+        }
+        return None;
+    }
+    let x = magnitude(a)?;
+    if above { return Some(flag(x > y)); }
+    if below { return Some(flag(x < y)); }
+    if equal(&key,b">=") || equal(&key,b"gteq") { return Some(flag(x >= y)); }
+    if equal(&key,b"<=") || equal(&key,b"lteq") { return Some(flag(x <= y)); }
+    if equal(&key,b"eq_int") { return Some(flag(x == y)); }
+    if equal(&key,b"zneq_int") { return Some(flag(x != y)); }
+    if equal(&key,b"+") || equal(&key,b"add_int") { return count_number(x+y); }
+    if equal(&key,b"-") || equal(&key,b"sub_int") { return count_number(x-y); }
+    if equal(&key,b"*") || equal(&key,b"mult_int") {
+        if x < 0 || y < 0 || x > 2048 || y > 2048 { return None; }
+        return count_number(x*%y);
+    }
+    if x < 0 || x > 2048 || y <= 0 || y > 2048 { return None; }
+    if equal(&key,b"MOD") || equal(&key,b"zfmod_int") { return number_value(x%y); }
+    if equal(&key,b"DIV") || equal(&key,b"ediv_int") || equal(&key,b"zfdiv_int") {
+        if x%y != 0 { return None; }
+        return number_value(x/y);
+    }
+    None
+}
+
+fn predicate_bit(s: &VectorState, x: Value, i: usize) -> Option<bool> {
+    let id = image(x)?;
+    if id >= s.images.len() || i >= s.images[id].len() { return None; }
+    let cell = s.images[id][i];
+    if cell != 1 && cell != 2 { return None; }
+    Some(cell == 2)
+}
+
+fn scan_predicate(s: &VectorState, name: &[u8], mask: Value, values: Value, width: usize)
+    -> Option<Value> {
+    let n = width_of(&s,mask)?;
+    if n > 256 || n != width_of(&s,values)? || width < 8 || width > 64 || width%8 != 0 { return None; }
+    let first = equal(&name,b"FirstActive");
+    let none = equal(&name,b"NoneActive");
+    if !first && !none && !equal(&name,b"LastActive") { return None; }
+    let stride = width/8;
+    if stride == 0 { return None; }
+    let mut result_bit = none;
+    for i in 0usize..n {
+        if i%stride == 0 && predicate_bit(&s,mask,i)? {
+            let active = predicate_bit(&s,values,i)?;
+            if none { result_bit = result_bit && !active; }
+            else { result_bit = active; }
+            if first { break; }
+        }
+    }
+    Some(bits(word(if result_bit { 1u64 } else { 0u64 },0,1)?))
+}
+
+fn count_primitive(s: &mut State, key: &[u8], a: &[Value]) -> Option<Value> uses alloc {
+    if equal(&key,b"CurrentVL_read") || equal(&key,b"zCurrentVL_read") {
+        return number_value(s.vectors.vl as i128);
+    }
+    if equal(&key,b"UNDEFINED:lbits") { return Some(blank()); }
+    if a.len() == 0 { return None; }
+    let x = a[0];
+    if equal(&key,b"z__id") && a.len() == 1 { return Some(x); }
+    if equal(&key,b"FloorPow2") && a.len() == 1 {
+        let v = vector_limit(x)?;
+        if v == 0 || (v&(v-1)) != 0 { return None; }
+        return Some(x);
+    }
+    if equal(&key,b"pow2") && a.len() == 1 {
+        let exponent = small(x)?;
+        return count_number(1i128 <<% (exponent as u32));
+    }
+    if (equal(&key,b"negate") || equal(&key,b"neg_int")) && a.len() == 1 {
+        return count_number(-magnitude(x)?);
+    }
+    if equal(&key,b"zZeros") { return primitive(&mut s,b"Zeros",&a); }
+    if equal(&key,b"zget_R") && a.len() == 1 {
+        if s.vectors.bank != 0 || vector_limit(x)? != s.vectors.index { return None; }
+        return Some(s.vectors.before);
+    }
+    if equal(&key,b"zset_R") && a.len() == 2 {
+        if s.vectors.bank != 0 || vector_limit(x)? != s.vectors.index || s.vectors.write.a.kind != 0 {
+            return None;
+        }
+        s.vectors.write = a[1];
+        return Some(unit());
+    }
+    if x.a.kind == 17 && a.len() >= 2 {
+        if x.a.n != s.vectors.bank || vector_limit(a[1])? != s.vectors.index { return None; }
+        if equal(&key,b"vector_access_zz5vecz8z5bvz9") && a.len() == 2 {
+            return Some(s.vectors.before);
+        }
+        if equal(&key,b"vector_update_zz5vecz8z5bvz9") && a.len() == 3 && s.vectors.write.a.kind == 0 {
+            s.vectors.write = a[2];
+            return Some(unit());
+        }
+        return None;
+    }
+    if x.a.kind == 10 && !x.pair {
+        let width = width_of(&s.vectors,x)?;
+        if equal(&key,b"length_lbits") { return number_value(width as i128); }
+        let signed = equal(&key,b"SInt") || equal(&key,b"sail_signed");
+        if signed || equal(&key,b"UInt") || equal(&key,b"sail_unsigned") {
+            return Some(single(atom(if signed { 11 } else { 12 },x.a.n)));
+        }
+        if a.len() < 2 { return None; }
+        let y = a[1];
+        if equal(&key,b"bitvector_access") {
+            let active = predicate_bit(&s.vectors,x,vector_limit(y)?)?;
+            return Some(bits(word(if active { 1u64 } else { 0u64 },0,64)?));
+        }
+        let sign = equal(&key,b"SignExtend") || equal(&key,b"sign_extend");
+        if sign || equal(&key,b"ZeroExtend") || equal(&key,b"zero_extend") {
+            return widen(&mut s.vectors,x,vector_limit(y)?,sign);
+        }
+        if equal(&key,b"CONVERT_OF:lbits:fbits") && a.len() == 3 {
+            let n = numeric(y)?;
+            if n == 0 || n > 64 || n > width as u64 || !test(a[2])? { return None; }
+            return subrange(&mut s.vectors,x,(n-1) as usize,0);
+        }
+        if equal(&key,b"CONVERT_OF:fbits:lbits") && a.len() == 2 && test(y)? {
+            return widen(&mut s.vectors,x,64,false);
+        }
+        if (equal(&key,b"CONVERT_OF:lbits:sbits") || equal(&key,b"CONVERT_OF:sbits:lbits") ||
+            equal(&key,b"CONVERT_OF:sbits:fbits")) && test(a[a.len()-1])? { return Some(x); }
+        if a.len() < 3 { return None; }
+        if equal(&key,b"vector_subrange_lbits") {
+            return subrange(&mut s.vectors,x,vector_limit(y)?,vector_limit(a[2])?);
+        }
+        if equal(&key,b"vector_update_subrange_lbits") && a.len() == 4 {
+            return change_bits(&mut s.vectors,x,vector_limit(y)?,vector_limit(a[2])?,a[3]);
+        }
+        return scan_predicate(&s.vectors,&key,x,y,vector_limit(a[2])?);
+    }
+    if equal(&key,b"zinteger_subrange") && a.len() == 3 {
+        return count_slice(&mut s.vectors,x,a[1],a[2]);
+    }
+    if a.len() == 2 && !equal(&key,b"sail_assert") && !equal(&key,b"assert") &&
+       !starts_with(&key,b"CONVERT_OF:") {
+        return count_binary(&mut s.vectors,&key,x,a[1]);
+    }
+    primitive(&mut s,&key,&a)
+}
+
+
+fn check_saturation(p: &Program, s: &mut State) -> Option<()> uses alloc {
+    let widths = [16usize,32,64];
+    for i in 0usize..3 {
+        let n = widths[i];
+        if n < 16 || n > 64 { return None; }
+        for j in 0usize..2 {
+            let positive = j == 0;
+            let power = if positive { n } else { n-1 };
+            let limit = 1i128 <<% (power as u32);
+            if limit <= 0 || limit > 18446744073709551616i128 { return None; }
+            s.vectors.low = if positive { 0i128 } else { -limit };
+            s.vectors.high = limit-1;
+            let symbols = origin(&mut s.vectors,n,0)?;
+            let signedness = flag(positive);
+            let got_args = [symbols,signedness];
+            let got = checked(&p,&mut s,b"asl_Int",&got_args)?;
+            if got.pair || got.a.kind != (if positive { 12u8 } else { 11u8 }) { return None; }
+            preserved(&s.vectors,single(atom(10,got.a.n)),n,0,0,0,0)?;
+            let wide_args = [symbols,number_value(64)?,signedness];
+            let wide = checked(&p,&mut s,b"Extend",&wide_args)?;
+            let id = image(wide)?;
+            if id >= s.vectors.images.len() || s.vectors.images[id].len() != 64 { return None; }
+            for k in 0usize..64 {
+                let expect = if k < n { (k+3) as u32 } else if positive { 1u32 } else { (n+2) as u32 };
+                if id >= s.vectors.images.len() || k >= s.vectors.images[id].len() ||
+                   s.vectors.images[id][k] != expect { return None; }
+            }
+            for r in 0usize..3 {
+                s.vectors.region = r as u8;
+                s.vectors.queries = 0;
+                let args = [single(atom(13,0)),number_value(n as i128)?,signedness];
+                let v = checked(&p,&mut s,b"SatQ",&args)?;
+                if s.vectors.queries != (if r == 1 { 1usize } else { 2usize }) ||
+                   !v.pair || v.a.bits.width != n || test(single(v.b))? != (r != 0) { return None; }
+                if r == 0 {
+                    if v.a.kind != 16 { return None; }
+                } else {
+                    let bound = if r == 1 { s.vectors.high } else { s.vectors.low };
+                    if v.a.kind != 15 || v.a.n != bound { return None; }
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn check_moves(p: &Program, s: &mut State) -> Option<()> uses alloc {
+    s.vectors.bank = 0;
+    for n in 0usize..32 {
+        s.vectors.index = n;
+        s.vectors.write = blank();
+        let before = origin(&mut s.vectors,64,0)?;
+        s.vectors.before = before;
+        let reg = number_value(n as i128)?;
+        for i in 0usize..2 {
+            let width = if i == 0 { 32usize } else { 64usize };
+            let v_args = [reg,number_value(width as i128)?];
+            let v = checked(&p,&mut s,b"X_read",&v_args)?;
+            if n == 31 {
+                if bitword(v)?.width != width || numeric(v)? != 0 { return None; }
+            } else { preserved(&s.vectors,v,width,0,0,0,0)?; }
+        }
+        let value = origin(&mut s.vectors,64,64)?;
+        let wrote_args = [reg,number_value(64)?,value];
+        let wrote = checked(&p,&mut s,b"X_set",&wrote_args)?;
+        if wrote.a.kind != 4 { return None; }
+        if n == 31 {
+            if s.vectors.write.a.kind != 0 { return None; }
+        } else { preserved(&s.vectors,s.vectors.write,64,0,0,64,0)?; }
+    }
+    let sizes = [128usize,256,512,1024,2048];
+    for i in 0usize..5 {
+        let vl = sizes[i];
+        s.vectors.vl = vl;
+        for kind in 1usize..3 {
+            s.vectors.bank = kind as i128;
+            let width = if kind == 1 { vl } else { vl/8 };
+            let full = if kind == 1 { 2048usize } else { 256usize };
+            let slots = if kind == 1 { 32usize } else { 16usize };
+            let before = origin(&mut s.vectors,full,0)?;
+            s.vectors.before = before;
+            let value = origin(&mut s.vectors,width,full)?;
+            for slot_number in 0usize..slots {
+                s.vectors.index = slot_number;
+                s.vectors.write = blank();
+                let args = [number_value(slot_number as i128)?,number_value(width as i128)?,value];
+                if kind == 1 {
+                    let v = checked(&p,&mut s,b"Z_read",&args[0..2])?;
+                    preserved(&s.vectors,v,width,0,0,0,0)?;
+                }
+                let wrote = if kind == 1 { checked(&p,&mut s,b"Z_set",&args)? }
+                            else { checked(&p,&mut s,b"P_set",&args)? };
+                if wrote.a.kind != 4 { return None; }
+                preserved(&s.vectors,s.vectors.write,full,0,width,0,full)?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn check_lanes(left: &Program, right: &Program, s: &mut State, c: &mut State, vl: usize, w: usize)
+    -> Option<usize> uses alloc {
+    if vl > 2048 || w < 8 || w > 64 { return None; }
+    let mut count = 0usize;
+    for j in 0usize..2 {
+        let total = if j == 0 { vl } else { vl/8 };
+        let width = if j == 0 { w } else { w/8 };
+        if width == 0 || total > 2048 || width > 64 { return None; }
+        let src = origin(&mut s.vectors,total,0)?;
+        let gen = origin(&mut c.vectors,total,0)?;
+        let value = origin(&mut c.vectors,width,total)?;
+        for lane in 0usize..total/width {
+            if lane >= 2048 || count >= 4096 { return None; }
+            let low = lane*%width;
+            let at = number_value(lane as i128)?;
+            let size = number_value(width as i128)?;
+            if j == 0 {
+                let a_args = [src,at,size];
+                let a = checked(&left,&mut s,b"Elem_read",&a_args)?;
+                let b_args = [gen,at,size];
+                let b = checked(&right,&mut c,b"Elem_read",&b_args)?;
+                preserved(&s.vectors,a,width,0,0,low,0)?;
+                preserved(&c.vectors,b,width,0,0,low,0)?;
+            }
+            let b_args = [gen,at,size,value];
+            let b = checked(&right,&mut c,b"Elem_set",&b_args)?;
+            preserved(&c.vectors,b,total,low,width,0,total)?;
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+fn check_flags(p: &Program, s: &mut State, vl: usize, w: usize, n: usize) -> Option<()> uses alloc {
+    let width = vl/8;
+    let step = w/8;
+    if step == 0 || width > 256 { return None; }
+    let mut cells = [1u32;256];
+    for i in 0usize..width {
+        if i >= 256 { return None; }
+        if i%step == 0 && i/step < n { cells[i] = 2; }
+    }
+    let v = save_image(&mut s.vectors,&cells[0..width])?;
+    let flags_args = [v,v,number_value(w as i128)?];
+    let flags = checked(&p,&mut s,b"PredTest",&flags_args)?;
+    if numeric(flags)? != (if n == 0 { 6u64 } else { 8u64 }) { return None; }
+    Some(())
+}
+
+fn count_helpers(left: &Program, right: &Program) -> Option<Vec<u8>> uses alloc {
+    let mut s = state();
+    let mut c = state();
+    s.vectors.vl = 128;
+    c.vectors.vl = 128;
+    check_saturation(&left,&mut s)?;
+    check_saturation(&right,&mut c)?;
+    check_moves(&right,&mut c)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    let mut lanes = 0usize;
+    let mut flags = 0usize;
+    let lengths = [128usize,256,512,1024,2048];
+    let widths = [8usize,16,32,64];
+    for i in 0usize..5 {
+        let vl = lengths[i];
+        s.vectors.vl = vl;
+        c.vectors.vl = vl;
+        for j in 0usize..4 {
+            let width = widths[j];
+            if width < 8 || width > 64 || vl > 2048 { return None; }
+            let n = check_lanes(&left,&right,&mut s,&mut c,vl,width)?;
+            if lanes > 4096 || n > 4096 { return None; }
+            lanes += n;
+            if i != 0 || j != 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,vl as u64);
+            put(&mut out,b",");
+            number(&mut out,width as u64);
+            put(&mut out,b",[");
+            let mut seen = [false;257];
+            for pattern in 0usize..32 {
+                let size = number_value(width as i128)?;
+                let a_args = [bits(word(pattern as u64,0,5)?),size];
+                let a = checked(&left,&mut s,b"DecodePredCount",&a_args)?;
+                let b_args = [bits(word(pattern as u64,0,64)?),size];
+                let b = checked(&right,&mut c,b"DecodePredCount",&b_args)?;
+                let count = vector_limit(a)?;
+                if count != vector_limit(b)? || count > vl/width || count > 256 { return None; }
+                seen[count] = true;
+                if pattern != 0 { put(&mut out,b","); }
+                put(&mut out,b"[");
+                number(&mut out,count as u64);
+                put(&mut out,b",");
+                number(&mut out,vector_limit(b)? as u64);
+                put(&mut out,b"]");
+            }
+            put(&mut out,b"]]");
+            for k in 0usize..257 {
+                if seen[k] {
+                    check_flags(&left,&mut s,vl,width,k)?;
+                    check_flags(&right,&mut c,vl,width,k)?;
+                    if flags >= 640 { return None; }
+                    flags += 1;
+                }
+            }
+        }
+    }
+    put(&mut out,b"],{\"lanes\":");
+    number(&mut out,lanes as u64);
+    put(&mut out,b",\"flags\":");
+    number(&mut out,flags as u64);
+    put(&mut out,b",\"sail\":");
+    number(&mut out,s.steps);
+    put(&mut out,b",\"c\":");
+    number(&mut out,c.steps);
+    put(&mut out,b"}]");
+    finish(out)
+}
+
+// Scalar images use the same arena as the vector helpers. External bit
+// labels start at 2 for input data and 1000 for physical register 0.
+// Subtracting one from each initialized cell recovers the external label.
+fn constant_image(s: &mut VectorState, n: i128, width: usize) -> Option<Value> uses alloc {
+    if width == 0 || width > 64 { return None; }
+    let mut cells = [1u32;64];
+    let mut value = n;
+    for i in 0usize..width {
+        if i >= 64 { return None; }
+        if (value&1) != 0 { cells[i] = 2; }
+        value = value>>1;
+    }
+    save_image(&mut s,&cells[0..width])
+}
+
+fn register_name(name: &[u8]) -> bool {
+    if name.len() <= 2 || !starts_with(&name,b"zR") { return false; }
+    for i in 2usize..name.len() {
+        if i >= name.len() || name[i] < 48 || name[i] > 57 { return false; }
+    }
+    true
+}
+
+fn register_index(name: &[u8]) -> Option<usize> {
+    if name.len() <= 2 { return None; }
+    let n = std::decimal::parse_u64(&name[2..name.len()])?;
+    if n > 30 { return None; }
+    Some(n as usize)
+}
+
+fn physical(s: &mut VectorState, index: usize) -> Option<Value> uses alloc {
+    if index > 30 { return None; }
+    origin(&mut s,64,998+index*64)
+}
+
+fn record_write(s: &mut VectorState, index: usize, v: Value) -> Option<Value> {
+    if s.access != 0 || index > 30 || width_of(&s,v)? != 64 { return None; }
+    s.access = 2;
+    s.index = index;
+    s.write = v;
+    Some(unit())
+}
+
+fn store_cell(p: &Program, s: &mut VectorState, env: &mut [Value], i: usize, v: Value) -> Option<()> {
+    if s.scalar == 2 && p.compiled && i < p.text.len() && register_name(&p.text[i]) {
+        record_write(&mut s,register_index(&p.text[i])?,v)?;
+        return Some(());
+    }
+    assign(&p,&mut env,i,v)
+}
+
+fn scalar_binary(s: &mut VectorState, key: &[u8], a: Value, b: Value)
+    -> Option<Value> uses alloc {
+    if equal(&key,b">>") || equal(&key,b"<<") {
+        let id = image(a)?;
+        let n = small(b)?;
+        if n >= 64 || id >= s.images.len() || s.images[id].len() != 64 { return None; }
+        let cells = std::symbolic_bits::shift(&s.images[id],n,equal(&key,b"<<"))?;
+        return save_image(&mut s,&cells[0..64]);
+    }
+    if !equal(&key,b"&") { return None; }
+    let mask = if a.a.kind == 2 { bitword(a)? } else { bitword(b)? };
+    let id = if a.a.kind == 2 { image(b)? } else { image(a)? };
+    if id >= s.images.len() || s.images[id].len() != mask.width || mask.width > 64 { return None; }
+    let cells = std::symbolic_bits::mask(&s.images[id],concrete(mask)? as u128)?;
+    save_image(&mut s,&cells[0..mask.width])
+}
+
+fn scalar_primitive(s: &mut State, key: &[u8], a: &[Value]) -> Option<Value> uses alloc {
+    if s.vectors.scalar == 2 {
+        if equal(&key,b"CurrentSecurityState") || equal(&key,b"zCurrentSecurityState") {
+            return Some(single(atom(18,if s.vectors.secure { 1i128 } else { 0i128 })));
+        }
+        if equal(&key,b"HaveAArch64") || equal(&key,b"zHaveAArch64") { return Some(flag(s.vectors.a64)); }
+        if equal(&key,b"zneq_anyzIESecurityStatez5zK") && a.len() == 2 {
+            return Some(flag(!same_value(a[0],a[1])?));
+        }
+        if equal(&key,b"zBadMode") || equal(&key,b"BadMode") {
+            if a.len() != 1 || integer(a[0])? != 16 { return None; }
+            return Some(flag(false));
+        }
+        if equal(&key,b"ConstrainUnpredictableBool") {
+            if a.len() != 1 || a[0].pair || a[0].a.kind != 19 { return None; }
+            return Some(flag(false));
+        }
+        if equal(&key,b"RBankSelect") {
+            if a.len() != 8 || integer(a[0])? != 16 { return None; }
+            return Some(a[1]);
+        }
+        if equal(&key,b"emitBits") && a.len() == 4 {
+            let i = small(a[0])?;
+            let prior = physical(&mut s.vectors,i)?;
+            let v = change_bits(&mut s.vectors,prior,small(a[1])?,small(a[2])?,a[3])?;
+            return record_write(&mut s.vectors,i,v);
+        }
+    }
+    if equal(&key,b"_R") || equal(&key,b"zget_R") {
+        if a.len() != 1 { return None; }
+        let i = small(a[0])?;
+        if s.vectors.scalar == 2 {
+            if !equal(&key,b"_R") { return None; }
+            return physical(&mut s.vectors,i);
+        }
+        if s.vectors.access != 0 || i > 30 { return None; }
+        s.vectors.access = 1;
+        s.vectors.index = i;
+        return origin(&mut s.vectors,64,0);
+    }
+    if equal(&key,b"emit") || equal(&key,b"zset_R") {
+        if a.len() != 2 || (s.vectors.scalar == 2 && !equal(&key,b"emit")) { return None; }
+        return record_write(&mut s.vectors,small(a[0])?,a[1]);
+    }
+    if equal(&key,b"Zeros") || equal(&key,b"zZeros") {
+        if a.len() != 1 { return None; }
+        return constant_image(&mut s.vectors,0,small(a[0])?);
+    }
+    if equal(&key,b"safe_rshift") { return primitive(&mut s,&key,&a); }
+    if equal(&key,b"replaceField") && a.len() == 4 {
+        return change_bits(&mut s.vectors,a[0],small(a[1])?,small(a[2])?,a[3]);
+    }
+    if (equal(&key,b"CONVERT_OF:lbits:fbits") || equal(&key,b"CONVERT_OF:sbits:fbits")) &&
+       a.len() == 3 && a[0].a.kind == 10 {
+        let id = image(a[0])?;
+        let n = numeric(a[1])?;
+        if !test(a[2])? || n == 0 || n > 64 || id >= s.vectors.images.len() { return None; }
+        let width = s.vectors.images[id].len();
+        if n > width as u64 { return None; }
+        // The generated fixed-width conversion may drop only known zeroes.
+        for i in n as usize..width {
+            if id >= s.vectors.images.len() || i >= s.vectors.images[id].len() ||
+               s.vectors.images[id][i] != 1 { return None; }
+        }
+        return subrange(&mut s.vectors,a[0],(n-1) as usize,0);
+    }
+    if equal(&key,b"CurrentVL_read") || equal(&key,b"zCurrentVL_read") ||
+       equal(&key,b"FloorPow2") { return None; }
+    count_primitive(&mut s,&key,&a)
+}
+
+// Make Sail updates explicit for the shared expression parser. Reserved
+// names must originate here, never in the input to the adapter.
+fn scalar_adapt(key: &[u8], raw: &[u8], compiled: bool) -> Option<Vec<u8>> uses alloc {
+    if compiled { return copy(&raw); }
+    if equal(&key,b"Rmode_set") {
+        if contains(&raw,b"emit") { return None; }
+        let a = replace_all(&raw,b"_R(n, 31, 0) = value_name",b"emitBits(n, 31, 0, value_name)")?;
+        let b = replace_all(&a,b"_R(LookUpRIndex(n, mode), 31, 0) = value_name",
+                            b"emitBits(LookUpRIndex(n, mode), 31, 0, value_name)")?;
+        return replace_all(&b,b"_R(LookUpRIndex(n, mode)) = ZeroExtend(value_name, 64)",
+                           b"emit(LookUpRIndex(n, mode), ZeroExtend(value_name, 64))");
+    }
+    if contains(&raw,b"replaceField") || contains(&raw,b"emit(") { return None; }
+    let a = replace_all(&raw,b"2 ^ (N - 1)",b"pow2(N - 1)")?;
+    let b = replace_all(&a,b"_R(n) = ZeroExtend(value_name, 64)",b"emit(n, ZeroExtend(value_name, 64))")?;
+    replace_all(&b,b"fullresult[N - 1 .. 0] = result[N - 1 .. 0]",
+                        b"fullresult = replaceField(fullresult, N - 1, 0, result[N - 1 .. 0])")
+}
+
+// Match the same compiler temporary on the two sides of a mode assignment.
+fn mode_value(model: &[u8], value: &[u8], dst: &[u8]) -> Option<()> {
+    let mut pos = 0usize;
+    while pos < model.len()
+        decreases model.len()-pos
+    {
+        let i = find(&model,&value,pos);
+        if i < pos || i >= model.len() || value.len() > model.len()-i { return None; }
+        pos = i+1;
+        let stop = i+value.len();
+        let next = std::byte_fields::word(&model,stop)?;
+        if next.start <= stop || next.start >= model.len() || dst.len() >= model.len()-next.start ||
+           !starts_with(&model[next.start..model.len()],&dst) { continue; }
+        let id = std::byte_fields::identifier_before(&model,i)?;
+        if id.start >= i || i-id.start <= 4 || !starts_with(&model[id.start..i],b"zgsz") { continue; }
+        let digits = std::byte_fields::digit_run(&model,id.start+4,10)?;
+        let p = next.start+dst.len();
+        if digits.end == i && p < model.len() && i-id.start < model.len()-p &&
+           starts_with(&model[p..model.len()],&model[id.start..i]) &&
+           model[p+(i-id.start)] == 59 { return Some(()); }
+    }
+    None
+}
+
+fn physical_match(base: &[u8], name: &[u8], params: &[u8], tail: &[u8]) -> Option<()> uses alloc {
+    let label = std::bytes::concat(b"function ",&name)?;
+    let body = std::source_text::unique_declaration(&base,&label,true)?;
+    let actual = std::source_text::words(&body)?;
+    let mut expected = writer();
+    put(&mut expected,&label);
+    put(&mut expected,&params);
+    put(&mut expected,b" = { match n { ");
+    for i in 0usize..31 {
+        if i > 0 { put(&mut expected,b", "); }
+        if i == 30 { put(&mut expected,b"_"); } else { number(&mut expected,i as u64); }
+        put(&mut expected,b" => R");
+        number(&mut expected,i as u64);
+        put(&mut expected,&tail);
+    }
+    put(&mut expected,b" } }");
+    let text = finish(expected)?;
+    if !equal(&actual,&text) { return None; }
+    Some(())
+}
+
+fn check_register_source(base: &[u8], model: &[u8]) -> Option<()> uses alloc {
+    if !contains(&base,b"let M32_User : bits(5) = 0b10000") ||
+       !contains(&base,b"let M32_Monitor : bits(5) = 0b10110") { return None; }
+    mode_value(&model,b" = UINT64_C(0b10000);",b"zM32_User = ")?;
+    mode_value(&model,b" = UINT64_C(0b10110);",b"zM32_Monitor = ")?;
+    physical_match(&base,b"read_gpr",b"(n)",b"")?;
+    physical_match(&base,b"write_gpr",b"(n, v)",b" = v")?;
+    physical_match(&base,b"write_gpr_bits",b"(n, hi, lo, v)",b"[hi .. lo] = v")?;
+    let marker = b"$else\nval get_R :";
+    let i = find(&base,&marker,0);
+    if i >= base.len() || marker.len() >= base.len()-i { return None; }
+    let start = i+marker.len();
+    let end = find(&base,&marker,start);
+    if end < start || end > base.len() { return None; }
+    let text = std::source_text::words(&base[start..end])?;
+    if !contains(&text,b"function get_R(n) = read_gpr(n) val set_R :") ||
+       !contains(&text,b"function set_R(n, v) = write_gpr(n, v) val set_R_bits :") ||
+       !contains(&text,b"function set_R_bits(n, hi, lo, v) = { write_gpr_bits(n, hi, lo, v) } $endif overload _R = {get_R, set_R, set_R_bits}") {
+        return None;
+    }
+    Some(())
+}
+
+fn sail_definition(base: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let label = std::bytes::concat(b"function ",&key)?;
+    let body = std::source_text::unique_declaration(&base,&label,true)?;
+    let end = find(&body,b"=",0);
+    if end <= label.len() || end >= body.len() || body[label.len()] != 32 ||
+       !starts_with(&body[end-1..body.len()],b" = {") { return None; }
+    Some(body)
+}
+
+fn scalar_sources(d: &[u8], base: &[u8], physical_bank: bool) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&d,0)?;
+    if names.len() != (if physical_bank { 8usize } else { 7usize }) { return None; }
+    let mut out = writer();
+    let mut seen = pool();
+    put(&mut out,b"{");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let key = string(&d,names[i])?;
+        let j = intern(&mut seen,&key)?;
+        if j != i { return None; }
+        let body = sail_definition(&base,&key)?;
+        if physical_bank && equal(&key,b"RBankSelect") {
+            let text = std::source_text::words(&body)?;
+            if !starts_with(&text,b"function RBankSelect (mode, usr, fiq, irq, svc, abt, und, hyp) = { match mode { ? if ? == M32_User => usr,") {
+                return None;
+            }
+        }
+        if i != 0 { put(&mut out,b","); }
+        let name = encode(&key)?;
+        let raw = encode(&body)?;
+        put(&mut out,&name);
+        put(&mut out,b":");
+        put(&mut out,&raw);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+#[derive(Copy)]
+struct Route {
+    arm32: bool,
+    read: bool,
+    index: usize,
+    width: usize,
+    secure: bool,
+    a64: bool,
+    physical: bool,
+}
+
+fn route_flag(out: &mut Writer, b: bool, diagnostic: bool) uses alloc {
+    if diagnostic {
+        if b { put(&mut out,b"True"); } else { put(&mut out,b"False"); }
+    } else {
+        if b { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    }
+}
+
+fn route_error(out: &mut Writer, key: &[u8], c: Route) uses alloc {
+    if !c.physical { put(&mut out,b"X routing"); return; }
+    if c.read { put(&mut out,b"read ('"); } else { put(&mut out,b"write ('"); }
+    put(&mut out,&key);
+    put(&mut out,b"', ");
+    number(&mut out,c.index as u64);
+    put(&mut out,b", ");
+    number(&mut out,c.width as u64);
+    put(&mut out,b", ");
+    route_flag(&mut out,c.secure,true);
+    put(&mut out,b", ");
+    route_flag(&mut out,c.a64,true);
+    put(&mut out,b")");
+}
+
+// Compare every bit to the expected routing before serializing the read
+// value or write event. Check the upper half of a padded C result too.
+fn route_bits(out: &mut Writer, s: &VectorState, v: Value, c: Route, padded: bool)
+    -> Option<()> uses alloc {
+    let id = image(v)?;
+    let width = if padded || !c.read { 64usize } else { c.width };
+    if c.index > 31 || width > 64 || id >= s.images.len() || s.images[id].len() != width {
+        return None;
+    }
+    let emit = !c.read || c.physical;
+    if emit { put(&mut out,b"["); }
+    for j in 0usize..width {
+        if j >= 64 || id >= s.images.len() || j >= s.images[id].len() { return None; }
+        let reg = 1000+c.index*64+j;
+        let expected = if c.read {
+            if c.index == 31 || j >= c.width { 0usize }
+            else if c.physical { reg } else { 2+j }
+        } else {
+            if j < c.width { 2+j } else if c.arm32 { reg } else { 0usize }
+        };
+        let actual = s.images[id][j];
+        if actual == 0 || (actual-1) as usize != expected { return None; }
+        if !emit || (c.read && j >= c.width) { continue; }
+        if j > 0 { put(&mut out,b","); }
+        number(&mut out,(actual-1) as u64);
+    }
+    if emit { put(&mut out,b"]"); }
+    Some(())
+}
+
+fn route_result(out: &mut Writer, p: &Program, key: &[u8], c: Route) -> Option<()> uses alloc {
+    let mut s = state();
+    s.vectors.vl = 64;
+    s.vectors.scalar = if c.physical { 2 } else { 1 };
+    s.vectors.secure = c.secure;
+    s.vectors.a64 = c.a64;
+    let padded = c.arm32 && p.compiled;
+    let mut args = [number_value(c.index as i128)?,number_value(c.width as i128)?,blank()];
+    let mut count = if c.arm32 { 1usize } else { 2usize };
+    if !c.read {
+        let input = origin(&mut s.vectors,c.width,0)?;
+        let mut value = input;
+        if padded { value = widen(&mut s.vectors,input,64,false)?; }
+        args[count] = value;
+        count += 1;
+    }
+    if count > 3 { return None; }
+    let value = checked(&p,&mut s,&key,&args[0..count])?;
+    let ignored = c.index == 31;
+    let access = if ignored || (c.read && c.physical) { 0u8 } else if c.read { 1u8 } else { 2u8 };
+    if s.vectors.access != access || (access != 0 && s.vectors.index != c.index) ||
+       s.vectors.queries != 0 { return None; }
+    if c.read {
+        route_bits(&mut out,&s.vectors,value,c,padded)?;
+        if c.physical { return Some(()); }
+    } else if !c.physical {
+        if p.compiled {
+            if value.a.kind != 4 || value.pair { return None; }
+        } else if integer(value)? != 0 { return None; }
+    }
+    if ignored { put(&mut out,b"[]"); return Some(()); }
+    put(&mut out,b"[[");
+    if !c.physical {
+        if c.read { put(&mut out,b"\"read\","); } else { put(&mut out,b"\"write\","); }
+    }
+    number(&mut out,s.vectors.index as u64);
+    if !c.read {
+        put(&mut out,b",");
+        route_bits(&mut out,&s.vectors,s.vectors.write,c,false)?;
+    }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+fn routes(out: &mut Writer, p: &Program, error: &mut Writer, physical_bank: bool)
+    -> Option<()> uses alloc {
+    let mut first = true;
+    let widths = [8usize,16,32,64];
+    put(&mut out,b"[");
+    for k in 0usize..4 {
+        let arm32 = k < 2;
+        if arm32 && !physical_bank { continue; }
+        let read = k == 0 || k == 2;
+        let name = if k == 0 { copy(b"R_read")? } else if k == 1 { copy(b"R_set")? }
+                   else if read { copy(b"X_read")? } else { copy(b"X_set")? };
+        let stop = if arm32 { 15usize } else { 32usize };
+        for i in 0usize..stop {
+            for j in 0usize..4 {
+                if !arm32 && !read && j < 2 { continue; }
+                let w = if arm32 { 32usize } else { widths[j] };
+                let c = Route { arm32:arm32, read:read, index:i, width:w, secure:arm32 && j >= 2,
+                                a64:!arm32 || j%2 == 1, physical:physical_bank };
+                if !first { put(&mut out,b","); }
+                first = false;
+                if physical_bank { put(&mut out,b"["); }
+                put(&mut out,b"[\"");
+                put(&mut out,&name);
+                put(&mut out,b"\",");
+                number(&mut out,i as u64);
+                put(&mut out,b",");
+                number(&mut out,w as u64);
+                if physical_bank {
+                    put(&mut out,b",");
+                    route_flag(&mut out,c.secure,false);
+                    put(&mut out,b",");
+                    route_flag(&mut out,c.a64,false);
+                    put(&mut out,b"]");
+                }
+                put(&mut out,b",");
+                let outcome = route_result(&mut out,&p,&name,c);
+                match outcome {
+                    Some(_) => {},
+                    None => { route_error(&mut error,&name,c); return None; },
+                }
+                put(&mut out,b"]");
+            }
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Exercise both limits and a completely symbolic in-range integer.
+// A successful result records the exact comparisons the helper made.
+fn saturation(out: &mut Writer, p: &Program, key: &[u8], n: usize, width: usize)
+    -> Option<()> uses alloc {
+    let signed = starts_with(&key,b"Signed");
+    let zero = equal(&key,b"ZeroUnsignedSatQ");
+    let paired = ends_with(&key,b"Q");
+    if n > width || width == 0 || width > 32 || (n == 0 && !zero) { return None; }
+    let mut exponent = n;
+    if signed {
+        if n == 0 { return None; }
+        exponent = n-1;
+    }
+    let limit = 1i128 <<% (exponent as u32);
+    if limit < 1 || limit > 4294967296i128 { return None; }
+    let high = limit-1;
+    let low = if signed { -limit } else { 0i128 };
+    let mut s = state();
+    s.vectors.vl = 64;
+    s.vectors.scalar = 1;
+    s.vectors.high = high;
+    s.vectors.low = low;
+    let args = [single(atom(13,0)),number_value(n as i128)?,number_value(width as i128)?];
+    let count = if zero { 3usize } else { 2usize };
+    for i in 0usize..3 {
+        s.vectors.region = i as u8;
+        s.vectors.queries = 0;
+        let v = checked(&p,&mut s,&key,&args[0..count])?;
+        if s.vectors.queries != (if i == 1 { 1usize } else { 2usize }) ||
+           s.vectors.access != 0 || v.pair != paired || (paired && test(single(v.b))? != (i != 0)) {
+            return None;
+        }
+        let id = image(single(v.a))?;
+        if id >= s.vectors.images.len() || s.vectors.images[id].len() != width { return None; }
+        let bound = if i == 1 { high } else { low };
+        for j in 0usize..width {
+            if j >= 32 || id >= s.vectors.images.len() || j >= s.vectors.images[id].len() { return None; }
+            let expected = if j >= n { 1u32 } else if i == 0 { (j+3) as u32 }
+                           else if (bound & (1i128 <<% (j as u32))) == 0 { 1u32 } else { 2u32 };
+            if s.vectors.images[id][j] != expected { return None; }
+        }
+    }
+    put(&mut out,b"[\"");
+    put(&mut out,&key);
+    put(&mut out,b"\",");
+    number(&mut out,n as u64);
+    put(&mut out,b",");
+    number(&mut out,width as u64);
+    put(&mut out,b",");
+    std::byte_writer::integer128(&mut out,low);
+    put(&mut out,b",");
+    std::byte_writer::integer128(&mut out,high);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn scalar_rows(p: &Program, physical_bank: bool, error: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if physical_bank {
+        routes(&mut out,&p,&mut error,true)?;
+        return finish(out);
+    }
+    put(&mut out,b"{\"saturate\":[");
+    for k in 0usize..6 {
+        let name = if k == 0 { copy(b"SignedSatQ")? } else if k == 1 { copy(b"SignedSat")? }
+                   else if k == 2 { copy(b"UnsignedSatQ")? } else if k == 3 { copy(b"UnsignedSat")? }
+                   else { copy(b"ZeroUnsignedSatQ")? };
+        let count = if k == 4 { 16usize } else { 32usize };
+        for i in 0usize..count {
+            if i >= 32 { return None; }
+            let n = if k < 4 { i+1 } else { i };
+            let w = if k < 4 { n } else { count };
+            if k != 0 || i != 0 { put(&mut out,b","); }
+            let outcome = saturation(&mut out,&p,&name,n,w);
+            match outcome {
+                Some(_) => {},
+                None => {
+                    put(&mut error,b"saturation comparison ");
+                    put(&mut error,&name);
+                    return None;
+                },
+            }
+        }
+    }
+    put(&mut out,b"],\"routes\":");
+    routes(&mut out,&p,&mut error,false)?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// Immediate expansions and A32 shifts. The helper programs share only
+// the bit operations below. Their call stacks and control flow stay separate.
+fn read_literal(s: &mut VectorState, text: &[u8], ty: usize) -> Option<Value> uses alloc {
+    let v = literal(&text,ty)?;
+    if s.scalar < 3 || v.a.kind != 2 { return Some(v); }
+    let data = bitword(v)?;
+    constant_image(&mut s,concrete(data)? as i128,data.width)
+}
+
+fn wire_uint(s: &VectorState, x: Value) -> Option<u64> {
+    let id = image(x)?;
+    if id >= s.images.len() || s.images[id].len() > 64 { return None; }
+    let n = std::symbolic_bits::concrete(&s.images[id])?;
+    if n > u64::MAX as u128 { return None; }
+    Some(n as u64)
+}
+
+fn wire_enum(p: &Program, a: Atom) -> Option<Vec<u8>> uses alloc {
+    if a.kind != 5 || a.n < 0 || a.n >= p.text.len() as i128 { return None; }
+    let i = a.n as usize;
+    if i >= p.text.len() { return None; }
+    let start = if starts_with(&p.text[i],b"z") { 1usize } else { 0usize };
+    let stop = p.text[i].len();
+    if start >= stop { return None; }
+    copy(&p.text[i][start..stop])
+}
+
+fn wire_arm(p: &Program, s: &VectorState, choices: usize, x: Value) -> Option<usize> uses alloc {
+    for i in 0usize..length(&p.t,choices)? {
+        let pair = get(&p.t,choices,i)?;
+        let key = get(&p.t,pair,0)?;
+        if key >= p.text.len() || x.pair { return None; }
+        let mut hit = tagged(&p,key,b"_");
+        if !hit && x.a.kind == 5 { let name = wire_enum(&p,x.a)?; hit = equal(&name,&p.text[key]); }
+        if !hit && x.a.kind == 10 {
+            hit = wire_uint(&s,x)? == numeric(literal(&p.text[key],0)?)?;
+        }
+        if hit { return get(&p.t,pair,1); }
+    }
+    None
+}
+
+fn wire_narrow(s: &mut VectorState, v: Value, width: usize) -> Option<Value> uses alloc {
+    let id = image(v)?;
+    if id >= s.images.len() || width == 0 || width > 64 { return None; }
+    let n = s.images[id].len();
+    if n < width { return None; }
+    for i in width..n {
+        if id >= s.images.len() || i >= s.images[id].len() || s.images[id][i] != 1 { return None; }
+    }
+    if n == width { return Some(v); }
+    subrange(&mut s,v,width-1,0)
+}
+
+fn wire_join(s: &mut VectorState, high: Value, low: Value) -> Option<Value> uses alloc {
+    let h = image(high)?;
+    let l = image(low)?;
+    if h >= s.images.len() || l >= s.images.len() { return None; }
+    let a = s.images[h].len();
+    let b = s.images[l].len();
+    if b >= 64 || a > 64-b { return None; }
+    let mut cells = [0u32;64];
+    let copied = std::symbolic_bits::transfer(&mut cells,0,&s.images[l],0,b);
+    if !copied { return None; }
+    let placed = std::symbolic_bits::transfer(&mut cells,b,&s.images[h],0,a);
+    if !placed { return None; }
+    save_image(&mut s,&cells[0..a+b])
+}
+
+fn wire_shift(s: &mut VectorState, x: Value, n: usize, left: bool, signed: bool)
+    -> Option<Value> uses alloc {
+    let id = image(x)?;
+    if id >= s.images.len() { return None; }
+    let width = s.images[id].len();
+    if width == 0 || width > 64 { return None; }
+    let mut cells = std::symbolic_bits::shift(&s.images[id],n,left)?;
+    if signed {
+        if width > s.images[id].len() { return None; }
+        let sign = s.images[id][width-1];
+        for i in 0usize..width {
+            if i >= width || i >= 128 { return None; }
+            if width-i <= n { cells[i] = sign; }
+        }
+    }
+    save_image(&mut s,&cells[0..width])
+}
+
+fn wire_binary(p: &Program, s: &mut VectorState, key: &[u8], a: Value, b: Value)
+    -> Option<Value> uses alloc {
+    if a.pair || b.pair { return None; }
+    if equal(&key,b"pair") || equal(&key,b"wireTuple") { return Some(Value { a:a.a,b:b.a,pair:true }); }
+    if equal(&key,b"==") || equal(&key,b"!=") || equal(&key,b"eq_zSRType") {
+        let same = if a.a.kind == 10 {
+            wire_uint(&s,a)? == wire_uint(&s,b)?
+        } else if a.a.kind == 5 {
+            let x = wire_enum(&p,a.a)?;
+            let y = wire_enum(&p,b.a)?;
+            equal(&x,&y)
+        } else { same_value(a,b)? };
+        return Some(flag(same != equal(&key,b"!=")));
+    }
+    if equal(&key,b"@") || equal(&key,b"append_ss") { return wire_join(&mut s,a,b); }
+    let both = equal(&key,b"&");
+    if both || equal(&key,b"|") || equal(&key,b"or_bits") {
+        if a.a.kind == 3 { return binary(&key,a,b); }
+        let i = image(a)?;
+        let j = image(b)?;
+        if i >= s.images.len() || j >= s.images.len() { return None; }
+        let width = s.images[i].len();
+        if width > 64 { return None; }
+        let cells = std::symbolic_bits::combine(&s.images[i],&s.images[j],both)?;
+        return save_image(&mut s,&cells[0..width]);
+    }
+    if equal(&key,b"<<") || equal(&key,b">>") {
+        let n = small(b)?;
+        if n >= 64 || width_of(&s,a)? != 64 { return None; }
+        return wire_shift(&mut s,a,n,equal(&key,b"<<"),false);
+    }
+    if equal(&key,b"emod_int") { return binary(&key,a,b); }
+    count_binary(&mut s,&key,a,b)
+}
+
+// Wires 3..66 carry the original input bits. An extra 128 represents
+// negation, so inversion is involutive even on symbolic input.
+fn wire_not(s: &mut VectorState, v: Value) -> Option<Value> uses alloc {
+    let id = image(v)?;
+    if id >= s.images.len() { return None; }
+    let n = s.images[id].len();
+    if n > 64 { return None; }
+    let mut cells = [0u32;64];
+    for i in 0usize..n {
+        if i >= 64 || id >= s.images.len() || i >= s.images[id].len() { return None; }
+        let x = s.images[id][i];
+        if x == 0 { return None; }
+        cells[i] = if x <= 2 { 3-x } else { x ^ 128 };
+    }
+    save_image(&mut s,&cells[0..n])
+}
+
+fn wire_primitive(p: &Program, s: &mut State, key: &[u8], args: &[Value]) -> Option<Value> uses alloc {
+    if equal(&key,b"HaveAArch32") { return Some(flag(true)); }
+    if equal(&key,b"ReservedEncoding") || equal(&key,b"zReservedEncoding") {
+        if p.compiled { s.pending = true; } else { s.failure = 1; }
+        return Some(unit());
+    }
+    if equal(&key,b"UNDEFINED:lbits") { return Some(blank()); }
+    if args.len() == 0 { return None; }
+    let x = args[0];
+    if equal(&key,b"assert") || equal(&key,b"sail_assert") ||
+       equal(&key,b"__IMPDEF_boolean") || equal(&key,b"constraint") ||
+       equal(&key,b"not") || equal(&key,b"not_bool") ||
+       equal(&key,b"Mk_FPCRType") || equal(&key,b"Mk_FPCR_Type") {
+        return primitive(&mut s,&key,&args);
+    }
+    if args.len() == 1 {
+        if equal(&key,b"IsFeatureImplemented") || equal(&key,b"zIsFeatureImplemented") {
+            let level = small(x)?;
+            if level >= 4 { return None; }
+            return Some(flag((s.choice & (1usize <<% (level as u32))) != 0));
+        }
+        if equal(&key,b"Bit") { return subrange(&mut s.vectors,x,0,0); }
+        if equal(&key,b"CONVERT_OF:mach_int:sail_int") || equal(&key,b"CONVERT_OF:sail_int:mach_int") {
+            return number_value(integer(x)?);
+        }
+        if equal(&key,b"length_lbits") { return number_value(width_of(&s.vectors,x)? as i128); }
+        if equal(&key,b"Zeros") || equal(&key,b"zeros") || equal(&key,b"Ones") ||
+           equal(&key,b"zsail_ones") {
+            let n = if equal(&key,b"Ones") || equal(&key,b"zsail_ones") { -1i128 } else { 0i128 };
+            return constant_image(&mut s.vectors,n,small(x)?);
+        }
+        if equal(&key,b"wireNot") || equal(&key,b"not_vec") { return wire_not(&mut s.vectors,x); }
+        let signed = equal(&key,b"sail_signed") || equal(&key,b"SInt");
+        if signed || equal(&key,b"UInt") || equal(&key,b"sail_unsigned") {
+            let n = width_of(&s.vectors,x)?;
+            if n == 0 || n > 64 { return None; }
+            let z = wire_uint(&s.vectors,x)? as i128;
+            let size = 1i128 <<% (n as u32);
+            if signed && z >= size/2 { return number_value(z-%size); }
+            return number_value(z);
+        }
+        return None;
+    }
+    if args.len() < 2 { return None; }
+    let y = args[1];
+    if args.len() == 2 {
+        if equal(&key,b"CONVERT_OF:fbits:lbits") || equal(&key,b"CONVERT_OF:sbits:lbits") {
+            if !test(y)? || width_of(&s.vectors,x)? > 64 { return None; }
+            if equal(&key,b"CONVERT_OF:sbits:lbits") { return Some(x); }
+            return widen(&mut s.vectors,x,64,false);
+        }
+        if equal(&key,b"bitvector_access") {
+            let i = small(y)?;
+            let bit = subrange(&mut s.vectors,x,i,i)?;
+            return widen(&mut s.vectors,bit,64,false);
+        }
+        if equal(&key,b"ZeroExtend") || equal(&key,b"zero_extend") {
+            return widen(&mut s.vectors,x,small(y)?,false);
+        }
+        if equal(&key,b"Replicate") || equal(&key,b"replicate_bits") {
+            let n = small(y)?;
+            if n == 0 { return None; }
+            let mut z = x;
+            for i in 1usize..n { z = wire_join(&mut s.vectors,z,x)?; }
+            return Some(z);
+        }
+        let left = equal(&key,b"LSL") || equal(&key,b"shiftl") || equal(&key,b"sail_shiftleft");
+        let signed = equal(&key,b"arith_shiftr") || equal(&key,b"sail_arith_shiftright");
+        let safe = equal(&key,b"safe_rshift");
+        if left || signed || safe || equal(&key,b"LSR") || equal(&key,b"shiftr") ||
+           equal(&key,b"sail_shiftright") {
+            let n = vector_limit(y)?;
+            if !safe && s.vectors.scalar == 3 && n > width_of(&s.vectors,x)? { return None; }
+            return wire_shift(&mut s.vectors,x,n,left,signed);
+        }
+        return wire_binary(&p,&mut s.vectors,&key,x,y);
+    }
+    if args.len() < 3 { return None; }
+    let z = args[2];
+    if equal(&key,b"wireRRX") && args.len() == 4 {
+        let shifted = wire_shift(&mut s.vectors,x,small(y)?,false,false)?;
+        let i = small(z)?;
+        let bit = wire_narrow(&mut s.vectors,args[3],1)?;
+        return change_bits(&mut s.vectors,shifted,i,i,bit);
+    }
+    if args.len() != 3 { return None; }
+    if equal(&key,b"CONVERT_OF:lbits:fbits") {
+        let n = wire_uint(&s.vectors,y)?;
+        if n > 64 || !test(z)? { return None; }
+        return wire_narrow(&mut s.vectors,x,n as usize);
+    }
+    if equal(&key,b"append_fs") {
+        let high = wire_narrow(&mut s.vectors,x,small(y)?)?;
+        return wire_join(&mut s.vectors,high,z);
+    }
+    if equal(&key,b"append_sf") {
+        let low = wire_narrow(&mut s.vectors,y,small(z)?)?;
+        return wire_join(&mut s.vectors,x,low);
+    }
+    if equal(&key,b"update_fbits") || equal(&key,b"update_lbits") {
+        let i = small(y)?;
+        let bit = wire_narrow(&mut s.vectors,z,1)?;
+        return change_bits(&mut s.vectors,x,i,i,bit);
+    }
+    None
+}
+
+fn wire_state(shifts: bool) -> State {
+    let mut s = state();
+    s.vectors.vl = 64;
+    s.vectors.scalar = if shifts { 4 } else { 3 };
+    s.vectors.a64 = true;
+    s.choice = 15;
+    s
+}
+
+fn wire_list(out: &mut Writer, s: &VectorState, v: Value, max: u32, inverse: bool)
+    -> Option<()> uses alloc {
+    let id = image(v)?;
+    if id >= s.images.len() { return None; }
+    put(&mut out,b"[");
+    for i in 0usize..s.images[id].len() {
+        if id >= s.images.len() || i >= s.images[id].len() { return None; }
+        let mut x = s.images[id][i];
+        if i > 0 { put(&mut out,b","); }
+        if inverse && x > 130 { x = x ^ 128; put(&mut out,b"-"); }
+        if x == 0 || x-1 > max { return None; }
+        number(&mut out,(x-1) as u64);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn carry_cell(p: &Program, s: &mut State, key: &[u8], ci: usize, top: usize)
+    -> Option<Vec<u8>> uses alloc {
+    s.vectors.images = vec_new();
+    let low = origin(&mut s.vectors,7,0)?;
+    let high = constant_image(&mut s.vectors,top as i128,5)?;
+    let data = wire_join(&mut s.vectors,high,low)?;
+    let x = widen(&mut s.vectors,data,if p.compiled { 64 } else { 12 },false)?;
+    let carry = constant_image(&mut s.vectors,ci as i128,if p.compiled { 64 } else { 1 })?;
+    let args = [x,carry];
+    let pair = checked(&p,&mut s,&key,&args)?;
+    if s.pending || !pair.pair { return None; }
+    let a = single(pair.a);
+    let b = single(pair.b);
+    if !p.compiled && (width_of(&s.vectors,a)? != 32 || width_of(&s.vectors,b)? != 1) { return None; }
+    let word = wire_narrow(&mut s.vectors,a,32)?;
+    let flag = wire_narrow(&mut s.vectors,b,1)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    wire_list(&mut out,&s.vectors,word,8,false)?;
+    put(&mut out,b",");
+    wire_list(&mut out,&s.vectors,flag,8,false)?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn visits(out: &mut Writer, s: &State, c: &State) uses alloc {
+    put(&mut out,b"[");
+    number(&mut out,s.steps);
+    put(&mut out,b",");
+    number(&mut out,c.steps);
+    put(&mut out,b"]");
+}
+
+fn carry_tables(left: &Program, right: &Program, error: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut s = wire_state(false);
+    let mut c = wire_state(false);
+    let mut out = writer();
+    put(&mut out,b"[");
+    for t in 0usize..2 {
+        let key = if t == 0 { copy(b"A32ExpandImm_C")? } else { copy(b"T32ExpandImm_C")? };
+        for ci in 0usize..2 {
+            if t > 0 || ci > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,t as u64);
+            put(&mut out,b",");
+            number(&mut out,ci as u64);
+            put(&mut out,b",[");
+            for i in 0usize..32 {
+                let a = carry_cell(&left,&mut s,&key,ci,i)?;
+                let b = carry_cell(&right,&mut c,&key,ci,i)?;
+                if !equal(&a,&b) {
+                    put(&mut error,b"different tuple ");
+                    put(&mut error,&key);
+                    return None;
+                }
+                if i > 0 { put(&mut out,b","); }
+                put(&mut out,b"[");
+                put(&mut out,&a);
+                put(&mut out,b",");
+                put(&mut out,&b);
+                put(&mut out,b"]");
+            }
+            put(&mut out,b"]]");
+        }
+    }
+    put(&mut out,b"]");
+    let rows = finish(out)?;
+    let mut report = writer();
+    put(&mut report,b"[");
+    visits(&mut report,&s,&c);
+    put(&mut report,b",");
+    put(&mut report,&rows);
+    put(&mut report,b"]\n");
+    finish(report)
+}
+
+fn shift_name(p: &Program, name: &[u8]) -> Option<Value> uses alloc {
+    let expected = if p.compiled { std::bytes::concat(b"z",&name)? } else { copy(&name)? };
+    for i in 0usize..p.text.len() {
+        if tagged(&p,i,&expected) { return Some(single(atom(5,i as i128))); }
+    }
+    None
+}
+
+fn shift_row(out: &mut Writer, p: &Program, s: &mut State, ty: Value, n: usize, rrx: bool)
+    -> Option<()> uses alloc {
+    s.vectors.images = vec_new();
+    let data = origin(&mut s.vectors,32,0)?;
+    let carry = origin(&mut s.vectors,1,32)?;
+    let flag = widen(&mut s.vectors,carry,if p.compiled { 64 } else { 1 },false)?;
+    let args = [data,ty,number_value(n as i128)?,flag];
+    let pair = invoke(&p,&mut s,b"Shift_C",&args)?;
+    let status = s.failure;
+    let wrapper = invoke(&p,&mut s,b"Shift",&args)?;
+    if status != s.failure || s.pending { return None; }
+    if rrx && n != 1 {
+        if status != 2 { return None; }
+        put(&mut out,b"[]");
+        return Some(());
+    }
+    if status != 0 || !pair.pair { return None; }
+    let word = single(pair.a);
+    let bit = wire_narrow(&mut s.vectors,single(pair.b),1)?;
+    let joined = wire_join(&mut s.vectors,bit,word)?;
+    let actual = image(joined)?;
+    let other = image(wrapper)?;
+    if actual >= s.vectors.images.len() || other >= s.vectors.images.len() ||
+       s.vectors.images[actual].len() != 33 || s.vectors.images[other].len() != 32 { return None; }
+    for i in 0usize..33 {
+        if actual >= s.vectors.images.len() || i >= s.vectors.images[actual].len() { return None; }
+        let x = s.vectors.images[actual][i];
+        if x == 2 || (i < 32 && (other >= s.vectors.images.len() ||
+           i >= s.vectors.images[other].len() || x != s.vectors.images[other][i])) { return None; }
+    }
+    wire_list(&mut out,&s.vectors,joined,34,false)
+}
+
+fn shift_domain(p: &Program) -> Option<Vec<u8>> uses alloc {
+    let names = [copy(b"SRType_LSL")?,copy(b"SRType_LSR")?,copy(b"SRType_ASR")?,
+                 copy(b"SRType_ROR")?,copy(b"SRType_RRX")?];
+    let mut out = writer();
+    let mut s = wire_state(true);
+    put(&mut out,b"[");
+    for i in 0usize..5 {
+        let t = shift_name(&p,&names[i])?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for amount in 0usize..256 {
+            if amount != 0 { put(&mut out,b","); }
+            shift_row(&mut out,&p,&mut s,t,amount,i == 4)?;
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn shift_tables(left: &Program, right: &Program, error: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let a = shift_domain(&left)?;
+    let b = shift_domain(&right)?;
+    if !equal(&a,&b) { put(&mut error,b"different shift"); return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&a);
+    put(&mut out,b",");
+    put(&mut out,&b);
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// Decode both programs on every selector, retaining each program's own
+// rounding result to check its FPCR reader independently below.
+fn decode_choices(out: &mut Writer, left: &Program, right: &Program, s: &mut State, c: &mut State,
+                  modes: &mut [Value], error: &mut Writer) -> Option<()> uses alloc {
+    let names = [copy(b"DecodeRegExtend")?,copy(b"DecodeRegShift")?,copy(b"DecodeShift")?,
+                 copy(b"FPDecodeRM")?,copy(b"FPDecodeRounding")?];
+    put(&mut out,b"{");
+    for k in 0usize..5 {
+        let name = encode(&names[k])?;
+        if k > 0 { put(&mut out,b","); }
+        put(&mut out,&name);
+        put(&mut out,b":[");
+        let limit = if k == 0 { 8usize } else { 4usize };
+        for i in 0usize..limit {
+            if k >= 5 { return None; }
+            let x = constant_image(&mut s.vectors,i as i128,if k == 0 { 3 } else { 2 })?;
+            let y = constant_image(&mut c.vectors,i as i128,64)?;
+            let args = [x];
+            let a = checked(&left,&mut s,&names[k],&args)?;
+            let args = [y];
+            let b = checked(&right,&mut c,&names[k],&args)?;
+            if a.pair || b.pair { return None; }
+            let sa = wire_enum(&left,a.a)?;
+            let cb = wire_enum(&right,b.a)?;
+            if !equal(&sa,&cb) {
+                put(&mut error,b"different ");
+                put(&mut error,&names[k]);
+                return None;
+            }
+            if k == 4 {
+                if i >= 4 || modes.len() != 8 { return None; }
+                modes[i] = a;
+                modes[i+4] = b;
+            }
+            let ta = encode(&sa)?;
+            let tb = encode(&cb)?;
+            if i > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            put(&mut out,&ta);
+            put(&mut out,b",");
+            put(&mut out,&tb);
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"}");
+    let args = [unit()];
+    let shift = checked(&right,&mut c,b"undefined_SRType",&args)?;
+    let ty = wire_enum(&right,shift.a)?;
+    if shift.pair || !equal(&ty,b"SRType_LSL") {
+        put(&mut error,b"wrong shift choice");
+        return None;
+    }
+    for i in 0usize..256 {
+        for j in 0usize..2 {
+            s.vectors.images = vec_new();
+            c.vectors.images = vec_new();
+            let x = constant_image(&mut s.vectors,i as i128,8)?;
+            let y = constant_image(&mut c.vectors,i as i128,8)?;
+            let args = [x,flag(j == 0)];
+            let a = checked(&left,&mut s,b"asl_Int",&args)?;
+            let args = [y,flag(j == 0)];
+            let b = checked(&right,&mut c,b"asl_Int",&args)?;
+            let expected = if j == 0 || i < 128 { i as i128 } else { i as i128-256 };
+            if integer(a)? != expected || integer(b)? != expected {
+                put(&mut error,b"signed byte");
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+fn dummy_exit(s: &VectorState, result_word: Value) -> Option<()> {
+    if width_of(&s,result_word)? != 64 || wire_uint(&s,result_word)? != 0xdeadc0de { return None; }
+    Some(())
+}
+
+fn expanded(p: &Program, s: &mut State, name: &[u8], i: usize, width: usize, error: &mut Writer)
+    -> Option<Vec<u8>> uses alloc {
+    s.vectors.images = vec_new();
+    let simd = equal(&name,b"AdvSIMDExpandImm");
+    let vfp = equal(&name,b"VFPExpandImm");
+    let low = origin(&mut s.vectors,if simd || vfp { 8 } else { 7 },0)?;
+    let mut args = [blank();3];
+    let mut n = 1usize;
+    if simd || vfp {
+        let byte = widen(&mut s.vectors,low,if p.compiled { 64 } else { 8 },false)?;
+        if simd {
+            args[0] = constant_image(&mut s.vectors,(i/16) as i128,if p.compiled { 64 } else { 1 })?;
+            args[1] = constant_image(&mut s.vectors,(i%16) as i128,if p.compiled { 64 } else { 4 })?;
+            args[2] = byte;
+            n = 3;
+        } else {
+            args[0] = byte;
+            args[1] = number_value(width as i128)?;
+            n = 2;
+        }
+    } else {
+        let high = constant_image(&mut s.vectors,i as i128,5)?;
+        let data = wire_join(&mut s.vectors,high,low)?;
+        args[0] = widen(&mut s.vectors,data,if p.compiled { 64 } else { 12 },false)?;
+    }
+    if n > 3 { return None; }
+    let outcome = invoke(&p,&mut s,&name,&args[0..n]);
+    if s.pending {
+        let valid = match outcome {
+            Some(v) => match dummy_exit(&s.vectors,v) { Some(_) => true, None => false, },
+            None => false,
+        };
+        if !p.compiled || !simd || s.failure != 0 || !valid {
+            put(&mut error,b"exception did not reach the dummy return");
+            return None;
+        }
+        s.pending = false;
+        s.failure = 1;
+    }
+    let value = outcome?;
+    if s.failure == 1 { return copy(b"\"reserved\""); }
+    if s.failure == 2 { return copy(b"\"assertion\""); }
+    if !p.compiled && width_of(&s.vectors,value)? != width { return None; }
+    let x = wire_narrow(&mut s.vectors,value,width)?;
+    let mut out = writer();
+    wire_list(&mut out,&s.vectors,x,9,true)?;
+    finish(out)
+}
+
+fn expanded_rows(left: &Program, right: &Program, s: &mut State, c: &mut State, name: &[u8],
+                 error: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let vfp = equal(&name,b"VFPExpandImm");
+    let simd = equal(&name,b"AdvSIMDExpandImm");
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..(if vfp { 3usize } else { 32usize }) {
+        let width = if vfp { if i == 0 { 16usize } else if i == 1 { 32usize } else { 64usize } }
+                    else if simd { 64usize } else { 32usize };
+        let a = expanded(&left,&mut s,&name,i,width,&mut error)?;
+        let b = expanded(&right,&mut c,&name,i,width,&mut error)?;
+        if !equal(&a,&b) {
+            put(&mut error,b"different ");
+            if s.failure == 0 && c.failure != 0 { put(&mut error,b"outcome "); }
+            put(&mut error,&name);
+            return None;
+        }
+        let exit = if simd && i == 31 {
+            if !s.vectors.a64 { 1u8 } else if s.choice == 0 { 2u8 } else { 0u8 }
+        } else { 0u8 };
+        if s.failure != exit {
+            if simd { put(&mut error,b"different AdvSIMD exits"); }
+            else { put(&mut error,b"bad immediate width"); }
+            return None;
+        }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&a);
+        put(&mut out,b",");
+        put(&mut out,&b);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Check all four EL feature bits in both execution states. Only the A64
+// path with no A64 support is inconsistent. A32 still takes ReservedEncoding.
+fn simd_rows(out: &mut Writer, left: &Program, right: &Program, s: &mut State, c: &mut State,
+             error: &mut Writer) -> Option<()> uses alloc {
+    let mut blocked: Vec<u8> = vec_new();
+    let mut arm32: Vec<u8> = vec_new();
+    let mut arm64: Vec<u8> = vec_new();
+    for mask in 0usize..16 {
+        s.choice = mask;
+        c.choice = mask;
+        let empty: [Value;0] = [];
+        let a = checked(&left,&mut s,b"HaveAArch64",&empty)?;
+        let args = [unit()];
+        let b = checked(&right,&mut c,b"HaveAArch64",&args)?;
+        if test(a)? != (mask != 0) || test(b)? != (mask != 0) {
+            put(&mut error,b"different A64 support");
+            return None;
+        }
+        for arch in 0usize..2 {
+            s.vectors.a64 = arch == 0;
+            c.vectors.a64 = arch == 0;
+            let row = expanded_rows(&left,&right,&mut s,&mut c,b"AdvSIMDExpandImm",&mut error)?;
+            if mask == 0 && arch == 0 { blocked = row; }
+            else if mask == 0 { arm32 = row; }
+            else if mask == 1 && arch == 0 { arm64 = row; }
+            else if (arch == 0 && !equal(&row,&arm64)) || (arch == 1 && !equal(&row,&arm32)) {
+                put(&mut error,b"unexpected AA64EL dependency");
+                return None;
+            }
+        }
+    }
+    put(&mut out,b",\"AdvSIMDExpandImm0\":");
+    put(&mut out,&arm64);
+    put(&mut out,b",\"AdvSIMDExpandImm1\":");
+    put(&mut out,&arm32);
+    put(&mut out,b",\"AdvSIMDExpandImmblocked\":");
+    put(&mut out,&blocked);
+    Some(())
+}
+
+fn fpcr_modes(p: &Program, s: &mut State, i: usize, expected: Value, error: &mut Writer)
+    -> Option<()> uses alloc {
+    let limit = if p.compiled { 1usize } else { 128usize };
+    for flags in 0usize..limit {
+        s.impdef = flags as u64;
+        s.vectors.images = vec_new();
+        let original = origin(&mut s.vectors,64,0)?;
+        let mode = constant_image(&mut s.vectors,i as i128,2)?;
+        s.vectors.before = change_bits(&mut s.vectors,original,23,22,mode)?;
+        let no_args: [Value;0] = [];
+        let fpcr = if p.compiled {
+            let args = [unit()];
+            let x = checked(&p,&mut s,b"FPCR_read",&args)?;
+            x
+        } else {
+            let x = checked(&p,&mut s,b"FPCR_read",&no_args)?;
+            x
+        };
+        let args = [fpcr];
+        let got = checked(&p,&mut s,b"FPRoundingMode",&args);
+        let actual = match got {
+            Some(v) => v,
+            None => {
+                put(&mut error,b"control or integer conversion depends on symbolic data");
+                return None;
+            },
+        };
+        if !same_value(actual,expected)? {
+            if p.compiled { put(&mut error,b"wrong C rounding"); }
+            else { put(&mut error,b"wrong source rounding"); }
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn immediate_tables(left: &Program, right: &Program, error: &mut Writer)
+    -> Option<Vec<u8>> uses alloc {
+    let mut s = wire_state(false);
+    let mut c = wire_state(false);
+    let mut out = writer();
+    let mut modes = [blank();8];
+    put(&mut out,b"[");
+    decode_choices(&mut out,&left,&right,&mut s,&mut c,&mut modes,&mut error)?;
+    let a32 = expanded_rows(&left,&right,&mut s,&mut c,b"A32ExpandImm",&mut error)?;
+    let t32 = expanded_rows(&left,&right,&mut s,&mut c,b"T32ExpandImm",&mut error)?;
+    let vfp = expanded_rows(&left,&right,&mut s,&mut c,b"VFPExpandImm",&mut error)?;
+    put(&mut out,b",{\"A32ExpandImm\":");
+    put(&mut out,&a32);
+    simd_rows(&mut out,&left,&right,&mut s,&mut c,&mut error)?;
+    put(&mut out,b",\"T32ExpandImm\":");
+    put(&mut out,&t32);
+    put(&mut out,b",\"VFPExpandImm\":");
+    put(&mut out,&vfp);
+    put(&mut out,b"},");
+    for i in 0usize..4 {
+        fpcr_modes(&right,&mut c,i,modes[i+4],&mut error)?;
+        fpcr_modes(&left,&mut s,i,modes[i],&mut error)?;
+    }
+    visits(&mut out,&s,&c);
+    put(&mut out,b"]\n");
+    finish(out)
 }

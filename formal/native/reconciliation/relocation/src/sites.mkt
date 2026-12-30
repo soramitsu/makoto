@@ -1,0 +1,163 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+
+fn group(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"closure"); }
+    if i == 1 { return copy(b"adapter"); }
+    if i == 2 { return copy(b"batch"); }
+    if i == 3 { return copy(b"thunk"); }
+    if i == 4 { return copy(b"handler"); }
+    if i == 5 { return copy(b"counter"); }
+    None
+}
+
+// Classify the independent disassembly. The separate handler reader
+// derives the same rows directly from the original instruction bits.
+fn kind(mnemonic: &[u8], conditional: bool) -> usize {
+    if conditional { return 2; }
+    if equal(&mnemonic,b"bl") { return 1; }
+    if equal(&mnemonic,b"ret") { return 3; }
+    if equal(&mnemonic,b"b") { return 4; }
+    if equal(&mnemonic,b"adrp") { return 5; }
+    if equal(&mnemonic,b"blr") { return 6; }
+    0
+}
+
+fn label(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"next"); }
+    if i == 1 { return copy(b"call"); }
+    if i == 2 { return copy(b"conditional"); }
+    if i == 3 { return copy(b"ret"); }
+    if i == 4 { return copy(b"branch"); }
+    if i == 5 { return copy(b"page"); }
+    if i == 6 { return copy(b"indirect"); }
+    None
+}
+
+fn target(doc: &[u8], pos: usize, tag: usize, pc: u64) -> Option<u64> uses alloc,io {
+    if pc > 0x84000 { return None; }
+    let immediate = tag == 1 || tag == 2 || tag == 4 || tag == 5;
+    let addr = if immediate { std::json_value::signed(&doc,pos)? } else { (pc+4) as i64 };
+    if tag == 5 {
+        if addr < 0 || addr >= 0x64000 || addr%4096 != 0 {
+            eprint_bytes(b"invalid page\n");
+            return None;
+        }
+    } else if addr < 0x838 || addr >= 0x4a158 || addr%4 != 0 {
+        eprint_bytes(b"outside text\n");
+        return None;
+    }
+    Some(addr as u64)
+}
+
+fn decode(data: &[u8], doc: &[u8], pos: usize, counts: &mut [usize;7])
+    -> Option<[u64;4]> uses alloc,io
+{
+    let row = array_offsets(&doc,pos)?;
+    if row.len() != 6 { return None; }
+    let pc = unsigned(&doc,row[0])?;
+    let word = unsigned(&doc,row[1])?;
+    if pc > 0x84000 || pc%4 != 0 { return None; }
+    let at = pc as usize;
+    if at > data.len() || data.len()-at < 4 ||
+       (std::little_endian::load32(&data,at) as u64) != word {
+        eprint_bytes(b"duplicate or changed word\n");
+        return None;
+    }
+    let mnemonic = string(&doc,row[2])?;
+    let tag = kind(&mnemonic,boolean(&doc,row[3])?);
+    let fallthrough = boolean(&doc,row[5])?;
+    if (tag == 0 || tag == 5) && !fallthrough {
+        eprint_bytes(b"unclassified PC write\n");
+        return None;
+    }
+    let next = target(&doc,row[4],tag,pc)?;
+    if tag >= 7 || counts[tag] >= 1468 { return None; }
+    let n = counts[tag];
+    counts[tag] = n+1;
+    Some([pc,word,tag as u64,next])
+}
+
+fn emit(out: &mut Writer, site: &[u64;4]) -> Option<()> uses alloc {
+    let name = label(site[2] as usize)?;
+    let left = [226u8,159,168];
+    let right = [226u8,159,169];
+    put(&mut out,&left);
+    put(&mut out,b"0x");
+    hexadecimal(&mut out,site[0],1);
+    put(&mut out,b", 0x");
+    hexadecimal(&mut out,site[1],1);
+    put(&mut out,b", .");
+    put(&mut out,&name);
+    put(&mut out,b", 0x");
+    hexadecimal(&mut out,site[3],1);
+    put(&mut out,&right);
+    Some(())
+}
+
+pub fn render(data: &[u8], observations: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    if source.len() == 0 || data.len() < 4 { return None; }
+    let pin = std::sha256::hex(&source);
+    if !equal(&pin,b"1a96514e4d168486dc119ad0afe378193718a3a1fa1c583864034841a518f889") {
+        eprint_bytes(b"handler table module\n");
+        return None;
+    }
+    let doc = std::json_order::compact_ascii(&observations)?;
+    let members = member_offsets(&doc,0)?;
+    if members.len() != 6 { eprint_bytes(b"incomplete regions\n"); return None; }
+    let sizes = [281usize,77,989,10,91,20];
+    let mut counts = [0usize;7];
+    let mut sites: Vec<[u64;4]> = vec_new();
+    let mut keys: Vec<u64> = vec_new();
+    for i in 0usize..6usize {
+        let key = group(i)?;
+        let positions = array_offsets(&doc,field(&doc,0,&key))?;
+        if positions.len() != sizes[i] { eprint_bytes(b"incomplete regions\n"); return None; }
+        for j in 0usize..positions.len() {
+            if j >= positions.len() { return None; }
+            let site = decode(&data,&doc,positions[j],&mut counts)?;
+            let pc = site[0];
+            let n = sites.len();
+            if pc > 0x84000 || n >= 1468 { return None; }
+            let room = vec_try_reserve(&mut sites,1);
+            let space = vec_try_reserve(&mut keys,1);
+            if !room || !space { return None; }
+            // Eleven low bits suffice for a unique index into 1,468 records.
+            vec_push(&mut keys,pc*2048+(n as u64));
+            vec_push(&mut sites,site);
+        }
+    }
+    if sites.len() != 1468 || keys.len() != 1468 { return None; }
+    std::statistics::sort_u64(&mut keys);
+    let mut out = writer();
+    for i in 0usize..1468usize {
+        if i >= keys.len() { return None; }
+        let at = (keys[i]%2048) as usize;
+        if at >= sites.len() { return None; }
+        if i > 0 {
+            if keys[i-1]/2048 == keys[i]/2048 {
+                eprint_bytes(b"duplicate or changed word\n");
+                return None;
+            }
+            put(&mut out,b",\n  ");
+        }
+        emit(&mut out,&sites[at])?;
+    }
+    let expected = [1306usize,26,94,5,24,12,1];
+    for i in 0usize..7usize {
+        if counts[i] != expected[i] { eprint_bytes(b"incomplete site list\n"); return None; }
+    }
+    let body = finish(out)?;
+    std::template::render_one(&source,&body)
+}

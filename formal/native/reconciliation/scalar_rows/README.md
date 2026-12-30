@@ -2,7 +2,7 @@
 
 The [Makoto renderer](src/main.mkt) receives an ordered array of triples.
 Each contains the target name, parameter descriptions and the common
-normalized program from [the scalar check](../concrete_scalar.py). The
+normalized program from [the scalar check](../scalar_selection/README.md). The
 target order fixes the ordinals in the executable tests. The renderer
 checks operation arities, maps each supported source constant to its
 ordinal and restricts generated helper names to the constructors of

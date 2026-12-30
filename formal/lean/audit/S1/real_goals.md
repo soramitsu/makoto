@@ -3992,7 +3992,7 @@ returns 2. Otherwise every maximal run reaches a resource limit.
 [The probe](HostCellRaceProbe.lean) exercises the counter, short
 incomplete lines, a full buffer, a complete line and both fork answers.
 
-[The erased-block check](data_erased.py) compares ordered goals for
+[The erased-block check](data_erased.sh) compares ordered goals for
 nested assertion blocks and lemma calls. [The semantic rule](DataErasedGoal.lean)
 retains the branch guard and requires the instantiated lemma law.
 [The control replay](DataErasedControl.lean) accounts for ghost
@@ -4104,13 +4104,13 @@ uses verified equality and binder checks.
 
 [The release rule](DataErasedReceipts.lean) binds each file to the
 profile, supplied base and goal digest and the regenerated function,
-site, class and ordinal. The `--releases` run of [the driver](data_erased.py)
+site, class and ordinal. The `--releases` run of [the driver](data_erased.sh)
 also checks Core and evidence digests against independently verified
 local Ofudas. [The probe](DataErasedReceiptsProbe.lean) replayed all
 54 direct receipts from seven programs and rejected 98 edits to the
 evidence tables and their inputs.
 The theorem assumes the release metadata supplied to it. The external
-Ofuda checks used unreviewed Linux releases under WSL.
+Ofuda checks used unreviewed local releases on Linux under WSL and on macOS.
 
 [The declared lemma route](DataErasedSourceProof.lean) proves existence
 of an interpretation and checks package correctness under all models

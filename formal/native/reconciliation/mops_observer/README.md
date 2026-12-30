@@ -22,7 +22,7 @@ model declarations and reset ABI are shared with the scalar tests.
   remain under local names. The appended wrappers record accesses after
   the original operations and preserve return values.
 
-The [host](../integrated_memory.py) checks the object and runtime pins
+The [host](../integrated_proof.py) checks the object and runtime pins
 before linking. It regenerates the instrumented runtime before using it,
 compares both executable identities and checks the clean and monitored
 architectural streams against one another and the [independent memory

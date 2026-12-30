@@ -14,7 +14,10 @@ with `BIN` pointing to the installed tools and `WORK` to a scratch directory, ru
 ```
 
 The sources use the local locale implementation in place of the missing
-Niue checkout. The development patches are already applied. The files
+Niue checkout. The X25519 client requests Makoto 0.2 so that it can
+import its 0.2 dependency. Compare `original-x25519.toml` with
+`libraries/x25519_dalek/Kamotsu.toml` to see the one-line change.
+The development patches are already applied. The files
 `revisions.txt` and `patches.txt` record their provenance. The original
 exports retain the independent conformance programs and maintenance
 generators. The package driver checks the original hash of the

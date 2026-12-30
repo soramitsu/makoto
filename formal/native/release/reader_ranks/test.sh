@@ -88,3 +88,56 @@ do
     reject_graph graph edited
 done
 echo 'Checked 18 composed entries, 23 transfers, nested call costs and 15 refusals.'
+
+# Projections start from the original Core ordinal, even when earlier
+# declarations have no linked body.
+mkdir plan-dir
+printf '%s' '{"fns":[{"name":{"module":"intrinsic","name":"a"}},{"name":{"module":"payload","name":"get_prefix"}}]}' > plan-dir/core
+printf 'abcdefghijkl' > plan-dir/image
+printf '[[1,4096,4,8]]' > plan-dir/ranges
+"$bin" --plan plan-dir > plan
+test "$(cat plan)" = '[["payload::get_prefix",1,4096,4,12]]'
+test "$(cat plan-dir/prefix-body)" = efghijkl
+printf '{"pc":4096,"callees":[99]}' >plan-dir/trace
+"$bin" --trace plan-dir | jq -e '. == {pc:4096,callees:null,bound:null,witness:null}' >/dev/null
+reject_link() {
+    if "$bin" "$@" >bad 2>errors || test -s bad; then exit 1; fi
+}
+rm plan-dir/prefix-body
+for rows in '[]' '[[1,4096,5,8]]' '[[1,4096,4,8],[1,5000,4,8]]'; do
+    printf '%s' "$rows" > plan-dir/ranges
+    reject_link --plan plan-dir
+    test ! -f plan-dir/prefix-body
+done
+"$bin" --options --control b --image=i --core c --out o --readers r --fixtures f --domains d > args
+printf 'compose\0i\0c\0o\0b\0r\0f\0d\0' > expected
+cmp expected args
+set -- --control b --image i --core c --out o --readers r --prefix p --utf8 u --vector v --scalar s
+"$bin" --options --leaf-domains "$@" >args
+printf 'leaf\0i\0c\0o\0b\0r\0p\0u\0v\0s\0' >expected
+cmp expected args
+reject_link --options "$@"
+reject_link --options --leaf-domains "$@" --fixtures f
+reject_link --options --leaf-domains "$@" --image i
+reject_link --options --leaf-domains "$@" --writers
+
+# The shared inventory has additional calls outside this composition.
+mkdir -p joined/compiled/prefix
+cp plan-dir/image joined/
+printf '{"a":[1,2],"z":false}' >joined/core
+jq '.sites += [{address:9000}]' graph >joined/request
+cp certificate joined/rank
+jq -ejr '.[0]' certificate >joined/compiled/AcyclicImage.lean
+printf 'proof' >joined/compiled/AcyclicKernel.lean
+printf 'joined' >joined/compiled/AcyclicComplete.lean
+printf '{}' >joined/acyclic-domains.json
+printf '{"bound":131}' >joined/compiled/prefix/prefix-control.json
+"$bin" --publish joined >joined/report
+digest=$(printf '{"a": [1, 2], "z": false}' | shasum -a 256 | cut -d' ' -f1)
+jq -e --arg hash "$digest" '.core_sha256==$hash and .prefix_control.bound==131 and
+       (.entries | length)==18 and (.handoffs | length)==23 and all(.handoffs[]; .pc==.address)' joined/report >/dev/null
+for change in '.[1][0][0]+=4' '.[2][0][0]=9999' '.[0]+="changed"'; do
+    jq "$change" certificate >joined/rank
+    reject_link --publish joined
+done
+echo 'Checked linked entry selection, reader options, composed receipt and 10 refusals.'

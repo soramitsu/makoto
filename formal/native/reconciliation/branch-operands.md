@@ -134,19 +134,21 @@ malformed widths and altered source or report bytes.
 
 Use the 827-module [branch archive](branch-helpers.md) with
 `arm64/operands/branch-operands.json` and Lean 4.30.0. The following
-rebuilds all 832 modules with Lean and `leanchecker`. This replay needs
-only the Python standard library in addition to Lean and the archive.
+rebuilds all 832 modules with Lean and `leanchecker`. Use the Kamotsu
+from this checkout, jq and Python 3.12. The archived path needs only
+the Python standard library. The [native archive reader](branch_archive/README.md)
+checks the module graph, replay profiles and receipt bytes.
 
 ```sh
 d=formal/native/reconciliation
 bundle=target/services-02/qualification-field-20261220
 work=$(mktemp -d)
-python3.12 -OBS "$d/branch_operands.py" --bundle "$bundle" \
+sh "$d/branch_operands.sh" --bundle "$bundle" \
   --extension "$bundle/arm64/operands/branch-operands.json" \
   --lean-bin "$LEAN_BIN" --jobs 6 --out "$work/replay"
 ```
 
-Run `sh "$d/operand_checks/test.sh"` with the Kamotsu from this checkout
+Run `sh "$d/branch_archive/test.sh"` and `sh "$d/operand_checks/test.sh"`
 for the synthetic reports and mutation checks. To regenerate the
 programs and run all edited-input checks, use the
 [pinned source and solver setup](grouped-arm64.md#sail-execution).
@@ -155,8 +157,8 @@ to `armv9.c.gz`. The observed run used Python 3.12 and Z3 5.5.0.
 
 ```sh
 MAKOTO_TEST_CORRESPONDENCE="$bundle" MAKOTO_TEST_SAIL_SOURCE="$new/instrs64.sail" \
-  MAKOTO_TEST_SAIL_SNAPSHOT="$snapshot" "$py" -OB "$d/branch_operands.py" --controls
-"$py" -OB "$d/branch_operands.py" --bundle "$bundle" \
+  MAKOTO_TEST_SAIL_SNAPSHOT="$snapshot" PYTHON="$py" sh "$d/branch_operands.sh" --controls
+PYTHON="$py" sh "$d/branch_operands.sh" --bundle "$bundle" \
   --sail "$new/instrs64.sail" --snapshot "$snapshot" \
   --lean-bin "$LEAN_BIN" --jobs 6 --out "$work/fresh"
 cmp "$work/replay/branch-operands.json" "$work/fresh/branch-operands.json"

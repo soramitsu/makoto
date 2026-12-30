@@ -1,0 +1,121 @@
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::integer;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::little_endian::store64;
+
+pub fn circuit() -> Circuit {
+    Circuit { last:1, keys:pool(), gates:vec_new() }
+}
+
+pub fn fresh(c: &mut Circuit) -> Option<i64> {
+    if c.last < 1 || c.last == i64::MAX { return None; }
+    c.last += 1;
+    Some(c.last)
+}
+
+fn magnitude(c: &Circuit, n: i64) -> Option<i64> {
+    if n == 0 || n == i64::MIN { return None; }
+    let size = if n < 0 { -n } else { n };
+    if size > c.last { return None; }
+    Some(size)
+}
+
+pub fn gate(c: &mut Circuit, x: i64, y: i64, xor: bool) -> Option<i64> {
+    if x == 0 || y == 0 { return None; }
+    let m = magnitude(&c,x)?;
+    let n = magnitude(&c,y)?;
+    let a = if m <= n { x } else { y };
+    let b = if m <= n { y } else { x };
+    if a == i64::MIN || b == i64::MIN || a == 0 || b == 0 { return None; }
+    if a == b { return Some(if xor { -1i64 } else { a }); }
+    if a == -b { return Some(if xor { 1i64 } else { -1i64 }); }
+    if a == 1 { return Some(if xor { -b } else { b }); }
+    if a == -1 { return Some(if xor { b } else { -1i64 }); }
+
+    // Intern exact signed pairs with a separate operation tag. Retain
+    // the output number too, since inputs can be added between gates.
+    let mut key = [0u8;17];
+    let u = if a < 0 { -a } else { a };
+    let v = if b < 0 { -b } else { b };
+    if u <= 0 || v <= 0 { return None; }
+    let first = store64(&mut key,0,u as u64);
+    let second = store64(&mut key,8,v as u64);
+    if !first || !second { return None; }
+    key[16] = (if xor { 4u8 } else { 0u8 }) | (if a < 0 { 2u8 } else { 0u8 })
+              | (if b < 0 { 1u8 } else { 0u8 });
+    if c.last < 1 || c.last == i64::MAX { return None; }
+    let out = c.last+1;
+    let room = vec_try_reserve(&mut c.gates,1);
+    if !room { return None; }
+    let i = intern(&mut c.keys,&key)?;
+    if i == c.gates.len() {
+        c.last = out;
+        vec_push(&mut c.gates,[a,b,out,if xor { 1i64 } else { 0i64 }]);
+    }
+    if i >= c.gates.len() { return None; }
+    let row = c.gates[i];
+    let id = row[2];
+    if id < 2 { return None; }
+    Some(id)
+}
+
+pub fn mux(c: &mut Circuit, test: i64, yes: i64, no: i64) -> Option<i64> {
+    if test == 0 { return None; }
+    magnitude(&c,test)?;
+    magnitude(&c,yes)?;
+    magnitude(&c,no)?;
+    if test == i64::MIN || yes == i64::MIN || yes == 0 { return None; }
+    if yes == no { return Some(yes); }
+    let a = gate(&mut c,test,yes,false)?;
+    let b = gate(&mut c,-test,no,false)?;
+    let neither = gate(&mut c,-a,-b,false)?;
+    Some(-neither)
+}
+
+fn clause(out: &mut Writer, lits: &[i64]) uses alloc {
+    for i in 0usize..lits.len() {
+        integer(&mut out,lits[i]);
+        put(&mut out,b" ");
+    }
+    put(&mut out,b"0\n");
+}
+
+pub fn dimacs(c: &Circuit, root: i64) -> Option<Vec<u8>> {
+    if root == 0 { return None; }
+    magnitude(&c,root)?;
+    let mut count = 2usize;
+    for i in 0usize..c.gates.len() {
+        if count > usize::MAX-4 { return None; }
+        count += if c.gates[i][3] == 1 { 4usize } else { 3usize };
+    }
+    let mut out = writer();
+    put(&mut out,b"p cnf ");
+    integer(&mut out,c.last);
+    put(&mut out,b" ");
+    number(&mut out,count as u64);
+    put(&mut out,b"\n1 0\n");
+    for i in 0usize..c.gates.len() {
+        let row = c.gates[i];
+        let a = row[0];
+        let b = row[1];
+        let k = row[2];
+        if a == i64::MIN || b == i64::MIN || k < 2 { return None; }
+        if row[3] == 1 {
+            let row = [a,b,-k]; clause(&mut out,&row);
+            let row = [-a,-b,-k]; clause(&mut out,&row);
+            let row = [a,-b,k]; clause(&mut out,&row);
+            let row = [-a,b,k]; clause(&mut out,&row);
+        } else {
+            let row = [a,-k]; clause(&mut out,&row);
+            let row = [b,-k]; clause(&mut out,&row);
+            let row = [-a,-b,k]; clause(&mut out,&row);
+        }
+    }
+    let row = [root]; clause(&mut out,&row);
+    finish(out)
+}

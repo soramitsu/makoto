@@ -7,10 +7,9 @@ from pathlib import Path
 import re
 import sys
 
-import inner_effects as setup
+import terminal_boot as boot
 import operand_proofs as proof
-import execution_dimensions as dims
-from execution_dimensions import abi, parent as base, check, read
+from operand_proofs import abi, base, check, read
 
 REPORT = "ea33f0692943b8ace351d1d3567d0b260b4dba75455205c914b030f8ea49eeb1"
 TRIAL_REPORT = "ecd6160584a1bdbf8064dc41367884470671d42488428efebff25735779414b9"
@@ -64,7 +63,7 @@ def candidates(decls,sigs):
 def modules(inner):
     files = {}
     for key,pin in PINS.items():
-        _,bundle = dims.pinned(inner/key,pin)
+        _,bundle = proof.pinned(inner/key,pin)
         for name,b in bundle.items():
             if name.endswith(".lean"):
                 check(files.setdefault(name[:-5],b.decode())==b.decode(),"changed parent "+name)
@@ -72,9 +71,9 @@ def modules(inner):
 
 
 def bind(a,rows,doc,sites,files):
-    _,cl = dims.pinned(a.operands/"closure",proof.SITE_PARENTS["closure"])
+    _,cl = proof.pinned(a.operands/"closure",proof.SITE_PARENTS["closure"])
     programs = json.loads(cl["programs.json"])
-    _,op = dims.pinned(a.root/"execution-operands",base.REPORT)
+    _,op = proof.pinned(a.root/"execution-operands",base.REPORT)
     ordinary = json.loads(op["positions.json"])
     check(all(files[k[:-5]].encode()==src for k,src in sites.items() if k.endswith(".lean")),
           "different site modules")
@@ -105,8 +104,8 @@ def bind(a,rows,doc,sites,files):
 
 def load(a):
     files = modules(a.inner)
-    _,doc = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
-    report,sites = dims.pinned(a.operands/"sites",proof.SITE_REPORT)
+    _,doc = proof.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
+    report,sites = proof.pinned(a.operands/"sites",proof.SITE_REPORT)
     check(report["signatures"]==abi.REPORT and report["model"]==abi.dec.MODEL,"model binding")
     tree = a.packet/"inputs/new/arm-v9.4-a"
     inputs = abi.source.pin.arm(tree,"new")[0]["inputs"]
@@ -245,11 +244,11 @@ class Remaining:
 
 def specialized(a,stage,decoder):
     """Read the pinned parents and replay the independent Sail and C readers."""
-    _,doc = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
-    _,site = dims.pinned(a.operands/"sites",proof.SITE_REPORT)
-    _,closure = dims.pinned(a.operands/"closure",proof.SITE_PARENTS["closure"])
-    _,plain = dims.pinned(a.root/"execution-operands",base.REPORT)
-    _,parent = dims.pinned(a.vector,REPORT)
+    _,doc = proof.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
+    _,site = proof.pinned(a.operands/"sites",proof.SITE_REPORT)
+    _,closure = proof.pinned(a.operands/"closure",proof.SITE_PARENTS["closure"])
+    _,plain = proof.pinned(a.root/"execution-operands",base.REPORT)
+    _,parent = proof.pinned(a.vector,REPORT)
     for k,text in modules(a.inner).items():
         check(parent[k+".lean"]==text.encode(),"changed dependency "+k)
     check(all(parent[k]==b for k,b in site.items() if k.endswith(".lean")),"operand inventory")
@@ -336,8 +335,8 @@ def trial_harness(stage,model,rows):
     mode,body = {"vector":("full-harness","VECTOR.c.in"),
                  "remaining":("vector-harness","VECTOR.c.in")}.get(stage,("harness","BODY.c.in"))
     return proof.run_checker("reconciliation/predicate_trials",[mode],
-        [proof.serialized(rows),model,setup.native.reset.abi(model).encode(),
-         setup.ABI.encode(),setup.PRE.encode(),(TRIALS/body).read_bytes(),setup.TRAPS.encode()])
+        [proof.serialized(rows),model,boot.reset.abi(model).encode(),
+         proof.COUNT_ABI,proof.COUNT_PRE,(TRIALS/body).read_bytes(),proof.COUNT_TRAPS])
 
 
 def trial_records(stage,rows):
@@ -357,14 +356,85 @@ def trial_records(stage,rows):
     return body[:n*request],body[n*request:],info
 
 
+SEARCH_PLAN = (proof.HERE/"effect_programs/pnext.json").read_bytes()
+SEARCH = json.loads(SEARCH_PLAN)
+
+
+def search_reader(mode,*items):
+    data = [v if isinstance(v,bytes) else proof.serialized(v) for v in items]
+    return proof.run_checker("reconciliation/effect_programs",["search-"+mode],[SEARCH_PLAN,*data])
+
+
+def search_driver(model,sig):
+    row = json.loads(search_reader("driver",sig))
+    return trial_harness("search",model,[row])
+
+
+def search_program(sig,sail,c,lean):
+    import effect_graph as graph
+
+    def project(text,generated):
+        block = graph.body(text,generated)
+        search_reader("c" if generated else "sail",block,text.encode())
+        return graph.project(sig,SEARCH["reads"],SEARCH["flags"],block,generated).normalized
+
+    src,dst = project(sail,False),project(c,True)
+    check(src==dst,"unmatched bodies")
+    symbols,actions = json.loads(search_reader("bind",src,lean))
+    changed = json.loads(search_reader("edits",sail.encode(),c.encode()))
+    for (generated,before,_),text in zip(SEARCH["mutations"],changed,strict=True):
+        try:
+            search_reader("bind",project(text,generated),lean)
+        except ValueError:
+            continue
+        raise ValueError("accepted edit "+before)
+    return dict(sail=src,generated=dst,symbols=symbols,actions=actions,mutations=SEARCH["mutations"])
+
+
+def run_search(a):
+    import effect_graph as graph
+    check(bool(a.out)==bool(a.lean_bin),"use --lean-bin with --out")
+    sigs,labels,source,bodies = graph.inputs(a)
+    k = SEARCH["target"]
+    sig = sigs[k]
+    sve = [[name,source[name],bodies[name]] for name,v in sigs.items()
+           if v["file"]=="src/instrs64_sve.sail"]
+    _,doc = proof.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
+    calls = json.loads(doc["sites.json"])[SEARCH["decoder"]]["calls"]
+    selected = json.loads(search_reader("inventory",[sve,sig,labels,calls]))
+    files = {name:(proof.HERE/(name+".lean")).read_text() for name in ("EffectProgram","EffectSearch")}
+    sail,c = source[k],bodies[k]
+    tables = search_program(sig,sail,c,files["EffectSearch"].encode())
+    tables.update(labels=selected,arguments=calls,targets=[k])
+    model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
+    driver = search_driver(model,sig)
+    inputs,expected,outcomes = trial_records("search",sig["finite"])
+    runtime = base.runtime(a.packet)
+    if a.archive:
+        observed = read(a.archive/"observed.bin",1<<20)
+        binary = json.loads(read(a.archive/"report.json",1<<20,SEARCH["report"]))["executable"]
+    else:
+        check(a.object and a.gmp,"supply the fixed --object and --gmp")
+        observed,binary = boot.run(a.packet,a.object,a.gmp.resolve(),a.clang.resolve(),driver,inputs)
+    offsets = json.loads(native("verify-search",expected,observed))
+    info = dict(target=k,model=abi.dec.MODEL,join=proof.JOIN_REPORT,signatures=abi.REPORT,
+                sail=proof.digest(sail.encode()),c=proof.digest(c.encode()),sites=len(calls),
+                arguments=sum(len(x[1]) for x in calls),expressions=37,changes=len(tables["mutations"]),
+                native=5120,disabled=1,outcomes=outcomes,inputs=proof.digest(inputs),
+                object=boot.OBJECT,runtime=runtime,executable=binary,edits=offsets)
+    print("Packed trials",outcomes,flush=True)
+    proof.seal(a,SEARCH["report"],files,tables,info,SEARCH["imports"],SEARCH["negative"],
+               {"observed.bin":observed,"driver.c":driver})
+
+
 def run_trials(a):
-    parent,bundle = dims.pinned(a.vector,REPORT)
+    parent,bundle = proof.pinned(a.vector,REPORT)
     rows = json.loads(bundle["rows.json"])
     check(parent["model"]==abi.dec.MODEL and len(rows)==parent["targets"]==281,
           "different proof inputs")
     model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
     driver = trial_harness("vector",model,rows)
-    runtime = base.values.runtime(a.packet)
+    runtime = base.runtime(a.packet)
     inputs,expected,labels = trial_records("vector",rows)
     if a.archive:
         program = json.loads(read(a.archive/"report.json",1<<20,TRIAL_REPORT))["executable"]
@@ -372,13 +442,13 @@ def run_trials(a):
         observed = read(a.archive/"observed.bin",16<<20)
     else:
         check(a.object and a.gmp,"--out needs --object and --gmp")
-        raw,program = setup.native.run(a.packet,a.object,a.gmp.resolve(),a.clang.resolve(),driver,inputs)
+        raw,program = boot.run(a.packet,a.object,a.gmp.resolve(),a.clang.resolve(),driver,inputs)
         border = (len(rows)+1)*42*8
         trapped,observed = raw[:border],raw[border:]
     results = verify("vector",labels,expected,observed,trapped)
     check(results["targets"]==len(rows),"incomplete trials")
     data = {"traps.bin":trapped,"observed.bin":observed,"driver.c":driver}
-    report = dict(results,vector=REPORT,model=abi.dec.MODEL,object=setup.native.OBJECT,
+    report = dict(results,vector=REPORT,model=abi.dec.MODEL,object=boot.OBJECT,
                   calls=len(labels),disabled=len(rows),inputs=proof.digest(inputs),
                   runtime=runtime,executable=program,files={k:proof.digest(b) for k,b in data.items()})
     data["report.json"] = proof.serialized(report)
@@ -397,7 +467,7 @@ def observe(a,stage):
     edits = check_changes(stage,decoder,examples)
     driver = trial_harness(stage,model,rows)
     inputs,expected,labels = trial_records(stage,rows)
-    runtime = base.values.runtime(a.packet)
+    runtime = base.runtime(a.packet)
     if a.archive:
         report = json.loads(read(a.archive/"report.json",1<<20,STAGES[stage]["report"]))
         observed = read(a.archive/"observed.bin",1<<20 if predicate else 2<<20)
@@ -405,7 +475,7 @@ def observe(a,stage):
         binary = report["executable"]
     else:
         check(a.object and a.gmp,"supply --object and --gmp")
-        raw,binary = setup.native.run(a.packet,a.object,a.gmp.resolve(),
+        raw,binary = boot.run(a.packet,a.object,a.gmp.resolve(),
                                              a.clang.resolve(),driver,inputs)
         end = (len(rows)+1)*42*8
         denied,observed = raw[:end],raw[end:]
@@ -427,7 +497,7 @@ def observe(a,stage):
                 positions=sum(r[6] for r in calls),programs=len({r[4] for r in calls}),
                 modes=Counter(r["source"] for r in rows),controls=edits,
                 operations=sum(r["cost"][0] for r in rows),paths=sum(r["cost"][1] for r in rows),
-                object=setup.native.OBJECT,runtime=runtime,executable=binary,
+                object=boot.OBJECT,runtime=runtime,executable=binary,
                 native=len(labels),inputs=proof.digest(inputs),disabled=len(rows))
     if not predicate:
         info["complete"] = sum(r[7] for r in calls)
@@ -443,9 +513,13 @@ def options(doc):
 
 def main():
     trials = "--run-trials" in sys.argv[1:]
-    if trials:
+    search = "--run-search" in sys.argv[1:]
+    if trials or search:
         p = argparse.ArgumentParser(description="Compare SVE transfers with the fixed object.")
-        p.add_argument("--run-trials",action="store_true",required=True)
+        p.add_argument("--run-search" if search else "--run-trials",action="store_true",required=True)
+        if search:
+            p.add_argument("--inner",type=Path,required=True)
+            p.add_argument("--lean-bin",type=Path)
         for name in ("packet","arm"):
             p.add_argument("--"+name,type=Path,required=True)
         mode = p.add_mutually_exclusive_group(required=True)
@@ -457,11 +531,14 @@ def main():
         for stage in STAGES:
             stages.add_argument("--run-"+stage,dest="stage",action="store_const",const=stage)
         p.add_argument("--jobs",type=int,choices=range(1,5),default=2)
-    p.add_argument("--vector",type=Path,required=trials)
+    if not search:
+        p.add_argument("--vector",type=Path,required=trials)
     p.add_argument("--object",type=Path)
     p.add_argument("--gmp",type=Path)
     p.add_argument("--clang",type=Path,default=Path("/usr/bin/clang"))
     a = p.parse_args()
+    if search:
+        return run_search(a)
     if trials:
         return run_trials(a)
     if bool(a.stage)!=bool(a.vector):
