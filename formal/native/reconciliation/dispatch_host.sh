@@ -31,6 +31,33 @@ dispatch_read() {
 
 dispatch_folder() { CDPATH='' cd -- "$1" && pwd -P; }
 
+# dispatch_equal FILE FILE and dispatch_found TEXT FILE... answer a question.
+# An unreadable file is not a negative answer.
+dispatch_equal() { dispatch_answer cmp -s "$1" "$2"; }
+dispatch_found() { dispatch_answer grep -Fq "$@"; }
+dispatch_answer() {
+    dispatch_code=0
+    "$@" 2>/dev/null || dispatch_code=$?
+    case $dispatch_code in 0|1) return "$dispatch_code" ;; *) proof_die "cannot read the files of $1" ;; esac
+}
+
+# dispatch_trial OUTPUT COMMAND... runs a negative control with its refusal
+# in OUTPUT and returns 0 when the edit was accepted and 1 when a reader
+# refused it. The shell does not stop at a failed step here, so each step of
+# COMMAND returns its failure: status 1 from a reader, another from the shell.
+dispatch_trial() {
+    dispatch_reason=$1
+    shift
+    dispatch_code=0
+    ("$@") 2>"$dispatch_reason" || dispatch_code=$?
+    case $dispatch_code in
+        0) return 0 ;;
+        1) [ ! -s "$dispatch_reason" ] || return 1 ;;
+    esac
+    cat "$dispatch_reason" >&2
+    proof_die 'cannot test an edit'
+}
+
 # dispatch_json FILTER FILE... prints compact JSON.
 dispatch_json() {
     dispatch_filter=$1
@@ -124,6 +151,24 @@ dispatch_generated() {
     done <"$2/groups"
 }
 
+# dispatch_streams MODEL DIRECTORY prepares the trial of a model that
+# dispatch_generated read into DIRECTORY: the C harness, its requests, the
+# expected responses and their digests in probe.json.
+dispatch_streams() {
+    jq -c '.[0]' "$work/source.json" >"$work/tables.json"
+    while read -r dispatch_name dispatch_start dispatch_stop; do
+        [ "$dispatch_start" -lt "$dispatch_stop" ] || proof_die 'different scratch region'
+        [ ! -s "$2/texts" ] || echo >>"$2/texts"
+        cat "$2/regions/$dispatch_name" >>"$2/texts"
+    done <"$2/groups"
+    proof_call "$2/dispatch.c" dispatch_trials harness "$work/tables.json" "$1" "$2/texts"
+    proof_call "$2/streams" dispatch_trials expected "$work/source.json" "$2/checked.json"
+    dispatch_split "$2/streams" "$2/requests" "$2/responses" "$2/expected.json"
+    jq -c --arg harness "$(dispatch_sha "$2/dispatch.c")" --arg requests "$(dispatch_sha "$2/requests")" \
+        --arg responses "$(dispatch_sha "$2/responses")" \
+        '. + {harness: $harness, requests: $requests, responses: $responses}' "$2/expected.json" >"$2/probe.json"
+}
+
 # dispatch_library PACKET DIRECTORY unpacks the Sail runtime. The listing of
 # its files goes to $work/library.json.
 dispatch_library() {
@@ -139,25 +184,27 @@ dispatch_verified() {
     cat "$work/tmp/verified"
 }
 
+# dispatch_utf8 FILE refuses other text. jq would replace it silently.
+dispatch_utf8() {
+    [ -f "$1" ] || proof_die 'missing output'
+    iconv -f UTF-8 -t UTF-8 <"$1" >/dev/null 2>&1 || proof_die 'output is not UTF-8'
+}
+
 # dispatch_logs DIRECTORY prints the compiler output that proof_replay kept
 # as one JSON object in the order of its build plan.
 dispatch_logs() {
+    : >"$work/tmp/logs"
     while read -r dispatch_level dispatch_name; do
-        jq -Rs --arg name "$dispatch_name" '{($name): .}' "$1/logs/$dispatch_name.log" || : >"$work/unread"
-    done <"$work/tmp/plan" | jq -cs add
-    dispatch_sound
+        dispatch_utf8 "$1/logs/$dispatch_name.log"
+        jq -Rs --arg name "$dispatch_name" '{($name): .}' "$1/logs/$dispatch_name.log" >>"$work/tmp/logs" || exit 1
+    done <"$work/tmp/plan"
+    # The plan must cover the modules that proof_replay was given.
+    jq -cse --slurpfile files "$work/tmp/sources.json" 'add | select(keys == ($files[0] | keys))' "$work/tmp/logs" ||
+        proof_die 'missing kernel completion'
 }
 
-# dispatch_shown FILTER FILE prints a value as the reports of the drivers
-# show it: names and text in single quotes, a space after each separator.
-dispatch_shown() {
-    jq -r "def shown: if type == \"object\" then \"{\" + ([to_entries[] | \"'\" + .key + \"': \" + (.value | shown)] |
-            join(\", \")) + \"}\"
-        elif type == \"array\" then \"[\" + (map(shown) | join(\", \")) + \"]\"
-        elif type == \"string\" then \"'\" + . + \"'\"
-        elif . == true then \"True\" elif . == false then \"False\" elif . == null then \"None\"
-        else tostring end; $1 | shown" "$2"
-}
+# dispatch_shown FILTER FILE prints a value on one line, see shown.jq.
+dispatch_shown() { jq -r -L "$here" "include \"shown\"; $1 | shown" "$2"; }
 
 # dispatch_pretty VALUE.json OUTPUT writes a report.
 dispatch_pretty() { proof_archive pretty "$1" >"$2" || exit 1; }
@@ -234,17 +281,32 @@ dispatch_runtime() {
 
 # dispatch_machine DIRECTORY SOURCE PROGRAM OBJECT CLANG GMP [FLAG]
 # Link the driver SOURCE.c in DIRECTORY with the runtime and with one
-# compiled model.
+# compiled model. The linker reads the form of the output path into a
+# reproducible program: give the whole path of PROGRAM with that flag.
 dispatch_machine() {
     dispatch_dir=$1 dispatch_source_name=$2 dispatch_program=$3 dispatch_object=$4 dispatch_clang=$5 dispatch_gmp=$6
     shift 6
     dispatch_runtime "$dispatch_dir"
     (
-        cd "$dispatch_dir"
+        cd "$dispatch_dir" || exit 1
         "$dispatch_clang" "$@" -O0 -DHAVE_SETCONFIG -I "$dispatch_gmp/include" "$dispatch_source_name.c" elf.c rts.c \
             sail.c sail_failure.c sail_config.c cJSON.c "$dispatch_object" -L "$dispatch_gmp/lib" -lgmp -lz \
             -o "$dispatch_program"
     ) || proof_die 'cannot link the reset machine'
+}
+
+# dispatch_added LOGS PRIOR MODULES OUTPUT REASON writes the logs of the new
+# modules. The others must be those of the parents. A reason that ends with
+# a space gets the name of the first changed parent.
+dispatch_added() {
+    dispatch_changed=$(jq -nr --slurpfile logs "$1" --slurpfile prior "$2" \
+        '[$prior[0] | to_entries[] | select($logs[0][.key] != .value) | .key][0] // empty')
+    if [ -n "$dispatch_changed" ]; then
+        case $5 in *' ') proof_die "$5$dispatch_changed" ;; *) proof_die "$5" ;; esac
+    fi
+    jq -en --slurpfile logs "$1" --slurpfile prior "$2" --slurpfile modules "$3" \
+        '($logs[0] | keys) == ($prior[0] + $modules[0] | keys)' >/dev/null || proof_die 'different parent reports'
+    jq -c --slurpfile prior "$2" 'with_entries(select(.key as $name | $prior[0] | has($name) | not))' "$1" >"$4"
 }
 
 # dispatch_signal STATUS prints the exit code as the reports record it. A

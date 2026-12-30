@@ -4,6 +4,7 @@
 # negative controls and reports. This file selects their inputs and starts
 # Clang, the probes and Lean. The digests are in dispatch_pins.json.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 # shellcheck source=formal/native/reconciliation/proof_host.sh
 . "$here/proof_host.sh"
@@ -199,40 +200,26 @@ extract() {
         "$work/controls.json" >"$work/facts.json"
     rm "$work/derived.c"
 }
-# The C harness and the requests and responses of the native trial.
-streams() {
-    while read -r name start stop; do
-        [ "$start" -lt "$stop" ] || proof_die 'different scratch region'
-        [ ! -s "$work/regions" ] || echo >>"$work/regions"
-        cat "$work/c/regions/$name" >>"$work/regions"
-    done <"$work/c/groups"
-    proof_call "$work/dispatch.c" dispatch_trials harness "$work/tables.json" "$work/model.c" "$work/regions"
-    proof_call "$work/streams" dispatch_trials expected "$work/source.json" "$work/c/checked.json"
-    dispatch_split "$work/streams" "$work/requests" "$work/responses" "$work/expected.json"
-    jq -c --arg harness "$(dispatch_sha "$work/dispatch.c")" --arg requests "$(dispatch_sha "$work/requests")" \
-        --arg responses "$(dispatch_sha "$work/responses")" \
-        '. + {harness: $harness, requests: $requests, responses: $responses}' "$work/expected.json" >"$work/probe.json"
-}
 run_probe() {
     mkdir "$work/probe"
     dispatch_library "$packet" "$work/probe/lib"
     jq -c .library "$work/library.json" >"$work/runtime.json"
     proof_call "$work/tmp/reply" dispatch_trials runtime "$work/runtime.json"
-    cp "$work/dispatch.c" "$work/probe/"
+    cp "$work/c/dispatch.c" "$work/probe/"
     (
         cd "$work/probe"
         clang -std=gnu11 -O0 -I "$gmp/include" -Ilib dispatch.c lib/sail.c -L "$gmp/lib" -lgmp -o probe
-        ./probe <"$work/requests" >"$work/observed"
+        ./probe <"$work/c/requests" >"$work/observed"
     ) || proof_die 'native dispatch trial failed'
-    proof_call "$work/tmp/reply" dispatch_trials check "$work/responses" "$work/observed"
+    proof_call "$work/tmp/reply" dispatch_trials check "$work/c/responses" "$work/observed"
 }
 # Combine the facts, the compiler output and the native trial.
 record() { # LOGS.json PROBE.json
-    jq -en --slurpfile facts "$work/facts.json" --slurpfile probe "$2" --slurpfile own "$work/probe.json" '
+    jq -en --slurpfile facts "$work/facts.json" --slurpfile probe "$2" --slurpfile own "$work/c/probe.json" '
         ($probe[0].missing_handlers == $facts[0].dispatch.forced) and
         ($probe[0].reached == {call: 3913, U: 19, C: 26}) and ($probe[0].runs == 164361) and
         ($probe[0].harness == $own[0].harness)' >/dev/null || proof_die 'C probe coverage'
-    dispatch_same "$2" "$work/probe.json" 'probe cases or outputs changed'
+    dispatch_same "$2" "$work/c/probe.json" 'probe cases or outputs changed'
     proof_archive modules "$work/modules" >"$work/sources.json" || exit 1
     audited=$(dispatch_verified "$work/sources.json" "$1")
     jq -c --argjson audited "$audited" --slurpfile reports "$1" --slurpfile probe "$2" \
@@ -240,20 +227,21 @@ record() { # LOGS.json PROBE.json
 }
 full() {
     extract
-    streams
+    dispatch_streams "$work/model.c" "$work/c"
     if [ -n "$out" ]; then
         proof_lean "$lean_bin"
         run_probe
         proof_replay "$work/modules" "$work/proof" "$jobs"
         dispatch_logs "$work/proof" >"$work/logs.json"
-        record "$work/logs.json" "$work/probe.json"
+        record "$work/logs.json" "$work/c/probe.json"
         collect
         cp "$work/modules"/*.lean "$out/"
         dispatch_pretty "$work/result.json" "$out/report.json"
         echo 'Fresh Lean, leanchecker and native replay passed.'
     else
         dispatch_read "$work/old.json" "$archive/report.json" 1048576 "$(dispatch_pin dispatch)"
-        find "$work/modules" -name '*.lean' | sed 's,.*/,,;s,\.lean$,,' >"$work/tmp/members"
+        for name in "$work/modules"/*.lean; do echo "${name##*/}"; done | sed 's,\.lean$,,' >"$work/tmp/members"
+        [ "$(wc -l <"$work/tmp/members")" -eq "$total" ] || proof_die 'unexpected module count'
         while read -r name; do
             dispatch_read "$work/tmp/old" "$archive/$name.lean" 2097152
             cmp -s "$work/tmp/old" "$work/modules/$name.lean" || proof_die "different input $name"
@@ -317,23 +305,23 @@ END
 # dimension ROW compares one generated fragment with its template. The
 # independent token reader finds the name of its copy.
 dimension() {
-    jq -c '[.[1], .[2]]' "$1" >"$work/tmp/sizes"
+    jq -c '[.[1], .[2]]' "$1" >"$work/tmp/sizes" || exit 3
     proof_call "$work/tmp/expected" execution_abi fragment "$work/tmp/sizes" "$here/execution_abi/Dimension.c.in"
-    jq -j '.[0]' "$1" >"$work/tmp/raw"
+    jq -j '.[0]' "$1" >"$work/tmp/raw" || exit 3
     proof_call "$work/tmp/mapping" compiler_views mapping "$work/tmp/expected" "$work/tmp/raw"
     jq -c --slurpfile names "$work/tmp/mapping" '[[.[0], .[3], .[4], ($names[0].zgaz34 // "zgaz34")]]' "$1" \
-        >"$work/tmp/fragment"
+        >"$work/tmp/fragment" || exit 3
     proof_call "$work/tmp/reply" execution_abi dimension "$work/tmp/fragment"
 }
 edited() { # MODE ARGUMENTS: apply a reader to one changed case
     case $1 in
         enum)
-            jq -c '[.[0]]' "$2" >"$work/tmp/names"
-            jq -j '.[1]' "$2" >"$work/tmp/enums"
+            jq -c '[.[0]]' "$2" >"$work/tmp/names" || exit 3
+            jq -j '.[1]' "$2" >"$work/tmp/enums" || exit 3
             proof_call "$work/tmp/reply" execution_abi enums "$work/tmp/names" "$work/base" "$work/tmp/enums" ;;
         dimension) dimension "$2" ;;
         *)
-            jq -c '[.]' "$2" >"$work/tmp/case"
+            jq -c '[.]' "$2" >"$work/tmp/case" || exit 3
             proof_call "$work/tmp/reply" execution_abi "$1" "$work/tmp/case" ;;
     esac
 }
@@ -350,8 +338,9 @@ execution() {
         first=
         cat "$work/arm/$name"
     done >"$work/base"
-    for name in $dispatch_instructions; do jq -Rsc --arg name "$name" '[$name, .]' "$work/arm/$name"; done |
-        jq -cs . >"$work/files.json"
+    for name in $dispatch_instructions; do jq -Rsc --arg name "$name" '[$name, .]' "$work/arm/$name"; done \
+        >"$work/tmp/instructions"
+    jq -cs . "$work/tmp/instructions" >"$work/files.json"
     model_pin fixed
     proof_call "$work/spans.json" compiler_views index "$work/model.c"
     proof_call "$work/audit.json" execution_abi audit "$work/files.json" "$work/base" "$work/model.c" "$work/spans.json"
@@ -370,7 +359,8 @@ execution() {
     while IFS= read -r row; do
         printf '%s' "$row" >"$work/edit.json"
         jq -c '.[2]' "$work/edit.json" >"$work/changed.json"
-        if (edited "$(jq -r '.[1]' "$work/edit.json")" "$work/changed.json") 2>"$work/refusal"; then
+        kind=$(jq -er '.[1]' "$work/edit.json")
+        if dispatch_trial "$work/refusal" edited "$kind" "$work/changed.json"; then
             proof_die "accepted edit $(jq -r '.[0]' "$work/edit.json")"
         fi
         jq -c --rawfile text "$work/refusal" '{key: .[0], value: ($text | gsub("^\\s+|\\s+$"; ""))}' "$work/edit.json" \
@@ -393,7 +383,9 @@ execution() {
              scope: ("Sail function patterns, dependent ABI shapes, ordered C declarations, " +
                      "lexical call slots and SME dimension fragments. No decoder-body, " +
                      "execution-body, path or operand-value equivalence is inferred.")}' \
-        "$work/report.json" | jq -S . | jq -a --indent 2 '.arities |= (to_entries | sort_by(.key | tonumber) | from_entries)' \
+        "$work/report.json" >"$work/tmp/report"
+    jq -S . "$work/tmp/report" >"$work/tmp/ordered"
+    jq -a --indent 2 '.arities |= (to_entries | sort_by(.key | tonumber) | from_entries)' "$work/tmp/ordered" \
         >"$work/data/report.json"
     finish execution "Matched $(jq '.signatures | length' "$work/audit.json") execution signatures and refused $(
         jq 'length' "$work/rejected.json") changes." signatures.json sites.json report.json
@@ -584,6 +576,7 @@ fault_run() { # DIRECTORY SOURCE HEADER DRIVER
         # shellcheck disable=SC2086
         (cd "$folder" && ./machine $words) </dev/null >"$work/tmp/stdout" 2>"$work/tmp/stderr" || code=$?
         [ ! -s "$work/tmp/stderr" ] && [ "$code" = "$status" ] || proof_die "wrong exception status $name"
+        dispatch_utf8 "$work/tmp/stdout"
         [ -z "$launch" ] || echo "$name $code b'$(tail -n 1 "$work/tmp/stdout" | tail -c 101)'"
         jq -Rsc --arg name "$name" '{key: $name, value: .}' "$work/tmp/stdout" >>"$work/traces"
     done <"$work/ram"
