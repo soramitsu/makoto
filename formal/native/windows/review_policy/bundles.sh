@@ -49,9 +49,11 @@ fixture() {
     "$ssl" pkeyutl -rawin -sign -inkey "$work/a.key" -in subject.json -out "reviews/$signer.sig"
     "$ssl" pkeyutl -rawin -verify -inkey "$work/$signer.pem" -pubin \
         -sigfile "reviews/$signer.sig" -in subject.json >/dev/null
+    # The compiler writes the kernel as a table and the rules as an integer.
     printf '%s\n' 'lock = 1' '[toolchain]' 'makoto = "0.1.0"' 'build = "build-id"' \
-        'kernel = "kernel-id"' 'prelude = "prelude-id"' 'proof_library = "library-id"' \
-        'portfolio = "test"' 'ukehi_rules = "rules"' 'saniwa_profile = "makoto-linear/3"' >Kamotsu.lock
+        'prelude = "prelude-id"' 'proof_library = "library-id"' \
+        'portfolio = "test"' 'ukehi_rules = 2' 'saniwa_profile = "makoto-linear/3"' \
+        '[toolchain.kernel]' 'name = "makoto-linear"' 'version = "3"' 'build = "kernel-id"' >Kamotsu.lock
     mkdir framed
     i=0
     while [ "$i" -lt "$count" ]; do
@@ -77,8 +79,9 @@ fixture() {
          artifact:{digest:("sha256:"+$a),size:15},edition:$r[0].edition,
          interfaces:$r[0].interfaces,capabilities:{granted:$r[0].grants},
          package_policy:{verdict:"pass",digest:$r[0].policy},assumptions:[],
-         toolchain:{makoto:"0.2.0",build:"build-id",kernel:"kernel-id",prelude:"prelude-id",
-                    proof_library:"library-id",portfolio:"test",ukehi_rules:"rules",saniwa_profile:"makoto-linear/3"},
+         toolchain:{makoto:"0.2.0",build:"build-id",prelude:"prelude-id",
+                    proof_library:"library-id",portfolio:"test",ukehi_rules:2,saniwa_profile:"makoto-linear/3",
+                    kernel:{build:"kernel-id",name:"makoto-linear",version:"3"}},
          codegen:{recipe:{id:("cc-windows-arm64/"+$v)},reproducible:true,
                   evidence_kind:"trusted-native-rebuild",target:"aarch64-pc-windows-msvc"},
          obligations:$g[0],summary:{total:$count,proved:$count,assumed:0,open:0}}
@@ -129,7 +132,10 @@ mv original verify.json
 
 cp Kamotsu.lock baseline
 for edit in 's/lock = 1/lock = true/' 's/0.1.0/0.2.0/' 's/build-id/other/' 's/id-0/id-1/' \
-        's/goal-1/other/' 's@portfolio/test@portfolio/other@'; do
+        's/goal-1/other/' 's@portfolio/test@portfolio/other@' 's/kernel-id/other/' \
+        's/^version = "3"/version = "4"/' 's/^version = "3"/version = 3/' 's/^name = /label = /' \
+        's/ukehi_rules = 2/ukehi_rules = 3/' 's/ukehi_rules = 2/ukehi_rules = "2"/' 's/ukehi_rules = 2/ukehi_rules = 2.0/' \
+        's/ukehi_rules = 2/ukehi_rules = true/' 's/^\[toolchain.kernel\]$/kernel = "kernel-id"/' '/^version = /d'; do
     sed "$edit" baseline >Kamotsu.lock
     bundle locked request
 done
@@ -143,6 +149,13 @@ for edit in '.assumptions=["unchecked"]' '.entry_points=["main::other"]' '.inter
     jq -c "$edit" certificate >crypto.ofuda
     verdict
     bundle 'invalid Windows review' request
+done
+for edit in '.toolchain.kernel="kernel-id"' '.toolchain.kernel.extra="x"' 'del(.toolchain.kernel.name)' \
+        '.toolchain.kernel={}' '.toolchain.kernel.version=3' 'del(.toolchain.kernel)' '.toolchain.ukehi_rules="2"' \
+        '.toolchain.ukehi_rules=true' '.toolchain.ukehi_rules=[2]' 'del(.toolchain.ukehi_rules)' '.toolchain.build={}'; do
+    jq -c "$edit" certificate >crypto.ofuda
+    verdict
+    bundle locked request
 done
 sed 's/"size":15/"size":15.0/' certificate >crypto.ofuda
 verdict
