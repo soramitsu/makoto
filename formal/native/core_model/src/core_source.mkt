@@ -1,0 +1,1389 @@
+// Symbolic execution of the bounded Core fragment used by Norito.
+use core_state::BUFFER;
+use core_value::nothing;
+use core_value::term;
+use core_value::marked;
+use core_value::refuse;
+use core_value::item;
+use core_value::locals;
+use core_value::copied;
+use core_value::known;
+use core_value::set;
+use core_value::keep;
+use core_value::tuple;
+use core_value::buffer;
+use core_value::contents;
+use core_value::load;
+use core_value::store;
+use core_value::fresh;
+use core_value::apply;
+use core_value::concat;
+use core_value::truth;
+use core_value::to_bit;
+use core_value::both;
+use core_value::either;
+use core_value::outcomes;
+use core_value::Outcome;
+use core_value::is_number;
+use core_state::place;
+use core_state::peek;
+use core_state::slot_store;
+use core_layout::Observer;
+use core_layout::empty_layout;
+use core_layout::field_at;
+use core_layout::width;
+use core_layout::integer_bits;
+use core_layout::is_signed;
+use core_layout::members;
+use core_layout::variants;
+use core_layout::refuse_value;
+use core_layout::layout;
+use core_layout::observer;
+use core_layout::layout_source;
+use core_layout::option_source;
+use core_calls::abstracted;
+use core_calls::source_call;
+use word_terms::num;
+use word_terms::op;
+use word_terms::inv;
+use word_terms::choose;
+use word_terms::resize;
+use word_terms::extend;
+use word_terms::var;
+use std::bytes::equal;
+use std::json::field;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+#[derive(Copy)]
+struct Path {
+    env: Env,
+    live: Word,
+}
+
+// One activation of a function, fixed while its body runs.
+struct Routine {
+    f: usize,
+    locals: Vec<usize>,
+    observer: Observer,
+    width: u32,
+}
+
+fn has(p: &Program, at: usize) -> bool
+    ensures result == (at < p.doc.len())
+{ at < p.doc.len() }
+
+// A decimal literal in a JSON string, modulo 2^128.
+#[derive(Copy)]
+struct Decimal { value: u128, negative: bool, bits: u32 }
+
+fn decimal(p: &Program, at: usize) -> Option<Decimal> uses alloc {
+    let text = if has(&p,at) && p.doc[at] == 34 { string(&p.doc,at)? } else { std::json_value::encoded(&p.doc,at)? };
+    let mut i = 0usize;
+    let mut negative = false;
+    if text.len() > 0 && text[0] == 45 { negative = true; i = 1; }
+    if i >= text.len() || text.len() > 39 { return None; }
+    let mut n = 0u128;
+    while i < text.len() decreases text.len()-i {
+        if text[i] < 48 || text[i] > 57 { return None; }
+        let digit = (text[i]-48) as u128;
+        if n > 34028236692093846346337460743176821145 { return None; }
+        n = (n *% 10) +% digit;
+        i = i+1;
+    }
+    let mut bits = 0u32;
+    let mut rest = n;
+    while bits < 128 && rest != 0 decreases 128-bits { rest = rest/2; bits = bits+1; }
+    if negative { n = 0u128 -% n; }
+    Some(Decimal { value:n,negative:negative && bits != 0,bits:bits })
+}
+
+fn local(p: &Program, at: usize) -> Option<usize> {
+    let n = unsigned(&p.doc,at)?;
+    if n > 0xffffffff { return None; }
+    Some(n as usize)
+}
+
+fn at_local(m: &Model, p: &Program, env: Env, at: usize) -> Option<Value> {
+    let i = local(&p,at)?;
+    known(&m,env,i)
+}
+
+fn scalar(v: Value) -> Option<Word>
+    ensures match result { Some(w) => v.tag == 1 && w.width == v.word.width, None => true, }
+{
+    if v.tag != 1 { return None; }
+    Some(v.word)
+}
+
+fn operand(m: &mut Model, p: &Program, env: Env, o: usize) -> Option<Value> uses alloc {
+    let copy = field(&p.doc,o,b"Copy");
+    if has(&p,copy) { return at_local(&m,&p,env,copy); }
+    let moved = field(&p.doc,o,b"Move");
+    if has(&p,moved) { return at_local(&m,&p,env,moved); }
+    let data = field(&p.doc,o,b"Const");
+    if !has(&p,data) {
+        let rows = member_offsets(&p.doc,o)?;
+        if rows.len() == 0 { return None; }
+        refuse_value(&mut m,b"",&p.doc,rows[0].key);
+        return None;
+    }
+    let flag = field(&p.doc,data,b"Bool");
+    if has(&p,flag) {
+        let b = boolean(&p.doc,flag)?;
+        return Some(term(num(if b { 1 } else { 0 },1)));
+    }
+    let whole = field(&p.doc,data,b"Int");
+    if has(&p,whole) {
+        let bits = integer_bits(&p.doc,field(&p.doc,whole,b"ty"));
+        if bits == 0 { return None; }
+        let n = decimal(&p,field(&p.doc,whole,b"value"))?;
+        return Some(term(num(n.value,bits)));
+    }
+    refuse(&mut m,b"constant");
+    None
+}
+
+fn operand_word(m: &mut Model, p: &Program, env: Env, o: usize) -> Option<Word> uses alloc {
+    let v = operand(&mut m,&p,env,o)?;
+    scalar(v)
+}
+
+fn signed_operand(p: &Program, r: &Routine, o: usize) -> Option<bool> {
+    let mut at = field(&p.doc,o,b"Copy");
+    if !has(&p,at) { at = field(&p.doc,o,b"Move"); }
+    if has(&p,at) {
+        let i = local(&p,at)?;
+        if i >= r.locals.len() { return None; }
+        return Some(is_signed(&p.doc,field(&p.doc,r.locals[i],b"Int")));
+    }
+    let whole = field(&p.doc,field(&p.doc,o,b"Const"),b"Int");
+    Some(is_signed(&p.doc,field(&p.doc,whole,b"ty")))
+}
+
+#[derive(Copy)]
+struct Result { value: Value, live: Word }
+
+fn load_place(m: &mut Model, p: &Program, env: Env, v: usize) -> Option<Value> uses alloc {
+    let mut val = at_local(&m,&p,env,field(&p.doc,v,b"local"))?;
+    let steps = array_offsets(&p.doc,field(&p.doc,v,b"proj"))?;
+    for i in 0usize..steps.len() {
+        if i >= steps.len() { return None; }
+        let member = field(&p.doc,steps[i],b"Field");
+        let index = field(&p.doc,steps[i],b"Index");
+        if has(&p,member) && (val.tag == 7 || val.tag == 3) {
+            let k = local(&p,member)?;
+            if k >= val.len { return None; }
+            let x = item(&m,val.at +% k as u64)?;
+            if x.tag == 0 { return None; }
+            // A field of an aggregate also carries its byte offset.
+            val = if val.tag == 7 { term(x.word) } else { x };
+        } else if has(&p,index) && val.tag == 2 {
+            let v2 = at_local(&m,&p,env,index)?;
+            let ix = scalar(v2)?;
+            let byte = load(&mut m,val,ix)?;
+            val = term(byte);
+        } else if has(&p,index) && val.tag == 3 {
+            let v2 = at_local(&m,&p,env,index)?;
+            let ix = scalar(v2)?;
+            if val.len == 0 { return None; }
+            let mut chosen = item(&m,val.at)?;
+            for j in 1usize..val.len {
+                let hit = op(&mut m.terms,ix,b"==",num(j as u128,ix.width))?;
+                let x = item(&m,val.at +% j as u64)?;
+                let yes = scalar(x)?;
+                let no = scalar(chosen)?;
+                let w = choose(&mut m.terms,hit,yes,no)?;
+                chosen = term(w);
+            }
+            val = chosen;
+        } else {
+            refuse(&mut m,b"load projection");
+            return None;
+        }
+    }
+    Some(val)
+}
+
+fn operands(m: &mut Model, p: &Program, env: Env, list: usize) -> Option<Value> uses alloc {
+    let rows = array_offsets(&p.doc,list)?;
+    let mut fields: Vec<Value> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let v = operand(&mut m,&p,env,rows[i])?;
+        let room = vec_try_reserve(&mut fields,1);
+        if !room { return None; }
+        vec_push(&mut fields,v);
+    }
+    let v = tuple(&mut m,&fields)?;
+    Some(v)
+}
+
+fn cast(m: &mut Model, p: &Program, r: &Routine, env: Env, v: usize, live: Word) -> Option<Result> uses alloc {
+    let arg = field(&p.doc,v,b"arg");
+    let a = operand_word(&mut m,&p,env,arg)?;
+    let sa = signed_operand(&p,&r,arg)?;
+    let to = field(&p.doc,v,b"to");
+    let sd = is_signed(&p.doc,to);
+    let bits = integer_bits(&p.doc,to);
+    if bits == 0 { return None; }
+    let out = extend(&mut m.terms,a,bits,sa)?;
+    let wrapping = boolean(&p.doc,field(&p.doc,v,b"wrapping"))?;
+    let mut now = live;
+    if !wrapping && (out.width < a.width || sa != sd) {
+        let common = (if a.width > out.width { a.width } else { out.width }) +% 1;
+        let x = extend(&mut m.terms,a,common,sa)?;
+        let y = extend(&mut m.terms,out,common,sd)?;
+        let exact = op(&mut m.terms,x,b"==",y)?;
+        now = both(&mut m,live,exact)?;
+    }
+    Some(Result { value:term(out),live:now })
+}
+
+// Apply the operator with this number: + - * &&& ||| ^^^ == != < <= > >=.
+fn operate(m: &mut Model, code: u8, a: Word, b: Word) -> Option<Word> uses alloc {
+    let mut w = a;
+    if code == 1 { w = op(&mut m.terms,a,b"+",b)?; }
+    else if code == 2 { w = op(&mut m.terms,a,b"-",b)?; }
+    else if code == 3 { w = op(&mut m.terms,a,b"*",b)?; }
+    else if code == 4 { w = op(&mut m.terms,a,b"&&&",b)?; }
+    else if code == 5 { w = op(&mut m.terms,a,b"|||",b)?; }
+    else if code == 6 { w = op(&mut m.terms,a,b"^^^",b)?; }
+    else if code == 7 { w = op(&mut m.terms,a,b"==",b)?; }
+    else if code == 8 { w = op(&mut m.terms,a,b"!=",b)?; }
+    else if code == 9 { w = op(&mut m.terms,a,b"<",b)?; }
+    else if code == 10 { w = op(&mut m.terms,a,b"<=",b)?; }
+    else if code == 11 { w = op(&mut m.terms,a,b">",b)?; }
+    else if code == 12 { w = op(&mut m.terms,a,b">=",b)?; }
+    else { return None; }
+    Some(w)
+}
+
+fn relation(d: &[u8], o: usize) -> u8 {
+    if is_value(&d,o,b"\"Eq\"") { return 7; }
+    if is_value(&d,o,b"\"Ne\"") { return 8; }
+    if is_value(&d,o,b"\"Lt\"") { return 9; }
+    if is_value(&d,o,b"\"Le\"") { return 10; }
+    if is_value(&d,o,b"\"Gt\"") { return 11; }
+    if is_value(&d,o,b"\"Ge\"") { return 12; }
+    0
+}
+
+// Operators that never fail, also on signed operands.
+fn modular(d: &[u8], o: usize) -> u8 {
+    if is_value(&d,o,b"\"AddWrap\"") { return 1; }
+    if is_value(&d,o,b"\"SubWrap\"") { return 2; }
+    if is_value(&d,o,b"\"MulWrap\"") { return 3; }
+    if is_value(&d,o,b"\"BitAnd\"") { return 4; }
+    if is_value(&d,o,b"\"BitOr\"") { return 5; }
+    if is_value(&d,o,b"\"BitXor\"") { return 6; }
+    0
+}
+
+fn shifted(m: &mut Model, d: &[u8], o: usize, a: Word, b: Word, live: Word) -> Option<Result> uses alloc {
+    let small = op(&mut m.terms,b,b"<",num(a.width as u128,b.width))?;
+    let mut now = both(&mut m,live,small)?;
+    let amount = resize(&mut m.terms,b,a.width)?;
+    let mut out = a;
+    if is_value(&d,o,b"\"Shr\"") {
+        out = op(&mut m.terms,a,b">>>",amount)?;
+    } else {
+        out = op(&mut m.terms,a,b"<<<",amount)?;
+    }
+    if is_value(&d,o,b"\"Shl\"") {
+        let back = op(&mut m.terms,out,b">>>",amount)?;
+        let exact = op(&mut m.terms,back,b"==",a)?;
+        now = both(&mut m,now,exact)?;
+    }
+    Some(Result { value:term(out),live:now })
+}
+
+fn binary(m: &mut Model, p: &Program, r: &Routine, env: Env, v: usize, live: Word) -> Option<Result> uses alloc {
+    let lhs = field(&p.doc,v,b"lhs");
+    let first = operand(&mut m,&p,env,lhs)?;
+    let second = operand(&mut m,&p,env,field(&p.doc,v,b"rhs"))?;
+    let mut a = scalar(first)?;
+    let mut b = scalar(second)?;
+    let o = field(&p.doc,v,b"op");
+    let negative = signed_operand(&p,&r,lhs)?;
+    let compared = relation(&p.doc,o);
+    if compared != 0 {
+        if negative && compared > 8 {
+            if a.width == 0 || a.width > 64 { return None; }
+            let high = num(1u128 <<% (a.width-1),a.width);
+            a = op(&mut m.terms,a,b"^^^",high)?;
+            b = op(&mut m.terms,b,b"^^^",high)?;
+        }
+        let holds = operate(&mut m,compared,a,b)?;
+        let bit = to_bit(&mut m,holds)?;
+        return Some(Result { value:term(bit),live:live });
+    }
+    let wraps = modular(&p.doc,o);
+    if wraps != 0 {
+        let out = operate(&mut m,wraps,a,b)?;
+        return Some(Result { value:term(out),live:live });
+    }
+    if negative {
+        refuse_value(&mut m,b"signed arithmetic: ",&p.doc,o);
+        return None;
+    }
+    if is_value(&p.doc,o,b"\"Shr\"") || is_value(&p.doc,o,b"\"Shl\"") || is_value(&p.doc,o,b"\"ShlWrap\"") {
+        let out = shifted(&mut m,&p.doc,o,a,b,live)?;
+        return Some(out);
+    }
+    let mut code = 0u8;
+    if is_value(&p.doc,o,b"\"Add\"") { code = 1; }
+    if is_value(&p.doc,o,b"\"Sub\"") { code = 2; }
+    if is_value(&p.doc,o,b"\"Mul\"") { code = 3; }
+    if code == 0 {
+        refuse_value(&mut m,b"",&p.doc,o);
+        return None;
+    }
+    let out = operate(&mut m,code,a,b)?;
+    let mut exact = boolean_word(true);
+    if code == 2 {
+        exact = op(&mut m.terms,a,b">=",b)?;
+    } else if code == 1 {
+        exact = op(&mut m.terms,out,b">=",a)?;
+    } else {
+        let wide = a.width *% 2;
+        let x = resize(&mut m.terms,a,wide)?;
+        let y = resize(&mut m.terms,b,wide)?;
+        let product = op(&mut m.terms,x,b"*",y)?;
+        let z = resize(&mut m.terms,out,wide)?;
+        exact = op(&mut m.terms,product,b"==",z)?;
+    }
+    let now = both(&mut m,live,exact)?;
+    Some(Result { value:term(out),live:now })
+}
+
+fn boolean_word(b: bool) -> Word { word_terms::boolean(b) }
+
+fn rvalue(m: &mut Model, p: &Program, r: &Routine, env: Env, rv: usize, live: Word) -> Option<Result> uses alloc {
+    if is_value(&p.doc,rv,b"\"None\"") { return Some(Result { value:marked(4,0),live:live }); }
+    if !has(&p,rv) { return None; }
+    if p.doc[rv] != 123 {
+        refuse_value(&mut m,b"",&p.doc,rv);
+        return None;
+    }
+    let rows = member_offsets(&p.doc,rv)?;
+    if rows.len() == 0 { return None; }
+    let k = rows[0].key;
+    let v = rows[0].value;
+    let mut value = nothing();
+    if is_value(&p.doc,k,b"\"Use\"") || is_value(&p.doc,k,b"\"Coerce\"") {
+        value = operand(&mut m,&p,env,v)?;
+        return Some(Result { value:value,live:live });
+    }
+    if is_value(&p.doc,k,b"\"Len\"") {
+        if count(&p.doc,field(&p.doc,v,b"proj"))? == 0 {
+            let x = at_local(&m,&p,env,field(&p.doc,v,b"local"))?;
+            match contents(&m,x) {
+                Some(b) => { return Some(Result { value:term(b.length),live:live }); },
+                None => {},
+            }
+        }
+        refuse(&mut m,b"Len");
+        return None;
+    }
+    if is_value(&p.doc,k,b"\"Some\"") {
+        value = operand(&mut m,&p,env,v)?;
+        let at = core_value::keep_one(&mut m,value)?;
+        return Some(Result { value:marked(5,at),live:live });
+    }
+    if is_value(&p.doc,k,b"\"Struct\"") {
+        value = operands(&mut m,&p,env,field(&p.doc,v,b"fields"))?;
+        return Some(Result { value:value,live:live });
+    }
+    if is_value(&p.doc,k,b"\"Array\"") {
+        value = operands(&mut m,&p,env,v)?;
+        return Some(Result { value:value,live:live });
+    }
+    if is_value(&p.doc,k,b"\"Load\"") {
+        value = load_place(&mut m,&p,env,v)?;
+        return Some(Result { value:value,live:live });
+    }
+    if is_value(&p.doc,k,b"\"Variant\"") {
+        let n = unsigned(&p.doc,field(&p.doc,v,b"index"))?;
+        return Some(Result { value:term(num(n as u128,32)),live:live });
+    }
+    if is_value(&p.doc,k,b"\"Unary\"") {
+        let a = operand(&mut m,&p,env,field(&p.doc,v,b"arg"))?;
+        let o = field(&p.doc,v,b"op");
+        if !is_value(&p.doc,o,b"\"Not\"") && !is_value(&p.doc,o,b"\"BitNot\"") {
+            refuse_value(&mut m,b"",&p.doc,o);
+            return None;
+        }
+        let w = scalar(a)?;
+        let out = apply(&mut m,b"~~~",w,w.width)?;
+        return Some(Result { value:term(out),live:live });
+    }
+    if is_value(&p.doc,k,b"\"Cast\"") {
+        let out = cast(&mut m,&p,&r,env,v,live)?;
+        return Some(out);
+    }
+    if is_value(&p.doc,k,b"\"Binary\"") {
+        let out = binary(&mut m,&p,&r,env,v,live)?;
+        return Some(out);
+    }
+    refuse_value(&mut m,b"",&p.doc,k);
+    None
+}
+
+fn push(out: &mut Vec<Path>, env: Env, live: Word) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut out,1);
+    if !room { return None; }
+    vec_push(&mut out,Path { env:env,live:live });
+    Some(())
+}
+
+fn append(out: &mut Vec<Path>, more: Vec<Path>) -> Option<()> uses alloc {
+    let mut rest = more;
+    let mut left = rest.len();
+    while left > 0 decreases left {
+        left = left-1;
+        if rest.len() == 0 { return None; }
+        let x = vec_remove(&mut rest,0);
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,x);
+    }
+    Some(())
+}
+
+fn single(env: Env, live: Word) -> Option<Vec<Path>> uses alloc {
+    let mut out: Vec<Path> = vec_new();
+    push(&mut out,env,live)?;
+    Some(out)
+}
+
+fn assign(m: &mut Model, p: &Program, env: Env, v: usize) -> Option<()> uses alloc {
+    let target = field(&p.doc,v,b"place");
+    let loc = local(&p,field(&p.doc,target,b"local"))?;
+    let steps = array_offsets(&p.doc,field(&p.doc,target,b"proj"))?;
+    let src = field(&p.doc,v,b"src");
+    if steps.len() == 0 {
+        let x = operand(&mut m,&p,env,src)?;
+        set(&mut m,env,loc,x)?;
+        return Some(());
+    }
+    if steps.len() != 1 {
+        refuse(&mut m,b"Core statement Assign");
+        return None;
+    }
+    let before = known(&m,env,loc)?;
+    let member = field(&p.doc,steps[0],b"Field");
+    if before.tag == 3 && has(&p,member) {
+        let k = local(&p,member)?;
+        let mut record: Vec<Value> = vec_new();
+        for i in 0usize..before.len {
+            let x = item(&m,before.at +% i as u64)?;
+            let room = vec_try_reserve(&mut record,1);
+            if !room { return None; }
+            vec_push(&mut record,x);
+        }
+        let x = operand(&mut m,&p,env,src)?;
+        if k >= record.len() { return None; }
+        record[k] = x;
+        let next = tuple(&mut m,&record)?;
+        set(&mut m,env,loc,next)?;
+        return Some(());
+    }
+    let index = field(&p.doc,steps[0],b"Index");
+    if before.tag != 2 || !has(&p,index) {
+        refuse(&mut m,b"store projection");
+        return None;
+    }
+    let at = at_local(&m,&p,env,index)?;
+    let ix = scalar(at)?;
+    let byte = operand_word(&mut m,&p,env,src)?;
+    let next = store(&mut m,before,ix,byte)?;
+    set(&mut m,env,loc,next)?;
+    Some(())
+}
+
+fn bounds_check(m: &mut Model, p: &Program, env: Env, v: usize, live: Word) -> Option<Word> uses alloc {
+    let target = field(&p.doc,v,b"place");
+    if count(&p.doc,field(&p.doc,target,b"proj"))? != 0 {
+        refuse(&mut m,b"Core statement BoundsCheck");
+        return None;
+    }
+    let ix = operand_word(&mut m,&p,env,field(&p.doc,v,b"index"))?;
+    let array = at_local(&m,&p,env,field(&p.doc,target,b"local"))?;
+    let mut length = num(0,ix.width);
+    if array.tag == 2 {
+        let b = contents(&m,array)?;
+        length = b.length;
+    } else if array.tag == 3 {
+        length = num(array.len as u128,ix.width);
+    } else {
+        refuse(&mut m,b"non-array bounds");
+        return None;
+    }
+    let inside = op(&mut m.terms,ix,b"<",length)?;
+    let now = both(&mut m,live,inside)?;
+    let dst = local(&p,field(&p.doc,v,b"dst"))?;
+    set(&mut m,env,dst,term(ix))?;
+    Some(now)
+}
+
+fn unfinished(m: &mut Model, live: Word) -> Option<()> uses alloc {
+    let prior = m.unfinished;
+    let next = either(&mut m,prior,live)?;
+    m.unfinished = next;
+    Some(())
+}
+
+// The only buffer among the locals.
+fn observable(m: &mut Model, env: Env, text: &[u8]) -> Option<Value> uses alloc {
+    let mut found = nothing();
+    let mut n = 0u64;
+    for i in 0usize..env.len {
+        match known(&m,env,i) {
+            Some(v) => { if v.tag == 2 { found = v; n = n +% 1; } },
+            None => {},
+        }
+    }
+    if n != 1 {
+        refuse(&mut m,&text);
+        return None;
+    }
+    Some(found)
+}
+
+fn finished(m: &mut Model, p: &Program, r: &Routine, q: &Request, env: Env, v: usize) -> Option<Value> uses alloc {
+    let mut ans = term(num(0,r.width));
+    let value = field(&p.doc,v,b"value");
+    if has(&p,value) && !is_value(&p.doc,value,b"null") {
+        ans = operand(&mut m,&p,env,value)?;
+    }
+    if q.capture { return Some(ans); }
+    if r.observer.option != 0 {
+        let memory = observable(&mut m,env,b"observable buffer")?;
+        let w = option_source(&mut m,r.observer.option,ans,memory)?;
+        ans = term(w);
+    }
+    if r.observer.aggregated {
+        let w = layout_source(&mut m,&r.observer.aggregate,ans)?;
+        ans = term(w);
+    }
+    if q.recorded {
+        let last = known(&m,env,q.local)?;
+        let state = layout_source(&mut m,&q.record,last)?;
+        if r.observer.aggregated {
+            let before = scalar(ans)?;
+            let w = concat(&mut m,before,state)?;
+            ans = term(w);
+        } else {
+            ans = term(state);
+        }
+    }
+    if q.observe_unit {
+        if !is_value(&p.doc,field(&p.doc,r.f,b"ret"),b"\"Unit\"") && !r.observer.aggregated {
+            refuse(&mut m,b"unexpected mutable scalar return");
+            return None;
+        }
+        let memory = observable(&mut m,env,b"mutable unit return buffer")?;
+        let at = var(&mut m.terms,b"observe",64,0)?;
+        let byte = load(&mut m,memory,at)?;
+        if q.recorded || r.observer.aggregated {
+            let before = scalar(ans)?;
+            let w = concat(&mut m,before,byte)?;
+            ans = term(w);
+        } else {
+            ans = term(byte);
+        }
+    }
+    Some(ans)
+}
+
+fn routine(m: &mut Model, p: &Program, id: usize) -> Option<Routine> uses alloc
+    ensures match result { Some(_) => id < p.fns.len(), None => true, }
+{
+    if id >= p.fns.len() { return None; }
+    let f = p.fns[id];
+    let body = field(&p.doc,f,b"body");
+    if !has(&p,body) { return None; }
+    if p.doc[body] != 91 {
+        refuse(&mut m,b"intrinsic");
+        return None;
+    }
+    let ret = field(&p.doc,f,b"ret");
+    let o = observer(&mut m,&p,ret)?;
+    let mut bits = core_layout::observed_width(&o);
+    if o.option == 0 && !o.aggregated { bits = width(&mut m,&p,ret)?; }
+    let mut locals: Vec<usize> = vec_new();
+    let rows = array_offsets(&p.doc,field(&p.doc,f,b"locals"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let room = vec_try_reserve(&mut locals,1);
+        if !room { return None; }
+        vec_push(&mut locals,field(&p.doc,rows[i],b"ty"));
+    }
+    Some(Routine { f:f,locals:locals,observer:o,width:bits })
+}
+
+// The scrutinee's condition for one arm, and the payload it binds.
+#[derive(Copy)]
+struct Arm { guard: Word, bound: Value, local: usize }
+
+fn arm(m: &mut Model, p: &Program, pattern: usize, val: Value) -> Option<Arm> uses alloc {
+    let none = nothing();
+    if is_value(&p.doc,pattern,b"\"Wildcard\"") {
+        return Some(Arm { guard:boolean_word(true),bound:none,local:0 });
+    }
+    if is_value(&p.doc,pattern,b"\"None\"") {
+        if val.tag == 6 {
+            let absent = inv(&mut m.terms,val.word)?;
+            return Some(Arm { guard:absent,bound:none,local:0 });
+        }
+        return Some(Arm { guard:boolean_word(val.tag == 4),bound:none,local:0 });
+    }
+    let some = field(&p.doc,pattern,b"Some");
+    if has(&p,some) {
+        let guard = if val.tag == 6 { val.word } else { boolean_word(val.tag == 5) };
+        if (val.tag == 5 || val.tag == 6) && !is_value(&p.doc,some,b"null") {
+            let x = item(&m,val.at)?;
+            return Some(Arm { guard:guard,bound:x,local:local(&p,some)? });
+        }
+        return Some(Arm { guard:guard,bound:none,local:0 });
+    }
+    let mut wanted = field(&p.doc,pattern,b"Variant");
+    if !has(&p,wanted) { wanted = field(&p.doc,pattern,b"Int"); }
+    if has(&p,wanted) {
+        let w = scalar(val)?;
+        let n = decimal(&p,wanted)?;
+        let guard = op(&mut m.terms,w,b"==",num(n.value,w.width))?;
+        return Some(Arm { guard:guard,bound:none,local:0 });
+    }
+    refuse(&mut m,b"switch pattern");
+    None
+}
+
+struct Binding {
+    env: Env,
+    from: Vec<usize>,
+    to: Vec<usize>,
+    callee: usize,
+    dst: usize,
+    stored: bool,
+}
+
+// Bind the runtime arguments of a call to the callee's locals.
+fn bind_call(m: &mut Model, p: &Program, env: Env, v: usize) -> Option<Binding> uses alloc {
+    let callee = local(&p,field(&p.doc,field(&p.doc,v,b"callee"),b"Fn"))?;
+    if callee >= p.fns.len() { return None; }
+    let f = p.fns[callee];
+    let all = array_offsets(&p.doc,field(&p.doc,f,b"params"))?;
+    let args = array_offsets(&p.doc,field(&p.doc,v,b"args"))?;
+    let mut params: Vec<usize> = vec_new();
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        if !is_value(&p.doc,field(&p.doc,all[i],b"mode"),b"\"Ghost\"") {
+            let room = vec_try_reserve(&mut params,1);
+            if !room { return None; }
+            vec_push(&mut params,all[i]);
+        }
+    }
+    if params.len() != args.len() {
+        refuse(&mut m,b"call ABI");
+        return None;
+    }
+    let size = count(&p.doc,field(&p.doc,f,b"locals"))?;
+    let inner = locals(&mut m,size)?;
+    let mut from: Vec<usize> = vec_new();
+    let mut to: Vec<usize> = vec_new();
+    for i in 0usize..params.len() {
+        if i >= params.len() || i >= args.len() { return None; }
+        let loc = local(&p,field(&p.doc,params[i],b"local"))?;
+        let mode = field(&p.doc,params[i],b"mode");
+        let given = field(&p.doc,args[i],b"Value");
+        let lent = is_value(&p.doc,mode,b"\"RefMut\"");
+        if is_value(&p.doc,mode,b"\"Value\"") && has(&p,given) {
+            let x = operand(&mut m,&p,env,given)?;
+            set(&mut m,inner,loc,x)?;
+        } else if lent || is_value(&p.doc,mode,b"\"Ref\"") {
+            let source = if lent { field(&p.doc,args[i],b"Mut") } else { field(&p.doc,args[i],b"Shared") };
+            if count(&p.doc,field(&p.doc,source,b"proj"))? != 0 {
+                refuse(&mut m,b"projected loan");
+                return None;
+            }
+            let root = local(&p,field(&p.doc,source,b"local"))?;
+            let x = known(&m,env,root)?;
+            set(&mut m,inner,loc,x)?;
+            if lent {
+                let room = vec_try_reserve(&mut from,1);
+                let more = vec_try_reserve(&mut to,1);
+                if !room || !more { return None; }
+                vec_push(&mut from,loc);
+                vec_push(&mut to,root);
+            }
+        } else {
+            refuse(&mut m,b"call mode");
+            return None;
+        }
+    }
+    let dst = field(&p.doc,v,b"dst");
+    let mut kept = false;
+    let mut slot = 0usize;
+    if has(&p,dst) && !is_value(&p.doc,dst,b"null") { slot = local(&p,dst)?; kept = true; }
+    Some(Binding { env:inner,from:from,to:to,callee:callee,dst:slot,stored:kept })
+}
+
+// Replace an abstracted call by its two outcomes.
+fn summarized(m: &mut Model, c: &mut Calls, b: &Binding, k: usize, env: Env, live: Word, out: &mut Vec<Path>)
+    -> Option<()> uses alloc
+{
+    if k >= c.callees.len() { return None; }
+    for i in 0usize..b.env.len {
+        let mut given = false;
+        match known(&m,b.env,i) { Some(_) => { given = true; }, None => {}, }
+        if given != (i < 4) {
+            refuse(&mut m,b"Core call signature");
+            return None;
+        }
+    }
+    let writes = core_calls::is_writer(&c,k);
+    if b.from.len() != (if writes { 1usize } else { 0usize }) || (writes && (b.from.len() == 0 || b.from[0] != 0)) {
+        refuse(&mut m,b"Core call signature");
+        return None;
+    }
+    let args = [known(&m,b.env,0)?,known(&m,b.env,1)?,known(&m,b.env,2)?,known(&m,b.env,3)?];
+    let o = source_call(&mut m,&mut c,k,&args)?;
+    for turn in 0usize..2usize {
+        let after = copied(&mut m,env)?;
+        let value = if turn == 0 { o.answer } else { marked(4,0) };
+        if b.stored { set(&mut m,after,b.dst,value)?; }
+        if writes {
+            if b.to.len() == 0 { return None; }
+            set(&mut m,after,b.to[0],o.after)?;
+        }
+        let guard = if turn == 0 { o.succeeded } else { o.refused };
+        let now = both(&mut m,live,guard)?;
+        push(&mut out,after,now)?;
+    }
+    Some(())
+}
+
+fn captured(on: bool) -> Request {
+    Request { capture:on,observe_unit:false,recorded:false,local:0,
+              record:empty_layout() }
+}
+
+pub fn plain_result() -> Request {
+    Request { capture:false,observe_unit:false,recorded:false,local:0,record:empty_layout() }
+}
+
+fn residue(m: &mut Model, states: &[Path]) -> Option<()> uses alloc {
+    for i in 0usize..states.len() {
+        if i >= states.len() { return None; }
+        let live = states[i].live;
+        unfinished(&mut m,live)?;
+    }
+    Some(())
+}
+
+// Continue every caller path with the results of an inlined callee.
+fn resume(m: &mut Model, r: &Routine, b: &Binding, capture: bool, answers: &[Answer], env: Env,
+          out: &mut Vec<Path>) -> Option<()> uses alloc
+{
+    if capture {
+        for i in 0usize..answers.len() {
+            let after = copied(&mut m,env)?;
+            for j in 0usize..b.from.len() {
+                if j >= b.from.len() || j >= b.to.len() { return None; }
+                let x = known(&m,answers[i].env,b.from[j])?;
+                set(&mut m,after,b.to[j],x)?;
+            }
+            if b.stored { set(&mut m,after,b.dst,answers[i].value)?; }
+            push(&mut out,after,answers[i].guard)?;
+        }
+        return Some(());
+    }
+    let mut paths: Vec<Outcome> = vec_new();
+    for i in 0usize..answers.len() {
+        let w = scalar(answers[i].value)?;
+        let room = vec_try_reserve(&mut paths,1);
+        if !room { return None; }
+        vec_push(&mut paths,Outcome { guard:answers[i].guard,value:w });
+    }
+    let all = outcomes(&mut m,&paths,r.width)?;
+    if b.stored { set(&mut m,env,b.dst,term(all.value))?; }
+    push(&mut out,env,all.guard)?;
+    Some(())
+}
+
+// Execute the statements at list on every live path. Returns are added to
+// answers, and the result holds the paths that reach the end.
+fn steps(m: &mut Model, p: &Program, c: &mut Calls, r: &Routine, q: &Request, list: usize, states: Vec<Path>,
+         answers: &mut Vec<Answer>, fuel: usize) -> Option<Vec<Path>> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let stmts = array_offsets(&p.doc,list)?;
+    let mut now = states;
+    for i in 0usize..stmts.len() {
+        if i >= stmts.len() { return None; }
+        let rows = member_offsets(&p.doc,field(&p.doc,stmts[i],b"kind"))?;
+        if rows.len() == 0 { return None; }
+        let k = rows[0].key;
+        let v = rows[0].value;
+        let mut from = mem_replace(&mut now,vec_new());
+        let mut next: Vec<Path> = vec_new();
+        let mut left = from.len();
+        while left > 0 decreases left {
+            left = left-1;
+            if from.len() == 0 { return None; }
+            let path = vec_remove(&mut from,0);
+            let live = path.live;
+            let env = path.env;
+            if is_number(live,0) {
+            } else if is_value(&p.doc,k,b"\"Let\"") {
+                let got = rvalue(&mut m,&p,&r,env,field(&p.doc,v,b"rv"),live)?;
+                let dst = local(&p,field(&p.doc,v,b"dst"))?;
+                set(&mut m,env,dst,got.value)?;
+                push(&mut next,env,got.live)?;
+            } else if is_value(&p.doc,k,b"\"Assign\"") {
+                assign(&mut m,&p,env,v)?;
+                push(&mut next,env,live)?;
+            } else if is_value(&p.doc,k,b"\"BoundsCheck\"") {
+                let then = bounds_check(&mut m,&p,env,v,live)?;
+                push(&mut next,env,then)?;
+            } else if is_value(&p.doc,k,b"\"Ghost\"") {
+                push(&mut next,env,live)?;
+            } else if is_value(&p.doc,k,b"\"If\"") {
+                let bit = operand_word(&mut m,&p,env,field(&p.doc,v,b"cond"))?;
+                let yes = truth(&mut m,bit)?;
+                let no = inv(&mut m.terms,yes)?;
+                let first = both(&mut m,live,yes)?;
+                let other = copied(&mut m,env)?;
+                let start = single(other,first)?;
+                let a = steps(&mut m,&p,&mut c,&r,&q,field(&p.doc,v,b"then_block"),start,&mut answers,fuel-1)?;
+                append(&mut next,a)?;
+                let second = both(&mut m,live,no)?;
+                let begin = single(env,second)?;
+                let b = steps(&mut m,&p,&mut c,&r,&q,field(&p.doc,v,b"else_block"),begin,&mut answers,fuel-1)?;
+                append(&mut next,b)?;
+            } else if is_value(&p.doc,k,b"\"Switch\"") {
+                let val = operand(&mut m,&p,env,field(&p.doc,v,b"scrutinee"))?;
+                let arms = array_offsets(&p.doc,field(&p.doc,v,b"arms"))?;
+                let mut rest = live;
+                for j in 0usize..arms.len() {
+                    if j >= arms.len() { return None; }
+                    let one = arm(&mut m,&p,field(&p.doc,arms[j],b"pattern"),val)?;
+                    let inner = copied(&mut m,env)?;
+                    if one.bound.tag != 0 { set(&mut m,inner,one.local,one.bound)?; }
+                    let guard = both(&mut m,rest,one.guard)?;
+                    let start = single(inner,guard)?;
+                    if j >= arms.len() { return None; }
+                    let a = steps(&mut m,&p,&mut c,&r,&q,field(&p.doc,arms[j],b"body"),start,&mut answers,fuel-1)?;
+                    append(&mut next,a)?;
+                    let not = inv(&mut m.terms,one.guard)?;
+                    rest = both(&mut m,rest,not)?;
+                }
+                unfinished(&mut m,rest)?;
+            } else if is_value(&p.doc,k,b"\"Call\"") {
+                let b = bind_call(&mut m,&p,env,v)?;
+                match abstracted(&c,b.callee) {
+                    Some(n) => { summarized(&mut m,&mut c,&b,n,env,live,&mut next)?; },
+                    None => {
+                        let callee = routine(&mut m,&p,b.callee)?;
+                        let capture = b.from.len() != 0 || callee.observer.option != 0 ||
+                                      callee.observer.aggregated;
+                        let wanted = captured(capture);
+                        let mut inner: Vec<Answer> = vec_new();
+                        let start = single(b.env,live)?;
+                        let ends = steps(&mut m,&p,&mut c,&callee,&wanted,field(&p.doc,callee.f,b"body"),
+                                         start,&mut inner,fuel-1)?;
+                        residue(&mut m,&ends)?;
+                        resume(&mut m,&callee,&b,capture,&inner,env,&mut next)?;
+                    },
+                }
+            } else if is_value(&p.doc,k,b"\"While\"") {
+                // A live edge after this bound must be proved unreachable.
+                let head = field(&p.doc,v,b"head");
+                let body = field(&p.doc,v,b"body");
+                let cond = field(&p.doc,v,b"cond");
+                let mut heads = single(env,live)?;
+                for j in 0usize..11usize {
+                    let entered = mem_replace(&mut heads,vec_new());
+                    let tested = steps(&mut m,&p,&mut c,&r,&q,head,entered,&mut answers,fuel-1)?;
+                    let mut turn = tested;
+                    let mut again: Vec<Path> = vec_new();
+                    let mut ahead = turn.len();
+                    while ahead > 0 decreases ahead {
+                        ahead = ahead-1;
+                        if turn.len() == 0 { return None; }
+                        let y = vec_remove(&mut turn,0);
+                        let bit = operand_word(&mut m,&p,y.env,cond)?;
+                        let yes = truth(&mut m,bit)?;
+                        let no = inv(&mut m.terms,yes)?;
+                        let done = both(&mut m,y.live,no)?;
+                        let other = copied(&mut m,y.env)?;
+                        push(&mut next,other,done)?;
+                        let more = both(&mut m,y.live,yes)?;
+                        push(&mut again,y.env,more)?;
+                    }
+                    if j < 10 {
+                        heads = steps(&mut m,&p,&mut c,&r,&q,body,again,&mut answers,fuel-1)?;
+                    } else {
+                        residue(&mut m,&again)?;
+                    }
+                }
+            } else if is_value(&p.doc,k,b"\"Return\"") {
+                let ans = finished(&mut m,&p,&r,&q,env,v)?;
+                let room = vec_try_reserve(&mut answers,1);
+                if !room { return None; }
+                vec_push(&mut answers,Answer { guard:live,value:ans,env:env });
+            } else {
+                refuse_value(&mut m,b"Core statement ",&p.doc,k);
+                return None;
+            }
+        }
+        now = next;
+    }
+    Some(now)
+}
+
+pub fn run_source(m: &mut Model, p: &Program, c: &mut Calls, id: usize, env: Env, start: Word, r: &Request)
+    -> Option<Vec<Answer>>
+{
+    let f = routine(&mut m,&p,id)?;
+    let own = copied(&mut m,env)?;
+    let first = single(own,start)?;
+    let mut answers: Vec<Answer> = vec_new();
+    let left = steps(&mut m,&p,&mut c,&f,&r,field(&p.doc,f.f,b"body"),first,&mut answers,400)?;
+    residue(&mut m,&left)?;
+    Some(answers)
+}
+
+pub fn has_body(p: &Program, id: usize) -> bool {
+    if id >= p.fns.len() { return false; }
+    let body = field(&p.doc,p.fns[id],b"body");
+    has(&p,body) && p.doc[body] == 91
+}
+
+fn numbered(m: &mut Model, i: usize, middle: &[u8], j: usize, width: u32) -> Option<Word> uses alloc {
+    let mut key = writer();
+    put(&mut key,b"a");
+    number(&mut key,i as u64);
+    put(&mut key,&middle);
+    if middle.len() != 0 && middle[0] == 102 { number(&mut key,j as u64); }
+    let name = finish(key)?;
+    let w = var(&mut m.terms,&name,width,0)?;
+    Some(w)
+}
+
+#[derive(Copy)]
+struct Extent { size: usize, align: usize }
+
+fn extent(m: &mut Model, p: &Program, ty: usize) -> Option<Extent> uses alloc
+    ensures match result { Some(e) => e.size <= 1099511627776 && e.align >= 1 && e.align <= 8, None => true, }
+{
+    let mut at = ty;
+    let mut times = 1usize;
+    let mut left = 16usize;
+    while left > 0 invariant times <= 1048576 decreases left {
+        left = left-1;
+        let array = field(&p.doc,at,b"Array");
+        if !has(&p,array) {
+            let bits = width(&mut m,&p,at)?;
+            let mut size = (bits/8) as usize;
+            if size == 0 { size = 1; }
+            if size > 8 { return None; }
+            return Some(Extent { size:times*size,align:size });
+        }
+        let rows = array_offsets(&p.doc,array)?;
+        if rows.len() != 2 { return None; }
+        let n = unsigned(&p.doc,rows[1])?;
+        if n > 1048576 { return None; }
+        let total = times as u64 *% n;
+        if n != 0 && total > 1048576 { return None; }
+        if total > 1048576 { return None; }
+        times = total as usize;
+        at = rows[0];
+    }
+    None
+}
+
+fn grow(m: &mut Model, domain: Word, claim: Word) -> Option<Word> uses alloc
+    ensures match result { Some(w) => w.width == 0, None => true, }
+{
+    let w = both(&mut m,domain,claim)?;
+    if w.width != 0 { return None; }
+    Some(w)
+}
+
+fn record_input(m: &mut Model, p: &Program, s: &mut State, e: &mut Entry, i: usize, loc: usize, ty: usize)
+    -> Option<()> uses alloc
+{
+    if e.recorded {
+        refuse(&mut m,b"multiple mutable records");
+        return None;
+    }
+    let l = layout(&mut m,&p,ty)?;
+    place(&mut s,i,marked(9,0))?;
+    let mut slot: Vec<Value> = vec_new();
+    for j in 0usize..l.size {
+        let byte = fresh(&mut m,b"recordPadding",j as u64,b"",8)?;
+        let room = vec_try_reserve(&mut slot,1);
+        if !room { return None; }
+        vec_push(&mut slot,term(byte));
+    }
+    s.slot = slot;
+    s.flow.slotted = true;
+    let types = members(&p,ty)?;
+    let mut fields: Vec<Value> = vec_new();
+    for j in 0usize..l.count {
+        if j >= types.len() { return None; }
+        let f = field_at(&m,&l,j)?;
+        let value = numbered(&mut m,i,b"field",j,f.bits)?;
+        if j >= types.len() { return None; }
+        if has(&p,field(&p.doc,types[j],b"Enum")) {
+            let n = variants(&p,types[j])?;
+            let low = op(&mut m.terms,value,b"<",num(n as u128,f.bits))?;
+            let domain = grow(&mut m,e.domain,low)?;
+            e.domain = domain;
+        }
+        let room = vec_try_reserve(&mut fields,1);
+        if !room { return None; }
+        vec_push(&mut fields,term(value));
+        let wide = resize(&mut m.terms,value,8 *% (f.size as% u32))?;
+        slot_store(&mut m,&mut s,i,f.at as% i64,wide)?;
+    }
+    let v = tuple(&mut m,&fields)?;
+    set(&mut m,e.env,loc,v)?;
+    e.recorded = true;
+    e.local = loc;
+    e.record = l;
+    Some(())
+}
+
+fn object_input(m: &mut Model, p: &Program, i: usize, ty: usize, by_value: bool) -> Option<Value> uses alloc {
+    let types = members(&p,ty)?;
+    let mut fields: Vec<Value> = vec_new();
+    let mut pos = 0usize;
+    let mut largest = 1usize;
+    for j in 0usize..types.len() invariant pos <= 2199023255552 invariant largest >= 1 && largest <= 8 {
+        if j >= types.len() { return None; }
+        let t = types[j];
+        let e = extent(&mut m,&p,t)?;
+        pos = (pos+e.align-1)/e.align*e.align;
+        if pos > 1099511627776 { return None; }
+        let mut x = nothing();
+        if !has(&p,field(&p.doc,t,b"Array")) {
+            let bits = width(&mut m,&p,t)?;
+            let w = numbered(&mut m,i,b"field",j,bits)?;
+            x = Value { tag:1,word:w,at:pos as u64,len:e.size };
+        }
+        let room = vec_try_reserve(&mut fields,1);
+        if !room { return None; }
+        vec_push(&mut fields,x);
+        pos = pos+e.size;
+        if e.align > largest { largest = e.align; }
+    }
+    if by_value && (pos+largest-1)/largest*largest <= 16 {
+        refuse(&mut m,b"small aggregate register ABI");
+        return None;
+    }
+    let at = keep(&mut m,&fields)?;
+    Some(Value { tag:7,word:boolean_word(false),at:at,len:fields.len() })
+}
+
+fn option_input(m: &mut Model, s: &mut State, e: &mut Entry, i: usize, loc: usize) -> Option<()> uses alloc {
+    let a = numbered(&mut m,i,b"",0,64)?;
+    place(&mut s,i,term(a))?;
+    let b = numbered(&mut m,i +% 1,b"",0,64)?;
+    place(&mut s,i +% 1,term(b))?;
+    let tag = resize(&mut m.terms,a,8)?;
+    let low = op(&mut m.terms,tag,b"<=",num(1,8))?;
+    let domain = grow(&mut m,e.domain,low)?;
+    e.domain = domain;
+    let present = truth(&mut m,tag)?;
+    let at = core_value::keep_one(&mut m,term(b))?;
+    set(&mut m,e.env,loc,Value { tag:6,word:present,at:at,len:0 })?;
+    Some(())
+}
+
+fn scalar_input(m: &mut Model, p: &Program, s: &mut State, e: &mut Entry, i: usize, loc: usize, ty: usize)
+    -> Option<()> uses alloc
+{
+    let bits = width(&mut m,&p,ty)?;
+    let reg = numbered(&mut m,i,b"",0,64)?;
+    let val = resize(&mut m.terms,reg,bits)?;
+    if bits < 32 {
+        // Callers extend narrow integers with zeros to 32 bits, also signed
+        // ones. The high half of the register remains arbitrary.
+        let a = resize(&mut m.terms,reg,32)?;
+        let b = resize(&mut m.terms,val,32)?;
+        let exact = op(&mut m.terms,a,b"==",b)?;
+        let domain = grow(&mut m,e.domain,exact)?;
+        e.domain = domain;
+    }
+    if has(&p,field(&p.doc,ty,b"Enum")) {
+        let n = variants(&p,ty)?;
+        let low = op(&mut m.terms,val,b"<",num(n as u128,bits))?;
+        let domain = grow(&mut m,e.domain,low)?;
+        e.domain = domain;
+    }
+    set(&mut m,e.env,loc,term(val))?;
+    place(&mut s,i,term(reg))?;
+    Some(())
+}
+
+pub fn inputs(m: &mut Model, p: &Program, id: usize, s: &mut State) -> Option<Entry> {
+    if id >= p.fns.len() { return None; }
+    let f = p.fns[id];
+    let types = array_offsets(&p.doc,field(&p.doc,f,b"locals"))?;
+    let params = array_offsets(&p.doc,field(&p.doc,f,b"params"))?;
+    let env = core_value::locals(&mut m,types.len())?;
+    let mut e = Entry { env:env,domain:boolean_word(true),recorded:false,local:0,
+                        record:empty_layout() };
+    let mut next = 0usize;
+    for n in 0usize..params.len() invariant next <= 9 {
+        if n >= params.len() { return None; }
+        let mode = field(&p.doc,params[n],b"mode");
+        if !is_value(&p.doc,mode,b"\"Ghost\"") {
+            let i = next;
+            if i >= 8 {
+                refuse(&mut m,b"stack argument");
+                return None;
+            }
+            next = i+1;
+            let loc = local(&p,field(&p.doc,params[n],b"local"))?;
+            if loc >= types.len() { return None; }
+            let ty = field(&p.doc,types[loc],b"ty");
+            let by_value = is_value(&p.doc,mode,b"\"Value\"");
+            let shared = is_value(&p.doc,mode,b"\"Ref\"");
+            let mutable = is_value(&p.doc,mode,b"\"RefMut\"");
+            let record = has(&p,field(&p.doc,ty,b"Struct"));
+            if is_value(&p.doc,ty,b"{\"Slice\":{\"Int\":\"U8\"}}") && (shared || mutable) {
+                if peek(&s,BUFFER).tag != 0 {
+                    refuse(&mut m,b"multiple slice buffers");
+                    return None;
+                }
+                let length = numbered(&mut m,i,b"len",0,64)?;
+                let v = buffer(&mut m,length,mutable,b"initialBytes")?;
+                place(&mut s,BUFFER,v)?;
+                place(&mut s,i,v)?;
+                set(&mut m,e.env,loc,v)?;
+            } else if record && mutable {
+                record_input(&mut m,&p,&mut s,&mut e,i,loc,ty)?;
+            } else if is_value(&p.doc,ty,b"{\"Option\":{\"Int\":\"Usize\"}}") && by_value {
+                if i+1 >= 8 {
+                    refuse(&mut m,b"stack Option argument");
+                    return None;
+                }
+                next = i+2;
+                option_input(&mut m,&mut s,&mut e,i,loc)?;
+            } else if record && (by_value || shared) {
+                let v = object_input(&mut m,&p,i,ty,by_value)?;
+                place(&mut s,i,v)?;
+                set(&mut m,e.env,loc,v)?;
+            } else if !by_value {
+                refuse(&mut m,b"non-scalar parameter");
+                return None;
+            } else {
+                scalar_input(&mut m,&p,&mut s,&mut e,i,loc,ty)?;
+            }
+            if e.domain.width != 0 { return None; }
+        }
+    }
+    if e.domain.width != 0 { return None; }
+    Some(e)
+}
+
+#[derive(Copy)]
+struct Bound { id: u64, word: Word }
+
+struct Scope {
+    bound: Vec<Bound>,
+    predicates: u64,
+}
+
+fn larger(a: Word, b: Word) -> u32
+    ensures result >= a.width && result >= b.width
+{ if a.width > b.width { a.width } else { b.width } }
+
+fn spec_local(m: &mut Model, p: &Program, f: usize, env: Env, value: usize) -> Option<Word> uses alloc {
+    let i = local(&p,value)?;
+    let locals = array_offsets(&p.doc,field(&p.doc,f,b"locals"))?;
+    if i >= locals.len() { return None; }
+    let name = field(&p.doc,field(&p.doc,locals[i],b"ty"),b"Int");
+    if !has(&p,name) || p.doc.len()-name < 2 || p.doc[name] != 34 || p.doc[name+1] != 85 {
+        refuse(&mut m,b"non-unsigned specification local");
+        return None;
+    }
+    let v = known(&m,env,i)?;
+    if v.tag != 1 {
+        refuse(&mut m,b"non-scalar precondition");
+        return None;
+    }
+    Some(v.word)
+}
+
+fn spec_length(m: &mut Model, p: &Program, env: Env, view: usize) -> Option<Word> uses alloc {
+    let at = field(&p.doc,field(&p.doc,view,b"kind"),b"Local");
+    let mut v = nothing();
+    if has(&p,at) { v = at_local(&m,&p,env,at)?; }
+    if v.tag != 2 {
+        refuse(&mut m,b"sequence length requires a slice parameter");
+        return None;
+    }
+    let b = contents(&m,v)?;
+    Some(b.length)
+}
+
+fn clause(m: &mut Model, p: &Program, f: usize, env: Env, ast: usize, scope: &mut Scope, fuel: usize)
+    -> Option<Word> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let rows = member_offsets(&p.doc,field(&p.doc,ast,b"kind"))?;
+    if rows.len() == 0 { return None; }
+    let k = rows[0].key;
+    let value = rows[0].value;
+    if is_value(&p.doc,k,b"\"Int\"") {
+        let n = decimal(&p,value)?;
+        if n.negative {
+            refuse(&mut m,b"negative mathematical literal");
+            return None;
+        }
+        return Some(num(n.value,if n.bits == 0 { 1 } else { n.bits }));
+    }
+    if is_value(&p.doc,k,b"\"Local\"") {
+        let w = spec_local(&mut m,&p,f,env,value)?;
+        return Some(w);
+    }
+    if is_value(&p.doc,k,b"\"SeqLen\"") {
+        let view = field(&p.doc,field(&p.doc,value,b"kind"),b"View");
+        if has(&p,view) {
+            let w = spec_length(&mut m,&p,env,view)?;
+            return Some(w);
+        }
+    }
+    if is_value(&p.doc,k,b"\"Bound\"") {
+        let id = unsigned(&p.doc,value)?;
+        let mut i = scope.bound.len();
+        while i > 0 decreases i {
+            i = i-1;
+            if i >= scope.bound.len() { return None; }
+            if scope.bound[i].id == id { return Some(scope.bound[i].word); }
+        }
+        return None;
+    }
+    if is_value(&p.doc,k,b"\"Lift\"") {
+        let w = clause(&mut m,&p,f,env,value,&mut scope,fuel-1)?;
+        return Some(w);
+    }
+    if is_value(&p.doc,k,b"\"Let\"") {
+        let parts = array_offsets(&p.doc,value)?;
+        if parts.len() != 3 { return None; }
+        let id = unsigned(&p.doc,field(&p.doc,parts[0],b"id"))?;
+        let w = clause(&mut m,&p,f,env,parts[1],&mut scope,fuel-1)?;
+        let depth = scope.bound.len();
+        let room = vec_try_reserve(&mut scope.bound,1);
+        if !room { return None; }
+        vec_push(&mut scope.bound,Bound { id:id,word:w });
+        if parts.len() != 3 { return None; }
+        let out = clause(&mut m,&p,f,env,parts[2],&mut scope,fuel-1)?;
+        // A clause removes what it binds, so only one entry is left.
+        let size = scope.bound.len();
+        if size != depth+1 { return None; }
+        let gone = vec_remove(&mut scope.bound,size-1);
+        return Some(out);
+    }
+    if is_value(&p.doc,k,b"\"Binary\"") {
+        let parts = array_offsets(&p.doc,value)?;
+        if parts.len() != 3 { return None; }
+        let o = parts[0];
+        let lhs = parts[1];
+        let rhs = parts[2];
+        let strict = is_value(&p.doc,o,b"\"Lt\"");
+        let inner = field(&p.doc,rhs,b"kind");
+        let compare = field(&p.doc,inner,b"Binary");
+        if (strict || is_value(&p.doc,o,b"\"Le\"")) && has(&p,compare) {
+            let three = array_offsets(&p.doc,compare)?;
+            if three.len() != 3 { return None; }
+            if is_value(&p.doc,three[0],b"\"Sub\"") {
+                // a <= b - c iff a + c <= b, including negative differences.
+                let left = three[1];
+                let right = three[2];
+                let a = clause(&mut m,&p,f,env,lhs,&mut scope,fuel-1)?;
+                let b = clause(&mut m,&p,f,env,left,&mut scope,fuel-1)?;
+                let c = clause(&mut m,&p,f,env,right,&mut scope,fuel-1)?;
+                if a.width == 0 || b.width == 0 || c.width == 0 {
+                    refuse(&mut m,b"non-numeric mathematical difference");
+                    return None;
+                }
+                let most = larger(a,b);
+                let bits = (if c.width > most { c.width } else { most }) +% 1;
+                let x = resize(&mut m.terms,a,bits)?;
+                let y = resize(&mut m.terms,c,bits)?;
+                let sum = op(&mut m.terms,x,b"+",y)?;
+                let z = resize(&mut m.terms,b,bits)?;
+                let w = operate(&mut m,if strict { 9 } else { 10 },sum,z)?;
+                return Some(w);
+            }
+        }
+        if strict && has(&p,field(&p.doc,inner,b"Call")) {
+            // Quantify over both truth values of the logical predicate. A
+            // theorem valid for either also holds for the actual value.
+            scope.predicates = scope.predicates +% 1;
+            let any = fresh(&mut m,b"abstractPrecondition",scope.predicates,b"",1)?;
+            let w = truth(&mut m,any)?;
+            return Some(w);
+        }
+        let a = clause(&mut m,&p,f,env,lhs,&mut scope,fuel-1)?;
+        let b = clause(&mut m,&p,f,env,rhs,&mut scope,fuel-1)?;
+        let code = relation(&p.doc,o);
+        if is_value(&p.doc,o,b"\"Add\"") && a.width != 0 && b.width != 0 {
+            // One extra bit represents the exact unsigned sum with its carry.
+            let bits = larger(a,b) +% 1;
+            let x = resize(&mut m.terms,a,bits)?;
+            let y = resize(&mut m.terms,b,bits)?;
+            let w = op(&mut m.terms,x,b"+",y)?;
+            return Some(w);
+        }
+        if is_value(&p.doc,o,b"\"And\"") && a.width == 0 && b.width == 0 {
+            let w = both(&mut m,a,b)?;
+            return Some(w);
+        }
+        if code != 0 && code != 8 && a.width != 0 && b.width != 0 {
+            let bits = larger(a,b);
+            let x = resize(&mut m.terms,a,bits)?;
+            let y = resize(&mut m.terms,b,bits)?;
+            let w = operate(&mut m,code,x,y)?;
+            return Some(w);
+        }
+    }
+    refuse_value(&mut m,b"source precondition ",&p.doc,k);
+    None
+}
+
+pub fn contract_domain(m: &mut Model, p: &Program, id: usize, env: Env, abi: Word) -> Option<Word> {
+    if id >= p.fns.len() { return None; }
+    let f = p.fns[id];
+    let clauses = array_offsets(&p.doc,field(&p.doc,f,b"requires"))?;
+    let mut domain = abi;
+    let mut scope = Scope { bound:vec_new(),predicates:0 };
+    for i in 0usize..clauses.len() {
+        if i >= clauses.len() { return None; }
+        let guard = clause(&mut m,&p,f,env,field(&p.doc,clauses[i],b"prop"),&mut scope,200)?;
+        if guard.width != 0 {
+            refuse(&mut m,b"non-Boolean precondition");
+            return None;
+        }
+        domain = both(&mut m,domain,guard)?;
+    }
+    Some(domain)
+}

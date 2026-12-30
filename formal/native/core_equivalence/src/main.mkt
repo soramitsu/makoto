@@ -1,0 +1,84 @@
+// Print the Lean statement that a linked ARM64 routine agrees with its Core
+// function, followed by the reasons for which machine paths were closed.
+// A program outside the supported fragment prints the refusal instead.
+use core_value::Model;
+use core_value::model;
+use core_value::refusal;
+use core_layout::Program;
+use core_layout::program;
+use core_goal::Goal;
+use core_goal::ranges;
+use core_goal::constants;
+use core_goal::qualified;
+use core_goal::equivalence;
+use word_terms::theorem;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+use std::json_string::encode;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn natural(text: &[u8]) -> Option<usize> {
+    if text.len() == 0 || text.len() > 9 { return None; }
+    let mut n = 0usize;
+    for i in 0usize..text.len() {
+        if text[i] < 48 || text[i] > 57 { return None; }
+        n = (n *% 10) +% (text[i]-48) as usize;
+    }
+    Some(n)
+}
+
+fn closed(goal: &Goal) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..goal.machine.rejected.len() {
+        if i > 0 { put(&mut out,b", "); }
+        let text = encode(&goal.machine.rejected[i])?;
+        put(&mut out,&text);
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let core = read_argument(1,268435456)?;
+    let table = read_argument(2,16777216)?;
+    let image = read_argument(3,268435456)?;
+    let number = path_argument(4)?;
+    let id = natural(&number)?;
+    let key = path_argument(5)?;
+    let tactic = path_argument(6)?;
+    let p = program(&core)?;
+    let rows = ranges(&table)?;
+    let k = constants(&image)?;
+    let name = qualified(&p,id)?;
+    let scoped = equal(&name,b"payload::put_le") || equal(&name,b"payload::get_le");
+    let mut m = model(false);
+    let mut out = writer();
+    let goal = equivalence(&mut m,&p,id,&image,&rows,&k,scoped);
+    match goal {
+        Some(g) => {
+            let text = theorem(&m.terms,&key,g.claim,&tactic)?;
+            put(&mut out,&text);
+            let reasons = closed(&g)?;
+            put(&mut out,&reasons);
+        },
+        None => {
+            let why = refusal(&mut m);
+            if why.len() == 0 { return None; }
+            put(&mut out,b"Unsupported: ");
+            put(&mut out,&why);
+            put(&mut out,b"\n");
+        },
+    }
+    finish(out)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => { eprint_bytes(b"invalid Core, image or function\n"); 1 },
+    }
+}

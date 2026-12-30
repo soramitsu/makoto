@@ -1,0 +1,431 @@
+// Core types, the Darwin result ABI and the observation of results.
+use core_state::BUFFER;
+use core_value::nothing;
+use core_value::term;
+use core_value::marked;
+use core_value::refuse;
+use core_value::item;
+use core_value::load;
+use core_value::concat;
+use core_value::join;
+use core_value::join_bytes;
+use core_value::fresh;
+use core_state::get;
+use core_state::place;
+use core_state::peek;
+use word_terms::num;
+use word_terms::op;
+use word_terms::choose;
+use word_terms::resize;
+use word_terms::var;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json::count;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::encoded;
+
+pub fn program(raw: &[u8]) -> Option<Program> {
+    let doc = checked(&raw)?;
+    if doc.len() == 0 { return None; }
+    let fns = array_offsets(&doc,field(&doc,0,b"fns"))?;
+    let types = array_offsets(&doc,field(&doc,0,b"types"))?;
+    Some(Program { doc:doc,fns:fns,types:types })
+}
+
+pub fn integer_bits(doc: &[u8], name: usize) -> u32 {
+    if is_value(&doc,name,b"\"U8\"") || is_value(&doc,name,b"\"I8\"") { return 8; }
+    if is_value(&doc,name,b"\"U16\"") || is_value(&doc,name,b"\"I16\"") { return 16; }
+    if is_value(&doc,name,b"\"U32\"") || is_value(&doc,name,b"\"I32\"") { return 32; }
+    if is_value(&doc,name,b"\"U64\"") || is_value(&doc,name,b"\"I64\"") ||
+       is_value(&doc,name,b"\"Usize\"") { return 64; }
+    0
+}
+
+pub fn is_signed(doc: &[u8], name: usize) -> bool {
+    if name >= doc.len() || doc.len()-name < 2 { return false; }
+    doc[name] == 34 && doc[name+1] == 73
+}
+
+// Python's repr of a parsed JSON value. Type names need no escapes.
+fn print(out: &mut Writer, doc: &[u8], pos: usize, depth: usize) -> Option<()> uses alloc
+    decreases depth
+{
+    if depth == 0 || pos >= doc.len() { return None; }
+    let c = doc[pos];
+    if c == 123 {
+        let rows = member_offsets(&doc,pos)?;
+        put(&mut out,b"{");
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            if i > 0 { put(&mut out,b", "); }
+            let key = rows[i].key;
+            let value = rows[i].value;
+            print(&mut out,&doc,key,depth-1)?;
+            put(&mut out,b": ");
+            print(&mut out,&doc,value,depth-1)?;
+        }
+        put(&mut out,b"}");
+    } else if c == 91 {
+        let rows = array_offsets(&doc,pos)?;
+        put(&mut out,b"[");
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            if i > 0 { put(&mut out,b", "); }
+            print(&mut out,&doc,rows[i],depth-1)?;
+        }
+        put(&mut out,b"]");
+    } else if c == 34 {
+        let text = string(&doc,pos)?;
+        put(&mut out,b"'");
+        put(&mut out,&text);
+        put(&mut out,b"'");
+    } else if is_value(&doc,pos,b"true") {
+        put(&mut out,b"True");
+    } else if is_value(&doc,pos,b"false") {
+        put(&mut out,b"False");
+    } else if is_value(&doc,pos,b"null") {
+        put(&mut out,b"None");
+    } else {
+        let text = encoded(&doc,pos)?;
+        put(&mut out,&text);
+    }
+    Some(())
+}
+
+fn spelled(prefix: &[u8], doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&prefix);
+    if pos < doc.len() && doc[pos] == 34 {
+        let text = string(&doc,pos)?;
+        put(&mut out,&text);
+    } else {
+        print(&mut out,&doc,pos,64)?;
+    }
+    finish(out)
+}
+
+pub fn refuse_value(m: &mut Model, prefix: &[u8], doc: &[u8], pos: usize) {
+    match spelled(&prefix,&doc,pos) {
+        Some(text) => { refuse(&mut m,&text); },
+        None => { refuse(&mut m,b""); },
+    }
+}
+
+pub fn width(m: &mut Model, p: &Program, ty: usize) -> Option<u32> {
+    if ty >= p.doc.len() { return None; }
+    if is_value(&p.doc,ty,b"\"Bool\"") || is_value(&p.doc,ty,b"\"Unit\"") { return Some(1); }
+    let name = field(&p.doc,ty,b"Int");
+    if name < p.doc.len() {
+        let bits = integer_bits(&p.doc,name);
+        if bits != 0 { return Some(bits); }
+    }
+    if field(&p.doc,ty,b"Enum") < p.doc.len() { return Some(32); }
+    refuse_value(&mut m,b"non-scalar ",&p.doc,ty);
+    None
+}
+
+fn declared(p: &Program, id: usize) -> Option<usize> {
+    let i = unsigned(&p.doc,id)?;
+    if i >= p.types.len() as u64 { return None; }
+    let k = i as usize;
+    if k >= p.types.len() { return None; }
+    Some(p.types[k])
+}
+
+pub fn members(p: &Program, ty: usize) -> Option<Vec<usize>> {
+    if ty >= p.doc.len() { return None; }
+    let def = declared(&p,field(&p.doc,ty,b"Struct"))?;
+    let rows = array_offsets(&p.doc,field(&p.doc,field(&p.doc,def,b"Struct"),b"fields"))?;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,field(&p.doc,rows[i],b"ty"));
+    }
+    Some(out)
+}
+
+pub fn variants(p: &Program, ty: usize) -> Option<usize> {
+    if ty >= p.doc.len() { return None; }
+    let def = declared(&p,field(&p.doc,ty,b"Enum"))?;
+    count(&p.doc,field(&p.doc,field(&p.doc,def,b"Enum"),b"variants"))
+}
+
+fn aligned(at: usize, size: usize) -> Option<usize>
+    ensures match result { Some(n) => n >= at && n <= 1048576, None => true, }
+{
+    if size == 0 || size > 1048576 || at > 1048576 { return None; }
+    let rest = at % size;
+    let next = if rest == 0 { at } else { at +% (size -% rest) };
+    if next < at || next > 1048576 { return None; }
+    Some(next)
+}
+
+pub fn empty_layout() -> Layout { Layout { first:0,count:0,size:0,width:0 } }
+
+pub fn field_at(m: &Model, l: &Layout, i: usize) -> Option<Field> {
+    if i >= l.count || l.first > usize::MAX-i { return None; }
+    let at = l.first+i;
+    if at >= m.fields.len() { return None; }
+    Some(m.fields[at])
+}
+
+// The two words returned in X0 and X1.
+fn register_pair(m: &Model, l: &Layout) -> bool {
+    if l.count != 2 { return false; }
+    let a = field_at(&m,&l,0);
+    let b = field_at(&m,&l,1);
+    match a {
+        Some(x) => match b {
+            Some(y) => x.at == 0 && x.bits == 64 && y.at == 8 && y.bits == 64,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+pub fn layout(m: &mut Model, p: &Program, ty: usize) -> Option<Layout> {
+    let rows = members(&p,ty)?;
+    let first = m.fields.len();
+    let mut bytes = 0u32;
+    let mut at = 0usize;
+    let mut largest = 1usize;
+    for i in 0usize..rows.len() invariant at <= 1048576 invariant largest <= 8 {
+        if i >= rows.len() { return None; }
+        let t = rows[i];
+        let mut bits = 0u32;
+        if is_value(&p.doc,t,b"\"Bool\"") { bits = 1; }
+        else if field(&p.doc,t,b"Enum") < p.doc.len() { bits = 32; }
+        else if field(&p.doc,t,b"Int") < p.doc.len() {
+            bits = integer_bits(&p.doc,field(&p.doc,t,b"Int"));
+            if bits == 0 {
+                refuse(&mut m,b"indirect integer field");
+                return None;
+            }
+        } else {
+            refuse(&mut m,b"indirect aggregate field");
+            return None;
+        }
+        let size = if bits < 16 { 1usize } else { (bits/8) as usize };
+        if size > 8 { return None; }
+        at = aligned(at,size)?;
+        let room = vec_try_reserve(&mut m.fields,1);
+        if !room { return None; }
+        vec_push(&mut m.fields,Field { at:at,size:size,bits:bits });
+        bytes = bytes +% (size as u32);
+        at = at+size;
+        if at > 1048576 { return None; }
+        if size > largest { largest = size; }
+    }
+    let size = aligned(at,largest)?;
+    let out = Layout { first:first,count:rows.len(),size:size,width:8 *% bytes };
+    if size <= 16 && !register_pair(&m,&out) {
+        refuse(&mut m,b"unsupported register aggregate layout");
+        return None;
+    }
+    Some(out)
+}
+
+fn option_fields(m: &mut Model, p: &Program, ty: usize) -> Option<usize> uses alloc
+    ensures match result { Some(n) => n >= 1 && n <= 3, None => true, }
+{
+    if is_value(&p.doc,ty,b"{\"Int\":\"Usize\"}") { return Some(1); }
+    if field(&p.doc,ty,b"Struct") >= p.doc.len() {
+        refuse(&mut m,b"Option layout");
+        return None;
+    }
+    let rows = members(&p,ty)?;
+    let mut ok = rows.len() == 2 || rows.len() == 3;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let t = rows[i];
+        if !is_value(&p.doc,t,b"{\"Int\":\"Usize\"}") && !is_value(&p.doc,t,b"{\"Int\":\"U64\"}") &&
+           !is_value(&p.doc,t,b"{\"Int\":\"I64\"}") { ok = false; }
+    }
+    if !ok || rows.len() < 2 || rows.len() > 3 {
+        refuse(&mut m,b"indirect Option layout");
+        return None;
+    }
+    Some(rows.len())
+}
+
+pub fn observer(m: &mut Model, p: &Program, ret: usize) -> Option<Observer> {
+    let mut out = Observer { option:0,aggregated:false,aggregate:empty_layout(),
+                             recorded:false,record:empty_layout() };
+    let payload = field(&p.doc,ret,b"Option");
+    if payload < p.doc.len() {
+        out.option = option_fields(&mut m,&p,payload)?;
+    } else if field(&p.doc,ret,b"Struct") < p.doc.len() {
+        out.aggregate = layout(&mut m,&p,ret)?;
+        out.aggregated = true;
+    }
+    Some(out)
+}
+
+pub fn observed_width(o: &Observer) -> u32 {
+    let mut n = 0u32;
+    if o.option != 0 { n = 16 +% 64 *% (o.option as% u32); }
+    if o.aggregated { n = n +% o.aggregate.width; }
+    if o.recorded { n = n +% o.record.width; }
+    n
+}
+
+pub fn start(m: &mut Model, s: &mut State, o: &Observer) -> Option<()> {
+    let mut size = 0usize;
+    if o.option >= 2 && o.option <= 3 { size = (o.option+1)*8; }
+    if o.aggregated && o.aggregate.size > 16 { size = o.aggregate.size; }
+    if size == 0 { return Some(()); }
+    place(&mut s,8,marked(9,0))?;
+    let mut slot: Vec<Value> = vec_new();
+    for j in 0usize..size {
+        let byte = fresh(&mut m,b"out",j as u64,b"",8)?;
+        let room = vec_try_reserve(&mut slot,1);
+        if !room { return None; }
+        vec_push(&mut slot,term(byte));
+    }
+    s.slot = slot;
+    s.flow.slotted = true;
+    Some(())
+}
+
+pub fn layout_source(m: &mut Model, l: &Layout, v: Value) -> Option<Word> {
+    if v.tag != 3 || v.len != l.count {
+        refuse(&mut m,b"aggregate field count");
+        return None;
+    }
+    let mut parts: Vec<Word> = vec_new();
+    for i in 0usize..l.count {
+        let f = field_at(&m,&l,i)?;
+        let x = item(&m,v.at +% i as u64)?;
+        if x.tag != 1 { return None; }
+        if x.word.width != f.bits {
+            refuse(&mut m,b"aggregate field type");
+            return None;
+        }
+        let w = resize(&mut m.terms,x.word,8 *% (f.size as% u32))?;
+        let room = vec_try_reserve(&mut parts,1);
+        if !room { return None; }
+        vec_push(&mut parts,w);
+    }
+    let w = join(&mut m,&parts)?;
+    Some(w)
+}
+
+fn encode(m: &mut Model, tag: Word, fields: &[Word], memory: Value) -> Option<Word> uses alloc {
+    let mut value = tag;
+    let missing = op(&mut m.terms,tag,b"==",num(0,8))?;
+    for i in 0usize..fields.len() {
+        if fields[i].width != 64 {
+            refuse(&mut m,b"wrong Option payload width");
+            return None;
+        }
+        let part = choose(&mut m.terms,missing,num(0,64),fields[i])?;
+        value = concat(&mut m,value,part)?;
+    }
+    let at = var(&mut m.terms,b"observe",64,0)?;
+    let byte = load(&mut m,memory,at)?;
+    let w = concat(&mut m,value,byte)?;
+    Some(w)
+}
+
+fn push(out: &mut Vec<Word>, w: Word) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut out,1);
+    if !room { return None; }
+    vec_push(&mut out,w);
+    Some(())
+}
+
+pub fn option_source(m: &mut Model, fields: usize, v: Value, memory: Value) -> Option<Word> {
+    let mut parts: Vec<Word> = vec_new();
+    if v.tag == 4 {
+        for i in 0usize..fields { push(&mut parts,num(0,64))?; }
+        let w = encode(&mut m,num(0,8),&parts,memory)?;
+        return Some(w);
+    }
+    if v.tag != 5 {
+        refuse(&mut m,b"Core Option result");
+        return None;
+    }
+    let payload = item(&m,v.at)?;
+    let n = if payload.tag == 3 { payload.len } else { 1usize };
+    if n != fields {
+        refuse(&mut m,b"wrong number of Option fields");
+        return None;
+    }
+    for i in 0usize..n {
+        let mut x = payload;
+        if payload.tag == 3 { x = item(&m,payload.at +% i as u64)?; }
+        if x.tag != 1 { return None; }
+        push(&mut parts,x.word)?;
+    }
+    let w = encode(&mut m,num(1,8),&parts,memory)?;
+    Some(w)
+}
+
+fn little(m: &mut Model, s: &State, at: usize, n: usize) -> Option<Word> uses alloc {
+    if !s.flow.slotted { return None; }
+    let mut bytes: Vec<Word> = vec_new();
+    for j in 0usize..n {
+        let p = at +% j;
+        if p >= s.slot.len() || s.slot[p].tag != 1 { return None; }
+        push(&mut bytes,s.slot[p].word)?;
+    }
+    let w = join_bytes(&mut m,&bytes)?;
+    Some(w)
+}
+
+fn slotted(m: &mut Model, s: &State, l: &Layout) -> Option<Word> uses alloc {
+    let mut parts: Vec<Word> = vec_new();
+    for i in 0usize..l.count {
+        let f = field_at(&m,&l,i)?;
+        let w = little(&mut m,&s,f.at,f.size)?;
+        push(&mut parts,w)?;
+    }
+    let w = join(&mut m,&parts)?;
+    Some(w)
+}
+
+pub fn native(m: &mut Model, s: &mut State, o: &Observer) -> Option<Word> {
+    if o.option == 0 && !o.aggregated && !o.recorded { return None; }
+    let mut last = num(0,0);
+    if o.recorded {
+        last = slotted(&mut m,&s,&o.record)?;
+        if o.option == 0 && !o.aggregated { return Some(last); }
+    }
+    let mut value = last;
+    if o.aggregated {
+        if o.aggregate.size <= 16 {
+            let a = get(&mut m,&mut s,0,64)?;
+            let b = get(&mut m,&mut s,1,64)?;
+            value = concat(&mut m,a,b)?;
+        } else {
+            value = slotted(&mut m,&s,&o.aggregate)?;
+        }
+    } else if o.option == 1 {
+        let tag = get(&mut m,&mut s,0,8)?;
+        let x = get(&mut m,&mut s,1,64)?;
+        let only = [x];
+        value = encode(&mut m,tag,&only,peek(&s,BUFFER))?;
+    } else {
+        if !s.flow.slotted || s.slot.len() == 0 || o.option > 3 { return None; }
+        let mut parts: Vec<Word> = vec_new();
+        for i in 1usize..o.option+1 {
+            let w = little(&mut m,&s,i *% 8,8)?;
+            push(&mut parts,w)?;
+        }
+        if s.slot.len() == 0 { return None; }
+        value = encode(&mut m,s.slot[0].word,&parts,peek(&s,BUFFER))?;
+    }
+    if !o.recorded { return Some(value); }
+    let w = concat(&mut m,value,last)?;
+    Some(w)
+}

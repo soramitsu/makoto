@@ -1,0 +1,260 @@
+// Compare a Core function with its linked ARM64 entry on all defined inputs.
+use core_state::BUFFER;
+use core_value::refuse;
+use core_value::both;
+use core_value::either;
+use core_value::outcomes;
+use core_value::contents;
+use core_value::Outcome;
+use core_state::state;
+use core_state::peek;
+use core_layout::Observer;
+use core_layout::observer;
+use core_layout::observed_width;
+use core_layout::width;
+use core_layout::start;
+use core_calls::Calls;
+use core_calls::calls;
+use core_calls::certify;
+use core_calls::covered;
+use core_calls::payload_function;
+use core_source::Request;
+use core_source::inputs;
+use core_source::run_source;
+use core_source::contract_domain;
+use core_arm::machine;
+use core_arm::run_machine;
+use word_terms::op;
+use word_terms::inv;
+use word_terms::resize;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::little_endian::load64;
+
+fn index(n: u64) -> Option<usize> {
+    if n > 0xffffffff { return None; }
+    Some(n as usize)
+}
+
+pub fn ranges(table: &[u8]) -> Option<Vec<Range>> {
+    if table.len() == 0 { return None; }
+    let doc = checked(&table)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut out: Vec<Range> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = array_offsets(&doc,rows[i])?;
+        if r.len() != 4 { return None; }
+        let id = unsigned(&doc,r[0])?;
+        let address = unsigned(&doc,r[1])?;
+        let first = unsigned(&doc,r[2])?;
+        let size = unsigned(&doc,r[3])?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,Range { id:id,address:address,start:index(first)?,size:index(size)? });
+    }
+    Some(out)
+}
+
+pub fn range(rows: &[Range], id: u64) -> Option<Range> {
+    let mut found: Option<Range> = None;
+    for i in 0usize..rows.len()
+        invariant match found { Some(r) => r.id == id && rows.len() > 0, None => true, }
+    {
+        if rows[i].id == id {
+            match found { Some(_) => { return None; }, None => {}, }
+            found = Some(rows[i]);
+        }
+    }
+    found
+}
+
+pub fn constants(image: &[u8]) -> Option<Constants> {
+    if image.len() < 32 { return None; }
+    let mut left = load32(&image,16);
+    let mut at = 32usize;
+    while left > 0 decreases left {
+        left = left-1;
+        if at > image.len() || image.len()-at < 72 { return None; }
+        let size = load32(&image,at+4) as usize;
+        if load32(&image,at) == 25 && equal(&image[at+8..at+24],b"__TEXT\0\0\0\0\0\0\0\0\0\0") {
+            let address = load64(&image,at+24);
+            let first = index(load64(&image,at+40))?;
+            let bytes = index(load64(&image,at+48))?;
+            if first > image.len() || bytes > image.len()-first { return None; }
+            let data = copy(&image[first..first+bytes])?;
+            return Some(Constants { address:address,bytes:data });
+        }
+        if size < 8 || size > image.len()-at { return None; }
+        at = at+size;
+    }
+    None
+}
+
+pub fn qualified(p: &Program, id: usize) -> Option<Vec<u8>> {
+    if id >= p.fns.len() { return None; }
+    let name = field(&p.doc,p.fns[id],b"name");
+    let first = string(&p.doc,field(&p.doc,name,b"module"))?;
+    let second = string(&p.doc,field(&p.doc,name,b"name"))?;
+    let mut out = writer();
+    put(&mut out,&first);
+    put(&mut out,b"::");
+    put(&mut out,&second);
+    finish(out)
+}
+
+// Whether the code contains a linked call to this address.
+fn links(code: &[u8], address: u64, target: u64) -> bool {
+    let mut i = 0usize;
+    while i < code.len() && code.len()-i >= 4 decreases code.len()-i {
+        let w = load32(&code,i);
+        if (w & 0xfc000000) == 0x94000000 {
+            let raw = (w & 0x3ffffff) as u64;
+            let far = if raw >= 0x2000000 { raw -% 0x4000000 } else { raw };
+            if address +% (i as u64) +% (far *% 4) == target { return true; }
+        }
+        i = i+4;
+    }
+    false
+}
+
+fn abstract_call(m: &mut Model, p: &Program, c: &mut Calls, rows: &[Range], code: &[u8], address: u64, name: &[u8])
+    -> Option<()> uses alloc
+{
+    let id = payload_function(&p,&name)?;
+    let entry = range(&rows,id as u64)?;
+    if links(&code,address,entry.address) { certify(&mut m,&mut c,&p,&name,entry.address)?; }
+    Some(())
+}
+
+fn linked_callees(m: &mut Model, p: &Program, name: &[u8], rows: &[Range], code: &[u8], address: u64)
+    -> Option<Calls> uses alloc
+{
+    let mut c = calls();
+    let read = equal(&name,b"payload::read_signed") || equal(&name,b"payload::read_char") ||
+               equal(&name,b"payload::read_nonzero") || equal(&name,b"payload::read_tag");
+    if read { abstract_call(&mut m,&p,&mut c,&rows,&code,address,b"read_word")?; }
+    if equal(&name,b"payload::read_tag") { abstract_call(&mut m,&p,&mut c,&rows,&code,address,b"get_prefix")?; }
+    if equal(&name,b"payload::write_tag") || equal(&name,b"encoder::write_tag") {
+        abstract_call(&mut m,&p,&mut c,&rows,&code,address,b"put_prefix")?;
+    }
+    if equal(&name,b"encoder::write_wide") { abstract_call(&mut m,&p,&mut c,&rows,&code,address,b"write_wide")?; }
+    Some(c)
+}
+
+fn no_return(m: &mut Model, x: &Machine) -> Option<()> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"no native return: ");
+    for i in 0usize..x.rejected.len() {
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,&x.rejected[i]);
+    }
+    let text = finish(out)?;
+    refuse(&mut m,&text);
+    None
+}
+
+pub fn equivalence(m: &mut Model, p: &Program, id: usize, image: &[u8], rows: &[Range], k: &Constants, scoped: bool)
+    -> Option<Goal>
+{
+    if id >= p.fns.len() { return None; }
+    let g = compare(&mut m,&p,id,&image,&rows,&k,scoped)?;
+    if g.claim.width != 0 { return None; }
+    Some(g)
+}
+
+fn compare(m: &mut Model, p: &Program, id: usize, image: &[u8], rows: &[Range], k: &Constants, scoped: bool)
+    -> Option<Goal> uses alloc
+{
+    if id >= p.fns.len() { return None; }
+    let at = range(&rows,id as u64)?;
+    if at.start > image.len() || at.size > image.len()-at.start { return None; }
+    let body = copy(&image[at.start..at.start+at.size])?;
+    let ret = field(&p.doc,p.fns[id],b"ret");
+    let mut s = state()?;
+    let e = inputs(&mut m,&p,id,&mut s)?;
+    let name = qualified(&p,id)?;
+    let mut c = linked_callees(&mut m,&p,&name,&rows,&body,at.address)?;
+    let record = field(&p.doc,ret,b"Struct") < p.doc.len();
+    let unit = is_value(&p.doc,ret,b"\"Unit\"");
+    let mut mutable = false;
+    if peek(&s,BUFFER).tag == 2 {
+        let b = contents(&m,peek(&s,BUFFER))?;
+        mutable = b.mutable;
+    }
+    let observe = mutable && (unit || record);
+    if mutable && !observe && field(&p.doc,ret,b"Option") >= p.doc.len() {
+        refuse(&mut m,b"no observer for this mutable-slice return type");
+        return None;
+    }
+    let mut initial = e.domain;
+    if scoped { initial = contract_domain(&mut m,&p,id,e.env,e.domain)?; }
+    if e.recorded && !(unit || record) {
+        refuse(&mut m,b"mutable aggregate with non-unit return");
+        return None;
+    }
+    let request = Request { capture:false,observe_unit:observe,recorded:e.recorded,local:e.local,record:e.record };
+    let answers = run_source(&mut m,&p,&mut c,id,e.env,initial,&request)?;
+    if answers.len() == 0 {
+        refuse(&mut m,b"no Core return");
+        return None;
+    }
+    let mut paths: Vec<Outcome> = vec_new();
+    for i in 0usize..answers.len() {
+        if i >= answers.len() || answers[i].value.tag != 1 { return None; }
+        let room = vec_try_reserve(&mut paths,1);
+        if !room { return None; }
+        vec_push(&mut paths,Outcome { guard:answers[i].guard,value:answers[i].value.word });
+    }
+    let mut o = observer(&mut m,&p,ret)?;
+    if e.recorded && record && o.aggregate.size > 16 {
+        refuse(&mut m,b"separate indirect return slot and mutable record");
+        return None;
+    }
+    start(&mut m,&mut s,&o)?;
+    if e.recorded {
+        o.recorded = true;
+        o.record = e.record;
+    }
+    let encoded = o.option != 0 || o.aggregated || o.recorded;
+    let mut bits = observed_width(&o);
+    if !encoded { bits = if observe { 8 } else { width(&mut m,&p,ret)? }; }
+    if (e.recorded || record) && observe { bits = bits +% 8; }
+    let source = outcomes(&mut m,&paths,bits)?;
+    let wide = if unit && !observe && !e.recorded { 1u32 } else if bits < 8 { 8u32 } else { bits };
+    let mut x = machine(&mut m,&body,at.address,s,initial)?;
+    let linked = c.callees.len() != 0;
+    let normal = run_machine(&mut m,&mut x,&k,&mut c,linked,&o,unit,wide,observe)?;
+    if !covered(&c) {
+        refuse(&mut m,b"corresponding calls to every abstracted callee required");
+        return None;
+    }
+    if normal.len() == 0 {
+        no_return(&mut m,&x)?;
+        return None;
+    }
+    let target = outcomes(&mut m,&normal,wide)?;
+    let value = resize(&mut m.terms,source.value,wide)?;
+    let equal_values = op(&mut m.terms,value,b"==",target.value)?;
+    let undefined = inv(&mut m.terms,source.guard)?;
+    let agree = both(&mut m,target.guard,equal_values)?;
+    let matches = either(&mut m,undefined,agree)?;
+    let mut contract = initial;
+    if !scoped { contract = contract_domain(&mut m,&p,id,e.env,e.domain)?; }
+    let outside = inv(&mut m.terms,contract)?;
+    let total = either(&mut m,outside,source.guard)?;
+    let bounded = inv(&mut m.terms,m.unfinished)?;
+    let rest = both(&mut m,bounded,matches)?;
+    let claim = both(&mut m,total,rest)?;
+    Some(Goal { claim:claim,machine:x })
+}
