@@ -132,13 +132,49 @@ mv original verify.json
 
 cp Kamotsu.lock baseline
 for edit in 's/lock = 1/lock = true/' 's/0.1.0/0.2.0/' 's/build-id/other/' 's/id-0/id-1/' \
-        's/goal-1/other/' 's@portfolio/test@portfolio/other@' 's/kernel-id/other/' \
-        's/^version = "3"/version = "4"/' 's/^version = "3"/version = 3/' 's/^name = /label = /' \
-        's/ukehi_rules = 2/ukehi_rules = 3/' 's/ukehi_rules = 2/ukehi_rules = "2"/' 's/ukehi_rules = 2/ukehi_rules = 2.0/' \
-        's/ukehi_rules = 2/ukehi_rules = true/' 's/^\[toolchain.kernel\]$/kernel = "kernel-id"/' '/^version = /d'; do
+        's/goal-1/other/' 's@portfolio/test@portfolio/other@'; do
     sed "$edit" baseline >Kamotsu.lock
     bundle locked request
 done
+# The toolchain table must hold exactly the fields of the Ofuda. Each row
+# makes one change to the lock with an awk program.
+while IFS='|' read -r change program; do
+    awk "$program" baseline >Kamotsu.lock
+    if cmp -s baseline Kamotsu.lock; then echo "unchanged lock for $change" >&2; exit 1; fi
+    (bundle locked request) || { echo "expected a refused lock for $change" >&2; exit 1; }
+done <<'LOCKS'
+extra kernel key|{print} /^version = /{print "extra = \"x\""}
+extra toolchain key|{print} /^prelude = /{print "extra = \"x\""}
+missing kernel name|!/^name = /
+missing kernel version|!/^version = /
+missing kernel build|!/^build = "kernel-id"/
+missing kernel table|/^\[toolchain.kernel\]/{skip=4} skip-- <= 0
+missing prelude|!/^prelude = /
+missing rules|!/^ukehi_rules = /
+renamed kernel key|{sub(/^name = /,"label = "); print}
+renamed toolchain key|{sub(/^prelude = /,"other = "); print}
+repeated kernel key|{print} /^version = /
+repeated kernel table|{print} /^build = "kernel-id"/{print "[toolchain.kernel]"}
+repeated prelude|{print} /^prelude = /
+repeated rules|{print} /^ukehi_rules = /
+kernel as text|/^\[toolchain.kernel\]/{print "kernel = \"kernel-id\""; skip=4} skip-- <= 0
+kernel version as integer|{sub(/^version = "3"/,"version = 3"); print}
+kernel version as array|{sub(/^version = "3"/,"version = [\"3\"]"); print}
+kernel version as table|{sub(/^version = "3"/,"version = {}"); print}
+prelude as integer|{sub(/^prelude = .*/,"prelude = 2"); print}
+prelude as table|{sub(/^prelude = .*/,"prelude = {name = \"prelude-id\"}"); print}
+rules as text|{sub(/^ukehi_rules = 2/,"ukehi_rules = \"2\""); print}
+rules as decimal|{sub(/^ukehi_rules = 2/,"ukehi_rules = 2.0"); print}
+rules as boolean|{sub(/^ukehi_rules = 2/,"ukehi_rules = true"); print}
+changed kernel name|{sub(/^name = "makoto-linear"/,"name = \"other\""); print}
+changed kernel version|{sub(/^version = "3"/,"version = \"4\""); print}
+changed kernel build|{sub(/kernel-id/,"other"); print}
+changed prelude|{sub(/prelude-id/,"other"); print}
+changed proof library|{sub(/library-id/,"other"); print}
+changed profile|{sub(/makoto-linear\/3/,"makoto-linear/4"); print}
+changed rules|{sub(/^ukehi_rules = 2/,"ukehi_rules = 3"); print}
+negative rules|{sub(/^ukehi_rules = 2/,"ukehi_rules = -2"); print}
+LOCKS
 mv baseline Kamotsu.lock
 cp crypto.ofuda certificate
 for edit in '.assumptions=["unchecked"]' '.entry_points=["main::other"]' '.interfaces=[]' \
@@ -150,12 +186,33 @@ for edit in '.assumptions=["unchecked"]' '.entry_points=["main::other"]' '.inter
     verdict
     bundle 'invalid Windows review' request
 done
-for edit in '.toolchain.kernel="kernel-id"' '.toolchain.kernel.extra="x"' 'del(.toolchain.kernel.name)' \
-        '.toolchain.kernel={}' '.toolchain.kernel.version=3' 'del(.toolchain.kernel)' '.toolchain.ukehi_rules="2"' \
-        '.toolchain.ukehi_rules=true' '.toolchain.ukehi_rules=[2]' 'del(.toolchain.ukehi_rules)' '.toolchain.build={}'; do
-    jq -c "$edit" certificate >crypto.ofuda
+# The same changes in the Ofuda leave it without a matching lock.
+while IFS='|' read -r change program; do
+    jq -c "$program" certificate >crypto.ofuda
+    if cmp -s certificate crypto.ofuda; then echo "unchanged Ofuda for $change" >&2; exit 1; fi
     verdict
-    bundle locked request
+    (bundle locked request) || { echo "expected a refused Ofuda for $change" >&2; exit 1; }
+done <<'OFUDA'
+extra kernel key|.toolchain.kernel.extra="x"
+missing kernel key|del(.toolchain.kernel.name)
+missing kernel table|del(.toolchain.kernel)
+missing rules|del(.toolchain.ukehi_rules)
+empty kernel table|.toolchain.kernel={}
+kernel as text|.toolchain.kernel="kernel-id"
+kernel version as integer|.toolchain.kernel.version=3
+build as table|.toolchain.build={}
+rules as text|.toolchain.ukehi_rules="2"
+rules as boolean|.toolchain.ukehi_rules=true
+rules as array|.toolchain.ukehi_rules=[2]
+changed kernel build|.toolchain.kernel.build="other"
+changed kernel version|.toolchain.kernel.version="4"
+changed rules|.toolchain.ukehi_rules=3
+OFUDA
+for edit in 's/"version":"3"/&,"version":"3"/' 's/"ukehi_rules":2/&,"ukehi_rules":2/'; do
+    sed "$edit" certificate >crypto.ofuda
+    verdict
+    if cmp -s certificate crypto.ofuda; then exit 1; fi
+    bundle 'invalid Windows review' request
 done
 sed 's/"size":15/"size":15.0/' certificate >crypto.ofuda
 verdict
