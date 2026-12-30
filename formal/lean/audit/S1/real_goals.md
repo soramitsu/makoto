@@ -5149,6 +5149,23 @@ the next local turn can precede the worker without assuming
 fairness. The proof still requires safety in the resulting pools,
 including the worker wait.
 
+[The wait round](HostMixedShutdownRound.lean) reads the atomic
+counter and compares it with the admitted count. A low reading
+leads to the park request. A retry needs an actual notification
+or cancellation. [A sole parent](HostMixedShutdownSolo.lean) with
+a completed counter has exactly three forced scheduler steps to
+return zero from the poll. This [discharges the refusal](HostMixedShutdownRefused.lean)
+at limit one. [The first launch reduction](HostMixedShutdownLater.lean)
+applies after any finite retry prefix with the initial slot and
+time invariants.
+
+[Later forks](HostMixedPollingScheduled.lean) allow arbitrary
+finite delays by other tasks, including delays before a refusal
+increments the shared counter. The remaining premises include
+safety during those delays, a valid counter at each atomic
+operation and safety in the resulting pools. No wake or fairness
+assumption is implicit.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

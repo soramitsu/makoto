@@ -38209,6 +38209,7 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedPollingSendProbe HostMixedPollingCountProbe \
     HostMixedPollingRecurringProbe \
     HostMixedShutdownCloseProbe HostMixedShutdownDecodeProbe \
+    HostMixedShutdownRoundProbe \
     HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe \
     HostWorkerSharedFrameProbe HostWorkerSharedParserProbe; do
@@ -38373,6 +38374,15 @@ done
   reached the poll. Four short clocks and 16
   [source changes](../formal/lean/audit/S1/HostMixedShutdownDecodeProbe.lean)
   failed. Safety of the subsequent pools is still required.
+* [The shutdown round](../formal/lean/audit/S1/HostMixedShutdownRound.lean)
+  handles a real counter read and comparison. Ten rounds led to
+  four exits and six parks. Explicit notifications and cancellations
+  gave twelve retries. A lone parent with a completed counter has
+  [three forced steps](../formal/lean/audit/S1/HostMixedShutdownSolo.lean)
+  to return zero. This proves the first refusal safe at limit one.
+  [Further launches](../formal/lean/audit/S1/HostMixedPollingScheduled.lean)
+  retain safety during arbitrary worker delays, valid counter reads
+  and safety after each response as explicit proof obligations.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38412,8 +38422,8 @@ done
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 12,523 declarations and 3,142 named conclusions
-in 993 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 12,694 declarations and 3,193 named conclusions
+in 1,011 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
