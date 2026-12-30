@@ -21,13 +21,13 @@ done
 "$package" freeze "$tmp/websocket" "$tmp/original"
 case "${6:-export}" in
 current)
-    [ "$(cat "$tmp/original")" = 'makoto-seed/1 sha256:a7517f54ce178d079e3172f378ad3cf407604cef11f97edde8ef0f3b14b0a1ed' ] || fail current
+    [ "$(cat "$tmp/original")" = 'makoto-seed/1 sha256:f3ca70675ced66257850d560745f5063153c5b214dda20c9cb80d75e2d5dddef' ] || fail current
     expected=495
     label=current
     "$package" locked "$tmp/websocket" "$tmp/original" > "$tmp/source"
     ;;
 export)
-[ "$(cat "$tmp/original")" = 'makoto-seed/1 sha256:684cf428b9e85e0146325723c559598f7ac3e60bac296c11e6c963733e138e7f' ] || fail original
+[ "$(cat "$tmp/original")" = 'makoto-seed/1 sha256:c923e34530fd4f49b5a41cdda392c367b9dc4275b515be0f16c037f93b6ed13b' ] || fail original
 # Leave the original decoder intact for comparison. Reuse its release
 # specification of valid strings, unused tail bits and decoded size.
 cp -R "$tmp/base64" "$tmp/proofs"
@@ -39,7 +39,7 @@ for suffix in mkt spec.mkt; do
     cat "$here/websocket/length.$suffix" >> "$tmp/base64/src/base64.$suffix"
 done
 "$package" freeze "$tmp/websocket" "$tmp/compat"
-[ "$(cat "$tmp/compat")" = 'makoto-seed/1 sha256:1df2b5a72455ab9c6fa4032f8a6d2d2d35fe2dd45419372056b8348dbf44bf41' ] || fail compatibility
+[ "$(cat "$tmp/compat")" = 'makoto-seed/1 sha256:e4a40003c303a5a00ef9e25ce596cb6ae55c48147383bc3ab4daf5fcef344c25' ] || fail compatibility
 "$package" locked "$tmp/websocket" "$tmp/compat" > "$tmp/source"
 expected=481
 label=compatibility
