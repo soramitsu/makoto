@@ -32,8 +32,8 @@ checks the inner edge, the band and the exterior separately.
 examples/learn-radial/benchmark.sh --probes 48 \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
     --report "$out/radial.json"
-cargo run --release --locked -p makoto-learn --example radial -- \
-    --paths --models > "$out/prefixes.csv"
+sh selfhost/learn/radial/build.sh target/selfhost/makoto-seed "$out/panel" panel
+"$out/panel" --paths --models > "$out/prefixes.csv"
 ```
 
 The [benchmark](benchmark.sh) starts each fit from the original package.
@@ -61,13 +61,14 @@ for the degree and threshold limits and the meaning of the stop reason.
 
 ## Inspect the probes for hidden regions
 
-Use the example binary directly to keep the CSV histories separate from
-the build log. The original panel has 32 byte functions. The fresh panel
-adds 32 with different centers and cutoff spacing, plus four thin bands.
+The [panel program](../../selfhost/learn/radial/panel.mkt) is written in
+Makoto. It prints results to standard output and probe histories to standard
+error. The original panel has 32 byte functions. The fresh panel adds 32 with
+different centers and cutoff spacing, plus four thin bands. Without a panel
+option it also compares the earlier conic sampler on 32 by 32 grids.
 
 ```sh
-cargo build --release --locked -p makoto-learn --example radial
-study="$tools/examples/radial"
+study="$out/panel"
 "$study" --holdout --models --cap=68 --trace > "$out/panel.csv" 2> "$out/probes.csv"
 "$study" --fresh --models --cap=96 --trace > "$out/fresh.csv" 2> "$out/fresh-probes.csv"
 ```

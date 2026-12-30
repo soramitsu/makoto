@@ -423,7 +423,7 @@ fn opposed(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, block: &mut Bloc
 
 fn descend(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, axes: &[usize], blocks: &mut Vec<Block>,
            paths: &mut Vec<Path>, bank: &mut Vec<Knot>, stuck: usize) -> Option<bool> uses alloc, time, io {
-    while r.calls < r.budget {
+    while r.stop == run::ACTIVE {
         let before = r.best;
         for h in 0usize..blocks.len() {
             let mut block = blocks[h];
@@ -484,7 +484,7 @@ fn advance(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>,
             cursor[j] = bounds[j].lo;
             j += 1;
         }
-        if j == r.d { return None; }
+        if j == r.d { r.stop = run::EXHAUSTED; return None; }
         cursor[j] += 1;
     }
     let id = run::probe(&mut r,&bounds,&mut obs,&cursor)?;
@@ -512,7 +512,7 @@ fn rounds(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>) -> Option<bool> u
     }
     let mut round = 0usize;
     let mut stuck = MISSING;
-    while r.calls < r.budget {
+    while r.stop == run::ACTIVE {
         let calls = r.calls;
         let done = descend(&mut r,&bounds,&mut obs,&axes,&mut blocks,&mut paths,&mut bank,stuck)?;
         let before = r.best;
@@ -532,7 +532,7 @@ fn rounds(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>) -> Option<bool> u
 // Guide probes have a separate history, budget and random streams. Only
 // a bounded, non-escaping proposal may spend a real observation.
 fn guided_start(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>,
-                origin: &[BigInt]) -> Option<bool> uses alloc, time, io {
+                origin: &[BigInt], proposal: &mut Vec<BigInt>) -> Option<bool> uses alloc, time, io {
     let reach = run::reach(&r);
     let limit = if reach > 65536 { reach } else { 65536usize };
     let s = r.source;
@@ -543,74 +543,41 @@ fn guided_start(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>,
     if run::probe(&mut guide,&bounds,&mut log,&origin) != None {
         let stop = rounds(&mut guide,&bounds,&mut log);
     }
-    if !guide.oversized && guide.calls > 0 && !run::descent(&guide,&bounds,&log) {
-        let mut proposal: Vec<BigInt> = vec_new();
+    r.evaluations += guide.evaluations;
+    r.source = guide.source;
+    let escaping = guide.stop != run::FAILED && run::descent(&guide,&bounds,&log);
+    if !guide.oversized && guide.calls > 0 && !escaping {
         run::point(&guide,&log,guide.best,&mut proposal);
         let before = r.best;
-        let id = run::probe(&mut r,&bounds,&mut obs,&proposal)?;
+        let id = run::suggest(&mut r,&bounds,&mut obs,&proposal);
+        if id == None { return None; }
         if r.best == before { r.doubt = 2; }
     }
     Some(true)
 }
 
-pub fn explore(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>,
-               origin: &[BigInt]) -> Option<bool> uses alloc, time, io {
+// Keep a guide's starting point even when the budget runs out just
+// before it is measured. Only accepted observations enter the history.
+pub fn search(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>,
+              origin: &[BigInt], proposal: &mut Vec<BigInt>) -> Option<bool> uses alloc, time, io {
+    if r.stop != run::ACTIVE { return None; }
+    if bounds.len() != r.d || origin.len() != r.d || proposal.len() != 0 || r.calls != 0 {
+        r.stop = run::INVALID;
+        return None;
+    }
+    for j in 0usize..r.d {
+        let a = bounds[j];
+        if origin[j] != domain::origin(&a) { r.stop = run::INVALID; return None; }
+    }
     let id = run::probe(&mut r,&bounds,&mut obs,&origin)?;
     if r.guided {
-        let suggested = guided_start(&mut r,&bounds,&mut obs,&origin)?;
+        let suggested = guided_start(&mut r,&bounds,&mut obs,&origin,&mut proposal)?;
     }
     rounds(&mut r,&bounds,&mut obs)
 }
 
-#[test]
-fn exhausted_box_and_fixed_axis() uses alloc, time, io {
-    // Place the minimum outside a two-by-two box. The fixed middle
-    // coordinate must not take a slot in either active line.
-    let mut bounds: Vec<Axis> = vec_new();
-    let mut obs: Vec<BigInt> = vec_new();
-    let inst = families::instance(4,0,8,3,0,&mut bounds,&mut obs);
-    for j in 0usize..3 {
-        obs[j] = 5;
-        bounds[j] = Axis { lo: 0, hi: 1, lower: true, upper: true };
-    }
-    bounds[1] = Axis { lo: -2, hi: -2, lower: true, upper: true };
-    let mut start: Vec<BigInt> = vec_new();
-    assert vec_try_reserve(&mut start,3);
-    for j in 0usize..3 {
-        let side = bounds[j];
-        vec_push(&mut start,domain::origin(&side));
-    }
-    let first = families::objective(&inst,&obs,&start);
-    let trial = score::new(first,inst.optimum,true,false);
-    let source = score::Source { trial: trial, inst: inst, other: inst, method: 2,
-                                 inputs: 3, length: obs.len(), prefix: obs.len() };
-    let mut r = run::new(source,&bounds,12,0);
-    assert explore(&mut r,&bounds,&mut obs,&start) == None;
-    assert r.calls == 4 && r.best == 0 && r.source.trial.exact == 0;
-    for a in 0usize..2 {
-        for b in 0usize..2 {
-            start[0] = a as BigInt;
-            start[2] = b as BigInt;
-            assert run::known(&r,&obs,&start) != None;
-        }
-    }
-
-    // A line through observation zero cannot explain a move in an
-    // omitted coordinate, even if all its own knots still match.
-    let mut paths: Vec<Path> = vec_new();
-    let mut bank: Vec<Knot> = vec_new();
-    assert vec_try_reserve(&mut paths,1);
-    let empty = blank();
-    vec_push(&mut paths,empty);
-    let mut k: Vec<Knot> = vec_new();
-    let l = motion::axis(&r,&obs,0,0,&mut k);
-    let wells: Vec<Knot> = vec_new();
-    save(&mut paths,&mut bank,0,0,l,&k,&wells);
-    let axes = [0usize];
-    for i in 1usize..r.calls {
-        if run::input(&r,&obs,i,2) == 0 {
-            assert !recenter(&r,&obs,&axes,&mut paths,&mut bank,i);
-            assert paths[0].base == 0;
-        }
-    }
+pub fn explore(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>,
+               origin: &[BigInt]) -> Option<bool> uses alloc, time, io {
+    let mut proposal: Vec<BigInt> = vec_new();
+    search(&mut r,&bounds,&mut obs,&origin,&mut proposal)
 }

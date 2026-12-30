@@ -1,38 +1,37 @@
 # Find a low-cost input
 
-Give `kamotsu learn --minimize` a checked function, a budget and optionally
-an acceptable output. It queries the function, updates a model after each
-measurement and returns the best input it actually tested. It leaves the
-source and lock alone. Use [source synthesis](../../docs/learn.md) if you
-want to replace a function body.
+The [self-hosted search](search.sh) calls seven Makoto functions from
+this checkout. Give it a budget and an optional cost ceiling. It returns
+the best input it measured and leaves the source and package lock alone.
+Run the commands from the repository root with a C11 compiler and a
+[bootstrapped seed](../../selfhost/README.md) in `target/selfhost` or
+at `$MAKOTO_SEED`. The [package command](#search-a-checked-package)
+also supports other objectives and guides.
 
 ## Try the two calibration problems
 
-From the repository root, build the driver and search the entire unsigned
-128-bit range. The [implementation](src/calibration.mkt) measures distance
-to a [fixed-point setpoint](src/calibration.spec.mkt).
+Search the entire unsigned 128-bit range. The [implementation](src/calibration.mkt)
+measures distance to a [fixed-point setpoint](src/calibration.spec.mkt).
 
 ```sh
-cargo build --release --locked -p kamotsu
-k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
-"$k" --package examples/learn-minimize learn --item calibration::level \
-    --minimize --probes 16 --at-most 0
+sh examples/learn-minimize/search.sh --item calibration::level \
+    --probes 16 --at-most 0
 ```
 
-The first three calls test the midpoint and both extremes. Their costs
-suggest a change in slope at `245003304183075693693629717350873112248`.
-The fourth call tests that exact setting and returns zero. The search
-uses only observed costs. It has no access to the location of the setpoint
-through the model.
+The first calls measure 2¹²⁷ and its immediate predecessor. The third
+tests `245003304183075693693629717350873112248` and returns zero. The
+search uses only observed costs. The self-hosted example uses the
+arbitrary-precision solver for all seven functions. The legacy package
+command uses a separate fixed-width solver that takes four calls here.
 
 The second example accepts a signed pair. Try allowing 100 steps of
 remaining travel, then hold the horizontal position fixed and allow 301.
 
 ```sh
-"$k" --package examples/learn-minimize learn --item calibration::alignment \
-    --minimize --probes 16 --at-most 100
-"$k" --package examples/learn-minimize learn --item calibration::alignment \
-    --minimize --bounds '[[-7000,-7000],[12000,15000]]' --at-most 301
+sh examples/learn-minimize/search.sh --item calibration::alignment \
+    --probes 16 --at-most 100
+sh examples/learn-minimize/search.sh --item calibration::alignment \
+    --bounds '[[-7000,-7000],[12000,15000]]' --at-most 301
 ```
 
 The first run finds `[-7301,12803]` with cost 0. The second finds
@@ -47,45 +46,99 @@ use a setpoint just above 2²⁰⁰. Try an unsigned distance with no upper
 bound and a signed loss whose minimum exceeds `u128::MAX`.
 
 ```sh
-"$k" --package examples/learn-bigint learn --item cost::distance \
-    --minimize --bounds '[["340282366920938463463374607431768211456",null]]' --at-most 0
-"$k" --package examples/learn-bigint learn --item cost::loss \
-    --minimize --probes 32 --at-most 340282366920938463463374607431768211463
+sh examples/learn-minimize/search.sh --item cost::distance \
+    --bounds '[["340282366920938463463374607431768211456",null]]' --at-most 0
+sh examples/learn-minimize/search.sh --item cost::loss \
+    --probes 32 --at-most 340282366920938463463374607431768211463
 ```
 
 Quote large coordinates in `--bounds` or an `--inputs` file. Pass
 `--at-most` as a plain decimal integer. The comparison is exact.
-When any coordinate or the result uses a big integer, a `null` endpoint
-defaults to that side of the coordinate's type range. Omitting
+A `null` endpoint defaults to that side of the coordinate's type range. Omitting
 `--bounds` uses both defaults. The search expands into open ranges
 heuristically and can miss the global minimum. Use `--inputs` instead
 to limit queries to known candidates.
 
-Here a search that finds no threshold to stop at also reports when the cost
-was still falling at the farthest inputs it measured. Such a cost may have
-no minimum at all.
+The search prints one JSON object. Check `best.input`, `best.value` and
+`stop`. A numeric pool also reports `best.index` in the original array.
+Each entry in `spans` is a maximum minus a minimum, or `null` for an
+open side. If the search misses a requested ceiling, it still returns
+the best measurement, sets `target_met` to false and exits with status 1.
+
+## Search records and arrays
+
+Give one coordinate per scalar, in parameter, field and array index
+order. The [layout tool](../../selfhost/learn/big/layout.mkt) reads the
+function declarations at build time and generates the Makoto calls.
+
+| Item | Declared argument | Coordinates |
+| --- | --- | --- |
+| [`meter::score`](../learn-general/src/meter.mkt) | `Pixel` | Red, green |
+| [`pixels::opaque`](../metal-map/src/pixels.mkt) | `&[u8; 3]` | Red, green, blue |
+| [`codec::decode`](../codec/src/codec.mkt) | `[u8; 2]` | Low byte, high byte |
+
+Try three candidate pixels or pin both bytes of a little-endian word.
+
+```sh
+rows=$(mktemp)
+printf '%s\n' '[[0,1],[1,0],[255,255]]' > "$rows"
+sh examples/learn-minimize/search.sh --item meter::score --inputs "$rows"
+sh examples/learn-minimize/search.sh --item codec::decode --bounds '[[52,52],[18,18]]'
+```
+
+The first command selects row 1 with a cost of 10. The second measures
+4,660, the value of `0x1234`. A checkpoint keeps the parameter type
+alongside the flattened inputs. The two-byte array and the two-field
+record have distinct identities even though both use two byte coordinates.
+
+## Search byte sequences
+
+For [`samples::energy`](../learn-shapes/src/samples.mkt), supply at least
+two byte arrays with `--inputs`. Each array can hold up to 4,096 bytes.
+The search ranks rows by seven features and measures the original bytes.
+
+```sh
+rows=$(mktemp)
+printf '%s\n' '[[255,230],[0],[1,1,1]]' > "$rows"
+sh examples/learn-minimize/search.sh --item samples::energy --inputs "$rows"
+```
+
+Row 1 wins with a cost of 2. Use `best.index` to look up the original
+array. For this item `best.input` is `null`. Keep the rows in the same
+order when resuming, including duplicates.
 
 ## Continue a search later
 
-Keep the measurements in a file, look at them and add 8 more calls. No
-saved input is measured again except the best one, which confirms that the
-file matches the function.
+The default item is `cost::loss`. Keep its measurements in a file,
+inspect them and add eight calls. Only the best retained input is measured
+again. A changed result stops the search. To continue a different item,
+repeat `--item`. For a candidate pool, repeat `--inputs FILE` as well.
+Add `--json` to the [inspection command](inspect.sh) for JSON output.
 
 ```sh
 run="$(mktemp -d)/run.json"
-"$k" --package examples/learn-minimize learn --item calibration::alignment \
-    --minimize --probes 4 --save "$run"
-"$k" learn --inspect "$run"
-"$k" --package examples/learn-minimize learn --item calibration::alignment \
-    --minimize --probes 8 --resume "$run" --save "$run"
+sh examples/learn-minimize/search.sh --probes 4 --save "$run"
+sh examples/learn-minimize/inspect.sh "$run"
+sh examples/learn-minimize/search.sh --probes 8 --resume "$run" --save "$run"
 ```
 
-For an expensive function, `--guide MODULE::FN` can also name a cheap
+Resume each file with the runner that created it. This example records
+a digest of the objective source and its companions. Kamotsu uses the
+checked model identity. The inspector reads both formats.
+
+## Search a checked package
+
+Use an installed legacy Kamotsu executable for a checked function in a
+package. The linked examples above do not perform package proof
+or release checks. Use [source synthesis](../../docs/learn.md) if you
+want to replace a function body.
+
+In Kamotsu, `--guide MODULE::FN` can also name a cheap
 approximation with the same parameters. It proposes inputs. The result still
 comes from the original function. See [the details of both
 options](../../docs/learn-minimize.md#save-inspect-and-resume-a-search).
 
-## Choose a domain
+### Choose a domain
 
 The objective must be a total, pure Makoto function with no preconditions,
 at least one parameter and one executable integer result. It can be private.
@@ -120,6 +173,7 @@ before making any queries. Different structures can share one feature
 vector, so the search keeps their original indices separate.
 
 ```sh
+k=$(command -v kamotsu)
 data="$(mktemp)"
 printf '%s\n' '[[250,255],[0],[1,1,1,1]]' > "$data"
 "$k" --package examples/learn-shapes learn --item samples::energy \
@@ -128,7 +182,7 @@ printf '%s\n' '[[250,255],[0],[1,1,1,1]]' > "$data"
 
 This selects row 1, the sequence `[0]`, with measured cost 2.
 
-## Read the result
+### Read the package result
 
 * `--probes N` sets a maximum of 1–1,024 objective evaluations, default
   64. Package loading, proof replay and checking specification examples
@@ -152,9 +206,10 @@ This selects row 1, the sequence `[0]`, with measured cost 2.
   `--selection` and `--out`. Use `--expect-review DIGEST` to pin the
   reviewed package interface.
 
-For machine-readable output, select the `learn` record from the JSON lines.
+For machine-readable package output, select the `learn` record from the JSON lines.
 
 ```sh
+k=$(command -v kamotsu)
 "$k" --message-format json --package examples/learn-minimize learn \
     --item calibration::level --minimize --at-most 0
 ```

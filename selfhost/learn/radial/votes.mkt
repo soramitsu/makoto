@@ -1,0 +1,119 @@
+// Let candidate coordinates vote on the class of an unmeasured point. A
+// score inside an unsettled gap splits its vote between both neighbors.
+use rings::COUNT;
+use rings::FIRST;
+use rings::HIGH;
+use rings::LOW;
+use rings::MAX_CUTS;
+use rings::NEXT;
+use rings::STRIDE;
+use rings::place;
+
+pub const MASS: u64 = 1048576;
+
+// The binary64 quotient a/b scaled by MASS and truncated, for 0 < a < b
+// below 2^50. The rounded quotient can reach the next integer when the
+// exact one falls short by at most half a unit in its last place.
+fn share(a: u64, b: u64) -> u64 {
+    let high = a * 1024;
+    let low = (high % b) * 1024;
+    let whole = high / b * 1024 + low / b;
+    let short = b - low % b;
+    if whole == 0 { return 1; }
+    if short <= b >> 34 {
+        let mut bits = 53u32;
+        let mut top = whole;
+        while top > 1 {
+            top = top >> 1;
+            bits = bits - 1;
+        }
+        if short <= b >> bits { return if whole + 1 < MASS { whole + 1 } else { MASS - 1 }; }
+    }
+    whole
+}
+
+pub fn vote(pow: &[u64], bank: &[u64], base: usize, x: usize, y: usize, votes: &mut [u64]) {
+    let z = place(&pow, &bank, base, x, y);
+    let mut class = bank[base + FIRST] as usize;
+    for i in 0usize..bank[base + COUNT] as usize {
+        let lo = bank[base + LOW + i];
+        if z <= lo {
+            votes[class] += MASS;
+            return;
+        }
+        let hi = bank[base + HIGH + i];
+        let next = bank[base + NEXT + i] as usize;
+        if z < hi {
+            let right = share(z - lo, hi - lo);
+            votes[class] += MASS - right;
+            votes[next] += right;
+            return;
+        }
+        class = next;
+    }
+    votes[class] += MASS;
+}
+
+// Zero when all profiles in the bank predict the same class.
+pub fn dispute(pow: &[u64], bank: &[u64], count: usize, x: usize, y: usize) -> u64 {
+    let mut votes = [0u64; 7];
+    for i in 0usize..count { vote(&pow, &bank, i * STRIDE, x, y, &mut votes); }
+    let total = MASS * (count as u64);
+    let mut agreed = 0u64;
+    for i in 0usize..MAX_CUTS + 1 { agreed += votes[i] * votes[i]; }
+    total * total - agreed
+}
+
+#[test]
+fn shares_match_the_rounded_quotient() {
+    let scale = real::f(1048576);
+    let mut state = 5u64;
+    for n in 0usize..20000 {
+        state = state *% 6364136223846793005 +% 1;
+        // Cover narrow gaps and the widest sixth-power ones.
+        let b = 2 + (state >> 14) % (4u64 << ((n % 48) as u32));
+        state = state *% 6364136223846793005 +% 1;
+        let a = 1 + (state >> 14) % (b - 1);
+        let quotient = real::div(std::binary64::from_u64(a), std::binary64::from_u64(b));
+        let mut want = real::trunc(real::mul(quotient, scale)) as u64;
+        if want == 0 { want = 1; }
+        if want == MASS { want = MASS - 1; }
+        assert share(a, b) == want;
+    }
+}
+
+#[test]
+fn a_nearly_whole_share_rounds_up() {
+    // The exact shares fall short of these integers by one part in b.
+    assert share(308312158397060, 461168395530741) == 701021;
+    assert share(121657356442774, 176264443247557) == 723725;
+    assert share(294920482074863, 406589304592547) == 760587;
+    // A power of two divides exactly, so nothing is rounded.
+    let b = 0x2000000000000u64;
+    assert share(b / 2 - 1, b) == MASS / 2 - 1;
+    assert share(b - 1, b) == MASS - 1;
+    assert share(1, b) == 1;
+}
+
+#[test]
+fn votes_split_only_inside_a_gap() uses alloc {
+    let pow = rings::powers();
+    let mut bank = rings::numbers(2 * STRIDE);
+    // One change between squared radii 4 and 16 around (8, 8).
+    bank[rings::CENTER_X] = 8;
+    bank[rings::CENTER_Y] = 8;
+    bank[COUNT] = 1;
+    bank[LOW] = 4;
+    bank[HIGH] = 16;
+    bank[NEXT] = 1;
+    for x in 8usize..13 {
+        let mut votes = [0u64; 7];
+        vote(&pow, &bank, 0, x, 8, &mut votes);
+        assert votes[0] + votes[1] == MASS;
+        assert (votes[0] == MASS) == (x <= 10) && (votes[1] == MASS) == (x == 12);
+        assert (dispute(&pow, &bank, 1, x, 8) == 0) == (x != 11);
+    }
+    let mut votes = [0u64; 7];
+    vote(&pow, &bank, 0, 11, 8, &mut votes);
+    assert votes[1] == 5 * MASS / 12;
+}

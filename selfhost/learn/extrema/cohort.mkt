@@ -1,0 +1,291 @@
+// Load whole recordings, one per row of a CSV file. Each row starts with a
+// unique label and holds more than 512 finite measurements in source order.
+use std::float_parse::parse;
+
+pub const KEPLER: usize = 0;
+pub const EEG: usize = 1;
+pub const PARKFIELD: usize = 2;
+pub const USGS: usize = 3;
+pub const GEONET: usize = 4;
+const LARGEST: usize = 16777216;
+const SHORTEST: usize = 512;
+
+// Recording r covers starts[r]..starts[r+1] of values and ranks. Its label
+// covers ends[r]..ends[r+1] of names. Ranks are dense within a recording,
+// so comparing them gives the same answers as comparing measurements.
+pub struct Cohort {
+    pub count: usize,
+    pub names: Vec<u8>,
+    pub ends: Vec<usize>,
+    pub starts: Vec<usize>,
+    pub values: Vec<u64>,
+    pub ranks: Vec<u64>,
+}
+
+pub fn expected(source: usize) -> usize {
+    if source == KEPLER { 16 } else if source == EEG { 20 } else if source == PARKFIELD { 17 }
+    else if source == USGS { 41 } else { 36 }
+}
+
+// Earthquake labels hold the event, the station and the sample rate.
+fn columns(source: usize) -> usize { if source >= USGS { 3 } else { 1 } }
+
+fn put(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    assert vec_try_reserve(&mut out, text.len());
+    for i in 0usize..text.len() { vec_push(&mut out, text[i]); }
+}
+
+// No recordings if the file is missing or any field is unexpected.
+pub fn load(root: &[u8], source: usize) -> Cohort uses alloc, fs {
+    let mut path: Vec<u8> = vec_new();
+    put(&mut path, &root);
+    if source == KEPLER { put(&mut path, b"/astronomy/cohort/series.csv"); }
+    else if source == EEG { put(&mut path, b"/neuroscience/cohort/series.csv"); }
+    else if source == PARKFIELD { put(&mut path, b"/seismology/cohort/series.csv"); }
+    else if source == USGS { put(&mut path, b"/seismology/events/series.csv"); }
+    else { put(&mut path, b"/seismology/geonet/series.csv"); }
+    let data = match std::fs::read(&path, LARGEST) {
+        Ok(bytes) => bytes,
+        Err(_) => { return read(b"", 1, 1); },
+    };
+    read(&data, expected(source), columns(source))
+}
+
+fn same(data: &[u8], a: usize, b: usize, n: usize) -> bool {
+    for i in 0usize..n { if data[a + i] != data[b + i] { return false; } }
+    true
+}
+
+// Finish the recording that starts at from. Its label ends the name list.
+fn complete(names: &[u8], ends: &[usize], from: usize, total: usize) -> bool {
+    let last = ends.len() - 2;
+    let start = ends[last];
+    let size = ends[last + 1] - start;
+    if size == 0 || total - from <= SHORTEST { return false; }
+    for r in 0usize..last {
+        if ends[r + 1] - ends[r] == size && same(&names, ends[r], start, size) { return false; }
+    }
+    true
+}
+
+// The first `columns` fields of a row make up its label.
+pub fn read(data: &[u8], count: usize, columns: usize) -> Cohort uses alloc {
+    let mut names: Vec<u8> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    let mut starts: Vec<usize> = vec_new();
+    let mut values: Vec<u64> = vec_new();
+    let mut good = data.len() > 0;
+    let mut commas = 0usize;
+    for i in 0usize..data.len() { if data[i] == 44 { commas += 1; } }
+    assert vec_try_reserve(&mut ends, count + 1) && vec_try_reserve(&mut starts, count + 1);
+    assert vec_try_reserve(&mut values, commas);
+    vec_push(&mut ends, 0usize);
+    vec_push(&mut starts, 0usize);
+    let mut found = 0usize;
+    let mut start = 0usize;
+    let mut label = 0usize;
+    let mut column = 0usize;
+    while good && start < data.len() {
+        let mut end = start;
+        while end < data.len() && data[end] != 44 && data[end] != 10 { end += 1; }
+        let ended = end == data.len() || data[end] == 10;
+        if column < columns {
+            if ended || end == start || found == count { good = false; }
+            if column == 0 { label = start; }
+            column += 1;
+            if good && column == columns {
+                put(&mut names, &data[label..end]);
+                vec_push(&mut ends, names.len());
+            }
+        } else {
+            match parse(&data[start..end]) {
+                Some(bits) => { vec_push(&mut values, bits); },
+                None => { good = false; },
+            }
+            if good && ended {
+                good = complete(&names, &ends, starts[found], values.len());
+                vec_push(&mut starts, values.len());
+                found += 1;
+                column = 0;
+            }
+        }
+        // A comma promises another field.
+        if !ended && end + 1 == data.len() { good = false; }
+        start = end + 1;
+    }
+    let kept = if good && found == count { count } else { 0 };
+    let mut ranks: Vec<u64> = vec_new();
+    if kept > 0 {
+        assert vec_try_reserve(&mut ranks, values.len());
+        for r in 0usize..count {
+            let row = recorded::ranks(&values[starts[r]..starts[r + 1]]);
+            for i in 0usize..row.len() { vec_push(&mut ranks, row[i]); }
+        }
+    }
+    Cohort { count: kept, names: names, ends: ends, starts: starts, values: values, ranks: ranks }
+}
+
+// The end of recording r's event within names.
+pub fn event(c: &Cohort, r: usize) -> usize {
+    let mut at = c.ends[r];
+    while at < c.ends[r + 1] && c.names[at] != 44 { at += 1; }
+    at
+}
+
+// Compare the events of two recordings as text.
+fn order(a: &Cohort, r: usize, b: &Cohort, s: usize) -> u64 {
+    let left = event(&a, r);
+    let right = event(&b, s);
+    let mut i = a.ends[r];
+    let mut j = b.ends[s];
+    while i < left && j < right {
+        if a.names[i] != b.names[j] { return if a.names[i] < b.names[j] { 0 } else { 2 }; }
+        i += 1;
+        j += 1;
+    }
+    if i == left && j == right { 1 } else if i == left { 0 } else { 2 }
+}
+
+// The first recording of each event and the end of the last, or nothing if
+// the events are out of order, repeat a station or hold a negative reading.
+pub fn events(c: &Cohort) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut good = c.count > 0;
+    for i in 0usize..c.values.len() { if real::lt(c.values[i], 0) { good = false; } }
+    for r in 0usize..c.count {
+        let turn = if r == 0 { 0u64 } else { order(&c, r - 1, &c, r) };
+        if turn == 2 || rate(&c, r) == 0 { good = false; }
+        if turn == 0 {
+            assert vec_try_reserve(&mut out, 1);
+            vec_push(&mut out, r);
+        } else {
+            for s in out[out.len() - 1]..r { if station(&c, s, r) { good = false; } }
+        }
+    }
+    assert vec_try_reserve(&mut out, 1);
+    vec_push(&mut out, c.count);
+    if good { return out; }
+    let none: Vec<usize> = vec_new();
+    none
+}
+
+// Whether two recordings of one event come from the same station.
+fn station(c: &Cohort, a: usize, b: usize) -> bool {
+    let mut i = event(&c, a) + 1;
+    let mut j = event(&c, b) + 1;
+    while c.names[i] == c.names[j] && c.names[i] != 44 {
+        i += 1;
+        j += 1;
+    }
+    c.names[i] == 44 && c.names[j] == 44
+}
+
+// Samples per second, or zero if the label does not end with a whole number.
+pub fn rate(c: &Cohort, r: usize) -> usize {
+    let mut at = event(&c, r) + 1;
+    while at < c.ends[r + 1] && c.names[at] != 44 { at += 1; }
+    if at + 1 >= c.ends[r + 1] || c.ends[r + 1] - at > 6 { return 0; }
+    let mut n = 0usize;
+    for i in at + 1..c.ends[r + 1] {
+        if c.names[i] < 48 || c.names[i] > 57 { return 0; }
+        n = 10 * n + (c.names[i] - 48) as usize;
+    }
+    n
+}
+
+pub fn shared(a: &Cohort, b: &Cohort) -> bool {
+    for r in 0usize..a.count { for s in 0usize..b.count { if order(&a, r, &b, s) == 1 { return true; } } }
+    false
+}
+
+fn sample(rows: usize, width: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for r in 0usize..rows {
+        put(&mut out, b"A");
+        assert vec_try_reserve(&mut out, 1);
+        vec_push(&mut out, 65 + r as u8);
+        for i in 0usize..width {
+            if i % 3 == 0 { put(&mut out, b",-2.5"); } else { put(&mut out, b",10.0"); }
+        }
+        put(&mut out, b"\n");
+    }
+    out
+}
+
+#[test]
+fn rows_keep_their_order_and_ranks() uses alloc {
+    let text = sample(3, 513);
+    let c = read(&text, 3, 1);
+    assert c.count == 3 && c.values.len() == 1539 && c.starts[2] == 1026 && c.ends[3] == 6;
+    assert c.names[2] == 65 && c.names[3] == 66;
+    assert c.values[513] == real::neg(real::frac(5, 2)) && c.values[514] == real::f(10);
+    assert c.ranks[513] == 1 && c.ranks[514] == 2 && c.ranks.len() == 1539;
+    // The last newline is optional.
+    let open = read(&text[0..text.len() - 1], 3, 1);
+    assert open.count == 3;
+}
+
+#[test]
+fn unexpected_rows_are_refused() uses alloc {
+    let text = sample(3, 513);
+    let short = sample(3, 512);
+    let few = read(&text, 4, 1);
+    let many = read(&text, 2, 1);
+    let brief = read(&short, 3, 1);
+    let cut = read(&text[0..text.len() - 5], 3, 1);
+    let shifted = read(&text[2..text.len()], 3, 1);
+    assert few.count == 0 && many.count == 0 && brief.count == 0;
+    assert cut.count == 0 && shifted.count == 0;
+    let mut twice = sample(3, 513);
+    for i in 0usize..twice.len() { if twice[i] == 67 { twice[i] = 65; } }
+    let repeated = read(&twice, 3, 1);
+    assert repeated.count == 0;
+    let mut odd = sample(3, 513);
+    odd[4] = 120;
+    let word = read(&odd, 3, 1);
+    assert word.count == 0;
+}
+
+fn quake(labels: &[u8], low: bool) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut start = 0usize;
+    for i in 0usize..labels.len() {
+        if labels[i] == 59 {
+            put(&mut out, &labels[start..i]);
+            for j in 0usize..513 {
+                if low && j == 7 { put(&mut out, b",-1"); } else { put(&mut out, b",1.5"); }
+            }
+            put(&mut out, b"\n");
+            start = i + 1;
+        }
+    }
+    out
+}
+
+fn grouped(labels: &[u8], low: bool) -> usize uses alloc {
+    let text = quake(&labels, low);
+    let c = read(&text, 4, 3);
+    if c.count == 0 { return 9; }
+    let first = events(&c);
+    first.len()
+}
+
+#[test]
+fn events_group_their_stations() uses alloc {
+    let text = quake(b"a1,X,50;a1,Y,50;a10,X,200;b,X,200;", false);
+    let c = read(&text, 4, 3);
+    let first = events(&c);
+    assert first.len() == 4 && first[0] == 0 && first[1] == 2 && first[2] == 3 && first[3] == 4;
+    assert rate(&c, 1) == 50 && rate(&c, 2) == 200 && event(&c, 2) == c.ends[2] + 3;
+    let other = quake(b"c,X,50;d,Y,50;", false);
+    let d = read(&other, 2, 3);
+    assert shared(&c, &c) && !shared(&c, &d);
+    // Out of order, a repeated station, bad rates and a negative reading.
+    assert grouped(b"a1,X,50;b,Y,50;a10,X,200;c,X,200;", false) == 0;
+    assert grouped(b"a1,X,50;a1,X,60;a10,X,200;b,X,200;", false) == 0;
+    assert grouped(b"a1,X,0;a1,Y,50;a10,X,200;b,X,200;", false) == 0;
+    assert grouped(b"a1,X,5x;a1,Y,50;a10,X,200;b,X,200;", false) == 0;
+    assert grouped(b"a1,X,50;a1,Y,50;a10,X,200;b,X,200;", true) == 0;
+    // An empty field cannot be a label.
+    assert grouped(b"a1,,50;a1,Y,50;a10,X,200;b,X,200;", false) == 9;
+}

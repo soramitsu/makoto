@@ -1,0 +1,175 @@
+// The caller has checked the saved schema, domain and every measurement.
+// Keep all decimal strings intact, including values wider than a machine word.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::string;
+use std::json_value::array_offsets;
+
+// Display controls in untrusted labels and filenames as visible escapes.
+// Encoded JSON retains the original value.
+pub fn visible(out: &mut Writer, value: &[u8]) -> Option<()> uses alloc {
+    for i in 0usize..value.len() {
+        if value[i] >= 32 && value[i] < 127 { continue; }
+        let codes = std::utf8::scalars(&value)?;
+        for j in 0usize..codes.len() {
+            let n = codes[j];
+            if n < 32 || (n >= 127 && n <= 159) || n == 0x061c
+                || n == 0x200e || n == 0x200f || (n >= 0x2028 && n <= 0x202e)
+                || (n >= 0x2066 && n <= 0x2069) {
+                let quoted = std::json_string::encode_ascii(&value)?;
+                put(&mut out,&quoted[1..quoted.len()-1]);
+                return Some(());
+            }
+        }
+        break;
+    }
+    put(&mut out, &value);
+    Some(())
+}
+
+fn text(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let value = string(&doc, pos)?;
+    visible(&mut out,&value)
+}
+
+fn joined(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let items = array_offsets(&doc, pos)?;
+    for i in 0usize..items.len() {
+        if i > 0 { put(&mut out, b", "); }
+        text(&mut out, &doc, items[i])?;
+    }
+    Some(())
+}
+
+fn place(out: &mut Writer, doc: &[u8], row: &Index) -> Option<()> uses alloc {
+    let id = get(&row, b"index");
+    match id {
+        Some(i) => {
+            put(&mut out, b"input row ");
+            put_json(&mut out, &doc, i)?;
+        },
+        None => {},
+    }
+    match get(&row, b"input") {
+        Some(p) => {
+            if id != None { put(&mut out, b" "); }
+            put(&mut out, b"[");
+            joined(&mut out, &doc, p)?;
+            put(&mut out, b"]");
+        },
+        None => { if id == None { return None; } },
+    }
+    Some(())
+}
+
+fn table(out: &mut Writer, doc: &[u8], rows: &[usize], best: usize,
+         outside: bool) -> Option<()> uses alloc {
+    for i in 0usize..rows.len() {
+        let row = index(&doc, rows[i])?;
+        if outside { put(&mut out, b"outside "); }
+        else {
+            if i == best { put(&mut out, b"*"); } else { put(&mut out, b" "); }
+            let mut width = 10000usize;
+            while width > i+1
+                decreases width
+            {
+                put(&mut out, b" ");
+                width /= 10;
+            }
+            number(&mut out, (i+1) as u64);
+            put(&mut out, b"  ");
+        }
+        place(&mut out, &doc, &row)?;
+        put(&mut out, b" -> ");
+        let value = get(&row, b"value")?;
+        text(&mut out, &doc, value)?;
+        put(&mut out, b"\n");
+    }
+    Some(())
+}
+
+fn human(doc: &[u8], root: &Index, rows: &[usize], best: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let item = get(&root, b"item")?;
+    let types = get(&root, b"input_types")?;
+    let result_type = get(&root, b"output_type")?;
+    let other = get(&root, b"outside_domain")?;
+    text(&mut out, &doc, item)?;
+    put(&mut out, b"(");
+    joined(&mut out, &doc, types)?;
+    put(&mut out, b") -> ");
+    text(&mut out, &doc, result_type)?;
+    put(&mut out, b"\n");
+    let outside = array_offsets(&doc, other)?;
+    table(&mut out, &doc, &rows, best, false)?;
+    table(&mut out, &doc, &outside, best, true)?;
+    if best == usize::MAX {
+        put(&mut out, b"No measurements in the domain.\n");
+    } else {
+        let row = index(&doc, rows[best])?;
+        put(&mut out, b"Best measured output ");
+        let value = get(&row, b"value")?;
+        text(&mut out, &doc, value)?;
+        put(&mut out, b" at ");
+        place(&mut out, &doc, &row)?;
+        put(&mut out, b", evaluation ");
+        number(&mut out, (best+1) as u64);
+        put(&mut out, b" of ");
+        number(&mut out, rows.len() as u64);
+        put(&mut out, b".\n");
+    }
+    finish(out)
+}
+
+// Add the report fields to the validated trace before sorting. The
+// original observation array has no evaluation field. Only best has it.
+fn report(doc: &[u8], root: &Index, rows: &[usize], best: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"{\"best\":");
+    if best == usize::MAX { put(&mut out, b"null"); }
+    else {
+        let p = rows[best];
+        let limit = std::json::end(&doc, p);
+        if p >= doc.len() || doc[p] != 123 || limit <= p+1 || limit > doc.len() { return None; }
+        put(&mut out, b"{\"evaluation\":");
+        number(&mut out, best as u64);
+        put(&mut out, b",");
+        put(&mut out, &doc[p+1..limit]);
+    }
+    put(&mut out, b",\"evaluations\":");
+    number(&mut out, rows.len() as u64);
+    if get(&root, b"guide") == None { put(&mut out, b",\"guide\":null"); }
+    put(&mut out, b",");
+    put(&mut out, &doc[1..doc.len()]);
+    let raw = finish(out)?;
+    std::json_order::sorted_utf8(&raw)
+}
+
+fn output(doc: &[u8], best: usize, json: bool) -> Option<Vec<u8>> uses alloc {
+    let root = index(&doc, 0)?;
+    let list = get(&root, b"observations")?;
+    let rows = array_offsets(&doc, list)?;
+    if best == usize::MAX {
+        if rows.len() != 0 { return None; }
+    } else if best >= rows.len() { return None; }
+    if json { return report(&doc, &root, &rows, best); }
+    human(&doc, &root, &rows, best)
+}
+
+pub fn render(doc: &[u8], best: usize, json: bool) -> bool uses alloc, io {
+    let bytes = match output(&doc, best, json) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    if json { print_bytes(b"{\"kind\":\"learn\",\"report\":"); }
+    print_bytes(&bytes);
+    if json { print_bytes(b",\"schema\":\"makoto.kamotsu.message.v0\"}\n"); }
+    true
+}

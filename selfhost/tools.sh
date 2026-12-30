@@ -144,7 +144,9 @@ elif [ "$#" != 3 ]; then
 fi
 
 host_build() {
-    "${CC:-cc}" -std=c11 -Werror=return-type -O2 "$1" -o "$2"
+    # Match source-release.sh on linkers that retain the C input basename.
+    cp "$1" "$tmp/program.c"
+    "${CC:-cc}" -std=c11 -Werror=return-type -O2 "$tmp/program.c" -o "$2"
 }
 
 # The only manually framed tool is the first package driver. Check its

@@ -36,12 +36,12 @@ BIN=$bin sh "$release" build "$pkg" "$pin" "$work/again"
 cmp "$plain/source.proof" "$work/again/source.proof"
 cmp "$plain/program" "$work/again/program"
 
-# Match the host linker's output basename even when the bundle path
-# differs. Compare the ordinary locked build without using bundle C.
+# Match the C input and linker output basenames. ELF objects can retain
+# the input name in a FILE symbol. Build independently from the lock.
 "$bin/makoto-package" lock "$pkg" > "$work/source.lock"
-"$bin/makoto-package" build-locked "$pkg" "$work/source.lock" > "$work/plain.c"
+"$bin/makoto-package" build-locked "$pkg" "$work/source.lock" > "$work/program.c"
 for name in makoto-seed makoto-package; do
-    "${CC:-cc}" -std=c11 -Werror=return-type -O2 "$work/plain.c" -o "$work/$name"
+    "${CC:-cc}" -std=c11 -Werror=return-type -O2 "$work/program.c" -o "$work/$name"
     dest=$work/local-$name
     BIN=$bin sh "$release" build "$pkg" "$pin" "$dest" --link-name "$name"
     cmp "$dest/program" "$work/$name"

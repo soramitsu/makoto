@@ -1,0 +1,503 @@
+// Choose probes for one radial coordinate of unknown degree with a variable
+// number of cutoffs. Centers and degrees can come back when the fewest
+// feasible cutoffs rise.
+use audit::Check;
+use rings::COUNT;
+use rings::Data;
+use rings::HIGH;
+use rings::LOW;
+use rings::MAX_CUTS;
+use rings::NONE;
+use rings::STRIDE;
+use rings::WIDTH;
+
+pub const BUDGET: usize = 0;
+pub const AGREEMENT: usize = 1;
+pub const INFEASIBLE: usize = 2;
+const LIMIT: usize = 160;
+const SAMPLE: usize = 2048;
+// The middle and the first four opposite pairs come before the learned plan.
+const PREFIX: usize = 9;
+const PLANNED: usize = 247;
+const SIXTEENTHS: [usize; 7] = [4, 2, 6, 1, 3, 5, 7];
+
+// One measurement, with the fewest cutoffs that explain all labels so far
+// and the number of coordinates that need no more.
+#[derive(Copy)]
+pub struct Step {
+    pub index: usize,
+    pub label: u64,
+    pub cuts: usize,
+    pub remaining: usize,
+    pub check: Check,
+}
+
+struct Frontier {
+    cuts: usize,
+    live: usize,
+    axes: Vec<usize>,
+}
+
+fn frontier(side: usize) -> Frontier uses alloc {
+    let axes = rings::indices(rings::axes(side));
+    Frontier { cuts: 0, live: 0, axes: axes }
+}
+
+// Another measurement cannot reduce the number of cutoffs needed. Search
+// all coordinates again only when none is left at the current number.
+fn update(front: &mut Frontier, pow: &[u64], side: usize, points: &[u64], scratch: &mut [u64]) -> bool {
+    let mut live = 0usize;
+    for i in 0usize..front.live {
+        let axis = front.axes[i];
+        if rings::cost(&pow, side, axis, &points, front.cuts, &mut scratch) != NONE {
+            front.axes[live] = axis;
+            live += 1;
+        }
+    }
+    if live == 0 {
+        let mut limit = MAX_CUTS;
+        for axis in 0usize..rings::axes(side) {
+            let n = rings::cost(&pow, side, axis, &points, limit, &mut scratch);
+            if n != NONE {
+                if n < limit {
+                    limit = n;
+                    live = 0;
+                }
+                front.axes[live] = axis;
+                live += 1;
+            }
+        }
+        front.cuts = limit;
+    }
+    front.live = live;
+    live > 0
+}
+
+fn degree_power(row: usize, r: usize) -> u64 {
+    let square = (r * r) as u64;
+    let mut out = square;
+    for i in 0usize..row / WIDTH { out = out * square; }
+    out
+}
+
+// Collect the distinct attainable scores inside a gap in order.
+fn attainable(pow: &[u64], side: usize, profile: &[u64], gap: usize, out: &mut Vec<u64>) -> usize {
+    let lo = profile[LOW + gap];
+    let hi = profile[HIGH + gap];
+    let mut count = 0usize;
+    for i in 0usize..side * side {
+        let z = rings::place(&pow, &profile, 0, rings::pool_x(side, i), rings::pool_y(side, i));
+        if lo < z && z < hi {
+            out[count] = z;
+            count += 1;
+        }
+    }
+    heap::sort(&mut out[0usize..count]);
+    let mut kept = 0usize;
+    for i in 0usize..count {
+        if kept == 0 || out[kept - 1] != out[i] {
+            out[kept] = out[i];
+            kept += 1;
+        }
+    }
+    kept
+}
+
+// With one coordinate left, bisect the attainable scores of the least
+// settled gap. Favor an integer radius but always test its neighbor.
+fn bisect(pow: &[u64], side: usize, profile: &[u64]) -> usize uses alloc {
+    let mut scores = rings::numbers(side * side);
+    let mut most = 0usize;
+    let mut gap = 0usize;
+    for g in 0usize..profile[COUNT] as usize {
+        let n = attainable(&pow, side, &profile, g, &mut scores);
+        if n >= most {
+            most = n;
+            gap = g;
+        }
+    }
+    if most == 0 { return NONE; }
+    let count = attainable(&pow, side, &profile, gap, &mut scores);
+    let lo = profile[LOW + gap];
+    let hi = profile[HIGH + gap];
+    let mut whole = [0usize; 362];
+    let mut found = 0usize;
+    let mut slot = 0usize;
+    let mut settled = false;
+    // The largest radius is at most 255 times the square root of two.
+    for r in 0usize..362 {
+        let z = degree_power(profile[rings::ROW] as usize, r);
+        if !settled && z == lo {
+            slot = 0;
+            settled = true;
+        } else if !settled && z == hi {
+            slot = count - 1;
+            settled = true;
+        } else if !settled && z > lo && z < hi {
+            let mut a = 0usize;
+            let mut b = count;
+            while a < b {
+                let mid = (a + b) / 2;
+                if scores[mid] < z { a = mid + 1; } else { b = mid; }
+            }
+            if a < count && scores[a] == z {
+                whole[found] = a;
+                found += 1;
+            }
+        }
+    }
+    if !settled {
+        slot = count / 2;
+        if found > 0 { slot = whole[found / 2]; }
+    }
+    let target = scores[slot];
+    for i in 0usize..side * side {
+        if rings::place(&pow, &profile, 0, rings::pool_x(side, i), rings::pool_y(side, i)) == target { return i; }
+    }
+    NONE
+}
+
+// Choose the point on which a stratified sample of the live coordinates
+// disagrees most. The middle of the grid also votes in a large set, but it
+// cannot establish agreement.
+fn dispute(front: &Frontier, pow: &[u64], side: usize, data: &Data, seen: &[u64], scratch: &mut [u64]) -> usize uses alloc {
+    let live = front.live;
+    let mut n = if live < LIMIT { live } else { LIMIT };
+    let mut bank = rings::numbers((LIMIT + 3) * STRIDE);
+    for i in 0usize..n {
+        let axis = front.axes[(2 * i + 1) * live / (2 * n)];
+        rings::describe(&pow, side, axis, &data.points, &mut scratch, &mut bank, i * STRIDE);
+    }
+    if live == 1 { return bisect(&pow, side, &bank); }
+    let area = side * side;
+    if live > LIMIT {
+        let c = (side - 1) / 2;
+        for i in 0usize..live {
+            let axis = front.axes[i];
+            if axis % area == c * side + c {
+                rings::describe(&pow, side, axis, &data.points, &mut scratch, &mut bank, n * STRIDE);
+                n += 1;
+            }
+        }
+        if area > SAMPLE {
+            let mut best = 0u64;
+            let mut next = NONE;
+            let mut state = data.points.len() as u64;
+            for j in 0usize..SAMPLE {
+                state = state *% 6364136223846793005 +% 1;
+                let i = ((state >> 32) as usize) % area;
+                if seen[i] == 0 {
+                    let split = votes::dispute(&pow, &bank, n, rings::pool_x(side, i), rings::pool_y(side, i));
+                    if split > best {
+                        best = split;
+                        next = i;
+                    }
+                }
+            }
+            if next != NONE { return next; }
+        }
+    }
+    let mut best = 0u64;
+    let mut next = NONE;
+    for i in 0usize..area {
+        if seen[i] == 0 {
+            let split = votes::dispute(&pow, &bank, n, rings::pool_x(side, i), rings::pool_y(side, i));
+            if split > best {
+                best = split;
+                next = i;
+            }
+        }
+    }
+    next
+}
+
+// Entries 0 to 7 are the ends of a line through the middle and its coarse
+// opposite pairs. Entries 8 to 15 are finer pairs.
+fn on_chord(side: usize, entry: usize) -> usize {
+    let c = (side - 1) / 2;
+    let mut x = 0usize;
+    if entry == 0 { x = c + side / 2; }
+    if entry > 1 {
+        let step = side * SIXTEENTHS[(entry - 2) / 2] / 16;
+        x = if entry % 2 == 0 { c + step } else { c - step };
+    }
+    rings::pool_index(side, x, c)
+}
+
+// A ring can look exactly like a small disk around the first point in its
+// band, so probe opposite points on the same line.
+fn chord(side: usize, data: &Data, seen: &[u64]) -> usize {
+    for entry in 0usize..8 {
+        let i = on_chord(side, entry);
+        if seen[i] == 0 { return i; }
+    }
+    if data.values.len() == 1 {
+        for entry in 8usize..16 {
+            let i = on_chord(side, entry);
+            if seen[i] == 0 { return i; }
+        }
+        return NONE;
+    }
+    // When a new response arrives on a finer pair, complete that pair.
+    let last = data.points.len() - 1;
+    let point = data.points[last] as usize;
+    let class = point / 65536;
+    if class == (data.points[0] as usize) / 65536 { return NONE; }
+    for i in 0usize..last { if (data.points[i] as usize) / 65536 == class { return NONE; } }
+    let c = (side - 1) / 2;
+    let x = point % WIDTH;
+    let y = point / WIDTH % WIDTH;
+    if x > 2 * c || y > 2 * c { return NONE; }
+    let opposite = rings::pool_index(side, 2 * c - x, 2 * c - y);
+    if seen[opposite] == 0 { opposite } else { NONE }
+}
+
+fn squared(x: usize, y: usize, u: usize, v: usize) -> usize {
+    let dx = draw::gap(x, u);
+    let dy = draw::gap(y, v);
+    dx * dx + dy * dy
+}
+
+// Spread out in both position and distance from the middle.
+fn coverage(side: usize, points: &[u64], seen: &[u64]) -> usize {
+    let c = (side - 1) / 2;
+    let mut best = 0usize;
+    let mut next = NONE;
+    for i in 0usize..side * side {
+        if seen[i] == 0 {
+            let x = rings::pool_x(side, i);
+            let y = rings::pool_y(side, i);
+            let d = squared(x, y, c, c);
+            let mut nearest = usize::MAX;
+            let mut radius = usize::MAX;
+            for j in 0usize..points.len() {
+                let point = points[j] as usize;
+                let u = point % WIDTH;
+                let v = point / WIDTH % WIDTH;
+                let near = squared(x, y, u, v);
+                if near < nearest { nearest = near; }
+                let off = draw::gap(d, squared(u, v, c, c));
+                if off < radius { radius = off; }
+            }
+            if next == NONE || nearest + 2 * radius > best {
+                best = nearest + 2 * radius;
+                next = i;
+            }
+        }
+    }
+    next
+}
+
+// Measure distinct points until the budget runs out or all coordinates with
+// the fewest cutoffs predict the same label everywhere. Only labels at the
+// chosen points are read. Every measurement is appended to steps.
+pub fn run(pow: &[u64], side: usize, labels: &[u64], budget: usize, steps: &mut Vec<Step>) -> usize uses alloc {
+    let area = side * side;
+    assert side >= 2 && side <= WIDTH && labels.len() == area && budget >= 2 && budget <= area;
+    let mut scratch = rings::numbers(budget);
+    let mut seen = rings::numbers(area);
+    let mut data = rings::empty();
+    let mut front = frontier(side);
+    let mut review = audit::start(side);
+    let nothing = Check { index: NONE, kind: audit::FIT, predicted: 0, alternatives: 0 };
+    let mut check = nothing;
+    let mut next = rings::pool_index(side, (side - 1) / 2, (side - 1) / 2);
+    assert vec_try_reserve(&mut steps, budget);
+    for step in 0usize..budget {
+        let measured = step + 1;
+        let label = labels[next];
+        assert seen[next] == 0;
+        seen[next] = 1;
+        let known = rings::push(&mut data, rings::pool_x(side, next), rings::pool_y(side, next), label);
+        let mut row = Step { index: next, label: label, cuts: 0, remaining: rings::axes(side), check: check };
+        check = nothing;
+        next = NONE;
+        if !known {
+            vec_push(&mut steps, row);
+            return INFEASIBLE;
+        }
+        if data.values.len() == 1 {
+            vec_push(&mut steps, row);
+            if measured == budget { return BUDGET; }
+            if side == WIDTH && measured >= PREFIX && measured < PREFIX + PLANNED {
+                let entry = 3 * (measured - PREFIX);
+                next = rings::pool_index(side, plan::PLAN[entry] as usize, plan::PLAN[entry + 1] as usize);
+                check = Check { index: next, kind: audit::COVER, predicted: data.values[0], alternatives: plan::PLAN[entry + 2] as usize };
+            }
+            if next == NONE { next = chord(side, &data, &seen); }
+            if next == NONE { next = coverage(side, &data.points, &seen); }
+        } else {
+            let feasible = update(&mut front, &pow, side, &data.points, &mut scratch);
+            row.cuts = front.cuts;
+            row.remaining = front.live;
+            vec_push(&mut steps, row);
+            if !feasible { return INFEASIBLE; }
+            if measured == budget && front.live > LIMIT { return BUDGET; }
+            let first = front.axes[0];
+            if front.live == 1 {
+                check = audit::choose(&mut review, &pow, side, &data, &seen, first, front.cuts, true, &mut scratch);
+                next = check.index;
+            }
+            if next == NONE { next = chord(side, &data, &seen); }
+            if next == NONE { next = dispute(&front, &pow, side, &data, &seen, &mut scratch); }
+            if next == NONE && front.live <= LIMIT {
+                check = audit::choose(&mut review, &pow, side, &data, &seen, first, front.cuts, false, &mut scratch);
+                next = check.index;
+                if next == NONE { return AGREEMENT; }
+            }
+            if measured == budget { return BUDGET; }
+            if next == NONE { next = chord(side, &data, &seen); }
+            if next == NONE { next = coverage(side, &data.points, &seen); }
+        }
+    }
+    BUDGET
+}
+
+fn disk_and_band(h: usize, k: usize, r: usize, w: usize) -> Vec<u64> uses alloc {
+    let mut labels = rings::numbers(1024);
+    for i in 0usize..1024 {
+        let z = squared(rings::pool_x(32, i), rings::pool_y(32, i), h, k);
+        let core = z <= (r - 2 * w) * (r - 2 * w);
+        if core || (z >= (r - w) * (r - w) && z <= r * r) { labels[i] = 1; }
+    }
+    labels
+}
+
+// Count the checks of a kind whose answer overturned the current fit. Each
+// surprise must raise the number of cutoffs and nothing else may.
+fn surprises(steps: &[Step], kind: usize) -> usize {
+    let mut found = 0usize;
+    for i in 1usize..steps.len() {
+        let step = steps[i];
+        let before = steps[i - 1];
+        let check = step.check;
+        if check.kind != audit::FIT {
+            assert check.index == step.index;
+            assert (check.alternatives > 0) == (check.kind == audit::CHALLENGE);
+            assert (check.predicted != step.label) == (step.cuts > before.cuts);
+            if check.predicted != step.label && check.kind == kind { found += 1; }
+        }
+    }
+    found
+}
+
+#[test]
+fn challenges_and_interior_checks_reopen_the_fit() uses alloc {
+    let pow = rings::powers();
+    for c in 0usize..2 {
+        let h = if c == 0 { 24usize } else { 11 };
+        let k = if c == 0 { 13usize } else { 20 };
+        let labels = disk_and_band(h, k, 12 - c, 3 - c);
+        let kind = if c == 0 { audit::CHALLENGE } else { audit::INTERIOR };
+        let mut steps: Vec<Step> = vec_new();
+        assert run(&pow, 32, &labels, 64, &mut steps) == AGREEMENT;
+        assert surprises(&steps, kind) > 0;
+        // A smaller budget stops on a prefix of the same path.
+        for cap in 2usize..steps.len() {
+            if cap % 7 == 0 || cap + 1 == steps.len() {
+                let mut prefix: Vec<Step> = vec_new();
+                assert run(&pow, 32, &labels, cap, &mut prefix) == BUDGET;
+                assert prefix.len() == cap;
+                for i in 0usize..cap {
+                    let a = steps[i];
+                    let b = prefix[i];
+                    assert a.index == b.index && a.cuts == b.cuts && a.remaining == b.remaining;
+                }
+            }
+        }
+        let mut data = rings::empty();
+        for i in 0usize..steps.len() {
+            let step = steps[i];
+            assert rings::push(&mut data, rings::pool_x(32, step.index), rings::pool_y(32, step.index), step.label);
+        }
+        let mut scratch = rings::numbers(64);
+        let axis = rings::fit(&pow, 32, &data, &mut scratch);
+        let mut profile = rings::numbers(STRIDE);
+        rings::describe(&pow, 32, axis, &data.points, &mut scratch, &mut profile, 0);
+        for i in 0usize..1024 {
+            assert data.values[rings::predict(&pow, &profile, rings::pool_x(32, i), rings::pool_y(32, i))] == labels[i];
+        }
+    }
+}
+
+#[test]
+fn every_prefix_reports_the_fewest_cutoffs() uses alloc {
+    let pow = rings::powers();
+    let mut labels = rings::numbers(49);
+    for i in 0usize..49 {
+        let z = rings::score(&pow, WIDTH, 2, 4, rings::pool_x(7, i), rings::pool_y(7, i));
+        if z > 2 { labels[i] = 1; }
+        if z > 32 { labels[i] = 2; }
+    }
+    let mut steps: Vec<Step> = vec_new();
+    run(&pow, 7, &labels, 24, &mut steps);
+    assert steps.len() > 2;
+    let mut data = rings::empty();
+    let mut scratch = rings::numbers(24);
+    for i in 0usize..steps.len() {
+        let step = steps[i];
+        assert step.label == labels[step.index];
+        assert rings::push(&mut data, rings::pool_x(7, step.index), rings::pool_y(7, step.index), step.label);
+        for j in 0usize..i {
+            let other = steps[j];
+            assert other.index != step.index;
+        }
+        // Reconsider every coordinate, including those dropped earlier.
+        let mut fewest = NONE;
+        let mut count = 0usize;
+        for axis in 0usize..rings::axes(7) {
+            let n = rings::cost(&pow, 7, axis, &data.points, MAX_CUTS, &mut scratch);
+            if n < fewest {
+                fewest = n;
+                count = 0;
+            }
+            if n == fewest { count += 1; }
+        }
+        assert step.cuts == fewest && step.remaining == count;
+    }
+}
+
+#[test]
+fn equal_answers_follow_the_plan_until_the_budget() uses alloc {
+    let pow = rings::powers();
+    let mut labels = rings::numbers(65536);
+    for i in 0usize..65536 { labels[i] = 5; }
+    let mut steps: Vec<Step> = vec_new();
+    assert run(&pow, WIDTH, &labels, 256, &mut steps) == BUDGET;
+    assert steps.len() == 256;
+    let mut left = usize::MAX;
+    for i in 0usize..256 {
+        let step = steps[i];
+        let check = step.check;
+        assert step.cuts == 0 && step.remaining == 3 * 65536;
+        assert (check.kind == audit::COVER) == (i >= PREFIX);
+        if i >= PREFIX {
+            assert check.predicted == 5 && check.alternatives > 0 && check.alternatives < left;
+            left = check.alternatives;
+        }
+        if i == PREFIX { assert step.index == 252 + 256 * 132; }
+    }
+}
+
+#[test]
+fn scattered_labels_have_no_radial_fit() uses alloc {
+    let pow = rings::powers();
+    let mut labels = rings::numbers(1024);
+    let mut state = 9u64;
+    // Seven labels need at least six cutoffs, so any label that returns out
+    // of order exceeds the limit.
+    for i in 0usize..1024 {
+        state = state *% 6364136223846793005 +% 1;
+        labels[i] = (state >> 40) % 7;
+    }
+    let mut steps: Vec<Step> = vec_new();
+    assert run(&pow, 32, &labels, 200, &mut steps) == INFEASIBLE;
+    assert steps.len() < 200;
+    let last = steps[steps.len() - 1];
+    assert last.remaining == 0;
+    // An eighth distinct label ends the search as soon as it is seen.
+    for i in 0usize..1024 { labels[i] = i as u64; }
+    let mut few: Vec<Step> = vec_new();
+    assert run(&pow, 32, &labels, 200, &mut few) == INFEASIBLE;
+    assert few.len() <= 8;
+}

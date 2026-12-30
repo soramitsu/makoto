@@ -1,0 +1,264 @@
+mod domain;
+mod quotient;
+mod curve;
+mod line;
+mod index;
+mod score;
+mod journal;
+mod run;
+mod pool;
+mod candidates;
+mod candidate_tests;
+mod observations;
+mod saved;
+mod saved_tests;
+mod recorder;
+mod recorder_tests;
+mod solve;
+mod newton;
+mod planes;
+mod motion;
+mod wander;
+mod joint;
+
+use domain::Axis;
+use run::Run;
+
+fn open() -> Axis { Axis { lo: 0, hi: 0, lower: false, upper: false } }
+
+fn above(lo: BigInt) -> Axis { Axis { lo: lo, hi: 0, lower: true, upper: false } }
+
+// Verify saved inputs and costs directly against the history. This check
+// is independent of the search's index and its count of reused rows.
+fn exercise(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, prior: &[BigInt],
+            budget: usize) uses alloc, time, io {
+    let mut start: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut start, bounds.len());
+    for j in 0usize..bounds.len() {
+        let a = bounds[j];
+        vec_push(&mut start, domain::origin(&a));
+    }
+    let n = prior.len()/3;
+    assert bounds.len() == 2 && n*3 == prior.len();
+    assert run::resume(&mut r, &bounds, &mut obs, &prior, None, None);
+    let stop = joint::explore(&mut r, &bounds, &mut obs, &start);
+    assert r.stop == run::BUDGET;
+    assert r.reused == n && r.calls == n+budget && r.source.calls == budget;
+    assert r.journal.measurements == budget;
+
+    let mut found = 0usize;
+    for i in 0usize..r.calls {
+        let x = run::input(&r, &obs, i, 0);
+        let y = run::input(&r, &obs, i, 1);
+        if bounds[0].lower { assert x >= bounds[0].lo; }
+        if bounds[1].lower { assert y >= bounds[1].lo; }
+        for h in 0usize..i {
+            assert run::input(&r, &obs, h, 0) != x || run::input(&r, &obs, h, 1) != y;
+        }
+        for h in 0usize..n {
+            if prior[h*3] == x && prior[h*3+1] == y {
+                assert prior[h*3+2] == run::value(&r, &obs, i);
+                found += 1;
+            }
+        }
+    }
+    assert found == n;
+}
+
+#[test]
+fn a_resumed_search_continues_the_same_sequence() uses alloc, time, io {
+    let mut bounds: Vec<Axis> = vec_new();
+    assert vec_try_reserve(&mut bounds, 2);
+    vec_push(&mut bounds, open());
+    vec_push(&mut bounds, above(-(1BigInt << 50)));
+    let empty: Vec<BigInt> = vec_new();
+    let mut all: Vec<BigInt> = vec_new();
+    let mut full = run::new(score::bumpy(), &bounds, 150, 0);
+    exercise(&mut full, &bounds, &mut all, &empty, 150);
+    let cuts = [1usize, 2, 7, 33, 90, 149];
+    for h in 0usize..cuts.len() {
+        let n = cuts[h];
+        let mut obs: Vec<BigInt> = vec_new();
+        let mut r = run::new(score::bumpy(), &bounds, 150-n, 0);
+        exercise(&mut r, &bounds, &mut obs, &all[0..n*3], 150-n);
+        for i in 0usize..full.calls {
+            for j in 0usize..2 {
+                assert run::input(&r, &obs, i, j) == run::input(&full, &all, i, j);
+            }
+            assert run::value(&r, &obs, i) == run::value(&full, &all, i);
+        }
+        assert r.best == full.best;
+        assert run::descent(&r, &bounds, &obs) == run::descent(&full, &bounds, &all);
+    }
+}
+
+#[test]
+fn a_changed_domain_still_learns_from_prior_measurements() uses alloc, time, io {
+    let mut bounds: Vec<Axis> = vec_new();
+    assert vec_try_reserve(&mut bounds, 2);
+    vec_push(&mut bounds, open());
+    vec_push(&mut bounds, open());
+    let empty: Vec<BigInt> = vec_new();
+    let mut all: Vec<BigInt> = vec_new();
+    let mut first = run::new(score::bumpy(), &bounds, 60, 0);
+    exercise(&mut first, &bounds, &mut all, &empty, 60);
+
+    let limit = 1BigInt << 69;
+    bounds[0] = above(limit);
+    let mut prior: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut prior, 3*first.calls);
+    let mut low = 0BigInt;
+    for i in 0usize..first.calls {
+        let x = run::input(&first, &all, i, 0);
+        if x < limit { continue; }
+        let cost = run::value(&first, &all, i);
+        if prior.len() == 0 || cost < low { low = cost; }
+        vec_push(&mut prior, x);
+        vec_push(&mut prior, run::input(&first, &all, i, 1));
+        vec_push(&mut prior, cost);
+    }
+    let n = prior.len()/3;
+    assert n > 10 && n < 60;
+    let mut obs: Vec<BigInt> = vec_new();
+    let mut r = run::new(score::bumpy(), &bounds, 25, 0);
+    exercise(&mut r, &bounds, &mut obs, &prior, 25);
+    assert run::value(&r, &obs, r.best) <= low;
+}
+
+#[test]
+fn bad_prior_measurements_are_rejected() uses alloc, time, io {
+    let mut bounds: Vec<Axis> = vec_new();
+    assert vec_try_reserve(&mut bounds, 1);
+    vec_push(&mut bounds, Axis { lo: 0, hi: 9, lower: true, upper: true });
+    // Duplicate input, below the lower bound, above the upper bound,
+    // or a cost without its input. No invalid history may call the score.
+    for bad in 0usize..4 {
+        let mut prior: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut prior, 4);
+        if bad == 0 {
+            vec_push(&mut prior, 1BigInt);
+            vec_push(&mut prior, 9BigInt);
+            vec_push(&mut prior, 1BigInt);
+        } else if bad == 1 {
+            vec_push(&mut prior, -1BigInt);
+        } else if bad == 2 {
+            vec_push(&mut prior, 10BigInt);
+        }
+        vec_push(&mut prior, 0BigInt);
+        let mut obs: Vec<BigInt> = vec_new();
+        let mut r = run::new(score::bumpy(), &bounds, 3, 0);
+        assert !run::resume(&mut r, &bounds, &mut obs, &prior, Some(10BigInt), None);
+        assert r.stop == run::INVALID && r.source.calls == 0 && obs.len() == 0;
+    }
+}
+
+#[test]
+fn saved_results_report_every_row_before_stopping() uses alloc, time, io {
+    let bounds = [open()];
+    let mut prior: Vec<BigInt> = vec_new();
+    let values = [3usize,9,4,7,5,2,6,8];
+    assert vec_try_reserve(&mut prior,8);
+    for i in 0usize..8 { vec_push(&mut prior,values[i] as BigInt); }
+    let mut start: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut start,1);
+    vec_push(&mut start,0BigInt);
+    for mode in 0usize..2 {
+        let mut obs: Vec<BigInt> = vec_new();
+        let mut source = score::bumpy();
+        source.guide = 1;
+        let mut r = run::new(source,&bounds,5,0);
+        if mode == 0 {
+            assert run::resume(&mut r,&bounds,&mut obs,&prior,Some(8BigInt),Some(2BigInt));
+        } else {
+            assert run::resume(&mut r,&bounds,&mut obs,&prior,None,Some(2BigInt));
+        }
+        let stop = joint::explore(&mut r,&bounds,&mut obs,&start);
+        assert r.best == 2 && r.calls == 4 && r.reused == 4;
+        assert r.source.calls == 0 && r.evaluations == 0;
+        assert run::value(&r,&obs,2) == 2 && !run::descent(&r,&bounds,&obs);
+        if mode == 0 { assert r.stop == run::TARGET; }
+        else { assert r.stop == run::LOWER_BOUND; }
+    }
+}
+
+#[test]
+fn bad_domains_and_failed_measurements() uses alloc, time, io {
+    let mut bounds: Vec<Axis> = vec_new();
+    let mut source = score::bumpy();
+    source.wave = true;
+    source.fail_at = 3;
+    let empty = run::new(source,&bounds,5,0);
+    assert empty.stop == run::INVALID;
+    assert vec_try_reserve(&mut bounds,1);
+    vec_push(&mut bounds,Axis { lo: 9, hi: 8, lower: true, upper: true });
+    let inverted = run::new(source,&bounds,5,0);
+    assert inverted.stop == run::INVALID;
+    bounds[0] = open();
+    let zero = run::new(source,&bounds,0,0);
+    assert zero.stop == run::INVALID;
+    let mut obs: Vec<BigInt> = vec_new();
+    let mut start: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut start,1);
+    vec_push(&mut start,0BigInt);
+    let mut r = run::new(source,&bounds,5,0);
+    let halt = joint::explore(&mut r,&bounds,&mut obs,&start);
+    assert r.stop == run::FAILED && r.calls == 2 && r.source.calls == 3;
+    assert obs.len() == 4;
+}
+
+#[test]
+fn guides_only_suggest_measured_improvements() uses alloc, time, io {
+    let bounds = [open()];
+    let empty: Vec<BigInt> = vec_new();
+    let mut start: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut start,1);
+    vec_push(&mut start,0BigInt);
+    let mut alone = 0usize;
+    for mode in 0usize..6 {
+        let mut obs: Vec<BigInt> = vec_new();
+        let mut proposed: Vec<BigInt> = vec_new();
+        let mut source = score::bumpy();
+        source.wave = true;
+        source.guide = mode;
+        let mut r = run::new(source,&bounds,400,0);
+        assert run::resume(&mut r,&bounds,&mut obs,&empty,Some(0BigInt),Some(0BigInt));
+        let halt = joint::search(&mut r,&bounds,&mut obs,&start,&mut proposed);
+        assert r.stop == run::TARGET && run::input(&r,&obs,r.best,0) == (1BigInt << 100)+99;
+        assert r.source.calls == r.calls && r.evaluations >= r.proposals;
+        if mode == 0 {
+            alone = r.calls;
+            assert r.evaluations == 0 && proposed.len() == 0;
+        } else if mode == 1 {
+            assert r.calls < alone && r.improvements > 0;
+            assert proposed.len() == 1 && proposed[0] == (1BigInt << 100)+99;
+        } else {
+            assert r.calls <= 2*alone+8 && r.proposals <= r.calls/2+1;
+            if mode == 5 { assert proposed.len() == 0 && r.evaluations > 0 && r.proposals == 0; }
+        }
+    }
+}
+
+#[test]
+fn floor_and_exhaustion_are_distinct() uses alloc, time, io {
+    let mut start: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut start,1);
+    let center = (1BigInt << 100)+99;
+    vec_push(&mut start,center);
+    let bounds = [Axis { lo: center, hi: center, lower: true, upper: true }];
+    let empty: Vec<BigInt> = vec_new();
+    for mode in 0usize..2 {
+        let mut obs: Vec<BigInt> = vec_new();
+        let mut source = score::bumpy();
+        source.wave = true;
+        let mut r = run::new(source,&bounds,10,0);
+        if mode == 0 {
+            assert run::resume(&mut r,&bounds,&mut obs,&empty,None,Some(0BigInt));
+        }
+        let stop = joint::explore(&mut r,&bounds,&mut obs,&start);
+        assert r.calls == 1 && r.source.calls == 1 && run::value(&r,&obs,0) == 0;
+        if mode == 0 { assert r.stop == run::LOWER_BOUND; }
+        else { assert r.stop == run::EXHAUSTED; }
+    }
+}
+
+fn main() {}

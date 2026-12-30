@@ -196,30 +196,32 @@ pub struct Source {
     pub prefix: usize,
 }
 
-pub fn predict(s: &Source, data: &[BigInt], x: &[BigInt]) -> BigInt uses alloc {
+pub fn guided(s: &Source) -> bool { s.method >= 3 }
+pub fn done(s: &Source) -> bool { s.trial.exact != 0 }
+
+pub fn predict(s: &mut Source, data: &[BigInt], x: &[BigInt]) -> Option<BigInt> uses alloc {
     if s.method == 3 {
         let mut shifted: Vec<BigInt> = vec_new();
         assert vec_try_reserve(&mut shifted,x.len());
         for j in 0usize..x.len() { vec_push(&mut shifted,x[j]+data[s.length+j]); }
         let inst = s.inst;
-        return families::objective(&inst,&data[0..s.length],&shifted);
+        return Some(families::objective(&inst,&data[0..s.length],&shifted));
     }
     if s.method == 4 {
         let other = s.other;
-        return families::objective(&other,&data[s.length+s.inputs..s.prefix],&x);
+        return Some(families::objective(&other,&data[s.length+s.inputs..s.prefix],&x));
     }
     assert s.method == 5;
     let inst = s.inst;
-    -families::objective(&inst,&data[0..s.length],&x)
+    Some(-families::objective(&inst,&data[0..s.length],&x))
 }
 
 pub fn observe(s: &mut Source, bounds: &[Axis], data: &[BigInt],
-               x: &[BigInt], best: usize) -> BigInt uses time, io, alloc {
+               x: &[BigInt], start: usize) -> Option<BigInt> uses time, io, alloc {
     let mut center: Vec<BigInt> = vec_new();
     let mut t = s.trial;
     if t.trace {
         assert vec_try_reserve(&mut center,x.len());
-        let start = s.prefix + (s.inputs+1)*best;
         for j in 0usize..x.len() {
             let a = bounds[j];
             let c = if t.calls == 0 { domain::origin(&a) } else { data[start+j] };
@@ -229,7 +231,7 @@ pub fn observe(s: &mut Source, bounds: &[Axis], data: &[BigInt],
     let inst = s.inst;
     let y = measure(&mut t,&inst,&bounds,&data[0..s.length],&x,&mut center);
     s.trial = t;
-    y
+    Some(y)
 }
 
 #[test]

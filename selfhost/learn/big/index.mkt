@@ -1,0 +1,160 @@
+// Sorted observation numbers keep the original history in measurement
+// order. Keys are signed coordinates only. The prefix and the last field
+// of each row (its observed value) never take part in comparisons.
+#[derive(Copy)]
+struct Position {
+    slot: usize,
+    found: bool,
+}
+
+// Search an index built with insert over rows whose keys have not changed.
+// On a miss the same search supplies the insertion slot. Any coordinates
+// matching both bounding keys also match every key between them.
+fn locate(order: &[usize], rows: &[BigInt], offset: usize, x: &[BigInt],
+          count: usize) -> Position {
+    let mut lo = 0usize;
+    let mut hi = order.len();
+    let mut left = 0usize;
+    let mut right = 0usize;
+    while lo < hi
+        decreases hi-lo
+    {
+        let mid = lo+(hi-lo)/2;
+        let row = order[mid];
+        if row >= count { return Position { slot: usize::MAX, found: false }; }
+        let base = offset+row*(x.len()+1);
+        let mut j = if left < right { left } else { right };
+        while j < x.len() && rows[base+j] == x[j]
+            decreases x.len()-j
+        {
+            j += 1;
+        }
+        if j == x.len() { return Position { slot: mid, found: true }; }
+        if rows[base+j] < x[j] {
+            lo = mid+1;
+            left = j;
+        } else {
+            hi = mid;
+            right = j;
+        }
+    }
+    Position { slot: lo, found: false }
+}
+
+pub fn find(order: &[usize], rows: &[BigInt], offset: usize, x: &[BigInt]) -> Option<usize> {
+    let d = x.len();
+    if d == 0 || d == usize::MAX || offset > rows.len() || order.len() == 0 { return None; }
+    let size = rows.len()-offset;
+    if size % (d+1) != 0 || order.len() > size/(d+1) { return None; }
+    let pos = locate(&order,&rows,offset,&x,size/(d+1));
+    if pos.found { Some(order[pos.slot]) } else { None }
+}
+
+// The complete row must already be in the observation log. Validate the
+// insertion before changing the index, including duplicate-key refusal.
+pub fn insert(order: &mut Vec<usize>, rows: &[BigInt], offset: usize,
+              d: usize, row: usize) -> bool uses alloc {
+    if d == 0 || d == usize::MAX || offset > rows.len() { return false; }
+    let size = rows.len()-offset;
+    let count = size/(d+1);
+    if size % (d+1) != 0 || row >= count || order.len() >= count { return false; }
+    let start = offset+row*(d+1);
+    let pos = locate(&order,&rows,offset,&rows[start..start+d],count);
+    if pos.found || pos.slot == usize::MAX || !vec_try_reserve(&mut order,1) { return false; }
+    let mut i = order.len();
+    vec_push(&mut order,row);
+    while i > pos.slot
+        decreases i
+    {
+        order[i] = order[i-1];
+        i -= 1;
+    }
+    order[i] = row;
+    true
+}
+
+#[test]
+fn signed_wide_coordinates_and_ignored_values() uses alloc {
+    let mut order: Vec<usize> = vec_new();
+    let mut rows: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows,20);
+    let wide = 1BigInt << 1024;
+    // Deliberately make the prefix resemble a candidate.
+    vec_push(&mut rows,wide);
+    vec_push(&mut rows,-wide);
+    let first = [1i64,1,-1,0,1,1];
+    let last = [0i64,1,0,0,0,-1];
+    for i in 0usize..6 {
+        vec_push(&mut rows,(first[i] as BigInt)*wide);
+        vec_push(&mut rows,-wide+(last[i] as BigInt));
+        vec_push(&mut rows,(i as BigInt)-2);
+    }
+    assert find(&order,&rows,2,&rows[0..2]) == None;
+    let sequence = [3usize,2,1,0,5];
+    for j in 0usize..5 {
+        let i = sequence[j];
+        let base = 2+3*i;
+        assert insert(&mut order,&rows,2,2,i);
+        assert find(&order,&rows,2,&rows[base..base+2]) == Some(i);
+        assert !insert(&mut order,&rows,2,2,i);
+    }
+    // Same coordinates as observation zero, different cost.
+    assert !insert(&mut order,&rows,2,2,4);
+    assert find(&order,&rows,2,&rows[14..16]) == Some(0usize);
+    let sorted = [2usize,3,5,0,1];
+    assert order.len() == 5;
+    for i in 0usize..5 { assert order[i] == sorted[i]; }
+}
+
+#[test]
+fn incrementally_index_shared_prefixes() uses alloc {
+    let mut order: Vec<usize> = vec_new();
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut x: Vec<BigInt> = vec_new();
+    let big = 1BigInt << 257;
+    assert vec_try_reserve(&mut rows,257*5);
+    assert vec_try_reserve(&mut x,4);
+    for j in 0usize..4 { vec_push(&mut x,0); }
+    for i in 0usize..257 {
+        let key = (i*53)%257;
+        x[0] = big;
+        x[1] = -big;
+        x[2] = (key/32) as BigInt;
+        x[3] = big + ((key%32) as BigInt);
+        for j in 0usize..4 { vec_push(&mut rows,x[j]); }
+        vec_push(&mut rows,0);
+        assert find(&order,&rows,0,&x) == None;
+        assert insert(&mut order,&rows,0,4,i);
+    }
+    for key in 0usize..257 {
+        let row = order[key];
+        assert (row*53)%257 == key;
+        let base = row*5;
+        assert find(&order,&rows,0,&rows[base..base+4]) == Some(row);
+    }
+    x[0] = -big;
+    assert find(&order,&rows,0,&x) == None;
+    x[0] = big+1;
+    assert find(&order,&rows,0,&x) == None;
+}
+
+#[test]
+fn invalid_layouts_and_missing_rows() uses alloc {
+    let mut order: Vec<usize> = vec_new();
+    let mut rows: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows,4);
+    for i in 0usize..4 { vec_push(&mut rows,i as BigInt); }
+    assert !insert(&mut order,&rows,0,0,0);
+    assert !insert(&mut order,&rows,0,usize::MAX,0);
+    assert !insert(&mut order,&rows,usize::MAX,1,0);
+    assert !insert(&mut order,&rows,0,1,2);
+    assert !insert(&mut order,&rows,0,2,0);
+    assert order.len() == 0;
+    assert insert(&mut order,&rows,0,1,1);
+    assert find(&order,&rows,0,&rows[2..3]) == Some(1usize);
+    assert find(&order,&rows,0,&rows[0..0]) == None;
+    assert find(&order,&rows,0,&rows[0..2]) == None;
+    assert find(&order,&rows,5,&rows[0..1]) == None;
+    assert find(&order,&rows[0..2],0,&rows[0..1]) == None;
+    assert order.len() == 1 && order[0] == 1;
+}

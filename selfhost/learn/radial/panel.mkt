@@ -1,0 +1,544 @@
+// Score the radial sampler on synthetic functions with known boundaries.
+// By default a 32 by 32 panel also compares the earlier conic sampler, and
+// the radial fit on that sampler's points. --holdout uses byte grids with
+// cutoffs through off-axis points. --fresh uses different centers and
+// spacing plus four thin bands. --paths scores every prefix on the four
+// packaged examples.
+//
+// --models appends the degree, number of cutoffs and center. --cap=N sets a
+// single probe limit. --trace writes each probe to standard error.
+//
+// A cap is scored on a prefix of the longest run. The next probe does not
+// depend on the budget left. The sampler cannot see that a prefix is exact.
+mod draw;
+mod heap;
+mod plan;
+mod real;
+mod rings;
+mod votes;
+mod audit;
+mod probe;
+mod conic;
+use rings::NONE;
+use rings::WIDTH;
+
+const CAPS: [usize; 11] = [8, 12, 16, 20, 24, 32, 40, 48, 64, 72, 96];
+const ACTIVE: usize = 0;
+const FIT_ONLY: usize = 1;
+const PREVIOUS: usize = 2;
+
+const DEFAULT: usize = 0;
+const HOLDOUT: usize = 1;
+const FRESH: usize = 2;
+const PATHS: usize = 3;
+const MODELS: usize = 4;
+const TRACE: usize = 5;
+const LIMITS: usize = 1000;
+
+struct Grid {
+    side: usize,
+    models: bool,
+    trace: bool,
+    pow: Vec<u64>,
+    caps: Vec<usize>,
+}
+
+// A function of the score around (h, k). Its label is one between an odd
+// and the next even cutoff, unless flipped. A tilted form is not radial.
+#[derive(Copy)]
+struct Truth {
+    h: usize,
+    k: usize,
+    degree: usize,
+    tilted: bool,
+    flipped: bool,
+    count: usize,
+    cuts: [u64; 3],
+}
+
+fn raise(v: usize, degree: usize) -> u64 {
+    let mut out = 1u64;
+    for i in 0usize..degree { out = out * (v as u64); }
+    out
+}
+
+fn truth(h: usize, k: usize, degree: usize) -> Truth {
+    let cuts = [0u64; 3];
+    Truth { h: h, k: k, degree: degree, tilted: false, flipped: false, count: 0, cuts: cuts }
+}
+
+fn cut(t: Truth, at: u64) -> Truth {
+    let mut cuts = [0u64; 3];
+    for i in 0usize..t.count { cuts[i] = t.cuts[i]; }
+    cuts[t.count] = at;
+    Truth { h: t.h, k: t.k, degree: t.degree, tilted: t.tilted, flipped: t.flipped, count: t.count + 1, cuts: cuts }
+}
+
+fn flip(t: Truth, flipped: bool) -> Truth {
+    let cuts = [t.cuts[0], t.cuts[1], t.cuts[2]];
+    Truth { h: t.h, k: t.k, degree: t.degree, tilted: t.tilted, flipped: t.flipped != flipped, count: t.count, cuts: cuts }
+}
+
+fn label(t: Truth, x: usize, y: usize) -> u64 {
+    let mut z = raise(draw::gap(x, t.h), t.degree) + raise(draw::gap(y, t.k), t.degree);
+    if t.tilted {
+        let u = (x as i64) - (t.h as i64);
+        let v = (y as i64) - (t.k as i64);
+        z = (u * u + u * v + 2 * v * v) as u64;
+    }
+    let mut passed = 0usize;
+    for i in 0usize..t.count { if z > t.cuts[i] { passed += 1; } }
+    if (passed % 2 == 1) != t.flipped { 1 } else { 0 }
+}
+
+fn put(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    assert vec_try_reserve(&mut out, text.len());
+    for i in 0usize..text.len() { vec_push(&mut out, text[i]); }
+}
+
+fn field(out: &mut Vec<u8>, value: usize) uses alloc {
+    assert std::bytes::append_decimal(&mut out, value as u64);
+    put(&mut out, b",");
+}
+
+fn put_kind(out: &mut Vec<u8>, kind: usize) uses alloc {
+    if kind == audit::FIT { put(&mut out, b"fit,"); }
+    else if kind == audit::COVER { put(&mut out, b"cover,"); }
+    else if kind == audit::CHALLENGE { put(&mut out, b"challenge,"); }
+    else if kind == audit::CENTER { put(&mut out, b"center,"); }
+    else { put(&mut out, b"interior,"); }
+}
+
+fn log_steps(side: usize, name: &[u8], id: usize, steps: &[probe::Step]) uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    for j in 0usize..steps.len() {
+        let step = steps[j];
+        let check = step.check;
+        put(&mut out, &name);
+        put(&mut out, b",");
+        field(&mut out, id);
+        field(&mut out, j + 1);
+        field(&mut out, step.index);
+        field(&mut out, rings::pool_x(side, step.index));
+        field(&mut out, rings::pool_y(side, step.index));
+        field(&mut out, step.label as usize);
+        field(&mut out, step.cuts);
+        field(&mut out, step.remaining);
+        put_kind(&mut out, check.kind);
+        if check.kind != audit::FIT { assert std::bytes::append_decimal(&mut out, check.predicted); }
+        put(&mut out, b",");
+        assert std::bytes::append_decimal(&mut out, check.alternatives as u64);
+        put(&mut out, b"\n");
+    }
+    eprint_bytes(&out);
+}
+
+fn complain(name: &[u8], id: usize, active: bool, queries: usize) uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, &name);
+    put(&mut out, b" ");
+    assert std::bytes::append_decimal(&mut out, id as u64);
+    if active { put(&mut out, b": no radial fit with at most 6 cutoffs after "); }
+    else { put(&mut out, b": no separating conic after "); }
+    assert std::bytes::append_decimal(&mut out, queries as u64);
+    put(&mut out, b" probes\n");
+    eprint_bytes(&out);
+}
+
+// The fitter shuffles its rows first. Only the first row matters, since its
+// label decides which class should score lower.
+fn first_row(count: usize) -> usize uses alloc {
+    let mut order = rings::indices(count);
+    for i in 0usize..count { order[i] = i; }
+    let mut seed = 0x72616e6b73656564u64;
+    for back in 1usize..count {
+        let i = count - back;
+        seed = seed ^ (seed <<% 13);
+        seed = seed ^ (seed >> 7);
+        seed = seed ^ (seed <<% 17);
+        let j = (seed % ((i + 1) as u64)) as usize;
+        let held = order[i];
+        order[i] = order[j];
+        order[j] = held;
+    }
+    order[0]
+}
+
+fn print_model(degree: usize, cuts: usize, h: usize, k: usize) uses io {
+    print_str(",");
+    print_uint(degree as u64);
+    print_str(",");
+    print_uint(cuts as u64);
+    print_str(",");
+    print_uint(h as u64);
+    print_str(",");
+    print_uint(k as u64);
+}
+
+// What a fit of the first measurements predicts over the whole grid.
+#[derive(Copy)]
+struct Score { errors: usize, degree: usize, cuts: usize, h: usize, k: usize }
+
+fn no_fit() -> Score { Score { errors: NONE, degree: 0, cuts: 0, h: 0, k: 0 } }
+
+fn constant(labels: &[u64], value: u64) -> Score {
+    let mut wrong = 0usize;
+    for i in 0usize..labels.len() { if labels[i] != value { wrong += 1; } }
+    Score { errors: wrong, degree: 0, cuts: 0, h: 0, k: 0 }
+}
+
+fn score_radial(grid: &Grid, labels: &[u64], order: &[usize], n: usize) -> Score uses alloc {
+    let side = grid.side;
+    let mut data = rings::empty();
+    for i in 0usize..n {
+        let at = order[i];
+        assert rings::push(&mut data, rings::pool_x(side, at), rings::pool_y(side, at), labels[at]);
+    }
+    if data.values.len() == 1 { return constant(&labels, data.values[0]); }
+    let mut scratch = rings::numbers(n);
+    let axis = rings::fit(&grid.pow, side, &data, &mut scratch);
+    if axis == NONE { return no_fit(); }
+    let mut profile = rings::numbers(rings::STRIDE);
+    rings::describe(&grid.pow, side, axis, &data.points, &mut scratch, &mut profile, 0);
+    let mut wrong = 0usize;
+    for i in 0usize..side * side {
+        let class = rings::predict(&grid.pow, &profile, rings::pool_x(side, i), rings::pool_y(side, i));
+        if data.values[class] != labels[i] { wrong += 1; }
+    }
+    let degree = 2 * (rings::row_of(side, axis) / WIDTH) + 2;
+    Score { errors: wrong, degree: degree, cuts: profile[rings::COUNT] as usize, h: rings::x_of(side, axis), k: rings::y_of(side, axis) }
+}
+
+fn score_conic(side: usize, labels: &[u64], order: &[usize], n: usize) -> Score uses alloc {
+    let low = labels[order[first_row(n)]];
+    let mut first: Vec<u64> = vec_new();
+    let mut second: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut first, n) && vec_try_reserve(&mut second, n);
+    for i in 0usize..n {
+        let at = order[i];
+        let point = (rings::pool_x(side, at) + WIDTH * rings::pool_y(side, at)) as u64;
+        if labels[at] == low { vec_push(&mut first, point); } else { vec_push(&mut second, point); }
+    }
+    if second.len() == 0 { return constant(&labels, low); }
+    let mut center = [0usize; 2];
+    let wrong = conic::errors(side, &labels, &first, &second, low, &mut center);
+    if wrong == NONE { return no_fit(); }
+    Score { errors: wrong, degree: 2, cuts: 1, h: center[0], k: center[1] }
+}
+
+fn report(grid: &Grid, name: &[u8], id: usize, labels: &[u64], policy: usize, stop: usize, order: &[usize], remaining: &[usize]) uses alloc, io {
+    let mut last = 0usize;
+    let mut score = no_fit();
+    for c in 0usize..grid.caps.len() {
+        let cap = grid.caps[c];
+        let n = if cap < order.len() { cap } else { order.len() };
+        let ended = n == order.len();
+        let infeasible = ended && stop == probe::INFEASIBLE;
+        if n != last {
+            last = n;
+            // The fit alone may still use the rows a failed sampler observed.
+            if infeasible && policy != FIT_ONLY { score = no_fit(); }
+            else if policy == PREVIOUS { score = score_conic(grid.side, &labels, &order, n); }
+            else { score = score_radial(&grid, &labels, &order, n); }
+        }
+        print_bytes(&name);
+        print_str(",");
+        print_uint(id as u64);
+        print_str(",");
+        print_uint(grid.side as u64);
+        if policy == ACTIVE { print_str(",active,"); }
+        else if policy == FIT_ONLY { print_str(",fit_only,"); }
+        else { print_str(",previous,"); }
+        print_uint(cap as u64);
+        print_str(",");
+        print_uint(n as u64);
+        if infeasible { print_str(",infeasible,"); }
+        else if !ended || stop == probe::BUDGET { print_str(",budget,"); }
+        else if policy == ACTIVE { print_str(",minimal-agreement,"); }
+        else { print_str(",agreement,"); }
+        if stop != probe::INFEASIBLE { print_uint(remaining[n - 1] as u64); }
+        print_str(",");
+        if score.errors != NONE { print_uint(score.errors as u64); }
+        if grid.models {
+            if score.errors == NONE { print_str(",,,,"); }
+            else if score.cuts == 0 { print_str(",0,0,,"); }
+            else { print_model(score.degree, score.cuts, score.h, score.k); }
+        }
+        print_str("\n");
+    }
+}
+
+fn check(grid: &Grid, name: &[u8], id: usize, t: Truth) uses alloc, io {
+    let side = grid.side;
+    let area = side * side;
+    let mut labels = rings::numbers(area);
+    for i in 0usize..area { labels[i] = label(t, rings::pool_x(side, i), rings::pool_y(side, i)); }
+    let budget = grid.caps[grid.caps.len() - 1];
+    let mut order: Vec<usize> = vec_new();
+    let mut remaining: Vec<usize> = vec_new();
+    let mut steps: Vec<probe::Step> = vec_new();
+    assert vec_try_reserve(&mut order, budget) && vec_try_reserve(&mut remaining, budget);
+    let stop = probe::run(&grid.pow, side, &labels, budget, &mut steps);
+    for i in 0usize..steps.len() {
+        let step = steps[i];
+        vec_push(&mut order, step.index);
+        vec_push(&mut remaining, step.remaining);
+    }
+    if stop == probe::INFEASIBLE { complain(&name, id, true, order.len()); }
+    else if grid.trace { log_steps(side, &name, id, &steps); }
+    report(&grid, &name, id, &labels, ACTIVE, stop, &order, &remaining);
+    if side == WIDTH { return; }
+    let mut path: Vec<usize> = vec_new();
+    let mut counts: Vec<usize> = vec_new();
+    let ended = conic::run(side, &labels, budget, &mut path, &mut counts);
+    if ended == conic::INFEASIBLE { complain(&name, id, false, path.len()); }
+    report(&grid, &name, id, &labels, FIT_ONLY, ended, &path, &counts);
+    report(&grid, &name, id, &labels, PREVIOUS, ended, &path, &counts);
+}
+
+// Two cutoffs just around a closed band of radii.
+fn band(t: Truth, inner: usize, outer: usize) -> Truth {
+    let lower = cut(t, raise(inner, t.degree) - 1);
+    cut(lower, raise(outer, t.degree))
+}
+
+fn small_panel(grid: &Grid) uses alloc, io {
+    for i in 0usize..6 {
+        let r = i + 6;
+        let ring = band(truth(15, 15, 2), r - 2, r);
+        check(&grid, b"ring", i, ring);
+        let power4 = cut(truth(15, 15, 4), raise(r, 4));
+        check(&grid, b"power4", i, power4);
+    }
+    let spike = flip(cut(truth(7, 17, 2), 0), true);
+    check(&grid, b"spike", 0, spike);
+}
+
+fn shifted(grid: &Grid, holdout: bool) uses alloc, io {
+    let count = if holdout { 4usize } else { 6 };
+    for i in 0usize..count {
+        let mut h = 7 + (5 * i + 2) % 18;
+        let mut k = 7 + (7 * i + 3) % 18;
+        let mut r = 8 + (5 * i + 1) % 6;
+        let mut w = 2 + i % 2;
+        if holdout {
+            h = 55 + (71 * i + 17) % 143;
+            k = 55 + (97 * i + 32) % 143;
+            r = 55 + (31 * i + 3) % 47;
+            w = 16 + i;
+        }
+        let flipped = i % 2 == 1;
+        let square = flip(truth(h, k, 2), flipped);
+        let fourth = flip(truth(h, k, 4), flipped);
+        if !holdout {
+            let disk = cut(square, raise(r, 2));
+            check(&grid, b"disk", i, disk);
+            // Circles of a single sum of like powers cannot describe this.
+            let mut tilted = cut(square, raise(r, 2));
+            tilted.tilted = true;
+            check(&grid, b"tilted", i, tilted);
+        }
+        let quartic = cut(fourth, raise(r, 4));
+        check(&grid, b"quartic", i, quartic);
+        if holdout {
+            // The sampler favors integer radii. These cutoffs pass through
+            // off-axis points instead.
+            for b in 0usize..3 {
+                let degree = 2 * b + 2;
+                let bands = if b == 0 { 2usize } else if b == 1 { 1 } else { 3 };
+                let mut offset = flip(truth(h, k, degree), flipped);
+                for m in 0usize..bands {
+                    let z = raise(r - m * w, degree) + raise(11 + 3 * m + i, degree);
+                    for a in 0usize..257 { assert raise(a, degree) != z; }
+                    offset = cut(offset, z);
+                }
+                if b == 0 { check(&grid, b"offset2", i, offset); }
+                else if b == 1 { check(&grid, b"offset4", i, offset); }
+                else { check(&grid, b"offset6", i, offset); }
+            }
+        }
+        for b in 0usize..2 {
+            let base = if b == 0 { square } else { fourth };
+            let ring = band(base, r - w, r);
+            if b == 0 { check(&grid, b"shifted_ring", i, ring); } else { check(&grid, b"frame", i, ring); }
+            // Outside the disk, inside the band and beyond.
+            let core = flip(cut(base, raise(r - 2 * w, base.degree)), true);
+            let shells = band(core, r - w, r);
+            if b == 0 { check(&grid, b"shells2", i, shells); } else { check(&grid, b"shells4", i, shells); }
+        }
+    }
+}
+
+const RADII: [usize; 24] = [
+    17, 44, 65,
+    20, 47, 70,
+    25, 50, 74,
+    29, 53, 79,
+    23, 49, 82,
+    31, 59, 86,
+    35, 64, 91,
+    32, 61, 95,
+];
+
+// Centers cross whole and off-axis radii with intact and clipped edges.
+fn fresh_case(grid: &Grid, name: &[u8], block: usize, id: usize, degree: usize, radii: &[usize]) uses alloc, io {
+    let j = 4 * block + id;
+    let mut h = 98 + (43 * j + 11) % 60;
+    let mut k = 98 + (23 * j + 7) % 60;
+    if id >= 2 {
+        // Cross exactly one side. Every outer boundary stays below 98.
+        let edge = 24 + (17 * j + 11) % 31;
+        let which = (block + id) % 4;
+        if which == 0 { h = edge; }
+        else if which == 1 { k = edge; }
+        else if which == 2 { h = 255 - edge; }
+        else { k = 255 - edge; }
+    }
+    let off = if id % 2 == 1 { 7 + 3 * ((block + id / 2) % 4) } else { 0usize };
+    let mut t = flip(truth(h, k, degree), (block + id % 2 + id / 2) % 2 == 1);
+    for i in 0usize..radii.len() {
+        let z = raise(radii[i], degree) + raise(off, degree);
+        // Neither part is divisible by three, so no even power equals z.
+        assert off == 0 || z % 3 == 2;
+        t = cut(t, z);
+    }
+    check(&grid, &name, id, t);
+}
+
+fn fresh(grid: &Grid) uses alloc, io {
+    for block in 0usize..8 {
+        let degree = if block < 2 { 2 + 2 * block } else { 2 + 2 * ((block - 2) % 3) };
+        let count = if block < 2 { 1usize } else if block < 5 { 2 } else { 3 };
+        for id in 0usize..4 {
+            let row = 3 * ((block + 3 * id) % 8);
+            let mut radii = rings::indices(count);
+            for i in 0usize..count { radii[i] = RADII[row + 3 - count + i]; }
+            if block == 0 { fresh_case(&grid, b"fresh_disk2", block, id, degree, &radii); }
+            else if block == 1 { fresh_case(&grid, b"fresh_disk4", block, id, degree, &radii); }
+            else if block == 2 { fresh_case(&grid, b"fresh_ring2", block, id, degree, &radii); }
+            else if block == 3 { fresh_case(&grid, b"fresh_ring4", block, id, degree, &radii); }
+            else if block == 4 { fresh_case(&grid, b"fresh_ring6", block, id, degree, &radii); }
+            else if block == 5 { fresh_case(&grid, b"fresh_shells2", block, id, degree, &radii); }
+            else if block == 6 { fresh_case(&grid, b"fresh_shells4", block, id, degree, &radii); }
+            else { fresh_case(&grid, b"fresh_shells6", block, id, degree, &radii); }
+        }
+    }
+    // Separate bands only one to four units wide.
+    for id in 0usize..4 {
+        let degree = if id == 0 || id == 3 { 2usize } else { 2 * id + 2 };
+        let r = if id == 0 { 68usize } else if id == 1 { 76 } else if id == 2 { 85 } else { 92 };
+        let mut radii = rings::indices(2);
+        radii[0] = r - 1 - id;
+        radii[1] = r;
+        fresh_case(&grid, b"thin", 8, id, degree, &radii);
+    }
+}
+
+// The four functions in examples/learn-radial.
+fn paths(grid: &Grid) uses alloc, io {
+    let ring = cut(cut(truth(113, 131, 2), raise(34, 2)), raise(83, 2));
+    check(&grid, b"ring", 0, ring);
+    let quartic = cut(truth(142, 117, 4), raise(69, 4));
+    check(&grid, b"quartic", 0, quartic);
+    let frame = cut(cut(truth(104, 142, 4), raise(42, 4)), raise(88, 4));
+    check(&grid, b"frame", 0, frame);
+    let shells = cut(cut(cut(truth(136, 122, 2), raise(28, 2)), raise(62, 2)), raise(97, 2));
+    check(&grid, b"shells", 0, shells);
+}
+
+fn same(word: &[u8], expected: &[u8]) -> bool {
+    if word.len() != expected.len() { return false; }
+    for i in 0usize..word.len() { if word[i] != expected[i] { return false; } }
+    true
+}
+
+// The number after --cap=, or zero for any other option.
+fn limit(word: &[u8]) -> usize {
+    if word.len() < 7 || !same(&word[0usize..6], b"--cap=") { return 0; }
+    match std::decimal::parse_u64(&word[6usize..word.len()]) {
+        Some(n) => if n >= 2 && n <= 256 { n as usize } else { 0 },
+        None => 0,
+    }
+}
+
+// Zero for an unknown option, the panel numbers above, MODELS, TRACE, or
+// LIMITS plus a probe limit.
+fn option(word: &[u8]) -> usize {
+    if same(&word, b"--holdout") { return HOLDOUT; }
+    if same(&word, b"--fresh") { return FRESH; }
+    if same(&word, b"--paths") { return PATHS; }
+    if same(&word, b"--models") { return MODELS; }
+    if same(&word, b"--trace") { return TRACE; }
+    let n = limit(&word);
+    if n == 0 { 0 } else { LIMITS + n }
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: panel [--holdout|--fresh|--paths] [--models] [--trace] [--cap=2..256]\n");
+    2
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let mut models = false;
+    let mut trace = false;
+    let mut panel = DEFAULT;
+    let mut cap = 0usize;
+    let mut slot = 1usize;
+    let mut reading = true;
+    while reading {
+        let mut buf = [0u8; 16];
+        let size = os_arg(slot, &mut buf);
+        if size == -2 {
+            reading = false;
+        } else {
+            if size < 0 { return usage(); }
+            let choice = option(&buf[0usize..size as usize]);
+            if choice == MODELS { models = true; }
+            else if choice == TRACE { trace = true; }
+            else if choice >= LIMITS && cap == 0 { cap = choice - LIMITS; }
+            else if choice >= HOLDOUT && choice <= PATHS && panel == DEFAULT { panel = choice; }
+            else { return usage(); }
+        }
+        slot += 1;
+    }
+    // Every prefix is scored with --paths.
+    if panel == PATHS && cap != 0 { return usage(); }
+    let mut caps: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut caps, 47);
+    if panel == PATHS { for n in 2usize..49 { vec_push(&mut caps, n); } }
+    else if cap != 0 { vec_push(&mut caps, cap); }
+    else { for i in 0usize..11 { vec_push(&mut caps, CAPS[i]); } }
+    let side = if panel == DEFAULT { 32usize } else { WIDTH };
+    let pow = rings::powers();
+    let grid = Grid { side: side, models: models, trace: trace, pow: pow, caps: caps };
+    if trace { eprint_bytes(b"family,id,query,index,x,y,label,cuts,remaining,kind,predicted,alternatives\n"); }
+    print_str("family,id,side,policy,cap,queries,stop,remaining,errors");
+    if models { print_str(",degree,thresholds,h,k"); }
+    print_str("\n");
+    if panel == PATHS { paths(&grid); }
+    else if panel == FRESH { fresh(&grid); }
+    else {
+        if panel == DEFAULT { small_panel(&grid); }
+        shifted(&grid, panel == HOLDOUT);
+    }
+    0
+}
+
+#[test]
+fn the_shuffle_keeps_its_recorded_first_rows() uses alloc {
+    let sizes = [1usize, 2, 8, 12, 16, 20, 24, 32, 40, 48, 64, 72, 96];
+    let rows = [0usize, 1, 3, 8, 8, 17, 21, 21, 7, 31, 15, 58, 50];
+    for i in 0usize..13 { assert first_row(sizes[i]) == rows[i]; }
+}
+
+#[test]
+fn labels_follow_their_cutoffs() {
+    let ring = band(truth(10, 10, 2), 3, 5);
+    assert label(ring, 10, 12) == 0 && label(ring, 10, 13) == 1 && label(ring, 14, 13) == 1 && label(ring, 14, 14) == 0;
+    let turned = flip(ring, true);
+    assert label(turned, 10, 10) == 1 && label(turned, 13, 10) == 0;
+    let mut tilted = cut(truth(10, 10, 2), 8);
+    tilted.tilted = true;
+    // u*u + u*v + 2*v*v is 8 at (2, 1) and (-1, -2) gives 11.
+    assert label(tilted, 12, 11) == 0 && label(tilted, 9, 8) == 1;
+}

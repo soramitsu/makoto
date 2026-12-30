@@ -1,0 +1,216 @@
+// Validate a compact makoto.learn.observations.v1 document before
+// displaying any measurement. Type and teacher checks belong to resume.
+use std::byte_index::Key;
+use std::bytes::append;
+use std::bytes::equal;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+pub struct Issue {
+    pub reason: usize,
+    pub row: usize,
+    pub outside: bool,
+}
+
+pub const SCHEMA: usize = 1;
+pub const IDENTITY: usize = 2;
+pub const DOMAIN: usize = 3;
+pub const ROWS: usize = 4;
+pub const ROW: usize = 5;
+pub const VALUE: usize = 6;
+pub const INPUT: usize = 7;
+pub const INDEX: usize = 8;
+pub const ARITY: usize = 9;
+pub const SIDE: usize = 10;
+pub const REPEATED: usize = 11;
+pub const UNKNOWN: usize = 12;
+
+#[derive(Copy)]
+struct Number { start: usize, end: usize }
+
+// Canonical signed decimal strings compare exactly by sign, width and
+// digit order. Even a very wide cost needs no growing BigInt temporaries.
+// Empty ranges are reserved for absent interval endpoints.
+fn less(data: &[u8], a: Number, b: Number) -> bool {
+    let neg = data[a.start] == 45;
+    if neg != (data[b.start] == 45) { return neg; }
+    let n = a.end-a.start;
+    let m = b.end-b.start;
+    if n != m { return (n < m) != neg; }
+    for i in 0usize..n {
+        let x = data[a.start+i];
+        let y = data[b.start+i];
+        if x != y { return (x < y) != neg; }
+    }
+    false
+}
+
+fn number(doc: &[u8], pos: usize, data: &mut Vec<u8>) -> Option<Number> uses alloc {
+    let text = string(&doc,pos)?;
+    let start = data.len();
+    if !std::decimal::is_canonical_integer(&text) || !append(&mut data,&text) { return None; }
+    Some(Number { start: start, end: data.len() })
+}
+
+fn endpoints(doc: &[u8], pos: usize, data: &mut Vec<u8>,
+             side: &mut Vec<Number>) -> Option<()> uses alloc {
+    let values = array_offsets(&doc,pos)?;
+    if values.len() == 0 || !vec_try_reserve(&mut side,values.len()) { return None; }
+    for i in 0usize..values.len() {
+        let at = values[i];
+        let mut edge = Number { start: 0, end: 0 };
+        if !std::json::is_value(&doc,at,b"null") { let value = number(&doc,at,&mut data)?; edge = value; }
+        vec_push(&mut side,edge);
+    }
+    Some(())
+}
+
+// Nonempty bounds identify a box. Pools are indexed by the original row,
+// without allocating space proportional to the declared pool size.
+fn domain(doc: &[u8], pos: usize, data: &mut Vec<u8>,
+          lo: &mut Vec<Number>, hi: &mut Vec<Number>) -> Option<u64> uses alloc {
+    let table = index(&doc,pos)?;
+    // Each domain has three required fields. Decode any additional
+    // metadata too, even when only the human table will be printed.
+    if table.keys.len() > 3 {
+        let end = std::json::end(&doc,pos);
+        let metadata = std::json_order::sorted_utf8(&doc[pos..end])?;
+    }
+    let kind_pos = get(&table,b"kind")?;
+    let kind = string(&doc,kind_pos)?;
+    if !equal(&kind,b"box") {
+        let digest_pos = get(&table,b"digest")?;
+        let digest = string(&doc,digest_pos)?;
+        let row_count = get(&table,b"rows")?;
+        return std::json_value::unsigned(&doc,row_count);
+    }
+    let lo_pos = get(&table,b"min")?;
+    endpoints(&doc,lo_pos,&mut data,&mut lo)?;
+    let hi_pos = get(&table,b"max")?;
+    endpoints(&doc,hi_pos,&mut data,&mut hi)?;
+    if lo.len() != hi.len() { return None; }
+    for j in 0usize..lo.len() {
+        let l = lo[j];
+        let h = hi[j];
+        if l.end != 0 && h.end != 0 && less(&data,h,l) { return None; }
+    }
+    Some(0u64)
+}
+
+fn coordinates(doc: &[u8], pos: usize, data: &mut Vec<u8>,
+               lo: &[Number], hi: &[Number], issue: &mut Issue) -> Option<()> uses alloc {
+    issue.reason = INPUT;
+    let terms = array_offsets(&doc,pos)?;
+    if lo.len() != 0 && terms.len() != lo.len() { issue.reason = ARITY; return None; }
+    let mut inside = true;
+    for j in 0usize..terms.len() {
+        let x = number(&doc,terms[j],&mut data)?;
+        if lo.len() > 0 {
+            let l = lo[j];
+            let h = hi[j];
+            if (l.end != 0 && less(&data,x,l)) || (h.end != 0 && less(&data,h,x)) { inside = false; }
+            // A comma cannot appear in a canonical decimal coordinate.
+            if !append(&mut data,b",") { return None; }
+        }
+    }
+    if lo.len() != 0 && inside == issue.outside { issue.reason = SIDE; return None; }
+    Some(())
+}
+
+fn row(doc: &[u8], pos: usize, data: &mut Vec<u8>, keys: &mut Vec<Key>,
+       lo: &[Number], hi: &[Number], size: u64, issue: &mut Issue) -> Option<Number> uses alloc {
+    issue.reason = ROW;
+    let fields = index(&doc,pos)?;
+    let input = get(&fields,b"input");
+    let id = get(&fields,b"index");
+    let mut count = 1usize;
+    if input != None { count += 1; }
+    if id != None { count += 1; }
+    issue.reason = VALUE;
+    let cost_pos = get(&fields,b"value")?;
+    let cost = number(&doc,cost_pos,&mut data)?;
+    if count != fields.keys.len() { issue.reason = UNKNOWN; return None; }
+    issue.reason = ROW;
+    let mut first = data.len();
+    if lo.len() > 0 {
+        if id != None { return None; }
+        let p = input?;
+        coordinates(&doc,p,&mut data,&lo,&hi,&mut issue)?;
+    } else {
+        if issue.outside { return None; }
+        match input {
+            Some(p) => { coordinates(&doc,p,&mut data,&lo,&hi,&mut issue)?; },
+            None => {},
+        }
+        issue.reason = INDEX;
+        let p = id?;
+        let i = std::json_value::unsigned(&doc,p)?;
+        if i >= size { return None; }
+        first = data.len();
+        let end = std::json::end(&doc,p);
+        if !append(&mut data,&doc[p..end]) { return None; }
+    }
+    if !vec_try_reserve(&mut keys,1) { return None; }
+    let n = keys.len();
+    vec_push(&mut keys,Key { start: first, end: data.len(), value: n });
+    Some(cost)
+}
+
+pub fn validate(doc: &[u8], issue: &mut Issue) -> Option<usize> uses alloc {
+    issue.reason = SCHEMA;
+    let root = index(&doc,0)?;
+    let schema_pos = get(&root,b"schema")?;
+    let schema = string(&doc,schema_pos)?;
+    if !equal(&schema,b"makoto.learn.observations.v1") { return None; }
+    issue.reason = IDENTITY;
+    let item_pos = get(&root,b"item")?;
+    let item = string(&doc,item_pos)?;
+    let model_pos = get(&root,b"teacher_model")?;
+    let model = string(&doc,model_pos)?;
+    let output_pos = get(&root,b"output_type")?;
+    let output = string(&doc,output_pos)?;
+    let types_pos = get(&root,b"input_types")?;
+    let types = array_offsets(&doc,types_pos)?;
+    for i in 0usize..types.len() { let name = string(&doc,types[i])?; }
+    let mut count = 8usize;
+    match get(&root,b"guide") {
+        Some(p) => {
+            count += 1;
+            if !std::json::is_value(&doc,p,b"null") { let guide = string(&doc,p)?; }
+        },
+        None => {},
+    }
+    issue.reason = DOMAIN;
+    let mut lo: Vec<Number> = vec_new();
+    let mut hi: Vec<Number> = vec_new();
+    let mut data: Vec<u8> = vec_new();
+    let domain_pos = get(&root,b"domain")?;
+    let size = domain(&doc,domain_pos,&mut data,&mut lo,&mut hi)?;
+    let mut keys: Vec<Key> = vec_new();
+    let mut best = usize::MAX;
+    let mut low = Number { start: 0, end: 0 };
+    for group in 0usize..2 {
+        issue.reason = ROWS;
+        issue.outside = group != 0;
+        issue.row = usize::MAX;
+        let pos = if group == 0 { get(&root,b"observations") } else { get(&root,b"outside_domain") };
+        let at = pos?;
+        let rows = array_offsets(&doc,at)?;
+        for i in 0usize..rows.len() {
+            issue.row = i;
+            let cost = row(&doc,rows[i],&mut data,&mut keys,&lo,&hi,size,&mut issue)?;
+            if group == 0 && (best == usize::MAX || less(&data,cost,low)) {
+                best = i;
+                low = cost;
+            }
+        }
+    }
+    issue.row = usize::MAX;
+    if count != root.keys.len() { issue.reason = UNKNOWN; return None; }
+    // Sort only references. The original order determines the first
+    // minimum and the evaluation numbers in both output formats.
+    if !std::byte_index::sort_unique(&data,&mut keys) { issue.reason = REPEATED; return None; }
+    Some(best)
+}
