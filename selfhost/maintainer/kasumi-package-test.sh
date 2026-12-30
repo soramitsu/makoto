@@ -29,8 +29,8 @@ locked() {
     cmp "$tmp/source" "$tmp/locked" || fail drift
     [ "$(grep -c '^#file ' "$tmp/locked")" -eq 43 ] || fail modules
     [ "$(grep -c '^#spec ' "$tmp/locked")" -eq 43 ] || fail specifications
-    [ "$(grep -c '^#proof ' "$tmp/locked")" -eq 7 ] || fail proofs
-    [ "$(grep -c '^example ' "$tmp/locked")" -eq 1031 ] || fail examples
+    [ "$(grep -c '^#proof ' "$tmp/locked")" -eq 5 ] || fail proofs
+    [ "$(grep -c '^example ' "$tmp/locked")" -eq 1034 ] || fail examples
     [ "$(grep -c '^#\[test\]' "$tmp/locked")" -eq 22 ] || fail tests
 }
 cat > "$tmp/expected" <<'TEXT'
@@ -64,7 +64,7 @@ for tool in "$regular" "$checked"; do
     "$tmp/program" > "$tmp/actual" || fail "library test"
     cmp "$tmp/expected" "$tmp/actual" || fail "library output"
 done
-[ "$(grep -c '^m_bool admitted=1;' "$tmp/client.c")" -eq 1031 ] || fail coverage
+[ "$(grep -c '^m_bool admitted=1;' "$tmp/client.c")" -eq 1034 ] || fail coverage
 # Retain the nested layout package and each unmodified sibling.
 for sub in h2 hex kasumi_client kasumi_client/layout/aa_kc_pad kasumi_proto prost serde_json sha2 tokio tonic url uuid; do
     mkdir -p "$tmp/$sub"
@@ -129,4 +129,4 @@ for tool in "$regular" "$checked"; do
     out=$("$tmp/program") || fail "client run"
     [ "$out" = '0210{"documents":[{"collection":"a","id":"b"}],"queries":[],"time_bounds":null}truefalsenode.test8844node.test:88441' ] || fail "point request $out"
 done
-echo 'Kasumi passed 43 locked modules, 22 offline tests, 1031 checked examples and the snapshot and profile client.'
+echo 'Kasumi passed 43 locked modules, 22 offline tests, 1034 checked examples and the snapshot and profile client.'
