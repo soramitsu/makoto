@@ -38626,6 +38626,16 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   inferred phases and direct Ofuda replay. The task-levels audit
   checks the equivalence for every accepted index list, including
   empty and singleton results.
+* [The nested loop probe](../formal/lean/audit/S1/HostHeapNestedProbe.lean)
+  exercises loop heads, bodies, branches and switch arms. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapNestedProbe.lean"`.
+  It checked 20 exact runs, 120 cutoffs, fifteen mutations,
+  three exhausted searches and a trailing byte. The longest
+  decoded run took 676 ticks, 979 transitions and 115 draws.
+* [The computed-depth check](../formal/lean/audit/S1/HostMixedShutdownWorkerEvaluate.lean)
+  in the budget probe agreed with the exact three-lock run.
+  Search at depth two and a changed waiter both failed.
+  The computed search also rejected all three resource failures.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38665,8 +38675,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 16,449 declarations and 4,161 named conclusions
-in 1,366 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 16,627 declarations and 4,197 named conclusions
+in 1,378 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

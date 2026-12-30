@@ -1,3 +1,4 @@
+import HostMixedShutdownWorkerEvaluate
 import HostMixedShutdownBudgetEntry
 import HostMixedShutdownPassageBalanceRoutes
 import HostTaskRoundWorkerCut
@@ -54,6 +55,13 @@ private def trial (p : Schema.Program) (b : Budget) (expected : Expected) : IO U
     let some (.live 14 w) := s.tasks.read 2 | bad "worker"
     let status := (Duration.SharedEntry.reply w 7).status
     unless w.ctrl.live.fid == 7 && status == (if k < 3 then 1 else 0) do bad s!"read at {k}"
+    if k == 0 then
+      let enough := Workers.evaluate p b 1 w
+      unless enough == (expected == .complete) do bad "computed allowance"
+      if enough then
+        unless Workers.accepts p b 3 1 w do bad "three locks"
+        if Workers.accepts p b 2 1 w || Workers.evaluate p b 0 w then bad "insufficient route"
+        IO.println "The computed depth agrees with three locks. Two locks and a changed waiter failed."
     match d.dispatch w with
     | .fault .invalid => do
       if expected == .shallow then

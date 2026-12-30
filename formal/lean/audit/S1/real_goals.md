@@ -5573,6 +5573,21 @@ remaining behavioral premise covers the returned indices,
 with safety for every caller budget and a totality threshold
 for each nonpartial entry.
 
+[The nested scanner](HostHeapNestedScan.lean) composes across
+sequences and both conditional and switch arms. It accepts
+loops in a loop head or body. [Nested entry](HostHeapNestedSafety.lean)
+preserves the same arbitrary-budget conclusion. A root still
+needs a final return and calls use the existing helper grammar.
+Early returns, breaks and continues remain open.
+
+[The depth theorem](HostMixedShutdownWorkerDepth.lean)
+charges at least 24 ticks per lock on the latest path.
+Divide the unspent ticks by 24 for a sufficient search depth.
+[The executable test](HostMixedShutdownWorkerEvaluate.lean)
+succeeds exactly when some depth works. In that case all and
+only depths at least the observed lock count succeed. This
+removes the need to guess a bound for each worker.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
