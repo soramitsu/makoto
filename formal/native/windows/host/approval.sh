@@ -23,9 +23,11 @@ policy_name() {
 fixture_file() {
     case $1 in tls|crypto) echo "$reviews/provider-signatures.json" ;; *) echo "$reviews/signatures.json" ;; esac
 }
-# A production policy may name neither key of the checked-in fixtures.
-fixture_keys() {
-    jq -acs 'map(.reviewer)' "$reviews/signatures.json" "$reviews/provider-signatures.json" >"$1"
+# A production policy may name neither key of the checked-in fixtures. The
+# checker takes both keys from the original text of the two files.
+fixture_reviews() {
+    { printf '[' && embed "$reviews/signatures.json" && printf ',' &&
+        embed "$reviews/provider-signatures.json" && printf ']'; } >"$1" || exit 1
 }
 
 check_delegation() {
@@ -34,13 +36,15 @@ check_delegation() {
 }
 
 # check_signatures OUTPUT operator|fixture SUBJECT POLICY SIGNATURES
-# writes the review record after verifying each selected signature.
+# writes the review record after verifying each selected signature. Every
+# step ends the command by itself when it fails. The number of verified
+# signatures must equal the number of selected reviewers.
 check_signatures() (
     output=$1 role=$2 subject=$3 policy=$4 signatures=$5
-    scratch=$(mktemp -d "$work/review.XXXXXXXX")
+    scratch=$(mktemp -d "$work/review.XXXXXXXX") || exit 1
     case $role in
         operator)
-            fixture_keys "$scratch/blocked"
+            fixture_reviews "$scratch/blocked"
             check "$scratch/record" review_policy record "$policy" "$scratch/blocked" "$signatures" "$subject" ;;
         fixture) check "$scratch/record" review_policy fixture-record "$policy" "$signatures" "$subject" ;;
         *) die "unknown review role $role" ;;
@@ -51,7 +55,9 @@ check_signatures() (
         .reviewers==(.reviewers|unique) and all(.reviewers[];test("^[0-9a-f]{64}$"))' \
         "$scratch/record" >/dev/null || die 'invalid review identity or threshold'
     find_openssl
-    jq -r '.reviewers[]' "$scratch/record" >"$scratch/keys"
+    jq -r '.reviewers[]' "$scratch/record" >"$scratch/keys" || exit 1
+    selected=$(jq '.reviewers|length' "$scratch/record") || exit 1
+    verified=0
     while IFS= read -r key; do
         # RFC 8410 public key with the 32 bytes from the policy.
         printf '302a300506032b6570032100%s' "$key" | xxd -r -p >"$scratch/key"
@@ -61,8 +67,10 @@ check_signatures() (
             cat "$scratch/openssl" >&2
             die 'invalid signature for trusted reviewer'
         }
+        verified=$((verified+1))
     done <"$scratch/keys"
-    mv "$scratch/record" "$output"
+    [ "$verified" = "$selected" ] || die 'invalid review identity or threshold'
+    mv "$scratch/record" "$output" || exit 1
     rm -rf "$scratch"
 )
 
@@ -72,20 +80,20 @@ operator_inputs() (
     if [ -z "${MAKOTO_WINDOWS_POLICIES:-}" ] || [ -z "${MAKOTO_WINDOWS_SIGNATURES:-}" ]; then
         die 'production needs independent operator policies and signatures'
     fi
-    scratch=$(mktemp -d "$work/operator.XXXXXXXX")
-    printf '%s' "$MAKOTO_WINDOWS_POLICIES" >"$scratch/policies"
-    printf '%s' "$MAKOTO_WINDOWS_SIGNATURES" >"$scratch/signatures"
-    fixture_keys "$scratch/blocked"
+    scratch=$(mktemp -d "$work/operator.XXXXXXXX") || exit 1
+    printf '%s' "$MAKOTO_WINDOWS_POLICIES" >"$scratch/policies" || exit 1
+    printf '%s' "$MAKOTO_WINDOWS_SIGNATURES" >"$scratch/signatures" || exit 1
+    fixture_reviews "$scratch/blocked"
     check "$1" review_policy inputs "$scratch/policies" "$scratch/blocked" "$scratch/signatures"
     rm -rf "$scratch"
 )
 
 # approval_record OUTPUT NAME SUBJECT INPUTS
 approval_record() (
-    scratch=$(mktemp -d "$work/record.XXXXXXXX")
-    pin=$(digest review "$3")
-    jq -j --arg name "$(policy_name "$2")" '.[0][$name]' "$4" >"$scratch/policy"
-    encode --arg pin "${pin#sha256:}" '.[1][$pin] // {}' "$4" >"$scratch/signatures"
-    check_signatures "$1" operator "$3" "$scratch/policy" "$scratch/signatures"
+    scratch=$(mktemp -d "$work/record.XXXXXXXX") || exit 1
+    pin=$(digest review "$3") || exit 1
+    jq -j --arg name "$(policy_name "$2")" '.[0][$name]' "$4" >"$scratch/policy" || exit 1
+    encode --arg pin "${pin#sha256:}" '.[1][$pin] // {}' "$4" >"$scratch/signatures" || exit 1
+    check_signatures "$1" operator "$3" "$scratch/policy" "$scratch/signatures" || exit 1
     rm -rf "$scratch"
 )

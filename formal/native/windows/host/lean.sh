@@ -63,9 +63,11 @@ in_proof() {
 # leaves its transcript in DIRECTORY.logs/MODULE.
 compile_module() {
     proof=$1 module=$2
-    transcript=$1.logs/$2
-    if ! in_proof lean -s 131072 -j 2 -o "$module.olean" "$module.lean" >"$transcript" 2>&1 ||
-            grep -Fq 'warning:' "$transcript"; then
+    transcript=$1.logs/$2 lean_status=0 warned=0
+    in_proof lean -s 131072 -j 2 -o "$module.olean" "$module.lean" >"$transcript" 2>&1 || lean_status=$?
+    # Status 1 of grep is the only proof that there is no warning.
+    grep -Fq 'warning:' "$transcript" || warned=$?
+    if [ "$lean_status" != 0 ] || [ "$warned" != 1 ]; then
         echo "$module failed Lean checking" >&2
         cat "$transcript" >&2
         exit 1
@@ -113,9 +115,8 @@ check_names() (
 )
 # one_theorem LOG NAME requires the transcript of exactly one theorem.
 one_theorem() {
-    printf "'%s' depends on axioms: [propext, Classical.choice, Quot.sound]\n" "$2" >"$1.expected"
-    lines "$1" >"$1.actual"
-    lines "$1.expected" | cmp -s - "$1.actual"
+    printf "'%s' depends on axioms: [propext, Classical.choice, Quot.sound]\n" "$2" >"$1.theorem" &&
+        lines "$1.theorem" >"$1.expected" && lines "$1" >"$1.actual" && cmp -s "$1.expected" "$1.actual"
 }
 
 # compile_job JOBS DIRECTORY INDEX compiles one [module, source, expected]
@@ -125,15 +126,15 @@ compile_job() {
     sed -n "$(($3+1))p" "$1" >"$job/row"
     job_module=$(jq -r '.[0]' "$job/row")
     case $job_module in ''|*[!A-Za-z0-9_]*) die "invalid proof module $job_module" ;; esac
-    if jq -e '.[1]==null' "$job/row" >/dev/null; then
-        stage_module "$2" "$job_module"
-    else
+    if own_source "$job/row"; then
         jq -j '.[1]' "$job/row" >"$2/$job_module.lean"
+    else
+        stage_module "$2" "$job_module"
     fi
     compile_module "$2" "$job_module"
-    if jq -e '.[2]|type=="object"' "$job/row" >/dev/null; then
+    if holds "$job/row" '.[2]|type=="object"'; then
         check_proof_log "$(jq -r '.[2].stage' "$job/row")" "$(jq -r '.[2].name' "$job/row")" "$2.logs/$job_module"
-    elif [ -s "$2.logs/$job_module" ] || jq -e '.[2]!=[]' "$job/row" >/dev/null; then
+    elif [ -s "$2.logs/$job_module" ] || holds "$job/row" '.[2]!=[]'; then
         jq -c '.[2]' "$job/row" >"$job/names"
         check_names "$job_module" "$2.logs/$job_module" "$job/names"
     fi

@@ -29,6 +29,13 @@ MAKOTO_IO_EXPECTATIONS=${MAKOTO_IO_EXPECTATIONS:-$(build io_expectations)}
 export MAKOTO_PE_CASES="$cases" MAKOTO_SCHEDULER_CASES="$driver" MAKOTO_IO_EXPECTATIONS
 cd "$tmp"
 
+# A host has to refuse the same inputs whichever shell starts it. Bash
+# differs from its POSIX mode, which common.sh selects.
+shells='sh'
+for shell in bash dash; do
+    if command -v "$shell" >/dev/null 2>&1; then shells="$shells $shell"; fi
+done
+
 # Bash 3.2 would leave with status 0 in the first four cases.
 cat >early <<'EOF'
 set -eu
@@ -47,14 +54,16 @@ esac
 finished=yes
 EOF
 echo 'if true; then' >broken
-for end in unset required syntax stop prefixed worker; do
-    if sh ./early "$win" "$end" "$tmp/broken" >partial 2>error; then
-        echo "accepted a host command that ended early by $end" >&2
-        exit 1
-    fi
+for shell in $shells; do
+    for end in unset required syntax stop prefixed worker; do
+        if "$shell" ./early "$win" "$end" "$tmp/broken" >partial 2>error; then
+            echo "accepted a host command that ended early by $end in $shell" >&2
+            exit 1
+        fi
+    done
+    "$shell" ./early "$win" none "$tmp/broken"
 done
-sh ./early "$win" none "$tmp/broken"
-echo 'Refused six early ends of a host command.'
+echo "Refused six early ends of a host command in each of: $shells."
 
 # refuse STATUS LAST-LINE COMMAND... permits earlier lines on stderr.
 refuse() {
@@ -69,6 +78,53 @@ refuse() {
 }
 same() { if [ "$1" != "$2" ]; then echo "expected '$2', got '$1'" >&2; exit 1; fi; }
 digest() { shasum -a 256 "$1" | cut -d ' ' -f1; }
+
+# A row that jq cannot read must not count as a row without a source.
+cat >row <<'EOF'
+set -eu
+win=$1
+. "$win/host/common.sh"
+. "$win/host/schedules.sh"
+if own_source "$2"; then echo source; else echo checkout; fi
+finished=yes
+EOF
+for shell in $shells; do
+    printf '["Model","source",[]]' >job
+    same "$("$shell" ./row "$win" job)" source
+    printf '["Model",null,[]]' >job
+    same "$("$shell" ./row "$win" job)" checkout
+    for text in '["Model",null,[]' '["Model",null]' '["Model"]' '["Model",1,[]]' '{"1":null}' '[] []' null ''; do
+        printf '%s' "$text" >job
+        refuse 1 'invalid JSON in job' "$shell" ./row "$win" job
+    done
+done
+echo 'Refused eight malformed proof rows.'
+
+# The interpreter names the exit status of the program it ran. A stopped
+# interpreter differs from that record or leaves none. Octet really returns
+# statuses that a shell also uses for signals.
+cat >interpreter <<'EOF'
+#!/bin/sh
+printf '%s\n' '{"kind":"status","component":"Makotoc","message":"front end checked octet (S0; Core id)"}' >&2
+printf output
+if [ -n "$MODEL_RECORD" ]; then printf '{"kind":"run","unknown_checks":0,"exit_status":%s}\n' "$MODEL_RECORD" >&2; fi
+if [ "$MODEL_END" = signal ]; then kill -KILL $$; fi
+exit "$MODEL_END"
+EOF
+chmod +x interpreter
+reference() {
+    env MODEL_RECORD="$1" MODEL_END="$2" "$shell" "$win/receipt.sh" reference "$tmp/interpreter" "$tmp" id status </dev/null
+}
+for shell in $shells; do
+    for value in 0 1 77 139 255; do
+        same "$(reference "$value" "$value")" output
+        same "$(cat status)" "$value"
+    done
+    for end in ':signal' '0:signal' '9:signal' ':0' ':139' '7:0' '0:139' '139:0'; do
+        refuse 1 'invalid Windows receipt or interpreter transcript' reference "${end%:*}" "${end#*:}"
+    done
+done
+echo 'Accepted five recorded exit statuses and refused eight stopped or contradicted interpreters.'
 
 # The complete order of Lean calls and every generated source must equal
 # the audit issued by the replaced Python host for the same image and Core.
@@ -131,19 +187,85 @@ signatures() {
         jq -cn --arg pin "$pin" --arg key "$(cat "${pair%:*}.id")" --arg sig "$(xxd -p -c 200 "${pair#*:}.sig")" '{($pin):{($key):$sig}}'
     done | jq -cs 'reduce .[] as $row ({}; .*$row)'
 }
+approval=$win/approval.sh
 record() {
-    MAKOTO_WINDOWS_POLICIES=$(cat policies) MAKOTO_WINDOWS_SIGNATURES=$1 sh "$win/approval.sh" record mask subject
+    env MAKOTO_WINDOWS_POLICIES="$(cat policies)" MAKOTO_WINDOWS_SIGNATURES="$1" "$shell" "$approval" record mask subject
 }
-record "$(signatures a:a c:c)" >accepted
 jq -jr .console policies >console.toml
-jq -e --arg pin "sha256:$pin" --arg policy "$(digest console.toml)" --rawfile a a.id --rawfile c c.id \
-    '.=={subject:$pin,policy_sha256:$policy,required:2,reviewers:([$a,$c]|map(rtrimstr("\n"))|sort)}' accepted >/dev/null
-refuse 1 'invalid signature for trusted reviewer' record "$(signatures a:a c:b)"
-refuse 1 'invalid signature for trusted reviewer' record "$(signatures a:c b:b)"
-refuse 1 'invalid Windows review policy or detached signatures' record "$(signatures a:a)"
-grep -Fxq 'reviewer quorum not met' error
-refuse 1 'production needs independent operator policies and signatures' record ''
+for shell in $shells; do
+    record "$(signatures a:a c:c)" >accepted
+    jq -e --arg pin "sha256:$pin" --arg policy "$(digest console.toml)" --rawfile a a.id --rawfile c c.id \
+        '.=={subject:$pin,policy_sha256:$policy,required:2,reviewers:([$a,$c]|map(rtrimstr("\n"))|sort)}' accepted >/dev/null
+    refuse 1 'invalid signature for trusted reviewer' record "$(signatures a:a c:b)"
+    refuse 1 'invalid signature for trusted reviewer' record "$(signatures a:c b:b)"
+    refuse 1 'invalid Windows review policy or detached signatures' record "$(signatures a:a)"
+    grep -Fxq 'reviewer quorum not met' error
+    refuse 1 'production needs independent operator policies and signatures' record ''
+done
 echo 'Verified two of three Ed25519 reviewers and refused exchanged, foreign and missing signatures.'
+
+# Run the bundle command on one synthetic release in a private checkout,
+# whose signature file and policy name the fresh key a. The stand-in for the
+# policy reader only shortens the list of archives.
+hosts=$tmp/checkout/formal/native/windows reviews=$tmp/checkout/scripts/windows-reviews
+mkdir -p "$hosts/host" "$reviews/policies"
+cp "$here"/*.sh "$hosts/host/"
+cp "$win/release_bundle.sh" "$win/approval.sh" "$hosts/"
+cp "$root/scripts/windows-reviews/provider-signatures.json" "$reviews/"
+signer=$(cat a.id)
+printf '[specification]\nreview_attestations = 1\nreviewers = ["ed25519:%s"]\n' "$signer" >"$reviews/policies/console.toml"
+"$OPENSSL" pkey -in a.key -pubout -out "$signer.pem"
+# shellcheck disable=SC1091,SC2034
+(
+    . "$win/review_policy/release.sh"
+    work=$tmp ssl=$OPENSSL
+    fixture octet 11 1 release
+)
+MAKOTO_BUNDLE_READER=${MAKOTO_BUNDLE_READER:-$(build bundle_reader)}
+policy_reader=${MAKOTO_REVIEW_POLICY:-$(build review_policy)}
+export MAKOTO_BUNDLE_READER policy_reader
+cat >selected <<'EOF'
+#!/bin/sh
+if [ "$1" = inventory ]; then printf '["octet"]'; else exec "$policy_reader" "$@"; fi
+EOF
+chmod +x selected
+archive() {
+    mkdir "$1"
+    ( cd release && zip -q -X "../$1/octet.zip" -@ <names )
+}
+bundle() { env MAKOTO_REVIEW_POLICY="$tmp/selected" "$shell" "$hosts/release_bundle.sh" aarch64 reviewed --unsigned --inputs "$1"; }
+jq -cj .fixture release/request >signatures.json
+archive good
+# Change one digit in the archive and in the signature file. Both still
+# agree, so that only OpenSSL can notice.
+signature=$(jq -r .approvals.octet.signature signatures.json)
+case $signature in 0*) forged=1${signature#?} ;; *) forged=0${signature#?} ;; esac
+printf '%s' "$forged" | xxd -r -p >"release/reviews/$signer.sig"
+archive forged
+jq -cj --arg forged "$forged" '.approvals.octet.signature=$forged' signatures.json >forged.json
+other=$(jq -r .reviewer "$reviews/provider-signatures.json")
+sed "s/\"reviewer\":\"$signer\"/&,\"reviewer\":\"$other\"/" signatures.json >hidden.json
+sed "s/\"reviewer\":\"$signer\"/\"reviewer\":\"$other\",&/" signatures.json >repeated.json
+for file in forged hidden repeated; do
+    if cmp -s signatures.json "$file.json"; then echo "unchanged $file signatures" >&2; exit 1; fi
+done
+approval=$hosts/approval.sh
+for shell in $shells; do
+    cp signatures.json "$reviews/signatures.json"
+    same "$(bundle good)" 'aarch64 reviewed octet checked 11 witnesses'
+    refuse 1 'invalid Windows review policy or detached signatures' bundle forged
+    refuse 1 'invalid Windows review policy or detached signatures' record "$(signatures a:a c:c)"
+    grep -Fxq 'CI fixture keys cannot authorize a production release' error
+    cp forged.json "$reviews/signatures.json"
+    refuse 1 'invalid signature for trusted reviewer' bundle forged
+    # The last of two equal names is the valid one for the archive. In the
+    # other file it would hide a key that no production policy may name.
+    cp repeated.json "$reviews/signatures.json"
+    refuse 1 'invalid Windows review policy or detached signatures' bundle good
+    cp hidden.json "$reviews/signatures.json"
+    refuse 1 'invalid Windows review policy or detached signatures' record "$(signatures a:a c:c)"
+done
+echo "Checked a synthetic archive and refused a forged signature and repeated names in each of: $shells."
 
 # Run the complete scheduler probe on modeled Windows programs. Check
 # their order and refuse each wrong history, file, status and walk result.
@@ -159,6 +281,7 @@ cp files model/files
 cp "$here/windows_model.sh" model/bin/model
 for name in uname cygpath cmd.exe clang.exe lld-link.exe; do cp model/bin/model "model/bin/$name"; done
 export MODEL="$tmp/model"
+
 probe() {
     arch=$1
     shift

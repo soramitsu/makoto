@@ -3,6 +3,11 @@
 # complete files and run the external tools. A command sets `win` to the
 # directory above this one before loading the file.
 # shellcheck shell=sh disable=SC2154
+
+# Outside POSIX mode bash drops `set -e` inside a command substitution, so
+# a check that failed there would go unnoticed.
+# shellcheck disable=SC3040
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 native=$(CDPATH='' cd -- "$win/.." && pwd -P)
 root=$(CDPATH='' cd -- "$native/../.." && pwd -P)
 start=$PWD
@@ -129,10 +134,8 @@ attempt() {
     sink=$1
     locate "$2"
     shift 2
-    if "$checker" "$@" >"$sink.partial" 2>"$sink.log" && [ -s "$sink.partial" ]; then
-        mv -f "$sink.partial" "$sink"
-        return 0
-    fi
+    if "$checker" "$@" >"$sink.partial" 2>"$sink.log" && [ -s "$sink.partial" ] &&
+            mv -f "$sink.partial" "$sink"; then return 0; fi
     rm -f "$sink" "$sink.partial"
     if [ ! -s "$sink.log" ]; then echo 'invalid Core inputs' >"$sink.log"; fi
     return 1
@@ -167,18 +170,31 @@ prefixed() {
     prefix='' brief=false
 }
 
+# holds FILE FILTER answers a question about one JSON value. Only true and
+# false are answers. Anything else, such as a file that jq cannot read, is
+# a refusal, because a caller would otherwise skip a check.
+holds() {
+    answer=$(jq -c "$2" "$1") || die "invalid JSON in $1"
+    case $answer in true) return 0 ;; false) return 1 ;; *) die "invalid JSON in $1" ;; esac
+}
 # Sorted compact ASCII JSON without a final newline.
 encode() { jq -acjS "$@"; }
+# Require a file with one JSON value. jq would ignore a NUL byte together
+# with everything that follows it.
+require_json() {
+    { tr -d '\000' <"$1" | cmp -s - "$1" && jq -es 'length==1' <"$1" >/dev/null; } 2>/dev/null ||
+        die "invalid JSON in $1"
+}
 # Print the original text of a file holding one JSON value. The checkers
 # refuse repeated names, which a JSON parser would silently drop here.
 embed() {
-    jq -es 'length==1' "$1" >/dev/null 2>&1 || die "invalid JSON in $1"
+    require_json "$1"
     cat "$1"
 }
 # Compact one JSON document whose repeated names have no meaning here.
 canonical() {
-    jq -acjSs 'if length==1 then .[0] else error("expected one JSON value") end' "$1" 2>/dev/null ||
-        die "invalid JSON in $1"
+    require_json "$1"
+    encode . "$1" || die "invalid JSON in $1"
 }
 # Add the original text of a JSON file to the nonempty object on stdin.
 attach() {

@@ -108,7 +108,8 @@ check_native() {
     observation=0
     while IFS= read -r row <&4; do
         printf '%s' "$row" >"$work/scenario"
-        name=$(jq -r '.[0]' "$work/scenario") source=$(jq -r '.[1]' "$work/scenario")
+        name=$(jq -r '.[0]' "$work/scenario")
+        source=$(jq -r '.[1]' "$work/scenario")
         denied=$(jq -r '.[2]//"none"' "$work/scenario")
         present "$work/images/$name.exe"
         matches "$name: changed executable" source "$inputs/$name.exe" "$work/images/$name.exe"

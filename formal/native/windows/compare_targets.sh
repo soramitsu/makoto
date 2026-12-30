@@ -48,13 +48,12 @@ check_source() {
         die "$source_label"
     fi
 }
-# check_sources DIRECTORY JOBS compares each [module, source, expected] row.
-# A null source names a file of this checkout, which the archive reader has
-# already compared.
+# check_sources DIRECTORY JOBS compares each row that has its own source.
+# The archive reader has already compared the modules of this checkout.
 check_sources() {
     while IFS= read -r row <&5; do
         printf '%s' "$row" >"$work/row"
-        if jq -e '.[1]!=null' "$work/row" >/dev/null; then
+        if own_source "$work/row"; then
             source_module=$(jq -r '.[0]' "$work/row")
             case $source_module in ''|*[!A-Za-z0-9_]*) die "invalid proof module $source_module" ;; esac
             jq -j '.[1]' "$work/row" >"$work/expected"

@@ -112,8 +112,12 @@ prepare one from the bootstrap snapshot.
 The [process host test](host/test.sh) replaces Lean and the Windows
 programs with models. It checks which modules reach Lean, in which order
 and with which source, and that each modeled failure stops the command. It
-proves nothing about a module. Set `CLANG` to a Clang that targets Windows to
-check the service objects too. The [observer](host/observer.c) makes the Kernel32
+proves nothing about a module. It also starts the hosts with `bash` and
+`dash` when they are installed. One case changes a digit of a reviewer
+signature in both an archive and the signature file, so that only OpenSSL
+can notice. Other cases repeat names in the signature files and stop the
+interpreter. Set `CLANG` to a Clang that targets Windows to check the
+service objects too. The [observer](host/observer.c) makes the Kernel32
 checks that a shell cannot. It has compiled for both targets and still
 needs its first run on Windows.
 

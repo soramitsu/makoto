@@ -161,8 +161,10 @@ audit() {
     echo "$arch proving input streams and all 32-bit read errors"
     read_inputs "$directory"
     for path in "$directory"/*.lean; do
-        printf '%s %s\n' "$(sha256 "$path")" "${path##*/}"
-    done | jq -acRn '[inputs|split(" ")|{(.[1]):.[0]}]|add' >"$work/sources"
+        pin=$(sha256 "$path")
+        printf '%s %s\n' "$pin" "${path##*/}"
+    done >"$work/source.rows"
+    jq -acRn '[inputs|split(" ")|{(.[1]):.[0]}]|add' "$work/source.rows" >"$work/sources"
     jq -an --indent 2 --arg arch "$arch" --argjson mutations "$has_mutations" --slurpfile origin "$work/origin" \
         --slurpfile entries "$work/entries.json" --slurpfile sources "$work/sources" \
         '{architecture:$arch,provenance:$origin[0],entries:$entries[0],mutations:$mutations,
@@ -332,7 +334,7 @@ contracts() {
         jq -c --arg name "$name" '{($name):.}' "$work/bound" >>"$work/entries.rows"
     done 4<"$work/counts"
     jq -es '[.[][][1]]|unique|length==1' "$work/entries.rows" >/dev/null || die 'mixed Windows toolchains'
-    jq -c 'map_values({core:.[0]})' "$work/entries.rows" | encode -s add >"$work/entries.json"
+    encode -s 'map(map_values({core:.[0]}))|add' "$work/entries.rows" >"$work/entries.json"
     directory=$work/proof generated=$work/generated
     mkdir "$directory" "$generated"
     prepare_toolchain "$directory"

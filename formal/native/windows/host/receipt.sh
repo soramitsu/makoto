@@ -73,12 +73,23 @@ check_seals() (
 # interpret KAMOTSU PACKAGE CORE INPUT OUTPUT sets reference_status.
 # `run` names the program it interprets on stderr and leaves stdout alone.
 # A separate `check` could observe another snapshot of the sources.
+#
+# The shell reports a signal as 128 plus its number, and octet returns all
+# of these values itself. The last message of the interpreter gives the
+# status of the program. The checker requires that record and compares it,
+# so an interpreter that was stopped is refused.
 interpret() {
     reference_status=0
+    rm -f "$5" "$5.messages"
     ( cd "$2" && PATH='' KAMOTSU_EVIDENCE_CACHE=off "$1" --message-format json --package "$2" run \
         <"$4" >"$5" 2>"$5.messages" ) || reference_status=$?
     encode -n --arg core "$3" --argjson status "$reference_status" '{core:$core,status:$status}' >"$5.request"
-    check "$5.checked" receipt_checks reference "$5.request" "$5.messages"
+    attempt "$5.checked" receipt_checks reference "$5.request" "$5.messages" || {
+        explain
+        if [ "$reference_status" -gt 128 ] && [ -f "$5.messages" ]; then cat "$5.messages" >&2; fi
+        cat "$5.checked.log" >&2
+        exit 1
+    }
 }
 
 producer_options='--run-id --attempt --commit'
@@ -120,7 +131,8 @@ verify_attestation() {
     check "$1.command" build_identity command "$1.request" "$2" "$3"
     # The checker fixed every argument except the path of the manifest.
     (
-        eval "set -- $(jq -r '@sh' "$1.command")"
+        words=$(jq -r '@sh' "$1.command") || exit 1
+        eval "set -- $words"
         status=0
         "$@" || status=$?
         [ "$status" = 0 ] || die "gh attestation verify returned exit status $status"

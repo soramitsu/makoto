@@ -12,6 +12,12 @@ schedule() (
     check "$output" write_sources "$output.request"
     rm -f "$output.request" "$output.log"
 )
+# own_source ROW tells whether a [module, source, expected] row supplies its
+# source. A null source names a module of this checkout.
+own_source() {
+    holds "$1" 'if type=="array" and length==3 and (.[1]|type=="null" or type=="string") then .[1]!=null
+        else error("not a proof row") end'
+}
 # object OUTPUT ROWS joins one-member objects in order.
 object() { jq -acjs 'add // {}' "$2" >"$1"; }
 model_kind() { if [ "$1" = writes ]; then echo writer; else echo reader; fi; }
@@ -51,7 +57,7 @@ schedule_controls() (
         encoded=true
         case $kind in
             '') check "$scratch/source" pair_sources "$scratch/request"
-                if jq -e '.task!="coverage"' "$scratch/request" >/dev/null; then encoded=false; fi ;;
+                if holds "$scratch/request" '.task!="coverage"'; then encoded=false; fi ;;
             Octet) cp "$win/comparison/Octet.lean.in" "$scratch/source" ;;
             *[!A-Za-z]*) die "invalid schedule kind $kind" ;;
             *) check "$scratch/source" comparison render "$scratch/request" "$win/comparison/$kind.lean.in" ;;

@@ -39,9 +39,11 @@ export_release() (
         '{package:$package,generation:$generation,destination:$destination,provider:($provider!=""),
           signatures:$signatures,unix:($windows|not)}' >"$scratch/request"
     # Preserve the member order and spacing of the existing verifier record.
-    embed "$4" | jq -j 'def text: tojson|if explode|all(.[];.<127) then . else error("non-ASCII verdict") end;
+    embed "$4" >"$scratch/record"
+    jq -j 'def text: tojson|if explode|all(.[];.<127) then . else error("non-ASCII verdict") end;
         def spaced: if type=="object" then "{"+([to_entries|sort_by(.key)[]|(.key|text)+": "+(.value|spaced)]|join(", "))+"}"
-            elif type=="array" then "["+(map(spaced)|join(", "))+"]" else text end; spaced' >"$scratch/verdict"
+            elif type=="array" then "["+(map(spaced)|join(", "))+"]" else text end; spaced' \
+        "$scratch/record" >"$scratch/verdict"
     attempt "$scratch/result" bundle_zip "$scratch/request" "$scratch/verdict" "$subject" "$provider" || {
         cat "$scratch/result.log" >&2
         die "Windows archive production failed for $name"
@@ -51,15 +53,15 @@ export_release() (
 
 # checked_members ARCHIVE DIRECTORY requires the native decoder and the
 # separate ZIP reader to agree in order. DIRECTORY receives the snapshot,
-# the member names and one numbered file for each member.
+# the member names and one numbered file for each member. Every step here
+# and in verified_release ends the command by itself when it fails.
 checked_members() {
-    mkdir "$2"
-    cp "$1" "$2/archive.zip"
+    { mkdir "$2" && cp "$1" "$2/archive.zip"; } || exit 1
     check "$2/manifest" bundle_reader "$2/archive.zip"
-    jq -r '.[][0]' "$2/manifest" >"$2/names"
+    jq -r '.[][0]' "$2/manifest" >"$2/names" || exit 1
     unzip -Z1 "$2/archive.zip" >"$2/listed" || die 'mismatched or duplicated Windows ZIP member'
     cmp -s "$2/names" "$2/listed" || die 'mismatched or duplicated Windows ZIP member'
-    jq -r '.[]|"\(.[2]) \(.[1]) \(.[0])"' "$2/manifest" >"$2/rows"
+    jq -r '.[]|"\(.[2]) \(.[1]) \(.[0])"' "$2/manifest" >"$2/rows" || exit 1
     member=0
     while read -r pin length name; do
         # No path from an archive is ever created on disk. The name selects
@@ -71,6 +73,7 @@ checked_members() {
         fi
         member=$((member+1))
     done <"$2/rows"
+    [ "$member" = "$(jq length "$2/manifest")" ] || die 'mismatched or duplicated Windows ZIP member'
 }
 # Set member_path to the file holding one named member.
 find_member() {
@@ -79,27 +82,29 @@ find_member() {
     member_path=$1/$member
 }
 
-# verified_release ARCHIVE ARCH NAME DIRECTORY prints the witness count.
-verified_release() {
-    checked_members "$1" "$4"
-    manifest=$(fixture_file "$3")
-    encode --arg name "$3" --arg arch "$2" --slurpfile fixture "$manifest" \
-        '{name:$name,arch:$arch,fixture:$fixture[0],files:map(.[0])}' "$4/manifest" >"$4/request"
+# verified_release ARCHIVE ARCH NAME DIRECTORY leaves the witness count in
+# DIRECTORY/count. The checker reads the original text of the signature
+# file and refuses repeated names in it.
+verified_release() (
+    checked_members "$1" "$4" || exit 1
+    manifest=$(fixture_file "$3") || exit 1
+    encode --arg name "$3" --arg arch "$2" '{name:$name,arch:$arch,files:map(.[0])}' "$4/manifest" |
+        attach fixture "$manifest" >"$4/request" || exit 1
     locate review_policy
     # Short relative names keep large evidence lists within argument limits.
     (
-        cd "$4"
+        cd "$4" || exit 1
         set -- "$(wc -l <names)"
         total=$(($1)) member=0
         set --
         while [ "$member" -lt "$total" ]; do set -- "$@" "$member"; member=$((member+1)); done
         check count review_policy bundle request "$@"
-    )
+    ) || exit 1
     find_member "$4" subject.json
-    encode --arg name "$3" '{(.reviewer):.approvals[$name].signature}' "$manifest" >"$4/signature"
-    check_signatures "$4/review" fixture "$member_path" "$reviews/policies/$(policy_name "$3").toml" "$4/signature"
-    cat "$4/count"
-}
+    encode --arg name "$3" '{(.reviewer):.approvals[$name].signature}' "$manifest" >"$4/signature" || exit 1
+    check_signatures "$4/review" fixture "$member_path" "$reviews/policies/$(policy_name "$3").toml" \
+        "$4/signature" || exit 1
+)
 
 # check_group DIRECTORY ARCH GROUP SIGNED OPERATOR OUTPUT checks a complete
 # export and keeps each reviewed subject and Ofuda in OUTPUT.
@@ -112,7 +117,8 @@ check_group() {
     jq -r '.[]' "$6/inventory" >"$6/selected"
     : >"$6/records"
     while IFS= read -r name <&4; do
-        count=$(verified_release "$1/$name.zip" "$2" "$name" "$6/$name")
+        verified_release "$1/$name.zip" "$2" "$name" "$6/$name"
+        count=$(cat "$6/$name/count")
         find_member "$6/$name" subject.json
         cp "$member_path" "$6/$name.subject"
         if $5; then
@@ -130,7 +136,7 @@ check_group() {
         fi
         echo "$2 $3 $name checked $count witnesses"
     done 4<"$6/selected"
-    if [ -s "$6/provider.lock" ]; then
+    if [ "$3" = provider ]; then
         present "$1/tls-trace.json"
         check_as 'wrong TLS trace binding' "$6/trace" tls_cases verify "$2" "$6/provider.lock" \
             "$recipes/tls.c" "$recipes/tls.h" "$1/tls-trace.json"
