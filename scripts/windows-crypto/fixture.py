@@ -9,9 +9,10 @@ import sys
 
 from stage import inventory, tool as tool_digest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from formal.native.windows import release_bundle
-
+ROOT = Path(__file__).resolve().parents[2]
+# The provider checks import formal.native.core_binding after this module.
+sys.path.insert(0, str(ROOT))
+REVIEWS = ROOT / "scripts/windows-reviews"
 RECIPES = {
     "aarch64-pc-windows-msvc": "cc-windows-arm64/3",
     "x86_64-pc-windows-msvc": "cc-windows-x86_64/3",
@@ -21,6 +22,15 @@ RECIPES = {
 def require(condition, detail):
     if not condition:
         raise RuntimeError(detail)
+
+
+def bundle(*args):
+    """Read the release table or export an archive through the Windows audit host."""
+    script = ROOT / "formal/native/windows/release_bundle.sh"
+    result = subprocess.run(["sh", *(a.as_posix() if isinstance(a, Path) else a for a in (script, *args))],
+                            capture_output=True)
+    require(result.returncode == 0, result.stderr.decode("utf-8", "replace").strip())
+    return result.stdout
 
 
 def reject_false_contracts(tool, package, env):
@@ -70,8 +80,8 @@ def build(tool, directory, arch, name, export=None):
 
     run("build", "--release", refusal="O0915")
     require(not (package / "target/release").exists(), "unsigned release was published")
-    policy = release_bundle.REVIEWS / "policies" / (name + ".toml")
-    approvals = json.loads((release_bundle.REVIEWS / "provider-signatures.json").read_bytes())
+    policy = REVIEWS / "policies" / (name + ".toml")
+    approvals = json.loads((REVIEWS / "provider-signatures.json").read_bytes())
     record = approvals["approvals"][name]
     pin = "sha256:" + record["digest"]
     subject = directory / "subject.json"
@@ -103,7 +113,7 @@ def build(tool, directory, arch, name, export=None):
         binary, ofuda = generation / f"{name}.exe", generation / f"{name}.ofuda"
         manifest = json.loads(ofuda.read_bytes())
         count = release["obligations"]
-        require(manifest["assumptions"] == [] and count == release_bundle.COUNTS[name] and manifest["summary"] ==
+        require(manifest["assumptions"] == [] and count == json.loads(bundle("counts"))[name] and manifest["summary"] ==
                 dict(total=count, proved=count, open=0, assumed=0), manifest["summary"])
         require(package_plan["name"] == name and manifest["package_policy"] ==
                 dict(verdict="pass", digest=package_plan["policy"]), manifest["package_policy"])
@@ -135,7 +145,11 @@ def build(tool, directory, arch, name, export=None):
         else:
             require(snapshot == baseline, f"locked {name} release changed")
     if export:
-        release_bundle.export(export, package, generation, verdict, provider=lock,
-                              review=(subject.read_bytes(), reviews))
+        record = directory / "verdict.json"
+        record.write_text(json.dumps(verdict), encoding="ascii")
+        inventory_file = directory / "provider.lock"
+        inventory_file.write_bytes(lock)
+        bundle("export", export, package, generation, record, "--subject", subject, "--signatures", reviews,
+               "--provider", inventory_file)
     print(f'{manifest["codegen"]["recipe"]["id"]} verified and reproduced {release["obligations"]} signed {name} goals')
     return binary

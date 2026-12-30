@@ -86,7 +86,7 @@ $arch = "x86_64"
 cargo build --release --locked -p kamotsu -p makotoc
 cargo build --release --locked -p kamotsu --example echo_core
 cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
-python -B formal/native/windows/scheduler.py --architecture $arch
+sh formal/native/windows/scheduler.sh --architecture $arch
 python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture $arch --observer target/release/examples/echo_core.exe
 ```
 
@@ -244,10 +244,10 @@ python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu 
 python -B scripts/windows-crypto/check-tls.py --architecture $arch --kamotsu target/release/kamotsu.exe --export target/windows-provider
 $env:KAMOTSU = (Resolve-Path target/release/kamotsu.exe).Path
 python -B scripts/windows-crypto/check-tls.py --architecture $arch --trace-output target/windows-provider/tls-trace.json
-python -B formal/native/windows/release_bundle.py packet $arch --reviewed target/windows-reviewed --provider target/windows-provider --export target/windows-review-packet
+sh formal/native/windows/release_bundle.sh packet $arch --reviewed target/windows-reviewed --provider target/windows-provider --export target/windows-review-packet
 ```
 
-The [release adapter](../formal/native/windows/release_bundle.py) checks the
+The [release adapter](../formal/native/windows/release_bundle.sh) checks the
 ZIP archives and supplies only the verified subjects and Ofuda to Makoto.
 The checker reads the checkout specifications, reconstructs the sealed
 interfaces and writes a fresh directory. The portable comparison runs with
@@ -270,7 +270,7 @@ CI runs both architectures with [console and services signatures](../scripts/win
 15 specifications as a contributor. For a delegated review the repository
 variable `MAKOTO_WINDOWS_DELEGATED_REVIEW` pins a SHA-256 digest of both
 signature collections, including reviewer keys and subject digests, and all
-six policy files. [The review checker](../formal/native/windows/approval.py)
+six policy files. [The review checker](../formal/native/windows/approval.sh)
 compares this value before the native builds and again at qualification.
 The pin must come from the approved review packet outside the candidate
 checkout. A change to the scope requires a fresh review.
@@ -323,13 +323,13 @@ targets. Its `reviewed` field is always false. It contributes no goals to
 the 847 reviewed obligations. Verify older version 2 reports with their
 matching checkout. To verify a report, check out its expected commit
 with LF line endings, authenticate `gh` and supply the expected run, attempt
-and full Git object ID. Use a fresh directory. For a delegated run set
+and full Git object ID. The shell hosts need jq 1.7 or later, OpenSSL 3,
+unzip and xxd on PATH. Use a fresh directory. For a delegated run set
 `$pin` to the digest from the approval packet. Leave it empty when the
 run has no delegation. To require production also append `"--operator-env"`
 to `$review` and supply the two operator variables.
 
 ```powershell
-python -m pip install --only-binary=:all: cryptography
 cargo build --locked -p kamotsu -p makotoc
 if ($LASTEXITCODE) { throw "Checker build failed" }
 $env:KAMOTSU = (Resolve-Path target/debug/kamotsu.exe).Path
@@ -348,7 +348,7 @@ foreach ($arch in "x86_64", "aarch64") {
 }
 gh run download $run --repo soramitsu/makoto --name "windows-qualification-$attempt" --dir "$root/final"
 if ($LASTEXITCODE) { throw "Qualification download failed" }
-python -B formal/native/windows/compare_targets.py --qualify --inputs $root --proofs "$root/proofs" --run-id $run --attempt $attempt --commit $commit --verify "$root/final/windows-qualification.json" @review
+sh formal/native/windows/compare_targets.sh --qualify --inputs $root --proofs "$root/proofs" --run-id $run --attempt $attempt --commit $commit --verify "$root/final/windows-qualification.json" @review
 if ($LASTEXITCODE) { throw "Release verification failed" }
 ```
 

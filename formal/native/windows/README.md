@@ -69,36 +69,53 @@ rejection of a changed executable, target and witness. Each export includes
 the PE, Ofuda and JSON verifier verdict for each package.
 
 Place both exports under `target/windows-inputs/x86_64` and `target/windows-inputs/aarch64`
-in the same source revision on the audit host. Use Python 3.11 or later
-and put `lean`, `leanchecker` and `leanc` from the [pinned toolchain](../../lean/lean-toolchain)
-on PATH. The Linux CI job verifies the toolchain archive against
+in the same source revision on the audit host. Install jq 1.7 or later,
+OpenSSL 3, shasum, unzip and xxd. Put `lean`, `leanchecker` and `leanc`
+from the [pinned toolchain](../../lean/lean-toolchain) on PATH.
+The Linux CI job verifies the toolchain archive against
 [its SHA-256](../../lean/lean-toolchain.sha256). Use fresh proof directories.
 
 ```sh
 cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit
 export KAMOTSU="$PWD/target/debug/kamotsu"
-python3 -m pip install --only-binary=:all: cryptography
+export MAKOTO_WINDOWS_TOOLS="$PWD/target/windows-tools"
+export MAKOTO_DRIVER="$PWD/target/windows-driver"
+sh formal/native/selfhost.sh --prepare snapshot "$MAKOTO_DRIVER"
 REFINEMENT_LEAN=required sh formal/native/windows/refinement/test.sh
 PE_LEAN=required sh formal/native/windows/pe_reader/test.sh
-for check in core_links receipt_checks qualification_cases bundle_zip bundle_reader review_policy release_gate comparison; do
+for check in host core_links receipt_checks qualification_cases bundle_zip bundle_reader review_policy release_gate comparison; do
   sh "formal/native/windows/$check/test.sh"
 done
 for arch in x86_64 aarch64; do
-  python3 -B formal/native/windows/refine.py "$arch" --unsigned --mutations \
+  sh formal/native/windows/refine.sh "$arch" --unsigned --mutations \
     --kamotsu target/debug/kamotsu --inputs "target/windows-inputs/$arch" \
     --output "target/windows-proofs/$arch"
-  python3 -B formal/native/windows/refine.py pair-sweep "$arch" "target/windows-inputs/$arch/pair.exe" \
+  sh formal/native/windows/refine.sh pair-sweep "$arch" "target/windows-inputs/$arch/pair.exe" \
     --core-runner target/debug/examples/windows_pair_audit \
     --statuses "target/windows-proofs/$arch/pair.status" \
     --report "target/windows-proofs/$arch/results.json"
-  python3 -B formal/native/windows/refine.py writes "$arch" --inputs "target/windows-inputs/$arch" \
+  sh formal/native/windows/refine.sh writes "$arch" --inputs "target/windows-inputs/$arch" \
     --report "target/windows-proofs/$arch/results.json" --output "target/windows-proofs/$arch/writes"
-  python3 -B formal/native/windows/refine.py diagnostics "$arch" --inputs "target/windows-inputs/$arch" \
+  sh formal/native/windows/refine.sh diagnostics "$arch" --inputs "target/windows-inputs/$arch" \
     --report "target/windows-proofs/$arch/results.json" --output "target/windows-proofs/$arch/diagnostics"
 done
-python3 -B formal/native/windows/compare_targets.py target/windows-proofs --inputs target/windows-inputs --unsigned
+sh formal/native/windows/compare_targets.sh target/windows-proofs --inputs target/windows-inputs --unsigned
 cmp target/windows-proofs/x86_64/pair.status target/windows-proofs/aarch64/pair.status
 ```
+
+The shell hosts build each Makoto checker with the self-hosted driver.
+`MAKOTO_WINDOWS_TOOLS` names a directory that keeps those builds for the
+following commands. Delete it after changing a checker or the standard
+library. `MAKOTO_DRIVER` selects a prepared driver. Without it the hosts
+prepare one from the bootstrap snapshot.
+
+The [process host test](host/test.sh) replaces Lean and the Windows
+programs with models. It checks which modules reach Lean, in which order
+and with which source, and that each modeled failure stops the command. It
+proves nothing about a module. Set `CLANG` to a Clang that targets Windows to
+check the service objects too. The [observer](host/observer.c) makes the Kernel32
+checks that a shell cannot. It has compiled for both targets and still
+needs its first run on Windows.
 
 `--unsigned` explicitly trusts the local producer. Use it only with trusted
 exports. The driver records that choice in `results.json`. Use `--jobs 1` to
@@ -110,7 +127,7 @@ The three follow-up commands check the executable and shared machine-model
 hashes against that report. Both schedule reports record its SHA-256. The `theorem`
 and `success_theorem` fields identify proofs for all schedules and for
 successful schedules. The `mixed_theorem` field identifies one concrete run.
-The [cross-target host](compare_targets.py) runs an independent
+The [cross-target host](compare_targets.sh) runs an independent
 [Makoto report check](report_checks/src/main.mkt) for Core identities,
 obligations, reference case counts, observations and scenario names.
 In `proofs` mode the checker derives the expected modules from the local
@@ -169,7 +186,7 @@ use separate copies with a two-reviewer policy. The PE audit continues to
 use the strict verifier's unreviewed rehearsal records. Export fresh Ofuda
 and Core files after any contract edit, even when the PE bytes are unchanged.
 
-Run the [I/O checks](scheduler.py) only on the trusted local export
+Run the [I/O checks](scheduler.sh) only on the trusted local export
 produced by this host. This command executes the binaries. It checks the
 host architecture, PE layout, Ofuda, verifier records and common toolchain
 build before the first launch.
@@ -177,7 +194,7 @@ build before the first launch.
 ```powershell
 cargo build --locked -p makotoc -p kamotsu
 $env:KAMOTSU = (Resolve-Path target/debug/kamotsu.exe).Path
-python -B formal/native/windows/scheduler.py native-io --architecture $arch --inputs target/windows-inputs/$arch
+sh formal/native/windows/scheduler.sh native-io --architecture $arch --inputs target/windows-inputs/$arch
 ```
 
 The [17 Makoto cases](io_expectations/src/main.mkt) specify the exact
@@ -241,7 +258,7 @@ service semantics or native execution on a cross target.
 
 ## Services scheduler
 
-Run the [native controls](scheduler.py) on each Windows architecture with
+Run the [native controls](scheduler.sh) on each Windows architecture with
 the release Clang and its sibling LLD. The [probe checker](io_expectations/src/main.mkt)
 compares the ordered scheduler history, file contents, link identity and
 exit status. It also supplies the 22 path cases. The
@@ -261,10 +278,10 @@ reject 337 changed clock cases and
 ```powershell
 cargo build --locked -p makotoc -p kamotsu
 $env:KAMOTSU = (Resolve-Path target/debug/kamotsu.exe).Path
-python -B formal/native/windows/scheduler.py --architecture x86_64
-python -B formal/native/windows/scheduler.py --architecture aarch64
-python -B formal/native/windows/scheduler.py machine --architecture x86_64
-python -B formal/native/windows/scheduler.py machine --architecture aarch64
+sh formal/native/windows/scheduler.sh --architecture x86_64
+sh formal/native/windows/scheduler.sh --architecture aarch64
+sh formal/native/windows/scheduler.sh machine --architecture x86_64
+sh formal/native/windows/scheduler.sh machine --architecture aarch64
 ```
 
 ```sh
@@ -390,7 +407,7 @@ clock proof assumes ordered tick counts within a single interval between
 wraps of the 63-bit mask.
 
 With the same checkout build of Kamotsu, run
-`python -B formal/native/windows/scheduler.py clocks --architecture x86_64`
+`sh formal/native/windows/scheduler.sh clocks --architecture x86_64`
 and repeat for `aarch64`. The [object check](coff_checks/src/main.mkt) compares the six
 Clang 20.1.8 COFF functions and nine relocations with the inputs to
 [ClockMachine](ClockMachine.lean). The Lean tests execute the relocated
@@ -418,7 +435,7 @@ reads the hosted runner identity and hashes each regular file at the export
 root. It refuses nested entries and links. On Windows the [producer](build_identity/create.ps1)
 runs `build_identity create ARCH DIRECTORY` to write `provenance.json`
 exclusively. On verification `build_identity directory` regenerates the
-manifest from the expected identity and observed files. The [host adapter](receipt.py)
+manifest from the expected identity and observed files. The [host adapter](receipt.sh)
 executes the checker's `gh` command and returns its fresh reply to Makoto for
 the certificate and subject checks. Run
 `sh formal/native/windows/build_identity/test.sh` from the repository root
@@ -471,7 +488,7 @@ for `gate`, `octet`, `crypto` and `tls`. The [lock reader](review_policy/src/loc
 requires a unique ID for every obligation, its exact goal and the pinned
 portfolio. The [native ZIP reader](bundle_reader/README.md) rejects duplicate
 names, invalid paths and mismatched headers. The host independently
-decodes every member in directory order with Python's ZIP reader.
+decodes every member in directory order with `unzip`.
 The ordered names, lengths and digests must agree before the host passes
 the bytes to the policy checker and verifies the signature.
 
@@ -483,12 +500,12 @@ checkout sources and the pinned Lean toolchain. The checks exercise all four
 review modes and reject edited proof sources, stale parent reports, a changed
 producer, reordered goals and unsealed specification bytes. A local `gh`
 stand-in checks the attestation command and failure path without contacting
-GitHub. Those controls exercise the remaining Python process adapters.
+GitHub. Those controls exercise the shell process hosts.
 
 The [source comparison](qualification/src/claims.mkt) retains ordered goals
 and nested metadata while removing the host-specific build fields, per-goal
 evidence and the final provider component digest. The [proof inventory](qualification/src/proofs.mkt)
-takes reports from the checked archive reader. The [qualification command](compare_targets.py)
+takes reports from the checked archive reader. The [qualification command](compare_targets.sh)
 uses `--qualify` to collect both archives, check signatures and pass the
 observations to [Makoto](qualification/src/main.mkt) for comparison and publication.
 The offline controls exercise these projections with fixture data. They cannot
@@ -500,12 +517,12 @@ The [translation validators](Compiler.md) check the connection from canonical
 Core bytes to each entry theorem and derive agreement between accepted
 translations. The proof covers the supported source and writer fragments.
 
-The [entry driver](refine.py) runs the [Core export](core_links/links.sh)
+The [entry driver](refine.sh) runs the [Core export](core_links/links.sh)
 with the evidence cache disabled. It looks for `makotoc` beside `kamotsu` unless given
 `--makotoc PATH`. The [entry generator](entry_sources/src/main.mkt) builds
 the observations and Lean declarations for each image, the 32 eight-byte
 coverage blocks, their joined stream theorem and the writer prefix checks.
-The [reader command](refine.py) uses the same generator for its
+The [reader command](refine.sh) uses the same generator for its
 [input declarations and branch selection](entry_sources/ReaderInput.lean.in).
 The [reader checker](reader_plans/src/main.mkt) checks the dependency
 transcripts, regenerates the two-read proof from the verified inputs and
@@ -629,7 +646,7 @@ files. Use the matching source revision to compare older archives.
 
 ### Full interpreter checks
 
-With `--core-runner`, [`refine.py pair-sweep`](refine.py) passes the entry
+With `--core-runner`, [`refine.sh pair-sweep`](refine.sh) passes the entry
 report to the [Rust interpreter audit](../../../crates/kamotsu/examples/windows_pair_audit.rs)
 as `--suite results.json`. The audit replays the proofs and matches the
 Core digest for each of the ten programs. It checks the live streams and
@@ -698,7 +715,7 @@ The [input sweep](PairSweep.lean) separately runs the compiled Lean model
 for all 65,536 pairs of bytes, 256 one-byte streams and empty input. It
 checks the subtraction formula, empty stdout and stderr, and no live blocks.
 The [Makoto checker](pair_checks/src/main.mkt) computes the digest and
-renders the Lean source directly from the PE bytes. The [driver](refine.py)
+renders the Lean source directly from the PE bytes. The [driver](refine.sh)
 checks the digest against the supplied report, checks local model hashes
 and compiles the model. With `--core-runner` the checker compares all
 65,793 exit statuses with the [reference interpreter](../../../crates/kamotsu/examples/windows_pair_audit.rs).
@@ -715,8 +732,8 @@ The [Makoto schedule driver](write_sources/README.md) splits Core stdout
 at the linked `fwrite` lengths, validates the response table, emits
 indexed frames and joins the checked ranges. It also prepares the
 diagnostic proof modules and constructs both reports. The
-[process host](refine.py) invokes Lean, its checker and the compiled
-enumerator. The [archive comparison](compare_targets.py) regenerates
+[process host](refine.sh) invokes Lean, its checker and the compiled
+enumerator. The [archive comparison](compare_targets.sh) regenerates
 the sources from stored observations. A fully regenerated proof archive
 must still pass Lean replay. The emitter can combine adjacent source
 prints. Each reached `WriteFile` must request the current chunk or the suffix
@@ -820,7 +837,7 @@ A fatal error can be any other 32-bit code. The first-read failure theorem
 also accepts an empty suffix.
 
 Both [diagnostic generation](write_sources/src/controls.mkt) and
-[archive comparison](compare_targets.py) use the Makoto package to render
+[archive comparison](compare_targets.sh) use the Makoto package to render
 the terminal, stability, arrival and coverage modules. Set `KAMOTSU` as
 shown above for both commands. Lean checks the generated statements and
 their dependencies during generation. The archive check separately
@@ -915,7 +932,7 @@ progress and the library's certificate checks remain outside this proof.
    counts, empty assumption ledger and per-package environment. The reference
    interpreter runs with an empty PATH and evidence caching disabled. It
    must report the same Core digest, a completed run and no unknown checks.
-   The [host adapter](receipt.py) reads specifications without translating
+   The [host adapter](receipt.sh) reads specifications without translating
    line endings and captures both streams from that invocation. Use
    `KAMOTSU` from this checkout. Run `sh formal/native/windows/receipt_checks/test.sh`
    at the repository root to replay the offline receipt and transcript controls.
@@ -941,7 +958,7 @@ progress and the library's certificate checks remain outside this proof.
 4. [Entries.lean](Entries.lean) connects a successful file load and run to
    finite execution and uniqueness. The concrete execution proofs use
    `decide +kernel`. The symbolic execution proofs use `cbv` and `omega`.
-   The [driver](refine.py) replays each module with
+   The [driver](refine.sh) replays each module with
    `leanchecker` and checks the final axiom inventory against `propext`,
    `Classical.choice` and `Quot.sound`. Native evaluation of diagnostics
    such as the step counts supplies no theorem premises.

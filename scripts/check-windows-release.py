@@ -1,6 +1,7 @@
 """Qualify both the producer and a fresh verifier process on a native Windows host."""
 
 import argparse
+import atexit
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import hashlib
@@ -10,22 +11,56 @@ import re
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-from formal.native.windows import receipt as audit
-
 WINDOWS = ROOT / "formal/native/windows/fixtures"
 EXTRA = {"octet": 11, "workspace": 80, "pair": 20}
 FIXTURES = {"transfer": 28, "search": 53, "divrem": 42, "mask": 11,
             "codec": 52, "fill": 54, "ledger": 77, **EXTRA}
 TARGETS = {"x86_64": 0x8664, "aarch64": 0xAA64}
-GATE = "windows/release_gate"
 PAIR_SHA256 = "3939c501509adb7c121268d6fa0f5fe954397388d99b139f3fa12c2aa76df35e"
+
+
+@lru_cache(maxsize=1)
+def audit_tools():
+    directory = tempfile.mkdtemp(prefix="makoto-audit-")
+    atexit.register(shutil.rmtree, directory, ignore_errors=True)
+    return directory
+
+
+def audit(host, *args, data=b""):
+    """Run a Windows audit host. All its calls here share the Makoto checkers they build."""
+    script = WINDOWS.parent / f"{host}.sh"
+    env = {**os.environ, "MAKOTO_WINDOWS_TOOLS": os.environ.get("MAKOTO_WINDOWS_TOOLS") or audit_tools()}
+    result = subprocess.run(["sh", *(a.as_posix() if isinstance(a, Path) else a for a in (script, *args))],
+                            input=data, env=env, capture_output=True)
+    if result.returncode:
+        raise ValueError(result.stderr.decode("utf-8", "replace").strip())
+    return result.stdout
+
+
+def audit_files(host, args, inputs, trailing=()):
+    """Append complete byte strings to the arguments as private files."""
+    with tempfile.TemporaryDirectory(prefix="makoto-inputs-") as tmp:
+        paths = [Path(tmp) / str(i) for i in range(len(inputs))]
+        for path, data in zip(paths, inputs):
+            path.write_bytes(data)
+        return audit(host, *args, *paths, *trailing)
+
+
+def gate(args, inputs=()):
+    return audit_files("receipt", ["check", "release_gate", *args], inputs)
+
+
+def reference(kamotsu, package, core, data):
+    # The host keeps the program's status apart from its own refusals.
+    with tempfile.TemporaryDirectory(prefix="makoto-reference-") as tmp:
+        status = Path(tmp) / "status"
+        output = audit("receipt", "reference", kamotsu, package, core, status, data=data)
+        return output, int(status.read_text())
 
 
 def generation(package):
@@ -66,16 +101,16 @@ def cases(name):
 
 def compare_execution(kamotsu, package, binary, core, name):
     for data, status in cases(name):
-        reference, result = audit.reference(kamotsu, package, core, data)
+        expected, result = reference(kamotsu, package, core, data)
         assert result == status, (name, data, result)
         output = subprocess.run([binary], cwd=package, input=data, capture_output=True)
-        assert output.returncode == status and output.stdout == reference and not output.stderr, (
-            name, data, status, output, reference)
+        assert output.returncode == status and output.stdout == expected and not output.stderr, (
+            name, data, status, output, expected)
 
 
 @lru_cache(maxsize=1)
 def pair_prefixes():
-    return json.loads(audit.run_checker(GATE, ["prefixes"], []))
+    return json.loads(gate(["prefixes"]))
 
 
 def pair_block(binary, package, first):
@@ -90,7 +125,7 @@ def pair_block(binary, package, first):
         stdout, stderr = output.stdout, output.stderr
         if stdout or stderr:
             break
-    return audit.run_checker(GATE, ["block", str(first)], [statuses, stdout, stderr])
+    return gate(["block", str(first)], [statuses, stdout, stderr])
 
 
 def sweep_pair(binary, package, path):
@@ -112,7 +147,7 @@ def sweep_pair(binary, package, path):
 
 def check_suite(name, raw):
     data = raw if isinstance(raw, bytes) else raw.encode()
-    return int(audit.run_checker(GATE, ["suite", name], [data]))
+    return int(gate(["suite", name], [data]))
 
 
 def qualify(kamotsu, arch, directory, name, count, proof_inputs=None, pair_statuses=None):
@@ -146,7 +181,8 @@ def qualify(kamotsu, arch, directory, name, count, proof_inputs=None, pair_statu
     assert struct.unpack_from("<H", image, pe + 4)[0] == machine
     verified = run("--message-format", "json", "verify", "--unreviewed", cert, binary)
     verdict, = (r for r in map(json.loads, verified.splitlines()) if r["kind"] == "verify")
-    core, build = audit.bind(name, count, arch, image, raw, verdict)
+    core, build = json.loads(audit_files("receipt", ["bind", name, str(count), arch],
+                                         [image, raw, json.dumps(verdict).encode()]))
     compare_execution(kamotsu, package, binary, core, name)
     suite = check_suite(name, run("--message-format", "json", "test", "--native"))
     run("verify", cert, binary, failure="O0915")

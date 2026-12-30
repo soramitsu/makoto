@@ -24,7 +24,10 @@ reader=${MAKOTO_REPORT_CHECKS:-$(build report_checks)}
 producer=${MAKOTO_BUILD_IDENTITY:-$(build build_identity)}
 seals=${MAKOTO_RECEIPT_CHECKS:-$(build receipt_checks)}
 plans=${MAKOTO_PROJECTION:-$(build projection)}
-py=${PYTHON:-python3}
+# The command hosts below run these same executables.
+export MAKOTO_QUALIFICATION="$checks" MAKOTO_REPORT_CHECKS="$reader" MAKOTO_BUILD_IDENTITY="$producer"
+export MAKOTO_RECEIPT_CHECKS="$seals" MAKOTO_PROJECTION="$plans"
+export MAKOTO_WINDOWS_TOOLS="${MAKOTO_WINDOWS_TOOLS:-$tmp/tools}"
 reject() {
     if "$@" >partial 2>errors || [ -s partial ] || [ ! -s errors ]; then
         echo "unexpected Windows qualification output from $1" >&2
@@ -67,14 +70,14 @@ cat "$here/reply"
 TEST
 chmod +x commands/gh
 check_host() {
-    reject env PATH="$PWD/commands:$PATH" "$py" -B "$win/release_bundle.py" aarch64 reviewed \
+    reject env PATH="$PWD/commands:$PATH" sh "$win/release_bundle.sh" aarch64 reviewed \
         --run-id 123 --attempt 2 --commit "$commit" --inputs exported
 }
 check_host
 grep -q 'wrong release inventory' errors
 touch commands/deny
 check_host
-grep -q 'CalledProcessError.*gh' errors
+grep -q 'gh attestation verify returned exit status 1' errors
 printf 'modified' >exported/demo.json
 check_host
 grep -q 'differ from the attestation manifest' errors
@@ -84,7 +87,7 @@ grep -q 'unexpected entry' errors
 test "$(wc -l <commands/log)" -eq 2
 
 for action in --output --verify; do
-    if "$py" -B "$win/compare_targets.py" --qualify --inputs . --run-id 123 --attempt 1 \
+    if sh "$win/compare_targets.sh" --qualify --inputs . --run-id 123 --attempt 1 \
         --commit 123 "$action" windows-qualification.json >partial 2>errors; then exit 1; fi
     tail -n 1 errors | grep -q -- --proofs
 done
@@ -146,7 +149,7 @@ grep -q attestation errors
 # Mutate the review set and policy text in a private checkout.
 reviews=$root/scripts/windows-reviews
 pin=$("$tool" scope "$reviews")
-MAKOTO_WINDOWS_DELEGATED_REVIEW=$pin "$py" -B "$win/approval.py"
+MAKOTO_WINDOWS_DELEGATED_REVIEW=$pin sh "$win/approval.sh"
 jq --arg pin "$pin" '.delegated_review=$pin' request >delegated
 "$checks" report delegated >delegated.json
 jq -e '.review=="delegated"' delegated.json >/dev/null
@@ -158,13 +161,13 @@ cp -R "$reviews/policies" "$reviews/"*signatures.json scope/
 jq '.reviewer="other"' "$reviews/signatures.json" >scope/signatures.json
 bad=$("$tool" scope scope)
 test "$bad" != "$pin"
-reject env MAKOTO_WINDOWS_DELEGATED_REVIEW="$bad" "$py" -B "$win/approval.py"
+reject env MAKOTO_WINDOWS_DELEGATED_REVIEW="$bad" sh "$win/approval.sh"
 grep -q 'approved scope' errors
 cp "$reviews/signatures.json" scope/
 printf '\n' >>scope/policies/echo.toml
 bad=$("$tool" scope scope)
 test "$bad" != "$pin"
-reject env MAKOTO_WINDOWS_DELEGATED_REVIEW="$bad" "$py" -B "$win/approval.py"
+reject env MAKOTO_WINDOWS_DELEGATED_REVIEW="$bad" sh "$win/approval.sh"
 grep -q 'approved scope' errors
 mv scope/policies/echo.toml hidden
 reject "$tool" scope scope
