@@ -1,0 +1,93 @@
+use std::byte_pool::empty_pool;
+use std::byte_pool::Pool;
+use algebra::empty_table;
+use algebra::Table;
+use plan::Plan;
+use program::empty_program;
+use program::Program;
+
+/// What the reader has found so far.
+///
+/// lives and live: the reached lines of the functions that were visited.
+/// live has five words for each function: one if it is there, its range in
+/// lives, and the range of its assignments in defs.
+/// defs: seven words for each assignment. The kind (0 for =, 1 for += or
+/// -=, 2 for an output argument), and the ranges in lives of the called
+/// name, of the text and of the variable.
+/// places and values: the variables looked up, and for each one a zero
+/// before and a one during the search, or two more than its polynomial.
+/// globals and constants: the variables looked up in the whole source.
+/// Three words each: the number of assignments up to two, and the range
+/// of the first text in the source.
+/// message: the reason of a refusal that the recorded analysis names.
+pub struct State {
+    pub table: Table,
+    pub lives: Vec<u8>,
+    pub live: Vec<usize>,
+    pub defs: Vec<usize>,
+    pub places: Pool,
+    pub values: Vec<usize>,
+    pub globals: Pool,
+    pub constants: Vec<usize>,
+    pub message: Vec<u8>,
+}
+
+/// A state for examples.
+pub spec fn empty_state() -> State {
+    State { table:empty_table(), lives:[], live:[], defs:[], places:empty_pool(), values:[], globals:empty_pool(),
+            constants:[], message:[] }
+}
+
+pub fn state(p: &Program) -> Option<State>
+    uses alloc
+    ensures match result { Some(s) => s.lives.len() == 0 && s.defs.len() == 0, None => true, };
+example state(empty_program()) admits Some(empty_state());
+example state(empty_program()) forbids Some(State { table:empty_table(), lives:[1], live:[], defs:[],
+    places:empty_pool(), values:[], globals:empty_pool(), constants:[], message:[] });
+
+/// The polynomial of the value or vector length that a plan describes, in
+/// function f. The result is a position in the table.
+pub fn trace(p: &Program, src: &[u8], s: &mut State, f: usize, plan: &Plan, length: bool) -> Option<usize>
+    uses alloc
+    ensures match result { Some(q) => q < s.table.words.len(), None => true, };
+example trace(empty_program(),b"",empty_state() => empty_state(),0,Plan { tag:0, code:0, output:false, n:0, extra:0,
+    callee:[], field:[], args:[], wide:[] },false) admits None;
+example trace(empty_program(),b"",empty_state() => empty_state(),0,Plan { tag:0, code:0, output:false, n:0, extra:0,
+    callee:[], field:[], args:[], wide:[] },false) forbids Some(0);
+
+/// Read the reached lines of a function and its assignments once.
+pub fn visit(p: &Program, s: &mut State, f: usize) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => f < s.live.len() / 5, None => true, };
+example visit(empty_program(),empty_state() => empty_state(),0) admits None;
+example visit(empty_program(),empty_state() => empty_state(),0) forbids Some(());
+
+/// The assignments to a variable, then those to a structure that has it
+/// as a field. Each takes two words: the assignment and one for a field.
+pub fn sources(p: &Program, s: &mut State, f: usize, v: &[u8]) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result { Some(_) => f < s.live.len() / 5, None => true, };
+example sources(empty_program(),empty_state() => empty_state(),0,b"zx") admits None;
+example sources(empty_program(),empty_state() => empty_state(),0,b"zx") forbids Some([]);
+
+/// The plan for one assignment to v.
+pub fn assignment(s: &State, d: usize, nested: bool, v: &[u8], length: bool) -> Option<Plan>
+    uses alloc
+    ensures match result { Some(p) => p.tag <= 7 && d < s.defs.len() / 7, None => true, };
+example assignment(empty_state(),0,false,b"zx",false) admits None;
+example assignment(empty_state(),0,false,b"zx",false) forbids Some(Plan { tag:0, code:0, output:false, n:0, extra:0,
+    callee:[], field:[], args:[], wide:[] });
+
+/// Whether v or its structure is a parameter passed by value. The result
+/// is its position plus two, or one for a pointer and zero for none.
+pub fn parameter(p: &Program, f: usize, v: &[u8]) -> usize
+    ensures f >= p.functions.len() / 6 ==> result == 0;
+example parameter(empty_program(),0,b"zx") == 0;
+example parameter(empty_program(),0,b"zx") != 1;
+
+/// The plan for the variable v.
+pub fn named(v: &[u8]) -> Option<Plan>
+    uses alloc
+    ensures match result { Some(p) => p.tag == 2, None => true, };
+example named(b"zx") admits Some(Plan { tag:2, code:0, output:false, n:1, extra:0, callee:[], field:[], args:[[122,120]], wide:[] });
+example named(b"zx") forbids Some(Plan { tag:1, code:0, output:false, n:1, extra:0, callee:[], field:[], args:[], wide:[] });

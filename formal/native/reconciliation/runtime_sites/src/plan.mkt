@@ -1,0 +1,336 @@
+// How the runtime computes a value or a vector length from its operands.
+use std::bytes::append;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::integer_literal::unsigned;
+use algebra::operation;
+use algebra::SHL_INT;
+use algebra::POW2;
+use algebra::UINT;
+use algebra::SHL;
+use algebra::SHR;
+use text::callee_end;
+use text::close;
+use text::named;
+use text::split;
+use text::strip;
+use text::word_end;
+use text::wordy;
+
+fn plan(tag: u8) -> Plan uses alloc
+    ensures result.tag == tag
+{
+    Plan { tag: tag, code: 0, output: false, n: 1, extra: 0, callee: vec_new(), field: vec_new(),
+           args: vec_new(), wide: vec_new() }
+}
+
+fn operand(p: &mut Plan, text: &[u8], length: bool) -> Option<usize> uses alloc
+    ensures p.tag == old(p).tag
+{
+    let spelling = copy(&text)?;
+    let ready = vec_try_reserve(&mut p.args,1);
+    if !ready { return None; }
+    vec_push(&mut p.args,spelling);
+    let ready = vec_try_reserve(&mut p.wide,1);
+    if !ready { return None; }
+    vec_push(&mut p.wide,if length { 1u8 } else { 0u8 });
+    Some(p.args.len())
+}
+
+// One operand of a call, by position.
+fn single(tag: u8, args: &[Vec<u8>], i: usize, length: bool) -> Option<Plan> uses alloc
+    ensures match result { Some(p) => p.tag == tag, None => true, }
+{
+    if i >= args.len() { return None; }
+    let mut p = plan(tag);
+    let n = operand(&mut p,&args[i],length)?;
+    Some(p)
+}
+
+fn double(tag: u8, args: &[Vec<u8>], i: usize, first: bool, j: usize, second: bool) -> Option<Plan> uses alloc
+    ensures match result { Some(p) => p.tag == tag, None => true, }
+{
+    if i >= args.len() || j >= args.len() { return None; }
+    let mut p = plan(tag);
+    let n = operand(&mut p,&args[i],first)?;
+    let n = operand(&mut p,&args[j],second)?;
+    Some(p)
+}
+
+fn call(callee: &[u8], args: &[Vec<u8>], out: bool, field: &[u8]) -> Option<Plan> uses alloc
+    ensures match result { Some(p) => p.tag == 6, None => true, }
+{
+    let mut p = plan(6);
+    for i in 0usize..args.len()
+        invariant p.tag == 6
+    {
+        let n = operand(&mut p,&args[i],false)?;
+    }
+    p.output = out;
+    let ok = append(&mut p.callee,&callee);
+    if !ok { return None; }
+    let ok = append(&mut p.field,&field);
+    if !ok { return None; }
+    Some(p)
+}
+
+fn digits(s: &[u8], from: usize) -> bool {
+    if from >= s.len() { return false; }
+    for i in from..s.len() {
+        if s[i] < 48 || s[i] > 57 { return false; }
+    }
+    true
+}
+
+// The digits of an integer literal: plain, or in INT64_C or UINT64_C.
+fn literal(e: &[u8]) -> Option<[usize;2]>
+    ensures match result { Some(r) => r[0] <= r[1] && r[1] <= e.len(), None => true, }
+{
+    let sign = if e.len() > 0 && e[0] == 45 { 1usize } else { 0usize };
+    if digits(&e,sign) { return Some([0,e.len()]); }
+    let mut from = 0usize;
+    if starts_with(&e,b"INT64_C(") { from = 8; }
+    else if starts_with(&e,b"UINT64_C(") { from = 9; }
+    if from == 0 || from >= e.len() { return None; }
+    let first = if e[from] == 45 { from+1 } else { from };
+    let end = word_end(&e,first);
+    if end <= first || end >= e.len() || e[end] != 41 || end+1 != e.len() { return None; }
+    Some([from,end])
+}
+
+fn number(s: &[u8]) -> Option<BigInt> {
+    if s.len() > 0 && s[0] == 45 {
+        let n = unsigned(&s[1..s.len()])?;
+        return Some(-n);
+    }
+    unsigned(&s)
+}
+
+// The last plus or minus sign at depth zero with a space on both sides.
+// Zero if there is none.
+fn sign(e: &[u8]) -> Option<usize>
+    ensures match result { Some(i) => i == 0 || (0 < i && i + 1 < e.len()), None => true, }
+{
+    if e.len() < 2 { return Some(0); }
+    let mut depth = 0i64;
+    let mut i = e.len()-1;
+    while i > 0
+        invariant i < e.len()
+        decreases i
+    {
+        if depth > 1000000000 || depth < -1000000000 { return None; }
+        if e[i] == 41 { depth += 1; } else if e[i] == 40 { depth -= 1; }
+        if depth == 0 && (e[i] == 43 || e[i] == 45) && e[i-1] == 32 {
+            if i+1 >= e.len() { return None; }
+            if e[i+1] == 32 { return Some(i); }
+        }
+        i -= 1;
+    }
+    Some(0)
+}
+
+fn converted(name: &[u8], args: &[Vec<u8>], length: bool) -> Option<Plan> uses alloc
+    ensures match result { Some(p) => p.tag <= 7, None => true, }
+{
+    if !length {
+        if equal(&name,b"CONVERT_OF(mach_int, sail_int)") { return single(7,&args,0,false); }
+        let left = equal(&name,b"shl_mach_int");
+        if left || equal(&name,b"shr_mach_int") {
+            let mut p = double(5,&args,0,false,1,false)?;
+            p.code = if left { SHL } else { SHR };
+            return Some(p);
+        }
+        return call(&name,&args,false,b"");
+    }
+    if equal(&name,b"CONVERT_OF(sbits, lbits)") || equal(&name,b"not_sbits") || equal(&name,b"add_sbits")
+        || equal(&name,b"sub_sbits") || equal(&name,b"xor_sbits") || equal(&name,b"or_sbits")
+        || equal(&name,b"and_sbits") { return single(7,&args,0,true); }
+    if equal(&name,b"CONVERT_OF(sbits, fbits)") { return single(7,&args,1,false); }
+    if equal(&name,b"append_ss") { return double(3,&args,0,true,1,true); }
+    if equal(&name,b"append_fs") { return double(3,&args,1,false,2,true); }
+    if equal(&name,b"append_sf") { return double(3,&args,0,true,2,false); }
+    call(&name,&args,false,b"")
+}
+
+pub fn expression(text: &[u8], length: bool) -> Option<Plan> {
+    let outer = strip(&text,0,text.len());
+    let mut from = outer.start;
+    let mut to = outer.end;
+    // Remove parentheses that enclose the whole expression.
+    while from < to && text[from] == 40
+        invariant from <= to && to <= text.len()
+        decreases to-from
+    {
+        let end = close(&text[from..to],0)?;
+        if end+1 != to-from || end == 0 { break; }
+        let inner = strip(&text,from+1,to-1);
+        from = inner.start;
+        to = inner.end;
+    }
+    expression_of(&text[from..to],length)
+}
+
+fn expression_of(e: &[u8], length: bool) -> Option<Plan> uses alloc
+    ensures match result { Some(p) => p.tag <= 7, None => true, }
+{
+    let digit = match literal(&e) { Some(r) => r, None => [1,0], };
+    if digit[0] <= digit[1] {
+        let mut p = plan(0);
+        if !length && digit[1] <= e.len() {
+            p.tag = 1;
+            p.n = number(&e[digit[0]..digit[1]])?;
+        }
+        return Some(p);
+    }
+    if named(&e) {
+        let mut p = plan(2);
+        let n = operand(&mut p,&e,length)?;
+        return Some(p);
+    }
+    let head = callee_end(&e,0);
+    if head > 0 && head < e.len() {
+        let end = close(&e,head)?;
+        if end+1 == e.len() && head+1 <= end {
+            let args = split(&e[head+1..end])?;
+            return converted(&e[0..head],&args,length);
+        }
+    }
+    if !length {
+        let i = sign(&e)?;
+        if i > 0 && i+1 < e.len() {
+            let mut p = plan(3);
+            let n = operand(&mut p,&e[0..i],false)?;
+            let n = operand(&mut p,&e[i+1..e.len()],false)?;
+            if e[i] == 45 { p.n = -1; }
+            return Some(p);
+        }
+    }
+    let none = plan(0);
+    Some(none)
+}
+
+fn operates(name: &[u8], code: u8) -> bool uses alloc {
+    match operation(code) { Some(text) => equal(&name,&text), None => false, }
+}
+
+fn arithmetic(name: &[u8]) -> u8 uses alloc
+    ensures result <= 9
+{
+    for code in 0u8..POW2+1 {
+        if operates(&name,code) { return code; }
+    }
+    9
+}
+
+fn value(name: &[u8], args: &[Vec<u8>]) -> Option<Plan> uses alloc
+    ensures match result { Some(p) => p.tag <= 7, None => true, }
+{
+    if equal(&name,b"CONVERT_OF(sail_int, mach_int)") || equal(&name,b"COPY(sail_int)") {
+        return single(7,&args,0,false);
+    }
+    let minus = equal(&name,b"sub_int");
+    if minus || equal(&name,b"add_int") {
+        let mut p = double(3,&args,0,false,1,false)?;
+        if minus { p.n = -1; }
+        return Some(p);
+    }
+    if equal(&name,b"mult_int") { return double(4,&args,0,false,1,false); }
+    if equal(&name,b"neg_int") {
+        let mut p = single(3,&args,0,false)?;
+        p.n = 0;
+        return Some(p);
+    }
+    if equal(&name,b"length_lbits") { return single(7,&args,0,true); }
+    if equal(&name,b"sail_unsigned") {
+        let mut p = single(5,&args,0,true)?;
+        p.code = UINT;
+        return Some(p);
+    }
+    let code = arithmetic(&name);
+    if code == POW2 {
+        let mut p = single(5,&args,0,false)?;
+        p.code = code;
+        return Some(p);
+    }
+    if code < POW2 {
+        let mut p = double(5,&args,0,false,1,false)?;
+        p.code = code;
+        return Some(p);
+    }
+    call(&name,&args,true,b"")
+}
+
+fn listed(name: &[u8]) -> bool {
+    // Helpers whose output has the length of the first operand.
+    equal(&name,b"COPY(lbits)") || equal(&name,b"CONVERT_OF(lbits, sbits)") || equal(&name,b"not_bits")
+        || equal(&name,b"and_bits") || equal(&name,b"or_bits") || equal(&name,b"xor_bits")
+        || equal(&name,b"add_bits") || equal(&name,b"sub_bits") || equal(&name,b"add_bits_int")
+        || equal(&name,b"sub_bits_int") || equal(&name,b"shiftl") || equal(&name,b"shiftr")
+        || equal(&name,b"arith_shiftr") || equal(&name,b"update_lbits")
+        || equal(&name,b"vector_update_subrange_lbits")
+}
+
+fn width(name: &[u8], args: &[Vec<u8>]) -> Option<Plan> uses alloc
+    ensures match result { Some(p) => p.tag <= 7, None => true, }
+{
+    if listed(&name) { return single(7,&args,0,true); }
+    if equal(&name,b"zero_extend") || equal(&name,b"sign_extend") || equal(&name,b"sail_truncate")
+        || equal(&name,b"CONVERT_OF(lbits, fbits)") { return single(7,&args,1,false); }
+    if equal(&name,b"zeros") || equal(&name,b"UNDEFINED(lbits)") || equal(&name,b"get_slice_int") {
+        return single(7,&args,0,false);
+    }
+    if equal(&name,b"append") { return double(3,&args,0,true,1,true); }
+    if equal(&name,b"append_64") {
+        let mut p = single(3,&args,0,true)?;
+        p.extra = 64;
+        return Some(p);
+    }
+    if equal(&name,b"vector_subrange_lbits") {
+        let mut p = double(3,&args,1,false,2,false)?;
+        p.n = -1;
+        p.extra = 1;
+        return Some(p);
+    }
+    if equal(&name,b"slice") { return single(7,&args,2,false); }
+    if equal(&name,b"set_slice") { return single(7,&args,2,true); }
+    if equal(&name,b"replicate_bits") { return double(4,&args,0,true,1,false); }
+    call(&name,&args,true,b"")
+}
+
+pub fn output(name: &[u8], rest: &[u8], length: bool) -> Option<Plan> {
+    let args = split(&rest)?;
+    if length { width(&name,&args) } else { value(&name,&args) }
+}
+
+pub fn member(assigned: bool, name: &[u8], text: &[u8], field: &[u8]) -> Option<Plan> {
+    if !assigned {
+        let args = split(&text)?;
+        if !starts_with(&name,b"COPY(") { return call(&name,&args,true,&field); }
+        if args.len() == 0 { return None; }
+        return selected(&args[0],&field);
+    }
+    if named(&text) { return selected(&text,&field); }
+    let head = word_end(&text,0);
+    if head > 1 && head < text.len() && text[0] == 122 && text[head] == 40 {
+        let end = close(&text,head)?;
+        if end+1 == text.len() && head+1 <= end {
+            let args = split(&text[head+1..end])?;
+            return call(&text[0..head],&args,false,&field);
+        }
+    }
+    let none = plan(0);
+    Some(none)
+}
+
+// The variable base.field.
+fn selected(base: &[u8], field: &[u8]) -> Option<Plan> uses alloc
+    ensures match result { Some(p) => p.tag <= 7, None => true, }
+{
+    let head = concat(&base,b".")?;
+    let name = concat(&head,&field)?;
+    let mut p = plan(2);
+    let n = operand(&mut p,&name,false)?;
+    Some(p)
+}

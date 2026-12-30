@@ -1,0 +1,118 @@
+use std::byte_pool::empty_pool;
+use std::byte_pool::Pool;
+use std::byte_fields::Span;
+
+/// The generated program in flat tables. Functions keep the order of
+/// their first definition.
+///
+/// functions: six words each. The range of its parameters, the range of
+/// its body in the source, and the range in the normalized bodies.
+/// params: three words each. One for a pointer or zero, and the range of
+/// the name in parameters.
+/// calls: three words each. The caller, the position after the opening
+/// parenthesis in the bodies, and the next call of the same function. A
+/// link is one more than a call number, and zero ends the chain.
+/// first: for every function the link to its first call.
+/// helped: three words each. The number of the helper, the caller and the
+/// position after the opening parenthesis, in the order of the text.
+pub struct Program {
+    pub names: Pool,
+    pub functions: Vec<usize>,
+    pub params: Vec<usize>,
+    pub parameters: Vec<u8>,
+    pub bodies: Vec<u8>,
+    pub calls: Vec<usize>,
+    pub first: Vec<usize>,
+    pub helped: Vec<usize>,
+}
+
+/// A program without functions, for examples.
+pub spec fn empty_program() -> Program {
+    Program { names:empty_pool(), functions:[], params:[], parameters:[], bodies:[], calls:[], first:[], helped:[] }
+}
+
+/// Number of helpers whose operands are bounded.
+pub const HELPERS: usize = 16;
+
+/// The spellings of the helpers in the listing, in the order of the report.
+pub fn helpers() -> Option<Vec<Vec<u8>>>
+    uses alloc
+    ensures match result { Some(v) => v.len() == HELPERS, None => true, };
+example helpers() admits None;
+example helpers() forbids Some([]);
+
+/// The ranges of a definition: its name, its parameter list and its body.
+#[derive(Copy)]
+pub struct Definition {
+    pub name: usize,
+    pub name_end: usize,
+    pub params: usize,
+    pub params_end: usize,
+    pub body: usize,
+    pub body_end: usize,
+}
+
+/// The next definition at or after a position.
+pub fn definition(s: &[u8], at: usize) -> Option<Definition>
+    ensures match result {
+        Some(d) => at <= d.name && d.name < d.name_end && d.name_end <= s.len()
+            && d.params <= d.params_end && d.params_end <= s.len()
+            && d.body <= d.body_end && d.body_end < s.len()
+            && d.params_end < d.body && at < d.body_end,
+        None => true,
+    };
+example definition(b"int f(void)\n{\n}\n",0) admits
+    Some(Definition { name:4, name_end:5, params:6, params_end:10, body:14, body_end:14 });
+example definition(b"int f(void);\n",0) admits None;
+example definition(b"int f(void);\n",0) forbids
+    Some(Definition { name:4, name_end:4, params:6, params_end:10, body:14, body_end:14 });
+
+/// Read every definition with its parameters, calls and helper uses.
+pub fn program(src: &[u8]) -> Option<Program>
+    uses alloc
+    ensures match result { Some(p) => p.functions.len() == 6 * p.first.len(), None => true, };
+example program(b"") admits Some(empty_program());
+example program(b"") forbids Some(Program { names:empty_pool(), functions:[], params:[], parameters:[],
+    bodies:[], calls:[], first:[0], helped:[] });
+
+/// The number of functions.
+pub fn count(p: &Program) -> usize
+    ensures result == p.first.len();
+example count(empty_program()) == 0;
+example count(empty_program()) != 1;
+
+/// Copy the normalized body of a function.
+pub fn body(p: &Program, f: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(b) => b.len() <= p.bodies.len(), None => true, };
+example body(empty_program(),0) admits None;
+example body(empty_program(),0) forbids Some([1]);
+
+/// Copy the name of a function.
+pub fn name(p: &Program, f: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => f < p.first.len(), None => true, };
+example name(empty_program(),0) admits None;
+example name(empty_program(),0) forbids Some([]);
+
+/// The number of the generated function with a name.
+pub fn function(p: &Program, name: &[u8]) -> Option<usize>
+    ensures match result { Some(f) => f < p.first.len(), None => true, };
+example function(empty_program(),b"zf") admits None;
+example function(empty_program(),b"zf") forbids Some(0);
+
+/// The lines that a conservative walk of a body reaches. Conditions and
+/// calls never stop it. None for unbalanced braces or an unknown label.
+pub fn live(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(s) => s.len() <= text.len(), None => true, };
+example live(b"}") admits None;
+example live(b"}") forbids Some([125,125]);
+
+/// Whether some brace of a body stays open. This names the failure of
+/// live that the recorded analysis reports as unbalanced braces.
+pub fn unbalanced(text: &[u8]) -> bool
+    uses alloc
+    ensures text.len() == 0 ==> !result;
+example unbalanced(b"") == false;
+example unbalanced(b"") != true;

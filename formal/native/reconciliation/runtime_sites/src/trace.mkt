@@ -1,0 +1,653 @@
+// Follow a value or a vector length back through the assignments of the
+// generated program. The order of the search decides where a cycle is cut,
+// so it is the order of the recorded analysis.
+use std::bytes::append;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use algebra::add;
+use algebra::atom;
+use algebra::constant;
+use algebra::coefficient;
+use algebra::factors;
+use algebra::known;
+use algebra::monomial;
+use algebra::multiply;
+use algebra::number;
+use algebra::operate;
+use algebra::same;
+use algebra::table;
+use algebra::terms;
+use algebra::unknown;
+use algebra::variable;
+use algebra::RANGE;
+use plan::expression;
+use plan::output;
+use plan::member;
+use program::body;
+use program::count;
+use program::function;
+use program::live;
+use program::name;
+use program::unbalanced;
+use words::get;
+use words::note;
+use words::row;
+use words::set;
+use text::callee_end;
+use text::extend;
+use text::name_end;
+use text::seek;
+use text::word_end;
+use text::wordy;
+
+const DEPTH: usize = 20000;
+
+pub fn state(p: &Program) -> Option<State> {
+    let mut live: Vec<usize> = vec_new();
+    for i in 0usize..count(&p) {
+        for k in 0usize..5usize {
+            let ok = note(&mut live,0);
+            if !ok { return None; }
+        }
+    }
+    let empty = table()?;
+    let made = State { table: empty, lives: vec_new(), live: live, defs: vec_new(),
+                       places: pool(), values: vec_new(), globals: pool(), constants: vec_new(),
+                       message: vec_new() };
+    Some(made)
+}
+
+// A key of a function number and a text.
+fn keyed(f: usize, mark: u8, v: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut key: Vec<u8> = vec_new();
+    let ok = std::bytes::append_decimal(&mut key,f as u64);
+    if !ok { return None; }
+    let ready = vec_try_reserve(&mut key,1);
+    if !ready { return None; }
+    vec_push(&mut key,mark);
+    let ok = append(&mut key,&v);
+    if !ok { return None; }
+    Some(key)
+}
+
+// Record one assignment. All positions are in lives.
+fn define(s: &mut State, kind: usize, op: usize, op_end: usize, from: usize, to: usize, start: usize, end: usize) -> bool uses alloc {
+    let ok = row(&mut s.defs,kind,op,op_end);
+    if !ok { return false; }
+    let ok = row(&mut s.defs,from,to,start);
+    if !ok { return false; }
+    let ok = note(&mut s.defs,end);
+    ok
+}
+
+// name = text; and name += text; with a generated name.
+fn assignments(s: &mut State, b: &[u8], base: usize) -> bool uses alloc {
+    let mut p = 0usize;
+    while p < b.len()
+        decreases b.len()-p
+    {
+        let at = seek(&b,b"z",p);
+        if at < p || at >= b.len() { return true; }
+        p = at+1;
+        if at > 0 && (wordy(b[at-1]) || b[at-1] == 46 || b[at-1] == 62) { continue; }
+        let q = name_end(&b,at);
+        if q <= at || q >= b.len() || b.len()-q < 4 || b[q] != 32 { continue; }
+        let step = b[q+1] == 43 || b[q+1] == 45;
+        let eq = if step { q+2 } else { q+1 };
+        if b[eq] != 61 || b[eq+1] != 32 { continue; }
+        let from = eq+2;
+        let end = seek(&b,b";",from);
+        if end <= from || end >= b.len() { continue; }
+        if base > 1152921504606846976usize || b.len() > 1152921504606846976usize { return false; }
+        let ok = define(&mut s,if step { 1usize } else { 0usize },0,0,base+from,base+end,base+at,base+q);
+        if !ok { return false; }
+        p = end+1;
+    }
+    true
+}
+
+fn scratch(op: &[u8]) -> bool {
+    starts_with(&op,b"RECREATE") || starts_with(&op,b"CREATE(") || starts_with(&op,b"KILL")
+}
+
+// callee(&name, text); at the start of a statement.
+fn outputs(s: &mut State, b: &[u8], base: usize) -> bool uses alloc {
+    let mut p = 0usize;
+    while p < b.len()
+        decreases b.len()-p
+    {
+        let at = p;
+        p += 1;
+        if at > 0 && b[at-1] != 32 && b[at-1] != 10 && b[at-1] != 9 && b[at-1] != 123 && b[at-1] != 59 { continue; }
+        if !wordy(b[at]) { continue; }
+        let head = callee_end(&b,at);
+        if head <= at || head >= b.len() || b.len()-head < 5 || b[head] != 40 || b[head+1] != 38 { continue; }
+        let q = name_end(&b,head+2);
+        if q <= head+2 || q >= b.len() || b.len()-q < 2 { continue; }
+        let end = seek(&b,b";",q);
+        if end <= q || end >= b.len() || b[end-1] != 41 { continue; }
+        let mut from = end-1;
+        if b[q] == 44 && b[q+1] == 32 && end-q >= 3 { from = q+2; }
+        else if end != q+1 { continue; }
+        if base > 1152921504606846976usize || b.len() > 1152921504606846976usize { return false; }
+        if !scratch(&b[at..head]) {
+            let ok = define(&mut s,2,base+at,base+head,base+from,base+end-1,base+head+2,base+q);
+            if !ok { return false; }
+        }
+        p = end+1;
+    }
+    true
+}
+
+pub fn visit(p: &Program, s: &mut State, f: usize) -> Option<()> {
+    if f >= s.live.len()/5 { return None; }
+    if get(&s.live,5*f) == 1 { return Some(()); }
+    let whole = body(&p,f)?;
+    let reached = reached(&p,&mut s,f,&whole)?;
+    let base = s.lives.len();
+    let ok = extend(&mut s.lives,&reached);
+    if !ok { return None; }
+    let end = s.lives.len();
+    let first = s.defs.len()/7;
+    let ok = assignments(&mut s,&reached,base);
+    if !ok { return None; }
+    let ok = outputs(&mut s,&reached,base);
+    if !ok { return None; }
+    let last = s.defs.len()/7;
+    let ok = set(&mut s.live,5*f,1);
+    let ok = set(&mut s.live,5*f+1,base);
+    let ok = set(&mut s.live,5*f+2,end);
+    let ok = set(&mut s.live,5*f+3,first);
+    let ok = set(&mut s.live,5*f+4,last);
+    if f >= s.live.len()/5 { return None; }
+    Some(())
+}
+
+// The reached lines, or a refusal with its reason for an open brace.
+fn reached(p: &Program, s: &mut State, f: usize, whole: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if unbalanced(&whole) {
+        let who = name(&p,f)?;
+        let ok = append(&mut s.message,b"unbalanced braces ");
+        let ok = append(&mut s.message,&who);
+        return None;
+    }
+    live(&whole)
+}
+
+// Append the assignments of function f to a variable, with a mark.
+fn follow(s: &State, out: &mut Vec<usize>, f: usize, v: &[u8], nested: usize) -> bool uses alloc {
+    if f >= s.live.len()/5 { return false; }
+    let first = get(&s.live,5*f+3);
+    let last = get(&s.live,5*f+4);
+    if first > last || last > s.defs.len()/7 { return false; }
+    for d in first..last {
+        if d >= s.defs.len()/7 { return false; }
+        let from = get(&s.defs,7*d+5);
+        let to = get(&s.defs,7*d+6);
+        if from > to || to > s.lives.len() { return false; }
+        if to-from == v.len() && equal(&s.lives[from..to],&v) {
+            let ok = note(&mut out,d);
+            if !ok { return false; }
+            let ok = note(&mut out,nested);
+            if !ok { return false; }
+        }
+    }
+    true
+}
+
+pub fn sources(p: &Program, s: &mut State, f: usize, v: &[u8]) -> Option<Vec<usize>> {
+    visit(&p,&mut s,f)?;
+    let mut out: Vec<usize> = vec_new();
+    let ok = follow(&s,&mut out,f,&v,0);
+    if !ok { return None; }
+    let dot = seek(&v,b".",0);
+    if dot < v.len() {
+        let ok = follow(&s,&mut out,f,&v[0..dot],1);
+        if !ok { return None; }
+    }
+    if f >= s.live.len()/5 { return None; }
+    Some(out)
+}
+
+fn part(s: &State, from: usize, to: usize) -> Option<Vec<u8>> uses alloc {
+    if from > to || to > s.lives.len() { return None; }
+    copy(&s.lives[from..to])
+}
+
+pub fn assignment(s: &State, d: usize, nested: bool, v: &[u8], length: bool) -> Option<Plan> {
+    if d >= s.defs.len()/7 { return None; }
+    let kind = get(&s.defs,7*d);
+    let op = part(&s,get(&s.defs,7*d+1),get(&s.defs,7*d+2))?;
+    let e = part(&s,get(&s.defs,7*d+3),get(&s.defs,7*d+4))?;
+    if kind == 1 { return output(b"top",b"",length); }
+    if nested {
+        let dot = seek(&v,b".",0);
+        if dot >= v.len() { return None; }
+        return member(kind == 0,&op,&e,&v[dot+1..v.len()]);
+    }
+    if kind == 0 { return expression(&e,length); }
+    output(&op,&e,length)
+}
+
+pub fn parameter(p: &Program, f: usize, v: &[u8]) -> usize {
+    if f >= p.functions.len()/6 { return 0; }
+    let dot = seek(&v,b".",0);
+    let end = if dot < v.len() { dot } else { v.len() };
+    let from = p.functions[6*f];
+    let to = p.functions[6*f+1];
+    if from > to || to > p.params.len() || end > v.len() { return 0; }
+    for i in 0usize..(to-from)/3 {
+        let at = from+3*i;
+        if at+2 >= p.params.len() { return 0; }
+        let start = p.params[at+1];
+        let stop = p.params[at+2];
+        if start > stop || stop > p.parameters.len() { return 0; }
+        if equal(&p.parameters[start..stop],&v[0..end]) {
+            return if p.params[at] == 1 { 1usize } else { i+2 };
+        }
+    }
+    0
+}
+
+pub fn named(v: &[u8]) -> Option<Plan> {
+    let args = copy(&v)?;
+    let mut q = Plan { tag: 2, code: 0, output: false, n: 1, extra: 0, callee: vec_new(), field: vec_new(),
+                       args: vec_new(), wide: vec_new() };
+    let ready = vec_try_reserve(&mut q.args,1);
+    if !ready { return None; }
+    vec_push(&mut q.args,args);
+    Some(q)
+}
+
+// v joined with the rest of another name after its first dot.
+fn joined(v: &[u8], other: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let dot = seek(&other,b".",0);
+    if dot >= other.len() { return copy(&v); }
+    concat(&v,&other[dot..other.len()])
+}
+
+// The name of the first parameter, or of the one variable that every
+// return statement before the exception label gives back.
+fn returned(p: &Program, g: usize, out: bool) -> Option<Vec<u8>> uses alloc {
+    if g >= p.functions.len()/6 { return None; }
+    if out {
+        let from = p.functions[6*g];
+        if from >= p.functions[6*g+1] || from >= p.params.len() || p.params.len()-from < 3 { return None; }
+        let start = p.params[from+1];
+        let stop = p.params[from+2];
+        if start > stop || stop > p.parameters.len() { return None; }
+        return copy(&p.parameters[start..stop]);
+    }
+    let text = body(&p,g)?;
+    let end = exception(&text);
+    let mut found: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    while at < end
+        decreases end-at
+    {
+        let i = seek(&text,b"return z",at);
+        if i < at || i >= end || end > text.len() { break; }
+        at = i+1;
+        let from = i+7;
+        let q = word_end(&text,from);
+        if q > from+1 && q < end && text[q] == 59 {
+            if found.len() == 0 {
+                let ok = append(&mut found,&text[from..q]);
+                if !ok { return None; }
+            } else if !equal(&found,&text[from..q]) {
+                return Some(vec_new());
+            }
+        }
+    }
+    Some(found)
+}
+
+// The start of the line end_block_exception_N: ; or the end of the text.
+fn exception(text: &[u8]) -> usize
+    ensures result <= text.len()
+{
+    let mut at = 0usize;
+    while at < text.len()
+        decreases text.len()-at
+    {
+        let i = seek(&text,b"end_block_exception_",at);
+        if i < at || i >= text.len() || text.len()-i < 21 { return text.len(); }
+        at = i+1;
+        let mut digit = i+20;
+        while digit < text.len() && text[digit] >= 48 && text[digit] <= 57
+            invariant digit >= i+20
+            decreases text.len()-digit
+        {
+            digit += 1;
+        }
+        if digit > i+20 && digit < text.len() && starts_with(&text[digit..text.len()],b": ;") {
+            let mut start = i;
+            while start > 0 && text[start-1] == 32
+                invariant start <= i
+                decreases start
+            {
+                start -= 1;
+            }
+            if start > 0 && text[start-1] == 10 { return start-1; }
+        }
+    }
+    text.len()
+}
+
+// Whether the body declares v: a word, one space, v and a semicolon.
+fn declared(text: &[u8], v: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < text.len()
+        decreases text.len()-at
+    {
+        let i = seek(&text,&v,at);
+        if i < at || i >= text.len() { return false; }
+        at = i+1;
+        if i >= 2 && text[i-1] == 32 && wordy(text[i-2]) && v.len() < text.len()-i && text[i+v.len()] == 59 { return true; }
+    }
+    false
+}
+
+// Search the source for assignments to a global variable. The entry is
+// the number of the variable in constants.
+fn global(src: &[u8], s: &mut State, v: &[u8]) -> Option<usize> uses alloc {
+    let id = intern(&mut s.globals,&v)?;
+    if id < s.constants.len()/3 { return Some(id); }
+    if id != s.constants.len()/3 || s.constants.len()%3 != 0 { return None; }
+    let text = concat(&v,b" = ")?;
+    let mut met = 0usize;
+    let mut from = 0usize;
+    let mut to = 0usize;
+    let mut at = 0usize;
+    while at < src.len() && met < 2
+        invariant met <= 2
+        decreases src.len()-at
+    {
+        let i = seek(&src,&text,at);
+        if i < at || i >= src.len() || src.len()-i < text.len() { break; }
+        at = i+1;
+        if i > 0 && (wordy(src[i-1]) || src[i-1] == 46 || src[i-1] == 62) { continue; }
+        let first = i+text.len();
+        let end = seek(&src,b";",first);
+        if end <= first || end >= src.len() { continue; }
+        met += 1;
+        if met == 1 { from = first; to = end; }
+        at = end+1;
+    }
+    let ok = note(&mut s.constants,met);
+    if !ok { return None; }
+    let ok = note(&mut s.constants,from);
+    if !ok { return None; }
+    let ok = note(&mut s.constants,to);
+    if !ok { return None; }
+    Some(id)
+}
+
+// The bound of a loop that counts v: the operator and the limit in
+// `if ((v > limit)) goto for_end`, as a range of lives.
+fn bound(s: &State, f: usize, v: &[u8]) -> Option<[usize;2]> uses alloc
+    ensures match result { Some(r) => 0 < r[0] && r[0] <= r[1] && r[1] <= s.lives.len(), None => true, }
+{
+    if f >= s.live.len()/5 { return None; }
+    let from = get(&s.live,5*f+1);
+    let to = get(&s.live,5*f+2);
+    if from > to || to > s.lives.len() { return None; }
+    let head = concat(b"if ((",&v)?;
+    let mut at = from;
+    while at < to
+        invariant from <= at
+        decreases to-at
+    {
+        let i = seek(&s.lives,&head,at);
+        if i < at || i >= to || to-i <= head.len() { return None; }
+        at = i+1;
+        let p = i+head.len();
+        if to-p < 4 || s.lives[p] != 32 || (s.lives[p+1] != 60 && s.lives[p+1] != 62) || s.lives[p+2] != 32 { continue; }
+        let end = word_end(&s.lives,p+3);
+        if end > p+3 && end < to && starts_with(&s.lives[end..to],b")) goto for_end") { return Some([p+3,end]); }
+    }
+    None
+}
+
+// The step in `(v + step)` or `(v - step)`: its sign and its text.
+fn step(e: &[u8], v: &[u8]) -> Option<usize>
+    ensures match result { Some(at) => at < e.len(), None => true, }
+{
+    if e.len() < 6 || v.len() > e.len()-6 { return None; }
+    let p = 1+v.len();
+    if e[0] != 40 || !equal(&e[1..p],&v) || e[p] != 32 || (e[p+1] != 43 && e[p+1] != 45) || e[p+2] != 32 { return None; }
+    let end = word_end(&e,p+3);
+    if end <= p+3 || end >= e.len() || e.len()-end != 1 || e[end] != 41 { return None; }
+    Some(p+1)
+}
+
+fn sum(s: &mut State, plan: &Plan, found: &[usize]) -> Option<usize> uses alloc {
+    if found.len() == 0 { return None; }
+    let mut r = found[0];
+    if plan.n == 0 {
+        let zero = number(&mut s.table,0)?;
+        r = add(&mut s.table,zero,r,-1)?;
+    }
+    if found.len() > 1 { r = add(&mut s.table,r,found[1],plan.n)?; }
+    if plan.extra > 0 {
+        let more = number(&mut s.table,plan.extra as BigInt)?;
+        r = add(&mut s.table,r,more,1)?;
+    }
+    Some(r)
+}
+
+// The polynomial that stands for a variable itself.
+fn itself(p: &Program, s: &mut State, tag: usize, f: usize, v: &[u8], length: bool) -> Option<usize> uses alloc {
+    let who = name(&p,f)?;
+    let r = variable(&mut s.table,tag,f,&who,&v,length)?;
+    Some(r)
+}
+
+// The function, the name and the kind of an atom, if it is a parameter of g.
+fn formal(s: &State, a: usize, g: usize) -> Option<Vec<u8>> uses alloc {
+    if a >= s.table.atoms.len()/4 { return None; }
+    if s.table.atoms[4*a] != 1 || s.table.atoms[4*a+1] != g { return None; }
+    entry(&s.table.names,s.table.atoms[4*a+2])
+}
+
+// The search in one function. Without a polynomial it evaluates the plan
+// in f. With one, inner is one more than its position, plan is the call
+// that led to it, and parameters of the callee become the arguments.
+fn go(p: &Program, src: &[u8], s: &mut State, f: usize, plan: &Plan, length: bool, inner: usize, depth: usize)
+    -> Option<usize> uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    if inner > 0 {
+        let value = inner-1;
+        let g = function(&p,&plan.callee)?;
+        if !known(&s.table,value) {
+            let r = unknown(&mut s.table)?;
+            return Some(r);
+        }
+        let mut r = number(&mut s.table,0)?;
+        for i in 0usize..terms(&s.table,value) {
+            let m = monomial(&s.table,value,i)?;
+            let n = coefficient(&s.table,value,i)?;
+            let range = factors(&s.table,m)?;
+            let mut t = number(&mut s.table,n)?;
+            for k in range[0]..range[1] {
+                if k >= s.table.members.len() { return None; }
+                let a = s.table.members[k];
+                if a >= s.table.atoms.len()/4 { return None; }
+                let tag = s.table.atoms[4*a];
+                let mut x = 0usize;
+                if tag == 1 && s.table.atoms[4*a+1] == g {
+                    let v = formal(&s,a,g)?;
+                    let place = parameter(&p,g,&v);
+                    let skip = if plan.output { 3usize } else { 2usize };
+                    if place < skip || place-skip >= plan.args.len() { return None; }
+                    let wide = s.table.atoms[4*a+3] == 1;
+                    let text = joined(&plan.args[place-skip],&v)?;
+                    let next = expression(&text,wide)?;
+                    x = go(&p,&src,&mut s,f,&next,wide,0,depth-1)?;
+                } else if tag >= 2 && tag < 13 {
+                    let first = s.table.atoms[4*a+1];
+                    let mut found: Vec<usize> = vec_new();
+                    for j in 0usize..s.table.atoms[4*a+2] {
+                        if first >= s.table.args.len() || j >= s.table.args.len()-first { return None; }
+                        let part = s.table.args[first+j];
+                        if part == usize::MAX { return None; }
+                        let y = go(&p,&src,&mut s,f,&plan,length,part+1,depth-1)?;
+                        let ok = note(&mut found,y);
+                        if !ok { return None; }
+                    }
+                    x = operate(&mut s.table,(tag-2) as u8,&found)?;
+                } else {
+                    x = atom(&mut s.table,a)?;
+                }
+                t = multiply(&mut s.table,t,x)?;
+            }
+            r = add(&mut s.table,r,t,1)?;
+            if !known(&s.table,r) { return Some(r); }
+        }
+        return Some(r);
+    }
+    if plan.tag == 0 {
+        let r = unknown(&mut s.table)?;
+        return Some(r);
+    }
+    if plan.tag == 1 {
+        let r = number(&mut s.table,plan.n)?;
+        return Some(r);
+    }
+    if plan.tag == 6 {
+        let g = match function(&p,&plan.callee) { Some(k) => k, None => count(&p), };
+        if g >= count(&p) {
+            let r = unknown(&mut s.table)?;
+            return Some(r);
+        }
+        let base = returned(&p,g,plan.output)?;
+        if base.len() == 0 {
+            let r = unknown(&mut s.table)?;
+            return Some(r);
+        }
+        let v = selected(&base,&plan.field)?;
+        let next = named(&v)?;
+        let value = go(&p,&src,&mut s,g,&next,length,0,depth-1)?;
+        if value == usize::MAX { return None; }
+        let r = go(&p,&src,&mut s,f,&plan,length,value+1,depth-1)?;
+        return Some(r);
+    }
+    if plan.tag != 2 {
+        let mut found: Vec<usize> = vec_new();
+        for i in 0usize..plan.args.len() {
+            if i >= plan.wide.len() { return None; }
+            let wide = plan.wide[i] == 1;
+            let next = expression(&plan.args[i],wide)?;
+            let y = go(&p,&src,&mut s,f,&next,wide,0,depth-1)?;
+            let ok = note(&mut found,y);
+            if !ok { return None; }
+        }
+        if plan.tag == 3 { let r = sum(&mut s,&plan,&found)?; return Some(r); }
+        if plan.tag == 5 { let r = operate(&mut s.table,plan.code,&found)?; return Some(r); }
+        if plan.tag == 4 && found.len() == 2 { let r = multiply(&mut s.table,found[0],found[1])?; return Some(r); }
+        if plan.tag == 7 && found.len() == 1 { return Some(found[0]); }
+        return None;
+    }
+    // A variable.
+    if plan.args.len() != 1 { return None; }
+    let v = copy(&plan.args[0])?;
+    let key = keyed(f,if length { 108u8 } else { 105u8 },&v)?;
+    let k = intern(&mut s.places,&key)?;
+    if k == s.values.len() {
+        let ok = note(&mut s.values,0);
+        if !ok { return None; }
+    }
+    if k >= s.values.len() { return None; }
+    if s.values[k] > 1 { return Some(s.values[k]-2); }
+    if s.values[k] == 1 {
+        let r = itself(&p,&mut s,0,f,&v,length)?;
+        return Some(r);
+    }
+    s.values[k] = 1;
+    let ds = sources(&p,&mut s,f,&v)?;
+    let mut r = usize::MAX;
+    if parameter(&p,f,&v) > 1 {
+        r = itself(&p,&mut s,if ds.len() > 0 { 0usize } else { 1usize },f,&v,length)?;
+    } else if ds.len() == 0 {
+        let whole = body(&p,f)?;
+        if seek(&v,b".",0) == v.len() && !declared(&whole,&v) {
+            let id = global(&src,&mut s,&v)?;
+            if id >= s.constants.len()/3 { return None; }
+            if s.constants[3*id] == 1 {
+                let from = s.constants[3*id+1];
+                let to = s.constants[3*id+2];
+                if from > to || to > src.len() { return None; }
+                let next = expression(&src[from..to],length)?;
+                r = go(&p,&src,&mut s,f,&next,length,0,depth-1)?;
+            }
+        }
+        if r == usize::MAX { r = unknown(&mut s.table)?; }
+    } else {
+        // The two assignments of a counted loop.
+        if !length && ds.len() == 4 && ds[3] == 0 && ds[2] < s.defs.len()/7 && s.defs[7*ds[2]] == 0 {
+            let d = ds[2];
+            let e = part(&s,get(&s.defs,7*d+3),get(&s.defs,7*d+4))?;
+            let sign = match step(&e,&v) { Some(at) => at, None => e.len(), };
+            if sign < e.len() && e.len()-sign > 3 {
+                let plus = e[sign] == 43;
+                let limit = match bound(&s,f,&v) { Some(range) => range, None => [0,0], };
+                let next = expression(&e[sign+2..e.len()-1],false)?;
+                let gap = go(&p,&src,&mut s,f,&next,false,0,depth-1)?;
+                let size = match constant(&s.table,gap) { Some(n) => n, None => 0, };
+                if size > 0 && limit[0] > 1 && limit[0] <= limit[1] && limit[1] <= s.lives.len()
+                    && (s.lives[limit[0]-2] == 62) == plus {
+                    let next = assignment(&s,ds[0],ds[1] == 1,&v,false)?;
+                    let lo = go(&p,&src,&mut s,f,&next,false,0,depth-1)?;
+                    let text = part(&s,limit[0],limit[1])?;
+                    let next = expression(&text,false)?;
+                    let hi = go(&p,&src,&mut s,f,&next,false,0,depth-1)?;
+                    let more = number(&mut s.table,if plus { size } else { -size })?;
+                    let end = add(&mut s.table,hi,more,1)?;
+                    let pair = if plus { [lo,end] } else { [end,lo] };
+                    r = operate(&mut s.table,RANGE,&pair)?;
+                }
+            }
+        }
+        if r == usize::MAX || !known(&s.table,r) {
+            let mine = itself(&p,&mut s,0,f,&v,length)?;
+            r = mine;
+            let mut seen: Vec<usize> = vec_new();
+            for i in 0usize..ds.len()/2 {
+                if 2*i+1 >= ds.len() { return None; }
+                let next = assignment(&s,ds[2*i],ds[2*i+1] == 1,&v,length)?;
+                let q = go(&p,&src,&mut s,f,&next,length,0,depth-1)?;
+                let mut new = !same(&s.table,q,mine);
+                for j in 0usize..seen.len() {
+                    if same(&s.table,q,seen[j]) { new = false; }
+                }
+                if new {
+                    let ok = note(&mut seen,q);
+                    if !ok { return None; }
+                }
+            }
+            if seen.len() == 1 { r = seen[0]; }
+        }
+    }
+    if k >= s.values.len() || r > usize::MAX-2 { return None; }
+    s.values[k] = r+2;
+    Some(r)
+}
+
+fn selected(base: &[u8], field: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if field.len() == 0 { return copy(&base); }
+    let head = concat(&base,b".")?;
+    concat(&head,&field)
+}
+
+pub fn trace(p: &Program, src: &[u8], s: &mut State, f: usize, plan: &Plan, length: bool) -> Option<usize> {
+    let r = go(&p,&src,&mut s,f,&plan,length,0,DEPTH)?;
+    if r >= s.table.words.len() { return None; }
+    Some(r)
+}
