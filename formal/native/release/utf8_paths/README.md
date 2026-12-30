@@ -94,7 +94,7 @@ including the downstream links to the public receipt.
 ## All eight byte lanes
 
 The [lane checker](src/lanes.mkt) extends the assignments from the
-[independent Core interpreter](../../core_source.py) with a predicate
+[independent Core interpreter](../../core_model/) with a predicate
 for every byte. It looks back up to three bytes into the preceding word
 and tests the E0, ED, F0 and F4 second-byte restrictions. Lean checks
 the resulting theorem for all current and previous words whose previous

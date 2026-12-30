@@ -63,7 +63,10 @@ compile() { sh "$release/guard_observer/compile.sh" "$dest/$1.lean" "$dest" "$2"
 trace() {
     local job=$1
     shift
-    "${PYTHON:-python3}" -IB "$native/package_closed.py" --fixture-trace "$job" "$work/image" "$work/core" "$@"
+    MAKOTO_CLOSED_FIXTURES=${MAKOTO_CLOSED_FIXTURES:-$(literal_build closed_fixtures)}
+    export MAKOTO_CLOSED_FIXTURES
+    MAKOTO_IMAGE_READER=$reader MAKOTO_TEXT_LOANS=${loans:-} \
+        bash "$native/fixture_trace.sh" "$job" "$work/image" "$work/core" "$@"
 }
 cd "$work"
 if [[ $mode != closed ]]; then

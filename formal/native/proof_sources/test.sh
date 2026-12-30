@@ -53,6 +53,12 @@ jq -e -s '.[0] as $a | .[1] as $b | .[2] as $c |
   ($a["formal/native/core_equivalence/src/main.mkt"] != null) and
   ($a["formal/native/core_observer/src/main.mkt"] != null) and
   ($a["formal/native/core_verify.sh"] != null) and
+  ($a["formal/native/closed_fixtures/src/main.mkt"] != null) and
+  ($a["formal/native/closed_fixtures/tools.sh"] != null) and
+  ($a["formal/native/closed_fixtures/cases.json"] != null) and
+  ($a["formal/native/core_closed.sh"] != null) and
+  ($a["formal/native/core_signed_abi.sh"] != null) and
+  ($a["formal/native/fixture_trace.sh"] != null) and
   ($a["formal/native/core_observe.sh"] != null) and
   ($a["formal/native/core_mutations.sh"] != null) and
   ($a["formal/native/core_entries.json"] != null) and

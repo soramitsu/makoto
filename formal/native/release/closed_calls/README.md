@@ -11,7 +11,7 @@ matching linked library and Core.
     bash formal/native/release/composition.sh --closed \
         --image "$image" --core "$core" --out "$out"
 
-[The observer](../../package_closed.py) captures closed-test execution from the
+[The observer](../../fixture_trace.sh) captures closed-test execution from the
 independent symbolic evaluator. The checker receives the selected names,
 entry points, concatenated linked code, and one trace per selected fixture.
 Each trace gives the caller, base address, cumulative code length, Core

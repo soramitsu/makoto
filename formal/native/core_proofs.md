@@ -3,16 +3,16 @@
 Run the validator on the native library and its canonical Core from the same source verification. It reads the linked ARM64 bytes and binds each selected Core function to the address in the library’s retained entry table.
 
 ```sh
-python3 formal/native/core_verify.py \
+bash formal/native/core_verify.sh \
   --core target/norito-native/library.core.json \
   --object target/norito-native/library.dylib \
   --output target/norito-native/core-proofs
-python3 formal/native/core_verify.py \
+bash formal/native/core_verify.sh \
   --core target/norito-native/library.core.json \
   --object target/norito-native/library.dylib \
   --replay target/norito-native/core-proofs/core-results.json \
   --output target/norito-native/core-replay
-python3 formal/native/core_verify.py --mutations \
+bash formal/native/core_verify.sh --mutations \
   --core target/norito-native/library.core.json \
   --object target/norito-native/library.dylib
 ```
@@ -21,7 +21,7 @@ The [image controls](image_controls/src/main.mkt) apply one change at a time to 
 
 For each reported entry, the theorem proves that every ABI-valid input satisfying the function’s declared Core preconditions returns normally. For entries without a narrower `domain` in the report, the proof also covers any additional input on which Core returns normally. It proves that the linked function terminates, gives the same result and has the same observable effect on caller memory. Every unrolled Core loop has a separate bound obligation in the equivalence theorem. An unrecognized instruction, external call, invalid access, unbalanced frame or unclosed machine loop removes the affected path from the normal returns. The coverage clause proves that no source-defined input takes such a path. Inputs on which Core raises a checked fault fall outside this theorem. The [linked diagnostic verifier](README.md#what-the-verifier-checks) separately checks every checked-fault rendering block and the exact fault selection for both SHA rotate functions.
 
-For byte-slice reads and writes, the model assumes a valid, stable Darwin ARM64 buffer with its declared length. The proof compares an arbitrary observed byte of the caller's final memory, the Option discriminant and every active result field. The caller's disjoint indirect result slot and private stack space follow the ABI. Enum tags and small integer arguments obey the Darwin calling convention. Makoto emits `uint8_t` and `uint16_t` parameters for the underlying bits of signed and unsigned integers. The caller zero-extends those values to 32 bits. The regression command `python3 formal/native/core_verify.py --signed-abi` compiles real signed Makoto functions, proves their linked implementations and checks the same convention for incoming calls. The target uses little-endian integers. The variable-width `payload::put_le` and `payload::get_le` helpers use the declared limit of eight bytes to discharge the loop bound. Their report entries record the contract domain. For `put_le`, the theorem holds for either truth value of the ghost predicate involving `capacity`, so this part of the source contract imposes no additional restriction on the machine proof. The frame word helpers interpret the exact mathematical bound `at + 8 <= length`, even at the unsigned overflow boundary. Table loads in the CRC routine use the immutable bytes from the actual linked image.
+For byte-slice reads and writes, the model assumes a valid, stable Darwin ARM64 buffer with its declared length. The proof compares an arbitrary observed byte of the caller's final memory, the Option discriminant and every active result field. The caller's disjoint indirect result slot and private stack space follow the ABI. Enum tags and small integer arguments obey the Darwin calling convention. Makoto emits `uint8_t` and `uint16_t` parameters for the underlying bits of signed and unsigned integers. The caller zero-extends those values to 32 bits. The regression command `bash formal/native/core_verify.sh --signed-abi` compiles real signed Makoto functions, proves their linked implementations and checks the same convention for incoming calls. The target uses little-endian integers. The variable-width `payload::put_le` and `payload::get_le` helpers use the declared limit of eight bytes to discharge the loop bound. Their report entries record the contract domain. For `put_le`, the theorem holds for either truth value of the ghost predicate involving `capacity`, so this part of the source contract imposes no additional restriction on the machine proof. The frame word helpers interpret the exact mathematical bound `at + 8 <= length`, even at the unsigned overflow boundary. Table loads in the CRC routine use the immutable bytes from the actual linked image.
 
 The 128-bit word readers and writers check both 64-bit halves and the returned cursor. The native reader writes a 32-byte indirect Option, including a two-register SIMD zero store on its empty path. The writer constructor compares every active field of its 40-byte indirect return slot. The mutable writer methods compare the final six fields, the byte at an arbitrary address and any returned field mark. A 16-byte mark is returned in two registers. The proof permits arbitrary initial padding and assumes disjoint writer and buffer loans.
 
@@ -37,7 +37,7 @@ Run `python3 -B formal/native/core_binding.py --controls` with `KAMOTSU` set to 
 
 The replay command regenerates the proof goals from the current Core and linked bytes. For each reflected bit-vector proof it also regenerates the DIMACS input, checks equality with the retained input and verifies the retained LRAT refutation without running a SAT search. It re-elaborates the Lean files and checks the resulting objects. A different image, Core, obligation or proof is rejected. Use `--only module::function` for a focused run.
 
-The closed-unit checker separately proves that five argument-free routines return without changing any caller-visible state. The source certificate supplies totality and the empty capability closure. The machine proof marshals typed loans and indirect return slots within private stack storage, checks callee preconditions and uses already proved functions of the same image. Caller-clobbered registers and permitted private-memory mutations are arbitrary. Stack-guard loads use Darwin's stable process canary. The generated Lean terms undergo an axiom audit and a `leanchecker` replay. Run `python3 formal/native/core_closed.py --mutations --core target/norito-native/library.core.json --object target/norito-native/library.dylib` to exercise failures in this rule.
+The closed-unit checker separately proves that five argument-free routines return without changing any caller-visible state. The source certificate supplies totality and the empty capability closure. The machine proof marshals typed loans and indirect return slots within private stack storage, checks callee preconditions and uses already proved functions of the same image. Caller-clobbered registers and permitted private-memory mutations are arbitrary. Stack-guard loads use Darwin's stable process canary. The generated Lean terms undergo an axiom audit and a `leanchecker` replay. Run `bash formal/native/core_closed.sh edits target/norito-native/library.dylib target/norito-native/library.core.json` to exercise failures in this rule.
 
 The [SAT adapter](core_lrat.sh) compares regenerated DIMACS bytes before
 using an archived proof. A witness index only locates a candidate.

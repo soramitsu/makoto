@@ -7,6 +7,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 usage() {
     echo 'usage: core_verify.sh --core CORE --object IMAGE --output DIR [--only NAME]... [--replay REPORT]'
     echo '       core_verify.sh --mutations --core CORE --object IMAGE [--proof-only]'
+    echo '       core_verify.sh --signed-abi [--compiler MAKOTOC]'
     echo '       core_verify.sh --effect-catalog'
 }
 bad() { echo "core_verify.sh: $1" >&2; usage >&2; exit 2; }
@@ -93,12 +94,13 @@ case "${1:-}" in
     -h|--help) usage; exit 0 ;;
     --effect-catalog) [ "$#" = 1 ] || bad 'unexpected argument'; cat "$here/core_entries.json"; exit 0 ;;
     --mutations) shift; exec bash "$here/core_mutations.sh" "$@" ;;
+    --signed-abi) shift; exec bash "$here/core_signed_abi.sh" "$@" ;;
 esac
-core='' image='' out='' previous='' only=()
+core='' image='' out='' previous='' only=() probes=''
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --core=*|--object=*|--output=*|--replay=*|--only=*) set -- "${1%%=*}" "${1#*=}" "${@:2}" ;;
-        --core|--object|--output|--replay|--only) [ "$#" -ge 2 ] || bad "argument $1: expected one argument" ;;
+        --core=*|--object=*|--output=*|--replay=*|--only=*|--probes=*) set -- "${1%%=*}" "${1#*=}" "${@:2}" ;;
+        --core|--object|--output|--replay|--only|--probes) [ "$#" -ge 2 ] || bad "argument $1: expected one argument" ;;
         *) bad "unrecognized argument: $1" ;;
     esac
     case "$1" in
@@ -106,6 +108,9 @@ while [ "$#" -gt 0 ]; do
         --object) image=$2 ;;
         --output) out=$2 ;;
         --replay) previous=$2 ;;
+        # core_signed_abi.sh names compiled entries outside the catalog.
+        # Their theorems need ordinary Lean proof terms.
+        --probes) probes=$2 ;;
         --only)
             jq -e --arg name "$2" 'any(.core+.encoder|.[];.==$name)' "$here/core_entries.json" >/dev/null ||
                 bad "argument --only: invalid choice: $2"
@@ -143,13 +148,17 @@ export MAKOTO_IMAGE_READER=$reader
 "$observer" entries "$work/core" "$work/image" "$work/ranges" >"$work/entries"
 
 # Name the wanted entries, and the entries their linked calls rely on.
-if [ "${#only[@]}" -gt 0 ]; then
+echo '[]' >"$work/probes"
+if [ -n "$probes" ]; then
+    cp -- "$probes" "$work/probes"
+    cp "$work/probes" "$work/names"
+elif [ "${#only[@]}" -gt 0 ]; then
     printf '%s\n' "${only[@]}" | jq -Rn '[inputs]' >"$work/names"
 else
     jq .core "$here/core_entries.json" >"$work/names"
 fi
 jq -n --slurpfile names "$work/names" --slurpfile entries "$work/entries" --slurpfile ranges "$work/ranges" \
-    --slurpfile saniwa "$here/saniwa/entries.json" '
+    --slurpfile saniwa "$here/saniwa/entries.json" --slurpfile probes "$work/probes" '
     $names[0] as $first |
     ($entries[0]|map(select(.[1] as $n|$first|index($n)))|map(.[3][])|unique) as $callees |
     ($first + (if $callees|index("write_wide") then ["payload::write_wide"] else [] end)
@@ -161,7 +170,7 @@ jq -n --slurpfile names "$work/names" --slurpfile entries "$work/entries" --slur
      selected:($rows|map(. as $row|{id:.[0],name:.[1],address:.[2],callees:.[3],
         bytes:first($ranges[0][]|select(.[0]==$row[0])|.[3]),
         start:first($ranges[0][]|select(.[0]==$row[0])|.[2]),
-        kernel:any($saniwa[0].kernel[];.==$row[1]),
+        kernel:any($saniwa[0].kernel[],$probes[0][];.==$row[1]),
         scoped:($row[1]=="payload::put_le" or $row[1]=="payload::get_le"),
         large:($row[1]=="encoder::write_signed" or
             ($row[3]==[] and ($row[1]=="payload::read_tag" or $row[1]=="encoder::write_tag")))}))}' >"$work/plan"
