@@ -13,8 +13,22 @@ case ${1-} in
 esac
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../.." && pwd -P)
-"${KAMOTSU:-kamotsu}" --package "$here" build >&2
+bin=${BIN:-$root/target/selfhost}
+if [ ! -x "$bin/makoto-package" ]; then
+    echo 'Build the Makoto tools with sh selfhost/bootstrap.sh --snapshot first.' >&2
+    exit 1
+fi
 ledger=$here/target/debug/proof_ledger
+mkdir -p "$here/target/debug"
+(
+    work=$(mktemp -d "$here/target/debug/ledger.XXXXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+    "$bin/makoto-package" lock "$here" > "$work/source.lock"
+    "$bin/makoto-package" build-locked "$here" "$work/source.lock" > "$work/ledger.c"
+    "${CC:-cc}" -std=c11 -O2 -Werror=return-type "$work/ledger.c" -o "$work/proof_ledger"
+    mv -f "$work/proof_ledger" "$ledger"
+)
 if [ "${1-}" = --write ]; then
     page=$root/docs/assurance-ledger.md
     tmp=$(mktemp "$page.XXXXXXXX")

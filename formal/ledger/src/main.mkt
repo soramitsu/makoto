@@ -14,11 +14,6 @@ use std::bytes::find;
 use std::fs::read;
 use std::path::join;
 
-struct Document {
-    bytes: Vec<u8>,
-    nodes: Vec<Node>,
-}
-
 struct Entry {
     table: usize,
     id: usize,
@@ -51,15 +46,15 @@ fn load(root: &[u8], path: &[u8]) -> Option<Vec<u8>>
     }
 }
 
-fn field(doc: &Document, table: usize, name: &[u8]) -> usize {
-    tomlv1_read::get(&doc.bytes, &doc.nodes, table, &name)
+fn field(bytes: &[u8], nodes: &[Node], table: usize, name: &[u8]) -> usize {
+    tomlv1_read::get(&bytes, &nodes, table, &name)
 }
 
-fn text(doc: &Document, n: usize) -> Option<Vec<u8>>
+fn text(bytes: &[u8], nodes: &[Node], n: usize) -> Option<Vec<u8>>
     uses alloc
 {
     let mut out: Vec<u8> = vec_new();
-    let ok = tomlv1_read::string_vec(&doc.bytes, &doc.nodes, n, RULES_08, &mut out);
+    let ok = tomlv1_read::string_vec(&bytes, &nodes, n, RULES_08, &mut out);
     if !ok {
         return None;
     }
@@ -70,17 +65,17 @@ fn whitespace(b: u8) -> bool {
     b == 32 || b == 9 || b == 10 || b == 13
 }
 
-fn present(doc: &Document, table: usize, name: &[u8]) -> bool
+fn present(bytes: &[u8], nodes: &[Node], table: usize, name: &[u8]) -> bool
     uses alloc
 {
-    let index = field(&doc, table, &name);
+    let index = field(&bytes, &nodes, table, &name);
     if index == ABSENT {
         return false;
     }
-    if tomlv1_read::is_array(&doc.nodes, index) {
-        return first(&doc.nodes, index) != ABSENT;
+    if tomlv1_read::is_array(&nodes, index) {
+        return first(&nodes, index) != ABSENT;
     }
-    let value = match text(&doc, index) {
+    let value = match text(&bytes, &nodes, index) {
         Some(v) => v,
         None => {
             return false;
@@ -97,42 +92,42 @@ fn present(doc: &Document, table: usize, name: &[u8]) -> bool
     false
 }
 
-fn status(doc: &Document, row: usize) -> usize {
-    let s = field(&doc, row, b"status");
-    if string_is(&doc.bytes, &doc.nodes, s, b"proved") {
+fn status(bytes: &[u8], nodes: &[Node], row: usize) -> usize {
+    let s = field(&bytes, &nodes, row, b"status");
+    if string_is(&bytes, &nodes, s, b"proved") {
         return 0;
     }
-    if string_is(&doc.bytes, &doc.nodes, s, b"conditional") {
+    if string_is(&bytes, &nodes, s, b"conditional") {
         return 1;
     }
-    if string_is(&doc.bytes, &doc.nodes, s, b"refuted") {
+    if string_is(&bytes, &nodes, s, b"refuted") {
         return 2;
     }
-    if string_is(&doc.bytes, &doc.nodes, s, b"tested") {
+    if string_is(&bytes, &nodes, s, b"tested") {
         return 3;
     }
-    if string_is(&doc.bytes, &doc.nodes, s, b"trusted") {
+    if string_is(&bytes, &nodes, s, b"trusted") {
         return 4;
     }
-    if string_is(&doc.bytes, &doc.nodes, s, b"open") {
+    if string_is(&bytes, &nodes, s, b"open") {
         return 5;
     }
-    if string_is(&doc.bytes, &doc.nodes, s, b"external") {
+    if string_is(&bytes, &nodes, s, b"external") {
         return 6;
     }
     7
 }
 
-fn fields(doc: &Document, table: usize) -> bool
+fn fields(bytes: &[u8], nodes: &[Node], table: usize) -> bool
     uses alloc
 {
-    let mut ix = first(&doc.nodes, table);
-    for i in 0usize..doc.nodes.len() {
+    let mut ix = first(&nodes, table);
+    for i in 0usize..nodes.len() {
         if ix == ABSENT {
             break;
         }
         let mut key: Vec<u8> = vec_new();
-        let ok = tomlv1_read::key_vec(&doc.bytes, &doc.nodes, ix, &mut key);
+        let ok = tomlv1_read::key_vec(&bytes, &nodes, ix, &mut key);
         if !ok {
             return false;
         }
@@ -140,11 +135,11 @@ fn fields(doc: &Document, table: usize) -> bool
             || equal(&key, b"source")
             || equal(&key, b"depends")
             || equal(&key, b"guide") {
-            if !tomlv1_read::is_string_array(&doc.nodes, ix) {
+            if !tomlv1_read::is_string_array(&nodes, ix) {
                 return false;
             }
         } else {
-            if !tomlv1_read::is_string(&doc.nodes, ix) {
+            if !tomlv1_read::is_string(&nodes, ix) {
                 return false;
             }
             if !equal(&key, b"id")
@@ -159,12 +154,12 @@ fn fields(doc: &Document, table: usize) -> bool
                 return false;
             }
         }
-        ix = next(&doc.nodes, ix);
+        ix = next(&nodes, ix);
     }
     ix == ABSENT
-        && present(&doc, table, b"id")
-        && present(&doc, table, b"area")
-        && present(&doc, table, b"title")
+        && present(&bytes, &nodes, table, b"id")
+        && present(&bytes, &nodes, table, b"area")
+        && present(&bytes, &nodes, table, b"title")
 }
 
 fn fail(id: &[u8], reason: &[u8])
@@ -175,63 +170,63 @@ fn fail(id: &[u8], reason: &[u8])
     eprint_bytes(b"\n");
 }
 
-fn entry(doc: &Document, table: usize) -> Option<Entry>
+fn entry(bytes: &[u8], nodes: &[Node], table: usize) -> Option<Entry>
     uses alloc, io
 {
-    let s = status(&doc, table);
-    if s >= 7 || !fields(&doc, table) {
+    let s = status(&bytes, &nodes, table);
+    if s >= 7 || !fields(&bytes, &nodes, table) {
         eprint_bytes(b"invalid ledger entry or status\n");
         return None;
     }
-    let index = field(&doc, table, b"id");
-    let id = text(&doc, index)?;
-    if s <= 2 && !present(&doc, table, b"proof") {
+    let index = field(&bytes, &nodes, table, b"id");
+    let id = text(&bytes, &nodes, index)?;
+    if s <= 2 && !present(&bytes, &nodes, table, b"proof") {
         fail(&id, b" cites no proof");
         return None;
     }
-    if s == 1 && !present(&doc, table, b"assumes") {
+    if s == 1 && !present(&bytes, &nodes, table, b"assumes") {
         fail(&id, b" names no premise");
         return None;
     }
-    if (s == 1 || s == 3 || s >= 5) && !present(&doc, table, b"remaining") {
+    if (s == 1 || s == 3 || s >= 5) && !present(&bytes, &nodes, table, b"remaining") {
         fail(&id, b" names no remaining work");
         return None;
     }
     if s <= 3
-        && ((!present(&doc, table, b"run") && !present(&doc, table, b"guide"))
-            || !present(&doc, table, b"controls")) {
+        && ((!present(&bytes, &nodes, table, b"run") && !present(&bytes, &nodes, table, b"guide"))
+            || !present(&bytes, &nodes, table, b"controls")) {
         fail(&id, b" lacks a command or a negative control");
         return None;
     }
-    Some(Entry { table: table, id: index, area: field(&doc, table, b"area"), status: s })
+    Some(Entry { table: table, id: index, area: field(&bytes, &nodes, table, b"area"), status: s })
 }
 
-fn index_of(doc: &Document, rows: &[Entry], id: &[u8]) -> usize {
+fn index_of(bytes: &[u8], nodes: &[Node], rows: &[Entry], id: &[u8]) -> usize {
     for i in 0usize..rows.len() {
-        if string_is(&doc.bytes, &doc.nodes, rows[i].id, &id) {
+        if string_is(&bytes, &nodes, rows[i].id, &id) {
             return i;
         }
     }
     rows.len()
 }
 
-fn entries(doc: &Document) -> Option<Vec<Entry>>
+fn entries(bytes: &[u8], nodes: &[Node]) -> Option<Vec<Entry>>
     uses alloc, io
 {
-    let array = field(&doc, 0, b"entry");
-    if !present(&doc, 0, b"about") || !tomlv1_read::is_array(&doc.nodes, array) {
+    let array = field(&bytes, &nodes, 0, b"entry");
+    if !present(&bytes, &nodes, 0, b"about") || !tomlv1_read::is_array(&nodes, array) {
         eprint_bytes(b"missing ledger introduction or entries\n");
         return None;
     }
     let mut rows: Vec<Entry> = vec_new();
-    let mut table = first(&doc.nodes, array);
-    for i in 0usize..doc.nodes.len() {
+    let mut table = first(&nodes, array);
+    for i in 0usize..nodes.len() {
         if table == ABSENT {
             break;
         }
-        let row = entry(&doc, table)?;
-        let id = text(&doc, row.id)?;
-        if index_of(&doc, &rows, &id) < rows.len() {
+        let row = entry(&bytes, &nodes, table)?;
+        let id = text(&bytes, &nodes, row.id)?;
+        if index_of(&bytes, &nodes, &rows, &id) < rows.len() {
             fail(&id, b" repeated ledger id");
             return None;
         }
@@ -240,7 +235,7 @@ fn entries(doc: &Document) -> Option<Vec<Entry>>
             return None;
         }
         vec_push(&mut rows, row);
-        table = next(&doc.nodes, table);
+        table = next(&nodes, table);
     }
     if table != ABSENT || rows.len() == 0 {
         return None;
@@ -250,7 +245,7 @@ fn entries(doc: &Document) -> Option<Vec<Entry>>
 
 // Resolve names once. Repeatedly remove entries whose dependencies are
 // all complete. No progress with entries left means a cycle.
-fn dependencies(doc: &Document, rows: &[Entry]) -> Option<()>
+fn dependencies(bytes: &[u8], nodes: &[Node], rows: &[Entry]) -> Option<()>
     uses io, alloc
 {
     let mut edges: Vec<Edge> = vec_new();
@@ -261,15 +256,15 @@ fn dependencies(doc: &Document, rows: &[Entry]) -> Option<()>
             return None;
         }
         vec_push(&mut done, false);
-        let mut dep = first(&doc.nodes, field(&doc, rows[i].table, b"depends"));
-        for j in 0usize..doc.nodes.len() {
+        let mut dep = first(&nodes, field(&bytes, &nodes, rows[i].table, b"depends"));
+        for j in 0usize..nodes.len() {
             if dep == ABSENT {
                 break;
             }
-            let name = text(&doc, dep)?;
-            let k = index_of(&doc, &rows, &name);
+            let name = text(&bytes, &nodes, dep)?;
+            let k = index_of(&bytes, &nodes, &rows, &name);
             if k >= rows.len() || k == i {
-                let id = text(&doc, rows[i].id)?;
+                let id = text(&bytes, &nodes, rows[i].id)?;
                 eprint_bytes(b"unknown dependency ");
                 eprint_bytes(&name);
                 eprint_bytes(b" of ");
@@ -281,7 +276,7 @@ fn dependencies(doc: &Document, rows: &[Entry]) -> Option<()>
                 return None;
             }
             vec_push(&mut edges, Edge { dependent: i, prerequisite: k });
-            dep = next(&doc.nodes, dep);
+            dep = next(&nodes, dep);
         }
         if dep != ABSENT {
             return None;
@@ -516,32 +511,32 @@ fn citation(out: &mut Vec<u8>, root: &[u8], cite: &[u8]) -> Option<()>
 fn listing(
     out: &mut Vec<u8>,
     root: &[u8],
-    doc: &Document,
+    bytes: &[u8], nodes: &[Node],
     table: usize,
     key: &[u8],
     label: &[u8],
 ) -> Option<()>
     uses fs, io, alloc
 {
-    let mut at = first(&doc.nodes, field(&doc, table, &key));
+    let mut at = first(&nodes, field(&bytes, &nodes, table, &key));
     if at == ABSENT {
         return Some(());
     }
     put(&mut out, &label)?;
-    for i in 0usize..doc.nodes.len() {
+    for i in 0usize..nodes.len() {
         if at == ABSENT {
             break;
         }
         if i != 0 {
             put(&mut out, b", ")?;
         }
-        let item = text(&doc, at)?;
+        let item = text(&bytes, &nodes, at)?;
         if equal(&key, b"depends") {
             put(&mut out, &item)?;
         } else {
             citation(&mut out, &root, &item)?;
         }
-        at = next(&doc.nodes, at);
+        at = next(&nodes, at);
     }
     if at != ABSENT {
         return None;
@@ -551,18 +546,18 @@ fn listing(
 
 fn paragraph(
     out: &mut Vec<u8>,
-    doc: &Document,
+    bytes: &[u8], nodes: &[Node],
     table: usize,
     key: &[u8],
     label: &[u8],
 ) -> Option<()>
     uses alloc
 {
-    let ix = field(&doc, table, &key);
+    let ix = field(&bytes, &nodes, table, &key);
     if ix == ABSENT {
         return Some(());
     }
-    let value = text(&doc, ix)?;
+    let value = text(&bytes, &nodes, ix)?;
     if value.len() == 0 {
         return Some(());
     }
@@ -574,30 +569,30 @@ fn paragraph(
     Some(())
 }
 
-fn render_entry(out: &mut Vec<u8>, root: &[u8], doc: &Document, row: &Entry) -> Option<()>
+fn render_entry(out: &mut Vec<u8>, root: &[u8], bytes: &[u8], nodes: &[Node], row: &Entry) -> Option<()>
     uses fs, io, alloc
 {
     let t = row.table;
-    let id = text(&doc, row.id)?;
-    let title = text(&doc, field(&doc, t, b"title"))?;
+    let id = text(&bytes, &nodes, row.id)?;
+    let title = text(&bytes, &nodes, field(&bytes, &nodes, t, b"title"))?;
     put(&mut out, b"\n\n### ")?;
     put(&mut out, &id)?;
     put(&mut out, b" ")?;
     put(&mut out, &title)?;
     put(&mut out, b"\n\n**Status:** ")?;
     status_name(&mut out, row.status)?;
-    listing(&mut out, &root, &doc, t, b"proof", b"\n\n**Proof:** ")?;
-    listing(&mut out, &root, &doc, t, b"source", b"\n\n**Source:** ")?;
-    listing(&mut out, &root, &doc, t, b"depends", b"\n\n**Depends on:** ")?;
-    paragraph(&mut out, &doc, t, b"assumes", b"\n\n**Assumes:** ")?;
-    paragraph(&mut out, &doc, t, b"remaining", b"\n\n**Remaining:** ")?;
-    paragraph(&mut out, &doc, t, b"evidence", b"\n\n**Evidence:** ")?;
-    paragraph(&mut out, &doc, t, b"controls", b"\n\n**Negative controls:** ")?;
-    listing(&mut out, &root, &doc, t, b"guide", b"\n\n**Reproduce:** ")?;
-    paragraph(&mut out, &doc, t, b"run", b"\n\n```sh\n")
+    listing(&mut out, &root, &bytes, &nodes, t, b"proof", b"\n\n**Proof:** ")?;
+    listing(&mut out, &root, &bytes, &nodes, t, b"source", b"\n\n**Source:** ")?;
+    listing(&mut out, &root, &bytes, &nodes, t, b"depends", b"\n\n**Depends on:** ")?;
+    paragraph(&mut out, &bytes, &nodes, t, b"assumes", b"\n\n**Assumes:** ")?;
+    paragraph(&mut out, &bytes, &nodes, t, b"remaining", b"\n\n**Remaining:** ")?;
+    paragraph(&mut out, &bytes, &nodes, t, b"evidence", b"\n\n**Evidence:** ")?;
+    paragraph(&mut out, &bytes, &nodes, t, b"controls", b"\n\n**Negative controls:** ")?;
+    listing(&mut out, &root, &bytes, &nodes, t, b"guide", b"\n\n**Reproduce:** ")?;
+    paragraph(&mut out, &bytes, &nodes, t, b"run", b"\n\n```sh\n")
 }
 
-fn render(root: &[u8], doc: &Document, rows: &[Entry]) -> Option<Vec<u8>>
+fn render(root: &[u8], bytes: &[u8], nodes: &[Node], rows: &[Entry]) -> Option<Vec<u8>>
     uses io, fs, alloc
 {
     let mut out: Vec<u8> = vec_new();
@@ -605,7 +600,7 @@ fn render(root: &[u8], doc: &Document, rows: &[Entry]) -> Option<Vec<u8>>
         &mut out,
         b"# Proof-obligation ledger\n\n<!-- Generated from formal/ledger/ledger.toml by formal/ledger/ledger.sh. -->\n\n",
     )?;
-    let intro = text(&doc, field(&doc, 0, b"about"))?;
+    let intro = text(&bytes, &nodes, field(&bytes, &nodes, 0, b"about"))?;
     trimmed(&mut out, &intro)?;
     put(&mut out, b"\n\n| Status | Meaning | Entries |\n| --- | --- | ---: |")?;
     for s in 0usize..7 {
@@ -619,10 +614,10 @@ fn render(root: &[u8], doc: &Document, rows: &[Entry]) -> Option<Vec<u8>>
     }
     // Preserve first occurrence of each area, then source order within it.
     for i in 0usize..rows.len() {
-        let area = text(&doc, rows[i].area)?;
+        let area = text(&bytes, &nodes, rows[i].area)?;
         let mut seen = false;
         for j in 0usize..i {
-            if string_is(&doc.bytes, &doc.nodes, rows[j].area, &area) {
+            if string_is(&bytes, &nodes, rows[j].area, &area) {
                 seen = true;
                 break;
             }
@@ -633,8 +628,8 @@ fn render(root: &[u8], doc: &Document, rows: &[Entry]) -> Option<Vec<u8>>
         put(&mut out, b"\n\n## ")?;
         put(&mut out, &area)?;
         for j in i..rows.len() {
-            if string_is(&doc.bytes, &doc.nodes, rows[j].area, &area) {
-                render_entry(&mut out, &root, &doc, &rows[j])?;
+            if string_is(&bytes, &nodes, rows[j].area, &area) {
+                render_entry(&mut out, &root, &bytes, &nodes, &rows[j])?;
             }
         }
     }
@@ -674,10 +669,9 @@ fn run(root: &[u8], emit: bool) -> Option<()>
         eprint_bytes(b"invalid TOML ledger\n");
         return None;
     }
-    let doc = Document { bytes: bytes, nodes: nodes };
-    let rows = entries(&doc)?;
-    dependencies(&doc, &rows)?;
-    let rendered = render(&root, &doc, &rows)?;
+    let rows = entries(&bytes, &nodes)?;
+    dependencies(&bytes, &nodes, &rows)?;
+    let rendered = render(&root, &bytes, &nodes, &rows)?;
     if emit {
         print_bytes(&rendered);
         return Some(());
