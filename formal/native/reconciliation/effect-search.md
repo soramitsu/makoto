@@ -83,7 +83,7 @@ isolated loop, suffix, complete statement and 37 expressions to their
 ordered definitions. The [vector reader](vector_tables/src/main.mkt)
 compares the two disabled observations and 5,120 expected records,
 then repeats the comparison after five individual byte changes.
-The [host](effect_vector.py) supplies each changed body to the ordinary
+The [host](effect_vector.sh) supplies each changed body to the ordinary
 parser and projection reader. Full replay also requires the inputs below.
 
 ## Direct trials and reproduction
@@ -112,7 +112,7 @@ From this directory, use the Sail packet, dispatch packet's `arm64`
 directory and inner decoder packet as the three inputs.
 
 ```sh
-python3.12 -OBS effect_vector.py --run-search --packet "$packet" --arm "$arm" --inner "$inner" \
+sh effect_vector.sh --run-search --packet "$packet" --arm "$arm" --inner "$inner" \
   --object "$object" --gmp "$gmp" --lean-bin "$leanbin" --out "$search"
 ```
 
@@ -122,6 +122,6 @@ source files, native driver and declaration reports against the pinned
 archive.
 
 ```sh
-python3.12 -OBS effect_vector.py --run-search --packet "$packet" --arm "$arm" --inner "$inner" \
+sh effect_vector.sh --run-search --packet "$packet" --arm "$arm" --inner "$inner" \
   --archive "$search"
 ```
