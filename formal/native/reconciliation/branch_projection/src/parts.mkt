@@ -1,0 +1,316 @@
+use std::byte_fields::trim_ascii;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::writer;
+use std::bytes::append;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use std::json_string::encode_ascii;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+pub fn refuse(why: &mut Vec<u8>, reason: &[u8]) -> Option<()> {
+    if why.len() == 0 { append(&mut why,&reason); }
+    None
+}
+
+fn word_byte(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn bounded(text: &[u8], start: usize, end: usize) -> bool {
+    if start > end || end > text.len() { return false; }
+    if start > 0 && start <= text.len() && word_byte(text[start-1]) { return false; }
+    end == text.len() || !word_byte(text[end])
+}
+
+pub fn find_word(text: &[u8], key: &[u8], start: usize) -> usize {
+    let mut p = start;
+    while p < text.len()
+        invariant start <= p
+        decreases text.len()-p
+    {
+        let q = find(&text,&key,p);
+        if q >= text.len() || q < p { return text.len(); }
+        if bounded(&text,q,q+key.len()) { return q; }
+        p = q+1;
+    }
+    text.len()
+}
+
+fn digits(text: &[u8], start: usize) -> usize
+    ensures start <= text.len() ==> start <= result && result <= text.len()
+{
+    let mut p = start;
+    while p < text.len() && text[p] >= 48 && text[p] <= 57
+        invariant start <= p && (start <= text.len() ==> p <= text.len())
+        decreases text.len()-p
+    { p += 1; }
+    p
+}
+
+// Find the next numbered word with either prefix, as [start, end].
+fn numbered(text: &[u8], first: &[u8], second: &[u8], start: usize) -> Option<[usize;2]>
+    ensures match result { Some(r) => start <= r[0] && r[0] <= r[1] && r[1] <= text.len(), None => true, }
+{
+    let mut p = start;
+    while p < text.len()
+        invariant start <= p
+        decreases text.len()-p
+    {
+        let mut from = p;
+        if starts_with(&text[p..text.len()],&first) { from = p+first.len(); }
+        else if starts_with(&text[p..text.len()],&second) { from = p+second.len(); }
+        if from > p {
+            let end = digits(&text,from);
+            if end > from && end <= text.len() && bounded(&text,p,end) { return Some([p,end]); }
+        }
+        p += 1;
+    }
+    None
+}
+
+fn unexpected(why: &mut Vec<u8>, reason: &[u8], name: &[u8]) -> Option<()> uses alloc
+    ensures result == None
+{
+    let text = concat(&reason,&name)?;
+    refuse(&mut why,&text)
+}
+
+fn replace_word(text: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let q = find_word(&text,&before,p);
+        if q >= text.len() || q < p || before.len() == 0 { break; }
+        put(&mut out,&text[p..q]);
+        put(&mut out,&after);
+        p = q+before.len();
+    }
+    if p > text.len() { return None; }
+    put(&mut out,&text[p..text.len()]);
+    finish(out)
+}
+
+fn renamed(name: &[u8], expected: &[u8], head: &[u8], body: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let known = std::byte_fields::contains_word(b"AddrTop UsingAArch32 HaveBRBExt HaveStatisticalProfiling",&name);
+    let wanted = match numbered(&expected,b"zcbz3",b"zgsz3",0) { Some(r) => r, None => [0,0], };
+    if !known || wanted[0] >= wanted[1] || wanted[1] > expected.len() || wanted[1]-wanted[0] < 5 {
+        unexpected(&mut why,b"unexpected signature ",&name)?;
+        return None;
+    }
+    let prefix = copy(&expected[wanted[0]..wanted[0]+5])?;
+    let mut actual = [0usize,0usize];
+    let mut count = 0usize;
+    let mut p = 0usize;
+    while p < head.len()
+        decreases head.len()-p
+    {
+        let r = match numbered(&head,&prefix,&prefix,p) { Some(v) => v, None => { break; }, };
+        if r[1] <= p { return None; }
+        if count < 2 { count += 1; }
+        actual = r;
+        p = r[1];
+    }
+    if count == 0 {
+        refuse(&mut why,b"not enough values to unpack (expected 1, got 0)")?;
+        return None;
+    }
+    if count > 1 {
+        refuse(&mut why,b"too many values to unpack (expected 1)")?;
+        return None;
+    }
+    if find_word(&body,&expected[wanted[0]..wanted[1]],0) < body.len() {
+        refuse(&mut why,b"formal collision")?;
+        return None;
+    }
+    if actual[0] >= actual[1] || actual[1] > head.len() { return None; }
+    replace_word(&body,&head[actual[0]..actual[1]],&expected[wanted[0]..wanted[1]])
+}
+
+pub fn normalized(name: &[u8], expected: &[u8], body: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if expected.len() == 0 { return None; }
+    let end = find(&body,b"\n",0);
+    if end > body.len() { return None; }
+    if equal(&body[0..end],&expected) { return copy(&body); }
+    let text = renamed(&name,&expected,&body[0..end],&body,&mut why)?;
+    let head = concat(&expected,b"\n{")?;
+    if !starts_with(&text,&head) {
+        unexpected(&mut why,b"changed formal type ",&name)?;
+        return None;
+    }
+    Some(text)
+}
+
+fn definition(code: &[u8], rows: &[[usize;4]], name: &[u8]) -> Option<[usize;2]>
+    ensures match result { Some(r) => r[0] <= r[1] && r[1] <= code.len(), None => true, }
+{
+    for i in 0usize..rows.len() {
+        let row = rows[i];
+        if row[0] > row[1] || row[1] > code.len() || row[2] > row[3] || row[3] > code.len() { return None; }
+        if equal(&code[row[0]..row[1]],&name) { return Some([row[2],row[3]]); }
+    }
+    None
+}
+
+fn enclosing(rows: &[[usize;4]], pos: usize) -> usize
+    ensures result <= rows.len()
+{
+    for i in 0usize..rows.len() {
+        let row = rows[i];
+        if row[2] < pos && pos < row[3] { return i; }
+    }
+    rows.len()
+}
+
+pub fn select(manifest: &[u8], model: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let index = std::c_tokens::definition_spans(&model,b"z")?;
+    let items = array_offsets(&manifest,0)?;
+    if items.len() != 2 { return None; }
+    let names = member_offsets(&manifest,items[1])?;
+    let mut out = writer();
+    put(&mut out,b"{\"parts\":{");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&manifest,names[i].key)?;
+        let row = array_offsets(&manifest,names[i].value)?;
+        if row.len() != 2 { return None; }
+        let expected = string(&manifest,row[1])?;
+        let symbol = concat(b"z",&name)?;
+        let span = match definition(&model,&index,&symbol) {
+            Some(r) => r, None => {
+                unexpected(&mut why,b"missing definition ",&symbol)?;
+                return None;
+            },
+        };
+        let text = normalized(&name,&expected,&model[span[0]..span[1]],&mut why)?;
+        let quoted = encode_ascii(&text)?;
+        let key = encode_ascii(&name)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&key);
+        put(&mut out,b":");
+        put(&mut out,&quoted);
+    }
+    let pos = find(&model,b" = eq_zBranchType(zBranchtypetaken, zBranchType_RESET)",0);
+    if pos >= model.len() {
+        refuse(&mut why,b"subsection not found")?;
+        return None;
+    }
+    let owner = enclosing(&index,pos);
+    if owner >= index.len() {
+        refuse(&mut why,b"not enough values to unpack (expected 1, got 0)")?;
+        return None;
+    }
+    let row = index[owner];
+    if row[0] > row[1] || row[1] > model.len() || row[2] > row[3] || row[3] > model.len() { return None; }
+    let name = encode_ascii(&model[row[0]..row[1]])?;
+    let fetch = encode_ascii(&model[row[2]..row[3]])?;
+    put(&mut out,b"},\"owner\":");
+    put(&mut out,&name);
+    put(&mut out,b",\"fetch\":");
+    put(&mut out,&fetch);
+    put(&mut out,b"}");
+    let text = finish(out)?;
+    if text.len() == 0 || model.len() == 0 { return None; }
+    Some(text)
+}
+
+fn guard(tokens: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let answer = array_offsets(&tokens,0)?;
+    if answer.len() != 2 { return None; }
+    let ids = array_offsets(&tokens,answer[1])?;
+    if ids.len() != 10 { return None; }
+    let id = unsigned(&tokens,ids[5])?;
+    let mut out = writer();
+    put(&mut out,b"zgaz3");
+    number(&mut out,id);
+    put(&mut out,b" = eq_zBranchType(zBranchtypetaken, zBranchType_RESET);");
+    finish(out)
+}
+
+// Position of an expected line. Two more lines exist in the newer model.
+fn expected_line(line: &[u8], guard: &[u8], current: bool) -> usize
+    ensures result <= 6
+{
+    if equal(&line,b"// register Branchtypetaken") { return 0; }
+    if equal(&line,b"enum zBranchType zBranchtypetaken;") { return 1; }
+    if equal(&line,&guard) { return 2; }
+    if equal(&line,b"zBranchtypetaken = zundefined_BranchType(UNIT);") { return 3; }
+    if current && equal(&line,b"zBranchtypetaken = zhint;") { return 4; }
+    if current && equal(&line,b"zBranchtypetaken = zBranchType_UNKNOWN;") { return 5; }
+    6
+}
+
+// Every line with the register occurs once and is one of the expected.
+fn accounted(model: &[u8], guard: &[u8], current: bool) -> bool {
+    let mut seen = [false;6];
+    let mut count = 0usize;
+    let mut line = 0usize;
+    let mut p = 0usize;
+    while p < model.len()
+        decreases model.len()-p
+    {
+        let q = find(&model,b"Branchtypetaken",p);
+        if q < p || q >= model.len() { break; }
+        // Return to the start of this line.
+        line = q;
+        while line > 0 && line <= model.len() && model[line-1] != 10
+            invariant line <= q
+            decreases line
+        { line -= 1; }
+        let end = find(&model,b"\n",q);
+        if end < q || end > model.len() || line > end { return false; }
+        let span = trim_ascii(&model[line..end]);
+        if line+span.end > model.len() || span.start > span.end { return false; }
+        let k = expected_line(&model[line+span.start..line+span.end],&guard,current);
+        if k >= 6 || seen[k] { return false; }
+        seen[k] = true;
+        if count >= 6 { return false; }
+        count += 1;
+        p = end;
+        if p == q { return false; }
+    }
+    if current { count == 6 } else { count == 4 }
+}
+
+pub fn target(selected: &[u8], tokens: &[u8], model: &[u8], current: bool, why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let expected = guard(&tokens)?;
+    if !accounted(&model,&expected,current) {
+        refuse(&mut why,b"unaccounted reader or writer")?;
+        return None;
+    }
+    let at = std::json::field(&selected,0,b"fetch");
+    let parts = std::json::field(&selected,0,b"parts");
+    if at >= selected.len() || parts >= selected.len() { return None; }
+    let fetch = string(&selected,at)?;
+    let mut count = occurrences(&fetch,b"zBranchTaken = zBranchType_UNKNOWN;");
+    if current { count = occurrences(&fetch,b"zBranchtypetaken = zBranchType_UNKNOWN;"); }
+    if count != 1 {
+        refuse(&mut why,b"wrong reset target")?;
+        return None;
+    }
+    let names = member_offsets(&selected,parts)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        put_json(&mut out,&selected,names[i].key)?;
+        put(&mut out,b":");
+        put_json(&mut out,&selected,names[i].value)?;
+        put(&mut out,b",");
+    }
+    if current { put(&mut out,b"\"reset\":\"Branchtypetaken\"}"); } else { put(&mut out,b"\"reset\":\"BranchTaken\"}"); }
+    let text = finish(out)?;
+    if text.len() == 0 || model.len() == 0 { return None; }
+    Some(text)
+}
