@@ -1,0 +1,102 @@
+// Projections that the operand proof driver applies between its readers.
+// Each mode returns one document or a refusal with exit status 1.
+mod options;
+mod archives;
+
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::copy;
+
+fn die(reason: &[u8]) -> Option<Vec<u8>> uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn input(at: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    read_argument(at,1073741824)
+}
+
+fn decimal(value: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::number(&mut out,value);
+    std::byte_writer::finish(out)
+}
+
+// The readers receive members in sorted order, as in a stored report.
+fn sorted(document: &[u8]) -> Option<Vec<u8>> uses alloc { std::json_order::sorted_ascii(&document) }
+
+fn finished(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let first = input(2)?;
+    if equal(&mode,b"return-counts") {
+        let same = archives::return_counts(&first)?;
+        if !same { return die(b"return graph"); }
+        return copy(b"ok\n");
+    }
+    if equal(&mode,b"names") { return std::json_members::sorted_keys(&first); }
+    if equal(&mode,b"entries") {
+        let rows = archives::entries(&first)?;
+        return sorted(&rows);
+    }
+    if equal(&mode,b"exits") {
+        let paths = input(3)?;
+        let labels = input(4)?;
+        let rows = archives::exits(&first,&paths,&labels)?;
+        return sorted(&rows);
+    }
+    if equal(&mode,b"lookup-names") || equal(&mode,b"lookup-rows") {
+        if equal(&mode,b"lookup-names") {
+            let names = archives::lookup_names(&first)?;
+            if names.len() == 0 { return die(b"target name"); }
+            return Some(names);
+        }
+        let rows = archives::lookup_rows(&first)?;
+        if rows.len() == 0 { return die(b"target name"); }
+        return Some(rows);
+    }
+    if equal(&mode,b"verdicts") { return archives::verdicts(&first); }
+    if equal(&mode,b"bindings") {
+        let signatures = input(3)?;
+        let rows = archives::bindings(&first,&signatures)?;
+        return sorted(&rows);
+    }
+    if equal(&mode,b"tally") || equal(&mode,b"distinct") || equal(&mode,b"distinct-entries") {
+        let word = path_argument(3)?;
+        let last = equal(&word,b"last");
+        if equal(&mode,b"tally") && last { return archives::tally(&first,usize::MAX); }
+        let column = std::decimal::parse_u64(&word)?;
+        if column > 65535 { return None; }
+        if equal(&mode,b"tally") { return archives::tally(&first,column as usize); }
+        let count = archives::distinct(&first,column as usize,equal(&mode,b"distinct-entries"))?;
+        return decimal(count);
+    }
+    if equal(&mode,b"moved") {
+        let word = path_argument(3)?;
+        let cell = std::decimal::parse_u64(&word)?;
+        if cell > 3 { return None; }
+        let changed = archives::moved(&first,cell as usize)?;
+        return sorted(&changed);
+    }
+    if equal(&mode,b"replace") {
+        let before = path_argument(3)?;
+        let after = path_argument(4)?;
+        if std::bytes::find(&first,&before,0) >= first.len() { return die(b"missing control"); }
+        return std::source_text::replace_first(&first,&before,&after);
+    }
+    None
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    if equal(&mode,b"options") {
+        let stages = read_argument(2,1048576)?;
+        let interaction = read_argument(3,1048576)?;
+        return options::parse(&stages,&interaction,4);
+    }
+    finished(&mode)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mode = match path_argument(1) { Some(word) => word, None => { return 2; }, };
+    match run(&mode) { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}
