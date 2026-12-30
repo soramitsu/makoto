@@ -8,9 +8,10 @@ permitted outcome of the source.
 
 ## What was checked
 
-[Extraction](semantics_ir.py) reconstructs the repaired C and runtime
+[Extraction](semantics_ir.sh) reconstructs the repaired C and runtime
 from the pinned source inputs, verifies the build folder, compiles the
-generated C into LLVM bitcode, prints its IR and recompiles the text. The
+generated C into LLVM bitcode, prints its IR and recompiles the text. A
+[Makoto reader](semantics_extract/README.md) derives the control flow. The
 result is byte-identical to the policy object, SHA-256
 `b57f60bd865fd8bcedba88e2282fe183bb0b1cb9c56525123e33538e569a1ec1`.
 Six runtime translation units are also emitted separately. The archive
@@ -101,7 +102,7 @@ spans and external effects to the complete Sail state remains open.
 
 ### Bit operations and pointer forwarding
 
-[The pointer walk](semantics_bits.py) follows the first output argument
+[The pointer walk](semantics_extract/src/pointers.mkt) follows the first output argument
 through 120 generated and runtime functions. It checks every direct
 use of a long-bitvector scratch address, including its result-pointer
 spills, forwards and field accesses. These paths read the GMP object
@@ -124,7 +125,8 @@ clears the bits of the shifted input bit, so a zero clears nothing.
 low result bit for every actual call pattern and full equality on
 normalized input bits. It proves the proposed one-hot repair for every
 64-bit word, valid position and low input bit. The archive's
-`bits/update.patch` is a separate candidate. The policy object and earlier
+`bits/update.patch` is a separate candidate, made by a
+[Makoto tool](bit_repair/README.md). The policy object and earlier
 observations use the original helper. In [linked tests](semantics_bits.c),
 the original failed 128 of 512 fixed-width cases and the candidate passed
 all 512. Both passed 37,632 long-bitvector calls.
@@ -170,10 +172,10 @@ at its corresponding proof.
 
 ## Reproduce
 
-The flow, exception and reached-call commands invoke the [Makoto
-reader](semantics_records/src/main.mkt) with a Kamotsu built from this
-checkout. Run `sh formal/native/reconciliation/semantics_records/test.sh`
-for the small checks. Use a fresh destination for each `--out`. The variables `lean` and
+The commands build their Makoto readers with `KAMOTSU`, which has to come
+from this checkout. `PROOF_READERS` can name a folder of readers built
+beforehand. Run `sh formal/native/reconciliation/semantics_records/test.sh`
+and the `test.sh` of the other readers for the small checks. Use a fresh destination for each `--out`. The variables `lean` and
 `gmp` name the Lean 4.30.0 binary directory and the GMP prefix. This
 build used Apple Clang 21 on Darwin ARM64.
 
@@ -185,10 +187,10 @@ s="$e/qualification-sail-20261221"
 a="$e/qualification-dispatch-20261221/arm64"
 b="$e/armv9-policy-20261222"
 i="$e/qualification-integrated-20261222"
-python3.12 -B "$d/semantics_ir.py" --packet "$s" --arm "$a" --build "$b" --gmp "$gmp" --out "$p/ir"
-python3.12 -B "$d/semantics_link.py" --flow --ir "$p/ir" --lean-bin "$lean" --out "$p/flow"
-python3.12 -B "$d/semantics_link.py" --ir "$p/ir" --pending "$p/flow" --lean-bin "$lean" --out "$p/pending"
-python3.12 -B "$d/semantics_bits.py" --packet "$s" --arm "$a" --build "$b" --gmp "$gmp" \
+sh "$d/semantics_ir.sh" --packet "$s" --arm "$a" --build "$b" --gmp "$gmp" --out "$p/ir"
+sh "$d/semantics_link.sh" --flow --ir "$p/ir" --lean-bin "$lean" --out "$p/flow"
+sh "$d/semantics_link.sh" --ir "$p/ir" --pending "$p/flow" --lean-bin "$lean" --out "$p/pending"
+sh "$d/semantics_bits.sh" --packet "$s" --arm "$a" --build "$b" --gmp "$gmp" \
   --ir "$p/ir" --flow "$p/flow" --lean-bin "$lean" --out "$p/bits"
 ```
 
@@ -196,9 +198,9 @@ Run the [decoder](semantics_decode.md), [choices](semantics_choices.md) and
 [return graph](semantics_link.md) commands, then check the composition.
 
 ```sh
-python3.12 -B "$d/semantics_ir.py" --abi --packet "$s" --arm "$a" --build "$b" --gmp "$gmp" \
+sh "$d/semantics_ir.sh" --abi --packet "$s" --arm "$a" --build "$b" --gmp "$gmp" \
   --semantics "$p" --integrated "$i" --lean-bin "$lean" --jobs 4 --out "$p/abi"
-python3.12 -B "$d/semantics_link.py" --reached --packet "$s" --arm "$a" \
+sh "$d/semantics_link.sh" --reached --packet "$s" --arm "$a" \
   --semantics "$p" --integrated "$i" --lean-bin "$lean" --jobs 4 --out "$p/reached"
 ```
 
