@@ -10,8 +10,10 @@
    offset, single-bit corruption at every offset of small members, and outputs above the
    caller's limit (including a 64 MiB decompression bomb against a 1 MiB limit). Streams
    of more than 1024 bytes, whole, cut short and with flipped bits, get Python's verdict,
-   bytes and end of stream.
-4. Compression ratio and throughput next to zlib levels 1 and 6.
+   bytes and end of stream. So does a stream of many short blocks of every kind.
+4. A stream of empty blocks takes at most 10 times as long as one of the same size with
+   long blocks.
+5. Compression ratio and throughput next to zlib levels 1 and 6.
 
 Run: python3.12 -B compare.py --kamotsu PATH [--quick] [--seed S]
 """
@@ -19,6 +21,7 @@ import argparse
 import gzip
 import json
 import random
+import resource
 import struct
 import subprocess
 import sys
@@ -316,19 +319,34 @@ def malformed(rng):
     check("limit: raw inflate stops at the limit", drive("inflate", 4096, data=rbomb)[0][0] == E_LIMIT)
 
 
+def short_blocks(text, rng):
+    """A raw stream of 120 pieces of up to 600 bytes, compressed one by one. Their stored,
+    fixed and dynamic blocks come in every order, with an empty stored block between."""
+    out = b""
+    for _ in range(120):
+        level, strategy = rng.choice([(0, zlib.Z_DEFAULT_STRATEGY), (6, zlib.Z_DEFAULT_STRATEGY),
+                                      (6, zlib.Z_FIXED), (6, zlib.Z_HUFFMAN_ONLY)])
+        c = zlib.compressobj(level, zlib.DEFLATED, -15, 9, strategy)
+        at = rng.randrange(len(text) - 600)
+        out += c.compress(text[at:at + rng.randrange(1, 600)]) + c.flush(zlib.Z_SYNC_FLUSH)
+    return out + b"\x03\x00"
+
+
 def long_streams(text, rng):
-    """Raw streams long enough that the decoder enters the codes in tables, whole and then
-    cut short or with one to three flipped bits. Python and Makoto must agree on the
-    verdict, the bytes and the end of the stream."""
+    """Raw streams of more than 1024 bytes, whole and then cut short or with one to three
+    flipped bits. Python and Makoto must agree on the verdict, the bytes and the end of the
+    stream."""
     skewed = b"".join(bytes([65 + k]) * (1 << min(k, 13)) for k in range(17))
     skewed = bytes(rng.sample(skewed, len(skewed)))  # frequencies that need codes of up to 15 bits
     sources = [(text[:20000], zlib.Z_DEFAULT_STRATEGY), (text[:6000], zlib.Z_FIXED),
                (text[:6000], zlib.Z_HUFFMAN_ONLY), (skewed, zlib.Z_HUFFMAN_ONLY),
                (fee_status_json(rng, 80), zlib.Z_DEFAULT_STRATEGY), (rng.randbytes(1200) * 3, zlib.Z_RLE)]
-    refused = accepted = 0
+    streams = [short_blocks(text, rng), short_blocks(text, rng)]
     for data, strategy in sources:
         c = zlib.compressobj(6, zlib.DEFLATED, -15, 9, strategy)
-        stream = c.compress(data) + c.flush()
+        streams.append(c.compress(data) + c.flush())
+    refused = accepted = 0
+    for stream in streams:
         check("long streams: at least 1024 bytes", len(stream) >= 1024, str(len(stream)))
         cases = [stream, stream + b"tail"] + [stream[:len(stream) - k] for k in (1, 2, 3, 4)]
         cases += [stream[:rng.randrange(1024, len(stream))] for _ in range(20)]
@@ -352,6 +370,23 @@ def long_streams(text, rng):
                 check("long streams: same bytes and end as Python", got == [(len(want), want), (0, end)], f"{got[0][0]}")
                 accepted += 1
     check("long streams: both verdicts occur", min(refused, accepted) >= 100, f"{refused} {accepted}")
+
+
+def empty_block_ratio(text):
+    """CPU time for a stream of empty fixed blocks over the time for a stream of the same size
+    with long blocks, the least of three measurements. An empty block has 10 bits, so
+    whatever the decoder prepares for a block is done 800,000 times in 1 MB."""
+    c = zlib.compressobj(6, zlib.DEFLATED, -15)
+    long = c.compress(text) + c.flush()
+    empty = b"\x02\x08\x20\x80\x00" * (len(long) // 5 - 1) + b"\x03\x00"
+
+    def cost(stream, status):
+        before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
+        got = drive("inflate", len(text), data=stream)[0][0]
+        check("empty blocks: status", got == status, str(got))
+        return resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - before
+    # Cut to the size of the other stream, the long one ends early.
+    return min(cost(empty, 0) / cost(long[:len(empty)], E_TRUNCATED) for _ in range(3))
 
 
 def performance(text, rng):
@@ -403,6 +438,9 @@ def main():
     print("malformed streams: ok", flush=True)
     long_streams(text, rng)
     print("long streams, whole and damaged: ok", flush=True)
+    ratio = empty_block_ratio(text)
+    print(f"empty blocks take {ratio:.1f} times as long as long blocks of the same size", flush=True)
+    check("empty blocks: at most 10 times the cost of long blocks", ratio <= 10, f"{ratio:.1f}")
     performance(text, rng)
     print()
     for k in sorted(CHECKS):

@@ -36,10 +36,6 @@ fn empty_code() -> Huffman {
     Huffman { count: [0u16; 16], symbol: [0u16; 288] }
 }
 
-// Input from which a block's codes are entered in tables. For less, filling the tables
-// costs more than they save.
-const INDEX_FROM: usize = 1024;
-
 const MASK: [u64; 17] = [0, 1, 3, 7, 15, 31, 63, 127, 255, 511, 1023, 2047, 4095, 8191, 16383, 32767, 65535];
 
 // Read `n` bits, least significant first.
@@ -73,32 +69,55 @@ fn bits(r: &mut Reader, input: &[u8], n: u32) -> i64
     value as i64
 }
 
-// Decode one symbol. When `indexed`, `short` is indexed by the next 9 input bits and holds
-// `16 * symbol + length` for a code of at most 9 bits, or 0 when the code is longer or
-// unused. Zero, and the last two bytes of the input, are left to `decode_bits`, which
-// alone decides what is refused.
-fn decode(r: &mut Reader, input: &[u8], h: &Huffman, indexed: bool, short: &[u16; 512]) -> i64
+// Decode one symbol. `seen` is indexed by the next 9 input bits. It holds
+// `16 * symbol + length` where a code of at most 9 bits that this block used before begins
+// with them, and 0 elsewhere. For 0, and for the last byte of the input, `decode_bits`
+// decides. It alone refuses a stream. Each entry is thus paid for by a symbol decoded bit
+// by bit: entering whole codes ahead of use would let a stream of tiny blocks buy that work
+// with a few bits each.
+fn decode(r: &mut Reader, input: &[u8], h: &Huffman, seen: &mut [u16; 512]) -> i64
     requires r.cnt < 8 && r.pos <= input.len()
     ensures r.cnt < 8 && old(r).pos <= r.pos && r.pos <= input.len()
     ensures 8 * r.pos - r.cnt >= 8 * old(r).pos - old(r).cnt
     ensures result == E_TRUNCATED || result == E_FORMAT || (0 <= result && result < 65536)
 {
-    if indexed && input.len() - r.pos >= 2 {
-        let next: u64 = ((input[r.pos] as u64) <<% r.cnt) | ((input[r.pos + 1] as u64) <<% (r.cnt + 8));
-        let ahead: u64 = r.buf | next;
-        let entry: u16 = short[(ahead % 512) as usize];
-        let len: u32 = (entry % 16) as u32;
-        if len != 0 {
-            // Whole bytes taken so that fewer than 8 bits stay pending.
-            let taken: u32 = (len + 7 - r.cnt) / 8;
-            let left: u32 = r.cnt + 8 * taken - len;
-            r.pos = r.pos + (taken as usize);
-            r.cnt = left;
-            r.buf = (ahead >> len) & MASK[left as usize];
-            return (entry / 16) as i64;
+    if input.len() - r.pos < 2 {
+        return decode_bits(&mut r, &input, &h);
+    }
+    let from: usize = r.pos;
+    let pending: u32 = r.cnt;
+    let next: u64 = ((input[from] as u64) <<% pending) | ((input[from + 1] as u64) <<% (pending + 8));
+    let ahead: u64 = r.buf | next;
+    let slot: usize = (ahead % 512) as usize;
+    let entry: u16 = seen[slot];
+    let len: u32 = (entry % 16) as u32;
+    if len != 0 {
+        // Give back the whole bytes among the bits that are left, so that fewer than 8 stay
+        // pending.
+        let left: u32 = pending + 16 - len;
+        r.pos = from + 2 - ((left / 8) as usize);
+        r.cnt = left % 8;
+        r.buf = (ahead >> len) & MASK[(left % 8) as usize];
+        return (entry / 16) as i64;
+    }
+    let symbol: i64 = decode_bits(&mut r, &input, &h);
+    let bytes: usize = r.pos - from;
+    if 0 <= symbol && symbol < 288 && bytes <= 2 {
+        let used: u32 = 8 * (bytes as u32) + pending - r.cnt;
+        if used <= 9 {
+            // A shorter code is followed by any bits, so it fits up to four entries.
+            let found: u16 = (16 * (symbol as u32) + used) as u16;
+            seen[slot] = found;
+            if used <= 8 {
+                seen[(slot + 256) % 512] = found;
+            }
+            if used <= 7 {
+                seen[(slot + 128) % 512] = found;
+                seen[(slot + 384) % 512] = found;
+            }
         }
     }
-    decode_bits(&mut r, &input, &h)
+    symbol
 }
 
 // Decode one symbol a bit at a time (puff `decode`).
@@ -243,54 +262,6 @@ fn construct(h: &mut Huffman, lengths: &[u8], start: usize, n: usize) -> i64
     left
 }
 
-// Enter the codes of at most 9 bits in `short` (see `decode`). Codes are assigned in the
-// order of `h.symbol`. The input holds them first bit lowest, so `code` counts up from its
-// highest bit, and a longer code continues from the same bits.
-fn index_codes(short: &mut [u16; 512], h: &Huffman) {
-    let mut code: usize = 0;
-    let mut at: usize = 0;
-    let mut step: usize = 2;
-    let mut len: usize = 1;
-    while len <= 9
-        invariant 1 <= len && len <= 10 && 2 <= step && at <= 288
-        decreases 10 - len
-    {
-        let end: usize = at + (h.count[len] as usize);
-        if end > 288 || step > 512 {
-            return;
-        }
-        while at < end
-            invariant at <= end && end <= 288 && 2 <= step && step <= 512 && len <= 9
-            decreases end - at
-        {
-            let symbol: usize = h.symbol[at] as usize;
-            if symbol >= 288 {
-                return;
-            }
-            let entry: u16 = (16 * symbol + len) as u16;
-            let mut k: usize = code;
-            while k < 512
-                invariant 2 <= step && step <= 512
-                decreases 512 - k
-            {
-                short[k] = entry;
-                k += step;
-            }
-            let mut bit: usize = step / 2;
-            while bit > 0 && (code & bit) != 0
-                decreases bit
-            {
-                code = code ^ bit;
-                bit = bit / 2;
-            }
-            code = code | bit;
-            at += 1;
-        }
-        step = 2 * step;
-        len += 1;
-    }
-}
-
 // Decode literal/length and distance symbols until end of block (puff `codes`). Returns
 // the new output length or a negative code.
 fn codes(r: &mut Reader, input: &[u8], out: &mut [u8], o: usize, lencode: &Huffman, distcode: &Huffman) -> i64
@@ -299,13 +270,8 @@ fn codes(r: &mut Reader, input: &[u8], out: &mut [u8], o: usize, lencode: &Huffm
     ensures 8 * r.pos - r.cnt >= 8 * old(r).pos - old(r).cnt
     ensures result == E_FORMAT || result == E_LIMIT || result == E_TRUNCATED || (o <= result && result <= out.len())
 {
-    let mut lentable: [u16; 512] = [0u16; 512];
-    let mut disttable: [u16; 512] = [0u16; 512];
-    let indexed: bool = input.len() - r.pos >= INDEX_FROM;
-    if indexed {
-        index_codes(&mut lentable, &lencode);
-        index_codes(&mut disttable, &distcode);
-    }
+    let mut lenseen: [u16; 512] = [0u16; 512];
+    let mut distseen: [u16; 512] = [0u16; 512];
     let mut at: usize = o;
     while at <= out.len()
         invariant o <= at && at <= out.len()
@@ -313,7 +279,7 @@ fn codes(r: &mut Reader, input: &[u8], out: &mut [u8], o: usize, lencode: &Huffm
         invariant 8 * r.pos - r.cnt >= 8 * old(r).pos - old(r).cnt
         decreases out.len() - at
     {
-        let symbol: i64 = decode(&mut r, &input, &lencode, indexed, &lentable);
+        let symbol: i64 = decode(&mut r, &input, &lencode, &mut lenseen);
         if symbol < 0 {
             return symbol;
         }
@@ -339,7 +305,7 @@ fn codes(r: &mut Reader, input: &[u8], out: &mut [u8], o: usize, lencode: &Huffm
                 return more;
             }
             let len: usize = (LENGTH_BASE[li] as usize) + (more as usize);
-            let ds: i64 = decode(&mut r, &input, &distcode, indexed, &disttable);
+            let ds: i64 = decode(&mut r, &input, &distcode, &mut distseen);
             if ds < 0 {
                 return ds;
             }
@@ -414,12 +380,8 @@ fn stored(r: &mut Reader, input: &[u8], out: &mut [u8], o: usize) -> i64
     (o + len) as i64
 }
 
-fn fixed(r: &mut Reader, input: &[u8], out: &mut [u8], o: usize) -> i64
-    requires r.cnt < 8 && r.pos <= input.len() && o <= out.len() && out.len() <= 9223372036854775807
-    ensures r.cnt < 8 && old(r).pos <= r.pos && r.pos <= input.len()
-    ensures 8 * r.pos - r.cnt >= 8 * old(r).pos - old(r).cnt
-    ensures result == E_FORMAT || result == E_LIMIT || result == E_TRUNCATED || (o <= result && result <= out.len())
-{
+// The codes of every fixed block (RFC 1951 section 3.2.6).
+fn fixed_codes(lencode: &mut Huffman, distcode: &mut Huffman) -> bool {
     let mut lengths: [u8; 320] = [0u8; 320];
     let mut s: usize = 0;
     while s < 288
@@ -445,14 +407,9 @@ fn fixed(r: &mut Reader, input: &[u8], out: &mut [u8], o: usize) -> i64
         lengths[s] = 5;
         s += 1;
     }
-    let mut lencode: Huffman = empty_code();
-    let mut distcode: Huffman = empty_code();
     let a: i64 = construct(&mut lencode, &lengths, 0, 288);
     let b: i64 = construct(&mut distcode, &lengths, 288, 32);
-    if a < 0 || b < 0 {
-        return E_FORMAT;
-    }
-    codes(&mut r, &input, &mut out, o, &lencode, &distcode)
+    a >= 0 && b >= 0
 }
 
 fn dynamic(r: &mut Reader, input: &[u8], out: &mut [u8], o: usize) -> i64
@@ -582,6 +539,10 @@ fn blocks(r: &mut Reader, input: &[u8], out: &mut [u8]) -> i64
     ensures result == E_FORMAT || result == E_LIMIT || result == E_TRUNCATED || (0 <= result && result <= out.len())
 {
     let mut o: usize = 0;
+    // The fixed codes are built once, at the first block that uses them.
+    let mut lencode: Huffman = empty_code();
+    let mut distcode: Huffman = empty_code();
+    let mut built: bool = false;
     while r.pos <= input.len()
         invariant o <= out.len() && old(r).pos <= r.pos && r.pos <= input.len() && r.cnt < 8
         decreases 8 * (input.len() - r.pos) + r.cnt
@@ -599,7 +560,12 @@ fn blocks(r: &mut Reader, input: &[u8], out: &mut [u8]) -> i64
             produced = stored(&mut r, &input, &mut out, o);
         }
         if kind == 1 {
-            produced = fixed(&mut r, &input, &mut out, o);
+            if !built {
+                built = fixed_codes(&mut lencode, &mut distcode);
+            }
+            if built {
+                produced = codes(&mut r, &input, &mut out, o, &lencode, &distcode);
+            }
         }
         if kind == 2 {
             produced = dynamic(&mut r, &input, &mut out, o);
