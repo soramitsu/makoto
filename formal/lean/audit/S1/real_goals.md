@@ -2292,6 +2292,45 @@ the parent obligation under one interpretation. Adding a task
 to any of the five lists failed. The scheduler proof and a
 general argument for arbitrary rules-two programs remain open.
 
+[The general partition](HostFlowDynamicPartition.lean) removes
+the requirement that the permissive candidate list be closed. Use
+an empty allocation selection to expose the mixed question at each
+remaining body. Applying the same reductions to the retained slots
+of the full replay recovers all of its execution duties from the
+remaining tasks at every cursor. [The frame theorem](HostFlowDynamicReplayPlan.lean)
+proves that the order agrees with the source. It also reuses any
+previously checked plan without an extra execution premise.
+
+[The search](HostFlowDynamicDiscover.lean) prunes the ordinary
+and pair groups independently. For each unresolved caller it
+visits internal targets by increasing distance, breaking ties in
+reverse declaration order. Every proposed path must pass the chain
+checker. A failed proposal leaves the caller open. [The combined
+check](HostFlowDynamicUnified.lean) derives its route, groups and
+paths from the decoded input. It verifies the ordered receipts on
+the same Core bytes and refuses unresolved selected frames. All
+tasks that survive are residual frames. Their mixed rows at every
+cursor are necessary and sufficient for certification and the
+execution duties of the replay theorem.
+
+Run the [combined probe](HostFlowDynamicUnifiedProbe.lean) as
+shown in the [native proof tasks](../../../../docs/native-proof-tasks.md#task-allowances-from-decoded-core).
+The x64 and ARM64 archive sets each passed 419 receipts for the 32
+service bodies and all 933 observations. Only Echo slot 10 remained.
+The four refusal controls on each build changed the receipt order,
+report length, base digest or question bytes. This check uses the
+staged certificates. The Windows release audit remains responsible
+for archive identity and the matching build.
+
+[The remaining row proof](HostFlowDynamicReplayModel.lean) takes
+an arbitrary interpretation for bodies with empty preconditions
+and postconditions. It preserves all admissible arguments, slice
+bounds and scheduler requirements, including the same finite
+termination witnesses. The receipt supplies an interpretation
+of the equations for the reverse implication. On Echo's checked
+entry shape the singleton task is equivalent to the existing
+parent obligation under just one interpretation.
+
 [Closed host selections](HostFlowDynamicSelection.lean) covered
 68 of the 74 bodies, including 39 ordinary and 29 service bodies.
 [The ordinary source theorem](HostFlowDynamicRegular.lean) covers all

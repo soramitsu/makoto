@@ -38107,6 +38107,66 @@ Adding an extra task failed for each package. This reduction
 uses checked layouts and does not prove all rules-two programs
 or the parent scheduler.
 
+[The partition theorem](../formal/lean/audit/S1/HostFlowDynamicPartition.lean)
+applies the reductions to any selection, including the empty one.
+The remaining rows can therefore be computed over all original bodies.
+[The frame proof](../formal/lean/audit/S1/HostFlowDynamicReplayPlan.lean)
+recovers those rows in report order. It derives the execution duties
+of the earlier replay theorem at every allocator cursor.
+
+[Plan discovery](../formal/lean/audit/S1/HostFlowDynamicDiscover.lean)
+uses the decoded call graph. [The combined verifier](../formal/lean/audit/S1/HostFlowDynamicUnified.lean)
+checks the proposed groups, the unfiltered report and all ordered
+rules-two receipts against the same Core. A successful empty task list
+implies the transcript obligations and certificate for every driver.
+Any remaining task must be a residual frame. The search may miss a
+possible plan. Unsupported bodies still need explicit proofs.
+
+Use the task-level library, the full validator replay and one
+[Windows receipt audit](../formal/lean/audit/S1/windows_receipts.sh)
+from the command below. Repeat with the other archive pair.
+
+```sh
+work=$(mktemp -d)
+for name in HostFlowDynamicReplay HostFlowDynamicPartition HostFlowDynamicDiscover \
+    HostFlowDynamicReplayPlan HostFlowDynamicUnified HostFlowDynamicReplayModel HostFlowDynamicUnifiedProbe; do
+  cp "$audit/$name.lean" "$work/"
+done
+(
+  set -e
+  cd "$work"
+  ulimit -s "$(ulimit -H -s)"
+  export LEAN_PATH="$PWD:/tmp/s1-task-levels:/tmp/s1-validator-replay"
+  export LEAN_NUM_THREADS=1
+  for name in HostFlowDynamicReplay HostFlowDynamicPartition HostFlowDynamicDiscover \
+      HostFlowDynamicReplayPlan HostFlowDynamicUnified HostFlowDynamicReplayModel HostFlowDynamicUnifiedProbe; do
+    lean -j1 -M6800 -s131072 -DwarningAsError=true -o "$name.olean" "$name.lean"
+    leanchecker "$name"
+  done
+  for package in gate files crypto tls echo; do
+    lean -j1 -M6800 -s131072 -DwarningAsError=true --run HostFlowDynamicUnifiedProbe.lean \
+      /tmp/s1-validator-replay /tmp/windows-receipt-audit/inputs \
+      /tmp/windows-receipt-audit/receipts "$package"
+  done
+)
+```
+
+[The probe](../formal/lean/audit/S1/HostFlowDynamicUnifiedProbe.lean)
+matched **419 receipts, 933 observations and 32 bodies** per archive
+set on x64 and ARM64. Files, Gate, Crypto and TLS had no remaining
+tasks. Both Echo runs returned exactly slot 10. Both sets rejected
+reversed Gate receipts, a missing final observation, an empty base
+and a truncated question document. This replay uses the archived
+inputs. It does not establish their signatures or native execution.
+
+[The interpretation proof](../formal/lean/audit/S1/HostFlowDynamicReplayModel.lean)
+reduces the remaining rows to one interpretation when the contracts
+have empty preconditions and postconditions. It preserves the same
+slice bounds and, for terminating functions, the depth and step
+witnesses. With Echo's checked entry shape, slot 10 requires exactly
+the parent obligation in that interpretation. Scheduled execution
+remains to be proved.
+
 The [ordinary rule](../formal/lean/audit/S1/HostFlowDynamicRegular.lean)
 derives [uniform execution](../formal/lean/audit/S1/HostFlowDynamicExecution.lean)
 from all 42 ordinary bodies under the decoded equations and
