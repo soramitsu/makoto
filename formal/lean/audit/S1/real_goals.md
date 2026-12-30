@@ -6732,6 +6732,43 @@ separates progress of the projected machine from the particular
 bound analysis. Facts about subranges and nested dynamic rows
 still require separate proofs.
 
+[Scheduler handoff](HostSettlementContinue.lean) puts the projected
+heap check at the reached Core control point. A bounded task
+proof supplies the dispatch deadline from the actual prelude and
+the remaining ticks. [Package replay](HostSettlementRows.lean)
+can use this rule for any residual body. It retains the safety
+checks at small budgets and the common depth and step thresholds
+for total functions.
+
+[Echo replay](HostSettlementReleased.lean) checks the original
+packet and all bodies other than entry 10. For that entry it
+proves the submitted request and, separately, the original setup
+request for every allocation oracle denying either wrapper. The
+[forced path](HostSettlementForced.lean) ends with status 2 after
+exactly three scheduler steps on the first denial or six on the
+second. When both wrappers succeed the continuation depends on
+the driver. [The renewable reference service](HostMixedShutdownWorkerReady.lean)
+has a separate proof. The per-request result alone cannot supply
+the required quantifiers over all environments.
+
+[Multiple helper calls](HostTypedBridgeSource.lean) can use
+different argument counts, contracts and branch lengths. For
+each covered call the proof recovers the original body and the
+callee from ordered declarations. The [five-claim example](HostTypedBridgeReplay.lean)
+uses the Files clock declaration. Omitting either helper leaves
+the caller pending. The [false return](HostTypedBridgeFalse.lean)
+disagrees with the computed value by one. The new rule covers
+by-value calls in finite branching code.
+
+[Projected execution](HostProjectedClockPackage.lean) preserves
+the two scheduler cursors and owner inventory for certified total
+entries. [The Windows rule](HostProjectedClockWindows.lean)
+uses a separate check that the original program has no projected
+reservation intrinsic. It preserves ordinary returns, exact
+resource refusals and the original service obligations on handoff.
+All fifteen Windows inputs satisfy the absence check. A wrapper
+around Files exercises an actual reservation separately.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks

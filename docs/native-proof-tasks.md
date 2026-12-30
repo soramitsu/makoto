@@ -43210,6 +43210,26 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   programs, five bad indices, an unsupported contract, two byte
   edits and three short budgets. General arithmetic and bounds
   relative to subranges remain open.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostSettlementProbe.lean" path/to/echo.json path/to/echo`
+  using the directory with the Ofuda and numbered certificates
+  for each architecture. [The release check](../formal/lean/audit/S1/HostSettlementReleased.lean)
+  replayed 233 claims per target, checked the second setup denial
+  and refused omission of the last certificate. For the original
+  setup the exact deadlines are three and six scheduler steps.
+  After two grants the driver matters. See the separate
+  [reference service proof](../formal/lean/audit/S1/HostMixedShutdownWorkerReady.lean).
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedBridgeProbe.lean" path/to/files.json`.
+  The [multiple-callee rule](../formal/lean/audit/S1/HostTypedBridgeSource.lean)
+  covered the Files edge from 6 to 5. A 4,217-byte example with
+  five claims closed the outstanding caller at index 0. Four
+  allocator cursors gave 37. A false postcondition, omitted
+  helpers, bad arity, short budgets and malformed bytes failed.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostProjectedClockProbe.lean" path/to/inputs`
+  with the fifteen released Core files. [Both cursors](../formal/lean/audit/S1/HostProjectedClockWindows.lean)
+  matched fourteen returns and the Gate limit at tick 218 under
+  fallback replies. No released body invokes projected reserve.
+  A wrapper around Files exercised grant, refusal, wake mismatch,
+  six resource cuts, an invalid index and damaged bytes.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43249,8 +43269,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 41,071 declarations and 7,529 named conclusions
-in 2,589 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 42,777 declarations and 7,614 named conclusions
+in 2,614 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
