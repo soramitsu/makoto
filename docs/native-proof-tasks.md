@@ -42965,6 +42965,18 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   [The read theorem](../formal/lean/audit/S1/HostTypedReadSound.lean)
   excludes a result for an out-of-range direct index. General
   recursive specifications remain open.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedSingleProbe.lean" /tmp/windows-pair`.
+  [The independent reader](../formal/lean/audit/S1/HostTypedSingleSource.lean)
+  checked Gate and Octet on each target with 38 claims in four
+  releases and 24 refusals. [The pair proof](../formal/lean/audit/S1/HostTypedSinglePair.lean)
+  recovers both individual results across all the paired packages.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedDemandClosureProbe.lean" /tmp/windows-pair/inputs`
+  and repeat with `HostTypedDemandRootProbe.lean`.
+  [The declaration check](../formal/lean/audit/S1/HostTypedDemandClosure.lean)
+  covered 33 arguments of 16 definitions, including three recursive
+  bodies, and refused 38 edits. The [entry check](../formal/lean/audit/S1/HostTypedDemandRoots.lean)
+  covered 18 call sites with four recursive entries and refused 12
+  edits. General recursion outside these shapes remains open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43004,8 +43016,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 33,706 declarations and 6,568 named conclusions
-in 2,310 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 33,942 declarations and 6,624 named conclusions
+in 2,323 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

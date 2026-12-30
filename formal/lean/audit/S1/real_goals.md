@@ -6493,6 +6493,28 @@ on the same program as the clause proof. A permitted domain witness
 supplies arity and explicit guards. This does not yet give a typed
 witness for every recursive use or termination of general recursion.
 
+[The single-target check](HostTypedSingleSource.lean) takes one
+Windows target, the original Core, prelude, one Ofuda and its
+ordered certificates. It regenerates the goals and definitions and
+checks the original labels. [The position proof](HostTypedSinglePosition.lean)
+recovers the canonical bytes, statement and meaning at every
+published position. The same file cannot pass for both targets.
+[The pair proof](HostTypedSinglePair.lean) shows that the paired
+run entails both individual results. Matching production inputs
+and signatures still require the release comparison.
+
+[The recursion check](HostTypedSingleRecursive.lean) uses the same
+input bytes and table. Each declaration has a permitted argument
+list with all the declared carriers. On admissible inputs meeting
+the preconditions, [the first calls](HostTypedDemandRoots.lean)
+start from the actual arguments of the clauses. After return they
+use the successfully restored store. In each supported recursive
+body an active edge preserves the input types and decreases a
+natural measure. [The chain](HostTypedDemandClosure.lean)
+ends within the original measure, for both snapshots and all
+binder valuations. These are specification calls, separate from
+termination of the service itself.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
