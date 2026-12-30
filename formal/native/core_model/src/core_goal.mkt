@@ -131,9 +131,14 @@ fn links(code: &[u8], address: u64, target: u64) -> bool {
 fn abstract_call(m: &mut Model, p: &Program, c: &mut Calls, rows: &[Range], code: &[u8], address: u64, name: &[u8])
     -> Option<()> uses alloc
 {
-    let id = payload_function(&p,&name)?;
-    let entry = range(&rows,id as u64)?;
-    if links(&code,address,entry.address) { certify(&mut m,&mut c,&p,&name,entry.address)?; }
+    match payload_function(&p,&name) {
+        Some(id) => {
+            let entry = range(&rows,id as u64)?;
+            if links(&code,address,entry.address) { certify(&mut m,&mut c,&p,&name,entry.address)?; }
+        },
+        // The call then remains an ordinary call, which has no meaning.
+        None => {},
+    }
     Some(())
 }
 
@@ -244,7 +249,10 @@ fn compare(m: &mut Model, p: &Program, id: usize, image: &[u8], rows: &[Range], 
         return None;
     }
     let target = outcomes(&mut m,&normal,wide)?;
-    let value = resize(&mut m.terms,source.value,wide)?;
+    // The terms resize up to 128 bits. An observed record is wider and
+    // already has its full width.
+    let mut value = source.value;
+    if value.width != wide { value = resize(&mut m.terms,source.value,wide)?; }
     let equal_values = op(&mut m.terms,value,b"==",target.value)?;
     let undefined = inv(&mut m.terms,source.guard)?;
     let agree = both(&mut m,target.guard,equal_values)?;
