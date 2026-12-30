@@ -37933,7 +37933,8 @@ program.
 
 ```sh
 export LEAN_PATH=/tmp/s1-task-levels
-for name in HostMixedReaderProbe HostMixedLocalProbe HostWorkerSharedProbe; do
+for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedLocalProbe \
+    HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe; do
   lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
     "$audit/$name.lean" /tmp/s1-task/inputs/echo.json || exit 1
 done
@@ -37944,6 +37945,12 @@ done
   the checked layout. The probe checked eight replies at two depths,
   32 clock cuts and 32 resumed executions, including eight exits
   and eight handoffs. Four changes were refused.
+* [Both environment reads](../formal/lean/audit/S1/HostMixedReaderBoth.lean)
+  now return to the listener at PC 4 under the stronger layout
+  check at depth three or greater. Nine pairs at two depths gave
+  36 clock cuts and 36 resumed runs with nine exits and nine
+  handoffs. Six altered programs failed. [The listener site](../formal/lean/audit/S1/HostMixedReaderPrepared.lean)
+  uses the next reply and proves the stored signed result.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -37957,11 +37964,23 @@ done
   and two frames, it covers the first receive for every host tape.
   The probe checked 48 cases across three sockets, two waiters,
   four receive results and two budgets. It refused early steps,
-  missing handles and invalid captures. Connecting arbitrary
-  launches and the remaining worker loop is still open.
+  missing handles and invalid captures.
+* [The nonpositive path](../formal/lean/audit/S1/HostWorkerSharedComplete.lean)
+  proves the wrapping counter update when fired and both local
+  returns for every U64 prior value. It needs 27 ticks with no
+  waiter and 28 with a wake request. The probe compared 48
+  continuations including wraparound, short returns and missing
+  handles. Delivering the wake remains a scheduler obligation.
+* [The delivery proof](../formal/lean/audit/S1/HostWorkerSharedDelivered.lean)
+  obtains the captured arguments and host state from a successful
+  first offer. With at least 64 parent ticks, either first move
+  can reach the same activated pair in two selections. The probe
+  checked 12 issued children, 48 schedules, 24 missing handles and
+  12 short reads. Arbitrary launches, later worker rounds and
+  the scheduler invariants are still open.
 
-The kernel replay checked 8,974 declarations and 2,290 named conclusions
-in 686 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 9,183 declarations and 2,335 named conclusions
+in 702 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

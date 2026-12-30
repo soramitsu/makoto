@@ -4689,14 +4689,32 @@ gives the original limit. Otherwise [the remaining obligation](HostMixedReaderLi
 uses the actual U16 result, world, tape and caller continuation.
 Depth two retains the earlier entry check.
 
+[Both readers](HostMixedReaderBoth.lean) use the two independent
+environment replies. At depth three or greater, under the paired
+layout check, their continuations pass the actual port and limit to
+the listener at PC 4. [Listener preparation](HostMixedReaderPrepared.lean)
+also checks the loopback operation and obtains the signed result
+from the next reply. [The receipt rule](HostMixedReaderReady.lean)
+retains the residual runtime and scheduler duties.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
 22 ticks and two frames suffice to reach the first receive
 from a supplied capture. [The two outcomes](HostWorkerSharedPrefix.lean)
 enter the frame loop on a positive count, or close and request
-the atomic increment otherwise. The scheduler applies it. This prefix alone establishes
-neither reachability from every parent nor whole worker safety.
+the atomic increment otherwise. [The completion rule](HostWorkerSharedComplete.lean)
+computes the exact cell change at firing. For every U64 old value
+it proves the two local returns in 27 ticks, or 28 with a wake
+request. Wake delivery is a separate scheduler duty.
+
+[The first checked delivery](HostWorkerSharedDelivered.lean)
+recovers the descriptor and the full captured child from the
+issued offer. With 64 parent ticks and sufficient worker budget,
+either initial scheduling order can reach the service frame used
+by the prefix, with the original cell table. This still requires
+successful delivery. Other launch histories, execution after
+positive input and the remaining scheduling duties are open.
 
 ### Rules v1 inventory and execution
 
