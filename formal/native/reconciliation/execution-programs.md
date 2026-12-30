@@ -318,7 +318,7 @@ python3.12 -OBS "$d/integrated_build.py" --run-mops "${inputs[@]}" \
 ```
 
 For a [matching local checkout](packets/README.md),
-`python3.12 -OBS formal/native/reconciliation/semantics_packet.py --stage effects "$review" --jobs 2`
+`sh formal/native/reconciliation/semantics_packet.sh --stage effects "$review" --jobs 2`
 reconstructs the inputs from the sealed packet, rechecks pinned
 reports and regenerates the inventory. It runs no archived executable.
 Use fresh qualification for Lean, `leanchecker` and native replay.

@@ -178,7 +178,17 @@ fn digests(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
 
 // Add the named documents and the digest of every present file to the
 // statistics. Write report.json last and print its digest.
-fn seal(pretty: bool, root: &[u8], stats: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+fn styled(style: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let colon = std::bytes::find(&style,b":",0);
+    if colon > style.len() { return None; }
+    let pretty = equal(&style[0..colon],b"pretty");
+    if !pretty && !equal(&style[0..colon],b"compact") { return None; }
+    if colon == style.len() { return documents::serialized(&data,pretty); }
+    documents::histogram(&data,pretty,&style[colon+1..style.len()])
+}
+
+// A style may name one member after a colon. Its keys are numbers.
+fn seal(style: &[u8], root: &[u8], stats: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
     let first = 5usize;
     let mut members: Vec<u8> = vec_new();
     for i in 0usize..256 {
@@ -192,7 +202,7 @@ fn seal(pretty: bool, root: &[u8], stats: &[u8]) -> Option<Vec<u8>> uses alloc,e
     add(&mut members,b"files",&files,false)?;
     let extra = std::json_members::object(&members)?;
     let all = std::json_edit::disjoint_union(&stats,&extra)?;
-    let report = documents::serialized(&all,pretty)?;
+    let report = styled(&style,&all)?;
     save(&root,b"report.json",&report)?;
     let digest = hex(&report);
     copy(&digest)
@@ -372,11 +382,9 @@ fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
         return logs(&path,&data,&dest);
     }
     if equal(&mode,b"seal") {
-        let style = equal(&path,b"pretty");
-        if !style && !equal(&path,b"compact") { return None; }
         let root = path_argument(3)?;
         let stats = input(4)?;
-        return seal(style,&root,&stats);
+        return seal(&path,&root,&stats);
     }
     if equal(&mode,b"publish") {
         let archive = equal(&path,b"archive");

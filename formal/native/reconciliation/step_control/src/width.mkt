@@ -1,0 +1,748 @@
+// Evaluate the generated helpers for the live instruction width. Every
+// path is kept with its conditions, assertions and result.
+use graph::heading;
+use model::rows;
+use scan::digits;
+use scan::halt;
+use scan::piece;
+use scan::squeezed;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use std::json_pool::encoded;
+use std::json_pool::get;
+use std::json_pool::has_tag;
+use std::json_pool::length;
+use std::sail_syntax::complete;
+use std::sail_syntax::control;
+use terms::index;
+use terms::list;
+use terms::literal;
+use terms::member;
+use terms::node0;
+use terms::node1;
+use terms::node2;
+use terms::node3;
+use terms::number;
+use terms::shown;
+use terms::spelling;
+use terms::word;
+
+// A variable with its C type and value.
+#[derive(Copy)]
+struct Slot {
+    key: usize,
+    kind: usize,
+    value: usize,
+}
+
+struct Paths {
+    code: Vec<usize>,
+    touched: Vec<bool>,
+    frozen: Vec<usize>,
+    scratch: Vec<[usize;2]>,
+    out: usize,
+    unset: usize,
+}
+
+fn part(p: &Reader, id: usize, i: usize) -> Option<usize> { get(&p.terms,id,i) }
+
+fn part_text(p: &Reader, id: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    let child = get(&p.terms,id,i)?;
+    spelling(&p,child)
+}
+
+fn is(p: &Reader, id: usize, tag: &[u8]) -> bool uses alloc { has_tag(&p.terms,id,&tag) }
+
+fn refused(p: &Reader, why: &mut Vec<u8>, reason: &[u8], id: usize) -> Option<()> uses alloc {
+    let text = shown(&p,id)?;
+    halt(&mut why,&reason,&text)
+}
+
+// The argument types, spelled with a comma after each.
+fn kinds(p: &Reader, args: &[[usize;2]]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..args.len() {
+        let name = spelling(&p,args[i][0])?;
+        let next = concat(&out,&name)?;
+        out = concat(&next,b",")?;
+    }
+    Some(out)
+}
+
+fn typed(p: &mut Reader, kind: &[u8], value: usize) -> Option<[usize;2]> uses alloc {
+    let id = word(&mut p,&kind)?;
+    Some([id,value])
+}
+
+fn choose(p: &mut Reader, c: usize, y: usize, n: usize) -> Option<usize> uses alloc {
+    if y == n { return Some(y); }
+    let zero = literal(&mut p,0)?;
+    let one = literal(&mut p,1)?;
+    if c == one { return Some(y); }
+    if c == zero { return Some(n); }
+    node3(&mut p,b"choose",c,y,n)
+}
+
+fn inner(p: &Reader, id: usize) -> Option<usize> { get(&p.terms,id,1) }
+
+// Check the types of one operation. Signed arithmetic and both results
+// of a branch stay in the value.
+fn primitive(p: &mut Reader, op: &[u8], args: &[[usize;2]], why: &mut Vec<u8>) -> Option<[usize;2]> uses alloc {
+    let types = kinds(&p,&args)?;
+    let n = args.len();
+    let a = if n > 0 { args[0][1] } else { 0usize };
+    let b = if n > 1 { args[1][1] } else { 0usize };
+    let one = literal(&mut p,1)?;
+    let pair = equal(&types,b"sail_int,sail_int,");
+    if equal(&op,b"UINT64_C") || equal(&op,b"INT64_C") {
+        let mut good = equal(&types,b"literal,");
+        if good {
+            let raw = inner(&p,a)?;
+            let value = number(&p,raw)?;
+            good = value >= 0 && value < 9223372036854775808;
+        }
+        if !good { halt(&mut why,b"constant macro",b"")?; }
+        if equal(&op,b"UINT64_C") { return typed(&mut p,b"uint64_t",a); }
+        return typed(&mut p,b"int64_t",a);
+    }
+    if member(b"lt gt lteq eq_int",&op) {
+        if !pair { halt(&mut why,b"integer comparison",b"")?; }
+        let tag = if equal(&op,b"eq_int") { copy(b"eq")? } else { copy(&op)? };
+        let value = node2(&mut p,&tag,a,b)?;
+        return typed(&mut p,b"bool",value);
+    }
+    if equal(&op,b"eq_z__InstrEnc") {
+        if !equal(&types,b"encoding,encoding,") { halt(&mut why,b"encoding comparison",b"")?; }
+        let value = node2(&mut p,b"eq",a,b)?;
+        return typed(&mut p,b"bool",value);
+    }
+    if equal(&op,b"==") {
+        if !equal(&types,b"uint64_t,uint64_t,") { halt(&mut why,b"bit comparison",b"")?; }
+        let value = node2(&mut p,b"eq",a,b)?;
+        return typed(&mut p,b"bool",value);
+    }
+    if equal(&op,b"not") {
+        if !equal(&types,b"bool,") { halt(&mut why,b"negated flag",b"")?; }
+        let zero = literal(&mut p,0)?;
+        let value = node2(&mut p,b"eq",a,zero)?;
+        return typed(&mut p,b"bool",value);
+    }
+    if member(b"sub_int tdiv_int add_int",&op) {
+        if !pair { halt(&mut why,b"integer operation",b"")?; }
+        let tag = if equal(&op,b"sub_int") { copy(b"minus")? } else if equal(&op,b"add_int") { copy(b"plus")? } else { copy(b"trunc")? };
+        let value = node2(&mut p,&tag,a,b)?;
+        return typed(&mut p,b"sail_int",value);
+    }
+    if equal(&op,b"COPY:sail_int") || equal(&op,b"z__id") {
+        if !equal(&types,b"sail_int,") { halt(&mut why,b"integer copy",b"")?; }
+        return typed(&mut p,b"sail_int",a);
+    }
+    if equal(&op,b"zThisInstrLength") {
+        let unit = node0(&mut p,b"unit")?;
+        if !equal(&types,b"unit,") || a != unit { halt(&mut why,b"instruction length argument",b"")?; }
+        let width = node0(&mut p,b"width")?;
+        return typed(&mut p,b"sail_int",width);
+    }
+    if equal(&op,b"zfdiv_int") {
+        if !pair { halt(&mut why,b"floor division",b"")?; }
+        let value = node2(&mut p,b"floor",a,b)?;
+        return typed(&mut p,b"sail_int",value);
+    }
+    if equal(&op,b"CONVERT_OF:sail_int:mach_int") {
+        if !equal(&types,b"int64_t,") { halt(&mut why,b"machine integer conversion",b"")?; }
+        return typed(&mut p,b"sail_int",a);
+    }
+    if equal(&op,b"CONVERT_OF:mach_int:sail_int") {
+        if !equal(&types,b"sail_int,") { halt(&mut why,b"narrowing",b"")?; }
+        let value = node1(&mut p,b"machine",a)?;
+        return typed(&mut p,b"int64_t",value);
+    }
+    let bits = n > 0 && is(&p,a,b"bits");
+    if equal(&op,b"CONVERT_OF:lbits:fbits") {
+        let width = literal(&mut p,64)?;
+        if !equal(&types,b"uint64_t,uint64_t,bool,") || b != width || args.len() != 3 || args[2][1] != one {
+            halt(&mut why,b"64-bit input",b"")?;
+        }
+        let value = node1(&mut p,b"bits",a)?;
+        return typed(&mut p,b"lbits",value);
+    }
+    if equal(&op,b"add_bits_int") {
+        if !equal(&types,b"lbits,sail_int,") || !bits { halt(&mut why,b"PC addition",b"")?; }
+        let base = inner(&p,a)?;
+        let sum = node2(&mut p,b"add64",base,b)?;
+        let value = node1(&mut p,b"bits",sum)?;
+        return typed(&mut p,b"lbits",value);
+    }
+    if equal(&op,b"CONVERT_OF:fbits:lbits") {
+        if !equal(&types,b"lbits,bool,") || !bits || b != one { halt(&mut why,b"64-bit output",b"")?; }
+        let value = inner(&p,a)?;
+        return typed(&mut p,b"uint64_t",value);
+    }
+    if equal(&op,b"vector_subrange_lbits") {
+        if !equal(&types,b"lbits,sail_int,sail_int,") || !bits || args.len() != 3 { halt(&mut why,b"slicing",b"")?; }
+        let base = inner(&p,a)?;
+        let low = if args.len() > 2 { args[2][1] } else { 0usize };
+        let value = node3(&mut p,b"slice",base,b,low)?;
+        return typed(&mut p,b"lbits",value);
+    }
+    let narrow = equal(&op,b"CONVERT_OF:sbits:lbits");
+    if narrow || equal(&op,b"CONVERT_OF:lbits:sbits") {
+        let expected = (narrow && equal(&types,b"lbits,bool,")) || (!narrow && equal(&types,b"sbits,bool,"));
+        if !expected || !is(&p,a,b"slice") || b != one { halt(&mut why,b"slice representation",b"")?; }
+        if narrow { return typed(&mut p,b"sbits",a); }
+        return typed(&mut p,b"lbits",a);
+    }
+    halt(&mut why,b"unmodeled helper expression ",&op)?;
+    None
+}
+
+fn constant(p: &mut Reader, name: &[u8]) -> Option<[usize;2]> uses alloc {
+    if equal(&name,b"z_PC") { let v = node0(&mut p,b"pc")?; return typed(&mut p,b"uint64_t",v); }
+    if equal(&name,b"z__ThisInstrEnc") { let v = node0(&mut p,b"enc")?; return typed(&mut p,b"encoding",v); }
+    if equal(&name,b"z__T16") { let v = literal(&mut p,2)?; return typed(&mut p,b"encoding",v); }
+    if equal(&name,b"z__T32") { let v = literal(&mut p,3)?; return typed(&mut p,b"encoding",v); }
+    if equal(&name,b"true") { let v = literal(&mut p,1)?; return typed(&mut p,b"bool",v); }
+    if equal(&name,b"false") { let v = literal(&mut p,0)?; return typed(&mut p,b"bool",v); }
+    if equal(&name,b"UNIT") { let v = node0(&mut p,b"unit")?; return typed(&mut p,b"unit",v); }
+    None
+}
+
+fn reserved(name: &[u8]) -> bool {
+    member(b"z_PC z__ThisInstrEnc z__T16 z__T32 true false UNIT",&name)
+}
+
+fn slot(env: &[Slot], key: usize) -> Option<usize>
+    ensures match result { Some(i) => i < env.len(), None => true, }
+{
+    for i in 0usize..env.len() { if env[i].key == key { return Some(i); } }
+    None
+}
+
+fn bind(env: &mut Vec<Slot>, key: usize, kind: usize, value: usize) -> Option<()> uses alloc {
+    let entry = Slot { key: key, kind: kind, value: value };
+    match slot(&env,key) { Some(i) => { env[i] = entry; return Some(()); }, None => (), }
+    let room = vec_try_reserve(&mut env,1);
+    if !room { return None; }
+    vec_push(&mut env,entry);
+    Some(())
+}
+
+fn copied(env: &[Slot]) -> Option<Vec<Slot>> uses alloc {
+    let mut out: Vec<Slot> = vec_new();
+    for i in 0usize..env.len() {
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,env[i]);
+    }
+    Some(out)
+}
+
+fn push(ids: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut ids,1);
+    if !room { return None; }
+    vec_push(&mut ids,id);
+    Some(())
+}
+
+fn numbers(ids: &[usize]) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..ids.len() { push(&mut out,ids[i])?; }
+    Some(out)
+}
+
+fn read(p: &mut Reader, env: &[Slot], x: usize, unset: usize, why: &mut Vec<u8>, depth: usize) -> Option<[usize;2]>
+    uses alloc decreases depth
+{
+    if depth == 0 { halt(&mut why,b"nested expression limit",b"")?; return None; }
+    if is(&p,x,b"var") {
+        let key = part(&p,x,1)?;
+        let name = spelling(&p,key)?;
+        let mut found = match slot(&env,key) { Some(i) => Some([env[i].kind,env[i].value]), None => None, };
+        if found == None { found = constant(&mut p,&name); }
+        match found { Some(pair) => { if pair[1] != unset { return Some(pair); } }, None => (), }
+        halt(&mut why,b"unavailable variable ",&name)?;
+        return None;
+    }
+    if is(&p,x,b"lit") {
+        let text = part_text(&p,x,1)?;
+        match std::integer_literal::unsigned(&text) {
+            Some(n) => { let v = literal(&mut p,n)?; return typed(&mut p,b"literal",v); },
+            None => {
+                let head = concat(b"invalid literal for int() with base 0: '",&text)?;
+                halt(&mut why,&head,b"'")?;
+                return None;
+            },
+        }
+    }
+    let call = is(&p,x,b"call");
+    if call || is(&p,x,b"==") {
+        let op = if call { part_text(&p,x,1)? } else { copy(b"==")? };
+        if call && !member(b"UINT64_C INT64_C CONVERT_OF:mach_int:sail_int CONVERT_OF:fbits:lbits CONVERT_OF:sbits:lbits lt gt lteq eq_int eq_z__InstrEnc not",&op) {
+            halt(&mut why,b"pure function",b"")?;
+        }
+        let args = if call { part(&p,x,2)? } else { x };
+        let from = if call { 0usize } else { 1usize };
+        let mut values: Vec<[usize;2]> = vec_new();
+        let n = length(&p.terms,args)?;
+        if from > n { return None; }
+        for i in from..n {
+            let item = part(&p,args,i)?;
+            let value = read(&mut p,&env,item,unset,&mut why,depth-1)?;
+            let room = vec_try_reserve(&mut values,1);
+            if !room { return None; }
+            vec_push(&mut values,value);
+        }
+        return primitive(&mut p,&op,&values,&mut why);
+    }
+    refused(&p,&mut why,b"illegal read ",x)?;
+    None
+}
+
+fn numbered(name: &[u8], head: &[u8]) -> bool {
+    match piece(&name,0,&head) {
+        Some(at) => match digits(&name,at) { Some(end) => end == name.len(), None => false, },
+        None => false,
+    }
+}
+
+// Merge two paths. They must reach the same number of assertions.
+fn merge(p: &mut Reader, c: usize, yes: &[usize], no: &[usize], why: &mut Vec<u8>) -> Option<Vec<usize>> uses alloc {
+    if yes.len() != no.len() { halt(&mut why,b"path-dependent number of assertions",b"")?; }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..yes.len() {
+        if i >= no.len() { return None; }
+        let id = choose(&mut p,c,yes[i],no[i])?;
+        push(&mut out,id)?;
+    }
+    Some(out)
+}
+
+fn run(p: &mut Reader, w: &mut Paths, start: usize, given: Vec<Slot>, held: Vec<usize>, why: &mut Vec<u8>, depth: usize) -> Option<Vec<usize>>
+    uses alloc decreases depth
+{
+    if depth == 0 { halt(&mut why,b"nested helper limit",b"")?; return None; }
+    let mut env = given;
+    let mut guards = held;
+    let n = w.code.len();
+    let mut i = start;
+    let unset = w.unset;
+    while i < n
+        decreases n-i
+    {
+        if i >= w.code.len() || i >= w.touched.len() { return None; }
+        w.touched[i] = true;
+        let op = w.code[i];
+        let next = i+1;
+        if is(&p,op,b"jump") {
+            let target = part(&p,op,1)?;
+            let to = index(&p,target)?;
+            if to < next || to > n { halt(&mut why,b"backwards jump",b"")?; }
+            if to <= i { return None; }
+            i = to;
+            continue;
+        }
+        if is(&p,op,b"test") {
+            let x = part(&p,op,1)?;
+            let cond = read(&mut p,&env,x,unset,&mut why,128)?;
+            let kind = spelling(&p,cond[0])?;
+            let target = part(&p,op,2)?;
+            let to = index(&p,target)?;
+            if !equal(&kind,b"bool") || to < next || to > n { halt(&mut why,b"helper guard",b"")?; }
+            let first = copied(&env)?;
+            let same = numbers(&guards)?;
+            let yes = run(&mut p,&mut w,next,first,same,&mut why,depth-1)?;
+            let no = run(&mut p,&mut w,to,env,guards,&mut why,depth-1)?;
+            return merge(&mut p,cond[1],&yes,&no,&mut why);
+        }
+        if is(&p,op,b"declare") {
+            let key = part(&p,op,1)?;
+            let name = spelling(&p,key)?;
+            let local = equal(&name,b"zil") || numbered(&name,b"zgaz3") || numbered(&name,b"zgsz3");
+            if slot(&env,key) != None || reserved(&name) || !local { halt(&mut why,b"helper local",b"")?; }
+            let kind = part(&p,op,2)?;
+            bind(&mut env,key,kind,unset)?;
+            i = next;
+            continue;
+        }
+        let mut key = 0usize;
+        let mut value = [0usize,0usize];
+        if is(&p,op,b"assign") {
+            key = part(&p,op,1)?;
+            let rhs = part(&p,op,2)?;
+            if is(&p,rhs,b"call") && says(&p,rhs,b"sail_assert") {
+                let args = part(&p,rhs,2)?;
+                if length(&p.terms,args) != Some(2) { halt(&mut why,b"sail_assert",b"")?; }
+                let x = part(&p,args,0)?;
+                let cond = read(&mut p,&env,x,unset,&mut why,128)?;
+                let kind = spelling(&p,cond[0])?;
+                if !equal(&kind,b"bool") || !is(&p,part(&p,args,1)?,b"string") { halt(&mut why,b"sail_assert",b"")?; }
+                push(&mut guards,cond[1])?;
+                let unit = node0(&mut p,b"unit")?;
+                value = typed(&mut p,b"unit",unit)?;
+            } else { value = read(&mut p,&env,rhs,unset,&mut why,128)?; }
+        } else if is(&p,op,b"eval") {
+            let x = part(&p,op,1)?;
+            let mut good = is(&p,x,b"call");
+            if good {
+                let args = part(&p,x,2)?;
+                good = match part(&p,args,0) { Some(a) => is(&p,a,b"ref"), None => false, };
+            }
+            if !good { halt(&mut why,b"expected output reference",b"")?; }
+            let name = part_text(&p,x,1)?;
+            let args = part(&p,x,2)?;
+            let target = part(&p,args,0)?;
+            key = part(&p,target,1)?;
+            if starts_with(&name,b"RECREATE:") {
+                let own = spelling(&p,key)?;
+                let ty = copy(&name[9..name.len()])?;
+                if !(equal(&ty,b"sail_int") || equal(&ty,b"lbits")) || length(&p.terms,args) != Some(1) || !numbered(&own,b"zghz3") {
+                    halt(&mut why,b"helper scratch",b"")?;
+                }
+                let kind = word(&mut p,&ty)?;
+                remember(&mut w,key,kind,&mut why)?;
+                bind(&mut env,key,kind,unset)?;
+                i = next;
+                continue;
+            }
+            if !member(b"COPY:sail_int z__id sub_int add_int tdiv_int zThisInstrLength zfdiv_int CONVERT_OF:sail_int:mach_int CONVERT_OF:lbits:fbits CONVERT_OF:lbits:sbits add_bits_int vector_subrange_lbits",&name) {
+                halt(&mut why,b"helper call ",&name)?;
+            }
+            if key != w.out && !remembered(&w,key) { halt(&mut why,b"helper output",b"")?; }
+            let mut values: Vec<[usize;2]> = vec_new();
+            let count = length(&p.terms,args)?;
+            if count < 1 { return None; }
+            for j in 1usize..count {
+                let item = part(&p,args,j)?;
+                let one = read(&mut p,&env,item,unset,&mut why,128)?;
+                let room = vec_try_reserve(&mut values,1);
+                if !room { return None; }
+                vec_push(&mut values,one);
+            }
+            value = primitive(&mut p,&name,&values,&mut why)?;
+        } else { refused(&p,&mut why,b"unexpected helper control ",op)?; }
+        let mut good = false;
+        match slot(&env,key) { Some(j) => { good = env[j].kind == value[0]; }, None => (), }
+        for j in 0usize..w.frozen.len() { if w.frozen[j] == key { good = false; } }
+        if !good { let name = spelling(&p,key)?; halt(&mut why,b"assignment type ",&name)?; }
+        bind(&mut env,key,value[0],value[1])?;
+        i = next;
+    }
+    let mut out: Vec<usize> = vec_new();
+    let last = slot(&env,w.out)?;
+    if env[last].value == unset { halt(&mut why,b"unwritten output",b"")?; }
+    push(&mut out,env[last].value)?;
+    for j in 0usize..guards.len() {
+        if j >= guards.len() { return None; }
+        push(&mut out,guards[j])?;
+    }
+    Some(out)
+}
+
+fn says(p: &Reader, x: usize, name: &[u8]) -> bool uses alloc {
+    match part_text(&p,x,1) { Some(t) => equal(&t,&name), None => false, }
+}
+
+fn remembered(w: &Paths, key: usize) -> bool {
+    for i in 0usize..w.scratch.len() { if w.scratch[i][0] == key { return true; } }
+    false
+}
+
+fn remember(w: &mut Paths, key: usize, kind: usize, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    for i in 0usize..w.scratch.len() {
+        if w.scratch[i][0] == key {
+            if w.scratch[i][1] != kind { halt(&mut why,b"scratch type",b"")?; }
+            return Some(());
+        }
+    }
+    let room = vec_try_reserve(&mut w.scratch,1);
+    if !room { return None; }
+    vec_push(&mut w.scratch,[key,kind]);
+    Some(())
+}
+
+// Run the rows from an environment and leave the result, the assertions
+// and the scratch types as JSON.
+fn evaluate(p: &mut Reader, code: usize, env: Vec<Slot>, out: &[u8], why: &mut Vec<u8>) -> Option<Helper>
+    uses alloc
+    ensures match result { Some(h) => h.reached <= h.rows, None => true, }
+{
+    let mut w = Paths { code: vec_new(), touched: vec_new(), frozen: vec_new(), scratch: vec_new(), out: 0, unset: 0 };
+    w.out = word(&mut p,&out)?;
+    w.unset = node0(&mut p,b"unset")?;
+    for i in 0usize..env.len() {
+        if i >= env.len() { return None; }
+        if env[i].key != w.out { push(&mut w.frozen,env[i].key)?; }
+    }
+    let n = length(&p.terms,code)?;
+    for i in 0usize..n {
+        let row = part(&p,code,i)?;
+        push(&mut w.code,row)?;
+        let room = vec_try_reserve(&mut w.touched,1);
+        if !room { return None; }
+        vec_push(&mut w.touched,false);
+    }
+    let guards: Vec<usize> = vec_new();
+    let values = run(&mut p,&mut w,0,env,guards,&mut why,64)?;
+    let mut visited = 0usize;
+    for i in 0usize..w.touched.len() { if w.touched[i] && visited <= i { visited += 1; } }
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..w.scratch.len() {
+        if i >= w.scratch.len() { return None; }
+        let key = spelling(&p,w.scratch[i][0])?;
+        let kind = spelling(&p,w.scratch[i][1])?;
+        std::json_members::add(&mut members,&key,&kind,true)?;
+    }
+    let scratch = std::json_members::object(&members)?;
+    let id = list(&mut p,&values)?;
+    let text = encoded(&p.terms,id)?;
+    let mut made = Helper { values: vec_new(), scratch: vec_new(), rows: n, reached: visited };
+    made.values = text;
+    made.scratch = scratch;
+    if made.reached > made.rows { return None; }
+    Some(made)
+}
+
+// The class register starts at the value of the main branches.
+pub fn adjusted(p: &mut Reader, code: usize, register: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut env: Vec<Slot> = vec_new();
+    let number_type = word(&mut p,b"sail_int")?;
+    let word_type = word(&mut p,b"uint64_t")?;
+    let flag = word(&mut p,b"bool")?;
+    let own = word(&mut p,&register)?;
+    let x = node0(&mut p,b"x")?;
+    bind(&mut env,own,number_type,x)?;
+    let level = word(&mut p,b"zPSTATE.zEL")?;
+    let current = node0(&mut p,b"currentEL")?;
+    bind(&mut env,level,word_type,current)?;
+    if equal(&name,b"zAArch64_ExceptionClass") {
+        let target = word(&mut p,b"ztarget_el")?;
+        let given = node0(&mut p,b"targetEL")?;
+        bind(&mut env,target,word_type,given)?;
+        let origin = word(&mut p,b"zfrom_32")?;
+        let from = node0(&mut p,b"from32")?;
+        bind(&mut env,origin,flag,from)?;
+    } else {
+        let hypervisor = word(&mut p,b"zEL2")?;
+        let two = literal(&mut p,2)?;
+        bind(&mut env,hypervisor,word_type,two)?;
+    }
+    let made = evaluate(&mut p,code,env,&register,&mut why)?;
+    if made.values.len() < 2 { return None; }
+    copy(&made.values)
+}
+
+fn helper_kinds(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&name,b"z__id") { return copy(b"sail_int*,sail_int,"); }
+    if equal(&name,b"zfdiv_int") { return copy(b"sail_int*,sail_int,sail_int,"); }
+    if equal(&name,b"zThisInstrLength") { return copy(b"sail_int*,unit,"); }
+    if equal(&name,b"zNextInstrAddr") { return copy(b"lbits*,sail_int,"); }
+    None
+}
+
+fn classified(name: &[u8]) -> bool {
+    equal(&name,b"zAArch32_ExceptionClass") || equal(&name,b"zAArch64_ExceptionClass")
+}
+
+pub fn execute(text: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<Helper> {
+    if classified(&name) { return local(&text,&name,&mut why); }
+    let wanted = helper_kinds(&name)?;
+    let mut p = control(&text,true);
+    let made = heading(&mut p);
+    if p.error.len() != 0 { halt(&mut why,&p.error,b"")?; }
+    let h = made?;
+    let mut types: Vec<u8> = vec_new();
+    if h.kinds.len() < 1 { return None; }
+    for i in 1usize..h.kinds.len() {
+        if i < h.kinds.len() {
+            let next = concat(&types,&h.kinds[i])?;
+            types = concat(&next,b",")?;
+        }
+    }
+    if h.kinds.len() < 2 || h.names.len() == 0 { halt(&mut why,b"width helper ABI",b"")?; return None; }
+    if !equal(&h.kinds[0],b"void") || !equal(&h.name,&name) || !equal(&types,&wanted) { halt(&mut why,b"width helper ABI",b"")?; }
+    let out = copy(&h.names[0])?;
+    let count = occurrences(&text,&out);
+    if !numbered(&out,b"zcbz3") || count < 2 { halt(&mut why,b"output parameter",b"")?; }
+    let head = concat(b"(*(&",&out)?;
+    let pointer = concat(&head,b"))")?;
+    if occurrences(&text,&pointer) != count-1 { halt(&mut why,b"output pointer access",b"")?; }
+    // The first parameter is already a pointer. Only its exact
+    // indirection becomes a reference, apart from the scratch values.
+    let direct = concat(b"&",&out)?;
+    let clean = std::source_text::replace_all(&text,&pointer,&direct)?;
+    let mut q = control(&clean,true);
+    let again = heading(&mut q);
+    match again { Some(_) => (), None => { halt(&mut why,&q.error,b"")?; }, }
+    let unset = node0(&mut q,b"unset")?;
+    if h.names.len() < 1 { return None; }
+    let mut env: Vec<Slot> = vec_new();
+    let own = word(&mut q,&out)?;
+    let base = if starts_with(&wanted,b"lbits*") { word(&mut q,b"lbits")? } else { word(&mut q,b"sail_int")? };
+    bind(&mut env,own,base,unset)?;
+    for i in 1usize..h.names.len() {
+        if i+1 < h.kinds.len() && i < h.names.len() {
+            let key = word(&mut q,&h.names[i])?;
+            if slot(&env,key) != None || reserved(&h.names[i]) { halt(&mut why,b"helper argument alias",b"")?; }
+            let kind = word(&mut q,&h.kinds[i+1])?;
+            let value = if i == 1 { node0(&mut q,b"x")? } else { node0(&mut q,b"y")? };
+            bind(&mut env,key,kind,value)?;
+        }
+    }
+    let code = rows(&mut q,&mut why)?;
+    if !complete(&q) { halt(&mut why,b"trailing code ",&name)?; }
+    evaluate(&mut q,code,env,&out,&mut why)
+}
+
+// Keep the declarations, control and assertions of the instruction
+// length bit, from its declaration to the result tuple.
+fn local(text: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<Helper>
+    uses alloc
+    ensures match result { Some(h) => h.reached <= h.rows, None => true, }
+{
+    let start = find(&text,b"uint64_t zil;",0);
+    if start >= text.len() { halt(&mut why,b"substring not found",b"")?; return None; }
+    if occurrences(&text,b"uint64_t zil;") != 1 { halt(&mut why,b"ambiguous il binding",b"")?; }
+    let stop = find(&text,b"struct ztuple_",start);
+    if stop < start || stop >= text.len() { halt(&mut why,b"substring not found",b"")?; return None; }
+    pair_result(&text,&name,stop,&mut why)?;
+    let open = concat(b"{",&text[start..stop])?;
+    let block_text = concat(&open,b"}")?;
+    let mut p = control(&block_text,true);
+    let mut env: Vec<Slot> = vec_new();
+    let flag = word(&mut p,b"bool")?;
+    let key = word(&mut p,b"zil_is_valid")?;
+    let valid = node0(&mut p,b"valid")?;
+    bind(&mut env,key,flag,valid)?;
+    if equal(&name,b"zAArch64_ExceptionClass") {
+        let other = word(&mut p,b"zfrom_32")?;
+        let origin = node0(&mut p,b"from32")?;
+        bind(&mut env,other,flag,origin)?;
+    }
+    let code = rows(&mut p,&mut why)?;
+    if !complete(&p) { halt(&mut why,b"trailing code ",&name)?; }
+    evaluate(&mut p,code,env,b"zil",&mut why)
+}
+
+// The remaining statements after the tuple declaration, without spaces.
+fn copied_result(text: &[u8], output: &[u8]) -> Option<usize> uses alloc {
+    let first = piece(&text,0,b"structztuple_z8z5izCz0z5bv1z9zgsz3")?;
+    let end = digits(&text,first)?;
+    let from = first-5;
+    if from > end || end > text.len() { return None; }
+    let own = copy(&text[from..end])?;
+    let a = piece(&text,end,b";CREATE(ztuple_z8z5izCz0z5bv1z9)(&")?;
+    let b = piece(&text,a,&own)?;
+    let c = piece(&text,b,b");COPY(sail_int)(&((&")?;
+    let d = piece(&text,c,&own)?;
+    let e = piece(&text,d,b")->ztup0),zghz3")?;
+    let f = digits(&text,e)?;
+    let g = piece(&text,f,b");")?;
+    let h = piece(&text,g,&own)?;
+    let i = piece(&text,h,b".ztup1=zil;COPY(ztuple_z8z5izCz0z5bv1z9)((*(&")?;
+    let j = piece(&text,i,&output)?;
+    let k = piece(&text,j,b")),")?;
+    let l = piece(&text,k,&own)?;
+    let m = piece(&text,l,b");goto")?;
+    piece(&text,m,b"cleanup_")
+}
+
+// Kills of result tuples, then the return of the function.
+fn cleaned(text: &[u8], at: usize) -> Option<usize> {
+    let mut i = at;
+    let mut fuel = text.len();
+    let mut any = false;
+    while fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        match piece(&text,i,b"KILL(ztuple_z8z5izCz0z5bv1z9)(&zgsz3") {
+            Some(a) => { let b = digits(&text,a)?; i = piece(&text,b,b");")?; any = true; },
+            None => { break; },
+        }
+    }
+    if !any { return None; }
+    piece(&text,i,b"goto")
+}
+
+// :;gotoend_function_2;end_block_exception_3:;goto\1;\1:;}
+fn returned(text: &[u8], at: usize) -> bool {
+    match ending(&text,at) { Some(end) => end == text.len(), None => false, }
+}
+
+fn ending(text: &[u8], at: usize) -> Option<usize> {
+    let a = piece(&text,at,b":;goto")?;
+    let b = piece(&text,a,b"end_function_")?;
+    let c = digits(&text,b)?;
+    if a > c || c > text.len() { return None; }
+    let d = piece(&text,c,b";end_block_exception_")?;
+    let e = digits(&text,d)?;
+    let f = piece(&text,e,b":;goto")?;
+    let g = piece(&text,f,&text[a..c])?;
+    let h = piece(&text,g,b";")?;
+    let i = piece(&text,h,&text[a..c])?;
+    piece(&text,i,b":;}")
+}
+
+// The bit must be the second component of the result that the matched
+// path returns.
+fn pair_result(text: &[u8], name: &[u8], stop: usize, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let before = concat(b"void ",&name)?;
+    let head = concat(&before,b"(struct ztuple_z8z5izCz0z5bv1z9 *")?;
+    let mut output: Vec<u8> = vec_new();
+    match piece(&text,0,&head) {
+        Some(a) => match piece(&text,a,b"zcbz3") {
+            Some(b) => match digits(&text,b) {
+                Some(c) => { if piece(&text,c,b",") != None && a <= c && c <= text.len() { output = copy(&text[a..c])?; } },
+                None => (),
+            },
+            None => (),
+        },
+        None => (),
+    }
+    if output.len() == 0 { halt(&mut why,b"exception result type",b"")?; }
+    if stop > text.len() { return None; }
+    let suffix = squeezed(&text[stop..text.len()])?;
+    let mut final_at = 0usize;
+    match copied_result(&suffix,&output) {
+        Some(number_at) => match digits(&suffix,number_at) {
+            Some(end) => {
+                if number_at < 8 || end > suffix.len() { return None; }
+                if piece(&suffix,end,b";") != None {
+                    let label = concat(&suffix[number_at-8..end],b":;")?;
+                    if occurrences(&suffix,&label) == 1 {
+                        let at = find(&suffix,&label,0);
+                        if at > suffix.len() || label.len() > suffix.len()-at { return None; }
+                        final_at = at+label.len();
+                    }
+                }
+            },
+            None => (),
+        },
+        None => (),
+    }
+    if final_at == 0 || final_at > suffix.len() { halt(&mut why,b"exception il result",b"")?; return None; }
+    let mut good = false;
+    match cleaned(&suffix,final_at) {
+        Some(a) => match piece(&suffix,a,b"end_function_") {
+            Some(b) => match digits(&suffix,b) {
+                Some(c) => {
+                    if a <= c && c <= suffix.len() && piece(&suffix,c,b";") != None {
+                        let label = copy(&suffix[a..c])?;
+                        for i in final_at..suffix.len() {
+                            match piece(&suffix,i,&label) { Some(end) => { if returned(&suffix,end) { good = true; } }, None => (), }
+                        }
+                    }
+                },
+                None => (),
+            },
+            None => (),
+        },
+        None => (),
+    }
+    if !good { halt(&mut why,b"normal exception result return",b"")?; }
+    Some(())
+}

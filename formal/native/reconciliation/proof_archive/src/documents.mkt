@@ -1,14 +1,22 @@
 use std::bytes::equal;
 use std::byte_writer::writer;
 use std::byte_writer::put;
+use std::byte_writer::put_json;
 use std::byte_writer::number;
 use std::byte_writer::finish;
 use std::json_text::compact;
 use std::json_value::encoded;
+use std::json::Member;
 use std::json_pointer::resolve;
 
 pub fn serialized(data: &[u8], pretty: bool) -> Option<Vec<u8>> {
     let sorted = std::json_order::sorted_ascii(&data)?;
+    rendered(&sorted,pretty)
+}
+
+fn rendered(sorted: &[u8], pretty: bool) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(text) => text.len() > 0, None => true, }
+{
     let mut out = writer();
     if pretty {
         let text = std::json_text::indented(&sorted,2)?;
@@ -16,6 +24,51 @@ pub fn serialized(data: &[u8], pretty: bool) -> Option<Vec<u8>> {
     } else { put(&mut out,&sorted); }
     put(&mut out,b"\n");
     finish(out)
+}
+
+// The entry with the smallest decimal key above the previous one.
+fn following(doc: &[u8], rows: &[Member], after: u64, first: bool) -> Option<usize> uses alloc {
+    let mut best = rows.len();
+    let mut least = u64::MAX;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = std::json_value::string(&doc,rows[i].key)?;
+        let n = std::decimal::canonical_u64(&name)?;
+        if n == u64::MAX { return None; }
+        if (first || n > after) && n < least { best = i; least = n; }
+    }
+    if best >= rows.len() { return None; }
+    Some(best)
+}
+
+pub fn histogram(data: &[u8], pretty: bool, member: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let sorted = std::json_order::sorted_ascii(&data)?;
+    let table = std::json_object::index(&sorted,0)?;
+    let at = std::json_object::get(&table,&member)?;
+    let rows = std::json_value::member_offsets(&sorted,at)?;
+    let prior = encoded(&sorted,at)?;
+    if at > sorted.len() || prior.len() > sorted.len()-at { return None; }
+    let tail = at+prior.len();
+    let mut out = writer();
+    let mut last = 0u64;
+    put(&mut out,&sorted[0..at]);
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        let next = following(&sorted,&rows,last,i == 0)?;
+        if next >= rows.len() { return None; }
+        let name = std::json_value::string(&sorted,rows[next].key)?;
+        last = std::decimal::canonical_u64(&name)?;
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&sorted,rows[next].key)?;
+        put(&mut out,b":");
+        put_json(&mut out,&sorted,rows[next].value)?;
+    }
+    put(&mut out,b"}");
+    if tail > sorted.len() { return None; }
+    put(&mut out,&sorted[tail..sorted.len()]);
+    let text = finish(out)?;
+    rendered(&text,pretty)
 }
 
 pub fn select(mode: &[u8], data: &[u8], pointer: &[u8]) -> Option<Vec<u8>> {

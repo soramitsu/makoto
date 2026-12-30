@@ -1,0 +1,1692 @@
+// Execute a wrapper into a finite decision tree. Only local computation
+// is executed here. Calls, mutable reads, writes, exceptions, branches on
+// open values and stops stay in the tree. A term ["answer", n, part]
+// names a completed call of this activation.
+//
+// Every continuation is a task. Frames hold the tree nodes that wait for
+// a subtree, so the walk needs no recursion.
+use names::constant;
+use names::predicate;
+use names::register;
+use names::requests;
+use names::signature;
+use names::unconditional;
+use render::listed;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::json_pool::get;
+use std::json_pool::has_tag;
+use std::json_pool::length;
+use std::sail_syntax::refuse;
+use terms::deny;
+use terms::deny_name;
+use terms::extended1;
+use terms::extended2;
+use terms::index;
+use terms::list0;
+use terms::list1;
+use terms::list2;
+use terms::list3;
+use terms::literal;
+use terms::member;
+use terms::node0;
+use terms::node1;
+use terms::node2;
+use terms::node;
+use terms::number;
+use terms::spelling;
+use terms::word;
+
+// Terms that later steps compare by identity.
+#[derive(Copy)]
+struct Known {
+    zero: usize,
+    one: usize,
+    unset: usize,
+    raised: usize,
+    minus: usize,
+    unit: usize,
+    pc: usize,
+    magic: usize,
+}
+
+// A row binds a name to a value, a type and the epoch of a mutable read.
+// Each of the last three is one more than the number, or zero for none.
+struct State {
+    rows: Vec<[usize;4]>,
+    pending: bool,
+    exception: bool,
+    printed: bool,
+    count: usize,
+    epoch: usize,
+}
+
+const SELECT: u8 = 0;
+const ASSIGN: u8 = 1;
+const RECEIVE: u8 = 2;
+const DISCARD: u8 = 3;
+
+const DIRECT: u8 = 0;
+const NEGATE: u8 = 1;
+const UPDATE: u8 = 2;
+const DETAILS: u8 = 3;
+
+// What receives a value. The stage runs first and may call again.
+#[derive(Copy)]
+struct Goal {
+    kind: u8,
+    stage: u8,
+    first: usize,
+    second: usize,
+    next: usize,
+    other: usize,
+    thrown: usize,
+    left: usize,
+    right: usize,
+}
+
+// Run the row at a position, with a node to put above its tree, or give
+// a value to a continuation.
+enum Task {
+    Run(State, usize, Option<usize>),
+    Give(State, Goal, usize),
+}
+
+const ONE: u8 = 0;
+const LEFT: u8 = 1;
+const RIGHT: u8 = 2;
+const TOTAL: u8 = 3;
+const LEFT_TEST: u8 = 4;
+const RIGHT_TEST: u8 = 5;
+
+#[derive(Copy)]
+struct Frame {
+    kind: u8,
+    prefix: usize,
+    first: usize,
+}
+
+// A task that waits until the subtree before it is complete.
+struct Parked {
+    state: State,
+    resume: bool,
+    at: usize,
+    goal: Goal,
+    value: usize,
+    prefix: Option<usize>,
+}
+
+// Both stacks keep their storage. Entries at or above the height are old.
+struct Walk {
+    known: Known,
+    live: bool,
+    zeros: bool,
+    name: Vec<u8>,
+    kinds: Vec<Vec<u8>>,
+    code: Vec<usize>,
+    visited: Vec<bool>,
+    frames: Vec<Frame>,
+    height: usize,
+    waiting: Vec<Parked>,
+    held: usize,
+    divisors: Vec<usize>,
+}
+
+enum Next {
+    Done(usize),
+    Go(Task),
+}
+
+fn ready(p: &mut Reader) -> Option<Known> uses alloc {
+    let zero = literal(&mut p,0)?;
+    let one = literal(&mut p,1)?;
+    let unset = node0(&mut p,b"unset")?;
+    let raised = node0(&mut p,b"currentException")?;
+    let minus = node0(&mut p,b"minusOne")?;
+    let unit = node0(&mut p,b"unit")?;
+    let pc = tagged_word(&mut p,b"reg",b"pc")?;
+    let magic = tagged_word(&mut p,b"reg",b"magic")?;
+    Some(Known { zero: zero, one: one, unset: unset, raised: raised, minus: minus, unit: unit, pc: pc, magic: magic })
+}
+
+fn tagged_word(p: &mut Reader, tag: &[u8], name: &[u8]) -> Option<usize> uses alloc {
+    let id = word(&mut p,&name)?;
+    let args = [id];
+    node(&mut p,&tag,&args)
+}
+
+fn tag_of(p: &Reader, id: usize) -> Option<Vec<u8>> uses alloc {
+    let head = get(&p.terms,id,0)?;
+    spelling(&p,head)
+}
+
+fn is(p: &Reader, id: usize, tag: &[u8]) -> bool uses alloc { has_tag(&p.terms,id,&tag) }
+
+fn part(p: &Reader, id: usize, i: usize) -> Option<usize> { get(&p.terms,id,i) }
+
+fn part_text(p: &Reader, id: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    let child = get(&p.terms,id,i)?;
+    spelling(&p,child)
+}
+
+// An integer element of a bits, slice, mask or shift term.
+fn part_number(p: &Reader, id: usize, i: usize) -> Option<BigInt> uses alloc {
+    let child = get(&p.terms,id,i)?;
+    number(&p,child)
+}
+
+fn say(p: &mut Reader, reason: &[u8]) -> Option<()> uses alloc { refuse(&mut p,&reason); None }
+
+fn say_for(p: &mut Reader, reason: &[u8], subject: &[u8]) -> Option<()> uses alloc {
+    let text = concat(&reason,&subject)?;
+    say(&mut p,&text)
+}
+
+fn say_name(p: &mut Reader, reason: &[u8], name: usize) -> Option<()> uses alloc {
+    deny_name(&mut p,&reason,name);
+    None
+}
+
+fn is_value(p: &Reader, id: usize) -> bool uses alloc {
+    match tag_of(&p,id) {
+        Some(tag) => member(b"lit reg arg answer tag payload eq lt cat slice add32 pipe not or and advanceC",&tag),
+        None => false,
+    }
+}
+
+// A mutable read anywhere below a value ties it to the current epoch.
+fn dynamic(p: &Reader, id: usize, depth: usize) -> bool uses alloc decreases depth {
+    if depth == 0 { return true; }
+    if is(&p,id,b"reg") { return true; }
+    let n = match length(&p.terms,id) { Some(k) => k, None => { return false; }, };
+    if n < 1 { return false; }
+    for i in 1usize..n {
+        match get(&p.terms,id,i) {
+            Some(child) => { if dynamic(&p,child,depth-1) { return true; } },
+            None => { return true; },
+        }
+    }
+    false
+}
+
+fn literal_value(p: &Reader, id: usize) -> Option<BigInt> uses alloc {
+    if !is(&p,id,b"lit") { return None; }
+    part_number(&p,id,1)
+}
+
+fn power(width: BigInt) -> Option<BigInt> {
+    if width < 0 || width > 64 { return None; }
+    let mut n: BigInt = 1;
+    let mut i: BigInt = 0;
+    while i < width
+        invariant n >= 1
+        decreases width-i
+    {
+        n = n*2;
+        i = i+1;
+    }
+    Some(n)
+}
+
+fn cut(p: &mut Reader, value: usize, width: BigInt, shift: BigInt) -> Option<usize> uses alloc {
+    if is(&p,value,b"lit") {
+        let n = literal_value(&p,value)?;
+        let low = power(shift)?;
+        let size = power(width)?;
+        let shifted = std::integer::floor_divmod(n,low)?;
+        let kept = std::integer::floor_divmod(shifted[0],size)?;
+        return literal(&mut p,kept[1]);
+    }
+    if width == 64 && shift == 0 {
+        if !is(&p,value,b"advanceC") { say(&mut p,b"unexpected full-width slice")?; }
+        return Some(value);
+    }
+    let a = std::json_pool::integer(&mut p.terms,width)?;
+    let b = std::json_pool::integer(&mut p.terms,shift)?;
+    let args = [a,b,value];
+    node(&mut p,b"slice",&args)
+}
+
+fn sliced(p: &Reader, id: usize, width: BigInt, shift: BigInt) -> bool uses alloc {
+    is(&p,id,b"slice") && part_number(&p,id,1) == Some(width) && part_number(&p,id,2) == Some(shift)
+}
+
+fn second_half(p: &mut Reader, x: usize, y: usize) -> Option<usize> uses alloc {
+    let holds = sliced(&p,x,32,0) && literal_value(&p,y) == Some(2);
+    if !holds { say(&mut p,b"second halfword address")?; }
+    node2(&mut p,b"add32",x,y)
+}
+
+// Generated enumeration tests put the constant first.
+fn equality(p: &mut Reader, k: Known, x: usize, y: usize) -> Option<usize> uses alloc {
+    if is(&p,x,b"lit") {
+        if is(&p,y,b"lit") { return Some(if x == y { k.one } else { k.zero }); }
+        return node2(&mut p,b"eq",y,x);
+    }
+    node2(&mut p,b"eq",x,y)
+}
+
+fn constant_value(p: &mut Reader, id: usize) -> Option<BigInt> uses alloc {
+    if !is(&p,id,b"lit") {
+        deny(&mut p,b"constant required ",id);
+        return None;
+    }
+    literal_value(&p,id)
+}
+
+// Split a test on its connectives. Both subtrees may be repeated.
+fn branch(p: &mut Reader, k: Known, x: usize, yes: usize, no: usize, depth: usize) -> Option<usize>
+    uses alloc decreases depth
+{
+    if depth == 0 { return refuse(&mut p,b"nested test limit"); }
+    if is(&p,x,b"not") {
+        let inner = part(&p,x,1)?;
+        return branch(&mut p,k,inner,no,yes,depth-1);
+    }
+    if is(&p,x,b"lit") {
+        if !(x == k.zero || x == k.one) { say(&mut p,b"predicate is not boolean")?; }
+        return Some(if x == k.one { yes } else { no });
+    }
+    if is(&p,x,b"or") {
+        let a = part(&p,x,1)?;
+        let b = part(&p,x,2)?;
+        let rest = branch(&mut p,k,b,yes,no,depth-1)?;
+        return branch(&mut p,k,a,yes,rest,depth-1);
+    }
+    if is(&p,x,b"and") {
+        let a = part(&p,x,1)?;
+        let b = part(&p,x,2)?;
+        let rest = branch(&mut p,k,b,yes,no,depth-1)?;
+        return branch(&mut p,k,a,rest,no,depth-1);
+    }
+    if !is_value(&p,x) { return deny(&mut p,b"invalid branch ",x); }
+    let args = [x,yes,no];
+    node(&mut p,b"test",&args)
+}
+
+fn state() -> State uses alloc {
+    State { rows: vec_new(), pending: false, exception: false, printed: false, count: 0, epoch: 0 }
+}
+
+fn fork(s: &State) -> Option<State> uses alloc {
+    let n = s.rows.len();
+    let mut rows: Vec<[usize;4]> = vec_new();
+    let room = vec_try_reserve(&mut rows,n);
+    if !room { return None; }
+    for i in 0usize..n {
+        if i < s.rows.len() && rows.len() < vec_capacity(&rows) { vec_push(&mut rows,s.rows[i]); }
+    }
+    if rows.len() != n { return None; }
+    let mut out = state();
+    out.rows = rows;
+    out.pending = s.pending;
+    out.exception = s.exception;
+    out.printed = s.printed;
+    out.count = s.count;
+    out.epoch = s.epoch;
+    Some(out)
+}
+
+fn registered(name: &[u8], c: bool) -> bool uses alloc {
+    match register(&name,c) { Some(_) => true, None => false, }
+}
+
+fn slot(s: &State, key: usize) -> Option<usize>
+    ensures match result { Some(i) => i < s.rows.len(), None => true, }
+{
+    for i in 0usize..s.rows.len() {
+        if s.rows[i][0] == key { return Some(i); }
+    }
+    None
+}
+
+fn bound(s: &State, key: usize) -> Option<usize> {
+    let i = slot(&s,key)?;
+    let v = s.rows[i][1];
+    if v == 0 { return None; }
+    Some(v-1)
+}
+
+fn typed(s: &State, key: usize) -> Option<usize> {
+    let i = slot(&s,key)?;
+    let v = s.rows[i][2];
+    if v == 0 { return None; }
+    Some(v-1)
+}
+
+fn row(s: &mut State, key: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < s.rows.len(), None => true, }
+{
+    let found = slot(&s,key);
+    if found != None { return found; }
+    let n = s.rows.len();
+    let room = vec_try_reserve(&mut s.rows,1);
+    if !room { return None; }
+    vec_push(&mut s.rows,[key,0,0,0]);
+    if n >= s.rows.len() { return None; }
+    Some(n)
+}
+
+fn set_type(s: &mut State, key: usize, ty: usize) -> Option<()> uses alloc {
+    let i = row(&mut s,key)?;
+    if ty == usize::MAX { return None; }
+    let prior = s.rows[i];
+    s.rows[i] = [prior[0],prior[1],ty+1,prior[3]];
+    Some(())
+}
+
+fn store(p: &Reader, s: &mut State, key: usize, value: usize) -> Option<()> uses alloc {
+    let i = row(&mut s,key)?;
+    if value == usize::MAX || s.epoch == usize::MAX { return None; }
+    let stamp = if dynamic(&p,value,256) { s.epoch+1 } else { 0usize };
+    let prior = s.rows[i];
+    s.rows[i] = [prior[0],value+1,prior[2],stamp];
+    Some(())
+}
+
+fn read(p: &mut Reader, s: &State, k: Known, key: usize) -> Option<usize> uses alloc {
+    let i = match slot(&s,key) { Some(j) => j, None => { return deny_name(&mut p,b"missing binding ",key); }, };
+    let entry = s.rows[i];
+    if entry[3] != 0 && entry[3]-1 != s.epoch { return deny_name(&mut p,b"stale dynamic read ",key); }
+    if entry[1] == 0 { return deny_name(&mut p,b"missing binding ",key); }
+    let value = entry[1]-1;
+    if value == k.unset { return deny_name(&mut p,b"uninitialized read ",key); }
+    Some(value)
+}
+
+fn touch(s: &mut State) -> Option<()> {
+    if s.epoch == usize::MAX { return None; }
+    s.epoch += 1;
+    Some(())
+}
+
+fn has_type(p: &Reader, s: &State, key: usize, ty: &[u8]) -> bool uses alloc {
+    match typed(&s,key) {
+        Some(id) => {
+            match spelling(&p,id) { Some(text) => equal(&text,&ty), None => false, }
+        },
+        None => false,
+    }
+}
+
+// The seven request bits, in argument order.
+fn request(p: &mut Reader, s: &State, k: Known, key: &[u8]) -> Option<usize> uses alloc {
+    let fields = requests()?;
+    let dot = if p.c { concat(&key,b".z")? } else { concat(&key,b".")? };
+    let mut out = node0(&mut p,b"request")?;
+    let mut i = 0usize;
+    while i < fields.len()
+        decreases fields.len()-i
+    {
+        let end = find(&fields,b" ",i);
+        if end <= i || end > fields.len() { return None; }
+        let name = concat(&dot,&fields[i..end])?;
+        let id = word(&mut p,&name)?;
+        let value = read(&mut p,&s,k,id)?;
+        out = extended1(&mut p,out,value)?;
+        if end == fields.len() { break; }
+        i = end+1;
+    }
+    Some(out)
+}
+
+fn variable(p: &mut Reader, s: &State, k: Known, key: usize) -> Option<usize> uses alloc {
+    let grouped = has_type(&p,&s,key,b"struct:zInterruptReq");
+    if bound(&s,key) != None && !grouped { return read(&mut p,&s,k,key); }
+    let name = spelling(&p,key)?;
+    if equal(&name,b"UNIT") { return Some(k.unit); }
+    if equal(&name,b"minusOne") { return Some(k.minus); }
+    match constant(&name,p.c) { Some(n) => { return literal(&mut p,n as BigInt); }, None => (), }
+    match register(&name,p.c) { Some(r) => { return tagged_word(&mut p,b"reg",&r); }, None => (), }
+    if p.c && equal(&name,b"have_exception") { return Some(if s.pending { k.one } else { k.zero }); }
+    let current = equal(&name,b"currentException");
+    let tag = equal(&name,b"exceptionTag");
+    if current || tag || equal(&name,b"exceptionPayload") {
+        if !s.exception { say(&mut p,b"exception value unavailable")?; }
+        if current { return Some(k.raised); }
+        if tag { return node0(&mut p,b"tag"); }
+        return node0(&mut p,b"payload");
+    }
+    if equal(&name,b"magicValue") { return Some(k.magic); }
+    if equal(&name,b"opcodePresent") { return tagged_word(&mut p,b"reg",b"present"); }
+    if equal(&name,b"z__emulator_termination_opcode.kind") { return node0(&mut p,b"option"); }
+    if equal(&name,b"Kind_zSomezIbzK") { return node0(&mut p,b"some"); }
+    if equal(&name,b"UINT64_MAX") || equal(&name,b"throw_location") { return node0(&mut p,&name); }
+    let dot = find(&name,b".",0);
+    if dot < name.len() {
+        if find(&name,b".",dot+1) < name.len() { unpacked(&mut p,3,2)?; }
+        let first = equal(&name[dot..name.len()],b".ztup0");
+        if first || equal(&name[dot..name.len()],b".ztup1") {
+            let stem = word(&mut p,&name[0..dot])?;
+            if bound(&s,stem) != None {
+                let pair = read(&mut p,&s,k,stem)?;
+                if !is(&p,pair,b"pair") { say(&mut p,b"tuple access")?; }
+                return part(&p,pair,if first { 1 } else { 2 });
+            }
+        }
+    }
+    if grouped || equal(&name,b"interrupt_req") { return request(&mut p,&s,k,&name); }
+    deny_name(&mut p,b"unbound name ",key)
+}
+
+fn unpacked(p: &mut Reader, found: usize, wanted: usize) -> Option<()> uses alloc {
+    if found == wanted { return Some(()); }
+    let mut out = std::byte_writer::writer();
+    if found > wanted {
+        std::byte_writer::put(&mut out,b"too many values to unpack (expected ");
+        std::byte_writer::number(&mut out,wanted as u64);
+    } else {
+        std::byte_writer::put(&mut out,b"not enough values to unpack (expected ");
+        std::byte_writer::number(&mut out,wanted as u64);
+        std::byte_writer::put(&mut out,b", got ");
+        std::byte_writer::number(&mut out,found as u64);
+    }
+    std::byte_writer::put(&mut out,b")");
+    let text = std::byte_writer::finish(out)?;
+    say(&mut p,&text)
+}
+
+fn unknown_primitive(p: &mut Reader, name: &[u8], args: usize) -> Option<usize> uses alloc {
+    let key = word(&mut p,&name)?;
+    let pair = list2(&mut p,key,args)?;
+    deny(&mut p,b"unknown primitive ",pair)
+}
+
+fn bits_term(p: &Reader, id: usize, width: BigInt) -> bool uses alloc {
+    is(&p,id,b"bits") && part_number(&p,id,1) == Some(width)
+}
+
+fn primitive(p: &mut Reader, w: &Walk, name: &[u8], args: usize) -> Option<usize> uses alloc {
+    let k = w.known;
+    let n = length(&p.terms,args)?;
+    let only = if n == 1 { part(&p,args,0) } else { None };
+    if w.live && equal(&name,b"zPC_read") {
+        if !(p.c && equal(&w.name,b"__FetchInstr") && only == Some(k.unit)) { say(&mut p,b"PC getter use")?; }
+        return Some(k.pc);
+    }
+    let from = if p.c && starts_with(&name,b"z") { 1usize } else { 0usize };
+    if from > name.len() { return None; }
+    let plain = std::bytes::copy(&name[from..name.len()])?;
+    match predicate(&plain) {
+        Some(tag) => {
+            if only != Some(k.raised) { say(&mut p,b"wrong exception predicate")?; }
+            let left = node0(&mut p,b"tag")?;
+            let right = literal(&mut p,tag as BigInt)?;
+            return equality(&mut p,k,left,right);
+        },
+        None => (),
+    }
+    if (p.c && equal(&plain,b"not")) || (!p.c && equal(&plain,b"not_bool")) {
+        unpacked(&mut p,n,1)?;
+        let inner = part(&p,args,0)?;
+        return node1(&mut p,b"not",inner);
+    }
+    if equal(&plain,b"IsZero") {
+        unpacked(&mut p,n,1)?;
+        let mut a = part(&p,args,0)?;
+        if p.c {
+            if !bits_term(&p,a,32) { say(&mut p,b"IsZero width")?; }
+            a = part(&p,a,2)?;
+        }
+        return equality(&mut p,k,a,k.zero);
+    }
+    if (p.c && equal(&plain,b"_update_EDSCR_Type_PipeAdv")) || (!p.c && equal(&plain,b"withPipe")) {
+        unpacked(&mut p,n,2)?;
+        if part(&p,args,1) != Some(k.one) { say(&mut p,b"unexpected pipe flag")?; }
+        let inner2 = part(&p,args,0)?;
+        return node1(&mut p,b"pipe",inner2);
+    }
+    if !p.c {
+        if equal(&plain,b"PC_read") {
+            if n != 0 { say(&mut p,b"PC getter")?; }
+            return Some(k.pc);
+        }
+        if equal(&plain,b"UInt") {
+            unpacked(&mut p,n,1)?;
+            return part(&p,args,0);
+        }
+        if equal(&plain,b"Zeros") {
+            let width = match only { Some(id) => literal_value(&p,id), None => None, };
+            if !(width == Some(16) || width == Some(4)) { say(&mut p,b"zero width")?; }
+            return Some(k.zero);
+        }
+        // The closed A64 arm is also reduced from the extracted body in Lean.
+        if equal(&plain,b"__DefaultCond") && only == Some(k.zero) { return literal(&mut p,14); }
+        return unknown_primitive(&mut p,&name,args);
+    }
+    let signed = equal(&name,b"INT64_C");
+    if signed || equal(&name,b"UINT64_C") {
+        unpacked(&mut p,n,1)?;
+        let a = part(&p,args,0)?;
+        if !(is(&p,a,b"lit") || (signed && a == k.minus)) { say(&mut p,b"integer literal")?; }
+        return Some(a);
+    }
+    if equal(&name,b"eq_zBranchType") || equal(&name,b"eq_z__InstrEnc") {
+        if n != 2 { return refuse(&mut p,b"enumeration comparison arguments"); }
+        let x = part(&p,args,0)?;
+        let y = part(&p,args,1)?;
+        return equality(&mut p,k,x,y);
+    }
+    if equal(&name,b"safe_rshift") {
+        unpacked(&mut p,n,2)?;
+        if !is(&p,part(&p,args,0)?,b"UINT64_MAX") { say(&mut p,b"slice mask")?; }
+        let id2 = part(&p,args,1)?;
+        let shift = constant_value(&mut p,id2)?;
+        let width = std::json_pool::integer(&mut p.terms,64-shift)?;
+        return node1(&mut p,b"mask",width);
+    }
+    if equal(&name,b"CONVERT_OF:fbits:lbits") {
+        unpacked(&mut p,n,2)?;
+        let a = part(&p,args,0)?;
+        if part(&p,args,1) != Some(k.one) { say(&mut p,b"bit order")?; }
+        if is(&p,a,b"bits") { return part(&p,a,2); }
+        if a != k.magic { say(&mut p,b"bit conversion")?; }
+        return Some(a);
+    }
+    if equal(&name,b"CONVERT_OF:mach_int:sail_int") {
+        unpacked(&mut p,n,1)?;
+        let a = part(&p,args,0)?;
+        if !sliced(&p,a,5,11) { say(&mut p,b"unexpected narrowing")?; }
+        return Some(a);
+    }
+    if equal(&name,b"zundefined___InstrEnc") {
+        if only != Some(k.unit) { say(&mut p,b"undefined encoding")?; }
+        return Some(k.zero);
+    }
+    unknown_primitive(&mut p,&name,args)
+}
+
+// Evaluate a pure expression. Calls to wrappers and externals are not
+// pure and are refused here as unknown.
+fn pure(p: &mut Reader, w: &Walk, s: &State, x: usize, depth: usize) -> Option<usize>
+    uses alloc decreases depth
+{
+    if depth == 0 { return refuse(&mut p,b"nested expression limit"); }
+    let k = w.known;
+    let tag = tag_of(&p,x)?;
+    if equal(&tag,b"var") { let key = part(&p,x,1)?; return variable(&mut p,&s,k,key); }
+    if equal(&tag,b"lit") {
+        let text = part_text(&p,x,1)?;
+        match std::integer_literal::unsigned(&text) {
+            Some(n) => { return literal(&mut p,n); },
+            None => {
+                let head = concat(b"invalid literal for int() with base 0: '",&text)?;
+                let reason = concat(&head,b"'")?;
+                return refuse(&mut p,&reason);
+            },
+        }
+    }
+    if equal(&tag,b"ref") || equal(&tag,b"string") { return Some(x); }
+    if equal(&tag,b"call") {
+        let given = part(&p,x,2)?;
+        let count = length(&p.terms,given)?;
+        let mut args = list0(&mut p)?;
+        for i in 0usize..count {
+            let item = part(&p,given,i)?;
+            let value = pure(&mut p,&w,&s,item,depth-1)?;
+            args = extended1(&mut p,args,value)?;
+        }
+        let name = part_text(&p,x,1)?;
+        return primitive(&mut p,&w,&name,args);
+    }
+    if equal(&tag,b"not") {
+        let x2 = part(&p,x,1)?;
+        let a = pure(&mut p,&w,&s,x2,depth-1)?;
+        return node1(&mut p,b"not",a);
+    }
+    if equal(&tag,b"slice") {
+        let x3 = part(&p,x,2)?;
+        let first = pure(&mut p,&w,&s,x3,depth-1)?;
+        let hi = constant_value(&mut p,first)?;
+        let x4 = part(&p,x,3)?;
+        let second = pure(&mut p,&w,&s,x4,depth-1)?;
+        let lo = constant_value(&mut p,second)?;
+        if !(0 <= lo && lo <= hi && hi < 64) { say(&mut p,b"slice bounds")?; }
+        let x5 = part(&p,x,1)?;
+        let value = pure(&mut p,&w,&s,x5,depth-1)?;
+        return cut(&mut p,value,hi-lo+1,lo);
+    }
+    let n = length(&p.terms,x)?;
+    if equal(&tag,b"set") || equal(&tag,b"block") || n < 2 { return deny(&mut p,b"unsupported expression ",x); }
+    let x6 = part(&p,x,1)?;
+    let a = pure(&mut p,&w,&s,x6,depth-1)?;
+    if n < 3 { unpacked(&mut p,n-1,2)?; }
+    let x7 = part(&p,x,2)?;
+    let b = pure(&mut p,&w,&s,x7,depth-1)?;
+    if n > 3 {
+        let x8 = part(&p,x,3)?;
+        pure(&mut p,&w,&s,x8,depth-1)?;
+        unpacked(&mut p,n-1,2)?;
+    }
+    if equal(&tag,b"pair") { return node2(&mut p,b"pair",a,b); }
+    let different = equal(&tag,b"!=");
+    if different || equal(&tag,b"==") {
+        let mut value = 0usize;
+        if is(&p,a,b"option") && is(&p,b,b"some") { value = tagged_word(&mut p,b"reg",b"present")?; }
+        else {
+            if !(is_value(&p,a) && is_value(&p,b)) { say(&mut p,b"unsupported equality")?; }
+            value = equality(&mut p,k,a,b)?;
+        }
+        if different { return node1(&mut p,b"not",value); }
+        return Some(value);
+    }
+    if equal(&tag,b"<") { return node2(&mut p,b"lt",a,b); }
+    if equal(&tag,b"-") {
+        let left = constant_value(&mut p,a)?;
+        let right = constant_value(&mut p,b)?;
+        return literal(&mut p,left-right);
+    }
+    if !p.c {
+        if equal(&tag,b"+") { return second_half(&mut p,a,b); }
+        if equal(&tag,b"|") { return node2(&mut p,b"or",a,b); }
+        if equal(&tag,b"&") { return node2(&mut p,b"and",a,b); }
+    }
+    if equal(&tag,b"@") { return node2(&mut p,b"cat",a,b); }
+    if p.c {
+        if equal(&tag,b"<<") {
+            if literal_value(&p,b) != Some(16) { say(&mut p,b"C concat width")?; }
+            return node1(&mut p,b"shift",a);
+        }
+        if equal(&tag,b"|") {
+            if !is(&p,a,b"shift") { say(&mut p,b"C concatenation")?; }
+            let left2 = part(&p,a,1)?;
+            return node2(&mut p,b"cat",left2,b);
+        }
+        if equal(&tag,b">>") {
+            let shift = constant_value(&mut p,b)?;
+            let id = std::json_pool::integer(&mut p.terms,shift)?;
+            return node2(&mut p,b"right",a,id);
+        }
+        if equal(&tag,b"&") {
+            if !(is(&p,a,b"mask") && is(&p,b,b"right")) { say(&mut p,b"masked slice")?; }
+            let width = part_number(&p,a,1)?;
+            let shift = part_number(&p,b,2)?;
+            if !(0 < width && width <= 64 && 0 <= shift && shift < 64) { say(&mut p,b"invalid C slice")?; }
+            let value2 = part(&p,b,1)?;
+            return cut(&mut p,value2,width,shift);
+        }
+    }
+    deny(&mut p,b"unsupported expression ",x)
+}
+
+fn pure_list(p: &mut Reader, w: &Walk, s: &State, xs: usize) -> Option<usize> uses alloc {
+    let n = length(&p.terms,xs)?;
+    let mut out = list0(&mut p)?;
+    for i in 0usize..n {
+        let item = part(&p,xs,i)?;
+        let value = pure(&mut p,&w,&s,item,400)?;
+        out = extended1(&mut p,out,value)?;
+    }
+    Some(out)
+}
+
+fn finished(tree: usize) -> Option<Next> uses alloc {
+    Some(Next::Done(tree))
+}
+
+fn nothing() -> Goal {
+    Goal { kind: DISCARD, stage: DIRECT, first: 0, second: 0, next: 0, other: 0, thrown: 0, left: 0, right: 0 }
+}
+
+fn running(s: State, at: usize, prefix: Option<usize>) -> Task uses alloc {
+    Task::Run(s,at,prefix)
+}
+
+fn proceed(s: State, at: usize) -> Option<Next> uses alloc {
+    Some(Next::Go(running(s,at,None)))
+}
+
+fn receiving(s: State, goal: Goal, value: usize) -> Task uses alloc {
+    Task::Give(s,goal,value)
+}
+
+fn wait(w: &mut Walk, kind: u8, prefix: usize, first: usize) -> Option<()> uses alloc {
+    let f = Frame { kind: kind, prefix: prefix, first: first };
+    let at = w.height;
+    if at < w.frames.len() { w.frames[at] = f; }
+    else {
+        let room = vec_try_reserve(&mut w.frames,1);
+        if !room || at != w.frames.len() { return None; }
+        vec_push(&mut w.frames,f);
+    }
+    if at == usize::MAX { return None; }
+    w.height = at+1;
+    Some(())
+}
+
+fn parked(task: Task) -> Parked {
+    match task {
+        Task::Run(s,at,prefix) => Parked { state: s, resume: false, at: at, goal: nothing(), value: 0, prefix: prefix },
+        Task::Give(s,goal,value) => Parked { state: s, resume: true, at: 0, goal: goal, value: value, prefix: None },
+    }
+}
+
+fn later(w: &mut Walk, task: Task) -> Option<()> uses alloc {
+    let entry = parked(task);
+    let at = w.held;
+    if at < w.waiting.len() { w.waiting[at] = entry; }
+    else {
+        let room = vec_try_reserve(&mut w.waiting,1);
+        if !room || at != w.waiting.len() { return None; }
+        vec_push(&mut w.waiting,entry);
+    }
+    if at == usize::MAX { return None; }
+    w.held = at+1;
+    Some(())
+}
+
+// The recorded refusal writes the arguments after an output pointer as a
+// list and all others as a tuple.
+fn bad_arguments(p: &mut Reader, name: &[u8], args: usize, listed: bool) -> Option<()> uses alloc {
+    let key = word(&mut p,&name)?;
+    let quoted = terms::shown(&p,key)?;
+    let text = terms::shown(&p,args)?;
+    let n = length(&p.terms,args)?;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"bad arguments (");
+    std::byte_writer::put(&mut out,&quoted);
+    std::byte_writer::put(&mut out,b", ");
+    if listed {
+        let tail = if n == 1 { 2usize } else { 1usize };
+        if text.len() < 1+tail { return None; }
+        std::byte_writer::put(&mut out,b"[");
+        std::byte_writer::put(&mut out,&text[1..text.len()-tail]);
+        std::byte_writer::put(&mut out,b"]");
+    } else { std::byte_writer::put(&mut out,&text); }
+    std::byte_writer::put(&mut out,b")");
+    let message = std::byte_writer::finish(out)?;
+    say(&mut p,&message)
+}
+
+fn rest_of(p: &mut Reader, args: usize, from: usize) -> Option<usize> uses alloc {
+    let n = length(&p.terms,args)?;
+    let mut out = list0(&mut p)?;
+    if from > n { return Some(out); }
+    for i in from..n {
+        let item = part(&p,args,i)?;
+        out = extended1(&mut p,out,item)?;
+    }
+    Some(out)
+}
+
+fn invoke(p: &mut Reader, w: &mut Walk, s: State, name: &[u8], given: usize, goal: Goal) -> Option<Next> uses alloc {
+    let k = w.known;
+    let kinds = signature(&name)?;
+    if kinds.len() < 2 { return None; }
+    let void = p.c && equal(&kinds[0],b"void");
+    let unit = equal(&kinds[0],b"unit");
+    let fetch = equal(&name,b"__FetchInstr");
+    let mut args = given;
+    let mut output = 0usize;
+    if void {
+        if length(&p.terms,args)? == 0 {
+            say(&mut p,b"not enough values to unpack (expected at least 1, got 0)")?;
+        }
+        let pointer = part(&p,args,0)?;
+        if !(is(&p,pointer,b"ref") && equal(&kinds[1],b"lbits*")) { say(&mut p,b"missing lbits output")?; }
+        output = part(&p,pointer,1)?;
+        if !has_type(&p,&s,output,b"lbits") { say_name(&mut p,b"unprepared result ",output)?; }
+        args = rest_of(&mut p,args,1)?;
+    }
+    if p.c && kinds.len() == 2 && equal(&kinds[1],b"unit") {
+        let expected = list1(&mut p,k.unit)?;
+        if args != expected { say_for(&mut p,b"expected unit ",&name)?; }
+        args = list0(&mut p)?;
+    }
+    let mut arity = 0usize;
+    for i in 1usize..kinds.len() {
+        if i < kinds.len() && !equal(&kinds[i],b"unit") && !equal(&kinds[i],b"lbits*") && arity < i { arity += 1; }
+    }
+    if length(&p.terms,args)? != arity { say_for(&mut p,b"arity ",&name)?; }
+    if equal(&name,b"TakePendingInterrupts") {
+        let req = part(&p,args,0)?;
+        if !(is(&p,req,b"request") && length(&p.terms,req) == Some(8)) { say(&mut p,b"interrupt request")?; }
+        args = rest_of(&mut p,req,1)?;
+    }
+    let n = length(&p.terms,args)?;
+    for i in 0usize..n {
+        if !is_value(&p,part(&p,args,i)?) { bad_arguments(&mut p,&name,args,void)?; }
+    }
+    let index = std::json_pool::integer(&mut p.terms,s.count as BigInt)?;
+    let none = std::json_pool::integer(&mut p.terms,0)?;
+    let mut value = node2(&mut p,b"answer",index,none)?;
+    if s.count == usize::MAX || s.epoch == usize::MAX { return None; }
+    let mut normal = fork(&s)?;
+    normal.count = s.count+1;
+    normal.epoch = s.epoch+1;
+    if unit { value = k.unit; }
+    if fetch {
+        let next = std::json_pool::integer(&mut p.terms,1)?;
+        let second = node2(&mut p,b"answer",index,next)?;
+        value = node2(&mut p,b"pair",value,second)?;
+    }
+    if void {
+        let direct = equal(&name,b"ThisInstrAddr");
+        let measure = part(&p,args,if direct { 0 } else { 1 })?;
+        let count = constant_value(&mut p,measure)?;
+        let size = if direct { count } else { count*8 };
+        if !(size == 16 || size == 32 || size == 64) { say(&mut p,b"read width")?; }
+        let width = std::json_pool::integer(&mut p.terms,size)?;
+        let bits = node2(&mut p,b"bits",width,value)?;
+        store(&p,&mut normal,output,bits)?;
+        value = k.unit;
+    }
+    let key = word(&mut p,&name)?;
+    let prefix = node2(&mut p,b"call",key,args)?;
+    if unconditional(&name) {
+        wait(&mut w,TOTAL,prefix,0)?;
+        return Some(Next::Go(receiving(normal,goal,value)));
+    }
+    // A throwing C call assigns the dummy return value of its signature
+    // first. No register result of a failed source call is visible.
+    let mut error = s;
+    error.epoch += 1;
+    error.exception = true;
+    error.pending = p.c;
+    if p.c {
+        let mut dummy = if unit || void { k.unit } else { k.unset };
+        if fetch { dummy = failed_fetch(&mut p,k)?; }
+        later(&mut w,receiving(error,goal,dummy))?;
+    } else { later(&mut w,running(error,goal.thrown,None))?; }
+    wait(&mut w,LEFT,prefix,0)?;
+    Some(Next::Go(receiving(normal,goal,value)))
+}
+
+fn failed_fetch(p: &mut Reader, k: Known) -> Option<usize> uses alloc {
+    let dead = literal(&mut p,3735929054)?;
+    node2(&mut p,b"pair",k.one,dead)
+}
+
+fn staged(goal: Goal, stage: u8, left: usize, right: usize) -> Goal {
+    Goal { kind: goal.kind, stage: stage, first: goal.first, second: goal.second, next: goal.next,
+           other: goal.other, thrown: goal.thrown, left: left, right: right }
+}
+
+fn written(p: &mut Reader, w: &mut Walk, name: &[u8], value: usize) -> Option<()> uses alloc {
+    let key = word(&mut p,&name)?;
+    let prefix = node2(&mut p,b"write",key,value)?;
+    wait(&mut w,ONE,prefix,0)
+}
+
+fn advanced(p: &mut Reader, w: &mut Walk, how: &[u8]) -> Option<()> uses alloc {
+    let flag = std::json_pool::load(&mut p.terms,&how)?;
+    let prefix = node1(&mut p,b"advance",flag)?;
+    wait(&mut w,ONE,prefix,0)
+}
+
+fn marked(p: &mut Reader, w: &mut Walk, tag: &[u8]) -> Option<()> uses alloc {
+    let prefix = node0(&mut p,&tag)?;
+    wait(&mut w,ONE,prefix,0)
+}
+
+fn add_divisor(w: &mut Walk, n: usize) -> Option<()> uses alloc {
+    for i in 0usize..w.divisors.len() {
+        if w.divisors[i] == n { return Some(()); }
+    }
+    let room = vec_try_reserve(&mut w.divisors,1);
+    if !room { return None; }
+    vec_push(&mut w.divisors,n);
+    Some(())
+}
+
+fn assign(p: &mut Reader, w: &mut Walk, state: State, key: usize, v: usize, at: usize) -> Option<Next> uses alloc {
+    let mut s = state;
+    let k = w.known;
+    let name = spelling(&p,key)?;
+    if w.live && equal(&name,b"z_PC") {
+        let step = if is(&p,v,b"advanceC") { part(&p,v,1)? } else { v };
+        if !(p.c && equal(&w.name,b"__InstructionExecute") && is(&p,v,b"advanceC") && is(&p,step,b"liveStep") && part(&p,v,2) == Some(k.pc)) { say(&mut p,b"live PC assignment")?; }
+        let divisor = part(&p,step,2)?;
+        let count = part(&p,divisor,1)?;
+        add_divisor(&mut w,index(&p,count)?)?;
+        touch(&mut s)?;
+        let how = node1(&mut p,b"runtime",count)?;
+        let prefix = node1(&mut p,b"advance",how)?;
+        wait(&mut w,ONE,prefix,0)?;
+        return proceed(s,at);
+    }
+    match register(&name,p.c) {
+        Some(reg) => {
+            touch(&mut s)?;
+            if equal(&reg,b"pc") {
+                if !(p.c && is(&p,v,b"advanceC")) { say(&mut p,b"PC advance")?; }
+                let step = part(&p,v,1)?;
+                if literal_value(&p,step) == Some(2) {
+                    let sum = node2(&mut p,b"add64",k.pc,step)?;
+                    written(&mut p,&mut w,&reg,sum)?;
+                } else { advanced(&mut p,&mut w,b"true")?; }
+                return proceed(s,at);
+            }
+            if equal(&reg,b"advanceIT") && is(&p,v,b"and") {
+                let test = part(&p,v,1)?;
+                let other = fork(&s)?;
+                let word_id = word(&mut p,&reg)?;
+                let cleared = node2(&mut p,b"write",word_id,k.zero)?;
+                wait(&mut w,LEFT_TEST,test,0)?;
+                later(&mut w,running(s,at,Some(cleared)))?;
+                let value = part(&p,v,2)?;
+                written(&mut p,&mut w,&reg,value)?;
+                return proceed(other,at);
+            }
+            if !is_value(&p,v) { say(&mut p,b"register value")?; }
+            written(&mut p,&mut w,&reg,v)?;
+            return proceed(s,at);
+        },
+        None => (),
+    }
+    if !p.c && equal(&name,b"SEE") {
+        if v != k.minus { say(&mut p,b"source SEE")?; }
+        touch(&mut s)?;
+        marked(&mut p,&mut w,b"reset")?;
+        return proceed(s,at);
+    }
+    let dot = find(&name,b".",0);
+    if p.c && equal(&name,b"have_exception") {
+        if !(s.exception && (v == k.one || v == k.zero)) { say(&mut p,b"invalid exception flag")?; }
+        s.pending = v == k.one;
+    } else if p.c && dot < name.len() {
+        if find(&name,b".",dot+1) < name.len() { unpacked(&mut p,3,2)?; }
+        let stem = word(&mut p,&name[0..dot])?;
+        let first = equal(&name[dot..name.len()],b".ztup0");
+        if first || equal(&name[dot..name.len()],b".ztup1") {
+            if !has_type(&p,&s,stem,b"struct:ztuple_z8z5enumz0zz__InstrEnczCz0z5bv32z9") { say(&mut p,b"result pair")?; }
+            let pair = bound(&s,stem)?;
+            let mut value = 0usize;
+            if first {
+                if pair != k.unset { say(&mut p,b"tuple order")?; }
+                value = node2(&mut p,b"pair",v,k.unset)?;
+            } else {
+                if !is(&p,pair,b"pair") { say(&mut p,b"tuple order")?; }
+                let left = part(&p,pair,1)?;
+                value = node2(&mut p,b"pair",left,v)?;
+            }
+            store(&p,&mut s,stem,value)?;
+        } else {
+            let fields = requests()?;
+            let field = name.len()-dot > 2 && name[dot+1] == 122 && member(&fields,&name[dot+2..name.len()]);
+            if !(has_type(&p,&s,stem,b"struct:zInterruptReq") && field) { say_for(&mut p,b"C field ",&name)?; }
+            store(&p,&mut s,key,v)?;
+        }
+    } else {
+        if p.c {
+            if typed(&s,key) == None { say_for(&mut p,b"undeclared binding ",&name)?; }
+            if has_type(&p,&s,key,b"unit") {
+                if !(v == k.unit || v == k.zero) { say_for(&mut p,b"nonunit write ",&name)?; }
+            }
+        }
+        store(&p,&mut s,key,v)?;
+    }
+    proceed(s,at)
+}
+
+fn select(p: &mut Reader, w: &mut Walk, s: State, value: usize, yes: usize, no: usize) -> Option<Next> uses alloc {
+    let k = w.known;
+    if value == k.one { return proceed(s,yes); }
+    if value == k.zero { return proceed(s,no); }
+    if is(&p,value,b"not") {
+        let inner = part(&p,value,1)?;
+        if inner == k.one { return proceed(s,no); }
+        if inner == k.zero { return proceed(s,yes); }
+    }
+    let first = fork(&s)?;
+    wait(&mut w,LEFT_TEST,value,0)?;
+    later(&mut w,running(s,no,None))?;
+    proceed(first,yes)
+}
+
+// Give a value to its continuation.
+fn receive(p: &mut Reader, w: &mut Walk, state: State, goal: Goal, given: usize) -> Option<Next> uses alloc {
+    let mut s = state;
+    let k = w.known;
+    let mut value = given;
+    if goal.stage == UPDATE {
+        let piped = node1(&mut p,b"pipe",value)?;
+        let args = list1(&mut p,piped)?;
+        return invoke(&mut p,&mut w,s,b"EDSCR_write",args,staged(goal,DIRECT,0,0));
+    }
+    if goal.stage == DETAILS {
+        let a = pure(&mut p,&w,&s,goal.left,400)?;
+        let b = pure(&mut p,&w,&s,goal.right,400)?;
+        let args = list3(&mut p,a,b,value)?;
+        return invoke(&mut p,&mut w,s,b"__SetThisInstrDetails",args,staged(goal,DIRECT,0,0));
+    }
+    if goal.stage == NEGATE { value = node1(&mut p,b"not",value)?; }
+    if goal.kind == SELECT { return select(&mut p,&mut w,s,value,goal.next,goal.other); }
+    if goal.kind == ASSIGN { return assign(&mut p,&mut w,s,goal.first,value,goal.next); }
+    if goal.kind == RECEIVE {
+        if !is(&p,value,b"pair") { say(&mut p,b"fetch result")?; }
+        store(&p,&mut s,goal.first,part(&p,value,1)?)?;
+        store(&p,&mut s,goal.second,part(&p,value,2)?)?;
+        return proceed(s,goal.next);
+    }
+    if !(value == k.zero || value == k.unit) { say(&mut p,b"discarding value")?; }
+    proceed(s,goal.next)
+}
+
+fn scratch(name: &[u8], head: &[u8]) -> bool {
+    if !starts_with(&name,&head) || name.len() <= head.len() { return false; }
+    for i in head.len()..name.len() {
+        if i >= name.len() || name[i] < 48 || name[i] > 57 { return false; }
+    }
+    true
+}
+
+// The two calls that give the step its live width.
+fn live_call(p: &mut Reader, w: &mut Walk, state: State, name: &[u8], args: usize, goal: Goal) -> Option<Next> uses alloc {
+    let mut s = state;
+    let k = w.known;
+    if !(p.c && equal(&w.name,b"__InstructionExecute")) { say(&mut p,b"width call position")?; }
+    if length(&p.terms,args)? == 0 {
+        say(&mut p,b"not enough values to unpack (expected at least 1, got 0)")?;
+    }
+    let pointer = part(&p,args,0)?;
+    let key = part(&p,pointer,1)?;
+    if !(is(&p,pointer,b"ref") && has_type(&p,&s,key,b"sail_int") && bound(&s,key) == Some(k.unset)) { say(&mut p,b"integer output scratch")?; }
+    let n = length(&p.terms,args)?;
+    let enc = tagged_word(&mut p,b"reg",b"enc")?;
+    let width = node1(&mut p,b"liveWidth",enc)?;
+    let mut value = width;
+    if equal(&name,b"zThisInstrLength") {
+        if !(n == 2 && part(&p,args,1) == Some(k.unit)) { say(&mut p,b"width call arguments")?; }
+    } else {
+        if n == 0 { return None; }
+        unpacked(&mut p,n-1,2)?;
+        let divisor = part(&p,args,2)?;
+        if !(part(&p,args,1) == Some(width) && is(&p,divisor,b"lit")) { say(&mut p,b"width division operands")?; }
+        value = node2(&mut p,b"liveStep",width,divisor)?;
+    }
+    // The mutable read stays in the value, so a read across a call or a
+    // write is refused as stale.
+    store(&p,&mut s,key,value)?;
+    receive(&mut p,&mut w,s,goal,k.unit)
+}
+
+// A build without constant folding clears its bit vectors by a call.
+fn cleared(p: &mut Reader, w: &mut Walk, state: State, args: usize, goal: Goal) -> Option<Next> uses alloc {
+    let mut s = state;
+    let k = w.known;
+    let count = length(&p.terms,args)?;
+    unpacked(&mut p,count,2)?;
+    let pointer = part(&p,args,0)?;
+    let width = part(&p,args,1)?;
+    let key = part(&p,pointer,1)?;
+    let n = literal_value(&p,width);
+    if !(is(&p,pointer,b"ref") && has_type(&p,&s,key,b"lbits") && bound(&s,key) == Some(k.unset)
+        && (n == Some(4) || n == Some(16) || n == Some(32))) { say(&mut p,b"zero bits constructor")?; }
+    let size = part(&p,width,1)?;
+    let bits = node2(&mut p,b"bits",size,k.zero)?;
+    store(&p,&mut s,key,bits)?;
+    receive(&mut p,&mut w,s,goal,k.unit)
+}
+
+fn bind(p: &mut Reader, w: &mut Walk, s: State, x: usize, goal: Goal) -> Option<Next> uses alloc {
+    let k = w.known;
+    if !is(&p,x,b"call") {
+        let value = pure(&mut p,&w,&s,x,400)?;
+        return receive(&mut p,&mut w,s,goal,value);
+    }
+    let raw = part_text(&p,x,1)?;
+    let given = part(&p,x,2)?;
+    if w.live && (equal(&raw,b"zThisInstrLength") || equal(&raw,b"zfdiv_int")) {
+        if !p.c || !equal(&w.name,b"__InstructionExecute") { say(&mut p,b"width call position")?; }
+        let args = pure_list(&mut p,&w,&s,given)?;
+        return live_call(&mut p,&mut w,s,&raw,args,goal);
+    }
+    if w.zeros && (equal(&raw,b"UNDEFINED:lbits") || equal(&raw,b"zZeros")) {
+        let args = pure_list(&mut p,&w,&s,given)?;
+        return cleared(&mut p,&mut w,s,args,goal);
+    }
+    if !p.c {
+        let empty = list0(&mut p)?;
+        if equal(&raw,b"not_bool") && length(&p.terms,given) == Some(1) {
+            let inner = part(&p,given,0)?;
+            let key = word(&mut p,b"AArch64_ExecutingERETInstr")?;
+            let returning = node2(&mut p,b"call",key,empty)?;
+            if inner == returning {
+                return invoke(&mut p,&mut w,s,b"AArch64_ExecutingERETInstr",empty,staged(goal,NEGATE,0,0));
+            }
+        }
+        if equal(&raw,b"EDSCR_write") {
+            let found = length(&p.terms,given)?;
+            unpacked(&mut p,found,1)?;
+            let reading = word(&mut p,b"EDSCR_read")?;
+            let prior = node2(&mut p,b"call",reading,empty)?;
+            let digit = word(&mut p,b"1")?;
+            let bit = node1(&mut p,b"lit",digit)?;
+            let pair = list2(&mut p,prior,bit)?;
+            let setter = word(&mut p,b"withPipe")?;
+            let wanted = node2(&mut p,b"call",setter,pair)?;
+            if part(&p,given,0) != Some(wanted) { say(&mut p,b"EDSCR update")?; }
+            return invoke(&mut p,&mut w,s,b"EDSCR_read",empty,staged(goal,UPDATE,0,0));
+        }
+        if equal(&raw,b"__SetThisInstrDetails") {
+            let found2 = length(&p.terms,given)?;
+            unpacked(&mut p,found2,3)?;
+            let c = part(&p,given,2)?;
+            let named = called(&p,c,b"__DefaultCond");
+            if !named { say(&mut p,b"default condition")?; }
+            let inner = part(&p,c,2)?;
+            let found3 = length(&p.terms,inner)?;
+            unpacked(&mut p,found3,1)?;
+            let x2 = part(&p,inner,0)?;
+            let cond = pure(&mut p,&w,&s,x2,400)?;
+            if cond != k.zero {
+                let args = list1(&mut p,cond)?;
+                let goal2 = staged(goal,DETAILS,part(&p,given,0)?,part(&p,given,1)?);
+                return invoke(&mut p,&mut w,s,b"__DefaultCond",args,goal2);
+            }
+        }
+    }
+    let args = pure_list(&mut p,&w,&s,given)?;
+    let prefixed = p.c && starts_with(&raw,b"z");
+    let from = if prefixed { 1usize } else { 0usize };
+    if from > raw.len() { return None; }
+    let known = match signature(&raw[from..raw.len()]) { Some(_) => true, None => false, };
+    if known {
+        if !(!p.c || prefixed) { say(&mut p,b"unbound C callee")?; }
+        let name = std::bytes::copy(&raw[from..raw.len()])?;
+        return invoke(&mut p,&mut w,s,&name,args,goal);
+    }
+    if p.c && starts_with(&raw,b"sail_match_failure") {
+        let here = word(&mut p,b"\"__CheckForEmulatorTermination\"")?;
+        let subject = node1(&mut p,b"string",here)?;
+        let wanted = list1(&mut p,subject)?;
+        if !(equal(&raw,b"sail_match_failure") && equal(&w.name,b"__CheckForEmulatorTermination") && args == wanted && s.printed) { say(&mut p,b"unexpected match failure")?; }
+        let tree = node0(&mut p,b"stop")?;
+        return finished(tree);
+    }
+    let value = primitive(&mut p,&w,&raw,args)?;
+    receive(&mut p,&mut w,s,goal,value)
+}
+
+fn told(text: &Option<Vec<u8>>, wanted: &[u8]) -> bool {
+    match text { Some(t) => equal(&t,&wanted), None => false, }
+}
+
+fn spells(p: &Reader, id: usize, wanted: &[u8]) -> bool uses alloc {
+    match spelling(&p,id) { Some(t) => equal(&t,&wanted), None => false, }
+}
+
+fn called(p: &Reader, x: usize, name: &[u8]) -> bool uses alloc {
+    if !is(&p,x,b"call") { return false; }
+    match part_text(&p,x,1) { Some(t) => equal(&t,&name), None => false, }
+}
+
+fn after(text: &[u8], mark: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let from = find(&text,&mark,0);
+    if from >= text.len() || from+1 > text.len() { return None; }
+    let end = find(&text,&mark,from+1);
+    if end < from+1 || end > text.len() { return None; }
+    std::bytes::copy(&text[from+1..end])
+}
+
+fn runtime(p: &mut Reader, w: &mut Walk, state: State, x: usize, at: usize) -> Option<Next> uses alloc {
+    let mut s = state;
+    let k = w.known;
+    let name = part_text(&p,x,1)?;
+    let xs = part(&p,x,2)?;
+    let args = pure_list(&mut p,&w,&s,xs)?;
+    let count = length(&p.terms,args)?;
+    if w.live && equal(&name,b"add_bits_int") {
+        unpacked(&mut p,count,3)?;
+        let n = part(&p,args,2)?;
+        if is(&p,n,b"liveStep") {
+            let pointer = part(&p,args,0)?;
+            let key = part(&p,pointer,1)?;
+            let size = std::json_pool::integer(&mut p.terms,64)?;
+            let pc = node2(&mut p,b"bits",size,k.pc)?;
+            if !(part(&p,args,1) == Some(pc) && is(&p,pointer,b"ref") && has_type(&p,&s,key,b"lbits") && bound(&s,key) == Some(k.unset)) { say(&mut p,b"live PC addition")?; }
+            let sum = node2(&mut p,b"advanceC",n,k.pc)?;
+            let bits = node2(&mut p,b"bits",size,sum)?;
+            store(&p,&mut s,key,bits)?;
+            return proceed(s,at);
+        }
+    }
+    let first = match part(&p,args,0) { Some(id) => id, None => { return absent(&mut p,b"runtime pointer ",&name); }, };
+    if equal(&name,b"COPY:sail_string") {
+        let place = node0(&mut p,b"throw_location")?;
+        let text = part(&p,args,1);
+        let string = match text { Some(id) => is(&p,id,b"string"), None => false, };
+        if !(s.pending && first == place && count == 2 && string) { say(&mut p,b"throw metadata")?; }
+        return proceed(s,at);
+    }
+    if !is(&p,first,b"ref") { say_for(&mut p,b"runtime pointer ",&name)?; }
+    let key = part(&p,first,1)?;
+    if count == 0 { return None; }
+    let n = count-1;
+    if starts_with(&name,b"RECREATE:") {
+        let ty = after(&name,b":")?;
+        let own = spelling(&p,key)?;
+        if !(n == 0 && (equal(&ty,b"lbits") || equal(&ty,b"sail_int")) && scratch(&own,b"zghz3")) { say(&mut p,b"scratch reset")?; }
+        let id = word(&mut p,&ty)?;
+        set_type(&mut s,key,id)?;
+        store(&p,&mut s,key,k.unset)?;
+        return proceed(s,at);
+    }
+    if starts_with(&name,b"CREATE:") || starts_with(&name,b"KILL:") {
+        let ty = after(&name,b":")?;
+        let held = (equal(&ty,b"zexception") && has_type(&p,&s,key,b"struct:zexception"))
+            || (equal(&ty,b"sail_string") && has_type(&p,&s,key,b"sail_string"));
+        if !(n == 0 && held) { say(&mut p,b"runtime object type")?; }
+        store(&p,&mut s,key,k.unset)?;
+        return proceed(s,at);
+    }
+    if equal(&name,b"CONVERT_OF:sail_int:mach_int") && spells(&p,key,b"zSEE") {
+        if !(n == 1 && part(&p,args,1) == Some(k.minus)) { say(&mut p,b"SEE initialization")?; }
+        touch(&mut s)?;
+        marked(&mut p,&mut w,b"reset")?;
+        return proceed(s,at);
+    }
+    if typed(&s,key) == None { say_name(&mut p,b"undeclared output ",key)?; }
+    let value = converted(&mut p,k,&s,&name,key,args,n)?;
+    store(&p,&mut s,key,value)?;
+    proceed(s,at)
+}
+
+fn absent(p: &mut Reader, reason: &[u8], name: &[u8]) -> Option<Next> uses alloc {
+    if !false { say_for(&mut p,&reason,&name)?; }
+    None
+}
+
+// The value that a runtime conversion stores in its first argument.
+fn converted(p: &mut Reader, k: Known, s: &State, name: &[u8], key: usize, args: usize, n: usize) -> Option<usize> uses alloc {
+    if equal(&name,b"COPY:zexception") {
+        if !(has_type(&p,&s,key,b"struct:zexception") && n == 1 && part(&p,args,1) == Some(k.raised)) { say(&mut p,b"caught exception")?; }
+        return Some(k.raised);
+    }
+    let lbits = has_type(&p,&s,key,b"lbits");
+    let integer = has_type(&p,&s,key,b"sail_int");
+    if equal(&name,b"CONVERT_OF:lbits:fbits") {
+        unpacked(&mut p,n,3)?;
+        let bits = part(&p,args,1)?;
+        if !(lbits && part(&p,args,3) == Some(k.one)) { say(&mut p,b"bit order")?; }
+        let id = part(&p,args,2)?;
+        let width = constant_value(&mut p,id)?;
+        if is(&p,bits,b"slice") { if part_number(&p,bits,1) != Some(width) { say(&mut p,b"slice conversion")?; } }
+        else {
+            let edesr = tagged_word(&mut p,b"reg",b"edesr")?;
+            if !((bits == k.pc && width == 64) || ((bits == k.magic || bits == edesr) && width == 32)) { say(&mut p,b"wrong bit width")?; }
+        }
+        let size = std::json_pool::integer(&mut p.terms,width)?;
+        return node2(&mut p,b"bits",size,bits);
+    }
+    if equal(&name,b"CONVERT_OF:sail_int:mach_int") {
+        unpacked(&mut p,n,1)?;
+        let value = part(&p,args,1)?;
+        if !(integer && is(&p,value,b"lit")) { say(&mut p,b"integer output")?; }
+        return Some(value);
+    }
+    if equal(&name,b"sail_unsigned") {
+        unpacked(&mut p,n,1)?;
+        let bits = part(&p,args,1)?;
+        if !(integer && (bits_term(&p,bits,5) || bits_term(&p,bits,64))) { say(&mut p,b"unsigned input")?; }
+        return part(&p,bits,2);
+    }
+    if equal(&name,b"add_bits_int") {
+        unpacked(&mut p,n,2)?;
+        let bits = part(&p,args,1)?;
+        let step = part(&p,args,2)?;
+        if !(lbits && is(&p,bits,b"bits")) { say(&mut p,b"addition ABI")?; }
+        let inner = part(&p,bits,2)?;
+        if bits_term(&p,bits,64) {
+            let amount = literal_value(&p,step);
+            if !(inner == k.pc && (amount == Some(2) || amount == Some(4))) { say(&mut p,b"fixed PC increment")?; }
+            let sum = node1(&mut p,b"advanceC",step)?;
+            let size = std::json_pool::integer(&mut p.terms,64)?;
+            return node2(&mut p,b"bits",size,sum);
+        }
+        if !bits_term(&p,bits,32) { say(&mut p,b"second half width")?; }
+        let sum = second_half(&mut p,inner,step)?;
+        let size = std::json_pool::integer(&mut p.terms,32)?;
+        return node2(&mut p,b"bits",size,sum);
+    }
+    if equal(&name,b"string_of_lbits") {
+        unpacked(&mut p,n,1)?;
+        let size = std::json_pool::integer(&mut p.terms,32)?;
+        let magic = node2(&mut p,b"bits",size,k.magic)?;
+        if part(&p,args,1) != Some(magic) { say(&mut p,b"termination opcode text")?; }
+        return node1(&mut p,b"formatted",k.magic);
+    }
+    if equal(&name,b"concat_str") {
+        unpacked(&mut p,n,2)?;
+        let left = part(&p,args,1)?;
+        let right = part(&p,args,2)?;
+        return node2(&mut p,b"concat",left,right);
+    }
+    if !false { say_for(&mut p,b"unexpected runtime function ",&name)?; }
+    None
+}
+
+fn print_shape(p: &mut Reader, lead: Option<Vec<u8>>, tail: Option<Vec<u8>>) -> Option<()> uses alloc {
+    if told(&lead,b"\"[Sail] Terminating emulation at opcode \"") && told(&tail,b"\"\\n\"") { return Some(()); }
+    say(&mut p,b"diagnostic format")
+}
+
+fn effectful(name: &[u8]) -> bool {
+    starts_with(&name,b"CREATE:") || starts_with(&name,b"RECREATE:") || starts_with(&name,b"KILL:")
+        || starts_with(&name,b"COPY:") || starts_with(&name,b"CONVERT_OF:") || starts_with(&name,b"sail_unsigned")
+        || starts_with(&name,b"add_bits_int") || starts_with(&name,b"string_of_lbits") || starts_with(&name,b"concat_str")
+}
+
+fn result_of(p: &mut Reader, w: &Walk, s: &State, value: usize) -> Option<Next> uses alloc {
+    let k = w.known;
+    let fetch = equal(&w.name,b"__FetchInstr");
+    if s.pending {
+        if !s.exception { say(&mut p,b"missing exception")?; }
+        if fetch {
+            let dummy = failed_fetch(&mut p,k)?;
+            if value != dummy { say(&mut p,b"fetch throw dummy")?; }
+        }
+        let tree = node0(&mut p,b"raise")?;
+        return finished(tree);
+    }
+    if w.kinds.len() == 0 { return None; }
+    if equal(&w.kinds[0],b"unit") {
+        if !(value == k.unit || value == k.zero) { say(&mut p,b"unit result")?; }
+        let tree = node2(&mut p,b"ret",k.zero,k.zero)?;
+        return finished(tree);
+    }
+    if fetch {
+        if !(is(&p,value,b"pair") && is_value(&p,part(&p,value,1)?) && is_value(&p,part(&p,value,2)?)) { say(&mut p,b"fetch tuple")?; }
+        let left = part(&p,value,1)?;
+        let right = part(&p,value,2)?;
+        let tree = node2(&mut p,b"ret",left,right)?;
+        return finished(tree);
+    }
+    if !is_value(&p,value) { say(&mut p,b"return value")?; }
+    let tree = node2(&mut p,b"ret",value,k.zero)?;
+    finished(tree)
+}
+
+fn assignment(p: &mut Reader, w: &mut Walk, state: State, op: usize, at: usize, thrown: usize) -> Option<Next> uses alloc {
+    let mut s = state;
+    let k = w.known;
+    let key = part(&p,op,1)?;
+    let x = part(&p,op,2)?;
+    let undefined = tagged_word(&mut p,b"var",b"undefined")?;
+    if !p.c && x == undefined {
+        let name = spelling(&p,key)?;
+        if equal(&name,b"interrupt_req") {
+            let fields = requests()?;
+            let mut i = 0usize;
+            while i < fields.len()
+                decreases fields.len()-i
+            {
+                let end = find(&fields,b" ",i);
+                if end <= i || end > fields.len() { return None; }
+                let full = concat(b"interrupt_req.",&fields[i..end])?;
+                let id = word(&mut p,&full)?;
+                store(&p,&mut s,id,k.zero)?;
+                if end == fields.len() { break; }
+                i = end+1;
+            }
+            return proceed(s,at);
+        }
+        if !member(b"interrupt_taken enc instr hw1 hw2 isT16 cond",&name) { say(&mut p,b"unknown undefined")?; }
+        return assign(&mut p,&mut w,s,key,k.zero,at);
+    }
+    if p.c && is(&p,x,b"var") && bound(&s,part(&p,x,1)?) == Some(k.unset) {
+        let from = part(&p,x,1)?;
+        if !(equal(&w.name,b"__InstructionExecute") && s.pending && has_type(&p,&s,from,b"unit") && has_type(&p,&s,key,b"unit")) { say_name(&mut p,b"uninitialized C read ",key)?; }
+        marked(&mut p,&mut w,b"discard")?;
+        return assign(&mut p,&mut w,s,key,k.unit,at);
+    }
+    if p.c && called(&p,x,b"print") {
+        let args = part(&p,x,2)?;
+        let found = length(&p.terms,args)?;
+        unpacked(&mut p,found,1)?;
+        let x2 = part(&p,args,0)?;
+        let text = pure(&mut p,&w,&s,x2,400)?;
+        let magic = node1(&mut p,b"formatted",k.magic)?;
+        let inner = if is(&p,text,b"concat") { part(&p,text,1)? } else { text };
+        if !(is(&p,text,b"concat") && is(&p,inner,b"concat") && part(&p,inner,2) == Some(magic)) { say(&mut p,b"termination message")?; }
+        let lead = part_text(&p,part(&p,inner,1)?,1);
+        let tail = part_text(&p,part(&p,text,2)?,1);
+        print_shape(&mut p,lead,tail)?;
+        s.printed = true;
+        return assign(&mut p,&mut w,s,key,k.unit,at);
+    }
+    let mut goal = nothing();
+    goal.kind = ASSIGN;
+    goal.first = key;
+    goal.next = at;
+    goal.thrown = thrown;
+    bind(&mut p,&mut w,s,x,goal)
+}
+
+// Run one instruction. C continues with the next row, and Sail names its
+// successors.
+fn execute(p: &mut Reader, w: &mut Walk, state: State, i: usize) -> Option<Next> uses alloc {
+    let mut s = state;
+    let k = w.known;
+    let own = std::bytes::copy(&w.name)?;
+    if !(i < w.code.len()) { say_for(&mut p,b"fallthrough ",&own)?; }
+    if i >= w.code.len() { return None; }
+    if i < w.visited.len() { w.visited[i] = true; }
+    let op = w.code[i];
+    let tag = tag_of(&p,op)?;
+    if equal(&tag,b"jump") { return proceed(s,index(&p,part(&p,op,1)?)?); }
+    if equal(&tag,b"declare") {
+        let key = part(&p,op,1)?;
+        let name = spelling(&p,key)?;
+        let fresh = typed(&s,key) == None && constant(&name,p.c) == None && !equal(&name,b"UNIT")
+            && !equal(&name,b"minusOne") && !registered(&name,p.c);
+        if !fresh { say_for(&mut p,b"shadowed C variable ",&name)?; }
+        set_type(&mut s,key,part(&p,op,2)?)?;
+        store(&p,&mut s,key,k.unset)?;
+        return proceed(s,i+1);
+    }
+    let n = length(&p.terms,op)?;
+    let mut at = i+1;
+    let mut thrown = 0usize;
+    if !p.c && n > 2 {
+        at = index(&p,part(&p,op,n-2)?)?;
+        thrown = index(&p,part(&p,op,n-1)?)?;
+    }
+    if equal(&tag,b"branch") || equal(&tag,b"test") {
+        let mut goal = nothing();
+        goal.kind = SELECT;
+        goal.next = if p.c { i+1 } else { index(&p,part(&p,op,2)?)? };
+        goal.other = index(&p,part(&p,op,if p.c { 2 } else { 3 })?)?;
+        goal.thrown = thrown;
+        let x2 = part(&p,op,1)?;
+        return bind(&mut p,&mut w,s,x2,goal);
+    }
+    if equal(&tag,b"assign") { return assignment(&mut p,&mut w,s,op,at,thrown); }
+    if equal(&tag,b"tuple") {
+        let body = part(&p,op,3)?;
+        if !(!p.c && length(&p.terms,body) == Some(0)) { say(&mut p,b"tuple binding")?; }
+        let names = part(&p,op,1)?;
+        let found = length(&p.terms,names)?;
+        unpacked(&mut p,found,2)?;
+        let mut goal = nothing();
+        goal.kind = RECEIVE;
+        goal.first = part(&p,names,0)?;
+        goal.second = part(&p,names,1)?;
+        goal.next = at;
+        goal.thrown = thrown;
+        let x3 = part(&p,op,2)?;
+        return bind(&mut p,&mut w,s,x3,goal);
+    }
+    if equal(&tag,b"eval") {
+        let x = part(&p,op,1)?;
+        if p.c && is(&p,x,b"call") {
+            let name = part_text(&p,x,1)?;
+            if effectful(&name) { return runtime(&mut p,&mut w,s,x,at); }
+        }
+        let mut goal = nothing();
+        goal.next = at;
+        goal.thrown = thrown;
+        return bind(&mut p,&mut w,s,x,goal);
+    }
+    if equal(&tag,b"return") {
+        let x4 = part(&p,op,1)?;
+        let value = pure(&mut p,&w,&s,x4,400)?;
+        return result_of(&mut p,&w,&s,value);
+    }
+    if equal(&tag,b"propagate") {
+        if !s.exception { say(&mut p,b"no exception to propagate")?; }
+        let tree = node0(&mut p,b"raise")?;
+        return finished(tree);
+    }
+    if equal(&tag,b"throw") {
+        let key2 = part(&p,op,1)?;
+        let value = read(&mut p,&s,k,key2)?;
+        if value != k.raised { say(&mut p,b"not rethrowing the caught exception")?; }
+        return proceed(s,thrown);
+    }
+    if equal(&tag,b"unmatched") {
+        marked(&mut p,&mut w,b"unmatched")?;
+        return proceed(s,index(&p,part(&p,op,1)?)?);
+    }
+    if equal(&tag,b"advance") {
+        touch(&mut s)?;
+        advanced(&mut p,&mut w,b"false")?;
+        return proceed(s,at);
+    }
+    if equal(&tag,b"print") {
+        let x5 = part(&p,op,2)?;
+        let value = pure(&mut p,&w,&s,x5,400)?;
+        if value != k.magic { say(&mut p,b"opcode print")?; }
+        let lead = part_text(&p,op,1);
+        let tail = part_text(&p,op,3);
+        print_shape(&mut p,lead,tail)?;
+        s.printed = true;
+        return proceed(s,at);
+    }
+    if equal(&tag,b"exit") {
+        if !s.printed { say(&mut p,b"missing stop diagnostic")?; }
+        let tree = node0(&mut p,b"stop")?;
+        return finished(tree);
+    }
+    deny(&mut p,b"unknown instruction ",op);
+    None
+}
+
+fn copies(items: &[usize]) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..items.len() {
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,items[i]);
+    }
+    Some(out)
+}
+
+fn unvisited(n: usize) -> Option<Vec<bool>> uses alloc {
+    let mut out: Vec<bool> = vec_new();
+    for _ in 0usize..n {
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,false);
+    }
+    Some(out)
+}
+
+fn arguments(p: &mut Reader, w: &Walk, f: &Function) -> Option<State> uses alloc {
+    let mut s = state();
+    let mut j = 0usize;
+    if w.kinds.len() < 1 { return None; }
+    for i in 1usize..w.kinds.len() {
+        if i < w.kinds.len() && !equal(&w.kinds[i],b"unit") {
+            if !(j < f.parameters.len()) { say_for(&mut p,b"arity ",&w.name)?; }
+            if j >= f.parameters.len() { return None; }
+            let key = word(&mut p,&f.parameters[j])?;
+            let ty = word(&mut p,&w.kinds[i])?;
+            set_type(&mut s,key,ty)?;
+            let at = std::json_pool::integer(&mut p.terms,j as BigInt)?;
+            let value = node1(&mut p,b"arg",at)?;
+            store(&p,&mut s,key,value)?;
+            j += 1;
+        }
+    }
+    if j != f.parameters.len() { say_for(&mut p,b"arity ",&w.name)?; }
+    Some(s)
+}
+
+fn resumed(w: &mut Walk) -> Option<Next> uses alloc {
+    if w.held == 0 || w.held > w.waiting.len() { return None; }
+    let at = w.held-1;
+    w.held = at;
+    let s = fork(&w.waiting[at].state)?;
+    if w.waiting[at].resume { return Some(Next::Go(receiving(s,w.waiting[at].goal,w.waiting[at].value))); }
+    let row = w.waiting[at].at;
+    match w.waiting[at].prefix { Some(q) => { wait(&mut w,ONE,q,0)?; }, None => (), }
+    proceed(s,row)
+}
+
+// Attach a finished subtree to the nodes that wait for it. The result is
+// either the next subtree to compute or the whole tree.
+fn attach(p: &mut Reader, w: &mut Walk, tree: usize) -> Option<Next> uses alloc {
+    let k = w.known;
+    let mut done = tree;
+    let mut fuel = w.height;
+    while fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        if w.height == 0 || w.height > w.frames.len() { return None; }
+        w.height -= 1;
+        let f = w.frames[w.height];
+        if f.kind == LEFT || f.kind == LEFT_TEST {
+            wait(&mut w,if f.kind == LEFT { RIGHT } else { RIGHT_TEST },f.prefix,done)?;
+            return resumed(&mut w);
+        }
+        if f.kind == ONE { done = extended1(&mut p,f.prefix,done)?; }
+        else if f.kind == TOTAL {
+            let total = tagged_word(&mut p,b"outside",b"total")?;
+            done = extended2(&mut p,f.prefix,done,total)?;
+        }
+        else if f.kind == RIGHT { done = extended2(&mut p,f.prefix,f.first,done)?; }
+        else { done = branch(&mut p,k,f.prefix,f.first,done,256)?; }
+    }
+    finished(done)
+}
+
+fn step(p: &mut Reader, w: &mut Walk, task: Task) -> Option<Next> uses alloc {
+    match task {
+        Task::Run(s,at,_) => execute(&mut p,&mut w,s,at),
+        Task::Give(s,goal,value) => receive(&mut p,&mut w,s,goal,value),
+    }
+}
+
+pub fn run(p: &mut Reader, name: &[u8], f: &Function, live: bool, zeros: bool) -> Option<Tree> {
+    let known = ready(&mut p)?;
+    let mut w = Walk { known: known, live: live, zeros: zeros, name: vec_new(), kinds: vec_new(), code: vec_new(),
+        visited: vec_new(), frames: vec_new(), height: 0, waiting: vec_new(), held: 0, divisors: vec_new() };
+    let own = std::bytes::copy(&name)?;
+    let kinds = signature(&name)?;
+    let code = copies(&f.code)?;
+    let visited = unvisited(f.code.len())?;
+    w.name = own;
+    w.kinds = kinds;
+    w.code = code;
+    w.visited = visited;
+    let first = arguments(&mut p,&w,&f)?;
+    let mut next = proceed(first,f.entry)?;
+    let mut fuel = 16777216usize;
+    while fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        match next {
+            Next::Go(task) => { next = step(&mut p,&mut w,task)?; },
+            Next::Done(tree) => {
+                if w.height == 0 {
+                    let mut count = 0usize;
+                    for i in 0usize..w.visited.len() {
+                        if w.visited[i] && count < i+1 { count += 1; }
+                    }
+                    if count > f.code.len() { return None; }
+                    let divisors = copies(&w.divisors)?;
+                    return Some(Tree { root: tree, visited: count, divisors: divisors });
+                }
+                next = attach(&mut p,&mut w,tree)?;
+            },
+        }
+    }
+    refuse(&mut p,b"wrapper step limit");
+    None
+}

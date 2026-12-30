@@ -78,7 +78,7 @@ resets, uses and reverse-order destruction. It checks the model hooks
 and rejects references elsewhere. This checks structure and separation.
 It assumes the runtime implements its allocation and integer operations.
 
-The separate [helper comparison](regenerated_binding.py)
+The separate [helper comparison](helper_bindings/README.md)
 checked 56 bodies, 2,584 name changes, 932 distinct scratch cells and
 55 relocated assertions. The 15 rejection cases include changes to
 reachable labels and scope, a new path into an omitted failure call,
@@ -210,8 +210,8 @@ sh "$d/regenerated_replay.sh" --bundle "$bundle" \
 sh "$d/branch_readback/test.sh"
 sh "$d/emulator_readback/test.sh"
 MAKOTO_TEST_REGENERATED="$work/replay" MAKOTO_TEST_SAIL_C="$c" \
-  "$py" -OB "$d/regenerated_tokens.py" --controls
-python3.12 -OBS "$d/regenerated_binding.py" --controls \
+  sh "$d/regenerated_controls.sh" --controls
+sh "$d/regenerated_binding.sh" --controls \
   --old-base "$old/src/v8_base.sail" --new-base "$new/src/v8_base.sail" \
   --archive "$work/archived.c" --model "$c"
 export MAKOTO_ARM94="$new" MAKOTO_ARM94_OLD="$old"
@@ -243,7 +243,7 @@ with the compressed baseline and its matching runtime to check the
 earlier model.
 
 ```sh
-"$py" -OB "$d/regenerated_run.py" --branch-probe --bundle "$bundle" --model "$c" \
+sh "$d/branch_probe.sh" --branch-probe --bundle "$bundle" --model "$c" \
   --runtime "$build/lib" --gmp "$gmp" --out "$work/probe-new.json"
 ```
 

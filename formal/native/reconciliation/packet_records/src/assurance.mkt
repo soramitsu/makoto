@@ -1,0 +1,589 @@
+// The regression folder of an assurance packet, in the order in which it
+// was recorded. Each section reports its counts after all of its checks.
+use std::byte_fields::split_words;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use std::decimal::parse_u64;
+use std::json::field;
+use std::json::is_value;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::member_offsets;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use support::by_id;
+use support::check;
+use support::closed;
+use support::has;
+use support::json;
+use support::lines;
+use support::matches;
+use support::named;
+use support::names;
+use support::text;
+
+fn under(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(path) => Some(path), Err(_) => None, }
+}
+
+fn say(text: &[u8]) uses io { print_bytes(&text); }
+
+fn digits(n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::number(&mut out,n);
+    std::byte_writer::finish(out)
+}
+
+fn count(n: u64) -> Option<()> uses io,alloc {
+    let text = digits(n)?;
+    print_bytes(&text);
+    Some(())
+}
+
+fn plus(a: u64, b: u64) -> Option<u64> {
+    if a > 4611686018427387903 || b > 4611686018427387903 { return None; }
+    Some(a+b)
+}
+
+fn pin(pins: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&pins,field(&pins,0,&name))
+}
+
+fn fixed(pins: &[u8], name: &[u8]) -> Option<u64> { unsigned(&pins,field(&pins,0,&name)) }
+
+pub fn reports(pins: &[u8], root: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let list = field(&pins,0,b"reports");
+    let rows = member_offsets(&pins,list)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&pins,rows[i].key)?;
+        let digest = support::digest_at(&pins,rows[i].value);
+        let folder = under(&root,&name)?;
+        let data = support::load(&folder,b"report.json",67108864)?;
+        let found = std::sha256::hex(&data);
+        named(equal(&found,&digest),b"changed report ",&name)?;
+    }
+    Some(vec_new())
+}
+
+// One coverage report among the events of a run, one JSON value per line.
+fn obligations(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let data = text(&folder,&name,16777216)?;
+    let events = lines(&data)?;
+    let mut found: Vec<u8> = vec_new();
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        let event = std::json_order::sorted_ascii(&events[i]);
+        match event {
+            Some(doc) => {
+                if matches(&doc,0,b"kind",b"proof-coverage") {
+                    named(found.len() == 0,b"two reports in ",&name)?;
+                    let list = field(&doc,0,b"obligations");
+                    if list >= doc.len() { return None; }
+                    found = encoded(&doc,list)?;
+                }
+            },
+            None => { named(false,b"invalid JSON in ",&name)?; },
+        }
+    }
+    let rows = by_id(&found,0);
+    match rows {
+        Some(doc) => {
+            named(doc.len() > 2,b"repeated or missing obligation in ",&name)?;
+            named(closed(&doc),b"open obligation in ",&name)?;
+            Some(doc)
+        },
+        None => { named(false,b"repeated or missing obligation in ",&name)?; None },
+    }
+}
+
+fn digests(rows: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let list = member_offsets(&rows,0)?;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let id = string(&rows,list[i].key)?;
+        let goal = encoded(&rows,field(&rows,list[i].value,b"goal_digest"))?;
+        add(&mut members,&id,&goal,false)?;
+    }
+    object(&members)
+}
+
+// The parent packet names its reports after the package alone.
+fn earlier(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&name,b"pin.json") { return copy(b"norito.json"); }
+    if !starts_with(&name,b"fix-") || name.len() < 4 { return None; }
+    copy(&name[4..name.len()])
+}
+
+fn stem(name: &[u8], suffix: usize) -> Option<Vec<u8>> uses alloc {
+    if name.len() < suffix { return None; }
+    copy(&name[0..name.len()-suffix])
+}
+
+fn coverage(pins: &[u8], folder: &[u8], before: &[u8]) -> Option<()> uses alloc,fs,io {
+    let now = under(&folder,b"coverage")?;
+    let then = under(&folder,b"coverage-before")?;
+    let files = names(&now,b".json")?;
+    let mut totals: Vec<u8> = vec_new();
+    let mut sum = 0u64;
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let rows = obligations(&now,&files[i])?;
+        let prior = obligations(&then,&files[i])?;
+        named(equal(&rows,&prior),b"changed obligations in ",&files[i])?;
+        let n = member_offsets(&rows,0)?.len() as u64;
+        let label = stem(&files[i],5)?;
+        add_unsigned(&mut totals,&label,n)?;
+        sum = plus(sum,n)?;
+    }
+    let found = object(&totals)?;
+    check(same_encoded(&found,0,&pins,field(&pins,0,b"coverage")),b"coverage counts")?;
+    let parent = under(&before,b"regression/coverage")?;
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        match earlier(&files[i]) {
+            Some(name) => {
+                let doc = json(&parent,&name,4194304)?;
+                let rows = by_id(&doc,field(&doc,0,b"obligations"))?;
+                let current = obligations(&now,&files[i])?;
+                let a = digests(&rows)?;
+                let b = digests(&current)?;
+                let label = stem(&files[i],5)?;
+                named(equal(&a,&b),b"goals differ from the parent packet in ",&label)?;
+            },
+            None => {},
+        }
+    }
+    say(b"Compared ");
+    count(sum)?;
+    say(b" obligations by ID before and after the repairs.\n");
+    Some(())
+}
+
+struct Tests {
+    failed: Pool,
+    passed: Pool,
+    totals: Vec<u8>,
+    sum: u64,
+}
+
+fn number_at(words: &[Vec<u8>], i: usize) -> Option<u64> {
+    if i >= words.len() { return None; }
+    parse_u64(&words[i])
+}
+
+fn test_log(t: &mut Tests, folder: &[u8], name: &[u8]) -> Option<()> uses alloc,fs,io {
+    let data = text(&folder,&name,16777216)?;
+    let rows = lines(&data)?;
+    let mut results = 0usize;
+    let mut good = 0u64;
+    let mut bad = 0u64;
+    let mut listed = 0u64;
+    for i in 0usize..rows.len()
+        invariant results <= i
+    {
+        if i >= rows.len() { return None; }
+        if starts_with(&rows[i],b"test result: ") {
+            let words = split_words(&rows[i])?;
+            good = plus(good,number_at(&words,3)?)?;
+            bad = plus(bad,number_at(&words,5)?)?;
+            results += 1;
+        }
+        if starts_with(&rows[i],b"test ") {
+            let words = split_words(&rows[i])?;
+            if ends_with(&rows[i],b" FAILED") {
+                if words.len() < 2 { return None; }
+                let id = intern(&mut t.failed,&words[1])?;
+                listed = plus(listed,1)?;
+            } else if ends_with(&rows[i],b" ok") {
+                if words.len() < 2 { return None; }
+                let id = intern(&mut t.passed,&words[1])?;
+            }
+        }
+    }
+    named(results > 0 && bad == listed,b"test log ",&name)?;
+    let label = stem(&name,4)?;
+    add_unsigned(&mut t.totals,&label,good)?;
+    t.sum = plus(t.sum,good)?;
+    Some(())
+}
+
+// A test that ran out of time on the loaded machine must have passed when
+// it was repeated. The others are exporters that need a path, and the
+// comparison with a Core file from an unrecorded SHA-2 working copy.
+fn unresolved(t: &Tests) -> Option<Vec<Vec<u8>>> uses alloc {
+    let order = std::byte_pool::ordered(&t.failed)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = std::byte_pool::entry(&t.failed,order[i])?;
+        if locate(&t.passed,&name) == None {
+            let room = vec_try_reserve(&mut out,1);
+            if !room { return None; }
+            vec_push(&mut out,name);
+        }
+    }
+    Some(out)
+}
+
+fn expected(pins: &[u8], failed: &[Vec<u8>]) -> bool uses alloc {
+    let rows = match array_offsets(&pins,field(&pins,0,b"tests_without_inputs")) {
+        Some(list) => list,
+        None => { return false; },
+    };
+    if rows.len() != failed.len() { return false; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= failed.len() { return false; }
+        let name = match string(&pins,rows[i]) { Some(s) => s, None => { return false; }, };
+        let mut found = false;
+        for k in 0usize..failed.len() {
+            if k < failed.len() && equal(&name,&failed[k]) { found = true; }
+        }
+        if !found { return false; }
+    }
+    true
+}
+
+fn tests(pins: &[u8], root: &[u8]) -> Option<u64> uses alloc,fs,io {
+    let folder = under(&root,b"tests")?;
+    let files = names(&folder,b".log")?;
+    let mut t = Tests { failed: pool(), passed: pool(), totals: vec_new(), sum: 0 };
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        test_log(&mut t,&folder,&files[i])?;
+    }
+    let totals = object(&t.totals)?;
+    check(same_encoded(&totals,0,&pins,field(&pins,0,b"tests")),b"number of passed tests")?;
+    let failed = unresolved(&t)?;
+    let list = std::bytes::join(&failed,b", ")?;
+    named(expected(&pins,&failed),b"failed tests ",&list)?;
+    Some(t.sum)
+}
+
+fn trimmed(data: &[u8]) -> Option<Vec<u8>> uses alloc { std::unicode::trim_end(&data) }
+
+fn norito(pins: &[u8], root: &[u8]) -> Option<()> uses alloc,fs,io {
+    let compiler = pin(&pins,b"compiler")?;
+    let signed = text(&root,b"signed_norito.log",4194304)?;
+    let ended = trimmed(&signed)?;
+    check(has(&signed,b"test result: ok. 2 passed; 0 failed;") && ends_with(&ended,b"signed exit 0") &&
+        compiler.len() > 0 && occurrences(&signed,&compiler) == 2,b"signed Norito releases")?;
+    let log = text(&root,b"norito.log",1048576)?;
+    let rows = lines(&log)?;
+    let mut marks: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if ends_with(&rows[i],b"norito.ofuda") || ends_with(&rows[i],b"release/norito") {
+            let words = split_words(&rows[i])?;
+            if words.len() == 0 { return None; }
+            let word = copy(&words[0])?;
+            let room = vec_try_reserve(&mut marks,1);
+            if !room { return None; }
+            vec_push(&mut marks,word);
+        }
+    }
+    let list = field(&pins,0,b"norito");
+    let first = string(&pins,std::json::item(&pins,list,0))?;
+    let second = string(&pins,std::json::item(&pins,list,1))?;
+    let done = trimmed(&log)?;
+    let paired = marks.len() == 4 && std::json::item(&pins,list,2) >= pins.len() && equal(&marks[0],&first) && equal(&marks[2],&first) &&
+        equal(&marks[1],&second) && equal(&marks[3],&second);
+    check(paired && ends_with(&done,b"complete"),b"locked rebuild")?;
+    let one = text(&root,b"norito-verify.log",1048576)?;
+    check(has(&one,b"2810 accepted") && has(&one,b"accepted: Ofuda"),b"independent verification")?;
+    let two = text(&root,b"norito-verify2.log",1048576)?;
+    check(has(&two,b"2810 accepted") && has(&two,b"accepted: Ofuda"),b"independent verification")?;
+    let left = support::load(&root,b"evidence1",1048576)?;
+    let right = support::load(&root,b"evidence2",1048576)?;
+    check(equal(&left,&right),b"changed evidence")
+}
+
+// The command lines between the two marks of one shell list.
+fn asked(script: &[u8], stage: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let head = std::template::render_one(b"<<'@0@'\n",&stage)?;
+    let tail = std::template::render_one(b"\n@0@\n",&stage)?;
+    let start = find(&script,&head,0);
+    if start >= script.len() || head.len() > script.len()-start { return None; }
+    let from = start+head.len();
+    let stop = find(&script,&tail,from);
+    let end = if stop > script.len() { script.len() } else { stop };
+    if from > end { return None; }
+    lines(&script[from..end])
+}
+
+// The number of lines that contain a part.
+fn holding(data: &[u8], part: &[u8]) -> Option<u64> uses alloc {
+    let rows = lines(&data)?;
+    let mut n = 0usize;
+    for i in 0usize..rows.len()
+        invariant n <= i
+    {
+        if i >= rows.len() { return None; }
+        if has(&rows[i],&part) { n += 1; }
+    }
+    Some(n as u64)
+}
+
+fn spelling(commands: &[u8], line: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let at = field(&commands,0,&line);
+    if at >= commands.len() { return copy(&line); }
+    string(&commands,at)
+}
+
+// Both lists are multisets. Sort by counting equal lines.
+fn same_lines(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if i >= a.len() { return false; }
+        let mut left = 0usize;
+        let mut right = 0usize;
+        for k in 0usize..a.len()
+            invariant left <= k && right <= k
+        {
+            if k >= a.len() || k >= b.len() { return false; }
+            if equal(&a[i],&a[k]) { left += 1; }
+            if equal(&a[i],&b[k]) { right += 1; }
+        }
+        if left != right { return false; }
+    }
+    true
+}
+
+fn stage(commands: &[u8], root: &[u8], script: &[u8], name: &[u8]) -> Option<u64> uses alloc,fs,io {
+    let file = std::template::render_one(b"native_audit/@0@.log",&name)?;
+    let data = text(&root,&file,16777216)?;
+    let rows = lines(&data)?;
+    let mut wanted: Vec<Vec<u8>> = vec_new();
+    let list = asked(&script,&name)?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let line = spelling(&commands,&list[i])?;
+        // The KVSTORE command is one of the CASES, but it ran by itself.
+        // Its own log is checked with the modules.
+        if !equal(&line,b"lake env bash audit/NativeProof/kvstore_controls.sh --lean") {
+            let room = vec_try_reserve(&mut wanted,1);
+            if !room { return None; }
+            vec_push(&mut wanted,line);
+        }
+    }
+    let mut done: Vec<Vec<u8>> = vec_new();
+    let mut last: Vec<u8> = vec_new();
+    let mut any = false;
+    let mut clean = true;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if starts_with(&rows[i],b"Failed") { clean = false; }
+        if starts_with(&rows[i],b"Passed ") && rows[i].len() >= 7 {
+            let next = copy(&rows[i][7..rows[i].len()])?;
+            if any {
+                let room = vec_try_reserve(&mut done,1);
+                if !room { return None; }
+                vec_push(&mut done,last);
+            }
+            last = next;
+            any = true;
+        }
+    }
+    let size = digits(done.len() as u64)?;
+    let total = std::template::render_one(b"@0@ audit commands.",&size)?;
+    named(any && clean && equal(&last,&total) && same_lines(&done,&wanted),b"maintainer audit ",&name)?;
+    Some(done.len() as u64)
+}
+
+fn ending(rows: &[Vec<u8>], suffix: &[u8]) -> u64 {
+    let mut n = 0usize;
+    for i in 0usize..rows.len()
+        invariant n <= i
+    {
+        if i >= rows.len() { return 0; }
+        if ends_with(&rows[i],&suffix) { n += 1; }
+    }
+    n as u64
+}
+
+fn starting(rows: &[Vec<u8>], prefix: &[u8]) -> u64 {
+    let mut n = 0usize;
+    for i in 0usize..rows.len()
+        invariant n <= i
+    {
+        if i >= rows.len() { return 0; }
+        if starts_with(&rows[i],&prefix) { n += 1; }
+    }
+    n as u64
+}
+
+fn maintainer(pins: &[u8], commands: &[u8], root: &[u8], repo: &[u8]) -> Option<u64> uses alloc,fs,io {
+    let mut audited = 0u64;
+    let script = text(&repo,b"formal/lean/audit/NativeProof/check.sh",1048576)?;
+    audited = plus(audited,stage(&commands,&root,&script,b"SOURCES")?)?;
+    audited = plus(audited,stage(&commands,&root,&script,b"CASES")?)?;
+    audited = plus(audited,stage(&commands,&root,&script,b"FIXTURES")?)?;
+    audited = plus(audited,stage(&commands,&root,&script,b"MUTATIONS")?)?;
+    let wanted = fixed(&pins,b"audit_modules")?;
+    let size = digits(wanted)?;
+    let data = text(&root,b"native_audit/MODULES.log",16777216)?;
+    let modules = lines(&data)?;
+    if modules.len() == 0 { return None; }
+    let last = std::template::render_one(
+        b"Compiled and independently checked @0@ NativeProof modules.",&size)?;
+    check(equal(&modules[modules.len()-1],&last) && starting(&modules,b"Replayed ") == wanted,
+        b"maintainer audit modules")?;
+    let store = text(&root,b"native_audit/KVSTORE.log",16777216)?;
+    let proofs = lines(&store)?;
+    let ended = trimmed(&store)?;
+    let rows = lines(&ended)?;
+    if rows.len() == 0 { return None; }
+    let end = pin(&pins,b"store_end")?;
+    check(ending(&proofs,b" passed Lean and leanchecker.") == fixed(&pins,b"store_proofs")? &&
+        !has(&store,b"Traceback") && !has(&store,b"error:") && equal(&rows[rows.len()-1],&end),
+        b"maintainer audit KVSTORE")?;
+    let reader = text(&root,b"native_audit/evidence_read_norito.log",1048576)?;
+    let read = lines(&reader)?;
+    if read.len() == 0 { return None; }
+    check(read.len() > 1 && equal(&read[read.len()-1],b"evidence_read exit 0") &&
+        ends_with(&read[read.len()-2],b"accepted 2810 released certificates."),
+        b"independent certificate reader")?;
+    Some(audited)
+}
+
+fn generators(doc: &[u8], tools: &[u8]) -> Option<()> uses alloc,fs,io {
+    let rows = member_offsets(&doc,field(&doc,0,b"sources"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i].key)?;
+        let digest = support::digest_at(&doc,rows[i].value);
+        let data = support::load(&tools,&name,1048576)?;
+        let found = std::sha256::hex(&data);
+        named(equal(&found,&digest),b"changed generator ",&name)?;
+    }
+    Some(())
+}
+
+fn pair(a: &[u8], left: usize, first: &[u8], b: &[u8], right: usize, second: &[u8]) -> bool {
+    same_encoded(&a,field(&a,left,&first),&b,field(&b,right,&second))
+}
+
+fn search_report(pins: &[u8], folder: &[u8], tools: &[u8], name: &[u8], wanted: usize) -> Option<()>
+    uses alloc,fs,io
+{
+    let file = std::template::render_one(b"@0@.json",&name)?;
+    let doc = json(&folder,&file,1048576)?;
+    let compiled = equal(&name,b"compiled");
+    let claims = if compiled { field(&doc,0,b"compared_functions") } else { field(&doc,0,b"proved_claims_run") };
+    let compiler = pin(&pins,b"compiler")?;
+    named(is_value(&doc,field(&doc,0,b"findings"),b"[]") && matches(&doc,0,b"compiler",&compiler) &&
+        pair(&doc,field(&doc,0,b"counts"),b"ran",&pins,wanted,b"ran") &&
+        same_encoded(&doc,claims,&pins,field(&pins,wanted,b"claims")),b"search report ",&name)?;
+    if compiled {
+        let driver = pin(&pins,b"driver")?;
+        check(matches(&doc,0,b"driver",&driver) && pair(&doc,0,b"rewrites",&pins,wanted,b"rewrites"),
+            b"compiled programs")?;
+    }
+    generators(&doc,&tools)
+}
+
+// The names of the controls that were found, or of those that were not.
+fn controls(doc: &[u8], found: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = member_offsets(&doc,field(&doc,0,b"controls"))?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i].key)?;
+        if std::json_value::boolean(&doc,field(&doc,rows[i].value,b"found"))? == found {
+            std::json_array::add(&mut out,&name,true)?;
+        }
+    }
+    std::json_array::array(&out)
+}
+
+fn runs(pins: &[u8], folder: &[u8], tools: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let file = std::template::render_one(b"@0@.report",&name)?;
+    let doc = json(&folder,&file,8388608)?;
+    let wanted = field(&pins,0,&name);
+    generators(&doc,&tools)?;
+    let label = std::template::render_one(b"@0@.py",&name)?;
+    named(pair(&doc,0,b"counts",&pins,wanted,b"counts"),b"counts of ",&label)?;
+    let yes = controls(&doc,true)?;
+    let no = controls(&doc,false)?;
+    named(same_encoded(&yes,0,&pins,field(&pins,wanted,b"found")) &&
+        same_encoded(&no,0,&pins,field(&pins,wanted,b"not_found")),b"controls of ",&label)?;
+    Some(doc)
+}
+
+fn every(doc: &[u8], pos: usize) -> bool uses alloc {
+    let rows = match member_offsets(&doc,pos) { Some(list) => list, None => { return false; }, };
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || !is_value(&doc,rows[i].value,b"true") { return false; }
+    }
+    rows.len() > 0
+}
+
+fn searches(pins: &[u8], root: &[u8], repo: &[u8]) -> Option<()> uses alloc,fs,io {
+    let folder = under(&root,b"search")?;
+    let tools = under(&repo,b"formal/search")?;
+    let list = member_offsets(&pins,field(&pins,0,b"search"))?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let name = string(&pins,list[i].key)?;
+        search_report(&pins,&folder,&tools,&name,list[i].value)?;
+    }
+    let log = text(&folder,b"controls.log",1048576)?;
+    let hits = holding(&log,b": found within ")?;
+    let planted = fixed(&pins,b"planted")?;
+    check(!has(&log,b"NOT found") && hits == planted,b"search controls")?;
+    let goals = runs(&pins,&folder,&tools,b"goals")?;
+    let native = runs(&pins,&folder,&tools,b"native")?;
+    let emitted = json(&folder,b"emitted.report",67108864)?;
+    generators(&emitted,&tools)?;
+    let wanted = field(&pins,0,b"emitted");
+    check(pair(&emitted,0,b"counts",&pins,wanted,b"counts") &&
+        is_value(&emitted,field(&emitted,0,b"different"),b"{}") &&
+        pair(&emitted,0,b"stricter",&pins,wanted,b"stricter") &&
+        every(&emitted,field(&emitted,0,b"controls")),b"emitted C differs from the base version")?;
+    check(is_value(&goals,field(&goals,0,b"findings"),b"[]"),b"accepted false goal")?;
+    check(is_value(&native,field(&native,0,b"different"),b"{}"),b"compiled function differs")?;
+    say(b"Read ");
+    count(list.len() as u64)?;
+    say(b" search reports and ");
+    count(planted)?;
+    say(b" planted defects that they found.\n");
+    Some(())
+}
+
+pub fn regressions(pins: &[u8], commands: &[u8], root: &[u8], before: &[u8], repo: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || before.len() == 0 || repo.len() == 0 { return None; }
+    let folder = under(&root,b"regression")?;
+    coverage(&pins,&folder,&before)?;
+    let passed = tests(&pins,&folder)?;
+    norito(&pins,&folder)?;
+    let audited = maintainer(&pins,&commands,&folder,&repo)?;
+    say(b"Checked ");
+    count(passed)?;
+    say(b" tests, the Norito release sequence, ");
+    count(audited)?;
+    say(b" maintainer checks and ");
+    count(fixed(&pins,b"audit_modules")?)?;
+    say(b" Lean modules.\n");
+    searches(&pins,&folder,&repo)?;
+    let failing = pin(&pins,b"tests_failing")?;
+    say(b"Both signed Norito releases passed. One test fails: ");
+    say(&failing);
+    say(b"\n");
+    Some(vec_new())
+}

@@ -16,7 +16,7 @@ edit. Here we also check the computations inside those pins.
 `instrs64.sail` and generated `armv9.c` identified in the
 [instruction audit](decode-bodies.md). It re-extracts all five branch
 execution routines on each side, checks their individual hashes and
-requests raw solver states from the [execution interpreter](execute_bodies.py)
+requests raw solver states from the [execution interpreter](body_execution/README.md)
 for every distinct reached argument list. Each path yields a separate
 Sail and C event stream. Makoto reconstructs the typed operands, checks
 the independent solver graph and generates the Lean modules.
@@ -137,8 +137,7 @@ malformed widths and altered source or report bytes.
 Use the 827-module [branch archive](branch-helpers.md) with
 `arm64/operands/branch-operands.json` and Lean 4.30.0. The following
 rebuilds all 832 modules with Lean and `leanchecker`. Use the self-hosted
-driver, jq and Python 3.12. The archived path needs only
-the Python standard library. The [native archive reader](branch_archive/README.md)
+driver and jq. The [native archive reader](branch_archive/README.md)
 checks the module graph, replay profiles and receipt bytes.
 
 ```sh
@@ -158,14 +157,16 @@ for the synthetic reports and mutation checks. To regenerate the
 programs and run all edited-input checks, use the
 [pinned source and solver setup](grouped-arm64.md#sail-execution).
 Set `new` to the newer Arm `arm-v9.4-a/src` directory and `snapshot`
-to `armv9.c.gz`. The observed run used Python 3.12 and Z3 5.5.0.
+to `armv9.c.gz`. The observed run used Python 3.12 and Z3 5.5.0. Fresh
+operands now need the `z3` command and a Kamotsu built from the checkout
+for [body_execution](body_execution/README.md), without Python.
 
 ```sh
 MAKOTO_TEST_SAIL_SOURCE="$new/instrs64.sail" MAKOTO_TEST_SAIL_SNAPSHOT="$snapshot" \
-  PYTHON="$py" sh "$d/branch_terms/test.sh"
+  sh "$d/branch_terms/test.sh"
 MAKOTO_TEST_CORRESPONDENCE="$bundle" MAKOTO_TEST_SAIL_SOURCE="$new/instrs64.sail" \
-  MAKOTO_TEST_SAIL_SNAPSHOT="$snapshot" PYTHON="$py" sh "$d/branch_operands.sh" --controls
-PYTHON="$py" sh "$d/branch_operands.sh" --bundle "$bundle" \
+  MAKOTO_TEST_SAIL_SNAPSHOT="$snapshot" sh "$d/branch_operands.sh" --controls
+sh "$d/branch_operands.sh" --bundle "$bundle" \
   --sail "$new/instrs64.sail" --snapshot "$snapshot" \
   --lean-bin "$LEAN_BIN" --jobs 6 --out "$work/fresh"
 cmp "$work/replay/branch-operands.json" "$work/fresh/branch-operands.json"
