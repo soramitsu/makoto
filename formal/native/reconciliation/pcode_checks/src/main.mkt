@@ -1,6 +1,7 @@
 // usage, under solver_terms/run.sh where the mode asks the solver:
 //   translations REQUESTS | graphs REQUESTS | requests WORDS
 //   external REQUESTS ROWS BITS OUTPUT | compare WORDS ROWS OUTPUT
+//   sites IMAGE REGIONS EDITS | audit IMAGE REGIONS EDITS ROWS OUTPUT
 use instruction_operands::decode;
 use instruction_effects::Effect;
 use instruction_effects::effects;
@@ -341,6 +342,260 @@ fn answers(raw: &[u8], rows: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     finish(out)
 }
 
+fn four(raw: &[u8], pc: usize) -> Option<Vec<u8>> uses alloc {
+    if raw.len() < 4 || pc > raw.len()-4 { return None; }
+    std::bytes::copy(&raw[pc..pc+4])
+}
+
+fn naturals(doc: &[u8], at: usize, limit: u64) -> Option<Vec<usize>> uses alloc {
+    let rows = array_offsets(&doc,at)?;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let n = small(&doc,rows[i],limit)?;
+        push(&mut out,n as usize)?;
+    }
+    Some(out)
+}
+
+fn asked(out: &mut Writer, pc: usize, word: u64) uses alloc {
+    put(&mut out,b"I ");
+    number(&mut out,BASE +% (pc as u64));
+    put(&mut out,b" ");
+    number(&mut out,word);
+    put(&mut out,b"\n");
+}
+
+// The edited instruction of a row [NAME, INDEX, OLD, NEW, REASON], as its
+// position in the list of regions, its index and both words.
+fn edited(doc: &[u8], at: usize, regions: &[u8], names: &[usize]) -> Option<[usize;4]> uses alloc {
+    let row = array_offsets(&doc,at)?;
+    if row.len() != 5 { return None; }
+    let name = string(&doc,row[0])?;
+    let index = small(&doc,row[1],65535)?;
+    let before = small(&doc,row[2],4294967295)?;
+    let after = small(&doc,row[3],4294967295)?;
+    let mut found = names.len();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let region = array_offsets(&regions,names[i])?;
+        if region.len() != 3 { return None; }
+        let text = string(&regions,region[0])?;
+        if equal(&text,&name) { found = i; }
+    }
+    if found >= names.len() { return None; }
+    let a = index as usize;
+    let b = before as usize;
+    let c = after as usize;
+    Some([found,a,b,c])
+}
+
+fn site_of(regions: &[u8], at: usize, index: usize) -> Option<usize> uses alloc {
+    let row = array_offsets(&regions,at)?;
+    if row.len() != 3 { return None; }
+    let pcs = naturals(&regions,row[2],1048576)?;
+    if index >= pcs.len() { return None; }
+    Some(pcs[index])
+}
+
+// The registers, every word of the regions and then the edited words. A
+// region is [NAME, RUNTIME, OFFSETS], where RUNTIME selects the effects of
+// the runtime code.
+fn sites(image: &[u8], regions: &[u8], edits: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_text::compact(&regions)?;
+    let names = array_offsets(&doc,0)?;
+    let changes = std::json_text::compact(&edits)?;
+    let rows = array_offsets(&changes,0)?;
+    let mut out = writer();
+    for k in 0usize..76 {
+        let name = register(k)?;
+        put(&mut out,b"R ");
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let region = array_offsets(&doc,names[i])?;
+        if region.len() != 3 { return None; }
+        let pcs = naturals(&doc,region[2],1048576)?;
+        for j in 0usize..pcs.len() {
+            if j >= pcs.len() || image.len() < 4 { return None; }
+            if pcs[j] > image.len()-4 { return None; }
+            asked(&mut out,pcs[j],load32(&image,pcs[j]) as u64);
+        }
+    }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let edit = edited(&changes,rows[i],&doc,&names)?;
+        if edit[0] >= names.len() { return None; }
+        let pc = site_of(&doc,names[edit[0]],edit[1])?;
+        asked(&mut out,pc,edit[3] as u64);
+    }
+    finish(out)
+}
+
+fn told(text: &[u8]) uses io {
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+}
+
+fn failed(text: &[u8]) -> Option<()> uses io {
+    told(&text);
+    None
+}
+
+fn compared_word(s: &mut Session, m: &Model, code: &[u8], pc: usize, word: u32, runtime: bool) -> Option<Verdict> uses alloc,io {
+    let ins = decode(BASE +% (pc as u64),word)?;
+    let e = effects(&mut s.terms,&ins,runtime)?;
+    compare(&mut s,&m,&code,&e)
+}
+
+fn listed(list: &[usize], value: usize) -> bool {
+    for i in 0usize..list.len() { if list[i] == value { return true; } }
+    false
+}
+
+fn disjunction(s: &mut Session, out: &mut Writer, claims: &[usize]) -> Option<()> uses alloc {
+    if claims.len() == 0 { return None; }
+    let any = apply(&mut s.terms,b"or",&claims,0,0)?;
+    let roots = [any];
+    let bounds = [1usize];
+    let text = graph(&mut s.terms,&roots,&bounds)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+// The totals of a region are its words, operations, local paths and
+// extracts. A graph covers up to 32 words, for one certificate.
+fn region(s: &mut Session, m: &Model, out: &mut Writer, graphs: &mut Writer, image: &[u8], name: &[u8], pcs: &[usize], runtime: bool, rows: &[u8], start: usize, first: bool) -> Option<usize> uses alloc,io {
+    let mut at = start;
+    let mut totals = [0usize;3];
+    let mut pending: Vec<usize> = vec_new();
+    let mut body: Vec<u8> = vec_new();
+    let mut from = 0usize;
+    for i in 0usize..pcs.len() {
+        let end = line_end(&rows,at);
+        if i >= pcs.len() || end >= rows.len() || at > end { return None; }
+        let code = std::bytes::copy(&rows[at..end])?;
+        at = end+1;
+        let raw = four(&image,pcs[i])?;
+        let more = std::bytes::append(&mut body,&raw);
+        if !more || raw.len() < 4 { return None; }
+        let v = compared_word(&mut s,&m,&code,pcs[i],load32(&raw,0),runtime)?;
+        if v.problem.len() > 0 { failed(&v.problem)?; return None; }
+        if v.differs { failed(b"different effects")?; return None; }
+        push(&mut pending,v.counterexample)?;
+        totals[0] = totals[0] +% v.operations;
+        totals[1] = totals[1] +% v.paths;
+        totals[2] = totals[2] +% v.extracts;
+        if pending.len()%32 == 0 || i+1 == pcs.len() {
+            if from >= pending.len() { return None; }
+            if !first || from > 0 { put(&mut graphs,b",\n"); }
+            put(&mut graphs,b"\"");
+            put(&mut graphs,&name);
+            put(&mut graphs,b"-");
+            number(&mut graphs,from as u64);
+            put(&mut graphs,b"-");
+            number(&mut graphs,i as u64);
+            put(&mut graphs,b"\":");
+            disjunction(&mut s,&mut graphs,&pending[from..pending.len()])?;
+            from = i+1;
+        }
+    }
+    put(&mut out,b"\"");
+    put(&mut out,&name);
+    put(&mut out,b"\":{\"words\":");
+    number(&mut out,pcs.len() as u64);
+    put(&mut out,b",\"pcode\":");
+    number(&mut out,totals[0] as u64);
+    put(&mut out,b",\"local_paths\":");
+    number(&mut out,totals[1] as u64);
+    put(&mut out,b",\"ext\":");
+    number(&mut out,totals[2] as u64);
+    put(&mut out,b",\"unsat\":");
+    number(&mut out,pcs.len() as u64);
+    put(&mut out,b",\"sha256\":\"");
+    let digest = std::sha256::hex(&body);
+    put(&mut out,&digest);
+    put(&mut out,b"\"}");
+    Some(at)
+}
+
+// Whether SLEIGH tells an edited word from the original instruction.
+fn noticed(s: &mut Session, m: &Model, code: &[u8], pc: usize, word: u32, runtime: bool) -> Option<()> uses alloc,io {
+    let v = compared_word(&mut s,&m,&code,pc,word,runtime)?;
+    if v.problem.len() > 0 { return failed(&v.problem); }
+    if !v.differs { return failed(b"unobserved instruction edit"); }
+    Some(())
+}
+
+// {"regions":TOTALS,"rejected":EDITS,"graphs":COUNTEREXAMPLES}
+fn audit(image: &[u8], regions: &[u8], edits: &[u8], rows: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = std::json_text::compact(&regions)?;
+    let names = array_offsets(&doc,0)?;
+    let changes = std::json_text::compact(&edits)?;
+    let edited_rows = array_offsets(&changes,0)?;
+    let mut at = 0usize;
+    for k in 0usize..76 {
+        let end = line_end(&rows,at);
+        if end >= rows.len() { return None; }
+        at = end+1;
+    }
+    if at > rows.len() { return None; }
+    let m = model(&rows[0..at])?;
+    let mut s = session();
+    let mut out = writer();
+    let mut graphs = writer();
+    let mut seen: Vec<usize> = vec_new();
+    put(&mut out,b"{\"regions\":{");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let row = array_offsets(&doc,names[i])?;
+        if row.len() != 3 { return None; }
+        let name = string(&doc,row[0])?;
+        let runtime = std::json_value::boolean(&doc,row[1])?;
+        let pcs = naturals(&doc,row[2],1048576)?;
+        for j in 0usize..pcs.len() {
+            if j >= pcs.len() { return None; }
+            if pcs[j]%4 != 0 || listed(&seen,pcs[j]) { failed(b"duplicate or unaligned instruction")?; return None; }
+            push(&mut seen,pcs[j])?;
+        }
+        if i > 0 { put(&mut out,b",\n"); }
+        at = region(&mut s,&m,&mut out,&mut graphs,&image,&name,&pcs,runtime,&rows,at,i == 0)?;
+    }
+    put(&mut out,b"},\n\"rejected\":{");
+    for i in 0usize..edited_rows.len() {
+        let end = line_end(&rows,at);
+        if i >= edited_rows.len() || end >= rows.len() || at > end { return None; }
+        let code = std::bytes::copy(&rows[at..end])?;
+        at = end+1;
+        let edit = edited(&changes,edited_rows[i],&doc,&names)?;
+        if edit[0] >= names.len() { return None; }
+        let row = array_offsets(&doc,names[edit[0]])?;
+        if row.len() != 3 { return None; }
+        let name = string(&doc,row[0])?;
+        let runtime = std::json_value::boolean(&doc,row[1])?;
+        let pc = site_of(&doc,names[edit[0]],edit[1])?;
+        let raw = four(&image,pc)?;
+        if raw.len() < 4 { return None; }
+        let word = load32(&raw,0);
+        if word as usize != edit[2] { failed(b"stale control")?; return None; }
+        noticed(&mut s,&m,&code,pc,word,runtime)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"[");
+        number(&mut out,edit[1] as u64);
+        put(&mut out,b"]\":\"different effects\"");
+    }
+    if at != rows.len() { return None; }
+    put(&mut out,b"},\n\"graphs\":{");
+    let text = finish(graphs)?;
+    put(&mut out,&text);
+    put(&mut out,b"}}\n");
+    finish(out)
+}
+
 fn save(path: &[u8], report: &[u8]) -> Option<()> uses alloc,fs {
     match std::fs::write_new(&path,&report) { Ok(_) => Some(()), Err(_) => None, }
 }
@@ -363,6 +618,19 @@ fn run() -> Option<()> uses alloc,env,fs,io {
         let text = requests(&raw)?;
         print_bytes(&text);
         return Some(());
+    }
+    if equal(&mode,b"sites") || equal(&mode,b"audit") {
+        let regions = read_argument(3,1048576)?;
+        let edits = read_argument(4,65536)?;
+        if equal(&mode,b"sites") {
+            let text = sites(&raw,&regions,&edits)?;
+            print_bytes(&text);
+            return Some(());
+        }
+        let translated = read_argument(5,268435456)?;
+        let path = path_argument(6)?;
+        let report = audit(&raw,&regions,&edits,&translated)?;
+        return save(&path,&report);
     }
     let rows = read_argument(3,268435456)?;
     if equal(&mode,b"external") {
