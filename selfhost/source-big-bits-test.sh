@@ -82,8 +82,16 @@ check() {
 printf 'use std::big_bits::load_le;\nfn main() {}\n' > "$pkg/src/main.mkt"
 check 84a0ebdc540b7c05a2c72202fc28a1b2b63e586d328d4520c1a32399c07a2de3
 printf 'mod test;\nuse test::load_le;\nfn main() {}\n' > "$pkg/src/main.mkt"
-source=$standard/big_bits.mkt
-spec=$standard/big_bits.spec.mkt
+cp "$standard/big_bits.mkt" "$pkg/src/test.mkt"
+cp "$standard/big_bits.spec.mkt" "$pkg/src/test.spec.mkt"
+sh "$(dirname "$0")/source-module-examples.sh" "$driver" "$pkg" "$work" 40
+
+# The observer archive predates to_hex. Mutate the exact implementation
+# and companion from the verified import, removing the frame separator.
+source=$work/big_bits.mkt
+spec=$work/big_bits.spec.mkt
+sed '1,/^#file __std_big_bits$/d; /^#spec /,$d' "$work/input" | sed '$d' > "$source"
+sed '1,/^#spec __std_big_bits$/d' "$work/input" > "$spec"
 cat "$source" > "$pkg/src/test.mkt"
 sed '/match result/{s/Some(bytes)/Some(digits)/;s/bytes.len()/digits.len()/;}' "$spec" > "$pkg/src/test.spec.mkt"
 check 1f1f02e0539fd9e2952733aee20035f48a7fed1f5747625fc00496aadedd6f90
