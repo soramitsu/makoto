@@ -38210,12 +38210,16 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedPollingRecurringProbe \
     HostMixedShutdownCloseProbe HostMixedShutdownDecodeProbe \
     HostMixedShutdownRoundProbe \
+    HostMixedShutdownJointProbe \
     HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe \
     HostWorkerSharedFrameProbe HostWorkerSharedParserProbe; do
   lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
     "$audit/$name.lean" /tmp/s1-task/inputs/echo.json || exit 1
 done
+# Include the exhaustive search from the initial handoff.
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+  "$audit/HostMixedShutdownJointProbe.lean" /tmp/s1-task/inputs/echo.json --handoff
 ```
 
 * [The port reader](../formal/lean/audit/S1/HostMixedReaderEntry.lean)
@@ -38392,6 +38396,15 @@ done
   short reads in the shutdown probe hit a limit fault at PC 72
   on ordinary dispatch with each of two budgets. A proof for the
   cooperative park and wake path must keep this distinction.
+* [Joint dispatch](../formal/lean/audit/S1/HostMixedShutdownJoint.lean)
+  routes the no-deadline park and wake through the cooperative
+  rules. The one-byte fixture checked four worker completion
+  orders, cancellation and nine blocked or short selections.
+  Both replays counted one worker increment. The parked tree
+  closed at depth eight and failed at seven. The full handoff
+  closed at 22 with a 21-turn path. [The bound](../formal/lean/audit/S1/HostMixedShutdownJointSharp.lean)
+  is exact for this fixture. General worker inputs, unbounded
+  listeners and the connection to arbitrary Core remain open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38431,8 +38444,8 @@ done
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 12,797 declarations and 3,242 named conclusions
-in 1,027 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 13,008 declarations and 3,317 named conclusions
+in 1,050 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

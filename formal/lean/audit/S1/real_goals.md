@@ -5182,6 +5182,31 @@ took that fault with slices 19 and 2,000. The cooperative sleep
 and wake checks use separate transitions. Those checks do not
 prove that the ordinary task pool can park.
 
+[The joint scheduler](HostMixedShutdownJoint.lean) selects the
+cooperative park or wake transition at PC 72 and computes the
+allowance from the current listener. A parked parent cannot run
+without a wake. [The replay](HostMixedShutdownJointReplay.lean)
+checks each event and counts the actual wrapping increments.
+[Delivery](HostMixedShutdownJointDelivery.lean) includes the
+notification and retry when the replay reaches the worker bound
+or the parent becomes active. [A sufficient read](HostMixedShutdownJointSufficient.lean)
+allows worker turns on both sides of the comparison.
+
+[The finite check](HostMixedShutdownJointExact.lean) accepts
+exactly when every successful prefix is shorter than the bound
+and ends in a state with the required responses and either a
+return or an enabled transition. [Every maximal continuation](HostMixedShutdownJointMaximal.lean)
+then has a checked zero return. [The receipt theorem](HostMixedShutdownJointPublished.lean)
+binds that result to the released program when the receipt,
+handoff and finite check all succeed.
+
+On the one-byte input at limit one, [the joint probe](HostMixedShutdownJointProbe.lean)
+closes the parked tree at depth eight and the entire handoff at
+depth 22. [The 21-turn witness](HostMixedShutdownJointSharp.lean)
+rules out a smaller handoff depth. This covers the selected
+clock and tape. Unbounded listeners, arbitrary worker inputs
+and the relation to the general Core task rules remain open.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
