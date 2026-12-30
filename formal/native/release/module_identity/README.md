@@ -4,8 +4,8 @@ The [Makoto checker](src/main.mkt) reconstructs the import graph from
 Lean's own dependency listings. The [process adapter](resolve.sh) resolves
 filesystem paths and runs `lean --deps` in the requested search order.
 Makoto records the dependencies and hashes each source and compiled
-object. The [in-memory callers](../../core_binding.py) also rebuild
-project support modules with Lake's setup when available.
+object. The [archive adapter](../string_evidence/objects.sh) also
+rebuilds project support modules with Lake's setup when available.
 
 `probe` emits a sorted, duplicate-free set of Lean imports for the seed
 objects. Importing the seed names catches a shadowed seed even when no
