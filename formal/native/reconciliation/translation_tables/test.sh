@@ -42,6 +42,10 @@ for name in old new snapshot model; do
 done
 "$reader" flow project old new snapshot model >flow
 expect flow d3b84810c8756cd662fdaeb505f03ac37119c8493ecf3ab44a9e4a11215684d6
+jq -cS '{controls,current,output}' flow >part
+"$reader" flow current new model | jq -c . | cmp - part
+refuse flow current old model
+because 'different new address effects'
 "$reader" flow witness flow >AddressInstances.lean
 expect AddressInstances.lean 6493fc20a76ef74efa985491c761ca496904c2445bdd95f0a276094180025f25
 jq -j '"/* lead */\n"+(.context.sail|join("\n\n"))+"\n"' bodies >sail
@@ -109,5 +113,58 @@ refuse flow witness record
 because 'incomplete address coverage'
 refuse flow other old
 refuse context observe other body
-echo "Matched two projections, two witnesses and $n changed bodies."
+
+# The security decisions, with the fields that register_tables reads.
+gzip -dc "$here/fixtures/decisions.json.gz" >inputs
+for name in parts facts edits others; do jq -c --arg n "$name" '.[$n]' inputs >"$name"; done
+"$reader" security trees parts >trees
+expect trees 30cdb66a087f1b34f7a9123c418a8632bdff1edbb0526cbb0ea3b1782f2407c4
+"$reader" security project parts facts >security
+expect security 24f02ac0bc7b895957522a2893194d146700e8e6808aa3a15c80fed1c1590fb1
+"$reader" security witness security >SecurityTables.lean
+expect SecurityTables.lean 82488882f05d8c646ab2705a6fa59a44f7b9e4b7a35339edfbe906cd82145293
+"$reader" security replies parts edits others >replies
+expect replies 0295670c3b030a99e4efb669e1f49399bdc64925473f06116f86facca138e61b
+jq -c '.layout.sail.rme+=1' facts >other
+refuse security project parts other
+because 'security trees or layouts disagree'
+cases=$here/fixtures/security.json
+jq -r '.[]|.sha256//"-"' "$cases" >rows
+m=0
+while read -r tree; do
+    jq -c --argjson i "$m" --slurpfile c "$cases" '$c[0][$i] as $e
+        | (if $e.generated then "code" else "source" end) as $s
+        | .[$s][$e.part]|=.[0:$e.at]+$e.text+.[$e.at+$e.drop:]' parts >changed
+    if [ "$tree" = - ]; then
+        refuse security trees changed && jq -r --argjson i "$m" '.[$i].refusal' "$cases" | cmp -s - reason
+    else
+        "$reader" security trees changed >other && test "$(digest <other)" = "$tree"
+    fi || { echo "security case $m differs" >&2; exit 1; }
+    m=$((m+1))
+done <rows
+test "$m" = "$(jq length "$cases")"
+test "$m" -gt 0
+
+# Records that are no decisions. Each has to be refused for its own reason.
+cat >broken <<'EOF'
+[["el3","unsafe text!","bad leaf"],["el2",["generic","mode64"],"bad test"],
+ ["current",["pstate","root"],"need four levels"],["current",["bad","root","root"],"bad test"],
+ ["current",[],"empty tree"],["layout",{},"bad security schema"],["legacy",[32,1],"bad field"],
+ ["ns",[0,false],"bad field"],["nse",[63,2],"bad field"],["rme",258,"bad feature"]]
+EOF
+jq -c --slurpfile b broken '. as $r|[$b[0][]|. as $e|
+    if $e[0]|IN("el2","el3","current","layout") then [$e[0],($e[1]|tostring),($r|.sail[$e[0]]=$e[1])]
+    else [$e[0],($e[1]|tostring),($r|.sail.layout[$e[0]]=$e[1])] end]' security >malformed
+for i in 0 1 2 3 4 5 6 7 8 9; do
+    jq -c --argjson i "$i" '.[$i][2]' malformed >record
+    refuse security witness record
+    because "$(jq -r --argjson i "$i" '.[$i][2]' broken)"
+done
+"$reader" security malformed malformed >labels
+test "$(jq -c 'map(.[0:2])' malformed)" = "$(cat labels)"
+jq -c --slurpfile r security '.+[["none","a valid record",$r[0]]]' malformed >other
+refuse security malformed other
+because 'accepted malformed security evidence'
+refuse security other parts
+echo "Matched three projections, three witnesses and $((n+m)) changed bodies."
 finished=yes

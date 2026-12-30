@@ -1,0 +1,1419 @@
+// The complete Sail and generated bodies of the Arm security decisions.
+//
+// The walk follows jumps and returns. It asks for every external value, a
+// repeated read included, and starts again with one more answer each time.
+// No source or generated code is executed here.
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::json_pool::array;
+use std::json_pool::encoded;
+use std::json_pool::get;
+use std::json_pool::has_tag;
+use std::json_pool::length;
+use std::json_pool::tagged;
+use std::sail_syntax::Reader;
+use std::sail_syntax::expect;
+use std::sail_syntax::reader;
+use std::sail_syntax::refuse;
+use tree::Code;
+use tree::child;
+use tree::code;
+use tree::count;
+use tree::fixed;
+use tree::is;
+use tree::is_boolean;
+use tree::lost;
+use tree::member;
+use tree::name;
+use tree::no;
+use tree::no_name;
+use tree::op;
+use tree::set;
+use tree::slot;
+use tree::stop;
+use tree::tail;
+use tree::zeroes;
+
+const ROUTINES: usize = 11;
+const ENTRY_MODE: usize = 0;
+const ENTRY_STATE: usize = 6;
+const MODE: usize = 1;
+const PAIRED: usize = 2;
+const OTHER_MODE: usize = 3;
+const TAG: usize = 5;
+const UNREACHABLE: usize = 10;
+
+// The first terms of every reading, so that each has a fixed value.
+const UNIT: usize = 4;
+const SECURE: usize = 6;
+const ROOT: usize = 12;
+const LEGACY: usize = 14;
+const MONITOR: usize = 16;
+const FEATURE: usize = 18;
+const FALSE: usize = 1;
+const TRUE: usize = 2;
+
+// Tuples lie above all numbers and strings. A pair has nine values for
+// absent, false and true parts. The generic register holds one bit.
+const PAIR: usize = 0x100000000000000;
+const GENERIC: usize = 0x200000000000000;
+const ENTER: usize = 0x300000000000000;
+const STATE: usize = 0x400000000000000;
+
+// External values in the order of their questions.
+const LEVEL: usize = 1;
+const SEL2: usize = 2;
+const ENABLED: usize = 3;
+const RME: usize = 4;
+const BIT: usize = 5;
+const NSE: usize = 6;
+const NS: usize = 7;
+const OLD_NS: usize = 8;
+
+// Roles of the names that a body can call. A routine has its number
+// after ROUTINE.
+const NUMBER: usize = 1;
+const NEGATE: usize = 2;
+const ASSERT: usize = 3;
+const BIT_GETTER: usize = 4;
+const GETTER: usize = 5;
+const HAVE_EL: usize = 8;
+const HAVE_SEL2: usize = 9;
+const HAVE_FEATURE: usize = 10;
+const READ: usize = 11;
+const HAVE_EL2: usize = 12;
+const JOINED: usize = 13;
+const FOREIGN: usize = 14;
+const UNKNOWN: usize = 15;
+const ROUTINE: usize = 20;
+
+const DEPTHS: usize = 12;
+const ANSWERS: usize = 32;
+const FUEL: usize = 20000;
+
+struct Model {
+    c: bool,
+    size: usize,
+    steps: Vec<usize>,
+    targets: Vec<usize>,
+    starts: Vec<usize>,
+    params: Vec<usize>,
+    places: Vec<usize>,
+    constants: Vec<usize>,
+    roles: Vec<usize>,
+    strings: Vec<usize>,
+    bases: Vec<usize>,
+    none: Vec<usize>,
+}
+
+// One path and the locals of the active calls. A local belongs to a call
+// when it has its stamp.
+struct State {
+    asked: Vec<usize>,
+    answers: Vec<usize>,
+    length: usize,
+    used: usize,
+    missing: usize,
+    halt: usize,
+    nodes: usize,
+    active: usize,
+    frames: Vec<usize>,
+    stamps: Vec<usize>,
+    values: Vec<usize>,
+    types: Vec<usize>,
+    visited: Vec<usize>,
+}
+
+fn list(whole: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc { std::byte_fields::split_words(&whole) }
+
+fn routines() -> Option<Vec<Vec<u8>>> uses alloc {
+    list(b"ELUsingAArch32 ELStateUsingAArch32 ELStateUsingAArch32K HaveAArch32EL IsSecureBelowEL3 SecurityStateAtEL CurrentSecurityState HaveRME HaveSecureState EffectiveSCR_EL3_NS Unreachable")
+}
+
+// The parameters in Sail spelling.
+fn formals(routine: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    if routine == ENTRY_MODE || routine == OTHER_MODE { return list(b"el"); }
+    if routine == MODE || routine == PAIRED { return list(b"el secure"); }
+    if routine == TAG { return list(b"EL"); }
+    Some(vec_new())
+}
+
+fn returned(routine: usize) -> Option<Vec<u8>> uses alloc {
+    if routine == PAIRED { return copy(b"struct ztuple_z8z5boolzCz0z5boolz9"); }
+    if routine == TAG || routine == ENTRY_STATE { return copy(b"enum zSecurityState"); }
+    if routine == 9 { return copy(b"uint64_t"); }
+    if routine == UNREACHABLE { return copy(b"unit"); }
+    copy(b"bool")
+}
+
+fn add(list: &mut Vec<usize>, n: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,n);
+    Some(())
+}
+
+fn keep(list: &mut Vec<Vec<u8>>, word: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,word);
+    Some(())
+}
+
+fn joined(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let head = concat(&a,&b)?;
+    concat(&head,&c)
+}
+
+fn blank(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
+
+// The text after the signature. The names of the parameters go to params.
+fn emitted(routine: usize, key: &[u8], text: &[u8], params: &mut Vec<Vec<u8>>, why: &mut Reason) -> Option<Vec<u8>> uses alloc {
+    let ty = returned(routine)?;
+    let mut head = writer();
+    put(&mut head,&ty);
+    put(&mut head,b" z");
+    put(&mut head,&key);
+    put(&mut head,b"(");
+    let names = formals(routine)?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if i > 0 { put(&mut head,b", "); }
+        if equal(&names[i],b"secure") { put(&mut head,b"bool z"); } else { put(&mut head,b"uint64_t z"); }
+        put(&mut head,&names[i]);
+        let own = concat(b"z",&names[i])?;
+        keep(&mut params,own)?;
+    }
+    if names.len() == 0 { put(&mut head,b"unit "); }
+    let wanted = finish(head)?;
+    if !starts_with(&text,&wanted) || wanted.len() > text.len() { no_name(&mut why,b"bad C signature for ",&key)?; return None; }
+    let mut at = wanted.len();
+    if names.len() == 0 {
+        let from = at;
+        at = scratch(&text,from);
+        if at <= from || at > text.len() { no_name(&mut why,b"bad C signature for ",&key)?; return None; }
+        let cell = copy(&text[from..at])?;
+        keep(&mut params,cell)?;
+    }
+    if at >= text.len() || text[at] != 41 { no_name(&mut why,b"bad C signature for ",&key)?; return None; }
+    copy(&text[at+1..text.len()])
+}
+
+// The end of a numbered compiler name, or its start.
+fn scratch(text: &[u8], from: usize) -> usize {
+    if from > text.len() || text.len()-from < 6 || !equal(&text[from..from+5],b"zgsz3") { return from; }
+    let mut end = from+5;
+    for i in from+5..text.len() {
+        if i >= text.len() || text[i] < 48 || text[i] > 57 { break; }
+        end = i+1;
+    }
+    if end == from+5 { return from; }
+    end
+}
+
+fn written(routine: usize, key: &[u8], text: &[u8], params: &mut Vec<Vec<u8>>, why: &mut Reason) -> Option<Vec<u8>> uses alloc {
+    let names = formals(routine)?;
+    let mut head = writer();
+    put(&mut head,b"function ");
+    put(&mut head,&key);
+    if names.len() == 1 && routine != OTHER_MODE { put(&mut head,b" "); }
+    if names.len() != 1 { put(&mut head,b" ("); }
+    if routine == OTHER_MODE { put(&mut head,b"("); }
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if i > 0 { put(&mut head,b", "); }
+        put(&mut head,&names[i]);
+        let own = copy(&names[i])?;
+        keep(&mut params,own)?;
+    }
+    if names.len() != 1 || routine == OTHER_MODE { put(&mut head,b")"); }
+    put(&mut head,b" = ");
+    let wanted = finish(head)?;
+    if !starts_with(&text,&wanted) || wanted.len() > text.len() {
+        if routine == OTHER_MODE { no(&mut why,b"bad implementation clause")?; }
+        no_name(&mut why,b"bad Sail signature for ",&key)?;
+        return None;
+    }
+    if routine == OTHER_MODE { return joined(b"{return(",&text[wanted.len()..text.len()],b")}"); }
+    copy(&text[wanted.len()..text.len()])
+}
+
+// Lower each match on the two security bits to ordered tests.
+fn plain(p: &mut Reader, body: usize, fuel: usize) -> Option<usize> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let n = length(&p.terms,body)?;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let stmt = get(&p.terms,body,i)?;
+        if has_tag(&p.terms,stmt,b"if") {
+            let test = get(&p.terms,stmt,1)?;
+            let first = get(&p.terms,stmt,2)?;
+            let second = get(&p.terms,stmt,3)?;
+            let yes = plain(&mut p,first,fuel-1)?;
+            let other = plain(&mut p,second,fuel-1)?;
+            let own = conditional(&mut p,test,yes,other)?;
+            add(&mut out,own)?;
+        } else if has_tag(&p.terms,stmt,b"match") {
+            let value = get(&p.terms,stmt,1)?;
+            let cases = get(&p.terms,stmt,2)?;
+            let m = length(&p.terms,cases)?;
+            if m == 0 { return None; }
+            let last = get(&p.terms,cases,m-1)?;
+            let rest = get(&p.terms,last,0)?;
+            if !spelled(&p,value,b"[\"var\",\"effective_nse_ns\"]") || !spelled(&p,rest,b"\"_\"") {
+                return refuse(&mut p,b"unsupported match");
+            }
+            let final_body = get(&p.terms,last,1)?;
+            let mut chain = plain(&mut p,final_body,fuel-1)?;
+            for j in 0usize..m-1 {
+                if j+2 > m { return None; }
+                let row = get(&p.terms,cases,m-2-j)?;
+                let pattern = get(&p.terms,row,0)?;
+                if !bits(&p,pattern) { return refuse(&mut p,b"bad security pattern"); }
+                let inner = get(&p.terms,row,1)?;
+                let yes = plain(&mut p,inner,fuel-1)?;
+                chain = tested(&mut p,value,pattern,yes,chain)?;
+            }
+            extend(&p,&mut out,chain)?;
+        } else if joins(&p,stmt) {
+            let value = get(&p.terms,stmt,2)?;
+            let sides = [value];
+            let own = tagged(&mut p.terms,b"return",&sides)?;
+            add(&mut out,own)?;
+        } else { add(&mut out,stmt)?; }
+    }
+    array(&mut p.terms,&out)
+}
+
+fn conditional(p: &mut Reader, test: usize, yes: usize, other: usize) -> Option<usize> uses alloc {
+    let parts = [test,yes,other];
+    tagged(&mut p.terms,b"if",&parts)
+}
+
+fn tested(p: &mut Reader, value: usize, pattern: usize, yes: usize, chain: usize) -> Option<usize> uses alloc {
+    let mut word: Vec<usize> = vec_new();
+    add(&mut word,pattern)?;
+    let literal = tagged(&mut p.terms,b"lit",&word)?;
+    let sides = [value,literal];
+    let test = tagged(&mut p.terms,b"==",&sides)?;
+    let own = conditional(&mut p,test,yes,chain)?;
+    let mut row: Vec<usize> = vec_new();
+    add(&mut row,own)?;
+    array(&mut p.terms,&row)
+}
+
+fn extend(p: &Reader, out: &mut Vec<usize>, chain: usize) -> Option<()> uses alloc {
+    let n = length(&p.terms,chain)?;
+    for i in 0usize..n {
+        let stmt = get(&p.terms,chain,i)?;
+        add(&mut out,stmt)?;
+    }
+    Some(())
+}
+
+fn spelled(p: &Reader, id: usize, word: &[u8]) -> bool uses alloc {
+    let own = encoded(&p.terms,id);
+    match own { Some(text) => equal(&text,&word), None => false, }
+}
+
+fn bits(p: &Reader, id: usize) -> bool uses alloc {
+    spelled(&p,id,b"\"0b00\"") || spelled(&p,id,b"\"0b01\"") || spelled(&p,id,b"\"0b10\"") || spelled(&p,id,b"\"0b11\"")
+}
+
+// A returned pair is spelled as an assignment of a call. The call has two
+// parts and stands alone on the right side.
+fn returns(p: &mut Reader) -> Option<usize> uses alloc {
+    let n = std::json_pool::size(&p.terms);
+    let mut marks = zeroes(n)?;
+    for t in 0usize..n {
+        let mut own = 0usize;
+        let k = match length(&p.terms,t) { Some(size) => size, None => 0, };
+        for i in 0usize..k {
+            let part = get(&p.terms,t,i)?;
+            let mark = slot(&marks,part);
+            if mark == 0 { continue; }
+            if i != 2 || !joins(&p,t) { return refuse(&mut p,b"unexpected Sail tuple return"); }
+        }
+        if called(&p,t,b"\"return:pair\"") {
+            let parts = get(&p.terms,t,2)?;
+            if length(&p.terms,parts) != Some(2) { return refuse(&mut p,b"unexpected Sail tuple return"); }
+            own = 1;
+        }
+        let kept = set(&mut marks,t,own);
+        if !kept { return None; }
+    }
+    Some(n)
+}
+
+fn joins(p: &Reader, t: usize) -> bool uses alloc {
+    if !has_tag(&p.terms,t,b"assign") { return false; }
+    match get(&p.terms,t,1) { Some(id) => spelled(&p,id,b"\"return:pair\""), None => false, }
+}
+
+fn called(p: &Reader, t: usize, word: &[u8]) -> bool uses alloc {
+    if !has_tag(&p.terms,t,b"call") { return false; }
+    match get(&p.terms,t,1) { Some(id) => spelled(&p,id,&word), None => false, }
+}
+
+fn lowered(p: &mut Reader, trailing: &[u8]) -> Option<usize> uses alloc {
+    let body = std::sail_syntax::block(&mut p)?;
+    if !std::sail_syntax::complete(&p) { return refuse(&mut p,&trailing); }
+    if !p.c {
+        let seen = returns(&mut p)?;
+        if seen == usize::MAX { return None; }
+    }
+    let flat = plain(&mut p,body,1000)?;
+    std::sail_syntax::flatten(&mut p,flat)
+}
+
+// Give the reason of a refusal in the words that were read.
+fn failed(first: &mut Reader, p: &Reader, why: &mut Reason) -> Option<usize> uses alloc {
+    if p.error.len() == 0 { return None; }
+    let stop = find(&p.error,b", found [",0);
+    if stop >= p.error.len() || !starts_with(&p.error,b"expected ") || stop < 9 { return no(&mut why,&p.error); }
+    let wanted = copy(&p.error[9..stop])?;
+    let place = origin(&first,&p);
+    if !place.nested && hollow(&first,place.at) { return no(&mut why,b"unexpected Sail tuple return"); }
+    let short = shape(&first,place.at,place.nested)?;
+    first.pos = short.at;
+    let again = if short.text.len() == 0 { asked(&mut first,&wanted) } else { asked(&mut first,&short.text) };
+    if again != None || first.error.len() == 0 { return no(&mut why,&p.error); }
+    no(&mut why,&first.error)
+}
+
+fn asked(p: &mut Reader, wanted: &[u8]) -> Option<usize> uses alloc {
+    expect(&mut p,&wanted)?;
+    Some(0)
+}
+
+fn word(p: &Reader, i: usize, own: &[u8]) -> bool { i < p.words.len() && equal(&p.words[i],&own) }
+
+struct Origin { at: usize, nested: bool }
+
+fn outside(at: usize) -> Origin { Origin { at:at, nested:false } }
+
+// The place in the first words that belongs to the place of p. Within an
+// expression a pair is refused after its first part.
+fn origin(first: &Reader, p: &Reader) -> Origin {
+    let mut from = 0usize;
+    let mut to = 0usize;
+    let total = p.words.len();
+    for step in 0usize..total {
+        if step >= total || from >= p.pos || from >= p.words.len() || to >= first.words.len() || p.pos > p.words.len() {
+            return outside(to);
+        }
+        if !p.c && word(&p,from,b"return:pair") {
+            if first.words.len()-to < 5 { return outside(to); }
+            if p.pos-from < 5 { return Origin { at:to+4, nested:true }; }
+            from += 5;
+            to += 3;
+        } else if p.c && p.words.len()-from > 5 && word(&p,from,b"{") && word(&p,from+5,b"return:pair") {
+            if p.pos-from < 10 || first.words.len()-to < 18 { return outside(to); }
+            from += 10;
+            to += 18;
+        } else {
+            from += 1;
+            to += 1;
+        }
+    }
+    outside(to)
+}
+
+// Does the text before a comma start a returned pair without a part?
+fn hollow(p: &Reader, at: usize) -> bool {
+    if p.c || at < 4 { return false; }
+    word(&p,at-4,b"return") && word(&p,at-3,b"(") && word(&p,at-2,b"(") && word(&p,at-1,b")") && word(&p,at,b",")
+}
+
+struct Place { at: usize, text: Vec<u8> }
+
+// An unusual start value of a pair is refused at its first other word.
+fn shape(p: &Reader, at: usize, nested: bool) -> Option<Place> uses alloc {
+    if nested {
+        let close = copy(b")")?;
+        let inner = Place { at:at, text:close };
+        return Some(inner);
+    }
+    let absent: Vec<u8> = vec_new();
+    if at < 3 || !p.c || !word(&p,at-3,b"struct") || !word(&p,at-2,b"ztuple_z8z5boolzCz0z5boolz9") || !word(&p,at,b"=") {
+        let same = Place { at:at, text:absent };
+        return Some(same);
+    }
+    let wanted = std::byte_fields::split_words(b"= { . ztup0 = false , . ztup1 = false } ;")?;
+    for i in 0usize..wanted.len() {
+        if i >= wanted.len() || at > p.words.len() || i >= p.words.len()-at { return None; }
+        if !word(&p,at+i,&wanted[i]) {
+            let own = copy(&wanted[i])?;
+            let other = Place { at:at+i, text:own };
+            return Some(other);
+        }
+    }
+    None
+}
+
+// Both sides build pairs in a form of their own. In C a call without
+// arguments gives the local that was just declared two false parts.
+fn dialect(first: &Reader, c: bool) -> Option<Reader> uses alloc {
+    if !c {
+        let own = std::sail_syntax::substitute(&first,b"let return (",b"let return:let (")?;
+        return std::sail_syntax::substitute(&own,b"return ( ( ? ,",b"return:pair = ( return:pair ( ? ,");
+    }
+    std::sail_syntax::substitute(&first,b"struct ztuple_z8z5boolzCz0z5boolz9 ? = { . ztup0 = false , . ztup1 = false } ;",
+        b"{ struct ztuple_z8z5boolzCz0z5boolz9 ? ; return:pair ( ) ; }")
+}
+
+fn parse(shared: &mut Reader, key: &[u8], text: &[u8], c: bool, why: &mut Reason) -> Option<usize> uses alloc {
+    let mut first = reader(&text,c);
+    if first.error.len() != 0 { return no(&mut why,&first.error); }
+    let mut p = dialect(&first,c)?;
+    let trailing = concat(b"trailing statements in ",&key)?;
+    let parsed = lowered(&mut p,&trailing);
+    let id = match parsed { Some(body) => body, None => { return failed(&mut first,&p,&mut why); }, };
+    admitted(&p,id,&key,c,&mut why)?;
+    let tree = encoded(&p.terms,id)?;
+    std::json_pool::load(&mut shared.terms,&tree)
+}
+
+fn decimal(text: &[u8]) -> usize {
+    match std::decimal::canonical_u64(&text) { Some(n) => if n < 0x100000000 { n as usize } else { 0 }, None => 0, }
+}
+
+// Jumps lead forward, and only C declares locals.
+fn admitted(p: &Reader, body: usize, key: &[u8], c: bool, why: &mut Reason) -> Option<()> uses alloc {
+    let n = length(&p.terms,body)?;
+    for i in 0usize..n {
+        let stmt = get(&p.terms,body,i)?;
+        let test = has_tag(&p.terms,stmt,b"test");
+        if test || has_tag(&p.terms,stmt,b"jump") {
+            let last = if test { get(&p.terms,stmt,2)? } else { get(&p.terms,stmt,1)? };
+            let own = encoded(&p.terms,last)?;
+            let to = decimal(&own);
+            if to <= i || to > n { no_name(&mut why,b"invalid control transfer in ",&key)?; }
+        }
+        if has_tag(&p.terms,stmt,b"declare") {
+            let ty = get(&p.terms,stmt,2)?;
+            let fine = spelled(&p,ty,b"\"unit\"") || spelled(&p,ty,b"\"bool\"") || spelled(&p,ty,b"\"uint64_t\"") ||
+                spelled(&p,ty,b"\"enum:zSecurityState\"") || spelled(&p,ty,b"\"struct:zSCRType\"") ||
+                spelled(&p,ty,b"\"struct:ztuple_z8z5boolzCz0z5boolz9\"");
+            if !c || !fine {
+                let shown = declaration(&p,stmt)?;
+                no_name(&mut why,b"unsupported C declaration ",&shown)?;
+            }
+        }
+    }
+    Some(())
+}
+
+// A declaration as Python prints it. Its names need no escapes.
+fn declaration(p: &Reader, stmt: usize) -> Option<Vec<u8>> uses alloc {
+    let own = get(&p.terms,stmt,1)?;
+    let ty = get(&p.terms,stmt,2)?;
+    let first = encoded(&p.terms,own)?;
+    let second = encoded(&p.terms,ty)?;
+    let mut out = writer();
+    put(&mut out,b"('declare', ");
+    single(&mut out,&first);
+    put(&mut out,b", ");
+    single(&mut out,&second);
+    put(&mut out,b")");
+    finish(out)
+}
+
+fn single(out: &mut Writer, word: &[u8]) uses alloc {
+    for i in 0usize..word.len() {
+        if word[i] == 34 { put(&mut out,b"'"); } else { put(&mut out,&word[i..i+1]); }
+    }
+}
+
+// The value of a name plus one. Zero is any other name.
+fn constant(word: &[u8], c: bool) -> usize {
+    if equal(&word,b"true") { return TRUE+1; }
+    if equal(&word,b"false") { return FALSE+1; }
+    if equal(&word,b"UNIT") { return UNIT+1; }
+    if equal(&word,b"undefined") { return 1; }
+    if !c {
+        if equal(&word,b"PSTATE.EL") { return STATE; }
+        return shared_constant(&word);
+    }
+    if equal(&word,b"zPSTATE.zEL") { return STATE; }
+    if word.len() == 0 || word[0] != 122 { return 0; }
+    shared_constant(&word[1..word.len()])
+}
+
+fn shared_constant(word: &[u8]) -> usize {
+    if word.len() == 3 && word[0] == 69 && word[1] == 76 && word[2] >= 48 && word[2] <= 51 {
+        return 2*((word[2]-48) as usize)+6;
+    }
+    if equal(&word,b"SS_Secure") { return SECURE+1; }
+    if equal(&word,b"SS_NonSecure") { return SECURE+3; }
+    if equal(&word,b"SS_Realm") { return SECURE+5; }
+    if equal(&word,b"SS_Root") { return ROOT+1; }
+    if equal(&word,b"SCR") { return LEGACY+1; }
+    if equal(&word,b"SCR_EL3") { return MONITOR+1; }
+    if equal(&word,b"FEAT_RME") { return FEATURE+1; }
+    0
+}
+
+fn role(word: &[u8], c: bool, names: &[Vec<u8>]) -> usize {
+    if equal(&word,b"return:pair") { return JOINED; }
+    if !c {
+        if equal(&word,b"not_bool") { return NEGATE; }
+        if equal(&word,b"assert") { return ASSERT; }
+        return shared_role(&word,&names);
+    }
+    if equal(&word,b"UINT64_C") { return NUMBER; }
+    if equal(&word,b"not") { return NEGATE; }
+    if equal(&word,b"sail_assert") { return ASSERT; }
+    if equal(&word,b"z_get_SCRType_NS") { return BIT_GETTER; }
+    if equal(&word,b"z_get_SCR_EL3_Type_NSE") { return GETTER; }
+    if equal(&word,b"z_get_SCR_EL3_Type_NS") { return GETTER+1; }
+    if equal(&word,b"z_get_SCR_Type_NS") { return GETTER+2; }
+    if word.len() == 0 || word[0] != 122 { return FOREIGN; }
+    shared_role(&word[1..word.len()],&names)
+}
+
+fn shared_role(word: &[u8], names: &[Vec<u8>]) -> usize {
+    if equal(&word,b"HaveEL") { return HAVE_EL; }
+    if equal(&word,b"HaveSecureEL2Ext") { return HAVE_SEL2; }
+    if equal(&word,b"IsFeatureImplemented") { return HAVE_FEATURE; }
+    if equal(&word,b"SCR_GEN_read") { return READ; }
+    if equal(&word,b"EL2Enabled") { return HAVE_EL2; }
+    for i in 0usize..names.len() {
+        if i < ROUTINES && equal(&names[i],&word) { return ROUTINE+i; }
+    }
+    UNKNOWN
+}
+
+// Intern the inner text of each string and note both terms.
+fn unquoted(shared: &mut Reader, pairs: &mut Vec<usize>) -> Option<()> uses alloc {
+    let texts = std::json_pool::scalar_texts(&shared.terms)?;
+    for id in 0usize..texts.len() {
+        if id >= texts.len() { return None; }
+        let size = texts[id].len();
+        if size < 2 || !starts_with(&texts[id],b"\"") { continue; }
+        let inner = middle(&texts[id])?;
+        let own = std::json_pool::text(&mut shared.terms,&inner)?;
+        add(&mut pairs,id)?;
+        add(&mut pairs,own)?;
+    }
+    Some(())
+}
+
+fn middle(word: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if word.len() < 2 { return None; }
+    copy(&word[1..word.len()-1])
+}
+
+// Read all bodies of a side. Each routine has two places for parameters.
+fn gathered(shared: &mut Reader, sources: &[Vec<u8>], locations: &[Vec<u8>], names: &[Vec<u8>], c: bool, bodies: &mut Vec<usize>,
+            params: &mut Vec<usize>, places: &mut Vec<usize>, why: &mut Reason) -> Option<()> uses alloc
+{
+    fixed(&mut shared,b"unit SS_Secure SS_NonSecure SS_Realm SS_Root SCR SCR_EL3 FEAT_RME")?;
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= sources.len() || i >= locations.len() { return None; }
+        let mut own: Vec<Vec<u8>> = vec_new();
+        let text = if c { emitted(i,&names[i],&sources[i],&mut own,&mut why)? } else { written(i,&names[i],&sources[i],&mut own,&mut why)? };
+        let body = parse(&mut shared,&names[i],&text,c,&mut why)?;
+        add(&mut bodies,body)?;
+        for j in 0usize..2 {
+            if j < own.len() {
+                let id = std::json_pool::text(&mut shared.terms,&own[j])?;
+                add(&mut params,id)?;
+            } else { add(&mut params,usize::MAX)?; }
+        }
+        let place = std::json_pool::text(&mut shared.terms,&locations[i])?;
+        add(&mut places,tree::symbol(place))?;
+    }
+    Some(())
+}
+
+fn string_values(k: &Code, pairs: &[usize]) -> Option<Vec<usize>> uses alloc {
+    let mut out = zeroes(k.texts.len())?;
+    for i in 0usize..pairs.len() {
+        if i % 2 == 1 || i >= pairs.len() || pairs.len()-i < 2 { continue; }
+        let kept = set(&mut out,pairs[i],tree::symbol(pairs[i+1]));
+        if !kept { return None; }
+    }
+    Some(out)
+}
+
+fn constants(k: &Code, c: bool) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for id in 0usize..k.texts.len() {
+        if id >= k.texts.len() { return None; }
+        add(&mut out,constant(&k.texts[id],c))?;
+    }
+    Some(out)
+}
+
+fn roles(k: &Code, c: bool, names: &[Vec<u8>]) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for id in 0usize..k.texts.len() {
+        if id >= k.texts.len() { return None; }
+        add(&mut out,role(&k.texts[id],c,&names))?;
+    }
+    Some(out)
+}
+
+fn ordered(k: &Code, bodies: &[usize], steps: &mut Vec<usize>, targets: &mut Vec<usize>, starts: &mut Vec<usize>) -> Option<()> uses alloc {
+    for i in 0usize..bodies.len() {
+        if i >= bodies.len() { return None; }
+        add(&mut starts,steps.len())?;
+        for j in 0usize..count(&k,bodies[i]) {
+            if i >= bodies.len() { return None; }
+            let step = child(&k,bodies[i],j)?;
+            add(&mut steps,step)?;
+            let kind = op(&k,step);
+            let to = if kind == tree::TEST || kind == tree::JUMP { tree::target(&k,step)? } else { 0 };
+            add(&mut targets,to)?;
+        }
+    }
+    add(&mut starts,steps.len())
+}
+
+fn bases(n: usize) -> Option<Vec<usize>> uses alloc {
+    if n >= 0x100000000 { return None; }
+    let mut out: Vec<usize> = vec_new();
+    let mut base = 0usize;
+    for i in 0usize..DEPTHS+1 {
+        add(&mut out,base)?;
+        if base >= 0x1000000000000 { return None; }
+        base += n;
+    }
+    Some(out)
+}
+
+fn ask(s: &mut State, kind: usize, why: &mut Reason) -> Option<usize> uses alloc {
+    if s.used >= s.length || s.used >= ANSWERS {
+        s.missing = kind;
+        return None;
+    }
+    if slot(&s.asked,s.used) != kind { return no(&mut why,b"unstable path"); }
+    let v = slot(&s.answers,s.used);
+    s.used = s.used+1;
+    Some(v)
+}
+
+fn truth(v: usize, why: &mut Reason) -> Option<usize> uses alloc {
+    if !is_boolean(v) { return no(&mut why,b"expected a Boolean"); }
+    Some(v)
+}
+
+fn digit(v: usize, why: &mut Reason) -> Option<usize> uses alloc {
+    if v != 5 && v != 7 { return no(&mut why,b"expected a bit"); }
+    Some(v)
+}
+
+fn sort(v: usize) -> usize {
+    if v == 0 { return 0; }
+    if is_boolean(v) { return 1; }
+    if v >= PAIR { return 4; }
+    if v % 2 == 1 { 2 } else { 3 }
+}
+
+fn spot(m: &Model, depth: usize, id: usize) -> usize {
+    let from = slot(&m.bases,depth);
+    if from >= 0x100000000000000 || id >= m.size || id >= 0x100000000 { return usize::MAX; }
+    from+id
+}
+
+fn bound(m: &Model, s: &State, depth: usize, id: usize) -> bool {
+    let stamp = slot(&s.frames,depth);
+    stamp != 0 && slot(&s.stamps,spot(&m,depth,id)) == stamp
+}
+
+fn bind(m: &Model, s: &mut State, depth: usize, id: usize, v: usize) -> Option<()> {
+    let at = spot(&m,depth,id);
+    let kept = set(&mut s.values,at,v);
+    let own = slot(&s.frames,depth);
+    let noted = set(&mut s.stamps,at,own);
+    if !kept || !noted { return None; }
+    Some(())
+}
+
+// The part of a pair that a name selects, one or two.
+fn half(k: &Code, id: usize) -> usize {
+    let part = match tail(&k,id) { Some(at) => at, None => usize::MAX, };
+    if is(&k,part,b"ztup0") { return 1; }
+    if is(&k,part,b"ztup1") { return 2; }
+    0
+}
+
+fn paired(k: &Code, m: &Model, s: &State, depth: usize, id: usize) -> bool {
+    if !bound(&m,&s,depth,id) { return false; }
+    let ty = slot(&s.types,spot(&m,depth,id));
+    ty > 0 && is(&k,ty-1,b"struct:ztuple_z8z5boolzCz0z5boolz9")
+}
+
+fn name_text(k: &Code, id: usize) -> Option<Vec<u8>> uses alloc {
+    if id >= k.texts.len() { return None; }
+    copy(&k.texts[id])
+}
+
+fn refuse_name(k: &Code, why: &mut Reason, text: &[u8], id: usize) -> Option<usize> uses alloc {
+    let own = name_text(&k,id)?;
+    no_name(&mut why,&text,&own)
+}
+
+fn read(k: &Code, m: &Model, s: &mut State, depth: usize, id: usize, why: &mut Reason) -> Option<usize> uses alloc {
+    let fixed_value = slot(&m.constants,id);
+    if fixed_value == STATE { return ask(&mut s,LEVEL,&mut why); }
+    if fixed_value != 0 { return Some(fixed_value-1); }
+    let own = member(&k,id);
+    let base = match own { Some(at) => at, None => id, };
+    let v = if bound(&m,&s,depth,base) { slot(&s.values,spot(&m,depth,base)) } else { 0 };
+    if v == 0 { return refuse_name(&k,&mut why,b"unknown or uninitialized local ",id); }
+    if own == None { return Some(v); }
+    let part = half(&k,id);
+    if !m.c || part == 0 || !paired(&k,&m,&s,depth,base) { return refuse_name(&k,&mut why,b"bad tuple projection ",id); }
+    if v < PAIR || v >= PAIR+9 { return no(&mut why,b"expected a Boolean"); }
+    let both = v-PAIR;
+    truth(if part == 1 { both/3 } else { both%3 },&mut why)
+}
+
+fn admitted_slot(k: &Code, m: &Model, s: &State, depth: usize, id: usize) -> bool {
+    if m.c { return bound(&m,&s,depth,id) && slot(&s.types,spot(&m,depth,id)) != 0; }
+    is(&k,id,b"known") || is(&k,id,b"aarch32") || is(&k,id,b"aarch32_below_el3") || is(&k,id,b"aarch32_at_el1") ||
+        is(&k,id,b"effective_nse_ns")
+}
+
+fn write(k: &Code, m: &Model, s: &mut State, depth: usize, id: usize, v: usize, why: &mut Reason) -> Option<()> uses alloc {
+    let own = member(&k,id);
+    let base = match own { Some(at) => at, None => id, };
+    if !admitted_slot(&k,&m,&s,depth,base) { refuse_name(&k,&mut why,b"nonlocal write ",id)?; }
+    if own == None { return bind(&m,&mut s,depth,base,v); }
+    let part = half(&k,id);
+    if !m.c || part == 0 || !paired(&k,&m,&s,depth,base) { refuse_name(&k,&mut why,b"bad tuple destination ",id)?; }
+    let before = slot(&s.values,spot(&m,depth,base));
+    if before > FALSE && (before < PAIR || before >= PAIR+9) { stop(&mut why,b"a pair is expected")?; return None; }
+    let both = if before < PAIR || before >= PAIR+9 { 0 } else { before-PAIR };
+    let flag = truth(v,&mut why)?;
+    if flag > 2 || both >= 9 { return None; }
+    let next = if part == 1 { 3*flag+both%3 } else { 3*(both/3)+flag };
+    bind(&m,&mut s,depth,base,PAIR+next)
+}
+
+// A value as Python prints it.
+fn shown(k: &Code, v: usize) -> Option<Vec<u8>> uses alloc {
+    if v >= GENERIC {
+        if v == GENERIC { return copy(b"('generic', 0)"); }
+        return copy(b"('generic', 1)");
+    }
+    if v < PAIR { return tree::value(&k,v); }
+    let first = tree::value(&k,((v-PAIR)/3)%3)?;
+    let second = tree::value(&k,(v-PAIR)%3)?;
+    let left = joined(b"(",&first,b", ")?;
+    joined(&left,&second,b")")
+}
+
+fn field(k: &Code, s: &mut State, reg: usize, label: usize, why: &mut Reason) -> Option<usize> uses alloc {
+    let secure = is(&k,label,b"NS");
+    if secure && (reg == GENERIC || reg == GENERIC+1) { return Some(if reg == GENERIC { 5 } else { 7 }); }
+    if reg == MONITOR && is(&k,label,b"NSE") { return ask(&mut s,NSE,&mut why); }
+    if reg == MONITOR && secure { return ask(&mut s,NS,&mut why); }
+    if reg == LEGACY && secure { return ask(&mut s,OLD_NS,&mut why); }
+    let value = shown(&k,reg)?;
+    let own = name_text(&k,label)?;
+    let left = joined(b"(",&value,b", '")?;
+    let text = joined(&left,&own,b"')")?;
+    no_name(&mut why,b"unknown field read ",&text)
+}
+
+fn one(xs: &[usize], v: usize) -> bool {
+    xs.len() == 1 && xs[0] == v
+}
+
+fn unit(m: &Model, xs: &[usize]) -> bool {
+    if m.c { one(&xs,UNIT) } else { xs.len() == 0 }
+}
+
+fn assertion(m: &Model, s: &mut State, routine: usize, xs: &[usize], names: &[Vec<u8>], why: &mut Reason) -> Option<usize> uses alloc {
+    if routine >= names.len() { return None; }
+    let known = routine == MODE || routine == UNREACHABLE || routine == TAG;
+    if !known || xs.len() != (if m.c { 2 } else { 1 }) { return no(&mut why,b"unexpected assertion"); }
+    if xs.len() == 0 { return None; }
+    if m.c && xs.len() == 2 && xs[1] != slot(&m.places,routine) { return no_name(&mut why,b"wrong assertion location in ",&names[routine]); }
+    let holds = truth(xs[0],&mut why)?;
+    if holds == TRUE { return Some(UNIT); }
+    if routine == MODE { return no(&mut why,b"mode known assertion failed"); }
+    s.halt = if routine == UNREACHABLE { 8 } else { 7 };
+    None
+}
+
+// The answer of a call, or ENTER and the number of a routine.
+fn call(k: &Code, m: &Model, s: &mut State, routine: usize, id: usize, xs: &[usize], names: &[Vec<u8>], why: &mut Reason)
+    -> Option<usize> uses alloc
+{
+    let kind = slot(&m.roles,id);
+    if kind == NUMBER || kind == NEGATE || kind == BIT_GETTER {
+        tree::arity(&mut why,1,xs.len())?;
+        if xs.len() != 1 { return None; }
+    }
+    if kind == NUMBER {
+        if sort(xs[0]) != 2 { return no(&mut why,b"invalid UInt64 literal"); }
+        return Some(xs[0]);
+    }
+    if kind == NEGATE {
+        let v = truth(xs[0],&mut why)?;
+        return Some(if v == TRUE { FALSE } else { TRUE });
+    }
+    if kind == ASSERT { return assertion(&m,&mut s,routine,&xs,&names,&mut why); }
+    if kind == BIT_GETTER {
+        if xs[0] != GENERIC && xs[0] != GENERIC+1 { return no(&mut why,b"expected SCR_GEN_read"); }
+        return Some(if xs[0] == GENERIC { 5 } else { 7 });
+    }
+    if kind >= GETTER && kind < GETTER+3 {
+        let reg = if kind == GETTER+2 { LEGACY } else { MONITOR };
+        if !one(&xs,reg) { return no(&mut why,b"wrong SCR getter operand"); }
+        return ask(&mut s,kind-GETTER+NSE,&mut why);
+    }
+    if kind == FOREIGN { return refuse_name(&k,&mut why,b"unknown C operation ",id); }
+    if kind == HAVE_EL && (one(&xs,9) || one(&xs,11)) { return Some(TRUE); }
+    if kind == HAVE_SEL2 && unit(&m,&xs) { return ask(&mut s,SEL2,&mut why); }
+    if kind == HAVE_FEATURE && one(&xs,FEATURE) { return ask(&mut s,RME,&mut why); }
+    if kind == READ && unit(&m,&xs) {
+        let v = ask(&mut s,BIT,&mut why)?;
+        return Some(if v == 5 { GENERIC } else { GENERIC+1 });
+    }
+    if kind == HAVE_EL2 && unit(&m,&xs) { return ask(&mut s,ENABLED,&mut why); }
+    if kind < ROUTINE || kind-ROUTINE >= names.len() || kind-ROUTINE >= ROUTINES {
+        let own = name_text(&k,id)?;
+        if !m.c { return no_name(&mut why,b"unsupported live call ",&own); }
+        if own.len() == 0 { return None; }
+        return no_name(&mut why,b"unsupported live call ",&own[1..own.len()]);
+    }
+    let next = kind-ROUTINE;
+    let asks = next <= OTHER_MODE;
+    if !asks && next != TAG && !unit(&m,&xs) { return no_name(&mut why,b"wrong arguments to ",&names[next]); }
+    if asks {
+        if xs.len() == 0 { return stop(&mut why,b"tuple index out of range"); }
+        if xs[0] != 9 && xs[0] != 11 { return no(&mut why,b"mode query outside EL2 and EL3"); }
+    }
+    Some(ENTER+next)
+}
+
+// A term as Python prints it.
+fn printed(k: &Code, out: &mut Writer, t: usize, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 || t >= k.texts.len() { return None; }
+    if k.texts[t].len() > 0 {
+        let own = tree::value(&k,tree::symbol(t))?;
+        put(&mut out,&own);
+        return Some(());
+    }
+    put(&mut out,b"(");
+    let n = count(&k,t);
+    for i in 0usize..n {
+        if i > 0 { put(&mut out,b", "); }
+        let part = child(&k,t,i)?;
+        if i == 3 && op(&k,t) == tree::ASSIGN {
+            if is(&k,part,b"true") { put(&mut out,b"True"); } else { put(&mut out,b"False"); }
+        } else { printed(&k,&mut out,part,fuel-1)?; }
+    }
+    if n == 1 { put(&mut out,b","); }
+    put(&mut out,b")");
+    Some(())
+}
+
+fn unsupported(k: &Code, t: usize, why: &mut Reason) -> Option<usize> uses alloc {
+    let mut out = writer();
+    printed(&k,&mut out,t,1000)?;
+    let text = finish(out)?;
+    no_name(&mut why,b"unsupported expression ",&text)
+}
+
+fn compared(kind: u8, a: usize, b: usize, why: &mut Reason) -> Option<usize> uses alloc {
+    if sort(a) != sort(b) { return no(&mut why,b"incompatible operands"); }
+    Some(tree::boolean((a == b) == (kind == tree::EQUAL)))
+}
+
+// Evaluate one expression, or run a routine on its arguments. A single
+// function has both parts, since a routine evaluates expressions and an
+// expression can call a routine.
+fn walk(k: &Code, m: &Model, s: &mut State, names: &[Vec<u8>], runs: bool, t: usize, depth: usize, routine: usize,
+        xs: &[usize], fuel: usize, why: &mut Reason) -> Option<usize> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return no(&mut why,b"unsupported control tree"); }
+    if runs {
+        if routine >= ROUTINES { return None; }
+        if depth >= DEPTHS { return no(&mut why,b"unexpected recursion"); }
+        enter(&m,&mut s,depth,routine,&xs,&mut why)?;
+        let from = slot(&m.starts,routine);
+        let end = slot(&m.starts,routine+1);
+        if end < from || end > m.steps.len() { return None; }
+        let size = end-from;
+        let mut pc = 0usize;
+        while pc < size
+            decreases size-pc
+        {
+            let now = pc;
+            pc = now+1;
+            let step = slot(&m.steps,from+now);
+            let seen = set(&mut s.visited,from+now,1);
+            if !seen { return None; }
+            let kind = op(&k,step);
+            if kind == tree::JUMP || kind == tree::TEST {
+                let to = slot(&m.targets,from+now);
+                if to <= now || to > size { return None; }
+                if kind == tree::TEST {
+                    let part = child(&k,step,1)?;
+                    let v = walk(&k,&m,&mut s,&names,false,part,depth,routine,&m.none,fuel-1,&mut why)?;
+                    let holds = truth(v,&mut why)?;
+                    if holds == TRUE { continue; }
+                }
+                pc = to;
+                continue;
+            }
+            if kind == tree::DECLARE {
+                declare(&k,&m,&mut s,depth,step,&mut why)?;
+                continue;
+            }
+            if kind == tree::RETURN || kind == tree::EVALUATE || kind == tree::ASSIGN || kind == tree::TUPLE {
+                let place = if kind == tree::ASSIGN || kind == tree::TUPLE { 2usize } else { 1usize };
+                let whole = child(&k,step,place)?;
+                let mut part = whole;
+                let mut leaves = kind == tree::RETURN;
+                if kind == tree::TUPLE { opened(&k,&m,step,&mut why)?; }
+                if kind == tree::EVALUATE && m.c && begins_pair(&k,&m,whole) {
+                    if now == 0 { return None; }
+                    let before = slot(&m.steps,from+now-1);
+                    write(&k,&m,&mut s,depth,name(&k,before),PAIR+4,&mut why)?;
+                    continue;
+                }
+                if kind == tree::EVALUATE && !m.c && op(&k,whole) == tree::CALL && is(&k,name(&k,whole),b"return") {
+                    let row = child(&k,whole,2)?;
+                    tree::arity(&mut why,1,count(&k,row))?;
+                    part = child(&k,row,0)?;
+                    leaves = true;
+                }
+                let v = walk(&k,&m,&mut s,&names,false,part,depth,routine,&m.none,fuel-1,&mut why)?;
+                if leaves { return Some(v); }
+                if kind == tree::ASSIGN { write(&k,&m,&mut s,depth,name(&k,step),v,&mut why)?; }
+                else if kind == tree::TUPLE { spread(&k,&m,&mut s,depth,step,v,&mut why)?; }
+                else if v != UNIT { return no(&mut why,b"unconsumed expression"); }
+                continue;
+            }
+            let tag = child(&k,step,0)?;
+            return refuse_name(&k,&mut why,b"unsupported live statement ",tag);
+        }
+        if routine >= names.len() { return None; }
+        if m.c || routine != UNREACHABLE { return no_name(&mut why,b"fell off end of ",&names[routine]); }
+        return Some(UNIT);
+    }
+    let kind = op(&k,t);
+    if kind == tree::LIT {
+        let v = name(&k,t);
+        if v != 0 { return Some(v); }
+        let part = child(&k,t,1)?;
+        let own = shown(&k,tree::symbol(part))?;
+        return no_name(&mut why,b"invalid literal for int() with base 0: ",&own);
+    }
+    if kind == tree::STRING { return Some(slot(&m.strings,name(&k,t))); }
+    if kind == tree::VARIABLE { return read(&k,&m,&mut s,depth,name(&k,t),&mut why); }
+    if kind == tree::CALL {
+        let id = name(&k,t);
+        let row = child(&k,t,2)?;
+        let pair = slot(&m.roles,id) == JOINED;
+        let mut values: Vec<usize> = vec_new();
+        for i in 0usize..count(&k,row) {
+            let part = child(&k,row,i)?;
+            let v = walk(&k,&m,&mut s,&names,false,part,depth,routine,&m.none,fuel-1,&mut why)?;
+            if pair {
+                let fine = truth(v,&mut why)?;
+                if fine != v { return None; }
+            }
+            add(&mut values,v)?;
+        }
+        if pair {
+            let a = slot(&values,0);
+            let b = slot(&values,1);
+            if a > 2 || b > 2 { return None; }
+            return Some(PAIR+3*a+b);
+        }
+        let v = call(&k,&m,&mut s,routine,id,&values,&names,&mut why)?;
+        if v < ENTER || depth >= DEPTHS { return Some(v); }
+        return walk(&k,&m,&mut s,&names,true,0,depth+1,v-ENTER,&values,fuel-1,&mut why);
+    }
+    if kind == tree::SLICE {
+        let high = child(&k,t,2)?;
+        if m.c || child(&k,t,3) != Some(high) || op(&k,high) != tree::VARIABLE { return no(&mut why,b"bad Sail getter"); }
+        let part = child(&k,t,1)?;
+        let reg = walk(&k,&m,&mut s,&names,false,part,depth,routine,&m.none,fuel-1,&mut why)?;
+        return field(&k,&mut s,reg,name(&k,high),&mut why);
+    }
+    let strict = kind == tree::EQUAL || kind == tree::UNEQUAL || (!m.c && kind == tree::JOIN) || (m.c && (kind == tree::OR || kind == tree::SHIFT));
+    let lazy = kind == tree::CONDITIONAL || (!m.c && (kind == tree::AND || kind == tree::OR));
+    if kind != tree::NOT && !strict && !lazy { return unsupported(&k,t,&mut why); }
+    let second = if kind == tree::NOT { 0usize } else { child(&k,t,2)? };
+    if kind == tree::SHIFT && !single_shift(&k,second) { return no(&mut why,b"unexpected shift"); }
+    let first = child(&k,t,1)?;
+    let left = walk(&k,&m,&mut s,&names,false,first,depth,routine,&m.none,fuel-1,&mut why)?;
+    if kind == tree::NOT || lazy {
+        let v = truth(left,&mut why)?;
+        if kind == tree::NOT { return Some(if v == TRUE { FALSE } else { TRUE }); }
+        if kind != tree::CONDITIONAL && (v == TRUE) == (kind == tree::OR) { return Some(v); }
+        let part = if kind == tree::CONDITIONAL && v == FALSE { child(&k,t,3)? } else { second };
+        let next = walk(&k,&m,&mut s,&names,false,part,depth,routine,&m.none,fuel-1,&mut why)?;
+        if kind == tree::CONDITIONAL { return Some(next); }
+        return truth(next,&mut why);
+    }
+    if kind == tree::SHIFT {
+        let v = digit(left,&mut why)?;
+        return Some(if v == 7 { 9 } else { 5 });
+    }
+    if kind == tree::JOIN {
+        let v = digit(left,&mut why)?;
+        if v != left { return None; }
+    }
+    let right = walk(&k,&m,&mut s,&names,false,second,depth,routine,&m.none,fuel-1,&mut why)?;
+    if kind == tree::EQUAL || kind == tree::UNEQUAL { return compared(kind,left,right,&mut why); }
+    let low = digit(right,&mut why)?;
+    if kind == tree::OR && left != 5 && left != 9 { return no(&mut why,b"wrong concatenation"); }
+    let high = if kind == tree::OR { left == 9 } else { left == 7 };
+    if !high { return Some(low); }
+    Some(if low == 5 { 9 } else { 11 })
+}
+
+fn begins_pair(k: &Code, m: &Model, t: usize) -> bool {
+    if op(&k,t) != tree::CALL || slot(&m.roles,name(&k,t)) != JOINED { return false; }
+    match child(&k,t,2) { Some(row) => count(&k,row) == 0, None => false, }
+}
+
+fn single_shift(k: &Code, t: usize) -> bool {
+    if op(&k,t) != tree::LIT { return false; }
+    match child(&k,t,1) { Some(id) => is(&k,id,b"1"), None => false, }
+}
+
+fn enter(m: &Model, s: &mut State, depth: usize, routine: usize, xs: &[usize], why: &mut Reason) -> Option<()> uses alloc {
+    if s.active >= 0x100000000 || routine >= ROUTINES { return None; }
+    s.active = s.active+1;
+    let own = s.active;
+    let kept = set(&mut s.frames,depth,own);
+    if !kept { return None; }
+    let mut n = 0usize;
+    for i in 0usize..2 {
+        if slot(&m.params,2*routine+i) != usize::MAX { n = i+1; }
+    }
+    if xs.len() < n { no(&mut why,b"zip() argument 2 is shorter than argument 1")?; }
+    if xs.len() > n { no(&mut why,b"zip() argument 2 is longer than argument 1")?; }
+    for i in 0usize..xs.len() {
+        if i >= xs.len() || i >= 2 { return None; }
+        let id = slot(&m.params,2*routine+i);
+        bind(&m,&mut s,depth,id,xs[i])?;
+        let plain_type = set(&mut s.types,spot(&m,depth,id),0);
+        if !plain_type { return None; }
+    }
+    Some(())
+}
+
+fn declare(k: &Code, m: &Model, s: &mut State, depth: usize, step: usize, why: &mut Reason) -> Option<()> uses alloc {
+    let id = name(&k,step);
+    let ty = child(&k,step,2)?;
+    if bound(&m,&s,depth,id) || slot(&m.constants,id) != 0 { refuse_name(&k,&mut why,b"shadowed C local ",id)?; }
+    if ty >= 0x100000000 { return None; }
+    bind(&m,&mut s,depth,id,0)?;
+    let kept = set(&mut s.types,spot(&m,depth,id),ty+1);
+    if !kept { return None; }
+    Some(())
+}
+
+fn opened(k: &Code, m: &Model, step: usize, why: &mut Reason) -> Option<()> uses alloc {
+    let body = child(&k,step,3)?;
+    if m.c || count(&k,body) != 0 { no(&mut why,b"unexpected binding scope")?; }
+    Some(())
+}
+
+fn spread(k: &Code, m: &Model, s: &mut State, depth: usize, step: usize, v: usize, why: &mut Reason) -> Option<()> uses alloc {
+    if v == GENERIC || v == GENERIC+1 { no(&mut why,b"expected a Boolean")?; }
+    if v < PAIR || v >= PAIR+9 { stop(&mut why,b"a pair is expected")?; return None; }
+    let targets = child(&k,step,1)?;
+    let n = count(&k,targets);
+    let both = v-PAIR;
+    for i in 0usize..n {
+        if i >= 2 { no(&mut why,b"zip() argument 2 is shorter than argument 1")?; }
+        let id = child(&k,targets,i)?;
+        let flag = truth(if i == 0 { both/3 } else { both%3 },&mut why)?;
+        write(&k,&m,&mut s,depth,id,flag,&mut why)?;
+    }
+    if n < 2 { no(&mut why,b"zip() argument 2 is longer than argument 1")?; }
+    Some(())
+}
+
+// The leaf of one path. Without one, missing has the next question.
+fn attempt(k: &Code, m: &Model, s: &mut State, names: &[Vec<u8>], entry: usize, level: usize, why: &mut Reason) -> Option<usize> uses alloc {
+    s.used = 0;
+    s.missing = 0;
+    s.halt = 0;
+    let mut xs: Vec<usize> = vec_new();
+    if entry == ENTRY_MODE { add(&mut xs,tree::integer(level))?; }
+    else if m.c { add(&mut xs,UNIT)?; }
+    let out = walk(&k,&m,&mut s,&names,true,0,0,entry,&xs,FUEL,&mut why);
+    let mut leaf = s.halt;
+    if leaf == 0 {
+        let v = out?;
+        if entry == ENTRY_MODE {
+            let flag = truth(v,&mut why)?;
+            leaf = if flag == TRUE { 6 } else { 5 };
+        } else {
+            if v < SECURE || v > ROOT || v % 2 == 1 { return no(&mut why,b"invalid security value"); }
+            leaf = (v-SECURE)/2+1;
+        }
+    }
+    if s.used != s.length { return no(&mut why,b"unused observation"); }
+    Some(leaf)
+}
+
+fn leaf_name(leaf: usize) -> Option<Vec<u8>> uses alloc {
+    let all = list(b"secure nonsecure realm root mode64 mode32 disabled invalidTag")?;
+    if leaf == 0 || leaf > all.len() { return None; }
+    copy(&all[leaf-1])
+}
+
+fn question(kind: usize) -> Option<Vec<u8>> uses alloc {
+    let all = list(b"pstate sel2 enabled rme generic nse ns legacy")?;
+    if kind == 0 || kind > all.len() { return None; }
+    copy(&all[kind-1])
+}
+
+fn branch(k: &Code, m: &Model, s: &mut State, names: &[Vec<u8>], out: &mut Writer, entry: usize, level: usize, fuel: usize, why: &mut Reason)
+    -> Option<()> uses alloc
+    decreases fuel
+{
+    if s.nodes >= 2048 || s.length > 24 || fuel == 0 { no(&mut why,b"unsupported control tree")?; return None; }
+    s.nodes = s.nodes+1;
+    let leaf = attempt(&k,&m,&mut s,&names,entry,level,&mut why);
+    match leaf {
+        Some(found) => {
+            let own = leaf_name(found)?;
+            put(&mut out,b"\"");
+            put(&mut out,&own);
+            put(&mut out,b"\"");
+            return Some(());
+        },
+        None => {},
+    }
+    let kind = s.missing;
+    if kind == 0 || why.text.len() != 0 { return None; }
+    let own = question(kind)?;
+    put(&mut out,b"[\"");
+    put(&mut out,&own);
+    put(&mut out,b"\"");
+    let place = s.length;
+    if place > 24 { return None; }
+    for i in 0usize..4 {
+        if kind != LEVEL && i >= 2 { continue; }
+        put(&mut out,b",");
+        let v = if kind == LEVEL || kind >= BIT { 2*i+5 } else { i+1 };
+        let asked = set(&mut s.asked,place,kind);
+        let answered = set(&mut s.answers,place,v);
+        if !asked || !answered { return None; }
+        s.length = place+1;
+        branch(&k,&m,&mut s,&names,&mut out,entry,level,fuel-1,&mut why)?;
+        s.length = place;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn decisions(sources: &[Vec<u8>], locations: &[Vec<u8>], c: bool, coverage: &mut Writer, why: &mut Reason) -> Option<Vec<u8>> uses alloc {
+    let names = routines()?;
+    let mut shared = reader(b"",c);
+    let mut bodies: Vec<usize> = vec_new();
+    let mut params: Vec<usize> = vec_new();
+    let mut places: Vec<usize> = vec_new();
+    let mut pairs: Vec<usize> = vec_new();
+    gathered(&mut shared,&sources,&locations,&names,c,&mut bodies,&mut params,&mut places,&mut why)?;
+    unquoted(&mut shared,&mut pairs)?;
+    let k = code(&mut shared)?;
+    let mut steps: Vec<usize> = vec_new();
+    let mut targets: Vec<usize> = vec_new();
+    let mut starts: Vec<usize> = vec_new();
+    ordered(&k,&bodies,&mut steps,&mut targets,&mut starts)?;
+    let values = constants(&k,c)?;
+    let kinds = roles(&k,c,&names)?;
+    let texts = string_values(&k,&pairs)?;
+    let rows = bases(k.texts.len())?;
+    let empty: Vec<usize> = vec_new();
+    let total = k.texts.len();
+    let m = Model { c:c, size:total, steps:steps, targets:targets, starts:starts, params:params, places:places,
+                    constants:values, roles:kinds, strings:texts, bases:rows, none:empty };
+    let size = slot(&m.bases,DEPTHS);
+    if size > 0x100000000 { return None; }
+    let stamps = zeroes(size)?;
+    let locals = zeroes(size)?;
+    let types = zeroes(size)?;
+    let visited = zeroes(m.steps.len())?;
+    let asked = zeroes(ANSWERS)?;
+    let answers = zeroes(ANSWERS)?;
+    let frames = zeroes(DEPTHS+1)?;
+    let mut s = State { asked:asked, answers:answers, length:0, used:0, missing:0, halt:0, nodes:0, active:0, frames:frames,
+                        stamps:stamps, values:locals, types:types, visited:visited };
+    let mut first = writer();
+    branch(&k,&m,&mut s,&names,&mut first,ENTRY_MODE,2,64,&mut why)?;
+    let mut second = writer();
+    branch(&k,&m,&mut s,&names,&mut second,ENTRY_MODE,3,64,&mut why)?;
+    let mut third = writer();
+    branch(&k,&m,&mut s,&names,&mut third,ENTRY_STATE,0,64,&mut why)?;
+    covered(&m,&s,&names,&mut coverage,&mut why)?;
+    let el2 = finish(first)?;
+    let el3 = finish(second)?;
+    let current = finish(third)?;
+    let mut out = writer();
+    put(&mut out,b"{\"current\":");
+    put(&mut out,&current);
+    put(&mut out,b",\"el2\":");
+    put(&mut out,&el2);
+    put(&mut out,b",\"el3\":");
+    put(&mut out,&el3);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn covered(m: &Model, s: &State, names: &[Vec<u8>], out: &mut Writer, why: &mut Reason) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let from = slot(&m.starts,i);
+        let end = slot(&m.starts,i+1);
+        if from > end || end > s.visited.len() { return None; }
+        let mut seen = 0usize;
+        for j in from..end {
+            if j < s.visited.len() && s.visited[j] == 1 && seen < 0x100000000 { seen += 1; }
+        }
+        if seen == 0 { no(&mut why,b"unvisited routine")?; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&names[i]);
+        put(&mut out,b"\":[");
+        number(&mut out,seen as u64);
+        put(&mut out,b",");
+        number(&mut out,(end-from) as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+// The bodies of one side in the order of the routines. A changed part
+// takes the place of its original.
+fn sources(doc: &[u8], side: &[u8], part: &[u8], text: &[u8], why: &mut Reason) -> Option<Vec<Vec<u8>>> uses alloc {
+    let names = routines()?;
+    let at = std::json::field(&doc,0,&side);
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if equal(&names[i],&part) {
+            let changed = copy(&text)?;
+            keep(&mut out,changed)?;
+            continue;
+        }
+        let place = std::json::field(&doc,at,&names[i]);
+        if place >= doc.len() {
+            let label = concat(b"missing function ",&names[i])?;
+            lost(&mut why,&label)?;
+        }
+        let own = std::json_value::string(&doc,place)?;
+        keep(&mut out,own)?;
+    }
+    Some(out)
+}
+
+fn locations(doc: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let names = routines()?;
+    let at = std::json::field(&doc,0,b"locations");
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let place = std::json::field(&doc,at,&names[i]);
+        if place < doc.len() {
+            let own = std::json_value::string(&doc,place)?;
+            keep(&mut out,own)?;
+        } else {
+            let absent: Vec<u8> = vec_new();
+            keep(&mut out,absent)?;
+        }
+    }
+    Some(out)
+}
+
+pub fn trees(record: &[u8], why: &mut Reason) -> Option<Vec<u8>> {
+    let doc = std::json_order::sorted_ascii(&record)?;
+    let places = locations(&doc)?;
+    let left = sources(&doc,b"source",b"",b"",&mut why)?;
+    let mut first = writer();
+    let sail = decisions(&left,&places,false,&mut first,&mut why)?;
+    let right = sources(&doc,b"code",b"",b"",&mut why)?;
+    let mut second = writer();
+    let generated = decisions(&right,&places,true,&mut second,&mut why)?;
+    let source_steps = finish(first)?;
+    let code_steps = finish(second)?;
+    let mut out = writer();
+    put(&mut out,b"{\"sail\":");
+    put(&mut out,&sail);
+    put(&mut out,b",\"generated\":");
+    put(&mut out,&generated);
+    put(&mut out,b",\"coverage\":{\"sail\":");
+    put(&mut out,&source_steps);
+    put(&mut out,b",\"generated\":");
+    put(&mut out,&code_steps);
+    put(&mut out,b"}}");
+    let whole = finish(out)?;
+    if record.len() == 0 { return None; }
+    tree::canonical(&whole)
+}
+
+fn answered(out: &mut Writer, doc: &[u8], c: bool, places: &[Vec<u8>], part: &[u8], text: &[u8], why: &mut Reason) -> Option<()> uses alloc {
+    let side = if c { copy(b"code")? } else { copy(b"source")? };
+    let own = sources(&doc,&side,&part,&text,&mut why)?;
+    let mut steps = writer();
+    let found = decisions(&own,&places,c,&mut steps,&mut why)?;
+    put(&mut out,&found);
+    Some(())
+}
+
+pub fn replies(record: &[u8], edits: &[u8], others: &[u8]) -> Option<Vec<u8>> {
+    let doc = std::json_order::sorted_ascii(&record)?;
+    let places = locations(&doc)?;
+    let list_text = std::json_text::compact(&edits)?;
+    let rows = std::json_value::array_offsets(&list_text,0)?;
+    let known = std::json_text::compact(&others)?;
+    let given = std::json_value::array_offsets(&known,0)?;
+    if rows.len() != given.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= given.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let side = std::json_value::string(&list_text,std::json::item(&list_text,rows[i],0))?;
+        let part = std::json_value::string(&list_text,std::json::item(&list_text,rows[i],1))?;
+        let kind = std::json_value::string(&list_text,std::json::item(&list_text,rows[i],2))?;
+        let text = std::json_value::string(&list_text,std::json::item(&list_text,rows[i],3))?;
+        if !equal(&kind,b"program") {
+            let own = std::json_value::encoded(&known,given[i])?;
+            put(&mut out,&own);
+            continue;
+        }
+        let mut why = tree::reason();
+        let done = answered(&mut out,&doc,equal(&side,b"generated"),&places,&part,&text,&mut why);
+        if done == None {
+            if why.text.len() == 0 { return None; }
+            put(&mut out,b"null");
+        }
+    }
+    put(&mut out,b"]");
+    let whole = finish(out)?;
+    if whole.len() == 0 || record.len() == 0 { return None; }
+    Some(whole)
+}
