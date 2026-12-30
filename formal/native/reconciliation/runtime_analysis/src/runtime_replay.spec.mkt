@@ -1,0 +1,45 @@
+use access_state::State;
+use access_state::nowhere;
+use runtime_paths::Frame;
+use runtime_paths::unframed;
+
+/// The assertion path as handler_checks steps gives it, in rows of
+/// numbers, the signed ones in two's complement. A value is a tag and a number: 0 for the number itself, 1 for
+/// a stack offset, 2 for an image offset and 3 for a preserved register.
+pub struct Schedule {
+    /// Offset, next offset, stack depth, branch kind and branch target.
+    /// Kinds are 0 for none, 1 for b, 2 for bl, 3 for tbnz, 4 for cbnz.
+    pub steps: Vec<usize>,
+    /// Load, instruction, stack offset, size, count and two values.
+    pub transfers: Vec<usize>,
+    /// Register key and value, before the first and after the last step.
+    pub before: Vec<usize>,
+    pub after: Vec<usize>,
+}
+
+spec fn unscheduled() -> Schedule { Schedule { steps:[], transfers:[], before:[], after:[] } }
+
+/// Change one instruction before the replay: 1 reverses its accesses, 2
+/// drops the last one and 3 replaces the first value by a zero of width.
+#[derive(Copy)]
+pub struct Edit { pub kind: usize, pub index: usize, pub width: usize }
+
+/// The number of loads and stores, the stack depth and the stack bytes
+/// that have a value.
+#[derive(Copy)]
+pub struct Counts { pub loads: usize, pub stores: usize, pub depth: usize, pub bytes: usize }
+
+/// Check the registers of a state against rows of the schedule.
+pub fn handoff(f: &mut Frame, s: &State, rows: &[usize]) -> Option<()> uses alloc,io
+    ensures match result { Some(_) => rows.len()%3 == 0, None => true, };
+example handoff(unframed() => unframed(),nowhere(),[1]) admits None;
+example handoff(unframed() => unframed(),nowhere(),[1]) forbids Some(());
+
+/// Execute the image along the schedule and compare every address, stored
+/// or loaded value, branch and stack depth with it. The last registers
+/// and stack bytes must be those of reached.
+pub fn replay(f: &mut Frame, data: &[u8], plan: &Schedule, reached: &State, edit: Edit) -> Option<Counts> uses alloc,io
+    ensures match result { Some(_) => plan.steps.len() > 0, None => true, };
+example replay(unframed() => unframed(),b"",unscheduled(),nowhere(),Edit { kind:0, index:0, width:0 }) admits None;
+example replay(unframed() => unframed(),b"",unscheduled(),nowhere(),Edit { kind:0, index:0, width:0 })
+    forbids Some(Counts { loads:0, stores:0, depth:0, bytes:0 });
