@@ -65,7 +65,7 @@ if [ "$1" = --prepare ]; then
             core_body core_sites index_rows json_display macho partial_bits byte_map \
             core_abi core_ranges duration_text arm64_store byte_multimap cnf_builder \
             forward_edges zip_writer source_lines smtlib binary_frames command_options \
-            bit_patterns lexical_scope
+            bit_patterns lexical_scope sail_syntax
     ) > "$src/standard.mkt"
     sh "$host/input.sh" "$src" catalog tree resolver standard manifest digest files \
         compiler statements expr storage scan modules symbols tokens number emit lex > "$work/input"
