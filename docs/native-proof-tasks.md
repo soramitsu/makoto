@@ -38471,6 +38471,12 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   cancellation and notification. [The source result](../formal/lean/audit/S1/HostMixedShutdownJointInterruptSource.lean)
   requires readiness and restart for both valid park replies
   at every reached boundary, including replies outside the probe.
+* [Recurring accept replies](../formal/lean/audit/S1/HostMixedShutdownPassageRecurring.lean)
+  suffice for a finite poll horizon at a positive cap within
+  the counter range. The probe compared the indexed and direct
+  failure counts at eight small horizons on each tape. At 4,096
+  polls it accepted the predicted cap and refused its successor.
+  It also refused zero and an out-of-range cap.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38510,8 +38516,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 13,540 declarations and 3,516 named conclusions
-in 1,122 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 13,575 declarations and 3,526 named conclusions
+in 1,126 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

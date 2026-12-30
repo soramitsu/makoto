@@ -1,4 +1,4 @@
-import HostMixedShutdownPassageHeader
+import HostMixedShutdownPassageFast
 import HostTaskRoundWorkerCut
 
 /-! The tape has two remaining sockets after the first grant.
@@ -57,6 +57,18 @@ def main (files : List String) : IO Unit := do
     if Shutdown.Joint.Passage.enough 1 3 3 1 remaining || Shutdown.Joint.Passage.enough 1 0 4 1 remaining then bad "short horizon"
     if Shutdown.Joint.Passage.enough 1 3 4 1 remaining == changed then bad "missing socket"
     unless Shutdown.Joint.Passage.enough 1 3 5 1 remaining do bad "later recovery"
+    let check := Shutdown.Joint.Passage.fast 1
+    for polls in [:8] do
+      unless check 3 polls 1 remaining == Shutdown.Joint.Passage.sufficient 1 3 polls 1 remaining do
+        bad "tape scan mismatch"
+    unless check 3 5 1 remaining && !(check 0 5 1 remaining) &&
+        !(check (2^64) 5 (2^64) remaining) do bad "capacity bounds"
+    if check 3 4 1 remaining == changed then bad "count of failed replies"
+    let faults := if changed then 3 else 2
+    let horizon := 4096
+    let target := horizon + 1 - faults
+    unless check target horizon 1 remaining && !(check (target+1) horizon 1 remaining) do
+      bad "large horizon"
     for yes in [false,true] do
       let branch := if yes then [false,true,false] else List.replicate 5 false
       let retries := if yes then 0 else if changed then 2 else 1
@@ -65,4 +77,4 @@ def main (files : List String) : IO Unit := do
       let some (.live 10 w) := done.pool.tasks.read 1 | bad "final parent"
       unless Again.atPC w == 68 && (store w).locals[22]? == some (number 3 .U64) &&
           suffix.length ≤ 5 * (if changed then 5 else 4) + 1 do bad "final loop"
-  IO.println "Checked two Echo tapes, both grant and refusal, retry horizons and arrival at 68."
+  IO.println "Checked two Echo tapes, both grant and refusal, retry horizons, a 4096-poll bound and arrival at 68."

@@ -5319,6 +5319,20 @@ and restart after either park reply, plus the remaining observation
 functions. The policy is an overapproximation for safety. The
 selected traces do not establish the invariant for every caller.
 
+[Recurring accept replies](HostMixedShutdownPassageRecurring.lean)
+give a finite poll horizon at every positive cap within the
+counter range. This allows arbitrarily long gaps. At a reached
+header under the source and pool hypotheses, [an infinite
+schedule](HostMixedShutdownPassageSilent.lean) implies some suffix
+on which every candidate accept fails.
+
+[The indexed scan](HostMixedShutdownPassageFast.lean) gives a
+sufficient test using the first `2*n` replies. It counts failures
+even at positions skipped by a close. If the initial count plus
+`n` covers the cap plus those failures, both grant and refusal
+paths fit the horizon. Failure of this conservative test leaves
+the precise branching check available.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
