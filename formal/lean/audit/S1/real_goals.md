@@ -5470,6 +5470,21 @@ Its depth bounds the number of locks. Each resulting continuation
 still needs a valid return or notification for every unsigned
 counter value. It imposes no fixed absolute return time.
 
+[The counter invariant](HostMixedShutdownPassageBalance.lean)
+counts the live children that have yet to increment the completion
+counter. At a capped listener, their number plus the counter equals
+the number of accepted connections being drained. The proof follows
+the listener through the refusal case and each worker through
+resumption, lock, increment and notification. A short load still
+has a live worker, and a capped worker cannot silently disappear.
+
+[The lifted proof](HostMixedShutdownPassageBalanceCoverage.lean)
+uses the decoded layout, a slice of at least nineteen and a worker
+budget of at least twenty-eight steps. Its remaining worker
+hypothesis concerns positive first reads at successful grants.
+[The nonpositive case](HostMixedShutdownPassageBalanceReceive.lean)
+and wake accounting need no separate assumptions.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
