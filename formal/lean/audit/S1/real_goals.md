@@ -6539,6 +6539,25 @@ and conservatively includes both branches for other calls. These
 checks concern the supported specification shapes and do not prove
 that the executable service terminates.
 
+[The entry proof](HostTypedEntryEquivalence.lean) reads requirements
+from left to right before starting the function. For an admissible
+input within the declared slice bounds it either finds every clause
+true or produces [one first failing position and value](HostTypedEntryDecision.lean).
+No prior precondition proof, receipt or returning run is needed
+for this decision. In [Pair](HostTypedEntryPair.lean), a mismatch
+with the required lengths of four and three fails at the first clause. Only when
+both lengths match does the second clause compare the first bytes.
+[The contract](HostTypedEntrySource.lean) now uses the same evaluation
+relation at both ends of a successful call.
+
+[The exit proof](HostTypedExitWindows.lean) follows Echo after a
+zero exit is enabled. Every further running prefix retains the
+parent and accounts for both drops against the current worker
+values. [Reclamation](HostTypedExitCriterion.lean) requires no live
+worker and no other listener alias. Both checked shutdown frames
+satisfy the alias condition, including the empty record in slot 38.
+This does not require the scheduler to run every worker to completion.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

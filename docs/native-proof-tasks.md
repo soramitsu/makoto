@@ -42988,6 +42988,16 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   definition sites including three recursive edges. The probes refused
   54 and 37 edits respectively. The general source theorem still
   needs arbitrary Core bodies and specification forms.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedEntryProbe.lean" /tmp/windows-pair/inputs`.
+  [Pair](../formal/lean/audit/S1/HostTypedEntryPair.lean) rejected
+  164 lengths and three first bytes and accepted one pair. Seven
+  clause edits and three malformed values failed. The general
+  [first failure proof](../formal/lean/audit/S1/HostTypedEntryDecision.lean)
+  uses ordered evaluation before the function runs.
+* Repeat with `HostTypedExitJoinedProbe.lean`. The [Echo exit proof](../formal/lean/audit/S1/HostTypedExitWindows.lean)
+  covers either listener frame and later running prefixes. Eight
+  schedules exercised zero to three live workers, retirements and
+  aliases. Eventual scheduling and general Core execution remain open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43027,8 +43037,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 34,221 declarations and 6,682 named conclusions
-in 2,338 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 34,355 declarations and 6,722 named conclusions
+in 2,349 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
