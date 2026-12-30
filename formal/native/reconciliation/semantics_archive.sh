@@ -143,9 +143,10 @@ packet, arm, model, out = map(Path, sys.argv[1:])
 files, logs, doc = terminal_boot.call_inputs(packet, arm)
 tables, misses, routes, checked, _ = dispatch_audit.read_generated(model.read_bytes())
 source = dispatch_audit.read_source(packet/"inputs/new/arm-v9.4-a")
-for name, value in dict(files=files, logs=logs, doc=doc, source=source,
+# The order of the groups affects the generated Lean text.
+for name, value in dict(files=files, logs=logs, doc=doc, source=source, tables=source[0],
                         generated=[tables, misses, routes, len(checked)]).items():
-    (out/(name+".json")).write_text(json.dumps(value, default=dispatch_audit.asdict))
+    (out/(name+".json")).write_text(json.dumps(value, default=dispatch_audit.asdict, separators=(",", ":")))
 ' "$packet_dir" "$arm_dir" "$work/joint/armv9.c" "$work/tmp/decoder") || exit 1
     spread "$work/tmp/decoder/files.json" '' "$work/base"
 
@@ -186,7 +187,7 @@ for name, value in dict(files=files, logs=logs, doc=doc, source=source,
     proof_call "$work/tmp/stats" dispatch_tables compare "$source" "$generated"
     proof_call "$work/tmp/modules" dispatch_tables modules "$source" "$generated"
     spread "$work/tmp/modules" '' "$work/dispatch"
-    member "$source" /0 >"$work/tables.json"
+    mv "$work/tmp/decoder/tables.json" "$work/tables.json"
     proof_call "$work/dispatch/DispatchClassification.lean" dispatch_tables classification "$work/tables.json"
     cp "$here/SailFields.lean" "$here/Dispatch.lean" "$here/DispatchExceptions.lean" "$work/dispatch/"
     [ "$(distinct "$work/dispatch")" = 70 ] || proof_die 'changed dispatch model'
