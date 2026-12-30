@@ -38428,6 +38428,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   worker turns with a pending notification. The earlier and
   wrong-slot controls refused that witness. This is a counterexample
   to the raw dispatcher in the model, before any parent wait.
+* [Continuous retirement](../formal/lean/audit/S1/HostWorkerSharedChecked.lean)
+  proves both returns from the decoded worker after a nonpositive
+  first receive. It checks the declarations at 12 and 13, including
+  their ordinary status. The worker probe rejected four declaration
+  edits, incorrect stack depths, missing handles and short budgets
+  for posting and retiring. On a notification the cooperative action
+  retires the selected worker and preserves every other task slot.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38467,8 +38474,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 13,205 declarations and 3,406 named conclusions
-in 1,081 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 13,302 declarations and 3,434 named conclusions
+in 1,094 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

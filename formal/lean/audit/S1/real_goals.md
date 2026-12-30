@@ -5262,6 +5262,19 @@ for `n = rank v + 1`, assuming a slice of at least four and the
 checked duration layout and entry. A rank for the general listener
 and universal readiness still require proof.
 
+[The checked worker return](HostWorkerSharedChecked.lean)
+also checks the status copy and comparison declarations at slots
+12 and 13. This [establishes the store type](HostWorkerSharedStopped.lean)
+for any first nonpositive receive in the checked prefix.
+With the original two handles, at least two frames, and the
+required ticks, the continuous driver returns at tick 27 for
+waiter zero. With waiter one it posts at tick 24 and finishes
+at tick 28. [Notification](HostWorkerSharedNotify.lean)
+requires selection of the corresponding live worker with parent
+ID one. The cooperative step retires just that worker, preserves
+the other task slots and applies the unpark operation. Scheduling
+the selection and consuming the wake are separate duties.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
