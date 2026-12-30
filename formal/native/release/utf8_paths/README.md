@@ -67,6 +67,10 @@ the private scanner against the same image and Core, and runs the four
 machine edits through the independent evaluator. Its receipt includes
 the source fingerprints for the host, interpreter, checker and Lean module.
 
+The [driver](../utf8_result.sh) needs Bash for process substitution and
+starts it when called through `sh`. Fingerprint names are relative to
+`formal/native`.
+
 ## Owned Text assignment
 
 Run the signed assignment against the same public receipt.

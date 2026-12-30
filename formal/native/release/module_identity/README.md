@@ -36,14 +36,23 @@ and the Lean version pinned in `formal/lean`.
 MODULE_IDENTITY_CHECK_LEAN=1 sh formal/native/release/module_identity/test.sh
 bash formal/native/release/module_identity/resolve.sh -I "$work/direct" \
   -I formal/lean/.lake/build/lib/lean -- "$work/direct"/*.olean
-PYTHONPATH=formal/native python3 -B - "$work/direct" <<'PY'
-from pathlib import Path
-import sys
-from core_binding import objects, stale_archive_control
-root = Path(sys.argv[1]).resolve()
-print(len(objects(root, [root])), 'compiled modules')
-print('Rejected stale object', stale_archive_control(root, [root]))
-PY
+bash -euo pipefail -s "$work/direct" <<'SH'
+native=$PWD/formal/native
+work=$(mktemp -d)
+. "$native/release/literal_tools.sh"
+. "$native/release/string_evidence/objects.sh"
+formal=$(cd "$formal" && pwd -P)
+suite=${MAKOTO_STRING_EVIDENCE:-$(literal_build release/string_evidence)}
+export MAKOTO_MODULE_IDENTITY=${MAKOTO_MODULE_IDENTITY:-$(literal_build release/module_identity)}
+mkdir "$work/cache"
+root=$(cd "$1" && pwd -P)
+search=("$root")
+archive_objects "$root"
+echo "$(jq length "$work/objects") compiled modules"
+archive_stale "$root"
+echo "Rejected stale object $(cat "$work/stale")"
+rm -rf "$work"
+SH
 ```
 
 The direct-stack archive for image

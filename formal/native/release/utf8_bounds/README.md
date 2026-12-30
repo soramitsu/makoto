@@ -58,3 +58,23 @@ reports to the actual image and proof files.
 The local fixture also checks the ordered modules and receipt links for
 all five modes. It compares every scalar certificate digest with its exact
 source and rejects nine inconsistent archives or argument lists.
+
+## Driver fixture
+
+```sh
+sh formal/native/release/utf8_bounds/drivers.sh
+```
+
+This runs all five modes on [a small image and Core](fixture/) and
+compares the 29 generated modules and reports with
+[recorded digests](fixture/outputs.sha256) from the Python driver that
+the shell version replaced. The image holds the seven routines in
+[selection.json](selection.json) at their linked addresses. The other
+functions contain padding. It is a model of the release library and not
+an archived build. The script also requires a refusal for six changed
+images, two stale receipts and wrong arguments.
+
+Lean is replaced by a recorder in this test, so it says nothing about the
+theorems. Set `UTF8_BOUNDS_CHECK_LEAN=1` to replay them with the pinned
+toolchain. The checkers come from `KAMOTSU`, or from the `MAKOTO_*`
+variables read by [the driver](../utf8_progress.sh).

@@ -134,6 +134,10 @@ jq -e -s '.[0] as $a | .[1] as $b | .[2] as $c |
   ($b["formal/native/release/slot_stack/prepare.sh"] != null) and
   ($b["formal/native/release/slot_stack/src/tags.mkt"] != null) and
   ($b["formal/native/release/slot_stack/src/scalar.mkt"] != null) and
+  ($a["formal/native/utf8_core.sh"] != null) and
+  ($b["formal/native/release/utf8_result.sh"] != null) and
+  ($c["formal/native/release/utf8_progress.sh"] != null) and
+  ($c["formal/native/release/utf8_bounds/selection.json"] != null) and
   ($b["formal/native/release/utf8_callers.sh"] != null) and
   ($b["formal/native/release/utf8_callers.lean.inc"] != null) and
   ($b["formal/native/release/tagged_paths/src/callers.mkt"] != null) and
