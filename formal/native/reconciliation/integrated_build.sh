@@ -234,7 +234,7 @@ observe_suite() {
     if [ -n "$opt_out" ]; then
         mkdir "$suite/link"
         program=$(joint_link "$build" "$opt_gmp" "$suite/driver" "$stage" "$suite/link") || exit 1
-        (cd "$suite/link" && "$program" <"$suite/inputs" >"$suite/stdout" 2>"$suite/stderr") ||
+        feed "$suite/inputs" "$suite/link" 240 "$program" >"$suite/stdout" 2>"$suite/stderr" ||
             proof_die 'native trial failed'
         set -- run "$(sha "$program")" "$suite/driver" "$suite/inputs" "$suite/expected" "$suite/coverage" \
             "$suite/stdout" "$suite/stderr"

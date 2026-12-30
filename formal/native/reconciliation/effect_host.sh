@@ -174,7 +174,7 @@ refuses() {
 # split_reply HEADER BODY FIRST SECOND: the first number of HEADER is the
 # length of the first part of BODY. Neither part may be empty.
 split_reply() {
-    split_at=$(proof_value "$1" /0)
+    split_at=$(proof_json "$1" /0)
     split_size=$(wc -c <"$2")
     [ "$split_at" -gt 0 ] && [ "$split_at" -lt "$split_size" ] || return 1
     head -c "$split_at" "$2" >"$3"
@@ -209,7 +209,7 @@ boot_link() {
     (cd "$boot/lib" && "$4" -Wl,-reproducible -O0 -DHAVE_SETCONFIG -I "$boot_gmp/include" "$5.c" \
         elf.c rts.c sail.c sail_failure.c sail_config.c cJSON.c "$boot_object" \
         -L "$boot_gmp/lib" -lgmp -lz -o "$boot/lib/$5") >&2 || proof_die 'trial link failed'
-    (cd "$boot/lib" && ulimit -t 120 && "./$5") <"$7" >"$8" 2>"$boot/errors" || proof_die 'native trial failed'
+    feed "$7" "$boot/lib" 120 "./$5" >"$8" 2>"$boot/errors" || proof_die 'native trial failed'
     [ ! -s "$boot/errors" ] || proof_die 'unexpected native diagnostics'
     linked=$(proof_archive digest "$boot/lib/$5")
     rm -rf "$boot"

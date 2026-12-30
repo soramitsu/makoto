@@ -117,5 +117,27 @@ base="--packet $tmp/parent --arm $tmp/parent --archive $tmp/parent"
         --archive "$tmp/parent" --constraints
 }
 
+# A trial program reads its input from a pipe in its own folder. Its status
+# is the status of the command, also if it leaves some input unread.
+mkdir "$tmp/trial"
+awk 'BEGIN{for(i=0;i<20000;i++) print i}' >"$tmp/numbers"
+cat >"$tmp/feed.sh" <<'TRIAL'
+set -eu
+here=$1
+cd "$2"
+. "$here/integrated_host.sh"
+feed numbers trial 5 sh -c 'test -p /dev/stdin && pwd >folder && cat' >copied
+cmp numbers copied
+[ "$(cat trial/folder)" -ef trial ]
+code=0
+feed numbers trial 5 sh -c 'exit "$1"' sh 26 || code=$?
+[ "$code" = 26 ]
+finished=yes
+TRIAL
+sh "$tmp/feed.sh" "$here" "$tmp" || {
+    echo 'integrated_host_test.sh: a trial program got the wrong input or status' >&2
+    exit 1
+}
+
 finished=yes
 echo "Checked $runs commands in $modes modes."
