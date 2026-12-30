@@ -42911,6 +42911,14 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   claims. All variables were declared and all quantified types
   inhabited. It refused 120 changes. General Core rules and the
   execution of arbitrary host and task operations remain open.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedMeaningExecutionProbe.lean" /tmp/windows-pair/inputs`.
+  [The execution rule](../formal/lean/audit/S1/HostTypedRunning.lean)
+  covers 74 bodies with 13 preconditions and 72 postconditions in
+  the model. Four clauses need guards on applications. The probe
+  rejected 18 edits. Five Echo comparisons need a separate argument
+  for the conversion of a field. [Worker handles](../formal/lean/audit/S1/HostTypedSharedMain.lean)
+  keep their published targets across later running states. Final
+  reclamation and arbitrary task programs remain open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -42950,8 +42958,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 31,991 declarations and 6,176 named conclusions
-in 2,205 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 32,216 declarations and 6,239 named conclusions
+in 2,223 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

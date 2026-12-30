@@ -6371,6 +6371,28 @@ the empty sequence domain. The interpretation covers the supported
 definitions and their guards. It is not a semantics for arbitrary
 recursive specifications or a proof of every source postcondition.
 
+[The checked execution rule](HostTypedRunning.lean) uses one
+interpretation for the regenerated questions and for calls in the
+contracts of all executable functions. The [scan](HostTypedMeaningContracts.lean)
+checks the guards on the four clauses that need them. It uses
+[returned loan slots](HostTypedMeaningLoans.lean) for Ledger,
+[both parser results](HostTypedMeaningPortPost.lean) for Echo and
+[the traversal domain](HostTypedMeaningVisitPost.lean) for Workspace.
+Its [package conclusion](HostTypedMeaningScheduled.lean) includes calls
+outside the entry point and uses the same scheduling hypotheses as
+the frame proof. Five Echo field comparisons pass through a conversion
+represented by a unit value in the current specification model. This
+theorem alone does not establish the intended field comparisons.
+
+[Shared frames](HostTypedSharedMain.lean) link the worker's two
+handles to the published cells. Every reachable running pool with
+a live worker retains the mutex and the atomic cell. Neither identity
+can be removed or reassigned in later running states, even if that
+worker has retired. The sent and received counts stay bounded with
+sent at most received. Both grow monotonically. The separate atomic
+counter is a residue of a nondecreasing natural count and can wrap.
+The proof does not describe reclamation after final exit.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
