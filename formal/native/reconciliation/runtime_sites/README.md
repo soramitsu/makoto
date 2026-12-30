@@ -24,6 +24,12 @@ that settle the calls outside a bound.
 * [report.mkt](src/report.mkt) settles each use and refuses an open one.
 * [aliases.mkt](src/aliases.mkt) follows shared cells through parameters.
 
+The analysis ignores branch conditions, so a bound also covers paths that
+cannot run. Two simplifications are trusted. A variable that is assigned
+several times keeps one value within one length expression. Zeroing scratch
+storage with `RECREATE` is not an assignment. A use whose bound misses the
+precondition has to name the Sail guard that excludes it.
+
 The reader is stricter than the script it replaces. A model has to be ASCII.
 A helper has at most two operands, and an expression with a value above 128
 bits is refused. A parameter list has to stay on one line.

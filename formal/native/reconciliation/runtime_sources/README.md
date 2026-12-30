@@ -44,7 +44,7 @@ From the checkout, with a Kamotsu built from it, run
 sh formal/native/reconciliation/runtime_sources/test.sh
 ```
 
-An executable can be given as the argument. The test needs `jq`. Its 113
+An executable can be given as the argument. The test needs `jq`. Its 119
 cases use the original `sail.c`, the committed Lean modules and small
 listings. The expected digests and refusals come from the scripts, except for the
 refusal of `joint_link` in a static driver. That name did not exist then.

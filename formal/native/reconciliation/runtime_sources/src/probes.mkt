@@ -207,6 +207,31 @@ fn summed(line: &[u8], names: &[u8], words: u64) -> Option<bool> uses alloc {
     Some(balanced(&values,words))
 }
 
+// The start of the line of one function. The mixed probe prints the
+// functions in the order of the plan. The other probe has its own order.
+fn row_start(output: &[u8], from: usize, key: &[u8], any: bool) -> Option<usize> uses alloc {
+    let mut p = from;
+    while p < output.len() decreases output.len()-p {
+        let end = line_end(&output,p);
+        if end < p || end >= output.len() { return None; }
+        let found = observation(&output,p,end,&key);
+        match found { Some(v) => { return Some(p); }, None => {}, }
+        if !any { return None; }
+        p = end+1;
+    }
+    None
+}
+
+fn line_count(output: &[u8], from: usize) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..output.len()
+        invariant n <= i
+    {
+        if i >= from && output[i] == 10 { n += 1; }
+    }
+    n
+}
+
 pub fn counted(plan: &[u8], output: &[u8], words: u64, note: &mut Vec<u8>) -> Option<Vec<u8>> {
     let strict = seek(&plan,b"\"strict\":true",0) < plan.len();
     let end = line_end(&output,0);
@@ -221,15 +246,18 @@ pub fn counted(plan: &[u8], output: &[u8], words: u64, note: &mut Vec<u8>) -> Op
     let count = rows(&plan,b"functions");
     let mut out = writer();
     put(&mut out,b"{\"calls\":{");
-    let mut from = if end < output.len() { end+1 } else { end };
+    let start = if end < output.len() { end+1 } else { end };
+    let mut from = start;
     let mut wrong = false;
     for i in 0usize..count {
         let key = cell(&plan,b"functions",i,0)?;
-        let line = line_end(&output,from);
-        let found = observation(&output,from,line,&key);
+        let place = row_start(&output,if strict { start } else { from },&key,strict);
+        let p = match place { Some(p) => p, None => output.len(), };
+        let line = line_end(&output,p);
+        let found = observation(&output,p,line,&key);
         let known = match found { Some(v) => true, None => false, };
         let row = match found { Some(v) => v, None => [0u64,0,0], };
-        if !known || line >= output.len() || line < from {
+        if !known || line >= output.len() || line < p {
             say(&mut note,b"probe inventory",b"");
             return None;
         }
@@ -254,7 +282,10 @@ pub fn counted(plan: &[u8], output: &[u8], words: u64, note: &mut Vec<u8>) -> Op
             put(&mut out,b"}");
         }
     }
-    if from != output.len() || count == 0 {
+    // Each function has one line, and there is no other line.
+    if (!strict && from != output.len()) || line_count(&output,start) != count || output.len() == 0
+        || output[output.len()-1] != 10 || count == 0
+    {
         say(&mut note,b"probe inventory",b"");
         return None;
     }
