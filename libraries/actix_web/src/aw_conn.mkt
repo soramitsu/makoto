@@ -1301,6 +1301,12 @@ fn encode_open_head(out: &mut [u8], d: &RequestData, resp: &Response, cfg: &Sett
     put(&mut out, q, b"\r\n")
 }
 
+/// Whether a response with this status ends with its head (RFC 9112 6.3). A client reads
+/// any body bytes after it as the start of the next response.
+fn no_body(status: u16) -> bool {
+    (status >= 100 && status < 200) || status == 204 || status == 304
+}
+
 /// Write the head of a streamed response and return the stream mode.
 fn stream_head(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, d: &RequestData, resp: &Response, cfg: &Settings) -> u8
     uses alloc, net, thread, time
@@ -1309,9 +1315,10 @@ fn stream_head(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &m
         st.closing = true;
         return S_DEAD;
     }
-    let chunked: bool = d.minor == 1;
+    let bodiless: bool = no_body(resp.status);
+    let chunked: bool = d.minor == 1 && !bodiless;
     let keep0: bool = decide_keep(&mut st, &d, &resp, &cfg, K_STREAM);
-    let keep: bool = keep0 && chunked;
+    let keep: bool = keep0 && d.minor == 1;
     if !keep {
         st.closing = true;
     }
@@ -1336,7 +1343,7 @@ fn stream_head(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &m
     if !ok {
         return S_DEAD;
     }
-    if d.is_head() {
+    if d.is_head() || bodiless {
         return S_HEAD;
     }
     if chunked { S_CHUNKED } else { S_RAW }

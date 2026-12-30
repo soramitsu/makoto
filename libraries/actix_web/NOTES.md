@@ -266,6 +266,7 @@ codec and the close handshake.
 | `Date` on every response | `aw_date::http_date` | actix-http `date.rs` |
 | 101: status line, headers, `connection: upgrade`, no length | `upgrade` | `ResponseBuilder::upgrade`, `ws::handshake_response` |
 | streaming: chunked on 1.1, close-delimited on 1.0 | `start_stream` | encoder `BodySize::Stream` |
+| streamed 1xx, 204 and 304: the head alone, no `transfer-encoding`, chunks dropped | `start_stream`, `no_body` | RFC 9112 6.1 and 6.3 (not compared with the pinned encoder) |
 
 Note on 415: actix-web 4.15 answers a JSON content-type error with **400**,
 not 415 (`JsonPayloadError::status_code`: only `OverflowKnownLength` and
