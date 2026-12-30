@@ -1,0 +1,445 @@
+use records::fields;
+use records::keep;
+use records::parsed;
+use records::refused;
+use records::symbol;
+use std::byte_writer::Writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::json::is_value;
+use std::json_string::encode_ascii;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+// One line of output.
+fn line(out: &mut Writer) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() > 1, None => true, }
+{
+    let text = take(&mut out)?;
+    if text.len() == 0 { return None; }
+    concat(&text,b"\n")
+}
+
+fn value(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let text = encoded(&doc,pos)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn digit(byte: u8) -> bool { byte >= 48 && byte <= 57 }
+
+fn letter(byte: u8) -> bool {
+    digit(byte) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+}
+
+fn word_before(text: &[u8], start: usize) -> bool {
+    start > 0 && start <= text.len() && letter(text[start-1])
+}
+
+// The end of a temporary at a position, or the position itself. Sail
+// numbers them zghz3N, and zgsz3N for a local tuple.
+fn temporary(text: &[u8], start: usize, prefix: &[u8]) -> usize
+    ensures start <= text.len() ==> start <= result && result <= text.len()
+{
+    if start > text.len() || text.len()-start <= prefix.len() { return start; }
+    let first = start+prefix.len();
+    if !equal(&text[start..first],&prefix) { return start; }
+    let mut at = first;
+    while at < text.len() && digit(text[at])
+        invariant first <= at && at <= text.len()
+        decreases text.len()-at
+    {
+        at = at+1;
+    }
+    if at == first { start } else { at }
+}
+
+// Match a pattern at one position. @ stands for a numbered temporary and %
+// for a local tuple. The result has both ends of the match and of each of them.
+// It is empty if the pattern does not match.
+fn matching(text: &[u8], start: usize, pattern: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    let mut at = start;
+    for j in 0usize..pattern.len() {
+        if at >= text.len() { return Some(out); }
+        if pattern[j] == 64 || pattern[j] == 37 {
+            let prefix = if pattern[j] == 64 { b"zghz3" } else { b"zgsz3" };
+            let stop = temporary(&text,at,&prefix);
+            if stop <= at { return Some(out); }
+            keep(&mut ends,at)?;
+            keep(&mut ends,stop)?;
+            at = stop;
+        } else {
+            if text[at] != pattern[j] { return Some(out); }
+            at = at+1;
+        }
+    }
+    keep(&mut out,start)?;
+    keep(&mut out,at)?;
+    keep_all(&mut out,&ends)?;
+    Some(out)
+}
+
+// Every match that starts a word: the offsets of all of them in one list
+// and the place of its first offset there for each.
+struct Spots { starts: Vec<usize>, items: Vec<usize> }
+
+fn keep_all(list: &mut Vec<usize>, items: &[usize]) -> Option<()> uses alloc {
+    for i in 0usize..items.len() { keep(&mut list,items[i])?; }
+    Some(())
+}
+
+fn spots(text: &[u8], pattern: &[u8]) -> Option<Spots> uses alloc {
+    let mut out = Spots { starts: vec_new(), items: vec_new() };
+    let mut size = 0usize;
+    while size < pattern.len() && pattern[size] != 64 && pattern[size] != 37
+        invariant size <= pattern.len()
+        decreases pattern.len()-size
+    {
+        size = size+1;
+    }
+    if size == 0 { return None; }
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let start = find(&text,&pattern[0..size],pos);
+        if start >= text.len() || start < pos { break; }
+        let ends = matching(&text,start,&pattern)?;
+        if ends.len() != 0 && !word_before(&text,start) {
+            let place = out.items.len();
+            keep(&mut out.starts,place)?;
+            keep_all(&mut out.items,&ends)?;
+        }
+        pos = start+1;
+    }
+    Some(out)
+}
+
+// One whole match, item 0, or one of its temporaries.
+fn cut(text: &[u8], all: &Spots, index: usize, item: usize) -> Option<Vec<u8>> uses alloc {
+    if item > 16 || index >= all.starts.len() { return None; }
+    let base = all.starts[index];
+    if base > 1048576 { return None; }
+    let at = base+2*item;
+    if at+1 >= all.items.len() { return None; }
+    let a = all.items[at];
+    let b = all.items[at+1];
+    if a > b || b > text.len() { return None; }
+    copy(&text[a..b])
+}
+
+fn unclear(text: &[u8]) -> Option<()> uses alloc,io {
+    let p = parsed(&text)?;
+    let name = string(&p.name,0)?;
+    refused(b"missing or ambiguous mutation site in ",&name)
+}
+
+// The only match of a pattern, or its first temporary.
+fn unique(text: &[u8], pattern: &[u8], inner: bool) -> Option<Vec<u8>> uses alloc,io {
+    let list = spots(&text,&pattern)?;
+    if list.starts.len() != 1 { unclear(&text)?; return None; }
+    if inner { return cut(&text,&list,0,1); }
+    cut(&text,&list,0,0)
+}
+
+fn three(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&a);
+    put(&mut out,&b);
+    put(&mut out,&c);
+    take(&mut out)
+}
+
+fn five(a: &[u8], b: &[u8], c: &[u8], d: &[u8], e: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let first = three(&a,&b,&c)?;
+    three(&first,&d,&e)
+}
+
+// The text of a definition and its place among the definitions.
+struct Body { half: usize, place: usize, text: Vec<u8> }
+
+fn body(doc: &[u8], half: usize, tag: u64) -> Option<Body> uses alloc {
+    let top = fields(&doc,0,2)?;
+    if half >= top.len() { return None; }
+    let list = array_offsets(&doc,top[half])?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let row = fields(&doc,list[i],2)?;
+        let n = unsigned(&doc,row[0])?;
+        if n == tag {
+            let texts = fields(&doc,row[1],2)?;
+            let text = string(&doc,texts[1])?;
+            return Some(Body { half:half, place:i, text:text });
+        }
+    }
+    None
+}
+
+// Replace the only occurrence of a text and add one row to the plan.
+struct Plan { out: Writer, size: usize }
+
+fn change(p: &mut Plan, b: &Body, label: &[u8], before: &[u8], after: &[u8], reason: &[u8], kind: &[u8], request: &[u8])
+    -> Option<()> uses alloc,io
+{
+    if before.len() == 0 || occurrences(&b.text,&before) != 1 { refused(b"ambiguous scratch control ",&label)?; }
+    let at = find(&b.text,&before,0);
+    if at >= b.text.len() || b.text.len()-at < before.len() { return None; }
+    let next = at+before.len();
+    let head = copy(&b.text[0..at])?;
+    let tail = copy(&b.text[next..b.text.len()])?;
+    let text = three(&head,&after,&tail)?;
+    let quoted = encode_ascii(&text)?;
+    if p.size != 0 { put(&mut p.out,b","); }
+    put(&mut p.out,b"[\"");
+    put(&mut p.out,&label);
+    put(&mut p.out,b"\",\"");
+    put(&mut p.out,&kind);
+    put(&mut p.out,b"\",");
+    number(&mut p.out,b.half as u64);
+    put(&mut p.out,b",");
+    number(&mut p.out,b.place as u64);
+    put(&mut p.out,b",");
+    put(&mut p.out,&quoted);
+    put(&mut p.out,b",\"");
+    put(&mut p.out,&reason);
+    put(&mut p.out,b"\",");
+    put(&mut p.out,&request);
+    put(&mut p.out,b"]");
+    p.size = 1;
+    Some(())
+}
+
+fn resets(p: &mut Plan, b: &Body, request: &[u8]) -> Option<()> uses alloc,io {
+    let rd = unique(&b.text,b"CONVERT_OF(lbits, fbits)(&@, zRd, UINT64_C(5) , true);",true)?;
+    let rn = unique(&b.text,b"CONVERT_OF(lbits, fbits)(&@, zRn, UINT64_C(5) , true);",true)?;
+    let pattern = three(b"sail_unsigned(&@, ",&rd,b");")?;
+    let at = unique(&b.text,&pattern,true)?;
+    let reset = three(b"RECREATE(sail_int)(&",&at,b");")?;
+    let other = three(b"RECREATE(lbits)(&",&at,b");")?;
+    let right = five(b"sail_unsigned(&",&at,b", ",&rd,b")")?;
+    let wrong = five(b"sail_unsigned(&",&at,b", ",&rn,b")")?;
+    change(&mut p,&b,b"missingReset",&reset,b"",b"missing or repeated RECREATE",b"static",b"null")?;
+    change(&mut p,&b,b"wrongResetType",&reset,&other,b"wrong managed types",b"static",b"null")?;
+    change(&mut p,&b,b"earlyRead",&right,&wrong,b"read before definition",b"decode",&request)
+}
+
+fn tuples(p: &mut Plan, b: &Body, request: &[u8]) -> Option<()> uses alloc,io {
+    let create = unique(&b.text,b"CREATE(ztuple_z8z5bvzCz0z5bv4z9)(&%);",false)?;
+    if create.len() < 6 { return None; }
+    let kill = three(b"KILL",&create[6..create.len()],b"")?;
+    let twice = three(&create,b"\n",&create)?;
+    let again = three(&kill,b"\n",&kill)?;
+    change(&mut p,&b,b"missingCreation",&create,b"",b"no preceding reset",b"execute",&request)?;
+    change(&mut p,&b,b"doubleCreation",&create,&twice,b"duplicate CREATE",b"execute",&request)?;
+    change(&mut p,&b,b"missingKill",&kill,b"",b"live local tuple",b"execute",&request)?;
+    change(&mut p,&b,b"doubleKill",&kill,&again,b"unmatched tuple KILL",b"execute",&request)?;
+    change(&mut p,&b,b"retiredRead",b"/* conversions */",&kill,b"read before definition",b"execute",&request)
+}
+
+fn elements(p: &mut Plan, b: &Body) -> Option<()> uses alloc,io {
+    let temp = unique(&b.text,b"CONVERT_OF(sail_int, mach_int)(&@, zn);",true)?;
+    let first = three(b"(&",&temp,b", zn)")?;
+    change(&mut p,&b,b"borrowedWrite",&first,b"(&zelements, zn)",b"write to borrowed cell",b"static",b"null")?;
+    let list = spots(&b.text,b"zElem_set(&@, @, @, @, @);")?;
+    let mut count = 0usize;
+    let mut place = 0usize;
+    for i in 0usize..list.starts.len() {
+        let one = cut(&b.text,&list,i,1)?;
+        let two = cut(&b.text,&list,i,2)?;
+        if equal(&one,&two) {
+            if count == 0 { place = i; }
+            if count < 3 { count = count+1; }
+        }
+    }
+    if count != 2 { refused(b"missing vector control locations",b"")?; }
+    let dest = cut(&b.text,&list,place,1)?;
+    let width = cut(&b.text,&list,place,4)?;
+    let last = cut(&b.text,&list,place,5)?;
+    let right = three(&width,b", ",&last)?;
+    let wrong = three(&width,b", ",&dest)?;
+    let from = three(&right,b");",b"")?;
+    let to = three(&wrong,b");",b"")?;
+    change(&mut p,&b,b"aliasedElement",&from,&to,b"unsafe overlapping arguments",b"static",b"null")
+}
+
+fn shadow(p: &mut Plan, b: &Body) -> Option<()> uses alloc,io {
+    let first = unique(&b.text,b"struct zFPCRType @;",false)?;
+    if first.len() < 16 { return None; }
+    let second = three(b"struct zAccessDescriptor",&first[16..first.len()],b"")?;
+    change(&mut p,&b,b"wrongShadow",&first,&second,b"incorrect shadow type",b"static",b"null")
+}
+
+// The fields and arguments of the first site of a decoder.
+fn example_of(picked: &[u8], tag: u64) -> Option<Vec<u8>> uses alloc {
+    let list = array_offsets(&picked,0)?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let row = fields(&picked,list[i],5)?;
+        let n = unsigned(&picked,row[2])?;
+        if n == tag {
+            let mut out = writer();
+            put(&mut out,b"[");
+            value(&mut out,&picked,row[3])?;
+            put(&mut out,b",");
+            value(&mut out,&picked,row[4])?;
+            put(&mut out,b"]");
+            return take(&mut out);
+        }
+    }
+    None
+}
+
+// The number and arguments of the first request of a routine.
+fn request_of(doc: &[u8], tag: u64) -> Option<Vec<u8>> uses alloc {
+    let list = array_offsets(&doc,0)?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let row = fields(&doc,list[i],3)?;
+        let n = unsigned(&doc,row[0])?;
+        if n == tag {
+            let mut out = writer();
+            put(&mut out,b"[");
+            value(&mut out,&doc,row[0])?;
+            put(&mut out,b",");
+            value(&mut out,&doc,row[1])?;
+            put(&mut out,b"]");
+            return take(&mut out);
+        }
+    }
+    None
+}
+
+pub fn controls(pairs: &[u8], selected: &[u8], jobs: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&pairs)?;
+    let picked = compact(&selected)?;
+    let list = compact(&jobs)?;
+    let decoder = body(&doc,0,18)?;
+    let adder = body(&doc,1,8)?;
+    let vector = body(&doc,1,24)?;
+    let float = body(&doc,1,6)?;
+    let first = example_of(&picked,18)?;
+    let second = request_of(&list,8)?;
+    let mut p = Plan { out: writer(), size: 0 };
+    put(&mut p.out,b"[");
+    resets(&mut p,&decoder,&first)?;
+    tuples(&mut p,&adder,&second)?;
+    elements(&mut p,&vector)?;
+    shadow(&mut p,&float)?;
+    put(&mut p.out,b"]");
+    line(&mut p.out)
+}
+
+// The offsets of one row of the plan.
+fn chosen(doc: &[u8], index: usize) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result { Some(row) => row.len() == 7, None => true, }
+{
+    let rows = array_offsets(&doc,0)?;
+    if index >= rows.len() { return None; }
+    fields(&doc,rows[index],7)
+}
+
+pub fn edited(plan: &[u8], index: usize) -> Option<Vec<u8>> {
+    let doc = compact(&plan)?;
+    let row = chosen(&doc,index)?;
+    let text = string(&doc,row[4])?;
+    let p = parsed(&text)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    put(&mut out,&p.name);
+    put(&mut out,b",");
+    value(&mut out,&doc,row[4])?;
+    put(&mut out,b",");
+    put(&mut out,&p.words);
+    put(&mut out,b",");
+    put(&mut out,&p.code);
+    put(&mut out,b"]]");
+    line(&mut out)
+}
+
+pub fn probe(enums: &[u8], plan: &[u8], index: usize, nofold: bool) -> Option<Vec<u8>> {
+    let names = compact(&enums)?;
+    let doc = compact(&plan)?;
+    let row = chosen(&doc,index)?;
+    let text = string(&doc,row[4])?;
+    let request = fields(&doc,row[6],2)?;
+    let p = parsed(&text)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&names);
+    if nofold { put(&mut out,b",1,[[\"probe\",["); } else { put(&mut out,b",0,[[\"probe\",["); }
+    put(&mut out,&p.name);
+    put(&mut out,b",");
+    put(&mut out,&p.params);
+    put(&mut out,b",");
+    put(&mut out,&p.code);
+    put(&mut out,b"],");
+    value(&mut out,&doc,request[0])?;
+    put(&mut out,b",");
+    value(&mut out,&doc,request[1])?;
+    put(&mut out,b"]]]");
+    line(&mut out)
+}
+
+pub fn history(plan: &[u8], index: usize, answers: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&plan)?;
+    let replies = compact(&answers)?;
+    let row = chosen(&doc,index)?;
+    let text = string(&doc,row[4])?;
+    let p = parsed(&text)?;
+    let list = fields(&replies,0,1)?;
+    let answer = fields(&replies,list[0],3)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    put(&mut out,&p.name);
+    put(&mut out,b",[],");
+    if is_value(&replies,answer[0],b"null") { put(&mut out,b"null"); } else {
+        let name = string(&replies,answer[0])?;
+        let c = symbol(&name)?;
+        put(&mut out,b"\"");
+        put(&mut out,&c);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b",");
+    value(&mut out,&replies,answer[2])?;
+    put(&mut out,b"]]");
+    line(&mut out)
+}
+
+pub fn complete(answers: &[u8]) -> Option<Vec<u8>> {
+    let replies = compact(&answers)?;
+    let list = fields(&replies,0,1)?;
+    let answer = fields(&replies,list[0],3)?;
+    if is_value(&replies,answer[0],b"null") { refused(b"incomplete decoder trace",b"")?; }
+    let mut out = writer();
+    value(&mut out,&replies,answer[1])?;
+    line(&mut out)
+}
+
+pub fn job(plan: &[u8], index: usize) -> Option<Vec<u8>> {
+    let doc = compact(&plan)?;
+    let row = chosen(&doc,index)?;
+    let request = fields(&doc,row[6],2)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    value(&mut out,&doc,request[0])?;
+    put(&mut out,b",");
+    value(&mut out,&doc,request[1])?;
+    put(&mut out,b",");
+    value(&mut out,&doc,row[4])?;
+    put(&mut out,b"]]");
+    line(&mut out)
+}

@@ -14,6 +14,7 @@ sh run.sh EXECUTABLE MODE JOBS [ROUTINES]
 | --- | --- | --- |
 | `states` | rows of tag, arguments, `[SAIL,C]`, a flag for the ordinary comparison and feature profiles | Z3's version, then calls, guards and shared nodes of every path, or the refusal |
 | `effects` | `[[[TAG,[SAIL,C]],...],REQUESTS]` | report by routine, number of requests and paths, calls, and the nodes |
+| `traces` | rows of tag, arguments and C | the choices and fetched statements of every path of the C body, and `null` or the refusal |
 | `expressions` | terms in prefix form | the same trees as in `states` |
 | `projections` | `[[TAG,[SAIL,C],[ARGUMENTS,...],COORDINATED],...]` | for each request the Lean program, its paths and its calls, or the refusal |
 | `partitions` | `[HELPERS,[[EDIT,[TRANSFER,...]],...]]` | for each transfer its inner calls, `null` for an alignment abort, or the refusal |
@@ -21,11 +22,13 @@ sh run.sh EXECUTABLE MODE JOBS [ROUTINES]
 | `definitions` | `[[NAME,[SAIL,C]],...]` | the parsed helpers for [memory_helpers](../memory_helpers/README.md) |
 
 A tag counts from one in ROUTINES, by default
-[targets.json](../decode_programs/targets.json). `states-nofold` and
-`effects-nofold` assign zero in `undefined_int`, as the unfolded emulator
+[targets.json](../decode_programs/targets.json). `states-nofold`,
+`traces-nofold` and `effects-nofold` assign zero in `undefined_int`, as the unfolded emulator
 does. `effects` stops at the first refusal and needs every routine.
 
-The last four modes serve the [memory audit](../memory-calls.md) and take
+`traces` serves the [scratch audit](../body-scratch.md). A path that reads a
+value without a definition also lists what it had fetched, with `null` for
+its choices. The last four modes serve the [memory audit](../memory-calls.md) and take
 compact JSON. HELPERS has a member `NAME:[SAIL,C]` for each routine that a
 transfer reaches. EDIT is `null` or `[NAME,C,TEXT]`, the new text of one
 side. A TRANSFER has the side, the direction, the size, SIMD, joint pair,
@@ -64,6 +67,6 @@ sh formal/native/reconciliation/body_execution/test.sh
 ```
 
 The test takes an optional executable path. The bodies in
-[jobs.json](fixtures/jobs.json) and [memory.json](fixtures/memory.json) are
-synthetic. The other fixtures are the answers of the Python evaluators, with
+[jobs.json](fixtures/jobs.json), [traces.json](fixtures/traces.json) and
+[memory.json](fixtures/memory.json) are synthetic. The other fixtures are the answers of the Python evaluators, with
 sorts and operators renumbered.

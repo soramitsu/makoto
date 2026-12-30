@@ -38,6 +38,16 @@ jq -c '.[]' "$fixtures/trees.json" >want
 diff want got >&2
 trees=$(wc -l <want | tr -d ' ')
 
+# The C side alone, with the statements that each path fetches. Six more
+# bodies stop at values without a definition, end early or branch too often.
+jq -c '[.[] | [.[0], .[1], .[2][1]]] + $more[0].jobs' --slurpfile more "$fixtures/traces.json" \
+    "$fixtures/jobs.json" >request
+run traces request >out
+jq -c '.[]' out >got
+jq -c '.answers[]' "$fixtures/traces.json" >want
+diff want got >&2
+traces=$(wc -l <want | tr -d ' ')
+
 # Three routines with five requests. One row appears twice.
 jq -c '.[0:3]' "$here/../decode_programs/targets.json" >routines
 run effects "$fixtures/requests.json" routines >out
@@ -106,6 +116,6 @@ for text in '[' '{}' '[[2,[3],["",""],true]]' '[[0,[3],["",""],true,[]]]' '[[36,
     printf '%s' "$text" >bad
     refuse states bad
 done
-echo "Compared $jobs jobs, $refused of them refusals, $trees sets of trees and five requests."
+echo "Compared $jobs jobs, $refused of them refusals, $trees sets of trees, $traces traced bodies and five requests."
 echo "Compared $projected memory requests, $transfers transfers and $profiles alignment profiles."
 finished=yes

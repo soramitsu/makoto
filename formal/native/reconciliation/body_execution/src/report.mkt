@@ -1260,6 +1260,93 @@ fn definitions(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     finish(out)
 }
 
+// The positions of the statements that one execution has fetched.
+fn fetched(out: &mut Writer, more: bool, bits: &[u8], whole_: bool, trace: &[usize]) uses alloc {
+    if more { put(&mut out,b","); }
+    put(&mut out,b"[");
+    if whole_ { decisions(&mut out,&bits); } else { put(&mut out,b"null"); }
+    put(&mut out,b",[");
+    for i in 0usize..trace.len() {
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,trace[i] as u64);
+    }
+    put(&mut out,b"]]");
+}
+
+// Every path of a C body alone, the branch not taken first. An execution
+// that reads a value without a definition also keeps what it had fetched.
+fn traced(t: &mut Terms, z: &mut Solver, out: &mut Writer, q: &Code, args: &[usize], nofold: bool)
+    -> Option<()> uses alloc,io
+{
+    let mut w = walk();
+    let mut more = false;
+    for step in 0usize..131072 {
+        if w.over { return Some(()); }
+        let bits = copy(&w.bits)?;
+        let mut s = side(b"1",nofold,&bits)?;
+        enter(&mut t,&mut s,&q,&args)?;
+        let ran = execute(&mut t,&mut z,&mut s,&q);
+        let mut good = false;
+        match ran { Some(returned) => { good = returned && s.guards.len() == bits.len(); }, None => {}, }
+        if t.stop == 0 {
+            if !good { let stopped = refuse(&mut t,b"incomplete C execution"); return None; }
+            fetched(&mut out,more,&bits,true,&s.trace);
+            more = true;
+            onward(&mut w)?;
+        } else {
+            if t.stop != 2 {
+                let open = std::bytes::find(&t.reason,b"uninitialized",0) < t.reason.len();
+                if t.stop == 1 && open { fetched(&mut out,more,&bits,false,&s.trace); }
+                return None;
+            }
+            if w.bits.len() >= 16 {
+                terms::resume(&mut t);
+                let stopped = refuse(&mut t,b"unexpected branch depth");
+                return None;
+            }
+            deeper(&mut t,&mut w)?;
+        }
+    }
+    None
+}
+
+fn trace_job(t: &mut Terms, z: &mut Solver, out: &mut Writer, doc: &[u8], pos: usize, routines: &[Vec<u8>],
+             enums: &[Vec<u8>], nofold: bool) -> Option<()> uses alloc,io
+{
+    let row = array_offsets(&doc,pos)?;
+    if row.len() != 3 { return None; }
+    let tag = unsigned(&doc,row[0])? as usize;
+    if tag == 0 || tag > routines.len() { return None; }
+    let args = values(&mut t,&doc,row[1])?;
+    let text = string(&doc,row[2])?;
+    let mut q = library(true,&enums)?;
+    program(&mut t,&mut q,&text,&routines[tag-1])?;
+    traced(&mut t,&mut z,&mut out,&q,&args,nofold)
+}
+
+fn traces(z: &mut Solver, doc: &[u8], routines: &[Vec<u8>], enums: &[Vec<u8>], nofold: bool) -> Option<Vec<u8>>
+    uses alloc,io
+{
+    let mut out = writer();
+    put(&mut out,b"[");
+    let rows = array_offsets(&doc,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let mut t = start(&mut z)?;
+        put(&mut out,b"[[");
+        let ran = trace_job(&mut t,&mut z,&mut out,&doc,rows[i],&routines,&enums,nofold);
+        put(&mut out,b"],");
+        match ran {
+            Some(_) => { put(&mut out,b"null"); },
+            None => { declined(&t,&mut out)?; },
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
 pub fn answer(mode: &[u8], enums: &[u8], routines: &[u8], jobs: &[u8]) -> Option<Vec<u8>> {
     let doc = compact(&jobs)?;
     if equal(&mode,b"expressions") { return expressions(&doc); }
@@ -1269,6 +1356,8 @@ pub fn answer(mode: &[u8], enums: &[u8], routines: &[u8], jobs: &[u8]) -> Option
     let mut z = solver();
     if equal(&mode,b"states") { return states(&mut z,&doc,&bindings,&enumerations,false); }
     if equal(&mode,b"states-nofold") { return states(&mut z,&doc,&bindings,&enumerations,true); }
+    if equal(&mode,b"traces") { return traces(&mut z,&doc,&bindings,&enumerations,false); }
+    if equal(&mode,b"traces-nofold") { return traces(&mut z,&doc,&bindings,&enumerations,true); }
     if equal(&mode,b"effects") { return all_requests(&mut z,&doc,&bindings,&enumerations,false); }
     if equal(&mode,b"projections") { return projections(&mut z,&doc,&bindings,&enumerations); }
     if equal(&mode,b"partitions") { return memory_jobs(&mut z,&doc,&enumerations,false); }
