@@ -5588,6 +5588,135 @@ succeeds exactly when some depth works. In that case all and
 only depths at least the observed lock count succeed. This
 removes the need to guess a bound for each worker.
 
+[Scanner entry](HostMixedShutdownWorkerForwardLink.lean) takes
+an activated worker to its typed store after a positive receive.
+[The transfer](HostMixedShutdownWorkerForwardScans.lean) shifts
+the search over 25 ordinary positions while preserving the
+counter result and exact lock count.
+[The listener proof](HostMixedShutdownWorkerForwardGrants.lean)
+supplies these entries for every grant and policy. The remaining
+premise is worker retirement from all such scanners.
+
+[The guard monitor](HostMixedShutdownGuardsWatch.lean)
+tracks a separate sample for each active loop and each
+suspended frame. [The path theorem](HostMixedShutdownGuardsPath.lean)
+derives the count condition from the real store and branch
+effects when that monitor succeeds. The first successful
+receive leaves 999,999 outer iterations available.
+[The route theorem](HostMixedShutdownGuardsEvaluate.lean)
+follows the checked path through repeated lock callbacks to
+the counter. A checked path and final terminal test still
+have to be supplied.
+
+[The caller proof](HostHeapLayerInvoke.lean) now allows an
+execution prefix to stop inside a helper. On a return it
+recovers the suspended callers, tape and world.
+[The layered checker](HostHeapLayerSafety.lean)
+allows the same nested loops at each level of a checked
+acyclic call tree, subject to the checked declarations.
+
+[Automatic route inference](HostMixedShutdownGuardsInfer.lean)
+recovers the distance to each request by following the worker.
+For a paid start and the decoded function, this recovers a
+particular counter exactly when some list of guarded intervals
+leads to it. [The combined check](HostMixedShutdownGuardsFinish.lean)
+also runs the terminal test. [The scanner reduction](HostMixedShutdownGuardsCertificate.lean)
+uses this single computation at each typed post-receive cursor
+under the canonical reserve. Success for all such cursors
+remains open.
+
+[The recursive checker](HostHeapReentrantCheck.lean)
+validates a finite set of declarations and outgoing calls.
+Its proof uses induction on the observation horizon. A call
+consumes a transition, so the callee may be the same function.
+[The decoded entry](HostHeapReentrantSafety.lean)
+preserves typing and ownership for successful executions
+and permits only a resource limit on rejection. This covers
+self and mutual recursion without proving termination.
+
+[Scalar progress](HostMixedShutdownGuardsProgress.lean)
+connects successful local updates to the decreasing receive,
+drain, send, shift and frame samples. [The first parser call](HostMixedShutdownWorkerScannerCall.lean)
+takes the typed worker to the suspended caller in seven
+positions. [Parser replay](HostMixedShutdownWorkerScannerCases.lean)
+uses the standalone result with the real saved worker frames.
+[The service theorem](HostMixedShutdownWorkerScannerCertified.lean)
+separates ruling out an exhausted parser clock from retirement
+after a successful return. Both are needed.
+
+[The early return checker](HostHeapEarlyReturnScan.lean)
+tracks whether a statement can fall through. Its
+[loop rule](HostHeapEarlyLoop.lean) propagates returns from
+the test and body, including nested branches and switches.
+[The entry theorem](HostHeapEarlySafety.lean) covers recursive
+calls and arbitrary budgets. It establishes safety through
+a return or a limit, leaving termination open.
+
+[The parser guard](HostMixedShutdownFrameRules.lean)
+checks initialization, the short circuit at the loop head
+and the index increment on the back edge. The
+[sample proof](HostMixedShutdownFrameSamples.lean) applies
+to the parser called on the first positive read.
+[The service theorem](HostMixedShutdownFrameCertified.lean)
+uses the worker allowance to exclude a spent parser clock.
+It still requires retirement from each reached return site.
+
+[The length decision](HostMixedShutdownWorkerDecisionRelay.lean)
+takes four ticks for zero, seven for overflow and six for a
+positive frame within capacity. The last path stops at the
+send call. The others stop at the lock. The
+[credit proof](HostMixedShutdownWorkerDecisionCredit.lean)
+finds all seven ticks in the checked worker suffix.
+[The service theorem](HostMixedShutdownWorkerDecisionGrants.lean)
+moves the remaining evaluation obligation past this decision.
+
+[The loop checker](HostHeapUnwindLoop.lean)
+distinguishes a fall through from a break or continue
+that leaves an inner loop. The
+[decoded entry](HostHeapUnwindSafety.lean) handles these
+transfers, early returns and recursive box calls at arbitrary
+budgets. Jumps cannot leave a function or target the head
+currently under evaluation.
+
+[The worker lock](HostMixedShutdownWorkerExitCapture.lean)
+captures both U64 totals and the transferred mutex at site 47.
+[The return path](HostMixedShutdownWorkerExitResume.lean)
+includes the longest callback. With the stop flag set, the worker
+leaves the loop after 26 ticks. Otherwise it takes 25 ticks to
+reach the loop header. [The evaluation rule](HostMixedShutdownWorkerExitEvaluate.lean)
+requires the corresponding continuation to succeed.
+
+[The close path](HostMixedShutdownWorkerCloseEvaluate.lean)
+starts when the worker is outside the receive loop. At any
+funded clock the two wait modes take ten or eleven ticks
+to reach the terminal counter. The proof uses the actual typed
+store, the transferred caller and vacant result slot.
+
+[The sender loop](HostMixedShutdownSenderLoopSamples.lean)
+uses the actual count and request registers after each checked
+send. The [host step](HostMixedShutdownSenderHost.lean)
+accounts for the result register and unchanged locals.
+[The return theorem](HostMixedShutdownSenderComplete.lean)
+uses the caller's remaining budget and guards to rule out a
+timeout and restore the result, memory and pending caller.
+
+[The storage checker](HostHeapStorageScan.lean)
+tracks the backing names of multiple live vectors. It permits
+moves and fallible reservations alongside box allocation in
+loops, branches and jumps. [The decoded theorem](HostHeapStorageSafety.lean)
+assumes admissible arguments with checked labels. It covers
+arbitrary allocations and budgets within one function.
+Calls across user functions and projected storage remain open.
+
+[The decision proof](HostMixedShutdownWorkerDecisionRoutes.lean)
+uses the receive result to recover the U64 totals, socket and
+waiter. Overflow retires through the actual callback. A complete
+frame runs the sender on the tape after the receive.
+[The round rule](HostMixedShutdownWorkerRoundRepeat.lean)
+recovers the live buffer and guard state on an incomplete frame.
+[The service proof](HostMixedShutdownWorkerDecisionRound.lean)
+still requires subsequent rounds and post-send writeback.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

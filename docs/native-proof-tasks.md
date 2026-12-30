@@ -38264,6 +38264,13 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedShutdownWorkerTimeProbe \
     HostMixedShutdownWorkerTerminalProbe \
     HostMixedShutdownBudgetProbe \
+    HostMixedShutdownWorkerForwardProbe \
+    HostMixedShutdownWorkerScannerProbe \
+    HostMixedShutdownFrameProbe \
+    HostMixedShutdownWorkerExitProbe \
+    HostMixedShutdownWorkerCloseProbe \
+    HostMixedShutdownSenderProbe \
+    HostMixedShutdownGuardsProbe \
     HostMixedShutdownPublicationProbe HostMixedShutdownPassageFrontierProbe \
     HostMixedShutdownJointRawProbe \
     HostMixedShutdownJointInterruptProbe \
@@ -38636,6 +38643,87 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   in the budget probe agreed with the exact three-lock run.
   Search at depth two and a changed waiter both failed.
   The computed search also rejected all three resource failures.
+* [The scanner probe](../formal/lean/audit/S1/HostMixedShutdownWorkerForwardProbe.lean)
+  checks four positive paths and four closes with both waiter
+  modes. It compares each 25-position shift with direct replay,
+  including the changed typed locals. Eighteen controls cover
+  short budgets, changed waiters, depth and declaration edits.
+* [The guard probe](../formal/lean/audit/S1/HostMixedShutdownGuardsProbe.lean)
+  follows all five loops on a three-byte read, short writes,
+  a two-byte shift, another read and end of input. Segments
+  of 259 and 111 positions lead to locks, then 21 positions to
+  the increment. Early and missed boundaries, a missing outer
+  loop and a stale round number were refused.
+* [The nested helper probe](../formal/lean/audit/S1/HostHeapLayerProbe.lean)
+  tests a root loop calling a relay, another allocating loop
+  and a helper. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapLayerProbe.lean"`.
+  It checked 20 returns and 240 cutoffs. A four-frame run
+  took 371 ticks, 519 transitions and 57 draws. Five malformed
+  edits, two cycles, three exhausted searches and trailing
+  and truncated bytes were refused.
+* [The inferred route](../formal/lean/audit/S1/HostMixedShutdownGuardsInfer.lean)
+  matched the explicit 259, 111 and 21 position route in
+  the guard probe. The post-receive scanner also passed.
+  The wrong waiter, one-lock cutoff and stale round failed.
+* [The recursive helper probe](../formal/lean/audit/S1/HostHeapReentrantProbe.lean)
+  carries a live box through self and mutual calls. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapReentrantProbe.lean"`.
+  It checked 48 returns, 550 cutoffs, nineteen body changes,
+  eleven target sets, four exhausted searches and four byte
+  changes. A decoded run took 295 ticks, 405 transitions
+  and 49 allocation requests.
+* [The nested parser probe](../formal/lean/audit/S1/HostMixedShutdownWorkerScannerProbe.lean)
+  checks six parser returns and six shifted locks at depth
+  four with both waiters and missing, interior and final line
+  feeds. Cases include a return beyond 64 ticks and sixteen
+  refusals for short budgets, reversed waiter and changed slots.
+* [The early return probe](../formal/lean/audit/S1/HostHeapEarlyReturnProbe.lean)
+  checks 40 exact runs and 610 cutoffs. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapEarlyReturnProbe.lean"`.
+  A decoded run took 410 ticks, 523 transitions and 73 draws.
+  Controls rejected ten body changes, two byte changes, two
+  exhausted searches and a missing target.
+* [The parser guard probe](../formal/lean/audit/S1/HostMixedShutdownFrameProbe.lean)
+  checks the source loop. Ten changes to initialization, the
+  loop test, short circuit, increment, back edge and capacity
+  were refused.
+* [The length decision](../formal/lean/audit/S1/HostMixedShutdownWorkerDecisionCredit.lean)
+  uses the nested parser probe. Each real return checks the
+  selected instruction, store and clock. Six injected sentinel
+  values exercise overflow independently of parser reachability.
+  The extended probe refused 26 controls.
+* [The loop transfer probe](../formal/lean/audit/S1/HostHeapUnwindProbe.lean)
+  exercises local and outer breaks and continues at three depths.
+  Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapUnwindProbe.lean"`.
+  It checked 42 returns and 570 cutoffs, rejecting seventeen body
+  changes, two byte changes, two exhausted searches and a missing
+  target. A decoded run took 1,175 ticks, 1,447 transitions and
+  191 allocation requests.
+* [The lock probe](../formal/lean/audit/S1/HostMixedShutdownWorkerExitProbe.lean)
+  follows four captures, two breaks and two loop restarts for
+  both waiter modes and two send replies. Twelve controls check
+  the clock, missing handle and exhausted lock allowance.
+* [The close probe](../formal/lean/audit/S1/HostMixedShutdownWorkerCloseProbe.lean)
+  checks both waiter modes with successful and failed send
+  replies. Four exact budgets passed and sixteen controls
+  were refused.
+* [The sender probe](../formal/lean/audit/S1/HostMixedShutdownSenderProbe.lean)
+  checks the decoded request and loop. Eleven changes to
+  statements, counts and request arguments were refused.
+* [The vector storage probe](../formal/lean/audit/S1/HostHeapStorageProbe.lean)
+  exercises two live vectors, repeated reservations and jumps.
+  Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapStorageProbe.lean"`.
+  It checked 132 completions and 664 cutoffs, rejecting ten
+  decoded body changes, two byte edits and two exhausted searches.
+  The decoded example returned capacity 23 after 24 draws,
+  103 ticks and 136 transitions.
+* [The worker dispatch proof](../formal/lean/audit/S1/HostMixedShutdownWorkerDecisionRound.lean)
+  extends the nested parser probe through six overflow closes
+  and four real send returns. It checks the reported count,
+  consumed writes and restored caller. The extended probe
+  rejected 42 controls, including a one-tick dispatch deficit,
+  wrong waiters and a short writeback clock.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38675,8 +38763,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 16,627 declarations and 4,197 named conclusions
-in 1,378 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 18,921 declarations and 4,614 named conclusions
+in 1,550 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
