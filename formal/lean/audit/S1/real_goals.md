@@ -7035,6 +7035,28 @@ ten direct positions in Files, Crypto, Pair and Octet, including reads
 outside updated regions. The four checks use the regenerated packet
 and compare the previous open positions before solving them.
 
+[The cooperative result proof](HostScheduleResultWindows.lean)
+strengthens the two-decision replay of each live prefix. Every slot
+still in the concrete pool has the same live continuation or returned
+payload in the replay table. An immediate join delivers that payload.
+Detach discards it. Both remove the concrete slot. The table can keep
+a completed entry after its concrete slot disappears. Neither the
+cell store nor the runtime scheduler is identified by this proof.
+
+[Option matches](HostProjectedOptionPackage.lean) cover both Divrem
+bodies and binary search. The postcondition checks for ordinary
+packages now reach all 23 bodies with nonempty postconditions and
+all 52 clauses. The parent route checks the matching branches in
+Echo's port parser. [The field rules](HostProjectedFieldsPackage.lean)
+also use the actual projections in the sender, callback, constructor
+and recorder. Each comparison still checks the observed rows.
+
+[Arithmetic branch selection](DataArithmeticBranching.lean) extends
+the direct method. Guarded substitution and reads brought its total to
+604 public positions, and branch reasoning added 38. The remaining
+205 refer to this general method alone. The combined Windows checker
+continues to use the separate library proofs.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks
