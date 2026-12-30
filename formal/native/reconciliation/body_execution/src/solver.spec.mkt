@@ -1,0 +1,61 @@
+use std::byte_pool::empty_pool;
+use terms::Terms;
+use terms::blank_terms;
+
+/// One conversation with an SMT-LIB solver over the standard streams.
+/// Requests go to standard output and the replies are read from standard
+/// input, so the program needs the pipes of run.sh.
+///
+/// A query declares everything it uses inside its own scope. Constants are
+/// declared in the order in which the table acquired them, because the
+/// simplifier sorts commutative arguments by age.
+pub struct Solver {
+    ready: bool,
+    simple: Vec<usize>,
+    pub checks: usize,
+}
+
+/// A solver without saved answers, for examples.
+pub spec fn blank_solver(checks: usize) -> Solver {
+    Solver { ready:true, simple:[], checks:checks }
+}
+
+pub fn solver() -> Solver
+    uses alloc
+    ensures result.checks == 0 && result.simple.len() == 0 && !result.ready;
+example solver() admits Solver { ready:false, simple:[], checks:0 };
+example solver() forbids Solver { ready:false, simple:[], checks:1 };
+
+/// Drop the saved answers, before the solver is used with another table.
+pub fn forget(z: &mut Solver)
+    uses alloc
+    ensures z.checks == old(z).checks && z.simple.len() == 0;
+example forget(Solver { ready:true, simple:[3], checks:2 } => Solver { ready:true, simple:[], checks:2 });
+example forget(Solver { ready:true, simple:[3], checks:2 } => Solver { ready:true, simple:[3], checks:2 }) forbids ();
+
+/// The version that the solver reports.
+pub fn version(z: &mut Solver) -> Option<Vec<u8>>
+    uses alloc,io
+    ensures match result { Some(text) => text.len() > 0, None => true, };
+example version(Solver { ready:false, simple:[], checks:0 } => Solver { ready:true, simple:[], checks:0 }) admits None;
+example version(Solver { ready:false, simple:[], checks:0 } => Solver { ready:true, simple:[], checks:0 }) forbids Some([]);
+
+/// Simplify a term. True and false become concrete values, and a value
+/// that is not a term is returned as it is.
+pub fn simple(z: &mut Solver, t: &mut Terms, id: usize) -> Option<usize>
+    uses alloc,io
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example simple(blank_solver(0) => blank_solver(0),
+               blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0) admits None;
+example simple(blank_solver(0) => blank_solver(0),
+               blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0) forbids Some(0);
+
+/// Whether the solver leaves it open that two terms of one sort differ.
+/// False means that it proved them equal within five seconds.
+pub fn distinct(z: &mut Solver, t: &mut Terms, a: usize, b: usize) -> Option<bool>
+    uses alloc,io
+    ensures match result { Some(_) => t.rows.len() > 0, None => true, };
+example distinct(blank_solver(0) => blank_solver(0),
+                 blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0) admits None;
+example distinct(blank_solver(0) => blank_solver(0),
+                 blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0) forbids Some(false);
