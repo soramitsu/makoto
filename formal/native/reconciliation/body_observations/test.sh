@@ -58,6 +58,17 @@ for edit in '.[1:]' '.[1] = .[0]' '. + ["other"]' '.[0] = 0'; do
     jq -c "$edit" "$names/enums.json" >"$tmp/bad"
     refuse 'invalid decoder enumeration' lists "$names/targets.json" "$tmp/bad"
 done
+# The effects must have the calls of the executed bodies and the published
+# counts of patterns and uses.
+echo '[0,0,0,{"b":2,"a":1},0]' >"$tmp/ran"
+echo '[[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14],1469,{"a":1,"b":2},null]' >"$tmp/patterns"
+same "$tmp/patterns" observed "$tmp/ran" "$tmp/patterns"
+jq -c '.[2].a = 2' "$tmp/patterns" >"$tmp/bad"
+refuse 'different event inventory' observed "$tmp/ran" "$tmp/bad"
+for edit in '.[0] |= .[1:]' '.[1] = 1468'; do
+    jq -c "$edit" "$tmp/patterns" >"$tmp/bad"
+    refuse 'changed effect differences' observed "$tmp/ran" "$tmp/bad"
+done
 refuse '' paths "$names/enums.json" selected.json answers.json
 sed 's/return result;/return result/' pairs.json >"$tmp/pairs"
 refuse "expected ;, found ['}', '<end>']" paths "$names/enums.json" selected.json "$tmp/pairs"

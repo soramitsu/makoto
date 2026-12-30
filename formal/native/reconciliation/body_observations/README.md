@@ -42,7 +42,11 @@ each mode with a change of both languages.
 The test takes an optional executable path. The fixtures contain one
 synthetic decoder, one synthetic routine and five words. The former Python
 driver supplied the requests, the report, the refusals and
-the edits. The native execution reader supplied `effects.json` and
+the edits. Its checks of the 971 sites, the calls and the effect
+counts were off for this small inventory. The test covers these checks on
+their own. The native execution reader supplied `effects.json` and
 `outcomes.json`. For the memory steps, [memory.jq](memory.jq) stands in
 for the symbolic executor. The Python driver gave `memory_results.json` with
-the same rule.
+the same rule in place of its executor, its helper profile and its input
+reader. Those have the fixtures of
+[body_execution](../body_execution/README.md).
