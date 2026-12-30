@@ -1493,6 +1493,10 @@ bash "$audit/room_verify.sh" --adapter --archive "$b" \
 sh "$audit/batch_adapter/test.sh"
 ```
 
+To read the linked batch, its frame, the adapter or the timed closure
+from an image, use [batch_image.sh](batch_image/README.md). It needs no
+Python and accepts readers that are already built.
+
 The grouped driver launches the image reader, LLVM observer and Lean
 tools. Makoto verifies the entry address and image digest, renders the
 guard and call, checks all ten dependency lines in order and rechecks

@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Read a linked fixture and fourteen changed copies of it. The retired
+# arm.py recorded each digest and refusal from the same bytes. JSON is
+# compared after sorting its members. A refusal must print no result.
+set -euo pipefail
+dir=$(cd "$(dirname "$0")" && pwd)
+host=$dir/../batch_image.sh
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+build() (
+    # shellcheck source=/dev/null
+    source "$dir/../reservation_host.sh"
+    # shellcheck disable=SC2034
+    work=$tmp here=$dir/..
+    build_reader "$1"
+)
+MACHO_IMAGE=${MACHO_IMAGE:-$(build image)}
+TIMED_CLOSURE=${TIMED_CLOSURE:-$(build timed_closure)}
+BATCH_ADAPTER=${BATCH_ADAPTER:-$(build batch_adapter)}
+export MACHO_IMAGE TIMED_CLOSURE BATCH_ADAPTER
+digest() {
+    if command -v sha256sum >/dev/null; then sha256sum | cut -c1-64
+    else shasum -a 256 | cut -c1-64
+    fi
+}
+cases=$dir/cases.json
+gzip -dc "$dir/fixture.dylib.gz" >"$tmp/original"
+# Flip bits at the listed byte offsets of a copy.
+change() {
+    local at bits byte
+    cp "$tmp/original" "$tmp/changed"
+    while read -r at bits; do
+        byte=$(od -An -tu1 -j "$at" -N 1 "$tmp/original" | tr -d ' ')
+        # shellcheck disable=SC2059
+        printf "\\$(printf %03o "$(( byte ^ bits ))")" |
+            dd of="$tmp/changed" bs=1 seek="$at" conv=notrunc 2>/dev/null
+    done < <(jq -r --argjson i "$1" '.[$i].edits[]|@tsv' "$cases")
+}
+count=$(jq length "$cases")
+for ((i=0;i<count;i++)); do
+    label=$(jq -r --argjson i "$i" '.[$i].change' "$cases")
+    change "$i"
+    if (( i )) && cmp -s "$tmp/original" "$tmp/changed"; then echo "no change for $label" >&2; exit 1; fi
+    while IFS=$'\t' read -r mode wanted; do
+        set -- "$mode" "$tmp/changed"
+        if [[ $mode == relink ]]; then set -- "$@" "$tmp/original"; fi
+        status=0
+        bash "$host" "$@" >"$tmp/out" 2>"$tmp/reason" || status=$?
+        if [[ $wanted == - ]]; then
+            jq -r --argjson i "$i" --arg m "$mode" '.[$i].results[$m].refusal' "$cases" >"$tmp/wanted"
+            if [[ $status != 1 || -s $tmp/out ]] || ! cmp "$tmp/wanted" "$tmp/reason"; then
+                echo "$label: $mode was not refused as recorded" >&2
+                exit 1
+            fi
+        else
+            [[ $status == 0 && ! -s $tmp/reason ]] || { cat "$tmp/reason" >&2; exit 1; }
+            case $mode in body|frame) cp "$tmp/out" "$tmp/result" ;; *) jq -cS . "$tmp/out" >"$tmp/result" ;; esac
+            [[ $(digest <"$tmp/result") == "$wanted" ]] ||
+                { echo "$label: $mode has a different result" >&2; exit 1; }
+        fi
+    done < <(jq -r --argjson i "$i" '.[$i].results|to_entries[]|[.key,if (.value|type)=="string" then .value else "-" end]|@tsv' "$cases")
+done
+
+# One function can also be selected by its name or by a unique suffix.
+suffix='*_4main6corpus3ffi12record_batch'
+name=__RNvNtCs1_4main6corpus3ffi12record_batch
+[[ $(bash "$host" entry "$tmp/original") == 12388 ]]
+[[ $(bash "$host" entry "$tmp/original" "$suffix") == 12080 ]]
+bash "$host" body "$tmp/original" "$suffix" | od -An -v -tx1 | tr -d ' \n' |
+    cmp - <(tr -d '\n' <"$dir/../batch_adapter/fixtures/after.hex")
+[[ $(bash "$host" entry "$tmp/original" "$name") == 12080 ]]
+[[ $(bash "$host" calls "$tmp/original" | jq -c 'length,.[0]' | tr '\n' ' ') == '16 [19,0,65535] ' ]]
+
+refuse() {
+    local reason=$1 status=0
+    shift
+    bash "$host" "$@" >"$tmp/out" 2>"$tmp/reason" || status=$?
+    [[ $status == 1 && ! -s $tmp/out && $(cat "$tmp/reason") == "$reason" ]] ||
+        { echo "accepted $*" >&2; exit 1; }
+}
+refuse 'ambiguous or absent timing symbol record_batch' entry "$tmp/original" '*record_batch'
+refuse 'ambiguous or absent timing symbol filler' entry "$tmp/original" '*filler'
+refuse 'missing or ambiguous symbol _filler' entry "$tmp/original" _filler
+bash "$host" body "$tmp/original" >"$tmp/body"
+printf '\0' >>"$tmp/body"
+refuse 'different grouped fallback' grouped-frame "$tmp/original" "$tmp/body"
+for bad in "" "body" "other $tmp/original" "relink $tmp/original" "frame $tmp/original extra"; do
+    status=0
+    # Split the arguments of each malformed command.
+    # shellcheck disable=SC2086
+    bash "$host" $bad >"$tmp/out" 2>"$tmp/reason" || status=$?
+    [[ $status == 2 && ! -s $tmp/out ]] || { echo "accepted command $bad" >&2; exit 1; }
+done
+echo "$count linked images: every body, frame, adapter, closure and relink matches"
