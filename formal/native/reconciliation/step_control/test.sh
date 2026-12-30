@@ -88,6 +88,28 @@ if cmp -s derived.c unrelated.c; then die 'inactive edit'; fi
 mkdir other
 refuse 'unrelated edit step_model' corrected plan.json control.c both.c other unrelated.c other
 
+# Head, statements and flat rows of every definition, and the lowering of
+# a build that clears its bit vectors by a call.
+"$bin" index control.c >index
+jq -Rsc --slurpfile at index '. as $text | $at[0] | [keys[] as $k | $text[.[$k][0]:.[$k][1]] | ["body",.],["rows",.]]' \
+    control.c >requests
+"$bin" batch requests >reply
+value .bodies reply
+"$bin" index fixed.c >index
+i=0
+while [ "$i" -lt "$(want '.unfolded|length')" ]; do
+    jq -Rsc --slurpfile all want.json --slurpfile at index --argjson i "$i" \
+        '$all[0].unfolded[$i] as $c | $at[0]["z"+$c[0]] as $s | .[$s[0]:$s[1]] | split($c[1]) | join($c[2])
+            | [["lower","unfolded",$c[0],.]]' fixed.c >requests
+    "$bin" batch requests | jq -c '.[0]' >reply
+    if [ "$(jq '.[0]' reply)" = true ]; then
+        value ".unfolded[$i][3]" reply
+    else
+        [ "$(jq -r '.[1]' reply)" = "$(want ".unfolded[$i][3]")" ] || die "different unfolded reading $i"
+    fi
+    i=$((i + 1))
+done
+
 # The repaired compiler, its helpers and the controls.
 pins variant fixed.c >variant.json
 mkdir variant vwork
