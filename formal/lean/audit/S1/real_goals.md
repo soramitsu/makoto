@@ -2072,6 +2072,34 @@ Reports need not identify a unique source. Safety follows from
 rechecking the supplied Core. A proof for bare Rust acceptance and
 dynamic safety for the three remaining Echo bodies are still open.
 
+The same command runs the [full probe](ValidatorBridgeReplayFullProbe.lean).
+The checker derives the selection from Core before comparing the report.
+[Widening](ValidatorBridgeReplayLift.lean) preserves every successful
+frame in both walks, including the final pass through each loop.
+[Pruning](ValidatorBridgeReplayMax.lean) starts with all bodies and
+repeats after a failing callee is removed. Each changing pass strictly
+shortens the list. [Automatic selection](ValidatorBridgeReplaySelect.lean)
+takes a successful whole ordinary replay when possible. Otherwise it
+uses the largest closed host set. At the same walk budget, a body
+belongs to that selection exactly when some replay admits it.
+
+[Full replay](ValidatorBridgeReplayFull.lean) checks every frame in
+source order. The selected frames recover the original replay. A
+separate transfer for omitted bodies supplies the initialization
+reports only. It cannot enlarge or reduce the safety selection.
+The release probe matched all 1,377 observations at budget 256.
+Of these, 1,235 covered 42 ordinary and 29 host bodies. The remaining
+142 covered the initialization of Echo functions 7, 10 and 14.
+The probe also checked the original handle lifetimes on this input.
+
+Breaking Gate function 8 removed 8, 5 and 6 in successive passes.
+Breaking Files function 5 eventually emptied the selection. Dropping
+Gate function 7 still allowed a smaller closed replay and failed
+the full check. Reversed or doubled frames, an exhausted walk,
+missing residual frames, an altered nested site in a residual frame
+and a missing residual transfer also failed. The residual transfer
+was unnecessary on the complete Gate selection.
+
 [The assignment check](ValidatorBridgePlaceStore.lean) retains a
 variant or vector-length fact only where the write cannot affect it.
 [The controls](ValidatorBridgePlaceCases.lean) include a write through
@@ -2124,6 +2152,16 @@ execution side for the four ordinary services. For Echo the
 remaining task checks are equivalent to the parent row at all
 cursors. The worker and closure have no ordinary input and must
 be justified through the parent's scheduler contract.
+
+[Replay and rules two](HostFlowDynamicReplay.lean) derive a closed
+selection from the automatic host route on the same Core bytes used
+for the public answers or receipt table. This selection is contained
+in the permissive candidate list. Its exact complement among the
+bodies consists of the residual frames. At every allocator cursor
+those frames require mixed rows. At one cursor all retained entries
+require allocation rows. With the declarations and model checks,
+those duties suffice for the transcript obligations and certified
+result. The replay alone does not establish the required executions.
 
 [The ordinary subset theorem](HostFlowDynamicSubset.lean) uses the
 generator's priority rule. If the ordinary generator succeeds, its

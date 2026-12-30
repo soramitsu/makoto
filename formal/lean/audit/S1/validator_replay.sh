@@ -1,5 +1,5 @@
 #!/bin/sh
-# Replay the ordered Lean observations checked against three reports against the original Core bytes.
+# Replay the selected observations and the complete ordered report against Core.
 # The prior nested audit supplies both the data and the checked library.
 set -eu
 set -f
@@ -28,13 +28,20 @@ package=${S1_PACKAGE:-$(build s1_package)}
 calls=${S1_CALLS:-$(build s1_calls)}
 comparison=${S1_COMPARISON:-$(build s1_comparison)}
 probe=ValidatorBridgeReplayProbe
-printf '%s\n' "$probe" >"$work/roots"
-printf '%s\n' ValidatorBridgeReplay ValidatorBridgeReplaySource >"$work/layers"
-for name in passed indexed inspected accepted restored source allBodies; do
+full=ValidatorBridgeReplayFullProbe
+printf '%s\n' "$probe" "$full" >"$work/roots"
+printf '%s\n' ValidatorBridgeReplay ValidatorBridgeReplaySource \
+    ValidatorBridgeReplayLift ValidatorBridgeReplayMax ValidatorBridgeReplaySelect \
+    ValidatorBridgeReplayFull >"$work/layers"
+for name in passed indexed inspected accepted restored source allBodies \
+    Widen.direct Widen.marks Widen.walk Widen.review Widen.frame \
+    Maximum.distinct Maximum.smaller Maximum.stable Maximum.greatest Maximum.included Maximum.possible \
+    Automatic.listed Automatic.recover Automatic.covers Automatic.available \
+    Automatic.position Automatic.splitFrames Automatic.restored Automatic.source Automatic.complete; do
     echo "Makoto.S1.ValidatorBridge.Flow.Joins.Replay.$name"
 done >"$work/targets"
 "$package" collect "$work/roots" "$here" "$work" >"$work/modules"
-added() { [ "$1" = "$probe" ] || grep -Fqx "$1" "$work/layers"; }
+added() { [ "$1" = "$probe" ] || [ "$1" = "$full" ] || grep -Fqx "$1" "$work/layers"; }
 while read -r module rel; do
     if added "$module"; then continue; fi
     cmp "$checked/$rel" "$work/$rel" || fail "changed parent $rel"
@@ -60,6 +67,7 @@ done
     cd "$work"
     export LEAN_PATH="$work" LEAN_NUM_THREADS=1
     lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$probe.lean" ordered.rows "$@"
+    lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$full.lean" ordered.rows "$@"
 ) >"$work/results" 2>&1 || { tail -c 2400 "$work/results" >&2; exit 1; }
 
 mkdir "$work/after"

@@ -36112,14 +36112,32 @@ calls and the ordinary or host safety contract for each selected body.
 Whole mode covers every body in that program. This is an additional
 check. The Rust verdict alone remains unproved.
 
-The audit checked 21 theorem declarations including seven named results.
-It replayed **1,235 observations for 71 of 74 bodies** and accepted
+The audit checked 76 theorem declarations including 27 named results.
+The selected replay matched **1,235 observations for 71 of 74 bodies** and accepted
 **14 of 15 whole packages**. Echo passed for the 13 selected host
 bodies and failed as a whole. Its remaining slots 7, 10 and 14 account
 for 142 observations outside this safety check. Fourteen refusal
 controls include a source edit that reads an uninitialized argument
 with the original report, an altered nested exit, a missing required
 callee and an incomplete selection claimed as whole.
+
+The same command also checks [automatic selection](../formal/lean/audit/S1/ValidatorBridgeReplaySelect.lean).
+[Allowing more callees](../formal/lean/audit/S1/ValidatorBridgeReplayLift.lean)
+preserves a successful frame, including its nested exits. Starting from
+every body, [successive passes](../formal/lean/audit/S1/ValidatorBridgeReplayMax.lean)
+remove failed bodies and any callers that can no longer pass.
+At a fixed walk budget, the retained slots are exactly those admitted
+by some ordinary or host replay, for any selection and report.
+
+[Full replay](../formal/lean/audit/S1/ValidatorBridgeReplayFull.lean)
+checked all **1,377 observations for 74 bodies** in source order.
+The source chose 42 ordinary and 29 host bodies at budget 256.
+Echo slots 7, 10 and 14 matched the separate initialization transfers.
+Those 142 observations give no execution guarantee. No change of
+selection or report admits those slots to the safety check at this
+budget. Breaking a leaf removed its callers in later passes on Gate
+and Files. Dropping a valid but optional body, changing a nested
+residual exit or removing all residual frames failed the full check.
 
 The call audit checked 5,889 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
@@ -37987,6 +38005,27 @@ supply the required rows on the four ordinary services. Echo
 still requires the parent row for all cursors. The worker and
 closure obtain their inputs through the scheduler. The probe
 matched all five choices and rejected 20 mismatched routes.
+
+[The replay theorem](../formal/lean/audit/S1/HostFlowDynamicReplay.lean)
+takes the host route of the full validator replay. The selected
+frames give a closed selection. The remaining mixed rows are exactly
+the residual frames of that report. The rules-two answers or receipts
+must refer to the same Core bytes. The proof still requires allocator
+declarations, the model check and execution for the selected rows at
+one cursor and residual rows at every cursor. Recheck its six theorems
+with the task-level and validator replay libraries built above.
+
+```sh
+work=$(mktemp -d)
+cp "$audit/HostFlowDynamicReplay.lean" "$work/"
+(
+  cd "$work"
+  export LEAN_PATH="$PWD:/tmp/s1-task-levels:/tmp/s1-validator-replay"
+  lean -j1 -M6800 -s131072 -DwarningAsError=true \
+    -o HostFlowDynamicReplay.olean HostFlowDynamicReplay.lean
+  leanchecker HostFlowDynamicReplay
+)
+```
 
 [The ordinary subset proof](../formal/lean/audit/S1/HostFlowDynamicSubset.lean)
 now derives execution from the published answers for any checked
