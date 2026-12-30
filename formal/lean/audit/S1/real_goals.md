@@ -6280,6 +6280,19 @@ entry the result additionally gives return above sufficient bounds.
 These are conditions of this checked fragment. General rules v2
 coverage and correspondence with production validation remain open.
 
+[The executable check](HostTypedExecutable.lean) works from Core alone.
+It reads the entry and regenerates the logical packet and residual
+tasks. Two successful searches on the same bytes agree on all three,
+even with different search limits. [The source theorem](HostTypedExecutableSource.lean)
+needs validity of the regenerated public claims. It derives entry and
+function correctness for every driver on ordinary programs. It derives
+the service result for every reference policy and floor and for
+[every slice of at least 19 steps](HostTypedSlice.lean). This threshold
+belongs to the service checks. It is distinct from the initial launch
+budget. A paired release can discharge the source theorem even when
+its search used other bounds. Arbitrary service implementations and
+Core operations outside the checker remain open.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
