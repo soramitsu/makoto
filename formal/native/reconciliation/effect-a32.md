@@ -159,7 +159,7 @@ For the runtime check, set `MAKOTO_SAIL019` to the
 `sh a32_runtime/test.sh`. The check reads `lib/sail.c` from that
 archive and verifies both source hashes, the exact 599-byte unified
 patch and six negative controls. It does not run the downloaded code.
-The [link driver](terminal_boot.py) stages the authenticated files
+The [link driver](terminal_boot.sh) stages the authenticated files
 when the object is supplied for a full run.
 
 Run `sh helper_syntax/test.sh` and `sh reply_tables/test.sh` to check

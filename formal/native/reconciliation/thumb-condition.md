@@ -48,14 +48,14 @@ The recorded qualification used a fresh compilation. Its object matched the earl
 
 ~~~bash
 sh wrapper_records/test.sh
-python3 -OBS dispatch_archive.py "$packet" --condition "$evidence"
+sh dispatch_archive.sh "$packet" --condition "$evidence"
 ~~~
 
 The archive audit pins report SHA-256 17725f185e75c6b107f038fbf706765039c3c93b6001756fcef12098bd8f5e37. It checks the recorded files and regenerates the Lean inputs from the authenticated source, generated model and observations.
 
 ## Additional compiler variants
 
-The patched compiler and the stock compiler with constant folding disabled both reproduced the complete 224-row file byte for byte. This gives 672 reset trials across the original and two additional builds. The additional builds call zAArch32_CurrentCond explicitly. The [matrix host](terminal_boot.py) follows that getter to z__currentCond before rechecking the predicates. For the no-fold build it also checks the generated zZeros helper. The model object for each variant is the one recorded in its native build.json.
+The patched compiler and the stock compiler with constant folding disabled both reproduced the complete 224-row file byte for byte. This gives 672 reset trials across the original and two additional builds. The additional builds call zAArch32_CurrentCond explicitly. The [matrix host](terminal_boot.sh) follows that getter to z__currentCond before rechecking the predicates. For the no-fold build it also checks the generated zZeros helper. The model object for each variant is the one recorded in its native build.json.
 
 | Build | Condition report SHA-256 |
 |---|---|
@@ -66,10 +66,10 @@ For an archive replay, set arm64 to the enclosing Arm qualification directory. F
 
 ~~~bash
 for profile in fixed no-fold; do
-  python3 -OBS terminal_boot.py --matrix --packet "$packet" --condition "$arm64/thumb/condition" \
+  sh terminal_boot.sh --matrix --packet "$packet" --condition "$arm64/thumb/condition" \
     --profile "$profile" --archive "$arm64/compiler/$profile"
 done
-python3 -OBS terminal_boot.py --matrix --packet "$packet" --condition "$arm64/thumb/condition" \
+sh terminal_boot.sh --matrix --packet "$packet" --condition "$arm64/thumb/condition" \
   --profile fixed --native "$native" --gmp "$gmp" --out "$work/fixed-condition"
 ~~~
 

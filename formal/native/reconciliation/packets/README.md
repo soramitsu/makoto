@@ -51,7 +51,7 @@ S1, vector, terminal and retail launchers. Both retail checks use
 [the runner](../integrated_runner.sh), first with `--observations`
 and then in its default independent replay mode. The retry group selects barriers,
 flags, register accessors, the feature bank and feature trials with
-explicit modes of [the terminal driver](../terminal_boot.py).
+explicit modes of [the terminal driver](../terminal_boot.sh).
 The concrete group runs the [supplement](../concrete_supplement.sh)
 with the recorded replay and its own archive. The test compares all three generated CSVs, including a quoted
 multiline field. It also exercises source changes, malformed

@@ -165,7 +165,7 @@ sh formal/native/reconciliation/kernel_bundle/test.sh
 Set `packet` to the extracted dispatch packet, `prior` to the extracted
 `qualification-sail-20261221` inside its `base.zip`, and `field` to
 `qualification-field-20261220` inside the latter's `base.zip`.
-Use Python 3.12. Lean 4.30.0 and its `leanchecker` belong in `leanbin`.
+Lean 4.30.0 and its `leanchecker` belong in `leanbin`. The drivers need `jq`.
 Set `gmp` to a local GMP installation. Use the Apple C compiler on the
 tool path. Set `work` to a fresh directory.
 
@@ -272,7 +272,7 @@ Both rejected it against the archive pin.
 
 ```sh
 sh "$d/decoder_edges/test.sh"
-python3.12 -OBS "$d/terminal_boot.py" --edges --packet "$prior" \
+sh "$d/terminal_boot.sh" --edges --packet "$prior" \
   --model "$c/fixed/arm-v9.4-a/c/armv9.c" --formals "$c/formals/formals.json" \
   --lean-bin "$leanbin" --out "$work/edges"
 cmp "$work/edges/report.json" "$c/edges/report.json"

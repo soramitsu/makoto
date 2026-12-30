@@ -88,7 +88,7 @@ model terminal process exits or prove C string ownership in a catch.
 The [Makoto package](terminal_group/) constructs the three Lean modules,
 the C entry driver and the trial plan. It checks the generated C bodies,
 the two predicate tables, the reset observations and the ordered theorem
-reports. The shared [launcher](terminal_boot.py) transports the parent
+reports. The shared [launcher](terminal_boot.sh) transports the parent
 archives, runs the independent Thumb interpreter and invokes the external
 compiler, emulator and kernel tools. Build Kamotsu and Makotoc from this
 checkout. The standalone fixture uses no Arm packet.
@@ -126,12 +126,12 @@ the native run requires the same object bytes.
 a="$packet/arm64"
 c="$a/compiler"
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 65520; fi
-python3.12 -OBS "$d/terminal_boot.py" --calls --packet "$prior" --arm "$a" \
+sh "$d/terminal_boot.sh" --calls --packet "$prior" --arm "$a" \
   --lean-bin "$leanbin" --jobs 3 --out "$work/terminal"
-python3.12 -OBS "$d/terminal_boot.py" --packet "$prior" --arm "$a" \
+sh "$d/terminal_boot.sh" --packet "$prior" --arm "$a" \
   --object "$work/variant-fixed/native/armv9.o" --gmp "$gmp" \
   --lean-bin "$leanbin" --jobs 3 --out "$work/terminal-boot"
-python3.12 -OBS "$d/terminal_boot.py" --retry --packet "$prior" --arm "$a" \
+sh "$d/terminal_boot.sh" --retry --packet "$prior" --arm "$a" \
   --lean-bin "$leanbin" --jobs 3 --out "$work/retry"
 cmp "$work/terminal-boot/observed.json" "$c/terminal-boot/observed.json"
 cmp "$work/terminal/report.json" "$c/terminal/report.json"

@@ -37,8 +37,8 @@ in any listed package fails replay. The [depth check](../wrapper_depth/src/main.
 also reconstructs the specific edit that replaced the historical depth script.
 All packet directories must be private during the check.
 
-The [archive host](../dispatch_archive.py) authenticates the report and
-calls the independent expression readers. The [matrix host](../terminal_boot.py)
+The [archive host](../dispatch_archive.sh) authenticates the report and
+calls the independent expression readers. The [matrix host](../terminal_boot.sh)
 also drives fresh C observations when requested. Archive mode does not run
 packet programs or repeat the Lean kernel checks. The source readers and
 the translation from source to the supplied trees remain trusted.

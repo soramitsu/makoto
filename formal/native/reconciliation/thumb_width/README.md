@@ -34,7 +34,7 @@ include Clang, the pinned model and Lean 4.30.0.
 * The [host](../thumb_reset.sh) checks source and recording hashes,
   reconstructs the patches and supplies the program bodies. It runs
   Lean and leanchecker, returning their logs for the native checks.
-  The [archive reader](../dispatch_archive.py) reconstructs the same
+  The [archive reader](../dispatch_archive.sh) reconstructs the same
   statement bytes and profile differences without executing the
   archived programs.
 
