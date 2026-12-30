@@ -1,26 +1,50 @@
 # ARM64 observation and access checks
 
-Run `sh formal/native/reconciliation/isa_checks/test.sh` with a Kamotsu
-built from this checkout, or pass the compiled reader as its first
-argument. The fixture uses jq and gzip. It checks the 210 observations
+Run `sh formal/native/reconciliation/isa_checks/test.sh` with
+`MAKOTO_DRIVER` set to the [self-hosted driver](../../selfhost.sh), or
+pass the compiled reader as its first argument. The fixture uses jq and gzip. It checks the 210 observations
 across five suites, the ordered SMT-LIB scripts, both report modes,
 all 17 original edit words and missing, changed or inconclusive answers.
+It also checks that the programs below refuse a file that is not the
+linked image.
 
 The shell programs here answer the requests again with the native readers
-and the Z3 command line. [`tools.sh`](tools.sh) builds the readers.
-[`engine.sh`](../pcode_effects/engine.sh) builds the SLEIGH engine for the
-last two suites.
+and the Z3 command line. They replace `isa_crosscheck.py`,
+`isa_crosscheck_paths.py`, `isa_sleigh.py` and the commands of
+`isa_runtime.py`. [`tools.sh`](tools.sh) builds the readers with
+`MAKOTO_DRIVER` and `KAMOTSU`. [`engine.sh`](../pcode_effects/engine.sh)
+builds the SLEIGH engine. `UNICORN` is the directory of a Unicorn 2
+package with `include` and `lib/libunicorn.a`.
 
 ```sh
 d=formal/native/reconciliation
 sh "$d/isa_checks/tools.sh" "$work/tools"
 sh "$d/pcode_effects/engine.sh" SITE_PACKAGES/pypcode "$work/engine"
+sh "$d/isa_checks/controls.sh" steps "$Z3" "$work/tools" "$UNICORN"
 for suite in safety architecture external relocated; do
     sh "$d/isa_checks/controls.sh" "$suite" "$Z3" "$work/tools" "$work/engine"
 done
 sh "$d/isa_checks/handler.sh" "$Z3" "$work/tools"
-sh "$d/isa_checks/access.sh" "$Z3" "$work/tools" "$image" --mutations
 ```
+
+The other programs read the linked image and print one JSON report. They
+refuse an image, a region or a Sail file with another digest.
+
+| Program | Python command | Check |
+| --- | --- | --- |
+| [`steps.sh`](steps.sh) | `isa_crosscheck.py --image` | 16 emulated states for each word and the [symbolic comparison](../symbolic_steps) |
+| [`access.sh`](access.sh) | `isa_crosscheck.py --safety` | memory accesses, calls and address spans |
+| [`paths.sh`](paths.sh) | `isa_crosscheck.py --paths`, `isa_crosscheck_paths.py` | one certificate for each of the 60 paths |
+| [`regions.sh`](regions.sh) | `isa_sleigh.py` | SLEIGH and Sail for 1,448 words, with 47 certificates |
+| [`relocated.sh`](relocated.sh) | `isa_sleigh.py --relocated` | the shared counter and the Lean proof of the slide |
+| [`handler.sh`](handler.sh) | `isa_runtime.py --handler-controls` | the assertion path and its nine edits |
+
+`paths.sh`, `regions.sh` and `relocated.sh` need `PATH_CONTROLS`, the built
+[evidence reader](../path_controls). With `--cadical FILE` they write new
+certificates to a new directory and check them. Build the evidence reader
+and [`symbolic_circuit`](../symbolic_circuit) with `KAMOTSU` for a complete
+run. The self-hosted builds give the same bytes but need about a minute
+for a large certificate.
 
 [spans.mkt](src/spans.mkt) emits eight queries. [observe.sh](observe.sh) checks each
 set of premises for satisfiability before adding the negated conclusion.

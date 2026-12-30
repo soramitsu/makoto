@@ -7,13 +7,13 @@ supplying a compiled relocation reader as the first argument, set
 ```sh
 d=formal/native/reconciliation
 sh "$d/relocation/test.sh"
-"$py" -OB "$d/isa_crosscheck.py" --controls relocated
-"$py" -OB "$d/isa_sleigh.py" --relocated --image "$image" --sail "$sail" \
-    --proof "$work/run/counter-proof" --mutations --output "$work/slide" \
-    --lean-bin "$LEAN_BIN"
+sh "$d/isa_checks/controls.sh" relocated "$Z3" "$work/tools" "$work/engine"
+sh "$d/isa_checks/relocated.sh" "$Z3" "$work/tools" "$work/engine" "$sail" "$image" \
+    "$work/run/counter-proof" "$work/slide" "$LEAN_BIN" --mutations
 ```
 
-The last two commands use the [symbolic environment](../README.md).
+The last two commands need the tools and the engine of
+[isa_checks](../isa_checks/README.md).
 For fresh certificates supply `--cadical "$LEAN_BIN/cadical"` and a
 new proof directory. Use a new output directory for each Lean run.
 
@@ -24,7 +24,8 @@ new proof directory. Use a new output directory for each Lean run.
 * [counter.mkt](src/counter.mkt) specifies the two paths, the old-value
   boundaries, six instruction edits and one SLEIGH addend edit. It
   checks the decoded Sail fields and binds the expected Lean modules.
-  The runtime adapter evaluates the symbolic register and memory state.
+  The [runtime observer](../runtime_analysis/README.md) evaluates the
+  symbolic register and memory state.
 * [reports.mkt](src/reports.mkt) binds the image, batch, handler,
   sliding layout, solver observations and certificate. It compares
   the extension with the private prefix before updating the summary.

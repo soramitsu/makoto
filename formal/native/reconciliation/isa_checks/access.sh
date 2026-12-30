@@ -4,6 +4,7 @@
 # the linked image, and the eight address spans. --mutations also explores
 # the edited bodies. The report goes to standard output.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ] || [ "${4:---mutations}" != --mutations ]; then
     echo 'usage: access.sh Z3 TOOLS IMAGE [--mutations]' >&2
@@ -27,8 +28,9 @@ session access_observer access observed.json batch adapter closure edits.json
 # A refusal takes the place of a report.
 jq -r '.[:2][] | strings' observed.json >refused
 if [ -s refused ]; then cat refused >&2; exit 1; fi
-version=$("$z3" --version | sed 's/^Z3 version \([0-9.]*\).*/\1/')
+solver_version
 jq -c --arg image "$(digest image)" --arg z3 "$version" --slurpfile spans spans.json \
     '[$image, $z3, $spans[0]] + .' observed.json >answers.json
-"$tools/isa_checks" access-report batch answers.json
+"$tools/isa_checks" access-report batch answers.json >report.json
+jq . report.json
 finished=yes
