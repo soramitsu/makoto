@@ -5,7 +5,9 @@
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# macOS sh can end early with status 0. Only a finished run may succeed.
+finished=
+trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" -gt 0 ]; then bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 elif [ -n "${MAKOTO_DRIVER:-}" ]; then
@@ -118,3 +120,4 @@ if [ -n "${HELPER_ARCHIVE:-}" ]; then
         controls "$HELPER_ARCHIVE"
 fi
 echo "helper bindings: $count cases"
+finished=yes

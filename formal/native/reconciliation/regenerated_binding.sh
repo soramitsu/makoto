@@ -27,6 +27,9 @@ done
 if [ -z "$archive" ] || [ -z "$old" ] || [ -z "$new" ]; then usage >&2; exit 2; fi
 . "$here/proof_host.sh"
 proof_start
+# macOS sh can end early with status 0. Only a finished run may succeed.
+finished=
+trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 proof_reader helper_bindings
 "$reader" locations "$archive" "$old" "$new" >"$work/locations"
 "$reader" qualify "$archive" "${model:-$archive}" >"$work/qualified"
@@ -37,3 +40,4 @@ else
 fi
 jq -S --slurpfile locations "$work/locations" --slurpfile controls "$work/controls" \
     '.location_offsets = $locations[0] | if $controls[0] then .controls = $controls[0] else . end' "$work/qualified"
+finished=yes
