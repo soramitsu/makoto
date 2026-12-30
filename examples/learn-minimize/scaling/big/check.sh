@@ -21,6 +21,7 @@ sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/search" search
 sh "$here/checkpoint-check.sh" "$tmp/search" "$tmp/inspect"
 sh "$here/typed-check.sh" "$tmp/search" "$tmp/inspect"
 sh "$here/aggregate-check.sh" "$tmp/search" "$tmp/inspect"
+sh "$here/sequence-check.sh" "$tmp/search" "$tmp/inspect"
 sh "$here/archive.sh"
 
 # Keep these samples in the same order as the published study. Include

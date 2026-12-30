@@ -10,6 +10,8 @@ mod calibration;
 mod meter;
 mod pixels;
 mod codec;
+mod samples;
+mod sequence;
 mod exact;
 mod score;
 mod run;
@@ -37,12 +39,13 @@ use std::byte_writer::number;
 
 // Keep the JSON representation in the candidate digest. A quoted and an
 // unquoted integer at different positions still count as duplicate inputs.
-fn candidates_file(sig: &exact::Signature, axes: &[Axis], path: &[u8],
-                   rows: &mut Vec<BigInt>) -> Option<Vec<u8>> uses alloc, fs {
+fn candidates_file(sig: &exact::Signature, axes: &[Axis], path: &[u8], encoded: bool,
+                   rows: &mut Vec<BigInt>, table: &mut sequence::Table) -> Option<Vec<u8>> uses alloc, fs {
     let raw = match std::file_snapshot::read(&path,16777216) {
         Ok(text) => text,
         Err(_) => { return None; },
     };
+    if encoded { return sequence::load(&raw,&mut table,&mut rows); }
     let doc = std::json_order::sorted_utf8(&raw)?;
     let items = array_offsets(&doc,0)?;
     let mut digits: Vec<u8> = vec_new();
@@ -61,7 +64,7 @@ fn candidates_file(sig: &exact::Signature, axes: &[Axis], path: &[u8],
 }
 
 fn identity(name: &[u8], source: &score::Source, sig: &exact::Signature, axes: &[Axis],
-            inputs: &[u8], rows: &mut Vec<BigInt>) -> Option<Vec<u8>> uses alloc, fs {
+            inputs: &[u8], rows: &mut Vec<BigInt>, table: &mut sequence::Table) -> Option<Vec<u8>> uses alloc, fs {
     let mut id: Vec<u8> = vec_new();
     if !append(&mut id,b"{\"item\":\"") || !append(&mut id,&name)
         || !append(&mut id,b"\",\"teacher_model\":\"selfhost-source-sha256:")
@@ -70,9 +73,16 @@ fn identity(name: &[u8], source: &score::Source, sig: &exact::Signature, axes: &
         || !append(&mut id,b",\"output_type\":\"") || !append(&mut id,&sig.output_type)
         || !append(&mut id,b"\"") { return None; }
     if inputs.len() > 0 {
-        let digest = candidates_file(&sig,&axes,&inputs,&mut rows)?;
-        if !append(&mut id,b",\"domain\":{\"kind\":\"numeric\",\"digest\":\"") || !append(&mut id,&digest)
-            || !append(&mut id,b"\",\"rows\":") || !std::bytes::append_decimal(&mut id,(rows.len()/axes.len()) as u64)
+        let digest = candidates_file(&sig,&axes,&inputs,source.encoded,&mut rows,&mut table)?;
+        if !append(&mut id,b",\"domain\":{") { return None; }
+        if source.encoded {
+            if !sequence::describe(&mut id) { return None; }
+        } else {
+            if !append(&mut id,b"\"kind\":\"numeric\"") { return None; }
+        }
+        let width = if source.encoded { sequence::WIDTH } else { axes.len() };
+        if !append(&mut id,b",\"digest\":\"") || !append(&mut id,&digest)
+            || !append(&mut id,b"\",\"rows\":") || !std::bytes::append_decimal(&mut id,(rows.len()/width) as u64)
             || !append(&mut id,b"}") { return None; }
     }
     if !append(&mut id,b"}") { return None; }
@@ -84,12 +94,18 @@ fn output(name: &[u8], report: &session::Summary, x: &[BigInt],
     let mut out = std::byte_writer::writer();
     put(&mut out,b"{\"item\":\"");
     put(&mut out,&name);
-    put(&mut out,b"\",\"best\":{\"input\":[");
-    for j in 0usize..x.len() {
-        if j != 0 { put(&mut out,b","); }
-        recorder::decimal(&mut out,x[j])?;
+    put(&mut out,b"\",\"best\":{\"input\":");
+    if x.len() == 0 {
+        put(&mut out,b"null");
+    } else {
+        put(&mut out,b"[");
+        for j in 0usize..x.len() {
+            if j != 0 { put(&mut out,b","); }
+            recorder::decimal(&mut out,x[j])?;
+        }
+        put(&mut out,b"]");
     }
-    put(&mut out,b"],\"value\":");
+    put(&mut out,b",\"value\":");
     recorder::decimal(&mut out,report.value)?;
     match report.index {
         Some(k) => { put(&mut out,b",\"index\":"); number(&mut out,k as u64); },
@@ -131,12 +147,13 @@ fn execute(name: &[u8], source: score::Source, sig: &exact::Signature, axes: &[A
            budget: usize, target: Option<BigInt>, requested: &[Axis],
            resume: &[u8], save: &[u8], inputs: &[u8]) -> Option<u8> uses alloc, io, fs, rand, time {
     let mut rows: Vec<BigInt> = vec_new();
-    let id = identity(&name,&source,&sig,&axes,&inputs,&mut rows)?;
+    let mut table = sequence::empty();
+    let id = identity(&name,&source,&sig,&axes,&inputs,&mut rows,&mut table)?;
     let mut data: Vec<BigInt> = vec_new();
     let mut point: Vec<BigInt> = vec_new();
     if rows.len() > 0 {
-        let found = session::numeric(source,&id,&axes,&sig.output,&rows,budget,target,
-                                     &resume,&save,&data,&mut point)?;
+        let found = session::pool(source,&id,&axes,&sig.output,&rows,&table,budget,target,
+                                  &resume,&save,&data,&mut point)?;
         return output(&name,&found,&point,target);
     }
     let report = session::search(source,&id,&axes,&sig.output,&requested,budget,target,
@@ -185,6 +202,7 @@ fn command() -> Option<u8> uses env, alloc, io, fs, rand, time {
     if bounds.len() != 0 && inputs.len() != 0 { return None; }
     if item.len() == 0 && !append(&mut item,b"cost::loss") { return None; }
     let source = score::select(&item)?;
+    if source.encoded && inputs.len() == 0 { return None; }
     let mut axes: Vec<Axis> = vec_new();
     let sig = score::signature(&source,&mut axes)?;
     let requested = exact::bounds(&sig,&axes,&bounds)?;
@@ -206,7 +224,7 @@ fn main() -> u8 uses env, alloc, io, fs, rand, time {
     match command() {
         Some(status) => status,
         None => {
-            eprint_bytes(b"usage: search.sh [--item MODULE::FN] [--probes N] [--at-most N] [--bounds '[[LOW,HIGH],...]' | --inputs FILE] [--resume FILE] [--save FILE]\nitems: cost::loss (default), cost::distance, calibration::level, calibration::alignment, meter::score, pixels::opaque, codec::decode\n");
+            eprint_bytes(b"usage: search.sh [--item MODULE::FN] [--probes N] [--at-most N] [--bounds '[[LOW,HIGH],...]' | --inputs FILE] [--resume FILE] [--save FILE]\nitems: cost::loss (default), cost::distance, calibration::level, calibration::alignment, meter::score, pixels::opaque, codec::decode, samples::energy (requires --inputs)\n");
             2
         },
     }

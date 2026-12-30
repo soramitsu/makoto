@@ -91,6 +91,22 @@ The first command selects row 1 with a cost of 10. The second measures
 alongside the flattened inputs. The two-byte array and the two-field
 record have distinct identities even though both use two byte coordinates.
 
+## Search byte sequences
+
+For [`samples::energy`](../learn-shapes/src/samples.mkt), supply at least
+two byte arrays with `--inputs`. Each array can hold up to 4,096 bytes.
+The search ranks rows by seven features and measures the original bytes.
+
+```sh
+rows=$(mktemp)
+printf '%s\n' '[[255,230],[0],[1,1,1]]' > "$rows"
+sh examples/learn-minimize/search.sh --item samples::energy --inputs "$rows"
+```
+
+Row 1 wins with a cost of 2. Use `best.index` to look up the original
+array. For this item `best.input` is `null`. Keep the rows in the same
+order when resuming, including duplicates.
+
 ## Continue a search later
 
 The default item is `cost::loss`. Keep its measurements in a file,

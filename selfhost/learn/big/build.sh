@@ -63,6 +63,9 @@ for name in $modules; do
         search*:meter)
             file=$root/examples/learn-general/src/meter.mkt
             cp "$root/examples/learn-general/src/meter.spec.mkt" "$tmp/" ;;
+        search*:samples)
+            file=$root/examples/learn-shapes/src/samples.mkt
+            cp "$root/examples/learn-shapes/src/samples.spec.mkt" "$tmp/" ;;
         search*:pixels)
             file=$root/examples/metal-map/src/pixels.mkt
             cp "$root/examples/metal-map/src/pixels.spec.mkt" "$tmp/" ;;
@@ -94,9 +97,9 @@ case $mode in
     search*)
         # These modules are self-contained. Hash the frozen files
         # before expansion, keeping existing cost::loss histories usable.
-        objectives='cost calibration meter pixels codec'
+        objectives='cost calibration meter pixels codec samples'
         set -- cost::loss cost::distance calibration::alignment calibration::level \
-            meter::score pixels::opaque codec::decode
+            meter::score pixels::opaque codec::decode samples::energy
         if [ "$mode" = search-tests ]; then
             objectives="$objectives sample"
             set -- "$@" sample::read sample::last
