@@ -6,7 +6,8 @@ pass the compiled reader as its first argument. The fixture uses jq and gzip. It
 across five suites, the ordered SMT-LIB scripts, both report modes,
 all 17 original edit words and missing, changed or inconclusive answers.
 It also checks that the programs below refuse a file that is not the
-linked image.
+linked image, another SLEIGH model and a list of edited words that does
+not have 13 different places.
 
 The shell programs here answer the requests again with the native readers
 and the Z3 command line. They replace `isa_crosscheck.py`,

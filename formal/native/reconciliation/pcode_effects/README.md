@@ -2,7 +2,7 @@
 
 This library compares the [instruction effects](../instruction_effects) with the p-code that Ghidra's SLEIGH engine gives for the same word. It replaces `Model`, `State`, `arithmetic`, `user_op` and `compare` of `isa_sleigh.py`.
 
-[`translate.cc`](translate.cc) is the only foreign part. It loads the compiled AARCH64 language, looks up registers and prints the untouched p-code of one word as a JSON row. The engine's translation is the evidence here, so a model of it in Makoto would not be independent. [`engine.sh`](engine.sh) compiles the engine from the C++ sources in an installed pypcode 4.1.0 package and checks the digests of the language files.
+[`translate.cc`](translate.cc) is the only foreign part. It loads the compiled AARCH64 language, looks up registers and prints the untouched p-code of one word as a JSON row. The engine's translation is the evidence here, so a model of it in Makoto would not be independent. [`engine.sh`](engine.sh) compiles the engine from the C++ sources in an installed pypcode 4.1.0 package and checks the digests of the language files. It leaves `engine.json` with the package version and the digests of the `.pspec` and of `translate`. The function `sleigh` of [`observe.sh`](../isa_checks/observe.sh) checks this record, the program and the `.sla` before every translation.
 
 ```sh
 sh formal/native/reconciliation/pcode_effects/engine.sh SITE_PACKAGES/pypcode "$work/engine"

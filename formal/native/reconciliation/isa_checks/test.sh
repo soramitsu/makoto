@@ -121,4 +121,67 @@ other regions "$dir" combined combined made --cadical sh
 other relocated "$dir" combined combined proof made "$dir"
 test ! -e made
 echo 'Checked that six programs refuse another image.'
+
+# Another SLEIGH model is refused before the first translation. The same
+# holds for another version or a missing record. ../pcode_checks/test.sh
+# changes the .pspec and the program in a real engine.
+mkdir engine mutations tools
+printf 'another model' >engine/AARCH64.sla
+printf '#!/bin/sh\n: >"%s/used"\n' "$dir" >engine/translate
+chmod +x engine/translate
+pspec=45784c3d7374bc84aacba3707c5e21fc9b5ac36cce485167a22d72d96dde82c9
+sleigh() {
+    (engine=$dir/engine; cd mutations; . "$here/observe.sh"; sleigh "$dir/changes.json" "$dir/pcode")
+}
+model() {
+    for shell in sh bash; do
+        command -v "$shell" >/dev/null || continue
+        for suite in external relocated; do
+            status=0
+            "$shell" "$here/controls.sh" "$suite" sh "$dir" engine >partial 2>err || status=$?
+            test "$status" = 1
+            test ! -s partial
+            grep -Fxq "$1" err
+        done
+    done
+    status=0
+    sleigh 2>err || status=$?
+    test "$status" = 1
+    grep -Fxq "$1" err
+    test ! -e pcode
+    test ! -e used
+}
+record() {
+    printf '{"pypcode":"%s","pspec":"%s","translate":"%s"}\n' "$1" "$2" "$(digest engine/translate)" >engine/engine.json
+}
+model 'no record of the SLEIGH engine'
+record 4.1.0 "$pspec"
+model 'different SLEIGH model'
+record 4.1.1 "$pspec"
+model 'unexpected pypcode version'
+
+# The controls of the image need 13 edits at 13 places.
+"$bin" changes >all
+printf '#!/bin/sh\ncat "%s/edits"\n' "$dir" >tools/isa_checks
+chmod +x tools/isa_checks
+changes() { (tools=$dir/tools; cd mutations; . "$here/observe.sh"; changes); }
+cp all edits
+changes
+cmp all mutations/changes.json
+for edit in 'del(.[3])' '. + [.[0]]' '.[3]=.[4]' '.[3][:2]=.[4][:2]' '[]'; do
+    jq -c "$edit" all >edits
+    status=0
+    changes 2>err || status=$?
+    test "$status" = 1
+    grep -Fxq 'missing instruction mutation' err
+done
+
+# A request that no program knows must not get the answer null.
+printf '[["other"]]' >edits
+status=0
+sh "$here/controls.sh" architecture sh "$dir/tools" >partial 2>err || status=$?
+test "$status" = 1
+test ! -s partial
+grep -Fxq 'unknown architecture request' err
+echo 'Checked three refusals of a SLEIGH engine, five of the edited words and an unknown request.'
 finished=yes

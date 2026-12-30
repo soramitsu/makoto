@@ -8,6 +8,7 @@ use access_state::pending;
 use access_state::refuse;
 use access_state::held;
 use access_state::hold;
+use access_state::present;
 use access_state::live;
 use access_state::store;
 use access_state::load;
@@ -253,15 +254,6 @@ pub fn cut(w: &mut Walk, pc: usize) -> Option<State> {
 }
 
 fn forget_register(s: &mut State, key: usize) -> bool { access_state::forget(&mut s,key) }
-
-fn complain(w: &mut Walk, parts: &[u8], key: usize) -> Option<usize> uses alloc {
-    let mut out = writer();
-    put(&mut out,&parts);
-    let name = key_name(key)?;
-    put(&mut out,&name);
-    let text = finish(out)?;
-    refuse(&mut w.p,&text)
-}
 
 fn placed_refusal(w: &mut Walk, before: &[u8], at: i64, after: &[u8]) -> Option<usize> uses alloc {
     let mut out = writer();
@@ -580,11 +572,7 @@ pub fn edge(w: &mut Walk, s: &State, root: usize, pc: usize) -> Option<()> {
     let slow = pc != 84;
     for i in 0usize..23 {
         let key = cut_register(slow,i);
-        let actual = match held(&s,key) { Some(a) => a, None => usize::MAX, };
-        if actual == usize::MAX {
-            let bad = complain(&mut w,b"missing live register ",key)?;
-            return None;
-        }
+        let actual = present(&mut w.p,&s,key)?;
         if i < 13 && i != 4 {
             let value = held(&expected,key)?;
             let claim = pair(&mut w.p.s.terms,b"=",actual,value)?;
@@ -634,7 +622,7 @@ fn saved_register(i: usize) -> usize { if i < 13 { 18+i } else { 27 +% i } }
 pub fn finished(w: &mut Walk, s: &State, root: usize, target: usize) -> Option<()> {
     for i in 0usize..21 {
         let key = saved_register(i);
-        let value = held(&s,key)?;
+        let value = present(&mut w.p,&s,key)?;
         let expected = original(&w,key)?;
         let a = extract(&mut w.p.s.terms,63,0,value)?;
         let b = extract(&mut w.p.s.terms,63,0,expected)?;
@@ -654,9 +642,10 @@ pub fn finished(w: &mut Walk, s: &State, root: usize, target: usize) -> Option<(
     let linked = pair(&mut w.p.s.terms,b"=",target,back)?;
     let returned = pair(&mut w.p.s.terms,b"and",whole,linked)?;
     require(&mut w.p,&s.facts,returned,b"return target or SP")?;
-    let count = held(&s,0)?;
-    let status = held(&s,1)?;
+    // An early return can lack the status. The count is refused first.
+    let count = present(&mut w.p,&s,0)?;
     scalar(&mut w.p,count)?;
+    let status = present(&mut w.p,&s,1)?;
     scalar(&mut w.p,status)?;
     if w.lengths.len() == 0 { return None; }
     let few = pair(&mut w.p.s.terms,b"bvule",count,w.lengths[0])?;
