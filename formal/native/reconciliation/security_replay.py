@@ -25,7 +25,7 @@ pin = registers.census
 check, digest, canonical = existing.check, existing.digest, existing.canonical
 MANIFEST = "ba8dd0cd3b4af262335a43e43a45af84afd43dd1cc3c78ddafdd8178bde42544"
 
-READER_TABLE = "06b3ba23cbfa17464173e2d02693820d8fa42d8341e3bb4abe0d56f2a946f498"
+READER_TABLE = "81ceffd2fdadcca187db092ce2445a4b5544c334bebfb5ebfe27b983e3313679"
 
 OLD = ("AddressFlow","AddressInstances","EmulatorCallbacks","EmulatorReadback",
        "AddressContext","AddressRegisters","ContextTables","RegisterTables")
@@ -150,6 +150,7 @@ def current_readers():
     for name in ("path_evidence.sh","regenerated_replay.sh","recorder_checks/proofs.json"):
         result[name] = digest(pin.read(HERE/name,1<<20))
     for package,files in (("compiler_views",()),("path_controls",("enter.c",)),("arm_sources",()),("branch_programs",()),
+                          ("branch_routes",()),("profiled_branches",()),
                           ("sail_preflight",()),("sail_snapshot",()),("sail_masks",()),("sail_arguments",()),
                           ("hidden_graph",()),("register_paths",("modes.json","library.json")),
                           ("operand_checks",("extensions.json",)),("emulator_readback",("EmulatorReadback.lean.in",)),

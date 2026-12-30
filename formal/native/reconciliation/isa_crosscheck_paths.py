@@ -18,11 +18,10 @@ from types import SimpleNamespace
 import z3 as z
 
 if __package__:
-    from . import adaptive_circuit, isa_crosscheck as independent, adaptive_proof as proof
+    from . import isa_crosscheck as independent, adaptive_proof as proof
     from .isa_crosscheck_spec import check, const, resize
     from .isa_crosscheck_symbolic import physical, cpu
 else:
-    import adaptive_circuit
     import isa_crosscheck as independent
     import adaptive_proof as proof
     from isa_crosscheck_spec import check, const, resize
@@ -201,22 +200,16 @@ def explore(ops, root, visited):
 
 
 
-class Circuit(adaptive_circuit.Circuit):
-    """Additional little-endian gates for the independent flag operands."""
-    def translate(self, expr, width):
-        op = expr.decl().kind()
-        if op == z.Z3_OP_SIGN_EXT:
-            bits = self.word(expr.arg(0))
-            return bits + (bits[-1],) * expr.params()[0]
-        if op == z.Z3_OP_BSHL:
-            check(z.is_bv_value(expr.arg(1)), "nonconstant shift")
-            count = min(width, expr.arg(1).as_long())
-            return (-1,) * count + self.word(expr.arg(0))[:width-count]
-        return super().translate(expr, width)
+def path_bits(expr):
+    return json.loads(proof.circuit_query("words", "paths", [expr]))[0]
+
+
+def dimacs(formula):
+    return proof.circuit_query("expression", "paths", [formula])
 
 
 def certify(formula, directory, cadical, timeout):
-    return core_binding.certify(Circuit().dimacs(formula), directory, cadical, timeout)
+    return core_binding.certify(dimacs(formula), directory, cadical, timeout)
 
 
 def audit(ops, directory, cadical, timeout):

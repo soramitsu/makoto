@@ -1,0 +1,130 @@
+use std::bytes::equal;
+
+// Values are [kind, payload, detail]. A word keeps the width of its
+// original low slice and the extension kind. Its only observable bit is
+// supplied by the current configuration.
+const INT: u64 = 1;
+const BOOL: u64 = 2;
+const WORD: u64 = 3;
+const TOKEN: u64 = 4;
+
+fn flag(value: bool) -> [u64;3] {
+    if value { [BOOL,1,0] } else { [BOOL,0,0] }
+}
+
+pub fn index(config: [u64;5]) -> u64 {
+    if config[2] != 0 { return 31; }
+    if config[3] != 0 { return 55; }
+    63
+}
+
+fn low(x: [u64;3], hi: [u64;3], lo: [u64;3]) -> Option<[u64;3]> {
+    if x[0] != WORD || x[1] > 64 || x[2] != 0 || hi[0] != INT || hi[1] >= x[1] ||
+       hi[1] >= 64 || lo[0] != INT || lo[1] != 0 { return None; }
+    Some([WORD,hi[1]+1,0])
+}
+
+fn select(x: [u64;3], pos: [u64;3], config: [u64;5]) -> Option<[u64;3]> {
+    if x[0] != WORD || x[1] != 64 || x[2] != 0 || pos[0] != INT ||
+       pos[1] != index(config) || config[4] > 1 { return None; }
+    Some([INT,config[4],0])
+}
+
+fn scalar(x: [u64;3]) -> bool {
+    x[0] == INT || (x[0] == BOOL && x[1] <= 1)
+}
+
+pub fn primitive(op: &[u8], args: &[[u64;3]], config: [u64;5], owner: u64, c: bool) -> Option<[u64;3]> {
+    if op.len() == 0 || owner >= 8 { return None; }
+    if equal(&op,b"return") {
+        if args.len() == 0 { return Some([INT,0,0]); }
+        if args.len() != 1 { return None; }
+        return Some(args[0]);
+    }
+    if equal(&op,b"HaveAArch32") || equal(&op,b"HaveAArch64") || equal(&op,b"IsInHost") {
+        if c {
+            if args.len() != 1 || args[0][0] != INT || args[0][1] != 0 { return None; }
+        } else if args.len() != 0 { return None; }
+        return Some(flag(!equal(&op,b"IsInHost") || config[1] == 1));
+    }
+    if args.len() == 0 { return None; }
+    let x = args[0];
+    if equal(&op,b"assert") || equal(&op,b"sail_assert") {
+        if x[0] != BOOL || x[1] != 1 { return None; }
+        return Some([INT,0,0]);
+    }
+    if args.len() == 1 {
+        if equal(&op,b"UINT64_C") || equal(&op,b"INT64_C") || equal(&op,b"constraint") ||
+           equal(&op,b"CONVERT_OF:sail_int:mach_int") || equal(&op,b"COPY:sail_int") || equal(&op,b"z__id") {
+            return Some(x);
+        }
+        if equal(&op,b"length_lbits") && x[0] == WORD { return Some([INT,x[1],0]); }
+        if equal(&op,b"not") || equal(&op,b"not_bool") {
+            if x[0] != BOOL || x[1] > 1 { return None; }
+            return Some(flag(x[1] == 0));
+        }
+        if equal(&op,b"__UNKNOWN_bits") {
+            if owner != 1 || x[0] != INT || x[1] != 64 { return None; }
+            // The disabled sampling path ignores this value.
+            return Some([INT,0,0]);
+        }
+        if equal(&op,b"IsFeatureImplemented") {
+            if x[0] != TOKEN || !((owner == 5 && x[1] == 1) || (owner == 6 && x[1] == 2)) { return None; }
+            return Some(flag(true));
+        }
+        if equal(&op,b"ELUsingAArch32") {
+            if x[0] != TOKEN || x[1] != 3 { return None; }
+            return Some(flag(config[2] == 1));
+        }
+        if equal(&op,b"HaveEL") || equal(&op,b"S1TranslationRegime") {
+            if x[0] != INT || x[1] != config[0] { return None; }
+            if equal(&op,b"HaveEL") { return Some(flag(true)); }
+            return Some([TOKEN,3,0]);
+        }
+        return None;
+    }
+    let y = args[1];
+    if args.len() == 2 {
+        if equal(&op,b"bitvector_access") { return select(x,y,config); }
+        if equal(&op,b"CONVERT_OF:fbits:lbits") || equal(&op,b"CONVERT_OF:sbits:lbits") ||
+           equal(&op,b"CONVERT_OF:lbits:sbits") {
+            if y[0] != BOOL || y[1] != 1 || x[0] != WORD { return None; }
+            return Some(x);
+        }
+        let sign = equal(&op,b"SignExtend") || equal(&op,b"sign_extend");
+        if sign || equal(&op,b"ZeroExtend") || equal(&op,b"zero_extend") {
+            if x[0] != WORD || x[1] == 0 || x[1] > 64 || x[2] != 0 || y[0] != INT || y[1] != 64 { return None; }
+            return Some([WORD,x[1],if sign { 1 } else { 0 }]);
+        }
+        if !scalar(x) || !scalar(y) { return None; }
+        if equal(&op,b"==") { return Some(flag(x[1] == y[1])); }
+        if equal(&op,b"<") { return Some(flag(x[1] < y[1])); }
+        if equal(&op,b"<=") { return Some(flag(x[1] <= y[1])); }
+        if x[0] != INT || y[0] != INT { return None; }
+        if equal(&op,b"eq_int") || equal(&op,b"eq_zBranchType") { return Some(flag(x[1] == y[1])); }
+        if equal(&op,b"lt") { return Some(flag(x[1] < y[1])); }
+        if equal(&op,b"lteq") { return Some(flag(x[1] <= y[1])); }
+        return None;
+    }
+    if args.len() != 3 { return None; }
+    let z = args[2];
+    if equal(&op,b"slice") || equal(&op,b"vector_subrange_lbits") {
+        if equal(&op,b"slice") && z[0] == INT && y[1] == z[1] { return select(x,y,config); }
+        return low(x,y,z);
+    }
+    if equal(&op,b"CONVERT_OF:lbits:fbits") || equal(&op,b"CONVERT_OF:sbits:fbits") {
+        if y[0] != INT || y[1] != 64 || z[0] != BOOL || z[1] != 1 ||
+           !(x[0] == WORD || (owner == 1 && x[0] == INT && x[1] == 0)) { return None; }
+        return Some(x);
+    }
+    if equal(&op,b"EffectiveTBI") {
+        if x[0] != WORD || x[1] != 64 || x[2] != 0 || y[0] != BOOL || y[1] != 1 ||
+           z[0] != INT || z[1] != config[0] { return None; }
+        return Some([INT,config[3],0]);
+    }
+    if equal(&op,b"update_fbits") {
+        if !scalar(x) || !scalar(y) || !scalar(z) || x[1] != 0 || y[1] != 0 || z[1] > 1 { return None; }
+        return Some(z);
+    }
+    None
+}

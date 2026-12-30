@@ -304,6 +304,15 @@ groups must also reproduce every file under the independent policy. The
 attested `operator.json` identifies the reviewed subjects, policy hashes,
 thresholds and signers. Consumers recheck the signatures from operator inputs.
 
+The [Windows ZIP exporter](../formal/native/windows/bundle_zip/README.md)
+uses Makoto's `std::zip_writer` and `libraries/flate2`. Each new export
+orders the files by member name and preserves their exact bytes. Keep
+earlier archives intact for verification. A different DEFLATE encoder can
+change the signed archive digest even when all extracted files match.
+The [native ZIP reader](../formal/native/windows/bundle_reader/README.md)
+and the independent ZIP reader must agree on the ordered member names,
+uncompressed lengths and SHA-256 digests.
+
 After the service tests, machine proofs and target comparison pass, a job
 without a checkout signs `windows-qualification.json`. Version 3 binds the eight
 producer manifest hashes, source claims and review mode to all eight proof

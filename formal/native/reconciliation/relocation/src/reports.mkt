@@ -1,0 +1,220 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::same;
+use std::json_value::same_encoded;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_order::sorted_ascii;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_members::add_value;
+use std::json_members::add_unsigned;
+use std::sha256::hex;
+
+fn fail(why: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&why);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn matches(doc: &[u8], pos: usize, key: &[u8], profile: &[u8], name: &[u8]) -> bool {
+    same_encoded(&doc,field(&doc,pos,&key),&profile,field(&profile,0,&name))
+}
+
+fn measured(doc: &[u8], pos: usize, key: &[u8]) -> Option<u64> uses alloc {
+    unsigned(&doc,field(&doc,pos,&key))
+}
+
+// Associate each p-code and path count with the original twenty
+// instruction effects. One extra predicate checks the dispatch.
+fn costs(doc: &[u8], pos: usize, pending: u64) -> Option<[u64;2]> uses alloc,io {
+    let rows = array_offsets(&doc,pos)?;
+    if rows.len() != 20 || pending != 21 {
+        eprint_bytes(b"missing counter effect\n");
+        return None;
+    }
+    let mut pcode = 0u64;
+    let mut paths = 0u64;
+    for i in 0usize..20usize {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 3 { return None; }
+        if unsigned(&doc,row[2])? != 0 {
+            eprint_bytes(b"unexpected counter helper\n");
+            return None;
+        }
+        let n = unsigned(&doc,row[0])?;
+        let k = unsigned(&doc,row[1])?;
+        if n > u64::MAX-pcode || k > u64::MAX-paths { return None; }
+        pcode += n;
+        paths += k;
+    }
+    Some([pcode,paths])
+}
+
+fn extension(d: &[u8], profile: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let totals = costs(&d,field(&d,0,b"costs"),measured(&d,0,b"pending")?)?;
+    let mut fields: Vec<u8> = vec_new();
+    add_unsigned(&mut fields,b"pcode",totals[0])?;
+    add_unsigned(&mut fields,b"local_paths",totals[1])?;
+    add_unsigned(&mut fields,b"words",20)?;
+    if !matches(&d,0,b"first_masks",&profile,b"masks") { return fail(b"unexpected counter decode"); }
+    if !matches(&d,0,b"sail",&profile,b"sail") || !matches(&d,0,b"sla",&profile,b"sla") {
+        return fail(b"different instruction model");
+    }
+    let certificate = field(&d,0,b"certificate");
+    let ids = array_offsets(&d,certificate)?;
+    if ids.len() != 2 { return None; }
+    for i in 0usize..2usize {
+        if i >= ids.len() { return None; }
+        let id = string(&d,ids[i])?;
+        if id.len() != 64 || !std::hex::is_lowercase(&id) { return None; }
+    }
+    let rejected = field(&d,0,b"rejected");
+    if !is_value(&d,rejected,b"{}") && !matches(&d,0,b"rejected",&profile,b"ctl") {
+        return fail(b"unexpected counter rejection");
+    }
+    add_value(&mut fields,b"first_masks",&d,field(&d,0,b"first_masks"))?;
+    add_value(&mut fields,b"sail",&d,field(&d,0,b"sail"))?;
+    add_value(&mut fields,b"sla",&d,field(&d,0,b"sla"))?;
+    add_value(&mut fields,b"certificate",&d,certificate)?;
+    add_value(&mut fields,b"rejected",&d,rejected)?;
+    object(&fields)
+}
+
+pub fn report(image: &[u8], observations: &[u8]) -> Option<Vec<u8>> {
+    if image.len() < 0x45944 { return None; }
+    let plan = counter::plan(8192)?;
+    let profile = sorted_ascii(&plan)?;
+    let d = sorted_ascii(&observations)?;
+    let digest = hex(&image);
+    let identity = string(&d,field(&d,0,b"image_sha256"))?;
+    let pinned = string(&d,field(&d,0,b"verified_image"))?;
+    if !equal(&digest,&identity) || !equal(&digest,&pinned) { return fail(b"image mismatch"); }
+    let batch = hex(&image[0x449d0..0x45944]);
+    let extra = extension(&d,&profile)?;
+    let mut result_fields: Vec<u8> = vec_new();
+    add(&mut result_fields,b"image_sha256",&digest,true)?;
+    add_unsigned(&mut result_fields,b"words",1468)?;
+    add_value(&mut result_fields,b"kinds",&profile,field(&profile,0,b"kinds"))?;
+    add_value(&mut result_fields,b"layout",&d,field(&d,0,b"layout"))?;
+    add_value(&mut result_fields,b"handler",&d,field(&d,0,b"handler"))?;
+    add(&mut result_fields,b"batch_sha256",&batch,true)?;
+    add(&mut result_fields,b"extension",&extra,false)?;
+    add_value(&mut result_fields,b"boundaries",&profile,field(&profile,0,b"boundaries"))?;
+    object(&result_fields)
+}
+
+fn bound(d: &[u8], a: usize, b: usize, c: usize, name: &[u8]) -> bool {
+    let first = field(&d,a,&name);
+    same(&d,first,field(&d,b,&name)) && same(&d,first,field(&d,c,&name))
+}
+
+fn handler(d: &[u8], trace: usize, prefix: usize, expected: &[u8]) -> Option<bool> uses alloc {
+    let keys = member_offsets(&expected,0)?;
+    if keys.len() != 10 { return Some(false); }
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let name = string(&expected,keys[i].key)?;
+        if !same_encoded(&d,field(&d,trace,&name),&expected,keys[i].value) { return Some(false); }
+    }
+    let prior = field(&d,field(&d,prefix,b"regions"),b"handler");
+    Some(same(&d,field(&d,trace,b"sha256"),field(&d,prior,b"sha256")) &&
+         count(&d,field(&d,trace,b"rejected")) == Some(6))
+}
+
+fn theorem_count(d: &[u8], modules: usize, profile: &[u8]) -> Option<u64> uses alloc {
+    let names = member_offsets(&profile,field(&profile,0,b"prints"))?;
+    if names.len() != 8 || count(&d,modules)? != 8 { return None; }
+    let mut total = 0u64;
+    for i in 0usize..8usize {
+        if i >= names.len() { return None; }
+        let name = string(&profile,names[i].key)?;
+        let row = array_offsets(&profile,names[i].value)?;
+        if row.len() != 2 { return None; }
+        let text = string(&profile,row[1])?;
+        let labels = std::byte_fields::split_words(&text)?;
+        let module = field(&d,modules,&name);
+        let n = count(&d,field(&d,module,b"theorems"))?;
+        if n != labels.len() || n > 33 || total > 33 { return None; }
+        total += n as u64;
+    }
+    Some(total)
+}
+
+fn increase(members: &mut Vec<u8>, d: &[u8], prior: usize, key: &[u8], delta: u64)
+    -> Option<()> uses alloc
+{
+    let n = measured(&d,prior,&key)?;
+    if delta > u64::MAX-n { return None; }
+    add_unsigned(&mut members,&key,n+delta)?;
+    Some(())
+}
+
+pub fn attach(doc: &[u8], inventory: &[u8]) -> Option<Vec<u8>> {
+    let d = sorted_ascii(&doc)?;
+    let args = array_offsets(&d,0)?;
+    if args.len() != 3 { return None; }
+    let summary = args[0];
+    let prefix = args[1];
+    let result_at = args[2];
+    let prior = field(&d,summary,b"architecture");
+    let extra = field(&d,result_at,b"extension");
+    let layout = field(&d,result_at,b"layout");
+    let plan = counter::plan(8192)?;
+    let profile = sorted_ascii(&plan)?;
+    if !bound(&d,summary,prefix,result_at,b"image_sha256") ||
+       !bound(&d,summary,prefix,result_at,b"batch_sha256") {
+        return fail(b"different relocated input");
+    }
+    if !matches(&d,extra,b"sla",&profile,b"sla") || !matches(&d,prefix,b"sla",&profile,b"sla") ||
+       !matches(&d,extra,b"sail",&profile,b"sail") ||
+       !matches(&d,field(&d,prefix,b"sail"),b"sha256",&profile,b"sail") ||
+       measured(&d,prefix,b"stop_pc") != Some(0x214c8) {
+        return fail(b"different instruction model");
+    }
+    if measured(&d,result_at,b"words") != Some(1468) || measured(&d,prior,b"words") != Some(1448) ||
+       measured(&d,extra,b"words") != Some(20) || !matches(&d,extra,b"first_masks",&profile,b"masks") ||
+       measured(&d,extra,b"pcode") != Some(77) || measured(&d,extra,b"local_paths") != Some(21) ||
+       !matches(&d,result_at,b"kinds",&profile,b"kinds") ||
+       !matches(&d,result_at,b"boundaries",&profile,b"boundaries") ||
+       count(&d,field(&d,extra,b"rejected")) != Some(7) ||
+       count(&d,field(&d,extra,b"certificate")) != Some(2) {
+        return fail(b"incomplete counter checks");
+    }
+    if !same(&d,field(&d,layout,b"stack_bytes"),field(&d,prior,b"stack_bytes")) ||
+       measured(&d,layout,b"separated_pairs") != Some(33) ||
+       measured(&d,layout,b"counter") != Some(0x60cd0) || measured(&d,layout,b"resolver_slot") != Some(0x60c00) {
+        return fail(b"unbound runtime layout");
+    }
+    let trace = field(&d,result_at,b"handler");
+    let expected = sorted_ascii(&inventory)?;
+    if handler(&d,trace,prefix,&expected) != Some(true) { return fail(b"unbound handler trace"); }
+    let reports = match theorem_count(&d,field(&d,result_at,b"modules"),&profile) {
+        Some(n) => n, None => { return fail(b"incomplete relocation proof"); },
+    };
+    let mut fields: Vec<u8> = vec_new();
+    add_unsigned(&mut fields,b"words",1468)?;
+    increase(&mut fields,&d,prior,b"pcode",77)?;
+    increase(&mut fields,&d,prior,b"local_paths",21)?;
+    increase(&mut fields,&d,prior,b"certificates",1)?;
+    increase(&mut fields,&d,prior,b"rejected",13)?;
+    add_value(&mut fields,b"handler",&d,trace)?;
+    add_unsigned(&mut fields,b"separated_pairs",33)?;
+    add_value(&mut fields,b"kinds",&d,field(&d,result_at,b"kinds"))?;
+    add_value(&mut fields,b"boundaries",&d,field(&d,result_at,b"boundaries"))?;
+    add_value(&mut fields,b"lean",&d,field(&d,result_at,b"lean"))?;
+    add_unsigned(&mut fields,b"reports",reports)?;
+    let entry = object(&fields)?;
+    let base = encoded(&d,summary)?;
+    let raw = std::json_edit::set_member(&base,0,b"relocated",&entry)?;
+    if raw.len() < 2 { return None; }
+    Some(raw)
+}

@@ -26,7 +26,6 @@ SCRIPTS = [
     "thumb_reset.py", "top_control.py", "top_lower.py", "top_reader.py",
     "decode_syntax.py", "TopControl.lean",
     "regenerated_tokens.py", "regenerated_binding.py",
-    "branch_project.py",
 ]
 
 
@@ -101,7 +100,7 @@ def copy_readers(out):
     root = HERE if (HERE/"core_binding.py").is_file() else HERE.parent
     copy_reader(out)
     for name in ("dispatch_clauses", "dispatch_decode", "thumb_predicates", "compiler_views", "arm_sources",
-                 "sail_generation", "path_controls", "branch_programs", "sail_masks",
+                 "sail_generation", "path_controls", "branch_programs", "branch_routes", "sail_masks",
                  "sail_arguments", "hidden_graph"):
         package = Path("reconciliation")/name
         shutil.copytree(root/package/"src",out/package/"src")

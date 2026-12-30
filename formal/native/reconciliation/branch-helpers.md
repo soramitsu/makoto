@@ -9,7 +9,7 @@ preserve.
 ## Which models were compared
 
 The [upstream snapshot notes](grouped-arm64.md#sail-execution) identify
-Sail 0.17.1 and the earlier Arm source. The [reader](branch_project.py)
+Sail 0.17.1 and the earlier Arm source. The [reader](branch_routes/README.md)
 checks `v8_base.sail`, `fetch.sail` and `stubs.sail` at both revisions.
 The snapshot digest below covers the decompressed model C file before
 the adapter is linked.
@@ -120,7 +120,7 @@ regime and no top-byte ignore. The formal state omits faults, debug
 actions and interrupts. Nonbranch fallthrough and a disabled untaken
 branch have the same projected update. The recording functions, reset
 handling and effective translation controls use reviewed summaries.
-[The profile check](branch_project.py) binds the summaries to the
+[The profile check](branch_routes/src/sources.mkt) binds the summaries to the
 recording function bodies. It also checks all occurrences of the hint
 register in the three source files and the generated translation unit.
 The source readers, runtime primitives, helper summaries, compiler and
@@ -134,7 +134,8 @@ Use the [809-module archive](decode-bodies.md) plus `arm64/branches.json`
 and `arm64/memory/` from this qualification. The branch report SHA-256
 is `036f49aa0b9d49d53930406a70b496b978c84c6548786d63b75fa657354be253`.
 The archived proof replay uses Python 3.12, Lean 4.30.0 and the
-Kamotsu built from this checkout. The [table checks](branch_tables/README.md)
+Kamotsu built from this checkout. The [symbolic interpreter](branch_routes/src/machine.mkt),
+[table checks](branch_tables/README.md)
 and [request checks](branch_trials/src/main.mkt) can also run without
 the archive. The request fixture binds a synthetic 29-step entry and
 all 1,308 cases to independent byte digests. It checks altered operands,
@@ -143,6 +144,7 @@ Only the full run below links and executes the [C probe](branch_trials/probe.c).
 
 ```sh
 d=formal/native/reconciliation
+sh "$d/branch_routes/test.sh"
 sh "$d/branch_tables/test.sh"
 sh "$d/branch_trials/test.sh"
 MAKOTO_TEST_CORRESPONDENCE="$bundle" python3.12 -OB "$d/branch_helpers.py" --portable

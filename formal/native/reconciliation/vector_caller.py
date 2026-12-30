@@ -20,13 +20,12 @@ import z3 as z
 
 if __package__:
     from . import arm
-    from . import isa_caller as caller, isa_memory as mem, isa_relocated as relocated
+    from . import isa_caller as caller, isa_memory as mem
     from . import isa_runtime as rt, vector_step
 else:
     import arm
     import isa_caller as caller
     import isa_memory as mem
-    import isa_relocated as relocated
     import isa_runtime as rt
     import vector_step
 
@@ -96,11 +95,11 @@ def _handler(data):
 
 def _counter(data, initial):
     """Both successors of the relaxed increment, up to the outgoing calls."""
-    ops = relocated.extra(data)
+    ops = rt.counter_instructions(data)
     check(len(ops) == 20, "counter word count")
     old, resolve = z.BitVecs("old_count resolver", 64)
     state = initial.fork(z.BoolVal(True))
-    nxt = relocated.shared(state, ops[0], 0x60cd0, old, atomic=True)
+    nxt = rt.shared_read(state, ops[0], 0x60cd0, old, atomic=True)
     rt.equal(nxt, BASE+0x214cc, "atomic continuation")
     high = z.UGE(old, mem.const(1 << 63))
     dest = rt.step(state, ops[1], -608)
@@ -111,7 +110,7 @@ def _counter(data, initial):
         for op in branch:
             pc = op.ins.address-BASE
             if pc == 0x214e4:
-                dst = relocated.shared(s, op, 0x60c00, resolve)
+                dst = rt.shared_read(s, op, 0x60c00, resolve)
             else:
                 if pc == 0x21914:
                     rt.check_transfers(s, op, True, (-560, 8, rt.STACK-584, BASE+0x21c30))
@@ -341,7 +340,7 @@ def _observe_isa(data, sail, proof, cadical):
         for op in effects[start:end]:
             costs.append(sl.compare(model, bytes(op.ins.bytes), op, pending))
         check(len(pending) == end-start, "missing caller counterexample")
-        cnf = sl.Circuit().dimacs(z.Or(*pending))
+        cnf = sl.dimacs(z.Or(*pending))
         receipts[label] = core_binding.certify(cnf, proof/label, cadical, 600)
     core_binding.inventory(proof, set(receipts))
     return dict(model=dict(language=sl.LANGUAGE, sla=sl.SLA, pspec=sl.PSPEC),
@@ -368,7 +367,7 @@ def audit(image: Path, kind: str, *, mutations=False):
     return dict(kind=kind, image_sha256=sha256(data).hexdigest(), batch_sha256=sha256(batch).hexdigest(),
                 reference_sha256=pins[0]["chain"], changed=changed, driver=result,
                 words=sum(map(len, regions.values())), regions={n: len(p) for n, p in regions.items()},
-                layout=layout, solver=z.get_version_string(), boundaries=relocated.BOUNDARIES,
+                layout=layout, solver=z.get_version_string(), boundaries=rt.counter_plan()["boundaries"],
                 rejected=rejected)
 
 

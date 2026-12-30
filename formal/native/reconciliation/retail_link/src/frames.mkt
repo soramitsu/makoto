@@ -28,6 +28,11 @@ fn layout(code: &[u8]) -> Option<Vec<u8>> uses alloc {
     span(&mut table,CAPTURE,8);
     span(&mut table,HEADER,192);
     span(&mut table,BASE,code.len() as u64);
+    column_spans(&mut table)?;
+    finish(table)
+}
+
+fn column_spans(table: &mut Writer) -> Option<()> uses alloc {
     for j in 0usize..8usize {
         let p = state::origin(j)?;
         let width = state::stride(j);
@@ -41,7 +46,7 @@ fn layout(code: &[u8]) -> Option<Vec<u8>> uses alloc {
             }
         }
     }
-    finish(table)
+    Some(())
 }
 
 fn mappings(out: &mut Writer, single: bool) -> Option<()> uses alloc {
@@ -54,6 +59,10 @@ fn mappings(out: &mut Writer, single: bool) -> Option<()> uses alloc {
         let code = [BASE,0x84000,5];
         words64_le(&mut out,&code);
     }
+    data_maps(&mut out)
+}
+
+fn data_maps(out: &mut Writer) -> Option<()> uses alloc {
     let maps = [STACK,4096,3,RESULT+96-4096,4096,3,
                 HEADER,4096,1,CAPTURE,4096,1];
     words64_le(&mut out,&maps);
@@ -391,4 +400,104 @@ fn run(trial: usize, code: &[u8], data: &[u8], bank: &[u8], spans: &[u8], cases:
     let row = runs::check(&observations,&data,trial,target,initial)?;
     put(&mut cases,&row);
     Some(())
+}
+
+// The instruction addresses are closure, bridge, batch, assertion,
+// optional thunk and optional scalar suffix. Map only the pages that
+// contain a selected function or the stop instruction.
+fn trace_maps(out: &mut Writer, sites: &[u64;6], sizes: &[usize;6]) -> Option<()> uses alloc {
+    let mut pages = [false;132];
+    let mut count = 12u64;
+    if sites[4] != 0 { count += 1; }
+    for i in 0usize..6usize {
+        let start = sites[i];
+        let size = sizes[i];
+        if size != 0 {
+            if start < 0x100000000 || start >= 0x100084000 || size > 6108 || start%4 != 0 { return None; }
+            let first = (start-0x100000000) as usize;
+            if first >= 0x84000 || first+size > 0x84000 { return None; }
+            for j in first/4096..((first+size+4095)/4096) {
+                if j >= 132 || count >= 128 { return None; }
+                if !pages[j] {
+                    pages[j] = true;
+                    count += 1;
+                }
+            }
+        }
+    }
+    span(&mut out,5,count);
+    for j in 0usize..132usize {
+        if pages[j] {
+            let page = [0x100000000u64+(j as u64)*4096,4096,5];
+            words64_le(&mut out,&page);
+        }
+    }
+    if sites[4] != 0 {
+        let caller = [0x310000000u64,4096,3];
+        words64_le(&mut out,&caller);
+    }
+    data_maps(&mut out)
+}
+
+fn stops(out: &mut Writer, sites: &[u64;6], early: u64) -> Option<()> uses alloc {
+    if sites[0] > 0x100084000 || sites[1] > 0x100084000 || sites[2] > 0x100084000 ||
+       sites[4] > 0x100084000 || sites[5] > 0x100084000 { return None; }
+    let grouped = sites[4] != 0;
+    let window = if grouped { 816u64 } else { 784u64 };
+    let ranges = if grouped { 10u64 } else { 5u64 };
+    let table = [0x310000000u64-784,window,sites[3],6000,ranges,early];
+    words64_le(&mut out,&table);
+    span(&mut out,sites[0],sites[0]+280*4);
+    span(&mut out,sites[1],sites[1]+76*4);
+    span(&mut out,sites[2],sites[2]);
+    span(&mut out,sites[2]+35*4,sites[2]+35*4);
+    span(&mut out,sites[3],sites[3]);
+    if grouped {
+        span(&mut out,sites[4],sites[4]+9*4);
+        span(&mut out,sites[2]+83*4,sites[2]+83*4);
+        span(&mut out,sites[5],sites[5]);
+        span(&mut out,sites[5]+11*4,sites[5]+11*4);
+        span(&mut out,sites[2]+412*4,sites[2]+412*4);
+    }
+    Some(())
+}
+
+pub fn trace(image: &[u8], sites: &[u64;6], columns: &[u8], initial: &[u8], early: u64) -> Option<Vec<u8>> {
+    if image.len() == 0 || image.len() > 0x84000 || initial.len() != 776 || columns.len() != 50000000 { return None; }
+    let grouped = sites[4] != 0;
+    let sizes = if grouped { [1124usize,308,1688,4,40,6108] } else { [1124usize,308,3956,4,0,0] };
+    let mut msg = writer();
+    trace_maps(&mut msg,&sites,&sizes)?;
+    let start = if grouped { sites[4] } else { sites[0] };
+    let timeout = if grouped { 180000000u64 } else { 30000000u64 };
+    let writes = if grouped { 59u64 } else { 57u64 };
+    let header = [start,0x340000000,timeout,writes,2];
+    words64_le(&mut msg,&header);
+    put(&mut msg,&initial);
+    for i in 0usize..6usize {
+        if i != 3 && sizes[i] != 0 { span(&mut msg,sites[i],sizes[i] as u64); }
+    }
+    span(&mut msg,0x310000000-176,96);
+    span(&mut msg,RESULT,96);
+    span(&mut msg,CAPTURE,8);
+    span(&mut msg,HEADER,192);
+    column_spans(&mut msg)?;
+    span(&mut msg,0x310000000-176,96);
+    span(&mut msg,RESULT,96);
+    stops(&mut msg,&sites,early)?;
+    for i in 0usize..6usize {
+        let site = sites[i];
+        let n = sizes[i];
+        if i != 3 && n != 0 {
+            if site < 0x100000000 || site >= 0x100084000 || n > 6108 { return None; }
+            let at = (site-0x100000000) as usize;
+            if at >= 0x84000 || at+n > image.len() { return None; }
+            put(&mut msg,&image[at..at+n]);
+        }
+    }
+    put(&mut msg,&POISON);
+    put(&mut msg,&POISON);
+    descriptors(&mut msg)?;
+    put(&mut msg,&columns);
+    finish(msg)
 }

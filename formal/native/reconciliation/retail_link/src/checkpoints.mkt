@@ -1,0 +1,329 @@
+// Each checkpoint begins with the count of preceding stores, then PC,
+// X0..30, SP, NZCV, Q0..31 and the stack window beginning at SP-784.
+// A checkpoint at the assertion target precedes any handler instruction.
+use std::little_endian::load64;
+use std::bytes::equal;
+
+const SP: u64 = 0x310000000;
+const LEDGER: u64 = SP-176;
+const BATCH: u64 = SP-336;
+const GROUP: u64 = SP-784;
+const PRIVATE: u64 = GROUP+176;
+const RESULT: u64 = 0x330000fa0;
+const HEADER: u64 = 0x320002000;
+const SITES: [usize;16] = [19,33,47,62,77,93,109,124,139,155,171,187,203,219,235,251];
+
+struct Cursor {
+    at: usize,
+    stride: usize,
+    stores: usize,
+    preceding: usize,
+}
+
+fn step(events: &[u8], c: &mut Cursor, pc: u64) -> Option<usize>
+    ensures match result { Some(i) => i <= 10000000, None => true, }
+{
+    let start = c.at;
+    if start > 10000000 || c.stride > 1608 || c.stride < 1576 ||
+       start+c.stride > events.len() || load64(&events,start+8) != pc { return None; }
+    c.at = start+c.stride;
+    Some(start)
+}
+
+fn saved(a: &[u8], x: usize, b: &[u8], y: usize) -> bool {
+    if x > 10000032 || y > 10000032 || x+776 > a.len() || y+776 > b.len() { return false; }
+    for i in 18usize..31usize {
+        if load64(&a,x+8*i) != load64(&b,y+8*i) { return false; }
+    }
+    for j in 8usize..16usize {
+        if load64(&a,x+264+16*j) != load64(&b,y+264+16*j) { return false; }
+    }
+    true
+}
+
+fn pair(events: &[u8], at: usize, used: u64, code: u64) -> bool {
+    if at > 10000000 || at+32 > events.len() { return false; }
+    load64(&events,at+16) == used && load64(&events,at+24)&255 == code
+}
+
+fn byte_at(index: usize, order: u8) -> Option<usize> {
+    if index >= 96 { return None; }
+    if order == 1 { return Some(64-index/32*32+index%32); }
+    if order == 2 || order == 4 { return Some((32+index)%96); }
+    if order == 3 {
+        let positions = [0usize,16,32,64,48,80];
+        let offset = positions[index/16];
+        if offset > 80 { return None; }
+        return Some(offset+index%16);
+    }
+    Some(index)
+}
+
+// A write to a private frame needs no ordering check. For the ledger
+// and tuple, compare every byte address, including redundant writes.
+fn writes(spans: &[u8], c: &mut Cursor, stop: u64, lower: u64, upper: u64, target: u64, order: u8)
+    -> Option<bool>
+{
+    if stop > 4194304 || c.stores > stop as usize || lower > upper || upper < 96 ||
+        target > RESULT || spans.len()%16 != 0 || (stop as usize)*16 > spans.len() { return None; }
+    // The grouped entry and return flank the private scalar call.
+    // Keep the byte cursor across both parts of the outer frame.
+    let mut n = if order == 2 { c.preceding } else { 0usize };
+    if n > 96 { return None; }
+    for i in c.stores..(stop as usize) {
+        if i >= 4194304 { return None; }
+        let addr = load64(&spans,i*16);
+        let width = load64(&spans,i*16+8);
+        if width == 0 || width > 96 { return None; }
+        if addr < lower || addr > upper-width {
+            if target == 0 || addr < target || addr > target+96-width { return None; }
+            for k in 0usize..(width as usize) {
+                if k > 96 || n >= 96 { return Some(false); }
+                let expected = byte_at(n,order)?;
+                if expected >= 96 || addr-target+(k as u64) != (expected as u64) { return Some(false); }
+                n += 1;
+            }
+        }
+    }
+    c.stores = stop as usize;
+    if order == 4 { c.preceding = n; return Some(true); }
+    Some(target == 0 || n == 96)
+}
+
+fn descriptors(events: &[u8], at: usize, lo: u64, hi: u64, suffix: bool) -> Option<bool> {
+    if at > 10000000 || lo > hi || hi > 1000000 { return None; }
+    for i in 0usize..8usize {
+        let base = state::origin(i)?;
+        let width = state::stride(i);
+        if base > 0x210000000 || width > 8 { return None; }
+        let expected = base+lo*width;
+        if suffix && i >= 1 && i <= 3 {
+            if load64(&events,at+16+16*i) != expected || load64(&events,at+24+16*i) != hi-lo { return None; }
+        } else {
+            let mut offset = 448usize+16*(i+1);
+            if suffix {
+                if i == 0 {
+                    offset = 160;
+                    if load64(&events,at+24) != GROUP+160 { return None; }
+                } else {
+                    if i < 4 { return None; }
+                    offset = (i-4)*16;
+                }
+            } else {
+                let ptr = if i == 7 { load64(&events,at+792+448) } else { load64(&events,at+24+8*i) };
+                if ptr != BATCH+16*((i as u64)+1) { return Some(false); }
+            }
+            if offset > 608 || load64(&events,at+792+offset) != expected ||
+               load64(&events,at+800+offset) != hi-lo { return None; }
+        }
+    }
+    Some(true)
+}
+
+// Verify each grouped iteration and the private scalar suffix. The
+// expected prefix is derived from the oracle, never from X22.
+fn suffix(events: &[u8], spans: &[u8], c: &mut Cursor, sites: &[u64;6], row: &[u8]) -> Option<u8> {
+    if row.len() != 224 || sites[2] > 0x100084000 || sites[5] > 0x100084000 { return None; }
+    let lo = load64(&row,0);
+    let hi = load64(&row,8);
+    let used = load64(&row,16);
+    let code = load64(&row,24);
+    if hi > 1000000 || lo >= hi || used > hi-lo || used > 65535 { return None; }
+    let prefix = 256*(used/256);
+    if prefix >= hi-lo { return None; }
+    let left = hi-lo-prefix;
+    let n = prefix/256+if left >= 256 { 1u64 } else { 0u64 };
+    if n > 256 { return None; }
+    let mut seen = 0u64;
+    for i in 0u64..256u64 {
+        if c.at > 10000000 { return None; }
+        if load64(&events,c.at+8) == sites[5] { break; }
+        seen = i+1;
+        let at = step(&events,&mut c,sites[2]+83*4)?;
+        if load64(&events,at+264) != GROUP || load64(&events,at+16+22*8) != i*256 ||
+           load64(&events,at+16+24*8) != i*2048 || load64(&events,at+16+17*8) != (i+1)*256 ||
+           (i+1)*256 > hi-lo { return None; }
+    }
+    let begin = step(&events,&mut c,sites[5])?;
+    if load64(&events,begin+264) != GROUP || load64(&events,begin+16) != PRIVATE ||
+       load64(&events,begin+16+22*8) != prefix || load64(&events,begin+256) != sites[2]+412*4 {
+        return Some(8);
+    }
+    let group_frame = writes(&spans,&mut c,load64(&events,begin),GROUP,BATCH,LEDGER,4)?;
+    if seen != n || !descriptors(&events,begin,lo+prefix,hi,true)? ||
+       !group_frame { return None; }
+    let frame = step(&events,&mut c,sites[5]+11*4)?;
+    if load64(&events,frame+264) != GROUP-640 { return None; }
+    let end = step(&events,&mut c,sites[2]+412*4)?;
+    if load64(&events,end+264) != GROUP || !saved(&events,begin+16,&events,end+16) ||
+       !pair(&events,end,used%256,code) { return None; }
+    let private_stores = writes(&spans,&mut c,load64(&events,end),GROUP-640,GROUP,PRIVATE,0)?;
+    if !private_stores { return Some(10); }
+    if end+1064 > events.len() { return None; }
+    if !equal(&events[end+968..end+1064],&row[32..128]) { return Some(11); }
+    Some(0)
+}
+fn call(events: &[u8], spans: &[u8], c: &mut Cursor, sites: &[u64;6], row: &[u8], j: usize, previous: &[u8])
+    -> Option<u8>
+{
+    if sites[0] > 0x100084000 || sites[1] > 0x100084000 || sites[2] > 0x100084000 ||
+       j >= 16 || row.len() != 224 || previous.len() != 96 { return None; }
+    let grouped = sites[4] != 0;
+    let lo = load64(&row,0);
+    let hi = load64(&row,8);
+    let used = load64(&row,16);
+    let code = load64(&row,24);
+    let site = SITES[j];
+    if site >= 278 || hi > 1000000 || lo >= hi || used > hi-lo { return None; }
+    let link = sites[0]+4*((site as u64)+1);
+    let entry = step(&events,&mut c,sites[1])?;
+    if load64(&events,entry+264) != LEDGER || load64(&events,entry+256) != link { return None; }
+    if load64(&events,entry+16) != LEDGER || load64(&events,entry+24) != HEADER ||
+       load64(&events,entry+32) != lo || load64(&events,entry+40) != hi { return Some(1); }
+    let target = if j == 0 { LEDGER } else { 0u64 };
+    let opening_stores = writes(&spans,&mut c,load64(&events,entry),LEDGER+96,SP,target,1)?;
+    if !opening_stores ||
+       entry+1496 > events.len() || !equal(&events[entry+1400..entry+1496],&previous) { return None; }
+
+    step(&events,&mut c,sites[1]+4)?;
+    for i in 5u64..72u64 { step(&events,&mut c,sites[1]+4*i)?; }
+    let begin = step(&events,&mut c,sites[2])?;
+    let adapter_frame = writes(&spans,&mut c,load64(&events,begin),BATCH,LEDGER,0,0)?;
+    if !adapter_frame ||
+       load64(&events,begin+264) != BATCH || load64(&events,begin+16) != LEDGER ||
+       load64(&events,begin+256) != sites[1]+72*4 { return None; }
+    if !descriptors(&events,begin,lo,hi,false)? { return Some(3); }
+    let frame = step(&events,&mut c,sites[2]+35*4)?;
+    let bottom = if grouped { GROUP } else { BATCH-544 };
+    if load64(&events,frame+264) != bottom { return None; }
+    if grouped {
+        let checked = suffix(&events,&spans,&mut c,&sites,&row)?;
+        if checked != 0 { return Some(checked); }
+    }
+    let end = step(&events,&mut c,sites[1]+72*4)?;
+    if load64(&events,end+264) != BATCH || !saved(&events,begin+16,&events,end+16) ||
+       !pair(&events,end,used,code) || end+1496 > events.len() { return None; }
+    let order = if grouped { 2u8 } else { 0u8 };
+    let ledger_stores = writes(&spans,&mut c,load64(&events,end),bottom,BATCH,LEDGER,order)?;
+    if !ledger_stores {
+        return Some(if grouped { 9u8 } else { 4u8 });
+    }
+    if !equal(&events[end+1400..end+1496],&row[32..128]) { return Some(5); }
+    for i in 73u64..77u64 { step(&events,&mut c,sites[1]+4*i)?; }
+    let back = step(&events,&mut c,link)?;
+    let adapter_return = writes(&spans,&mut c,load64(&events,back),BATCH,LEDGER,0,0)?;
+    if !adapter_return ||
+       !pair(&events,back,used,code) || load64(&events,back+264) != LEDGER ||
+       !saved(&events,entry+16,&events,back+16) { return None; }
+    Some(0)
+}
+
+fn assertion(events: &[u8], c: &mut Cursor, sites: &[u64;6], row: &[u8], last: usize) -> Option<u8> {
+    if sites[0] > 0x100084000 || row.len() != 224 || last >= 16 { return None; }
+    let pc = SITES[last];
+    if pc > 251 { return None; }
+    let branch = pc+if last < 2 { 6usize } else { 7usize };
+    for i in pc+2..branch+1 {
+        if i > 277 { return None; }
+        step(&events,&mut c,sites[0]+4*(i as u64))?;
+    }
+    if c.at > 10000000 { return None; }
+    if load64(&events,c.at+8) == sites[0]+4*((branch as u64)+1) { return Some(2); }
+    for i in 278u64..281u64 { step(&events,&mut c,sites[0]+4*i)?; }
+    let at = step(&events,&mut c,sites[3])?;
+    let lo = load64(&row,0);
+    let hi = load64(&row,8);
+    if lo >= hi || load64(&events,at+264) != LEDGER ||
+       load64(&events,at+256) != sites[0]+281*4 || load64(&events,at+16) != LEDGER+96 ||
+       load64(&events,at+24) != LEDGER+112 || load64(&events,at+1496) != load64(&row,16) ||
+       (load64(&events,at+1504)&255) != load64(&row,24) || load64(&events,at+1512) != hi-lo ||
+       (load64(&events,at+1520)&255) != 0 { return None; }
+    Some(0)
+}
+
+pub fn validate(events: &[u8], spans: &[u8], reply: &[u8], sites: &[u64;6], bank: &[u8], rows: &[u8])
+    -> Option<u8>
+{
+    if events.len() < 1576 || events.len() > 10000000 || spans.len()%16 != 0 ||
+       spans.len() > 67108864 || reply.len() != 976 || bank.len() != 776 ||
+       rows.len() == 0 || rows.len() > 3584 || rows.len()%224 != 0 ||
+       sites[0] > 0x100084000 || sites[4] > 0x100084000 { return None; }
+    let grouped = sites[4] != 0;
+    let stride = if grouped { 1608usize } else { 1576usize };
+    let mut cursor = Cursor { at:0, stride:stride, stores:0, preceding:0 };
+    let total = (spans.len()/16) as u64;
+    let n = rows.len()/224;
+    if n == 0 || n > 16 || events.len()%stride != 0 || load64(&events,0) != 0 { return None; }
+    let mut first = 0usize;
+    if grouped {
+        for i in 0u64..7u64 { step(&events,&mut cursor,sites[4]+i*4)?; }
+        first = cursor.at;
+        let thunk_entry = writes(&spans,&mut cursor,load64(&events,first),SP+8,SP+32,0,0)?;
+        if first > 10000000 || !thunk_entry {
+            return None;
+        }
+        if load64(&events,first+264) != SP || load64(&events,first+16) != SP+8 ||
+           load64(&events,first+1584) != HEADER || load64(&events,first+80) != RESULT ||
+           load64(&events,first+256) != sites[4]+28 { return Some(7); }
+    }
+    let mut start = 0usize;
+    let mut accepted = 0u64;
+    let empty = [0u8;96];
+    for j in 0usize..n {
+        if j >= 16 || start >= 278 || j*224+224 > rows.len() { return None; }
+        let site = SITES[j];
+        if site > 251 || start > site { return None; }
+        for i in start..site+1 {
+            if i > 251 { return None; }
+            step(&events,&mut cursor,sites[0]+4*(i as u64))?;
+        }
+        start = site+2;
+        let row = std::bytes::copy(&rows[j*224..j*224+224])?;
+        let previous = if j == 0 { std::bytes::copy(&empty)? } else { std::bytes::copy(&rows[j*224-192..j*224-96])? };
+        let checked = call(&events,&spans,&mut cursor,&sites,&row,j,&previous)?;
+        if checked != 0 { return Some(checked); }
+        let used = load64(&row,16);
+        if accepted != load64(&row,0) || accepted > 1000000 || used > 65535 { return None; }
+        accepted += used;
+    }
+    let end = rows.len();
+    if end < 224 || start > 278 { return None; }
+    let row = std::bytes::copy(&rows[end-224..end])?;
+    let code = load64(&row,24);
+    let stop = if code == 0 { 0x340000000u64 } else { sites[3] };
+    if !equal(&reply[784..880],&row[32..128]) { return None; }
+    if code != 0 {
+        let checked = assertion(&events,&mut cursor,&sites,&row,n-1)?;
+        if checked != 0 { return Some(checked); }
+        let poison = [0xa5u8;96];
+        let on_refusal = writes(&spans,&mut cursor,total,LEDGER+96,SP,0,0)?;
+        if !on_refusal ||
+           !equal(&reply[880..976],&poison) { return None; }
+    } else {
+        for i in start..278usize { step(&events,&mut cursor,sites[0]+4*(i as u64))?; }
+        let top = if grouped { SP+32 } else { SP };
+        if accepted != 1000000 || load64(&reply,256) != top || !saved(&reply,8,&bank,0) { return None; }
+        if grouped {
+            let back = step(&events,&mut cursor,sites[4]+7*4)?;
+            let tuple_writes = writes(&spans,&mut cursor,load64(&events,back),LEDGER+96,SP,RESULT,3)?;
+            if first > 10000000 || load64(&events,back+264) != SP ||
+               !saved(&events,first+16,&events,back+16) ||
+               !tuple_writes { return None; }
+            for i in 8u64..10u64 { step(&events,&mut cursor,sites[4]+4*i)?; }
+            let thunk_exit = writes(&spans,&mut cursor,total,SP+8,SP+32,0,0)?;
+            if !thunk_exit { return None; }
+            let indices = [1usize,3,5,8,10];
+            for i in 0usize..5usize {
+                let k = indices[i];
+                if k > 11 || load64(&reply,784+8*k) == 0 { return None; }
+            }
+        } else {
+            let result_writes = writes(&spans,&mut cursor,total,LEDGER+96,SP,RESULT,3)?;
+            if !result_writes { return None; }
+        }
+        if row.len() != 224 { return None; }
+        if !equal(&reply[880..976],&row[128..224]) { return Some(6); }
+    }
+    if cursor.at != events.len() || (cursor.stores as u64) != total || load64(&reply,0) != stop { return None; }
+    Some(0)
+}

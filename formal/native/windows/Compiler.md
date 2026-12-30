@@ -125,7 +125,8 @@ sh core_links/test.sh
 sh reader_plans/test.sh
 sh receipt_checks/test.sh
 REFINEMENT_LEAN=required sh refinement/test.sh
-python3 -B -m unittest compare_tests
+PE_LEAN=required sh pe_reader/test.sh
+sh comparison/test.sh
 ```
 
 The [refinement checker](refinement/src/main.mkt) binds the selected

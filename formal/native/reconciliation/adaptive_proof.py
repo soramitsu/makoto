@@ -16,10 +16,8 @@ import core_binding
 sys.path.pop(0)
 
 if __package__:
-    from .adaptive_circuit import check_sum
     from .adaptive_cpu import CPU, SAVED, SIMD, Address, bv, extend, low, require
 else:
-    from adaptive_circuit import check_sum
     from adaptive_cpu import CPU, SAVED, SIMD, Address, bv, extend, low, require
 
 
@@ -487,6 +485,101 @@ def formula_graph(*groups):
     return [nodes, *roots]
 
 
+def circuit_query(mode, profile, *groups):
+    """Send unsimplified Z3 syntax to the independent bit-circuit reader."""
+    graph = formula_graph(*groups)
+    if mode == "expression":
+        require(len(groups) == 1 and graph[1] == [len(graph[0]) - 1], "need a proposition")
+        graph = graph[:1]
+    return core_binding.run_checker("reconciliation/symbolic_circuit", [mode, profile],
+                                    [core_binding.encoded(graph)])
+
+
+def check_sum(result, kinds):
+    return json.loads(circuit_query("selector", "base", kinds, [result]))
+
+
+def circuit_observations():
+    """Observe the same twenty Z3 expressions used by the four-bit truth table."""
+    x, y = z.BitVecs("x y", 4)
+    outputs = (
+        x + y, x - y, x & y, x | y, ~x, z.LShR(x, 3), z.LShR(x, 4),
+        z.ZeroExt(2, x), z.Extract(5, 2, z.Concat(x, y)),
+        x == y, x != y, z.ULT(x, y), z.ULE(x, y), z.UGT(x, y), z.UGE(x, y),
+        z.If(z.ULT(x, y), y, x), z.And(x == 0, y == 0), z.Or(x == 0, y == 0),
+        z.Implies(x == 0, y == 0), z.Not(x == 0),
+    )
+    return json.loads(circuit_query("trace", "base", [x, y], outputs))
+
+
+def circuit_observer(commands):
+    """Run native requests against the independent symbolic readers."""
+    from functools import reduce
+    from operator import add
+
+    def concrete(test):
+        if isinstance(test, bool):
+            return test
+        value = z.simplify(test)
+        require(z.is_true(value) or z.is_false(value), "unresolved observation")
+        return z.is_true(value)
+
+    kinds = [z.BitVec(f"k{i}", 8) for i in range(257)]
+    bits = [z.If(a == b, bv(0), bv(1)) for a, b in zip(kinds, kinds[1:])]
+    for name, *args in commands:
+        try:
+            if name == "init":
+                cpu = CPU([bv(1)] * 8, [bv(0)] * 12, [], None, 544)
+                cpu.write(8, bv(1 << 32))
+                cpu.zero, cpu.carry = z.BoolVal(False), z.BoolVal(True)
+                yield None
+            elif name == "step":
+                branch = cpu.step(*args)
+                yield None if branch is None else (concrete(branch[0]), branch[1])
+            elif name == "adjust":
+                yield cpu.adjust(*args)
+            elif name == "sp":
+                yield cpu.sp
+            elif name == "slot":
+                space, offset, *data = args
+                yield z.simplify(cpu.slot(Address(space), offset, *map(bv, data))).as_long()
+            elif name == "transfer":
+                yield cpu.transfer(True, "q", args[0], Address("data"), args[1])
+            elif name == "write":
+                yield cpu.write(args[0], bv(args[1]))
+            elif name == "inspect":
+                yield z.simplify(cpu.read(*args)).as_long(), concrete(cpu.zero), concrete(cpu.carry), cpu.sp
+            elif name == "unsupported":
+                x = z.BitVec("x", 64)
+                yield json.loads(circuit_query("words", "base", [x * x]))[0]
+            elif name == "selector":
+                mode, value = args
+                terms = bits.copy()
+                if mode == "reverse":
+                    terms.reverse()
+                elif mode == "repeat":
+                    terms[0] = bits[value]
+                elif mode == "literal":
+                    terms[0] = bv(value)
+                elif mode == "add":
+                    terms[0] += bv(value)
+                else:
+                    raise ValueError("unknown selector edit")
+                yield check_sum(reduce(add, terms), kinds)
+            else:
+                raise ValueError("unknown adaptive check")
+        except ValueError as exc:
+            yield str(exc)
+
+
+def circuit_controls():
+    package = "reconciliation/adaptive_checks"
+    program = json.loads(core_binding.run_checker(package, ["requests"], []))
+    inputs = [core_binding.encoded(list(circuit_observer(program))),
+              core_binding.encoded(circuit_observations())]
+    return core_binding.run_checker(package, ["check"], inputs).decode()
+
+
 def row_formula(program, name, mutations):
     """Export the independent row model. Makoto interprets the candidate Core."""
     from core_binding import encoded, run_checker
@@ -647,7 +740,9 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--row-formula"]:
+    if sys.argv[1:] == ["--circuit-controls"]:
+        print(circuit_controls())
+    elif sys.argv[1:2] == ["--row-formula"]:
         print(json.dumps(row_observation(sys.argv[2:]), allow_nan=False))
     elif sys.argv[1:2] == ["--sample-graph"]:
         print(json.dumps(sample_observation(sys.argv[2:]), allow_nan=False))

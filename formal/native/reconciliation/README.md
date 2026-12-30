@@ -112,10 +112,10 @@ the individual commands below on the primary chain.
 image="$e/niuepay-collected/chain/measure"
 "$py" -OB "$d/isa_crosscheck.py" --image "$image" --mutations
 "$py" -OB "$d/isa_crosscheck_paths.py" --image "$image" --proof "$work/run/isa-paths"
-"$py" -OB "$d/isa_safety.py" --image "$image" --mutations
+"$py" -OB "$d/isa_crosscheck.py" --safety --image "$image" --mutations
 "$py" -OB "$d/isa_sleigh.py" --image "$image" --mutations --sail "$sail" \
   --proof "$work/run/arch-proofs"
-"$py" -OB "$d/isa_relocated.py" --image "$image" --mutations --sail "$sail" \
+"$py" -OB "$d/isa_sleigh.py" --relocated --image "$image" --mutations --sail "$sail" \
   --proof "$work/run/counter-proof" --lean-bin "$LEAN_BIN" --output "$work/slide"
 ```
 
@@ -126,11 +126,12 @@ the linked instructions before checking its certificate.
 
 ### Relocation and the first shared access
 
-The [relocation check](isa_relocated.py) uses the same chain file.
+The [relocation check](relocation/README.md) uses the same chain file.
 It reads the ad hoc signature, section map, fixups and TLV binding.
 It generates a Lean table of 1,468 distinct instruction sites and
 checks each word against little-endian bytes from the full Mach-O
-literal. Python selects the sites and checks coverage. [Lean](Relocated.lean)
+literal. [Makoto](relocation/src/sites.mkt) checks the six region counts
+and every decoded site. [Lean](Relocated.lean)
 decodes the relative targets and checks 94 conditional branches, 24
 direct jumps, 26 direct calls, 12 ADRP references, five returns, one
 indirect call and 1,306 fallthrough instructions. The equations cover
@@ -212,7 +213,7 @@ to the saved PC. On assertion failure the interpreter begins with both
 argument pointers and no readable caller stack. It checks the formatting
 branches, initialized private loads and pointer forwarding. The private
 prefix hands its register and byte state to the shared-access check
-at LDADD, file offset `0x214c8`. The [object checks](isa_layout.py) compose the
+at LDADD, file offset `0x214c8`. The [object checks](object_layout/README.md) compose the
 208 batch and 146 caller access records with all 16 windows. A second
 decode checks the 170 load and 184 store operands at 264 distinct PCs
 against these records, including both halves of paired transfers.
@@ -289,8 +290,9 @@ and side channels remain outside this result.
   Check 32 failure edges, all intervening caller scratch writes, both
   pointer arguments to the handler, each subsequent ledger and every
   success tuple slot. Each guard, failure and continuation path must
-  have consistent assumptions. The [span checks](isa_safety.py) widen address
-  bounds to 65 bits. Seventeen instruction changes exercise the memory
+  have consistent assumptions. The [span checks](isa_checks/src/spans.mkt) widen address
+  bounds to 65 bits. The [access reader](isa_checks/README.md) supplies
+  seventeen instruction changes to exercise the memory
   and control checks.
 * [Failure theorem](LinkedAssertionService.lean). Lean connects the
   first refused batch to its global index, the two stored comparison
@@ -427,16 +429,17 @@ sh "$d/linked_controls.sh" --image "$run/chain/measure" \
 
 For fresh certificates, use the [production commands](#reproduction)
 with `--collected` for the Core, the collected chain image and new
-evidence directories. For both finite execution checks, install
-`unicorn==2.1.4` into a Python 3.12 virtual environment and activate
-it. The first command also accepts a standalone Unicorn SDK.
+evidence directories. For both finite execution checks, set
+`UNICORN_SDK` to the Unicorn 2.1.4 directory containing `include/unicorn`
+and `lib/libunicorn.a`. Both launchers also find the SDK in an active
+virtual environment with `unicorn==2.1.4` installed.
 
 ```sh
 sh "$d/adaptive_emulator.sh" --evidence "$e" --mutations
-python3.12 -OB "$d/closure_emulator.py" --evidence "$e" --mutations
+sh "$d/closure_emulator.sh" --evidence "$e" --mutations
 ```
 
-The [closure emulator](closure_emulator.py) runs the three linked
+The [closure emulator](closure_emulator.sh) runs the three linked
 regions without host intervention between batches. It checks the
 descriptors, ledger writes, stack depth, saved registers and return
 tuple on success, or the arguments at entry to the assertion handler

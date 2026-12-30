@@ -11,9 +11,9 @@ import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import branch_project as project, decode_bodies as bodies
+    from . import regenerated_tokens as tokens, decode_bodies as bodies
 else:
-    import branch_project as project
+    import regenerated_tokens as tokens
     import decode_bodies as bodies
 
 check, read, canonical, digest = bodies.check, bodies.read, bodies.canonical, bodies.digest
@@ -256,13 +256,14 @@ def observe(old, new, snapshot):
     proposed = aligned(generated)
     check(digest(proposed.encode()) == CANDIDATE, "unexpected C candidate")
     models, sections, profiles = {}, {}, {}
-    for key, raw in zip(MODELS, (project.inputs(old, "old"), project.inputs(new, "new"),
-                                [generated], [proposed]), strict=True):
+    sources = (tokens.branch_inputs(old, "old"), tokens.branch_inputs(new, "new"),
+               [generated], [proposed])
+    for key, raw in zip(MODELS, sources, strict=True):
         c = len(raw) == 1
-        profiles[key] = project.profile(raw[0], c)
-        section = project.extract(raw, c)
+        profiles[key] = tokens.branch_profile(raw[0], c)
+        section = tokens.branch_extract(raw, c)
         sections[key] = section
-        models[key] = project.project(section, c)
+        models[key] = tokens.branch_project(section, c)
     return models, sections, profiles
 
 
@@ -289,7 +290,7 @@ def negative(sections, models):
         check(sec[method].count(before) == 1, "ambiguous mutation "+before)
         sec[method] = sec[method].replace(before, after)
         try:
-            answer = project.project(sec, key in ("original", "candidate"))
+            answer = tokens.branch_project(sec, key in ("original", "candidate"))
         except (ValueError, KeyError):
             pass
         else:
@@ -380,20 +381,19 @@ def portable():
         return False
 
     configs, requests, bodies_in, jump, short = json.loads(native("plan"))
-    tops = [project.Config(*row).index() for row in configs]
+    tops = json.loads(tokens.branch_routes("tops", configs))
     outcomes = [json.loads(trials("scenarios", [req])) for req in requests]
     events = []
     for body in bodies_in:
         try:
-            proc = project.parse("Hint_Branch", "function Hint_Branch hint = { "+body+" }", False)
-            code = project.Run(False, {"Hint_Branch": proc}, project.Config(*configs[0]))
-            code.execute("Hint_Branch", [130])
+            proc = tokens.branch_parse("Hint_Branch", "function Hint_Branch hint = { "+body+" }", False)
+            event = json.loads(tokens.branch_routes("hint", [["Hint_Branch", *proc]]))
         except ValueError:
             events.append(None)
         else:
-            events.append(code.events)
-    head = project.SIGNATURES["Hint_Branch"][1]+"\n{ "
-    missing = rejects(lambda body: project.parse("Hint_Branch", head+body+" }", True),
+            events.append(event)
+    head = tokens.branch_signatures()["Hint_Branch"][1]+"\n{ "
+    missing = rejects(lambda body: tokens.branch_parse("Hint_Branch", head+body+" }", True),
                       jump, (ValueError, KeyError))
     truncated = rejects(aligned, short)
 

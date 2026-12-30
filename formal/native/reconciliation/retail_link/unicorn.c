@@ -131,11 +131,52 @@ static void record_store(uc_engine *cpu, uc_mem_type access, uint64_t address,
     ++log->count;
 }
 
-static void exchange(uc_engine *cpu, uint64_t *frame, size_t n, FILE *send, FILE *receive, int trials, struct store_log *log) {
-    require(n >= 56 && (trials ? frame[0] == (log ? 4u : 3u) : (frame[0] <= 2 && (frame[0] == 2) == (send == NULL))) &&
+/* A trace records the number of preceding writes, the register bank and
+ * a caller-selected memory window at every PC in the requested ranges.
+ * The stop PC itself is observed but its instruction never executes. */
+struct trace {
+    uint64_t *spec;
+    struct store_log *writes;
+    unsigned char *entries;
+    size_t count, width;
+};
+
+static void checkpoint(uc_engine *cpu, uint64_t pc, uint32_t size, void *context) {
+    (void)size;
+    struct trace *trace = context;
+    uint64_t *spec = trace->spec;
+    require(trace->count < spec[3], "too many trace events");
+    unsigned char *p = trace->entries + trace->width * trace->count++;
+    uint64_t stores = trace->writes->count;
+    memcpy(p, &stores, sizeof stores);
+    registers(cpu, (uint64_t *)(p + 8), 0, NULL);
+    if (spec[1]) check(uc_mem_read(cpu, spec[0], p + 792, spec[1]));
+    if (pc == spec[2] || pc == spec[5]) check(uc_emu_stop(cpu));
+}
+
+static size_t install_trace(uc_engine *cpu, struct trace *trace, uint64_t *spec, size_t n) {
+    require(n >= 48 && spec[1] <= 4096 && spec[1] % 8 == 0 &&
+            spec[3] > 0 && spec[3] <= 8192 && spec[4] > 0 && spec[4] <= 128 &&
+            48 + 16 * spec[4] <= n, "invalid trace table");
+    trace->spec = spec;
+    trace->width = 792 + spec[1];
+    trace->entries = malloc(trace->width * spec[3]);
+    require(trace->entries != NULL, "no space for trace");
+    for (size_t i = 0; i < spec[4]; ++i) {
+        uint64_t lo = spec[6+2*i], hi = spec[7+2*i];
+        require(lo <= hi, "invalid trace range");
+        uc_hook hook;
+        check(uc_hook_add(cpu, &hook, UC_HOOK_CODE, (void *)checkpoint, trace, lo, hi));
+    }
+    return 48 + 16 * spec[4];
+}
+
+static void exchange(uc_engine *cpu, uint64_t *frame, size_t n, FILE *send, FILE *receive, int trials, struct store_log *log, int tracing) {
+    require(n >= 56 && (tracing ? frame[0] == 5 : trials ? frame[0] == (log ? 4u : 3u) : (frame[0] <= 2 && (frame[0] == 2) == (send == NULL))) &&
             frame[1] <= 128, "invalid bridge header");
     size_t maps = frame[1], outer = 16 + 24*maps;
     int both = frame[0] == 0, watch = frame[0] == 2;
+    struct trace trace = {.writes = log};
     struct watch observations = {0};
     require(outer + 40 <= n, "missing execution bounds");
     for (size_t i = 0; i < maps; ++i) {
@@ -143,12 +184,13 @@ static void exchange(uc_engine *cpu, uint64_t *frame, size_t n, FILE *send, FILE
         check(uc_mem_map(cpu, map[0], map[1], map[2]));
     }
     uint64_t *cmd = frame + outer/8;
-    size_t writes = cmd[3], reads = cmd[4], header = trials ? 832 : (both || watch) ? 816 : 40;
-    require(writes <= 128 && reads <= 128 && cmd[2] && cmd[2] <= (watch ? 180000000 : 50000000),
+    size_t writes = cmd[3], reads = cmd[4], header = trials ? 832 : (both || watch || tracing) ? 816 : 40;
+    require(writes <= 128 && reads <= 128 && cmd[2] && cmd[2] <= ((watch || tracing) ? 180000000 : 50000000),
             "invalid execution bounds");
     size_t at = outer + header + 16*(writes+reads);
-    require(at <= n && (trials || both || (watch && maps) || (!maps && !writes)), "invalid span table");
+    require(at <= n && (trials || both || ((watch || tracing) && maps) || (!maps && !writes)), "invalid span table");
     uint64_t *spans = cmd + header/8;
+    if (tracing) at += install_trace(cpu, &trace, frame + at/8, n-at);
     if (watch) at += install_watch(cpu, &observations, frame + at/8, n-at);
     size_t answer = 800;
     for (size_t i = 0; i < writes+reads; ++i) {
@@ -179,7 +221,14 @@ static void exchange(uc_engine *cpu, uint64_t *frame, size_t n, FILE *send, FILE
 
     /* Entry and return exchange roles. Invalidate translated exits. */
     check(uc_ctl_flush_tb(cpu));
-    if (watch) {
+    if (tracing) {
+        uint64_t status = uc_emu_start(cpu, cmd[0], cmd[1], cmd[2], 0);
+        uint64_t count = trace.count;
+        send_bytes(stdout, &status, sizeof status);
+        send_bytes(stdout, &count, sizeof count);
+        send_bytes(stdout, trace.entries, trace.width * trace.count);
+        free(trace.entries);
+    } else if (watch) {
         check(uc_emu_start(cpu, cmd[0], cmd[1], cmd[2], 0));
         uint64_t count = observations.count;
         send_bytes(stdout, &count, sizeof count);
@@ -211,7 +260,8 @@ int main(int argc, char **argv) {
         return 0;
     }
     uint64_t zero = 0, one = 1;
-    int single = argc == 2 && !strcmp(argv[1], "--unicorn");
+    int tracing = argc == 2 && !strcmp(argv[1], "--trace");
+    int single = tracing || (argc == 2 && !strcmp(argv[1], "--unicorn"));
     int stores = argc == 2 && !strcmp(argv[1], "--stores");
     int trials = stores || (argc == 2 && !strcmp(argv[1], "--trials"));
     struct store_log log = {0};
@@ -238,13 +288,13 @@ int main(int argc, char **argv) {
         }
         if (!cpu) {
             check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &cpu));
-            if (!trials) check(uc_ctl_set_cpu_model(cpu, UC_CPU_ARM64_MAX));
-            if (stores) {
+            if (!trials && !tracing) check(uc_ctl_set_cpu_model(cpu, UC_CPU_ARM64_MAX));
+            if (stores || tracing) {
                 uc_hook hook;
                 check(uc_hook_add(cpu, &hook, UC_HOOK_MEM_WRITE, (void *)record_store, &log, 1, 0));
             }
         }
-        exchange(cpu, frame, n, send, receive, trials, stores ? &log : NULL);
+        exchange(cpu, frame, n, send, receive, trials, stores || tracing ? &log : NULL, tracing);
         if (single) {
             check(uc_close(cpu));
             cpu = NULL;

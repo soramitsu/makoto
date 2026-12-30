@@ -1,0 +1,267 @@
+// Compare two independently verified producer records. The bindings come
+// from receipt_checks after acceptance, never from another proof report.
+use std::bytes::concat;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_members::overlay;
+use std::json_members::select_fields;
+
+fn origin(d:&[u8], arch:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let p = field(&d,0,&arch);
+    if is_value(&d,p,b"{\"unsigned\":true}") { return std::bytes::copy(b"null"); }
+    let machine = string(&d,field(&d,p,b"arch"))?;
+    let id = string(&d,field(&d,p,b"run_id"))?;
+    let retry = string(&d,field(&d,p,b"attempt"))?;
+    let commit = string(&d,field(&d,p,b"commit"))?;
+    let manifest = string(&d,field(&d,p,b"manifest_sha256"))?;
+    if count(&d,p)? != 6 || !equal(&machine,&arch) ||
+       !is_value(&d,field(&d,p,b"repository"),b"\"soramitsu/makoto\"") ||
+       !std::decimal::is_canonical_positive(&id) || !std::decimal::is_canonical_positive(&retry) ||
+       (commit.len() != 40 && commit.len() != 64) || !std::hex::is_lowercase(&commit) ||
+       manifest.len() != 64 || !std::hex::is_lowercase(&manifest) { return None; }
+    select_fields(&d,p,b"[\"attempt\",\"commit\",\"run_id\"]")
+}
+
+fn same_producer(d:&[u8]) -> Option<()> uses alloc {
+    let x86 = origin(&d,b"x86_64")?;
+    let arm = origin(&d,b"aarch64")?;
+    if count(&d,0)? != 2 || !equal(&x86,&arm) { return None; }
+    Some(())
+}
+
+fn bindings(d:&[u8]) -> Option<()> uses alloc,io {
+    let arch = string(&d,field(&d,0,b"arch"))?;
+    let entries = field(&d,0,b"entries");
+    let approved = field(&d,0,b"accepted");
+    let keys = b"[\"artifact\",\"core\",\"ofuda\",\"toolchain\"]";
+    let rows = member_offsets(&d,approved)?;
+    if rows.len() != 10 || count(&d,entries)? != 10 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&d,rows[i].key)?;
+        let expected = encoded(&d,rows[i].value)?;
+        let actual = select_fields(&d,field(&d,entries,&name),&keys)?;
+        if !equal(&expected,&actual) {
+            eprint_bytes(b"Windows proof differs from release inputs for ");
+            eprint_bytes(&arch);
+            eprint_bytes(b" ");
+            eprint_bytes(&name);
+            eprint_bytes(b"\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn responses(d:&[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"rows"))?;
+    let expected = unsigned(&d,field(&d,0,b"responses"))?;
+    let size = unsigned(&d,field(&d,0,b"frames"))?;
+    if size != rows.len() as u64 { return None; }
+    let mut seen = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&d,rows[i])?;
+        let n = row.len() as u64;
+        if seen > expected || n > expected-seen { return None; }
+        seen = seen + n;
+    }
+    if seen != expected { return None; }
+    Some(())
+}
+
+// Recreate the independent two-target sample from the qualification
+// fixture. Each target has distinct file labels and execution counts.
+fn sample(d:&[u8], signed:bool) -> Option<Vec<u8>> uses alloc {
+    let arch = string(&d,field(&d,0,b"architecture"))?;
+    let arm = equal(&arch,b"aarch64");
+    if !arm && !equal(&arch,b"x86_64") { return None; }
+    let cases = member_offsets(&d,field(&d,0,b"entries"))?;
+    if cases.len() != 10 { return None; }
+    let tool = std::sha256::hex(&arch);
+    let compiler = concat(b"sha256:",&tool)?;
+    let mut entries:Vec<u8> = vec_new();
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let name = string(&d,cases[i].key)?;
+        let row = cases[i].value;
+        let steps = member_offsets(&d,field(&d,row,b"steps"))?;
+        let mut counts:Vec<u8> = vec_new();
+        for j in 0usize..steps.len() {
+            if j >= steps.len() { return None; }
+            let label = string(&d,steps[j].key)?;
+            std::json_members::add_unsigned(&mut counts,&label,if arm { 30 } else { 20 })?;
+        }
+        let times = object(&counts)?;
+        let mut changes:Vec<u8> = vec_new();
+        let base = std::template::render_two(b"@0@/@1@",&arch,&name)?;
+        let image = concat(&base,b".exe")?;
+        let artifact = std::sha256::hex(&image);
+        let binary = concat(b"sha256:",&artifact)?;
+        let cert = concat(&base,b".ofuda")?;
+        let ofuda = std::sha256::hex(&cert);
+        let receipt = concat(b"sha256:",&ofuda)?;
+        add(&mut changes,b"steps",&times,false)?;
+        add(&mut changes,b"toolchain",&compiler,true)?;
+        add(&mut changes,b"artifact",&binary,true)?;
+        add(&mut changes,b"ofuda",&receipt,true)?;
+        if is_value(&d,field(&d,row,b"exit_status"),b"0") {
+            add(&mut changes,b"stdout_hex",b"66697273740a7365636f6e640a",true)?;
+        }
+        let delta = object(&changes)?;
+        let original = encoded(&d,row)?;
+        let updated = overlay(&original,&delta)?;
+        add(&mut entries,&name,&updated,false)?;
+    }
+    let table = object(&entries)?;
+    let mut changes:Vec<u8> = vec_new();
+    add(&mut changes,b"entries",&table,false)?;
+    if !signed { add(&mut changes,b"provenance",b"{\"unsigned\":true}",false)?; }
+    let delta = object(&changes)?;
+    overlay(&d,&delta)
+}
+
+// Keep the probe table independent of the host process API. Convert
+// counted binary observations back to the diagnostic reader's wire form.
+fn probes(d:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 17 { return None; }
+    let mut fields:Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let name = string(&d,item(&d,row,0))?;
+        let source = string(&d,item(&d,row,1))?;
+        let slot = item(&d,row,2);
+        let denied = if is_value(&d,slot,b"null") { vec_new() } else { string(&d,slot)? };
+        let prefix = std::template::render_two(b"@0@:@1@:",&name,&source)?;
+        let key = concat(&prefix,&denied)?;
+        let observation = item(&d,row,3);
+        let status = encoded(&d,item(&d,observation,0))?;
+        let raw_out = string(&d,item(&d,observation,1))?;
+        let raw_err = string(&d,item(&d,observation,2))?;
+        let stdout = std::hex::decode(&raw_out)?;
+        let stderr = std::hex::decode(&raw_err)?;
+        let a = std::json_string::encode(&stdout)?;
+        let b = std::json_string::encode(&stderr)?;
+        let text = std::template::render_two(b"@0@,@1@",&a,&b)?;
+        let observed = std::template::render_two(b"[@0@,@1@]",&status,&text)?;
+        add(&mut fields,&key,&observed,false)?;
+    }
+    object(&fields)
+}
+
+fn builds(d:&[u8]) -> Option<()> uses alloc {
+    let ids = array_offsets(&d,0)?;
+    if ids.len() != 10 { return None; }
+    let first = string(&d,ids[0])?;
+    for i in 1usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let id = string(&d,ids[i])?;
+        if !equal(&first,&id) { return None; }
+    }
+    Some(())
+}
+
+fn graphs(d:&[u8]) -> Option<()> uses alloc {
+    let cases = b"[\"octet_read\",\"workspace_alloc\",\"pair_first_read\",\"pair_second_read\",\"pair_first_alloc\",\"pair_second_alloc\"]";
+    let names = array_offsets(&cases,0)?;
+    if count(&d,0)? != names.len() { return None; }
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let key = string(&cases,names[i])?;
+        let graph = field(&d,0,&key);
+        if count(&d,graph)? != 2 { return None; }
+        let frames = array_offsets(&d,item(&d,graph,0))?;
+        let links = array_offsets(&d,item(&d,graph,1))?;
+        if frames.len() == 0 || frames.len() != links.len() { return None; }
+    }
+    Some(())
+}
+
+// Use the same template instantiation for proof production and independent
+// regeneration. The archive supplies neither the templates nor their paths.
+fn render(d:&[u8], template:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let kind = string(&d,field(&d,0,b"kind"))?;
+    if equal(&kind,b"Parsed") {
+        let module = string(&d,field(&d,0,b"module"))?;
+        let parsed = string(&d,field(&d,0,b"parsed"))?;
+        let header = std::template::render_one(&template,&module)?;
+        let nested = equal(&module,b"PairSecondRead") || equal(&module,b"PairFirstAlloc") || equal(&module,b"PairSecondAlloc");
+        if nested {
+            let scope = std::template::render_one(b"namespace @0@\n",&module)?;
+            let prefix = concat(&header,&scope)?;
+            return concat(&prefix,&parsed);
+        }
+        if !equal(&module,b"OctetRead") && !equal(&module,b"PairFirstRead") { return None; }
+        return concat(&header,&parsed);
+    }
+    let size = unsigned(&d,field(&d,0,b"size"))?;
+    if size == 0 { return None; }
+    let digits = std::decimal::digits(size)?;
+    if equal(&kind,b"Workspace") { return std::template::render_one(&template,&digits); }
+    if !equal(&kind,b"Fatal") { return None; }
+    let module = string(&d,field(&d,0,b"module"))?;
+    let label = string(&d,field(&d,0,b"case"))?;
+    let ok = (equal(&module,b"OctetRead") && equal(&label,b"octet_read")) ||
+             (equal(&module,b"PairFirstRead") && equal(&label,b"pair_first_read"));
+    if !ok { return None; }
+    let title = concat(&label,b"_fatal")?;
+    std::template::render_three(&template,&module,&title,&digits)
+}
+
+fn tape() -> Option<Vec<u8>> uses alloc {
+    let mut out = std::bytes::repeat(0,65793)?;
+    for i in 0usize..65793usize {
+        if i >= out.len() { return None; }
+        out[i] = if i < 65536 {
+            ((i/256+256-(i%256))%256) as u8
+        } else if i < 65792 { ((i%256+249)%256) as u8 }
+        else { 16 };
+    }
+    Some(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"tape") { return tape(); }
+    let raw = read_argument(2,usize::MAX)?;
+    if equal(&mode,b"source") {
+        let other = read_argument(3,usize::MAX)?;
+        if !equal(&raw,&other) { return None; }
+        return std::bytes::copy(b"ok");
+    }
+    let d = std::json_order::sorted_ascii(&raw)?;
+    if equal(&mode,b"signed") || equal(&mode,b"unsigned") { return sample(&d,equal(&mode,b"signed")); }
+    if equal(&mode,b"render") {
+        let template = read_argument(3,1048576)?;
+        return render(&d,&template);
+    }
+    if equal(&mode,b"probes") { return probes(&d); }
+    if equal(&mode,b"origins") { same_producer(&d)?; }
+    else if equal(&mode,b"builds") { builds(&d)?; }
+    else if equal(&mode,b"bindings") { bindings(&d)?; }
+    else if equal(&mode,b"graphs") { graphs(&d)?; }
+    else if equal(&mode,b"responses") { responses(&d)?; }
+    else { return None; }
+    std::bytes::copy(b"ok")
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Windows comparison\n"); 1 },
+    }
+}

@@ -1349,7 +1349,9 @@ bash "$a/descriptor_samples/test.sh" "$history"
 bash "$a/guard_trace/test.sh"
 bash "$a/simulated_streams/test.sh"
 bash "$s/nested_loan/borrow_certificate.sh" --bundle "$bundle" --replay --jobs 2
-python3.12 -OB -m unittest discover -s formal/native/windows -p '*_tests.py'
+REFINEMENT_LEAN=required sh formal/native/windows/refinement/test.sh
+PE_LEAN=required sh formal/native/windows/pe_reader/test.sh
+sh formal/native/windows/comparison/test.sh
 ```
 
 The [storage test](../formal/native/reconciliation/storage_trials/test.sh)
@@ -1436,7 +1438,9 @@ bash "$a/table_syntax/test.sh"
 bash "$a/local_guard_capture.sh" --sites --history "$history"
 sh "$s/render/test.sh"
 sh "$s/loan_cases/check.sh" --rust
-python3.12 -OB -m unittest discover -s formal/native/windows -p '*_tests.py'
+REFINEMENT_LEAN=required sh formal/native/windows/refinement/test.sh
+PE_LEAN=required sh formal/native/windows/pe_reader/test.sh
+sh formal/native/windows/comparison/test.sh
 ```
 
 The [Lean scheduler](../formal/native/reconciliation/lean_schedule/src/main.mkt)
@@ -3594,6 +3598,8 @@ sh formal/native/windows/core_sources/test.sh
 sh formal/native/windows/core_links/test.sh
 sh formal/native/windows/reader_plans/test.sh
 sh formal/native/windows/review_policy/test.sh
+sh formal/native/windows/bundle_zip/test.sh
+sh formal/native/windows/bundle_reader/test.sh
 sh formal/native/windows/release_gate/test.sh
 sh formal/native/windows/receipt_checks/test.sh
 REFINEMENT_LEAN=required sh formal/native/windows/refinement/test.sh
@@ -3630,6 +3636,18 @@ executable, certificate or witness failed the comparison. The
 [policy controls](../formal/native/windows/review_policy/test.sh)
 checked six TOML policies with two fresh signers and rejected both
 fixture keys. OpenSSL 3 verified the test signatures independently.
+The [ZIP writer controls](../formal/native/windows/bundle_zip/test.sh)
+reproduced the previous ten-member archive byte for byte with both DOS
+and Unix creator fields. An independent inflater recovered all members
+and a separate 131,082-byte multiblock payload. The exporter refused to
+replace an existing archive. Larger archives can have different raw
+DEFLATE streams, so verify provenance against the original archive.
+The [native ZIP reader](../formal/native/windows/bundle_reader/README.md)
+matched the independent host reader on the stored and deflated fixtures.
+Tests included 66 further members at three compression settings, an
+empty stream, non-ASCII names and a 131,088-byte payload. Both readers
+now have to agree on every ordered name, length and digest before
+checking a released bundle.
 The [bundle checker](../formal/native/windows/review_policy/src/bundles.mkt)
 matched the four archived fixtures with 8, 11, 43 and 119 witnesses.
 It refused the earlier 113-witness TLS scope, changed locks, unrecognized
@@ -3696,8 +3714,29 @@ and 50 memory changes. The report identifies its Makoto observer.
 ```sh
 sh formal/native/windows/report_checks/test.sh
 SCHEDULER_LEAN=required sh formal/native/windows/scheduler_cases/test.sh
-python3 -B -m unittest discover -s formal/native/windows -p compare_tests.py
+sh formal/native/windows/comparison/test.sh
 ```
+
+The [comparison controls](../formal/native/windows/comparison/test.sh)
+recreated the four signed and unsigned reports for the two architectures
+and checked 17 I/O observations in six simulated probe runs. The generated
+sources matched [22 original Lean files](../formal/native/windows/comparison/tables.sha256)
+and the [normal and expanded diagnostic sets](../formal/native/windows/comparison/reference.sha256).
+The expanded sets each contained 65 modules. Changing the pair image
+changed five modules on each architecture. The table substitutions each
+changed exactly the corresponding proof. These checks cover the synthetic
+archives. Execution on each Windows target remains a separate prerequisite.
+
+Run `sh formal/native/windows/write_sources/test.sh` for the schedule
+drivers alone. The [planner](../formal/native/windows/write_sources/README.md)
+matched the original module order, 44 generated writer sources and 86
+diagnostic sources per architecture. The port comparison included four
+byte-identical reports and all 462 source files, including static files
+and stand-ins for Core and release inputs. Twelve controls exercised
+changed targets, hashes, PE identities, graphs, theorem logs, output
+lengths and exit status. These checks use synthetic PE images and graph
+proposals. Replay on actual linked releases still requires the Windows
+exports and the [Lean process host](../formal/native/windows/refine.py).
 
 The [module reader](../formal/native/windows/report_checks/src/module_set.mkt)
 matched the original in 466 comparisons. Expected module names for the
@@ -4519,7 +4558,10 @@ example agreed with the interpreter.
 | `overlap_choices` | 4,266 | 926 |
 | `vector_checks` with link, selector and caller checks | 5,820 | 1,139 |
 | `handler_checks` with symbolic replay schedule | 4,270 | 963 |
-| `suffix_results` | 3,311 | 670 |
+| `suffix_results` | 3,333 | 679 |
+| `isa_checks` with span and access checks | 5,913 | 1,408 |
+| `object_layout` | 3,476 | 715 |
+| `relocation` | 6,142 | 1,383 |
 | `grouped_project` | 6,463 | 1,520 |
 | `sail_packets` | 6,364 | 1,437 |
 | `segment_replay` | 6,383 | 1,468 |
@@ -4608,6 +4650,7 @@ example agreed with the interpreter.
 | `simd_trials` | 5,992 | 1,227 |
 | `utf8_machine` | 4,179 | 833 |
 | `release/public_preflight` | 3,690 | 780 |
+| `windows/comparison` | 4,125 | 896 |
 | `windows/core_links` | 5,983 | 1,329 |
 | `windows/core_sources` | 4,688 | 1,078 |
 | `release/crc_bindings` | 7,259 | 1,538 |
@@ -4629,7 +4672,7 @@ example agreed with the interpreter.
 | `reconciliation/operand_audit` | 3,210 | 674 |
 | `reconciliation/operand_inventory` | 5,148 | 1,108 |
 | `reconciliation/trajectory_checks` | 7,080 | 1,634 |
-| `reconciliation/wrapper_records` | 6,329 | 1,449 |
+| `reconciliation/wrapper_records` | 6,366 | 1,455 |
 | `reconciliation/wrapper_trials` | 4,843 | 1,070 |
 | `reconciliation/top_probes` | 5,384 | 1,213 |
 | `reconciliation/wrapper_repair` | 5,256 | 1,141 |
@@ -5275,6 +5318,72 @@ used only for the modeled positive cases. Replaying the historical packet
 and original no-fold model still requires those inputs. All eight packet
 schedules and three 2,573-row inventories passed after the launcher changes.
 
+### Relocated sites and counter continuation
+
+The [relocation reader](../formal/native/reconciliation/relocation/README.md)
+reproduced all 1,468 decoded sites and the 67,194-byte Lean table on
+the modeled batch. All 33 site mutations and 29 changed Sail observations
+failed. Both readers agreed on 69 summary edits including five valid
+cases. The independent instruction decoder accepted the rows and rejected
+the modeled module at the historical digest. The 989 original batch
+instructions remain necessary to qualify the archived linked image.
+
+The twenty counter instructions gave the same 77 and 21 p-code steps
+and the same 81,604-byte CNF. Fresh production and independent replay
+agreed. This covers the sequential continuation through the first
+increment. Concurrent execution remains open.
+
+```sh
+d=formal/native/reconciliation
+sh "$d/relocation/test.sh"
+"$py" -OB "$d/isa_crosscheck.py" --controls relocated
+"$py" -OB "$d/isa_sleigh.py" --relocated --image "$image" --sail "$sail" \
+    --proof "$work/run/counter-proof" --mutations --output "$work/slide" \
+    --lean-bin "$LEAN_BIN"
+```
+
+### Memory safety and linked object layout
+
+Use a current Kamotsu, jq and gzip. The last three controls use
+the [symbolic environment](../formal/native/reconciliation/README.md).
+
+```sh
+d=formal/native/reconciliation
+sh "$d/suffix_results/test.sh"
+sh "$d/isa_checks/test.sh"
+sh "$d/object_layout/test.sh"
+"$py" -OB "$d/isa_crosscheck.py" --controls safety
+"$py" -OB "$d/isa_crosscheck.py" --controls architecture
+"$py" -OB "$d/isa_crosscheck.py" --controls relocated
+rg --files formal -g '*.py' | wc -l
+```
+
+At this checkpoint 101 Python files remained, 81 under reconciliation,
+eight under Windows and twelve directly under `formal/native`. The
+current native ledger reproduced all 42 entries. Release, independent
+verification and locked rebuilds used a frozen compiler with Lean off
+the tool path. The executable, Ofuda and serialized evidence matched.
+
+The [access reader](../formal/native/reconciliation/isa_checks/README.md)
+uses `std::smtlib::append_bitvector` for constants up to 128 bits. Z3
+parsed all 41 assertions identically to the earlier eight span checks.
+Each premise set was satisfiable and each counterexample unsatisfiable.
+The comparison rejected 51 changed answers and 51 invalid diagnoses.
+The 358 original caller words gave 11 guard paths, 32 failure edges and
+nine matching caller edit diagnoses. The two access reports matched
+at 16,399 and 17,338 bytes, with seven matching CLI refusals.
+
+The [layout reader](../formal/native/reconciliation/object_layout/README.md)
+matched 36 fixed and 47 sliding checks, the first out-of-range byte,
+30 changed inputs and the 14 architecture and 23 relocation observations.
+The fixture also refused 51 changed operand directions and three
+changed runtime parameters. The safety controls matched all 38 answers.
+The original 989-word batch and enclosing image are still missing.
+The modeled batch exercised the eight remaining edit sites and the
+layout inventory. Reproduce the actual access check with
+`"$py" -OB "$d/isa_crosscheck.py" --safety --image "$image" --mutations`
+and the full architecture command in the reconciliation guide.
+
 ### Grouped callers and assertion handler
 
 Use the [symbolic environment](../formal/native/reconciliation/README.md)
@@ -5754,8 +5863,8 @@ escape Core and synthetic images. The comparison rejected 36 archive
 changes and twelve changed Lean transcripts. This used simulated proof
 processes. The [reader command](../formal/native/windows/Compiler.md)
 requires actual Lean and leanchecker on the linked release.
-The full Windows unit suite passed all 101 tests on the development host
-with `python3.12 -OB -m unittest discover -s formal/native/windows -p '*_tests.py'`.
+The former Windows unit suite passed all 101 tests on the development host.
+The current commands are in [the Windows entry audit](../formal/native/windows/README.md#reproduce-locally).
 
 ### Prepared seal, fixture progress and ownership certificates
 
@@ -19680,6 +19789,139 @@ comparison with all 25,398 proposals unchanged across 118 roots.
 )
 ```
 
+### Owned buffers and file results on 2026-12-30
+
+The v706 compiler ran **33,723 of 33,723** linked examples across
+130 standard clients with sanitizers enabled. For v702, the separate
+`--payloads` run replayed and reproduced all 23,032 selections for
+56 imports. These tests measure different properties.
+
+The following immutable verifier builds agreed with v653 on their own
+source inventories. The v708 verifier also reproduced its own stream.
+
+| Build | Statements | Interpreter examples | Inventory SHA-256 |
+| --- | ---: | ---: | --- |
+| v708 | 124,807 | 3,442 | `a167a8d54e44b0d74b49f71bb013da0da4112f06091535a106d6771ab5135f15` |
+| v710 | 124,912 | 3,445 | `c7477b6a09abab4be45b726ba23ddb97904f26d1ff1c95844b176f90cf8bf717` |
+| v711 | 124,937 | 3,449 | `56fd0eb1ff5904ee06d2a4bdb148eae04a1ea7f7cdec22ccca7fd73cba2e8ba9` |
+| v713 | 125,009 | 3,453 | `cdc919ce0673edf48b22ff3377259116fb9e58fc5a1d91febbad85b048359ae9` |
+
+The v713 file tests checked 445 inspection, nine snapshot and 36
+buffer statements with six locked builds, 36 invalid inputs, edited
+evidence and nine false claims. The coupled snapshot and file-copy
+imports still need their entire source closure, including the array
+and optional result code in the digest library.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C OPENSSL_PREFIX=/opt/homebrew/opt/openssl@3
+    b=$PWD/target/selfhost
+    BIN=$b/v706/exercise SANITIZE=1 sh "$b/v706/freeze/selfhost/maintainer/standard-modules-test.sh"
+    BIN=$b/v702/current sh "$b/v702/stage/selfhost/maintainer/standard-modules-test.sh" --payloads
+    for n in 708 710 711 713; do
+        r=$b/v$n
+        cmp "$r/candidate.stream" "$r/s0/independent"
+        cat "$r/s0/independent"
+    done
+    cmp "$b/v708/integrated.stream" "$b/v708/s0/independent"
+    r=$b/v713
+    sh "$r/controls/selfhost/source-snapshot-test.sh" \
+        "$r/next/makoto-derive" "$r/next/makoto-package" "$r/std"
+)
+```
+
+The v712 reader reconstructed all **33** local environment statements
+(90,185 bytes). This includes the record constructor, the borrowed
+receiver in each method and 20 example propositions. Without the
+method catalog change, a method could be visited as a private body
+without the declared postcondition. Keep the ordered byte comparison
+and all 15 malformed cases. S0 and the earlier independent verifier
+agreed on 7,398 reader obligations, with 381 native examples.
+
+The v717 proof rules checked the remaining 23 environment propositions
+against their definitions. They rejected 92 changed definitions, 46
+truncated or extended statements and 23 altered claims. The rules
+check both tags and bind each projection to its constructor. The
+successful exit requires evidence from the tested length and its
+guarded Boolean join. The revised checker in v720 passed 5,558
+obligations and 493 native examples. The v721 type printer matched
+all 2,143 bytes of the type declarations plus the existing array and
+network controls. The linked reference contains **436** statements
+and has archive SHA-256
+`284ae5a08b3b040bbeee11e521ad64838bf2ea14f8c78935416ea3aaa10d36c6`.
+Full import replay with both locked builds remains a separate gate.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C
+    b=$PWD/target/selfhost
+    r=$b/v712/twelve
+    m=$b/v705/reader/materialized/env
+    "$r/probe" __std_env "$m/src/__std_env.mkt" "$m/src/__std_env.spec.mkt" \
+        "$b/v705/reader/clients/env/input" "$r/imports" | cmp - "$m/expected"
+    cmp "$b/v717/reject/accepted" "$b/v717/base/required"
+    for q in "$b/v712/close/checks" "$b/v720/retry/checks"; do
+        cmp "$q/candidate" "$q/independent"
+    done
+    r=$b/v721/header
+    for n in array net env; do
+        "$r/probe" "$r/$n.input" | cmp - "$r/$n.expected"
+    done
+)
+```
+
+### Independent archive comparison on 2026-12-30
+
+The v708 inventory reached **59 of 130** standard imports and
+**27,367** statements. Relative to v704 this adds `frequency` (449),
+`json_object` (1,898) and `json_pointer` (1,988). Its payload table
+has SHA-256
+`c832e8b3793ffa3cb977f0af036b651ded0bf33d0e7a7dae9f10478683df35a2`.
+All 59 reports agree in source order with the independent S0 export,
+the per-statement reference hashes and the serialized selections.
+The v710 build adds 1,938 statements for `json_diff`. Its verifier
+regenerated the same **124,912** source statements as v653 and S0
+(`c7477b6a09abab4be45b726ba23ddb97904f26d1ff1c95844b176f90cf8bf717`).
+
+The [Makoto archive reader](../selfhost/maintainer/archive-goals/README.md)
+reads the definitions and raw statements without the selection decoder.
+The v726 run matched all **29,305** published goal rows in the v710
+sample. The independent per-statement reference comparison for that
+larger set is a separate check. The reader's locked and direct
+translations agreed. The tests cover two known hashes, empty output
+and 18 invalid inputs. Checked builds under the address and undefined
+behavior sanitizers matched the `cmp` and `directory` reports. S0 accepted
+the lifted reader and its linked input with 1,976 statements in the
+observer export and 382 interpreter examples. Keep the export, the
+reference hashes and the independent verifier checks separate. Matching
+these reports alone cannot establish a proposition.
+
+```sh
+(
+    set -eu
+    export LC_ALL=C PATH=/usr/bin:/bin
+    b=$PWD/target/selfhost
+    export BIN=$b/v706/next
+    d=$b/v708
+    set --
+    while read -r name; do
+        cmp "$d/payloads/$name.ids" "$d/payloads/$name.s0"
+        set -- "$@" "$d/study/materialized/$name/archive" "$d/payloads/$name.s0"
+    done < "$d/payloads/accepted"
+    sh selfhost/maintainer/archive-goals/test.sh "$@"
+    cmp "$b/v710/s0/independent" "$b/v710/candidate.stream"
+    cmp "$b/v710/candidate.stream" "$b/v710/integrated.stream"
+)
+```
+
+Open checks include the remaining standard imports, owned environment
+records and nested mutable containers. The first v727 combined reader
+left `body::body_read#s5972.termination.1` open. Its separate selection
+checker passed 5,631 obligations and 498 native examples. Keep the
+reader and full verifier rebuild as independent gates.
+
 ### Source proofs and array results on 2026-12-27
 
 The Makoto source verifier can resolve and prove the complete pinned
@@ -22584,6 +22826,17 @@ records `RET` at exit. The new C matched the newer branch rule on
 all 1,308 probes. The two profiles passed 3,712 additional recording
 and sampling calls together.
 
+Run `sh formal/native/reconciliation/profiled_branches/test.sh` for
+the [profile reader](../formal/native/reconciliation/profiled_branches/README.md).
+The two reports and generated Lean modules matched the earlier reader
+on both Sail revisions with the original C model on both sides. This
+included 24 edited source paths. The fixture rejects 26 malformed cases.
+Set `PROFILE_LEAN_BIN="$LEAN_BIN"` to check the 33 self-contained
+generated theorems and four helper declarations with Lean 4.30.0 and
+leanchecker. The three caller and cross-model theorems need the full
+trajectory. Repeating the comparison with the distinct Sail 0.19 C
+model also remains open for this port.
+
 The [native comparison](../formal/native/reconciliation/regenerated-run.md)
 checks the separately compiled models on the fixed retail workload.
 The 33-segment runs matched the historical 1,303,714,456 instruction
@@ -22860,6 +23113,15 @@ construction remain open. The preceding qualification below records
 the earlier build separately.
 
 ### Branch state and memory helpers on 2026-12-20
+
+Run `sh formal/native/reconciliation/branch_routes/test.sh` for
+the [symbolic address and event checks](../formal/native/reconciliation/branch_routes/README.md).
+The fixture exercises both reset destinations, 64 configurations with
+and without hints and 36 refusals. The native interpreter matched the
+prior projection on both pinned Sail revisions, the original C snapshot,
+the two-write candidate and all 14 source changes. The port still needs
+the archived trajectory and the complete Sail 0.19 model for a fresh
+end-to-end comparison.
 
 The [branch replay](../formal/native/reconciliation/branch-helpers.md)
 and [memory audit](../formal/native/reconciliation/memory-calls.md)
@@ -25565,7 +25827,7 @@ sail="$a/architecture/instrs64.sail"
 work=$(mktemp -d)
 "$py" -OB "$d/isa_sleigh.py" --image "$image" --mutations --sail "$sail" \
   --proof "$a/architecture/arch-proofs"
-"$py" -OB "$d/isa_relocated.py" --image "$image" --mutations --sail "$sail" \
+"$py" -OB "$d/isa_sleigh.py" --relocated --image "$image" --mutations --sail "$sail" \
   --lean-bin "$LEAN_BIN" --proof "$a/relocated/counter-proof" --output "$work/lean"
 ```
 
@@ -25617,7 +25879,7 @@ checks 1,448 distinct instruction addresses, 9,023 p-code operations,
 checks the encoding patterns and fields, including the 16 EXT operations
 that require an explicit definition. The [runtime check](../formal/native/reconciliation/isa_runtime.py)
 adds ten caller instructions and 91 instructions of the assertion path.
-The [layout](../formal/native/reconciliation/isa_layout.py) accounts for
+The [layout](../formal/native/reconciliation/object_layout/README.md) accounts for
 912 stack bytes, all 16 calls and the 23 required object separations.
 The external check does not change the source profile or the proof kernel.
 
@@ -25673,7 +25935,7 @@ symbolic batch contexts.
 The independent decoder checks all 60 control paths against the
 same row contracts. It generates and replays 60 new RUP certificates
 in addition to the original 60. A direct Z3 pass timed out on a regular
-return. The certified pass retains that path. The [memory proof](../formal/native/reconciliation/isa_safety.py)
+return. The certified pass retains that path. The [memory proof](../formal/native/reconciliation/isa_checks/README.md)
 checks each loop entry and backedge, uninitialized reads, private
 addresses, publication order, the 16 calls and all 32 failure edges.
 All 15 loop edges and 41 of the 45 returns have consistent local
@@ -25764,7 +26026,7 @@ PYTHON="$py" bash "$d/payment_verify.sh" --collected "$e/niuepay-leading" \
 sh "$d/linked_controls.sh" --image "$run/chain/measure" \
   --proof "$work/proof" --lean-bin "$LEAN_BIN"
 sh "$d/adaptive_emulator.sh" --unicorn-sdk "$UNICORN_SDK" --evidence "$e" --mutations
-python3.12 -OB "$d/closure_emulator.py" --evidence "$e" --mutations
+sh "$d/closure_emulator.sh" --unicorn-sdk "$UNICORN_SDK" --evidence "$e" --mutations
 ```
 
 All 16 fetch, driver and handoff mutations failed at the intended checks.
@@ -37586,9 +37848,9 @@ obligations per target, reproduction and all three rejection checks.
 The subsequent manifest step rejected this repository's 64-digit Git
 object ID. That run produced no attested exports. The [manifest checker](../formal/native/windows/build_identity/src/main.mkt)
 now preserves the full SHA-256 or SHA-1 revision in both digest checks.
-Run `python -B -m unittest discover -s formal/native/windows -p '*_tests.py'`
-on Windows to check the manifest policy and byte-exact proof archives.
-The native jobs run these tests before the release gate.
+Run `sh formal/native/windows/qualification_cases/test.sh` and
+`sh formal/native/windows/comparison/test.sh` on the audit host to check
+the manifest policy and byte-exact proof archives.
 
 At `1c204dc`, [x86-64](https://github.com/soramitsu/makoto/actions/runs/49693645285/job/153073358621)
 and [ARM64](https://github.com/soramitsu/makoto/actions/runs/49693645285/job/153073358408)
@@ -37694,9 +37956,9 @@ Run `python3 -B formal/native/windows/refine.py x86_64 --unsigned --mutations --
 on a trusted local export. For the input sweep run
 `python3 -B formal/native/windows/refine.py pair-sweep x86_64 target/windows-inputs/x86_64/pair.exe --core-runner target/debug/examples/windows_pair_audit --statuses target/windows-proofs/x86_64/pair.status --report target/windows-proofs/x86_64/results.json`.
 For the stdout and diagnostic tables run
-`python3 -B formal/native/windows/write_schedules.py x86_64 --inputs target/windows-inputs/x86_64 --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/writes`
+`python3 -B formal/native/windows/refine.py writes x86_64 --inputs target/windows-inputs/x86_64 --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/writes`
 and
-`python3 -B formal/native/windows/diagnostic_schedules.py x86_64 --inputs target/windows-inputs/x86_64 --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/diagnostics`.
+`python3 -B formal/native/windows/refine.py diagnostics x86_64 --inputs target/windows-inputs/x86_64 --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/diagnostics`.
 Repeat all four commands replacing `x86_64` with `aarch64`.
 Run `python3 -B formal/native/windows/compare_targets.py target/windows-proofs --inputs target/windows-inputs --unsigned`
 to compare all ten Core identities and observations and check the archived
@@ -37889,7 +38151,7 @@ implementation with 144 parameter cases and 36 permutation inputs.
 On the Linux audit host use the pinned Lean, Python's `cryptography`,
 `xxd`, a C compiler and Kamotsu from this checkout. Run
 `sh formal/native/windows/provider_cases/test.sh` and
-`python3 -B -m unittest discover -s formal/native/windows -p '*_tests.py'`.
+`sh formal/native/windows/comparison/test.sh`.
 The [translation validators](../formal/native/windows/Compiler.md) give
 uniqueness of the encoded Core tree, finite input coverage and write graph
 soundness for accepted translations in the two supported fragments. The
@@ -37941,7 +38203,8 @@ repository root.
 ```sh
 cargo build --locked -p kamotsu -p makotoc
 export KAMOTSU="$PWD/target/debug/kamotsu"
-python3 -B -m unittest discover -s formal/native/windows -p '*_tests.py'
+sh formal/native/windows/core_links/test.sh
+sh formal/native/windows/reader_plans/test.sh
 python3 -B formal/native/windows/refine.py reader x86_64 --inputs target/windows-reader --makotoc target/debug/makotoc --bound 2 --jobs 3 --unsigned --output target/windows-proofs/x86_64/reader
 ```
 

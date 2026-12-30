@@ -129,6 +129,8 @@ To replay the grouped cases with that SDK, run
 for kind in chain slices; do
   sh "$d/vector_execution.sh" --image "$e/niuepay-vector/$kind/measure" \
      --kind "$kind" --sdk "$sdk"
+  PYTHON="$py" sh "$d/vector_fields.sh" --image "$e/niuepay-vector/$kind/measure" \
+     --kind "$kind" --sail "$sail" --mutations
 done
 ```
 
@@ -292,7 +294,7 @@ semantics and the exact byte identities checked by the harness.
 | Additional caller and assertion code in the chain | 479 | 1,680 | 524 | 17 |
 | Complete selected chain regions | 2,428 | 14,471 | 2,710 | 79 |
 
-[Structured decoding](vector_fields.py) reconstructs 4,810 operands from
+[Structured decoding](vector_operands/README.md) reconstructs 4,810 operands from
 11,393 named fields across 68 Sail clauses per driver. The check includes
 199 direct edges, 400 memory operands, addressing modes, aliases and flag
 writes. It rejects twenty changes below the byte identity check.
@@ -1040,9 +1042,17 @@ It checks counter and amount overflow before publishing each row.
 Cases reach all seven failure
 codes and success. They include a maximum-length batch, invalid lengths,
 every overflow field, failures inside the first and later groups and
-the actual scalar call and return. [Full-width chain execution](vector_chain.py)
+the actual scalar call and return. [Full-width chain execution](closure_emulator.sh)
 checks 35 ledger snapshots, all five high-word carries, a million-row
 return and refusals after 0, 65,535 and 999,999 accepted rows.
+Run the [periodic input checks](retail_link/README.md#periodic-inputs)
+against one measured chain with the Unicorn 2.1.4 SDK.
+
+```sh
+sh "$d/closure_emulator.sh" --image "$e/niuepay-vector/chain/measure" \
+   --kind chain --unicorn-sdk "$sdk" --mutations
+```
+
 [Retail execution](retail_link/README.md) uses the [native fixture generator](vector_trials/src/retail.mkt)
 to rebuild the million rows from the Rust seed and checks every slice descriptor and incoming ledger
 at a nonzero image slide. Two further runs enter the real assertion

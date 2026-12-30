@@ -176,40 +176,6 @@ class VSet(State):
         yield from super().claims(effect)
 
 
-class Circuit(sl.Circuit):
-    def __init__(self):
-        super().__init__()
-        self.quotients = {}
-
-    def translate(self, expr, width):
-        op = expr.decl().kind()
-        if op == z.Z3_OP_BXOR:
-            x, y = (self.word(c) for c in expr.children())
-            return tuple(self.gate(u, v, True) for u, v in zip(x, y, strict=True))
-        if width == 64 and op == z.Z3_OP_BMUL:
-            # Includes multiply by -1 for CMTST, CMHI and CMEQ.
-            x, y = (self.word(c) for c in expr.children())
-            result = [-1]*width
-            for j, bit in enumerate(y):
-                if bit == -1:
-                    continue
-                carry = -1
-                for k in range(j, width):
-                    u, v = result[k], self.gate(x[k-j], bit)
-                    parity = self.gate(u, v, True)
-                    result[k] = self.gate(parity, carry, True)
-                    carry = self.mux(parity, carry, u)
-            return tuple(result)
-        if width == 64 and op == z.Z3_OP_BUDIV:
-            # Congruence only. The two sides must feed identical ordered
-            # bits to UDIV. The zero-divisor guard remains in the circuit.
-            operands = tuple(self.word(c) for c in expr.children())
-            if operands not in self.quotients:
-                self.quotients[operands] = tuple(self.fresh() for _ in range(width))
-            return self.quotients[operands]
-        return super().translate(expr, width)
-
-
 def regions(image, kind):
     data = core_binding.read_regular(image, 0x100000, "grouped image")
     with TemporaryDirectory() as tmp:
@@ -307,6 +273,46 @@ BASE_SHA = "fd821c10dc096e4c4e5191f57aae5c73c6c90a686d7173509657b7f7dd379ee7"
 VSET = {258: ("bsl", 25, 64), 260: ("bsl", 19, 64), 278: ("uaddlv", 5, 16)}
 
 
+def operand_observations(request):
+    """Expose Capstone detail and the interpreter's implicit LD1R increment."""
+    arrangements = {getattr(a, f"ARM64_VAS_{count}{unit}"): (count, bits)
+                    for unit, bits, sizes in (("B", 8, (1, 8, 16)), ("H", 16, (4, 8)),
+                                              ("S", 32, (2, 4)), ("D", 64, (1, 2)))
+                    for count in sizes}
+
+    def observe(effect):
+        ins = effect.ins
+
+        def name(reg):
+            key = ins.reg_name(reg)
+            return {"lr": "x30", "fp": "x29"}.get(key, key)
+
+        args = []
+        for op in ins.operands:
+            size, bits = arrangements[op.vas] if op.vas else (0, 0)
+            if op.type == a.ARM64_OP_REG:
+                value = name(op.reg)
+            elif op.type == a.ARM64_OP_IMM:
+                value = op.imm
+            elif op.type == a.ARM64_OP_MEM:
+                m = op.mem
+                value = [name(m.base), name(m.index) if m.index else None, m.disp]
+            else:
+                raise ValueError("unknown Capstone operand")
+            args.append([value, op.ext, op.shift.type, op.shift.value, size, bits, op.vector_index])
+        increment = None
+        if ins.mnemonic == "ld1r":
+            base = name(ins.operands[1].mem.base)
+            increment = z.simplify(effect.changes[base] - effect.inputs[base]).as_long()
+        return [ins.address, int.from_bytes(ins.bytes, "little"), ins.mnemonic, args,
+                ins.update_flags, ins.cc, ins.writeback, ins.post_index, increment]
+
+    effects = decode({i: (pc, bytes.fromhex(raw)) for i, (pc, raw) in enumerate(request["regions"])})
+    return dict(scope="vector", words=request["words"], spellings=SPELLINGS,
+                lsl=a.ARM64_SFT_LSL,
+                observations=[observe(effect) for ops in effects.values() for effect in ops])
+
+
 def encodings(path, effects):
     source = core_binding.read_regular(path, 3*1024*1024, "invalid Sail file")
     base = core_binding.read_regular(path.with_name("v8_base.sail"), 8*1024*1024, "invalid base")
@@ -368,7 +374,7 @@ def certify(effects, proof, cadical):
             stats.update(words=1, pcode=n, local_paths=k, helpers=helpers)
             if len(pending) == 32 or index+1 == len(ops):
                 label = f"{name}-{index+1-len(pending)}-{index}"
-                problem = Circuit().dimacs(z.Or(*pending))
+                problem = sl.dimacs(z.Or(*pending), "vector")
                 certificates[label] = core_binding.certify(problem, proof/label, cadical, 600)
                 pending.clear()
         results[name] = dict(stats)
@@ -423,14 +429,13 @@ def observe(model, command, *args):
         compare(model, "batch", index, effect, pending)
         return [partial, len(pending), different(changed.to_bytes(4, "little"), VSet)]
     if command == "product":
-        outputs = Circuit().word(const(args[0])*const(args[1]))
+        outputs, = sl.words([const(args[0])*const(args[1])], "vector")
         return [set(outputs) <= {-1, 1}, sum(1 << j for j, bit in enumerate(outputs) if bit == 1)]
     if command == "divide":
-        circuit = Circuit()
         x, y = z.BitVecs("x y", 64)
-        quotient = circuit.word(z.UDiv(x, y))
-        return [quotient == circuit.word(z.UDiv(z.Extract(63, 0, x), y)),
-                quotient == circuit.word(z.UDiv(y, x))]
+        quotient, same, swapped = sl.words([z.UDiv(x, y), z.UDiv(z.Extract(63, 0, x), y),
+                                             z.UDiv(y, x)], "vector")
+        return [quotient == same, quotient == swapped]
     if command == "swap":
         if __package__:
             from . import vector_commit as commit
@@ -460,6 +465,9 @@ def exercise():
 
 if __name__ == "__main__":
     import sys
+    if sys.argv[1:] == ["--operand-observations"]:
+        print(json.dumps(operand_observations(json.load(sys.stdin)), separators=(",", ":")))
+        raise SystemExit
     if sys.argv[1:] == ["--controls"]:
         print(exercise())
         raise SystemExit

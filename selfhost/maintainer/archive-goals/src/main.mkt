@@ -1,0 +1,78 @@
+// Project an independently exported archive into ordered goal IDs and
+// hashes. This reader has no access to selections or verifier internals.
+use std::byte_map::empty;
+use std::byte_map::contains;
+use std::byte_map::insert;
+use std::bytes::append;
+use std::byte_fields::separated;
+use std::cli::arguments;
+use std::fs::read;
+use std::json_string::encode;
+use std::sha256::hex;
+use std::utf8::valid;
+
+fn identifier(key: &[u8]) -> bool {
+    if key.len() == 0 || !valid(&key) { return false; }
+    for i in 0usize..key.len() {
+        if key[i] < 32 || key[i] == 127 || (key[i] == 32 && (i == 0 || i + 1 == key.len())) { return false; }
+    }
+    return true;
+}
+
+fn project(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let heading = separated(&data, 0, 0)?;
+    let first = heading.end;
+    if first >= data.len() || !valid(&data[0..first]) { return None; }
+
+    let mut definitions: Vec<u8> = vec_new();
+    if !append(&mut definitions, b"makoto.definitions.v1") || !append(&mut definitions, b"\x00")
+        || !append(&mut definitions, &data[0..first]) { return None; }
+    let digest = hex(&definitions);
+    let mut prefix: Vec<u8> = vec_new();
+    if !append(&mut prefix, b"makoto.goal.v1") || !append(&mut prefix, b"\x00")
+        || !append(&mut prefix, b"{\"definitions\":\"sha256:") || !append(&mut prefix, &digest)
+        || !append(&mut prefix, b"\",\"prelude\":\"sha256:e34334bf6cb7d4c13ab776306208f1026b99f853817a715413b9595721a603cf\",\"rules\":1,\"statement\":") {
+        return None;
+    }
+
+    let mut names = empty();
+    let mut out: Vec<u8> = vec_new();
+    let mut pos = first + 1;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let key = separated(&data, pos, 0)?;
+        let split = key.end;
+        if split <= pos || split >= data.len() || !identifier(&data[pos..split])
+            || contains(&names, &data[pos..split]) { return None; }
+        insert(&mut names, &data[pos..split], b"")?;
+        let start = split + 1;
+        let statement = separated(&data, start, 0)?;
+        let end = statement.end;
+        if end <= start || end >= data.len() { return None; }
+        let text = encode(&data[start..end])?;
+        let mut goal: Vec<u8> = vec_new();
+        if !append(&mut goal, &prefix) || !append(&mut goal, &text) || !append(&mut goal, b"}") { return None; }
+        let hash = hex(&goal);
+        if !append(&mut out, &data[pos..split]) || !append(&mut out, b" sha256:")
+            || !append(&mut out, &hash) || !append(&mut out, b"\n") { return None; }
+        pos = end + 1;
+    }
+    Some(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let args = arguments(1,1)?;
+    if args.len() != 1 { return None; }
+    match read(&args[0], 201326592) {
+        Ok(data) => project(&data),
+        Err(_) => None,
+    }
+}
+
+fn main() -> u8 uses io,env,fs,alloc {
+    match run() {
+        Some(lines) => { print_bytes(&lines); 0 },
+        None => { eprint_bytes(b"archive-goals expects one readable statement archive\n"); 1 },
+    }
+}

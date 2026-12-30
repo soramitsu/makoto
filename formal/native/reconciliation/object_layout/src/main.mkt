@@ -1,0 +1,40 @@
+mod addresses;
+mod objects;
+mod inventory;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let raw = read_argument(2,4194304)?;
+    let doc = std::json_order::compact_ascii(&raw)?;
+    let row = std::json_value::array_offsets(&doc,0)?;
+    if equal(&mode,b"inventory") && row.len() == 3 {
+        return inventory::compare(&doc,row[0],row[1],row[2]);
+    }
+    if equal(&mode,b"ranges") {
+        if !objects::ranges(&doc,0) { eprint_bytes(b"call ranges\n"); return None; }
+        return std::bytes::copy(b"true");
+    }
+    if equal(&mode,b"layout") && row.len() == 2 {
+        let calls = std::json_value::unsigned(&doc,row[0])?;
+        let size = std::json_value::unsigned(&doc,row[1])?;
+        if calls > 16 || size > 65535 { return None; }
+        let used = (calls as u128)*(size as u128);
+        if used > 1000000 { return None; }
+        let mut out = std::byte_writer::writer();
+        std::byte_writer::put(&mut out,b"[912,816,");
+        std::byte_writer::number128(&mut out,1000000-used);
+        std::byte_writer::put(&mut out,b"]");
+        return std::byte_writer::finish(out);
+    }
+    let queries = equal(&mode,b"queries");
+    if !queries && !equal(&mode,b"report") { return None; }
+    let status = if queries { std::bytes::copy(b"")? } else { read_argument(3,4096)? };
+    addresses::check(&doc,queries,&status,65536)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

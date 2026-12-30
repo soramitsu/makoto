@@ -86,3 +86,88 @@ reject 'wrong shared increment' execute program seed 2.1.4 <changed
 change observed 21178 '\377'
 reject 'wrong refusal' execute program seed 2.1.4 <changed
 echo 'Compared 17 caller stops, 16 linked returns, eight columns and both counter exits.'
+
+# Compare all periodic columns, full-width prefix predictions and seeded
+# register files with the original independent drivers.
+generated() {
+    "$bin" "$1" "$2" >data
+    test "$(digest data)" = "$3"
+}
+generated columns 0 df1a60c8cacd3701062bcc21b75a86f142ad7835b16f3d0f2cb96471b0734771
+generated columns 1 c7958e384a1aa0725b5315e7bae93af6b3aa158a676b7de4a181ae2a40309013
+generated columns 2 b0d420e3a5f114869fefb6a46e3968025269319d6573a3a9d7e8619957490ae5
+generated columns 3 0bb5276ba35a845dd5a83130d9c970f805e1774445488a27acae4885ac6a559a
+generated oracle 0 31349088ae49d0cb8be291a3232fa749ba9b703c9f022deae10e5a4ebadcc53a
+generated oracle 1 a8aa06a43a34b815e2f71b0fe8b2df5eb6595a9b9d02f30345d7992ec22c2d70
+generated oracle 2 999e8a70e3bc3cae0acdb55638b4ac2fd32d0fdb229b684f26dc4f1375fc0bc2
+generated oracle 3 cb02d331de56c22d104662e76100f335dd532e506e5508cba9534574980f13b2
+generated bank 0 f62bb89b236fef94c684606836497edf007c149362a741347f4a1e3ad73abf5c
+generated bank 1 fe69f61e46176cf1ee1250df38e96a960d0e6b9768cfec8191019fd2425eb40a
+reject '' bank 2
+reject '' oracle 4
+
+# A scalar return and a grouped refusal after the first completed call.
+# Mutate the first PC, observation count, reply status and store log.
+for spec in 0.0 1.2; do
+    gzip -dc "$here/fixtures/trace$spec.gz" >trace
+    grouped=${spec%.*} case_id=${spec#*.}
+    test "$("$bin" fixture-verify trace "$case_id" "$grouped")" = ok
+    for offset in 0 8 24; do
+        change trace "$offset" '\377'
+        reject '' fixture-verify changed "$case_id" "$grouped"
+    done
+    cp trace changed
+    printf 'x' >>changed
+    reject '' fixture-verify changed "$case_id" "$grouped"
+done
+change trace 16 '\001'
+reject '' fixture-verify changed 2 1
+# The address of the final store is the penultimate u64.
+change trace "$(($(wc -c <trace)-16))" '\377\377\377\377\377\377\377\377'
+reject '' fixture-verify changed 2 1
+
+# The synthetic index isolates the grouped caller's five original
+# constant and rebasing controls from the complete image digest.
+gzip -dc "$here/fixtures/constants.gz" >constants
+index=$here/fixtures/constants.json
+test "$("$bin" chain-constants constants "$index")" = ok
+change constants "$((0x5c3b8))" '\377'
+reject 'constant slot 0x5c3b8' chain-constants changed "$index"
+change constants "$((0x5c228))" '\377'
+reject 'constant slot 0x5c228' chain-constants changed "$index"
+change constants "$((0x5287d))" '\377'
+reject 'moved constant 0x5197d' chain-constants changed "$index"
+sed 's/\[4295344680\],//' "$index" >modified
+reject 'constant slot 0x5c228' chain-constants constants modified
+sed 's/300,315/300,314/' "$index" >modified
+reject 'resolver slot' chain-constants constants modified
+reject 'unrecognized grouped image' chain-snapshot constants
+reject 'invalid chain' chain-snapshot alias
+reject '' chain-pin unknown
+reject '' chain-summary empty empty 2.1.4
+reject '' fixture-chain constants 0 2.1.4
+echo 'Checked periodic inputs, two complete traces, grouped constants and mutation diagnostics.'
+
+if [ -n "${UNICORN_SDK:-}" ]; then
+    sdk=$UNICORN_SDK
+    "${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror \
+        -I "$sdk/include" "$here/unicorn.c" "$sdk/lib/libunicorn.a" -lm -lpthread -o host
+    test "$(./host --version)" = 2.1.4
+    mkfifo commands samples
+    for i in 0 1; do
+        gzip -dc "$here/fixtures/periodic$i.gz" >program
+        "$bin" fixture-chain program 1 2.1.4 >commands <samples &
+        driver=$!
+        if ! ./host --trace <commands >samples 5>report; then
+            kill "$driver" 2>/dev/null || true
+            exit 1
+        fi
+        wait "$driver"
+        if [ "$i" = 0 ]; then
+            test "$(digest report)" = 0f2795c4b41aa8e0f13523e77349e435baa293b833a4fb8c698692d283f44442
+        else
+            test "$(digest report)" = 983af6c1eb7cbf6432d8ff00cc403c85de6e5dd1a8dc813c1a97cb14fe5ab482
+        fi
+    done
+    echo 'Ran eight complete synthetic Unicorn traces and fourteen post-pin instruction edits.'
+fi

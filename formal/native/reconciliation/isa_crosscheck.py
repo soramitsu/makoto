@@ -238,7 +238,6 @@ class StepReader:
         else:
             import isa_crosscheck_paths as paths
         self.paths = paths
-        self.gates = paths.Circuit()
 
     def observe(self, command, *args):
         from tempfile import TemporaryDirectory
@@ -274,11 +273,11 @@ class StepReader:
             state.out[args[1]] = symbolic.variable("unrecorded")
             return list(state.memory_state(prior))
         if command == "extend":
-            return self.gates.word(z.SignExt(args[1], const(args[0], 8)))
+            return self.paths.path_bits(z.SignExt(args[1], const(args[0], 8)))
         if command == "shift":
-            return self.gates.word(const(args[0], 8) << args[1])
+            return self.paths.path_bits(const(args[0], 8) << args[1])
         if command == "symbolic_shift":
-            return self.gates.word(const(1, 8) << z.BitVec("unknown_width", 8))
+            return self.paths.path_bits(const(1, 8) << z.BitVec("unknown_width", 8))
         if command == "selector":
             count, invert = args
             kinds = [z.BitVec(f"byte_{i}", 8) for i in range(257)]
@@ -289,7 +288,7 @@ class StepReader:
         if command == "proof":
             with TemporaryDirectory() as folder:
                 directory = Path(folder)
-                (directory / "problem.cnf").write_bytes(self.paths.Circuit().dimacs(z.BoolVal(False)))
+                (directory / "problem.cnf").write_bytes(self.paths.dimacs(z.BoolVal(False)))
                 (directory / "refutation.lrat").write_bytes(args[1].encode())
                 return self.paths.certify(z.BoolVal(args[0]), directory, None, 1)
         raise ValueError("unknown step request")
@@ -303,10 +302,10 @@ def exercise(suite):
         reader = StepReader()
     else:
         from importlib import import_module
-        module = {"safety": "isa_memory", "architecture": "isa_layout",
-                  "external": "isa_sleigh", "relocated": "isa_relocated"}[suite]
+        module = {"safety": "isa_memory", "architecture": "isa_runtime",
+                  "external": "isa_sleigh", "relocated": "isa_sleigh"}[suite]
         adapter = import_module("." + module, __package__) if __package__ else import_module(module)
-        reader = adapter.Reader()
+        reader = adapter.CounterReader() if suite == "relocated" else adapter.Reader()
     package = "reconciliation/isa_checks"
     fixture = Path(__file__).resolve().parent / "isa_checks/summary.json"
     inputs = [fixture.read_bytes()] if suite == "relocated" else []

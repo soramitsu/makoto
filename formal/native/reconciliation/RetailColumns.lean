@@ -17,7 +17,7 @@ set_option autoImplicit false
 set_option maxRecDepth 8192
 set_option maxHeartbeats 4000000
 
-/-- Each column ends at its own page boundary, as in closure_emulator.BASES. -/
+/-- Each column ends at its own page boundary, as in retail_link's state::origin. -/
 def limit (c : Nat) := 0x202000000 + c * 0x1000000
 def bases : Bases := fun c => BitVec.ofNat 64 (limit c - 1000000 * stride c)
 

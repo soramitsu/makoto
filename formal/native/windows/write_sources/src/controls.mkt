@@ -1,0 +1,211 @@
+// Diagnostic proof preparation. All table and module names come from the
+// verifier's schedule. Pair branches with distinct failure sites must have
+// disjoint namespaces so Lean can compare their complete PE definitions.
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::add_unsigned;
+use std::json_members::ordered_object;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+
+fn nested(doc:&[u8], key:&[u8], name:&[u8]) -> usize {
+    field(&doc,field(&doc,0,&key),&name)
+}
+
+fn insert(out:&mut Vec<u8>, module:&[u8], suffix:&[u8], fields:&[u8]) -> Option<()> uses alloc {
+    let name = concat(&module,&suffix)?;
+    let command = ordered_object(&fields)?;
+    let ok = add(&mut out,&name,&command,false);
+    ok
+}
+
+fn pair(out:&mut Vec<u8>, cfg:&[u8], d:&[u8], key:&[u8], module:&[u8], n:usize, links:usize)
+    -> Option<()> uses alloc {
+    let prelude = string(&cfg,field(&cfg,0,b"prelude"))?;
+    let scope = std::template::render_two(b"@0@namespace @1@\n",&prelude,&module)?;
+    let mut base:Vec<u8> = vec_new();
+    add(&mut base,b"case",&key,true)?;
+    add(&mut base,b"prelude",&scope,true)?;
+    add(&mut base,b"module",&module,true)?;
+    let mut conclude = std::bytes::copy(&base)?;
+    add(&mut conclude,b"task",b"conclude",true)?;
+    add_unsigned(&mut conclude,b"size",n as u64)?;
+    insert(&mut out,&module,b"All",&conclude)?;
+    add_value(&mut base,b"arch",&d,field(&d,0,b"arch"))?;
+    let mut arrivals = std::bytes::copy(&base)?;
+    add(&mut arrivals,b"task",b"arrivals",true)?;
+    insert(&mut out,&module,b"Arrivals",&arrivals)?;
+    add(&mut base,b"task",b"stable",true)?;
+    add_unsigned(&mut base,b"frames",n as u64)?;
+    add_value(&mut base,b"part",&cfg,field(&cfg,0,b"part"))?;
+    add_value(&mut base,b"batch",&cfg,field(&cfg,0,b"batch"))?;
+    add_value(&mut base,b"links",&d,links)?;
+    let ok = insert(&mut out,&module,b"Stable",&base);
+    ok
+}
+
+// Ask the independent PE reader for its full decoded proposal and the
+// printer for concrete stable ranges, preceding read cases and arrivals.
+pub fn requests(d:&[u8], cfg:&[u8]) -> Option<Vec<u8>> {
+    let rows = array_offsets(&cfg,field(&cfg,0,b"cases"))?;
+    if rows.len() != 6 { return None; }
+    let mut out:Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&cfg,item(&cfg,rows[i],0))?;
+        let name = string(&cfg,item(&cfg,rows[i],1))?;
+        let module = string(&cfg,nested(&cfg,b"modules",&key))?;
+        let graph = nested(&d,b"graphs",&key);
+        let links = item(&d,graph,1);
+        let n = std::json::count(&d,item(&d,graph,0))?;
+        if n == 0 || n != std::json::count(&d,links)? { return None; }
+        let mut fields:Vec<u8> = vec_new();
+        add_unsigned(&mut fields,b"size",n as u64)?;
+        if equal(&key,b"workspace_alloc") {
+            add(&mut fields,b"kind",b"Workspace",true)?;
+            insert(&mut out,b"Workspace",b"All",&fields)?;
+        } else {
+            let mut parsed:Vec<u8> = vec_new();
+            add(&mut parsed,b"kind",b"Parsed",true)?;
+            add(&mut parsed,b"module",&module,true)?;
+            add_value(&mut parsed,b"parsed",&d,nested(&d,b"parsed",&name))?;
+            insert(&mut out,&module,b"Parsed",&parsed)?;
+            if equal(&key,b"octet_read") || equal(&key,b"pair_first_read") {
+                add(&mut fields,b"kind",b"Fatal",true)?;
+                add(&mut fields,b"module",&module,true)?;
+                add(&mut fields,b"case",&key,true)?;
+                insert(&mut out,&module,b"Fatal",&fields)?;
+            } else { pair(&mut out,&cfg,&d,&key,&module,n,links)?; }
+        }
+    }
+    let mut coverage:Vec<u8> = vec_new();
+    add(&mut coverage,b"task",b"coverage",true)?;
+    add_value(&mut coverage,b"prelude",&cfg,field(&cfg,0,b"prelude"))?;
+    add_value(&mut coverage,b"controls",&cfg,field(&cfg,0,b"controls"))?;
+    insert(&mut out,b"Pair",b"All",&coverage)?;
+    add(&mut out,b"OctetAll",b"{\"kind\":\"Octet\"}",false)?;
+    let result_text = ordered_object(&out)?;
+    if result_text.len() < 2 { return None; }
+    Some(result_text)
+}
+
+fn quote(out:&mut Writer, text:&[u8]) -> Option<()> uses alloc {
+    let s = std::json_string::encode(&text)?;
+    put(&mut out,&s);
+    Some(())
+}
+
+// A job records the module, optional generated source, and complete
+// expected dependency output. A null source always reads the checkout.
+fn serial(out:&mut Writer, module:&[u8], code:&[u8], claim:&[u8]) -> Option<()> uses alloc {
+    put(&mut out,b",[[");
+    quote(&mut out,&module)?;
+    put(&mut out,b",");
+    put(&mut out,&code);
+    put(&mut out,b",[");
+    if claim.len() > 0 { quote(&mut out,&claim)?; }
+    put(&mut out,b"]]]");
+    Some(())
+}
+
+fn sources(out:&mut Writer, cfg:&[u8], field_name:&[u8]) -> Option<()> uses alloc {
+    let modules = array_offsets(&cfg,field(&cfg,0,&field_name))?;
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let module = string(&cfg,modules[i])?;
+        if equal(&module,b"PairNonfatal") { serial(&mut out,&module,b"null",b"pair_normal")?; }
+        else { serial(&mut out,&module,b"null",b"")?; }
+    }
+    Some(())
+}
+
+fn specific(out:&mut Writer, d:&[u8], unit:&[u8], title:&[u8]) -> Option<()> uses alloc {
+    let code = encoded(&d,nested(&d,b"sources",&unit))?;
+    let ok = serial(&mut out,&unit,&code,&title);
+    ok
+}
+
+fn parallel(out:&mut Writer, d:&[u8], at:usize) -> Option<()> uses alloc {
+    let modules = member_offsets(&d,at)?;
+    if modules.len() == 0 { return None; }
+    put(&mut out,b",[");
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&d,modules[i].key)?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,modules[i].value)?;
+        put(&mut out,b",[]]");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn case_proof(out:&mut Writer, d:&[u8], cfg:&[u8], key:&[u8]) -> Option<()> uses alloc {
+    let module = string(&cfg,nested(&cfg,b"modules",&key))?;
+    let parsed = concat(&module,b"Parsed")?;
+    specific(&mut out,&d,&parsed,b"")?;
+    let stable = concat(&module,b"Stable")?;
+    let p = nested(&d,b"sources",&stable);
+    let terminals = concat(&module,b"Terminals")?;
+    let exits = encoded(&d,item(&d,p,0))?;
+    serial(&mut out,&terminals,&exits,b"")?;
+    parallel(&mut out,&d,item(&d,p,1))?;
+    let independent = encoded(&d,item(&d,p,2))?;
+    let title = concat(&module,b".stable_graph")?;
+    serial(&mut out,&stable,&independent,&title)?;
+    let arrivals = concat(&module,b"Arrivals")?;
+    let j = nested(&d,b"sources",&arrivals);
+    parallel(&mut out,&d,item(&d,j,0))?;
+    let prefix = encoded(&d,item(&d,j,1))?;
+    serial(&mut out,&arrivals,&prefix,b"")?;
+    let all = concat(&module,b"All")?;
+    let k = nested(&d,b"sources",&all);
+    let result_name = string(&d,item(&d,k,0))?;
+    let expected = string(&cfg,nested(&cfg,b"controls",&key))?;
+    if !equal(&result_name,&expected) { return None; }
+    let code = encoded(&d,item(&d,k,1))?;
+    let full = std::template::render_two(b"@0@.@1@",&module,&expected)?;
+    serial(&mut out,&all,&code,&full)?;
+    Some(())
+}
+
+pub fn waves(d:&[u8], cfg:&[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[[[\"ControlRun\",null,[]]]");
+    specific(&mut out,&d,b"WorkspaceAll",b"workspace_all")?;
+    sources(&mut out,&cfg,b"read")?;
+    specific(&mut out,&d,b"OctetReadParsed",b"")?;
+    specific(&mut out,&d,b"OctetReadFatal",b"octet_read_fatal")?;
+    specific(&mut out,&d,b"PairFirstReadParsed",b"")?;
+    specific(&mut out,&d,b"PairFirstReadFatal",b"pair_first_read_fatal")?;
+    serial(&mut out,b"OctetNonfatal",b"null",b"octet_nonfatal")?;
+    specific(&mut out,&d,b"OctetAll",b"octet_all")?;
+    sources(&mut out,&cfg,b"normal")?;
+    sources(&mut out,&cfg,b"patch")?;
+    let failures = array_offsets(&cfg,field(&cfg,0,b"failures"))?;
+    if failures.len() != 3 { return None; }
+    for i in 0usize..failures.len() {
+        if i >= failures.len() { return None; }
+        let key = string(&cfg,failures[i])?;
+        case_proof(&mut out,&d,&cfg,&key)?;
+    }
+    serial(&mut out,b"PairCoverage",b"null",b"")?;
+    specific(&mut out,&d,b"PairAll",b"pair_all")?;
+    put(&mut out,b"]");
+    let result_text = finish(out)?;
+    if result_text.len() < 2 { return None; }
+    Some(result_text)
+}

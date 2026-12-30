@@ -1,0 +1,379 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::at_path;
+use std::json_string::encode;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn key(index: usize, name: bool) -> Option<Vec<u8>> uses alloc {
+    if index == 0 {
+        if name { return copy(b"BRBEBranch"); }
+        return copy(b"record");
+    }
+    if index == 1 {
+        if name { return copy(b"SPEBranch"); }
+        return copy(b"wrapper");
+    }
+    if index == 2 {
+        if name { return copy(b"SPEBranch__1"); }
+        return copy(b"sample");
+    }
+    if index == 3 {
+        if name { return copy(b"BranchRecordAllowed"); }
+        return copy(b"allow");
+    }
+    if index == 4 {
+        if name { return copy(b"ProfilingBufferEnabled"); }
+        return copy(b"buffer");
+    }
+    if index == 5 {
+        if name { return copy(b"StatisticalProfilingEnabled__1"); }
+        return copy(b"query");
+    }
+    if index == 6 {
+        if name { return copy(b"StatisticalProfilingEnabled"); }
+        return copy(b"wrapper");
+    }
+    None
+}
+
+// An accessor binds a temporary to the register bits and returns one
+// masked right shift. Check the two declarations, both flow edges and
+// the complete expression with the recovered names, width and shift.
+fn operation(flat: &[u8]) -> Option<[u64;2]> uses alloc {
+    let ret = string(&flat,at_path(&flat,0,b"[0,1]",0)?)?;
+    let tmp = string(&flat,at_path(&flat,0,b"[1,1]",0)?)?;
+    if equal(&ret,&tmp) || ret.len() == 0 || tmp.len() == 0 { return None; }
+    let width = string(&flat,at_path(&flat,0,b"[3,2,1,2,1,2,1]",0)?)?;
+    let shift = string(&flat,at_path(&flat,0,b"[3,2,2,2,2,0,1]",0)?)?;
+    let width_n = std::decimal::parse_u64(&width)?;
+    let shift_n = std::decimal::parse_u64(&shift)?;
+    let dst = encode(&ret)?;
+    let src = encode(&tmp)?;
+    let mut expected = writer();
+    put(&mut expected,b"[[\"declare\",");
+    put(&mut expected,&dst);
+    put(&mut expected,b",\"uint64_t\"],[\"declare\",");
+    put(&mut expected,&src);
+    put(&mut expected,b",\"uint64_t\"],[\"assign\",");
+    put(&mut expected,&src);
+    put(&mut expected,b",[\"var\",\"zv.zbits\"],false],[\"assign\",");
+    put(&mut expected,&dst);
+    put(&mut expected,b",[\"&\",[\"call\",\"safe_rshift\",[[\"var\",\"UINT64_MAX\"],[\"-\",[\"lit\",\"64\"],[\"lit\",\"");
+    put(&mut expected,&width);
+    put(&mut expected,b"\"]]]],[\">>\",[\"var\",");
+    put(&mut expected,&src);
+    put(&mut expected,b"],[\"call\",\"INT64_C\",[[\"lit\",\"");
+    put(&mut expected,&shift);
+    put(&mut expected,b"\"]]]]],false],[\"return\",[\"var\",");
+    put(&mut expected,&dst);
+    put(&mut expected,b"]],[\"return\",[\"call\",\"UINT64_C\",[[\"lit\",\"0xdeadc0de\"]]]]]");
+    let body = finish(expected)?;
+    if !equal(&body,&flat) { return None; }
+    Some([width_n,shift_n])
+}
+
+fn accessors(left: &[u8], right: &[u8]) -> Option<[Vec<u8>;2]> uses alloc {
+    let a = array_offsets(&left,field(&left,0,b"layout"))?;
+    let b = array_offsets(&right,field(&right,0,b"layout"))?;
+    if a.len() != 4 || b.len() != 4 { return None; }
+    let mut shifts = writer();
+    let mut entries: Vec<u8> = vec_new();
+    put(&mut shifts,b"[");
+    for i in 0usize..4 {
+        if i >= a.len() || i >= b.len() { return None; }
+        let row = a[i];
+        let other = b[i];
+        let name = string(&left,item(&left,row,0))?;
+        let alias = string(&right,item(&right,other,0))?;
+        if !equal(&name,&alias) { return None; }
+        let original = string(&left,item(&left,row,1))?;
+        let candidate = string(&right,item(&right,other,1))?;
+        let flat = encoded(&left,item(&left,row,2))?;
+        let compiled = encoded(&right,item(&right,other,2))?;
+        let x = operation(&flat)?;
+        let y = operation(&compiled)?;
+        if x[0] != y[0] || x[1] != y[1] { return None; }
+        if i > 0 { put(&mut shifts,b","); }
+        put(&mut shifts,b"[");
+        number(&mut shifts,y[0]);
+        put(&mut shifts,b",");
+        number(&mut shifts,y[1]);
+        put(&mut shifts,b"]");
+        let old_hash = std::sha256::hex(&original);
+        let new_hash = std::sha256::hex(&candidate);
+        let mut hashes = writer();
+        put(&mut hashes,b"[\"");
+        put(&mut hashes,&old_hash);
+        put(&mut hashes,b"\",\"");
+        put(&mut hashes,&new_hash);
+        put(&mut hashes,b"\"]");
+        let pair = finish(hashes)?;
+        add(&mut entries,&name,&pair,false)?;
+    }
+    put(&mut shifts,b"]");
+    Some([finish(shifts)?,object(&entries)?])
+}
+
+fn projected(view: &[u8], row: usize, owner: usize, c: bool) -> Option<Vec<u8>> uses alloc {
+    if unsigned(&view,item(&view,row,0))? != owner as u64 { return None; }
+    let arg = string(&view,item(&view,row,1))?;
+    let tree = encoded(&view,item(&view,row,4))?;
+    lower::lower(&tree,owner,c,&arg)
+}
+
+fn relocated(line: &[u8], pc: usize, count: usize, omitted: usize) -> Option<Vec<u8>> uses alloc {
+    if !std::bytes::starts_with(&line,b".test ") && !std::bytes::starts_with(&line,b".jump ") {
+        return copy(&line);
+    }
+    let idx = std::source_text::find_last(&line,b" ");
+    if idx >= line.len() { return None; }
+    let d = std::decimal::parse_u64(&line[idx+1..line.len()])?;
+    if d > usize::MAX as u64 { return None; }
+    let offset = std::forward_edges::omit(count,pc,d as usize,omitted)?;
+    let mut out = writer();
+    put(&mut out,&line[0..idx+1]);
+    number(&mut out,offset as u64);
+    finish(out)
+}
+
+// A single omitted stop is allowed only behind an unconditional jump.
+// Recompute every displacement, including jumps into the exit sentinel.
+pub fn equivalent(archived: &[u8], current: &[u8], pc: usize) -> Option<bool> {
+    if archived.len() == 0 || current.len() == 0 { return None; }
+    let original = std::json_text::compact(&archived)?;
+    let changed = std::json_text::compact(&current)?;
+    let a = array_offsets(&original,0)?;
+    let b = array_offsets(&changed,0)?;
+    if equal(&original,&changed) { return Some(false); }
+    if pc == 0 || pc >= a.len() || b.len() != a.len()-1 { return None; }
+    let stop = string(&original,a[pc])?;
+    let previous = string(&original,a[pc-1])?;
+    if !equal(&stop,b".stop") || !std::bytes::starts_with(&previous,b".jump ") { return None; }
+    let mut next = 0usize;
+    for i in 0usize..a.len() {
+        if i == pc { continue; }
+        if i >= a.len() || next >= b.len() { return None; }
+        let line = string(&original,a[i])?;
+        let expected = relocated(&line,i,a.len(),pc)?;
+        let observed = string(&changed,b[next])?;
+        if !equal(&expected,&observed) { return None; }
+        next += 1;
+    }
+    Some(true)
+}
+
+fn table(view: &[u8], c: bool, edits: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&view,field(&view,0,b"programs"))?;
+    if rows.len() != (if edits { 19 } else { 7 }) { return None; }
+    let mut buf = writer();
+    put(&mut buf,b"[");
+    for i in 0usize..7 {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let name = key(i,true)?;
+        let body = string(&view,field(&view,field(&view,0,b"definitions"),&name))?;
+        let digest = std::sha256::hex(&body);
+        let pin = string(&view,item(&view,row,2))?;
+        if !equal(&digest,&pin) || !std::json::is_value(&view,item(&view,row,3),b"\"\"") { return None; }
+        let data = projected(&view,row,i,c)?;
+        if i > 0 { put(&mut buf,b","); }
+        put(&mut buf,&data);
+    }
+    put(&mut buf,b"]");
+    finish(buf)
+}
+
+fn changed(view: &[u8], code: &[u8], guard: bool, c: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&view,field(&view,0,b"programs"))?;
+    let start = if guard { 15usize } else { 7usize };
+    let end = if guard { 19usize } else { 15usize };
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in start..end {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let slot = unsigned(&view,item(&view,row,0))?;
+        if slot >= 7 || (slot >= 3) != guard { return None; }
+        let owner = slot as usize;
+        let field_name = key(owner,false)?;
+        let alternate = projected(&view,row,owner,c)?;
+        let a = array_offsets(&code,item(&code,item(&code,0,owner),0))?;
+        let b = array_offsets(&alternate,item(&alternate,0,0))?;
+        if a.len() != b.len() { return None; }
+        let mut index = a.len();
+        for j in 0usize..a.len() {
+            if j >= a.len() || j >= b.len() { return None; }
+            if !std::json_value::same_encoded(&code,a[j],&alternate,b[j]) {
+                if index != a.len() { return None; }
+                index = j;
+            }
+        }
+        if index >= b.len() { return None; }
+        let replacement = encoded(&alternate,b[index])?;
+        let label = string(&view,item(&view,row,3))?;
+        let tag = encode(&label)?;
+        let col = encode(&field_name)?;
+        let hash = encoded(&view,item(&view,row,2))?;
+        if i != start { put(&mut out,b","); }
+        put(&mut out,b"[");
+        if guard { put(&mut out,&col); } else { put(&mut out,&tag); }
+        put(&mut out,b",");
+        if guard { put(&mut out,&tag); } else { put(&mut out,&col); }
+        put(&mut out,b",");
+        number(&mut out,index as u64);
+        put(&mut out,b",");
+        put(&mut out,&replacement);
+        put(&mut out,b",");
+        put(&mut out,&hash);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct Side {
+    rows: Vec<u8>,
+    info: Vec<u8>,
+    edits: Vec<u8>,
+}
+
+fn one(view: &[u8], observed: &[u8], basis: &[u8], original: &[u8], guard: bool, c: bool)
+    -> Option<Side> uses alloc
+{
+    let mut statements: Vec<u8> = vec_new();
+    let mut evidence: Vec<u8> = vec_new();
+    let start = if guard { 3usize } else { 0usize };
+    let end = if guard { 7usize } else { 3usize };
+    for i in start..end {
+        let field_name = key(i,false)?;
+        let name = key(i,true)?;
+        let info = item(&observed,0,i);
+        let before = encoded(&original,item(&original,item(&original,0,i),0))?;
+        let latest = encoded(&observed,item(&observed,info,0))?;
+        let pc = if c && i == 2 { 34usize } else if c && i == 4 { 71usize } else { 0usize };
+        let dropped = equivalent(&before,&latest,pc)?;
+        add(&mut statements,&field_name,&before,false)?;
+        let mut meta: Vec<u8> = vec_new();
+        let row = item(&view,field(&view,0,b"programs"),i);
+        let hash = string(&view,item(&view,row,2))?;
+        add(&mut meta,b"raw",&hash,true)?;
+        let rows = array_offsets(&latest,0)?;
+        add_unsigned(&mut meta,b"emitted",rows.len() as u64)?;
+        let count = unsigned(&observed,item(&observed,info,2))?;
+        let cuts = encoded(&observed,item(&observed,info,1))?;
+        if guard {
+            add_unsigned(&mut meta,b"parsed",count)?;
+            add(&mut meta,b"cuts",&cuts,false)?;
+        } else {
+            add_unsigned(&mut meta,b"statements",count)?;
+            add(&mut meta,b"stops",&cuts,false)?;
+        }
+        if dropped { add_unsigned(&mut meta,b"removed_unreachable_stop",pc as u64)?; }
+        let details = object(&meta)?;
+        if guard { add(&mut evidence,&field_name,&details,false)?; }
+        else { add(&mut evidence,&name,&details,false)?; }
+    }
+    let changes = changed(&basis,&original,guard,c)?;
+    Some(Side { rows:object(&statements)?, info:object(&evidence)?, edits:changes })
+}
+
+fn check_pins(prior: &[u8], recent: &[u8], archive: &[u8], latest: &[u8], pins: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..4 {
+        let digest = if i == 0 { string(&prior,field(&prior,0,b"digest"))? }
+            else if i == 1 { string(&recent,field(&recent,0,b"digest"))? }
+            else if i == 2 { string(&archive,field(&archive,0,b"digest"))? }
+            else { string(&latest,field(&latest,0,b"digest"))? };
+        let expected = string(&pins,item(&pins,0,i))?;
+        if digest.len() != 64 || !equal(&digest,&expected) { return None; }
+        if i == 0 { add(&mut out,b"old",&digest,true)?; }
+        if i == 1 { add(&mut out,b"new",&digest,true)?; }
+        if i == 2 { add(&mut out,b"archive",&digest,true)?; }
+        if i == 3 { add(&mut out,b"current",&digest,true)?; }
+    }
+    for i in 0usize..3 {
+        let row = item(&latest,field(&latest,0,b"programs"),i);
+        let found = string(&latest,item(&latest,row,2))?;
+        let bound = string(&pins,item(&pins,0,i+4))?;
+        if !equal(&found,&bound) { return None; }
+    }
+    if !std::json_value::same_encoded(&prior,field(&prior,0,b"definitions"),&recent,field(&recent,0,b"definitions")) ||
+       !std::json_value::same_encoded(&prior,field(&prior,0,b"layout"),&recent,field(&recent,0,b"layout")) { return None; }
+    object(&out)
+}
+
+fn report(left: &Side, right: &Side, hashes: &[u8], ranges: &[u8], fields: &[Vec<u8>;2], guard: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut edits = writer();
+    put(&mut edits,b"[");
+    put(&mut edits,&left.edits);
+    put(&mut edits,b",");
+    put(&mut edits,&right.edits);
+    put(&mut edits,b"]");
+    let mutations = finish(edits)?;
+    let mut paths: Vec<u8> = vec_new();
+    add(&mut paths,b"sail",&left.rows,false)?;
+    add(&mut paths,b"compiled",&right.rows,false)?;
+    add(&mut paths,b"refusals",&mutations,false)?;
+    if guard {
+        add(&mut paths,b"ranges",&ranges,false)?;
+        add(&mut paths,b"shifts",&fields[0],false)?;
+    }
+    let mut meta: Vec<u8> = vec_new();
+    add(&mut meta,b"source",&left.info,false)?;
+    add(&mut meta,b"target",&right.info,false)?;
+    let checked = object(&paths)?;
+    if guard {
+        add(&mut meta,b"accessors",&fields[1],false)?;
+        add(&mut meta,b"paths",&checked,false)?;
+    }
+    let evidence = object(&meta)?;
+    let joined = std::json_members::overlay(&hashes,&evidence)?;
+    let record = if guard { joined } else { std::json_members::overlay(&joined,&checked)? };
+    witness::render(&record,guard)?;
+    Some(record)
+}
+
+pub fn combine(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let doc = std::json_order::sorted_ascii(&data)?;
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 5 { return None; }
+    let prior = encoded(&doc,rows[0])?;
+    let recent = encoded(&doc,rows[1])?;
+    let archive = encoded(&doc,rows[2])?;
+    let latest = encoded(&doc,rows[3])?;
+    let pins = encoded(&doc,rows[4])?;
+    let hashes = check_pins(&prior,&recent,&archive,&latest,&pins)?;
+    let fields = accessors(&archive,&latest)?;
+    let ranges = encoded(&recent,field(&recent,0,b"layout"))?;
+    let sail = table(&recent,false,true)?;
+    let reference = table(&archive,true,true)?;
+    let candidate = table(&latest,true,false)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..2 {
+        let guard = i == 1;
+        let left = one(&recent,&sail,&recent,&sail,guard,false)?;
+        let right = one(&latest,&candidate,&archive,&reference,guard,true)?;
+        let record = report(&left,&right,&hashes,&ranges,&fields,guard)?;
+        if guard { put(&mut out,b","); }
+        put(&mut out,&record);
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}

@@ -196,9 +196,9 @@ def checked_summary(*reports):
 def attach_architecture(summary, measurements, safety, architecture, image):
     """Join the architecture proofs to the exact verified regions and ABI."""
     if __package__:
-        from . import isa_layout, isa_crosscheck
+        from . import isa_runtime, isa_crosscheck
     else:
-        import isa_layout
+        import isa_runtime
         import isa_crosscheck
 
     sizes = dict(closure=281, adapter=77, batch=989, thunk=10, handler=91)
@@ -218,7 +218,7 @@ def attach_architecture(summary, measurements, safety, architecture, image):
             and sail["ext"] == regions["batch"]["ext"] == 16, "incomplete Sail comparison")
     require(architecture["stop_pc"] == 0x214c8 and len(architecture["rejected"]) == 13
             and len(architecture["runtime_rejected"]) == 8, "missing architecture controls")
-    layout = isa_layout.audit(safety, image)
+    layout = isa_runtime.audit_layout(safety, image)
     return dict(summary, architecture=dict(
         words=sum(sizes.values()), pcode=sum(r["pcode"] for r in regions.values()),
         local_paths=sum(r["local_paths"] for r in regions.values()), certificates=len(labels),
@@ -229,45 +229,12 @@ def attach_architecture(summary, measurements, safety, architecture, image):
 
 def attach_relocated(summary, prefix, relocated):
     if __package__:
-        from . import isa_relocated
+        from . import isa_runtime
     else:
-        import isa_relocated
-
-    prior = summary["architecture"]
-    extra = relocated["extension"]
-    layout = relocated["layout"]
-    for key in ("image_sha256", "batch_sha256"):
-        require(relocated[key] == prefix[key] == summary[key], "different relocated input")
-    require(extra["sla"] == prefix["sla"] == isa_relocated.sl.SLA
-            and extra["sail"] == prefix["sail"]["sha256"] == isa_relocated.rt.cross.SAIL_SHA256
-            and prefix["stop_pc"] == isa_relocated.PC[0], "different instruction model")
-    require(relocated["words"] == prior["words"] + extra["words"] == 1468
-            and extra["words"] == len(isa_relocated.PC)
-            and extra["first_masks"] == {str(k): v for k, v in isa_relocated.MASKS.items()}
-            and extra["pcode"] == 77 and extra["local_paths"] == 21
-            and relocated["kinds"] == isa_relocated.KINDS
-            and relocated["boundaries"] == isa_relocated.BOUNDARIES
-            and len(extra["rejected"]) == 7 and len(extra["certificate"]) == 2,
-            "incomplete counter checks")
-    require(layout["stack_bytes"] == prior["stack_bytes"] and layout["separated_pairs"] == 33
-            and layout["counter"] == 0x60cd0 and layout["resolver_slot"] == 0x60c00,
-            "unbound runtime layout")
-    modules = relocated["modules"]
-    handler = relocated["handler"]
-    require(all(handler.get(k) == v for k, v in isa_relocated.rt.handler_inventory().items())
-            and handler["sha256"] == prefix["regions"]["handler"]["sha256"]
-            and len(handler["rejected"]) == 6, "unbound handler trace")
-    require(set(modules) == set(isa_relocated.PRINTS) and
-            all(len(modules[k]["theorems"]) == len(names.split())
-                for k, (_, names) in isa_relocated.PRINTS.items()), "incomplete relocation proof")
-    return dict(summary, relocated=dict(
-        words=relocated["words"], pcode=prior["pcode"] + extra["pcode"],
-        local_paths=prior["local_paths"] + extra["local_paths"],
-        certificates=prior["certificates"] + 1, rejected=prior["rejected"] + 7 + 6,
-        handler=handler,
-        separated_pairs=layout["separated_pairs"], kinds=relocated["kinds"],
-        boundaries=relocated["boundaries"], lean=relocated["lean"],
-        reports=sum(len(v["theorems"]) for v in modules.values())))
+        import isa_runtime
+    from core_binding import encoded, run_checker
+    return json.loads(run_checker(isa_runtime.RELOCATION, ["attach"], [
+        encoded([summary, prefix, relocated]), encoded(isa_runtime.handler_inventory())]))
 
 
 def run(output, label, script, *args):
@@ -309,7 +276,7 @@ def qualify(evidence, tools, lean_bin, output, sail=None):
                    "--cadical", lean_bin / "cadical")
         summary, layout = attach_architecture(summary, timings, safety, arch, image)
         write(output / "layout.json", layout)
-        relocated = run(output, "relocated", "isa_relocated.py", "--image", image,
+        relocated = run(output, "relocated", "isa_sleigh.py", "--relocated", "--image", image,
                         "--sail", sail, "--mutations", "--proof", output / "counter-proof",
                         "--output", output / "relocation", "--lean-bin", lean_bin,
                         "--cadical", lean_bin / "cadical")
@@ -464,7 +431,7 @@ def grouped_observations(action, evidence, dest, sail=None, proofs=None):
     if __package__:
         from . import (vector_entry, vector_step, vector_commit,
                        vector_scalar, vector_caller, vector_isa,
-                       vector_segments, vector_chain, vector_fields)
+                       vector_segments)
     else:
         import vector_entry
         import vector_step
@@ -473,8 +440,6 @@ def grouped_observations(action, evidence, dest, sail=None, proofs=None):
         import vector_caller
         import vector_isa
         import vector_segments
-        import vector_chain
-        import vector_fields
 
     def save(name, data):
         if not isinstance(data, bytes):
@@ -526,12 +491,20 @@ def grouped_observations(action, evidence, dest, sail=None, proofs=None):
     checkers = dict(entry=vector_entry.audit, step=vector_step.audit, commit=vector_commit.audit,
                     scalar=vector_scalar.audit, result=vector_scalar.audit_result,
                     selector=vector_scalar.audit_selector, caller=vector_caller.audit)
+    def fields():
+        env = dict(os.environ, PYTHON=sys.executable, MACHO_IMAGE=str(core_binding.checker_path("image")))
+        for package in ("path_controls", "vector_trials", "vector_operands", "timed_closure", "sail_masks"):
+            env[package.upper()] = str(core_binding.checker_path("reconciliation/" + package))
+        return json.loads(subprocess.check_output(
+            ["sh", HERE/"vector_fields.sh", "--image", image, "--kind", kind,
+             "--sail", sail, "--mutations"], env=env))
+
     calls = dict(execution=lambda: vector_segments.batches(image, kind),
-                 fields=lambda: vector_fields.audit(image, kind, sail, mutations=True),
+                 fields=fields,
                  isa=lambda: vector_isa.audit(image, kind, sail, proofs/kind),
                  caller_isa=lambda: vector_caller.audit_isa(image, kind, sail, proofs/"caller"),
                  retail=lambda: vector_segments.replay(image),
-                 fixture=lambda: vector_chain.audit(image, kind, mutations=True))
+                 fixture=lambda: vector_segments.replay(image, "--chain", kind))
     reports = {"paths": {name: checkers[name](image, kind, mutations=True) for name in paths}}
     reports.update((name, calls[name]()) for name in other)
     save("reports", reports)

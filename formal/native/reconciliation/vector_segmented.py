@@ -456,14 +456,14 @@ def _source_controls():
     errors.append(_observed(snapshot, replace(first, stack=first.stack+b"\0")))
     errors.append(_observed(render_checkpoints, {"segments": []}, [first]))
     ledger = pack("<12Q", *range(12))
-    last = replace(first, registers={**first.registers, "pc": seg.ce.RETURN}, result=seg.publication(ledger))
+    last = replace(first, registers={**first.registers, "pc": seg.RETURN}, result=seg.publication(ledger))
     seg.post(32, first, last, [ledger]*17)
     errors.append(_observed(seg.post, 31, first, last, [ledger]*17))
     errors.append(_observed(seg.post, 32, first, replace(last, result=ledger), [ledger]*17))
 
     obs = seg.Observer()
-    spans = [(seg.STACK, bytes(8)), (seg.ce.RESULT, bytes(96)), (seg.ce.CAPTURE, bytes(8)),
-             (seg.ce.HEADER, bytes(192)), (seg.BASE, bytes(8))]
+    spans = [(seg.STACK, bytes(8)), (seg.RESULT, bytes(96)), (seg.CAPTURE, bytes(8)),
+             (seg.HEADER, bytes(192)), (seg.BASE, bytes(8))]
     stopped = []
     cpu = SimpleNamespace(emu_stop=lambda: stopped.append(True))
     read_mode, write_mode = seg.uc.UC_MEM_READ, seg.uc.UC_MEM_WRITE
@@ -472,12 +472,12 @@ def _source_controls():
     obs.access(cpu, read_mode, seg.STACK+4, 4, 0, None)
     obs.end()
     counts, masks = obs.records[0]
-    obs.begin(1, spans+[(p, bytes(8)) for p in seg.ce.BASES])
-    for p in seg.ce.BASES:
+    obs.begin(1, spans+[(p, bytes(8)) for p in seg.BASES])
+    for p in seg.BASES:
         obs.access(cpu, read_mode, p, 8, 0, None)
     obs.end()
-    for mode, addr in ((read_mode, seg.STACK+1), (write_mode, seg.ce.CAPTURE), (write_mode, seg.ce.RESULT),
-                       (read_mode, seg.BASE), (read_mode, seg.ce.HEADER-1)):
+    for mode, addr in ((read_mode, seg.STACK+1), (write_mode, seg.CAPTURE), (write_mode, seg.RESULT),
+                       (read_mode, seg.BASE), (read_mode, seg.HEADER-1)):
         obs.begin(2, spans)
         obs.access(cpu, mode, addr, 8, 0, None)
         errors.append(_observed(obs.end))

@@ -1,0 +1,205 @@
+// Run each trial once, from the entry PC to the synthetic return or
+// the first assertion call. Machine bytes never come from the oracle.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::binary_io::read_exact;
+use std::binary_io::read_le;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::little_endian::store32;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::ordered_object;
+use std::json_value::string;
+use std::json::item;
+use std::sha256::hex;
+
+fn run(raw: &[u8], sites: &[u64;6], rows: &[u8], trial: usize, edit: u8) -> Option<u8> uses alloc,io {
+    let grouped = sites[4] != 0;
+    let width = if grouped { 1608usize } else { 1576usize };
+    let columns = periodic::columns(trial)?;
+    let bank = periodic::bank(if grouped { 1 } else { 0 })?;
+    // For changed call arguments, observe the callee entry before
+    // any invalid dereference. The assertion stop remains active.
+    let early = if edit == 1 { sites[1] } else if edit == 3 { sites[2] }
+        else if edit == 7 { sites[0] } else if edit == 8 { sites[5] } else { 0u64 };
+    let message = frames::trace(&raw,&sites,&columns,&bank,early)?;
+    std::binary_io::write_frame(&message)?;
+    let status = read_le(8)?;
+    let count = read_le(8)?;
+    if count == 0 || count > 6000 { return None; }
+    let events = read_exact((count as usize)*width)?;
+    let final_state = read_exact(976)?;
+    let n = read_le(8)?;
+    if n > 4194304 { return None; }
+    let writes = read_exact((n as usize)*16)?;
+    let reason = checkpoints::validate(&events,&writes,&final_state,&sites,&bank,&rows)?;
+    if status != 0 { return None; }
+    Some(reason)
+}
+
+fn report(rows: &[u8], grouped: bool) -> Option<Vec<u8>> uses alloc {
+    if rows.len() < 224 || rows.len()%224 != 0 || rows.len() > 3584 { return None; }
+    let mut groups = 0u64;
+    let mut details = writer();
+    let calls = rows.len()/224;
+    put(&mut details,b"[");
+    for i in 0usize..calls {
+        if i >= 16 || i*224+224 > rows.len() { return None; }
+        let at = i*224;
+        let lo = load64(&rows,at);
+        let hi = load64(&rows,at+8);
+        let used = load64(&rows,at+16);
+        let code = load64(&rows,at+24);
+        if lo >= hi || hi > 1000000 || used > hi-lo || used > 65535 { return None; }
+        let prefix = 256*(used/256);
+        if prefix > hi-lo || groups > 4096 { return None; }
+        let n = used/256+if hi-lo-prefix >= 256 { 1u64 } else { 0u64 };
+        groups += n;
+        if grouped {
+            let words = std::json_array::from_little_endian_words(&rows[at+32..at+128],8)?;
+            let mut fields: Vec<u8> = vec_new();
+            add_unsigned(&mut fields,b"lo",lo)?;
+            add_unsigned(&mut fields,b"hi",hi)?;
+            add_unsigned(&mut fields,b"groups",n)?;
+            add_unsigned(&mut fields,b"accepted",used)?;
+            add_unsigned(&mut fields,b"code",code)?;
+            add(&mut fields,b"ledger",&words,false)?;
+            let data = ordered_object(&fields)?;
+            if i != 0 { put(&mut details,b","); }
+            put(&mut details,&data);
+        }
+    }
+    put(&mut details,b"]");
+    let observations = finish(details)?;
+    let end = rows.len();
+    let lo = load64(&rows,end-224);
+    let used = load64(&rows,end-208);
+    let status = load64(&rows,end-200);
+    if lo > 1000000 || used > 65535 { return None; }
+    let ledger = hex(&rows[end-192..end-96]);
+    let mut out: Vec<u8> = vec_new();
+    add_unsigned(&mut out,b"calls",calls as u64)?;
+    add_unsigned(&mut out,b"accepted",lo+used)?;
+    add_unsigned(&mut out,b"code",status)?;
+    if status == 0 { add(&mut out,b"exit",b"return",true)?; }
+    else { add(&mut out,b"exit",b"assert_failed",true)?; }
+    add_unsigned(&mut out,b"stack",if grouped { 1456 } else { 880 })?;
+    add(&mut out,b"ledger",&ledger,true)?;
+    if status == 0 {
+        let result_hash = hex(&rows[end-96..end]);
+        add(&mut out,b"result",&result_hash,true)?;
+        if grouped {
+            let words = std::json_array::from_little_endian_words(&rows[end-96..end],8)?;
+            add(&mut out,b"tuple_words",&words,false)?;
+        }
+    } else {
+        add(&mut out,b"result",b"null",false)?;
+        if grouped { add(&mut out,b"tuple_words",b"null",false)?; }
+    }
+    if grouped {
+        add_unsigned(&mut out,b"groups",groups)?;
+        add_unsigned(&mut out,b"suffix_calls",calls as u64)?;
+        add(&mut out,b"observations",&observations,false)?;
+    }
+    ordered_object(&out)
+}
+
+fn edit(image: &[u8], sites: &[u64;6], code: u8) -> Option<Vec<u8>> uses alloc {
+    let source = [0usize,0,0,1,2,2,0,4,2,2,5,5];
+    let offsets = [0usize,18,25,63,975,975,267,5,277,420,1418,1510];
+    let original = [0u32,0x529fffe3,0x54001fa1,0xf90003e8,0xf9002c0c,0xf9002c0c,
+        0xa900266a,0x910023e0,0x54000b61,0xad000660,0xa900276a,0xf9002f66];
+    let changed = [0u32,0x529fffc3,0xd503201f,0xf90003e0,0xd503201f,0xf9002c1f,
+        0xa900267f,0x910043e0,0xd503201f,0xd503201f,0xd503201f,0xf9002f7f];
+    let i = code as usize;
+    if i == 0 || i >= 12 { return None; }
+    let part = source[i];
+    let word = offsets[i];
+    if part >= 6 || word > 1510 { return None; }
+    let start = sites[part];
+    if start < 0x100000000 || start >= 0x100084000 { return None; }
+    let pos = (start-0x100000000) as usize+4*word;
+    if load32(&image,pos) != original[i] { return None; }
+    let mut bytes = copy(&image)?;
+    let ok = store32(&mut bytes,pos,changed[i]);
+    if !ok { return None; }
+    Some(bytes)
+}
+
+fn controls(image: &[u8], sites: &[u64;6]) -> Option<Vec<u8>> uses alloc,io {
+    let grouped = sites[4] != 0;
+    let types = if grouped { [7u8,1,2,3,8,9,10,11] } else { [1u8,2,3,4,5,6,0,0] };
+    for i in 0usize..8usize {
+        let kind = types[i];
+        if kind != 0 {
+            let changed = edit(&image,&sites,kind)?;
+            let trial = if kind == 5 || kind == 11 { 2usize } else if kind == 6 { 0usize } else { 1usize };
+            let expected = periodic::oracle(trial)?;
+            let reason = run(&changed,&sites,&expected,trial,kind)?;
+            if reason != kind { return None; }
+        }
+    }
+    if grouped {
+        return copy(b"{\"thunk[5]\":\"closure entry ABI\",\"closure[18]\":\"wrong closure range or pointers\",\"closure[25]\":\"unexpected refusal path\",\"bridge[63]\":\"wrong descriptor pointer\",\"batch[277]\":\"suffix link or prefix\",\"batch[420]\":\"grouped ledger stores\",\"tail[1418]\":\"private ledger stores\",\"tail[1510]\":\"private ledger bytes\"}");
+    }
+    copy(b"[\"wrong closure range or pointers\",\"wrong closure control flow\",\"wrong descriptor pointer\",\"wrong ledger write trace\",\"wrong ledger bytes\",\"wrong tuple bytes\"]")
+}
+fn digest(image: &[u8], pc: u64, size: usize) -> Option<[u8;64]> uses alloc {
+    if pc < 0x100000000 || pc >= 0x100084000 || size > 6108 { return None; }
+    let at = (pc-0x100000000) as usize;
+    if at > 0x84000 || at+size > image.len() { return None; }
+    Some(hex(&image[at..at+size]))
+}
+
+pub fn execute(image: &[u8], sites: &[u64;6], changes: bool, version: &[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 || image.len() > 536870912 || version.len() == 0 || version.len() > 64 { return None; }
+    let grouped = sites[4] != 0;
+    // The complete Mach-O digest includes trailing link metadata. Only
+    // selected text ranges from the mapped prefix reach the emulator.
+    let limit = if image.len() < 0x84000 { image.len() } else { 0x84000usize };
+    if limit > image.len() { return None; }
+    let names = b"[\"success\",\"first\",\"after_full\",\"last\"]";
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..4usize {
+        let name = string(&names,item(&names,0,i))?;
+        let rows = periodic::oracle(i)?;
+        let reason = run(&image[0..limit],&sites,&rows,i,0)?;
+        if reason != 0 { return None; }
+        let checked = report(&rows,grouped)?;
+        add(&mut fields,&name,&checked,false)?;
+    }
+    let cases = ordered_object(&fields)?;
+    let mut out: Vec<u8> = vec_new();
+    let identity = hex(&image);
+    if grouped {
+        let batch = digest(&image,sites[2],1688)?;
+        let tail = digest(&image,sites[5],6108)?;
+        add(&mut out,b"kind",b"chain",true)?;
+        add(&mut out,b"image_sha256",&identity,true)?;
+        add(&mut out,b"batch_sha256",&batch,true)?;
+        add(&mut out,b"scalar_sha256",&tail,true)?;
+        add(&mut out,b"unicorn",&version,true)?;
+        add_unsigned(&mut out,b"rows",1000000)?;
+        add(&mut out,b"ledger_fields",b"[\"m\",\"sh\",\"sl\",\"ch\",\"cl\",\"wh\",\"wl\",\"p\",\"qh\",\"ql\",\"ph\",\"pl\"]",false)?;
+        add(&mut out,b"tuple_fields",b"[\"sl\",\"sh\",\"cl\",\"ch\",\"wl\",\"wh\",\"ql\",\"qh\",\"m\",\"p\",\"pl\",\"ph\"]",false)?;
+    } else {
+        let batch = digest(&image,sites[2],3956)?;
+        add(&mut out,b"batch",&batch,true)?;
+        add(&mut out,b"image",&identity,true)?;
+    }
+    add(&mut out,b"cases",&cases,false)?;
+    if changes {
+        let rejected = controls(&image[0..limit],&sites)?;
+        add(&mut out,b"rejected",&rejected,false)?;
+    } else if grouped {
+        add(&mut out,b"rejected",b"{}",false)?;
+    }
+    let result_doc = ordered_object(&out)?;
+    let pretty = std::json_text::indented(&result_doc,2)?;
+    print_bytes(b"0\n");
+    std::bytes::concat(&pretty,b"\n")
+}

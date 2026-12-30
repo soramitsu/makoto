@@ -4,6 +4,7 @@ Observe the thunk that makes the measured call and the assertion path.
 The private prefix ends before shared panic state. The extension models
 one relaxed increment. Each pc is an offset in the primary linked image.
 """
+from functools import lru_cache
 import json
 import struct
 
@@ -357,6 +358,156 @@ def handler_report(data, ops, entry, mutations=False, *, stack=False):
                 failures.append(None)
         results.append(failures)
     return json.loads(run_checker(HANDLER, ["report"], [data, trace, encoded(results)]))
+
+
+RELOCATION = "reconciliation/relocation"
+
+
+@lru_cache(maxsize=1)
+def counter_plan():
+    return json.loads(run_checker(RELOCATION, ["plan"], []))
+
+
+def counter_instructions(data):
+    return [instruction(data, pc) for pc in counter_plan()["pcs"]]
+
+
+def shared_read(s, op, address, source, *, atomic=False):
+    """Supply a single 64-bit read, checking the full event at the boundary."""
+    check(op.inputs.keys() <= s.regs.keys() and set(op.changes) == {"pc", "x9"},
+          "shared transfer register set")
+    env = [(v, s.regs[key]) for key, v in op.inputs.items()]
+    ev = lambda x: mem.evaluate(x, env)
+    check([(item.write, item.size) for item in op.memory] ==
+          ([(False, 8), (True, 8)] if atomic else [(False, 8)]), "shared event shape")
+    for item in op.memory:
+        equal(ev(item.address), BASE+address, "shared address")
+    env.append((op.memory[0].value, source))
+    if atomic:
+        equal(ev(op.memory[1].value), source+1, "atomic increment")
+    s.regs["x9"] = ev(op.changes["x9"])
+    equal(s.regs["x9"], source, "shared result")
+    return ev(op.changes["pc"])
+
+
+def counter_continuation(entry, ops):
+    """Follow both possible edges with arbitrary old value and resolver."""
+    plan = counter_plan()
+    pcs, boundary = plan["pcs"], plan["boundaries"]
+    bottom = -boundary["panic_frame"]
+    check([o.ins.address-BASE for o in ops] == pcs, "counter pc sequence")
+    old, resolver = z.BitVecs("event_old tlv_bootstrap", 64)
+    s = entry.fork(z.BoolVal(True))
+    dst = shared_read(s, ops[0], plan["counter"], old, atomic=True)
+    equal(dst, BASE+pcs[1], "atomic next")
+    high = z.UGE(old, const(1 << 63))
+    dst = step(s, ops[1], bottom)
+    choice = z.If(high, const(BASE+pcs[9]), const(BASE+pcs[2]))
+    solver = z.SolverFor("QF_BV")
+    solver.set(timeout=10000)
+    solver.add(dst != choice)
+    check(solver.check() == z.unsat, "counter dispatch")
+    for n in plan["old"]:
+        equal(z.substitute(dst, (old, const(n))),
+                 BASE+(pcs[9] if n >> 63 else pcs[2]), "old counter boundary")
+
+    for stop, arm in ((False, ops[2:9]), (True, ops[9:])):
+        t = s.fork(high if stop else z.Not(high))
+        events = []
+        for op in arm:
+            pc = op.ins.address-BASE
+            if pc == pcs[7]:
+                dest = shared_read(t, op, plan["resolver"], resolver)
+            else:
+                for item in op.memory:
+                    env = [(v, t.regs[k]) for k, v in op.inputs.items()]
+                    at = mem.offset(mem.evaluate(item.address, env), STACK)
+                    events.append((item.write, at, item.size))
+                dest = step(t, op, bottom)
+            if op is not arm[-1]:
+                equal(dest, BASE+pc+4, "counter fallthrough")
+        equal(t.regs["sp"], STACK+bottom, "counter SP")
+        equal(t.regs["x18"], mem.SAVED["x18"], "platform register")
+        equal(t.regs["x30"], arm[-1].ins.address+4, "counter LR")
+        offsets = plan["slots"] if stop else []
+        check(events == [(True, at, 8) for at in offsets], "counter stack stores")
+        if stop:
+            equal(dest, BASE+boundary["high"], "diagnostic call")
+            equal(t.regs["x1"], BASE+plan["constant"], "diagnostic constant")
+            pointers = [(STACK if n < 0 else BASE) + n for n in plan["diagnostic"]]
+            for at, value in zip(offsets, pointers, strict=True):
+                equal(t.read(at, 8), value, "diagnostic pointer")
+        else:
+            equal(dest, resolver, "TLV call")
+            for reg, value in dict(x0=BASE+plan["resolver"], x8=STACK-368, x19=1, x23=0).items():
+                equal(t.regs[reg], value, "TLV argument")
+    return dst != choice
+
+
+LAYOUT = "reconciliation/object_layout"
+
+
+def memory_operands(code):
+    return [[owner, pc, access.write, access.size]
+            for owner, body in code.items()
+            for pc, op in enumerate(cross.decode(body, BASE + cross.REGIONS[owner][0]))
+            for access in op.memory]
+
+
+def address_checks(*inputs):
+    """Solve the native layout queries over mathematical integers."""
+    request = encoded([[BASE, mem.FRAME, mem.STRIDE], *inputs])
+    declarations, assumptions, queries = json.loads(run_checker(LAYOUT, ["queries"], [request]))
+    solver = z.Solver()
+    solver.set(timeout=30000)
+    solver.add(*z.parse_smt2_string(declarations + assumptions))
+    results = []
+    for query in queries:
+        solver.push()
+        solver.add(*z.parse_smt2_string(declarations + query))
+        results.append(str(solver.check()))
+        solver.pop()
+    return json.loads(run_checker(LAYOUT, ["report"], [request, encoded(results)]))
+
+
+def audit_layout(safety, image):
+    digest, code = cross.image(image)
+    return address_checks(safety, digest, memory_operands(code))
+
+
+class Reader:
+    """Expose the runtime, decoder, solver and Sail observations to the controls."""
+
+    def observe(self, command, *args):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        if command == "layout":
+            return json.loads(run_checker(LAYOUT, ["layout"], [encoded(args)]))
+        if command == "footprints":
+            return json.loads(run_checker(LAYOUT, ["ranges"], [encoded(args[0])]))
+        if command == "addresses":
+            return address_checks(*args)["separated_pairs"]
+        if command == "sail":
+            with TemporaryDirectory() as folder:
+                path = Path(folder) / "instrs64.sail"
+                path.write_text(args[0])
+                return cross.compare_sail(path, {})
+        if command == "extract":
+            return cross.sail_query("extract", dict(clause=args[:-1], word=args[-1],
+                                                    spellings=cross.spellings()))
+        raw = struct.pack("<I", int(args[0], 16))
+        if command == "inventory":
+            report = dict(image_sha256="test", batch=dict(accesses=args[1]), caller=dict(accesses=[]))
+            data = encoded([report, "test", memory_operands({"batch": raw})])
+            return json.loads(run_checker(LAYOUT, ["inventory"], [data]))
+        op, = cross.decode(raw, 0x1000)
+        if command == "ext":
+            parts = dict(zip(("Q", "imm4", "Rd", "Rn", "Rm"), args[1:], strict=True))
+            return cross.compare_ext(op, parts)
+        if command == "load":
+            state = mem.State(dict(x0=STACK + args[1], sp=STACK), {}, ())
+            return step(state, op, args[2])
+        raise ValueError("unknown architecture request")
 
 
 if __name__ == "__main__":

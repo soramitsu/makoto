@@ -38,10 +38,11 @@ def specifications(name):
     """Read the exact text passed to the console contract proofs."""
     here = Path(__file__).resolve().parent
     parent = here / "fixtures" if name in ("octet", "pair", "workspace", "escape") else here.parents[2] / "examples"
-    files = sorted((parent / name / "src").glob("*.spec.mkt"))
-    if not files or any(p.is_symlink() or not p.is_file() for p in files):
-        raise ValueError(f"missing or invalid specification files for {name}")
-    return {"src/" + p.name: p.read_bytes() for p in files}
+    try:
+        request = run_checker("windows/core_links", ["request", name], [], trailing=[parent / name])
+    except ValueError as exc:
+        raise ValueError(f"missing or invalid specification files for {name}") from exc
+    return {path: bytes.fromhex(data) for path, data in json.loads(request)["files"]}
 
 
 PROJECTION = "windows/projection"

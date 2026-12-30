@@ -1,0 +1,98 @@
+// Read Capstone's typed details independently of the Sail selector.
+// Keep modifiers even when an ordinary textual disassembly hides them.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+
+fn operand(out: &mut Writer, doc: &[u8], pos: usize, lsl: u64) -> Option<()> uses alloc {
+    let cells = array_offsets(&doc,pos)?;
+    if cells.len() != 7 || unsigned(&doc,cells[1])? != 0 { return None; }
+    let kind = unsigned(&doc,cells[2])?;
+    let shift = unsigned(&doc,cells[3])?;
+    if (shift == 0 && kind != 0) || (shift != 0 && kind != lsl) { return None; }
+    let count = unsigned(&doc,cells[4])?;
+    let bits = unsigned(&doc,cells[5])?;
+    let lane = std::json_value::signed(&doc,cells[6])?;
+    let value = cells[0];
+    if value >= doc.len() || (bits == 0) != (count == 0) { return None; }
+    if doc[value] == 34 && count != 0 {
+        if shift != 0 { return None; }
+        put(&mut out,b"[\"vec\",");
+        put_json(&mut out,&doc,value)?;
+        for i in 4usize..7usize {
+            if i >= cells.len() { return None; }
+            put(&mut out,b",");
+            put_json(&mut out,&doc,cells[i])?;
+        }
+        put(&mut out,b"]");
+        return Some(());
+    }
+    if count != 0 || lane != -1 { return None; }
+    if doc[value] == 34 {
+        if shift != 0 { return None; }
+        let ok = put_json(&mut out,&doc,value);
+        return ok;
+    }
+    if doc[value] == 91 {
+        let address = array_offsets(&doc,value)?;
+        if address.len() != 3 { return None; }
+        put(&mut out,b"[\"mem\"");
+        for i in 0usize..3usize {
+            if i >= address.len() { return None; }
+            put(&mut out,b",");
+            put_json(&mut out,&doc,address[i])?;
+        }
+    } else {
+        put(&mut out,b"[\"imm\",");
+        put_json(&mut out,&doc,value)?;
+    }
+    put(&mut out,b",");
+    number(&mut out,shift);
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn instruction(doc: &[u8], pos: usize, pc: u64, word: u32, lsl: u64) -> Option<Vec<u8>> {
+    let row = array_offsets(&doc,pos)?;
+    if row.len() != 9 || lsl == 0 || unsigned(&doc,row[0])? != pc ||
+        unsigned(&doc,row[1])? != word as u64 { return None; }
+    let args = array_offsets(&doc,row[3])?;
+    let flags = boolean(&doc,row[4])?;
+    let cc = unsigned(&doc,row[5])?;
+    let wb = boolean(&doc,row[6])?;
+    let post = boolean(&doc,row[7])?;
+    let op = row[2];
+    let delta = row[8];
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&doc,op)?;
+    put(&mut out,b",[");
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        operand(&mut out,&doc,args[i],lsl)?;
+    }
+    // LD1R omits the increment operand. Read the exact change of the
+    // base register computed by the independent Z3 interpreter.
+    if is_value(&doc,op,b"\"ld1r\"") {
+        if !wb || !post || args.len() != 2 { return None; }
+        let increment = unsigned(&doc,delta)?;
+        put(&mut out,b",[\"imm\",");
+        number(&mut out,increment);
+        put(&mut out,b",0]");
+    } else if !is_value(&doc,delta,b"null") { return None; }
+    let mode = (if flags { 1u64 } else { 0u64 }) | (if wb { 2u64 } else { 0u64 }) | (if post { 4u64 } else { 0u64 });
+    put(&mut out,b"],");
+    number(&mut out,mode);
+    put(&mut out,b",");
+    number(&mut out,cc);
+    put(&mut out,b"]");
+    finish(out)
+}

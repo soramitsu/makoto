@@ -64,7 +64,7 @@ def verify_source_locations(archive, old_base, new_base):
     """Check the independently pinned source lines underlying relocate()."""
     check(digest(archive) == OLD, "different archived C model")
     for rev, raw in (("old", old_base), ("new", new_base)):
-        check(digest(raw) == census.branch_project.PINS[rev][0], "wrong "+rev+" base source")
+        check(digest(raw) == census.branch_pins(rev)[0], "wrong "+rev+" base source")
     left, right = old_base.splitlines(), new_base.splitlines()
     idx = census.index(archive)
     counts = Counter()

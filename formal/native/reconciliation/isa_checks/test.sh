@@ -74,7 +74,7 @@ for edit in 'del(.[1])' '.[4][0]="unsat"' '.[0][0]="unknown"' '.[6][1]="sat"' '.
 done
 
 gzip -dc "$here/fixtures/bodies.gz" >combined
-head -c 3956 combined >batch
+head -c 3956 combined >"batch"
 tail -c 1432 combined | head -c 308 >adapter
 tail -c 1124 combined >closure
 "$bin" access-edits batch adapter closure >changes.json

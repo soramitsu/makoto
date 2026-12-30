@@ -88,9 +88,21 @@ def observe(api, binary, source, denied):
         return result.returncode, stdout, stderr
 
 
+def transcript(run):
+    status, out, err = run
+    return encoded([status, out.hex(), err.hex()])
+
+
+def verify_probe(mode, message, *inputs):
+    try:
+        require(run_checker("windows/comparison", [mode], inputs) == b"ok", message)
+    except ValueError as exc:
+        raise ValueError(message) from exc
+
+
 def check_native(arch, directory):
     api = kernel32(arch)
-    builds = set()
+    builds = []
     images = {}
     for name, count in refine.FIXTURES.items():
         binary = directory / f"{name}.exe"
@@ -99,19 +111,17 @@ def check_native(arch, directory):
         raw = (directory / f"{name}.ofuda").read_bytes()
         verdict = json.loads((directory / f"{name}.json").read_bytes())
         _, build = receipt.bind(name, count, arch, image, raw, verdict)
-        builds.add(build)
+        builds.append(build)
         images[name] = binary, image
-    if len(builds) != 1:
-        raise ValueError("mixed Windows producer builds")
+    verify_probe("builds", "mixed Windows producer builds", encoded(builds))
 
     scenarios = list(native_cases())
     for name, source, denied, expected in scenarios:
         binary, image = images[name]
-        if binary.read_bytes() != image:
-            raise ValueError(f"{name}: changed executable")
+        verify_probe("source", f"{name}: changed executable", binary.read_bytes(), image)
         actual = observe(api, binary, source, denied)
-        if actual != expected:
-            raise ValueError(f"{name} stdin={source} denied={denied}: {actual!r}, expected {expected!r}")
+        verify_probe("source", f"{name} stdin={source} denied={denied}: {actual!r}, expected {expected!r}",
+                     transcript(actual), transcript(expected))
     print(f"{arch}: {len(scenarios)} native Windows I/O cases matched across {len(images)} linked executables")
 
 

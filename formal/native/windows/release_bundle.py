@@ -5,6 +5,7 @@ The producer has already run Kamotsu verify twice. A manifest signature
 authenticates the producing workflow, never a specification reviewer's key.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -35,56 +36,77 @@ def require(condition, what):
 
 
 def export(destination, package, generation, verdict, *, review=None, provider=None):
-    """Include each witness so a verifier can replay the downloaded generation."""
-    name = package.name
+    """Publish one canonical ZIP without overwriting an earlier release."""
     destination.mkdir(parents=True, exist_ok=True)
-    entries = {f.relative_to(generation).as_posix(): f.read_bytes()
-               for f in generation.rglob("*") if f.is_file()}
-    entries["Kamotsu.lock"] = (package / "Kamotsu.lock").read_bytes()
-    entries["verify.json"] = json.dumps(verdict, sort_keys=True).encode()
-    if review is not None:
-        subject, signatures = review
-        entries["subject.json"] = subject
-        for signature in signatures.glob("*.sig"):
-            entries["reviews/" + signature.name] = signature.read_bytes()
-    if provider is not None:
-        entries["provider.lock"] = provider
-    with zipfile.ZipFile(destination / (name + ".zip"), "x") as archive:
-        for filename, data in sorted(entries.items()):
-            archive.writestr(zipfile.ZipInfo(filename), data, compress_type=zipfile.ZIP_DEFLATED)
+    target = destination / (package.name + ".zip")
+    subject, signatures = review if review is not None else (b"", None)
+    request = receipt.encoded(dict(package=package.as_posix(), generation=generation.as_posix(),
+                                   destination=target.as_posix(), provider=provider is not None,
+                                   signatures=signatures.as_posix() if signatures is not None else "",
+                                   unix=sys.platform != "win32"))
+    # Preserve the existing verifier record, including its JSON whitespace.
+    record = json.dumps(verdict, sort_keys=True).encode()
+    if receipt.run_checker("windows/bundle_zip", [], [request, record, subject, provider or b""]) != b"ok":
+        raise ValueError(f"Windows archive production failed for {package.name}")
+
+
+def checked_members(archive):
+    """Require native decoding and the independent ZIP reader to agree in order."""
+    stream = archive.fp
+    position = stream.tell()
+    try:
+        stream.seek(0)
+        raw = stream.read()
+    finally:
+        stream.seek(position)
+    manifest = json.loads(receipt.run_checker("windows/bundle_reader", [], [raw]))
+    members = {}
+    for item, (name, length, pin) in zip(archive.infolist(), manifest, strict=True):
+        # Read by central directory index. Looking up by name would hide a
+        # repeated entry. The native reader independently checks both headers.
+        data = archive.read(item)
+        require(item.filename == name and name not in members and len(data) == length and
+                hashlib.sha256(data).hexdigest() == pin, "mismatched or duplicated Windows ZIP member")
+        members[name] = data
+    return members
+
+
+def verified_release(archive, arch, name):
+    members = checked_members(archive)
+    fixture = approval.fixture(name in PROVIDER)
+    request = receipt.encoded(dict(name=name, arch=arch, fixture=fixture, files=list(members)))
+    count = int(receipt.run_checker(approval.CHECKER, ["bundle"], [request, *members.values()]))
+    policy = REVIEWS / "policies" / (approval.policy_name(name) + ".toml")
+    signature = fixture["approvals"][name]["signature"]
+    approval.check_signatures(members["subject.json"], policy.read_text(encoding="utf-8"),
+                              {fixture["reviewer"]: signature}, operator=False)
+    return count, members
 
 
 def check_release(archive, arch, name):
-    # Read each ZIP member by index. A filename lookup alone would hide
-    # repeated entries before the checker sees the complete inventory.
-    fixture = approval.fixture(name in PROVIDER)
-    members = archive.infolist()
-    request = receipt.encoded(dict(name=name, arch=arch, fixture=fixture,
-                                   files=[item.filename for item in members]))
-    count = int(receipt.run_checker(approval.CHECKER, ["bundle"],
-                                    [request, *(archive.read(item) for item in members)]))
-    policy = REVIEWS / "policies" / (approval.policy_name(name) + ".toml")
-    signature = fixture["approvals"][name]["signature"]
-    approval.check_signatures(archive.read("subject.json"), policy.read_text(encoding="utf-8"),
-                              {fixture["reviewer"]: signature}, operator=False)
-    return count
+    return verified_release(archive, arch, name)[0]
 
 
 def check_group(directory, arch, group, *, signed, operator=False):
     request = receipt.encoded(dict(group=group, signed=signed, operator=operator))
     names = json.loads(receipt.run_checker(approval.CHECKER, ["inventory"], [request],
                                            trailing=[directory.as_posix()]))
-    records = {}
+    records, releases = {}, {}
     inputs = approval.operator_inputs() if operator else None
     provider = None
     for name in names:
         with zipfile.ZipFile(directory / (name + ".zip")) as archive:
-            count = check_release(archive, arch, name)
+            count, members = verified_release(archive, arch, name)
+            releases[name] = members["subject.json"], members[name + ".ofuda"]
             if operator:
-                records[name] = approval.record(name, archive.read("subject.json"), inputs)
+                records[name] = approval.record(name, members["subject.json"], inputs)
             if group == "provider":
-                lock = archive.read("provider.lock")
-                require(provider is None or lock == provider, "different provider for TLS and crypto")
+                lock = members["provider.lock"]
+                if provider is not None:
+                    try:
+                        receipt.run_checker("windows/comparison", ["source"], [provider, lock])
+                    except ValueError as error:
+                        raise ValueError("different provider for TLS and crypto") from error
                 provider = lock
             print(f"{arch} {group} {name} checked {count} witnesses")
     if provider:
@@ -98,16 +120,18 @@ def check_group(directory, arch, group, *, signed, operator=False):
         receipt.run_checker(approval.CHECKER, ["marker"],
                             [(directory / approval.MARKER).read_bytes(), receipt.encoded(records)])
         print(f"{arch} {group} verified {len(records)} independent operator approvals")
+    return releases
 
 
 def source_claims(name, archive, inputs):
     """Pass the reviewed bytes and, for console releases, the independent machine inputs."""
-    raw = archive.read(name + ".ofuda")
-    files = [raw, archive.read("subject.json")]
+    members = checked_members(archive)
+    raw = members[name + ".ofuda"]
+    files = [raw, members["subject.json"]]
     if name in CONSOLE:
         kind = "console"
         receipt.check_seals(name, approval.parse(raw))
-        files.extend((archive.read(name + ".exe"), (inputs / (name + ".exe")).read_bytes(),
+        files.extend((members[name + ".exe"], (inputs / (name + ".exe")).read_bytes(),
                       (inputs / (name + ".ofuda")).read_bytes()))
     else:
         kind = "provider" if name in PROVIDER else "service"
@@ -137,13 +161,10 @@ def review_packet(args):
     """Supply the packet checker only subjects from verified fixture archives."""
     subjects, payloads = {}, []
     for group, directory in (("reviewed", args.reviewed), ("provider", args.provider)):
-        check_group(directory, args.arch, group, signed=False)
+        checked = check_group(directory, args.arch, group, signed=False)
         for name in sorted(GROUPS[group]):
-            with zipfile.ZipFile(directory / (name + ".zip")) as archive:
-                raw = archive.read(name + ".ofuda")
-                check_release(archive, args.arch, name)
-                subjects[name] = archive.read("subject.json")
-                payloads.extend((subjects[name], raw))
+            subjects[name], raw = checked[name]
+            payloads.extend((subjects[name], raw))
     request = receipt.encoded(dict(root=Path(__file__).resolve().parents[3].as_posix(),
                                    archives={k: i for i, k in enumerate(subjects)},
                                    directory=(args.export or args.check).as_posix(),

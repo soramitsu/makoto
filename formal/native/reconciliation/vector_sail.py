@@ -175,7 +175,7 @@ def refusal(machine, data, old):
     amounts. Only the first group and selector sample are needed. Put the
     relocated __DATA at the start of the writable block at 5 GiB.
     """
-    ce, caller = vector_segments.ce, vector_segments.caller
+    ce, caller = vector_segments, vector_segments.caller
     base = (5 << 30)-0x60000
     slot, counter = base+0x60c00, base+0x60cd0
     sp, ledger = vector_segments.SP, vector_segments.LEDGER

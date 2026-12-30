@@ -1,0 +1,94 @@
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json::field;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+// Encode (body, instruction index, width, direction) injectively within
+// the three linked bodies. Sorting keeps duplicate transfers visible.
+fn key(owner: &[u8], pc: u64, width: u64, write: bool) -> Option<u64> {
+    if width == 0 || width > 255 { return None; }
+    let word = if equal(&owner,b"batch") && pc < 989 { pc }
+        else if equal(&owner,b"adapter") && pc < 77 { pc+989 }
+        else if equal(&owner,b"closure") && pc < 281 { pc+1066 }
+        else { return None; };
+    if word >= 1347 { return None; }
+    Some(word*512 + width*2 + if write { 1u64 } else { 0u64 })
+}
+
+fn collect(out: &mut Vec<u64>, doc: &[u8], pos: usize, source: u8) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    if rows.len() > 2694 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        let id = if source == 0 {
+            if row.len() != 4 { return None; }
+            let kind = string(&doc,row[1])?;
+            key(b"batch",unsigned(&doc,row[0])?,unsigned(&doc,row[3])?,equal(&kind,b"store"))?
+        } else {
+            if row.len() < 4 { return None; }
+            let owner = string(&doc,row[0])?;
+            let pc = unsigned(&doc,row[1])?;
+            if source == 1 {
+                if row.len() != 6 || equal(&owner,b"batch") { return None; }
+                key(&owner,pc,unsigned(&doc,row[4])?,boolean(&doc,row[5])?)?
+            } else {
+                if row.len() != 4 { return None; }
+                key(&owner,pc,unsigned(&doc,row[3])?,boolean(&doc,row[2])?)?
+            }
+        };
+        let ok = vec_try_reserve(&mut out,1);
+        if !ok { return None; }
+        vec_push(&mut out,id);
+    }
+    Some(())
+}
+
+fn inventory(doc: &[u8], report: usize, sites: usize) -> Option<Vec<u8>> uses alloc {
+    let mut expected: Vec<u64> = vec_new();
+    let mut actual: Vec<u64> = vec_new();
+    collect(&mut expected,&doc,sites,2)?;
+    collect(&mut actual,&doc,field(&doc,field(&doc,report,b"batch"),b"accesses"),0)?;
+    collect(&mut actual,&doc,field(&doc,field(&doc,report,b"caller"),b"accesses"),1)?;
+    if expected.len() != actual.len() || expected.len() > 2694 { return None; }
+    std::statistics::sort_u64(&mut expected);
+    std::statistics::sort_u64(&mut actual);
+    let mut stores = 0u64;
+    let mut words = 0u64;
+    for i in 0usize..expected.len() {
+        if i >= actual.len() || i >= expected.len() || expected[i] != actual[i] { return None; }
+        if stores > 2694 || words > 2694 { return None; }
+        if expected[i] % 2 == 1 { stores += 1; }
+        if i == 0 || expected[i]/512 != expected[i-1]/512 { words += 1; }
+    }
+    let total = expected.len() as u64;
+    if stores > total { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"words\":");
+    number(&mut out,words);
+    put(&mut out,b",\"loads\":");
+    number(&mut out,total-stores);
+    put(&mut out,b",\"stores\":");
+    number(&mut out,stores);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+pub fn compare(doc: &[u8], report: usize, digest: usize, sites: usize) -> Option<Vec<u8>> {
+    let identity = string(&doc,digest)?;
+    let recorded = string(&doc,field(&doc,report,b"image_sha256"))?;
+    if !equal(&identity,&recorded) {
+        eprint_bytes(b"different access image\n");
+        return None;
+    }
+    match inventory(&doc,report,sites) {
+        Some(raw) => { if raw.len() == 0 { return None; } Some(raw) },
+        None => { eprint_bytes(b"missing or changed memory operand\n"); None },
+    }
+}

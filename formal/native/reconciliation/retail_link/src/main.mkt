@@ -1,3 +1,8 @@
+mod chain_links;
+mod chain_constants;
+mod chains;
+mod checkpoints;
+mod periodic;
 mod state;
 mod frames;
 mod runs;
@@ -8,6 +13,87 @@ use std::bytes::equal;
 
 fn run() -> Option<()> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
+    if equal(&mode,b"columns") || equal(&mode,b"oracle") || equal(&mode,b"bank") {
+        let case = std::decimal::argument(2,3)? as usize;
+        if equal(&mode,b"columns") { let reply = periodic::columns(case)?; print_bytes(&reply); }
+        else if equal(&mode,b"oracle") { let reply = periodic::oracle(case)?; print_bytes(&reply); }
+        else {
+            if case > 1 { return None; }
+            let reply = periodic::bank(case)?; print_bytes(&reply);
+        }
+        return Some(());
+    }
+    if equal(&mode,b"fixture-verify") {
+        let raw = read_argument(2,10000000)?;
+        let trial = std::decimal::argument(3,3)? as usize;
+        let grouped = std::decimal::argument(4,1)? == 1;
+        let rows = periodic::oracle(trial)?;
+        let bank = periodic::bank(if grouped { 1 } else { 0 })?;
+        let sites = [0x100003080u64,0x10001098c,0x1000449d0,0x100046a78,
+            if grouped { 0x100003628u64 } else { 0u64 },if grouped { 0x100045068u64 } else { 0u64 }];
+        let count = load64(&raw,8) as usize;
+        if count > 6000 || load64(&raw,0) != 0 { return None; }
+        let width = if grouped { 1608usize } else { 1576usize };
+        let end = 16+width*count;
+        if end+984 > raw.len() || load64(&raw,end+976) != ((raw.len()-end-984)/16) as u64 { return None; }
+        let observed = checkpoints::validate(&raw[16..end],&raw[end+984..raw.len()],&raw[end..end+976],
+            &sites,&bank,&rows)?;
+        if observed != 0 { return None; }
+        print_bytes(b"ok\n");
+        return Some(());
+    }
+    if equal(&mode,b"fixture-chain") {
+        let raw = read_argument(2,0x84000)?;
+        let digest = std::sha256::hex(&raw);
+        let grouped = equal(&digest,b"e199918bc4159be5f8d0b8fbc17bed0a7b355db958de05635e8cc1a036fefb18");
+        if !grouped && !equal(&digest,b"b8db350fbdd18f2e584a2f37d174c86227599d1af68a5cb0adc45049b9c01604") { return None; }
+        let sites = [0x100003080u64,0x10001098c,0x1000449d0,0x100046a78,
+            if grouped { 0x100003628u64 } else { 0u64 },if grouped { 0x100045068u64 } else { 0u64 }];
+        let changes = std::decimal::argument(3,1)? == 1;
+        let version = path_argument(4)?;
+        let report = chains::execute(&raw,&sites,changes,&version)?;
+        print_bytes(&report);
+        return Some(());
+    }
+    if equal(&mode,b"chain-snapshot") {
+        let file = path_argument(2)?;
+        let raw = chain_links::snapshot(&file)?;
+        print_bytes(&raw);
+        return Some(());
+    }
+    if equal(&mode,b"chain-pin") {
+        let name = path_argument(2)?;
+        let entry = chain_links::pin(&name)?;
+        print_bytes(&entry);
+        return Some(());
+    }
+    if equal(&mode,b"chain-execute") {
+        let raw = read_argument(2,536870912)?;
+        let packet = read_argument(3,4194304)?;
+        let selected = read_argument(4,65536)?;
+        let name = path_argument(5)?;
+        let changes = std::decimal::argument(6,1)? == 1;
+        let version = path_argument(7)?;
+        let sites = chain_links::bind(&raw,&packet,&selected,&name)?;
+        let report = chains::execute(&raw,&sites,changes,&version)?;
+        print_bytes(&report);
+        return Some(());
+    }
+    if equal(&mode,b"chain-summary") {
+        let a = read_argument(2,65536)?;
+        let b = read_argument(3,65536)?;
+        let version = path_argument(4)?;
+        let summary = chain_links::summary(&a,&b,&version)?;
+        print_bytes(&summary);
+        return Some(());
+    }
+    if equal(&mode,b"chain-constants") {
+        let raw = read_argument(2,0x84000)?;
+        let index = read_argument(3,4194304)?;
+        chain_constants::check(&raw,&index)?;
+        print_bytes(b"ok\n");
+        return Some(());
+    }
     if equal(&mode,b"snapshot") {
         let file = path_argument(2)?;
         match std::file_snapshot::read(&file,0x84000) {

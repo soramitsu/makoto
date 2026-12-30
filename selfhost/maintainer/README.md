@@ -80,6 +80,14 @@ every emitted admission or rejection check with the source in order.
 This exercises translation only. Keep the sanitizer tests above and
 the separate source proof replays.
 
+## Compare source goal identities
+
+The [archive reader](archive-goals/README.md) calculates the ordered goal
+hashes of a reference statement archive in Makoto. Supply pairs of archive
+and expected report paths to `archive-goals/test.sh` to check a corpus
+with one locked build. Keep an independent export and expected reports
+when testing a new implementation.
+
 ## Prepare the 76 exports
 
 If you already have a directory of unmodified Git exports at the exact

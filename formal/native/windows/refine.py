@@ -547,7 +547,142 @@ def reader(argv):
             reader_archive(Path(tmp), args.arch, image, raw, entry, origin, output=args.output)
 
 
+# Makoto supplies ordered batches of source modules and expected Lean
+# declarations. Only this host invokes the pinned process tools.
+SCHEDULES = "windows/write_sources"
+
+
+def schedule(mode, **fields):
+    data = json.dumps(dict(mode=mode, **fields), separators=(",", ":")).encode()
+    return json.loads(run_checker(SCHEDULES, [], [data]))
+
+
+def schedule_controls(arch, inputs, graphs):
+    run_checker("windows/comparison", ["graphs"], [encoded(graphs)])
+    proposals = {n: parsed_image(arch, receipt.parse_image(inputs[n], arch)) for n in ("octet", "pair")}
+    requests = schedule("requests", arch=arch, parsed=proposals, graphs=graphs)
+    sources = {}
+    for name, request in requests.items():
+        if "kind" in request:
+            template = (HERE / "comparison" / (request["kind"] + ".lean.in")).read_bytes()
+            source = template if request["kind"] == "Octet" else run_checker(
+                "windows/comparison", ["render"], [encoded(request), template])
+            sources[name] = source.decode()
+        else:
+            source = run_checker("windows/pair_sources", [], [encoded(request)])
+            sources[name] = source.decode() if request["task"] == "coverage" else json.loads(source)
+    return schedule("waves", sources=sources)
+
+
+def compile_enumerator(directory, plan, main):
+    env = dict(os.environ, LEAN_PATH=str(directory))
+    files = []
+    entry = plan["generator"]
+    for name in (*plan["model"], entry):
+        text = main if name == entry else module_path(name).read_text(encoding="utf-8")
+        write_module(directory, name, text)
+        files.append(f"{name}.c")
+        subprocess.run(["lean", "-j", "2", "-c", files[-1], "-o", f"{name}.olean", f"{name}.lean"],
+                       cwd=directory, env=env, check=True)
+        if name not in (entry, "WriteGenerator", "DiagnosticGenerator"):
+            subprocess.run(["leanchecker", name], cwd=directory, env=env, check=True)
+    return compile_c_tool(directory, env, files, "writer")
+
+
+def schedule_replay(args, kind, directory):
+    raw = args.report.read_bytes()
+    report = json.loads(raw)
+    writers = kind == "writes"
+    plan = schedule("plan", kind=kind)
+    check_model(report)
+    inputs = {}
+    for name in plan["inputs"]:
+        binary = (args.inputs / f"{name}.exe").read_bytes()
+        check_image(report, args.arch, name, binary, writer=writers)
+        receipt.parse_image(binary, args.arch)
+        inputs[name] = binary
+    parent = report["entries"]
+    programs = receipt.core_programs(args.report.parent, parent, writers=writers)
+    prepared = schedule("prepare", arch=args.arch, kind=kind, entries=parent,
+                        images={n: data.hex() for n, data in inputs.items()})
+    prepare_toolchain(directory)
+    tool = compile_enumerator(directory, plan, prepared["main"])
+
+    def compile_job(job):
+        module, source, expected = job
+        if source is None:
+            source = module_path(module).read_text(encoding="utf-8")
+        log = compile_module(directory, module, source)
+        if isinstance(expected, dict):
+            receipt.check_proof_log(expected["stage"], expected["name"], log)
+        elif log or expected:
+            check_dependencies(module, log, *expected)
+
+    entries, graphs = {}, {}
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        def replay(waves):
+            for wave in waves:
+                list(pool.map(compile_job, wave))
+
+        for name in plan["before"]:
+            compile_job((name, None, []))
+        for case, table in prepared["tables"].items():
+            lines = subprocess.check_output([tool, case, *plan["argv"]], cwd=directory, encoding="utf-8")
+            frames, links = schedule("parse", lines=lines.splitlines())
+            checked = schedule("table", **table, frames=frames, links=links)
+            entry = checked["entry"]
+            print(f"{args.arch} {case}: {entry['frames']} frames, {entry['responses']} responses", flush=True)
+            replay(checked["waves"])
+            entries[case] = entry
+            if not writers:
+                graphs[case] = frames, links
+            print(f"{args.arch} {case} replayed in kernel", flush=True)
+        if writers:
+            for name in plan["after"]:
+                compile_job((name, None, []))
+            for job in prepared["outputs"]:
+                compile_job(job)
+            replay([prepared["mixed"]])
+        else:
+            replay(schedule_controls(args.arch, inputs, graphs))
+    core = receipt.core_plan(writers)
+    releases = {name: receipt.proof_source("release", name, receipt.read_core(args.report.parent, parent, name))
+                for name in core["release"]}
+    for job in schedule("proofs", kind=kind, core=core, programs=programs, releases=releases):
+        compile_job(job)
+    contract_controls(directory, args.report.parent, parent, writers=writers)
+    request = dict(mode="report", kind=kind, arch=args.arch, entries=entries, core=core,
+                   directory=directory.as_posix())
+    return run_checker(SCHEDULES, [], [json.dumps(request, separators=(",", ":")).encode(), raw])
+
+
+def run_schedules(args, kind):
+    with tempfile.TemporaryDirectory(prefix="windows-writers-") as tmp:
+        directory = Path(tmp)
+        results = schedule_replay(args, kind, directory)
+        args.output.mkdir(parents=True)
+        shutil.copyfile(directory / "lean-toolchain", args.output / "lean-toolchain")
+        for path in directory.glob("*.lean"):
+            shutil.copyfile(path, args.output / path.name)
+        (args.output / "results.json").write_bytes(results)
+
+
+def schedules(kind, argv):
+    parser = argparse.ArgumentParser(description="Check linked Windows write schedules against Lean.")
+    parser.add_argument("arch", choices=receipt.MACHINES)
+    parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--jobs", type=int, default=2)
+    args = parser.parse_args(argv)
+    if args.jobs < 1 or args.output.exists():
+        parser.error("use a positive --jobs and a new output directory")
+    run_schedules(args, kind)
+
+
 def main():
+    if sys.argv[1:2] in (["writes"], ["diagnostics"]):
+        return schedules(sys.argv[1], sys.argv[2:])
     if sys.argv[1:2] == ["reader"]:
         return reader(sys.argv[2:])
     if sys.argv[1:2] == ["contracts"]:

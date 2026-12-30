@@ -14,9 +14,9 @@ import re
 import sys
 
 if __package__:
-    from . import branch_project
+    from . import decode_syntax as syntax
 else:
-    import branch_project
+    import decode_syntax as syntax
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -177,7 +177,7 @@ def groups(code, reached):
     masks = run_checker("reconciliation/sail_masks", ["table"], [code])
     tables, calls, _ = json.loads(run_checker(ARGUMENTS, ["source"], [code, masks]))
     inputs = dict(calls=calls,reached=reached,groups=list(tables),
-                  profiles=list(branch_project.SIGNATURES),helpers=BASE_HELPERS)
+                  profiles=list(branch_signatures()),helpers=BASE_HELPERS)
     return json.loads(run_checker(EMISSIONS, ["targets"], [encoded(inputs)]))
 
 
@@ -230,7 +230,7 @@ def one(pattern, text, label):
 
 
 def sail_tokens(directory, version):
-    _, stubs, fetch = branch_project.inputs(directory, version)
+    _, stubs, fetch = branch_inputs(directory, version)
     hint = one(r"^function Hint_Branch\b.*?^}", stubs, "hint")
     reset = one(r"if Branchtypetaken == BranchType_RESET then \{.*?__InstructionExecute\(\)",
                 fetch, "reset")
@@ -292,6 +292,61 @@ def report(mode, facts, bits, *extra):
     print(run_checker(CHECKER, [mode], [encoded(facts), bytes(bits), *extra]).decode(), end="")
 
 
+# Keep the shared C and Sail grammars independent of branch execution.
+def branch_routes(mode, *inputs, args=()):
+    return run_checker("reconciliation/branch_routes", [mode, *args],
+                       (value.encode() if isinstance(value, str) else encoded(value) for value in inputs))
+
+
+@lru_cache(maxsize=1)
+def branch_manifest():
+    return json.loads(branch_routes("manifest"))
+
+
+def branch_pins(revision):
+    return branch_manifest()[0][revision]
+
+
+def branch_signatures():
+    return branch_manifest()[1]
+
+
+def branch_inputs(directory, revision):
+    files = [directory/(name+".sail") for name in ("v8_base", "stubs", "fetch")]
+    return json.loads(branch_routes(revision, args=files))
+
+
+def branch_profile(text, c):
+    return branch_routes("profile", text, args=["c" if c else "sail"]).decode()
+
+
+def branch_extract(files, c):
+    return json.loads(branch_routes("extract", *files, args=["c" if c else "sail"]))
+
+
+def branch_parse(key, text, c):
+    body = branch_routes("body", text, args=["c" if c else "sail", key]).decode()
+    reader = syntax.Reader(body, c)
+    reader.execution = False
+    block = reader.block()
+    check(reader.peek() == "<end>", "trailing statements")
+    args = branch_signatures()[key][0]
+    params = args.strip("()").split(", ") if args != "()" else []
+    return params, syntax.flatten(block)
+
+
+def branch_result(procs, dest, mode):
+    rows = [[name, *proc] for name, proc in procs.items()]
+    answer = json.loads(branch_routes(mode, rows, args=[dest]))
+    answer["table"] = [tuple(row) for row in answer["table"]]
+    return answer
+
+
+def branch_project(parts, c):
+    procs = {key: branch_parse(key, parts[key], c) for key in branch_signatures()}
+    return branch_result(procs, parts["reset"], "generated" if c else "sail")
+
+
 def branch_text(mode, trees):
     return run_checker("reconciliation/branch_programs", [mode], [encoded(trees)]).decode()
 
@@ -321,7 +376,7 @@ def portable(proj):
     for text in (*bad, b):
         verdict(bits, scan.inventory, a, text, subset)
 
-    expected = proj.bp.SIGNATURES["AddrTop"][1]+"\n{\n  foo(zcbz3776);\n}"
+    expected = branch_signatures()["AddrTop"][1]+"\n{\n  foo(zcbz3776);\n}"
     other = expected.replace("zcbz3776", "zcbz3801")
     facts.append(proj.normalized("AddrTop", other) == expected)
     for pair in inputs["signatures"]:
@@ -329,7 +384,7 @@ def portable(proj):
 
     def program(body):
         head = "function BranchNotTaken (branchtype, branch_conditional) = {"
-        return json.loads(branch_text("fall", branch_project.parse("BranchNotTaken", head+body+" }", False)))
+        return json.loads(branch_text("fall", branch_parse("BranchNotTaken", head+body+" }", False)))
 
     facts.extend([program(inputs["bodies"][0]), suffix("cleanup_0", "cleanup_")])
     for body in inputs["bodies"][1:]:

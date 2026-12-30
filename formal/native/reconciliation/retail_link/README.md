@@ -100,3 +100,80 @@ all 4,602 bytes from the independent Python observer. The paired run
 used disposable inputs for image selection and layout. Production checks
 the complete caller and callee bindings described in
 [the layout tests](../vector_checks/fixtures/README.md).
+
+## Periodic inputs
+
+Use [the closure launcher](../closure_emulator.sh) with the evidence
+root containing `niuepay-leading/chain/measure` and
+`niuepay-collected/chain/measure`, or pass a grouped chain image.
+Set `UNICORN_SDK` to the SDK directory described above.
+
+```sh
+export UNICORN_SDK="$sdk"
+sh "$d/closure_emulator.sh" --evidence "$e" --mutations
+sh "$d/closure_emulator.sh" --image "$chain" --mutations
+sh "$d/retail_link/test.sh"
+```
+
+The first command checks both builds and compares the case reports.
+Use `--build leading` or `--build collected` for a single build.
+The launcher can reuse `MACHO_IMAGE`, `TIMED_CLOSURE`, `BATCH_ADAPTER`,
+`VECTOR_CHECKS` and `RETAIL_LINK` from trusted local builds.
+Each run uses a private image snapshot. The [link reader](src/chain_links.mkt)
+checks the measured identities and the selected code bytes. The grouped
+check also compares the [moved strings, tables and fixups](src/chain_constants.mkt)
+to the original Rust constants.
+
+The [fixture generator](src/periodic.mkt) computes the ledger from
+counts of payments and maintenance rows in each period. It predicts
+35 completed batch ledgers across four one-million-row inputs.
+[Unicorn](unicorn.c) executes the linked code from the closure or thunk
+and records registers, a stack window and the number of preceding stores
+at selected PCs. The [checker](src/checkpoints.mkt) compares the PC paths,
+descriptors, frames, exact store addresses and order, saved registers
+and every ledger. It checks the published tuple on return and stops
+before executing the assertion handler on refusals at rows 0, 65,535
+and 999,999. The grouped run additionally observes the 256-row cursor,
+private scalar suffix and five upper-word carries. Each emulator run
+allows up to 6,000 checkpoints and 4,194,304 store spans. Exceeding a
+bound fails the check.
+
+### Replay fixtures
+
+The portable test compares all 200,000,000 input bytes, both incoming
+register banks and all prefix predictions by digest against the original
+drivers. It replays the scalar success (`trace0.0.gz`) and grouped refusal
+after a full batch (`trace1.2.gz`) and checks the grouped constants against
+a synthetic image and index. With the SDK, it also runs all eight trials
+and fourteen post-pin instruction edits using [a test batch](fixtures/periodic.s)
+that copies recorded ledger values. The previous Python driver and the
+Makoto driver produced the same 18,774-byte grouped report. Two disposable
+Mach-O links with private comparison pins gave identical 3,468-byte
+combined scalar reports. These checks exercise the observer and transport.
+The measured images are still required to replay the original arithmetic.
+
+To rebuild the two fixture programs, set `native` to a compiled
+`retail_link` and `d` to the absolute reconciliation directory. Work in
+an empty directory. The fixed closure and bridge bytes in the scalar
+fixture use the caller instructions from
+[the timing fixture](../timed_closure/fixtures/adaptive.json.gz) with
+their branch destinations relocated to the test addresses.
+
+```sh
+gzip -dc "$d/retail_link/fixtures/periodic0.gz" >scalar
+dd if=scalar of=closure bs=1 skip=$((0x3080)) count=1124 2>/dev/null
+dd if=scalar of=bridge bs=1 skip=$((0x1098c)) count=308 2>/dev/null
+"$native" oracle 0 >success
+"$native" oracle 3 >last
+: >records
+for j in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    dd if=success bs=1 skip=$((224*j+32)) count=96 2>/dev/null >>records
+done
+dd if=last bs=1 skip=$((224*15+32)) count=96 2>/dev/null >>records
+for i in 0 1; do
+    clang -target aarch64-none-elf -Wa,-defsym,GROUPED=$i \
+        -c "$d/retail_link/fixtures/periodic.s" -o program.o
+    llvm-objcopy --only-section=.text -O binary program.o program
+    gzip -dc "$d/retail_link/fixtures/periodic$i.gz" | cmp - program
+done
+```

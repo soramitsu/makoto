@@ -10,21 +10,17 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import translation_flow, translation_context, branch_profile
-    from . import branch_guards, translation_registers
+    from . import translation_flow, translation_context, translation_registers
     from . import regenerated_tokens as tokens, branch_helpers
 else:
     import translation_flow
     import translation_context
-    import branch_profile
-    import branch_guards
     import translation_registers
     import regenerated_tokens as tokens
     import branch_helpers
 
 census = tokens
 pin = census
-bp = census.branch_project
 check, digest, canonical = pin.check, branch_helpers.digest, branch_helpers.canonical
 MODEL = "ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748"
 REPORT = "b416c483c5bf68ddc92130f0b8b872c1e3910c4ab6e10fb72a5a740f481e4096"
@@ -34,7 +30,7 @@ LOCALS = "e095e3532cbd2a06a2cb08090c2650648a7c2db17847a5fa87028115d3a32f00"
 
 def normalized(name, body):
     """Only adapt the spelling of formal parameters for the legacy reader."""
-    expected = bp.SIGNATURES[name][1]
+    expected = tokens.branch_signatures()[name][1]
     head = body.split("\n", 1)[0]
     if head == expected:
         return body
@@ -50,7 +46,7 @@ def normalized(name, body):
 
 def read_c(data, current):
     spans = census.index(data)
-    parts = {name: normalized(name, data[spans["z"+name]].decode()) for name in bp.SIGNATURES}
+    parts = {name: normalized(name, data[spans["z"+name]].decode()) for name in tokens.branch_signatures()}
     pos = data.index(b" = eq_zBranchType(zBranchtypetaken, zBranchType_RESET)")
     owner, = [key for key, sl in spans.items() if sl.start < pos < sl.stop]
     fetch = data[spans[owner]].decode()
@@ -73,7 +69,7 @@ RECORDING = ("zBRBEBranch", "zSPEBranch", "zSPEBranch__1")
 
 def recording(archive, current, old_base, new_base):
     """Bind the disabled-recording summaries to the actual C definitions."""
-    reference = bp.profile(archive.decode(), True)
+    reference = tokens.branch_profile(archive.decode(), True)
     check(current.count(b", zBranchType_RESET, zbranch_conditional);") == 2, "changed reset calls")
     if __package__:
         from . import regenerated_binding as binding
@@ -85,18 +81,80 @@ def recording(archive, current, old_base, new_base):
     return dict(reference=reference, binding=result, locations={str(k):v for k,v in locations.items()})
 
 
+def profile_reader(mode, value):
+    raw = value if isinstance(value, bytes) else tokens.encoded(value)
+    return tokens.run_checker("reconciliation/profiled_branches", [mode], [raw])
+
+
+def parsed_profile(view, c):
+    """Observe grammar trees for the definitions and each proposed edit."""
+    for row in view["programs"]:
+        owner, _, _, _, text = row
+        parser = tokens.syntax.Reader(text, c, indexed_targets=True)
+        parser.execution = False
+        block = parser.block()
+        check(parser.peek() == "<end>", "trailing profile input")
+        if not c and owner in (2, 4):
+            block = json.loads(profile_reader("sample" if owner == 2 else "buffer", block))
+        row[-1] = tokens.syntax.flatten(block)
+    if c:
+        for row in view["layout"]:
+            parser = tokens.syntax.Reader(row[-1], True)
+            row[-1] = tokens.syntax.flatten(parser.block())
+            check(parser.peek() == "<end>", "trailing accessor code")
+
+
+def profile_pair(archive, current, old_base, new_base, report):
+    """Keep the generated C binding checks separate from path projection."""
+    if __package__:
+        from . import regenerated_binding as binding
+    else:
+        import regenerated_binding as binding
+    prior, recent, reference, target = (
+        json.loads(profile_reader(mode, data))
+        for mode, data in (("old", old_base), ("new", new_base),
+                           ("reference", archive), ("target", current)))
+    check(report["archive"] == binding.OLD, "wrong C reference")
+    for name, raw in reference["definitions"].items():
+        key = "z"+name
+        left, right = raw.encode(), target["definitions"][name].encode()
+        if key in binding.NAMES:
+            binding.correspond(key, left, right)
+        else:
+            check(name == "ProfilingBufferEnabled" and not binding.SLOT.search(left),
+                  "unexpected buffer scratch")
+            binding.bindings(left)
+            binding.bindings(right)
+            body = binding.adjusted_body(key, left, right)
+            mapping = tokens.correspond(body, right)
+            check(binding.tokens(binding.rename(body, mapping)) == binding.tokens(right),
+                  "changed buffer guard")
+    for (_, a, _), (_, b, _) in zip(reference["layout"], target["layout"], strict=True):
+        left, right = a.encode(), b.encode()
+        binding.bindings(left)
+        binding.bindings(right)
+        mapping = tokens.correspond(left, right)
+        check(binding.tokens(binding.rename(left, mapping)) == binding.tokens(right), "different field reader")
+    parsed_profile(recent, False)
+    parsed_profile(reference, True)
+    parsed_profile(target, True)
+    pins = [tokens.branch_pins("old")[0], tokens.branch_pins("new")[0], binding.OLD,
+            report["current"], *(report["definitions"][key]["current"] for key in RECORDING)]
+    return json.loads(profile_reader("combine", [prior, recent, reference, target, pins]))
+
+
 def project_new(parts):
-    procs = {name: bp.parse(name, parts[name], True) for name in bp.SIGNATURES}
+    procs = {name: tokens.branch_parse(name, parts[name], True) for name in tokens.branch_signatures()}
     decls = [(name, st) for name, (_, steps) in procs.items() for st in steps if st[0] == "declare"]
     sha = digest(canonical(decls))
     check(sha == LOCALS, f"changed local declarations {len(decls)} {sha}")
-    return bp.project_parsed(procs, parts["reset"], True)
+    return tokens.branch_result(procs, parts["reset"], "rebound")
 
 
 def read_sources(path, revision):
-    raw = bp.inputs(path, revision)
-    parts = bp.extract(raw, False)
-    return parts, tokens.sail_tokens(path, revision), bp.profile(raw[0], False)
+    raw = tokens.branch_inputs(path, revision)
+    parts = tokens.branch_extract(raw, False)
+    return parts, tokens.sail_tokens(path, revision), tokens.branch_profile(raw[0], False)
 
 
 def definitions(reached, archive, current, expected):
@@ -134,15 +192,15 @@ def extract(args):
     left, c, ids, before = read_c(archive, False)
     right, d, names, after = read_c(current, True)
     check(before == after, "reset moved to another function")
-    old_projection = bp.project(first, False)
-    check(old_projection == bp.project(left, True) and
+    old_projection = tokens.branch_project(first, False)
+    check(old_projection == tokens.branch_project(left, True) and
           not old_projection["hint"] and not old_projection["reset"], "wrong old branch pair")
-    sail = bp.project(second, False)
+    sail = tokens.branch_project(second, False)
     generated = project_new(right)
     check(sail == generated and sail["hint"] and sail["reset"], "different current branch pair")
     programs = []
     for mode, bodies in (("sail", second), ("c", right)):
-        trees = [bp.parse(key, bodies[key], mode == "c") for key in ("BranchTo", "BranchNotTaken")]
+        trees = [tokens.branch_parse(key, bodies[key], mode == "c") for key in ("BranchTo", "BranchNotTaken")]
         programs.append(json.loads(tokens.branch_text(mode, trees)))
     print("Read", [[len(pr) for pr in pair] for pair in programs], "source and C statements.", flush=True)
     report = dict(old=[a,c,ids], fresh=[b,d,names], sail=sail, generated=generated, programs=programs,
@@ -155,11 +213,9 @@ def extract(args):
     report["bindings"] = definitions(reached, archive, current, inputs["definitions"])
     report["recording"] = recording(archive, current, old_parts["src/v8_base.sail"],
                                     new_parts["src/v8_base.sail"])
-    report["profile_paths"] = branch_profile.qualify(
+    report["profile_paths"], report["profile_guards"] = profile_pair(
         archive, current, old_parts["src/v8_base.sail"], new_parts["src/v8_base.sail"],
         report["recording"]["binding"])
-    report["profile_guards"] = branch_guards.qualify(
-        archive, current, old_parts["src/v8_base.sail"], new_parts["src/v8_base.sail"])
     report["registers"] = translation_registers.project(
         new_parts["src/v8_base.sail"].decode(), current,
         pin.read(new/"impdefs.sail", 1 << 20, dict(fresh["inputs"])["src/impdefs.sail"]).decode(),
@@ -211,8 +267,8 @@ def verify_observations(record, coverage):
           "mismatched profiles")
     tokens.recorder_witness(record["recorder"])
     tokens.protocol(record["protocol"])
-    branch_profile.witness(record["profile_paths"])
-    branch_guards.witness(record["profile_guards"])
+    profile_reader("profile", record["profile_paths"]).decode()
+    profile_reader("guard", record["profile_guards"]).decode()
     translation_registers.witness(record["registers"], record["context"])
     context = record["context"]
     check(context["sail"] == context["generated"] and len(context["controls"]) == 12 and
@@ -235,8 +291,8 @@ def replay_sources(bundle, raw, deps):
         AddressInstances=translation_flow.witness(record["address"]),
         ContextTables=translation_context.witness(record["context"]),
         BranchCode=tokens.branch_text("witness", record["programs"]),
-        BranchProfileCode=branch_profile.witness(record["profile_paths"]),
-        BranchProfileGateCode=branch_guards.witness(record["profile_guards"]),
+        BranchProfileCode=profile_reader("profile", record["profile_paths"]).decode(),
+        BranchProfileGateCode=profile_reader("guard", record["profile_guards"]).decode(),
         RegisterTables=translation_registers.witness(record["registers"], record["context"]),
         BranchObservations=tokens.witness(record["old"],record["fresh"],record["sail"],record["generated"]))
     return tokens.ledger("sources", canonical(generated), canonical(dict.fromkeys(deps)))

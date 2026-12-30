@@ -19,12 +19,12 @@ import pypcode
 import z3 as z
 
 if __package__:
-    from . import isa_crosscheck as cross, isa_runtime, isa_crosscheck_paths
+    from . import isa_crosscheck as cross, isa_runtime, adaptive_proof
     from .isa_crosscheck_spec import check, const, width, Access, Difference
 else:
     import isa_crosscheck as cross
     import isa_runtime
-    import isa_crosscheck_paths
+    import adaptive_proof
     from isa_crosscheck_spec import check, const, width, Access, Difference
 
 import core_binding
@@ -271,38 +271,12 @@ class State:
             yield a.value == b.value
 
 
-class Circuit(isa_crosscheck_paths.Circuit):
-    """Additional bit operations used by SLEIGH flag and byte semantics."""
-    def translate(self, expr, width):
-        op = expr.decl().kind()
-        if op == z.Z3_OP_REPEAT:
-            return self.word(expr.arg(0)) * expr.params()[0]
-        if op == z.Z3_OP_XOR:
-            a, b = (self.word(x)[0] for x in expr.children())
-            return (self.gate(a, b, True),)
-        if op in (z.Z3_OP_SLT, z.Z3_OP_SGT):
-            # Invert the high bit of each operand to bias signed order.
-            a, b = (self.word(x) for x in expr.children())
-            if op == z.Z3_OP_SGT:
-                a, b = b, a
-            flag = -1
-            for j, (x, y) in enumerate(zip(a, b, strict=True)):
-                higher = -y if j == len(a)-1 else y
-                flag = self.mux(self.gate(x, y, True), higher, flag)
-            return (flag,)
-        if op == z.Z3_OP_BMUL:
-            check(width == 8, "unexpected multiplication width")
-            a, b = (self.word(x) for x in expr.children())
-            result = [-1]*width
-            for j, bit in enumerate(b):
-                carry = -1
-                for k in range(j, width):
-                    x, y = result[k], self.gate(a[k-j], bit)
-                    parity = self.gate(x, y, True)
-                    result[k] = self.gate(parity, carry, True)
-                    carry = self.mux(parity, carry, x)
-            return tuple(result)
-        return super().translate(expr, width)
+def dimacs(expr, profile="sleigh"):
+    return adaptive_proof.circuit_query("expression", profile, [expr])
+
+
+def words(expressions, profile="sleigh"):
+    return json.loads(adaptive_proof.circuit_query("words", profile, expressions))
 
 
 def compare(model, raw, effect, pending=None, *, state=State):
@@ -362,7 +336,7 @@ def audit(image, sail, proof, cadical=None, mutations=False):
                 # OR retains every counterexample even when two
                 # instructions name the same input registers.
                 label = f"{name}-{i+1-len(pending)}-{i}"
-                problem = Circuit().dimacs(z.Or(*pending))
+                problem = dimacs(z.Or(*pending))
                 receipts[label] = core_binding.certify(problem, proof/label, cadical, 600)
                 pending.clear()
             totals.update(words=1, pcode=ops, local_paths=branches, ext=ext, unsat=1)
@@ -390,7 +364,6 @@ class Reader:
 
     def __init__(self):
         self.model = Model()
-        self.gates = Circuit()
 
     def observe(self, command, *args):
         if command == "arithmetic":
@@ -398,8 +371,7 @@ class Reader:
             return z.simplify(expr).as_long()
         if command == "bits":
             x, y = (const(v, 8) for v in args)
-            return [self.gates.word(expr) for expr in (x < y, x > y, z.Xor(x == 1, y == 2),
-                                                        x*y, z.RepeatBitVec(4, x))]
+            return words([x < y, x > y, z.Xor(x == 1, y == 2), x*y, z.RepeatBitVec(4, x)])
         if command == "effect":
             word, edit = args
             raw = struct.pack("<I", word)
@@ -418,6 +390,154 @@ class Reader:
         raise ValueError("unknown SLEIGH request")
 
 
+def _counter_edits(data, entry, ops, model):
+    plan = isa_runtime.counter_plan()
+    errors = {}
+    for pc, mask in plan["edits"]:
+        changed = bytearray(data)
+        struct.pack_into("<I", changed, pc, struct.unpack_from("<I", data, pc)[0] ^ mask)
+        try:
+            isa_runtime.counter_continuation(entry, isa_runtime.counter_instructions(bytes(changed)))
+        except ValueError as exc:
+            errors[hex(pc)] = str(exc)
+        else:
+            errors[hex(pc)] = None
+    try:
+        compare(model, struct.pack("<I", plan["alternate"]), ops[0])
+    except Difference:
+        errors["sleigh"] = "different addend"
+    return json.loads(core_binding.run_checker(isa_runtime.RELOCATION, ["controls"],
+                                               [core_binding.encoded(errors)]))
+
+
+def _instruction(op):
+    ins = op.ins
+    operands = ins.operands
+    immediate = None
+    if operands and operands[-1].type == isa_runtime.capstone.arm64_const.ARM64_OP_IMM:
+        immediate = operands[-1].imm - cross.BASE
+    falls_through = z.is_true(z.simplify(op.changes["pc"] == ins.address + 4))
+    return [ins.address - cross.BASE, int.from_bytes(ins.bytes, "little"), ins.mnemonic,
+            op.conditional, immediate, falls_through]
+
+
+def _counter_effects(data, sail, proof, cadical, mutations):
+    """Disassemble all sites and replay the counter proof in a fresh solver."""
+    run, encoded = core_binding.run_checker, core_binding.encoded
+    reader = isa_runtime.RELOCATION
+    digest, regions = cross.image_regions(data)
+    integrity = json.loads(run("reconciliation/image_fields", ["verify"], [data]))
+    code = {k: cross.decode(raw, cross.BASE + cross.REGIONS[k][0]) for k, raw in regions.items()}
+    prefix, entry = isa_runtime.handler_exit(data)
+    handler = isa_runtime.handler_report(data, prefix, entry, mutations=mutations)
+    ops = isa_runtime.counter_instructions(data)
+    code.update(thunk=isa_runtime.thunk(data), handler=prefix, counter=ops)
+    decoded = {k: [_instruction(op) for op in group] for k, group in code.items()}
+    template = Path(__file__).with_name("relocation") / "RelocatedTable.lean.in"
+    table = run(reader, ["table"], [data, encoded(decoded), template.read_bytes()])
+
+    raw = core_binding.read_regular(sail, 3*1024*1024, "invalid Sail file")
+    names = {**cross.spellings(), 525: "ldadd", 90: "blr"}
+    fields = cross.sail_decode(raw, "counter", ops, names)
+    masks = json.loads(run(reader, ["fields"], [encoded(fields)]))
+    model = Model()
+    pending = [isa_runtime.counter_continuation(entry, ops)]
+    costs = [compare(model, bytes(op.ins.bytes), op, pending) for op in ops]
+    cnf = dimacs(z.Or(*pending))
+    receipt = core_binding.certify(cnf, proof, cadical, 600)
+    layout = isa_runtime.address_checks(True, [])
+    rejected = _counter_edits(data, entry, ops, model) if mutations else {}
+    observations = dict(image_sha256=digest, verified_image=integrity["image_sha256"],
+                        handler=handler, layout=layout, sail=sha256(raw).hexdigest(), sla=SLA,
+                        first_masks=masks, pending=len(pending), costs=costs,
+                        certificate=receipt, rejected=rejected)
+    return table, json.loads(run(reader, ["report"], [data, encoded(observations)]))
+
+
+def _counter_sources(data, table):
+    here = Path(__file__).resolve().parent
+    prints = isa_runtime.counter_plan()["prints"]
+    module = core_binding.run_checker("reconciliation/projection", ["image-source"], [data])
+    sources = {"LinkedMach": (here / "LinkedMach.lean").read_bytes(), "LinkedMachImage": module}
+    for name in prints:
+        if name not in sources:
+            sources[name] = (table if name == "RelocatedTable" else
+                             (here / (name + ".lean")).read_bytes())
+    # Check the order, contents and two generated modules before Lean.
+    inventory = [[name, type(raw) is bytes] for name, raw in sources.items()]
+    pairs = []
+    for name, raw in sources.items():
+        if name in prints and name not in ("LinkedMachImage", "RelocatedTable"):
+            pairs.extend((raw, (here/(name+".lean")).read_bytes()))
+    core_binding.run_checker(isa_runtime.HANDLER, ["inventory"], [core_binding.encoded(inventory), *pairs])
+    _, bodies = cross.image_regions(data)
+    core_binding.run_checker("reconciliation/image_fields", ["source"], [
+        sources["LinkedMachImage"], data, bodies["closure"], bodies["adapter"], bodies["batch"]])
+    core_binding.run_checker(isa_runtime.HANDLER, ["table"], [data, sources["RelocatedTable"]])
+    return sources
+
+
+def audit_counter(image, sail, proof, output, lean_bin, cadical=None, mutations=False):
+    if __package__:
+        from . import arm
+    else:
+        import arm
+    data = core_binding.read_regular(image, 0x84000, "unknown image")
+    table, result = _counter_effects(data, sail, proof, cadical, mutations)
+    output.mkdir()
+    lean, modules = arm.prove_projection(_counter_sources(data, table), output, lean_bin,
+                                         prints=isa_runtime.counter_plan()["prints"])
+    return dict(result, lean=lean, modules=modules)
+
+
+class CounterReader:
+    """Exercise the real counter continuation and summary binding."""
+
+    def __init__(self):
+        if __package__:
+            from . import qualify_collected
+        else:
+            import qualify_collected
+        self.attach = qualify_collected.attach_relocated
+        self.model = Model()
+
+    def observe(self, command, *args):
+        if command == "init":
+            size, words, sp, x0, x3, x4, x9, x10 = args
+            self.data = bytearray(size)
+            for pc, word in words:
+                struct.pack_into("<I", self.data, pc, word)
+            self.ops = isa_runtime.counter_instructions(bytes(self.data))
+            regs = dict(isa_runtime.mem.SAVED, sp=isa_runtime.STACK + sp, x0=isa_runtime.STACK + x0, x3=isa_runtime.const(x3),
+                        x4=isa_runtime.const(x4), x9=isa_runtime.const(cross.BASE + x9), x10=isa_runtime.const(x10))
+            self.entry = isa_runtime.mem.State(regs, {}, ())
+            return len(self.ops)
+        if command == "effects":
+            for op in self.ops:
+                compare(self.model, bytes(op.ins.bytes), op)
+            return
+        if command == "continuation":
+            length, reverse = args
+            ops = self.ops[:length]
+            isa_runtime.counter_continuation(self.entry, ops[::-1] if reverse else ops)
+            return
+        if command == "controls":
+            return _counter_edits(self.data, self.entry, self.ops, self.model)
+        if command == "memory":
+            return self.entry.memory.copy()
+        if command == "register":
+            self.entry.regs[args[0]] = isa_runtime.const(args[1])
+            return
+        if command == "instruction":
+            struct.pack_into("<I", self.data, args[0], int(args[1], 16))
+            return len(isa_runtime.counter_instructions(bytes(self.data)))
+        if command == "addresses":
+            return isa_runtime.address_checks(*args)["separated_pairs"]
+        if command == "summary":
+            return self.attach(*args[0])["relocated"]["reports"]
+        raise ValueError("unknown counter request")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, required=True)
@@ -425,4 +545,17 @@ if __name__ == "__main__":
     parser.add_argument("--proof", type=Path, required=True, help="existing proofs or new output with --cadical")
     parser.add_argument("--cadical", type=Path, help="produce new certificates and check them")
     parser.add_argument("--mutations", action="store_true")
-    print(json.dumps(audit(**vars(parser.parse_args())), indent=2))
+    parser.add_argument("--relocated", action="store_true", help="check both exits of the shared counter")
+    parser.add_argument("--output", type=Path, help="new directory for the relocation proof")
+    parser.add_argument("--lean-bin", type=Path)
+    options = vars(parser.parse_args())
+    relocated = options.pop("relocated")
+    if relocated:
+        if not options["output"] or not options["lean_bin"]:
+            parser.error("--relocated requires --output and --lean-bin")
+        report = audit_counter(**options)
+    else:
+        if options.pop("output") or options.pop("lean_bin"):
+            parser.error("--output and --lean-bin require --relocated")
+        report = audit(**options)
+    print(json.dumps(report, indent=2, sort_keys=relocated))

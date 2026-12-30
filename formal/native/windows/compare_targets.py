@@ -1,41 +1,45 @@
 """Compare both Windows entry reports and their linked schedule proofs."""
 
 import argparse
+from functools import lru_cache
 import json
 from pathlib import Path
-import re
 import shutil
 import sys
 import tempfile
 
 import approval
-import diagnostic_schedules
 import receipt
 import refine
 import release_bundle
-import write_schedules
 from core_binding import encoded, run_checker
 
 
 # These modules are copied from the audit checkout. All other Lean files
 # in each archive are generated for a particular linked executable.
-STATIC = {
-    "entries": (*refine.MODEL, *refine.READ_MODEL, *refine.READ_CASES, "PairExecution",
-                "PairReads", "PairContract", "OctetContract"),
-    "writes": (*write_schedules.MODEL, "WriteIndexed", *write_schedules.PROOF, "CoreWriter"),
-    "diagnostics": (*write_schedules.MODEL, "WriteIndexed", "DiagnosticGraph", "DiagnosticPrefix",
-                    "DiagnosticGenerator", "WriteInstructions", "WriteCalls", "WriteSeek", "WritePlan",
-                    "DiagnosticProof", "ControlRun", *refine.READ_MODEL, "RegisterUpdates", "ReadControl",
-                    "OctetNonfatal", "PairBytes", "PairNormalEof", "PairNormalHandle", "PairNormalPipe",
-                    "PairNonfatal", *diagnostic_schedules.PATCH, "PairFailures", "StackUpdates", "HandleCalls",
-                    "PairCoverage", "CoreSource", "OctetSource", "PairSource", "WorkspaceSource"),
-}
+@lru_cache(maxsize=2)
+def schedule_plan(kind):
+    return refine.schedule("plan", kind=kind)
 
 
 def static_modules(kind):
-    yield from STATIC[kind]
-    if kind != "entries":
-        yield from receipt.core_plan(kind == "writes")["modules"]
+    if kind == "entries":
+        yield from (*refine.MODEL, *refine.READ_MODEL, *refine.READ_CASES, "PairExecution",
+                    "PairReads", "PairContract", "OctetContract")
+        return
+    plan = schedule_plan(kind)
+    yield from plan["model"]
+    yield from plan["before"]
+    if kind == "writes":
+        yield from plan["after"]
+    else:
+        yield from ("ControlRun", *plan["read"], "OctetNonfatal", *plan["normal"],
+                    *plan["patch"], "PairCoverage")
+    yield plan["core"]
+    core = receipt.core_plan(kind == "writes")
+    if kind == "diagnostics":
+        yield from (name.capitalize() + "Source" for name in core["theorems"])
+    yield from core["modules"]
 
 
 def check_modules(kind, report):
@@ -44,22 +48,25 @@ def check_modules(kind, report):
     targets = list(refine.FIXTURES) if kind == "entries" else list(receipt.core_plan(kind == "writes")["theorems"])
     cases = {} if kind == "entries" else {key: row["frames"] for key, row in report["entries"].items()}
     request = dict(mode="modules", kind=kind, shared=shared, hashes=report.get("source_sha256", {}),
-                   targets=targets, cases=cases, part=write_schedules.PART, block=refine.BLOCK_SIZE)
+                   targets=targets, cases=cases, part=schedule_plan("writes")["part"], block=refine.BLOCK_SIZE)
     if run_checker("windows/report_checks", [], [encoded(request)],
                    trailing=[refine.HERE, refine.module_path("CoreJson")]) != b"ok":
         raise ValueError("invalid proof module inventory")
 
 
-def build_id(arch, origin):
-    # Each producer has its own manifest and toolchain. The two authenticated
-    # manifests must come from the same invocation of the workflow.
-    if origin == {"unsigned": True} and origin["unsigned"] is True:
-        return None
-    build = receipt.producer_identity(arch, origin["run_id"], origin["attempt"], origin["commit"])
-    if (origin != dict(build, manifest_sha256=origin["manifest_sha256"])
-            or not re.fullmatch("[0-9a-f]{64}", origin["manifest_sha256"])):
-        raise ValueError(f"unexpected producer identity for {arch}")
-    return build["run_id"], build["attempt"], build["commit"]
+COMPARISON = "windows/comparison"
+
+
+def comparison(mode, *inputs):
+    if run_checker(COMPARISON, [mode], inputs) != b"ok":
+        raise ValueError(f"invalid Windows {mode} comparison")
+
+
+def check_source_bytes(actual, expected, message):
+    try:
+        comparison("source", actual, expected.encode())
+    except ValueError as exc:
+        raise ValueError(message) from exc
 
 
 def observations(report):
@@ -78,8 +85,7 @@ def check_pair(x86, arm):
             left=observations(x86), right=observations(arm))
     for report in (x86, arm):
         check_modules("entries", report)
-    if build_id("x86_64", x86["provenance"]) != build_id("aarch64", arm["provenance"]):
-        raise ValueError("Windows reports have different provenance")
+    comparison("origins", encoded({"x86_64": x86["provenance"], "aarch64": arm["provenance"]}))
 
 
 def check_statuses(statuses):
@@ -88,15 +94,8 @@ def check_statuses(statuses):
 
 def check_schedules(parent, digest, kind, report):
     """Bind both sets of schedule theorems to this exact entry report."""
-    if kind == "writes":
-        cases = list(write_schedules.CHUNKS.items())
-        targets = receipt.core_plan(True)["names"]
-    elif kind == "diagnostics":
-        cases = [[case, name, trigger, message.hex(), live]
-                 for case, (name, trigger, message, live) in diagnostic_schedules.CASES.items()]
-        targets = receipt.core_plan(False)["names"]
-    else:
-        raise ValueError("unknown Windows schedule kind")
+    cases = schedule_plan(kind)["cases"]
+    targets = receipt.core_plan(kind == "writes")["names"]
     compare(kind, digest=digest, parent=observations(parent), report=observations(report),
             targets=targets, cases=cases)
     check_modules(kind, report)
@@ -132,14 +131,13 @@ def check_entry(path, arch, name, entry, mutations):
     binary = check_program(path, arch, entry["artifact"])
     output = bytes.fromhex(entry["stdout_hex"])
     _, expected = refine.entry_proof(arch, binary, name, output, entry["exit_status"], mutations)
-    if path.read_bytes() != expected.encode():
-        raise ValueError(f"entry theorems differ from the reported observations for {name}")
+    check_source_bytes(path.read_bytes(), expected, f"entry theorems differ from the reported observations for {name}")
     return binary
 
 
 def check_source(directory, module, expected):
-    if (directory / f"{module}.lean").read_bytes() != expected.encode():
-        raise ValueError(f"unexpected generated proof source for {module}")
+    check_source_bytes((directory / f"{module}.lean").read_bytes(), expected,
+                       f"unexpected generated proof source for {module}")
 
 
 def check_entries(directory, arch, report):
@@ -156,75 +154,58 @@ def check_entries(directory, arch, report):
 
 def check_table(directory, arch, case, entry, writers):
     """Recover the witnesses and compare the complete range proofs and their union."""
-    module = "".join(word.capitalize() for word in case.split("_"))
+    kind = "writes" if writers else "diagnostics"
+    plan = schedule_plan(kind)
+    module = plan["modules"][case]
     data = directory / f"{module}Data.lean"
     raw = data.read_bytes()
     binary = recover("program", raw, f"wrong PE declaration or bytes in {data}",
                      arch=arch, artifact=entry["artifact"])
     size = entry["frames"]
     frames = json.loads(recover("frames", raw, f"wrong frame count for {case}", size=size))
-    if writers:
-        expected = write_schedules.graph_data(arch, binary, entry["chunks"], frames)
-        render = write_schedules.graph_part
-    else:
-        expected = diagnostic_schedules.diagnostic_data(module, arch, binary, entry["trigger"],
-                                                        bytes.fromhex(entry["message_hex"]), entry["live"], frames)
-        render = diagnostic_schedules.diagnostic_part
-    if raw != expected.encode():
-        raise ValueError(f"wrong table data for {case}")
-
-    parts, names, rows = [], [], []
-    for start in range(0, size, write_schedules.PART):
+    rows = []
+    for start in range(0, size, plan["part"]):
         part = f"{module}Part{start}"
         source = (directory / f"{part}.lean").read_bytes()
-        links = json.loads(recover("responses", source, f"invalid response rows in {part}",
-                                   size=size, start=start, width=write_schedules.PART))
-        expected, ranges = render(module, size, start, links)
-        if source != expected.encode():
-            raise ValueError(f"wrong range proof in {part}")
-        rows.extend(links)
-        parts.append(part)
-        names.extend(ranges)
-    if sum(map(len, rows)) != entry["responses"]:
-        raise ValueError(f"wrong response count for {case}")
-    if writers:
-        result = directory / f"{module}Graph.lean"
-        expected = write_schedules.graph_join(parts, names)
-    else:
-        result = directory / f"{module}Result.lean"
-        expected = diagnostic_schedules.diagnostic_join(module, parts, names, size, entry["theorem"])
-    if result.read_bytes() != expected.encode():
-        raise ValueError(f"wrong table conclusion for {case}")
+        rows.extend(json.loads(recover("responses", source, f"invalid response rows in {part}",
+                                       size=size, start=start, width=plan["part"])))
+    try:
+        comparison("responses", encoded(dict(rows=rows, frames=size, responses=entry["responses"])))
+        waves = refine.schedule("audit", kind=kind, arch=arch, case=case, entry=entry,
+                                binary=binary.hex(), frames=frames, links=rows)
+        for wave in waves:
+            for name, expected, _ in wave:
+                check_source(directory, name, expected)
+    except ValueError as exc:
+        raise ValueError(f"invalid table for {case}: {exc}") from exc
     return frames, rows
 
 
 def check_controls(directory, arch, inputs, schedules, writers):
     entries = schedules["entries"]
     graphs = {case: check_table(directory, arch, case, entry, writers) for case, entry in entries.items()}
-    if writers:
-        images = {name: (inputs[name], entries[name]["chunks"]) for name in write_schedules.CHUNKS}
-        check_source(directory, "WriterMain", write_schedules.generator_source(images, arch))
-        for name, (binary, chunks) in images.items():
-            _, mixed = write_schedules.mixed_proof(arch, name, binary, chunks)
-            _, _, outputs = write_schedules.output_proof(name, chunks)
-            check_source(directory, name.capitalize() + "Mixed", mixed)
-            check_source(directory, name.capitalize() + "Writes", outputs)
-    else:
-        for module, code in diagnostic_schedules.control_sources(arch, inputs, graphs).items():
-            check_source(directory, module, code)
+    kind = "writes" if writers else "diagnostics"
+    plan = schedule_plan(kind)
+    images = {name: inputs[name].hex() for name in plan["inputs"]}
+    generated = refine.schedule("reconstruct", arch=arch, kind=kind, images=images, entries=entries)
+    check_source(directory, plan["generator"], generated["main"])
+    waves = [generated["outputs"], generated["mixed"]] if writers else refine.schedule_controls(arch, inputs, graphs)
+    for wave in waves:
+        for module, code, _ in wave:
+            if code is not None:
+                check_source(directory, module, code)
 
 
 def check_bindings(inputs, arch, report):
     """Rebind every proof to the producer's bytes and accepted verifier record."""
+    accepted = {}
     for name, count in refine.FIXTURES.items():
         binary = (inputs / f"{name}.exe").read_bytes()
         raw = (inputs / f"{name}.ofuda").read_bytes()
         verdict = approval.parse((inputs / f"{name}.json").read_bytes())
         core, build = receipt.bind(name, count, arch, binary, raw, verdict)
-        entry = report["entries"][name]
-        expected = dict(core=core, toolchain=build, ofuda=verdict["ofuda"], artifact=verdict["artifact"])
-        if any(entry[key] != value for key, value in expected.items()):
-            raise ValueError(f"Windows proof differs from release inputs for {arch} {name}")
+        accepted[name] = dict(core=core, toolchain=build, ofuda=verdict["ofuda"], artifact=verdict["artifact"])
+    comparison("bindings", encoded(dict(arch=arch, entries=report["entries"], accepted=accepted)))
 
 
 def check_inputs(args, arch, report):
@@ -347,7 +328,7 @@ def main():
         reports.append(report)
     check_pair(*reports)
     print(f"Both Windows targets agree on {len(refine.FIXTURES)} Core identities and observations, "
-          f"{len(write_schedules.CHUNKS)} writers, {len(diagnostic_schedules.CASES)} diagnostics "
+          f"{len(schedule_plan('writes')['cases'])} writers, {len(schedule_plan('diagnostics')['cases'])} diagnostics "
           f"and {len(refine.FIXTURES)} Core equivalence proofs")
 
 

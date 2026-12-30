@@ -1,0 +1,232 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+// Nothing from the paths is spliced into a theorem before the complete
+// canonical document and its edits have been authenticated.
+fn selected(raw: &[u8], guard: bool) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_object::checked(&raw)?;
+    let data = if guard {
+        let start = field(&doc,0,b"paths");
+        let stop = std::json::end(&doc,start);
+        if stop <= start || stop > doc.len() { return None; }
+        std::json_order::sorted_ascii(&doc[start..stop])?
+    } else {
+        std::json_members::select_fields(&doc,0,b"[\"sail\",\"compiled\",\"refusals\"]")?
+    };
+    let line = std::bytes::concat(&data,b"\n")?;
+    let digest = std::sha256::hex(&line);
+    if guard {
+        if !equal(&digest,b"6ee2b231c9f1b44b586336dbc07e666035a5c05d4490cd076667a43cf2d1f28c") { return None; }
+    } else if !equal(&digest,b"6093a2b5a542d524c176063013dcb42ff94f8ad5d442e13d981a4ab056a7a9a5") {
+        return None;
+    }
+    Some(data)
+}
+
+fn paths(data: &[u8], key: &[u8], guard: bool, out: &mut Writer) -> Option<()> uses alloc {
+    let start = field(&data,0,&key);
+    let fields = if guard { std::bytes::copy(b"[\"allow\",\"buffer\",\"query\",\"wrapper\"]")? }
+        else { std::bytes::copy(b"[\"record\",\"wrapper\",\"sample\"]")? };
+    let names = array_offsets(&fields,0)?;
+    put(&mut out,b"\xe2\x9f\xa8");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&fields,names[i])?;
+        let rows = array_offsets(&data,field(&data,start,&name))?;
+        if i > 0 { put(&mut out,b",\n"); }
+        put(&mut out,b"[\n  ");
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let line = string(&data,rows[j])?;
+            if j > 0 { put(&mut out,b",\n  "); }
+            put(&mut out,&line);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"\xe2\x9f\xa9");
+    Some(())
+}
+
+fn layout(data: &[u8], key: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let rows = array_offsets(&data,field(&data,0,&key))?;
+    put(&mut out,b"\xe2\x9f\xa8");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\xe2\x9f\xa8");
+        number(&mut out,unsigned(&data,item(&data,rows[i],0))?);
+        put(&mut out,b",");
+        number(&mut out,unsigned(&data,item(&data,rows[i],1))?);
+        put(&mut out,b"\xe2\x9f\xa9");
+    }
+    put(&mut out,b"\xe2\x9f\xa9");
+    Some(())
+}
+
+fn theorem(data: &[u8], row: usize, guard: bool, target: bool, out: &mut Writer) -> Option<()> uses alloc {
+    let label = string(&data,item(&data,row,if guard { 1 } else { 0 }))?;
+    let key = string(&data,item(&data,row,if guard { 0 } else { 1 }))?;
+    let index = unsigned(&data,item(&data,row,2))?;
+    let changed = string(&data,item(&data,row,3))?;
+    let name = if target { std::bytes::concat(b"target",&label)? } else { std::bytes::concat(b"source",&label)? };
+    let base = if target { std::bytes::copy(b"compiled")? } else { std::bytes::copy(b"sail")? };
+    put(&mut out,b"\ntheorem ");
+    put(&mut out,&name);
+    put(&mut out,b" :\n    ");
+    if guard && equal(&key,b"allow") { put(&mut out,b"allowed"); }
+    else if guard && equal(&key,b"buffer") { put(&mut out,b"buffering"); }
+    else { put(&mut out,&key); }
+    put(&mut out,b" {");
+    put(&mut out,&base);
+    put(&mut out,b" with ");
+    put(&mut out,&key);
+    put(&mut out,b" := ");
+    put(&mut out,&base);
+    put(&mut out,b".");
+    put(&mut out,&key);
+    put(&mut out,b".set ");
+    number(&mut out,index);
+    put(&mut out,b" (");
+    put(&mut out,&changed);
+    put(&mut out,b")}");
+    if guard {
+        if equal(&key,b"buffer") { put(&mut out,b" unused"); }
+        else if !equal(&key,b"allow") { put(&mut out,b" false"); }
+        put(&mut out,b" \xe2\x89\xa0 some false");
+    } else if equal(&key,b"record") { put(&mut out,b" false \xe2\x89\xa0 some [.allowed false,.last false]"); }
+    else if equal(&key,b"wrapper") { put(&mut out,b" true \xe2\x89\xa0 some [.forward true]"); }
+    else { put(&mut out,b" true true false false \xe2\x89\xa0 some (history true true)"); }
+    put(&mut out,b" := by decide +kernel\n#print axioms ");
+    put(&mut out,&name);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+pub fn render(raw: &[u8], guard: bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let data = selected(&raw,guard)?;
+    let mut out = writer();
+    if guard {
+        put(&mut out,b"import BranchProfileGuards\n");
+        put(&mut out,b"import BranchProfileCode\n");
+        put(&mut out,b"namespace NiuePay.BranchProfileGateCode\n");
+        put(&mut out,b"open BranchHelper BranchProfileGuards\n");
+        put(&mut out,b"set_option autoImplicit false\n");
+        put(&mut out,b"set_option maxRecDepth 65536\n");
+        put(&mut out,b"set_option maxHeartbeats 100000000\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"def sail : Paths := ");
+        paths(&data,b"sail",true,&mut out)?;
+        put(&mut out,b"\n");
+        put(&mut out,b"def compiled : Paths := ");
+        paths(&data,b"compiled",true,&mut out)?;
+        put(&mut out,b"\n");
+        put(&mut out,b"def ranges : Layout Range := ");
+        layout(&data,b"ranges",&mut out)?;
+        put(&mut out,b"\n");
+        put(&mut out,b"def shifts : Layout Shift := ");
+        layout(&data,b"shifts",&mut out)?;
+        put(&mut out,b"\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"theorem src : Checked sail := by decide +kernel\n");
+        put(&mut out,b"theorem tgt : Checked compiled := by decide +kernel\n");
+        put(&mut out,b"theorem fields : Matched ranges shifts := by decide +kernel\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"def baseline : Inputs := \xe2\x9f\xa80,true,false,false,true,0,0x10000000,0,0x103604f\xe2\x9f\xa9\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"theorem boot : observe Range.read ranges baseline = some true \xe2\x88\xa7\n");
+        put(&mut out,b"    observe Shift.read shifts baseline = some true := by decide +kernel\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"theorem gate (u v : Owner) :\n");
+        put(&mut out,b"    allowed sail = some false \xe2\x88\xa7 allowed compiled = some false \xe2\x88\xa7\n");
+        put(&mut out,b"    enabled sail u = some false \xe2\x88\xa7 enabled compiled v = some false :=\n");
+        put(&mut out,b"  \xe2\x9f\xa8src.1,tgt.1,disabled src u,disabled tgt v\xe2\x9f\xa9\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"theorem paired (t b : Bool) (a c d e : Owner) :\n");
+        put(&mut out,b"    record sail BranchProfileCode.sail = record compiled BranchProfileCode.compiled \xe2\x88\xa7\n");
+        put(&mut out,b"    sample sail BranchProfileCode.sail t b a c = sample compiled BranchProfileCode.compiled t b d e := by\n");
+        put(&mut out,b"  obtain \xe2\x9f\xa8left,first\xe2\x9f\xa9 := writes src BranchProfileCode.src t b a c\n");
+        put(&mut out,b"  obtain \xe2\x9f\xa8right,second\xe2\x9f\xa9 := writes tgt BranchProfileCode.tgt t b d e\n");
+        put(&mut out,b"  exact \xe2\x9f\xa8left.trans right.symm,first.trans second.symm\xe2\x9f\xa9\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"theorem caller (x : Inputs) {b : Bool} (profile : observe Range.read ranges x = some b)\n");
+        put(&mut out,b"    (a c d e : Owner) {m : Model} (valid : Valid m) (cfg : Config) (s : State)\n");
+        put(&mut out,b"    (r : Request) (known : BranchInterpreter.code r \xe2\x89\xa0 some 134) :\n");
+        put(&mut out,b"    observe Shift.read shifts x = some b \xe2\x88\xa7\n");
+        put(&mut out,b"    interpret sail BranchProfileCode.sail b a c BranchCode.sail m cfg s r =\n");
+        put(&mut out,b"      interpret compiled BranchProfileCode.compiled b d e BranchCode.generated m cfg s r := by\n");
+        put(&mut out,b"  rw [\xe2\x86\x90 observed fields,agree src BranchProfileCode.src b a c BranchCode.src valid cfg s r known,\n");
+        put(&mut out,b"      agree tgt BranchProfileCode.tgt b d e BranchCode.tgt valid cfg s r known]\n");
+        put(&mut out,b"  exact \xe2\x9f\xa8profile,rfl\xe2\x9f\xa9\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"#print axioms src\n");
+        put(&mut out,b"#print axioms tgt\n");
+        put(&mut out,b"#print axioms fields\n");
+        put(&mut out,b"#print axioms boot\n");
+        put(&mut out,b"#print axioms gate\n");
+        put(&mut out,b"#print axioms paired\n");
+        put(&mut out,b"#print axioms caller\n");
+    } else {
+        put(&mut out,b"import BranchProfile\n");
+        put(&mut out,b"namespace NiuePay.BranchProfileCode\n");
+        put(&mut out,b"open BranchProfile BranchHelper\n");
+        put(&mut out,b"set_option autoImplicit false\n");
+        put(&mut out,b"set_option maxRecDepth 65536\n");
+        put(&mut out,b"set_option maxHeartbeats 100000000\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"def sail : Paths := ");
+        paths(&data,b"sail",false,&mut out)?;
+        put(&mut out,b"\n");
+        put(&mut out,b"def compiled : Paths := ");
+        paths(&data,b"compiled",false,&mut out)?;
+        put(&mut out,b"\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"theorem src : Checked sail := by decide +kernel\n");
+        put(&mut out,b"theorem tgt : Checked compiled := by decide +kernel\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"theorem paired (a t b x y : Bool) :\n");
+        put(&mut out,b"    record sail a = record compiled a \xe2\x88\xa7 wrapper sail t = wrapper compiled t \xe2\x88\xa7\n");
+        put(&mut out,b"    sample sail t b x y = sample compiled t b x y \xe2\x88\xa7 through sail t b x y = through compiled t b x y :=\n");
+        put(&mut out,b"  correspondence src tgt a t b x y\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"theorem caller {m : Model} (valid : Valid m) (cfg : Config) (s : State) (r : Request)\n");
+        put(&mut out,b"    (known : BranchInterpreter.code r \xe2\x89\xa0 some 134) (b c : Bool) :\n");
+        put(&mut out,b"    interpret sail b BranchCode.sail m cfg s r = interpret compiled c BranchCode.generated m cfg s r := by\n");
+        put(&mut out,b"  rw [agree src BranchCode.src valid cfg s r known,agree tgt BranchCode.tgt valid cfg s r known]\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"theorem cross {m n : Model} (left : Valid m) (right : Valid n) (cfg : Config)\n");
+        put(&mut out,b"    {s t : State} (same : Visible s t) {r : Request} (ordinary : Normal r)\n");
+        put(&mut out,b"    (known : BranchInterpreter.code r \xe2\x89\xa0 some 134) (b c : Bool) :\n");
+        put(&mut out,b"    \xe2\x88\x83 u v, interpret sail b BranchCode.sail m cfg s r = some u \xe2\x88\xa7\n");
+        put(&mut out,b"      interpret compiled c BranchCode.generated n cfg t r = some v \xe2\x88\xa7\n");
+        put(&mut out,b"      Visible u.state v.state \xe2\x88\xa7 u.announced = v.announced := by\n");
+        put(&mut out,b"  simp only [agree src BranchCode.src left cfg s r known,agree tgt BranchCode.tgt right cfg t r known]\n");
+        put(&mut out,b"  exact project left right cfg same ordinary\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"#print axioms src\n");
+        put(&mut out,b"#print axioms tgt\n");
+        put(&mut out,b"#print axioms paired\n");
+        put(&mut out,b"#print axioms caller\n");
+        put(&mut out,b"#print axioms cross\n");
+    }
+    let refusals = field(&data,0,b"refusals");
+    for side in 0usize..2 {
+        let edits = array_offsets(&data,item(&data,refusals,side))?;
+        for i in 0usize..edits.len() {
+            if i >= edits.len() { return None; }
+            theorem(&data,edits[i],guard,side == 1,&mut out)?;
+        }
+    }
+    if guard { put(&mut out,b"end NiuePay.BranchProfileGateCode\n"); }
+    else { put(&mut out,b"end NiuePay.BranchProfileCode\n"); }
+    finish(out)
+}

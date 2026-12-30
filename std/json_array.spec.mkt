@@ -399,3 +399,70 @@ example same_multiset(b"[1,]",b"[1]") admits None;
 example same_multiset(b"[]",b"[{\"x\":1,\"\\u0078\":1}]") admits None;
 example same_multiset(b"[]",b"[]true") admits None;
 example same_multiset(b"[]",b"") forbids Some(false);
+
+/// Format packed, unsigned little-endian words as a compact decimal JSON
+/// array. The width in bytes must be 1 through 8 and every word complete.
+/// The returned array can be decoded with little_endian_words.
+pub fn from_little_endian_words(data: &[u8], width: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => width > 0 && width <= 8 && data.len()%width == 0 && out.len() >= 2,
+        None => true,
+    };
+
+example from_little_endian_words([],1) admits Some([91,93]);
+example from_little_endian_words([1,0,0,1],2) admits Some([91,49,44,50,53,54,93]);
+example from_little_endian_words([0,1,0],3) admits Some([91,50,53,54,93]);
+example from_little_endian_words([255,255,255,255,255,255,255,255],8) admits
+    Some([91,49,56,52,52,54,55,52,52,48,55,51,55,48,57,53,53,49,54,49,53,93]);
+example from_little_endian_words([1],0) admits None;
+example from_little_endian_words([1],9) admits None;
+example from_little_endian_words([1,2,3],2) admits None;
+example from_little_endian_words([1],2) forbids Some([91,93]);
+
+/// Append a complete value to an initially empty list of JSON array
+/// elements. Quote UTF-8 text when quote is true. Otherwise validate
+/// and compact one JSON value. Insert the comma only on success.
+pub fn add(out: &mut Vec<u8>, value: &[u8], quote: bool) -> Option<()>
+    uses alloc
+    ensures match result {
+        Some(_) => out.len() > old(out).len(),
+        None => out.len() == old(out).len(),
+    };
+
+example add([] => [49],b" 1 ",false) admits Some(());
+example add([49] => [49,44,34,92,110,34],b"\n",true) admits Some(());
+example add([49] => [49,44,91,48,93],b"[ 0 ]",false) admits Some(());
+example add([49] => [49],b"1,2",false) admits None;
+example add([] => [],[255],true) admits None;
+example add([] => [],b"",true) forbids Some(());
+example add([49] => [],b"",false) forbids None;
+
+/// Append the value at pos in a validated compact document. As with
+/// add, check the result before closing the list with array.
+pub fn add_value(out: &mut Vec<u8>, doc: &[u8], pos: usize) -> Option<()>
+    uses alloc
+    ensures match result {
+        Some(_) => pos < doc.len() && out.len() > old(out).len(),
+        None => out.len() == old(out).len(),
+    };
+
+example add_value([] => [91,49,93],b"{\"a\":[1]}",5) admits Some(());
+example add_value([49] => [49,44,34,122,34],b"[\"z\"]",1) admits Some(());
+example add_value([49] => [49],b"[]",2) admits None;
+example add_value([] => [],b"",0) forbids Some(());
+example add_value([49] => [],b"true",4) forbids None;
+
+/// Close a list of JSON elements. Preserve insertion order and reject
+/// duplicate decoded object names at every depth. Return compact ASCII.
+pub fn array(items: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(data) => data.len() >= 2, None => true, };
+
+example array(b"") admits Some([91,93]);
+example array(b" 1, true ,{}") admits Some([91,49,44,116,114,117,101,44,123,125,93]);
+example array(b"\"\\u00e9\"") admits Some([91,34,92,117,48,48,101,57,34,93]);
+example array(b"1,") admits None;
+example array(b"{\"a\":1,\"\\u0061\":2}") admits None;
+example array(b"true") admits Some([91,116,114,117,101,93]);
+example array(b"true") forbids Some([]);

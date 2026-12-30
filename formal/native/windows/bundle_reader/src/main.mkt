@@ -1,0 +1,103 @@
+// Inspect the exact attested bytes without extracting archive-selected
+// paths. A separate host inflater verifies these ordered observations.
+use flate_crc::crc32;
+use flate_inflate::inflate;
+use flate_inflate::Inflated;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::zip::Member;
+
+const LIMIT:usize = 1073741824;
+
+fn digest(archive:&[u8], m:Member) -> Option<[u8;64]> uses alloc {
+    let start = m.start;
+    let stop = m.end;
+    if start > stop || stop > archive.len() || m.size > LIMIT { return None; }
+    if m.method == 0 {
+        if stop-start != m.size || crc32(&archive[start..stop]) != m.crc { return None; }
+        return Some(std::sha256::hex(&archive[start..stop]));
+    }
+    if m.method != 8 { return None; }
+    let mut data = std::bytes::repeat(0,m.size)?;
+    let mut used = Inflated { consumed:0, produced:0 };
+    let result_code = inflate(&archive[start..stop],0,&mut data,&mut used);
+    match result_code {
+        Ok(n) => {
+            if n != m.size || n != used.produced || used.consumed != stop-start { return None; }
+        },
+        Err(_) => { return None; },
+    }
+    if crc32(&data) != m.crc { return None; }
+    Some(std::sha256::hex(&data))
+}
+
+fn row(out:&mut Writer, name:&[u8], size:usize, pin:&[u8]) -> Option<()> uses alloc {
+    // ZIP uses slash separators even on Windows. Neither drive prefixes
+    // nor alternate stream names occur in a release inventory.
+    if !std::path::is_normal_relative(&name) ||
+        std::bytes::find(&name,b"\\",0) != name.len() ||
+        std::bytes::find(&name,b":",0) != name.len() { return None; }
+    let key = std::json_string::encode(&name)?;
+    put(&mut out,b"[");
+    put(&mut out,&key);
+    put(&mut out,b",");
+    number(&mut out,size as u64);
+    put(&mut out,b",\"");
+    put(&mut out,&pin);
+    put(&mut out,b"\"]");
+    Some(())
+}
+
+fn manifest(archive:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let d = std::zip::directory(&archive)?;
+    let mut indices:Vec<usize> = vec_new();
+    let n = d.entries.len();
+    if n == 0 || n != d.names.len() { return None; }
+    let mut total = 0usize;
+    for i in 0usize..n {
+        if i >= d.names.len() || i >= d.entries.len() { return None; }
+        let room = vec_try_reserve(&mut indices,1);
+        if !room { return None; }
+        vec_push(&mut indices,d.names[i].value);
+        let size = d.entries[i].size;
+        if total > LIMIT || size > LIMIT-total { return None; }
+        total = total+size;
+    }
+    // The standard ZIP reader indexes names in sorted lookup order.
+    // Return rows in central-directory order, including stored entries.
+    let order = std::permutation::inverse(&indices)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..n {
+        if i >= order.len() || i >= d.entries.len() { return None; }
+        let k = order[i];
+        if k >= d.names.len() || d.names[k].value != i { return None; }
+        let a = d.names[k].start;
+        let b = d.names[k].end;
+        if a >= b || b > archive.len() { return None; }
+        let m = d.entries[i];
+        let pin = digest(&archive,m)?;
+        if i > 0 { put(&mut out,b","); }
+        row(&mut out,&archive[a..b],m.size,&pin)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mut extra = [0u8;1];
+    let argc = os_arg(2,&mut extra);
+    if argc != -2 { return None; }
+    let bytes = std::file_args::read_argument(1,LIMIT)?;
+    manifest(&bytes)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(result_text) => { print_bytes(&result_text); 0 },
+        None => { eprint_bytes(b"invalid or duplicated Windows ZIP members\n"); 1 },
+    }
+}

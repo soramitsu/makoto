@@ -42,7 +42,8 @@ def _checker(package, *, binary=None):
     atexit.register(work.cleanup)
     stage = Path(work.name)
     if source in (root / "s1_contracts", root / "s1_counter", root / "s1_borrow",
-                  root / "s1_comparison", root / "s1_data", root / "windows/review_policy"):
+                  root / "s1_comparison", root / "s1_data", root / "windows/review_policy",
+                  root / "windows/bundle_zip", root / "windows/bundle_reader"):
         # Preserve the native ZIP and source-pin readers' relative dependencies.
         dependency = "toml_v1" if source.name in ("s1_comparison", "s1_data", "review_policy") else "flate2"
         library = root.parents[1] / "libraries" / dependency

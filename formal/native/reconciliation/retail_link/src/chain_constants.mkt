@@ -1,0 +1,188 @@
+// Independently check the moved Rust strings, constant records and dyld
+// fixups in the same immutable image used by the grouped frame checker.
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::macho::matches_name;
+use std::little_endian::load64;
+
+const BASE: u64 = 0x100000000;
+
+fn number(doc: &[u8], row: usize, i: usize) -> Option<u64> {
+    unsigned(&doc,item(&doc,row,i))
+}
+
+fn section(raw: &[u8], index: &[u8], segment: &[u8], name: &[u8]) -> Option<[u64;4]> uses alloc {
+    let segments = array_offsets(&index,field(&index,0,b"segments"))?;
+    let sections = array_offsets(&index,field(&index,0,b"sections"))?;
+    let mut found = false;
+    let mut bounds = [0u64;4];
+    for i in 0usize..sections.len() {
+        if i >= sections.len() { return None; }
+        let row = sections[i];
+        let s = number(&index,row,0)? as usize;
+        if s >= segments.len() { return None; }
+        let header = number(&index,segments[s],0)? as usize;
+        let label = number(&index,row,1)? as usize;
+        if matches_name(&raw,header,&segment) && matches_name(&raw,label,&name) {
+            if found { return None; }
+            found = true;
+            for j in 0usize..4usize { bounds[j] = number(&index,row,j+2)?; }
+        }
+    }
+    if !found || bounds[0] < BASE || bounds[0] > BASE+0x84000 ||
+       bounds[1] > 0x84000 || bounds[2] > 0x84000 || bounds[3] > 1 { return None; }
+    Some(bounds)
+}
+
+fn location(raw: &[u8], index: &[u8], offset: usize, value: &[u8]) -> Option<()> uses alloc {
+    if offset > 0x60000 || value.len() > 128 { return None; }
+    let segments = array_offsets(&index,field(&index,0,b"segments"))?;
+    let mut found = false;
+    for i in 0usize..segments.len() {
+        if i >= segments.len() { return None; }
+        let row = segments[i];
+        let header = number(&index,row,0)? as usize;
+        if matches_name(&raw,header,b"__TEXT") {
+            let size = number(&index,row,4)?;
+            let at = offset+0xf00;
+            if found || number(&index,row,1)? != BASE || number(&index,row,3)? != 0 ||
+                ((at+value.len()) as u64) > size || at+value.len() > raw.len() ||
+                !equal(&raw[at..at+value.len()],&value) { return None; }
+            found = true;
+        }
+    }
+    if !found { return None; }
+    Some(())
+}
+
+fn functions(raw: &[u8], index: &[u8]) -> Option<()> uses alloc {
+    let symbols = std::macho_index::text_symbols(&raw,&index)?;
+    let names = array_offsets(&symbols,0)?;
+    let rows = array_offsets(&index,field(&index,0,b"functions"))?;
+    let offsets = [0x3628u64,0x3080,0x11674,0x3ea9c,0x40948,0x4097c,0x40a60,0x13b10,0x13b30,0x21c30,0x445c0,0x1098c];
+    for i in 0usize..12usize {
+        let pc = offsets[i];
+        if pc > 0x84000 { return None; }
+        let mut named = false;
+        let mut start = false;
+        for j in 0usize..names.len() {
+            if j >= names.len() { return None; }
+            if number(&symbols,names[j],0)? == BASE+pc {
+                if named { return None; }
+                named = true;
+            }
+        }
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let row = rows[j];
+            if number(&index,row,0)? == BASE+pc {
+                if start || number(&index,row,1)? != pc { return None; }
+                let size = number(&index,row,2)?;
+                if size == 0 || size > 0x84000 || pc+size > raw.len() as u64 { return None; }
+                start = true;
+            }
+        }
+        if !named || !start { return None; }
+    }
+    Some(())
+}
+
+fn reject(label: &[u8], offset: usize) -> Option<()> uses alloc,io {
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,&label);
+    std::byte_writer::hexadecimal(&mut out,offset as u64,0);
+    std::byte_writer::put(&mut out,b"\n");
+    let msg = std::byte_writer::finish(out)?;
+    eprint_bytes(&msg);
+    None
+}
+
+fn slots(raw: &[u8], index: &[u8], patches: &[usize], bounds: &[u64;4],
+         first: usize, values: &[u64], pointers: u64) -> Option<()> uses alloc,io {
+    if values.len() > 6 || first > 0x84000 || bounds[0] < BASE || bounds[0] > BASE+0x84000 ||
+       bounds[1] > 0x84000 || bounds[3] != 1 || bounds[2] != bounds[0]-BASE ||
+       BASE+(first as u64) < bounds[0] ||
+       BASE+(first as u64)+8*(values.len() as u64) > bounds[0]+bounds[1] {
+        eprint_bytes(b"constant section\n");
+        return None;
+    }
+    for i in 0usize..values.len() {
+        if i >= 6 || i >= values.len() { return None; }
+        let slot = first+i*8;
+        let mut rebase = false;
+        for j in 0usize..patches.len() {
+            if j >= patches.len() { return None; }
+            let p = patches[j];
+            if number(&index,p,0)? == BASE+(slot as u64) {
+                if rebase || item(&index,p,1) != index.len() { return reject(b"constant slot 0x",slot); }
+                rebase = true;
+            }
+        }
+        if load64(&raw,slot) != values[i] || rebase != (((pointers >> (i as u32))&1) != 0) {
+            return reject(b"constant slot 0x",slot);
+        }
+    }
+    Some(())
+}
+
+fn globals(raw: &[u8], index: &[u8], patches: &[usize]) -> Option<()> uses alloc,io {
+    let bss = section(&raw,&index,b"__DATA",b"__bss")?;
+    let tls = section(&raw,&index,b"__DATA",b"__thread_vars")?;
+    if bss[3] != 0 || bss[0] > BASE+0x60cd0 || bss[1] > 0x84000 || bss[0]+bss[1] < BASE+0x60cd8 {
+        eprint_bytes(b"counter object\n");
+        return None;
+    }
+    let mut resolver = false;
+    for j in 0usize..patches.len() {
+        if j >= patches.len() { return None; }
+        let p = patches[j];
+        let addr = number(&index,p,0)?;
+        if addr == BASE+0x60cd0 {
+            eprint_bytes(b"counter object\n");
+            return None;
+        }
+        if addr == BASE+0x60c00 {
+            let a = number(&index,p,1)? as usize;
+            let b = number(&index,p,2)? as usize;
+            if resolver || a > b || b > raw.len() || !equal(&raw[a..b],b"__tlv_bootstrap") ||
+                number(&index,p,3)? != 1 || number(&index,p,4)? != 0 {
+                eprint_bytes(b"resolver slot\n");
+                return None;
+            }
+            resolver = true;
+        }
+    }
+    if !resolver || tls[3] != 1 || tls[0] != BASE+0x60c00 || tls[1] != 120 ||
+       tls[2] > 0x84000 || tls[2]+8 > raw.len() as u64 || load64(&raw,tls[2] as usize) != 0 {
+        eprint_bytes(b"resolver slot\n");
+        return None;
+    }
+    Some(())
+}
+
+pub fn check(raw: &[u8], index: &[u8]) -> Option<()> {
+    if raw.len() < 0x60c08 || raw.len() > 0x84000 || index.len() == 0 { return None; }
+    // Rust's assertion diagnostics include a formatting bytecode.
+    let equal_failure = [16u8,97,115,115,101,114,116,105,111,110,32,96,108,101,102,116,32,192,23,32,114,105,103,104,116,96,32,102,97,105,108,101,100,10,32,32,108,101,102,116,58,32,192,9,10,32,114,105,103,104,116,58,32,192,0];
+    let filename = [109u8,97,105,110,46,114,115,0];
+    let panic = [25u8,97,98,111,114,116,105,110,103,32,100,117,101,32,116,111,32,112,97,110,105,99,32,97,116,32,192,2,58,10,192,1,10,0];
+    if location(&raw,&index,0x4d439,b"==") == None { return reject(b"moved constant 0x",0x4d439); }
+    if location(&raw,&index,0x501c5,&filename) == None { return reject(b"moved constant 0x",0x501c5); }
+    if location(&raw,&index,0x50985,&equal_failure) == None { return reject(b"moved constant 0x",0x50985); }
+    if location(&raw,&index,0x5197d,&panic) == None { return reject(b"moved constant 0x",0x5197d); }
+    let bounds = section(&raw,&index,b"__DATA_CONST",b"__const")?;
+    let patches = array_offsets(&index,field(&index,0,b"patches"))?;
+    let closure = [0u64,8,8,BASE+0x3628,BASE+0x3080,BASE+0x3080];
+    let assertion = [0u64,8,8,BASE+0x11674];
+    let source = [BASE+0x510c5,7,35+(17u64 << 32)];
+    let diagnostics = [BASE+0x3ea9c,32,8,BASE+0x40948,BASE+0x4097c,BASE+0x40a60];
+    slots(&raw,&index,&patches,&bounds,0x5c3a0,&closure,56)?;
+    slots(&raw,&index,&patches,&bounds,0x5c0b0,&assertion,8)?;
+    slots(&raw,&index,&patches,&bounds,0x5c228,&source,1)?;
+    slots(&raw,&index,&patches,&bounds,0x5d570,&diagnostics,57)?;
+    functions(&raw,&index)?;
+    globals(&raw,&index,&patches)
+}

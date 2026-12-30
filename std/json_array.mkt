@@ -441,3 +441,52 @@ pub fn same_multiset(left: &[u8], right: &[u8]) -> Option<bool> {
     }
     Some(true)
 }
+
+pub fn from_little_endian_words(data: &[u8], width: usize) -> Option<Vec<u8>> {
+    if width == 0 || width > 8 || data.len()%width != 0 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let opened = append(&mut out,b"[");
+    if !opened { return None; }
+    let mut pos = 0usize;
+    while pos < data.len()
+        invariant pos <= data.len()
+        decreases data.len()-pos
+    {
+        if width > data.len()-pos { return None; }
+        let value = std::little_endian::load_uint(&data,pos,width)?;
+        if value > (u64::MAX as u128) { return None; }
+        if pos != 0 {
+            let comma = append(&mut out,b",");
+            if !comma { return None; }
+        }
+        let written = std::bytes::append_decimal(&mut out,value as u64);
+        if !written { return None; }
+        pos += width;
+    }
+    let closed = append(&mut out,b"]");
+    if !closed || out.len() < 2 { return None; }
+    Some(out)
+}
+
+pub fn add(out: &mut Vec<u8>, value: &[u8], quote: bool) -> Option<()> {
+    let data = if quote { std::json_string::encode(&value)? } else { std::json_text::compact(&value)? };
+    let part = if out.len() == 0 { data } else { std::bytes::concat(b",",&data)? };
+    if part.len() == 0 { return None; }
+    let ok = append(&mut out,&part);
+    if !ok { return None; }
+    Some(())
+}
+
+pub fn add_value(out: &mut Vec<u8>, doc: &[u8], pos: usize) -> Option<()> {
+    let stop = end(&doc,pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    let ok = add(&mut out,&doc[pos..stop],false);
+    ok
+}
+
+pub fn array(items: &[u8]) -> Option<Vec<u8>> {
+    let raw = std::template::render_one(b"[@0@]",&items)?;
+    let doc = std::json_order::compact_ascii(&raw)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}

@@ -1,0 +1,257 @@
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::json_value::boolean;
+use std::json::field;
+use std::bytes::equal;
+use std::bytes::copy;
+
+// Object order is also the order of origins in the SMT-LIB premises.
+// Each selector column is byte-aligned. Columns 1 through 6 use u64.
+fn label(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"image"); }
+    if i == 1 { return copy(b"stack"); }
+    if i == 2 { return copy(b"capture"); }
+    if i == 3 { return copy(b"header"); }
+    if i == 4 { return copy(b"output"); }
+    if i < 5 || i >= 13 { return None; }
+    let mut name = copy(b"column")?;
+    let ok = std::bytes::append_decimal(&mut name,(i-5) as u64);
+    if !ok { return None; }
+    Some(name)
+}
+
+fn index(name: &[u8]) -> Option<usize> uses alloc {
+    for i in 0usize..13usize {
+        let text = label(i)?;
+        if equal(&text,&name) { return Some(i); }
+    }
+    None
+}
+
+fn stride(i: usize) -> u64 {
+    if i == 5 || i == 12 { 1 } else { 8 }
+}
+
+fn length(i: usize) -> u64 {
+    if i == 0 { return 0x84000; }
+    if i == 1 { return 912; }
+    if i == 2 { return 8; }
+    if i == 3 { return 192; }
+    if i == 4 { return 96; }
+    if stride(i) == 1 { 1000000 } else { 8000000 }
+}
+
+pub fn region(i: usize) -> Option<Region> {
+    let name = label(i)?;
+    let size = length(i);
+    let alignment = if i == 0 { 16384u64 } else if i == 1 { 16u64 } else { stride(i) };
+    if i >= 13 || size == 0 || alignment == 0 { return None; }
+    Some(Region { name:name, size:size, alignment:alignment, writable:i == 1 || i == 4 })
+}
+
+fn empty() -> Extents {
+    Extents { events:[0u64;13], first:[0u64;13], end:[0u64;13], order:[0usize;13], count:0 }
+}
+
+fn reject(message: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+// Fold without deduplicating repeated sites. Keep first-use order so
+// queries and the corresponding solver responses have a stable order.
+fn record(t: &mut Extents, id: usize, lo: u64, hi: u64, write: bool) -> Option<()> uses io {
+    if id >= 13 || lo >= hi || hi > length(id) { return reject(b"object escape"); }
+    if write && id != 1 && id != 4 { return reject(b"write outside private objects"); }
+    let n = t.events[id];
+    if n == 0 {
+        let at = t.count;
+        if at >= 13 { return None; }
+        t.order[at] = id;
+        t.count = at+1;
+    }
+    if n == 0 || lo < t.first[id] { t.first[id] = lo; }
+    if hi > t.end[id] { t.end[id] = hi; }
+    if n == u64::MAX { return None; }
+    t.events[id] = n+1;
+    Some(())
+}
+
+pub fn objects(doc: &[u8], extras: usize) -> Option<Extents> {
+    let rows = array_offsets(&doc,extras)?;
+    let mut t = empty();
+    for i in 1usize..13usize {
+        record(&mut t,i,0,length(i),i == 1 || i == 4)?;
+    }
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[j])?;
+        if row.len() != 4 { return None; }
+        let name = string(&doc,row[0])?;
+        let id = index(&name)?;
+        let write = boolean(&doc,row[3])?;
+        if write && id != 1 && id != 4 {
+            eprint_bytes(b"read-only destination\n");
+            return None;
+        }
+        let lo = unsigned(&doc,row[1])?;
+        let hi = unsigned(&doc,row[2])?;
+        if id == 0 { eprint_bytes(b"uncovered objects\n"); return None; }
+        // Take the proposed hull to the solver even for an escaping
+        // byte, so the negative control exercises the wrap query.
+        if id >= 13 || lo >= hi || t.events[id] == u64::MAX { return None; }
+        let n = t.events[id];
+        t.events[id] = n+1;
+        if hi > t.end[id] { t.end[id] = hi; }
+    }
+    if t.count != 12 { return None; }
+    Some(t)
+}
+
+fn start(i: usize) -> u64 {
+    if i >= 16 { 1000000 } else { (i as u64)*65535 }
+}
+
+fn calls(doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    if rows.len() != 16 { return None; }
+    for i in 0usize..16usize {
+        if i >= rows.len() { return None; }
+        let pair = array_offsets(&doc,rows[i])?;
+        if pair.len() != 2 || unsigned(&doc,pair[0])? != start(i) ||
+           unsigned(&doc,pair[1])? != start(i+1) { return None; }
+    }
+    Some(())
+}
+
+pub fn ranges(doc: &[u8], pos: usize) -> bool {
+    if doc.len() == 0 { return false; }
+    match calls(&doc,pos) { Some(_) => true, None => false, }
+}
+
+// Stack offsets in the caller are relative to the batch entry SP.
+// The caller owns 160 + 176 + 32 bytes above the 544-byte batch frame.
+fn caller(t: &mut Extents, doc: &[u8], rows: &[usize]) -> Option<()> uses alloc,io {
+    let mut slots = [false;12];
+    record(&mut t,2,0,8,false)?;
+    record(&mut t,1,880,912,true)?;
+    record(&mut t,1,96,704,true)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 6 { return reject(b"bad caller event"); }
+        let owner = string(&doc,row[0])?;
+        let adapter = equal(&owner,b"adapter");
+        if !adapter && !equal(&owner,b"closure") { return reject(b"bad caller event"); }
+        let kind = string(&doc,row[2])?;
+        let at = unsigned(&doc,row[3])?;
+        let width = unsigned(&doc,row[4])?;
+        let write = match boolean(&doc,row[5]) {
+            Some(value) => value, None => { return reject(b"bad caller event"); },
+        };
+        if equal(&kind,b"stack") {
+            let lo = if adapter { 0u64 } else { 160u64 };
+            let hi = if adapter { 160u64 } else { 336u64 };
+            if at < lo || at > hi || width == 0 || width > hi-at || hi > 336 {
+                return reject(b"private stack escape");
+            }
+            if at % width != 0 { return reject(b"caller alignment"); }
+            record(&mut t,1,544+at,544+at+width,write)?;
+        } else if equal(&kind,b"capture") {
+            if adapter || at != 0 || width != 8 || write { return reject(b"capture access"); }
+            record(&mut t,1,888,896,false)?;
+        } else if equal(&kind,b"output") {
+            if adapter || !write || width != 8 || at % 8 != 0 { return reject(b"output overlap"); }
+            if at >= 96 { return reject(b"object escape"); }
+            let slot = (at/8) as usize;
+            if slot >= 12 || slots[slot] { return reject(b"output overlap"); }
+            slots[slot] = true;
+            record(&mut t,4,at,at+8,true)?;
+        } else {
+            if !equal(&kind,b"header") || !adapter || (at%24 != 8 && at%24 != 16) ||
+               width != 8 || write { return reject(b"header access"); }
+            if at >= 192 { return reject(b"object escape"); }
+            record(&mut t,3,at,at+8,false)?;
+        }
+    }
+    for i in 0usize..12usize {
+        if !slots[i] { return reject(b"partial result"); }
+    }
+    Some(())
+}
+
+fn batch_stack(t: &mut Extents, at: i64, width: u64, store: bool) -> Option<()> uses io {
+    if at < 0 {
+        if at < -544 || width == 0 || width > (0-at) as u64 {
+            return reject(b"batch frame escape");
+        }
+    } else if at >= 160 {
+        if at > 256 || width == 0 || width > (256-at) as u64 { return reject(b"ledger escape"); }
+    } else if store || (at != 0 && (at < 16 || at >= 144)) || width != 8 {
+        return reject(b"descriptor write or gap");
+    }
+    if at < -544 || at > 256 || width == 0 || width > 544 { return None; }
+    if at % (width as i64) != 0 { return reject(b"batch alignment"); }
+    let base = (544+at) as u64;
+    if base > 800 { return None; }
+    record(&mut t,1,base,base+width,store)
+}
+
+// A cursor ranges over the whole slice. A selector indexes the first
+// 257 bytes in a call whose lower bound is at least 1024 rows.
+fn batch(t: &mut Extents, doc: &[u8], pos: usize) -> Option<()> uses alloc,io {
+    let row = array_offsets(&doc,pos)?;
+    if row.len() != 4 { return None; }
+    let kind = string(&doc,row[1])?;
+    let width = unsigned(&doc,row[3])?;
+    let store = equal(&kind,b"store");
+    let offset = row[2];
+    for i in 0usize..16usize {
+        let lo = start(i);
+        let hi = start(i+1);
+        if hi > 1000000 || lo >= hi { return None; }
+        if store || equal(&kind,b"load") {
+            batch_stack(&mut t,signed(&doc,offset)?,width,store)?;
+        } else if std::json::is_value(&doc,offset,b"\"cursor\"") {
+            let id = match index(&kind) {
+                Some(n) => n, None => { return reject(b"column stride"); },
+            };
+            if id < 5 || id >= 13 || width != stride(id) || width > 8 { return reject(b"column stride"); }
+            if width == 1 { record(&mut t,id,lo,hi,false)?; }
+            else if width == 8 { record(&mut t,id,lo*8,hi*8,false)?; }
+            else { return reject(b"column stride"); }
+        } else {
+            if !equal(&kind,b"column0") || hi-lo < 1024 { return reject(b"unguarded selector"); }
+            let at = unsigned(&doc,offset)?;
+            if at > 257 || width == 0 || width > 257-at { return reject(b"selector escape"); }
+            record(&mut t,5,lo+at,lo+at+width,false)?;
+        }
+    }
+    Some(())
+}
+
+pub fn footprints(doc: &[u8], report: usize) -> Option<Extents> {
+    let chain = field(&doc,report,b"caller");
+    let lower = field(&doc,report,b"batch");
+    let a = array_offsets(&doc,field(&doc,chain,b"accesses"))?;
+    let b = array_offsets(&doc,field(&doc,lower,b"accesses"))?;
+    if a.len() != 146 || b.len() != 208 {
+        eprint_bytes(b"different access inventory\n");
+        return None;
+    }
+    if !ranges(&doc,field(&doc,chain,b"calls")) {
+        eprint_bytes(b"call ranges\n");
+        return None;
+    }
+    let mut t = empty();
+    caller(&mut t,&doc,&a)?;
+    for i in 0usize..b.len() {
+        if i >= b.len() { return None; }
+        batch(&mut t,&doc,b[i])?;
+    }
+    if t.count != 12 { eprint_bytes(b"uncovered objects\n"); return None; }
+    Some(t)
+}

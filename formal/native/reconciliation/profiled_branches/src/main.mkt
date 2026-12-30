@@ -1,0 +1,52 @@
+mod lower;
+mod witness;
+mod sources;
+mod tables;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"old") || equal(&mode,b"new") || equal(&mode,b"reference") || equal(&mode,b"target") {
+        let c = equal(&mode,b"reference") || equal(&mode,b"target");
+        let data = read_argument(2,201326592)?;
+        return sources::inspect(&data,c,equal(&mode,b"new") || equal(&mode,b"reference"));
+    }
+    if equal(&mode,b"sample") || equal(&mode,b"buffer") {
+        let data = read_argument(2,1048576)?;
+        return sources::rewrite(&data,equal(&mode,b"buffer"));
+    }
+    if equal(&mode,b"profile") || equal(&mode,b"guard") {
+        let data = read_argument(2,2097152)?;
+        return witness::render(&data,equal(&mode,b"guard"));
+    }
+    if equal(&mode,b"combine") {
+        let data = read_argument(2,4194304)?;
+        return tables::combine(&data);
+    }
+    if equal(&mode,b"omit") {
+        let n = path_argument(2)?;
+        let site = std::decimal::parse_u64(&n)?;
+        if site > usize::MAX as u64 { return None; }
+        let reference = read_argument(3,1048576)?;
+        let candidate = read_argument(4,1048576)?;
+        let dropped = tables::equivalent(&reference,&candidate,site as usize)?;
+        if dropped { return std::bytes::copy(b"true"); }
+        return std::bytes::copy(b"false");
+    }
+    if equal(&mode,b"lower") {
+        let n = path_argument(2)?;
+        let kind = path_argument(3)?;
+        let arg = path_argument(4)?;
+        let program = read_argument(5,1048576)?;
+        let slot = std::decimal::parse_u64(&n)?;
+        if slot >= 7 || (!equal(&kind,b"c") && !equal(&kind,b"sail")) { return None; }
+        return lower::lower(&program,slot as usize,equal(&kind,b"c"),&arg);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}
