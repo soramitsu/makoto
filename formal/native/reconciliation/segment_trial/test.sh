@@ -123,6 +123,27 @@ reject 'short file' slice ledger 95 2
 reject 'short file' slice ledger 97 0
 reject '' probe 6
 
+# The accesses of a chain link of the measured length, 537,384 bytes. The
+# layout is that of the original observer: the segment and the number of its
+# objects, three words for each object, then one mask byte for each byte.
+# The self-hosted runtime needs about 4.5 GB for this file.
+i=0
+while [ "$i" -lt 33 ]; do
+    "$bin" lengths "$i" 537384 | od -An -v -tu8 | tr -s ' ' '\n' | sed '/^$/d' >sizes
+    awk -v segment="$i" '
+        function word(v,  j) { for (j = 0; j < 8; j++) { printf "%02x", v%256; v = int(v/256) } }
+        NR == 1 { word(segment); word($1); next }
+        { word(NR); word(segment); word($1) }' sizes | xxd -r -p >record
+    total=$(awk 'NR > 1 { n += $1 } END { print n }' sizes)
+    head -c "$total" /dev/zero | tr '\000' "\\$(printf %03o $((i+1)))" >>record
+    cat record
+    i=$((i+1))
+done >long
+test "$(wc -c <long)" -eq 67886168
+"$bin" accesses 32 long >last
+cmp record last
+rm long
+
 if [ -n "${UNICORN_SDK:-}" ] && [ -n "${VECTOR_TRIALS:-}" ]; then
     "${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O2 \
         -I "$UNICORN_SDK/include" "$here/observe.c" "$UNICORN_SDK/lib/libunicorn.a" -lm -lpthread -o host
