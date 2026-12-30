@@ -6558,6 +6558,28 @@ worker and no other listener alias. Both checked shutdown frames
 satisfy the alias condition, including the empty record in slot 38.
 This does not require the scheduler to run every worker to completion.
 
+[General lexicographic recursion](HostTypedLexSource.lean) accepts
+a finite list of local integer or sequence length measures.
+A recursive edge decreases a selected component and preserves
+earlier ones. Later arguments can reset without a global bound.
+Calls to an earlier declaration also remain possible inside arguments.
+[The interpretation proof](HostTypedLexMeaning.lean) constructs a model
+of the equations and proves uniqueness. The checker retains the original
+generated goals and any outstanding driver obligations.
+
+[The example](HostTypedLexCases.lean) decodes a 3,000-byte program.
+Its postcondition depends on a nested call that resets the second
+argument. Three decrease claims and the postcondition hold. Changing
+the expected answer preserves decoding and generation but falsifies
+the goals. [The inconsistent example](HostTypedLexEmpty.lean) has no
+model. Quantifying only over models would then make every packet
+valid. The explicit interpretation check refuses it at any depth.
+
+[After the final worker](HostTypedExitLast.lean), an enabled exit
+of the listener is the only remaining step in the reference model.
+The proof permits completed tasks to remain in the table. It does
+not assume eventual worker retirement or prove physical reclamation.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

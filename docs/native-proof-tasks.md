@@ -42998,6 +42998,17 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   covers either listener frame and later running prefixes. Eight
   schedules exercised zero to three live workers, retirements and
   aliases. Eventual scheduling and general Core execution remain open.
+* Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedLexProbe.lean"`.
+  [The recursive example](../formal/lean/audit/S1/HostTypedLexCases.lean)
+  checks three decreases and a postcondition over a nested call. Its
+  changed postcondition is formally false. A second example exercises
+  three components. Five rank or equation edits and six input edits
+  failed. This rule still requires other calls to go to earlier
+  declarations. General mutual recursion is open.
+* [The last owner proof](../formal/lean/audit/S1/HostTypedExitLast.lean)
+  uses the same eight Echo schedules as the shutdown probe. Once all
+  workers retire, an enabled zero exit is the only possible step.
+  Actual completion still depends on the scheduler.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43037,8 +43048,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 34,355 declarations and 6,722 named conclusions
-in 2,349 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 34,909 declarations and 6,767 named conclusions
+in 2,362 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
