@@ -18,6 +18,31 @@ own_source() {
     holds "$1" 'if type=="array" and length==3 and (.[1]|type=="null" or type=="string") then .[1]!=null
         else error("not a proof row") end'
 }
+# check_source DIRECTORY MODULE EXPECTED [MESSAGE] compares complete bytes.
+check_source() {
+    source_label=${4:-unexpected generated proof source for $2}
+    present "$1/$2.lean"
+    if ! attempt "$work/same" comparison source "$1/$2.lean" "$3" || [ "$(cat "$work/same")" != ok ]; then
+        if ! $brief && [ -f "$work/same.log" ]; then cat "$work/same.log" >&2; fi
+        die "$source_label"
+    fi
+}
+# check_sources DIRECTORY JOBS [every] compares each row that has its own
+# source. The archive reader has already compared the modules of this
+# checkout. With `every`, a row without a source is a refusal.
+check_sources() {
+    while IFS= read -r row <&5; do
+        printf '%s' "$row" >"$work/row"
+        if own_source "$work/row"; then
+            source_module=$(jq -r '.[0]' "$work/row")
+            case $source_module in ''|*[!A-Za-z0-9_]*) die "invalid proof module $source_module" ;; esac
+            jq -j '.[1]' "$work/row" >"$work/expected"
+            check_source "$1" "$source_module" "$work/expected"
+        elif [ "${3:-}" = every ]; then
+            die "missing generated proof source for $(jq -r '.[0]' "$work/row")"
+        fi
+    done 5<"$2"
+}
 # object OUTPUT ROWS joins one-member objects in order.
 object() { jq -acjs 'add // {}' "$2" >"$1"; }
 model_kind() { if [ "$1" = writes ]; then echo writer; else echo reader; fi; }

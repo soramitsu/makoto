@@ -48,6 +48,7 @@ export_release() (
         cat "$scratch/result.log" >&2
         die "Windows archive production failed for $name"
     }
+    [ "$(cat "$scratch/result")" = ok ] || die "Windows archive production failed for $name"
     rm -rf "$scratch"
 )
 
@@ -59,6 +60,8 @@ checked_members() {
     { mkdir "$2" && cp "$1" "$2/archive.zip"; } || exit 1
     check "$2/manifest" bundle_reader "$2/archive.zip"
     jq -r '.[][0]' "$2/manifest" >"$2/names" || exit 1
+    LC_ALL=C sort -u "$2/names" >"$2/unique" || exit 1
+    [ "$(wc -l <"$2/unique")" = "$(wc -l <"$2/names")" ] || die 'mismatched or duplicated Windows ZIP member'
     unzip -Z1 "$2/archive.zip" >"$2/listed" || die 'mismatched or duplicated Windows ZIP member'
     cmp -s "$2/names" "$2/listed" || die 'mismatched or duplicated Windows ZIP member'
     jq -r '.[]|"\(.[2]) \(.[1]) \(.[0])"' "$2/manifest" >"$2/rows" || exit 1
@@ -119,6 +122,7 @@ check_group() {
     while IFS= read -r name <&4; do
         verified_release "$1/$name.zip" "$2" "$name" "$6/$name"
         count=$(cat "$6/$name/count")
+        case $count in ''|*[!0-9]*) die "invalid witness count $count" ;; esac
         find_member "$6/$name" subject.json
         cp "$member_path" "$6/$name.subject"
         if $5; then

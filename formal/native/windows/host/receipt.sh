@@ -30,7 +30,8 @@ specifications() {
     spec_count=$(jq '.files|length' "$spec_dir/request")
     spec_index=0
     while [ "$spec_index" -lt "$spec_count" ]; do
-        jq -j --argjson i "$spec_index" '.files[$i][1]' "$spec_dir/request" | xxd -r -p >"$spec_dir/$spec_index"
+        jq -j --argjson i "$spec_index" '.files[$i][1]' "$spec_dir/request" >"$spec_dir/hex"
+        unhex "$spec_dir/hex" >"$spec_dir/$spec_index"
         spec_index=$((spec_index+1))
     done
 }
@@ -107,6 +108,7 @@ check_producer_options() {
     if ! attempt "$work/producer.ok" build_identity arguments "$work/producer"; then
         refuse_usage "$(head -n 1 "$work/producer.ok.log")"
     fi
+    [ "$(cat "$work/producer.ok")" = ok ] || refuse_usage 'invalid Windows producer arguments'
 }
 
 # verify_inputs OUTPUT DIRECTORY ARCH writes the attested producer and the

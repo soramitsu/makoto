@@ -100,6 +100,51 @@ for shell in $shells; do
 done
 echo 'Refused eight malformed proof rows.'
 
+# A checker consents with the word ok. Its status alone is not an answer.
+# A row without a source counts only where the caller allows one.
+cat >steps <<'EOF'
+set -eu
+win=$1
+. "$win/host/common.sh"
+for part in receipt approval bundles schedules; do . "$win/host/$part.sh"; done
+shift
+"$@"
+finished=yes
+EOF
+printf '#!/bin/sh\necho no\n' >reluctant
+chmod +x reluctant
+printf '["Model",null,[]]\n' >rows
+printf '{}' >verdict
+mkdir -p two exported
+: >two/a
+: >two/b
+# Two members with one name. Both are empty, so that reading them by name
+# gives the right bytes twice.
+( cd two && zip -q -X ../two.zip a b )
+LC_ALL=C tr b a <two.zip >same.zip
+nothing=$(shasum -a 256 two/a | cut -d ' ' -f1)
+printf '#!/bin/sh\nprintf "%%s" '"'"'[["a",0,"%s"],["a",0,"%s"]]'"'"'\n' "$nothing" "$nothing" >repeating
+chmod +x repeating
+for shell in $shells; do
+    refuse 1 'Windows contributor review differs from the externally approved scope' \
+        env MAKOTO_REVIEW_POLICY="$tmp/reluctant" "$shell" ./steps "$win" check_delegation sha256:0
+    refuse 2 'compare_targets.sh: error: invalid Windows producer arguments' \
+        env MAKOTO_BUILD_IDENTITY="$tmp/reluctant" "$shell" "$win/compare_targets.sh" two
+    refuse 1 'Windows archive production failed for two' \
+        env MAKOTO_BUNDLE_ZIP="$tmp/reluctant" "$shell" "$win/release_bundle.sh" export exported two two verdict
+    "$shell" ./steps "$win" check_sources two rows
+    refuse 1 'missing generated proof source for Model' "$shell" ./steps "$win" check_sources two rows every
+    printf 0aff >text
+    same "$("$shell" ./steps "$win" unhex text | xxd -p)" 0aff
+    for text in 0 zz0a 0azz '0a ff' 0A; do
+        printf '%s' "$text" >text
+        refuse 1 'invalid hexadecimal text' "$shell" ./steps "$win" unhex text
+    done
+    refuse 1 'mismatched or duplicated Windows ZIP member' \
+        env MAKOTO_BUNDLE_READER="$tmp/repeating" "$shell" ./steps "$win" checked_members same.zip "same.$shell"
+done
+echo 'Refused three silent checkers, a missing source, five wrong hexadecimal texts and a repeated member.'
+
 # The interpreter names the exit status of the program it ran. A stopped
 # interpreter differs from that record or leaves none. Octet really returns
 # statuses that a shell also uses for signals.
@@ -249,13 +294,25 @@ sed "s/\"reviewer\":\"$signer\"/\"reviewer\":\"$other\",&/" signatures.json >rep
 for file in forged hidden repeated; do
     if cmp -s signatures.json "$file.json"; then echo "unchanged $file signatures" >&2; exit 1; fi
 done
-approval=$hosts/approval.sh
+own_approval=$approval approval=$hosts/approval.sh
+# The policy reader writes the number of reviewers as an integer.
+cat >decimal <<'EOF'
+#!/bin/sh
+"$policy_reader" "$@" >"$0.out" || exit 1
+sed 's/"required":2/&.0/' "$0.out"
+EOF
+chmod +x decimal
 for shell in $shells; do
     cp signatures.json "$reviews/signatures.json"
     same "$(bundle good)" 'aarch64 reviewed octet checked 11 witnesses'
     refuse 1 'invalid Windows review policy or detached signatures' bundle forged
     refuse 1 'invalid Windows review policy or detached signatures' record "$(signatures a:a c:c)"
     grep -Fxq 'CI fixture keys cannot authorize a production release' error
+    (
+        export MAKOTO_REVIEW_POLICY="$tmp/decimal"
+        approval=$own_approval
+        refuse 1 'invalid review identity or threshold' record "$(signatures a:a c:c)"
+    )
     cp forged.json "$reviews/signatures.json"
     refuse 1 'invalid signature for trusted reviewer' bundle forged
     # The last of two equal names is the valid one for the archive. In the
@@ -415,11 +472,12 @@ refuse 1 "$failed unexpected scheduler history" probe x86_64 MODEL_HISTORY=inval
 refuse 1 "$failed unexpected Windows I/O observation" probe x86_64 MODEL_WALK=1
 refuse 1 "$failed clang did not compile runtime.c" probe x86_64 MODEL_FAILURE=clang.exe
 refuse 1 "$failed mklink failed" probe x86_64 MODEL_FAILURE=cmd.exe
+refuse 1 "$failed cannot read .more at cut 2" probe x86_64 MODEL_FOLDER=2
 for fault in MODEL_COPY=4 MODEL_COPY=9 MODEL_EXTRA=2 MODEL_OFFSET=1; do
     if probe x86_64 "$fault" >partial 2>error; then echo "accepted $fault" >&2; exit 1; fi
     tail -n 1 error | grep -Eq "^$failed unexpected publication at cut [0249] with status 2000[1-9]: "
 done
-echo 'Matched the modeled probe and refused nine wrong Windows observations.'
+echo 'Matched the modeled probe and refused ten wrong Windows observations.'
 
 if [ -z "${CLANG:-}" ]; then
     echo 'Skipped the service objects. Set CLANG to a Clang that targets Windows to check them.'

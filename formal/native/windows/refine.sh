@@ -71,7 +71,8 @@ interpret_release() (
     : >"$directory/runs"
     while IFS= read -r row <&4; do
         data=${row#input }
-        printf '%s' "$data" | xxd -r -p >"$directory/input"
+        printf '%s' "$data" >"$directory/input.hex"
+        unhex "$directory/input.hex" >"$directory/input"
         interpret "$kamotsu" "$package" "$core" "$directory/input" "$directory/result"
         hex "$directory/result" >"$directory/result.hex"
         jq -cn --arg data "$data" --rawfile output "$directory/result.hex" --argjson status "$reference_status" \
@@ -406,7 +407,9 @@ replay_reader() {
     encode --slurpfile batches "$work/batches" --slurpfile conclusion "$work/conclusion" \
         '.+{batches:$batches,conclusion:$conclusion[0]}' "$work/transcript" >"$work/complete"
     check "$work/branches" reader_plans verify "$work/complete"
-    echo "$arch reader translation checked for all byte streams, at most $bound reads, $(cat "$work/branches") branches, $batches batches"
+    branches=$(cat "$work/branches")
+    case $branches in ''|*[!0-9]*) die "invalid branch count $branches" ;; esac
+    echo "$arch reader translation checked for all byte streams, at most $bound reads, $branches branches, $batches batches"
 }
 without_newline() {
     # Remove exactly one final newline from the canonical Core text.
@@ -438,7 +441,7 @@ reader() {
             printf '{"unsigned":true}' >"$work/origin"
         fi
         reader_binding "$work/entry" "$opt_inputs" "$arch" "$layout"
-        image=$opt_inputs/escape.exe
+        image=$work/entry.release/escape.exe
         makotoc=$(realpath "$opt_makotoc")
         package=$win/fixtures/escape status=0
         ( cd "$package" && PATH='' KAMOTSU_EVIDENCE_CACHE=off "$makotoc" emit-core "$(host_path "$package")" </dev/null ) \

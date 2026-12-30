@@ -39,29 +39,6 @@ read_report() {
     rm "$1.result" "$1.request"
 }
 
-# check_source DIRECTORY MODULE EXPECTED [MESSAGE] compares complete bytes.
-check_source() {
-    source_label=${4:-unexpected generated proof source for $2}
-    present "$1/$2.lean"
-    if ! attempt "$work/same" comparison source "$1/$2.lean" "$3" || [ "$(cat "$work/same")" != ok ]; then
-        if ! $brief && [ -f "$work/same.log" ]; then cat "$work/same.log" >&2; fi
-        die "$source_label"
-    fi
-}
-# check_sources DIRECTORY JOBS compares each row that has its own source.
-# The archive reader has already compared the modules of this checkout.
-check_sources() {
-    while IFS= read -r row <&5; do
-        printf '%s' "$row" >"$work/row"
-        if own_source "$work/row"; then
-            source_module=$(jq -r '.[0]' "$work/row")
-            case $source_module in ''|*[!A-Za-z0-9_]*) die "invalid proof module $source_module" ;; esac
-            jq -j '.[1]' "$work/row" >"$work/expected"
-            check_source "$1" "$source_module" "$work/expected"
-        fi
-    done 5<"$2"
-}
-
 # check_entries DIRECTORY ARCH REPORT IMAGES recovers each complete PE
 # literal, including trailing zeros, and regenerates the entry theorems.
 check_entries() {
@@ -76,7 +53,8 @@ check_entries() {
         encode --arg arch "$2" '{mode:"program",arch:$arch,artifact}' "$work/entry" >"$work/recover"
         check_as "wrong PE declaration or bytes in $source_path" "$4/$name.exe" report_checks "$work/recover" "$source_path"
         rm -f "$4/$name.exe.log"
-        jq -j .stdout_hex "$work/entry" | xxd -r -p >"$work/stdout"
+        jq -j .stdout_hex "$work/entry" >"$work/stdout.hex"
+        unhex "$work/stdout.hex" >"$work/stdout"
         entry_proof "$work/expected" "$2" "$4/$name.exe" "$name" "$work/stdout" "$(jq -c .exit_status "$work/entry")" "$mutations"
         check_source "$1" "$(title "$name")" "$work/expected" \
             "entry theorems differ from the reported observations for $name"
@@ -107,7 +85,7 @@ check_table() {
         '{kind:$kind,arch:$arch,case:$case,entry:$entry[0],binary:$table[0].binary,frames:$table[0].frames,links:$table[0].links}' \
         --arg kind "$3" --arg arch "$2" --arg case "$5" --slurpfile entry "$6" --slurpfile table "$work/table"
     jq -c '.[][]' "$work/waves" >"$work/rows"
-    check_sources "$1" "$work/rows"
+    check_sources "$1" "$work/rows" every
 }
 
 # check_controls DIRECTORY ARCH IMAGES REPORT KIND PLAN
@@ -255,8 +233,8 @@ reader_claims() {
         if $has_unsigned; then layout=inputs; else layout=signed; fi
         reader_binding "$work/reader-entry" "$1/$arch" "$arch" "$layout"
         check "$work/reader-core.$arch" reader_plans core "$archive"
-        reader_archive "$work/reader-digest" check "$archive" "$arch" "$1/$arch/escape.exe" "$work/reader-core.$arch" \
-            "$work/reader-entry" "$origin" "$(jq -r .entries.octet.toolchain "$report")"
+        reader_archive "$work/reader-digest" check "$archive" "$arch" "$work/reader-entry.release/escape.exe" \
+            "$work/reader-core.$arch" "$work/reader-entry" "$origin" "$(jq -r .entries.octet.toolchain "$report")"
         jq -c --arg arch "$arch" --rawfile digest "$work/reader-digest" '{($arch):[.goals,$digest]}' \
             "$work/reader-entry" >>"$work/reader.rows"
     done

@@ -145,7 +145,8 @@ check_publication() {
         : >"$work/files.rows"
         for path in "$cut/d"/* "$cut/d"/.[!.]* "$cut/d"/..?*; do
             if [ ! -e "$path" ] && [ ! -L "$path" ]; then continue; fi
-            od -An -v -tu1 "$path" | jq -cs --arg name "${path##*/}" '{($name):.}' >>"$work/files.rows"
+            { [ -f "$path" ] && od -An -v -tu1 "$path" >"$work/file"; } || die "cannot read ${path##*/} at cut $step"
+            jq -cs --arg name "${path##*/}" '{($name):.}' "$work/file" >>"$work/files.rows"
         done
         linked=false
         if [ -e "$cut/d/live" ] && [ -e "$cut/d/tmp" ] && [ "$cut/d/live" -ef "$cut/d/tmp" ]; then linked=true; fi
@@ -234,7 +235,8 @@ check_object() {
     set -- "$work/mode" "$work/arch" "$objects/services.obj"
     section=0
     while IFS= read -r encoded <&4; do
-        printf '%s' "$encoded" | xxd -r -p >"$work/section.$section"
+        printf '%s' "$encoded" >"$work/section.hex"
+        unhex "$work/section.hex" >"$work/section.$section"
         set -- "$@" "$work/section.$section"
         section=$((section+1))
     done 4<"$work/sections"

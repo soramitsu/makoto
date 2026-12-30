@@ -45,6 +45,7 @@ case $name in
                     done
                 case $1 in 4|5|9) if [ "$1" != "${MODEL_COPY:-}" ]; then ln -f d/live d/tmp; fi ;; esac
                 if [ "$1" = "${MODEL_EXTRA:-}" ]; then : >d/.more; fi
+                if [ "$1" = "${MODEL_FOLDER:-}" ]; then mkdir d/.more; fi
                 echo $((20000+$1+${MODEL_OFFSET:-0})) ;;
             2)
                 test "$2" = walk

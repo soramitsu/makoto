@@ -225,7 +225,15 @@ attach() {
     tail -c +2
 }
 present() { [ -f "$1" ] || die "missing input $1"; }
-hex() { present "$1"; od -An -v -tx1 "$1" | tr -d ' \n'; }
+# A file that od cannot read to its end leaves text that is not hexadecimal.
+hex() { present "$1"; { od -An -v -tx1 "$1" || echo 'unreadable'; } | tr -d ' \n'; }
+# unhex TEXT-FILE writes the bytes. xxd alone would skip or cut other text.
+unhex() {
+    present "$1"
+    digits=$(($(wc -c <"$1")))
+    [ $((digits%2)) = 0 ] && [ "$(($(tr -cd '0-9a-f' <"$1" | wc -c)))" = "$digits" ] || die 'invalid hexadecimal text'
+    xxd -r -p <"$1"
+}
 lines() {
     # shellcheck disable=SC2016
     jq -acRs 'gsub("\r\n";"\n")|split("\n")|if .[-1]=="" then .[:-1] else . end' "$1"

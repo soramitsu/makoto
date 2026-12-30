@@ -17,12 +17,17 @@ reader_input() (
         --rawfile term "$output.term" --rawfile tree "$output.tree"
 )
 # reader_binding OUTPUT INPUTS ARCH inputs|signed writes the archive entry.
+# OUTPUT.release keeps the bytes it was bound to for the later steps.
 reader_binding() (
     output=$1 inputs=$2 arch=$3
     check "$output.layout" reader_plans "$4" "$inputs"
-    bind_release bind "$output.bound" escape 5 "$arch" "$inputs/escape.exe" "$inputs/escape.ofuda" "$inputs/escape.json"
-    encode '{core:.[0],toolchain:.[1]}' "$output.bound" | attach verdict "$inputs/escape.json" >"$output.request"
-    check "$output" reader_plans entry "$output.request" "$inputs/escape.ofuda"
+    release=$output.release
+    rm -rf "$release"
+    mkdir "$release"
+    cp "$inputs/escape.exe" "$inputs/escape.ofuda" "$inputs/escape.json" "$release/"
+    bind_release bind "$output.bound" escape 5 "$arch" "$release/escape.exe" "$release/escape.ofuda" "$release/escape.json"
+    encode '{core:.[0],toolchain:.[1]}' "$output.bound" | attach verdict "$release/escape.json" >"$output.request"
+    check "$output" reader_plans entry "$output.request" "$release/escape.ofuda"
 )
 # reader_archive OUTPUT check|publish DIRECTORY ARCH IMAGE CORE ENTRY ORIGIN
 # [TOOLCHAIN | DESTINATION] regenerates the input declaration from the

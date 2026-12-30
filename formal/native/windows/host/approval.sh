@@ -32,7 +32,8 @@ fixture_reviews() {
 
 check_delegation() {
     printf '%s' "$1" >"$work/delegated"
-    check "$work/delegated.ok" review_policy delegation "$work/delegated" "$reviews"
+    agree 'Windows contributor review differs from the externally approved scope' \
+        review_policy delegation "$work/delegated" "$reviews"
 }
 
 # check_signatures OUTPUT operator|fixture SUBJECT POLICY SIGNATURES
@@ -50,8 +51,8 @@ check_signatures() (
         *) die "unknown review role $role" ;;
     esac
     jq -e --arg subject "$(digest review "$subject")" --arg policy "$(sha256 "$policy")" '
-        .subject==$subject and .policy_sha256==$policy and (.required|type)=="number" and
-        .required>=1 and .required<=(.reviewers|length) and (.required|floor)==.required and
+        .subject==$subject and .policy_sha256==$policy and
+        (.required|type)=="number" and (.required|tojson|test("^[1-9][0-9]*$")) and .required<=(.reviewers|length) and
         .reviewers==(.reviewers|unique) and all(.reviewers[];test("^[0-9a-f]{64}$"))' \
         "$scratch/record" >/dev/null || die 'invalid review identity or threshold'
     find_openssl
@@ -60,8 +61,10 @@ check_signatures() (
     verified=0
     while IFS= read -r key; do
         # RFC 8410 public key with the 32 bytes from the policy.
-        printf '302a300506032b6570032100%s' "$key" | xxd -r -p >"$scratch/key"
-        jq -j --arg key "$key" '.[$key]' "$signatures" | xxd -r -p >"$scratch/signature"
+        printf '302a300506032b6570032100%s' "$key" >"$scratch/key.hex"
+        jq -j --arg key "$key" '.[$key]' "$signatures" >"$scratch/signature.hex" || exit 1
+        unhex "$scratch/key.hex" >"$scratch/key" || exit 1
+        unhex "$scratch/signature.hex" >"$scratch/signature" || exit 1
         "$ssl" pkeyutl -verify -pubin -keyform DER -inkey "$scratch/key" -rawin -in "$subject" \
             -sigfile "$scratch/signature" >"$scratch/openssl" 2>&1 </dev/null || {
             cat "$scratch/openssl" >&2
