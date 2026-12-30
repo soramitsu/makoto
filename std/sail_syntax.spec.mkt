@@ -1,0 +1,153 @@
+use std::json_pool::Table;
+use std::json_pool::empty_table;
+use std::json_pool::entries;
+
+/// Restricted readers for the Arm instruction bodies. Sail expressions
+/// retain bit concatenation, typed literals and matches. Generated C has
+/// its own grammar for declarations, labels, short-circuit tests and jumps.
+/// Neither grammar executes the input.
+///
+/// Trees are JSON arrays with a leading tag, held in terms. Expressions:
+/// `var` and `ref` hold a name, `lit` and `string` the source spelling,
+/// `call` a name and arguments, `slice` a value and two bounds, `if` a
+/// test and two values, `not`, `set`, `block`, and operators by spelling.
+/// Statements: `assign` (name, value, let), `eval`, `replace`, `flags`,
+/// `tuple`, `each`, `match` and `if`. C adds `declare`, `label`, `goto`
+/// and `return`.
+///
+/// The words end with `<end>`. Pos counts words. Set execution to give an
+/// undefined value the width of its declaration, and indexed to read
+/// nested targets such as `x[a][b] = y`. A refusal leaves its text in
+/// error and every later read fails.
+pub struct Reader {
+    pub c: bool,
+    pub execution: bool,
+    pub indexed: bool,
+    pub words: Vec<Vec<u8>>,
+    pub pos: usize,
+    pub width: Option<usize>,
+    pub error: Vec<u8>,
+    pub terms: Table,
+}
+
+/// A reader at one position, for examples.
+pub spec fn sample(c: bool, words: Vec<Vec<u8>>, pos: usize, error: Vec<u8>, terms: Table) -> Reader {
+    Reader { c:c, execution:false, indexed:false, words:words, pos:pos, width:None, error:error,
+             terms:terms }
+}
+
+/// Split UTF-8 text into words. C drops block comments and Sail keeps
+/// them as words, which no production accepts.
+pub fn reader(text: &[u8], c: bool) -> Reader
+    uses alloc
+    ensures result.c == c && result.pos == 0 && !result.execution && !result.indexed;
+example reader(b"",true) admits sample(true,[[60,101,110,100,62]],0,[],empty_table());
+example reader(b"",true) forbids sample(false,[],0,[],empty_table());
+
+/// Start again with each occurrence of a phrase replaced, from left to
+/// right. Phrases are words separated by single spaces. In before, a
+/// question mark alone matches any word. In after, the nth question mark
+/// stands for the nth word matched that way, also within a longer word.
+/// A dialect can use this to spell its own forms in the words of these
+/// grammars. A word that starts like an identifier is read as one, so
+/// putting `r.?` for `r . ?` makes the fields of r assignable. The result
+/// keeps the flags and the refusal of p, and holds no trees.
+pub fn substitute(p: &Reader, before: &[u8], after: &[u8]) -> Option<Reader>
+    uses alloc
+    ensures match result {
+        Some(q) => q.c == p.c && q.pos == 0 && q.execution == p.execution && q.indexed == p.indexed,
+        None => true,
+    };
+example substitute(sample(false,[[97],[46],[98],[60,101,110,100,62]],0,[],empty_table()),b"a . ?",b"a.?")
+    admits Some(sample(false,[[97,46,98],[60,101,110,100,62]],0,[],empty_table()));
+example substitute(sample(false,[],0,[],empty_table()),b"a",b"b") admits None;
+example substitute(sample(false,[],0,[],empty_table()),b"a",b"b") forbids Some(sample(true,[],0,[],empty_table()));
+
+/// Record the first refusal. The result is always None.
+pub fn refuse(p: &mut Reader, reason: &[u8]) -> Option<usize>
+    uses alloc
+    ensures result == None && p.pos == old(p).pos;
+example refuse(sample(true,[],0,[],empty_table()) => sample(true,[],0,[120],empty_table()),b"x") admits None;
+example refuse(sample(true,[],0,[],empty_table()) => sample(true,[],0,[120],empty_table()),b"x") forbids Some(0);
+
+/// Compare the word at an offset from the position.
+pub fn at(p: &Reader, offset: usize, word: &[u8]) -> bool
+    ensures result ==> p.pos + offset < p.words.len();
+example at(sample(true,[[97],[98]],0,[],empty_table()),1,b"b") == true;
+example at(sample(true,[[97]],0,[],empty_table()),1,b"b") == false;
+example at(sample(true,[[97]],0,[],empty_table()),1,b"b") != true;
+
+/// Whether every word has been read without a refusal.
+pub fn complete(p: &Reader) -> bool
+    ensures result ==> p.error.len() == 0 && p.pos < p.words.len();
+example complete(sample(true,[],0,[],empty_table())) == false;
+example complete(sample(true,[],0,[],empty_table())) != true;
+
+/// Skip one word if it is next.
+pub fn optional(p: &mut Reader, word: &[u8]) -> bool
+    ensures result ==> p.pos == old(p).pos + 1
+    ensures !result ==> p.pos == old(p).pos;
+example optional(sample(true,[[97]],0,[],empty_table()) => sample(true,[[97]],1,[],empty_table()),b"a") == true;
+example optional(sample(true,[[97]],0,[],empty_table()) => sample(true,[[97]],0,[],empty_table()),b"b") == false;
+example optional(sample(true,[[97]],0,[],empty_table()) => sample(true,[[97]],0,[],empty_table()),b"b") != true;
+
+/// Read one given word. The refusal lists up to seven words found.
+pub fn expect(p: &mut Reader, word: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => p.pos == old(p).pos + 1, None => p.pos == old(p).pos, };
+example expect(sample(true,[[97]],0,[],empty_table()) => sample(true,[[97]],1,[],empty_table()),b"a") admits Some(());
+example expect(sample(true,[[97]],1,[120],empty_table()) => sample(true,[[97]],1,[120],empty_table()),b"a") forbids Some(());
+
+/// Read any word before the end.
+pub fn take(p: &mut Reader) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => p.pos == old(p).pos + 1, None => p.pos == old(p).pos, };
+example take(sample(true,[[97]],0,[],empty_table()) => sample(true,[[97]],1,[],empty_table())) admits Some([97]);
+example take(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table())) forbids Some([97]);
+
+/// Read an identifier. A leading apostrophe is dropped.
+pub fn identifier(p: &mut Reader) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => p.pos == old(p).pos + 1, None => true, };
+example identifier(sample(false,[[39,78]],0,[],empty_table()) => sample(false,[[39,78]],1,[],empty_table())) admits Some([78]);
+example identifier(sample(false,[],0,[],empty_table()) => sample(false,[],0,[],empty_table())) forbids Some([]);
+
+/// Read an expression whose operators bind at least as tightly as
+/// minimum. Zero reads a complete expression. The result is a term.
+pub fn expression(p: &mut Reader, minimum: u8) -> Option<usize>
+    uses alloc
+    ensures match result { Some(id) => id < entries(p.terms), None => true, };
+example expression(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table()),0) admits None;
+example expression(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table()),0) forbids Some(0);
+
+/// Read a statement. Generated C yields an array of statements, since a
+/// block or a label declaration stands for any number of them.
+pub fn statement(p: &mut Reader) -> Option<usize>
+    uses alloc
+    ensures match result { Some(id) => id < entries(p.terms), None => true, };
+example statement(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table())) admits None;
+example statement(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table())) forbids Some(0);
+
+/// Read the statements between braces as one array.
+pub fn block(p: &mut Reader) -> Option<usize>
+    uses alloc
+    ensures match result { Some(id) => id < entries(p.terms), None => true, };
+example block(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table())) admits None;
+example block(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table())) forbids Some(0);
+
+/// Read one complete function as [name, parameters, statements]. A name
+/// that starts with execute_ turns execution on.
+pub fn definition(p: &mut Reader) -> Option<usize>
+    uses alloc
+    ensures match result { Some(id) => id < entries(p.terms), None => true, };
+example definition(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table())) admits None;
+example definition(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table())) forbids Some(0);
+
+/// Lower structured C ifs to forward edges beside the gotos. An if becomes
+/// `test`, whose target is taken when the condition is false, and `jump`.
+/// Only a label named for_start_ may be the target of a backward goto.
+pub fn flatten(p: &mut Reader, body: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(id) => id < entries(p.terms), None => true, };
+example flatten(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table()),0) admits None;
+example flatten(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table()),0) forbids Some(0);
