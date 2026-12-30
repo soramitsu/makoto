@@ -4,11 +4,44 @@ struct Vertex {
     emitted: bool,
 }
 
-fn ready(nodes: &[Vertex]) -> Option<usize> {
-    for i in 0usize..nodes.len() {
-        if !nodes[i].emitted && nodes[i].incoming == 0 { return Some(i); }
+// A binary heap holds the available vertices with the smallest first.
+fn offer(heap: &mut Vec<usize>, vertex: usize) -> bool uses alloc {
+    let room = vec_try_reserve(&mut heap,1);
+    if !room { return false; }
+    vec_push(&mut heap,vertex);
+    let mut i = heap.len();
+    if i == 0 { return false; }
+    i -= 1;
+    while i > 0 && i < heap.len()
+        decreases i
+    {
+        let parent = (i-1)/2;
+        if heap[parent] <= heap[i] { break; }
+        slice_swap(&mut heap,i,parent);
+        i = parent;
     }
-    None
+    true
+}
+
+fn smallest(heap: &mut Vec<usize>) -> Option<usize> {
+    let count = heap.len();
+    if count == 0 { return None; }
+    let n = count-1;
+    slice_swap(&mut heap,0,n);
+    let vertex = vec_remove(&mut heap,n);
+    if heap.len() != n { return None; }
+    let mut i = 0usize;
+    while i < n/2
+        invariant heap.len() == n
+        decreases n-i
+    {
+        let mut j = i*2+1;
+        if j+1 < n && heap[j+1] < heap[j] { j += 1; }
+        if j >= n || heap[i] <= heap[j] { break; }
+        slice_swap(&mut heap,i,j);
+        i = j;
+    }
+    Some(vertex)
 }
 
 struct Dependencies {
@@ -127,15 +160,27 @@ pub fn postorder(vertices: usize, edges: &[[usize;2]], roots: &[usize]) -> Optio
 pub fn topological(vertices: usize, edges: &[[usize;2]]) -> Option<Vec<usize>> {
     let mut graph = dependencies(vertices,&edges)?;
     let mut order: Vec<usize> = vec_new();
+    let mut heap: Vec<usize> = vec_new();
     for i in 0usize..vertices {
-        let next = ready(&graph.nodes)?;
+        if i >= graph.nodes.len() { return None; }
+        if graph.nodes[i].incoming == 0 {
+            let ok = offer(&mut heap,i);
+            if !ok { return None; }
+        }
+    }
+    for i in 0usize..vertices {
+        let next = smallest(&mut heap)?;
         if next >= graph.nodes.len() { return None; }
-        graph.nodes[next].emitted = true;
         let mut cursor = graph.nodes[next].first;
         while cursor != 0
             decreases cursor
         {
-            release_one(&mut graph,&edges,cursor)?;
+            let child = release_one(&mut graph,&edges,cursor)?;
+            if child >= graph.nodes.len() { return None; }
+            if graph.nodes[child].incoming == 0 {
+                let ok = offer(&mut heap,child);
+                if !ok { return None; }
+            }
             if cursor > graph.links.len() || graph.links[cursor-1] >= cursor { return None; }
             cursor = graph.links[cursor-1];
         }
