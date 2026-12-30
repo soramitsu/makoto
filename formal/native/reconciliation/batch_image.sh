@@ -34,6 +34,10 @@ esac
 batch=_makoto_23niue_fee_reconciliation_14reconciliation_record_batch
 wrapper='*_4main6corpus3ffi12record_batch'
 reservation_init
+# Bash 3.2 leaves an EXIT trap with status 0 after a failed ${name:?}.
+# Only a run that reaches its end may report success.
+finished=
+trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 image=${MACHO_IMAGE:-$(build_reader image)}
 if [[ $mode != relink ]]; then
     closure=${TIMED_CLOSURE:-$(build_reader timed_closure)}
@@ -52,7 +56,11 @@ explain() {
     read -r first last < <(sed 's/.*"symbols":\[//; s/\],"functions".*//' "$work/symbols" |
         tr -d '[' | tr ']' '\n' | sed 's/^,//' |
         awk -F , 'NF>=2 { if (!n++ || $1<a) a=$1; if ($2>b) b=$2 } END { print a+0,b+0 }')
-    head -c "$last" "$work/image" | tail -c "$((last-first))" | tr '\0' '\n' >"$work/strings"
+    : >"$work/strings"
+    # An image without symbols has no names. macOS head refuses length 0.
+    if [[ $last != 0 ]]; then
+        head -c "$last" "$work/image" | tail -c "$((last-first))" | tr '\0' '\n' >"$work/strings"
+    fi
     for name in "$@"; do
         case $name in
             '*'*) text="ambiguous or absent timing symbol ${name#\*}" ;;
@@ -85,26 +93,27 @@ select_code() {
     tr -d '[]"' <"$work/code" | tr , '\n' | paste -d ' ' - - >"$work/functions"
 }
 # Print the entry of function $1. Save its bytes, unframed, in file $2.
+# Command substitution drops errexit, so every step returns its failure.
 function_bytes() {
     local entry data
     read -r entry data < <(sed -n "$1p" "$work/functions")
     printf '[[%s,%s]]' "$entry" "$(( ${#data} / 2 ))" >"$work/span"
-    "$image" text "$work/image" "$work/span" >"$2"
+    "$image" text "$work/image" "$work/span" >"$2" || return 1
     echo "$entry"
 }
 grouped() {
     local entry target
-    select_code "$batch" _mk_fn7
-    entry=$(function_bytes 1 "$work/linked")
-    target=$(function_bytes 2 "$work/scalar")
+    select_code "$batch" _mk_fn7 || return 1
+    entry=$(function_bytes 1 "$work/linked") || return 1
+    target=$(function_bytes 2 "$work/scalar") || return 1
     cmp -s "$work/linked" "$1" || { echo 'different grouped fallback' >&2; return 1; }
     "$closure" grouped-frame "$1" "$work/scalar" "$entry" "$target"
 }
 frame() {
     local size
-    select_code "$batch" 2>/dev/null || explain "$batch"
-    function_bytes 1 "$work/body" >/dev/null
-    size=$("$closure" frame "$work/body")
+    select_code "$batch" 2>/dev/null || explain "$batch" || return 1
+    function_bytes 1 "$work/body" >/dev/null || return 1
+    size=$("$closure" frame "$work/body") || return 1
     if [[ $size == 0 ]]; then grouped "$work/body"; else echo "$size"; fi
 }
 # The caller reader also requires one assertion handler and no second
@@ -146,3 +155,4 @@ case $mode in
         depth=$(frame)
         "$closure" "$mode" "$work/closure" "$base" "$adapter" "$panic" "$here/Timed.lean.in" "$depth" ;;
 esac
+finished=yes

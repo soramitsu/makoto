@@ -6,7 +6,10 @@ set -euo pipefail
 dir=$(cd "$(dirname "$0")" && pwd)
 host=$dir/../batch_image.sh
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+# Bash 3.2 leaves an EXIT trap with status 0 after a failed ${name:?}.
+# Only a run that reaches its end may report success.
+finished=
+trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 build() (
     # shellcheck source=/dev/null
@@ -93,3 +96,4 @@ for bad in "" "body" "other $tmp/original" "relink $tmp/original" "frame $tmp/or
     [[ $status == 2 && ! -s $tmp/out ]] || { echo "accepted command $bad" >&2; exit 1; }
 done
 echo "$count linked images: every body, frame, adapter, closure and relink matches"
+finished=yes
