@@ -13,7 +13,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 export LC_ALL=C
 
-printf 'makoto-seed/1 sha256:8137a7ba7e1249c59b2654a8af54dc68aafc875ee96f7364d0ad0fde5ca6bab4\n' > "$tmp/lock"
+printf 'makoto-seed/1 sha256:c01b703f22c06e189b50c5be2699d2050fe3c2f10cadf2f614684246a3cae5be\n' > "$tmp/lock"
 "$package" locked "$library" "$tmp/lock" > "$tmp/input"
 "$derive" qualified "$tmp/input" "$here/http1-response.qualification"
 
@@ -42,9 +42,9 @@ sed 's/    let l: i64 = status_line/    assert c <= end; let l: i64 = status_lin
 cat > "$tmp/other" <<'PIN'
 makoto-qualified-statements/7
 imports h1_response
-input 5bfbea1f1fda4ab7c04a0ea4f464fca407c8fcd8c2b9c93cead0999233fe9f24
-statements 7b94402113e7e120bcbb79a91d338c35b2c60782360247da19e4cf0a288979ef
-count 356
+input 7df9c453cc97f547ab049c3dfd57ddc1cbd1f4357ea6e894389c76255bd78f68
+statements 0575c956c7139122b93a5d9a2abbb0cf83030fe12d22573853c9c70143bc0bb6
+count 364
 PIN
 "$derive" qualified "$tmp/alternate" "$tmp/other"
 reject "$tmp/alternate" "$pin" "changed assertion"
@@ -60,26 +60,26 @@ refuse() {
 }
 
 refuse location '/^#file h1_response$/,/^#file h1_target$/s/head\[5\.\.6\]/head[4..5]/' \
-    4be5f52a1f313e767d76fc86ca346af40fda009d0e193d19551a0d2ba15ca222 \
-    a0b80c9876fc0d65bf57cd2ffddcac2b57c9c3c2693e55e31416e84d3756bc1f 355
+    4afbb0eeb7f5472278d71c05b55ec996f227b050e67c549b4afc1f52a7b56eaf \
+    58c78f494fb38adbe5e02fc16114c37599853eca7673626b1e2ccab1e59cf46f 363
 refuse status 's/if code < 100 || code > 599/if code < 99 || code > 599/' \
-    b03a41d129ea391ac2786229ca53ce396dbe52d9db933239cde9dcef81928a8b \
-    8960134727291ec7b5da808334d51b74caa9832bc530ee69a03f4238de0edc27 355
+    c61d4428850e7d2a50a66819c3b810569c2b899ccfced425d1074e82df5d83b2 \
+    37b48f974754c2ba4a66bf2a630d02af141da442798443c42bdbda1b58d7be64 363
 refuse reason 's/head\[2\] = s + 13;/head[2] = s + 12;/' \
-    ee1cc1c477afea690bb9ce181acd133cfc6493ded95fcc413d3e60b1ba0e09f9 \
-    98db3d0eb709eedba5eb14f9ca2b94aa115bcf936935bcba003faeba4237d520 355
+    34296abcd098c701515ea3f882e1a382f1435aadfd2996c678bb541a9ad8d0f0 \
+    caa963adcb530a6d32dad66aa51342bd30e8c224df1f94e8e87f3b641d577d7f 363
 refuse not_status 's/head\[0\] = code;/head[0] = 0;/' \
-    41e9ebe7c371a1a24b6d15f36a248a1c02fa36a5a9eb4ca10acc4d9e78a60541 \
-    d614d3df8e4ecc4d7038a8f1cff22c9f9680905f97ee48239a4a2055e40bb96d 355
+    ccd2d396777762d66c82aa78f6b1db3f03e774afb52ba919744bd1c76cb50bb4 \
+    e72198885fcbf1650e2ba087ed27c5720538412f78d02cf1eeb65700ffed0b8e 363
 
 # The transitive dependency on h1_bytes through h1_head is required.
 refuse unbound '/^use h1_bytes::is_field_byte;$/d' \
-    3d755be7488948bf90b55fa20dd84dc4dd58e8129cfc0d750ea1fa00c06535b1 \
-    fdaf325d6df517e831ee37684acc12c6ec0dca1ebef67e6629ac668136fba3e3 355
+    750fdd8a675f4932dfde3d510465b6d97d9b778d781c57d6490c8f0402817d79 \
+    558f3b515132bab154134cf87058d9d02425c780714c9515f2ef195634a60581 363
 refuse wrong 's/^use h1_head::line_end;/use h1_bytes::line_end;/' \
-    ee725e17e39939890fc35766c0e59cfd7dcec9ee9df8a818492fb416d2f921b2 \
-    fdaf325d6df517e831ee37684acc12c6ec0dca1ebef67e6629ac668136fba3e3 355
+    cf78f213a1c18fc13c542dca93ad14bdb1ccbbeaf7146fc42bb2e2ae366bef0a \
+    558f3b515132bab154134cf87058d9d02425c780714c9515f2ef195634a60581 363
 refuse cycle 's/^use h1_head::parse_fields;/use h1_response::parse_fields;/' \
-    e3dbcce6b49fe72d8c439138d643521891d9ea89f517d6eec2f963689a8c2196 \
-    fdaf325d6df517e831ee37684acc12c6ec0dca1ebef67e6629ac668136fba3e3 355
+    c4ee41dee3c63400e49eef3b3c869786766b90e5334039b9884872f9bd8622f9 \
+    558f3b515132bab154134cf87058d9d02425c780714c9515f2ef195634a60581 363
 echo 'HTTP/1 response import closure and mutation controls passed.'

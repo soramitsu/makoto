@@ -870,7 +870,7 @@ The [HTTP/1 checks](http1-head-test.sh) use
 The pin authenticates the entire HTTP/1 source input. Obligations are
 regenerated and checked only through the named module. Run
 `makoto-derive inventory-through INPUT h1_bytes` for the first 46, or
-use `h1_head` for the first 208, including those 46. The other 2,624
+use `h1_head` for the first 216, including those 46. The other 2,653
 package statements remain outside the latter check. The bootstrap runs
 both scopes, including edited-source and import controls.
 
@@ -878,22 +878,22 @@ Under `makoto-qualified-statements/7`, the [request check](http1-request-test.sh
 uses `inventory-linked INPUT h1_request` through the request module.
 The [response check](http1-response-test.sh) uses
 `inventory-imports INPUT h1_response` for the response and its imports.
-They authenticate 364 and 355 statements with 208 in common, covering
-511 distinct statements. Revision 8 adds the [chunked](http1-chunked-test.sh)
+They authenticate 372 and 363 statements with 216 in common, covering
+519 distinct statements. Revision 8 adds the [chunked](http1-chunked-test.sh)
 and [target](http1-target-test.sh) scopes. Use `inventory-ranges INPUT`
 with `h1_chunked` or `h1_target` for 359 or 308 statements, each
-including 46 shared byte obligations. Together these checks cover 1,086
+including 46 shared byte obligations. Together these checks cover 1,094
 distinct statements. Revision 9 adds [fields](http1-fields-test.sh) and
 [framing](http1-framing-test.sh). Use `inventory-models INPUT` with
-`h1_fields` or `h1_framing` for 463 or 638 statements. Across all
-scopes this covers 1,678 distinct statements. Revision 10 checks those
+`h1_fields` or `h1_framing` for 483 or 663 statements. Across all
+scopes this covers 1,711 distinct statements. Revision 10 checks those
 same statements in [package order](http1-ordered-test.sh). Use
 `inventory-ordered INPUT h1_target` to reproduce the first eight modules
 as one stream. Revision 11 adds [the writer](http1-writer-test.sh).
-Its import closure has 1,299 statements, including 661 new ones. The
-first nine modules contain 2,339 distinct statements. Revision 12
-covers all 2,832 via [the package test](http1-package-test.sh), including
-493 CORS statements. Use `inventory-library INPUT h1_cors` to reproduce
+Its import closure has 1,324 statements, including 661 new ones. The
+first nine modules contain 2,372 distinct statements. Revision 12
+covers all 2,869 via [the package test](http1-package-test.sh), including
+497 CORS statements. Use `inventory-library INPUT h1_cors` to reproduce
 the complete ordered stream.
 
 The [SM4 safety check](sm4-proof-test.sh) uses

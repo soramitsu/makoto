@@ -13,7 +13,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 export LC_ALL=C
 
-printf 'makoto-seed/1 sha256:8137a7ba7e1249c59b2654a8af54dc68aafc875ee96f7364d0ad0fde5ca6bab4\n' > "$tmp/lock"
+printf 'makoto-seed/1 sha256:c01b703f22c06e189b50c5be2699d2050fe3c2f10cadf2f614684246a3cae5be\n' > "$tmp/lock"
 "$package" locked "$library" "$tmp/lock" > "$tmp/input"
 "$derive" qualified "$tmp/input" "$here/http1-ordered.qualification"
 
@@ -36,15 +36,15 @@ sed 's|/10$|/1|' "$pin" > "$tmp/changed"
 reject "$tmp/input" "$tmp/changed" "truncated revision"
 sed 's|/10$|/9|' "$pin" > "$tmp/changed"
 reject "$tmp/input" "$tmp/changed" "different proof profile"
-sed 's/^count 1678$/count 1677/' "$pin" > "$tmp/changed"
+sed 's/^count 1711$/count 1710/' "$pin" > "$tmp/changed"
 reject "$tmp/input" "$tmp/changed" "truncated inventory"
 sed 's/assert same;/assert same; assert a == 122;/' "$tmp/input" > "$tmp/alternate"
 cat > "$tmp/other" <<'PIN'
 makoto-qualified-statements/10
 through h1_target
-input 05a4183df74ed763e73a38b8f4282e22c93285d08cec181dac25629125cec1c7
-statements 2e93b18ae912464629344cb088d7c8b60f6249b4fb6fdc24c2c798c22a13b010
-count 1679
+input 598d775af101356664bcf944621b5b26def2a713c1fa05cb1cb4cc187a986adc
+statements 7119f62c3cef0479926999daa844fb468a8aeb651798bc68126d71fc1749d848
+count 1712
 PIN
 "$derive" qualified "$tmp/alternate" "$tmp/other"
 reject "$tmp/alternate" "$pin" "unbound assertion"
@@ -60,12 +60,12 @@ refuse() {
 }
 
 refuse reverse_predicate 's/FIELD_BYTE\[b\] == 1/FIELD_BYTE[b] == 0/' \
-    aaee7b3df773a9eab6bb7ae6d330aab499d903ace122e35f853defec21735add \
-    973750fed41b50ed6e2bb8512e9ba877c5e963bc3771799618c28f32426fe3f2 1678
+    7b4e57ea0e8381334eb4990019dfff7b0c0d60c0f15cdc828e748192b3191428 \
+    90838be53b3ff497f3b17385dbab760d89be2c7fa3424f1657f2a70eef42e858 1711
 refuse wrong_byte 's/line_end(\[65, 13, 10\], 0, 3, 8) == 1;/line_end([0, 13, 10], 0, 3, 8) == 1;/' \
-    4b601bde3c74bdc4671a38a1a4dbe45e5425829d0d1714ec25e4b69b1a4cd0cd \
-    5a7361058cf6b287a6bb139acfcdc7e9122ea4af524c024c837a2e018e521330 1678
+    16b4fa55149c7fb5106dff6a21824a37ab0ded373d5bb62d1145f203c273a96f \
+    b3e7cb2ba8ac41b0d1c54a9587faa025146be9814cd6fdb101945d33742d0516 1711
 refuse wrong_suffix 's/\[1, 2\]) != 2;/[1, 2]) != 1;/' \
-    a42d886f214f4206b80e41517a0b1258f7a3c1c35dcf6214159c16bda2a29df2 \
-    6b8af68b480c3136d35b886cceb4e3defb9fd352469a2004fb9d76b0ff51f708 1678
+    97009b91b380351668eae0aa7b7e220146364c48c14ff7d0653aaaeb17efdfd9 \
+    95dce68de60b2ef5f218244a4b1dc8ecec6bea3901c0594e710a1b95705fb78c 1711
 echo 'Eight-module HTTP/1 qualification and mutation controls passed.'
