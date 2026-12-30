@@ -13,7 +13,9 @@ case $# in
     1) case "$1" in /*) bin=$1 ;; *) bin=$PWD/$1 ;; esac ;;
     *) echo 'usage: test.sh [CHECKER]' >&2; exit 2 ;;
 esac
-cd "$tmp"
+# The transport controls write a file named src beside the other fixtures.
+mkdir "$tmp/cases"
+cd "$tmp/cases"
 reject() {
     if "$bin" "$@" >out 2>err; then echo "accepted $*" >&2; exit 1; fi
     test ! -s out && test -s err
