@@ -36092,6 +36092,32 @@ include a changed inner assignment whose outer join remains unchanged.
 A general implication from Rust acceptance to the modeled safety rules
 remains open.
 
+Use the completed nested audit to replay the Rust reports against
+the released Core files.
+
+```sh
+sh "$audit/validator_replay.sh" --checked /tmp/s1-validator-nested \
+  --work /tmp/s1-validator-replay
+```
+
+[The replay checker](../formal/lean/audit/S1/ValidatorBridgeReplay.lean)
+derives the static acceptance decision from the ordered walk.
+[The source theorem](../formal/lean/audit/S1/ValidatorBridgeReplaySource.lean)
+starts from the exact Core bytes, a selection and the untrusted report.
+A successful check recovers the unique decoded program, the closed
+calls and the ordinary or host safety contract for each selected body.
+Whole mode covers every body in that program. This is an additional
+check. The Rust verdict alone remains unproved.
+
+The audit checked 21 theorem declarations including seven named results.
+It replayed **1,235 observations for 71 of 74 bodies** and accepted
+**14 of 15 whole packages**. Echo passed for the 13 selected host
+bodies and failed as a whole. Its remaining slots 7, 10 and 14 account
+for 142 observations outside this safety check. Fourteen refusal
+controls include a source edit that reads an uninitialized argument
+with the original report, an altered nested exit, a missing required
+callee and an incomplete selection claimed as whole.
+
 The call audit checked 5,889 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
 rejected all 161 edits that introduced a reverse edge between distinct

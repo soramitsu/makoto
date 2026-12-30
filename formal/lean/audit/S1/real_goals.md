@@ -2038,6 +2038,36 @@ through 807 outer exits and 496 nested exits at depths one to three.
 This is a corpus comparison. General correspondence and runtime
 safety for the three service bodies still need proofs.
 
+Replay the ordered Rust reports against the original Core with the
+completed nested audit.
+
+```sh
+sh "$audit/validator_replay.sh" --checked /tmp/s1-validator-nested \
+  --work /tmp/s1-validator-replay
+```
+
+[The checker](ValidatorBridgeReplay.lean) checks declarations and walks
+each selected body with the actual call restrictions. Its proof recovers
+the static decision from the walk, so the caller need not supply a
+successful static check. [The source theorem](ValidatorBridgeReplaySource.lean)
+relates each frame to its original function and execution contract. It
+requires admissible arguments and, for host execution, positive depth.
+It checks a nonempty selection without duplicates and requires every
+body in whole mode. The report must match the regenerated JSON lines
+byte for byte, including row order and line endings.
+
+[The probe](ValidatorBridgeReplayProbe.lean) partitions the ordered
+Rust output by package, omitting only Echo slots 7, 10 and 14 from
+the selected replay. The checker accepted 42 ordinary and 29 host
+bodies with 1,235 observations. All 14 other packages passed in whole
+mode. On Gate, omitting slot 7 leaves a closed subset while omitting
+slot 5 removes a required callee. On Mask, a different constant passed
+with the same report. Reading the call's uninitialized destination
+instead of its first argument failed even with the original report.
+Reports need not identify a unique source. Safety follows from
+rechecking the supplied Core. A proof for bare Rust acceptance and
+dynamic safety for the three remaining Echo bodies are still open.
+
 [The assignment check](ValidatorBridgePlaceStore.lean) retains a
 variant or vector-length fact only where the write cannot affect it.
 [The controls](ValidatorBridgePlaceCases.lean) include a write through
