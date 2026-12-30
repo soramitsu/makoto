@@ -234,13 +234,31 @@ fn tape() -> Option<Vec<u8>> uses alloc {
     Some(out)
 }
 
+// Generated modules reach several megabytes. The invariant of equal ranges
+// over the compared prefix, and an ordinary build evaluates it at each byte.
+// Short blocks keep that check linear in the length of the module.
+fn same_source(a:&[u8], b:&[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut pos = 0usize;
+    while pos < a.len()
+        invariant pos <= a.len()
+        decreases a.len() - pos
+    {
+        let rest = a.len() - pos;
+        let size = if rest < 256 { rest } else { 256usize };
+        if !equal(&a[pos..pos+size],&b[pos..pos+size]) { return false; }
+        pos += size;
+    }
+    true
+}
+
 fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
     let mode = path_argument(1)?;
     if equal(&mode,b"tape") { return tape(); }
     let raw = read_argument(2,usize::MAX)?;
     if equal(&mode,b"source") {
         let other = read_argument(3,usize::MAX)?;
-        if !equal(&raw,&other) { return None; }
+        if !same_source(&raw,&other) { return None; }
         return std::bytes::copy(b"ok");
     }
     let d = std::json_order::sorted_ascii(&raw)?;
