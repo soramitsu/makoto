@@ -5532,6 +5532,20 @@ number of visits, the run either returns a correct result or
 has a typed path to the next header. A prefix leaves termination
 open.
 
+[The terminal check](HostMixedShutdownWorkerTerminalCheck.lean)
+executes the increment and tests the final control and waiter
+state once. [The return proof](HostMixedShutdownWorkerTerminalStops.lean)
+covers arbitrary old counter words, including wraparound. The
+[earlier clock lemma](HostMixedShutdownWorkerTerminalEarlier.lean)
+transports that result to every earlier arrival.
+
+[One executable test](HostMixedShutdownWorkerLatestExit.lean)
+now checks the latest path and one terminal case. The
+[grant theorem](HostMixedShutdownPassageBalanceChecked.lean)
+reduces the remaining worker premise to finding a successful
+test bound for every reached positive activation. A single
+successful trace does not instantiate this universal premise.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

@@ -38262,6 +38262,7 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedShutdownPassageBalanceProbe \
     HostMixedShutdownWorkerProbe \
     HostMixedShutdownWorkerTimeProbe \
+    HostMixedShutdownWorkerTerminalProbe \
     HostMixedShutdownPublicationProbe HostMixedShutdownPassageFrontierProbe \
     HostMixedShutdownJointRawProbe \
     HostMixedShutdownJointInterruptProbe \
@@ -38602,6 +38603,11 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   The probe checked 65 exact runs, 260 cutoffs, fourteen refused
   edits or exhausted searches and a trailing byte refusal.
   The longest decoded run took 25 rounds and 51 draws.
+* [The terminal probe](../formal/lean/audit/S1/HostMixedShutdownWorkerTerminalProbe.lean)
+  follows eight grants with both waiter modes and four reply
+  statuses. It compares the latest test with exhaustive arrival
+  checks, covers 32 earlier clocks and 48 returns, and rejects
+  a wrong waiter, short budget, shifted clock or excessive offset.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38641,8 +38647,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 16,144 declarations and 4,086 named conclusions
-in 1,339 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 16,281 declarations and 4,117 named conclusions
+in 1,351 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
