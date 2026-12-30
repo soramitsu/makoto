@@ -1,0 +1,82 @@
+mod tree;
+mod bodies;
+mod flow;
+mod context;
+
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use tree::Reason;
+
+fn traces(why: &mut Reason) -> Option<Vec<u8>> uses alloc,env,fs {
+    let form = path_argument(3)?;
+    if !equal(&form,b"c") && !equal(&form,b"sail") { return None; }
+    let body = read_argument(4,67108864)?;
+    let rows = flow::observe(&body,equal(&form,b"c"),&mut why)?;
+    let names = flow::events()?;
+    flow::rows_json(&names,&rows)
+}
+
+// The seven bodies are a JSON array in the order of the call graph.
+fn contexts(why: &mut Reason) -> Option<Vec<u8>> uses alloc,env,fs {
+    let form = path_argument(3)?;
+    if !equal(&form,b"c") && !equal(&form,b"sail") { return None; }
+    let record = read_argument(4,67108864)?;
+    let rows = std::json_value::array_offsets(&record,0)?;
+    let mut parts: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let text = std::json_value::string(&record,rows[i])?;
+        let room = vec_try_reserve(&mut parts,1);
+        if !room { return None; }
+        vec_push(&mut parts,text);
+    }
+    context::observe(&parts,equal(&form,b"c"),&mut why)
+}
+
+fn run(why: &mut Reason) -> Option<Vec<u8>> uses alloc,env,fs {
+    let part = path_argument(1)?;
+    let mode = path_argument(2)?;
+    if equal(&part,b"flow") {
+        if equal(&mode,b"observe") { return traces(&mut why); }
+        if equal(&mode,b"project") {
+            let before = read_argument(3,67108864)?;
+            let after = read_argument(4,67108864)?;
+            let snapshot = read_argument(5,1073741824)?;
+            let current = read_argument(6,1073741824)?;
+            return flow::project(&before,&after,&snapshot,&current,&mut why);
+        }
+        if equal(&mode,b"witness") {
+            let record = read_argument(3,67108864)?;
+            return flow::witness(&record,&mut why);
+        }
+    }
+    if equal(&part,b"context") {
+        if equal(&mode,b"observe") { return contexts(&mut why); }
+        if equal(&mode,b"project") {
+            let source = read_argument(3,67108864)?;
+            let model = read_argument(4,1073741824)?;
+            let spans = read_argument(5,67108864)?;
+            return context::project(&source,&model,&spans,&mut why);
+        }
+        if equal(&mode,b"witness") {
+            let record = read_argument(3,67108864)?;
+            return context::witness(&record,&mut why);
+        }
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut why = tree::reason();
+    let out = run(&mut why);
+    match out {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            if why.text.len() == 0 { eprint_bytes(b"unreadable translation input"); }
+            else { eprint_bytes(&why.text); }
+            eprint_bytes(b"\n");
+            1
+        },
+    }
+}
