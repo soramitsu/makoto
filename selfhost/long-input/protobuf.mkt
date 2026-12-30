@@ -1,0 +1,76 @@
+// A string field and a grpc-message as long as a peer cares to make them.
+const SIZE: usize = 200000;
+
+fn filled(n: usize, b: u8) -> Vec<u8> uses alloc {
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, n);
+    let mut k: usize = 0;
+    while ok && k < n
+        decreases n - k
+    {
+        if v.len() < vec_capacity(&v) {
+            vec_push(&mut v, b);
+        }
+        k += 1;
+    }
+    v
+}
+
+fn main() uses io, alloc {
+    let mut text: Vec<u8> = filled(SIZE, 97);
+    let mut out: Vec<u8> = filled(SIZE, 46);
+    if text.len() != SIZE || out.len() != SIZE {
+        return;
+    }
+    print_bool(prost::utf8_valid(&text, 0, SIZE));
+    // Three-byte characters, so that halving splits some of them.
+    let mut k: usize = 0;
+    while k + 3 <= SIZE
+        decreases SIZE - k
+    {
+        text[k] = 0xe3;
+        text[k + 1] = 0x81;
+        text[k + 2] = 0x82;
+        k += 3;
+    }
+    print_bool(prost::utf8_valid(&text, 0, SIZE));
+    print_bool(prost::utf8_valid(&text, 0, SIZE - 3));
+    print_bool(prost::utf8_valid(&text, 1, SIZE));
+    text[150001] = 0x20;
+    print_bool(prost::utf8_valid(&text, 0, SIZE));
+    print_str("\n");
+    k = 0;
+    while k + 3 <= SIZE
+        decreases SIZE - k
+    {
+        text[k] = 37;
+        text[k + 1] = 52;
+        text[k + 2] = 98;
+        k += 3;
+    }
+    text[SIZE - 2] = 37;
+    text[SIZE - 1] = 52;
+    let short: Option<usize> = tn_status::percent_decode(&text, 0, SIZE, &mut out[0..66667]);
+    match short {
+        Some(_) => { print_str("decoded\n"); }
+        None => { print_uint(out[0] as u64); print_str("\n"); }
+    }
+    let n: Option<usize> = tn_status::percent_decode(&text, 0, SIZE, &mut out);
+    match n {
+        Some(m) => {
+            print_uint(m as u64);
+            print_str(" ");
+            print_uint(out[0] as u64);
+            print_str(" ");
+            print_uint(out[66665] as u64);
+            print_str(" ");
+            print_uint(out[66666] as u64);
+            print_str(" ");
+            print_uint(out[66667] as u64);
+            print_str(" ");
+            print_uint(out[66668] as u64);
+            print_str("\n");
+        }
+        None => { print_str("too short\n"); }
+    }
+}

@@ -13,22 +13,24 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-long-input.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
-# check NAME LIBRARY MODULES: link the named modules with long-input/NAME.mkt
-# and compare the output with the text on standard input.
+# check NAME LIBRARY/MODULE...: link the named modules with
+# long-input/NAME.mkt and compare the output with standard input.
 check() {
-    dir="$tmp/$1"
+    name=$1
+    dir="$tmp/$name"
+    shift
     mkdir -p "$dir/src" "$dir/library/src"
     modules=
-    for module in $3; do
-        cp "$libraries/$2/src/$module".*mkt "$dir/library/src/"
-        modules="$modules${modules:+, }\"$module\""
+    for module; do
+        cp "$libraries/${module%/*}/src/${module#*/}".*mkt "$dir/library/src/"
+        modules="$modules${modules:+, }\"${module#*/}\""
     done
-    printf '%s\n' '[package]' "name = \"$2\"" 'version = "0.1.0"' 'edition = "2027"' \
+    printf '%s\n' '[package]' 'name = "library"' 'version = "0.1.0"' 'edition = "2027"' \
         '[toolchain]' 'makoto = "0.2.0"' '[library]' "modules = [$modules]" > "$dir/library/Kamotsu.toml"
-    cp "$here/long-input/$1.mkt" "$dir/src/main.mkt"
-    printf '%s\n' '[package]' "name = \"long_$1\"" 'version = "0.1.0"' 'edition = "2027"' \
+    cp "$here/long-input/$name.mkt" "$dir/src/main.mkt"
+    printf '%s\n' '[package]' "name = \"long_$name\"" 'version = "0.1.0"' 'edition = "2027"' \
         '[toolchain]' 'makoto = "0.2.0"' '[capabilities]' 'io = true' 'alloc = true' \
-        '[dependencies]' "$2 = { path = \"library\" }" > "$dir/Kamotsu.toml"
+        '[dependencies]' 'library = { path = "library" }' > "$dir/Kamotsu.toml"
     "$package" source "$dir" > "$dir/input"
     "$seed" < "$dir/input" > "$dir/program.c"
     "${CC:-cc}" -std=c11 -O1 -Werror=return-type "$dir/program.c" -o "$dir/program"
@@ -36,14 +38,14 @@ check() {
     code=0
     ( ulimit -t 10; "$dir/program" < /dev/null > "$dir/actual" 2> "$dir/log" ) || code=$?
     if [ "$code" != 0 ] || ! cmp -s "$dir/expected" "$dir/actual"; then
-        echo "Long $1 input failed with status $code" >&2
+        echo "Long $name input failed with status $code" >&2
         cat "$dir/actual" "$dir/log" >&2
         exit 1
     fi
-    echo "Long $1 input passed."
+    echo "Long $name input passed."
 }
 
-check websocket websocket "ws_utf8 ws_proto ws_frame ws_conn" <<'OUT'
+check websocket websocket/ws_utf8 websocket/ws_proto websocket/ws_frame websocket/ws_conn <<'OUT'
 0
 86 74 110
 true
@@ -51,7 +53,7 @@ true
 8
 OUT
 
-check http1 http1 "h1_bytes h1_head h1_fields h1_framing" <<'OUT'
+check http1 http1/h1_bytes http1/h1_head http1/h1_fields http1/h1_framing <<'OUT'
 0
 -2
 130998
@@ -68,4 +70,10 @@ check http1 http1 "h1_bytes h1_head h1_fields h1_framing" <<'OUT'
 -20
 7
 -1
+OUT
+
+check protobuf prost/prost prost/prost_utf8 tonic/tn_status <<'OUT'
+truetruefalsefalsefalse
+46
+66668 75 75 37 52 46
 OUT
