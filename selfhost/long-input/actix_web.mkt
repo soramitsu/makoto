@@ -1,5 +1,5 @@
-// A streamed response whose status allows no body, a long body, and a Content-Length
-// behind 1,100 zeros, over loopback.
+// The settings check. Then, over loopback, a streamed response whose status allows no
+// body, a long body, a long streamed piece and a Content-Length behind 1,100 zeros.
 // One task plays both sides: each message fits in the socket buffers.
 const BODY: usize = 100000;
 const ROUNDS: u64 = 100;
@@ -47,8 +47,11 @@ fn accept(lis: &socket::TcpListener, client: &socket::TcpStream, srv: &aw_server
             streamed(&conn, &mut st, &client, 204, &cfg);
             streamed(&conn, &mut st, &client, 304, &cfg);
             streamed(&conn, &mut st, &client, 200, &cfg);
-            let good: u64 = long_bodies(&conn, &mut st, &client, &cfg);
+            let good: u64 = long_bodies(&conn, &mut st, &client, false, &cfg);
             print_uint(good);
+            print_str(" ");
+            let pieces: u64 = long_bodies(&conn, &mut st, &client, true, &cfg);
+            print_uint(pieces);
             print_str("\n");
             zeros(&conn, &mut st, &client, &cfg);
             let c: i64 = conn.close(&st, &cfg);
@@ -91,15 +94,16 @@ fn commas(v: &mut Vec<u8>, n: usize) uses alloc {
     }
 }
 
-fn long_bodies(conn: &aw_conn::Conn, st: &mut aw_conn::State, client: &socket::TcpStream, cfg: &aw_config::Settings) -> u64
+fn long_bodies(conn: &aw_conn::Conn, st: &mut aw_conn::State, client: &socket::TcpStream, stream: bool, cfg: &aw_config::Settings) -> u64
     uses alloc, net, time, thread
 {
+    let rounds: u64 = if stream { 2 * ROUNDS } else { ROUNDS };
     let mut good: u64 = 0;
     let mut k: u64 = 0;
-    while k < ROUNDS
-        decreases ROUNDS - k
+    while k < rounds
+        decreases rounds - k
     {
-        let ok: bool = long_body(&conn, &mut st, &client, &cfg);
+        let ok: bool = long_body(&conn, &mut st, &client, stream, &cfg);
         if ok {
             good += 1;
         }
@@ -127,9 +131,7 @@ fn stream_empty(conn: &aw_conn::Conn, st: &mut aw_conn::State, status: u16, cfg:
     }
 }
 
-fn send_long(conn: &aw_conn::Conn, st: &mut aw_conn::State, cfg: &aw_config::Settings) -> bool
-    uses alloc, net, thread, time
-{
+fn long_response() -> aw_response::Response uses alloc {
     let mut resp: aw_response::Response = aw_response::new(200);
     let mut piece: [u8; 1000] = [0u8; 1000];
     let mut k: usize = 0;
@@ -146,6 +148,29 @@ fn send_long(conn: &aw_conn::Conn, st: &mut aw_conn::State, cfg: &aw_config::Set
         let added: bool = resp.append(&piece);
         k += 1000;
     }
+    resp
+}
+
+/// Stream a long body in one piece, which `start_stream` takes from the response.
+fn stream_long(conn: &aw_conn::Conn, st: &mut aw_conn::State, cfg: &aw_config::Settings) -> bool
+    uses alloc, net, thread, time
+{
+    let resp: aw_response::Response = long_response();
+    let got: Option<aw_conn::Request> = conn.next(&mut st, &cfg);
+    match got {
+        Some(req) => {
+            let ch: aw_conn::Chunked = conn.start_stream(&mut st, req, resp, &cfg);
+            let ended: bool = conn.end_stream(&mut st, ch, &cfg);
+            return ended;
+        }
+        None => { return false; }
+    }
+}
+
+fn send_long(conn: &aw_conn::Conn, st: &mut aw_conn::State, cfg: &aw_config::Settings) -> bool
+    uses alloc, net, thread, time
+{
+    let resp: aw_response::Response = long_response();
     let got: Option<aw_conn::Request> = conn.next(&mut st, &cfg);
     match got {
         Some(req) => {
@@ -226,12 +251,20 @@ fn zeros(conn: &aw_conn::Conn, st: &mut aw_conn::State, client: &socket::TcpStre
     print_str("\n");
 }
 
-/// Whether a long body arrives unchanged after a head that states its length.
-fn long_body(conn: &aw_conn::Conn, st: &mut aw_conn::State, client: &socket::TcpStream, cfg: &aw_config::Settings) -> bool
+/// Whether a long body arrives unchanged after a head that states its length, or as one
+/// chunk of a stream.
+fn long_body(conn: &aw_conn::Conn, st: &mut aw_conn::State, client: &socket::TcpStream, stream: bool, cfg: &aw_config::Settings) -> bool
     uses alloc, net, time, thread
 {
     ask(&client);
-    let sent: bool = send_long(&conn, &mut st, &cfg);
+    let mut sent: bool = false;
+    if stream {
+        let streamed: bool = stream_long(&conn, &mut st, &cfg);
+        sent = streamed;
+    } else {
+        let whole: bool = send_long(&conn, &mut st, &cfg);
+        sent = whole;
+    }
     if !sent {
         return false;
     }
@@ -258,7 +291,12 @@ fn long_body(conn: &aw_conn::Conn, st: &mut aw_conn::State, client: &socket::Tcp
         }
         n += 1;
     }
-    if length != BODY as u64 {
+    if stream {
+        let size: bool = expect(&client, b"186a0\r\n");
+        if !size {
+            return false;
+        }
+    } else if length != BODY as u64 {
         return false;
     }
     let mut buf: [u8; 1000] = [0u8; 1000];
@@ -278,6 +316,25 @@ fn long_body(conn: &aw_conn::Conn, st: &mut aw_conn::State, client: &socket::Tcp
             k += 1;
         }
         at += 1000;
+    }
+    if stream {
+        return expect(&client, b"\r\n0\r\n\r\n");
+    }
+    true
+}
+
+fn expect(client: &socket::TcpStream, wanted: &[u8]) -> bool uses net, time {
+    let mut got: [u8; 7] = [0u8; 7];
+    let r: Result<usize, socket::NetError> = client.read_exact(&mut got, 18446744073709551615);
+    match r { Ok(_) => {} Err(e) => { return false; } }
+    let mut k: usize = 0;
+    while k < 7
+        decreases 7 - k
+    {
+        if wanted.len() != 7 || got[k] != wanted[k] {
+            return false;
+        }
+        k += 1;
     }
     true
 }

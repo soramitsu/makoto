@@ -18,7 +18,7 @@ use h1_chunked::chunked_start;
 use h1_chunked::chunked_decode;
 use h1_writer::write_status_line;
 use h1_writer::finish_response;
-use h1_writer::write_chunk;
+use h1_writer::vec_chunk;
 use h1_writer::write_decimal;
 use h1_writer::write_field;
 use h1_writer::write_last_chunk;
@@ -1437,6 +1437,20 @@ fn stream_head(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &m
     if chunked { S_CHUNKED } else { S_RAW }
 }
 
+/// Write `bytes` with the write deadline; marks the connection broken on failure.
+fn write_now(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, bytes: &[u8], cfg: &Settings) -> bool
+    uses net, time
+{
+    let now: u64 = clock_now(&mut st);
+    let dl: u64 = deadline::after(now, cfg.write_timeout_ms);
+    let ok: bool = sock_write(&io, &bytes, dl);
+    if !ok {
+        st.broken = true;
+        st.closing = true;
+    }
+    ok
+}
+
 /// Write one piece of a streamed body in `mode`.
 fn stream_piece(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, mode: u8, data: &[u8], cfg: &Settings) -> bool
     uses alloc, net, time
@@ -1448,29 +1462,24 @@ fn stream_piece(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &
         return true;
     }
     if mode == S_RAW {
-        let now: u64 = clock_now(&mut st);
-        let dl: u64 = deadline::after(now, cfg.write_timeout_ms);
-        let ok: bool = sock_write(&io, &data, dl);
-        if !ok {
-            st.broken = true;
-            st.closing = true;
-        }
-        return ok;
+        return write_now(&io, &mut st, &data, &cfg);
     }
     if mode != S_CHUNKED || data.len() > SIZE_CAP {
         return false;
     }
-    let grown: bool = fill(&mut st.out, data.len() + 32);
-    if !grown {
+    // One copy: the contract of `write_chunk` looks at every byte again and again.
+    let mut chunk: Vec<u8> = vec_new();
+    let room: bool = vec_try_reserve(&mut chunk, data.len() + 32);
+    if !room {
         st.closing = true;
         return false;
     }
-    let end: i64 = write_chunk(&mut st.out, 0, &data);
-    if end < 0 {
+    let made: bool = vec_chunk(&mut chunk, &data);
+    if !made {
         st.closing = true;
         return false;
     }
-    flush(&io, &mut st, end as usize, &cfg)
+    write_now(&io, &mut st, &chunk, &cfg)
 }
 
 /// End a streamed body in `mode`.
