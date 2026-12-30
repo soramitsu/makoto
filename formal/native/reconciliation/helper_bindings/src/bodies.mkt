@@ -1,0 +1,450 @@
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use names::is;
+use names::refuse;
+use names::spaced;
+use regions::rfind;
+use regions::word_end;
+
+pub fn moved_line(line: u64) -> Option<u64> {
+    if line >= 4014 && line <= 22720 { return Some(line+15); }
+    if line >= 27937 && line <= 28279 { return Some(line+40); }
+    if line == 35743 || line == 35783 { return Some(line+39); }
+    None
+}
+
+fn digits(text: &[u8], start: usize) -> usize
+    ensures start <= text.len() ==> start <= result && result <= text.len()
+{
+    let mut p = start;
+    while p < text.len() && text[p] >= 48 && text[p] <= 57
+        invariant start <= p && (start <= text.len() ==> p <= text.len())
+        decreases text.len()-p
+    { p += 1; }
+    p
+}
+
+// Match a quoted source range on one line and the end of its statement.
+fn range(text: &[u8], start: usize) -> Option<[usize;5]>
+    ensures match result {
+        Some(r) => start <= r[0] && r[0] < r[1] && r[1] < r[2] && r[2] < r[3] && r[3] < r[4] && r[4] <= text.len(),
+        None => true,
+    }
+{
+    let open = word_end(&text,start);
+    if open <= start || open > text.len() { return None; }
+    if !starts_with(&text[open..text.len()],b", \"src/v8_base") { return None; }
+    let dot = open+14;
+    if dot >= text.len() || text[dot] == 10 { return None; }
+    if !starts_with(&text[dot+1..text.len()],b"sail:") { return None; }
+    let a = dot+6;
+    let b = digits(&text,a);
+    if a >= b || b >= text.len() || text[b] != 46 { return None; }
+    let c = digits(&text,b+1);
+    if c <= b+1 || c >= text.len() || text[c] != 45 { return None; }
+    let d = c+1;
+    let e = digits(&text,d);
+    if d >= e || e >= text.len() || text[e] != 46 || !equal(&text[a..b],&text[d..e]) { return None; }
+    let f = digits(&text,e+1);
+    if f <= e+1 || f > text.len() || !starts_with(&text[f..text.len()],b"\");") { return None; }
+    Some([a,b,d,e,f+3])
+}
+
+pub fn site(text: &[u8], start: usize) -> Option<[usize;6]> {
+    let mut p = start;
+    while p < text.len()
+        invariant start <= p
+        decreases text.len()-p
+    {
+        let q = find(&text,b"sail_assert(",p);
+        if q >= text.len() || q < p { return None; }
+        p = q+1;
+        let r = match range(&text,q+12) { Some(v) => v, None => { continue; }, };
+        return Some([q,r[0],r[1],r[2],r[3],r[4]]);
+    }
+    None
+}
+
+pub fn relocate(text: &[u8], count: &mut usize, why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut out = writer();
+    let mut p = 0usize;
+    while p < text.len()
+        invariant old(count) <= count && p <= text.len()
+        decreases text.len()-p
+    {
+        let r = match site(&text,p) { Some(v) => v, None => { break; }, };
+        if r[0] < p || r[5] > text.len() { return None; }
+        let line = match std::decimal::parse_u64(&text[r[1]..r[2]]) { Some(n) => n, None => 0, };
+        let next = match moved_line(line) {
+            Some(n) => n, None => {
+                refuse(&mut why,b"unmapped source location")?;
+                return None;
+            },
+        };
+        put(&mut out,&text[p..r[1]]);
+        number(&mut out,next);
+        put(&mut out,&text[r[2]..r[3]]);
+        number(&mut out,next);
+        put(&mut out,&text[r[4]..r[5]]);
+        if count >= 1000000000 { return None; }
+        count += 1;
+        p = r[5];
+    }
+    put(&mut out,&text[p..text.len()]);
+    finish(out)
+}
+
+// Return the index after a complete block.
+fn past_arm(text: &[u8], ts: &[[usize;2]], at: usize, why: &mut Vec<u8>) -> Option<usize> uses alloc
+    ensures match result { Some(n) => at < n && n <= ts.len(), None => true, }
+{
+    if !is(&text,&ts,at,b"{") {
+        refuse(&mut why,b"missing conditional arm")?;
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut i = at+1;
+    while i < ts.len()
+        invariant at < i && depth > 0 && depth <= i-at
+        decreases ts.len()-i
+    {
+        if is(&text,&ts,i,b"{") { depth += 1; }
+        else if is(&text,&ts,i,b"}") {
+            depth -= 1;
+            if depth == 0 { return Some(i+1); }
+        }
+        i += 1;
+    }
+    refuse(&mut why,b"list index out of range")?;
+    None
+}
+
+fn conditional(text: &[u8], ts: &[[usize;2]], i: usize) -> bool {
+    if i >= ts.len() || ts.len()-i < 7 { return false; }
+    is(&text,&ts,i,b"else") && is(&text,&ts,i+1,b"{") && is(&text,&ts,i+2,b"if") &&
+        is(&text,&ts,i+3,b"(") && is(&text,&ts,i+4,b"zaligned") && is(&text,&ts,i+5,b")") &&
+        is(&text,&ts,i+6,b"{")
+}
+
+pub fn elide_else(tokens: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let ts = names::tokens(&tokens,&mut why)?;
+    let mut count = 0usize;
+    let mut start = 0usize;
+    for i in 0usize..ts.len() {
+        if conditional(&tokens,&ts,i) {
+            if count < 2 { count += 1; }
+            start = i+1;
+        }
+    }
+    if count == 0 {
+        refuse(&mut why,b"not enough values to unpack (expected 1, got 0)")?;
+        return None;
+    }
+    if count > 1 {
+        refuse(&mut why,b"too many values to unpack (expected 1)")?;
+        return None;
+    }
+    if start >= ts.len() || ts.len()-start < 6 { return None; }
+    let middle = past_arm(&tokens,&ts,start+5,&mut why)?;
+    if !is(&tokens,&ts,middle,b"else") {
+        refuse(&mut why,b"incomplete conditional")?;
+        return None;
+    }
+    let end = past_arm(&tokens,&ts,middle+1,&mut why)?;
+    if !is(&tokens,&ts,end,b"}") {
+        refuse(&mut why,b"changed conditional scope")?;
+        return None;
+    }
+    let mut out = writer();
+    let mut first = true;
+    for i in 0usize..ts.len() {
+        if i == start || i == end || i >= ts.len() { continue; }
+        let a = ts[i][0];
+        let b = ts[i][1];
+        if a > b || b > tokens.len() { return None; }
+        if !first { put(&mut out,b" "); }
+        first = false;
+        put(&mut out,&tokens[a..b]);
+    }
+    if tokens.len() == 0 { return None; }
+    finish(out)
+}
+
+// Find the next extension test. The row holds the match, its tag and its
+// failure label as [start, tag start, tag end, label start, label end, end].
+fn extension_test(text: &[u8], start: usize) -> Option<[usize;6]>
+    ensures match result {
+        Some(r) => start <= r[0] && r[0] < r[1] && r[1] < r[2] && r[2] < r[3] && r[3] < r[4] && r[4] < r[5] && r[5] <= text.len(),
+        None => true,
+    }
+{
+    let mut p = start;
+    while p < text.len()
+        invariant start <= p
+        decreases text.len()-p
+    {
+        let q = find(&text,b"if ( ( zExtendType_",p);
+        if q >= text.len() || q < p { return None; }
+        p = q+1;
+        let a = q+7;
+        let b = word_end(&text,a);
+        if b < a || b > text.len() || b-a < 13 { continue; }
+        if !starts_with(&text[b..text.len()],b" != zexttype ) ) goto case_") { continue; }
+        let c = b+22;
+        let d = digits(&text,c+5);
+        if d <= c+5 || d > text.len() || !starts_with(&text[d..text.len()],b" ;") { continue; }
+        return Some([q,a,b,c,d,d+2]);
+    }
+    None
+}
+
+// Compare an entry in a list of four-letter names.
+fn entry_is(list: &[u8], i: usize, key: &[u8]) -> bool {
+    if i >= list.len()/4 { return false; }
+    equal(&list[4*i..4*i+4],&key)
+}
+
+pub fn exhaustive(tokens: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut rows: Vec<[usize;4]> = vec_new();
+    let mut p = 0usize;
+    let mut same = true;
+    while p < tokens.len()
+        decreases tokens.len()-p
+    {
+        let r = match extension_test(&tokens,p) { Some(v) => v, None => { break; }, };
+        if r[2]-r[1] != 16 || r[2] > tokens.len() { same = false; }
+        else {
+            let ok = entry_is(b"SXTBSXTHSXTWSXTXUXTBUXTHUXTWUXTX",rows.len(),&tokens[r[1]+12..r[2]]);
+            if !ok { same = false; }
+        }
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,[r[0],r[3],r[4],r[5]]);
+        if r[5] <= p { return None; }
+        p = r[5];
+    }
+    if !same || rows.len() != 8 || occurrences(&tokens,b"zexttype") != 9 {
+        refuse(&mut why,b"changed extension coverage")?;
+        return None;
+    }
+    let mut cursor = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        if r[0] >= r[3] || r[3] > tokens.len() || r[1] >= r[2] || r[2] > r[3] || cursor > tokens.len() { return None; }
+        let next = concat(b" { ",&tokens[r[0]..r[3]])?;
+        if cursor > 0 && !starts_with(&tokens[cursor..tokens.len()],&next) {
+            refuse(&mut why,b"changed extension dispatch")?;
+            return None;
+        }
+        let mut arm = r[3];
+        if cursor > 0 { arm = cursor+next.len(); }
+        let mut out = writer();
+        put(&mut out,b" goto finish_match_16644 ; } ");
+        put(&mut out,&tokens[r[1]..r[2]]);
+        put(&mut out,b" : ;");
+        let stop = finish(out)?;
+        let at = find(&tokens,&stop,arm);
+        if at >= tokens.len() {
+            refuse(&mut why,b"subsection not found")?;
+            return None;
+        }
+        cursor = at+stop.len();
+        let mut jump = writer();
+        put(&mut jump,b"goto ");
+        put(&mut jump,&tokens[r[1]..r[2]]);
+        put(&mut jump,b" ;");
+        let goto = finish(jump)?;
+        if occurrences(&tokens,&goto) != 1 {
+            refuse(&mut why,b"extra extension jump")?;
+            return None;
+        }
+    }
+    if rows.len() != 8 { return None; }
+    let last = rows[7];
+    if last[1] >= last[2] || last[2] > last[3] || last[3] >= tokens.len() || last[0] >= last[3] { return None; }
+    if !equal(&tokens[last[1]..last[2]],b"case_16652") {
+        refuse(&mut why,b"wrong final extension test")?;
+        return None;
+    }
+    // The jump count above leaves one place to drop the test.
+    if tokens[last[3]] != 32 { return copy(&tokens); }
+    concat(&tokens[0..last[0]],&tokens[last[3]+1..tokens.len()])
+}
+
+fn numbered(token: &[u8], prefix: &[u8]) -> bool {
+    starts_with(&token,&prefix) && token.len() > prefix.len() && digits(&token,prefix.len()) == token.len()
+}
+
+fn numbered_at(text: &[u8], ts: &[[usize;2]], i: usize, prefix: &[u8]) -> bool {
+    if i >= ts.len() { return false; }
+    let a = ts[i][0];
+    let b = ts[i][1];
+    a <= b && b <= text.len() && numbered(&text[a..b],&prefix)
+}
+
+fn same_at(text: &[u8], ts: &[[usize;2]], i: usize, j: usize) -> bool {
+    if j >= ts.len() { return false; }
+    let a = ts[j][0];
+    let b = ts[j][1];
+    a <= b && b <= text.len() && is(&text,&ts,i,&text[a..b])
+}
+
+// Two helpers return from their last case through a local cleanup block.
+// Its end label may have no other jump.
+fn cleanup_tail(raw: &[u8], before: &[u8], exit: &[u8], why: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let ts = names::tokens(&before,&mut why)?;
+    if ts.len() < 20 || !ends_with(&before,b"} ") { return Some(false); }
+    let i = ts.len()-20;
+    let shape = is(&before,&ts,i,b";") && is(&before,&ts,i+1,b"goto") && numbered_at(&before,&ts,i+2,b"cleanup_") &&
+        is(&before,&ts,i+3,b";") && is(&before,&ts,i+4,b"goto") && is(&before,&ts,i+5,&exit) &&
+        is(&before,&ts,i+6,b";") && is(&before,&ts,i+7,b"goto") && numbered_at(&before,&ts,i+8,b"end_cleanup_") &&
+        is(&before,&ts,i+9,b";") && same_at(&before,&ts,i+10,i+2) && is(&before,&ts,i+11,b":") &&
+        is(&before,&ts,i+12,b";") && is(&before,&ts,i+13,b"goto") && numbered_at(&before,&ts,i+14,b"end_function_") &&
+        is(&before,&ts,i+15,b";") && same_at(&before,&ts,i+16,i+8) && is(&before,&ts,i+17,b":") &&
+        is(&before,&ts,i+18,b";") && is(&before,&ts,i+19,b"}");
+    if !shape { return Some(false); }
+    let mark = i+8;
+    if mark >= ts.len() { return None; }
+    let row = ts[mark];
+    let a = row[0];
+    let b = row[1];
+    if a > b || b > before.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"goto ");
+    put(&mut out,&before[a..b]);
+    put(&mut out,b" ;");
+    let goto = finish(out)?;
+    Some(occurrences(&raw,&goto) == 1)
+}
+
+pub fn omit_failure(tokens: &[u8], name: &[u8], number: u64, why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if name.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"case_");
+    std::byte_writer::number(&mut out,number);
+    let label = finish(out)?;
+    let prefix = concat(&label,b" : ; ")?;
+    let mut text = writer();
+    put(&mut text,&prefix);
+    put(&mut text,b"sail_match_failure ( \"");
+    put(&mut text,&name[1..name.len()]);
+    put(&mut text,b"\" ) ; ");
+    let failure = finish(text)?;
+    let mut jump = writer();
+    put(&mut jump,b"goto ");
+    put(&mut jump,&label);
+    put(&mut jump,b" ;");
+    let goto = finish(jump)?;
+    if tokens.len() == 0 || occurrences(&tokens,&failure) != 1 || occurrences(&tokens,&goto) != 0 {
+        refuse(&mut why,b"reachable failure label")?;
+        return None;
+    }
+    let at = find(&tokens,&failure,0);
+    if at >= tokens.len() { return None; }
+    let rest = at+failure.len();
+    if rest > tokens.len() { return None; }
+    let end = find(&tokens,b" ",rest);
+    if end < rest { return None; }
+    let exit = copy(&tokens[rest..end])?;
+    if !numbered(&exit,b"finish_match_") || !starts_with(&tokens[end..tokens.len()],b" : ;") {
+        refuse(&mut why,b"missing match exit")?;
+        return None;
+    }
+    if number == 16622 || number == 2914 {
+        let closed = cleanup_tail(&tokens,&tokens[0..at],&exit,&mut why)?;
+        if !closed {
+            refuse(&mut why,b"reachable cleanup tail")?;
+            return None;
+        }
+    } else {
+        let mut tail = writer();
+        put(&mut tail,b"; goto ");
+        put(&mut tail,&exit);
+        put(&mut tail,b" ; } ");
+        let last = finish(tail)?;
+        if !ends_with(&tokens[0..at],&last) {
+            refuse(&mut why,b"failure fall-through")?;
+            return None;
+        }
+    }
+    let head = concat(&tokens[0..at],&prefix)?;
+    concat(&head,&tokens[rest..tokens.len()])
+}
+
+fn omitted(name: &[u8]) -> [u64;3] {
+    if equal(&name,b"zAlignmentEnforced") { return [6762,0,0]; }
+    if equal(&name,b"zDecodeRegExtend") { return [16622,0,0]; }
+    if equal(&name,b"zConditionHolds") { return [5347,0,0]; }
+    if equal(&name,b"zread_gpr") { return [920,0,0]; }
+    if equal(&name,b"zwrite_gpr") { return [990,0,0]; }
+    if equal(&name,b"zBRBEBranch") { return [3468,0,0]; }
+    if equal(&name,b"zSPEBranch__1") { return [3618,3628,3623]; }
+    if equal(&name,b"zBranchRecordAllowed") { return [2914,0,0]; }
+    if equal(&name,b"zStatisticalProfilingEnabled__1") { return [3602,0,0]; }
+    if equal(&name,b"zProfilingBufferEnabled") { return [3582,0,0]; }
+    if equal(&name,b"zExtendReg") { return [16652,0,0]; }
+    let none = [0u64,0u64,0u64];
+    none
+}
+
+fn dispatched(name: &[u8], tokens: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    if equal(&name,b"zExtendReg") { return exhaustive(&tokens,&mut why); }
+    copy(&tokens)
+}
+
+fn omit_numbered(tokens: &[u8], name: &[u8], number: u64, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    if number == 0 { return copy(&tokens); }
+    omit_failure(&tokens,&name,number,&mut why)
+}
+
+fn without_failures(name: &[u8], tokens: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let numbers = omitted(&name);
+    let raw = dispatched(&name,&tokens,&mut why)?;
+    let first = omit_numbered(&raw,&name,numbers[0],&mut why)?;
+    let second = omit_numbered(&first,&name,numbers[1],&mut why)?;
+    omit_numbered(&second,&name,numbers[2],&mut why)
+}
+
+fn conditional_helper(name: &[u8]) -> bool {
+    std::byte_fields::contains_word(b"zMem_read__2 zMem_set__2 zAArch64_MemSingle_read__1 zAArch64_MemSingle_set__1",&name)
+}
+
+fn rebraced(name: &[u8], raw: &[u8], right: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    if conditional_helper(&name) && occurrences(&raw,b"{") != occurrences(&right,b"{") {
+        return elide_else(&raw,&mut why);
+    }
+    copy(&raw)
+}
+
+fn changed(name: &[u8], left: &[u8], right: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut sites = 0usize;
+    let moved = relocate(&left,&mut sites,&mut why)?;
+    let raw = rebraced(&name,&moved,&right,&mut why)?;
+    let numbers = omitted(&name);
+    if numbers[0] == 0 || occurrences(&raw,b"sail_match_failure") == occurrences(&right,b"sail_match_failure") {
+        return Some(raw);
+    }
+    let text = spaced(&raw,&mut why)?;
+    without_failures(&name,&text,&mut why)
+}
+
+pub fn adjusted(name: &[u8], left: &[u8], right: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if equal(&left,&right) {
+        let same = copy(&left)?;
+        if same.len() != left.len() { return None; }
+        return Some(same);
+    }
+    let out = changed(&name,&left,&right,&mut why)?;
+    if left.len() == 0 && out.len() > 0 { return None; }
+    Some(out)
+}

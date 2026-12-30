@@ -1,0 +1,297 @@
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use model::Parts;
+use model::helper;
+use model::helpers;
+use names::kind;
+use names::refuse;
+use names::spaced;
+
+// Add ten million to the number of every generated name.
+fn shifted(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let t = std::c_tokens::next(&text,p)?;
+        if t.start < p || t.end > text.len() { return None; }
+        put(&mut out,&text[p..t.start]);
+        if t.start >= t.end || t.next <= p { break; }
+        p = t.next;
+        let sort = kind(&text[t.start..t.end]);
+        if sort == 0 {
+            put(&mut out,&text[t.start..t.end]);
+            continue;
+        }
+        let mut digits = t.end;
+        while digits > t.start && digits <= text.len() && text[digits-1] >= 48 && text[digits-1] <= 57
+            decreases digits
+        { digits -= 1; }
+        // The first digit of a value name belongs to its prefix.
+        if sort != 2 {
+            if digits >= t.end { return None; }
+            digits += 1;
+        }
+        if digits <= t.start || digits >= t.end { return None; }
+        put(&mut out,&text[t.start..digits]);
+        let n = std::decimal::parse_u64(&text[digits..t.end])?;
+        if n > 1000000000 { return None; }
+        number(&mut out,n+10000000);
+    }
+    finish(out)
+}
+
+fn changed_region(text: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut sites = 0usize;
+    let moved = bodies::relocate(&text,&mut sites,&mut why)?;
+    shifted(&moved)
+}
+
+// Return the first region at or after an offset, or the number of regions.
+fn next_region(original: &Parts, from: usize) -> usize
+    ensures result <= original.regions.len()
+{
+    let count = original.regions.len();
+    let mut best = count;
+    let mut start = 0usize;
+    for i in 0usize..count
+        invariant best <= count
+    {
+        if i >= original.regions.len() { return count; }
+        let row = original.regions[i];
+        if row[0] >= from && (best == count || row[0] < start) {
+            best = i;
+            start = row[0];
+        }
+    }
+    best
+}
+
+fn synthetic(archive: &[u8], original: &Parts, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let head = find(&archive,b"#include \"rts.h\"\n",0);
+    if head >= archive.len() { return None; }
+    let mut out = writer();
+    put(&mut out,&archive[0..head]);
+    put(&mut out,b"#include \"sail_config.h\"\n");
+    let mut stop = head;
+    for i in 0usize..original.regions.len()
+        invariant stop <= archive.len()
+    {
+        let k = next_region(&original,stop);
+        if k >= original.regions.len() {
+            refuse(&mut why,b"overlapping helper controls")?;
+            return None;
+        }
+        let row = original.regions[k];
+        if row[0] < stop || row[0] >= row[1] || row[1] > archive.len() { return None; }
+        put(&mut out,&archive[stop..row[0]]);
+        let text = changed_region(&archive[row[0]..row[1]],&mut why)?;
+        put(&mut out,&text);
+        stop = row[1];
+    }
+    put(&mut out,&archive[stop..archive.len()]);
+    finish(out)
+}
+
+fn replaced(text: &[u8], before: &[u8], after: &[u8], all: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut p = 0usize;
+    while p < text.len()
+        invariant p <= text.len()
+        decreases text.len()-p
+    {
+        let q = find(&text,&before,p);
+        if q < p || q >= text.len() || before.len() > text.len()-q || before.len() == 0 { break; }
+        put(&mut out,&text[p..q]);
+        put(&mut out,&after);
+        p = q+before.len();
+        if !all { break; }
+    }
+    put(&mut out,&text[p..text.len()]);
+    finish(out)
+}
+
+fn labelled(out: &mut Vec<u8>, before: &[u8], label: &[u8], after: &[u8]) -> Option<()> uses alloc
+    ensures result == None
+{
+    let mut text = writer();
+    put(&mut text,&before);
+    put(&mut text,&label);
+    put(&mut text,&after);
+    let reason = finish(text)?;
+    refuse(&mut out,&reason)
+}
+
+// Record the label of a refused input. The reason has to contain the
+// expected text.
+fn rejected(out: &mut Writer, label: &[u8], reason: &[u8], accepted: bool, error: &[u8], why: &mut Vec<u8>) -> Option<()>
+    uses alloc
+{
+    if accepted { return labelled(&mut why,b"accepted ",&label,b""); }
+    if find(&error,&reason,0) >= error.len() {
+        let tail = concat(b" (",&error)?;
+        let full = concat(&tail,b")")?;
+        return labelled(&mut why,b"wrong rejection for ",&label,&full);
+    }
+    put(&mut out,b",\"");
+    put(&mut out,&label);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn body(archive: &[u8], original: &Parts, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..helpers() {
+        let key = helper(i)?;
+        if equal(&key,&name) {
+            if i >= original.bodies.len() { return None; }
+            let row = original.bodies[i];
+            if row[2] > row[3] || row[3] > archive.len() { return None; }
+            return std::bytes::copy(&archive[row[2]..row[3]]);
+        }
+    }
+    None
+}
+
+// The controls need the outcome of each reader, not its value.
+fn paired(name: &[u8], left: &[u8], right: &[u8], error: &mut Vec<u8>) -> Option<()> uses alloc {
+    let map = report::pair(&name,&left,&right,&mut error)?;
+    if std::byte_pool::size(&map.left) > left.len() { return None; }
+    Some(())
+}
+
+fn read(code: &[u8], error: &mut Vec<u8>) -> Option<()> uses alloc {
+    let rows = model::parts(&code,&mut error)?;
+    if rows.bodies.len() != helpers() { return None; }
+    Some(())
+}
+
+fn omitted(text: &[u8], error: &mut Vec<u8>) -> Option<()> uses alloc {
+    let changed = bodies::omit_failure(&text,b"zSPEBranch__1",3618,&mut error)?;
+    if changed.len() >= text.len() { return None; }
+    Some(())
+}
+
+fn extended(text: &[u8], error: &mut Vec<u8>) -> Option<()> uses alloc {
+    let changed = bodies::exhaustive(&text,&mut error)?;
+    if changed.len() >= text.len() { return None; }
+    Some(())
+}
+
+fn nested(text: &[u8], error: &mut Vec<u8>) -> Option<()> uses alloc {
+    let changed = bodies::elide_else(&text,&mut error)?;
+    if changed.len() >= text.len() { return None; }
+    Some(())
+}
+
+fn pair_control(out: &mut Writer, archive: &[u8], original: &Parts, label: &[u8], name: &[u8],
+                before: &[u8], after: &[u8], reason: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let left = body(&archive,&original,&name)?;
+    let mut sites = 0usize;
+    let right = bodies::relocate(&left,&mut sites,&mut why)?;
+    if occurrences(&right,&before) == 0 { return labelled(&mut why,b"missing control ",&label,b""); }
+    let changed = replaced(&right,&before,&after,true)?;
+    let mut error: Vec<u8> = vec_new();
+    let accepted = paired(&name,&left,&changed,&mut error);
+    rejected(&mut out,&label,&reason,accepted != None,&error,&mut why)
+}
+
+fn scope_control(out: &mut Writer, label: &[u8], text: &[u8], reason: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut error: Vec<u8> = vec_new();
+    let ok = names::bindings(&text,&mut error);
+    rejected(&mut out,&label,&reason,ok != None,&error,&mut why)
+}
+
+fn unit_control(out: &mut Writer, archive: &[u8], label: &[u8], before: &[u8], after: &[u8], reason: &[u8],
+                why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let changed = replaced(&archive,&before,&after,false)?;
+    let mut error: Vec<u8> = vec_new();
+    let accepted = read(&changed,&mut error);
+    rejected(&mut out,&label,&reason,accepted != None,&error,&mut why)
+}
+
+fn pairs(out: &mut Writer, archive: &[u8], original: &Parts, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    pair_control(&mut out,&archive,&original,b"capture",b"zConditionHolds",b"zgaz33221",b"zgaz33220",b"captured name",&mut why)?;
+    pair_control(&mut out,&archive,&original,b"width",b"zConditionHolds",b"uint64_t zgaz33220;",b"bool zgaz33220;",b"different tokens",&mut why)?;
+    pair_control(&mut out,&archive,&original,b"predicate",b"zConditionHolds",b"zPSTATE.zZ",b"zPSTATE.zN",b"different tokens",&mut why)?;
+    pair_control(&mut out,&archive,&original,b"call",b"zAddWithCarry",b"zIsZero(",b"zIsOnes(",b"different tokens",&mut why)?;
+    pair_control(&mut out,&archive,&original,b"line",b"zSPEBranch__1",b":6728.",b":6729.",b"different tokens",&mut why)?;
+    pair_control(&mut out,&archive,&original,b"jump",b"zX_read",b"goto cleanup_11208;",b"goto end_cleanup_11207;",b"different generated name family",&mut why)
+}
+
+fn units(out: &mut Writer, archive: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    scope_control(&mut out,b"scope",b"unit zf(void) { { bool zgaz31; } return zgaz31; }",b"out-of-scope",&mut why)?;
+    scope_control(&mut out,b"generated call",b"unit zf(void) { return zgaz31(); }",b"generated field or callee",&mut why)?;
+    unit_control(&mut out,&archive,b"hook",b"  startup_zIsZero();",b"  startup_zIsZero();\n   startup_zIsZero ();",
+                 b"indirect or conditional model hook",&mut why)?;
+    unit_control(&mut out,&archive,b"shutdown",b"KILL(lbits)(&zghz3152);",b"",b"wrong lifetime for zIsZero",&mut why)?;
+    unit_control(&mut out,&archive,b"nonlocal",b"\n#ifdef __cplusplus\n}\n#endif\n",
+                 b"\nvoid extra(void) { KILL(lbits)(&zghz3152); }\n\n#ifdef __cplusplus\n}\n#endif\n",b"nonlocal scratch use",&mut why)
+}
+
+fn failure_control(out: &mut Writer, label: &[u8], sample: &[u8], before: &[u8], after: &[u8], reason: &[u8],
+                   why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let changed = replaced(&sample,&before,&after,false)?;
+    let mut error: Vec<u8> = vec_new();
+    let accepted = omitted(&changed,&mut error);
+    rejected(&mut out,&label,&reason,accepted != None,&error,&mut why)
+}
+
+fn failures(out: &mut Writer, archive: &[u8], original: &Parts, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let raw = body(&archive,&original,b"zSPEBranch__1")?;
+    let sample = spaced(&raw,&mut why)?;
+    failure_control(&mut out,b"reachable label",&sample,b"goto finish_match_3615",b"goto case_3618",
+                    b"reachable failure label",&mut why)?;
+    if occurrences(&sample,b"goto finish_match_3615 ; } case_3618") != 1 {
+        return refuse(&mut why,b"missing failure-tail control");
+    }
+    failure_control(&mut out,b"fall-through",&sample,b"goto finish_match_3615 ; } case_3618",b"} case_3618",
+                    b"failure fall-through",&mut why)?;
+    let extension = body(&archive,&original,b"zExtendReg")?;
+    let words = spaced(&extension,&mut why)?;
+    let changed = replaced(&words,b"zExtendType_SXTH",b"zExtendType_SXTB",true)?;
+    let mut error: Vec<u8> = vec_new();
+    let accepted = extended(&changed,&mut error);
+    rejected(&mut out,b"extension coverage",b"changed extension coverage",accepted != None,&error,&mut why)?;
+    let mut scope: Vec<u8> = vec_new();
+    let elided = nested(b"else { if ( zaligned ) { x ; } else { y ; } side_effect ( ) ; }",&mut scope);
+    rejected(&mut out,b"conditional scope",b"changed conditional scope",elided != None,&scope,&mut why)
+}
+
+fn covered(archive: &[u8], original: &Parts, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let changed = synthetic(&archive,&original,&mut why)?;
+    let counts = report::qualify(&archive,&changed,&mut why)?;
+    if counts.cells != 932 || counts.renumbered != 2694 || counts.relocated != 55 {
+        return refuse(&mut why,b"wrong positive control coverage");
+    }
+    Some(())
+}
+
+pub fn run(archive: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if archive.len() == 0 || !model::is_archive(&archive) {
+        refuse(&mut why,b"wrong control input")?;
+        return None;
+    }
+    let original = model::parts(&archive,&mut why)?;
+    covered(&archive,&original,&mut why)?;
+    let mut out = writer();
+    pairs(&mut out,&archive,&original,&mut why)?;
+    units(&mut out,&archive,&mut why)?;
+    failures(&mut out,&archive,&original,&mut why)?;
+    let labels = finish(out)?;
+    if labels.len() == 0 { return None; }
+    let mut text = writer();
+    put(&mut text,b"{\"rejected\":[");
+    put(&mut text,&labels[1..labels.len()]);
+    put(&mut text,b"],\"synthetic\":{\"relocated_assertions\":55,\"renumbered\":2694,\"static_cells\":932}}");
+    let answer = finish(text)?;
+    if answer.len() == 0 { return None; }
+    Some(answer)
+}
