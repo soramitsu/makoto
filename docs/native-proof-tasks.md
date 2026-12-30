@@ -38983,6 +38983,15 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   eight Gate pairs and 20 Pair claims, exercising 7,304 selectors
   in 300 terminal runs. There were 72 exits and 228 faults,
   including deliberately exhausted budgets and failed advice.
+* [The typed scheduler probe](../formal/lean/audit/S1/HostTypedProbe.lean)
+  uses the staged Windows Core directory. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedProbe.lean" /tmp/windows-pair/inputs`.
+  There were 29 calls in 12 packages and one edited branch,
+  120 replays on both cursors and 5,336 live prefixes. Ten
+  programs ran at their entries. Gate and Files ran pure helpers
+  and rejected the host-dependent entries. Controls include
+  an ill-typed result, changed arguments, exhausted budgets,
+  forged final answers and reached versus skipped spawn.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -39022,8 +39031,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 29,099 declarations and 5,585 named conclusions
-in 1,995 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 29,212 declarations and 5,610 named conclusions
+in 2,006 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

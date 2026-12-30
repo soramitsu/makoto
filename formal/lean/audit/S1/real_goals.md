@@ -6097,6 +6097,27 @@ lock stack and no busy cell. The return preserves all cells,
 clears only that task's stack and cannot be rejected by the
 scheduler. A fault inside a lock callback can leave a cell busy.
 
+[Typed cooperative execution](HostTypedExecute.lean)
+starts with a decoded function, arguments, a byte oracle and
+resource limits. The single-task driver reads each data effect
+from the current store before taking the next scheduler step.
+It accepts exactly the successful Calls executions. Its result
+includes the typed value, tick count, memory, complete store
+history and scheduler replies. A forged final answer can change
+a bare control replay. The typed driver computes the answer
+and checks the return against the original signature.
+
+[The package theorem](HostTypedContractsRegular.lean) derives
+the postcondition and execution for every admitted regular
+package with valid public goals. For admissible inputs satisfying
+the precondition, a run either completes or hits a resource
+limit. [For total bodies](HostTypedContractsStable.lean),
+one threshold suffices for depth, steps and fuel. Above it
+the trace and return stay fixed. The stores record the extra
+stack capacity. This covers reached ordinary effects, including
+nested calls. It leaves spawned tasks, lock callbacks and
+general host effects open.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
