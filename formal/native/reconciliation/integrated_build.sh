@@ -47,7 +47,8 @@ build() {
         linked=$(sha "$opt_build/armv9")
         [ "$linked" = "$(joint_pin "$build" executable)" ] || proof_die "unexpected full link $linked"
         joint_verify "$build" "$opt_build" "$stage"
-        "$(CDPATH='' cd -- "$opt_build" && pwd -P)/armv9" --help </dev/null >"$work/help.txt" 2>&1 ||
+        program=$(CDPATH='' cd -- "$opt_build" && pwd -P)/armv9
+        (ulimit -t 30; exec "$program" --help) </dev/null >"$work/help.txt" 2>&1 ||
             proof_die 'the emulator did not print its interface'
     else
         [ -z "$opt_build" ] || joint_verify "$build" "$opt_build" "$stage"

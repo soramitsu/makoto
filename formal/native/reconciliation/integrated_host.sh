@@ -4,6 +4,7 @@
 #
 #   joint_stage combined|policy PACKET ARM DIR   derive a joint build source
 #   joint_verify combined|policy BUILD DIR       authenticate a compiled one
+#   joint_load combined|policy BUILD DIR REASON  only its source and object
 #   joint_compile combined|policy DIR GMP BUILD  compile it with Clang
 #   joint_link combined|policy GMP DRIVER DIR FOLDER [FLAG...]
 #                                                link a trial, print its path
@@ -50,6 +51,17 @@ joint_profile() {
     else echo "$here/joint_build/profile.json"; fi
 }
 joint_pin() { proof_value "$(joint_profile "$1")" "/$2"; }
+
+# The policy profile is pinned. It must name the joint build as its parent
+# and the released runtime files next to the repaired sail.c.
+joint_parent() {
+    take "$(joint_profile policy)" "$work/policy.json" 16384 "$(joint_pin combined policy)"
+    [ "$(jq -c --slurpfile joint "$(joint_profile combined)" --slurpfile released "$here/top_probes/abi.json" '
+        $released[0].runtime as $files|.parent==$joint[0].report and
+        $files["sail.c"]==$joint[0].originalRuntime and
+        (.runtime|del(.["sail.c"]))==($files|del(.["sail.c"]))' "$work/policy.json")" = true ] ||
+        proof_die 'different joint parent'
+}
 
 joint_runtime() {
     sh "$here/sail_library/stage.sh" "$1/inputs/releases/sail-0.19.tbz" "$2/release" >/dev/null ||
@@ -128,12 +140,13 @@ joint_stage() {
     proof_split "$joint_dir/edited" "$joint_dir/patch.json" "$joint_dir/armv9.c"
     rm "$joint_dir/edited"
     proof_call "$joint_dir/constraints.patch" json_packets text "$joint_dir/patch.json"
-    same "$(sha "$joint_dir/armv9.c")" "$(joint_pin policy model)" || proof_die 'changed policy source'
+    same "$(sha "$joint_dir/armv9.c")" "$(joint_pin policy model)" ||
+        proof_die "${joint_refusal:-changed policy source}"
 }
 
-# joint_verify KIND BUILD DIR: require the source in DIR and the pinned
-# object and executable. Copy the object that was checked to DIR/armv9.o.
-joint_verify() {
+# joint_load KIND BUILD DIR REASON: require the source and the library in
+# DIR and the pinned object. Copy the checked object to DIR/armv9.o.
+joint_load() {
     take "$2/armv9.c" "$3/built" 536870912 "$(joint_pin "$1" model)"
     joint_same=1
     cmp -s "$3/built" "$3/armv9.c" || joint_same=
@@ -142,7 +155,14 @@ joint_verify() {
         cmp -s "$3/built" "$3/lib/$part" || joint_same=
     done <"$3/runtime"
     take "$2/armv9.o" "$3/armv9.o" 134217728 "$(joint_pin "$1" object)"
-    [ -n "$joint_same" ] || proof_die 'staged input drift'
+    rm "$3/built"
+    [ -n "$joint_same" ] || proof_die "$4"
+}
+
+# joint_verify KIND BUILD DIR: also require the build headers and the
+# pinned executable.
+joint_verify() {
+    joint_load "$1" "$2" "$3" 'staged input drift'
     while read -r expect part; do
         case $part in *.h)
             take "$2/$part" "$3/built" 1048576
@@ -242,6 +262,7 @@ host_options() {
     [ -n "$opt_out$opt_archive" ] || misuse 'one of the arguments --out --archive is required'
     # Some modes allow five Lean jobs.
     case ${opt_jobs:-1} in [1-4] | "${most_jobs:-4}") ;; *) misuse "argument --jobs: invalid choice: $opt_jobs" ;; esac
+    joint_parent
 }
 misuse() { usage >&2; echo "${0##*/}: error: $1" >&2; exit 2; }
 absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }

@@ -134,6 +134,7 @@ effect_terms() {
     if [ "$1" = sail ]; then effect_mode=terms-s; else effect_mode=terms-c; fi
     proof_call "$5.reply" effect_flow "$effect_mode" "$5.packet"
     proof_call "$5" json_packets lines "$5.reply"
+    [ "$(($(wc -l <"$5")))" = "$(proof_archive count "$3")" ] || proof_die 'missing value projection'
     rm "$5.rows" "$5.packet"
 }
 

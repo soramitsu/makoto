@@ -14,12 +14,14 @@ trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finishe
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/readers" "$tmp/parent"
 # The drivers read some pinned digests from the source tree before the
-# options. Every other request ends the run.
+# options and the policy profile after them. Every other request ends the
+# run.
 cat >"$tmp/readers/stand_in" <<'READER'
 #!/bin/sh
 case ${0##*/}:${1:-}:${2:-} in
 proof_archive:text:*/parent/*) ;;
 proof_archive:text:*) printf '%064d\n' 0; exit 0 ;;
+proof_archive:read:*/constraint_guards/profile.json) cat "$2"; exit 0 ;;
 esac
 echo 'options accepted' >&2
 exit 1
@@ -159,6 +161,61 @@ PROOF_READERS=$tmp/archive "$shell" "$tmp/feed.sh" "$here" "$tmp" || {
     echo 'integrated_host_test.sh: a lost failure or a wrong trial input or status' >&2
     exit 1
 }
+
+# The policy profile must have its pinned digest, name the joint build as
+# its parent and repeat the released runtime files. The stand-in passes
+# the pin on as the digest of the unchanged profile.
+mkdir "$tmp/policy"
+cat >"$tmp/policy/proof_archive" <<'READER'
+#!/bin/sh
+case $1 in
+text) jq -er --arg name "${3#/}" '.[$name]' "$2" ;;
+read) [ "$4" = "$(jq -r .policy "$PINNED")" ] && cat "$2" ;;
+esac
+READER
+chmod +x "$tmp/policy/proof_archive"
+cat >"$tmp/parent.sh" <<'TRIAL'
+set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
+here=$1
+. "$here/integrated_host.sh"
+joint_parent
+finished=yes
+TRIAL
+# parent STATUS MESSAGE [FILE EDIT] runs the check on an edited copy.
+parent() {
+    rm -rf "$tmp/tree"
+    mkdir -p "$tmp/tree/constraint_guards" "$tmp/tree/joint_build" "$tmp/tree/top_probes"
+    cp "$here/integrated_host.sh" "$here/proof_host.sh" "$tmp/tree/"
+    for file in constraint_guards/profile.json joint_build/profile.json top_probes/abi.json; do
+        cp "$here/$file" "$tmp/tree/$file"
+    done
+    if [ $# -gt 2 ]; then
+        jq "$4" "$here/$3" >"$tmp/tree/$3"
+        if cmp -s "$here/$3" "$tmp/tree/$3"; then echo "empty edit $4" >&2; exit 1; fi
+    fi
+    code=0
+    PINNED=$here/joint_build/profile.json PROOF_READERS=$tmp/policy "$shell" "$tmp/parent.sh" "$tmp/tree" \
+        2>"$tmp/err" || code=$?
+    if [ "$code" != "$1" ] || [ "$(tail -n 1 "$tmp/err")" != "$2" ]; then
+        echo "joint parent ${4:-}: expected exit $1 with: $2" >&2
+        echo "Received exit $code with: $(tail -n 1 "$tmp/err")" >&2
+        exit 1
+    fi
+}
+drift='different joint parent'
+parent 0 ''
+parent 1 "$drift" constraint_guards/profile.json '.parent|="0"+.[1:]'
+parent 1 "$drift" constraint_guards/profile.json '.runtime["rts.c"]|="0"+.[1:]'
+parent 1 "$drift" constraint_guards/profile.json 'del(.runtime["elf.h"])'
+parent 1 "$drift" joint_build/profile.json '.report|="0"+.[1:]'
+parent 1 "$drift" joint_build/profile.json '.originalRuntime|="0"+.[1:]'
+parent 1 "$drift" top_probes/abi.json '.runtime["sail.c"]|="0"+.[1:]'
+parent 1 "$drift" top_probes/abi.json '.runtime["cJSON.h"]|="0"+.[1:]'
+parent 1 '' joint_build/profile.json '.policy|="0"+.[1:]'
+# The digest itself comes from the original host.
+[ "$(jq -r .policy "$here/joint_build/profile.json")" = \
+    "$(openssl dgst -sha256 -r "$here/constraint_guards/profile.json" | cut -d ' ' -f 1)" ]
 
 finished=yes
 echo "Checked $runs commands in $modes modes with $shell."

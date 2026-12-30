@@ -94,6 +94,7 @@ a32_inputs() {
     done
     arm_sources "$opt_packet" "$stage"
     effect_declarations "$stage"
+    same "$(stage_pin formals/model)" "$(joint_pin combined original)" || proof_die 'wrong C model'
     arm_model "$opt_arm" "$stage"
     signatures=$parent/formals/signatures.json
     jq -c --slurpfile plan "$bindings" '[to_entries[]|select(.value.file==$plan[0].file)|.key]' \
@@ -485,8 +486,8 @@ scalars() {
         (.[2]|map("("+(map(tostring)|join(", "))+")")|join(", "))+"])"' "$stage/difference")"
     if [ -n "$opt_archive" ]; then take "$opt_archive/execution.txt" "$data/execution.txt" 1024
     else scalar_lean; fi
-    [ "$(cat "$data/execution.txt")" = "$(proof_json "$stage/facts" /states) states matched" ] ||
-        proof_die 'wrong Lean replay'
+    printf '%s states matched\n' "$(proof_json "$stage/facts" /states)" >"$stage/matched"
+    cmp -s "$stage/matched" "$data/execution.txt" || proof_die 'wrong Lean replay'
     scalar_mismatches
     scalar_receipt
 }
@@ -561,6 +562,7 @@ memory_tables() {
 
 memory_setup() {
     proof_json "$choices" /targets >"$stage/names"
+    [ "$(proof_archive count "$stage/names")" = 4 ] || proof_die 'expected four MOPS handlers'
     proof_call "$stage/handlers" joint_build bodies "$stage/names" "$spans" "$model"
     mkdir "$stage/setup"
     i=0
@@ -598,13 +600,12 @@ memory_source() {
 }
 memory_observer() { proof_call "$1" mops_observer instrument "$here/mops_observer/access.c.in" "$2"; }
 
-# memory_link KIND BUILD DIR links the clean and the monitored observer.
-# DIR holds the source of that build.
+# memory_link KIND DIR links the clean and the monitored observer with the
+# checked build in DIR.
 memory_link() {
     folder=$work/links/$1
     mkdir -p "$folder"
-    joint_verify "$1" "$2" "$3"
-    program=$(joint_link "$1" "$opt_gmp" "$data/driver.c" "$3" "$folder") || exit 1
+    program=$(joint_link "$1" "$opt_gmp" "$data/driver.c" "$2" "$folder") || exit 1
     mv "$program" "$folder/clean"
     memory_observer "$stage/observer" "$stage/lib/rts.c"
     cmp -s "$stage/observer" "$data/observer.c" || proof_die 'observer drift'
@@ -679,6 +680,7 @@ memory_run() {
         "$(proof_value "$choices" /report)" "$(joint_pin combined object)" "$(joint_pin policy object)" >"$stage/pins"
     json "$stage/parents" '[$1/combined,$1/policy,$1/previous,$1/objects]' "$memory"
     cmp -s "$stage/pins" "$stage/parents" || proof_die 'different memory parents'
+    joint_refusal='wrong MOPS policy'
     joint_both
     [ "$(jq -r '.Unpredictable_MOPSOVERLAP31' "$stage/rules.json")" = Constraint_UNDEF ] ||
         proof_die 'wrong MOPS policy'
@@ -727,8 +729,10 @@ memory_native() {
     done
     cp "$model" "$stage/combined/armv9.c"
     cp "$stage/armv9.c" "$stage/policy/armv9.c"
-    memory_link combined "$opt_build" "$stage/combined"
-    memory_link policy "$opt_policy_build" "$stage/policy"
+    joint_load combined "$opt_build" "$stage/combined" 'combined input drift'
+    joint_verify policy "$opt_policy_build" "$stage/policy"
+    memory_link combined "$stage/combined"
+    memory_link policy "$stage/policy"
     memory_replies
 }
 
@@ -866,6 +870,7 @@ choice_artifacts() {
 
 # Compile the other choice and reset both programs with every case.
 choice_links() {
+    joint_verify policy "$opt_policy_build" "$stage"
     mkdir "$stage/variant"
     cp "$stage/variant.c" "$stage/variant/armv9.c"
     cp "$stage"/lib/*.h "$stage/variant/"
@@ -873,7 +878,6 @@ choice_links() {
     (cd "$stage/variant" && /usr/bin/clang -I "$include" -DHAVE_SETCONFIG -O0 -w -Dmain=armv9main -c armv9.c) ||
         proof_die 'model compilation failed'
     take "$stage/variant/armv9.o" "$stage/alternate.o" 134217728 "$(proof_value "$memory" /alternate_object)"
-    joint_verify policy "$opt_policy_build" "$stage"
     choice_native policy "$stage/armv9.o"
     choice_native alternate "$stage/alternate.o"
     printf '{"policy":"%s","alternate":"%s"}\n' "$(cat "$stage/policy.sha")" "$(cat "$stage/alternate.sha")" \
@@ -891,7 +895,7 @@ choice_native() {
     json "$stage/request" "\$1/$1" "$data/observations.json"
     proof_call "$stage/words" overlap_choices trials "$stage/request"
     count=0
-    for word in $(jq -r '.[]' "$stage/words"); do
+    for word in $(jq -r 'keys_unsorted[]' "$stage/words"); do
         reply=$folder/replies/$(printf %05d "$count")
         (cd "$folder" && ulimit -t 30 && exec "$program" "$word") >"$reply.out" 2>"$reply.error" ||
             proof_die 'native trial failed'
@@ -952,6 +956,7 @@ joined() {
 # Compare the shift, choice and tag sites of the repaired model with the
 # parents that proved each repair.
 candidates() {
+    joint_refusal='different constraint profile'
     joint_both
     proof_pinned mops "$opt_effects/mops" "$(proof_value "$choices" /report)"
     proof_pinned a32 "$opt_effects/a32" "$(proof_value "$bindings" /report)"
@@ -993,7 +998,10 @@ joint() {
     proof_call "$data/IntegratedRows.lean" mops_loops lean "$stage/arms" "$here/mops_loops/IntegratedRows.lean.in"
     proof_call "$data/IntegratedBank.lean" wire_tables bind "$stage/wires" \
         "$here/wire_tables/IntegratedBank.lean.in" "$parent/a32/EffectA32Rows.lean"
-    for name in $(jq -r '.modules[]' "$plan"); do proof_place "$here/$name.lean" "$name.lean"; done
+    for name in $(jq -r '.modules[]' "$plan"); do
+        absent "$data/$name.lean" || proof_die 'duplicate module'
+        proof_place "$here/$name.lean" "$name.lean"
+    done
     amounts=$(proof_archive count "$stage/wires" /0/2)
     joint_facts >"$stage/report"
     echo "Models $(proof_json "$stage/report" /targets) arms $(proof_json "$stage/report" /arms)" \

@@ -49,6 +49,7 @@ definitions() {
 
 # Both models: $combined and $policy with their definition indexes.
 float_models() {
+    joint_refusal=${1:-different constrained selection}
     joint_stage policy "$opt_packet" "$opt_arm" "$stage"
     combined=$stage/joint.c
     spans=$stage/joint.spans
@@ -102,7 +103,7 @@ paired_links() {
     ln -s "$stage/joint.c" "$stage/combined/armv9.c"
     ln -s "$stage/lib" "$stage/combined/lib"
     cp "$stage/runtime" "$stage/combined/runtime"
-    joint_verify combined "$opt_build" "$stage/combined"
+    joint_load combined "$opt_build" "$stage/combined" 'wrong integrated build'
     joint_verify policy "$opt_policy_build" "$stage"
     link_number=0
     for kind in combined policy; do
@@ -313,7 +314,7 @@ hardware() {
         exit 1
     fi
     same "$(sha "$stage/host/native")" "$(pin_text "$vectors" host)" || proof_die 'wrong hardware observer'
-    [ "$(sha "$data/hardware.bin")" = "$pin" ] || proof_die 'unexpected hardware result'
+    same "$(sha "$data/hardware.bin")" "$pin" || proof_die 'unexpected hardware result'
 }
 
 # Classify each selector and cut the requests of the ordinary groups.
@@ -592,7 +593,7 @@ conversion_probe() {
 
 decoders() {
     host_options 'packet arm effects gmp lean-bin out archive' '' 'packet arm effects' "$@"
-    float_models
+    float_models 'changed policy source'
     for name in probe.h main.h main.c; do cp "$here/conversion_decoder/$name" "$data/$name"; done
     conversion "$stage/observer.c" instrument "$policy" "$data/probe.h" "$data/main.h"
     same "$(sha "$stage/observer.c")" "$(pin_text "$decoder" probe)" || proof_die 'wrong observer model'
