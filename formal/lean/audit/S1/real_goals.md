@@ -5134,8 +5134,20 @@ a finite retry prefix.
 At a reached positive limit [the exit](HostMixedPollingExit.lean)
 takes seven ticks to get to the close call. [Its arguments](HostMixedPollingReadyClose.lean)
 come from that frame, assuming a writable result slot and the
-checked close site. The remaining close, wait and worker
-interleavings still require proofs.
+checked close site.
+
+[The next turn](HostMixedShutdownChoiceAt.lean) uses the actual
+count and the checked [shutdown source](HostMixedShutdownDecode.lean).
+The [restored state](HostMixedPollingLateSlotsDispatch.lean)
+retains every slot from 44 onward. When a positive limit is met,
+[the close](HostMixedShutdownDispatch.lean) takes eleven ticks
+through the entry to the first worker poll. It consumes one tape
+entry and [excludes an accept](HostMixedShutdownExclusive.lean)
+at the same budget. Otherwise the parent retries or reaches
+another fork. [For both initial replies](HostMixedShutdownAdvance.lean)
+the next local turn can precede the worker without assuming
+fairness. The proof still requires safety in the resulting pools,
+including the worker wait.
 
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64

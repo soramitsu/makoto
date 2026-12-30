@@ -38208,6 +38208,7 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostTaskReplyProbe HostTaskReplyRepeatProbe \
     HostMixedPollingSendProbe HostMixedPollingCountProbe \
     HostMixedPollingRecurringProbe \
+    HostMixedShutdownCloseProbe HostMixedShutdownDecodeProbe \
     HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe \
     HostWorkerSharedFrameProbe HostWorkerSharedParserProbe; do
@@ -38364,6 +38365,14 @@ done
   spends seven ticks before the close call. Its arguments require
   the checked call site and an available result slot. The close,
   worker wait and arbitrary schedules remain open.
+* [Both restored parents](../formal/lean/audit/S1/HostMixedShutdownAdvance.lean)
+  retain the unused slots and can take the next local turn before
+  any worker. At a positive limit [shutdown](../formal/lean/audit/S1/HostMixedShutdownDispatch.lean)
+  reaches the first worker poll in eleven ticks and excludes an
+  accept on the same path. Both replies and both close statuses
+  reached the poll. Four short clocks and 16
+  [source changes](../formal/lean/audit/S1/HostMixedShutdownDecodeProbe.lean)
+  failed. Safety of the subsequent pools is still required.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38403,8 +38412,8 @@ done
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 12,259 declarations and 3,085 named conclusions
-in 975 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 12,523 declarations and 3,142 named conclusions
+in 993 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
