@@ -1,0 +1,572 @@
+use instruction_operands::register_name;
+use solver_terms::literal;
+use solver_terms::variable;
+use solver_terms::unary;
+use solver_terms::pair;
+use solver_terms::choose;
+use solver_terms::extract;
+use solver_terms::apply;
+use solver_terms::resize;
+use solver_terms::width;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::starts_with;
+
+const SP: usize = 31;
+const FLAGS: usize = 64;
+const PC: usize = 65;
+const ZERO: usize = 66;
+
+fn is(ins: &Instruction, name: &[u8]) -> bool { equal(&ins.mnemonic,&name) }
+
+pub fn key_width(key: usize) -> usize {
+    if key == 64 { return 4; }
+    if key >= 32 && key < 64 { return 128; }
+    64
+}
+
+pub fn key_name(key: usize) -> Option<Vec<u8>> {
+    if key > PC { return None; }
+    let mut out = writer();
+    if key < SP { put(&mut out,b"x"); number(&mut out,key as u64); }
+    else if key == SP { put(&mut out,b"sp"); }
+    else if key < FLAGS { put(&mut out,b"q"); number(&mut out,(key-32) as u64); }
+    else if key == FLAGS { put(&mut out,b"nzcv"); }
+    else { put(&mut out,b"pc"); }
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+pub fn register_key(reg: usize) -> Option<[usize;2]> {
+    let bank = reg/64;
+    let n = reg%64;
+    if n > 32 { return None; }
+    if bank < 2 {
+        let bits = if bank == 0 { 64usize } else { 32usize };
+        if n == 31 { return Some([ZERO,bits]); }
+        if n == 32 { if bank == 1 { return None; } return Some([SP,bits]); }
+        return Some([n,bits]);
+    }
+    if n > 31 { return None; }
+    if bank == 2 || bank == 3 { return Some([32+n,128]); }
+    if bank == 4 { return Some([32+n,64]); }
+    None
+}
+
+fn copied(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let ok = append(&mut out,&text);
+    if !ok { return None; }
+    Some(out)
+}
+
+fn push(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+fn table() -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..66 { push(&mut out,0)?; }
+    Some(out)
+}
+
+// Record the first refusal. The caller leaves with None.
+fn refuse(e: &mut Effect, text: &[u8]) -> Option<usize> uses alloc {
+    if e.problem.len() == 0 {
+        let ok = append(&mut e.problem,&text);
+        if !ok { return None; }
+    }
+    None
+}
+
+fn unsupported(e: &mut Effect, reg: usize) -> Option<usize> uses alloc {
+    let mut text = copied(b"unsupported register ")?;
+    let name = register_name(reg)?;
+    let ok = append(&mut text,&name);
+    if !ok { return None; }
+    refuse(&mut e,&text)
+}
+
+pub fn input(e: &Effect, key: usize) -> Option<usize> {
+    if key >= e.before.len() { return None; }
+    if e.before[key] == 0 { return None; }
+    Some(e.before[key]-1)
+}
+
+pub fn change(e: &Effect, key: usize) -> Option<usize> {
+    if key >= e.after.len() { return None; }
+    if e.after[key] == 0 { return None; }
+    Some(e.after[key]-1)
+}
+
+fn get(t: &mut Terms, e: &mut Effect, key: usize) -> Option<usize> uses alloc {
+    if key >= e.before.len() { return None; }
+    if e.before[key] != 0 { return Some(e.before[key]-1); }
+    let name = key_name(key)?;
+    let mut text = copied(b"pre_")?;
+    let ok = append(&mut text,&name);
+    if !ok { return None; }
+    let a = variable(&mut t,&text,key_width(key))?;
+    if a == usize::MAX || key >= e.before.len() { return None; }
+    e.before[key] = a+1;
+    push(&mut e.inputs,key)?;
+    Some(a)
+}
+
+pub fn set(e: &mut Effect, key: usize, a: usize) -> Option<()> {
+    if key >= e.after.len() || a == usize::MAX { return None; }
+    if e.after[key] == 0 { push(&mut e.changes,key)?; }
+    if key >= e.after.len() { return None; }
+    e.after[key] = a+1;
+    if key >= e.after.len() { return None; }
+    Some(())
+}
+
+fn constant_term(t: &Terms, a: usize) -> bool { solver_terms::is(&t,a,b"literal") }
+
+fn small(t: &mut Terms, value: u64, bits: usize) -> Option<usize> uses alloc {
+    literal(&mut t,value,bits)
+}
+
+// Combine a term with an integer constant of its own width.
+fn with(t: &mut Terms, name: &[u8], a: usize, value: u64) -> Option<usize> uses alloc {
+    let w = width(&t,a)?;
+    let b = small(&mut t,value,w)?;
+    pair(&mut t,&name,a,b)
+}
+
+fn read(t: &mut Terms, e: &mut Effect, reg: usize) -> Option<usize> uses alloc {
+    let known = register_key(reg);
+    let place = match known { Some(p) => p, None => [usize::MAX,0], };
+    if place[0] == usize::MAX { return unsupported(&mut e,reg); }
+    if place[0] == ZERO { return small(&mut t,0,place[1]); }
+    let a = get(&mut t,&mut e,place[0])?;
+    resize(&mut t,a,place[1])
+}
+
+fn store(t: &mut Terms, e: &mut Effect, reg: usize, value: usize) -> Option<usize> uses alloc {
+    let known = register_key(reg);
+    let place = match known { Some(p) => p, None => [usize::MAX,0], };
+    if place[0] == usize::MAX { return unsupported(&mut e,reg); }
+    let fresh = change(&e,place[0]);
+    let taken = match fresh { Some(_) => true, None => false, };
+    if place[0] == ZERO || taken { return refuse(&mut e,b"invalid or aliased destination"); }
+    let narrow = resize(&mut t,value,place[1])?;
+    let full = resize(&mut t,narrow,key_width(place[0]))?;
+    set(&mut e,place[0],full)?;
+    Some(full)
+}
+
+// A register or immediate operand with an optional left shift.
+fn operand(t: &mut Terms, e: &mut Effect, ins: &Instruction, k: usize, bits: usize) -> Option<usize> uses alloc {
+    if k >= 4 || k >= ins.count { return refuse(&mut e,b"unexpected input operand"); }
+    if (ins.kind[k] != 1 && ins.kind[k] != 2) || ins.extend[k] != 0 {
+        return refuse(&mut e,b"unexpected input operand");
+    }
+    if ins.shift[k] > 1 { return refuse(&mut e,b"unsupported operand shift"); }
+    let mut a = 0usize;
+    if ins.kind[k] == 1 { a = read(&mut t,&mut e,ins.reg[k])?; }
+    else { a = small(&mut t,ins.value[k],bits)?; }
+    if ins.amount[k] == 0 { return Some(a); }
+    with(&mut t,b"bvshl",a,ins.amount[k] as u64)
+}
+
+fn bit(t: &mut Terms, a: usize, i: usize) -> Option<usize> uses alloc {
+    let one = extract(&mut t,i,i,a)?;
+    with(&mut t,b"=",one,1)
+}
+
+fn condition(t: &mut Terms, e: &mut Effect, ins: &Instruction) -> Option<usize> uses alloc {
+    let flags = get(&mut t,&mut e,FLAGS)?;
+    let zero = bit(&mut t,flags,2)?;
+    let carry = bit(&mut t,flags,1)?;
+    if ins.condition == 1 { return Some(zero); }
+    if ins.condition == 2 { return unary(&mut t,b"not",zero); }
+    if ins.condition == 3 { return Some(carry); }
+    if ins.condition == 4 { return unary(&mut t,b"not",carry); }
+    if ins.condition == 9 {
+        let other = unary(&mut t,b"not",zero)?;
+        return pair(&mut t,b"and",carry,other);
+    }
+    refuse(&mut e,b"unsupported condition")
+}
+
+fn indicator(t: &mut Terms, truth: usize, bits: usize) -> Option<usize> uses alloc {
+    let one = small(&mut t,1,bits)?;
+    let zero = small(&mut t,0,bits)?;
+    choose(&mut t,truth,one,zero)
+}
+
+fn status(t: &mut Terms, e: &mut Effect, value: usize, carry: usize, overflow: usize) -> Option<usize> uses alloc {
+    let w = width(&t,value)?;
+    if w == 0 { return None; }
+    let negative = extract(&mut t,w-1,w-1,value)?;
+    let nil = with(&mut t,b"=",value,0)?;
+    let z = indicator(&mut t,nil,1)?;
+    let c = indicator(&mut t,carry,1)?;
+    let v = indicator(&mut t,overflow,1)?;
+    let nz = pair(&mut t,b"concat",negative,z)?;
+    let nzc = pair(&mut t,b"concat",nz,c)?;
+    let all = pair(&mut t,b"concat",nzc,v)?;
+    set(&mut e,FLAGS,all)?;
+    Some(all)
+}
+
+fn widened(t: &mut Terms, name: &[u8], a: usize) -> Option<usize> uses alloc {
+    let args = [a];
+    apply(&mut t,&name,&args,1,0)
+}
+
+// Add or subtract in a widened signed domain. The carry follows from
+// unsigned comparisons.
+fn arithmetic(t: &mut Terms, e: &mut Effect, ins: &Instruction, first: usize) -> Option<usize> uses alloc {
+    if first > 2 { return None; }
+    let a = operand(&mut t,&mut e,&ins,first,64)?;
+    let bits = width(&t,a)?;
+    let b = operand(&mut t,&mut e,&ins,first+1,bits)?;
+    let wa = widened(&mut t,b"sign_extend",a)?;
+    let wb = widened(&mut t,b"sign_extend",b)?;
+    let chained = is(&ins,b"ccmp");
+    let mut total = 0usize;
+    let mut signed = 0usize;
+    let mut carry = 0usize;
+    if chained || is(&ins,b"cmp") || is(&ins,b"subs") || is(&ins,b"sub") {
+        total = pair(&mut t,b"bvsub",a,b)?;
+        signed = pair(&mut t,b"bvsub",wa,wb)?;
+        carry = pair(&mut t,b"bvuge",a,b)?;
+    } else {
+        let mut cin = literal(&mut t,0,0)?;
+        if is(&ins,b"adc") || is(&ins,b"adcs") {
+            let flags = get(&mut t,&mut e,FLAGS)?;
+            cin = bit(&mut t,flags,1)?;
+        }
+        let delta = indicator(&mut t,cin,bits)?;
+        let without = pair(&mut t,b"bvadd",a,b)?;
+        total = pair(&mut t,b"bvadd",without,delta)?;
+        let wide = pair(&mut t,b"bvadd",wa,wb)?;
+        let more = widened(&mut t,b"zero_extend",delta)?;
+        signed = pair(&mut t,b"bvadd",wide,more)?;
+        let less = pair(&mut t,b"bvult",total,a)?;
+        // The original comparison puts a literal first.
+        let mut same = 0usize;
+        if constant_term(&t,a) { same = pair(&mut t,b"=",a,total)?; } else { same = pair(&mut t,b"=",total,a)?; }
+        let both = pair(&mut t,b"and",cin,same)?;
+        carry = pair(&mut t,b"or",less,both)?;
+    }
+    if ins.update_flags {
+        let exact = widened(&mut t,b"sign_extend",total)?;
+        let overflow = pair(&mut t,b"distinct",signed,exact)?;
+        let flags = status(&mut t,&mut e,total,carry,overflow)?;
+        if chained {
+            let guard = condition(&mut t,&mut e,&ins)?;
+            if ins.kind[2] != 2 { return refuse(&mut e,b"unexpected input operand"); }
+            let fallback = small(&mut t,ins.value[2],4)?;
+            let chosen = choose(&mut t,guard,flags,fallback)?;
+            set(&mut e,FLAGS,chosen)?;
+        }
+    }
+    Some(total)
+}
+
+fn observed(t: &mut Terms, k: usize, bits: usize) -> Option<usize> uses alloc {
+    if k == 0 { return variable(&mut t,b"read0",bits); }
+    variable(&mut t,b"read1",bits)
+}
+
+fn record(e: &mut Effect, write: bool, address: usize, value: usize) -> Option<()> uses alloc {
+    push(&mut e.writes,if write { 1 } else { 0 })?;
+    push(&mut e.addresses,address)?;
+    push(&mut e.values,value)?;
+    Some(())
+}
+
+fn key_of(t: &Terms, e: &mut Effect, reg: usize) -> Option<usize> uses alloc {
+    let known = register_key(reg);
+    let place = match known { Some(p) => p, None => [usize::MAX,0], };
+    if place[0] >= ZERO { return refuse(&mut e,b"unexpected addressing mode"); }
+    Some(place[0])
+}
+
+fn transfer(t: &mut Terms, e: &mut Effect, ins: &Instruction, half: bool) -> Option<usize> uses alloc {
+    let count = if is(&ins,b"stp") || is(&ins,b"ldp") { 2usize } else { 1usize };
+    let repeated = is(&ins,b"ld1r");
+    if ins.count <= count || ins.kind[count] != 3 || ins.extend[count] != 0 || ins.shift[count] > 1 {
+        return refuse(&mut e,b"unexpected addressing mode");
+    }
+    let base = key_of(&t,&mut e,ins.reg[count])?;
+    e.base = base +% 1;
+    let start = get(&mut t,&mut e,base)?;
+    let mut address = with(&mut t,b"bvadd",start,ins.value[count])?;
+    if ins.index > 0 {
+        let index = key_of(&t,&mut e,ins.index-1)?;
+        e.index = index +% 1;
+        let offset = get(&mut t,&mut e,index)?;
+        let scaled = with(&mut t,b"bvshl",offset,ins.amount[count] as u64)?;
+        address = pair(&mut t,b"bvadd",address,scaled)?;
+    }
+    if ins.writeback {
+        let mut updated = address;
+        if ins.post_index {
+            let last = count+1;
+            let step = if repeated { 1u64 } else if last < 4 { ins.value[last] } else { 0u64 };
+            updated = with(&mut t,b"bvadd",start,step)?;
+        }
+        store(&mut t,&mut e,ins.reg[count],updated)?;
+    }
+    let write = starts_with(&ins.mnemonic,b"st");
+    for k in 0usize..count {
+        if k >= 4 { return None; }
+        let mut value = 0usize;
+        if write {
+            value = read(&mut t,&mut e,ins.reg[k])?;
+            if is(&ins,b"sturb") { value = resize(&mut t,value,8)?; }
+            if half { value = resize(&mut t,value,16)?; }
+        } else {
+            let known = register_key(ins.reg[k]);
+            let place = match known { Some(p) => p, None => [usize::MAX,0], };
+            if place[0] == usize::MAX { return unsupported(&mut e,ins.reg[k]); }
+            let bits = if repeated || is(&ins,b"ldrb") { 8usize } else { place[1] };
+            value = observed(&mut t,k,bits)?;
+            let mut placed = value;
+            if repeated {
+                let args = [value];
+                placed = apply(&mut t,b"repeat",&args,16,0)?;
+            }
+            store(&mut t,&mut e,ins.reg[k],placed)?;
+        }
+        record(&mut e,write,address,value)?;
+        let bits = width(&t,value)?;
+        address = with(&mut t,b"bvadd",address,(bits/8) as u64)?;
+    }
+    Some(address)
+}
+
+fn lane(t: &mut Terms, a: usize, k: usize, size: usize) -> Option<usize> uses alloc {
+    if k > 64 || size == 0 || size > 128 { return None; }
+    extract(&mut t,((k +% 1) *% size) -% 1,k *% size,a)
+}
+
+fn vector(t: &mut Terms, e: &mut Effect, ins: &Instruction) -> Option<usize> uses alloc {
+    let a = operand(&mut t,&mut e,&ins,1,64)?;
+    let upper = is(&ins,b"ushll2");
+    if upper || is(&ins,b"ushll") {
+        let wide = ins.lanes[0]%128;
+        if wide != 16 && wide != 32 && wide != 64 { return refuse(&mut e,b"unexpected vector operation"); }
+        let size = wide/2;
+        let half = lane(&mut t,a,if upper { 1 } else { 0 },64)?;
+        let mut joined = 0usize;
+        for step in 0usize..64/size {
+            let i = 64/size-1-step;
+            let part = lane(&mut t,half,i,size)?;
+            let args = [part];
+            let grown = apply(&mut t,b"zero_extend",&args,size,0)?;
+            let moved = with(&mut t,b"bvshl",grown,ins.value[2])?;
+            if step == 0 { joined = moved; } else { joined = pair(&mut t,b"concat",joined,moved)?; }
+        }
+        return Some(joined);
+    }
+    if is(&ins,b"dup") { return pair(&mut t,b"concat",a,a); }
+    if is(&ins,b"addp") {
+        let low = lane(&mut t,a,0,64)?;
+        let high = lane(&mut t,a,1,64)?;
+        return pair(&mut t,b"bvadd",low,high);
+    }
+    let b = operand(&mut t,&mut e,&ins,2,64)?;
+    if is(&ins,b"ext") {
+        if ins.count != 4 || ins.kind[3] != 2 || ins.value[3] > 15 { return refuse(&mut e,b"unexpected vector operation"); }
+        let shift = 8*ins.value[3];
+        let low = with(&mut t,b"bvlshr",a,shift)?;
+        let high = with(&mut t,b"bvshl",b,128-shift)?;
+        return pair(&mut t,b"bvor",low,high);
+    }
+    let compare = is(&ins,b"cmeq");
+    if !compare && (!is(&ins,b"add") || ins.lanes[0] != 320) {
+        return refuse(&mut e,b"unexpected vector operation");
+    }
+    let size = if compare { 8usize } else { 64usize };
+    let mut joined = 0usize;
+    for step in 0usize..128/size {
+        let i = 128/size-1-step;
+        let x = lane(&mut t,a,i,size)?;
+        let y = lane(&mut t,b,i,size)?;
+        let mut part = 0usize;
+        if compare {
+            let differs = pair(&mut t,b"distinct",x,y)?;
+            let none = small(&mut t,0,8)?;
+            let full = small(&mut t,255,8)?;
+            part = choose(&mut t,differs,none,full)?;
+        } else { part = pair(&mut t,b"bvadd",x,y)?; }
+        if step == 0 { joined = part; } else { joined = pair(&mut t,b"concat",joined,part)?; }
+    }
+    Some(joined)
+}
+
+fn target(t: &mut Terms, e: &mut Effect, ins: &Instruction) -> Option<usize> uses alloc {
+    if ins.count == 0 || ins.count > 4 || ins.kind[ins.count-1] != 2 {
+        return refuse(&mut e,b"unexpected input operand");
+    }
+    small(&mut t,ins.value[ins.count-1],64)
+}
+
+fn branch(t: &mut Terms, e: &mut Effect, ins: &Instruction) -> Option<usize> uses alloc {
+    e.conditional = true;
+    let mut taken = 0usize;
+    if starts_with(&ins.mnemonic,b"b.") { taken = condition(&mut t,&mut e,&ins)?; }
+    else {
+        let a = operand(&mut t,&mut e,&ins,0,64)?;
+        if is(&ins,b"tbnz") {
+            if ins.value[1] > 63 { return None; }
+            taken = bit(&mut t,a,ins.value[1] as usize)?;
+        } else {
+            let zero = with(&mut t,b"=",a,0)?;
+            let wanted = literal(&mut t,if is(&ins,b"cbz") { 1 } else { 0 },0)?;
+            taken = pair(&mut t,b"=",zero,wanted)?;
+        }
+    }
+    let to = target(&mut t,&mut e,&ins)?;
+    let next = change(&e,PC)?;
+    let pc = choose(&mut t,taken,to,next)?;
+    set(&mut e,PC,pc)?;
+    Some(pc)
+}
+
+fn shifted_literal(t: &mut Terms, a: usize, amount: usize) -> Option<usize> uses alloc {
+    if amount > 48 { return None; }
+    with(&mut t,b"bvand",a,(65535u64 <<% (amount as u32)) ^ u64::MAX)
+}
+
+// The value for the first operand of an ordinary instruction.
+fn assigned(t: &mut Terms, e: &mut Effect, ins: &Instruction) -> Option<usize> uses alloc {
+    if is(&ins,b"movi") || is(&ins,b"mov") || is(&ins,b"fmov") { return operand(&mut t,&mut e,&ins,1,64); }
+    if is(&ins,b"movk") {
+        let before = read(&mut t,&mut e,ins.reg[0])?;
+        let kept = shifted_literal(&mut t,before,ins.amount[1])?;
+        let part = operand(&mut t,&mut e,&ins,1,32)?;
+        return pair(&mut t,b"bvor",kept,part);
+    }
+    if is(&ins,b"mvn") {
+        let a = operand(&mut t,&mut e,&ins,1,64)?;
+        return unary(&mut t,b"bvnot",a);
+    }
+    if is(&ins,b"cinc") || is(&ins,b"cset") {
+        let mut a = 0usize;
+        if is(&ins,b"cinc") { a = operand(&mut t,&mut e,&ins,1,64)?; } else { a = small(&mut t,0,32)?; }
+        let guard = condition(&mut t,&mut e,&ins)?;
+        let next = with(&mut t,b"bvadd",a,1)?;
+        return choose(&mut t,guard,next,a);
+    }
+    if is(&ins,b"csinc") || is(&ins,b"csel") {
+        let guard = condition(&mut t,&mut e,&ins)?;
+        let a = operand(&mut t,&mut e,&ins,1,64)?;
+        let b = operand(&mut t,&mut e,&ins,2,64)?;
+        let other = with(&mut t,b"bvadd",b,if is(&ins,b"csinc") { 1 } else { 0 })?;
+        return choose(&mut t,guard,a,other);
+    }
+    if is(&ins,b"and") {
+        let a = operand(&mut t,&mut e,&ins,1,64)?;
+        let bits = width(&t,a)?;
+        let b = operand(&mut t,&mut e,&ins,2,bits)?;
+        return pair(&mut t,b"bvand",a,b);
+    }
+    if is(&ins,b"lsr") || is(&ins,b"lsl") {
+        let a = operand(&mut t,&mut e,&ins,1,64)?;
+        if ins.kind[2] != 2 { return refuse(&mut e,b"unexpected input operand"); }
+        if is(&ins,b"lsr") { return with(&mut t,b"bvlshr",a,ins.value[2]); }
+        return with(&mut t,b"bvshl",a,ins.value[2]);
+    }
+    let sum = is(&ins,b"add") || is(&ins,b"adds") || is(&ins,b"sub") || is(&ins,b"subs")
+        || is(&ins,b"adc") || is(&ins,b"adcs");
+    if sum && ins.lanes[0] == 0 { return arithmetic(&mut t,&mut e,&ins,1); }
+    vector(&mut t,&mut e,&ins)
+}
+
+// The pinned relaxed read-modify-write ldadd x10,x9,[x9]. The two trace
+// entries give its read and write for comparison with sequential p-code.
+fn atomic(t: &mut Terms, e: &mut Effect, ins: &Instruction) -> Option<usize> uses alloc {
+    if ins.word != 0xf82a0129 { return refuse(&mut e,b"unknown atomic operation"); }
+    let before = variable(&mut t,b"read0",64)?;
+    let address = read(&mut t,&mut e,9)?;
+    let step = read(&mut t,&mut e,10)?;
+    let after = pair(&mut t,b"bvadd",before,step)?;
+    record(&mut e,false,address,before)?;
+    record(&mut e,true,address,after)?;
+    store(&mut t,&mut e,9,before)
+}
+
+fn interpret(t: &mut Terms, e: &mut Effect, ins: &Instruction, runtime: bool) -> Option<usize> uses alloc {
+    if runtime {
+        if is(&ins,b"strh") { return transfer(&mut t,&mut e,&ins,true); }
+        if is(&ins,b"adrp") {
+            let page = small(&mut t,ins.value[1],64)?;
+            return store(&mut t,&mut e,ins.reg[0],page);
+        }
+        if starts_with(&ins.mnemonic,b"ldadd") { return atomic(&mut t,&mut e,&ins); }
+        if is(&ins,b"blr") {
+            let next = change(&e,PC)?;
+            set(&mut e,30,next)?;
+            let to = read(&mut t,&mut e,ins.reg[0])?;
+            set(&mut e,PC,to)?;
+            return Some(to);
+        }
+    }
+    if is(&ins,b"stp") || is(&ins,b"str") || is(&ins,b"stur") || is(&ins,b"sturb") || is(&ins,b"ldp")
+        || is(&ins,b"ldr") || is(&ins,b"ldur") || is(&ins,b"ldrb") || is(&ins,b"ld1r") {
+        return transfer(&mut t,&mut e,&ins,false);
+    }
+    if is(&ins,b"ret") {
+        if ins.count != 0 { return refuse(&mut e,b"nonstandard return"); }
+        let to = get(&mut t,&mut e,30)?;
+        set(&mut e,PC,to)?;
+        return Some(to);
+    }
+    if is(&ins,b"b") || is(&ins,b"bl") {
+        if is(&ins,b"bl") {
+            let next = change(&e,PC)?;
+            set(&mut e,30,next)?;
+        }
+        let to = target(&mut t,&mut e,&ins)?;
+        set(&mut e,PC,to)?;
+        return Some(to);
+    }
+    if starts_with(&ins.mnemonic,b"b.") || is(&ins,b"cbnz") || is(&ins,b"cbz") || is(&ins,b"tbnz") {
+        return branch(&mut t,&mut e,&ins);
+    }
+    if is(&ins,b"cmp") || is(&ins,b"cmn") || is(&ins,b"ccmp") { return arithmetic(&mut t,&mut e,&ins,0); }
+    if is(&ins,b"tst") {
+        let a = operand(&mut t,&mut e,&ins,0,64)?;
+        let bits = width(&t,a)?;
+        let b = operand(&mut t,&mut e,&ins,1,bits)?;
+        let both = pair(&mut t,b"bvand",a,b)?;
+        let no = literal(&mut t,0,0)?;
+        return status(&mut t,&mut e,both,no,no);
+    }
+    if ins.count == 0 || ins.kind[0] != 1 { return refuse(&mut e,b"unexpected vector operation"); }
+    let value = assigned(&mut t,&mut e,&ins)?;
+    store(&mut t,&mut e,ins.reg[0],value)
+}
+
+pub fn effects(t: &mut Terms, ins: &Instruction, runtime: bool) -> Option<Effect> {
+    let before = table()?;
+    let after = table()?;
+    let mut e = Effect { address:ins.address, word:ins.word, problem:vec_new(), inputs:vec_new(),
+        before:before, changes:vec_new(), after:after, writes:vec_new(), addresses:vec_new(),
+        values:vec_new(), base:0, index:0, conditional:false };
+    let next = small(&mut t,ins.address +% 4,64)?;
+    set(&mut e,PC,next)?;
+    let ended = interpret(&mut t,&mut e,&ins,runtime);
+    let done = match ended { Some(_) => true, None => false, };
+    if !done && e.problem.len() == 0 {
+        let ok = append(&mut e.problem,b"unsupported operand widths");
+        if !ok { return None; }
+    }
+    if e.address != ins.address || e.word != ins.word { return None; }
+    Some(e)
+}
