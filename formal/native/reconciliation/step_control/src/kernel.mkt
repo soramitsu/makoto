@@ -1,0 +1,204 @@
+// Read what the Lean processes printed and write the packet reports.
+use files::joined;
+use files::plain;
+use files::save_pretty;
+use scan::halt;
+use std::byte_fields::normalize_newlines;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::json_members::add;
+use std::json_string::encode;
+use std::json_text::indented;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::lean_reports::axiom_line;
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let own = encode(&text)?;
+    put(&mut out,&own);
+    Some(())
+}
+
+pub fn queries(imports: &[u8], prefix: &[u8], names: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    let mut i = 0usize;
+    while i < imports.len()
+        decreases imports.len()-i
+    {
+        let end = find(&imports,b" ",i);
+        if end <= i || end > imports.len() { return None; }
+        put(&mut out,b"import ");
+        put(&mut out,&imports[i..end]);
+        put(&mut out,b"\n");
+        if end == imports.len() { break; }
+        i = end+1;
+    }
+    let rows = array_offsets(&names,0)?;
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        let name = string(&names,rows[j])?;
+        put(&mut out,b"#print axioms ");
+        put(&mut out,&prefix);
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn part(root: &[u8], i: usize, suffix: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let digits = std::decimal::digits(i as u64)?;
+    let name = concat(&digits,&suffix)?;
+    let path = joined(&root,&name)?;
+    plain(&path,1073741824)
+}
+
+fn command(out: &mut Writer, line: &[u8]) -> Option<()> uses alloc {
+    let mut i = 0usize;
+    put(&mut out,b"[");
+    while i < line.len()
+        decreases line.len()-i
+    {
+        let end = find(&line,b" ",i);
+        if end <= i || end > line.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        quote(&mut out,&line[i..end])?;
+        if end == line.len() { break; }
+        i = end+1;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn transcript(root: &[u8], count: usize, key: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..count {
+        let args = part(&root,i,b".args")?;
+        let status = part(&root,i,b".status")?;
+        let raw = part(&root,i,b".log")?;
+        let text = normalize_newlines(&raw)?;
+        let code = std::decimal::canonical_u64(&status)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"command\":");
+        command(&mut out,&args)?;
+        // The first launcher named the output log and put it last.
+        let last = equal(&key,b"log");
+        if last { put(&mut out,b",\"status\":"); number(&mut out,code); }
+        put(&mut out,b",\"");
+        put(&mut out,&key);
+        put(&mut out,b"\":");
+        quote(&mut out,&text)?;
+        if !last { put(&mut out,b",\"status\":"); number(&mut out,code); }
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]");
+    let doc = finish(out)?;
+    let text = indented(&doc,2)?;
+    concat(&text,b"\n")
+}
+
+fn told(why: &mut Vec<u8>, reason: &[u8], line: &[u8]) -> Option<()> uses alloc {
+    if reason.len() > 0 && reason[reason.len()-1] == 32 { return halt(&mut why,&reason,&line); }
+    halt(&mut why,&reason,b"")
+}
+
+struct Named { start: usize, end: usize }
+
+// Is this name already among the rows?
+fn repeated(text: &[u8], seen: &[Named], name: &[u8]) -> bool {
+    for k in 0usize..seen.len() {
+        if k >= seen.len() { return false; }
+        let a = seen[k].start;
+        let b = seen[k].end;
+        if a <= b && b <= text.len() && equal(&text[a..b],&name) { return true; }
+    }
+    false
+}
+
+// The row at or after `q` that asks for this name, or None.
+fn asked(queries: &[u8], q: usize, name: &[u8]) -> Option<usize>
+    ensures match result { Some(n) => n <= queries.len(), None => true, }
+{
+    let mark = b"#print axioms ";
+    let mut at = q;
+    while at < queries.len() && !starts_with(&queries[at..queries.len()],&mark)
+        decreases queries.len()-at
+    {
+        let next = find(&queries,b"\n",at);
+        if next < at || next >= queries.len() { at = queries.len(); } else { at = next+1; }
+    }
+    if at >= queries.len() || queries.len()-at < mark.len() { return None; }
+    let stop = find(&queries,b"\n",at);
+    if stop < at+mark.len() || stop > queries.len() { return None; }
+    if !equal(&queries[at+mark.len()..stop],&name) { return None; }
+    if stop == queries.len() { Some(stop) } else { Some(stop+1) }
+}
+
+pub fn ledger(queries: &[u8], log: &[u8], unexpected: &[u8], extra: &[u8], incomplete: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let text = normalize_newlines(&log)?;
+    let mark = b"#print axioms ";
+    let mut members: Vec<u8> = vec_new();
+    let mut seen: Vec<Named> = vec_new();
+    let mut i = 0usize;
+    let mut q = 0usize;
+    // The names must come in the order of the queries. A row that cannot
+    // be accepted at all is reported before a wrong order.
+    let mut ordered = true;
+    // Every row takes at least one byte.
+    for _step in 0usize..text.len() {
+        if i >= text.len() { break; }
+        let end = find(&text,b"\n",i);
+        if end < i || end > text.len() { return None; }
+        let next_line = if end < text.len() { end+1 } else { end };
+        if next_line <= i { return None; }
+        let line = std::bytes::copy(&text[i..end])?;
+        let row = match axiom_line(&line) { Some(r) => r, None => { told(&mut why,&unexpected,&line)?; return None; }, };
+        let a = row.declaration.start;
+        let b = row.declaration.end;
+        if a > b || b > line.len() { return None; }
+        if repeated(&text,&seen,&line[a..b]) { told(&mut why,&unexpected,&line)?; return None; }
+        if line.len() > text.len()-i { return None; }
+        let room = vec_try_reserve(&mut seen,1);
+        if !room { return None; }
+        vec_push(&mut seen,Named { start: i+a, end: i+b });
+        let mut deps = writer();
+        put(&mut deps,b"[");
+        for j in 0usize..row.dependencies.len() {
+            if j >= row.dependencies.len() { return None; }
+            let from = row.dependencies[j].start;
+            let to = row.dependencies[j].end;
+            if from > to || to > line.len() { return None; }
+            let allowed = equal(&line[from..to],b"propext") || equal(&line[from..to],b"Quot.sound") || equal(&line[from..to],b"Classical.choice");
+            if !allowed { told(&mut why,&extra,&line)?; }
+            if j > 0 { put(&mut deps,b","); }
+            quote(&mut deps,&line[from..to])?;
+        }
+        put(&mut deps,b"]");
+        let list = finish(deps)?;
+        if a > b || b > line.len() { return None; }
+        match asked(&queries,q,&line[a..b]) { Some(next) => { q = next; }, None => { ordered = false; }, }
+        add(&mut members,&line[a..b],&list,false)?;
+        i = next_line;
+    }
+    if i < text.len() { return None; }
+    if !ordered || seen.len() == 0 { halt(&mut why,&incomplete,b"")?; }
+    if q < queries.len() && find(&queries,&mark,q) < queries.len() { halt(&mut why,&incomplete,b"")?; }
+    match std::json_members::object(&members) {
+        Some(doc) => Some(doc),
+        None => { halt(&mut why,&unexpected,b"")?; None },
+    }
+}
+
+pub fn report(root: &[u8], name: &[u8], doc: &[u8]) -> Option<()> {
+    let hashes = std::file_manifest::tree(&root,4096,32,4294967296)?;
+    let sorted = std::json_order::sorted_ascii(&doc)?;
+    let full = std::json_edit::set_member(&sorted,0,b"files",&hashes)?;
+    save_pretty(&root,&name,&full)
+}

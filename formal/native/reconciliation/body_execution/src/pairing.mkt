@@ -1,0 +1,233 @@
+use execution::Events;
+use execution::argument;
+use execution::count;
+use execution::enter;
+use execution::execute;
+use solver::distinct;
+use solver::simple;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::signed_decimal::format_integer;
+use terms::arity;
+use terms::child;
+use terms::is;
+use terms::name;
+use terms::refuse;
+use terms::same;
+use terms::sort;
+use terms::symbolic;
+use terms::value;
+
+lemma pushed(xs: Seq<u8>, x: u8)
+    ensures xs.push(x).len() == xs.len()+1 && xs.push(x)[xs.len()] == x
+{}
+
+// The text of a value inside a refusal. Python prints composite terms in
+// its own infix notation. Here they appear in prefix form.
+fn shown(t: &Terms, id: usize, out: &mut Writer, depth: usize) -> Option<()> uses alloc decreases depth {
+    if depth == 0 { return None; }
+    let s = sort(&t,id);
+    if s == 0 { put(&mut out,b"None"); return Some(()); }
+    let key = name(&t,id)?;
+    if s == 2 {
+        let n = value(&t,id)?;
+        if n == 1 { put(&mut out,b"True"); } else { put(&mut out,b"False"); }
+        return Some(());
+    }
+    if s == 1 || equal(&key,b"lit") {
+        let n = value(&t,id)?;
+        let text = format_integer(n)?;
+        put(&mut out,&text);
+        return Some(());
+    }
+    if s == 5 { put(&mut out,b"RecordKind."); }
+    let count = arity(&t,id);
+    if count != 0 { put(&mut out,b"("); }
+    put(&mut out,&key);
+    for i in 0usize..count {
+        put(&mut out,b" ");
+        let k = child(&t,id,i)?;
+        shown(&t,k,&mut out,depth-1)?;
+    }
+    if count != 0 { put(&mut out,b")"); }
+    Some(())
+}
+
+fn differ(t: &mut Terms, reason: &[u8], label: &[u8]) -> Option<()>
+    uses alloc
+    ensures result == None
+{
+    let mut out = writer();
+    put(&mut out,&reason);
+    put(&mut out,&label);
+    let text = finish(out)?;
+    let stopped = refuse(&mut t,&text);
+    None
+}
+
+pub fn agree(t: &mut Terms, z: &mut Solver, a: usize, b: usize, label: &[u8]) -> Option<()> {
+    let x = simple(&mut z,&mut t,a)?;
+    let y = simple(&mut z,&mut t,b)?;
+    let left = symbolic(&t,x);
+    let right = symbolic(&t,y);
+    if left && right {
+        if sort(&t,x) != sort(&t,y) { return differ(&mut t,b"sort mismatch in ",&label); }
+        if x == y { return Some(()); }
+        let open = distinct(&mut z,&mut t,x,y)?;
+        if open { return differ(&mut t,b"symbolic difference in ",&label); }
+        return Some(());
+    }
+    let mut good = false;
+    if !left && !right { good = same(&mut t,x,y)?; }
+    if good { return Some(()); }
+    let mut out = writer();
+    put(&mut out,b"different ");
+    put(&mut out,&label);
+    put(&mut out,b" ");
+    shown(&t,x,&mut out,64)?;
+    put(&mut out,b" ");
+    shown(&t,y,&mut out,64)?;
+    let text = finish(out)?;
+    let stopped = refuse(&mut t,&text);
+    None
+}
+
+// The names of both event lists, as Python prints a pair of lists.
+fn census(out: &mut Writer, events: &Events) uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..events.names.len() {
+        if i != 0 { put(&mut out,b", "); }
+        put(&mut out,b"'");
+        put(&mut out,&events.names[i]);
+        put(&mut out,b"'");
+    }
+    put(&mut out,b"]");
+}
+
+fn counts(left: &Events, right: &Events) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"event count [");
+    census(&mut out,&left);
+    put(&mut out,b", ");
+    census(&mut out,&right);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn unlike(left: &[u8], right: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"different effects ");
+    put(&mut out,&left);
+    put(&mut out,b" ");
+    put(&mut out,&right);
+    finish(out)
+}
+
+fn position(name: &[u8], j: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&name);
+    put(&mut out,b" argument ");
+    number(&mut out,j as u64);
+    finish(out)
+}
+
+fn matched(t: &mut Terms, z: &mut Solver, left: &Side, right: &Side) -> Option<()> uses alloc,io {
+    if left.guards.len() != right.guards.len() || left.guards.len() != left.decisions.len() {
+        return differ(&mut t,b"different branch counts",b"");
+    }
+    for i in 0usize..left.guards.len() {
+        if i >= right.guards.len() { return None; }
+        agree(&mut t,&mut z,left.guards[i],right.guards[i],b"branch")?;
+    }
+    sequence(&mut t,&mut z,&left.events,&right.events)
+}
+
+fn sequence(t: &mut Terms, z: &mut Solver, left: &Events, right: &Events) -> Option<()> uses alloc,io {
+    if left.names.len() == 0 || left.names.len() != right.names.len() {
+        let text = counts(&left,&right)?;
+        return differ(&mut t,&text,b"");
+    }
+    for i in 0usize..left.names.len() {
+        if i >= right.names.len() { return None; }
+        if !equal(&left.names[i],&right.names[i]) {
+            let text = unlike(&left.names[i],&right.names[i])?;
+            return differ(&mut t,&text,b"");
+        }
+        let size = count(&left,i);
+        let other = count(&right,i);
+        for j in 0usize..size {
+            if j >= other { return differ(&mut t,b"zip() argument 2 is shorter than argument 1",b""); }
+            let x = argument(&left,i,j)?;
+            let y = argument(&right,i,j)?;
+            let label = position(&left.names[i],j)?;
+            agree(&mut t,&mut z,x,y,&label)?;
+        }
+        if other > size { return differ(&mut t,b"zip() argument 2 is longer than argument 1",b""); }
+    }
+    Some(())
+}
+
+pub fn walk() -> Walk {
+    Walk { bits: vec_new(), over: false }
+}
+
+pub fn onward(w: &mut Walk) -> Option<()> {
+    let mut at = w.bits.len();
+    let mut found = false;
+    while at > 0 && !found
+        invariant at <= w.bits.len() && (found ==> at > 0)
+        decreases if found { 0 } else { at+1 }
+    {
+        if w.bits[at-1] == 0 { found = true; } else { at = at-1; }
+    }
+    if !found { w.over = true; return Some(()); }
+    let mut next = copy(&w.bits[0..at-1])?;
+    let room = vec_try_reserve(&mut next,1);
+    if !room { return None; }
+    proof { pushed(next@,1); }
+    vec_push(&mut next,1);
+    let size = next.len();
+    if size == 0 || size > at || next[size-1] != 1 { return None; }
+    let dropped = mem_replace(&mut w.bits,next);
+    Some(())
+}
+
+pub fn deeper(t: &mut Terms, w: &mut Walk) -> Option<()> {
+    if t.stop != 2 { return None; }
+    terms::resume(&mut t);
+    if w.bits.len() >= 16 { return differ(&mut t,b"too many branches",b""); }
+    let room = vec_try_reserve(&mut w.bits,1);
+    if !room { return None; }
+    proof { pushed(w.bits@,0); }
+    vec_push(&mut w.bits,0);
+    Some(())
+}
+
+fn both(t: &mut Terms, z: &mut Solver, left: &mut Side, right: &mut Side, sail: &Code, c: &Code)
+    -> Option<()> uses alloc,io
+{
+    let a = execute(&mut t,&mut z,&mut left,&sail)?;
+    if a { return differ(&mut t,b"bad return",b""); }
+    let b = execute(&mut t,&mut z,&mut right,&c)?;
+    if !b { return differ(&mut t,b"bad return",b""); }
+    Some(())
+}
+
+pub fn follow(t: &mut Terms, z: &mut Solver, left: &mut Side, right: &mut Side, sail: &Code, c: &Code,
+              values: &[usize]) -> Option<bool>
+{
+    enter(&mut t,&mut left,&sail,&values)?;
+    enter(&mut t,&mut right,&c,&values)?;
+    let ran = both(&mut t,&mut z,&mut left,&mut right,&sail,&c);
+    match ran {
+        Some(_) => {},
+        None => { return if t.stop == 2 { Some(false) } else { None }; },
+    }
+    matched(&mut t,&mut z,&left,&right)?;
+    Some(true)
+}

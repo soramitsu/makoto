@@ -2,7 +2,8 @@
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+finished=
+trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" -eq 0 ]; then
     cp -R "$here/src" "$here/Kamotsu.toml" "$work/"
@@ -265,5 +266,36 @@ for name in top_control.py top_probes.mkt top_probes.toml top_probes.json \
     jq --arg file "$name" 'del(.files[$file])' fresh >corrected/report.json
     refuse raw corrected other
 done
+# The native driver binds its scripts and every reader source.
+for dir in raw corrected; do
+    for name in top_control.sh step_host.sh step_control/src/main.mkt step_control/src/lower.mkt \
+        top_probes/src/main.mkt wrapper_repair/src/main.mkt; do
+        mkdir -p "$dir/$(dirname "$name")"
+        : >"$dir/$name"
+    done
+    jq '.files |= (.["top_native.py"] as $pin | del(.["top_native.py"]) |
+        . + {"top_control.sh":$pin, "step_host.sh":$pin, "step_control/src/main.mkt":$pin,
+             "step_control/src/lower.mkt":$pin, "top_probes/src/main.mkt":$pin,
+             "wrapper_repair/src/main.mkt":$pin})' "$dir/old" >"$dir/report.json"
+    if [ "$dir" = raw ]; then refuse raw corrected other; fi
+done
+"$bin" raw corrected native
+cmp original.json native
+cp corrected/report.json fresh
+for name in top_control.sh step_host.sh step_control/src/main.mkt step_control/src/lower.mkt \
+        top_probes/src/main.mkt wrapper_repair/src/main.mkt; do
+    echo changed >"corrected/$name"
+    hash=$(shasum -a 256 "corrected/$name" | cut -d' ' -f1)
+    jq --arg file "$name" --arg hash "$hash" '.files[$file]=$hash' fresh >corrected/report.json
+    refuse raw corrected other
+    : >"corrected/$name"
+    jq --arg file "$name" 'del(.files[$file])' fresh >corrected/report.json
+    refuse raw corrected other
+done
+for name in top_control.py top_probes.mkt; do
+    jq --arg file "$name" '.files[$file]=.files["top_control.sh"]' fresh >corrected/report.json
+    refuse raw corrected other
+done
 test ! -e other
 echo "Checked both packets, trace edits with updated digests, context and publication"
+finished=yes

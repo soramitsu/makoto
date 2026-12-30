@@ -1,0 +1,637 @@
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::integer::floor_divmod;
+use std::json_string::encode_ascii;
+use std::signed_decimal::format_integer;
+
+pub fn terms() -> Terms {
+    Terms { rows: vec_new(), links: vec_new(), keys: pool(), names: pool(), stop: 0, reason: vec_new() }
+}
+
+pub fn refuse(t: &mut Terms, reason: &[u8]) -> Option<usize> {
+    if t.stop != 0 { return None; }
+    spell(&mut t.reason,&reason);
+    t.stop = 1;
+    None
+}
+
+fn spell(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    for i in 0usize..text.len() {
+        let room = vec_try_reserve(&mut out,1);
+        if !room { break; }
+        vec_push(&mut out,text[i]);
+    }
+}
+
+pub fn halt(t: &mut Terms, code: u8) -> Option<usize> {
+    if t.stop == 0 { t.stop = code; }
+    None
+}
+
+pub fn resume(t: &mut Terms) {
+    t.stop = 0;
+    let dropped = mem_replace(&mut t.reason,vec_new());
+}
+
+fn spelling(out: &mut Writer, n: BigInt) -> Option<()> uses alloc {
+    let text = format_integer(n)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn make(t: &mut Terms, name: &[u8], sort: usize, n: BigInt, hi: usize, lo: usize, args: &[usize])
+    -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, }
+{
+    let mut out = writer();
+    number(&mut out,sort as u64);
+    put(&mut out,b" ");
+    number(&mut out,hi as u64);
+    put(&mut out,b" ");
+    number(&mut out,lo as u64);
+    put(&mut out,b" ");
+    spelling(&mut out,n)?;
+    for i in 0usize..args.len() {
+        put(&mut out,b",");
+        number(&mut out,args[i] as u64);
+    }
+    put(&mut out,b" ");
+    put(&mut out,&name);
+    let key = finish(out)?;
+    let id = intern(&mut t.keys,&key)?;
+    if id < t.rows.len() { return Some(id); }
+    if id != t.rows.len() { return None; }
+    let op = intern(&mut t.names,&name)?;
+    let start = t.links.len();
+    for i in 0usize..args.len() {
+        let more = vec_try_reserve(&mut t.links,1);
+        if !more { return None; }
+        vec_push(&mut t.links,args[i]);
+    }
+    let room = vec_try_reserve(&mut t.rows,1);
+    if !room { return None; }
+    vec_push(&mut t.rows,Row { op: op, sort: sort, n: n, hi: hi, lo: lo, start: start, count: args.len() });
+    if id >= t.rows.len() { return None; }
+    Some(id)
+}
+
+pub fn sort(t: &Terms, id: usize) -> usize {
+    if id >= t.rows.len() { return 0; }
+    t.rows[id].sort
+}
+
+pub fn symbolic(t: &Terms, id: usize) -> bool {
+    sort(&t,id) >= 8
+}
+
+pub fn width(t: &Terms, id: usize) -> usize {
+    let s = sort(&t,id);
+    if s > 16 { s-16 } else { 0 }
+}
+
+pub fn name(t: &Terms, id: usize) -> Option<Vec<u8>> {
+    if id >= t.rows.len() { return None; }
+    let op = t.rows[id].op;
+    entry(&t.names,op)
+}
+
+pub fn is(t: &Terms, id: usize, op: &[u8]) -> bool {
+    match name(&t,id) { Some(text) => equal(&text,&op), None => false, }
+}
+
+pub fn child(t: &Terms, id: usize, i: usize) -> Option<usize> {
+    if id >= t.rows.len() || i >= t.rows[id].count { return None; }
+    let start = t.rows[id].start;
+    if start >= t.links.len() || i >= t.links.len()-start { return None; }
+    let k = t.links[start+i];
+    if k >= t.rows.len() { return None; }
+    Some(k)
+}
+
+pub fn arity(t: &Terms, id: usize) -> usize {
+    if id >= t.rows.len() { return 0; }
+    t.rows[id].count
+}
+
+pub fn value(t: &Terms, id: usize) -> Option<BigInt> {
+    if id >= t.rows.len() { return None; }
+    let s = t.rows[id].sort;
+    if s == 1 || s == 2 { return Some(t.rows[id].n); }
+    let leaf = is(&t,id,b"lit");
+    if leaf { return Some(t.rows[id].n); }
+    None
+}
+
+fn leaf(t: &mut Terms, name: &[u8], sort: usize, n: BigInt, hi: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, }
+{
+    let none: Vec<usize> = vec_new();
+    make(&mut t,&name,sort,n,hi,0,&none)
+}
+
+// The concrete values of the interpreter.
+pub fn nothing(t: &mut Terms) -> Option<usize> { leaf(&mut t,b"none",0,0,0) }
+
+pub fn whole(t: &mut Terms, n: BigInt) -> Option<usize> { leaf(&mut t,b"int",1,n,0) }
+
+pub fn truth(t: &mut Terms, b: bool) -> Option<usize> {
+    let n: BigInt = if b { 1 } else { 0 };
+    leaf(&mut t,b"truth",2,n,0)
+}
+
+pub fn string(t: &mut Terms, text: &[u8]) -> Option<usize> { leaf(&mut t,&text,3,0,0) }
+
+pub fn couple(t: &mut Terms, a: usize, b: usize) -> Option<usize> {
+    let args = [a,b];
+    make(&mut t,b"tuple",4,0,0,0,&args)
+}
+
+pub fn token(t: &mut Terms, kind: &[u8]) -> Option<usize> { leaf(&mut t,&kind,5,0,0) }
+
+pub fn power(w: usize) -> BigInt {
+    if w > 65536 { return 0; }
+    let one: BigUint = 1;
+    (one << (w as u32)) as BigInt
+}
+
+pub fn literal(t: &mut Terms, n: BigInt, w: usize) -> Option<usize> {
+    if w == 0 || w > 65536 { return halt(&mut t,5); }
+    let parts = floor_divmod(n,power(w))?;
+    leaf(&mut t,b"lit",w+16,parts[1],0)
+}
+
+pub fn integer(t: &mut Terms, n: BigInt) -> Option<usize> { leaf(&mut t,b"lit",9,n,0) }
+
+pub fn verdict(t: &mut Terms, b: bool) -> Option<usize> {
+    if b { return leaf(&mut t,b"true",8,0,0); }
+    leaf(&mut t,b"false",8,0,0)
+}
+
+pub fn variable(t: &mut Terms, key: &[u8], sort: usize) -> Option<usize> {
+    if sort < 8 { return halt(&mut t,5); }
+    leaf(&mut t,&key,sort,0,1)
+}
+
+pub fn free(t: &Terms, id: usize) -> bool {
+    if id >= t.rows.len() { return false; }
+    t.rows[id].sort >= 8 && t.rows[id].hi == 1 && t.rows[id].count == 0
+}
+
+fn one_of(name: &[u8], list: &[u8]) -> bool {
+    std::byte_fields::contains_word(&list,&name)
+}
+
+// The sort of an application, or zero for operators outside the table.
+fn result_sort(t: &Terms, op: &[u8], args: &[usize], hi: usize, lo: usize) -> usize {
+    if args.len() == 0 { return 0; }
+    let first = sort(&t,args[0]);
+    let w = if first > 16 { first-16 } else { 0 };
+    if one_of(&op,b"= distinct not and or xor => < <= > >= bvslt bvsle bvsgt bvsge bvult bvule bvugt bvuge") { return 8; }
+    if one_of(&op,b"+ - * ubv_to_int div mod") { return 9; }
+    if equal(&op,b"if") {
+        if args.len() != 3 { return 0; }
+        return sort(&t,args[1]);
+    }
+    if w == 0 && !equal(&op,b"int_to_bv") { return 0; }
+    if one_of(&op,b"bvadd bvsub bvmul bvand bvor bvxor bvnot bvneg bvshl bvlshr bvashr ext_rotate_right ext_rotate_left") { return first; }
+    if equal(&op,b"extract") {
+        if lo > hi || hi >= w { return 0; }
+        let size = hi-lo;
+        if size > 65535 { return 0; }
+        return size+17;
+    }
+    if hi > 65536 || w > 65536 { return 0; }
+    if equal(&op,b"zero_extend") || equal(&op,b"sign_extend") { return first+hi; }
+    if equal(&op,b"int_to_bv") { return if hi > 0 && first == 9 { hi+16 } else { 0 }; }
+    if equal(&op,b"repeat") {
+        if hi == 0 || hi > 256 || w > 256 { return 0; }
+        let size: BigInt = (w as BigInt)*(hi as BigInt);
+        if size < 1 || size > 65536 { return 0; }
+        return (size as usize)+16;
+    }
+    if equal(&op,b"concat") {
+        let mut total = 0usize;
+        for i in 0usize..args.len()
+            invariant total <= 131072
+        {
+            let part = width(&t,args[i]);
+            if part == 0 || part > 65536 || total > 65536 { return 0; }
+            total = total+part;
+        }
+        return total+16;
+    }
+    0
+}
+
+pub fn apply(t: &mut Terms, op: &[u8], args: &[usize], hi: usize, lo: usize) -> Option<usize> {
+    let s = result_sort(&t,&op,&args,hi,lo);
+    if s < 8 { return halt(&mut t,5); }
+    make(&mut t,&op,s,0,hi,lo,&args)
+}
+
+fn apply1(t: &mut Terms, op: &[u8], a: usize, hi: usize, lo: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, }
+{
+    let args = [a];
+    apply(&mut t,&op,&args,hi,lo)
+}
+
+fn apply2(t: &mut Terms, op: &[u8], a: usize, b: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, }
+{
+    let args = [a,b];
+    apply(&mut t,&op,&args,0,0)
+}
+
+// One for true and zero for false.
+fn counted(t: &mut Terms, id: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, }
+{
+    let one = integer(&mut t,1)?;
+    let zero = integer(&mut t,0)?;
+    let args = [id,one,zero];
+    apply(&mut t,b"if",&args,0,0)
+}
+
+// The cast that z3py makes when the other operand has the given sort.
+fn cast(t: &mut Terms, id: usize, goal: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, }
+{
+    let s = sort(&t,id);
+    if s >= 8 {
+        if s == goal { return Some(id); }
+        if s == 8 && goal == 9 { return counted(&mut t,id); }
+        return halt(&mut t,5);
+    }
+    if s != 1 && s != 2 { return halt(&mut t,5); }
+    let n = value(&t,id)?;
+    if goal == 9 { return integer(&mut t,n); }
+    if goal > 16 { return literal(&mut t,n,goal-16); }
+    if s == 2 { return verdict(&mut t,n == 1); }
+    halt(&mut t,5)
+}
+
+fn coerced(t: &mut Terms, a: usize, b: usize) -> Option<[usize;2]> uses alloc {
+    let mut goal = sort(&t,a);
+    let other = sort(&t,b);
+    if goal < 8 || (goal == 8 && other == 9) { goal = other; }
+    if goal < 8 { goal = 9; }
+    let x = cast(&mut t,a,goal)?;
+    let y = cast(&mut t,b,goal)?;
+    Some([x,y])
+}
+
+fn numeric(t: &Terms, id: usize) -> bool {
+    let s = sort(&t,id);
+    s == 1 || s == 2
+}
+
+fn folded(op: u8, x: BigInt, y: BigInt) -> Option<BigInt> {
+    if op == 43 { return Some(x+y); }
+    if op == 45 { return Some(x-y); }
+    if op == 42 { return Some(x*y); }
+    if x < 0 || y < 0 { return None; }
+    let a = x as BigUint;
+    let b = y as BigUint;
+    if op == 38 { return Some((a & b) as BigInt); }
+    if op == 124 { return Some((a | b) as BigInt); }
+    if op == 94 { return Some((a ^ b) as BigInt); }
+    None
+}
+
+// A sum or a product with the condition p as one operand. The first
+// operand of a sum is the condition unless the other one is a term.
+fn weighed(t: &mut Terms, op: u8, p: usize, x: usize, first: bool) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, }
+{
+    let logical = sort(&t,x) == 8;
+    let mut y = x;
+    if logical { y = counted(&mut t,x)?; }
+    if op == 43 {
+        let n = counted(&mut t,p)?;
+        let both = coerced(&mut t,if first { n } else { y },if first { y } else { n })?;
+        let s = sort(&t,both[0]);
+        if s != 9 { return halt(&mut t,5); }
+        return apply2(&mut t,b"+",both[0],both[1]);
+    }
+    let plain = numeric(&t,y);
+    if plain {
+        let n = value(&t,y)?;
+        if n == 0 { return integer(&mut t,0); }
+    }
+    let zero = whole(&mut t,0)?;
+    choose(&mut t,p,y,zero)
+}
+
+pub fn arithmetic(t: &mut Terms, op: u8, a: usize, b: usize) -> Option<usize> {
+    let left = numeric(&t,a);
+    let right = numeric(&t,b);
+    if left && right {
+        let x = value(&t,a)?;
+        let y = value(&t,b)?;
+        let n = match folded(op,x,y) { Some(v) => v, None => { return halt(&mut t,5); }, };
+        let logical = op == 38 || op == 124 || op == 94;
+        if logical && sort(&t,a) == 2 && sort(&t,b) == 2 { return truth(&mut t,n == 1); }
+        return whole(&mut t,n);
+    }
+    let one = symbolic(&t,a);
+    let two = symbolic(&t,b);
+    if !one && !two { return halt(&mut t,5); }
+    let k = sort(&t,a);
+    let m = sort(&t,b);
+    if op == 42 || op == 43 {
+        if k == 8 { return weighed(&mut t,op,a,b,true); }
+        if m == 8 && k > 16 { return halt(&mut t,5); }
+        if m == 8 { return weighed(&mut t,op,b,a,!one); }
+    }
+    let both = coerced(&mut t,a,b)?;
+    let s = sort(&t,both[0]);
+    if s == 8 && one {
+        if op == 38 { return apply2(&mut t,b"and",both[0],both[1]); }
+        if op == 124 { return apply2(&mut t,b"or",both[0],both[1]); }
+        if op == 94 { return apply2(&mut t,b"xor",both[0],both[1]); }
+    }
+    if s == 9 {
+        if op == 43 { return apply2(&mut t,b"+",both[0],both[1]); }
+        if op == 45 { return apply2(&mut t,b"-",both[0],both[1]); }
+        if op == 42 { return apply2(&mut t,b"*",both[0],both[1]); }
+    }
+    if s > 16 {
+        if op == 43 { return apply2(&mut t,b"bvadd",both[0],both[1]); }
+        if op == 45 { return apply2(&mut t,b"bvsub",both[0],both[1]); }
+        if op == 42 { return apply2(&mut t,b"bvmul",both[0],both[1]); }
+        if op == 38 { return apply2(&mut t,b"bvand",both[0],both[1]); }
+        if op == 124 { return apply2(&mut t,b"bvor",both[0],both[1]); }
+        if op == 94 { return apply2(&mut t,b"bvxor",both[0],both[1]); }
+    }
+    halt(&mut t,5)
+}
+
+fn related(op: u8, x: BigInt, y: BigInt) -> bool {
+    if op == 0 { return x == y; }
+    if op == 1 { return x != y; }
+    if op == 2 { return x < y; }
+    if op == 3 { return x <= y; }
+    if op == 4 { return x > y; }
+    x >= y
+}
+
+// Python calls the reflected method of the right operand if the left one
+// is not a term. It also does so if the right one alone is a numeral,
+// because the class of numerals is derived from the class of terms.
+pub fn relation(t: &mut Terms, op: u8, a: usize, b: usize) -> Option<usize> {
+    if op > 5 { return None; }
+    let left = symbolic(&t,a);
+    let right = symbolic(&t,b);
+    if !left && !right {
+        if numeric(&t,a) && numeric(&t,b) {
+            let x = value(&t,a)?;
+            let y = value(&t,b)?;
+            return truth(&mut t,related(op,x,y));
+        }
+        if op > 1 { return halt(&mut t,5); }
+        return truth(&mut t,(a == b) == (op == 0));
+    }
+    let mut x = a;
+    let mut y = b;
+    let mut k = op;
+    let logical = sort(&t,a) == 8;
+    let numerals = is(&t,b,b"lit") && !is(&t,a,b"lit") && !logical;
+    if !left || numerals || (logical && op > 1) {
+        x = b;
+        y = a;
+        if op == 2 { k = 4; }
+        if op == 3 { k = 5; }
+        if op == 4 { k = 2; }
+        if op == 5 { k = 3; }
+    }
+    if op <= 1 && y < t.rows.len() && sort(&t,y) == 0 { return truth(&mut t,op == 1); }
+    let both = coerced(&mut t,x,y)?;
+    if k == 0 { return apply2(&mut t,b"=",both[0],both[1]); }
+    if k == 1 { return apply2(&mut t,b"distinct",both[0],both[1]); }
+    let s = sort(&t,both[0]);
+    if s == 9 {
+        if k == 2 { return apply2(&mut t,b"<",both[0],both[1]); }
+        if k == 3 { return apply2(&mut t,b"<=",both[0],both[1]); }
+        if k == 4 { return apply2(&mut t,b">",both[0],both[1]); }
+        return apply2(&mut t,b">=",both[0],both[1]);
+    }
+    if s > 16 {
+        if k == 2 { return apply2(&mut t,b"bvslt",both[0],both[1]); }
+        if k == 3 { return apply2(&mut t,b"bvsle",both[0],both[1]); }
+        if k == 4 { return apply2(&mut t,b"bvsgt",both[0],both[1]); }
+        return apply2(&mut t,b"bvsge",both[0],both[1]);
+    }
+    halt(&mut t,5)
+}
+
+pub fn unsigned(t: &mut Terms, op: u8, a: usize, b: usize) -> Option<usize> {
+    if op == 2 { return apply2(&mut t,b"bvult",a,b); }
+    if op == 3 { return apply2(&mut t,b"bvule",a,b); }
+    if op == 4 { return apply2(&mut t,b"bvugt",a,b); }
+    if op == 5 { return apply2(&mut t,b"bvuge",a,b); }
+    halt(&mut t,5)
+}
+
+pub fn same(t: &mut Terms, a: usize, b: usize) -> Option<bool> {
+    let r = relation(&mut t,0,a,b)?;
+    if !symbolic(&t,r) {
+        let n = value(&t,r)?;
+        return Some(n == 1);
+    }
+    let x = child(&t,r,0)?;
+    let y = child(&t,r,1)?;
+    Some(x == y)
+}
+
+pub fn invert(t: &mut Terms, a: usize) -> Option<usize> {
+    let plain = numeric(&t,a);
+    if plain {
+        let n = value(&t,a)?;
+        return whole(&mut t,-1-n);
+    }
+    apply1(&mut t,b"bvnot",a,0,0)
+}
+
+pub fn negation(t: &mut Terms, a: usize) -> Option<usize> {
+    let s = sort(&t,a);
+    if s == 8 { return apply1(&mut t,b"not",a,0,0); }
+    if s == 0 { return truth(&mut t,true); }
+    if s == 1 || s == 2 {
+        let n = value(&t,a)?;
+        return truth(&mut t,n == 0);
+    }
+    halt(&mut t,5)
+}
+
+pub fn bits(t: &mut Terms, a: usize, w: usize) -> Option<usize> {
+    if w == 0 || w > 256 { return refuse(&mut t,b"invalid width"); }
+    let s = sort(&t,a);
+    if s == 1 {
+        let n = value(&t,a)?;
+        return literal(&mut t,n,w);
+    }
+    if s == 9 { return apply1(&mut t,b"int_to_bv",a,w,0); }
+    if s <= 16 { return refuse(&mut t,b"expected bit string"); }
+    let size = s-16;
+    if size > w { return apply1(&mut t,b"extract",a,w-1,0); }
+    if size < w { return apply1(&mut t,b"zero_extend",a,w-size,0); }
+    Some(a)
+}
+
+fn bound(t: &mut Terms, id: usize) -> Option<BigInt> uses alloc {
+    let plain = numeric(&t,id);
+    if !plain {
+        let stopped = halt(&mut t,5);
+        return None;
+    }
+    value(&t,id)
+}
+
+pub fn slice(t: &mut Terms, a: usize, hi: usize, lo: usize) -> Option<usize> {
+    let h = bound(&mut t,hi)?;
+    let l = bound(&mut t,lo)?;
+    if l < 0 || l > h || h >= 256 { return refuse(&mut t,b"invalid subrange"); }
+    let top = h as usize;
+    let low = l as usize;
+    let mut x = a;
+    if width(&t,a) == 0 { x = bits(&mut t,a,top+1)?; }
+    if top >= width(&t,x) { return refuse(&mut t,b"out of bounds"); }
+    apply1(&mut t,b"extract",x,top,low)
+}
+
+pub fn update(t: &mut Terms, a: usize, hi: usize, lo: usize, v: usize) -> Option<usize> {
+    let h = bound(&mut t,hi)?;
+    let l = bound(&mut t,lo)?;
+    if l < 0 || l > h { return refuse(&mut t,b"invalid slice write"); }
+    let w = width(&t,a);
+    if w == 0 { return halt(&mut t,5); }
+    if h >= 256 || h as usize >= w { return refuse(&mut t,b"invalid slice write"); }
+    let part = width(&t,v);
+    if part == 0 { return halt(&mut t,5); }
+    let top = h as usize;
+    let low = l as usize;
+    if low > top || part != top-low+1 { return refuse(&mut t,b"invalid slice write"); }
+    let mut out = v;
+    if top+1 < w {
+        if w > 256 { return refuse(&mut t,b"invalid subrange"); }
+        let above = apply1(&mut t,b"extract",a,w-1,top+1)?;
+        out = apply2(&mut t,b"concat",above,out)?;
+    }
+    if low == 0 { return Some(out); }
+    let below = apply1(&mut t,b"extract",a,low-1,0)?;
+    apply2(&mut t,b"concat",out,below)
+}
+
+pub fn choose(t: &mut Terms, test: usize, yes: usize, no: usize) -> Option<usize> {
+    let c = cast(&mut t,test,8)?;
+    let both = coerced(&mut t,yes,no)?;
+    let args = [c,both[0],both[1]];
+    apply(&mut t,b"if",&args,0,0)
+}
+
+pub fn natural(t: &mut Terms, a: usize, signed: bool) -> Option<usize> {
+    let w = width(&t,a);
+    if w == 0 { return halt(&mut t,5); }
+    let n = apply1(&mut t,b"ubv_to_int",a,0,0)?;
+    if !signed { return Some(n); }
+    let zero = literal(&mut t,0,w)?;
+    let negative = apply2(&mut t,b"bvslt",a,zero)?;
+    let size = integer(&mut t,power(w))?;
+    let less = apply2(&mut t,b"-",n,size)?;
+    let args = [negative,less,n];
+    apply(&mut t,b"if",&args,0,0)
+}
+
+pub fn tree(t: &Terms, id: usize) -> Option<Vec<u8>> {
+    let mut out = writer();
+    nested(&t,id,&mut out,512)?;
+    finish(out)
+}
+
+fn nested(t: &Terms, id: usize, out: &mut Writer, depth: usize) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => id < t.rows.len(), None => true, }
+    decreases depth
+{
+    if depth == 0 || id >= t.rows.len() { return None; }
+    let s = t.rows[id].sort;
+    let n = t.rows[id].n;
+    if s == 0 { put(&mut out,b"null"); return Some(()); }
+    if s == 1 { return spelling(&mut out,n); }
+    if s == 2 {
+        if n == 1 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+        return Some(());
+    }
+    if s == 4 || s == 6 || s == 7 { return None; }
+    let op = name(&t,id)?;
+    let quoted = encode_ascii(&op)?;
+    if s == 3 { put(&mut out,&quoted); return Some(()); }
+    put(&mut out,b"[");
+    if s == 5 { put(&mut out,b"\"record\","); put(&mut out,&quoted); put(&mut out,b"]"); return Some(()); }
+    if free(&t,id) {
+        if s == 8 { put(&mut out,b"\"bool\","); }
+        else {
+            if s <= 16 { return None; }
+            put(&mut out,b"\"var\",");
+            number(&mut out,(s-16) as u64);
+            put(&mut out,b",");
+        }
+        put(&mut out,&quoted);
+        put(&mut out,b"]");
+        return Some(());
+    }
+    if equal(&op,b"lit") {
+        if s > 16 {
+            put(&mut out,b"\"bv\",");
+            number(&mut out,(s-16) as u64);
+            put(&mut out,b",");
+            spelling(&mut out,n)?;
+            put(&mut out,b"]");
+        } else {
+            put(&mut out,b"\"Int\",[\"");
+            spelling(&mut out,n)?;
+            put(&mut out,b"\",1]]");
+        }
+        return Some(());
+    }
+    put(&mut out,&quoted);
+    let extra = parameters(&t,id)?;
+    if extra.len() > 2 { put(&mut out,b","); put(&mut out,&extra); }
+    for i in 0usize..arity(&t,id) {
+        put(&mut out,b",");
+        let k = child(&t,id,i)?;
+        nested(&t,k,&mut out,depth-1)?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn parameters(t: &Terms, id: usize) -> Option<Vec<u8>> {
+    if id >= t.rows.len() { return None; }
+    let op = name(&t,id)?;
+    let range = equal(&op,b"extract");
+    let count = one_of(&op,b"zero_extend sign_extend repeat int_to_bv");
+    let mut out = writer();
+    put(&mut out,b"[");
+    if range || count { number(&mut out,t.rows[id].hi as u64); }
+    if range {
+        put(&mut out,b",");
+        number(&mut out,t.rows[id].lo as u64);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

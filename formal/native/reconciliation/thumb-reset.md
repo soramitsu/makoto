@@ -41,18 +41,18 @@ For a new collection, run from `formal/native/reconciliation` with the pinned Ar
 
 ```bash
 model="$arm/c/armv9.c"
-python3 -BO thumb_reset.py --model "$model" --runtime "$lib" \
+sh thumb_reset.sh --model "$model" --runtime "$lib" \
   --gmp "$gmp" --clang /usr/bin/clang --jobs 2 --output "$work/collection"
-python3 -BO thumb_reset.py --model "$model" --arm "$arm" \
+sh thumb_reset.sh --model "$model" --arm "$arm" \
   --collection "$work/collection" --lean-bin "$lean_bin" --output "$work/audit"
 ```
 
 The first command recompiles all three C models and the original runtime. One worker is the default. The second can check an existing collection. It authenticates the pinned inputs and observations, reconstructs both patches, reads all four width uses, runs Lean and leanchecker, audits theorem dependencies and requires nine false recorded claims to fail.
 
-For an additional trusted local build, [`thumb_reset.py --object`](thumb_reset.py) can run the same cases against a supplied model and object. Its report names each frozen profile with the same observation digest. The caller is responsible for establishing that the supplied object was compiled from the stated source.
+For an additional trusted local build, [`thumb_reset.sh --object`](thumb_reset.sh) can run the same cases against a supplied model and object. Its report names each frozen profile with the same observation digest. The caller is responsible for establishing that the supplied object was compiled from the stated source.
 
 ```bash
-python3 -BO thumb_reset.py --model "$other/armv9.c" --object "$other/armv9.o" \
+sh thumb_reset.sh --model "$other/armv9.c" --object "$other/armv9.o" \
   --runtime "$lib" --gmp "$gmp" --clang /usr/bin/clang --output "$work/other"
 ```
 
