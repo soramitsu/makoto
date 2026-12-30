@@ -34,21 +34,27 @@ fn scalar(x: [u64;3]) -> bool {
     x[0] == INT || (x[0] == BOOL && x[1] <= 1)
 }
 
-pub fn primitive(op: &[u8], args: &[[u64;3]], config: [u64;5], owner: u64, c: bool) -> Option<[u64;3]> {
+fn triple(args: &[Argument], i: usize) -> Option<[u64;3]> {
+    if i >= args.len() { return None; }
+    Some([args[i].kind,args[i].payload,args[i].detail])
+}
+
+pub fn primitive(op: &[u8], args: &[Argument], config: [u64;5], owner: u64, c: bool) -> Option<[u64;3]> {
     if op.len() == 0 || owner >= 8 { return None; }
     if equal(&op,b"return") {
         if args.len() == 0 { return Some([INT,0,0]); }
         if args.len() != 1 { return None; }
-        return Some(args[0]);
+        let only = triple(&args,0)?;
+        return Some(only);
     }
     if equal(&op,b"HaveAArch32") || equal(&op,b"HaveAArch64") || equal(&op,b"IsInHost") {
         if c {
-            if args.len() != 1 || args[0][0] != INT || args[0][1] != 0 { return None; }
+            if args.len() != 1 || args[0].kind != INT || args[0].payload != 0 { return None; }
         } else if args.len() != 0 { return None; }
         return Some(flag(!equal(&op,b"IsInHost") || config[1] == 1));
     }
     if args.len() == 0 { return None; }
-    let x = args[0];
+    let x = triple(&args,0)?;
     if equal(&op,b"assert") || equal(&op,b"sail_assert") {
         if x[0] != BOOL || x[1] != 1 { return None; }
         return Some([INT,0,0]);
@@ -83,7 +89,7 @@ pub fn primitive(op: &[u8], args: &[[u64;3]], config: [u64;5], owner: u64, c: bo
         }
         return None;
     }
-    let y = args[1];
+    let y = triple(&args,1)?;
     if args.len() == 2 {
         if equal(&op,b"bitvector_access") { return select(x,y,config); }
         if equal(&op,b"CONVERT_OF:fbits:lbits") || equal(&op,b"CONVERT_OF:sbits:lbits") ||
@@ -107,7 +113,7 @@ pub fn primitive(op: &[u8], args: &[[u64;3]], config: [u64;5], owner: u64, c: bo
         return None;
     }
     if args.len() != 3 { return None; }
-    let z = args[2];
+    let z = triple(&args,2)?;
     if equal(&op,b"slice") || equal(&op,b"vector_subrange_lbits") {
         if equal(&op,b"slice") && z[0] == INT && y[1] == z[1] { return select(x,y,config); }
         return low(x,y,z);

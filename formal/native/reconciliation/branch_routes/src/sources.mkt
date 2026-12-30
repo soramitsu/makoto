@@ -96,9 +96,10 @@ fn procedure(key: &[u8], text: &[u8], c: bool) -> Option<Vec<u8>> uses alloc,io 
         return fail(&key);
     }
     if c && equal(&key,b"AddrTop") {
-        return match std::source_text::replace_exact(&text[prefix.len()..text.len()],b"(*(&zcbz3776))",b"&zcbz3776",3) {
-            Some(v) => Some(v), None => fail(b"unexpected output alias"),
+        let cleaned = match std::source_text::replace_exact(&text[prefix.len()..text.len()],b"(*(&zcbz3776))",b"&zcbz3776",3) {
+            Some(v) => v, None => { return fail(b"unexpected output alias"); },
         };
+        return Some(cleaned);
     }
     copy(&text[prefix.len()..text.len()])
 }
@@ -120,7 +121,7 @@ fn expected(i: usize, c: bool) -> Option<Vec<u8>> uses alloc {
     None
 }
 
-fn occurrences(text: &[u8], c: bool, count: usize, found: &mut [bool;6]) -> Option<()> uses alloc {
+fn occurrences(text: &[u8], c: bool, count: usize, found: &mut [u8;6]) -> Option<()> uses alloc {
     let lines = std::source_lines::containing(&text,b"Branchtypetaken")?;
     for i in 0usize..lines.len() {
         if i >= lines.len() { return None; }
@@ -136,8 +137,8 @@ fn occurrences(text: &[u8], c: bool, count: usize, found: &mut [bool;6]) -> Opti
         for j in 0usize..count {
             if j >= 6 { return None; }
             let line = expected(j,c)?;
-            if !found[j] && equal(&text[first..last],&line) {
-                found[j] = true;
+            if found[j] == 0 && equal(&text[first..last],&line) {
+                found[j] = 1;
                 known = true;
                 break;
             }
@@ -169,6 +170,13 @@ fn assignment(data: &[u8], start: usize) -> Option<bool> {
     None
 }
 
+fn reset_target(captures: &[Vec<u8>]) -> Option<bool> {
+    if captures.len() != 1 { return None; }
+    if equal(&captures[0],b"Branchtypetaken") { return Some(true); }
+    if equal(&captures[0],b"BranchTaken") { return Some(false); }
+    None
+}
+
 fn reset(data: &[u8], c: bool) -> Option<bool> uses alloc {
     let guard = if c { copy(b"eq_zBranchType(zBranchtypetaken, zBranchType_RESET)")? }
         else { copy(b"if Branchtypetaken == BranchType_RESET then {")? };
@@ -184,15 +192,16 @@ fn reset(data: &[u8], c: bool) -> Option<bool> uses alloc {
         if calls.len() != 1 { return None; }
         return assignment(&region,calls[0].end);
     }
-    let matches = std::byte_pattern::all(&region,b"CheckResetCatch();@s@@w@ = BranchType_UNKNOWN")?;
-    if matches.len() != 1 || matches[0].captures.len() != 1 { return None; }
-    if equal(&matches[0].captures[0],b"Branchtypetaken") { return Some(true); }
-    if equal(&matches[0].captures[0],b"BranchTaken") { return Some(false); }
-    None
+    let pattern = b"CheckResetCatch();@s@@w@ = BranchType_UNKNOWN";
+    let hit = std::byte_pattern::search(&region,&pattern,0)?;
+    if hit.start >= hit.end { return None; }
+    let next = std::byte_pattern::search(&region,&pattern,hit.end)?;
+    if next.start != region.len() { return None; }
+    reset_target(&hit.captures)
 }
 
 fn validate(base: &[u8], stubs: &[u8], fetch: &[u8], c: bool, global: bool) -> Option<()> uses alloc {
-    let mut seen = [false,false,false,false,false,false];
+    let mut seen = [0u8;6];
     let mut count = if c { 4usize } else { 2usize };
     if global { count += 2; }
     occurrences(&base,c,count,&mut seen)?;
@@ -200,8 +209,13 @@ fn validate(base: &[u8], stubs: &[u8], fetch: &[u8], c: bool, global: bool) -> O
         occurrences(&stubs,false,count,&mut seen)?;
         occurrences(&fetch,false,count,&mut seen)?;
     }
-    for i in 0usize..count { if i >= 6 || !seen[i] { return None; } }
+    for i in 0usize..count { if i >= 6 || seen[i] == 0 { return None; } }
     Some(())
+}
+
+fn definition(base: &[u8], stubs: &[u8], prefix: &[u8], stub: bool) -> Option<std::byte_fields::Span> {
+    if stub { return std::source_lines::definition(&stubs,&prefix,false); }
+    std::source_lines::definition(&base,&prefix,false)
 }
 
 fn extract(base: &[u8], stubs: &[u8], fetch: &[u8], c: bool) -> Option<Vec<u8>> uses alloc,io {
@@ -217,9 +231,7 @@ fn extract(base: &[u8], stubs: &[u8], fetch: &[u8], c: bool) -> Option<Vec<u8>> 
         let header = head(&data,signatures,&key,c)?;
         let prefix = concat(&header,b"{")?;
         let stub = !c && equal(&key,b"Hint_Branch");
-        let found = if stub { std::source_lines::definition(&stubs,&prefix,false) }
-            else { std::source_lines::definition(&base,&prefix,false) };
-        let span = match found {
+        let span = match definition(&base,&stubs,&prefix,stub) {
             Some(v) => v, None => { eprint_bytes(b"missing or duplicated "); return fail(&key); },
         };
         if span.start == 0 || span.start >= span.end { return None; }

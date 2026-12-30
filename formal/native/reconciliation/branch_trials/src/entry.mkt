@@ -13,17 +13,25 @@ fn image(out: &mut Writer, digits: &[u8], width: usize) -> Option<()> uses alloc
     Some(())
 }
 
-fn literal(out: &mut Writer, piece: &[u8], pattern: &[u8], width: usize) -> Option<()> uses alloc {
+fn unique(piece: &[u8], pattern: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
     let definitions = all(&piece,&pattern)?;
-    if definitions.len() != 1 || definitions[0].captures.len() != 1 { return None; }
-    image(&mut out,&definitions[0].captures[0],width)
+    if definitions.len() != 1 { return None; }
+    let start = definitions[0].start;
+    let end = definitions[0].end;
+    if start >= end || end > piece.len() { return None; }
+    std::byte_pattern::full_match(&piece[start..end],&pattern)
+}
+
+fn literal(out: &mut Writer, piece: &[u8], pattern: &[u8], width: usize) -> Option<()> uses alloc {
+    let fields = unique(&piece,&pattern)?;
+    if fields.len() != 1 { return None; }
+    image(&mut out,&fields[0],width)
 }
 
 fn initial(out: &mut Writer, piece: &[u8]) -> Option<u64> uses alloc {
     let pattern = b"def initial : State := \xe2\x9f\xa80x@w@, fun i => [@*@][i]?.getD 0,@s@0x@w@, 0x@w@, 0, 0, 0\xe2\x9f\xa9";
-    let definitions = all(&piece,&pattern)?;
-    if definitions.len() != 1 { return None; }
-    values(&mut out,&piece,&definitions[0].captures)
+    let fields = unique(&piece,&pattern)?;
+    values(&mut out,&piece,&fields)
 }
 
 fn values(out: &mut Writer, piece: &[u8], fields: &[Vec<u8>]) -> Option<u64> uses alloc {
@@ -61,7 +69,11 @@ fn instruction(doc: &[u8], requests: &[usize], pc: u64) -> Option<u64> uses allo
     for i in 0usize..requests.len() {
         let row = array_offsets(&doc,requests[i])?;
         if row.len() < 2 { return None; }
-        if unsigned(&doc,row[0])? == pc { word = Some(unsigned(&doc,row[1])?); }
+        let address = unsigned(&doc,row[0])?;
+        if address == pc {
+            let value = unsigned(&doc,row[1])?;
+            word = Some(value);
+        }
     }
     word
 }
@@ -70,14 +82,19 @@ pub fn encode(piece: &[u8], requests: &[u8]) -> Option<Vec<u8>> {
     let mut out = std::byte_writer::writer();
     let mut pc = initial(&mut out,&piece)?;
     let sites = array_offsets(&requests,0)?;
-    let rows = all(&piece,b"  (@d@,0x@w@)")?;
+    let pattern = b"  (@d@,0x@w@)";
+    let rows = all(&piece,&pattern)?;
     let mut steps = 0usize;
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
         let start = rows[i].start;
         if start > piece.len() || rows[i].captures.len() != 2 { return None; }
         if start != 0 && piece[start-1] != 10 { continue; }
-        let digits = std::bytes::copy(&rows[i].captures[1])?;
+        let stop = rows[i].end;
+        if start >= stop || stop > piece.len() { return None; }
+        let fields = std::byte_pattern::full_match(&piece[start..stop],&pattern)?;
+        if fields.len() != 2 { return None; }
+        let digits = std::bytes::copy(&fields[1])?;
         if !std::hex::is_lowercase(&digits) { continue; }
         // Only the low 96 bits carry the successor PC and instruction.
         let end = digits.len();
@@ -85,7 +102,8 @@ pub fn encode(piece: &[u8], requests: &[u8]) -> Option<Vec<u8>> {
         let first = if middle > 8 { middle-8 } else { 0usize };
         let target = parse_u64(&digits[middle..end])?;
         let word = if middle > 0 { parse_u64(&digits[first..middle])? } else { 0u64 };
-        if instruction(&requests,&sites,pc)? != word { return None; }
+        let expected = instruction(&requests,&sites,pc)?;
+        if expected != word { return None; }
         let row = [pc,word,target];
         words64_le(&mut out,&row);
         pc = target;

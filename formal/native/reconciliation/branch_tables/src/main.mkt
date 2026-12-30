@@ -50,17 +50,16 @@ fn signed(i: usize) -> bool {
     top(i) < 63 && (i < 32 || i%16 >= 8) && i%2 != 0
 }
 
-fn row_status(doc: &[u8], p: usize, i: usize) -> u8 uses alloc {
-    let row = match array_offsets(&doc,p) { Some(a) => a, None => { return 6; }, };
-    if row.len() != 3 { return 6; }
-    let bit = unsigned(&doc,row[0]);
-    let width = unsigned(&doc,row[1]);
-    let sign = boolean(&doc,row[2]);
-    if bit == None || width == None || sign == None { return 6; }
+fn row_status(doc: &[u8], p: usize, i: usize) -> Option<u8> uses alloc {
+    let row = array_offsets(&doc,p)?;
+    if row.len() != 3 { return None; }
+    let bit = unsigned(&doc,row[0])?;
+    let width = unsigned(&doc,row[1])?;
+    let sign = boolean(&doc,row[2])?;
     let msb = top(i);
-    if msb == u64::MAX { return 6; }
-    if bit != Some(msb) || width != Some(msb+1) || sign != Some(signed(i)) { return 7; }
-    0
+    if msb == u64::MAX { return None; }
+    if bit != msb || width != msb+1 || sign != signed(i) { return Some(7); }
+    Some(0)
 }
 
 // Compare the four projections before testing them against the address
@@ -70,23 +69,26 @@ fn status(doc: &[u8]) -> Option<u8> uses alloc {
     if table.keys.len() != 4 || get(&table,b"prior") == None || get(&table,b"recent") == None ||
        get(&table,b"original") == None || get(&table,b"candidate") == None { return Some(1); }
     let original = get(&table,b"original")?;
-    if !same(&doc,original,get(&table,b"prior")?) ||
-       !same(&doc,get(&table,b"recent")?,get(&table,b"candidate")?) { return Some(2); }
+    let prior = get(&table,b"prior")?;
+    let recent = get(&table,b"recent")?;
+    let candidate = get(&table,b"candidate")?;
+    if !same(&doc,original,prior) || !same(&doc,recent,candidate) { return Some(2); }
     let base = index(&doc,original)?;
     let address = get(&base,b"table")?;
     for i in 0usize..4 {
         let name = model(i)?;
         let record = index(&doc,get(&table,&name)?)?;
-        let expected = Some(i%2 == 1);
-        if boolean(&doc,get(&record,b"hint")?) != expected ||
-           boolean(&doc,get(&record,b"reset")?) != expected { return Some(3); }
+        let expected = i%2 == 1;
+        let hint = get(&record,b"hint")?;
+        let reset = get(&record,b"reset")?;
+        if boolean(&doc,hint) != Some(expected) || boolean(&doc,reset) != Some(expected) { return Some(3); }
         if record.keys.len() != 3 { return Some(4); }
         let p = get(&record,b"table")?;
         let rows = array_offsets(&doc,p)?;
         if rows.len() != 64 || !same(&doc,p,address) { return Some(5); }
         for j in 0usize..64 {
             if j >= rows.len() { return None; }
-            let state = row_status(&doc,rows[j],j);
+            let state = match row_status(&doc,rows[j],j) { Some(n) => n, None => { return Some(6); }, };
             if state != 0 { return Some(state); }
         }
     }
@@ -127,9 +129,11 @@ fn render(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
             put(&mut out,b"⟩");
         }
         put(&mut out,b"\n],");
-        put_json(&mut out,&doc,get(&record,b"hint")?)?;
+        let hint = get(&record,b"hint")?;
+        put_json(&mut out,&doc,hint)?;
         put(&mut out,b",");
-        put_json(&mut out,&doc,get(&record,b"reset")?)?;
+        let reset = get(&record,b"reset")?;
+        put_json(&mut out,&doc,reset)?;
         put(&mut out,b"⟩\ntheorem ");
         put(&mut out,&name);
         put(&mut out,b"Valid : Valid ");
@@ -154,8 +158,10 @@ fn probes(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     // fields visible even when the two counts are unchanged.
     let snapshot = b"{\"cases\":1308,\"different\":633,\"initial\":0,\"prefix_kind\":0,\"prefix_mask\":268435519,\"reset\":true,\"sha256\":\"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa\",\"taken\":633}";
     let aligned = b"{\"cases\":1308,\"different\":0,\"initial\":9,\"prefix_kind\":5,\"prefix_mask\":0,\"reset\":true,\"sha256\":\"71682920ade39731d693ad1b66caf32910fc9d2d408e7ba5ca4022e12c6833ed\",\"taken\":633}";
-    if !is_value(&doc,get(&obj,b"snapshot")?,&snapshot) { return fail(b"unexpected C probe snapshot"); }
-    if !is_value(&doc,get(&obj,b"aligned")?,&aligned) { return fail(b"unexpected C probe aligned"); }
+    let first = get(&obj,b"snapshot")?;
+    let second = get(&obj,b"aligned")?;
+    if !is_value(&doc,first,&snapshot) { return fail(b"unexpected C probe snapshot"); }
+    if !is_value(&doc,second,&aligned) { return fail(b"unexpected C probe aligned"); }
     copy(b"ok")
 }
 
@@ -210,10 +216,11 @@ fn reports(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
         {
             let line = text_line(&log,at)?;
             if line.start > line.end || line.end > log.len() { return None; }
-            match theorem(&log[line.start..line.end]) {
+            let parsed = theorem(&log[line.start..line.end]);
+            match parsed {
                 Some(value) => { put(&mut names,&value); put(&mut names,b" "); },
-                None => {},
-            };
+                None => (),
+            }
             if count == usize::MAX { return None; }
             count += 1;
             at = line.next;
@@ -245,15 +252,22 @@ fn altered(doc: &[u8], i: usize, row: usize, field: usize) -> Option<Vec<u8>> us
     let obj = index(&doc,0)?;
     let key = model(i)?;
     let m = index(&doc,get(&obj,&key)?)?;
-    if field == 3 { return replace_value(&doc,get(&m,b"hint")?,b"false"); }
-    if field == 4 { return replace_value(&doc,get(&m,b"reset")?,b"false"); }
+    if field == 3 {
+        let slot = get(&m,b"hint")?;
+        return replace_value(&doc,slot,b"false");
+    }
+    if field == 4 {
+        let slot = get(&m,b"reset")?;
+        return replace_value(&doc,slot,b"false");
+    }
     let rows = array_offsets(&doc,get(&m,b"table")?)?;
     if row >= rows.len() { return None; }
     let cols = array_offsets(&doc,rows[row])?;
     if field >= cols.len() { return None; }
     let at = cols[field];
     if field == 2 {
-        if boolean(&doc,at)? { return replace_value(&doc,at,b"false"); }
+        let active = boolean(&doc,at)?;
+        if active { return replace_value(&doc,at,b"false"); }
         return replace_value(&doc,at,b"true");
     }
     let n = unsigned(&doc,at)?;
@@ -265,13 +279,13 @@ fn altered(doc: &[u8], i: usize, row: usize, field: usize) -> Option<Vec<u8>> us
 }
 
 fn challenge(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
-    if status(&doc)? != 0 { return fail(b"invalid baseline models"); }
+    let baseline = status(&doc)?;
+    if baseline != 0 { return fail(b"invalid baseline models"); }
     for n in 0usize..194 {
         let field = if n < 192 { n%3 } else { n-189 };
         let mut changed = copy(&doc)?;
         for i in 0usize..4 {
-            let next = altered(&changed,i,n/3,field)?;
-            changed = next;
+            changed = altered(&changed,i,n/3,field)?;
         }
         let reason = status(&changed)?;
         if (n < 192 && reason != 7) || (n >= 192 && reason != 3) {
@@ -303,27 +317,27 @@ fn plan() -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
-fn outcomes(doc: &[u8], root: usize) -> bool uses alloc {
-    let groups = match array_offsets(&doc,root) { Some(v) => v, None => { return false; }, };
-    if groups.len() != 6 { return false; }
+fn outcomes(doc: &[u8], root: usize) -> Option<bool> uses alloc {
+    let groups = array_offsets(&doc,root)?;
+    if groups.len() != 6 { return None; }
     for i in 0usize..6 {
-        if i >= groups.len() { return false; }
-        let rows = match array_offsets(&doc,groups[i]) { Some(v) => v, None => { return false; }, };
-        if rows.len() != 16 { return false; }
+        if i >= groups.len() { return None; }
+        let rows = array_offsets(&doc,groups[i])?;
+        if rows.len() != 16 { return None; }
         for j in 0usize..16 {
-            if j >= rows.len() { return false; }
-            let row = match array_offsets(&doc,rows[j]) { Some(v) => v, None => { return false; }, };
-            if row.len() != 10 || unsigned(&doc,row[2]) != Some(j as u64) { return false; }
+            if j >= rows.len() { return None; }
+            let row = array_offsets(&doc,rows[j])?;
+            if row.len() != 10 || unsigned(&doc,row[2]) != Some(j as u64) { return None; }
             let zero = j%8 >= 4;
             let carry = j%4 >= 2;
             let base = if i < 2 { zero } else if i < 4 { carry } else { carry && !zero };
             let taken = base != (i%2 == 1);
             let target = if taken { 112u64 } else { 132u64 };
             let flag = if taken { 1u64 } else { 0u64 };
-            if unsigned(&doc,row[6]) != Some(target) || unsigned(&doc,row[9]) != Some(flag) { return false; }
+            if unsigned(&doc,row[6]) != Some(target) || unsigned(&doc,row[9]) != Some(flag) { return None; }
         }
     }
-    true
+    Some(true)
 }
 
 fn controls(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
@@ -335,7 +349,7 @@ fn controls(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
         if i >= tops.len() || unsigned(&doc,tops[i]) != Some(top(i)) { return fail(b"unexpected address top"); }
     }
     if data.len() != 6 { return None; }
-    if !outcomes(&doc,data[1]) { return fail(b"unexpected branch outcomes"); }
+    if outcomes(&doc,data[1]) != Some(true) { return fail(b"unexpected branch outcomes"); }
     if !is_value(&doc,data[2],b"[[],[[\"hint\",130]],null]") { return fail(b"unexpected hint events"); }
     if boolean(&doc,data[3]) != Some(true) || boolean(&doc,data[4]) != Some(true) {
         return fail(b"accepted malformed C");
@@ -345,8 +359,11 @@ fn controls(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     }
     let archive = array_offsets(&doc,data[5])?;
     if archive.len() != 6 || unsigned(&doc,archive[0]) != Some(15) ||
-       unsigned(&doc,archive[1]) != Some(14) || unsigned(&doc,archive[2]) != Some(1308) ||
-       unsigned(&doc,archive[3])? <= 4096 || boolean(&doc,archive[4]) != Some(true) ||
+       unsigned(&doc,archive[1]) != Some(14) || unsigned(&doc,archive[2]) != Some(1308) {
+        return fail(b"changed branch archive");
+    }
+    let length = unsigned(&doc,archive[3])?;
+    if length <= 4096 || boolean(&doc,archive[4]) != Some(true) ||
        boolean(&doc,archive[5]) != Some(true) {
         return fail(b"changed branch archive");
     }
@@ -381,7 +398,9 @@ fn replay(doc: &[u8], project: &[u8], cases: &[u8]) -> Option<Vec<u8>> uses allo
     }
     let remaining = std::json_edit::remove_member(&project,all,b"MemoryCallsControls")?;
     let reduced = index(&remaining,0)?;
-    if !same(&remaining,get(&reduced,b"modules")?,get(&reduced,b"reachable")?) {
+    let declared = get(&reduced,b"modules")?;
+    let reachable = get(&reduced,b"reachable")?;
+    if !same(&remaining,declared,reachable) {
         return fail(b"combined dependency closure");
     }
     copy(b"ok")
