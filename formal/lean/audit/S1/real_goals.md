@@ -5406,6 +5406,19 @@ requires the same rows in order. [The controls](DataRankedPhaseCases.lean)
 include a mutually recursive example that no earlier strict plan
 accepts and an inconsistent cycle with no model.
 
+[The listener closure proof](HostMixedObservationClosed.lean)
+establishes the local tape condition for the interruptible service.
+The calculation follows the parent through launch and retry, the
+worker through relay, lock and counter actions, and the listener
+through either return from a park. Continuations preserve the
+projection even if the earlier operation fails.
+
+For this lifted service, [the remaining launch test](HostMixedObservationFrontier.lean)
+needs only projected tapes at the reference observation. There is
+no additional execution assumption for other observations. The
+test still quantifies over all caller inputs, oracles and budgets
+and requires readiness on granted paths.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

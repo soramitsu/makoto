@@ -38518,6 +38518,12 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   reversed phase order and insufficient depth. All 15 unmodified
   Windows inputs retained 74 bodies, 847 public claims and five
   internal laws. Echo retained task 10.
+* [Echo observation closure](../formal/lean/audit/S1/HostMixedObservationClosed.lean)
+  discharges the continuation condition for the actual resuming
+  and interruptible drivers. The probe ran the lifted service
+  under the constructor with the caller's own budget and oracle.
+  It matched the three launch prefixes and both refusal paths
+  under a second observation function.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38557,8 +38563,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 14,677 declarations and 3,744 named conclusions
-in 1,209 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 14,875 declarations and 3,822 named conclusions
+in 1,227 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
