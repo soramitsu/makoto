@@ -5207,6 +5207,24 @@ rules out a smaller handoff depth. This covers the selected
 clock and tape. Unbounded listeners, arbitrary worker inputs
 and the relation to the general Core task rules remain open.
 
+[Prefix inspection](HostMixedShutdownJointBefore.lean) checks
+readiness without requiring the listener to terminate. It accepts
+at every depth exactly when every finite replay ends ready.
+[Finite completion](HostMixedShutdownJointDepth.lean) additionally
+requires the absence of infinite schedules. On any infinite run
+from the handoff, the first `n * (worker.steps + 1)` turns include
+at least `n` listener turns.
+
+[Bounded response](HostMixedShutdownJointWindow.lean) needs only
+the remaining worker allowance plus one level of inspection at a
+parked listener. It gives a successful continuation with a wake
+within that many turns. Every maximal or sufficiently long
+continuation delivers a notification, including [each infinite
+schedule](HostMixedShutdownJointProgress.lean). The [receipt
+theorem](HostMixedShutdownJointResponse.lean) requires the checked
+handoff, a successful replay to that wait and the local inspection.
+The bound measures successful turns, excluding elapsed wall time.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

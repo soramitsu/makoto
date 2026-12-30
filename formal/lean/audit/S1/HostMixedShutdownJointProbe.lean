@@ -1,3 +1,4 @@
+import HostMixedShutdownJointEarliest
 import HostMixedShutdownJointPoll
 import HostMixedShutdownJointPublished
 import HostTaskRoundWorkerCut
@@ -113,6 +114,11 @@ def main (files : List String) : IO Unit := do
         Signal.zero p (Shutdown.Joint.clock 3 57 20 done) m done do bad "replayed exit"
   let tree := Shutdown.Joint.complete p 3 57 20 worker m
   unless tree 8 waiting && !tree 7 waiting do bad "parked tree depth"
+  let heads := Shutdown.Joint.before p 3 57 20 worker m
+  let short := Shutdown.Joint.before p 3 0 2 worker m
+  unless heads 7 waiting && heads 8 waiting && short 0 posted && !short 1 posted &&
+      short 4 waiting && !short 5 waiting do bad "rolling prefix bounds"
+  IO.println "The short wake budget first failed after four worker turns."
   IO.println "Closed every continuation of the parked parent at depth eight. Depth seven failed."
   let cancelled ← go {waiting with main := Cooperative.cancel Listener.Positive.codes waiting.main} [one]
   let after ← parent cancelled 68

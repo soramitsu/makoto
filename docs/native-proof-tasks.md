@@ -38405,6 +38405,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   closed at 22 with a 21-turn path. [The bound](../formal/lean/audit/S1/HostMixedShutdownJointSharp.lean)
   is exact for this fixture. General worker inputs, unbounded
   listeners and the connection to arbitrary Core remain open.
+* [Rolling prefix inspection](../formal/lean/audit/S1/HostMixedShutdownJointBefore.lean)
+  accepted the parked Echo state at depths seven and eight. The
+  shorter wake budget passed four levels and failed the fifth,
+  just after the worker posted. [The response theorem](../formal/lean/audit/S1/HostMixedShutdownJointResponse.lean)
+  bounds the first wake by the remaining worker turns plus one
+  when that window passes. It does not assume fairness or a
+  terminating listener. The general prefix premise remains open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38444,8 +38451,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 13,008 declarations and 3,317 named conclusions
-in 1,050 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 13,044 declarations and 3,340 named conclusions
+in 1,059 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
