@@ -43101,6 +43101,23 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   tested 34 enabled exits and all 15 complete retirement orders for
   the eight plans above. A finite bound before workers reach a return
   still needs a proof that their actions consume the available steps.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedDurationProbe.lean" "$inputs/echo.json"`.
+  [The interruptible driver](../formal/lean/audit/S1/HostTypedDurationMeasured.lean)
+  took at most five steps at the parked listener and four after
+  the notification. Fourteen budget tests confirmed both thresholds
+  on this input. Both reply values were checked. Two changed results
+  failed and two missing answer tables gave no decision. The
+  [source theorem](../formal/lean/audit/S1/HostTypedDurationSource.lean)
+  distinguishes a tight deadline from an infinite execution at
+  every reachable task state. The latter is still possible.
+* Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostProjectedProbe.lean"`.
+  [Projected vector reservation](../formal/lean/audit/S1/HostProjectedAll.lean)
+  passed 84 decoded executions and classified 12 bounds faults
+  and 40 resource limits. It rejected 20 Core edits, eight byte
+  edits and eight malformed owner sets. The stronger input check
+  proves success for all allocation replies in this straight-line
+  fragment. Branches, loops and general dynamic loans remain open
+  for these projections.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43140,8 +43157,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 35,544 declarations and 6,861 named conclusions
-in 2,386 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 35,906 declarations and 6,959 named conclusions
+in 2,420 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

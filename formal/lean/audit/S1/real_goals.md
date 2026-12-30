@@ -6606,6 +6606,32 @@ the exact worst case is one step per live frame. Some schedules retire
 all workers before the listener exits. Other schedules may exit earlier.
 This is a bound on that suffix, with no fairness premise.
 
+[Deadlines](HostTypedDurationSource.lean) now start at the original
+task handoff. The scheduler has a finite list of observable
+successors. [The answer table](HostTypedDurationReplies.lean) includes
+both wake and cancellation, as well as checked lock replies. Local
+choice transports across observations and allocation offsets, even
+when a renaming identifies states. At every reached state either
+a single infinite execution exists or an actual path to a legal
+exit attains the least uniform bound. The entry proof establishes
+progress and return contracts in every model of the equations.
+No fairness assumption or worker allowance is needed. This result
+allows infinite runs. It does not put a finite bound on arbitrary
+listener requests.
+
+[Projected reservations](HostProjectedAll.lean) extend the host
+interpreter at direct mutable places. A checked straight-line body
+can read dynamic subscripts, build structural values and invoke
+vector reservation through an array or vector projection.
+[Existing successes](HostProjectedDrive.lean) carry over. For
+a named input the static check excludes invalid operations.
+A rejected bound identifies the actual subscript at a reached
+check. The stronger entry check follows both allocation choices
+up to the last subscript check. With sufficient resources it
+proves a typed return, exact ticks, distinct ownership and grant
+accounting for every allocation oracle. It does not check
+arbitrary control flow or borrowed dynamic projections.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
