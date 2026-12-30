@@ -165,6 +165,15 @@ private def exercise {C : Type} (cur : Raw.Cursor C) (t : Trial) (seed : Seed)
   let later := Network.run cur p b codes replay [poison,input t .ordinary,poison]
   unless full.length == bound && snapshot cur replay == snapshot cur x &&
     snapshot cur later == snapshot cur x do fail s!"{tag} stopped state changed"
+  if stop != .fault .steps then
+    let spent := replay.pool.spent
+    let exactRun := Network.run cur p {b with steps := spent} codes start full
+    unless spent ≤ b.steps && snapshot cur exactRun == snapshot cur replay do
+      fail s!"{tag} exact charge changed the final state"
+    if 0 < spent then
+      let short := Network.run cur p {b with steps := spent-1} codes start full
+      unless outcome short.pool.stop == .fault .steps && short.pool.spent == spent do
+        fail s!"{tag} one step short at {spent}"
   return result
 
 def main (args : List String) : IO Unit := do

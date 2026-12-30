@@ -42882,6 +42882,15 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   ten edits. [The worker theorem](../formal/lean/audit/S1/HostTypedFollow.lean)
   uses the paired replay above. It covers the reference service at
   task 10 and the worker at 14, including saved frames.
+* Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFuelProbe.lean" /tmp/windows-pair/inputs/echo.json`.
+  [The exact clock check](../formal/lean/audit/S1/HostTypedChargeExact.lean)
+  uses the same 1,664 scheduler runs as above. For each run without
+  a step fault it compares the final state at the charged count and
+  tests one step less whenever the charge is positive.
+* Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedMeaningTransferProbe.lean" /tmp/windows-pair/inputs`.
+  [The guarded interpretation](../formal/lean/audit/S1/HostTypedMeaningRestored.lean)
+  covered all 80 Workspace claims, 48 of which use total. Twenty
+  controls were refused. No unpublished call law was assumed.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -42921,8 +42930,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 31,268 declarations and 6,014 named conclusions
-in 2,160 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 31,498 declarations and 6,047 named conclusions
+in 2,174 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

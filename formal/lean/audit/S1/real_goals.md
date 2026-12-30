@@ -6311,6 +6311,24 @@ give one and the guarded recurrence gives zero. The public
 strictly below the byte count. It excludes that input. The result
 for calls alone leaves expressions in inactive branches separate.
 
+[The exact scheduler clock](HostTypedChargeExact.lean) works for
+any Core program, entry index, seed, fixed depth and finite stream
+of answers. Running with one step per answer cannot exhaust the
+step budget. The final charged count of that run is the minimum
+step allowance, on either cursor. Paying it preserves the entire
+result, including other faults. [A smaller budget](HostTypedChargeCut.lean)
+reaches a common state on the same prefix and fails on the next
+charged instruction. Lock waits and unpaid control transitions
+remain in the prefix. This result gives no fairness guarantee.
+
+[The Workspace transfer](HostTypedMeaningRestored.lean) checks
+every public claim for calls to the guarded recurrence. It uses
+[the active path](HostTypedMeaningPaths.lean) for conditionals and
+implications. It proves the original claims under the guarded
+interpretation without requiring that interpretation to satisfy
+the unrestricted equation on an empty list at zero. It requires
+an empty internal list and checks every published position.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
