@@ -6470,6 +6470,29 @@ conjunctions, option cases and bounded universal quantifiers. This
 uses admissible inputs satisfying the preconditions. Indexing inside
 the bodies of called definitions requires a separate argument.
 
+[The guarded evaluation](HostTypedReadRelation.lean) uses a
+successful list lookup at each reached sequence index in a clause.
+It evaluates call arguments first. A read-free subtree keeps its
+ordinary meaning, including the interpretation of any call inside.
+[The soundness proof](HostTypedReadSound.lean) establishes uniqueness
+and excludes any result for a negative or out-of-range index.
+
+[The ordered check](HostTypedReadCases.lean) establishes the next
+evaluation using only earlier read-free premises. Input checking
+does not require the input contract to hold. Output checking uses
+valid inputs and the actual successful call. With all the generated
+goals, each ordinary clause of that call evaluates uniquely to true.
+The five field refinements keep the separate record interpretation.
+
+[The definition check](HostTypedDemandPackage.lean) tests the
+original guards in the specification table. It checks each reached
+read, update and subrange in the supported bodies, including the
+recursive arguments. Division and remainder require a nonzero
+divisor. [The combined rule](HostTypedReadProgram.lean) checks this
+on the same program as the clause proof. A permitted domain witness
+supplies arity and explicit guards. This does not yet give a typed
+witness for every recursive use or termination of general recursion.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
