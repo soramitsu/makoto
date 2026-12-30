@@ -62,4 +62,47 @@ reject merge doc text
 printf "[1]" >list
 reject merge doc list
 reject other doc
-echo 'Matched eight packets and rejected 22 malformed requests.'
+
+printf '["a","b"]' >names
+printf '{"b":{"x":[1]},"a":{"x":2},"c":"\\u00e9"}' >table
+printf '1\n{"q" : 2}\n' >values
+printf '[["b",{}],["a",[1]]]' >pairs
+expect '[["a",1,{"x":2},2],["b",{"q":2},{"x":[1]},[1]]]' rows names - +values table 'table#/x'
+expect '[2,[1]]' column names 'table#/x'
+printf '{"a":[1,2],"b":[]}' >arrays
+printf '{"q":[7,8]}\n{"q":[9]}\n' >values2
+expect '[["a",2,2,[7,8]],["b",0,1,[9]]]' rows names - @arrays '@+values2#/q' '+values2#/q'
+expect '{"a":[1],"b":{}}' object pairs
+expect '[["a",null,[1,2],2],["b",null,[],null]]' rows names - '?table#/y' '?arrays#' '?arrays#/1'
+mkdir list_
+expect 2 texts names list_
+printf b | cmp - list_/00001
+expect '["a","b","c"]' keys table
+expect '["x"]' keys table /b
+expect "$(printf '"a"\n"b"')" lines names
+"$bin" lines table /b/x >got
+printf '1\n' | cmp - got
+printf '{"b":"x\\n","a":"\\u00e9"}' >strings
+mkdir folder
+expect '["a","b"]' texts strings folder
+printf '\303\251' | cmp - folder/00000
+printf 'x\n' | cmp - folder/00001
+reject texts strings folder
+reject texts table folder
+reject rows names
+reject rows names +names
+reject rows names +strings
+printf '1\n2\n3\n' >extra
+reject rows names +extra
+reject rows table -
+reject rows names 'table#/y'
+printf '["d"]' >other
+reject rows other table
+reject lines table
+reject keys names
+reject column names
+reject column names '@table#/x'
+reject object names
+printf '[["a",1],["a",2]]' >twice
+reject object twice
+echo 'Matched 20 packets and rejected 37 malformed requests.'
