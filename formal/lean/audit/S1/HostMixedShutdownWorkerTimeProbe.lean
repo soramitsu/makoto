@@ -18,9 +18,9 @@ set_option maxRecDepth 8192
 private def bad {α : Type} (msg : String) : IO α :=
   throw (IO.userError ("Echo worker " ++ msg))
 
-private def replies (capped : Bool) (status : Int) : Machine.Tape emptyObs := fun i site =>
+private def replies (capped : Bool) (status : Int) (locks : Nat) : Machine.Tape emptyObs := fun i site =>
   if site.call.op == (Duration.SharedEntry.request 7).call.op then
-    let r : Host.Reply := ⟨if i < 5 then status else 0,List.replicate 4096 10⟩
+    let r : Host.Reply := ⟨if i < 3+2*locks then status else 0,List.replicate 4096 10⟩
     if ok : Host.Admitted emptyObs site.call site.initial r then ⟨r,ok⟩
     else Host.fallback emptyObs site.call site.initial
   else if i < 2 then
@@ -38,9 +38,9 @@ private def replies (capped : Bool) (status : Int) : Machine.Tape emptyObs := fu
     else Host.fallback emptyObs site.call site.initial
   else Rounds.oneByte i site
 
-private def trial (p : Schema.Program) (capped : Bool) (status : Int) : IO Unit := do
+private def trial (p : Schema.Program) (capped : Bool) (status : Int) (locks : Nat) : IO Unit := do
   let input := {root with budget := ⟨400,3⟩,fuel := 512,next := 23}
-  let req := HostReserve.VC.actual input grant (replies capped status)
+  let req := HostReserve.VC.actual input grant (replies capped status locks)
   let .handoff v := Entry.Dispatch.start p req | bad "entry"
   let b : Budget := ⟨250,5⟩
   let m := Publication.model p req req 3 0 19 b
@@ -51,16 +51,18 @@ private def trial (p : Schema.Program) (capped : Bool) (status : Int) : IO Unit 
   let .spawn 14 c _ := m.dispatch parent | bad "spawn"
   let .next w := m.dispatch c | bad "activation"
   unless (Duration.SharedEntry.reply w 7).status == status do bad "admitted reply"
-  let some rows := Workers.arrivals p b 1 w | bad "one-lock routes"
-  unless rows.length == 3 do bad "three clock cases"
-  if (Workers.arrivals p b 0 w).isSome then bad "no lock budget"
+  let some rows := Workers.arrivals p b locks w | bad "worker routes"
+  unless rows.length == 3^locks do bad "clock combinations"
+  if (Workers.arrivals p b (locks-1) w).isSome then bad "insufficient lock budget"
   for e in rows do
     for old in ([0,2^64-1] : List Int) do
       let after := e.k 35 (EchoCounter.word old)
       if capped then
+        let .fault .invalid := m.dispatch after | bad "signal action"
         unless (Signal.finish p b after).isSome do bad "notify"
       else
         let .ret _ := m.dispatch after | bad "return"
+  if locks > 1 then return
   let some (.lock n) := locate p b w | bad "lock site"
   let some d := Mutex.Accept.Continuous.inspect p b n w | bad "lock request"
 
@@ -86,5 +88,6 @@ def main (files : List String) : IO Unit := do
     bad "source"
   for capped in [false,true] do
     for status in ([1,2] : List Int) do
-      trial p capped status
-  IO.println "Echo checked four positive reads, twelve callbacks and twenty-four retirements."
+      trial p capped status 1
+    trial p capped 1 2
+  IO.println "Echo checked six grants, twelve callbacks and sixty retirements across one and two locks."

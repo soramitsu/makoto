@@ -5495,6 +5495,17 @@ This uses neither an observer document nor an assumed validator
 ordering. Archive signatures, file hashes and the association of
 the published base with the source still need independent checks.
 
+[A route certificate](HostMixedShutdownPassageBalanceRoutes.lean)
+can now discharge both positive-read duties. For each actual
+positive grant, a finite search must cover every lock continuation,
+then show that every old value at the increment leads to the
+appropriate return or wake. This also proves the worker starts
+from the activation reached at that grant.
+
+The number of locks can vary between grants. The theorem requires
+the search to succeed. It does not bound arbitrary reply streams
+or establish that any fixed worker budget suffices.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

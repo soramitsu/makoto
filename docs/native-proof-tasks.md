@@ -38574,6 +38574,11 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   rejected nineteen metadata edits, four row edits, a matching
   identifier substitution in both the Ofuda and the certificate,
   and an appended byte.
+* [The extended worker probe](../formal/lean/audit/S1/HostMixedShutdownWorkerTimeProbe.lean)
+  also exercises two consecutive updates with all nine combinations
+  of callback times for both capped and uncapped grants. The six
+  grants together reach sixty retirements with zero or the largest
+  counter value. Each route fails with one fewer lock allowed.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38613,8 +38618,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 15,629 declarations and 4,044 named conclusions
-in 1,307 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 15,642 declarations and 4,049 named conclusions
+in 1,310 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
