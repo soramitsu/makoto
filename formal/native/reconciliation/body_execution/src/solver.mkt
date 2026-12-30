@@ -1,0 +1,474 @@
+use std::byte_fields::contains_word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::integer_literal::unsigned;
+use std::signed_decimal::format_integer;
+use terms::apply;
+use terms::arity;
+use terms::child;
+use terms::free;
+use terms::halt;
+use terms::integer;
+use terms::is;
+use terms::literal;
+use terms::name;
+use terms::relation;
+use terms::sort;
+use terms::symbolic;
+use terms::value;
+use terms::verdict;
+
+pub fn solver() -> Solver {
+    Solver { ready: false, simple: vec_new(), checks: 0 }
+}
+
+pub fn forget(z: &mut Solver) {
+    let empty: Vec<usize> = vec_new();
+    let dropped = mem_replace(&mut z.simple,empty);
+}
+
+// A reply ends with the line that closes its last parenthesis.
+fn receive() -> Option<Vec<u8>> uses alloc,io {
+    let mut text: Vec<u8> = vec_new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    for fuel in 0usize..67108864 {
+        let b = read_byte()?;
+        if b == 10 && depth == 0 && !quoted && text.len() != 0 { return Some(text); }
+        let room = vec_try_reserve(&mut text,1);
+        if !room { return None; }
+        vec_push(&mut text,b);
+        if b == 34 { quoted = !quoted; }
+        if !quoted && b == 40 {
+            if depth > 67108864 { return None; }
+            depth = depth+1;
+        }
+        if !quoted && b == 41 {
+            if depth == 0 { return None; }
+            depth = depth-1;
+        }
+    }
+    None
+}
+
+fn send(z: &mut Solver, text: &[u8]) uses io {
+    if !z.ready {
+        print_bytes(b"(set-option :pp.flat_assoc false)\n(set-option :pp.single_line true)\n");
+        z.ready = true;
+    }
+    print_bytes(&text);
+}
+
+fn ask(z: &mut Solver, text: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    send(&mut z,&text);
+    let reply = receive()?;
+    if starts_with(&reply,b"(error") {
+        eprint_bytes(&reply);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    Some(reply)
+}
+
+pub fn version(z: &mut Solver) -> Option<Vec<u8>> {
+    let reply = ask(&mut z,b"(get-info :version)\n")?;
+    let start = find(&reply,b"\"",0);
+    if start >= reply.len() { return None; }
+    let end = find(&reply,b"\"",start+1);
+    if end <= start+1 || end >= reply.len() { return None; }
+    let text = copy(&reply[start+1..end])?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn sort_name(out: &mut Writer, s: usize) uses alloc {
+    if s == 8 { put(&mut out,b"Bool"); return; }
+    if s == 9 { put(&mut out,b"Int"); return; }
+    if s <= 16 { return; }
+    put(&mut out,b"(_ BitVec ");
+    number(&mut out,(s-16) as u64);
+    put(&mut out,b")");
+}
+
+fn whole(out: &mut Writer, n: BigInt) -> Option<()> uses alloc {
+    let minus = n < 0;
+    let size: BigInt = if minus { -n } else { n };
+    let text = format_integer(size)?;
+    if minus { put(&mut out,b"(- "); }
+    put(&mut out,&text);
+    if minus { put(&mut out,b")"); }
+    Some(())
+}
+
+// Constants and literals are written in place, other terms by number.
+fn reference(t: &Terms, id: usize, out: &mut Writer) -> Option<()> uses alloc {
+    let key = name(&t,id)?;
+    let s = sort(&t,id);
+    let known = free(&t,id);
+    if known || equal(&key,b"true") || equal(&key,b"false") { put(&mut out,&key); return Some(()); }
+    if !equal(&key,b"lit") {
+        put(&mut out,b"$");
+        number(&mut out,id as u64);
+        return Some(());
+    }
+    let n = value(&t,id)?;
+    if s <= 16 { return whole(&mut out,n); }
+    put(&mut out,b"(_ bv");
+    let text = format_integer(n)?;
+    put(&mut out,&text);
+    put(&mut out,b" ");
+    number(&mut out,(s-16) as u64);
+    put(&mut out,b")");
+    Some(())
+}
+
+fn operator(t: &Terms, id: usize, out: &mut Writer) -> Option<()> uses alloc {
+    let op = name(&t,id)?;
+    if equal(&op,b"if") { put(&mut out,b"ite"); return Some(()); }
+    if id >= t.rows.len() { return None; }
+    if !contains_word(b"extract zero_extend sign_extend repeat int_to_bv",&op) {
+        put(&mut out,&op);
+        return Some(());
+    }
+    put(&mut out,b"(_ ");
+    put(&mut out,&op);
+    put(&mut out,b" ");
+    number(&mut out,t.rows[id].hi as u64);
+    if equal(&op,b"extract") {
+        put(&mut out,b" ");
+        number(&mut out,t.rows[id].lo as u64);
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+// Everything below the root, by increasing number. Constants are declared
+// in the order in which the execution made them.
+fn cone(t: &Terms, root: usize) -> Option<Vec<usize>> uses alloc {
+    if root >= t.rows.len() { return None; }
+    let mut used: Vec<u8> = vec_new();
+    for i in 0usize..root+1 {
+        let room = vec_try_reserve(&mut used,1);
+        if !room { return None; }
+        vec_push(&mut used,if i == root { 1 } else { 0 });
+    }
+    let mut left = root+1;
+    while left > 0
+        decreases left
+    {
+        left = left-1;
+        if left >= used.len() { return None; }
+        if used[left] == 1 {
+            for i in 0usize..arity(&t,left) {
+                let k = child(&t,left,i)?;
+                if k >= left || k >= used.len() { return None; }
+                used[k] = 1;
+            }
+        }
+    }
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..root+1 {
+        if i < used.len() && used[i] == 1 {
+            let more = vec_try_reserve(&mut ids,1);
+            if !more { return None; }
+            vec_push(&mut ids,i);
+        }
+    }
+    Some(ids)
+}
+
+fn publish(t: &Terms, ids: &[usize], out: &mut Writer) -> Option<()> uses alloc {
+    for i in 0usize..ids.len() {
+        let id = ids[i];
+        let known = free(&t,id);
+        if known {
+            put(&mut out,b"(declare-const ");
+            reference(&t,id,&mut out)?;
+            put(&mut out,b" ");
+            sort_name(&mut out,sort(&t,id));
+            put(&mut out,b")\n");
+        }
+        let count = arity(&t,id);
+        if count != 0 {
+            put(&mut out,b"(define-fun $");
+            number(&mut out,id as u64);
+            put(&mut out,b" () ");
+            sort_name(&mut out,sort(&t,id));
+            put(&mut out,b" (");
+            operator(&t,id,&mut out)?;
+            for j in 0usize..count {
+                put(&mut out,b" ");
+                let k = child(&t,id,j)?;
+                reference(&t,k,&mut out)?;
+            }
+            put(&mut out,b"))\n");
+        }
+    }
+    Some(())
+}
+
+// Read a reply of the simplifier. Names are looked up among the constants
+// of the query, and let bindings in the order in which they were opened.
+struct Input {
+    pos: usize,
+    names: Vec<Vec<u8>>,
+    bound: Vec<usize>,
+}
+
+fn blank(b: u8) -> bool { b == 32 || b == 10 || b == 13 || b == 9 }
+
+fn skip(text: &[u8], p: &mut Input) {
+    while p.pos < text.len()
+        decreases text.len()-p.pos
+    {
+        if !blank(text[p.pos]) { return; }
+        p.pos = p.pos+1;
+    }
+}
+
+fn eat(text: &[u8], p: &mut Input, b: u8) -> bool {
+    skip(&text,&mut p);
+    let i = p.pos;
+    if i >= text.len() { return false; }
+    if text[i] != b { return false; }
+    p.pos = i+1;
+    true
+}
+
+fn need(text: &[u8], p: &mut Input, b: u8) -> Option<()> {
+    let ok = eat(&text,&mut p,b);
+    if ok { Some(()) } else { None }
+}
+
+fn atom(text: &[u8], p: &mut Input) -> Option<Vec<u8>> uses alloc {
+    skip(&text,&mut p);
+    let start = p.pos;
+    if start >= text.len() { return None; }
+    let mut end = start;
+    while end < text.len()
+        invariant end >= start && end <= text.len()
+        decreases text.len()-end
+    {
+        if blank(text[end]) || text[end] == 40 || text[end] == 41 { break; }
+        end = end+1;
+    }
+    if end == start { return None; }
+    p.pos = end;
+    copy(&text[start..end])
+}
+
+fn count(text: &[u8], p: &mut Input) -> Option<usize> uses alloc {
+    let digits = atom(&text,&mut p)?;
+    let n = unsigned(&digits)?;
+    if n < 0 || n > 65536 { return None; }
+    Some(n as usize)
+}
+
+fn digits(t: &mut Terms, word: &[u8]) -> Option<usize> uses alloc {
+    if word.len() < 3 { return None; }
+    let mut base: BigInt = 2;
+    let mut each = 1usize;
+    if word[1] == 120 { base = 16; each = 4; }
+    let mut n: BigInt = 0;
+    for i in 2usize..word.len() {
+        let b = word[i];
+        let mut d = 16u8;
+        if b >= 48 && b <= 57 { d = b-48; }
+        if b >= 97 && b <= 102 { d = b-87; }
+        if (d as BigInt) >= base { return None; }
+        n = n*base+(d as BigInt);
+    }
+    let size = word.len()-2;
+    if size > 16384 { return None; }
+    literal(&mut t,n,size*each)
+}
+
+fn symbol(t: &mut Terms, p: &Input, word: &[u8]) -> Option<usize> uses alloc {
+    if word.len() == 0 { return None; }
+    if word[0] == 35 { return digits(&mut t,&word); }
+    if word[0] >= 48 && word[0] <= 57 {
+        let n = unsigned(&word)?;
+        return integer(&mut t,n);
+    }
+    if equal(&word,b"true") { return verdict(&mut t,true); }
+    if equal(&word,b"false") { return verdict(&mut t,false); }
+    let mut left = p.names.len();
+    while left > 0
+        decreases left
+    {
+        left = left-1;
+        if left >= p.names.len() || left >= p.bound.len() { return None; }
+        if equal(&p.names[left],&word) { return Some(p.bound[left]); }
+    }
+    None
+}
+
+fn bind(p: &mut Input, key: &[u8], id: usize) -> Option<()> uses alloc {
+    let own = copy(&key)?;
+    let first = vec_try_reserve(&mut p.names,1);
+    let second = vec_try_reserve(&mut p.bound,1);
+    if !first || !second { return None; }
+    vec_push(&mut p.names,own);
+    vec_push(&mut p.bound,id);
+    Some(())
+}
+
+// The printer nests a concatenation of three or more terms.
+fn flatten(t: &Terms, op: &[u8], id: usize, args: &mut Vec<usize>) -> Option<()> uses alloc {
+    let mut n = 1usize;
+    let inner = equal(&op,b"concat") && is(&t,id,b"concat");
+    if inner { n = arity(&t,id); }
+    for i in 0usize..n {
+        let mut k = id;
+        if inner { k = child(&t,id,i)?; }
+        let room = vec_try_reserve(&mut args,1);
+        if !room { return None; }
+        vec_push(&mut args,k);
+    }
+    Some(())
+}
+
+fn finished(t: &mut Terms, op: &[u8], args: &[usize], hi: usize, lo: usize) -> Option<usize> uses alloc {
+    if equal(&op,b"ite") { return apply(&mut t,b"if",&args,0,0); }
+    if equal(&op,b"-") && args.len() == 1 {
+        let id = args[0];
+        let leaf = is(&t,id,b"lit");
+        if !leaf { return None; }
+        let n = value(&t,id)?;
+        return integer(&mut t,-n);
+    }
+    apply(&mut t,&op,&args,hi,lo)
+}
+
+fn read(t: &mut Terms, text: &[u8], p: &mut Input, depth: usize) -> Option<usize>
+    uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let group = eat(&text,&mut p,40);
+    if !group {
+        let word = atom(&text,&mut p)?;
+        return symbol(&mut t,&p,&word);
+    }
+    let mut hi = 0usize;
+    let mut lo = 0usize;
+    let indexed = eat(&text,&mut p,40);
+    if indexed {
+        let mark = atom(&text,&mut p)?;
+        if !equal(&mark,b"_") { return None; }
+    }
+    let op = atom(&text,&mut p)?;
+    if indexed {
+        hi = count(&text,&mut p)?;
+        if equal(&op,b"extract") { lo = count(&text,&mut p)?; }
+        need(&text,&mut p,41)?;
+    }
+    if equal(&op,b"let") {
+        need(&text,&mut p,40)?;
+        for fuel in 0usize..text.len() {
+            let last = eat(&text,&mut p,41);
+            if last {
+                let id = read(&mut t,&text,&mut p,depth-1)?;
+                need(&text,&mut p,41)?;
+                return Some(id);
+            }
+            need(&text,&mut p,40)?;
+            let key = atom(&text,&mut p)?;
+            let id = read(&mut t,&text,&mut p,depth-1)?;
+            need(&text,&mut p,41)?;
+            bind(&mut p,&key,id)?;
+        }
+        return None;
+    }
+    let mut args: Vec<usize> = vec_new();
+    for fuel in 0usize..text.len() {
+        let done = eat(&text,&mut p,41);
+        if done { return finished(&mut t,&op,&args,hi,lo); }
+        let id = read(&mut t,&text,&mut p,depth-1)?;
+        flatten(&t,&op,id,&mut args)?;
+    }
+    None
+}
+
+fn answer(t: &mut Terms, text: &[u8], ids: &[usize]) -> Option<usize> uses alloc {
+    let mut p = Input { pos: 0, names: vec_new(), bound: vec_new() };
+    for i in 0usize..ids.len() {
+        let id = ids[i];
+        let known = free(&t,id);
+        if known {
+            let key = name(&t,id)?;
+            bind(&mut p,&key,id)?;
+        }
+    }
+    let id = read(&mut t,&text,&mut p,4096)?;
+    skip(&text,&mut p);
+    if p.pos != text.len() { return None; }
+    Some(id)
+}
+
+fn simplified(z: &mut Solver, t: &mut Terms, id: usize) -> Option<usize> uses alloc,io {
+    let ids = cone(&t,id)?;
+    let mut out = writer();
+    put(&mut out,b"(push)\n");
+    publish(&t,&ids,&mut out)?;
+    put(&mut out,b"(simplify ");
+    reference(&t,id,&mut out)?;
+    put(&mut out,b")\n(pop)\n");
+    let text = finish(out)?;
+    let reply = ask(&mut z,&text)?;
+    answer(&mut t,&reply,&ids)
+}
+
+fn grown(list: &mut Vec<usize>, size: usize) -> Option<()> uses alloc {
+    let start = list.len();
+    if start >= size { return Some(()); }
+    for i in start..size {
+        let room = vec_try_reserve(&mut list,1);
+        if !room { return None; }
+        vec_push(&mut list,0);
+    }
+    Some(())
+}
+
+pub fn simple(z: &mut Solver, t: &mut Terms, id: usize) -> Option<usize> {
+    if id >= t.rows.len() { return None; }
+    let term = symbolic(&t,id);
+    if !term { return Some(id); }
+    let leaf = is(&t,id,b"lit");
+    let given = free(&t,id);
+    if given || leaf { return Some(id); }
+    grown(&mut z.simple,t.rows.len())?;
+    if id >= z.simple.len() { return None; }
+    let known = z.simple[id];
+    if known != 0 { return if known <= t.rows.len() { Some(known-1) } else { None }; }
+    let found = simplified(&mut z,&mut t,id);
+    let y = match found { Some(k) => k, None => { return halt(&mut t,5); }, };
+    let yes = is(&t,y,b"true");
+    let no = is(&t,y,b"false");
+    let mut r = y;
+    if yes || no { r = terms::truth(&mut t,yes)?; }
+    if id >= z.simple.len() || r >= t.rows.len() { return None; }
+    z.simple[id] = r+1;
+    Some(r)
+}
+
+pub fn distinct(z: &mut Solver, t: &mut Terms, a: usize, b: usize) -> Option<bool> {
+    let claim = relation(&mut t,1,a,b)?;
+    let ids = cone(&t,claim)?;
+    let mut out = writer();
+    put(&mut out,b"(push)\n");
+    publish(&t,&ids,&mut out)?;
+    put(&mut out,b"(set-option :timeout 5000)\n(assert ");
+    reference(&t,claim,&mut out)?;
+    put(&mut out,b")\n(check-sat)\n(pop)\n(set-option :timeout 4294967295)\n");
+    let text = finish(out)?;
+    let reply = ask(&mut z,&text)?;
+    if z.checks < usize::MAX { z.checks = z.checks+1; }
+    Some(!equal(&reply,b"unsat"))
+}

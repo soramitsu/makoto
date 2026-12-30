@@ -27,6 +27,8 @@ use gate::prepare_gate;
 use gate::procedures_of;
 use gate::setup;
 use gate::wrapper_range;
+use graph::Heading;
+use graph::heading;
 use kernel::ledger;
 use kernel::queries;
 use kernel::report;
@@ -47,7 +49,9 @@ use std::json_pool::load;
 use std::json_pool::table;
 use std::json_value::string;
 use std::sail_syntax::Reader;
+use std::sail_syntax::block;
 use std::sail_syntax::control;
+use std::sail_syntax::flatten;
 use std::sail_syntax::refuse;
 use terms::list;
 use terms::member;
@@ -79,8 +83,71 @@ fn field(t: &Table, row: usize, index: usize) -> Option<Vec<u8>> uses alloc {
     string(&raw,0)
 }
 
+fn parameters_of(p: &mut Reader, head: &Heading) -> Option<usize> uses alloc {
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..head.names.len() {
+        if i >= head.names.len() || i+1 >= head.kinds.len() { return None; }
+        let ty = word(&mut p,&head.kinds[i+1])?;
+        let key = word(&mut p,&head.names[i])?;
+        let pair = [ty,key];
+        let id = list(&mut p,&pair)?;
+        keep(&mut ids,id)?;
+    }
+    array(&mut p.terms,&ids)
+}
+
+fn words_of(p: &mut Reader) -> Option<usize> uses alloc {
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..p.words.len() {
+        if i >= p.words.len() { return None; }
+        let text = copy(&p.words[i])?;
+        let id = word(&mut p,&text)?;
+        keep(&mut ids,id)?;
+    }
+    array(&mut p.terms,&ids)
+}
+
+// Read one C definition without giving its calls a meaning. The last
+// element is the word after the body.
+fn definition(p: &mut Reader, flat: bool) -> Option<Vec<u8>> uses alloc {
+    let head = heading(&mut p)?;
+    if head.kinds.len() == 0 { return None; }
+    let kind = word(&mut p,&head.kinds[0])?;
+    let name = word(&mut p,&head.name)?;
+    let parameters = parameters_of(&mut p,&head)?;
+    let body = block(&mut p)?;
+    if p.pos >= p.words.len() { return None; }
+    let i = p.pos;
+    let text = copy(&p.words[i])?;
+    let next = word(&mut p,&text)?;
+    if !flat {
+        let parts = [kind,name,parameters,body,next];
+        let id = list(&mut p,&parts)?;
+        return encoded(&p.terms,id);
+    }
+    let rows = flatten(&mut p,body)?;
+    let words = words_of(&mut p)?;
+    let parts = [kind,name,parameters,rows,words,next];
+    let id = list(&mut p,&parts)?;
+    encoded(&p.terms,id)
+}
+
+fn reading(p: &mut Reader, text: &[u8], flat: bool) -> Option<usize> uses alloc {
+    let mut own = control(&text,true);
+    let made = definition(&mut own,flat);
+    match made {
+        Some(raw) => load(&mut p.terms,&raw),
+        None => refuse(&mut p,&own.error),
+    }
+}
+
 fn answer(p: &mut Reader, t: &Table, row: usize) -> Option<usize> uses alloc {
     let form = field(&t,row,0)?;
+    let flat = equal(&form,b"rows");
+    if (flat || equal(&form,b"body")) && length(&t,row) == Some(2) {
+        let text = field(&t,row,1)?;
+        return reading(&mut p,&text,flat);
+    }
     if !equal(&form,b"lower") || length(&t,row) != Some(4) { return refuse(&mut p,b"unknown request"); }
     let kind = field(&t,row,1)?;
     let name = field(&t,row,2)?;
@@ -98,6 +165,9 @@ fn answer(p: &mut Reader, t: &Table, row: usize) -> Option<usize> uses alloc {
 
 // Each request is an array whose first element names it. Each answer is
 // [true, value] or [false, refusal], in the order of the requests.
+//   ["lower", kind, name, text]  [tree, rows, visited, parameters, divisors]
+//   ["body", text]               [type, name, parameters, statements, next]
+//   ["rows", text]               [type, name, parameters, rows, words, next]
 fn batch(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
     let mut t = table();
     let root = load(&mut t,&raw)?;
@@ -268,6 +338,13 @@ fn single(mode: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
     if equal(&mode,b"batch") { let raw = read_argument(2,268435456)?; return batch(&raw); }
     if equal(&mode,b"index") { let raw = input(2)?; return spans(&raw,false,&mut why); }
     if equal(&mode,b"spans") { let raw = input(2)?; return spans(&raw,true,&mut why); }
+    if equal(&mode,b"source") { let raw = input(2)?; let name = path_argument(3)?; return model::source(&raw,&name,&mut why); }
+    if equal(&mode,b"definition") {
+        let raw = input(2)?;
+        let name = path_argument(3)?;
+        let index = model::definitions(&raw,&mut why)?;
+        return model::body(&raw,&index,&name,&mut why);
+    }
     if equal(&mode,b"entry") { let raw = input(2)?; return wrapper_range(&raw,&mut why); }
     if equal(&mode,b"abi") { let raw = input(2)?; return abi(&raw,&mut why); }
     if equal(&mode,b"classifier") { let name = path_argument(2)?; let raw = input(3)?; return classifier(&raw,&name,&mut why); }

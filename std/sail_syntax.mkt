@@ -211,6 +211,118 @@ pub fn reader(text: &[u8], c: bool) -> Reader {
     p
 }
 
+// Remove Sail line comments, including those inside quotes.
+fn uncommented(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut i = 0usize;
+    while i < text.len()
+        invariant i <= text.len()
+        decreases text.len()-i
+    {
+        let start = find(&text,b"//",i);
+        if start < i || start > text.len() { return None; }
+        put(&mut out,&text[i..start]);
+        if start == text.len() { break; }
+        let end = find(&text,b"\n",start);
+        if end <= start || end > text.len() { return None; }
+        i = end;
+    }
+    finish(out)
+}
+
+fn matches(words: &[Vec<u8>], from: usize, pattern: &[u8]) -> usize {
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < pattern.len()
+        invariant i <= pattern.len() && n <= i
+        decreases pattern.len()-i
+    {
+        let end = find(&pattern,b" ",i);
+        if end <= i || end > pattern.len() || from >= words.len() || n >= words.len()-from { return 0; }
+        if !equal(&words[from+n],&pattern[i..end]) { return 0; }
+        n += 1;
+        if end == pattern.len() { break; }
+        i = end+1;
+    }
+    n
+}
+
+// Accesses through the exception pointer and the optional stop opcode
+// become single words that no identifier in the source may use.
+fn access(words: &[Vec<u8>], from: usize, name: &mut Vec<u8>) -> usize uses alloc {
+    let patterns = b"- 1\n( * current_exception ) . variants . zError_SError\n( * current_exception ) . kind\n( * current_exception )\nz__emulator_termination_opcode . variants . zSomezIbzK\n";
+    let names = b"minusOne\nexceptionPayload\nexceptionTag\ncurrentException\nmagicValue\n";
+    let mut i = 0usize;
+    let mut j = 0usize;
+    for _k in 0usize..5 {
+        let a = find(&patterns,b"\n",i);
+        let b = find(&names,b"\n",j);
+        if a < i || a >= patterns.len() || b < j || b >= names.len() { return 0; }
+        let n = matches(&words,from,&patterns[i..a]);
+        if n > 0 {
+            match copy(&names[j..b]) { Some(t) => { name = t; }, None => { return 0; }, }
+            return n;
+        }
+        i = a+1;
+        j = b+1;
+    }
+    0
+}
+
+fn reserved(word: &[u8]) -> bool {
+    equal(&word,b"exceptionTag") || equal(&word,b"exceptionPayload") || equal(&word,b"currentException")
+    || equal(&word,b"minusOne") || equal(&word,b"magicValue")
+}
+
+fn accesses(words: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut i = 0usize;
+    while i < words.len()
+        decreases words.len()-i
+    {
+        let mut name: Vec<u8> = vec_new();
+        let n = access(&words,i,&mut name);
+        if n == 0 || n > words.len()-i {
+            let word = copy(&words[i])?;
+            push(&mut out,word)?;
+            i += 1;
+        } else {
+            push(&mut out,name)?;
+            i += n;
+        }
+    }
+    Some(out)
+}
+
+// Reserved names are checked before the accesses introduce them.
+fn accessed(p: &mut Reader) -> Option<()> uses alloc {
+    if p.error.len() != 0 { return None; }
+    for i in 0usize..p.words.len() {
+        if i < p.words.len() && reserved(&p.words[i]) {
+            refuse(&mut p,b"reserved access name");
+            return None;
+        }
+    }
+    let words = accesses(&p.words);
+    match words {
+        Some(found) => { p.words = found; Some(()) },
+        None => { refuse(&mut p,b"source text"); None },
+    }
+}
+
+pub fn control(text: &[u8], c: bool) -> Reader {
+    let mut source: Vec<u8> = vec_new();
+    let mut stripped = false;
+    if !c && valid(&text) {
+        match uncommented(&text) { Some(t) => { source = t; stripped = true; }, None => (), }
+    }
+    // Invalid text keeps its comments and is refused by the reader.
+    let mut p = if stripped { reader(&source,c) } else { reader(&text,c) };
+    accessed(&mut p);
+    p.control = true;
+    p
+}
+
 // Words of a phrase are separated by single spaces.
 fn phrase(text: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
     let mut out: Vec<Vec<u8>> = vec_new();
@@ -298,118 +410,6 @@ pub fn substitute(p: &Reader, before: &[u8], after: &[u8]) -> Option<Reader> {
     append(&mut q.error,&p.error);
     rewritten(&mut q.words,&p.words,&from,&to)?;
     Some(q)
-}
-
-// Remove Sail line comments, including those inside quotes.
-fn uncommented(text: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let mut out = writer();
-    let mut i = 0usize;
-    while i < text.len()
-        invariant i <= text.len()
-        decreases text.len()-i
-    {
-        let start = find(&text,b"//",i);
-        if start < i || start > text.len() { return None; }
-        put(&mut out,&text[i..start]);
-        if start == text.len() { break; }
-        let end = find(&text,b"\n",start);
-        if end <= start || end > text.len() { return None; }
-        i = end;
-    }
-    finish(out)
-}
-
-fn matches(words: &[Vec<u8>], from: usize, pattern: &[u8]) -> usize {
-    let mut i = 0usize;
-    let mut n = 0usize;
-    while i < pattern.len()
-        invariant i <= pattern.len() && n <= i
-        decreases pattern.len()-i
-    {
-        let end = find(&pattern,b" ",i);
-        if end <= i || end > pattern.len() || from >= words.len() || n >= words.len()-from { return 0; }
-        if !equal(&words[from+n],&pattern[i..end]) { return 0; }
-        n += 1;
-        if end == pattern.len() { break; }
-        i = end+1;
-    }
-    n
-}
-
-// Accesses through the exception pointer and the optional stop opcode
-// become single words that no identifier in the source may use.
-fn access(words: &[Vec<u8>], from: usize, name: &mut Vec<u8>) -> usize uses alloc {
-    let patterns = b"- 1\n( * current_exception ) . variants . zError_SError\n( * current_exception ) . kind\n( * current_exception )\nz__emulator_termination_opcode . variants . zSomezIbzK\n";
-    let names = b"minusOne\nexceptionPayload\nexceptionTag\ncurrentException\nmagicValue\n";
-    let mut i = 0usize;
-    let mut j = 0usize;
-    for _k in 0usize..5 {
-        let a = find(&patterns,b"\n",i);
-        let b = find(&names,b"\n",j);
-        if a < i || a >= patterns.len() || b < j || b >= names.len() { return 0; }
-        let n = matches(&words,from,&patterns[i..a]);
-        if n > 0 {
-            match copy(&names[j..b]) { Some(t) => { name = t; }, None => { return 0; }, }
-            return n;
-        }
-        i = a+1;
-        j = b+1;
-    }
-    0
-}
-
-fn reserved(word: &[u8]) -> bool {
-    equal(&word,b"exceptionTag") || equal(&word,b"exceptionPayload") || equal(&word,b"currentException")
-    || equal(&word,b"minusOne") || equal(&word,b"magicValue")
-}
-
-fn accesses(words: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> uses alloc {
-    let mut out: Vec<Vec<u8>> = vec_new();
-    let mut i = 0usize;
-    while i < words.len()
-        decreases words.len()-i
-    {
-        let mut name: Vec<u8> = vec_new();
-        let n = access(&words,i,&mut name);
-        if n == 0 || n > words.len()-i {
-            let word = copy(&words[i])?;
-            push(&mut out,word)?;
-            i += 1;
-        } else {
-            push(&mut out,name)?;
-            i += n;
-        }
-    }
-    Some(out)
-}
-
-// Reserved names are checked before the accesses introduce them.
-fn mark_accesses(p: &mut Reader) -> Option<()> uses alloc {
-    if p.error.len() != 0 { return None; }
-    for i in 0usize..p.words.len() {
-        if i < p.words.len() && reserved(&p.words[i]) {
-            refuse(&mut p,b"reserved access name");
-            return None;
-        }
-    }
-    let words = accesses(&p.words);
-    match words {
-        Some(found) => { p.words = found; Some(()) },
-        None => { refuse(&mut p,b"source text"); None },
-    }
-}
-
-pub fn control(text: &[u8], c: bool) -> Reader {
-    let mut source: Vec<u8> = vec_new();
-    let mut stripped = false;
-    if !c && valid(&text) {
-        match uncommented(&text) { Some(t) => { source = t; stripped = true; }, None => (), }
-    }
-    // Invalid text keeps its comments and is refused by the reader.
-    let mut p = if stripped { reader(&source,c) } else { reader(&text,c) };
-    mark_accesses(&mut p);
-    p.control = true;
-    p
 }
 
 pub fn refuse(p: &mut Reader, reason: &[u8]) -> Option<usize> {
@@ -899,8 +899,7 @@ fn parse(p: &mut Reader, mode: u8, minimum: u8, depth: usize) -> Option<usize>
 
     if mode == PARENTHESES || mode == BRACES || mode == ARMS || mode == TYPED_NAMES || mode == HANDLERS {
         let brace = mode == BRACES || mode == ARMS || mode == HANDLERS;
-        let part = if mode == ARMS { ARM } else if mode == HANDLERS { HANDLER }
-                   else if mode == TYPED_NAMES { TYPED } else { EXPRESSION };
+        let part = if mode == ARMS { ARM } else if mode == HANDLERS { HANDLER } else if mode == TYPED_NAMES { TYPED } else { EXPRESSION };
         let mut ids: Vec<usize> = vec_new();
         let done = closed(&mut p,brace);
         if !done {

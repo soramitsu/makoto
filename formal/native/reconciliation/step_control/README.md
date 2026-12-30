@@ -48,6 +48,25 @@ and cannot compile it yet.
 * [`kernel`](src/kernel.mkt) writes the transcript, compares the axiom
   report with the queries and closes a report with the digest of each file.
 
+## Requests
+
+`batch REQUESTS.json` answers an array of requests in order, each with
+`[true, value]` or `[false, refusal]`. Other readers use it for the C and
+Sail bodies that this grammar covers.
+
+| Request | Value |
+| --- | --- |
+| `["lower", kind, name, text]` | tree, rows, visited rows, parameters, divisors |
+| `["body", text]` | C result type, name, parameters, statements, next word |
+| `["rows", text]` | C result type, name, parameters, flat rows, words, next word |
+
+The kinds are `sail`, `c`, `live` and `unfolded`. The last one also accepts
+the calls that clear a bit vector in a build without constant folding. It
+does not check the divisor of the instruction step.
+
+`source FILE NAME` prints one Sail function and `definition FILE NAME` one
+C definition, given its generated name.
+
 ## Plans
 
 [`plan.json`](plan.json), [`variant.json`](variant.json),
