@@ -27,7 +27,6 @@ archive=${BRANCH_ARCHIVE:-$(build branch_archive)}
 archive=$(CDPATH='' cd -- "$(dirname "$archive")" && pwd -P)/${archive##*/}
 if ! "$archive" options "$@" >"$work/options"; then usage >&2; exit 2; fi
 get() { jq -r --arg key "$1" '.[$key] // empty' "$work/options"; }
-py=${PYTHON:-python3.12}
 ln -s "$archive" "$work/readers/branch_archive"
 # Bind the verified prior modules and a warm or cold Lean worker.
 observe() {

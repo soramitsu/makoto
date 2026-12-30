@@ -8,7 +8,7 @@ d=formal/native/reconciliation
 export MAKOTO_DRIVER="$(mktemp -d)/driver"
 sh formal/native/selfhost.sh --prepare snapshot "$MAKOTO_DRIVER"
 sh "$d/operand_checks/test.sh"
-PYTHON="$py" sh "$d/branch_operands.sh" --controls
+sh "$d/branch_operands.sh" --controls
 ```
 
 The shell test takes an optional executable path. Its synthetic fixtures
@@ -19,7 +19,7 @@ and verdicts.
 
 The [Makoto driver](src/main.mkt) generates twelve symbolic branch
 examples and eight call and return examples. The controls command builds
-those expressions with Z3, runs the [operand reader](../branch_terms/README.md) and
+those expressions with [body_execution](../body_execution/README.md) and Z3, runs the [operand reader](../branch_terms/README.md) and
 passes its results back to the driver. The normal path and the active
 GCS path use the same original call or return source for their baseline.
 
