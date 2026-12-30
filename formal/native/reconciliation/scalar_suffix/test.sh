@@ -80,6 +80,13 @@ refused 'grouped image' sh "$host" --kind chain --image "$dir/link"
 refused 'grouped image' sh "$host" --kind chain --image "$dir/none"
 head -c 1048577 /dev/zero >"$dir/large"
 refused 'grouped image' sh "$host" --kind slices --image "$dir/large"
+# The host finds both functions by the ends of their names. This stand-in
+# for the image reader keeps the request.
+printf '%s\n' '#!/bin/sh' 'cp "$3" "$NAMES"' 'echo "no function" >&2' 'exit 1' >"$dir/reader"
+chmod +x "$dir/reader"
+refused 'no function' env NAMES="$dir/names" MACHO_IMAGE="$dir/reader" sh "$host" --kind chain --image "$dir/code"
+test "$(cat "$dir/names")" = \
+    '["*_makoto_23niue_fee_reconciliation_14reconciliation_record_batch","*_mk_fn7"]'
 for words in '' '--kind chain' '--image x' '--kind other --image x' '--controls --kind chain --image x' '--result --selector --controls'; do
     status=0
     sh "$host" $words >"$dir/out" 2>"$dir/said" || status=$?

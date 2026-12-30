@@ -57,6 +57,8 @@ rank() {
 }
 level=$(rank "$stage") || invalid
 if (( controls )); then
+    # The controls always read the retained seeds.
+    independent=0
     [[ $stage != projection && $stage != lifetime ]] ||
         invalid '--controls requires --stage capture, seed, boundary, refill, push or bridge'
 else

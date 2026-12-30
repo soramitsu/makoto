@@ -97,7 +97,8 @@ test -f "$image" && test ! -L "$image" || stop 'grouped image'
 head -c 1048577 <"$image" >"$dir/image" || stop 'grouped image'
 test "$(wc -c <"$dir/image")" -le 1048576 || stop 'grouped image'
 images=${MACHO_IMAGE:-$(tool image)}
-printf '%s\n' '["_makoto_23niue_fee_reconciliation_14reconciliation_record_batch","_mk_fn7"]' >"$dir/names"
+# Each name is a suffix that one symbol of the image must have.
+printf '%s\n' '["*_makoto_23niue_fee_reconciliation_14reconciliation_record_batch","*_mk_fn7"]' >"$dir/names"
 "$images" code "$dir/image" "$dir/names" >"$dir/selected"
 "$scalar" bodies "$kind" "$dir/selected" >"$dir/bodies"
 read -r start base <"$dir/bodies"

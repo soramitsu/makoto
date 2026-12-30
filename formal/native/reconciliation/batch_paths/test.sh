@@ -42,20 +42,33 @@ refuse() {
 for name in adaptive valid payment; do
     gzip -dc "$here/fixtures/$name.bin.gz" >"$dir/$name"
     same "$(jq -r ".bodies.$name.sha256" "$cases")" "$(digest <"$dir/$name")" "$name body"
-    same "$(jq -r ".bodies.$name.graphs" "$cases")" "$("$BATCH_PATHS" formulas "$dir/$name" | digest)" "$name graphs"
+    # One count reaches the threshold on every path. Its line has no graph.
+    "$BATCH_PATHS" formulas "$dir/$name" >"$dir/graphs"
+    same 'selector 0' "$(grep '^selector ' "$dir/graphs" | sort -u)" "$name count"
+    same "$(jq -r ".bodies.$name.graphs" "$cases")" "$(grep -v '^selector ' "$dir/graphs" | digest)" "$name graphs"
     same "$(jq -r ".bodies.$name.edits" "$cases")" "$("$BATCH_PATHS" edits "$dir/$name" | digest)" "$name controls"
 done
 same "$(jq -r .row "$cases")" "$("$BATCH_PATHS" row | digest)" 'row model'
 cmp "$here/../symbolic_circuit/trace.json" <("$BATCH_PATHS" operators; echo)
 
 # A changed word gives the graphs or the refusal that the case records.
+# Like the host, check each count before the graphs that assume it.
+summed() {
+    local line
+    : >"$dir/error"
+    while read -r line; do
+        "$BATCH_PATHS" circuit "$dir/changed" all "${line#selector }" >"$dir/count" || return 1
+        "$SYMBOLIC_CIRCUIT" selector base "$dir/count" >/dev/null 2>"$dir/error" || return 1
+    done < <(grep '^selector ' "$dir/graphs" | sort -u)
+}
 count=0
 while IFS=$'\t' read -r name pc word graphs refusal; do
     "$BATCH_PATHS" replace "$dir/$name" "$pc" "$word" >"$dir/changed"
     if cmp -s "$dir/$name" "$dir/changed"; then echo "case $count has no change" >&2; exit 1; fi
     "$BATCH_PATHS" formulas "$dir/changed" >"$dir/graphs"
-    if [[ $graphs == - ]]; then same "refused $refusal" "$(tail -n 1 "$dir/graphs")" "case $count"
-    else same "$graphs" "$(digest <"$dir/graphs")" "case $count"
+    if ! summed; then same "$refusal" "$(cat "$dir/error")" "case $count"
+    elif [[ $graphs == - ]]; then same "refused $refusal" "$(tail -n 1 "$dir/graphs")" "case $count"
+    else same "$graphs" "$(grep -v '^selector ' "$dir/graphs" | digest)" "case $count"
     fi
     count=$((count+1))
 done < <(jq -r '.changes[]|[.body,.pc,.word,.graphs//"-",.refusal//"-"]|@tsv' "$cases")
@@ -67,6 +80,13 @@ jq -c '[.sample.layout,.sample.edits]' "$cases" >"$dir/layout"
 bash "$host" --sample-graph "$dir/payment" "$dir/layout" --mutations >"$dir/sample"
 same "$(jq -r .sample.graph "$cases")" "$(jq -cj '.[0]' "$dir/sample" | digest)" selector
 same "$(jq -c .sample.refusals "$cases")" "$(jq -c '.[1]' "$dir/sample")" 'selector refusals'
+# A request has a layout of four places and edits of three fields.
+for change in '.+[0]' '.[0]|=.+[0]' '.[0]|=.[:3]' '.[1][0]|=.+[0]' '.[1][0]|=.[:2]'; do
+    jq -c "$change" "$dir/layout" >"$dir/request"
+    status=0
+    bash "$host" --sample-graph "$dir/payment" "$dir/request" --mutations >"$dir/out" 2>"$dir/error" || status=$?
+    [[ $status == 1 && ! -s $dir/out && -s $dir/error ]] || { echo "request $change has status $status" >&2; exit 1; }
+done
 same '{"gate_assignments":64,"word_pairs":256,"word_outputs":20,"selector_changes":4,"wsp_masks":31}' \
     "$(bash "$host" --circuit-controls)" 'circuit controls'
 
@@ -116,6 +136,54 @@ for code in 2 7; do
     [[ $status == "$code" && ! -s $dir/out ]] || { echo "row archive status $status for $code" >&2; exit 1; }
 done
 
+# The certificate of a path holds for any sampled count, so the evidence
+# cannot show a wrong selector. This private host pins the edited body too.
+# Stand-ins accept every certificate, and only the count can refuse it.
+linked=$dir/linked-host
+mkdir "$linked" "$linked/timed_closure"
+"$BATCH_PATHS" edit "$dir/payment" 174 65536 >"$dir/pair"
+printf '{"bodies":{"payment":"%s","pair":"%s"}}' "$(digest <"$dir/payment")" "$(digest <"$dir/pair")" \
+    >"$linked/timed_closure/caller-links.json"
+pin=$(digest <"$linked/timed_closure/caller-links.json")
+former=$(digest <"$here/../timed_closure/caller-links.json")
+sed "s/$former/$pin/" "$host" >"$linked/batch_paths.sh"
+[[ $(grep -c "$pin" "$linked/batch_paths.sh") == 1 ]]
+cp "$here/../reservation_host.sh" "$linked/"
+printf '#!/bin/sh\ncat "$2"\n' >"$linked/batch_image.sh"
+printf '#!/bin/sh\necho %s\n' "'[\"cnf\",\"lrat\"]'" >"$linked/path_evidence.sh"
+cat >"$dir/forms" <<'S'
+#!/bin/sh
+if [ "$1" = path ]; then cat "$2"; else echo '{"certificates":[]}'; fi
+S
+# The reader itself, with a chosen fault.
+cat >"$dir/reader" <<'S'
+#!/bin/sh
+if [ "$1" = report ] && [ "$FAULT" = report ]; then "$READER" "$@" | sed 's/"unsat":90/"unsat":91/'; exit; fi
+"$READER" "$@" || exit 1
+if [ "$1" = formulas ]; then
+    echo formulas >>"$CALLS"
+    if [ "$(($(wc -l <"$CALLS")))" = "$FAULT" ]; then echo; fi
+fi
+S
+chmod +x "$dir/forms" "$dir/reader"
+linked() {
+    local fault=$1 body=$2
+    shift 2
+    rm -f "$dir/calls"
+    READER=$BATCH_PATHS CALLS=$dir/calls FAULT=$fault BATCH_PATHS=$dir/reader PATH_FORMULAS=$dir/forms \
+        PATH_CONTROLS=true MAKOTO_RUP_CHECK=true PATH_ENTER=true MAKOTO_STREAM_RUP=true \
+        bash "$linked/batch_paths.sh" --image "$body" --replay "$dir/evidence" "$@"
+}
+linked none "$dir/payment" >"$dir/out"
+same '{"certificates":[]}' "$(jq -c . "$dir/out")" 'linked body'
+same 1 "$(($(wc -l <"$dir/calls")))" 'formula extractions'
+refuse 'different vector count' linked none "$dir/pair"
+# The controls extract the formulas five more times.
+linked none "$dir/payment" --mutations >"$dir/out"
+same '{"certificates":[],"rejected":["cnf","lrat"]}' "$(jq -c . "$dir/out")" 'linked controls'
+same 6 "$(($(wc -l <"$dir/calls")))" 'formula extractions'
+for n in 2 6; do refuse 'different regenerated formula' linked "$n" "$dir/payment" --mutations; done
+
 # A solver that repeats a fixed verdict for one question.
 cat >"$dir/solver" <<'S'
 #!/bin/sh
@@ -142,6 +210,9 @@ chmod +x "$dir/solver"
 prove() { ANSWER=$1 Z3=$dir/solver bash "$host" --observations "$dir/payment"; }
 prove unsat >"$dir/report"
 same "$(jq -c .report "$cases")" "$(jq -c .batch "$dir/report")" report
+same 90 "$(jq .batch.unsat "$dir/report")" queries
+recount() { READER=$BATCH_PATHS FAULT=report BATCH_PATHS=$dir/reader prove unsat; }
+refuse 'different query count' recount
 refuse "$(jq -r .texts.sat "$cases")" prove sat
 refuse "$(jq -r .texts.unknown "$cases")" prove unknown
 refuse 'unexpected solver answer: (error "line 9")' prove '(error "line 9")'

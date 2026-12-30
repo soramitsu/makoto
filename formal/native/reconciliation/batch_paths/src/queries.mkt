@@ -165,11 +165,15 @@ fn question(t: &mut Terms, m: &Model, goal: usize, timeout: u64) -> Option<()> u
     Some(())
 }
 
-fn numbered(prefix: &[u8], n: usize) -> Option<()> uses alloc,io {
+fn labeled(prefix: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
     let mut out = writer();
     put(&mut out,&prefix);
     number(&mut out,n as u64);
-    let text = finish(out)?;
+    finish(out)
+}
+
+fn numbered(prefix: &[u8], n: usize) -> Option<()> uses alloc,io {
+    let text = labeled(&prefix,n)?;
     line(&text);
     Some(())
 }
@@ -222,6 +226,7 @@ pub fn script(raw: &[u8], timeout: u64, only: i64) -> Option<()> {
                 numbered(b"selector ",index)?;
             }
             if s.reason.len() > 0 { return refused(&s,&raw); }
+            if s.floor < 0i64 -% at.frame { line(b"refused stack bound"); return Some(()); }
             let end = s.at;
             let name = label(&w,end)?;
             let list = goals(&mut t,&m,&mut s,at,start)?;
@@ -288,11 +293,14 @@ fn stopped(s: &Machine, raw: &[u8]) -> Option<()> uses alloc,io {
     Some(())
 }
 
+// The formula of a path holds for any sampled count. A line before it
+// names the count, whose sum the caller must check on its own.
 pub fn formulas(raw: &[u8]) -> Option<()> {
     let at = known(&raw)?;
     let mut t = terms();
     let m = model(&mut t)?;
     let mut w = walk(raw.len()/4)?;
+    let mut counts: Vec<usize> = vec_new();
     for h in 0usize..4 {
         let start = cut(at,h);
         restart(&mut w,start);
@@ -303,6 +311,12 @@ pub fn formulas(raw: &[u8]) -> Option<()> {
         {
             left = left-1;
             let mut s = follow(&mut t,&m,&mut w,&raw)?;
+            if s.sample != NONE {
+                let index = position(&mut counts,s.sample)?;
+                let named = labeled(b"selector ",index)?;
+                print_bytes(&named);
+                println();
+            }
             if s.reason.len() > 0 { return stopped(&s,&raw); }
             let text = formula(&mut t,&m,&mut s,at,start)?;
             if s.reason.len() > 0 { return stopped(&s,&raw); }

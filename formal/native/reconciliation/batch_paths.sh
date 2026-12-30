@@ -132,6 +132,11 @@ digest() {
     fi
 }
 circuit() { native SYMBOLIC_CIRCUIT symbolic_circuit || return 1; ask "$SYMBOLIC_CIRCUIT" "$1" base "$2"; }
+# Check that one count of the paths is the sum of the 256 comparisons.
+counted() {
+    ask "$paths" circuit "$1" "$2" "$3" >"$work/count" || return 1
+    circuit selector "$work/count" >/dev/null || return 1
+}
 certificate() {
     sh "$here/path_evidence.sh" --timeout 120 --problem "$1" "${@:2}"
 }
@@ -146,8 +151,7 @@ answers() {
             'selector '*)
                 line=${line#selector }
                 if [[ $checked != *" $line "* ]]; then
-                    ask "$paths" circuit "$body" "$only" "$line" >"$work/count" || return 1
-                    circuit selector "$work/count" >/dev/null || return 1
+                    counted "$body" "$only" "$line" || return 1
                     checked="$checked$line "
                 fi ;;
             'query '*)
@@ -223,15 +227,34 @@ certificate_readers() {
         export MAKOTO_STREAM_RUP=$work/rup
     fi
 }
+# The controls need the same formula from five more extractions.
+regenerated() {
+    local n
+    for n in 1 2 3 4 5; do
+        ask "$paths" formulas "$1" >"$work/paths/again" || return 1
+        cmp -s "$work/formulas" "$work/paths/again" || { say 'different regenerated formula'; return 1; }
+        ask "$PATH_FORMULAS" path "$work/paths/graph" >"$work/paths/again.cnf" || return 1
+        cmp -s "$work/paths/problem.cnf" "$work/paths/again.cnf" ||
+            { say 'different regenerated formula'; return 1; }
+    done
+}
 # Replay or produce the certificate of every path without splitting it.
+# The formulas hold for any count, so its sum has a check of its own.
 lrat_audit() {
-    local body=$1 folder=$2 start number end graph name records='' rejected='' item seen names=()
+    local body=$1 folder=$2 start number end graph name records='' rejected='' item seen names=() checked=' '
     mkdir -p "$work/paths" || return 1
     ask "$paths" formulas "$body" >"$work/formulas" || return 1
     while read -r start number end graph <&3; do
         if [[ $start == refused ]]; then
             printf '%s\n' "$number $end $graph" | sed 's/ *$//' >&2
             return 1
+        fi
+        if [[ $start == selector ]]; then
+            if [[ $checked != *" $number "* ]]; then
+                counted "$body" all "$number" || return 1
+                checked="$checked$number "
+            fi
+            continue
         fi
         printf '%s' "$graph" >"$work/paths/graph" || return 1
         name=$start-$number-$end
@@ -246,6 +269,7 @@ lrat_audit() {
         records="$records,[$start,$number,$end,${item#[}"
         names+=("$name")
         if [[ $changes && $start == 0 && $number == 0 ]]; then
+            regenerated "$body" || return 1
             certificate "$work/paths/problem.cnf" --replay "$folder/$name" --mutations >"$work/paths/rejected" || return 1
             rejected=$(cat "$work/paths/rejected") || return 1
         fi
@@ -328,7 +352,9 @@ sampled() {
     ask "$paths" sample "$1" "$work/layout"
 }
 sample_graph() {
-    local body=$1 n total pc word outcomes='' text
+    local body=$1 n total fields pc word outcomes='' text
+    total=$("$paths" size "$2")
+    [[ $total == 2 ]] || die 'invalid sample request'
     "$paths" field "$2" 0 >"$work/layout"
     "$paths" field "$2" 1 >"$work/edits"
     sampled "$body" >"$work/shared"
@@ -336,6 +362,8 @@ sample_graph() {
         total=$("$paths" size "$work/edits")
         for ((n=0;n<total;n++)); do
             "$paths" field "$work/edits" "$n" >"$work/edit"
+            fields=$("$paths" size "$work/edit")
+            [[ $fields == 3 ]] || die 'invalid sample request'
             pc=$("$paths" field "$work/edit" 1)
             word=$("$paths" field "$work/edit" 2)
             "$paths" replace "$body" "$pc" "$word" >"$work/changed"
@@ -352,13 +380,18 @@ sample_graph() {
 }
 
 observations() {
-    local body=$1 version part
+    local body=$1 version part proved reported
     if [[ $lrat ]]; then certificate_readers; fi
     timeout=0
     if [[ ${#seconds} -lt 9 && $seconds != -* ]]; then timeout=$((10#$seconds*1000)); fi
     prove "$body" all >"$work/proved" || exit 1
     version=$("$z3" -version | awk '{ print $3 }')
     part=$("$paths" report "$body" "$version")
+    # The report counts the queries again. Z3 must have refuted as many.
+    printf '%s' "$part" >"$work/batch"
+    proved=$(cat "$work/proved")
+    reported=$("$paths" field "$work/batch" unsat)
+    [[ $proved == "$reported" ]] || die 'different query count'
     printf '{"batch":%s' "$part" >"$work/observed"
     if [[ $changes ]]; then
         instruction_controls "$body" >"$work/instruction-controls" || exit 1

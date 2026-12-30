@@ -110,12 +110,15 @@ function_bytes() {
     "$image" text "$work/image" "$work/span" >"$2" || return 1
     echo "$entry"
 }
+# The body of frame comes from the text of the image. Compare it with the
+# instructions that the function lookup returns.
 grouped() {
-    local entry target
+    local entry data target held
     select_code "$batch" _mk_fn7 || return 1
-    entry=$(function_bytes 1 "$work/linked") || return 1
+    read -r entry data < <(sed -n 1p "$work/functions") || return 1
+    held=$(od -An -v -tx1 <"$1" | tr -d ' \n') || return 1
+    [[ $data && $held == "$data" ]] || { echo 'different grouped fallback' >&2; return 1; }
     target=$(function_bytes 2 "$work/scalar") || return 1
-    cmp -s "$work/linked" "$1" || { echo 'different grouped fallback' >&2; return 1; }
     "$closure" grouped-frame "$1" "$work/scalar" "$entry" "$target"
 }
 frame() {

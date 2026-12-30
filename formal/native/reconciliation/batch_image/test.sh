@@ -104,5 +104,22 @@ for bad in "" "body" "other $tmp/original" "relink $tmp/original" "frame $tmp/or
     bash "$host" $bad >"$tmp/out" 2>"$tmp/reason" || status=$?
     [[ $status == 2 && ! -s $tmp/out ]] || { echo "accepted command $bad" >&2; exit 1; }
 done
+# A grouped batch has no frame of its own. The two extractions of its body
+# must agree, even if the reader returns other bytes for the text.
+cat >"$tmp/closure" <<'S'
+#!/bin/sh
+case $1 in frame) echo 0 ;; grouped-frame) echo 1088 ;; *) exec "$CLOSURE" "$@" ;; esac
+S
+cat >"$tmp/reader" <<'S'
+#!/bin/sh
+"$READER" "$@" || exit 1
+if [ "$1" = text ] && [ "$LONGER" = yes ]; then printf '\0\0\0\0'; fi
+S
+chmod +x "$tmp/closure" "$tmp/reader"
+export CLOSURE=$TIMED_CLOSURE READER=$MACHO_IMAGE LONGER=no
+TIMED_CLOSURE=$tmp/closure MACHO_IMAGE=$tmp/reader
+[[ $(bash "$host" frame "$tmp/original") == 1088 ]]
+LONGER=yes
+refuse 'different grouped fallback' frame "$tmp/original"
 echo "$count linked images: every body, frame, adapter, closure and relink matches"
 finished=yes

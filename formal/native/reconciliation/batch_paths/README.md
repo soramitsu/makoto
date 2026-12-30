@@ -12,7 +12,7 @@ bash formal/native/reconciliation/batch_paths.sh --circuit-controls
 
 - `--mutations` changes 19 or 20 instruction words after extraction. Each of the first 14 or 15 must give a counterexample to its own cut. The other five must be refused for the stated reason.
 - An answer other than `unsat` stops the proof. So do a missing answer, an error message and a count that differs from the number of questions.
-- The selector may leave any count in X8 for the scalar proof. First [`symbolic_circuit`](../symbolic_circuit) checks that the linked instructions sum the 256 comparisons of neighbors.
+- The selector may leave any count in X8 for the scalar proof. First [`symbolic_circuit`](../symbolic_circuit) checks that the linked instructions sum the 256 comparisons of neighbors. The questions and the certificates hold for any count, so they cannot show a wrong selector. Every route, also `--image` with archived certificates, makes this check itself.
 
 Set `MAKOTO_DRIVER` to the [self-hosted driver](../../selfhost.sh) and `KAMOTSU` to a compiler from this checkout. `Z3` names the solver.
 
@@ -20,4 +20,4 @@ Set `MAKOTO_DRIVER` to the [self-hosted driver](../../selfhost.sh) and `KAMOTSU`
 bash formal/native/reconciliation/batch_paths/test.sh
 ```
 
-The test runs without an archive. Its three bodies were written by hand for the three layouts. They are not the measured batches, whose certificates are in the machine archives. `cases.json` has the digests and refusals that the Python engine gave for these bodies and for 56 changed copies. Copies that made the engine fail with an error of Python or Z3 are not in it, because this port refuses them with its own text. A small stand-in for the solver checks how the host reads each kind of answer. If Z3 is present, the test also proves the 90 questions of one body and its 19 changes.
+The test runs without an archive. Its three bodies were written by hand for the three layouts. They are not the measured batches, whose certificates are in the machine archives. `cases.json` has the digests and refusals that the Python engine gave for these bodies and for 68 changed copies. The engine ran with every check in place. Copies that made it fail with an error of Python or Z3 are not in it, because this port refuses them with its own text. A small stand-in for the solver checks how the host reads each kind of answer. If Z3 is present, the test also proves the 90 questions of one body and its 19 changes.
