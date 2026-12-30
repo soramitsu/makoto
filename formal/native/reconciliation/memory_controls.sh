@@ -2,6 +2,8 @@
 # Makoto selects the live cases, edits both source languages and checks
 # every result. The independent symbolic executor sees the requested inputs.
 set -eu
+# bash clears set -e in command substitutions unless it runs in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() { echo 'usage: memory_controls.sh --guards --archive DIR --sail FILE --snapshot FILE'; }
 for arg do

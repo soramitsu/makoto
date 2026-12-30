@@ -3,6 +3,8 @@
 # messages of the retired Python driver for one synthetic decoder and one
 # synthetic routine. Needs jq.
 set -eu
+# bash clears set -e in command substitutions unless it runs in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 # sh can end with status 0 at an unset variable. Only a complete run

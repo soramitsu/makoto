@@ -3,6 +3,8 @@
 # of memory_calls.sh or memory_controls.sh leaves its options and plans in
 # DIR, and the results go to the same directory.
 set -eu
+# bash clears set -e in command substitutions unless it runs in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 invalid() { echo "$1" >&2; exit 1; }
 [ "$#" = 2 ] || invalid 'expected observation mode and directory'

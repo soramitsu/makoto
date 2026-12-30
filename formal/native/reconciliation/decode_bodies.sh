@@ -4,6 +4,8 @@
 # normal effect traces of the 35 reached execution routines as well. The
 # symbolic audit is separate from the kernel replay.
 set -eu
+# bash clears set -e in command substitutions unless it runs in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 usage() {
     echo 'usage: decode_bodies.sh --bundle FILE --bodies FILE --effects FILE'

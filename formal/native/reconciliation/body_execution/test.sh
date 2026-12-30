@@ -3,6 +3,8 @@
 # answers of the retired Python evaluator. Needs jq and Z3 5.5.0, which
 # also gave those answers.
 set -eu
+# bash clears set -e in command substitutions unless it runs in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 # sh can end with status 0 at an unset variable. Only a complete run

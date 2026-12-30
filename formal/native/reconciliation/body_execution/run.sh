@@ -3,6 +3,8 @@
 # the result. The program writes the result to a file because its standard
 # output carries the queries.
 set -eu
+# bash clears set -e in command substitutions unless it runs in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
     echo "usage: run.sh EXECUTABLE MODE JOBS [ROUTINES]" >&2
     exit 2
