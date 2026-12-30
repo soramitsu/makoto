@@ -1,0 +1,196 @@
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+
+/// Shared Z3 terms. Equal operators, arguments and parameters have one
+/// number, as in Z3's own table. Width 0 is the Bool sort. Arguments
+/// always have smaller numbers than the term that contains them.
+pub struct Terms {
+    rows: Vec<[usize;4]>,
+    lows: Vec<usize>,
+    highs: Vec<usize>,
+    links: Vec<usize>,
+    slots: Vec<usize>,
+    names: Pool,
+    variables: Vec<usize>,
+    marks: Vec<usize>,
+    images: Vec<usize>,
+    epoch: usize,
+    unnamed: usize,
+}
+
+/// The empty table for specification examples in other modules.
+pub spec fn blank() -> Terms {
+    Terms { rows:[], lows:[], highs:[], links:[], slots:[], names:empty_pool(), variables:[], marks:[], images:[], epoch:0, unnamed:0 }
+}
+
+pub spec fn counted() -> Terms {
+    Terms { rows:[], lows:[], highs:[], links:[], slots:[], names:empty_pool(), variables:[], marks:[], images:[], epoch:1, unnamed:0 }
+}
+
+pub fn terms() -> Terms uses alloc
+    ensures result.rows.len() == 0 && result.epoch == 0;
+example terms() admits blank();
+example terms() forbids counted();
+
+/// The number of distinct terms built so far.
+pub fn size(t: &Terms) -> usize
+    ensures result == t.rows.len();
+example size(blank()) admits 0;
+example size(blank()) forbids 1;
+
+/// A bit-vector literal modulo 2^width. Width 0 gives a truth value.
+pub fn literal(t: &mut Terms, value: u64, width: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.rows.len() && width <= 65536, None => true, };
+example literal(blank() => blank(),0,65537) admits None;
+example literal(blank() => blank(),0,65537) forbids Some(0);
+
+/// As literal, for the value high * 2^64 + low.
+pub fn wide_literal(t: &mut Terms, low: u64, high: u64, width: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.rows.len() && width <= 65536, None => true, };
+example wide_literal(blank() => blank(),0,0,65537) admits None;
+example wide_literal(blank() => blank(),0,0,65537) forbids Some(0);
+
+/// A free constant. Z3 permits one name with several sorts. SMT-LIB text
+/// does not, so later widths are printed as NAME!WIDTH.
+pub fn variable(t: &mut Terms, name: &[u8], width: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.rows.len() && name.len() > 0, None => true, };
+example variable(blank() => blank(),b"",64) admits None;
+example variable(blank() => blank(),b"",64) forbids Some(0);
+
+/// The constant with this name, if it has been declared.
+pub fn named(t: &Terms, name: &[u8]) -> Option<usize>
+    ensures match result { Some(i) => i < t.rows.len() && name.len() > 0, None => true, };
+example named(blank(),b"") admits None;
+example named(blank(),b"") forbids Some(0);
+
+/// A constant that differs from all others, named PREFIX!N like the
+/// results of z3.FreshConst.
+pub fn fresh(t: &mut Terms, prefix: &[u8], width: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.rows.len() && prefix.len() > 0, None => true, };
+example fresh(blank() => blank(),b"",64) admits None;
+example fresh(blank() => blank(),b"",64) forbids Some(0);
+
+/// Apply an operator by its Z3 name after checking the argument sorts.
+/// Nothing is simplified. The parameters are the bounds of extract, or
+/// the count of zero_extend, sign_extend and repeat.
+pub fn apply(t: &mut Terms, name: &[u8], args: &[usize], high: usize, low: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.rows.len() && args.len() > 0, None => true, };
+example apply(blank() => blank(),b"and",[],0,0) admits None;
+example apply(blank() => blank(),b"and",[],0,0) forbids Some(0);
+
+pub fn unary(t: &mut Terms, name: &[u8], a: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.rows.len() && a < t.rows.len(), None => true, };
+example unary(blank() => blank(),b"bvnot",0) admits None;
+example unary(blank() => blank(),b"bvnot",0) forbids Some(0);
+
+pub fn pair(t: &mut Terms, name: &[u8], a: usize, b: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.rows.len() && a < t.rows.len() && b < t.rows.len(), None => true, };
+example pair(blank() => blank(),b"bvadd",0,0) admits None;
+example pair(blank() => blank(),b"bvadd",0,0) forbids Some(0);
+
+pub fn choose(t: &mut Terms, guard: usize, yes: usize, no: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.rows.len() && guard < t.rows.len(), None => true, };
+example choose(blank() => blank(),0,0,0) admits None;
+example choose(blank() => blank(),0,0,0) forbids Some(0);
+
+/// Bits high down to low of a, inclusive.
+pub fn extract(t: &mut Terms, high: usize, low: usize, a: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.rows.len() && a < t.rows.len(), None => true, };
+example extract(blank() => blank(),0,0,0) admits None;
+example extract(blank() => blank(),0,0,0) forbids Some(0);
+
+/// Zero-extend or truncate to a width. The term itself if it fits.
+pub fn resize(t: &mut Terms, a: usize, width: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example resize(blank() => blank(),0,64) admits None;
+example resize(blank() => blank(),0,64) forbids Some(0);
+
+pub fn width(t: &Terms, a: usize) -> Option<usize>
+    ensures match result { Some(_) => a < t.rows.len(), None => true, };
+example width(blank(),0) admits None;
+example width(blank(),0) forbids Some(0);
+
+/// Whether a is an application of the named operator, or a "literal" or "input".
+pub fn is(t: &Terms, a: usize, name: &[u8]) -> bool
+    ensures result ==> a < t.rows.len();
+example is(blank(),0,b"ite") admits false;
+example is(blank(),0,b"ite") forbids true;
+
+/// Argument k of a term.
+pub fn argument(t: &Terms, a: usize, k: usize) -> Option<usize>
+    ensures match result { Some(_) => a < t.rows.len(), None => true, };
+example argument(blank(),0,0) admits None;
+example argument(blank(),0,0) forbids Some(0);
+
+/// The number of arguments, or 0 for constants and unknown terms.
+pub fn arity(t: &Terms, a: usize) -> usize
+    ensures a >= t.rows.len() ==> result == 0;
+example arity(blank(),0) admits 0;
+example arity(blank(),0) forbids 1;
+
+/// A parameter of extract (0 high, 1 low), an extension or repeat (0).
+pub fn parameter(t: &Terms, a: usize, k: usize) -> Option<usize>
+    ensures match result { Some(_) => a < t.rows.len(), None => true, };
+example parameter(blank(),0,0) admits None;
+example parameter(blank(),0,0) forbids Some(0);
+
+/// The low and high word of a literal. Truth values are 0 and 1.
+pub fn constant(t: &Terms, a: usize) -> Option<[u64;2]>
+    ensures match result { Some(_) => a < t.rows.len(), None => true, };
+example constant(blank(),0) admits None;
+example constant(blank(),0) forbids Some([0,0]);
+
+/// The name of a free constant.
+pub fn name(t: &Terms, a: usize) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => a < t.rows.len(), None => true, };
+example name(blank(),0) admits None;
+example name(blank(),0) forbids Some([]);
+
+/// Every term below the roots once, arguments first and from left to
+/// right. This is the numbering of a recursive visit in that order.
+pub fn cone(t: &mut Terms, roots: &[usize]) -> Option<Vec<usize>> uses alloc
+    ensures match result { Some(ids) => roots.len() > 0 || ids.len() == 0, None => true, };
+example cone(blank() => counted(),[]) admits Some([]);
+example cone(blank() => counted(),[]) forbids Some([0]);
+
+/// As cone, but omit each term whose entry in seen is 1, along with
+/// everything that only it needs.
+pub fn unseen(t: &mut Terms, roots: &[usize], seen: &[usize]) -> Option<Vec<usize>> uses alloc
+    ensures match result { Some(ids) => roots.len() > 0 || ids.len() == 0, None => true, };
+example unseen(blank() => counted(),[],[1]) admits Some([]);
+example unseen(blank() => counted(),[],[1]) forbids Some([0]);
+
+/// Replace free constants at once, without simplification.
+pub fn substitute(t: &mut Terms, a: usize, from: &[usize], to: &[usize]) -> Option<usize> uses alloc
+    ensures match result { Some(_) => from.len() == to.len(), None => true, };
+example substitute(blank() => blank(),0,[0],[]) admits None;
+example substitute(blank() => blank(),0,[0],[]) forbids Some(0);
+
+/// Evaluate a term of at most 128 bits with values for its constants.
+/// The result is the low and the high word.
+/// None if a constant has no value or an operator is not supported.
+pub fn evaluate(t: &mut Terms, a: usize, variables: &[usize], values: &[u128]) -> Option<[u64;2]> uses alloc
+    ensures match result { Some(_) => variables.len() == values.len(), None => true, };
+example evaluate(blank() => blank(),0,[0],[]) admits None;
+example evaluate(blank() => blank(),0,[0],[]) forbids Some([0,0]);
+
+/// The SMT-LIB reference of a term: a literal, the name of a constant or
+/// the symbol $N of an earlier definition.
+pub fn reference(t: &Terms, a: usize) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => a < t.rows.len(), None => true, };
+example reference(blank(),0) admits None;
+example reference(blank(),0) forbids Some([]);
+
+/// The SMT-LIB declaration or definition of one term, empty for literals.
+pub fn definition(t: &Terms, a: usize) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => a < t.rows.len(), None => true, };
+example definition(blank(),0) admits None;
+example definition(blank(),0) forbids Some([]);
+
+/// The operator graph of formula_graph in adaptive_proof.py, as one
+/// compact JSON array. bounds holds the exclusive end of each group in
+/// roots. symbolic_circuit and path_formulas read this format.
+pub fn graph(t: &mut Terms, roots: &[usize], bounds: &[usize]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(bytes) => bytes.len() > 0, None => true, };
+example graph(blank() => blank(),[],[1]) admits None;
+example graph(blank() => blank(),[],[1]) forbids Some([]);
