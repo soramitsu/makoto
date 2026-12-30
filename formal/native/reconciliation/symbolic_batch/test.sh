@@ -5,6 +5,7 @@
 # the same words. TOOLS holds the built symbolic_batch, path_schedule and
 # symbolic_circuit. Z3 names the solver.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 z3=${Z3:-z3}
 dir=$(mktemp -d "${TMPDIR:-/tmp}/symbolic-batch.XXXXXXXX")

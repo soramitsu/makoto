@@ -2,6 +2,7 @@
 # usage: test.sh [EXECUTABLE]
 # Decode the fixture words and compare each row with Capstone's operands.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 finished=

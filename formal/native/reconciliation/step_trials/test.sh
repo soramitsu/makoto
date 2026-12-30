@@ -5,6 +5,7 @@
 # is the Unicorn package directory with include and lib. With it, all
 # cases are executed again.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d "${TMPDIR:-/tmp}/step-trials.XXXXXXXX")
 finished=

@@ -4,6 +4,7 @@
 # image, and compare every observation with the Python analysis. The image
 # has the original words at all sites outside the batch.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 if [ "$#" -lt 1 ]; then
     echo 'usage: test.sh Z3 [EXECUTABLE]' >&2
@@ -15,6 +16,7 @@ finished=
 trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 bin=${2:-$tmp/runtime_observer}
+case $bin in /*) ;; *) bin=$PWD/$bin ;; esac
 if [ "$#" = 1 ]; then
     sh "$here/../../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin" >&2
 fi

@@ -3,6 +3,7 @@
 # Read 89 expressions and compare their graphs, values and simplified
 # forms with those of z3py. Then change the solver's answers.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 if [ "$#" -lt 1 ]; then
     echo 'usage: test.sh Z3 [EXECUTABLE]' >&2
