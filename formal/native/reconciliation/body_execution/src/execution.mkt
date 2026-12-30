@@ -1,0 +1,1508 @@
+use solver::simple;
+use std::byte_fields::contains_word;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::integer::floor_divmod;
+use std::integer_literal::unsigned;
+use std::json_pool::get;
+use std::json_pool::length;
+use std::json_pool::scalar_texts;
+use std::json_pool::size;
+use std::sail_syntax::reader;
+use std::sail_syntax::definition;
+use std::sail_syntax::flatten;
+use terms::apply;
+use terms::arithmetic;
+use terms::bits;
+use terms::child;
+use terms::choose;
+use terms::couple;
+use terms::halt;
+use terms::invert;
+use terms::literal;
+use terms::natural;
+use terms::negation;
+use terms::nothing;
+use terms::power;
+use terms::refuse;
+use terms::relation;
+use terms::same;
+use terms::slice;
+use terms::sort;
+use terms::string;
+use terms::symbolic;
+use terms::token;
+use terms::truth;
+use terms::update;
+use terms::value;
+use terms::variable;
+use terms::whole;
+use terms::width;
+
+// A missing name in the environment.
+const ABSENT: usize = 0;
+
+fn ends_with(text: &[u8], end: &[u8]) -> bool {
+    if text.len() < end.len() { return false; }
+    equal(&text[text.len()-end.len()..text.len()],&end)
+}
+
+fn before(text: &[u8], count: usize) -> Option<Vec<u8>> uses alloc {
+    if count > text.len() { return None; }
+    copy(&text[0..text.len()-count])
+}
+
+fn stem(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let dot = find(&text,b".",0);
+    if dot > text.len() { return None; }
+    copy(&text[0..dot])
+}
+
+lemma pushed(xs: Seq<usize>, x: usize)
+    ensures xs.push(x).len() == xs.len()+1
+{}
+
+fn push(list: &mut Vec<usize>, id: usize) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => list.len() == old(list).len()+1, None => true, }
+{
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    proof { pushed(list@,id); }
+    vec_push(&mut list,id);
+    Some(())
+}
+
+fn extend(list: &mut Vec<usize>, items: &[usize]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => list.len() == old(list).len()+items.len(), None => true, }
+{
+    let start = list.len();
+    for i in 0usize..items.len()
+        invariant list.len() == start+i
+    {
+        push(&mut list,items[i])?;
+    }
+    Some(())
+}
+
+fn doubled(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    std::source_text::replace_all(&text,b"z",b"zz")
+}
+
+fn restored(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    std::source_text::replace_all(&text,b"zz",b"z")
+}
+
+pub fn symbol(key: &[u8]) -> Option<Vec<u8>> {
+    let inner = doubled(&key)?;
+    let out = concat(b"z",&inner)?;
+    if out.len() == 0 || out[0] != 122 { return None; }
+    Some(out)
+}
+
+fn numbered(prefix: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&prefix);
+    number(&mut out,n as u64);
+    finish(out)
+}
+
+// Parsed routines.
+fn tail(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if text.len() == 0 { return copy(b""); }
+    copy(&text[1..text.len()])
+}
+
+// The original reader fails on truncated text without a refusal.
+fn unread(t: &mut Terms, reason: &[u8]) -> Option<usize> uses alloc {
+    if equal(&reason,b"list index out of range") { return halt(&mut t,5); }
+    refuse(&mut t,&reason)
+}
+
+pub fn program(t: &mut Terms, text: &[u8], c: bool, routine: &[u8], enums: &[Vec<u8>])
+    -> Option<Code>
+{
+    let mut p = reader(&text,c);
+    let parsed = definition(&mut p);
+    let root = match parsed {
+        Some(id) => id,
+        None => { let stopped = unread(&mut t,&p.error); return None; },
+    };
+    let mut body = get(&p.terms,root,2)?;
+    if c {
+        let flat = flatten(&mut p,body);
+        body = match flat {
+            Some(id) => id,
+            None => { let stopped = unread(&mut t,&p.error); return None; },
+        };
+    }
+    let key = get(&p.terms,root,0)?;
+    let formals = get(&p.terms,root,1)?;
+    let count = length(&p.terms,formals)?;
+    let texts = scalar_texts(&p.terms)?;
+    let mut params: Vec<usize> = vec_new();
+    for i in 0usize..count {
+        let id = get(&p.terms,formals,i)?;
+        push(&mut params,id)?;
+    }
+    let mut names = pool();
+    for i in 0usize..enums.len() {
+        let at = intern(&mut names,&enums[i])?;
+        if at != i { return None; }
+    }
+    let mut goal = copy(&routine)?;
+    if c { goal = symbol(&routine)?; }
+    if key >= texts.len() { return None; }
+    if !equal(&texts[key],&goal) { let stopped = refuse(&mut t,b"wrong execution routine"); return None; }
+    let mut starts: Vec<usize> = vec_new();
+    let mut counts: Vec<usize> = vec_new();
+    let mut items: Vec<usize> = vec_new();
+    for id in 0usize..size(&p.terms) {
+        let at = items.len();
+        push(&mut starts,at)?;
+        match length(&p.terms,id) {
+            Some(n) => {
+                if n > 1073741824 { return None; }
+                push(&mut counts,n+1)?;
+                for i in 0usize..n {
+                    let item = get(&p.terms,id,i)?;
+                    push(&mut items,item)?;
+                }
+            },
+            None => { push(&mut counts,0)?; },
+        }
+    }
+    let own = copy(&routine)?;
+    let code = Code { c: c, name: own, params: params, body: body, starts: starts, counts: counts, items: items,
+                      texts: texts, enums: names };
+    Some(code)
+}
+
+fn text_at(q: &Code, id: usize) -> Option<Vec<u8>> uses alloc {
+    if id >= q.texts.len() { return None; }
+    copy(&q.texts[id])
+}
+
+fn tagged(q: &Code, id: usize, tag: &[u8]) -> bool {
+    match item(&q,id,0) {
+        Some(k) => k < q.texts.len() && equal(&q.texts[k],&tag),
+        None => false,
+    }
+}
+
+fn part(q: &Code, id: usize, i: usize) -> Option<usize> {
+    item(&q,id,i)
+}
+
+// The length of an array, and an entry. None for a scalar.
+fn rows(q: &Code, id: usize) -> Option<usize>
+    ensures match result { Some(_) => id < q.counts.len(), None => true, }
+{
+    if id >= q.counts.len() || q.counts[id] == 0 { return None; }
+    Some(q.counts[id]-1)
+}
+
+fn item(q: &Code, id: usize, i: usize) -> Option<usize> {
+    let n = rows(&q,id)?;
+    if i >= n || id >= q.starts.len() { return None; }
+    let start = q.starts[id];
+    if start >= q.items.len() || i >= q.items.len()-start { return None; }
+    Some(q.items[start+i])
+}
+
+// The environment of one side.
+fn slot(s: &Side, key: &[u8]) -> usize {
+    match locate(&s.names,&key) {
+        Some(i) => if i < s.values.len() { s.values[i] } else { ABSENT },
+        None => ABSENT,
+    }
+}
+
+fn define(s: &mut Side, key: &[u8], id: usize) -> Option<()> uses alloc {
+    if id == usize::MAX { return None; }
+    let i = intern(&mut s.names,&key)?;
+    if i > s.values.len() || s.values.len() != s.flags.len() { return None; }
+    if i == s.values.len() {
+        push(&mut s.values,ABSENT)?;
+        let room = vec_try_reserve(&mut s.flags,1);
+        if !room { return None; }
+        vec_push(&mut s.flags,0);
+    }
+    if i >= s.values.len() { return None; }
+    s.values[i] = id+1;
+    Some(())
+}
+
+fn flag(s: &mut Side, key: &[u8], on: bool) {
+    match locate(&s.names,&key) {
+        Some(i) => { if i < s.flags.len() { s.flags[i] = if on { 1 } else { 0 }; } },
+        None => {},
+    }
+}
+
+fn flagged(s: &Side, key: &[u8]) -> bool {
+    match locate(&s.names,&key) { Some(i) => i < s.flags.len() && s.flags[i] == 1, None => false, }
+}
+
+pub fn no_calls() -> Events {
+    Events { names: vec_new(), starts: vec_new(), args: vec_new() }
+}
+
+pub fn record(out: &mut Events, key: &[u8], args: &[usize]) -> Option<()> {
+    let at = out.args.len();
+    let before = out.names.len();
+    let own = copy(&key)?;
+    extend(&mut out.args,&args)?;
+    push(&mut out.starts,at)?;
+    let room = vec_try_reserve(&mut out.names,1);
+    if !room { return None; }
+    vec_push(&mut out.names,own);
+    let after = out.names.len();
+    if after == 0 || after-1 != before { return None; }
+    Some(())
+}
+
+pub fn recorded(events: &Events) -> usize {
+    events.names.len()
+}
+
+pub fn count(events: &Events, i: usize) -> usize {
+    if i >= events.starts.len() { return 0; }
+    let start = events.starts[i];
+    let mut stop = events.args.len();
+    if i+1 < events.starts.len() { stop = events.starts[i+1]; }
+    if start > stop || stop > events.args.len() { return 0; }
+    stop-start
+}
+
+pub fn argument(events: &Events, i: usize, j: usize) -> Option<usize> {
+    if j >= count(&events,i) || i >= events.starts.len() { return None; }
+    let start = events.starts[i];
+    if start >= events.args.len() || j >= events.args.len()-start { return None; }
+    Some(events.args[start+j])
+}
+
+fn event(s: &mut Side, key: &[u8], args: &[usize]) -> Option<()> uses alloc {
+    record(&mut s.events,&key,&args)
+}
+
+fn probe(s: &mut Side, key: &[u8], args: &[usize]) -> Option<()> uses alloc {
+    record(&mut s.probes,&key,&args)
+}
+
+pub fn side(label: &[u8], nofold: bool, decisions: &[u8]) -> Option<Side> {
+    let own = copy(&label)?;
+    let bits = copy(&decisions)?;
+    Some(Side { label: own, nofold: nofold, feature: false, have: false, enabled: false, fault: false,
+                       exception: false, names: pool(), values: vec_new(), flags: vec_new(),
+                       decisions: bits, guards: vec_new(), events: no_calls(), probes: no_calls(),
+                       checks: vec_new(), answers: vec_new(), trace: vec_new(), fuel: 10000, undefined: 0 })
+}
+
+fn plain(q: &Code, id: usize) -> Option<Vec<u8>> uses alloc {
+    let key = text_at(&q,id)?;
+    if !q.c { return Some(key); }
+    let rest = tail(&key)?;
+    restored(&rest)
+}
+
+// A name occurring twice keeps its last position, as in a dictionary.
+fn given(q: &Code, values: &[usize], key: &[u8]) -> Option<usize> uses alloc {
+    let mut out = usize::MAX;
+    for i in 0usize..q.params.len() {
+        if i >= values.len() { break; }
+        let own = plain(&q,q.params[i])?;
+        if equal(&own,&key) { out = values[i]; }
+    }
+    if out == usize::MAX { return None; }
+    Some(out)
+}
+
+fn unequal(t: &mut Terms, shorter: bool) -> Option<()>
+    uses alloc
+    ensures result == None
+{
+    let mut stopped: Option<usize> = None;
+    if shorter { stopped = refuse(&mut t,b"zip() argument 2 is shorter than argument 1"); }
+    else { stopped = refuse(&mut t,b"zip() argument 2 is longer than argument 1"); }
+    None
+}
+
+// The width that turns a decoded argument into a bit vector.
+fn extent(t: &mut Terms, q: &Code, values: &[usize], key: &[u8]) -> Option<usize> uses alloc {
+    if equal(&key,b"offset") { return whole(&mut t,64); }
+    if equal(&key,b"bit_val") { return whole(&mut t,if q.c { 64 } else { 1 }); }
+    if equal(&key,b"flags__arg") || equal(&key,b"condition") { return whole(&mut t,4); }
+    let imm = equal(&key,b"imm");
+    if imm && ends_with(&q.name,b"_movewide") { return whole(&mut t,16); }
+    if imm || equal(&key,b"tmask") || equal(&key,b"wmask") {
+        match given(&q,&values,b"datasize") {
+            Some(id) => { return Some(id); },
+            None => { return nothing(&mut t); },
+        }
+    }
+    None
+}
+
+pub fn enter(t: &mut Terms, s: &mut Side, q: &Code, values: &[usize]) -> Option<()> {
+    let mut actual: Vec<usize> = vec_new();
+    for i in 0usize..values.len() { push(&mut actual,values[i])?; }
+    if ends_with(&q.name,b"_float_convert_int") {
+        let n = q.params.len();
+        let mut good = false;
+        if n >= 2 && values.len() > 4 {
+            let a = plain(&q,q.params[n-2])?;
+            let b = plain(&q,q.params[n-1])?;
+            let op = enumeration(&q,b"FPConvOp_MOV_FtoI");
+            let code = value(&t,values[4]);
+            good = equal(&a,b"rounding") && equal(&b,b"is_unsigned") && code == op;
+        }
+        if !good { let stopped = refuse(&mut t,b"unexpected FP arguments"); return None; }
+        let none = nothing(&mut t)?;
+        push(&mut actual,none)?;
+        push(&mut actual,none)?;
+    }
+    if q.params.len() > 2 && q.params.len()-2 > values.len() { return unequal(&mut t,true); }
+    if actual.len() != q.params.len() { return unequal(&mut t,actual.len() < q.params.len()); }
+    for i in 0usize..q.params.len() {
+        let key = plain(&q,q.params[i])?;
+        let own = text_at(&q,q.params[i])?;
+        let mut x = given(&q,&actual,&key)?;
+        let sized = extent(&mut t,&q,&actual,&key);
+        match sized {
+            Some(w) => {
+                x = widened(&mut t,x,w)?;
+            },
+            None => {},
+        }
+        if equal(&key,b"iszero") {
+            let n = value(&t,x)?;
+            x = truth(&mut t,n != 0)?;
+        }
+        define(&mut s,&own,x)?;
+    }
+    Some(())
+}
+
+fn widened(t: &mut Terms, x: usize, w: usize) -> Option<usize> uses alloc {
+    let n = match value(&t,x) { Some(v) => v, None => { return halt(&mut t,5); }, };
+    let size = match value(&t,w) { Some(v) => v, None => { return halt(&mut t,5); }, };
+    if n < 0 { return refuse(&mut t,b"argument out of range"); }
+    if size < 0 && n > 0 { return refuse(&mut t,b"argument out of range"); }
+    if size < 0 || size > 65536 { return refuse(&mut t,b"invalid width"); }
+    if n >= power(size as usize) { return refuse(&mut t,b"argument out of range"); }
+    bits(&mut t,x,size as usize)
+}
+
+fn enumeration(q: &Code, key: &[u8]) -> Option<BigInt> uses alloc {
+    if equal(&key,b"FPConvOp_CVT_FtoI_JS") { return Some(256); }
+    if equal(&key,b"FPConvOp_CVT_FtoI") { return Some(257); }
+    if equal(&key,b"FPConvOp_CVT_ItoF") { return Some(258); }
+    if equal(&key,b"CompareOp_LT") { return Some(259); }
+    let i = locate(&q.enums,&key)?;
+    Some((i as BigInt)+128)
+}
+
+fn fresh(t: &mut Terms, s: &mut Side, size: usize) -> Option<usize> uses alloc {
+    if s.undefined > 1000000 { return None; }
+    s.undefined = s.undefined+1;
+    let n = match value(&t,size) { Some(v) => v, None => { return halt(&mut t,5); }, };
+    if n <= 0 || n > 256 { return refuse(&mut t,b"undefined width"); }
+    let mut out = writer();
+    put(&mut out,b"undef_");
+    put(&mut out,&s.label);
+    put(&mut out,b"_");
+    number(&mut out,s.undefined as u64);
+    let key = finish(out)?;
+    variable(&mut t,&key,(n as usize)+16)
+}
+
+// The machine state shared by all routines. The constants must exist
+// before any other term, since the solver orders arguments by age.
+pub fn prepare(t: &mut Terms) -> Option<()> {
+    let pc = variable(&mut t,b"pc",80)?;
+    let carry = variable(&mut t,b"c",17)?;
+    let level = variable(&mut t,b"el",18)?;
+    let zero = literal(&mut t,0,2)?;
+    Some(())
+}
+
+fn constant(t: &mut Terms, key: &[u8]) -> Option<usize> uses alloc {
+    if equal(&key,b"SPESampleInFlight") || equal(&key,b"have_exception") || equal(&key,b"false") {
+        return truth(&mut t,false);
+    }
+    if equal(&key,b"true") { return truth(&mut t,true); }
+    if equal(&key,b"UNIT") { return whole(&mut t,0); }
+    if equal(&key,b"UINT64_MAX") { return whole(&mut t,18446744073709551615); }
+    if equal(&key,b"PC") { return variable(&mut t,b"pc",80); }
+    if equal(&key,b"PSTATE.C") { return variable(&mut t,b"c",17); }
+    if equal(&key,b"PSTATE.EL") { return variable(&mut t,b"el",18); }
+    if equal(&key,b"EL0") { return literal(&mut t,0,2); }
+    None
+}
+
+fn refused(t: &mut Terms, reason: &[u8], key: &[u8]) -> Option<usize> uses alloc {
+    let text = concat(&reason,&key)?;
+    refuse(&mut t,&text)
+}
+
+// Records of the guarded control stack, for the feature runs.
+fn special(t: &mut Terms, s: &mut Side, q: &Code, key: &[u8]) -> Option<usize> uses alloc {
+    if !s.feature { return None; }
+    if q.c && equal(&key,b"have_exception") {
+        let room = vec_try_reserve(&mut s.checks,1);
+        if !room { return None; }
+        let at = recorded(&s.events);
+        let more = vec_try_reserve(&mut s.answers,1);
+        if !more { return None; }
+        let answer = if s.exception { 1u8 } else { 0u8 };
+        vec_push(&mut s.checks,at);
+        vec_push(&mut s.answers,answer);
+        return truth(&mut t,s.exception);
+    }
+    let start = if q.c { 1usize } else { 0usize };
+    if start == 1 && (key.len() == 0 || key[0] != 122) { return None; }
+    if equal(&key[start..key.len()],b"GCSInstType_PRET") { return token(&mut t,b"PRET"); }
+    if equal(&key[start..key.len()],b"GCSInstType_PRETAA") { return token(&mut t,b"PRETAA"); }
+    if equal(&key[start..key.len()],b"GCSInstType_PRETAB") { return token(&mut t,b"PRETAB"); }
+    None
+}
+
+fn load(t: &mut Terms, s: &mut Side, q: &Code, key: &[u8], depth: usize) -> Option<usize>
+    uses alloc decreases depth
+{
+    if depth == 0 { return halt(&mut t,5); }
+    let extra = special(&mut t,&mut s,&q,&key);
+    match extra { Some(id) => { return Some(id); }, None => {}, }
+    let held = slot(&s,&key);
+    if held != ABSENT {
+        let id = held-1;
+        if sort(&t,id) == 0 { return refused(&mut t,b"uninitialized ",&key); }
+        return Some(id);
+    }
+    if !q.c && equal(&key,b"undefined") { return nothing(&mut t); }
+    let known = constant(&mut t,&key);
+    match known { Some(id) => { return Some(id); }, None => {}, }
+    if ends_with(&key,b".bits") {
+        let rest = before(&key,5)?;
+        let x = load(&mut t,&mut s,&q,&rest,depth-1)?;
+        return bits(&mut t,x,64);
+    }
+    if ends_with(&key,b".zacctype") || ends_with(&key,b".acctype") {
+        let rest = stem(&key)?;
+        return load(&mut t,&mut s,&q,&rest,depth-1);
+    }
+    if ends_with(&key,b".ztup0") || ends_with(&key,b".ztup1") {
+        let rest = stem(&key)?;
+        let x = load(&mut t,&mut s,&q,&rest,depth-1)?;
+        if sort(&t,x) != 4 { return halt(&mut t,5); }
+        return child(&t,x,if ends_with(&key,b"1") { 1 } else { 0 });
+    }
+    if !q.c {
+        match enumeration(&q,&key) { Some(n) => { return whole(&mut t,n); }, None => {}, }
+        return refused(&mut t,b"unknown execution value ",&key);
+    }
+    let other = translated(&key)?;
+    let again = constant(&mut t,&other);
+    match again { Some(id) => { return Some(id); }, None => {}, }
+    match enumeration(&q,&other) { Some(n) => { return whole(&mut t,n); }, None => {}, }
+    refused(&mut t,b"unknown execution value ",&other)
+}
+
+fn translated(key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&key,b"z_PC") { return copy(b"PC"); }
+    if equal(&key,b"zPSTATE.zC") { return copy(b"PSTATE.C"); }
+    if equal(&key,b"zPSTATE.zEL") { return copy(b"PSTATE.EL"); }
+    if key.len() != 0 && key[0] == 122 { return restored(&key[1..key.len()]); }
+    restored(&key)
+}
+
+fn temporary(key: &[u8]) -> bool {
+    if key.len() < 5 || !starts_with(&key,b"zghz") { return false; }
+    for i in 4usize..key.len() {
+        if key[i] < 48 || key[i] > 57 { return false; }
+    }
+    true
+}
+
+fn system_field(key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if key.len() >= 9 && starts_with(&key,b"zPSTATE.z") { return copy(&key[9..key.len()]); }
+    if starts_with(&key,b"zPSTATE.") { return copy(&key); }
+    copy(b"BTypeNext")
+}
+
+fn store(t: &mut Terms, s: &mut Side, q: &Code, key: &[u8], x: usize) -> Option<()> uses alloc {
+    let dotted = starts_with(&key,b"zPSTATE.");
+    if dotted || equal(&key,b"BTypeNext") || equal(&key,b"zBTypeNext") {
+        let field = system_field(&key)?;
+        if !contains_word(b"BTypeNext N Z C V",&field) {
+            let stopped = refuse(&mut t,b"unexpected system field");
+            return None;
+        }
+        let v = bits(&mut t,x,64)?;
+        let args = [v];
+        event(&mut s,&field,&args)?;
+    } else if q.c {
+        let base = stem(&key)?;
+        if slot(&s,&base) == ABSENT && !temporary(&key) {
+            let stopped = refused(&mut t,b"unexpected C write ",&key);
+            return None;
+        }
+    }
+    if flagged(&s,&key) {
+        let k = sort(&t,x);
+        let mut good = k == 2 || k == 8;
+        if k == 1 {
+            let n = value(&t,x)?;
+            good = n == 0 || n == 1;
+        }
+        if !good {
+            let stopped = refused(&mut t,b"non-Boolean write to ",&key);
+            return None;
+        }
+    }
+    define(&mut s,&key,x)
+}
+
+fn decide(t: &mut Terms, z: &mut Solver, s: &mut Side, a: usize) -> Option<bool> uses alloc,io {
+    let x = simple(&mut z,&mut t,a)?;
+    let k = sort(&t,x);
+    if k == 1 || k == 2 {
+        let n = value(&t,x)?;
+        if n == 0 { return Some(false); }
+        if n == 1 { return Some(true); }
+        let stopped = refuse(&mut t,b"non-Boolean condition");
+        return None;
+    }
+    if k != 8 { let stopped = refuse(&mut t,b"bad symbolic guard"); return None; }
+    let at = s.guards.len();
+    if at >= s.decisions.len() { let stopped = halt(&mut t,2); return None; }
+    push(&mut s.guards,x)?;
+    let answer = s.decisions[at];
+    Some(answer == 1)
+}
+
+fn constant_spelling(t: &mut Terms, q: &Code, text: &[u8]) -> Option<usize> uses alloc {
+    let n = match unsigned(&text) { Some(v) => v, None => { return halt(&mut t,5); }, };
+    let id = whole(&mut t,n)?;
+    if !q.c && starts_with(&text,b"0b") { return bits(&mut t,id,text.len()-2); }
+    Some(id)
+}
+
+fn exact(t: &Terms, id: usize, below: BigInt) -> Option<BigInt>
+    uses alloc
+    ensures match result { Some(n) => 0 <= n && n < below, None => true, }
+{
+    if sort(&t,id) != 1 { return None; }
+    let n = value(&t,id)?;
+    if n < 0 || n >= below { return None; }
+    Some(n)
+}
+
+fn code_of(op: &[u8]) -> u8 {
+    if equal(&op,b"==") { return 0; }
+    if equal(&op,b"!=") { return 1; }
+    if equal(&op,b"<") { return 2; }
+    if equal(&op,b"<=") { return 3; }
+    if equal(&op,b">") { return 4; }
+    if equal(&op,b">=") { return 5; }
+    if op.len() == 1 { return op[0]; }
+    255
+}
+
+fn scaled(t: &mut Terms, x: usize, y: usize) -> Option<usize> uses alloc {
+    let w = width(&t,y);
+    if w != 0 {
+        let one = literal(&mut t,1,w)?;
+        let args = [one,y];
+        let factor = apply(&mut t,b"bvshl",&args,0,0)?;
+        return arithmetic(&mut t,42,x,factor);
+    }
+    let k = sort(&t,y);
+    if k != 1 && k != 2 { return halt(&mut t,5); }
+    let n = value(&t,y)?;
+    if n < 0 { return refuse(&mut t,b"negative shift count"); }
+    if n > 65536 { return halt(&mut t,5); }
+    let factor = whole(&mut t,power(n as usize))?;
+    arithmetic(&mut t,42,x,factor)
+}
+
+fn shifted(t: &mut Terms, x: usize, y: usize) -> Option<usize> uses alloc {
+    let k = sort(&t,y);
+    if k != 1 && k != 2 { return halt(&mut t,5); }
+    let n = value(&t,y)?;
+    if n < 0 || n >= 64 { return refuse(&mut t,b"shift out of range"); }
+    let w = width(&t,x);
+    if w != 0 {
+        let amount = literal(&mut t,n,w)?;
+        let args = [x,amount];
+        return apply(&mut t,b"bvlshr",&args,0,0);
+    }
+    let kind = sort(&t,x);
+    if kind != 1 && kind != 2 { return halt(&mut t,5); }
+    let m = value(&t,x)?;
+    let parts = floor_divmod(m,power(n as usize))?;
+    whole(&mut t,parts[0])
+}
+
+// Generated C works on machine words. A bit vector is widened to 64 bits
+// before every operation, and plain numbers must stay below 2^63.
+fn machine(t: &mut Terms, op: &[u8], a: usize, b: usize) -> Option<usize> uses alloc {
+    let k = code_of(&op);
+    let mut x = a;
+    let mut y = b;
+    if equal(&op,b"<<") || equal(&op,b">>") {
+        match exact(&t,y,64) {
+            Some(_) => {},
+            None => { return refuse(&mut t,b"shift out of range"); },
+        }
+        if width(&t,x) != 0 { x = bits(&mut t,x,64)?; }
+    } else if k <= 5 || k == 38 || k == 124 || k == 43 || k == 45 || k == 42 {
+        let v = width(&t,x);
+        let w = width(&t,y);
+        if v != 0 || w != 0 {
+            if k > 1 || v != w {
+                x = bits(&mut t,x,64)?;
+                y = bits(&mut t,y,64)?;
+            }
+            if k >= 2 && k <= 5 { return terms::unsigned(&mut t,k,x,y); }
+        }
+    }
+    if sort(&t,x) == 1 && sort(&t,y) == 1 && (k == 43 || k == 45 || k == 42 || equal(&op,b"<<")) {
+        let limit = power(63);
+        let low = exact(&t,x,limit);
+        let high = exact(&t,y,limit);
+        let good = match low { Some(_) => match high { Some(_) => true, None => false, }, None => false, };
+        if !good { return refuse(&mut t,b"large machine operand"); }
+        let r = if k == 255 { scaled(&mut t,x,y)? } else { arithmetic(&mut t,k,x,y)? };
+        match exact(&t,r,limit) {
+            Some(_) => { return Some(r); },
+            None => { return refuse(&mut t,b"machine arithmetic overflow"); },
+        }
+    }
+    operation(&mut t,&op,x,y)
+}
+
+fn joined(t: &mut Terms, a: usize, b: usize) -> Option<usize> uses alloc {
+    let args = [a,b];
+    apply(&mut t,b"concat",&args,0,0)
+}
+
+fn operation(t: &mut Terms, op: &[u8], x: usize, y: usize) -> Option<usize> uses alloc {
+    let k = code_of(&op);
+    if k <= 5 { return relation(&mut t,k,x,y); }
+    if k == 64 { return joined(&mut t,x,y); }
+    if k == 38 || k == 124 || k == 43 || k == 45 || k == 42 { return arithmetic(&mut t,k,x,y); }
+    if equal(&op,b"<<") { return scaled(&mut t,x,y); }
+    if equal(&op,b">>") { return shifted(&mut t,x,y); }
+    refused(&mut t,b"unsupported operation ",&op)
+}
+
+fn size_of(t: &mut Terms, id: usize) -> Option<usize> uses alloc {
+    match exact(&t,id,257) {
+        Some(n) => { if n != 0 { return Some(n as usize); } },
+        None => {},
+    }
+    refuse(&mut t,b"invalid width")
+}
+
+fn numeral(t: &mut Terms, id: usize) -> Option<BigInt> uses alloc {
+    let k = sort(&t,id);
+    if k != 1 && k != 2 { let stopped = halt(&mut t,5); return None; }
+    value(&t,id)
+}
+
+fn is_true(t: &Terms, id: usize) -> bool uses alloc {
+    if sort(&t,id) != 2 { return false; }
+    match value(&t,id) { Some(n) => n == 1, None => false, }
+}
+
+fn sized(t: &mut Terms, a: usize, w: usize) -> Option<usize> uses alloc {
+    let size = size_of(&mut t,w)?;
+    bits(&mut t,a,size)
+}
+
+fn lane(t: &mut Terms, index: usize, size: usize) -> Option<[usize;2]> uses alloc {
+    let i = numeral(&mut t,index)?;
+    let w = numeral(&mut t,size)?;
+    let hi = whole(&mut t,(i+1)*w-1)?;
+    let lo = whole(&mut t,i*w)?;
+    Some([hi,lo])
+}
+
+fn reply(t: &mut Terms, prefix: &[u8], at: usize, w: usize) -> Option<usize> uses alloc {
+    if w > 65536 { return None; }
+    let key = numbered(&prefix,at)?;
+    variable(&mut t,&key,w+16)
+}
+
+// Primitives that exist only in generated C.
+fn generated(t: &mut Terms, s: &mut Side, k: &[u8], args: &[usize], v: [usize;4])
+    -> Option<Outcome> uses alloc
+{
+    let a = v[0];
+    let b = v[1];
+    let c = v[2];
+    if contains_word(b"RECREATE:lbits RECREATE:sail_int CREATE:lbits CREATE:sail_int zundefined_GCSInstruction",&k)
+        || starts_with(&k,b"CREATE:ztuple_") || starts_with(&k,b"KILL:") {
+        let r = nothing(&mut t);
+        return done(r);
+    }
+    if contains_word(b"COPY:lbits COPY:sail_int INT64_C UINT64_C z__id CONVERT_OF:sail_int:mach_int CONVERT_OF:mach_int:sail_int",&k) {
+        return done(Some(a));
+    }
+    if equal(&k,b"UNDEFINED:lbits") {
+        let r = fresh(&mut t,&mut s,a);
+        return done(r);
+    }
+    if equal(&k,b"CONVERT_OF:lbits:fbits") || equal(&k,b"CONVERT_OF:sbits:fbits") {
+        if !is_true(&t,c) {
+            let r = refuse(&mut t,b"unexpected bit order");
+            return done(r);
+        }
+        let r = sized(&mut t,a,b);
+        return done(r);
+    }
+    if contains_word(b"CONVERT_OF:fbits:lbits CONVERT_OF:fbits:sbits CONVERT_OF:sbits:lbits CONVERT_OF:lbits:sbits",&k) {
+        if !is_true(&t,b) {
+            let r = refuse(&mut t,b"invalid conversion");
+            return done(r);
+        }
+        let w = width(&t,a);
+        if w == 0 {
+            let r = halt(&mut t,5);
+            return done(r);
+        }
+        if w > 64 {
+            let r = refuse(&mut t,b"invalid conversion");
+            return done(r);
+        }
+        return done(Some(a));
+    }
+    if equal(&k,b"update_fbits") {
+        let x = bits(&mut t,a,64)?;
+        let y = bits(&mut t,c,1)?;
+        let r = update(&mut t,x,b,b,y);
+        return done(r);
+    }
+    if equal(&k,b"safe_rshift") {
+        let x = numeral(&mut t,a)?;
+        if x != 18446744073709551615 {
+            let r = refuse(&mut t,b"invalid mask");
+            return done(r);
+        }
+        let n = numeral(&mut t,b)?;
+        if n < 0 || n > 64 {
+            let r = refuse(&mut t,b"invalid mask");
+            return done(r);
+        }
+        let parts = floor_divmod(x,power(n as usize))?;
+        let r = whole(&mut t,parts[0]);
+        return done(r);
+    }
+    if equal(&k,b"zneq_anyzIEMemOpz5zK") {
+        let r = relation(&mut t,1,a,b);
+        return done(r);
+    }
+    if contains_word(b"eq_sbits eq_bool eq_int eq_zBranchType eq_zFPConvOp eq_zMoveWideOp",&k) {
+        let r = relation(&mut t,0,a,b);
+        return done(r);
+    }
+    if contains_word(b"add_bits_int add_sbits add_int",&k) {
+        let r = arithmetic(&mut t,43,a,b);
+        return done(r);
+    }
+    if contains_word(b"sub_sbits sub_int",&k) {
+        let r = arithmetic(&mut t,45,a,b);
+        return done(r);
+    }
+    if equal(&k,b"mult_int") {
+        let r = arithmetic(&mut t,42,a,b);
+        return done(r);
+    }
+    if equal(&k,b"z_shl_int_general") {
+        let r = scaled(&mut t,a,b);
+        return done(r);
+    }
+    if equal(&k,b"gt") {
+        let r = relation(&mut t,4,a,b);
+        return done(r);
+    }
+    if equal(&k,b"gteq") {
+        let r = relation(&mut t,5,a,b);
+        return done(r);
+    }
+    if equal(&k,b"lt") {
+        let r = relation(&mut t,2,a,b);
+        return done(r);
+    }
+    if equal(&k,b"lteq") {
+        let r = relation(&mut t,3,a,b);
+        return done(r);
+    }
+    if equal(&k,b"and_bits") || equal(&k,b"and_sbits") {
+        let r = arithmetic(&mut t,38,a,b);
+        return done(r);
+    }
+    if equal(&k,b"or_bits") || equal(&k,b"or_sbits") {
+        let r = arithmetic(&mut t,124,a,b);
+        return done(r);
+    }
+    if equal(&k,b"append") {
+        let r = joined(&mut t,a,b);
+        return done(r);
+    }
+    if equal(&k,b"vector_update_subrange_lbits") {
+        let r = update(&mut t,a,b,c,v[3]);
+        return done(r);
+    }
+    if equal(&k,b"vector_subrange_lbits") || equal(&k,b"zinteger_subrange") {
+        let r = slice(&mut t,a,b,c);
+        return done(r);
+    }
+    Some(Outcome { found: false, id: 0 })
+}
+
+fn done(id: Option<usize>) -> Option<Outcome> {
+    let value = id?;
+    Some(Outcome { found: true, id: value })
+}
+
+// The Sail name of a primitive that generated C calls.
+fn common(t: &mut Terms, k: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&k,b"sail_assert") { return copy(b"assert"); }
+    if equal(&k,b"not") { return copy(b"not_bool"); }
+    if equal(&k,b"ediv_int") { return copy(b"DIV"); }
+    if equal(&k,b"not_bits") || equal(&k,b"not_sbits") { return copy(b"not_vec"); }
+    if equal(&k,b"sign_extend") { return copy(b"SignExtend"); }
+    if equal(&k,b"zero_extend") { return copy(b"ZeroExtend"); }
+    if equal(&k,b"xor_bits") || equal(&k,b"xor_sbits") { return copy(b"EOR"); }
+    if equal(&k,b"max_int") { return copy(b"Max"); }
+    if equal(&k,b"min_int") { return copy(b"Min"); }
+    if equal(&k,b"sail_signed") { return copy(b"SInt"); }
+    if equal(&k,b"replicate_bits") { return copy(b"Replicate"); }
+    if k.len() == 0 || k[0] != 122 {
+        let stopped = refused(&mut t,b"unknown C primitive ",&k);
+        return None;
+    }
+    restored(&k[1..k.len()])
+}
+
+fn pure(t: &mut Terms, z: &mut Solver, k: &[u8], v: [usize;4]) -> Option<Outcome> uses alloc,io {
+    let a = v[0];
+    let b = v[1];
+    let c = v[2];
+    if equal(&k,b"constraint") { return done(Some(a)); }
+    if equal(&k,b"assert") {
+        let x = simple(&mut z,&mut t,a)?;
+        if !is_true(&t,x) {
+            let r = refuse(&mut t,b"failed execution assertion");
+            return done(r);
+        }
+        let r = whole(&mut t,0);
+        return done(r);
+    }
+    if equal(&k,b"not_bool") {
+        let r = negation(&mut t,a);
+        return done(r);
+    }
+    if equal(&k,b"not_vec") {
+        let r = invert(&mut t,a);
+        return done(r);
+    }
+    if equal(&k,b"DIV") {
+        let x = numeral(&mut t,a)?;
+        let y = numeral(&mut t,b)?;
+        if y == 0 {
+            let r = halt(&mut t,5);
+            return done(r);
+        }
+        let parts = floor_divmod(x,y)?;
+        let r = whole(&mut t,parts[0]);
+        return done(r);
+    }
+    if equal(&k,b"EOR") {
+        let r = arithmetic(&mut t,94,a,b);
+        return done(r);
+    }
+    if equal(&k,b"Elem_read") {
+        let ends = lane(&mut t,b,c)?;
+        let r = slice(&mut t,a,ends[0],ends[1]);
+        return done(r);
+    }
+    if equal(&k,b"Elem_set") {
+        let ends = lane(&mut t,b,c)?;
+        let r = update(&mut t,a,ends[0],ends[1],v[3]);
+        return done(r);
+    }
+    if equal(&k,b"Zeros") || equal(&k,b"Ones") {
+        let n = whole(&mut t,if equal(&k,b"Ones") { -1 } else { 0 })?;
+        let r = sized(&mut t,n,a);
+        return done(r);
+    }
+    if equal(&k,b"IsZero") || equal(&k,b"IsZeroBit") {
+        let zero = whole(&mut t,0)?;
+        let test = relation(&mut t,0,a,zero)?;
+        if equal(&k,b"IsZero") { return done(Some(test)); }
+        let one = literal(&mut t,1,1)?;
+        let none = literal(&mut t,0,1)?;
+        let r = choose(&mut t,test,one,none);
+        return done(r);
+    }
+    if equal(&k,b"SignExtend") {
+        let n = numeral(&mut t,b)?;
+        let w = width(&t,a);
+        if w == 0 || n > 65536 || n < (w as BigInt) {
+            let r = halt(&mut t,5);
+            return done(r);
+        }
+        let more = (n-(w as BigInt)) as usize;
+        let args = [a];
+        let r = apply(&mut t,b"sign_extend",&args,more,0);
+        return done(r);
+    }
+    if equal(&k,b"ZeroExtend") {
+        let w = width(&t,a);
+        if w == 0 {
+            let r = halt(&mut t,5);
+            return done(r);
+        }
+        let n = numeral(&mut t,b)?;
+        if n < (w as BigInt) {
+            let r = refuse(&mut t,b"invalid extension");
+            return done(r);
+        }
+        let r = sized(&mut t,a,b);
+        return done(r);
+    }
+    if equal(&k,b"ROR") {
+        let w = width(&t,a);
+        if w == 0 {
+            let r = halt(&mut t,5);
+            return done(r);
+        }
+        let mut amount = b;
+        if !symbolic(&t,b) {
+            let n = numeral(&mut t,b)?;
+            amount = literal(&mut t,n,w)?;
+        }
+        if width(&t,amount) != w {
+            let r = halt(&mut t,5);
+            return done(r);
+        }
+        let args = [a,amount];
+        let r = apply(&mut t,b"ext_rotate_right",&args,0,0);
+        return done(r);
+    }
+    if equal(&k,b"Replicate") {
+        let n = numeral(&mut t,b)?;
+        if n <= 0 || n > 256 {
+            let r = halt(&mut t,5);
+            return done(r);
+        }
+        let args = [a];
+        let r = apply(&mut t,b"repeat",&args,n as usize,0);
+        return done(r);
+    }
+    if equal(&k,b"SInt") {
+        let r = natural(&mut t,a,true);
+        return done(r);
+    }
+    if equal(&k,b"asl_Int") {
+        let off = negation(&mut t,b)?;
+        let signed = is_true(&t,off);
+        let r = natural(&mut t,a,signed);
+        return done(r);
+    }
+    if equal(&k,b"Max") {
+        let test = relation(&mut t,5,a,b)?;
+        let r = choose(&mut t,test,a,b);
+        return done(r);
+    }
+    if equal(&k,b"Min") {
+        let test = relation(&mut t,3,a,b)?;
+        let r = choose(&mut t,test,a,b);
+        return done(r);
+    }
+    if equal(&k,b"PC_read") {
+        let r = variable(&mut t,b"pc",80);
+        return done(r);
+    }
+    if equal(&k,b"HaveGCS") {
+        let r = truth(&mut t,false);
+        return done(r);
+    }
+    Some(Outcome { found: false, id: 0 })
+}
+
+fn guarded(t: &mut Terms, s: &mut Side, q: &Code, key: &[u8], args: &[usize]) -> Option<Outcome> uses alloc {
+    let start = if q.c && key.len() != 0 && key[0] == 122 { 1usize } else { 0usize };
+    let k = copy(&key[start..key.len()])?;
+    if equal(&k,b"HaveGCS") || equal(&k,b"GCSPCREnabled") {
+        let have = equal(&k,b"HaveGCS");
+        let at = recorded(&s.events);
+        let mut list: Vec<usize> = vec_new();
+        let place = whole(&mut t,at as BigInt)?;
+        push(&mut list,place)?;
+        for i in 0usize..args.len() { push(&mut list,args[i])?; }
+        if have { probe(&mut s,b"have",&list)?; } else { probe(&mut s,b"enabled",&list)?; }
+        let answer = if have { s.have } else { s.enabled };
+        let r = truth(&mut t,answer);
+        return done(r);
+    }
+    if !contains_word(b"AddGCSRecord LoadCheckGCSRecord GetCurrentGCSPointer SetCurrentGCSPointer",&k) {
+        return Some(Outcome { found: false, id: 0 });
+    }
+    event(&mut s,&k,&args)?;
+    let record = equal(&k,b"AddGCSRecord") || equal(&k,b"LoadCheckGCSRecord");
+    if record && s.fault {
+        if !q.c {
+            let r = halt(&mut t,3);
+            return done(r);
+        }
+        s.exception = true;
+    }
+    if equal(&k,b"LoadCheckGCSRecord") {
+        let r = variable(&mut t,b"checked_target",80);
+        return done(r);
+    }
+    if equal(&k,b"GetCurrentGCSPointer") {
+        let r = variable(&mut t,b"gcs_pointer",80);
+        return done(r);
+    }
+    let r = whole(&mut t,0);
+    done(r)
+}
+
+fn primitive(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code, name: &[u8], args: &[usize])
+    -> Option<usize> uses alloc,io
+{
+    if s.feature {
+        let first = guarded(&mut t,&mut s,&q,&name,&args)?;
+        if first.found { return Some(first.id); }
+    }
+    let none = nothing(&mut t)?;
+    let mut v = [none;4];
+    for i in 0usize..4 {
+        if i < args.len() { v[i] = args[i]; }
+    }
+    if !q.c { return shared(&mut t,&mut z,&mut s,&name,&args,v); }
+    let only = generated(&mut t,&mut s,&name,&args,v)?;
+    if only.found { return Some(only.id); }
+    let k = common(&mut t,&name)?;
+    shared(&mut t,&mut z,&mut s,&k,&args,v)
+}
+
+// Primitives under their Sail names.
+fn shared(t: &mut Terms, z: &mut Solver, s: &mut Side, k: &[u8], args: &[usize], v: [usize;4])
+    -> Option<usize> uses alloc,io
+{
+    let known = pure(&mut t,&mut z,&k,v)?;
+    if known.found { return Some(known.id); }
+    helper(&mut t,&mut s,&k,&args,v)
+}
+
+// A helper outside the instruction body. Its reply is a fresh constant
+// named after the position of the event.
+fn helper(t: &mut Terms, s: &mut Side, k: &[u8], args: &[usize], v: [usize;4]) -> Option<usize> uses alloc {
+    let mut list: Vec<usize> = vec_new();
+    for i in 0usize..args.len() { push(&mut list,args[i])?; }
+    let carry = equal(&k,b"AddWithCarry");
+    if carry && sort(&t,v[2]) == 1 && list.len() > 2 {
+        match exact(&t,v[2],2) {
+            Some(n) => {
+                let bit = literal(&mut t,n,1)?;
+                list[2] = bit;
+            },
+            None => { return refuse(&mut t,b"invalid carry"); },
+        }
+    }
+    let at = recorded(&s.events);
+    event(&mut s,&k,&list)?;
+    if contains_word(b"X_set SP_set V_set Mem_set Mem_set__1 BranchTo BranchNotTaken CheckFPAdvSIMDEnabled64 CheckFPEnabled64 CheckSPAlignment AArch64_SetLSInstructionSyndrome",&k) {
+        return whole(&mut t,0);
+    }
+    if contains_word(b"HaveLSE2Ext BigEndian ConditionHolds IsMerging",&k) {
+        let key = numbered(b"test_",at)?;
+        return variable(&mut t,&key,8);
+    }
+    if carry {
+        let w = width(&t,v[0]);
+        if w == 0 { return halt(&mut t,5); }
+        let sum = reply(&mut t,b"sum_",at,w)?;
+        let flags = reply(&mut t,b"flags_",at,4)?;
+        return couple(&mut t,sum,flags);
+    }
+    if contains_word(b"CreateAccDescGPR CreateAccDescASIMD SP_read FPCR_read",&k) {
+        return reply(&mut t,b"reply_",at,64);
+    }
+    let memory = equal(&k,b"Mem_read") || equal(&k,b"Mem_read__1");
+    if !memory && !contains_word(b"X_read V_read ShiftReg ExtendReg Vpart_read Reduce",&k) {
+        return refused(&mut t,b"unsupported helper ",&k);
+    }
+    if args.len() == 0 { return halt(&mut t,5); }
+    let size = if memory { v[1] } else { args[args.len()-1] };
+    let n = numeral(&mut t,size)?;
+    let scale: BigInt = if memory { 8 } else { 1 };
+    if n <= 0 || scale*n > 256 { return refuse(&mut t,b"helper result size"); }
+    reply(&mut t,b"reply_",at,(scale*n) as usize)
+}
+
+fn unit(q: &Code, id: usize) -> bool {
+    if !tagged(&q,id,b"var") { return false; }
+    match part(&q,id,1) { Some(k) => k < q.texts.len() && equal(&q.texts[k],b"UNIT"), None => false, }
+}
+
+// The first argument node, the end of the arguments, and the name that
+// takes the result of a C primitive, or the largest usize.
+fn frame(q: &Code, nodes: usize) -> Option<[usize;3]>
+    ensures match result { Some(f) => f[0] <= f[1], None => true, }
+{
+    let count = rows(&q,nodes)?;
+    let mut start = 0usize;
+    let mut stop = count;
+    let mut place = usize::MAX;
+    if q.c && count > 0 {
+        let node = part(&q,nodes,0)?;
+        if tagged(&q,node,b"ref") {
+            place = part(&q,node,1)?;
+            start = 1;
+        }
+    }
+    if q.c && count > start && count-start == 1 {
+        let node = part(&q,nodes,start)?;
+        if unit(&q,node) { stop = start; }
+    }
+    if start > stop { return None; }
+    Some([start,stop,place])
+}
+
+fn undefined(t: &mut Terms, s: &mut Side, q: &Code, key: &[u8], f: [usize;3], count: usize) -> Option<Outcome>
+    uses alloc
+{
+    if !q.c || !s.nofold || !equal(&key,b"undefined_int") { return Some(Outcome { found: false, id: 0 }); }
+    if f[2] == usize::MAX || f[0] != f[1] || count != 2 {
+        let r = refuse(&mut t,b"wrong undefined_int arguments");
+        return done(r);
+    }
+    let zero = whole(&mut t,0)?;
+    let place = text_at(&q,f[2])?;
+    store(&mut t,&mut s,&q,&place,zero)?;
+    Some(Outcome { found: true, id: zero })
+}
+
+fn invoked(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code, key: &[u8], args: &[usize], place: usize)
+    -> Option<usize> uses alloc,io
+{
+    let x = primitive(&mut t,&mut z,&mut s,&q,&key,&args)?;
+    if place == usize::MAX { return Some(x); }
+    let to = text_at(&q,place)?;
+    store(&mut t,&mut s,&q,&to,x)?;
+    whole(&mut t,0)
+}
+
+// Expressions without parts.
+fn leaf(t: &mut Terms, s: &mut Side, q: &Code, op: &[u8], first: usize) -> Option<Outcome> uses alloc {
+    let variable = equal(&op,b"var");
+    let number = equal(&op,b"lit");
+    let words = equal(&op,b"string");
+    if equal(&op,b"ref") || equal(&op,b"set") {
+        let r = halt(&mut t,5);
+        return done(r);
+    }
+    if !variable && !number && !words { return Some(Outcome { found: false, id: 0 }); }
+    let key = text_at(&q,first)?;
+    if variable {
+        let r = load(&mut t,&mut s,&q,&key,8);
+        return done(r);
+    }
+    if number {
+        let r = constant_spelling(&mut t,&q,&key);
+        return done(r);
+    }
+    let r = string(&mut t,&key);
+    done(r)
+}
+
+fn member(t: &mut Terms, x: usize, list: &[usize]) -> Option<usize> uses alloc {
+    let mut held = false;
+    for i in 0usize..list.len() {
+        if !held { held = same(&mut t,x,list[i])?; }
+    }
+    truth(&mut t,held)
+}
+
+fn declare(t: &mut Terms, s: &mut Side, q: &Code, row: usize) -> Option<()> uses alloc {
+    let first = part(&q,row,1)?;
+    let kind = part(&q,row,2)?;
+    let key = text_at(&q,first)?;
+    let ty = text_at(&q,kind)?;
+    let none = nothing(&mut t)?;
+    define(&mut s,&key,none)?;
+    flag(&mut s,&key,equal(&ty,b"bool"));
+    Some(())
+}
+
+fn letter(j: usize) -> u8 {
+    if j == 0 { return 78; }
+    if j == 1 { return 90; }
+    if j == 2 { return 67; }
+    86
+}
+
+// A write to one of the flags N, Z, C and V.
+fn put_flag(s: &mut Side, j: usize, word: usize) -> Option<()> uses alloc {
+    let c = letter(j);
+    let key = [c];
+    let args = [word];
+    event(&mut s,&key,&args)?;
+    Some(())
+}
+
+fn put_flags(t: &mut Terms, s: &mut Side, x: usize) -> Option<()> uses alloc {
+    for j in 0usize..4 {
+        let at = whole(&mut t,(3-j) as BigInt)?;
+        let bit = slice(&mut t,x,at,at)?;
+        let word = bits(&mut t,bit,64)?;
+        put_flag(&mut s,j,word)?;
+    }
+    Some(())
+}
+
+// The block of the first matching pattern.
+fn selected(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code, x: usize, arms: usize) -> Option<usize>
+    uses alloc,io
+{
+    let size = rows(&q,arms)?;
+    for i in 0usize..size {
+        let arm = part(&q,arms,i)?;
+        let pattern = part(&q,arm,0)?;
+        let body = part(&q,arm,1)?;
+        let key = text_at(&q,pattern)?;
+        if equal(&key,b"_") { return Some(body); }
+        let y = load(&mut t,&mut s,&q,&key,8)?;
+        let test = relation(&mut t,0,x,y)?;
+        let yes = decide(&mut t,&mut z,&mut s,test)?;
+        if yes { return Some(body); }
+    }
+    refuse(&mut t,b"unmatched enumeration")
+}
+
+fn unpacked(t: &mut Terms, s: &mut Side, q: &Code, x: usize, names: usize) -> Option<()> uses alloc {
+    if sort(&t,x) != 4 { return halted(&mut t,5); }
+    let size = rows(&q,names)?;
+    for i in 0usize..size {
+        if i >= 2 { return unequal(&mut t,true); }
+        let id = part(&q,names,i)?;
+        let key = text_at(&q,id)?;
+        let part = child(&t,x,i)?;
+        if !equal(&key,b"_") { store(&mut t,&mut s,&q,&key,part)?; }
+    }
+    if size < 2 { return unequal(&mut t,false); }
+    Some(())
+}
+
+// The number of rounds of a loop over both bounds, at most ROUNDS. The
+// budget of statements ends every longer loop with a body.
+const ROUNDS: usize = 100000;
+
+fn rounds(t: &mut Terms, from: usize, to: usize) -> Option<usize> uses alloc {
+    let lo = numeral(&mut t,from)?;
+    let hi = numeral(&mut t,to)?;
+    if hi < lo { return Some(0); }
+    if hi-lo >= 100000 { return Some(ROUNDS); }
+    Some((hi-lo+1) as usize)
+}
+
+fn halted(t: &mut Terms, code: u8) -> Option<()> {
+    let r = halt(&mut t,code);
+    None
+}
+
+fn target(q: &Code, id: usize) -> Option<usize> uses alloc {
+    let digits = text_at(&q,id)?;
+    let n = unsigned(&digits)?;
+    if n < 0 || n > 1000000 { return None; }
+    Some(n as usize)
+}
+
+// Expressions and statements contain each other, and Makoto has no mutual
+// recursion. Mode 0 evaluates node a. Mode 1 runs the first b statements
+// of block a, and gives 1 after a return and 0 after the last statement.
+fn go(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code, mode: u8, a: usize, b: usize, depth: usize)
+    -> Option<usize> uses alloc,io decreases depth
+{
+    if depth == 0 { return halt(&mut t,5); }
+    if mode == 0 {
+        let head = part(&q,a,0)?;
+        let op = text_at(&q,head)?;
+        let first = part(&q,a,1)?;
+        let simple = leaf(&mut t,&mut s,&q,&op,first)?;
+        if simple.found { return Some(simple.id); }
+        if equal(&op,b"call") {
+            let key = text_at(&q,first)?;
+            let nodes = part(&q,a,2)?;
+            let size = rows(&q,nodes)?;
+            let f = frame(&q,nodes)?;
+            let early = undefined(&mut t,&mut s,&q,&key,f,size)?;
+            if early.found { return Some(early.id); }
+            let mut args: Vec<usize> = vec_new();
+            for i in f[0]..f[1] {
+                let node = part(&q,nodes,i)?;
+                let x = go(&mut t,&mut z,&mut s,&q,0,node,0,depth-1)?;
+                push(&mut args,x)?;
+            }
+            return invoked(&mut t,&mut z,&mut s,&q,&key,&args,f[2]);
+        }
+        if equal(&op,b"block") {
+            let n = rows(&q,first)?;
+            if n == 0 { return halt(&mut t,5); }
+            let ended = go(&mut t,&mut z,&mut s,&q,1,first,n-1,depth-1)?;
+            let last = part(&q,first,n-1)?;
+            let body = part(&q,last,1)?;
+            return go(&mut t,&mut z,&mut s,&q,0,body,0,depth-1);
+        }
+        let x = go(&mut t,&mut z,&mut s,&q,0,first,0,depth-1)?;
+        if equal(&op,b"undef") { return fresh(&mut t,&mut s,x); }
+        if equal(&op,b"not") { return negation(&mut t,x); }
+        let second = part(&q,a,2)?;
+        if equal(&op,b"in") {
+            let items = part(&q,second,1)?;
+            let size = rows(&q,items)?;
+            let mut list: Vec<usize> = vec_new();
+            for i in 0usize..size {
+                let node = part(&q,items,i)?;
+                let y = go(&mut t,&mut z,&mut s,&q,0,node,0,depth-1)?;
+                push(&mut list,y)?;
+            }
+            return member(&mut t,x,&list);
+        }
+        let branch = equal(&op,b"if");
+        let single = equal(&op,b"&") || equal(&op,b"|");
+        let all = equal(&op,b"&&") || equal(&op,b"&");
+        if branch || equal(&op,b"&&") || equal(&op,b"||") || (!q.c && single && width(&t,x) == 0) {
+            let bit = decide(&mut t,&mut z,&mut s,x)?;
+            let mut next = second;
+            if branch && !bit { next = part(&q,a,3)?; }
+            if !branch && bit != all { return truth(&mut t,bit); }
+            return go(&mut t,&mut z,&mut s,&q,0,next,0,depth-1);
+        }
+        let y = go(&mut t,&mut z,&mut s,&q,0,second,0,depth-1)?;
+        if equal(&op,b"slice") {
+            let third = part(&q,a,3)?;
+            let lo = go(&mut t,&mut z,&mut s,&q,0,third,0,depth-1)?;
+            return slice(&mut t,x,y,lo);
+        }
+        if q.c { return machine(&mut t,&op,x,y); }
+        return operation(&mut t,&op,x,y);
+    }
+    let mut i = 0usize;
+    for step in 0usize..10001 {
+        if i >= b { return Some(0); }
+        if s.fuel <= 1 { return refuse(&mut t,b"execution budget"); }
+        s.fuel = s.fuel-1;
+        if a == q.body { push(&mut s.trace,i)?; }
+        let row = part(&q,a,i)?;
+        let head = part(&q,row,0)?;
+        let op = text_at(&q,head)?;
+        let first = part(&q,row,1)?;
+        i = i+1;
+        if equal(&op,b"jump") {
+            i = target(&q,first)?;
+            continue;
+        }
+        if equal(&op,b"declare") {
+            declare(&mut t,&mut s,&q,row)?;
+            continue;
+        }
+        if equal(&op,b"replace") {
+            let base = part(&q,first,1)?;
+            let place = part(&q,base,1)?;
+            let key = text_at(&q,place)?;
+            let upper = part(&q,first,2)?;
+            let lower = part(&q,first,3)?;
+            let from = part(&q,row,2)?;
+            let held = load(&mut t,&mut s,&q,&key,8)?;
+            let hi = go(&mut t,&mut z,&mut s,&q,0,upper,0,depth-1)?;
+            let lo = go(&mut t,&mut z,&mut s,&q,0,lower,0,depth-1)?;
+            let x = go(&mut t,&mut z,&mut s,&q,0,from,0,depth-1)?;
+            let next = update(&mut t,held,hi,lo,x)?;
+            store(&mut t,&mut s,&q,&key,next)?;
+            continue;
+        }
+        if !contains_word(b"test return eval flags assign match if tuple each",&op) {
+            return refused(&mut t,b"unexpected statement ",&op);
+        }
+        let mut lead = first;
+        if contains_word(b"assign tuple each",&op) { lead = part(&q,row,2)?; }
+        let x = go(&mut t,&mut z,&mut s,&q,0,lead,0,depth-1)?;
+        if equal(&op,b"eval") { continue; }
+        if equal(&op,b"return") {
+            let zero = whole(&mut t,0)?;
+            let good = same(&mut t,x,zero)?;
+            if !good { return refuse(&mut t,b"bad unit return"); }
+            return Some(1);
+        }
+        if equal(&op,b"flags") {
+            put_flags(&mut t,&mut s,x)?;
+            continue;
+        }
+        if equal(&op,b"assign") {
+            let key = text_at(&q,first)?;
+            store(&mut t,&mut s,&q,&key,x)?;
+            continue;
+        }
+        let second = part(&q,row,2)?;
+        if equal(&op,b"test") {
+            let yes = decide(&mut t,&mut z,&mut s,x)?;
+            if !yes { i = target(&q,second)?; }
+            continue;
+        }
+        if equal(&op,b"each") {
+            let third = part(&q,row,3)?;
+            let body = part(&q,row,4)?;
+            let to = go(&mut t,&mut z,&mut s,&q,0,third,0,depth-1)?;
+            let size = rounds(&mut t,x,to)?;
+            let low = value(&t,x)?;
+            let key = text_at(&q,first)?;
+            let limit = rows(&q,body)?;
+            for k in 0usize..size {
+                let n = whole(&mut t,low+(k as BigInt))?;
+                define(&mut s,&key,n)?;
+                let ended = go(&mut t,&mut z,&mut s,&q,1,body,limit,depth-1)?;
+            }
+            if size == ROUNDS { return halt(&mut t,5); }
+            continue;
+        }
+        let mut arm = second;
+        if equal(&op,b"if") {
+            let yes = decide(&mut t,&mut z,&mut s,x)?;
+            if !yes { arm = part(&q,row,3)?; }
+        } else if equal(&op,b"match") {
+            arm = selected(&mut t,&mut z,&mut s,&q,x,second)?;
+        } else {
+            unpacked(&mut t,&mut s,&q,x,first)?;
+            arm = part(&q,row,3)?;
+        }
+        let limit = rows(&q,arm)?;
+        let ended = go(&mut t,&mut z,&mut s,&q,1,arm,limit,depth-1)?;
+    }
+    refuse(&mut t,b"execution budget")
+}
+
+pub fn execute(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code) -> Option<bool> {
+    let n = rows(&q,q.body)?;
+    let r = go(&mut t,&mut z,&mut s,&q,1,q.body,n,256)?;
+    Some(r == 1)
+}
