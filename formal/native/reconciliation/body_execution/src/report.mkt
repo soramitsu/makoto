@@ -41,10 +41,11 @@ use std::json::is_value;
 use std::json_string::encode_ascii;
 use std::json_text::compact;
 use std::json_value::array_offsets;
-use std::json_value::signed128;
+use std::json_value::encoded;
 use std::json_value::string;
 use std::json_value::unsigned;
 use std::signed_decimal::format_integer;
+use std::signed_decimal::parse_integer;
 use terms::Terms;
 use terms::apply;
 use terms::arithmetic;
@@ -66,6 +67,12 @@ use terms::value;
 use terms::variable;
 use terms::whole;
 use terms::width;
+
+// A decoded immediate can have all 128 bits set.
+fn integer(doc: &[u8], pos: usize) -> Option<BigInt> uses alloc {
+    let text = encoded(&doc,pos)?;
+    parse_integer(&text)
+}
 
 fn flag(doc: &[u8], pos: usize) -> Option<bool> {
     let yes = is_value(&doc,pos,b"true");
@@ -99,8 +106,8 @@ fn values(t: &mut Terms, doc: &[u8], pos: usize) -> Option<Vec<usize>> uses allo
         let mut id = 0usize;
         if yes || no { id = truth(&mut t,yes)?; }
         else {
-            let n = signed128(&doc,rows[i])?;
-            id = whole(&mut t,n as BigInt)?;
+            let n = integer(&doc,rows[i])?;
+            id = whole(&mut t,n)?;
         }
         let room = vec_try_reserve(&mut out,1);
         if !room { return None; }
@@ -828,8 +835,8 @@ fn expression(t: &mut Terms, doc: &[u8], pos: usize, depth: usize) -> Option<usi
         if yes || no { return truth(&mut t,yes); }
         let none = is_value(&doc,pos,b"null");
         if none { return nothing(&mut t); }
-        let n = signed128(&doc,pos)?;
-        return whole(&mut t,n as BigInt);
+        let n = integer(&doc,pos)?;
+        return whole(&mut t,n);
     }
     let row = array_offsets(&doc,pos)?;
     if row.len() < 2 || row.len() > 3 { return None; }
@@ -846,10 +853,10 @@ fn expression(t: &mut Terms, doc: &[u8], pos: usize, depth: usize) -> Option<usi
         return variable(&mut t,&key,w as usize+16);
     }
     if equal(&op,b"val") {
-        let n = signed128(&doc,row[1])?;
+        let n = integer(&doc,row[1])?;
         let w = unsigned(&doc,row[2])?;
         if w == 0 || w > 65536 { return None; }
-        return literal(&mut t,n as BigInt,w as usize);
+        return literal(&mut t,n,w as usize);
     }
     if equal(&op,b"bit") {
         let i = unsigned(&doc,row[1])?;
