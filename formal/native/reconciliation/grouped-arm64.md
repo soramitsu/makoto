@@ -89,7 +89,7 @@ sail="$work/instrs64.sail"
 export UNICORN_SDK="$sdk" SLEIGH_ENGINE="$engine"
 PYTHON="$py" sh "$d/vector_verify.sh" --evidence "$e" --output "$work/verify" \
   --sail "$sail" --proofs "$a/proofs" --lean-bin "$LEAN_BIN"
-"$py" -OB "$d/qualify_collected.py" --grouped --evidence "$e" --output "$work/studies"
+PYTHON="$py" sh "$d/qualify_collected.sh" --grouped --evidence "$e" --output "$work/studies"
 "$py" -OB "$d/qualify_collected.py" --relink --evidence "$e"
 ```
 
@@ -230,7 +230,7 @@ sh "$d/retail_seed_audit.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --archive "$whole/run" --snapshot "$work/armv9.c.gz" --sail-source "$sail" \
   --jobs 5 --output "$work/certified"
 cmp "$whole/certified/report.json" "$work/certified/report.json"
-"$py" -OB "$d/qualify_collected.py" --replicas --evidence "$e" --output "$work/studies-all"
+PYTHON="$py" sh "$d/qualify_collected.sh" --replicas --evidence "$e" --output "$work/studies-all"
 cmp "$whole/timings/summary.json" "$work/studies-all/summary.json"
 ```
 
@@ -261,7 +261,7 @@ and the optional retained-report checks from the repository root.
 
 ```sh
 sh "$d/grouped_reports/test.sh"
-python3.12 -BS "$d/qualify_collected.py" --controls
+sh "$d/qualify_collected.sh" --controls
 GROUPED_ARCHIVE="$e/niuepay-machine/vector" sh "$d/grouped_reports/test.sh"
 ```
 

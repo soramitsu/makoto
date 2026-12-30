@@ -26,10 +26,12 @@ declarations. The shell runs Lean and leanchecker in a fresh directory,
 then the [projection checker](../projection/src/main.mkt) reads their
 logs. Every reported dependency belongs to the checked source.
 
-The [Python observer](../qualify_collected.py) still supplies benchmark
-generation, the independent release and image checks and live solver,
-decoder and emulator results. The native driver selects the observations,
-binds the caller and suffix to both images, and constructs the archives.
+The [observer](../grouped_observe.sh) replays the release, generates the
+C and runs the live solver, decoder and emulator checks. Two Python
+programs remain, `vector_scalar.py` for the scalar fallback and
+`adaptive_proof.py` for the rows of the collected loop. The native driver
+selects the observations, binds the caller and suffix to both images, and
+constructs the archives.
 The [report checker](../grouped_reports/README.md) validates the two
 layouts, including the additional retail and caller results for the chain.
 

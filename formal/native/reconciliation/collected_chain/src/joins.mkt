@@ -1,0 +1,677 @@
+// Joins of the reports of one qualification. The first reports come from
+// separate programs. These checks tie them to one file, one source, the
+// same code regions and the timed links.
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::writer;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json_edit::overlay;
+use std::json_edit::remove_member;
+use std::json_edit::replace_value;
+use std::json_edit::set_member;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::ordered_object;
+use std::json_object::checked;
+use std::json_order::sorted_ascii;
+use std::json_text::spaced;
+use std::json_value::array_offsets;
+use std::json_value::at_path;
+use std::json_value::encoded;
+use std::json_value::member_offsets;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+const LIMIT: u64 = 1000000000000;
+
+fn require(test: bool, reason: &[u8]) -> Option<()> uses io {
+    if test { return Some(()); }
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn at(doc: &[u8], path: &[u8]) -> Option<usize> uses alloc,io {
+    let found = at_path(&doc,0,&path,0);
+    if found == None {
+        eprint_bytes(b"missing member ");
+        eprint_bytes(&path);
+        eprint_bytes(b"\n");
+    }
+    found
+}
+
+fn word(doc: &[u8], path: &[u8]) -> Option<u64> uses alloc,io {
+    let value = unsigned(&doc,at(&doc,&path)?)?;
+    if value > LIMIT { return None; }
+    Some(value)
+}
+
+fn agree(doc: &[u8], a: &[u8], b: &[u8]) -> Option<bool> uses alloc,io {
+    let left = at(&doc,&a)?;
+    let right = at(&doc,&b)?;
+    Some(same(&doc,left,right))
+}
+
+fn is_text(doc: &[u8], path: &[u8], value: &[u8]) -> Option<bool> uses alloc,io {
+    let text = string(&doc,at(&doc,&path)?)?;
+    Some(equal(&text,&value))
+}
+
+// The number of members of an object or of elements of an array.
+fn count(doc: &[u8], path: &[u8]) -> Option<usize> uses alloc,io {
+    let pos = at(&doc,&path)?;
+    if pos >= doc.len() { return None; }
+    if doc[pos] == 123 {
+        let members = member_offsets(&doc,pos)?;
+        return Some(members.len());
+    }
+    let rows = array_offsets(&doc,pos)?;
+    Some(rows.len())
+}
+
+// The value at a path in canonical form. Objects with the same members in
+// another order are equal.
+fn canonical(doc: &[u8], path: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let raw = encoded(&doc,at(&doc,&path)?)?;
+    sorted_ascii(&raw)
+}
+
+// A path of names and indexes. Every part comes from this file.
+fn route(head: &[u8], name: &[u8], tail: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&head);
+    put(&mut out,&name);
+    put(&mut out,&tail);
+    finish(out)
+}
+
+fn copied(out: &mut Vec<u8>, name: &[u8], doc: &[u8], path: &[u8]) -> Option<()> uses alloc,io {
+    let value = encoded(&doc,at(&doc,&path)?)?;
+    add(&mut out,&name,&value,false)
+}
+
+// The edges of the batch as "from->to" with their number of paths.
+fn edges(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let groups = member_offsets(&doc,at(&doc,b"[0,\"batch\",\"paths\"]")?)?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let from = string(&doc,groups[i].key)?;
+        let rows = member_offsets(&doc,groups[i].value)?;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let to = string(&doc,rows[j].key)?;
+            let name = route(&from,b"->",&to)?;
+            let n = unsigned(&doc,rows[j].value)?;
+            add_unsigned(&mut fields,&name,n)?;
+        }
+    }
+    let raw = ordered_object(&fields)?;
+    sorted_ascii(&raw)
+}
+
+fn total(object: &[u8]) -> Option<u64> uses alloc {
+    let doc = checked(&object)?;
+    let rows = member_offsets(&doc,0)?;
+    let mut sum = 0u64;
+    for i in 0usize..rows.len()
+        invariant sum <= LIMIT
+    {
+        if i >= rows.len() { return None; }
+        let n = unsigned(&doc,rows[i].value)?;
+        if n > LIMIT-sum { return None; }
+        sum += n;
+    }
+    Some(sum)
+}
+
+// The reports in one array: production, measurements, steps, paths, safety
+// and controls. Prints the first difference.
+fn bound(doc: &[u8], plan: &[u8]) -> Option<()> uses alloc,io {
+    let file = agree(&doc,b"[0,\"induction\",\"modules\",\"LinkedMachImage\",\"sha256\"]",
+        b"[1,\"integrity\",\"module_sha256\"]")?;
+    require(file,b"different file literal")?;
+    let theorems = b"[\"LinkedService\",\"LinkedMemory\",\"LinkedSeries\",\"LinkedAssertionService\",\"LinkedAssertionControls\"]";
+    let names = array_offsets(&theorems,0)?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&theorems,names[i])?;
+        let path = route(b"[0,\"induction\",\"modules\",\"",&name,b"\",\"theorems\"]")?;
+        let n = count(&doc,&path)?;
+        require(n > 0,b"missing caller proof")?;
+    }
+    let variant = is_text(&doc,b"[0,\"induction\",\"variant\"]",b"collected")?;
+    let source = agree(&doc,b"[0,\"induction\",\"ofuda\"]",b"[0,\"release\",\"ofuda\"]")?;
+    require(variant && source,b"different source evidence")?;
+    let image = b"[1,\"integrity\",\"image_sha256\"]";
+    let a = agree(&doc,b"[0,\"induction\",\"linked_image\",\"image_sha256\"]",&image)?;
+    let b = agree(&doc,b"[2,\"image_sha256\"]",&image)?;
+    let c = agree(&doc,b"[3,\"image_sha256\"]",&image)?;
+    let d = agree(&doc,b"[4,\"image_sha256\"]",&image)?;
+    require(a && b && c && d,b"different chain image")?;
+    for i in 0usize..3usize {
+        let sizes = b"[\"closure\",\"adapter\",\"batch\"]";
+        let regions = array_offsets(&sizes,0)?;
+        if i >= regions.len() { return None; }
+        let name = string(&sizes,regions[i])?;
+        let measured = route(b"[1,\"integrity\",\"",&name,b"_sha256\"]")?;
+        let linked = route(b"[0,\"induction\",\"linked_image\",\"",&name,b"_sha256\"]")?;
+        let stepped = route(b"[2,\"single_step\",\"regions\",\"",&name,b"\",\"sha256\"]")?;
+        let one = agree(&doc,&linked,&measured)?;
+        let two = agree(&doc,&stepped,&measured)?;
+        let reason = route(b"different region ",&name,b"")?;
+        require(one && two,&reason)?;
+    }
+    let body = b"[0,\"induction\",\"batch\"]";
+    let e = agree(&doc,&body,b"[4,\"batch_sha256\"]")?;
+    let f = agree(&doc,&body,b"[5,\"batch\"]")?;
+    let g = agree(&doc,&body,b"[0,\"induction\",\"linked_image\",\"batch_sha256\"]")?;
+    let h = agree(&doc,&body,b"[0,\"lrat\",\"body\"]")?;
+    let k = agree(&doc,&body,b"[0,\"batch\",\"sha256\"]")?;
+    require(e && f && g && h && k,b"different batch")?;
+    symbolic(&doc)?;
+    concrete(&doc)?;
+    archives(&doc,&plan)
+}
+
+// Every feasible path of the batch has a certificate.
+fn symbolic(doc: &[u8]) -> Option<()> uses alloc,io {
+    let expected = edges(&doc)?;
+    let followed = canonical(&doc,b"[3,\"paths\"]")?;
+    let accessed = canonical(&doc,b"[4,\"batch\",\"paths\"]")?;
+    let all = total(&expected)?;
+    require(equal(&expected,&followed) && equal(&expected,&accessed) && all == 60,
+        b"independent control paths differ")?;
+    let merged = overlay(&expected,b"{\"0->-1\":12}")?;
+    let wanted = sorted_ascii(&merged)?;
+    let feasible = canonical(&doc,b"[4,\"batch\",\"feasible_paths\"]")?;
+    require(equal(&feasible,&wanted),b"unexpected path feasibility")?;
+    let body = agree(&doc,b"[3,\"batch_sha256\"]",b"[0,\"induction\",\"batch\"]")?;
+    let pairs = word(&doc,b"[3,\"selector_pairs\"]")?;
+    let proofs = count(&doc,b"[3,\"certificates\"]")?;
+    let rup = word(&doc,b"[3,\"rup\"]")?;
+    let paths = word(&doc,b"[0,\"lrat\",\"paths\"]")?;
+    let originals = count(&doc,b"[0,\"lrat\",\"certificates\"]")?;
+    let refuted = word(&doc,b"[0,\"batch\",\"unsat\"]")?;
+    let stepped = word(&doc,b"[2,\"symbolic_batch\",\"words\"]")?;
+    let reached = word(&doc,b"[4,\"batch\",\"words\"]")?;
+    let words = word(&doc,b"[3,\"words\"]")?;
+    require(body && pairs == 256 && proofs == 60 && rup == 60 && paths == 60 && originals == 60 &&
+        refuted == 70 && stepped == 989 && reached == 989 && words == 989,b"missing symbolic coverage")
+}
+
+fn concrete(doc: &[u8]) -> Option<()> uses alloc,io {
+    let trials = word(&doc,b"[2,\"single_step\",\"trials\"]")?;
+    let mut ok = trials == 16;
+    let sizes = b"[[\"closure\",281],[\"adapter\",77],[\"batch\",989]]";
+    for i in 0usize..3usize {
+        let rows = array_offsets(&sizes,0)?;
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&sizes,rows[i])?;
+        if row.len() != 2 { return None; }
+        let name = string(&sizes,row[0])?;
+        let size = unsigned(&sizes,row[1])?;
+        if size > 1000 { return None; }
+        let one = route(b"[2,\"single_step\",\"regions\",\"",&name,b"\",\"words\"]")?;
+        let two = route(b"[2,\"single_step\",\"regions\",\"",&name,b"\",\"steps\"]")?;
+        let words = word(&doc,&one)?;
+        let steps = word(&doc,&two)?;
+        ok = ok && words == size && steps == 16*size;
+    }
+    require(ok,b"incomplete instruction checks")?;
+    let words = word(&doc,b"[4,\"caller\",\"words\"]")?;
+    let failures = word(&doc,b"[4,\"caller\",\"failure_edges\"]")?;
+    let guards = word(&doc,b"[4,\"caller\",\"guard_paths\"]")?;
+    let success = word(&doc,b"[4,\"caller\",\"success\"]")?;
+    // Both forms of the spans, an object or a list of names, are ordered.
+    let spans = names(&doc,b"[4,\"spans\"]")?;
+    let mut calls = writer();
+    put(&mut calls,b"[");
+    for i in 0u64..16u64 {
+        if i > 15 { return None; }
+        let lo = 65535*i;
+        if i > 0 { put(&mut calls,b","); }
+        put(&mut calls,b"[");
+        number(&mut calls,lo);
+        put(&mut calls,b",");
+        number(&mut calls,if lo+65535 < 1000000 { lo+65535 } else { 1000000 });
+        put(&mut calls,b"]");
+    }
+    put(&mut calls,b"]");
+    let expected = finish(calls)?;
+    let schedule = canonical(&doc,b"[4,\"caller\",\"calls\"]")?;
+    require(words == 358 && failures == 32 && guards == 11 && success == 1 &&
+        equal(&spans,b"{\"batch/1\":0,\"batch/8\":0,\"capture\":0,\"header\":0,\"output\":0,\"slice/1\":0,\"slice/8\":0,\"stack\":0}") &&
+        equal(&schedule,&expected),b"different caller schedule")?;
+    let linked = count(&doc,b"[5,\"rejected\"]")?;
+    let emulated = count(&doc,b"[2,\"controls\",\"unicorn\"]")?;
+    let accesses = count(&doc,b"[4,\"rejected\"]")?;
+    let files = count(&doc,b"[1,\"integrity\",\"rejected\"]")?;
+    require(linked == 16 && emulated == 13 && accesses == 17 && files == 33,b"incomplete negative controls")
+}
+
+fn labels(doc: &[u8], pos: usize) -> Option<Vec<usize>> uses alloc {
+    if pos >= doc.len() { return None; }
+    if doc[pos] != 123 { return array_offsets(&doc,pos); }
+    let members = member_offsets(&doc,pos)?;
+    let mut offsets: Vec<usize> = vec_new();
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let ok = vec_try_reserve(&mut offsets,1);
+        if !ok { return None; }
+        vec_push(&mut offsets,members[i].key);
+    }
+    Some(offsets)
+}
+
+// The names of an object or the distinct texts of a list, as the sorted
+// keys of an object.
+fn names(doc: &[u8], path: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let pos = at(&doc,&path)?;
+    let offsets = labels(&doc,pos)?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let name = string(&doc,offsets[i])?;
+        add_unsigned(&mut fields,&name,0)?;
+    }
+    let raw = ordered_object(&fields)?;
+    sorted_ascii(&raw)
+}
+
+// The studies of the qualification are all but the last standard study.
+fn studies(plan: &[u8]) -> Option<Vec<usize>> uses alloc,io {
+    let offsets = array_offsets(&plan,at(&plan,b"[\"standard\"]")?)?;
+    if offsets.len() != 5 { return None; }
+    let mut first: Vec<usize> = vec_new();
+    for i in 0usize..4usize {
+        if i >= offsets.len() { return None; }
+        let ok = vec_try_reserve(&mut first,1);
+        if !ok { return None; }
+        vec_push(&mut first,offsets[i]);
+    }
+    Some(first)
+}
+
+fn archives(doc: &[u8], plan: &[u8]) -> Option<()> uses alloc,io {
+    let chosen = studies(&plan)?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..chosen.len() {
+        if i >= chosen.len() { return None; }
+        let name = string(&plan,chosen[i])?;
+        add_unsigned(&mut fields,&name,0)?;
+    }
+    let raw = ordered_object(&fields)?;
+    let expected = sorted_ascii(&raw)?;
+    let found = names(&doc,b"[1,\"studies\"]")?;
+    let links = array_offsets(&doc,at(&doc,b"[1,\"links\"]")?)?;
+    require(equal(&found,&expected) && links.len() == 8,b"missing timing archives")?;
+    for i in 0u64..8u64 {
+        for k in 0usize..2usize {
+            let slices = k == 0;
+            let kind = if slices { route(b"\"slices",b"",b"\"")? } else { route(b"\"chain",b"",b"\"")? };
+            let mut start = writer();
+            put(&mut start,b"[1,\"links\",");
+            number(&mut start,i);
+            put(&mut start,b",");
+            put(&mut start,&kind);
+            let link = finish(start)?;
+            let mut other = writer();
+            if slices { put(&mut other,b"[1,\"integrity\",\"slices\","); }
+            else { put(&mut other,b"[1,\"integrity\",\"images\","); }
+            number(&mut other,i);
+            put(&mut other,b",\"image_sha256\"]");
+            let page = finish(other)?;
+            let production = route(b"[0,\"links\",",&kind,b",\"image_sha256\"]")?;
+            let image = route(&link,b",\"image_sha256\"",b"]")?;
+            let rebuilt = route(&link,b",\"rebuild_sha256\"",b"]")?;
+            let function = route(&link,b",\"function_sha256\"",b"]")?;
+            let one = agree(&doc,&production,&image)?;
+            let two = agree(&doc,&rebuilt,&page)?;
+            let three = agree(&doc,&function,b"[0,\"induction\",\"batch\"]")?;
+            require(one && two && three,b"rebuilt link differs from timed reference")?;
+        }
+    }
+    Some(())
+}
+
+// The numbers of signed pages of one kind of link.
+fn pages(out: &mut Writer, doc: &[u8], path: &[u8]) -> Option<()> uses alloc,io {
+    let rows = array_offsets(&doc,at(&doc,&path)?)?;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let pos = at_path(&doc,rows[i],b"[\"signed_pages\"]",0)?;
+        put_json(&mut out,&doc,pos)?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn joined(doc: &[u8], plan: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    bound(&doc,&plan)?;
+    let mut fields: Vec<u8> = vec_new();
+    copied(&mut fields,b"image_sha256",&doc,b"[1,\"integrity\",\"image_sha256\"]")?;
+    copied(&mut fields,b"batch_sha256",&doc,b"[0,\"induction\",\"batch\"]")?;
+    copied(&mut fields,b"ofuda",&doc,b"[0,\"induction\",\"ofuda\"]")?;
+    copied(&mut fields,b"obligations",&doc,b"[0,\"release\",\"obligations\"]")?;
+    copied(&mut fields,b"modules",&doc,b"[0,\"induction\",\"total_modules\"]")?;
+    copied(&mut fields,b"reports",&doc,b"[0,\"induction\",\"total_reports\"]")?;
+    copied(&mut fields,b"caller_reports",&doc,b"[0,\"caller\",\"lean\",\"axiom_reports\"]")?;
+    let caller = word(&doc,b"[4,\"caller\",\"words\"]")?;
+    let batch = word(&doc,b"[4,\"batch\",\"words\"]")?;
+    if caller > LIMIT || batch > LIMIT { return None; }
+    add_unsigned(&mut fields,b"memory_words",caller+batch)?;
+    copied(&mut fields,b"typed_effects",&doc,b"[2,\"symbolic_batch\",\"unsat\"]")?;
+    let mut signed = writer();
+    put(&mut signed,b"{\"slices\":");
+    pages(&mut signed,&doc,b"[1,\"integrity\",\"slices\"]")?;
+    put(&mut signed,b",\"chain\":");
+    pages(&mut signed,&doc,b"[1,\"integrity\",\"images\"]")?;
+    put(&mut signed,b"}");
+    let table = finish(signed)?;
+    add(&mut fields,b"signed_pages",&table,false)?;
+    copied(&mut fields,b"independent_rup",&doc,b"[3,\"rup\"]")?;
+    copied(&mut fields,b"original_rup",&doc,b"[0,\"lrat\",\"paths\"]")?;
+    let feasible = canonical(&doc,b"[4,\"batch\",\"feasible_paths\"]")?;
+    let reachable = total(&feasible)?;
+    add_unsigned(&mut fields,b"feasible_in_access_model",reachable)?;
+    let calls = count(&doc,b"[4,\"caller\",\"calls\"]")?;
+    add_unsigned(&mut fields,b"calls",calls as u64)?;
+    copied(&mut fields,b"failure_edges",&doc,b"[4,\"caller\",\"failure_edges\"]")?;
+    let regions = member_offsets(&doc,at(&doc,b"[2,\"single_step\",\"regions\"]")?)?;
+    let mut steps = 0u64;
+    for i in 0usize..regions.len()
+        invariant steps <= LIMIT
+    {
+        if i >= regions.len() { return None; }
+        let n = unsigned(&doc,at_path(&doc,regions[i].value,b"[\"steps\"]",0)?)?;
+        if n > LIMIT-steps { return None; }
+        steps += n;
+    }
+    add_unsigned(&mut fields,b"steps",steps)?;
+    let edges_text = edges(&doc)?;
+    let paths = total(&edges_text)?;
+    add_unsigned(&mut fields,b"paths",paths)?;
+    let rows = member_offsets(&doc,at(&doc,b"[1,\"studies\"]")?)?;
+    let mut trials: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i].key)?;
+        let whole = encoded(&doc,rows[i].value)?;
+        let first = remove_member(&whole,0,b"builds")?;
+        let short = remove_member(&first,0,b"blocks")?;
+        add(&mut trials,&name,&short,false)?;
+    }
+    let scores = ordered_object(&trials)?;
+    add(&mut fields,b"studies",&scores,false)?;
+    ordered_object(&fields)
+}
+
+// Ten changes of the checked reports. The join must refuse each of them
+// for the given reason. A row has the path, the new value, the name of the
+// control and the reason.
+fn changes() -> Option<Vec<u8>> uses alloc {
+    checked(b"[[[0,\"release\",\"ofuda\"],\"\",\"release/ofuda\",\"different source evidence\"],
+        [[1,\"integrity\",\"module_sha256\"],\"\",\"integrity/module_sha256\",\"different file literal\"],
+        [[1,\"links\",7,\"slices\",\"rebuild_sha256\"],\"\",\"links/-1/slices/rebuild_sha256\",\"rebuilt link differs from timed reference\"],
+        [[2,\"image_sha256\"],\"\",\"image_sha256\",\"different chain image\"],
+        [[2,\"single_step\",\"regions\",\"adapter\",\"steps\"],0,\"single_step/regions/adapter/steps\",\"incomplete instruction checks\"],
+        [[3,\"paths\",\"761->-1\"],0,\"paths/761->-1\",\"independent control paths differ\"],
+        [[3,\"certificates\"],{},\"certificates\",\"missing symbolic coverage\"],
+        [[4,\"caller\",\"calls\",15,1],999999,\"caller/calls/-1/1\",\"different caller schedule\"],
+        [[4,\"batch\",\"feasible_paths\",\"761->761\"],0,\"batch/feasible_paths/761->761\",\"unexpected path feasibility\"],
+        [[5,\"batch\"],\"\",\"batch\",\"different batch\"]]")
+}
+
+pub fn edited(reports: &[u8], k: usize) -> Option<Vec<u8>> {
+    if reports.len() == 0 { return None; }
+    let doc = checked(&reports)?;
+    let table = changes()?;
+    let rows = array_offsets(&table,0)?;
+    if k >= rows.len() { return None; }
+    let row = array_offsets(&table,rows[k])?;
+    if row.len() != 4 { return None; }
+    let path = encoded(&table,row[0])?;
+    let value = encoded(&table,row[1])?;
+    let pos = at(&doc,&path)?;
+    let before = encoded(&doc,pos)?;
+    require(!equal(&before,&value),b"ineffective binding control")?;
+    replace_value(&doc,pos,&value)
+}
+
+pub fn control(k: usize) -> Option<Vec<u8>> {
+    let table = changes()?;
+    let rows = array_offsets(&table,0)?;
+    if k >= rows.len() || k >= 10 { return None; }
+    let row = array_offsets(&table,rows[k])?;
+    if row.len() != 4 { return None; }
+    let name = string(&table,row[2])?;
+    let reason = string(&table,row[3])?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,&name,&reason,true)?;
+    ordered_object(&fields)
+}
+
+pub fn summary(reports: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    if reports.len() == 0 { return None; }
+    let doc = checked(&reports)?;
+    let pins = checked(&plan)?;
+    joined(&doc,&pins)
+}
+
+// The digests of the clocks of one study, in the order of their names.
+fn identity(out: &mut Pool, doc: &[u8], trial: usize) -> Option<Vec<u8>> uses alloc,io {
+    let rows = member_offsets(&doc,at_path(&doc,trial,b"[\"blocks\"]",0)?)?;
+    let mut fields: Vec<u8> = vec_new();
+    let mut fresh = rows.len() == 36;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i].key)?;
+        let digest = string(&doc,at_path(&doc,rows[i].value,b"[\"sha256\"]",0)?)?;
+        let known = size(&out);
+        let id = intern(&mut out,&digest)?;
+        fresh = fresh && id == known;
+        add(&mut fields,&name,&digest,true)?;
+    }
+    require(fresh,b"changed or repeated clock block")?;
+    let raw = ordered_object(&fields)?;
+    let sorted = sorted_ascii(&raw)?;
+    spaced(&sorted)
+}
+
+// The parts in one array: the audit of the signed chain links, the audit
+// of the slices, the studies by name and the comparison of each link with
+// the reference.
+pub fn measurements(parts: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    if parts.len() == 0 { return None; }
+    let doc = checked(&parts)?;
+    let pins = checked(&plan)?;
+    let chosen = studies(&pins)?;
+    let slices = array_offsets(&doc,at(&doc,b"[1]")?)?;
+    require(slices.len() == 8,b"wrong slice count")?;
+    let images = array_offsets(&doc,at(&doc,b"[0,\"images\"]")?)?;
+    let links = array_offsets(&doc,at(&doc,b"[3]")?)?;
+    let body = at(&doc,b"[0,\"batch_sha256\"]")?;
+    let clocks = array_offsets(&pins,at(&pins,b"[\"standard_clocks\"]")?)?;
+    let mut seen = pool();
+    let mut records: Vec<u8> = vec_new();
+    for i in 0usize..chosen.len() {
+        if i >= chosen.len() || i >= clocks.len() || i > 3 { return None; }
+        let name = string(&pins,chosen[i])?;
+        let select = route(b"[2,\"",&name,b"\"]")?;
+        let trial = at(&doc,&select)?;
+        let text = identity(&mut seen,&doc,trial)?;
+        let digest = hex(&text);
+        let pin = string(&pins,clocks[i])?;
+        require(equal(&digest,&pin),b"changed or repeated clock block")?;
+        let builds = array_offsets(&doc,at_path(&doc,trial,b"[\"builds\"]",0)?)?;
+        if builds.len() != 2 { return None; }
+        for j in 0usize..2usize {
+            let n = 2*i+j;
+            if j >= builds.len() || n >= images.len() || n >= slices.len() || n >= links.len() { return None; }
+            let timed = at_path(&doc,builds[j],b"[\"images\",\"chain\"]",0)?;
+            let signed = at_path(&doc,images[n],b"[\"image_sha256\"]",0)?;
+            require(same(&doc,timed,signed),b"timing link differs from signed pages")?;
+            let part = at_path(&doc,builds[j],b"[\"images\",\"slices\"]",0)?;
+            let page = at_path(&doc,slices[n],b"[\"image_sha256\"]",0)?;
+            require(same(&doc,part,page),b"slice link differs from signed pages")?;
+            let batch = at_path(&doc,builds[j],b"[\"batch\"]",0)?;
+            section(&doc,links[n],b"slices",part,batch,body)?;
+            section(&doc,links[n],b"chain",timed,batch,body)?;
+        }
+        let whole = encoded(&doc,trial)?;
+        add(&mut records,&name,&whole,false)?;
+    }
+    if links.len() != 8 { return None; }
+    let table = encoded(&doc,at(&doc,b"[1]")?)?;
+    let audit = encoded(&doc,at(&doc,b"[0]")?)?;
+    let integrity = set_member(&audit,0,b"slices",&table)?;
+    let all = ordered_object(&records)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"integrity",&integrity,false)?;
+    copied(&mut fields,b"links",&doc,b"[3]")?;
+    add(&mut fields,b"studies",&all,false)?;
+    ordered_object(&fields)
+}
+
+// The timed section of one link has the audited code and the same 16
+// sections as the reference.
+fn section(doc: &[u8], link: usize, kind: &[u8], image: usize, batch: usize, body: usize) -> Option<()> uses alloc,io {
+    let path = route(b"[\"",&kind,b"\"]")?;
+    let row = at_path(&doc,link,&path,0)?;
+    let sections = unsigned(&doc,at_path(&doc,row,b"[\"sections\"]",0)?)?;
+    let rebuilt = at_path(&doc,row,b"[\"rebuild_sha256\"]",0)?;
+    let function = at_path(&doc,row,b"[\"function_sha256\"]",0)?;
+    require(sections == 16 && same(&doc,rebuilt,image) && same(&doc,function,batch) && same(&doc,batch,body),
+        b"unbound timed section")
+}
+
+// The array holds the summary, the measurements, the access report and the
+// architecture report.
+fn architectural(doc: &[u8], decoder: &[u8]) -> Option<()> uses alloc,io {
+    let a = agree(&doc,b"[3,\"image_sha256\"]",b"[0,\"image_sha256\"]")?;
+    let b = agree(&doc,b"[2,\"image_sha256\"]",b"[0,\"image_sha256\"]")?;
+    let c = agree(&doc,b"[3,\"batch_sha256\"]",b"[0,\"batch_sha256\"]")?;
+    let d = agree(&doc,b"[2,\"batch_sha256\"]",b"[0,\"batch_sha256\"]")?;
+    require(a && b && c && d,b"different architecture input")?;
+    let sizes = b"[[\"closure\",281],[\"adapter\",77],[\"batch\",989],[\"thunk\",10],[\"handler\",91]]";
+    let found = names(&doc,b"[3,\"regions\"]")?;
+    let mut ok = equal(&found,b"{\"adapter\":0,\"batch\":0,\"closure\":0,\"handler\":0,\"thunk\":0}");
+    require(ok,b"missing architecture checks")?;
+    let mut labels: Vec<u8> = vec_new();
+    let rows = array_offsets(&sizes,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&sizes,rows[i])?;
+        if row.len() != 2 { return None; }
+        let name = string(&sizes,row[0])?;
+        let size = unsigned(&sizes,row[1])?;
+        if size > 1000 { return None; }
+        let one = route(b"[3,\"regions\",\"",&name,b"\",\"words\"]")?;
+        let two = route(b"[3,\"regions\",\"",&name,b"\",\"unsat\"]")?;
+        let words = word(&doc,&one)?;
+        let refuted = word(&doc,&two)?;
+        ok = ok && words == size && refuted == size;
+        for k in 0u64..32u64 {
+            if k > 31 { return None; }
+            let lo = 32*k;
+            if lo < size {
+                let mut label = writer();
+                put(&mut label,&name);
+                put(&mut label,b"-");
+                number(&mut label,lo);
+                put(&mut label,b"-");
+                number(&mut label,if lo+32 < size { lo+31 } else { size-1 });
+                let text = finish(label)?;
+                add_unsigned(&mut labels,&text,0)?;
+            }
+        }
+    }
+    require(ok,b"missing architecture checks")?;
+    for i in 0usize..3usize {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&sizes,rows[i])?;
+        if row.len() != 2 { return None; }
+        let name = string(&sizes,row[0])?;
+        let one = route(b"[3,\"regions\",\"",&name,b"\",\"sha256\"]")?;
+        let two = route(b"[1,\"integrity\",\"",&name,b"_sha256\"]")?;
+        let equal_region = agree(&doc,&one,&two)?;
+        require(equal_region,b"different architectural region")?;
+    }
+    let raw = ordered_object(&labels)?;
+    let expected = sorted_ascii(&raw)?;
+    let certificates = names(&doc,b"[3,\"certificates\"]")?;
+    require(equal(&certificates,&expected),b"incomplete architecture certificates")?;
+    let pinned = is_text(&doc,b"[3,\"sail\",\"sha256\"]",&decoder)?;
+    let words = word(&doc,b"[3,\"sail\",\"words\"]")?;
+    let ext = word(&doc,b"[3,\"sail\",\"ext\"]")?;
+    let checked_ext = word(&doc,b"[3,\"regions\",\"batch\",\"ext\"]")?;
+    require(pinned && words == 1448 && ext == 16 && checked_ext == 16,b"incomplete Sail comparison")?;
+    let stop = word(&doc,b"[3,\"stop_pc\"]")?;
+    let rejected = count(&doc,b"[3,\"rejected\"]")?;
+    let runtime = count(&doc,b"[3,\"runtime_rejected\"]")?;
+    require(stop == 0x214c8 && rejected == 13 && runtime == 8,b"missing architecture controls")
+}
+
+pub fn regions(reports: &[u8], decoder: &[u8]) -> Option<Vec<u8>> {
+    if reports.len() == 0 { return None; }
+    let doc = checked(&reports)?;
+    architectural(&doc,&decoder)?;
+    copy(b"ok")
+}
+
+fn summed(doc: &[u8], name: &[u8]) -> Option<u64> uses alloc,io {
+    let rows = member_offsets(&doc,at(&doc,b"[3,\"regions\"]")?)?;
+    let path = route(b"[\"",&name,b"\"]")?;
+    let mut sum = 0u64;
+    for i in 0usize..rows.len()
+        invariant sum <= LIMIT
+    {
+        if i >= rows.len() { return None; }
+        let n = unsigned(&doc,at_path(&doc,rows[i].value,&path,0)?)?;
+        if n > LIMIT-sum { return None; }
+        sum += n;
+    }
+    Some(sum)
+}
+
+pub fn architecture(reports: &[u8], decoder: &[u8], layout: &[u8]) -> Option<Vec<u8>> {
+    if reports.len() == 0 { return None; }
+    let doc = checked(&reports)?;
+    architectural(&doc,&decoder)?;
+    let place = checked(&layout)?;
+    let mut fields: Vec<u8> = vec_new();
+    add_unsigned(&mut fields,b"words",1448)?;
+    let pcode = summed(&doc,b"pcode")?;
+    add_unsigned(&mut fields,b"pcode",pcode)?;
+    let paths = summed(&doc,b"local_paths")?;
+    add_unsigned(&mut fields,b"local_paths",paths)?;
+    let certificates = names(&doc,b"[3,\"certificates\"]")?;
+    let entries = member_offsets(&certificates,0)?;
+    add_unsigned(&mut fields,b"certificates",entries.len() as u64)?;
+    let masks = count(&doc,b"[3,\"sail\",\"first_masks\"]")?;
+    add_unsigned(&mut fields,b"first_masks",masks as u64)?;
+    copied(&mut fields,b"ext",&doc,b"[3,\"sail\",\"ext\"]")?;
+    add(&mut fields,b"stop_pc",b"0x214c8",true)?;
+    copied(&mut fields,b"stack_bytes",&place,b"[\"stack_bytes\"]")?;
+    copied(&mut fields,b"panic_bytes",&place,b"[\"panic_bytes\"]")?;
+    copied(&mut fields,b"separated_pairs",&place,b"[\"separated_pairs\"]")?;
+    copied(&mut fields,b"operands",&place,b"[\"operands\"]")?;
+    add_unsigned(&mut fields,b"rejected",21)?;
+    let entry = ordered_object(&fields)?;
+    let base = encoded(&doc,at(&doc,b"[0]")?)?;
+    set_member(&base,0,b"architecture",&entry)
+}
