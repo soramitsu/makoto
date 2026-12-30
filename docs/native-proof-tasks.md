@@ -42947,6 +42947,16 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   covered 74 executable bodies, 13 input clauses and 72 output clauses.
   There were 80 ordinary expressions and five field refinements.
   Bounds for each reached sequence index require a separate proof.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedIndexProbe.lean" /tmp/windows-pair/inputs`.
+  [The index check](../formal/lean/audit/S1/HostTypedIndexed.lean)
+  checked two reads on entry and 61 on return across 74 executable
+  bodies in 15 packages. Fourteen invalid paths failed. The result
+  covers reads directly in clauses on calls meeting the preconditions.
+* The same paired replay checks
+  [refusal cleanup](../formal/lean/audit/S1/HostTypedEnforced.lean)
+  with an arbitrary existing pool. The [budget proof](../formal/lean/audit/S1/HostTypedHeightTransfer.lean)
+  transfers the two minima between cursors. General spawn targets
+  and correspondence to native scheduling remain open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -42986,8 +42996,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 32,800 declarations and 6,412 named conclusions
-in 2,268 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 33,336 declarations and 6,505 named conclusions
+in 2,295 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

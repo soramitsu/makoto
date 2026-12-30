@@ -6451,6 +6451,25 @@ clauses, and the five recognized refinements still read the actual
 fields. Sequence lookup has the documented default in the model.
 A type proof alone does not show that every index is in range.
 
+[The cursor transfer](HostTypedHeightTransfer.lean) preserves the
+least pair of limits and the terminal result after erasing the
+cursor. The two interpreters can use any common stream of answers.
+
+[The refusal proof](HostTypedRefusalDisposed.lean) follows the
+captured Shared clone into the destructor on a refused spawn.
+It keeps the two parent cells, the task registry and the next
+identifier unchanged even with other live or completed workers.
+[The source result](HostTypedEnforced.lean) applies the check for
+all the admitted drivers and slices.
+
+[The read proof](HostTypedIndexed.lean) uses the successful call
+to recover the return conditions. For each guarded index directly
+in an executable clause, [the path proof](HostTypedIndexPath.lean)
+supplies the actual child. The check follows implications, ordered
+conjunctions, option cases and bounded universal quantifiers. This
+uses admissible inputs satisfying the preconditions. Indexing inside
+the bodies of called definitions requires a separate argument.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
