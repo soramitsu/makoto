@@ -1,0 +1,236 @@
+// Text operations on the strings of a template.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json_value::string;
+use std::json_string::encode_ascii;
+
+fn word(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn run(text: &[u8], from: usize) -> usize {
+    if from > text.len() { return text.len(); }
+    for i in from..text.len() {
+        if !word(text[i]) { return i; }
+    }
+    text.len()
+}
+
+// Every `slot = zexecute_NAME(arguments);` of a decoder in source order.
+pub fn calls(value: &[u8]) -> Option<Vec<u8>> {
+    let text = string(&value,0)?;
+    let mut out = writer();
+    let mut any = false;
+    let mut from = 0usize;
+    put(&mut out,b"[");
+    for _i in 0usize..text.len() {
+        let at = std::bytes::find(&text,b" = zexecute_",from);
+        if at < from || at >= text.len() { break; }
+        from = at+1;
+        let mut left = at;
+        while left > 0 && left <= text.len() && word(text[left-1])
+            decreases left
+        { left -= 1; }
+        let name = at+3;
+        if left >= at || text[left] != 122 || at-left < 2 || name > text.len() { continue; }
+        let open = run(&text,name);
+        if open < name || open >= text.len() || open-name < 10 || text[open] != 40 { continue; }
+        let close = std::bytes::find(&text,b");",open);
+        if close <= open+1 || close >= text.len() { continue; }
+        let stop = std::bytes::find(&text,b";",open);
+        let line = std::bytes::find(&text,b"\n",open);
+        if stop < close || line < close { continue; }
+        if any { put(&mut out,b","); }
+        any = true;
+        let slot = encode_ascii(&text[left..at])?;
+        let target = encode_ascii(&text[name..open])?;
+        let arguments = encode_ascii(&text[open+1..close])?;
+        put(&mut out,b"[");
+        put(&mut out,&slot);
+        put(&mut out,b",");
+        put(&mut out,&target);
+        put(&mut out,b",");
+        put(&mut out,&arguments);
+        put(&mut out,b"]");
+        from = close;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// The parameter list of a complete generated definition of one name.
+pub fn parameters(name: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    let key = string(&name,0)?;
+    let text = string(&code,0)?;
+    let left = std::bytes::concat(b"unit ",&key)?;
+    let head = std::bytes::concat(&left,b"(")?;
+    if !starts_with(&text,&head) || head.len() > text.len() { return None; }
+    let close = std::bytes::find(&text,b")",head.len());
+    if close <= head.len() || close >= text.len() { return None; }
+    let stop = std::bytes::find(&text,b";",0);
+    let line = std::bytes::find(&text,b"\n",0);
+    if stop < close || line < close { return None; }
+    let body = std::bytes::find(&text,b")\n{\n",head.len());
+    if body < close || body != line-1 || body+4 > text.len() { return None; }
+    if text.len()-body < 6 || !std::bytes::ends_with(&text,b"\n}") { return None; }
+    encode_ascii(&text[head.len()..body])
+}
+
+pub fn digest(value: &[u8]) -> Option<Vec<u8>> {
+    let text = string(&value,0)?;
+    let sum = std::sha256::hex(&text);
+    encode_ascii(&sum)
+}
+
+pub fn occurrences(value: &[u8], part: &[u8]) -> Option<usize> {
+    let text = string(&value,0)?;
+    let key = string(&part,0)?;
+    if key.len() == 0 { return None; }
+    Some(std::bytes::occurrences(&text,&key))
+}
+
+pub fn split(value: &[u8], separator: &[u8]) -> Option<Vec<u8>> {
+    let text = string(&value,0)?;
+    let mark = string(&separator,0)?;
+    if mark.len() == 0 { return None; }
+    let mut out = writer();
+    let mut from = 0usize;
+    put(&mut out,b"[");
+    for i in 0usize..text.len() {
+        let at = std::bytes::find(&text,&mark,from);
+        if at < from || at >= text.len() || at+mark.len() > text.len() { break; }
+        let part = encode_ascii(&text[from..at])?;
+        put(&mut out,&part);
+        put(&mut out,b",");
+        from = at+mark.len();
+        if from > text.len() { return None; }
+    }
+    if from > text.len() { return None; }
+    let last = encode_ascii(&text[from..text.len()])?;
+    put(&mut out,&last);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// An edit that finds nothing to change is refused.
+pub fn edited(value: &[u8], before: &[u8], after: &[u8], every: bool) -> Option<Vec<u8>> {
+    let text = string(&value,0)?;
+    let part = string(&before,0)?;
+    let new = string(&after,0)?;
+    if part.len() == 0 || std::bytes::find(&text,&part,0) >= text.len() { return None; }
+    if every {
+        let data = std::source_text::replace_all(&text,&part,&new)?;
+        return encode_ascii(&data);
+    }
+    let data = std::source_text::replace_first(&text,&part,&new)?;
+    encode_ascii(&data)
+}
+
+// The end of the last declaration `KIND NAME(...);` above a position.
+fn declared_above(source: &[u8], stop: usize, kind: &[u8], name: &[u8]) -> Option<usize>
+    uses alloc
+    ensures match result { Some(n) => n <= stop, None => true, }
+{
+    if stop > source.len() { return None; }
+    let mut head = writer();
+    put(&mut head,b"\n");
+    put(&mut head,&kind);
+    put(&mut head,b" ");
+    put(&mut head,&name);
+    put(&mut head,b"(");
+    let needle = finish(head)?;
+    let at = std::source_text::find_last(&source[0..stop],&needle);
+    if at >= stop { return None; }
+    let end = std::bytes::find(&source,b");\n",at);
+    if end >= stop || stop-end < 3 { return None; }
+    Some(end+3)
+}
+
+// Cut named pieces from a large source. Each row has a label and the name
+// of a half-open range in the index. A third element names the result type
+// of a function and selects the text between its declaration and the range.
+pub fn pieces(source: &[u8], spans: &[u8], rows: &[u8]) -> Option<Vec<u8>> {
+    let ranges = std::json_text::compact(&spans)?;
+    let list = std::json_text::compact(&rows)?;
+    let table = std::json_object::index(&ranges,0)?;
+    let items = std::json_value::array_offsets(&list,0)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let pair = std::json_value::array_offsets(&list,items[i])?;
+        if pair.len() != 2 && pair.len() != 3 { return None; }
+        let name = string(&list,pair[1])?;
+        let at = std::json_object::get(&table,&name)?;
+        let range = std::json_value::array_offsets(&ranges,at)?;
+        if range.len() != 2 { return None; }
+        let a = std::json_value::unsigned(&ranges,range[0])?;
+        let b = std::json_value::unsigned(&ranges,range[1])?;
+        if a > b || b > source.len() as u64 { return None; }
+        let mut first = a as usize;
+        let mut stop = b as usize;
+        if pair.len() == 3 {
+            let kind = string(&list,pair[2])?;
+            let above = declared_above(&source,first,&kind,&name)?;
+            stop = first;
+            first = above;
+        }
+        if first > stop || stop > source.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&list,pair[0])?;
+        put(&mut out,b":");
+        let text = encode_ascii(&source[first..stop])?;
+        put(&mut out,&text);
+    }
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    if !std::json_object::unique_names(&data) { return None; }
+    Some(data)
+}
+
+// Declare the state that a C trial observes. Structure and enumeration
+// layouts come from the model, and every external declaration must match a
+// complete line of it.
+pub fn interface(model: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    let doc = std::json_text::compact(&plan)?;
+    let table = std::json_object::index(&doc,0)?;
+    let layouts = std::json_object::get(&table,b"layouts")?;
+    let externs = std::json_object::get(&table,b"externs")?;
+    let tags = std::json_value::array_offsets(&doc,layouts)?;
+    let mut out = writer();
+    for i in 0usize..tags.len() {
+        if i >= tags.len() { return None; }
+        let tag = string(&doc,tags[i])?;
+        let head = std::bytes::concat(b"\n",&tag)?;
+        let needle = std::bytes::concat(&head,b" {")?;
+        let at = std::bytes::find(&model,&needle,0);
+        if at >= model.len() || needle.len() > model.len()-at { return None; }
+        let close = std::bytes::find(&model,b"};",at+needle.len());
+        if close >= model.len() || close+2 > model.len() || at+1 > close { return None; }
+        let first = at+needle.len();
+        if first > close { return None; }
+        if std::bytes::find(&model[first..close],b"{",0) < close-first { return None; }
+        put(&mut out,&model[at+1..close+2]);
+        put(&mut out,b"\n");
+    }
+    let rows = std::json_value::array_offsets(&doc,externs)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pair = std::json_value::array_offsets(&doc,rows[i])?;
+        if pair.len() != 2 { return None; }
+        let line = string(&doc,pair[0])?;
+        let left = std::bytes::concat(b"\n",&line)?;
+        let whole = std::bytes::concat(&left,b"\n")?;
+        if std::bytes::find(&model,&whole,0) >= model.len() { return None; }
+        let text = string(&doc,pair[1])?;
+        put(&mut out,b"extern ");
+        put(&mut out,&text);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}

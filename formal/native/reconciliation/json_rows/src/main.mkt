@@ -1,0 +1,168 @@
+// Compose reader requests from the records of several documents.
+mod compose;
+mod functions;
+mod ordering;
+mod source;
+
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+
+fn absent(at: usize) -> bool uses env {
+    let mut buffer = [0u8;1];
+    let size = os_arg(at,&mut buffer);
+    size == -2
+}
+
+fn mapped(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let single = equal(&mode,b"one");
+    let mut at = 2usize;
+    let mut rows: Vec<u8> = vec_new();
+    if single {
+        let saved = std::bytes::append(&mut rows,b"null");
+        if !saved { return None; }
+    } else {
+        let raw = read_argument(2,1073741824)?;
+        let saved = std::bytes::append(&mut rows,&raw);
+        if !saved { return None; }
+        at = 3;
+    }
+    let form = path_argument(at)?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut texts: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..32 {
+        let next = at+1+2*i;
+        if absent(next) { break; }
+        let name = path_argument(next)?;
+        let text = read_argument(next+1,1073741824)?;
+        let room = vec_try_reserve(&mut names,1);
+        if !room { return None; }
+        vec_push(&mut names,name);
+        let room = vec_try_reserve(&mut texts,1);
+        if !room { return None; }
+        vec_push(&mut texts,text);
+    }
+    compose::compose(&mode,&rows,&form,&names,&texts)
+}
+
+// A slice keeps the size of the requests to one reader bounded.
+fn slice() -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(2,1073741824)?;
+    let from = path_argument(3)?;
+    let count = path_argument(4)?;
+    let first = std::decimal::canonical_u64(&from)?;
+    let limit = std::decimal::canonical_u64(&count)?;
+    let list = compose::elements(&raw)?;
+    let items = array_offsets(&list,0)?;
+    let mut out = writer();
+    let mut any = false;
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        if (i as u64) < first { continue; }
+        if (i as u64)-first >= limit { break; }
+        if any { put(&mut out,b","); }
+        any = true;
+        put_json(&mut out,&list,items[i])?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn cut() -> Option<Vec<u8>> uses alloc,env,fs {
+    let text = read_argument(2,1073741824)?;
+    let spans = read_argument(3,1073741824)?;
+    let rows = read_argument(4,1073741824)?;
+    source::pieces(&text,&spans,&rows)
+}
+
+fn declared() -> Option<Vec<u8>> uses alloc,env,fs {
+    let model = read_argument(2,1073741824)?;
+    let plan = read_argument(3,1048576)?;
+    source::interface(&model,&plan)
+}
+
+// The text that Python prints for a dictionary, a list or a Counter.
+fn shown(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(2,1073741824)?;
+    let text = compact(&raw)?;
+    if !equal(&mode,b"counter") { return std::json_display::diagnostic(&text); }
+    let pairs = compose::elements(&text)?;
+    ordering::counter(&pairs)
+}
+
+// Read JSON lines from several files into one array.
+fn unlines() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut out = writer();
+    let mut any = false;
+    put(&mut out,b"[");
+    for i in 2usize..100000 {
+        if absent(i) {
+            put(&mut out,b"]");
+            return finish(out);
+        }
+        let raw = read_argument(i,1073741824)?;
+        let mut from = 0usize;
+        for _j in 0usize..raw.len() {
+            if from >= raw.len() { break; }
+            let stop = std::bytes::find(&raw,b"\n",from);
+            if stop < from || stop >= raw.len() { return None; }
+            let line = compact(&raw[from..stop])?;
+            if any { put(&mut out,b","); }
+            any = true;
+            put(&mut out,&line);
+            from = stop+1;
+        }
+    }
+    None
+}
+
+// Join the arrays that several calls returned.
+fn gathered() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut values: Vec<Vec<u8>> = vec_new();
+    for i in 2usize..100000 {
+        if absent(i) { return functions::call(b"chain",&values); }
+        let raw = read_argument(i,1073741824)?;
+        let text = compact(&raw)?;
+        let room = vec_try_reserve(&mut values,1);
+        if !room { return None; }
+        vec_push(&mut values,text);
+    }
+    None
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    if equal(&mode,b"interface") { return declared(); }
+    if equal(&mode,b"python") || equal(&mode,b"counter") { return shown(&mode); }
+    if equal(&mode,b"map") || equal(&mode,b"lines") || equal(&mode,b"select") ||
+       equal(&mode,b"table") || equal(&mode,b"one") { return mapped(&mode); }
+    if equal(&mode,b"slice") { return slice(); }
+    if equal(&mode,b"cut") { return cut(); }
+    if equal(&mode,b"unlines") { return unlines(); }
+    if equal(&mode,b"gather") { return gathered(); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mode = match path_argument(1) { Some(word) => word, None => { return 2; }, };
+    let data = match run(&mode) {
+        Some(text) => text,
+        None => { eprint_bytes(b"invalid rows or template\n"); return 1; },
+    };
+    if equal(&mode,b"lines") || equal(&mode,b"interface") { print_bytes(&data); return 0; }
+    if equal(&mode,b"python") || equal(&mode,b"counter") {
+        print_bytes(&data);
+        print_bytes(b"\n");
+        return 0;
+    }
+    match std::json_order::sorted_ascii(&data) {
+        Some(text) => { print_bytes(&text); print_bytes(b"\n"); 0 },
+        None => { eprint_bytes(b"invalid result\n"); 1 },
+    }
+}
