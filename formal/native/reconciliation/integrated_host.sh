@@ -226,10 +226,12 @@ host_options() {
         [ -n "$host_value" ] || misuse "argument --$host_name: expected one argument"
         eval "opt_$host_key=\$host_value"
     done
+    host_missing=
     for host_name in $host_required; do
-        eval "value=\$opt_$(printf %s "$host_name" | tr - _)"
-        [ -n "$host_value" ] || misuse "the following arguments are required: --$host_name"
+        eval "host_value=\$opt_$(printf %s "$host_name" | tr - _)"
+        [ -n "$host_value" ] || host_missing="$host_missing, --$host_name"
     done
+    [ -z "$host_missing" ] || misuse "the following arguments are required: ${host_missing#, }"
     if [ -n "$opt_out" ] && [ -n "$opt_archive" ]; then
         misuse 'argument --archive: not allowed with argument --out'
     fi
