@@ -39077,6 +39077,16 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   as well as missing and ambiguous binder names. The accompanying
   [source theorem](../formal/lean/audit/S1/HostTypedClockBound.lean)
   uses the same packet for all body and declaration judgments.
+* Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedDefsProbe.lean" /tmp/windows-pair/{inputs,x86_64,aarch64} formal/lean/Makoto/Prelude.lean`
+  in Bash. [The declaration replay](../formal/lean/audit/S1/HostTypedDefsProbe.lean)
+  checked 30 prelude and 30 definition fields. It rejected 23
+  changes to declarations, expression forms, bytes or packet fields.
+* Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedMainProbe.lean" /tmp/windows-pair/inputs`.
+  [The entry check](../formal/lean/audit/S1/HostTypedMainProbe.lean)
+  accepted all 15 entries and rejected 90 mutations. Thirteen
+  require return with sufficient resources. Gate and Echo permit
+  divergence. The [combined proof](../formal/lean/audit/S1/HostTypedReleaseMain.lean)
+  uses these same entry checks and both sets of Windows files.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -39116,8 +39126,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 30,867 declarations and 5,919 named conclusions
-in 2,127 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 30,962 declarations and 5,942 named conclusions
+in 2,138 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

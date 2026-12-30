@@ -6262,6 +6262,24 @@ and for the single Echo entry under the reference policies.
 The result quantifies over admitted calls and supported programs.
 It does not cover arbitrary rules v2 Core or the entire runtime.
 
+[The combined release rule](HostTypedRelease.lean) checks the
+supplied prelude bytes and [regenerates the definitions](HostTypedDefsBinding.lean)
+from the same decoded Core used to prove the packet. At each public
+position [the source statement](HostTypedGoalWindows.lean), goal
+digest and addressed proof bytes agree on the claim. Certificate
+addresses are computed separately on the two targets.
+
+[The entry consequence](HostTypedReleaseMain.lean) instantiates
+the package proof at the decoded main function, checking its body,
+empty parameter list and empty preconditions. For every input stream,
+allocator and budget it derives [ordinary store safety](HostTypedMainStores.lean)
+up to return, limit or service handoff. The service judgment excludes
+refused and stuck non-exit states and task faults. It does not prove
+preservation of every worker's local store after handoff. For a total
+entry the result additionally gives return above sufficient bounds.
+These are conditions of this checked fragment. General rules v2
+coverage and correspondence with production validation remain open.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
