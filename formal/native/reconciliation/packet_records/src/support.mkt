@@ -1,0 +1,163 @@
+// Every reader refuses with one line on standard error. The caller then
+// stops, so no later record is read and nothing is printed.
+use std::byte_fields::text_line;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::string;
+
+pub fn refuse(text: &[u8]) -> Option<()> {
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+    None
+}
+
+pub fn check(ok: bool, text: &[u8]) -> Option<()> {
+    if ok { return Some(()); }
+    refuse(&text)
+}
+
+pub fn named(ok: bool, text: &[u8], name: &[u8]) -> Option<()> {
+    if ok { return Some(()); }
+    eprint_bytes(&text);
+    refuse(&name)
+}
+
+fn base(name: &[u8]) -> Vec<u8> uses alloc {
+    match std::path::file_name(&name) { Some(last) => last, None => vec_new(), }
+}
+
+pub fn load(root: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    let label = base(&name);
+    match std::fs::read(&path,limit) {
+        Ok(data) => Some(data),
+        Err(_) => { named(false,b"bad input ",&label)?; None },
+    }
+}
+
+pub fn pinned(root: &[u8], name: &[u8], limit: usize, digest: &[u8]) -> Option<Vec<u8>> {
+    let data = load(&root,&name,limit)?;
+    let found = std::sha256::hex(&data);
+    let label = base(&name);
+    named(equal(&found,&digest),b"different bytes for ",&label)?;
+    Some(data)
+}
+
+pub fn text(root: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let data = load(&root,&name,limit)?;
+    let label = base(&name);
+    named(std::utf8::valid(&data),b"invalid UTF-8 in ",&label)?;
+    Some(data)
+}
+
+pub fn json(root: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let data = text(&root,&name,limit)?;
+    match std::json_order::sorted_ascii(&data) {
+        Some(doc) => Some(doc),
+        None => { let label = base(&name); named(false,b"invalid JSON in ",&label)?; None },
+    }
+}
+
+pub fn names(folder: &[u8], suffix: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if folder.len() == 0 { return None; }
+    let files = std::file_tree::files(&folder,4096,0)?;
+    let mut pool = std::byte_pool::pool();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        if ends_with(&files[i],&suffix) {
+            let id = std::byte_pool::intern(&mut pool,&files[i])?;
+        }
+    }
+    let order = std::byte_pool::ordered(&pool)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = std::byte_pool::entry(&pool,order[i])?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,name);
+    }
+    Some(out)
+}
+
+pub fn digest_at(doc: &[u8], pos: usize) -> Vec<u8> {
+    if pos >= doc.len() { return vec_new(); }
+    match string(&doc,pos) { Some(text) => text, None => vec_new(), }
+}
+
+pub fn lines(data: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut at = 0usize;
+    while at < data.len()
+        invariant out.len() <= at && at <= data.len()
+        decreases data.len() - at
+    {
+        let row = text_line(&data,at)?;
+        let line = copy(&data[row.start..row.end])?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,line);
+        if out.len() > row.next { return None; }
+        at = row.next;
+    }
+    Some(out)
+}
+
+pub fn has(data: &[u8], part: &[u8]) -> bool {
+    std::bytes::find(&data,&part,0) < data.len()
+}
+
+pub fn matches(doc: &[u8], pos: usize, name: &[u8], expected: &[u8]) -> bool {
+    if pos >= doc.len() { return false; }
+    match string(&doc,field(&doc,pos,&name)) { Some(s) => equal(&s,&expected), None => false, }
+}
+
+pub fn by_id(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
+    let rows = std::json_value::array_offsets(&doc,pos)?;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let id = string(&doc,field(&doc,rows[i],b"id"))?;
+        let row = std::json_value::encoded(&doc,rows[i])?;
+        std::json_members::add(&mut members,&id,&row,false)?;
+    }
+    std::json_members::object(&members)
+}
+
+pub fn closed(doc: &[u8]) -> bool {
+    let rows = match std::json_value::member_offsets(&doc,0) {
+        Some(list) => list,
+        None => { return false; },
+    };
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return false; }
+        let row = rows[i].value;
+        if !std::json::is_value(&doc,field(&doc,row,b"replayed"),b"true") ||
+           !std::json::is_value(&doc,field(&doc,row,b"open_reason"),b"null") { return false; }
+    }
+    true
+}
+
+// A sorted object with the digest of every file below the folder.
+fn tree(folder: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs,io {
+    let files = std::file_tree::files(&folder,65536,64)?;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let data = load(&folder,&files[i],limit)?;
+        let digest = std::sha256::hex(&data);
+        std::json_members::add(&mut members,&files[i],&digest,true)?;
+    }
+    std::json_members::object(&members)
+}
+
+pub fn frozen(folder: &[u8], limit: usize, digest: &[u8]) -> Option<bool> {
+    if digest.len() != 64 { return Some(false); }
+    let hashes = tree(&folder,limit)?;
+    let doc = std::json_text::spaced(&hashes)?;
+    let found = std::sha256::hex(&doc);
+    Some(equal(&found,&digest))
+}

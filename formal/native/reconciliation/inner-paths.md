@@ -311,7 +311,7 @@ python3.12 -OBS "$d/operand_proofs.py" --run-completion --out "$work/completion"
 ```
 
 For a [matching local checkout](packets/README.md) use
-`semantics_packet.py --stage inner` as described in
+`semantics_packet.sh --stage inner` as described in
 [the task list](../../../docs/native-proof-tasks.md). The reader
 compares the regenerated proof sources, inputs and recorded results
 without invoking Lean or executing archived binaries. Each fresh

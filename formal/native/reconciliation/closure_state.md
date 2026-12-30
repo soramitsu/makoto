@@ -136,7 +136,7 @@ p="$q/qualification-closure-20261222"
 d=formal/native/reconciliation
 sh "$d/initial_bank/test.sh"
 sh "$d/closure_trials/test.sh"
-python3.12 -OBS "$d/semantics_packet.py" --stage closure "$p" --jobs 3
+sh "$d/semantics_packet.sh" --stage closure "$p" --jobs 3
 ```
 
 For fresh runs, follow the [prior setup](concrete.md#reproduction).
