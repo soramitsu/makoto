@@ -1,15 +1,83 @@
 use std::bytes::append;
 use std::bytes::find;
 
+// One changed byte rules out the entire candidate.
+lemma different(xs: Seq<u8>, ys: Seq<u8>, p: int, k: int)
+    requires 0 <= p && p + ys.len() <= xs.len()
+    requires 0 <= k && k < ys.len()
+    requires xs[p + k] != ys[k]
+    ensures xs.subrange(p, p + ys.len()) != ys
+{
+    assert xs.subrange(p, p + ys.len()).len() == ys.len();
+    selected(xs, p, p + ys.len(), p + k);
+}
+
+lemma selected(xs: Seq<u8>, i: int, j: int, k: int)
+    requires 0 <= i && i <= k && k < j && j <= xs.len()
+    requires k - i < xs.subrange(i, j).len()
+    ensures xs.subrange(i, j)[k - i] == xs[k]
+{}
+
+// A range of one position holds no marker when that position does not.
+lemma single(xs: Seq<u8>, ys: Seq<u8>, low: int, high: int)
+    requires 0 <= low && high == low + 1
+    requires low + ys.len() <= xs.len() ==> xs.subrange(low, low + ys.len()) != ys
+    ensures forall |p in low..high|
+        p + ys.len() <= xs.len() ==> xs.subrange(p, p + ys.len()) != ys
+{
+    assert forall |p in low..high|
+        p + ys.len() <= xs.len() ==> xs.subrange(p, p + ys.len()) != ys by {
+        assert p == low;
+    };
+}
+
+// Compare the candidate at one position.
+fn marked(text: &[u8], marker: &[u8], at: usize) -> bool
+    ensures result ==> at + marker.len() <= text.len()
+    ensures result ==> forall |k in 0..marker.len()| text[at+k] == marker[k]
+    ensures !result ==> at + marker.len() <= text.len() ==> text@.subrange(at, at + marker.len()) != marker@
+{
+    if at > text.len() || marker.len() > text.len()-at { return false; }
+    let mut j = 0usize;
+    while j < marker.len()
+        invariant j <= marker.len() && at + marker.len() <= text.len()
+        invariant forall |k in 0..j| text[at + k] == marker[k]
+        decreases marker.len()-j
+    {
+        if text[at+j] != marker[j] {
+            proof { different(text@, marker@, at as int, j as int); }
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+// Halving the range keeps the repeated check of skipped positions short.
+fn within(text: &[u8], marker: &[u8], low: usize, high: usize) -> usize
+    requires marker.len() > 0 && low < high && high <= text.len()
+    ensures low <= result && result <= high
+    ensures result < high ==> result + marker.len() <= text.len()
+    ensures result < high ==> forall |k in 0..marker.len()| text[result+k] == marker[k]
+    ensures forall |p in low..result|
+        p + marker.len() <= text.len() ==> text@.subrange(p, p + marker.len()) != marker@
+    decreases high-low
+{
+    if high-low == 1 {
+        let hit = marked(&text,&marker,low);
+        if hit { return low; }
+        proof { single(text@, marker@, low as int, high as int); }
+        return high;
+    }
+    let middle = low+(high-low)/2;
+    let first = within(&text,&marker,low,middle);
+    if first < middle { return first; }
+    within(&text,&marker,middle,high)
+}
+
 pub fn find_marker(text: &[u8], marker: &[u8], start: usize) -> usize {
     if marker.len() == 0 || start >= text.len() { return text.len(); }
-    for i in start..text.len() {
-        if i >= text.len() || marker.len() > text.len()-i { break; }
-        if text[i] == marker[0] && std::bytes::starts_with(&text[i..text.len()],&marker) {
-            return i;
-        }
-    }
-    text.len()
+    within(&text,&marker,start,text.len())
 }
 
 fn space(c: u8) -> bool {

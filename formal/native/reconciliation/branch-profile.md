@@ -129,7 +129,7 @@ does not execute C or establish its compilation history.
 
 The [paired projection](regenerated_projection.py) checks the old
 and new `v8_base.sail`, archived C and pinned fresh C. It requires the
-[binding ledger](regenerated_binding.py) for renamed C helpers and
+[binding ledger](helper_bindings/README.md) for renamed C helpers and
 their scratch lifetimes. The [proof replay](regenerated_replay.sh)
 regenerates both Lean inputs and runs Lean 4.30.0 and `leanchecker`.
 The four complete gate bodies and the four accessor bodies are
@@ -139,7 +139,7 @@ For a separate check set `archive` to the decompressed snapshot and
 `before` and `after` to the old and fresh `src/v8_base.sail` files.
 
 ```sh
-python3.12 -OB "$d/regenerated_binding.py" --archive "$archive" \
+sh "$d/regenerated_binding.sh" --archive "$archive" \
   --old-base "$before" --new-base "$after" --model "$model" --controls
 ```
 
