@@ -11,11 +11,11 @@ The script builds a temporary package using `KAMOTSU` or the first
 argument. It uses `jq`, `shasum`, `gzip` and standard shell utilities.
 
 The [packet replay](../execution-formals.md) uses the same executable.
-The [host](../dispatch_audit.py) authenticates the inputs, indexes
-generated routines, supplies batches of original text and matches the
-returned observations by position. It reads the independent C token
-correspondence for renamed temporaries, replays each edit and serializes
-the three archive files in their original order.
+The [host](../dispatch_audit.sh) authenticates the inputs, indexes the
+generated routines with [the C reader](../compiler_views) and passes the
+complete files to `audit`. It compares each dimension fragment with its
+template through the independent C token correspondence, replays each edit
+and writes the three archive files.
 
 ## Checks
 
@@ -34,6 +34,14 @@ the three archive files in their original order.
 * `fragment` instantiates [the dimension expression](Dimension.c.in).
   After the independent token comparison, `dimension` checks the emitted
   result name and scratch declarations.
+* `audit FILES.json BASE MODEL SPANS.json` applies all of these checks to
+  the complete inventory in one pass. `FILES.json` holds the four ordered
+  instruction files, `BASE` the text with the enum declarations and
+  `SPANS.json` the byte range of every generated routine. The answer has
+  the `signatures`, the `sites` of every decoder with its pruned
+  alternatives, the `hidden` and `erased` routines, the `enums`, the
+  `dimensions` to compare with the template and one retained case of each
+  kind for `controls`.
 * `report` recounts the signatures, calls, carrier frequencies, erased
   routines and ambiguous slots. `controls` constructs 42 edits and
   checks the deliberately accepted exchange of two unnamed arguments
@@ -52,3 +60,10 @@ the recount without certifying the identity of that C file. Production
 reads the authenticated source and C, reconstructs all observations and
 checks the original report digest. None of these fixtures replace a
 pinned input.
+
+`inventory.awk` writes a synthetic instruction set for `audit`. It has
+the complete number of routines and decoders, the pruned vector insertion,
+dimension temporaries and literals, copied and shadowed names, shared
+unnamed cells, units and enums, and no text of the Arm files. The digests
+of the seven parts and the refusals in `edits.json` were recorded with the
+Python host that this mode replaced.
