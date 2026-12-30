@@ -242,6 +242,14 @@ host_options() {
 misuse() { usage >&2; echo "${0##*/}: error: $1" >&2; exit 2; }
 absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 
+# feed INPUT FOLDER SECONDS PROGRAM ARGUMENT...: run a trial program in its
+# folder with the input on a pipe. A trial may fork. If its standard input
+# were a file, a child that exits would move the read position of its parent.
+feed() {
+    # shellcheck disable=SC2002
+    cat "$1" | (cd "$2" && ulimit -t "$3" && shift 3 && exec "$@")
+}
+
 # seal_report PIN REPORT PLAN JOBS LABEL [DETAIL...]
 # The new archive is in $work/data. Run Lean on its modules or take the
 # recorded logs of --archive, then add the logs, the rejected claims and

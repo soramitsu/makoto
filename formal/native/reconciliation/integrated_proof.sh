@@ -403,7 +403,7 @@ scalar_execution() {
     joint_verify policy "$opt_build" "$stage"
     mkdir "$work/link"
     program=$(joint_link policy "$opt_gmp" "$data/driver.c" "$stage" "$work/link") || exit 1
-    (cd "$work/link" && ulimit -t 120 && "$program" <"$data/inputs.bin" >"$data/outputs.bin" 2>"$stage/errors") ||
+    feed "$data/inputs.bin" "$work/link" 120 "$program" >"$data/outputs.bin" 2>"$stage/errors" ||
         proof_die 'native trial failed'
     [ ! -s "$stage/errors" ] || proof_die 'unexpected scalar diagnostics'
     rm "$work/link/armv9.o" "$program"
@@ -623,8 +623,8 @@ memory_replies() {
         for name in monitored clean; do
             program=$1/links/$4/$name
             code=0
-            if [ "$name" = clean ]; then (ulimit -t 5; exec "$program")
-            else (ulimit -t 5; exec "$program" "$3.events"); fi <"$3.input" >"$3.$name" 2>"$3.error" || code=$?
+            cat "$3.input" | if [ "$name" = clean ]; then (ulimit -t 5; exec "$program")
+            else (ulimit -t 5; exec "$program" "$3.events"); fi >"$3.$name" 2>"$3.error" || code=$?
             if [ "$code" != 0 ] || [ -s "$3.error" ]; then
                 { printf "%s %s " "$name" "$code"; head -c 160 "$3.error"; echo; } >"$3.failed"
                 exit 0

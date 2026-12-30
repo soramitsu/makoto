@@ -125,7 +125,7 @@ run_traces() {
             trial=${trial%.in}
             for program in "$first" "$second"; do
                 status=0
-                (ulimit -t 15; exec "$program" <"$trial.in" >"$trial.got" 2>"$trial.errors") || status=$?
+                cat "$trial.in" | (ulimit -t 15; exec "$program") >"$trial.got" 2>"$trial.errors" || status=$?
                 if [ "$status" != 0 ] || [ -s "$trial.errors" ]; then
                     echo "$status" >"$trial.failed"
                     break
@@ -303,7 +303,7 @@ hardware() {
     (cd "$stage/host" && /usr/bin/clang -O0 -Wl,-reproducible native.c cases.s -o native) >&2 ||
         proof_die 'hardware observer compilation failed'
     status=0
-    (cd "$stage/host" && ulimit -t 120 && ./native) <"$stage/seeds" >"$data/hardware.bin" 2>"$stage/errors" || status=$?
+    feed "$stage/seeds" "$stage/host" 120 ./native >"$data/hardware.bin" 2>"$stage/errors" || status=$?
     if [ "$status" != 0 ] || [ -s "$stage/errors" ]; then
         [ "$status" -le 128 ] || status=$((128-status))
         proof_call "$stage/reason" trial_traces failure 'hardware comparison' "$status" 200 "$stage/errors"
@@ -583,7 +583,7 @@ conversion_probe() {
         /usr/bin/clang -I "$gmp/include" -DHAVE_SETCONFIG -O0 -Wl,-reproducible armv9.o main.c $sources \
             -L "$gmp/lib" -lgmp -lz -o trial) >&2 || proof_die 'conversion probe compilation failed'
     take "$folder/trial" "$stage/program" 134217728 "$(pin_text "$decoder" executable)"
-    (cd "$folder" && ulimit -t 240 && ./trial) <"$data/inputs.bin" >"$data/observed.bin" 2>"$stage/errors" ||
+    feed "$data/inputs.bin" "$folder" 240 ./trial >"$data/observed.bin" 2>"$stage/errors" ||
         proof_die 'conversion probe failed'
     [ ! -s "$stage/errors" ] || proof_die 'unexpected observer diagnostic'
 }
