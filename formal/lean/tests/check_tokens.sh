@@ -7,8 +7,15 @@ tests=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/lean-tokens.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM HUP
-build_driver tokens
-driver="$work/tokens/target/debug/lean_tokens"
+case $# in
+    0)
+        build_driver tokens
+        driver="$work/tokens/target/debug/lean_tokens" ;;
+    1)
+        driver=$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")
+        test -x "$driver" ;;
+    *) echo "Usage: sh check_tokens.sh [LEAN_TOKENS]" >&2; exit 2 ;;
+esac
 check() {
     "$driver" "$tests/tokens/words.txt" "$tests/tokens/signatures.txt" "$@"
 }
@@ -35,6 +42,10 @@ audit=audit/NativeProof
 host=$audit/fixture.py
 sample 'theorem unfinished : False := k_sorry'
 for file in Makoto/Fixture.lean "$audit/Generated.lean" tests/Fixture.lean.in; do reject "$file" "$p" 1; done
+printf 'safe\r\nk_sorry\rk_axiom\r' | sed 's/k_//g' > "$p"
+reject tests/Fixture.lean "$p" 2
+grep -Fq 'Fixture.lean:2:' "$work/log"
+grep -Fq 'Fixture.lean:3:' "$work/log"
 sample 'k_sorry k_axiom k_native_decide k_bv_decide k_unsafe k_partial k_implemented_by k_extern k_opaque'
 reject tests/Fixture.lean "$p" 9
 sample 'αk_sorry k_axiom９ 𐐀k_partial k_unsafe_name'

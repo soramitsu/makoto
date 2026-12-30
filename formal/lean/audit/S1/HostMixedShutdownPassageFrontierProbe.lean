@@ -1,5 +1,5 @@
 import HostMixedShutdownPassageFrontierSource
-import HostMixedObservationSource
+import HostMixedObservationClosed
 import HostTaskRoundWorkerCut
 
 /-! Check the adjusted task driver at the refusal and fused-read
@@ -61,7 +61,10 @@ def main (files : List String) : IO Unit := do
         w.ctrl.ticks == parent.ctrl.ticks + cost do bad "fused read"
     let retaped := Coverage.Transcript.Startup.Observation.retape other req
     let .handoff alt := Entry.Dispatch.start p retaped | bad "changed observation entry"
-    let .one (.running pool) := start (Coverage.Transcript.Startup.Observation.lift other d) alt 7 | bad "changed observation"
+    let listener := Interrupt.serviceAt p req depth 0 19 worker
+    let changedDriver := Constructor.machine p retaped.budget retaped.oracle
+      (Coverage.Transcript.Startup.Observation.lift other listener)
+    let .one (.running pool) := start changedDriver alt 7 | bad "changed observation"
     let some (.live 10 changedParent) := pool.tasks.read 1 | bad "changed listener"
     unless changedParent.ctrl.ticks == w.ctrl.ticks && changedParent.data.next == w.data.next &&
         Again.atPC (Coverage.Transcript.Startup.Observation.node emptyObs changedParent) == expectedPC &&
@@ -75,8 +78,10 @@ def main (files : List String) : IO Unit := do
       let .one (.exit value) := start (Interrupt.driver p depth 0 19 worker base) q turns
         | bad "refusal"
       unless value == number 2 .U8 do bad "status"
-      let .handoff z := Entry.Dispatch.start p (Coverage.Transcript.Startup.Observation.retape other a) | bad "transport"
-      let altDriver := Coverage.Transcript.Startup.Observation.lift other (Interrupt.driver p depth 0 19 worker base)
+      let transport := Coverage.Transcript.Startup.Observation.retape other a
+      let .handoff z := Entry.Dispatch.start p transport | bad "transport"
+      let altDriver := Constructor.machine p a.budget a.oracle
+        (Coverage.Transcript.Startup.Observation.lift other listener)
       let .one (.exit otherValue) := start altDriver z turns | bad "changed refusal"
       unless otherValue == value do bad "changed status"
   IO.println "Echo checked two fused reads, one capped header and six refusal exits under two observations."

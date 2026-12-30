@@ -90,6 +90,19 @@ fn attached(names: &Pool, modules: &[u8]) -> Option<()> uses alloc {
     Some(())
 }
 
+fn walk(graph: &Sources, roots: &[usize]) -> Option<Vec<usize>> uses alloc {
+    let mut edges: Vec<[usize;2]> = vec_new();
+    let room = vec_try_reserve(&mut edges,graph.edges.len());
+    if !room { return None; }
+    for i in 0usize..graph.edges.len() {
+        if i >= graph.edges.len() || edges.len() >= vec_capacity(&edges) { return None; }
+        let from = graph.edges[i][0];
+        let to = graph.edges[i][1];
+        vec_push(&mut edges,[from,to]);
+    }
+    preorder(size(&graph.ids),&edges,&roots)
+}
+
 pub fn dependencies(data: &[u8], root: &[u8], modules: &[u8]) -> Option<Vec<u8>> {
     if data.len() == 0 || root.len() == 0 { return None; }
     let graph = parse(&data)?;
@@ -99,7 +112,7 @@ pub fn dependencies(data: &[u8], root: &[u8], modules: &[u8]) -> Option<Vec<u8>>
     let ok = vec_try_reserve(&mut roots,1);
     if !ok { return None; }
     vec_push(&mut roots,inputs);
-    let order = preorder(size(&graph.ids),&graph.edges,&roots)?;
+    let order = walk(&graph,&roots)?;
     let mut names = pool();
     let mut out = writer();
     for i in 0usize..order.len() {
@@ -140,7 +153,7 @@ pub fn partition(data: &[u8], prior: &[u8], required: &[u8]) -> Option<Groups> {
     let n = size(&graph.defined);
     if n != size(&graph.ids) { return None; }
     let roots = indices(&graph,&prior)?;
-    let ids = preorder(n,&graph.edges,&roots)?;
+    let ids = walk(&graph,&roots)?;
     let mut seen = pool();
     let mut checked = writer();
     let mut pending = writer();
@@ -148,7 +161,7 @@ pub fn partition(data: &[u8], prior: &[u8], required: &[u8]) -> Option<Groups> {
         if i >= ids.len() { return None; }
         let name = entry(&graph.ids,ids[i])?;
         let inserted = intern(&mut seen,&name);
-        inserted?;
+        let count = inserted?;
         put(&mut checked,&name);
         put(&mut checked,b"\n");
     }
@@ -175,7 +188,8 @@ pub fn partition(data: &[u8], prior: &[u8], required: &[u8]) -> Option<Groups> {
     let old_names = finish(checked)?;
     let new_names = finish(pending)?;
     if old_names.len() == 0 || new_names.len() == 0 { return None; }
-    Some(Groups { checked:old_names, pending:new_names })
+    let groups = Groups { checked:old_names, pending:new_names };
+    Some(groups)
 }
 
 // Walk only imports of fresh proof modules and the emitted definitions.
@@ -227,7 +241,7 @@ pub fn release_parents(emitted: &[u8], available: &[u8], extra: &[u8]) -> Option
     let definitions = locate(&fresh.defined,b"MakotoPkg.Defs")?;
     let prior = parse(&available)?;
     let roots = external(&fresh,&prior,&extra)?;
-    let ids = preorder(size(&prior.ids),&prior.edges,&roots)?;
+    let ids = walk(&prior,&roots)?;
     let mut out = writer();
     put(&mut out,b"[");
     for i in 0usize..ids.len() {

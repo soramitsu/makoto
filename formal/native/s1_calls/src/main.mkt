@@ -26,7 +26,6 @@ use std::bytes::starts_with;
 use std::file_args::path_argument;
 use std::file_args::read_argument;
 use std::json_string::encode;
-use std::template::render_three;
 
 fn quoted(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
     let data = encode(&text)?;
@@ -63,10 +62,10 @@ fn plan(p: &Plan) -> Option<Vec<u8>> uses alloc {
     put(&mut out,b"],\"checked\":[");
     put(&mut out,&checked);
     put(&mut out,b"],\"probes\":[");
-    for i in 0usize..p.probes.len() {
-        if i >= p.probes.len() { return None; }
+    for i in 0usize..p.probes.len()/3 {
+        if i * 3 + 2 >= p.probes.len() { return None; }
         if i > 0 { put(&mut out,b","); }
-        quoted(&mut out,&p.probes[i].name)?;
+        quoted(&mut out,&p.probes[i * 3])?;
     }
     put(&mut out,b"]}");
     finish(out)
@@ -127,14 +126,18 @@ fn theorem_audit(roots: &[u8], selected: &[u8], conclusions: &[u8], prefix: &[u8
     let modules = names(&selected,b", ",b"\x60",false)?;
     let mut out = writer();
     put(&mut out,b"import Lean\n");
-    put(&mut out,b"import @0@\n");
+    put(&mut out,b"import ");
+    put(&mut out,&imports);
+    put(&mut out,b"\n");
     put(&mut out,b"open Lean\n");
     let targets = target_list(&mut out,&conclusions,&prefix)?;
     put(&mut out,b"run_cmd do\n");
     put(&mut out,b"  let env := (\xe2\x86\x90 getEnv).setExporting false\n");
     put(&mut out,b"  let allowed := #[`propext, `Quot.sound, `Classical.choice]\n");
     put(&mut out,b"  let mut checked : Array Name := #[]\n");
-    put(&mut out,b"  for mod in #[@1@] do\n");
+    put(&mut out,b"  for mod in #[");
+    put(&mut out,&modules);
+    put(&mut out,b"] do\n");
     put(&mut out,b"    let some i := env.getModuleIdx? mod | throwError \"missing module {mod}\"\n");
     put(&mut out,b"    let some data := env.header.moduleData[i]? | throwError \"missing declarations for {mod}\"\n");
     put(&mut out,b"    let before := checked.size\n");
@@ -147,11 +150,12 @@ fn theorem_audit(roots: &[u8], selected: &[u8], conclusions: &[u8], prefix: &[u8
     put(&mut out,b"        checked := checked.push t.name\n");
     put(&mut out,b"      | _ => pure ()\n");
     put(&mut out,b"    if checked.size == before then throwError \"no theorems in {mod}\"\n");
-    put(&mut out,b"  for key in @2@ do\n");
+    put(&mut out,b"  for key in ");
+    put(&mut out,&targets);
+    put(&mut out,b" do\n");
     put(&mut out,b"    unless checked.contains key do throwError \"missing conclusion {key}\"\n");
     put(&mut out,b"  logInfo m!\"Audited {checked.size} theorem declarations.\"\n");
-    let source = finish(out)?;
-    render_three(&source,&imports,&modules,&targets)
+    finish(out)
 }
 
 fn arity(n: usize) -> bool uses env requires n < usize::MAX {
@@ -188,10 +192,10 @@ fn schedule(p: &Plan, checked: &[u8], fresh: &[u8], selected: &[u8], roots: &[u8
     put(&mut out,b"],\"audit\":");
     quoted(&mut out,&audit)?;
     put(&mut out,b",\"samples\":[");
-    for i in 0usize..p.probes.len() {
-        if i >= p.probes.len() { return None; }
+    for i in 0usize..p.probes.len()/3 {
+        if i * 3 + 2 >= p.probes.len() { return None; }
         if i > 0 { put(&mut out,b","); }
-        quoted(&mut out,&p.probes[i].input)?;
+        quoted(&mut out,&p.probes[i * 3 + 2])?;
     }
     put(&mut out,b"]}");
     finish(out)
@@ -251,6 +255,11 @@ fn run() -> Option<Vec<u8>> uses alloc, env, fs {
         return sources(&directory,&data,&job);
     }
     let p = select(&job)?;
+    dispatch(&p,&job,&mode)
+}
+
+fn dispatch(p: &Plan, job: &[u8], mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
+    if p.probes.len() % 3 != 0 { return None; }
     if equal(&mode,b"plan") && arity(2) { return plan(&p); }
     let direct = equal(&job,b"host-static");
     let transfer = equal(&job,b"echo-transfer");
@@ -267,9 +276,9 @@ fn run() -> Option<Vec<u8>> uses alloc, env, fs {
     }
     if direct && equal(&mode,b"inputs") && arity(3) {
         let name = path_argument(3)?;
-        for i in 0usize..p.probes.len() {
-            if i >= p.probes.len() { return None; }
-            if equal(&name,&p.probes[i].name) { return copy(&p.probes[i].input); }
+        for i in 0usize..p.probes.len()/3 {
+            if i * 3 + 2 >= p.probes.len() { return None; }
+            if equal(&name,&p.probes[i * 3]) { return copy(&p.probes[i * 3 + 2]); }
         }
         return None;
     }
@@ -279,9 +288,9 @@ fn run() -> Option<Vec<u8>> uses alloc, env, fs {
         let value = path_argument(4)?;
         let bodies = canonical_u64(&value)?;
         let text = read_argument(5,1048576)?;
-        for i in 0usize..p.probes.len() {
-            if i >= p.probes.len() { return None; }
-            if equal(&name,&p.probes[i].name) { return coverage(&p.probes[i].output,bodies,&text); }
+        for i in 0usize..p.probes.len()/3 {
+            if i * 3 + 2 >= p.probes.len() { return None; }
+            if equal(&name,&p.probes[i * 3]) { return coverage(&p.probes[i * 3 + 1],bodies,&text); }
         }
         return None;
     }
@@ -333,9 +342,9 @@ fn run() -> Option<Vec<u8>> uses alloc, env, fs {
     if equal(&mode,b"probe") && arity(4) {
         let name = path_argument(3)?;
         let text = read_argument(4,1048576)?;
-        for i in 0usize..p.probes.len() {
-            if i >= p.probes.len() { return None; }
-            if equal(&name,&p.probes[i].name) && equal(&text,&p.probes[i].output) {
+        for i in 0usize..p.probes.len()/3 {
+            if i * 3 + 2 >= p.probes.len() { return None; }
+            if equal(&name,&p.probes[i * 3]) && equal(&text,&p.probes[i * 3 + 1]) {
                 return copy(b"ok");
             }
         }

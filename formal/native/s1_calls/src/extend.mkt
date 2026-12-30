@@ -56,7 +56,8 @@ fn basis(data: &[u8]) -> Option<Basis> uses alloc {
         pos = text.next;
         vec_push(&mut entries,text);
     }
-    Some(Basis { names:names, entries:entries })
+    let result_basis = Basis { names:names, entries:entries };
+    Some(result_basis)
 }
 
 fn load(directory: &[u8], name: &[u8], sources: &Basis, data: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
@@ -111,7 +112,9 @@ fn imports(stack: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> uses alloc {
     Some(())
 }
 
-fn expand(seen: &mut Pool, directory: &[u8], roots: &[u8], data: &[u8]) -> Option<(Vec<u8>,Vec<u8>)>
+struct Expanded { files: Vec<u8>, modules: Vec<u8> }
+
+fn expand(seen: &mut Pool, directory: &[u8], roots: &[u8], data: &[u8]) -> Option<Expanded>
     uses fs, alloc
 {
     let sources = basis(&data)?;
@@ -131,13 +134,13 @@ fn expand(seen: &mut Pool, directory: &[u8], roots: &[u8], data: &[u8]) -> Optio
             if budget == 0 { return None; }
             budget -= 1;
             let last = stack.len()-1;
-            let name = vec_remove(&mut stack,last);
+            let name: Vec<u8> = vec_remove(&mut stack,last);
             match locate(&seen,&name) {
                 Some(_) => { continue; },
                 None => {},
             }
             let added = intern(&mut seen,&name);
-            added?;
+            let seen_id = added?;
             let text = load(&directory,&name,&sources,&data)?;
             let key = encode(&name)?;
             let value = encode(&text)?;
@@ -155,26 +158,27 @@ fn expand(seen: &mut Pool, directory: &[u8], roots: &[u8], data: &[u8]) -> Optio
     put(&mut object,b"}");
     let files = finish(object)?;
     let modules = finish(names)?;
-    Some((files,modules))
+    let both = Expanded { files: files, modules: modules };
+    Some(both)
 }
 
 pub fn extend(directory: &[u8], known: &[u8], parents: &[u8], roots: &[u8]) -> Option<Extension> {
     if directory.len() == 0 { return None; }
     let mut seen = known_names(&known)?;
-    let old_group = expand(&mut seen,&directory,&parents,b"");
-    let (before,_) = old_group?;
-    let new_group = expand(&mut seen,&directory,&roots,b"");
-    let (after,list) = new_group?;
-    let names = copy(&list)?;
+    let old_group = expand(&mut seen,&directory,&parents,b"")?;
+    let new_group = expand(&mut seen,&directory,&roots,b"")?;
+    let names = copy(&new_group.modules)?;
     if names.len() == 0 { return None; }
-    Some(Extension { checked:copy(&before)?, pending:copy(&after)?, modules:names })
+    let before = copy(&old_group.files)?;
+    let after = copy(&new_group.files)?;
+    let extension = Extension { checked:before, pending:after, modules:names };
+    Some(extension)
 }
 
 pub fn sources(directory: &[u8], data: &[u8], roots: &[u8]) -> Option<Vec<u8>> {
     if directory.len() == 0 || roots.len() == 0 { return None; }
     let mut seen = pool();
-    let run = expand(&mut seen,&directory,&roots,&data);
-    let (json,order) = run?;
-    if order.len() == 0 { return None; }
-    copy(&json)
+    let expansion = expand(&mut seen,&directory,&roots,&data)?;
+    if expansion.modules.len() == 0 { return None; }
+    copy(&expansion.files)
 }

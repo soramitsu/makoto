@@ -5406,6 +5406,188 @@ requires the same rows in order. [The controls](DataRankedPhaseCases.lean)
 include a mutually recursive example that no earlier strict plan
 accepts and an inconsistent cycle with no model.
 
+[The listener closure proof](HostMixedObservationClosed.lean)
+establishes the local tape condition for the interruptible service.
+The calculation follows the parent through launch and retry, the
+worker through relay, lock and counter actions, and the listener
+through either return from a park. Continuations preserve the
+projection even if the earlier operation fails.
+
+For this lifted service, [the remaining launch test](HostMixedObservationFrontier.lean)
+needs only projected tapes at the reference observation. There is
+no additional execution assumption for other observations. The
+test still quantifies over all caller inputs, oracles and budgets
+and requires readiness on granted paths.
+
+[The worker proof](HostMixedShutdownWorkerRun.lean) tracks each granted
+child along a joint replay, including steps that select a different
+task. [The first receive](HostMixedShutdownWorkerSent.lean) supplies
+the local proof for a nonpositive reply at the checked budget.
+The counter result can lead to return or notification.
+
+[The listener proof](HostMixedShutdownPassageGrantSource.lean) reduces
+readiness to worker duties at grant time and two accounting conditions.
+At a short load a worker must still be live or an early wake available.
+A worker cannot return silently during the two pending listener
+positions. These are hypotheses on executions, including the case
+where the worker receives a payload.
+
+[The statistics invariant](HostMixedShutdownWorkerStats.lean)
+starts with the [actual zeroed mutex](HostMixedShutdownWorkerInitialStats.lean).
+Every joint step preserves a valid pair, even if an intervening
+worker updates it. A lock duty must cover each checked update
+and its continuation. [The fork proof](HostMixedShutdownWorkerFork.lean)
+supplies a duty from the source spawn on a nonpositive first read.
+
+For slices of at least nineteen, [the lifted observation proof](HostMixedShutdownPassageGrantCoverage.lean)
+needs worker duties at each successful grant and wake accounting
+on projected tapes. Positive reads still need the corresponding
+continuations.
+
+[Finite search](DataRankedPhaseSynthesis.lean) enumerates combinations
+of levels and declared parameters, using slot zero for a nullary
+declaration. [Order compression](DataRankedPhaseInvariant.lean)
+preserves the scanner's decisions on arbitrary natural levels.
+Each trial infers its phases. At fixed scan depth the full grid
+covers every such assignment.
+
+[The automatic source check](HostFlowDynamicAutomaticComplete.lean)
+retains the ordinary path and admits recursive declarations covered
+by this order. Running out of trials can leave a supported group
+open. The direct replay still checks each positional witness and
+leaves the same task obligations on the original Windows inputs.
+
+[The source clock proof](HostMixedShutdownWorkerTiming.lean)
+bounds the statistics callback for every choice of branches.
+Two saturating counters cost six or seven ticks each. The clamp,
+publication, call and two returns cost nine more.
+[Projecting the interpreter trace](HostMixedShutdownWorkerClock.lean)
+gives the same three possible charges on the decoded callback.
+
+[The route check](HostMixedShutdownWorkerArrivals.lean) follows all
+three continuations at each lock until the atomic increment.
+Its depth bounds the number of locks. Each resulting continuation
+still needs a valid return or notification for every unsigned
+counter value. It imposes no fixed absolute return time.
+
+[The counter invariant](HostMixedShutdownPassageBalance.lean)
+counts the live children that have yet to increment the completion
+counter. At a capped listener, their number plus the counter equals
+the number of accepted connections being drained. The proof follows
+the listener through the refusal case and each worker through
+resumption, lock, increment and notification. A short load still
+has a live worker, and a capped worker cannot silently disappear.
+
+[The lifted proof](HostMixedShutdownPassageBalanceCoverage.lean)
+uses the decoded layout, a slice of at least nineteen and a worker
+budget of at least twenty-eight steps. Its remaining worker
+hypothesis concerns positive first reads at successful grants.
+[The nonpositive case](HostMixedShutdownPassageBalanceReceive.lean)
+and wake accounting need no separate assumptions.
+
+[Direct Ofuda replay](HostFlowDynamicOfudaSource.lean) reads the
+published bytes and regenerates ordered identifiers and classes
+from decoded Core. Each [position](HostFlowDynamicOfudaPosition.lean)
+links a proved row to its canonical witness and the corresponding
+public proposition. It also checks the profile, base and counts.
+
+This uses neither an observer document nor an assumed validator
+ordering. Archive signatures, file hashes and the association of
+the published base with the source still need independent checks.
+
+[A route certificate](HostMixedShutdownPassageBalanceRoutes.lean)
+can now discharge both positive-read duties. For each actual
+positive grant, a finite search must cover every lock continuation,
+then show that every old value at the increment leads to the
+appropriate return or wake. This also proves the worker starts
+from the activation reached at that grant.
+
+The number of locks can vary between grants. The theorem requires
+the search to succeed. It does not bound arbitrary reply streams
+or establish that any fixed worker budget suffices.
+
+[Paired Ofuda replay](HostFlowDynamicOfudaPair.lean) identifies
+the same public question at each position on x64 and ARM64.
+Each replay checks its own evidence. The plan and rows are
+regenerated from the shared Core. The pairing probe checks the
+ordered public fields and is separate from the two replays.
+
+[The latest callback path](HostMixedShutdownWorkerLatest.lean)
+charges twenty-three ticks at each lock. [The clock comparison](HostMixedShutdownWorkerAllClocks.lean)
+proves every earlier callback sees the same host replies, data and
+control flow up to the increment. After `l` locks each possible
+arrival differs from the latest one only by a clock offset between
+zero and `2*l`.
+
+[The reduced test](HostMixedShutdownWorkerSingle.lean) therefore
+requires one route and at most `2*l+1` terminal times. It still
+requires successful returns or notifications for every unsigned
+counter result.
+
+[The loop check](HostHeapLapCheck.lean) searches for a stable
+typed header across both branches and checked allocating calls.
+[The decoded entry theorem](HostHeapLapEntry.lean) uses the
+resulting bounds on ticks, stack depth and fuel. For any chosen
+number of visits, the run either returns a correct result or
+has a typed path to the next header. A prefix leaves termination
+open.
+
+[The terminal check](HostMixedShutdownWorkerTerminalCheck.lean)
+executes the increment and tests the final control and waiter
+state once. [The return proof](HostMixedShutdownWorkerTerminalStops.lean)
+covers arbitrary old counter words, including wraparound. The
+[earlier clock lemma](HostMixedShutdownWorkerTerminalEarlier.lean)
+transports that result to every earlier arrival.
+
+[One executable test](HostMixedShutdownWorkerLatestExit.lean)
+now checks the latest path and one terminal case. The
+[grant theorem](HostMixedShutdownPassageBalanceChecked.lean)
+reduces the remaining worker premise to finding a successful
+test bound for every reached positive activation. A single
+successful trace does not instantiate this universal premise.
+
+[The worker reserve](HostMixedShutdownBudgetRun.lean) charges
+the decoded call tree, loop iterations and callback entries.
+The [lock proof](HostMixedShutdownBudgetLock.lean) preserves
+the remaining credit across suspension and resumption.
+[The entry theorem](HostMixedShutdownBudgetEntry.lean) starts
+from the real activation. The reserve is conditional on `Counts`:
+at most one million receive rounds and 4,096 iterations per
+invocation of each inner frame, send, shift and scan loop.
+Those bounds still need justification from the data.
+
+[The bounded progress theorem](HostHeapLapProgress.lean) carries
+the prefix argument to arbitrary step, depth and fuel limits.
+[The entry theorem](HostHeapLapSafety.lean) checks declarations
+as well as the loop. With admissible arguments, every successful
+run has a typed result and accounts for exactly the issued and
+incoming owners. Rejection must be a resource limit. Infinite
+iteration is still possible.
+
+[Semantic rows](HostFlowDynamicSelected.lean) require a
+definition model, the original ordered obligations and the
+exact remaining indices. [Ranked replay](HostFlowDynamicRankedRows.lean)
+uses the same theorem for a supplied recursive order, phase
+search, automatic synthesis and direct Ofuda replay. The sole
+remaining behavioral premise covers the returned indices,
+with safety for every caller budget and a totality threshold
+for each nonpartial entry.
+
+[The nested scanner](HostHeapNestedScan.lean) composes across
+sequences and both conditional and switch arms. It accepts
+loops in a loop head or body. [Nested entry](HostHeapNestedSafety.lean)
+preserves the same arbitrary-budget conclusion. A root still
+needs a final return and calls use the existing helper grammar.
+Early returns, breaks and continues remain open.
+
+[The depth theorem](HostMixedShutdownWorkerDepth.lean)
+charges at least 24 ticks per lock on the latest path.
+Divide the unspent ticks by 24 for a sufficient search depth.
+[The executable test](HostMixedShutdownWorkerEvaluate.lean)
+succeeds exactly when some depth works. In that case all and
+only depths at least the observed lock count succeed. This
+removes the need to guess a bound for each worker.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
@@ -5579,6 +5761,12 @@ siblings, checked ticks 94, 99 and 106 and rejected a worker with
 guarantee a worker is ever scheduled.
 
 ### Windows receipt replay by identifier
+
+[The Windows receipt audit](windows_receipts.sh) runs both checks
+on the same staged receipts. The observed table report is in
+`results`. [The observer-free pass](HostFlowDynamicIndependentProbe.lean)
+writes `independent.results`. Each output must match its own
+baseline. Both passes run between the two archive checks.
 
 [The ordered export](../../../native/s1_contracts/README.md) checks
 the archive's Core and declaration identities, the order and

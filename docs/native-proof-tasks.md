@@ -38175,6 +38175,28 @@ inputs directory to run the source portion alone.
 lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicRecursiveProbe.lean" "$receipts/inputs" "$receipts/receipts"
 ```
 
+To infer levels, measured parameters and phases on the same files,
+run the automatic probe with the ordered receipts for this architecture.
+
+```sh
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicAutomaticProbe.lean" "$receipts/inputs" "$receipts/receipts"
+```
+
+To bind the positional replay to the Ofuda file as well, run the
+following command on the same extracted archive. Pass additional
+receipt directories to replay both architectures together.
+
+```sh
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicOfudaProbe.lean" "$receipts/inputs" "$receipts/receipts"
+```
+
+After extracting both archives, compare the public fields in
+the same order. Supply the x64 directory first.
+
+```sh
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicOfudaPairProbe.lean" "$x64/receipts" "$arm64/receipts"
+```
+
 [The probe](../formal/lean/audit/S1/HostFlowDynamicUnifiedProbe.lean)
 matched **419 receipts, 933 observations and 32 bodies** per archive
 set on x64 and ARM64. Files, Gate, Crypto and TLS had no remaining
@@ -38236,6 +38258,12 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedShutdownRoundProbe \
     HostMixedShutdownJointProbe \
     HostMixedShutdownPassageProbe \
+    HostMixedShutdownPassageGrantProbe \
+    HostMixedShutdownPassageBalanceProbe \
+    HostMixedShutdownWorkerProbe \
+    HostMixedShutdownWorkerTimeProbe \
+    HostMixedShutdownWorkerTerminalProbe \
+    HostMixedShutdownBudgetProbe \
     HostMixedShutdownPublicationProbe HostMixedShutdownPassageFrontierProbe \
     HostMixedShutdownJointRawProbe \
     HostMixedShutdownJointInterruptProbe \
@@ -38518,6 +38546,96 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   reversed phase order and insufficient depth. All 15 unmodified
   Windows inputs retained 74 bodies, 847 public claims and five
   internal laws. Echo retained task 10.
+* [Echo observation closure](../formal/lean/audit/S1/HostMixedObservationClosed.lean)
+  discharges the continuation condition for the actual resuming
+  and interruptible drivers. The probe ran the lifted service
+  under the constructor with the caller's own budget and oracle.
+  It matched the three launch prefixes and both refusal paths
+  under a second observation function.
+* [The Echo grant probe](../formal/lean/audit/S1/HostMixedShutdownPassageGrantProbe.lean)
+  checks a live worker, a queued wake and an early wake. It refuses
+  two parked listeners without a source of progress. The proof
+  tracks worker readiness from each grant and identifies the
+  accounting conditions needed between load and park.
+* [The Echo worker probe](../formal/lean/audit/S1/HostMixedShutdownWorkerProbe.lean)
+  exercises capped and uncapped grants with negative and zero
+  replies. Three counter values at each grant give twelve
+  retirements including wraparound. One fewer tick prevents
+  return or notification.
+* [The automatic scan](../formal/lean/audit/S1/HostFlowDynamicAutomaticProbe.lean)
+  found a schedule on attempt 21 of 108 for three declarations
+  added to an in-memory copy of Gate. The two predicates need
+  different parameter positions and their helper needs a lower
+  level at depth two. Eleven changed inputs failed. The original
+  fifteen packages per architecture replayed 1,694 witnesses in
+  total. Only Echo retained task 10.
+* [The positive worker probe](../formal/lean/audit/S1/HostMixedShutdownWorkerTimeProbe.lean)
+  checked four one- and two-byte reads and the next close. The
+  twelve callback executions covered 21, 22 and 23 ticks, with
+  twenty-four retirements at zero and the wrapping boundary.
+  A missing lock allowance and a one-tick short budget failed.
+* [The drain probe](../formal/lean/audit/S1/HostMixedShutdownPassageBalanceProbe.lean)
+  interleaves two successful forks with a refused one. It checks
+  the completion count, an early permit and a delivered wake,
+  then rejects duplicate notices from both retired workers.
+* [The direct Ofuda probe](../formal/lean/audit/S1/HostFlowDynamicOfudaProbe.lean)
+  checked 847 published rows per architecture. The Gate controls
+  rejected nineteen metadata edits, four row edits, a matching
+  identifier substitution in both the Ofuda and the certificate,
+  and an appended byte.
+* [The extended worker probe](../formal/lean/audit/S1/HostMixedShutdownWorkerTimeProbe.lean)
+  also exercises two consecutive updates with all nine combinations
+  of callback times for both capped and uncapped grants. The six
+  grants together reach sixty retirements with zero or the largest
+  counter value. Each route fails with one fewer lock allowed.
+* [The paired probe](../formal/lean/audit/S1/HostFlowDynamicOfudaPairProbe.lean)
+  matched all 847 ordered IDs, classes, goal fields and spans for
+  the fifteen Windows pairs. It rejected eleven changed pairings
+  and reversed architecture arguments.
+* [The latest path](../formal/lean/audit/S1/HostMixedShutdownWorkerAllClocks.lean)
+  transports each legal branch to the same pre-increment store.
+  The worker probe compared all three times for one lock and
+  all five times for two locks with the full branch enumeration
+  under both capacity modes. Both scans refused shorter paths.
+* [The allocating loop](../formal/lean/audit/S1/HostHeapLapProbe.lean)
+  exercises a checked helper, both branches and repeated heap
+  updates. Run `lean -j1 -M6800 -s131072 -DwarningAsError=true
+  --run "$audit/HostHeapLapProbe.lean"` in the same environment.
+  The probe checked 65 exact runs, 260 cutoffs, fourteen refused
+  edits or exhausted searches and a trailing byte refusal.
+  The longest decoded run took 25 rounds and 51 draws.
+* [The terminal probe](../formal/lean/audit/S1/HostMixedShutdownWorkerTerminalProbe.lean)
+  follows eight grants with both waiter modes and four reply
+  statuses. It compares the latest test with exhaustive arrival
+  checks, covers 32 earlier clocks and 48 returns, and rejects
+  a wrong waiter, short budget, shifted clock or excessive offset.
+* [The budget probe](../formal/lean/audit/S1/HostMixedShutdownBudgetProbe.lean)
+  reproduces rejection at site 1 on tick 29 and site 9 on tick
+  251 after two writes. Stack depth three refuses the first
+  lock. The decoded upper bound is 688,366,386,365,714 steps
+  at depth four, conditional on the loop counts. With the
+  rounded reserve of 700,000,000,000,000 steps the same worker
+  writes three times, increments once and retires.
+* [The all-budget loop probe](../formal/lean/audit/S1/HostHeapLapAllProbe.lean)
+  adds a depth cutoff at each input. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapLapAllProbe.lean"`.
+  It checked 65 exact runs, 325 cutoffs and seventeen rejected
+  edits or exhausted searches, plus a trailing byte.
+* [The ranked task theorem](../formal/lean/audit/S1/HostFlowDynamicRankedRows.lean)
+  makes the same semantic reduction for a supplied phase order,
+  inferred phases and direct Ofuda replay. The task-levels audit
+  checks the equivalence for every accepted index list, including
+  empty and singleton results.
+* [The nested loop probe](../formal/lean/audit/S1/HostHeapNestedProbe.lean)
+  exercises loop heads, bodies, branches and switch arms. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapNestedProbe.lean"`.
+  It checked 20 exact runs, 120 cutoffs, fifteen mutations,
+  three exhausted searches and a trailing byte. The longest
+  decoded run took 676 ticks, 979 transitions and 115 draws.
+* [The computed-depth check](../formal/lean/audit/S1/HostMixedShutdownWorkerEvaluate.lean)
+  in the budget probe agreed with the exact three-lock run.
+  Search at depth two and a changed waiter both failed.
+  The computed search also rejected all three resource failures.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38557,8 +38675,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 14,677 declarations and 3,744 named conclusions
-in 1,209 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 16,627 declarations and 4,197 named conclusions
+in 1,378 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
@@ -38841,6 +38959,12 @@ sh "$audit/windows_receipts.sh" --work /tmp/windows-receipt-audit \
   --inputs /tmp/s1-task/inputs --checked /tmp/s1-task-levels \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
+
+The audit preserves the observed table in `results` and verifies
+a second report in `independent.results` against the same staged
+receipts. The second pass regenerates its questions from Core.
+It replayed all 847 witnesses on each architecture with five
+internal laws. Only Echo retained a task, at slot 10.
 
 This replay proved **847/847** published claims, including
 all 233 in Echo and all 119 in TLS. Use the matched ARM64 archives

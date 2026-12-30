@@ -1,5 +1,6 @@
 #!/bin/sh
-# Replay every supported public receipt against the Core-derived question.
+# Replay every public receipt against the observed table and against
+# Core alone. Use the same archive bytes for both checks.
 # Requires an already checked task-levels tree and the matching input set.
 set -eu
 set -f
@@ -31,8 +32,11 @@ work=$(absolute "$work")
 if [ -z "${S1_CONTRACTS:-}" ]; then
     S1_CONTRACTS=$(sh "$here/service_build.sh" s1_contracts "$work")
 fi
-probe=HostMixedReceiptProbe.lean
-cp "$here/$probe" "$work/$probe"
+probes='HostMixedReceiptProbe HostFlowDynamicIndependentProbe'
+for probe in $probes; do
+    cp "$here/$probe.lean" "$work/$probe.lean"
+    cp "$here/$probe.expected" "$work/$probe.expected"
+done
 modules='HostMixedPrintedObserver HostMixedPrintedRead DataPackageFiles
     HostMixedReceiptRows HostMixedReceiptLengths HostMixedReceiptProjection
     HostMixedReceiptBounds HostMixedReceiptReplay HostMixedReceiptSource
@@ -75,13 +79,22 @@ modules='HostMixedPrintedObserver HostMixedPrintedRead DataPackageFiles
     HostMixedReceiptEchoPlan HostMixedReceiptComplete
     HostMixedReceiptTable HostMixedReceiptRegular HostMixedReceiptByLabel
     HostMixedReceiptPosition HostMixedReceiptPublicBodies HostMixedReceiptServices
-    HostMixedReceiptListener'
+    HostMixedReceiptListener
+    HostFlowDynamicPlan HostFlowDynamicPartition HostFlowDynamicDiscover
+    HostFlowDynamicGenerated HostFlowDynamicGeneratedReceipt HostFlowDynamicClaim
+    HostFlowDynamicIndependent HostFlowDynamicTablePass HostFlowDynamicPortable
+    HostFlowDynamicPaid HostFlowDynamicSelected HostFlowDynamicZero
+    HostMixedCursorRuntime HostMixedShutdownJointRestartRuntime
+    HostMixedShutdownJointRestartSource HostMixedShutdownJointRestartCore'
 check_sources() {
     for module in $modules; do
         cmp "$here/$module.lean" "$checked/$module.lean"
         [ -f "$checked/$module.olean" ] || fail "missing checked $module"
     done
-    cmp "$here/$probe" "$work/$probe"
+    for probe in $probes; do
+        cmp "$here/$probe.lean" "$work/$probe.lean"
+        cmp "$here/$probe.expected" "$work/$probe.expected"
+    done
 }
 check_sources
 mkdir "$work/inputs" "$work/receipts"
@@ -102,13 +115,17 @@ done
     cd "$work"
     ulimit -s "$(ulimit -H -s)"
     export LEAN_PATH="$checked" LEAN_NUM_THREADS=1
-    lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$probe" inputs receipts $packages
-) >"$work/results"
+    lean -j1 -s131072 -M6800 -DwarningAsError=true --run HostMixedReceiptProbe.lean \
+        inputs receipts $packages >results
+    lean -j1 -s131072 -M6800 -DwarningAsError=true --run HostFlowDynamicIndependentProbe.lean \
+        inputs receipts $packages >independent.results
+)
 for package in $packages; do
     cmp "$inputs/$package.json" "$work/inputs/$package.json"
     cmp "$inputs/$package.ukehi" "$work/inputs/$package.ukehi"
     stage verify "$package"
 done
 check_sources
-cmp "$here/HostMixedReceiptProbe.expected" "$work/results"
+cmp "$work/HostMixedReceiptProbe.expected" "$work/results"
+cmp "$work/HostFlowDynamicIndependentProbe.expected" "$work/independent.results"
 tail -n 1 "$work/results"
