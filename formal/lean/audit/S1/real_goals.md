@@ -7199,6 +7199,34 @@ for the untouched and written parts of a sequence. It proves the last
 seven Fill claims for the independent arithmetic method. The method
 now covers 738 public positions and five local laws.
 
+[The program theorem](WindowsAllLaunches.lean) starts with the
+decoded source and public goals. The same program, entry and task
+IDs serve every part of the conclusion. Its executable check rejects
+an ordinary launch marked mayDiverge unless it has a [retry proof](WindowsRetryLaunch.lean).
+For Gate, at call depth three, a run can return exactly when the
+chosen response stream provides a usable byte. Successful zero replies
+and errors can continue indefinitely. A successful run with enough
+fuel and steps preserves every allocation index and the stock, charges
+one random effect per sample and consumes exactly that prefix.
+
+[Echo startup](WindowsServiceSource.lean) permits every initial world,
+input, budget, fuel, response stream and allocation oracle. It covers
+a resource limit or a restored ordinary return before handoff. If
+the dispatcher publishes, the scheduler has a safety result from
+that very state. For slices of at least 19 each reached running
+state admits an exit path or a weakly fair continuation. This is
+an existence claim about schedules.
+
+[Disjoint loans](HostHeapApartEntry.lean) use a branch comparing
+two live indices before a direct call. The checked arm can borrow
+both elements, restore them and preserve the unique owners. Unrelated
+comparisons and intervening instructions remain outside this rule.
+
+[Optional values](DataArithmeticOptionMethod.lean) add eleven public
+positions to the independent arithmetic method. It now covers 749
+public claims and all five local instantiations. The remaining 98
+public claims still use other proved rules.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks

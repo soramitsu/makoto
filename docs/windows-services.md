@@ -516,8 +516,16 @@ covers 13 total ordinary entry points and 19 tests. Within each program,
 fixing the starting allocation index and call input gives a common
 sufficient depth and step bound for those launches. Every larger
 budget with sufficient fuel returns, for any host tape and allocation
-oracle. Tests return unit. Gate's partial entry has a return-or-limit guarantee.
-Echo's scheduled entry retains its separate service guarantee.
+oracle. Tests return unit.
+
+The [combined source check](../formal/lean/audit/S1/WindowsAllLaunches.lean)
+also requires a retry proof for partial ordinary entries. Gate returns
+with sufficient budget exactly when the host supplies a usable byte.
+Repeating errors or zero bytes can exhaust every finite budget. Echo's
+scheduled entry starts from the decoded program, including calls that
+return or reach a limit before publication. After handoff the service
+proof gives safety and either a reachable exit or a weakly fair
+continuation for rounds with a slice of at least 19.
 
 The [S1 milestone](../kotowari/08-roadmap.md) requires the implication
 for general rules-v2 Core. The [assurance ledger](assurance-ledger.md)

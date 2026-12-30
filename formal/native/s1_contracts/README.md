@@ -128,7 +128,12 @@ The [launch theorem](../../lean/audit/S1/WindowsLaunchCheck.lean)
 gives one sufficient depth and step bound for all tests and the
 total ordinary entry in each program at a fixed starting allocation index
 and call input. The bound works for all host responses and allocation
-oracles with sufficient fuel. Gate's partial entry and Echo's scheduled entry are separate.
+oracles with sufficient fuel. The
+[combined check](../../lean/audit/S1/WindowsAllLaunches.lean) covers
+Gate's partial entry with a separate retry criterion and derives Echo's
+startup, ordinary response or scheduler handoff from the same Core.
+Its theorem also accepts public source goals independently of search,
+given the same entry, scan and retry checks.
 
 The [expected report](../../lean/audit/S1/DataCarrierRoutesProbe.expected)
 lists the public and typed counts for each package. Typed counts include

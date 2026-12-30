@@ -1,4 +1,4 @@
-import WindowsLaunchCheck
+import WindowsAllLaunches
 
 open Makoto.S1 Raw.Full.Goal
 open HostLive.StaticFlow.Dynamic.Declared.Split.Plan
@@ -27,7 +27,7 @@ def main (args : List String) : IO Unit := do
   let mut clauses := 0
   for name in inputNames do
     let bs := (← IO.FS.readBinFile (dir ++ "/" ++ name ++ ".json")).data.toList
-    let some (p,t,ids,fid,_,audit) := WindowsSource.Launch.check bs | failed s!"{name} undecided"
+    let some (p,t,ids,fid,_,audit) := WindowsSource.Launch.Program.check bs | failed s!"{name} undecided"
     unless p.package == name && p.entry == some fid &&
         ids == (if name == "echo" then [10] else []) do failed s!"{name} entry"
     for (f,i) in WindowsSource.Launch.entries p ids fid do
