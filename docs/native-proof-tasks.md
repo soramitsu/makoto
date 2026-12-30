@@ -39070,6 +39070,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   wrap. The execution still succeeded when the stronger checker
   refused a false, unsupported or empty contract. This fixture
   extends the released package.
+* Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedGoalProbe.lean" /tmp/windows-pair/{inputs,x86_64,aarch64}`
+  in Bash. [The statement replay](../formal/lean/audit/S1/HostTypedGoalProbe.lean)
+  regenerated 847 statements and matched 1,694 goal fields. Eight
+  controls exercised changed labels, claims and statement bytes
+  as well as missing and ambiguous binder names. The accompanying
+  [source theorem](../formal/lean/audit/S1/HostTypedClockBound.lean)
+  uses the same packet for all body and declaration judgments.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -39109,8 +39116,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 30,833 declarations and 5,905 named conclusions
-in 2,119 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 30,867 declarations and 5,919 named conclusions
+in 2,127 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

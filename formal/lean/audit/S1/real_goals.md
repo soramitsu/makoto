@@ -6241,6 +6241,27 @@ at that index. The existing source replay supplies the proof of the
 claim. Definition, prelude and goal labels come from the packet.
 This check does not authenticate a compiler or an operator.
 
+[The statement pass](HostTypedGoalCheck.lean) regenerates
+the public question and its exact statement before comparing
+the digest on both targets. It uses the [binder names](HostTypedGoalNames.lean)
+from the decoded program and refuses an unresolved ambiguity.
+[The printer](HostTypedGoalStatement.lean) uses no observer
+text. This check still takes the definition and prelude hashes
+from the ledger.
+
+[The source implication](HostTypedClockSource.lean) takes
+generated goals and service proofs only for the residual rows.
+[The table](HostTypedClockTable.lean) requires every total
+function to deliver its own contracted value above the established
+bounds. On each invocation [the safety predicate](HostTypedClockPackage.lean)
+matches the decoded dispatch result. An ordinary failure must
+name a real resource limit. A handoff requires membership in
+the residual set and the service proof. [The Windows rule](HostTypedClockBound.lean)
+discharges these conditions for the empty set under any driver
+and for the single Echo entry under the reference policies.
+The result quantifies over admitted calls and supported programs.
+It does not cover arbitrary rules v2 Core or the entire runtime.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
