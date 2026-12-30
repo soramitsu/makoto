@@ -1,0 +1,75 @@
+mod names;
+mod regions;
+mod bodies;
+mod model;
+mod report;
+mod controls;
+
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn text(index: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    read_argument(index,16777216)
+}
+
+fn unit(index: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    read_argument(index,268435456)
+}
+
+fn qualified(why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let older = unit(2)?;
+    let newer = unit(3)?;
+    let answer = report::qualify(&older,&newer,&mut why)?;
+    std::bytes::copy(&answer.text)
+}
+
+fn answer(why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"qualify") { return qualified(&mut why); }
+    if equal(&mode,b"locations") {
+        let archive = unit(2)?;
+        let older = text(3)?;
+        let newer = text(4)?;
+        return report::locations(&archive,&older,&newer,&mut why);
+    }
+    if equal(&mode,b"controls") {
+        let archive = unit(2)?;
+        return controls::run(&archive,&mut why);
+    }
+    if equal(&mode,b"regions") {
+        let request = text(2)?;
+        let code = read_argument(3,536870912)?;
+        return report::regions(&request,&code,&mut why);
+    }
+    if equal(&mode,b"pair") {
+        let name = path_argument(2)?;
+        let left = text(3)?;
+        let right = text(4)?;
+        let map = report::pair(&name,&left,&right,&mut why)?;
+        return report::mapping(&map);
+    }
+    if equal(&mode,b"profile") {
+        let reference = text(2)?;
+        let target = text(3)?;
+        return report::profile(&reference,&target,&mut why);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut why: Vec<u8> = vec_new();
+    let result_text = answer(&mut why);
+    match result_text {
+        Some(out) => {
+            print_bytes(&out);
+            print_bytes(b"\n");
+            0
+        },
+        None => {
+            if why.len() == 0 { eprint_bytes(b"invalid compiler observations"); }
+            else { eprint_bytes(&why); }
+            1
+        },
+    }
+}
