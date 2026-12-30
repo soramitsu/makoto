@@ -10,7 +10,7 @@ use std::bytes::equal;
 struct Inventory {
     modules: Writer,
     targets: Writer,
-    probes: Vec<Probe>,
+    probes: Vec<Vec<u8>>,
 }
 
 fn blank() -> Inventory uses alloc {
@@ -22,23 +22,29 @@ fn probe(data: &mut Inventory, name: &[u8], output: &[u8]) -> Option<()> uses al
 }
 
 fn sample(data: &mut Inventory, input: &[u8], name: &[u8], output: &[u8]) -> Option<()> uses alloc {
-    let item = Probe { name:copy(&name)?, output:copy(&output)?, input:copy(&input)? };
-    let ok = vec_try_reserve(&mut data.probes,1);
+    let n = copy(&name)?;
+    let o = copy(&output)?;
+    let i = copy(&input)?;
+    let ok = vec_try_reserve(&mut data.probes,3);
     if !ok { return None; }
-    vec_push(&mut data.probes,item);
+    vec_push(&mut data.probes,n);
+    vec_push(&mut data.probes,o);
+    vec_push(&mut data.probes,i);
     Some(())
 }
 
-fn suite(package: &[u8], root: &[u8], items: Inventory, previous: Inventory) -> Option<Plan> uses alloc {
-    let mut data = items;
-    let mut prior = previous;
+
+fn suite(package: &[u8], root: &[u8], data: &mut Inventory, prior: &mut Inventory) -> Option<Plan> uses alloc {
     let modules = take(&mut data.modules)?;
     let targets = take(&mut data.targets)?;
     let checked = take(&mut prior.modules)?;
-    let unused: Vec<Probe> = vec_new();
+    let unused: Vec<Vec<u8>> = vec_new();
     let probes = mem_replace(&mut data.probes,unused);
-    Some(Plan { package:copy(&package)?, root:copy(&root)?, modules:modules,
-                targets:targets, checked:checked, probes:probes })
+    let kind = copy(&package)?;
+    let entry = copy(&root)?;
+    let plan = Plan { package:kind, root:entry, modules:modules,
+                targets:targets, checked:checked, probes:probes };
+    Some(plan)
 }
 
 fn files() -> Option<Inventory> uses alloc {
@@ -274,7 +280,7 @@ fn echo_boundaries() -> Option<Plan> uses alloc {
         b"Echo accepted counter seeded, 66 windows, 132 shutdown decisions and 1 wrap boundary checked.\nRejected 5 source edits and 2 invalid runs.\n")?;
     probe(&mut data,b"HostEchoLockProbe",
         b"Echo lock, 16 typed captures, publications and loop resumptions, 11 refusals\n")?;
-    suite(b"echo",b"EchoBoundaries",data,prior)
+    suite(b"echo",b"EchoBoundaries",&mut data,&mut prior)
 }
 
 fn echo_worker() -> Option<Plan> uses alloc {
@@ -312,7 +318,7 @@ fn echo_worker() -> Option<Plan> uses alloc {
         b"Echo send_all, 7 executions with 4096-byte slices, prefix lengths 0, 1, 2, 4095, 4096.\nRejected 8 declaration edits and 3 invalid inputs.\n")?;
     probe(&mut data,b"EchoWorkerNetworkProbe",
         b"Echo network, 2 frames and 1 pending byte, short write, 18 edited sites and 3 bad layouts rejected\n")?;
-    suite(b"echo",b"EchoWorkerNetwork",data,prior)
+    suite(b"echo",b"EchoWorkerNetwork",&mut data,&mut prior)
 }
 
 fn echo_service() -> Option<Plan> uses alloc {
@@ -351,7 +357,7 @@ fn echo_service() -> Option<Plan> uses alloc {
         b"Echo worker close 54 traces, 2 arms, 14 rejected controls\n")?;
     probe(&mut data,b"EchoWorkerServiceProbe",
         b"One Echo worker for network, receive, callback and close, one completion table.\n")?;
-    suite(b"echo",b"EchoWorkerService",data,prior)
+    suite(b"echo",b"EchoWorkerService",&mut data,&mut prior)
 }
 
 fn echo_interleave() -> Option<Plan> uses alloc {
@@ -372,7 +378,7 @@ fn echo_interleave() -> Option<Plan> uses alloc {
     put(&mut data.targets,b"HostLive.StaticFlow.Worker.Mixed.exactValue\n");
     probe(&mut data,b"EchoWorkerPublishProbe",
         b"Echo mutex replay, 6 ordered merges, 2 early acknowledgments and 3 budget failures.\n")?;
-    suite(b"echo",b"EchoWorkerMixed",data,prior)
+    suite(b"echo",b"EchoWorkerMixed",&mut data,&mut prior)
 }
 
 fn echo_inner() -> Option<Plan> uses alloc {
@@ -413,7 +419,7 @@ fn echo_inner() -> Option<Plan> uses alloc {
         b"Echo writeback, 2 short writes, 2 completed shifts, changed code, signature, writable slots and bytes rejected\n")?;
     probe(&mut data,b"EchoInnerProbe",
         b"Echo inner loop, 4 missing local tables, missing progress, sender preconditions and changed bytes rejected\n")?;
-    suite(b"echo",b"EchoInnerCheck",data,prior)
+    suite(b"echo",b"EchoInnerCheck",&mut data,&mut prior)
 }
 
 fn echo_turn() -> Option<Plan> uses alloc {
@@ -464,7 +470,7 @@ fn echo_turn() -> Option<Plan> uses alloc {
         b"Echo live close, 8 root and nested returns with stale unused data, 7 invalid live-slot controls rejected\n")?;
     probe(&mut data,b"EchoTurnProbe",
         b"Echo outer loop, both wrong types and both ghost range destinations rejected\n")?;
-    suite(b"echo",b"EchoTurnRun",data,prior)
+    suite(b"echo",b"EchoTurnRun",&mut data,&mut prior)
 }
 
 fn echo_parent() -> Option<Plan> uses alloc {
@@ -498,7 +504,7 @@ fn echo_parent() -> Option<Plan> uses alloc {
         b"Echo accept to receive, 4 denials and 4 grants with error, EOF, short and full reads, 12 cell and scalar edits, 4 repeated handoffs and zero accept rejected\n")?;
     probe(&mut data,b"EchoParentProbe",
         b"Echo parent, 5 setups, listener error, both allocation failures, 3 accepts including retry, 32 instruction edits, 3 intrinsics, missing loopback, depth and changed bytes rejected\n")?;
-    suite(b"echo",b"EchoParentRoute",data,prior)
+    suite(b"echo",b"EchoParentRoute",&mut data,&mut prior)
 }
 
 fn echo_records() -> Option<Plan> uses alloc {
@@ -537,7 +543,7 @@ fn echo_records() -> Option<Plan> uses alloc {
         b"Echo joint pool, 3 grants and closure entries, 3 callbacks including saturation, unchanged parent, atomic and prior task, 15 invalid selections rejected\n")?;
     probe(&mut data,b"EchoSelectionProbe",
         b"Echo scheduler choices, both fork outcomes, two worker orders, 9 received and 4 sent, 14 invalid selections and callback edits rejected\n")?;
-    suite(b"echo",b"EchoWorkerObserve",data,prior)
+    suite(b"echo",b"EchoWorkerObserve",&mut data,&mut prior)
 }
 
 
@@ -615,7 +621,7 @@ fn heap_stack() -> Option<Plan> uses alloc {
         b"Static reserve, 10 exclusive calls and returns, 10 stock limits, 8 edits rejected\n")?;
     sample(&mut data,b"mixedreserve",b"HostHeapVecFreshProbe",
         b"Static vector creation, 2 constructor and move traces, 2 reserve answers, 4 edits rejected\n")?;
-    suite(b"heap",b"HostHeapCallWhole",data,prior)
+    suite(b"heap",b"HostHeapCallWhole",&mut data,&mut prior)
 }
 
 fn heap_bounds() -> Option<Plan> uses alloc {
@@ -692,7 +698,7 @@ fn heap_bounds() -> Option<Plan> uses alloc {
         b"Split loans, 9 bodies, 4 example returns, 36 merges, 5 edits refused, 3 offsets checked, bounds, overflow and 3 cutoffs\n")?;
     sample(&mut data,b"loanbox",b"HostHeapAcrossLoanProbe",
         b"Loan lengths, 4 parsed clauses, 64 runs, 256 draw checks, 192 cutoffs, 12 clause and 4 input edits refused\n")?;
-    suite(b"heap",b"HostHeapDepthPackage",data,prior)
+    suite(b"heap",b"HostHeapDepthPackage",&mut data,&mut prior)
 }
 
 fn heap_shared() -> Option<Plan> uses alloc {
@@ -704,7 +710,7 @@ fn heap_shared() -> Option<Plan> uses alloc {
         b"selection prepared fresh books make release ends shaped ownership step0 step1 step2 correct execution opening verified coverage fromBytes ordinary invalid boundary reply");
     sample(&mut data,b"sharecall",b"HostHeapSharedProbe",
         b"Shared wrappers, 4 payload types, 600 budgets, 12 ordinary refusals, 2 ordinary returns and 33 edits rejected\n")?;
-    suite(b"heap",b"HostHeapSharedContract",data,prior)
+    suite(b"heap",b"HostHeapSharedContract",&mut data,&mut prior)
 }
 
 fn heap_alias() -> Option<Plan> uses alloc {
@@ -716,7 +722,7 @@ fn heap_alias() -> Option<Plan> uses alloc {
         b"view progress validStep precede ordinary pop leave selected prepared fresh arm draw branch resume switchRun execution opening verified coverage fromBytes peel peelNext recorded observedArm checkedTrace receipts");
     sample(&mut data,b"aliascall",b"HostHeapAliasProbe",
         b"Shared aliases, 3 routes, 2 drop orders, 900 budgets and 35 edits rejected\n")?;
-    suite(b"heap",b"HostHeapAliasContract",data,prior)
+    suite(b"heap",b"HostHeapAliasContract",&mut data,&mut prior)
 }
 
 fn heap_handoff() -> Option<Plan> uses alloc {
@@ -728,7 +734,7 @@ fn heap_handoff() -> Option<Plan> uses alloc {
         b"account valid pushed restored intrinsic suspended validStep precede advance ordinary carried recipient direct child invoke pop leave arm selected prepared draw branch resume switchRun execution opening verified fromBytes success");
     sample(&mut data,b"handoff",b"HostHeapHandoffProbe",
         b"Shared handoffs, 3 callers, 5 direct sites, 600 budgets and 57 edits rejected\n")?;
-    suite(b"heap",b"HostHeapHandoffEntry",data,prior)
+    suite(b"heap",b"HostHeapHandoffEntry",&mut data,&mut prior)
 }
 
 fn heap_delegated() -> Option<Plan> uses alloc {
@@ -740,7 +746,7 @@ fn heap_delegated() -> Option<Plan> uses alloc {
         b"chosen locate transfer handoff individual classify external coverage fromBytes");
     sample(&mut data,b"delegated",b"HostHeapDelegatedProbe",
         b"Shared package, 8 standalone entries, 1 private recipient, 26 returns and 19 edits rejected\n")?;
-    suite(b"heap",b"HostHeapDelegatedPackage",data,prior)
+    suite(b"heap",b"HostHeapDelegatedPackage",&mut data,&mut prior)
 }
 
 fn shared_heap() -> Option<Plan> uses alloc {
@@ -782,7 +788,7 @@ fn shared_heap() -> Option<Plan> uses alloc {
         b"shared tasks 24 release orders 96 double releases refused rollback finish join and 2 count controls\n")?;
     sample(&mut data,b"",b"SharedHeapForwardProbe",
         b"Shared forwarding, 135 paths, 1188 steps before exit, 360 transfers and joins\n")?;
-    suite(b"heap",b"SharedHeapPrepared",data,prior)
+    suite(b"heap",b"SharedHeapPrepared",&mut data,&mut prior)
 }
 
 fn task_source() -> Option<Plan> uses alloc {
@@ -807,7 +813,7 @@ fn task_source() -> Option<Plan> uses alloc {
         b"Scheduled allocation, 120 runs, both spawn answers, independent grants, 3 task orders, 5 fuel pairs\n")?;
     sample(&mut data,b"gate",b"HostTaskProbe",
         b"gate: 50 exact limits, 36 schedules, 6 blocked or invalid transitions refused\n")?;
-    suite(b"heap",b"HostTaskCompletion",data,prior)
+    suite(b"heap",b"HostTaskCompletion",&mut data,&mut prior)
 }
 
 fn reserve(program: &[u8], name: &[u8], parent: &[u8]) -> Option<Plan> uses alloc {
@@ -827,7 +833,7 @@ fn reserve(program: &[u8], name: &[u8], parent: &[u8]) -> Option<Plan> uses allo
     put(&mut data.targets,b"reserveCorrect\n");
     let expected = render_one(b"@0@ allocation declarations checked, two invalid bodies rejected\n",&name)?;
     sample(&mut data,b"program",b"stdin",&expected)?;
-    suite(&program,&root,data,prior)
+    suite(&program,&root,&mut data,&mut prior)
 }
 
 pub fn allocator(job: &[u8]) -> Option<Vec<u8>> {
@@ -908,7 +914,7 @@ fn contracts() -> Option<Plan> uses alloc {
         b"fill functions=10 bodies=5 rows=42 controls=6\n")?;
     sample(&mut data,b"pair fill",b"HostPairProbe",
         b"Pair checked 12 body goals and rejected 12 formula, 27 premise, 2 table and 1 Core edits.\nPair and Fill checked 20 example questions, 12 example edits and 5 quantifier controls.\n")?;
-    suite(b"windows-release",b"WindowsContracts",data,prior)
+    suite(b"windows-release",b"WindowsContracts",&mut data,&mut prior)
 }
 
 fn host_static() -> Option<Plan> uses alloc {
@@ -1134,7 +1140,7 @@ fn host_static() -> Option<Plan> uses alloc {
            b"1")?;
     let mut prior = blank();
     put(&mut prior.modules,b"HostLiveInputs HostReadyInputs");
-    suite(b"gate files echo tls crypto",b"HostSendLoop HostBorrow HostLoanJoin HostDirectStep HostGuardRows HostRandomModel HostTicketTypesCases HostStaticWP HostStaticSequence HostFlowPrefix HostWindowRows HostFlowSequence",data,prior)
+    suite(b"gate files echo tls crypto",b"HostSendLoop HostBorrow HostLoanJoin HostDirectStep HostGuardRows HostRandomModel HostTicketTypesCases HostStaticWP HostStaticSequence HostFlowPrefix HostWindowRows HostFlowSequence",&mut data,&mut prior)
 }
 
 fn echo_transfer() -> Option<Plan> uses alloc {
@@ -1202,7 +1208,7 @@ fn echo_transfer() -> Option<Plan> uses alloc {
            b"Echo spawn resumes at site 55 with both switch decisions and enters service 7 from closure 14\nEcho spawn at 10/54, 6 launches and 6 refusals, 120 input and 20 Core mutations refused\n")?;
     let mut prior = blank();
     put(&mut prior.modules,b"HostReadyInputs HostLiveInputs");
-    suite(b"echo",b"EchoTransfer",data,prior)
+    suite(b"echo",b"EchoTransfer",&mut data,&mut prior)
 }
 
 fn echo_wake() -> Option<Plan> uses alloc {
@@ -1266,7 +1272,7 @@ fn echo_wake() -> Option<Plan> uses alloc {
            b"6 starting pools, 78724 schedules, at most 20 steps\n2306 blocked prefixes, 5420 awakened prefixes\n")?;
     let mut prior = blank();
     put(&mut prior.modules,b"Stacks");
-    suite(b"echo",b"EchoWakeExit",data,prior)
+    suite(b"echo",b"EchoWakeExit",&mut data,&mut prior)
 }
 
 fn echo_program() -> Option<Plan> uses alloc {
@@ -1305,7 +1311,7 @@ fn echo_program() -> Option<Plan> uses alloc {
            b"Echo 16 bodies, 189 function, 4 specification, 40 example questions. Rejected 16 missing bodies, 16 extra bodies, wrong entry, omitted examples and trailing byte.\n")?;
     let mut prior = blank();
     put(&mut prior.modules,b"HostReadyInputs HostSendLoop HostPortTotal EchoStatsRows EchoTransfer ThreadQuestionFacts");
-    suite(b"echo",b"EchoProgramRelease",data,prior)
+    suite(b"echo",b"EchoProgramRelease",&mut data,&mut prior)
 }
 
 // These scheduler checks import overlapping proof trees. Keep the reviewed
@@ -1317,7 +1323,8 @@ fn task_owners() -> Option<Plan> uses alloc {
         b"Owners.projected Owners.completed Owners.ordinary Owners.transfers Owners.checked Owners.schedules Owners.finishes Owners.prepared Owners.source Pair.Owners.holds Pair.Owners.pair Pair.Owners.scheduled Pair.Owners.countsOfAligned");
     probe(&mut data,b"HostTaskOwnersProbe",
         b"Scheduled references, 76 runs, 948 live pools, 6 references, 3 distinct, 7 controls\n")?;
-    suite(b"scheduler",b"HostTaskOwnersProbe",data,blank())
+    let mut prior = blank();
+    suite(b"scheduler",b"HostTaskOwnersProbe",&mut data,&mut prior)
 }
 
 fn echo_composition() -> Option<Plan> uses alloc {
@@ -1362,7 +1369,8 @@ fn echo_composition() -> Option<Plan> uses alloc {
         b"Echo decoded terminal: capacity=1 listener=11 socket=17 cells=2 controls=4\n")?;
     probe(&mut data,b"HostSpawnRealizedProbe",
         b"Spawn frames, handle grants, denial and two worker ids, scalar literal, 10 invalid inputs refused\nEcho spawn at 54, two moves, two copies, denial and two grants, six controls rejected\n")?;
-    suite(b"scheduler",b"EchoTerminalCheck HostSpawnProgress EchoSpawnFrames HostEchoEntrants HostTaskMutexProbe HostSpawnSupplied",data,blank())
+    let mut prior = blank();
+    suite(b"scheduler",b"EchoTerminalCheck HostSpawnProgress EchoSpawnFrames HostEchoEntrants HostTaskMutexProbe HostSpawnSupplied",&mut data,&mut prior)
 }
 
 fn echo_workers() -> Option<Plan> uses alloc {
@@ -1381,7 +1389,8 @@ fn echo_workers() -> Option<Plan> uses alloc {
         b"Echo launch: 2 workers, 3 boundaries, 6 erased entries, 6 ordinary refusals, 8 controls\n")?;
     probe(&mut data,b"EchoManyProbe",
         b"Echo finite accepts: sockets=17,17,29 tasks=2,3,4 received=9 sent=6 completed=3 exit=0 controls=6\n")?;
-    suite(b"scheduler",b"HostEchoLaunch EchoManyTerminal",data,blank())
+    let mut prior = blank();
+    suite(b"scheduler",b"HostEchoLaunch EchoManyTerminal",&mut data,&mut prior)
 }
 
 fn echo_setup() -> Option<Plan> uses alloc {
@@ -1402,7 +1411,8 @@ fn echo_setup() -> Option<Plan> uses alloc {
         b"echo: sites 18-19, 12 counter runs, 10 controls\n")?;
     probe(&mut data,b"HostCellUnwrapProbe",
         b"Echo shared unwrap: windows=2 branches=4 step_costs=2,3,3,3 controls=26\n")?;
-    suite(b"scheduler",b"HostCellSetup HostCellAtomicProbe HostCellUnwrapPath",data,blank())
+    let mut prior = blank();
+    suite(b"scheduler",b"HostCellSetup HostCellAtomicProbe HostCellUnwrapPath",&mut data,&mut prior)
 }
 
 fn echo_dispatch() -> Option<Plan> uses alloc {
@@ -1591,7 +1601,8 @@ fn echo_dispatch() -> Option<Plan> uses alloc {
         b"Echo post-spawn: start=62 limit=64 grant=59 refusal=58 extended=66 detached=32 close=61 controls=13\n")?;
     probe(&mut data,b"HostCellFuelProbe",
         b"Echo fuel: actions=31+12+10+16+5 cutoff=64@45:53 launch=74@55:62 oracles=2 short=18\n")?;
-    suite(b"scheduler",b"HostCellOwners HostCellRunBoth HostCellDeclineBytes HostCellFiniteMeetingEarly HostCellRelayEcho HostCellAfterProgram HostCellConstructorService HostCellConstructorPolicy HostCellPostCountProgram HostCellPostCountTrace HostEchoListenContract HostCellLifetimeProbe HostCellRetireExit HostCellBufferProgram HostCellWorkerBalance",data,blank())
+    let mut prior = blank();
+    suite(b"scheduler",b"HostCellOwners HostCellRunBoth HostCellDeclineBytes HostCellFiniteMeetingEarly HostCellRelayEcho HostCellAfterProgram HostCellConstructorService HostCellConstructorPolicy HostCellPostCountProgram HostCellPostCountTrace HostEchoListenContract HostCellLifetimeProbe HostCellRetireExit HostCellBufferProgram HostCellWorkerBalance",&mut data,&mut prior)
 }
 
 fn echo_worker_clock() -> Option<Plan> uses alloc {
@@ -1725,7 +1736,8 @@ fn echo_worker_clock() -> Option<Plan> uses alloc {
         b"Echo minimum: parser 14, sender 14, both orders reached limits, 8 tapes and 5 controls.\n")?;
     probe(&mut data,b"HostCellContinuousProbe",
         b"Echo recorded 8 worker paths at ticks 94, 111, 122 and 143 on one clock.\nEcho refused 3 insufficient reserves, 4 missing or invalid mutex states and 3 wrong trace lengths.\n")?;
-    suite(b"scheduler",b"HostCellContinuousPlay HostCellJoinedSchedule HostCellShiftProgram HostCellEntryDecisions HostCellEntryStreams TaskSelectionExample HostCellRelayDeadline HostCellRelayEntry HostCellRelayOrigin HostCellEntryPublishedBytes HostCellRelayStreams HostCellRelayScanVerdict HostCellRelaySocketWorkers HostCellRelaySocketOrders HostCellEntryMixedBound",data,blank())
+    let mut prior = blank();
+    suite(b"scheduler",b"HostCellContinuousPlay HostCellJoinedSchedule HostCellShiftProgram HostCellEntryDecisions HostCellEntryStreams TaskSelectionExample HostCellRelayDeadline HostCellRelayEntry HostCellRelayOrigin HostCellEntryPublishedBytes HostCellRelayStreams HostCellRelayScanVerdict HostCellRelaySocketWorkers HostCellRelaySocketOrders HostCellEntryMixedBound",&mut data,&mut prior)
 }
 
 fn task_levels() -> Option<Plan> uses alloc {
@@ -2290,7 +2302,8 @@ fn task_levels() -> Option<Plan> uses alloc {
         b"Echo recovered a deadline at 64, a short return at 105 and a lock reservation at 106, preserving a parent fault, a callback failure and a missing counter.\n")?;
     probe(&mut data,b"HostWorkerCoopProbe",
         b"Echo raised the worker clock from 106 to 107 and the listener clock from 128 to 150, retained both on a closed prefix and refused three invalid requests.\n")?;
-    suite(b"scheduler",b"HostTaskCoverageGate HostTaskGrowthTables HostTaskRoundStopped HostTaskClockAllocation HostTaskClockSpawn HostTaskClockSlots HostMixedPostLaunch HostWorkerJointReceipts HostWorkerCoopRelease HostMixedReceiptByLabel HostMixedReceiptServiceSource HostWorkerJointPublished HostWorkerJointMaximal HostFlowDynamicTight HostFlowDynamicServices HostFlowDynamicEchoCheck HostMixedLocalResume HostMixedPrefixReplies HostWorkerSharedParserDelivery HostMixedShallowCut HostFlowDynamicRoutes HostFlowDynamicPlan HostMixedCapacityOutcomes HostMixedShallowResidual HostMixedCapacityUncapped HostMixedFirstTogether HostMixedPollingCertificate HostMixedPollingBoundary HostMixedPollingSendCount HostMixedPollingCloseCount HostMixedPollingRetainCount HostMixedPollingTraceCount HostMixedPollingReadyClose HostMixedShutdownAdvance HostMixedShutdownLater HostMixedPollingScheduled HostMixedPollingWork HostMixedShutdownPlain HostMixedShutdownJointSharp HostMixedShutdownJointSufficient HostMixedShutdownJointDelivery HostMixedShutdownJointResponse HostFlowDynamicGeneratedReceipt HostMixedShutdownJointRejected HostMixedShutdownDrainBudget HostWorkerSharedChecked HostFlowDynamicPortable HostMixedShutdownPassagePublished HostMixedShutdownJointInterruptSource HostMixedShutdownJointInterruptTrace HostMixedShutdownPassageFast HostWorkerSharedTwoTurns HostMixedShutdownJointRestartReplay HostMixedShutdownJointRestartFinite HostMixedShutdownJointRestartCore HostMixedShutdownPublicationInfinite HostMixedShutdownPassageFrontierSource HostMixedObservationFrontier DataRankedPhaseCases DataRankedPhasePackage HostFlowDynamicRecursiveSearch HostMixedObservationClosed HostMixedShutdownWorkerSent HostMixedShutdownPassageGrantSource HostMixedShutdownWorkerFork HostMixedShutdownPassageGrantCoverage DataRankedPhaseRequired HostFlowDynamicAutomaticComplete HostMixedShutdownWorkerArrivals HostMixedShutdownPassageBalanceCoverage HostMixedShutdownPassageBalanceThree HostFlowDynamicOfudaSource HostFlowDynamicOfudaTable HostMixedShutdownPassageBalanceRoutes HostFlowDynamicOfudaPair HostMixedShutdownWorkerSingle HostHeapLapEntry HostMixedShutdownPassageBalanceChecked HostMixedShutdownBudgetEntry",data,blank())
+    let mut prior = blank();
+    suite(b"scheduler",b"HostTaskCoverageGate HostTaskGrowthTables HostTaskRoundStopped HostTaskClockAllocation HostTaskClockSpawn HostTaskClockSlots HostMixedPostLaunch HostWorkerJointReceipts HostWorkerCoopRelease HostMixedReceiptByLabel HostMixedReceiptServiceSource HostWorkerJointPublished HostWorkerJointMaximal HostFlowDynamicTight HostFlowDynamicServices HostFlowDynamicEchoCheck HostMixedLocalResume HostMixedPrefixReplies HostWorkerSharedParserDelivery HostMixedShallowCut HostFlowDynamicRoutes HostFlowDynamicPlan HostMixedCapacityOutcomes HostMixedShallowResidual HostMixedCapacityUncapped HostMixedFirstTogether HostMixedPollingCertificate HostMixedPollingBoundary HostMixedPollingSendCount HostMixedPollingCloseCount HostMixedPollingRetainCount HostMixedPollingTraceCount HostMixedPollingReadyClose HostMixedShutdownAdvance HostMixedShutdownLater HostMixedPollingScheduled HostMixedPollingWork HostMixedShutdownPlain HostMixedShutdownJointSharp HostMixedShutdownJointSufficient HostMixedShutdownJointDelivery HostMixedShutdownJointResponse HostFlowDynamicGeneratedReceipt HostMixedShutdownJointRejected HostMixedShutdownDrainBudget HostWorkerSharedChecked HostFlowDynamicPortable HostMixedShutdownPassagePublished HostMixedShutdownJointInterruptSource HostMixedShutdownJointInterruptTrace HostMixedShutdownPassageFast HostWorkerSharedTwoTurns HostMixedShutdownJointRestartReplay HostMixedShutdownJointRestartFinite HostMixedShutdownJointRestartCore HostMixedShutdownPublicationInfinite HostMixedShutdownPassageFrontierSource HostMixedObservationFrontier DataRankedPhaseCases DataRankedPhasePackage HostFlowDynamicRecursiveSearch HostMixedObservationClosed HostMixedShutdownWorkerSent HostMixedShutdownPassageGrantSource HostMixedShutdownWorkerFork HostMixedShutdownPassageGrantCoverage DataRankedPhaseRequired HostFlowDynamicAutomaticComplete HostMixedShutdownWorkerArrivals HostMixedShutdownPassageBalanceCoverage HostMixedShutdownPassageBalanceThree HostFlowDynamicOfudaSource HostFlowDynamicOfudaTable HostMixedShutdownPassageBalanceRoutes HostFlowDynamicOfudaPair HostMixedShutdownWorkerSingle HostHeapLapEntry HostMixedShutdownPassageBalanceChecked HostMixedShutdownBudgetEntry",&mut data,&mut prior)
 }
 
 pub fn select(job: &[u8]) -> Option<Plan> {
@@ -2300,28 +2313,44 @@ pub fn select(job: &[u8]) -> Option<Plan> {
     if equal(&job,b"echo-program") { return echo_program(); }
     if equal(&job,b"echo-wake") { return echo_wake(); }
     if equal(&job,b"files") {
-        return suite(b"files",b"HostFilesRelease",files()?,blank());
+        let mut data = files()?;
+        let mut prior = blank();
+        return suite(b"files",b"HostFilesRelease",&mut data,&mut prior);
     }
     if equal(&job,b"tls") {
-        return suite(b"tls",b"HostCredentialRun",tls()?,blank());
+        let mut data = tls()?;
+        let mut prior = blank();
+        return suite(b"tls",b"HostCredentialRun",&mut data,&mut prior);
     }
     if equal(&job,b"tls-calls") {
-        return suite(b"tls",b"HostTlsRelease",tls_calls()?,blank());
+        let mut data = tls_calls()?;
+        let mut prior = blank();
+        return suite(b"tls",b"HostTlsRelease",&mut data,&mut prior);
     }
     if equal(&job,b"tls-whole") {
-        return suite(b"tls",b"HostTlsWhole",tls_whole()?,tls_calls()?);
+        let mut data = tls_whole()?;
+        let mut prior = tls_calls()?;
+        return suite(b"tls",b"HostTlsWhole",&mut data,&mut prior);
     }
     if equal(&job,b"sign") {
-        return suite(b"crypto",b"HostSignRun",sign()?,blank());
+        let mut data = sign()?;
+        let mut prior = blank();
+        return suite(b"crypto",b"HostSignRun",&mut data,&mut prior);
     }
     if equal(&job,b"vectors") {
-        return suite(b"crypto",b"HostCryptoRun",vectors()?,blank());
+        let mut data = vectors()?;
+        let mut prior = blank();
+        return suite(b"crypto",b"HostCryptoRun",&mut data,&mut prior);
     }
     if equal(&job,b"gate") {
-        return suite(b"gate",b"HostGateWhole",gate()?,blank());
+        let mut data = gate()?;
+        let mut prior = blank();
+        return suite(b"gate",b"HostGateWhole",&mut data,&mut prior);
     }
     if equal(&job,b"echo-stats") {
-        return suite(b"echo",b"EchoStatsRows",echo_stats()?,blank());
+        let mut data = echo_stats()?;
+        let mut prior = blank();
+        return suite(b"echo",b"EchoStatsRows",&mut data,&mut prior);
     }
     if equal(&job,b"echo-boundaries") { return echo_boundaries(); }
     if equal(&job,b"echo-worker") { return echo_worker(); }
