@@ -21,7 +21,7 @@ PRELUDE_NAMES = ("Align_bits", "Align_int", "Slice_int", "Zeros")
 
 def helpers(sail, model, spans):
     base = ms.read_regular(sail.parent/"v8_base.sail", 6 << 20, "missing alignment predicates")
-    check(ms.digest(base) == ms.sc.BASE, "changed base helpers")
+    check(ms.digest(base) == ms.bodies.BASE_SHA256, "changed base helpers")
     prelude = ms.read_regular(sail.parent/"prelude.sail", 1 << 20, "missing prelude")
     check(ms.digest(prelude) == PRELUDE, "changed prelude")
     text = prelude.decode("ascii")

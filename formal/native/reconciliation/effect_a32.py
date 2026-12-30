@@ -6,18 +6,52 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
-import effect_a32_helpers as helpers
 import terminal_boot as runtime
-import inner_effects
 import operand_proofs as proof
-import execution_dimensions as dims
-from execution_dimensions import abi, parent as base, check, read
+from operand_proofs import abi, base, check, read
 
 REPORT = "956266d303dc6b17fd701b8f08dd22a2e1e6e62480f3d1a48db40db02e3d3b5c"
 digest = proof.digest
 VMRS = "zexecute_aarch32_instrs_VMRS_Op_AS_txt"
 FILE = "src/instrs32.sail"
 MODULES = ("EffectA32Words","EffectA32","EffectA32Runtime")
+KINDS = ("LSL","LSR","ASR","ROR","RRX")
+SHIFTS = ("Shift","Shift_C",*(x+"_C" for x in KINDS))
+
+
+def reader(mode,*data):
+    return proof.run_checker("reconciliation/a32_reader",[mode],data)
+
+
+def helper_sources(files,model,index):
+    text = "\n".join((files["src/builtins.sail"],files["src/v8_base.sail"]))
+    sail = json.loads(reader("sources",text.encode(),files["src/prelude.sail"].encode()))
+    return sail,{k:model[index["z"+k]].decode() for k in [*sail,"__id"]}
+
+
+def shift_rows(sail,c):
+    check(sail["Bit"]=="function Bit(b) = b[0]","wrong source bit selector")
+    left = {k:sail[k] for k in SHIFTS}
+    right = {k:c[k] for k in (*SHIFTS,"Bit","__id")}
+    tables = proof.paired_helpers("shifts",left,right)
+    return [[list(map(tuple,row)) for row in table] for table in tables]
+
+
+def project(key,s,c,sig):
+    _,code = proof.helper_sail("__body","function __body() = {"+s+"}",":flat-s")
+    generated = proof.helper_c(key,reader("prepare",c.encode()).decode())
+    row = json.loads(reader("project",proof.serialized([key,sig,code,generated])))
+    for side in ("source","generated"):
+        row[side] = proof.freeze(row[side])
+    row["conversions"] = list(map(tuple,row["conversions"]))
+    return row
+
+
+def arithmetic(sail,c):
+    args,code = proof.helper_sail("AddWithCarry",sail["AddWithCarry"],":flat-s")
+    data = [sail["IsZero"],sail["IsZeroBit"],args,code]
+    data.extend(proof.helper_c("z"+k,c[k]) for k in ("IsZero","IsZeroBit","AddWithCarry"))
+    return proof.freeze(json.loads(reader("arithmetic",proof.serialized(data))))
 
 
 def targets(sigs,decls,model,spans):
@@ -34,7 +68,7 @@ def targets(sigs,decls,model,spans):
         check(decl.file==FILE and decl.pattern=="("+", ".join(p[0] for p in sig["parameters"])+")",
               "different formal layout "+k)
         s,c = decl.body,model[spans[k]].decode()
-        r = helpers.project(k,s,c,sig)
+        r = project(k,s,c,sig)
         r.update(sailBody=digest(s.encode()),cBody=digest(c.encode()))
         rows.append(r)
         examples.append((k,s,c,sig))
@@ -89,7 +123,7 @@ def boundaries(files,model,spans):
              "LookUpRIndex","ConstrainUnpredictable")
     s = {k:source(k) for k in names}
     c = {k:body(k) for k in (*names,"__UNKNOWN_Constraint","undefined_Constraint")}
-    check("enum SRType = {"+", ".join("SRType_"+x for x in helpers.KINDS)+"}" in text,
+    check("enum SRType = {"+", ".join("SRType_"+x for x in KINDS)+"}" in text,
           "source shift order")
     check("function __UNKNOWN_Constraint () = undefined" in text and
           "function __UNKNOWN_boolean() : unit -> bool = undefined" in text and
@@ -118,11 +152,11 @@ def boundaries(files,model,spans):
 
 
 def load(a):
-    _,parent = dims.pinned(a.root/"execution-operands",base.REPORT)
-    _,site = dims.pinned(a.operands/"sites",proof.SITE_REPORT)
-    _,ops = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
-    _,join = dims.pinned(a.inner/"join",proof.JOIN_REPORT)
-    _,previous = dims.pinned(a.inner/"effects",inner_effects.REPORT)
+    _,parent = proof.pinned(a.root/"execution-operands",base.REPORT)
+    _,site = proof.pinned(a.operands/"sites",proof.SITE_REPORT)
+    _,ops = proof.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
+    _,join = proof.pinned(a.inner/"join",proof.JOIN_REPORT)
+    _,previous = proof.pinned(a.inner/"effects",proof.COUNT_REPORT)
     check(all(join[k]==v for k,v in site.items() if k.endswith(".lean") or
               k in ("labels.json","sites.json")) and all(parent[k]==site[k] for k in
               ("ExecutionRows.lean","ExecutionOperands.lean")),"different site dependencies")
@@ -139,7 +173,7 @@ def load(a):
     check(len(set(prior))==64 and set(prior).isdisjoint(r["target"] for r in rows),
           "overlapping execution-family credit")
     calls = bindings(rows,join,parent,json.loads(ops["sites.json"]))
-    bodies = helpers.sources(files,model,spans)
+    bodies = helper_sources(files,model,spans)
     bounds = boundaries(files,model,spans)
     source = {k[:-5]:v.decode() for k,v in join.items() if k.endswith(".lean")}
     for k in MODULES:
@@ -160,30 +194,27 @@ def controls(examples,bodies,lib):
         check(a in s and a!=b,"absent control "+a)
         return s.replace(a,b,1)
     for k,s,c,sig in examples:
-        reject("Sail flag",helpers.project,k,edit(s,"PSTATE.N","PSTATE.V"),c,sig)
-        reject("C flag",helpers.project,k,s,edit(c,"zPSTATE.zN =","zPSTATE.zV ="),sig)
+        reject("Sail flag",project,k,edit(s,"PSTATE.N","PSTATE.V"),c,sig)
+        reject("C flag",project,k,s,edit(c,"zPSTATE.zN =","zPSTATE.zV ="),sig)
         if "zALUExceptionReturn(" in c:
-            reject("C trap",helpers.project,k,s,edit(c,"if (have_exception)","if (zsetflags)"),sig)
-            reject("C transfer",helpers.project,k,s,edit(c,"zALUWritePC(","zALUExceptionReturn("),sig)
+            reject("C trap",project,k,s,edit(c,"if (have_exception)","if (zsetflags)"),sig)
+            reject("C transfer",project,k,s,edit(c,"zALUWritePC(","zALUExceptionReturn("),sig)
         if "zR_set(" in c:
-            reject("register write",helpers.project,k,s,edit(c,"zR_set(","zR_set_changed("),sig)
+            reject("register write",project,k,s,edit(c,"zR_set(","zR_set_changed("),sig)
         if "zAddWithCarry(" in c:
-            reject("mask index",helpers.project,k,s,
+            reject("mask index",project,k,s,
                    edit(c,">> INT64_C(3)",">> INT64_C(2)"),sig)
         if "mult_int(" in c:
-            reject("multiply",helpers.project,k,s,edit(c,"mult_int(","add_int("),sig)
+            reject("multiply",project,k,s,edit(c,"mult_int(","add_int("),sig)
         if "UINT64_C(32) , true" in c:
-            reject("conversion",helpers.project,k,s,edit(c,"UINT64_C(32) , true","UINT64_C(64) , true"),sig)
+            reject("conversion",project,k,s,edit(c,"UINT64_C(32) , true","UINT64_C(64) , true"),sig)
     sail,c = bodies
     for k,x,y in (("ASR_C","arith_shiftr(","shiftr("),("LSR_C","shiftr(","shiftl("),
                   ("RRX_C","zBit(zcarry_in)","zBit(UINT64_C(0))")):
-        def changed():
-            left,right = helpers.machine(sail,{**c,k:edit(c[k],x,y)})
-            check(helpers.wires(left,1,k[:-2])==helpers.wires(right,1,k[:-2]),"different shift")
-        reject(k,changed)
-    reject("signed sum",helpers.arithmetic,sail,
+        reject(k,shift_rows,sail,{**c,k:edit(c[k],x,y)})
+    reject("signed sum",arithmetic,sail,
            {**c,"AddWithCarry":edit(c["AddWithCarry"],"sail_signed(","sail_unsigned(")})
-    reject("wrong carry",helpers.arithmetic,
+    reject("wrong carry",arithmetic,
            {**sail,"AddWithCarry":edit(sail["AddWithCarry"],"UInt(carry_in)","UInt(x)")},c)
     reject("runtime",runtime.shift_runtime,"repair",lib["sail.c"]+b" ")
     return counts
@@ -240,8 +271,8 @@ def main():
     if a.out and not (a.object and a.gmp and a.lean_bin):
         p.error("fresh replay requires --object, --gmp and --lean-bin")
     files,rows,calls,examples,bodies,bounds,driver = load(a)
-    addition = helpers.arithmetic(*bodies)
-    shifts = helpers.shifts(*bodies)
+    addition = arithmetic(*bodies)
+    shifts = shift_rows(*bodies)
     files["EffectA32Rows"] = wire_module("program",shifts,proof.serialized(rows),proof.serialized(calls))
     library = runtime.library(a.packet)
     patch = runtime.shift_runtime("patch",library["sail.c"])
@@ -264,7 +295,7 @@ def main():
                  "trial.c":driver,"arith-shiftr.patch":patch})
     report = dict(model=abi.dec.MODEL,object=runtime.OBJECT,signatures=abi.REPORT,
                   operands=base.REPORT,sites=proof.SITE_REPORT,join=proof.JOIN_REPORT,
-                  earlier=inner_effects.REPORT,file=FILE,targets=len(rows),excluded=VMRS,
+                  earlier=proof.COUNT_REPORT,file=FILE,targets=len(rows),excluded=VMRS,
                   calls=len(calls),programs=len({r[4] for r in calls}),arguments=675,
                   methods=Counter("adc" if "AddWithCarry(" in s else
                           "multiply" if " * " in s else "logical" for _,s,_,_ in examples),

@@ -1,0 +1,428 @@
+// The independent access checker and row specification provide the free
+// variables of these SMT-LIB assertions. Registers use strings. Stack
+// locations count bytes from the frame bottom, including the outer ledger.
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::put_json;
+use std::byte_writer::writer;
+use std::bytes::equal;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_object::get;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::smtlib::indexed;
+use std::smtlib::bitvector;
+
+const CHECKED: u64 = 91;
+const MIXED: u64 = 957;
+const REGULAR: u64 = 1012;
+const JOIN: u64 = 1243;
+const ROOTS: [u64;4] = [0,CHECKED,MIXED,REGULAR];
+
+// The first twelve entries follow arm.FIELDS. Fast paths also save the
+// opening payment count and two pairs of original limbs.
+const DIRECT: [u64;12] = [392,344,336,23,21,4,30,25,26,24,2,6];
+const DELTAS: [u64;17] = [392,344,336,20,28,14,17,24,26,416,19,21,248,256,272,288,304];
+const SAVED: [usize;5] = [7,3,4,5,6];
+
+fn size(head: u64) -> usize {
+    if head == MIXED || head == REGULAR { 17usize } else { 12usize }
+}
+
+fn name(out: &mut Writer, prefix: &[u8], i: usize) -> Option<()> uses alloc {
+    let text = indexed(&prefix,i as u64)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn locations(out: &mut Writer, head: u64) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..size(head) {
+        if i >= 17 { return None; }
+        let at = if head == 0 { 816+8*(i as u64) }
+            else if head == CHECKED {
+                if i >= 12 { return None; }
+                DIRECT[i]
+            } else { DELTAS[i] };
+        if i != 0 { put(&mut out,b","); }
+        if at < 31 {
+            put(&mut out,b"\"");
+            name(&mut out,b"x",at as usize)?;
+            put(&mut out,b"\"");
+        } else { number(&mut out,at); }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn opening(out: &mut Writer, i: usize) -> Option<()> uses alloc {
+    let j = if i < 12 { i } else {
+        if i >= 17 { return None; }
+        SAVED[i-12]
+    };
+    name(&mut out,b"opening",j)
+}
+
+fn setup(out: &mut Writer, root: u64) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    number(&mut out,root);
+    put(&mut out,b",");
+    locations(&mut out,root)?;
+    put(&mut out,b",[");
+    for i in 0usize..size(root) {
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        if root == 0 || i >= 12 { opening(&mut out,i)?; }
+        else if root == JOIN { name(&mut out,b"post",i)?; }
+        else { name(&mut out,b"live",i)?; }
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+// Re-establish all saved limbs at each cut, including the common join.
+fn transfer(out: &mut Writer, root: u64, head: u64) -> Option<()> uses alloc {
+    if root == 0 {
+        if head == JOIN { put(&mut out,b"(assert valid)(assert (= length (_ bv0 64)))"); }
+        if head == CHECKED { put(&mut out,b"(assert (not room))"); }
+        else { put(&mut out,b"(assert room)"); }
+    } else {
+        put(&mut out,b"(assert (= code (_ bv0 64)))");
+        if head == JOIN { put(&mut out,b"(assert (= (bvadd cursor (_ bv1 64)) length))"); }
+    }
+    let n = if head == JOIN { 17usize } else { size(head) };
+    for i in 0usize..n {
+        put(&mut out,b"(assert (= ");
+        name(&mut out,b"slot",i)?;
+        put(&mut out,b" ");
+        if root == 0 && head != CHECKED && i >= 3 && i < 7 { put(&mut out,b"(_ bv0 64)"); }
+        else if root == 0 || i >= 12 { opening(&mut out,i)?; }
+        else { name(&mut out,b"advanced",i)?; }
+        put(&mut out,b"))");
+    }
+    Some(())
+}
+
+// Checked rows advance or fail in place. Fast success passes through
+// JOIN. A direct fast return must publish only the accepted prefix.
+fn publication(out: &mut Writer, root: u64, merged: bool) -> Option<()> uses alloc {
+    if merged {
+        put(&mut out,b"(assert (= status (_ bv0 64)))(assert (= count length))");
+    } else if root == 0 {
+        put(&mut out,b"(assert (= count (_ bv0 64)))(assert (= status (ite valid (_ bv0 64) (_ bv7 64))))");
+        put(&mut out,b"(assert (or (not valid) (= length (_ bv0 64))))");
+    } else {
+        put(&mut out,b"(assert (= status code))(assert (= count (ite (= status (_ bv0 64)) length cursor)))");
+        put(&mut out,b"(assert (=> (= status (_ bv0 64)) (= (bvadd cursor (_ bv1 64)) length)))");
+        if root != CHECKED { put(&mut out,b"(assert (not (= status (_ bv0 64))))"); }
+    }
+    for i in 0usize..12 {
+        put(&mut out,b"(assert (= ");
+        name(&mut out,b"slot",i)?;
+        put(&mut out,b" ");
+        if merged { name(&mut out,b"merged",i)?; }
+        else if root == 0 { opening(&mut out,i)?; }
+        else if root == CHECKED {
+            put(&mut out,b"(ite (= status (_ bv0 64)) ");
+            name(&mut out,b"advanced",i)?;
+            put(&mut out,b" ");
+            name(&mut out,b"live",i)?;
+            put(&mut out,b")");
+        } else { name(&mut out,b"published",i)?; }
+        put(&mut out,b"))");
+    }
+    Some(())
+}
+
+fn claim(out: &mut Writer, root: u64, head: u64, merged: bool) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    number(&mut out,root);
+    put(&mut out,b",");
+    if head == 0 { put(&mut out,b"-1"); } else { number(&mut out,head); }
+    if merged { put(&mut out,b",true,"); } else { put(&mut out,b",false,"); }
+    let layout = if head == JOIN { REGULAR } else { head };
+    locations(&mut out,layout)?;
+    put(&mut out,b",\"");
+    if head == 0 { publication(&mut out,root,merged)?; }
+    else { transfer(&mut out,root,head)?; }
+    if head == 0 && root != CHECKED { put(&mut out,b"\",\"carry\"]"); }
+    else if head != 0 && root == MIXED { put(&mut out,b"\",\"split\"]"); }
+    else { put(&mut out,b"\",\"direct\"]"); }
+    Some(())
+}
+
+// Prove each width-specific identity for arbitrary operands before using
+// any of its applications. CSET writes a W register, ADC adds a full word.
+fn carry(out: &mut Writer, width: u32) -> Option<()> uses alloc {
+    if width == 0 { return None; }
+    let zero = bitvector(0,width)?;
+    let one = bitvector(1,width)?;
+    put(&mut out,b"[\"(assert (= (ite (bvule x (bvadd x y)) ");
+    put(&mut out,&zero);
+    put(&mut out,b" ");
+    put(&mut out,&one);
+    put(&mut out,b") ((_ zero_extend ");
+    number(&mut out,(width-1) as u64);
+    put(&mut out,b") ((_ extract 64 64) (bvadd ((_ zero_extend 1) x) ((_ zero_extend 1) y))))))\",[");
+    if width == 32 {
+        put(&mut out,b"[[\"live4\"],\"live6\"],[[\"post4\"],\"post6\"]");
+    } else {
+        put(&mut out,b"[[\"live4\",\"live6\"],\"live2\"],[[\"live4\"],\"opening4\"],[[\"live6\"],\"opening6\"],");
+        put(&mut out,b"[[\"post4\",\"post6\"],\"post2\"],[[\"post4\"],\"opening4\"],[[\"post6\"],\"opening6\"]");
+    }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+fn write(out: &mut Writer) -> Option<()> uses alloc {
+    put(&mut out,b"{\"join\":");
+    number(&mut out,JOIN);
+    put(&mut out,b",\"checked\":");
+    number(&mut out,CHECKED);
+    put(&mut out,b",\"mixed\":");
+    number(&mut out,MIXED);
+    put(&mut out,b",\"regular\":");
+    number(&mut out,REGULAR);
+    put(&mut out,b",\"initial\":[");
+    for i in 0usize..4 {
+        if i != 0 { put(&mut out,b","); }
+        setup(&mut out,ROOTS[i])?;
+    }
+    put(&mut out,b",");
+    setup(&mut out,JOIN)?;
+    put(&mut out,b"],\"claims\":[");
+    for i in 0usize..4 {
+        let root = ROOTS[i];
+        if i != 0 { put(&mut out,b","); }
+        claim(&mut out,root,0,false)?;
+        for j in 1usize..4 {
+            if root == 0 || root == ROOTS[j] {
+                put(&mut out,b",");
+                claim(&mut out,root,ROOTS[j],false)?;
+            }
+        }
+        if root != CHECKED {
+            put(&mut out,b",");
+            claim(&mut out,root,JOIN,false)?;
+            put(&mut out,b",");
+            claim(&mut out,root,0,true)?;
+        }
+    }
+    // The solver must also refute the complement of both substitutions.
+    put(&mut out,b"],\"splits\":[[[\"row0\",0],[\"row4\",0]],[[\"row0\",1],[\"row3\",0]]],\"carry\":[");
+    carry(&mut out,32)?;
+    put(&mut out,b",");
+    carry(&mut out,64)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+const ROOT: [u64;10] = [0,91,91,91,91,957,957,1012,957,957];
+const PC: [usize;10] = [52,107,111,115,1456,1001,999,1051,1245,1414];
+const OLD: [u32;10] = [0xb140839f,0x7a440920,0xb100051f,0xba1f010b,0x52800021,
+                      0xab1c011c,0x9a933673,0x91000738,0x1a9f37e9,0xf940afeb];
+const NEW: [u32;10] = [0xb1407f9f,0x7a450920,0xb100091f,0xab1f010b,0x52800041,
+                      0xab1c015c,0x9a932673,0x91000b38,0x1a9f27e9,0xf940abeb];
+
+fn originals(raw: &[u8]) -> Option<()> uses io {
+    if raw.len() != 6108 { return None; }
+    for i in 0usize..10 {
+        let pc = PC[i];
+        if pc >= 1527 || std::little_endian::load32(&raw,4*pc) != OLD[i] {
+            eprint_bytes(b"stale result control\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+pub fn plan(edits: bool, raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() != 6108 && (edits || raw.len() != 0) { return None; }
+    let mut out = writer();
+    write(&mut out)?;
+    put(&mut out,b",\"edits\":[");
+    if edits {
+        originals(&raw)?;
+        for i in 0usize..10 {
+            if i != 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,ROOT[i]);
+            put(&mut out,b",");
+            number(&mut out,PC[i] as u64);
+            put(&mut out,b",");
+            number(&mut out,NEW[i] as u64);
+            put(&mut out,b"]");
+        }
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn observations(out: &mut std::byte_writer::Writer, data: &[u8], pos: usize) -> Option<()> uses alloc,io {
+    let rows = array_offsets(&data,pos)?;
+    if rows.len() != 10 { return None; }
+    put(&mut out,b",\"mutations\":{");
+    for i in 0usize..10 {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&data,rows[i])?;
+        if row.len() != 4 || unsigned(&data,row[0])? != ROOT[i] ||
+            unsigned(&data,row[1])? != PC[i] as u64 { return None; }
+        if !std::json_value::boolean(&data,row[2])? {
+            eprint_bytes(b"accepted scalar result mutation at ");
+            let mut message = writer();
+            number(&mut message,PC[i] as u64);
+            let pc = finish(message)?;
+            eprint_bytes(&pc);
+            eprint_bytes(b"\n");
+            return None;
+        }
+        if !std::json_value::boolean(&data,row[3])? {
+            eprint_bytes(b"counterexample before changed word\n");
+            return None;
+        }
+        if i != 0 { put(&mut out,b","); }
+        if i == 0 { put(&mut out,b"\"capacity\":"); }
+        else if i == 1 { put(&mut out,b"\"maintenance flags\":"); }
+        else if i == 2 { put(&mut out,b"\"receipt overflow\":"); }
+        else if i == 3 { put(&mut out,b"\"scheduled carry\":"); }
+        else if i == 4 { put(&mut out,b"\"conservation priority\":"); }
+        else if i == 5 { put(&mut out,b"\"credit amount\":"); }
+        else if i == 6 { put(&mut out,b"\"payment carry\":"); }
+        else if i == 7 { put(&mut out,b"\"payment count\":"); }
+        else if i == 8 { put(&mut out,b"\"completion merge\":"); }
+        else { put(&mut out,b"\"failure merge\":"); }
+        number(&mut out,PC[i] as u64);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+// Each visit to a cut or a return must discharge one claim group. At the
+// mixed cut, include both normalized cases and their complement. JOIN is
+// an internal check and does not increment a terminal path counter.
+fn refuted(data: &[u8], pos: usize, summary: &[u8], paths: &std::json_object::Index,
+           feasible: &std::json_object::Index) -> Option<u64> uses alloc {
+    let groups = array_offsets(&data,pos)?;
+    if groups.len() == 0 || groups.len() > 65536 { return None; }
+    let mut counts = [0u64;16];
+    let mut total = 0u64;
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let row = array_offsets(&data,groups[i])?;
+        if row.len() != 3 { return None; }
+        let root = unsigned(&data,row[0])?;
+        let end = std::json_value::signed(&data,row[1])?;
+        let verdicts = array_offsets(&data,row[2])?;
+        let need = if root == MIXED && end != -1 { 3usize } else { 1usize };
+        if verdicts.len() != need { return None; }
+        for j in 0usize..need {
+            if j >= verdicts.len() || !std::json::is_value(&data,verdicts[j],b"\"unsat\"") { return None; }
+        }
+        if total > u64::MAX-3 { return None; }
+        total += need as u64;
+        let mut a = 4usize;
+        let mut b = 4usize;
+        for j in 0usize..4 {
+            if ROOTS[j] == root { a = j; }
+            if ROOTS[j] as i64 == end { b = j; }
+        }
+        if a >= 4 { return None; }
+        if end == JOIN as i64 {
+            if root == CHECKED { return None; }
+        } else {
+            if end == -1 { b = 0; }
+            else if b == 0 || b >= 4 || a != 0 && a != b { return None; }
+            if a >= 4 || b >= 4 { return None; }
+            let k = 4*a+b;
+            if k >= 16 || counts[k] == u64::MAX { return None; }
+            counts[k] += 1;
+        }
+    }
+    let mut used = 0usize;
+    for k in 0usize..16 {
+        let a = k/4;
+        let b = k%4;
+        if a >= 4 || b >= 4 { return None; }
+        if counts[k] == 0 {
+            if k != 0 && (a == 0 || b == 0 || a == b) { return None; }
+        } else {
+            let mut key = writer();
+            number(&mut key,ROOTS[a]);
+            put(&mut key,b"->");
+            if b == 0 { put(&mut key,b"-1"); }
+            else { number(&mut key,ROOTS[b]); }
+            let label = finish(key)?;
+            if unsigned(&summary,get(&paths,&label)?)? != counts[k] { return None; }
+            let n = unsigned(&summary,get(&feasible,&label)?)?;
+            if n > counts[k] || k != 0 && n == 0 || used >= 16 { return None; }
+            used += 1;
+        }
+    }
+    if used != paths.keys.len() || used != feasible.keys.len() { return None; }
+    Some(total)
+}
+
+pub fn report(edits: bool, data: &[u8], image: &[u8], batch: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() != 6108 || batch.len() != 1688 { return None; }
+    let fields = array_offsets(&data,0)?;
+    if fields.len() != 8 { return None; }
+    let kind = string(&data,fields[0])?;
+    if !equal(&kind,b"chain") && !equal(&kind,b"slices") { return None; }
+    let start = unsigned(&data,fields[1])?;
+    let base = unsigned(&data,fields[2])?;
+    let solver = string(&data,fields[3])?;
+    let widths = array_offsets(&data,fields[4])?;
+    if solver.len() == 0 || widths.len() != 2 ||
+        unsigned(&data,widths[0])? != 32 || unsigned(&data,widths[1])? != 64 { return None; }
+    // Preserve the access checker's complete path and guard observations.
+    let summary = std::json_value::encoded(&data,fields[6])?;
+    let members = std::json_object::index(&summary,0)?;
+    if members.keys.len() != 9 || summary.len() < 2 ||
+       unsigned(&summary,get(&members,b"words")?)? != 1527 ||
+       unsigned(&summary,get(&members,b"checked")?)? != 1055 ||
+       unsigned(&summary,get(&members,b"unreachable")?)? != 472 { return None; }
+    unsigned(&summary,get(&members,b"obligations")?)?;
+    unsigned(&summary,get(&members,b"queries")?)?;
+    unsigned(&summary,get(&members,b"accesses")?)?;
+    let guards = array_offsets(&summary,get(&members,b"guards")?)?;
+    let paths = std::json_object::index(&summary,get(&members,b"paths")?)?;
+    let feasible = std::json_object::index(&summary,get(&members,b"feasible_paths")?)?;
+    if guards.len() != 12 { return None; }
+    let refutations = refuted(&data,fields[5],&summary,&paths,&feasible)?;
+    let mut out = writer();
+    put(&mut out,&summary[0..summary.len()-1]);
+    put(&mut out,b",\"kind\":");
+    put_json(&mut out,&data,fields[0])?;
+    put(&mut out,b",\"image_sha256\":\"");
+    let a = std::sha256::hex(&image);
+    let b = std::sha256::hex(&batch);
+    let c = std::sha256::hex(&raw);
+    put(&mut out,&a);
+    put(&mut out,b"\",\"entry\":");
+    number(&mut out,start);
+    put(&mut out,b",\"batch_sha256\":\"");
+    put(&mut out,&b);
+    put(&mut out,b"\",\"scalar_sha256\":\"");
+    put(&mut out,&c);
+    put(&mut out,b"\",\"scalar_entry\":");
+    number(&mut out,base);
+    put(&mut out,b",\"solver\":");
+    put_json(&mut out,&data,fields[3])?;
+    put(&mut out,b",\"carry_identities\":2,\"result_refutations\":");
+    number(&mut out,refutations);
+    if edits {
+        originals(&raw)?;
+        observations(&mut out,&data,fields[7])?;
+    } else {
+        let empty = array_offsets(&data,fields[7])?;
+        if empty.len() != 0 { return None; }
+    }
+    put(&mut out,b"}");
+    let doc = finish(out)?;
+    let compact = std::json_text::compact(&doc)?;
+    if !std::json_object::unique_names(&compact) { return None; }
+    Some(compact)
+}

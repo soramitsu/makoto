@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Rebuild and replay complete Arm instruction dispatch against the Sail 0.19 packet."""
 import argparse
-from dataclasses import asdict,replace
+from collections import namedtuple
+from itertools import islice
+import re
+from dataclasses import asdict,dataclass,replace
 from hashlib import sha256
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -10,13 +13,13 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-import dispatch_c
-from dispatch_c import read_source
+import regenerated_binding
+import regenerated_tokens
 import top_control
 import top_correction
 
 HERE = Path(__file__).resolve().parent
-check, pin = dispatch_c.check, dispatch_c.pin
+check, pin = regenerated_tokens.check, regenerated_tokens
 MODEL = "ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748"
 REPORT = "a167b4995bd866a06ffaf3565e002a376090b84dd0f39b94160a980b3d7521f0"
 VARIANT = "a4f86c4182cbf9f25dea2db3366d624ce68f0f59cc694ff5f5c266b652ac6cfc"
@@ -37,6 +40,70 @@ def invoke(package, mode, *items):
     inputs = [v if isinstance(v, bytes) else
               json.dumps(v,default=asdict,separators=(",",":")).encode() for v in items]
     return run_checker("reconciliation/"+package,mode,inputs)
+
+
+class InstructionSource:
+    """Common pinned input names for the operand and execution readers."""
+
+    pin = regenerated_tokens
+    INSTRUCTIONS = ("src/instrs32.sail", "src/instrs64.sail", "src/instrs64_sve.sail",
+                    "src/instrs64_sme.sail")
+
+
+@dataclass(frozen=True)
+class DispatchRow:
+    tag: int
+    need: list
+    avoid: list
+    nested: bool
+    invalid: list
+    target: str
+    fields: list
+    location: str
+
+
+def clause_rows(rows):
+    return [DispatchRow(**{k:list(map(tuple,v)) if isinstance(v,list) else v
+                           for k,v in row.items()}) for row in rows]
+
+
+def route_rows(rows):
+    return [(list(map(tuple,tests)),name) for tests,name in rows]
+
+
+def read_source(root):
+    info = pin.arm_info(root, "new")
+    names = [name for name,_ in info["inputs"]]
+    data = [pin.read(root/name,12 << 20,h) for name,h in info["inputs"]]
+    tables, misses, routes = json.loads(invoke("dispatch_clauses", ["read"], names, *data))
+    return ({g:clause_rows(rows) for g,rows in tables.items()}, misses,
+            {g:route_rows(rows) for g,rows in routes.items()})
+
+
+def dispatch_unit(name, body):
+    rows, miss, _, _ = json.loads(invoke("dispatch_decode", ["unit",name], body))
+    return (route_rows(rows) if miss is None else clause_rows(rows)), miss
+
+
+def read_generated(model):
+    """Pair each native dispatch observation with its exact C lifetime region."""
+    groups = json.loads(invoke("dispatch_decode", ["model"], model))
+    tables, misses, routes, checked, regions, hooks = {}, {}, {}, set(), {}, set()
+    for group, ((rows,miss,tags,slots), span, bounds) in groups.items():
+        if miss is None:
+            routes[group] = route_rows(rows)
+        else:
+            tables[group], misses[group] = clause_rows(rows), miss
+            checked.update(tags)
+        name = ("z__Decode"+group).encode()
+        cells = {slot.encode() for slot in slots}
+        if cells:
+            hooks.add(name)
+        region = regenerated_binding.region(model, slice(*span), name, cells)
+        check(region == model[slice(*bounds)], "different scratch region")
+        regions[group] = region
+    regenerated_binding.hooks(model, hooks)
+    return tables, misses, routes, checked, regions
 
 
 def native(mode,*items):
@@ -108,9 +175,9 @@ def mutations(src,gen,root):
         changed = native(["mutate",str(step)],data)
         try:
             if name=="source":
-                dispatch_c.sail(["clause","instrs64.sail"],[changed])
+                invoke("dispatch_clauses", ["clause","instrs64.sail"], changed)
             else:
-                rows,miss = dispatch_c.Reader(name,changed).read()
+                rows,miss = dispatch_unit(name, changed)
                 if name in tables:
                     altered = ({**tables,name:rows},{**misses,name:miss},routes,checked,regions)
                 else:
@@ -128,7 +195,7 @@ def extract(packet):
     path = packet/"toolchain/arm-v9.4-a/armv9.c"
     model = pin.read(path, 512 << 20, MODEL)
     src = read_source(root)
-    gen = dispatch_c.read(model)
+    gen = read_generated(model)
     stats = paired("compare",src, gen)
     controls = mutations(src, gen, root)
     files = paired("modules",src, gen)
@@ -232,15 +299,236 @@ class DecoderSignatures:
     def documents(cls, packet, model_path):
         root = packet/"inputs/new/arm-v9.4-a"
         hashes = dict(pin.arm(root,"new")[0]["inputs"])
-        files = {k:pin.read(root/k,12<<20,hashes[k]) for k in dispatch_c.INSTRUCTIONS}
+        files = {k:pin.read(root/k,12<<20,hashes[k]) for k in InstructionSource.INSTRUCTIONS}
         model = pin.read(model_path,512<<20,cls.MODEL)
         original = read_source(root)[0]
-        generated,_,_,_,regions = dispatch_c.read(model)
+        generated,_,_,_,regions = read_generated(model)
         sail = cls.source(files)
         c = invoke("dispatch_formals",["target"],model,generated,*(regions[k] for k in generated))
         inputs = dict(model=cls.MODEL,instructions={k:hashes[k] for k in files})
         raw = invoke("dispatch_formals",["documents"],original,generated,sail,c,inputs)
         return dict(zip(("formals.json","bindings.json","report.json"),raw.split(b"\0"),strict=True))
+
+
+class ExecutionSignatures:
+    """Packet transport for the execution ABI and its downstream source readers."""
+
+    dec = DecoderSignatures
+    source = InstructionSource
+    census = regenerated_tokens
+    encode = staticmethod(DecoderSignatures.encode)
+    check = staticmethod(check)
+    REPORT = "64811e5be7d4bf7a3128be6259d109c0ed8cb5602be21d97a2e714f2c372b743"
+    INSERT = "zdecode_ins_advsimd_elt_aarch64_instrs_vector_transfer_vector_insert"
+    TEMP = re.compile(r"z(?:ga|gs|gh)z3\d+")
+    CALL = re.compile(r"\b(z\w+) = (zexecute_\w+)\(([^;\n]+)\);")
+    SCRATCH = re.compile(r"^(sail_int|lbits) (zghz3\d+);$", re.M)
+    PROTOTYPE = re.compile(rb"^unit (z(?:execute|decode)_\w+)\(([^;\n]*)\);$", re.M)
+    Declaration = namedtuple("Declaration", "file name signature pattern body")
+    Parameter = namedtuple("Parameter", "source name typ abi")
+
+    @staticmethod
+    def serialize(value, pretty=False):
+        opts = dict(indent=2) if pretty else dict(separators=(",", ":"))
+        return (json.dumps(value, sort_keys=True, **opts)+"\n").encode()
+
+    @staticmethod
+    def insert(mapping, name, value):
+        check(name not in mapping, "duplicate name "+name)
+        mapping[name] = value
+
+    @staticmethod
+    def read(mode, *parts):
+        return json.loads(invoke("execution_abi", [mode], *parts))
+
+    @classmethod
+    def batch(cls, mode, rows):
+        source = iter(rows)
+        while group := list(islice(source, 100)):
+            results = cls.read(mode, group)
+            check(len(group) == len(results), "missing ABI observation")
+            yield from results
+
+    @classmethod
+    def source_syntax(cls, files, *, locations=None):
+        decls, callers, offsets = cls.read("source", [[k,files[k]] for k in cls.source.INSTRUCTIONS])
+        if locations is not None:
+            locations.update({k:tuple(v) for k,v in offsets.items()})
+        return ({k:cls.Declaration(*v) for k,v in decls.items()},
+                {k:tuple(v) for k,v in callers.items()})
+
+    @classmethod
+    def parsed(cls, profile):
+        args, domains, dims = profile
+        return ([cls.Parameter(*a) for a in args], {k:tuple(v) for k,v in domains.items()},
+                {k:tuple(v) for k,v in dims.items()})
+
+    @classmethod
+    def parse_sail(cls, declaration):
+        return cls.parsed(cls.read("signature", [declaration[2:]])[0])
+
+    @classmethod
+    def compare_enum(cls, typ, sail, c):
+        return cls.read("enums", [typ], sail.encode(), c.encode())[typ]
+
+    @staticmethod
+    def head(text, key):
+        m = re.fullmatch(r"unit "+re.escape(key)+r"\(([^;\n]+)\)\n\{\n(.*)\n\}", text, re.S)
+        check(m, "unexpected C header")
+        return m.groups()
+
+    @classmethod
+    def target_syntax(cls, model):
+        spans, signatures = cls.census.index(model), {}
+        for m in cls.PROTOTYPE.finditer(model):
+            name = m[1].decode()
+            check(name in spans and m.end() < spans[name].start, "missing or late C declaration")
+            cls.insert(signatures, name, (m[2].decode(), m.end()))
+        outside = {"zdecode_max_smeveclen", "zdecode_max_sveveclen"}
+        check(signatures.keys() | outside ==
+              {k for k in spans if k.startswith(("zdecode_", "zexecute_"))}
+              and len(signatures) == 3939+2573, "incomplete prototype inventory")
+        check(len(re.findall(rb"\bzexecute_\w+", model)) == 2*2573+11235,
+              "unaccounted C execution reference")
+        return spans, signatures
+
+    @classmethod
+    def dimension_block(cls, raw, length, size, argument, scratch):
+        template = (HERE/"execution_abi/Dimension.c.in").read_bytes()
+        expected = invoke("execution_abi", ["fragment"], [length, size], template)
+        mapping = cls.census.correspond(expected, raw.encode())
+        actual = mapping.get(b"zgaz34", b"zgaz34").decode()
+        cls.read("dimension", [[raw, argument, scratch, actual]])
+
+    @classmethod
+    def definitions(cls, declarations, model, spans, prototypes, controls):
+        live = {k for k in prototypes if k.startswith("zexecute_")}
+        check(len(live) == 2573 and live <= declarations.keys(), "execution identities")
+        parsed = cls.batch("signature", (d[2:] for d in declarations.values()))
+        profiles = {k:cls.parsed(v) for k,v in zip(declarations, parsed, strict=True)}
+        hidden = declarations.keys() - live
+        check(len(hidden) == 15 and all(not profiles[k][0] for k in hidden), "missing non-unit routine")
+        headers = {k:(profiles[k][0], prototypes[k][0], *cls.head(model[spans[k]].decode(), k))
+                   for k in declarations if k in live}
+        signatures, enums = {}, {}
+        for key, dummy in zip(headers, cls.batch("header", headers.values()), strict=True):
+            d = declarations[key]
+            args, domains, _ = profiles[key]
+            signatures[key] = dict(file=d.file, name=d.name, val=d.signature,
+                                   unit_formal=dummy, parameters=args, finite=domains)
+            keys = [a.abi for a in args]
+            if not args:
+                keys.append("unit")
+            if keys[:2] == ["int64_t", "int64_t"]:
+                keys.append("pair")
+            if any(a.source.endswith("__arg") for a in args):
+                keys.append("copy")
+            for typ in keys:
+                controls["signature"].setdefault(typ, d[2:])
+                controls["header"].setdefault(typ, headers[key])
+            for a in args:
+                if a.abi.startswith("enum "):
+                    enums[a.typ] = None
+        return profiles, signatures, list(enums), sorted(hidden)
+
+    @classmethod
+    def calls(cls, callers, profiles, hidden, model, spans, prototypes, controls):
+        def scope(key):
+            return model[spans[key]].decode(), key, model[prototypes[key][1]:spans[key].start].decode()
+        scoped = cls.batch("scope", map(scope, callers))
+        omitted, pairs = {}, {}
+        for key, generated in zip(callers, scoped, strict=True):
+            name, actuals, body = callers[key]
+            if name in hidden:
+                check(actuals == [[]] and not generated, "unexpected omission")
+                omitted[key] = name
+                continue
+            check(spans[name].stop < spans[key].start, "late C definition")
+            pairs[key] = (key, name, actuals, body, generated)
+        controls.update(scope=scope(next(iter(pairs))), insert=pairs[cls.INSERT])
+        kept = cls.batch("pair", pairs.values())
+        slots, sites = [], {}
+        for key, args in zip(pairs, kept, strict=True):
+            _, target, actuals, body, generated = pairs[key]
+            sites[key] = dict(target=target, calls=[], pruned=actuals[len(args):])
+            for sail, (_, c, types) in zip(args, generated, strict=True):
+                slots.append((key, (*profiles[target], sail, c, types)))
+        classified = cls.batch("site", (row for _,row in slots))
+        for (key, row), kinds in zip(slots, classified, strict=True):
+            _, _, _, sail, c, types = row
+            sites[key]["calls"].append([sail, c, kinds])
+            for tag in kinds:
+                controls["site"].setdefault(tag, [row, kinds])
+            if kinds[:2] == ["name","name"] and types[0] == types[1]:
+                controls["site"].setdefault("pair", [row, kinds])
+            anon = [t for t,k in zip(types,kinds,strict=True) if k == "anonymous"]
+            if len(anon) != len(set(anon)):
+                controls["site"].setdefault("ambiguous", [row, kinds])
+        for key, site in sites.items():
+            if not any("dimension_temp" in call[2] for call in site["calls"]):
+                continue
+            text, _, preamble = scope(key)
+            scratch = {k:t for t,k in cls.SCRATCH.findall(preamble)}
+            args = profiles[site["target"]][0]
+            index = [a.source for a in args].index("esize")
+            for m,(sail,c,kinds) in zip(cls.CALL.finditer(text), site["calls"], strict=True):
+                check(kinds.index("dimension_temp") == 1 and c[0] == f"INT64_C({sail[0]})",
+                      "dimension length binding")
+                start = text.rfind("int64_t "+c[1]+";", 0, m.start())
+                check(start >= 0, "dimension start")
+                case = (text[start:m.start()], c[0], c[index], c[1], scratch)
+                cls.dimension_block(*case)
+                controls.setdefault("dimension", case)
+        return sites, omitted
+
+    @classmethod
+    def controls(cls, cases, sail):
+        edits, boundary = cls.read("controls", cases)
+        rejected = {}
+        for label, mode, args in edits:
+            try:
+                if mode == "enum":
+                    cls.compare_enum(args[0], sail, args[1])
+                elif mode == "dimension":
+                    cls.dimension_block(*args)
+                else:
+                    cls.read(mode, [args])
+            except ValueError as exc:
+                cls.insert(rejected, label, str(exc))
+            else:
+                raise ValueError("accepted edit "+label)
+        return rejected, boundary
+
+    @classmethod
+    def documents(cls, packet, path):
+        arm = packet/"inputs/new/arm-v9.4-a"
+        hashes = dict(cls.source.pin.arm(arm, "new")[0]["inputs"])
+        files = {name:cls.source.pin.read(arm/name, 12 << 20, hashes[name]).decode()
+                 for name in (*cls.source.INSTRUCTIONS, "src/prelude.sail", "src/v8_base.sail")}
+        check("type is_VL('vl : Int) -> Bool = ('vl in {128, 256, 512, 1024, 2048})\n"
+              in files["src/prelude.sail"], "vector lengths")
+        declarations, callers = cls.source_syntax(files)
+        model = cls.source.pin.read(path, 512 << 20, cls.dec.MODEL)
+        spans, prototypes = cls.target_syntax(model)
+        cases = dict(signature={}, header={}, site={})
+        profiles, signatures, names, hidden = cls.definitions(declarations, model, spans, prototypes, cases)
+        base = "\n".join(files.values())
+        inventory = b"\n".join(re.findall(rb"^enum z\w+ \{ [^\n]+\};$", model, re.M))
+        enums = cls.read("enums", names, base.encode(), inventory)
+        cases["enum"] = [names[0], cls.encode(enums[names[0]][0]), inventory.decode()]
+        sites, omitted = cls.calls(callers, profiles, hidden, model, spans, prototypes, cases)
+        report = cls.read("report", [signatures, sites, hidden, omitted, enums])
+        # Keep numeric ordering in the signed archive's arity histogram.
+        report["arities"] = {int(k):v for k,v in report["arities"].items()}
+        report.update(model=cls.dec.MODEL, inputs={n:hashes[n] for n in files}, enums=enums, erased=omitted)
+        report["controls"], report["boundary"] = cls.controls(cases, base)
+        data = {"signatures.json": cls.serialize(signatures), "sites.json": cls.serialize(sites)}
+        report["files"] = {k:digest(v) for k,v in data.items()}
+        report["scope"] = ("Sail function patterns, dependent ABI shapes, ordered C declarations, "
+                           "lexical call slots and SME dimension fragments. No decoder-body, "
+                           "execution-body, path or operand-value equivalence is inferred.")
+        data["report.json"] = cls.serialize(report, pretty=True)
+        return data
 
 
 def signatures(args):
@@ -328,11 +616,11 @@ RETAIL_OBSERVATIONS = "b416c483c5bf68ddc92130f0b8b872c1e3910c4ab6e10fb72a5a740f4
 
 def retail_inputs(bundle,packet,dispatch):
     import branch_helpers
-    import trajectory
-    prior = trajectory.closure(branch_helpers.replay_inputs(bundle)[1],"BodyTrajectory")
+    import decode_bodies
+    prior = decode_bodies.closure(branch_helpers.replay_inputs(bundle)[1],"BodyTrajectory")
     report = json.loads(pin.read(dispatch/"report.json",1<<20,REPORT))
     files = {k:pin.read(dispatch/(k+".lean"),2<<20,h).decode() for k,h in report["modules"].items()}
-    support = trajectory.closure(files,"DispatchProgram")
+    support = decode_bodies.closure(files,"DispatchProgram")
     native(["shared"],prior,support)
     raw = pin.read(packet/"arm64/replay/observations.json",2<<20,RETAIL_OBSERVATIONS)
     bindings = json.loads(raw)["bindings"]["decoder"]
@@ -361,7 +649,7 @@ def warm_retail(parents,extra,lean,work,objects):
 
 
 def retail(args):
-    import trajectory
+    import decode_bodies
     base,support,extra = retail_inputs(args.bundle,args.packet,args.dispatch)
     deps = base | support
     if args.out:
@@ -374,7 +662,7 @@ def retail(args):
             if args.trusted:
                 logs = warm_retail((base,support),extra,lean,work,args.trusted)
             else:
-                all_logs = trajectory.replay(deps|extra,work/"lean",lean,args.jobs,stack=262144,progress=None)
+                all_logs = decode_bodies.replay(deps|extra,work/"lean",lean,args.jobs,stack=262144,progress=None)
                 logs = {k:all_logs[k] for k in extra}
         count = len(deps) if args.trusted else 0
     else:

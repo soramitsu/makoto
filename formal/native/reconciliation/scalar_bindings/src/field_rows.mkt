@@ -1,0 +1,226 @@
+use std::byte_map::Map;
+use std::byte_map::empty;
+use std::byte_map::insert;
+use std::byte_map::key_at;
+use std::byte_map::size;
+use std::byte_map::get;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::same;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::source_text::escape_identifier;
+use std::template::render_two;
+
+fn require(ok: bool, why: &[u8]) -> Option<()> uses io {
+    if ok { return Some(()); }
+    eprint_bytes(&why);
+    eprint_bytes(b"\n");
+    None
+}
+
+pub fn select(doc: &[u8], full: bool) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    let mut n = 0usize;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        if count(&doc,p)? != 9 { return None; }
+        if !is_value(&doc,item(&doc,p,8),b"\"scalar\"") { continue; }
+        if n > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&doc,item(&doc,p,0))?;
+        put(&mut out,b",[");
+        for j in 1usize..8 {
+            if j > 1 { put(&mut out,b","); }
+            put_json(&mut out,&doc,item(&doc,p,j))?;
+        }
+        put(&mut out,b"]]");
+        if n == usize::MAX { return None; }
+        n += 1;
+    }
+    put(&mut out,b"]");
+    let raw = finish(out)?;
+    let result_text = std::json_groups::group(&raw,1)?;
+    if full {
+        let names = member_offsets(&result_text,0)?;
+        require(n == 2666 && names.len() == 1261,b"operand domain")?;
+    }
+    if result_text.len() == 0 { return None; }
+    Some(result_text)
+}
+
+fn invocations(d: &[u8], p: usize, site: usize) -> Option<()> uses alloc,io {
+    let actuals = array_offsets(&d,item(&d,p,3))?;
+    let calls = array_offsets(&d,field(&d,site,b"calls"))?;
+    let pruned = array_offsets(&d,field(&d,site,b"pruned"))?;
+    require(same(&d,item(&d,p,2),field(&d,site,b"target")) &&
+            calls.len() <= actuals.len() && actuals.len()-calls.len() == pruned.len(),b"changed call")?;
+    for i in 0usize..actuals.len() {
+        if i >= actuals.len() { return None; }
+        let args = if i < calls.len() { item(&d,calls[i],0) } else {
+            if i-calls.len() >= pruned.len() { return None; }
+            pruned[i-calls.len()]
+        };
+        require(same(&d,actuals[i],args),b"changed call")?;
+    }
+    Some(())
+}
+
+fn widths(d: &[u8], extra: usize, known: &mut Map) -> Option<Vec<u8>> uses alloc {
+    let members = member_offsets(&d,extra)?;
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let name = string(&d,members[i].key)?;
+        let n = encoded(&d,members[i].value)?;
+        insert(&mut known,&name,&n)?;
+    }
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..size(&known) {
+        let name = key_at(&known,i)?;
+        let n = get(&known,&name)?;
+        let label = encode(&name)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&label);
+        put(&mut out,b":");
+        put(&mut out,&n);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn fields(d: &[u8], p: usize, out: &mut Writer, code: &[u8]) -> Option<()> uses alloc,io {
+    let names = array_offsets(&d,item(&d,p,5))?;
+    let spans = array_offsets(&d,item(&d,p,6))?;
+    let pattern = string(&d,item(&d,p,7))?;
+    let why = b"different decoder field binding";
+    require(names.len() == spans.len() && same(&d,item(&d,p,6),item(&d,p,8)),&why)?;
+    let mut types = writer();
+    let mut tuple = writer();
+    let mut known = empty();
+    put(&mut out,b"{");
+    if names.len() != 1 { put(&mut tuple,b"("); }
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= spans.len() || count(&d,spans[i])? != 2 { return None; }
+        let name = string(&d,names[i])?;
+        let label = escape_identifier(&name,122)?;
+        let size = encoded(&d,item(&d,spans[i],1))?;
+        insert(&mut known,&label,&size)?;
+        if i > 0 {
+            put(&mut out,b",");
+            put(&mut tuple,b", ");
+            put(&mut types,b", ");
+        }
+        put(&mut types,b"uint64_t ");
+        put(&mut types,&label);
+        put(&mut tuple,&name);
+        put_json(&mut out,&d,names[i])?;
+        put(&mut out,b":");
+        put_json(&mut out,&d,spans[i])?;
+    }
+    if names.len() != 1 { put(&mut tuple,b")"); }
+    let shape = finish(tuple)?;
+    require(size(&known) == names.len() && equal(&shape,&pattern),&why)?;
+    let actual = string(&d,item(&d,p,9))?;
+    let expected = finish(types)?;
+    let key = string(&d,item(&d,p,0))?;
+    let head = render_two(b"unit @0@(@1@)\n{\n",&key,&expected)?;
+    require(equal(&actual,&expected) && starts_with(&code,&head) && ends_with(&code,b"\n}"),b"field order")?;
+    let sizes = widths(&d,item(&d,p,13),&mut known)?;
+    put(&mut out,b"},");
+    put(&mut out,&sizes);
+    Some(())
+}
+
+fn lookup(code: &[u8], i: u64, j: u64, name: &[u8]) -> Option<bool> uses alloc {
+    let mut pos = 0usize;
+    let mut ordinal = 0u64;
+    while pos < code.len() decreases code.len()-pos {
+        let m = std::byte_pattern::search(&code,b"z@w@ = zexecute_@w@(@*@;",pos)?;
+        if m.start == m.end { break; }
+        if m.end <= pos || m.captures.len() != 3 { return None; }
+        pos = m.end;
+        if i == ordinal {
+            let raw = copy(&m.captures[2])?;
+            if raw.len() <= 1 || !ends_with(&raw,b")") { return Some(false); }
+            let spans = std::byte_fields::split_ranges(&raw[0..raw.len()-1],b", ")?;
+            let k = j as usize;
+            if k >= spans.len() { return Some(false); }
+            let a = spans[k].start;
+            let b = spans[k].end;
+            if a >= b || b >= raw.len() { return Some(false); }
+            return Some(equal(&raw[a..b],&name));
+        }
+        if ordinal == u64::MAX { return None; }
+        ordinal += 1;
+    }
+    Some(false)
+}
+
+fn requests(d: &[u8], p: usize, code: &[u8], out: &mut Writer) -> Option<()> uses alloc,io {
+    let refs = array_offsets(&d,item(&d,p,1))?;
+    if refs.len() == 0 { return None; }
+    put(&mut out,b",[");
+    for r in 0usize..refs.len() {
+        if r >= refs.len() || count(&d,refs[r])? != 7 { return None; }
+        let row = refs[r];
+        let ordinal = item(&d,row,0);
+        let i = unsigned(&d,ordinal)?;
+        let j = unsigned(&d,item(&d,row,1))?;
+        let name = string(&d,item(&d,row,3))?;
+        let present = lookup(&code,i,j,&name)?;
+        require(present,b"wrong emitted slot")?;
+        if r > 0 { put(&mut out,b","); }
+        if is_value(&d,item(&d,row,4),b"\"anonymous\"") { put(&mut out,b"[\"trace\","); }
+        else { put(&mut out,b"[\"named\","); }
+        put_json(&mut out,&d,item(&d,row,2))?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,item(&d,row,3))?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,ordinal)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],");
+    Some(())
+}
+
+pub fn prepare(doc: &[u8], p: usize) -> Option<Vec<u8>> {
+    if p >= doc.len() || count(&doc,p)? != 14 { return None; }
+    invocations(&doc,p,item(&doc,p,4))?;
+    let body = string(&doc,item(&doc,p,11))?;
+    let code = string(&doc,item(&doc,p,12))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&doc,item(&doc,p,0))?;
+    put(&mut out,b",");
+    put_json(&mut out,&doc,item(&doc,p,1))?;
+    put(&mut out,b",");
+    fields(&doc,p,&mut out,&code)?;
+    requests(&doc,p,&code,&mut out)?;
+    put_json(&mut out,&doc,item(&doc,p,10))?;
+    if find(&body,b"let imm8 : bits(8) =",0) < body.len() { put(&mut out,b",true]"); }
+    else { put(&mut out,b",false]"); }
+    let raw = finish(out)?;
+    if raw.len() == 0 { return None; }
+    Some(raw)
+}

@@ -798,7 +798,7 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
         // Unlike vector loans, mutable arrays use the same type tag
         // for both versions. The forward scan selects the entry value.
         let tag = ctx[i + 1];
-        let old_array = initial_value && (tag == 19 || (tag >= 128 && tag % 16 >= 8));
+        let old_array = initial_value && (tag == 19 || (ex_array(tag) && tag % 16 >= 8));
         if (initial_value == (tag == 16) || old_array) && ((name == s.len() && at(&s, reference, b"result"))
             || (name < s.len() && same_token(&s, name, reference))) {
             let ty: u64 = ctx[i + 1];
@@ -880,7 +880,7 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
             let args: usize = next(&s, len);
             if !at(&s, tail, b".") || !at(&s, len, b"len") || !at(&s, args, b"(")
                 || !at(&s, next(&s, args), b")") || next(&s, next(&s, args)) != limit { return 0; }
-            if ty == 16 || ty == 17 {
+            if ty == 16 || ty == 17 || ty == 141 {
                 let prefix = out_text(&mut dst, b"(Makoto.Seq.len ");
                 if !prefix { return 0; }
                 let elems = example_elements(&s, &env, value, &mut dst);
@@ -1268,4 +1268,19 @@ pub fn ex_module(s: &[u8], name: &[u8], dst: &mut Vec<u8>) -> usize {
     }
     if proofs < 2 { return 0; }
     return proofs;
+}
+
+// Fixed machine arrays use a sixteen-tag block per length. The low
+// three bits encode the element, and bit three marks a mutable loan.
+// Empty local arrays occupy the next block beyond the largest nonempty
+// length. Block zero holds other types, including owned vectors.
+pub fn ex_array(ty: u64) -> bool {
+    if ty < 147 || ty > 1048709 { return false; }
+    let element = ty % 8;
+    return element >= 3 && element <= 5;
+}
+
+pub fn ex_extent(ty: u64) -> u64 {
+    if !ex_array(ty) || ty < 147 || ty > 1048701 { return 0; }
+    return (ty - 128) / 16;
 }

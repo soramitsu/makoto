@@ -1,0 +1,169 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_order::sorted_ascii;
+use std::sha256::hex;
+
+pub fn decimal(n: usize) -> Option<Vec<u8>> {
+    let mut out = writer();
+    number(&mut out,n as u64);
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+pub fn labels(raw: &[u8]) -> Option<Vec<u8>> {
+    let doc = sorted_ascii(&raw)?;
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 0 && rows.len() != 17 { return None; }
+    let mut seen = std::byte_pool::pool();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let edit = array_offsets(&doc,rows[i])?;
+        if edit.len() != 6 { return None; }
+        let name = string(&doc,edit[0])?;
+        if !std::lean_tokens::identifier(&name,false) { return None; }
+        let order = std::byte_pool::intern(&mut seen,&name)?;
+        if order != i { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let quoted = std::json_string::encode_ascii(&name)?;
+        put(&mut out,&quoted);
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}
+
+fn theorems(name: &[u8], edits: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&name,b"CarryBodyProof") { return copy(b"[\"signed\",\"packing\",\"arithmetic\"]"); }
+    if equal(&name,b"CarryBodyChecked") {
+        return copy(b"[\"sourceBody\",\"generatedBody\",\"agrees\",\"same\",\"implements\"]");
+    }
+    if equal(&name,b"CarryBodySites") {
+        return copy(b"[\"aluEq\",\"sites\",\"handlerEq\",\"agreesHandler\"]");
+    }
+    if equal(&name,b"CarryBodyControls") {
+        let names = labels(&edits)?;
+        if !equal(&names,b"[]") { return Some(names); }
+    }
+    None
+}
+
+pub fn axioms(reports: &[u8], name: &[u8], edits: &[u8]) -> Option<Vec<u8>> {
+    let names = theorems(&name,&edits)?;
+    let doc = sorted_ascii(&reports)?;
+    let text = string(&doc,field(&doc,0,&name))?;
+    let log = std::json_string::encode_ascii(&text)?;
+    let mut out = writer();
+    put(&mut out,b"[\"CarryBody\",");
+    put(&mut out,&log);
+    put(&mut out,b",");
+    put(&mut out,&names);
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if reports.len() == 0 || data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn load(dir: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses fs,alloc {
+    let path = match std::path::join(&dir,&name) {
+        Ok(path) => path, Err(_) => { return None; },
+    };
+    match std::file_snapshot::read(&path,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn sections(parts: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = sorted_ascii(&parts)?;
+    let rows = member_offsets(&doc,0)?;
+    if rows.len() != 6 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i].key)?;
+        let text = string(&doc,rows[i].value)?;
+        let hash = hex(&text);
+        add(&mut out,&name,&hash,true)?;
+    }
+    object(&out)
+}
+
+fn procedure(doc: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = member_offsets(&doc,field(&doc,0,&name))?;
+    if rows.len() != 4 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&doc,rows[i].key)?;
+        let items = array_offsets(&doc,rows[i].value)?;
+        let n = decimal(items.len())?;
+        add(&mut out,&key,&n,false)?;
+    }
+    object(&out)
+}
+
+fn procedures(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sum = procedure(&doc,b"zAddWithCarry")?;
+    let zero = procedure(&doc,b"zIsZero")?;
+    let slice = procedure(&doc,b"zinteger_subrange")?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"zAddWithCarry",&sum,false)?;
+    add(&mut out,b"zIsZero",&zero,false)?;
+    add(&mut out,b"zinteger_subrange",&slice,false)?;
+    object(&out)
+}
+
+pub fn version(dir: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 { return None; }
+    let version = load(&dir,b"version",4096)?;
+    let lean = std::byte_fields::trim_ascii(&version);
+    if !std::bytes::starts_with(&version[lean.start..lean.end],b"Lean (version 4.30.0,") { return None; }
+    copy(&version[lean.start..lean.end])
+}
+
+pub fn report(dir: &[u8], sites: bool) -> Option<Vec<u8>> {
+    if dir.len() == 0 { return None; }
+    let version = version(&dir)?;
+    let files = load(&dir,b"files",268435456)?;
+    let modules = member_offsets(&files,0)?;
+    let count = decimal(modules.len())?;
+    let digest = hex(&files);
+    let raw = load(&dir,b"projection",33554432)?;
+    let doc = sorted_ascii(&raw)?;
+    let c = procedures(&doc)?;
+    let rows = array_offsets(&doc,field(&doc,0,b"source"))?;
+    let n = decimal(rows.len())?;
+    let parts = load(&dir,b"parts",33554432)?;
+    let hashes = sections(&parts)?;
+    let edits = load(&dir,b"edits",1048576)?;
+    let controls = labels(&edits)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"lean",&version,true)?;
+    add(&mut out,b"leanchecker",b"true",false)?;
+    add(&mut out,b"model_sha256",b"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa",true)?;
+    add(&mut out,b"base_sha256",b"fd821c10dc096e4c4e5191f57aae5c73c6c90a686d7173509657b7f7dd379ee7",true)?;
+    add(&mut out,b"prelude_sha256",b"933e3d7529bc6a9518b6b2b346174f488a0517a3fd2383da1595ee71353c5ba2",true)?;
+    add(&mut out,b"sections_sha256",&hashes,false)?;
+    add(&mut out,b"files_sha256",&digest,true)?;
+    add(&mut out,b"modules",&count,false)?;
+    add(&mut out,b"sail_rows",&n,false)?;
+    add(&mut out,b"c_rows",&c,false)?;
+    add(&mut out,b"controls",&controls,false)?;
+    if sites { add(&mut out,b"site_replay",b"true",false)?; }
+    else { add(&mut out,b"site_replay",b"false",false)?; }
+    let data = object(&out)?;
+    let pretty = std::json_text::indented(&data,2)?;
+    concat(&pretty,b"\n")
+}

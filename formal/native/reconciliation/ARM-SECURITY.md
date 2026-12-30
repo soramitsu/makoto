@@ -156,7 +156,7 @@ The output contains the prior observations, new projections, C test
 summary, all twelve Lean sources, axiom logs and a manifest. The
 manifest binds the reader sources. Build Kamotsu from this checkout.
 The [pinned reader table](security_trials/issued-readers.json) records
-both the 15 issued identities and the 45 current inputs. The issued
+both the 15 issued identities and the 96 current inputs. The issued
 list comes from `readers()` at revision
 `64e4720f601cfe9b1cdb5d10cfa16793a8ed0f7b9fe89b3fdd8d13af2c5cb56a`.
 The current list includes the [register readers](register_paths/src/main.mkt),

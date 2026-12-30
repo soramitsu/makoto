@@ -1,0 +1,138 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::ends_with;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same_encoded;
+use std::json_string::encode;
+use std::sha256::hex;
+use checks::body;
+use checks::target;
+use checks::verify;
+
+fn kind(name: &[u8]) -> Option<usize> {
+    if ends_with(&name,b"_cpy") { return Some(0); }
+    if ends_with(&name,b"_cpyf") { return Some(1); }
+    if ends_with(&name,b"_set") { return Some(2); }
+    if ends_with(&name,b"_setg") { return Some(3); }
+    None
+}
+
+fn site(sites: &[u8], offsets: &[usize], decode: &[u8], execute: &[u8]) -> Option<u64> uses alloc {
+    let mut matched = false;
+    let mut pos = 0u64;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let row = array_offsets(&sites,offsets[i])?;
+        if row.len() != 2 { return None; }
+        let call = array_offsets(&sites,row[1])?;
+        if call.len() < 3 || unsigned(&sites,call[1])? != 0 { return None; }
+        let name = string(&sites,call[0])?;
+        if equal(&name,&decode) {
+            let actual = string(&sites,call[2])?;
+            if matched || !equal(&actual,&execute) { return None; }
+            pos = unsigned(&sites,row[0])?;
+            matched = true;
+        }
+    }
+    if !matched { return None; }
+    Some(pos)
+}
+
+fn quoted(out: &mut Writer, word: &[u8]) -> Option<()> uses alloc {
+    let value = encode(&word)?;
+    put(&mut out,&value);
+    Some(())
+}
+
+fn fields(rows: &[u8], pos: usize, copy_op: bool) -> bool {
+    if copy_op {
+        return same_encoded(&rows,pos,b"[[0,5],[5,5],[12,4],[16,5],[22,2],[30,2]]",0);
+    }
+    same_encoded(&rows,pos,b"[[0,5],[5,5],[12,4],[16,5],[30,2]]",0)
+}
+
+fn option(rows: &[u8], pos: usize) -> Option<u64> uses alloc {
+    let tests = array_offsets(&rows,pos)?;
+    if tests.len() == 0 { return None; }
+    let last = array_offsets(&rows,tests[tests.len()-1])?;
+    if last.len() != 3 { return None; }
+    Some(unsigned(&rows,last[2])? >> 2)
+}
+
+pub fn labels(src: &[u8], rows: &[u8], sites: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    if src.len() == 0 || sites.len() == 0 { return None; }
+    let offsets = array_offsets(&sites,0)?;
+    let positions = array_offsets(&rows,0)?;
+    let bodies = index(&code,0)?;
+    if offsets.len() != 40 { return None; }
+    let mut seen = [false;64];
+    let mut count = 0usize;
+    let mut out = writer();
+    let mut selectors = writer();
+    put(&mut out,b"[[");
+    put(&mut selectors,b",[");
+    for i in 0usize..positions.len() {
+        if i >= positions.len() { return None; }
+        let row = index(&rows,positions[i])?;
+        let decode = string(&rows,get(&row,b"target")?)?;
+        if find(&decode,b"mcpymset",0) == decode.len() { continue; }
+        let k = kind(&decode)?;
+        let o = option(&rows,get(&row,b"need")?)?;
+        if k > 3 || o > 15 || (k > 1 && o > 3) || count >= 40 { return None; }
+        let id = 16*k + (o as usize);
+        if id >= 64 || seen[id] || !fields(&rows,get(&row,b"fields")?,k < 2) { return None; }
+        seen[id] = true;
+        let tag = unsigned(&rows,get(&row,b"tag")?)?;
+        let execute = target(k)?;
+        let idx = site(&sites,&offsets,&decode,&execute)?;
+        let sail = body(&src,&decode)?;
+        let c = string(&code,get(&bodies,&decode)?)?;
+        verify(&sail,&c,k,&execute)?;
+        let sh = hex(&sail);
+        let ch = hex(&c);
+        if count != 0 {
+            put(&mut out,b",");
+            put(&mut selectors,b",");
+        }
+        put(&mut out,b"{\"decode\":");
+        quoted(&mut out,&decode)?;
+        put(&mut out,b",\"execute\":");
+        quoted(&mut out,&execute)?;
+        put(&mut out,b",\"generated\":");
+        quoted(&mut out,&ch)?;
+        put(&mut out,b",\"kind\":");
+        number(&mut out,k as u64);
+        put(&mut out,b",\"option\":");
+        number(&mut out,o);
+        put(&mut out,b",\"site\":");
+        number(&mut out,idx);
+        put(&mut out,b",\"source\":");
+        quoted(&mut out,&sh)?;
+        put(&mut out,b",\"tag\":");
+        number(&mut out,tag);
+        put(&mut out,b"}");
+        put(&mut selectors,b"[");
+        number(&mut selectors,k as u64);
+        put(&mut selectors,b",");
+        number(&mut selectors,o);
+        put(&mut selectors,b",");
+        number(&mut selectors,tag);
+        put(&mut selectors,b"]");
+        count += 1;
+    }
+    if count != 40 { return None; }
+    let suffix = finish(selectors)?;
+    put(&mut out,b"]");
+    put(&mut out,&suffix);
+    put(&mut out,b"]]\n");
+    finish(out)
+}

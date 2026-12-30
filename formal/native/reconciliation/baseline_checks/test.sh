@@ -129,4 +129,65 @@ sed 's/"step1"/null/' trees >malformed
 reject 'invalid baseline control inputs' render malformed "$here/../Controls.lean.in"
 printf '[]\n' >none
 reject 'invalid baseline control inputs' render none "$here/../Controls.lean.in"
+# The original independent grammar supplies the expected syntax. This
+# modeled source receipt uses separate fixture pins and synthetic goals.
+if command -v jq >/dev/null; then
+    tree=sha256:dffba5e000c2b35f1daf5daa2783f551fdb7e104d195da1662f258d0c668a13d
+    identity=sha256:b839fe70d3fb91407b90f9245bf5652258df1eb365cb5267ef0ba8e5e24a1c8a
+    syntax=$here/syntax.json
+    artifact=package/target/release/niue_fee_reconciliation
+    receipt=$artifact.ofuda
+    mkdir -p package/src package/target/release
+    printf 'manifest' >package/Kamotsu.toml
+    printf 'if len > 65535' >package/src/reconciliation.mkt
+    printf 'proof' >package/src/reconciliation.proof.mkt
+    printf 'pub code: u8' >package/src/reconciliation.spec.mkt
+    gzip -dc "$here/../delta_rows/fixtures/scalar.json.gz" >scalar
+    jq -cSj '.base' scalar >"$artifact"
+    jq -cSj 'def goals($name; $n):
+        [range($n) | {id:("reconciliation::"+$name+"#"+tostring),axioms:[],status:"proved"}];
+        .obligations = (goals("add_wide";19) + goals("record_one";279)
+            + goals("record_batch";276) + goals("other";270))' "$here/fixture.json" >"$receipt"
+    test "$("$bin" syntax "$artifact" "$syntax")" = ok
+    golden a633c00b74ce5e4199d41dab4e763ce9add1d301ab1cfb59fe9bea11878fda71 syntax-controls "$artifact" "$syntax"
+    golden a67192ce3c066b891c166d1cd32cbabae6313841b7c8e97885cf3b4b6008efe9 source package "$syntax" "$tree" "$identity"
+    reject 'baseline syntax changed' syntax "$artifact" "$here/fixture.json"
+    reject 'reconciliation source tree changed' source package "$syntax" "$identity" "$tree"
+    reject 'reconciliation Core changed' source package "$syntax" "$tree" "$tree"
+    jq -cSj '.fns[7].params[0].local=false' "$artifact" >changed
+    reject 'reconciliation record_batch parameters changed' syntax changed "$syntax"
+    jq -cSj '.fns[6].body[0].site=.fns[6].body[2].site' "$artifact" >changed
+    reject 'invalid baseline control inputs' syntax changed "$syntax"
+    cp "$receipt" original
+    jq -cSj '.obligations[1].id=.obligations[0].id' original >"$receipt"
+    reject 'reconciliation unique goals changed' source package "$syntax" "$tree" "$identity"
+    jq -cSj '.obligations[0].id="another#1"' original >"$receipt"
+    reject 'reconciliation function goals changed' source package "$syntax" "$tree" "$identity"
+    jq -cSj '.obligations[1].axioms=["extra"]' original >"$receipt"
+    reject 'reconciliation reconciliation::add_wide#1 changed' source package "$syntax" "$tree" "$identity"
+    cp original "$receipt"
+    printf '\n' >>"$receipt"
+    reject 'noncanonical Ofuda' source package "$syntax" "$tree" "$identity"
+
+    # A postcondition edit must still pass the executable grammar and
+    # fail the Core pin even after updating the artifact and Ofuda hashes.
+    "$bin" release package/src/reconciliation.mkt package/src/reconciliation.spec.mkt "$artifact" original >changes
+    jq -j '.open' changes >"$receipt"
+    reject 'reconciliation reconciliation::add_wide#0 changed' source package "$syntax" "$tree" "$identity"
+    jq -j '.artifact' changes >"$artifact"
+    jq -j '.ofuda' changes >"$receipt"
+    test "$("$bin" syntax "$artifact" "$syntax")" = ok
+    reject 'reconciliation Core changed' source package "$syntax" "$tree" "$identity"
+    for key in module spec; do
+        case "$key" in
+            module) path=package/src/reconciliation.mkt ;;
+            spec) path=package/src/reconciliation.spec.mkt ;;
+        esac
+        cp "$path" saved
+        jq -j ".$key" changes >"$path"
+        reject 'reconciliation source tree changed' source package "$syntax" "$tree" "$identity"
+        mv saved "$path"
+    done
+    echo 'Matched 234 statement deletions, 21 declaration and operand edits, and four release edits.'
+fi
 echo 'baseline checks passed'

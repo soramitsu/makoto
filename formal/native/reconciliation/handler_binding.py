@@ -11,9 +11,8 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from . import image_integrity, isa_runtime as rt
+    from . import isa_runtime as rt
 else:
-    import image_integrity
     import isa_runtime as rt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -188,7 +187,8 @@ def preflight(data, sources):
             pairs.extend((raw if type(raw) is bytes else b"", (HERE / (key+".lean")).read_bytes()))
     run_checker(PACKAGE, ["inventory"], [encoded(inventory), *pairs])
     _, bodies = rt.cross.image_regions(data)
-    image_integrity.check_lean(sources["LinkedMachImage"], data, bodies)
+    run_checker("reconciliation/image_fields", ["source"], [
+        sources["LinkedMachImage"], data, bodies["closure"], bodies["adapter"], bodies["batch"]])
     _table(data, sources["RelocatedTable"])
 
 

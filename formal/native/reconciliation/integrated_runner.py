@@ -1,13 +1,14 @@
 """Observe retail runs or rebuild their independent Lean instruction replay."""
 import argparse
 import json
+import os
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import integrated_build as joint
 import integrated_policy as policy
-from execution_dimensions import parent as base, check, read
-from operand_proofs import digest, run_checker, serialized
+from operand_proofs import base, check, read, digest, run_checker, serialized
 
 CHECKER = "reconciliation/retail_views"
 HERE = Path(__file__).resolve().parent
@@ -77,7 +78,7 @@ def record(run, output, trial, build, gmp, profile):
         prog = run.link(work, gmp, True)
         info = dict(inputs={k: digest(v) for k, v in files.items()},
                     model=profile.MODEL, exe=digest(prog.read_bytes()))
-        run.whole.write(output / "build.json", info)
+        run.split.write(output / "build.json", info)
         print("Starting integrated continuous run", flush=True)
         run.execute(prog, trial, output / "run", "continuous", 1)
 
@@ -114,9 +115,10 @@ def schedule(root):
 
 
 def execute(lean,records,boot,expected,sources):
-    # Only fresh execution imports the earlier native toolchain and dependencies.
-    import step_replay as replay
-    check(tuple(replay.NATIVE)==NATIVE and replay.BOOT==digest(boot),"runner identity")
+    from core_binding import checker_path
+    driver = HERE/"step_project/runner.sh"
+    tools = dict(os.environ, STEP_PROJECT=str(checker_path("reconciliation/step_project")),
+                 STEP_CONTROLS=str(checker_path("reconciliation/step_controls")))
     with TemporaryDirectory() as tmp:
         parent = Path(tmp)
         out = parent/"lean"
@@ -125,15 +127,21 @@ def execute(lean,records,boot,expected,sources):
         prints = {k:v.decode().replace("#print axioms NiuePay."+k+".","#print axioms ")
                   for k,v in sources.items()}
         check(base.dispatch_audit.verified(prints,logs)==7,"unexpected Lean dependency list")
-        runner = replay.compile_runner(lean,out,sources)
+        modules = parent/"modules"
+        modules.write_bytes(serialized({k:v.decode() for k,v in sources.items()}))
+        subprocess.run(["sh",driver,"compile",lean,out,modules],check=True,env=tools)
+        runner = out/"check-steps"
         result = {}
         for label in ("retail","policy-retail"):
             scratch = parent/label
             scratch.mkdir()
             root = records/label/"run"
-            answer = replay.native(runner,root,scratch,boot,expected)
+            (scratch/"boot").write_bytes(boot)
+            (scratch/"expected").write_bytes(expected.encode())
+            subprocess.run(["sh",driver,"execute",runner,root,scratch],check=True,env=tools)
+            answer = json.loads((scratch/"execution").read_bytes())
             check(read(scratch/"schedule",82<<20)==schedule(records/label),"schedule mismatch")
-            controls = replay.mutations(runner,root,scratch)
+            controls = json.loads((scratch/"controls").read_bytes())
             result[label] = dict(execution=answer,controls=controls)
             print(label,answer["steps"],"steps,",len(controls),"damaged streams rejected",flush=True)
         return result

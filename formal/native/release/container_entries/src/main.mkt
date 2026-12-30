@@ -1,0 +1,163 @@
+// Containers compose in declaration order. The lane readers and symbolic
+// writer interpreters remain separate from the linked Core selection.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::decimal_words_le;
+use std::core_ranges::Entry;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::ordered_object;
+
+fn read(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&file,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn json(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let bytes = read(&file)?;
+    std::json_text::compact(&bytes)
+}
+
+fn entry(ids: &[u8], key: &[u8], ranges: &[u8], limit: usize) -> Option<Entry> uses alloc {
+    let id = unsigned(&ids,field(&ids,0,&key))?;
+    let site = std::core_ranges::find(&ranges,id,limit)?;
+    if site.pc%4 != 0 || site.start%4 != 0 || site.end%4 != 0 || site.start >= site.end || site.end > limit { return None; }
+    Some(site)
+}
+
+fn selected(scope: &[u8], name: &[u8]) -> bool {
+    if equal(&scope,b"payload") && equal(&name,b"put_prefix") { return true; }
+    if !equal(&scope,b"payload") && !equal(&scope,b"encoder") { return false; }
+    equal(&name,b"write_length") || equal(&name,b"write_count") || equal(&name,b"write_tag")
+}
+
+fn writers() -> Option<Vec<u8>> uses alloc,fs {
+    let image = read(b"image")?;
+    let ranges = json(b"ranges")?;
+    let ids = json(b"ids")?;
+    let core = json(b"core")?;
+    let rows = array_offsets(&core,field(&core,0,b"fns"))?;
+    let mut used = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let label = field(&core,rows[i],b"name");
+        let scope = string(&core,field(&core,label,b"module"))?;
+        let name = string(&core,field(&core,label,b"name"))?;
+        if !selected(&scope,&name) { continue; }
+        let key = std::template::render_two(b"@0@::@1@",&scope,&name)?;
+        if unsigned(&ids,field(&ids,0,&key))? != i as u64 { return None; }
+        let site = entry(&ids,&key,&ranges,image.len())?;
+        if site.start >= site.end || site.end > image.len() || used >= 7 { return None; }
+        if used != 0 { put(&mut out,b","); }
+        put(&mut out,b"[\"");
+        put(&mut out,&key);
+        put(&mut out,b"\",");
+        decimal_words_le(&mut out,&image[site.start..site.end],false);
+        put(&mut out,b"]");
+        used += 1;
+    }
+    if used != 7 { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn writer_report(lemmas: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"writers")?;
+    if count(&d,0)? != 2 { return None; }
+    if !lemmas { return encoded(&d,item(&d,0,0)); }
+    let widths = json(b"widths")?;
+    let paths = encoded(&d,item(&d,0,1))?;
+    std::json_array::concat(&widths,&paths)
+}
+
+fn wrapper(ids: &[u8], key: &[u8], ranges: &[u8], image: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let site = entry(&ids,&key,&ranges,image.len())?;
+    if site.start >= site.end || site.end > image.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"pc\":");
+    number(&mut out,site.pc);
+    put(&mut out,b",\"code\":");
+    decimal_words_le(&mut out,&image[site.start..site.end],false);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn readers(body: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"selection")?;
+    let ids = encoded(&d,field(&d,0,b"ids"))?;
+    let ranges = json(b"ranges")?;
+    let image = read(b"image")?;
+    let site = entry(&ids,b"payload::get_prefix",&ranges,image.len())?;
+    if site.start >= site.end || site.end > image.len() { return None; }
+    if body { return copy(&image[site.start..site.end]); }
+    let length = wrapper(&ids,b"payload::read_length",&ranges,&image)?;
+    let count_row = wrapper(&ids,b"payload::read_count",&ranges,&image)?;
+    let dest = std::decimal::digits(site.pc)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"prefix",&dest,false)?;
+    add_value(&mut fields,b"binding",&d,field(&d,0,b"digest"))?;
+    add(&mut fields,b"read_length",&length,false)?;
+    add(&mut fields,b"read_count",&count_row,false)?;
+    std::json_members::object(&fields)
+}
+
+fn read_report() -> Option<Vec<u8>> uses alloc,fs {
+    let decoder = json(b"decoder")?;
+    let wrappers = json(b"wrappers")?;
+    if count(&decoder,0)? != 3 { return None; }
+    let visits = count(&decoder,item(&decoder,0,2))?;
+    let size = std::decimal::digits(visits as u64)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"payload::get_prefix",&size,false)?;
+    add_value(&mut fields,b"payload::read_length",&wrappers,field(&wrappers,0,b"payload::read_length"))?;
+    add_value(&mut fields,b"payload::read_count",&wrappers,field(&wrappers,0,b"payload::read_count"))?;
+    ordered_object(&fields)
+}
+
+fn bulk_count(fields: &mut Vec<u8>, key: &[u8], file: &[u8]) -> Option<()> uses alloc,fs {
+    let d = json(&file)?;
+    if count(&d,0)? != 2 { return None; }
+    let seen = count(&d,item(&d,0,0))?;
+    let size = std::decimal::digits(seen as u64)?;
+    add(&mut fields,&key,&size,false)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if equal(&mode,b"writers") { return writers(); }
+    if equal(&mode,b"lemmas") { return writer_report(true); }
+    if equal(&mode,b"writer-counts") { return writer_report(false); }
+    if equal(&mode,b"body") { return readers(true); }
+    if equal(&mode,b"wrappers") { return readers(false); }
+    if equal(&mode,b"reader-counts") { return read_report(); }
+    if equal(&mode,b"bulk-counts") {
+        let mut fields: Vec<u8> = vec_new();
+        bulk_count(&mut fields,b"payload::put_span",b"span.bulk")?;
+        bulk_count(&mut fields,b"text::write",b"text.bulk")?;
+        return ordered_object(&fields);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    let mut args = [0u8;32];
+    let mut extra = [0u8;1];
+    let n = os_arg(1,&mut args);
+    let last = os_arg(2,&mut extra);
+    if n <= 0 || last != -2 { return 1; }
+    match run(&args[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid linked container evidence\n"); 1 },
+    }
+}

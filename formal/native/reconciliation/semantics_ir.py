@@ -336,6 +336,7 @@ def obtain(a,folder):
     return mods
 
 
+PENDING_REPORT = "b030cc561466f65e5a9918da7ca979a13ae5bc3115315283d23bde1af4c67e61"
 ABI_REPORT = "9c5b0aee1f450be5873bd48d0c5317caec5900cd8aa0945728e08d062ff90568"
 FLOW_REPORT = "ddcfb3743a13fc3447a3a067c015b8f0730b772e2e11328091b024fc236ca342"
 ABI_OUTPUT = b"tags 128\n"
@@ -356,7 +357,6 @@ def abi_driver(model,root):
 
 def run_abi(a):
     import semantics_link as link
-    import semantics_pending as pending
     model,files,_,_ = policy.inputs(a.packet,a.arm)
     source = abi_driver(model,a.semantics)
     parents = link.component_logs(a.semantics)
@@ -375,7 +375,7 @@ def run_abi(a):
             proof.reject(folder/"proof",lean,controls["imports"],controls["controls"])
     else:
         log = json.loads(read(a.archive/"report.json",1<<20,ABI_REPORT))["logs"]
-    meta = dict(link=link.REPORT,pending=pending.REPORT,ir=REPORT,logs=log,
+    meta = dict(link=link.REPORT,pending=PENDING_REPORT,ir=REPORT,logs=log,
                 audited=proof.validate({"SemanticsABI":module.decode()},log))
     report = record("abi",meta,module,source,args=(PLAN,))
     proof.publish(a,ABI_REPORT,{"SemanticsABI.lean":module,"trial.c":source,

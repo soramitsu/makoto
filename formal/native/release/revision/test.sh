@@ -6,9 +6,13 @@ here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/revision.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
-"${KAMOTSU:-kamotsu}" --package "$tmp" build
-check=$tmp/target/debug/revision
+if [ "$#" = 0 ]; then
+    cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
+    "${KAMOTSU:-kamotsu}" --package "$tmp" build
+    check=$tmp/target/debug/revision
+else
+    check=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+fi
 cd "$tmp"
 reject() {
     if "$check" "$@" >unexpected 2>err || [ -s unexpected ] ||
@@ -90,6 +94,47 @@ jq '{norito:.,helper:.}' snapshot.json >snapshots
 jq -e --arg digest "$(hash <receipt)" --slurpfile pins pins '
     .pins==$pins[0] and .receipt_sha256==$digest and .matched_git_sources=={helper:1,norito:1}
     and .source_files==2 and .verified_commit_signatures=={helper:false,norito:true}' report >/dev/null
+# Exercise the same observation plan used by the index on synthetic Git
+# streams. No local repositories, signing keys or network access are used.
+mkdir git-fixture stage
+export fixture="$tmp"
+cat >git-fixture/git <<'SH'
+#!/bin/sh
+set -eu
+test "$1" = -C
+case $2 in
+    "$fixture/local norito") owner=norito ;;
+    "$fixture/helper") owner=helper ;;
+    *) exit 1 ;;
+esac
+shift 2
+revision=0123456789abcdef0123456789abcdef01234567
+case "$*" in
+    "rev-parse --verify $revision^{commit}") cat "$fixture/commit" ;;
+    "verify-commit $revision") test "$owner" = norito ;;
+    "ls-tree -rz --full-tree $revision") cat "$fixture/tree" ;;
+    "cat-file --batch") cmp - "$fixture/expected"; cat "$fixture/batch" ;;
+    *) exit 1 ;;
+esac
+SH
+chmod +x git-fixture/git
+jq -n --arg helper "$tmp/helper" \
+    '{source:{revision_receipt:{repositories:{norito:"local norito",helper:$helper}}}}' >stage/refs
+cp bound stage/binding
+cp cert stage/ofuda
+cp log stage/replay
+cp receipt stage/revision
+PATH="$tmp/git-fixture:$PATH" bash "$here/observe.sh" "$check" "$tmp/stage" "$tmp"
+jq -e --slurpfile report report --slurpfile base bound \
+    '.revision_qualification==$report[0] and del(.revision_qualification)==$base[0]' stage/binding >/dev/null
+head -n 1 stage/snapshots >short-snapshots
+reject join bound cert log receipt short-snapshots stage/signatures
+printf 'true\nfalse\n' >wrong-signatures
+reject join bound cert log receipt stage/snapshots wrong-signatures
+reject jobs receipt names "$tmp"
+jq '.source.revision_receipt.repositories.helper="bad\u0000name"' stage/refs >bad-name
+reject jobs receipt bad-name "$tmp"
+
 reject plan receipt snapshot.json
 jq '.pins.norito.revision="HEAD"' receipt >branch
 reject plan branch names

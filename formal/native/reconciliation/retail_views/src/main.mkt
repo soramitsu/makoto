@@ -312,8 +312,229 @@ fn runner(ref: &[u8], sources: &[u8], request: &[u8], runs: &[u8], observations:
     let doc = object(&report)?;
     concat(&doc,b"\n")
 }
+// Identities from the two issued runs. Synthetic inputs exercise the
+// transformation modes above without authorizing any new publication.
+fn verified(path: &[u8], size: usize, pin: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    std::file_snapshot::read_verified(&path,size,&pin)
+}
+
+fn save(dir: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses fs,alloc {
+    let file = path(&dir,&name)?;
+    match std::fs::write_new(&file,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn present(args: &[u8], key: &[u8]) -> bool {
+    field(&args,0,&key) < args.len()
+}
+
+fn options() -> Option<Vec<u8>> uses alloc,env {
+    let args = std::cli::arguments(2,32)?;
+    let data = std::cli_options::object(&args,b"packet records request lean-bin evidence build gmp out archive",
+        b"retail observations policy")?;
+    let fresh = present(&data,b"out");
+    if fresh == present(&data,b"archive") { return None; }
+    let retail = present(&data,b"retail");
+    let observations = present(&data,b"observations");
+    let records = present(&data,b"records");
+    let request = present(&data,b"request");
+    let lean = present(&data,b"lean-bin");
+    if retail {
+        if observations || !present(&data,b"evidence") || present(&data,b"packet") || records || request || lean {
+            return None;
+        }
+    } else if !present(&data,b"packet") || present(&data,b"policy") || present(&data,b"evidence") ||
+              present(&data,b"build") || present(&data,b"gmp") || (observations && (lean || request)) {
+        return None;
+    }
+    Some(data)
+}
+
+fn profiles(file: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let data = verified(&file,65536,b"c19793d68765b814fa35b90d1fb51636681a555cbaff4e7abbe796367717b8a0")?;
+    sorted_ascii(&data)
+}
+
+fn text(data: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&data,field(&data,0,&name))
+}
+
+fn issued(packet: &[u8], identities: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let source = path(&packet,b"native/continuous/report.json")?;
+    let manifest = path(&packet,b"native/continuous/build.json")?;
+    let raw = verified(&source,1048576,b"9a9c7ca0fab1606ef5f2c78f1f8961012f2d57193e02921f87e659d314f780dc")?;
+    let data = verified(&manifest,1048576,b"65ef389e6cfc83afb930f6ea54a6ec6055b803ab57762d7eb9a95280bc0fa2a6")?;
+    let build = sorted_ascii(&data)?;
+    let bundle = expected(&identities,&raw,&build)?;
+    let report = text(&bundle,b"report.json")?;
+    let digest = hex(&report);
+    if !equal(&digest,b"d209fb01c9589316ad0c7ea58b3aea5913ec897048bbb495414b9f9ef50d49f8") { return None; }
+    Some(bundle)
+}
+
+fn publish(folder: &[u8], data: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let keys = b"integrated-report.json integrated-build.json constraint-policy-report.json constraint-policy-build.json streams.json report.json";
+    let rows = member_offsets(&data,0)?;
+    if rows.len() != 6 { return None; }
+    for i in 0usize..6 {
+        let key = std::byte_fields::column(&keys,i,32)?;
+        let raw = text(&data,&keys[key.start..key.end])?;
+        save(&folder,&keys[key.start..key.end],&raw)?;
+    }
+    copy(b"ok")
+}
+
+fn runner_sources(here: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let plan = b"{\"RetailDecode\":0,\"RetailDelta\":0,\"RetailBytes\":0,\"RetailBackend\":0,\"RetailRunner\":0}";
+    std::lean_project::collect(&here,&plan,b"{}",1048576)
+}
+
+fn logs(dir: &[u8], sources: &[u8], root: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let rows = member_offsets(&sources,0)?;
+    let mut reports: Vec<u8> = vec_new();
+    let mut prints: Vec<u8> = vec_new();
+    if rows.len() != 5 { return None; }
+    for i in 0usize..5 {
+        if i >= rows.len() { return None; }
+        let key = string(&sources,rows[i].key)?;
+        if !std::lean_tokens::identifier(&key,false) { return None; }
+        let filename = concat(&key,b".log")?;
+        let report = read(&dir,&filename,1048576)?;
+        add(&mut reports,&key,&report,true)?;
+        let code = string(&sources,rows[i].value)?;
+        let prefix = std::template::render_one(b"#print axioms NiuePay.@0@.",&key)?;
+        let normalized = std::source_text::replace_all(&code,&prefix,b"#print axioms ")?;
+        add(&mut prints,&key,&normalized,true)?;
+    }
+    let plan = object(&prints)?;
+    save(&root,b"prints",&plan)?;
+    object(&reports)
+}
+
+fn request(bundle: &[u8], file: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = text(&bundle,b"integrated-report.json")?;
+    let reference = sorted_ascii(&raw)?;
+    let pin = text(&reference,b"boot_sha256")?;
+    let data = verified(&file,53477376,&pin)?;
+    let result_text = text(&reference,b"result")?;
+    save(&work,b"expected",&result_text)?;
+    Some(data)
+}
+
+fn archived(report: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let bytes = verified(&report,1048576,b"408fa6303f1248a1e9553d000bdd8bc26afa01c07fbb129c8389d20d04af19da")?;
+    let doc = sorted_ascii(&bytes)?;
+    encoded(&doc,field(&doc,0,b"runs"))
+}
+
+fn results(work: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let mut runs: Vec<u8> = vec_new();
+    for i in 0usize..2 {
+        let name = if i == 0 { copy(b"retail")? } else { copy(b"policy-retail")? };
+        let dir = path(&work,&name)?;
+        let mut observation: Vec<u8> = vec_new();
+        let execution = read(&dir,b"execution",1048576)?;
+        let controls = read(&dir,b"controls",1048576)?;
+        add(&mut observation,b"execution",&execution,false)?;
+        add(&mut observation,b"controls",&controls,false)?;
+        let data = object(&observation)?;
+        add(&mut runs,&name,&data,false)?;
+    }
+    object(&runs)
+}
+
+fn compare(folder: &[u8], work: &[u8], fresh: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let files = read(&work,b"sources",8388608)?;
+    let data = read(&work,b"bundle",8388608)?;
+    let bundle = sorted_ascii(&data)?;
+    let observations = text(&bundle,b"report.json")?;
+    let original = text(&bundle,b"integrated-report.json")?;
+    let reference = sorted_ascii(&original)?;
+    let boot = read(&work,b"request",53477376)?;
+    let runs = if fresh { results(&work)? } else {
+        let file = path(&folder,b"report.json")?;
+        archived(&file)?
+    };
+    let sources = sorted_ascii(&files)?;
+    let report = runner(&reference,&sources,&boot,&runs,&observations)?;
+    let digest = hex(&report);
+    if !equal(&digest,b"408fa6303f1248a1e9553d000bdd8bc26afa01c07fbb129c8389d20d04af19da") { return None; }
+    if fresh {
+        let made = os_mkdir(&folder,folder.len());
+        if made < 0 { return None; }
+        save(&folder,b"report.json",&report)?;
+        save(&folder,b"request",&boot)?;
+    } else {
+        let names = match std::directory::names(&folder,2) { Ok(list) => list, Err(_) => { return None; }, };
+        if names.len() != 2 { return None; }
+        let saved = read(&folder,b"report.json",1048576)?;
+        let recorded = read(&folder,b"request",53477376)?;
+        if !equal(&saved,&report) || !equal(&recorded,&boot) { return None; }
+    }
+    let message = concat(b"Independent execution ",&digest)?;
+    concat(&message,b"\n")
+}
+
+fn check_build(file: &[u8], policy: bool) -> Option<Vec<u8>> uses fs,alloc {
+    if policy {
+        return verified(&file,1048576,b"8efa184df05b070abc69620f8e47b7b657d7a5a0e9a17fe40ba57156d86cef06");
+    }
+    verified(&file,1048576,b"4b0fbd1ed94801fe8c5d483c794659bcb4b478f9c4fd04ea92778b35798bc803")
+}
+
 fn run() -> Option<Vec<u8>> uses alloc,env,fs {
     let mode = path_argument(1)?;
+    if equal(&mode,b"options") { return options(); }
+    if equal(&mode,b"profiles") {
+        let file = path_argument(2)?;
+        return profiles(&file);
+    }
+    if equal(&mode,b"issued") {
+        let packet = path_argument(2)?;
+        let file = path_argument(3)?;
+        let identities = profiles(&file)?;
+        return issued(&packet,&identities);
+    }
+    if equal(&mode,b"identity") || equal(&mode,b"publish") || equal(&mode,b"request") {
+        let bundle = json(2)?;
+        if equal(&mode,b"identity") {
+            let raw = text(&bundle,b"report.json")?;
+            let digest = hex(&raw);
+            return copy(&digest);
+        }
+        let file = path_argument(3)?;
+        if equal(&mode,b"publish") { return publish(&file,&bundle); }
+        let work = path_argument(4)?;
+        return request(&bundle,&file,&work);
+    }
+    if equal(&mode,b"sources") {
+        let here = path_argument(2)?;
+        return runner_sources(&here);
+    }
+    if equal(&mode,b"logs") {
+        let folder = path_argument(2)?;
+        let sources = json(3)?;
+        let work = path_argument(4)?;
+        return logs(&folder,&sources,&work);
+    }
+    if equal(&mode,b"compare") || equal(&mode,b"fresh") {
+        let work = path_argument(2)?;
+        let folder = path_argument(3)?;
+        return compare(&folder,&work,equal(&mode,b"fresh"));
+    }
+    if equal(&mode,b"check-build") {
+        let name = path_argument(2)?;
+        let policy = equal(&name,b"constraint-policy");
+        if !policy && !equal(&name,b"integrated") { return None; }
+        let file = path_argument(3)?;
+        return check_build(&file,policy);
+    }
+    if equal(&mode,b"history") {
+        let folder = path_argument(2)?;
+        let raw = schedule(&folder)?;
+        let pin = hex(&raw);
+        if !equal(&pin,b"82f0dd9c97d11adbd4190adeb2efcf926b1ddab62d2d1fbebe24f59bc74e8866") { return None; }
+        return Some(raw);
+    }
     if equal(&mode,b"expected") {
         let profiles = json(2)?;
         let reference = read_argument(3,1048576)?;

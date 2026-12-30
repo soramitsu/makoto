@@ -49,6 +49,6 @@ separately reproduces 201 refusals and ten unchanged observation tables.
 It also uses the [release Text words](../release/writer_trace/image.json)
 to check the [24 forwarding observations and eight rejection
 diagnostics](text.json) retained by the independent
-[release proof](../release/span_writer_result.py). This interpreter and
+[release proof](../release/span_writer_result.sh). This interpreter and
 [the other Text observer](../release/writer_trace/src/main.mkt) share no
 instruction semantics.

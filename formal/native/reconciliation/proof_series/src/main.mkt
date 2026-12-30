@@ -602,6 +602,84 @@ fn sources(stage: &[u8], plan: &[u8], root: &[u8], replacement: &[u8]) -> Option
     object(&fields)
 }
 
+// The archive passed to each extension is its predecessor. Follow the
+// local manifest backwards, then emit the route in compilation order.
+// Archive names are fixed components, never paths supplied by an image.
+fn extension(name: &[u8]) -> bool {
+    equal(&name,b"capture") || equal(&name,b"seed") || equal(&name,b"projection")
+        || equal(&name,b"boundary") || equal(&name,b"refill") || equal(&name,b"push")
+        || equal(&name,b"bridge") || equal(&name,b"lifetime")
+}
+
+fn route(stage: &[u8], plan: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut current = std::bytes::copy(&stage)?;
+    let mut path = std::bytes::copy(b".")?;
+    let mut rows: Vec<u8> = vec_new();
+    for i in 0usize..8usize {
+        if !extension(&current) { return None; }
+        let row = join(&current,b" ",&path)?;
+        rows = join(&row,b"\n",&rows)?;
+        let parent = string(&plan,field(&plan,field(&plan,0,&current),b"parent"))?;
+        if equal(&current,b"capture") {
+            if !equal(&parent,b"stack") { return None; }
+            return Some(rows);
+        }
+        let earlier = string(&plan,field(&plan,field(&plan,0,&parent),b"parent"))?;
+        if !extension(&earlier) && !equal(&earlier,b"stack") { return None; }
+        path = if equal(&earlier,b"seed") { join(&path,b"/",b"seeded")? }
+            else { join(&path,b"/",&earlier)? };
+        current = parent;
+    }
+    None
+}
+
+// Extract only the fields read by this stage's template. Preserve all
+// machine observations for the report, including unsigned 64-bit values.
+fn replacement(stage: &[u8], root: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let name = generated(&stage)?;
+    if name.len() == 0 { return Some(name); }
+    let template = local_file_bytes(&root,&name,b"lean.in")?;
+    if equal(&stage,b"capture") { return capture(&data,&template); }
+    if equal(&stage,b"seed") { return seed(&data,&template); }
+    let mut words: Vec<u8> = vec_new();
+    if equal(&stage,b"boundary") {
+        let start = item(&data,0,0);
+        add_value(&mut words,b"CALLER",&data,field(&data,start,b"caller"))?;
+        add_value(&mut words,b"KERNEL",&data,field(&data,start,b"kernel"))?;
+        add_value(&mut words,b"ADAPTER",&data,field(&data,start,b"adapter"))?;
+    } else if equal(&stage,b"refill") {
+        add_value(&mut words,b"SETUP",&data,field(&data,0,b"setup"))?;
+        add_value(&mut words,b"BODY",&data,field(&data,0,b"body"))?;
+        add_value(&mut words,b"TABLE",&data,field(&data,0,b"table"))?;
+    } else {
+        add_value(&mut words,b"WORDS",&data,field(&data,0,b"words"))?;
+    }
+    let inputs = object(&words)?;
+    render(&inputs,template)
+}
+
+fn project(stage: &[u8], plan: &[u8], root: &[u8], observed: &[u8], path: &[u8])
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    if !extension(&stage) { return None; }
+    let data = std::json_order::sorted_ascii(&observed)?;
+    let pos = if equal(&stage,b"boundary") {
+        let pair = std::json_value::array_offsets(&data,0)?;
+        if pair.len() != 2 { return None; }
+        item(&data,0,1)
+    } else { 0usize };
+    if equal(&stage,b"projection") {
+        if !equal(&data,b"null") { return None; }
+    } else {
+        let fields = member_offsets(&data,pos)?;
+        if fields.len() == 0 { return None; }
+    }
+    let machine = std::json_value::encoded(&data,pos)?;
+    let image = replacement(&stage,&root,&data)?;
+    let graph = sources(&stage,&plan,&root,&image)?;
+    match std::fs::write_new(&path,&machine) { Ok(_) => Some(graph), Err(_) => None, }
+}
+
 fn observed_module(name: &[u8], plan: &[u8], row: usize, root: &[u8]) -> Option<Vec<u8>>
     uses alloc,fs
 {
@@ -739,6 +817,13 @@ fn run(mode: &[u8], stage: &[u8]) -> Option<Vec<u8>>
         return controls::diagnostic(&stage,&stdout,&stderr,start,last,status);
     }
     let plan = json_input(3)?;
+    if equal(&mode,b"route") { return route(&stage,&plan); }
+    if equal(&mode,b"project") {
+        let root = path_argument(4)?;
+        let data = json_input(5)?;
+        let machine = path_argument(6)?;
+        return project(&stage,&plan,&root,&data,&machine);
+    }
     if equal(&mode,b"derive") { return derive(&stage,&plan); }
     if equal(&mode,b"sources") {
         let local = path_argument(4)?;
@@ -752,6 +837,15 @@ fn run(mode: &[u8], stage: &[u8]) -> Option<Vec<u8>>
         let entry = observed_module(&name,&plan,field(&plan,table,&name),&root)?;
         let data = object(&entry)?;
         return dependencies(&data,0);
+    }
+    if equal(&mode,b"inspect") {
+        let archive = path_argument(4)?;
+        let root = path_argument(5)?;
+        let src = json_input(6)?;
+        let machine = json_input(7)?;
+        let prior = std::file_manifest::tree(&archive,65536,48,1073741824)?;
+        let files = std::file_manifest::tree(&root,65536,48,1073741824)?;
+        return collect(&stage,&plan,&src,&prior,&files,&root,&machine);
     }
     if equal(&mode,b"collect") {
         let src = json_input(4)?;

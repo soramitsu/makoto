@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 import carry
 import mixes
-import source
+import verify
 
 HERE = Path(__file__).resolve().parent
 
@@ -59,15 +59,15 @@ def from_checkout(checkout, out):
         base = Path(tmp)
         (base / "src").mkdir()
         files = []
-        for name, role in source.SOURCES.items():
+        for name, role in verify.SOURCES.items():
             data = (checkout / name).read_bytes()
             if role == "manifest":
                 for old, new in [(b'makoto = "0.1.0"', b'makoto = "0.2.0"'),
                                  (b'proof_profile = "makoto-linear/3"', b'proof_profile = "makoto-linear/4"')]:
                     data = data.replace(old, new)
-            files.append({"path": name, "role": role, "digest": source.digest("source", data)})
+            files.append({"path": name, "role": role, "digest": verify.identifier("source", data)})
             (base / name).write_bytes(data)
-        source.expect("original package", source.digest("source-tree", source.canonical(files)), source.TREE)
+        verify.expect("original package", verify.identifier("source-tree", verify.canonical(files)), verify.TREE)
         for name, digest in mixes.SOURCES.items():
             if name.endswith(".rs"):
                 data = (checkout / "selfcheck" / name).read_bytes()

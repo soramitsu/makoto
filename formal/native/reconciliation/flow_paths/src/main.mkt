@@ -1,0 +1,465 @@
+// Reconstruct the original decoder-return closure in breadth-first call
+// order. Calls carry symbol ordinals until both endpoints have been checked.
+mod binary;
+use binary::Block;
+use binary::Proc;
+use std::big_bits::load_be;
+use std::bigint::to_decimal;
+use std::byte_fields::digit_run;
+use std::byte_fields::line;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::starts_with;
+use std::file_args::read_argument;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+use std::utf8::scalars;
+
+struct Graph {
+    symbols: Pool,
+    rows: Vec<Proc>,
+}
+
+struct Counts {
+    calls: usize,
+    resets: usize,
+    uses_cell: usize,
+    executes: usize,
+    blocks: usize,
+    ops: usize,
+}
+
+struct Walk {
+    live: Pool,
+    external: Pool,
+    totals: Counts,
+    index: Writer,
+}
+
+struct Batch {
+    start: usize,
+    chars: usize,
+    body: Writer,
+    count: usize,
+    imports: Writer,
+    roots: Writer,
+    helpers: Writer,
+    files: Writer,
+}
+
+fn unique(p: &mut Pool, key: &[u8]) -> Option<()> uses alloc {
+    let n = size(&p);
+    let i = intern(&mut p, &key)?;
+    if i != n { return None; }
+    Some(())
+}
+
+// LLVM definitions and external references use [a-zA-Z0-9_.]+.
+// Check before copying a symbol into a quoted Lean or JSON string.
+fn symbols(raw: &[u8]) -> Option<Pool> uses alloc {
+    let mut table = pool();
+    let mut at = 0usize;
+    while at < raw.len()
+        decreases raw.len() - at
+    {
+        let span = line(&raw, at)?;
+        if span.end <= at || span.end > raw.len() || span.next <= at { return None; }
+        for i in at..span.end {
+            if i >= raw.len() { return None; }
+            let c = raw[i];
+            if c != 46 && c != 95 && !(48 <= c && c <= 57) &&
+               !(65 <= c && c <= 90) && !(97 <= c && c <= 122) { return None; }
+        }
+        unique(&mut table, &raw[at..span.end])?;
+        at = span.next;
+    }
+    Some(table)
+}
+
+fn page(entries: &mut Pool, row: &[u8]) -> Option<()> uses alloc {
+    if !starts_with(&row, b"def names") { return Some(()); }
+    let pos = match digit_run(&row,9,10) { Some(span) => span.end, None => { return Some(()); }, };
+    if pos > row.len() || !starts_with(&row[pos..row.len()], b" : List String := ") {
+        return Some(());
+    }
+    if row.len() - pos < 18 { return None; }
+    let text = compact(&row[pos + 18..row.len()])?;
+    let offsets = array_offsets(&text,0)?;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let name = string(&text,offsets[i])?;
+        unique(&mut entries, &name)?;
+    }
+    Some(())
+}
+
+fn roots(exits: &[u8]) -> Option<Pool> uses alloc {
+    let mut entries = pool();
+    let mut at = 0usize;
+    while at < exits.len()
+        decreases exits.len() - at
+    {
+        let span = line(&exits, at)?;
+        if span.end < at || span.end > exits.len() || span.next <= at { return None; }
+        page(&mut entries, &exits[at..span.end])?;
+        at = span.next;
+    }
+    if size(&entries) != 872 { return None; }
+    Some(entries)
+}
+
+fn bool_text(out: &mut Writer, value: u8) uses alloc {
+    if value == 0 { put(&mut out, b"false"); }
+    else { put(&mut out, b"true"); }
+}
+
+fn procedure(out: &mut Writer, row: &Proc) uses alloc {
+    put(&mut out, b"\xe2\x9f\xa8");
+    number(&mut out, row.rank as u64);
+    put(&mut out, b",");
+    number(&mut out, row.cells as u64);
+    put(&mut out, b",");
+    bool_text(&mut out, row.risk);
+    put(&mut out, b",");
+    bool_text(&mut out, row.cleanup);
+    put(&mut out, b",");
+    bool_text(&mut out, row.decoder);
+    put(&mut out, b"\xe2\x9f\xa9");
+}
+
+fn operation(out: &mut Writer, graph: &Graph, walk: &mut Walk, op: u32)
+    -> Option<()> uses alloc
+{
+    if walk.totals.ops >= 41146 { return None; }
+    walk.totals.ops += 1;
+    if op == 0 { put(&mut out, b".work"); }
+    else if op == 1 { put(&mut out, b".raise"); }
+    else if op == 2 { put(&mut out, b".catchFlag"); }
+    else if op >= 131072 {
+        if walk.totals.resets >= 41146 { return None; }
+        walk.totals.resets += 1;
+        put(&mut out, b".reset ");
+        number(&mut out, (op - 131072) as u64);
+    } else if op >= 65536 {
+        if walk.totals.uses_cell >= 41146 { return None; }
+        walk.totals.uses_cell += 1;
+        put(&mut out, b".use ");
+        number(&mut out, (op - 65536) as u64);
+    } else {
+        if op < 4 || walk.totals.calls >= 41146 { return None; }
+        walk.totals.calls += 1;
+        let i = (op - 4) as usize;
+        if i >= graph.rows.len() { return None; }
+        let callee = entry(&graph.symbols, i)?;
+        if graph.rows[i].rank == 0 {
+            let leaf = intern(&mut walk.external, &callee)?;
+            if leaf >= 89 { return None; }
+        } else {
+            let target = intern(&mut walk.live, &callee)?;
+            if target >= 937 { return None; }
+        }
+        put(&mut out, b".call ");
+        procedure(&mut out, &graph.rows[i]);
+    }
+    Some(())
+}
+
+fn destination(out: &mut Writer, raw: &[u8], b: &Block) -> Option<()> uses alloc {
+    if b.edges > b.ops || b.ops > raw.len() { return None; }
+    if b.kind <= 1 {
+        if b.edges != b.ops { return None; }
+        if b.kind == 0 { put(&mut out, b".ret"); }
+        else { put(&mut out, b".trap"); }
+    } else if b.kind == 2 {
+        if b.ops - b.edges != 8 { return None; }
+        put(&mut out, b".test ");
+        number(&mut out, load32(&raw,b.edges) as u64);
+        put(&mut out, b" ");
+        number(&mut out, load32(&raw,b.edges + 4) as u64);
+    } else {
+        if b.kind != 3 { return None; }
+        put(&mut out, b".jump [");
+        let mut at = b.edges;
+        while at < b.ops
+            decreases b.ops - at
+        {
+            if b.ops - at < 4 { return None; }
+            if at > b.edges { put(&mut out,b","); }
+            number(&mut out, load32(&raw,at) as u64);
+            at += 4;
+        }
+        put(&mut out, b"]");
+    }
+    Some(())
+}
+
+fn emit(out: &mut Writer, graph: &Graph, walk: &mut Walk, raw: &[u8], b: &Block)
+    -> Option<()> uses alloc
+{
+    if b.mask > b.edges || b.edges > b.ops || b.ops > b.end || b.end > raw.len() {
+        return None;
+    }
+    put(&mut out, b"\xe2\x9f\xa8");
+    number(&mut out, b.distance as u64);
+    put(&mut out, b",");
+    // Scratch indices fit in 16 bits. A valid demand mask can still be
+    // much wider than a machine word.
+    if b.edges - b.mask > 8192 { return None; }
+    let mask = load_be(&raw[b.mask..b.edges]);
+    let digits = match to_decimal(mask) { Ok(value) => value, Err(_) => { return None; }, };
+    put(&mut out, &digits);
+    put(&mut out, b",[");
+    let mut at = b.ops;
+    while at < b.end
+        decreases b.end - at
+    {
+        if b.end - at < 4 { return None; }
+        if at > b.ops { put(&mut out, b","); }
+        operation(&mut out, &graph, &mut walk, load32(&raw, at))?;
+        at += 4;
+    }
+    put(&mut out, b"],");
+    destination(&mut out, &raw, &b)?;
+    put(&mut out, b"\xe2\x9f\xa9");
+    Some(())
+}
+
+fn row(graph: &Graph, walk: &mut Walk, raw: &[u8], name: &[u8], i: usize, id: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    if id >= graph.rows.len() { return None; }
+    let n = graph.rows[id].blocks;
+    let start = graph.rows[id].start;
+    let end = graph.rows[id].end;
+    if n == 0 || start > end || end > raw.len() || end - start < 4 { return None; }
+    if graph.rows[id].risk != 0 || graph.rows[id].decoder != 1 ||
+       (i < 872 && graph.rows[id].cleanup != 0) { return None; }
+    if walk.totals.blocks > 13067 || n > 13067 - walk.totals.blocks { return None; }
+    walk.totals.blocks += n;
+    if i < 872 && starts_with(&name, b"zexecute_") {
+        if walk.totals.executes >= 872 { return None; }
+        walk.totals.executes += 1;
+    }
+    let mut out = writer();
+    put(&mut out, b"def p");
+    number(&mut out, i as u64);
+    put(&mut out, b" : Proc := ");
+    procedure(&mut out, &graph.rows[id]);
+    put(&mut out, b"\ndef b");
+    number(&mut out, i as u64);
+    put(&mut out, b" : Array Block := #[\n");
+    let mut at = start + 4;
+    for j in 0usize..n {
+        if j > 0 { put(&mut out, b",\n"); }
+        let b = binary::block(&raw, at)?;
+        emit(&mut out, &graph, &mut walk, &raw, &b)?;
+        at = b.end;
+    }
+    if at != end { return None; }
+    put(&mut out, b"]\ndef row");
+    number(&mut out, i as u64);
+    put(&mut out, b" : Entry := \xe2\x9f\xa8\"");
+    put(&mut out, &name);
+    put(&mut out, b"\",");
+    number(&mut out, id as u64);
+    put(&mut out, b",p");
+    number(&mut out, i as u64);
+    put(&mut out, b",b");
+    number(&mut out, i as u64);
+    if n > 500 { put(&mut out, b",flatValid (by decide +kernel)"); }
+    else { put(&mut out, b",by decide +kernel"); }
+    put(&mut out, b"\xe2\x9f\xa9\n");
+    finish(out)
+}
+
+fn inventory(out: &mut Writer, raw: &[u8], p: &Proc, key: &[u8], id: usize, ops: usize)
+    -> Option<()> uses alloc
+{
+    if p.start >= p.end || p.end > raw.len() { return None; }
+    let digest = hex(&raw[p.start..p.end]);
+    put(&mut out, b"{\"symbol\":\"");
+    put(&mut out, &key);
+    put(&mut out, b"\",\"ordinal\":");
+    number(&mut out, id as u64);
+    put(&mut out, b",\"proc\":[");
+    number(&mut out, p.rank as u64);
+    put(&mut out, b",");
+    number(&mut out, p.cells as u64);
+    put(&mut out, b",");
+    number(&mut out, p.risk as u64);
+    put(&mut out, b",");
+    number(&mut out, p.cleanup as u64);
+    put(&mut out, b",");
+    number(&mut out, p.decoder as u64);
+    put(&mut out, b"],\"offset\":");
+    number(&mut out, p.start as u64);
+    put(&mut out, b",\"size\":");
+    number(&mut out, (p.end - p.start) as u64);
+    put(&mut out, b",\"digest\":\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\",\"blocks\":");
+    number(&mut out, p.blocks as u64);
+    put(&mut out, b",\"ops\":");
+    number(&mut out, ops as u64);
+    put(&mut out, b"}");
+    Some(())
+}
+
+fn push(batch: &mut Batch, text: &[u8], i: usize, template: &[u8]) -> Option<()> uses alloc {
+    if batch.start > i || i >= 937 || batch.count > i || batch.chars > 36000 { return None; }
+    // The original module split counts Unicode scalar values on four
+    // lines per row, excluding their separators but including newlines
+    // between consecutive blocks in the third line.
+    let chars = scalars(&text)?;
+    if chars.len() < 4 || chars.len() > 64*1024*1024 { return None; }
+    batch.chars += chars.len() - 4;
+    put(&mut batch.body, &text);
+    if i != 871 && i != 936 && batch.chars <= 36000 && i - batch.start < 63 {
+        return Some(());
+    }
+    let mut label = writer();
+    put(&mut label, b"batch");
+    number(&mut label, batch.count as u64);
+    let name = finish(label)?;
+    put(&mut batch.body, b"def ");
+    put(&mut batch.body, &name);
+    put(&mut batch.body, b" : List Entry := [");
+    for j in batch.start..i+1 {
+        if j != batch.start { put(&mut batch.body, b","); }
+        put(&mut batch.body, b"row");
+        number(&mut batch.body, j as u64);
+    }
+    put(&mut batch.body, b"]\n#print axioms ");
+    put(&mut batch.body, &name);
+    let body = take(&mut batch.body)?;
+    let module = replace_unique(&template, b"@BODY@", &body)?;
+    let quoted = encode(&module)?;
+    put(&mut batch.files, b"\"SemanticsLinkRows");
+    number(&mut batch.files, batch.count as u64);
+    put(&mut batch.files, b"\":");
+    put(&mut batch.files, &quoted);
+    put(&mut batch.files, b",");
+    put(&mut batch.imports, b"import SemanticsLinkRows");
+    number(&mut batch.imports, batch.count as u64);
+    put(&mut batch.imports, b"\n");
+    if i < 872 {
+        if batch.start > 0 { put(&mut batch.roots, b","); }
+        put(&mut batch.roots, &name);
+    } else {
+        if batch.start > 872 { put(&mut batch.helpers, b","); }
+        put(&mut batch.helpers, &name);
+    }
+    if batch.count >= 937 { return None; }
+    batch.count += 1;
+    batch.start = i + 1;
+    batch.chars = 0;
+    Some(())
+}
+
+fn modules(batch: &mut Batch, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let imports = take(&mut batch.imports)?;
+    let initial = take(&mut batch.roots)?;
+    let rest = take(&mut batch.helpers)?;
+    let a = replace_unique(&template, b"@IMPORTS@", &imports)?;
+    let b = replace_unique(&a, b"@ROOTS@", &initial)?;
+    let text = replace_unique(&b, b"@HELPERS@", &rest)?;
+    let quoted = encode(&text)?;
+    put(&mut batch.files, b"\"SemanticsLinkRows\":");
+    put(&mut batch.files, &quoted);
+    take(&mut batch.files)
+}
+
+fn report(walk: &mut Walk, files: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let total = size(&walk.live);
+    if total != 937 || size(&walk.external) != 89 || walk.totals.blocks != 13067 ||
+       walk.totals.ops != 41146 { return None; }
+    let rows = take(&mut walk.index)?;
+    let mut out = writer();
+    put(&mut out, b"[{");
+    put(&mut out, &files);
+    put(&mut out, b"},{\"rows\":[");
+    put(&mut out, &rows);
+    put(&mut out, b"],\"external\":[");
+    let ids = ordered(&walk.external)?;
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let key = entry(&walk.external, ids[i])?;
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"\"");
+        put(&mut out, &key);
+        put(&mut out, b"\"");
+    }
+    put(&mut out, b"]},{\"roots\":872,\"executes\":");
+    number(&mut out, walk.totals.executes as u64);
+    put(&mut out, b",\"helpers\":");
+    number(&mut out, (total - 872) as u64);
+    put(&mut out, b",\"externals\":");
+    number(&mut out, size(&walk.external) as u64);
+    put(&mut out, b",\"blocks\":");
+    number(&mut out, walk.totals.blocks as u64);
+    put(&mut out, b",\"ops\":");
+    number(&mut out, walk.totals.ops as u64);
+    put(&mut out, b",\"resets\":");
+    number(&mut out, walk.totals.resets as u64);
+    put(&mut out, b",\"uses\":");
+    number(&mut out, walk.totals.uses_cell as u64);
+    put(&mut out, b",\"calls\":");
+    number(&mut out, walk.totals.calls as u64);
+    put(&mut out, b"}]\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let raw = read_argument(1, 32*1024*1024)?;
+    let names = read_argument(2, 8*1024*1024)?;
+    let data = read_argument(3, 8*1024*1024)?;
+    let exits = read_argument(4, 16*1024*1024)?;
+    let template = read_argument(5, 65536)?;
+    let join = read_argument(6, 65536)?;
+    let doc = compact(&data)?;
+    let graph = Graph { symbols:symbols(&names)?, rows:binary::index(&raw,&doc)? };
+    if size(&graph.symbols) != graph.rows.len() { return None; }
+    let mut walk = Walk { live:roots(&exits)?, external:pool(), index:writer(),
+        totals:Counts { calls:0,resets:0,uses_cell:0,executes:0,blocks:0,ops:0 } };
+    let mut batch = Batch { start:0, chars:0, body:writer(), count:0,
+        imports:writer(), roots:writer(), helpers:writer(), files:writer() };
+    // The first 872 entries come from ExitIndex, then each call to a new
+    // non-external symbol appends it to the worklist in encounter order.
+    for i in 0usize..937 {
+        let key = entry(&walk.live, i)?;
+        let id = locate(&graph.symbols, &key)?;
+        if id >= graph.rows.len() { return None; }
+        let before = walk.totals.ops;
+        let text = row(&graph, &mut walk, &raw, &key, i, id)?;
+        if before > walk.totals.ops { return None; }
+        let ops = walk.totals.ops - before;
+        if i > 0 { put(&mut walk.index, b","); }
+        inventory(&mut walk.index, &raw, &graph.rows[id], &key, id, ops)?;
+        push(&mut batch, &text, i, &template)?;
+    }
+    let files = modules(&mut batch, &join)?;
+    report(&mut walk, &files)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => { eprint_bytes(b"invalid return path projection\n"); 1 },
+    }
+}

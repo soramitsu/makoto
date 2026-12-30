@@ -30,17 +30,23 @@ value. No claim of equality for arbitrary choices follows.
 
 ## From source to values
 
-[The audit](execution_helpers.py) checks the pinned Sail input files,
+[The packet host](operand_proofs.py) checks the pinned Sail input files,
 the repaired C digest, the feature bank, dispatch slices, entry
 signatures, operand writers and runtime. It re-reads the source and
-C binding at each position. The emitted `positions.json` contains
+C binding at each position. The [Makoto rule reader](reply_rows/src/helper_rules.mkt)
+matches both recovered trees with the pinned row and checks the parameter
+carrier, selector slices, explicit choices and width guards. The
+[table writer](reply_rows/src/helper_tables.mkt) checks the partition,
+preserves the first use of each rule and wire, and constructs the
+[Lean module](reply_rows/HelperRows.lean.in). The emitted `positions.json` contains
 `[decoder, call, argument]` triples with both numbers zero-based.
 `rules.json` gives the corresponding Lean terms in the same order.
 `deterministic.json` and `choices.json` partition the triples. No
 classification is inferred from the decoder name alone.
 
-[The partial evaluator](execution_helpers_paths.py) reads 19 pairs of
-Sail and generated C definitions and seven more C definitions. It
+[The Makoto reader](helper_syntax/src/main.mkt) parses 19 pairs of Sail
+and generated C definitions and seven more C definitions. The
+[paired evaluator](reply_tables/README.md) in `immediates` mode
 follows C labels, temporary assignments and result pointers. It treats
 bitstrings as lists of bits, numbered from the low end. Immediate data
 bits can be copied or inverted. Control expressions that require an
@@ -96,7 +102,7 @@ flag and tag, clears the flag, and records zero in place of a missing
 value. The invalid architecture assertion is checked symbolically.
 The driver never treats its process terminating as a successful test.
 
-Trusted inputs include the Python readers and partial evaluator, the
+Trusted inputs include the host readers, the Makoto parser and evaluator, the
 Sail typecheck, correct dispatch and writer pairing, matching register
 observations at the read, a clear exception flag on entry, and live
 storage with the mathematical behavior of the pinned Sail runtime and
@@ -108,6 +114,13 @@ remain separate obligations.
 
 ## Reproduction
 
+Use Kamotsu from this checkout. From `formal/native/reconciliation`,
+run `sh helper_syntax/test.sh`, `sh reply_tables/test.sh`, `sh reply_rows/test.sh` and
+`sh operand_trials/test.sh` for the portable parser, table and observation
+checks. The reference to the earlier Python reader in the introductory
+comment of [ExecutionHelpers.lean](ExecutionHelpers.lean) is part of the
+archived proof bytes.
+
 From `formal/native/reconciliation`, set `packet` to the extracted Sail
 qualification, `arm` to the dispatch qualification's `arm64` directory
 and `root` to the retry qualification containing `execution-operands`,
@@ -118,10 +131,10 @@ digest is specific to the qualified Darwin arm64 toolchain.
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS execution_helpers.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-helpers --packet "$packet" --arm "$arm" \
     --root "$root" --out "$out" --lean-bin "$leanbin" \
     --object "$object" --gmp /opt/homebrew/opt/gmp
-python3.12 -OBS execution_helpers.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-helpers --packet "$packet" --arm "$arm" \
     --root "$root" --archive "$out"
 ```
 

@@ -4,6 +4,11 @@ Build Kamotsu from this checkout. The [offline test](test.sh) uses a small
 synthetic C model, 67 generated text inputs, and independent SHA-256
 digests. It accepts an optional path to an already built checker.
 
+`category LEFT RIGHT` compares two generated C fragments with the
+same classifier as the complete inventory. Its JSON output is one of
+`"identical"`, `"lexical"`, `"renumbered"` and `"other"`. The
+branch controls use this command to test captured names and literals.
+
 ```sh
 d=formal/native/reconciliation
 sh "$d/compiler_views/test.sh"

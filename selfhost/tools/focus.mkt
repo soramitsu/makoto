@@ -1,3 +1,4 @@
+use files::append_bytes;
 use observed::case_observations;
 use projection::case_rewrite;
 use projection::candidate_source;
@@ -2940,7 +2941,17 @@ fn leaf_refute(m: &[u64], state: &mut [u64; 65535], depth: usize) -> bool
     decreases depth
 {
     let outcome = class_settle(&m, &mut state);
-    if outcome == 2 { return true; }
+    if outcome == 2 {
+        // A merge can detect contradictory constants immediately.
+        // A traversal using the representatives from the start of
+        // the pass can require one more sweep to see the collision.
+        // Charge only the leaves reached by this traversal.
+        if state[14] == 1 {
+            if state[1] < state[0] { return false; }
+            state[1] -= state[0];
+        }
+        return true;
+    }
     if outcome != 1 || depth == 0 || state[0] > 4096 { return false; }
     let gate = state[3] as usize;
     let count = state[0] as usize;
@@ -2967,12 +2978,35 @@ fn leaf_refute(m: &[u64], state: &mut [u64; 65535], depth: usize) -> bool
     return leaf_refute(&m, &mut state, depth - 1);
 }
 
+// A sliced singleton needs a contradiction on the connected component
+// within the ordered selector's own limits. The counters belong to the
+// whole split tree, including both children of every Boolean gate.
+pub fn component_order(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &[u64]) -> bool {
+    if s.len() == 0 || g.len() != 1026 { return false; }
+    let mut state: [u64; 65535] = [0; 65535];
+    state[10] = 1;
+    state[11] = 1;
+    state[12] = 1;
+    if !class_start(&mut m, &mut ctx, &g, &mut state)
+        || !class_lists(&s, &m, &mut state)
+        || !split_literals(&s, &mut m, &mut ctx, &mut state) { return false; }
+    state[1] = 250000;
+    state[8] = 6000000;
+    state[14] = 1;
+    return leaf_refute(&m, &mut state, 8);
+}
+
 // kind 1 = bounds, 2 = congruence, 3 = ordered congruence, 4 =
 // arithmetic classes. The caller already checked the literal
 // contradiction for bounds. Only the last case takes a nonconstant
 // matrix. Consume one complete row of weights and return its delimiter.
 pub fn case_relation(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &[u64],
     kind: usize, cert: &[u8], pos: usize) -> usize {
+    return leaf_relation(false, &s, &mut m, &mut ctx, &g, kind, &cert, pos);
+}
+
+pub fn leaf_relation(limited: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535],
+    g: &[u64], kind: usize, cert: &[u8], pos: usize) -> usize {
     if kind < 1 || kind > 4 || pos >= cert.len() || cert.len() > 1048576 { return cert.len(); }
     let mut cells: [u64; 65535] = [0; 65535];
     let mut n: usize = 1;
@@ -2993,7 +3027,13 @@ pub fn case_relation(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: 
             // Congruence uses no order closure. The ordered selector
             // gets one shared cubic work allowance for all gate splits.
             state[8] = 0;
-            if kind == 3 { state[8] = 12000000; }
+            if limited {
+                // The two children share the original allowance. As in
+                // component_order, charge one final scan at each leaf.
+                state[1] = 250000;
+                state[14] = 1;
+                if kind == 3 { state[8] = 6000000; }
+            } else if kind == 3 { state[8] = 12000000; }
             if !leaf_refute(&m, &mut state, 8) { return cert.len(); }
         }
     }
@@ -3412,4 +3452,1432 @@ pub fn replay_pair_rows(s: &[u8], cert: &[u8], list: usize, start: usize) -> boo
     else if witness_text(&cert, list, b"[\"arithmetic_classes\",\"arithmetic_classes\"]") >= cert.len() { return false; }
     // Both modes check the complete ordered sequence from the beginning.
     return pair_rows(0, left, right, &s, &cert, start) || pair_rows(1, left, right, &s, &cert, start);
+}
+// A pattern walks one complete typed term in prefix order. A capital
+// binds a declared variable, and later occurrences require its exact
+// binder. The pattern language contains no skip or wildcard.
+fn product_op(token: u8) -> u64 {
+    if token == 108 { return 8; } // len
+    if token == 64 { return 9; } // get
+    if token == 43 { return 10; }
+    if token == 45 { return 11; }
+    if token == 100 { return 13; } // decide
+    if token == 61 { return 16; }
+    if token == 33 { return 17; }
+    if token == 60 { return 18; }
+    if token == 126 { return 19; } // at most
+    if token == 38 { return 22; }
+    if token == 124 { return 23; }
+    if token == 62 { return 24; } // implies
+    if token == 42 { return 29; }
+    if token == 47 { return 45; } // Euclidean division
+    return 0;
+}
+
+fn product_literal(token: u8, op: u64, value: u64, sign: u64) -> bool {
+    if token == 116 { return op == 4; }
+    if token == 102 { return op == 3; }
+    if op != 1 || sign != 0 { return false; }
+    if token == 48 { return value == 0; }
+    if token == 49 { return value == 1; }
+    if token == 119 { return value == 29; }
+    if token == 99 { return value == 9223372036854775808u64; }
+    if token == 109 { return value == 18446744073709551615u64; }
+    return false;
+}
+
+fn term_shape(a: &[u64], root: usize, pattern: &[u8], vars: &mut [u64; 26]) -> bool {
+    if a.len() != 65535 || pattern.len() > 40 { return false; }
+    let mut stack: [u64; 40] = [0; 40];
+    stack[0] = root as u64;
+    let mut depth = 1usize;
+    let mut i = 0usize;
+    while i < pattern.len()
+        decreases pattern.len() - i
+    {
+        if depth == 0 || depth >= 40 { return false; }
+        depth -= 1;
+        let p = stack[depth] as usize;
+        if p < 6 || p > 65529 || p % 6 != 0 { return false; }
+        let token = pattern[i];
+        if token >= 65 && token <= 90 {
+            let slot = (token - 65) as usize;
+            if slot >= 26 || a[p] != 5 || p as u64 >= a[2] { return false; }
+            if vars[slot] != 0 && vars[slot] != p as u64 { return false; }
+            vars[slot] = p as u64;
+        } else {
+            let op = product_op(token);
+            if op == 0 {
+                if !product_literal(token, a[p], a[p+1], a[p+2]) { return false; }
+            } else {
+                if op != a[p] || a[p+1] >= p as u64 { return false; }
+                if op != 8 && op != 13 {
+                    if a[p+2] >= p as u64 { return false; }
+                    stack[depth] = a[p+2];
+                    depth += 1;
+                }
+                if depth >= 40 { return false; }
+                stack[depth] = a[p+1];
+                depth += 1;
+            }
+        }
+        i += 1;
+    }
+    return depth == 0;
+}
+
+// Guarded product of an unsigned array element N and a difference
+// K = G - 2^63. Fixed-size syntax, arbitrary types of unrelated
+// premises. No use of printed binder names, certificate IDs or hashes.
+fn product_claim(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 65535 { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let claim = statement_tree(&s, &mut a);
+    if claim < 6 || claim > 65529 || a[3] != claim as u64 || claim % 6 != 0 { return false; }
+    let mut h: [u64; 64] = [0; 64];
+    let mut p = claim;
+    let mut n = 0usize;
+    while p >= 12 && n < 64
+        decreases p
+    {
+        p -= 6;
+        if p > 65529 { return false; }
+        if a[p+5] == 1 {
+            h[n] = p as u64;
+            n += 1;
+        }
+    }
+    if n != 64 { return false; }
+    let mut v: [u64; 26] = [0; 26];
+    if !term_shape(&a, claim, b"&~0*NK~*NKm", &mut v) { return false; }
+    if !term_shape(&a, h[63] as usize, b"=BA", &mut v)
+        || !term_shape(&a, h[62] as usize, b"&~0B~Bm", &mut v)
+        || !term_shape(&a, h[61] as usize, b"<BlD", &mut v)
+        || !term_shape(&a, h[60] as usize, b"=E@DB", &mut v)
+        || !term_shape(&a, h[59] as usize, b"&~0E~Em", &mut v)
+        || !term_shape(&a, h[58] as usize, b"=UE", &mut v)
+        || !term_shape(&a, h[57] as usize, b"&~0U~Um", &mut v) { return false; }
+    if !term_shape(&a, h[18] as usize, b"=I+U1", &mut v)
+        || !term_shape(&a, h[17] as usize, b"&~0I~Im", &mut v)
+        || !term_shape(&a, h[16] as usize, b"=JI", &mut v)
+        || !term_shape(&a, h[15] as usize, b"&~0J~Jm", &mut v)
+        || !term_shape(&a, h[14] as usize, b"<JlL", &mut v)
+        || !term_shape(&a, h[13] as usize, b"=N@LJ", &mut v)
+        || !term_shape(&a, h[12] as usize, b"&~0N~Nm", &mut v)
+        || !term_shape(&a, h[11] as usize, b"=K-Gc", &mut v)
+        || !term_shape(&a, h[10] as usize, b"&~0K~Km", &mut v) { return false; }
+    if !term_shape(&a, h[9] as usize, b"=Zd=K0", &mut v)
+        || !term_shape(&a, h[8] as usize, b"|=Zt=Zf", &mut v)
+        || !term_shape(&a, h[7] as usize, b">=Zt=Tt", &mut v)
+        || !term_shape(&a, h[6] as usize, b">=Zf=Q/mK", &mut v)
+        || !term_shape(&a, h[5] as usize, b">=Zf&~0Q~Qm", &mut v) { return false; }
+    return term_shape(&a, h[4] as usize, b">=Zf=Rd~NQ", &mut v)
+        && term_shape(&a, h[3] as usize, b">=Zf=SR", &mut v)
+        && term_shape(&a, h[2] as usize, b">=Zt=FT", &mut v)
+        && term_shape(&a, h[1] as usize, b">=Zf=FS", &mut v)
+        && term_shape(&a, h[0] as usize, b"=Ft", &mut v);
+}
+
+// A packed matrix has a stride of 48 and at most 224 rows. Slot zero
+// is the number of rows. The remaining header stores its width.
+// Small signed coefficients use two's complement. The only value not
+// representable this way is -2^120, which has a separate reserved tag
+// and never enters a multiplication.
+fn lift_neg(x: u64) -> u64 {
+    if x == 0 { return 0; }
+    return 18446744073709551615u64 - (x - 1);
+}
+
+fn lift_sum(x: u64, y: u64) -> u64 {
+    let free = 18446744073709551615u64 - x;
+    if y > free { return (y - free) - 1; }
+    return x + y;
+}
+
+fn lift_multiply(x: u64, y: u64) -> u64 {
+    let a = magnitude(x);
+    let b = magnitude(y);
+    if a > 8 || b > 8 { return 9223372036854775808u64; }
+    let mut value = 0u64;
+    let mut count = b;
+    while count > 0
+        decreases count
+    {
+        value = lift_sum(value, x);
+        count -= 1;
+    }
+    if y > 9223372036854775807u64 { return lift_neg(value); }
+    return value;
+}
+
+fn magnitude(x: u64) -> u64 {
+    if x > 9223372036854775807u64 { return lift_neg(x); }
+    return x;
+}
+
+fn common(x: u64, y: u64) -> u64 {
+    let mut a = x;
+    let mut b = y;
+    while b != 0
+        decreases b
+    {
+        let r = a % b;
+        if r >= b { return 0; }
+        a = b;
+        b = r;
+    }
+    return a;
+}
+
+// Divide the variable coefficients by their positive gcd. Floor the
+// constant even when it is negative. The variables are all integers.
+fn primitive(row: &mut [u64; 48]) -> bool {
+    let mut g = 0u64;
+    let mut i = 1usize;
+    while i < 48
+        decreases 48 - i
+    {
+        g = common(g, magnitude(row[i]));
+        if g == 1 { return true; }
+        i += 1;
+    }
+    if g == 0 { return false; }
+    i = 0;
+    while i < 48
+        decreases 48 - i
+    {
+        let x = row[i];
+        let n = magnitude(x);
+        if x > 9223372036854775807u64 {
+            let mut q = lift_neg(n / g);
+            if i == 0 && n % g != 0 { q = lift_sum(q, 18446744073709551615u64); }
+            row[i] = q;
+        } else { row[i] = n / g; }
+        i += 1;
+    }
+    return true;
+}
+
+fn record(matrix: &mut [u64; 10800], row: &[u64], distinct: bool) -> bool {
+    if matrix[0] >= 224 || row.len() != 48 { return false; }
+    let base = (matrix[0] as usize + 1) * 48;
+    if base > 10752 { return false; }
+    let mut offset = 48usize;
+    while distinct && offset < base
+        decreases base - offset
+    {
+        if offset > 10752 { return false; }
+        let mut p = 0usize;
+        while p < 48 && row[p] == matrix[offset+p]
+            decreases 48 - p
+        {
+            p += 1;
+        }
+        if p == 48 { return true; }
+        offset += 48;
+    }
+    let mut i = 0usize;
+    while i < 48
+        decreases 48 - i
+    {
+        matrix[base+i] = row[i];
+        i += 1;
+    }
+    if matrix[0] >= 224 { return false; }
+    matrix[0] += 1;
+    return true;
+}
+
+// Columns 1..22 in declaration order after product abstraction.
+// N,G,C,N*G,N*C, A,B,len D,U,len L, read, Q, q, R,S,F,T,
+// M^2,q*G,q*C,C^2, choice. C=2^63, M=2*C-1, q=M div K.
+// The last column is the integer indicator of N <= Q. Q is a
+// guarded local, distinct from q until its premise fires.
+fn signed_term(row: &mut [u64; 48], code: usize, sign: u64) -> bool {
+    if code == 0 { return true; }
+    if code <= 22 {
+        row[code] = lift_sum(row[code], sign);
+    } else if code == 23 {
+        row[0] = lift_sum(row[0], sign);
+    } else if code == 24 {
+        row[0] = lift_sum(row[0], lift_neg(sign));
+        row[3] = lift_sum(row[3], lift_multiply(2u64, sign));
+    } else if code == 25 {
+        row[0] = lift_sum(row[0], sign);
+        row[9] = lift_sum(row[9], sign);
+    } else if code == 26 {
+        row[2] = lift_sum(row[2], sign);
+        row[3] = lift_sum(row[3], lift_neg(sign));
+    } else if code == 27 {
+        row[4] = lift_sum(row[4], sign);
+        row[5] = lift_sum(row[5], lift_neg(sign));
+    } else if code == 28 {
+        // M - q*(G-C)
+        row[0] = lift_sum(row[0], lift_neg(sign));
+        row[3] = lift_sum(row[3], lift_multiply(2u64, sign));
+        row[19] = lift_sum(row[19], lift_neg(sign));
+        row[20] = lift_sum(row[20], sign);
+    } else if code == 29 {
+        // A coarse lower bound on M^2. Here 2^32*C + 2^120 < 2^121.
+        if sign != 18446744073709551615u64 || row[0] != 0 { return false; }
+        row[0] = 9223372036854775808u64;
+        row[3] = lift_sum(row[3], lift_neg(4294967296u64));
+    } else if code == 30 {
+        // M^2 = 4*C^2 - 4*C + 1.
+        row[0] = lift_sum(row[0], sign);
+        row[3] = lift_sum(row[3], lift_neg(lift_multiply(4u64, sign)));
+        row[21] = lift_sum(row[21], lift_multiply(4u64, sign));
+    } else { return false; }
+    return true;
+}
+
+fn compare_terms(m: &mut [u64; 10800], x: usize, y: usize, strict: bool) -> bool {
+    let mut row: [u64; 48] = [0; 48];
+    if strict { row[0] = 18446744073709551615u64; }
+    if !signed_term(&mut row, y, 1) || !signed_term(&mut row, x, 18446744073709551615u64) { return false; }
+    return record(&mut m, &row, false);
+}
+
+fn at_most(m: &mut [u64; 10800], x: usize, y: usize) -> bool {
+    return compare_terms(&mut m, x, y, false);
+}
+
+fn equal(m: &mut [u64; 10800], x: usize, y: usize) -> bool {
+    return at_most(&mut m, x, y) && at_most(&mut m, y, x);
+}
+
+// The false lower bound N*K < 0 is impossible by both unsigned
+// domains. The remaining counterexample is M < N*K. Record the
+// original inequalities, projections and quotient facts in lowering
+// order. None of the multipliers is inspected in this pass.
+fn initial_rows(m: &mut [u64; 10800]) -> bool {
+    if !compare_terms(&mut m, 24, 27, true) { return false; }
+    if !at_most(&mut m, 6, 24) || !at_most(&mut m, 7, 24)
+        || !compare_terms(&mut m, 7, 8, true) { return false; }
+    if !at_most(&mut m, 0, 9) || !at_most(&mut m, 9, 24)
+        || !at_most(&mut m, 0, 25) || !at_most(&mut m, 25, 24)
+        || !compare_terms(&mut m, 25, 10, true) { return false; }
+    if !equal(&mut m, 11, 1) || !at_most(&mut m, 0, 1) || !at_most(&mut m, 1, 24)
+        || !at_most(&mut m, 0, 26) || !at_most(&mut m, 26, 24) { return false; }
+    if !equal(&mut m, 16, 23) || !at_most(&mut m, 0, 27) || !at_most(&mut m, 27, 18) { return false; }
+    return at_most(&mut m, 29, 18) && equal(&mut m, 18, 30)
+        && at_most(&mut m, 0, 8) && at_most(&mut m, 0, 10);
+}
+
+// Split first on K = 0, then on the truth of the observed comparison.
+// For K=0 use Int.ediv M 0 = 0. For K>0, 0 <= M-q*K < K and
+// 0 <= q <= M. In that branch the premise F=true forces S=R=choice.
+fn guarded_rows(m: &mut [u64; 10800], zero: bool, yes: bool) -> bool {
+    if zero {
+        if !equal(&mut m, 16, 17) || !at_most(&mut m, 26, 0) || !equal(&mut m, 13, 0) { return false; }
+    } else {
+        if !compare_terms(&mut m, 28, 26, true) || !at_most(&mut m, 0, 28)
+            || !at_most(&mut m, 13, 24) || !at_most(&mut m, 0, 13) { return false; }
+        if !equal(&mut m, 16, 15) || !equal(&mut m, 15, 14) || !equal(&mut m, 14, 22) { return false; }
+        if !at_most(&mut m, 12, 24) || !at_most(&mut m, 0, 12)
+            || !equal(&mut m, 12, 13) || !compare_terms(&mut m, 0, 26, true) { return false; }
+    }
+    if yes { return equal(&mut m, 22, 23) && at_most(&mut m, 1, 12); }
+    return equal(&mut m, 22, 0) && compare_terms(&mut m, 12, 1, true);
+}
+
+
+// First 256 entries map the factors of each named monomial to its
+// column. The last 48 enumerate these pairs in declaration order.
+fn bind_pair(pairs: &mut [u64; 304], x: usize, y: usize, col: usize) -> bool {
+    if x == 0 || x > 15 || y == 0 || y > 15 || col == 0 || col >= 48 { return false; }
+    if pairs[16*x+y] != 0 || pairs[256+col] != 0 { return false; }
+    pairs[16*x+y] = col as u64;
+    pairs[16*y+x] = col as u64;
+    pairs[256+col] = (16*x+y) as u64;
+    return true;
+}
+
+// Solving the unit equations leaves G in place of C at K=0.
+// Its square is introduced by substituting into C*C. On K>0
+// Q=q instead. Complete the pair closure of the remaining factors.
+fn product_columns(pairs: &mut [u64; 304], zero: bool) -> usize {
+    if !bind_pair(&mut pairs, 1, 2, 4) || !bind_pair(&mut pairs, 1, 3, 5)
+        || !bind_pair(&mut pairs, 2, 13, 19) || !bind_pair(&mut pairs, 3, 13, 20)
+        || !bind_pair(&mut pairs, 3, 3, 21) { return 0; }
+    let mut used: [usize; 7] = [0; 7];
+    used[0] = 1;
+    used[1] = 2;
+    let mut count = 7usize;
+    let mut width = 23usize;
+    if zero {
+        if !bind_pair(&mut pairs, 2, 2, width) { return 0; }
+        width = 24;
+        used[2] = 6;
+        used[3] = 7;
+        used[4] = 9;
+        used[5] = 12;
+        count = 6;
+    } else {
+        used[2] = 3;
+        used[3] = 13;
+        used[4] = 6;
+        used[5] = 7;
+        used[6] = 9;
+    }
+    let mut i = 0usize;
+    while i < count
+        decreases count - i
+    {
+        if i >= 7 { return 0; }
+        let x = used[i];
+        let mut j = i;
+        while j < count
+            decreases count - j
+        {
+            if j >= 7 { return 0; }
+            let y = used[j];
+            if x >= 16 || y >= 16 { return 0; }
+            if pairs[16*x+y] == 0 {
+                if !bind_pair(&mut pairs, x, y, width) || width >= 48 { return 0; }
+                width += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return width;
+}
+
+fn column_eq(m: &mut [u64; 10800], x: usize, y: usize) -> bool {
+    if x == 0 || x >= 48 || y >= 48 { return false; }
+    let mut row: [u64; 48] = [0; 48];
+    row[x] = 1;
+    if y != 0 { row[y] = 18446744073709551615u64; }
+    if !record(&mut m, &row, true) { return false; }
+    row[x] = 18446744073709551615u64;
+    if y != 0 { row[y] = 1; }
+    return record(&mut m, &row, true);
+}
+
+// A diagonal column stands for x^2. A mixed column gives the two
+// additional inequalities x^2 +/- 2*x*y + y^2 >= 0.
+fn square(m: &mut [u64; 10800], pairs: &[u64], col: usize) -> bool {
+    if pairs.len() != 304 || col >= 48 { return false; }
+    let encoded = pairs[256+col] as usize;
+    if encoded == 0 || encoded >= 256 { return false; }
+    let x = encoded / 16;
+    let y = encoded % 16;
+    let mut row: [u64; 48] = [0; 48];
+    if x == y {
+        row[col] = 1;
+        return record(&mut m, &row, true);
+    }
+    let xx = pairs[17*x] as usize;
+    let yy = pairs[17*y] as usize;
+    if xx == 0 || yy == 0 { return true; }
+    if xx >= 48 || yy >= 48 { return false; }
+    row[xx] = 1;
+    row[yy] = 1;
+    row[col] = 2;
+    if !record(&mut m, &row, true) { return false; }
+    row[col] = 18446744073709551614u64;
+    return record(&mut m, &row, true);
+}
+
+fn squares(m: &mut [u64; 10800], pairs: &[u64], zero: bool, width: usize) -> bool {
+    if width >= 48 || pairs.len() != 304 { return false; }
+    // The squared constant itself is the first pair of proportional
+    // factors. Its primitive linear form is G for K=0 and C for K>0.
+    if zero {
+        if !column_eq(&mut m, 5, 4) || !column_eq(&mut m, 19, 0)
+            || !column_eq(&mut m, 20, 0) || !column_eq(&mut m, 21, 23)
+            || !square(&mut m, &pairs, 23) { return false; }
+    } else if !square(&mut m, &pairs, 21) { return false; }
+    let mut col = 1usize;
+    while col < width
+        decreases width - col
+    {
+        if pairs[256+col] != 0 && !square(&mut m, &pairs, col) { return false; }
+        col += 1;
+    }
+    return true;
+}
+
+// Project a row to a linear form over factors in the closure. A
+// surviving quadratic term cannot have a nonconstant multiplier here.
+// The same holds for every unpaired variable. Skip those rows instead
+// of dropping terms. The two Boolean chains reduce to constants.
+fn linear_factor(m: &[u64], offset: usize, zero: bool, row: &mut [u64; 16]) -> bool {
+    if m.len() != 10800 || offset > 10752 { return false; }
+    if m[offset+8] != 0 || m[offset+10] != 0 || m[offset+18] != 0
+        || m[offset+21] != 0 || m[offset+22] != 0 { return false; }
+    let mut i = 14usize;
+    while i <= 17
+        decreases 18 - i
+    {
+        if m[offset+i] != 0 { return false; }
+        i += 1;
+    }
+    if zero {
+        if lift_sum(m[offset+4], m[offset+5]) != 0 { return false; }
+        row[2] = lift_sum(m[offset+2], m[offset+3]);
+        row[12] = m[offset+12];
+    } else {
+        if m[offset+4] != 0 || m[offset+5] != 0 || m[offset+19] != 0 || m[offset+20] != 0 { return false; }
+        row[2] = m[offset+2];
+        row[3] = m[offset+3];
+        row[13] = lift_sum(m[offset+12], m[offset+13]);
+    }
+    row[0] = m[offset];
+    row[1] = lift_sum(m[offset+1], m[offset+11]);
+    row[6] = m[offset+6];
+    row[7] = m[offset+7];
+    row[9] = m[offset+9];
+    let mut variable = false;
+    i = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if magnitude(row[i]) > 8 { return false; }
+        if i != 0 && row[i] != 0 { variable = true; }
+        i += 1;
+    }
+    return variable;
+}
+
+// Every factor coefficient has magnitude <= 8. Even collecting all
+// 256 pair products in one column would use only 15 signed bits.
+fn pair_product(m: &mut [u64; 10800], pairs: &[u64], x: &[u64], y: &[u64]) -> bool {
+    if x.len() != 16 || y.len() != 16 || pairs.len() != 304 { return false; }
+    let mut row: [u64; 48] = [0; 48];
+    let mut i = 0usize;
+    while i < 16
+        decreases 16 - i
+    {
+        if x[i] != 0 {
+            let mut j = 0usize;
+            while j < 16
+                decreases 16 - j
+            {
+                if y[j] != 0 {
+                    if magnitude(x[i]) > 8 || magnitude(y[j]) > 8 { return false; }
+                    let mut col = pairs[16*i+j] as usize;
+                    if i == 0 { col = j; }
+                    else if j == 0 { col = i; }
+                    else if col == 0 { return false; }
+                    if col >= 48 { return false; }
+                    row[col] = lift_sum(row[col], lift_multiply(x[i], y[j]));
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    if !primitive(&mut row) { return false; }
+    return record(&mut m, &row, true);
+}
+
+fn product_grid(branch: usize, m: &mut [u64; 10800]) -> bool {
+    if branch >= 4 || m[0] != 0 { return false; }
+    let zero = branch < 2;
+    let mut pairs: [u64; 304] = [0; 304];
+    let width = product_columns(&mut pairs, zero);
+    if width == 0 || width > 48 { return false; }
+    m[1] = width as u64;
+    if !initial_rows(&mut m) || !guarded_rows(&mut m, zero, branch % 2 == 0) { return false; }
+    let count = m[0] as usize;
+    if count > 48 || !squares(&mut m, &pairs, zero, width) { return false; }
+    let mut j = 0usize;
+    while j < count
+        decreases count - j
+    {
+        let mut y: [u64; 16] = [0; 16];
+        if linear_factor(&m, (j+1)*48, zero, &mut y) {
+            let mut i = 0usize;
+            while i <= j
+                decreases j+1 - i
+            {
+                let mut x: [u64; 16] = [0; 16];
+                if linear_factor(&m, (i+1)*48, zero, &mut x) && !pair_product(&mut m, &pairs, &x, &y) { return false; }
+                i += 1;
+            }
+        }
+        j += 1;
+    }
+    return true;
+}
+
+
+// Encode every coefficient into the canonical sign and two unsigned
+// limbs accepted by the embedded arithmetic checker. Only the bound
+// on M^2 has the large negative constant. There is no signed narrowing.
+fn lift_cells(m: &[u64], cells: &mut [u64; 32256]) -> usize {
+    if m.len() != 10800 || m[0] == 0 || m[0] > 224 || m[1] == 0 || m[1] > 48 { return 0; }
+    let mut used = 0usize;
+    let mut i = 0usize;
+    while i < m[0] as usize
+        decreases m[0] as usize - i
+    {
+        if i >= 224 { return 0; }
+        let mut j = 0usize;
+        while j < m[1] as usize
+            decreases m[1] as usize - j
+        {
+            if j >= 48 || used > 32253 { return 0; }
+            let v = m[48*(i+1)+j];
+            if v == 9223372036854775808u64 {
+                if j != 0 || i != 19 { return 0; }
+                cells[used] = 1;
+                cells[used+1] = 0;
+                cells[used+2] = 72057594037927936u64;
+            } else {
+                cells[used] = v >> 63;
+                cells[used+1] = magnitude(v);
+                cells[used+2] = 0;
+            }
+            used += 3;
+            j += 1;
+        }
+        i += 1;
+    }
+    return used;
+}
+
+fn lifted_branch(cert: &[u8], start: usize, branch: usize) -> usize {
+    let mut m: [u64; 10800] = [0; 10800];
+    if !product_grid(branch, &mut m) { return 0; }
+    let mut cells: [u64; 32256] = [0; 32256];
+    let used = lift_cells(&m, &mut cells);
+    if used == 0 || used > 32256 || m[0] > 224 { return 0; }
+    let rows = m[0] as usize;
+    let mut weights: [u64; 224] = [0; 224];
+    let mut one: [u64; 1] = [0; 1];
+    let mut p = witness_text(&cert, start, b"[");
+    let mut r = 0usize;
+    while r < rows
+        decreases rows - r
+    {
+        if r >= 224 { return 0; }
+        if r != 0 { p = witness_text(&cert, p, b","); }
+        p = witness_unsigned(&cert, p, &mut one);
+        if p >= cert.len() || one[0] > 9223372036854775807u64 { return 0; }
+        weights[r] = one[0];
+        r += 1;
+    }
+    if p >= cert.len() || cert[p] != 93 || rows > 224 { return 0; }
+    if !contradiction(&cells[0..used], &weights[0..rows], m[1] as usize) { return 0; }
+    return p + 1;
+}
+
+// makoto-guarded-products/1. The caller checks the canonical prepared
+// profile and binding. Each branch is derived before reading its weights.
+pub fn guarded_products(s: &[u8], cert: &[u8], start: usize) -> bool {
+    if s.len() == 0 || s.len() > 65535 || start >= cert.len() || cert.len() > 1048576 { return false; }
+    if !product_claim(&s) { return false; }
+    let mut p = witness_text(&cert, start, b"[");
+    let mut branch = 0usize;
+    while branch < 4
+        decreases 4 - branch
+    {
+        if branch != 0 { p = witness_text(&cert, p, b","); }
+        p = lifted_branch(&cert, p, branch);
+        if p == 0 || p >= cert.len() { return false; }
+        branch += 1;
+    }
+    return p <= cert.len() && cert.len() - p == 2 && cert[p] == 93 && cert[p+1] == 125;
+}
+
+// makoto-control-products/1. For (U,V) satisfying an unsigned
+// multiplication guard. Matrix m starts with counts then up to 224
+// rows of stride 65. The branch solution s stores a polynomial for
+// each of 35 input columns, reduced linear rows at 1250, their count
+// at 6000, a monomial index at 6100, then factor pairs at 7600.
+fn edge_input(m: &mut [u64; 14625], data: &[u64], out: &[u64], branch: usize) -> bool {
+    if data.len() != 65535 || out.len() != 16512 || branch >= 128 { return false; }
+    let base = 129 * branch;
+    if out[base] < 17 || out[base] > 128 { return false; }
+    m[0] = out[base];
+    m[1] = 35;
+    let mut r = 0usize;
+    while r < out[base] as usize
+        decreases out[base] as usize - r
+    {
+        if r >= 128 || out[base+r+1] > 65430 { return false; }
+        let p = out[base+r+1] as usize;
+        if p > 65430 { return false; }
+        let mut j = 0usize;
+        while j < 35
+            decreases 35 - j
+        {
+            let k = p + 3*j;
+            let mut val = data[k+1];
+            if r == 14 {
+                // The sole large inequality is -2^120 - 2^32*M + T >= 0.
+                // T = M^2 by a separate equation. It cannot be a
+                // factor of a product representable in this basis.
+                if j == 0 {
+                    if data[k] != 1 || val != 0 || data[k+2] != 72057594037927936u64 { return false; }
+                    val = 9223372036854775808u64;
+                } else {
+                    if data[k+2] != 0 { return false; }
+                    if j == 4 {
+                        if data[k] != 1 || val != 4294967296u64 { return false; }
+                        val = lift_neg(val);
+                    } else if j == 28 {
+                        if data[k] != 0 || val != 1 { return false; }
+                    } else if val != 0 { return false; }
+                }
+            } else {
+                if data[k] > 1 || val > 64 || data[k+2] != 0 { return false; }
+                if data[k] == 1 { val = lift_neg(val); }
+            }
+            m[65*(r+1)+j] = val;
+            j += 1;
+        }
+        r += 1;
+    }
+    return true;
+}
+
+// Inputs below 2^16 in magnitude give an exact product and a sum
+// with up to 1225 such terms still fits in a signed word.
+fn edge_mul(x: u64, y: u64) -> u64 {
+    let a = magnitude(x);
+    let b = magnitude(y);
+    if a >= 65536 || b >= 65536 { return 9223372036854775808u64; }
+    let mut acc = 0u64;
+    let mut scale = b;
+    let mut term = a;
+    while scale != 0
+        decreases scale
+    {
+        if scale % 2 == 1 { acc = lift_sum(acc, term); }
+        term = lift_sum(term, term);
+        let next = scale / 2;
+        if next >= scale { return 9223372036854775808u64; }
+        scale = next;
+    }
+    if (x >> 63) != (y >> 63) { return lift_neg(acc); }
+    return acc;
+}
+
+fn edge_dot(s: &[u64], row: &[u64], dst: &mut [u64; 35]) -> bool {
+    if s.len() != 8192 || row.len() != 35 { return false; }
+    let mut i = 0usize;
+    while i < 35
+        decreases 35 - i
+    {
+        let a = row[i];
+        if magnitude(a) >= 65536 { return false; }
+        if a != 0 {
+            let mut j = 0usize;
+            while j < 35
+                decreases 35 - j
+            {
+                let b = s[35*i+j];
+                if magnitude(b) >= 65536 { return false; }
+                dst[j] = lift_sum(dst[j], edge_mul(a, b));
+                if magnitude(dst[j]) >= 65536 { return false; }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Search earlier original rows only. Opposite nonnegative forms
+// establish an equation. No multiplication of an inequality by a
+// possibly negative form is justified here.
+fn edge_equation(m: &[u64], p: usize) -> bool {
+    if m.len() != 14625 || p > 8320 { return false; }
+    let mut q = 65usize;
+    while q < p
+        decreases p - q
+    {
+        if q > 8320 { return false; }
+        let mut j = 0usize;
+        while j < 35 && m[p+j] == lift_neg(m[q+j])
+            decreases 35 - j
+        {
+            j += 1;
+        }
+        if j == 35 { return true; }
+        q += 65;
+    }
+    return false;
+}
+
+// Prefer the most recently named ordinary variable. Retain factors
+// of the original three products U*V, V*Q and M*M when possible.
+// This schema only needs to eliminate V/Q when either is zero.
+fn edge_pivot(row: &[u64]) -> usize {
+    if row.len() != 35 { return 0; }
+    let mut pick = 0usize;
+    let mut i = 1usize;
+    while i < 35
+        decreases 35 - i
+    {
+        if i != 1 && i != 2 && i != 3 && i != 4 && i != 25 && i != 29 && i != 30
+            && magnitude(row[i]) == 1 { pick = i; }
+        i += 1;
+    }
+    if pick != 0 { return pick; }
+    if magnitude(row[25]) == 1 && row[29] == 0 { return 25; }
+    if magnitude(row[2]) == 1 && row[3] == 0 && row[29] == 0 { return 2; }
+    return 0;
+}
+
+fn edge_eliminate(s: &mut [u64; 8192], eq: &[u64]) -> bool {
+    let mut row: [u64; 35] = [0; 35];
+    if !edge_dot(&s, &eq, &mut row) { return false; }
+    let pivot = edge_pivot(&row);
+    if pivot == 0 { return true; }
+    if pivot >= 35 || magnitude(row[pivot]) != 1 { return false; }
+    let sign = lift_neg(row[pivot]);
+    row[pivot] = 0;
+    let mut i = 0usize;
+    while i < 35
+        decreases 35 - i
+    {
+        let p = 35*i;
+        if pivot == 2 || pivot == 25 {
+            if row[i] != 0 { return false; }
+            if pivot == 2 { s[p+3] = 0; }
+            s[p+29] = 0;
+        }
+        let a = s[p+pivot];
+        if a != 0 {
+            if magnitude(a) >= 65536 { return false; }
+            let scale = edge_mul(a, sign);
+            s[p+pivot] = 0;
+            let mut j = 0usize;
+            while j < 35
+                decreases 35 - j
+            {
+                if magnitude(row[j]) >= 65536 || magnitude(s[p+j]) >= 65536 { return false; }
+                s[p+j] = lift_sum(s[p+j], edge_mul(scale, row[j]));
+                if magnitude(s[p+j]) >= 65536 { return false; }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Only reduced linear forms can contribute products. A nonconstant
+// quadratic times a nonconstant form has degree at least three.
+fn edge_linear(s: &mut [u64; 8192], eq: &[u64]) -> bool {
+    let mut row: [u64; 35] = [0; 35];
+    if !edge_dot(&s, &eq, &mut row) { return false; }
+    if row[3] != 0 || row[29] != 0 || row[30] != 0 { return true; }
+    let mut i = 1usize;
+    while i < 35 && row[i] == 0
+        decreases 35 - i
+    {
+        i += 1;
+    }
+    if i == 35 { return true; }
+    let total = s[6000] as usize;
+    if total >= 128 { return false; }
+    let end = 1250 + 35*total;
+    if end > 5730 { return false; }
+    let mut p = 1250usize;
+    while p < end
+        decreases end - p
+    {
+        if p > 5730 { return false; }
+        let mut k = 0usize;
+        while k < 35 && row[k] == s[p+k]
+            decreases 35 - k
+        {
+            k += 1;
+        }
+        if k == 35 { return true; }
+        p += 35;
+    }
+    i = 0;
+    while i < 35
+        decreases 35 - i
+    {
+        s[end+i] = row[i];
+        i += 1;
+    }
+    s[6000] = (total + 1) as u64;
+    return true;
+}
+
+fn edge_solution(m: &[u64], s: &mut [u64; 8192]) -> bool {
+    if m.len() != 14625 || m[0] > 128 { return false; }
+    let mut i = 0usize;
+    while i < 35
+        decreases 35 - i
+    {
+        s[36*i] = 1;
+        i += 1;
+    }
+    let mut p = 65usize;
+    let rows = m[0] as usize;
+    if rows > 128 { return false; }
+    let end = 65 * (1 + rows);
+    if end > 8385 { return false; }
+    while p < end
+        decreases end - p
+    {
+        if p > 8320 { return false; }
+        if p != 975 && edge_equation(&m, p) && !edge_eliminate(&mut s, &m[p..p+35]) { return false; }
+        p += 65;
+    }
+    if s[35*28+30] != 1 { return false; }
+    p = 65;
+    while p < end
+        decreases end - p
+    {
+        if p > 8320 { return false; }
+        if p != 975 && !edge_linear(&mut s, &m[p..p+35]) { return false; }
+        p += 65;
+    }
+    return true;
+}
+
+fn edge_basis(s: &mut [u64; 8192], col: usize, x: usize, y: usize) -> bool {
+    if x >= 35 || y >= 35 || col >= 65 { return false; }
+    s[6100+35*x+y] = col as u64;
+    s[6100+35*y+x] = col as u64;
+    s[7600+2*col] = x as u64;
+    s[7601+2*col] = y as u64;
+    return true;
+}
+
+fn edge_order(i: usize) -> usize {
+    if i == 0 { return 1; }
+    if i == 1 { return 2; }
+    if i == 2 { return 25; }
+    if i == 3 { return 4; }
+    if i >= 4 && i <= 23 { return i+1; }
+    if i >= 24 && i <= 26 { return i+2; }
+    if i >= 27 && i <= 30 { return i+4; }
+    return 0;
+}
+
+// Collect unsolved factors. Take one step through reduced linear
+// rows, keeping this larger set only when it has at most eight names.
+fn edge_columns(s: &mut [u64; 8192]) -> usize {
+    if !edge_basis(&mut s, 3, 1, 2) || !edge_basis(&mut s, 29, 2, 25)
+        || !edge_basis(&mut s, 30, 4, 4) || s[6000] > 128 { return 0; }
+    let mut used: [u64; 35] = [0; 35];
+    if s[36*3] == 1 { used[1] = 1; used[2] = 1; }
+    if s[36*29] == 1 { used[2] = 1; used[25] = 1; }
+    used[4] = 1;
+    let mut bounded: [u64; 35] = [0; 35];
+    let mut p = 1250usize;
+    let total = s[6000] as usize;
+    if total > 128 { return 0; }
+    let end = p + 35 * total;
+    while p < end
+        decreases end - p
+    {
+        if p > 5730 { return 0; }
+        let mut j = 1usize;
+        while j < 35 && (s[p+j] == 0 || used[j] == 0)
+            decreases 35 - j
+        {
+            j += 1;
+        }
+        if j < 35 {
+            j = 1;
+            while j < 35
+                decreases 35 - j
+            {
+                if s[p+j] != 0 { bounded[j] = 1; }
+                j += 1;
+            }
+        }
+        p += 35;
+    }
+    let mut i = 1usize;
+    let mut n = 0usize;
+    while i < 35
+        decreases 35 - i
+    {
+        if n >= 35 { return 0; }
+        if used[i] == 1 || bounded[i] == 1 { n += 1; }
+        i += 1;
+    }
+    let mut cols = 35usize;
+    i = 0;
+    while i < 31
+        decreases 31 - i
+    {
+        let x = edge_order(i);
+        if x == 0 || x >= 35 { return 0; }
+        if used[x] == 1 || (n <= 8 && bounded[x] == 1) {
+            let mut j = i;
+            while j < 31
+                decreases 31 - j
+            {
+                let y = edge_order(j);
+                if y == 0 || y >= 35 { return 0; }
+                if (used[y] == 1 || (n <= 8 && bounded[y] == 1)) && s[6100+35*x+y] == 0 && cols < 65 {
+                    if !edge_basis(&mut s, cols, x, y) { return 0; }
+                    cols += 1;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    return cols;
+}
+
+fn edge_record(m: &mut [u64; 14625], row: &mut [u64; 65]) -> bool {
+    if m[0] >= 224 || m[1] < 35 || m[1] > 65 { return false; }
+    let mut g = 0u64;
+    let mut i = 1usize;
+    while i < 65
+        decreases 65 - i
+    {
+        if i >= m[1] as usize && row[i] != 0 { return false; }
+        g = common(g, magnitude(row[i]));
+        i += 1;
+    }
+    if g == 0 { return true; }
+    i = 0;
+    while g > 1 && i < 65
+        decreases 65 - i
+    {
+        let x = row[i];
+        let n = magnitude(x);
+        if x > 9223372036854775807u64 {
+            let mut q = lift_neg(n / g);
+            if i == 0 && n % g != 0 { q = lift_sum(q, 18446744073709551615u64); }
+            row[i] = q;
+        } else { row[i] = n / g; }
+        i += 1;
+    }
+    let total = m[0] as usize;
+    if total >= 224 { return false; }
+    let end = 65 * (total + 1);
+    if end > 14560 { return false; }
+    let mut p = 65usize;
+    while p < end
+        decreases end - p
+    {
+        if p > 14560 { return false; }
+        let mut j = 0usize;
+        while j < 65 && m[p+j] == row[j]
+            decreases 65 - j
+        {
+            j += 1;
+        }
+        if j == 65 { return true; }
+        p += 65;
+    }
+    i = 0;
+    while i < 65
+        decreases 65 - i
+    {
+        m[end+i] = row[i];
+        i += 1;
+    }
+    m[0] = (total + 1) as u64;
+    return true;
+}
+
+fn edge_zero(m: &mut [u64; 14625], col: usize) -> bool {
+    if col != 3 && col != 29 { return false; }
+    let mut row: [u64; 65] = [0; 65];
+    row[col] = 1;
+    if !edge_record(&mut m, &mut row) { return false; }
+    row[col] = lift_neg(1);
+    return edge_record(&mut m, &mut row);
+}
+
+fn edge_square(m: &mut [u64; 14625], s: &[u64], col: usize) -> bool {
+    if col >= 65 || s.len() != 8192 { return false; }
+    let x = s[7600+2*col] as usize;
+    let y = s[7601+2*col] as usize;
+    if x == 0 || y == 0 || x >= 35 || y >= 35 { return false; }
+    let a = s[6100+36*x] as usize;
+    let b = s[6100+36*y] as usize;
+    if a == 0 || b == 0 { return true; }
+    if a >= 65 || b >= 65 { return false; }
+    let mut row: [u64; 65] = [0; 65];
+    row[a] = 1;
+    if x == y { return edge_record(&mut m, &mut row); }
+    row[b] = 1;
+    row[col] = 2;
+    if !edge_record(&mut m, &mut row) { return false; }
+    row[col] = lift_neg(2);
+    return edge_record(&mut m, &mut row);
+}
+
+fn edge_pair(m: &mut [u64; 14625], s: &[u64], a: usize, b: usize) -> bool {
+    if s.len() != 8192 || a > 5730 || b > 5730 { return false; }
+    let mut row: [u64; 65] = [0; 65];
+    let mut i = 0usize;
+    while i < 35
+        decreases 35 - i
+    {
+        let x = s[a+i];
+        if magnitude(x) >= 65536 { return false; }
+        if x != 0 {
+            let mut j = 0usize;
+            while j < 35
+                decreases 35 - j
+            {
+                let y = s[b+j];
+                if magnitude(y) >= 65536 { return false; }
+                if y != 0 {
+                    let mut k = i+j;
+                    if i != 0 && j != 0 {
+                        k = s[6100+35*i+j] as usize;
+                        if k == 0 { return true; }
+                    }
+                    if k >= 65 || magnitude(row[k]) > 1099511627776u64 { return false; }
+                    row[k] = lift_sum(row[k], edge_mul(x,y));
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    return edge_record(&mut m, &mut row);
+}
+
+fn edge_extend(m: &mut [u64; 14625]) -> bool {
+    let mut s: [u64; 8192] = [0; 8192];
+    if !edge_solution(&m, &mut s) || s[6000] >= 128 { return false; }
+    let cols = edge_columns(&mut s);
+    if cols < 35 || cols > 65 { return false; }
+    m[1] = cols as u64;
+    if s[36*3] == 0 && !edge_zero(&mut m, 3) { return false; }
+    if s[36*29] == 0 && !edge_zero(&mut m, 29) { return false; }
+    if !edge_square(&mut m, &s, 30) || !edge_square(&mut m, &s, 3) || !edge_square(&mut m, &s, 29) { return false; }
+    let mut c = 35usize;
+    while c < cols
+        decreases cols - c
+    {
+        if !edge_square(&mut m, &s, c) { return false; }
+        c += 1;
+    }
+    let mut j = 0usize;
+    while j < s[6000] as usize
+        decreases s[6000] as usize - j
+    {
+        if j >= 128 { return false; }
+        let mut i = 0usize;
+        while i <= j
+            decreases j + 1 - i
+        {
+            if !edge_pair(&mut m, &s, 1250+35*i, 1250+35*j) { return false; }
+            i += 1;
+        }
+        j += 1;
+    }
+    return true;
+}
+
+// A matched source counterexample has 0 <= U,V <= M = 2^64-1.
+// The final true phi forces its condition (otherwise it is false),
+// likewise for the preceding opcode test, so op = 29. On V != 0 the
+// remaining implications force U <= Q = M div V. These conditions
+// suffice independently of the shapes of all unused hypotheses.
+fn edge_claim(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 65535 { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let claim = statement_tree(&s, &mut a);
+    if claim < 6 || claim > 65529 || a[3] != claim as u64 || claim % 6 != 0 { return false; }
+    let mut v: [u64; 26] = [0; 26];
+    if !term_shape(&a, claim, b"&~0*UV~*UVm", &mut v) { return false; }
+    let mut h: [u64; 21] = [0; 21];
+    let mut p = claim;
+    let mut n = 21usize;
+    while p >= 12 && n != 0
+        decreases p
+    {
+        p -= 6;
+        if p > 65529 { return false; }
+        if a[p+5] == 1 {
+            n -= 1;
+            if n >= 21 { return false; }
+            h[n] = p as u64;
+        }
+    }
+    if n != 0 { return false; }
+    if !term_shape(&a, h[0] as usize, b"=Ad=Ow", &mut v)
+        || !term_shape(&a, h[1] as usize, b"|=At=Af", &mut v)
+        || !term_shape(&a, h[2] as usize, b">=At=BL", &mut v)
+        || !term_shape(&a, h[3] as usize, b">=Af=Cf", &mut v)
+        || !term_shape(&a, h[4] as usize, b">=At=DB", &mut v)
+        || !term_shape(&a, h[5] as usize, b">=Af=DC", &mut v)
+        || !term_shape(&a, h[6] as usize, b"|=Dt=Df", &mut v) { return false; }
+    if !term_shape(&a, h[7] as usize, b">=Dt=Zd=V0", &mut v)
+        || !term_shape(&a, h[8] as usize, b">=Dt|=Zt=Zf", &mut v)
+        || !term_shape(&a, h[9] as usize, b">=Dt>=Zt=Tt", &mut v)
+        || !term_shape(&a, h[10] as usize, b">=Dt>=Zf=Q/mV", &mut v)
+        || !term_shape(&a, h[11] as usize, b">=Dt>=Zf&~0Q~Qm", &mut v)
+        || !term_shape(&a, h[12] as usize, b">=Dt>=Zf=Rd~UQ", &mut v)
+        || !term_shape(&a, h[13] as usize, b">=Dt>=Zf=SR", &mut v) { return false; }
+    if !term_shape(&a, h[14] as usize, b">=Dt>=Zt=FT", &mut v)
+        || !term_shape(&a, h[15] as usize, b">=Dt>=Zf=FS", &mut v)
+        || !term_shape(&a, h[16] as usize, b">=Dt=GF", &mut v)
+        || !term_shape(&a, h[17] as usize, b">=Df=Hf", &mut v)
+        || !term_shape(&a, h[18] as usize, b">=Dt=IG", &mut v)
+        || !term_shape(&a, h[19] as usize, b">=Df=IH", &mut v)
+        || !term_shape(&a, h[20] as usize, b"=It", &mut v) { return false; }
+    let mut u = false;
+    let mut w = false;
+    while p >= 12
+        decreases p
+    {
+        p -= 6;
+        if p > 65529 { return false; }
+        if a[p+5] == 1 && a[p] == 22 {
+            if term_shape(&a, p, b"&~0U~Um", &mut v) { u = true; }
+            if term_shape(&a, p, b"&~0V~Vm", &mut v) { w = true; }
+        }
+    }
+    return u && w;
+}
+
+// Construct integer formulas in the shared statement arena. Prefix
+// operators are those of term_shape, with ! for proposition negation.
+// A..Z,a..h denote the 34 fresh integer declarations in order.
+fn edge_term(a: &mut [u64; 65535], code: &[u8], premise: bool) -> bool {
+    if code.len() == 0 || code.len() > 64 { return false; }
+    let mut stack: [u64; 64] = [0; 64];
+    let mut n = 0usize;
+    let mut k = code.len();
+    while k != 0
+        decreases k
+    {
+        k -= 1;
+        if k >= code.len() { return false; }
+        let token = code[k];
+        if n >= 64 { return false; }
+        if token >= 65 && token <= 90 { stack[n] = 6 * (token as u64 - 64); }
+        else if token >= 97 && token <= 104 { stack[n] = 6 * (token as u64 - 70); }
+        else {
+            let p = a[0] as usize;
+            if p < 210 || p > 65529 { return false; }
+            a[0] = (p+6) as u64;
+            let mut op = product_op(token);
+            if token == 33 { op = 15; }
+            if op == 0 {
+                op = 1;
+                if token == 48 { a[p+1] = 0; }
+                else if token == 49 { a[p+1] = 1; }
+                else if token == 51 { a[p+1] = 3; }
+                else if token == 105 { a[p+1] = 10; }
+                else if token == 106 { a[p+1] = 11; }
+                else if token == 119 { a[p+1] = 29; }
+                else if token == 107 { a[p+1] = 4294967296u64; }
+                else if token == 109 { a[p+1] = 18446744073709551615u64; }
+                else { return false; }
+                a[p+4] = 1;
+            } else {
+                if n == 0 { return false; }
+                n -= 1;
+                a[p+1] = stack[n];
+                let x = stack[n] as usize;
+                if x < 6 || x >= p { return false; }
+                a[p+4] = 4;
+                if op == 15 {
+                    if a[x+4] != 4 { return false; }
+                } else {
+                    if n == 0 { return false; }
+                    n -= 1;
+                    a[p+2] = stack[n];
+                    let y = stack[n] as usize;
+                    if y < 6 || y >= p { return false; }
+                    if op == 22 || op == 23 || op == 24 {
+                        if a[x+4] != 4 || a[y+4] != 4 { return false; }
+                    } else {
+                        if a[x+4] != 1 || a[y+4] != 1 { return false; }
+                        if op == 10 || op == 11 || op == 29 { a[p+4] = 1; }
+                        else if op != 16 && op != 18 && op != 19 { return false; }
+                    }
+                }
+            }
+            a[p] = op;
+            stack[n] = p as u64;
+        }
+        n += 1;
+    }
+    let root = stack[0] as usize;
+    if n != 1 || root < 210 || root > 65529 || a[root+4] != 4 { return false; }
+    if premise { a[root+5] = 1; }
+    else { a[3] = root as u64; }
+    return true;
+}
+
+// A=U, B=V, C=U*V, D=M, E=opcode, X=Y=M div V,
+// b=d=M*M and c=V*Y. All other coordinates are fresh. In a source
+// counterexample set F..W to zero. Tests for 10 and 11 are false,
+// so their gated calculations impose no further conditions. Set
+// Z,a,e,f,g,h to the respective 0/1 outcomes of the comparisons.
+fn edge_tree(a: &mut [u64; 65535]) -> bool {
+    a[0] = 210;
+    a[2] = 210;
+    let mut p = 6usize;
+    while p < 210
+        decreases 210 - p
+    {
+        a[p] = 5;
+        a[p+4] = 1;
+        p += 6;
+    }
+    if !edge_term(&mut a, b"~ED", true) || !edge_term(&mut a, b"~FD", true)
+        || !edge_term(&mut a, b"~GD", true) || !edge_term(&mut a, b"~HD", true)
+        || !edge_term(&mut a, b"~ID", true) || !edge_term(&mut a, b"~AD", true)
+        || !edge_term(&mut a, b"~BD", true) { return false; }
+    if !edge_term(&mut a, b"|=Ej!=Ej", true)
+        || !edge_term(&mut a, b">=Ej=J+*3K1", true)
+        || !edge_term(&mut a, b">=Ej&~0J~JD", true)
+        || !edge_term(&mut a, b">=Ej=LJ", true)
+        || !edge_term(&mut a, b">=Ej&~0L~LD", true)
+        || !edge_term(&mut a, b">=Ej<LM", true)
+        || !edge_term(&mut a, b">=Ej=NO", true)
+        || !edge_term(&mut a, b">=Ej&~0N~ND", true)
+        || !edge_term(&mut a, b">=Ej=Pe", true)
+        || !edge_term(&mut a, b"~+*3K1D", true)
+        || !edge_term(&mut a, b"~+*3Q1D", true) { return false; }
+    if !edge_term(&mut a, b">=Ei=R-DB", true)
+        || !edge_term(&mut a, b">=Ei&~0R~RD", true)
+        || !edge_term(&mut a, b">=Ei=Sf", true)
+        || !edge_term(&mut a, b">=Ei=TS", true)
+        || !edge_term(&mut a, b">!=Ei=U0", true)
+        || !edge_term(&mut a, b">=Ei=VT", true)
+        || !edge_term(&mut a, b">!=Ei=VU", true)
+        || !edge_term(&mut a, b">=V1=W+AB", true)
+        || !edge_term(&mut a, b">=V1&~0W~WD", true)
+        || !edge_term(&mut a, b"=1g", true) { return false; }
+    if !edge_term(&mut a, b"|=B0!=B0", true)
+        || !edge_term(&mut a, b">!=B0=XY", true)
+        || !edge_term(&mut a, b">!=B0&~0X~XD", true)
+        || !edge_term(&mut a, b">!=B0=Zh", true)
+        || !edge_term(&mut a, b">!=B0=aZ", true)
+        || !edge_term(&mut a, b">!=B0=1a", true)
+        || !edge_term(&mut a, b"~0C", true)
+        || !edge_term(&mut a, b"~Cb", true)
+        || !edge_term(&mut a, b"|&<0B&&~0Y~YD&~0-Dc<-DcB&=B0=Y0", true)
+        || !edge_term(&mut a, b"~+*kDmb", true)
+        || !edge_term(&mut a, b"~bd", true)
+        || !edge_term(&mut a, b"~db", true) { return false; }
+    return edge_term(&mut a, b"~0M", true)
+        && edge_term(&mut a, b"|&=N1=e1&!=N1=e0", true)
+        && edge_term(&mut a, b"|&~AR=f1&!~AR=f0", true)
+        && edge_term(&mut a, b"|&=Ew=g1&!=Ew=g0", true)
+        && edge_term(&mut a, b"|&~AX=h1&!~AX=h0", true)
+        && edge_term(&mut a, b"~CD", false);
+}
+
+// The scalar expression parser stores only u64 literal magnitudes.
+// Replace the single private placeholder in the generated graph,
+// before any branch traversal, by the exact signed limbs of -2^120.
+// M^2 >= 2^120 + 2^32*M for M=2^64-1.
+fn edge_graph(s: &[u8], graph: &mut Vec<u8>) -> bool uses alloc {
+    if graph.len() != 0 || !edge_claim(&s) { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    if !edge_tree(&mut a) { return false; }
+    let mut unscaled: Vec<u8> = vec_new();
+    let root = a[3] as usize;
+    if !tree_graph(&a, root, &mut unscaled) { return false; }
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while i < unscaled.len()
+        decreases unscaled.len() - i
+    {
+        if unscaled[i] == 10 {
+            let end = witness_text(&unscaled, i, b"\n1,1,18446744073709551615,0,");
+            if end < unscaled.len() {
+                if start != 0 || end <= i || !append_bytes(&mut graph, &unscaled[0..i])
+                    || !append_bytes(&mut graph, b"\n1,1,0,72057594037927936,") { return false; }
+                start = end;
+            }
+        }
+        i += 1;
+    }
+    return start > 0 && start < unscaled.len() && append_bytes(&mut graph, &unscaled[start..unscaled.len()]);
+}
+
+fn edge_cells(m: &[u64], cells: &mut [u64; 43680]) -> usize {
+    if m.len() != 14625 || m[0] == 0 || m[0] > 224 || m[1] < 35 || m[1] > 65 { return 0; }
+    let mut used = 0usize;
+    let mut i = 0usize;
+    while i < m[0] as usize
+        decreases m[0] as usize - i
+    {
+        if i >= 224 { return 0; }
+        let mut j = 0usize;
+        while j < m[1] as usize
+            decreases m[1] as usize - j
+        {
+            if j >= 65 || used > 43677 { return 0; }
+            let v = m[65*(i+1)+j];
+            if v == 9223372036854775808u64 {
+                if j != 0 || i != 14 { return 0; }
+                cells[used] = 1;
+                cells[used+1] = 0;
+                cells[used+2] = 72057594037927936u64;
+            } else {
+                cells[used] = v >> 63;
+                cells[used+1] = magnitude(v);
+                cells[used+2] = 0;
+            }
+            used += 3;
+            j += 1;
+        }
+        i += 1;
+    }
+    return used;
+}
+
+fn edge_replay(data: &[u64], out: &[u64], branch: usize, cert: &[u8], start: usize) -> usize {
+    let mut m: [u64; 14625] = [0; 14625];
+    if !edge_input(&mut m, &data, &out, branch) || !edge_extend(&mut m) { return 0; }
+    let mut cells: [u64; 43680] = [0; 43680];
+    let used = edge_cells(&m, &mut cells);
+    if used == 0 || used > 43680 || m[0] > 224 { return 0; }
+    let rows = m[0] as usize;
+    let mut weights: [u64; 224] = [0; 224];
+    let mut one: [u64; 1] = [0; 1];
+    let mut p = witness_text(&cert, start, b"[");
+    let mut r = 0usize;
+    while r < rows
+        decreases rows - r
+    {
+        if r >= 224 { return 0; }
+        if r != 0 { p = witness_text(&cert, p, b","); }
+        p = witness_unsigned(&cert, p, &mut one);
+        if p >= cert.len() || one[0] > 9223372036854775807u64 { return 0; }
+        weights[r] = one[0];
+        r += 1;
+    }
+    if p >= cert.len() || cert[p] != 93 || rows > 224 { return 0; }
+    if !contradiction(&cells[0..used], &weights[0..rows], m[1] as usize) { return 0; }
+    return p + 1;
+}
+
+// No evidence enters preparation, traversal or the polynomial extension.
+// Only after constructing the complete branch is its multiplier vector
+// read and checked by the same embedded arithmetic kernel.
+pub fn control_products(s: &[u8], cert: &[u8], start: usize) -> bool {
+    if s.len() == 0 || s.len() > 65535 || start >= cert.len() || cert.len() > 1048576 { return false; }
+    let mut graph: Vec<u8> = vec_new();
+    if !edge_graph(&s, &mut graph) { return false; }
+    let mut nodes: [u64; 3074] = [0; 3074];
+    let mut data: [u64; 65535] = [0; 65535];
+    let mut out: [u64; 16512] = [0; 16512];
+    let count = derive(&graph, &mut nodes, &mut data, &mut out);
+    if count != 113 || nodes[0] != 35 { return false; }
+    let mut p = witness_text(&cert, start, b"[");
+    let mut branch = 0usize;
+    while branch < count
+        decreases count - branch
+    {
+        if branch != 0 { p = witness_text(&cert, p, b","); }
+        p = edge_replay(&data, &out, branch, &cert, p);
+        if p == 0 || p >= cert.len() { return false; }
+        branch += 1;
+    }
+    return p <= cert.len() && cert.len() - p == 2 && cert[p] == 93 && cert[p+1] == 125;
 }

@@ -15,12 +15,13 @@ import struct
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import arm, closure_emulator as ce, path_evidence, vector_caller as vc
+    from . import arm, closure_emulator as ce, vector_caller as vc
 else:
     import arm
     import closure_emulator as ce
-    import path_evidence
     import vector_caller as vc
+
+import core_binding
 
 require, uc, regs, X = ce.require, ce.uc, ce.regs, ce.X
 CASES = {"success": None, "first": 0, "after_full": ce.WIDTH, "last": ce.ROWS-1}
@@ -38,7 +39,7 @@ PRIVATE = GROUP_SP+176
 @dataclass(frozen=True)
 class Link:
     digest: str
-    caller: ce.caller.Caller
+    caller: ce.arm.Caller
     thunk: bytes
     batch: bytes
     scalar: int
@@ -47,7 +48,7 @@ class Link:
 
 def extract(image: Path, kind="chain"):
     require(kind == "chain", "expected grouped chain")
-    data = path_evidence.read_regular(image, 0x100000, "invalid chain")
+    data = core_binding.read_regular(image, 0x100000, "invalid chain")
     digest = sha256(data).hexdigest()
     require(digest in PINS, "unrecognized grouped image")
     with TemporaryDirectory(prefix="chain-fixture-") as tmp:
@@ -62,7 +63,7 @@ def extract(image: Path, kind="chain"):
     _, thunk = linked.function(THUNK)
     _, closure = linked.function(vc.BASE+vc.CLOSURE)
     _, bridge = linked.function(vc.BASE+vc.ADAPTER)
-    caller = ce.caller.Caller(vc.BASE+vc.CLOSURE, vc.BASE+vc.ADAPTER, vc.BASE+vc.BATCH,
+    caller = ce.arm.Caller(vc.BASE+vc.CLOSURE, vc.BASE+vc.ADAPTER, vc.BASE+vc.BATCH,
                               vc.BASE+vc.PANIC, closure, bridge)
     return Link(digest, caller, thunk, batch, scalar, tail)
 
@@ -209,7 +210,7 @@ class Replay(ce.Replay):
                 "unexpected late ledger change")
         raw = bytes(cpu.mem_read(ce.RESULT, 96))
         if row.code:
-            branch = ce.caller.SITES[self.calls-1] + (6 if self.calls <= 2 else 7)
+            branch = ce.arm.CALLER_SITES[self.calls-1] + (6 if self.calls <= 2 else 7)
             require(self.phase == "closure" and self.thunk_path == list(range(7)) and
                     self.closure_path == [*range(branch+1), 278, 279, 280], "unexpected refusal path")
             require(not self.output_writes and raw == ce.POISON, "published refused tuple")
@@ -289,4 +290,3 @@ if __name__ == "__main__":
     parser.add_argument("--kind", choices=["chain"], default="chain")
     parser.add_argument("--mutations", action="store_true")
     print(json.dumps(audit(**vars(parser.parse_args())), indent=2))
-

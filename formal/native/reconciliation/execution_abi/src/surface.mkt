@@ -1,0 +1,398 @@
+use std::byte_fields::split_ranges;
+use std::byte_map::Map;
+use std::byte_map::empty;
+use std::byte_map::contains;
+use std::byte_map::insert;
+use std::byte_map::get;
+use std::byte_map::key_at;
+use std::byte_map::size;
+use std::byte_pattern::full_match;
+use std::byte_pattern::match_at;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::parse_u64;
+use std::json::count;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::source_text::escape_identifier;
+use std::template::render_two;
+use std::template::render_three;
+
+struct Context {
+    quantified: Map,
+    bounds: Map,
+    dimensions: Map,
+}
+
+fn require(ok: bool, message: &[u8]) -> Option<()> uses io {
+    if ok { return Some(()); }
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn bind(table: &mut Map, key: &[u8], value: &[u8]) -> Option<()> uses alloc,io {
+    if contains(&table,&key) {
+        let message = concat(b"duplicate name ",&key)?;
+        require(false,&message)?;
+        return None;
+    }
+    insert(&mut table,&key,&value)?;
+    Some(())
+}
+
+fn object(table: &Map) -> Option<Vec<u8>> uses alloc {
+    let mut rows: Vec<u8> = vec_new();
+    for i in 0usize..size(&table) {
+        let name = key_at(&table,i)?;
+        let value = get(&table,&name)?;
+        std::json_members::add(&mut rows,&name,&value,false)?;
+    }
+    std::json_members::object(&rows)
+}
+
+fn ordered(values: &[u64]) -> Option<Vec<u8>> uses alloc,io {
+    let why = b"invalid finite integer domain";
+    require(values.len() > 0,&why)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut last = 0u64;
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let v = values[i];
+        require(v <= 9223372036854775807u64 && (i == 0 || v > last),&why)?;
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,v);
+        last = v;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn append(dst: &mut Vec<u64>, v: u64) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut dst,1);
+    if !ok { return None; }
+    vec_push(&mut dst,v);
+    Some(())
+}
+
+pub fn finite(d: &[u8], p: usize) -> Option<Vec<u8>> {
+    if p >= d.len() { return None; }
+    let rows = array_offsets(&d,p)?;
+    let mut entries: Vec<u64> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        append(&mut entries,unsigned(&d,rows[i])?)?;
+    }
+    let data = ordered(&entries)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn interval(low: u64, high: u64) -> Option<Vec<u8>> uses alloc,io {
+    require(high <= 255,b"bad interval")?;
+    if low > high || high > 255 { return None; }
+    let mut values: Vec<u64> = vec_new();
+    for n in low..high+1 {
+        append(&mut values,n)?;
+    }
+    ordered(&values)
+}
+
+fn members(text: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let parts = split_ranges(&text,b", ")?;
+    let mut values: Vec<u64> = vec_new();
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let a = parts[i].start;
+        let b = parts[i].end;
+        if a >= b || b > text.len() { return None; }
+        append(&mut values,parse_u64(&text[a..b])?)?;
+    }
+    ordered(&values)
+}
+
+fn quantify(table: &mut Map, raw: &[u8]) -> Option<()> uses alloc,io {
+    let mut pos = 0usize;
+    if raw.len() == 0 { return None; }
+    while pos < raw.len() decreases raw.len()-pos {
+        let boolean = raw[pos] == 40;
+        let hit = if boolean { match_at(&raw,b"('@w@ : Bool)",pos)? } else { match_at(&raw,b"'@w@",pos)? };
+        if hit.captures.len() != 1 || hit.end <= pos || hit.end > raw.len() { return None; }
+        if boolean { bind(&mut table,&hit.captures[0],b"bool")?; }
+        else { bind(&mut table,&hit.captures[0],b"int")?; }
+        pos = hit.end;
+        if pos == raw.len() { break; }
+        if raw[pos] != 32 || pos+1 >= raw.len() { return None; }
+        pos += 1;
+    }
+    Some(())
+}
+
+fn dimension(c: &mut Context, term: &[u8]) -> Option<bool> uses alloc,io {
+    let fields = match full_match(&term,b"'@w@ == div('@w@, @*@) * (div('@w@, @*@) * @*@)") {
+        Some(v) => v, None => { return Some(false); },
+    };
+    if fields.len() != 6 { return None; }
+    let vl = copy(&fields[1])?;
+    let e = copy(&fields[2])?;
+    if !equal(&vl,&fields[3]) || !equal(&e,&fields[4]) || !equal(&e,&fields[5]) ||
+       (!equal(&vl,b"VL") && !equal(&vl,b"SVL")) ||
+       (!equal(&e,b"'esize") && !equal(&e,b"16") && !equal(&e,b"32")) { return Some(false); }
+    let entry = render_two(b"[\"@0@\",\"@1@\"]",&vl,&e)?;
+    bind(&mut c.dimensions,&fields[0],&entry)?;
+    Some(true)
+}
+
+fn constraints(c: &mut Context, raw: &[u8]) -> Option<()> uses alloc,io {
+    let parts = split_ranges(&raw,b" & ")?;
+    let mut skip = false;
+    for i in 0usize..parts.len() {
+        if skip { skip = false; continue; }
+        if i >= parts.len() { return None; }
+        let a = parts[i].start;
+        let b = parts[i].end;
+        if a >= b || b > raw.len() { return None; }
+        let term = copy(&raw[a..b])?;
+        if let Some(left) = full_match(&term,b"@d@ <= '@w@") {
+            if left.len() != 2 || i+1 >= parts.len() { return None; }
+            let x = parts[i+1].start;
+            let y = parts[i+1].end;
+            if x >= y || y > raw.len() { return None; }
+            let right = full_match(&raw[x..y],b"'@w@ <= @d@")?;
+            if right.len() != 2 { return None; }
+            require(equal(&left[1],&right[0]),b"bad interval")?;
+            let values = interval(parse_u64(&left[0])?,parse_u64(&right[1])?)?;
+            bind(&mut c.bounds,&left[1],&values)?;
+            skip = true;
+        } else if let Some(set) = full_match(&term,b"'@w@ in {@*@}") {
+            if set.len() != 2 { return None; }
+            let values = members(&set[1])?;
+            bind(&mut c.bounds,&set[0],&values)?;
+        } else if let Some(single) = full_match(&term,b"'@w@ == @d@") {
+            if single.len() != 2 { return None; }
+            let values = members(&single[1])?;
+            bind(&mut c.bounds,&single[0],&values)?;
+        } else if let Some(length) = full_match(&term,b"is_VL('@w@)") {
+            if length.len() != 1 { return None; }
+            bind(&mut c.bounds,&length[0],b"[128,256,512,1024,2048]")?;
+        } else {
+            let ok = dimension(&mut c,&term)?;
+            let why = concat(b"unknown constraint ",&term)?;
+            require(ok,&why)?;
+        }
+    }
+    Some(())
+}
+
+pub fn evaluate(length: u64, width: u64) -> Option<u64> {
+    if width == 0 || length > 2048 { return None; }
+    if width > length { return Some(0); }
+    if width > 2048 { return None; }
+    let quotient = length/width;
+    if quotient > 2048 { return None; }
+    Some(quotient*quotient*width)
+}
+
+fn resolve(c: &mut Context) -> Option<()> uses alloc,io {
+    for i in 0usize..size(&c.dimensions) {
+        let key = key_at(&c.dimensions,i)?;
+        let rule = get(&c.dimensions,&key)?;
+        let length = string(&rule,item(&rule,0,0))?;
+        let width = string(&rule,item(&rule,0,1))?;
+        let lengths = get(&c.bounds,&length)?;
+        let base = if equal(&width,b"'esize") { copy(b"esize")? } else { copy(&width)? };
+        let expected = concat(b"dim_dim_",&base)?;
+        require(equal(&expected,&key) && equal(&lengths,b"[128,256,512,1024,2048]"),b"unresolved dimensions")?;
+        let widths = if equal(&width,b"'esize") { get(&c.bounds,&base)? } else { members(&width)? };
+        let rows = array_offsets(&widths,0)?;
+        let vl = [128u64,256,512,1024,2048];
+        let mut dims: Vec<u64> = vec_new();
+        for k in 0usize..rows.len() {
+            if k >= rows.len() { return None; }
+            let n = unsigned(&widths,rows[k])?;
+            for j in 0usize..5 {
+                append(&mut dims,evaluate(vl[j],n)?)?;
+            }
+        }
+        let total = std::u64_set::normalize(&mut dims);
+        if total > dims.len() { return None; }
+        let values = ordered(&dims[0..total])?;
+        bind(&mut c.bounds,&key,&values)?;
+    }
+    for i in 0usize..size(&c.bounds) {
+        let name = key_at(&c.bounds,i)?;
+        let kind = get(&c.quantified,&name)?;
+        require(equal(&kind,b"int"),b"unbound type index")?;
+    }
+    Some(())
+}
+
+fn context(c: &mut Context, raw: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if !starts_with(&raw,b"forall ") { return copy(&raw); }
+    let end = find(&raw,b". ",7);
+    if end <= 7 || end >= raw.len() || raw.len()-end < 3 { return None; }
+    let prefix = copy(&raw[7..end])?;
+    let comma = find(&prefix,b", ",0);
+    if comma > prefix.len() { return None; }
+    quantify(&mut c.quantified,&prefix[0..comma])?;
+    if comma < prefix.len() {
+        if prefix.len()-comma < 3 { return None; }
+        let bounds = copy(&prefix[comma+2..prefix.len()])?;
+        if starts_with(&bounds,b"(") {
+            if bounds.len() < 3 || !ends_with(&bounds,b")") { return None; }
+            constraints(&mut c,&bounds[1..bounds.len()-1])?;
+        } else { constraints(&mut c,&bounds)?; }
+        resolve(&mut c)?;
+    }
+    copy(&raw[end+2..raw.len()])
+}
+
+
+fn product(raw: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc,io {
+    let tupled = starts_with(&raw,b"(");
+    let body = if tupled {
+        if raw.len() < 3 || !ends_with(&raw,b")") { return None; }
+        copy(&raw[1..raw.len()-1])?
+    } else { copy(&raw)? };
+    let parts = split_ranges(&body,b", ")?;
+    require((parts.len() > 1) == tupled,b"bad pattern product")?;
+    let mut values: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let a = parts[i].start;
+        let b = parts[i].end;
+        if a >= b || b > body.len() { return None; }
+        let text = copy(&body[a..b])?;
+        let ok = vec_try_reserve(&mut values,1);
+        if !ok { return None; }
+        vec_push(&mut values,text);
+    }
+    Some(values)
+}
+
+struct Carrier { base: Vec<u8>, abi: Vec<u8> }
+
+fn scalar(c: &Context, used: &mut Map, name: &[u8], kind: &[u8], variable: &[u8])
+    -> Option<Carrier> uses alloc,io
+{
+    require(equal(&variable,&name),b"type variable differs from parameter")?;
+    bind(&mut used,&name,&kind)?;
+    let abi = if equal(&kind,b"bool") {
+        copy(b"bool")?
+    } else if contains(&c.bounds,&name) {
+        copy(b"int64_t")?
+    } else { copy(b"sail_int")? };
+    Some(Carrier {base:copy(&kind)?,abi:abi})
+}
+
+fn carrier(c: &Context, used: &mut Map, name: &[u8], typ: &[u8]) -> Option<Carrier> uses alloc,io {
+    if let Some(parts) = full_match(&typ,b"int('@w@)") {
+        if parts.len() != 1 { return None; }
+        let value = scalar(&c,&mut used,&name,b"int",&parts[0])?;
+        return Some(value);
+    }
+    if let Some(parts) = full_match(&typ,b"bool('@w@)") {
+        if parts.len() != 1 { return None; }
+        let value = scalar(&c,&mut used,&name,b"bool",&parts[0])?;
+        return Some(value);
+    }
+    if let Some(parts) = full_match(&typ,b"bits(@d@)") {
+        if parts.len() != 1 { return None; }
+        let w = parse_u64(&parts[0])?;
+        require(w >= 1 && w <= 64,b"fixed width")?;
+        return Some(Carrier {base:copy(&typ)?,abi:copy(b"uint64_t")?});
+    }
+    if let Some(parts) = full_match(&typ,b"bits('@w@)") {
+        if parts.len() != 1 { return None; }
+        require(contains(&c.bounds,&parts[0]),b"unknown dependent width")?;
+        let widths = get(&c.bounds,&parts[0])?;
+        let offsets = array_offsets(&widths,0)?;
+        if offsets.len() == 0 { return None; }
+        require(unsigned(&widths,offsets[0])? >= 1,b"unknown dependent width")?;
+        let max = unsigned(&widths,offsets[offsets.len()-1])?;
+        let abi = if max <= 64 { copy(b"sbits")? } else { copy(b"lbits")? };
+        return Some(Carrier {base:copy(&typ)?,abi:abi});
+    }
+    if typ.len() == 0 { return None; }
+    require(typ[0] >= 65 && typ[0] <= 90,b"unsupported argument type")?;
+    let name_c = escape_identifier(&typ,122)?;
+    Some(Carrier {base:copy(&typ)?,abi:concat(b"enum ",&name_c)?})
+}
+
+fn parameters(c: &Context, domain: &[u8], pattern: &[u8], body: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if equal(&domain,b"unit") {
+        require(equal(&pattern,b"()") && size(&c.quantified) == 0,b"unit pattern")?;
+        return copy(b"[]");
+    }
+    let types = product(&domain)?;
+    let names = product(&pattern)?;
+    let mut keys = std::byte_pool::pool();
+    let message = b"bad Sail arity or repeated formal";
+    require(names.len() == types.len(),&message)?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let rank = std::byte_pool::intern(&mut keys,&names[i])?;
+        require(rank == i,&message)?;
+    }
+    let mut used = empty();
+    let mut values = writer();
+    put(&mut values,b"[");
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= types.len() { return None; }
+        let source = copy(&names[i])?;
+        let short = if source.len() > 5 && ends_with(&source,b"__arg") {
+            copy(&source[0..source.len()-5])?
+        } else { copy(&source)? };
+        let expected = carrier(&c,&mut used,&short,&types[i])?;
+        if !equal(&short,&source) {
+            let mutable = render_three(b"\n    @0@ : @1@ = @2@;\n",&short,&expected.base,&source)?;
+            require(std::source_text::unique(&body,&mutable),b"missing mutable parameter copy")?;
+        }
+        let encoded = escape_identifier(&source,122)?;
+        let tag = std::json_string::encode(&types[i])?;
+        let param = render_three(b"[\"@0@\",\"@1@\",@2@,",&source,&encoded,&tag)?;
+        let abi = std::json_string::encode(&expected.abi)?;
+        if i > 0 { put(&mut values,b","); }
+        put(&mut values,&param);
+        put(&mut values,&abi);
+        put(&mut values,b"]");
+    }
+    put(&mut values,b"]");
+    require(size(&used) == size(&c.quantified),b"unmatched quantified index")?;
+    for i in 0usize..size(&used) {
+        let name = key_at(&used,i)?;
+        let actual = get(&used,&name)?;
+        let declared = get(&c.quantified,&name)?;
+        require(equal(&actual,&declared),b"unmatched quantified index")?;
+    }
+    finish(values)
+}
+
+pub fn signature(d: &[u8], p: usize) -> Option<Vec<u8>> {
+    if p >= d.len() || count(&d,p)? != 3 { return None; }
+    let raw = string(&d,item(&d,p,0))?;
+    let pattern = string(&d,item(&d,p,1))?;
+    let body = string(&d,item(&d,p,2))?;
+    let sig = std::source_text::words(&raw)?;
+    require(ends_with(&sig,b" -> unit"),b"different result type")?;
+    if sig.len() < 8 { return None; }
+    let mut c = Context {quantified:empty(),bounds:empty(),dimensions:empty()};
+    let domain = context(&mut c,&sig[0..sig.len()-8])?;
+    let rows = parameters(&c,&domain,&pattern,&body)?;
+    let bounds = object(&c.bounds)?;
+    let dims = object(&c.dimensions)?;
+    let data = render_three(b"[@0@,@1@,@2@]",&rows,&bounds,&dims)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

@@ -19,7 +19,7 @@ EMPTY = object()
 
 def helpers(sail, model, spans):
     base = ms.read_regular(sail.parent/"v8_base.sail", 6 << 20, "missing extend helper")
-    check(ms.digest(base) == ms.sc.BASE, "changed base helpers")
+    check(ms.digest(base) == ms.bodies.BASE_SHA256, "changed base helpers")
     primitives = ms.read_regular(sail.parent/"builtins.sail", 1 << 20, "missing builtins")
     check(ms.digest(primitives) == BUILTINS, "changed builtins")
     return {k: ms.bodies.extract((primitives if k == "Extend" else base).decode("ascii"),

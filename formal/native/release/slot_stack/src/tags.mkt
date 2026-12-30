@@ -1,0 +1,127 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+fn locate(ids: &[u8], ranges: &[u8], rows: &[usize], label: &[u8]) -> Option<usize> {
+    let fid = unsigned(&ids,field(&ids,0,&label))?;
+    let mut found = ranges.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        if unsigned(&ranges,item(&ranges,r,0))? == fid {
+            if found < ranges.len() { return None; }
+            found = r;
+        }
+    }
+    if found >= ranges.len() { return None; }
+    Some(found)
+}
+
+fn entry(ids: &[u8], ranges: &[u8], rows: &[usize], name: &[u8]) -> Option<u64> {
+    let pos = locate(&ids,&ranges,&rows,&name)?;
+    unsigned(&ranges,item(&ranges,pos,1))
+}
+
+fn words(out: &mut Writer, image: &[u8], ranges: &[u8], pos: usize) -> Option<()> uses alloc {
+    let offset = unsigned(&ranges,item(&ranges,pos,2))?;
+    let bytes = unsigned(&ranges,item(&ranges,pos,3))?;
+    if offset > image.len() as u64 || bytes > image.len() as u64 || bytes == 0 ||
+       offset%4 != 0 || bytes%4 != 0 { return None; }
+    let start = offset as usize;
+    let length = bytes as usize;
+    if start > image.len() || length > image.len()-start { return None; }
+    let stop = start+length;
+    let mut i = start;
+    put(&mut out,b"[");
+    while i < stop decreases stop-i {
+        if stop-i < 4 { return None; }
+        if i != start { put(&mut out,b","); }
+        number(&mut out,std::little_endian::load32(&image,i) as u64);
+        i += 4;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The span pin supplies function IDs, the independent linked reader
+// supplies file ranges, and the observation uses the actual instructions.
+pub fn requests(image: &[u8], ids: &[u8], ranges: &[u8], cases: &[u8]) -> Option<Vec<u8>> {
+    let rows = array_offsets(&ranges,0)?;
+    let targets = array_offsets(&cases,0)?;
+    if targets.len() == 0 { return None; }
+    let get = entry(&ids,&ranges,&rows,b"payload::get_prefix")?;
+    let span = entry(&ids,&ranges,&rows,b"payload::put_span")?;
+    let utf = entry(&ids,&ranges,&rows,b"simdutf8::valid_utf8")?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..targets.len() {
+        if i >= targets.len() { return None; }
+        let t = targets[i];
+        let module_name = string(&cases,item(&cases,t,0))?;
+        let name = string(&cases,item(&cases,t,1))?;
+        let prefix = concat(&module_name,b"::")?;
+        let label = concat(&prefix,&name)?;
+        let pos = locate(&ids,&ranges,&rows,&label)?;
+        let pc = unsigned(&ranges,item(&ranges,pos,1))?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"args\":");
+        put_json(&mut out,&cases,item(&cases,t,2));
+        put(&mut out,b",\"base\":");
+        number(&mut out,pc);
+        put(&mut out,b",\"code\":");
+        words(&mut out,&image,&ranges,pos)?;
+        put(&mut out,b",\"module\":");
+        put_json(&mut out,&cases,item(&cases,t,0));
+        put(&mut out,b",\"name\":");
+        put_json(&mut out,&cases,item(&cases,t,1));
+        put(&mut out,b",\"target\":{\"get\":");
+        number(&mut out,get);
+        put(&mut out,b",\"put\":");
+        number(&mut out,span);
+        put(&mut out,b",\"utf\":");
+        number(&mut out,utf);
+        put(&mut out,b"}}");
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}
+
+// A result contains events, visited positions and the observer verdict.
+pub fn observations(requests: &[u8], responses: &[u8]) -> Option<Vec<u8>> {
+    let inputs = array_offsets(&requests,0)?;
+    let results = array_offsets(&responses,0)?;
+    if inputs.len() == 0 || results.len() != inputs.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..inputs.len() {
+        if i >= inputs.len() || i >= results.len() { return None; }
+        let src = inputs[i];
+        let response = results[i];
+        if !std::json_value::boolean(&responses,item(&responses,response,2))? { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&requests,field(&requests,src,b"base"));
+        put(&mut out,b",");
+        put_json(&mut out,&requests,field(&requests,src,b"code"));
+        put(&mut out,b",");
+        put_json(&mut out,&responses,item(&responses,response,1));
+        put(&mut out,b",");
+        put_json(&mut out,&responses,item(&responses,response,0));
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}

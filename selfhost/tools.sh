@@ -34,6 +34,29 @@ MANIFEST
     done
 }
 
+prepare_validation() {
+    prepare check_frontend lex files
+    sh "$here/input.sh" "$root/src" lex files > "$tmp/check_frontend.input"
+    "$seed" < "$tmp/check_frontend.input" > "$tmp/check_frontend.c"
+    "${CC:-cc}" -std=c11 -O1 -Werror=return-type "$tmp/check_frontend.c" -o "$tmp/check-frontend"
+
+    root=$tmp/validation
+    mkdir "$root" "$root/src"
+    cp "$pkg/Kamotsu.toml" "$root/"
+    for unit in lex tokens number; do
+        cp "$pkg/src/$unit.mkt" "$pkg/src/$unit.spec.mkt" "$root/src/"
+    done
+    for unit in compiler statements expr storage scan modules symbols emit; do
+        for ext in mkt spec.mkt; do
+            "$tmp/check-frontend" "$pkg/src/$unit.$ext" > "$root/src/check_$unit.$ext"
+        done
+    done
+    sed -e '/^mod / { /^mod lex;/! { /^mod number;/! { /^mod tokens;/!s/^mod /mod check_/; }; }; }' \
+        -e 's/^use compiler::compile;/use check_compiler::validate_input;/' \
+        -e 's/return compile(/return validate_input(/' \
+        "$pkg/src/main.mkt" > "$root/src/main.mkt"
+}
+
 prepare_verifier() {
     kernel=$here/../crates/kamotsu/src/native_proof/kernel.mkt
     [ "$(tail -n 1 "$kernel")" = 'fn main() {}' ]
@@ -90,7 +113,11 @@ prepare_producer() {
 
 # Recreate individual source packages after the temporary tool-build
 # directory has been removed. Preparing the producer builds the rule
-# selector with the seed. The other preparation modes only copy source.
+# selector with the seed. Validation builds the silent compiler modules.
+if [ "${4:-}" = --prepare-validation ] && [ "$#" = 4 ]; then
+    prepare_validation
+    exit 0
+fi
 if [ "${4:-}" = --prepare-verifier ] && [ "$#" = 4 ]; then
     prepare_verifier
     exit 0
@@ -160,6 +187,8 @@ cp -R "$pkg/src" "$pkg/Kamotsu.toml" "$root/"
 sed 's/::compile;/::compile_checked;/;s/return compile(/return compile_checked(/' \
     "$pkg/src/main.mkt" > "$root/src/main.mkt"
 build_tool checked
+prepare_validation
+build_tool validate
 prepare release_id digest files
 build_tool release-id
 prepare integrity inventory bundle digest files lex

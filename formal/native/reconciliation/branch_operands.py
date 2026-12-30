@@ -43,8 +43,8 @@ def fresh(bundle, sail, snapshot):
     pairs = source.inputs(sail, snapshot, obs)
     rows, counts = source.observed(pairs, obs)
     controls, changed, refused = source.controls(pairs, obs)
-    vector = source.sc.hidden_dispatch.hidden.vector_sail
-    record = dict(instrs64_sha256=source.sc.SAIL_SHA256, snapshot_sha256=vector.SNAPSHOT,
+    vector = source.vector_sail
+    record = dict(instrs64_sha256=source.isa_crosscheck.SAIL_SHA256, snapshot_sha256=vector.SNAPSHOT,
                   armv9_c_sha256=vector.MODEL, observations_sha256=bodies.OBSERVATIONS,
                   branches_sha256=branch_helpers.BRANCHES, z3=source.z.get_version_string(),
                   execution={source.NAMES[i]: obs["definitions"]["execution"][str(i)]
@@ -64,13 +64,13 @@ def extension(raw, deps):
     for name, src in local().items():
         check(files[name] == src, "changed local proof "+name)
     joined = deps | files
-    check(len(joined) == 832 and joined.keys() - bodies.trajectory.closure(
+    check(len(joined) == 832 and joined.keys() - bodies.closure(
         joined, ORDER[-1]).keys() == {"MemoryCallsControls"}, "wrong operand closure")
     return files
 
 
 def native(mode, *inputs):
-    return bodies.trajectory.run_checker("reconciliation/operand_checks", [mode], inputs)
+    return bodies.run_checker("reconciliation/operand_checks", [mode], inputs)
 
 
 def verify(reports):
@@ -256,8 +256,7 @@ def main():
                            (memory, args.memory_objects or args.trusted_objects),
                            (branch, args.branch_objects or args.trusted_objects)])
         else:
-            entire = bodies.trajectory.replay(deps | files, path/"lean", lean, args.jobs,
-                                                       stack=262144, progress=bodies.trajectory.progress)
+            entire = bodies.replay(deps | files, path/"lean", lean, args.jobs)
             bodies.verify({k: entire[k] for k in full}, base)
             prior = {k: entire[k] for k in branch}
             branch_helpers.verify_extension(prior, {k: entire[k] for k in memory})

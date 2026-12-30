@@ -78,6 +78,8 @@ cat > "$tmp/direct" <<'MK'
 #[derive(Copy)]
 pub enum Band { Low, High }
 #[derive(Copy)]
+pub enum Sample { Low(u8, u8) }
+#[derive(Copy)]
 struct Pair { active: bool, value: u32 }
 fn classify(n: u8) -> Option<Band> {
     Some(match n { 1 => Band::Low, 0xffu8 => Band::High, _ => Band::Low })
@@ -108,6 +110,10 @@ fn main() {
     let mut value = Band::Low;
     value = match c { Some(x) => x, None => Band::Low };
     assert value == Band::High;
+    let sample = Sample::Low(1, 255);
+    match sample {
+        Sample::Low(a, b) => { assert a == 1 && b == 255; }
+    }
     let row = Pair { value: 4, active: true };
     assert row.active && row.value == 4;
     let pair = bytes(8);
@@ -161,10 +167,12 @@ reject wrong-size 'fn f() -> Option<[u8;2]> { Some([1u8]) } fn main() {}'
 reject bad-payload 'fn f() -> Option<[u8;2]> { Some([1u16,2]) } fn main() {}'
 reject bad-equality 'fn main() { let x: Option<[u8;2]> = None; assert x == Some([1u8]); }'
 reject unsupported-derive '#[derive(Clone)] pub enum Band { Low } fn main() {}'
-reject unsupported-variant '#[derive(Copy)] pub enum Band { Low(u8,u8) } fn main() {}'
+reject missing-payload '#[derive(Copy)] pub enum Band { Low(u8,u8) } fn main() { let x = Band::Low(1); }'
+reject extra-payload '#[derive(Copy)] pub enum Band { Low(u8,u8) } fn main() { let x = Band::Low(1, 2, 3); }'
+reject swapped-payload '#[derive(Copy)] pub enum Band { Low(bool,u8) } fn main() { let x = Band::Low(1u8, true); }'
 reject missing-field '#[derive(Copy)] struct X { a:u8, b:u8 } fn main() { let x = X { b:1 }; }'
 reject duplicate-field '#[derive(Copy)] struct X { a:u8, b:u8 } fn main() { let x = X { b:1, b:2 }; }'
 reject immutable-assignment 'fn main() { let x = 0u8; let a = Some(1u8); x = match a { Some(v) => v, None => 2 }; }'
 reject wrong-assignment 'fn main() { let mut x = 0u8; let a = Some(1u8); x = match a { Some(v) => v, None => true }; }'
 reject mutable-shadow 'fn main() { let mut x = 0u8; let x = 0u8; }'
-echo 'Makoto word operations, option arrays, six arithmetic traps and 24 rejection controls passed.'
+echo 'Makoto word operations, option arrays, tuple variants, six arithmetic traps and 26 rejection controls passed.'

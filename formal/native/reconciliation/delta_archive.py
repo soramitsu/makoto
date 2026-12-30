@@ -3,7 +3,7 @@
 
 Use this reader from a trusted checkout. All archive files are data. Fresh
 certificate replay and Lean checking are separate operations in carry_run.py --variant delta
-and delta_verify.py.
+and delta_verify.sh.
 """
 import argparse
 from dataclasses import replace
@@ -12,11 +12,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import count_archive, carry_run, delta_verify, room_archive
+    from . import carry_run, verify, room_archive
 else:
-    import count_archive
     import carry_run
-    import delta_verify
+    import verify
     import room_archive
 
 import count_runs
@@ -27,15 +26,14 @@ import mixes
 import seed_checks
 import seed_timing
 
-expect, require = delta_verify.expect, delta_verify.require
-verify, load, digest = delta_verify.verify, room_archive.load, mixes.digest
+expect, require = verify.expect, verify.require
+load, digest = room_archive.load, mixes.digest
 RELINK = "dd1c8f5901e0f8a6afc883d978d335f0722c6508d8b89238382c7f5d9dfe6267"
-CONTROLS = "05d1641fa167d85179c0b0b149c246eefdf1a23614687620983dffe9bba6088e"
 RESULTS = "c84899f0747b2d476aea65e913c4e02cfba1b3bed6b12621fec783ea87f994f3"
 
 
 def source_record(root):
-    current = delta_verify.source(root)
+    current = carry_run.delta_source(root)
     with TemporaryDirectory(prefix="check-delta-") as tmp:
         generated = Path(tmp) / "package"
         delta.prepare(root / "run", generated, root / "mutants.py")
@@ -50,7 +48,7 @@ def source_record(root):
     fixture = delta.fixture(run)
     locked = len(verify.inventory(run / "package/target/release")) + 1
     expect("locked files", locked, carry_run.RELEASES["delta"]["total"] + 3)
-    manifests = delta_verify.MANIFESTS
+    manifests = verify.MANIFESTS
     record = load(root / "replay.json")
     expect("replay record", record, {
         "baseline_manifest_sha256": manifests["run"],
@@ -71,9 +69,9 @@ def source_record(root):
 
 def proof(root):
     out = root / "proof"
-    modules, core = delta_verify.projections(root)
+    modules, core = verify.delta_projection(root)
     saved = load(out / "report.json")
-    expect("retained Lean evidence", saved, delta_verify.report(out, modules, core, saved["lean"]))
+    expect("retained Lean evidence", saved, verify.derivation("delta", out, modules, saved["lean"], projection=core))
     require({p.name for p in out.iterdir()} ==
             {"report.json", *(k + "." + ext for k in modules for ext in ("lean", "olean", "log"))},
             "unexpected proof files")
@@ -139,10 +137,10 @@ def check(root, independent=False):
     # the supplied checksums. Documentation and reader copies may evolve.
     evidence = {key: value for key, value in verify.inventory(root).items()
                 if key not in ("README.md", "SHA256SUMS") and not key.startswith("reproduce/")}
-    expect("retained evidence", verify.digest(verify.source.canonical(evidence)), RESULTS)
+    expect("retained evidence", verify.digest(verify.canonical(evidence)), RESULTS)
     return {
         "files": files, "source": source_record(root),
-        "mutations": count_archive.check_controls(root, 54, carry_run.RELEASES["delta"]["core"], carry_run.RELEASES["delta"]["total"], CONTROLS),
+        "mutations": verify.source_rejections(root, "delta"),
         "proof": proof(root), "correctness": correctness(root, independent),
         "measurements": measurements(root),
     }

@@ -1,0 +1,132 @@
+use std::bit_fields::match_field;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+
+struct Rule {
+    need: Vec<[u64;2]>,
+    avoid: Vec<[u64;2]>,
+    nested: bool,
+    invalid: bool,
+    branch: bool,
+    args: Vec<[u64;2]>,
+}
+
+fn fields(d: &[u8], p: usize, generated: bool, tests: bool) -> Option<Vec<[u64;2]>> uses alloc {
+    let args = array_offsets(&d,p)?;
+    let mut result_text: Vec<[u64;2]> = vec_new();
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        let row = args[i];
+        let n = count(&d,row)?;
+        if (tests && n != 3) || (!tests && n != 2) { return None; }
+        let a = unsigned(&d,item(&d,row,0))?;
+        let b = unsigned(&d,item(&d,row,1))?;
+        let mut offset = a;
+        let mut width = b;
+        if a == 0 && b == 0 { width = 16; }
+        else if generated {
+            if a > 64 { return None; }
+            offset = b;
+            width = 64-a;
+        }
+        if offset >= 16 || width == 0 || width > 16-offset { return None; }
+        let value = if tests { unsigned(&d,item(&d,row,2))? } else { 0u64 };
+        let pair = match_field(offset as u32,width as u32,value)?;
+        let ok = vec_try_reserve(&mut result_text,1);
+        if !ok { return None; }
+        if tests { vec_push(&mut result_text,pair); }
+        else { vec_push(&mut result_text,[pair[0],offset]); }
+    }
+    Some(result_text)
+}
+
+fn matches(word: u64, rule: &Rule) -> bool {
+    for i in 0usize..rule.need.len() {
+        let test = rule.need[i];
+        if word & test[0] != test[1] { return false; }
+    }
+    for i in 0usize..rule.avoid.len() {
+        let test = rule.avoid[i];
+        if word & test[0] == test[1] { return false; }
+    }
+    !rule.nested || (word & 24) != 24
+}
+
+fn extract(word: u64, field: [u64;2]) -> Option<u64> {
+    if field[1] >= 16 { return None; }
+    Some((word & field[0]) >> (field[1] as u32))
+}
+
+fn first(word: u64, rules: &[Rule]) -> Option<()> uses io {
+    for i in 0usize..rules.len() {
+        if !matches(word,&rules[i]) { continue; }
+        if rules[i].invalid {
+            eprint_bytes(b"unexpected branch dispatch\n");
+            return None;
+        }
+        if rules[i].branch && rules[i].args.len() == 2 {
+            let cond = extract(word,rules[i].args[0])?;
+            let imm = extract(word,rules[i].args[1])?;
+            if cond == ((word >> 8) & 15) && imm == (word & 255) { return Some(()); }
+        }
+        eprint_bytes(b"branch extraction\n");
+        return None;
+    }
+    eprint_bytes(b"missing branch dispatch\n");
+    None
+}
+
+fn read(out: &mut Writer, d: &[u8], p: usize, generated: bool) -> Option<()> uses alloc,io {
+    let rows = array_offsets(&d,p)?;
+    if rows.len() != 85 {
+        eprint_bytes(b"T16 dispatch size\n");
+        return None;
+    }
+    let mut rules: Vec<Rule> = vec_new();
+    let mut written = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let need = fields(&d,field(&d,row,b"need"),generated,true)?;
+        let avoid = fields(&d,field(&d,row,b"avoid"),generated,true)?;
+        let args = fields(&d,field(&d,row,b"fields"),generated,false)?;
+        let nested = boolean(&d,field(&d,row,b"nested"))?;
+        let invalid = count(&d,field(&d,row,b"invalid"))? != 0;
+        let target = is_value(&d,field(&d,row,b"target"),b"\"zdecode_aarch32_instrs_B_T1enc_A_txt\"");
+        let tag = unsigned(&d,field(&d,row,b"tag"))?;
+        if tag == 2852 {
+            if written { put(&mut out,b","); }
+            written = true;
+            put_json(&mut out,&d,row)?;
+        }
+        let ok = vec_try_reserve(&mut rules,1);
+        if !ok { return None; }
+        vec_push(&mut rules,Rule { need:need,avoid:avoid,args:args,nested:nested,
+                                    invalid:invalid,branch:target && tag == 2852 });
+    }
+    for word in 0xd000usize..0xde00 { first(word as u64,&rules)?; }
+    Some(())
+}
+
+pub fn check(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || count(&d,0)? != 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"sail\":[");
+    read(&mut out,&d,item(&d,0,0),false)?;
+    put(&mut out,b"],\"c\":[");
+    read(&mut out,&d,item(&d,0,1),true)?;
+    put(&mut out,b"]}");
+    let raw = finish(out)?;
+    if raw.len() == 0 { return None; }
+    Some(raw)
+}

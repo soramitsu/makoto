@@ -13,11 +13,10 @@ from tempfile import TemporaryDirectory
 from contextlib import nullcontext
 
 import regenerated_tokens as gen
-from path_evidence import digest
 import thumb_reset
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from core_binding import encoded, run_checker
+from core_binding import digest, encoded, run_checker
 sys.path.pop(0)
 
 CHECKER = "reconciliation/compiler_inputs"
@@ -63,7 +62,7 @@ def selection(packet, code, dispatch, *, gmp=None, archive=None):
     import dispatch_audit as audit
     original = audit.pin.read(dispatch/"report.json",2<<20,audit.REPORT)
     src = audit.read_source(packet/"inputs/new/arm-v9.4-a")
-    emitted = audit.dispatch_c.read(code)
+    emitted = audit.read_generated(code)
     stats = audit.paired("compare",src,emitted)
     files = audit.paired("modules",src,emitted)
     files["DispatchClassification"] = audit.classification(src[0])

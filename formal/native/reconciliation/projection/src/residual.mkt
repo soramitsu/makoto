@@ -1,0 +1,398 @@
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same_encoded;
+use std::json_object::checked;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::ordered_object;
+use std::json_members::overlay;
+use std::sha256::hex;
+use linked::load;
+
+fn doc(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read_argument(i,33554432)?;
+    checked(&raw)
+}
+
+fn read(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let data = load(&root,&file)?;
+    checked(&data)
+}
+
+fn part(root: &[u8], key: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let path = concat(&key,&suffix)?;
+    read(&root,&path)
+}
+
+fn pretty(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let ordered = std::json_order::sorted_ascii(&data)?;
+    let output = std::json_text::indented(&ordered,2)?;
+    concat(&output,b"\n")
+}
+
+fn name(index: usize) -> Option<Vec<u8>> uses alloc {
+    if index == 0 { return copy(b"adaptive"); }
+    if index == 1 { return copy(b"valid-first"); }
+    if index == 2 { return copy(b"payment-first"); }
+    if index == 3 { return copy(b"residual"); }
+    None
+}
+
+fn key(build: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&build,b"adaptive") { return copy(b"GUARDED"); }
+    if equal(&build,b"valid-first") { return copy(b"OPTIMIZED"); }
+    if equal(&build,b"payment-first") { return copy(b"PAYMENT_FIRST"); }
+    if equal(&build,b"residual") { return copy(b"RESIDUAL"); }
+    if equal(&build,b"leading") { return copy(b"LEADING"); }
+    if equal(&build,b"collected") { return copy(b"COLLECTED"); }
+    None
+}
+
+fn body() -> Option<Vec<u8>> uses alloc,fs,env,io {
+    let build = path_argument(2)?;
+    let label = key(&build)?;
+    let data = read_argument(3,65536)?;
+    let pins = read_argument(4,65536)?;
+    let binding = hex(&pins);
+    if !equal(&binding,b"13b81faf4fec2db64c150ccc876f300b9ffdde036918b2ca7847330388659cb7") {
+        eprint_bytes(b"changed adaptive caller pins\n");
+        return None;
+    }
+    let manifest = checked(&pins)?;
+    let expected = string(&manifest,field(&manifest,field(&manifest,0,b"bodies"),&label))?;
+    let raw = controls::batch(&data)?;
+    let hash = hex(&raw);
+    if !equal(&hash,&expected) {
+        eprint_bytes(b"different ARM64 batch\n");
+        return None;
+    }
+    Some(raw)
+}
+
+fn program(mode: &[u8]) -> Option<Vec<u8>> uses env,fs,alloc,io {
+    let raw = read_argument(2,33554432)?;
+    if equal(&mode,b"proof-delta") {
+        return projects::core(&raw,b"sha256:22057d9b6fd941ca33830f4387c0885f78b795d2df7fb15e63a1fae5f154bb0e",false);
+    }
+    let input = doc(3)?;
+    if equal(&mode,b"proof-function") {
+        let artifact = string(&input,field(&input,item(&input,0,0),b"artifact"))?;
+        return projects::core(&raw,&artifact,true);
+    }
+    let build = path_argument(4)?;
+    let digest = string(&input,field(&input,field(&input,0,&build),b"core"))?;
+    projects::core(&raw,&digest,false)
+}
+
+// Regenerate the two selector terms per release and retain the identity
+// of each row proof. The selector-batch checker validates the build set.
+fn records(root: &[u8], metadata: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let rows = read(&root,b"rows")?;
+    let entries = member_offsets(&rows,0)?;
+    let identities = if metadata { read(&root,b"identity")? } else { copy(b"[]")? };
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let build = string(&rows,entries[i].key)?;
+        let _tag = key(&build)?;
+        if metadata {
+            let batch = part(&root,&build,b".batch")?;
+            let mut extra: Vec<u8> = vec_new();
+            add(&mut extra,b"batch",&batch,false)?;
+            let terms = field(&identities,item(&identities,0,1),&build);
+            add_value(&mut extra,b"lean_terms_sha256",&identities,terms)?;
+            let base = encoded(&rows,entries[i].value)?;
+            let delta = ordered_object(&extra)?;
+            let report = overlay(&base,&delta)?;
+            add(&mut fields,&build,&report,false)?;
+        } else {
+            let core = part(&root,&build,b".core")?;
+            let terms = part(&root,&build,b".terms")?;
+            let mut pair = writer();
+            put(&mut pair,b"[");
+            put_json(&mut pair,&core,item(&core,field(&core,0,b"fns"),22))?;
+            put(&mut pair,b",");
+            put(&mut pair,&terms);
+            put(&mut pair,b"]");
+            let record = finish(pair)?;
+            add(&mut fields,&build,&record,false)?;
+        }
+    }
+    ordered_object(&fields)
+}
+
+fn diagnostics(layout: &[u8], observed: &[u8], controls: bool) -> Option<Vec<u8>> uses alloc,io {
+    let changes = array_offsets(&layout,item(&layout,0,1))?;
+    let replies = array_offsets(&observed,item(&observed,0,2))?;
+    let mut edits: Vec<u8> = vec_new();
+    if replies.len() != (if controls { changes.len() } else { 0usize }) { return None; }
+    for i in 0usize..replies.len() {
+        if i >= replies.len() || i >= changes.len() { return None; }
+        let label = string(&layout,item(&layout,changes[i],0))?;
+        let result_text = string(&observed,replies[i])?;
+        if !equal(&result_text,&label) {
+            eprint_bytes(b"unrelated mutation failure\n");
+            return None;
+        }
+        add_value(&mut edits,&label,&layout,item(&layout,changes[i],1))?;
+    }
+    ordered_object(&edits)
+}
+
+fn selector(root: &[u8], build: &[u8], mutations: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let _id = key(&build)?;
+    let file = concat(&build,b".body")?;
+    let raw = load(&root,&file)?;
+    let digest = hex(&raw);
+    let layout = part(&root,&build,b".layout")?;
+    let observed = part(&root,&build,b".observed")?;
+    let edits = diagnostics(&layout,&observed,mutations)?;
+    let release = encoded(&observed,item(&observed,0,0))?;
+    let mut extra: Vec<u8> = vec_new();
+    let schedule = array_offsets(&layout,item(&layout,0,0))?;
+    if schedule.len() != 4 { return None; }
+    add(&mut extra,b"batch",&digest,true)?;
+    add_value(&mut extra,b"size_branch",&layout,schedule[0])?;
+    add_value(&mut extra,b"sample_start",&layout,schedule[1])?;
+    add_value(&mut extra,b"sample_compare",&layout,schedule[2])?;
+    add_value(&mut extra,b"mixed_destination",&layout,schedule[3])?;
+    if mutations { add(&mut extra,b"negative_controls",&edits,false)?; }
+    let fields = ordered_object(&extra)?;
+    overlay(&release,&fields)
+}
+
+fn selectors(root: &[u8], controls: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let mut reports: Vec<u8> = vec_new();
+    let reference = read(&root,b"residual.proof")?;
+    for i in 0usize..4 {
+        let build = name(i)?;
+        let entry = selector(&root,&build,controls)?;
+        let proof_data = part(&root,&build,b".proof")?;
+        for j in 1usize..3 {
+            if !same_encoded(&reference,item(&reference,0,j),&proof_data,item(&proof_data,0,j)) {
+                eprint_bytes(b"different selectors\n");
+                return None;
+            }
+        }
+        add(&mut reports,&build,&entry,false)?;
+    }
+    ordered_object(&reports)
+}
+
+fn plan(mode: &[u8], root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if equal(&mode,b"batch") {
+        let catalog_bytes = read(&root,b"proof_series/derivations.json")?;
+        return encoded(&catalog_bytes,field(&catalog_bytes,0,b"batch"));
+    }
+    let raw = load(&root,b"projection/catalog.json")?;
+    let h = hex(&raw);
+    if !equal(&h,b"573da2da65fe58ff9450b4285f302b1f1852e09ba52f65148a54f7c0ab477a9e") {
+        return None;
+    }
+    let catalog = checked(&raw)?;
+    let group = array_offsets(&catalog,field(&catalog,0,b"projection"))?;
+    if group.len() != 20 { return None; }
+    let mut rows: Vec<u8> = vec_new();
+    let selector_only = equal(&mode,b"selector");
+    if selector_only {
+        let extra = read(&root,b"proof_series/derivations.json")?;
+        let batch = field(&extra,0,b"batch");
+        add_value(&mut rows,b"AdaptiveSelector",&extra,field(&extra,batch,b"AdaptiveSelector"))?;
+    }
+    let count = if selector_only { 2usize } else { 20usize };
+    for i in 0usize..count {
+        if i >= group.len() { return None; }
+        let label = string(&catalog,item(&catalog,group[i],0))?;
+        add_value(&mut rows,&label,&catalog,item(&catalog,group[i],1))?;
+    }
+    ordered_object(&rows)
+}
+
+fn replacements(mode: &[u8], root: &[u8], build: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut fields: Vec<u8> = vec_new();
+    if equal(&mode,b"batch") {
+        let terms = read(&root,b"identity")?;
+        let rows = load(&root,b"AdaptiveBatchRows.lean")?;
+        add_value(&mut fields,b"AdaptiveBatchIdentity",&terms,item(&terms,0,0))?;
+        add(&mut fields,b"AdaptiveBatchRows",&rows,true)?;
+        return ordered_object(&fields);
+    }
+    let _id = key(&build)?;
+    let proof_data = part(&root,&build,b".proof")?;
+    add_value(&mut fields,b"AdaptiveSelectorRelease",&proof_data,item(&proof_data,0,0))?;
+    let extra = ordered_object(&fields)?;
+    if equal(&mode,b"selector") { return Some(extra); }
+    let data = read(&root,b"generated")?;
+    let coverage = read(&root,b"coverage")?;
+    if !same_encoded(&coverage,0,&data,field(&data,0,b"coverage")) { return None; }
+    let remainder = std::json_members::omit_fields(&data,0,b"[\"coverage\"]")?;
+    overlay(&remainder,&extra)
+}
+
+fn version(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = load(&root,b"version")?;
+    let span = std::byte_fields::trim_ascii(&raw);
+    if span.start >= span.end || span.end > raw.len() { return None; }
+    copy(&raw[span.start..span.end])
+}
+
+fn metadata(root: &[u8], out: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let rows = records(&root,true)?;
+    let prior = read(&out,b"adaptive-induction.json")?;
+    let lean = version(&root)?;
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"releases",&rows,false)?;
+    add(&mut data,b"prior",&prior,false)?;
+    add(&mut data,b"lean",&lean,true)?;
+    ordered_object(&data)
+}
+
+fn selector_report(root: &[u8], enabled: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let builds = selectors(&root,enabled)?;
+    let release = read(&root,b"residual.proof")?;
+    let tree = string(&release,item(&release,0,2))?;
+    let hash = hex(&tree);
+    let lean = version(&root)?;
+    if !std::bytes::starts_with(&lean,b"Lean (version 4.30.0,") { return None; }
+    let modules = read(&root,b"checks")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"lean",&lean,true)?;
+    add(&mut fields,b"modules",&modules,false)?;
+    add(&mut fields,b"builds",&builds,false)?;
+    add(&mut fields,b"tree_sha256",&hash,true)?;
+    add_value(&mut fields,b"core_controls",&release,item(&release,0,3))?;
+    add(&mut fields,b"scope",b"Core selector and normalized reduction for all bytes and lengths",true)?;
+    add(&mut fields,b"assumptions",b"[\"Equal flag and kind lengths at the selector gate on the sampled path\",\"Kind byte j in the Core slice is input byte j in the lifted ARM64 loads\",\"Core projection, Mach-O reader, ARM64 lifting and selection of packed lanes\"]",false)?;
+    let data = ordered_object(&fields)?;
+    pretty(&data)
+}
+
+fn total(out: &mut Vec<u8>, data: &[u8], k: &[u8], n: u64) -> Option<()> uses alloc {
+    let before = unsigned(&data,field(&data,0,&k))?;
+    if before > u64::MAX-n { return None; }
+    let mut count = writer();
+    number(&mut count,before+n);
+    let text = finish(count)?;
+    add(&mut out,&k,&text,false)
+}
+
+fn projected(root: &[u8], build: &[u8], output: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let input = selector(&root,&build,true)?;
+    let proof_data = part(&root,&build,b".proof")?;
+    let tree = string(&proof_data,item(&proof_data,0,2))?;
+    let tree_hash = hex(&tree);
+    let prior = load(&output,b"adaptive-batch.json")?;
+    let digest = hex(&prior);
+    let data = checked(&prior)?;
+    let prev = field(&data,field(&data,0,b"releases"),&build);
+    if !same_encoded(&input,field(&input,0,b"ofuda"),&data,field(&data,prev,b"ofuda")) {
+        eprint_bytes(b"source mismatch\n");
+        return None;
+    }
+    let lean = version(&root)?;
+    let expected = string(&data,field(&data,0,b"lean"))?;
+    if !equal(&expected,&lean) { eprint_bytes(b"Lean changed during verification\n"); return None; }
+    let checks = read(&root,b"checks")?;
+    let modules = member_offsets(&checks,0)?;
+    if modules.len() != 20 { return None; }
+    let mut reports = 0u64;
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let lines = array_offsets(&checks,field(&checks,modules[i].value,b"theorems"))?;
+        if lines.len() as u64 > u64::MAX-reports { return None; }
+        reports += lines.len() as u64;
+    }
+    let coverage = read(&root,b"coverage")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"variant",&build,true)?;
+    add_value(&mut fields,b"batch",&input,field(&input,0,b"batch"))?;
+    add_value(&mut fields,b"ofuda",&input,field(&input,0,b"ofuda"))?;
+    add(&mut fields,b"coverage",&coverage,false)?;
+    add(&mut fields,b"selector_tree",&tree_hash,true)?;
+    add_value(&mut fields,b"selector_core_edits",&proof_data,item(&proof_data,0,3))?;
+    add_value(&mut fields,b"selector_word_edits",&input,field(&input,0,b"negative_controls"))?;
+    add(&mut fields,b"lean",&lean,true)?;
+    add(&mut fields,b"modules",&checks,false)?;
+    add(&mut fields,b"batch_audit",&digest,true)?;
+    total(&mut fields,&data,b"total_modules",modules.len() as u64)?;
+    total(&mut fields,&data,b"total_reports",reports)?;
+    add(&mut fields,b"scope",b"projected ARM64 to typed Core, byte-backed inputs and bounded chunks",true)?;
+    add(&mut fields,b"outside",b"[\"Mach-O and Core extraction, specialization of the instruction semantics\",\"live-register projection, inter-block frame correspondence, packed lane selection\",\"valid descriptors and byte backing, aligned private stack, disjoint writes\",\"compiler replay, relinking and full path certificates in payment_verify.py\"]",false)?;
+    let result_text = ordered_object(&fields)?;
+    pretty(&result_text)
+}
+
+fn summary(doc: &[u8], output: &[u8], batch: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if batch {
+        let releases = member_offsets(&doc,field(&doc,0,b"releases"))?;
+        put(&mut out,b"Releases ");
+        for i in 0usize..releases.len() {
+            if i >= releases.len() { return None; }
+            if i > 0 { put(&mut out,b", "); }
+            let label = string(&doc,releases[i].key)?;
+            put(&mut out,&label);
+        }
+    } else {
+        let hash = string(&doc,field(&doc,0,b"batch"))?;
+        put(&mut out,b"Linked batch ");
+        put(&mut out,&hash);
+    }
+    put(&mut out,b"\nChecked modules ");
+    put_json(&mut out,&doc,field(&doc,0,b"total_modules"))?;
+    put(&mut out,b" dependency reports ");
+    put_json(&mut out,&doc,field(&doc,0,b"total_reports"))?;
+    if batch { put(&mut out,b"\nTrust assumptions in "); }
+    else { put(&mut out,b"\nProjection and assumptions in "); }
+    put(&mut out,&output);
+    if batch { put(&mut out,b"/adaptive-batch.json\n"); }
+    else { put(&mut out,b"/residual.json\n"); }
+    finish(out)
+}
+
+pub fn command(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() <= 6 { return None; }
+    if equal(&mode,b"proof-body") { return body(); }
+    if equal(&mode,b"proof-delta") || equal(&mode,b"proof-function") || equal(&mode,b"proof-core") {
+        return program(&mode);
+    }
+    if equal(&mode,b"proof-graph") || equal(&mode,b"proof-terms") {
+        let input = doc(2)?;
+        return encoded(&input,item(&input,0,if equal(&mode,b"proof-graph") { 1usize } else { 2usize }));
+    }
+    if equal(&mode,b"proof-batch") { let input = doc(2)?; return pretty(&input); }
+    let root = path_argument(2)?;
+    if equal(&mode,b"proof-records") { return records(&root,false); }
+    let label = path_argument(3)?;
+    if equal(&mode,b"proof-plan") { return plan(&label,&root); }
+    if equal(&mode,b"proof-metadata") { return metadata(&root,&label); }
+    if equal(&mode,b"proof-selectors") { return selector_report(&root,equal(&label,b"1")); }
+    let extra = path_argument(4)?;
+    if equal(&mode,b"proof-summary") {
+        let data = doc(2)?;
+        return summary(&data,&label,equal(&extra,b"batch"));
+    }
+    if equal(&mode,b"proof-project") { return projected(&root,&label,&extra); }
+    if equal(&mode,b"proof-sources") {
+        let local = path_argument(5)?;
+        let schedule = plan(&label,&local)?;
+        let generated = replacements(&label,&root,&extra)?;
+        return std::lean_project::collect(&local,&schedule,&generated,33554432);
+    }
+    None
+}

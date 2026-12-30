@@ -3,6 +3,27 @@ use std::bytes::copy;
 use std::bytes::ends_with;
 use std::lean_tokens::module_path;
 
+pub fn proposals(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 3 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    while at < data.len() decreases data.len()-at {
+        let stop = std::bytes::find(&data,b"\0",at);
+        if stop <= at || stop >= data.len() { return None; }
+        let split = std::bytes::find(&data,b"\n",at);
+        if split <= at || split >= stop { return None; }
+        let name = copy(&data[at..split])?;
+        if !std::lean_tokens::identifier(&name,true) { return None; }
+        let text = copy(&data[split+1..stop])?;
+        if !std::utf8::valid(&text) { return None; }
+        std::json_members::add(&mut fields,&name,&text,true)?;
+        at = stop+1;
+    }
+    let doc = std::json_members::ordered_object(&fields)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}
+
 pub fn module_name(file: &[u8]) -> Option<Vec<u8>> {
     if file.len() <= 5 || !ends_with(&file,b".lean") { return None; }
     let mut name = copy(&file[0..file.len()-5])?;
@@ -56,6 +77,33 @@ pub fn selected(root: &[u8], names: &[u8], bytes_per_file: usize) -> Option<Vec<
         append(&mut fields,&root,&file,&name,bytes_per_file)?;
     }
     let doc = std::json_members::object(&fields)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}
+
+pub fn reports(root: &[u8], sources: &[u8], completed: &[u8], bytes_per_file: usize)
+    -> Option<Vec<u8>>
+{
+    if root.len() == 0 { return None; }
+    let input = std::json_text::compact(&sources)?;
+    let table = std::json_object::index(&input,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    for i in 0usize..table.keys.len() {
+        let row = std::byte_fields::text_line(&completed,at)?;
+        if row.start >= row.end || row.end > completed.len() { return None; }
+        let name = copy(&completed[row.start..row.end])?;
+        if !std::lean_tokens::identifier(&name,true) { return None; }
+        let pos = std::json_object::get(&table,&name)?;
+        if pos >= input.len() || input[pos] != 34 { return None; }
+        let file = std::bytes::concat(&name,b".log")?;
+        append(&mut fields,&root,&file,&name,bytes_per_file)?;
+        at = row.next;
+    }
+    if at != completed.len() { return None; }
+    // The count is fixed by the source map. Duplicate completions
+    // would also imply a missing module. Reject both before publishing.
+    let doc = std::json_members::ordered_object(&fields)?;
     if doc.len() < 2 { return None; }
     Some(doc)
 }

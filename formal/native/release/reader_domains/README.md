@@ -5,7 +5,23 @@ repository Lean toolchain on PATH.
 
     READER_DOMAIN_CHECK_LEAN=1 sh formal/native/release/reader_domains/test.sh
 
-[The release host](../normal_effects.py) collects observations from the
+To check the linked collection, tagged and span readers together, run
+
+```sh
+release=formal/native/release
+sh "$release/reader_entries/test.sh"
+sh "$release/reader_observations.sh" --image "$IMAGE" --core "$CORE" --out "$OUT"
+sh "$release/reader_observations.sh" --image "$IMAGE" --core "$CORE" --out "$RECHECK" \
+    --replay "$OUT/reader-domains/domains.json"
+```
+
+The [driver](../reader_observations.sh) submits the same twelve walks to
+the return theorem generators and the domain checker. It compares the
+regenerated manifest to the supplied JSON on replay. The
+[full container check](../container_entries/README.md) additionally
+checks every callee and all seven groups in dependency order.
+
+[The entry checker](../reader_entries/src/main.mkt) collects observations from the
 [reader interpreter](../reader_calls/) immediately before each callee changes
 the state.
 The checker receives the image and canonical Core digests, an ordered list of

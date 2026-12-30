@@ -71,3 +71,33 @@ for mode in c s; do
     done
 done
 echo 'Matched 51 structured trees and refused 39 invalid execution bodies.'
+
+printf ':helper-s' > key
+printf 'function word (x,carry) = { let y : bits(1) = [x[0]]; return((y, carry)) }' >program
+"$bin" key program > tree
+jq -e '. == ["word",["x","carry"],[
+    ["assign","y",["slice",["var","x"],["lit","0"],["lit","0"]],true],
+    ["return",["pair",["var","y"],["var","carry"]]]]]' tree >/dev/null
+for bad in 'function X x = { return(x) } }' 'function X x = { return(wireTuple(x,x)) }' \
+           'function X x = { return(wireRRX(x)) }' 'function X x = { let a = x return(a) }'; do
+    printf '%s' "$bad" > program
+    reject
+done
+printf ':flat-s' > key
+printf 'function F() = { if a then { if b then { return(y) } } else { return(x) } }' >program
+"$bin" key program > tree
+jq -e '.[2] == [["test",["var","a"],5],["test",["var","b"],4],
+    ["return",["var","y"]],["jump",4],["jump",6],["return",["var","x"]]]' tree >/dev/null
+printf ':enable-s' > key
+printf 'function HaveEL(el) = true' >program
+"$bin" key program > tree
+jq -e '. == ["HaveEL",["el"],[["return",["var","true"]]]]' tree >/dev/null
+printf 'function F() = { except.syndrome[7 .. 4] = y; throw(Error_Undefined()) }' >program
+"$bin" key program > tree
+jq -e '.[2] == [["patch",["lit","7"],["lit","4"],["var","y"]],["undefined"]]' tree >/dev/null
+for bad in 'function HaveEL(el) = false' 'function F() = { throw(Error_Wrong()) }' \
+           'function F() = { except.data[2 .. 1] = x }'; do
+    printf '%s' "$bad" > program
+    reject
+done
+echo 'Matched nested and flattened helper definitions, enable decisions and seven rejections.'

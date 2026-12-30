@@ -1,0 +1,846 @@
+// Interpret the five adaptive fast-row functions over symbolic inputs.
+// The independent row model supplies 22 input symbols, the expected
+// status code and twelve result limbs. Reuse those same input IDs here.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::field;
+use std::json::item;
+use std::json::only_member;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+
+struct Term {
+    op: Vec<u8>,
+    width: usize,
+    args: Vec<usize>,
+    extra: Vec<u8>,
+}
+
+struct State {
+    terms: Vec<Term>,
+    expected: [usize;13],
+    checks: Vec<usize>,
+    visited: Vec<[usize;2]>,
+    change: [usize;2],
+    changed: bool,
+}
+
+fn push(list: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,id);
+    Some(())
+}
+
+fn term(state: &mut State, op: &[u8], width: usize, args: &[usize], extra: &[u8])
+    -> Option<usize> uses alloc
+{
+    let mut children: Vec<usize> = vec_new();
+    let next = state.terms.len();
+    for i in 0usize..args.len() {
+        if args[i] >= next { return None; }
+        push(&mut children,args[i])?;
+    }
+    let row = Term { op:copy(&op)?,width:width,args:children,extra:copy(&extra)? };
+    let room = vec_try_reserve(&mut state.terms,1);
+    if !room { return None; }
+    vec_push(&mut state.terms,row);
+    Some(next)
+}
+
+fn literal_bits(width: usize, n: u64) -> Option<Vec<u8>> uses alloc {
+    let length = if width == 0 { 1usize } else { width };
+    if length > 64 { return None; }
+    let mut out = writer();
+    let mut value = n;
+    put(&mut out,b",\"");
+    for i in 0usize..length {
+        if (value & 1) == 0 { put(&mut out,b"0"); }
+        else { put(&mut out,b"1"); }
+        value = value >> 1;
+    }
+    if value != 0 { return None; }
+    put(&mut out,b"\"");
+    finish(out)
+}
+
+fn literal(s: &mut State, width: usize, n: u64) -> Option<usize> uses alloc {
+    let bits = literal_bits(width,n)?;
+    let none: Vec<usize> = vec_new();
+    term(&mut s,b"literal",width,&none,&bits)
+}
+
+fn width(s: &State, i: usize) -> Option<usize> {
+    if i >= s.terms.len() { return None; }
+    Some(s.terms[i].width)
+}
+
+fn binary(s: &mut State, op: &[u8], a: usize, b: usize) -> Option<usize> uses alloc {
+    let size = width(&s,a)?;
+    if width(&s,b)? != size { return None; }
+    let args = [a,b];
+    let word = equal(&op,b"bvadd") || equal(&op,b"bvsub") || equal(&op,b"bvand")
+               || equal(&op,b"bvlshr");
+    if word && size == 0 { return None; }
+    term(&mut s,&op,if word { size } else { 0usize },&args,b"")
+}
+
+fn negate(s: &mut State, x: usize) -> Option<usize> uses alloc {
+    if width(&s,x)? != 0 { return None; }
+    let args = [x];
+    term(&mut s,b"not",0,&args,b"")
+}
+
+fn choose(s: &mut State, test: usize, a: usize, b: usize) -> Option<usize> uses alloc {
+    let size = width(&s,a)?;
+    if width(&s,test)? != 0 || width(&s,b)? != size { return None; }
+    if a == b { return Some(a); }
+    let args = [test,a,b];
+    term(&mut s,b"ite",size,&args,b"")
+}
+
+fn reference(doc: &[u8], change: [usize;2]) -> Option<State> uses alloc {
+    let root = array_offsets(&doc,0)?;
+    if root.len() != 3 { return None; }
+    let rows = array_offsets(&doc,root[0])?;
+    let inputs = array_offsets(&doc,root[1])?;
+    let results = array_offsets(&doc,root[2])?;
+    if inputs.len() != 22 || results.len() != 13 || rows.len() < 22 { return None; }
+    let mut s = State { terms:vec_new(),expected:[0usize;13],checks:vec_new(),
+                        visited:vec_new(),change:change,changed:false };
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() < 2 { return None; }
+        let name = string(&doc,row[0])?;
+        let size = unsigned(&doc,row[1])? as usize;
+        if i < 22 {
+            if i >= inputs.len() || unsigned(&doc,inputs[i])? != i as u64 { return None; }
+            let want = if i == 21 { 0usize } else if i == 12 || i == 19 { 8usize } else { 64usize };
+            if !equal(&name,b"input") || size != want || row.len() != 2 { return None; }
+        } else if equal(&name,b"input") { return None; }
+        let suffix = if equal(&name,b"extract") { 2usize }
+                     else if equal(&name,b"zero_extend") || equal(&name,b"literal") { 1usize }
+                     else { 0usize };
+        if row.len() < 2 || suffix > row.len()-2 { return None; }
+        let stop = row.len()-suffix;
+        let mut args: Vec<usize> = vec_new();
+        let mut extra = writer();
+        for j in 2usize..row.len() {
+            if j >= row.len() { return None; }
+            if j < stop {
+                let child = unsigned(&doc,row[j])? as usize;
+                push(&mut args,child)?;
+            } else {
+                let value = std::json_value::encoded(&doc,row[j])?;
+                put(&mut extra,b",");
+                put(&mut extra,&value);
+            }
+        }
+        let raw = finish(extra)?;
+        let id = term(&mut s,&name,size,&args,&raw)?;
+        if id != i { return None; }
+    }
+    for i in 0usize..13usize {
+        if i >= results.len() { return None; }
+        let k = unsigned(&doc,results[i])? as usize;
+        if width(&s,k)? != 64 { return None; }
+        s.expected[i] = k;
+    }
+    Some(s)
+}
+
+// Emit only reachable expressions, in the order in which the circuit
+// compiler first sees each operand. Unused assignments allocate no bits.
+fn emit(s: &State, root: usize, concrete: bool, assignment: &[u64;22]) -> Option<Vec<u8>> uses alloc {
+    let mut edges: Vec<[usize;2]> = vec_new();
+    let mut mapped: Vec<usize> = vec_new();
+    for i in 0usize..s.terms.len() {
+        push(&mut mapped,usize::MAX)?;
+        if i >= s.terms.len() { return None; }
+        for j in 0usize..s.terms[i].args.len() {
+            if i >= s.terms.len() || j >= s.terms[i].args.len() { return None; }
+            let child = s.terms[i].args[j];
+            if child >= i { return None; }
+            let room = vec_try_reserve(&mut edges,1);
+            if !room { return None; }
+            vec_push(&mut edges,[i,child]);
+        }
+    }
+    let roots = [root];
+    let order = std::graph::postorder(s.terms.len(),&edges,&roots)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let k = order[i];
+        if k >= mapped.len() || k >= s.terms.len() { return None; }
+        mapped[k] = i;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        let size = s.terms[k].width;
+        if concrete && k < 22 {
+            let bits = literal_bits(size,assignment[k])?;
+            put(&mut out,b"\"literal\",");
+            number(&mut out,size as u64);
+            put(&mut out,&bits);
+        } else {
+            let op = std::json_string::encode(&s.terms[k].op)?;
+            put(&mut out,&op);
+            put(&mut out,b",");
+            number(&mut out,size as u64);
+            for j in 0usize..s.terms[k].args.len() {
+                if k >= s.terms.len() || j >= s.terms[k].args.len() { return None; }
+                let x = s.terms[k].args[j];
+                if x >= mapped.len() || mapped[x] >= i { return None; }
+                put(&mut out,b",");
+                number(&mut out,mapped[x] as u64);
+            }
+            if k >= s.terms.len() { return None; }
+            put(&mut out,&s.terms[k].extra);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+// A local is either absent, scalar, a Wide pair, or the twelve words
+// of a ledger. Slot zero gives the number of following expression IDs.
+struct Frame {
+    locals: Vec<[usize;13]>,
+    guard: usize,
+    active: bool,
+}
+
+struct Exit {
+    guard: usize,
+    value: [usize;13],
+    ledger: [usize;13],
+}
+
+fn scalar(id: usize) -> [usize;13] {
+    let mut value = [0usize;13];
+    value[0] = 1;
+    value[1] = id;
+    value
+}
+
+fn one(value: [usize;13]) -> Option<usize> {
+    if value[0] != 1 { return None; }
+    Some(value[1])
+}
+
+fn read_field(slot: [usize;13], j: usize) -> Option<[usize;13]> {
+    if slot[0] == 2 {
+        if j > 1 { return None; }
+        return Some(scalar(slot[j+1]));
+    }
+    if slot[0] != 12 || j >= 7 { return None; }
+    let offsets = [1usize,2,4,6,8,9,11];
+    let index = offsets[j];
+    if index > 11 { return None; }
+    let mut value = scalar(slot[index]);
+    if j != 0 && j != 4 {
+        value[0] = 2;
+        value[2] = slot[index+1];
+    }
+    Some(value)
+}
+
+fn write_field(frame: &mut Frame, j: usize, value: [usize;13]) -> Option<()> {
+    if frame.locals.len() == 0 || j >= 7 { return None; }
+    let mut slot = frame.locals[0];
+    if slot[0] != 12 { return None; }
+    let offsets = [1usize,2,4,6,8,9,11];
+    let index = offsets[j];
+    if index > 11 { return None; }
+    if j == 0 || j == 4 {
+        if value[0] != 1 { return None; }
+    } else {
+        if value[0] != 2 { return None; }
+        slot[index+1] = value[2];
+    }
+    slot[index] = value[1];
+    frame.locals[0] = slot;
+    Some(())
+}
+
+fn local(frame: &Frame, id: usize) -> Option<[usize;13]> {
+    if id >= frame.locals.len() { return None; }
+    let value = frame.locals[id];
+    if value[0] == 0 { return None; }
+    Some(value)
+}
+
+fn assign(frame: &mut Frame, id: usize, value: [usize;13]) -> Option<()> {
+    if id >= frame.locals.len() { return None; }
+    frame.locals[id] = value;
+    Some(())
+}
+
+fn selected(doc: &[u8], p: usize) -> Option<usize> uses alloc {
+    if unsigned(&doc,field(&doc,p,b"local"))? != 0 { return None; }
+    let path = array_offsets(&doc,field(&doc,p,b"proj"))?;
+    if path.len() != 1 { return None; }
+    Some(unsigned(&doc,field(&doc,path[0],b"Field"))? as usize)
+}
+
+fn integer(doc: &[u8], p: usize) -> Option<u64> uses alloc {
+    let digits = string(&doc,field(&doc,p,b"value"))?;
+    std::decimal::canonical_u64(&digits)
+}
+
+fn operand(s: &mut State, f: &Frame, doc: &[u8], p: usize) -> Option<[usize;13]> uses alloc {
+    let op = only_member(&doc,p)?;
+    if is_value(&doc,op.key,b"\"Copy\"") {
+        return local(&f,unsigned(&doc,op.value)? as usize);
+    }
+    if !is_value(&doc,op.key,b"\"Const\"") { return None; }
+    let c = only_member(&doc,op.value)?;
+    if is_value(&doc,c.key,b"\"Bool\"") {
+        let bit = boolean(&doc,c.value)?;
+        let id = literal(&mut s,0,if bit { 1u64 } else { 0u64 })?;
+        return Some(scalar(id));
+    }
+    if !is_value(&doc,c.key,b"\"Int\"") { return None; }
+    let ty = field(&doc,c.value,b"ty");
+    let size = if is_value(&doc,ty,b"\"U64\"") { 64usize }
+               else if is_value(&doc,ty,b"\"U8\"") { 8usize } else { return None; };
+    let id = literal(&mut s,size,integer(&doc,c.value)?)?;
+    Some(scalar(id))
+}
+
+fn argument(s: &mut State, f: &Frame, doc: &[u8], p: usize) -> Option<usize> uses alloc {
+    let value = operand(&mut s,&f,&doc,p)?;
+    one(value)
+}
+
+fn check(s: &mut State, active: usize, condition: usize) -> Option<()> uses alloc {
+    let claim = binary(&mut s,b"=>",active,condition)?;
+    push(&mut s.checks,claim)
+}
+
+fn operation(s: &mut State, f: &Frame, doc: &[u8], p: usize, change: bool) -> Option<usize> uses alloc {
+    let left = field(&doc,p,b"lhs");
+    let right = field(&doc,p,b"rhs");
+    let a = argument(&mut s,&f,&doc,left)?;
+    let b = argument(&mut s,&f,&doc,right)?;
+    let name = string(&doc,field(&doc,p,b"op"))?;
+    if change {
+        if !equal(&name,b"Sub") && !equal(&name,b"AddWrap") { return None; }
+        s.changed = true;
+    }
+    if change || equal(&name,b"Add") || equal(&name,b"AddWrap") {
+        let sum = binary(&mut s,b"bvadd",a,b)?;
+        if change || equal(&name,b"Add") {
+            let safe = binary(&mut s,b"bvuge",sum,a)?;
+            check(&mut s,f.guard,safe)?;
+        }
+        return Some(sum);
+    }
+    if equal(&name,b"Sub") {
+        let safe = binary(&mut s,b"bvuge",a,b)?;
+        check(&mut s,f.guard,safe)?;
+        return binary(&mut s,b"bvsub",a,b);
+    }
+    if equal(&name,b"Div") || equal(&name,b"Rem") {
+        let c = field(&doc,right,b"Const");
+        let divisor = integer(&doc,field(&doc,c,b"Int"))?;
+        let shift = if divisor == 2 { 1u64 } else if divisor == 4 { 2u64 }
+                    else if divisor == 8 { 3u64 } else { return None; };
+        let size = width(&s,a)?;
+        if size != width(&s,b)? || divisor == 0 { return None; }
+        if equal(&name,b"Div") {
+            let n = literal(&mut s,size,shift)?;
+            return binary(&mut s,b"bvlshr",a,n);
+        }
+        let mask = literal(&mut s,size,divisor-1)?;
+        return binary(&mut s,b"bvand",a,mask);
+    }
+    if equal(&name,b"Eq") { return binary(&mut s,b"=",a,b); }
+    if equal(&name,b"Ne") { return binary(&mut s,b"distinct",a,b); }
+    if equal(&name,b"Lt") { return binary(&mut s,b"bvult",a,b); }
+    if equal(&name,b"Le") { return binary(&mut s,b"bvule",a,b); }
+    if equal(&name,b"Gt") { return binary(&mut s,b"bvugt",a,b); }
+    None
+}
+
+fn expression(s: &mut State, f: &Frame, doc: &[u8], pos: usize, change: bool)
+    -> Option<[usize;13]> uses alloc
+{
+    let op = only_member(&doc,pos)?;
+    let p = op.value;
+    if is_value(&doc,op.key,b"\"Binary\"") {
+        let id = operation(&mut s,&f,&doc,p,change)?;
+        return Some(scalar(id));
+    }
+    if change { return None; }
+    if is_value(&doc,op.key,b"\"Use\"") { return operand(&mut s,&f,&doc,p); }
+    if is_value(&doc,op.key,b"\"Load\"") { return read_field(local(&f,0)?,selected(&doc,p)?); }
+    if is_value(&doc,op.key,b"\"Struct\"") {
+        let fields = array_offsets(&doc,field(&doc,p,b"fields"))?;
+        if fields.len() != 2 || unsigned(&doc,field(&doc,p,b"ty"))? != 0 { return None; }
+        let mut value = [0usize;13];
+        value[0] = 2;
+        value[1] = argument(&mut s,&f,&doc,fields[0])?;
+        value[2] = argument(&mut s,&f,&doc,fields[1])?;
+        return Some(value);
+    }
+    let arg = argument(&mut s,&f,&doc,field(&doc,p,b"arg"))?;
+    if is_value(&doc,op.key,b"\"Unary\"") && is_value(&doc,field(&doc,p,b"op"),b"\"Not\"") {
+        let id = negate(&mut s,arg)?;
+        return Some(scalar(id));
+    }
+    if is_value(&doc,op.key,b"\"Cast\"") && is_value(&doc,field(&doc,p,b"to"),b"\"U64\"")
+       && !boolean(&doc,field(&doc,p,b"wrapping"))? && width(&s,arg)? == 8 {
+        let args = [arg];
+        let id = term(&mut s,b"zero_extend",64,&args,b",56")?;
+        return Some(scalar(id));
+    }
+    None
+}
+
+fn merge(s: &mut State, condition: usize, yes: [usize;13], no: [usize;13])
+    -> Option<[usize;13]> uses alloc
+{
+    if yes[0] == 0 || no[0] == 0 { return Some([0usize;13]); }
+    if yes[0] != no[0] || yes[0] > 12 { return None; }
+    let mut value = yes;
+    for j in 1usize..yes[0]+1 {
+        if j >= 13 { return None; }
+        value[j] = choose(&mut s,condition,yes[j],no[j])?;
+    }
+    Some(value)
+}
+
+fn fork(f: &Frame, guard: usize) -> Option<Frame> uses alloc {
+    let mut slots: Vec<[usize;13]> = vec_new();
+    for i in 0usize..f.locals.len() {
+        let room = vec_try_reserve(&mut slots,1);
+        if !room { return None; }
+        vec_push(&mut slots,f.locals[i]);
+    }
+    Some(Frame { locals:slots,guard:guard,active:true })
+}
+
+fn join(s: &mut State, condition: usize, yes: Frame, no: Frame) -> Option<Frame> uses alloc {
+    if !yes.active { return Some(no); }
+    if !no.active { return Some(yes); }
+    if yes.locals.len() != no.locals.len() { return None; }
+    let mut slots: Vec<[usize;13]> = vec_new();
+    for i in 0usize..yes.locals.len() {
+        if i >= no.locals.len() || i >= yes.locals.len() { return None; }
+        let value = merge(&mut s,condition,yes.locals[i],no.locals[i])?;
+        let room = vec_try_reserve(&mut slots,1);
+        if !room { return None; }
+        vec_push(&mut slots,value);
+    }
+    let guard = binary(&mut s,b"or",yes.guard,no.guard)?;
+    Some(Frame { locals:slots,guard:guard,active:true })
+}
+
+fn name(fid: usize) -> Option<Vec<u8>> uses alloc {
+    if fid == 16 { return copy(b"add_room"); }
+    if fid == 18 { return copy(b"valid_payment"); }
+    if fid == 19 { return copy(b"valid_maintenance"); }
+    if fid == 20 { return copy(b"record_mixed"); }
+    if fid == 21 { return copy(b"record_room"); }
+    None
+}
+
+fn frame(doc: &[u8], fid: usize, guard: usize) -> Option<Frame> uses alloc {
+    let p = item(&doc,0,fid);
+    let label = field(&doc,p,b"name");
+    let members = std::json_value::member_offsets(&doc,label)?;
+    if members.len() != 2 { return None; }
+    let want = name(fid)?;
+    let actual = string(&doc,field(&doc,label,b"name"))?;
+    if !equal(&want,&actual) || !is_value(&doc,field(&doc,label,b"module"),b"\"reconciliation\"") {
+        return None;
+    }
+    let params = array_offsets(&doc,field(&doc,p,b"params"))?;
+    let locals = array_offsets(&doc,field(&doc,p,b"locals"))?;
+    let count = if fid == 21 { 11usize } else if fid == 20 { 10usize }
+                else if fid == 18 { 6usize } else { 2usize };
+    if count != params.len() || locals.len() < count || locals.len() > 1024 { return None; }
+    for i in 0usize..count {
+        if i >= params.len() || unsigned(&doc,field(&doc,params[i],b"local"))? != i as u64 { return None; }
+        let mode = field(&doc,params[i],b"mode");
+        let fields = std::json_value::member_offsets(&doc,params[i])?;
+        if fields.len() != 2 { return None; }
+        if i == 0 && fid >= 20 {
+            if !is_value(&doc,mode,b"\"RefMut\"") { return None; }
+        } else if !is_value(&doc,mode,b"\"Value\"") { return None; }
+    }
+    let mut slots: Vec<[usize;13]> = vec_new();
+    for i in 0usize..locals.len() {
+        let room = vec_try_reserve(&mut slots,1);
+        if !room { return None; }
+        vec_push(&mut slots,[0usize;13]);
+    }
+    Some(Frame { locals:slots,guard:guard,active:true })
+}
+
+fn bind(s: &mut State, doc: &[u8], p: usize, caller: &Frame, fid: usize)
+    -> Option<Frame> uses alloc
+{
+    let mut called = frame(&doc,fid,caller.guard)?;
+    let args = array_offsets(&doc,field(&doc,p,b"args"))?;
+    let function = item(&doc,0,fid);
+    let params = array_offsets(&doc,field(&doc,function,b"params"))?;
+    if params.len() != args.len() || !is_value(&doc,field(&doc,p,b"ghost_args"),b"[]") { return None; }
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        let arg = only_member(&doc,args[i])?;
+        if i == 0 && fid == 20 {
+            if !is_value(&doc,arg.key,b"\"Mut\"") ||
+               !is_value(&doc,arg.value,b"{\"local\":0,\"proj\":[]}") { return None; }
+            let ledger = local(&caller,0)?;
+            assign(&mut called,i,ledger)?;
+        } else {
+            if !is_value(&doc,arg.key,b"\"Value\"") { return None; }
+            let value = operand(&mut s,&caller,&doc,arg.value)?;
+            assign(&mut called,i,value)?;
+        }
+    }
+    Some(called)
+}
+
+fn returned(s: &mut State, entries: &[Exit], active: usize) -> Option<Exit> uses alloc {
+    if entries.len() == 0 { return None; }
+    let mut guards: Vec<usize> = vec_new();
+    for i in 0usize..entries.len() {
+        push(&mut guards,entries[i].guard)?;
+    }
+    let any = term(&mut s,b"or",0,&guards,b"")?;
+    check(&mut s,active,any)?;
+    if entries.len() == 0 { return None; }
+    let last = entries.len()-1;
+    let mut value = entries[last].value;
+    let mut ledger = entries[last].ledger;
+    for i in 0usize..last {
+        if i >= last { return None; }
+        let j = last-1-i;
+        if j >= entries.len() { return None; }
+        value = merge(&mut s,entries[j].guard,entries[j].value,value)?;
+        ledger = merge(&mut s,entries[j].guard,entries[j].ledger,ledger)?;
+    }
+    Some(Exit { guard:active,value:value,ledger:ledger })
+}
+
+fn record(s: &mut State, fid: usize, id: usize) -> Option<()> uses alloc {
+    for i in 0usize..s.visited.len() {
+        let row = s.visited[i];
+        if row[0] == fid && row[1] == id { return Some(()); }
+    }
+    let room = vec_try_reserve(&mut s.visited,1);
+    if !room { return None; }
+    vec_push(&mut s.visited,[fid,id]);
+    Some(())
+}
+
+fn outcome(s: &mut State, f: &Frame, doc: &[u8], p: usize, change: bool, fid: usize)
+    -> Option<[usize;13]> uses alloc
+{
+    let raw = field(&doc,p,b"value");
+    let value = operand(&mut s,&f,&doc,raw)?;
+    if !change { return Some(value); }
+    s.changed = true;
+    if fid == 18 || fid == 19 {
+        if width(&s,one(value)?)? != 0 { return None; }
+        let yes = literal(&mut s,0,1)?;
+        return Some(scalar(yes));
+    }
+    let num = field(&doc,field(&doc,raw,b"Const"),b"Int");
+    if width(&s,one(value)?)? != 8 || integer(&doc,num)? == 3 { return None; }
+    let bad = literal(&mut s,8,3)?;
+    Some(scalar(bad))
+}
+
+// Branch guards survive early returns. Each call collects its own exits
+// and merges them in reverse order. The only mutable argument is ledger 0.
+fn execute(s: &mut State, doc: &[u8], block: usize, fid: usize, incoming: Frame,
+           exits: &mut Vec<Exit>, depth: usize) -> Option<Frame> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let rows = array_offsets(&doc,block)?;
+    let mut f = incoming;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let kind = only_member(&doc,field(&doc,rows[i],b"kind"))?;
+        let p = kind.value;
+        if !is_value(&doc,kind.key,b"\"Ghost\"") {
+            let site = unsigned(&doc,field(&doc,rows[i],b"site"))? as usize;
+            record(&mut s,fid,site)?;
+            let edit = s.change[0] == fid && s.change[1] == site;
+            if is_value(&doc,kind.key,b"\"Return\"") {
+                let value = outcome(&mut s,&f,&doc,p,edit,fid)?;
+                let ledger = local(&f,0)?;
+                let room = vec_try_reserve(&mut exits,1);
+                if !room { return None; }
+                vec_push(&mut exits,Exit { guard:f.guard,value:value,ledger:ledger });
+                f.active = false;
+                return Some(f);
+            } else if is_value(&doc,kind.key,b"\"Let\"") {
+                let value = expression(&mut s,&f,&doc,field(&doc,p,b"rv"),edit)?;
+                let dst = unsigned(&doc,field(&doc,p,b"dst"))? as usize;
+                assign(&mut f,dst,value)?;
+            } else if is_value(&doc,kind.key,b"\"Assign\"") {
+                if fid < 20 { return None; }
+                let slot = selected(&doc,field(&doc,p,b"place"))?;
+                let value = operand(&mut s,&f,&doc,field(&doc,p,b"src"))?;
+                write_field(&mut f,slot,value)?;
+            } else if is_value(&doc,kind.key,b"\"Call\"") {
+                let callee = field(&doc,p,b"callee");
+                let id = unsigned(&doc,field(&doc,callee,b"Fn"))? as usize;
+                if id >= fid || depth == 0 { return None; }
+                let called = bind(&mut s,&doc,p,&f,id)?;
+                let body = field(&doc,item(&doc,0,id),b"body");
+                let mut answers: Vec<Exit> = vec_new();
+                let stopped = execute(&mut s,&doc,body,id,called,&mut answers,depth-1)?;
+                if stopped.active { return None; }
+                let ret = returned(&mut s,&answers,f.guard)?;
+                if id == 20 { assign(&mut f,0,ret.ledger)?; }
+                let dst = unsigned(&doc,field(&doc,p,b"dst"))? as usize;
+                assign(&mut f,dst,ret.value)?;
+            } else if is_value(&doc,kind.key,b"\"If\"") {
+                let test = argument(&mut s,&f,&doc,field(&doc,p,b"cond"))?;
+                if depth == 0 { return None; }
+                let left = binary(&mut s,b"and",f.guard,test)?;
+                let yes = fork(&f,left)?;
+                let then_body = field(&doc,p,b"then_block");
+                let first = execute(&mut s,&doc,then_body,fid,yes,&mut exits,depth-1)?;
+                let other = negate(&mut s,test)?;
+                let right = binary(&mut s,b"and",f.guard,other)?;
+                let no = fork(&f,right)?;
+                let else_body = field(&doc,p,b"else_block");
+                let second = execute(&mut s,&doc,else_body,fid,no,&mut exits,depth-1)?;
+                f = join(&mut s,test,first,second)?;
+                if !f.active { return Some(f); }
+            } else { return None; }
+        }
+    }
+    Some(f)
+}
+
+fn obligation(s: &mut State, doc: &[u8]) -> Option<usize> uses alloc {
+    let active = literal(&mut s,0,1)?;
+    let mut f = frame(&doc,21,active)?;
+    let ledger = [12usize,0,1,2,3,4,5,6,7,8,9,10,11];
+    assign(&mut f,0,ledger)?;
+    for i in 1usize..11usize { assign(&mut f,i,scalar(i+11))?; }
+    let mut exits: Vec<Exit> = vec_new();
+    let body = field(&doc,item(&doc,0,21),b"body");
+    let stopped = execute(&mut s,&doc,body,21,f,&mut exits,64)?;
+    if stopped.active { return None; }
+    let actual = returned(&mut s,&exits,active)?;
+    let code = s.expected[0];
+    let args = [code];
+    let status = term(&mut s,b"extract",8,&args,b",7,0")?;
+    let same = binary(&mut s,b"=",one(actual.value)?,status)?;
+    push(&mut s.checks,same)?;
+    let zero = literal(&mut s,64,0)?;
+    let success = binary(&mut s,b"=",code,zero)?;
+    if actual.ledger[0] != 12 { return None; }
+    for i in 1usize..13usize {
+        // Preserve the explicit status guard even for an unchanged word.
+        let values = [success,s.expected[i],i-1];
+        let expected = term(&mut s,b"ite",64,&values,b"")?;
+        let matches = binary(&mut s,b"=",actual.ledger[i],expected)?;
+        push(&mut s.checks,matches)?;
+    }
+    let max = literal(&mut s,64,u64::MAX)?;
+    let counters = [3usize,5,7,8,10];
+    let mut bounds = [0usize;5];
+    for i in 0usize..5usize { bounds[i] = binary(&mut s,b"distinct",counters[i],max)?; }
+    let room = term(&mut s,b"and",0,&bounds,b"")?;
+    let mut checks: Vec<usize> = vec_new();
+    for i in 0usize..s.checks.len() { push(&mut checks,s.checks[i])?; }
+    let all = term(&mut s,b"and",0,&checks,b"")?;
+    let failed = negate(&mut s,all)?;
+    binary(&mut s,b"and",room,failed)
+}
+// Count syntax independently of symbolic execution. Repeated calls
+// count a site once. A duplicate site or an unreachable statement
+// prevents the two counts from agreeing.
+fn count(doc: &[u8], block: usize, depth: usize) -> Option<usize> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let rows = array_offsets(&doc,block)?;
+    let mut total = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || total == usize::MAX { return None; }
+        let op = only_member(&doc,field(&doc,rows[i],b"kind"))?;
+        if !is_value(&doc,op.key,b"\"Ghost\"") { total += 1; }
+        if is_value(&doc,op.key,b"\"If\"") {
+            if depth == 0 { return None; }
+            let yes = count(&doc,field(&doc,op.value,b"then_block"),depth-1)?;
+            let no = count(&doc,field(&doc,op.value,b"else_block"),depth-1)?;
+            if yes > usize::MAX-total { return None; }
+            total += yes;
+            if no > usize::MAX-total { return None; }
+            total += no;
+        }
+    }
+    Some(total)
+}
+
+fn inventory(s: &State, doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let functions = [16usize,18,19,20,21];
+    let mut out = writer();
+    put(&mut out,b"{");
+    for j in 0usize..5usize {
+        let fid = functions[j];
+        let label = name(fid)?;
+        let body = field(&doc,item(&doc,0,fid),b"body");
+        let expected = count(&doc,body,64)?;
+        let mut done = 0usize;
+        for i in 0usize..s.visited.len() {
+            let row = s.visited[i];
+            if row[0] == fid {
+                if done == usize::MAX { return None; }
+                done += 1;
+            }
+        }
+        if done == 0 || done != expected { return None; }
+        if j != 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&label);
+        put(&mut out,b"\":");
+        number(&mut out,done as u64);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn contains(s: &State, fid: usize, site: usize) -> bool {
+    for i in 0usize..s.visited.len() {
+        let row = s.visited[i];
+        if row[0] == fid && row[1] == site { return true; }
+    }
+    false
+}
+
+// The retained programs and current compiler place the final predicate
+// returns at different sites. Prefer the archived site whenever present.
+fn edit(s: &State, profile: &[u8], index: usize) -> Option<[usize;2]> uses alloc {
+    if index == 0 { return Some([16,6]); }
+    if index == 1 { return Some([18usize,if contains(&s,18,41) { 41usize } else { 37usize }]); }
+    if index == 2 { return Some([19usize,if contains(&s,19,23) { 23usize } else { 20usize }]); }
+    if index == 3 { return Some([20,2]); }
+    if index == 4 {
+        let site = if equal(&profile,b"adaptive") {
+            if contains(&s,21,98) { 98usize } else { 94usize }
+        } else if equal(&profile,b"valid-first") { 61usize } else { 64usize };
+        return Some([21usize,site]);
+    }
+    if index == 5 { return Some([20,30]); }
+    None
+}
+
+fn label(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"checked low addition"); }
+    if i == 1 { return copy(b"payment predicate"); }
+    if i == 2 { return copy(b"maintenance predicate"); }
+    if i == 3 { return copy(b"mixed priority"); }
+    if i == 4 { return copy(b"regular priority"); }
+    if i == 5 { return copy(b"add paid to maintenance"); }
+    None
+}
+
+fn binding(index: usize) -> Option<[u64;22]> {
+    let mut values = [0u64;22];
+    values[6] = u64::MAX;
+    values[20] = 1;
+    values[21] = if index == 0 || index == 4 { 0u64 } else { 1u64 };
+    let rows = [
+        [0u64,1,0,1,0,0,0,4],
+        [1u64,0,0,0,0,0,0,11],
+        [0u64,0,0,0,0,0,0,0],
+        [2u64,0,1,0,0,0,0,0],
+        [2u64,0,0,0,0,0,0,0],
+        [1u64,7,7,0,1,1,7,11],
+    ];
+    if index >= 6 { return None; }
+    let row = rows[index];
+    for j in 0usize..8usize { values[12+j] = row[j]; }
+    Some(values)
+}
+
+fn controls(s: &State, root: usize, doc: &[u8], model: &[u8], profile: &[u8], n: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..n {
+        let key = label(i)?;
+        let change = edit(&s,&profile,i)?;
+        let assignment = binding(i)?;
+        let mut mutant = reference(&model,change)?;
+        let changed = obligation(&mut mutant,&doc)?;
+        if !mutant.changed { return None; }
+        let before = emit(&s,root,true,&assignment)?;
+        let after = emit(&mutant,changed,true,&assignment)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[\"");
+        put(&mut out,&key);
+        put(&mut out,b"\",");
+        put(&mut out,&before);
+        put(&mut out,b",");
+        put(&mut out,&after);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env {
+    let mode = std::file_args::path_argument(1)?;
+    let profile = std::file_args::path_argument(2)?;
+    let mut extra = [0u8;1];
+    let end = os_arg(5,&mut extra);
+    if end != -2 || (!equal(&mode,b"project") && !equal(&mode,b"controls")) { return None; }
+    let residual = equal(&profile,b"residual") || equal(&profile,b"leading") || equal(&profile,b"collected");
+    if !residual && !equal(&profile,b"adaptive") && !equal(&profile,b"valid-first")
+        && !equal(&profile,b"payment-first") { return None; }
+    let source = std::file_args::read_argument(3,16777216)?;
+    let raw = std::file_args::read_argument(4,1048576)?;
+    let doc = std::json_order::sorted_utf8(&source)?;
+    let model = std::json_text::compact(&raw)?;
+    let mut s = reference(&model,[0usize,0])?;
+    let root = obligation(&mut s,&doc)?;
+    let sites = inventory(&s,&doc)?;
+    let assignment = [0u64;22];
+    let formula = emit(&s,root,false,&assignment)?;
+    let mut out = writer();
+    put(&mut out,b"{\"statements\":");
+    put(&mut out,&sites);
+    put(&mut out,b",\"expression\":");
+    put(&mut out,&formula);
+    if equal(&mode,b"controls") {
+        let n = if residual { 6usize } else { 5usize };
+        let tests = controls(&s,root,&doc,&model,&profile,n)?;
+        put(&mut out,b",\"controls\":");
+        put(&mut out,&tests);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid adaptive Core row\n"); 1 },
+    }
+}

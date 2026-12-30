@@ -80,7 +80,7 @@ evidence and recipes and does not require executing stored programs.
   are checked. System and Hyp add 28 direct helper calls each. Only EL0
   supports AArch32 on this model, so the latter tests start inside
   `ALUExceptionReturn`.
-* The [constraint reader](integrated_constraints.py) resolves the two
+* The [constraint reader](constraint_guards/README.md) resolves the two
   enums, checks the switch, equality helper, fallbacks and every
   short-circuit test, including the operand and the source location of
   `sail_assert`. [Lean](IntegratedPolicy.lean) checks equivalence of
@@ -143,7 +143,7 @@ all nondeterministic behaviors.
 ```sh
 python3.12 -OBS "$d/effect_graph.py" --joint --packet "$packet" --arm "$arm" \
   --effects "$effects" --inner "$inner" --out "$work/correspondence"
-arm_check constraints --lean-bin "$leanbin" --out "$work/constraints"
+arm_check policy --constraints --lean-bin "$leanbin" --out "$work/constraints"
 python3.12 -OBS "$d/operand_proofs.py" --run-policy --packet "$packet" --arm "$arm" \
   --effects "$effects" --lean-bin "$leanbin" --out "$work/lookup"
 arm_check proof --effects "$effects" --lean-bin "$leanbin" --out "$work/proof"

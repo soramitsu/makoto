@@ -1,0 +1,395 @@
+// Indices in the object symbol table are the keys used by relocations.
+// Intern the linked spellings against this table without renumbering it.
+use std::macho::Table;
+use std::macho::section;
+use std::macho::content;
+use std::macho::matches_name;
+use std::macho::symbol_offset;
+use std::macho::symbol_name;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::words64_le;
+use std::byte_writer::number;
+use std::little_endian::load16;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::permutation::order_u64;
+use std::json::field;
+
+fn append(v: &mut Vec<usize>, n: usize) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut v,1);
+    if !ok { return None; }
+    vec_push(&mut v,n);
+    Some(())
+}
+
+fn add(v: &mut Vec<u64>, n: u64) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut v,1);
+    if !ok { return None; }
+    vec_push(&mut v,n);
+    Some(())
+}
+
+fn image(data: &[u8], kind: u32) -> Option<Table> uses alloc {
+    if data.len() < 32 || load32(&data,8) != 0 { return None; }
+    let table = std::macho::table(&data,0x100000c,kind)?;
+    let text = section(&data,&table,1)?;
+    if !matches_name(&data,text.header,b"__text") || table.symbols == 0 { return None; }
+    let _span = content(&data,&text)?;
+    Some(table)
+}
+
+fn power(n: u16) -> Option<u64> {
+    if n >= 64 { return None; }
+    let mut x = 1u64;
+    for _i in 0u16..n {
+        if x > u64::MAX/2 { return None; }
+        x *= 2;
+    }
+    Some(x)
+}
+
+fn object(raw: &[u8], t: &Table, m: &mut Mapping) -> Option<()> uses alloc {
+    if t.symbols != 337026 { return None; }
+    let mut common = 0usize;
+    let mut starts: Vec<u64> = vec_new();
+    let mut labels: Vec<usize> = vec_new();
+    for i in 0usize..t.symbols {
+        let at = symbol_offset(&raw,&t,i)?;
+        let s = symbol_name(&raw,at,t.strings,t.stop)?;
+        if s.start > s.end || s.end > raw.len() || !std::utf8::valid(&raw[s.start..s.end]) { return None; }
+        let id = intern(&mut m.names,&raw[s.start..s.end])?;
+        if id != i { return None; }
+        let kind = raw[at+4];
+        let seg = raw[at+5];
+        let value = load64(&raw,at+8);
+        let mut alignment = 0u64;
+        if kind == 1 && seg == 0 && value > 0 {
+            alignment = power(load16(&raw,at+6)/256)?;
+            if common == usize::MAX { return None; }
+            common += 1;
+        }
+        if seg == 1 && !equal(&raw[s.start..s.end],b"ltmp0") {
+            add(&mut starts,value)?;
+            append(&mut labels,i)?;
+        }
+        let ok = vec_try_reserve(&mut m.symbols,1);
+        if !ok { return None; }
+        vec_push(&mut m.symbols,Symbol { kind:kind, section:seg, value:value, alignment:alignment,
+                 linked:0, stub:0, got:0, function:65536, register:65536 });
+    }
+    if common != 265916 { return None; }
+    let order = order_u64(&starts)?;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let j = order[i];
+        if j >= starts.len() || j >= labels.len() { return None; }
+        add(&mut m.starts,starts[j])?;
+        append(&mut m.labels,labels[j])?;
+    }
+    Some(())
+}
+
+// Unwind boundaries, function labels and section length are three
+// independent observations. Require agreement for the entire text.
+fn unwind(raw: &[u8], t: &Table, m: &Mapping) -> Option<()> uses alloc {
+    for i in 0usize..t.sections.len() {
+        let s = section(&raw,&t,i+1)?;
+        if (s.count != 0) != (i == 0 || i == 6) { return None; }
+    }
+    let s = section(&raw,&t,7)?;
+    if !matches_name(&raw,s.header,b"__compact_unwind") || s.count != 39617 ||
+       s.bytes != (s.count as u64)*32 || m.starts.len() != s.count { return None; }
+    let span = content(&raw,&s)?;
+    let mut end = 0u64;
+    for i in 0usize..s.count {
+        if i >= m.starts.len() || i >= raw.len()/32 || span.start > raw.len()-i*32 { return None; }
+        let p = span.start+i*32;
+        if p > raw.len() || raw.len()-p < 32 { return None; }
+        let width = load32(&raw,p+8) as u64;
+        if m.starts[i] != end || load64(&raw,p) != end || width == 0 || width%4 != 0 ||
+           load64(&raw,p+16) != 0 || load64(&raw,p+24) != 0 || width > u64::MAX-end { return None; }
+        end += width;
+        if s.relocations > raw.len()-i*8 { return None; }
+        let r = s.relocations+i*8;
+        if r > raw.len() || raw.len()-r < 8 || load32(&raw,r) as usize != (s.count-1-i)*32
+            || load32(&raw,r+4) != 0x06000001 { return None; }
+    }
+    if end != section(&raw,&t,1)?.bytes { return None; }
+    Some(())
+}
+
+fn imports(link: &[u8], t: &Table, m: &mut Mapping, stub: bool) -> Option<()> uses alloc {
+    let mut found = false;
+    for i in 0usize..t.sections.len() {
+        let s = section(&link,&t,i+1)?;
+        if stub {
+            if !matches_name(&link,s.header,b"__stubs") { continue; }
+            if (s.flags & 255) != 8 || s.stride != 12 { return None; }
+        } else {
+            if !matches_name(&link,s.header,b"__got") { continue; }
+            if (s.flags & 255) != 6 || s.stride != 0 { return None; }
+        }
+        let width = if stub { 12u64 } else { 8u64 };
+        if found || s.bytes%width != 0 || s.bytes/width > t.indirect_count as u64 { return None; }
+        found = true;
+        for j in 0usize..(s.bytes/width) as usize {
+            if j > usize::MAX-s.first { return None; }
+            let index = std::macho::indirect_symbol(&link,&t,s.first+j)?;
+            let p = symbol_offset(&link,&t,index)?;
+            let name = symbol_name(&link,p,t.strings,t.stop)?;
+            let id = match locate(&m.names,&link[name.start..name.end]) {
+                Some(x) => x, None => { continue; },
+            };
+            if id >= m.symbols.len() || j > link.len() || j as u64 > u64::MAX/12 { return None; }
+            let delta = (j as u64)*width;
+            if delta > u64::MAX-s.address { return None; }
+            if stub { m.symbols[id].stub = s.address+delta; }
+            else { m.symbols[id].got = s.address+delta; }
+        }
+    }
+    if !found { return None; }
+    Some(())
+}
+
+fn resolve(link: &[u8], t: &Table, m: &mut Mapping) -> Option<Vec<u64>> uses alloc {
+    let mut extras: Vec<u64> = vec_new();
+    let mut text = pool();
+    let mut common = pool();
+    for i in 0usize..t.symbols {
+        let p = symbol_offset(&link,&t,i)?;
+        let s = symbol_name(&link,p,t.strings,t.stop)?;
+        if !std::utf8::valid(&link[s.start..s.end]) { return None; }
+        let seg = link[p+5];
+        if seg != 1 && seg != 10 { continue; }
+        let value = load64(&link,p+8);
+        let id = locate(&m.names,&link[s.start..s.end]);
+        if seg == 10 {
+            if link[p+4] != 15 || load16(&link,p+6) != 0 || value == 0 ||
+               locate(&text,&link[s.start..s.end]) != None { return None; }
+            let n = std::byte_pool::size(&common);
+            let common_id = intern(&mut common,&link[s.start..s.end])?;
+            if common_id != n { return None; }
+            match id {
+                Some(j) => {
+                    if j >= m.symbols.len() { return None; }
+                    if m.symbols[j].alignment == 0 { add(&mut extras,value)?; }
+                    else { m.symbols[j].linked = value; }
+                },
+                None => { add(&mut extras,value)?; },
+            }
+        } else {
+            if locate(&common,&link[s.start..s.end]) != None { return None; }
+            let n = std::byte_pool::size(&text);
+            let slot = intern(&mut text,&link[s.start..s.end])?;
+            match id {
+                Some(j) => {
+                    if j >= m.symbols.len() || m.symbols[j].alignment != 0 { return None; }
+                    // Local outlined helper labels can repeat, but cannot
+                    // supply an unambiguous address to any relocation.
+                    m.symbols[j].linked = if slot == n { value } else { u64::MAX };
+                },
+                None => {},
+            }
+        }
+    }
+    imports(&link,&t,&mut m,true)?;
+    imports(&link,&t,&mut m,false)?;
+    Some(extras)
+}
+
+// A fold is permitted only for equal ranges. In particular a start in
+// the middle of another body cannot satisfy the contiguous tiling.
+fn linked_text(raw: &[u8], t: &Table, link: &[u8], u: &Table, m: &mut Mapping) -> Option<()> uses alloc {
+    let text = section(&link,&u,1)?;
+    let total = section(&raw,&t,1)?.bytes;
+    let mut linked: Vec<u64> = vec_new();
+    let mut widths: Vec<u64> = vec_new();
+    for i in 0usize..m.starts.len() {
+        if i >= m.starts.len() || i >= m.labels.len() { return None; }
+        let id = m.labels[i];
+        if id >= m.symbols.len() { return None; }
+        let pc = m.symbols[id].linked;
+        let end = if i+1 < m.starts.len() { m.starts[i+1] } else { total };
+        if end <= m.starts[i] || pc == 0 || pc%4 != 0 || pc < text.address { return None; }
+        let size = end-m.starts[i];
+        if size > text.bytes || pc-text.address > text.bytes-size { return None; }
+        add(&mut linked,pc)?;
+        add(&mut widths,size)?;
+    }
+    let order = order_u64(&linked)?;
+    let mut last = 0u64;
+    let mut stop = 0u64;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let j = order[i];
+        if j >= linked.len() || j >= widths.len() { return None; }
+        let pc = linked[j];
+        if pc > u64::MAX-widths[j] { return None; }
+        if pc == last {
+            if stop != pc+widths[j] { return None; }
+        } else {
+            if i > 0 && pc != stop { return None; }
+            last = pc;
+            stop = pc+widths[j];
+            if m.bodies == usize::MAX { return None; }
+            m.bodies += 1;
+        }
+    }
+    Some(())
+}
+
+fn generated(m: &mut Mapping, d: &[u8]) -> Option<()> uses alloc {
+    let graph = field(&d,0,b"graph");
+    let names = std::json_object::index(&d,field(&d,graph,b"functions"))?;
+    if names.keys.len() != 14632 { return None; }
+    let mut compiled = 0usize;
+    for i in 0usize..names.keys.len() {
+        if i >= names.keys.len() { return None; }
+        let a = names.keys[i].start;
+        let b = names.keys[i].end;
+        if b <= a || b > names.names.len() { return None; }
+        let key = concat(b"_",&names.names[a..b])?;
+        let n = std::json_value::unsigned(&d,names.keys[i].value)?;
+        if n > 65535 { return None; }
+        match locate(&m.names,&key) {
+            Some(id) => {
+                if id >= m.symbols.len() { return None; }
+                m.symbols[id].function = n;
+                if m.symbols[id].section == 1 {
+                    if compiled == usize::MAX { return None; }
+                    compiled += 1;
+                }
+            },
+            None => {},
+        }
+    }
+    if compiled != 14625 { return None; }
+    Some(())
+}
+
+// heap_sources derives these rows from declarations in the pinned C.
+// Compare both the ABI layout and sorted report name for each row.
+fn roots(m: &mut Mapping, d: &[u8], header: &[u8], trial: usize) -> Option<()> uses alloc,io {
+    let rows = std::byte_pattern::all(&header,b"    add_root(@d@, &@w@, @d@, @d@);")?;
+    let names = std::json_value::array_offsets(&d,field(&d,0,b"registers"))?;
+    if names.len() != 1391 || (trial == 0 && rows.len() != names.len()) { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let reg = std::json_value::string(&d,names[i])?;
+        let suffix = std::source_text::replace_all(&reg,b"z",b"zz")?;
+        let name = concat(b"_z",&suffix)?;
+        let j = locate(&m.names,&name)?;
+        if j >= m.symbols.len() || m.symbols[j].register != 65536 || m.symbols[j].alignment == 0 {
+            return None;
+        }
+        let width = m.symbols[j].value;
+        let align = m.symbols[j].alignment;
+        let mut expected = width;
+        let mut alignment = align;
+        if trial == 0 {
+            if i >= rows.len() || rows[i].captures.len() != 4 { return None; }
+            let index = std::decimal::canonical_u64(&rows[i].captures[0])?;
+            let symbol = concat(b"_",&rows[i].captures[1])?;
+            if index != i as u64 || !equal(&symbol,&name) { return None; }
+            expected = std::decimal::canonical_u64(&rows[i].captures[2])?;
+            alignment = std::decimal::canonical_u64(&rows[i].captures[3])?;
+        } else if trial == 1 && equal(&name,b"_zPSTATE") {
+            expected = 248;
+            alignment = 8;
+        }
+        if width != expected || align != alignment {
+            eprint_bytes(b"wrong register size or alignment ");
+            eprint_bytes(&name);
+            eprint_bytes(b"\n");
+            return None;
+        }
+        let addr = m.symbols[j].linked;
+        if addr == 0 || addr > u64::MAX-width || m.bytes > u64::MAX-width { return None; }
+        m.bytes += width;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,addr);
+        put(&mut out,b",");
+        number(&mut out,addr+width);
+        put(&mut out,b"]");
+        m.symbols[j].register = i as u64;
+        append(&mut m.registers,j)?;
+    }
+    put(&mut out,b"]");
+    m.roots = finish(out)?;
+    Some(())
+}
+
+fn packet(link: &[u8], t: &Table, m: &mut Mapping, extras: &[u64], trial: usize) -> Option<Vec<u8>> uses alloc {
+    let s = section(&link,&t,10)?;
+    if !matches_name(&link,s.header,b"__common") || !matches_name(&link,s.header+16,b"__DATA") ||
+       s.flags != 1 { return None; }
+    if trial == 2 {
+        let a = locate(&m.names,b"_zPSTATE")?;
+        let b = locate(&m.names,b"_zSP_EL0")?;
+        if a >= m.symbols.len() || b >= m.symbols.len() { return None; }
+        let other = m.symbols[a].linked;
+        m.symbols[b].linked = other;
+    }
+    if trial == 3 {
+        let i = locate(&m.names,b"_zR0")?;
+        if i >= m.symbols.len() || m.symbols[i].linked == u64::MAX { return None; }
+        m.symbols[i].linked += 1;
+    }
+    let mut ids: Vec<usize> = vec_new();
+    let mut addresses: Vec<u64> = vec_new();
+    // Name order breaks ties for the deliberate alias control.
+    let names = std::byte_pool::ordered(&m.names)?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let j = names[i];
+        if j >= m.symbols.len() { return None; }
+        if m.symbols[j].alignment == 0 { continue; }
+        if m.symbols[j].linked == 0 { return None; }
+        append(&mut ids,j)?;
+        add(&mut addresses,m.symbols[j].linked)?;
+    }
+    let mut out = writer();
+    let head = [s.address,s.bytes,ids.len() as u64,0u64];
+    words64_le(&mut out,&head);
+    let order = order_u64(&addresses)?;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        if order[i] >= ids.len() { return None; }
+        let j = ids[order[i]];
+        if j >= m.symbols.len() { return None; }
+        let name = entry(&m.names,j)?;
+        let row = [m.symbols[j].linked,m.symbols[j].value,m.symbols[j].alignment,name.len() as u64];
+        words64_le(&mut out,&row);
+        put(&mut out,&name);
+    }
+    words64_le(&mut out,&extras);
+    finish(out)
+}
+
+pub fn map(raw: &[u8], link: &[u8], d: &[u8], header: &[u8], trial: usize) -> Option<Mapping> {
+    if trial > 5 || raw.len() < 32 { return None; }
+    let t = image(&raw,1)?;
+    let u = image(&link,2)?;
+    let mut m = Mapping { names:pool(), symbols:vec_new(), starts:vec_new(), labels:vec_new(),
+                          registers:vec_new(), bodies:0, ranges:vec_new(), roots:vec_new(), bytes:0 };
+    object(&raw,&t,&mut m)?;
+    unwind(&raw,&t,&m)?;
+    let extras = resolve(&link,&u,&mut m)?;
+    linked_text(&raw,&t,&link,&u,&mut m)?;
+    generated(&mut m,&d)?;
+    roots(&mut m,&d,&header,trial)?;
+    let data = packet(&link,&u,&mut m,&extras,trial)?;
+    m.ranges = data;
+    Some(m)
+}

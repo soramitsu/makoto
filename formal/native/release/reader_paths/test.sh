@@ -83,6 +83,64 @@ done
 reject layout "$temp/no-file"
 reject spans "$temp/spans" extra
 echo 'Matched 108 span cases, two length modes, 24 machine edits and five source edits'
+# Repack the retained words into a small image. Its file offsets differ
+# from the linked addresses so confusing the two fails the comparison.
+jq -nc '{"payload::get_prefix":0,"payload::get_span":1,"payload::read_field":2,
+         "payload::read_bytes":3,"payload::read_length":4,"payload::read_count":5}' > "$temp/ids"
+jq -c '. as $img |
+    reduce ("get_span","read_field","read_bytes","read_length","read_count") as $name
+    ({at:4,rows:[[0,$img.target,0,4]]};
+     (($img[$name].code|length)*4) as $n |
+     .rows += [[(.rows|length),$img[$name].pc,.at,$n]] | .at += $n) | .rows' \
+    "$here/image.json" > "$temp/ranges"
+jq -r '0,.get_span.code[],.read_field.code[],.read_bytes.code[],.read_length.code[],.read_count.code[]' \
+    "$here/image.json" | awk '{ n=$1; for(i=0;i<4;i++){printf "%02x",n%256; n=int(n/256)} }' | \
+    xxd -r -p > "$temp/image"
+for kind in span length; do
+    jq -c 'del(.get_span,.read_field,.read_bytes,.read_length,.read_count,.target)' \
+        "$temp/${kind}s" > "$temp/sources"
+    "$bin" "linked-${kind}s" "$temp/ids" "$temp/ranges" "$temp/image" "$temp/sources" > "$temp/bound"
+    jq -e --slurpfile result "$temp/$kind-result" --slurpfile img "$here/image.json" '
+        .[0]==$result[0] and (.[1]|length)==(if .[1].read_count then 2 else 3 end) and
+        (.[1] | to_entries | all(.key as $n | .value.start==$img[0][$n].pc and
+            .value.words==($img[0][$n].code|length) and (.value.machine_sha256|length)==64 and
+            (if .value.target then .value.target==$img[0].target else true end)))' "$temp/bound" >/dev/null
+    for edit in '.[0][1]+=4' '.+.' '.[0][3]=0'; do
+        jq -c "$edit" "$temp/ranges" > "$temp/bad"
+        reject "linked-${kind}s" "$temp/ids" "$temp/bad" "$temp/image" "$temp/sources"
+    done
+done
+
+jq -c '. as $clauses | {fns:[("get_prefix","get_span","read_field","read_bytes","read_length","read_count")
+        as $n | {name:{module:"payload",name:$n},ensures:$clauses[$n]}]}' "$here/clauses.json" > "$temp/core"
+for kind in spans length count; do
+    case "$kind" in
+        spans) indices="1 2 3"; mode=polarity ;;
+        length) indices=4; mode=layout ;;
+        count) indices=5; mode=layout ;;
+    esac
+    cp "$temp/core" "$temp/expected"
+    for i in $indices; do
+        jq -c ".fns[$i].ensures" "$temp/core" > "$temp/clause"
+        "$bin" "$mode" "$temp/clause" > "$temp/changed"
+        jq -c --slurpfile x "$temp/changed" ".fns[$i].ensures=\$x[0]" "$temp/expected" > "$temp/next"
+        mv "$temp/next" "$temp/expected"
+    done
+    "$bin" "change-$kind" "$temp/core" "$temp/ids" > "$temp/actual"
+    jq -e --slurpfile x "$temp/expected" '.==$x[0]' "$temp/actual" >/dev/null
+    jq -c '.fns[].name.module="other"' "$temp/core" > "$temp/bad"
+    reject "change-$kind" "$temp/bad" "$temp/ids"
+done
+jq -nc --arg hash "$(digest < "$temp/image")" '
+    {image_sha256:$hash,prefix_control_flow:{reachable_words:2,unreachable_word_offsets:[8]},
+     entries:{get_prefix:{function_words:3}}}' > "$temp/prefix"
+test "$("$bin" prefix "$temp/prefix" "$temp/image")" = true
+for edit in '.prefix_control_flow.reachable_words+=1' '.image_sha256=""' '.entries.get_prefix.function_words=1'; do
+    jq -c "$edit" "$temp/prefix" > "$temp/bad"
+    reject prefix "$temp/bad" "$temp/image"
+done
+echo 'Matched linked image projections, prefix coverage and the three changed Core programs'
+
 
 # The original symbolic executor accepted one redundant MOV change
 # at get_span+0x54. The retained W8 is the zero tag. X9 is cleared next.

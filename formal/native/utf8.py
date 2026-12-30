@@ -368,7 +368,7 @@ def public_result(inputs, stage):
     from norito import bind_source, sha
     from release.acyclic_progress import compile_module
     from core_binding import utf8_controls
-    from release.header_writer import sat_module
+    from release.acyclic_progress import sat_module
 
     files = [Path(__file__), RELEASE / "utf8_result.sh", RELEASE / "utf8_block_source.sh",
              RELEASE.parent / "core_axioms.lean.inc", RELEASE.parent / "core_binding.py",

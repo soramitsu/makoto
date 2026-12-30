@@ -12,13 +12,13 @@ import z3 as z
 
 if __package__:
     from . import decode_bodies as bodies, execute_bodies as execution
-    from . import sail_correspondence as sc
-    from .path_evidence import read_regular, check, digest
+    from . import isa_crosscheck, vector_sail
 else:
     import decode_bodies as bodies
     import execute_bodies as execution
-    import sail_correspondence as sc
-    from path_evidence import read_regular, check, digest
+    import isa_crosscheck, vector_sail
+
+from core_binding import read_regular, check, digest
 
 TAGS = range(17, 23)
 MEMORY = {"Mem_read", "Mem_set", "Mem_read__1", "Mem_set__1"}
@@ -37,10 +37,10 @@ def inputs(archive, sail, snapshot):
     check(digest(raw) == bodies.OBSERVATIONS, "changed observation archive")
     evidence = json.loads(raw)
     data = read_regular(sail, 3 << 20, "bad Sail file")
-    check(digest(data) == sc.SAIL_SHA256, "different instruction source")
+    check(digest(data) == isa_crosscheck.SAIL_SHA256, "different instruction source")
     text = data.decode("ascii")
-    model = sc.hidden_dispatch.model(snapshot)
-    spans = sc.vector_hidden.boundaries(model)
+    model = vector_sail.model(snapshot)
+    spans = vector_sail.boundaries(model)
     pairs = {}
     for i, name in NAMES.items():
         pair = bodies.extract(text, model, spans, execution.symbol(name))

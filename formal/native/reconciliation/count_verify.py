@@ -13,9 +13,8 @@ import sys
 import tempfile
 
 if __package__:
-    from . import count_core, carry_run, grouped_verify as audit
+    from . import carry_run, grouped_verify as audit
 else:
-    import count_core
     import carry_run
     import grouped_verify as audit
 
@@ -77,7 +76,7 @@ def generate(root, prev, out, objdump=None, *, saved=None):
     meta = json.loads((prev / "report.json").read_bytes())
     expect("earlier manifest", mixes.digest(previous / "manifest.json"), meta["grouped"]["manifest_sha256"])
     mixes.check_inputs(primary, mixes.count_fixture(primary))
-    code, core = count_core.generate(primary / "package", previous / "package")
+    code, core = verify.related_core("count", primary / "package", previous / "package")
     expect("Core pins", [core["core"], core["baseline"]], [carry_run.RELEASES["count"]["core"], carry_run.RELEASES["grouped"]["core"]])
     expect("count projection", [sum(core["sites"].values()), core["bounds_checks"],
                                 len(core["controls"])], [450, 16, 31])

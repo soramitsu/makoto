@@ -1,0 +1,443 @@
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+// A value is a pair of payload and kind. Kind 0 is an integer, 1 is a
+// string, 9 and 32 carry bit strings, and 255 is an unreadable local.
+struct Slot { value: [u64;2], local: bool }
+
+struct State {
+    names: Pool,
+    slots: Vec<Slot>,
+    response: u64,
+    calls: Vec<[u64;3]>,
+}
+
+struct Procedure { code: Vec<usize>, first: Vec<u8>, second: Vec<u8> }
+
+fn enter(s: &mut State, name: &[u8], value: [u64;2], local: bool) -> Option<()> uses alloc {
+    let i = intern(&mut s.names,&name)?;
+    if i != s.slots.len() { return None; }
+    let ok = vec_try_reserve(&mut s.slots,1);
+    if !ok { return None; }
+    vec_push(&mut s.slots,Slot { value:value,local:local });
+    Some(())
+}
+
+fn load(s: &State, name: &[u8]) -> Option<[u64;2]> {
+    let i = locate(&s.names,&name)?;
+    if i >= s.slots.len() || s.slots[i].value[1] == 255 { return None; }
+    Some(s.slots[i].value)
+}
+
+fn store(s: &mut State, name: &[u8], value: [u64;2], local: bool) -> Option<()> {
+    let i = locate(&s.names,&name)?;
+    if i >= s.slots.len() || s.slots[i].local != local { return None; }
+    s.slots[i].value = value;
+    Some(())
+}
+
+fn integer(v: [u64;2]) -> Option<u64> {
+    if v[1] != 0 { return None; }
+    Some(v[0])
+}
+
+fn literal(text: &[u8]) -> Option<u64> {
+    if text.len() > 2 {
+        if starts_with(&text,b"0x") { return std::hex::parse_u64(&text[2..text.len()]); }
+        if starts_with(&text,b"0b") { return std::bit_text::parse_u64(&text[2..text.len()]); }
+    }
+    std::decimal::canonical_u64(&text)
+}
+
+fn op(kind: &[u8], a: u64, b: u64) -> Option<u64> {
+    if equal(&kind,b"==") { return Some(if a == b { 1u64 } else { 0u64 }); }
+    if equal(&kind,b"!=") { return Some(if a != b { 1u64 } else { 0u64 }); }
+    if equal(&kind,b"&") { return Some(a & b); }
+    if equal(&kind,b"|") { return Some(a | b); }
+    if equal(&kind,b"-") && a >= b { return Some(a-b); }
+    if equal(&kind,b"+") && b <= u64::MAX-a { return Some(a+b); }
+    if b >= 64 { return None; }
+    if equal(&kind,b">>") { return Some(a >> (b as u32)); }
+    if equal(&kind,b"<<") && a <= (u64::MAX >> (b as u32)) {
+        return Some(a <<% (b as u32));
+    }
+    None
+}
+
+fn bit(value: u64, offset: u64, x: u64) -> Option<u64> {
+    if x > 1 || offset >= 64 { return None; }
+    let mask = 1u64 <<% (offset as u32);
+    if x == 0 { return Some(value & (u64::MAX ^ mask)); }
+    Some(value | mask)
+}
+
+// External calls are observed in order. Compare the entire call trace
+// for each procedure, including arguments and the absence of extra calls.
+fn observe(s: &mut State, code: u64, a: u64, b: u64, reply: u64) -> Option<u64> uses alloc {
+    let ok = vec_try_reserve(&mut s.calls,1);
+    if !ok { return None; }
+    vec_push(&mut s.calls,[code,a,b]);
+    Some(reply)
+}
+
+fn invoke(s: &mut State, name: &[u8], args: [[u64;2];3], n: usize) -> Option<u64> uses alloc {
+    let reply = s.response;
+    if n == 2 && equal(&name,b"CONVERT_OF:fbits:lbits") {
+        if args[0][1] != 32 || integer(args[1])? != 1 { return None; }
+        return Some(args[0][0]);
+    }
+    let a = integer(args[0])?;
+    if n == 1 {
+        if equal(&name,b"UINT64_C") || equal(&name,b"INT64_C") { return Some(a); }
+        if equal(&name,b"not") { return Some(if a == 0 { 1u64 } else { 0u64 }); }
+        if equal(&name,b"zCurrentInstrSet") { return observe(&mut s,1,a,0,reply); }
+        if equal(&name,b"zConditionHolds") { return observe(&mut s,3,a,0,reply); }
+        if equal(&name,b"zPC_read__1") { return observe(&mut s,4,a,0,4100); }
+        if equal(&name,b"zConditionPassed") { return observe(&mut s,6,a,0,reply); }
+        if equal(&name,b"zInITBlock") { return observe(&mut s,7,a,0,0); }
+        if equal(&name,b"zexecute_aarch32_instrs_B_Op_A_txt") { return observe(&mut s,8,a,0,0); }
+        return None;
+    }
+    if n == 2 && equal(&name,b"sail_assert") {
+        if a != 1 || args[1][1] != 1 { return None; }
+        return Some(0);
+    }
+    let b = integer(args[1])?;
+    if n == 2 {
+        if equal(&name,b"safe_rshift") { return op(b">>",a,b); }
+        if equal(&name,b"eq_zInstrSet") {
+            let result_text = if a == b { 1u64 } else { 0u64 };
+            return observe(&mut s,2,a,b,result_text);
+        }
+        if equal(&name,b"zBranchWritePC") { return observe(&mut s,5,a,b,0); }
+    }
+    if n == 3 && equal(&name,b"update_fbits") { return bit(a,b,integer(args[2])?); }
+    None
+}
+
+fn evaluate(s: &mut State, d: &[u8], term: usize, fuel: usize) -> Option<[u64;2]>
+    uses alloc decreases fuel
+{
+    if fuel == 0 || term >= d.len() { return None; }
+    let tag = item(&d,term,0);
+    let operand = item(&d,term,1);
+    if is_value(&d,tag,b"\"var\"") {
+        let name = string(&d,operand)?;
+        return load(&s,&name);
+    }
+    if is_value(&d,tag,b"\"lit\"") {
+        let word = string(&d,operand)?;
+        return Some([literal(&word)?,0]);
+    }
+    if is_value(&d,tag,b"\"string\"") {
+        let _text = string(&d,operand)?;
+        return Some([0,1]);
+    }
+    if is_value(&d,tag,b"\"call\"") {
+        let name = string(&d,operand)?;
+        let args = array_offsets(&d,item(&d,term,2))?;
+        if args.len() == 0 || args.len() > 3 { return None; }
+        let mut values = [[0u64;2];3];
+        for i in 0usize..args.len() {
+            if i >= args.len() || i >= 3 { return None; }
+            let arg = evaluate(&mut s,&d,args[i],fuel-1)?;
+            values[i] = arg;
+        }
+        let value = invoke(&mut s,&name,values,args.len())?;
+        return Some([value,0]);
+    }
+    let a = evaluate(&mut s,&d,operand,fuel-1)?;
+    let left = integer(a)?;
+    if is_value(&d,tag,b"\"not\"") { return Some([if left == 0 { 1u64 } else { 0u64 },0]); }
+    let b = evaluate(&mut s,&d,item(&d,term,2),fuel-1)?;
+    let kind = string(&d,tag)?;
+    Some([op(&kind,left,integer(b)?)?,0])
+}
+
+fn runtime(s: &mut State, d: &[u8], p: usize) -> Option<()> uses alloc {
+    if !is_value(&d,item(&d,p,0),b"\"call\"") { return None; }
+    let name = string(&d,item(&d,p,1))?;
+    let args = array_offsets(&d,item(&d,p,2))?;
+    if args.len() == 0 || args.len() > 4 || !is_value(&d,item(&d,args[0],0),b"\"ref\"") {
+        return None;
+    }
+    let dst = string(&d,item(&d,args[0],1))?;
+    let _suffix = std::byte_pattern::full_match(&dst,b"zghz3@d@")?;
+    if args.len() == 1 && (equal(&name,b"RECREATE:lbits") || equal(&name,b"RECREATE:sail_int")) {
+        if locate(&s.names,&dst) == None { return enter(&mut s,&dst,[0,255],false); }
+        return store(&mut s,&dst,[0,255],false);
+    }
+    let mut xs = [[0u64;2];4];
+    for i in 1usize..args.len() {
+        if i >= 4 || i >= args.len() { return None; }
+        let value = evaluate(&mut s,&d,args[i],64)?;
+        xs[i] = value;
+    }
+    if equal(&name,b"CONVERT_OF:lbits:fbits") && args.len() == 4 {
+        let bits = integer(xs[1])?;
+        if bits >= 512 || integer(xs[2])? != 9 || integer(xs[3])? != 1 { return None; }
+        return store(&mut s,&dst,[bits,9],false);
+    }
+    if equal(&name,b"CONVERT_OF:sail_int:mach_int") && args.len() == 2 {
+        return store(&mut s,&dst,[integer(xs[1])?,0],false);
+    }
+    if equal(&name,b"sign_extend") && args.len() == 3 {
+        let bits = xs[1][0];
+        if xs[1][1] != 9 || bits >= 512 || integer(xs[2])? != 32 { return None; }
+        let extended = if bits >= 256 { bits | 0xfffffe00u64 } else { bits };
+        return store(&mut s,&dst,[extended,32],false);
+    }
+    None
+}
+
+fn procedure(d: &[u8], p: usize, name: &[u8], returns: &[u8], argument: &[u8], pair: bool)
+    -> Option<Procedure> uses alloc,io
+{
+    if count(&d,p)? != 4 { return None; }
+    let ty = string(&d,item(&d,p,0))?;
+    let actual = string(&d,item(&d,p,1))?;
+    let args = array_offsets(&d,item(&d,p,2))?;
+    let n = if pair { 2usize } else { 1usize };
+    if !equal(&name,&actual) || !equal(&ty,&returns) || args.len() != n {
+        eprint_bytes(b"predicate ABI\n");
+        return None;
+    }
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        let arg = string(&d,item(&d,args[i],0))?;
+        if !equal(&arg,&argument) {
+            eprint_bytes(b"predicate ABI\n");
+            return None;
+        }
+    }
+    if args.len() == 0 { return None; }
+    let first = string(&d,item(&d,args[0],1))?;
+    let mut second: Vec<u8> = vec_new();
+    if args.len() == 2 { second = string(&d,item(&d,args[1],1))?; }
+    if first.len() == 0 || (pair && second.len() == 0) { return None; }
+    let code = array_offsets(&d,item(&d,p,3))?;
+    for i in 0usize..code.len() {
+        if i >= code.len() { return None; }
+        let step = code[i];
+        let tag = item(&d,step,0);
+        if is_value(&d,tag,b"\"jump\"") && unsigned(&d,item(&d,step,1))? <= i as u64 {
+            eprint_bytes(b"forward procedure\n");
+            return None;
+        }
+    }
+    Some(Procedure { code:code,first:first,second:second })
+}
+
+fn initial(body: &Procedure, a: u64, b: u64, response: u64) -> Option<State> uses alloc {
+    let mut s = State { names:pool(),slots:vec_new(),response:response,calls:vec_new() };
+    enter(&mut s,b"true",[1,0],false)?;
+    enter(&mut s,b"false",[0,0],false)?;
+    enter(&mut s,b"UNIT",[0,0],false)?;
+    enter(&mut s,b"UINT64_MAX",[u64::MAX,0],false)?;
+    enter(&mut s,&body.first,[a,0],false)?;
+    if body.second.len() > 0 { enter(&mut s,&body.second,[b,0],false)?; }
+    Some(s)
+}
+
+fn execute(s: &mut State, d: &[u8], body: &Procedure) -> Option<u64> uses alloc {
+    let mut pc = 0usize;
+    while pc < body.code.len() decreases body.code.len()-pc {
+        let p = body.code[pc];
+        let tag = item(&d,p,0);
+        let arg = item(&d,p,1);
+        let mut next = pc+1;
+        if is_value(&d,tag,b"\"jump\"") {
+            next = unsigned(&d,arg)? as usize;
+        } else if is_value(&d,tag,b"\"test\"") {
+            let v = evaluate(&mut s,&d,arg,64)?;
+            if integer(v)? == 0 { next = unsigned(&d,item(&d,p,2))? as usize; }
+        } else if is_value(&d,tag,b"\"declare\"") {
+            let name = string(&d,arg)?;
+            enter(&mut s,&name,[0,255],true)?;
+        } else if is_value(&d,tag,b"\"assign\"") {
+            let name = string(&d,arg)?;
+            let v = evaluate(&mut s,&d,item(&d,p,2),64)?;
+            store(&mut s,&name,v,true)?;
+        } else if is_value(&d,tag,b"\"eval\"") {
+            runtime(&mut s,&d,arg)?;
+        } else if is_value(&d,tag,b"\"return\"") {
+            let v = evaluate(&mut s,&d,arg,64)?;
+            return integer(v);
+        } else { return None; }
+        if next <= pc || next >= body.code.len() { return None; }
+        pc = next;
+    }
+    None
+}
+
+fn event(s: &State, i: usize, code: u64, a: u64, b: u64) -> bool {
+    i < s.calls.len() && s.calls[i][0] == code && s.calls[i][1] == a && s.calls[i][2] == b
+}
+
+fn condition(d: &[u8], holds: &Procedure, passed: &Procedure, flags: u64, cond: u64,
+             expected: u64) -> Option<u64> uses alloc,io
+{
+    let mut h = initial(&holds,cond,0,0)?;
+    enter(&mut h,b"zPSTATE.zN",[(flags >> 3) & 1,0],false)?;
+    enter(&mut h,b"zPSTATE.zZ",[(flags >> 2) & 1,0],false)?;
+    enter(&mut h,b"zPSTATE.zC",[(flags >> 1) & 1,0],false)?;
+    enter(&mut h,b"zPSTATE.zV",[flags & 1,0],false)?;
+    let answer = execute(&mut h,&d,&holds)?;
+    if h.calls.len() != 0 { return None; }
+    let mut s = initial(&passed,0,0,answer)?;
+    enter(&mut s,b"z__currentCond",[cond,0],false)?;
+    let actual = execute(&mut s,&d,&passed)?;
+    if actual != expected || s.calls.len() != 1 || !event(&s,0,3,cond,0) {
+        eprint_bytes(b"wrong condition lookup\n");
+        return None;
+    }
+    Some(actual)
+}
+
+fn it_state(body: &Procedure, mode: u64, flags: u64) -> Option<State> uses alloc {
+    let mut s = initial(&body,0,0,mode)?;
+    enter(&mut s,b"zInstrSet_T32",[1,0],false)?;
+    enter(&mut s,b"zPSTATE.zIT",[flags,0],false)?;
+    Some(s)
+}
+
+fn it_clear(d: &[u8], body: &Procedure) -> Option<()> uses alloc,io {
+    for mode in 0usize..2 {
+        let mut s = it_state(&body,mode as u64,0)?;
+        let value = execute(&mut s,&d,&body)?;
+        for i in 0usize..s.calls.len() {
+            if i >= s.calls.len() || s.calls[i][0] > 2 { return None; }
+        }
+        if value != 0 || !event(&s,0,1,0,0) {
+            eprint_bytes(b"IT=0\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn transfer(d: &[u8], body: &Procedure, offset: u64) -> Option<()> uses alloc,io {
+    let mut s = initial(&body,offset,0,0)?;
+    enter(&mut s,b"zBranchType_DIR",[5,0],false)?;
+    let result_text = execute(&mut s,&d,&body)?;
+    let target = (4100u64 +% offset) & 0xffffffffu64;
+    if result_text != 0 || s.calls.len() != 2 || !event(&s,0,4,0,0) || !event(&s,1,5,target,5) {
+        eprint_bytes(b"branch write arguments\n");
+        return None;
+    }
+    Some(())
+}
+
+fn branch(d: &[u8], body: &Procedure, code: u64, imm: u64, offset: u64, taken: u64)
+    -> Option<()> uses alloc,io
+{
+    let mut s = initial(&body,code,imm,taken)?;
+    let value = execute(&mut s,&d,&body)?;
+    let calls = if taken == 0 { s.calls.len() == 1 }
+                else { s.calls.len() == 3 && event(&s,1,7,0,0) && event(&s,2,8,offset,0) };
+    if value != 0 || !event(&s,0,6,0,0) || !calls {
+        eprint_bytes(b"unexpected B T1 decision\n");
+        return None;
+    }
+    Some(())
+}
+
+fn it(d: &[u8], p: usize) -> Option<Procedure> uses alloc,io {
+    procedure(&d,p,b"zInITBlock",b"bool",b"unit",false)
+}
+
+pub fn values(d: &[u8], matrix: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || matrix.len() == 0 { return None; }
+    let programs = array_offsets(&d,0)?;
+    if programs.len() != 5 { return None; }
+    let holds = procedure(&d,programs[0],b"zConditionHolds",b"bool",b"uint64_t",false)?;
+    let passed = procedure(&d,programs[1],b"zConditionPassed",b"bool",b"unit",false)?;
+    let block = it(&d,programs[2])?;
+    let gate = procedure(&d,programs[3],b"zdecode_aarch32_instrs_B_T1enc_A_txt",b"unit",b"uint64_t",true)?;
+    let action = procedure(&d,programs[4],b"zexecute_aarch32_instrs_B_Op_A_txt",b"unit",b"uint64_t",false)?;
+    it_clear(&d,&block)?;
+    let rows = array_offsets(&matrix,0)?;
+    if rows.len() != 16 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"sail\":");
+    put(&mut out,&matrix);
+    put(&mut out,b",\"c\":[");
+    for flags in 0usize..16 {
+        if flags > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        if flags >= rows.len() { return None; }
+        let row = array_offsets(&matrix,rows[flags])?;
+        if row.len() != 16 { return None; }
+        for cond in 0usize..16 {
+            if cond >= row.len() { return None; }
+            let expected = unsigned(&matrix,row[cond])?;
+            let actual = condition(&d,&holds,&passed,flags as u64,cond as u64,expected)?;
+            if cond > 0 { put(&mut out,b","); }
+            number(&mut out,actual);
+        }
+        put(&mut out,b"]");
+    }
+    for imm in 0usize..256 {
+        let doubled = (imm as u64) << 1;
+        let offset = if imm < 128 { doubled } else { (doubled -% 512u64) & 0xffffffffu64 };
+        transfer(&d,&action,offset)?;
+        for code in 0usize..14 {
+            branch(&d,&gate,code as u64,imm as u64,offset,0)?;
+            branch(&d,&gate,code as u64,imm as u64,offset,1)?;
+        }
+    }
+    put(&mut out,b"]}");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+pub fn trace(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let body = it(&d,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for mode in 0usize..2 {
+        if mode > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for flags in 0usize..256 {
+            let mut s = it_state(&body,mode as u64,flags as u64)?;
+            let value = execute(&mut s,&d,&body)?;
+            if flags > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,value);
+            put(&mut out,b",[");
+            for i in 0usize..s.calls.len() {
+                if i >= s.calls.len() { return None; }
+                if i > 0 { put(&mut out,b","); }
+                let c = s.calls[i];
+                if c[0] == 1 { put(&mut out,b"[\"zCurrentInstrSet\",["); }
+                else if c[0] == 2 { put(&mut out,b"[\"eq_zInstrSet\",["); }
+                else { return None; }
+                number(&mut out,c[1]);
+                if c[0] == 2 { put(&mut out,b","); number(&mut out,c[2]); }
+                put(&mut out,b"]]");
+            }
+            put(&mut out,b"]]");
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

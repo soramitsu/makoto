@@ -1,0 +1,37 @@
+import IntegratedOutcome
+
+/-! Per-arm word expressions from the two separately read projections. -/
+namespace NiuePay.IntegratedRows
+open IntegratedCursor IntegratedStage IntegratedMemory
+set_option autoImplicit false
+set_option maxHeartbeats 8000000
+
+structure Row where
+  enabled : Bool
+  checks : Bool
+  events : List Request
+  next : Head
+
+@0@def readRow (p : Plan) (c : Config) (h : Head) : Row :=
+  match p.kind with
+  | .cpy => if signed p then (if h.total.toInt < 0 then arm@1@ c h else arm@2@ c h) else (if p.mode = .unsignedReverse then arm@4@ c h else arm@3@ c h)
+  | .cpyf => if signed p then arm@5@ c h else arm@6@ c h
+  | .set => if signed p then arm@7@ c h else arm@8@ c h
+  | .setg => if signed p then arm@9@ c h else arm@10@ c h
+
+def model (p : Plan) (c : Config) (h : Head) : Row :=
+  let b := selected p
+  ⟨live p h.remaining, safe p h b, requests p c h b ++ update p c (advance p h b),
+   advance p h b⟩
+
+theorem projection (p : Plan) (c : Config) (h : Head) : readRow p c h = model p c h := by
+  rcases p with ⟨k,m⟩
+  have z : word 0 = 0 := rfl
+  cases k <;> cases m <;>
+    simp [readRow,model,arm0,arm1,arm2,arm3,arm4,arm5,arm6,arm7,arm8,arm9,
+      selected,live,safe,bound,requests,update,save,tagLoop,advance,location,reverseAt,
+      signed,copy,z,Nat.mod_one,show (Kind.set != Kind.setg) = true by decide]
+  all_goals first | rfl | by_cases dir : 0 ≤ h.total.toInt <;> simp [dir,show (h.total.toInt < 0) ↔ ¬ 0 ≤ h.total.toInt by omega]
+
+#print axioms projection
+end NiuePay.IntegratedRows

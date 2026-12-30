@@ -19,19 +19,19 @@ from tempfile import TemporaryDirectory
 import z3 as z
 
 if __package__:
-    from . import arm, handler_binding as handler, image_integrity as integrity
+    from . import arm, handler_binding as handler
     from . import isa_caller as caller, isa_memory as mem, isa_relocated as relocated
-    from . import isa_runtime as rt, path_evidence, vector_step
+    from . import isa_runtime as rt, vector_step
 else:
     import arm
     import handler_binding as handler
-    import image_integrity as integrity
     import isa_caller as caller
     import isa_memory as mem
     import isa_relocated as relocated
     import isa_runtime as rt
-    import path_evidence
     import vector_step
+
+import core_binding
 
 from core_binding import encoded, run_checker
 
@@ -258,28 +258,8 @@ def _layout(accesses, depth):
 
 
 def _bind(image, batch):
-    text = image.text
-    check(text.addr == BASE+text.offset and text.offset == 2104 and
-          text.size == 0x49920+SHIFT, "unexpected grouped text")
-    check([(name, addr-BASE, size, access, maximum) for name, addr, size, _, _, maximum, access
-           in image.segments[1:]] ==
-          [("__TEXT", 0, 0x5c000, 5, 5), ("__DATA_CONST", 0x5c000, 0x4000, 3, 3),
-           ("__DATA", 0x60000, 0x4000, 3, 3), ("__LINKEDIT", 0x64000, 0x20000, 1, 1)],
-          "chain mappings")
-    for region, offset, count in (("closure", CLOSURE, 281), ("adapter", ADAPTER, 77),
-                                  ("batch", BATCH, 422), ("panic", PANIC, 9)):
-        name = integrity.REGIONS[region][0].decode("ascii")
-        address, body = image.symbol(name)
-        check(address == BASE+offset and len(body) == count*4 and
-              image.function(address) == (name, body), "unexpected "+region+" symbol")
-    _, thunk = image.function(BASE+THUNK)
-    check(len(thunk) == 40, "unexpected thunk boundary")
-    for pcs in REGIONS.values():
-        for orig in pcs:
-            pc = _move(orig)
-            check(text.offset <= pc <= text.offset+text.size-4 and
-                  all(b <= pc or pc+4 <= a for a, b in image.data_in_code),
-                  "outside instruction section")
+    index = run_checker("image", ["index"], [image.data])
+    run_checker(CHECKS, ["link-layout"], [image.data, index])
     check(sha256(batch).hexdigest() == vector_step.BATCH_SHA["chain"], "wrong grouped callee")
     return arm.grouped_frame(image, batch)
 
@@ -337,7 +317,7 @@ def _controls(image, entry, result):
 
 def audit(image: Path, kind: str, *, mutations=False):
     check(kind == "chain", "expected chain driver")
-    data = path_evidence.read_regular(image, 0x100000, "invalid grouped chain image")
+    data = core_binding.read_regular(image, 0x100000, "invalid grouped chain image")
     with TemporaryDirectory(prefix="vector-caller-") as tmp:
         p = Path(tmp) / "measure"
         p.write_bytes(data)
@@ -346,16 +326,16 @@ def audit(image: Path, kind: str, *, mutations=False):
     depth = _bind(binary, batch)
     changed = _canonical(data)
     _constants(binary)
-    op, size, limit, n = integrity.words(data, 2040, 4)
-    check((op, size) == (29, 16) and limit+n == len(data), "signature extent")
-    integrity.check_signature(data, limit, executable_size=binary.text.size)
+    arm.run_checker("reconciliation/image_fields", ["caller", str(binary.text.size)], [data])
     entry = _handler(data)
     _counter(data, entry)
     result = _callers(data)
     layout = _layout(result["accesses"], depth)
     rejected = _controls(binary, entry, result) if mutations else {}
+    links = Path(__file__).with_name("image_fields")/"links.sha256"
+    pins = json.loads(run_checker("reconciliation/image_fields", ["pins", links], ()))
     return dict(kind=kind, image_sha256=sha256(data).hexdigest(), batch_sha256=sha256(batch).hexdigest(),
-                reference_sha256=integrity.PRIMARY, changed=changed, driver=result,
+                reference_sha256=pins[0]["chain"], changed=changed, driver=result,
                 words=sum(map(len, REGIONS.values())), regions={n: len(p) for n, p in REGIONS.items()},
                 layout=layout, solver=z.get_version_string(), boundaries=relocated.BOUNDARIES,
                 rejected=rejected)
@@ -417,10 +397,10 @@ class Reader:
 if __name__ == "__main__":
     if sys.argv[1:] == ["--controls"]:
         if __package__:
-            from .vector_control import exercise
+            from .vector_step import path_cases
         else:
-            from vector_control import exercise
-        print(exercise("caller", Reader().observe))
+            from vector_step import path_cases
+        print(path_cases("caller", Reader().observe))
         raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, required=True)

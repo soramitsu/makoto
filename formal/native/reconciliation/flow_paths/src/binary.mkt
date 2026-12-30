@@ -1,0 +1,66 @@
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+
+pub fn block(raw: &[u8], pos: usize) -> Option<Block> {
+    if pos > raw.len() || raw.len() - pos < 17 { return None; }
+    let width = load32(&raw, pos + 5) as usize;
+    let edges = load32(&raw, pos + 9) as usize;
+    let ops = load32(&raw, pos + 13) as usize;
+    let mask = pos + 17;
+    if width > raw.len() - mask { return None; }
+    let targets = mask + width;
+    if edges > (raw.len() - targets) / 4 { return None; }
+    let actions = targets + edges * 4;
+    if ops > (raw.len() - actions) / 4 { return None; }
+    let limit = actions + ops * 4;
+    Some(Block { distance:load32(&raw,pos), kind:raw[pos + 4], mask:mask,
+                 edges:targets, ops:actions, end:limit })
+}
+
+fn check(raw: &[u8], at: usize, data: &[u8], pos: usize, start: usize)
+    -> Option<Proc> uses alloc
+{
+    if at > raw.len() || raw.len() - at < 11 ||
+       start > raw.len() || raw.len() - start < 4 { return None; }
+    let rank = load32(&raw, at);
+    let cells = load32(&raw, at + 4);
+    let risk = raw[at + 8];
+    let cleanup = raw[at + 9];
+    let decoder = raw[at + 10];
+    let fields = array_offsets(&data, pos)?;
+    if fields.len() != 5 || risk > 1 || cleanup > 1 || decoder > 1 { return None; }
+    if unsigned(&data, fields[0])? != rank as u64 ||
+       unsigned(&data, fields[1])? != cells as u64 ||
+       unsigned(&data, fields[2])? != risk as u64 ||
+       unsigned(&data, fields[3])? != cleanup as u64 ||
+       unsigned(&data, fields[4])? != decoder as u64 { return None; }
+    let n = load32(&raw, start) as usize;
+    if (n == 0) != (rank == 0) { return None; }
+    let mut cursor = start + 4;
+    for j in 0usize..n {
+        let view = block(&raw, cursor)?;
+        cursor = view.end;
+    }
+    Some(Proc { rank:rank, cells:cells, risk:risk, cleanup:cleanup, decoder:decoder,
+                start:start, end:cursor, blocks:n })
+}
+
+pub fn index(raw: &[u8], summaries: &[u8]) -> Option<Vec<Proc>> {
+    let rows = array_offsets(&summaries, 0)?;
+    if rows.len() >= 65532 || raw.len() < 4 || (load32(&raw,0) as usize) != rows.len() {
+        return None;
+    }
+    let mut cursor = 4 + 11 * rows.len();
+    let mut table: Vec<Proc> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= 65532 { return None; }
+        let row = check(&raw, 4 + 11*i, &summaries, rows[i], cursor)?;
+        cursor = row.end;
+        let room = vec_try_reserve(&mut table,1);
+        if !room { return None; }
+        vec_push(&mut table,row);
+    }
+    if cursor != raw.len() || table.len() >= 65532 { return None; }
+    Some(table)
+}

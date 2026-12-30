@@ -4,8 +4,7 @@ import json
 from pathlib import Path
 import re
 
-from execution_dimensions import check
-from operand_proofs import run_checker, serialized
+from operand_proofs import check, run_checker, serialized
 
 
 def walk(x):

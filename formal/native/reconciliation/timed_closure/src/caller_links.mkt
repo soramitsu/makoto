@@ -1,0 +1,108 @@
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json::field;
+use std::json::item;
+use std::sha256::hex;
+
+pub fn fixtures(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let digest = hex(&data);
+    if !equal(&digest,b"13b81faf4fec2db64c150ccc876f300b9ffdde036918b2ca7847330388659cb7") {
+        eprint_bytes(b"changed adaptive caller pins\n");
+        return None;
+    }
+    let doc = std::json_text::compact(&data)?;
+    std::json_value::encoded(&doc,field(&doc,0,b"fixtures"))
+}
+
+pub fn selectors(data: &[u8], rows: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let syms = array_offsets(&rows,field(&rows,0,b"symbols"))?;
+    let batch = b"_makoto_23niue_fee_reconciliation_14reconciliation_record_batch";
+    let mut name: Vec<u8> = vec_new();
+    for i in 0usize..syms.len() {
+        if i >= syms.len() { return None; }
+        let pos = syms[i];
+        let start = unsigned(&rows,item(&rows,pos,0))? as usize;
+        let stop = unsigned(&rows,item(&rows,pos,1))? as usize;
+        if start > stop || stop > data.len() { return None; }
+        if ends_with(&data[start..stop],&batch) && !equal(&data[start..stop],&batch) {
+            eprint_bytes(b"wrong linked batch symbol\n");
+            return None;
+        }
+        if find(&data[start..stop],b"4core9panicking13assert_failedTyhE",0) < stop-start {
+            if name.len() != 0 {
+                eprint_bytes(b"ambiguous or absent assertion handler\n");
+                return None;
+            }
+            name = std::bytes::copy(&data[start..stop])?;
+        }
+    }
+    if name.len() == 0 {
+        eprint_bytes(b"ambiguous or absent assertion handler\n");
+        return None;
+    }
+    let suffix = std::bytes::concat(b"*",&name)?;
+    let handler = std::json_string::encode(&suffix)?;
+    let mut out = writer();
+    put(&mut out,b"[\"*_4main6corpus3runs_0B5_\",\"*_4main6corpus3ffi12record_batch\",\"");
+    put(&mut out,&batch);
+    put(&mut out,b"\",");
+    put(&mut out,&handler);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn extract(image: &[u8], selected: &[u8], row: &[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 { return None; }
+    let ids = array_offsets(&row,0)?;
+    if ids.len() != 4 { return None; }
+    let full = string(&row,ids[1])?;
+    let digest = hex(&image);
+    if !equal(&full,&digest) {
+        eprint_bytes(b"different measured executable\n");
+        return None;
+    }
+    let code = array_offsets(&selected,0)?;
+    if code.len() != 4 { return None; }
+    let expected = string(&row,ids[2])?;
+    let target = string(&selected,item(&selected,code[2],1))?;
+    let data = std::hex::decode(&target)?;
+    let hash = hex(&data);
+    if !equal(&hash,&expected) {
+        eprint_bytes(b"changed batch or stack\n");
+        return None;
+    }
+    let frame = frames::inspect(b"batch-frame",&data)?;
+    if std::decimal::parse_u64(&frame)? != unsigned(&row,ids[3])? {
+        eprint_bytes(b"changed batch or stack\n");
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..4 {
+        if i >= code.len() { return None; }
+        let fields = array_offsets(&selected,code[i])?;
+        if fields.len() != 2 || unsigned(&selected,fields[0])?%4 != 0 { return None; }
+        put_json(&mut out,&selected,fields[0])?;
+        put(&mut out,b",");
+    }
+    if code.len() != 4 { return None; }
+    put_json(&mut out,&selected,item(&selected,code[0],1))?;
+    put(&mut out,b",");
+    put_json(&mut out,&selected,item(&selected,code[1],1))?;
+    put(&mut out,b"]");
+    let packet = finish(out)?;
+    match caller::parse(&packet,0) {
+        Some(_) => Some(packet),
+        None => { eprint_bytes(b"changed caller extent\n"); None },
+    }
+}

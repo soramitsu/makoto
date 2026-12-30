@@ -1,0 +1,393 @@
+use std::byte_pool::Pool;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_members::add;
+use std::json_members::object;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+// Position i*14+j identifies the jth trial on profile i. Keep the
+// plan's field and case order independent of object key order.
+struct Trial {
+    name: Vec<u8>,
+    args: [u64;4],
+    states: Vec<Vec<u64>>,
+}
+
+struct Dataset {
+    fields: Vec<Vec<u8>>,
+    models: Vec<Vec<u8>>,
+    trials: Vec<Trial>,
+}
+
+fn controls(choices: &[u8]) -> Option<()> uses alloc {
+    let keys = index(&choices,0)?;
+    if keys.keys.len() != 3 ||
+       !is_value(&choices,get(&keys,b"original")?,b"[[4,4],[4,4],[1,1],[1,1]]") ||
+       !is_value(&choices,get(&keys,b"wrapper")?,b"[[2,4],[4,4],[1,1],[1,1]]") ||
+       !is_value(&choices,get(&keys,b"extended")?,b"[[2,4],[2,4],[0,1],[0,1]]") { return None; }
+    Some(())
+}
+
+fn decode(doc: &[u8], offset: usize, name: &[u8], args: [u64;4], fields: &[Vec<u8>])
+    -> Option<Trial> uses alloc
+{
+    let positions = array_offsets(&doc,offset)?;
+    if args[0] > 3 || args[0] == 0 || args[1] > 1 ||
+       positions.len() != 12+args[0] as usize { return None; }
+    let mut states: Vec<Vec<u64>> = vec_new();
+    for i in 0usize..positions.len() {
+        if i >= positions.len() { return None; }
+        let row = index(&doc,positions[i])?;
+        if row.keys.len() != fields.len() { return None; }
+        let mut values: Vec<u64> = vec_new();
+        for j in 0usize..fields.len() {
+            if j >= fields.len() { return None; }
+            let value = unsigned(&doc,get(&row,&fields[j])?)?;
+            let ok = vec_try_reserve(&mut values,1);
+            if !ok { return None; }
+            vec_push(&mut values,value);
+        }
+        let ok = vec_try_reserve(&mut states,1);
+        if !ok { return None; }
+        vec_push(&mut states,values);
+    }
+    Some(Trial { name:copy(&name)?,args:args,states:states })
+}
+
+fn load(plan: &[u8], doc: &[u8]) -> Option<Dataset> uses alloc {
+    let profiles = member_offsets(&plan,field(&plan,0,b"profiles"))?;
+    let cases = member_offsets(&plan,field(&plan,0,b"cases"))?;
+    let columns = array_offsets(&plan,field(&plan,0,b"fields"))?;
+    let runs = index(&doc,0)?;
+    if profiles.len() != 3 || runs.keys.len() != 3 || cases.len() != 14 ||
+       columns.len() != 55 { return None; }
+    let mut fields: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..55 {
+        if i >= columns.len() { return None; }
+        let key = string(&plan,columns[i])?;
+        let ok = vec_try_reserve(&mut fields,1);
+        if !ok { return None; }
+        vec_push(&mut fields,key);
+    }
+    let mut models: Vec<Vec<u8>> = vec_new();
+    let mut trials: Vec<Trial> = vec_new();
+    for i in 0usize..3 {
+        if i >= profiles.len() { return None; }
+        let profile = string(&plan,profiles[i].key)?;
+        let records = index(&doc,get(&runs,&profile)?)?;
+        if records.keys.len() != 14 { return None; }
+        for j in 0usize..14 {
+            if j >= cases.len() { return None; }
+            let name = string(&plan,cases[j].key)?;
+            let xs = array_offsets(&plan,cases[j].value)?;
+            if xs.len() != 4 { return None; }
+            let args = [unsigned(&plan,xs[0])?,unsigned(&plan,xs[1])?,
+                        unsigned(&plan,xs[2])?,unsigned(&plan,xs[3])?];
+            let run = decode(&doc,get(&records,&name)?,&name,args,&fields)?;
+            let ok = vec_try_reserve(&mut trials,1);
+            if !ok { return None; }
+            vec_push(&mut trials,run);
+        }
+        let ok = vec_try_reserve(&mut models,1);
+        if !ok { return None; }
+        vec_push(&mut models,profile);
+    }
+    Some(Dataset { fields:fields,models:models,trials:trials })
+}
+
+fn compare(fields: &[Vec<u8>], left: &Trial, right: &Trial) -> Option<Vec<u8>> uses alloc {
+    let mut rows: Vec<u8> = vec_new();
+    if !equal(&left.name,&right.name) || left.states.len() != right.states.len() { return None; }
+    for i in 0usize..left.states.len() {
+        if i >= left.states.len() || i >= right.states.len() { return None; }
+        let mut changes: Vec<u8> = vec_new();
+        for j in 0usize..fields.len() {
+            if i >= left.states.len() || i >= right.states.len() || j >= fields.len() ||
+               j >= left.states[i].len() || j >= right.states[i].len() { return None; }
+            let a = left.states[i][j];
+            let b = right.states[i][j];
+            if a == b { continue; }
+            if i < 12 { return None; }
+            let first = std::decimal::digits(a)?;
+            let second = std::decimal::digits(b)?;
+            let pair = std::template::render_two(b"[@0@,@1@]",&first,&second)?;
+            add(&mut changes,&fields[j],&pair,false)?;
+        }
+        if changes.len() != 0 {
+            let position = std::decimal::digits(i as u64)?;
+            let value = object(&changes)?;
+            add(&mut rows,&position,&value,false)?;
+        }
+    }
+    object(&rows)
+}
+
+fn differences(data: &Dataset) -> Option<Vec<u8>> uses alloc {
+    let mut pairs: Vec<u8> = vec_new();
+    for i in 0usize..2 {
+        let mut changed: Vec<u8> = vec_new();
+        for j in 0usize..14 {
+            let a = i*14+j;
+            let b = a+14;
+            if a >= data.trials.len() || b >= data.trials.len() { return None; }
+            let diff = compare(&data.fields,&data.trials[a],&data.trials[b])?;
+            let expected = if i == 0 {
+                std::byte_fields::contains_word(b"mov nop branch cbz cbnz svc",&data.trials[a].name)
+            } else {
+                std::byte_fields::contains_word(b"svc bkpt",&data.trials[a].name)
+            };
+            if expected != (diff.len() > 2) { return None; }
+            if expected { add(&mut changed,&data.trials[a].name,&diff,false)?; }
+        }
+        if i+1 >= data.models.len() { return None; }
+        let name = std::template::render_two(b"@0@-to-@1@",&data.models[i],&data.models[i+1])?;
+        let result_map = object(&changed)?;
+        add(&mut pairs,&name,&result_map,false)?;
+    }
+    object(&pairs)
+}
+
+fn selected(fields: &[Vec<u8>], row: &[u64]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..fields.len() {
+        if i >= fields.len() || i >= row.len() { return None; }
+        if std::byte_fields::contains_word(b"Z IT cond opcode taken pc",&fields[i]) {
+            let v = std::decimal::digits(row[i])?;
+            add(&mut out,&fields[i],&v,false)?;
+        }
+    }
+    object(&out)
+}
+
+fn summary(data: &Dataset) -> Option<Vec<u8>> uses alloc {
+    let mut shared: Vec<u8> = vec_new();
+    let mut n = 0usize;
+    for i in 0usize..3 {
+        let mut pair: Vec<u8> = vec_new();
+        for j in 0usize..14 {
+            let k = 14*i+j;
+            if k >= data.trials.len() || data.trials[k].states.len() <= 12 ||
+               data.trials[k].states.len() > 15 || n > 630 { return None; }
+            n += data.trials[k].states.len();
+            if std::byte_fields::contains_word(b"beq bne",&data.trials[k].name) {
+                let row = selected(&data.fields,&data.trials[k].states[12])?;
+                add(&mut pair,&data.trials[k].name,&row,false)?;
+            }
+        }
+        if i >= data.models.len() { return None; }
+        let branch = object(&pair)?;
+        add(&mut shared,&data.models[i],&branch,false)?;
+    }
+    if n < 42 { return None; }
+    let states = std::decimal::digits(n as u64)?;
+    let steps = std::decimal::digits((n-42) as u64)?;
+    let seen = object(&shared)?;
+    std::template::render_three(
+        b"{\"fields\":55,\"steps\":@0@,\"trials\":42,\"states\":@1@,\"shared_conditional_branch_result\":@2@}",
+        &steps,&states,&seen)
+}
+
+
+
+fn definitions(choices: &[u8], data: &Dataset) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"import ThumbWidth\nnamespace NiuePay.Thumb\nset_option autoImplicit false\n");
+    put(&mut out,b"set_option maxHeartbeats 2000000\nset_option maxRecDepth 8192\n\n");
+    for i in 0usize..data.models.len() {
+        if i >= data.models.len() { return None; }
+        put(&mut out,b"def ");
+        put(&mut out,&data.models[i]);
+        put(&mut out,b" : Widths := ⟨");
+        let parts = array_offsets(&choices,field(&choices,0,&data.models[i]))?;
+        for j in 0usize..parts.len() {
+            if j >= parts.len() { return None; }
+            let pair = array_offsets(&choices,parts[j])?;
+            if pair.len() != 2 { return None; }
+            if j > 0 { put(&mut out,b","); }
+            put(&mut out,b"(");
+            number(&mut out,unsigned(&choices,pair[0])?);
+            put(&mut out,b",");
+            number(&mut out,unsigned(&choices,pair[1])?);
+            put(&mut out,b")");
+        }
+        put(&mut out,b"⟩\n");
+    }
+    put(&mut out,b"theorem extended_matches : Matches extended := dynamic_width\n");
+    put(&mut out,b"theorem original_differs : ¬ Matches original := by\n");
+    put(&mut out,b"  intro h\n  have e := (h 2 4096 64 true).1\n  exact (by decide : (4100 : Nat) ≠ 4098) e\n");
+    put(&mut out,b"theorem wrapper_differs : ¬ Matches wrapper := by\n");
+    put(&mut out,b"  intro h\n  have e := (h 2 4096 64 true).2.1\n  exact (by decide : (4100 : Nat) ≠ 4098) e\n");
+    finish(out)
+}
+
+fn changes() -> Option<Vec<u8>> uses alloc {
+    let mut text = writer();
+    put(&mut text,b"{\"original_mov\":[12,\"pc\",4098],\"wrapper_svc\":[12,\"elr1\",4098],");
+    put(&mut text,b"\"extended_svc\":[12,\"esr1\",1174405121],\"extended_bkpt\":[12,\"esr1\",3791650817],");
+    put(&mut text,b"\"extended_cbnz\":[12,\"taken\",1],\"extended_beq\":[12,\"pc\",4098],");
+    put(&mut text,b"\"extended_arm_svc\":[12,\"elr1\",4098],\"original_nop_w\":[12,\"enc\",2],");
+    put(&mut text,b"\"wrapper_mov\":[11,\"nRW\",0]}");
+    finish(text)
+}
+
+fn row(pool: &mut Pool, fields: &[Vec<u8>], values: &[u64], changed: bool, key: &[u8], value: u64)
+    -> Option<usize> uses alloc
+{
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut edited = false;
+    for j in 0usize..values.len() {
+        if j >= values.len() || j >= fields.len() { return None; }
+        if j > 0 { put(&mut out,b","); }
+        if changed && equal(&fields[j],&key) {
+            if edited || values[j] == value { return None; }
+            number(&mut out,value);
+            edited = true;
+        } else {
+            number(&mut out,values[j]);
+        }
+    }
+    if changed != edited { return None; }
+    put(&mut out,b"]");
+    let text = finish(out)?;
+    std::byte_pool::intern(&mut pool,&text)
+}
+
+fn theorem(pool: &mut Pool, fields: &[Vec<u8>], model: &[u8], trial: &Trial, label: &[u8],
+           edits: &[u8], selected_edit: bool) -> Option<Vec<u8>> uses alloc {
+    let mut change = trial.states.len();
+    let mut key: Vec<u8> = vec_new();
+    let mut value = 0u64;
+    if selected_edit {
+        let edit = array_offsets(&edits,field(&edits,0,&label))?;
+        if edit.len() != 3 { return None; }
+        let n = unsigned(&edits,edit[0])?;
+        if n >= trial.states.len() as u64 { return None; }
+        change = n as usize;
+        key = string(&edits,edit[1])?;
+        value = unsigned(&edits,edit[2])?;
+    }
+    let mut out = writer();
+    put(&mut out,b"theorem ");
+    put(&mut out,&label);
+    put(&mut out,b" : run ");
+    put(&mut out,&model);
+    let args = trial.args;
+    if args[1] == 0 { put(&mut out,b" false "); } else { put(&mut out,b" true "); }
+    number(&mut out,args[2]);
+    put(&mut out,b" ");
+    number(&mut out,args[3]);
+    put(&mut out,b" ");
+    number(&mut out,args[0]);
+    put(&mut out,b" = [");
+    for i in 0usize..trial.states.len() {
+        if i >= trial.states.len() { return None; }
+        let id = row(&mut pool,&fields,&trial.states[i],change == i,&key,value)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"r");
+        number(&mut out,id as u64);
+    }
+    put(&mut out,b"] := by decide +kernel\n");
+    finish(out)
+}
+
+fn print_axiom(out: &mut Writer, label: &[u8]) uses alloc {
+    put(&mut out,b"#print axioms NiuePay.Thumb.");
+    put(&mut out,&label);
+    put(&mut out,b"\n");
+}
+
+fn proposals(parts: &mut Vec<u8>, data: &Dataset, preamble: &[u8], edits: &[u8], negative: bool)
+    -> Option<()> uses alloc
+{
+    let mut pool = std::byte_pool::pool();
+    let mut goals = writer();
+    let mut axioms = writer();
+    put(&mut axioms,b"import ThumbCases\n");
+    print_axiom(&mut axioms,b"dynamic_width");
+    print_axiom(&mut axioms,b"through_other");
+    print_axiom(&mut axioms,b"mov_next");
+    print_axiom(&mut axioms,b"return_target");
+    print_axiom(&mut axioms,b"extended_matches");
+    print_axiom(&mut axioms,b"original_differs");
+    print_axiom(&mut axioms,b"wrapper_differs");
+    for i in 0usize..42 {
+        let p = i/14;
+        if i >= data.trials.len() || p >= data.models.len() { return None; }
+        let label = std::template::render_two(b"@0@_@1@",&data.models[p],&data.trials[i].name)?;
+        let wanted = negative && field(&edits,0,&label) < edits.len();
+        // Rebuild every row, including trials omitted from the negative
+        // module, so that definitions follow first appearance in the run.
+        let line = theorem(&mut pool,&data.fields,&data.models[p],&data.trials[i],&label,&edits,wanted)?;
+        if !negative || wanted {
+            put(&mut goals,&line);
+            print_axiom(&mut axioms,&label);
+        }
+    }
+    let mut text_out = writer();
+    put(&mut text_out,&preamble);
+    let count = std::byte_pool::size(&pool);
+    for i in 0usize..count {
+        let text = std::byte_pool::entry(&pool,i)?;
+        put(&mut text_out,b"def r");
+        number(&mut text_out,i as u64);
+        put(&mut text_out,b" : List Nat := ");
+        put(&mut text_out,&text);
+        put(&mut text_out,b"\n");
+    }
+    let declarations = finish(text_out)?;
+    let claims = finish(goals)?;
+    let source = std::template::render_two(b"@0@@1@end NiuePay.Thumb\n",&declarations,&claims)?;
+    let commands = finish(axioms)?;
+    if negative {
+        if std::bytes::occurrences(&claims,b"\n") != 9 { return None; }
+        let start = std::bytes::occurrences(&declarations,b"\n");
+        if start > 1024 { return None; }
+        let mut targets = writer();
+        put(&mut targets,b"[");
+        for i in 1usize..10 {
+            if i > 1 { put(&mut targets,b","); }
+            number(&mut targets,(start+i) as u64);
+        }
+        put(&mut targets,b"]");
+        let positions = finish(targets)?;
+        add(&mut parts,b"negative",&source,true)?;
+        add(&mut parts,b"targets",&positions,false)?;
+    } else {
+        let unique = std::decimal::digits(count as u64)?;
+        add(&mut parts,b"distinct",&unique,false)?;
+        add(&mut parts,b"cases",&source,true)?;
+        add(&mut parts,b"axioms",&commands,true)?;
+    }
+    Some(())
+}
+
+pub fn emit(plan: &[u8], choices: &[u8], doc: &[u8]) -> Option<Vec<u8>> {
+    controls(&choices)?;
+    let data = load(&plan,&doc)?;
+    let diff = differences(&data)?;
+    let report = summary(&data)?;
+    let mut parts: Vec<u8> = vec_new();
+    add(&mut parts,b"differences",&diff,false)?;
+    add(&mut parts,b"summary",&report,false)?;
+    let header = definitions(&choices,&data)?;
+    let edits = changes()?;
+    add(&mut parts,b"edits",&edits,false)?;
+    proposals(&mut parts,&data,&header,&edits,false)?;
+    proposals(&mut parts,&data,&header,&edits,true)?;
+    let result_map = object(&parts)?;
+    if result_map.len() < 3 { return None; }
+    Some(result_map)
+}

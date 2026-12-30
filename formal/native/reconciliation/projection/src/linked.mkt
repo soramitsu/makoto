@@ -1,0 +1,326 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::json_object::checked;
+use std::sha256::hex;
+
+fn path(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&file) {
+        Ok(p) => Some(p), Err(_) => None,
+    }
+}
+
+pub fn load(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 || file.len() == 0 { return None; }
+    let file_path = path(&dir,&file)?;
+    match std::file_snapshot::read(&file_path,33554432) {
+        Ok(data) => Some(data), Err(_) => None,
+    }
+}
+
+fn definition(out: &mut Writer, root: &[u8], key: &[u8], template: bool) -> Option<()> uses alloc,fs {
+    let file = if template {
+        let name = concat(b"projection/templates/",&key)?;
+        concat(&name,b".lean.in")?
+    } else { concat(&key,b".lean")? };
+    let raw = load(&root,&file)?;
+    let text = std::byte_fields::normalize_newlines(&raw)?;
+    let value = encode(&text)?;
+    if !equal(&key,b"ResidualMachine") { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    put(&mut out,&key);
+    put(&mut out,b"\":");
+    put(&mut out,&value);
+    Some(())
+}
+
+pub fn definitions(root: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{");
+    definition(&mut out,&root,b"ResidualMachine",false)?;
+    definition(&mut out,&root,b"ResidualRegular",false)?;
+    definition(&mut out,&root,b"ResidualEntry",false)?;
+    definition(&mut out,&root,b"ResidualCheckedMachine",false)?;
+    definition(&mut out,&root,b"ResidualPhysicalStep",false)?;
+    definition(&mut out,&root,b"ResidualPublicationJump",true)?;
+    definition(&mut out,&root,b"ResidualStoresCuts",true)?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+pub fn caller(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 533048 || data.len() > 0x84000 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    number(&mut out,0x100003080);
+    put(&mut out,b",");
+    number(&mut out,0x10001098c);
+    put(&mut out,b",");
+    number(&mut out,0x1000449d0);
+    put(&mut out,b",");
+    number(&mut out,0x100045b78);
+    put(&mut out,b",\"");
+    hex_bytes(&mut out,&data[0x3080..0x3080+281*4],false);
+    put(&mut out,b"\",\"");
+    hex_bytes(&mut out,&data[0x1098c..0x1098c+77*4],false);
+    put(&mut out,b"\"]]");
+    finish(out)
+}
+
+pub fn theorems(log: &[u8], ns: &[u8], names: &[u8]) -> Option<Vec<u8>> {
+    if ns.len() == 0 || find(&log,b"sorry",0) < log.len() || find(&log,b"error:",0) < log.len() {
+        return None;
+    }
+    let mut plan = writer();
+    let mut offset = 0usize;
+    while offset < names.len() decreases names.len()-offset {
+        let word = std::byte_fields::word(&names,offset)?;
+        if word.start >= word.end || word.end > names.len() || word.next <= offset { return None; }
+        put(&mut plan,b"NiuePay.");
+        put(&mut plan,&ns);
+        put(&mut plan,b".");
+        put(&mut plan,&names[word.start..word.end]);
+        put(&mut plan,b"\n");
+        offset = word.next;
+    }
+    let targets = finish(plan)?;
+    let text = std::source_text::replace_all(&log,
+        b"depends on axioms: [propext,\n Classical.choice,\n Quot.sound]",
+        b"depends on axioms: [propext, Classical.choice, Quot.sound]")?;
+    let allowed = b"propext\npropext, Quot.sound\npropext, Classical.choice, Quot.sound";
+    let rows = std::lean_reports::ordered_axioms(&text,&targets,&allowed,true)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let start = rows[i].start;
+        let stop = rows[i].end;
+        if start >= stop || stop > text.len() { return None; }
+        let value = encode(&text[start..stop])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&value);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// The pinned catalog fixes the disjoint module sets, their order and
+// theorem names. Only the first four groups may run concurrently.
+fn catalog(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let data = load(&root,b"projection/catalog.json")?;
+    let h = hex(&data);
+    if !equal(&h,b"573da2da65fe58ff9450b4285f302b1f1852e09ba52f65148a54f7c0ab477a9e") {
+        eprint_bytes(b"changed linked proof catalog\n");
+        return None;
+    }
+    checked(&data)
+}
+
+fn source(root: &[u8], name: &[u8], generated: &[u8], image: &[u8], reader: &[u8])
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    if equal(&name,b"LinkedClosureReader") { return std::bytes::copy(&reader); }
+    if equal(&name,b"LinkedMachImage") { return std::bytes::copy(&image); }
+    let at = field(&generated,0,&name);
+    if at < generated.len() { return string(&generated,at); }
+    let file = concat(&name,b".lean")?;
+    load(&root,&file)
+}
+
+fn stage(out: &mut Writer, output: &[u8], name: &[u8], text: &[u8], group: usize)
+    -> Option<()> uses alloc,fs
+{
+    let file = concat(&name,b".lean")?;
+    let target = path(&output,&file)?;
+    match std::fs::write_new(&target,&text) {
+        Ok(_) => (),
+        Err(_) => { return None; },
+    }
+    number(&mut out,if group < 4 { group as u64 } else { 4u64 });
+    put(&mut out,b" ");
+    put(&mut out,&name);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn check(out: &mut Writer, output: &[u8], name: &[u8], text: &[u8], doc: &[u8], decl: usize)
+    -> Option<()> uses alloc,fs,io
+{
+    let file = concat(&name,b".lean")?;
+    let observed = load(&output,&file)?;
+    if !equal(&observed,&text) {
+        eprint_bytes(b"changed module ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    let transcript = concat(&name,b".log")?;
+    let log = load(&output,&transcript)?;
+    let namespace = string(&doc,item(&doc,decl,0))?;
+    let targets = string(&doc,item(&doc,decl,1))?;
+    let proofs = match theorems(&log,&namespace,&targets) {
+        Some(data) => data,
+        None => {
+            eprint_bytes(b"unexpected dependencies in ");
+            eprint_bytes(&name);
+            eprint_bytes(b"\n");
+            return None;
+        },
+    };
+    let digest = hex(&text);
+    put(&mut out,b"\"");
+    put(&mut out,&name);
+    put(&mut out,b"\":{\"sha256\":\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"theorems\":");
+    put(&mut out,&proofs);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn modules(root: &[u8], output: &[u8], generated: &[u8], image: &[u8], reader: &[u8], prepare: bool)
+    -> Option<Vec<u8>> uses alloc,fs,io
+{
+    let doc = catalog(&root)?;
+    let generated_keys = std::json_value::member_offsets(&generated,0)?;
+    let groups = std::json_value::member_offsets(&doc,0)?;
+    if groups.len() != 9 || generated_keys.len() != 6 { return None; }
+    let mut out = writer();
+    let mut count = 0usize;
+    let mut used = 0usize;
+    if !prepare { put(&mut out,b"{"); }
+    for g in 1usize..9 {
+        if g >= groups.len() { return None; }
+        let group = array_offsets(&doc,groups[g].value)?;
+        for i in 0usize..group.len() {
+            if i >= group.len() || count >= 61 { return None; }
+            let name = string(&doc,item(&doc,group[i],0))?;
+            if !std::lean_tokens::identifier(&name,false) { return None; }
+            if field(&generated,0,&name) < generated.len() {
+                if used >= 6 { return None; }
+                used += 1;
+            }
+            let text = source(&root,&name,&generated,&image,&reader)?;
+            if prepare {
+                stage(&mut out,&output,&name,&text,g-1)?;
+            } else {
+                if count > 0 { put(&mut out,b","); }
+                check(&mut out,&output,&name,&text,&doc,item(&doc,group[i],1))?;
+            }
+            count += 1;
+        }
+    }
+    if count != 61 || used != 6 { return None; }
+    if !prepare { put(&mut out,b"}"); }
+    finish(out)
+}
+
+fn report(prev: &[u8], digest: &[u8], info: &[u8], induction: &[u8], checks: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let modules = std::json_value::member_offsets(&checks,0)?;
+    let mut reports = 0u64;
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let lines = array_offsets(&checks,field(&checks,modules[i].value,b"theorems"))?;
+        if reports > 172 || lines.len() > 172 { return None; }
+        reports += lines.len() as u64;
+    }
+    if modules.len() != 61 || reports != 172 { return None; }
+    let count = unsigned(&prev,field(&prev,0,b"total_modules"))?;
+    let total = unsigned(&prev,field(&prev,0,b"total_reports"))?;
+    if count > u64::MAX-61 || total > u64::MAX-172 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"batch\":");
+    put_json(&mut out,&prev,field(&prev,0,b"batch"))?;
+    put(&mut out,b",\"variant\":");
+    put_json(&mut out,&prev,field(&prev,0,b"variant"))?;
+    put(&mut out,b",\"ofuda\":");
+    put_json(&mut out,&prev,field(&prev,0,b"ofuda"))?;
+    put(&mut out,b",\"coverage\":");
+    put_json(&mut out,&prev,field(&prev,0,b"coverage"))?;
+    put(&mut out,b",\"lean\":");
+    put_json(&mut out,&prev,field(&prev,0,b"lean"))?;
+    put(&mut out,b",\"delta_core\":");
+    put_json(&mut out,&induction,field(&induction,0,b"delta_core"))?;
+    put(&mut out,b",\"projection_sha256\":\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"total_modules\":");
+    number(&mut out,count+61);
+    put(&mut out,b",\"total_reports\":");
+    number(&mut out,total+172);
+    put(&mut out,b",\"modules\":");
+    put(&mut out,&checks);
+    put(&mut out,b",\"linked_image\":");
+    put(&mut out,&info);
+    put(&mut out,b",\"scope\":\"timed closure through adapter, batch, publication and tuple or assertion handler entry\",");
+    put(&mut out,b"\"assumptions\":[\"Core projection, file-to-literal conversion and specialized ISA semantics\",");
+    put(&mut out,b"\"Rust ABI and vector layout, separated initialized inputs and writable output\",");
+    put(&mut out,b"\"private stack, stable memory, no faults or concurrent observation of stores\"],");
+    put(&mut out,b"\"separate\":[\"compiler and locked rebuild, relinks, measured caller and RUP path replay\",");
+    put(&mut out,b"\"native proof bootstrap, timing, assertion handler, loader and OS\"]}");
+    let doc = finish(out)?;
+    let sorted = std::json_order::sorted_ascii(&doc)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    concat(&pretty,b"\n")
+}
+
+pub fn replay(root: &[u8], output: &[u8], raw: &[u8], generated: &[u8], image: &[u8],
+    reader: &[u8], version: &[u8], stage: bool) -> Option<Vec<u8>>
+{
+    if raw.len() != 3956 || reader.len() == 0 { return None; }
+    let prior_bytes = load(&output,b"residual.json")?;
+    let prev = checked(&prior_bytes)?;
+    let batch = hex(&raw);
+    let expected = string(&prev,field(&prev,0,b"batch"))?;
+    if !equal(&batch,&expected) {
+        eprint_bytes(b"linked symbol changed\n");
+        return None;
+    }
+    let tools = string(&prev,field(&prev,0,b"lean"))?;
+    let span = std::byte_fields::trim_ascii(&version);
+    if span.start >= span.end || span.end > version.len() ||
+       !equal(&tools,&version[span.start..span.end]) {
+        eprint_bytes(b"Lean changed during verification\n");
+        return None;
+    }
+    let stop = find(&image,b"\n",0);
+    if stop == 0 || stop >= image.len() { return None; }
+    let checks = modules(&root,&output,&generated,&image[stop+1..image.len()],&reader,stage)?;
+    if stage { return Some(checks); }
+    let prior = hex(&prior_bytes);
+    let data = load(&output,b"adaptive-induction.json")?;
+    let induction = checked(&data)?;
+    let serialized = report(&prev,&prior,&image[0..stop],&induction,&checks)?;
+    let file = path(&output,b"linked.json")?;
+    match std::fs::write_new(&file,&serialized) {
+        Ok(_) => (),
+        Err(_) => { return None; },
+    }
+    let doc = checked(&serialized)?;
+    let mut summary = writer();
+    put(&mut summary,b"Linked batch ");
+    put(&mut summary,&batch);
+    put(&mut summary,b"\nChecked modules ");
+    put_json(&mut summary,&doc,field(&doc,0,b"total_modules"))?;
+    put(&mut summary,b" dependency reports ");
+    put_json(&mut summary,&doc,field(&doc,0,b"total_reports"))?;
+    put(&mut summary,b"\nCall evidence and assumptions in ");
+    put(&mut summary,&file);
+    put(&mut summary,b"\n");
+    finish(summary)
+}

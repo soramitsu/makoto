@@ -1,3 +1,5 @@
+mod helper_rules;
+mod helper_tables;
 // Join guarded helper uses to expression widths and render the two
 // independently evaluated lookup tables in the packet's canonical order.
 use std::bytes::copy;
@@ -474,14 +476,40 @@ fn sources(d: &[u8], base: &[u8], stubs: &[u8], all: &[u8], model: &[u8])
     finish(out)
 }
 
-fn handle() -> Option<Vec<u8>> uses alloc,fs,env {
-    let mut name = [0u8;32];
-    let n = os_arg(1,&mut name);
-    if n <= 0 { return None; }
-    let mode = copy(&name[0..n as usize])?;
+fn handle(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs,env {
+    if equal(&mode,b"carry-c") {
+        let model = read_argument(2,512*1024*1024)?;
+        let abi = read_argument(3,1048576)?;
+        let template = read_argument(4,65536)?;
+        return carry_harness(&model,&abi,&template);
+    }
     let raw = read_argument(2,128*1024*1024)?;
     let d = compact(&raw)?;
+    if equal(&mode,b"helper-render") {
+        let template = read_argument(3,65536)?;
+        return helper_tables::render(&d,&template);
+    }
+    if equal(&mode,b"helper-sources") {
+        let source = read_argument(3,128*1024*1024)?;
+        let model = read_argument(4,512*1024*1024)?;
+        return immediate_sources(&d,&source,&model);
+    }
+    if equal(&mode,b"helper-fixed") || equal(&mode,b"helper-scalable") {
+        let blocks = read_argument(3,65536)?;
+        let templates = compact(&blocks)?;
+        return helper_rules::width_block(&d,&templates,equal(&mode,b"helper-fixed"));
+    }
     if equal(&mode,b"sites") { return sites(&d); }
+    if equal(&mode,b"carry-sites") { return carry_sites(&d); }
+    if equal(&mode,b"carry-transfer") {
+        let blocks = read_argument(3,65536)?;
+        let templates = compact(&blocks)?;
+        return carry_transfer(&d,&templates);
+    }
+    if equal(&mode,b"carry-render") {
+        let template = read_argument(3,65536)?;
+        return carry_render(&d,&template);
+    }
     if equal(&mode,b"render") {
         let template = read_argument(3,65536)?;
         return render(&d,&template);
@@ -497,8 +525,325 @@ fn handle() -> Option<Vec<u8>> uses alloc,fs,env {
 }
 
 fn main() -> u8 uses alloc,env,fs,io {
-    match handle() {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    if n <= 0 { eprint_bytes(b"invalid reply sites\n"); return 1; }
+    match handle(&name[0..n as usize]) {
         Some(out) => { print_bytes(&out); 0 },
-        None => { eprint_bytes(b"invalid reply sites\n"); 1 },
+        None => {
+            if equal(&name[0..n as usize],b"carry-transfer") { eprint_bytes(b"different expansion\n"); }
+            else if equal(&name[0..n as usize],b"helper-fixed") { eprint_bytes(b"source width arms\n"); }
+            else if equal(&name[0..n as usize],b"helper-scalable") { eprint_bytes(b"source width rejection\n"); }
+            else { eprint_bytes(b"invalid reply sites\n"); }
+            1
+        },
     }
+}
+
+// The four carry traces pair a 32-bit first field with a one-bit second
+// field. Ordinals 27/28 use imm12. Ordinals 29/30 join i, imm3 and imm8.
+fn carry_contract(d: &[u8], row: usize, ordinal: u64) -> bool {
+    let name = item(&d,row,3);
+    let contracts = item(&d,row,6);
+    if ordinal == 27 || ordinal == 29 {
+        if !is_value(&d,name,b"\"carry\"") { return false; }
+        if ordinal == 27 { return is_value(&d,contracts,b"[\"carry\",\"second_a32_carry\",\"ConditionPassed\"]"); }
+        return is_value(&d,contracts,b"[\"carry\",\"second_t32_carry\",\"ConditionPassed\"]");
+    }
+    if !is_value(&d,name,b"\"imm32\"") { return false; }
+    if ordinal == 28 { return is_value(&d,contracts,b"[\"carry\",\"first_a32_carry\",\"ConditionPassed\"]"); }
+    ordinal == 30 && is_value(&d,contracts,b"[\"carry\",\"first_t32_carry\",\"ConditionPassed\"]")
+}
+
+fn carry_trace(d: &[u8], pos: usize, key: usize, thumb: bool, second: bool)
+    -> Option<()> uses alloc {
+    let mut out = writer();
+    if second { put(&mut out,b"[true,[\"bits\",[\"num\",1]],[\"plain\",[\"bits\",1,0]],"); }
+    else { put(&mut out,b"[true,[\"bits\",[\"num\",32]],[\"plain\",[\"bits\",32,0]],"); }
+    put(&mut out,b"[[[\"num\",1],[\"reply\",");
+    put_json(&mut out,&d,key)?;
+    if thumb { put(&mut out,b",[\"join\",8,[\"join\",3,[\"field\",26,1],[\"field\",12,3]],[\"field\",0,8]]"); }
+    else { put(&mut out,b",[\"field\",0,12]"); }
+    put(&mut out,b",[\"reply\",\"carry\"]]]]]");
+    let expected = finish(out)?;
+    if !is_value(&d,pos,&expected) { return None; }
+    Some(())
+}
+
+fn carry_history(d: &[u8], pos: usize, thumb: bool, second: bool, generated: bool)
+    -> Option<()> uses alloc {
+    let trace = array_offsets(&d,pos)?;
+    if trace.len() != 3 || !is_value(&d,trace[0],b"\"writes\"") { return None; }
+    let pick = array_offsets(&d,trace[2])?;
+    if pick.len() != 2 { return None; }
+    if second {
+        if !is_value(&d,trace[1],b"[\"lit\",\"0b0\"]") || !is_value(&d,pick[0],b"\"second\"") { return None; }
+    } else if !is_value(&d,trace[1],b"[\"bits_zero\",32]") || !is_value(&d,pick[0],b"\"first\"") { return None; }
+    let call = array_offsets(&d,pick[1])?;
+    if call.len() != 3 || !is_value(&d,call[2],b"[\"carry\"]") { return None; }
+    if thumb {
+        if !is_value(&d,call[0],b"\"t32_carry\"") { return None; }
+        if generated {
+            if !is_value(&d,call[1],b"[\"concat\",[\"concat\",[\"id\",\"zi\"],[\"id\",\"zimm3\"]],[\"id\",\"zimm8\"]]") { return None; }
+        } else if !is_value(&d,call[1],b"[\"concat\",[\"concat\",[\"id\",\"i\"],[\"id\",\"imm3\"]],[\"id\",\"imm8\"]]") { return None; }
+    } else {
+        if !is_value(&d,call[0],b"\"a32_carry\"") { return None; }
+        if generated {
+            if !is_value(&d,call[1],b"[\"id\",\"zimm12\"]") { return None; }
+        } else if !is_value(&d,call[1],b"[\"id\",\"imm12\"]") { return None; }
+    }
+    Some(())
+}
+
+// Match history by the full position, independently of input ordering.
+fn carry_position(d: &[u8], row: usize, history: &[usize]) -> Option<usize> {
+    let mut matched = 0usize;
+    for i in 0usize..history.len() {
+        if i >= history.len() { return None; }
+        let candidate = history[i];
+        if same(&d,item(&d,row,0),item(&d,candidate,0)) &&
+           same(&d,item(&d,row,1),item(&d,candidate,1)) &&
+           same(&d,item(&d,row,2),item(&d,candidate,2)) {
+            if matched != 0 || count(&d,candidate)? != 9 ||
+               !same(&d,item(&d,row,3),item(&d,candidate,3)) ||
+               !same(&d,item(&d,row,4),item(&d,candidate,4)) { return None; }
+            matched = candidate;
+        }
+    }
+    if matched == 0 { return None; }
+    Some(matched)
+}
+
+fn carry_sites(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,item(&d,0,0))?;
+    let history = array_offsets(&d,item(&d,0,1))?;
+    let traces = array_offsets(&d,item(&d,0,2))?;
+    if count(&d,0)? != 3 || rows.len() != 34 || history.len() != 34 || traces.len() < 31 { return None; }
+    let mut names = pool();
+    let mut thumb = [false;17];
+    let mut winner = [0usize;17];
+    let mut imm = [0u64;17];
+    let mut thumbs = 0usize;
+    for i in 0usize..34 {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let name = string(&d,item(&d,row,0))?;
+        let idx = intern(&mut names,&name)?;
+        let slot = unsigned(&d,item(&d,row,2))?;
+        let ordinal = unsigned(&d,item(&d,row,5))?;
+        if idx >= 17 || count(&d,row)? != 8 || unsigned(&d,item(&d,row,1))? != 0 ||
+           ordinal < 27 || ordinal > 30 || !carry_contract(&d,row,ordinal) { return None; }
+        let t = ordinal >= 29;
+        let second = ordinal%2 == 1;
+        // Run the same binding check with the field order reversed.
+        let swapped = if second { ordinal+1 } else { ordinal-1 };
+        if carry_contract(&d,row,swapped) { return None; }
+        let at = ordinal as usize;
+        if at >= traces.len() { return None; }
+        carry_trace(&d,traces[at],item(&d,item(&d,row,6),1),t,second)?;
+        let parent = carry_position(&d,row,&history)?;
+        carry_history(&d,item(&d,parent,6),t,second,false)?;
+        carry_history(&d,item(&d,parent,7),t,second,true)?;
+        let locations = item(&d,row,7);
+        if count(&d,locations)? != 2 { return None; }
+        let line = item(&d,item(&d,locations,1),0);
+        if line >= d.len() { return None; }
+        if second {
+            if slot != 0 || winner[idx] != 0 || thumbs >= 17 { return None; }
+            thumb[idx] = t;
+            winner[idx] = line;
+            if t { thumbs += 1; }
+        } else {
+            if slot < 1 || slot > 2 || imm[idx] != 0 || thumb[idx] != t ||
+               winner[idx] == 0 || !same(&d,winner[idx],line) { return None; }
+            imm[idx] = slot;
+        }
+    }
+    if size(&names) != 17 || thumbs != 9 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..17 {
+        if imm[i] == 0 { return None; }
+        let name = entry(&names,i)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        quote(&mut out,&name)?;
+        put(&mut out,b",0,");
+        number(&mut out,imm[i]);
+        if thumb[i] { put(&mut out,b",0,true]"); }
+        else { put(&mut out,b",0,false]"); }
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn carry_transfer(d: &[u8], blocks: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sail = string(&d,item(&d,0,0))?;
+    let c = string(&d,item(&d,0,1))?;
+    let thumb = boolean(&d,item(&d,0,2))?;
+    if count(&d,0)? != 3 || count(&blocks,0)? != 2 { return None; }
+    let expansion = if thumb {
+        copy(b"(imm32, carry) = T32ExpandImm_C((i @ imm3) @ imm8, PSTATE.C);")?
+    } else { copy(b"(imm32, carry) = A32ExpandImm_C(imm12, PSTATE.C);")? };
+    let call = if thumb { copy(b"zT32ExpandImm_C(")? } else { copy(b"zA32ExpandImm_C(")? };
+    if occurrences(&sail,&expansion) != 1 || occurrences(&c,&call) != 1 { return None; }
+    let offset = find(&c,&call,0);
+    if offset >= c.len() { return None; }
+    let pair = b"struct ztuple_z8z5bv32zCz0z5bv1z9";
+    let mut pos = 0usize;
+    let mut begin = c.len();
+    while pos < offset
+        decreases offset-pos
+    {
+        let next = find(&c,&pair,pos);
+        if next >= offset { break; }
+        if next < pos || next >= c.len() { return None; }
+        begin = next;
+        pos = next+1;
+    }
+    let stop = find(&c,b"goto finish_match",offset);
+    if begin >= offset || offset >= stop || stop >= c.len() { return None; }
+    let template = string(&blocks,item(&blocks,0,if thumb { 1 } else { 0 }))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    quote(&mut out,&template)?;
+    put(&mut out,b",");
+    quote(&mut out,&c[begin..stop])?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn carry_bits(out: &mut Writer, d: &[u8], pos: usize, width: usize)
+    -> Option<()> uses alloc {
+    let bits = array_offsets(&d,pos)?;
+    if bits.len() != width { return None; }
+    put(&mut out,b"[");
+    for i in 0usize..bits.len() {
+        if i >= bits.len() { return None; }
+        let bit = unsigned(&d,bits[i])?;
+        if bit > 8 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,bit);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Keep both derivations in the module. The equality theorem is checked
+// by Lean on the emitted bank values.
+fn carry_table(d: &[u8], bank: usize, side: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,item(&d,bank,2))?;
+    if rows.len() != 32 || side > 1 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..32 {
+        if i >= rows.len() || count(&d,rows[i])? != 2 { return None; }
+        let pair = item(&d,rows[i],side);
+        if count(&d,pair)? != 2 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"\xe2\x9f\xa8");
+        carry_bits(&mut out,&d,item(&d,pair,0),32)?;
+        put(&mut out,b",");
+        carry_bits(&mut out,&d,item(&d,pair,1),1)?;
+        put(&mut out,b",by decide,by decide\xe2\x9f\xa9");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn carry_render(d: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sites = array_offsets(&d,item(&d,0,0))?;
+    let banks = array_offsets(&d,item(&d,0,1))?;
+    if sites.len() != 17 || banks.len() != 4 { return None; }
+    let mut rows = writer();
+    for i in 0usize..17 {
+        if i >= sites.len() { return None; }
+        let row = array_offsets(&d,sites[i])?;
+        if row.len() != 5 { return None; }
+        let key = string(&d,row[0])?;
+        let name = identifier(&key,0)?;
+        if name.start != 0 || name.end != key.len() || !starts_with(&key,b"zdecode_") { return None; }
+        if i != 0 { put(&mut rows,b",\n"); }
+        put(&mut rows,b"  \xe2\x9f\xa8");
+        quote(&mut rows,&key)?;
+        for j in 1usize..4 {
+            if j >= row.len() { return None; }
+            put(&mut rows,b",");
+            number(&mut rows,unsigned(&d,row[j])?);
+        }
+        if row.len() != 5 { return None; }
+        if boolean(&d,row[4])? { put(&mut rows,b",true"); }
+        else { put(&mut rows,b",false"); }
+        put(&mut rows,b"\xe2\x9f\xa9");
+    }
+    let entries = finish(rows)?;
+    let mut out = replace_unique(&template,b"@SITES@",&entries)?;
+    for i in 0usize..4 {
+        if i >= banks.len() { return None; }
+        let bank = banks[i];
+        if count(&d,bank)? != 3 || unsigned(&d,item(&d,bank,0))? != (i/2) as u64 ||
+           unsigned(&d,item(&d,bank,1))? != (i%2) as u64 { return None; }
+        for side in 0usize..2 {
+            let token = [64u8,66,65,78,75,48+(side as u8),48+((i/2) as u8),48+((i%2) as u8),64];
+            let cells = carry_table(&d,bank,side)?;
+            let next = replace_unique(&out,&token,&cells)?;
+            out = next;
+        }
+    }
+    Some(out)
+}
+
+fn carry_harness(model: &[u8], abi: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let tuple = b"\nstruct ztuple_z8z5bv32zCz0z5bv1z9 {\n  uint64_t ztup0;\n  uint64_t ztup1;\n};\n";
+    let arm = b"\nstruct ztuple_z8z5bv32zCz0z5bv1z9 zA32ExpandImm_C(uint64_t, uint64_t);\n";
+    let thumb = b"\nstruct ztuple_z8z5bv32zCz0z5bv1z9 zT32ExpandImm_C(uint64_t, uint64_t);\n";
+    if find(&model,&tuple,0) >= model.len() || find(&model,&arm,0) >= model.len() ||
+       find(&model,&thumb,0) >= model.len() { return None; }
+    replace_unique(&template,b"@ABI@",&abi)
+}
+
+// The immediate audit includes independent enumeration order checks. Its
+// primitives are single expressions outside the block helper grammar.
+fn immediate_sources(d: &[u8], source: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&d,0)?;
+    if names.len() != 19 ||
+       occurrences(&source,b"function Ones(n) = sail_ones(n)") != 1 ||
+       occurrences(&source,b"function Zeros(n) = sail_zeros(n)") != 1 ||
+       occurrences(&source,b"function ReservedEncoding() = throw(Error_ReservedEncoding())") != 1 ||
+       occurrences(&source,b"function __UNKNOWN_integer() : unit -> int = undefined\n") != 1 {
+        return None;
+    }
+    let fpcr = braced(&source,b"bitfield FPCRType",true)?;
+    let shifts = braced(&source,b"enum SRType",false)?;
+    let entries = split_ranges(&shifts,b",")?;
+    if find(&fpcr,b"RMode : 23..22,",0) >= fpcr.len() || entries.len() != 5 { return None; }
+    let comma = find(&shifts,b",",0);
+    if comma >= shifts.len() { return None; }
+    let first = trim_ascii(&shifts[0..comma]);
+    if first.start > first.end || first.end > comma ||
+       !equal(&shifts[first.start..first.end],b"SRType_LSL") { return None; }
+    let mut seen = pool();
+    let mut out = writer();
+    put(&mut out,b"[{");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let key = string(&d,names[i])?;
+        let index = intern(&mut seen,&key)?;
+        if index != i { return None; }
+        let body = definition(&source,&key)?;
+        if i != 0 { put(&mut out,b","); }
+        quote(&mut out,&key)?;
+        put(&mut out,b":");
+        quote(&mut out,&body)?;
+    }
+    put(&mut out,b"},{");
+    symbols(&mut out,&source,b"SRType",&model)?;
+    put(&mut out,b",");
+    symbols(&mut out,&source,b"ShiftType",&model)?;
+    put(&mut out,b",");
+    symbols(&mut out,&source,b"ExtendType",&model)?;
+    put(&mut out,b",");
+    symbols(&mut out,&source,b"FPRounding",&model)?;
+    put(&mut out,b"}]\n");
+    finish(out)
 }

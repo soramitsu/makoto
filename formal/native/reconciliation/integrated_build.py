@@ -8,8 +8,7 @@ from tempfile import TemporaryDirectory
 
 import terminal_boot as shifts
 import effect_mops as mops
-from execution_dimensions import abi, check, read
-from operand_proofs import digest, serialized, publish, run_checker
+from operand_proofs import abi, check, read, digest, serialized, publish, run_checker
 
 MODEL = "a743e9631c37fe596d7ae91a8286aed38433edb5f9603cbe152d11b3e481da09"
 OBJECT = "23ad1b4765a49d5b81f92d68b976d64802c6f287a47313f127054f5d17f7f3b9"
@@ -194,46 +193,45 @@ def trial_case(stage, requests, metadata, *files, templates=()):
 
 def trial_suites(a,model,rules=None):
     """Regenerate independent requests, oracles and observations for joint_trials."""
-    import execution_dimensions as dims
     import effect_a32 as a32
     import effect_ranges as ranges
     import effect_vector as vector
     import effect_search as search
-    import inner_effects as count
+    from operand_proofs import COUNT_REPORT, count_harness, count_cases, count_traps, pinned
     if rules is not None:
         import integrated_policy
         _,sail = integrated_policy.source(a.packet)
         enums = [abi.compare_enum(k,sail,model.decode()) for k in ("Unpredictable","Constraint")]
         yield trial_case("policy",b"",[*enums,rules],templates=["Policy"])
-    _,data = dims.pinned(a.inner/"effects",count.REPORT)
+    _,data = pinned(a.inner/"effects",COUNT_REPORT)
     rows = json.loads(data["rows.json"])
-    driver = count.harness(model,rows,json.loads(data["calls.json"]))
-    raw,expected,groups = count.cases(rows,json.loads(data["counts.json"]))
-    count.checked_traps(data["traps.bin"])
+    driver = count_harness(model,rows,json.loads(data["calls.json"]))
+    raw,expected,groups = count_cases(rows,json.loads(data["counts.json"]))
+    count_traps(data["traps.bin"])
     yield trial_case("count",raw,[len(rows),groups],driver,expected,data["effects.c"],
                      data["traps.bin"],data["observed.bin"])
     for stage in ("vector","predicate","remaining"):
         pin = vector.REPORT if stage=="vector" else vector.STAGES[stage]["report"]
-        _,data = dims.pinned(a.effects/stage,pin)
+        _,data = pinned(a.effects/stage,pin)
         rows = json.loads(data["rows.json"])
         driver = vector.trial_harness(stage,model,rows)
         raw,expected,labels = vector.trial_records(stage,rows)
         if stage=="vector":
-            _,data = dims.pinned(a.effects/"vector-native",vector.TRIAL_REPORT)
+            _,data = pinned(a.effects/"vector-native",vector.TRIAL_REPORT)
             denied = data["traps.bin"]
         else:
             denied = data["denied.bin"]
         vector.verify(stage,labels,expected,data["observed.bin"],denied)
         yield trial_case(stage,raw,[len(rows),len(labels)],driver,expected,data["driver.c"],denied)
-    _,data = dims.pinned(a.effects/"search",search.REPORT)
-    _,forms = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
+    _,data = pinned(a.effects/"search",search.REPORT)
+    _,forms = pinned(a.arm/"compiler/execution-formals",abi.REPORT)
     sig = json.loads(forms["signatures.json"])[search.TARGET]
     driver = search.trial_harness(model,sig)
     raw,expected,_ = search.records(sig["finite"])
     observed = data["observed.bin"]
     vector.native("verify-predicate",[1,5120],expected,observed[672:],observed[:672])
     yield trial_case("search",raw,{},driver,observed,data["driver.c"])
-    _,data = dims.pinned(a.effects/"a32",a32.REPORT)
+    _,data = pinned(a.effects/"a32",a32.REPORT)
     rows = json.loads(data["rows.json"])
     driver = a32.trial_harness(model,rows)
     raw,expected,results,details = a32.trial_cases(rows,"clamped")
@@ -244,7 +242,7 @@ def trial_suites(a,model,rules=None):
     else:
         yield trial_case("exception",raw,results,driver,expected,data["trial.c"],labels,model,
                          templates=["Trap","Denied"])
-    _,data = dims.pinned(a.effects/"ranges",ranges.REPORT)
+    _,data = pinned(a.effects/"ranges",ranges.REPORT)
     raw,expected,_,inside,outside = ranges.conversion_trials(data["patterns.json"])
     yield trial_case("lp64",raw,dict(inside=inside,outside=outside),
                      (ranges.CONVERSIONS/"trial.c.in").read_bytes(),expected)

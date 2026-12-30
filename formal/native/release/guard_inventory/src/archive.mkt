@@ -1,0 +1,186 @@
+// A composition index is an inventory of prior proofs. It does not
+// establish the original release until the selected source inputs have
+// passed the independent Core and image readers.
+use std::byte_fields::split_ranges;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::field;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_object::checked;
+use std::json_order::sorted_ascii;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::sha256::hex;
+
+fn join(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if name.len() == 0 || find(&name,b"\0",0) < name.len() { return None; }
+    if name[0] == 47 { return copy(&name); }
+    match std::path::join(&root,&name) { Ok(file) => Some(file), Err(_) => None, }
+}
+
+fn write(root: &[u8], name: &[u8], bytes: &[u8]) -> Option<()> uses alloc,fs {
+    let file = join(&root,&name)?;
+    match std::fs::write_new(&file,&bytes) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn reference(root: &[u8], manifest: &[u8], section: usize, key: &[u8]) -> Option<Vec<u8>> uses fs,alloc,io {
+    let row = field(&manifest,section,&key);
+    let name = string(&manifest,field(&manifest,row,b"file"))?;
+    let file = join(&root,&name)?;
+    let expected = string(&manifest,field(&manifest,row,b"sha256"))?;
+    match std::file_snapshot::read_verified(&file,134217728,&expected) {
+        Some(bytes) => Some(bytes),
+        None => {
+            eprint_bytes(&key);
+            eprint_bytes(b" domain report changed\n");
+            None
+        },
+    }
+}
+
+fn inventory(d: &[u8], pos: usize, names: &[u8]) -> Option<bool> uses alloc {
+    let table = std::json_object::index(&d,pos)?;
+    let fields = split_ranges(&names,b" ")?;
+    if table.keys.len() != fields.len() { return Some(false); }
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let a = fields[i].start;
+        let b = fields[i].end;
+        if b <= a || b > names.len() { return None; }
+        if std::json_object::get(&table,&names[a..b]) == None { return Some(false); }
+    }
+    Some(true)
+}
+
+fn snapshot(root: &[u8], manifest: &[u8], source: usize, stage: &[u8], key: &[u8], name: &[u8])
+    -> Option<()> uses fs,alloc,io
+{
+    let data = reference(&root,&manifest,source,&key)?;
+    write(&stage,&name,&data)
+}
+
+fn reports(root: &[u8], d: &[u8], pos: usize, names: &[u8], core: &[u8])
+    -> Option<Vec<u8>> uses alloc,fs,io
+{
+    let fields = split_ranges(&names,b" ")?;
+    let mut results: Vec<u8> = vec_new();
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let a = fields[i].start;
+        let b = fields[i].end;
+        if b <= a || b > names.len() { return None; }
+        let key = copy(&names[a..b])?;
+        let raw = reference(&root,&d,pos,&key)?;
+        let doc = checked(&raw)?;
+        let expected = field(&doc,0,b"core_sha256");
+        if core.len() > 0 && expected < doc.len() {
+            let recorded = string(&doc,expected)?;
+            if !equal(&recorded,&core) {
+                eprint_bytes(&key);
+                eprint_bytes(b" domain report names a different Core\n");
+                return None;
+            }
+        }
+        add(&mut results,&key,&doc,false)?;
+    }
+    object(&results)
+}
+
+fn families() -> Option<Vec<u8>> uses alloc {
+    copy(b"bounds crc fixtures forward frame frame_fixtures guards literal memory probes readers sha sha_final sha_loops text text_fixtures")
+}
+
+pub fn stage(raw: &[u8], root: &[u8], dir: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || root.len() == 0 || dir.len() == 0 { return None; }
+    let d = checked(&raw)?;
+    let families = families()?;
+    let protection = field(&d,0,b"protected_guards");
+    let suffix = if protection < d.len() { copy(b" source protected_guards")? } else { copy(b" source")? };
+    let required = std::bytes::concat(&families,&suffix)?;
+    if !inventory(&d,0,&required)? {
+        eprint_bytes(b"incomplete call-site domain checker inventory\n");
+        return None;
+    }
+    let source = field(&d,0,b"source");
+    let revision = field(&d,source,b"revision_receipt");
+    let revision_names = b"core ofuda replay revision_receipt";
+    let all = if revision < d.len() { inventory(&d,source,&revision_names)? }
+              else { inventory(&d,source,b"core ofuda replay")? };
+    if !all { eprint_bytes(b"incomplete source proof binding\n"); return None; }
+    snapshot(&root,&d,source,&dir,b"core",b"artifact")?;
+    snapshot(&root,&d,source,&dir,b"ofuda",b"ofuda")?;
+    snapshot(&root,&d,source,&dir,b"replay",b"replay")?;
+    if revision < d.len() { snapshot(&root,&d,source,&dir,b"revision_receipt",b"revision")?; }
+    Some(d)
+}
+
+// Check the source before any domain receipt. A changed executable Core
+// has a different failure than a stale report for an otherwise valid Core.
+pub fn domains(raw: &[u8], root: &[u8], core: &[u8], dir: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || root.len() == 0 || core.len() == 0 || dir.len() == 0 { return None; }
+    let d = checked(&raw)?;
+    let protection = field(&d,0,b"protected_guards");
+    let families = families()?;
+    let digest = hex(&core);
+    let ordinary = reports(&root,&d,0,&families,&digest)?;
+    if protection < d.len() {
+        let guard_names = b"body flow linked normal reload typed";
+        if !inventory(&d,protection,&guard_names)? {
+            eprint_bytes(b"incomplete protected guard evidence\n");
+            return None;
+        }
+        let extra = reports(&root,&d,protection,&guard_names,b"")?;
+        write(&dir,b"guard-reports",&extra)?;
+    }
+    Some(ordinary)
+}
+
+fn formatted(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let canonical = sorted_ascii(&doc)?;
+    let body = std::json_text::indented(&canonical,2)?;
+    std::bytes::concat(&body,b"\n")
+}
+
+pub fn publish(packet: &[u8], binding: &[u8], protected: &[u8], core: &[u8], manifest: &[u8],
+               relative: &[u8], dir: &[u8]) -> Option<Vec<u8>> {
+    if packet.len() == 0 || binding.len() == 0 || relative.len() == 0 || dir.len() == 0 { return None; }
+    let result_rows = checked(&packet)?;
+    if std::json::count(&result_rows,0)? != 3 { return None; }
+    let calls = encoded(&result_rows,item(&result_rows,0,0))?;
+    let imports = encoded(&result_rows,item(&result_rows,0,1))?;
+    let report = encoded(&result_rows,item(&result_rows,0,2))?;
+    let first = formatted(&calls)?;
+    let second = formatted(&imports)?;
+    let expected_calls = string(&report,field(&report,0,b"call_inventory_sha256"))?;
+    let expected_imports = string(&report,field(&report,0,b"import_inventory_sha256"))?;
+    let h1 = hex(&first);
+    let h2 = hex(&second);
+    if !equal(&h1,&expected_calls) || !equal(&h2,&expected_imports) { return None; }
+    let mut updates: Vec<u8> = vec_new();
+    let doc = checked(&binding)?;
+    add(&mut updates,b"source_binding",&doc,false)?;
+    let references = checked(&manifest)?;
+    if field(&references,0,b"protected_guards") < references.len() {
+        let guards = checked(&protected)?;
+        add(&mut updates,b"protected_guards",&guards,false)?;
+        add_value(&mut updates,b"typed_guard_failure_sites_excluded",&guards,field(&guards,0,b"excluded_import_calls"))?;
+    } else if protected.len() != 0 { return None; }
+    let source_sha = hex(&core);
+    let manifest_sha = hex(&manifest);
+    add(&mut updates,b"core_sha256",&source_sha,true)?;
+    add(&mut updates,b"check_manifest_sha256",&manifest_sha,true)?;
+    add(&mut updates,b"check_manifest",&relative,true)?;
+    add(&mut updates,b"derivation",b"site inventory over previously replayed same-image domain proofs",true)?;
+    let changes = object(&updates)?;
+    let combined = std::json_members::overlay(&report,&changes)?;
+    let result_file = formatted(&combined)?;
+    write(&dir,b"calls.json",&first)?;
+    write(&dir,b"imports.json",&second)?;
+    write(&dir,b"composition.json",&result_file)?;
+    Some(combined)
+}

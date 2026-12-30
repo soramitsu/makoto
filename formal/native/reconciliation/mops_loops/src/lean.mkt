@@ -1,0 +1,225 @@
+// Emit a Lean row from the recorded expressions. The template contains
+// the separate cursor model and its proof of agreement with those rows.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json_object::Index;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same_encoded;
+use std::template::render;
+
+fn spelling(doc: &[u8], pos: usize, word: &[u8]) -> bool {
+    same_encoded(&doc,pos,&word,0)
+}
+
+fn expression(out: &mut Writer, doc: &[u8], pos: usize, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 || pos >= doc.len() { return None; }
+    if doc[pos] == 91 {
+        let parts = array_offsets(&doc,pos)?;
+        if parts.len() != 3 { return None; }
+        put(&mut out,b"(");
+        expression(&mut out,&doc,parts[1],fuel-1)?;
+        if spelling(&doc,parts[0],b"\"+\"") { put(&mut out,b" + "); }
+        else if spelling(&doc,parts[0],b"\"-\"") { put(&mut out,b" - "); }
+        else { return None; }
+        expression(&mut out,&doc,parts[2],fuel-1)?;
+        put(&mut out,b")");
+    } else {
+        let k = string(&doc,pos)?;
+        if equal(&k,b"d") { put(&mut out,b"h.dst"); }
+        else if equal(&k,b"s") { put(&mut out,b"h.src"); }
+        else if equal(&k,b"n") { put(&mut out,b"h.total"); }
+        else if equal(&k,b"r") { put(&mut out,b"h.remaining"); }
+        else if equal(&k,b"b") { put(&mut out,b"word b"); }
+        else { return None; }
+    }
+    Some(())
+}
+
+fn calls(out: &mut Writer, doc: &[u8], row: &Index, width: u64) -> Option<usize> uses alloc {
+    let events = array_offsets(&doc,get(&row,b"requests")?)?;
+    let mut dst = doc.len();
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        let call = array_offsets(&doc,events[i])?;
+        if call.len() < 2 { return None; }
+        let name = string(&doc,call[0])?;
+        if i != 0 { put(&mut out,b","); }
+        if equal(&name,b"load") && call.len() == 2 {
+            put(&mut out,b".load ");
+            expression(&mut out,&doc,call[1],256)?;
+        } else if equal(&name,b"write") && call.len() == 4 {
+            if unsigned(&doc,call[2])? != width || dst != doc.len() { return None; }
+            dst = call[1];
+            put(&mut out,b".write ");
+            expression(&mut out,&doc,dst,256)?;
+            if spelling(&doc,call[3],b"\"fetched\"") { put(&mut out,b" b none"); }
+            else if spelling(&doc,call[3],b"\"literal\"") { put(&mut out,b" b (some c.data)"); }
+            else { return None; }
+        } else if equal(&name,b"tag") && call.len() == 2 {
+            put(&mut out,b".tag (");
+            expression(&mut out,&doc,call[1],256)?;
+            put(&mut out,b" + word ((b/16-1)*16)) (addressTag ");
+            expression(&mut out,&doc,call[1],256)?;
+            put(&mut out,b")");
+        } else { return None; }
+    }
+    if dst >= doc.len() { return None; }
+    Some(dst)
+}
+
+fn stores(out: &mut Writer, doc: &[u8], row: &Index) -> Option<()> uses alloc {
+    let writes = array_offsets(&doc,get(&row,b"stores")?)?;
+    for i in 0usize..writes.len() {
+        if i >= writes.len() { return None; }
+        let pair = array_offsets(&doc,writes[i])?;
+        if pair.len() != 2 { return None; }
+        let reg = unsigned(&doc,pair[0])?;
+        if i != 0 { put(&mut out,b","); }
+        if reg == 0 { put(&mut out,b".save .d "); }
+        else if reg == 1 { put(&mut out,b".save .n "); }
+        else if reg == 3 { put(&mut out,b".save .s "); }
+        else { return None; }
+        expression(&mut out,&doc,pair[1],256)?;
+    }
+    Some(())
+}
+
+// Specialize the choice and validity checks only after reading the
+// assertion operands. The two CPYF slice assertions are identical.
+fn checks(out: &mut Writer, doc: &[u8], row: &Index, dst: usize) -> Option<()> uses alloc {
+    let guard = array_offsets(&doc,get(&row,b"guard")?)?;
+    if guard.len() != 3 || unsigned(&doc,guard[2])? != 0 { return None; }
+    let value = array_offsets(&doc,guard[1])?;
+    if value.len() != 2 { return None; }
+    let natural = spelling(&doc,value[0],b"\"UInt\"");
+    if !natural && !spelling(&doc,value[0],b"\"SInt\"") { return None; }
+    let mut expr = writer();
+    expression(&mut expr,&doc,value[1],256)?;
+    if natural { put(&mut expr,b".toNat"); } else { put(&mut expr,b".toInt"); }
+    let r = finish(expr)?;
+    put(&mut out,b"decide (");
+    put(&mut out,&r);
+    if spelling(&doc,guard[0],b"\"!=\"") { put(&mut out,b" \xe2\x89\xa0 0),\n   "); }
+    else if spelling(&doc,guard[0],b"\"<\"") { put(&mut out,b" < 0),\n   "); }
+    else if spelling(&doc,guard[0],b"\">\"") { put(&mut out,b" > 0),\n   "); }
+    else { return None; }
+    let actions = array_offsets(&doc,get(&row,b"actions")?)?;
+    let mut count = 0usize;
+    let mut negative = false;
+    let mut slice = false;
+    for i in 0usize..actions.len() {
+        if i >= actions.len() { return None; }
+        let item = array_offsets(&doc,actions[i])?;
+        if item.len() != 3 || !spelling(&doc,item[0],b"\"call\"") || !spelling(&doc,item[1],b"\"assert\"") { continue; }
+        let args = array_offsets(&doc,item[2])?;
+        if args.len() != 1 || count >= 3 { return None; }
+        let test = array_offsets(&doc,args[0])?;
+        if test.len() != 3 { return None; }
+        if count == 0 {
+            let limit = array_offsets(&doc,test[2])?;
+            if limit.len() == 0 { return None; }
+            negative = spelling(&doc,limit[0],b"\"*\"");
+        }
+        slice = spelling(&doc,test[0],b"\"andThen\"");
+        count += 1;
+    }
+    if count < 2 { return None; }
+    if natural { put(&mut out,b"decide (b \xe2\x89\xa4 "); }
+    else { put(&mut out,b"decide ((b:Int) \xe2\x89\xa4 "); }
+    if negative { put(&mut out,b"-"); }
+    put(&mut out,&r);
+    put(&mut out,b") && (decide (0 \xe2\x89\xa4 (b:Int)*8");
+    if slice { put(&mut out,b"-1 \xe2\x88\xa7 (b:Int)*8-1 < 8)"); }
+    else if count == 3 { put(&mut out,b") && decide (b % 16 = 0)"); }
+    else { put(&mut out,b")"); }
+    put(&mut out,b") && decide (0 < b \xe2\x88\xa7 ");
+    expression(&mut out,&doc,dst,256)?;
+    put(&mut out,b".toNat % b = 0),\n   [");
+    Some(())
+}
+
+fn slot(doc: &[u8], row: &Index) -> Option<usize> uses alloc {
+    let k = string(&doc,get(&row,b"kind")?)?;
+    let mode = string(&doc,get(&row,b"option")?)?;
+    let reverse = boolean(&doc,get(&row,b"reverse")?)?;
+    let sign = equal(&mode,b"signed");
+    if !sign && !equal(&mode,b"unsigned") { return None; }
+    if equal(&k,b"cpy") {
+        if sign { return Some(if reverse { 1usize } else { 0usize }); }
+        return Some(if reverse { 3usize } else { 2usize });
+    }
+    if reverse { return None; }
+    if equal(&k,b"cpyf") { return Some(if sign { 4usize } else { 5usize }); }
+    if equal(&k,b"set") { return Some(if sign { 6usize } else { 7usize }); }
+    if equal(&k,b"setg") { return Some(if sign { 8usize } else { 9usize }); }
+    None
+}
+
+fn definition(out: &mut Writer, doc: &[u8], row: &Index, i: usize) -> Option<()> uses alloc {
+    let width = unsigned(&doc,get(&row,b"width")?)?;
+    let mut lines = writer();
+    let dst = calls(&mut lines,&doc,&row,width)?;
+    let requests = finish(lines)?;
+    put(&mut out,b"def arm");
+    number(&mut out,i as u64);
+    put(&mut out,b" (c : Config) (h : Head) : Row :=\n  let b : Nat := ");
+    number(&mut out,width);
+    put(&mut out,b"\n  \xe2\x9f\xa8");
+    checks(&mut out,&doc,&row,dst)?;
+    put(&mut out,&requests);
+    put(&mut out,b"] ++ (if c.prologue then [] else [");
+    stores(&mut out,&doc,&row)?;
+    put(&mut out,b"]),\n   \xe2\x9f\xa8");
+    let after = index(&doc,get(&row,b"after")?)?;
+    expression(&mut out,&doc,get(&after,b"d")?,256)?;
+    put(&mut out,b",");
+    expression(&mut out,&doc,get(&after,b"s")?,256)?;
+    put(&mut out,b",");
+    expression(&mut out,&doc,get(&after,b"n")?,256)?;
+    put(&mut out,b",");
+    expression(&mut out,&doc,get(&after,b"r")?,256)?;
+    put(&mut out,b"\xe2\x9f\xa9\xe2\x9f\xa9\n\n");
+    Some(())
+}
+
+fn append(values: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut values,1);
+    if !ok { return None; }
+    vec_push(&mut values,value);
+    Some(())
+}
+
+pub fn emit(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || template.len() == 0 { return None; }
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 10 { return None; }
+    let mut labels = [10usize;10];
+    let mut out = writer();
+    for i in 0usize..10 {
+        if i >= rows.len() { return None; }
+        let row = index(&doc,rows[i])?;
+        let key = slot(&doc,&row)?;
+        if key >= 10 || labels[key] != 10 { return None; }
+        labels[key] = i;
+        definition(&mut out,&doc,&row,i)?;
+    }
+    let mut values: Vec<Vec<u8>> = vec_new();
+    append(&mut values,finish(out)?)?;
+    for i in 0usize..10 {
+        if labels[i] >= 10 { return None; }
+        append(&mut values,digits(labels[i] as u64)?)?;
+    }
+    render(&template,&values)
+}

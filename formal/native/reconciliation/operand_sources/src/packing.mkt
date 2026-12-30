@@ -1,0 +1,124 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_pattern::full_match;
+use std::decimal::parse_u64;
+use std::decimal::digits;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::template::render_one;
+
+fn value(d: &[u8], p: usize) -> Option<u64> uses alloc {
+    if !is_value(&d,item(&d,p,0),b"\"lit\"") { return None; }
+    let s = string(&d,item(&d,p,1))?;
+    parse_u64(&s)
+}
+
+fn bits(d: &[u8], p: usize, widths: &[u8], scalar: bool, fuel: usize)
+    -> Option<u64> uses alloc decreases fuel
+{
+    if fuel == 0 || p >= d.len() { return None; }
+    let op = string(&d,item(&d,p,0))?;
+    let a = item(&d,p,1);
+    let b = item(&d,p,2);
+    if equal(&op,b"id") {
+        let name = string(&d,a)?;
+        return unsigned(&widths,field(&widths,0,&name));
+    }
+    if equal(&op,b"concat") {
+        let x = bits(&d,a,&widths,scalar,fuel-1)?;
+        let y = bits(&d,b,&widths,scalar,fuel-1)?;
+        if x > u64::MAX-y { return None; }
+        return Some(x+y);
+    }
+    if equal(&op,b"bit") || equal(&op,b"not_vec") { return Some(1); }
+    if equal(&op,b"xor") || equal(&op,b"add_bits") { return bits(&d,a,&widths,scalar,fuel-1); }
+    if equal(&op,b"bits_zero") { return unsigned(&d,a); }
+    if equal(&op,b"sign_extend") || equal(&op,b"zero_extend") { return value(&d,b); }
+    if equal(&op,b"slice") {
+        let high = value(&d,b)?;
+        let low = value(&d,item(&d,p,3))?;
+        if high < low || high-low == u64::MAX { return None; }
+        return Some(high-low+1);
+    }
+    if scalar && equal(&op,b"repeat") && is_value(&d,b,b"[\"lit\",\"2\"]") {
+        let n = bits(&d,a,&widths,scalar,fuel-1)?;
+        if n > u64::MAX-n { return None; }
+        return Some(n+n);
+    }
+    if !equal(&op,b"lit") { return None; }
+    let s = string(&d,a)?;
+    if s.len() <= 2 || !starts_with(&s,b"0b") { return None; }
+    Some((s.len()-2) as u64)
+}
+
+pub fn width(term: &[u8], widths: &[u8], scalar: bool) -> Option<u64> {
+    if term.len() == 0 || widths.len() == 0 { return None; }
+    bits(&term,0,&widths,scalar,64)
+}
+
+pub fn base_name(name: &[u8]) -> Option<Vec<u8>> {
+    if name.len() > 2 && name[0] == 122 {
+        let start = std::source_text::find_last(&name,b"shadowz3");
+        if start > 1 && start < name.len() {
+            if let Some(_) = full_match(&name[start..name.len()],b"shadowz3@d@") {
+                if let Some(_) = full_match(&name[0..start],b"@w@") {
+                    return copy(&name[0..start]);
+                }
+            }
+        }
+    }
+    copy(&name)
+}
+
+fn numeric(raw: &[u8], scalar_byte: bool) -> Option<Vec<u8>> uses alloc {
+    if equal(&raw,b"zPSTATE.zC") { return copy(b"[\"carry\"]"); }
+    if equal(&raw,b"true") || equal(&raw,b"false") {
+        return render_one(b"[\"bool\",\"@0@\"]",&raw);
+    }
+    if let Some(c) = full_match(&raw,b"@w@(UNIT)") {
+        if c.len() == 1 && starts_with(&c[0],b"zundefined_") && c[0].len() > 11 {
+            return render_one(b"[\"undefined_enum\",\"@0@\"]",&c[0]);
+        }
+    }
+    let unsigned = starts_with(&raw,b"UINT64_C(");
+    let start = if unsigned { 9usize } else { 8usize };
+    if (!unsigned && !starts_with(&raw,b"INT64_C(")) || !ends_with(&raw,b")") ||
+       raw.len() <= start+1 { return None; }
+    let text = copy(&raw[start..raw.len()-1])?;
+    if text.len() == 0 { return None; }
+    let binary = starts_with(&text,b"0b");
+    let hex = unsigned && starts_with(&text,b"0x");
+    if binary || hex {
+        if text.len() <= 2 { return None; }
+        let mut zero = true;
+        for i in 2usize..text.len() {
+            if i >= text.len() || (text[i] != 48 && (hex || text[i] != 49)) { return None; }
+            if text[i] == 49 { zero = false; }
+        }
+        if text.len() <= 2 { return None; }
+        let n = text.len()-2;
+        if unsigned && zero && (hex || n%4 == 0 || n == 5 || (scalar_byte && n == 6)) {
+            if n > 65536 { return None; }
+            let len = if hex { n+n+n+n } else { n };
+            let size = digits(len as u64)?;
+            return render_one(b"[\"bits_zero\",@0@]",&size);
+        }
+    } else {
+        let i = if text[0] == 45 { 1usize } else { 0usize };
+        if i >= text.len() { return None; }
+        full_match(&text[i..text.len()],b"@d@")?;
+    }
+    render_one(b"[\"lit\",\"@0@\"]",&text)
+}
+
+pub fn literal(raw: &[u8], scalar_byte: bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let result_text = numeric(&raw,scalar_byte)?;
+    if result_text.len() == 0 { return None; }
+    Some(result_text)
+}

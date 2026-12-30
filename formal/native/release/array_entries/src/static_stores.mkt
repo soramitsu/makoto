@@ -1,0 +1,63 @@
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+// Keep this proposal independent of the byte decoder in array_paths
+// and the Lean proof. FP and SP are covered by the direct stack model.
+fn indirect(op: u32) -> bool {
+    let group = (op >> 25) & 15;
+    if group != 4 && group != 6 && group != 12 && group != 14 { return false; }
+    let base = (op >> 5) & 31;
+    if base == 29 || base == 31 { return false; }
+    if op & 0x3a000000 == 0x28000000 { return op & 0x00400000 == 0; }
+    let single = op & 0x3b000000;
+    if single != 0x39000000 && single != 0x38000000 { return false; }
+    let mask = if op & 0x04000000 != 0 { 1u32 } else { 3u32 };
+    ((op >> 22) & mask) == 0
+}
+
+pub fn propose(code: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut i = 0usize;
+    let mut comma = false;
+    while i < code.len() decreases code.len()-i {
+        if code.len()-i < 4 { return None; }
+        if indirect(std::little_endian::load32(&code,i)) {
+            if comma { put(&mut out,b","); }
+            number(&mut out,(i/4) as u64);
+            comma = true;
+        }
+        i += 4;
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}
+
+pub fn visits(d: &[u8], pos: usize) -> Option<Vec<u8>> {
+    let indices = std::json_value::array_offsets(&d,pos)?;
+    let mut points: Vec<u64> = vec_new();
+    for i in 0usize..indices.len() {
+        if i >= indices.len() { return None; }
+        let pc = std::json_value::unsigned(&d,indices[i])?;
+        let room = vec_try_reserve(&mut points,1);
+        if !room { return None; }
+        vec_push(&mut points,pc);
+    }
+    let n = std::u64_set::normalize(&mut points);
+    if n > points.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..n {
+        if i >= points.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,points[i]);
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}

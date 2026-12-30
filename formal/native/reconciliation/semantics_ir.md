@@ -69,7 +69,7 @@ larger graph.
 
 ### Writes and exception representation
 
-[The destination audit](semantics_pending.py) walks the suffix from each
+[The destination audit](pending_writes/README.md) walks the suffix from each
 of the 59,946 possible starts of a pending exception until a catch or
 return. Shared suffixes count once per block and start offset. It locates
 48,681 local stores, 911 local copies, 25,099 destructor calls on local
@@ -187,7 +187,7 @@ b="$e/armv9-policy-20261222"
 i="$e/qualification-integrated-20261222"
 python3.12 -B "$d/semantics_ir.py" --packet "$s" --arm "$a" --build "$b" --gmp "$gmp" --out "$p/ir"
 python3.12 -B "$d/semantics_link.py" --flow --ir "$p/ir" --lean-bin "$lean" --out "$p/flow"
-python3.12 -B "$d/semantics_pending.py" --ir "$p/ir" --flow "$p/flow" --lean-bin "$lean" --out "$p/pending"
+python3.12 -B "$d/semantics_link.py" --ir "$p/ir" --pending "$p/flow" --lean-bin "$lean" --out "$p/pending"
 python3.12 -B "$d/semantics_bits.py" --packet "$s" --arm "$a" --build "$b" --gmp "$gmp" \
   --ir "$p/ir" --flow "$p/flow" --lean-bin "$lean" --out "$p/bits"
 ```

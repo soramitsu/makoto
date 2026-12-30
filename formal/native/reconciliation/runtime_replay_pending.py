@@ -8,9 +8,9 @@ import re
 import subprocess
 
 import integrated_build as build
+import integrated_memory
 import runtime_repair as repair
-import semantics_choices as choices
-from execution_dimensions import check, read
+from operand_proofs import check, read
 
 HERE = Path(__file__).resolve().parent
 COUNT = 16000
@@ -38,7 +38,7 @@ MESSAGE = "Unsupported implementation defined behaviour: "
 
 
 def program(model):
-    base = choices.driver.source(model).split(b"static unsigned step;")[0]
+    base = integrated_memory.source(model).split(b"static unsigned step;")[0]
     start = model.index(b"enum kind_zexception {")
     declared = model[start:model.index(b"\nstatic void CREATE(zexception)",start)]
     kinds = re.findall(r"Kind_z(?:Error_)?(\w+)",declared[:declared.index(b"};")].decode())

@@ -26,7 +26,9 @@ else:
     import vector_entry
 
 check, const, lane, resize = spec.check, spec.const, spec.lane, spec.resize
-cross, path_evidence = sl.cross, sl.path_evidence
+import core_binding
+
+cross = sl.cross
 
 
 class Effects(spec.Effects):
@@ -209,7 +211,7 @@ class Circuit(sl.Circuit):
 
 
 def regions(image, kind):
-    data = path_evidence.read_regular(image, 0x100000, "grouped image")
+    data = core_binding.read_regular(image, 0x100000, "grouped image")
     with TemporaryDirectory() as tmp:
         path = Path(tmp)/"measure"
         path.write_bytes(data)
@@ -236,6 +238,65 @@ def decode(bodies):
     return regions
 
 
+def sail_effects(regions, family, plan):
+    """Adapt Capstone and Z3 values to the instruction_trials wire records."""
+    import struct
+    bank = tuple(cross.BANK)
+    address_regs = [*bank[:31], "sp"]
+
+    def register(name):
+        return 255 if name is None else address_regs.index(name)
+
+    meta = bytearray([family, len(regions)])
+    for key, effects in regions.items():
+        name = key.encode("ascii")
+        meta.extend(bytes([len(name)]) + name + struct.pack("<I", len(effects)))
+        for e in effects:
+            op = e.ins.mnemonic.encode("ascii")
+            check(len(e.ins.bytes) == 4, "wrong instruction width")
+            meta.extend(struct.pack("<Q4s6B", e.ins.address, bytes(e.ins.bytes), e.conditional,
+                                    register(e.base), register(e.index), set(e.inputs) == {"x9"},
+                                    len(e.memory), len(op)) + op)
+    data = memoryview(plan(meta))
+    observations = bytearray()
+    for effects in regions.values():
+        for e in effects:
+            for _ in range(16 if family == 1 else 1):
+                n = 784 + (cross.PAGE if e.memory else 0)
+                check(len(data) >= n, "short instruction plan")
+                scalar = struct.unpack_from("<34Q", data)
+                before = dict(zip(["pc", *address_regs, "nzcv"], scalar, strict=True))
+                before.update((k, int.from_bytes(data[i:i+16], "little"))
+                              for k, i in zip(bank[31:63], range(272, 784, 16), strict=True))
+                subst = [(v, const(before[k], v.size())) for k, v in e.inputs.items()]
+
+                def concrete(expr):
+                    result = z.simplify(z.substitute(expr, *subst) if subst else expr)
+                    check(z.is_bv_value(result), "unbound symbolic instruction input")
+                    return result.as_long()
+
+                for access in e.memory:
+                    addr = concrete(access.address)
+                    start = 784 + addr - cross.DATA
+                    check(784 <= start < start + access.size <= n and
+                          access.value.size() == 8*access.size, "invalid data address or width")
+                    if access.write:
+                        value = concrete(access.value)
+                    else:
+                        value = int.from_bytes(data[start:start+access.size], "little")
+                        subst.append((access.value, const(value, access.value.size())))
+                    observations.extend(struct.pack("<QBB", addr, access.size, access.write))
+                    observations.extend(value.to_bytes(16, "little"))
+                observations.append(len(e.changes))
+                for key, expr in e.changes.items():
+                    check(key in bank, "unknown register")
+                    observations.append(bank.index(key))
+                    observations.extend(concrete(expr).to_bytes(16, "little"))
+                data = data[n:]
+    check(not data, "trailing instruction plan")
+    return observations
+
+
 SPELLINGS = {
     **cross.spellings(), 9: "sbcs", 13: "sub", 45: "bic", 47: "orr mov", 55: "orr mov",
     69: "b.eq b.hi b.hs b.lo b.ne b.ls", 88: "bsl", 89: "eor", 130: "cmeq", 140: "cmtst",
@@ -247,8 +308,8 @@ VSET = {258: ("bsl", 25, 64), 260: ("bsl", 19, 64), 278: ("uaddlv", 5, 16)}
 
 
 def encodings(path, effects):
-    source = path_evidence.read_regular(path, 3*1024*1024, "invalid Sail file")
-    base = path_evidence.read_regular(path.with_name("v8_base.sail"), 8*1024*1024, "invalid base")
+    source = core_binding.read_regular(path, 3*1024*1024, "invalid Sail file")
+    base = core_binding.read_regular(path.with_name("v8_base.sail"), 8*1024*1024, "invalid base")
     check(sha256(source).hexdigest() == cross.SAIL_SHA256 and sha256(base).hexdigest() == BASE_SHA,
           "unexpected Arm model")
     counts, overlaps = Counter(), Counter()
@@ -308,10 +369,10 @@ def certify(effects, proof, cadical):
             if len(pending) == 32 or index+1 == len(ops):
                 label = f"{name}-{index+1-len(pending)}-{index}"
                 problem = Circuit().dimacs(z.Or(*pending))
-                certificates[label] = path_evidence.certify(problem, proof/label, cadical, 600)
+                certificates[label] = core_binding.certify(problem, proof/label, cadical, 600)
                 pending.clear()
         results[name] = dict(stats)
-    path_evidence.inventory(proof, set(certificates))
+    core_binding.inventory(proof, set(certificates))
     check(len(certificates) == 62 and results["batch"]["helpers"] == 3
           and results["scalar"]["helpers"] == 16, "incomplete instruction evidence")
     return dict(language=sl.LANGUAGE, sla=sl.SLA, pspec=sl.PSPEC, regions=results,

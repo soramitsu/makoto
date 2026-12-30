@@ -1,0 +1,234 @@
+// Reconstruct every direct transfer in the loaded image. Reader metadata
+// supplies the original ranges and names, never the decoded branch edges.
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::little_endian::load32;
+
+struct Function {
+    pc: u64,
+    start: usize,
+    length: usize,
+    name: Vec<u8>,
+}
+
+fn identifier(d: &[u8], items: &[usize], address: u64) -> Option<Vec<u8>> uses alloc {
+    let mut at = d.len();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let row = items[i];
+        if count(&d,row)? != 2 { return None; }
+        if unsigned(&d,item(&d,row,0))? == address {
+            if at != d.len() { return None; }
+            at = item(&d,row,1);
+        }
+    }
+    let name = string(&d,at)?;
+    if name.len() == 0 { return None; }
+    encode(&name)
+}
+
+fn catalog(d: &[u8], core: &[u8], length: usize) -> Option<Vec<Function>> uses alloc {
+    let ranges = array_offsets(&d,field(&d,0,b"functions"))?;
+    let symbols = array_offsets(&d,field(&d,0,b"symbols"))?;
+    let entries = array_offsets(&d,field(&d,0,b"entries"))?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let mut items: Vec<Function> = vec_new();
+    let mut stop = 0u64;
+    let mut bound = 0usize;
+    for i in 0usize..ranges.len() {
+        if i >= ranges.len() { return None; }
+        let row = ranges[i];
+        if count(&d,row)? != 3 { return None; }
+        let pc = unsigned(&d,item(&d,row,0))?;
+        let file = unsigned(&d,item(&d,row,1))?;
+        let bytes = unsigned(&d,item(&d,row,2))?;
+        if file > length as u64 || bytes > length as u64-file || bytes == 0 || bytes%4 != 0 ||
+           pc%4 != 0 || pc < stop || pc > u64::MAX-bytes { return None; }
+        stop = pc+bytes;
+        let mut label = identifier(&d,&symbols,pc)?;
+        let mut matched = false;
+        for j in 0usize..entries.len() {
+            if j >= entries.len() { return None; }
+            let binding = entries[j];
+            if count(&d,binding)? != 2 { return None; }
+            let addr = unsigned(&d,item(&d,binding,1))?;
+            if addr != pc { continue; }
+            if matched || bound >= entries.len() { return None; }
+            matched = true;
+            bound += 1;
+            let fid = unsigned(&d,item(&d,binding,0))?;
+            if fid >= fns.len() as u64 || fid as usize >= fns.len() { return None; }
+            let name = field(&core,fns[fid as usize],b"name");
+            let module = string(&core,field(&core,name,b"module"))?;
+            let local = string(&core,field(&core,name,b"name"))?;
+            let prefix = concat(&module,b"::")?;
+            let full = concat(&prefix,&local)?;
+            label = encode(&full)?;
+        }
+        let room = vec_try_reserve(&mut items,1);
+        if !room { return None; }
+        vec_push(&mut items,Function {pc:pc,start:file as usize,length:bytes as usize,name:label});
+    }
+    if items.len() == 0 || bound != entries.len() { return None; }
+    Some(items)
+}
+
+fn record(out: &mut Writer, comma: bool, pc: u64, dest: u64, link: bool,
+          caller: &[u8], callee: &[u8]) uses alloc {
+    if comma { put(&mut out,b","); }
+    put(&mut out,b"{\"caller\":");
+    put(&mut out,&caller);
+    put(&mut out,b",\"callee\":");
+    put(&mut out,&callee);
+    put(&mut out,b",\"pc\":");
+    number(&mut out,pc);
+    put(&mut out,b",\"target\":");
+    number(&mut out,dest);
+    put(&mut out,b",\"transfer\":");
+    if link { put(&mut out,b"\"BL\""); } else { put(&mut out,b"\"B\""); }
+    put(&mut out,b",\"evidence\":[]}");
+}
+
+pub fn scan(d: &[u8], core: &[u8], image: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || core.len() == 0 || image.len() == 0 { return None; }
+    let functions = catalog(&d,&core,image.len())?;
+    let imports = array_offsets(&d,field(&d,0,b"imports"))?;
+    let probes = field(&d,0,b"probes");
+    let positions = array_offsets(&d,probes)?;
+    let mut previous = 0u64;
+    for i in 0usize..positions.len() {
+        if i >= positions.len() { return None; }
+        let site = unsigned(&d,positions[i])?;
+        if site%4 != 0 || (i != 0 && site <= previous) { return None; }
+        previous = site;
+    }
+    let mut names = writer();
+    let mut calls = writer();
+    let mut dynamic = writer();
+    let mut have_local = false;
+    let mut have_import = false;
+    put(&mut names,b"[[");
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let base = functions[i].pc;
+        let start = functions[i].start;
+        let length = functions[i].length;
+        if start > image.len() || length > image.len()-start || base > u64::MAX-length as u64 { return None; }
+        if i > 0 { put(&mut names,b","); }
+        put(&mut names,b"[");
+        number(&mut names,base);
+        put(&mut names,b",");
+        let caller = std::bytes::copy(&functions[i].name)?;
+        put(&mut names,&caller);
+        put(&mut names,b"]");
+        for index in 0usize..length/4 {
+            if index > length/4 || index*4 > length { return None; }
+            let word = load32(&image,start+index*4);
+            let link = word >> 26 == 37;
+            if !link && word >> 26 != 5 { continue; }
+            let pc = base+(index*4) as u64;
+            let target = relative(pc,(word & 0x03ffffff) as u64,26,2)?;
+            if !link && target >= base && target < base+length as u64 { continue; }
+            let mut known = false;
+            for j in 0usize..functions.len() {
+                if j >= functions.len() { return None; }
+                if functions[j].pc == target {
+                    record(&mut calls,have_local,pc,target,link,&caller,&functions[j].name);
+                    have_local = true;
+                    known = true;
+                    break;
+                }
+            }
+            if !known {
+                let callee = identifier(&d,&imports,target)?;
+                record(&mut dynamic,have_import,pc,target,link,&caller,&callee);
+                have_import = true;
+            }
+        }
+    }
+    let linked = finish(calls)?;
+    let external = finish(dynamic)?;
+    let declared = encoded(&d,probes)?;
+    put(&mut names,b"],[");
+    put(&mut names,&linked);
+    put(&mut names,b"],[");
+    put(&mut names,&external);
+    put(&mut names,b"],");
+    put(&mut names,&declared);
+    put(&mut names,b"]");
+    finish(names)
+}
+
+// Preserve every distinct name at a shared address. Only a unique textual
+// definition can label an instruction range, even if another occurrence
+// of that spelling belongs to a different section.
+pub fn metadata(index: &[u8], image: &[u8], entries: &[u8], linkage: &[u8]) -> Option<Vec<u8>> {
+    if index.len() == 0 || image.len() == 0 || entries.len() == 0 || linkage.len() == 0 { return None; }
+    let rows = array_offsets(&index,field(&index,0,b"symbols"))?;
+    let text = unsigned(&index,field(&index,0,b"text"))?;
+    let mut seen = std::byte_pool::pool();
+    let mut ambiguous = std::byte_pool::pool();
+    let mut starts: Vec<u64> = vec_new();
+    let mut sections: Vec<u64> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if count(&index,row)? != 4 { return None; }
+        let first = unsigned(&index,item(&index,row,0))?;
+        let stop = unsigned(&index,item(&index,row,1))?;
+        let pc = unsigned(&index,item(&index,row,2))?;
+        let section = unsigned(&index,item(&index,row,3))?;
+        if first > stop || stop > image.len() as u64 ||
+           first as usize > stop as usize || stop as usize > image.len() { return None; }
+        let key = std::bytes::copy(&image[first as usize..stop as usize])?;
+        let id = std::byte_pool::intern(&mut seen,&key)?;
+        if id < starts.len() {
+            std::byte_pool::intern(&mut ambiguous,&key)?;
+            continue;
+        }
+        let room = vec_try_reserve(&mut starts,1);
+        let space = vec_try_reserve(&mut sections,1);
+        if !room || !space || id != starts.len() { return None; }
+        vec_push(&mut starts,pc);
+        vec_push(&mut sections,section);
+    }
+    let mut names = writer();
+    let mut comma = false;
+    put(&mut names,b"[");
+    for i in 0usize..starts.len() {
+        if i >= starts.len() || i >= sections.len() { return None; }
+        if sections[i] != text { continue; }
+        let key = std::byte_pool::entry(&seen,i)?;
+        if std::byte_pool::locate(&ambiguous,&key) != None { continue; }
+        let quoted = encode(&key)?;
+        if comma { put(&mut names,b","); }
+        comma = true;
+        put(&mut names,b"[");
+        number(&mut names,starts[i]);
+        put(&mut names,b",");
+        put(&mut names,&quoted);
+        put(&mut names,b"]");
+    }
+    put(&mut names,b"]");
+    let symbols = finish(names)?;
+    let mut packet: Vec<u8> = vec_new();
+    std::json_members::add(&mut packet,b"entries",&entries,false)?;
+    std::json_members::add_value(&mut packet,b"functions",&index,field(&index,0,b"functions"))?;
+    std::json_members::add_value(&mut packet,b"imports",&linkage,field(&linkage,0,b"imports"))?;
+    std::json_members::add_value(&mut packet,b"probes",&linkage,field(&linkage,0,b"probes"))?;
+    std::json_members::add(&mut packet,b"symbols",&symbols,false)?;
+    std::json_members::ordered_object(&packet)
+}

@@ -1,89 +1,91 @@
 """Qualify a second joint build with legal replies to asserted constraint choices."""
-from collections import Counter, defaultdict
-import difflib
+import json
 import argparse
 from pathlib import Path
 import subprocess
-import re
 
 import integrated_build as build
-from execution_dimensions import abi, check, read
-from operand_proofs import digest, serialized
+import operand_proofs as proof
+from operand_proofs import abi, check, read, digest, serialized
 
 MODEL = "74b5d1e22aca1a8baaeadbc633f640eac2c1a6bba1ddf7afcf3a1a37fca46014"
 OBJECT = "b57f60bd865fd8bcedba88e2282fe183bb0b1cb9c56525123e33538e569a1ec1"
 EXECUTABLE = "6fffa741399b2e97a4923c4b6b41d4e0a7dc5ee54d7ec94c5a4d7ca81cbdcb65"
 REPORT = "49d9fbd14e2ae3a0388ff21f6231bf8d8dfc3a256f1bf32290878a4a7e5a1597"
 CALL = "zConstrainUnpredictable"
-BEFORE = "  zcbz35791 = z__UNKNOWN_Constraint(UNIT);"
-CHOICE = re.compile(r"\bConstrainUnpredictable\((Unpredictable_\w+)\)")
-ASSERT = re.compile(r"assert\(c == (Constraint_\w+(?: \| c == Constraint_\w+)*)\);")
+CONSTRAINT_REPORT = "ec8f9afe0b529858d1574614ab868170cf354173a502f4c5a478bc9d27e89a3a"
+READER = proof.HERE/"constraint_guards"
 FALLBACK = "Constraint_NONE"
 
 
-def source(packet):
+def native(mode,*items):
+    from dispatch_audit import invoke
+    return invoke("constraint_guards",[mode],*items)
+
+
+def source_rows(packet):
     base = packet/"inputs/new/arm-v9.4-a"
-    files = {k:read(base/k,12<<20,h).decode() for k,h in abi.source.pin.arm(base,"new")[0]["inputs"]}
-    code = "\n".join(files.values())
-    check(code.count("function ConstrainUnpredictable which = {\n    return(__UNKNOWN_Constraint())\n}")==1
-          and "function __UNKNOWN_Constraint () = undefined\n" in code,"different unknown source")
-    sites = {}
-    for filename,text in files.items():
-        lines = text.splitlines()
-        for index,line in enumerate(lines):
-            m = CHOICE.search(line)
-            if not m:
-                continue
-            key = m[1]
-            if "let c : Constraint =" in line or line.strip().startswith("c = "):
-                assertion = ASSERT.fullmatch(lines[index+1].strip())
-                check(assertion,"unsupported assertion")
-                choices = assertion[1].split(" | c == ")
-            else:
-                check("match " in line or " == Constraint_" in line or
-                      "let constraint_name : Constraint =" in line,"unexpected choice context")
-                choices = []
-            sites[filename,index+2] = key,choices
-    check(len(sites)==288 and sum(bool(v) for _,v in sites.values())==277,"source uses")
-    return sites,code
+    files = {k:read(base/k,12<<20,h) for k,h in abi.source.pin.arm(base,"new")[0]["inputs"]}
+    rows = json.loads(native("source",list(files),*files.values()))
+    return rows,b"\n".join(files.values()).decode()
+
+
+def source(packet):
+    rows,text = source_rows(packet)
+    return {(name,line):(key,items) for name,line,key,items,_ in rows},text
 
 
 def select(sites):
-    grouped = defaultdict(list)
-    for key,options in sites.values():
-        if options:
-            grouped[key].append(set(options))
-    result = {}
-    for key,group in sorted(grouped.items()):
-        common = set.intersection(*group)
-        if FALLBACK in common:
-            continue
-        if "Constraint_UNDEF" in common:
-            result[key] = "Constraint_UNDEF"
-        else:
-            check(key=="Unpredictable_LS64UNSUPPORTED" and "Constraint_FAULT" in common,
-                  "no qualified constraint for "+key)
-            result[key] = "Constraint_FAULT"
-    check(len(result)==9,"changed constraint inventory")
-    return result
+    return json.loads(native("select",list(sites.values())))
 
 
 def apply(code,rules):
-    spans = abi.census.index(code)
-    region = spans[CALL]
-    body = code[region].decode()
-    check(code.count(BEFORE.encode())==body.count(BEFORE)==1,"constraint body drift")
-    lines = ["  switch (zwhich) {"]
-    for key,choice in rules.items():
-        lines.append(f"    case z{key}: zcbz35791 = z{choice}; break;")
-    lines.extend(["    default: zcbz35791 = z__UNKNOWN_Constraint(UNIT); break;","  }"])
-    candidate = body.replace(BEFORE,"\n".join(lines))
-    out = code[:region.start]+candidate.encode()+code[region.stop:]
-    patch = list(difflib.unified_diff(body.splitlines(True),candidate.splitlines(True),
-                                     fromfile="a/armv9.c",tofile="b/armv9.c"))
-    offset = code.count(b"\n",0,region.start)
-    patch[2] = re.sub(r"([-+])(\d+),",lambda m:m[1]+str(int(m[2])+offset)+",",patch[2])
-    return out,"".join(patch).encode()
+    span = abi.census.index(code)[CALL]
+    patch,model = native("edit",[span.start,span.stop,rules],code).split(b"\n",1)
+    return model,json.loads(patch).encode()
+
+
+def constraint_inputs(packet,arm,plan):
+    records,text = source_rows(packet)
+    rules = json.loads(native("select",[[key,v] for _,_,key,v,_ in records]))
+    model,files,_ = build.inputs(packet,arm)
+    repaired,_ = apply(model,rules)
+    check(digest(repaired)==MODEL,"changed model")
+    spans = abi.census.index(repaired)
+    where = spans[CALL]
+    previous = native("recover",[where.start,where.stop,rules],repaired,model).decode()
+    code = repaired.decode()
+    keys,values = [abi.compare_enum(k,text,code) for k in ("Unpredictable","Constraint")]
+    check((len(keys),len(values),values[2],values[4])==(79,29,"Constraint_UNDEF","Constraint_NOP"),
+          "constraint enum")
+
+    # Keep the independent old fallback and return-path readers.
+    def body(name):
+        return previous if name==CALL else repaired[spans[name]].decode()
+    names = ["zUnpredictable_"+k for k in ("BASEOVERLAP","DATAOVERLAP","LDPOVERLAP",
+             "MOPSOVERLAP31","VMSR","WBOVERLAPLD","WBOVERLAPST")]
+    proof.observation_choices(text,code,body,names)
+    alu = body("zALUExceptionReturn").strip()
+    pin = digest(alu.encode())
+    check(pin==plan["alu"],"ALU body")
+    native("assumptions",proof.return_observation(alu),text.encode(),repaired,files["sail.h"],
+           files["sail_failure.c"],read(READER/"ALUExceptionReturn.sail",65536))
+    ranges = [[k,s.start,s.stop] for k,s in spans.items()]
+    table,other,failures,rejected = json.loads(native("scan",records,ranges,rules,repaired))
+    data = dict(guards=table,unguarded=other,rules=list(rules.items()),keys=keys,values=values)
+    report = dict(policy=REPORT,alu=pin,assertions=len(table),unguarded=len(other),
+                  oldFailures=failures,rejected=rejected)
+    return data,report
+
+
+def constraints(a):
+    plan = json.loads(read(READER/"claims.json",1<<20))
+    data,report = constraint_inputs(a.packet,a.arm,plan)
+    rows = [data[k] for k in ("guards","rules","keys","values","unguarded")]
+    module = native("render",rows,read(READER/"ConstraintRows.lean.in",65536)).decode()
+    files = dict(IntegratedPolicy=(proof.HERE/"IntegratedPolicy.lean").read_text(),ConstraintRows=module)
+    print(report,flush=True)
+    proof.seal(a,CONSTRAINT_REPORT,files,data,report,plan["imports"],plan["controls"])
 
 
 def inputs(packet,arm):
@@ -109,10 +111,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("packet","arm","build","gmp"):
         parser.add_argument("--"+key,type=Path,required=key in ("packet","arm"))
+    parser.add_argument("--constraints",action="store_true",help="check the guards and replay the policy proof")
+    parser.add_argument("--lean-bin",type=Path)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--out",type=Path)
     mode.add_argument("--archive",type=Path)
     a = parser.parse_args()
+    if a.constraints:
+        check(not a.gmp and not a.build,"do not use --gmp or --build for --constraints")
+        return constraints(a)
+    check(not a.lean_bin,"use --lean-bin only for --constraints")
     model,files,patch,rules = inputs(a.packet,a.arm)
     items = {"constraints.patch":patch,"rules.json":serialized(rules)}
     report = dict(parent=build.REPORT,model=MODEL,object=OBJECT,executable=EXECUTABLE,

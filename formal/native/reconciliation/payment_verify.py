@@ -16,20 +16,18 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
-import struct
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import adaptive_verify as base, adaptive_core, delta_verify, adaptive_lrat, linked_verify
+    from . import adaptive_verify as base
 else:
     import adaptive_verify as base
-    import adaptive_core
-    import delta_verify
-    import adaptive_lrat
-    import linked_verify
 
-caller, arm, require = base.caller, base.arm, base.require
+arm, require = base.arm, base.require
 payment = base.payment_first
 LINKS = "reconciliation/payment_links"
 matched = payment.matched
@@ -45,7 +43,7 @@ IMAGES = {
 
 
 def rust_code(image):
-    start, code = caller.arm.unique(image, "_4main6corpus10ref_record")
+    start, code = arm.unique(image, "_4main6corpus10ref_record")
     require(len(code) == 1101 * 4, "different Rust instructions")
     return start, code
 
@@ -94,19 +92,19 @@ def compare_payment(previous, candidate, *, name=RESIDUAL):
 
 
 def caller_report(study, previous, old, candidate, new, lean_bin, name=PAYMENT):
-    reference = caller.extract(study / "base/measure", caller.FIXTURES["base"])
+    reference = arm.extract_caller(study / "base/measure", arm.CALLER_LINKS["fixtures"][0][1:])
     family, controls = {}, {}
-    for key, folder, info, build in ((caller.BEFORE, previous, old, "valid-first"),
-                                     (caller.AFTER, candidate, new, name)):
+    for key, folder, info, build in ((arm.BEFORE, previous, old, "valid-first"),
+                                     (arm.AFTER, candidate, new, name)):
         require(info["images"]["chain"] == IMAGES[build], "changed measured closure")
-        c = caller.extract(folder / "chain/measure", (IMAGES[build], info["batch"], 544))
-        caller.compare(c, reference)
-        caller.bind(struct.unpack("<281I", c.closure), c)
-        plan = caller.arm.adapter_project(c.adapter, c.batch, c.bridge)
+        c = arm.extract_caller(folder / "chain/measure", (IMAGES[build], info["batch"], 544))
+        plan = arm.adapter_project(c.adapter, c.batch, c.bridge)
         require(plan["frame_bytes"] == 160, "changed adapter frame")
         family[key] = c
-        controls[key] = caller.controls(c, reference)
-    x, y = family[caller.BEFORE], family[caller.AFTER]
+        edits = arm.adapter_project(c.adapter, c.batch, c.bridge, controls=True)
+        inputs = arm.encoded([c.packet(), reference.packet(), edits])
+        controls[key] = json.loads(arm.run_checker(arm.TIMED, ["caller-controls"], [inputs]))
+    x, y = family[arm.BEFORE], family[arm.AFTER]
     require((x.first, x.adapter, x.batch, x.bridge, x.closure[:-4]) ==
             (y.first, y.adapter, y.batch, y.bridge, y.closure[:-4]) and x.panic-y.panic == 76,
             "unexpected relocation")
@@ -115,7 +113,7 @@ def caller_report(study, previous, old, candidate, new, lean_bin, name=PAYMENT):
               "adapter_sha256": sha256(y.bridge).hexdigest(), "batch_sha256": new["batch"],
               "image_sha256": new["images"]["chain"]}
     return {"stack_bytes": 880, "controls": controls, "linked": linked,
-            "lean": caller.replay(caller.lean_source(family), lean_bin)}
+            "lean": arm.replay_caller(arm.caller_source(y, x), lean_bin)}
 
 
 def bind_call(proof, name, release, row, symbolic, lrat, linked):
@@ -175,7 +173,8 @@ def audit(machine, study, previous, candidate, delta_archive, tools, lean_bin, *
         result["payment_first_comparison"] = compare_payment(payment_first, candidate)
     with TemporaryDirectory(prefix="payment-proof-") as tmp, ThreadPoolExecutor(3) as pool:
         if direct is None:
-            induction = pool.submit(delta_verify.build_induction, delta_archive, Path(tmp) / "proof", lean_bin)
+            induction = pool.submit(base.verify.delta_proof, delta_archive, Path(tmp) / "proof", lean_bin,
+                                    induction=True)
         calling = pool.submit(caller_report, study, previous, old, candidate, new, lean_bin, name)
         replay = pool.submit(base.verify.replay, root.resolve(), tools.resolve(), Path(tmp), {})
         program = arm.linked(candidate / "chain/measure")
@@ -184,9 +183,9 @@ def audit(machine, study, previous, candidate, delta_archive, tools, lean_bin, *
                 "wrong batch binding")
         result["batch"] = report
         result["controls"] = base.adaptive_proof.controls(program, timeout_ms=solver_timeout * 1000)
-        result["core_row"] = adaptive_core.audit(machine, root / "core-rows", mutations=True,
+        result["core_row"] = base.core_rows(machine, root / "core-rows", mutations=True,
                                                  names=(name,))[name]
-        result["lrat"] = adaptive_lrat.audit(program, root / "lrat", mutations=True)
+        result["lrat"] = base.adaptive_proof.lrat_audit(program, root / "lrat", mutations=True)
         require(result["lrat"]["paths"] == sum(sum(row.values()) for row in report["paths"].values()),
                 "different path inventory")
         result["caller"] = calling.result()
@@ -194,10 +193,17 @@ def audit(machine, study, previous, candidate, delta_archive, tools, lean_bin, *
         if direct is None:
             result["induction"] = induction.result()
         else:
-            # Projection builds Z3 terms too. Keep all users of the default
-            # context on the calling thread.
-            result["induction"] = linked_verify.build(machine, delta_archive, candidate / "chain/measure",
-                                                     direct, lean_bin, schedule=name)
+            command = ["sh", arm.CALLER_DIR / "linked_verify.sh", "--machine", machine,
+                       "--archive", delta_archive, "--image", candidate / "chain/measure",
+                       "--output", direct, "--lean-bin", lean_bin]
+            if name != RESIDUAL:
+                command.append("--" + name)
+            env = dict(os.environ, PYTHON=sys.executable,
+                       TIMED_CLOSURE=str(arm.checker_path(arm.TIMED)),
+                       MAKOTO_IMAGE_READER=str(arm.checker_path("image")),
+                       MAKOTO_PROJECTION=str(arm.checker_path("reconciliation/projection")))
+            subprocess.run(command, check=True, env=env, stdout=sys.stderr)
+            result["induction"] = json.loads((direct / "linked.json").read_bytes())
             bind_call(result["induction"], name, result["release"], result["core_row"],
                       report, result["lrat"], result["caller"]["linked"])
         result["shared_core"] = base.shared_core(machine, delta_archive,

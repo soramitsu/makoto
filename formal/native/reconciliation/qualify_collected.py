@@ -9,14 +9,14 @@ import argparse
 from copy import deepcopy
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 if __package__:
-    from . import image_integrity, verify
+    from . import verify
 else:
-    import image_integrity
     import verify
 
 import order_gate
@@ -24,6 +24,8 @@ import blocked
 
 HERE = Path(__file__).resolve().parent
 require = verify.require
+IMAGE_FIELDS = "reconciliation/image_fields"
+LINKS = HERE/"image_fields/links.sha256"
 # Commits to the workload name, build, run and ordered tuples of both
 # clocks. Pin each complete experiment separately, including both misses.
 PLAN = json.loads((HERE / "study_reports/plan.json").read_bytes())
@@ -50,8 +52,11 @@ def clock_identity(blocks):
 def measurements(evidence, proof):
     dirs = roots(evidence)
     images = [root / "chain/measure" for root in dirs]
-    integrity = image_integrity.audit(images[0], images[1], proof, images[2:], mutations=True)
-    integrity["slices"] = image_integrity.slice_links(root / "slices/measure" for root in dirs)
+    integrity = json.loads(verify.run_checker(IMAGE_FIELDS, [
+        "audit", LINKS, str(len(images)-2), "1", proof/"LinkedMachImage.lean", *images], ()))
+    slices = [root/"slices/measure" for root in dirs]
+    require(len(slices) == 8, "wrong slice count")
+    integrity["slices"] = json.loads(verify.run_checker(IMAGE_FIELDS, ["slices", LINKS, *slices], ()))
     trials, seen, links = {}, set(), []
     for i, (name, (samples, pin)) in enumerate(STUDIES.items()):
         pair = dirs[2*i:2*i+2]
@@ -314,10 +319,7 @@ def qualify(evidence, tools, lean_bin, output, sail=None):
 def relink(evidence):
     """Rebuild both grouped links without executing the retained programs."""
     from tempfile import TemporaryDirectory
-    if __package__:
-        from . import path_evidence
-    else:
-        import path_evidence
+    import core_binding
     compiler,linker = verify.compile_commands(True)
     versions = {exe:subprocess.check_output([exe,"--version"],text=True).splitlines()[0]
                 for exe in ("clang","rustc")}
@@ -330,7 +332,7 @@ def relink(evidence):
             folder.mkdir()
             (folder/"kernel.c").write_bytes(blocked.kernel(evidence))
             for name in ("main.rs","oracles.rs","selfcheck.rs","timing.rs"):
-                (folder/name).write_bytes(path_evidence.read_regular(archive/name,0x80000,"invalid driver"))
+                (folder/name).write_bytes(core_binding.read_regular(archive/name,0x80000,"invalid driver"))
             pins = dict(kind=kind,inputs=expected)
             for stage,command in (("sources",compiler),("object",linker)):
                 verify.run_checker("reconciliation/study_reports",["relink-"+stage],
@@ -365,8 +367,7 @@ def failures(blocks):
 
 def consistency(evidence, output=None):
     trials, prior = {}, set()
-    links = (image_integrity.PRIMARY, image_integrity.REPEAT, *image_integrity.REPLICAS)
-    images = [dict(chain=c, slices=s) for c, s in zip(links, image_integrity.SLICES, strict=True)]
+    images = json.loads(verify.run_checker(IMAGE_FIELDS, ["pins", LINKS], ()))
     for name in PLAN["standard"]:
         pair = [evidence / ("niuepay-" + name + suffix) for suffix in ("", "-rebuild")]
         samples = STUDIES[name][0] if name in STUDIES else order_gate.STANDARD
@@ -442,7 +443,108 @@ def study_controls():
     return verify.run_checker(checker, ["check"], [verify.encoded(rows)]).decode()
 
 
+GROUPED_PRINTS = json.loads((HERE / "grouped_project/prints.json").read_bytes())
+
+
+def grouped_material(evidence, *, sources=False):
+    """Shared by the segmented proofs and the grouped qualification."""
+    option = "--sources-only" if sources else "--source-only"
+    cmd = ["sh", HERE / "vector_verify.sh", "--evidence", evidence, option]
+    raw = subprocess.check_output(cmd, env=dict(os.environ, PYTHON=sys.executable))
+    result = json.loads(raw)
+    return {k: v.encode() for k, v in result.items()} if sources else result
+
+
+def grouped_observations(action, evidence, dest, sail=None, proofs=None):
+    """Supply benchmark, Mach-O and live solver observations to the native driver."""
+    from tempfile import TemporaryDirectory
+    import core_binding
+    if __package__:
+        from . import (adaptive_verify, vector_entry, vector_step, vector_commit,
+                       vector_scalar, vector_caller, vector_isa, vector_caller_isa,
+                       vector_segments, vector_chain, vector_fields)
+    else:
+        import adaptive_verify
+        import vector_entry
+        import vector_step
+        import vector_commit
+        import vector_scalar
+        import vector_caller
+        import vector_isa
+        import vector_caller_isa
+        import vector_segments
+        import vector_chain
+        import vector_fields
+
+    def save(name, data):
+        if not isinstance(data, bytes):
+            data = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
+        with (dest / name).open("xb") as f:
+            f.write(data)
+
+    if action == "kernel":
+        save("original", adaptive_verify.release(evidence/"niuepay-machine/collected", "collected"))
+        save("kernel", blocked.kernel(evidence))
+        return
+    if action == "regions":
+        images = []
+        for suffix in ("", "-rebuild"):
+            for kind in ("chain", "slices"):
+                image = evidence/("niuepay-vector"+suffix)/kind/"measure"
+                digest, bodies = vector_isa.regions(image, kind)
+                for key in ("batch", "scalar"):
+                    save(key+str(len(images)), bodies[key][1])
+                images.append(digest)
+        save("images", images)
+        return
+
+    kind = action
+    image = evidence/"niuepay-vector"/kind/"measure"
+    for i, suffix in enumerate(("", "-rebuild")):
+        path = evidence/("niuepay-vector"+suffix)/kind/"measure"
+        raw = core_binding.read_regular(path, 0x100000, "grouped binary")
+        require(sha256(raw).hexdigest() == IMAGES[i][kind], "changed grouped image")
+        controls = blocked.rust_control(evidence/"niuepay-collected"/kind/"measure", path, kind)
+        with TemporaryDirectory() as scratch:
+            copy = Path(scratch)/"measure"
+            copy.write_bytes(raw)
+            linked, start, batch, frame = vector_entry.load_image(copy, kind)
+            if kind == "chain":
+                vector_caller._bind(linked, batch)
+                vector_caller._canonical(raw)
+                vector_caller._constants(linked)
+            base, scalar = linked.symbol("_mk_fn7")
+        info = [kind, i, start, base, frame, controls]
+        if i:
+            info.append(verify.compare_images(image, path))
+        for label, data in (("link", info), ("image", raw), ("batch", batch), ("scalar", scalar)):
+            save(label+str(i), data)
+
+    paths, other = json.loads((dest/"requests").read_bytes())
+    checkers = dict(entry=vector_entry.audit, step=vector_step.audit, commit=vector_commit.audit,
+                    scalar=vector_scalar.audit, result=vector_scalar.audit_result,
+                    selector=vector_scalar.audit_selector, caller=vector_caller.audit)
+    calls = dict(execution=lambda: vector_segments.batches(image, kind),
+                 fields=lambda: vector_fields.audit(image, kind, sail, mutations=True),
+                 isa=lambda: vector_isa.audit(image, kind, sail, proofs/kind),
+                 caller_isa=lambda: vector_caller_isa.audit(image, kind, sail, proofs/"caller"),
+                 retail=lambda: vector_segments.replay(image),
+                 fixture=lambda: vector_chain.audit(image, kind, mutations=True))
+    reports = {"paths": {name: checkers[name](image, kind, mutations=True) for name in paths}}
+    reports.update((name, calls[name]()) for name in other)
+    save("reports", reports)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--grouped-observe"]:
+        parser = argparse.ArgumentParser()
+        parser.add_argument("action", choices=("kernel", "regions", "chain", "slices"))
+        parser.add_argument("evidence", type=Path)
+        parser.add_argument("dest", type=Path)
+        parser.add_argument("sail", type=Path, nargs="?")
+        parser.add_argument("proofs", type=Path, nargs="?")
+        grouped_observations(**vars(parser.parse_args(sys.argv[2:])))
+        raise SystemExit
     if sys.argv[1:] == ["--controls"]:
         print(study_controls())
         raise SystemExit

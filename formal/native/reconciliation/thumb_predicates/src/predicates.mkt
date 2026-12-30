@@ -1,0 +1,129 @@
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_fields::split_ranges;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json_value::string;
+
+fn compact(d: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let text = string(&d,item(&d,0,i))?;
+    let words = std::unicode::words(&text)?;
+    std::source_text::replace_all(&words,b" ",b"")
+}
+
+fn exact(d: &[u8], i: usize, expected: &[u8], why: &[u8]) -> Option<()> uses alloc,io {
+    let text = compact(&d,i)?;
+    if equal(&text,&expected) { return Some(()); }
+    eprint_bytes(&why);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn source(d: &[u8]) -> Option<()> uses alloc,io {
+    exact(&d,0,b"functionAArch32_CurrentCond()={return(__currentCond)}",b"Sail current condition")?;
+    exact(&d,1,b"functionConditionPassed()={return(ConditionHolds(AArch32_CurrentCond()))}",b"Sail condition source")?;
+    exact(&d,2,b"functionInITBlock()={ifCurrentInstrSet()==InstrSet_T32then{return(PSTATE.IT[3..0]!=0b0000)}else{return(false)}}",b"Sail IT test")?;
+    exact(&d,3,b"functiondecode_aarch32_instrs_B_T1enc_A_txt(cond,imm8)={ifConditionPassed()then{assert(cond!=0b1111);ifcond==0b1110then{throw(Error_See(\"UDF\"))};ifcond==0b1111then{throw(Error_See(\"SVC\"))};letimm32:bits(32)=SignExtend(imm8@0b0,32);ifInITBlock()then{throw(Error_Unpredictable())};execute_aarch32_instrs_B_Op_A_txt(imm32)};()}",b"Sail branch gate")?;
+    exact(&d,4,b"functionexecute_aarch32_instrs_B_Op_A_txtimm32={BranchWritePC(PC_read__1()+imm32,BranchType_DIR)}",b"Sail branch target")
+}
+
+fn flag(flags: u64, c: u8) -> Option<u64> {
+    if c == 78 { return Some((flags >> 3) & 1); }
+    if c == 90 { return Some((flags >> 2) & 1); }
+    if c == 67 { return Some((flags >> 1) & 1); }
+    if c == 86 { return Some(flags & 1); }
+    None
+}
+
+fn atom(text: &[u8], flags: u64) -> Option<bool> {
+    if equal(&text,b"true") { return Some(true); }
+    if text.len() < 10 || !starts_with(&text,b"PSTATE.") ||
+       text[8] != 61 || text[9] != 61 { return None; }
+    let a = flag(flags,text[7])?;
+    let b = if equal(&text[10..text.len()],b"0b0") { 0u64 }
+            else if equal(&text[10..text.len()],b"0b1") { 1u64 }
+            else if text.len() == 18 && starts_with(&text[10..text.len()],b"PSTATE.") {
+                flag(flags,text[17])?
+            } else { return None; };
+    Some(a == b)
+}
+
+fn conjunction(text: &[u8], flags: u64) -> Option<bool> uses alloc {
+    let clauses = split_ranges(&text,b"&")?;
+    if clauses.len() == 0 { return None; }
+    for i in 0usize..clauses.len() {
+        if i >= clauses.len() { return None; }
+        let a = clauses[i].start;
+        let b = clauses[i].end;
+        if a >= b || b > text.len() { return None; }
+        if !atom(&text[a..b],flags)? { return Some(false); }
+    }
+    Some(true)
+}
+
+fn arms(text: &[u8]) -> Option<[[usize;2];8]> uses alloc,io {
+    let head = b"functionConditionHoldscond={result:bool=undefined;matchcond[3..1]{";
+    let tail = b"};if[cond[0]]==0b1&cond!=0b1111then{result=not_bool(result)};return(result)}";
+    if !starts_with(&text,&head) || !ends_with(&text,&tail) || text.len() < tail.len() {
+        eprint_bytes(b"Sail flag gate\n");
+        return None;
+    }
+    let stop = text.len()-tail.len();
+    let start = head.len();
+    if stop <= start { return None; }
+    let parts = split_ranges(&text[start..stop],b",")?;
+    let mut spans = [[0usize;2];8];
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let x = parts[i].start;
+        let y = parts[i].end;
+        if x >= y || y > stop-start || y-x < 17 { return None; }
+        let a = start+x;
+        let b = start+y;
+        if !starts_with(&text[a..b],b"0b") || !starts_with(&text[a+5..b],b"=>{result=") ||
+           text[b-1] != 125 { return None; }
+        let code = std::bit_text::parse_u64(&text[a+2..a+5])?;
+        if code >= 8 { return None; }
+        let n = code as usize;
+        if n >= 8 || spans[n][1] != 0 { return None; }
+        spans[n] = [a+15,b-1];
+    }
+    if parts.len() != 8 {
+        eprint_bytes(b"Sail condition coverage\n");
+        return None;
+    }
+    Some(spans)
+}
+
+pub fn matrix(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || std::json::count(&d,0)? != 6 { return None; }
+    source(&d)?;
+    let text = compact(&d,5)?;
+    let bounds = arms(&text)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for f in 0usize..16 {
+        if f > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for cond in 0usize..16 {
+            if cond > 0 { put(&mut out,b","); }
+            let index = cond/2;
+            if index >= 8 { return None; }
+            let a = bounds[index][0];
+            let b = bounds[index][1];
+            if a >= b || b > text.len() { return None; }
+            let base = conjunction(&text[a..b],f as u64)?;
+            let invert = cond%2 == 1 && cond != 15;
+            if base != invert { put(&mut out,b"1"); }
+            else { put(&mut out,b"0"); }
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let raw = finish(out)?;
+    if raw.len() == 0 { return None; }
+    Some(raw)
+}

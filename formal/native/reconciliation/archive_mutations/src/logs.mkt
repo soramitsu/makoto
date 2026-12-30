@@ -1,0 +1,310 @@
+// Read the archived mutation driver as data. Only the literal names and
+// function owners from the two generated declaration forms are relevant.
+use std::byte_fields::line;
+use std::byte_fields::trim_ascii;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::Pool;
+use std::json::field;
+use std::proof_diagnostics::open_goals;
+use std::proof_diagnostics::single_core;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let file = path(&root,&name)?;
+    match std::file_snapshot::read(&file,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn text(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let raw = read(&root,&name)?;
+    if !std::utf8::valid(&raw) { return None; }
+    std::byte_fields::normalize_newlines(&raw)
+}
+
+fn new_key(keys: &mut Pool, name: &[u8]) -> Option<()> uses alloc {
+    let n = size(&keys);
+    let id = intern(&mut keys,&name)?;
+    if id != n { return None; }
+    Some(())
+}
+
+fn name(names: &mut Pool, row: &[u8], prefix: &[u8], quote: &[u8]) -> Option<()> uses alloc {
+    let end = find(&row,&quote,prefix.len());
+    if end <= prefix.len() || end >= row.len() { return None; }
+    for i in prefix.len()..end {
+        if i >= row.len() { return None; }
+        let ch = row[i];
+        if ch != 45 && ch != 95 && !(ch >= 48 && ch <= 57) &&
+           !(ch >= 65 && ch <= 90) && !(ch >= 97 && ch <= 122) { return None; }
+    }
+    new_key(&mut names,&row[prefix.len()..end])
+}
+
+fn driver(names: &mut Pool, owners: &mut Vec<Vec<u8>>, data: &[u8], complete: bool)
+    -> Option<()> uses alloc
+{
+    let mut at = 0usize;
+    let key = b"{'name': '";
+    let arg = b"name=\"";
+    while at < data.len()
+        decreases data.len()-at
+    {
+        let row = line(&data,at)?;
+        at = row.next;
+        let bounds = trim_ascii(&data[row.start..row.end]);
+        if bounds.start > row.end-row.start { return None; }
+        let start = row.start+bounds.start;
+        if start > row.end { return None; }
+        if starts_with(&data[start..row.end],&key) {
+            name(&mut names,&data[start..row.end],&key,b"'")?;
+        } else if starts_with(&data[start..row.end],&arg) {
+            name(&mut names,&data[start..row.end],&arg,b"\"")?;
+        }
+        if complete {
+            let literal = b"'function': 'reconciliation::";
+            let call = b"function=\"reconciliation::";
+            let a = find(&data[start..row.end],&literal,0);
+            let b = find(&data[start..row.end],&call,0);
+            let offset = if a < b { a } else { b };
+            let width = if a < b { literal.len() } else { call.len() };
+            if offset >= row.end-start { continue; }
+            let first = start+offset;
+            if first >= row.end || width > row.end-first { return None; }
+            let begin = first+width;
+            let part = std::byte_fields::identifier(&data,begin)?;
+            if part.start != begin || part.end > row.end { return None; }
+            let owner = concat(b"reconciliation::",&data[part.start..part.end])?;
+            let room = vec_try_reserve(&mut owners,1);
+            if !room { return None; }
+            vec_push(&mut owners,owner);
+        }
+    }
+    Some(())
+}
+
+fn diagnostic(log: &[u8], name: &[u8], owner: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let first = std::template::render_one(b"# mutant: @0@\n",&name)?;
+    let header = std::template::render_one(b"# function changed: @0@\n# exit status: 1\n",&owner)?;
+    if !starts_with(&log,&first) || find(&log,&header,0) == log.len() {
+        eprint_bytes(b"unexpected control header\n");
+        return None;
+    }
+    let goals = match open_goals(&log,&owner) {
+        Some(values) => values,
+        None => { eprint_bytes(b"no matching rejection in edited function\n"); return None; },
+    };
+    let mut kinds = pool();
+    let mut types = writer();
+    let mut keys = writer();
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let id = intern(&mut kinds,&goals[i].kind)?;
+        put(&mut types,&goals[i].kind);
+        put(&mut types,b"\n");
+        if i > 0 { put(&mut keys,b", "); }
+        put(&mut keys,&goals[i].key);
+        put(&mut keys,b" (");
+        put(&mut keys,&goals[i].kind);
+        put(&mut keys,b")");
+    }
+    let summary = finish(types)?;
+    let ids = finish(keys)?;
+    let counts = std::byte_pool::line_counts(&kinds,&summary,false)?;
+    let order = std::byte_pool::ordered(&kinds)?;
+    let n = goals.len() as u64;
+    let mut out = writer();
+    put(&mut out,&name);
+    put(&mut out,b"\tREJECTED\texit=1\t");
+    number(&mut out,n);
+    put(&mut out,b" open\t");
+    number(&mut out,n);
+    put(&mut out,b" of ");
+    put(&mut out,&owner);
+    put(&mut out,b" [");
+    for j in 0usize..order.len() {
+        if j >= order.len() || order[j] >= counts.len() { return None; }
+        let kind = entry(&kinds,order[j])?;
+        if j > 0 { put(&mut out,b", "); }
+        put(&mut out,&kind);
+        put(&mut out,b" x");
+        number(&mut out,counts[order[j]] as u64);
+    }
+    put(&mut out,b"]\tK0201x");
+    number(&mut out,n);
+    put(&mut out,b" K0208x1\t");
+    put(&mut out,&ids);
+    finish(out)
+}
+
+fn baseline(folder: &[u8], releases: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let log = text(&folder,b"baseline.log")?;
+    let release = field(&releases,0,&key);
+    let core = std::json_value::string(&releases,field(&releases,release,b"core"))?;
+    let total = std::json_value::encoded(&releases,field(&releases,release,b"total"))?;
+    let marker = std::template::render_one(b"Core @0@)",&core)?;
+    let count = std::template::render_one(b"proof replay accepted all @0@ obligations (makoto-linear/4)",&total)?;
+    if find(&log,b"# exit status: 0\n",0) == log.len() || find(&log,&marker,0) == log.len() ||
+       find(&log,&count,0) == log.len() || find(&log,b"error[",0) < log.len() {
+        eprint_bytes(b"unverified mutation baseline\n");
+        return None;
+    }
+    Some(core)
+}
+
+fn strip_final(text: &[u8]) -> usize {
+    if text.len() > 0 && text[text.len()-1] == 10 { return text.len()-1; }
+    text.len()
+}
+
+fn match_summary(root: &[u8], check: &[u8]) -> Option<()> uses fs,alloc,io {
+    let summary = text(&root,b"mutations/summary.tsv")?;
+    let header = line(&summary,0)?;
+    let stop = strip_final(&summary);
+    let end = strip_final(&check);
+    if header.next > stop || stop > summary.len() || end > check.len() ||
+       !equal(&summary[header.next..stop],&check[0..end]) {
+        eprint_bytes(b"diagnostic summary\n");
+        return None;
+    }
+    Some(())
+}
+
+fn columns(row: &[u8], prefix: &[u8]) -> bool {
+    if !starts_with(&row,&prefix) { return false; }
+    row.len() == prefix.len() || (row.len() > prefix.len() && row[prefix.len()] == 9)
+}
+
+// Earlier studies record only names and exit codes. The grouped study
+// also requires its log and summary. Keep those scopes separate.
+fn earlier(root: &[u8], names: &Pool, grouped: bool) -> Option<()> uses alloc,fs,io {
+    let data = if grouped { text(&root,b"checks/mutations.log")? }
+               else { text(&root,b"checks/source-mutations.log")? };
+    let mut at = 0usize;
+    let mut index = 0usize;
+    let total = size(&names);
+    if total > 54 { return None; }
+    while at < data.len()
+        decreases data.len()-at
+    {
+        if index > total || index > 54 { return None; }
+        let row = line(&data,at)?;
+        let label = if index == 0 { copy(b"baseline")? } else { entry(&names,index-1)? };
+        let mark = if index == 0 { copy(b"baseline\tACCEPTED\texit=0")? }
+                   else { concat(&label,b"\tREJECTED\texit=1")? };
+        if !columns(&data[row.start..row.end],&mark) { eprint_bytes(b"source controls\n"); return None; }
+        if grouped {
+            let file = std::template::render_one(b"mutations/@0@.log",&label)?;
+            let log = read(&root,&file)?;
+            if log.len() == 0 { eprint_bytes(b"missing log\n"); return None; }
+        }
+        index += 1;
+        at = row.next;
+    }
+    if index == 0 || index-1 != total { return None; }
+    if grouped { match_summary(&root,&data)?; }
+    Some(())
+}
+
+fn complete(root: &[u8], names: &Pool, owners: &Vec<Vec<u8>>, releases: &[u8], delta: bool)
+    -> Option<()> uses fs,alloc,io
+{
+    let key = if delta { copy(b"delta")? } else { copy(b"count")? };
+    let folder = path(&root,b"mutations")?;
+    let first = baseline(&folder,&releases,&key)?;
+    let mut cores = pool();
+    new_key(&mut cores,&first)?;
+    let mut expected: Vec<Vec<u8>> = vec_new();
+    let mut lines = writer();
+    put(&mut lines,b"baseline\tACCEPTED\texit=0\t0 open\t-\t-\t-\n");
+    for i in 0usize..owners.len() {
+        if i >= owners.len() { return None; }
+        let label = entry(&names,i)?;
+        let file = concat(&label,b".log")?;
+        let log = text(&folder,&file)?;
+        let core = single_core(&log)?;
+        let unique = new_key(&mut cores,&core);
+        if unique == None { eprint_bytes(b"repeated mutation Core\n"); return None; }
+        let record = diagnostic(&log,&label,&owners[i])?;
+        put(&mut lines,&record);
+        put(&mut lines,b"\n");
+        let room = vec_try_reserve(&mut expected,1);
+        if !room { return None; }
+        vec_push(&mut expected,file);
+    }
+    let base = copy(b"baseline.log")?;
+    let summary = copy(b"summary.tsv")?;
+    let extra = vec_try_reserve(&mut expected,1);
+    if !extra { return None; }
+    vec_push(&mut expected,base);
+    let last = vec_try_reserve(&mut expected,1);
+    if !last { return None; }
+    vec_push(&mut expected,summary);
+    if !std::file_tree::exact(&folder,&expected) { eprint_bytes(b"unexpected mutation files\n"); return None; }
+    let all = finish(lines)?;
+    match_summary(&root,&all)?;
+    let recorded = text(&root,b"checks/mutations.log")?;
+    let end = strip_final(&recorded);
+    let stop = strip_final(&all);
+    if end > recorded.len() || stop > all.len() || !equal(&recorded[0..end],&all[0..stop]) {
+        eprint_bytes(b"source controls\n");
+        return None;
+    }
+    let files = std::file_manifest::tree(&folder,1024,0,67108864)?;
+    let canonical = std::json_order::sorted_utf8(&files)?;
+    let digest = std::sha256::hex(&canonical);
+    let pinned = if delta { equal(&digest,b"05d1641fa167d85179c0b0b149c246eefdf1a23614687620983dffe9bba6088e") }
+                 else { equal(&digest,b"2094bd598ec716f8cc3d5d07959387de4b03435a1d778960cb1287edd9211dba") };
+    if !pinned { eprint_bytes(b"different diagnostic identities\n"); return None; }
+    Some(())
+}
+
+pub fn run(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    if equal(&mode,b"source-row") {
+        let raw = read_argument(2,67108864)?;
+        let name = path_argument(3)?;
+        let owner = path_argument(4)?;
+        let log = std::byte_fields::normalize_newlines(&raw)?;
+        let core = single_core(&log)?;
+        return diagnostic(&log,&name,&owner);
+    }
+    let room = equal(&mode,b"source-room");
+    let grouped = equal(&mode,b"source-grouped");
+    let delta = equal(&mode,b"source-delta");
+    let strict = delta || equal(&mode,b"source-count");
+    if !room && !grouped && !strict { return None; }
+    let count = if room { 38usize } else if delta { 54usize } else { 43usize };
+    let root = path_argument(2)?;
+    let script = text(&root,b"package/rejection/mutants.py")?;
+    let mut names = pool();
+    let mut owners: Vec<Vec<u8>> = vec_new();
+    let parsed = driver(&mut names,&mut owners,&script,strict);
+    if parsed == None || size(&names) != count || (strict && owners.len() != count) {
+        eprint_bytes(b"mutation inventory changed\n");
+        return None;
+    }
+    if strict {
+        let raw = read_argument(3,1048576)?;
+        let releases = std::json_object::checked(&raw)?;
+        complete(&root,&names,&owners,&releases,delta)?;
+    } else {
+        earlier(&root,&names,grouped)?;
+    }
+    std::decimal::digits(count as u64)
+}

@@ -26,7 +26,7 @@ pin = registers.census
 check, digest, canonical = replay.check, replay.digest, replay.canonical
 MANIFEST = "ba8dd0cd3b4af262335a43e43a45af84afd43dd1cc3c78ddafdd8178bde42544"
 
-READER_TABLE = "3f7f1ee038dfd5a2e2ef7fefc02abbbbf615419b6898565b5f269919f0f51fb4"
+READER_TABLE = "db0b111e6d30b41eaadfdc4a9798dd4cad3812b3fd0fccd79520d9e6c243cede"
 
 OLD = ("AddressFlow","AddressInstances","EmulatorCallbacks","EmulatorReadback",
        "AddressContext","AddressRegisters","ContextTables","RegisterTables")
@@ -40,7 +40,7 @@ NEW = {
 }
 MODULES = (*OLD,*NEW)
 GENERATED = ("AddressInstances","EmulatorReadback","ContextTables","RegisterTables","SecurityTables")
-READERS = ("security_paths","security_replay","path_evidence",
+READERS = ("security_paths","security_replay","vector_sail",
            "regenerated_tokens","regenerated_binding","regenerated_projection","regenerated_replay","decode_syntax",
            "translation_flow","translation_registers",
            "emulator_callbacks","translation_context")
@@ -147,8 +147,11 @@ def current_readers():
             data,n = re.subn(pattern,rb'\1 = "<digest>"',data,flags=re.M)
             check(n==2,"missing manifest or reader pin")
         result[key] = digest(data)
-    for package,files in (("compiler_views",()),("arm_sources",()),
-                          ("sail_preflight",()),("register_paths",("modes.json","library.json")),
+    result["core_binding.py"] = digest(pin.read(HERE.parent/"core_binding.py",1<<20))
+    result["path_evidence.sh"] = digest(pin.read(HERE/"path_evidence.sh",1<<20))
+    for package,files in (("compiler_views",()),("path_controls",("enter.c",)),("arm_sources",()),("branch_programs",()),
+                          ("sail_preflight",()),("sail_snapshot",()),("sail_masks",()),("sail_arguments",()),
+                          ("hidden_graph",()),("register_paths",("modes.json","library.json")),
                           ("security_trials",("changes.json","components.json","control.c.in"))):
         root = HERE/package
         for path in (root/"Kamotsu.toml",*(root/k for k in files),*sorted((root/"src").rglob("*.mkt"))):

@@ -24,20 +24,24 @@ In the pinned source, `ConstrainUnpredictableBool(Unpredictable_SVEZEROUPPER)` r
 
 ## Replay
 
-Use the [reconciliation environment](README.md#reproduce-the-independent-checks) with Python 3.12, Lean 4.30.0 and `leanchecker`. Run at the repository root with `kamotsu` built from this checkout on PATH. Set `py` to the absolute Python executable and `LEAN_BIN` to the Lean binary directory. Set `src` to `arm-v9.4-a/src` of sail-arm revision `329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8`. The four files needed are `instrs64.sail`, `v8_base.sail`, `prelude.sail` and `stubs.sail`. Use the [pinned snapshot and runtime](grouped-arm64.md#sail-execution). The snapshot was generated from the earlier `f7e11ae` revision.
+Use Lean 4.30.0 and `leanchecker`, gzip and a Kamotsu built from this checkout. Run at the repository root with `kamotsu` on PATH and `LEAN_BIN` set to the Lean binary directory. Set `src` to `arm-v9.4-a/src` of sail-arm revision `329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8`. The four files needed are `instrs64.sail`, `v8_base.sail`, `prelude.sail` and `stubs.sail`. Use the [pinned snapshot and runtime](grouped-arm64.md#sail-execution). The snapshot was generated from the earlier `f7e11ae` revision.
 
 ```sh
 d=formal/native/reconciliation
+sh "$d/sail_snapshot/test.sh"
+sh "$d/register_audit/test.sh"
 sh "$d/body_programs/test.sh"
 sh "$d/register_programs/test.sh"
 out=$(mktemp -d)
-"$py" -OB "$d/register_body.py" --sail "$src/instrs64.sail" \
+sh "$d/register_body.sh" --sail "$src/instrs64.sail" \
   --snapshot "$snapshot" --lean-bin "$LEAN_BIN" --out "$out/body" --controls
 ```
 
 For the direct C observations add `--runtime "$runtime/lib" --gmp "$(brew --prefix gmp)"`, with the runtime checkout at `8217b279ef55b3c32e792b9683a75f2ce0cfad29`. Use the system Clang in PATH ahead of any Clang shipped with Lean. Each run needs a new output directory.
 
 This standalone audit regenerates `RegisterBodyObserved.lean` and, with controls, `RegisterBodyControls.lean`. It recompiles and rechecks five modules, prints the axioms of 15 main facts and 14 changed-input theorems, and saves the reports in `body/lean/*.log` and `body/report.json`. It does not need a trajectory bundle.
+
+The [source reader](sail_snapshot/src/main.mkt) stages the verified compressed model and checks the decompressed C before extracting its register declarations. The [audit driver](register_audit/src/main.mkt) constructs the proof inputs, checks the complete set of module logs and hashes the same canonical source bytes passed to the kernel planner. The [shell host](register_body.sh) runs gzip, Lean, `leanchecker` and the optional C compiler.
 
 The [Makoto reader](body_programs/src/main.mkt) locates the [source intervals](body_programs/register-sections.json), generates the Lean record and applies the [controls](body_programs/register-edits.json) after the source pin checks. Its [report checker](body_programs/src/reports.mkt) checks the adapter loop and the axiom reports. The small test uses `jq` and synthetic bodies to check mutation counts, classification and rendering. Fourteen edits produce changed Lean computations with specific wrong results or failed width checks. They include reversing the X31 condition, moving an ordinary or default register target, changing subranges and changing the vector update length. Eighteen malformed or unsupported edits fail extraction. A consistent local renaming leaves both projections unchanged.
 

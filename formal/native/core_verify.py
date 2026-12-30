@@ -370,11 +370,157 @@ def rejection_controls():
             refusal(lambda: replay(problem, proof), "rup", label)
 
 
+# The independent Core interpreter supplies path observations to the
+# Makoto slot and progress readers. They own projection and replay.
+def scalar_trace(image, core, fid, pc, body, *, stores=False):
+    from core_expr import boolean, typename
+    from core_binding import encoded, run_checker
+
+    returns, visits, accesses = [], set(), set()
+
+    def returned(guard, counts):
+        # The interpreter charges the current PC before executing it,
+        # and branch forks copy the counts, including infeasible paths.
+        returns.append((sum(counts.values()), guard))
+        if stores:
+            visits.update(pc + 4*i for i in counts)
+
+    def store(site, guard, index, width, cap):
+        accesses.add((site, guard.name, index.name, width, cap.name))
+
+    terms, _, excluded = equivalence(core, fid, body, pc, image, returned,
+                                     record_slice_store=store if stores else None)
+    fn = core["fns"][fid]
+    values, _, abi = inputs(core, fn, terms)
+    domain = contract_domain(fn, terms, values, abi)
+    data = dict(binders=terms.binders(), vars=list(terms.vars), memory=terms.memory,
+                extra=sorted(terms.extra_memories), excluded=excluded)
+    if stores:
+        coverage = boolean(False)
+        for _, guard in returns:
+            coverage = terms.either(coverage, guard)
+        indirect = json.loads(run_checker("release/slot_stack", ["scalar-stores"], [encoded(pc), body]))
+        data.update(fid=fid, start=pc, roots=[domain.name, coverage.name],
+                    events=list(accesses), visits=sorted(visits), returns=len(returns),
+                    indirect=indirect)
+    else:
+        data.update(pc=pc, domain=domain.name, returns=[(n, guard.name) for n, guard in returns])
+    data["lines"] = [[v.name, typename(v.width), rhs] for v, rhs in terms.lines]
+    return data
+
+
+def observe_scalars(mode, imagefile, corefile, plan, folder):
+    from core_binding import encoded
+
+    image = Image(imagefile)
+    core = json.loads(Path(corefile).read_bytes())
+    stores = mode == "stores"
+    if not stores and mode != "progress":
+        raise ValueError("unknown scalar observation")
+    for name, fid, pc, start, end in json.loads(Path(plan).read_bytes()):
+        body = image.data[start:end]
+        trace = scalar_trace(image, core, fid, pc, body, stores=stores)
+        if not stores:
+            trace.update(bound=None, witness=None, callees=list(linked_callees(core, name, body, pc, image)))
+        target = Path(folder) / str(int(fid))
+        target.write_bytes(encoded(trace))
+        replacement = target.with_suffix(".changed")
+        if stores and replacement.is_file():
+            changed = scalar_trace(image, core, fid, pc, replacement.read_bytes(), stores=True)
+            target.with_suffix(".control").write_bytes(encoded(changed))
+
+
+def symbolic_roots(terms, groups, **data):
+    """Pass expressions from the independent interpreter to the native printers."""
+    return dict(data, vars=list(terms.vars),
+                lines=[(term.name, term.width, expression) for term, expression in terms.lines],
+                roots=[[term.name for term in group] for group in groups])
+
+
+def primitive_terms(image, core, fn, pc, raw):
+    terms = Terms()
+    _, registers, domain = inputs(core, fn, terms)
+    paths, rejected = machine(raw, registers, terms, domain, 64, False, pc, image)
+    if not paths or rejected:
+        raise ValueError("partial primitive machine model")
+    return symbolic_roots(terms, [terms.outcomes(paths, 64)])
+
+
+def word_terms(image, core, arbitrary, changed=None):
+    from core_expr import boolean, num
+
+    fid, = (i for i, fn in enumerate(core["fns"]) if fn["name"] == {"module":"frame", "name":"write_word"})
+    pc, code = image.core_entries(core)[fid]
+    if changed is not None:
+        if len(changed) != len(code):
+            raise ValueError("different word observation length")
+        code = changed
+    terms = Terms()
+    cap, value = terms.var("cap", 64), terms.var("val", 64)
+    base = terms.var("off", 64) if arbitrary else num(23, 64)
+    desc = Slice(cap, True)
+    registers = {0:desc, -1:desc, 1:base, 2:value}
+    chosen, refused = machine(code, registers, terms, boolean(True), 8, True, pc, image, observe_unit=True)
+    if not chosen:
+        raise ValueError("no native word return: " + str(refused))
+    return symbolic_roots(terms, [terms.outcomes(chosen, 8)], arbitrary=arbitrary)
+
+
+def observe_initializer(directory):
+    """Return the 40-byte machine observations, including padding and instruction coverage."""
+    from core_binding import encoded
+
+    class CompleteSlot(StructReturn):
+        def slot(self, terms, registers):
+            return self.join(terms, list(reversed(registers[-2])))
+
+    work = Path(directory)
+    image = Image(work / "inputs/image")
+    core = json.loads((work / "inputs/core").read_bytes())
+    fid, linked, _ = json.loads((work / "ids").read_bytes())
+    entries = image.core_entries(core)
+    pc, original = entries[fid]
+    if original != (work / "code").read_bytes() or entries[linked][1] != (work / "child").read_bytes():
+        raise ValueError("inconsistent projection ranges")
+    fn = core["fns"][fid]
+    cases = json.loads((work / "cases").read_bytes())
+    for index, code in enumerate([original, *(bytes(data) for _, data in cases)]):
+        terms = Terms()
+        _, registers, domain = inputs(core, fn, terms)
+        slot = CompleteSlot(core, fn["ret"])
+        slot.start(terms, registers)
+        visited = set()
+        paths, refused = machine(code, registers, terms, domain, 320, False, pc, image, slot,
+                                 record_return=lambda _, counts: visited.update(counts))
+        if not paths or refused:
+            raise ValueError("partial encoder initializer")
+        packet = symbolic_roots(terms, [terms.outcomes(paths, 320)], layout=slot.fields,
+                                size=slot.size, visited=sorted(visited), words=len(code)//4)
+        (work / f"initializer-{index}").write_bytes(encoded(packet))
+
+
+def observe_frame(mode, imagefile, program, *args):
+    """Only the independent term observations remain here during the interpreter port."""
+    image = Image(imagefile)
+    core = json.loads(Path(program).read_bytes())
+    if mode == "primitive":
+        selection, = args
+        entries = image.core_entries(core)
+        data = [primitive_terms(image, core, core["fns"][fid], *entries[fid])
+                for fid, _, _ in json.loads(Path(selection).read_bytes())]
+    elif mode in ("header-store", "frame-store"):
+        data = word_terms(image, core, mode == "frame-store")
+    elif mode == "word":
+        changed_file, = args
+        data = [word_terms(image, core, False), word_terms(image, core, True),
+                word_terms(image, core, True, Path(changed_file).read_bytes())]
+    else:
+        raise ValueError("unknown frame observation")
+    json.dump(data, sys.stdout, separators=(",", ":"))
+
+
 def observe_pair(mode, core_file, image_file, changed_file, fid):
     """Expose the two independent symbolic executions for the native witness readers."""
-    from release.header_writer import primitive_terms
-    from release.link_slot_memory import scalar_trace
-
     core = json.loads(Path(core_file).read_bytes())
     image, changed = Image(image_file), Image(changed_file)
     pc, original = image.core_entries(core)[fid]
@@ -395,6 +541,12 @@ def observe_pair(mode, core_file, image_file, changed_file, fid):
 
 
 def main():
+    if sys.argv[1:2] == ["--observe-initializer"]:
+        return observe_initializer(*sys.argv[2:])
+    if sys.argv[1:2] == ["--observe-frame"]:
+        return observe_frame(*sys.argv[2:])
+    if sys.argv[1:2] == ["--observe-scalars"]:
+        return observe_scalars(*sys.argv[2:])
     if sys.argv[1:2] == ["--observe-code"]:
         _, _, mode, core, image, changed, fid = sys.argv
         return observe_pair(mode, core, image, changed, int(fid))

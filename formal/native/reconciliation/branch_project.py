@@ -9,13 +9,17 @@ from hashlib import sha256
 from itertools import product
 import json
 import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core_binding import check, read_regular
+sys.path.pop(0)
 
 if __package__:
     from . import decode_syntax as syntax
-    from .path_evidence import check, read_regular
 else:
     import decode_syntax as syntax
-    from path_evidence import check, read_regular
 
 PINS = {
     "old": ("a15d6bc3a15c68d0b01ad6672d6253167bee55249dc643932b23d780a852aeb9",

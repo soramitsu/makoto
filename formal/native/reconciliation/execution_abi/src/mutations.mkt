@@ -1,0 +1,323 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::byte_fields::column;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_string::encode;
+use std::json_edit::remove_item;
+use std::json_edit::swap_values;
+use std::json_edit::replace_value;
+use std::source_text::find_last;
+use std::source_text::replace_first;
+use std::source_text::replace_all;
+use std::source_text::replace_span;
+use std::template::render_one;
+use std::template::render_two;
+
+struct Edits {
+    out: Writer,
+    tests: usize,
+}
+
+fn emit(e: &mut Edits, label: &[u8], mode: &[u8], input: &[u8]) -> Option<()> uses alloc {
+    if input.len() == 0 || e.tests >= 42 { return None; }
+    if e.tests > 0 { put(&mut e.out,b","); }
+    let name = encode(&label)?;
+    let command = encode(&mode)?;
+    put(&mut e.out,b"[");
+    put(&mut e.out,&name);
+    put(&mut e.out,b",");
+    put(&mut e.out,&command);
+    put(&mut e.out,b",");
+    put(&mut e.out,&input);
+    put(&mut e.out,b"]");
+    e.tests += 1;
+    Some(())
+}
+
+fn sample(d: &[u8], section: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let obj = field(&d,0,&section);
+    encoded(&d,field(&d,obj,&key))
+}
+
+fn text(d: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    string(&d,item(&d,0,i))
+}
+
+fn change(d: &[u8], at: usize, value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let quoted = encode(&value)?;
+    if is_value(&d,at,&quoted) { return None; }
+    replace_value(&d,at,&quoted)
+}
+
+fn edit(d: &[u8], i: usize, before: &[u8], after: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let raw = text(&d,i)?;
+    let out = replace_first(&raw,&before,&after)?;
+    change(&d,item(&d,0,i),&out)
+}
+
+fn width(d: &[u8], key: &[u8], pattern: &[u8], replacement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let row = sample(&d,b"signature",&key)?;
+    let raw = text(&row,0)?;
+    let m = std::byte_pattern::search(&raw,&pattern,0)?;
+    if m.start >= m.end { return None; }
+    let changed = replace_span(&raw,m.start,m.end,&replacement)?;
+    change(&row,item(&row,0,0),&changed)
+}
+
+fn swap_text(d: &[u8], i: usize, tupled: bool) -> Option<Vec<u8>> uses alloc {
+    let value = text(&d,i)?;
+    let start = if tupled { 1usize } else { 0usize };
+    let first = find(&value,b", ",start);
+    if first <= start || first >= value.len() || value.len()-first <= 2 { return None; }
+    let mut end = find(&value,b", ",first+2);
+    if end == value.len() && tupled { end -= 1; }
+    if end <= first+2 || end > value.len() { return None; }
+    let flipped = render_two(b"@1@, @0@",&value[start..first],&value[first+2..end])?;
+    let out = replace_span(&value,start,end,&flipped)?;
+    change(&d,item(&d,0,i),&out)
+}
+
+fn signatures(e: &mut Edits, d: &[u8]) -> Option<()> uses alloc {
+    let pair = sample(&d,b"signature",b"pair")?;
+    let result_type = text(&pair,0)?;
+    let typo = concat(&result_type,b"s")?;
+    let changed = change(&pair,item(&pair,0,0),&typo)?;
+    emit(&mut e,b"changed result",b"signature",&changed)?;
+    let reversed = swap_text(&pair,1,true)?;
+    emit(&mut e,b"swapped dependent pattern",b"signature",&reversed)?;
+    let header = sample(&d,b"header",b"pair")?;
+    let params = item(&header,0,0);
+    let a = string(&header,item(&header,item(&header,params,0),0))?;
+    let b = string(&header,item(&header,item(&header,params,1),0))?;
+    let pattern = text(&pair,1)?;
+    let duplicate = replace_all(&pattern,&b,&a)?;
+    let bad = change(&pair,item(&pair,0,1),&duplicate)?;
+    emit(&mut e,b"repeated binder",b"signature",&bad)?;
+    let bound = edit(&pair,0,b" <= ",b" < ")?;
+    emit(&mut e,b"missing finite constraints",b"signature",&bound)?;
+    emit(&mut e,b"signed overflow",b"finite",b"[9223372036854775808]")?;
+    let unknown = width(&d,b"sbits",b"bits('@w@)",b"bits('alien)")?;
+    emit(&mut e,b"unknown dynamic width",b"signature",&unknown)?;
+    let oversized = width(&d,b"uint64_t",b"bits(@d@)",b"bits(65)")?;
+    emit(&mut e,b"oversize fixed width",b"signature",&oversized)?;
+    let mutable = sample(&d,b"signature",b"copy")?;
+    let missing = edit(&mutable,2,b"__arg;",b"XXX;")?;
+    emit(&mut e,b"missing mutable copy",b"signature",&missing)?;
+    let unit = sample(&d,b"signature",b"unit")?;
+    let wrong = change(&unit,item(&unit,0,1),b"x")?;
+    emit(&mut e,b"unit pattern",b"signature",&wrong)?;
+    Some(())
+}
+
+fn headers(e: &mut Edits, d: &[u8]) -> Option<()> uses alloc {
+    let pair = sample(&d,b"header",b"pair")?;
+    let proto = text(&pair,1)?;
+    let defn = text(&pair,2)?;
+    let first = find(&proto,b", ",0);
+    let last = find_last(&defn,b", ");
+    if first >= proto.len() || proto.len()-first < 3 || last >= defn.len() { return None; }
+    let short = change(&pair,item(&pair,0,1),&proto[first+2..proto.len()])?;
+    emit(&mut e,b"truncated prototype",b"header",&short)?;
+    let reversed = swap_text(&pair,2,false)?;
+    emit(&mut e,b"swapped equal-type formals",b"header",&reversed)?;
+    let removed = change(&pair,item(&pair,0,2),&defn[0..last])?;
+    emit(&mut e,b"truncated definition",b"header",&removed)?;
+    let unit = sample(&d,b"header",b"unit")?;
+    let dummy = text(&unit,2)?;
+    if dummy.len() <= 5 { return None; }
+    let body = text(&unit,3)?;
+    let read = concat(&body,&dummy[5..dummy.len()])?;
+    let used = change(&unit,item(&unit,0,3),&read)?;
+    emit(&mut e,b"unit formal read",b"header",&used)?;
+    let typed = change(&unit,item(&unit,0,1),b"uint64_t")?;
+    emit(&mut e,b"unit prototype",b"header",&typed)?;
+    let correct = b"uint64_t|int64_t|sail_int|sbits|lbits|bool|enum zSRType";
+    let incorrect = b"int64_t|uint64_t|int64_t|lbits|sbits|int64_t|enum zShiftType";
+    for i in 0usize..7 {
+        let a = column(&correct,i,124)?;
+        let b = column(&incorrect,i,124)?;
+        let typ = copy(&correct[a.start..a.end])?;
+        let wrong = copy(&incorrect[b.start..b.end])?;
+        let row = sample(&d,b"header",&typ)?;
+        let first = edit(&row,1,&typ,&wrong)?;
+        let second = edit(&first,2,&typ,&wrong)?;
+        let label = concat(b"wrong ABI ",&typ)?;
+        emit(&mut e,&label,b"header",&second)?;
+    }
+    let en = encoded(&d,field(&d,0,b"enum"))?;
+    let member = text(&en,1)?;
+    let other = concat(&member,b"X")?;
+    let changed = edit(&en,2,&member,&other)?;
+    let args = remove_item(&changed,0,1)?;
+    emit(&mut e,b"different enum member",b"enum",&args)?;
+    Some(())
+}
+
+fn swap_first(d: &[u8], slot: usize) -> Option<Vec<u8>> uses alloc {
+    let values = item(&d,0,slot);
+    swap_values(&d,item(&d,values,0),item(&d,values,1))
+}
+
+fn call_edits(e: &mut Edits, d: &[u8]) -> Option<()> uses alloc {
+    let named = sample(&d,b"site",b"pair")?;
+    let pair = encoded(&named,item(&named,0,0))?;
+    let sail = swap_first(&pair,3)?;
+    emit(&mut e,b"swapped Sail actuals",b"site",&sail)?;
+    let c = swap_first(&pair,4)?;
+    emit(&mut e,b"swapped equal-type C actuals",b"site",&c)?;
+    let types = item(&pair,0,5);
+    let other = change(&pair,item(&pair,types,0),b"unit")?;
+    emit(&mut e,b"wrong operand type",b"site",&other)?;
+    let n = count(&pair,types)?;
+    if n < 2 { return None; }
+    let shorter = remove_item(&pair,types,n-1)?;
+    let both = remove_item(&shorter,item(&shorter,0,4),n-1)?;
+    emit(&mut e,b"shortened C call",b"site",&both)?;
+    emit(&mut e,b"unit actual",b"site",b"[[],{},{},[],[\"0\"],[\"unit\"]]")?;
+    let labels = b"literal|dimension_literal|shadow";
+    for i in 0usize..3 {
+        let part = column(&labels,i,124)?;
+        let tag = copy(&labels[part.start..part.end])?;
+        let entry = sample(&d,b"site",&tag)?;
+        let row = encoded(&entry,item(&entry,0,0))?;
+        let kinds = array_offsets(&entry,item(&entry,0,1))?;
+        let mut at = kinds.len();
+        for j in 0usize..kinds.len() {
+            if j >= kinds.len() { return None; }
+            let kind = string(&entry,kinds[j])?;
+            if equal(&tag,&kind) { at = j; break; }
+        }
+        if at >= kinds.len() { return None; }
+        let value = if i == 2 { copy(b"zothershadowz31")? } else { copy(b"INT64_C(333)")? };
+        let bad = change(&row,item(&row,item(&row,0,4),at),&value)?;
+        let label = concat(b"wrong ",&tag)?;
+        emit(&mut e,&label,b"site",&bad)?;
+    }
+    Some(())
+}
+
+fn scopes(e: &mut Edits, d: &[u8]) -> Option<()> uses alloc {
+    let scope = encoded(&d,field(&d,0,b"scope"))?;
+    let code = text(&scope,0)?;
+    let call = std::byte_pattern::search(&code,b"z@w@ = zexecute_@w@(@*@;",0)?;
+    if call.captures.len() != 3 || call.start >= call.end || call.end > code.len() { return None; }
+    let first = find(&call.captures[2],b",",0);
+    if first >= call.captures[2].len() { return None; }
+    let before = render_one(b"(@0@,",&call.captures[2][0..first])?;
+    let replacement = replace_first(&code[call.start..call.end],&before,b"(zunbound_123,")?;
+    let unbound = edit(&scope,0,&code[call.start..call.end],&replacement)?;
+    emit(&mut e,b"unbound actual",b"scope",&unbound)?;
+    let local = render_one(b"unit z@0@;",&call.captures[0])?;
+    let changed = render_one(b"bool z@0@;",&call.captures[0])?;
+    let slot = edit(&scope,0,&local,&changed)?;
+    emit(&mut e,b"non-unit result slot",b"scope",&slot)?;
+    let ins = encoded(&d,field(&d,0,b"insert"))?;
+    let target = text(&ins,1)?;
+    let altered = concat(&target,b"X")?;
+    let wrong = change(&ins,item(&ins,0,1),&altered)?;
+    emit(&mut e,b"different target",b"pair",&wrong)?;
+    let generated = item(&ins,0,4);
+    let n = count(&ins,generated)?;
+    if n == 0 { return None; }
+    let missing = remove_item(&ins,generated,n-1)?;
+    emit(&mut e,b"missing insertion arm",b"pair",&missing)?;
+    let guard = edit(&ins,3,b"size > 3",b"size > 4")?;
+    emit(&mut e,b"wrong insertion guard",b"pair",&guard)?;
+    Some(())
+}
+
+fn dimensions(e: &mut Edits, d: &[u8]) -> Option<()> uses alloc {
+    let row = encoded(&d,field(&d,0,b"dimension"))?;
+    let length = text(&row,1)?;
+    let size = text(&row,2)?;
+    let name = text(&row,3)?;
+    for i in 0usize..4 {
+        let before = if i == 0 { copy(b"mult_int")? } else if i == 1 { copy(b"ediv_int")? }
+                     else if i == 2 { copy(&length)? } else { copy(&size)? };
+        let after = if i == 0 { copy(b"sub_int")? } else if i == 1 { copy(b"tdiv_int")? }
+                    else if i == 2 { copy(b"INT64_C(7)")? } else { copy(b"zother")? };
+        let bad = edit(&row,0,&before,&after)?;
+        let label = concat(b"changed dimension ",&before)?;
+        emit(&mut e,&label,b"dimension",&bad)?;
+    }
+    let new_name = concat(&name,b"0")?;
+    let other = change(&row,item(&row,0,3),&new_name)?;
+    emit(&mut e,b"different dimension output",b"dimension",&other)?;
+    let empty = replace_value(&row,item(&row,0,4),b"{}")?;
+    emit(&mut e,b"unbound dimension scratch",b"dimension",&empty)?;
+    Some(())
+}
+
+fn boundary(e: &mut Edits, d: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let sample = sample(&d,b"site",b"ambiguous")?;
+    let row = encoded(&sample,item(&sample,0,0))?;
+    let tags = array_offsets(&sample,item(&sample,0,1))?;
+    let types = item(&row,0,5);
+    let actuals = item(&row,0,4);
+    for i in 0usize..tags.len() {
+        if i >= tags.len() || !is_value(&sample,tags[i],b"\"anonymous\"") { continue; }
+        for j in i+1..tags.len() {
+            if j >= tags.len() || !is_value(&sample,tags[j],b"\"anonymous\"") { continue; }
+            if !same(&row,item(&row,types,i),item(&row,types,j)) { continue; }
+            let a = item(&row,actuals,i);
+            let b = item(&row,actuals,j);
+            let y = string(&row,b)?;
+            let alias = change(&row,a,&y)?;
+            emit(&mut e,b"duplicated temporary",b"site",&alias)?;
+            let swapped = swap_values(&row,a,b)?;
+            let parsed = calls::site(&swapped,0)?;
+            if !is_value(&sample,item(&sample,0,1),&parsed) { return None; }
+            let mut out = writer();
+            put(&mut out,b"{\"actuals\":");
+            put_json(&mut out,&row,item(&row,0,3))?;
+            put(&mut out,b",\"emitted\":");
+            put_json(&mut out,&row,actuals)?;
+            put(&mut out,b",\"swapped\":");
+            put_json(&mut out,&swapped,item(&swapped,0,4))?;
+            put(&mut out,b",\"abi\":");
+            put_json(&mut out,&row,types)?;
+            put(&mut out,b",\"positions\":[");
+            number(&mut out,i as u64);
+            put(&mut out,b",");
+            number(&mut out,j as u64);
+            put(&mut out,b"],\"reason\":\"Two distinct unnamed temporaries of one type still fit the local ABI.\"}");
+            let data = finish(out)?;
+            return Some(data);
+        }
+    }
+    None
+}
+
+pub fn controls(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let mut edits = Edits {out:writer(),tests:0};
+    put(&mut edits.out,b"[[");
+    signatures(&mut edits,&d)?;
+    headers(&mut edits,&d)?;
+    call_edits(&mut edits,&d)?;
+    scopes(&mut edits,&d)?;
+    dimensions(&mut edits,&d)?;
+    let accepted = boundary(&mut edits,&d)?;
+    if edits.tests != 42 { return None; }
+    put(&mut edits.out,b"],");
+    put(&mut edits.out,&accepted);
+    put(&mut edits.out,b"]");
+    let data = std::byte_writer::take(&mut edits.out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

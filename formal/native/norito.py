@@ -60,6 +60,16 @@ def write_json(path, value):
             name.unlink(missing_ok=True)
 
 
+def archived(report_file):
+    """Use the native receipt reader for the archive leaf and check the retained copy."""
+    raw = report_file.read_bytes()
+    leaf = run_checker("release/string_evidence", ["directory"], [raw]).decode()
+    directory = report_file.resolve().parent / leaf
+    report = json.loads(raw)
+    require(json.loads((directory / report_file.name).read_bytes()) == report, "different archived receipt")
+    return report, directory
+
+
 def snapshot_source(folder, ofuda, artifact):
     """Keep the exact certificate, canonical Core and its source proof objects together."""
     folder.mkdir()

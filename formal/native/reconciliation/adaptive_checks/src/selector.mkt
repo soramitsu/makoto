@@ -1,0 +1,283 @@
+// Reify the single mixed_kinds loop. Only constants, checked slot
+// numbers and fixed Lean constructors reach the generated program.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::only_member;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+
+fn shape(doc: &[u8], p: usize, count: usize) -> Option<()> uses alloc {
+    let entries = member_offsets(&doc,p)?;
+    if entries.len() != count { return None; }
+    Some(())
+}
+
+fn value(doc: &[u8], p: usize, name: &[u8], expected: &[u8]) -> bool {
+    is_value(&doc,field(&doc,p,&name),&expected)
+}
+
+fn slot(doc: &[u8], p: usize) -> Option<u64> {
+    let n = unsigned(&doc,p)?;
+    if n == 0 || n >= 17 { return None; }
+    Some(n)
+}
+
+fn copy(doc: &[u8], p: usize) -> Option<u64> uses alloc {
+    shape(&doc,p,1)?;
+    slot(&doc,field(&doc,p,b"Copy"))
+}
+
+fn literal(doc: &[u8], p: usize) -> Option<u64> uses alloc {
+    shape(&doc,p,1)?;
+    let constant = field(&doc,p,b"Const");
+    shape(&doc,constant,1)?;
+    let lit = field(&doc,constant,b"Int");
+    shape(&doc,lit,2)?;
+    if !value(&doc,lit,b"ty",b"\"Usize\"") { return None; }
+    let digits = string(&doc,field(&doc,lit,b"value"))?;
+    std::decimal::canonical_u64(&digits)
+}
+
+fn argument(out: &mut Writer, prefix: &[u8], n: u64) uses alloc {
+    put(&mut out,&prefix);
+    number(&mut out,n);
+    put(&mut out,b")");
+}
+
+fn operand(out: &mut Writer, doc: &[u8], p: usize) -> Option<()> uses alloc {
+    shape(&doc,p,1)?;
+    let c = field(&doc,p,b"Const");
+    if c == doc.len() {
+        let n = copy(&doc,p)?;
+        argument(&mut out,b"(.copy ",n);
+    } else {
+        shape(&doc,c,1)?;
+        let flag = field(&doc,c,b"Bool");
+        if flag < doc.len() {
+            if std::json_value::boolean(&doc,flag)? { put(&mut out,b"(.flag true)"); }
+            else { put(&mut out,b"(.flag false)"); }
+        } else {
+            let n = literal(&doc,p)?;
+            argument(&mut out,b"(.imm ",n);
+        }
+    }
+    Some(())
+}
+
+fn rvalue(out: &mut Writer, doc: &[u8], p: usize) -> Option<()> uses alloc {
+    let tag = only_member(&doc,p)?;
+    let v = tag.value;
+    if is_value(&doc,tag.key,b"\"Use\"") { return operand(&mut out,&doc,v); }
+    if is_value(&doc,tag.key,b"\"Binary\"") {
+        shape(&doc,v,3)?;
+        let x = copy(&doc,field(&doc,v,b"lhs"))?;
+        let right = field(&doc,v,b"rhs");
+        let ne = value(&doc,v,b"op",b"\"Ne\"");
+        let y = if ne { copy(&doc,right)? } else { literal(&doc,right)? };
+        if ne { put(&mut out,b"(.ne "); }
+        else if value(&doc,v,b"op",b"\"Lt\"") { put(&mut out,b"(.lt "); }
+        else if value(&doc,v,b"op",b"\"Add\"") { put(&mut out,b"(.add "); }
+        else if value(&doc,v,b"op",b"\"Ge\"") { put(&mut out,b"(.ge "); }
+        else { return None; }
+        number(&mut out,x);
+        argument(&mut out,b" ",y);
+        return Some(());
+    }
+    shape(&doc,v,2)?;
+    let local = field(&doc,v,b"local");
+    let path = array_offsets(&doc,field(&doc,v,b"proj"))?;
+    if is_value(&doc,tag.key,b"\"Len\"") {
+        if unsigned(&doc,local)? != 0 || path.len() > 0 { return None; }
+        put(&mut out,b".length");
+    } else if is_value(&doc,tag.key,b"\"Load\"") {
+        if path.len() == 0 {
+            let n = slot(&doc,local)?;
+            argument(&mut out,b"(.copy ",n);
+        } else {
+            if path.len() != 1 || unsigned(&doc,local)? != 0 { return None; }
+            shape(&doc,path[0],1)?;
+            let n = slot(&doc,field(&doc,path[0],b"Index"))?;
+            argument(&mut out,b"(.load ",n);
+        }
+    } else { return None; }
+    Some(())
+}
+
+fn write(out: &mut Writer, n: u64) uses alloc {
+    put(&mut out,b".write ");
+    number(&mut out,n);
+    put(&mut out,b" ");
+}
+
+fn straight(out: &mut Writer, doc: &[u8], p: usize) -> Option<()> uses alloc {
+    let tag = only_member(&doc,p)?;
+    let v = tag.value;
+    if is_value(&doc,tag.key,b"\"Let\"") {
+        shape(&doc,v,2)?;
+        let n = slot(&doc,field(&doc,v,b"dst"))?;
+        write(&mut out,n);
+        return rvalue(&mut out,&doc,field(&doc,v,b"rv"));
+    }
+    if is_value(&doc,tag.key,b"\"Return\"") {
+        shape(&doc,v,1)?;
+        put(&mut out,b".ret ");
+        return operand(&mut out,&doc,field(&doc,v,b"value"));
+    }
+    let place = field(&doc,v,b"place");
+    shape(&doc,place,2)?;
+    if !value(&doc,place,b"proj",b"[]") { return None; }
+    let local = unsigned(&doc,field(&doc,place,b"local"))?;
+    if is_value(&doc,tag.key,b"\"Assign\"") {
+        shape(&doc,v,2)?;
+        if local != 3 && local != 4 { return None; }
+        write(&mut out,local);
+        return operand(&mut out,&doc,field(&doc,v,b"src"));
+    }
+    if !is_value(&doc,tag.key,b"\"BoundsCheck\"") || local != 0 { return None; }
+    shape(&doc,v,3)?;
+    let n = slot(&doc,field(&doc,v,b"dst"))?;
+    let index = copy(&doc,field(&doc,v,b"index"))?;
+    write(&mut out,n);
+    argument(&mut out,b"(.bound ",index);
+    Some(())
+}
+
+fn kind(doc: &[u8], p: usize) -> Option<usize> uses alloc {
+    shape(&doc,p,2)?;
+    let site = unsigned(&doc,field(&doc,p,b"site"))?;
+    let pos = field(&doc,p,b"kind");
+    shape(&doc,pos,1)?;
+    Some(pos)
+}
+
+fn block(out: &mut Writer, doc: &[u8], instructions: &[usize], depth: usize)
+    -> Option<()> uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    put(&mut out,b"[");
+    for i in 0usize..instructions.len() {
+        if i >= instructions.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        let p = kind(&doc,instructions[i])?;
+        let branch = field(&doc,p,b"If");
+        if branch < doc.len() {
+            shape(&doc,branch,3)?;
+            if !value(&doc,branch,b"else_block",b"[]") { return None; }
+            let condition = copy(&doc,field(&doc,branch,b"cond"))?;
+            let children = array_offsets(&doc,field(&doc,branch,b"then_block"))?;
+            put(&mut out,b".branch ");
+            number(&mut out,condition);
+            put(&mut out,b" ");
+            block(&mut out,&doc,&children,depth-1)?;
+        } else { straight(&mut out,&doc,p)?; }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn signature(doc: &[u8]) -> Option<()> uses alloc {
+    shape(&doc,0,12)?;
+    if !value(&doc,0,b"name",b"{\"module\":\"reconciliation\",\"name\":\"mixed_kinds\"}")
+        || !value(&doc,0,b"params",b"[{\"local\":0,\"mode\":\"Ref\"}]")
+        || !value(&doc,0,b"ret",b"\"Bool\"") || !value(&doc,0,b"intrinsic",b"null")
+        || !value(&doc,0,b"effects",b"[]") || !value(&doc,0,b"decreases",b"[]")
+        || !value(&doc,0,b"requires",b"[]") || !value(&doc,0,b"ensures",b"[]")
+        || !value(&doc,0,b"public",b"false") || !value(&doc,0,b"test",b"false") { return None; }
+    let locals = array_offsets(&doc,field(&doc,0,b"locals"))?;
+    if locals.len() != 17 { return None; }
+    for i in 0usize..locals.len() {
+        if i >= locals.len() { return None; }
+        let p = locals[i];
+        shape(&doc,p,4)?;
+        let ty = field(&doc,p,b"ty");
+        let ok = if i == 0 { is_value(&doc,ty,b"{\"Slice\":{\"Int\":\"U8\"}}") }
+            else if i == 2 || i == 5 || i == 11 || i == 16 { is_value(&doc,ty,b"\"Bool\"") }
+            else if i == 7 || i == 10 { is_value(&doc,ty,b"{\"Int\":\"U8\"}") }
+            else { is_value(&doc,ty,b"{\"Int\":\"Usize\"}") };
+        if !ok || field(&doc,p,b"origin") >= doc.len() || !value(&doc,p,b"ghost",b"false")
+            || std::json_value::boolean(&doc,field(&doc,p,b"mutable"))? != (i == 3 || i == 4) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+pub fn reify(input: &[u8]) -> Option<Vec<u8>> {
+    let doc = std::json_filter::without_keys(&input,b"[\"span\"]")?;
+    signature(&doc)?;
+    let body = array_offsets(&doc,field(&doc,0,b"body"))?;
+    let mut position = body.len();
+    for i in 0usize..body.len() {
+        if i >= body.len() { return None; }
+        let p = kind(&doc,body[i])?;
+        if field(&doc,p,b"While") < doc.len() {
+            if position != body.len() { return None; }
+            position = i;
+        }
+    }
+    if position >= body.len() { return None; }
+    let loop_op = field(&doc,field(&doc,body[position],b"kind"),b"While");
+    shape(&doc,loop_op,5)?;
+    if field(&doc,loop_op,b"invariants") >= doc.len() || field(&doc,loop_op,b"decreases") >= doc.len() {
+        return None;
+    }
+    let head = array_offsets(&doc,field(&doc,loop_op,b"head"))?;
+    let steps = array_offsets(&doc,field(&doc,loop_op,b"body"))?;
+    let condition = copy(&doc,field(&doc,loop_op,b"cond"))?;
+    let mut out = writer();
+    put(&mut out,b"{ before := ");
+    block(&mut out,&doc,&body[0..position],128)?;
+    put(&mut out,b", head := ");
+    block(&mut out,&doc,&head,128)?;
+    put(&mut out,b", cond := ");
+    number(&mut out,condition);
+    put(&mut out,b", body := ");
+    block(&mut out,&doc,&steps,128)?;
+    put(&mut out,b", after := ");
+    block(&mut out,&doc,&body[position+1..body.len()],128)?;
+    put(&mut out,b" }");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+pub fn controls(doc: &[u8]) -> Option<Vec<u8>> {
+    let original = reify(&doc)?;
+    let sites = std::core_sites::scan(&doc,field(&doc,0,b"body"))?;
+    let ids = [1u64,3,7,11,13,16,21];
+    let names = b"[\"size gate\",\"short return\",\"loop trip count\",\"second bound\",\"mismatch\",\"increment\",\"threshold\"]";
+    let edits = b"[\"1023\",true,\"257\",3,7,\"2\",\"95\"]";
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..7 {
+        if i >= ids.len() { return None; }
+        let p = std::core_sites::find(&sites,ids[i])?;
+        let k = field(&doc,p,b"kind");
+        let target = if i == 1 { std::json_pointer::resolve(&doc,k,b"/Return/value/Const/Bool")? }
+            else if i == 3 { std::json_pointer::resolve(&doc,k,b"/BoundsCheck/index/Copy")? }
+            else if i == 4 { std::json_pointer::resolve(&doc,k,b"/Let/rv/Binary/rhs/Copy")? }
+            else { std::json_pointer::resolve(&doc,k,b"/Let/rv/Binary/rhs/Const/Int/value")? };
+        let changed = std::json_value::encoded(&edits,item(&edits,0,i))?;
+        let edited = std::json_edit::replace_value(&doc,target,&changed)?;
+        let term = reify(&edited)?;
+        if equal(&term,&original) { return None; }
+        let escaped = std::json_string::encode(&term)?;
+        if i > 0 { put(&mut out,b","); }
+        std::byte_writer::put_json(&mut out,&names,item(&names,0,i))?;
+        put(&mut out,b":");
+        put(&mut out,&escaped);
+    }
+    put(&mut out,b"}");
+    let result_bytes = finish(out)?;
+    if result_bytes.len() == 0 { return None; }
+    Some(result_bytes)
+}

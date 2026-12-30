@@ -226,9 +226,11 @@ and side channels remain outside this result.
 ### Evidence and trust boundary
 
 * [Independent image reader](image_fields/src/main.mkt). The
-  [host driver](image_integrity.py) supplies bounded file snapshots.
-  Reconstruct the
-  original 537,368 bytes from 132 page literals and compare the
+  [driver](image_integrity.sh) passes paths to Makoto for bounded snapshots.
+  Run `sh formal/native/reconciliation/image_integrity.sh --image "$image" --repeat "$repeat" --proof "$proof" --mutations`
+  and add `--replica FILE` for each additional link, up to six. Use regular
+  files directly. The snapshot reader rejects symbolic links. The checker
+  reconstructs the original 537,368 bytes from 132 page literals to compare the
   entire file, including trailing zeros. Check 131 signed pages on
   each of eight chain files and 108 on each of eight slice files. Check
   segment permissions and all 16 sections of each build against its
@@ -438,7 +440,7 @@ bound tokens and call operands. All four row expressions must still
 equal the corresponding residual expressions before the row proof can
 be shared. Results for one release cannot identify the other.
 
-The [call audit](linked_verify.py) starts by replaying the projected
+The [call audit](linked_verify.sh) starts by replaying the projected
 proof below. The [Makoto generator](projection/README.md) supplies the
 instruction lists, branch graph, store traces, page tree and negative
 controls. It needs a Kamotsu built from this checkout. The additional
@@ -508,7 +510,7 @@ machine="$e/niuepay-machine"
 archive="$e/7f2d9dfc-delta-arm/validation"
 run="$e/niuepay-leading"
 work=$(mktemp -d)
-"$py" -OB "$d/linked_verify.py" --leading --machine "$machine" --archive "$archive" \
+PYTHON="$py" sh "$d/linked_verify.sh" --leading --machine "$machine" --archive "$archive" \
   --image "$run/chain/measure" --lean-bin "$LEAN_BIN" --output "$work/proof"
 "$py" -OB "$d/payment_verify.py" --leading "$e/niuepay-residual" --machine "$machine" \
   --previous "$e/niuepay-valid-first-rust" --study "$e/niuepay-range-checks" \
@@ -523,9 +525,9 @@ To check the earlier witnesses independently against this new image,
 or to regenerate the fast row certificate, run
 
 ```sh
-"$py" -OB "$d/adaptive_lrat.py" --image "$run/chain/measure" --mutations \
+"$py" -OB "$d/adaptive_proof.py" --image "$run/chain/measure" --mutations \
   --replay "$machine/residual/lrat"
-"$py" -OB "$d/adaptive_core.py" --machine "$machine" --leading --mutations \
+"$py" -OB "$d/adaptive_proof.py" --machine "$machine" --leading --mutations \
   --produce "$work/core-rows" --cadical "$LEAN_BIN/cadical"
 ```
 
@@ -555,7 +557,7 @@ measurements enter any of these theorems.
 | Portion of the image | Distinct words | Check |
 | --- | ---: | --- |
 | Scalar control, arithmetic and publication | 378 | Lean reduces the four local instruction projections and checks their equations. Shared exits count once. |
-| SIMD sample, words 171 through 748 | 578 | The [extractor](adaptive_selector.py) follows the actual lanes. Lean checks each masked comparison and the 255 additions over the permutation of 256 adjacent pairs. |
+| SIMD sample, words 171 through 748 | 578 | The [extractor](adaptive_checks/src/lanes.mkt) follows the actual lanes. Lean checks each masked comparison and the 255 additions over the permutation of 256 adjacent pairs. |
 | Pointer loads, frame and return | 33 | [Frame](ResidualFrame.lean) checks the eight pointers, 544-byte frame, twenty register saves and restores, and both returns. It also checks the initial copy of X1 shared with scalar entry. |
 
 The [input proof](ResidualBytes.lean) relates the typed columns to
@@ -564,7 +566,7 @@ stay inside each backing interval and that disjoint writes preserve the
 relation. Invalid shapes need no column data. The selector can look
 ahead of a refusal. Its 257 sample bytes are in range on the large path.
 
-The [batch check](adaptive_batch.py) uses the [Makoto projections](delta_rows/README.md)
+The [batch check](adaptive_checks/src/selector_proof.mkt) uses the [Makoto projections](delta_rows/README.md)
 to deconstruct the Core of the four releases. It checks both loops, all sixteen bounds checks,
 the selector argument and the remaining count at the credit call.
 The projected row expressions include checked arithmetic and early
@@ -591,7 +593,7 @@ machine="$e/niuepay-machine"
 archive="$e/7f2d9dfc-delta-arm/validation"
 run="$e/niuepay-residual"
 work=$(mktemp -d)
-"$py" -OB "$d/residual_verify.py" --machine "$machine" --archive "$archive" \
+PYTHON="$py" sh "$d/residual_verify.sh" --machine "$machine" --archive "$archive" \
   --image "$run/chain/measure" --lean-bin "$LEAN_BIN" --output "$work/proof"
 "$py" -OB "$d/payment_verify.py" --residual --machine "$machine" \
   --study "$e/niuepay-range-checks" --previous "$e/niuepay-valid-first-rust" \
@@ -603,12 +605,24 @@ The second command verifies the release, rebuilds the locked package,
 regenerates C, relinks both timing executables, checks the measured
 caller, reruns the symbolic machine and verifies the stored evidence.
 Add `--require-faster` for a nonzero exit on any missed timing block.
+
+To replay only the batch induction or the four selector proofs, use the
+same machine and Lean paths. The [selector fixtures](adaptive_checks/README.md)
+also run locally without an archive.
+
+```sh
+PYTHON="$py" sh "$d/residual_verify.sh" --batch-only --machine "$machine" --archive "$archive" \
+  --lean-bin "$LEAN_BIN" --output "$work/batch"
+PYTHON="$py" sh "$d/residual_verify.sh" --selector-only --machine "$machine" \
+  --lean-bin "$LEAN_BIN" --mutations --output "$work/selector"
+```
+
 To regenerate the residual evidence in new directories, run
 
 ```sh
-"$py" -OB "$d/adaptive_lrat.py" --image "$run/chain/measure" --mutations \
+"$py" -OB "$d/adaptive_proof.py" --image "$run/chain/measure" --mutations \
   --produce "$work/lrat" --cadical "$LEAN_BIN/cadical"
-"$py" -OB "$d/adaptive_core.py" --machine "$machine" --residual --mutations \
+"$py" -OB "$d/adaptive_proof.py" --machine "$machine" --residual --mutations \
   --produce "$work/core-rows" --cadical "$LEAN_BIN/cadical"
 ```
 
@@ -625,7 +639,7 @@ on a malformed batch must be detected even though the final bytes match.
 
 ### Scope
 
-For `residual_verify.py` alone, Lean checks the specialized projections. Extracting the release Core
+For `residual_verify.sh` alone, Lean checks the specialized projections. Extracting the release Core
 and Mach-O words, selecting packed lanes, the modeled instruction
 semantics and the correspondence between physical state and the live
 values at cuts remain trusted. The frame and byte proofs are separate
@@ -662,16 +676,23 @@ uses recorded Z3 5.5.0 observations plus deliberate changes. Run
 `sh formal/native/reconciliation/adaptive_checks/test.sh` without a solver
 or archive. Use the command below to exercise the live translator.
 
-Run `sh formal/native/reconciliation/path_controls/test.sh` with Python 3,
+Run `sh formal/native/reconciliation/path_formulas/test.sh` to compare
+the [Makoto translator](path_formulas/README.md) with DIMACS digests
+from the independent circuit implementation. It covers the supported
+operators, an unsplit path and two compiled Core rows. The
+[standard circuit builder](../../../std/cnf_builder.spec.mkt) preserves
+the order of clause IDs used in archived LRAT proofs.
+
+Run `sh formal/native/reconciliation/path_controls/test.sh` with a C11 compiler,
 a C++17 compiler and the current Kamotsu to exercise the
-[proof file reader](path_evidence.py) without an archive or solver.
+[proof file reader](path_evidence.sh) without an archive or solver.
 [Makoto](path_controls/src/edits.mkt) generates a small contradiction,
 its expected digests and five edits to the formula or proof. The
 regression replaces the archive after a private snapshot has been made,
 checks rejection of links, a FIFO, a sparse oversized proof and extra
 entries, and exercises both Makoto and streaming C++ RUP replay.
 The same edits run against a regenerated ARM path formula under
-`adaptive_lrat.py --mutations`. Only the archive runs below check
+`adaptive_proof.py --mutations`. Only the archive runs below check
 the retained ARM paths.
 
 ```sh
@@ -706,7 +727,7 @@ Without `--tools` the reader checks identities but omits source replay
 and relinking. Without `--lean-bin` it omits caller proof replay. The
 `--delta-archive` option regenerates the independent induction in a
 temporary directory. To keep the Lean sources, logs and objects, run
-`"$py" -OB "$d/delta_verify.py" --induction --archive "$e/7f2d9dfc-delta-arm/validation"
+`PYTHON="$py" sh "$d/delta_verify.sh" --induction --archive "$e/7f2d9dfc-delta-arm/validation"
 --output "$work/induction" --lean-bin "$LEAN_BIN"`. The two timing
 archives are checked together for repeated blocks when `--repeat-archive`
 is supplied. The performance gate uses elapsed time.
@@ -730,23 +751,23 @@ proofs only, use `--replay "$machine/$variant/lrat"`.
 for variant in adaptive valid-first; do
   image="$study/faster-chain/measure"
   if test "$variant" = valid-first; then image="$candidate/first/chain/measure"; fi
-  "$py" -OB "$d/adaptive_lrat.py" --image "$image" --produce "$work/$variant" \
+  "$py" -OB "$d/adaptive_proof.py" --image "$image" --produce "$work/$variant" \
     --cadical "$LEAN_BIN/cadical" >"$work/$variant-produced.json"
-  "$py" -OB "$d/adaptive_lrat.py" --image "$image" --replay "$work/$variant" \
+  "$py" -OB "$d/adaptive_proof.py" --image "$image" --replay "$work/$variant" \
     >"$work/$variant-replayed.json"
   cmp "$work/$variant-produced.json" "$work/$variant-replayed.json"
 done
 
 # Two more refutations for the actual released Core fast rows.
-"$py" -OB "$d/adaptive_core.py" --machine "$machine" --produce "$work/rows" \
+"$py" -OB "$d/adaptive_proof.py" --machine "$machine" --produce "$work/rows" \
   --cadical "$LEAN_BIN/cadical" --mutations >"$work/core-produced.json"
-"$py" -OB "$d/adaptive_core.py" --machine "$machine" --replay "$work/rows" \
+"$py" -OB "$d/adaptive_proof.py" --machine "$machine" --replay "$work/rows" \
   --mutations >"$work/core-replayed.json"
 cmp "$work/core-produced.json" "$work/core-replayed.json"
 ```
 
 The combined driver reads these two additional proofs from
-`$machine/core-rows`. The [Core interpreter](adaptive_core.py) uses the
+`$machine/core-rows`. The [Core interpreter](adaptive_rows/README.md) uses the
 five one-addition bounds of [DeltaRow.checked](DeltaRow.lean.in). It
 checks both decisions of the mixed-row switch and all operand values.
 Each checked addition and subtraction must be safe on every path that
@@ -761,7 +782,7 @@ loops and their establishment of headroom still need separate proofs.
    and compares the lock and release files from a clean rebuild. The
    measured objects, mapped sections, bindings and direct call targets
    must agree with fresh links. Link metadata such as UUIDs can vary.
-2. [Caller checks](adaptive_caller.py) bind the 281-word timing closure
+2. [Caller checks](timed_closure/README.md) bind the 281-word timing closure
    and 77-word adapter to each callee. Lean checks the 16 ranges, calls,
    result tests, assertion destination and frames. Rewriting a canonical
    MOVZ from X to W can preserve its value. The exact image check rejects
@@ -775,7 +796,7 @@ loops and their establishment of headroom still need separate proofs.
    unpacks the SIMD lanes and checks the multiset of 256 one-bit
    differences before abstracting their sum as an arbitrary word.
 4. The ordinary solver checks 149 scalar cases. The independent
-   [LRAT path](adaptive_lrat.py) uses unsplit formulas for the 125 local
+   [LRAT path](path_formulas/README.md) uses unsplit formulas for the 125 local
    paths. It translates their bit-vector expressions to DIMACS without
    invoking Z3 simplification or solving, compares every regenerated
    formula, and checks reverse unit propagation through the empty clause.
@@ -789,8 +810,9 @@ loops and their establishment of headroom still need separate proofs.
    postcondition, and add four private functions. The comparison
    excludes proof lemmas. See the `shared_core` report.
 
-The Python instruction translation, circuit construction and mapping
-to the four Lean hypotheses are trusted. The checker assumes aligned
+The Python instruction translation and graph export, the Makoto circuit
+construction and the mapping to the four Lean hypotheses are trusted.
+The checker assumes aligned
 nonwrapping objects, initialized input slices and descriptors, disjoint
 writable output and private stack, stable columns, and the Darwin ABI.
 The selector can read ahead of a refusal. Execution stops at the
@@ -850,7 +872,8 @@ and a per-module log. A failed run may leave intermediate files.
 
 ## What the checks establish
 
-1. [Source](source.py) binds the release to its actual source and Core.
+1. [The source audit](baseline_checks/src/receipt.mkt) binds the release to
+   its actual source and Core.
    [The verifier](verify.py) replays all 844 witnesses independently,
    regenerates C and compares a clean locked rebuild including the lock,
    Ofuda, Core and evidence. The Core projection checks the executable
@@ -947,13 +970,37 @@ For the source controls alone, first verify the frozen release and then
 run `python3.12 -OB formal/native/reconciliation/verify.py --source-controls
 batch-run/package`. Makoto locates each of the 234 executable statements
 and changes 21 individual operands or declarations. The independent
-[projector](source.py) checks each modified Core. Four release edits include
+[projector](baseline_checks/src/grammar.mkt) checks each modified Core. Four release edits include
 a changed postcondition with matching Core and artifact digests. Run
 `sh formal/native/reconciliation/baseline_checks/test.sh` for modeled edit
-and rendering fixtures without an archive. The [regression](baseline_checks/test.sh)
+and rendering fixtures without an archive. With jq installed the
+[regression](baseline_checks/test.sh) also checks all 255 grammar changes
+and a modeled 844-obligation [receipt](baseline_checks/fixture.json). It
 pins the edit bytes and generated examples. The full `--mutations` run also
-invokes the independent [translator](core_row.py) and [lifter](batch_walk/src/main.mkt) and
-checks the generated examples with Lean.
+invokes the independent [translator](delta_rows/src/translate.mkt) and
+[lifter](batch_walk/src/main.mkt) and checks the generated examples with Lean.
+
+To inspect the source audit separately, use the verified package from
+the same run. The reference [syntax](baseline_checks/syntax.json) stores
+the original independent patterns for the three functions, the ABI layout,
+and the expected proof counts. The checker pins this file by digest.
+It erases proof annotations and spans, rejects duplicate executable sites
+and checks every remaining operand and write in order. The `source` command
+checks receipt records and release identities. Independent witness replay
+still requires the matching verifier.
+
+```sh
+cd formal/native/reconciliation
+pkg=/absolute/path/to/batch-run/package
+core="$pkg/target/release/niue_fee_reconciliation"
+kamotsu --package baseline_checks build
+checker=baseline_checks/target/debug/baseline_checks
+"$checker" syntax "$core" baseline_checks/syntax.json
+"$checker" syntax-controls "$core" baseline_checks/syntax.json
+"$checker" source "$pkg" baseline_checks/syntax.json \
+    sha256:36471a8398efdba82735fe3975c389848454f4c59122de44cf6441c20a34d595 \
+    sha256:bdc78ba91d5510bbc145efbe2d310919f59f361be107365c20a22fe8093545cb
+```
 
 Run `sh formal/native/reconciliation/batch_walk/test.sh` with `jq`,
 `xxd` and `shasum` to check all six register layouts. The [fixture
@@ -970,7 +1017,7 @@ source proof replay and Lean build.
 
 ## From Core to instruction bytes
 
-[Core interpretation](core_row.py) walks all 20 executable sites in
+[Core interpretation](delta_rows/src/translate.mkt) walks all 20 executable sites in
 `add_wide`, 113 in `record_one` and 101 in `record_batch`. The four generated
 expressions retain checked arithmetic and all eight indexed bounds checks.
 An outer `none` denotes a fault. An inner `none` in the wide helper denotes
@@ -1021,8 +1068,10 @@ compiler pair. Their tool and source pins are checked on disposable copies.
 
 There are 825 unchanged goals outside the helper, compared by ID, goal
 digest, class and dependencies. The helper keeps one goal, retires 18 and
-introduces 13. [CarryCore](CarryCore.lean.in) checks that the old and new
-Core machines have identical transitions. [CarryExecution](CarryExecution.lean.in)
+introduces 13. The [Makoto reader](delta_rows/README.md#carry-and-count-first-projections)
+checks the helper's typed Core and translates both wrapping additions.
+[CarryCore](CarryCore.lean.in) checks that the old and new Core machines
+have identical transitions. [CarryExecution](CarryExecution.lean.in)
 ties the new machine to the 716-byte body, including ADDS, ADCS with XZR,
 CSET and the conditional test of the resulting carry bit. The [joint
 check](Bridge.lean) compares both binaries at entry, loop heads and returns.
@@ -1085,7 +1134,7 @@ new. The helper and both callers account for every added or removed ID.
 Changed postconditions affect callers and examples. Every new obligation
 must replay even if its ID existed in the original proof.
 
-The [row translation](pay_core.py) checks the local types, executable
+The [row translation](delta_rows/src/records.mkt) checks the local types, executable
 statements, helper, arguments and instruction sites. The [execution
 proof](PayExecution.lean.in) reduces the 187 linked ARM64 words in Lean.
 The new cases cover unsigned carry branches, a conditional byte comparison,
@@ -1150,7 +1199,7 @@ and the totals for exactly the accepted rows.
    a file. [Rebuilding the Lean modules](room_verify.py) never runs
    the measured executable or loads archived proof objects.
 2. [Headroom](Headroom.lean) proves the remaining capacity decreases
-   safely. [Core projection](room_core.py) translates all 452 executable
+   safely. [Core projection](delta_rows/src/scalar.mkt) translates all 452 executable
    sites and 16 bounds checks across the six reachable functions. It
    requires the fallback expressions to match the earlier payment
    release. [Core reduction](RoomCore.lean.in) checks both loops and
@@ -1218,6 +1267,11 @@ The [Makoto mutation generator](archive_mutations/src/main.mkt) supplies
 the changed sources, Ofuda, linked instructions and manifest bytes for the
 capacity, grouped and count-first checks. Their archive readers apply each
 edit to a temporary copy and check the independent reader's refusal.
+The [source log reader](archive_mutations/src/logs.mkt) checks the
+retained runs for 38 capacity, 43 grouped, 43 count-first and 54 Delta
+mutations. For the last two it also checks the baseline, changed Core
+identities, obligation owners and error order against the diagnostic
+inventory pinned for each release.
 Set `KAMOTSU` to a current compiler or put it on PATH. Run
 `sh formal/native/reconciliation/archive_mutations/test.sh` without
 an archive to check the edits on modeled inputs, including all 299 LLVM
@@ -1261,7 +1315,7 @@ data. It does not execute any archived code.
 execution fault differently. A checked wide addition returns an option
 inside an option. An outer failure halts evaluation at the call site.
 An inner failure is a normal result and the Core switch decides when
-to examine it. The [translator](grouped_core.py) evaluates the three
+to examine it. The [translator](delta_rows/src/translate.mkt) evaluates the three
 calls before the first switch, including on paths where the first
 result overflows. The proof establishes that the pure helper never
 faults, then shows that the row returns exactly the previous record
@@ -1382,9 +1436,11 @@ guard and call, checks all ten dependency lines in order and rechecks
 the source hashes after compilation. The count-first and later audits
 also accept the wrapped dependency list emitted by Lean 4.30.
 
-The [Core projection](count_core.py) checks 450 sites across six
-bodies, including 16 bounds checks and the order of fast-path reads.
-It exercises 31 controls. [CountCore](CountCore.lean.in) relates the
+The [Core projection](delta_rows/README.md#carry-and-count-first-projections)
+checks 450 sites across six bodies, including 16 bounds checks and the
+order of fast-path reads. The [audit driver](count_verify.py) runs the
+independent grammar and interpreter on all 31 Makoto edits.
+[CountCore](CountCore.lean.in) relates the
 changed row to the grouped transition, including simultaneous errors.
 The [ARM64 decoder](CountMachine.lean.in) and LLVM listing agree on
 299 words with 69 branches. The new conditional comparison at word 97
@@ -1614,12 +1670,12 @@ objects. Fresh certificate replay and fresh Lean checking are separate.
 audit=formal/native/reconciliation
 python3.12 -OB "$audit/delta_archive.py" --archive "$v" --independent
 python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$v" --tools "$TOOLS" --output replay.json
-python3.12 -OB "$audit/delta_verify.py" --archive "$v" --lean-bin "$LEAN_BIN" --output proof
+PYTHON=python3.12 sh "$audit/delta_verify.sh" --archive "$v" --lean-bin "$LEAN_BIN" --output proof
 ```
 
 ## Deferred ARM64 execution
 
-The [linked qualification](deferred_verify.py) uses the measured
+The [linked qualification](deferred_verify.sh) uses the measured
 `7f2d9dfc-delta` release as input. It adds 17 Lean modules and 77
 dependency reports to the 14 modules above. The combined run has
 31 modules and 146 reports. Lean 4.30.0 and `leanchecker` check every
@@ -1703,13 +1759,20 @@ use `$v/validation`.
 
 ```sh
 audit=formal/native/reconciliation
-python3.12 -OB "$audit/deferred_archive.py" --archive "$v" --independent
-python3.12 -OB "$audit/deferred_archive.py" --archive "$v" --controls
-python3.12 -OB "$audit/deferred_verify.py" --archive "$v/validation" \
+PYTHON=python3.12 bash "$audit/deferred_archive.sh" --archive "$v" --independent
+PYTHON=python3.12 bash "$audit/deferred_archive.sh" --archive "$v" --controls
+PYTHON=python3.12 sh "$audit/deferred_verify.sh" --archive "$v/validation" \
   --lean-bin "$LEAN_BIN" --output fresh-proof
 python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$v/validation" \
   --tools "$TOOLS" --output fresh-replay.json
 ```
+
+The [offline reader](deferred_archive.sh) checks the pinned inventory,
+regenerates the typed and machine reports and compares every retained
+report byte. Its [Makoto checks](deferred_checks/src/offline.mkt) also
+check every inherited caller module and compare the benchmark gates
+with the independent integer-clock reader. The benchmark and earlier
+Delta replay use the Python interpreter selected by `PYTHON`.
 
 The [execution controls](DeferredControls.lean) check five baseline
 outcomes and ten instruction edits. Seven edits change an outcome and
@@ -1722,7 +1785,7 @@ relabeled timing block. These groups overlap.
 
 The December 15 qualification uses the exact 1,124-byte Rust timing
 closure, 308-byte Rust adapter and 1,416-byte Makoto batch in the
-opt-in deferred image. The [generator](caller_verify.py) binds all
+opt-in deferred image. The [generator](deferred_verify.sh) binds all
 three to the measured Mach-O, checks the linked destinations and
 regenerates the Lean inputs. A fresh run checks 61 modules and 247
 dependency reports, including the previous 31 modules and 146 reports.
@@ -1801,6 +1864,12 @@ checks the strict gates independently of the benchmark statistics.
 Its `--trials` mode preserves seed and mix order even for interleaved
 rows. It compares 120-pair blocks using the four integer clocks alone.
 The campaign reader retains the set of earlier blocks across files.
+The [timing reader](deferred_timing.sh) also reconstructs the original
+benchmark gate by rounding each observed quotient before averaging
+the two central values. The [study checks](caller_consistency/src/studies.mkt)
+compare that median, the count of delayed pairs and the elapsed gate
+with the benchmark's replay. They match repeated holdouts by seed and
+include empty directories when checking a declared campaign prefix.
 
 Run `sh formal/native/reconciliation/caller_checks/test.sh` and
 `sh formal/native/reconciliation/caller_consistency/test.sh` with this
@@ -1809,7 +1878,7 @@ The standalone tests use modeled inputs. They do not establish the
 identity of a measured closure. The archive controls below exercise
 17 proof and time-series changes and nine campaign inventory checks.
 To test only one timing prefix, use
-`python3.12 -OB "$audit/caller_prefix.py" --previous "$v/arm" --campaign "$v/chains" --scope chains --controls`
+`PYTHON=python3.12 bash "$audit/deferred_timing.sh" --previous "$v/arm" --campaign "$v/chains" --scope chains --controls`
 for the full third study or supply the corresponding earlier prefix.
 
 Set `v` to the extracted `7f2d9dfc-delta-caller` directory. Use a
@@ -1822,11 +1891,11 @@ separate and requires matching frozen tools.
 
 ```sh
 audit=formal/native/reconciliation
-python3.12 -OB "$audit/caller_archive.py" --archive "$v"
-python3.12 -OB "$audit/caller_archive.py" --archive "$v" --controls
-python3.12 -OB "$audit/caller_verify.py" --archive "$v/arm" \
+PYTHON=python3.12 bash "$audit/deferred_archive.sh" --caller --archive "$v"
+PYTHON=python3.12 bash "$audit/deferred_archive.sh" --caller --archive "$v" --controls
+PYTHON=python3.12 sh "$audit/deferred_verify.sh" --caller --archive "$v/arm" \
   --lean-bin "$LEAN_BIN" --output fresh-caller
-python3.12 -OB "$audit/caller_archive.py" --archive "$v" --rebuilt fresh-caller
+PYTHON=python3.12 bash "$audit/deferred_archive.sh" --caller --archive "$v" --rebuilt fresh-caller
 python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$v/arm/validation" \
   --tools "$TOOLS" --output fresh-replay.json
 ```
@@ -1837,7 +1906,7 @@ ends after both chain controls. It contains no additional seed trials.
 
 ## Deferred stack bytes
 
-The [stack qualification](stack_verify.py) extends the [caller proof](#deferred-caller-and-first-refusal)
+The [stack qualification](stack_verify.sh) extends the [caller proof](#deferred-caller-and-first-refusal)
 on the same measured image. Its [entry point](SpillImage.lean) has the
 same success and first-refusal conclusions. It now runs the private
 144-byte batch frame, 160-byte adapter, 176-byte closure and the
@@ -1914,6 +1983,16 @@ from [the site list](SpillStep.lean) with NOPs at other positions and
 modeled timing inputs. The archive commands below also bind the measured
 body and the LLVM operands to their published digests.
 
+The [archive reader](stack_checks/src/archive.mkt) compares the parsed
+`SHA256SUMS` with its own file inventory before checking the evidence
+fingerprint. The [clock reader](caller_consistency/src/main.mkt) checks
+the raw CSV schedules, derives the holdout seeds and evaluates the
+integer gates across 39 streams. The independent benchmark supplies the
+position-adjusted intervals and checks the full campaign's images and
+transcripts through [the timing host](../../../crates/makoto-cgen/benchmarks/reconciliation/delta_runs.py).
+Run `sh formal/native/reconciliation/caller_consistency/test.sh` for the
+three-study reference and four-study overlap and inventory checks.
+
 Set `v` to the extracted `7f2d9dfc-delta-stack` directory. Use a trusted
 checkout. The offline reader checks all four [timing studies](../../../crates/makoto-cgen/benchmarks/reconciliation/delta.md#fourth-measurement)
 and the archived proofs as data. The fresh build uses Lean 4.30.0,
@@ -1924,25 +2003,25 @@ path. The comparison covers all 239 proof files including the earlier
 
 ```sh
 audit=formal/native/reconciliation
-python3.12 -OB "$audit/stack_archive.py" --archive "$v" --independent
-python3.12 -OB "$audit/stack_archive.py" --archive "$v" --controls
-python3.12 -OB "$audit/stack_verify.py" --archive "$v/caller" \
+PYTHON=python3.12 bash "$audit/stack_archive.sh" --archive "$v" --independent
+PYTHON=python3.12 bash "$audit/stack_archive.sh" --archive "$v" --controls
+PYTHON=python3.12 bash "$audit/stack_verify.sh" --archive "$v/caller" \
   --lean-bin "$LEAN_BIN" --output fresh-stack --jobs 4
-python3.12 -OB "$audit/stack_archive.py" --archive "$v" --rebuilt fresh-stack
+PYTHON=python3.12 bash "$audit/stack_archive.sh" --archive "$v" --rebuilt fresh-stack
 python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$v/caller/arm/validation" \
   --tools "$TOOLS" --output fresh-replay.json
 ```
 
 The archive controls use disposable copies for 24 operand and proof
 checks and 14 timing checks. To run only the timing controls use
-`python3.12 -OB "$audit/stack_timing.py" --previous "$v/caller" --campaign "$v/full" --controls`.
+`PYTHON=python3.12 bash "$audit/stack_timing.sh" --previous "$v/caller" --campaign "$v/full" --controls`.
 Only the last command in the block requires the frozen Makoto tool pair.
 It checks the native source release and locked rebuild separately. Omit
 `--independent` to use the existing 21 million rows' expected sums.
 
 ## Receipt array to closure
 
-The [driver qualification](projection_verify.py) moves the entry point of
+The [driver qualification](projection_verify.sh) moves the entry point of
 the deferred [stack proof](#deferred-stack-bytes) back to a receipt
 array. It uses the same measured Apple ARM64 executable and the same
 million-row workload. The executable [driver model](CaptureDriver.lean)
@@ -2109,7 +2188,7 @@ python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v"
 python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --controls
 bash "$audit/capture_probe.sh" --run "$run" --report "$v/probe.json" --independent --controls
 bash "$audit/capture_probe.sh" --run "$run" --output new-probe.json
-python3.12 -OB "$audit/projection_verify.py" --stage capture --archive "$v/stack" \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage capture --archive "$v/stack" \
   --lean-bin "$LEAN_BIN" --output fresh-capture --jobs 4
 python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --rebuilt fresh-capture --observed new-probe.json
 bash "$audit/lifetime_controls.sh" --stage capture --archive "$v" --rebuilt fresh-capture --lean-bin "$LEAN_BIN"
@@ -2204,7 +2283,7 @@ bash "$audit/capture_code.sh" --run "$run" --controls
 bash "$audit/seed_image.sh" --run "$run" --controls
 bash "$audit/seed_probe.sh" --run "$run" --report "$v/probe.json" --independent --controls
 bash "$audit/seed_probe.sh" --run "$run" --output new-seed.json
-python3.12 -OB "$audit/projection_verify.py" --stage seed --archive "$v/capture" \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage seed --archive "$v/capture" \
   --lean-bin "$LEAN_BIN" --output fresh-seed --jobs 4
 python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v" --rebuilt fresh-seed --observed new-seed.json
 bash "$audit/lifetime_controls.sh" --stage seed --archive "$v" --rebuilt fresh-seed --lean-bin "$LEAN_BIN"
@@ -2316,7 +2395,7 @@ python3.12 -OB "$audit/lifetime_archive.py" --stage projection --archive "$v"
 python3.12 -OB "$bench/projection_stats_test.py"
 python3.12 -OB "$bench/projection_cases.py" --run "$run" --study "$v/study"
 python3.12 -OB "$bench/projection.py" --run "$run" --observe fresh-observation.json
-python3.12 -OB "$audit/projection_verify.py" --archive "$v/seeded" \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --archive "$v/seeded" \
   --lean-bin "$LEAN_BIN" --output fresh-projection --jobs 4
 bash "$audit/lifetime_controls.sh" --stage projection --archive "$v" \
   --rebuilt fresh-projection --lean-bin "$LEAN_BIN"
@@ -2447,7 +2526,7 @@ bash "$audit/boundary_image.sh" --image "$v/observed/project" --controls
 python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v"
 python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
-python3.12 -OB "$audit/projection_verify.py" --stage boundary --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage boundary --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage boundary --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
@@ -2618,7 +2697,7 @@ bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_image.sh" --image fresh-observed/project --controls
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-replay.json --controls
-python3.12 -OB "$audit/projection_verify.py" --stage refill --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage refill --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage refill --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
@@ -2790,7 +2869,7 @@ bash "$audit/refill_probe.sh" --image fresh-observed/project \
 bash "$audit/push_image.sh" --image fresh-observed/project --controls
 bash "$audit/push_probe.sh" --image fresh-observed/project \
   --output fresh-push.json --refill fresh-generator.json --controls
-python3.12 -OB "$audit/projection_verify.py" --stage push --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage push --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage push --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
@@ -2979,7 +3058,7 @@ bash "$audit/push_probe.sh" --image fresh-observed/project \
   --output fresh-push.json --refill fresh-generator.json --controls
 bash "$audit/bridge_image.sh" --image fresh-observed/project --controls
 bash "$audit/bridge_probe.sh" --run "$base/delta-run" --output fresh-bridge.json --controls
-python3.12 -OB "$audit/projection_verify.py" --stage bridge --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage bridge --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage bridge --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
@@ -3151,7 +3230,7 @@ bash "$audit/bridge_image.sh" --image fresh-observed/project --controls
 bash "$audit/bridge_probe.sh" --run "$base/delta-run" --output fresh-bridge.json --controls
 bash "$audit/lifetime_image.sh" --image fresh-observed/project --controls
 bash "$audit/lifetime_probe.sh" --run "$base/delta-run" --output fresh-drops.json --controls
-python3.12 -OB "$audit/projection_verify.py" --stage lifetime --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage lifetime --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3

@@ -6,8 +6,7 @@ import json
 
 import effect_graph as graph
 import operand_proofs as proof
-import execution_dimensions as dims
-from execution_dimensions import abi, check, read
+from operand_proofs import abi, check, read
 
 REPORT = "6705454ae2f4665eb483e510ddca46a32682d2f78fec52513e5dbc54323262b8"
 IMPORTS = "import EffectRangeRows\nopen NiuePay.EffectRanges"
@@ -55,7 +54,7 @@ def conversions(argv):
     group.add_argument("--archive",type=Path)
     group.add_argument("--out",type=Path)
     a = p.parse_args(argv)
-    _,rows = dims.pinned(a.ranges,REPORT)
+    _,rows = proof.pinned(a.ranges,REPORT)
     library = runtime.library(a.packet)
     runtime.shift_runtime("patch",library["sail.c"])
     patterns = rows["patterns.json"]
@@ -123,9 +122,9 @@ def collect(sigs,targets,c,names,writes,labels,sites):
 
 def main():
     a = proof.options(__doc__,["packet","arm","inner","values","runtime"])
-    _,r = dims.pinned(a.runtime,graph.RUNTIME_REPORT)
-    _,v = dims.pinned(a.values,graph.VALUE_REPORT)
-    _,join = dims.pinned(a.inner/"join",proof.JOIN_REPORT)
+    _,r = proof.pinned(a.runtime,graph.RUNTIME_REPORT)
+    _,v = proof.pinned(a.values,graph.VALUE_REPORT)
+    _,join = proof.pinned(a.inner/"join",proof.JOIN_REPORT)
     targets = json.loads(v["targets.json"])
     sigs,labels,texts,bodies = graph.inputs(a)
     check(inventory(a.packet,bodies,targets)==16850,

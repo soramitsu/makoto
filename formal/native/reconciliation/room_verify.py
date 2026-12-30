@@ -12,13 +12,10 @@ import shutil
 import tempfile
 
 if __package__:
-    from . import (carry_run, pay_verify, room_core,
-                   source, verify)
+    from . import carry_run, pay_verify, verify
 else:
     import carry_run
     import pay_verify
-    import room_core
-    import source
     import verify
 
 import mixes
@@ -30,15 +27,15 @@ def generate(base, carry, payment, root, out, objdump=None):
     names, audit = pay_verify.generate(base, carry, payment, out)
     image = root / "measure"
     raw = mixes.check_inputs(root, mixes.room_fixture(root))
-    core, record = room_core.generate(root / "package", payment / "package", True)
-    source.expect("projected Core", record["core"], carry_run.RELEASES["room"]["core"])
-    source.expect("executable sites", sum(record["sites"].values()), 452)
-    source.expect("bounds checks", record["bounds_checks"], 16)
+    core, record = verify.related_core("room", root / "package", payment / "package")
+    verify.expect("projected Core", record["core"], carry_run.RELEASES["room"]["core"])
+    verify.expect("executable sites", sum(record["sites"].values()), 452)
+    verify.expect("bounds checks", record["bounds_checks"], 16)
     entry = verify.arm.entry("room", image, out, objdump)
     loop, paths = verify.arm.generated("room", raw, "RoomIteration.lean.in")
-    source.expect("loop bytes", paths["sha256"], entry["body_sha256"])
-    source.expect("full loop coverage", paths["sites"], 214)
-    source.expect("linked function", entry["instructions"], 290)
+    verify.expect("loop bytes", paths["sha256"], entry["body_sha256"])
+    verify.expect("full loop coverage", paths["sites"], 214)
+    verify.expect("linked function", entry["instructions"], 290)
     report = {"manifest_sha256": mixes.digest(root / "manifest.json"),
               "core": record, "entry": entry, "iteration": paths}
     verify.check_driver(root, report, out)
@@ -70,7 +67,7 @@ def main():
         names, report = prepare(*inputs, out, work, args.objdump)
     report["modules"] = verify.prove_modules(names, out, args.lean_bin.absolute())
     for name, digest in report["source"].items():
-        source.expect("generated file " + name, mixes.digest(out / name), digest)
+        verify.expect("generated file " + name, mixes.digest(out / name), digest)
     (out / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     print("Checked", len(names), "modules from source and", report["capacity"]["entry"]["instructions"],
           "ARM64 words.", out / "report.json")

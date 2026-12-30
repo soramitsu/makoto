@@ -1,0 +1,229 @@
+use std::byte_fields::Span;
+use std::byte_fields::split_ranges;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::join;
+use std::bytes::starts_with;
+use std::json::count;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::string;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::permutation::lexicographic;
+use std::source_text::replace_span;
+
+struct Call {
+    xs: Vec<usize>,
+    ys: Vec<usize>,
+    tags: Vec<usize>,
+}
+
+fn site(code: &[u8], index: usize) -> Option<Span> uses alloc {
+    if index >= code.len() { return None; }
+    let mut cursor = 0usize;
+    for i in 0usize..index+1 {
+        let hit = std::byte_pattern::search(&code,b"z@w@ = zexecute_@w@(",cursor)?;
+        if hit.start >= hit.end || hit.end >= code.len() { return None; }
+        let end = find(&code,b";",hit.end);
+        if end <= hit.end || end >= code.len() || code[end-1] != 41 ||
+            find(&code,b"\n",hit.end) < end { return None; }
+        if i == index { return Some(Span {start:hit.end,end:end-1,next:end+1}); }
+        cursor = end+1;
+    }
+    None
+}
+
+fn verify_arguments(d: &[u8], code: &[u8], range: &Span, ys: &[usize]) -> Option<()> uses alloc {
+    if range.start >= range.end || range.end > code.len() { return None; }
+    let parts = split_ranges(&code[range.start..range.end],b", ")?;
+    if parts.len() != ys.len() { return None; }
+    for i in 0usize..parts.len() {
+        if i >= parts.len() || i >= ys.len() { return None; }
+        let value = string(&d,ys[i])?;
+        let a = parts[i].start;
+        let b = parts[i].end;
+        if a >= b || b > range.end-range.start || !equal(&code[range.start+a..range.start+b],&value) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn group(d: &[u8], types: &[usize], c: &Call, at: usize) -> Option<Vec<usize>> uses alloc {
+    if at >= types.len() { return None; }
+    let mut indices: Vec<usize> = vec_new();
+    for i in 0usize..types.len() {
+        if i >= types.len() || i >= c.tags.len() { return None; }
+        if same(&d,types[at],types[i]) {
+            let tag = string(&d,c.tags[i])?;
+            if equal(&tag,b"anonymous") {
+                let ok = vec_try_reserve(&mut indices,1);
+                if !ok { return None; }
+                vec_push(&mut indices,i);
+            }
+        }
+    }
+    Some(indices)
+}
+
+fn pair(out: &mut Writer, d: &[u8], xs: &[usize], ys: &[usize], slots: &[usize]) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..slots.len() {
+        if i >= slots.len() { return None; }
+        let pos = slots[i];
+        if pos >= xs.len() || pos >= ys.len() { return None; }
+        for j in 0usize..i {
+            if j >= slots.len() || slots[j] >= xs.len() || slots[j] >= ys.len() ||
+               same(&d,xs[pos],xs[slots[j]]) || same(&d,ys[pos],ys[slots[j]]) { return None; }
+        }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&d,xs[pos])?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,ys[pos])?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Replace only the argument list. Read the new site again and require
+// that each argument matches the planned image at its original position.
+fn change(out: &mut Writer, d: &[u8], code: &[u8], range: &Span, index: usize,
+          c: &Call, slots: &[usize], order: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut ys: Vec<usize> = vec_new();
+    let mut args: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..c.ys.len() {
+        if i >= c.ys.len() { return None; }
+        let mut from = i;
+        for j in 0usize..slots.len() {
+            if j >= slots.len() || j >= order.len() || order[j] >= slots.len() { return None; }
+            if slots[j] == i { from = slots[order[j]]; }
+        }
+        let arg_room = vec_try_reserve(&mut args,1);
+        let y_room = vec_try_reserve(&mut ys,1);
+        if from >= c.ys.len() || !arg_room || !y_room {
+            return None;
+        }
+        let value = string(&d,c.ys[from])?;
+        vec_push(&mut ys,c.ys[from]);
+        vec_push(&mut args,value);
+    }
+    let replacement = join(&args,b", ")?;
+    let edited = replace_span(&code,range.start,range.end,&replacement)?;
+    let actual = site(&edited,index)?;
+    if actual.start != range.start || actual.start > edited.len() || range.start > code.len() ||
+       !equal(&edited[0..actual.start],&code[0..range.start]) || equal(&edited,&code) { return None; }
+    verify_arguments(&d,&edited,&actual,&ys)?;
+    pair(&mut out,&d,&c.xs,&ys,&slots)?;
+    Some(edited)
+}
+
+fn emit(out: &mut Writer, d: &[u8], code: &[u8], c: &Call, n: usize,
+        slots: &[usize], boundary: bool) -> Option<()> uses alloc {
+    let range = site(&code,n)?;
+    verify_arguments(&d,&code,&range,&c.ys)?;
+    let total = alternatives(slots.len())?;
+    if total < 1 { return None; }
+    put(&mut out,b"[");
+    number(&mut out,n as u64);
+    put(&mut out,b",");
+    pair(&mut out,&d,&c.xs,&c.ys,&slots)?;
+    put(&mut out,b",[");
+    let mut special = copy(b"null")?;
+    for i in 1u64..total+1 {
+        if i > 1 { put(&mut out,b","); }
+        let order = lexicographic(slots.len(),i)?;
+        let edited = change(&mut out,&d,&code,&range,n,&c,&slots,&order)?;
+        if boundary {
+            if slots.len() != 2 || slots[0] != 2 || slots[1] != 6 || c.xs.len() <= 6 { return None; }
+            let first = string(&d,c.xs[2])?;
+            let last = string(&d,c.xs[6])?;
+            if !equal(&first,b"m") || !equal(&last,b"shift_n") { return None; }
+            special = std::json_string::encode(&edited)?;
+        }
+    }
+    put(&mut out,b"],");
+    put(&mut out,&special);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn decoder(out: &mut Writer, d: &[u8], root: usize) -> Option<()> uses alloc {
+    if count(&d,root)? != 4 { return None; }
+    let key = string(&d,item(&d,root,0))?;
+    let code = string(&d,item(&d,root,1))?;
+    let calls = array_offsets(&d,item(&d,root,2))?;
+    let types = array_offsets(&d,item(&d,root,3))?;
+    let special = equal(&key,b"zdecode_aarch32_instrs_LDRBT_A1enc_A_txt");
+    if !starts_with(&key,b"zdecode_") || calls.len() == 0 { return None; }
+    let mut first = true;
+    put(&mut out,b"[");
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let call = calls[i];
+        if count(&d,call)? != 3 { return None; }
+        let xs = array_offsets(&d,item(&d,call,0))?;
+        let ys = array_offsets(&d,item(&d,call,1))?;
+        let tags = array_offsets(&d,item(&d,call,2))?;
+        if xs.len() != types.len() { return None; }
+        if xs.len() == 0 {
+            if ys.len() != 1 { return None; }
+            let value = string(&d,ys[0])?;
+            if !equal(&value,b"UNIT") { return None; }
+            continue;
+        }
+        if ys.len() != xs.len() || tags.len() != xs.len() { return None; }
+        let c = Call {xs:xs,ys:ys,tags:tags};
+        for j in 0usize..types.len() {
+            if j >= c.tags.len() { return None; }
+            let tag = string(&d,c.tags[j])?;
+            if !equal(&tag,b"anonymous") { continue; }
+            let slots = group(&d,&types,&c,j)?;
+            if slots.len() > 1 && slots[0] == j {
+                if !first { put(&mut out,b","); }
+                first = false;
+                emit(&mut out,&d,&code,&c,i,&slots,special)?;
+            }
+        }
+    }
+    if special && first { return None; }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn alternatives(n: usize) -> Option<u64> {
+    if n < 2 || n > 6 { return None; }
+    let mut total = 1u64;
+    for j in 0usize..6 {
+        if j >= n { break; }
+        if total > 120 { return None; }
+        total = total * ((j as u64)+1);
+    }
+    if total < 2 || total > 720 { return None; }
+    Some(total-1)
+}
+
+pub fn plan(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let roots = array_offsets(&d,0)?;
+    if roots.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..roots.len() {
+        if i >= roots.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        decoder(&mut out,&d,roots[i])?;
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

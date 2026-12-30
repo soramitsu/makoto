@@ -17,10 +17,10 @@ def enabled():
 
 def native(mode, *inputs):
     if __package__:
-        from . import trajectory
+        from .decode_bodies import run_checker
     else:
-        import trajectory
-    return trajectory.run_checker("reconciliation/reader_checks", [mode], inputs)
+        from decode_bodies import run_checker
+    return run_checker("reconciliation/reader_checks", [mode], inputs)
 
 
 @lru_cache(maxsize=1)

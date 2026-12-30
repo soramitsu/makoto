@@ -47,8 +47,8 @@ Exit 1 means rejection of the input, identity or translation, 2 means usage
 error and 3 means proof failure.
 
 The supplied pins refer to the exact toolchain source trees. The compiler
-archive contains 9,253 claims in 134,100,569 bytes. The package driver
-archive contains 10,839 claims in 148,747,701 bytes. The ordered ID and
+archive contains 9,532 claims in 135,922,960 bytes. The package driver
+archive contains 11,138 claims in 151,031,775 bytes. The ordered ID and
 rules-2 goal digest for every claim was compared against the matching native
 release. Changing source versions requires independent qualification and a
 different trusted pin.

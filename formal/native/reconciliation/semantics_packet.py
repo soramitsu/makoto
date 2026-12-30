@@ -8,7 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 import dispatch_archive as dispatch
-from operand_proofs import JOIN_REPORT, check, digest, read
+from operand_proofs import COUNT_REPORT, JOIN_REPORT, check, digest, read
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -102,9 +102,7 @@ def sources(stage, root, parent, previous):
 
 def effect_inventory(root, inner, arm):
     import effect_a32, effect_graph, effect_mops, effect_search, effect_vector
-    import inner_effects
-    import execution_dimensions as dims
-    from execution_dimensions import abi
+    from operand_proofs import abi, pinned
 
     # The checker takes original packet bytes. Only the signed parent
     # identities, file paths and order of the family inputs live here.
@@ -115,14 +113,14 @@ def effect_inventory(root, inner, arm):
         (root/"graph", effect_graph.REPORT, "targets", "graphs"),
         (root/"values", effect_graph.VALUE_REPORT, "targets", "indices"),
         (root/"a32", effect_a32.REPORT, "targets", "calls"),
-        (inner/"effects", inner_effects.REPORT, "targets", "calls"),
+        (inner/"effects", COUNT_REPORT, "targets", "calls"),
         (root/"mops", effect_mops.REPORT, "targets", "sites"),
         (root/"predicate", effect_vector.STAGES["predicate"]["report"], "targets", "calls"),
         (root/"remaining", effect_vector.STAGES["remaining"]["report"], "targets", "calls"),
         (root/"search", effect_search.REPORT, "targets", "labels"),
         (root/"vector", effect_vector.REPORT, "targets", "calls"),
     ]:
-        _, data = dims.pinned(directory, pin)
+        _, data = pinned(directory, pin)
         inputs.extend((data[first+".json"], data[second+".json"]))
     output = run_checker("reconciliation/effect_index", [], inputs)
     totals, rows = output.split(b"\n\n", 1)
@@ -185,6 +183,7 @@ def checks(stage, paths, jobs):
                     "raw_semantics.sh", "raw_data.sh", "open_core.sh", "counter_matrices.sh",
                     "counter.sh", "counter_goals.sh", "unified.sh", "aggregate.sh", "combined.sh",
                 }
+                launcher = launcher or path == HERE / "integrated_runner.sh"
                 check(local or launcher, "expected a local audit")
                 dispatch.run(path, *args)
 

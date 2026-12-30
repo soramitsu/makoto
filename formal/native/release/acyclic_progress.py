@@ -90,6 +90,17 @@ def compile_module(folder, name, source, path):
     return sha(f.read_bytes())
 
 
+def sat_module(folder, name, source, imports):
+    """Run the native frame replay on a module supplied by a remaining interpreter client."""
+    from core_binding import _tools
+
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / (name + ".lean")).write_text(source)
+    search = os.pathsep.join(map(str, imports))
+    cmd = ["bash", HERE / "header_writer.sh", "--sat", folder, name, search]
+    return json.loads(subprocess.check_output(cmd, env=_tools("release/frame_checks", "rup_check")))
+
+
 def get_report(dir_, filename, checksum):
     obj = json.loads((dir_/filename).read_bytes())
     require(obj['image_sha256'] == checksum, f'{filename} checked a different linked candidate')
@@ -172,7 +183,7 @@ def writers(image, core, out, *, bulk, utf8, vector, scalar, control, acyclic, n
 
 def leaf_domains(image, core, out, *, readers, prefix, utf8, vector, scalar, bounds):
     """Bind the independent scalar lifting to the linked reader argument proofs."""
-    from release.link_slot_memory import scalar_obligation
+    from core_verify import scalar_trace
 
     out, readers, prefix, utf8, vector, scalar, bounds = (
         Path(p).resolve() for p in (out, readers, prefix, utf8, vector, scalar, bounds)
@@ -192,7 +203,9 @@ def leaf_domains(image, core, out, *, readers, prefix, utf8, vector, scalar, bou
         functions.append((fid, pc, len(data), name, typed))
         code.extend(data)
     require(utf["name"] == UTF and utf["start"] == entries[UTF][1], "different UTF validator")
-    text, info = scalar_obligation(image, core, *entries[PREFIX])
+    trace = scalar_trace(image, core, *entries[PREFIX])
+    trace.update(bound=None, witness=None, callees=None)
+    text, info = json.loads(run_checker("release/slot_claims", ["--finish"], [encoded(trace), entries[PREFIX][2]]))
     require((prefix / "ScalarProgress.lean").read_bytes() == text.encode(), "different scalar proof")
     observed = dict(linked_environment(image),
                     functions=functions, sites=loans["sites"], excluded_fixture_sites=loans["excluded_fixture_sites"],
@@ -284,17 +297,23 @@ def run(image, core, out, control, readers, fixtures, domains, libraries):
     return report
 
 
+def scalar_progress(imagefile, corefile, output, replay):
+    command = ["sh", HERE / "scalar_progress.sh", imagefile, corefile, output]
+    if replay is not None:
+        command.extend(["--replay", replay])
+    subprocess.run(command, check=True)
+    return json.loads((output / "scalar-progress.json").read_bytes())
+
+
 def progress_workers():
     """Only the existing proof workers in the local schedule can be selected."""
     from functools import partial
-    from core_binding import literal_replay, header_replay, crc_progress, prefix_progress, linked_range, frame_progress, failure_flow
+    from core_binding import array_progress, copy_progress, literal_replay, header_replay, crc_progress, prefix_progress, linked_range, frame_progress, failure_flow, sha_loans, sha_ranks
     from native_suite import field_proof, return_stage
     from utf8 import release_proof as utf8_release
     from macho import check_sha_tests
-    from release import (acyclic_progress,
-                         guard_package, link_slot_memory,
-                         sha_stream_bounds)
-    from release.normal_effects import check_containers
+    from release import acyclic_progress
+    from core_binding import check_containers
     from release.composition import check_closed_calls, literal_fixtures, text_progress
 
     return {
@@ -309,26 +328,18 @@ def progress_workers():
         "failure_flow": failure_flow,
         "field_proof": field_proof,
         "frame_progress": frame_progress,
-        "guard_package.run": guard_package.run,
         "linked_range": linked_range,
-        "link_slot_memory.array_progress": link_slot_memory.array_progress,
-        "link_slot_memory.assign_progress": link_slot_memory.assign_progress,
-        "link_slot_memory.copy_progress": link_slot_memory.copy_progress,
-        "link_slot_memory.scalar_progress": link_slot_memory.scalar_progress,
+        "array_progress": array_progress,
+        "copy_progress": copy_progress,
+        "scalar_progress": scalar_progress,
         "link_slot_memory_header.progress": partial(header_replay, "progress"),
         "link_slot_memory_header.streaming": partial(header_replay, "streaming"),
         "literal_fixture_progress.run": literal_fixtures,
         "literal_format_progress.generate": partial(literal_replay, "format"),
         "literal_format_progress.parse": partial(literal_replay, "parse"),
         "return_stage": return_stage,
-        "sha_stream_bounds.closed": sha_stream_bounds.closed,
-        "sha_stream_bounds.digest": sha_stream_bounds.digest,
-        "sha_stream_bounds.entries": sha_stream_bounds.entries,
-        "sha_stream_bounds.finalize": sha_stream_bounds.finalize,
-        "sha_stream_bounds.finalizer_domains": sha_stream_bounds.finalizer_domains,
-        "sha_stream_bounds.fixtures": sha_stream_bounds.fixtures,
-        "sha_stream_bounds.run": sha_stream_bounds.run,
-        "sha_stream_bounds.wide": sha_stream_bounds.wide,
+        "sha_loans": sha_loans,
+        "sha_ranks": sha_ranks,
         "check_sha_tests": check_sha_tests,
         "text_fixture_progress.run": text_progress,
         "utf8_release": utf8_release,
@@ -343,8 +354,8 @@ def progress_observations(work, stage, scalar_replay=None):
     imagefile, corefile = work / 'image', work / 'core'
     image, core = Image(imagefile), json.loads(corefile.read_bytes())
     if scalar_replay is not None:
-        from release.link_slot_memory import scalar_entries
-        for key, *_ in scalar_entries(image, core):
+        catalog = json.loads(run_checker("release/slot_claims", ["--catalog"], []))
+        for key in catalog["leaves"]:
             require((scalar_replay / key.replace('::', '-') / 'ScalarProgress.lean').is_file(),
                     'missing scalar proof directory for ' + key)
     checked, observations = {}, {}

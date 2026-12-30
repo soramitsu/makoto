@@ -2,7 +2,7 @@
 
 Run `sh formal/native/reconciliation/grouped_reports/test.sh` with Kamotsu
 from this checkout. The [native reader](src/main.mkt) consumes compact
-JSON with sorted keys. The [host](../vector_verify.py) supplies fresh
+JSON with sorted keys. The [grouped driver](../vector_verify.sh) supplies fresh
 observations for each qualification.
 
 * The Lean projection preserves the original four bytes and word

@@ -10,9 +10,7 @@ import re
 import subprocess
 
 import runtime_repair as repair
-import semantics_choices as choices
-from execution_dimensions import check, read
-from operand_proofs import digest
+from operand_proofs import check, read, digest
 
 HERE = Path(__file__).resolve().parent
 MODULES = ("RuntimeMixedModel","RuntimeMixedProof","RuntimeMixedGuards","RuntimeMixedMore")
@@ -286,7 +284,7 @@ def native(root,gmp,obj,candidate,original,harness):
         wrong[k] = {n:len(v) for n,v in bad.items()}
     probe = read(HERE/"runtime_mixed_probe.c",1<<20).decode().replace(
         "MIXED_HELPERS(X) HELPERS","MIXED_HELPERS(X) "+" ".join(f"X({k})" for k in HELPERS))
-    head = harness.split(choices.MAIN.split(b"REGS")[0])[0]
+    head = repair.choice_header(harness)
     program = head+probe.replace("REGS",", ".join(f"&zR{r}" for r in range(31))).encode()
     exe = repair.link(root/"mixed-probe",gmp,program,obj,
                       candidate|{"sail.c":instrument(candidate["sail.c"],probe)})

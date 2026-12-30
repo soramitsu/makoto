@@ -1,0 +1,933 @@
+// Check the original Sail patterns and resolved C statements separately.
+// A rule retains both its key mask and the exact first-match reply.
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::equal;
+use std::bytes::occurrences;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_pattern::search;
+use std::byte_pattern::all;
+use std::json_pool::Table;
+use std::json_pool::get;
+use std::json_pool::length;
+use std::json::item;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_string::encode;
+use std::source_text::replace_unique;
+use std::template::render_two;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+
+const NO: u8 = 0;
+const YES: u8 = 1;
+const EL0: u8 = 2;
+const EL1: u8 = 3;
+const EL2: u8 = 4;
+const EL3: u8 = 5;
+const IMPLEMENTATION: u8 = 6;
+const KEY: u8 = 7;
+const SLICE: u8 = 8;
+const TEST: u8 = 9;
+const LEVEL: u8 = 10;
+const HOST: u8 = 11;
+const EL1_TEST: u8 = 12;
+const EL2_TEST: u8 = 13;
+const IS_HOST: u8 = 14;
+const NOT_HOST: u8 = 15;
+const HOST_AT_EL2: u8 = 16;
+const EXT: u8 = 17;
+const A32: u8 = 18;
+const NOT_A32: u8 = 19;
+const PREREQUISITE: u8 = 20;
+const GUARDED: u8 = 21;
+const BTYPE: u8 = 22;
+const NONZERO: u8 = 23;
+const GUARDED_BRANCH: u8 = 24;
+const COMPATIBLE: u8 = 25;
+const INCOMPATIBLE: u8 = 26;
+const MISMATCH: u8 = 27;
+const HALTED: u8 = 28;
+const RUNNING: u8 = 29;
+const TRAP: u8 = 30;
+const BR: u8 = 31;
+const BTI: u8 = 32;
+const PRESERVE: u8 = 33;
+const CLEAR: u8 = 34;
+const UNDEFINED: u8 = 35;
+
+#[derive(Copy)]
+struct Term {
+    kind: u8,
+    mask: u64,
+    value: u64,
+}
+
+fn term(kind: u8) -> Term {
+    Term { kind:kind, mask:0, value:0 }
+}
+
+fn reply(value: &[u8]) -> Option<u8> {
+    if equal(&value,b"false") { return Some(NO); }
+    if equal(&value,b"true") { return Some(YES); }
+    if equal(&value,b"PSTATE.EL == EL0") { return Some(EL0); }
+    if equal(&value,b"PSTATE.EL == EL1 | PSTATE.EL == EL2 & HCR_EL2[E2H] == 0b1") { return Some(EL1); }
+    if equal(&value,b"PSTATE.EL == EL2 & HCR_EL2[E2H] == 0b0") { return Some(EL2); }
+    if equal(&value,b"PSTATE.EL == EL3") { return Some(EL3); }
+    if equal(&value,b"__IMPDEF_boolean(\"\")") { return Some(IMPLEMENTATION); }
+    None
+}
+
+fn spelling(out: &mut Writer, k: u8) -> Option<()> uses alloc {
+    if k == NO { put(&mut out,b"no"); }
+    else if k == YES { put(&mut out,b"yes"); }
+    else if k == EL0 { put(&mut out,b"el0"); }
+    else if k == EL1 { put(&mut out,b"el1"); }
+    else if k == EL2 { put(&mut out,b"el2"); }
+    else if k == EL3 { put(&mut out,b"el3"); }
+    else if k == IMPLEMENTATION { put(&mut out,b"implementation"); }
+    else { return None; }
+    Some(())
+}
+
+fn pattern(text: &[u8]) -> Option<Term> {
+    if equal(&text,b"_") { return Some(term(TEST)); }
+    if starts_with(&text,b"0b") {
+        if text.len() != 19 { return None; }
+        let n = std::bit_text::parse_u64(&text[2..19])?;
+        return Some(Term { kind:TEST, mask:131071, value:n });
+    }
+    if text.len() < 2 || text[0] != 91 { return None; }
+    let mut pos = 1usize;
+    let mut mask = 0u64;
+    let mut value = 0u64;
+    for i in 0usize..17 {
+        if pos >= text.len() { return None; }
+        value = value <<% 1;
+        mask = mask <<% 1;
+        if text[pos] == 95 { pos += 1; }
+        else if text.len()-pos >= 6 && starts_with(&text[pos..text.len()],b"bitone") {
+            mask = mask | 1;
+            value = value | 1;
+            pos += 6;
+        } else if text.len()-pos >= 7 && starts_with(&text[pos..text.len()],b"bitzero") {
+            mask = mask | 1;
+            pos += 7;
+        } else { return None; }
+        if i != 16 {
+            if pos > text.len() || text.len()-pos < 2 || text[pos] != 44 || text[pos+1] != 32 { return None; }
+            pos += 2;
+        }
+    }
+    if pos >= text.len() || pos+1 != text.len() || text[pos] != 93 || mask == 0 { return None; }
+    Some(Term { kind:TEST, mask:mask, value:value })
+}
+
+struct Rule {
+    pattern: Vec<u8>,
+    reply: Vec<u8>,
+    guard: Term,
+    result_code: u8,
+}
+
+fn source(text: &[u8]) -> Option<Vec<Rule>> uses alloc {
+    let header = b"function CheckTransactionalSystemAccess (op0, op1, crn, crm, op2, read) = {\n    match ((((read @ op0) @ op1) @ crn) @ crm) @ op2 {\n";
+    if !starts_with(&text,&header) || occurrences(&text,b"=>") != 32 { return None; }
+    let mut rules: Vec<Rule> = vec_new();
+    let mut pos = header.len();
+    for i in 0usize..32 {
+        if pos > text.len() || text.len()-pos < 6 || !starts_with(&text[pos..text.len()],b"      ") { return None; }
+        let mid = b" => {\n          return(";
+        let j = find(&text,&mid,pos+6);
+        if j < pos+6 || j > text.len() || mid.len() > text.len()-j { return None; }
+        let p = copy(&text[pos+6..j])?;
+        let guard = pattern(&p)?;
+        let end = b")\n      }";
+        let k = find(&text,&end,j+mid.len());
+        if k < j+mid.len() || k > text.len() || end.len() > text.len()-k { return None; }
+        let v = copy(&text[j+mid.len()..k])?;
+        let answer = reply(&v)?;
+        if i == 31 && (guard.mask != 0 || answer != NO) { return None; }
+        let space = vec_try_reserve(&mut rules,1);
+        if !space { return None; }
+        vec_push(&mut rules,Rule { pattern:p, reply:v, guard:guard, result_code:answer });
+        pos = k+end.len();
+        if pos < text.len() && text[pos] == 44 { pos += 1; }
+        if pos >= text.len() || text[pos] != 10 { return None; }
+        pos += 1;
+    }
+    if pos > text.len() || !equal(&text[pos..text.len()],b"    }\n}") { return None; }
+    Some(rules)
+}
+
+fn encoded_rules(rules: &[Rule]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rules.len() {
+        if i >= rules.len() { return None; }
+        let p = encode(&rules[i].pattern)?;
+        let v = encode(&rules[i].reply)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&p);
+        put(&mut out,b",");
+        put(&mut out,&v);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+
+fn scan(rules: &[Rule], key: u64) -> Option<u8> {
+    for i in 0usize..rules.len() {
+        if i >= rules.len() { return None; }
+        let g = rules[i].guard;
+        if (key&g.mask) == g.value { return Some(rules[i].result_code); }
+    }
+    None
+}
+
+fn answer(kind: u8, level: usize, host: bool) -> Option<bool> {
+    if kind == YES { return Some(true); }
+    if kind == NO { return Some(false); }
+    if kind == EL0 { return Some(level == 0); }
+    if kind == EL1 { return Some(level == 1 || level == 2 && host); }
+    if kind == EL2 { return Some(level == 2 && !host); }
+    if kind == EL3 { return Some(level == 3); }
+    None
+}
+
+// Header line, one skip byte per 17-bit key, and eight outcome streams.
+// The empty implementation key faults instead of returning a Boolean.
+fn matrix(rules: &[Rule]) -> Option<Vec<u8>> uses alloc {
+    let mut totals = [0u64;7];
+    let mut classes: Vec<u8> = vec_new();
+    let mut skip: Vec<u8> = vec_new();
+    for key in 0usize..131072 {
+        let kind = scan(&rules,key as u64)?;
+        let i = kind as usize;
+        if i >= 7 || totals[i] >= 131072 { return None; }
+        totals[i] += 1;
+        let room = vec_try_reserve(&mut classes,1);
+        if !room { return None; }
+        vec_push(&mut classes,kind);
+        let space = vec_try_reserve(&mut skip,1);
+        if !space { return None; }
+        vec_push(&mut skip,if kind == IMPLEMENTATION { 1u8 } else { 0u8 });
+    }
+    let mut out = writer();
+    put(&mut out,b"{");
+    let mut first = true;
+    for k in 0usize..7 {
+        if totals[k] != 0 {
+            if !first { put(&mut out,b","); }
+            first = false;
+            put(&mut out,b"\"");
+            spelling(&mut out,k as u8)?;
+            put(&mut out,b"\":");
+            number(&mut out,totals[k]);
+        }
+    }
+    put(&mut out,b"}\n");
+    put(&mut out,&skip);
+    for i in 0usize..8 {
+        let mut stream: Vec<u8> = vec_new();
+        for key in 0usize..classes.len() {
+            if key >= classes.len() { return None; }
+            if classes[key] == IMPLEMENTATION { continue; }
+            let bit = answer(classes[key],i/2,i%2 != 0)?;
+            let room = vec_try_reserve(&mut stream,1);
+            if !room { return None; }
+            vec_push(&mut stream,if bit { 1u8 } else { 0u8 });
+        }
+        put(&mut out,&stream);
+    }
+    finish(out)
+}
+
+fn intervals(out: &mut Writer, guard: Term) -> Option<()> uses alloc {
+    let mut first = true;
+    let mut end = 17usize;
+    while end > 0
+        invariant end <= 17
+        decreases end
+    {
+        let top = end;
+        end -= 1;
+        if (guard.mask >> (end as u32) & 1) == 0 { continue; }
+        while end > 0 && (guard.mask >> ((end-1) as u32) & 1) != 0
+            invariant end < top
+            decreases end
+        { end -= 1; }
+        if end >= top || top > 17 { return None; }
+        let width = top-end;
+        let limit = 1u64 << (width as u32);
+        if limit == 0 { return None; }
+        let value = (guard.value >> (end as u32)) & (limit-1);
+        if !first { put(&mut out,b","); }
+        first = false;
+        put(&mut out,b"(\xe2\x9f\xa8");
+        number(&mut out,end as u64);
+        put(&mut out,b",");
+        number(&mut out,width as u64);
+        put(&mut out,b",by decide,by decide\xe2\x9f\xa9,");
+        number(&mut out,value);
+        put(&mut out,b")");
+    }
+    Some(())
+}
+
+fn lean(rules: &[Rule], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[\n  ");
+    for i in 0usize..rules.len() {
+        if i >= rules.len() { return None; }
+        if i > 0 { put(&mut out,b",\n  "); }
+        put(&mut out,b"\xe2\x9f\xa8[");
+        intervals(&mut out,rules[i].guard)?;
+        put(&mut out,b"],.");
+        spelling(&mut out,rules[i].result_code)?;
+        put(&mut out,b"\xe2\x9f\xa9");
+    }
+    put(&mut out,b"]");
+    let body = finish(out)?;
+    replace_unique(&template,b"@RULES@",&body)
+}
+
+// The C reader works on resolved jumps and expressions from helper_syntax.
+// Interned IDs identify aliases. Only the declared term constructors can
+// contribute a test or a reply.
+struct Program {
+    t: Table,
+    text: Vec<Vec<u8>>,
+    code: usize,
+    size: usize,
+}
+
+fn program(raw: &[u8]) -> Option<Program> uses alloc {
+    let mut t = std::json_pool::table();
+    let root = std::json_pool::load(&mut t,&raw)?;
+    let text = std::json_pool::scalar_texts(&t)?;
+    let code = get(&t,root,2)?;
+    let size = length(&t,code)?;
+    if size == 0 || size > 8192 || length(&t,root)? != 3 { return None; }
+    Some(Program { t:t, text:text, code:code, size:size })
+}
+
+fn tag(p: &Program, id: usize, s: &[u8]) -> bool {
+    id < p.text.len() && equal(&p.text[id],&s)
+}
+
+fn label(p: &Program, id: usize, s: &[u8]) -> bool {
+    match get(&p.t,id,0) {
+        Some(k) => tag(&p,k,&s),
+        None => false,
+    }
+}
+
+fn at(p: &Program, i: usize, n: usize) -> Option<usize> {
+    let stmt = get(&p.t,p.code,i)?;
+    get(&p.t,stmt,n)
+}
+
+fn kind(p: &Program, i: usize, op: &[u8]) -> bool {
+    match at(&p,i,0) {
+        Some(k) => tag(&p,k,&op),
+        None => false,
+    }
+}
+
+fn operand(p: &Program, id: usize, op: &[u8]) -> Option<usize> {
+    if !label(&p,id,&op) { return None; }
+    get(&p.t,id,1)
+}
+
+fn args(p: &Program, id: usize, name: &[u8], arity: usize) -> Option<usize> {
+    let key = operand(&p,id,b"call")?;
+    let a = get(&p.t,id,2)?;
+    if !tag(&p,key,&name) || length(&p.t,a)? != arity { return None; }
+    Some(a)
+}
+
+fn single(p: &Program, id: usize, name: &[u8]) -> Option<usize> {
+    let a = args(&p,id,&name,1)?;
+    get(&p.t,a,0)
+}
+
+fn numeric(p: &Program, id: usize) -> Option<u64> {
+    if id >= p.text.len() { return None; }
+    parse_u64(&p.text[id])
+}
+
+fn literal(p: &Program, id: usize) -> Option<u64> {
+    numeric(&p,operand(&p,id,b"lit")?)
+}
+
+fn target(p: &Program, i: usize, test: bool) -> Option<usize> {
+    let mut id = at(&p,i,1)?;
+    if test {
+        if !kind(&p,i,b"test") { return None; }
+        id = at(&p,i,2)?;
+    } else if !kind(&p,i,b"jump") { return None; }
+    let dest = numeric(&p,id)?;
+    if dest > p.size as u64 { return None; }
+    Some(dest as usize)
+}
+
+#[derive(Copy)]
+struct Binding {
+    id: usize,
+    value: Term,
+}
+
+fn lookup(p: &Program, id: usize, env: &[Binding]) -> Option<Term> {
+    let k = operand(&p,id,b"var")?;
+    for i in 0usize..env.len() {
+        if i >= env.len() { return None; }
+        let e = env[env.len()-1-i];
+        if k == e.id { return Some(e.value); }
+    }
+    if tag(&p,k,b"true") { return Some(term(YES)); }
+    if tag(&p,k,b"false") { return Some(term(NO)); }
+    if tag(&p,k,b"zPSTATE.zEL") { return Some(term(LEVEL)); }
+    if tag(&p,k,b"zPSTATE.zBTYPE") { return Some(term(BTYPE)); }
+    if tag(&p,k,b"zInGuardedPage") { return Some(term(GUARDED)); }
+    if tag(&p,k,b"zBTypeCompatible") { return Some(term(COMPATIBLE)); }
+    None
+}
+
+fn application(p: &Program, id: usize, env: &[Binding]) -> Option<Term> {
+    let k = operand(&p,id,b"call")?;
+    let a = get(&p.t,id,2)?;
+    if length(&p.t,a)? != 1 { return None; }
+    let x = get(&p.t,a,0)?;
+    if tag(&p,k,b"z__IMPDEF_boolean") {
+        if !tag(&p,operand(&p,x,b"string")?,b"\"\"") { return None; }
+        return Some(term(IMPLEMENTATION));
+    }
+    if tag(&p,k,b"not") {
+        let v = lookup(&p,x,&env)?;
+        if v.kind == A32 { return Some(term(NOT_A32)); }
+        if v.kind == COMPATIBLE { return Some(term(INCOMPATIBLE)); }
+        if v.kind == HALTED { return Some(term(RUNNING)); }
+        if v.kind == PRESERVE { return Some(term(CLEAR)); }
+        return None;
+    }
+    let name = operand(&p,x,b"var")?;
+    if tag(&p,k,b"z_get_HCR_EL2_Type_E2H") && tag(&p,name,b"zHCR_EL2") { return Some(term(HOST)); }
+    if !tag(&p,name,b"UNIT") { return None; }
+    if tag(&p,k,b"zHaveBTIExt") { return Some(term(EXT)); }
+    if tag(&p,k,b"zUsingAArch32") { return Some(term(A32)); }
+    if tag(&p,k,b"zHalted") { return Some(term(HALTED)); }
+    if tag(&p,k,b"zAArch64_ExecutingBROrBLROrRetInstr") { return Some(term(BR)); }
+    if tag(&p,k,b"zAArch64_ExecutingBTIInstr") { return Some(term(BTI)); }
+    None
+}
+
+fn key_slice(p: &Program, id: usize, env: &[Binding]) -> Option<Term> {
+    let left = operand(&p,id,b"&")?;
+    let right = get(&p.t,id,2)?;
+    let a = args(&p,left,b"safe_rshift",2)?;
+    let mask = operand(&p,get(&p.t,a,0)?,b"var")?;
+    let diff = get(&p.t,a,1)?;
+    if !tag(&p,mask,b"UINT64_MAX") || literal(&p,operand(&p,diff,b"-")?)? != 64 { return None; }
+    let width = literal(&p,get(&p.t,diff,2)?)?;
+    let key = lookup(&p,operand(&p,right,b">>")?,&env)?;
+    let low = literal(&p,single(&p,get(&p.t,right,2)?,b"INT64_C")?)?;
+    if key.kind != KEY || width == 0 || width > 17 || low > 17-width { return None; }
+    Some(Term { kind:SLICE, mask:low, value:width })
+}
+
+fn bits(s: &[u8], width: u64) -> Option<u64> {
+    if s.len() < 3 || s.len() > 19 { return None; }
+    let n = (s.len()-2) as u64;
+    if starts_with(&s,b"0x") && width == 4*n { return std::hex::parse_u64(&s[2..s.len()]); }
+    if starts_with(&s,b"0b") && width == n { return std::bit_text::parse_u64(&s[2..s.len()]); }
+    None
+}
+
+fn expression(p: &Program, id: usize, env: &[Binding]) -> Option<Term> {
+    if label(&p,id,b"var") { return lookup(&p,id,&env); }
+    if label(&p,id,b"call") { return application(&p,id,&env); }
+    if label(&p,id,b"&") { return key_slice(&p,id,&env); }
+    let x = lookup(&p,get(&p.t,id,1)?,&env)?;
+    let y = get(&p.t,id,2)?;
+    if x.kind == BTYPE && label(&p,id,b"!=") {
+        let lit = operand(&p,single(&p,y,b"UINT64_C")?,b"lit")?;
+        if !tag(&p,lit,b"0b00") { return None; }
+        return Some(term(NONZERO));
+    }
+    if !label(&p,id,b"==") { return None; }
+    if x.kind == LEVEL {
+        let level = operand(&p,y,b"var")?;
+        if tag(&p,level,b"zEL0") { return Some(term(EL0)); }
+        if tag(&p,level,b"zEL1") { return Some(term(EL1_TEST)); }
+        if tag(&p,level,b"zEL2") { return Some(term(EL2_TEST)); }
+        if tag(&p,level,b"zEL3") { return Some(term(EL3)); }
+        return None;
+    }
+    let lit = operand(&p,single(&p,y,b"UINT64_C")?,b"lit")?;
+    if x.kind == HOST {
+        if tag(&p,lit,b"0b0") { return Some(term(NOT_HOST)); }
+        if tag(&p,lit,b"0b1") { return Some(term(IS_HOST)); }
+        return None;
+    }
+    if lit >= p.text.len() || (x.kind != KEY && x.kind != SLICE) { return None; }
+    let width = if x.kind == KEY { 17u64 } else { x.value };
+    let low = x.mask;
+    if width == 0 || width > 17 || low > 17-width { return None; }
+    let n = bits(&p.text[lit],width)?;
+    let size = 1u64 <<% (width as u32);
+    if n >= size || size == 0 { return None; }
+    Some(Term { kind:TEST, mask:(size-1) <<% (low as u32), value:n <<% (low as u32) })
+}
+
+fn join(cond: Term, yes: Term, no: Term) -> Option<Term> {
+    if yes.kind == YES {
+        if cond.kind == EL1_TEST && no.kind == HOST_AT_EL2 { return Some(term(EL1)); }
+        if cond.kind == BR && no.kind == BTI { return Some(term(PRESERVE)); }
+    }
+    if no.kind != NO { return None; }
+    if cond.kind == TEST && yes.kind == TEST {
+        if cond.mask <= yes.mask || (cond.mask & yes.mask) != 0 { return None; }
+        return Some(Term { kind:TEST, mask:cond.mask|yes.mask, value:cond.value|yes.value });
+    }
+    if cond.kind == EL2_TEST && yes.kind == IS_HOST { return Some(term(HOST_AT_EL2)); }
+    if cond.kind == EL2_TEST && yes.kind == NOT_HOST { return Some(term(EL2)); }
+    if cond.kind == EXT && yes.kind == NOT_A32 { return Some(term(PREREQUISITE)); }
+    if cond.kind == GUARDED && yes.kind == NONZERO { return Some(term(GUARDED_BRANCH)); }
+    if cond.kind == GUARDED_BRANCH && yes.kind == INCOMPATIBLE { return Some(term(MISMATCH)); }
+    if cond.kind == MISMATCH && yes.kind == RUNNING { return Some(term(TRAP)); }
+    None
+}
+
+// Each short-circuit branch must rejoin at the same destination. Local
+// temporary variables from either arm cannot escape that join.
+fn block(p: &Program, start: usize, end: usize, input: [Binding;32], count: usize, depth: usize)
+    -> Option<Binding>
+    decreases depth
+{
+    if depth == 0 || count >= 32 || end > p.size || start >= end { return None; }
+    let mut env = input;
+    let mut size = count;
+    let mut pc = start;
+    while pc < end
+        invariant pc <= end
+        decreases end-pc
+    {
+        if kind(&p,pc,b"declare") { pc += 1; continue; }
+        if size >= 32 { return None; }
+        if kind(&p,pc,b"assign") {
+            let id = at(&p,pc,1)?;
+            let value = expression(&p,at(&p,pc,2)?,&env[0..size])?;
+            env[size] = Binding { id:id, value:value };
+            pc += 1;
+        } else {
+            let no = target(&p,pc,true)?;
+            if no <= pc+1 || no >= end { return None; }
+            let after = target(&p,no-1,false)?;
+            if after <= no || after > end { return None; }
+            let cond = lookup(&p,at(&p,pc,1)?,&env[0..size])?;
+            let a = block(&p,pc+1,no-1,env,size,depth-1)?;
+            let b = block(&p,no,after,env,size,depth-1)?;
+            if a.id != b.id { return None; }
+            let value = join(cond,a.value,b.value)?;
+            env[size] = Binding { id:a.id, value:value };
+            pc = after;
+        }
+        size += 1;
+    }
+    if size <= count || size == 0 || size > 32 { return None; }
+    Some(env[size-1])
+}
+
+fn part(p: &Program, name: usize, i: usize) -> bool {
+    if i == 0 { return tag(&p,name,b"zop0"); }
+    if i == 1 { return tag(&p,name,b"zop1"); }
+    if i == 2 { return tag(&p,name,b"zcrn"); }
+    if i == 3 { return tag(&p,name,b"zcrm"); }
+    i == 4 && tag(&p,name,b"zop2")
+}
+
+fn key_binding(p: &Program) -> Option<Binding> {
+    let widths = [2u64,3,4,4,3];
+    let mut last = 0usize;
+    for i in 0usize..6 {
+        if !kind(&p,i,b"declare") { return None; }
+    }
+    for i in 0usize..5 {
+        if !kind(&p,i+6,b"assign") { return None; }
+        let app = at(&p,i+6,2)?;
+        let shift = operand(&p,app,b"|")?;
+        let l = operand(&p,operand(&p,shift,b"<<")?,b"var")?;
+        let width = literal(&p,get(&p.t,shift,2)?)?;
+        let name = operand(&p,get(&p.t,app,2)?,b"var")?;
+        if i == 0 {
+            if !tag(&p,l,b"zread") { return None; }
+        } else if last != l { return None; }
+        if width != widths[i] || !part(&p,name,i) { return None; }
+        last = at(&p,i+6,1)?;
+    }
+    Some(Binding { id:last, value:term(KEY) })
+}
+
+fn guard(p: &Program, pc: usize, key: Binding, expected: Term) -> Option<(usize,usize)> {
+    if pc >= p.size { return None; }
+    for i in pc..p.size {
+        if !kind(&p,i,b"test") || !label(&p,at(&p,i,1)?,b"not") { continue; }
+        if i > 8192 { return None; }
+        let test = operand(&p,at(&p,i,1)?,b"not")?;
+        let name = operand(&p,test,b"var")?;
+        let checked = block(&p,pc,i,[key;32],1,12)?;
+        if checked.id != name || checked.value.kind != TEST
+            || checked.value.mask != expected.mask || checked.value.value != expected.value
+            || target(&p,i,true)? != i+3 || target(&p,i+2,false)? != i+3 { return None; }
+        let next = target(&p,i+1,false)?;
+        return Some((i+3,next));
+    }
+    None
+}
+
+fn permissions(p: &Program, rules: &[Rule]) -> Option<()> {
+    if p.size < 14 || rules.len() != 32 { return None; }
+    let key = key_binding(&p)?;
+    let dest = at(&p,0,1)?;
+    let failure = p.size-3;
+    let ret = p.size-2;
+    if !tag(&p,dest,b"zcbz32402") || !kind(&p,failure,b"eval") || !kind(&p,ret,b"return")
+        || !kind(&p,p.size-1,b"return") || operand(&p,at(&p,ret,1)?,b"var")? != dest
+        || !tag(&p,operand(&p,at(&p,p.size-1,1)?,b"var")?,b"false") { return None; }
+    let err = single(&p,at(&p,failure,1)?,b"sail_match_failure")?;
+    if !tag(&p,operand(&p,err,b"string")?,b"\"CheckTransactionalSystemAccess\"") { return None; }
+    let mut pc = 11usize;
+    for i in 0usize..32 {
+        if i >= rules.len() { return None; }
+        let mut start = pc;
+        let mut next = failure;
+        if i != 31 {
+            let edge = guard(&p,pc,key,rules[i].guard)?;
+            start = edge.0;
+            next = edge.1;
+        }
+        if next > failure || next <= 4 || start >= next-4 { return None; }
+        let outcome = block(&p,start,next-4,[key;32],1,12)?;
+        if outcome.id != dest || outcome.value.kind != rules[i].result_code
+            || target(&p,next-4,false)? != next-1 || target(&p,next-3,false)? != ret
+            || target(&p,next-2,false)? != next || target(&p,next-1,false)? != ret { return None; }
+        pc = next;
+    }
+    if pc != failure { return None; }
+    Some(())
+}
+
+fn branch_guard(p: &Program, start: usize, stop: usize, expected: u8) -> Option<usize> {
+    let empty = Binding { id:0, value:term(UNDEFINED) };
+    if start >= stop { return None; }
+    for pc in start..stop {
+        if !kind(&p,pc,b"test") { continue; }
+        let no = target(&p,pc,true)?;
+        if no <= stop { continue; }
+        let test = block(&p,start,pc,[empty;32],0,12)?;
+        if test.id != operand(&p,at(&p,pc,1)?,b"var")? || test.value.kind != expected { return None; }
+        for i in pc+1..stop {
+            if kind(&p,i,b"test") || kind(&p,i,b"jump") { return None; }
+        }
+        return Some(no);
+    }
+    None
+}
+
+fn branches(p: &Program) -> Option<()> {
+    let mut assertion = p.size;
+    let mut trap = p.size;
+    let mut clear = p.size;
+    for i in 0usize..p.size {
+        if !kind(&p,i,b"assign") { continue; }
+        let value = at(&p,i,2)?;
+        if tag(&p,at(&p,i,1)?,b"zBTypeNext") {
+            let lit = single(&p,value,b"UINT64_C")?;
+            if clear != p.size || !tag(&p,operand(&p,lit,b"lit")?,b"0b00") { return None; }
+            clear = i;
+        }
+        if !label(&p,value,b"call") { continue; }
+        let name = get(&p.t,value,1)?;
+        if tag(&p,name,b"sail_assert") {
+            if assertion != p.size { return None; }
+            assertion = i;
+        }
+        if tag(&p,name,b"zAArch64_BranchTargetException") {
+            if trap != p.size { return None; }
+            trap = i;
+        }
+    }
+    if assertion >= trap || trap >= clear || clear >= p.size { return None; }
+    let empty = Binding { id:0, value:term(UNDEFINED) };
+    let pre = block(&p,0,assertion,[empty;32],0,12)?;
+    let a = args(&p,at(&p,assertion,2)?,b"sail_assert",2)?;
+    if pre.value.kind != PREREQUISITE || operand(&p,get(&p.t,a,0)?,b"var")? != pre.id { return None; }
+    let no = branch_guard(&p,assertion+1,trap,TRAP)?;
+    if no == 0 { return None; }
+    let after = target(&p,no-1,false)?;
+    if after <= no || after >= clear { return None; }
+    let end = branch_guard(&p,after,clear,CLEAR)?;
+    if end >= p.size { return None; }
+    Some(())
+}
+
+fn present(text: &[u8], part: &[u8]) -> bool {
+    find(&text,&part,0) < text.len()
+}
+
+// In addition to checking the jump destinations in the parsed body,
+// bind the original label declarations and spellings in source order.
+fn labels(text: &[u8]) -> Option<()> uses alloc {
+    let names = all(&text,b"\n  __label__ case_@*@;\n")?;
+    if names.len() != 1 || names[0].captures.len() != 1 { return None; }
+    let defs = all(&text,b"\n  {\n    __label__ cleanup_@d@, end_cleanup_@d@;\n")?;
+    let tail = all(&text,b"\n    goto cleanup_@d@;\n    /* unreachable after return */\n    goto finish_match_@d@;\n    goto end_cleanup_@d@;\n  cleanup_@d@: ;\n    goto end_function_@d@;\n  end_cleanup_@d@: ;\n  }\ncase_@d@: ;")?;
+    let last = search(&text,b"\nfinish_match_@d@: ;\n\nend_function_@d@: ;\n  return zcbz32402;\nend_block_exception_@d@: ;\n\n  return false;\n}",0)?;
+    if defs.len() != 32 || tail.len() != 32 || last.end != text.len() || last.captures.len() != 3 {
+        return None;
+    }
+    let mut out = writer();
+    for i in 0usize..32 {
+        if i >= defs.len() || i >= tail.len() || defs[i].captures.len() != 2
+            || tail[i].captures.len() != 7 || last.captures.len() != 3 { return None; }
+        if defs[i].end > tail[i].start || (i > 0 && tail[i-1].end > defs[i].start)
+            || !equal(&defs[i].captures[0],&tail[i].captures[0])
+            || !equal(&defs[i].captures[1],&tail[i].captures[2])
+            || !equal(&tail[i].captures[0],&tail[i].captures[3])
+            || !equal(&tail[i].captures[2],&tail[i].captures[5])
+            || !equal(&tail[i].captures[1],&last.captures[0])
+            || !equal(&tail[i].captures[4],&last.captures[1]) { return None; }
+        if i > 0 { put(&mut out,b", case_"); }
+        put(&mut out,&tail[i].captures[6]);
+    }
+    if names.len() != 1 || names[0].captures.len() != 1 || last.captures.len() != 3 { return None; }
+    put(&mut out,b", finish_match_");
+    put(&mut out,&last.captures[0]);
+    put(&mut out,b", end_function_");
+    put(&mut out,&last.captures[1]);
+    put(&mut out,b", end_block_exception_");
+    put(&mut out,&last.captures[2]);
+    let header = finish(out)?;
+    if !equal(&header,&names[0].captures[0]) { return None; }
+    Some(())
+}
+
+fn body(doc: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pos = field(&doc,0,&name);
+    string(&doc,pos)
+}
+
+fn ordered(s: &[u8], c: &[u8], profile: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&profile,field(&profile,0,b"orders"))?;
+    if rows.len() != 27 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let lang = unsigned(&profile,item(&profile,row,0))?;
+        if lang > 1 { return None; }
+        let key = string(&profile,item(&profile,row,1))?;
+        let text = if lang == 0 { body(&s,&key)? } else { body(&c,&key)? };
+        let literals = array_offsets(&profile,item(&profile,row,2))?;
+        if literals.len() == 0 { return None; }
+        let mut tokens: Vec<Vec<u8>> = vec_new();
+        for j in 0usize..literals.len() {
+            if j >= literals.len() { return None; }
+            let part = string(&profile,literals[j])?;
+            let room = vec_try_reserve(&mut tokens,1);
+            if !room { return None; }
+            vec_push(&mut tokens,part);
+        }
+        if !std::bytes::contains_in_order(&text,&tokens) { return None; }
+    }
+    Some(())
+}
+
+fn instruction_slices(s: &[u8], c: &[u8], widths: &[u64], lows: &[u64]) -> Option<()> uses alloc {
+    let a = all(&s,b"instr[@d@ .. @d@]")?;
+    let b = all(&c,b"safe_rshift(UINT64_MAX, 64 - @d@) & (zinstr >> INT64_C(@d@)")?;
+    if a.len() != widths.len() || b.len() != a.len() || lows.len() != a.len() { return None; }
+    for i in 0usize..a.len() {
+        if i >= a.len() || i >= b.len() || i >= widths.len() || i >= lows.len()
+            || a[i].captures.len() != 2 || b[i].captures.len() != 2 { return None; }
+        let high = parse_u64(&a[i].captures[0])?;
+        let low = parse_u64(&a[i].captures[1])?;
+        if high < low || high >= 32 || high-low+1 != widths[i] || low != lows[i]
+            || parse_u64(&b[i].captures[0])? != widths[i] || parse_u64(&b[i].captures[1])? != lows[i] {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn branch_fields(s: &[u8], c: &[u8]) -> Option<()> uses alloc {
+    let a = body(&s,b"AArch64_ExecutingBROrBLROrRetInstr")?;
+    let b = body(&c,b"AArch64_ExecutingBROrBLROrRetInstr")?;
+    let bw = [7u64,5,4];
+    let bl = [25u64,16,21];
+    instruction_slices(&a,&b,&bw,&bl)?;
+    let x = body(&s,b"AArch64_ExecutingBTIInstr")?;
+    let y = body(&c,b"AArch64_ExecutingBTIInstr")?;
+    let iw = [10u64,10,5,4,3];
+    let il = [22u64,12,0,8,5];
+    instruction_slices(&x,&y,&iw,&il)?;
+    let hit = search(&y,b"UINT64_C(1) & (zop2@w@ >> INT64_C(0)",0)?;
+    if hit.start == hit.end { return None; }
+    Some(())
+}
+
+fn sequence(text: &[u8], parts: &[u8]) -> Option<()> uses alloc {
+    let ranges = std::byte_fields::split_ranges(&parts,b"\n")?;
+    let mut pos = 0usize;
+    for i in 0usize..ranges.len() {
+        if i >= ranges.len() { return None; }
+        let start = ranges[i].start;
+        let stop = ranges[i].end;
+        if start >= stop || stop > parts.len() { return None; }
+        let k = find(&text,&parts[start..stop],pos);
+        if k > text.len() || stop-start > text.len()-k { return None; }
+        pos = k+(stop-start);
+    }
+    Some(())
+}
+
+fn syndrome(s: &[u8], c: &[u8]) -> Option<()> uses alloc {
+    let text = std::source_text::section(&s,b"24 => {",b"},")?;
+    if !present(&text,b"ExceptionSyndrome(Exception_SystemRegisterTrap)")
+        || !present(&text,b"except.syndrome[0] = Bit([instr[21]])") { return None; }
+    let fields = all(&text,b"except.syndrome[@d@ .. @d@] = instr[@d@ .. @d@]")?;
+    let raw = std::source_text::section(&c,b"INT64_C(24));\n        zgsz315742",b"goto finish_match_")?;
+    sequence(&raw,b"eq_int(zghz317495, zghz317529)\nif (!(zgsz315742))\nzExceptionSyndrome(zException_SystemRegisterTrap)\nzThisInstr(UNIT)")?;
+    let writes = all(&raw,b"zghz317490.zsyndrome = z@w@;")?;
+    if fields.len() != 6 || writes.len() != 7 { return None; }
+    let high = [21u64,19,16,13,9,4];
+    let low = [20u64,17,14,10,5,1];
+    let source_high = [20u64,7,18,15,4,11];
+    let source_low = [19u64,5,16,12,0,8];
+    let mut pos = 0usize;
+    for i in 0usize..6 {
+        if i >= fields.len() || i >= writes.len() || fields[i].captures.len() != 4
+            || high[i] < low[i] || high[i] >= 25 || source_high[i] < source_low[i] || source_high[i] >= 32
+            || high[i]-low[i] != source_high[i]-source_low[i] { return None; }
+        if parse_u64(&fields[i].captures[0])? != high[i] || parse_u64(&fields[i].captures[1])? != low[i]
+            || parse_u64(&fields[i].captures[2])? != source_high[i] || parse_u64(&fields[i].captures[3])? != source_low[i] {
+            return None;
+        }
+        let width = digits(high[i]-low[i]+1)?;
+        let start = digits(source_low[i])?;
+        let a = render_two(b" = zghz317490.zsyndrome;\nsafe_rshift(UINT64_MAX, 64 - @0@) & (zinstrshadowz3390 >> INT64_C(@1@))\nUINT64_C(25)\nINT64_C(@@0@@)\nINT64_C(@@1@@)\nUINT64_C(@0@)\nvector_update_subrange_lbits(\nCONVERT_OF(fbits, lbits)",&width,&start)?;
+        let b = render_two(&a,&fields[i].captures[0],&fields[i].captures[1])?;
+        let stop = writes[i].start;
+        if pos >= stop || stop > raw.len() { return None; }
+        sequence(&raw[pos..stop],&b)?;
+        pos = writes[i].end;
+    }
+    if writes.len() != 7 { return None; }
+    let stop = writes[6].start;
+    if pos >= stop || stop > raw.len() { return None; }
+    sequence(&raw[pos..stop],b" = zghz317490.zsyndrome;\nUINT64_C(1) & (zinstrshadowz3390 >> INT64_C(21))\nupdate_fbits(\nzBit(\nUINT64_C(25)\nINT64_C(0)\nupdate_lbits(")
+}
+
+// Establish that the empty key misses every tested string in the same
+// order on both sides and reaches the pinned failing assertion.
+fn implementation(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let s = string(&d,item(&d,0,0))?;
+    let c = string(&d,item(&d,0,1))?;
+    let wrapper = string(&d,item(&d,0,2))?;
+    let keys = all(&s,b"if x == \"@*@\" then")?;
+    if present(&s,b"if x == \"\"") || keys.len() != occurrences(&s,b" then {")
+        || !present(&s,b"assert(false)") || !present(&wrapper,b"zImpDefBool(zx)")
+        || !present(&c,b"sail_assert(false, \"src/impdefs.sail:694.20-694.21\")") { return None; }
+    let end = find(&c,b"concat_str(",0);
+    if end >= c.len() { return None; }
+    let tests = all(&c[0..end],b"@w@ = eq_string(zx, \"@*@\");@s@if (@w@) goto then_@d@;")?;
+    if tests.len() != keys.len() || occurrences(&c[0..end],b"eq_string(zx, ") != tests.len() {
+        return None;
+    }
+    for i in 0usize..keys.len() {
+        if i >= tests.len() || i >= keys.len() || keys[i].captures.len() != 1
+            || tests[i].captures.len() != 4 || !equal(&tests[i].captures[0],&tests[i].captures[2])
+            || !equal(&keys[i].captures[0],&tests[i].captures[1]) { return None; }
+    }
+    digits(keys.len() as u64)
+}
+
+fn driver(model: &[u8], abi: &[u8], reset: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !present(&model,b"\nstruct zHCR_EL2_Type {uint64_t zbits;};\n")
+        || !present(&model,b"\nstruct zHCR_EL2_Type zHCR_EL2;\n")
+        || !present(&model,b"\nbool zCheckTransactionalSystemAccess(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);\n") {
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,&abi);
+    put(&mut out,b"\n");
+    put(&mut out,&reset);
+    put(&mut out,&template);
+    finish(out)
+}
+
+fn inspect(s: &[u8], c: &[u8], t: &[u8], b: &[u8], profile: &[u8], gate: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let text = body(&s,b"CheckTransactionalSystemAccess")?;
+    let rules = source(&text)?;
+    let raw = body(&c,b"CheckTransactionalSystemAccess")?;
+    labels(&raw)?;
+    let p = program(&t)?;
+    permissions(&p,&rules)?;
+    let check = body(&s,b"AArch64_CheckSystemAccess")?;
+    if gate.len() == 0 || gate[gate.len()-1] != 10 || !equal(&gate[0..gate.len()-1],&check) { return None; }
+    let branch = program(&b)?;
+    branches(&branch)?;
+    let specs = std::json_text::compact(&profile)?;
+    ordered(&s,&c,&specs)?;
+    branch_fields(&s,&c)?;
+    let sail = body(&s,b"AArch64_SystemAccessTrapSyndrome")?;
+    let compiled = body(&c,b"AArch64_SystemAccessTrapSyndrome")?;
+    syndrome(&sail,&compiled)?;
+    encoded_rules(&rules)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"driver") {
+        let model = read_argument(2,512*1024*1024)?;
+        let abi = read_argument(3,4194304)?;
+        let reset = read_argument(4,4194304)?;
+        let template = read_argument(5,4194304)?;
+        return driver(&model,&abi,&reset,&template);
+    }
+    let src = read_argument(2,4194304)?;
+    if equal(&mode,b"keys") { return implementation(&src); }
+    if equal(&mode,b"inspect") {
+        let c = read_argument(3,4194304)?;
+        let t = read_argument(4,4194304)?;
+        let b = read_argument(5,4194304)?;
+        let profile = read_argument(6,4194304)?;
+        let gate = read_argument(7,4194304)?;
+        return inspect(&src,&c,&t,&b,&profile,&gate);
+    }
+    let rules = source(&src)?;
+    if equal(&mode,b"matrix") { return matrix(&rules); }
+    if equal(&mode,b"lean") {
+        let template = read_argument(3,4194304)?;
+        return lean(&rules,&template);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid system access\n"); 1 },
+    }
+}

@@ -898,38 +898,61 @@ If both changes appear on the initial 128-way sweep, the learner
 samples near the quarters in each interval. Number the intervals
 in each block of sixteen from 0 to 15. Intervals 1, 7 and 9 shift
 the first quarter to 9/32. Their reflections in 14, 8 and 6 shift
-the last quarter to 23/32. Each block has 98 more ordinary probes.
-In units of 1/512, interval 2 uses 348 to cover the former cuts at
-336 and 352. Interval 6 uses 180 in place of 176 and 192. The
-shifted quarter in interval 7 lets the learner omit a probe at 160.
-The second half of the block mirrors the first. The optional
-allowance covers 44 more probes per block, including 3/64 in the
-first interval, and up to 160 splits across the eight blocks.
+the last quarter to 23/32. Intervals 2 and 4 omit the probe at
+3/4 because the nearest planned probes on either side are at
+most 1/8 apart. Intervals 13 and 11 omit its reflection at 1/4.
+
+The next pass adds 608 ordinary probes. Each group of eight
+intervals has 28 fixed probes, for 448 across the grid. Another
+160 vary with the group's position. Every 64 intervals, the
+groups use columns 0, 1, 2, 3, 3, 2, 1 and 0 of the
+[staggered probe table](../crates/makoto-learn/src/induction/bit.rs).
+The second half of each block of sixteen reflects the offsets.
+
+For example, interval 3 uses 13/16 in the outer two blocks of
+four and 7/8 in the middle two. Interval 12 reflects these at
+3/16 and 1/8. In the middle blocks interval 5 keeps a 31/32 probe
+and interval 10 keeps its reflection at 1/32. Column 2 adds a
+15/32 probe in interval 4. Its optional probes at 7/8 in interval
+0 and 1/8 in interval 4 replace 57/64 and 1/16 respectively.
+The optional allowance covers 44 probes per block of sixteen
+and up to 160 splits across all eight blocks.
 
 The learner puts a gap with matching endpoint bits into a priority
 queue when it exceeds the local spacing limit. In each group of
 eight intervals the limits are 1/8, 5/32, 1/8 and 9/64 of an
 interval, then the same four in reverse order. The learner splits
 the widest eligible gap first. Within a block of sixteen, interval
-2 splits gaps wider than 5/32 at roughly 7/16 of the gap. Intervals
-3 and 4 split at a third and a quarter respectively. The other
-intervals in the first half use the midpoint. The second half
-reflects the split positions. If the proposed cut has a
+2 splits gaps wider than 5/32 at roughly 7/16 of the gap. For
+smaller eligible gaps it alternates between two rules. In each group
+of four blocks the first and last use a quarter split and the middle
+two use the midpoint. Interval 3 splits at a third. Interval 4
+splits one quarter of the way from the low end in columns 0 and
+2 and from the high end in columns 1 and 3. The learner rounds
+the quarter down before reflecting the integer position. The
+other intervals in the first half use the midpoint. The second
+half reflects the split positions. If the proposed cut has a
 cached label alone, the learner tries the two neighbors in turn,
 charging each attempt. A matching bit splits the
 gap into two smaller candidates. An opposite bit ends the search for
 a pair. Bisection can reuse all the sampled bits, including those that
-agreed. For example, probes at 410/512 and 476/512 lead to a split
-at 443/512. If the second probe lacks a bit and the next usable one
-is at 488/512, the split moves to 449/512.
+agreed. For example, in interval 82 of 128 the midpoint between
+410/512 and 476/512 is 443/512. If the second probe lacks a bit
+and the next usable one is at 488/512, the split moves to 449/512.
+In interval 114 the same two gaps split at 853/1024 and 859/1024
+respectively, rounding the offset down to a whole input.
 
 If a pair first appears during a retry, the learner can spend up to
 15 finer probes per interval of the 2,048-way grid. On the first
 retry it tests 11/64 and 53/64 in the middle two intervals of each
-four-interval block. It also tests 5/32 in the fifth interval of
-each group of eight and 27/32 in the fourth. The last two passes
-inspect the gaps around
-the thirds. In the two middle intervals the learner splits a gap
+four-interval block. In the second interval it moves a probe from
+1/16 to 3/40, with a reflected probe at 37/40 in the third. The
+two lower positions round to the same input at width 16. It also
+tests 5/32 in the fifth interval of each group of eight and 27/32
+in the fourth. The fourth interval retains a cut at 1/32 and the
+eighth uses 3/112. The first interval gets its reflection at
+109/112. The last two passes inspect gaps around the thirds.
+In the two middle intervals the learner splits a gap
 with matching endpoints three eighths of the way in from the side
 nearer the interval boundary. The other two intervals keep the
 rounded thirds.
@@ -939,9 +962,16 @@ On the second retry the cuts near the lower endpoint are 5/64,
 approaches the upper endpoint. The third interval of each block
 gets a probe at 31/64, between 11/25 and the midpoint. Its reflection
 gets 33/64. With 16-bit inputs each interval has only 32 values, so
-these probes use the two neighbors of the midpoint. On the third
-retry the last interval in each group of four gets a probe at 3/16,
-halfway between 1/8 and 1/4. The first gets its reflection at 13/16.
+these probes use the two neighbors of the midpoint. At larger
+widths, in the second of every eight intervals the search probes
+91/256, halfway between 43/128 and 3/8. The seventh interval uses
+165/256. At width 16 the lower position would round to a previous
+probe, so the original 3/16 and 13/16 remain.
+
+On the third retry the last interval in each group of four gets
+a probe at 3/16, halfway between 1/8 and 1/4. The first gets its
+reflection at 13/16. The second interval of eight probes at 2/5.
+Its reflection at 3/5 complements the 2/5 cut in the seventh.
 When the first pair appears on the second through fourth binary
 retries, the learner uses at most 14 finer passes. The final pass
 alternates 2/7 and 5/7 between adjacent intervals.
@@ -976,9 +1006,9 @@ and 25/32. The last interval reflects these positions. The middle
 two intervals include cuts at 51/256 and 205/256 respectively.
 They also probe opposite sides of the midpoint at 13/24 and 11/24.
 Across a block of sixteen intervals the two end intervals probe
-the midpoint. The two central intervals probe 53/64 and 13/18 on
-the left and their reflections on the right. The neighboring
-intervals probe 1/3 and 2/3.
+the midpoint. The left of the two central intervals probes 53/64,
+13/18 and 47/60. The right interval reflects these positions at
+11/64, 5/18 and 13/60. Their neighbors probe 1/3 and 2/3.
 The seventh checks
 1/16 and 31/64. The second checks their reflections, 15/16 and
 33/64. The third and sixth intervals include both quarters and

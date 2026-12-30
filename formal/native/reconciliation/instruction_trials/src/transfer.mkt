@@ -1,0 +1,131 @@
+// The C machine sees one instruction and, for memory effects, one page.
+// Compare registers in the independent evaluator's order (X, Q, SP, NZCV, PC).
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::hex_integer;
+use std::byte_writer::words64_le;
+use std::binary_io::read_exact;
+use std::binary_io::write_frame;
+use std::little_endian::load64;
+use std::little_endian::load_uint;
+use std::bytes::equal;
+
+const DATA: u64 = 0x230000000;
+
+fn request(op: &program::Instruction, initial: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if op.code.len() != 4 || (initial.len() != 784 && initial.len() != 4880) { return None; }
+    let n = if initial.len() == 784 { 1u64 } else { 2u64 };
+    let header = [op.pc,0,1,n,n];
+    let code = [op.pc,4];
+    let page = [DATA,4096];
+    let mut out = writer();
+    words64_le(&mut out,&header);
+    put(&mut out,&initial[8..784]);
+    for i in 0usize..2usize {
+        words64_le(&mut out,&code);
+        if n == 2 { words64_le(&mut out,&page); }
+    }
+    put(&mut out,&op.code);
+    put(&mut out,&initial[784..initial.len()]);
+    finish(out)
+}
+
+fn where_at(out: &mut Writer, op: &program::Instruction, trial: usize) uses alloc {
+    put(&mut out,&op.label);
+    put(&mut out,b" ");
+    put(&mut out,&op.mnemonic);
+    put(&mut out,b" at 0x");
+    hexadecimal(&mut out,op.pc,1);
+    put(&mut out,b", trial ");
+    number(&mut out,trial as u64);
+    put(&mut out,b": ");
+}
+
+fn failure(out: Writer) -> Option<()> uses alloc,io {
+    let message = finish(out)?;
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn register(out: &mut Writer, id: usize) uses alloc {
+    if id < 31 { put(&mut out,b"x"); number(&mut out,id as u64); }
+    else if id < 63 { put(&mut out,b"q"); number(&mut out,(id-31) as u64); }
+    else if id == 63 { put(&mut out,b"sp"); }
+    else if id == 64 { put(&mut out,b"nzcv"); }
+    else { put(&mut out,b"pc"); }
+}
+
+fn compare(op: &program::Instruction, trial: usize, reply: &[u8], want: &[u8])
+    -> Option<()> uses io,alloc
+{
+    if (want.len() != 784 && want.len() != 4880) || op.code.len() != 4 ||
+       reply.len() != want.len()+20 { return None; }
+    if load64(&reply,0) != 0x5341494c || load64(&reply,8) > 1 {
+        eprint_bytes(b"invalid Sail response\n");
+        return None;
+    }
+    if load64(&reply,8) != 1 {
+        let mut message = writer();
+        where_at(&mut message,&op,trial);
+        put(&mut message,b"did not execute one instruction");
+        return failure(message);
+    }
+    if !equal(&reply[16..800],&want[0..784]) {
+        for id in 0usize..66usize {
+            let pos = prediction::position(id)?;
+            let width = if id >= 31 && id < 63 { 16usize } else { 8usize };
+            if pos > 768 || pos+width > want.len() { return None; }
+            let value = load_uint(&reply,16+pos,width)?;
+            if value != load_uint(&want,pos,width)? {
+                let mut message = writer();
+                where_at(&mut message,&op,trial);
+                register(&mut message,id);
+                put(&mut message,b" got ");
+                number128(&mut message,value);
+                put(&mut message,b", expected 0x");
+                hex_integer(&mut message,&want[pos..pos+width],true);
+                return failure(message);
+            }
+        }
+        return None;
+    }
+    for i in 800usize..reply.len() {
+        if i < 800 || i >= reply.len() || i-800 >= 4100 || i-20 >= want.len() ||
+           op.code.len() != 4 || op.pc >= 0x10000000000 { return None; }
+        let expected = if i < 804 { op.code[i-800] } else { want[i-20] };
+        if expected != reply[i] {
+            let addr = if i < 804 { op.pc+((i-800) as u64) } else { DATA+((i-804) as u64) };
+            let mut message = writer();
+            where_at(&mut message,&op,trial);
+            put(&mut message,b"byte 0x");
+            hexadecimal(&mut message,addr,1);
+            put(&mut message,b" got 0x");
+            hexadecimal(&mut message,reply[i] as u64,1);
+            put(&mut message,b", expected 0x");
+            hexadecimal(&mut message,expected as u64,1);
+            return failure(message);
+        }
+    }
+    Some(())
+}
+
+pub fn execute(op: &program::Instruction, trial: usize, p: &prediction::Prediction) -> Option<()> {
+    if trial >= 16 || p.initial.len() != p.expected.len() || p.expected.len() > 4880 { return None; }
+    let bytes = request(&op,&p.initial)?;
+    write_frame(&bytes)?;
+    match read_exact(p.expected.len()+20) {
+        Some(reply) => compare(&op,trial,&reply,&p.expected),
+        None => {
+            let mut message = writer();
+            put(&mut message,b"Sail stopped at entry 0x");
+            hexadecimal(&mut message,op.pc,1);
+            failure(message)
+        },
+    }
+}

@@ -1,0 +1,165 @@
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::words64_le;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_object::get;
+use std::json_object::index;
+
+fn fail(msg: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&msg);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn layout(n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let shape = [3u64,8,0x320000000,8,0x320002000,192,0x100174000,n as u64,
+                 1000000,8000000,8000000,8000000,8000000,8000000,8000000,1000000];
+    words64_le(&mut out,&shape);
+    finish(out)
+}
+
+fn boot(image: &[u8], prefix: &[u8], wire: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if prefix.len() != 6016 { return fail(b"wrong boot image"); }
+    let digest = std::sha256::hex(&wire);
+    if wire.len() != 50001632 ||
+       !equal(&digest,b"868250aedd3a87373d120e31be464a1060defc8c4b06b697f7dc3c881212483d") {
+        return fail(b"different retail fixture");
+    }
+    let mut out = writer();
+    put(&mut out,&prefix[0..1024]);
+    // The second header is for the single-step observer only.
+    put(&mut out,&prefix[1824..6016]);
+    let capture = [0x320002000u64];
+    words64_le(&mut out,&capture);
+    let bases = [0x201f0bdc0u64,0x20285ee00,0x20385ee00,0x20485ee00,
+                 0x20585ee00,0x20685ee00,0x20785ee00,0x208f0bdc0];
+    for i in 0usize..8 {
+        let row = [1000000u64,bases[i],1000000];
+        words64_le(&mut out,&row);
+    }
+    put(&mut out,&image);
+    // The final seventeen publications are expected answers, not columns.
+    put(&mut out,&wire[0..50000000]);
+    finish(out)
+}
+
+fn capture(steps: bool) -> Option<Vec<u8>> uses env,fs,io,alloc {
+    let file = path_argument(2)?;
+    let size = if steps { 1303714456usize } else { 50542768usize };
+    let data = match std::file_snapshot::read(&file,size) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            if steps { return fail(b"bad step capture"); }
+            return fail(b"wrong boot request");
+        },
+    };
+    if steps {
+        if data.len() != size { return fail(b"wrong step capture"); }
+        let hash = std::sha256::hex(&data);
+        if !equal(&hash,b"365bb50d3349777e42fa3f2c55e4c2510e9e90604680e1ef13b5c2563db6fd27") {
+            return fail(b"wrong step capture");
+        }
+    } else {
+        if data.len() != size { return fail(b"wrong boot request"); }
+        let hash = std::sha256::hex(&data);
+        if !equal(&hash,b"eeeacff2fd1bbebe83e5f15a0f6f00f34b95dbe00135defb48bd09dc9ad45dec") {
+            return fail(b"wrong boot request");
+        }
+    }
+    Some(data)
+}
+
+fn local(root: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let names = match std::directory::names(&root,65536) {
+        Ok(list) => list, Err(_) => { return None; },
+    };
+    let mut list = writer();
+    put(&mut list,b"[");
+    let mut first = true;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if std::bytes::starts_with(&names[i],b"Trajectory") && std::bytes::ends_with(&names[i],b".lean") {
+            let name = std::lean_sources::module_name(&names[i])?;
+            let key = std::json_string::encode(&name)?;
+            if !first { put(&mut list,b","); }
+            put(&mut list,&key);
+            first = false;
+        }
+    }
+    put(&mut list,b"]");
+    let wanted = finish(list)?;
+    std::lean_sources::selected(&root,&wanted,1048576)
+}
+
+fn retail(prior: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_text::compact(&prior)?;
+    let table = index(&doc,0)?;
+    std::json_value::encoded(&doc,get(&table,b"retail")?)
+}
+
+// The retail proof may have extra modules. Every handwritten or generated
+// trajectory module must survive selection from the disjoint union.
+fn select(all: &[u8], reachable: &[u8], extra: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let selected = std::json_members::select_fields(&all,0,&reachable)?;
+    let names = std::json_members::sorted_keys(&extra)?;
+    match std::json_members::select_fields(&selected,0,&names) {
+        None => { return fail(b"unused trajectory input"); },
+        Some(actual) => {
+            let expected = std::json_order::sorted_ascii(&extra)?;
+            if !equal(&actual,&expected) { return fail(b"changed trajectory input"); }
+        },
+    }
+    concat(&selected,b"\n")
+}
+
+pub fn run(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    if equal(&mode,b"image") {
+        let file = path_argument(2)?;
+        return match std::file_snapshot::read(&file,1048576) {
+            Ok(data) => Some(data), Err(_) => fail(b"bad measured program"),
+        };
+    }
+    if equal(&mode,b"layout") {
+        let image = read_argument(2,1048576)?;
+        return layout(image.len());
+    }
+    if equal(&mode,b"boot") {
+        let image = read_argument(2,1048576)?;
+        let prefix = read_argument(3,6016)?;
+        let wire = read_argument(4,50001632)?;
+        return boot(&image,&prefix,&wire);
+    }
+    if equal(&mode,b"request") || equal(&mode,b"stream") { return capture(equal(&mode,b"stream")); }
+    if equal(&mode,b"local") {
+        let root = path_argument(2)?;
+        return local(&root);
+    }
+    if equal(&mode,b"proposals") {
+        let raw = read_argument(2,201326592)?;
+        if !std::bytes::ends_with(&raw,b"\0") { return fail(b"incomplete trajectory module"); }
+        return std::lean_sources::proposals(&raw);
+    }
+    if equal(&mode,b"merge") || equal(&mode,b"base") {
+        let group = read_argument(2,201326592)?;
+        let other = read_argument(3,201326592)?;
+        let first = if equal(&mode,b"base") { retail(&group)? } else { group };
+        return match std::json_edit::disjoint_union(&first,&other) {
+            Some(all) => Some(all), None => fail(b"repeated trajectory module"),
+        };
+    }
+    if equal(&mode,b"select") {
+        let all = read_argument(2,201326592)?;
+        let names = read_argument(3,1048576)?;
+        let extra = read_argument(4,201326592)?;
+        return select(&all,&names,&extra);
+    }
+    None
+}

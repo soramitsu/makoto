@@ -7,8 +7,7 @@ import sys
 
 from dispatch_audit import DecoderSignatures
 import operand_proofs as proof
-import execution_dimensions as dims
-from execution_dimensions import abi, check, read
+from operand_proofs import abi, check, read
 
 encode = DecoderSignatures.encode
 REPORT = "40cd78e10f0ab03c3768a409df5501ba06f633701a408e3940c8f0fba0800316"
@@ -33,9 +32,9 @@ range vector Elem_set Elem_read Bit Zeros FPZero __UNKNOWN_bits
 
 
 def sources(a):
-    _, doc = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
+    _, doc = proof.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
     sigs = json.loads(doc["signatures.json"])
-    prior, labels = dims.pinned(a.inner/"join",proof.JOIN_REPORT)
+    prior, labels = proof.pinned(a.inner/"join",proof.JOIN_REPORT)
     check(prior["signatures"]==abi.REPORT,"unrelated sites")
     sites = json.loads(labels["labels.json"])
     check(len(sites)==11235 and len(sigs)==2573 and
@@ -241,12 +240,11 @@ def programs(pairs):
 
 
 def run_values():
-    import inner_effects
     a = proof.options("Compare the normalized execution computations.",
                       ["packet","arm","inner","graph"])
     sigs,sites,texts,bodies = inputs(a)
-    _,g = dims.pinned(a.graph,REPORT)
-    _,old = dims.pinned(a.inner/"effects",inner_effects.REPORT)
+    _,g = proof.pinned(a.graph,REPORT)
+    _,old = proof.pinned(a.inner/"effects",proof.COUNT_REPORT)
     prior = set(json.loads(old["targets.json"]))
     graphs,index = (json.loads(g[f+".json"]) for f in ("graphs","targets"))
     check(set(index)==set(sigs) and prior<=sigs.keys() and len(prior)==64,"prior coverage")
@@ -259,7 +257,7 @@ def run_values():
     source,symbols,actions,n,terms = programs(pairs)
     files = dict(EffectProgram=(proof.HERE/"EffectProgram.lean").read_text(),EffectValueRows=source)
     report = dict(model=abi.dec.MODEL,signatures=abi.REPORT,join=proof.JOIN_REPORT,
-                  graph=REPORT,prior=inner_effects.REPORT,calls=len(matched),programs=n,
+                  graph=REPORT,prior=proof.COUNT_REPORT,calls=len(matched),programs=n,
                   terms=terms,counts=stats,targets=len(pairs),sources=family,casts=sum(casts.values()),
                   masked=len(widths),changes=len(negative))
     tables = dict(targets={k:x for k,(x,_) in pairs.items()},indices=matched,symbols=symbols,
@@ -288,9 +286,9 @@ def run_words(mode):
     runtime = mode == "runtime"
     paths = ["packet","arm","inner","values"] + ([] if runtime else ["runtime"])
     a = proof.options("Check fixed-width "+mode+" evidence.",paths)
-    _,val = dims.pinned(a.values,VALUE_REPORT)
+    _,val = proof.pinned(a.values,VALUE_REPORT)
     if not runtime:
-        _,run = dims.pinned(a.runtime,RUNTIME_REPORT)
+        _,run = proof.pinned(a.runtime,RUNTIME_REPORT)
     sigs,_,texts,bodies = inputs(a)
     targets = json.loads(val["targets.json"])
     rows = [[k,sigs[k],texts[k],bodies[k]] for k in sorted(targets)]
@@ -328,7 +326,6 @@ def joint_projection(a):
     """Supply independently regenerated syntax and effect observations to Makoto."""
     import integrated_build as build
     import integrated_policy as policy
-    import inner_effects as count
     sigs,calls,labels,decls = sources(a)
     text = {k:decls[k].body for k in sigs}
     model,_,_ = build.inputs(a.packet,a.arm)
@@ -342,14 +339,14 @@ def joint_projection(a):
     print("Identical C definitions",len(json.loads(definitions)),flush=True)
     left,right,ops,writes,omitted = parse(sigs,text,bodies)
     rows,index,folds,checked = evidence(sigs,left,right,ops,writes)
-    earlier = [count.target(k,decls[k],bodies[k],sigs[k]) for k in prior]
+    earlier = [proof.count_target(k,decls[k],bodies[k],sigs[k]) for k in prior]
     pairs,_,_,_,_,matched = compare_values(sigs,keys,ops,writes,left,right,rows,index,calls)
     module,symbols,actions,n,terms = programs(pairs)
-    _,graph = dims.pinned(a.effects/"graph",REPORT)
-    _,old = dims.pinned(a.inner/"effects",count.REPORT)
-    _,values = dims.pinned(a.effects/"values",VALUE_REPORT)
+    _,graph = proof.pinned(a.effects/"graph",REPORT)
+    _,old = proof.pinned(a.inner/"effects",proof.COUNT_REPORT)
+    _,values = proof.pinned(a.effects/"values",VALUE_REPORT)
     parents = dict(build=build.REPORT,policy=policy.REPORT,signatures=abi.REPORT,
-                   labels=proof.JOIN_REPORT,graph=REPORT,values=VALUE_REPORT,counts=count.REPORT)
+                   labels=proof.JOIN_REPORT,graph=REPORT,values=VALUE_REPORT,counts=proof.COUNT_REPORT)
     report = proof.run_checker(JOINT,["report"],[
         proof.serialized(parents),definitions,labels["labels.json"],
         proof.serialized([rows,index,folds,checked,omitted,sorted(writes),earlier]),

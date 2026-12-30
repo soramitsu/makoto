@@ -8,7 +8,110 @@ work=$PWD
 mode=$1
 out=$2
 entries=${MAKOTO_GUARD_ENTRIES:-$(literal_build release/guard_entries)}
+# Bind each observer, model and template used in the complete update proof.
+# Hash the same files again before publishing the combined receipt.
+update_sources() (
+    cd "$native"
+    {
+        printf '%s\n' Flow.lean core_axioms.lean.inc ShaUpdate.lean compression/check.sh \
+            compression/Prelude.lean.inc update_effects/check.sh release/failure_flow.sh \
+            release/literal_tools.sh release/guard_entries/observe.sh release/guard_observer/compile.sh \
+            release/sha_loans.sh release/guards.lean.inc release/guard_indirect_sha.lean.inc \
+            release/compose_sha.lean.inc
+        for package in image linked_flow compression update_effects core_tables \
+                release/return_replay release/guard_entries release/guard_observer \
+                release/sha_loans release/guard_writes; do
+            echo "$package/Kamotsu.toml"
+            find "$package/src" -type f -name '*.mkt'
+        done
+        printf '%s\n' release/sha_loans/*.lean.inc release/sha_loans/*.json.in \
+            release/guard_writes/*.lean.inc release/guard_writes/*.json.in
+    } >"$work/inputs"
+    "$observer" inventory "$work/inputs"
+)
+
+if [ "$mode" = updates ]; then
+    observer=${MAKOTO_GUARD_OBSERVER:-$(literal_build release/guard_observer)}
+    writes=${MAKOTO_GUARD_WRITES:-$(literal_build release/guard_writes)}
+    update_sources >before
+    sh "$release/sha_loans.sh" loans image core "$out" >/dev/null
+    cp "$out/composition.json" loans
+    "$entries" update-jobs >requests
+    sh "$native/compression/check.sh" image core "$out/compression" >compressors
+    sh "$native/update_effects/check.sh" image core "$out/updates" >updates
+    { echo 'import Flow'; cat release/guards.lean.inc; echo; } >out/GuardModel.lean
+    { echo 'import ShaLoans'; echo 'import GuardModel'; cat release/guard_indirect_sha.lean.inc; echo; } >out/GuardShaModel.lean
+    check=$release/guard_observer/compile.sh
+    sh "$check" out/GuardModel.lean "$out"
+    sh "$check" out/GuardShaModel.lean "$out"
+    src=release/guard_writes
+    while read -r pc skip size data; do
+        printf '%s' "$data" >request
+        dd if=code of=raw bs=4 skip="$skip" count="$size" 2>dd.log || { cat dd.log >&2; exit 1; }
+        "$writes" updates request raw "$src/Guarded.lean.inc" "$src/Overlap.lean.inc" \
+            "$src/Indexed.lean.inc" "$src/Wider.lean.inc" "$src/Context.lean.inc" \
+            "$src/Inventory.lean.inc" "$src/Site.json.in" "$src/Update.json.in" "$src/Overlap.json.in" >"packet-$pc"
+        jq -erj '.[0]' "packet-$pc" >"out/GuardShaAt$pc.lean"
+        sh "$check" "out/GuardShaAt$pc.lean" "$out"
+    done <requests
+    update_sources >after
+    "$entries" update-result >receipt
+    sed '1d' receipt >checked
+    mv checked "$out/sha-guard.json"
+    head -n1 receipt
+    exit 0
+fi
+
+if [ "$mode" = units ]; then
+    units=${MAKOTO_GUARD_UNITS:-$(literal_build release/guard_units)}
+    "$entries" unit-jobs >requests
+    observe() {
+        "${PYTHON:-python3}" -IB "$release/composition.py" --guard-unit-traces image core "$@"
+    }
+    observe requests >traces
+    "$entries" unit-edit >edit
+    observe --changed edit >changed-slot
+    "$entries" unit-rows >rows
+    "$entries" unit-body >raw
+    "$units" rows raw release/guard_indirect.lean.inc release/guard_indirect_unit.lean.inc >generated
+    jq -erj '.[1]' generated >out/UnitGuardWrites.lean
+    sh "$release/guard_observer/compile.sh" "$out/UnitGuardWrites.lean" "$out"
+    cp out/UnitGuardWrites.lean compiled
+    "$entries" unit-result >receipt
+    sed '1d' receipt >checked
+    mv checked out/unit-guards.json
+    head -n1 receipt
+    exit 0
+fi
+
+# Replay only the optimized object candidate. The closed-call observer
+# independently replays the Text fixture domains in its own directory.
+text_object() (
+    tables=${MAKOTO_CORE_TABLES:-$(literal_build core_tables)}
+    object=${MAKOTO_TEXT_OBJECT:-$(literal_build text_object)}
+    "$tables" select core "$native/text_object/core.json" ranges image >selected
+    "$object" bindings index image >bindings
+    "$object" optimized selected links bindings "$native/TextObject.lean.inc" >packet
+    mkdir -p "$out/object"
+    tail -n+2 packet >out/object/TextObjectCandidate.lean
+    cd "$formal"
+    export LEAN_PATH="$out/object:$formal/.lake/build/lib/lean"
+    for module in TextCopy TextObject TextObjectCandidate; do
+        dir=$native
+        if [ "$module" = TextObjectCandidate ]; then dir=$out/object; fi
+        lake env lean -DwarningAsError=true -R "$dir" -o "$out/object/$module.olean" "$dir/$module.lean"
+    done
+    lake env leanchecker TextObjectCandidate
+)
+
 case "$mode" in
+    text)
+        family=text
+        windows=${MAKOTO_GUARD_WINDOWS:-$(literal_build release/guard_windows)}
+        text_object
+        sh "$release/text_fixture_progress.sh" --domains-only image core "$out/domains" >/dev/null
+        module=TextGuard
+        report=text-guards.json ;;
     initial)
         family=init
         initial=${MAKOTO_INITIAL_EFFECTS:-$(literal_build initial_effects)}
@@ -56,6 +159,9 @@ trace() {
 }
 render() {
     case "$family" in
+        text)
+            src=release/guard_windows
+            "$windows" text rows raw "$src/Text.lean.inc" "$src/TextFixture.lean.inc" "$src/Text.json.in" ;;
         sha|frame)
             src=release/guard_units
             if [ "$family" = frame ]; then prefix=Frame; else prefix=Closed; fi
@@ -82,6 +188,11 @@ else
     while read -r pc skip size metadata; do
         printf '%s' "$metadata" >request
         dd if=code of=raw bs=4 skip="$skip" count="$size" 2>dd.log || { cat dd.log >&2; exit 1; }
+        if [ "$family" = text ]; then
+            mv request rows
+            render >"packet-$pc"
+            continue
+        fi
         if [ "$family" = frame ]; then trace guard request >trace; else trace guard raw >trace; fi
         "$entries" observations >rows
         render >generated
@@ -93,7 +204,12 @@ else
 fi
 "$entries" gather >complete
 jq -erj '.source' complete >"out/$module.lean"
-sh "$release/guard_observer/compile.sh" "$out/$module.lean" "$out"
+if [ "$family" = text ]; then
+    deps="$out:$out/domains:$out/object:$formal/.lake/build/lib/lean"
+    sh "$release/guard_observer/compile.sh" "$out/$module.lean" "$out" "$deps" plain
+else
+    sh "$release/guard_observer/compile.sh" "$out/$module.lean" "$out"
+fi
 cp "out/$module.lean" compiled
 "$entries" result >receipt
 sed '1d' receipt >checked

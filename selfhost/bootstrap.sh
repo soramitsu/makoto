@@ -102,6 +102,7 @@ done
 "$here/port-pins-test.sh" "$work/makoto-package"
 "$here/contract-attribute-test.sh" "$work/makoto-seed" "$work/makoto-checked" "$work/makoto-package"
 "$here/collections-client-test.sh" "$work/makoto-package" "$work/makoto-seed" "$work/makoto-checked"
+sh "$here/byte-map-client-test.sh" "$work/makoto-package" "$work/makoto-seed" "$work/makoto-checked"
 for suite in standard environment owned-results string-import numeric-import standard-client net-import; do
     "$here/$suite-test.sh" "$work/makoto-package" "$work/makoto-checked"
 done
@@ -131,7 +132,9 @@ done
 CHECKED=0 sh "$here/ghost-forward-test.sh" "$work/makoto-seed"
 CHECKED=1 sh "$here/ghost-forward-test.sh" "$work/makoto-checked"
 sh "$here/composite-proposals-test.sh" "$work/makoto-checked"
-for suite in quad-view conditional-chain local-byte-row guard-right insert-row qualified; do
+for suite in big-record big-unsigned-array named-rows nested-vector-loans index-view quad-fields fresh-option-record \
+    empty-u64 grouped-conditional root-companion signed-subrange word-slice-proposals optional-proposals \
+    fresh-owned-option nested-value record-vector-option quad-view conditional-chain local-byte-row guard-right insert-row qualified; do
     sh "$here/$suite-test.sh" "$work/makoto-seed" "$work/makoto-checked"
 done
 "$here/module-graph-test.sh" "$work/makoto-seed" "$work/makoto-checked"
@@ -313,6 +316,33 @@ sh "$here/source-fixed-words-test.sh" "$work/makoto-derive" "$work/makoto-packag
 sh "$here/source-fixed-records-test.sh" "$work/makoto-derive" "$work/makoto-package"
 sh "$here/source-counted-arrays-test.sh" "$work/makoto-derive" "$work/makoto-package"
 sh "$here/source-counted-steps-test.sh" "$work/makoto-derive" "$work/makoto-package"
+sh "$here/source-word-results-test.sh" "$work/makoto-derive" "$work/makoto-package"
+sh "$here/source-counted-ranges-test.sh" "$work/makoto-derive" "$work/makoto-package"
+sh "$here/source-option-record-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-byte-reads-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-array-types-test.sh" "$work/makoto-derive" "$work/makoto-package"
+sh "$here/source-big-bits-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-word-product-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-byte-slices-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-byte-vectors-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-byte-ranges-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-index-vectors-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-terminators-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-ordering-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-u32-vectors-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-boolean-arms-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-record-forward-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-little-endian-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-byte-library-test.sh" "$work/makoto-derive" "$work/makoto-package"
+sh "$here/source-file-buffer-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-integer-vectors-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-integer-literals-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-integer-ranges-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-integer-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-linked-scripts-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-linked-lemma-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-record-progress-test.sh" "$work/makoto-derive" "$work/makoto-package" "$here/../std"
+sh "$here/source-payload-test.sh" "$work/makoto-derive" "$here/../std" "$work/makoto-package"
 sh "$here/source-last-windows-test.sh" "$work/makoto-derive" "$work/makoto-package"
 sh "$here/source-field-rollback-test.sh" "$work/makoto-derive" "$work/makoto-package"
 sh "$here/source-cyclic-field-test.sh" "$work/makoto-derive" "$work/makoto-package"
@@ -361,9 +391,12 @@ sh "$here/source-http-field-test.sh" "$work/makoto-derive" "$work/makoto-package
 sh "$here/source-decimal-test.sh" "$work/makoto-derive" "$work/makoto-package"
 "$here/source-release-test.sh" "$work"
 sh "$here/grouped-identity-test.sh" "$work"
+sh "$here/check-frontend-test.sh" "$work/tool-build/check-frontend" "$work/makoto-validate" "$work/makoto-checked"
 sh "$here/share-test.sh" "$work/tool-build/select-rules"
 "$here/constructor-producer-test.sh" "$work/makoto-reissue"
 "$here/selector-eligibility-test.sh" "$work/makoto-reissue"
+"$here/selector-order-test.sh" "$work/makoto-reissue"
+"$here/repeat-budget-test.sh" "$work/makoto-reissue"
 "$here/sparse-replay-test.sh" "$work/makoto-derive" "$work/makoto-seed"
 "$here/revision-test.sh" "$work/makoto-derive"
 if [ "$1" = --snapshot ]; then
@@ -393,6 +426,19 @@ if [ "$1" = --snapshot ]; then
     "$work/makoto-derive" verify-locked-v1 "$work/tool-build/package" "$work/package.seed.lock" "$here/source-pinned/package.stream" --build > "$work/locked-driver.c"
     cmp "$work/locked-driver.c" "$work/tool-build/package.c"
     echo 'Verified both source packages and reproduced both C translations.'
+    # Check both the projection generator and the compiler it produced.
+    # Regenerate each inventory from the locked package before comparing C.
+    validation_pins=$here/source-pinned
+    for name in check_frontend validation; do
+        emitted=$name
+        if [ "$name" = validation ]; then emitted=validate; fi
+        "$work/makoto-derive" verify-locked-v1 "$work/tool-build/$name" \
+            "$validation_pins/$name.sources" "$validation_pins/$name.stream" \
+            --build > "$work/$name.verified.c"
+        cmp "$work/$name.verified.c" "$work/tool-build/$emitted.c"
+    done
+    cmp "$validation_pins/validation.sources" "$work/validate.seed.lock"
+    echo 'Verified the frontend generator and reproduced the silent checker.'
     "$here/verifier-test.sh" "$work"
 fi
 for compiler in makoto-seed makoto-checked; do

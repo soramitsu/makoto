@@ -8,20 +8,16 @@ certificate replay and room_verify.py for fresh Lean and LLVM checks.
 import argparse
 import json
 from pathlib import Path
-import re
 import shutil
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 if __package__:
-    from . import (carry_run, carry_verify, pay_verify, room_core,
-                   source, verify)
+    from . import carry_run, carry_verify, pay_verify, verify
 else:
     import carry_run
     import carry_verify
     import pay_verify
-    import room_core
-    import source
     import verify
 
 # verify adds the benchmark directory from this checkout to sys.path.
@@ -34,7 +30,7 @@ import room_linux
 
 HERE = Path(__file__).resolve().parent
 require = verify.require
-expect = source.expect
+expect = verify.expect
 digest = mixes.digest
 MANIFESTS = {
     "run": "68298d71ee374b2caab39110fe529c951b9d70de00628c3858196216f8d623de",
@@ -222,7 +218,7 @@ def check_sources(root, report, *, proof_dir="room-proof"):
     proof = report["capacity"]
     expect("capacity manifest", proof["manifest_sha256"], MANIFESTS["room-run"])
     raw = mixes.arm.linked(run / "measure")
-    core, record = room_core.generate(run / "package", root / "pay-run/package", True)
+    core, record = verify.related_core("room", run / "package", root / "pay-run/package")
     loop, paths = verify.arm.generated("room", raw, "RoomIteration.lean.in")
     for name, text in [("RoomCore.lean", core), ("RoomIteration.lean", loop)]:
         expect("generated " + name, report["source"][name], verify.digest(text.encode()))
@@ -246,13 +242,7 @@ def check_sources(root, report, *, proof_dir="room-proof"):
 
 
 def check_controls(root):
-    # Read only the names from the regenerated driver. Never import or run it.
-    driver = (root / "package/rejection/mutants.py").read_text(encoding="utf-8")
-    names = re.findall(r"""^\s*(?:\{'name': '|name=")([\w-]+)""", driver, re.MULTILINE)
-    log = (root / "checks/source-mutations.log").read_text(encoding="utf-8").splitlines()
-    require(len(names) == len(set(names)) == 38, "wrong mutation inventory")
-    expect("source mutations", [line.split("\t")[:3] for line in log],
-           [["baseline", "ACCEPTED", "exit=0"]] + [[name, "REJECTED", "exit=1"] for name in names])
+    verify.source_rejections(root, "room")
     controls = load(root / "checks/controls.json")
     expect("projection controls", [controls["count"], len(set(controls["rejected"])), controls["core"],
                                    controls["ofuda_sha256"], controls["linked_sha256"],
@@ -351,7 +341,7 @@ def archive_inputs(base, carry, payment, archive, tools):
         carry_run.check_source(variant / "package", original, work / "expected")
         body = mixes.check_inputs(variant, mixes.carry_fixture(variant))
 
-        release = Path("package/target/release") / source.PACKAGE
+        release = Path("package/target/release") / verify.NAME
         receipt = release.with_suffix(".ofuda")
         blob = next((current / release.with_suffix(".evidence")).iterdir())
         for name, data, label, reason in [

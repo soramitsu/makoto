@@ -1,0 +1,186 @@
+// Freeze each untrusted file before passing the recording to the independent
+// execution checker. Only data files are allowed, in a fixed 33-part tree.
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_fields::column;
+use std::decimal::digits;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::file_copy::inspect;
+use std::file_copy::copy_new;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::ordered_object;
+use std::little_endian::load64;
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn file(index: usize) -> Option<Vec<u8>> uses alloc {
+    let files = b"opening.bin steps.log control.bin heap.bin heap-counts.bin instructions.bin out pc.bin memory.bin";
+    let part = column(&files,index,32)?;
+    copy(&files[part.start..part.end])
+}
+
+// The six top-level records precede the numbered segments. Each
+// segment always contains the state, PC trace and memory trace.
+fn name(root: bool, index: usize) -> Option<Vec<u8>> uses alloc {
+    if root {
+        if index < 6 { return file(index); }
+        return digits((index-6) as u64);
+    }
+    if index >= 3 { return None; }
+    file(6+index)
+}
+
+fn inventory(handle: i64, root: bool) -> bool uses alloc,fs {
+    let count = if root { 39usize } else { 3usize };
+    let mut seen = [false;39];
+    let mut buffer = [0u8;4096];
+    for i in 0usize..count {
+        let n = os_dir_next(handle,&mut buffer);
+        if n <= 0 || n > 4096 { return false; }
+        let mut found = false;
+        for j in 0usize..count {
+            let want = match name(root,j) { Some(s) => s, None => { return false; }, };
+            if equal(&buffer[0..n as usize],&want) {
+                if j >= 39 || seen[j] { return false; }
+                seen[j] = true;
+                found = true;
+            }
+        }
+        if !found { return false; }
+    }
+    let extra = os_dir_next(handle,&mut buffer);
+    extra == 0
+}
+
+fn matches(handle: i64, dir: &[u8]) -> bool uses fs {
+    let mut opened = [0u8;64];
+    let mut named = [0u8;64];
+    let a = os_file_stat(handle,&mut opened);
+    let b = os_path_stat(&dir,dir.len(),&mut named);
+    a == 64 && b == 64 && equal(&opened,&named)
+}
+
+fn record(source: &[u8], dest: &[u8], leaf: &[u8], stamp: &[u8], limit: u64)
+    -> Option<Vec<u8>> uses fs,alloc,io
+{
+    if stamp.len() != 64 || load64(&stamp,24) == 0 || load64(&stamp,24) > limit {
+        let message = concat(b"invalid ",&leaf)?;
+        return fail(&message);
+    }
+    let data = match copy_new(&source,&stamp,&dest,limit) {
+        Ok(data) => data,
+        Err(_) => {
+            let message = concat(b"changed ",&leaf)?;
+            return fail(&message);
+        },
+    };
+    let mut fields: Vec<u8> = vec_new();
+    add_unsigned(&mut fields,b"bytes",data.size)?;
+    add(&mut fields,b"sha256",&data.hash,true)?;
+    ordered_object(&fields)
+}
+
+fn records(handle: i64, src: &[u8], dst: &[u8], part: &[u8], out: &mut Vec<u8>)
+    -> Option<()> uses fs,alloc,io
+{
+    let root = part.len() == 0;
+    if !inventory(handle,root) {
+        fail(b"unexpected proof data")?;
+        return None;
+    }
+    let limits = [50542544u64,4096,712,67108864,96,2147483648,4000000,8000000,4000000];
+    let count = if root { 6usize } else { 3usize };
+    for i in 0usize..count {
+        let index = if root { i } else { 6+i };
+        if index >= 9 { return None; }
+        let leaf = file(index)?;
+        let source = path(&src,&leaf)?;
+        let dest = path(&dst,&leaf)?;
+        let key = if root { copy(&leaf)? } else { path(&part,&leaf)? };
+        if !matches(handle,&src) { fail(b"changed directory")?; return None; }
+        let stamp = match inspect(&source) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let reason = concat(b"invalid ",&leaf)?;
+                fail(&reason)?;
+                return None;
+            },
+        };
+        let info = record(&source,&dest,&leaf,&stamp,limits[index])?;
+        if !matches(handle,&src) { fail(b"changed directory")?; return None; }
+        add(&mut out,&key,&info,false)?;
+    }
+    Some(())
+}
+
+fn segment(src: &[u8], dst: &[u8], part: &[u8], out: &mut Vec<u8>)
+    -> Option<()> uses fs,alloc,io
+{
+    let from = path(&src,&part)?;
+    let to = path(&dst,&part)?;
+    let made = os_mkdir(&to,to.len());
+    if made < 0 { return None; }
+    let h = os_open(&from,from.len(),7);
+    if h < 0 { fail(b"OSError")?; return None; }
+    let ok = records(h,&from,&to,&part,&mut out);
+    let closed = os_close(h);
+    if closed < 0 { return None; }
+    ok
+}
+
+fn freeze(handle: i64, src: &[u8], dst: &[u8]) -> Option<Vec<u8>> uses fs,alloc,io {
+    let mut fields: Vec<u8> = vec_new();
+    records(handle,&src,&dst,b"",&mut fields)?;
+    for i in 0usize..33 {
+        let part = digits(i as u64)?;
+        if !matches(handle,&src) { return fail(b"changed directory"); }
+        segment(&src,&dst,&part,&mut fields)?;
+    }
+    if !matches(handle,&src) { return fail(b"changed directory"); }
+    ordered_object(&fields)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let src = path_argument(2)?;
+    // The controls use separate invocations to replace a file between
+    // inspection and copying. Production always obtains its own snapshot.
+    if equal(&mode,b"inspect") {
+        let stamp = match inspect(&src) { Ok(s) => s, Err(_) => { return None; }, };
+        return copy(&stamp);
+    }
+    let dst = path_argument(3)?;
+    if equal(&mode,b"control") {
+        let stamp = read_argument(4,64)?;
+        return record(&src,&dst,b"control.bin",&stamp,712);
+    }
+    if !equal(&mode,b"freeze") { return None; }
+    let made = os_mkdir(&dst,dst.len());
+    if made < 0 {
+        if made == -17 { return fail(b"FileExistsError"); }
+        return fail(b"OSError");
+    }
+    let handle = os_open(&src,src.len(),7);
+    if handle < 0 { return fail(b"OSError"); }
+    let files = freeze(handle,&src,&dst);
+    let closed = os_close(handle);
+    if closed < 0 { return None; }
+    files
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(out) => { print_bytes(&out); 0 }, None => 1, }
+}

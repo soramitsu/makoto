@@ -1,3 +1,5 @@
+mod grammar;
+mod receipt;
 mod machine;
 mod interpretation;
 mod projection;
@@ -10,8 +12,35 @@ fn file(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
     read_argument(i,67108864)
 }
 
-fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
+    let source = equal(&mode,b"source");
+    let syntax = equal(&mode,b"syntax");
+    if source || syntax || equal(&mode,b"syntax-controls") {
+        let mut extra = [0u8;1];
+        let end = if source { 6usize } else { 4usize };
+        let more = os_arg(end,&mut extra);
+        if more != -2 { return None; }
+        let pattern = file(3)?;
+        let digest = std::sha256::hex(&pattern);
+        if !equal(&digest,b"943055f05cf9461647f745030fe165f3e108a813eaefb9885424e94d297a4f07") {
+            eprint_bytes(b"baseline syntax changed\n");
+            return None;
+        }
+        if source {
+            let pkg = path_argument(2)?;
+            let tree = path_argument(4)?;
+            let core = path_argument(5)?;
+            return receipt::check(&pkg,&pattern,&tree,&core);
+        }
+        let input = file(2)?;
+        let doc = std::json_order::sorted_utf8(&input)?;
+        if syntax {
+            grammar::check(&doc,&pattern)?;
+            return std::bytes::copy(b"ok");
+        }
+        return grammar::controls(&doc,&pattern);
+    }
     let raw = file(2)?;
     if equal(&mode,b"machine") { return machine::mutations(&raw); }
     if equal(&mode,b"translate") {

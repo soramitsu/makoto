@@ -1,0 +1,339 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_string::encode;
+use std::template::render_two;
+use std::template::render_three;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+
+fn function(doc: &[u8], id: usize) -> Option<Vec<u8>> uses alloc {
+    encoded(&doc,item(&doc,field(&doc,0,b"fns"),id))
+}
+
+fn unique(doc: &[u8], id: usize, name: &[u8]) -> Option<()> uses alloc {
+    let fns = array_offsets(&doc,field(&doc,0,b"fns"))?;
+    if id >= fns.len() { return None; }
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let q = field(&doc,fns[i],b"name");
+        let local = is_value(&doc,field(&doc,q,b"module"),b"\"reconciliation\"");
+        if (local && is_value(&doc,field(&doc,q,b"name"),&name)) != (i == id) { return None; }
+    }
+    Some(())
+}
+
+fn add_term(out: &mut Writer, key: &[u8], expr: &[u8]) -> Option<()> uses alloc {
+    let value = encode(&expr)?;
+    put(&mut out,&key);
+    put(&mut out,&value);
+    Some(())
+}
+
+fn count(sites: &mut Writer, key: &[u8], doc: &[u8]) -> Option<()> uses alloc {
+    let index = std::core_sites::scan(&doc,field(&doc,0,b"body"))?;
+    let size = std::decimal::digits(index.statements.len() as u64)?;
+    put(&mut sites,&key);
+    put(&mut sites,&size);
+    Some(())
+}
+
+pub fn project(doc: &[u8], profile: &[u8]) -> Option<Vec<u8>> {
+    let original = equal(&profile,b"baseline");
+    let carry = equal(&profile,b"carry");
+    let payment = equal(&profile,b"payment");
+    let grouped = equal(&profile,b"grouped") || equal(&profile,b"count");
+    let room = grouped || equal(&profile,b"room");
+    if !original && !carry && !payment && !room { return None; }
+    unique(&doc,13,b"\"add_wide\"")?;
+    unique(&doc,6,b"\"record_one\"")?;
+    unique(&doc,7,b"\"record_batch\"")?;
+    let helper = function(&doc,13)?;
+    let row = function(&doc,6)?;
+    let batch = function(&doc,7)?;
+    let mut out = writer();
+    let mut sites = writer();
+    count(&mut sites,b"{\"add_wide\":",&helper)?;
+    count(&mut sites,b",\"record_one\":",&row)?;
+    count(&mut sites,b",\"record_batch\":",&batch)?;
+    let add = if original { translate::scalar_function(&helper,b"baseline-add")? }
+        else { translate::expression(&helper,0,false,false)? };
+    let checked = if original || carry { translate::scalar_function(&row,b"baseline-record")? }
+        else { translate::record(&row,grouped,false)? };
+    add_term(&mut out,b"{\"ADD\":",&add)?;
+    add_term(&mut out,b",\"ROW\":",&checked)?;
+    if room {
+        unique(&doc,15,b"\"has_room\"")?;
+        unique(&doc,16,b"\"add_room\"")?;
+        unique(&doc,17,b"\"record_room\"")?;
+        let test = function(&doc,15)?;
+        let sum = function(&doc,16)?;
+        let record = function(&doc,17)?;
+        count(&mut sites,b",\"has_room\":",&test)?;
+        count(&mut sites,b",\"add_room\":",&sum)?;
+        count(&mut sites,b",\"record_room\":",&record)?;
+        let has = translate::scalar_function(&test,b"headroom")?;
+        let unwrapped = translate::expression(&sum,0,true,false)?;
+        let fast = if grouped { translate::record(&record,true,true)? }
+            else { translate::scalar_function(&record,b"headroom-record")? };
+        add_term(&mut out,b",\"HAS\":",&has)?;
+        add_term(&mut out,b",\"ROOM_ADD\":",&unwrapped)?;
+        add_term(&mut out,b",\"ROOM_RECORD\":",&fast)?;
+    }
+    let terms = translate::batch(&batch,room)?;
+    let rows = array_offsets(&terms,0)?;
+    if rows.len() != 5 || !is_value(&terms,rows[0],b"\"ok\"") { return None; }
+    put(&mut out,b",\"ENTRY\":");
+    put_json(&mut out,&terms,rows[1])?;
+    if room {
+        put(&mut out,b",\"FAST\":");
+        put_json(&mut out,&terms,rows[2])?;
+        put(&mut out,b",\"SLOW\":");
+    } else { put(&mut out,b",\"ITERATION\":"); }
+    put_json(&mut out,&terms,rows[3])?;
+    put(&mut out,b"}");
+    put(&mut sites,b"}");
+    let expressions = finish(out)?;
+    let visited = finish(sites)?;
+    let bounds = encoded(&terms,rows[4])?;
+    let response = render_three(b"[@0@,@1@,@2@]",&expressions,&visited,&bounds)?;
+    if response.len() == 0 { return None; }
+    Some(response)
+}
+
+fn batch_term(batch: &[u8], room: bool, index: usize) -> Option<Vec<u8>> uses alloc {
+    let result_doc = translate::batch(&batch,room)?;
+    let entries = array_offsets(&result_doc,0)?;
+    if index == 0 {
+        if entries.len() != 2 || !is_value(&result_doc,entries[0],b"\"error\"") { return None; }
+        return string(&result_doc,entries[1]);
+    }
+    if entries.len() != 5 || index > 3 || !is_value(&result_doc,entries[0],b"\"ok\"") { return None; }
+    string(&result_doc,entries[index])
+}
+
+fn interpret_edit(doc: &[u8], i: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if i == 4 {
+        let add = function(&doc,13)?;
+        return translate::scalar_function(&add,b"probe-add");
+    }
+    if i < 4 {
+        let batch = function(&doc,7)?;
+        return batch_term(&batch,false,0);
+    }
+    if equal(&key,b"ROW") {
+        let row = function(&doc,6)?;
+        return translate::scalar_function(&row,b"baseline-record");
+    }
+    if equal(&key,b"ADD") {
+        let add = function(&doc,13)?;
+        return translate::scalar_function(&add,b"baseline-add");
+    }
+    let batch = function(&doc,7)?;
+    if equal(&key,b"ENTRY") { return batch_term(&batch,false,1); }
+    if equal(&key,b"ITERATION") { return batch_term(&batch,false,3); }
+    None
+}
+
+pub fn controls(doc: &[u8], parts: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    let tests = array_offsets(&plan,0)?;
+    if tests.len() != 13 { return None; }
+    let mut labels = std::byte_pool::pool();
+    let mut failed = writer();
+    let mut passed = writer();
+    let mut trees = writer();
+    for i in 0usize..tests.len() {
+        if i >= tests.len() { return None; }
+        let cells = array_offsets(&plan,tests[i])?;
+        if cells.len() != 5 { return None; }
+        let name = string(&plan,cells[0])?;
+        let label = std::byte_pool::intern(&mut labels,&name)?;
+        if label != i || name.len() == 0 { return None; }
+        let key = string(&plan,cells[1])?;
+        let start = std::json_value::unsigned(&plan,cells[2])?;
+        let end = std::json_value::unsigned(&plan,cells[3])?;
+        if start >= end || end > doc.len() as u64 || std::json::end(&doc,start as usize) as u64 != end { return None; }
+        let value = string(&plan,cells[4])?;
+        let edited = std::json_edit::replace_value(&doc,start as usize,&value)?;
+        if equal(&doc,&edited) { return None; }
+        let observed = interpret_edit(&edited,i,&key)?;
+        if i < 5 {
+            if key.len() == 0 || std::bytes::find(&observed,&key,0) >= observed.len() { return None; }
+            if i != 0 { put(&mut failed,b","); }
+            put_json(&mut failed,&plan,cells[0])?;
+        } else {
+            let original = string(&parts,field(&parts,0,&key))?;
+            if equal(&original,&observed) { return None; }
+            if i != 5 {
+                put(&mut trees,b",");
+                put(&mut passed,b",");
+            }
+            put_json(&mut passed,&plan,cells[0])?;
+            put_json(&mut trees,&plan,cells[0])?;
+            put(&mut trees,b":");
+            let expr = encode(&observed)?;
+            put(&mut trees,&expr);
+        }
+    }
+    let syntax = finish(failed)?;
+    let semantic = finish(passed)?;
+    let changed = finish(trees)?;
+    let answer = render_three(b"[{@0@},{\"structural\":[@1@],\"semantic\":[@2@]}]",&changed,&syntax,&semantic)?;
+    if answer.len() == 0 { return None; }
+    Some(answer)
+}
+
+fn replace_term(text: &[u8], parts: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let term = string(&parts,field(&parts,0,&key))?;
+    if term.len() == 0 { return None; }
+    let marker = std::template::render_one(b"@@@0@@@",&key)?;
+    replace_unique(&text,&marker,&term)
+}
+
+pub fn baseline(parts: &[u8], template: &[u8], examples: &[u8]) -> Option<Vec<u8>> {
+    let a = replace_term(&template,&parts,b"ADD")?;
+    let b = replace_term(&a,&parts,b"ROW")?;
+    let c = replace_term(&b,&parts,b"ENTRY")?;
+    let d = replace_term(&c,&parts,b"ITERATION")?;
+    let text = replace_unique(&d,b"@CONTROLS@",&examples)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn capacity_edit(doc: &[u8], id: u64, i: usize) -> Option<Vec<u8>> uses alloc {
+    let body = field(&doc,0,b"body");
+    let index = std::core_sites::scan(&doc,body)?;
+    let stmt = std::core_sites::find(&index,id)?;
+    let op = std::json_value::at_path(&doc,stmt,b"[\"kind\",\"Let\",\"rv\",\"Binary\"]",0)?;
+    let modified = if i == 6 {
+        let lhs = encoded(&doc,field(&doc,op,b"lhs"))?;
+        let rhs = encoded(&doc,field(&doc,op,b"rhs"))?;
+        let first = std::json_edit::replace_at(&doc,op,b"/lhs",&rhs)?;
+        std::json_edit::replace_at(&first,op,b"/rhs",&lhs)?
+    } else {
+        let value = if i == 1 { copy(b"\"Add\"")? } else if i == 3 || i == 4 { copy(b"\"Eq\"")? }
+            else { copy(b"\"Le\"")? };
+        std::json_edit::replace_at(&doc,op,b"/op",&value)?
+    };
+    if std::core_body::same(&doc,body,&modified,field(&modified,0,b"body"))? { return None; }
+    if i == 0 { return translate::scalar_function(&modified,b"headroom"); }
+    if i <= 2 { return translate::expression(&modified,0,true,false); }
+    if i <= 4 { return translate::scalar_function(&modified,b"headroom-record"); }
+    if i == 5 { return batch_term(&modified,true,1); }
+    batch_term(&modified,true,2)
+}
+
+fn capacity_example(name: &[u8], expr: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let source = if i == 0 {
+        render_two(b"@0@ (t : Totals) (count : Word) : Option Bool :=\n  @1@\nexample : (@0@ zero 1) ≠ (roomCoreHas zero 1) := by decide +kernel\n",&name,&expr)?
+    } else if i <= 2 {
+        let args = if i == 1 { copy(b"0 top 1")? } else { copy(b"0 0 0")? };
+        render_three(b"@0@ (hi lo v : Word) : Option (Word × Word) :=\n  @1@\nexample : (@0@ @2@) ≠ (roomCoreAdd @2@) := by decide +kernel\n",&name,&expr,&args)?
+    } else if i <= 4 {
+        let args = if i == 3 { copy(b"zero { paymentRow with w := 1 } 1")? } else { copy(b"zero paymentRow 1")? };
+        render_three(b"@0@ (t : Totals) (r : Row) (remaining : Word) : Option (Totals × Nat) :=\n  @1@\nexample : (@0@ @2@).map Prod.snd ≠ (roomCoreRecord @2@).map Prod.snd := by decide +kernel\n",&name,&expr,&args)?
+    } else if i == 5 {
+        render_two(b"@0@ (n : Lengths) (t : Totals) : Option RoomDispatch :=\n  @1@\nexample : (@0@ unitShape zero).map dispatchCode ≠ (roomCoreEntry unitShape zero).map dispatchCode := by decide +kernel\n",&name,&expr)?
+    } else {
+        render_two(b"@0@ (n : Lengths) (i : Word) (caller t : Totals) (r : Row) : Option (Exit Totals) :=\n  @1@\nexample : (@0@ unitShape 0 zero zero paymentRow).isSome ≠ (roomCoreFast unitShape 0 zero zero paymentRow).isSome := by decide +kernel\n",&name,&expr)?
+    };
+    std::bytes::concat(b"\nset_option linter.unusedVariables false in\nprivate def ",&source)
+}
+
+fn same_term(pair: &[u8], prior: usize, current: usize, key: &[u8], now: &[u8]) -> Option<()> uses alloc {
+    let before = field(&pair,prior,&key);
+    let after = field(&pair,current,&now);
+    if !std::json_value::same(&pair,before,after) { return None; }
+    let text = string(&pair,after)?;
+    if text.len() == 0 { return None; }
+    Some(())
+}
+
+pub fn room_module(doc: &[u8], pair: &[u8], template: &[u8], controls: bool) -> Option<Vec<u8>> {
+    let roots = array_offsets(&pair,0)?;
+    if roots.len() != 2 { return None; }
+    same_term(&pair,roots[0],roots[1],b"ADD",b"ADD")?;
+    same_term(&pair,roots[0],roots[1],b"ROW",b"ROW")?;
+    same_term(&pair,roots[0],roots[1],b"ITERATION",b"SLOW")?;
+    let parts = encoded(&pair,roots[1])?;
+    let a = replace_term(&template,&parts,b"HAS")?;
+    let b = replace_term(&a,&parts,b"ROOM_ADD")?;
+    let c = replace_term(&b,&parts,b"ROOM_RECORD")?;
+    let d = replace_term(&c,&parts,b"ENTRY")?;
+    let e = replace_term(&d,&parts,b"FAST")?;
+    let fallback = string(&parts,field(&parts,0,b"SLOW"))?;
+    let slow = replace_all(&fallback,b"coreRecord ",b"payRecord ")?;
+    let f = replace_unique(&e,b"@SLOW@",&slow)?;
+    let mut tests = writer();
+    let labels = if controls {
+        copy(b"[\"wrongThreshold\",\"checkedLow\",\"equalCarry\",\"waiverPriority\",\"wrongAssessment\",\"wrongEntry\",\"reverseRemaining\"]")?
+    } else { copy(b"[]")? };
+    if controls {
+        let sites = [27u64,6,7,57,81,36,63];
+        let ids = [15usize,16,16,17,17,7,7];
+        let keys = b"[\"HAS\",\"ROOM_ADD\",\"ROOM_ADD\",\"ROOM_RECORD\",\"ROOM_RECORD\",\"ENTRY\",\"FAST\"]";
+        for i in 0usize..7 {
+            if i >= sites.len() || i >= ids.len() { return None; }
+            let target = function(&doc,ids[i])?;
+            let changed = capacity_edit(&target,sites[i],i)?;
+            let key = string(&keys,item(&keys,0,i))?;
+            let prior = string(&parts,field(&parts,0,&key))?;
+            if equal(&prior,&changed) { return None; }
+            let name = string(&labels,item(&labels,0,i))?;
+            let example_text = capacity_example(&name,&changed,i)?;
+            put(&mut tests,&example_text);
+        }
+    }
+    let examples = finish(tests)?;
+    let rendered = replace_unique(&f,b"@CONTROLS@",&examples)?;
+    let code = encode(&rendered)?;
+    let out = render_two(b"[@0@,@1@]",&code,&labels)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn related(profile: &[u8], doc: &[u8], previous: &[u8], template: &[u8], controls: bool)
+    -> Option<Vec<u8>>
+{
+    let carry = equal(&profile,b"carry");
+    let payment = equal(&profile,b"payment");
+    let room = equal(&profile,b"room");
+    let grouped = equal(&profile,b"grouped");
+    let count_first = equal(&profile,b"count");
+    if !carry && !payment && !room && !grouped && !count_first { return None; }
+    let earlier = if room { copy(b"payment")? } else if grouped { copy(b"room")? }
+        else if count_first { copy(b"grouped")? } else { copy(b"baseline")? };
+    let current = project(&doc,&profile)?;
+    let baseline = project(&previous,&earlier)?;
+    let prior = encoded(&baseline,item(&baseline,0,0))?;
+    let parts = encoded(&current,item(&current,0,0))?;
+    let sites = encoded(&current,item(&current,0,1))?;
+    let bounds = encoded(&current,item(&current,0,2))?;
+    let pair = render_two(b"[@0@,@1@]",&prior,&parts)?;
+    let generated = if carry {
+        let helper = function(&doc,13)?;
+        carry::generate(&helper,&pair,&template,controls)?
+    } else if payment || grouped {
+        records::generate(&doc,&pair,&template,grouped,controls)?
+    } else if room {
+        room_module(&doc,&pair,&template,controls)?
+    } else {
+        let changes = if controls { count::observe(&doc,&bounds)? } else { copy(b"[]")? };
+        let complete = render_three(b"[@0@,@1@,@2@", &prior,&parts,&bounds)?;
+        let request = render_two(b"@0@,@1@]",&complete,&changes)?;
+        count::generate(&request,&template,controls)?
+    };
+    let result_bytes = render_three(b"[@0@,@1@,@2@]",&generated,&sites,&bounds)?;
+    if result_bytes.len() == 0 { return None; }
+    Some(result_bytes)
+}

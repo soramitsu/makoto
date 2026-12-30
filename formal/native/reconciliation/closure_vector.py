@@ -12,8 +12,7 @@ import integrated_build as build
 import integrated_float_trials as trial
 import integrated_policy as policy
 import operand_proofs as proof
-import execution_dimensions as dims
-from execution_dimensions import abi, check, read
+from operand_proofs import abi, check, read
 
 REPORT = "bd1286c269ea12e1ac80ac22eb725d53a3f1eba55a0a0b2254e812deb6bc95b1"
 FALSE = ["generated .nearestEven (-7) 2 = (-3,true)",
@@ -67,9 +66,9 @@ def execute(forms, binaries, *, jobs=3):
 
 
 def references(concrete,model,spans,files):
-    _,native = dims.pinned(concrete/"vector",vector.REPORT)
-    _,packed = dims.pinned(concrete/"vector-bits",vector.proof_plan("elements")["pin"])
-    _,decoder = dims.pinned(concrete/"vector-decode",vector.proof_plan("decoders")["pin"])
+    _,native = proof.pinned(concrete/"vector",vector.REPORT)
+    _,packed = proof.pinned(concrete/"vector-bits",vector.proof_plan("elements")["pin"])
+    _,decoder = proof.pinned(concrete/"vector-decode",vector.proof_plan("decoders")["pin"])
     for key in NAMES[:3]:
         check(decoder[key+".lean"]==files[key].encode(),"changed decoder proof")
     check(packed["ConcreteVectorBits.lean"]==decoder["ConcreteVectorBits.lean"],"changed bits")

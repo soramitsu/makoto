@@ -43,11 +43,10 @@ validate() {
 generation=$(validate)
 frame=$parent/$generation
 "$reader" compare "$frame/inputs/image" "$work/image" > "$work/packaging"
-engine=$here/frame_success_imports.py
-"${PYTHON:-python3}" -IB "$engine" --reader-observations "$frame" "$work/image" "$work"
+bash "$here/open_reader/observe.sh" "$frame" "$work/image" "$work"
 set -- "$work" "$frame" "$here" "$pin" "$work/image" "$full_file"
 "$checker" plan "$@" > "$work/plan"
-"${PYTHON:-python3}" -IB "$engine" --reader-replay "$full_file" "$work" "$stage"
+bash "$here/open_reader/replay.sh" "$full_file" "$work" "$stage"
 "$checker" report "$@" "$frame_file" "$stage" > "$tmp/$receipt"
 cmp "$frame_file" "$work/frame"
 cmp "$full_file" "$work/crc"

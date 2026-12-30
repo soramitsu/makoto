@@ -10,17 +10,15 @@ from zipfile import ZipFile
 import compiler_execution as compiler
 import dispatch_audit
 import regenerated_tokens as gen
-from path_evidence import digest
 import nofold_helpers
 import top_correction
 import regenerated_archive as base
 import security_replay
-import thumb_audit as thumb
 import thumb_reset
 
 HERE = Path(__file__).resolve().parent
 S1 = HERE.parents[1]/"lean/audit/S1"
-check, read = gen.check, gen.read
+check, read, digest = gen.check, gen.read, gen.digest
 SAIL = "762d64d21860df94961850fda0515c41a1e7704bb0f27509974b1bda4d5f01b7"
 RETAIL = "e8c7e9551496f833c9121cdc7a0d30ef3a5d5ac1016d29338392240a8414c7a7"
 CONTINUOUS = "771ef90c7629a6b54a26033dba8d4ce6f1bb594495ab6cbbabd3a080c065e7e6"
@@ -106,12 +104,12 @@ def condition(packet, archive):
     fetch, base, instr = (audit.checked(arm/name, pin).decode() for name, pin in sources.items())
     model = audit.checked(packet/"toolchain/arm-v9.4-a/armv9.c", audit.MODEL)
     c = {name: model[span].decode() for symbol, span in audit.c_index(model).items()
-         if (name := symbol[1:]) in audit.gate.C_NAMES}
+         if (name := symbol[1:]) in audit.C_NAMES}
     abi = audit.abi(model)
     del model
-    setup, links = audit.gate.setup(fetch, c)
-    tables = audit.gate.values(fetch, base, instr, c)
-    fields = audit.gate.dispatch(instr, c["__DecodeT16"])
+    setup, links = audit.setup(fetch, c)
+    tables = audit.values(fetch, base, instr, c)
+    fields = audit.dispatch(instr, c["__DecodeT16"])
     rows = audit.checked(archive/"observations.txt", audit.OBSERVED)
     record("condition", archive, saved, dict(
         abi=abi, c=c, setup=setup, observed=audit.certificate(tables, rows), claims=audit.THEOREMS,
@@ -170,18 +168,17 @@ def resets(packet, root):
     audit=root/"audit"
     artifact(collection,COLLECTION,"collection.json")
     report=artifact(audit,OBSERVED)
-    check(report["collection"]==COLLECTION and report["trace"]==thumb.TRACE_PINS,"reset inputs")
+    check(report["collection"]==COLLECTION and report["trace"]==thumb_reset.TRACE_PINS,"reset inputs")
     depth_readers(audit, HERE, "control-archive")
     reader_files("audit", audit, report["files"])
-    raw=thumb.checked(packet/"toolchain/arm-v9.4-a/armv9.c",thumb.MODEL)
-    models,first,second,sites=thumb.versions(raw)
+    raw=thumb_reset.checked(packet/"toolchain/arm-v9.4-a/armv9.c",thumb_reset.MODEL)
+    models,first,second,sites=thumb_reset.versions(raw)
     check((collection/"wrapper.patch").read_text()==first and (collection/"width.patch").read_text()==second
           and json.loads((collection/"sites.json").read_bytes())==sites,"changed patches")
-    check({name:thumb.read_plan(v) for name,v in models.items()}==thumb.EXPECT,"width consumers")
-    traces={k:json.loads(thumb.checked(collection/(k+".json"),v)) for k,v in thumb.TRACE_PINS.items()}
-    check((audit/"ThumbCases.lean").read_text()==thumb.proof(traces,thumb.EXPECT)[0],"reset goals")
-    check(json.loads((audit/"differences.json").read_bytes()) ==
-          json.loads(json.dumps(thumb.comparison(traces))),"different reset observations")
+    _,inputs=thumb_reset.width_proof(models,collection)
+    check((audit/"ThumbCases.lean").read_text()==inputs["cases"],"reset goals")
+    check(json.loads((audit/"differences.json").read_bytes())==inputs["differences"],
+          "different reset observations")
     print("Matched all reset observations and proof inputs.",flush=True)
 
 
@@ -350,7 +347,8 @@ def main():
             "--formals",c/"formals/formals.json","--archive",c/"bindings")
         run(HERE/"terminal_boot.py","--edges","--packet",old,"--model",c/"fixed/arm-v9.4-a/c/armv9.c",
             "--formals",c/"formals/formals.json","--archive",c/"edges")
-        run(HERE/"execution_formals.py","--packet",old,"--model",c/"fixed/arm-v9.4-a/c/armv9.c",
+        run(HERE/"operand_proofs.py","--run-formals","--packet",old,
+            "--model",c/"fixed/arm-v9.4-a/c/armv9.c",
             "--archive",c/"execution-formals")
         run(HERE/"terminal_boot.py","--calls","--packet",old,"--arm",a,"--archive",c/"terminal")
         run(HERE/"terminal_boot.py","--packet",old,"--arm",a,"--archive",c/"terminal-boot")

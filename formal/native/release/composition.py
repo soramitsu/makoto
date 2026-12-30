@@ -11,42 +11,22 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_binding import encoded, execution_bounds, failure_flow, frame_progress, run_checker, literal_replay, checksum_domains, forward_domains, release_lean
+from core_binding import encoded, execution_bounds, failure_flow, frame_progress, run_checker, literal_replay, checksum_domains, forward_domains, release_lean, sha_loans, sha_ranks
+from core_binding import check_containers, memory_domains
 from macho import PIN, linkage, signed, words
 from release.acyclic_progress import compile_module
 from macho import Image, require
 from norito import PACKAGE, ROOT, bind_source, command, parse_source_verification, sha, snapshot_source, write_json
 from native_suite import proof_sources, return_stage
 from package_closed import PackageCalls
+from core_closed import abi_layout, closed_theorem, execute
+from core_expr import Terms, boolean
+from core_stack import StackPointer, stack_read
 from utf8 import release_proof as utf8_release
-from release import (
-    sha_stream_bounds,
-    link_slot_memory,
-)
-from release.normal_effects import check_containers
 from norito import build as linked_build
 
 
 GUARD_FAMILIES = {"body", "reload", "normal", "flow", "linked", "typed"}
-
-
-def bind_revision_receipt(source, ofuda, replay, receipt, repositories):
-    """Run Git on the pinned commits. Makoto checks the tree and batch streams directly."""
-    def revision(mode, *inputs):
-        return run_checker("release/revision", [mode], inputs)
-
-    pins = json.loads(revision("plan", receipt, encoded(dict.fromkeys(repositories))))
-    snapshots, signatures = {}, {}
-    for name, pin in pins.items():
-        git = ["git", "-C", repositories[name]]
-        commit = pin["revision"]
-        resolved = subprocess.check_output([*git, "rev-parse", "--verify", commit + "^{commit}"])
-        signatures[name] = subprocess.run([*git, "verify-commit", commit], capture_output=True).returncode == 0
-        tree = subprocess.check_output([*git, "ls-tree", "-rz", "--full-tree", commit])
-        blobs = subprocess.check_output([*git, "cat-file", "--batch"], input=revision("objects", tree))
-        snapshots[name] = json.loads(revision("snapshot", tree, blobs, resolved, encoded(pin)))
-    return json.loads(revision("qualify", encoded(source), ofuda, replay, receipt,
-                               encoded(snapshots), encoded(signatures)))
 
 
 def guard_module(folder, name):
@@ -91,103 +71,28 @@ def join_guards(image, core, guards, names, imports, reports, folders, normal_sh
                 domain={"linked": reports["linked"]["domain"], "typed": reports["typed"]["domain"]})
 
 
-def inventory(image, core):
-    names = {pc: image.function(pc)[0] for pc in image.starts}
-    for index, (pc, _) in image.core_entries(core).items():
-        name = core["fns"][index]["name"]
-        names[pc] = name["module"] + "::" + name["name"]
+def transfer_observations(mode, image, core, checks=None):
     imports, probes = linkage(image)
-    calls = {}
-    external = {}
-    for start, caller in names.items():
-        body = image._function_bytes(start)
-        for index, word in enumerate(words(body)):
-            if word >> 26 not in (5, 37):
-                continue
-            pc = start + index * 4
-            target = pc + 4 * signed(word % (1 << 26), 26)
-            if not (word >> 31 or not start <= target < start + len(body)):
-                continue
-            if target in names:
-                table, name = calls, names[target]
-            elif target in imports:
-                table, name = external, imports[target]
-            else:
-                raise ValueError(f"unknown transfer from {pc:#x} to {target:#x}")
-            table[pc] = {"caller": caller, "callee": name, "pc": pc, "target": target,
-                         "transfer": "BL" if word >> 31 else "B", "evidence": []}
-    return names, calls, external, probes
+    packet = dict(functions=image._functions, symbols=image.text_symbols(),
+                  entries=image._entry_addresses(core), imports=sorted(imports.items()),
+                  probes=sorted(probes))
+    inputs = [encoded(packet), encoded(core), image.data]
+    if checks is not None:
+        inputs.append(encoded(checks))
+    try:
+        return json.loads(run_checker("release/guard_inventory", [mode], inputs))
+    except ValueError as error:
+        # The mutation suite compares the specific failed check.
+        raise ValueError(str(error).splitlines()[0]) from error
 
 
-def annotate(calls, row, family, outcome="domain proved", *, record):
-    address = row["pc"] if "pc" in row else row["address"]
-    require(address in calls, f"{family} refers to a missing transfer at {address:#x}")
-    call = calls[address]
-    for key in ("caller", "callee", "target"):
-        require(call[key] == row[key], f"{family} disagrees on {key} at {address:#x}")
-    require(all(other["outcome"] == outcome for other in call["evidence"]), "inconsistent reachability evidence")
-    call["evidence"].append({"proof": family, "outcome": outcome, "checker_record": record})
-
-
-def checked_outcome(row):
-    for key in ("outcome", "status", "admitted"):
-        if key in row and row[key].startswith("unreachable"):
-            return "unreachable on admitted domain"
-    return "domain proved"
+def inventory(image, core):
+    names, calls, imports, probes = transfer_observations("transfers", image, core)
+    return dict(names), {r["pc"]: r for r in calls}, {r["pc"]: r for r in imports}, set(probes)
 
 
 def collect(image, core, checks):
-    names, calls, external, probe_pcs = inventory(image, core)
-    families = (
-        (calls, "readers", "sites", "reader ABI and span"),
-        (calls, "fixtures", "sites", "closed fixture ABI and loans"),
-        (calls, "frame_fixtures", "sites", "closed frame fixture loans"),
-        (calls, "sha", "sites", "SHA state and block loans"),
-        (calls, "sha_final", "sites", "SHA digest and finalize loans"),
-        (calls, "forward", "sites", "writer descriptor forwarding"),
-        (calls, "frame", "sites", "public frame loans"),
-        (calls, "literal", "sites", "literal length and cache loans"),
-        (calls, "text", "internal_sites", "text and UTF-8 spans"),
-        (calls, "text_fixtures", "sites", "closed text validation and private storage"),
-        (external, "frame", "memory_imports", "public frame memory operands"),
-        (external, "literal", "memory_imports", "private literal copy operands"),
-        (external, "text", "memory_sites", "text and UTF-8 memory operands"),
-        (external, "text_fixtures", "memory_sites", "closed text fixture copy"),
-        (external, "memory", "sites", "payload, text and SHA memory operands"),
-    )
-    for table, check, key, family in families:
-        for index, row in enumerate(checks[check][key]):
-            annotate(table, row, family, checked_outcome(row), record=[check, key, index])
-    crc = checks["crc"]
-    for index, row in enumerate(crc["sites"]):
-        outcome = "unreachable on admitted domain" if row["effect"] == "unreachable on closed path" else "domain proved"
-        site = dict(row, caller="frame::"+row["caller"], target=crc["target"], callee=names[crc["target"]])
-        annotate(calls, site, "CRC64 source and destination", outcome, record=["crc", "sites", index])
-    guard = checks["guards"]
-    for index, row in enumerate(guard["sites"]):
-        require(image.function(row["start"])[0] == row["symbol"], "guard evidence names another symbol")
-        site = dict(pc=row["failure"], caller=names[row["start"]], target=guard["failure_stub"], callee="___stack_chk_fail")
-        annotate(external, site, "stack canary comparison and Darwin failure exit", "guard mismatch",
-                 record=["guards", "sites", index])
-    probes = checks["probes"]["sites"]
-    require(len(probes) == len(probe_pcs) and {r["pc"] for r in probes} == probe_pcs, "incomplete Darwin stack probe evidence")
-    for row in probes:
-        require(max(pc for pc in names if pc <= row["pc"]) == row["caller_start"] and
-                row["target"] == "___chkstk_darwin", "wrong Darwin stack probe binding")
-    for table in (calls, external):
-        for pc, row in table.items():
-            require(row["evidence"], f"no call-site proof for {row['caller']} -> {row['callee']} at {pc:#x}")
-    return ([calls[k] for k in sorted(calls)], [external[k] for k in sorted(external)],
-            [dict(row, caller=names[row["caller_start"]], checker_record=["probes", "sites", i])
-             for i, row in enumerate(probes)])
-
-
-def outcomes(sites):
-    counts = {}
-    for row in sites:
-        outcome = row["evidence"][0]["outcome"]
-        counts[outcome] = counts.get(outcome, 0) + 1
-    return counts
+    return transfer_observations("collect", image, core, checks)
 
 
 def rules():
@@ -221,6 +126,105 @@ class FixtureDomains(PackageCalls):
         condition = super().invoke(dest, regs, get)
         self.calls.setdefault((self.instruction, dest), []).append(condition)
         return condition
+
+
+class ChangedSlot(Exception):
+    """Stop the independent evaluator at the altered indirect return."""
+
+
+class UnitObserver(FixtureDomains):
+    """Capture fetch ancestry and ABI arguments from the forked evaluator."""
+    def __init__(self, core, image, t, names, start, raw, stop=None):
+        super().__init__(core, image, t, names, start, raw)
+        self.steps, self.visits, self.loans = [], {}, {}
+        self.stop = stop
+
+    def step(self, word, regs, get, put):
+        rn = word >> 5 & 31
+        base = StackPointer(0) if rn == 31 else regs.get(rn)
+        # Forks copy regs. Each child refers to the exact preceding fetch.
+        self.steps.append([regs.get("guardStep", 0), word, len(regs.get(-3, ())),
+                           base.offset if isinstance(base, StackPointer) else None])
+        regs["guardStep"] = len(self.steps)
+        return super().step(word, regs, get, put)
+
+    def invoke(self, dest, regs, get):
+        pc = self.site(dest)
+        cache = dest == self.cache_entry
+        callee = dest
+        if cache:
+            callee, = [a for a, (name, _) in self.entries.items() if name == "literal::format"]
+        name, fn = self.entries[callee]
+        self.visits.setdefault((pc, dest), []).append([regs["guardStep"], len(regs[-3])])
+        loans = self.loans.setdefault((pc, dest), set())
+
+        def add(pointer, size, label):
+            require(isinstance(pointer, StackPointer), "mutable loan lacks a private stack base")
+            if (pc, label) == self.stop:
+                raise ChangedSlot(pointer.offset, size)
+            loans.add((label, pointer.offset, size))
+
+        reg = 0
+        for param in fn["params"]:
+            mode, index = param["mode"], param["local"]
+            if mode == "Ghost":
+                continue
+            ty = fn["locals"][index]["ty"]
+            if isinstance(ty, dict) and "Slice" in ty:
+                if mode == "RefMut":
+                    desc = regs[reg].offset
+                    size = stack_read(self.t, regs, desc+8, 64).literal
+                    require(isinstance(size, int), "unbounded mutable slice")
+                    add(stack_read(self.t, regs, desc, 64), size, f"X{reg} mutable slice")
+                else:
+                    require(mode == "Ref", "unexpected slice ABI")
+                reg += 1
+            else:
+                layout = abi_layout(self.core, ty)
+                if mode == "RefMut" or mode == "Value" and layout.size > 16:
+                    add(regs[reg], layout.size, f"X{reg} writable object")
+                reg += 1 if mode != "Value" or layout.size > 16 else (layout.size+7)//8
+        result = abi_layout(self.core, fn["ret"])
+        if result.size > 16:
+            add(regs[8], result.size, "X8 indirect result")
+        if cache:
+            for r in (3, 4):
+                add(regs[r], 2, f"X{r} literal cache")
+        return super().invoke(dest, regs, get)
+
+
+def unit_steps(image, core, names, base, raw, stop=None):
+    t = Terms()
+    t.concrete_stack = True
+    observer = UnitObserver(core, image, t, names, base, raw, stop)
+    paths, excluded = execute(raw, {}, t, boolean(True), 1, True, base, image, calls=observer)
+    require(paths and not excluded, f"incomplete fixture execution: {excluded}")
+    total, _ = t.outcomes(paths, 1)
+    return observer, closed_theorem(t, f"complete{base}", total)
+
+
+def observe_guard_units(image, core, request, changed=False):
+    """Observe the requested Core executions and the stop reached by the X8 edit."""
+    names = {"::".join(fn["name"][k] for k in ("module", "name")) for fn in core["fns"]}
+    if changed:
+        header, raw = request.split(b"\n", 1)
+        start, pc = json.loads(header)
+        try:
+            unit_steps(image, core, names, start, raw, (pc, "X8 indirect result"))
+        except ChangedSlot as stop:
+            return stop.args
+        raise ValueError("missing hidden-return control")
+
+    observations = []
+    entries = image.core_entries(core)
+    for fid, start in json.loads(request):
+        base, raw = entries[fid]
+        require(start == base, "fixture starts at another PC")
+        trace, whole = unit_steps(image, core, names, base, raw)
+        calls = [[pc, dest, trace.entries[dest][0] if dest != trace.cache_entry else trace.cache_symbol,
+                  trace.visits[pc, dest], sorted(loans)] for (pc, dest), loans in sorted(trace.loans.items())]
+        observations.append([base, trace.steps, calls, whole])
+    return observations
 
 
 def literal_observations(image, core):
@@ -510,95 +514,42 @@ def check_closed_calls(image, core, out):
 
 
 def compose_results(image, core, checked, out):
-    """Enumerate this linked image's transfers and bind every site to a checked caller domain."""
-    digest = sha(image.data)
-    require(all(report["image_sha256"] == digest for report in checked.values()), "mixed proof images")
-    canonical = sha(json.dumps(core, sort_keys=True, separators=(",", ":")).encode())
-    for report in checked.values():
-        for key in ("canonical_json_sha256", "sorted_core_json_sha256"):
-            require(key not in report or report[key] == canonical, "call-site reports name a different Core")
-    sites, external, probes = collect(image, core, checked)
+    """Publish the two complete site inventories bound to the native digest report."""
+    calls, imports, report = transfer_observations("compose", image, core, checked)
     out.mkdir(parents=True, exist_ok=True)
-    write_json(out / "calls.json", sites)
-    write_json(out / "imports.json", {"direct": external, "indirect_stack_probes": probes})
-    return {
-        "image_sha256": digest,
-        "internal_transfers": len(sites),
-        "internal_transfers_with_evidence": sum(bool(row["evidence"]) for row in sites),
-        "internal_transfers_without_site_evidence": [],
-        "all_internal_transfer_sites_checked": True,
-        "internal_transfer_outcomes": outcomes(sites),
-        "all_import_sites_checked": True,
-        "direct_import_transfers": len(external),
-        "direct_import_outcomes": outcomes(external),
-        "darwin_imports": sorted({r["callee"] for r in external}),
-        "darwin_stack_probes": len(probes),
-        "sha_loop_sites_with_progress": len(checked["sha_loops"]["sites"]),
-        "stack_failure_sites": checked["guards"]["failure_calls"],
-        "transitive_core_instruction_bounds": checked["bounds"]["transitive"]["core_entries"],
-        "local_core_instruction_bounds": checked["bounds"]["local"]["core_entries"],
-        "call_inventory_sha256": sha((out / "calls.json").read_bytes()),
-        "import_inventory_sha256": sha((out / "imports.json").read_bytes()),
-        "proof_domains": {family: {key: value for key, value in report.items() if key in
-                                   {"assumptions", "hypotheses", "domain", "scope", "caller_domain", "seed_abi", "projection"}}
-                          for family, report in checked.items()},
-        "typed_guard_failure_sites_excluded": 0,
-        "whole_package_functional_refinement": False,
-    }
+    write_json(out / "calls.json", calls)
+    write_json(out / "imports.json", imports)
+    return report
 
 
 def index_replays(imagefile, corefile, manifest, out):
-    """Collect previously completed standalone domain proofs against the actual Mach-O and Core."""
-    core_bytes = corefile.read_bytes()
-    core = json.loads(core_bytes)
-    files = json.loads(manifest.read_bytes())
-    expected = {"guards", "sha", "bounds", "fixtures", "readers", "frame_fixtures", "crc", "forward",
-                "frame", "literal", "text", "text_fixtures", "memory", "sha_final", "sha_loops", "probes"}
-    require(set(files) == expected | {"source"} or set(files) == expected | {"source", "protected_guards"},
-            "incomplete call-site domain checker inventory")
+    """Run the same snapshot, source and site readers as the standalone index."""
+    from core_binding import _tools
+    env = _tools("image", "core_tables", "release/string_evidence", "release/revision", "release/guard_inventory")
+    result = subprocess.run(
+        ["bash", HERE / "composition_index.sh", imagefile, corefile, manifest, out],
+        capture_output=True, env=dict(env, PYTHON=sys.executable))
+    if result.returncode:
+        raise ValueError(result.stderr.decode().strip() or "invalid composition index")
+    return json.loads(result.stdout)
 
-    def read_ref(key, ref):
-        raw = (manifest.parent / ref["file"]).read_bytes()
-        require(sha(raw) == ref["sha256"], f"{key} domain report changed")
-        return raw
 
-    source = files["source"]
-    source_files = {"core", "ofuda", "replay"}
-    require(set(source) in (source_files, source_files | {"revision_receipt"}), "incomplete source proof binding")
-    raw_source = {k: read_ref(k, r) for k, r in source.items()}
-    image = Image(imagefile)
-    source_binding = bind_source(image, core_bytes, raw_source["core"], raw_source["ofuda"], raw_source["replay"])
-    if "revision_receipt" in raw_source:
-        source_binding["revision_qualification"] = bind_revision_receipt(
-            source_binding, raw_source["ofuda"], raw_source["replay"], raw_source["revision_receipt"],
-            {k: (manifest.parent / path).resolve() for k, path in source["revision_receipt"]["repositories"].items()})
-    checked = {}
-    for family in sorted(expected):
-        raw = read_ref(family, files[family])
-        report = json.loads(raw)
-        require("core_sha256" not in report or report["core_sha256"] == sha(core_bytes),
-                f"{family} domain report names a different Core")
-        checked[family] = report
-    result = compose_results(image, core, checked, out)
-    result["source_binding"] = source_binding
-    if "protected_guards" in files:
-        protection = files["protected_guards"]
-        require(set(protection) == GUARD_FAMILIES, "incomplete protected guard evidence")
-        reports = {k: json.loads(read_ref(k, r)) for k, r in protection.items()}
-        folders = {k: (manifest.parent / r["file"]).resolve().parent for k, r in protection.items()}
-        control = (manifest.parent / files["bounds"]["file"]).resolve().parent
-        names, _, imports, _ = inventory(image, core)
-        protected = join_guards(image, core, checked["guards"], names, imports.values(),
-                                reports, folders, protection["normal"]["sha256"], control,
-                                out / "protected-guards")
-        result["protected_guards"] = protected
-        result["typed_guard_failure_sites_excluded"] = protected["excluded_import_calls"]
-
-    result.update(core_sha256=sha(core_bytes), check_manifest_sha256=sha(manifest.read_bytes()),
-                  check_manifest=os.path.relpath(manifest, out),
-                  derivation="site inventory over previously replayed same-image domain proofs")
-    write_json(out / "composition.json", result)
-    return result
+if __name__ == "__main__" and sys.argv[1:2] == ["--index-guards"]:
+    folder, base = map(Path, sys.argv[2:])
+    files = json.loads((folder / "refs").read_bytes())
+    protection = files["protected_guards"]
+    folders = {k: (base / ref["file"]).resolve().parent for k, ref in protection.items()}
+    reports = json.loads((folder / "guard-reports").read_bytes())
+    control = (base / files["bounds"]["file"]).resolve().parent
+    image = Image(folder / "image")
+    core = json.loads((folder / "core").read_bytes())
+    names, _, imports, _ = inventory(image, core)
+    checked = json.loads((folder / "checks").read_bytes())
+    guards = join_guards(image, core, checked["guards"], names, imports.values(),
+                         reports, folders, protection["normal"]["sha256"], control,
+                         folder / "ready/protected-guards")
+    sys.stdout.buffer.write(encoded(guards))
+    sys.exit(0)
 
 
 def run(args, stage):
@@ -628,7 +579,7 @@ def run(args, stage):
         certificate = pool.submit(source_replay)
         work = {
             "guards": pool.submit(failure_flow, "canaries", image, stage / "guards"),
-            "sha": pool.submit(sha_stream_bounds.stack_loans, image, core, stage / "sha"),
+            "sha": pool.submit(sha_loans, "loans", image, core, stage / "sha"),
             "bounds": pool.submit(execution_bounds, image, core, stage / "bounds",
                                   replay / "bounds/bounds.json" if replay else None),
             "fixtures": pool.submit(check_closed_calls, image, core, stage / "fixtures"),
@@ -643,10 +594,10 @@ def run(args, stage):
                                    replay=replay / "literal" if replay else None),
             "text": pool.submit(utf8_release, image, core, stage / "text", mode="imports"),
             "text_fixtures": pool.submit(text_domains, image, core, stage / "text-fixtures"),
-            "memory": pool.submit(link_slot_memory.memory_domains, imagefile, corefile, stage / "memory",
+            "memory": pool.submit(memory_domains, imagefile, corefile, stage / "memory",
                                   replay / "memory/memory-domains.json" if replay else None),
-            "sha_final": pool.submit(sha_stream_bounds.finalizer_domains, image, core, stage / "sha-final"),
-            "sha_loops": pool.submit(sha_stream_bounds.loops, image, core, stage / "sha-loops"),
+            "sha_final": pool.submit(sha_loans, "domains", image, core, stage / "sha-final"),
+            "sha_loops": pool.submit(sha_ranks, "loops", image, core, stage / "sha-loops"),
         }
         certificate.result()
         checked = {name: task.result() for name, task in work.items()}
@@ -660,6 +611,19 @@ def run(args, stage):
     report.update(build=build, source_obligations=json.loads(ofuda.read_bytes())["summary"],
                   rules_sha256=sha(json.dumps(before, sort_keys=True).encode()))
     return report
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--guard-unit-traces"]:
+    parser = argparse.ArgumentParser(description="Observe closed Unit executions on the independent Core evaluator")
+    parser.add_argument("image", type=Path)
+    parser.add_argument("core", type=Path)
+    parser.add_argument("request", type=Path)
+    parser.add_argument("--changed", action="store_true")
+    args = parser.parse_args(sys.argv[2:])
+    observations = observe_guard_units(Image(args.image), json.loads(args.core.read_bytes()),
+                                       args.request.read_bytes(), args.changed)
+    sys.stdout.buffer.write(encoded(observations))
+    sys.exit(0)
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--text-fixtures"]:

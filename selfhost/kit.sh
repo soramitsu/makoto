@@ -41,6 +41,23 @@ cp "$flate/flate_crc.mkt" "$flate/flate_crc.spec.mkt" "$kit/$flate/"
 cp "$unicode/ue_tables.mkt" "$unicode/ue_tables.spec.mkt" "$kit/$unicode/"
 mkdir -p "$kit/selfhost/maintainer/arithmetic" "$kit/std/collections/tests"
 cp std/collections/tests/owned.mkt "$kit/std/collections/tests/"
+for module in leb128 symbolic_bytes big_endian binary_io byte_ranges bytes cartesian \
+    cmp json shell_words xorshift64 arm64_flags partial_bits utf8 little_endian file_buffer \
+    integer_vector integer integer_literal fixed_width big_bits word_search; do
+    cp "std/$module.mkt" "std/$module.spec.mkt" "$kit/std/"
+done
+cp std/bytes.proof.mkt std/little_endian.proof.mkt "$kit/std/"
+cp -R selfhost/maintainer/integer-vectors selfhost/maintainer/linked-lemma selfhost/maintainer/linked-scripts "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/integer selfhost/maintainer/integer-literals selfhost/maintainer/integer-ranges "$kit/selfhost/maintainer/"
+cp selfhost/maintainer/array-types.pins "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/word-results selfhost/maintainer/option-record \
+    selfhost/maintainer/source-payload "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/byte-reads selfhost/maintainer/word-product \
+    selfhost/maintainer/byte-slices selfhost/maintainer/byte-ranges \
+    selfhost/maintainer/index-vectors selfhost/maintainer/terminators \
+    selfhost/maintainer/ordering selfhost/maintainer/record-progress "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/u32-vectors selfhost/maintainer/record-forward \
+    selfhost/maintainer/boolean-arms selfhost/maintainer/little-endian "$kit/selfhost/maintainer/"
 cp -R selfhost/maintainer/complete-replay "$kit/selfhost/maintainer/"
 cp -R selfhost/maintainer/http-field "$kit/selfhost/maintainer/"
 cp -R selfhost/maintainer/word-array "$kit/selfhost/maintainer/"
@@ -141,7 +158,7 @@ See selfhost/README.md for the supported subset and the qualification process.
 END
 COPYFILE_DISABLE=1 tar -czf "$work/kit.tar.gz" -C "$work" \
     makoto-seed/README.md makoto-seed/LICENSE makoto-seed/seed.c \
-    makoto-seed/selfhost makoto-seed/std/collections/tests/owned.mkt "makoto-seed/$kernel/kernel.mkt" "makoto-seed/$library" "makoto-seed/$unicode" "makoto-seed/$flate" "makoto-seed/$date" makoto-seed/examples "makoto-seed/$request" \
+    makoto-seed/selfhost makoto-seed/std "makoto-seed/$kernel/kernel.mkt" "makoto-seed/$library" "makoto-seed/$unicode" "makoto-seed/$flate" "makoto-seed/$date" makoto-seed/examples "makoto-seed/$request" \
     makoto-seed/libraries/language_tags makoto-seed/libraries/ipaddr makoto-seed/libraries/http1
 # Test the archive itself. A file present only in the staging directory
 # must not allow the bootstrap or a regression test to pass.

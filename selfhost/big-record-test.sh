@@ -85,13 +85,20 @@ sed -e 's/fn before(a: \&Point,b: \&Point)/fn before(a: \&Point,b: \&mut [Point]
 sed 's/x:2,y:1/x:-2,y:1/' "$tmp/rows" > "$tmp/sign"
 echo 'struct Other { x: BigUint, y: BigUint }' > "$tmp/nominal"
 sed 's/fn before(a: \&Point/fn before(a: \&Other/' "$tmp/rows" >> "$tmp/nominal"
+# The index may have effects. Check its type, the complete borrow
+# and all competing loans before borrowing the indexed element.
+sed 's/step(\&mut count)/step(\&mut count)+1/' "$tmp/rows" > "$tmp/shared_bounds"
+sed 's/step(\&mut count)/step(\&mut count)==1/' "$tmp/rows" > "$tmp/shared_type"
+sed 's/step(\&mut count)/step(\&mut count)..2/' "$tmp/rows" > "$tmp/shared_range"
+sed 's/step(\&mut count)/step(\&mut count)+step(\&mut count)/' "$tmp/rows" > "$tmp/shared_alias"
+sed 's/on_right(\&rows/on_right(\&mut rows/' "$tmp/rows" > "$tmp/shared_mut"
 for tool do
-    for name in numeric optional rows bounds; do
+    for name in numeric optional rows bounds shared_bounds; do
         "$tool" < "$tmp/$name" > "$tmp/code.c"
         set -- -std=c11 -Werror=return-type -Werror=incompatible-pointer-types
         if test "${SANITIZE:-0}" = 1; then set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all; fi
         "${CC:-cc}" "$@" "$tmp/code.c" -o "$tmp/main"
-        if test "$name" = bounds; then
+        if test "$name" = bounds || test "$name" = shared_bounds; then
             rc=0
             "$tmp/main" > "$tmp/log" 2>&1 || rc=$?
             test "$rc" = 101
@@ -100,11 +107,11 @@ for tool do
             "$tmp/main"
         fi
     done
-    for name in index exclusive alias sign nominal; do
+    for name in index exclusive alias sign nominal shared_type shared_range shared_alias shared_mut; do
         if "$tool" < "$tmp/$name" > /dev/null 2>&1; then
             echo "accepted invalid $name program" >&2
             exit 1
         fi
     done
 done
-echo 'Big integer field comparisons and slice reborrows passed three programs, one bounds failure and five source rejections.'
+echo 'Big integer field comparisons and slice reborrows passed three programs, two bounds failures and nine source rejections.'

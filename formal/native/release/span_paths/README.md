@@ -22,7 +22,7 @@ Of 293 low-bit edits, both implementations rejected 223. They accepted
 whose generated guard list changed identically in both implementations.
 The standalone Lean check covers 14 width and four copy lemmas.
 
-The container proof in [the shared host](../span_writer_result.py) uses
+The [container driver](../container_entries/README.md) uses
 `bulk-span` and `bulk-text` to generate 14 prefix guard lemmas. The slot
 proof uses `preflight-span` and `tail-span` (and their Text equivalents)
 around its own store observations. All 530 phase checks on single-bit
@@ -35,9 +35,9 @@ from [the release instructions](../../README.md). The shared host authenticates
 the inputs, renders signed clauses from the original and changed Core and
 runs the Lean modules against the exact dependency closure.
 
-    python3 -B formal/native/release/span_writer_result.py "$validator" "$out/span"
-    python3 -B formal/native/release/span_writer_result.py --callers "$validator" "$out/span/span-writer.json" "$out/callers"
-    python3 -B formal/native/release/span_writer_result.py --text "$validator" "$out/text"
+    bash formal/native/release/span_writer_result.sh "$validator" "$out/span"
+    bash formal/native/release/span_writer_result.sh --callers "$validator" "$out/span/span-writer.json" "$out/callers"
+    bash formal/native/release/span_writer_result.sh --text "$validator" "$out/text"
 
 The pinned source comparison and standalone arithmetic checks leave the
 signed archive replay as a separate qualification step. The independent

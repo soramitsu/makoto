@@ -17,7 +17,6 @@ else:
     import decode_bodies as prior
 
 check, digest, canonical, read = prior.check, prior.digest, prior.canonical, prior.read
-trajectory = prior.trajectory
 HERE = Path(__file__).resolve().parent
 ORDER = tuple("MemoryCalls"+name for name in (
     "", "Observed", "Bound", "Offsets", "UXTX", "Bytes", "Proof", "Parts", "PartRows", "Lower",
@@ -30,8 +29,7 @@ CHECKER = "reconciliation/memory_reports"
 
 
 def dependencies(archive):
-    base = trajectory.with_handlers(trajectory.checked(
-        read(archive/"trajectory.json", trajectory.MAX_SOURCE, "bad trajectory")))
+    base = prior.direct_sources(archive/"trajectory.json")
     bodies = prior.assemble(base, read(archive/"bodies.json", 1 << 20, "bad body sources"))
     files = prior.with_effects(bodies, read(archive/"effects.json", 1 << 20, "bad effect sources"))
     check(len(files) == 809, "changed prior closure")
@@ -68,9 +66,9 @@ def fresh(archive, sail, snapshot):
                      "MemoryCallsOffsets": offset_programs,
                      "MemoryCallsControls": controls}
     meta = {
-        "z3": ms.z.get_version_string(), "instrs64_sha256": ms.sc.SAIL_SHA256,
-        "v8_base_sha256": ms.sc.BASE, "armv9_c_sha256": ms.sc.hidden_dispatch.hidden.vector_sail.MODEL,
-        "snapshot_sha256": ms.sc.hidden_dispatch.hidden.vector_sail.SNAPSHOT,
+        "z3": ms.z.get_version_string(), "instrs64_sha256": ms.isa_crosscheck.SAIL_SHA256,
+        "v8_base_sha256": ms.bodies.BASE_SHA256, "armv9_c_sha256": ms.vector_sail.MODEL,
+        "snapshot_sha256": ms.vector_sail.SNAPSHOT,
         "observations_sha256": prior.OBSERVATIONS, "memory_sites": 323,
         "requests": {i: len(rs) for i, rs in rows.items()}, "normal_paths_per_side": branches,
         "event_histogram_per_side": hist, "inner_projection_cases_total": total,
@@ -91,7 +89,7 @@ def extension(raw, deps):
         check(src == files[name], "changed local proof "+name)
     check(not files.keys() & deps.keys(), "shadowed prior proof")
     joined = deps | files
-    check(trajectory.closure(joined, ORDER[-1]).keys() == joined.keys(), "unused proof module")
+    check(prior.closure(joined, ORDER[-1]).keys() == joined.keys(), "unused proof module")
     return files
 
 
@@ -99,7 +97,7 @@ def compare_sources(deps, objects):
     # This is a convenience for a local cache ALREADY trusted and checked.
     # Equal source bytes do not prove that a given .olean came from that source.
     for name, src in deps.items():
-        data = read(objects/(name+".lean"), trajectory.MAX_SOURCE, "missing cache source "+name)
+        data = read(objects/(name+".lean"), 192 << 20, "missing cache source "+name)
         check(data == src.encode(), "different cached source "+name)
         obj = objects/(name+".olean")
         check(obj.is_file() and not obj.is_symlink() and obj.stat().st_size, "missing object "+name)
@@ -125,7 +123,7 @@ def warm(lean, dest, files, objects):
 
 
 def verify(reports):
-    return int(trajectory.run_checker(CHECKER, ["verify"], [canonical(reports)]))
+    return int(prior.run_checker(CHECKER, ["verify"], [canonical(reports)]))
 
 
 def controls():
@@ -153,7 +151,7 @@ def controls():
             observations.append("")
 
     observe(extension, raw+b" ", deps)
-    edits = json.loads(trajectory.run_checker(CHECKER, ["plan"], []))
+    edits = json.loads(prior.run_checker(CHECKER, ["plan"], []))
 
     def edit(table, change):
         key, before, after = change
@@ -178,7 +176,7 @@ def controls():
     for change in edits[3:]:
         observe(verify, edit(reports, change))
     observe(verify, reports | {key: reports[key]+"warning: extra output\n"})
-    print(trajectory.run_checker(CHECKER, ["controls"], [canonical(observations)]).decode(), end="")
+    print(prior.run_checker(CHECKER, ["controls"], [canonical(observations)]).decode(), end="")
 
 
 def main():
@@ -228,8 +226,7 @@ def main():
               flush=True)
         reports = warm(lean, out/"lean", files, objects)
     else:
-        all_reports = trajectory.replay(deps | files, out/"lean", lean, args.jobs,
-                                                stack=262144, progress=trajectory.progress)
+        all_reports = prior.replay(deps | files, out/"lean", lean, args.jobs)
         prior.verify({k: all_reports[k] for k in deps}, base)
         reports = {k: all_reports[k] for k in files}
         (out/"all-reports.json").write_bytes(canonical(all_reports))

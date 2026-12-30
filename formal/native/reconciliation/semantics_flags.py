@@ -676,7 +676,7 @@ def conform(lean, small, fields, a):
 def sources(a):
     """The modules below ROOTS."""
     (parents, _, _, _), added, _, _ = link.inputs(a.semantics, a.integrated)
-    old, _, _, _ = link.decode.inputs(a.packet, a.arm, a.integrated)
+    old, _, _, _ = link.decode_inputs(a.packet, a.arm, a.integrated)
     every = old | parents | added | {"SemanticsPending": module("SemanticsPending")}
     chosen, queue = {}, list(ROOTS)
     while queue:

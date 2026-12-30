@@ -25,8 +25,8 @@ reject() {
 }
 
 # Virtual zero-filled files exercise the full reader without stored captures.
-"$bin" sizes >sizes
-test "$(wc -l <sizes)" -eq 33
+"$bin" sizes >sizes.txt
+test "$(wc -l <sizes.txt)" -eq 33
 set --
 while read -r size; do
     path=checkpoint-$size
@@ -34,7 +34,7 @@ while read -r size; do
         dd if=/dev/zero of="$path" bs=1 count=0 seek="$size" 2>/dev/null
     fi
     set -- "$@" "$path"
-done <sizes
+done <sizes.txt
 pin=b09c14f821428bea62451990826995a5891bdec328045fa9a559bf55a6c025a4
 "$bin" checkpoints "$pin" "$@" >joined
 dd if=/dev/zero of=records bs=1 count=0 seek=164208 2>/dev/null
@@ -44,8 +44,8 @@ reject 'changed checkpoint data' checkpoints "$pin" "$@"
 : >checkpoint-542544
 reject 'wrong checkpoint length' checkpoints "$pin" "$@"
 
-"$bin" stimuli >stimuli
-grep -Fq '"blocks","pages","joins"' stimuli
+"$bin" stimuli >stimuli.json
+grep -Fq '"blocks","pages","joins"' stimuli.json
 responses=$fixtures/responses.json
 identities=$fixtures/identities.json
 "$bin" controls "$responses" "$identities" joined
@@ -91,9 +91,57 @@ printf '["unrecognized"%s]\n' "$(printf ',"unrecognized"%.0s' 1 2 3 4 5 6)" >cha
 "$bin" changed changed
 sed 's/unrecognized/passed/' changed >bad
 reject 'unexpected trajectory archive verdict' changed bad
-"$bin" broken source >broken
-grep -Fq 'v + 1 = v := by kernel_refl' broken
+"$bin" broken source >broken.lean
+grep -Fq 'v + 1 = v := by kernel_refl' broken.lean
 printf '(kernel) declaration type mismatch\n' >rejected
 "$bin" rejection 1 rejected
 reject 'unexpected specialization verdict' rejection 0 rejected
 reject 'unexpected specialization verdict' rejection 1 bad
+
+# The export must include every generated and local module. Unused base
+# modules are allowed. Keep the proposal terminator and disjointness checks
+# separate from the closure selected by the dependency reader.
+printf 'B\nimport A\n\000C\nimport B\n\000' >stream
+"$bin" proposals stream >extra
+printf '%s' '{"B":"import A\n","C":"import B\n"}' >expected
+cmp expected extra
+printf '{"retail":{"Unused":"x","A":"import Std"}}' >prior
+"$bin" base prior extra >all
+printf '["C","B","A"]' >names
+"$bin" select all names extra >selected
+printf '%s\n' '{"A":"import Std","B":"import A\n","C":"import B\n"}' >expected
+cmp expected selected
+printf '["A","B"]' >names
+reject 'unused trajectory input' select all names extra
+reject 'repeated trajectory module' merge extra extra
+reject 'overlapping handler sources' extend extra extra
+printf 'B\nx\000C\ny' >partial
+reject 'incomplete trajectory module' proposals partial
+for malformed in 'A\nx\000A\ny\000' '../bad\nx\000' 'A\n\377\000' 'A\000B\nx\000'; do
+    printf '%b' "$malformed" >bad
+    if "$bin" proposals bad >out 2>err; then exit 1; fi
+    test ! -s out
+done
+
+# A fixture matching a test digest is still untrusted for production.
+reject 'changed proof dependency reports' verify base "$fixtures/reports.json"
+reject 'changed handler proof reports' verify direct "$fixtures/handlers.json"
+reject 'unrecognized trajectory sources' bundle selected
+reject 'unrecognized trajectory sources' publish selected never-created
+test ! -e never-created
+ln -s selected link
+reject 'bad trajectory bundle' bundle link
+reject 'wrong step capture' stream selected
+reject 'wrong boot request' request selected
+dd if=/dev/zero of=image bs=1 count=0 seek=537352 2>/dev/null
+"$bin" layout image >layout.bin
+test "$(wc -c <layout.bin)" -eq 128
+mkdir handwritten
+printf 'def a := 1' >handwritten/TrajectoryA.lean
+printf 'ignored' >handwritten/Other.lean
+"$bin" local handwritten >modules
+printf '%s' '{"TrajectoryA":"def a := 1"}' >expected
+cmp expected modules
+ln -s Other.lean handwritten/TrajectoryLink.lean
+if "$bin" local handwritten >out 2>err; then exit 1; fi
+test ! -s out

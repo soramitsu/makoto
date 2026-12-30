@@ -1,12 +1,19 @@
 """Prove the entry and the three inductive cuts of the linked guarded ARM64 batch.
 
-Read-only. The finite symbolic paths are discharged over fixed-size words.
+The finite symbolic paths are discharged over fixed-size words.
 The row and publication equations follow Spec.lean and DeltaLedger.lean.
 The caller must also check the source, the linked identity and the ABI.
 """
 from hashlib import sha256
+import json
 import struct
 import z3 as z
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import core_binding
+sys.path.pop(0)
 
 if __package__:
     from .adaptive_circuit import check_sum
@@ -183,6 +190,66 @@ def returned(cpu, t, i, code):
     props += [same(cpu.x[0], i), low(cpu.x[1], 8) == low(code, 8)]
     props += [cpu.out.get(8*j, S[j]) == v for j, v in enumerate(t)]
     return props
+
+
+def selector_graph(result, kinds):
+    """Export the shared symbolic expression with original bit widths and lane order."""
+    positions = {x.get_id(): i for i, x in enumerate(kinds)}
+    require(len(positions) == len(kinds) == 257, "selector inputs")
+    tags = {z.Z3_OP_EXTRACT: 2, z.Z3_OP_CONCAT: 3, z.Z3_OP_BOR: 4, z.Z3_OP_BADD: 5,
+            z.Z3_OP_BAND: 6, z.Z3_OP_ZERO_EXT: 7, z.Z3_OP_BNOT: 8, z.Z3_OP_ITE: 9, z.Z3_OP_EQ: 10}
+    rows, ids = [], {}
+
+    def visit(x):
+        key = x.get_id()
+        if key in ids:
+            return ids[key]
+        width = 1 if z.is_bool(x) else x.size()
+        if key in positions:
+            tag, args = 0, [positions[key]]
+        elif z.is_bv_value(x):
+            tag, args = 1, [x.as_long()]
+        else:
+            tag = tags.get(x.decl().kind())
+            require(tag is not None and x.num_args() == (1 if tag in (2, 7, 8) else 3 if tag == 9 else 2),
+                    "unexpected selector expression")
+            args = [visit(child) for child in x.children()]
+            if tag == 2:
+                args.append(x.params()[1])
+        ids[key] = len(rows)
+        rows.append([tag, width, *args, *([0] * (3-len(args)))])
+        return ids[key]
+
+    visit(result)
+    return rows
+
+
+def sample_graph(words, layout):
+    """Execute the unique path to the count branch, retaining the real X8."""
+    gate, entry, stop, mixed = layout
+    cpu = CPU(LENS, S, ROW, None, LAYOUTS[len(words)][0])
+    checked_shape = False
+    for pc in range(gate):
+        jump = cpu.step(pc, words[pc])
+        if jump is not None:
+            test, target = jump
+            require(test is not True and not entry <= target <= stop, "unexpected selector edge")
+            checked_shape |= z.eq(test, z.Not(LENS[7] == N))
+    require(checked_shape, "missing equality of kind and flag lengths")
+    require(not cpu.reads, "sample reads before the size check")
+    test, target = cpu.step(gate, words[gate])
+    require(target == entry and z.eq(test, z.UGE(LENS[7], 1024)), "sample gate")
+    for pc in range(entry, stop):
+        require(cpu.step(pc, words[pc]) is None, "unexpected control flow in selector")
+    require(cpu.reads == set(range(257)), "sample read set")
+    safety = [z.UGT(N, 0), *(z.UGE(N, end) for end in range(17, 258, 16))]
+    require(all(z.eq(x, y) for x, y in zip(cpu.safety, safety, strict=True)), "sample bounds")
+    x8 = cpu.read(8)
+    require(cpu.step(stop, words[stop]) is None, "expected compare")
+    test, target = cpu.step(stop+1, words[stop+1])
+    require(target == mixed and z.eq(test, z.UGE(x8, 96)), "sample threshold")
+    check_sum(x8, cpu.kinds)
+    return selector_graph(x8, cpu.kinds)
 
 
 def selector(cpu):
@@ -385,3 +452,139 @@ def controls(raw, *, timeout_ms=60000):
             continue
         raise ValueError("accepted malformed instruction: " + label)
     return {"counterexamples": rejected, "structural": structural}
+
+
+FORMULAS = "reconciliation/path_formulas"
+
+
+def formula_graph(*groups):
+    """Export raw postorder syntax. Keep ASTs alive until every ID is recorded."""
+    nodes, ids = [], {}
+
+    def visit(x):
+        if isinstance(x, bool):
+            x = z.BoolVal(x)
+        key = x.get_id()
+        if key in ids:
+            return ids[key][0]
+        require(z.is_bool(x) or z.is_bv(x), "unexpected expression sort")
+        width = 0 if z.is_bool(x) else x.size()
+        if z.is_true(x) or z.is_false(x):
+            row = ["literal", 0, "1" if z.is_true(x) else "0"]
+        elif z.is_bv_value(x):
+            row = ["literal", width, format(x.as_long(), f"0{width}b")[::-1]]
+        elif x.decl().kind() == z.Z3_OP_UNINTERPRETED:
+            require(z.is_const(x), "unexpected function application")
+            row = ["input", width]
+        else:
+            name = "ite" if z.is_app_of(x, z.Z3_OP_ITE) else x.decl().name()
+            row = [name, width, *map(visit, x.children()), *x.params()]
+        ids[key] = len(nodes), x
+        nodes.append(row)
+        return ids[key][0]
+
+    roots = [list(map(visit, group)) for group in groups]
+    return [nodes, *roots]
+
+
+def row_formula(program, name, mutations):
+    """Export the independent row model. Makoto interprets the candidate Core."""
+    from core_binding import encoded, run_checker
+    code, output = row_step(D, False)
+    inputs = [*D, *ROW, z.BitVec("remaining", 64), z.Bool("use_mixed")]
+    reference = formula_graph(inputs, [code, *output])
+    mode = "controls" if mutations else "project"
+    data = run_checker("reconciliation/adaptive_rows", [mode, name],
+                       [encoded(program), encoded(reference)])
+    result = json.loads(data)
+
+    def dimacs(graph):
+        return run_checker(FORMULAS, ["expression"], [encoded(graph)])
+
+    rejected = []
+    if mutations:
+        # With every symbol bound the gate builder must reduce the
+        # whole proposition to a single, fixed literal.
+        for label, before, after in result["controls"]:
+            require(dimacs(before) == b"p cnf 1 2\n1 0\n-1 0\n" and
+                    dimacs(after) == b"p cnf 1 2\n1 0\n1 0\n", "control failed: " + label)
+            rejected.append(label)
+    return dimacs(result["expression"]), result["statements"], rejected
+
+
+def path_formula(cpu, start, end):
+    """Export assumptions and claims separately for the unsplit path."""
+    from core_binding import encoded, run_checker
+    conditions = list(cpu.path)
+    if start:
+        conditions.append(z.ULT(I, N))
+    claims = [*cpu.safety, *obligations(start, end, cpu)]
+    return run_checker(FORMULAS, ["path"], [encoded(formula_graph(conditions, claims))])
+
+
+def lrat_audit(raw, folder, solver=None, mutations=False):
+    """Traverse each CPU path. Keep proof search separate from RUP replay."""
+    from core_binding import encoded, run_checker
+    words = struct.unpack(f"<{len(raw)//4}I", raw)
+    _, heads = LAYOUTS[len(words)]
+    seen, records = set(), []
+    for start in (0, *heads):
+        for i, (end, cpu) in enumerate(paths(words, start, seen)):
+            target = folder / f"{start}-{i}-{'return' if end == -1 else end}"
+            hashes = core_binding.certify(path_formula(cpu, start, end), target, solver, 120)
+            records.append([start, i, end, *hashes])
+            if mutations and start == 0 and i == 0:
+                rejected = core_binding.controls(lambda: path_formula(cpu, start, end), target)
+    data = run_checker(FORMULAS, ["inventory"], [raw, encoded([sorted(seen), records])])
+    report = json.loads(data)
+    core_binding.inventory(folder, set(report["certificates"]))
+    if mutations:
+        report["rejected"] = rejected
+    return report
+
+
+def main():
+    import argparse
+    from pathlib import Path
+    if __package__:
+        from . import arm
+    else:
+        import arm
+
+    parser = argparse.ArgumentParser(description="Produce or replay LRAT proofs for a batch image or released Core rows.")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--image", type=Path, help="the retained Mach-O executable")
+    source.add_argument("--machine", type=Path, help="machine archive for fast-row proofs")
+    variant = parser.add_mutually_exclusive_group()
+    for name in ("payment-first", "residual", "leading", "collected"):
+        variant.add_argument("--" + name, action="store_const", dest="name", const=name)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--produce", type=Path, help="new directory for DIMACS and LRAT")
+    mode.add_argument("--replay", type=Path, help="recompute each formula and check archived LRAT")
+    parser.add_argument("--cadical", type=Path, help="trusted local solver, only for --produce")
+    parser.add_argument("--mutations", action="store_true")
+    args = parser.parse_args()
+    if bool(args.produce) != bool(args.cadical):
+        parser.error("--cadical and --produce must be used together")
+    if args.machine:
+        if __package__:
+            from . import adaptive_verify as av
+        else:
+            import adaptive_verify as av
+        if args.produce:
+            args.produce.mkdir()
+        names = (args.name,) if args.name else av.BUILDS
+        report = av.core_rows(args.machine, args.produce or args.replay, args.cadical, args.mutations, names)
+        print(json.dumps(report, indent=2))
+        return
+    if args.name:
+        parser.error("a row variant requires --machine")
+    raw = arm.linked(args.image)
+    require(sha256(raw).hexdigest() in arm.CALLER_BODIES.values(), "wrong body")
+    if args.produce:
+        args.produce.mkdir()
+    print(json.dumps(lrat_audit(raw, args.produce or args.replay, args.cadical, args.mutations), indent=2))
+
+
+if __name__ == "__main__":
+    main()

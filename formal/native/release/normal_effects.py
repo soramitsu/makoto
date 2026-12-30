@@ -3,7 +3,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,17 +12,14 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_binding import encoded, execution_bounds, run_checker
+from core_binding import check_containers, encoded, execution_bounds, run_checker
 from core_verify import RELEASE_ENCODER, SELECTED
 from core_binding import crc16 as check_crc16, crc64_replay as check_crc64
-from macho import Image, PIN, linkage, proof_inventory, require, words
-from norito import digest, sha, write_json
+from macho import Image, inventory_packet, proof_inventory, require
+from norito import sha, write_json
 from native_suite import copy_proof, field_proof, proof_sources, text_object
-from release.acyclic_progress import compile_module
 from core_binding import crc_span as crc_wrapper
 from utf8 import run as check_utf8, source_utf8
-
-FAMILIES = ('core', 'encoder', 'crc64', 'crc16', 'text', 'sha', 'frames', 'literals', 'fields', 'containers', 'closed')
 
 
 def compose(mode, data, *raw):
@@ -52,23 +48,23 @@ def check_encoder(imagefile, corefile, out, replay=None):
     return check_scalar(imagefile, corefile, out, replay, selected=RELEASE_ENCODER)
 
 
-def check_sha(image, core, out):
-    from macho import check_compression, check_digest, check_final, check_initial, check_padding, check_sha_tests, check_update
+def native_group(image, stage, *, core=None):
+    """Share the immutable input bytes and tools with the independent observers."""
+    from core_binding import _tools
 
-    rows = []
-    def validate(functions):
-        compose("sha", {"functions": functions,
-                        "rows": [{"name": r["name"], "requires_entries": r.get("requires_entries", [])}
-                                 for r in rows]})
-
-    for name, lift in (("sha-padding", check_padding), ("sha-initial", check_initial),
-                       ("sha-compress", check_compression), ("sha-update", check_update),
-                       ("sha-final", check_final), ("sha-digest", check_digest)):
-        rows.extend(lift(image, core, out / name))
-        validate([r["name"] for r in rows])
-    rows.extend(check_sha_tests(image, core, out / "sha-tests", {r["name"] for r in rows}))
-    validate(list(map(qualified, core["fns"])))
-    return rows
+    with tempfile.TemporaryDirectory(prefix="effect-view-") as tmp:
+        imagefile = Path(tmp) / "image"
+        imagefile.write_bytes(image.data)
+        tools = ["image", "release/effect_groups"]
+        args = ["adapter", imagefile]
+        if core is not None:
+            program = Path(tmp) / "core"
+            program.write_bytes(encoded(core))
+            tools.extend(["core_tables", "compression", "padding_effects", "initial_effects",
+                          "update_effects", "sha_wrappers"])
+            args = ["sha", imagefile, program]
+        cmd = ["sh", HERE / "normal_effects.sh", *args, stage]
+        return json.loads(subprocess.check_output(cmd, env=_tools(*tools)))
 
 
 def check_frames(image, core, out, *, imagefile, corefile, definitions):
@@ -129,128 +125,6 @@ def check_literals(image, core, out):
     return rows
 
 
-# The order is the kind index in reader_calls. Each native projection returns
-# all result rows, visited PCs, distinct pre-call histories and collection axes.
-READERS = ('get_span', 'next_element', 'next_entry', 'open_entries', 'open_map', 'open_sequence',
-           'read_bytes', 'read_field', 'get_tagged', 'read_option', 'read_result', 'read_string')
-
-
-def reader_cases(name, base, body, prefix, utf, control=False):
-    args = [READERS.index(name), base, prefix, utf]
-    mode = 'control' if control else 'rows'
-    return json.loads(run_checker('release/reader_calls', [mode], [encoded(args), body]))
-
-
-class Domains:
-    """Collect reader execution facts for a separate linked transfer scan."""
-    def __init__(self, image, core):
-        self.entries = {}
-        self.raw = bytearray()
-        self.routines = []
-        for i, (pc, body) in image.core_entries(core).items():
-            name = qualified(core['fns'][i])
-            self.entries[name] = (pc, body)
-            self.raw.extend(body)
-            self.routines.append([name, pc, len(self.raw)])
-        self.image_hash = sha(image.data)
-        self.core_hash = sha(encoded(core))
-        self.observations = []
-
-    def project(self, name):
-        _, short = name.split('::')
-        records, seen, observations, axes = reader_cases(
-            short, *self.entries[name], self.entries['payload::get_prefix'][0],
-            self.entries['simdutf8::valid_utf8'][0])
-        self.observations.extend([name, *row] for row in observations)
-        return records, seen, axes
-
-    def prove(self, out, replay=None):
-        from core_binding import release_lean as lean
-
-        doc = dict(image=self.image_hash, core=self.core_hash, routines=self.routines,
-                   observed=self.observations)
-        manifest, source = json.loads(run_checker('release/reader_domains', [], [encoded(doc), self.raw],
-                                                  trailing=[HERE/'container_domains.lean.inc']))
-        if replay is not None:
-            require(json.loads(Path(replay).read_bytes()) == manifest, 'stale release reader domain evidence')
-        lean(out.resolve(), 'ReaderDomains', source)
-        write_json(out/'domains.json', manifest)
-        return manifest
-
-
-def check_collections(image, core, out, available, domains):
-    from native_suite import checked_module, select_calls
-
-    require('payload::get_prefix' in available, 'missing release get_prefix callee proof')
-    selected = select_calls('collection', core)
-    rows, projections = {}, {}
-    for name in READERS[:8]:
-        payload = name in ('get_span', 'read_bytes', 'read_field')
-        full = ('payload::' if payload else 'collections::') + name
-        records, seen, axes = domains.project(full)
-        projections[name] = dict(axes=axes, records=records)
-        rows[full] = len(seen)
-    source = run_checker('checked_calls', ['project'], [selected, encoded(projections)])
-    checked_module(out, 'CollectionCases', source, 'Collections')
-    return rows
-
-
-def check_tags(image, core, out, available, domains):
-    from native_suite import tagged_read
-
-    require('payload::get_prefix' in available, 'release tagged readers require the release prefix proof')
-    return tagged_read(image, core, out, domains)
-
-
-def check_spans(image, core, out, available, domains):
-    from native_suite import select_calls, span_wrappers, writer_proof
-    from release.span_writer_result import encoder_rows
-    from utf8 import Routine
-
-    needed = {'payload::get_prefix', 'payload::put_span', 'simdutf8::valid_utf8', 'text::write'}
-    require(needed <= available, 'missing release span or text callee: ' + str(needed-available))
-    selected = select_calls('span', core, image)
-    run_checker('checked_calls', ['encoders'], [select_calls('encoder', core, image)])
-    rows = span_wrappers(selected, out/'spans', domains.project('payload::read_string'))
-    r = Routine(*domains.entries['encoder::write_text'])
-    target = domains.entries['text::write'][0]
-    values = bytes(encoder_rows(r, 'write_text', target))
-    writer_proof([run_checker('release/reader_calls', ['text'], [values]).decode()], out/'text-forwarding')
-    rows['encoder::write_text'] = len(r.words)
-    return rows
-
-
-def check_containers(image, core, out, available, replay_domains=None):
-    from release import link_slot_memory, span_writer_result, string_results
-    domains = Domains(image, core)
-    entries = [(qualified(core["fns"][i]), pc, raw) for i, (pc, raw) in image.core_entries(core).items()]
-    stubs, _ = linkage(image)
-    entries.extend((name, pc, b"") for pc, name in stubs.items())
-    code = bytearray()
-    routines = []
-    for name, pc, raw in sorted(entries):
-        code.extend(raw)
-        routines.append((name, pc, len(code)))
-    established = set(available)
-    rows = []
-    dependent = (established, domains)
-    for folder, lift, extra in (
-        ("writers", span_writer_result.check_prefix_writers, ()),
-        ("readers", string_results.check_prefix_containers, ()),
-        ("bulk", span_writer_result.check_bulk, ()), ("arrays", link_slot_memory.array_containers, ()),
-        ("collections", check_collections, dependent),
-        ("tags", check_tags, dependent), ("spans", check_spans, dependent),
-    ):
-        counts = lift(image, core, out / folder, *extra)
-        group = compose("containers", {"routines": routines, "available": sorted(established),
-                                       "pending": list(counts.items())}, code)
-        rows.extend(group)
-        established.update(row["name"] for row in group)
-    compose("complete", [r["name"] for r in rows])
-    domains.prove(out / "reader-domains", replay_domains)
-    return rows
-
-
 def check_fixtures(image, core, out, available):
     import core_closed, package_closed
 
@@ -263,56 +137,26 @@ def check_text_entries(image, core, stage):
     source = stage / "utf8-source"
     source.mkdir(parents=True, exist_ok=True)
     source_utf8(core, source)
-    entries = [
-        {"name": name, "reachable_words": count,
-         "domain": "valid span bounds" if name.endswith("::utf8_words") else "valid slice descriptors",
-         "requires_entries": ["simdutf8::valid_utf8"] if name == "payload::valid_utf8" else []}
-        for name, count in check_utf8(image, core, release=True).items()
-    ]
+    utf8 = check_utf8(image, core, release=True)
+    copies = []
     for full_source in (False, True):
         destination = stage / ("payload-copy" if full_source else "text-copy")
         destination.mkdir()
-        entries.append(copy_proof(image, core, destination, full_source=full_source))
-    for name, count in text_object(image, core, stage / "text-object", release=True).items():
-        entries.append({"name": name, "reachable_words": count,
-                        "requires_entries": ["simdutf8::valid_utf8"] if name == "text::assign" else []})
-    return entries
-
-
-def count_rows(counts, dependencies=None):
-    return [{"name": name, "reachable_words": count, "requires_entries": (dependencies or {}).get(name, [])}
-            for name, count in counts.items()]
+        copies.append(copy_proof(image, core, destination, full_source=full_source))
+    objects = text_object(image, core, stage / "text-object", release=True)
+    return compose("text", dict(utf8=utf8, copies=copies, object=objects))
 
 
 def generated_routines(image, core, crc, a2, literal_rows):
-    formatter = next(row for row in literal_rows if row["name"] == "literal::format")
-    require(formatter["cache_helper_total"], "incomplete literal cache contract")
-    adapter = "_norito_generated_main"
-    require(adapter in a2["entries"], "missing entry adapter proof")
-    contracts = {
-        crc["symbol"]: "CRC64 copy and polynomial recurrence",
-        formatter["cache_helper"]["symbol"]: formatter["cache_helper"]["postcondition"],
-        adapter: "Darwin library Unit entry adapter",
-    }
-    entries = {address for address, _ in image.core_entries(core).values()}
-    routines = []
-    for address in sorted(set(image.starts) - entries):
-        symbol, code = image.function(address)
-        require(symbol in contracts, "unproved generated routine " + symbol)
-        routines.append({"symbol": symbol, "address": address, "bytes": len(code),
-                         "machine_sha256": sha(code), "property": contracts[symbol]})
-    require({row["symbol"] for row in routines} == contracts.keys(), "missing generated routine")
-    return routines
+    observations = dict(crc=crc, entries=a2["entries"], literals=literal_rows, symbols=image.text_symbols())
+    return compose("generated", observations, inventory_packet(image, core, {}), image.data)
 
 
 def leaf_producers(image, core, stage, imagefile, corefile, definitions):
     return {
-        'crc16': lambda: count_rows(
-            {'literal::'+name: count for name,count in check_crc16(image, core, release=True).items()},
-            {'literal::checksum':['literal::prefix_crc']}
-        ),
+        'crc16': lambda: compose("crc16", check_crc16(image, core, release=True)),
         'text': lambda: check_text_entries(image, core, stage),
-        'sha': lambda: check_sha(image, core, stage),
+        'sha': lambda: native_group(image, stage, core=core),
         'frames': lambda: check_frames(image, core, stage/'frames', imagefile=imagefile,
                                      corefile=corefile, definitions=definitions),
         'literals': lambda: check_literals(image, core, stage/'literals'),
@@ -328,85 +172,49 @@ def dependent_groups(image, core, stage, groups, replay_domains=None):
     return groups
 
 
-def adapter(image, stage):
-    """Check the two-word Darwin C entry returns integer zero for all input registers."""
-    pc, raw = image.symbol('_norito_generated_main')
-    require(len(raw) == 8, 'unexpected generated Unit adapter size')
-    machine = words(raw)
-    code = ("import Lean\n"+(HERE/'progress.lean.inc').read_text()+
-            "\nnamespace NativeUnitAdapter\nopen Norito.Release.Progress\n"+
-            f"def raw : List Nat := {machine}\n"+
-            "def run (code : List Nat) (regs : Regs) (sp : BitVec 64) (mem : Nat → UInt8) := do\n"
-            "  let [.movz d v, .ret] ← decodeAll code | none\n"
-            "  let after := write regs d v\n"
-            "  return (after 30, after, sp, mem)\n"
-            "theorem unitAdapter (regs : Regs) (sp : BitVec 64) (mem : Nat → UInt8) :\n"
-            "    run raw regs sp mem = some (regs 30, write regs 0 0, sp, mem) := by rfl\n"
-            "theorem changedResult (regs : Regs) (sp : BitVec 64) (mem : Nat → UInt8) :\n"+
-            f"    run {[machine[0]^32,machine[1]]} regs sp mem = some (regs 30, write regs 0 1, sp, mem) := by rfl\n"+
-            "end NativeUnitAdapter\nopen Lean in\nrun_cmd do\n"
-            "  for nm in [``NativeUnitAdapter.unitAdapter,``NativeUnitAdapter.changedResult] do\n"
-            "    for ax in ← collectAxioms nm do\n"
-            "      unless #[`propext,`Quot.sound,`Classical.choice].contains ax do throwError \"unexpected axiom {ax}\"\n"
-            "#print axioms NativeUnitAdapter.unitAdapter\n")
-    stage.mkdir(parents=True,exist_ok=True)
-    verified = compile_module(stage,'NativeUnitAdapter',code,[stage,PIN/'.lake/build/lib/lean'])
-    return dict(symbol='_norito_generated_main',address=pc,machine_sha256=sha(raw),
-                proof_sha256=verified,property='Darwin C entry returns integer zero without writing memory.')
+def ordered(groups, *, replay=False):
+    keys = compose("replay-families" if replay else "families", list(groups))
+    return {family: groups[family] for family in keys}
 
 
 def index(imagefile, corefile, stage, groups, *, compare=None):
     image = Image(imagefile)
     source = corefile.read_bytes()
     core = json.loads(source)
-    require(set(groups) == set(FAMILIES), 'incomplete native effect-family inventory')
-    groups = {family: groups[family] for family in FAMILIES}
+    groups = ordered(groups)
     evidence, callees = proof_inventory(image, core, groups)
-    require(all(evidence.values()),'missing native return/effect evidence for '+
-            ', '.join(name for name,rows in evidence.items() if not rows))
-    require(all(set(deps) <= evidence.keys() for deps in callees.values()),'unproved native Core callee')
-    generated = adapter(image, stage/'adapter')
-    helper = json.loads((stage/'crc64/helper.json').read_bytes())
-    require(helper['image_sha256'] == sha(image.data),'native CRC64 proof belongs to another image')
-    generated_rows = generated_routines(image, core, helper, {'entries':[generated['symbol']]}, groups['literals'])
-    require(any(row['machine_sha256'] == generated['machine_sha256'] and row['symbol'] == generated['symbol']
-                for row in generated_rows), 'generated entry adapter differs')
-    helper_names = {r['symbol'] for r in generated_rows}
-    require(all(set(row.get('requires_helpers', [])) <= helper_names for rows in evidence.values() for row in rows),
-            'an entry depends on an unchecked helper')
-    write_json(stage/'entry-proofs.json',evidence)
-    write_json(stage/'linked-callees.json',callees)
-    rules = proof_sources("release")
-    write_json(stage/'verification-sources.json',rules)
-    report = dict(image_sha256=sha(image.data),core_sha256=sha(source),
-                  core=digest('core',source.removesuffix(b'\n')),core_entries=len(evidence),
-                  compiler_generated_routines=generated_rows,unit_adapter=generated,
-                  proof_families={k:len(v) for k,v in groups.items()},
-                  evidence_sha256=sha((stage/'entry-proofs.json').read_bytes()),
-                  callees_sha256=sha((stage/'linked-callees.json').read_bytes()),
-                  verification_sources_sha256=sha((stage/'verification-sources.json').read_bytes()),
-                  scope='Native result and effect obligations on each entry’s stated ABI domain.',
-                  whole_package_functional_refinement=False)
+    unit = native_group(image, stage / "adapter")
+    helper = json.loads((stage / "crc64/helper.json").read_bytes())
+    generated = generated_routines(image, core, helper, {"entries": [unit["symbol"]]}, groups["literals"])
+    request = dict(groups=groups, generated=generated, adapter=unit, helper=helper)
     if compare:
-        previous = json.loads(compare.read_bytes())
-        for key in ('image_sha256','core_sha256','evidence_sha256','callees_sha256','unit_adapter'):
-            require(previous[key] == report[key], 'normal-return replay changed '+key)
-    write_json(stage/'normal-effects.json',report)
+        request["previous"] = json.loads(compare.read_bytes())
+
+    # Hash the exact files that will be published. Keep rejected evidence
+    # private even if a helper contract or a replay identity fails late.
+    with tempfile.TemporaryDirectory(dir=stage) as tmp:
+        records = {"entry-proofs.json": evidence, "linked-callees.json": callees,
+                   "verification-sources.json": proof_sources("release")}
+        for name, value in records.items():
+            write_json(Path(tmp) / name, value)
+        report = compose("index", request, image.data, source,
+                         *((Path(tmp) / name).read_bytes() for name in records))
+        for name in records:
+            (Path(tmp) / name).replace(stage / name)
+    write_json(stage / "normal-effects.json", report)
     return report
 
 
 def index_witnesses(archive, destination):
     """Index advisory LRAT witnesses by the exact DIMACS bytes emitted by Lean."""
     destination.mkdir(parents=True,exist_ok=True)
-    for cnf in sorted(archive.rglob('problem.cnf')):
-        proof = cnf.parent/'refutation.lrat'
-        if not proof.is_file():
-            continue
-        with cnf.open('rb') as source:
-            key = hashlib.file_digest(source, 'sha256').hexdigest()
-        entry = destination/key
+    pairs = [[str(cnf.resolve()), str(cnf.parent.resolve())]
+             for cnf in sorted(archive.rglob("problem.cnf"))
+             if (cnf.parent / "refutation.lrat").is_file()]
+    for key, directory in compose("witnesses", pairs).items():
+        entry = destination / key
         if not entry.exists():
-            entry.symlink_to(cnf.parent.resolve(),target_is_directory=True)
+            entry.symlink_to(directory, target_is_directory=True)
 
 
 @contextmanager
@@ -429,25 +237,19 @@ def witnesses_from(archive):
 
 
 def proof_directory(reportfile, report):
-    archive = report.get('proof_directory', '.')
-    require(archive == '.' or (Path(archive).name == archive and archive.startswith('proofs-')),
-            'invalid normal effect archive name')
-    return reportfile.resolve().parent/archive
+    leaf = run_checker("release/string_evidence", ["directory"], [encoded(report)]).decode()
+    return reportfile.resolve().parent / leaf
 
 
 def compare_replay(image, corefile, reportfile, groups):
     """Compare all regenerated native rows after the source-bound qualifier checked their proofs."""
-    report = json.loads(reportfile.read_bytes())
-    require(report['image_sha256'] == sha(image.data) and report['core_sha256'] == sha(corefile.read_bytes()),
-            'normal effect receipt has different inputs')
-    require(set(groups) - {'saniwa-a2'} == set(FAMILIES), 'incomplete regenerated normal effects')
-    exact_groups = {family: groups[family] for family in FAMILIES}
-    actual, loaded = proof_inventory(image, json.loads(corefile.read_bytes()), exact_groups)
-    for name, key, checked in [('entry-proofs.json','evidence_sha256',actual),
-                               ('linked-callees.json','callees_sha256',loaded)]:
-        data = (proof_directory(reportfile,report)/name).read_bytes()
-        require(sha(data) == report[key] and json.loads(data) == json.loads(json.dumps(checked)), 'native proof replay changed '+name)
-    return sha(reportfile.read_bytes())
+    receipt = reportfile.read_bytes()
+    folder = proof_directory(reportfile, json.loads(receipt))
+    source = corefile.read_bytes()
+    checked = proof_inventory(image, json.loads(source), ordered(groups, replay=True))
+    return json.loads(run_checker("release/effect_groups", ["replay"], [
+        receipt, image.data, source, (folder / "entry-proofs.json").read_bytes(),
+        (folder / "linked-callees.json").read_bytes(), encoded(checked)]))
 
 
 def run(imagefile, corefile, definitions, stage, previous=None):

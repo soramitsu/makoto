@@ -10,7 +10,8 @@ positions. All counts concern the static sites, including inactive paths.
 
 ## Reproduction
 
-Run from `formal/native/reconciliation` with Python 3.12. Set `packet` to
+Run from `formal/native/reconciliation` with Python 3.12 and a Kamotsu
+built from this checkout. Set `KAMOTSU` to its path. Set `packet` to
 the extracted Sail qualification root containing `inputs/new/arm-v9.4-a`
 and `inputs/releases/sail-0.19.tbz`. Set `fixed` to the repaired
 `armv9.c`, `LEAN_BIN` to the Lean 4.30.0 bin directory, and `out` to a
@@ -18,15 +19,27 @@ fresh directory. For an offline check use the extracted
 `execution-operands` directory as `archive`.
 
 ```sh
-python3 -OBS execution_operands.py --packet "$packet" --model "$fixed" \
+sh operand_sources/test.sh
+sh operand_atoms/test.sh
+sh operand_replay/test.sh
+python3 -OBS operand_proofs.py --run-operands --packet "$packet" --model "$fixed" \
     --out "$out" --lean-bin "$LEAN_BIN"
-python3 -OBS execution_operands.py --packet "$packet" --model "$fixed" \
+python3 -OBS operand_proofs.py --run-operands --packet "$packet" --model "$fixed" \
     --archive "$archive"
 ```
 
-The first command builds both modules from source with one worker, runs
+The standalone [producer tests](operand_sources/README.md) compare
+Sail and C histories, shadows and dependency trees with the original
+reader. The [value tests](operand_atoms/README.md) compare the
+classifier, indices and Lean rendering with the original reader. The
+[replay tests](operand_replay/README.md) exercise permutations,
+origin checks, tree aggregation, source edits and Lean diagnostics.
+Set `OPERAND_LEAN_BIN="$LEAN_BIN"` for fresh Lean checks in the value and
+replay scripts.
+
+The first packet command builds both modules from source with one worker, runs
 `leanchecker`, checks 96 axiom reports and rejects eight false Lean
-claims. The second checks archived proof text and pinned logs without
+claims. The second packet command checks archived proof text and pinned logs without
 running Lean. Both commands reread the raw sources, recompute the
 [execution signatures](execution-formals.md) and decoder bindings, run
 the operand controls and reconstruct the six files. The offline check
@@ -39,13 +52,17 @@ rejected a copy with an extra byte in `positions.json`.
 
 ## Producer comparison
 
-[execution_provenance.py](execution_provenance.py) reconstructs ordered
+[The Makoto reader](operand_sources/README.md) reconstructs ordered
 Sail assignments and follows C writes before the call. It tracks local
 names, compiler shadows, anonymous scratch, casts, copies, literal
 widths, arithmetic, tuple projections and alternatives. The comparison
 stops at corresponding named inputs. Repeated uses of a named local
 share its recorded definition. The ABI reader supplies the ordered
-calls, literal checks and SME dimension blocks. The cumulative inventory
+calls, literal checks and SME dimension blocks. Makoto generates
+[the alternative C calls](operand_replay/src/orders.mkt), rereads the
+actual substitutions and checks [copy identity](operand_replay/src/origins.mkt).
+It reconstructs [the producer graphs](operand_replay/src/audit.mkt) from
+the parsed histories. The cumulative inventory
 contains 61,729 named local positions including 1,175 shadows, 35 direct
 decoder parameters, 9,483 integer literals, 195 dimensions, 2,976
 anonymous positions and 31 unit dummies.
@@ -72,7 +89,8 @@ to this compiler's ordering even when the resulting values coincide.
 It leaves the relation between arbitrary Sail undefined choices and
 the emitted zeros open.
 
-There are 29 further rejected edits, including aliased sources, omitted
+The [mutation generator](operand_replay/src/edits.mkt) produces 29
+further rejected edits, including aliased sources, omitted
 initialization, wrong field, width, signedness, arithmetic, literal,
 enum, conditional guard and alternatives. One intentional passing edit
 replaces the enclosing LDRBT `zConditionPassed` with `zInITBlock`.
@@ -83,13 +101,16 @@ A matching tree alone gives no division theorem.
 
 ## Value theorem and trust boundary
 
-[execution_values.py](execution_values.py) checks the supported forms
+The [Makoto operand checker](operand_atoms/src/atoms.mkt) checks the supported forms
 against the actual selectors, call operands, writers and conversions.
 It reads `sail.h`, `sail.c` and the `UInt` and `SInt` mappings in
 `prelude.sail`. The exact helper bodies and input hashes are in
-`report.json`. The Python readers, their translation to typed Lean
-slots, the Sail typecheck and the association of source sites to
-generated shapes are trusted here.
+`report.json`. The Python readers supply the parse trees, declarations
+and ordered writes. Makoto checks the conversions, assembles the
+[call indices](operand_atoms/src/inventory.mkt) and renders the
+[typed Lean slots](operand_atoms/src/projection.mkt). These translations,
+the Sail typecheck and the association of source sites to generated
+shapes are trusted here.
 
 [ExecutionOperands.lean](ExecutionOperands.lean) proves that slicing a
 common opcode gives the same value as shifting and masking. It models

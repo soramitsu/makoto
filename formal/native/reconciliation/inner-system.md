@@ -10,7 +10,7 @@ The two direct traps have exception class 24.
 
 ## Decisions and effects
 
-[The reader](inner_system.py) compares the ordered Sail and C
+[The Makoto reader](system_access/README.md) compares the ordered Sail and C
 permission cases, including the default, forward case failures and
 cleanup jumps. It checks the concatenation of the read bit, op0, op1,
 CRn, CRm and op2, and recovers tests on the resulting 17-bit key.
@@ -61,13 +61,13 @@ and structural tests of fields, predicates and operation order in
 the nested branch, syndrome and failure bodies. Fifteen changed
 projections and four false propositions are negative controls.
 The proof audit includes 151 declarations in 15 modules. The native
-trial and the structural tests do not verify the Python extractor,
+trial and the structural tests do not verify the extraction tools,
 the Arm implementation of exception entry, memory rollback, the C
 runtime or compiler. The projection assumes architectural fields
 have their declared widths and correspond to the same machine.
 
 Use the [inner-path commands](inner-paths.md#reproduction) to build the
-required object and request evidence and to run the system check.
+required object and request evidence and run `operand_proofs.py --run-system`.
 The output includes the rule table, skip mask, driver source and
 observed bytes. Archive mode rebuilds the expected answers from the
 pinned inputs without running the driver.

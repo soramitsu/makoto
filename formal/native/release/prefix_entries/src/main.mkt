@@ -1,0 +1,349 @@
+// Bind the three prefix-store proposals to the linked words. slot_paths
+// independently checks the proposal against the actual opcode families.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::decimal_words_le;
+use std::core_ranges::Entry;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::sha256::hex;
+
+fn read(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&file,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn json(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&file)?;
+    std::json_text::compact(&data)
+}
+
+fn number_field(fields: &mut Vec<u8>, key: &[u8], n: u64) -> Option<()> uses alloc {
+    let value = digits(n)?;
+    add(&mut fields,&key,&value,false)
+}
+
+fn name(kind: usize) -> Option<Vec<u8>> uses alloc {
+    if kind == 0 { return copy(b"payload::finish_field"); }
+    if kind == 1 { return copy(b"payload::put_span"); }
+    if kind == 2 { return copy(b"text::write"); }
+    None
+}
+
+// All three independently checked Core selections must address the same
+// functions. Resolve their IDs in the image reader's linked range table.
+fn entry(kind: usize, limit: usize) -> Option<Entry> uses alloc,fs {
+    let key = name(kind)?;
+    let ids = json(b"ids")?;
+    let id = unsigned(&ids,field(&ids,0,&key))?;
+    let buffers = json(b"buffers")?;
+    let lengths = json(b"lengths")?;
+    if unsigned(&buffers,field(&buffers,0,&key))? != id || unsigned(&lengths,field(&lengths,0,&key))? != id { return None; }
+    let table = json(b"ranges")?;
+    let site = std::core_ranges::find(&table,id,limit)?;
+    if site.pc%4 != 0 || site.start%4 != 0 || site.end%4 != 0 || site.start >= site.end || site.end-site.start > 1024 { return None; }
+    Some(site)
+}
+
+fn body(kind: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let image = read(b"image")?;
+    let site = entry(kind,image.len())?;
+    if site.start >= site.end || site.end > image.len() { return None; }
+    copy(&image[site.start..site.end])
+}
+
+fn words(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    decimal_words_le(&mut out,&code,false);
+    finish(out)
+}
+
+fn call_site(text: bool) -> usize {
+    if text { 548usize } else { 464usize }
+}
+
+fn bulk_args(text: bool, positive: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if text { put(&mut out,b"[true,"); } else { put(&mut out,b"[false,"); }
+    if positive { put(&mut out,b"true,"); } else { put(&mut out,b"false,"); }
+    number(&mut out,call_site(text) as u64);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn metadata() -> Option<Vec<u8>> uses alloc,fs {
+    let image = read(b"image")?;
+    let site = entry(0,image.len())?;
+    let links = json(b"links")?;
+    let mut fields: Vec<u8> = vec_new();
+    number_field(&mut fields,b"base",site.pc)?;
+    add_value(&mut fields,b"imports",&links,field(&links,0,b"imports"))?;
+    object(&fields)
+}
+
+// An image may have several stubs for _memcpy. Match the BL at the
+// actual copy site, and still require the separate tail walk to check it.
+fn target(code: &[u8], pc: u64, offset: usize) -> Option<u64> uses alloc,fs {
+    if offset > code.len() || code.len()-offset < 4 || pc > u64::MAX-offset as u64 { return None; }
+    let insn = std::little_endian::load32(&code,offset);
+    let links = json(b"links")?;
+    let imports = array_offsets(&links,field(&links,0,b"imports"))?;
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        let row = imports[i];
+        let symbol = string(&links,item(&links,row,1))?;
+        if !equal(&symbol,b"_memcpy") { continue; }
+        let address = unsigned(&links,item(&links,row,0))?;
+        match std::arm64_encoding::branch(pc+offset as u64,address,true) {
+            Some(word) => { if word == insn { return Some(address); } },
+            None => {},
+        }
+    }
+    None
+}
+
+fn request(kind: usize, tail: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let image = read(b"image")?;
+    let site = entry(kind,image.len())?;
+    if site.start >= site.end || site.end > image.len() { return None; }
+    let code = copy(&image[site.start..site.end])?;
+    let data = words(&code)?;
+    let offset = call_site(kind == 2);
+    let memcpy = if tail { target(&code,site.pc,offset)? } else { 0u64 };
+    let mut fields: Vec<u8> = vec_new();
+    number_field(&mut fields,b"pc",site.pc)?;
+    number_field(&mut fields,b"memcpy",memcpy)?;
+    add(&mut fields,b"code",&data,false)?;
+    object(&fields)
+}
+
+fn operands() -> Option<Vec<u8>> uses alloc,fs {
+    let code = body(2)?;
+    if code.len() < 280 { return None; }
+    let mut out = writer();
+    put(&mut out,&code[260..264]);
+    put(&mut out,&code[268..280]);
+    finish(out)
+}
+
+// The observers report overlapping byte offsets. Retain the union in
+// instruction order, rejecting offsets outside the selected body.
+fn mark(seen: &mut [bool;256], size: usize, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let visits = array_offsets(&d,p)?;
+    for i in 0usize..visits.len() {
+        if i >= visits.len() { return None; }
+        let pc = unsigned(&d,visits[i])?;
+        if pc%4 != 0 || pc >= size as u64 || pc >= 1024 { return None; }
+        seen[(pc/4) as usize] = true;
+    }
+    Some(())
+}
+
+fn visit_list(seen: &[bool;256]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut comma = false;
+    for i in 0usize..256 {
+        if seen[i] {
+            if comma { put(&mut out,b","); }
+            comma = true;
+            number(&mut out,i as u64 * 4);
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn field_rows(fields: &mut Vec<u8>, seen: &mut [bool;256], size: usize) -> Option<()> uses alloc,fs {
+    let observed = json(b"observed")?;
+    mark(&mut seen,size,&observed,field(&observed,0,b"seen"))?;
+    add_value(&mut fields,b"rows",&observed,field(&observed,0,b"stores"))?;
+    let model = read(b"partition")?;
+    let widths = json(b"widths")?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let quoted = std::json_string::encode(&model)?;
+    put(&mut out,&quoted);
+    put(&mut out,b"]");
+    let first = finish(out)?;
+    let partitions = std::json_array::concat(&first,&widths)?;
+    add(&mut fields,b"partitions",&partitions,false)
+}
+
+fn call(seen: &mut [bool;256], size: usize, d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let row = item(&d,0,1);
+    if count(&d,0)? != 2 || count(&d,row)? != 3 { return None; }
+    mark(&mut seen,size,&d,item(&d,row,2))?;
+    std::json_array::subarray(&d,row,0,2)
+}
+
+fn bulk(fields: &mut Vec<u8>, seen: &mut [bool;256], size: usize, text: bool) -> Option<()> uses alloc,fs {
+    let pre = if text { json(b"text.preflight")? } else { json(b"span.preflight")? };
+    let tail = if text { json(b"text.tail")? } else { json(b"span.tail")? };
+    let paths = if text { json(b"text.paths")? } else { json(b"span.paths")? };
+    mark(&mut seen,size,&pre,0)?;
+    mark(&mut seen,size,&tail,0)?;
+    if count(&paths,0)? != 2 { return None; }
+    mark(&mut seen,size,&paths,item(&paths,0,0))?;
+    add_value(&mut fields,b"paths",&paths,item(&paths,0,1))?;
+    if text {
+        mark(&mut seen,size,b"[260,268,272,276]",0)?;
+        let fixed = json(b"fixed")?;
+        add(&mut fields,b"fixed",&fixed,false)?;
+    } else {
+        add(&mut fields,b"fixed",b"[]",false)?;
+    }
+    let zero = if text { json(b"text.zero")? } else { json(b"span.zero")? };
+    let positive = if text { json(b"text.positive")? } else { json(b"span.positive")? };
+    let empty = call(&mut seen,size,&zero)?;
+    let copied = call(&mut seen,size,&positive)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&empty);
+    put(&mut out,b",");
+    put(&mut out,&copied);
+    put(&mut out,b"]");
+    let calls = finish(out)?;
+    add(&mut fields,b"calls",&calls,false)
+}
+
+fn routine(kind: usize, image: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let site = entry(kind,image.len())?;
+    if site.start >= site.end || site.end > image.len() { return None; }
+    let code = copy(&image[site.start..site.end])?;
+    let data = words(&code)?;
+    let stores = std::arm64_store::non_frame_offsets(&code)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..stores.len() {
+        if i >= stores.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,stores[i]);
+    }
+    put(&mut out,b"]");
+    let offsets = finish(out)?;
+    let mut fields: Vec<u8> = vec_new();
+    number_field(&mut fields,b"pc",site.pc)?;
+    add(&mut fields,b"code",&data,false)?;
+    add(&mut fields,b"static",&offsets,false)?;
+    let mut seen = [false;256];
+    if kind == 0 { field_rows(&mut fields,&mut seen,code.len())?; }
+    else { bulk(&mut fields,&mut seen,code.len(),kind == 2)?; }
+    let visits = visit_list(&seen)?;
+    add(&mut fields,b"seen",&visits,false)?;
+    object(&fields)
+}
+
+fn claims() -> Option<Vec<u8>> uses alloc,fs {
+    let image = read(b"image")?;
+    let core = read(b"core")?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for kind in 0usize..3 {
+        let entry = routine(kind,&image)?;
+        if kind != 0 { put(&mut out,b","); }
+        put(&mut out,&entry);
+    }
+    put(&mut out,b"]");
+    let list = finish(out)?;
+    let mut fields: Vec<u8> = vec_new();
+    let img = hex(&image);
+    let src = hex(&core);
+    add(&mut fields,b"image_sha256",&img,true)?;
+    add(&mut fields,b"core_sha256",&src,true)?;
+    add(&mut fields,b"routines",&list,false)?;
+    object(&fields)
+}
+
+fn check(d: &[u8], report: usize, key: &[u8], path: &[u8]) -> Option<()> uses alloc,fs {
+    let bytes = read(&path)?;
+    let digest = hex(&bytes);
+    let actual = string(&d,field(&d,report,&key))?;
+    if !equal(&digest,&actual) { return None; }
+    Some(())
+}
+
+fn receipt() -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"packet")?;
+    if count(&d,0)? != 2 { return None; }
+    let report = item(&d,0,1);
+    check(&d,report,b"image_sha256",b"image")?;
+    check(&d,report,b"core_sha256",b"core")?;
+    check(&d,report,b"proof_sha256",b"out/PrefixSlots.lean")?;
+    let source = read(b"out/PrefixSlots.lean")?;
+    let model = string(&d,item(&d,0,0))?;
+    if !equal(&source,&model) { return None; }
+    let entries = field(&d,report,b"entries");
+    let image = read(b"image")?;
+    let mut fields: Vec<u8> = vec_new();
+    for kind in 0usize..3 {
+        let key = name(kind)?;
+        let row = field(&d,entries,&key);
+        let site = entry(kind,image.len())?;
+        if unsigned(&d,field(&d,row,b"start"))? != site.pc { return None; }
+        if site.start >= site.end || site.end > image.len() { return None; }
+        let stores = std::arm64_store::non_frame_offsets(&image[site.start..site.end])?;
+        let pcs = array_offsets(&d,field(&d,row,b"indirect_store_pcs"))?;
+        if pcs.len() != stores.len() { return None; }
+        for i in 0usize..pcs.len() {
+            if i >= pcs.len() || i >= stores.len() { return None; }
+            let pc = unsigned(&d,pcs[i])?;
+            if pc < site.pc || pc-site.pc != stores[i] { return None; }
+        }
+        number_field(&mut fields,&key,pcs.len() as u64)?;
+    }
+    let summary = std::json_members::ordered_object(&fields)?;
+    let printed = std::json_display::diagnostic(&summary)?;
+    let record = encoded(&d,report)?;
+    let sorted = std::json_order::sorted_ascii(&record)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    let mut out = writer();
+    put(&mut out,&printed);
+    put(&mut out,b"\n");
+    put(&mut out,&pretty);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if equal(&mode,b"field") { return body(0); }
+    if equal(&mode,b"metadata") { return metadata(); }
+    if equal(&mode,b"span") { return body(1); }
+    if equal(&mode,b"text") { return body(2); }
+    if equal(&mode,b"operands") { return operands(); }
+    if equal(&mode,b"span-preflight") { return request(1,false); }
+    if equal(&mode,b"span-tail") { return request(1,true); }
+    if equal(&mode,b"text-preflight") { return request(2,false); }
+    if equal(&mode,b"text-tail") { return request(2,true); }
+    if equal(&mode,b"span-zero") { return bulk_args(false,false); }
+    if equal(&mode,b"span-positive") { return bulk_args(false,true); }
+    if equal(&mode,b"text-zero") { return bulk_args(true,false); }
+    if equal(&mode,b"text-positive") { return bulk_args(true,true); }
+    if equal(&mode,b"claims") { return claims(); }
+    if equal(&mode,b"receipt") { return receipt(); }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    let mut args = [0u8;32];
+    let mut extra = [0u8;1];
+    let n = os_arg(1,&mut args);
+    let last = os_arg(2,&mut extra);
+    if n <= 0 || last != -2 { return 1; }
+    match run(&args[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid linked prefix evidence\n"); 1 },
+    }
+}

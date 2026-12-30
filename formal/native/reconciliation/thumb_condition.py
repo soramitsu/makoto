@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """T16 B T1 condition selection, from the pinned sources to reset observations."""
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -8,10 +9,11 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
-import thumb_gate as gate
-from decode_syntax import require
+from regenerated_tokens import run_checker
+from decode_syntax import flatten, require
+from top_reader import ControlReader
 from thumb_reset import ARM_INPUTS, abi, copy_reader
-from top_control import MODEL, c_index, checked, digest, write_json
+from top_control import MODEL, PROCS, Trees, c_index, checked, digest, lower, source, write_json
 from top_native import NEW_RUNTIME
 
 HERE = Path(__file__).resolve().parent
@@ -20,12 +22,76 @@ THEOREMS = ["encoded", "setup_eq", "default_t16", "setter", "stored", "always", 
             "eq_field", "ne_field", "pair_disagrees", "disagreement_count", "beq_zero_clear",
             "bne_zero_set", "sail_conditions", "c_conditions", *("native" + str(i) for i in range(14))]
 SCRIPTS = [
-    "thumb_condition.c", "thumb_condition.py", "thumb_gate.py", "ThumbCondition.lean",
+    "thumb_condition.c", "thumb_condition.py", "ThumbCondition.lean",
     "thumb_reset.py", "top_control.py", "top_lower.py", "top_reader.py",
-    "top_native.py", "top_correction.py", "decode_syntax.py", "TopControl.lean", "dispatch_c.py",
+    "top_native.py", "top_correction.py", "decode_syntax.py", "TopControl.lean",
     "regenerated_tokens.py", "regenerated_binding.py",
-    "branch_project.py", "path_evidence.py",
+    "branch_project.py",
 ]
+
+
+BRANCH = "decode_aarch32_instrs_B_T1enc_A_txt"
+EXECUTE = "execute_aarch32_instrs_B_Op_A_txt"
+WRAPPERS = ("__DefaultCond", "__SetThisInstrDetails")
+C_NAMES = (*WRAPPERS, "__InstructionExecute", "__DecodeT16", "ConditionHolds",
+           "ConditionPassed", "InITBlock", BRANCH, EXECUTE)
+
+
+def predicates(mode, *records):
+    data = [json.dumps(row, separators=(",",":")).encode() for row in records]
+    return run_checker("reconciliation/thumb_predicates", [mode], data)
+
+
+def sail_inputs(fetch, base, instr):
+    return [source(fetch, "AArch32_CurrentCond"), source(base, "ConditionPassed"),
+            source(base, "InITBlock"), source(instr, BRANCH), source(instr, EXECUTE),
+            source(base, "ConditionHolds")]
+
+
+def procedure(text):
+    reader = ControlReader(text, True)
+    header = reader.c_head()
+    steps = flatten(reader.block())
+    require(reader.peek() == "<end>", "forward procedure")
+    return [*header, steps]
+
+
+def values(fetch, base, instr, c):
+    names = ("ConditionHolds", "ConditionPassed", "InITBlock", BRANCH, EXECUTE)
+    return json.loads(predicates("values", sail_inputs(fetch,base,instr),
+                                 [procedure(c[k]) for k in names]))
+
+
+def it_trace(text):
+    return json.loads(predicates("trace", procedure(text)))
+
+
+def dispatch(instr, emitted):
+    rows = json.loads(run_checker("reconciliation/dispatch_clauses",
+                                  ["group","T16","src/instrs32.sail"], [instr.encode()]))
+    c, _, _, _ = json.loads(run_checker("reconciliation/dispatch_decode",
+                                        ["unit","T16"], [emitted.encode()]))
+    return json.loads(predicates("dispatch", [rows,c]))
+
+
+def links(tree):
+    return json.loads(predicates("links", tree))
+
+
+def setup(fetch, c):
+    programs, records = [], {}
+    for name, emitted in (("fromSail", False), ("fromC", True)):
+        dag = Trees()
+        roots = []
+        for symbol in (*WRAPPERS, "__InstructionExecute"):
+            text = c[symbol] if emitted else source(fetch, symbol)
+            tree, _ = lower(symbol, text, emitted)
+            if symbol == "__InstructionExecute":
+                records[name] = links(tree)
+            else:
+                roots.append([PROCS[symbol],dag.intern(tree)])
+        programs.append([[dag.render(node) for node in dag.nodes],roots])
+    return predicates("setup", programs).decode(), records
 
 
 def copy_readers(out):
@@ -34,7 +100,9 @@ def copy_readers(out):
     shutil.copyfile(HERE/"top_depth.json",out/"top_depth.json")
     root = HERE if (HERE/"core_binding.py").is_file() else HERE.parent
     copy_reader(out)
-    for name in ("dispatch_clauses", "compiler_views", "arm_sources", "sail_generation"):
+    for name in ("dispatch_clauses", "dispatch_decode", "thumb_predicates", "compiler_views", "arm_sources",
+                 "sail_generation", "path_controls", "branch_programs", "sail_masks",
+                 "sail_arguments", "hidden_graph"):
         package = Path("reconciliation")/name
         shutil.copytree(root/package/"src",out/package/"src")
         shutil.copyfile(root/package/"Kamotsu.toml",out/package/"Kamotsu.toml")
@@ -96,28 +164,28 @@ def controls(fetch, base, instr, c, reference):
         ("changed C flag", "ConditionHolds", "zPSTATE.zZ;", "zPSTATE.zC;"),
         ("changed C gate", "ConditionPassed", "zConditionHolds(z__currentCond)",
          "zConditionHolds(UINT64_C(14))"),
-        ("decoder ignores predicate", gate.BRANCH, "zConditionPassed(UNIT)", "true"),
+        ("decoder ignores predicate", BRANCH, "zConditionPassed(UNIT)", "true"),
         ("encoded condition offset", "__DecodeT16", ">> INT64_C(8)", ">> INT64_C(7)"),
         ("fetch forces EQ", "__DefaultCond", "UINT64_C(0xE)", "UINT64_C(0x0)"),
         ("setter uses opcode", "__SetThisInstrDetails", "z__currentCond = zcond;",
          "z__currentCond = zopcode;"),
     ):
         raw = instr if key == "source" else c[key]
-        first = {"source": "function " + gate.BRANCH + " ", "__DecodeT16": "INT64_C(2852)"}
+        first = {"source": "function " + BRANCH + " ", "__DecodeT16": "INT64_C(2852)"}
         start = raw.index(first[key]) if key in first else 0
         changed = raw[:start] + raw[start:].replace(old, new, 1)
         require(changed != raw, "inactive edit " + label)
         altered = {**c, key: changed}
         try:
             if key == "source":
-                gate.source_gate(fetch, base, changed)
+                predicates("sail", sail_inputs(fetch,base,changed))
             elif key == "__DecodeT16":
-                gate.dispatch(instr, changed)
-            elif key in gate.WRAPPERS:
-                if gate.setup(fetch, altered)[0] != reference:
+                dispatch(instr, changed)
+            elif key in WRAPPERS:
+                if setup(fetch, altered)[0] != reference:
                     checks[label] = "changed statement tree"
             else:
-                gate.values(fetch, base, instr, altered)
+                values(fetch, base, instr, altered)
         except (ValueError, RuntimeError) as exc:
             checks[label] = str(exc)
         require(label in checks, "undetected edit " + label)
@@ -126,7 +194,8 @@ def controls(fetch, base, instr, c, reference):
 
 def kernel(out, tools):
     cmds = []
-    env = dict(os.environ, LEAN_PATH=str(out), LEAN_NUM_THREADS="1")
+    env = dict(os.environ, LEAN_PATH=str(out), LEAN_NUM_THREADS="1",
+               PATH=str(tools)+os.pathsep+os.environ["PATH"])
     flags = ["lean", "-j1", "-s262144", "-M3000", "-DwarningAsError=true"]
 
     def invoke(args, bad=False):
@@ -184,18 +253,18 @@ def main():
                           for k in ("fetch.sail", "v8_base.sail", "instrs32.sail"))
     model = checked(args.model, MODEL)
     index = c_index(model)
-    c = {n: model[index["z"+n]].decode() for n in gate.C_NAMES}
+    c = {n: model[index["z"+n]].decode() for n in C_NAMES}
     require(b"enum zBranchType { zBranchType_DIRCALL, zBranchType_INDCALL, zBranchType_ERET, "
             b"zBranchType_DBGEXIT, zBranchType_RET, zBranchType_DIR, " in model and
             b"enum z__InstrEnc { z__A64, z__A32, z__T16, z__T32 };" in model, "enum values")
-    setup, edges = gate.setup(fetch, c)
-    dispatch = gate.dispatch(instr, c["__DecodeT16"])
-    tables = gate.values(fetch, base, instr, c)
-    negatives = controls(fetch, base, instr, c, setup)
-    (out/"ConditionSetup.lean").write_text(setup)
+    setup_text, edges = setup(fetch, c)
+    selection = dispatch(instr, c["__DecodeT16"])
+    tables = values(fetch, base, instr, c)
+    negatives = controls(fetch, base, instr, c, setup_text)
+    (out/"ConditionSetup.lean").write_text(setup_text)
     write_json(out/"bindings.json", {"sources": {k: ARM_INPUTS[k] for k in src},
                                      "C": {k: digest(v.encode()) for k,v in c.items()},
-                                     "fetch_links": edges, "dispatch": dispatch, "tables": tables})
+                                     "fetch_links": edges, "dispatch": selection, "tables": tables})
     native = record(model, args.object, args.runtime, args.gmp.resolve(), args.clang.resolve(), out)
     del model
     raw = checked(out/"observations.txt", OBSERVED)

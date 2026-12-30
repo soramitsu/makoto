@@ -1,0 +1,137 @@
+use std::byte_fields::trim_ascii;
+use std::byte_fields::split_ranges;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::concat;
+use std::json::item;
+use std::json::field;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::source_text::unique;
+use std::source_text::escape_identifier;
+use std::template::render_one;
+
+fn require(ok: bool, message: &[u8]) -> Option<()> uses io {
+    if ok { return Some(()); }
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn definition(sail: &[u8], typ: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let prefix = render_one(b"enum @0@ = {",&typ)?;
+    let mut pos = 0usize;
+    let mut start = sail.len();
+    let mut stop = sail.len();
+    let why = concat(b"ambiguous enum ",&typ)?;
+    while pos < sail.len() decreases sail.len()-pos {
+        let next = find(&sail,&prefix,pos);
+        if next < pos || next >= sail.len() { break; }
+        pos = next+1;
+        if next > 0 && sail[next-1] != 10 { continue; }
+        if prefix.len() > sail.len()-next { return None; }
+        let first = next+prefix.len();
+        let end = find(&sail,b"}",first);
+        if end <= first || end >= sail.len() || find(&sail,b"{",first) < end ||
+           (end+1 < sail.len() && sail[end+1] != 10) { continue; }
+        require(start == sail.len(),&why)?;
+        start = first;
+        stop = end;
+    }
+    require(start < stop,&why)?;
+    if start >= stop || stop > sail.len() { return None; }
+    copy(&sail[start..stop])
+}
+
+fn constructors(sail: &[u8], c: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let raw = definition(&sail,&name)?;
+    let fields = split_ranges(&raw,b",")?;
+    let key = escape_identifier(&name,122)?;
+    let prefix = render_one(b"enum @0@ {",&key)?;
+    let mut values = writer();
+    let mut expected = writer();
+    let mut pool = std::byte_pool::pool();
+    put(&mut values,b"[");
+    put(&mut expected,&prefix);
+    put(&mut expected,b" ");
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let a = fields[i].start;
+        let b = fields[i].end;
+        if a >= b || b > raw.len() { return None; }
+        let span = trim_ascii(&raw[a..b]);
+        if span.start >= span.end || span.end > b-a { return None; }
+        let value = copy(&raw[a+span.start..a+span.end])?;
+        let id = std::byte_pool::intern(&mut pool,&value)?;
+        require(id == i,b"duplicate enum constructor")?;
+        let escaped = escape_identifier(&value,122)?;
+        let label = std::json_string::encode(&value)?;
+        if i > 0 { put(&mut values,b","); put(&mut expected,b", "); }
+        put(&mut values,&label);
+        put(&mut expected,&escaped);
+    }
+    put(&mut expected,b" };");
+    put(&mut values,b"]");
+    let actual = finish(expected)?;
+    let mismatch = concat(b"enum mismatch ",&name)?;
+    require(unique(&c,&actual) && unique(&c,&prefix),&mismatch)?;
+    finish(values)
+}
+
+pub fn enums(names: &[u8], sail: &[u8], c: &[u8]) -> Option<Vec<u8>> {
+    if names.len() == 0 { return None; }
+    let types = array_offsets(&names,0)?;
+    if types.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..types.len() {
+        if i >= types.len() { return None; }
+        let name = string(&names,types[i])?;
+        let values = constructors(&sail,&c,&name)?;
+        if i != 0 { put(&mut out,b","); }
+        std::byte_writer::put_json(&mut out,&names,types[i])?;
+        put(&mut out,b":");
+        put(&mut out,&values);
+    }
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+pub fn fragment(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if template.len() == 0 || count(&doc,0)? != 2 { return None; }
+    let length = string(&doc,item(&doc,0,0))?;
+    let size = string(&doc,item(&doc,0,1))?;
+    let raw = std::template::render_two(&template,&length,&size)?;
+    if raw.len() == 0 { return None; }
+    Some(raw)
+}
+
+pub fn dimension(d: &[u8], p: usize) -> Option<Vec<u8>> {
+    if p >= d.len() || count(&d,p)? != 4 { return None; }
+    let body = string(&d,item(&d,p,0))?;
+    let expected = string(&d,item(&d,p,1))?;
+    let marks = std::json_object::index(&d,item(&d,p,2))?;
+    let result_name = string(&d,item(&d,p,3))?;
+    require(equal(&expected,&result_name),b"different dimension result")?;
+    let mut pos = 0usize;
+    while pos < body.len() decreases body.len()-pos {
+        let hit = std::byte_pattern::search(&body,b"zghz3@d@",pos)?;
+        if hit.start == hit.end { break; }
+        pos = hit.end;
+        if let Some(_) = std::byte_fields::identifier_before(&body,hit.start) { continue; }
+        let found = std::json_object::get(&marks,&body[hit.start..hit.end]);
+        let ok = match found {
+            Some(v) => std::json::is_value(&d,v,b"\"sail_int\""),
+            None => false,
+        };
+        require(ok,b"undeclared dimension scratch")?;
+    }
+    copy(b"true")
+}

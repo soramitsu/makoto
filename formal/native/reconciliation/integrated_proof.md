@@ -12,6 +12,13 @@ supply separate evidence about the linked objects and accesses at reset.
 
 ## Reproduce
 
+The portable loop fixture needs jq, shasum and Kamotsu built from this
+checkout. It checks all ten arms and 56 rejected changes.
+
+```sh
+sh formal/native/reconciliation/mops_loops/test.sh
+```
+
 From the repository root with the qualification packets unpacked, run
 
 ```sh
@@ -86,7 +93,7 @@ Caller-specific reachability of these conditions remains open.
 
 The reader reruns the Sail and C dataflow projections for CPY, CPYF, SET
 and SETG, checks each result against the earlier execution packet, and
-rechecks reply scope. [The loop reader](integrated_proof_rows.py)
+rechecks reply scope. [The loop reader](mops_loops/README.md)
 matches the guards, carried slots, block-size assertions, descriptors,
 copy buffer updates, read and write arguments, register writes and
 loop exits. It checks eight outer loops and two nested tag loops. The

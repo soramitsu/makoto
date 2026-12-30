@@ -15,9 +15,11 @@ The [assembly checker](src/assembly.mkt) binds eight archived receipts
 to the signed Core and image. It decodes the signed displacement of the
 caller's ARM64 BL, checks its target against the linked helper, inserts
 the observed call into the final theorem and checks the imported source
-and object hashes. The [proof host](../frame_success_imports.py) compiles
-the generated sources, replays each closure through the independent
+and object hashes. The [replay driver](replay.sh) compiles
+the generated sources, resolves each closure through the independent
 module reader and runs `leanchecker` before publishing the receipts.
+The suffix and machine receipts hash the 2,048 table bytes decoded
+from the linked image. Their address remains part of the projection.
 The [linked driver](linked.sh) reads the caller projection, helper and
 table from one image snapshot. It reruns the scalar interpreter on each
 edited prologue. If the interpreter accepts a changed execution, the

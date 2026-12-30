@@ -3562,7 +3562,7 @@ returns 2. Otherwise every maximal run reaches a resource limit.
 [The probe](HostCellRaceProbe.lean) exercises the counter, short
 incomplete lines, a full buffer, a complete line and both fork answers.
 
-[The erased-block check](data_erased.py) compares ordered goals for
+[The erased-block check](data_erased.sh) compares ordered goals for
 nested assertion blocks and lemma calls. [The semantic rule](DataErasedGoal.lean)
 retains the branch guard and requires the instantiated lemma law.
 [The control replay](DataErasedControl.lean) accounts for ghost

@@ -1,0 +1,332 @@
+use linked::read;
+use linked::json;
+use linked::at;
+use linked::num;
+use linked::text;
+use linked::body;
+use linked::routine;
+use linked::image_key;
+use linked::environment;
+use linked::packet;
+use linked::checked;
+use linked::pretty;
+use linked::clauses;
+use linked::verify_domains;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+
+fn owners() -> Option<Vec<u8>> uses alloc {
+    copy(b"[\"sha2::incremental_across_blocks\",\"sha2::known_answers_and_padding\",\"sha512::split_message_and_bad_width\",\"sha512::widths_and_padding\"]")
+}
+
+fn dependency(path: &[u8], source: &[u8]) -> Option<()> uses alloc,fs {
+    let d = json(&path)?;
+    checked(&d,0,b"image_sha256",b"image")?;
+    checked(&d,0,b"proof_sha256",&source)
+}
+
+fn jobs() -> Option<Vec<u8>> uses alloc,fs {
+    dependency(b"streams",b"stream-source")?;
+    dependency(b"small",b"small-source")?;
+    dependency(b"big",b"big-source")?;
+    dependency(b"digest",b"digest-source")?;
+    let domains = json(b"domains")?;
+    verify_domains(&domains)?;
+    let list = owners()?;
+    let names = json(b"names")?;
+    let ranges = json(b"ranges")?;
+    let rows = array_offsets(&ranges,0)?;
+    let mut out = writer();
+    for i in 0usize..4 {
+        let name = string(&list,item(&list,0,i))?;
+        let pc = routine(&names,&name)?;
+        let mut found = false;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let r = rows[j];
+            if at(&ranges,r,1)? != pc { continue; }
+            number(&mut out,pc);
+            put(&mut out,b" {\"start\":");
+            number(&mut out,pc);
+            put(&mut out,b",\"fid\":");
+            number(&mut out,at(&ranges,r,0)?);
+            put(&mut out,b",\"site\":null,\"depth\":0,\"name\":");
+            put_json(&mut out,&list,item(&list,0,i))?;
+            put(&mut out,b"}\n");
+            found = true;
+        }
+        if !found { return None; }
+    }
+    finish(out)
+}
+
+// The graph observer and stack interpreter use different import views.
+fn request(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let job = json(b"job")?;
+    let layout = json(b"layout")?;
+    if equal(&mode,b"writes") {
+        return std::json_members::omit_fields(&job,0,b"[\"name\"]");
+    }
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"start",&job,field(&job,0,b"start"))?;
+    if equal(&mode,b"stack") {
+        let d = json(b"environment")?;
+        add_value(&mut fields,b"starts",&d,field(&d,0,b"starts"))?;
+        add_value(&mut fields,b"imports",&d,field(&d,0,b"imports"))?;
+        add_value(&mut fields,b"probes",&d,field(&d,0,b"probes"))?;
+        return object(&fields);
+    }
+    environment(&mut fields,&layout)?;
+    let code = read(b"code")?;
+    let raw = body(&layout,&code,num(&job,0,b"start")?)?;
+    packet(&fields,&raw)
+}
+
+fn routine_name(d: &[u8], rows: &[usize], pc: u64) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if at(&d,rows[i],0)? == pc { return encoded(&d,item(&d,rows[i],2)); }
+    }
+    None
+}
+
+fn width(d: &[u8], target: u64) -> Option<u64> {
+    let targets = field(&d,0,b"targets");
+    for i in 0usize..2 {
+        let r = item(&d,targets,i);
+        if at(&d,r,0)? == target { return at(&d,r,1); }
+    }
+    Some(0)
+}
+
+fn call(d: &[u8], row: usize) -> Option<u64> uses alloc {
+    let kind = string(&d,item(&d,row,0))?;
+    if !equal(&kind,b"call") { return Some(0); }
+    let target = at(&d,item(&d,row,1),0)?;
+    if target == 0 { return None; }
+    Some(target)
+}
+
+fn constants(layout: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let env = json(b"environment")?;
+    let mut out = writer();
+    put(&mut out,b"def env : Env := ⟨#");
+    put_json(&mut out,&env,field(&env,0,b"starts"))?;
+    put(&mut out,b",#");
+    put_json(&mut out,&layout,field(&layout,0,b"imports"))?;
+    put(&mut out,b",#");
+    put_json(&mut out,&layout,field(&layout,0,b"fatal"))?;
+    put(&mut out,b",#");
+    put_json(&mut out,&layout,field(&layout,0,b"probes"))?;
+    put(&mut out,b"⟩");
+    finish(out)
+}
+
+fn frame() -> Option<Vec<u8>> uses alloc,fs {
+    let job = json(b"job")?;
+    let d = json(b"compressors")?;
+    let graph = json(b"graph")?;
+    let rows = array_offsets(&graph,0)?;
+    let mut calls = writer();
+    let mut comma = false;
+    put(&mut calls,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pc = call(&graph,rows[i])?;
+        if pc == 0 || width(&d,pc)? == 0 { continue; }
+        if comma { put(&mut calls,b","); }
+        put(&mut calls,b"[");
+        number(&mut calls,i as u64);
+        put(&mut calls,b",");
+        number(&mut calls,pc);
+        put(&mut calls,b"]");
+        comma = true;
+    }
+    if !comma { return copy(b"null"); }
+    put(&mut calls,b"]");
+    let edges = finish(calls)?;
+    let layout = json(b"layout")?;
+    let values = constants(&layout)?;
+    let stack = json(b"stack")?;
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"start",&job,field(&job,0,b"start"))?;
+    add_value(&mut fields,b"name",&job,field(&job,0,b"name"))?;
+    add_value(&mut fields,b"depths",&stack,item(&stack,0,0))?;
+    add_value(&mut fields,b"targets",&d,field(&d,0,b"targets"))?;
+    add(&mut fields,b"calls",&edges,false)?;
+    add(&mut fields,b"constants",&values,true)?;
+    object(&fields)
+}
+
+fn children(raw: &mut Writer, graph: &[u8], layout: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let names = json(b"names")?;
+    let funcs = array_offsets(&names,0)?;
+    let d = json(b"compressors")?;
+    let code = read(b"code")?;
+    let rows = array_offsets(&graph,0)?;
+    let mut out = writer();
+    let mut comma = false;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pc = call(&graph,rows[i])?;
+        if pc == 0 { continue; }
+        let child = body(&layout,&code,pc)?;
+        let name = routine_name(&names,&funcs,pc)?;
+        if comma { put(&mut out,b","); }
+        put(&mut out,b"{\"pc\":");
+        number(&mut out,pc);
+        put(&mut out,b",\"name\":");
+        put(&mut out,&name);
+        put(&mut out,b",\"size\":");
+        number(&mut out,child.len() as u64);
+        put(&mut out,b",\"bits\":");
+        number(&mut out,width(&d,pc)?);
+        put(&mut out,b"}");
+        put(&mut raw,&child);
+        comma = true;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn sites(name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"streams")?;
+    let rows = array_offsets(&d,field(&d,0,b"sites"))?;
+    let mut out = writer();
+    let mut comma = false;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let owner = text(&d,rows[i],b"caller")?;
+        if !equal(&owner,&name) { continue; }
+        if comma { put(&mut out,b","); }
+        put_json(&mut out,&d,rows[i])?;
+        comma = true;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn observe() -> Option<Vec<u8>> uses alloc,fs {
+    let layout = json(b"layout")?;
+    let job = json(b"job")?;
+    let name = text(&job,0,b"name")?;
+    let core = json(b"core")?;
+    let fid = num(&job,0,b"fid")? as usize;
+    let position = item(&core,field(&core,0,b"fns"),fid);
+    let signature = std::json_members::select_fields(&core,position,b"[\"test\",\"params\",\"ret\",\"effects\",\"requires\"]")?;
+    let stack = json(b"stack")?;
+    let writes = json(b"writes")?;
+    let graph = json(b"graph")?;
+    let first = read(b"raw")?;
+    let mut raw = writer();
+    put(&mut raw,&first);
+    let calls = children(&mut raw,&graph,&layout)?;
+    let code = finish(raw)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"name",&name,true)?;
+    add_value(&mut fields,b"pc",&job,field(&job,0,b"start"))?;
+    add_value(&mut fields,b"fid",&job,field(&job,0,b"fid"))?;
+    add(&mut fields,b"fn",&signature,false)?;
+    add_value(&mut fields,b"depths",&stack,item(&stack,0,0))?;
+    add_value(&mut fields,b"writes",&writes,field(&writes,0,b"writes"))?;
+    add_value(&mut fields,b"unit",&writes,field(&writes,0,b"unit"))?;
+    add(&mut fields,b"graph",&graph,false)?;
+    add(&mut fields,b"calls",&calls,false)?;
+    let frame = json(b"frame")?;
+    if equal(&frame,b"null") {
+        add(&mut fields,b"frame",b"",true)?;
+        add(&mut fields,b"owned",b"[]",false)?;
+    } else {
+        let source = string(&frame,item(&frame,0,0))?;
+        let prefix = b"import ShaLoans\n";
+        if source.len() < prefix.len() || !std::bytes::starts_with(&source,&prefix) { return None; }
+        add(&mut fields,b"frame",&source[prefix.len()..source.len()],true)?;
+        add_value(&mut fields,b"owned",&frame,item(&frame,0,1))?;
+    }
+    let env = constants(&layout)?;
+    let records = json(b"records")?;
+    let proposals = json(b"proposals")?;
+    let facts = clauses(&records,&proposals,true)?;
+    let small = json(b"small")?;
+    let big = json(b"big")?;
+    let digest = json(b"digest")?;
+    let entry = field(&digest,field(&digest,0,b"entries"),b"sha512::digest");
+    let phases = sites(&name)?;
+    add(&mut fields,b"constants",&env,true)?;
+    add(&mut fields,b"loans",&facts,false)?;
+    add(&mut fields,b"small",&small,false)?;
+    add(&mut fields,b"big",&big,false)?;
+    add_value(&mut fields,b"digest",&digest,entry)?;
+    add(&mut fields,b"sites",&phases,false)?;
+    packet(&fields,&code)
+}
+
+fn report() -> Option<Vec<u8>> uses alloc,fs {
+    let list = owners()?;
+    let names = json(b"names")?;
+    let mut entries: Vec<u8> = vec_new();
+    let mut phases = 0usize;
+    for i in 0usize..4 {
+        let name = string(&list,item(&list,0,i))?;
+        let pc = routine(&names,&name)?;
+        let suffix = digits(pc)?;
+        let path = concat(b"result-",&suffix)?;
+        let packet = json(&path)?;
+        let row = item(&packet,0,1);
+        let module = text(&packet,row,b"module")?;
+        let expected = concat(b"ClosedFixture",&suffix)?;
+        if !equal(&module,&expected) { return None; }
+        let base = concat(b"out/",&expected)?;
+        let source = concat(&base,b".lean")?;
+        checked(&packet,row,b"proof_sha256",&source)?;
+        let n = count(&packet,field(&packet,row,b"phases"))?;
+        if n > 8 || phases > 8 { return None; }
+        phases = phases+n;
+        add_value(&mut entries,&name,&packet,row)?;
+    }
+    if phases != 8 { return None; }
+    let all = object(&entries)?;
+    let mut fields: Vec<u8> = vec_new();
+    image_key(&mut fields,b"image")?;
+    add(&mut fields,b"entries",&all,false)?;
+    add(&mut fields,b"domain",b"closed Unit fixtures, normal typed ABI and private valid stack; includes terminal guard failure",true)?;
+    let obj = object(&fields)?;
+    pretty(&obj)
+}
+
+pub fn closed_request(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    if equal(&mode,b"jobs") { return jobs(); }
+    if equal(&mode,b"stack") || equal(&mode,b"edges") || equal(&mode,b"writes") {
+        return request(&mode);
+    }
+    if equal(&mode,b"frame") { return frame(); }
+    if equal(&mode,b"observe") { return observe(); }
+    if equal(&mode,b"report") { return report(); }
+    if equal(&mode,b"display") {
+        let list = owners()?;
+        let keys = std::json_display::diagnostic(&list)?;
+        let prefix = concat(b"dict_keys(",&keys)?;
+        return concat(&prefix,b")\n");
+    }
+    None
+}

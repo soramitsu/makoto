@@ -8,13 +8,10 @@ import terminal_boot as shift
 import effect_graph as graph
 import effect_mops as mops
 import integrated_build as build
-import integrated_memory_binding as binding
+import integrated_memory as memory
 import integrated_policy as policy
-import integrated_proof_rows as loops
 import operand_proofs as proof
-import execution_dimensions as dims
-from execution_dimensions import abi, check, read
-from operand_proofs import digest, serialized
+from operand_proofs import abi, check, read, digest, serialized
 
 REPORT = "81f363d28cc9f2cfd7f16814d0529f034e890d30ae630998b564e2d72523cddc"
 FILES = """
@@ -122,15 +119,27 @@ def stubs(files,model,spans):
           b"safe_rshift(UINT64_MAX, 64 - 4) & (ztagged_address >> INT64_C(56))"
           in model[spans["zAArch64_AllocationTagFromAddress"]],"tag bits")
     for name in ("CPYSizeChoice","SETSizeChoice"):
-        check("return(__UNKNOWN_integer())" in binding.function(files["src/stubs.sail"],"z"+name),
+        check("return(__UNKNOWN_integer())" in memory.sail_function(files["src/stubs.sail"],"z"+name),
               "source choice")
     return mops.alignment(model,spans)
 
 
+LOOPS = "reconciliation/mops_loops"
+
+
+def loop_rows(mode,index,program):
+    return json.loads(proof.run_checker(LOOPS,[mode,str(index)],[serialized(program)]))
+
+
+def loop_lean(arms):
+    template = (proof.HERE/"mops_loops/IntegratedRows.lean.in").read_bytes()
+    return proof.run_checker(LOOPS,["lean"],[serialized(arms),template]).decode()
+
+
 def projections(a,model,spans,files):
-    _,signatures = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
-    _,graphdata = dims.pinned(a.effects/"graph",graph.REPORT)
-    _,parent = dims.pinned(a.effects/"values",graph.VALUE_REPORT)
+    _,signatures = proof.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
+    _,graphdata = proof.pinned(a.effects/"graph",graph.REPORT)
+    _,parent = proof.pinned(a.effects/"values",graph.VALUE_REPORT)
     sigs = json.loads(signatures["signatures.json"])
     names = {q for q in json.loads(graphdata["keys.json"]) if not q.startswith("store ")}
     writes = set(json.loads(graphdata["writes.json"]))
@@ -148,7 +157,9 @@ def projections(a,model,spans,files):
             graph.scope(len(sig["parameters"]),terms)
             program = json.loads(serialized(terms))
             check(program==original[key],"different terms in "+key)
-            projected = loops.rows(program,i)
+            # Keep the earlier size-choice and memory-width audit independent.
+            mops.bind(program,i)
+            projected = loop_rows("rows",i,program)
             if c:
                 check(program==programs[key] and projected==rows[-len(projected):],
                       "different loop transition")
@@ -161,8 +172,8 @@ def projections(a,model,spans,files):
 def candidates(a):
     model,lib,patches = build.inputs(a.packet,a.arm)
     spans = abi.census.index(model)
-    _,data = dims.pinned(a.effects/"mops",mops.REPORT)
-    am,prior = dims.pinned(a.effects/"a32",a32.REPORT)
+    _,data = proof.pinned(a.effects/"mops",mops.REPORT)
+    am,prior = proof.pinned(a.effects/"a32",a32.REPORT)
     check(data["choices.patch"]==patches["choices.patch"] and
           prior["arith-shiftr.patch"]==patches["arith-shiftr.patch"] and
           am["model"]==abi.dec.MODEL,"wrong repairs")
@@ -170,20 +181,21 @@ def candidates(a):
     files = {k:read(src/k,12<<20,pin).decode() for k,pin in abi.source.pin.arm(src,"new")[0]["inputs"]}
     calls = arithmetic(lib["sail.c"],model,spans)
     chain = stubs(files,model,spans)
-    sail,helpers = a32.helpers.sources(files,model,spans)
-    wires = a32.helpers.shifts(sail,helpers)
+    sail,helpers = a32.helper_sources(files,model,spans)
+    wires = a32.shift_rows(sail,helpers)
     check(serialized(wires)==prior["wires.json"],"different shift selectors")
-    _,setup_tables = binding.checked(a,model)
+    _,setup_tables = memory.memory_tables(a,model)
     programs,arms,pins = projections(a,model,spans,files)
-    controls = loops.changes(programs)
+    controls = [row for i,key in enumerate(mops.TARGETS)
+                for row in loop_rows("controls",i,programs[key])]
     revised,_ = policy.apply(model,policy.select(policy.source(a.packet)[0]))
     check(digest(revised)==policy.MODEL,"different constraint profile")
     changed = abi.census.index(revised)[policy.CALL]
     before = spans[policy.CALL]
     check(model[:before.start]==revised[:changed.start] and
           model[before.stop:]==revised[changed.stop:],"unrelated policy change")
-    generated = binding.equations(setup_tables)
-    generated["IntegratedRows"] = loops.generate(arms)
+    generated = memory.equations(setup_tables)
+    generated["IntegratedRows"] = loop_lean(arms)
     generated["IntegratedBank"] = a32.wire_module("bind",wires,prior["EffectA32Rows.lean"])
     tables = dict(targets=programs,steps=arms,controls=controls,shifts=calls,pins=pins,
                   alignment=chain,setup=setup_tables["effects"],resume=setup_tables["resume"])

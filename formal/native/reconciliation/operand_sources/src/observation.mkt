@@ -1,0 +1,200 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::byte_fields::text_line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+
+struct Local {
+    writes: Index,
+    refresh: Index,
+    declared: Index,
+    terms: Index,
+    code: Vec<Vec<u8>>,
+}
+
+fn lines(source: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut pos = 0usize;
+    let mut result_text: Vec<Vec<u8>> = vec_new();
+    while pos < source.len() decreases source.len()-pos {
+        let line = text_line(&source,pos)?;
+        let raw = events::strip(&source[line.start..line.end])?;
+        let room = vec_try_reserve(&mut result_text,1);
+        if !room { return None; }
+        vec_push(&mut result_text,raw);
+        pos = line.next;
+    }
+    Some(result_text)
+}
+
+fn add(out: &mut Writer, d: &[u8], table: &Index, key: &[u8]) -> Option<()> uses alloc {
+    if let Some(p) = get(&table,&key) { put_json(&mut out,&d,p)?; }
+    else { put(&mut out,b"[]"); }
+    put(&mut out,b",");
+    Some(())
+}
+
+fn prior(d: &[u8], t: &Local, op: &[u8], rhs: &[u8], n: u64) -> Option<usize> uses alloc {
+    let key = if equal(&op,b"CONVERT_OF(lbits, fbits)") {
+        let end = find(&rhs,b", ",0);
+        copy(&rhs[0..end])?
+    } else if equal(&op,b"=") && starts_with(&rhs,b"(") && rhs.len() > 1 {
+        let end = find(&rhs,b" ",1);
+        if end <= 1 { return None; }
+        copy(&rhs[1..end])?
+    } else { return None; };
+    let rows = get(&t.writes,&key)?;
+    let k = count(&d,rows)?;
+    if k == 0 { return None; }
+    let last = item(&d,rows,k-1);
+    if unsigned(&d,item(&d,last,0))? >= n { return None; }
+    get(&t.terms,&key)
+}
+
+fn writes(out: &mut Writer, d: &[u8], t: &Local, pos: usize) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,pos)?;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        let n = unsigned(&d,item(&d,p,0))?;
+        let op = string(&d,item(&d,p,1))?;
+        let rhs = string(&d,item(&d,p,2))?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for j in 0usize..3 {
+            put_json(&mut out,&d,item(&d,p,j))?;
+            put(&mut out,b",");
+        }
+        if rows.len() == 2 {
+            let k = n as usize;
+            if k >= t.code.len() { return None; }
+            let line = encode(&t.code[k])?;
+            put(&mut out,&line);
+        } else {
+            put(&mut out,b"\"\"");
+        }
+        put(&mut out,b",");
+        if let Some(earlier) = prior(&d,&t,&op,&rhs,n) {
+            put_json(&mut out,&d,earlier)?;
+        } else { put(&mut out,b"null"); }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn declarations(out: &mut Writer, d: &[u8], pos: usize, code: &[u8]) -> Option<()> uses alloc {
+    let all = item(&d,pos,0);
+    let names = member_offsets(&d,all)?;
+    let t = Local { writes:index(&d,all)?,refresh:index(&d,item(&d,pos,1))?,
+        declared:index(&d,item(&d,pos,2))?,terms:index(&d,item(&d,pos,4))?,code:lines(&code)? };
+    put(&mut out,b"{");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let key = string(&d,names[i].key)?;
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&d,names[i].key)?;
+        put(&mut out,b":[");
+        add(&mut out,&d,&t.declared,&key)?;
+        add(&mut out,&d,&t.refresh,&key)?;
+        writes(&mut out,&d,&t,names[i].value)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+struct Locals {
+    source: Index,
+    assignments: Index,
+    fields: Index,
+    types: usize,
+    calls: usize,
+}
+
+fn frame(out: &mut Writer, d: &[u8], loc: &Locals, row: usize) -> Option<()> uses alloc {
+    let call = unsigned(&d,item(&d,row,0))? as usize;
+    let actuals = item(&d,row,1);
+    let xs = array_offsets(&d,item(&d,actuals,0))?;
+    let ys = array_offsets(&d,item(&d,actuals,1))?;
+    let kinds = array_offsets(&d,item(&d,actuals,2))?;
+    if xs.len() != count(&d,loc.types)? { return None; }
+    if xs.len() > 0 && (xs.len() != ys.len() || xs.len() != kinds.len()) { return None; }
+    put(&mut out,b"[");
+    put_json(&mut out,&d,item(&d,loc.calls,call))?;
+    put(&mut out,b",[");
+    for i in 0usize..xs.len() {
+        if i >= xs.len() || i >= ys.len() || i >= kinds.len() { return None; }
+        let x = string(&d,xs[i])?;
+        let y = string(&d,ys[i])?;
+        let tag = string(&d,kinds[i])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&d,xs[i])?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,ys[i])?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,kinds[i])?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,item(&d,loc.types,i))?;
+        put(&mut out,b",");
+        if (equal(&tag,b"anonymous") || equal(&tag,b"name") || equal(&tag,b"shadow")) &&
+            get(&loc.fields,&y) == None {
+            let expr = get(&loc.source,&x)?;
+            if is_value(&d,expr,b"null") { return None; }
+            put_json(&mut out,&d,expr)?;
+        } else { put(&mut out,b"null"); }
+        put(&mut out,b",");
+        if let Some(values) = get(&loc.assignments,&x) { put_json(&mut out,&d,values)?; }
+        else { put(&mut out,b"[]"); }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+pub fn context(doc: &[u8], p: usize) -> Option<Vec<u8>> {
+    if p >= doc.len() || count(&doc,p)? != 7 { return None; }
+    let s = item(&doc,p,0);
+    let t = item(&doc,p,1);
+    let fields = item(&doc,p,2);
+    let rows = array_offsets(&doc,item(&doc,p,3))?;
+    let code = string(&doc,item(&doc,p,6))?;
+    let loc = Locals { source:index(&doc,item(&doc,s,6))?,assignments:index(&doc,item(&doc,s,2))?,
+        fields:index(&doc,fields)?,types:item(&doc,p,4),calls:item(&doc,t,3) };
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&doc,fields)?;
+    put(&mut out,b",");
+    declarations(&mut out,&doc,t,&code)?;
+    put(&mut out,b",");
+    put_json(&mut out,&doc,item(&doc,p,5))?;
+    put(&mut out,b",[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        frame(&mut out,&doc,&loc,rows[i])?;
+    }
+    put(&mut out,b"]]");
+    let result_text = finish(out)?;
+    if result_text.len() == 0 { return None; }
+    Some(result_text)
+}

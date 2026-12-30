@@ -1,6 +1,11 @@
+mod audit;
 mod translate;
 mod columns;
 mod typed;
+mod carry;
+mod count;
+mod scalar;
+mod records;
 mod adaptive;
 
 use std::file_args::read_argument;
@@ -125,6 +130,53 @@ fn room_module(doc: &[u8], template: &[u8], edits: &[u8]) -> Option<Vec<u8>> use
     std::template::render_two(b"[@0@,[@1@]]",&code,&substitutions)
 }
 
+fn checked_module(doc: &[u8], prior: &[u8], template: &[u8], supporting: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let text = fallback(&doc,&template)?;
+    if prior.len() > 0 {
+        let baseline = fallback(&prior,&template)?;
+        if !equal(&text,&baseline) { return None; }
+    }
+    let theorem = std::source_text::section(&supporting,b"private theorem conservation ",b"/-- Eager evaluation")?;
+    let proof_text = std::unicode::trim_end(&theorem)?;
+    replace_unique(&text,b"@CONSERVATION@",&proof_text)
+}
+
+fn column_module(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fns = functions(&doc,true)?;
+    if fns.len() <= 7 { return None; }
+    let batch = encoded(&doc,fns[7])?;
+    columns::project(&batch,&template)
+}
+
+// Generate the proof from both archived releases and local templates.
+// The independently checked typed pattern is separate from translation.
+fn delta_project(root: &[u8], archive: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let doc = audit::program(&archive,true)?;
+    let prior = audit::program(&archive,false)?;
+    if !std::json_value::same_encoded(&doc,field(&doc,0,b"package"),&prior,field(&prior,0,b"package"))
+        || !std::json_value::same_encoded(&doc,field(&doc,0,b"types"),&prior,field(&prior,0,b"types")) {
+        return None;
+    }
+    let reference = audit::document(&root,b"delta_rows/program.json")?;
+    let headroom = audit::document(&root,b"delta_rows/headroom.json")?;
+    let payment = audit::document(&root,b"delta_rows/payment.json")?;
+    if typed::headroom(&prior,b"count",&reference,&headroom,&payment)? != 450 { return None; }
+    let changes = audit::document(&root,b"delta_rows/changes.json")?;
+    let report = typed::publication(&doc,&reference,&changes)?;
+    let publish = audit::read(&root,b"DeltaPublish.lean.in")?;
+    let terms = translate::publication(&doc,&publish)?;
+    let check = audit::read(&root,b"DeltaChecked.lean.in")?;
+    let support = audit::read(&root,b"GroupedCore.lean.in")?;
+    let text = checked_module(&doc,&prior,&check,&support)?;
+    let edits = audit::document(&root,b"delta_rows/edits.json")?;
+    let room = audit::read(&root,b"DeltaRow.lean.in")?;
+    let row = room_module(&doc,&room,&edits)?;
+    let columns = audit::read(&root,b"DeltaColumns.lean.in")?;
+    let reads = column_module(&doc,&columns)?;
+    let core = audit::coverage(&report,&row,&reads)?;
+    audit::assemble(&root,&terms,&row,&reads,&text,&core)
+}
+
 fn data(index: usize) -> Option<Vec<u8>> uses fs,env,alloc {
     let input = read_argument(index,16777216)?;
     checked(&input)
@@ -132,6 +184,156 @@ fn data(index: usize) -> Option<Vec<u8>> uses fs,env,alloc {
 
 fn run() -> Option<Vec<u8>> uses fs,env,alloc {
     let mode = path_argument(1)?;
+    if equal(&mode,b"delta-project") {
+        let mut extra = [0u8;1];
+        let check = os_arg(4,&mut extra);
+        if check != -2 { return None; }
+        let root = path_argument(2)?;
+        let archive = path_argument(3)?;
+        return delta_project(&root,&archive);
+    }
+    if std::bytes::starts_with(&mode,b"delta-") || std::bytes::starts_with(&mode,b"induction-") {
+        return audit::command(&mode);
+    }
+    if equal(&mode,b"related") || equal(&mode,b"related-controls") {
+        let mut extra = [0u8;1];
+        let check = os_arg(6,&mut extra);
+        if check != -2 { return None; }
+        let profile = path_argument(2)?;
+        let doc = data(3)?;
+        let prior = data(4)?;
+        let template = read_argument(5,1048576)?;
+        return scalar::related(&profile,&doc,&prior,&template,equal(&mode,b"related-controls"));
+    }
+    if equal(&mode,b"headroom-controls") || equal(&mode,b"headroom-module") {
+        let mut extra = [0u8;1];
+        let check = os_arg(5,&mut extra);
+        if check != -2 { return None; }
+        let doc = data(2)?;
+        let pair = data(3)?;
+        let template = read_argument(4,1048576)?;
+        return scalar::room_module(&doc,&pair,&template,equal(&mode,b"headroom-controls"));
+    }
+    if equal(&mode,b"count-observe") {
+        let mut extra = [0u8;1];
+        let check = os_arg(4,&mut extra);
+        if check != -2 { return None; }
+        let doc = data(2)?;
+        let bounds = data(3)?;
+        return count::observe(&doc,&bounds);
+    }
+    if equal(&mode,b"baseline-controls") || equal(&mode,b"baseline-module") {
+        let mut extra = [0u8;1];
+        let check = os_arg(5,&mut extra);
+        if check != -2 { return None; }
+        let doc = data(2)?;
+        if equal(&mode,b"baseline-controls") {
+            let parts = data(3)?;
+            let plan = data(4)?;
+            return scalar::controls(&doc,&parts,&plan);
+        }
+        let template = read_argument(3,1048576)?;
+        let examples = read_argument(4,1048576)?;
+        return scalar::baseline(&doc,&template,&examples);
+    }
+    if equal(&mode,b"scalar") || equal(&mode,b"typed-headroom") {
+        let project = equal(&mode,b"scalar");
+        let last = if project { 4usize } else { 7usize };
+        let mut extra = [0u8;1];
+        let check = os_arg(last,&mut extra);
+        if check != -2 { return None; }
+        let profile = path_argument(2)?;
+        let doc = data(3)?;
+        if project { return scalar::project(&doc,&profile); }
+        let reference = data(4)?;
+        let rows = data(5)?;
+        let payment = data(6)?;
+        let n = typed::headroom(&doc,&profile,&reference,&rows,&payment)?;
+        return std::decimal::digits(n as u64);
+    }
+    if equal(&mode,b"single-loop") || equal(&mode,b"double-loop") {
+        let mut extra = [0u8;1];
+        let check = os_arg(3,&mut extra);
+        if check != -2 { return None; }
+        let doc = data(2)?;
+        return translate::batch(&doc,equal(&mode,b"double-loop"));
+    }
+    if equal(&mode,b"scalar-function") {
+        let mut extra = [0u8;1];
+        let check = os_arg(4,&mut extra);
+        if check != -2 { return None; }
+        let key = path_argument(2)?;
+        let doc = data(3)?;
+        return translate::scalar_function(&doc,&key);
+    }
+    let grouped = equal(&mode,b"grouped-controls") || equal(&mode,b"grouped-module");
+    let with_tests = equal(&mode,b"payment-controls") || equal(&mode,b"grouped-controls");
+    if grouped || with_tests || equal(&mode,b"payment-module") {
+        let mut extra = [0u8;1];
+        let check = os_arg(5,&mut extra);
+        if check != -2 { return None; }
+        let doc = data(2)?;
+        let parts = data(3)?;
+        let template = read_argument(4,1048576)?;
+        return records::generate(&doc,&parts,&template,grouped,with_tests);
+    }
+    let pay_row = equal(&mode,b"payment-term");
+    let grouped_row = equal(&mode,b"grouped-term");
+    if pay_row || grouped_row || equal(&mode,b"grouped-room") {
+        let mut extra = [0u8;1];
+        let check = os_arg(3,&mut extra);
+        if check != -2 { return None; }
+        let doc = data(2)?;
+        return translate::record(&doc,!pay_row,!pay_row && !grouped_row);
+    }
+    let grouped_check = equal(&mode,b"grouped-check");
+    if grouped_check || equal(&mode,b"payment-check") {
+        let mut extra = [0u8;1];
+        let check = os_arg(4,&mut extra);
+        if check != -2 { return None; }
+        let doc = data(2)?;
+        let reference = data(3)?;
+        let n = typed::record(&doc,&reference,grouped_check)?;
+        return std::decimal::digits(n as u64);
+    }
+    let count_edits = equal(&mode,b"count-edits");
+    let count_controls = equal(&mode,b"count-controls");
+    if count_edits || count_controls || equal(&mode,b"count-module") {
+        let mut extra = [0u8;1];
+        let check = os_arg(4,&mut extra);
+        if check != -2 { return None; }
+        let doc = data(2)?;
+        if count_edits {
+            let bounds = data(3)?;
+            return count::edits(&doc,&bounds);
+        }
+        let template = read_argument(3,1048576)?;
+        return count::generate(&doc,&template,count_controls);
+    }
+    let wide = equal(&mode,b"carry-term");
+    if wide || equal(&mode,b"room-term") {
+        let mut extra = [0u8;1];
+        let check = os_arg(3,&mut extra);
+        if check != -2 { return None; }
+        let doc = data(2)?;
+        return expression(&doc,0,!wide,false);
+    }
+    let controls = equal(&mode,b"carry-controls");
+    let compare_helper = equal(&mode,b"carry-check");
+    if compare_helper || controls || equal(&mode,b"carry-module") {
+        let mut extra = [0u8;1];
+        let check = os_arg(5,&mut extra);
+        if check != -2 { return None; }
+        let doc = data(2)?;
+        let prior = data(3)?;
+        if compare_helper {
+            let reference = data(4)?;
+            let n = typed::carry(&doc,&prior,&reference)?;
+            return std::decimal::digits(n as u64);
+        }
+        let template = read_argument(4,1048576)?;
+        return carry::generate(&doc,&prior,&template,controls);
+    }
     if equal(&mode,b"adaptive-terms") {
         let mut extra = [0u8;1];
         let check = os_arg(3,&mut extra);
@@ -179,11 +381,8 @@ fn run() -> Option<Vec<u8>> uses fs,env,alloc {
         if check != -2 { return None; }
         let raw = read_argument(2,16777216)?;
         let doc = checked(&raw)?;
-        let fns = functions(&doc,true)?;
-        if fns.len() <= 7 { return None; }
-        let batch = encoded(&doc,fns[7])?;
         let template = read_argument(3,1048576)?;
-        return columns::project(&batch,&template);
+        return column_module(&doc,&template);
     }
     let bound = equal(&mode,b"checked-release");
     let compare = equal(&mode,b"compare");
@@ -207,16 +406,8 @@ fn run() -> Option<Vec<u8>> uses fs,env,alloc {
             return None;
         }
     }
-    let text = fallback(&doc,&template)?;
-    if compare {
-        let earlier = read_argument(3,16777216)?;
-        let prior = checked(&earlier)?;
-        let baseline = fallback(&prior,&template)?;
-        if !equal(&text,&baseline) { return None; }
-    }
-    let theorem = std::source_text::section(&supporting,b"private theorem conservation ",b"/-- Eager evaluation")?;
-    let proof_text = std::unicode::trim_end(&theorem)?;
-    replace_unique(&text,b"@CONSERVATION@",&proof_text)
+    let prior = if compare { data(3)? } else { vec_new() };
+    checked_module(&doc,&prior,&template,&supporting)
 }
 
 fn main() -> u8 uses fs,env,alloc,io {

@@ -19,14 +19,15 @@ import pypcode
 import z3 as z
 
 if __package__:
-    from . import isa_crosscheck as cross, isa_runtime, isa_crosscheck_paths, path_evidence
+    from . import isa_crosscheck as cross, isa_runtime, isa_crosscheck_paths
     from .isa_crosscheck_spec import check, const, width, Access, Difference
 else:
     import isa_crosscheck as cross
     import isa_runtime
     import isa_crosscheck_paths
-    import path_evidence
     from isa_crosscheck_spec import check, const, width, Access, Difference
+
+import core_binding
 
 LANGUAGE = "AARCH64:LE:64:v8A"
 SLA = "4413de530fd253a480416a1e10a7b503dcc868fbfdff6a7a6f42035d306486df"
@@ -362,7 +363,7 @@ def audit(image, sail, proof, cadical=None, mutations=False):
                 # instructions name the same input registers.
                 label = f"{name}-{i+1-len(pending)}-{i}"
                 problem = Circuit().dimacs(z.Or(*pending))
-                receipts[label] = path_evidence.certify(problem, proof/label, cadical, 600)
+                receipts[label] = core_binding.certify(problem, proof/label, cadical, 600)
                 pending.clear()
             totals.update(words=1, pcode=ops, local_paths=branches, ext=ext, unsat=1)
             if (name, i) in changes:
@@ -377,7 +378,7 @@ def audit(image, sail, proof, cadical=None, mutations=False):
         regions[name] = dict(totals, sha256=region.hexdigest())
     check(len(addresses) == sum(r["words"] for r in regions.values()) == 1448 and
           sum(r["ext"] for r in regions.values()) == 16, "incomplete translation")
-    path_evidence.inventory(proof, set(receipts))
+    core_binding.inventory(proof, set(receipts))
     return dict(image_sha256=digest, batch_sha256=regions["batch"]["sha256"], regions=regions,
                 pypcode=version("pypcode"), language=LANGUAGE, sla=SLA, pspec=PSPEC,
                 sail=masks, stop_pc=isa_runtime.STOP, solver=z.get_version_string(), certificates=receipts,
@@ -425,4 +426,3 @@ if __name__ == "__main__":
     parser.add_argument("--cadical", type=Path, help="produce new certificates and check them")
     parser.add_argument("--mutations", action="store_true")
     print(json.dumps(audit(**vars(parser.parse_args())), indent=2))
-

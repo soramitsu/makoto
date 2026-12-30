@@ -17,7 +17,7 @@ driver=$tmp/pkg/target/debug/encoder_binding
 engine() {
     task=$1
     shift
-    KAMOTSU="$kamotsu" "${PYTHON:-python3}" -B "$here/encoder/engines.py" "$task" "$tmp/image" "$@" >&2
+    KAMOTSU="$kamotsu" sh "$here/encoder/observe.sh" "$driver" "$task" "$tmp/image" "$@" >&2
 }
 publish() {
     [ ! -d "$output" ] || exit 1

@@ -11,9 +11,9 @@ HERE = Path(__file__).resolve().parent
 
 def prepare(base, out, mutants=None):
     mixes.check_inputs(base, mixes.rebuilt_fixture(base))
-    import source
+    import verify
     package = base / "package"
-    source.check(package)
+    verify.check_source(package)
     materialize(package, base, out, mutants)
 
 

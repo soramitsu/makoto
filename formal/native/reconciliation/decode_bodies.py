@@ -18,21 +18,22 @@ import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import decode_syntax, nofold_helpers, trajectory
+    from . import decode_syntax, nofold_helpers
 else:
     import decode_syntax
     import nofold_helpers
-    import trajectory
 
-check, digest = trajectory.check, trajectory.digest
-read = trajectory.read_regular
-canonical = trajectory.canonical
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from core_binding import check, digest, read_regular as read, encoded, run_checker
+sys.path.pop(0)
+
 LOCAL = ("BodyPrimitives", "BodyPlan", "BodySites", "BodyTrajectory")
 CARRY = ("CarryBody", "CarryBodyProof", "CarryBodySail", "CarryBodyCells", "CarryBodyC",
          "CarryBodyChecked", "CarryBodySites")
 SOURCES = "03a122631f4273a3f264a54cc119448675d3a88a915f05695dab22e4e3425be8"
 OBSERVATIONS = "e363125ebbc8d00dc4c035ea59af7eb546c1833448d442ffc655198365b9b5de"
+BASE_SHA256 = "fd821c10dc096e4c4e5191f57aae5c73c6c90a686d7173509657b7f7dd379ee7"
 REPORTS = "094171e9e7ce1f40b28a3f862be552dff79ba2c82acd512c26ed69a695fb5f73"
 EFFECT_LOCAL = ("EffectLemmas", "EffectLogic", "EffectTrajectory", "ConditionCode",
                 "ConditionProof", "ConditionSites", "ConditionTrajectory", "ConditionPrefix", "ConditionCensus",
@@ -53,8 +54,41 @@ ENUMS = {name: 128+i for i, name in enumerate(ENUM)}
 check(len(ENUM) == len(ENUMS) == 29, "invalid decoder enumeration")
 
 
+def canonical(data):
+    return encoded(data) + b"\n"
+
+
+def closure(files, root):
+    names = run_checker("reconciliation/dispatch_tables", ["closure", root], [encoded(files)])
+    return {name: files[name] for name in json.loads(names)}
+
+
+def direct_sources(file):
+    """Only authenticated trajectory text and local handlers enter body replay."""
+    source = run_checker("reconciliation/trajectory_checks", ["bundle", file], ())
+    extra = run_checker("reconciliation/carry_audit", ["handlers", HERE], ())
+    joined = run_checker("reconciliation/trajectory_checks", ["extend"], [source, extra])
+    reachable = run_checker("reconciliation/dispatch_tables", ["closure", "SailDirect"], [joined])
+    return json.loads(run_checker("reconciliation/carry_audit", ["closure"],
+                                  [joined, reachable, reachable]))
+
+
+def replay(files, directory, lean_bin, jobs, *, stack=262144, progress=True):
+    """Use the same source planner, worker and log reader as trajectory.sh."""
+    directory.mkdir()
+    data = encoded(files)
+    plan = run_checker("reconciliation/kernel_bundle", ["plan"], [data], trailing=[directory])
+    (directory/"plan").write_bytes(plan)
+    worker = HERE/"kernel_bundle/collect.sh"
+    status = subprocess.run(["sh", worker, directory, lean_bin, str(jobs), str(stack),
+                             str(len(files) if progress else 0)]).returncode
+    check(status == 0, "incomplete kernel replay")
+    return json.loads(run_checker("reconciliation/carry_audit", ["reports", directory],
+                                  [data, (directory/"complete").read_bytes()]))
+
+
 def decoder(mode, data):
-    return trajectory.run_checker("reconciliation/decode_programs", [mode], [canonical(data)])
+    return run_checker("reconciliation/decode_programs", [mode], [canonical(data)])
 
 
 def paths(rows):
@@ -143,7 +177,7 @@ def with_effects(base, raw):
         check(extra[key] == source, "local effect proof changed "+key)
     check(not extra.keys() & base.keys(), "shadowed body proof")
     joined = base | extra
-    check(trajectory.closure(joined, "ConditionCoverage").keys() == joined.keys(),
+    check(closure(joined, "ConditionCoverage").keys() == joined.keys(),
           "unused effect proof")
     return joined
 
@@ -152,7 +186,7 @@ def assemble(base, raw):
     files = checked(raw)
     check(not files.keys() & base.keys(), "shadowed module")
     joined = base | files
-    check(trajectory.closure(joined, "BodyTrajectory").keys() == joined.keys(),
+    check(closure(joined, "BodyTrajectory").keys() == joined.keys(),
           "unused source module")
     return joined
 
@@ -167,26 +201,27 @@ def extract(sail, model, spans, cname):
 
 def observe(base, sail, snapshot, *, effect_files=None, controls=False):
     if __package__:
-        from . import carry_body, execute_bodies, sail_correspondence as sc
+        from . import execute_bodies, isa_crosscheck, vector_sail
     else:
-        import carry_body
         import execute_bodies
-        import sail_correspondence as sc
-    modules, _, tables, additional = sc.project(snapshot, sail)
+        import isa_crosscheck, vector_sail
+    sites = [(int(a, 16), int(b, 16)) for a, b in re.findall(
+        r"\((0x\w+), (0x\w+)\)", base["HiddenRegisters"].split("def sites :", 1)[1])]
+    with TemporaryDirectory(prefix="sail-inputs-") as work:
+        packet = Path(work)/"sites"
+        packet.write_bytes(canonical(sites))
+        modules, (tables, calls, _), report = json.loads(subprocess.check_output([
+            "sh", HERE/"sail_correspondence.sh", "--inputs", sail, snapshot, packet]))
     # The trajectory rejects Reserved at classification. Inventory also
     # checks every word against its mask before selection.
     del modules["SailReserved"]
     for key, text in modules.items():
-        check(base[key].encode() == text, "trajectory uses different table "+key)
+        check(base[key] == text, "trajectory uses different table "+key)
     source = read(sail, 3 << 20, "missing Sail source")
-    check(digest(source) == sc.SAIL_SHA256, "changed Sail definitions")
+    check(digest(source) == isa_crosscheck.SAIL_SHA256, "changed Sail definitions")
     text = source.decode()
-    sites = [(int(a, 16), int(b, 16)) for a, b in re.findall(
-        r"\((0x\w+), (0x\w+)\)", base["HiddenRegisters"].split("def sites :", 1)[1])]
-    report = sc.inventory(tables, additional, sites)
-    _, calls, _ = sc.source_tables(text)
-    model = sc.hidden_dispatch.model(snapshot)
-    spans = sc.vector_hidden.boundaries(model)
+    model = vector_sail.model(snapshot)
+    spans = vector_sail.boundaries(model)
     bodies = {tag: extract(text, model, spans, name)
               for name, (_, tag) in calls.items() if str(tag) in report["first_tags"]}
     programs, requests = compare_decoders(sites, tables, bodies)
@@ -195,7 +230,9 @@ def observe(base, sail, snapshot, *, effect_files=None, controls=False):
     routines = {i: extract(text, model, spans, execute_bodies.symbol(name))
                 for i, name in bindings.items()}
     del model
-    files = render_decoders(programs) | carry_body.modules(sail, snapshot)
+    carry = subprocess.check_output(["sh", HERE/"carry_body.sh", "--modules",
+                                     "--sail", sail, "--snapshot", snapshot])
+    files = render_decoders(programs) | json.loads(carry)
     files.update({k: read(HERE/(k+".lean"), 1 << 20, "missing proof").decode() for k in LOCAL})
     report["guards"] = [sum(len(v[j]) for v in programs.values()) for j in (1, 2)]
     report["definitions"] = {
@@ -216,17 +253,18 @@ def condition_spec(name):
 
 
 def condition(mode, *inputs):
-    return trajectory.run_checker("reconciliation/condition_programs", [mode], inputs)
+    return run_checker("reconciliation/condition_programs", [mode], inputs)
 
 
 def condition_inputs(sail, snapshot):
     if __package__:
-        from . import sail_correspondence as sc
+        from . import vector_sail
     else:
-        import sail_correspondence as sc
+        import vector_sail
     base = read(sail.with_name("v8_base.sail"), 2 << 20, "bad Sail base")
-    check(digest(base) == sc.BASE, "changed Sail base")
-    return json.loads(condition("inputs", base, sc.hidden_dispatch.model(snapshot)))
+    check(digest(base) == BASE_SHA256,
+          "changed Sail base")
+    return json.loads(condition("inputs", base, vector_sail.model(snapshot)))
 
 
 def condition_steps(generated):
@@ -249,7 +287,7 @@ def condition_observed(source, generated):
 
 
 def effect_check(mode, data, *inputs):
-    raw = trajectory.run_checker("reconciliation/effect_terms", [mode], [canonical(data), *inputs])
+    raw = run_checker("reconciliation/effect_terms", [mode], [canonical(data), *inputs])
     return json.loads(raw)
 
 
@@ -337,7 +375,8 @@ def reached_effects(report, routines, requests, effect_files):
 
 
 def verify(reports, base):
-    trajectory.verify({name: reports[name] for name in base}, handlers=True)
+    run_checker("reconciliation/trajectory_checks", ["verify", "direct"],
+                [canonical({name: reports[name] for name in base})])
     effect = {k: v for k, v in reports.items() if k.startswith(("Effect", "Condition"))}
     check(digest(canonical(effect)) == EFFECT_REPORTS, "different effect reports")
     check("'NiuePay.Effects.everyStep' depends on axioms: [propext, Classical.choice, Quot.sound]"
@@ -415,7 +454,7 @@ def reader_controls():
         kernel = []
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()/"proof"
-            trajectory.replay(files, root, lean, 2, stack=65536, progress=None)
+            replay(files, root, lean, 2, stack=65536, progress=None)
             for claim in negative:
                 (root/"Changed.lean").write_text(
                     "import BodyFunctions\nopen NiuePay.Body\nexample : "+claim+" := by decide +kernel\n")
@@ -427,7 +466,7 @@ def reader_controls():
     if os.environ.get("MAKOTO_TEST_CORRESPONDENCE"):
         folder = Path(os.environ["MAKOTO_TEST_CORRESPONDENCE"])
         raw, effects = ((folder/name).read_bytes() for name in ("bodies.json", "effects.json"))
-        base = trajectory.with_handlers(trajectory.checked((folder/"trajectory.json").read_bytes()))
+        base = direct_sources(folder/"trajectory.json")
         joined = with_effects(assemble(base, raw), effects)
         changes = []
         for i, marker in markers:
@@ -462,7 +501,7 @@ def main():
         p.error("supply --sail and --snapshot together for fresh observations or controls")
     if not args.lean_bin and not args.sources_only:
         p.error("supply --lean-bin for replay")
-    base = trajectory.with_handlers(trajectory.checked(read(args.bundle, trajectory.MAX_SOURCE, "bad bundle")))
+    base = direct_sources(args.bundle)
     if args.sail:
         generated = {}
         raw, evidence, inputs = observe(base, args.sail, args.snapshot, effect_files=generated,
@@ -492,7 +531,7 @@ def main():
     version = subprocess.check_output([lean/"lean", "--version"], text=True)
     check(version.startswith("Lean (version 4.30.0,"), "requires Lean 4.30.0")
     with TemporaryDirectory(prefix="retail-bodies-") as temp:
-        reports = trajectory.replay(files, Path(temp).resolve()/"proof", lean, args.jobs)
+        reports = replay(files, Path(temp).resolve()/"proof", lean, args.jobs)
     verify(reports, base)
     print("Checked the two guarded projections at all 971 sites and all 20,069,979 steps.")
 

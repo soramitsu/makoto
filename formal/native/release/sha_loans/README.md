@@ -1,10 +1,11 @@
 # Linked SHA call arguments
 
-The `loans` mode of [the SHA proof host](../sha_stream_bounds.py) uses
+The `loans` mode of [the linked SHA driver](../sha_loans.sh) uses
 this Makoto package to check the state and block ranges passed to each
-linked compressor. The host observes the Core parameter types, stack
-depths and linked bytes. It compiles and checks each generated theorem
-with the pinned Lean installation.
+linked compressor. The `linked` commands observe the Core parameter types, stack
+depths and linked bytes. The driver stages the modules in a private directory and checks them
+with the pinned Lean installation and `leanchecker` before publishing the
+proofs and their hashes.
 
 * `scan` walks every linked instruction and records the relative calls
   to both compressor entry points. The generated inventory packs up to
@@ -38,20 +39,22 @@ proofs and checks that the observed calls cover the linked image.
   both proof sources. On the archived release, 33 distinct cases cover
   all 26 calls and the incoming-edge proof covers 11,288 instructions.
 
-Run the small renderer tests with a Kamotsu built from this checkout.
+Run the tests with a Kamotsu built from this checkout. They cover the
+generated proofs and 32 rejected inputs, including seven changes to the
+linked observation, caller records and proposed instruction edits.
 The full replay requires a release image, its matching Core and a
 disposable output directory.
 
 ```sh
 sh formal/native/release/sha_loans/test.sh
-python3 -B formal/native/release/sha_stream_bounds.py "$image" "$core" "$work/loans" --mode loans
-python3 -B formal/native/release/sha_stream_bounds.py "$image" "$core" "$work/domains" --mode domains
+sh formal/native/release/sha_loans.sh loans "$image" "$core" "$work/loans"
+sh formal/native/release/sha_loans.sh domains "$image" "$core" "$work/domains"
 ```
 
 The host writes `composition.json`, `ShaLoanInventory.lean` and a
 `ShaLoansAt<pc>.lean` proof per caller. The [closed SHA fixture
 proofs](../sha_ranks/README.md) also use the caller generator and bind
-the emitted frame to the same raw words. The second command writes
+the emitted frame to the same raw words. The `domains` command writes
 `domains.json`, `FinalizerDomains.lean` and `FinalizerTransfers.lean`.
-Use that directory for the `--loans` option of the digest and fixture
-replays.
+Pass that directory as the domains argument for the
+[digest and fixture replays](../sha_ranks/README.md).

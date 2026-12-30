@@ -10,16 +10,26 @@ paths that may never be taken.
 From `formal/native/reconciliation`, set `packet` to the extracted Sail
 qualification directory containing `inputs/new/arm-v9.4-a`, `fixed` to
 the repaired `armv9.c`, and `archive` to the execution-formals directory.
-Use an absent directory for `out`.
+Use an absent directory for `out`. Set `KAMOTSU` to a build from this
+checkout or put its bin directory on `PATH`.
 
 ```sh
-python3 -OBS execution_formals.py --packet "$packet" --model "$fixed" --out "$out"
-python3 -OBS execution_formals.py --packet "$packet" --model "$fixed" --archive "$archive"
+python3 -OBS operand_proofs.py --run-formals --packet "$packet" --model "$fixed" --out "$out"
+python3 -OBS operand_proofs.py --run-formals --packet "$packet" --model "$fixed" --archive "$archive"
 ```
 
 Both commands recompute the observations and controls. The second compares
-all three files byte for byte. The checker needs the local Python modules
-and no compilers, native objects, Lean caches or previous decoder reports.
+all three files byte for byte. The Python host authenticates the files,
+indexes C routines and publishes the archive. The [Makoto signature
+checker](execution_abi/README.md) reads the original Sail declarations,
+C scopes and ordered calls. It generates the edits and counts the results.
+The host uses a separate C token reader to match renamed dimension
+temporaries. This audit needs no saved native objects, Lean caches or
+previous decoder reports.
+
+Run `sh execution_abi/test.sh` for the standalone cases and the recount
+of a reconstructed observation fixture. The fixture does not qualify the
+fixed C archive.
 
 | SHA-256 pin | Digest |
 |---|---|

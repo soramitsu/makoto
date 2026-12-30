@@ -8,7 +8,6 @@ import argparse
 from dataclasses import replace
 import json
 from pathlib import Path
-import re
 import shutil
 import tempfile
 
@@ -103,7 +102,7 @@ def proofs(root, previous, current):
     raw = mixes.arm.linked(run / "measure")
     proof = report["grouped"]
     expect("grouped manifest", proof["manifest_sha256"], MANIFEST)
-    core, record = audit.grouped_core.generate(run / "package", root / "room-run/package")
+    core, record = verify.related_core("grouped", run / "package", root / "room-run/package")
     loop, paths = verify.arm.generated("grouped", raw, "GroupedIteration.lean.in")
     for name, text in [("GroupedCore.lean", core), ("GroupedIteration.lean", loop)]:
         expect("generated " + name, report["source"][name], verify.digest(text.encode()))
@@ -126,15 +125,7 @@ def proofs(root, previous, current):
 
 
 def controls(root):
-    script = (root / "package/rejection/mutants.py").read_text()
-    names = re.findall(r"""^\s*(?:\{'name': '|name=")([\w-]+)""", script, re.MULTILINE)
-    require(len(names) == len(set(names)) == 43, "mutation inventory changed")
-    log = (root / "checks/mutations.log").read_text().splitlines()
-    expect("source controls", [line.split("\t")[:3] for line in log],
-           [["baseline", "ACCEPTED", "exit=0"]] + [[name, "REJECTED", "exit=1"] for name in names])
-    expect("source summary", (root / "mutations/summary.tsv").read_text().splitlines()[1:], log)
-    for name in ["baseline", *names]:
-        require((root / "mutations" / (name + ".log")).stat().st_size > 0, "missing log " + name)
+    verify.source_rejections(root, "grouped")
     mix_log = (root / "checks/mixes-controls.log").read_text().splitlines()
     expected = (root / "grouped-run/measurement.log").read_text().splitlines()[:10]
     expect("stronger control validation", mix_log[-11:], expected + [

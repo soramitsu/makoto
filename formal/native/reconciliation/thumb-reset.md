@@ -20,12 +20,21 @@ C machine's output and compares the trace digest with all three frozen
 profiles. It also checks that each width change reverses exactly and uses
 `std::line_diff::unified_hunks` to place the edits within the full model.
 
-Run the portable test from the repository root. It checks the three
-synthetic width edits, a measured 190-state trace, two profile outcomes
-and malformed inputs. It does not execute an archived object.
+The [width audit](thumb_width/README.md) checks the seven source
+files and the four width consumers in each model. It checks the
+collection, reads all 42 trials, compares profile differences and
+writes the Lean inputs. After the host runs Lean and leanchecker,
+the audit checks the 49 axiom reports and the refutations of nine
+edited observations.
+
+Run both portable tests from the repository root with `jq`, `gzip`
+and `shasum`. They exercise the three width edits, the original
+machine output reader, all three measured profiles and malformed
+inputs without executing archived objects.
 
 ```sh
 sh formal/native/reconciliation/thumb_trials/test.sh
+sh formal/native/reconciliation/thumb_width/test.sh
 ```
 
 For a new collection, run from `formal/native/reconciliation` with the pinned Arm directory in `arm`, the Sail runtime directory in `lib`, the GMP prefix in `gmp`, Lean 4.30.0's executable directory in `lean_bin`, and a private workspace in `work`. Each output path must be new.
@@ -34,7 +43,7 @@ For a new collection, run from `formal/native/reconciliation` with the pinned Ar
 model="$arm/c/armv9.c"
 python3 -BO thumb_reset.py --model "$model" --runtime "$lib" \
   --gmp "$gmp" --clang /usr/bin/clang --jobs 2 --output "$work/collection"
-python3 -BO thumb_audit.py --model "$model" --arm "$arm" \
+python3 -BO thumb_reset.py --model "$model" --arm "$arm" \
   --collection "$work/collection" --lean-bin "$lean_bin" --output "$work/audit"
 ```
 

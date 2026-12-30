@@ -1,0 +1,158 @@
+use std::byte_multimap::MultiMap;
+use std::byte_multimap::append;
+use std::byte_multimap::empty;
+use std::byte_fields::contains_word;
+use std::byte_fields::identifier;
+use std::byte_fields::text_line;
+use std::byte_pattern::match_at;
+use std::byte_pattern::full_match;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::digits;
+use std::json_string::encode;
+use std::template::render_two;
+use std::template::render_three;
+
+struct Assignment {
+    end: usize,
+    target: Vec<u8>,
+    op: Vec<u8>,
+    value: Vec<u8>,
+}
+
+fn mark(rows: &mut MultiMap, n: &[u8], key: &[u8], ty: &[u8]) -> Option<()> uses alloc {
+    let label = encode(&ty)?;
+    let pair = render_two(b"[@0@,@1@]",&n,&label)?;
+    append(&mut rows,&key,&pair)
+}
+
+fn declarations(declared: &mut MultiMap, refresh: &mut MultiMap,
+                line: &[u8], n: &[u8]) -> Option<()> uses alloc
+{
+    let raw = events::strip(&line)?;
+    if let Some(m) = full_match(&raw,b"@w@ @w@;") {
+        if m.len() != 2 { return None; }
+        if contains_word(b"unit int64_t uint64_t sail_int bool sbits lbits",&m[0]) &&
+           starts_with(&m[1],b"z") && m[1].len() > 1 {
+            mark(&mut declared,&n,&m[1],&m[0])?;
+        }
+    } else if let Some(m) = full_match(&raw,b"@w@ z@w@ @w@;") {
+        if m.len() != 3 { return None; }
+        if (equal(&m[0],b"enum") || equal(&m[0],b"struct")) &&
+           starts_with(&m[2],b"z") && m[2].len() > 1 {
+            let ty = render_two(b"@0@ z@1@",&m[0],&m[1])?;
+            mark(&mut declared,&n,&m[2],&ty)?;
+        }
+    } else if let Some(m) = full_match(&raw,b"RECREATE(@w@)(&@w@);") {
+        if m.len() != 2 { return None; }
+        if starts_with(&m[1],b"z") && m[1].len() > 1 {
+            mark(&mut refresh,&n,&m[1],&m[0])?;
+        }
+    }
+    Some(())
+}
+
+fn assignment(line: &[u8], a: usize, b: usize) -> Option<Assignment> uses alloc {
+    if b <= a || b >= line.len() { return None; }
+    let mut end = b;
+    if let Some(m) = match_at(&line,b".ztup@d@",b) { end = m.end; }
+    if line[a] == 122 && b-a > 1 && end < line.len() && starts_with(&line[end..line.len()],b" = ") {
+        if line.len()-end < 4 { return None; }
+        let stop = find(&line,b";",end+3);
+        if stop <= end+3 || stop >= line.len() { return None; }
+        return Some(Assignment { end:stop+1,target:copy(&line[a..end])?,op:copy(b"=")?,
+                                value:copy(&line[end+3..stop])? });
+    }
+    // A generated output parameter takes the form fn(&name, rhs).
+    // The actual function spelling can include a parenthesized type list.
+    if line[b] != 40 { return None; }
+    let mut offset = b;
+    if let Some(m) = match_at(&line,b"(@*@)(&",b) {
+        if m.end < 2 || m.captures.len() != 1 { return None; }
+        for i in 0usize..m.captures[0].len() {
+            if m.captures.len() == 0 || i >= m.captures[0].len() { return None; }
+            let c = m.captures[0][i];
+            if c == 32 || c == 44 || c == 95 || (c >= 48 && c <= 57) ||
+               (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { continue; }
+            return None;
+        }
+        if m.end < 2 { return None; }
+        offset = m.end-2;
+    }
+    let args = match_at(&line,b"(&z@w@, ",offset)?;
+    if args.captures.len() != 1 || offset <= a || offset >= line.len() { return None; }
+    let stop = find(&line,b");",args.end);
+    if stop < args.end || stop >= line.len() || line.len()-stop < 2 { return None; }
+    let target = concat(b"z",&args.captures[0])?;
+    Some(Assignment { end:stop+2,target:target,op:copy(&line[a..offset])?,
+                      value:copy(&line[args.end..stop])? })
+}
+
+fn scan(rows: &mut MultiMap, line: &[u8], n: &[u8]) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    while pos < line.len() decreases line.len()-pos {
+        let id = match identifier(&line,pos) { Some(x) => x, None => { break; }, };
+        if id.start < pos || id.end <= id.start || id.end > line.len() { return None; }
+        pos = id.end;
+        if id.start != 0 && line[id.start-1] == 46 { continue; }
+        if let Some(row) = assignment(&line,id.start,id.end) {
+            if row.end <= pos || row.end > line.len() { return None; }
+            pos = row.end;
+            let op = encode(&row.op)?;
+            let raw = encode(&row.value)?;
+            let write = render_three(b"[@0@,@1@,@2@]",&n,&op,&raw)?;
+            append(&mut rows,&row.target,&write)?;
+        }
+    }
+    Some(())
+}
+
+pub fn read(text: &[u8]) -> Option<Vec<u8>> {
+    let mut declared = empty();
+    let mut refresh = empty();
+    let mut rows = empty();
+    let mut calls = writer();
+    let mut called = false;
+    let mut n = 0usize;
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let row = text_line(&text,pos)?;
+        pos = row.next;
+        let line = copy(&text[row.start..row.end])?;
+        if find(&line,b"zexecute_",0) < line.len() {
+            if called { put(&mut calls,b","); }
+            called = true;
+            number(&mut calls,n as u64);
+        } else {
+            let index = digits(n as u64)?;
+            declarations(&mut declared,&mut refresh,&line,&index)?;
+            scan(&mut rows,&line,&index)?;
+        }
+        if n == usize::MAX { return None; }
+        n += 1;
+    }
+    let writes = events::table(&rows,true)?;
+    let renew = events::table(&refresh,true)?;
+    let declarations = events::table(&declared,true)?;
+    let sites = finish(calls)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&writes);
+    put(&mut out,b",");
+    put(&mut out,&renew);
+    put(&mut out,b",");
+    put(&mut out,&declarations);
+    put(&mut out,b",[");
+    put(&mut out,&sites);
+    put(&mut out,b"]]");
+    let doc = finish(out)?;
+    if doc.len() == 0 { return None; }
+    Some(doc)
+}

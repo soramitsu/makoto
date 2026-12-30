@@ -16,6 +16,11 @@ the module name. Only modules under Lean's own library root are omitted.
 Project support modules under `.lake/build/lib/lean` use their checked
 sources in `formal/lean`.
 
+With `--graph`, the adapter returns the same inventory in `objects`,
+the source paths in `sources` and each module's sorted direct imports
+in `graph`. This mode requires one source path per module so the
+[word replacement audit](../kernel_words/README.md) can rebuild it.
+
 `compare` checks a nonempty inventory and every complete source and object
 record. The host supplies compact JSON with sorted keys for exact comparisons.
 `stale` checks the negative control with a substituted real object, keeping

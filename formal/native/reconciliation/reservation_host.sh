@@ -17,6 +17,7 @@ build_reader() {
     case $package in
         image|s1_package) src=$here/../$package ;;
         projection_inputs|boundary_words|bridge_calls|lifetime_events) ;;
+        caller_consistency|stack_checks|deferred_checks|caller_checks|delta_rows|batch_adapter|llvm_batch) ;;
         boundary_bindings|acquire_words|reservation_words|proof_series|refill_words|lifetime_words|seed_words|capture_rows|measured_code|bounded_words|timed_closure) ;;
         *) return 2 ;;
     esac

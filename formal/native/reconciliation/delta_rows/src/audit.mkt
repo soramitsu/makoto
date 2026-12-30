@@ -1,0 +1,285 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::ordered_object;
+use std::json_members::overlay;
+use std::json_members::select_fields;
+use std::json_object::checked;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+pub fn read(root: &[u8], file: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || file.len() == 0 { return None; }
+    let path = match std::path::join(&root,&file) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&path,16777216) { Ok(raw) => Some(raw), Err(_) => None, }
+}
+
+pub fn document(root: &[u8], file: &[u8]) -> Option<Vec<u8>> {
+    let raw = read(&root,&file)?;
+    if raw.len() == 0 { return None; }
+    checked(&raw)
+}
+
+fn pin(delta: bool) -> Option<Vec<u8>> uses alloc {
+    if delta { return copy(b"sha256:22057d9b6fd941ca33830f4387c0885f78b795d2df7fb15e63a1fae5f154bb0e"); }
+    copy(b"sha256:4e2eaf72b018f3a10435b42e9caedf1e75e3f79d119817d746718cc2cc7fcf94")
+}
+
+pub fn program(archive: &[u8], delta: bool) -> Option<Vec<u8>> {
+    if archive.len() == 0 { return None; }
+    let raw = if delta { read(&archive,b"delta-run/package/target/release/niue_fee_reconciliation")? }
+        else { read(&archive,b"count-run/package/target/release/niue_fee_reconciliation")? };
+    let digest = std::makoto_digest::v1(b"core",&raw)?;
+    let expected = pin(delta)?;
+    if !equal(&digest,&expected) { return None; }
+    std::json_order::sorted_utf8(&raw)
+}
+
+fn plan(root: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    document(&root,b"proof_series/derivations.json")
+}
+
+// Supply the host benchmark reader with the complete, pinned input list.
+fn archives(root: &[u8], archive: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let catalog = plan(&root)?;
+    let manifests = field(&catalog,0,b"manifests");
+    let releases = document(&root,b"goal_transitions/releases.json")?;
+    let mut totals: Vec<u8> = vec_new();
+    for i in 0usize..3usize {
+        let key = if i == 0 { copy(b"run")? } else if i == 1 { copy(b"count")? } else { copy(b"delta")? };
+        let name = if i == 0 { copy(b"run")? } else { concat(&key,b"-run")? };
+        let file = concat(&name,b"/manifest.json")?;
+        let bytes = read(&archive,&file)?;
+        let hash = std::sha256::hex(&bytes);
+        let expected = string(&catalog,field(&catalog,manifests,&name))?;
+        if !equal(&hash,&expected) { return None; }
+        if i == 0 { add(&mut totals,&name,b"844",false)?; }
+        else {
+            let row = field(&releases,0,&key);
+            let bound = string(&releases,field(&releases,row,b"core"))?;
+            let required = pin(i == 2)?;
+            if !equal(&bound,&required) { return None; }
+            add_value(&mut totals,&name,&releases,field(&releases,row,b"total"))?;
+        }
+    }
+    ordered_object(&totals)
+}
+
+fn controls(doc: &[u8], pos: usize, count: usize, edits: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    if rows.len() != count { return None; }
+    let mut labels = std::byte_pool::pool();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let at = if edits { item(&doc,rows[i],0) } else { rows[i] };
+        let name = string(&doc,at)?;
+        let index = std::byte_pool::intern(&mut labels,&name)?;
+        if name.len() == 0 || index != i { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,at)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn bindings() -> Option<Vec<u8>> uses alloc {
+    let core = pin(true)?;
+    let baseline = pin(false)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"core",&core,true)?;
+    add(&mut fields,b"baseline",&baseline,true)?;
+    ordered_object(&fields)
+}
+
+fn projected(sites: &[u8], labels: &[u8], reads: bool) -> Option<Vec<u8>> uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"sites",&sites,false)?;
+    if labels.len() > 0 { add(&mut fields,b"controls",&labels,false)?; }
+    if reads { add(&mut fields,b"bounds_checks",b"16",false)?; }
+    let base = bindings()?;
+    let details = ordered_object(&fields)?;
+    overlay(&base,&details)
+}
+
+pub fn coverage(publication: &[u8], row: &[u8], columns: &[u8]) -> Option<Vec<u8>> {
+    if publication.len() == 0 || row.len() == 0 || columns.len() == 0 { return None; }
+    let sites = field(&publication,0,b"sites");
+    let declared = member_offsets(&publication,sites)?;
+    let mut total = 0u64;
+    for i in 0usize..declared.len() {
+        if i >= declared.len() { return None; }
+        let visits = unsigned(&publication,declared[i].value)?;
+        if total > 484 || visits > 484 { return None; }
+        total += visits;
+    }
+    if total != 484 || unsigned(&publication,field(&publication,0,b"bounds_checks"))? != 16
+        || unsigned(&columns,item(&columns,0,2))? != 79
+        || unsigned(&columns,item(&columns,0,3))? != 16 { return None; }
+    let small = select_fields(&publication,sites,b"[\"add_room\",\"record_room\"]")?;
+    let prior = select_fields(&publication,sites,b"[\"add_wide\",\"record_one\"]")?;
+    if !equal(&small,b"{\"add_room\":11,\"record_room\":92}")
+        || !equal(&prior,b"{\"add_wide\":16,\"record_one\":131}") { return None; }
+    controls(&publication,field(&publication,0,b"controls"),60,false)?;
+    let row_edits = controls(&row,item(&row,0,1),16,true)?;
+    let read_edits = controls(&columns,item(&columns,0,1),57,true)?;
+    let detail = projected(&small,&row_edits,false)?;
+    let reads = projected(b"{\"record_batch\":79}",&read_edits,true)?;
+    let fallback = projected(&prior,b"",false)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"row",&detail,false)?;
+    add(&mut fields,b"columns",&reads,false)?;
+    add(&mut fields,b"fallback",&fallback,false)?;
+    let extra = ordered_object(&fields)?;
+    let base = bindings()?;
+    let core = overlay(&publication,&base)?;
+    overlay(&core,&extra)
+}
+
+fn sources(root: &[u8], stage: &[u8], generated: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let catalog = plan(&root)?;
+    let modules = encoded(&catalog,field(&catalog,0,&stage))?;
+    std::lean_project::collect(&root,&modules,&generated,16777216)
+}
+
+pub fn assemble(root: &[u8], terms: &[u8], row: &[u8], columns: &[u8], fallback: &[u8], info: &[u8])
+    -> Option<Vec<u8>>
+{
+    if root.len() == 0 || terms.len() == 0 || fallback.len() == 0 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"DeltaPublish",&terms,true)?;
+    add_value(&mut fields,b"DeltaRow",&row,item(&row,0,0))?;
+    add_value(&mut fields,b"DeltaColumns",&columns,item(&columns,0,0))?;
+    add(&mut fields,b"DeltaChecked",&fallback,true)?;
+    let generated = ordered_object(&fields)?;
+    let modules = sources(&root,b"delta",&generated)?;
+    std::template::render_two(b"[@0@,@1@]",&modules,&info)
+}
+
+
+// The general proof-series reader checks the declaration order and
+// allowed axioms. Headroom additionally pins the precise set per lemma.
+pub fn headroom(log: &[u8]) -> Option<()> {
+    if log.len() == 0 { return None; }
+    let text = std::byte_fields::normalize_newlines(&log)?;
+    let lines = std::json_lines::strings(&text)?;
+    let rows = array_offsets(&lines,0)?;
+    if rows.len() != 5 { return None; }
+    let names = b"[\"hasRoom_iff\",\"roomStepEq\",\"roomRemaining\",\"roomFast\",\"headroomBatch\"]";
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&names,item(&names,0,i))?;
+        let full = concat(b"NiuePay.Batch.",&name)?;
+        let line = string(&lines,rows[i])?;
+        let deps = if i == 2 { copy(b"propext, Quot.sound")? }
+            else { copy(b"propext, Classical.choice, Quot.sound")? };
+        if !std::lean_reports::matches_axioms(&line,&full,&deps) { return None; }
+    }
+    Some(())
+}
+
+fn metadata(data: &[u8], induction: bool) -> Option<Vec<u8>> uses env,fs,alloc {
+    let version = read_argument(3,65536)?;
+    let lean = std::unicode::trim(&version)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"lean",&lean,true)?;
+    if induction {
+        add(&mut fields,b"prior",&data,false)?;
+    } else {
+        let log = read_argument(4,65536)?;
+        headroom(&log)?;
+        add_value(&mut fields,b"projection",&data,item(&data,0,1))?;
+    }
+    ordered_object(&fields)
+}
+
+pub fn summary(data: &[u8], output: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let mut out = writer();
+    if output.len() > 0 {
+        let core = string(&data,field(&data,0,b"delta_core"))?;
+        put(&mut out,b"Delta Core ");
+        put(&mut out,&core);
+        put(&mut out,b"\nChecked modules ");
+        number(&mut out,unsigned(&data,field(&data,0,b"total_modules"))?);
+        put(&mut out,b" dependency reports ");
+        number(&mut out,unsigned(&data,field(&data,0,b"total_reports"))?);
+        put(&mut out,b"\nConditional on the four local path equations. See ");
+        let path = match std::path::join(&output,b"adaptive-induction.json") {
+            Ok(p) => p, Err(_) => { return None; },
+        };
+        put(&mut out,&path);
+    } else {
+        let modules = member_offsets(&data,field(&data,0,b"modules"))?;
+        if modules.len() != 14 { return None; }
+        let mut total = 0u64;
+        for i in 0usize..modules.len() {
+            if i >= modules.len() { return None; }
+            let rows = array_offsets(&data,field(&data,modules[i].value,b"theorems"))?;
+            if total > 65536 || rows.len() > 65536 { return None; }
+            total += rows.len() as u64;
+        }
+        put(&mut out,b"Modules checked ");
+        number(&mut out,modules.len() as u64);
+        put(&mut out,b"\nDependency reports ");
+        number(&mut out,total);
+    }
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+pub fn command(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    let count = if equal(&mode,b"delta-metadata") { 5usize }
+        else if equal(&mode,b"delta-archives") || equal(&mode,b"delta-stage")
+            || equal(&mode,b"induction-metadata") || equal(&mode,b"induction-summary") { 4usize }
+        else { 3usize };
+    let mut extra = [0u8;1];
+    let check = os_arg(count,&mut extra);
+    if check != -2 { return None; }
+    if equal(&mode,b"delta-archives") {
+        let root = path_argument(2)?;
+        let archive = path_argument(3)?;
+        return archives(&root,&archive);
+    }
+    if equal(&mode,b"induction-sources") {
+        let root = path_argument(2)?;
+        return sources(&root,b"induction",b"{}");
+    }
+    let raw = read_argument(2,33554432)?;
+    if equal(&mode,b"delta-stage") {
+        let output = path_argument(3)?;
+        return std::lean_project::stage(&output,&raw);
+    }
+    let data = checked(&raw)?;
+    if equal(&mode,b"delta-sources") { return encoded(&data,item(&data,0,0)); }
+    if equal(&mode,b"delta-metadata") || equal(&mode,b"induction-metadata") {
+        return metadata(&data,equal(&mode,b"induction-metadata"));
+    }
+    if equal(&mode,b"delta-report") {
+        let ordered = std::json_order::sorted_ascii(&data)?;
+        let text = std::json_text::indented(&ordered,2)?;
+        return concat(&text,b"\n");
+    }
+    if equal(&mode,b"delta-summary") { return summary(&data,b""); }
+    if equal(&mode,b"induction-summary") {
+        let output = path_argument(3)?;
+        return summary(&data,&output);
+    }
+    None
+}

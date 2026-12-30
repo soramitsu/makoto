@@ -135,3 +135,55 @@ jq -e '(.sites|length)==26 and .distinct_domains==26 and .sites[0].domains[0].ou
 jq 'del(.records[1])' observed >changed
 reject "$bin" report changed claims.lean edges.lean "$here/Report.json.in"
 echo 'Checked six signatures, domain and alias proofs, 26 transfers, four controls and 16 refusals.'
+
+# Exercise the linked host on two compressor signatures and one caller.
+mkdir host
+cd host
+jq -n '
+def compressor($module;$ty;$size):
+    {name:{module:$module,name:"compress"},requires:[],effects:[],ret:"Unit",
+     params:[{mode:"RefMut",local:0},{mode:"Ref",local:1}],
+     locals:[{ty:{Array:[{Int:$ty},8]}},{ty:{Array:[{Int:"U8"},$size]}}]};
+{fns:[compressor("sha2";"U32";64),compressor("sha512";"U64";128),
+      {name:{module:"sha2",name:"update"}}]}' >core
+echo '[[0,512,0,8],[1,520,8,8],[2,528,16,8]]' >ranges
+echo '{"base":512,"file":0,"functions":[[512,8],[520,8],[528,8]],"imports":[608],"probes":[],"fatal":[]}' >layout
+echo '{"starts":[512,520,528]}' >environment
+printf 'abcdefghijklmnopqrstuvwx' >code
+cp code image
+printf '000000000000000000000000000000001000000020000000' | xxd -r -p >depths
+"$bin" linked compressors >bindings
+"$bin" linked calls >calls
+jq -e '.targets==[[512,32],[520,64]] and .text_size==24' calls >/dev/null
+echo '["proof",[[528,[[0,512],[1,520]]]],6]' >scanned
+"$bin" linked tasks >tasks
+read -r pc skip size request <tasks
+[ "$pc $skip $size" = '528 4 2' ]
+printf '%s' "$request" | jq -e '.depths==[16,32] and .name=="sha2::update" and
+    .calls==[[0,512],[1,520]] and (.constants|contains("#[512,520,528]"))' >/dev/null
+mv core original
+for edit in '.fns[0].params[0].mode="Ref"' '.fns[1].locals[1].ty.Array[1]=64' '.fns[1].name.name="other"'; do
+    jq "$edit" original >core
+    reject "$bin" linked compressors
+done
+echo '[]' >depths
+reject "$bin" linked tasks
+
+# A changed copy must replace the original word at its text address.
+echo '{"address":512,"from":1684234849,"to":0,"rejected":"stack bounds"}' >edit
+"$bin" linked change >new
+[ "$(xxd -p -l4 new)" = 00000000 ]
+[ "$(xxd -p -l4 image)" = 61626364 ]
+printf 'stack bounds\ncaller trace' >rejection
+"$bin" linked rejected >verified
+echo 'unrelated failure' >rejection
+reject "$bin" linked rejected
+echo '{"address":512,"from":0,"to":1}' >edit
+reject "$bin" linked change
+echo '{"address":512,"rejected":"output overlaps context"}' >edit
+echo '[[[516,0,null,[{"mutable":true}]]],[]]' >mutant
+"$bin" linked alias >selected
+[ "$(cat selected)" = '[{"mutable":true}]' ]
+echo '[[[516,0,null,[]],[516,0,null,[]]],[]]' >mutant
+reject "$bin" linked alias
+echo 'Checked both compressors, linked caller requests, independent edits and seven host refusals.'

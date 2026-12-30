@@ -828,6 +828,30 @@ def public_observations(work, stage, archive):
                                                      crc64=checksum, crc64_progress=progress)))
 
 
+if __name__ == "__main__" and sys.argv[1:2] == ["--release-obligation"]:
+    # The native binder has checked the emitted Core, including duplicate keys.
+    image, core, goal, info = map(Path, sys.argv[2:])
+    proof, observations = prepared_obligation(Image(image), json.loads(core.read_bytes()), release=True)
+    goal.write_bytes(proof.encode())
+    info.write_bytes(encoded(observations))
+    sys.exit(0)
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--release-frame"]:
+    # Keep the verified path observations in execution order. Makoto checks
+    # their names, counts and caller coverage before issuing the receipt.
+    image, stage, report, trace, *archive = map(Path, sys.argv[2:])
+    rows = []
+    def observed(name, state):
+        rows.append([name, state.nonempty, state.padded, state.caller_instructions,
+                     state.crc_calls, state.zero_calls])
+
+    verified = run(image, stage, *archive, path_type=ReleaseFrame, on_verified=observed)
+    report.write_bytes(encoded(verified))
+    trace.write_bytes(encoded(rows))
+    sys.exit(0)
+
+
 if __name__ == "__main__" and sys.argv[1:2] == ["--public-preflight"]:
     image, core, output = map(Path, sys.argv[2:])
     print(json.dumps(verify_preflight(Image(image), json.loads(core.read_bytes()), output, PUBLIC_ENCODER),

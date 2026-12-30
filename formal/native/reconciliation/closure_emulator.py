@@ -23,16 +23,16 @@ import unicorn as uc
 from unicorn import arm64_const as regs
 
 if __package__:
-    from . import adaptive_caller as caller
+    from . import arm
 else:
-    import adaptive_caller as caller
+    import arm
 
-require = caller.require
+require = arm.require
 PINS = {
     "leading": ("1af12549c15987e8699567d90da69272d536b8147b5d218d3bf3c595a27182de",
-                caller.LEADING, 544),
+                arm.CALLER_BODIES["LEADING"], 544),
     "collected": ("b4199e4afda2724dc80dbb2f1f7f5562a9a0cc3a167855d5a600a8e22bce6052",
-                  caller.COLLECTED, 544),
+                  arm.CALLER_BODIES["COLLECTED"], 544),
 }
 CLOSURE = "5dfa17216e9bafd1263743d121675b1995fbacb8e36c058eb35703136955fa73"
 ADAPTER = "c077971cd52228f443ff1305a20ee05e044cbf8ad66f1279e7e21e0385f3c693"
@@ -54,13 +54,13 @@ POISON = b"\xa5" * 96
 
 def extract(root, name):
     path = root / ("niuepay-" + name) / "chain" / "measure"
-    image = caller.extract(path, PINS[name])
-    kernel = caller.arm.linked(path)
-    require(caller.digest(kernel) == PINS[name][1], "batch changed during extraction")
-    require(caller.digest(image.closure) == CLOSURE and caller.digest(image.bridge) == ADAPTER,
+    image = arm.extract_caller(path, PINS[name])
+    kernel = arm.linked(path)
+    require(sha256(kernel).hexdigest() == PINS[name][1], "batch changed during extraction")
+    require(sha256(image.closure).hexdigest() == CLOSURE and sha256(image.bridge).hexdigest() == ADAPTER,
             "unexpected Rust closure or adapter")
-    caller.bind(struct.unpack("<281I", image.closure), image)
-    caller.arm.adapter_project(image.adapter, image.batch, image.bridge)
+    arm.run_checker(arm.TIMED, ["caller-bind"], [arm.encoded([image.packet()])])
+    arm.adapter_project(image.adapter, image.batch, image.bridge)
     return image, kernel
 
 
@@ -217,7 +217,7 @@ class Replay:
         self.closure_path.append(pc)
         if self.phase == "adapter":
             require(self.adapter_path == [0, 1, *range(5, 77)], "wrong adapter control flow")
-            require(pc == caller.SITES[self.calls] + 1 and self.sp() == LEDGER,
+            require(pc == arm.CALLER_SITES[self.calls] + 1 and self.sp() == LEDGER,
                     "wrong adapter return site or stack")
             require(self.saved() == self.adapter_saved, "adapter clobbered saved registers")
             self.check_pair("adapter")
@@ -232,7 +232,7 @@ class Replay:
             require(self.phase == "closure" and self.calls < len(self.expected),
                     "unexpected adapter call")
             expected = self.expected[self.calls]
-            require(self.sp() == LEDGER and read(X[30]) == self.image.first + 4*(caller.SITES[self.calls]+1),
+            require(self.sp() == LEDGER and read(X[30]) == self.image.first + 4*(arm.CALLER_SITES[self.calls]+1),
                     "wrong closure link")
             require([read(reg) for reg in X[:4]] == [LEDGER, HEADER, expected.lo, expected.hi],
                     "wrong closure range or pointers")
@@ -311,7 +311,7 @@ class Replay:
         require(not self.ledger_writes, "unexpected late ledger stores")
         if row.code:
             # The first comparison checks count, the second checks status.
-            site = caller.SITES[self.calls-1]
+            site = arm.CALLER_SITES[self.calls-1]
             branch = site + (6 if self.calls <= 2 else 7)
             expected_path = [*range(branch+1), 278, 279, 280]
             require(not self.output_writes and cpu.mem_read(RESULT, 96) == POISON,

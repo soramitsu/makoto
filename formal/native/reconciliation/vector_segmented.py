@@ -22,11 +22,11 @@ from types import SimpleNamespace
 
 if __package__:
     from . import vector_sail as sail, vector_segments as seg
-    from . import vector_verify
+    from . import qualify_collected as grouped
 else:
     import vector_sail as sail
     import vector_segments as seg
-    import vector_verify
+    import qualify_collected as grouped
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -35,21 +35,12 @@ sys.path.pop(0)
 
 check, read = sail.check, sail.read
 DATA_DIGEST = "9fc2ce78931ad7923ccb0547744fbd9a32c2e8fb7193d19116cae1b7be875b18"
-SEGMENT_PRINTS = {
-    "SegmentReplay": ("SegmentReplay", "runAdd fault transfer visibleStep progress execute "
-                      "checkpoint frame replay reject hiddenState"),
-    "SegmentRetailData": ("SegmentRetailData", ""),
-    "SegmentRetail": ("SegmentRetail", "layout counts aligned framed position published retail"),
-}
+SEGMENTS = "reconciliation/segment_replay"
+MODULES = HERE/"segment_replay/modules.json"
+SEGMENT_PRINTS = json.loads(MODULES.read_bytes())
 N = 33
 LIMIT = 2_000_000
 SIZES = {"out": 4_000_000, "pc.bin": 4*LIMIT, "memory.bin": 4_000_000}
-JOINS = {
-    "RetailResult": "valid headroom noRefusal source encoding retail",
-    "RetailColumns": ("layout checkpoints supplied region separate header backing unique "
-                      "immutable ledgers reached chain retail"),
-    "RetailPrefixes": "endpoints snapshots split exactPrefix committed batch every retail",
-}
 
 
 def digest(data):
@@ -67,11 +58,13 @@ def instrument(runtime):
     return run_checker("reconciliation/step_controls", ["segmented"], [runtime])
 
 
-def prepare(work, snapshot, runtime):
+def prepare(work, snapshot, runtime, *, continuous=False):
     sail.prepare(snapshot, runtime, work)
     (work/"vector_trace.h").write_bytes((HERE/"vector_trace.h").read_bytes())
     rts = work/"rts.c"
     rts.write_bytes(instrument(rts.read_bytes()))
+    if continuous:
+        (work/"vector_continuous.h").write_bytes((HERE/"vector_continuous.h").read_bytes())
 
 
 @dataclass
@@ -93,10 +86,8 @@ class Trial:
         stop = self.states[i+1].registers["pc"]
         spans = self.spans(i)
         addresses = b"".join(sail.pack(p, len(b)) for p, b in spans)
-        return b"".join((sail.pack(r["pc"], stop, LIMIT if i % 2 else 1024, len(spans), len(spans)),
-                         sail.pack(*(r[k] for k in sail.SCALAR)),
-                         *(r[k].to_bytes(16, "little") for k in sail.Q),
-                         addresses, addresses, *(b for p, b in spans), sail.pack(0)))
+        return run_checker(SEGMENTS, ["request", str(i)],
+                           [seg.bank(r)+sail.pack(stop), addresses, b"".join(data for _, data in spans)])
 
 
 def propose(evidence):
@@ -134,7 +125,6 @@ def run(prog, folder, request):
 
 
 FOOTPRINT = "reconciliation/memory_footprint"
-COLUMNS = ("kind", "scheduled", "collected", "waived", "payments", "assessed_count", "assessed_fee", "flags")
 
 
 def response(payload, spans):
@@ -158,12 +148,9 @@ def validate(trial, i, out, pcs, memory):
     before, want = trial.states[i:i+2]
     step = trial.plan["segments"][i]
     count, got = response(out, trial.spans(i))
-    check(count == step["steps"] and before.registers["pc"] == step["start"]
-          and got.registers["pc"] == step["stop"], f"wrong execution extent {i}")
-    check(len(pcs) == 4*count and pcs == trial.pcs[i] and digest(pcs) == step["sha256"],
-          f"wrong PC sequence {i}")
-    check(got.registers == want.registers, f"register mismatch {i}")
-    check(got.stack == want.stack and got.result == want.result, f"memory mismatch {i}")
+    actual = sail.pack(count, before.registers["pc"])+seg.bank(got.registers)+got.stack+got.result
+    expected = seg.bank(want.registers)+want.stack+want.result
+    run_checker(SEGMENTS, ["boundary", str(i)], [encoded(step), actual, expected, pcs, trial.pcs[i]])
     seg.post(i, before, got, trial.prefixes)
     observed = _observation(i, trial.observer.records[i])
     run_checker(FOOTPRINT, ["contract"], [observed, trial.columns[0]])
@@ -178,37 +165,23 @@ def read_segment(folder):
     return get("out"), get("pc.bin"), get("memory.bin")
 
 
+def ordered(value):
+    return json.dumps(value, allow_nan=False, separators=(",", ":")).encode()
+
+
 def verify(trial, archive):
-    """Regenerate input packets and compare all returned bytes before hashing."""
-    steps, entire, parts = 0, sha256(), []
+    """Check the individual responses, then join the visible state and PC stream in order."""
+    records, pcs = [], bytearray()
     for i in range(N):
         out, pc, mem = read_segment(archive/str(i))
-        item = validate(trial, i, out, pc, mem)
-        if i:
-            check(item["entry"] == parts[-1]["exit"], "disconnected segments")
-        steps += item["trace"]["steps"]
-        entire.update(pc)
-        parts.append(item)
-    check(steps == trial.plan["steps"] and entire.hexdigest() == trial.plan["sha256"],
-          "wrong complete trace")
-    groups = sum(item["trace"].get("groups", 0) for item in parts)
-    tail = sum(item["trace"].get("suffix", 0) for item in parts)
-    check(groups*256+tail == seg.ce.ROWS and len(trial.prefixes) == 17, "wrong receipt partition")
-    objects = [o for item in parts for o in item["memory"]["objects"].values()]
-    columns = [item["memory"]["objects"][k] for item in parts[1::2] for k in COLUMNS]
-    check(all(o["writes"] == 0 for o in columns) and
-          parts[-1]["memory"]["objects"]["result"]["written_extent"] == 96,
-          "wrong publication or column writes")
-    return dict(images=trial.images, seed=trial.plan["seed"], rows=seg.ce.ROWS, model=sail.MODEL,
-                snapshot=sail.SNAPSHOT, runtime=sail.RUNTIME, checkpoints=N+1, groups=groups,
-                scalar_rows=tail, steps=steps, pc_sha256=entire.hexdigest(), segments=parts,
-                caller_steps=sum(it["trace"]["steps"] for it in parts[::2]),
-                column_bytes=sum(map(len, trial.columns)),
-                column_read_extent=sum(o["read_extent"] for o in columns),
-                reads=sum(o["reads"] for o in objects), writes=sum(o["writes"] for o in objects),
-                page_table_reads=sum(p["memory"]["page_table_reads"] for p in parts),
-                ledger=trial.prefixes[-1].hex(), result=trial.states[-1].result.hex(),
-                scope="separately initialized Sail segments with equal visible boundaries")
+        records.append(validate(trial, i, out, pc, mem))
+        pcs.extend(pc)
+    plan = trial.plan
+    observation = dict(images=trial.images, seed=plan["seed"], steps=plan["steps"], sha256=plan["sha256"],
+                       prefix_count=len(trial.prefixes), ledger=trial.prefixes[-1].hex() if trial.prefixes else "",
+                       result=trial.states[-1].result.hex(), column_bytes=sum(map(len, trial.columns)),
+                       segments=records)
+    return json.loads(run_checker(SEGMENTS, ["join"], [ordered(observation), pcs]))
 
 
 def execute(trial, output, prog, jobs):
@@ -247,63 +220,209 @@ def check_records(source, prefixes):
     check(answer == b"ok\n", "different retail prefix sums")
 
 
-def proof_inputs(evidence, trial):
-    sources = vector_verify.sources_for(evidence)
-    for name in SEGMENT_PRINTS:
-        sources[name] = (render_checkpoints(trial.plan, trial.states) if name == "SegmentRetailData"
-                         else (HERE/(name+".lean")).read_bytes())
-    prints = {**vector_verify.PRINTS, **SEGMENT_PRINTS}
-    for name, targets in JOINS.items():
-        sources[name] = (HERE/(name+".lean")).read_bytes()
-        prints[name] = (name, targets)
+PACKETS = "reconciliation/sail_packets"
+STEPS = 20_069_979
+ADAPTER = json.loads((HERE/"sail_packets/adapter.json").read_bytes())
+CONTINUOUS_PRINTS = json.loads((HERE/"sail_packets/continuous.json").read_bytes())
+
+
+def boot_inputs(live, columns):
+    layout = sail.pack(len(live), len(columns), *(n for addr, data in live for n in (addr, len(data))),
+                       *map(len, columns))
+    return layout, b"".join([*(data for _, data in live), *columns])
+
+
+def boot_image(live, columns):
+    pair = run_checker(PACKETS, ["boot-data"], boot_inputs(live, columns))
+    check(len(pair) >= 6016, "wrong boot image")
+    return pair[:1024]+pair[1824:], pair[1024:]
+
+
+def stop_projection(plan):
+    return sail.pack(*(x for part in plan["segments"] for x in (part["steps"], part["stop"])))
+
+
+def check_stops(plan, raw):
+    run_checker(PACKETS, ["stops"], [stop_projection(plan), raw])
+
+
+def execute_continuous(prog, folder, request):
+    folder.mkdir()
+    for i in range(N):
+        (folder/str(i)).mkdir()
+    with (folder/"control.bin").open("xb") as out, (folder/"steps.log").open("xb") as progress:
+        subprocess.run([prog.resolve()], input=request, stdout=out, stderr=progress,
+                       cwd=folder, check=True)
+
+
+def verify_continuous(trial, folder, edit=0):
+    inputs = [*boot_inputs(trial.live, trial.columns), stop_projection(trial.plan)]
+    metadata = run_checker(PACKETS, ["replay"], inputs, trailing=[folder, str(edit)])
+    segments = ordered(verify(trial, folder))
+    return json.loads(run_checker(PACKETS, ["attach"], [segments, metadata]))
+
+
+def register_record(file):
+    return json.loads(run_checker(PACKETS, ["register-record", file], []))
+
+
+def register_audit(snapshot, source, image, segments):
+    with TemporaryDirectory() as tmp:
+        out = Path(tmp)/"registers"
+        subprocess.run(["sh", HERE/"vector_hidden.sh", "--snapshot", snapshot, "--sail", source,
+                        "--image", image, "--segments", segments, "--output", out],
+                       check=True, stdout=subprocess.DEVNULL)
+        report = json.loads((out/"registers.json").read_bytes())
+    # The continuous archive binds support.json and both Lean modules separately.
+    del report["lean_sha256"], report["graph_sha256"]
+    return report
+
+
+def continuous_sources(plan, support):
+    data = encoded(support)
+    run_checker(PACKETS, ["binding"], [encoded(plan), data])
+    source = "reconciliation/hidden_sources"
+    modules = []
+    for mode in ("registers", "graph"):
+        columns = run_checker(source, [mode], [data])
+        modules.append(run_checker("reconciliation/hidden_graph", [mode], [columns]))
+    run_checker(source, ["archived"], [data, *modules])
+    extra = run_checker(PACKETS, ["sources", HERE, HERE/"sail_packets/continuous.json"],
+                        [encoded(plan), data, *modules])
+    return {k: v.encode() for k, v in json.loads(extra).items()}
+
+
+def continuous_mode(snapshot, runtime, gmp, archive, sail_source):
+    flags = list(map(bool, (snapshot, runtime, gmp, archive, sail_source)))
+    return run_checker(PACKETS, ["execution"], [encoded(flags)]).decode()
+
+
+def continuous_controls():
+    results = {}
+    for kind, var in (("basic", None), ("transport", "MAKOTO_TEST_SAIL_ADAPTER"),
+                      ("archive", "MAKOTO_SAIL_RUN")):
+        selected = os.getenv(var) if var else None
+        if var and not selected:
+            continue
+        cases = json.loads(run_checker(PACKETS, ["requests", kind], []))
+        rows = []
+        if kind == "transport":
+            adapter = Path(selected).resolve(strict=True)
+            for packet in cases:
+                with TemporaryDirectory() as tmp:
+                    run = subprocess.run([adapter], cwd=tmp, input=bytes.fromhex(packet),
+                                         capture_output=True, timeout=120)
+                    rows.append([run.returncode, bool(run.stdout), any(Path(tmp).iterdir()), run.stderr.decode()])
+        elif kind == "archive":
+            trial = propose(HERE.parents[2]/"target/services-02")
+            folder = Path(selected)
+            result = verify_continuous(trial, folder)
+            rows.append([result["checkpoints"], result["pc_sha256"], result["controls"]["samples"]])
+            rows.extend(_observed(verify_continuous, trial, folder, i) for i in range(1, len(cases)+1))
+        else:
+            rows.extend(_observed(continuous_mode, s, r, None, a, None) for s, r, a in cases)
+            with TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                (folder/"opening.bin").write_bytes(b"")
+                trial = SimpleNamespace(live=[(1, b"x")]*3, columns=(b"x",)*8, plan={"segments": []})
+                rows.append(_observed(verify_continuous, trial, folder))
+        results[kind] = json.loads(run_checker(PACKETS, ["check", kind], [encoded(rows)]))
+    return results
+
+
+def proof_inputs(evidence, trial, support=None):
+    sources = grouped.grouped_material(evidence, sources=True)
+    projection = render_checkpoints(trial.plan, trial.states)
+    extra = run_checker(SEGMENTS, ["sources", HERE, MODULES], [projection])
+    sources.update({name: text.encode() for name, text in json.loads(extra).items()})
+    prints = {**grouped.GROUPED_PRINTS, **SEGMENT_PRINTS}
     check_records(sources["RetailPrefixes"], trial.plan["prefixes"])
+    if support is not None:
+        sources.update(continuous_sources(trial.plan, support))
+        prints.update(CONTINUOUS_PRINTS)
     check(list(prints) == list(sources), "incomplete proof inventory")
     return sources, prints
 
 
-def prove(evidence, trial, out, lean_bin):
-    sources, prints = proof_inputs(evidence, trial)
+def prove(evidence, trial, out, lean_bin, support=None):
+    sources, prints = proof_inputs(evidence, trial, support)
     out.mkdir()
-    version, modules = vector_verify.residual_verify.prove(sources, out, lean_bin, prints=prints)
+    version, modules = grouped.verify.prove_projection(sources, out, lean_bin, prints=prints)
+    if support is not None:
+        check(list(modules) == list(prints), "missing continuous proof")
     return dict(version=version, modules=modules, reports=sum(len(m["theorems"]) for m in modules.values()))
 
 
 def report(output, result, mode, source, lean):
-    check(lean["modules"]["SegmentRetailData"]["sha256"] == DATA_DIGEST,
-          "wrong checkpoint data")
-    write(output/"lean.json", lean)
-    write(output/"checked.json", result)
-    summary = dict(mode=mode, source=source, lean=lean["version"], lean_reports=lean["reports"],
-                   lean_modules=len(lean["modules"]), projection=DATA_DIGEST,
-                   **{k: v for k, v in result.items() if k != "segments"})
-    summary["files"] = {k: digest((output/k).read_bytes())
-                        for k in ("schedule.json", "checked.json", "lean.json")}
-    write(output/"summary.json", summary)
-    return summary
+    meta = ordered(dict(mode=mode, source=source))
+    outputs = run_checker(SEGMENTS, ["report"], [meta, (output/"schedule.json").read_bytes(),
+                                               ordered(result), ordered(lean)]).split(b"\0")
+    check(len(outputs) == 4, "wrong segment reports")
+    for name, data in zip(("lean.json", "checked.json", "summary.json"), outputs[:3], strict=True):
+        with (output/name).open("xb") as stream:
+            stream.write(data)
+    return json.loads(outputs[-1])
 
 
-def qualify(evidence, output, snapshot, runtime, gmp, jobs, archive, lean_bin):
+def qualify(evidence, output, snapshot, runtime, gmp, jobs, archive, lean_bin, sail_source=None):
     check(1 <= jobs <= 16, "use between one and sixteen model workers")
-    if archive is None:
-        check(snapshot and runtime and gmp, "fresh replay requires --snapshot --runtime --gmp")
+    if sail_source is not None:
+        mode = continuous_mode(snapshot, runtime, gmp, archive, sail_source)
     else:
-        check(not (snapshot or runtime or gmp), "choose archive consistency or fresh Sail execution")
+        flags = [bool(snapshot), bool(runtime), bool(gmp), archive is not None]
+        mode = run_checker(SEGMENTS, ["execution"], [encoded(flags)]).decode()
     output.mkdir()
-    source = vector_verify.source(evidence)
+    source = grouped.grouped_material(evidence)
     trial = propose(evidence)
     write(output/"schedule.json", trial.plan)
+    if sail_source is not None:
+        if archive is None:
+            archive = output/"run"
+            with TemporaryDirectory(prefix="sail-whole-") as tmp:
+                work = Path(tmp)
+                prepare(work, snapshot, runtime, continuous=True)
+                prog = sail.build(work, gmp, continuous=True)
+                request, _ = boot_image(trial.live, trial.columns)
+                execute_continuous(prog, archive, request)
+        result = verify_continuous(trial, archive)
+        support = register_audit(snapshot, sail_source, evidence/"niuepay-vector/chain/measure", archive)
+        write(output/"support.json", support)
+        lean = prove(evidence, trial, output/"lean", lean_bin, support)
+        result["registers"] = register_record(output/"support.json")
+        return report(output, result, mode, source, lean)
     lean = prove(evidence, trial, output/"lean", lean_bin)
     if archive is not None:
         result = verify(trial, archive)
-        mode = "archive consistency"
     else:
         with TemporaryDirectory(prefix="sail-segments-") as tmp:
             work = Path(tmp)
             prepare(work, snapshot, runtime)
             prog = sail.build(work, gmp, trace=True)
             result = execute(trial, output, prog, jobs)
-        mode = "fresh Sail replay"
     return report(output, result, mode, source, lean)
+
+
+def seed_observations(folder, evidence, output, snapshot=None, sail_source=None, archive=None):
+    """Export fresh grouped, Unicorn and optional model observations to the seed checker."""
+    support = None
+    if archive is not None:
+        trial = propose(evidence)
+        checked = verify_continuous(trial, archive)
+        support = register_audit(snapshot, sail_source, evidence/"niuepay-vector/chain/measure", archive)
+        write(output/"support.json", support)
+        checked["registers"] = register_record(output/"support.json")
+        write(output/"checked.json", checked)
+        (folder/"image").write_bytes(trial.live[2][1])
+        (folder/"request").write_bytes(boot_image(trial.live, trial.columns)[0])
+    write(folder/"source", grouped.grouped_material(evidence))
+    if archive is None:
+        trial = propose(evidence)
+    write(folder/"plan", trial.plan)
+    write(folder/"images", trial.images)
+    for i, column in enumerate(trial.columns):
+        (folder/f"c{i}").write_bytes(column)
+    sources, _ = proof_inputs(evidence, trial, support)
+    (folder/"base").write_bytes(ordered({k: data.decode() for k, data in sources.items()}))
 
 
 def _observed(f, *args):
@@ -415,12 +534,26 @@ def _controls():
 
 
 if __name__ == "__main__":
-    if "--controls" in sys.argv[1:]:
+    if sys.argv[1:2] == ["--seed-observe"] and len(sys.argv) in (5, 8):
+        seed_observations(*map(Path, sys.argv[2:]))
+        sys.exit(0)
+    continuous = sys.argv[1:2] == ["--continuous"]
+    if continuous:
+        del sys.argv[1]
+        if sys.argv[1:] == ["--controls"]:
+            print(json.dumps(continuous_controls(), indent=2))
+            sys.exit(0)
+    if not continuous and "--controls" in sys.argv[1:]:
         _controls()
         sys.exit(0)
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("evidence", "output", "snapshot", "runtime", "gmp", "archive"):
-        parser.add_argument("--"+key, type=Path, required=key in ("evidence", "output"))
+        parser.add_argument("--"+key, type=Path, required=key in ("evidence", "output") or
+                            (continuous and key == "snapshot"))
     parser.add_argument("--lean-bin", type=Path, required=True)
-    parser.add_argument("--jobs", type=int, default=1)
+    if continuous:
+        parser.add_argument("--sail-source", type=Path, required=True)
+        parser.set_defaults(jobs=1)
+    else:
+        parser.add_argument("--jobs", type=int, default=1)
     print(json.dumps(qualify(**vars(parser.parse_args())), indent=2))

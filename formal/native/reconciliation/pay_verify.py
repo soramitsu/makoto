@@ -8,14 +8,11 @@ import shutil
 import tempfile
 
 if __package__:
-    from . import (arm, carry_run, carry_verify,
-                   pay_core, source, verify)
+    from . import arm, carry_run, carry_verify, verify
 else:
     import arm
     import carry_run
     import carry_verify
-    import pay_core
-    import source
     import verify
 
 import mixes
@@ -33,8 +30,8 @@ def generate(base, carry, root, out):
     names, report = carry_verify.join(base, carry, out)
     raw = mixes.check_inputs(root, mixes.pay_fixture(root))
     linked, (entry, iteration, proof) = arm.generated("payment", raw, "PayLinked.lean.in")
-    core, proof["core"] = pay_core.generate(root / "package", base / "package", True)
-    source.expect("payment projection", proof["core"]["core"], CORE)
+    core, proof["core"] = verify.related_core("payment", root / "package", base / "package")
+    verify.expect("payment projection", proof["core"]["core"], CORE)
     machine, proof["execution"] = arm.batch_module("image", raw, "PayExecution.lean.in", entry, iteration)
     controls, proof["controls"] = arm.batch_module("pay", raw, "PayControls.lean.in")
     verify.check_driver(root, proof, out)
@@ -79,7 +76,7 @@ def main():
                                  expected_obligations=TOTAL, project_source=check_source)
             proof["modules"] = verify.prove_modules(names, out, args.lean_bin.absolute())
             report = replay.result()
-        source.expect("linked function", report["rebuild"]["function_sha256"],
+        verify.expect("linked function", report["rebuild"]["function_sha256"],
                       proof["payment"]["execution"]["sha256"])
         report["proof"] = proof
     (out / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")

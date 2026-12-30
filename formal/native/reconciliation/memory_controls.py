@@ -188,13 +188,13 @@ def guards():
     pairs, rows, helpers, _, _ = ms.inputs(args.archive, args.sail, args.snapshot)
     ms.generate(pairs, rows)
     base = ms.read_regular(args.sail.parent/"v8_base.sail", 6 << 20, "missing base helpers")
-    ms.check(ms.digest(base) == ms.sc.BASE, "changed base helpers")
-    model = ms.sc.hidden_dispatch.model(args.snapshot)
-    profiles = inner.profile_sources(base.decode("ascii"), model, ms.sc.vector_hidden.boundaries(model))
+    ms.check(ms.digest(base) == ms.bodies.BASE_SHA256, "changed base helpers")
+    model = ms.vector_sail.model(args.snapshot)
+    profiles = inner.profile_sources(base.decode("ascii"), model, ms.vector_sail.boundaries(model))
     del base, model
 
     def native(mode, *values):
-        return ms.bodies.trajectory.run_checker("reconciliation/memory_guards", [mode],
+        return ms.bodies.run_checker("reconciliation/memory_guards", [mode],
                                                map(ms.bodies.canonical, values))
 
     def observe(test, *inputs):

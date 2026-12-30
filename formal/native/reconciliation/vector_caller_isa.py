@@ -17,15 +17,15 @@ from tempfile import TemporaryDirectory
 import z3 as z
 
 if __package__:
-    from . import arm, image_integrity as integrity, isa_runtime as rt
-    from . import isa_sleigh as sl, path_evidence, vector_caller as vc
+    from . import arm, isa_runtime as rt
+    from . import isa_sleigh as sl, vector_caller as vc
 else:
     import arm
-    import image_integrity as integrity
     import isa_runtime as rt
     import isa_sleigh as sl
-    import path_evidence
     import vector_caller as vc
+
+import core_binding
 
 check = rt.check
 
@@ -48,7 +48,7 @@ def decode(data):
 
 
 def encodings(path, regions):
-    raw = path_evidence.read_regular(path, 3*1024*1024, "invalid Sail file")
+    raw = core_binding.read_regular(path, 3*1024*1024, "invalid Sail file")
     check(sha256(raw).hexdigest() == rt.cross.SAIL_SHA256, "wrong Sail revision")
     names = {**rt.cross.spellings(), 525: "ldadd", 90: "blr"}
     counts, overlaps, counter = Counter(), Counter(), Counter()
@@ -90,20 +90,20 @@ def certify(regions, proof, cadical):
                 # consecutive words share names for their inputs.
                 label = f"{name}-{index+1-len(pending)}-{index}"
                 cnf = sl.Circuit().dimacs(z.Or(*pending))
-                receipts[label] = path_evidence.certify(cnf, proof/label, cadical, 600)
+                receipts[label] = core_binding.certify(cnf, proof/label, cadical, 600)
                 pending.clear()
         stats[name] = dict(counts, sha256=digest.hexdigest())
     check(sum(v["words"] for v in stats.values()) == 479 and
           all(v["helpers"] == 0 for v in stats.values()) and len(receipts) == 17,
           "incomplete caller evidence")
-    path_evidence.inventory(proof, set(receipts))
+    core_binding.inventory(proof, set(receipts))
     return dict(language=sl.LANGUAGE, sla=sl.SLA, pspec=sl.PSPEC, regions=stats,
                 certificates=receipts)
 
 
 def audit(image, kind, sail, proof, cadical=None):
     check(kind == "chain", "expected chain driver")
-    data = path_evidence.read_regular(image, 0x100000, "invalid chain image")
+    data = core_binding.read_regular(image, 0x100000, "invalid chain image")
     with TemporaryDirectory(prefix="caller-isa-") as folder:
         p = Path(folder) / "measure"
         p.write_bytes(data)
@@ -112,12 +112,12 @@ def audit(image, kind, sail, proof, cadical=None):
     vc._bind(linked, batch)
     vc._constants(linked)
     changed = vc._canonical(data)
-    op, size, limit, n = integrity.words(data, 2040, 4)
-    check((op, size) == (29, 16) and limit+n == len(data), "signature extent")
-    integrity.check_signature(data, limit, executable_size=linked.text.size)
+    arm.run_checker("reconciliation/image_fields", ["caller", str(linked.text.size)], [data])
     regions = decode(data)
     masks = encodings(sail, regions)
     checks = certify(regions, proof, cadical)
+    links = Path(__file__).with_name("image_fields")/"links.sha256"
+    pins = json.loads(run_checker("reconciliation/image_fields", ["pins", links], ()))
     return dict(kind=kind, image_sha256=sha256(data).hexdigest(), batch_sha256=sha256(batch).hexdigest(),
                 changed=changed, words=479, sail=masks, sleigh=checks,
                 versions={k: version(k) for k in ("pypcode", "capstone", "z3-solver")})
@@ -130,4 +130,3 @@ if __name__ == "__main__":
     parser.add_argument("--kind", choices=["chain"], default="chain")
     parser.add_argument("--cadical", type=Path, help="generate and replay new certificates")
     print(json.dumps(audit(**vars(parser.parse_args())), indent=2))
-

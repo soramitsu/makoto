@@ -22,12 +22,15 @@ Locally added sources cannot replace inherited modules.
 | `--interaction` | Replay the two [interaction modules](interaction.json) without a packet |
 | `--run-trials` | [Generate and compare the scalar helper observations](../operand_trials/README.md) |
 | `--run-scalar` | [Resolve the scalar forms](../scalar_forms/README.md), check immediate guards and generate 201 typed expressions |
+| `--run-condition` | [Check 1,022 decoder gates](../condition_entry/README.md) and 114,464 skipped decoder calls |
 | `--run-replies` | [Join the helper tables to 550 guarded positions](../reply_rows/README.md) and render their Lean statements |
 | `--run-arithmetic` | [Generate the integer range lemmas](../execution-write-arithmetic.md) and check the three signed shifts |
 | `--run-closure` | Assemble the [closed argument programs](../operand_catalog/README.md) from all three operand families |
 | `--run-entry` | Match [helper replies and condition reads](../execution-sites.md) to their call coordinates |
 | `--run-paths` | [Match guarded events, throws and selector assertions](../decoder_paths/README.md) in instruction order |
 | `--run-primitive` | [Bind 36 early uses of IT state and low-bit scans](../primitive_sites/README.md) to earlier proof rows |
+| `--run-effects` | [Bind 64 SVE pattern-count bodies](../count_sites/README.md) to 176 calls and 80 operand rows |
+| `--run-system` | [Check 32 permission rules](../system_access/README.md) and compare 1,015,808 returned bits |
 | `--run-enable` | [Compare SVE access decisions](../enable_decisions/README.md) across 2,146 demand paths and 24 EL3 cases |
 | `--run-observe` | [Resolve register reads and MOPS checks](../observations/README.md) before matching inner helper requests |
 | `--run-requests` | [Pair early helper requests](../request_sites/README.md) and render their Lean source |

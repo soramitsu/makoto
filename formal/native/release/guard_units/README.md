@@ -1,15 +1,17 @@
 # Closed Unit guard fixtures
 
-The [host](../guard_package.py) feeds the closed Core observations and
-ordered function bodies to the [Makoto reader](src/main.mkt). The
-reader regenerates the per-routine evidence and Lean source for eight
-Unit fixtures. The host compiles the source and records its identity
-alongside the image identity. The claim retains the frame, callee and
-ABI assumptions in the report.
+The [entry observer](../guard_entries/README.md) selects closed Core
+fixtures and provides ordered function bodies. The independent
+[Core evaluator](../composition.py) records stack cells, fetches and
+call arguments. Makoto changes the X8 result pointer and checks the
+location returned by a second execution. The [reader](src/main.mkt)
+regenerates the per-routine evidence and Lean source for all eight
+Unit fixtures. The report binds the compiled source and image and
+states the frame, callee and ABI assumptions.
 
 For the six closed SHA and schema fixtures, the [entry observer](../guard_entries/README.md)
 runs the independent
-[register interpreter](../../sha_wrappers/src/machine.mkt) observes the base,
+[register interpreter](../../sha_wrappers/src/machine.mkt). It observes the base,
 index and actual writes of each reached store and records the writable
 arguments at calls. The [Makoto generator](src/closed.mkt) checks those
 observations against the linked instruction inventory, identifies
@@ -42,7 +44,7 @@ results and the rejection of a false path claim.
 To regenerate from a matching historical image and Core pair, run
 
 ```sh
-python3 -B formal/native/release/guard_package.py --mode units "$image" "$core" "$work/units"
+sh formal/native/release/guard_package.sh --mode units "$image" "$core" "$work/units"
 sh formal/native/release/failure_flow.sh --mode sha-fixtures "$image" "$core" "$work/sha-fixtures"
 sh formal/native/release/failure_flow.sh --mode frame "$image" "$core" "$work/frame"
 ```

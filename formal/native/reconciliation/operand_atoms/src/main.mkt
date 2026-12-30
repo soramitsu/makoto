@@ -1,0 +1,46 @@
+mod inventory;
+mod atoms;
+mod runtime;
+mod projection;
+
+use std::file_args::read_argument;
+use std::json_object::checked;
+use std::bytes::equal;
+
+fn read(n: usize) -> Option<Vec<u8>> uses fs,env,alloc {
+    let raw = read_argument(n,16777216)?;
+    checked(&raw)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses fs,env,alloc,io {
+    if equal(&mode,b"classify") || equal(&mode,b"path") {
+        let context = read(2)?;
+        return atoms::classify(&context,equal(&mode,b"path"));
+    }
+    if equal(&mode,b"runtime") {
+        let source = read_argument(2,2097152)?;
+        let header = read_argument(3,2097152)?;
+        let prelude = read_argument(4,12582912)?;
+        return runtime::report(&source,&header,&prelude);
+    }
+    if equal(&mode,b"inventory") || equal(&mode,b"sample") {
+        let groups = read(2)?;
+        return inventory::build(&groups,equal(&mode,b"inventory"));
+    }
+    if equal(&mode,b"rows") {
+        let shapes = read(2)?;
+        let template = read_argument(3,65536)?;
+        return projection::render(&shapes,&template);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    let mut mode = [0u8;24];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(output) => { print_bytes(&output); 0 },
+        None => 1,
+    }
+}

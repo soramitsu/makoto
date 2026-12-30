@@ -15,7 +15,7 @@ import integrated_float as decode
 import integrated_policy as policy
 import operand_proofs as proof
 import thumb_reset
-from execution_dimensions import check
+from operand_proofs import check
 
 
 REPORT = "c2bb72ec4572346e74f95cbdaecde21e961e91889992bc9c86c5fe28d2945df9"

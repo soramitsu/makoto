@@ -8,27 +8,202 @@ use std::file_args::path_argument;
 use std::file_args::read_argument;
 use std::sha256::hex;
 
+
+// The launcher enters the archive through an open directory handle.
+// Only the fixed basenames below are read relative to that handle.
+// Checker and solver paths always belong to the private staging area.
+fn read(file: &[u8], limit: usize, reason: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    match std::file_snapshot::read(&file,limit) {
+        Ok(data) => Some(data),
+        Err(_) => { eprint_bytes(&reason); eprint_bytes(b"\n"); None },
+    }
+}
+
+fn child(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let path = child(&root,&name)?;
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn pair(root: &[u8], cnf: &[u8], evidence: &[u8]) -> Option<()> uses alloc,fs {
+    save(&root,b"problem.cnf",&cnf)?;
+    save(&root,b"refutation.lrat",&evidence)
+}
+
+fn digests(cnf: &[u8], evidence: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = hex(&cnf);
+    let b = hex(&evidence);
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&a);
+    put(&mut out,b"\",\"");
+    put(&mut out,&b);
+    put(&mut out,b"\"]\n");
+    finish(out)
+}
+
+fn archived(problem: &[u8], label: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let mut entries: Vec<Vec<u8>> = vec_new();
+    let space = vec_try_reserve(&mut entries,1);
+    if !space { return None; }
+    let a = copy(b"problem.cnf")?;
+    let b = copy(b"refutation.lrat")?;
+    vec_push(&mut entries,a);
+    let more = vec_try_reserve(&mut entries,1);
+    if !more { return None; }
+    vec_push(&mut entries,b);
+    if !std::file_tree::exact_names(b".",&entries) {
+        eprint_bytes(b"unexpected proof data\n");
+        return None;
+    }
+    let actual = read(b"problem.cnf",problem.len(),b"wrong formula")?;
+    if !equal(&actual,&problem) {
+        eprint_bytes(b"wrong formula ");
+        eprint_bytes(&label);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    read(b"refutation.lrat",268435456,b"invalid proof")
+}
+
+fn stage(generate: bool) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let file = path_argument(2)?;
+    let dest = path_argument(3)?;
+    let source = path_argument(4)?;
+    let problem = read(&file,usize::MAX,b"invalid fixture formula")?;
+    let evidence = if generate { read(&source,268435456,b"invalid generated proof")? }
+                   else { archived(&problem,&source)? };
+    pair(&dest,&problem,&evidence)?;
+    if evidence.len() >= 1048576 || problem.len() > 134217728 { return copy(b"stream"); }
+    copy(b"native")
+}
+
+fn fresh(root: &[u8]) -> Option<()> uses alloc,fs,io {
+    match std::fs::create_dir_new(&root) {
+        Ok(_) => Some(()),
+        Err(_) => { eprint_bytes(b"cannot create proof directory\n"); None },
+    }
+}
+
+fn mutation(data: &[u8], plan: &[u8], row: usize) -> Option<Vec<u8>> uses alloc {
+    let start = std::json_value::unsigned(&plan,std::json::item(&plan,row,3))?;
+    let stop = std::json_value::unsigned(&plan,std::json::item(&plan,row,4))?;
+    if start > stop || stop > data.len() as u64 { return None; }
+    let replacement = std::json_value::string(&plan,std::json::item(&plan,row,5))?;
+    let mut out = writer();
+    put(&mut out,&data[0..start as usize]);
+    put(&mut out,&replacement);
+    put(&mut out,&data[stop as usize..data.len()]);
+    finish(out)
+}
+
+// Put each modified pair in a separate directory so that it passes
+// through the same anchored snapshot and checker selection as the input.
+fn controls(root: &[u8], problem: &[u8], evidence: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let plan = edits::plan(&problem,&evidence)?;
+    let rows = std::json_value::array_offsets(&plan,0)?;
+    if rows.len() != 5 { return None; }
+    let mut expected = writer();
+    put(&mut expected,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let target = std::json_value::string(&plan,std::json::item(&plan,row,0))?;
+        let id = std::decimal::digits(i as u64)?;
+        let folder = child(&root,&id)?;
+        fresh(&folder)?;
+        if equal(&target,b"cnf") {
+            let changed = mutation(&problem,&plan,row)?;
+            pair(&folder,&changed,&evidence)?;
+        } else if equal(&target,b"lrat") {
+            let changed = mutation(&evidence,&plan,row)?;
+            pair(&folder,&problem,&changed)?;
+        } else { return None; }
+        if i != 0 { put(&mut expected,b","); }
+        put(&mut expected,b"[");
+        std::byte_writer::put_json(&mut expected,&plan,std::json::item(&plan,row,1))?;
+        put(&mut expected,b",");
+        std::byte_writer::put_json(&mut expected,&plan,std::json::item(&plan,row,2))?;
+        put(&mut expected,b"]");
+    }
+    put(&mut expected,b"]");
+    finish(expected)
+}
+
+fn confirm(root: &[u8], expected: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let rows = std::json_value::array_offsets(&expected,0)?;
+    if rows.len() != 5 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = std::decimal::digits(i as u64)?;
+        let path = child(&root,&name)?;
+        let error = read(&path,16384,b"missing control response")?;
+        let label = std::json::item(&expected,rows[i],0);
+        let reason = std::json_value::string(&expected,std::json::item(&expected,rows[i],1))?;
+        if reason.len() == 0 || std::bytes::find(&error,&reason,0) >= error.len() {
+            eprint_bytes(b"unexpected rejection for ");
+            let text = std::json_value::string(&expected,label)?;
+            eprint_bytes(&text);
+            eprint_bytes(b": ");
+            eprint_bytes(&error);
+            return None;
+        }
+        if i != 0 { put(&mut out,b","); }
+        std::byte_writer::put_json(&mut out,&expected,label)?;
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
     let cnf = b"p cnf 1 2\n1 0\n-1 0\n";
     let lrat = b"3 0 1 2 0\n";
     if equal(&mode,b"formula") { return copy(&cnf); }
     if equal(&mode,b"proof") { return copy(&lrat); }
-    if equal(&mode,b"identity") {
-        let a = hex(&cnf);
-        let b = hex(&lrat);
-        let mut out = writer();
-        put(&mut out,b"[\"");
-        put(&mut out,&a);
-        put(&mut out,b"\",\"");
-        put(&mut out,&b);
-        put(&mut out,b"\"]\n");
-        return finish(out);
+    if equal(&mode,b"identity") { return digests(&cnf,&lrat); }
+    if equal(&mode,b"file") || equal(&mode,b"input") {
+        let file = path_argument(2)?;
+        if equal(&mode,b"input") { return read(&file,268435456,b"invalid fixture formula"); }
+        let limit = std::decimal::argument(3,u64::MAX)?;
+        if limit > usize::MAX as u64 { return None; }
+        return read(&file,limit as usize,b"invalid file");
     }
-    if !equal(&mode,b"mutations") { return None; }
+    if equal(&mode,b"inventory") {
+        let root = path_argument(2)?;
+        let names = std::cli::arguments(3,1048576)?;
+        if !std::file_tree::exact_names(&root,&names) {
+            eprint_bytes(b"unexpected proof data\n");
+            return None;
+        }
+        return copy(b"ok");
+    }
+    if equal(&mode,b"snapshot") || equal(&mode,b"generated") {
+        return stage(equal(&mode,b"generated"));
+    }
+    if equal(&mode,b"confirm") {
+        let root = path_argument(2)?;
+        let labels = read_argument(3,16384)?;
+        return confirm(&root,&labels);
+    }
     let problem = read_argument(2,usize::MAX)?;
     let evidence = read_argument(3,268435456)?;
-    edits::plan(&problem,&evidence)
+    if equal(&mode,b"publish") {
+        let root = path_argument(4)?;
+        fresh(&root)?;
+        pair(&root,&problem,&evidence)?;
+    } else if equal(&mode,b"mutations") {
+        return edits::plan(&problem,&evidence);
+    } else if equal(&mode,b"controls") {
+        let root = path_argument(4)?;
+        return controls(&root,&problem,&evidence);
+    } else if !equal(&mode,b"receipt") { return None; }
+    digests(&problem,&evidence)
 }
 
 fn main() -> u8 uses alloc,env,fs,io {

@@ -239,3 +239,35 @@ cp "$b" damaged
 printf '\000' | dd of=damaged bs=1 seek="$pos" conv=notrunc 2>/dev/null
 reject compare "$a" damaged
 echo "Darwin loader comparison and all six altered images checked"
+
+# A timing image has three separately named entries. Compare the
+# projection with the linker names and the complete decoded index.
+cat > timing.c <<'C'
+extern int puts(const char *);
+__attribute__((noinline)) int sample_4main6corpus10ref_record(void) { return puts("timed"); }
+__attribute__((noinline)) int sample_4core5slice5index16slice_index_fail(void) { return 17; }
+__attribute__((noinline)) int sample_4core9panicking9panic_fmt(void) { return 23; }
+int (*const entries[])(void) = {sample_4main6corpus10ref_record,
+    sample_4core5slice5index16slice_index_fail, sample_4core9panicking9panic_fmt};
+int main(void) { return 0; }
+C
+cc -arch arm64 -Wl,-no_fixup_chains -Wl,-export_dynamic timing.c -o timing.fixture
+"$check" index timing.fixture > timing-index.json
+"$check" timing timing.fixture > timing.json
+nm timing.fixture >names
+jq -e --slurpfile index timing-index.json \
+    --argjson loop "$(symbol _sample_4main6corpus10ref_record)" \
+    --argjson fail "$(symbol _sample_4core5slice5index16slice_index_fail)" \
+    --argjson panic "$(symbol _sample_4core9panicking9panic_fmt)" \
+    --argjson text "$("$check" text-size timing.fixture)" '
+    $index[0] as $x |
+    length == 17 and .[0] == $loop and .[3] == $fail and .[6] == $panic and
+    .[0:3] == ($x.functions[] | select(.[0] == $loop)) and
+    .[3:6] == ($x.functions[] | select(.[0] == $fail)) and
+    $text == $x.sections[$x.text][3] and .[13] and
+    .[14] == ([$x.patches[] | select(length == 1) | .[0]] | unique) and
+    .[15] == ([$x.patches[] | select(length == 5) | .[0]] | unique) and
+    ([.[16][] | select(.[0] == $loop) | .[1]] == ["5f73616d706c655f346d61696e36636f7270757331307265665f7265636f7264"])' \
+    timing.json >/dev/null
+reject timing fixture
+echo 'Timing entries, text extents and fixup sets checked'

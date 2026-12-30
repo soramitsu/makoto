@@ -274,8 +274,246 @@ fn check(kind: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc {
     None
 }
 
+// The command and the first observation have different register headers
+// and share a stack, poisoned ledger, three image spans and eight columns.
+// No payload byte comes from the recorded execution.
+fn boot_body(layout: &[u8], prefix: &[u8], bytes: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if layout.len() != 128 || prefix.len() != 6016 { return None; }
+    let mut left = bytes.len() as u64;
+    for i in 0usize..11 {
+        let at = if i < 3 { 24+16*i } else { 64+8*(i-3) };
+        if at > 120 { return None; }
+        let n = load64(&layout,at);
+        if left < n { return fail(b"wrong boot image"); }
+        left -= n;
+    }
+    if left != 0 { return fail(b"wrong boot image"); }
+    std::bytes::concat(&prefix[1824..6016],&bytes)
+}
+
+fn record(root: &[u8], child: &[u8], limit: usize, reason: &[u8],
+          change: usize) -> Option<Vec<u8>> uses alloc,io,fs {
+    let path = match std::path::join(&root,&child) { Ok(p) => p, Err(_) => { return None; }, };
+    let raw = match std::file_snapshot::read(&path,limit) {
+        Ok(data) => data, Err(_) => { return fail(&reason); },
+    };
+    if change == 0 { return Some(raw); }
+    let mut edited = raw;
+    if edited.len() < 2 { return None; }
+    let at = if change == 1 { 799usize } else if change == 2 { edited.len()-1 }
+        else if change == 3 { 0usize } else if change == 4 { 224usize }
+        else if change == 5 { 704usize } else { edited.len()-2 };
+    if at >= edited.len() { return None; }
+    edited[at] = edited[at] ^ 1;
+    Some(edited)
+}
+
+fn replay(prefix: &[u8], body: &[u8], root: &[u8], plan: &[u8], edit: usize)
+    -> Option<Vec<u8>> uses alloc,io,fs {
+    if prefix.len() != 6016 || body.len() > 67113056 || edit > 6 { return None; }
+    let a = if edit < 3 { edit } else { 0usize };
+    let b = if edit >= 3 && edit <= 5 { edit } else { 0usize };
+    let c = if edit == 6 { edit } else { 0usize };
+    let opening = record(&root,b"opening.bin",800+body.len(),b"missing boot image",a)?;
+    if opening.len() < 800 || !equal(&opening[0..800],&prefix[1024..1824]) ||
+       !equal(&opening[800..opening.len()],&body) {
+        return fail(b"initial register or memory mismatch");
+    }
+    let observations = record(&root,b"control.bin",712,b"invalid control observations",b)?;
+    let profile = controls(&observations,false)?;
+    let log = record(&root,b"steps.log",4096,b"missing checkpoint offsets",c)?;
+    match stops(&plan) {
+        Some(expected) => {
+            if !equal(&log,&expected) { return fail(b"wrong cumulative checkpoint offsets"); }
+        },
+        None => { return fail(b"wrong cumulative checkpoint offsets"); },
+    }
+    let mut head = std::sha256::begin();
+    let ok = std::sha256::extend(&mut head,&prefix[0..1024]);
+    if !ok { return None; }
+    let command_hash = std::sha256::finish(&head,&body);
+    let opening_hash = hex(&opening);
+    let stop_hash = hex(&log);
+    let mut values: Vec<u8> = vec_new();
+    std::json_members::add(&mut values,b"request_sha256",&command_hash,true)?;
+    std::json_members::add(&mut values,b"opening_sha256",&opening_hash,true)?;
+    std::json_members::add(&mut values,b"controls",&profile,false)?;
+    std::json_members::add(&mut values,b"stops_sha256",&stop_hash,true)?;
+    std::json_members::add(&mut values,b"scope",b"single boot, uninterrupted Sail retail execution with passive checkpoints",true)?;
+    std::json_members::ordered_object(&values)
+}
+
+fn uninterrupted(pair: bool) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let layout = read_argument(2,128)?;
+    let prefix = boot(&layout)?;
+    let payload = read_argument(3,67108864)?;
+    let body = boot_body(&layout,&prefix,&payload)?;
+    if pair {
+        if prefix.len() != 6016 { return None; }
+        // Both records have a fixed-size header. Share the tail on the
+        // wire to avoid returning a second copy of the 50 MB columns.
+        return std::bytes::concat(&prefix[0..1824],&body);
+    }
+    let plan = read_argument(4,528)?;
+    let folder = path_argument(5)?;
+    replay(&prefix,&body,&folder,&plan,argument(6,6)? as usize)
+}
+
+fn execution(options: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let flags = array_offsets(&options,0)?;
+    if flags.len() != 5 { return None; }
+    let snapshot = boolean(&options,flags[0])?;
+    let runtime = boolean(&options,flags[1])?;
+    let gmp = boolean(&options,flags[2])?;
+    let archive = boolean(&options,flags[3])?;
+    let sail = boolean(&options,flags[4])?;
+    if !archive && !(snapshot && runtime && gmp) {
+        return fail(b"fresh execution requires --snapshot --runtime --gmp");
+    }
+    if archive && (runtime || gmp) { return fail(b"choose fresh execution or archived responses"); }
+    if !snapshot || !sail { return fail(b"snapshot and Sail decoder required for register analysis"); }
+    if archive { copy(b"archive consistency only") }
+    else { copy(b"fresh uninterrupted Sail execution") }
+}
+
+// Only one command was sent to the model. Retain the independently
+// checked responses and discard each hypothetical segment request.
+fn attach(data: &[u8], checked: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let at = std::json::field(&data,0,b"segments");
+    let parts = array_offsets(&data,at)?;
+    if parts.len() != 33 { return None; }
+    let mut rows = writer();
+    put(&mut rows,b"[");
+    for i in 0usize..33 {
+        if i >= parts.len() { return None; }
+        let part = std::json_value::encoded(&data,parts[i])?;
+        if std::json_value::unsigned(&part,std::json::field(&part,0,b"index"))? != i as u64 { return None; }
+        let entry = std::json_edit::remove_member(&part,0,b"request_sha256")?;
+        if i != 0 { put(&mut rows,b","); }
+        put(&mut rows,&entry);
+    }
+    put(&mut rows,b"]");
+    let segments = finish(rows)?;
+    let revised = std::json_edit::replace_value(&data,at,&segments)?;
+    let fields = std::json_object::index(&checked,0)?;
+    if fields.keys.len() != 5 { return None; }
+    std::json_object::get(&fields,b"request_sha256")?;
+    std::json_object::get(&fields,b"opening_sha256")?;
+    std::json_object::get(&fields,b"controls")?;
+    std::json_object::get(&fields,b"stops_sha256")?;
+    std::json_object::get(&fields,b"scope")?;
+    std::json_edit::overlay(&revised,&checked)
+}
+
+fn measure(data: &[u8], name: &[u8]) -> Option<u64> {
+    let n = std::json::count(&data,std::json::field(&data,0,&name))?;
+    Some(n as u64)
+}
+
+fn register_record(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = std::json_object::checked(&raw)?;
+    let mut out = writer();
+    put(&mut out,b"{\"total\":");
+    number(&mut out,measure(&data,b"registers")?);
+    put(&mut out,b",\"sites\":");
+    number(&mut out,measure(&data,b"sites")?);
+    put(&mut out,b",\"excluded\":");
+    number(&mut out,measure(&data,b"excluded")?);
+    put(&mut out,b",\"excluded_all\":");
+    number(&mut out,measure(&data,b"excluded_all")?);
+    put(&mut out,b",\"sha256\":\"");
+    let pin = hex(&raw);
+    put(&mut out,&pin);
+    put(&mut out,b"\"}");
+    finish(out)
+}
+
+fn binding(plan: &[u8], support: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let image = string(&support,std::json::field(&support,0,b"image"))?;
+    let expected = string(&plan,std::json::field(&plan,0,b"image_sha256"))?;
+    let pc = string(&support,std::json::field(&support,0,b"pc_sha256"))?;
+    let trace = string(&plan,std::json::field(&plan,0,b"sha256"))?;
+    if !equal(&image,&expected) || !equal(&pc,&trace) { return fail(b"unbound register support"); }
+    copy(b"ok")
+}
+
+fn continuous_sources(root: &[u8], order: &[u8], plan: &[u8], support: &[u8],
+                      regs: &[u8], graph: &[u8]) -> Option<Vec<u8>> uses alloc,io,fs {
+    binding(&plan,&support)?;
+    let mut fields: Vec<u8> = vec_new();
+    std::json_members::add(&mut fields,b"HiddenRegisters",&regs,true)?;
+    std::json_members::add(&mut fields,b"HiddenGraph",&graph,true)?;
+    let generated = std::json_members::ordered_object(&fields)?;
+    std::lean_project::collect(&root,&order,&generated,16777216)
+}
+
+// Build the independent runner request directly from the measured image
+// and the retail fixture. The final 17 ledger prefixes are outside the
+// eight columns. The caller verifies the image and the full boot digest.
+fn retail_boot(image: &[u8], wire: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if wire.len() != 50001632 || image.len() == 0 { return fail(b"different retail fixture"); }
+    let digest = hex(&wire);
+    if !equal(&digest,b"868250aedd3a87373d120e31be464a1060defc8c4b06b697f7dc3c881212483d") {
+        return fail(b"different retail fixture");
+    }
+    let spans = [3u64,8,0x320000000,8,0x320002000,192,0x100174000,image.len() as u64,
+                 1000000,8000000,8000000,8000000,8000000,8000000,8000000,1000000];
+    let mut layout = writer();
+    std::byte_writer::words64_le(&mut layout,&spans);
+    let sizes = finish(layout)?;
+    let prefix = boot(&sizes)?;
+    if prefix.len() != 6016 { return None; }
+    let mut request = writer();
+    put(&mut request,&prefix[0..1024]);
+    put(&mut request,&prefix[1824..6016]);
+    let pointer = [0x320002000u64];
+    std::byte_writer::words64_le(&mut request,&pointer);
+    for i in 0usize..8 {
+        let descriptor = [1000000u64,load64(&prefix,896+16*i),1000000];
+        std::byte_writer::words64_le(&mut request,&descriptor);
+    }
+    put(&mut request,&image);
+    put(&mut request,&wire[0..50000000]);
+    finish(request)
+}
+
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
+    if equal(&mode,b"retail-boot") {
+        let image = read_argument(2,134217728)?;
+        let wire = read_argument(3,50001632)?;
+        return retail_boot(&image,&wire);
+    }
+    if equal(&mode,b"boot-data") || equal(&mode,b"replay") {
+        return uninterrupted(equal(&mode,b"boot-data"));
+    }
+    if equal(&mode,b"execution") {
+        let flags = read_argument(2,128)?;
+        return execution(&flags);
+    }
+    if equal(&mode,b"attach") {
+        let data = read_argument(2,16777216)?;
+        let reply = read_argument(3,65536)?;
+        return attach(&data,&reply);
+    }
+    if equal(&mode,b"register-record") {
+        let raw = read_argument(2,67108864)?;
+        return register_record(&raw);
+    }
+    if equal(&mode,b"binding") {
+        let plan = read_argument(2,1048576)?;
+        let support = read_argument(3,67108864)?;
+        return binding(&plan,&support);
+    }
+    if equal(&mode,b"sources") {
+        let root = path_argument(2)?;
+        let order = read_argument(3,65536)?;
+        let plan = read_argument(4,1048576)?;
+        let support = read_argument(5,67108864)?;
+        let regs = read_argument(6,33554432)?;
+        let graph = read_argument(7,33554432)?;
+        return continuous_sources(&root,&order,&plan,&support,&regs,&graph);
+    }
     if equal(&mode,b"requests") || equal(&mode,b"check") {
         let kind = path_argument(2)?;
         if equal(&mode,b"requests") { return requests(&kind); }

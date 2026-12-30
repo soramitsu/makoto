@@ -11,14 +11,13 @@ from tempfile import TemporaryDirectory
 import dispatch_audit as audit
 from dispatch_audit import DecoderSignatures as formals
 import regenerated_tokens as gen
-from path_evidence import digest
-import thumb_gate
+import thumb_condition as condition
 import top_reader
 import top_variant_reader
 import thumb_reset as reset
 import top_lower
 
-check, read = gen.check, gen.read
+check, read, digest = gen.check, gen.read, gen.digest
 EDGES="9f02320d60472b40bbb48260e2cd6fe86cf73ba9356f4e5dd64dc365138b14eb"
 HERE=Path(__file__).resolve().parent
 CALLS="b16b488db2b1bad08ec90623bb75b08bf96113f479e096ee9111b4b911d53cf4"
@@ -43,7 +42,7 @@ def sources(packet):
     root=packet/"inputs/new/arm-v9.4-a"
     meta=gen.arm_info(root, "new")
     text={name:read(root/name,12<<20,sha) for name,sha in meta["inputs"]}
-    names=audit.dispatch_c.INSTRUCTIONS
+    names=audit.InstructionSource.INSTRUCTIONS
     with TemporaryDirectory() as tmp:
         lib=Path(tmp)/"lib"
         gen.stage_library(packet/"inputs/releases/sail-0.19.tbz",lib)
@@ -134,16 +133,10 @@ def queries(source,model,index,retry=False):
     native("features",source.encode(),features)
     # Keep the independent Thumb expression interpreter. Pass all calls,
     # including their arguments, to the native finite-domain checker.
-    gate=thumb_gate
-    c={k:body(k) for k in gate.C_NAMES}
+    c={k:body(k) for k in condition.C_NAMES}
     projected,_=read_getters(c,model,index)
-    tests=gate.values(source,source,source,projected)
-    it=gate.parse("InITBlock",c["InITBlock"],"bool",("unit",))
-    trace=[]
-    for mode in (0,1):
-        functions={"zCurrentInstrSet":lambda _:mode,"eq_zInstrSet":lambda x,y:int(x==y)}
-        trace.append([gate.execute(it,{"zInstrSet_T32":1,"zPSTATE.zIT":flags},0,functions=functions)
-                      for flags in range(256)])
+    tests=condition.values(source,source,source,projected)
+    trace=condition.it_trace(c["InITBlock"])
     return json.loads(native("unconditional" if retry else "queries",[tests,trace,top_lower.ERRORS]))
 
 
@@ -480,7 +473,7 @@ def feature_bodies(text,model):
 
 
 def run_feature_bank(args):
-    import execution_dimensions as dimensions
+    from operand_proofs import DIMENSION_REPORT, pinned
 
     check(args.flag_archive and args.dimensions,"supply --flag-archive and --dimensions")
     root=args.packet/"inputs/new/arm-v9.4-a"
@@ -492,7 +485,7 @@ def run_feature_bank(args):
     modules,definitions=flag_code(args.packet,model)
     for name,body in modules.items():
         check(read(args.flag_archive/(name+".lean"),1<<20)==body.encode(),"changed flag input "+name)
-    dim,raw=dimensions.pinned(args.dimensions,dimensions.REPORT)
+    dim,raw=pinned(args.dimensions,DIMENSION_REPORT)
     deps={k:raw[k+".lean"].decode() for k in ("ExecutionOperands","ExecutionDimensions","DimensionRows")}
     check(dim["logs"].keys()==deps.keys(),"unexpected dimension logs")
     files=dict(FeatureBank=(HERE/"FeatureBank.lean").read_text(),
@@ -511,7 +504,7 @@ def run_feature_bank(args):
         for name,log in (flags["logs"]|dim["logs"]).items():
             check(log==logs.pop(name),"parent build changed "+name)
     count=audit.verified(files,logs)
-    bundle=dict(parent=FLAGS,dimensions=dimensions.REPORT,model=MODELS[0],dimension_model=dim["model"],
+    bundle=dict(parent=FLAGS,dimensions=DIMENSION_REPORT,model=MODELS[0],dimension_model=dim["model"],
                 flags=flags,flag_modules=modules,definitions=definitions,modules=files,logs=logs,conclusions=count)
     result=flag("feature-report",bundle,inventory,bodies)
     if args.archive:
@@ -729,12 +722,12 @@ def read_getters(c, model, index):
         check(c["ConditionPassed"].count(name) == 1, "ambiguous getter call")
         projected["ConditionPassed"] = c["ConditionPassed"].replace(name+"(UNIT)", "z__currentCond")
         helpers[name] = body
-    if any("zZeros(" in c[name] for name in thumb_gate.WRAPPERS):
+    if any("zZeros(" in c[name] for name in condition.WRAPPERS):
         body = model[index["zZeros"]].decode()
         check(re.fullmatch(
             r"voidzZeros\(lbits\*(zcbz3\d+),sail_intzn\)\{__label__[a-z_0-9,]+;"
             r"zeros\(\(\*\(&\1\)\),zn\);end_function_\d+:;goto(end_function_\d+);"
-            r"end_block_exception_\d+:;goto\2;\2:;\}", thumb_gate.compact(body)), "zero bit helper")
+            r"end_block_exception_\d+:;goto\2;\2:;\}", re.sub(r"\s+", "", body)), "zero bit helper")
         helpers["zZeros"] = body
     return projected, helpers
 
@@ -742,7 +735,6 @@ def read_getters(c, model, index):
 def condition_inputs(packet, prior, model):
     """Read both open trees independently before the finite native comparisons."""
     import dispatch_archive as archive
-    import thumb_condition as condition
     saved = read(prior/"report.json", 4 << 20, archive.CONDITION)
     files = json.loads(saved)["files"]
     archive.reader_files("dispatch", prior, files)
@@ -753,21 +745,20 @@ def condition_inputs(packet, prior, model):
     fetch, base, instr = (condition.checked(arm/name, condition.ARM_INPUTS[name]).decode()
                           for name in ("fetch.sail", "v8_base.sail", "instrs32.sail"))
     index = condition.c_index(model)
-    c = {name: model[index["z"+name]].decode() for name in thumb_gate.C_NAMES}
+    c = {name: model[index["z"+name]].decode() for name in condition.C_NAMES}
     projected, helpers = read_getters(c, model, index)
-    source = {k: thumb_gate.lower(k, thumb_gate.source(fetch, k), False)[0] for k in thumb_gate.WRAPPERS}
-    emitted = {k: condition_tree(k, c[k]) for k in thumb_gate.WRAPPERS}
+    source = {k: condition.lower(k, condition.source(fetch, k), False)[0] for k in condition.WRAPPERS}
+    emitted = {k: condition_tree(k, c[k]) for k in condition.WRAPPERS}
     tree = condition_tree("__InstructionExecute", c["__InstructionExecute"])
-    tables = thumb_gate.values(fetch, base, instr, projected)
-    fields = thumb_gate.dispatch(instr, c["__DecodeT16"])
+    tables = condition.values(fetch, base, instr, projected)
+    fields = condition.dispatch(instr, c["__DecodeT16"])
     return saved, bindings, dict(c=c, helpers=helpers, source=source, emitted=emitted,
-        links=thumb_gate.links(tree), selection=dict(tables=tables, dispatch=fields),
+        links=condition.links(tree), selection=dict(tables=tables, dispatch=fields),
         certificate=condition.certificate(tables, rows))
 
 
 def run_matrix(args):
     import compiler_execution as compiler
-    import thumb_condition as condition
     root = args.archive or args.native
     out = root/"condition" if args.archive else args.out
     previous = (args.packet/"native/continuous/build.json").read_bytes()

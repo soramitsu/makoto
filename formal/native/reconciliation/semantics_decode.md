@@ -4,12 +4,26 @@
 
 ## Reproduce
 
-From the repository root with the qualified inputs present, run
+From the repository root with a matching Kamotsu, run the local composition
+fixture with
+
+```sh
+sh formal/native/reconciliation/decoder_cover/test.sh
+```
+
+The [Makoto reader](decoder_cover/src/main.mkt) joins dispatch targets to
+the inner and terminal rows. It collects IT preconditions and generates
+the names, twelve sets of coverage proofs and their combined theorem.
+The fixture checks the complete generated text against a digest from the
+earlier generator. It includes an empty group, the final partial block
+and invalid names, duplicate rows and missing preconditions.
+
+With the qualified inputs present, run
 
 ```sh
 e=target/services-02
 d=formal/native/reconciliation
-python3.12 -OBS "$d/semantics_decode.py" \
+python3.12 -OBS "$d/semantics_link.py" --decode \
   --packet "$e/qualification-sail-20261221" \
   --arm "$e/qualification-dispatch-20261221/arm64" \
   --integrated "$e/qualification-integrated-20261222" \
@@ -20,7 +34,7 @@ Archive mode authenticates the parent packets, rebuilds the source and C dispatc
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/semantics_decode.py" \
+python3.12 -OBS "$d/semantics_link.py" --decode \
   --packet "$e/qualification-sail-20261221" \
   --arm "$e/qualification-dispatch-20261221/arm64" \
   --integrated "$e/qualification-integrated-20261222" \
@@ -28,6 +42,25 @@ python3.12 -OBS "$d/semantics_decode.py" \
 ```
 
 Use Python 3.12 and Lean 4.30.0 with `leanchecker`. The fresh run checks 230 parent modules and 19 new modules. The 83 new declaration reports admit only the ordinary kernel dependencies `propext`, `Classical.choice` and `Quot.sound`. Eleven false claims exercise a shifted inner index, a swapped terminal, a missing IT dependency, equality at the SEE threshold, oversized encodings, the Thumb split and incorrect fault tags. The control run requires a false proposition diagnostic for each claim.
+
+## Port checks
+
+The comparison used all 19 groups and 3,939 dispatch names from a local
+extraction, the terminal program, and a reduced inner table retaining
+the 3,909 names and execution targets. The 24 IT dependencies were
+reconstructed from the Thumb source. The 14 generated modules matched
+all 50,073 bytes. The two generators agreed on 22 valid variants and
+44 refusals. The native reader also rejected six malformed templates.
+
+Lean and `leanchecker` replayed 84 modules, including a reduced
+`InnerChain` fixture. The log audit checked 146 declarations in the
+other 83 modules, including 66 in the 14 generated modules. Lean
+rejected six false claims over these tables and a changed index in
+the first reserved row.
+
+A controlled host comparison matched all 20 output files and ten
+refusals using stand-in parent records and replay logs. The complete
+sealed packet and its 249-module replay require the inputs above.
 
 ## Scope
 

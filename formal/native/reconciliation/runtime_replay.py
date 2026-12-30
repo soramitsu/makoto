@@ -33,8 +33,7 @@ import integrated_policy as policy
 import operand_proofs as proof
 import runtime_repair as repair
 import semantics_bits
-from execution_dimensions import check, read
-from operand_proofs import digest, serialized
+from operand_proofs import check, read, digest, serialized
 
 CANDIDATE = "e06cd6c1dff1045ad8f76f38a5c2e97c2c78c97eb0480ac94b5c59ae61ed2b93"
 WORKERS = 2
@@ -328,7 +327,7 @@ def functions(name,names,**env):
 
 
 def continuous(exe,folder,image,limited):
-    """vector_continuous.execute, with bounded output and time for the wrong runtime."""
+    """vector_segmented.execute_continuous, with bounded output and time for the wrong runtime."""
     folder.mkdir()
     for i in range(33):
         (folder/str(i)).mkdir()

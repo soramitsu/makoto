@@ -1,0 +1,314 @@
+// The two programs have independent local namespaces. A recreated
+// integer or bit vector becomes visible before its reference is read.
+use std::byte_fields::digit_run;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+
+fn named(key: &[u8], name: &[u8], c: bool) -> bool {
+    if !c { return equal(&key,&name); }
+    key.len() > 0 && key[0] == 122 && equal(&key[1..key.len()],&name)
+}
+
+fn constant(out: &mut Writer, key: &[u8], c: bool) -> bool uses alloc {
+    if equal(&key,b"true") { put(&mut out,b"(.bit true)"); }
+    else if equal(&key,b"false") { put(&mut out,b"(.bit false)"); }
+    else if c && equal(&key,b"UNIT") { put(&mut out,b".unit"); }
+    else if !c && equal(&key,b"N") { put(&mut out,b"(.number 64)"); }
+    else if (c && equal(&key,b"zPSTATE.zEL")) || (!c && equal(&key,b"PSTATE.EL")) {
+        put(&mut out,b".el");
+    }
+    else if named(&key,b"BranchType_DIR",c) { put(&mut out,b"(.kind 128)"); }
+    else if named(&key,b"BranchType_DIRCALL",c) { put(&mut out,b"(.kind 129)"); }
+    else if named(&key,b"BranchType_RET",c) { put(&mut out,b"(.kind 130)"); }
+    else if named(&key,b"BranchType_INDIR",c) { put(&mut out,b"(.kind 131)"); }
+    else if named(&key,b"BranchType_INDCALL",c) { put(&mut out,b"(.kind 132)"); }
+    else if named(&key,b"BranchType_RESET",c) { put(&mut out,b"(.kind 133)"); }
+    else { return false; }
+    true
+}
+
+fn bind(slots: &mut Pool, key: &[u8], c: bool) -> Option<usize> uses alloc {
+    let mut scratch = writer();
+    let reserved = constant(&mut scratch,&key,c);
+    if key.len() == 0 || reserved ||
+       named(&key,b"_PC",c) || named(&key,b"__BranchTaken",c) { return None; }
+    let next = size(&slots);
+    let slot = intern(&mut slots,&key)?;
+    if slot != next { return None; }
+    Some(slot)
+}
+
+fn initialize(slots: &mut Pool, doc: &[u8], pos: usize, c: bool, taken: bool)
+    -> Option<()> uses alloc
+{
+    // Parameter order in the declaration differs from that of the
+    // interpreter. Require the same set and install slots in ABI order.
+    let params = array_offsets(&doc,pos)?;
+    if taken {
+        if c { bind(&mut slots,b"zbranch_type",c)?; }
+        else { bind(&mut slots,b"branch_type",c)?; }
+    } else {
+        if c { bind(&mut slots,b"zbranchtype",c)?; }
+        else { bind(&mut slots,b"branchtype",c)?; }
+    }
+    if c { bind(&mut slots,b"zbranch_conditional",c)?; }
+    else { bind(&mut slots,b"branch_conditional",c)?; }
+    if taken {
+        if c { bind(&mut slots,b"ztarget",c)?; }
+        else { bind(&mut slots,b"target",c)?; }
+    }
+    let mut seen = pool();
+    for i in 0usize..params.len() {
+        if i >= params.len() { return None; }
+        let name = string(&doc,params[i])?;
+        if c {
+            let full = std::bytes::concat(b"z",&name)?;
+            locate(&slots,&full)?;
+        } else { locate(&slots,&name)?; }
+        let index = intern(&mut seen,&name)?;
+        if index != i { return None; }
+    }
+    if size(&slots) != size(&seen) { return None; }
+    Some(())
+}
+
+fn literal(text: &[u8]) -> Option<u64> {
+    if text.len() > 1 && text[0] == 48 {
+        if text[1] == 120 { return std::hex::parse_u64(&text[2..text.len()]); }
+        if text[1] == 98 || text[1] == 66 { return std::bit_text::parse_u64(&text[2..text.len()]); }
+        for i in 1usize..text.len() {
+            if i >= text.len() || text[i] != 48 { return None; }
+        }
+    }
+    std::decimal::parse_u64(&text)
+}
+
+fn location(text: &[u8]) -> Option<()> {
+    if !starts_with(&text,b"\"src/v8_base.sail:") { return None; }
+    let terminators = [46u8,45,46,34];
+    let mut pos = 18usize;
+    for i in 0usize..4usize {
+        let span = digit_run(&text,pos,10)?;
+        if i >= 4 || span.end >= text.len() || text[span.end] != terminators[i] { return None; }
+        pos = span.end+1;
+    }
+    if pos != text.len() { return None; }
+    Some(())
+}
+
+fn operation(out: &mut Writer, name: &[u8], c: bool) -> Option<()> uses alloc {
+    if named(&name,b"UsingAArch32",c) { put(&mut out,b"a32"); }
+    else if named(&name,b"HaveBRBExt",c) { put(&mut out,b"brbe"); }
+    else if named(&name,b"HaveStatisticalProfiling",c) { put(&mut out,b"spe"); }
+    else if named(&name,b"Hint_Branch",c) { put(&mut out,b"hint"); }
+    else if named(&name,b"AArch64_BranchAddr",c) { put(&mut out,b"address"); }
+    else if named(&name,b"BRBEBranch",c) { put(&mut out,b"record"); }
+    else if named(&name,b"SPEBranch",c) { put(&mut out,b"sample"); }
+    else if named(&name,b"sail_branch_announce",c) { put(&mut out,b"announce"); }
+    else if !c {
+        if equal(&name,b"not_bool") { put(&mut out,b"neg"); }
+        else if equal(&name,b"ZeroExtend") { put(&mut out,b"extend"); }
+        else if equal(&name,b"assert") { put(&mut out,b"assertion"); }
+        else if equal(&name,b"__UNKNOWN_bits") { put(&mut out,b"bits"); }
+        else { return None; }
+    }
+    else if equal(&name,b"eq_zBranchType") || equal(&name,b"eq_int") { put(&mut out,b"same"); }
+    else if equal(&name,b"not") { put(&mut out,b"neg"); }
+    else if equal(&name,b"sail_assert") { put(&mut out,b"assertion"); }
+    else if equal(&name,b"UINT64_C") || equal(&name,b"INT64_C") { put(&mut out,b"integer"); }
+    else if equal(&name,b"length_lbits") { put(&mut out,b"length"); }
+    else if equal(&name,b"vector_subrange_lbits") { put(&mut out,b"project"); }
+    else if equal(&name,b"CONVERT_OF:sail_int:mach_int") { put(&mut out,b"convert"); }
+    else if equal(&name,b"CONVERT_OF:fbits:lbits") || equal(&name,b"CONVERT_OF:sbits:fbits") {
+        put(&mut out,b"narrow");
+    }
+    else if equal(&name,b"CONVERT_OF:lbits:fbits") { put(&mut out,b"wide"); }
+    else if equal(&name,b"zero_extend") { put(&mut out,b"extend"); }
+    else { return None; }
+    Some(())
+}
+
+fn expression(out: &mut Writer, slots: &mut Pool, doc: &[u8], pos: usize, c: bool, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let xs = array_offsets(&doc,pos)?;
+    if xs.len() < 2 { return None; }
+    let tag = string(&doc,xs[0])?;
+    if xs.len() == 2 {
+        let key = string(&doc,xs[1])?;
+        if equal(&tag,b"lit") {
+            put(&mut out,b".lit (.number ");
+            number(&mut out,literal(&key)?);
+            put(&mut out,b")");
+        } else if equal(&tag,b"string") && c {
+            location(&key)?;
+            put(&mut out,b".lit .text");
+        } else if equal(&tag,b"var") {
+            let mut value = writer();
+            let known = constant(&mut value,&key,c);
+            if known {
+                put(&mut out,b".lit ");
+                let text = finish(value)?;
+                put(&mut out,&text);
+            } else {
+                put(&mut out,b".read ");
+                number(&mut out,locate(&slots,&key)? as u64);
+            }
+        } else if equal(&tag,b"ref") && c && starts_with(&key,b"zghz3") {
+            let suffix = digit_run(&key,5,10)?;
+            if suffix.end != key.len() { return None; }
+            put(&mut out,b".lit (.ref ");
+            number(&mut out,locate(&slots,&key)? as u64);
+            put(&mut out,b")");
+        } else { return None; }
+        return Some(());
+    }
+    put(&mut out,b".apply .");
+    if equal(&tag,b"call") && xs.len() == 3 {
+        let name = string(&doc,xs[1])?;
+        let args = array_offsets(&doc,xs[2])?;
+        if c && (equal(&name,b"RECREATE:lbits") || equal(&name,b"RECREATE:sail_int")) {
+            if args.len() != 1 { return None; }
+            let operand = array_offsets(&doc,args[0])?;
+            if operand.len() != 2 { return None; }
+            let kind = string(&doc,operand[0])?;
+            if !equal(&kind,b"ref") { return None; }
+            let key = string(&doc,operand[1])?;
+            bind(&mut slots,&key,c)?;
+            put(&mut out,b"reset");
+        } else { operation(&mut out,&name,c)?; }
+        put(&mut out,b" [");
+        for i in 0usize..args.len() {
+            if i >= args.len() { return None; }
+            if i != 0 { put(&mut out,b","); }
+            expression(&mut out,&mut slots,&doc,args[i],c,fuel-1)?;
+        }
+    } else {
+        if equal(&tag,b"==") { put(&mut out,b"same"); }
+        else if equal(&tag,b"&") { put(&mut out,b"both"); }
+        else if equal(&tag,b"|") { put(&mut out,b"either"); }
+        else if equal(&tag,b"slice") { put(&mut out,b"subrange"); }
+        else { return None; }
+        put(&mut out,b" [");
+        for i in 1usize..xs.len() {
+            if i >= xs.len() { return None; }
+            if i != 1 { put(&mut out,b","); }
+            expression(&mut out,&mut slots,&doc,xs[i],c,fuel-1)?;
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn statement(slots: &mut Pool, doc: &[u8], pos: usize, c: bool, index: usize, count: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    let xs = array_offsets(&doc,pos)?;
+    if xs.len() < 2 { return None; }
+    let op = string(&doc,xs[0])?;
+    let mut out = writer();
+    if equal(&op,b"declare") && xs.len() == 3 && c {
+        let key = string(&doc,xs[1])?;
+        let ty = string(&doc,xs[2])?;
+        if !(equal(&ty,b"unit") || equal(&ty,b"bool") || equal(&ty,b"uint64_t") ||
+            equal(&ty,b"sbits")) { return None; }
+        put(&mut out,b".decl ");
+        let index = bind(&mut slots,&key,c)?;
+        number(&mut out,index as u64);
+    } else if equal(&op,b"assign") && xs.len() == 4 {
+        let key = string(&doc,xs[1])?;
+        let mut term = writer();
+        expression(&mut term,&mut slots,&doc,xs[2],c,512)?;
+        if boolean(&doc,xs[3])? {
+            if c { return None; }
+            bind(&mut slots,&key,c)?;
+        }
+        put(&mut out,b".put ");
+        if named(&key,b"_PC",c) { put(&mut out,b".pc"); }
+        else if named(&key,b"__BranchTaken",c) { put(&mut out,b".taken"); }
+        else {
+            put(&mut out,b"(.temp ");
+            number(&mut out,locate(&slots,&key)? as u64);
+            put(&mut out,b")");
+        }
+        put(&mut out,b" (");
+        let body = finish(term)?;
+        put(&mut out,&body);
+        put(&mut out,b")");
+    } else if xs.len() == 2 && (equal(&op,b"return") || equal(&op,b"eval")) {
+        let done = equal(&op,b"return");
+        if !done && std::json::is_value(&doc,xs[1],b"[\"call\",\"return\",[]]") {
+            put(&mut out,b".done (.lit .unit)");
+        } else {
+            if done { put(&mut out,b".done ("); } else { put(&mut out,b".put .discard ("); }
+            expression(&mut out,&mut slots,&doc,xs[1],c,512)?;
+            put(&mut out,b")");
+        }
+    } else {
+        if equal(&op,b"jump") && xs.len() == 2 { put(&mut out,b".jump "); }
+        else if equal(&op,b"test") && xs.len() == 3 {
+            put(&mut out,b".test (");
+            expression(&mut out,&mut slots,&doc,xs[1],c,512)?;
+            put(&mut out,b") ");
+        } else { return None; }
+        let edge = unsigned(&doc,xs[xs.len()-1])?;
+        if edge <= index as u64 || edge >= count as u64 { return None; }
+        number(&mut out,edge-(index as u64)-1);
+    }
+    finish(out)
+}
+
+fn program(out: &mut Writer, doc: &[u8], pos: usize, c: bool, taken: bool)
+    -> Option<()> uses alloc
+{
+    let inputs = array_offsets(&doc,pos)?;
+    if inputs.len() != 2 { return None; }
+    let mut slots = pool();
+    initialize(&mut slots,&doc,inputs[0],c,taken)?;
+    let steps = array_offsets(&doc,inputs[1])?;
+    put(&mut out,b"[");
+    for i in 0usize..steps.len() {
+        if i >= steps.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let row = statement(&mut slots,&doc,steps[i],c,i,steps.len())?;
+        let escaped = std::json_string::encode(&row)?;
+        put(&mut out,&escaped);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn fall(doc: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    program(&mut out,&doc,0,false,false)?;
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+pub fn emit(doc: &[u8], c: bool) -> Option<Vec<u8>> {
+    let pair = array_offsets(&doc,0)?;
+    if pair.len() != 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    program(&mut out,&doc,pair[0],c,true)?;
+    put(&mut out,b",");
+    program(&mut out,&doc,pair[1],c,false)?;
+    put(&mut out,b"]");
+    finish(out)
+}

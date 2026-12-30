@@ -1,0 +1,296 @@
+use std::little_endian::load64;
+use std::macho::table;
+use std::macho::section;
+use std::macho::content;
+use std::little_endian::load32;
+use std::bit_fields::relative;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::words64_le;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn plus(a: u64, b: u64) -> Option<u64> {
+    if a > u64::MAX-b { return None; }
+    Some(a+b)
+}
+
+fn decimal(value: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,value);
+    finish(out)
+}
+
+// A 40-byte record contains the relocation kind, linked PC, expected
+// address and two original and two linked words. Kind 0 is BL, 1 is
+// a relaxed ADRP/ADD and 2 retains the GOT load. No instruction executes.
+pub fn targets(data: &[u8], single: bool) -> Option<Vec<u8>> {
+    if (single && data.len() != 40) || data.len()%40 != 0 { return None; }
+    for i in 0usize..data.len()/40 {
+        let pos = i*40;
+        if pos > data.len() || data.len()-pos < 40 { return None; }
+        let tag = load64(&data,pos);
+        let pc = load64(&data,pos+8);
+        let expected = load64(&data,pos+16);
+        let page = load32(&data,pos+32);
+        if tag == 0 {
+            if page >> 26 != 0x25 { return fail(b"expected BL"); }
+            let target = relative(pc,(page & 0x3ffffff) as u64,26,2);
+            if single { return decimal(target?); }
+            if target != Some(expected) { return fail(b"wrong linked branch target"); }
+        } else {
+            if tag > 2 { return None; }
+            let original = load32(&data,pos+24);
+            let load = load32(&data,pos+28);
+            let offset = load32(&data,pos+36);
+            let reg = original & 31;
+            let pair = (reg << 5) | reg;
+            if reg == 31 || original != (0x90000000 | reg) || load != (0xf9400000 | pair) {
+                return fail(b"expected unrelocated ADRP/LDR");
+            }
+            if (page & 0x9f00001f) != original { return fail(b"changed ADRP destination"); }
+            let opcode = if tag == 2 { 0xf9400000u32 } else { 0x91000000u32 };
+            if (offset & 0xffc003ff) != (opcode | pair) { return fail(b"wrong page register, opcode or shift"); }
+            let imm = (((page >> 5) & 0x7ffff) << 2) | ((page >> 29) & 3);
+            let top = relative(pc & 0xfffffffffffff000,imm as u64,21,12)?;
+            let low = ((offset >> 10) & 4095) as u64;
+            let target = plus(top,if tag == 2 { low << 3 } else { low })?;
+            if single { return decimal(target); }
+            if expected != target {
+                if tag == 1 { return fail(b"wrong linked static address"); }
+                return fail(b"wrong linked GOT address");
+            }
+        }
+    }
+    decimal((data.len()/40) as u64)
+}
+
+
+fn edge(out: &mut Writer, caller: u64, target: u64) -> Option<()> uses alloc {
+    if caller > 65535 || target > 65535 { return None; }
+    let bytes = [(caller & 255) as u8,(caller >> 8) as u8,(target & 255) as u8,(target >> 8) as u8];
+    put(&mut out,&bytes);
+    Some(())
+}
+
+fn emit(out: &mut Writer, tag: u64, pc: u64, target: u64, a: u32, b: u32, c: u32, d: u32)
+    -> Option<()> uses alloc,io
+{
+    if target == 0 || target == u64::MAX { return None; }
+    let fields = [tag,pc,target,(a as u64) | ((b as u64) << 32),(c as u64) | ((d as u64) << 32)];
+    words64_le(&mut out,&fields);
+    if std::byte_writer::length(&out)? >= 1310720 {
+        let batch = take(&mut out)?;
+        let _checked = targets(&batch,false)?;
+    }
+    Some(())
+}
+
+struct Totals {
+    direct: u64,
+    imports: u64,
+    branches: u64,
+    pairs: u64,
+    calls: u64,
+    initial: u64,
+    final_count: u64,
+    init_calls: u64,
+    main_calls: u64,
+    stacks: u64,
+    indirect: u64,
+}
+
+fn increment(count: u64) -> Option<u64> {
+    if count == u64::MAX { return None; }
+    Some(count+1)
+}
+
+fn report(t: &Totals) -> Option<Vec<u8>> uses alloc {
+    if t.direct != 824063 || t.imports != 225 || t.branches != 1426406 ||
+       t.pairs != 36892 || t.initial != 442 || t.final_count != 108 ||
+       t.init_calls != 2 || t.main_calls != 1 || t.indirect != t.stacks || t.stacks != 72 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"static_pairs\":");
+    number(&mut out,t.direct);
+    put(&mut out,b",\"import_pairs\":");
+    number(&mut out,t.imports);
+    put(&mut out,b",\"branches\":");
+    number(&mut out,t.branches);
+    put(&mut out,b",\"register_pairs\":");
+    number(&mut out,t.pairs);
+    put(&mut out,b",\"generated_calls\":");
+    number(&mut out,t.calls);
+    put(&mut out,b",\"stack_import_calls\":");
+    number(&mut out,t.stacks);
+    put(&mut out,b",\"helper_calls\":{\"_model_init\":");
+    number(&mut out,t.init_calls);
+    put(&mut out,b",\"_model_main\":");
+    number(&mut out,t.main_calls);
+    put(&mut out,b"},\"lifetime_pairs\":{\"_model_init\":");
+    number(&mut out,t.initial);
+    put(&mut out,b",\"_model_fini\":");
+    number(&mut out,t.final_count);
+    put(&mut out,b"}}");
+    finish(out)
+}
+
+pub fn inspect(raw: &[u8], link: &[u8], m: &Mapping, trial: usize) -> Option<Observations> {
+    if trial != 0 && trial != 4 && trial != 5 { return None; }
+    let obj = table(&raw,0x100000c,1)?;
+    let image = table(&link,0x100000c,2)?;
+    let s = section(&raw,&obj,1)?;
+    let text = section(&link,&image,1)?;
+    let source = content(&raw,&s)?;
+    let linked = content(&link,&text)?;
+    if s.count == 0 || s.count > raw.len()/8 || s.relocations > raw.len()-8*s.count ||
+       m.starts.len() == 0 || m.starts.len() != m.labels.len() { return None; }
+    let init = locate(&m.names,b"_model_init")?;
+    let fini = locate(&m.names,b"_model_fini")?;
+    let main_id = locate(&m.names,b"_model_main")?;
+    let stack = locate(&m.names,b"___chkstk_darwin")?;
+    let mut totals = Totals { direct:0, imports:0, branches:0, pairs:0, calls:0, initial:0,
+         final_count:0, init_calls:0, main_calls:0, stacks:0, indirect:0 };
+    let mut refs = writer();
+    let mut calls = writer();
+    let mut batch = writer();
+    let mut used: Vec<u8> = vec_new();
+    for _i in 0usize..m.registers.len() {
+        let ok = vec_try_reserve(&mut used,1);
+        if !ok { return None; }
+        vec_push(&mut used,0u8);
+    }
+    let mut changed = false;
+    let mut slot = 0usize;
+    let mut pending = usize::MAX;
+    // Relocations are in descending order. Walk the complete code in
+    // the same order so every word without a relocation is compared.
+    let mut end = s.bytes;
+    for k in 0usize..m.starts.len() {
+        if k >= m.starts.len() { return None; }
+        let j = m.starts.len()-1-k;
+        if j >= m.labels.len() { return None; }
+        let caller = m.labels[j];
+        if caller >= m.symbols.len() { return None; }
+        let from = m.symbols[caller].function;
+        let pc = m.symbols[caller].linked;
+        let start = m.starts[j];
+        if pc < text.address || start >= end || end > s.bytes || end > raw.len() as u64 ||
+           (end-start)%4 != 0 || pc-text.address > link.len() as u64 { return None; }
+        let width = (end-start) as usize;
+        let offset = (pc-text.address) as usize;
+        if offset > link.len() || linked.start > link.len()-offset { return None; }
+        let base = linked.start+offset;
+        if width > link.len()-base || width as u64 > u64::MAX-pc { return None; }
+        let mut delta = width;
+        while delta > 0 decreases delta {
+            if delta < 4 { return None; }
+            delta -= 4;
+            if start as usize > raw.len() || delta > raw.len()-start as usize { return None; }
+            let rel = start as usize+delta;
+            if rel > raw.len() || source.start > raw.len()-rel || delta > link.len()-base { return None; }
+            let a = source.start+rel;
+            let b = base+delta;
+            if a > raw.len() || raw.len()-a < 4 || b > link.len() || link.len()-b < 4 { return None; }
+            let original = load32(&raw,a);
+            let actual = load32(&link,b);
+            if (actual & 0xfe000000) == 0xd6000000 && actual != 0xd65f03c0 {
+                totals.indirect = increment(totals.indirect)?;
+            }
+            if slot > s.count || slot > raw.len()/8 || s.relocations > raw.len()-8*slot { return None; }
+            let r = s.relocations+slot*8;
+            if slot == s.count || load32(&raw,r) as usize != rel {
+                if pending != usize::MAX || original != actual { return None; }
+                continue;
+            }
+            if r > raw.len() || raw.len()-r < 8 { return None; }
+            let info = load32(&raw,r+4);
+            let tag = info >> 24;
+            let id = (info & 0xffffff) as usize;
+            if id >= m.symbols.len() || slot == usize::MAX { return None; }
+            slot += 1;
+            if pending != usize::MAX {
+                if tag != 0x5d || pending != id { return None; }
+                pending = usize::MAX;
+            } else if tag == 0x5d { return None; }
+            let seg = m.symbols[id].section;
+            let kind = m.symbols[id].kind;
+            let size = m.symbols[id].value;
+            let reg = m.symbols[id].register;
+            let to = m.symbols[id].function;
+            if delta as u64 > u64::MAX-pc { return None; }
+            let site = pc+delta as u64;
+            if tag == 0x2d {
+                if original != 0x94000000 || (seg != 1 && (kind != 1 || seg != 0 || size != 0)) {
+                    return None;
+                }
+                let addr = m.symbols[id].linked;
+                let target = if seg == 1 || addr != 0 { addr } else { m.symbols[id].stub };
+                let mut branch = actual;
+                if trial == 4 && !changed { branch = branch ^ 1; changed = true; }
+                emit(&mut batch,0,site,target,original,0,branch,0)?;
+                totals.branches = increment(totals.branches)?;
+                if to < 65536 {
+                    if from < 65536 {
+                        edge(&mut calls,from,to)?;
+                        totals.calls = increment(totals.calls)?;
+                    } else if caller == init {
+                        totals.init_calls = increment(totals.init_calls)?;
+                    } else if caller == main_id {
+                        totals.main_calls = increment(totals.main_calls)?;
+                    } else { return None; }
+                }
+            } else if tag == 0x6c {
+                pending = id;
+            } else if tag == 0x5d {
+                if b > usize::MAX-8 || kind != 1 || seg != 0 || raw.len()-a < 8 || link.len()-b < 8 ||
+                   delta > width || width-delta < 8 { return None; }
+                let load = load32(&raw,a+4);
+                let mut low = load32(&link,b+4);
+                if trial == 5 && !changed && reg < 65536 { low = low ^ 1024; changed = true; }
+                if size > 0 {
+                    emit(&mut batch,1,site,m.symbols[id].linked,original,load,actual,low)?;
+                    totals.direct = increment(totals.direct)?;
+                } else {
+                    emit(&mut batch,2,site,m.symbols[id].got,original,load,actual,low)?;
+                    totals.imports = increment(totals.imports)?;
+                    if id == stack {
+                        if (original & 31) != 16 || width-delta < 12 || link.len()-b < 12 ||
+                            load32(&link,b+8) != 0xd63f0200 { return None; }
+                        totals.stacks = increment(totals.stacks)?;
+                    }
+                }
+                if reg < 65536 {
+                    if reg as usize >= used.len() { return None; }
+                    used[reg as usize] = 1;
+                    totals.pairs = increment(totals.pairs)?;
+                    if from < 65536 { edge(&mut refs,from,reg)?; }
+                    else if caller == init { totals.initial = increment(totals.initial)?; }
+                    else if caller == fini { totals.final_count = increment(totals.final_count)?; }
+                    else { return None; }
+                }
+            } else if (tag != 0x3d && tag != 0x4c) || (seg != 2 && seg != 3 && seg != 6) ||
+                    reg < 65536 || to < 65536 { return None; }
+        }
+        if pending != usize::MAX { return None; }
+        end = start;
+    }
+    if slot != s.count || end != 0 { return None; }
+    let last = finish(batch)?;
+    let _checked = targets(&last,false)?;
+    for i in 0usize..used.len() {
+        if i >= used.len() || used[i] == 0 { return None; }
+    }
+    Some(Observations { reads:finish(refs)?, calls:finish(calls)?, metrics:report(&totals)?,
+                        words:s.count, bytes:s.bytes })
+}

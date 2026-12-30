@@ -1,0 +1,394 @@
+// One stream for two independent engines. The outer header contains the
+// engine number and optional mappings for Unicorn. The inner request uses
+// vector_sail.c's register order and its one MiB limit per memory block.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::words64_le;
+use std::little_endian::load64;
+use std::binary_io::read_exact;
+
+const BASE: u64 = 0x100174000;
+const STACK: u64 = 0x30ffff000;
+const RESULT: u64 = 0x330000fa0;
+const CAPTURE: u64 = 0x320000000;
+const HEADER: u64 = 0x320002000;
+const POISON: [u8;96] = [0xa5u8;96];
+
+fn span(out: &mut Writer, start: u64, size: u64) uses alloc {
+    let pair = [start,size];
+    words64_le(&mut out,&pair);
+}
+
+fn layout(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut table = writer();
+    span(&mut table,STACK,4096);
+    span(&mut table,RESULT,96);
+    span(&mut table,CAPTURE,8);
+    span(&mut table,HEADER,192);
+    span(&mut table,BASE,code.len() as u64);
+    for j in 0usize..8usize {
+        let p = state::origin(j)?;
+        let width = state::stride(j);
+        if p > 0x210000000 || width > 8 { return None; }
+        let extent = width*1000000;
+        for k in 0u64..8u64 {
+            let at = k*1048576;
+            if at < extent {
+                let n = if extent-at > 1048576 { 1048576u64 } else { extent-at };
+                span(&mut table,p+at,n);
+            }
+        }
+    }
+    finish(table)
+}
+
+fn mappings(out: &mut Writer, single: bool) -> Option<()> uses alloc {
+    // Unicorn protection bits are read=1, write=2, execute=4.
+    if single {
+        let code = [BASE,0x50000,5,BASE+0x50000,0x10000,1,BASE+0x60000,4096,3,
+                    BASE+0x61000,0x23000,1,0x410000000,4096,4];
+        words64_le(&mut out,&code);
+    } else {
+        let code = [BASE,0x84000,5];
+        words64_le(&mut out,&code);
+    }
+    let maps = [STACK,4096,3,RESULT+96-4096,4096,3,
+                HEADER,4096,1,CAPTURE,4096,1];
+    words64_le(&mut out,&maps);
+    for j in 0usize..8usize {
+        let origin = state::origin(j)?;
+        if origin > 0x210000000 { return None; }
+        let start = origin-origin%4096;
+        let top = 0x202000000u64+0x1000000*(j as u64);
+        if start >= top { return None; }
+        let row = [start,top-start,1];
+        words64_le(&mut out,&row);
+    }
+    Some(())
+}
+
+fn descriptors(out: &mut Writer) -> Option<()> uses alloc {
+    let addr = [HEADER];
+    words64_le(&mut out,&addr);
+    for j in 0usize..8usize {
+        let p = state::origin(j)?;
+        let desc = [1000000u64,p,1000000];
+        words64_le(&mut out,&desc);
+    }
+    Some(())
+}
+
+fn payload(out: &mut Writer, code: &[u8], data: &[u8], single: bool) -> Option<()> uses alloc {
+    if data.len() != 50001632 { return None; }
+    if single {
+        let zeros = [0u8;4096];
+        put(&mut out,&zeros);
+    } else {
+        let stack = [0x5au8;4096];
+        put(&mut out,&stack);
+    }
+    put(&mut out,&POISON);
+    descriptors(&mut out)?;
+    put(&mut out,&code);
+    put(&mut out,&data[0..50000000]);
+    Some(())
+}
+
+fn caller(i: usize, bank: &[u8], stack: &[u8], stop: u64, code: &[u8], data: &[u8], spans: &[u8])
+    -> Option<()> uses io,alloc
+{
+    if spans.len() != 880 || bank.len() != 784 || i > 16 { return None; }
+    let mut msg = writer();
+    let writes = if i == 0 { 55u64 } else { 1u64 };
+    let reads = if i == 16 { 55u64 } else { 5u64 };
+    span(&mut msg,0,if i == 0 { 13 } else { 0 });
+    if i == 0 { mappings(&mut msg,false)?; }
+    let header = [load64(&bank,0),stop,1024,writes,reads];
+    words64_le(&mut msg,&header);
+    put(&mut msg,&bank[8..784]);
+    put(&mut msg,&spans[0..16*(writes as usize)]);
+    put(&mut msg,&spans[0..16*(reads as usize)]);
+    if i == 0 { payload(&mut msg,&code,&data,false)?; }
+    else {
+        if stack.len() != 4096 { return None; }
+        put(&mut msg,&stack);
+    }
+    let bytes = finish(msg)?;
+    std::binary_io::write_frame(&bytes)
+}
+
+fn returned(n: u64) -> Option<Vec<u8>> uses io,alloc {
+    if n == 0 || n > 65535 { return None; }
+    let mut msg = writer();
+    let header = [1u64,0,0x1001b89d0,0x100184aac,10000+300*n,0,2,STACK,4096,RESULT,96];
+    words64_le(&mut msg,&header);
+    let bytes = finish(msg)?;
+    std::binary_io::write_frame(&bytes)?;
+    read_exact(4976)
+}
+
+fn compare(a: &[u8], b: &[u8], spans: &[u8]) -> Option<()> uses io,alloc {
+    if a.len() < 784 || b.len() < 784 || spans.len()%16 != 0 || spans.len() > 880 { return None; }
+    state::registers(&a[0..784],&b[0..784])?;
+    let mut pos = 784usize;
+    for i in 0usize..spans.len()/16 {
+        if i >= 55 || 16*i+16 > spans.len() { return None; }
+        let size = load64(&spans,16*i+8);
+        if size > 1048576 || pos > 51000000 { return None; }
+        let end = pos+(size as usize);
+        if end > a.len() || end > b.len() { return None; }
+        state::object(i,&a[pos..end],&b[pos..end])?;
+        pos = end;
+    }
+    if pos != a.len() || pos != b.len() {
+        eprint_bytes(b"missing retail object\n");
+        return None;
+    }
+    Some(())
+}
+
+fn preserved(sail: &[u8], code: &[u8], data: &[u8], done: bool) -> Option<bool> uses alloc {
+    if code.len() > 0x84000 || data.len() != 50001632 || sail.len() < 5192+code.len() { return None; }
+    let mut table = writer();
+    descriptors(&mut table)?;
+    let desc = finish(table)?;
+    let n = sail.len();
+    Some(std::bytes::equal(&sail[4992..5192],&desc) &&
+         std::bytes::equal(&sail[5192..5192+code.len()],&code) &&
+         (!done || std::bytes::equal(&sail[5192+code.len()..n],&data[0..50000000])))
+}
+
+fn line(out: &mut Writer, steps: u64, stop: u64, bank: &[u8], stack: &[u8], prefix: &[u8])
+    -> Option<()> uses alloc
+{
+    let a = std::sha256::hex(&stack);
+    let b = state::digest(&bank)?;
+    let c = std::sha256::hex(&prefix);
+    put(&mut out,b"{\"steps\":");
+    std::byte_writer::number(&mut out,steps);
+    put(&mut out,b",\"pc\":\"0x");
+    std::byte_writer::hexadecimal(&mut out,stop,1);
+    put(&mut out,b"\",\"stack_sha256\":\"");
+    put(&mut out,&a);
+    put(&mut out,b"\",\"registers_sha256\":\"");
+    put(&mut out,&b);
+    put(&mut out,b"\",\"ledger_sha256\":\"");
+    put(&mut out,&c);
+    put(&mut out,b"\"}");
+    Some(())
+}
+
+fn summary(code: &[u8], version: &[u8], steps: u64, rows: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if version.len() == 0 || version.len() > 128 { return None; }
+    for i in 0usize..version.len() {
+        if i >= version.len() { return None; }
+        let b = version[i];
+        if b < 32 || b > 126 || b == 34 || b == 92 { return None; }
+    }
+    let mut out = writer();
+    let digest = std::sha256::hex(&code);
+    put(&mut out,b"{\"image_sha256\":\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"slide\":\"0x174000\",\"seed\":\"0x123456789abcdef\",\"batch_engine\":\"Unicorn ");
+    put(&mut out,&version);
+    put(&mut out,b"\",\"rows\":1000000,\"batch_calls\":16,\"caller_steps\":");
+    std::byte_writer::number(&mut out,steps);
+    put(&mut out,b",\"boundaries\":[");
+    put(&mut out,&rows);
+    put(&mut out,b"],\"column_bytes\":50000000,\"totals\":[199782,83800600,79651843,4148757,800218,1599865,10690050]}");
+    finish(out)
+}
+
+fn opening() -> Option<Vec<u8>> uses alloc {
+    let mut bank = [0u64;98];
+    bank[0] = BASE+0x3628;
+    bank[1] = CAPTURE;
+    bank[9] = RESULT;
+    bank[19] = 0x12345678;
+    bank[31] = 0x340000000;
+    bank[32] = 0x30ffff5b0;
+    let mut out = writer();
+    words64_le(&mut out,&bank);
+    finish(out)
+}
+
+pub fn reached(reply: &[u8], stop: u64) -> Option<()> {
+    if reply.len() < 8 { return None; }
+    if load64(&reply,0) == stop { return Some(()); }
+    let mut msg = writer();
+    put(&mut msg,b"missed caller boundary 0x");
+    std::byte_writer::hexadecimal(&mut msg,stop,0);
+    put(&mut msg,b"\n");
+    let text = finish(msg)?;
+    eprint_bytes(&text);
+    None
+}
+
+fn linked(reply: &[u8], stack: &[u8], n: u64, next: &[u8]) -> Option<()> uses io,alloc {
+    if reply.len() != 4976 || stack.len() != 4096 { return None; }
+    reached(&reply,0x100184aac)?;
+    if load64(&reply,256) != 0x30ffff440 ||
+       load64(&reply,152) != 0x12345678 || load64(&reply,8) != n || load64(&reply,16) != 0 {
+        eprint_bytes(b"wrong linked return\n");
+        return None;
+    }
+    if !std::bytes::equal(&reply[1872..2032],&stack[1088..1248]) ||
+       !std::bytes::equal(&reply[2032..2128],&next) ||
+       !std::bytes::equal(&reply[2128..4880],&stack[1344..4096]) ||
+       !std::bytes::equal(&reply[4880..4976],&POISON) {
+        eprint_bytes(b"wrong ledger or changed caller frame\n");
+        return None;
+    }
+    Some(())
+}
+
+pub fn audit(code: &[u8], data: &[u8], version: &[u8], single: bool) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len() > 0x84000 { return None; }
+    let fixture = std::sha256::hex(&data);
+    if data.len() != 50001632 || !std::bytes::equal(&fixture,
+           b"868250aedd3a87373d120e31be464a1060defc8c4b06b697f7dc3c881212483d") {
+        eprint_bytes(b"different retail fixture\n");
+        return None;
+    }
+    let spans = layout(&code)?;
+    if spans.len() != 880 { return None; }
+    let mut bank = opening()?;
+    if single {
+        if bank.len() != 784 { return None; }
+        let mut cases_out = writer();
+        for trial in 0usize..3usize {
+            run(trial,&code,&data,&bank,&spans,&mut cases_out)?;
+        }
+        let cases = finish(cases_out)?;
+        let report = runs::report(&code,&data,&version,&cases)?;
+        print_bytes(b"0\n");
+        return Some(report);
+    }
+    let mut stack: Vec<u8> = vec_new();
+    let mut rows = writer();
+    let mut total = 0u64;
+    for i in 0usize..17usize {
+        if i > 16 || bank.len() != 784 { return None; }
+        let done = i == 16;
+        let stop = if done { 0x340000000u64 } else { 0x1001b89d0u64 };
+        caller(i,&bank,&stack,stop,&code,&data,&spans)?;
+        let size = 5192+code.len()+if done { 50000000usize } else { 0usize };
+        let a = match read_exact(size) {
+            Some(data) => data,
+            None => {
+                let mut msg = writer();
+                put(&mut msg,b"Sail stopped at entry 0x");
+                std::byte_writer::hexadecimal(&mut msg,load64(&bank,0),1);
+                put(&mut msg,b"\n");
+                let text = finish(msg)?;
+                eprint_bytes(&text);
+                return None;
+            }
+        };
+        if a.len() != size || a.len() < 5192 { return None; }
+        let steps = load64(&a,8);
+        if load64(&a,0) != 0x5341494c || steps > 1024 {
+            eprint_bytes(b"invalid Sail response\n");
+            return None;
+        }
+        if steps == 0 || steps >= 1024 || load64(&a,16) != stop || load64(&a,168) != 0x12345678 {
+            eprint_bytes(b"wrong retail continuation\n");
+            return None;
+        }
+        let b = read_exact(size-16)?;
+        reached(&b,stop)?;
+        let count = if done { 880usize } else { 80usize };
+        if count > spans.len() { return None; }
+        compare(&a[16..size],&b,&spans[0..count])?;
+        if !preserved(&a,&code,&data,done)? {
+            eprint_bytes(b"changed input or code\n");
+            return None;
+        }
+        if i != 0 { put(&mut rows,b","); }
+        let at = 50000000+96*i;
+        if at+96 > data.len() || total > 16384 { return None; }
+        line(&mut rows,steps,stop,&a[16..800],&a[800..4896],&data[at..at+96])?;
+        total += steps;
+        if done {
+            let want = state::publication(&data[at..at+96])?;
+            if load64(&a,272) != 0x30ffff5b0 || !std::bytes::equal(&a[4896..4992],&want) {
+                eprint_bytes(b"wrong retail publication\n");
+                return None;
+            }
+        } else {
+            if i >= 16 || at+192 > data.len() { return None; }
+            let lo = 65535*(i as u64);
+            let hi = if i == 15 { 1000000u64 } else { lo+65535 };
+            if lo >= hi { return None; }
+            state::incoming(&a[16..800],&a[800..4896],lo,hi,&data[at..at+96])?;
+            if !std::bytes::equal(&a[4896..4992],&POISON) {
+                eprint_bytes(b"early result publication\n");
+                return None;
+            }
+            let reply = returned(hi-lo)?;
+            linked(&reply,&a[800..4896],hi-lo,&data[at+96..at+192])?;
+            if reply.len() != 4976 { return None; }
+            bank = std::bytes::copy(&reply[0..784])?;
+            stack = std::bytes::copy(&reply[784..4880])?;
+        }
+    }
+    let body = finish(rows)?;
+    let report = summary(&code,&version,total,&body)?;
+    print_bytes(b"0\n");
+    Some(report)
+}
+
+// The three uninterrupted Unicorn runs use a read-only header, an
+// executable thunk and a single writable image page for the counter.
+fn run(trial: usize, code: &[u8], data: &[u8], bank: &[u8], spans: &[u8], cases: &mut Writer)
+    -> Option<()> uses alloc,io
+{
+    if trial >= 3 || bank.len() != 784 || spans.len() != 880 { return None; }
+    let reject = trial != 0;
+    let target = if trial == 0 { 0x340000000u64 } else if trial == 1 { 0x410000000u64 }
+                 else { BASE+0x445c0 };
+    let initial = if trial == 2 { u64::MAX } else { 0u64 };
+    let mut msg = writer();
+    let writes = if reject { 58u64 } else { 57u64 };
+    span(&mut msg,2,17);
+    mappings(&mut msg,true)?;
+    let header = [load64(&bank,0),target,180000000,writes,3];
+    words64_le(&mut msg,&header);
+    put(&mut msg,&bank[8..784]);
+    put(&mut msg,&spans);
+    span(&mut msg,BASE+0x60cd0,8);
+    span(&mut msg,BASE+0x60c00,8);
+    if reject {
+        let first = state::origin(0)?;
+        span(&mut msg,first,1);
+    }
+    span(&mut msg,BASE+0x60cd0,8);
+    span(&mut msg,RESULT,96);
+    span(&mut msg,STACK+1248,121);
+    // Sample the incoming ledger and each descriptor at the batch entry.
+    // Mode 0 is a fixed address, 1 a bank word, 2 a pointer in memory.
+    let hook = [BASE+0x449d0,16,9,0,STACK+1248,96];
+    words64_le(&mut msg,&hook);
+    for j in 0u64..7u64 {
+        let row = [1u64,2+j,16];
+        words64_le(&mut msg,&row);
+    }
+    let last = [2u64,STACK+1088,16];
+    words64_le(&mut msg,&last);
+    payload(&mut msg,&code,&data,true)?;
+    span(&mut msg,initial,0x410000000);
+    if reject { put(&mut msg,b"\xff"); }
+    let bytes = finish(msg)?;
+    std::binary_io::write_frame(&bytes)?;
+    let count = std::binary_io::read_le(8)?;
+    if count > 16 {
+        eprint_bytes(b"different incoming ledger\n");
+        return None;
+    }
+    let observations = read_exact(1008*(count as usize)+1009)?;
+    let row = runs::check(&observations,&data,trial,target,initial)?;
+    put(&mut cases,&row);
+    Some(())
+}

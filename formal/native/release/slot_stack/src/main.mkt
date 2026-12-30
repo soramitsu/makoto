@@ -1,0 +1,511 @@
+mod tags;
+mod scalar;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_order::sorted_ascii;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_members::overlay;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::sha256::hex;
+
+fn read(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&file,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn json(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&file)?;
+    std::json_text::compact(&data)
+}
+
+fn text(d: &[u8], r: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&d,field(&d,r,&key))
+}
+
+fn num(d: &[u8], r: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,r,&key))
+}
+
+fn compare(d: &[u8], r: usize, key: &[u8], actual: &[u8]) -> Option<()> uses alloc {
+    let claimed = text(&d,r,&key)?;
+    if !equal(&claimed,&actual) { return None; }
+    Some(())
+}
+
+fn attr(fields: &mut Vec<u8>, key: &[u8], n: u64) -> Option<()> uses alloc {
+    let value = digits(n)?;
+    add(&mut fields,&key,&value,false)
+}
+
+fn file_hash(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&file)?;
+    let digest = hex(&data);
+    copy(&digest)
+}
+
+// Read parameter types in declaration order. Unknown parameter layouts
+// stop register placement, just as in the independent Core interpreter.
+fn parameter(out: &mut Writer, d: &[u8], types: &[usize], locals: &[usize], param: usize) -> Option<bool> uses alloc {
+    let mode = field(&d,param,b"mode");
+    if std::json::is_value(&d,mode,b"\"Ghost\"") {
+        put(&mut out,b"[\"Ghost\"]");
+        return Some(true);
+    }
+    let index = num(&d,param,b"local")?;
+    if index >= locals.len() as u64 { return None; }
+    let id = index as usize;
+    if id >= locals.len() { return None; }
+    let ty = field(&d,locals[id],b"ty");
+    if ty >= d.len() { return None; }
+    if field(&d,ty,b"Slice") < d.len() {
+        put(&mut out,b"[\"Slice\",0]");
+        return Some(true);
+    }
+    let layout = match std::core_abi::layout64(&d,&types,ty) {
+        Some(value) => value,
+        None => { put(&mut out,b"[\"Unknown\"]"); return Some(false); },
+    };
+    put(&mut out,b"[");
+    put_json(&mut out,&d,mode);
+    put(&mut out,b",");
+    number(&mut out,layout[0]);
+    put(&mut out,b"]");
+    Some(true)
+}
+
+fn routine(out: &mut Writer, d: &[u8], types: &[usize], site: usize, pc: u64) -> Option<()> uses alloc {
+    let ret = std::core_abi::layout64(&d,&types,field(&d,site,b"ret"))?;
+    let params = array_offsets(&d,field(&d,site,b"params"))?;
+    let locals = array_offsets(&d,field(&d,site,b"locals"))?;
+    put(&mut out,b"[");
+    number(&mut out,pc);
+    put(&mut out,b",");
+    number(&mut out,ret[0]);
+    put(&mut out,b",[");
+    for i in 0usize..params.len() {
+        if i >= params.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let known = parameter(&mut out,&d,&types,&locals,params[i])?;
+        if !known { break; }
+    }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+fn inspect(with_core: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let image = file_hash(b"image")?;
+    if !with_core {
+        let direct = json(b"direct/link-slot-memory.json")?;
+        compare(&direct,0,b"image_sha256",&image)?;
+        return Some(direct);
+    }
+    let args = json(b"arguments/link-slot-arguments.json")?;
+    let core = file_hash(b"core")?;
+    compare(&args,0,b"image_sha256",&image)?;
+    compare(&args,0,b"core_sha256",&core)?;
+    Some(args)
+}
+
+fn formatter(d: &[u8]) -> Option<u64> uses alloc,fs {
+    let symbols = json(b"symbols")?;
+    let pc = unsigned(&symbols,item(&symbols,item(&symbols,0,0),0))?;
+    let functions = array_offsets(&d,field(&d,0,b"functions"))?;
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        if unsigned(&d,item(&d,functions[i],0))? == pc { return Some(pc); }
+    }
+    None
+}
+
+fn describe(names: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"core")?;
+    let types = array_offsets(&d,field(&d,0,b"types"))?;
+    let routines = array_offsets(&d,field(&d,0,b"fns"))?;
+    let ranges = json(b"ranges")?;
+    let entries = array_offsets(&ranges,0)?;
+    let layout = json(b"layout")?;
+    let private = formatter(&layout)?;
+    let mut out = writer();
+    if !names {
+        put(&mut out,b"{\"formatter\":");
+        number(&mut out,private);
+        put(&mut out,b",\"routines\":");
+    }
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let index = unsigned(&ranges,item(&ranges,entries[i],0))?;
+        let pc = unsigned(&ranges,item(&ranges,entries[i],1))?;
+        if index >= routines.len() as u64 || pc == private { return None; }
+        let id = index as usize;
+        if id >= routines.len() { return None; }
+        let site = routines[id];
+        if i != 0 { put(&mut out,b","); }
+        if names {
+            let label = field(&d,site,b"name");
+            let owner = text(&d,label,b"module")?;
+            let method = text(&d,label,b"name")?;
+            let prefix = concat(&owner,b"::")?;
+            let full = concat(&prefix,&method)?;
+            let quoted = std::json_string::encode(&full)?;
+            put(&mut out,b"[");
+            number(&mut out,pc);
+            put(&mut out,b",");
+            put(&mut out,&quoted);
+            put(&mut out,b"]");
+        } else { routine(&mut out,&d,&types,site,pc)?; }
+    }
+    put(&mut out,b"]");
+    if !names { put(&mut out,b"}"); }
+    finish(out)
+}
+
+fn extend_layout(changes: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"layout")?;
+    let patch = object(&changes)?;
+    let updated = overlay(&d,&patch)?;
+    sorted_ascii(&updated)
+}
+
+fn extended() -> Option<Vec<u8>> uses alloc,fs {
+    let names = describe(true)?;
+    let sizes = json(b"sizes")?;
+    let mut changes: Vec<u8> = vec_new();
+    add(&mut changes,b"names",&names,false)?;
+    add(&mut changes,b"sizes",&sizes,false)?;
+    extend_layout(&changes)
+}
+
+fn aliases() -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"arguments/link-slot-arguments.json")?;
+    let image = file_hash(b"image")?;
+    compare(&d,0,b"image_sha256",&image)?;
+    let routines = array_offsets(&d,field(&d,0,b"routines"))?;
+    let mut words: Vec<u64> = vec_new();
+    for i in 0usize..routines.len() {
+        if i >= routines.len() { return None; }
+        let stores = array_offsets(&d,field(&d,routines[i],b"writes"))?;
+        for j in 0usize..stores.len() {
+            if j >= stores.len() { return None; }
+            let pc = num(&d,stores[j],b"pc")?;
+            let room = vec_try_reserve(&mut words,1);
+            if !room { return None; }
+            vec_push(&mut words,pc);
+        }
+    }
+    let n = std::u64_set::normalize(&mut words);
+    if n > words.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for k in 0usize..n {
+        if k >= words.len() { return None; }
+        if k != 0 { put(&mut out,b","); }
+        number(&mut out,words[k]);
+    }
+    put(&mut out,b"]");
+    let previous = finish(out)?;
+    let mut changes: Vec<u8> = vec_new();
+    add(&mut changes,b"already",&previous,false)?;
+    extend_layout(&changes)
+}
+
+// A source put into the receipt must match the exact bytes supplied
+// to the Lean compiler for the chosen mode.
+fn compiled(module_name: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let stem = concat(b"out/",&module_name)?;
+    let path = concat(&stem,b".lean")?;
+    let actual = read(&path)?;
+    if !equal(&actual,&source) { return None; }
+    let hash = hex(&source);
+    copy(&hash)
+}
+
+fn model(name: &[u8], path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let source = read(&path)?;
+    compiled(&name,&source)
+}
+
+fn compiled_proposal(name: &[u8], d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let source = string(&d,pos)?;
+    compiled(&name,&source)
+}
+
+fn batches(d: &[u8], index: usize, prefix: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let groups = array_offsets(&d,item(&d,0,index))?;
+    if groups.len() == 0 { return None; }
+    let mut modules: Vec<u8> = vec_new();
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let digits = digits(i as u64)?;
+        let name = concat(&prefix,&digits)?;
+        let hash = compiled_proposal(&name,&d,groups[i])?;
+        add(&mut modules,&name,&hash,true)?;
+    }
+    object(&modules)
+}
+
+fn identity(fields: &mut Vec<u8>, has_core: bool) -> Option<()> uses alloc,fs {
+    let image = file_hash(b"image")?;
+    add(&mut fields,b"image_sha256",&image,true)?;
+    if has_core {
+        let core = file_hash(b"core")?;
+        add(&mut fields,b"core_sha256",&core,true)?;
+    }
+    Some(())
+}
+
+fn publish(buffer: Writer, d: &[u8], pos: usize, fields: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = buffer;
+    let record = encoded(&d,pos)?;
+    let patch = object(&fields)?;
+    let whole = overlay(&record,&patch)?;
+    let pretty = std::json_text::indented(&whole,2)?;
+    put(&mut out,b"\n");
+    put(&mut out,&pretty);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn direct_result() -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"packet")?;
+    let base = model(b"LinkSlotMemory",b"release/link_slot_memory.lean.inc")?;
+    let proofs = batches(&d,0,b"LinkSlotWords")?;
+    let whole = compiled_proposal(b"AllLinkedStackWords",&d,item(&d,0,1))?;
+    let controls = model(b"LinkSlotMutationChecks",b"release/link_marks/LinkSlotMutationChecks.lean.inc")?;
+    let mut fields: Vec<u8> = vec_new();
+    identity(&mut fields,false)?;
+    add(&mut fields,b"model_sha256",&base,true)?;
+    add(&mut fields,b"proof_modules",&proofs,false)?;
+    add(&mut fields,b"package_proof_sha256",&whole,true)?;
+    add(&mut fields,b"mutation_proof_sha256",&controls,true)?;
+    attr(&mut fields,b"rejected_mutations",3)?;
+    let rows = item(&d,0,2);
+    let mut out = writer();
+    number(&mut out,num(&d,rows,b"entries")?);
+    put(&mut out,b" ");
+    number(&mut out,num(&d,rows,b"instructions")?);
+    put(&mut out,b" ");
+    let counts = encoded(&d,field(&d,rows,b"store_kinds"))?;
+    let diagnostic = std::json_display::diagnostic(&counts)?;
+    put(&mut out,&diagnostic);
+    publish(out,&d,rows,&fields)
+}
+
+fn argument_result() -> Option<Vec<u8>> uses alloc,fs {
+    let checked = inspect(false)?;
+    let d = json(b"packet")?;
+    let base = model(b"SlotArguments",b"release/link_slot_memory_arguments.lean.inc")?;
+    let env = compiled_proposal(b"SlotArgumentEnv",&d,item(&d,0,0))?;
+    let proofs = batches(&d,1,b"SlotArgumentRoutines")?;
+    let memory = model(b"StoreEffects",b"release/store_effects.lean.inc")?;
+    let stores = model(b"SlotArgumentStore",b"release/slot_argument_store.lean.inc")?;
+    let actual = compiled_proposal(b"ArgumentPhysicalStores",&d,item(&d,0,3))?;
+    let controls = compiled_proposal(b"ConditionalCompareOrigins",&d,item(&d,0,5))?;
+    let mut physical: Vec<u8> = vec_new();
+    add(&mut physical,b"byte_model_sha256",&memory,true)?;
+    add(&mut physical,b"store_model_sha256",&stores,true)?;
+    add(&mut physical,b"proof_sha256",&actual,true)?;
+    let store_report = object(&physical)?;
+    let mut changes: Vec<u8> = vec_new();
+    add(&mut changes,b"source_sha256",&controls,true)?;
+    let updated = object(&changes)?;
+    let flags = encoded(&d,item(&d,0,4))?;
+    let checks = overlay(&flags,&updated)?;
+    let mut fields: Vec<u8> = vec_new();
+    identity(&mut fields,true)?;
+    add(&mut fields,b"model_sha256",&base,true)?;
+    add(&mut fields,b"proof_modules",&proofs,false)?;
+    add(&mut fields,b"conditional_compares",&checks,false)?;
+    add(&mut fields,b"physical_stores",&store_report,false)?;
+    let rows = item(&d,0,2);
+    let mut out = writer();
+    number(&mut out,num(&d,rows,b"indirect_stores")?);
+    put(&mut out,b" ");
+    number(&mut out,num(&d,rows,b"private_stack")?);
+    put(&mut out,b" ");
+    number(&mut out,num(&d,rows,b"incoming_loan")?);
+    put(&mut out,b" ");
+    number(&mut out,count(&d,field(&d,rows,b"routines"))? as u64);
+    publish(out,&d,rows,&fields)
+}
+
+fn call_result() -> Option<Vec<u8>> uses alloc,fs {
+    let checked = inspect(true)?;
+    let d = json(b"packet")?;
+    let base = model(b"SlotCallLoans",b"release/link_slot_memory_calls.lean.inc")?;
+    let table = compiled_proposal(b"SlotCallTypes",&d,item(&d,0,0))?;
+    let proofs = batches(&d,1,b"SavedSlotCalls")?;
+    let mut fields: Vec<u8> = vec_new();
+    identity(&mut fields,true)?;
+    add(&mut fields,b"model_sha256",&base,true)?;
+    add(&mut fields,b"abi_table_sha256",&table,true)?;
+    add(&mut fields,b"proof_modules",&proofs,false)?;
+    let rows = item(&d,0,2);
+    let mut out = writer();
+    number(&mut out,num(&d,rows,b"checked_arguments")?);
+    put(&mut out,b" ");
+    number(&mut out,num(&d,rows,b"call_sites")?);
+    put(&mut out,b" ");
+    number(&mut out,num(&d,rows,b"local_stack")?);
+    put(&mut out,b" ");
+    number(&mut out,count(&d,field(&d,rows,b"unverified_fixed_arguments"))? as u64);
+    publish(out,&d,rows,&fields)
+}
+
+fn joint_result() -> Option<Vec<u8>> uses alloc,fs {
+    // Recompute every imported module's source hash, then bind this
+    // second theorem to the exact call-by-call receipt.
+    let expected = call_result()?;
+    let start = std::bytes::find(&expected,b"\n",0);
+    let raw = read(b"out/link-slot-call-loans.json")?;
+    if start >= expected.len() || !equal(&raw,&expected[start+1..expected.len()]) { return None; }
+    let calls = std::json_text::compact(&raw)?;
+    if count(&calls,field(&calls,0,b"unverified_fixed_arguments"))? != 0 { return None; }
+    let hash = hex(&raw);
+    let d = json(b"joint")?;
+    let base = model(b"joint/SlotCallJoint",b"release/slot_call_joint.lean.inc")?;
+    let whole = compiled_proposal(b"joint/AllCallLoans",&d,item(&d,0,1))?;
+    let mut fields: Vec<u8> = vec_new();
+    identity(&mut fields,true)?;
+    add(&mut fields,b"source_receipt_sha256",&hash,true)?;
+    add(&mut fields,b"model_sha256",&base,true)?;
+    add(&mut fields,b"proof_sha256",&whole,true)?;
+    attr(&mut fields,b"call_sites",num(&calls,0,b"call_sites")?)?;
+    attr(&mut fields,b"arguments",num(&calls,0,b"checked_arguments")?)?;
+    let mut out = writer();
+    publish(out,&d,item(&d,0,0),&fields)
+}
+
+fn alias_result() -> Option<Vec<u8>> uses alloc,fs {
+    let seen = aliases()?;
+    let submitted = read(b"named")?;
+    if !equal(&seen,&submitted) { return None; }
+    let d = json(b"packet")?;
+    let base = model(b"SlotStackAliases",b"release/link_slot_memory_aliases.lean.inc")?;
+    let whole = compiled_proposal(b"LinkedStackAliases",&d,item(&d,0,1))?;
+    let mut fields: Vec<u8> = vec_new();
+    identity(&mut fields,false)?;
+    add(&mut fields,b"model_sha256",&base,true)?;
+    add(&mut fields,b"proof_sha256",&whole,true)?;
+    let rows = item(&d,0,0);
+    let mut out = writer();
+    number(&mut out,count(&d,field(&d,rows,b"additional_store_pcs"))? as u64);
+    put(&mut out,b" ");
+    number(&mut out,count(&d,field(&d,rows,b"routines"))? as u64);
+    publish(out,&d,rows,&fields)
+}
+
+fn tag_requests() -> Option<Vec<u8>> uses alloc,fs {
+    let image = read(b"image")?;
+    let ids = json(b"ids")?;
+    let ranges = json(b"ranges")?;
+    let cases = json(b"cases")?;
+    tags::requests(&image,&ids,&ranges,&cases)
+}
+
+fn tag_input() -> Option<Vec<u8>> uses alloc,fs {
+    let inputs = tag_requests()?;
+    let submitted = read(b"requests")?;
+    if !equal(&inputs,&submitted) { return None; }
+    let results = json(b"responses")?;
+    let rows = tags::observations(&inputs,&results)?;
+    let mut fields: Vec<u8> = vec_new();
+    identity(&mut fields,true)?;
+    add(&mut fields,b"rows",&rows,false)?;
+    let data = object(&fields)?;
+    sorted_ascii(&data)
+}
+
+fn tag_result() -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"packet")?;
+    let report = item(&d,0,1);
+    let image = file_hash(b"image")?;
+    let core = file_hash(b"core")?;
+    compare(&d,report,b"image_sha256",&image)?;
+    compare(&d,report,b"core_sha256",&core)?;
+    let source = compiled_proposal(b"TagWriteSlots",&d,item(&d,0,0))?;
+    compare(&d,report,b"proof_sha256",&source)?;
+    let entries = array_offsets(&d,field(&d,report,b"entries"))?;
+    let mut cases = 0u64;
+    let mut sites = 0u64;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let r = entries[i];
+        let n = num(&d,r,b"cases")?;
+        let m = count(&d,field(&d,r,b"store_pcs"))? as u64;
+        if n > u64::MAX-cases || m > u64::MAX-sites { return None; }
+        cases += n;
+        sites += m;
+    }
+    let mut out = writer();
+    number(&mut out,cases);
+    put(&mut out,b" ");
+    number(&mut out,sites);
+    let extra: Vec<u8> = vec_new();
+    publish(out,&d,report,&extra)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if equal(&mode,b"abi") { return describe(false); }
+    if equal(&mode,b"layout") { return extended(); }
+    if equal(&mode,b"aliases") { return aliases(); }
+    if equal(&mode,b"direct-result") { return direct_result(); }
+    if equal(&mode,b"arguments-result") { return argument_result(); }
+    if equal(&mode,b"calls-result") { return call_result(); }
+    if equal(&mode,b"joint-result") { return joint_result(); }
+    if equal(&mode,b"aliases-result") { return alias_result(); }
+    if equal(&mode,b"check-arguments") { let d = inspect(false)?; return copy(b"ok"); }
+    if equal(&mode,b"check-calls") { let d = inspect(true)?; return copy(b"ok"); }
+    if equal(&mode,b"tag-requests") { return tag_requests(); }
+    if equal(&mode,b"tag-input") { return tag_input(); }
+    if equal(&mode,b"tags-result") { return tag_result(); }
+    None
+}
+
+fn scalar_proposal(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut extra = [0u8;1];
+    if equal(&mode,b"scalar-entries") {
+        let last = os_arg(6,&mut extra);
+        if last != -2 { return None; }
+        let core = std::file_args::read_argument(2,67108864)?;
+        let ranges = std::file_args::read_argument(3,1048576)?;
+        let names = std::file_args::read_argument(4,1048576)?;
+        let image = std::file_args::read_argument(5,67108864)?;
+        return scalar::selection(&core,&ranges,&names,&image);
+    }
+    let last = os_arg(4,&mut extra);
+    if last != -2 { return None; }
+    let address = std::file_args::read_argument(2,64)?;
+    let base = std::decimal::parse_u64(&address)?;
+    let code = std::file_args::read_argument(3,67108864)?;
+    scalar::stores(base,&code)
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    let mut args = [0u8;32];
+    let mut extra = [0u8;1];
+    let n = os_arg(1,&mut args);
+    let last = os_arg(2,&mut extra);
+    if n <= 0 { return 1; }
+    let proposal = equal(&args[0..n as usize],b"scalar-entries") || equal(&args[0..n as usize],b"scalar-stores");
+    if !proposal && last != -2 { return 1; }
+    let data = if proposal { scalar_proposal(&args[0..n as usize]) } else { run(&args[0..n as usize]) };
+    match data {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid saved-slot stack evidence\n"); 1 },
+    }
+}

@@ -8,7 +8,7 @@ the columns and Lean source with fixed reference digests, changes
 literal masks, encoding guards and selected indices, and checks that
 the synthetic source cannot satisfy the archive digest.
 
-[hidden_dispatch.py](../hidden_dispatch.py) extracts C bodies and binds
+[The dispatch reader](../hidden_sources/README.md) extracts C bodies and binds
 the graph indices to the authenticated register and function lists.
 The [Makoto reader](src/main.mkt) checks the three non-A64 encoding
 paths, then packs 2,812 literal guards and the three mode rows with

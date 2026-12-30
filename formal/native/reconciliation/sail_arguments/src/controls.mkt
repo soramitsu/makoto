@@ -1,0 +1,206 @@
+use std::byte_pattern::all;
+use std::byte_pattern::search;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::occurrences;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::replace_unique;
+use dispatch::Flow;
+
+fn load(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = match std::path::join(&dir,&name) {
+        Ok(path) => path, Err(_) => { return None; },
+    };
+    match std::file_snapshot::read(&file,16777216) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn quoted(out: &mut Writer, value: &[u8]) -> Option<()> uses alloc {
+    let data = std::json_string::encode_ascii(&value)?;
+    put(&mut out,&data);
+    Some(())
+}
+
+fn clause(code: &[u8], flow: &Flow, tag: u64) -> Option<Vec<u8>> uses alloc {
+    let digits = std::decimal::digits(tag)?;
+    let key = std::template::render_one(b"&zSEE, INT64_C(@0@)",&digits)?;
+    if occurrences(&code,&key) != 1 { return None; }
+    let pos = std::bytes::find(&code,&key,0);
+    for i in 0usize..flow.rows.len() {
+        if i >= flow.rows.len() { return None; }
+        let span = flow.rows[i];
+        if span[0] <= pos && pos < span[1] && span[1] <= code.len() {
+            if tag == 69 && i != 5 { return None; }
+            return copy(&code[span[0]..span[1]]);
+        }
+    }
+    None
+}
+
+fn label(code: &[u8], flow: &Flow, i: usize) -> Option<Vec<u8>> uses alloc {
+    if i >= flow.rows.len() { return None; }
+    let span = flow.rows[i];
+    if span[2] >= span[3] || span[3] > code.len() { return None; }
+    copy(&code[span[2]..span[3]])
+}
+
+pub fn context(code: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 { return None; }
+    let flow = dispatch::cases(&code,b"BranchExcSys",false)?;
+    let body = clause(&code,&flow,69)?;
+    let tests = all(&body,b"if (@w@) {")?;
+    let check = all(&body,b"if (!(@w@))")?;
+    let see = search(&body,b"@w@ = lt(zSEE,",0)?;
+    let slice = search(&body,b"@w@ = (safe_rshift(UINT64_MAX, 64 - ",0)?;
+    if tests.len() == 0 || check.len() != 1 || check[0].captures.len() != 1 ||
+       see.captures.len() != 1 || slice.captures.len() != 1 { return None; }
+    let k = tests.len()-1;
+    if tests[k].captures.len() != 1 { return None; }
+    let next = label(&code,&flow,5)?;
+    let later = label(&code,&flow,6)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    quoted(&mut out,&tests[k].captures[0])?;
+    put(&mut out,b",");
+    quoted(&mut out,&check[0].captures[0])?;
+    put(&mut out,b",");
+    quoted(&mut out,&see.captures[0])?;
+    put(&mut out,b",");
+    quoted(&mut out,&slice.captures[0])?;
+    put(&mut out,b",");
+    quoted(&mut out,&flow.finish)?;
+    put(&mut out,b",");
+    quoted(&mut out,&next)?;
+    put(&mut out,b",");
+    quoted(&mut out,&flow.exception)?;
+    put(&mut out,b",");
+    quoted(&mut out,&later)?;
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+struct Edit {
+    target: Vec<u8>,
+    tag: u64,
+    action: Vec<u8>,
+    before: Vec<u8>,
+    after: Vec<u8>,
+}
+
+fn change(text: &[u8], edit: &Edit) -> Option<Vec<u8>> uses alloc {
+    if edit.before.len() == 0 || equal(&edit.before,&edit.after) ||
+       occurrences(&text,&edit.before) == 0 { return None; }
+    if equal(&edit.action,b"unique") { return replace_unique(&text,&edit.before,&edit.after); }
+    if equal(&edit.action,b"first") { return std::source_text::replace_first(&text,&edit.before,&edit.after); }
+    if equal(&edit.action,b"all") { return std::source_text::replace_all(&text,&edit.before,&edit.after); }
+    None
+}
+
+fn branch(dir: &[u8], edit: &Edit) -> Option<Vec<u8>> uses alloc,fs {
+    let tag = std::decimal::digits(edit.tag)?;
+    let a = std::template::render_one(b"offset-@0@.sail",&tag)?;
+    let b = std::template::render_one(b"offset-@0@.c",&tag)?;
+    let sail = load(&dir,&a)?;
+    let c = load(&dir,&b)?;
+    offsets::check(&sail,&c,edit.tag,false)?;
+    if equal(&edit.target,b"relative") {
+        let revised = change(&sail,&edit)?;
+        if offsets::check(&revised,&c,edit.tag,false) != None { return None; }
+        return copy(b"ValueError: different Sail offset or branch operands");
+    }
+    if !equal(&edit.target,b"generated") { return None; }
+    let revised = change(&c,&edit)?;
+    if offsets::check(&sail,&revised,edit.tag,false) != None { return None; }
+    copy(b"ValueError: different C branch dataflow")
+}
+
+struct Inputs {
+    sail: Vec<u8>,
+    code: Vec<u8>,
+    masks: Vec<u8>,
+    tables: Vec<u8>,
+    baseline: Vec<u8>,
+    flow: Flow,
+}
+
+fn test(dir: &[u8], inputs: &Inputs, edit: &Edit) -> Option<Vec<u8>> uses alloc,fs {
+    if equal(&edit.target,b"source") {
+        let revised = change(&inputs.sail,&edit)?;
+        return source::probe(&revised,&inputs.masks,&inputs.tables);
+    }
+    if equal(&edit.target,b"dispatch") {
+        let revised = change(&inputs.code,&edit)?;
+        return generated::probe(&revised,&inputs.tables,&inputs.baseline,false);
+    }
+    let binding = equal(&edit.target,b"binding");
+    if binding || equal(&edit.target,b"clause") || equal(&edit.target,b"throws") {
+        let part = clause(&inputs.code,&inputs.flow,edit.tag)?;
+        let changed = change(&part,&edit)?;
+        let revised = replace_unique(&inputs.code,&part,&changed)?;
+        return generated::probe(&revised,&inputs.tables,&inputs.baseline,binding);
+    }
+    branch(&dir,&edit)
+}
+
+fn total(raw: &[u8]) -> Option<u64> {
+    let mut at = 0usize;
+    let mut n = 0u64;
+    for i in 0usize..6usize {
+        let span = std::byte_fields::text_line(&raw,at)?;
+        at = span.next;
+        let count = std::decimal::canonical_u64(&raw[span.start..span.end])?;
+        if count > u64::MAX-n { return None; }
+        n += count;
+    }
+    if at != raw.len() { return None; }
+    Some(n)
+}
+
+pub fn observe(dir: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 { return None; }
+    let entries = array_offsets(&plan,0)?;
+    if entries.len() != 55 { return None; }
+    let sail = load(&dir,b"instrs64.sail")?;
+    let masks = load(&dir,b"masks")?;
+    let tables = load(&dir,b"source")?;
+    let code = load(&dir,b"BranchExcSys.c")?;
+    let baseline = load(&dir,b"BranchExcSys.rows")?;
+    let flow = dispatch::cases(&code,b"BranchExcSys",false)?;
+    let inputs = Inputs { sail:sail, code:code, masks:masks, tables:tables, baseline:baseline, flow:flow };
+    let row = item(&inputs.baseline,item(&inputs.baseline,0,0),5);
+    if unsigned(&inputs.baseline,item(&inputs.baseline,row,0))? != 69 { return None; }
+    let counts = load(&dir,b"ordered")?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,total(&counts)?);
+    put(&mut out,b",");
+    put_json(&mut out,&inputs.baseline,item(&inputs.baseline,row,1))?;
+    put(&mut out,b",[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let e = array_offsets(&plan,entries[i])?;
+        if e.len() != 5 { return None; }
+        let edit = Edit { target:string(&plan,e[0])?, tag:unsigned(&plan,e[1])?,
+                          action:string(&plan,e[2])?, before:string(&plan,e[3])?, after:string(&plan,e[4])? };
+        let reply = test(&dir,&inputs,&edit)?;
+        quoted(&mut out,&reply)?;
+        put(&mut out,b",");
+    }
+    let extra = inventory::controls(&inputs.tables)?;
+    if extra.len() < 2 { return None; }
+    put(&mut out,&extra[1..extra.len()]);
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

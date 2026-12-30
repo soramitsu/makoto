@@ -86,14 +86,14 @@ changed post-state fields.
   [input and observation theorem](ConcreteScalarFrame.lean) specializes
   this result to the encoded frame. The generated `projected` theorem
   quantifies over every table index and input frame.
-* [Physical bank extraction](concrete_scalar_bank.py) follows 312
+* [Physical bank extraction](reply_tables/README.md#scalar-registers-and-saturation) follows 312
   routes through the helper bodies. The 120 A32 cases cover the 15
   registers, reads and writes, both security answers and both answers
   to `HaveAArch64`. The 192 A64 cases cover all 32 indices and four
   read widths or two write widths. Symbolic bit identities check both
   selected registers and preserved or extended lanes. The User mode
   checks take `BadMode` false and the allowed zero-upper choice false.
-* [Helper extraction](concrete_scalar_helpers.py) checks the two
+* [Helper extraction](reply_tables/README.md#scalar-registers-and-saturation) checks the two
   threshold comparisons, each result bit and each reported saturation
   flag for 176 width combinations with three paths each. It reads back
   the 32-bit addition tree and its NZCV branches. The [helper proofs](ConcreteScalarHelpers.lean)

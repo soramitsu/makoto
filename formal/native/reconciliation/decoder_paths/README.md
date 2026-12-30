@@ -3,7 +3,7 @@
 The [checker](src/main.mkt) checks event order, call guards, selector arms
 and exception payloads against the [return inventory](../decoder_exits/README.md)
 and the [selector inventory](../length_selectors/README.md). Source events
-and C statements retain their local line numbers. The [predicate reader](../inner_predicates.py)
+and C statements retain their local line numbers. The [predicate reader](../predicate_terms/README.md)
 resolves the expressions used at those points before the join.
 
 * `special` requires the allowed vector lengths, the two terminal helper

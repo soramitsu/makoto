@@ -14,9 +14,8 @@ import sys
 import tempfile
 
 if __package__:
-    from . import grouped_core, carry_run, room_verify
+    from . import carry_run, room_verify
 else:
-    import grouped_core
     import carry_run
     import room_verify
 
@@ -24,7 +23,7 @@ import mixes
 
 HERE = Path(__file__).resolve().parent
 verify = room_verify.verify
-expect, require = room_verify.source.expect, verify.require
+expect, require = verify.expect, verify.require
 FRAME = "linkedSlots slotAddress preserveCaller transferBytes spillDomain blockBytes headSpills saveRestore"
 PRINTS = {
     "FrameBytes": ("", ""),
@@ -145,7 +144,7 @@ def adapter_only(args):
 
 def generate(base, previous, current, out, objdump=None):
     raw = mixes.check_inputs(current, mixes.grouped_fixture(current))
-    code, core = grouped_core.generate(current / "package", previous / "package")
+    code, core = verify.related_core("grouped", current / "package", previous / "package")
     expect("baseline Core", core["baseline"], carry_run.RELEASES["room"]["core"])
     expect("projected sites", sum(core["sites"].values()), 450)
     expect("bounds checks", core["bounds_checks"], 16)

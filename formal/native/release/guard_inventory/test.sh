@@ -24,6 +24,109 @@ reject() {
     test ! -s "$temp/rejected"
 }
 
+# An internal B, a BL to the next routine, a tail branch back to the
+# first entry and a call to a Darwin import, in that order.
+cat >"$temp/functions" <<'JSON'
+{"functions":[[4096,0,8],[4104,8,4],[4108,12,4]],"symbols":[[4096,"_f"],[4104,"_one"],[4108,"_two"]],
+ "entries":[[0,4096]],"imports":[[4116,"_bzero"]],"probes":[4100]}
+JSON
+
+# Recover the names from the image's raw symbol bytes. A repeated spelling,
+# even in a different section, cannot identify a unique text symbol.
+printf %s _f_one_two_x >"$temp/string-table"
+jq '{text:3,functions,symbols:[[0,2,4096,3],[2,6,4104,3],[6,10,4108,3],
+    [10,12,4108,3],[10,12,4120,4]]}' "$temp/functions" >"$temp/image-index"
+jq '.entries' "$temp/functions" >"$temp/entries"
+jq '{imports,probes}' "$temp/functions" >"$temp/links"
+"$bin" metadata "$temp/image-index" "$temp/string-table" "$temp/entries" "$temp/links" >"$temp/metadata"
+jq -e -s '.[0]==.[1]' "$temp/functions" "$temp/metadata" >/dev/null
+jq '.symbols[0][1]=13' "$temp/image-index" >"$temp/change"
+reject metadata "$temp/change" "$temp/string-table" "$temp/entries" "$temp/links"
+
+echo '{"fns":[{"name":{"module":"test","name":"f"}}]}' >"$temp/program"
+printf '\001\000\000\024\001\000\000\224\376\377\377\027\002\000\000\224' >"$temp/branches"
+"$bin" transfers "$temp/functions" "$temp/program" "$temp/branches" >"$temp/graph"
+jq -e '.[0]==[[4096,"test::f"],[4104,"_one"],[4108,"_two"]] and
+       (.[1]|map([.pc,.target,.transfer,.callee]))==[[4100,4104,"BL","_one"],[4104,4096,"B","test::f"]] and
+       .[2]==[{caller:"_two",callee:"_bzero",pc:4108,target:4116,transfer:"BL",evidence:[]}] and
+       .[3]==[4100]' "$temp/graph" >/dev/null
+for change in '.entries[0][0]=1' '.entries[0][1]=4100' '.symbols+=.symbols' '.imports=[]' \
+              '.functions[1][0]=4100' '.functions[2][1]+=4' '.probes+=.probes'; do
+    jq "$change" "$temp/functions" >"$temp/change"
+    reject transfers "$temp/change" "$temp/program" "$temp/branches"
+done
+reject transfers "$temp/functions" "$temp/program" "$temp/branches" extra
+
+# Feed the decoded branch addresses to different checker families. Include
+# a second proof for one edge and an unreachable path for the return edge.
+jq --arg image "$(digest <"$temp/branches")" --arg core "$(jq -cSj . "$temp/program"|digest)" '
+    {readers:{sites:[]},fixtures:{sites:[]},frame_fixtures:{sites:[]},sha:{sites:[]},
+     sha_final:{sites:[]},forward:{sites:[.[1][0]],canonical_json_sha256:$core},
+     frame:{sites:[.[1][0]],memory_imports:[]},literal:{sites:[],memory_imports:[]},
+     text:{internal_sites:[.[1][1]+{status:"unreachable here"}],memory_sites:[],domain:{limit:2}},
+     text_fixtures:{sites:[],memory_sites:[]},memory:{sites:[.[2][0]|.address=.pc|del(.pc)]},
+     guards:{sites:[],failure_calls:0},crc:{sites:[]},sha_loops:{sites:[]},
+     probes:{sites:[{pc:4100,caller_start:4096,target:"___chkstk_darwin"}],seed_abi:null},
+     bounds:{local:{core_entries:1},transitive:{core_entries:1}}}|map_values(.image_sha256=$image)' \
+    "$temp/graph" >"$temp/claims"
+set -- "$temp/functions" "$temp/program" "$temp/branches"
+"$bin" compose "$@" "$temp/claims" >"$temp/composition"
+jq -e '
+    (.[0][0].evidence|map(.checker_record))==[["forward","sites",0],["frame","sites",0]] and
+    .[1].indirect_stack_probes[0].caller=="test::f" and
+    .[2].internal_transfer_outcomes=={"domain proved":1,"unreachable on admitted domain":1} and
+    .[2].direct_import_transfers==1 and .[2].darwin_imports==["_bzero"] and
+    .[2].proof_domains.text=={domain:{limit:2}} and .[2].proof_domains.probes=={seed_abi:null} and
+    .[2].whole_package_functional_refinement==false' "$temp/composition" >/dev/null
+test "$(jq -aS '.[0]' "$temp/composition"|digest)" = "$(jq -r '.[2].call_inventory_sha256' "$temp/composition")"
+test "$(jq -aS '.[1]' "$temp/composition"|digest)" = "$(jq -r '.[2].import_inventory_sha256' "$temp/composition")"
+for change in '.memory.sites=[]' '.forward.sites[0].outcome="unreachable"' '.text.internal_sites=[]' \
+              '.frame.sites[0].caller="other"' '.forward.sites[0].callee="wrong"' '.memory.sites[0].target=0' \
+              '.probes.sites=[]' '.probes.sites[0].caller_start=4100' '.bounds.image_sha256="other"' \
+              '.forward.canonical_json_sha256="changed"' '.guards.sorted_core_json_sha256="changed"'; do
+    jq "$change" "$temp/claims" >"$temp/change"
+    reject compose "$@" "$temp/change"
+done
+
+
+# Exercise the archive layer separately from the signed source readers.
+# The fixture supplies the already-checked source binding for this layer.
+mkdir "$temp/work" "$temp/out"
+jq -n --arg sha "$(digest <"$temp/program")" \
+    '{source:({file:"program",sha256:$sha}|{core:.,ofuda:.,replay:.})}' >"$temp/refs"
+jq -r 'keys[]' "$temp/claims" >"$temp/roles"
+while read -r role; do
+    jq --arg role "$role" '.[$role]' "$temp/claims" >"$temp/$role.json"
+    jq -n --arg role "$role" --arg sha "$(digest <"$temp/$role.json")" \
+        '{($role):{file:($role+".json"),sha256:$sha}}' >>"$temp/refs"
+done <"$temp/roles"
+jq -s add "$temp/refs" >"$temp/manifest"
+jq 'del(.sha)' "$temp/manifest" >"$temp/change"
+reject stage "$temp/change" "$temp" "$temp/work"
+"$bin" stage "$temp/manifest" "$temp" "$temp/work" >"$temp/verified"
+cmp "$temp/work/artifact" "$temp/program"
+cmp "$temp/work/ofuda" "$temp/program"
+cmp "$temp/work/replay" "$temp/program"
+jq '.guards.sha256="stale"' "$temp/verified" >"$temp/change"
+reject domains "$temp/change" "$temp" "$temp/program" "$temp/work"
+"$bin" domains "$temp/verified" "$temp" "$temp/program" "$temp/work" >"$temp/reports"
+jq -e -s '.[0]==.[1]' "$temp/claims" "$temp/reports" >/dev/null
+
+echo '{"fixture":true}' >"$temp/binding"
+: >"$temp/empty"
+set -- "$temp/binding" "$temp/empty" "$temp/program" "$temp/manifest" "$temp/manifest" "$temp/out" "$temp/out"
+for change in '.[0][0].pc+=4' '.[1].indirect_stack_probes=[]' '.[2].call_inventory_sha256="stale"'; do
+    jq "$change" "$temp/composition" >"$temp/change"
+    reject publish "$temp/change" "$@"
+done
+test ! -e "$temp/out/composition.json"
+"$bin" publish "$temp/composition" "$@" >"$temp/published"
+jq -e -s '.[0]==.[1] and .[0].source_binding.fixture and .[0].check_manifest=="../manifest"' \
+    "$temp/out/composition.json" "$temp/published" >/dev/null
+test "$(digest <"$temp/out/calls.json")" = "$(jq -r .call_inventory_sha256 "$temp/published")"
+test "$(digest <"$temp/out/imports.json")" = "$(jq -r .import_inventory_sha256 "$temp/published")"
+test "$(digest <"$temp/manifest")" = "$(jq -r .check_manifest_sha256 "$temp/published")"
+
 # The independent inventory generator emitted these Lean declarations
 # for sha2::new on the linked Norito release image.
 xxd -r -p > "$temp/arm" <<'HEX'

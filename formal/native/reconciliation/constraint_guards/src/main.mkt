@@ -1,0 +1,60 @@
+mod policy;
+mod guards;
+mod claims;
+
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_object::checked;
+
+fn document(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(i,16*1024*1024)?;
+    checked(&raw)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"guard") {
+        let var = read_argument(2,1024)?;
+        let block = read_argument(3,65536)?;
+        return guards::guard(&block,&var);
+    }
+    let doc = document(2)?;
+    if equal(&mode,b"scan") {
+        let spans = document(3)?;
+        let rules = document(4)?;
+        let code = read_argument(5,512*1024*1024)?;
+        return guards::scan(&doc,&spans,&rules,&code);
+    }
+    if equal(&mode,b"assumptions") {
+        let text = read_argument(3,64*1024*1024)?;
+        let code = read_argument(4,512*1024*1024)?;
+        let header = read_argument(5,1048576)?;
+        let failure = read_argument(6,1048576)?;
+        let function = read_argument(7,65536)?;
+        return claims::assumptions(&doc,&text,&code,&header,&failure,&function);
+    }
+    if equal(&mode,b"render") {
+        let template = read_argument(3,65536)?;
+        return claims::render(&doc,&template);
+    }
+    if equal(&mode,b"source") { return policy::source(&doc); }
+    if equal(&mode,b"select") { return policy::select(&doc); }
+    if equal(&mode,b"edit") {
+        let full = read_argument(3,512*1024*1024)?;
+        return policy::edit(&doc,&full);
+    }
+    if equal(&mode,b"recover") {
+        let changed = read_argument(3,512*1024*1024)?;
+        let base = read_argument(4,512*1024*1024)?;
+        return policy::recover(&doc,&changed,&base);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid constraint sites, policy or guard evidence\n"); 1 },
+    }
+}

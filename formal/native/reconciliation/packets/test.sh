@@ -37,14 +37,14 @@ for stage in retry operands inner effects integrated concrete closure semantics;
     done
     # Check each stage independently so a recipe edit can be reviewed in isolation.
     case "$stage" in
-        retry) matches trace 06fc352704f0c7ee52137c20342d602a7b492a3cffae62880409307d8ebfa13a ;;
-        operands) matches trace 45248c2f8dad23ff7805e129df6518af25ebbf98bf9f0bbc7aee707377e58b57 ;;
-        inner) matches trace 799a5100c985ac98bb64ad841ee01edc4a641c8e067dad4441492c8b9c385d18 ;;
+        retry) matches trace e393754581842b1479c622d574c066b414d8c5bb4dddecc26c739943af9b59bd ;;
+        operands) matches trace b35d8f06f353ff3f83f9114aed919f75f9efc17324399b67680b7447c081bdb0 ;;
+        inner) matches trace 86c30b100889452664179f33974c37a031eb2c185b3de407c1a3f3627ac8a559 ;;
         effects) matches trace ab91c39dc96834331d7cd417e28c5dfd24555a747c809c2ebc247f4a93b35787 ;;
-        integrated) matches trace 6577fd1e1ae5fef75f0d8da2623201689d0ac31c586b3f9bd8800244b3e8800d ;;
+        integrated) matches trace 6c6c329e31ad3040e3d1c7f01ed1aedb35a1914aa7c52bdcf9b4cc0395bcc8c1 ;;
         concrete) matches trace 48c366f7f624fec173bd4076a7a7ce8c8903b2632d0410e2f920491205ad7a17 ;;
         closure) matches trace 88aa367647c36252717865bd3ea73ca34665c39ff94dd0136fba7f690a2ff5c4 ;;
-        semantics) matches trace 31a400e0489cc7a1303eee38e1ddac8d1a03fd389cfb25e94038121b440024e0 ;;
+        semantics) matches trace 8db4e416c919d85fdb51641a16a78ed5d43cfd3e99365bea8378f8d382df23c9 ;;
         *) exit 1 ;;
     esac
     jq '.[0] |= .[1:]' "$here/$stage.json" > short

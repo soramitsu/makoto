@@ -1,0 +1,693 @@
+// The archive reader pairs the original Sail body and typed signatures with
+// the independently parsed C operations and the ordered parent shapes.
+// Neither the source guard nor its five calls is recovered from C.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::bytes::concat;
+use std::byte_fields::split_ranges;
+use std::byte_fields::trim_ascii;
+use std::byte_fields::identifier;
+use std::byte_pattern::full_match;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::put;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::decimal::digits;
+use std::decimal::canonical_u64;
+use std::json::count;
+use std::json::item;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::json_string::encode;
+use std::source_text::replace_all;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+struct Local {
+    name: Vec<u8>,
+    operand: Vec<u8>,
+    shape: Vec<u8>,
+    width: u64,
+}
+
+struct Profile {
+    length: Vec<u8>,
+    feature: Vec<u8>,
+    size: u64,
+    slot: usize,
+    locals: Vec<Local>,
+    tail: Vec<u8>,
+    actuals: Vec<u8>,
+    variables: Vec<u8>,
+}
+
+fn require(ok: bool, reason: &mut Writer, message: &[u8]) -> Option<()> uses alloc {
+    if !ok { put(&mut reason,&message); return None; }
+    Some(())
+}
+
+fn word(d: &[u8], p: usize, j: usize) -> Option<Vec<u8>> uses alloc {
+    string(&d,item(&d,p,j))
+}
+
+fn zname(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let id = identifier(&s,0)?;
+    if id.start != 0 || id.end != s.len() { return None; }
+    let escaped = replace_all(&s,b"z",b"zz")?;
+    concat(b"z",&escaped)
+}
+
+fn strip(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let span = trim_ascii(&s);
+    if span.start > span.end || span.end > s.len() { return None; }
+    copy(&s[span.start..span.end])
+}
+
+fn lines(s: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let body = strip(&s)?;
+    let parts = split_ranges(&body,b"\n")?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let a = parts[i].start;
+        let b = parts[i].end;
+        if a > b || b > body.len() { return None; }
+        let reserved = vec_try_reserve(&mut out,1);
+        if !reserved { return None; }
+        vec_push(&mut out,strip(&body[a..b])?);
+    }
+    if out.len() != parts.len() { return None; }
+    Some(out)
+}
+
+fn bit_field(d: &[u8], fields: &[usize], name: &[u8], operand: &[u8], mask: bool)
+    -> Option<Local> uses alloc {
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let key = word(&d,fields[i],0)?;
+        if equal(&key,&operand) {
+            let pair = item(&d,fields[i],1);
+            let lo = unsigned(&d,item(&d,pair,0))?;
+            let width = unsigned(&d,item(&d,pair,1))?;
+            if lo >= 32 || width == 0 || width > 32-lo || (mask && width != 8) { return None; }
+            let kind = if mask { copy(b"bits")? } else { copy(b"unsigned")? };
+            let first = digits(lo)?;
+            let second = digits(width)?;
+            let shape = render_three(b"[\"@0@\",@1@,@2@]",&kind,&first,&second)?;
+            return Some(Local {name:copy(&name)?,operand:zname(&operand)?,shape:shape,width:width});
+        }
+    }
+    None
+}
+
+fn binding(d: &[u8], fields: &[usize], text: &[u8]) -> Option<Local> uses alloc {
+    if equal(&text,b"let mask : bits(8) = imm8;") {
+        return bit_field(&d,&fields,b"mask",b"imm8",true);
+    }
+    if starts_with(&text,b"let 'esize = ") {
+        let v = full_match(&text,b"let 'esize = @d@;")?;
+        if v.len() != 1 { return None; }
+        let size = canonical_u64(&v[0])?;
+        if size != 16 && size != 32 && size != 64 { return None; }
+        let shape = render_one(b"[\"local_literal\",@0@]",&v[0])?;
+        return Some(Local {name:copy(b"esize")?,operand:copy(&v[0])?,shape:shape,width:0});
+    }
+    if starts_with(&text,b"let '") {
+        let pair = full_match(&text,b"let '@w@ = UInt(@w@);")?;
+        if pair.len() != 2 { return None; }
+        return bit_field(&d,&fields,&pair[0],&pair[1],false);
+    }
+    let pair = full_match(&text,b"let @w@ : bool = @w@;")?;
+    if pair.len() != 2 || (!equal(&pair[1],b"true") && !equal(&pair[1],b"false")) { return None; }
+    let shape = render_one(b"[\"boolVal\",\"@0@\"]",&pair[1])?;
+    Some(Local {name:copy(&pair[0])?,operand:copy(&pair[1])?,shape:shape,width:0})
+}
+
+fn length(j: usize) -> Option<u64> {
+    if j == 0 { return Some(128); }
+    if j == 1 { return Some(256); }
+    if j == 2 { return Some(512); }
+    if j == 3 { return Some(1024); }
+    if j == 4 { return Some(2048); }
+    None
+}
+
+fn alternatives(d: &[u8], lines: &[Vec<u8>], start: usize, size: &[u8], args: &[usize],
+                calls: &[usize]) -> Option<()> uses alloc {
+    let target = word(&d,0,1)?;
+    if start >= lines.len() || lines.len()-start != 18 || calls.len() != 5 { return None; }
+    for j in 0usize..5usize {
+        if j >= calls.len() { return None; }
+        let n = digits(length(j)?)?;
+        let term = render_two(b"DIV(@0@, @1@) * DIV(@0@, @1@) * @1@",&n,&size)?;
+        let actuals = item(&d,calls[j],0);
+        let first = word(&d,actuals,0)?;
+        let second = word(&d,actuals,1)?;
+        if count(&d,actuals)? != args.len() || !equal(&first,&n)
+            || !equal(&second,&term) { return None; }
+        let mut line = writer();
+        let prefix = render_three(b"@0@(@1@, @2@",&target,&n,&term)?;
+        put(&mut line,&prefix);
+        if args.len() < 2 { return None; }
+        for k in 2usize..args.len() {
+            if k >= args.len() { return None; }
+            let name = word(&d,args[k],0)?;
+            let arg = word(&d,actuals,k)?;
+            if !equal(&arg,&name) { return None; }
+            put(&mut line,b", ");
+            put(&mut line,&name);
+        }
+        put(&mut line,b")");
+        let i = start+3*j;
+        let head = render_one(b"@0@ => {",&n)?;
+        let body = finish(line)?;
+        if i+3 >= lines.len() || !equal(&lines[i+1],&head)
+            || !equal(&lines[i+2],&body) || !equal(&lines[i+3],b"},") { return None; }
+    }
+    if start+17 >= lines.len() || !equal(&lines[start+16],b"_ => ()")
+        || !equal(&lines[start+17],b"}") { return None; }
+    Some(())
+}
+
+fn source(d: &[u8], fields: &[usize], calls: &[usize], reason: &mut Writer)
+    -> Option<Profile> uses alloc {
+    let raw = word(&d,0,0)?;
+    let body = lines(&raw)?;
+    let args = array_offsets(&d,item(&d,0,3))?;
+    let domains = item(&d,0,4);
+    let dims = item(&d,0,5);
+    if args.len() < 2 || body.len() < 22 { return None; }
+    let vl = word(&d,args[0],0)?;
+    let first = render_one(b"let '@0@ = Current@0@_read();",&vl)?;
+    let guard = match full_match(&body[1],b"if not_bool(@w@()) then {") {
+        Some(names) => names,
+        None => { put(&mut reason,b"Sail feature guard"); return None; },
+    };
+    require((equal(&vl,b"VL") || equal(&vl,b"SVL")) && guard.len() == 1
+        && starts_with(&guard[0],b"HaveSME")
+        && equal(&body[0],&first)
+        && equal(&body[2],b"throw(Error_Undefined())") && equal(&body[3],b"};"),
+        &mut reason,b"Sail feature guard")?;
+    let start = body.len()-18;
+    let dimension = word(&d,args[1],0)?;
+    let shape = field(&d,dims,&dimension);
+    let selector = render_one(b"match @0@ {",&vl)?;
+    let length_name = word(&d,shape,0)?;
+    let abi_vl = word(&d,args[0],1)?;
+    let abi_dim = word(&d,args[1],1)?;
+    if !equal(&body[start],&selector) || start-4 != args.len()-2
+        || !same_encoded(&d,field(&d,domains,&vl),b"[128,256,512,1024,2048]",0)
+        || count(&d,dims)? != 1 || !equal(&length_name,&vl)
+        || !equal(&abi_vl,b"int64_t")
+        || !equal(&abi_dim,b"int64_t") { return None; }
+    let element = word(&d,shape,1)?;
+    let dynamic = equal(&element,b"'esize");
+    let size_arg = if dynamic { copy(b"esize")? } else { copy(&element)? };
+    let mut size = if dynamic { 0u64 } else { canonical_u64(&element)? };
+    let mut slot = 0usize;
+    let mut names = pool();
+    let mut locals: Vec<Local> = vec_new();
+    for i in 4usize..start {
+        if i >= body.len() { return None; }
+        let local = binding(&d,&fields,&body[i])?;
+        let index = intern(&mut names,&local.name)?;
+        if index != locals.len() { return None; }
+        let reserved = vec_try_reserve(&mut locals,1);
+        if !reserved { return None; }
+        vec_push(&mut locals,local);
+    }
+    let mut tail = writer();
+    let mut actuals = writer();
+    let mut variables = writer();
+    let mut parameters = pool();
+    if args.len() < 2 { return None; }
+    for k in 2usize..args.len() {
+        if k >= args.len() { return None; }
+        let name = word(&d,args[k],0)?;
+        let j = locate(&names,&name)?;
+        let parameter = intern(&mut parameters,&name)?;
+        if j >= locals.len() || parameter != k-2 { return None; }
+        if equal(&name,b"esize") {
+            if !dynamic { return None; }
+            slot = k;
+            size = canonical_u64(&locals[j].operand)?;
+            let abi_size = word(&d,args[k],1)?;
+            let values = field(&d,domains,b"esize");
+            require(count(&d,values)? == 1 && unsigned(&d,item(&d,values,0))? == size
+                && equal(&abi_size,b"int64_t"),&mut reason,b"different typed size")?;
+        }
+        put(&mut tail,b",");
+        put(&mut tail,&locals[j].shape);
+        let symbol = zname(&name)?;
+        let c_name = encode(&symbol)?;
+        put(&mut actuals,b",");
+        put(&mut actuals,&c_name);
+        let var = render_one(b",[\"var\",@0@]",&c_name)?;
+        put(&mut variables,&var);
+    }
+    if dynamic != (slot > 0) || size == 0 || size > 64 || guard.len() != 1 { return None; }
+    match alternatives(&d,&body,start,&size_arg,&args,&calls) {
+        None => { put(&mut reason,b"Sail length selection"); return None; },
+        Some(_) => {},
+    }
+    Some(Profile {length:vl,feature:copy(&guard[0])?,size:size,slot:slot,locals:locals,
+                  tail:finish(tail)?,actuals:finish(actuals)?,variables:finish(variables)?})
+}
+
+fn exact(d: &[u8], pos: usize, expected: Vec<u8>) -> bool {
+    same_encoded(&d,pos,&expected,0)
+}
+
+fn tagged(d: &[u8], pos: usize, tag: &[u8]) -> bool {
+    std::json::is_value(&d,item(&d,pos,0),&tag)
+}
+
+fn entered(d: &[u8], fields: &[usize], ops: &[usize]) -> Option<()> uses alloc {
+    let head = item(&d,0,9);
+    let params = array_offsets(&d,item(&d,head,2))?;
+    if !boolean(&d,item(&d,0,10))? || !std::json::is_value(&d,item(&d,head,0),b"\"unit\"")
+        || !std::json_value::same(&d,item(&d,head,1),item(&d,0,7))
+        || fields.len() != params.len() { return None; }
+    let mut names = pool();
+    for i in 0usize..fields.len() {
+        if i >= fields.len() || i >= params.len() { return None; }
+        let key = word(&d,fields[i],0)?;
+        let arg = zname(&key)?;
+        let j = intern(&mut names,&arg)?;
+        if i != j || !exact(&d,params[i],render_one(b"[\"uint64_t\",\"@0@\"]",&arg)?) { return None; }
+    }
+    for i in 0usize..ops.len() {
+        if i >= ops.len() { return None; }
+        if tagged(&d,ops[i],b"\"declare\"") {
+            let symbol = word(&d,ops[i],1)?;
+            let before = std::byte_pool::size(&names);
+            let index = intern(&mut names,&symbol)?;
+            if before != index { return None; }
+        }
+    }
+    Some(())
+}
+
+fn declared(d: &[u8], p: usize, ty: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let name = word(&d,p,1)?;
+    let text = render_two(b"[\"declare\",\"@0@\",\"@1@\"]",&name,&ty)?;
+    if !exact(&d,p,text) { return None; }
+    Some(name)
+}
+
+fn set(d: &[u8], pos: usize, label: &[u8], rhs: Vec<u8>) -> Option<bool> uses alloc {
+    Some(exact(&d,pos,render_two(b"[\"assign\",\"@0@\",@1@,false]",&label,&rhs)?))
+}
+
+fn var(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    render_one(b"[\"var\",\"@0@\"]",&name)
+}
+
+fn lit(n: &[u8]) -> Option<Vec<u8>> uses alloc {
+    render_one(b"[\"call\",\"INT64_C\",[[\"lit\",\"@0@\"]]]",&n)
+}
+
+fn jump(d: &[u8], pos: usize, end: usize) -> Option<bool> uses alloc {
+    Some(tagged(&d,pos,b"\"jump\"") && count(&d,pos)? == 2 && unsigned(&d,item(&d,pos,1))? == end as u64)
+}
+
+// Check the fallthrough, the exact source location in the exception and
+// both exits from the feature guard before tracing any operand.
+fn gate(d: &[u8], ops: &[usize], s: &Profile) -> Option<()> uses alloc {
+    if ops.len() < 23 { return None; }
+    let _out = declared(&d,ops[0],b"unit")?;
+    let vl = declared(&d,ops[1],b"int64_t")?;
+    let name = declared(&d,ops[3],b"int64_t")?;
+    let expected = zname(&s.length)?;
+    let test = declared(&d,ops[5],b"bool")?;
+    let flag = declared(&d,ops[6],b"bool")?;
+    let dummy = declared(&d,ops[9],b"unit")?;
+    let ex = declared(&d,ops[11],b"struct:zexception")?;
+    let feature = zname(&s.feature)?;
+    let line = digits(unsigned(&d,item(&d,0,13))?)?;
+    let read = render_one(b"[\"call\",\"zCurrent@0@_read\",[[\"var\",\"UNIT\"]]]",&s.length)?;
+    let have = render_one(b"[\"call\",\"@0@\",[[\"var\",\"UNIT\"]]]",&feature)?;
+    let negate = render_one(b"[\"call\",\"not\",[[\"var\",\"@0@\"]]]",&flag)?;
+    let site = render_one(b"[\"eval\",[\"call\",\"COPY:sail_string\",[[\"var\",\"throw_location\"],[\"string\",\"\\\"src/instrs64_sme.sail:@0@.8-@0@.32\\\"\"]]]]",&line)?;
+    let kill = render_one(b"[\"eval\",[\"call\",\"KILL:zexception\",[[\"ref\",\"@0@\"]]]]",&ex)?;
+    if !equal(&name,&expected) || !set(&d,ops[2],&vl,read)?
+        || !set(&d,ops[4],&name,var(&vl)?)? || !set(&d,ops[7],&flag,have)?
+        || !set(&d,ops[8],&test,negate)?
+        || !exact(&d,ops[10],render_one(b"[\"test\",[\"var\",\"@0@\"],21]",&test)?)
+        || !exact(&d,ops[12],render_one(b"[\"eval\",[\"call\",\"CREATE:zexception\",[[\"ref\",\"@0@\"]]]]",&ex)?)
+        || !exact(&d,ops[13],render_one(b"[\"eval\",[\"call\",\"zError_Undefined\",[[\"ref\",\"@0@\"],[\"var\",\"UNIT\"]]]]",&ex)?)
+        || !exact(&d,ops[14],render_one(b"[\"eval\",[\"call\",\"COPY:zexception\",[[\"var\",\"current_exception\"],[\"var\",\"@0@\"]]]]",&ex)?)
+        || !set(&d,ops[15],b"have_exception",var(b"true")?)?
+        || !exact(&d,ops[16],site) || !same_encoded(&d,ops[17],&kill,0)
+        || !jump(&d,ops[18],ops.len()-1)? || !same_encoded(&d,ops[19],&kill,0)
+        || !jump(&d,ops[20],22)? || !set(&d,ops[21],&dummy,var(b"UNIT")?)?
+        || !std::json::is_value(&d,ops[ops.len()-1],b"[\"return\",[\"var\",\"UNIT\"]]") { return None; }
+    Some(())
+}
+
+fn cleared(d: &[u8], pos: usize, ty: &[u8], scratch: usize) -> Option<Vec<u8>> uses alloc {
+    let args = item(&d,item(&d,pos,1),2);
+    let tmp = word(&d,item(&d,args,0),1)?;
+    let actual = string(&d,field(&d,scratch,&tmp))?;
+    let reset = render_two(b"[\"eval\",[\"call\",\"RECREATE:@0@\",[[\"ref\",\"@1@\"]]]]",&ty,&tmp)?;
+    if !equal(&actual,&ty) || !exact(&d,pos,reset) { return None; }
+    Some(tmp)
+}
+
+fn numeric(d: &[u8], ops: &[usize], i: usize, local: &Local, name: &[u8],
+           scratch: usize) -> Option<()> uses alloc {
+    if i >= ops.len() || ops.len()-i < 8 { return None; }
+    let tmp = declared(&d,ops[i],b"int64_t")?;
+    let a = cleared(&d,ops[i+1],b"lbits",scratch)?;
+    let b = cleared(&d,ops[i+3],b"sail_int",scratch)?;
+    let n = digits(local.width)?;
+    let bits = render_three(b"[\"eval\",[\"call\",\"CONVERT_OF:lbits:fbits\",[[\"ref\",\"@0@\"],[\"var\",\"@1@\"],[\"call\",\"UINT64_C\",[[\"lit\",\"@2@\"]]],[\"var\",\"true\"]]]]",&a,&local.operand,&n)?;
+    let value = render_two(b"[\"eval\",[\"call\",\"sail_unsigned\",[[\"ref\",\"@0@\"],[\"var\",\"@1@\"]]]]",&b,&a)?;
+    let machine = render_one(b"[\"call\",\"CONVERT_OF:mach_int:sail_int\",[[\"var\",\"@0@\"]]]",&b)?;
+    let slot = declared(&d,ops[i+6],b"int64_t")?;
+    if !exact(&d,ops[i+2],bits) || !exact(&d,ops[i+4],value) || !set(&d,ops[i+5],&tmp,machine)?
+        || !equal(&slot,&name) || !set(&d,ops[i+7],&name,var(&tmp)?)? { return None; }
+    Some(())
+}
+
+fn immediate(d: &[u8], ops: &[usize], i: usize, local: &Local, name: &[u8]) -> Option<()> uses alloc {
+    if i >= ops.len() || ops.len()-i < 2 { return None; }
+    let size = equal(&local.name,b"esize");
+    let ty = if size { copy(b"int64_t")? } else if local.width > 0 { copy(b"uint64_t")? }
+             else { copy(b"bool")? };
+    let rhs = if size { lit(&local.operand)? } else { var(&local.operand)? };
+    let slot = declared(&d,ops[i],&ty)?;
+    if !equal(&name,&slot) || !set(&d,ops[i+1],&name,rhs)? { return None; }
+    Some(())
+}
+
+fn bindings(d: &[u8], ops: &[usize], profile: &Profile, reason: &mut Writer)
+    -> Option<usize> uses alloc {
+    let scratch = item(&d,0,12);
+    let mut start = 0usize;
+    for j in 0usize..ops.len() {
+        if j >= ops.len() { return None; }
+        if start == 0 && j > 21 && tagged(&d,ops[j],b"\"test\"") { start = j; }
+    }
+    if start < 26 || start >= ops.len() { return None; }
+    start = start-4;
+    let mut stmts: Vec<usize> = vec_new();
+    for i in 22usize..start {
+        if i >= ops.len() { return None; }
+        if !tagged(&d,ops[i],b"\"declare\"") || !std::json::is_value(&d,item(&d,ops[i],2),b"\"unit\"") {
+            let reserved = vec_try_reserve(&mut stmts,1);
+            if !reserved { return None; }
+            vec_push(&mut stmts,ops[i]);
+        }
+    }
+    let mut pos = 0usize;
+    for i in 0usize..profile.locals.len() {
+        if i >= profile.locals.len() { return None; }
+        let slot = zname(&profile.locals[i].name)?;
+        if starts_with(&profile.locals[i].shape,b"[\"unsigned\"") {
+            match numeric(&d,&stmts,pos,&profile.locals[i],&slot,scratch) {
+                None => { put(&mut reason,b"changed unsigned expression"); return None; },
+                Some(_) => { if pos > stmts.len() || stmts.len()-pos < 8 { return None; } pos = pos+8; },
+            }
+        } else {
+            match immediate(&d,&stmts,pos,&profile.locals[i],&slot) {
+                None => { put(&mut reason,b"wrong immediate binding"); return None; },
+                Some(_) => { if pos > stmts.len() || stmts.len()-pos < 2 { return None; } pos = pos+2; },
+            }
+        }
+    }
+    if pos != stmts.len() { return None; }
+    Some(start)
+}
+
+// The sealed report records the first pair of unequal C tokens. Extract
+// the actual names or integer literals from the two independent trees.
+fn mismatch(reason: &mut Writer, expected: &[u8], actual: &[u8]) uses alloc {
+    if !equal(&expected,&actual) {
+        put(&mut reason,b"different tokens (b'");
+        put(&mut reason,&expected);
+        put(&mut reason,b"', b'");
+        put(&mut reason,&actual);
+        put(&mut reason,b"')");
+    }
+}
+
+fn conversion(d: &[u8], pos: usize, temp: &[u8], arg: &[u8], reason: &mut Writer)
+    -> Option<()> uses alloc {
+    let pattern = b"[\"eval\",[\"call\",\"CONVERT_OF:sail_int:mach_int\",[[\"ref\",\"@0@\"],@1@]]]";
+    if exact(&d,pos,render_two(&pattern,&temp,&arg)?) { return Some(()); }
+    let actual = item(&d,item(&d,item(&d,pos,1),2),1);
+    let name = word(&d,actual,1)?;
+    let expected = word(&arg,0,1)?;
+    if equal(&name,&expected) && equal(&name,b"INT64_C") {
+        let x = word(&arg,item(&arg,item(&arg,0,2),0),1)?;
+        let y = word(&d,item(&d,item(&d,actual,2),0),1)?;
+        mismatch(&mut reason,&x,&y);
+    } else {
+        mismatch(&mut reason,&expected,&name);
+    }
+    None
+}
+
+// Resolve every intermediate read from the two integer divisions and
+// products, independently of the token-renaming reader used by the ABI.
+fn binary(d: &[u8], ops: &[usize], pos: usize, names: &mut Pool,
+          operation: &[u8], a: &[u8], b: &[u8], dest: &[u8],
+          reason: &mut Writer) -> Option<()> uses alloc {
+    if pos >= ops.len() || ops.len()-pos < 7 { return None; }
+    let scratch = item(&d,0,12);
+    for j in 0usize..3usize {
+        if pos > 11132 || pos+2*j >= ops.len() { return None; }
+        let tmp = cleared(&d,ops[pos+2*j],b"sail_int",scratch)?;
+        let n = std::byte_pool::size(&names);
+        let id = intern(&mut names,&tmp)?;
+        if id != n { return None; }
+    }
+    let end = std::byte_pool::size(&names);
+    if end < 3 { return None; }
+    let x = std::byte_pool::entry(&names,end-3)?;
+    let y = std::byte_pool::entry(&names,end-2)?;
+    let z = std::byte_pool::entry(&names,end-1)?;
+    let operands = render_three(b"[[\"ref\",\"@0@\"],[\"var\",\"@1@\"],[\"var\",\"@2@\"]]",&z,&x,&y)?;
+    let call = render_two(b"[\"eval\",[\"call\",\"@0@\",@1@]]",&operation,&operands)?;
+    let rhs = render_one(b"[\"call\",\"CONVERT_OF:mach_int:sail_int\",[[\"var\",\"@0@\"]]]",&z)?;
+    if pos >= ops.len() || ops.len()-pos < 7 { return None; }
+    conversion(&d,ops[pos+1],&x,&a,&mut reason)?;
+    conversion(&d,ops[pos+3],&y,&b,&mut reason)?;
+    if !exact(&d,ops[pos+5],call) {
+        let name = word(&d,item(&d,ops[pos+5],1),1)?;
+        mismatch(&mut reason,&operation,&name);
+        return None;
+    }
+    if !set(&d,ops[pos+6],&dest,rhs)? { return None; }
+    Some(())
+}
+
+fn computed(d: &[u8], ops: &[usize], start: usize, n: &[u8], slot: &[u8],
+            reason: &mut Writer) -> Option<()> uses alloc {
+    if start >= ops.len() || ops.len()-start < 32 { return None; }
+    let dest = declared(&d,ops[start],b"int64_t")?;
+    let product = declared(&d,ops[start+1],b"int64_t")?;
+    let left = declared(&d,ops[start+2],b"int64_t")?;
+    let right = declared(&d,ops[start+10],b"int64_t")?;
+    if !equal(&dest,&slot) { return None; }
+    let size = var(b"zesizze")?;
+    let value = lit(&n)?;
+    let x = var(&left)?;
+    let y = var(&right)?;
+    let z = var(&product)?;
+    let mut names = pool();
+    binary(&d,&ops,start+3,&mut names,b"ediv_int",&value,&size,&left,&mut reason)?;
+    binary(&d,&ops,start+11,&mut names,b"ediv_int",&value,&size,&right,&mut reason)?;
+    binary(&d,&ops,start+18,&mut names,b"mult_int",&x,&y,&product,&mut reason)?;
+    binary(&d,&ops,start+25,&mut names,b"mult_int",&z,&size,&dest,&mut reason)?;
+    Some(())
+}
+
+fn branch(d: &[u8], ops: &[usize], start: usize, end: usize, s: &Profile, n: &[u8])
+    -> Option<()> uses alloc {
+    if start >= ops.len() || ops.len()-start < 7 { return None; }
+    let v = declared(&d,ops[start],b"int64_t")?;
+    let t = declared(&d,ops[start+2],b"bool")?;
+    let length_name = zname(&s.length)?;
+    let constant = lit(&n)?;
+    let compare = render_two(b"[\"==\",[\"var\",\"@0@\"],@1@]",&v,&constant)?;
+    let next = digits((start+7) as u64)?;
+    let test = render_two(b"[\"test\",[\"not\",[\"var\",\"@0@\"]],@1@]",&t,&next)?;
+    if !set(&d,ops[start+1],&v,var(&length_name)?)? || !set(&d,ops[start+3],&t,compare)?
+        || !exact(&d,ops[start+4],test) || !jump(&d,ops[start+5],end)?
+        || !jump(&d,ops[start+6],start+7)? { return None; }
+    Some(())
+}
+
+fn edge(d: &[u8], ops: &[usize], end: usize, join: usize, out: &[u8],
+        target: &[u8], values: &[u8]) -> Option<()> uses alloc {
+    if end < 5 || end >= ops.len() { return None; }
+    let call = render_two(b"[\"call\",\"@0@\",[@1@]]",&target,&values)?;
+    let exit = digits((end-1) as u64)?;
+    let pending = render_one(b"[\"test\",[\"var\",\"have_exception\"],@0@]",&exit)?;
+    if !set(&d,ops[end-5],&out,call)? || !exact(&d,ops[end-4],pending)
+        || !jump(&d,ops[end-3],ops.len()-1)? || !jump(&d,ops[end-2],end-1)?
+        || !jump(&d,ops[end-1],join)? { return None; }
+    Some(())
+}
+
+fn returns(d: &[u8], ops: &[usize], start: usize, out: &[u8]) -> Option<()> uses alloc {
+    if start >= ops.len() || ops.len()-start < 4 || !set(&d,ops[start],&out,var(b"UNIT")?)?
+        || !jump(&d,ops[start+1],start+2)? { return None; }
+    let mut unit = copy(&out)?;
+    let mut i = start+2;
+    while i < ops.len()-2
+        invariant ops.len() >= 4
+        decreases ops.len()-i
+    {
+        if i >= ops.len() { return None; }
+        if tagged(&d,ops[i],b"\"assign\"") {
+            let next = word(&d,ops[i],1)?;
+            if !set(&d,ops[i],&next,var(&unit)?)? { return None; }
+            unit = next;
+            i = i+1;
+        }
+        if i >= ops.len() || ops.len()-i < 2 || !jump(&d,ops[i],i+2)?
+            || !tagged(&d,ops[i+1],b"\"eval\"") { return None; }
+        let failure = item(&d,ops[i+1],1);
+        if !tagged(&d,failure,b"\"call\"")
+            || !std::json::is_value(&d,item(&d,failure,1),b"\"sail_match_failure\"") { return None; }
+        i = i+2;
+    }
+    if i != ops.len()-2 || i >= ops.len()
+        || !exact(&d,ops[i],render_one(b"[\"return\",[\"var\",\"@0@\"]]",&unit)?) { return None; }
+    Some(())
+}
+
+fn check_calls(d: &[u8], ops: &[usize], start: usize, s: &Profile, calls: &[usize],
+               reason: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let raw = array_offsets(&d,item(&d,0,11))?;
+    let shapes = array_offsets(&d,item(&d,0,14))?;
+    if start > 11132 || raw.len() != 5 || shapes.len() != 5 || calls.len() != 5 || count(&d,item(&d,0,15))? != 5 {
+        return None;
+    }
+    let out = word(&d,raw[0],0)?;
+    let target = word(&d,0,8)?;
+    let dynamic = s.slot != 0;
+    let step = if dynamic { 44usize } else { 12usize };
+    let fallback = start+5*step;
+    if fallback >= ops.len() || s.size == 0 || s.size > 64 { return None; }
+    let mut arms = writer();
+    for j in 0usize..5usize {
+        if start > 11132 || step > 44 || j >= raw.len() || j >= shapes.len() || j >= calls.len() { return None; }
+        let i = start+j*step;
+        let length_value = length(j)?;
+        let n = digits(length_value)?;
+        let expected = render_two(b"[[\"integer_literal\",@0@],[\"other\"]@1@]",&n,&s.tail)?;
+        require(exact(&d,shapes[j],expected),&mut reason,b"changed parent values")?;
+        let ys = item(&d,calls[j],1);
+        let labels = item(&d,calls[j],2);
+        let actual = word(&d,ys,1)?;
+        let label = word(&d,labels,1)?;
+        let c_args = render_three(b"[\"INT64_C(@0@)\",\"@1@\"@2@]",&n,&actual,&s.actuals)?;
+        let output = word(&d,raw[j],0)?;
+        let callee = word(&d,raw[j],1)?;
+        require(equal(&output,&out) && equal(&callee,&target) && exact(&d,ys,c_args)
+            && std::json_value::same(&d,item(&d,raw[j],2),ys),&mut reason,b"wrong C call")?;
+        match branch(&d,&ops,i,i+step,&s,&n) {
+            None => { put(&mut reason,b"length guard or edge"); return None; },
+            Some(_) => {},
+        }
+        if j != 0 { put(&mut arms,b","); }
+        put(&mut arms,b"[");
+        put(&mut arms,&n);
+        put(&mut arms,b",");
+        let mut operand = writer();
+        if dynamic {
+            if i+7 >= ops.len() || !equal(&label,b"dimension_temp") { return None; }
+            computed(&d,&ops,i+7,&n,&actual,&mut reason)?;
+            put(&mut arms,b"null");
+            let rhs = var(&actual)?;
+            put(&mut operand,&rhs);
+        } else {
+            if length_value > 2048 || s.size == 0 || s.size > 64 { return None; }
+            let quotient = length_value/s.size;
+            if quotient > 2048 { return None; }
+            // At most 2048 * 2048 * 64 by the checks above.
+            let folded = digits(quotient *% quotient *% s.size)?;
+            let literal = render_one(b"INT64_C(@0@)",&folded)?;
+            if !equal(&label,b"dimension_literal") || !equal(&actual,&literal) { return None; }
+            put(&mut arms,&folded);
+            let rhs = lit(&folded)?;
+            put(&mut operand,&rhs);
+        }
+        put(&mut arms,b"]");
+        let rhs = finish(operand)?;
+        let constant = lit(&n)?;
+        let values = render_three(b"@0@,@1@@2@",&constant,&rhs,&s.variables)?;
+        match edge(&d,&ops,i+step,fallback+2,&out,&target,&values) {
+            None => { put(&mut reason,b"wrong call edge"); return None; },
+            Some(_) => {},
+        }
+    }
+    returns(&d,&ops,fallback,&out)?;
+    finish(arms)
+}
+
+fn row(d: &[u8], reason: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    if count(&d,0)? != 17 { return None; }
+    let fields = array_offsets(&d,item(&d,0,2))?;
+    let calls = array_offsets(&d,item(&d,0,6))?;
+    let s = source(&d,&fields,&calls,&mut reason)?;
+    let ops = array_offsets(&d,item(&d,0,16))?;
+    entered(&d,&fields,&ops)?;
+    match gate(&d,&ops,&s) {
+        None => { put(&mut reason,b"wrong C length or feature gate"); return None; },
+        Some(_) => {},
+    }
+    let start = bindings(&d,&ops,&s,&mut reason)?;
+    let arms = check_calls(&d,&ops,start,&s,&calls,&mut reason)?;
+    let mut row = writer();
+    put(&mut row,b"{\"length\":\"");
+    put(&mut row,&s.length);
+    put(&mut row,b"\",\"feature\":\"");
+    put(&mut row,&s.feature);
+    put(&mut row,b"\",\"size\":");
+    number(&mut row,s.size);
+    put(&mut row,b",\"target\":");
+    put_json(&mut row,&d,item(&d,0,8))?;
+    put(&mut row,b",\"arms\":[");
+    put(&mut row,&arms);
+    put(&mut row,b"],\"tail\":[");
+    if s.tail.len() > 0 { put(&mut row,&s.tail[1..s.tail.len()]); }
+    put(&mut row,b"],\"instructions\":");
+    number(&mut row,ops.len() as u64);
+    put(&mut row,b",\"size_slot\":");
+    if s.slot == 0 { put(&mut row,b"null"); } else { number(&mut row,s.slot as u64); }
+    put(&mut row,b",\"parent_shapes\":");
+    put_json(&mut row,&d,item(&d,0,15))?;
+    put(&mut row,b"}\n");
+    finish(row)
+}
+
+pub fn decoder(d: &[u8]) -> Result<Vec<u8>,Vec<u8>> {
+    if d.len() < 17 { return Err(vec_new()); }
+    let mut reason = writer();
+    let output = row(&d,&mut reason);
+    match output {
+        Some(record) => { if record.len() > 0 { return Ok(record); } },
+        None => {},
+    }
+    match finish(reason) {
+        Some(note) => Err(note),
+        None => Err(vec_new()),
+    }
+}

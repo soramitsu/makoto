@@ -5,7 +5,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 project=$(cd "$here/../../../lean" && pwd -P)
 usage() {
-    echo 'usage: bash resolve.sh [-I SEARCH_DIR ...] [--root ARTIFACT_DIR ...] -- SEED.olean ...' >&2
+    echo 'usage: bash resolve.sh [--graph] [-I SEARCH_DIR ...] [--root ARTIFACT_DIR ...] -- SEED.olean ...' >&2
     exit 2
 }
 stage=$(mktemp -d)
@@ -14,8 +14,10 @@ trap 'exit 1' HUP INT TERM
 stage=$(cd "$stage" && pwd -P)
 : >"$stage/roots"
 search=
+step=step
 while (( $# )); do
     case $1 in
+        --graph) step=graph; shift ;;
         -I|--root)
             (( $# >= 2 )) || usage
             dir=$(cd "$2" && pwd -P)
@@ -64,7 +66,7 @@ observe() {
 
 observe "$stage/Imports.lean"
 while :; do
-    "$reader" step "$stage/task" "$stage/request" >"$stage/reply"
+    "$reader" "$step" "$stage/task" "$stage/request" >"$stage/reply"
     if [[ ! -f $stage/request ]]; then
         cat "$stage/reply"
         break

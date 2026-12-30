@@ -6,11 +6,11 @@ import z3 as z
 
 if __package__:
     from . import decode_bodies as bodies, execute_bodies
-    from . import sail_correspondence as sc
+    from . import isa_crosscheck, vector_sail
 else:
     import decode_bodies as bodies
     import execute_bodies
-    import sail_correspondence as sc
+    import isa_crosscheck, vector_sail
 
 check = bodies.check
 NAMES = {i: n for n, i in bodies.TARGETS.items() if 1 <= i <= 5}
@@ -18,10 +18,10 @@ NAMES = {i: n for n, i in bodies.TARGETS.items() if 1 <= i <= 5}
 
 def inputs(sail, snapshot, obs):
     raw = bodies.read(sail, 3 << 20, "no Sail source")
-    check(bodies.digest(raw) == sc.SAIL_SHA256, "not the declared instruction source")
+    check(bodies.digest(raw) == isa_crosscheck.SAIL_SHA256, "not the declared instruction source")
     text = raw.decode()
-    model = sc.hidden_dispatch.model(snapshot)
-    spans = sc.vector_hidden.boundaries(model)
+    model = vector_sail.model(snapshot)
+    spans = vector_sail.boundaries(model)
     pairs = {}
     for i, name in NAMES.items():
         pair = bodies.extract(text, model, spans, execute_bodies.symbol(name))

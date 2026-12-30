@@ -1,0 +1,84 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::repeat;
+use std::little_endian::load32;
+use std::sha256::hex;
+
+pub fn recognized(image: &[u8], live: bool) -> bool {
+    if image.len() == 0 || image.len() > 1048576 { return false; }
+    let digest = hex(&image);
+    equal(&digest,b"a53af1f7dcca9294ccf170d4cde4f04846d297b90104b02cc95ebbcde16d3a4f") ||
+        (!live && equal(&digest,b"217c1092f895f54c8d8ff79fd05fb857100483fa3fef1d2b1d623051bcd3a0e7"))
+}
+
+fn mark(marks: &mut [u8], data: &[u8]) -> Option<()> {
+    if data.len() == 0 || data.len() > 8000000 || data.len()%4 != 0 { return None; }
+    for i in 0usize..data.len()/4 {
+        if i >= 2000000 { return None; }
+        let offset = load32(&data,i*4) as usize;
+        let word = offset/4;
+        if offset%4 != 0 || word >= marks.len() { return None; }
+        marks[word] = 1;
+    }
+    Some(())
+}
+
+fn encode(image: &[u8], marks: &[u8], full: bool) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(d) => d.len() > 0, None => true, }
+{
+    let mut words: Vec<u64> = vec_new();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..marks.len() {
+        if marks[i] == 0 { continue; }
+        if i >= 262144 { return None; }
+        let at = i*4;
+        if at >= image.len() || image.len()-at < 4 { return None; }
+        let word = load32(&image,at) as u64;
+        if words.len() > 0 { put(&mut out,b","); }
+        let ok = vec_try_reserve(&mut words,1);
+        if !ok { return None; }
+        vec_push(&mut words,word);
+        put(&mut out,b"["); number(&mut out,0x100174000u64 + at as u64);
+        put(&mut out,b","); number(&mut out,word); put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let n = std::u64_set::normalize(&mut words);
+    if full && (words.len() != 971 || n != 808) { return None; }
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+pub fn fragment(image: &[u8], offsets: &[u8]) -> Option<Vec<u8>> {
+    if image.len() > 1048576 { return None; }
+    let mut marks = repeat(0,image.len()/4)?;
+    mark(&mut marks,&offsets)?;
+    encode(&image,&marks,false)
+}
+
+pub fn sites(image: &[u8], segments: &[u8]) -> Option<Vec<u8>> {
+    if !recognized(&image,false) || segments.len() == 0 { return None; }
+    let mut marks = repeat(0,image.len()/4)?;
+    let mut trace = std::sha256::stream();
+    let mut count = 0usize;
+    for i in 0usize..33 {
+        let id = std::decimal::digits(i as u64)?;
+        let name = std::bytes::concat(&id,b"/pc.bin")?;
+        let path = match std::path::join(&segments,&name) { Ok(p) => p, Err(_) => { return None; }, };
+        let data = match std::file_snapshot::read(&path,8000000) { Ok(b) => b, Err(_) => { return None; }, };
+        if data.len() > 8000000 || count > 80279916 || data.len() > 80279916-count { return None; }
+        count += data.len();
+        let ok = std::sha256::update(&mut trace,&data);
+        if !ok { return None; }
+        mark(&mut marks,&data)?;
+    }
+    let digest = std::sha256::finalize(&trace)?;
+    if count != 80279916 || !equal(&digest,b"e45c62c5aa623a6dc734502082919ff19d0f523e3aa8950922a346ef53d03288") {
+        return None;
+    }
+    encode(&image,&marks,true)
+}

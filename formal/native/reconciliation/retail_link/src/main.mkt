@@ -1,0 +1,49 @@
+mod state;
+mod frames;
+mod runs;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::little_endian::load64;
+use std::bytes::equal;
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"snapshot") {
+        let file = path_argument(2)?;
+        match std::file_snapshot::read(&file,0x84000) {
+            Ok(data) => { print_bytes(&data); return Some(()); },
+            Err(_) => { eprint_bytes(b"invalid chain\n"); return None; },
+        }
+    }
+    if equal(&mode,b"audit") || equal(&mode,b"execute") {
+        let code = read_argument(2,0x84000)?;
+        let data = read_argument(3,50001632)?;
+        let version = path_argument(4)?;
+        let report = frames::audit(&code,&data,&version,equal(&mode,b"execute"))?;
+        print_bytes(&report);
+        return Some(());
+    }
+    if equal(&mode,b"incoming") {
+        let data = read_argument(2,4992)?;
+        if data.len() != 4992 { return None; }
+        state::incoming(&data[0..784],&data[784..4880],load64(&data,4880),
+                        load64(&data,4888),&data[4896..4992])?;
+    } else if equal(&mode,b"stop") {
+        let data = read_argument(2,16)?;
+        if data.len() != 16 { return None; }
+        frames::reached(&data[0..8],load64(&data,8))?;
+    } else if equal(&mode,b"boundary") {
+        let first = read_argument(2,784)?;
+        let second = read_argument(3,784)?;
+        state::registers(&first,&second)?;
+        let a = read_argument(4,1048576)?;
+        let b = read_argument(5,1048576)?;
+        state::object(0,&a,&b)?;
+    } else { return None; }
+    print_bytes(b"ok\n");
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => 1, }
+}

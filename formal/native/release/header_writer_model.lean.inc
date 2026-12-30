@@ -84,8 +84,15 @@ theorem spec_source (l start size j : BitVec 64) (schema : BitVec 128) (old : Bi
   simp only [n40,n23,n31,n6,n22]
   have hl1 : l=1 ↔ l.toNat=1 := eql l 1 (by decide)
   have hl2 : l=2 ↔ l.toNat=2 := eql l 2 (by decide)
-  HAVE_EQUIVALENCES
-  simp only [hl1,hl2,J_BYTE_EQUIVALENCES]
+  have h0 : j=0 ↔ j.toNat=0 := eql j 0 (by decide)
+  have h1 : j=1 ↔ j.toNat=1 := eql j 1 (by decide)
+  have h2 : j=2 ↔ j.toNat=2 := eql j 2 (by decide)
+  have h3 : j=3 ↔ j.toNat=3 := eql j 3 (by decide)
+  have h4 : j=4 ↔ j.toNat=4 := eql j 4 (by decide)
+  have h5 : j=5 ↔ j.toNat=5 := eql j 5 (by decide)
+  have h22 : j=22 ↔ j.toNat=22 := eql j 22 (by decide)
+  have h39 : j=39 ↔ j.toNat=39 := eql j 39 (by decide)
+  simp only [hl1,hl2,h0,h1,h2,h3,h4,h5,h22,h39]
   by_cases sz : 23 ≤ j.toNat ∧ j.toNat < 31 <;> by_cases sc : 6 ≤ j.toNat ∧ j.toNat < 22 <;>
     simp only [sz,sc,true_and,false_and,and_true,and_false,if_true,if_false] <;> try rfl
   all_goals try (exfalso; omega)

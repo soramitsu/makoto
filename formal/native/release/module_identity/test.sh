@@ -35,6 +35,18 @@ jq -e '.archive=={
     Beta:{object_sha256:"2",source_sha256:"b"},
     "Support.Leaf":{object_sha256:"3",source_sha256:"c"}
 }' result >/dev/null
+if "$exe" graph input request > bad 2> err || [ -s bad ] ||
+    ! grep -q 'ambiguous module origin Beta' err; then
+    echo 'expected ambiguous source paths to fail for graph consumers' >&2
+    exit 1
+fi
+jq -c '.imports[-1]="/archive/Beta.olean" |
+    .observations[0][0]="/archive/Beta.olean" | .observations|=.[0:3]' input >unique
+"$exe" graph unique request >graph
+jq -e --slurpfile result result '
+    .objects==$result[0].archive and
+    .graph=={Alpha:["Beta"],Beta:["Support.Leaf"],"Support.Leaf":[]} and
+    .sources=={Alpha:"/archive/sub/Alpha.lean",Beta:"/archive/Beta.lean","Support.Leaf":"/project/Support/Leaf.lean"}' graph >/dev/null
 jq -cS '[.archive,.archive]' result > identical
 "$exe" compare identical | grep -qx ok
 jq -cS '[.archive,(.archive|.Beta.object_sha256="x"),"Beta"]' result > stale
@@ -77,6 +89,8 @@ observe() {
     bash "$here/resolve.sh" -I 'archive with spaces' -I deps -- 'archive with spaces/Root.olean'
 }
 observe >archive
+bash "$here/resolve.sh" --graph -I 'archive with spaces' -I deps -- 'archive with spaces/Root.olean' >linked
+jq -e --slurpfile data archive '.objects==$data[0] and .graph=={Leaf:[],Root:["Leaf"]}' linked >/dev/null
 jq -e 'keys == ["Leaf","Root"]' archive >/dev/null
 for file in deps/Leaf 'archive with spaces/Root'; do
     source_hash=$(shasum -a 256 "$file.lean" | cut -d' ' -f1)

@@ -18,6 +18,7 @@ from the repository root with jq and shasum.
 sh formal/native/reconciliation/mops_trials/test.sh
 sh formal/native/reconciliation/mops_observer/test.sh
 sh formal/native/reconciliation/mops_setup/test.sh
+sh formal/native/reconciliation/mops_dispatch/test.sh
 ```
 
 The archive check authenticates the
@@ -58,9 +59,10 @@ The expected SHA-256 of `report.json` is
 
 ## Dispatch and stage checks
 
-[The dispatch reader](integrated_memory_binding.py) compares the Sail
-and C A64 routes and LoadStore rows. It tests the order of all preceding
-guards while leaving the three five-bit register fields free. The table
+[The host](integrated_memory.py) compares the Sail and C A64 routes and
+LoadStore rows. [The dispatch reader](mops_dispatch/README.md) tests
+all preceding guards in order while leaving the three five-bit
+register fields free. The table
 in `words.json` covers 40 options × 3 stages × 4 size fields. A SET or
 SETG encoding first selects CPYF or CPY with `op1 = 3`. For `sz = 0`
 the copy decoder raises `Error_See` and the retried scan reaches the

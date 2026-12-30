@@ -1,0 +1,178 @@
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::decimal_words_le;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::json::field;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_order::sorted_ascii;
+use std::sha256::hex;
+use std::core_ranges::Entry;
+
+fn site(ids: &[u8], ranges: &[u8], limit: usize, name: &[u8]) -> Option<Entry> uses alloc {
+    let id = unsigned(&ids,field(&ids,0,&name))?;
+    let entry = std::core_ranges::find(&ranges,id,limit)?;
+    if entry.pc%4 != 0 || entry.start%4 != 0 || entry.end%4 != 0 { return None; }
+    Some(entry)
+}
+
+fn program(image: &[u8], entry: &Entry) -> Option<Vec<u8>> uses alloc {
+    if entry.start >= entry.end || entry.end > image.len() || entry.end-entry.start > 384 { return None; }
+    let mut out = writer();
+    decimal_words_le(&mut out,&image[entry.start..entry.end],false);
+    let code = finish(out)?;
+    let address = std::decimal::digits(entry.pc)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"pc",&address,false)?;
+    add(&mut fields,b"code",&code,false)?;
+    object(&fields)
+}
+
+pub fn request(keys: &[u8], table: &[u8], image: &[u8], template: &[u8], edits: &[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 || template.len() == 0 { return None; }
+    let ids = sorted_ascii(&keys)?;
+    let ranges = std::json_text::compact(&table)?;
+    let get = site(&ids,&ranges,image.len(),b"payload::get_prefix")?;
+    let span = site(&ids,&ranges,image.len(),b"payload::put_span")?;
+    let utf = site(&ids,&ranges,image.len(),b"simdutf8::valid_utf8")?;
+    let read = site(&ids,&ranges,image.len(),b"payload::read_string")?;
+    let write = site(&ids,&ranges,image.len(),b"payload::write_string")?;
+    let mut targets: Vec<u8> = vec_new();
+    let prefix = std::decimal::digits(get.pc)?;
+    let helper = std::decimal::digits(span.pc)?;
+    let validator = std::decimal::digits(utf.pc)?;
+    add(&mut targets,b"get",&prefix,false)?;
+    add(&mut targets,b"put",&helper,false)?;
+    add(&mut targets,b"utf",&validator,false)?;
+    let linked = object(&targets)?;
+    let reader = program(&image,&read)?;
+    let encoder = program(&image,&write)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"targets",&linked,false)?;
+    add(&mut fields,b"template",&template,true)?;
+    add(&mut fields,b"edits",&edits,false)?;
+    add(&mut fields,b"read_string",&reader,false)?;
+    add(&mut fields,b"write_string",&encoder,false)?;
+    object(&fields)
+}
+
+// The shell consumes an archive basename via command substitution.
+fn folder(name: &[u8]) -> bool {
+    if !std::bytes::starts_with(&name,b"proofs-") { return false; }
+    for i in 0usize..name.len() {
+        if i >= name.len() || name[i] == 0 || name[i] == 10 || name[i] == 13 || name[i] == 47 { return false; }
+    }
+    true
+}
+
+pub fn directory(receipt: &[u8]) -> Option<Vec<u8>> {
+    if receipt.len() < 2 { return None; }
+    let doc = sorted_ascii(&receipt)?;
+    let theorem = string(&doc,field(&doc,0,b"theorem"))?;
+    if !equal(&theorem,b"Norito.Release.Utf8Complete.validator") { return None; }
+    let pos = field(&doc,0,b"proof_directory");
+    if pos == doc.len() { return std::bytes::copy(b"."); }
+    let name = string(&doc,pos)?;
+    if !equal(&name,b".") && !folder(&name) { return None; }
+    Some(name)
+}
+
+fn stamp(fields: &mut Vec<u8>, name: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let hash = hex(&data);
+    add(&mut fields,&name,&hash,true)
+}
+
+pub fn inputs(public: &[u8], archived: &[u8], image: &[u8], core: &[u8]) -> Option<[u8;64]> {
+    if public.len() < 2 || archived.len() < 2 { return None; }
+    let doc = sorted_ascii(&public)?;
+    let other = sorted_ascii(&archived)?;
+    if !equal(&doc,&other) { return None; }
+    let binary = hex(&image);
+    let program = hex(&core);
+    let claimed = string(&doc,field(&doc,0,b"image_sha256"))?;
+    let checked = string(&doc,field(&doc,field(&doc,0,b"signed"),b"checked_core_sha256"))?;
+    if !equal(&binary,&claimed) || !equal(&program,&checked) { return None; }
+    Some(binary)
+}
+
+pub fn receipt(public: &[u8], archived: &[u8], image: &[u8], core: &[u8], packet: &[u8],
+               source: &[u8], compiled: &[u8], archive: &[u8], stage: &[u8]) -> Option<Vec<u8>> {
+    if compiled.len() == 0 || source.len() == 0 || archive.len() == 0 || !folder(&stage) { return None; }
+    let name = directory(&public)?;
+    if !equal(&name,b".") {
+        let leaf = std::path::file_name(&archive)?;
+        if !equal(&name,&leaf) { return None; }
+    }
+    let binary = inputs(&public,&archived,&image,&core)?;
+    let data = std::json_text::compact(&packet)?;
+    let rendered = string(&data,item(&data,0,0))?;
+    if !equal(&rendered,&source) { return None; }
+    let report = std::json_value::encoded(&data,item(&data,0,1))?;
+    let mut fields: Vec<u8> = vec_new();
+    stamp(&mut fields,b"public_receipt_sha256",&archived)?;
+    add(&mut fields,b"public_proof_directory",&archive,true)?;
+    add(&mut fields,b"image_sha256",&binary,true)?;
+    stamp(&mut fields,b"proof_sha256",&source)?;
+    stamp(&mut fields,b"proof_object_sha256",&compiled)?;
+    add(&mut fields,b"theorems",b"[\"Norito.Release.Utf8Callers.readPhysical\",\"Norito.Release.Utf8Callers.writePhysical\"]",false)?;
+    add(&mut fields,b"remaining_call_results",b"[\"payload::get_prefix\",\"payload::put_span\"]",false)?;
+    add(&mut fields,b"proof_directory",&stage,true)?;
+    let extra = object(&fields)?;
+    let value = std::json_members::overlay(&report,&extra)?;
+    let pretty = std::json_text::indented(&value,2)?;
+    let mut out = writer();
+    put(&mut out,&pretty);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn row(fields: &mut Vec<u8>, ids: &[u8], ranges: &[u8], image: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let key = std::template::render_one(b"payload::@0@",&name)?;
+    let entry = site(&ids,&ranges,image.len(),&key)?;
+    let body = program(&image,&entry)?;
+    add(&mut fields,&name,&body,false)
+}
+
+pub fn tagged(keys: &[u8], table: &[u8], image: &[u8], template: &[u8], control: &[u8],
+              alternate: &[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 || template.len() == 0 || control.len() == 0 || alternate.len() == 0 { return None; }
+    let ids = sorted_ascii(&keys)?;
+    let ranges = std::json_text::compact(&table)?;
+    let get = site(&ids,&ranges,image.len(),b"payload::get_prefix")?;
+    let span = site(&ids,&ranges,image.len(),b"payload::put_span")?;
+    let prefix = std::decimal::digits(get.pc)?;
+    let helper = std::decimal::digits(span.pc)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"get",&prefix,false)?;
+    add(&mut fields,b"put",&helper,false)?;
+    add(&mut fields,b"template",&template,true)?;
+    add(&mut fields,b"control",&control,true)?;
+    add(&mut fields,b"alternate",&alternate,true)?;
+    row(&mut fields,&ids,&ranges,&image,b"get_tagged")?;
+    row(&mut fields,&ids,&ranges,&image,b"read_option")?;
+    row(&mut fields,&ids,&ranges,&image,b"read_result")?;
+    row(&mut fields,&ids,&ranges,&image,b"put_tagged")?;
+    row(&mut fields,&ids,&ranges,&image,b"write_option")?;
+    row(&mut fields,&ids,&ranges,&image,b"write_result")?;
+    object(&fields)
+}
+
+fn change(doc: &[u8], name: &[u8], reader: bool) -> Option<Vec<u8>> uses alloc {
+    let i = std::core_ranges::function_id(&doc,b"payload",&name)?;
+    let entry = item(&doc,field(&doc,0,b"fns"),i as usize);
+    let pos = field(&doc,entry,b"ensures");
+    let clauses = std::json_value::encoded(&doc,pos)?;
+    let replacement = mutate::alternate(&clauses,reader)?;
+    std::json_edit::replace_value(&doc,pos,&replacement)
+}
+
+pub fn changed(program: &[u8]) -> Option<Vec<u8>> {
+    if program.len() < 2 { return None; }
+    let doc = std::json_text::compact(&program)?;
+    let edited = change(&doc,b"read_option",true)?;
+    change(&edited,b"write_option",false)
+}

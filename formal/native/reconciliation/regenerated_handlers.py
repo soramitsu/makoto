@@ -10,18 +10,19 @@ import argparse
 from collections import Counter
 import json
 from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
 import re
 
 if __package__:
     from . import regenerated_projection as projection, regenerated_tokens, regenerated_binding as rb
-    from . import sail_correspondence as sc, execute_bodies, decode_bodies as bodies
+    from . import execute_bodies, decode_bodies as bodies
     from . import body_scratch, memory_single, memory_alignment, memory_offset
     from . import memory_sources, branch_operands_source as branch
 else:
     import regenerated_projection as projection
     import regenerated_tokens
     import regenerated_binding as rb
-    import sail_correspondence as sc
     import execute_bodies
     import decode_bodies as bodies
     import body_scratch, memory_single, memory_alignment, memory_offset
@@ -49,18 +50,18 @@ def same_files(proofs, files):
 def dispatch_slots(model, spans, tables, current):
     """Pair each SEE guard with its own two global integers.
 
-    generated_guard has already matched the ordered copy and tag comparison.
+    The native guard reader matched the ordered copy and tag comparison.
     Check uniform types and isolation across clauses and the whole model,
     including the initialization and reverse-order destruction calls.
     """
     expected, hooks, rows = Counter(), set(), {}
-    for group, count in sc.GROUPS.items():
+    for group, count in regenerated_tokens.group_sizes().items():
         name = ("z__DecodeA64_"+group).encode()
         start, end = spans[name]
         body = model[start:end]
         cells = set()
         rows[group] = []
-        clauses = sc.generated_cases(body.decode(), group, sail019=current)
+        clauses = regenerated_tokens.decoder_cases(body, group, current)
         for (clause, *_), (tag, *_) in zip(clauses, tables[group], strict=True):
             refs = rb.SLOT.findall(clause.encode())
             check(len(refs) == 5, "unexpected dispatch scratch use")
@@ -94,15 +95,18 @@ def read_handlers(proofs, obs, data, model, sail, *, current):
     """Read an authenticated input using the selected C backend dialect."""
     text = data.decode("ascii")
     spans = {name.encode(): (sl.start, sl.stop) for name, sl in regenerated_tokens.index(model).items()}
-    tables, calls, additional = sc.source_tables(text)
-    generated = sc.generated_tables(model, spans, calls, additional, sail019=current)
+    with TemporaryDirectory(prefix="dispatch-tables-") as work:
+        root = Path(work)
+        (root/"armv9.c").write_bytes(model)
+        (root/"instrs64.sail").write_bytes(data)
+        subprocess.run(["sh", bodies.HERE/"sail_arguments/project.sh", root, str(int(current))], check=True)
+        source, generated, exports = json.loads(regenerated_tokens._reader("sail_arguments", "projected", root))
+    tables, calls, _ = source
     slots = dispatch_slots(model, spans, generated, current)
-    sc.check_offsets(text, model, spans, calls, sail019=current)
-    exports = {"Sail"+k: sc.render_table(k, tables[k], generated[k]).decode() for k in tables}
     reserved = exports.pop("SailReserved")
     check(reserved.encode() == pin.read(bodies.HERE/"SailReserved.lean", 1 << 16),
           "different reserved source")
-    normalized = [(tag, mask, value, [(lo, 64-shift) for shift,lo in fields])
+    normalized = [[tag, mask, value, [[lo, 64-shift] for shift,lo in fields]]
                   for tag,mask,value,fields in generated["Reserved"]]
     check(normalized == tables["Reserved"] and all(
           0 <= lo and 1 <= width <= 32 and lo+width <= 32
@@ -111,7 +115,8 @@ def read_handlers(proofs, obs, data, model, sail, *, current):
     print("Reconstructed six tables and relative offsets.", flush=True)
     sites = [(int(a, 16), int(b, 16)) for a, b in re.findall(
         r"\((0x\w+), (0x\w+)\)", proofs["HiddenRegisters"].split("def sites :", 1)[1])]
-    result = sc.inventory(tables, additional, sites)
+    result = json.loads(regenerated_tokens.run_checker(regenerated_tokens.ARGUMENTS, ["inventory"],
+                                                       [canonical(source), canonical(sites)]))
     definitions = {tag: bodies.extract(text, model, spans, name)
                    for name, (_, tag) in calls.items() if str(tag) in result["first_tags"]}
     programs, requests = bodies.compare_decoders(sites, tables, definitions)

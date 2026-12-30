@@ -1,0 +1,94 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+
+fn push(words: &mut Vec<u64>, pc: u64) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut words,1);
+    if !room { return None; }
+    vec_push(&mut words,pc);
+    Some(())
+}
+
+fn append(words: &mut Vec<u64>, d: &[u8], positions: usize, writes: bool) -> Option<()> uses alloc {
+    let values = array_offsets(&d,positions)?;
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let pos = if writes { field(&d,values[i],b"pc") } else { values[i] };
+        let pc = unsigned(&d,pos)?;
+        push(&mut words,pc)?;
+    }
+    Some(())
+}
+
+fn normalized(words: &mut [u64]) -> Option<Vec<u64>> uses alloc {
+    let n = std::u64_set::normalize(&mut words);
+    if n > words.len() { return None; }
+    let mut out: Vec<u64> = vec_new();
+    let room = vec_try_reserve(&mut out,n);
+    if !room { return None; }
+    vec_extend_from_slice(&mut out,&words[0..n]);
+    Some(out)
+}
+
+pub fn at(d: &[u8], row: usize) -> Option<Vec<u64>> {
+    if row >= d.len() { return None; }
+    let mut words: Vec<u64> = vec_new();
+    append(&mut words,&d,field(&d,row,b"indirect_store_pcs"),false)?;
+    normalized(&mut words)
+}
+
+pub fn collect(d: &[u8], group: &[u8]) -> Option<Vec<u64>> {
+    if d.len() == 0 || group.len() == 0 { return None; }
+    let mut words: Vec<u64> = vec_new();
+    let arguments = equal(&group,b"arguments");
+    let tags = equal(&group,b"tags");
+    let scalar = equal(&group,b"scalar");
+    if arguments || tags || equal(&group,b"direct") {
+        let p = if tags { field(&d,0,b"entries") } else { field(&d,0,b"routines") };
+        let rows = array_offsets(&d,p)?;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let r = rows[i];
+            if arguments { append(&mut words,&d,field(&d,r,b"writes"),true)?; }
+            else if tags { append(&mut words,&d,field(&d,r,b"store_pcs"),false)?; }
+            else { append(&mut words,&d,field(&d,r,b"indirect_store_pcs"),false)?; }
+        }
+    } else if equal(&group,b"arrays") || equal(&group,b"copies") || equal(&group,b"sha") ||
+              equal(&group,b"prefixes") || scalar {
+        let rows = std::json_value::member_offsets(&d,field(&d,0,b"entries"))?;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let r = rows[i].value;
+            if scalar {
+                append(&mut words,&d,field(&d,r,b"store_pcs"),false)?;
+                append(&mut words,&d,field(&d,r,b"excluded_stores"),false)?;
+            } else {
+                append(&mut words,&d,field(&d,r,b"indirect_store_pcs"),false)?;
+            }
+        }
+    } else if equal(&group,b"choices") {
+        append(&mut words,&d,field(&d,0,b"additional_store_pcs"),false)?;
+    } else if equal(&group,b"header") || equal(&group,b"result") || equal(&group,b"frame") ||
+              equal(&group,b"literal") || equal(&group,b"crc") {
+        append(&mut words,&d,field(&d,0,b"indirect_store_pcs"),false)?;
+    } else { return None; }
+    normalized(&mut words)
+}
+
+pub fn guarded(d: &[u8], raw: &[u64]) -> Option<Vec<u64>> {
+    if d.len() == 0 { return None; }
+    let rows = array_offsets(&d,field(&d,0,b"entries"))?;
+    let mut words: Vec<u64> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let first = unsigned(&d,field(&d,rows[i],b"save"))?;
+        let last = unsigned(&d,field(&d,rows[i],b"check"))?;
+        if first >= last { return None; }
+        for j in 0usize..raw.len() {
+            if j >= raw.len() { return None; }
+            if raw[j] > first && raw[j] < last { push(&mut words,raw[j])?; }
+        }
+    }
+    normalized(&mut words)
+}

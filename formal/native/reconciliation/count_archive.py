@@ -5,9 +5,7 @@ For a fresh native replay and locked rebuild run carry_run.py --variant count se
 """
 import argparse
 import json
-from collections import Counter
 from pathlib import Path
-import re
 import shutil
 from tempfile import TemporaryDirectory
 
@@ -56,7 +54,7 @@ def sources(root):
         files = verify.inventory(work / "package")
         require(len(files) == 8 and files == verify.inventory(root / "package"),
                 "different prepared count-first package")
-        verify.source.check(base / "package")
+        verify.check_source(base / "package")
         room.carry_run.check_source(root / "carry/package", base, work / "carry")
         previous = carry_run.project("room", capacity / "package", base, work / "room",
                                               root / "pay-run")
@@ -93,51 +91,7 @@ def replay(root, current):
 
 
 def controls(root):
-    return check_controls(root, 43, carry_run.RELEASES["count"]["core"], carry_run.RELEASES["count"]["total"],
-                          "2094bd598ec716f8cc3d5d07959387de4b03435a1d778960cb1287edd9211dba")
-
-
-def check_controls(root, count, baseline_core, total, expected_digest):
-    # The regenerated driver contains literal dictionaries and dict(...) entries.
-    # Read only their ordered names and owners. Never import the archived script.
-    script = (root / "package/rejection/mutants.py").read_text()
-    names = re.findall(r"""^\s*(?:\{'name': '|name=")([\w-]+)""", script, re.MULTILINE)
-    owners = re.findall(r"""(?:'function': '|function=")(reconciliation::\w+)""", script)
-    require(len(names) == len(set(names)) == len(owners) == count, "mutation inventory changed")
-    folder = root / "mutations"
-    require({p.name for p in folder.iterdir()} ==
-            {"baseline.log", "summary.tsv", *(name + ".log" for name in names)},
-            "unexpected mutation files")
-    initial = (folder / "baseline.log").read_text()
-    require("# exit status: 0\n" in initial and f"Core {baseline_core})" in initial and
-            f"proof replay accepted all {total} obligations (makoto-linear/4)" in initial
-            and "error[" not in initial, "unverified mutation baseline")
-    rows = ["baseline\tACCEPTED\texit=0\t0 open\t-\t-\t-"]
-    cores = {baseline_core}
-    for name, owner in zip(names, owners):
-        text = (folder / (name + ".log")).read_text()
-        require(text.startswith(f"# mutant: {name}\n") and
-                f"# function changed: {owner}\n# exit status: 1\n" in text,
-                "unexpected control header " + name)
-        [core] = re.findall(r"Core (sha256:[0-9a-f]{64})\)", text)
-        require(core not in cores, "repeated mutation Core " + name)
-        cores.add(core)
-        opened = re.findall(r"^error\[K0201\]: open obligation `([^`]+)` \(([^)]+)\)", text, re.M)
-        require(opened and all(key.startswith(owner + "#") for key, _ in opened),
-                "no matching rejection in edited function " + name)
-        n = len(opened)
-        codes = re.findall(r"^error\[([A-Z]\d+)\]", text, re.M)
-        expect(name + " errors", codes, ["K0201"] * n + ["K0208"])
-        kinds = Counter(kind for _, kind in opened)
-        counts = ", ".join(f"{k} x{v}" for k, v in sorted(kinds.items()))
-        ids = ", ".join(f"{key} ({kind})" for key, kind in opened)
-        rows.append(f"{name}\tREJECTED\texit=1\t{n} open\t{n} of {owner} [{counts}]\t"
-                    f"K0201x{n} K0208x1\t{ids}")
-    expect("diagnostic summary", (folder / "summary.tsv").read_text().splitlines()[1:], rows)
-    expect("source controls", (root / "checks/mutations.log").read_text().splitlines(), rows)
-    expect("diagnostic identities", verify.digest(verify.source.canonical(verify.inventory(folder))),
-           expected_digest)
-    return len(names)
+    return verify.source_rejections(root, "count")
 
 
 def proofs(root, previous, grouped_projection, current):

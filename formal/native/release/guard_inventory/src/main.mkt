@@ -2,6 +2,10 @@
 // original, conditional statements of the individual memory proofs.
 mod protection;
 mod flow;
+mod transfers;
+mod claims;
+mod summary;
+mod archive;
 use flow::failure_image;
 use protection::protected_calls;
 use std::byte_writer::Writer;
@@ -843,6 +847,67 @@ fn run() -> Option<Vec<u8>>
     let n = os_arg(1, &mut mode);
     if n <= 0 { return None; }
     let mut extra = [0u8;1];
+    if equal(&mode[0..n as usize],b"stage") {
+        let last = os_arg(5,&mut extra);
+        if last != -2 { return None; }
+        let manifest = input(2)?;
+        let root = std::file_args::path_argument(3)?;
+        let dir = std::file_args::path_argument(4)?;
+        return archive::stage(&manifest,&root,&dir);
+    }
+    if equal(&mode[0..n as usize],b"domains") {
+        let last = os_arg(6,&mut extra);
+        if last != -2 { return None; }
+        let manifest = input(2)?;
+        let root = std::file_args::path_argument(3)?;
+        let core = input(4)?;
+        let dir = std::file_args::path_argument(5)?;
+        return archive::domains(&manifest,&root,&core,&dir);
+    }
+    if equal(&mode[0..n as usize],b"publish") {
+        let last = os_arg(10,&mut extra);
+        if last != -2 { return None; }
+        let packet = input(2)?;
+        let binding = input(3)?;
+        let protected = input(4)?;
+        let core = input(5)?;
+        let manifest = input(6)?;
+        let original = std::file_args::path_argument(7)?;
+        let out = std::file_args::path_argument(8)?;
+        let dir = std::file_args::path_argument(9)?;
+        let relative = std::path::relative_between(&original,&out)?;
+        return archive::publish(&packet,&binding,&protected,&core,&manifest,&relative,&dir);
+    }
+    if equal(&mode[0..n as usize],b"metadata") {
+        let last = os_arg(6,&mut extra);
+        if last != -2 { return None; }
+        let raw = input(2)?;
+        let index = compact(&raw)?;
+        let image = input(3)?;
+        let entries = input(4)?;
+        let links = input(5)?;
+        let linkage = compact(&links)?;
+        return transfers::metadata(&index,&image,&entries,&linkage);
+    }
+    let compose = equal(&mode[0..n as usize],b"compose");
+    let collect = equal(&mode[0..n as usize],b"collect") || compose;
+    if equal(&mode[0..n as usize],b"transfers") || collect {
+        let last = os_arg(if collect { 6 } else { 5 },&mut extra);
+        if last != -2 { return None; }
+        let raw = input(2)?;
+        let d = compact(&raw)?;
+        let source = input(3)?;
+        let core = compact(&source)?;
+        let image = input(4)?;
+        let graph = transfers::scan(&d,&core,&image)?;
+        if !collect { return Some(graph); }
+        let raw_checks = input(5)?;
+        let checks = compact(&raw_checks)?;
+        if !compose { return claims::collect(&graph,&d,&checks); }
+        let retained = summary::domains(&checks,&image,&core)?;
+        let groups = claims::collect(&graph,&d,&checks)?;
+        return summary::compose(&checks,&image,&retained,&groups);
+    }
     let scanning = equal(&mode[0..n as usize], b"scan");
     let protect = equal(&mode[0..n as usize], b"protected");
     let full_flow = equal(&mode[0..n as usize], b"flow");

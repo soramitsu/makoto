@@ -6,16 +6,59 @@ the batches, has to execute independently in the generated Sail model.
 from dataclasses import dataclass
 from hashlib import sha256
 import struct
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import unicorn as uc
+from unicorn.arm64_const import UC_CPU_ARM64_MAX
 
 if __package__:
-    from . import vector_sail_retail as driver
+    from . import closure_emulator as ce, vector_isa as isa, vector_caller as caller
 else:
-    import vector_sail_retail as driver
+    import closure_emulator as ce
+    import vector_isa as isa
+    import vector_caller as caller
 
-retail, ce, uc = driver.retail, driver.ce, driver.uc
-BASE, STACK, ENTRY, RESUME = driver.BASE, driver.STACK, driver.ENTRY, driver.RESUME
-check, regs = driver.check, driver.regs
-SP, LEDGER = retail.SP, retail.LEDGER
+BASE, STACK = caller.BASE+0x174000, ce.SP-ce.PAGE
+ENTRY, RESUME = BASE+caller.BATCH, BASE+caller.ADAPTER+72*4
+check, regs = isa.check, isa.cross.BANK
+SP, LEDGER, TLS = STACK+1456, STACK+1248, 0x410000000
+
+
+def batches(image, kind):
+    from core_binding import checker_path
+    sdk = Path(uc.__file__).resolve().parent
+    env = os.environ.copy()
+    for package in ("vector_trials", "image_fields", "timed_closure"):
+        env[package.upper()] = str(checker_path("reconciliation/" + package))
+    env["IMAGE_TOOL"] = str(checker_path("image"))
+    command = Path(__file__).with_name("vector_execution.sh")
+    result = subprocess.run(["sh", command, "--sdk", sdk, "--image", image, "--kind", kind],
+                            capture_output=True, env=env)
+    check(result.returncode == 0, result.stderr.decode().strip() or "different grouped code")
+    return json.loads(result.stdout)
+
+
+def replay(image, model="--unicorn"):
+    """Reuse the checked package executables for the native emulator host."""
+    from core_binding import checker_path
+    sdk = Path(uc.__file__).resolve().parent
+    env = os.environ.copy()
+    for package in ("vector_checks", "vector_trials", "retail_link"):
+        env[package.upper()] = str(checker_path("reconciliation/" + package))
+    if model == "--unicorn":
+        env["IMAGE_TOOL"] = str(checker_path("image"))
+        env["TIMED_CLOSURE"] = str(checker_path("reconciliation/timed_closure"))
+    command = Path(__file__).with_name("retail_link") / "run.sh"
+    return json.loads(subprocess.check_output(["sh", command, model, sdk, image], env=env))
+
+
+def bank(r):
+    check(r.keys() == regs.keys(), "missing caller register")
+    return (ce.pack(r["pc"], *(r[f"x{i}"] for i in range(31)), r["sp"], r["nzcv"]) +
+            b"".join(r[f"q{i}"].to_bytes(16, "little") for i in range(32)))
 
 
 MASKS = (None, bytes(i | 1 for i in range(256)), bytes(i | 2 for i in range(256)))
@@ -82,8 +125,19 @@ class State:
 
 
 def fixtures(data):
-    retail.caller._canonical(data)
-    columns, prefixes = retail.fixture()
+    caller._canonical(data)
+    wire = isa.arm.run_checker("reconciliation/vector_trials", ["retail"], [])
+    check(len(wire) == 50_001_632 and sha256(wire).hexdigest() ==
+          "868250aedd3a87373d120e31be464a1060defc8c4b06b697f7dc3c881212483d",
+          "different retail fixture")
+    columns = []
+    pos = 0
+    for size in ce.STRIDE:
+        end = pos+size*ce.ROWS
+        columns.append(wire[pos:end])
+        pos = end
+    columns = tuple(columns)
+    prefixes = [wire[i:i+96] for i in range(pos, len(wire), 96)]
     desc = b"".join(ce.pack(ce.ROWS, p, ce.ROWS) for p in ce.BASES)
     live = [(ce.CAPTURE, ce.pack(ce.HEADER)), (ce.HEADER, desc), (BASE, data)]
     return live, columns, prefixes
@@ -92,7 +146,7 @@ def fixtures(data):
 def opening():
     r = dict.fromkeys(regs, 0)
     r.update(x0=ce.CAPTURE, x8=ce.RESULT, x30=ce.RETURN, sp=SP,
-             x18=0x12345678, pc=BASE+retail.caller.THUNK)
+             x18=0x12345678, pc=BASE+caller.THUNK)
     return State(r, b"\x5a"*ce.PAGE, ce.POISON)
 
 
@@ -104,7 +158,7 @@ def publication(prefix):
 def candidates(live, columns, prefixes, observer=None):
     """Sample the actual call and return sites during one Unicorn execution."""
     cpu = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
-    cpu.ctl_set_cpu_model(retail.UC_CPU_ARM64_MAX)
+    cpu.ctl_set_cpu_model(UC_CPU_ARM64_MAX)
     cpu.mem_map(BASE, 0x84000, uc.UC_PROT_READ | uc.UC_PROT_EXEC)
     cpu.mem_map(STACK, ce.PAGE, uc.UC_PROT_READ | uc.UC_PROT_WRITE)
     cpu.mem_map(ce.RESULT+96-ce.PAGE, ce.PAGE, uc.UC_PROT_READ | uc.UC_PROT_WRITE)
@@ -129,7 +183,8 @@ def candidates(live, columns, prefixes, observer=None):
         check(i <= 32 and address == target and size == 4, "unexpected caller boundary")
         if observer is not None:
             observer.end()
-        state = State(driver.read_regs(current), bytes(current.mem_read(STACK, ce.PAGE)),
+        values = current.reg_read_batch(list(regs.values()))
+        state = State(dict(zip(regs, values, strict=True)), bytes(current.mem_read(STACK, ce.PAGE)),
                       bytes(current.mem_read(ce.RESULT, 96)))
         check(state.registers["pc"] == target, "missed caller boundary")
         post(i, states[-1], state, prefixes)
@@ -164,7 +219,8 @@ def post(i, before, after, prefixes):
         check(after.stack[1088:] == expected[1088:], "wrong ledger or changed caller frame")
     else:
         check(r["pc"] == ENTRY, "wrong batch entry")
-        driver.incoming(r, after.stack, (lo, hi), prefixes[i//2])
+        payload = bank(r) + after.stack + ce.pack(lo, hi) + prefixes[i//2]
+        isa.arm.run_checker("reconciliation/retail_link", ["incoming"], [payload])
 
 
 def install(i, state, live, columns):

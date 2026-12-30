@@ -37,7 +37,7 @@ The same evaluator follows all eight zero,
 carry and overflow branches of `AddWithCarry` and compares the value
 and four flag positions with a separately constructed arithmetic tree.
 For each of the five shift kinds and every byte amount, the
-[shift reader](effect_a32_helpers.py) evaluates both bodies with distinct
+[Makoto shift evaluator](reply_tables/README.md) evaluates both bodies with distinct
 symbols for the 32 input bits and carry. The 1,025 defined wirings
 include zero shifts and register shifts past 32. RRX requires an
 amount of one. Both projections reject the other 255 amounts.
@@ -161,6 +161,12 @@ archive and verifies both source hashes, the exact 599-byte unified
 patch and six negative controls. It does not run the downloaded code.
 The [link driver](terminal_boot.py) stages the authenticated files
 when the object is supplied for a full run.
+
+Run `sh helper_syntax/test.sh` and `sh reply_tables/test.sh` to check
+the Sail and C helper trees, wrapper results, carry bits and RRX assertions.
+The [A32 reader](a32_reader/src/main.mkt) extracts the shift and addition
+definitions from the two source files and the prelude. Use
+`sh a32_reader/test.sh` for its declaration and expression checks.
 
 With Kamotsu from this checkout, run `sh a32_trials/test.sh` from this
 directory. Six synthetic projections exercise both runtime variants and

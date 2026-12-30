@@ -14,11 +14,9 @@ import sys
 import tempfile
 
 if __package__:
-    from . import arm, core_row, source
+    from . import arm
 else:
     import arm
-    import core_row
-    import source
 
 HERE = Path(__file__).resolve().parent
 DRIVER = HERE.parents[2] / "crates/makoto-cgen/benchmarks/reconciliation"
@@ -32,7 +30,16 @@ DRIVERS = {
     "selfcheck.rs": "d680abf27302fcf9a551956eec471f1c59278869020dc8859eb4e7e37371c4df",
     "timing.rs": "b04d064a35269e89ef6a2b6c0290e2bfe4ef26ece08e13077ab42f2ea1c6681e",
 }
-NAME = source.PACKAGE
+NAME = "niue_fee_reconciliation"
+TREE = "sha256:36471a8398efdba82735fe3975c389848454f4c59122de44cf6441c20a34d595"
+CORE = "sha256:bdc78ba91d5510bbc145efbe2d310919f59f361be107365c20a22fe8093545cb"
+SOURCES = {
+    "Kamotsu.toml": "manifest",
+    "src/reconciliation.mkt": "module",
+    "src/reconciliation.proof.mkt": "proof",
+    "src/reconciliation.spec.mkt": "spec",
+}
+ADD, ONE, BATCH = 13, 6, 7
 require = arm.require
 
 
@@ -60,6 +67,131 @@ def rejects(tested, label, reason):
 
 
 BASELINE = "reconciliation/baseline_checks"
+SCALAR = "reconciliation/delta_rows"
+PATTERNS = HERE / "delta_rows"
+RELEASES = json.loads((HERE / "goal_transitions/releases.json").read_bytes())
+DERIVATION_PLAN = (HERE / "proof_series/derivations.json").read_bytes()
+DERIVATIONS = json.loads(DERIVATION_PLAN)
+MANIFESTS = DERIVATIONS["manifests"]
+
+
+def derivation(stage, out, modules, lean, **metadata):
+    """Bind trusted source bytes and this run's Lean observations in Makoto."""
+    sources = {name: text.decode() for name, text in modules.items()}
+    inputs = [DERIVATION_PLAN, encoded(sources), encoded(dict(metadata, lean=lean))]
+    return json.loads(run_checker("reconciliation/proof_series", ["derive", stage],
+                                  inputs, trailing=[out]))
+
+
+def proof_bytes(record):
+    return (json.dumps(record, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+
+
+def delta_projection(root):
+    modules, core = json.loads(run_checker(SCALAR, ["delta-project", HERE, root], ()))
+    return {name: text.encode() for name, text in modules.items()}, core
+
+
+def delta_proof(root, out, lean_bin, *, induction=False):
+    cmd = ["sh", HERE / "delta_verify.sh", "--archive", root, "--output", out, "--lean-bin", lean_bin]
+    if induction:
+        cmd.append("--induction")
+    subprocess.run(cmd, env=dict(os.environ, PYTHON=sys.executable), stdout=sys.stderr, check=True)
+    return json.loads((out / ("adaptive-induction.json" if induction else "report.json")).read_bytes())
+
+
+def canonical(x):
+    return json.dumps(x, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def identifier(domain, data):
+    return "sha256:" + hashlib.sha256(f"makoto.{domain}.v1\0".encode() + data).hexdigest()
+
+
+def expect(label, actual, expected):
+    # Python equality alone accepts True for 1, False for 0, and 1.0 for 1.
+    if canonical(actual) != canonical(expected):
+        raise ValueError(f"reconciliation {label} changed")
+
+
+SYNTAX = HERE / "baseline_checks/syntax.json"
+
+
+def check_source(package):
+    return json.loads(run_checker(BASELINE, ["source", package, SYNTAX, TREE, CORE], []))
+
+
+def check_syntax(program):
+    run_checker(BASELINE, ["syntax"], [canonical(program)], trailing=[SYNTAX])
+
+
+def read_core(package):
+    raw = (package / "target/release" / NAME).read_bytes()
+    return json.loads(raw), identifier("core", raw)
+
+
+def baseline_module(package, controls):
+    program, digest = read_core(package)
+    doc = canonical(program)
+    parts, sites, bounds = json.loads(run_checker(SCALAR, ["scalar", "baseline"], [doc]))
+    report = {"core": digest, "sites": sites, "bounds_checks": len(bounds)}
+    examples = b""
+    if controls:
+        # The edit plan and Lean witnesses remain independent of the interpreter.
+        ids = [ADD, ONE, BATCH]
+        plan = run_checker(BASELINE, ["translate"], [doc, encoded(ids)])
+        trees, report["controls"] = json.loads(run_checker(
+            SCALAR, ["baseline-controls"], [doc, encoded(parts), plan]))
+        examples = run_checker(BASELINE, ["examples"], [encoded(trees)],
+                               trailing=[HERE / "CoreControls.lean.in"])
+    code = run_checker(SCALAR, ["baseline-module"], [
+        encoded(parts), (HERE / "CoreRow.lean.in").read_bytes(), examples])
+    return code.decode(), report
+
+
+def check_headroom(program, previous, profile):
+    for key in ("package", "types"):
+        expect("headroom " + key, program[key], previous[key])
+    return run_checker(SCALAR, ["typed-headroom", profile], [canonical(program)],
+                       trailing=[PATTERNS / name for name in ("program.json", "headroom.json", "payment.json")])
+
+
+def related_core(profile, package, baseline, controls=True):
+    program, digest = read_core(package)
+    previous, pinned = read_core(baseline)
+    if profile in ("carry", "payment"):
+        require(pinned == CORE, "unrecognized baseline Core")
+        check_syntax(previous)
+        functions = program["fns"].copy()
+        if profile == "payment":
+            run_checker(SCALAR, ["payment-check"], [canonical(functions[ONE])],
+                        trailing=[PATTERNS / "payment.json"])
+            functions[ONE] = previous["fns"][ONE]
+        run_checker(SCALAR, ["carry-check"], [
+            canonical(functions[ADD]), canonical(previous["fns"][ADD])],
+            trailing=[PATTERNS / "program.json"])
+        # Reuse the independent baseline grammar only for the unchanged functions.
+        functions[ADD] = previous["fns"][ADD]
+        check_syntax({**program, "fns": functions})
+    else:
+        if profile in ("grouped", "count"):
+            require(digest == RELEASES[profile]["core"], "unexpected " + profile + " Core")
+        if profile == "count":
+            require(pinned == RELEASES["grouped"]["core"], "unexpected grouped baseline Core")
+        if profile == "room":
+            require(pinned == RELEASES["payment"]["core"], "unexpected payment Core")
+        check_headroom(program, previous, profile)
+
+    template = {"carry": "CarryCore", "payment": "PayCore", "room": "RoomCore",
+                "grouped": "GroupedCore", "count": "CountCore"}[profile]
+    mode = "related-controls" if controls else "related"
+    (code, names), sites, bounds = json.loads(run_checker(
+        SCALAR, [mode, profile], [canonical(program), canonical(previous)],
+        trailing=[HERE / (template + ".lean.in")]))
+    report = {"core": digest, "baseline": pinned, "sites": sites, "bounds_checks": len(bounds)}
+    if controls or profile in ("room", "grouped", "count"):
+        report["controls"] = names
+    return code, report
 
 
 def instruction_controls(raw):
@@ -83,30 +215,18 @@ def instruction_controls(raw):
 
 def source_controls(package):
     """Run the independent projection before testing the release pins."""
-    source.check(package)
+    check_source(package)
     relative = Path("target/release") / NAME
-    core = json.loads((package / relative).read_bytes())
-    source.project(core)
-    doc = source.canonical(core)
-    plan = json.loads(run_checker(BASELINE, ["project"], [doc]))
-    tested = []
-    for label, reason, start, stop, replacement in plan["edits"]:
-        changed = json.loads(doc[:start] + replacement.encode() + doc[stop:])
-        with rejects(tested, label, reason):
-            source.project(changed)
-    source.project(core)
-    removed = plan["deleted_statements"]
-    operands = len(tested) - sum(removed.values())
-    require(removed == {"add_wide": 20, "record_one": 113, "record_batch": 101} and operands == 21,
-            "incomplete source controls")
+    program = (package / relative).read_bytes()
+    report = json.loads(run_checker(BASELINE, ["syntax-controls"], [program], trailing=[SYNTAX]))
 
     released = []
     with tempfile.TemporaryDirectory(prefix="batch-source-") as tmp:
         root = Path(tmp)
-        for path in [*source.SOURCES, relative, relative.with_suffix(".ofuda")]:
+        for path in [*SOURCES, relative, relative.with_suffix(".ofuda")]:
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(package / path, root / path)
-        source.check(root)
+        check_source(root)
         module, spec = root / "src/reconciliation.mkt", root / "src/reconciliation.spec.mkt"
         artifact, receipt = root / relative, root / relative.with_suffix(".ofuda")
         edits = json.loads(run_checker(BASELINE, ["release"],
@@ -114,13 +234,12 @@ def source_controls(package):
         for path, key, reason in ((module, "module", "source tree"), (spec, "spec", "source tree"),
                                   (receipt, "open", edits["goal"])):
             with edited(path, edits[key].encode()), rejects(released, key, reason):
-                source.check(root)
-        source.project(json.loads(edits["artifact"]))
+                check_source(root)
+        check_syntax(json.loads(edits["artifact"]))
         with edited(artifact, edits["artifact"].encode()), edited(receipt, edits["ofuda"].encode()), \
                 rejects(released, "contract and matching digests", "Core"):
-            source.check(root)
-    return {"deleted_statements": removed, "changed_operands_or_declarations": operands,
-            "release_mutations": len(released)}
+            check_source(root)
+    return {**report, "release_mutations": len(released)}
 
 
 MUTATIONS = "reconciliation/archive_mutations"
@@ -128,6 +247,10 @@ MUTATIONS = "reconciliation/archive_mutations"
 
 def mutation(mode, *inputs, args=(), trailing=()):
     return run_checker(MUTATIONS, [mode, *args], inputs, trailing=trailing)
+
+
+def source_rejections(root, variant):
+    return int(mutation("source-" + variant, args=(root, HERE / "goal_transitions/releases.json")))
 
 
 def edits(mode, *inputs, args=(), trailing=()):
@@ -193,7 +316,7 @@ def inputs(root, tools, *, expected_obligations=844):
     release = f"package/target/release/{NAME}"
     fixed = {*DRIVERS, "measure", "measurement.log", "trials.csv", "kernel.c", "kernel.o",
              "package/Kamotsu.lock", release, release + ".ofuda",
-             *("package/" + p for p in source.SOURCES)}
+             *("package/" + p for p in SOURCES)}
     evidence = files.keys() - fixed
     require(fixed <= files.keys() and len(evidence) == expected_obligations and
             all(Path(p).parent.as_posix() == release + ".evidence" and len(p.split("/")[-1]) == 64
@@ -207,7 +330,7 @@ def inputs(root, tools, *, expected_obligations=844):
             "Ofuda evidence inventory mismatch")
     for name in evidence:
         path = root / name
-        require(source.digest("evidence", path.read_bytes()) == "sha256:" + path.name,
+        require(identifier("evidence", path.read_bytes()) == "sha256:" + path.name,
                 "evidence digest mismatch " + path.name)
     require(all(files[name] == expected for name, expected in DRIVERS.items()),
             "benchmark driver changed")
@@ -298,7 +421,7 @@ def generate(image, output, controls):
                    "Agreement"):
         shutil.copyfile(HERE / (module + ".lean"), output / (module + ".lean"))
     (output / "Linked.lean").write_text(code, encoding="utf-8")
-    core, report["core_row"] = core_row.generate(image.parent / "package", controls)
+    core, report["core_row"] = baseline_module(image.parent / "package", controls)
     (output / "CoreRow.lean").write_text(core, encoding="utf-8")
     entry, iteration, _ = arm.lift(raw)
     machine, report["execution"] = arm.batch_module("image", raw, "Execution.lean.in", entry, iteration)
@@ -423,6 +546,18 @@ def check_driver(new, report, out):
              (HERE / "Wrapper.lean.in").read_bytes(), guard.encode(), harness.encode(),
              (out / "Wrapper.lean").read_text().encode(), (out / "Timed.lean").read_text().encode())
     report.update(wrapper=adapter, driver=closure)
+
+
+def prove_projection(sources, out, lean_bin, *, prints):
+    """Compile the native reader's module list in the fresh output tree."""
+    package = "reconciliation/projection"
+    # The insertion order is the import order used by the compiler.
+    payload = json.dumps({name: text.decode() for name, text in sources.items()},
+                         separators=(",", ":"), ensure_ascii=False).encode()
+    plan = run_checker(package, ["proof-stage"], [payload], trailing=[out])
+    result = prove(plan.decode().splitlines(), {}, out.resolve(), lean_bin.resolve())
+    evidence = run_checker(package, ["proof-check"], [payload, encoded(prints)], trailing=[out])
+    return result["lean"], json.loads(evidence)
 
 
 def prove_modules(names, out, lean_bin, *, prove=prove):
@@ -570,7 +705,7 @@ def main():
         report["timing"] = check_timing(root, info)
         # Check the full Core pin and projection before generating Lean. Only
         # admit the result after independent verification and clean rebuilds.
-        projection = source.check(root / "package")
+        projection = check_source(root / "package")
         modules, lifted = generate(root / "measure", out, args.mutations)
         with ThreadPoolExecutor(max_workers=1) as pool:
             proof = pool.submit(prove, modules, lifted, out, lean_bin)

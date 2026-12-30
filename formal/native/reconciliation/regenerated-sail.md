@@ -64,7 +64,7 @@ alignment cases and 2,560 transfer cases. The scratch checker recovered
 and [register paths](ADDRESS-REGISTERS.md) use intersecting sets of
 functions and cells. These coverage numbers cannot be added.
 
-The [table reader](sail_correspondence.py) checks the exact exit layout
+The [table reader](sail_arguments/README.md) checks the exact exit layout
 appropriate to each compiler. The newer C leaves the terminal label
 but omits the failure call after the unconditional exception exit.
 The nested single-case relative decoders retain their failure calls.
@@ -280,7 +280,7 @@ The [Makoto token reader](branch_readback/README.md) extracts labels
 from the generated branches and renders `BranchObservations.lean`.
 The two Lean grammars check the token lists independently.
 
-[The statement export](regenerated_program.py) gives
+[The statement export](branch_programs/README.md) gives
 [BranchProgram](BranchProgram.lean) a separate flattened program from
 each source. For `BranchTo` and `BranchNotTaken` the programs contain
 18 and 5 Sail statements, respectively, and 117 and 18 C statements. These counts describe

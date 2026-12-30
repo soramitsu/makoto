@@ -118,7 +118,7 @@ and rerun of count-first provide context for these results.
 ## Repeat campaign
 
 The same measured Makoto image ran another 7,440 pairs on the same M1
-Ultra. The [reader](../../../../formal/native/reconciliation/deferred_timing.py)
+Ultra. The [reader](../../../../formal/native/reconciliation/deferred_timing.sh)
 matches comparisons by workload and actual seed. It counts 14,880
 comparison pairs in the two campaigns plus 120 shared primary pairs
 once. The 2,040 older count-first pairs are separate.
@@ -149,7 +149,7 @@ Set `v` to the outer `7f2d9dfc-delta-arm` archive for this comparison.
 
 ```sh
 audit=formal/native/reconciliation
-python3.12 -OB "$audit/deferred_timing.py" --previous "$v/validation" --campaign "$v/retest"
+PYTHON=python3.12 bash "$audit/deferred_timing.sh" --previous "$v/validation" --campaign "$v/retest"
 ```
 
 ## Third measurement
@@ -201,7 +201,7 @@ earlier studies. The third reproduces the strict gate result.
 ```sh
 audit=formal/native/reconciliation
 bench=crates/makoto-cgen/benchmarks/reconciliation
-python3.12 -OB "$audit/caller_prefix.py" --scope chains \
+PYTHON=python3.12 bash "$audit/deferred_timing.sh" --scope chains \
   --previous "$v/arm" --campaign "$v/chains"
 KAMOTSU="$PWD/target/release/kamotsu" sh "$audit/caller_consistency.sh" --archive "$v"
 python3.12 -OB "$bench/delta_runs.py" "$v/arm/validation/delta-run" \
@@ -215,7 +215,7 @@ commands belong to the larger study.
 ## Fourth measurement
 
 The fourth study on the same Apple M1 Ultra added 7,440 pairs. It
-included all 15 additional seed cases per control. The [reader](../../../../formal/native/reconciliation/stack_timing.py)
+included all 15 additional seed cases per control. The [reader](../../../../formal/native/reconciliation/stack_timing.sh)
 checks 39 clock files, rejects reused blocks even under changed labels
 and counts the shared 120-pair primary once. The resulting 219 blocks
 contain **26,280 distinct pairs**. The two comparisons below overlap.
@@ -265,7 +265,7 @@ status 2 because of the misses above.
 audit=formal/native/reconciliation
 bench=crates/makoto-cgen/benchmarks/reconciliation
 run="$v/caller/arm/validation/delta-run"
-python3.12 -OB "$audit/stack_timing.py" --previous "$v/caller" --campaign "$v/full"
+PYTHON=python3.12 bash "$audit/stack_timing.sh" --previous "$v/caller" --campaign "$v/full"
 python3.12 -OB "$bench/delta_runs.py" "$run" --replay "$v/full/study" --require-faster
 python3.12 -OB "$bench/seed_timing.py" "$run" --delta --rust-delta --replay "$v/full/hold-delta" --require-faster
 python3.12 -OB "$bench/seed_timing.py" "$run" --delta --replay "$v/full/hold-difference" --require-faster

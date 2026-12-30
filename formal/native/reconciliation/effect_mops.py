@@ -10,8 +10,7 @@ from tempfile import TemporaryDirectory
 import effect_graph as graph
 import terminal_boot as native
 import operand_proofs as proof
-import execution_dimensions as dims
-from execution_dimensions import abi, parent as base, check, read
+from operand_proofs import abi, base, check, read
 
 REPORT = "25036edcee6e11f3d6ce40733b5f9a7aa0a076f6d57802892346b98ca87f7d48"
 TARGETS = ["zexecute_aarch64_instrs_memory_mcpymset_"+x for x in ("cpy","cpyf","set","setg")]
@@ -372,7 +371,7 @@ def main():
     group.add_argument("--archive",type=Path)
     a = parser.parse_args()
     check(bool(a.out)==bool(a.lean_bin),"use --lean-bin with --out")
-    _,tables = dims.pinned(a.values,graph.VALUE_REPORT)
+    _,tables = proof.pinned(a.values,graph.VALUE_REPORT)
     programs = json.loads(tables["targets.json"])
     rows = {k:bind(programs[k],i) for i,k in enumerate(TARGETS)}
     sigs,labels,_,_ = graph.inputs(a)
@@ -384,7 +383,7 @@ def main():
     diff,pin,updated = patches(model,spans)
     driver = harness(model,spans,updated)
     inputs,expected,counts = records()
-    runtime = base.values.runtime(a.packet)
+    runtime = base.runtime(a.packet)
     premises(a,model,spans,runtime)
     if a.archive:
         observed = read(a.archive/"observed.bin",4<<20)

@@ -11,7 +11,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from macho import require
-from norito import bind_source, parse_source_verification, sha
+from norito import archived, bind_source, parse_source_verification, sha
 
 
 HERE = Path(__file__).resolve().parent
@@ -351,14 +351,19 @@ SPAN_DOMAIN = ('Separate typed writer and slice loans, valid layouts, private st
 SPAN_CHECKS = "saniwa/span_checks"
 
 
-def _span_images(image, core, ids, mode):
-    from release.span_writer_result import WRAPPERS
+def span_ids(core):
+    from core_binding import run_checker
+    from native_suite import select_calls
 
+    return json.loads(run_checker("checked_calls", ["bind"], [select_calls("span", core)]))
+
+
+def _span_images(image, core, ids, mode):
     entries = image.core_entries(core)
     table = {}
-    for module, names in (("encoder", WRAPPERS), ("payload", ("put_span", "put_prefix"))):
+    for module, names in (("encoder", ("write_field", "write_bytes")), ("payload", ("put_span", "put_prefix"))):
         for name in names:
-            pc = entries[ids[module, name]][0]
+            pc = entries[ids[module + "::" + name]][0]
             table[name] = [pc, *image._ranges[pc]]
     yield from image.controls(mode, table, checker=SPAN_CHECKS)
 
@@ -383,16 +388,14 @@ def exchanged_spans(image, core, ofuda, evidence, stage, *, transfer=False):
 def span_controls(imagefile, artifact, ofuda, bundle, replay, stage):
     """Replay changed goals with the ordinary lifter, Lean and Saniwa."""
     from core_binding import encoded, run_checker
-    from macho import Image, PIN
+    from macho import Image, PIN, words
     from release.acyclic_progress import compile_module
-    from release.span_writer_result import rows
-    from release.span_writer_result import bind
 
     image = Image(imagefile)
     core = json.loads(artifact.read_bytes())
-    ids = bind(core)
+    ids = span_ids(core)
     entries = image.core_entries(core)
-    target = entries[ids["payload", "put_span"]][0]
+    target = entries[ids["payload::put_span"]][0]
     stage.mkdir(exist_ok=True)
     identities, changes, goals, observed = {}, {}, {}, []
     with tempfile.TemporaryDirectory(dir=stage) as tmp:
@@ -402,7 +405,9 @@ def span_controls(imagefile, artifact, ofuda, bundle, replay, stage):
             key = "encoder::" + name
             identities[key] = case["entry"]
             changes[key] = case["change"]
-            observed.extend(rows(name, entries[ids["encoder", name]], target))
+            pc, body = entries[ids["encoder::" + name]]
+            packet = dict(name=name, base=pc, code=words(body), target=target, utf=None)
+            observed.extend(json.loads(run_checker("release/writer_trace", [], [encoded(packet)]))["rows"])
             candidate.write_bytes(data)
             goals[name] = portable_goals("spans", candidate, artifact)[key]["proposition"]
         proof = run_checker(SPAN_CHECKS, ["proof"], [encoded(goals)])
@@ -410,7 +415,7 @@ def span_controls(imagefile, artifact, ofuda, bundle, replay, stage):
 
         changed = Path(tmp) / "changed.core"
         changed.write_bytes(run_checker(SPAN_CHECKS, ["source"], [json.dumps(core).encode()],
-                                       trailing=[str(ids["encoder", "advance"])]))
+                                       trailing=[str(ids["encoder::advance"])]))
         try:
             portable_goals("spans", imagefile, changed)
         except ValueError as exc:
@@ -425,7 +430,6 @@ def span_controls(imagefile, artifact, ofuda, bundle, replay, stage):
 
 def transfer_controls(imagefile, artifact, stage):
     from macho import Image
-    from release.span_writer_result import bind
     from utf8 import VerificationError
 
     image = Image(imagefile)
@@ -433,7 +437,7 @@ def transfer_controls(imagefile, artifact, stage):
     controls = {}
     with tempfile.TemporaryDirectory(dir=stage) as tmp:
         candidate = Path(tmp) / "changed.dylib"
-        for case, data in _span_images(image, core, bind(core), "transfer"):
+        for case, data in _span_images(image, core, span_ids(core), "transfer"):
             label, control = case["label"], case["change"]
             candidate.write_bytes(data)
             try:
@@ -452,7 +456,6 @@ def replay_spans(public_file, writer_file, evidence, out):
     from core_binding import encoded, run_checker
     from macho import Image
     from norito import write_json
-    from release.string_results import archived
 
     public, public_dir = archived(public_file)
     writer, writer_dir = archived(writer_file)
@@ -482,11 +485,7 @@ def replay_transfers(args, stage):
     """Obtain fresh source, callee and bridge verdicts for the Makoto receipt."""
     from core_binding import check_archive, encoded, objects, run_checker
     from macho import Image, PIN
-    from norito import write_json
     from release.acyclic_progress import compile_module
-    from release.span_writer_result import run as prove_callee
-    from release.string_results import archived
-    from release.span_writer_result import bind
 
     public, archive = archived(args.public)
     image, artifact, ofuda = (archive / "inputs" / key for key in ("image", "artifact", "ofuda"))
@@ -496,14 +495,14 @@ def replay_transfers(args, stage):
         subprocess.run([args.kamotsu, "--package", args.package, "verify", args.ofuda, args.artifact,
                         *args.review_flags], check=True, stdout=log, stderr=subprocess.STDOUT,
                        env=dict(os.environ, KAMOTSU_JOBS=os.environ.get("KAMOTSU_JOBS", "10")))
+    subprocess.run(["bash", HERE.parent / "release/span_writer_result.sh",
+                    "--callee", args.public, stage], check=True)
     directory = stage / "callee"
-    directory.mkdir()
-    callee = prove_callee(args.public, directory)
     receipt = directory / "span-writer.json"
-    write_json(receipt, callee)
+    callee = json.loads(receipt.read_bytes())
     core = json.loads(artifact.read_bytes())
     linked = Image(image)
-    pc, code = linked.core_entries(core)[bind(core)["payload", "put_span"]]
+    pc, code = linked.core_entries(core)[span_ids(core)["payload::put_span"]]
     observations = dict(public=public, callee=callee, start=pc)
     run_checker(SPAN_CHECKS, ["callee"], [encoded(observations), linked.data, code])
 

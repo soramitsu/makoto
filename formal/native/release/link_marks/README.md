@@ -7,21 +7,23 @@ under `formal/lean`. Run the stages with a fresh work directory. `IMAGE` and
 ```sh
 release=formal/native/release
 sh "$release/return_sites.sh" links "$IMAGE" "$work/links"
-python3 "$release/link_slot_memory.py" "$IMAGE" "$work/direct"
-python3 "$release/link_slot_memory.py" "$IMAGE" "$work/arguments" \
+sh "$release/link_slot_memory.sh" "$IMAGE" "$work/direct"
+sh "$release/link_slot_memory.sh" "$IMAGE" "$work/arguments" \
     --arguments "$CORE" "$work/direct"
-python3 "$release/link_slot_memory.py" "$IMAGE" "$work/aliases" \
+sh "$release/link_slot_memory.sh" "$IMAGE" "$work/aliases" \
     --aliases "$work/direct" "$work/arguments"
-python3 "$release/link_slot_memory.py" "$IMAGE" "$work/calls" \
+sh "$release/link_slot_memory.sh" "$IMAGE" "$work/calls" \
     --calls "$CORE" "$work/direct" "$work/arguments"
-python3 -B "$release/link_slot_memory_package.py" --compressors-only \
+sh "$release/link_slot_memory_package.sh" --compressors-only \
     "$IMAGE" "$CORE" "$work/direct" "$work/compressors"
 sh "$release/crc64_memory.sh" --copy-only "$IMAGE" "$work/direct" "$work/copy"
+sh "$release/slot_stack/test.sh"
 LINK_MARKS_CHECK_LEAN=1 sh "$release/link_marks/test.sh"
 ```
 
-The hosts collect the checked Mach-O addresses, imports, probes and Flow
-stack depths. [The generator](src/main.mkt) reads instruction words from
+The [stack reader](../slot_stack/README.md) and linked return driver
+collect the checked Mach-O addresses, imports, probes and Flow stack
+depths. [The generator](src/main.mkt) reads instruction words from
 the image itself. It checks that the function table is contiguous and the
 depth array covers every instruction. The hosts replay the resulting
 modules with Lean and leanchecker before writing any proof receipt.

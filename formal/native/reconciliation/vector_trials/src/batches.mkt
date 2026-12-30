@@ -1,0 +1,634 @@
+// Prepare the maintainer's Sail bridge protocol. The observed memory
+// regions exclude the private stack frame, but include its lower guard,
+// the caller argument, both code bodies and every byte of the columns.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::words64_le;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::little_endian::load_uint;
+use std::sha256::hex;
+
+const BOTTOM: u64 = 0x200000000;
+const SP: u64 = 0x200000440;
+const LEDGER: u64 = 0x200002fa0;
+const DESCS: u64 = 0x200004f80;
+const END: u64 = 0x200006000;
+const GUARD: [u8;32] = [160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,
+                        176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191];
+
+struct Regions {
+    spans: Writer,
+    contents: Writer,
+}
+
+fn region(r: &mut Regions, address: u64, data: &[u8]) uses alloc {
+    let pair = [address,data.len() as u64];
+    words64_le(&mut r.spans,&pair);
+    put(&mut r.contents,&data);
+}
+
+fn protected(r: &mut Regions, address: u64, data: &[u8]) -> Option<()> uses alloc {
+    if address < 32 || data.len() > 524288 { return None; }
+    let pair = [address-32,64+(data.len() as u64)];
+    words64_le(&mut r.spans,&pair);
+    put(&mut r.contents,&GUARD);
+    put(&mut r.contents,&data);
+    put(&mut r.contents,&GUARD);
+    Some(())
+}
+
+fn bank() -> [u64;97] {
+    // x0..x30, SP, NZCV, then low and high halves of the 32 vectors.
+    let mut regs = [0u64;97];
+    regs[0] = LEDGER;
+    for i in 0usize..7usize { regs[i+1] = DESCS+16*(i as u64); }
+    for i in 18usize..30usize { regs[i] = u64::MAX-173*(i as u64); }
+    regs[30] = END;
+    regs[31] = SP;
+    regs[32] = 0xa0000000;
+    for i in 8usize..16usize {
+        regs[33+2*i] = u64::MAX-317*(i as u64);
+        regs[34+2*i] = 0x1234567800000000+(i as u64);
+    }
+    regs
+}
+
+fn stack(input: &mut Regions, output: &mut Regions) -> Option<()> uses alloc {
+    let mut caller = writer();
+    let slot = [DESCS+112];
+    words64_le(&mut caller,&slot);
+    put(&mut caller,&GUARD);
+    let args = finish(caller)?;
+    let mut stack = writer();
+    put(&mut stack,&GUARD);
+    let poison = [0xa5u8;1088];
+    put(&mut stack,&poison);
+    put(&mut stack,&args);
+    let frame = finish(stack)?;
+    region(&mut input,BOTTOM-32,&frame);
+    region(&mut output,BOTTOM-32,&GUARD);
+    region(&mut output,SP,&args);
+    Some(())
+}
+
+fn columns(input: &mut Regions, output: &mut Regions, rows: &[u8], mismatch: usize, sail: bool)
+    -> Option<()> uses alloc
+{
+    if rows.len() > 3276800 || rows.len()%50 != 0 || mismatch > 8 { return None; }
+    let n = rows.len()/50;
+    if n > 65536 { return None; }
+    let mut descriptors = writer();
+    for j in 0usize..8usize {
+        let mut column = writer();
+        let offsets = [0usize,1,9,17,25,33,41,49];
+        let size = if j == 0 || j == 7 { 1usize } else { 8usize };
+        if j >= 8 { return None; }
+        let offset = offsets[j];
+        if offset >= 50 || size > 8 { return None; }
+        for i in 0usize..n {
+            if i >= 65536 { return None; }
+            let pos = i*50+offset;
+            if pos+size > rows.len() { return None; }
+            put(&mut column,&rows[pos..pos+size]);
+        }
+        let data = finish(column)?;
+        if data.len() > 524288 { return None; }
+        let address = 0x300000000u64+0x100000*(j as u64)-(data.len() as u64);
+        if sail {
+            protected(&mut input,address,&data)?;
+            protected(&mut output,address,&data)?;
+        } else if n != 0 { region(&mut input,address,&data); }
+        let count = if j == mismatch { n+1 } else { n };
+        let descriptor = [address,count as u64];
+        words64_le(&mut descriptors,&descriptor);
+    }
+    let table = finish(descriptors)?;
+    if sail {
+        protected(&mut input,DESCS,&table)?;
+        protected(&mut output,DESCS,&table)?;
+    } else { region(&mut input,DESCS,&table); }
+    Some(())
+}
+
+struct Exchange {
+    message: Vec<u8>,
+    expected: Vec<u8>,
+    reads: Vec<u8>,
+}
+
+fn request(code: &[u8], trial: &[u8], limit: u64) -> Option<Exchange> uses alloc {
+    // Each body starts with its PC. One record from corpus::cases starts
+    // at the row count and ends after the independent 104-byte prediction.
+    if code.len() != 7812 || trial.len() < 224 || limit == 0 { return None; }
+    let pc = load64(&code,0);
+    let fallback = load64(&code,1696);
+    if pc == 0 || pc%4 != 0 || fallback%4 != 0 { return None; }
+    let mut input = Regions { spans:writer(), contents:writer() };
+    let mut output = Regions { spans:writer(), contents:writer() };
+    region(&mut input,pc,&code[8..1696]);
+    region(&mut input,fallback,&code[1704..7812]);
+    region(&mut output,pc,&code[8..1696]);
+    region(&mut output,fallback,&code[1704..7812]);
+    stack(&mut input,&mut output)?;
+    let mut opening = [0u128;7];
+    for i in 0usize..7usize { opening[i] = load_uint(&trial,8+16*i,16)?; }
+    let ledger = ledger::publish(&opening)?;
+    protected(&mut input,LEDGER,&ledger)?;
+    let end = trial.len();
+    protected(&mut output,LEDGER,&trial[end-96..end])?;
+    columns(&mut input,&mut output,&trial[120..end-104],load32(&trial,4) as usize,true)?;
+    let mut msg = writer();
+    let header = [pc,END,limit,13,14];
+    words64_le(&mut msg,&header);
+    let regs = bank();
+    words64_le(&mut msg,&regs);
+    let a = std::byte_writer::take(&mut input.spans)?;
+    let b = std::byte_writer::take(&mut output.spans)?;
+    if a.len() != 208 || b.len() != 224 { return None; }
+    put(&mut msg,&a);
+    put(&mut msg,&b);
+    let data = std::byte_writer::take(&mut input.contents)?;
+    put(&mut msg,&data);
+    let observed = std::byte_writer::take(&mut output.contents)?;
+    Some(Exchange { message:finish(msg)?, expected:observed, reads:b })
+}
+
+fn mismatch(label: &[u8], answer: &[u8], frame: &Exchange) -> Option<()> uses io,alloc {
+    let mut pos = 800usize;
+    for i in 0usize..14usize {
+        let n = load64(&frame.reads,16*i+8);
+        if n > 4194304 || pos < 800 || pos > answer.len() || pos-800 > frame.expected.len() {
+            return None;
+        }
+        let size = n as usize;
+        if size > answer.len()-pos || size > frame.expected.len()-(pos-800) { return None; }
+        for j in 0usize..size {
+            if j >= size || pos < 800 || pos > answer.len() || j >= answer.len()-pos ||
+                pos-800 > frame.expected.len() || j >= frame.expected.len()-(pos-800) {
+                return None;
+            }
+            let got = answer[pos+j];
+            let wanted = frame.expected[pos-800+j];
+            if got != wanted {
+                let mut msg = writer();
+                put(&mut msg,&label);
+                put(&mut msg,b" different ");
+                if i == 0 { put(&mut msg,b"batch"); }
+                else if i == 1 { put(&mut msg,b"scalar"); }
+                else if i == 2 { put(&mut msg,b"stack floor"); }
+                else if i == 3 { put(&mut msg,b"caller"); }
+                else if i == 4 { put(&mut msg,b"ledger"); }
+                else if i >= 5 && i < 13 {
+                    put(&mut msg,b"column ");
+                    number(&mut msg,(i-5) as u64);
+                } else { put(&mut msg,b"descriptors"); }
+                put(&mut msg,b" byte ");
+                number(&mut msg,j as u64);
+                put(&mut msg,b" got 0x");
+                std::byte_writer::hexadecimal(&mut msg,got as u64,0);
+                put(&mut msg,b", expected 0x");
+                std::byte_writer::hexadecimal(&mut msg,wanted as u64,0);
+                put(&mut msg,b"\n");
+                let text = finish(msg)?;
+                eprint_bytes(&text);
+                return None;
+            }
+        }
+        if pos > answer.len() || size > answer.len()-pos { return None; }
+        pos += size;
+    }
+    None
+}
+
+fn check(label: &[u8], reply: &[u8], frame: &Exchange, limit: u64, count: usize, status: usize)
+    -> Option<u64> uses io,alloc
+{
+    if reply.len() < 800 || load64(&reply,0) != 0x5341494c || load64(&reply,8) > limit {
+        eprint_bytes(b"invalid Sail response\n");
+        return None;
+    }
+    if (load64(&reply,280) & 0xffffffff0fffffff) != 0 {
+        eprint_bytes(&label);
+        eprint_bytes(b" malformed register value\n");
+        return None;
+    }
+    let steps = load64(&reply,8);
+    if steps == 0 || load64(&reply,16) != END {
+        eprint_bytes(&label);
+        eprint_bytes(b" missed return or step bound\n");
+        return None;
+    }
+    if load64(&reply,24) != count as u64 || load64(&reply,32) != status as u64 {
+        eprint_bytes(&label);
+        eprint_bytes(b" count or status\n");
+        return None;
+    }
+    let regs = bank();
+    for j in 18usize..32usize {
+        if load64(&reply,24+8*j) != regs[j] {
+            eprint_bytes(&label);
+            if j == 31 { eprint_bytes(b" changed sp\n"); }
+            else {
+                let name = std::decimal::digits(j as u64)?;
+                eprint_bytes(b" changed x");
+                eprint_bytes(&name);
+                eprint_bytes(b"\n");
+            }
+            return None;
+        }
+    }
+    // Only the low 64 bits of v8..v15 are callee-saved.
+    for j in 8usize..16usize {
+        if load64(&reply,288+16*j) != regs[33+2*j] {
+            let name = std::decimal::digits(j as u64)?;
+            eprint_bytes(&label);
+            eprint_bytes(b" changed q");
+            eprint_bytes(&name);
+            eprint_bytes(b"\n");
+            return None;
+        }
+    }
+    if !equal(&reply[800..reply.len()],&frame.expected) {
+        mismatch(&label,&reply,&frame)?;
+        return None;
+    }
+    Some(steps)
+}
+
+fn correct(label: &[u8], count: usize, status: usize) -> bool {
+    if equal(&label,b"empty") { return count == 0 && status == 0; }
+    if equal(&label,b"group") { return count == 256 && status == 0; }
+    if equal(&label,b"suffix") { return count == 257 && status == 0; }
+    if equal(&label,b"overflow-after-group") { return count == 257 && status == 5; }
+    if equal(&label,b"mixed-after-group") { return count == 294 && status == 1; }
+    if label.len() == 7 && starts_with(&label,b"error-") {
+        return label[6] >= 49 && label[6] <= 55 && count == 0 && status == (label[6] as usize)-48;
+    }
+    starts_with(&label,b"corpus-")
+}
+
+fn result_row(rows: &mut Writer, label: &[u8], n: usize, count: usize, status: usize,
+              steps: u64, digest: &[u8]) uses alloc {
+    put(&mut rows,b"{\"name\":\"");
+    put(&mut rows,&label);
+    put(&mut rows,b"\",\"rows\":");
+    number(&mut rows,n as u64);
+    put(&mut rows,b",\"accepted\":");
+    number(&mut rows,count as u64);
+    put(&mut rows,b",\"status\":");
+    number(&mut rows,status as u64);
+    put(&mut rows,b",\"steps\":");
+    number(&mut rows,steps);
+    put(&mut rows,b",\"ledger_sha256\":\"");
+    put(&mut rows,&digest);
+    put(&mut rows,b"\"}");
+}
+
+fn report(code: &[u8], extended: bool, n: usize, total: u64, stats: &[usize;8],
+          order: &[usize;8], rows: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if code.len() != 7812 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"cases\":");
+    number(&mut out,n as u64);
+    put(&mut out,b",\"extended\":");
+    if extended { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b",\"steps\":");
+    number(&mut out,total);
+    put(&mut out,b",\"frame\":1088,\"statuses\":{");
+    for i in 0usize..8usize {
+        if i != 0 { put(&mut out,b","); }
+        let status = order[i];
+        if status >= 8 || stats[status] == 0 { return None; }
+        put(&mut out,b"\"");
+        number(&mut out,status as u64);
+        put(&mut out,b"\":");
+        number(&mut out,stats[status] as u64);
+    }
+    put(&mut out,b"},\"trials\":[");
+    put(&mut out,&rows);
+    put(&mut out,b"],\"hashes\":{\"batch\":\"");
+    let a = hex(&code[8..1696]);
+    let b = hex(&code[1704..7812]);
+    put(&mut out,&a);
+    put(&mut out,b"\",\"scalar\":\"");
+    put(&mut out,&b);
+    put(&mut out,b"\"}}");
+    finish(out)
+}
+
+// A zero-length envelope ends the transport. The following JSON is
+// returned to the caller and is never forwarded to the emulator.
+pub fn audit(code: &[u8], extended: bool, describe: bool) -> Option<Vec<u8>> {
+    if !describe && code.len() != 7812 { return None; }
+    let cases = if extended { 253usize } else { 12usize };
+    let trials = corpus::cases(if extended { 2 } else { 1 })?;
+    let mut rows = writer();
+    let mut names = pool();
+    let mut pos = 0usize;
+    let mut total = 0u64;
+    let mut stats = [0usize;8];
+    let mut order = [0usize;8];
+    let mut distinct = 0usize;
+    if describe { put(&mut rows,b"[12,{"); }
+    for i in 0usize..cases {
+        let span = std::byte_fields::line(&trials,pos)?;
+        if pos >= span.end || span.end >= trials.len() || trials[span.end] != 10 { return None; }
+        let label = std::bytes::copy(&trials[pos..span.end])?;
+        let index = intern(&mut names,&label)?;
+        if index != i { return None; }
+        let start = span.next;
+        if start > trials.len() || trials.len()-start < 224 { return None; }
+        let n = load32(&trials,start) as usize;
+        if n > 65536 || trials.len()-start < 224+50*n { return None; }
+        let p = start+120+50*n;
+        let count = load32(&trials,p) as usize;
+        let status = load32(&trials,p+4) as usize;
+        pos = p+104;
+        if pos > trials.len() || status > 7 || !correct(&label,count,status) { return None; }
+        if stats[status] == 0 {
+            if distinct >= 8 { return None; }
+            order[distinct] = status;
+            distinct += 1;
+        }
+        if stats[status] >= 253 { return None; }
+        stats[status] += 1;
+        if i != 0 { put(&mut rows,b","); }
+        if describe {
+            put(&mut rows,b"\"");
+            put(&mut rows,&label);
+            put(&mut rows,b"\":[");
+            number(&mut rows,count as u64);
+            put(&mut rows,b",");
+            number(&mut rows,status as u64);
+            put(&mut rows,b"]");
+        } else {
+            let mut limit = 10000u64+300*(n as u64);
+            if !extended {
+                if total >= 50000 { return None; }
+                if limit > 50000-total { limit = 50000-total; }
+            }
+            let frame = request(&code,&trials[start..pos],limit)?;
+            if frame.expected.len() > 4194304 { return None; }
+            std::binary_io::write_frame(&frame.message)?;
+            let reply = match std::binary_io::read_exact(800+frame.expected.len()) {
+                Some(bytes) => bytes,
+                None => {
+                    let mut msg = writer();
+                    put(&mut msg,b"Sail stopped at entry 0x");
+                    std::byte_writer::hexadecimal(&mut msg,load64(&code,0),0);
+                    put(&mut msg,b"\n");
+                    let text = finish(msg)?;
+                    eprint_bytes(&text);
+                    return None;
+                },
+            };
+            let steps = check(&label,&reply,&frame,limit,count,status)?;
+            if steps > u64::MAX-total { return None; }
+            total += steps;
+            if pos < 96 || pos > trials.len() { return None; }
+            let digest = hex(&trials[pos-96..pos]);
+            result_row(&mut rows,&label,n,count,status,steps,&digest);
+        }
+    }
+    if pos != trials.len() || distinct != 8 { return None; }
+    locate(&names,b"empty")?;
+    locate(&names,b"group")?;
+    locate(&names,b"suffix")?;
+    locate(&names,b"overflow-after-group")?;
+    locate(&names,b"mixed-after-group")?;
+    for j in 1usize..8usize {
+        let digit = std::decimal::digits(j as u64)?;
+        let name = std::bytes::concat(b"error-",&digit)?;
+        locate(&names,&name)?;
+    }
+    if describe {
+        if extended { return None; }
+        put(&mut rows,b"}]");
+        return finish(rows);
+    }
+    let text = finish(rows)?;
+    let summary = report(&code,extended,cases,total,&stats,&order,&text)?;
+    print_bytes(b"0");
+    println();
+    Some(summary)
+}
+
+// An independent Unicorn run uses the same rows and scalar prediction
+// as Sail. The mappings, write permissions and observed bytes differ.
+// The launcher gets the selected functions from "image code" on one
+// bounded snapshot and independently checks their frame and branch.
+pub fn select(kind: &[u8], selected: &[u8]) -> Option<Vec<u8>> {
+    let doc = std::json_text::compact(&selected)?;
+    let items = std::json_value::array_offsets(&doc,0)?;
+    if items.len() != 2 { return None; }
+    let a = std::json_value::array_offsets(&doc,items[0])?;
+    let b = std::json_value::array_offsets(&doc,items[1])?;
+    if a.len() != 2 || b.len() != 2 { return None; }
+    let pc = std::json_value::unsigned(&doc,a[0])?;
+    let target = std::json_value::unsigned(&doc,b[0])?;
+    let text = std::json_value::string(&doc,a[1])?;
+    let body = std::json_value::string(&doc,b[1])?;
+    let batch = std::hex::decode(&text)?;
+    let scalar = std::hex::decode(&body)?;
+    if batch.len() != 1688 || scalar.len() != 6108 { return None; }
+    let digest = hex(&batch);
+    if equal(&kind,b"chain") {
+        if pc != 0x1000449d0 || !equal(&digest,b"f64bd79044fdaa23181b7fc7f4b5566fda343d8e1c47e4facb594387354c872d") { return None; }
+    } else if equal(&kind,b"slices") {
+        if pc != 0x1000355b0 || !equal(&digest,b"22376febd1da629fd9247640c5f3591c03f9e3c8e35d24a6d197c6f4cef23814") { return None; }
+    } else { return None; }
+    let mut out = writer();
+    number(&mut out,pc);
+    put(&mut out,b" ");
+    number(&mut out,target);
+    put(&mut out,b"\n");
+    let entry = [pc];
+    let fallback = [target];
+    words64_le(&mut out,&entry);
+    put(&mut out,&batch);
+    words64_le(&mut out,&fallback);
+    put(&mut out,&scalar);
+    finish(out)
+}
+
+fn mappings(out: &mut Writer) uses alloc {
+    let head = [3u64,12,0x100000000,0x50000,5,
+                BOTTOM,4096,3,LEDGER-4000,4096,3,DESCS-3968,4096,1];
+    words64_le(&mut out,&head);
+    for i in 0usize..8usize {
+        let map = [0x2fff80000u64+0x100000*(i as u64),0x80000,1];
+        words64_le(&mut out,&map);
+    }
+}
+
+fn install(code: &[u8], trial: &[u8], first: bool) -> Option<Vec<u8>> uses alloc {
+    if code.len() != 7812 || trial.len() < 224 { return None; }
+    let count = load32(&trial,0) as usize;
+    if count > 65536 || trial.len() != 224+50*count { return None; }
+    let pc = load64(&code,0);
+    let mut msg = writer();
+    let mut input = Regions { spans:writer(), contents:writer() };
+    if first {
+        mappings(&mut msg);
+        region(&mut input,pc,&code[8..1696]);
+        region(&mut input,load64(&code,1696),&code[1704..7812]);
+    } else {
+        let header = [3u64,0];
+        words64_le(&mut msg,&header);
+    }
+    let mut poison = [0xa5u8;4096];
+    let stored = std::little_endian::store64(&mut poison,1088,DESCS+112);
+    if !stored { return None; }
+    region(&mut input,BOTTOM,&poison);
+    let mut opening = [0u128;7];
+    for i in 0usize..7usize { opening[i] = load_uint(&trial,8+16*i,16)?; }
+    let ledger = ledger::publish(&opening)?;
+    for j in 1088usize..1096usize { poison[j] = 0xa5; }
+    for j in 0usize..96usize { poison[4000+j] = ledger[j]; }
+    region(&mut input,LEDGER-4000,&poison);
+    let mut output = Regions { spans:writer(), contents:writer() };
+    let end = trial.len();
+    columns(&mut input,&mut output,&trial[120..end-104],load32(&trial,4) as usize,false)?;
+    let spans = std::byte_writer::take(&mut input.spans)?;
+    let data = std::byte_writer::take(&mut input.contents)?;
+    let header = [pc,END,10000+300*(count as u64),(spans.len()/16) as u64,2];
+    words64_le(&mut msg,&header);
+    let mut regs = bank();
+    for i in 8usize..16usize { regs[34+2*i] = 0; }
+    words64_le(&mut msg,&regs);
+    // Only x0..7, x18..30, SP and q8..15 are set. All other registers
+    // retain the prior case's values. Bit zero names PC, set by emu_start.
+    let mask = [0x3fc01fff801feu64,0];
+    words64_le(&mut msg,&mask);
+    put(&mut msg,&spans);
+    let reads = [SP,3008,LEDGER-4000,4096];
+    words64_le(&mut msg,&reads);
+    put(&mut msg,&data);
+    finish(msg)
+}
+
+fn changed(name: &[u8], i: usize) -> Option<()> uses alloc,io {
+    let id = std::decimal::digits(i as u64)?;
+    eprint_bytes(b"changed ");
+    eprint_bytes(&name);
+    eprint_bytes(&id);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn observation(reply: &[u8], trial: &[u8]) -> Option<()> uses alloc,io {
+    if reply.len() != 7888 || trial.len() < 224 { return None; }
+    if load64(&reply,0) != END { eprint_bytes(b"did not reach caller\n"); return None; }
+    let regs = bank();
+    for i in 18usize..30usize {
+        if load64(&reply,8+8*i) != regs[i] { return changed(b"x",i); }
+    }
+    for i in 8usize..16usize {
+        if load64(&reply,272+16*i) != regs[33+2*i] { return changed(b"q",i); }
+    }
+    if load64(&reply,256) != SP { eprint_bytes(b"changed sp\n"); return None; }
+    let poison = [0xa5u8;4000];
+    if load64(&reply,784) != DESCS+112 || !equal(&reply[792..3792],&poison[0..3000]) {
+        eprint_bytes(b"overwrote caller\n");
+        return None;
+    }
+    if !equal(&reply[3792..7792],&poison) { eprint_bytes(b"early ledger write\n"); return None; }
+    let end = trial.len();
+    let count = load32(&trial,end-104) as u64;
+    let status = load32(&trial,end-100) as u64;
+    let x0 = load64(&reply,8);
+    let x1 = load64(&reply,16);
+    if x0 != count || x1 != status || !equal(&reply[7792..7888],&trial[end-96..end]) {
+        let mut out = writer();
+        put(&mut out,b"different published result at length ");
+        number(&mut out,load32(&trial,0) as u64);
+        put(&mut out,b", expected (");
+        number(&mut out,count);
+        put(&mut out,b", ");
+        number(&mut out,status);
+        put(&mut out,b"), observed (");
+        number(&mut out,x0);
+        put(&mut out,b", ");
+        number(&mut out,x1);
+        put(&mut out,b")\n");
+        let text = finish(out)?;
+        eprint_bytes(&text);
+        return None;
+    }
+    Some(())
+}
+
+pub fn execute(code: &[u8], image: &[u8], kind: &[u8], version: &[u8]) -> Option<Vec<u8>> {
+    if code.len() != 7812 || (!equal(&kind,b"chain") && !equal(&kind,b"slices")) ||
+        version.len() == 0 || version.len() > 64 { return None; }
+    for i in 0usize..version.len() {
+        if i >= version.len() || (version[i] != 46 && (version[i] < 48 || version[i] > 57)) { return None; }
+    }
+    let trials = corpus::cases(0)?;
+    let mut stats = [0usize;8];
+    let mut order = [0usize;8];
+    let mut distinct = 0usize;
+    let mut pos = 0usize;
+    for i in 0usize..246usize {
+        // Full corpus labels are empty. The final 104 bytes of each
+        // record are the independent prediction, never sent to Unicorn.
+        if pos >= trials.len() || trials[pos] != 10 || trials.len()-pos < 225 { return None; }
+        let start = pos+1;
+        let n = load32(&trials,start) as usize;
+        if n > 65536 || trials.len()-start < 224+50*n { return None; }
+        pos = start+224+50*n;
+        if pos > trials.len() || pos < 100 || start > pos { return None; }
+        let status = load32(&trials,pos-100) as usize;
+        if status >= 8 || stats[status] >= 246 { return None; }
+        let msg = install(&code,&trials[start..pos],i == 0)?;
+        std::binary_io::write_frame(&msg)?;
+        let reply = std::binary_io::read_exact(7888)?;
+        observation(&reply,&trials[start..pos])?;
+        if stats[status] == 0 {
+            if distinct >= 8 { return None; }
+            order[distinct] = status;
+            distinct += 1;
+        }
+        stats[status] += 1;
+    }
+    if pos != trials.len() || distinct != 8 { eprint_bytes(b"missing status\n"); return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"kind\":\"");
+    put(&mut out,&kind);
+    put(&mut out,b"\",\"image_sha256\":\"");
+    let digest = hex(&image);
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"unicorn\":\"");
+    put(&mut out,&version);
+    put(&mut out,b"\",\"cases\":246,\"statuses\":{");
+    for i in 0usize..8usize {
+        let j = order[i];
+        if j >= 8 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        number(&mut out,j as u64);
+        put(&mut out,b"\":");
+        number(&mut out,stats[j] as u64);
+    }
+    put(&mut out,b"},\"frame\":1088,\"hashes\":{\"batch\":\"");
+    let a = hex(&code[8..1696]);
+    let b = hex(&code[1704..7812]);
+    put(&mut out,&a);
+    put(&mut out,b"\",\"scalar\":\"");
+    put(&mut out,&b);
+    put(&mut out,b"\"}}");
+    let raw = finish(out)?;
+    let summary = std::json_text::indented(&raw,2)?;
+    print_bytes(b"0");
+    println();
+    std::bytes::concat(&summary,b"\n")
+}

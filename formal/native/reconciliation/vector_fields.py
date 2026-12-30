@@ -17,11 +17,12 @@ from capstone import arm64_const as a
 import z3 as z
 
 if __package__:
-    from . import isa_crosscheck as cross, path_evidence, vector_isa
+    from . import isa_crosscheck as cross, vector_isa
 else:
     import isa_crosscheck as cross
-    import path_evidence
     import vector_isa
+
+import core_binding
 
 check = vector_isa.check
 CONDITIONS = {0: "eq", 1: "ne", 2: "hs", 3: "lo", 8: "hi", 9: "ls"}
@@ -427,7 +428,7 @@ def _controls(source, clauses, bodies, effects):
 
 def audit(image: Path, kind: str, sail: Path, *, mutations=False):
     check(kind in ("chain", "slices"), "invalid grouped driver")
-    source = path_evidence.read_regular(sail, 3*1024*1024, "invalid Sail decoder")
+    source = core_binding.read_regular(sail, 3*1024*1024, "invalid Sail decoder")
     check(sha256(source).hexdigest() == cross.SAIL_SHA256, "wrong Sail revision")
     digest, bodies = vector_isa.regions(image, kind)
     effects = vector_isa.decode(bodies)
@@ -472,4 +473,3 @@ if __name__ == "__main__":
     parser.add_argument("--sail", type=Path, required=True)
     parser.add_argument("--mutations", action="store_true")
     print(json.dumps(audit(**vars(parser.parse_args())), indent=2))
-

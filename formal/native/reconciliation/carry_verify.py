@@ -8,13 +8,10 @@ import shutil
 import tempfile
 
 if __package__:
-    from . import arm, carry_core, carry_run, core_row, source, verify
+    from . import arm, carry_run, verify
 else:
     import arm
-    import carry_core
     import carry_run
-    import core_row
-    import source
     import verify
 
 import mixes
@@ -28,13 +25,13 @@ def generate(raw, package, base, output, controls):
     for name in ("Batch", "Spec", "Instructions", "Totals", "Decode", "Machine"):
         shutil.copyfile(HERE / (name + ".lean"), output / (name + ".lean"))
     baseline = base / "package"
-    source.check(baseline)
+    verify.check_source(baseline)
     linked, _ = arm.module(arm.linked(base / "measure"))
     (output / "Linked.lean").write_text(linked, encoding="utf-8")
-    core, _ = core_row.generate(baseline, False)
+    core, _ = verify.baseline_module(baseline, False)
     (output / "CoreRow.lean").write_text(core, encoding="utf-8")
     code, (entry, iteration, report) = arm.generated("carry", raw, "CarryLinked.lean.in")
-    candidate, report["core"] = carry_core.generate(package, baseline, controls)
+    candidate, report["core"] = verify.related_core("carry", package, baseline, controls)
     (output / "CarryCore.lean").write_text(candidate, encoding="utf-8")
     (output / "CarryLinked.lean").write_text(code, encoding="utf-8")
     code, report["execution"] = arm.batch_module("image", raw, "CarryExecution.lean.in", entry, iteration)

@@ -15,8 +15,7 @@ import operand_proofs as proof
 import concrete_trace as trace
 import integrated_policy as policy
 import regenerated_tokens as regen
-from execution_dimensions import abi, check, read
-from operand_proofs import serialized, digest, run_checker
+from operand_proofs import abi, check, read, serialized, digest, run_checker
 
 HERE = Path(__file__).resolve().parent
 PRIOR = "6884375d44a0f2890bae04affa45d31a18135c34870170f85c7127ba31560c36"

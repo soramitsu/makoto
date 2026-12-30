@@ -32,8 +32,9 @@ d=formal/native/reconciliation
 sh "$d/vector_trials/test.sh"
 "$py" -OB "$d/vector_isa.py" --controls
 "$py" -OB "$d/vector_caller.py" --controls
-"$py" -OB "$d/vector_result.py" --controls
-"$py" -OB "$d/vector_selector.py" --controls
+sh "$d/suffix_results/test.sh"
+"$py" -OB "$d/vector_scalar.py" --result --controls
+"$py" -OB "$d/vector_scalar.py" --selector --controls
 ```
 
 The [entry, step and scalar checks](vector_paths/README.md) replay 89
@@ -57,7 +58,7 @@ whole-image comparison and its 11 controls, including a signed-page edit.
 
 ```sh
 for kind in chain slices; do
-  "$py" -OB "$d/vector_control.py" --controls target/services-02 --kind "$kind"
+  sh "$d/vector_control.sh" --controls target/services-02 --kind "$kind"
 done
 ```
 
@@ -79,7 +80,7 @@ do
   curl -fL "https://raw.githubusercontent.com/rems-project/sail-arm/$commit/arm-v9.4-a/src/$file" -o "$work/$file"
 done
 sail="$work/instrs64.sail"
-"$py" -OB "$d/vector_verify.py" --evidence "$e" --output "$work/verify" \
+PYTHON="$py" sh "$d/vector_verify.sh" --evidence "$e" --output "$work/verify" \
   --sail "$sail" --proofs "$a/proofs" --lean-bin "$LEAN_BIN"
 "$py" -OB "$d/qualify_collected.py" --grouped --evidence "$e" --output "$work/studies"
 "$py" -OB "$d/qualify_collected.py" --relink --evidence "$e"
@@ -98,7 +99,8 @@ the linker records build-specific metadata.
 The [Sail execution check](#sail-execution) is separate. Use a local
 Clang, zlib and 64-bit GMP. The command below uses the Homebrew GMP
 prefix. Use the same Python, shell variables and evidence as above.
-The script checks the compressed snapshot, decompressed C and each
+The [native source reader](sail_snapshot/src/main.mkt) checks the
+compressed snapshot, decompressed C and each
 runtime source and header against pinned SHA-256 digests before
 compiling them in a fresh directory. The generated model is 159 MiB.
 The executable under test only enters the model as data.
@@ -113,7 +115,21 @@ curl -fL "https://raw.githubusercontent.com/rems-project/sail-arm/$commit/arm-v9
   --runtime "$work/runtime/lib" --gmp "$(brew --prefix gmp)" \
   --evidence "$e" --extended-steps --retail > "$work/sail-retail.json"
 sh "$d/sail_results/test.sh"
+sh "$d/retail_link/test.sh"
 "$py" -OB "$d/vector_sail.py" --controls
+```
+
+The mixed and Unicorn-only executions use the Unicorn C headers and static archive
+from the installed SDK. For a standalone comparison with previously
+built Sail steps see [the native launcher](retail_link/README.md).
+For the three Unicorn-only runs use `sh "$d/retail_link/run.sh" --unicorn "$sdk" "$e/niuepay-vector/chain/measure"`.
+To replay the grouped cases with that SDK, run
+
+```sh
+for kind in chain slices; do
+  sh "$d/vector_execution.sh" --image "$e/niuepay-vector/$kind/measure" \
+     --kind "$kind" --sdk "$sdk"
+done
 ```
 
 Omit `--extended-steps` for one deterministic trial per word. Adding
@@ -166,10 +182,10 @@ the exact PC sequence and the conditional noninterference theorem with
 Lean. Use fewer workers for the seed proof to reduce memory use.
 
 ```sh
-"$py" -OB "$d/vector_continuous.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
+"$py" -OB "$d/vector_segmented.py" --continuous --evidence "$e" --lean-bin "$LEAN_BIN" \
   --snapshot "$work/armv9.c.gz" --sail-source "$sail" --runtime "$work/runtime/lib" \
   --gmp "$(brew --prefix gmp)" --output "$work/continuous"
-"$py" -OB "$d/retail_seed_audit.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
+PYTHON="$py" sh "$d/retail_seed_audit.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --snapshot "$work/armv9.c.gz" --sail-source "$sail" --jobs 5 \
   --archive "$work/continuous/run" --output "$work/certified"
 cmp "$work/continuous/checked.json" "$work/certified/checked.json"
@@ -185,11 +201,11 @@ independently of the Sail files.
 ```sh
 whole="$e/niuepay-machine/continuous"
 (cd "$whole" && shasum -a 256 -c SHA256SUMS)
-"$py" -OB "$d/vector_continuous.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
+"$py" -OB "$d/vector_segmented.py" --continuous --evidence "$e" --lean-bin "$LEAN_BIN" \
   --archive "$whole/run" --snapshot "$work/armv9.c.gz" --sail-source "$sail" \
   --output "$work/archive"
 cmp "$whole/checked.json" "$work/archive/checked.json"
-"$py" -OB "$d/retail_seed_audit.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
+PYTHON="$py" sh "$d/retail_seed_audit.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --archive "$whole/run" --snapshot "$work/armv9.c.gz" --sail-source "$sail" \
   --jobs 5 --output "$work/certified"
 cmp "$whole/certified/report.json" "$work/certified/report.json"
@@ -227,7 +243,7 @@ python3.12 -BS "$d/qualify_collected.py" --controls
 GROUPED_ARCHIVE="$e/niuepay-machine/vector" sh "$d/grouped_reports/test.sh"
 ```
 
-[The checker](vector_verify.py) regenerates the 147 checked Core sites
+[The grouped checker](grouped_project/README.md) regenerates the 147 checked Core sites
 for `add` and `record_one`. It checks the original release inventory,
 including all 1,756 obligation IDs and evidence digests, the empty trust
 ledger, the source tree and the original C digest. The native receipt
@@ -257,8 +273,8 @@ leave the previous totals and cursor available for the scalar call.
 | [Vector step](vector_step.py) | 72–279 | 26 loaded values, 400 input bytes per step, 11 vector accumulators, loop bounds, masks and exits |
 | [Commit and suffix](vector_commit.py) | 280–411 | Seven guards, rollback, two 64-bit counts, five 128-bit sums and all eight suffix arguments |
 | [Scalar access](vector_scalar.py) | 1,527 words | Twelve impossible edges exclude 472 words. All 1,055 remaining words have access, stack and progress checks |
-| [Scalar arithmetic](vector_result.py) | Same scalar function | 55 paths, 64 arithmetic refutations and two carry identities for the checked and fast loops |
-| [Scalar selector](vector_selector.py) | 577 of the scalar words | 256 adjacent changes across 257 bytes and the exact 1,024-row and 96-change thresholds |
+| [Scalar arithmetic](suffix_results/README.md) | Same scalar function | 55 paths, 64 arithmetic refutations and two carry identities for the checked and fast loops |
+| [Scalar selector](vector_checks/src/selector.mkt) | 577 of the scalar words | 256 adjacent changes across 257 bytes and the exact 1,024-row and 96-change thresholds |
 | [Chain caller](vector_caller.py) | 479 additional words | Thunk, closure, adapter, 16 ranges, 32 mismatch edges, assertion setup, atomic increment and both outgoing calls |
 
 The grouped frame needs 448 bytes. The scalar frame adds 640 bytes.
@@ -331,7 +347,7 @@ page walks, decode, execution, PC update and cycle end. A trap, change
 of exception level or missing return stops the check. The adapter
 supplies the initial page table, code, data and register state.
 
-The [single-step check](vector_sail_steps.py) compares the independently
+The [single-step check](instruction_trials/README.md) compares the independently
 lifted effects against all 31 general registers, 32 Q registers, SP,
 NZCV, PC, instruction bytes and the affected data page. The two builds
 of each driver must have identical region bytes and entry addresses.
@@ -350,7 +366,7 @@ adapter and the same compiled model object. Its report was identical.
 | Chain, batch and scalar | 1,949 | 31,184 | 141/141 |
 | Chain, caller and assertion path | 479 | 7,664 | 45/45 |
 
-The [complete batch trials](vector_sail_batch.py) executed 35,733
+The [complete batch trials](vector_trials/README.md#sail-requests-and-returns) executed 35,733
 instructions in each driver, covering success and all seven error
 codes. A 256-row group committed, a 257th row ran through the scalar
 tail, and two refusals returned accepted prefixes of 257 and 294.
@@ -369,7 +385,7 @@ redundant stores or establish atomicity under interference.
 
 ### Successful retail caller
 
-The [mixed execution](vector_sail_retail.py) runs the same relocated
+The [mixed execution](retail_link/README.md) runs the same relocated
 thunk, closure and adapter in Sail and Unicorn on a million seeded rows.
 Unicorn executes all 16 linked batch calls, including the fallback.
 At every batch return the comparison checks the count, status, frame
@@ -498,7 +514,7 @@ the first instruction. It calls the model step function in one loop.
 At a batch boundary only the observation window changes. There is no
 second request, register installation, memory reload or PC correction.
 The 33 numbered directories divide the observation files at the call
-and return sites. The [checker](vector_continuous.py) compares their
+and return sites. The [checker](sail_packets/README.md) compares their
 cumulative offsets, PCs, registers, memory and ledgers against the
 independent schedule and Unicorn execution described above. The
 [continuous theorem](ContinuousRetail.lean) uses the entire preceding
@@ -528,7 +544,7 @@ is local to this checkout.
 
 [RetailDraw](RetailDraw.lean) and [RetailSeed](RetailSeed.lean) define
 the receipt stream at seed `0x0123456789abcdef`. The
-[qualification driver](retail_seed_audit.py) pins both driver sources
+[qualification driver](retail_seed_audit.sh) pins both driver sources
 in both builds. The [Makoto generator](seed_chunks/src/main.mkt) checks
 all 50,000,000 column bytes, then proposes cursor and sum values.
 Lean recomputes the stream in 1,954
@@ -542,7 +558,7 @@ semantics and the model of its draws is external.
 
 The [PC compressor](retail_trace/src/main.mkt) compares its expansion
 with every raw offset and extracts five 4 KiB executable pages.
-The [seed audit](retail_seed_audit.py) supplies the same image to the
+The [seed audit](retail_seed_audit.sh) supplies the same image to the
 [control-word reader](retail_schedule/src/branches.mkt) and the PC
 compressor. The latter checks the image identity and the full trace
 digest, and reports all 33 segment durations and hashes in order.
@@ -573,7 +589,7 @@ general MMU.
 [HiddenState](HiddenState.lean) represents a step as a tree of demands
 and assignments. A demand can select a fault or another branch. It
 proves equal visible steps for changes outside the dependencies of a
-faithfully decoded history. [The register reader](vector_hidden.py)
+faithfully decoded history. [The register reader](hidden_sources/README.md)
 indexes 1,391 named register objects and 14,632 generated functions.
 The [Makoto graph checker](hidden_graph/README.md) derives decoder
 literal masks, follows both call graphs and emits the Lean projections.
@@ -584,7 +600,7 @@ projected graph of 96,909 ordinary edges, 2,750 conditional edges and
 objects fall outside the support.
 
 [HiddenDispatch](HiddenDispatch.lean) checks the necessary literal
-bits of the [projected decoder](hidden_dispatch.py). The
+bits of the [projected decoder](hidden_sources/src/partition.mkt). The
 [Makoto projection](dispatch_planes/README.md) checks the encoding
 guards and constructs the bit columns used by Lean. For the 808
 distinct instruction words at the 971 sites, 2,747 of the 2,812 A64
@@ -611,7 +627,7 @@ claim about arbitrary hidden state would therefore be false.
 
 #### Register storage and the linked model
 
-The [storage reader](vector_storage.py) inspects the generated model
+The [storage reader](vector_storage.sh) inspects the generated model
 object and both linked adapters as data. The [Makoto checker](model_storage/README.md)
 reconstructs C layouts, checks symbol ranges, decodes linked address
 pairs and branches, and compares register and call edges with the C
@@ -634,19 +650,20 @@ is executed by the live tests.
 
 ```sh
 obj="$whole/model/armv9.o.bin"
-"$py" -OB "$d/vector_storage.py" --model "$work/armv9.c.gz" --object "$obj" \
+sh "$d/vector_storage.sh" --model "$work/armv9.c.gz" --object "$obj" \
   --link "$whole/model/original.bin" --link "$whole/model/rebuilt.bin" \
   --support "$whole/support.json" > "$work/storage.json"
 cmp "$whole/checks/storage.json" "$work/storage.json"
 sh "$d/model_storage/test.sh"
-"$py" -OB "$d/vector_storage.py" --controls
+sh "$d/vector_storage.sh" --controls
 for id in original rebuilt
 do
-  "$py" -OB "$d/vector_storage.py" --controls --object "$obj" \
+  sh "$d/vector_storage.sh" --controls --object "$obj" \
     --link "$whole/model/$id.bin" --support "$whole/support.json"
 done
+sh "$d/hidden_sources/test.sh"
 sh "$d/hidden_graph/test.sh"
-"$py" -OB "$d/vector_hidden.py" --controls --snapshot "$work/armv9.c.gz" \
+sh "$d/vector_hidden.sh" --controls --snapshot "$work/armv9.c.gz" \
   --runtime "$work/runtime/lib" --gmp "$(brew --prefix gmp)" \
   --image "$e/niuepay-vector/chain/measure"
 export MAKOTO_TEST_RETAIL_LEAN="$work/certified/lean" MAKOTO_TEST_LEAN_BIN="$LEAN_BIN"
@@ -656,8 +673,9 @@ sh "$d/retail_trace/test.sh"
 sh "$d/segment_frames/test.sh"
 sh "$d/seed_chunks/test.sh"
 sh "$d/seed_checks/test.sh"
+sh "$d/seed_project/test.sh"
 sh "$d/dispatch_planes/test.sh"
-"$py" -OB "$d/retail_seed_audit.py" --controls
+sh "$d/retail_seed_audit.sh" --controls
 ```
 
 The [seed controls](seed_checks/README.md) check all eight columns,
@@ -671,7 +689,7 @@ the 33 cumulative offsets to match the proposed schedule exactly.
 
 ```sh
 sh "$d/sail_packets/test.sh"
-"$py" -OB "$d/vector_continuous.py" --controls
+"$py" -OB "$d/vector_segmented.py" --continuous --controls
 ```
 
 For live transport checks, build a local adapter and point the recording
@@ -684,20 +702,20 @@ archive.
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
-import vector_continuous as continuous
+import vector_segmented as continuous
 root, gmp = map(Path, sys.argv[2:])
 adapter = root/"adapter"
 adapter.mkdir()
-continuous.prepare(adapter, root/"armv9.c.gz", root/"runtime/lib")
+continuous.prepare(adapter, root/"armv9.c.gz", root/"runtime/lib", continuous=True)
 continuous.sail.build(adapter, gmp, continuous=True)
 PY
 MAKOTO_TEST_SAIL_ADAPTER="$work/adapter/sail-steps" MAKOTO_SAIL_RUN="$whole/run" \
-  "$py" -OB "$d/vector_continuous.py" --controls
+  "$py" -OB "$d/vector_segmented.py" --continuous --controls
 ```
 
 ### Guarded instruction replay
 
-[step_replay.py](step_replay.py) adds an independent instruction
+[step_replay.sh](step_replay.sh) adds an independent instruction
 interpreter, a second observation channel and an allocation monitor to
 the uninterrupted run. Use the same evidence, runtime, model snapshot,
 decoder sources and local Lean installation as above. Each output must
@@ -707,10 +725,10 @@ mode runs the independent checks on private copies and never executes
 a program from the supplied directory.
 
 ```sh
-"$py" -OB "$d/step_replay.py" --evidence "$e" --snapshot "$work/armv9.c.gz" \
+PYTHON="$py" sh "$d/step_replay.sh" --evidence "$e" --snapshot "$work/armv9.c.gz" \
   --sail-source "$sail" --runtime "$work/runtime/lib" --gmp "$(brew --prefix gmp)" \
   --lean-bin "$LEAN_BIN" --jobs 5 --output "$work/steps"
-"$py" -OB "$d/step_replay.py" --evidence "$e" --snapshot "$work/armv9.c.gz" \
+PYTHON="$py" sh "$d/step_replay.sh" --evidence "$e" --snapshot "$work/armv9.c.gz" \
   --sail-source "$sail" --archive "$work/steps/run" --lean-bin "$LEAN_BIN" \
   --jobs 5 --output "$work/rechecked"
 cmp "$work/steps/retail/checked.json" "$work/rechecked/retail/checked.json"
@@ -718,13 +736,16 @@ sh "$d/heap_monitor/test.sh"
 sh "$d/heap_sources/test.sh"
 sh "$d/sail_heap.sh" --controls
 sh "$d/sail_heap.sh" --controls --build "$work/steps/model" --run "$work/steps/run"
+sh "$d/step_archive/test.sh"
+sh "$d/step_project/test.sh"
 MAKOTO_TEST_STEP_HISTORY=1 sh "$d/step_controls/test.sh"
 MAKOTO_TEST_STEP_RUNNER="$work/rechecked/retail/lean/check-steps" \
-  MAKOTO_TEST_STEP_RUN="$work/steps/run" "$py" -OB "$d/step_replay.py" --controls
+  MAKOTO_TEST_STEP_RUN="$work/steps/run" sh "$d/step_replay.sh" --controls
 ```
 
 Only use a locally built, trusted model and runner in these tests.
 Keep archive inputs outside the build directories.
+The [project reader](step_project/README.md) prepares the proof inputs and checks the completed report.
 The [Makoto controls](step_controls/README.md) check the pinned observer
 sources, add the runtime hooks, reconstruct the 33-part schedule and
 check the independent executable's totals and result. They select twenty changes
@@ -808,10 +829,10 @@ including changed inputs, run
 ```sh
 sh "$d/decoder_controls/test.sh"
 MAKOTO_TEST_SAIL_SOURCE="$sail" MAKOTO_TEST_SAIL_SNAPSHOT="$work/armv9.c.gz" \
-  "$py" -OB "$d/sail_correspondence.py" --controls
+  sh "$d/sail_correspondence.sh" --controls
 ```
 
-The [readers](sail_correspondence.py) follow the positional arguments of
+The [readers](sail_arguments/README.md) follow the positional arguments of
 ordinary A64 calls in the pinned Sail and generated C separately. They
 check the full Sail clause bodies, C case progression, SEE tests, field
 definitions and handler calls. Controls include a shadowed operand, an
@@ -937,7 +958,7 @@ the request from the pinned fixture.
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
-import vector_continuous as c
+import vector_segmented as c
 live, columns, _ = c.seg.fixtures((Path(sys.argv[2])/"niuepay-vector/chain/measure").read_bytes())
 with Path(sys.argv[3]).open("xb") as f:
     f.write(c.boot_image(live, columns)[0])
@@ -1013,7 +1034,7 @@ transient coverage.
 
 ## Whole executions and limits
 
-[Batch execution](vector_execution.py) runs 246 complete calls per
+[Batch execution](vector_execution.sh) runs 246 complete calls per
 driver against a [Makoto integer reference](vector_trials/src/ledger.mkt).
 It checks counter and amount overflow before publishing each row.
 Cases reach all seven failure
@@ -1022,7 +1043,7 @@ every overflow field, failures inside the first and later groups and
 the actual scalar call and return. [Full-width chain execution](vector_chain.py)
 checks 35 ledger snapshots, all five high-word carries, a million-row
 return and refusals after 0, 65,535 and 999,999 accepted rows.
-[Retail execution](vector_retail.py) uses the [native fixture generator](vector_trials/src/retail.mkt)
+[Retail execution](retail_link/README.md) uses the [native fixture generator](vector_trials/src/retail.mkt)
 to rebuild the million rows from the Rust seed and checks every slice descriptor and incoming ledger
 at a nonzero image slide. Two further runs enter the real assertion
 handler. They check counter transitions 0 → 1 and 2⁶⁴−1 → 0 and stop

@@ -2,6 +2,7 @@
 
 import atexit
 from functools import lru_cache
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,8 @@ def _checker(package, *, binary=None):
     # Proof workers may need hundreds of bindings. Build once per process,
     # from local checker sources only, outside both checkout and evidence.
     root = Path(__file__).resolve().parent
+    if package == "reconciliation/path_controls" and os.environ.get("PATH_CONTROLS"):
+        return Path(os.environ["PATH_CONTROLS"]).resolve(strict=True)
     if package == "s1_claims":
         if os.environ.get("S1_CLAIMS_DRIVER"):
             return Path(os.environ["S1_CLAIMS_DRIVER"]).resolve(strict=True)
@@ -114,6 +117,78 @@ def checker_path(package, *, binary=None):
     """Reuse the same checked executable for in-memory and file-based jobs."""
     with _build:
         return _checker(package) if binary is None else _checker(package, binary=binary)
+
+
+# Host bindings for the remaining symbolic observers. The standalone
+# proof launcher owns the snapshots, solver, replay, edits and receipts.
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def _path_enter():
+    work = tempfile.TemporaryDirectory(prefix="proof-enter-")
+    atexit.register(work.cleanup)
+    tool = Path(work.name) / "enter"
+    source = Path(__file__).resolve().parent / "reconciliation/path_controls/enter.c"
+    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Wall", "-Wextra",
+                    "-Werror", source, "-o", tool], check=True)
+    return tool
+
+
+def read_regular(path, limit, reason):
+    checker = checker_path("reconciliation/path_controls")
+    result = subprocess.run([checker, "file", path, str(limit)], capture_output=True)
+    check(not result.returncode, reason)
+    return result.stdout
+
+
+def inventory(directory, names):
+    checker = checker_path("reconciliation/path_controls")
+    if isinstance(directory, int):
+        command = [_path_enter(), "--fd", str(directory), checker, "inventory", "."]
+        inherited = (directory,)
+    else:
+        command, inherited = [checker, "inventory", directory], ()
+    result = subprocess.run([*command, *sorted(names)], pass_fds=inherited, capture_output=True)
+    check(not result.returncode, "unexpected proof data")
+
+
+def _proof_driver(problem, directory, solver, timeout, *, mutations=False):
+    with _build:
+        enter, stream = _path_enter(), _streaming_checker()
+    env = dict(os.environ, PATH_ENTER=str(enter), MAKOTO_STREAM_RUP=str(stream),
+               PATH_CONTROLS=str(checker_path("reconciliation/path_controls")),
+               MAKOTO_RUP_CHECK=str(checker_path("rup_check")))
+    host = Path(__file__).resolve().parent / "reconciliation/path_evidence.sh"
+    with tempfile.TemporaryDirectory(prefix="path-formula-") as work:
+        source = Path(work) / "generated.cnf"
+        source.write_bytes(problem)
+        args = ["--produce", directory, "--cadical", solver] if solver else ["--replay", directory]
+        if mutations:
+            args.append("--mutations")
+        result = subprocess.run(["sh", host, "--problem", source, "--timeout", str(timeout), *args],
+                                env=env, capture_output=True)
+    check(not result.returncode, result.stderr.decode().strip() or "proof replay failed")
+    return json.loads(result.stdout)
+
+
+def certify(problem, directory, cadical, timeout):
+    return _proof_driver(problem, directory, cadical, timeout)
+
+
+def controls(regenerate, directory):
+    # Require the observer to reproduce the identical bytes independently
+    # for each edit before passing that formula to the native reader.
+    problem = regenerate()
+    for _ in range(5):
+        check(regenerate() == problem, "different regenerated formula")
+    return _proof_driver(problem, directory, None, 120, mutations=True)
 
 
 def run_checker(package, args, inputs, *, trailing=(), binary=None):
@@ -263,6 +338,38 @@ def _linked_job(tool, image, core, out, packages, *args):
     return subprocess.check_output(cmd, env=_tools("image", *packages))
 
 
+def memory_domains(imagefile, corefile, out, previous=None):
+    packages = ["core_tables", "checked_buffers", "checked_calls", "length_write",
+                "release/prefix_entries", "release/field_paths", "release/field_trace",
+                "release/span_paths", "release/memory_entries", "release/copy_entries",
+                "release/copy_paths", "text_copy", "copy_loop", "padding_effects", "sha_wrappers"]
+    args = [] if previous is None else ["--replay", previous]
+    _linked_job("memory_domains.sh", imagefile, corefile, out, packages, *args)
+    return json.loads((out / "memory-domains.json").read_bytes())
+
+
+def copy_progress(imagefile, corefile, out, utf8=None, control=None):
+    packages = ["release/copy_entries", "release/copy_paths"]
+    if utf8 is None:
+        packages.extend(["text_copy", "copy_loop"])
+        args, name = [], "copy"
+    else:
+        packages.extend(["core_tables", "text_object"])
+        args, name = ["--assign", utf8, control], "text-assign"
+    _linked_job("copy_progress.sh", imagefile, corefile, out, packages, *args)
+    return json.loads((out / (name + "-progress.json")).read_bytes())
+
+
+def array_progress(imagefile, corefile, out, *, write=False, payload=None):
+    packages = ["core_tables", "release/array_paths", "release/array_entries"]
+    if payload is None:
+        packages.append("release/array_plans")
+    args = ["--encoder", payload] if payload is not None else ["--write"] if write else []
+    _linked_job("array_read_progress.sh", imagefile, corefile, out, packages, *args)
+    name = "encoder-array" if payload is not None else "array-write" if write else "array-read"
+    return json.loads((out / (name + "-progress.json")).read_bytes())
+
+
 def crc_progress(imagefile, corefile, out, previous=None):
     packages = ["crc64_machine", "release/crc_rank"]
     if corefile is not None:
@@ -291,6 +398,20 @@ def _frame_files(temp, image, core):
     binary.write_bytes(image.data)
     program.write_bytes(core.read_bytes() if isinstance(core, Path) else encoded(core))
     return binary, program
+
+
+def check_containers(image, core, out, available, replay_domains=None):
+    packages = ["core_tables", "checked_buffers", "checked_calls", "encoder_calls", "tagged_read",
+                "length_read", "length_write", "release/field_trace", "release/prefix_writers",
+                "release/prefix_paths", "release/prefix_entries", "release/span_paths", "release/memory_entries",
+                "release/array_entries", "release/array_plans", "release/reader_entries", "release/reader_calls",
+                "release/reader_domains", "release/container_entries", "release/effect_groups"]
+    with tempfile.TemporaryDirectory(prefix="container-inputs-") as tmp:
+        inputs = _frame_files(tmp, image, core)
+        prerequisites = Path(tmp) / "available"
+        prerequisites.write_bytes(encoded(sorted(available)))
+        args = [] if replay_domains is None else ["--replay", replay_domains]
+        return json.loads(_linked_job("containers.sh", *inputs, out, packages, "--all", prerequisites, *args))
 
 
 def prefix_progress(image, core, out, previous=None):
@@ -430,12 +551,60 @@ def compile_guard_module(path, out):
     subprocess.run(["sh", HERE / "release/guard_observer/compile.sh", path, out], check=True)
 
 
+def sha_ranks(mode, image, core, out, *dependencies):
+    """Replay the staged SHA worker selected by the progress schedule."""
+    report = {
+        "loops": "loop-progress", "stream": "stream-bounds",
+        "checked-finalize": "finalize-progress", "checked-entries": "sha-entry-progress",
+        "wide": "sha512-final-progress", "digest": "sha512-digest-progress",
+        "fixtures": "sha-fixture-progress", "closed": "sha-closed-progress",
+    }[mode]
+    packages = ["image", "release/return_replay", "release/sha_ranks"]
+    if mode in ("loops", "stream", "wide", "fixtures", "closed"):
+        packages.append("release/sha_loans")
+    if mode in ("wide", "fixtures", "closed"):
+        packages.append("sha_wrappers")
+    if mode in ("fixtures", "closed"):
+        packages.append("initial_effects")
+    if mode == "closed":
+        packages.extend(("linked_flow", "release/progress_audit"))
+    with tempfile.TemporaryDirectory(prefix="sha-ranks-") as temp:
+        binary, program = _frame_files(temp, image, core)
+        command = ["sh", HERE / "release/sha_ranks.sh", mode, binary, program, out]
+        for index, dependency in enumerate(dependencies):
+            if isinstance(dependency, dict):
+                path = Path(temp) / f"checked-{index}"
+                path.write_bytes(encoded(dependency))
+                dependency = path
+            command.append(dependency)
+        subprocess.run(command, env=_tools(*packages), check=True, stdout=subprocess.DEVNULL)
+    return json.loads((Path(out) / (report + ".json")).read_bytes())
+
+
+def sha_loans(mode, image, core, out, *, announce=False):
+    packages = ["image", "release/sha_loans", "release/return_replay"]
+    if mode == "loans":
+        packages.append("linked_flow")
+    else:
+        packages.extend(("initial_effects", "sha_wrappers"))
+    with tempfile.TemporaryDirectory(prefix="sha-loans-") as temp:
+        binary, program = _frame_files(temp, image, core)
+        command = ["sh", HERE / "release/sha_loans.sh", mode, binary, program, out]
+        subprocess.run(command, env=_tools(*packages), check=True, stdout=None if announce else subprocess.DEVNULL)
+    file = {"loans": "composition.json", "domains": "domains.json"}[mode]
+    return json.loads((Path(out) / file).read_bytes())
+
+
 def failure_flow(mode, *inputs, announce=False):
-    reports = {"canaries": "guards", "flow": "failure-flow", "linked": "linked-guards",
+    reports = {"package": "guards", "canaries": "guards", "flow": "failure-flow", "linked": "linked-guards",
                "typed": "failure-guard-contracts", "normal": "normal-guards", "reload": "reload",
                "bodies": "package-guards", "initial": "initial-guards", "frame": "frame-guards",
                "sha-fixtures": "sha-fixture-guards", "final": "final-guards", "digest": "digest-guards"}
-    observers = {"initial": ("initial_effects", "release/guard_writes"),
+    observers = {"package": ("release/guard_goals", "release/guard_inventory", "release/guard_bodies",
+                             "release/guard_units", "release/guard_writes", "release/guard_windows",
+                             "initial_effects", "frame_closed", "sha_wrappers", "release/sha_loans",
+                             "compression", "update_effects", "core_tables", "text_object"),
+                 "initial": ("initial_effects", "release/guard_writes"),
                  "frame": ("frame_closed", "release/guard_units"),
                  "sha-fixtures": ("sha_wrappers", "release/guard_units"),
                  "final": ("sha_wrappers", "release/guard_windows"),
@@ -457,7 +626,8 @@ def failure_flow(mode, *inputs, announce=False):
             image = Path(temp) / "image"
             image.write_bytes(args[0].data)
             args[0] = image
-        command = ["sh", HERE / "release/failure_flow.sh", "--mode", mode, *args]
+        driver = "guard_package.sh" if mode == "package" else "failure_flow.sh"
+        command = ["sh", HERE / "release" / driver, "--mode", mode, *args]
         subprocess.run(command, env=_tools(*packages), check=True, stdout=None if announce else subprocess.DEVNULL)
     out = inputs[{"flow": 1, "normal": 2, "bodies": 2}.get(mode, -1)]
     return json.loads((Path(out) / (reports[mode] + ".json")).read_bytes())

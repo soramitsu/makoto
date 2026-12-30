@@ -7,13 +7,12 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import branch_operands as operands, regenerated_tokens as tokens, regenerated_program as program
+    from . import branch_operands as operands, regenerated_tokens as tokens
     from . import translation_flow, emulator_callbacks, translation_context, branch_profile
     from . import branch_guards, translation_registers
 else:
     import branch_operands as operands
     import regenerated_tokens as tokens
-    import regenerated_program as program
     import translation_flow
     import emulator_callbacks
     import translation_context
@@ -93,7 +92,7 @@ def extension(bundle, deps, record):
     src["EmulatorReadback"] = emulator_callbacks.witness(record["callbacks"])
     src["AddressInstances"] = translation_flow.witness(record["address"])
     src["ContextTables"] = translation_context.witness(record["context"])
-    src["BranchCode"] = program.witness(*record["programs"])
+    src["BranchCode"] = tokens.branch_text("witness", record["programs"])
     src["BranchProfileCode"] = branch_profile.witness(record["profile_paths"])
     src["BranchProfileGateCode"] = branch_guards.witness(record["profile_guards"])
     src["RegisterTables"] = translation_registers.witness(record["registers"], record["context"])
@@ -148,8 +147,7 @@ def replay(args, record):
                 (helpers, args.branch_objects or args.trusted_objects)], extension_order=tuple(EXTRA))
         else:
             bodies = operands.bodies
-            entire = bodies.trajectory.kernel.replay(deps | src, path/"lean", lean, args.jobs,
-                                                       stack=262144, progress=bodies.trajectory.progress)
+            entire = bodies.replay(deps | src, path/"lean", lean, args.jobs)
             bodies.verify({key: entire[key] for key in full}, base)
             prior = {key: entire[key] for key in helpers}
             branch.verify_extension(prior, {key: entire[key] for key in memory})

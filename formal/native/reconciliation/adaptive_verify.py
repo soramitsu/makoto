@@ -9,16 +9,18 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
+import os
+import subprocess
+import struct
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import adaptive_caller as caller, adaptive_proof, arm, source, verify
+    from . import adaptive_proof, arm, verify
 else:
-    import adaptive_caller as caller
     import adaptive_proof
     import arm
-    import source
     import verify
 
 import adaptive
@@ -43,12 +45,12 @@ BUILDS = {
     "adaptive": (
         "f094d452964e3be6fc8b30bde5c762e7401d6d9040e2694e01758ff28b72062b",
         "4726f1b895c783c4a94d97268cd7bdc805d5b6f72a1463fe5ed35cf42cd289eb",
-        1959, adaptive_checks.GUARDED.source, adaptive_checks.GUARDED.obj, caller.GUARDED,
+        1959, adaptive_checks.GUARDED.source, adaptive_checks.GUARDED.obj, arm.CALLER_BODIES["GUARDED"],
         "823b077e95cbb7a7da710b8e629f762af78ff3b4b34110dc0d0b2fb91d87ed98"),
     "valid-first": (
         "86253fd60d9ffa33cfd7f9f2c9b6ebd92bff62cd509324592f0386f471b376d4",
         "9fb3a914c1737bdf026ce42135abb43206f58366e8638c9a76767b938e5dcfcd",
-        1738, timings.SOURCE, timings.OBJECT, caller.OPTIMIZED,
+        1738, timings.SOURCE, timings.OBJECT, arm.CALLER_BODIES["OPTIMIZED"],
         "2e864f5511309ecf8f489f95ced956c7c6b8b72860fc4e6ad782fa24546acab6"),
 }
 
@@ -78,19 +80,19 @@ def release(root, name):
     require(files == verify.inventory(root / "locked"), "locked artifact or source differs")
     for path, digest in {**sources, "Kamotsu.lock": lock}.items():
         require(files.pop(path) == digest, f"changed {path}")
-    prefix = "target/release/" + source.PACKAGE
+    prefix = "target/release/" + verify.NAME
     receipt_bytes = (original / (prefix + ".ofuda")).read_bytes()
-    require(source.digest("ofuda", receipt_bytes) == "sha256:" + receipt, "unrecognized receipt")
+    require(verify.identifier("ofuda", receipt_bytes) == "sha256:" + receipt, "unrecognized receipt")
     data = json.loads(receipt_bytes)
     core = (original / prefix).read_bytes()
-    require(data["artifact"] == {"name": source.PACKAGE, "size": len(core),
-                                 "digest": source.digest("artifact", core)}
-            and data["core"] == source.digest("core", core), "changed Core")
+    require(data["artifact"] == {"name": verify.NAME, "size": len(core),
+                                 "digest": verify.identifier("artifact", core)}
+            and data["core"] == verify.identifier("core", core), "changed Core")
     del files[prefix + ".ofuda"], files[prefix]
-    inputs = [{"path": k, "role": v, "digest": source.digest("source", (original / k).read_bytes())}
-              for k, v in source.SOURCES.items()]
+    inputs = [{"path": k, "role": v, "digest": verify.identifier("source", (original / k).read_bytes())}
+              for k, v in verify.SOURCES.items()]
     require(data["sources"] == {"files": inputs,
-                               "tree": source.digest("source-tree", source.canonical(inputs))},
+                               "tree": verify.identifier("source-tree", verify.canonical(inputs))},
             "source inventory differs")
     require(data["summary"] == {"proved": total, "assumed": 0, "open": 0, "total": total},
             "unexpected proof summary")
@@ -102,7 +104,7 @@ def release(root, name):
     for o in proofs:
         require(o["status"] == "proved" and o["axioms"] == [], "unproved or assumed goal")
         path = prefix + ".evidence/" + o["evidence"].removeprefix("sha256:")
-        require(path in files and source.digest("evidence", (original / path).read_bytes())
+        require(path in files and verify.identifier("evidence", (original / path).read_bytes())
                 == o["evidence"], "wrong evidence bytes")
         del files[path]
     require(mixes.digest(root / "kernel.c") == unit, "changed emitted C")
@@ -128,7 +130,7 @@ def relink(folder):
 
 def goals(machine, before="adaptive", after="valid-first"):
     def read(name):
-        path = machine / name / "package/target/release" / (source.PACKAGE + ".ofuda")
+        path = machine / name / "package/target/release" / (verify.NAME + ".ofuda")
         return {o["id"]: (o["class"], o["goal"]) for o in json.loads(path.read_bytes())["obligations"]}
 
     old, new = read(before), read(after)
@@ -140,11 +142,11 @@ def goals(machine, before="adaptive", after="valid-first"):
 def shared_core(machine, delta, expected, names=BUILDS):
     """Check the contract and identify the exact extent of the shared Core."""
     def read(path):
-        raw = (path / "package/target/release" / source.PACKAGE).read_bytes()
+        raw = (path / "package/target/release" / verify.NAME).read_bytes()
         def clean(obj):
             obj.pop("span", None)
             return obj
-        return source.digest("core", raw), json.loads(raw, object_hook=clean)
+        return verify.identifier("core", raw), json.loads(raw, object_hook=clean)
 
     digest, original = read(delta / "delta-run")
     require(digest == expected, "different induction Core")
@@ -152,9 +154,9 @@ def shared_core(machine, delta, expected, names=BUILDS):
                "record_room": ["body", "locals", "params"]}
     for name in names:
         _, other = read(machine / name)
-        source.expect("Core fields", sorted(other), sorted(original))
+        verify.expect("Core fields", sorted(other), sorted(original))
         for key in original.keys() - {"fns", "lemmas"}:
-            source.expect(key, other[key], original[key])
+            verify.expect(key, other[key], original[key])
         old = original["fns"]
         new = other["fns"]
         # Numeric targets through merge_room (17) keep their original indices.
@@ -162,10 +164,10 @@ def shared_core(machine, delta, expected, names=BUILDS):
         for i, fn in enumerate(old):
             item = fn["name"]["name"]
             alt = new[i if i < 18 else i + 4 if i > 18 else 21]
-            source.expect("function fields", sorted(alt), sorted(fn))
-            diff = sorted(k for k in fn if source.canonical(fn[k]) != source.canonical(alt[k]))
-            source.expect(item, diff, changes.get(item, []))
-        source.expect("new functions", [new[j]["name"]["name"] for j in (18, 19, 20, 22)],
+            verify.expect("function fields", sorted(alt), sorted(fn))
+            diff = sorted(k for k in fn if verify.canonical(fn[k]) != verify.canonical(alt[k]))
+            verify.expect(item, diff, changes.get(item, []))
+        verify.expect("new functions", [new[j]["name"]["name"] for j in (18, 19, 20, 22)],
                       ["valid_payment", "valid_maintenance", "record_mixed", "mixed_kinds"])
         require(len(new) == len(old) + 4, "function inventory")
     return {"reference": digest, "changed_fields": changes, "excluded": ["span", "lemmas"]}
@@ -176,9 +178,16 @@ def qualify(machine, study, candidate, *, tools=None, lean_bin=None, mutations=F
     if tools is not None:
         require(room_chain.files(tools, TOOLS) == TOOLS, "need the matching trusted compiler pair")
     first = candidate / "first"
-    calling, family = caller.audit(study, mutations, first / "chain")
+    command = ["sh", arm.CALLER_DIR / "adaptive_caller.sh", study, "--candidate", first / "chain"]
     if lean_bin is not None:
-        calling["lean"] = caller.replay(caller.lean_source(family), lean_bin, True)
+        command.extend(["--lean-bin", lean_bin])
+    if mutations:
+        command.append("--mutations")
+    env = dict(os.environ, TIMED_CLOSURE=str(arm.checker_path(arm.TIMED)),
+               MACHO_IMAGE=str(arm.checker_path("image")), BATCH_ADAPTER=str(arm.checker_path(arm.ADAPTER)))
+    result = subprocess.run(command, env=env, capture_output=True)
+    require(result.returncode == 0, result.stderr.decode())
+    calling = json.loads(result.stdout)
     timing = (timings.compare(candidate, repeat_archive) if repeat_archive is not None
               else timings.replay(candidate))
     result = {"caller": calling, "source_replay_and_relink": tools is not None,
@@ -188,7 +197,7 @@ def qualify(machine, study, candidate, *, tools=None, lean_bin=None, mutations=F
         audit = release(root, name)
         folders = {k: study / ("faster-" + k) if name == "adaptive" else first / k
                    for k in ("slices", "chain")}
-        caller_id = caller.AFTER if name == "adaptive" else "candidate"
+        caller_id = arm.AFTER if name == "adaptive" else "candidate"
         expected = calling["images"][caller_id]
         program = arm.linked(folders["chain"] / "measure")
         for kind, folder in folders.items():
@@ -204,11 +213,7 @@ def qualify(machine, study, candidate, *, tools=None, lean_bin=None, mutations=F
                 and report["sha256"] == expected["batch_sha256"], "unbound batch call")
         audit["batch"] = report
         if replay_lrat:
-            if __package__:
-                from . import adaptive_lrat
-            else:
-                import adaptive_lrat
-            replay = adaptive_lrat.audit(program, root / "lrat", mutations=mutations)
+            replay = adaptive_proof.lrat_audit(program, root / "lrat", mutations=mutations)
             count = sum(sum(ends.values()) for ends in report["paths"].values())
             require(replay["body"] == report["sha256"] and replay["paths"] == count,
                     "different refutation coverage")
@@ -218,18 +223,76 @@ def qualify(machine, study, candidate, *, tools=None, lean_bin=None, mutations=F
         result["builds"][name] = audit
     result["goal_changes"] = goals(machine)
     if replay_lrat:
-        if __package__:
-            from . import adaptive_core
-        else:
-            import adaptive_core
-        rows = adaptive_core.audit(machine, machine / "core-rows", mutations=mutations)
+        rows = core_rows(machine, machine / "core-rows", mutations=mutations)
         for name, data in rows.items():
             require(data["ofuda"] == result["builds"][name]["ofuda"], "unbound row proof")
             result["builds"][name]["core_row"] = data
     return result
 
 
+def core_rows(machine, evidence, solver=None, mutations=False, names=BUILDS):
+    """Check the adaptive row projections against the bound release bytes."""
+    reports = {}
+    for name in names:
+        root = machine / name
+        accepted = release(root, name)
+        raw = (root / "package/target/release" / verify.NAME).read_bytes()
+        core = verify.identifier("core", raw)
+        require(verify.identifier("artifact", raw) == accepted["artifact"], "unbound Core")
+        cnf, sites, rejected = adaptive_proof.row_formula(json.loads(raw)["fns"], name, mutations)
+        proof = adaptive_proof.core_binding.certify(cnf, evidence / name, solver, 120)
+        reports[name] = {"core": core, "ofuda": accepted["ofuda"],
+                         "formula_and_proof": proof, "statements": sites}
+        if mutations:
+            reports[name]["rejected"] = rejected
+    require({f.name for f in evidence.iterdir()} == set(reports), "unexpected Core evidence")
+    return reports
+
+
+def projection_observations(argv):
+    """Export the independent row proofs or symbolic CPU observations."""
+    parser = argparse.ArgumentParser(description=projection_observations.__doc__)
+    parser.add_argument("machine", type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--rows", nargs="+")
+    mode.add_argument("--sample")
+    parser.add_argument("--body", type=Path)
+    parser.add_argument("--layout", type=Path)
+    parser.add_argument("--mutations", action="store_true")
+    args = parser.parse_args(argv)
+    if args.rows:
+        result = core_rows(args.machine, args.machine / "core-rows")
+        for name in args.rows:
+            result.update(core_rows(args.machine, args.machine / name / "core-rows", names=(name,)))
+        return result
+    if not (args.body and args.layout):
+        parser.error("--sample requires --body and --layout")
+    receipt = release(args.machine / args.sample, args.sample)
+    raw = args.body.read_bytes()
+    variants = {"residual": residual, "leading": leading, "collected": collected}
+    if args.sample in variants:
+        require(sha256(raw).hexdigest() == variants[args.sample].BUILD.batch, "different ARM64 batch")
+    layout, edits = json.loads(args.layout.read_bytes())
+    words = struct.unpack(f"<{len(raw)//4}I", raw)
+    graph = adaptive_proof.sample_graph(words, layout)
+    outcomes = []
+    if args.mutations:
+        for _, pc, word in edits:
+            changed = list(words)
+            changed[pc] = word
+            try:
+                adaptive_proof.sample_graph(changed, layout)
+            except ValueError as exc:
+                outcomes.append(str(exc))
+            else:
+                outcomes.append(None)
+    return [receipt, graph, outcomes]
+
+
 def main():
+    if sys.argv[1:2] == ["--projection-observations"]:
+        print(json.dumps(projection_observations(sys.argv[2:])))
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("machine", "study", "candidate"):
         parser.add_argument("--" + key, type=Path, required=True)
@@ -246,12 +309,9 @@ def main():
     if delta is not None:
         if result["lean_bin"] is None:
             parser.error("--delta-archive requires --lean-bin")
-        if __package__:
-            from . import delta_verify
-        else:
-            import delta_verify
         with TemporaryDirectory(prefix="adaptive-induction-") as tmp, ThreadPoolExecutor(1) as pool:
-            future = pool.submit(delta_verify.build_induction, delta, Path(tmp) / "proof", result["lean_bin"])
+            future = pool.submit(verify.delta_proof, delta, Path(tmp) / "proof", result["lean_bin"],
+                                 induction=True)
             report = qualify(**result)
             report["induction"] = future.result()
         report["shared_core"] = shared_core(result["machine"], delta, report["induction"]["delta_core"])

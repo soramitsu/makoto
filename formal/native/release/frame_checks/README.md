@@ -25,6 +25,24 @@ leanchecker and LRAT replays run independently.
   frame metadata only includes the five prerequisite receipts. Later
   proofs can be added to the aggregate without making it depend on itself.
 
+- The [frame driver](../frame_contracts.sh) checks the retained build,
+  source certificate and linked image before running the dependent proofs.
+  The [caller replay](replay.sh) binds every generated source and compiled
+  CRC dependency again before publication. It replays the SAT certificates
+  for writer admission and reader execution and checks the three missing
+  call controls per writer.
+- The [header writer](../header_writer.sh) checks the primitive projections,
+  the two layouts of the header writer and the private word store. It binds
+  the checked entry ranges to the signed postconditions and replays both
+  public writers' rejection paths. The `changed-magic` and `word-change`
+  controls edit the signed Core and linked store independently. The
+  [ARM interpreter](../../core_verify.py) supplies only the primitive and
+  word execution terms while its native port is in progress.
+- `primitive-report`, `writer-report` and `word-report` record the generated
+  Lean sources, mutation controls, DIMACS and LRAT digests. Each proof is
+  compiled, checked by Lean and replayed before the driver publishes its
+  receipt.
+
 From the repository root, run the fixture with a Kamotsu built from the
 checkout. The script also accepts a prebuilt executable as its first
 argument.
@@ -40,7 +58,9 @@ directories.
 
 ```sh
 release=formal/native/release
-python3 -B "$release/frame_contracts.py" "$archive" "$work/frames" --kamotsu "$kamotsu" --package "$package"
+bash "$release/frame_contracts.sh" "$archive" "$work/frames" --kamotsu "$kamotsu" --package "$package"
 frame="$work/frames/$(jq -er .proof_directory "$work/frames/frame-contracts.json")"
+bash "$release/header_writer.sh" "$frame" "$frame/writers" "$work/word"
 sh "$release/frame_success_crc.sh" "$frame" "$frame/native/crc-copy" "$work/writer-crc"
+sh "$release/frame_open_source.sh" "$frame" "$work/reader"
 ```

@@ -25,7 +25,7 @@ leaves stdout empty on a failed check.
   call and assertion locations, transfer paths, default branches, aliases
   and ordered shapes. [The fixture](case.jq) gives a two-call example.
 * `history` checks projected writes and shadow-copy positions from the
-  guarded-write reader, or checks the packed insert widths and index
+  [guarded-write reader](../predicate_terms/README.md), or checks the packed insert widths and index
   expressions. Scalar guard evidence comes from the scalar proof reader.
 * `inventory` [joins](src/join.mkt) those results to the sealed signatures,
   labels and gate bits. It checks both argument lists, field projections

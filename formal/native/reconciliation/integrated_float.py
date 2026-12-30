@@ -10,13 +10,11 @@ import struct
 import subprocess
 from tempfile import TemporaryDirectory
 
-import dispatch_c
 import dispatch_audit as audit
 import effect_graph
 import integrated_policy as policy
 import operand_proofs as proof
-import execution_dimensions as dims
-from execution_dimensions import abi, check, read
+from operand_proofs import abi, check, read
 
 TARGET = "zexecute_aarch64_instrs_float_convert_int"
 GROUP = "A64_DataProcFPSIMD"
@@ -71,7 +69,7 @@ def first(seed,tag,key,routes,rows):
 
 
 def routes(packet,masks):
-    groups,_,roots = abi.source.read(packet/"inputs/new/arm-v9.4-a")
+    groups,_,roots = audit.read_source(packet/"inputs/new/arm-v9.4-a")
     root,rows = roots["A64"],groups[GROUP]
     keys = {tag:k for tag,k,_,_ in masks}
     seeds = [(seed,tag,keys[tag]) for seed,tag,js,mode,_ in requests(masks)
@@ -96,7 +94,7 @@ def clauses(packet,arm):
     src = files["src/instrs64.sail"]
     code = "\n".join(files.values())
     check("function HaveFP16Ext() = true\n" in code,"FP16 choice")
-    _,table = dims.pinned(arm/"compiler/execution-formals",abi.REPORT)
+    _,table = proof.pinned(arm/"compiler/execution-formals",abi.REPORT)
     sites = {k:v for k,v in json.loads(table["sites.json"]).items() if v["target"]==TARGET}
     keys = re.findall(r"^function (decode_\w+_aarch64_instrs_float_convert_int)\b",src,re.M)
     check(len(keys)==len(sites)==14 and set(map(abi.encode,keys))==sites.keys(),"inner decoders")
@@ -111,7 +109,8 @@ def clauses(packet,arm):
         header = "\n\nfunction clause __DecodeA64_DataProcFPSIMD ((pc, (["
         check(src.startswith(header,end),"nonadjacent clause")
         i = end+len(header)
-        mask = "".join(abi.source.BITS[k] for k in src[i:src.index("]",i)].split(", "))
+        bits = {"bitone":"1", "bitzero":"0", "_":"."}
+        mask = "".join(bits[k] for k in src[i:src.index("]",i)].split(", "))
         check(len(mask)==32 and mask[-10:]=="."*10,"incomplete mask")
         tail = f"""] as __opcode)) if SEE < {tag}) = {{
     SEE = {tag};
@@ -255,9 +254,9 @@ def check_body(a,model):
                           "6b8fde73330f2c7f911890b1ade46a86f03054f389d8ccf9fdeb517d04cd6e0a"),
         "undefined_FPRounding":(None,"33e7f37bf108979345fe39936d38238678bfdc68842725e31ff4bbcc03af994f")}
     spans = abi.census.index(model)
-    groups,misses,roots = abi.source.read(a.packet/"inputs/new/arm-v9.4-a")
+    groups,misses,roots = audit.read_source(a.packet/"inputs/new/arm-v9.4-a")
     def decoder(name):
-        return dispatch_c.Reader(name,model[spans["z__Decode"+name]]).read()
+        return audit.dispatch_unit(name,model[spans["z__Decode"+name]])
     rows,miss = decoder(GROUP)
     check(miss==misses[GROUP] and audit.converted(rows)==groups[GROUP],
           "different FPSIMD dispatch")
@@ -271,14 +270,14 @@ def check_body(a,model):
             fn, = re.findall("^function "+name+r" [^\n]+\n.*?^}",sail,re.S|re.M)
             check(proof.digest(fn.encode())==s,"changed source "+name)
         check(proof.digest(model[spans["z"+name]].strip())==h,"changed helper "+name)
-    for k in json.loads(dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)[1]["sites.json"]):
+    for k in json.loads(proof.pinned(a.arm/"compiler/execution-formals",abi.REPORT)[1]["sites.json"]):
         if k.startswith("zdecode_") and k.endswith("_aarch64_instrs_float_convert_int"):
             check(model[spans[k]].count(b"zis_unsigned = false;")==1,"MOV flag")
     start = sail.index("function "+TARGET[1:]+" ")
     span = sail[start:sail.index("\n}",start)+2]
     check(proof.digest(span.encode())=="8803ee8ce4058370ea3e6545c963597577cb5589b66647983bd5774eb6099b29",
           "execution assertions changed")
-    _,data = dims.pinned(a.effects/"values",effect_graph.VALUE_REPORT)
+    _,data = proof.pinned(a.effects/"values",effect_graph.VALUE_REPORT)
     tree = json.loads(data["targets.json"])[TARGET]
     check(proof.digest(proof.serialized(tree))=="4aafedf6547967967976a1242bc819ebf1b5c609e5a2cae368e26777076b5e56",
           "execution projection changed")

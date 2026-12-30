@@ -14,15 +14,15 @@ import struct
 import z3 as z
 
 if __package__:
-    from . import image_integrity, isa_runtime as rt, isa_sleigh as sl
-    from . import handler_binding, path_evidence, residual_verify
+    from . import isa_runtime as rt, isa_sleigh as sl
+    from . import handler_binding, verify
 else:
     import handler_binding
-    import image_integrity
     import isa_runtime as rt
     import isa_sleigh as sl
-    import path_evidence
-    import residual_verify
+    import verify
+
+import core_binding
 
 BASE, STACK, check = rt.BASE, rt.STACK, rt.check
 HERE = Path(__file__).resolve().parent
@@ -120,8 +120,7 @@ end NiuePay.Relocated
 
 
 def sources_for(data, sites):
-    words = struct.unpack_from("<989I", data, residual_verify.BATCH_OFFSET)
-    _, module = residual_verify.image_source(data, words)
+    module = core_binding.run_checker("reconciliation/projection", ["image-source"], [data])
     sources = {"LinkedMach": (HERE / "LinkedMach.lean").read_bytes(), "LinkedMachImage": module}
     for name in PRINTS:
         if name not in sources:
@@ -133,11 +132,11 @@ def sources_for(data, sites):
 
 def prove(data, sites, out, lean_bin):
     out.mkdir()
-    return residual_verify.prove(sources_for(data, sites), out, lean_bin, prints=PRINTS)
+    return verify.prove_projection(sources_for(data, sites), out, lean_bin, prints=PRINTS)
 
 
 def fields(path, ops):
-    raw = path_evidence.read_regular(path, 3*1024*1024, "invalid Sail file")
+    raw = core_binding.read_regular(path, 3*1024*1024, "invalid Sail file")
     check(sha256(raw).hexdigest() == rt.cross.SAIL_SHA256, "wrong Sail revision")
     names = {**rt.cross.spellings(), 525: "ldadd", 90: "blr"}
     tags = Counter()
@@ -257,7 +256,7 @@ def inspect(data, sail_path, proof, cadical=None, mutations=False):
         import isa_layout as layout
 
     identity, regions = rt.cross.image_regions(data)
-    integrity, _ = image_integrity.verify(data)
+    integrity = json.loads(handler_binding.run_checker("reconciliation/image_fields", ["verify"], [data]))
     check(identity == integrity["image_sha256"], "image mismatch")
     code = {k: rt.cross.decode(raw, BASE+rt.cross.REGIONS[k][0]) for k, raw in regions.items()}
     prefix, entry = rt.handler_exit(data)
@@ -277,7 +276,7 @@ def inspect(data, sail_path, proof, cadical=None, mutations=False):
         paths += k
     check(len(pending) == 21, "missing counter effect")
     cnf = sl.Circuit().dimacs(z.Or(*pending))
-    receipt = path_evidence.certify(cnf, proof, cadical, 600)
+    receipt = core_binding.certify(cnf, proof, cadical, 600)
     # Check all bytes of all host objects under the stronger separation
     # contract, independently of the narrower per-instruction footprints.
     spans = [(name, 0, n, name in layout.WRITABLE)
@@ -294,7 +293,7 @@ def inspect(data, sail_path, proof, cadical=None, mutations=False):
 
 
 def audit(image, sail_path, proof, out, lean_bin, cadical=None, mutations=False):
-    data = path_evidence.read_regular(image, 0x84000, "unknown image")
+    data = core_binding.read_regular(image, 0x84000, "unknown image")
     sites, result = inspect(data, sail_path, proof, cadical, mutations)
     lean, modules = prove(data, sites, out, lean_bin)
     return dict(result, lean=lean, modules=modules)
@@ -360,4 +359,3 @@ if __name__ == "__main__":
     report = audit(args.image, args.sail, args.proof, args.output, args.lean_bin,
                    args.cadical, args.mutations)
     print(json.dumps(report, indent=2, sort_keys=True))
-

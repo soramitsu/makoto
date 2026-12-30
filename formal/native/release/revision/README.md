@@ -2,7 +2,8 @@
 
 Run `sh formal/native/release/revision/test.sh` with Kamotsu from this
 checkout. The fixture supplies a synthetic tree, batch stream and verifier
-messages. It tests source ownership, transcript order, executable bits,
+messages, including two repositories and a path containing spaces.
+It tests source ownership, transcript order, executable bits,
 raw path ordering and failure cases. It does not sign commits.
 
 The [Norito host](../../norito.py) passes the original source proof
@@ -11,9 +12,9 @@ receipt, image entry counts and independent Core comparison to the
 tables against the same immutable library. The source binding checks the
 two unnormalized Core hashes against the corresponding receipt fields.
 
-For a manifest with a revision receipt, the [composition host](../composition.py)
+For a manifest with a revision receipt, the [composition index](../composition_index.sh)
 invokes Git on each repository named by the caller. The checker validates
-the full commit IDs and repository inventory first. The host captures
+the full commit IDs and repository inventory first. The [process adapter](observe.sh) captures
 `rev-parse --verify`, `verify-commit`, `ls-tree -rz --full-tree` and
 `cat-file --batch` at those commits. Local worktree edits do not supply
 source bytes. The Norito commit signature must verify. The report also

@@ -1,0 +1,56 @@
+import InnerSystem
+import RequestRows
+namespace NiuePay.InnerSystem
+open InnerRequests InnerPaths
+set_option autoImplicit false
+set_option maxRecDepth 8192
+def rules : List Rule := @RULES@
+
+def access (s : Site) :=
+  s.name == "AArch64_CheckSystemAccess" || s.name == "AArch64_SystemAccessTrap"
+
+def shaped (s : Site) : Bool :=
+  if s.name == "AArch64_CheckSystemAccess" then s.arguments.length == 7
+  else s.name == "AArch64_SystemAccessTrap" &&
+    match s.arguments with
+    | [_,.num i] => i == 24
+    | _ => false
+
+theorem inventory : (sites.filter access).length = 10 ∧
+    (sites.filter access).all shaped = true := by decide +kernel
+
+theorem total {σ : Type} (m : Machine σ) (u : Store σ) (s : State)
+    (site : Site) (mem : site ∈ sites.filter access) :
+    ∃ t, ∀ c, transfer rules s c (request m u site c) = some t := by
+  have ok := List.all_eq_true.mp inventory.2 site mem
+  suffices h : ∃ t, transfer rules s false (request m u site false) = some t by
+    obtain ⟨t,q⟩ := h
+    exact ⟨t,fun c => by cases c <;> simp [equal,paired,q]⟩
+  unfold shaped at ok
+  split at ok
+  · rename_i eq
+    have size : site.arguments.length = 7 := by simpa using ok
+    have len : (request m u site false).arguments.length = 7 := by simp [request,size]
+    have name : (request m u site false).name = "AArch64_CheckSystemAccess" := eq_of_beq eq
+    generalize request m u site false = r at *
+    obtain ⟨d,n,i,xs⟩ := r
+    simp only at len name
+    subst n
+    iterate 7
+      obtain _|⟨_,xs⟩ := xs
+      · simp at len
+      simp at len
+    subst xs
+    exact ⟨_,rfl⟩
+  · rw [Bool.and_eq_true,beq_iff_eq] at ok
+    obtain ⟨name,shape⟩ := ok
+    split at shape
+    · rename_i a i arg
+      have val : i = 24 := eq_of_beq shape
+      subst i
+      simp [request,transfer,name,arg,ExecutionWrites.eval]
+    · contradiction
+
+#print axioms inventory
+#print axioms total
+end NiuePay.InnerSystem

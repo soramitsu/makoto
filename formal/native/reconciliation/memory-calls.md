@@ -78,7 +78,7 @@ The endianness guard comes after the joint read or before the joint store.
   `AArch64_UnalignedAccessFaults`, `AlignmentEnforced` and
   `TranslationRegime` on the EL0 profile. It checks the Sail bitfield
   and compares the generated C accessor with bit one for a symbolic
-  64-bit word. The [retail controls](vector_continuous.py) set
+  64-bit word. The [retail controls](regenerated_run.py) set
   `SCTLR_EL1 = 0x30d00805`, with `A` clear. The ordinary descriptors
   have all seven exceptional access flags clear. The reader checks
   the ordered field reads and the resulting Boolean on both sides.

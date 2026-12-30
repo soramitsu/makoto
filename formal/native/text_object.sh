@@ -51,13 +51,5 @@ MAKOTO_IMAGE_READER=$reader sh "$here/text_copy.sh" --image "$tmp/library" --cor
 "$tables" select "$tmp/core" "$here/text_object/core.json" "$tmp/ranges" "$tmp/library" > "$tmp/selected"
 "$object" bindings "$tmp/index" "$tmp/library" > "$tmp/bindings"
 "$object" "$mode" "$tmp/selected" "$tmp/linkage" "$tmp/bindings" "$here/TextObject.lean.inc" > "$tmp/result"
-tail -n +2 "$tmp/result" > "$out/TextObjectCandidate.lean"
-cd "$here/../lean"
-export LEAN_PATH="$out:$PWD/.lake/build/lib/lean"
-for module in TextCopy TextObject TextObjectCandidate; do
-    dir=$here
-    if [ "$module" = TextObjectCandidate ]; then dir=$out; fi
-    lake env lean -DwarningAsError=true -R "$dir" -o "$out/$module.olean" "$dir/$module.lean"
-done
-lake env leanchecker TextObjectCandidate
+sh "$here/text_object/replay.sh" "$out" "$tmp/result"
 head -n 1 "$tmp/result" | tr '"' "'"

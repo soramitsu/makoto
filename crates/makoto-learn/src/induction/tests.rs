@@ -1299,10 +1299,16 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
     // Reflect the outer guards to check both sides of each block.
     for (depth, phase, part, divisor) in [
         (7, 0, 3, 64),
+        (7, 0, 7, 8),
+        (7, 4, 1, 8),
+        (7, 4, 15, 32),
         (7, 2, 87, 128),
         (7, 3, 239, 256),
+        (7, 3, 7, 8),
         // The first quarter of the gap from 128 to 205 in 512ths.
         (7, 4, 589, 2048),
+        // The next group splits the same gap from the other end.
+        (7, 20, 743, 2048),
         (7, 6, 45, 128),
         (7, 7, 9, 32),
         (7, 7, 179, 256),
@@ -1315,6 +1321,7 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
         (7, 5, 5, 16),
         (7, 5, 11, 32),
         (7, 5, 51, 256),
+        (7, 5, 27, 128),
         (7, 2, 23, 256),
         (7, 2, 13, 128),
         // First third of the gap from 307/512 to 3/4.
@@ -1335,6 +1342,9 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
         (7, 7, 7, 64),
         (7, 4, 205, 512),
         (7, 7, 41, 256),
+        (8, 0, 109, 112),
+        (8, 1, 3, 40),
+        (8, 5, 3, 40),
         (8, 3, 27, 32),
         (8, 6, 47, 128),
         (8, 1, 11, 64),
@@ -1349,9 +1359,12 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
         (9, 1, 43, 128),
         (9, 6, 11, 25),
         (9, 6, 31, 64),
+        (9, 1, 91, 256),
+        (9, 6, 165, 256),
         (10, 3, 3, 16),
         (10, 5, 1, 48),
         (10, 2, 2, 5),
+        (10, 6, 3, 5),
         (10, 1, 1, 8),
         (10, 0, 5, 12),
     ] {
@@ -1363,9 +1376,9 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
             } else if depth == 8 || (depth == 10 && part == 3) {
                 // The cuts near 3/16 follow both center probes.
                 (1200, 1u64 << (width - 11), grid / 4, 30_720)
-            } else if depth == 9 && part == 31 {
-                // The probe just below the midpoint follows both
-                // probes near 7/16, on the twelfth or thirteenth pass.
+            } else if depth == 9 && matches!(part, 31 | 91 | 165) {
+                // These cuts follow both probes near 7/16, on
+                // the twelfth or thirteenth pass.
                 (1200, 1u64 << (width - 11), grid / 4, 29_184)
             } else {
                 (1200, 1u64 << (width - 11), grid / 4, 26_624)
@@ -1568,6 +1581,7 @@ fn one_bit_splits_narrow_pairs_across_a_shared_block() {
             (48, 1, 2),
             (54, 1, 3),
             (55, 53, 64),
+            (55, 47, 60),
             (55, 13, 18),
             (52, 6, 25),
             (52, 11, 24),
@@ -1969,6 +1983,108 @@ fn one_bit_bisects_four_inner_guards_from_their_endpoints() {
 }
 
 #[test]
+fn one_bit_skips_redundant_quarters_between_close_landmarks() {
+    for width in [16, 32, 64] {
+        let step = 1u64 << (width - 7);
+        let unit = step / 512;
+        let mut seen = std::collections::HashSet::new();
+        bit::probe(&[width], QUERY_LIMIT, false, |row| {
+            assert!(seen.insert(row[0]));
+            let bit = (7 * step + 3..55 * step + 5).contains(&row[0]);
+            Ok(Some((feedback::Trace::from_bit(Some(bit)), false)))
+        })
+        .unwrap();
+        // The neighbors bracketing the omitted quarter remain in
+        // both halves of the block, even without the extra cuts.
+        for block in (0..128).step_by(16) {
+            for (lane, lo) in [(2, 348), (4, 352)] {
+                let start = (block + lane) * step;
+                let end = (block + 16 - lane) * step;
+                for part in [lo, 384, 410] {
+                    let expected = part != 384;
+                    assert_eq!(seen.contains(&(start + part * unit)), expected);
+                    assert_eq!(seen.contains(&(end - part * unit)), expected);
+                }
+            }
+        }
+        assert!(seen.len() <= 1_768);
+    }
+}
+
+#[test]
+fn one_bit_checks_both_short_edge_offsets_in_reflected_blocks() {
+    for width in [16, 32, 64] {
+        let step = 1u64 << (width - 7);
+        // After two obvious changes, only the cut near the edge
+        // can reveal the pair. Test both halves of each block.
+        for (cell, part) in [
+            (3, 13),
+            (12, 3),
+            (19, 14),
+            (28, 2),
+            (35, 14),
+            (108, 2),
+            (51, 13),
+            (60, 3),
+        ] {
+            let center = cell * step + part * (step / 16);
+            let radius = (step / 4096).max(1);
+            let xs = [
+                7 * step + 3,
+                71 * step + 7,
+                center - radius,
+                center + radius,
+            ];
+            let mut seen = std::collections::HashSet::new();
+            bit::probe(&[width], QUERY_LIMIT, false, |row| {
+                assert!(seen.insert(row[0]));
+                let bit = xs.iter().fold(false, |v, &x| v ^ (row[0] < x));
+                Ok(Some((feedback::Trace::from_bit(Some(bit)), false)))
+            })
+            .unwrap();
+            for x in xs {
+                assert!(
+                    seen.contains(&x) && seen.contains(&(x - 1)),
+                    "{width} {cell} {x}"
+                );
+            }
+            assert!(seen.len() <= 1_768);
+        }
+    }
+}
+
+#[test]
+fn one_bit_alternates_quarter_splits_across_short_groups() {
+    for width in [16, 32, 64] {
+        let step = 1u64 << (width - 7);
+        let mut seen = std::collections::HashSet::new();
+        bit::probe(&[width], QUERY_LIMIT, false, |row| {
+            assert!(seen.insert(row[0]));
+            let bit = (7 * step + 3..55 * step + 5).contains(&row[0]);
+            Ok(Some((feedback::Trace::from_bit(Some(bit)), false)))
+        })
+        .unwrap();
+        // The gap spans 77 units. On a 16-bit word, take the
+        // rounded-down quarter from the chosen end.
+        let unit = step / 512;
+        let from_low = 128 * unit + 77 * unit / 4;
+        let from_high = 205 * unit - 77 * unit / 4;
+        for block in (0..128).step_by(64) {
+            for (lane, offset) in [
+                (4, from_low),
+                (20, from_low),
+                (36, from_high),
+                (52, from_high),
+            ] {
+                let x = lane * step + offset;
+                assert!(seen.contains(&(block * step + x)));
+                assert!(seen.contains(&((block + 64) * step - x)));
+            }
+        }
+    }
+}
+
+#[test]
 fn one_bit_subdivides_the_observed_gap_with_label_only_rows() {
     for width in [16, 32, 64] {
         let step = 1u64 << (width - 7);
@@ -1977,6 +2093,12 @@ fn one_bit_subdivides_the_observed_gap_with_label_only_rows() {
         // In the next cell, losing 307 moves the lower endpoint of
         // the one-third split back to 284. Round after scaling.
         for (cell, missing, split) in [
+            // In the outer blocks, split the same gap at a quarter.
+            // An absent upper endpoint still changes the split.
+            (114, 0, 410 * unit + 66 * unit / 4),
+            (114, 476, 410 * unit + 78 * unit / 4),
+            (13, 0, 102 * unit - 66 * unit / 4),
+            (13, 36, 102 * unit - 78 * unit / 4),
             (82, 0, 443 * unit),
             (82, 476, 449 * unit),
             (82, 443, 443 * unit),
@@ -2055,8 +2177,8 @@ fn one_bit_refines_thirds_on_retry_and_behind_a_shared_guard() {
 
 #[test]
 fn one_bit_limits_the_fine_grid_when_both_changes_are_visible() {
-    check_pair_budget(32, [0x2812_3456, 0x93ab_cdef], 1_872);
-    check_pair_budget(16, [0x2812, 0x93ab], 1_840);
+    check_pair_budget(32, [0x2812_3456, 0x93ab_cdef], 1_656);
+    check_pair_budget(16, [0x2812, 0x93ab], 1_624);
 }
 
 #[test]

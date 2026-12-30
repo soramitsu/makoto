@@ -37,7 +37,7 @@ def proofs(root):
     require(saved["modules"].keys() == names and inventory.keys() == files,
             "different closure module inventory")
     # Bind even the retained .olean bytes without loading them into Lean.
-    canonical = proof.verify.source.canonical
+    canonical = proof.verify.canonical
     expect("retained caller files", proof.verify.digest(canonical(inventory)), CALLER)
     for path, pin in expected["source"].items():
         expect("closure source " + path, inventory[path], pin)

@@ -1,0 +1,110 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::little_endian::load64;
+use std::little_endian::store64;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+const DATA: u64 = 0x230000000;
+const LIMIT: u64 = 0x10000000000;
+
+fn word(text: &[u8]) -> bool {
+    if text.len() == 0 || text.len() > 64 { return false; }
+    for i in 0usize..text.len() {
+        let b = text[i];
+        if b != 46 && b != 95 && (b < 48 || b > 57) && (b < 65 || b > 90) && (b < 97 || b > 122) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn address(pc: u64) -> bool {
+    pc > 0 && pc < LIMIT-4 && pc%4 == 0 && (pc+4 <= DATA || pc >= DATA+4096)
+}
+
+pub fn parse(meta: &[u8], at: usize, region: &[u8], offset: usize, probe: bool)
+    -> Option<Instruction>
+{
+    if at > meta.len() || meta.len()-at < 18 || !word(&region) { return None; }
+    let pc = load64(&meta,at);
+    if !address(pc) {
+        eprint_bytes(b"invalid instruction address\n");
+        return None;
+    }
+    let conditional = meta[at+12];
+    let base = meta[at+13] as usize;
+    let index = meta[at+14] as usize;
+    let indirect = meta[at+15];
+    let accesses = meta[at+16] as usize;
+    let n = meta[at+17] as usize;
+    if n > meta.len()-at-18 || conditional > 1 || indirect > 1 || accesses > 64 { return None; }
+    let end = at+18+n;
+    let mnemonic = copy(&meta[at+18..end])?;
+    if !word(&mnemonic) || (base > 31 && base != 255) || (index > 30 && index != 255) ||
+        (index < 31 && base == 255) { return None; }
+    if equal(&mnemonic,b"blr") && indirect != 1 {
+        eprint_bytes(b"unexpected indirect target\n");
+        return None;
+    }
+    let mut label = writer();
+    put(&mut label,&region);
+    if !probe {
+        put(&mut label,b"[");
+        number(&mut label,offset as u64);
+        put(&mut label,b"]");
+    }
+    let name = finish(label)?;
+    let code = copy(&meta[at+8..at+12])?;
+    Some(Instruction { pc:pc, code:code, mnemonic:mnemonic, label:name, base:base, index:index,
+                       accesses:accesses, conditional:conditional == 1, next:end })
+}
+
+// PC, x0..x30, SP, NZCV and all 32 vectors. Flags stay in the low nibble
+// for the independent evaluator. Shift into their physical position only
+// when encoding or comparing the Sail register file.
+pub fn prepare(op: &Instruction, trials: &[u8], trial: usize) -> Option<Vec<u8>> {
+    if trial >= 16 || trials.len() != 78080 { return None; }
+    let pos = 4880*trial;
+    if pos+4880 > trials.len() { return None; }
+    let mut record = writer();
+    let first = [op.pc];
+    std::byte_writer::words64_le(&mut record,&first);
+    put(&mut record,&trials[pos..pos+248]);
+    put(&mut record,&trials[pos+760..pos+776]);
+    put(&mut record,&trials[pos+248..pos+760]);
+    if op.accesses != 0 { put(&mut record,&trials[pos+784..pos+4880]); }
+    let mut data = finish(record)?;
+    let i = trial as u64;
+    if equal(&op.mnemonic,b"ret") {
+        let ok = store64(&mut data,248,0x100002000+4*i);
+        if !ok { return None; }
+    } else if equal(&op.mnemonic,b"blr") {
+        let ok = store64(&mut data,80,0x100003000+4*i);
+        if !ok { return None; }
+    }
+    if op.base != 255 {
+        if op.base > 31 { return None; }
+        let ok = store64(&mut data,8+8*op.base,DATA+0x600);
+        if !ok { return None; }
+        if op.index != 255 {
+            if op.index > 30 { return None; }
+            let ok = store64(&mut data,8+8*op.index,(i*17)%256);
+            if !ok { return None; }
+        }
+    }
+    if equal(&op.mnemonic,b"ldadd") {
+        let ok = store64(&mut data,80,DATA+0x600);
+        if !ok || data.len() != 4880 { return None; }
+        if trial == 0 || trial >= 8 {
+            let inc = store64(&mut data,88,1);
+            if !inc { return None; }
+            let ok = store64(&mut data,784+0x600,u64::MAX);
+            if !ok { return None; }
+        }
+    }
+    if data.len() != 784 && data.len() != 4880 { return None; }
+    Some(data)
+}

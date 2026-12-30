@@ -1,0 +1,78 @@
+// The slot_claims decoder independently checks the proposed store PCs.
+// The symbolic interpreter supplies actual visits, predicates and writes.
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::json::item;
+use std::json::field;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+pub fn selection(raw: &[u8], table: &[u8], requested: &[u8], image: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let core = compact(&raw)?;
+    let ranges = compact(&table)?;
+    let labels = compact(&requested)?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let rows = array_offsets(&ranges,0)?;
+    let names = array_offsets(&labels,0)?;
+    let mut wanted = std::byte_pool::pool();
+    let mut found = std::byte_pool::pool();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&labels,names[i])?;
+        let id = std::byte_pool::intern(&mut wanted,&name)?;
+        if id != i { return None; }
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let id = unsigned(&ranges,item(&ranges,rows[i],0))?;
+        if id >= fns.len() as u64 || id as usize >= fns.len() { return None; }
+        let label = field(&core,fns[id as usize],b"name");
+        let scope = string(&core,field(&core,label,b"module"))?;
+        let name = string(&core,field(&core,label,b"name"))?;
+        let key = std::template::render_two(b"@0@::@1@",&scope,&name)?;
+        if std::byte_pool::locate(&wanted,&key) == None { continue; }
+        let count = std::byte_pool::size(&found);
+        let ordinal = std::byte_pool::intern(&mut found,&key)?;
+        if ordinal != count { return None; }
+        let site = std::core_ranges::find(&ranges,id,image.len())?;
+        if site.pc%4 != 0 || site.start%4 != 0 || site.end%4 != 0 { return None; }
+        let quoted = std::json_string::encode(&key)?;
+        if count > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&quoted);
+        put(&mut out,b",");
+        number(&mut out,id);
+        put(&mut out,b",");
+        number(&mut out,site.pc);
+        put(&mut out,b",");
+        number(&mut out,site.start as u64);
+        put(&mut out,b",");
+        number(&mut out,site.end as u64);
+        put(&mut out,b"]");
+    }
+    if std::byte_pool::size(&found) != names.len() { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn stores(base: u64, code: &[u8]) -> Option<Vec<u8>> {
+    if base%4 != 0 || code.len() == 0 || (code.len()-1) as u64 > u64::MAX-base { return None; }
+    let offsets = std::arm64_store::non_frame_offsets(&code)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() || offsets[i] > u64::MAX-base { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,base+offsets[i]);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

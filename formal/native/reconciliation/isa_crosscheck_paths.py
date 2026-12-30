@@ -18,12 +18,10 @@ from types import SimpleNamespace
 import z3 as z
 
 if __package__:
-    from . import path_evidence
     from . import adaptive_circuit, isa_crosscheck as independent, adaptive_proof as proof
     from .isa_crosscheck_spec import check, const, resize
     from .isa_crosscheck_symbolic import physical, cpu
 else:
-    import path_evidence
     import adaptive_circuit
     import isa_crosscheck as independent
     import adaptive_proof as proof
@@ -32,6 +30,7 @@ else:
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import core_binding
 
 FRAME, HEADS = proof.LAYOUTS[989]
 ENTRY = independent.BASE + independent.REGIONS["batch"][0]
@@ -217,7 +216,7 @@ class Circuit(adaptive_circuit.Circuit):
 
 
 def certify(formula, directory, cadical, timeout):
-    return path_evidence.certify(Circuit().dimacs(formula), directory, cadical, timeout)
+    return core_binding.certify(Circuit().dimacs(formula), directory, cadical, timeout)
 
 
 def audit(ops, directory, cadical, timeout):
@@ -241,7 +240,7 @@ def audit(ops, directory, cadical, timeout):
             counts[f"{root}->{end}"] += 1
     check(visited == set(range(989)) and counts.total() == 60 and len(certs) == 60,
           "incomplete coverage")
-    path_evidence.inventory(directory, set(certs))
+    core_binding.inventory(directory, set(certs))
     return dict(words=len(visited), paths=counts, certificates=certs, rup=len(certs), selector_pairs=256)
 
 
@@ -257,6 +256,5 @@ if __name__ == "__main__":
     image_hash, bodies = independent.image(args.image)
     operations = independent.decode(bodies["batch"], ENTRY)
     report = audit(operations, args.proof, args.cadical, args.timeout)
-    print(json.dumps(dict(report, image_sha256=image_hash, batch_sha256=path_evidence.digest(bodies["batch"])),
+    print(json.dumps(dict(report, image_sha256=image_hash, batch_sha256=core_binding.digest(bodies["batch"])),
                      indent=2))
-

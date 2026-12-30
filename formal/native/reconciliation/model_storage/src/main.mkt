@@ -1,3 +1,5 @@
+mod mapped;
+mod scan;
 use std::u64_set::normalize;
 use std::u64_set::contains;
 use std::u64_set::is_subset;
@@ -18,7 +20,7 @@ use std::byte_writer::number;
 use std::byte_writer::put;
 use std::little_endian::load32;
 use std::little_endian::load64;
-use std::bit_fields::relative;
+use scan::targets;
 use std::integer::align_up;
 
 fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
@@ -104,50 +106,6 @@ fn ranges(data: &[u8]) -> Option<Vec<u8>> uses alloc,io {
         pos += 8;
     }
     decimal(count)
-}
-
-// A 40-byte record contains the relocation kind, linked PC, expected
-// address and two original and two linked words. Kind 0 is BL, 1 is
-// a relaxed ADRP/ADD and 2 retains the GOT load. No instruction executes.
-fn targets(data: &[u8], single: bool) -> Option<Vec<u8>> uses alloc,io {
-    if data.len()%40 != 0 || (single && data.len() != 40) { return None; }
-    for i in 0usize..data.len()/40 {
-        let pos = i*40;
-        if pos > data.len() || data.len()-pos < 40 { return None; }
-        let tag = load64(&data,pos);
-        let pc = load64(&data,pos+8);
-        let expected = load64(&data,pos+16);
-        let page = load32(&data,pos+32);
-        if tag == 0 {
-            if page >> 26 != 0x25 { return fail(b"expected BL"); }
-            let target = relative(pc,(page & 0x3ffffff) as u64,26,2);
-            if single { return decimal(target?); }
-            if target != Some(expected) { return fail(b"wrong linked branch target"); }
-        } else {
-            if tag > 2 { return None; }
-            let original = load32(&data,pos+24);
-            let load = load32(&data,pos+28);
-            let offset = load32(&data,pos+36);
-            let reg = original & 31;
-            let pair = (reg << 5) | reg;
-            if reg == 31 || original != (0x90000000 | reg) || load != (0xf9400000 | pair) {
-                return fail(b"expected unrelocated ADRP/LDR");
-            }
-            if (page & 0x9f00001f) != original { return fail(b"changed ADRP destination"); }
-            let opcode = if tag == 2 { 0xf9400000u32 } else { 0x91000000u32 };
-            if (offset & 0xffc003ff) != (opcode | pair) { return fail(b"wrong page register, opcode or shift"); }
-            let imm = (((page >> 5) & 0x7ffff) << 2) | ((page >> 29) & 3);
-            let top = relative(pc & 0xfffffffffffff000,imm as u64,21,12)?;
-            let low = ((offset >> 10) & 4095) as u64;
-            let target = plus(top,if tag == 2 { low << 3 } else { low })?;
-            if single { return decimal(target); }
-            if expected != target {
-                if tag == 1 { return fail(b"wrong linked static address"); }
-                return fail(b"wrong linked GOT address");
-            }
-        }
-    }
-    decimal((data.len()/40) as u64)
 }
 
 fn push(values: &mut Vec<u64>, word: u64) -> bool uses alloc {
@@ -301,8 +259,224 @@ fn controls(raw: &[u8], linked: bool) -> Option<Vec<u8>> uses alloc,io {
     decimal(count as u64)
 }
 
+
+// Authenticate each input before passing offsets or declarations to the
+// readers. An uncompressed model is checked again by heap_sources.
+fn allowed(group: usize, hash: &[u8]) -> bool {
+    if group == 0 {
+        return equal(&hash,b"c512bcd8766c194d4cb828b20c9029cb9a647e6d21fcf32a2d91965521f45585") ||
+            equal(&hash,b"1a1c0a6d12bc958f1b8014ac922297e79d4eb0820c1a386e22251022855479b6");
+    }
+    if group == 1 {
+        return equal(&hash,b"f3fc9afeda5cbc0897ac78497f9b8702176e6a2ac3d35f012a3eafda55e1fe28") ||
+            equal(&hash,b"bcdc90b7a8af628fda4df37289230a87bf661ac6663e402c31987c8aefc161fd");
+    }
+    if group == 2 {
+        return equal(&hash,b"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa") ||
+            equal(&hash,b"44b10531cb18ebbaebf8ac63f1b7a2f73950e693aeef874f216e759f31463d6e");
+    }
+    if group == 3 { return equal(&hash,b"3ce897f413404b580ddac980f4cca91d20a02844a4e4c1e732bcde0dccd21f1f"); }
+    if group == 4 { return equal(&hash,b"58a48af2434dac846ba8d8f8381ed663b375182fa22b4a69b266ef9243308173"); }
+    false
+}
+
+fn pinned(arg: usize, group: usize, limit: usize) -> Option<Vec<u8>> uses env,fs,io,alloc {
+    let file = path_argument(arg)?;
+    let data = match std::file_snapshot::read(&file,limit) {
+        Ok(d) => d, Err(_) => { return fail(b"invalid input"); },
+    };
+    let hash = std::sha256::hex(&data);
+    if !allowed(group,&hash) { return fail(b"wrong input"); }
+    Some(data)
+}
+
+fn graph_input(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let g = std::json::field(&d,0,b"graph");
+    let mut out = writer();
+    put(&mut out,b"[");
+    std::byte_writer::put_json(&mut out,&d,std::json::field(&d,g,b"ordinary"))?;
+    put(&mut out,b",");
+    std::byte_writer::put_json(&mut out,&d,std::json::field(&d,g,b"gated"))?;
+    put(&mut out,b",");
+    std::byte_writer::put_json(&mut out,&d,std::json::field(&d,g,b"refs"))?;
+    put(&mut out,b",");
+    std::byte_writer::put_json(&mut out,&d,std::json::field(&d,0,b"support"))?;
+    put(&mut out,b",");
+    std::byte_writer::put_json(&mut out,&d,std::json::field(&d,0,b"support_all"))?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct Link {
+    hash: [u8;64],
+    observation: Vec<u8>,
+    roots: u64,
+    size: u64,
+    words: usize,
+    bytes: u64,
+    functions: usize,
+}
+
+fn observe(raw: &[u8], d: &[u8], header: &[u8], link: &[u8]) -> Option<Link> uses alloc,io {
+    let m = mapped::map(&raw,&link,&d,&header,0)?;
+    let _ranges = ranges(&m.ranges)?;
+    let scan = scan::inspect(&raw,&link,&m,0)?;
+    let input = graph_input(&d)?;
+    let coverage = graph(&input,&scan.reads,&scan.calls)?;
+    let metrics = std::json_edit::disjoint_union(&scan.metrics,&coverage)?;
+    let hash = std::sha256::hex(&link);
+    let mut out = writer();
+    put(&mut out,b"{\"image\":");
+    if equal(&hash,b"c512bcd8766c194d4cb828b20c9029cb9a647e6d21fcf32a2d91965521f45585") {
+        put(&mut out,b"\"original\"");
+    } else { put(&mut out,b"\"rebuilt\""); }
+    put(&mut out,b",\"sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"distinct_linked_bodies\":");
+    number(&mut out,m.bodies as u64);
+    put(&mut out,b",\"text_base\":");
+    if m.labels.len() == 0 || m.labels[0] >= m.symbols.len() { return None; }
+    number(&mut out,m.symbols[m.labels[0]].linked);
+    put(&mut out,b",\"ranges\":");
+    put(&mut out,&m.roots);
+    put(&mut out,b"}");
+    let fields = finish(out)?;
+    let data = std::json_edit::disjoint_union(&fields,&metrics)?;
+    Some(Link { hash:hash, observation:data, roots:m.registers.len() as u64, size:m.bytes,
+                words:scan.words, bytes:scan.bytes, functions:m.starts.len() })
+}
+
+fn pretty(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let json = std::json_text::indented(&data,2)?;
+    std::bytes::concat(&json,b"\n")
+}
+
+fn audit(both: bool) -> Option<Vec<u8>> uses env,fs,io,alloc {
+    let support = pinned(2,1,2000000)?;
+    let d = compact(&support)?;
+    let header = pinned(3,4,1048576)?;
+    let raw = pinned(4,3,80000000)?;
+    let first = pinned(5,0,53000000)?;
+    let a = observe(&raw,&d,&header,&first)?;
+    let mut out = writer();
+    put(&mut out,b"{\"links\":[");
+    put(&mut out,&a.observation);
+    if both {
+        let second = pinned(6,0,53000000)?;
+        let hash = std::sha256::hex(&second);
+        if equal(&hash,&a.hash) { return fail(b"duplicate model image"); }
+        let b = observe(&raw,&d,&header,&second)?;
+        put(&mut out,b",");
+        put(&mut out,&b.observation);
+    }
+    put(&mut out,b"],\"model\":\"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa\"");
+    let object = std::sha256::hex(&raw);
+    let report = std::sha256::hex(&support);
+    put(&mut out,b",\"object\":\"");
+    put(&mut out,&object);
+    put(&mut out,b"\",\"support\":\"");
+    put(&mut out,&report);
+    put(&mut out,b"\",\"graph\":\"d284d8555fa3f94a913ad3f7d5231ee551acfa3ebd00c392b93fa8a53b92a3dd\"");
+    put(&mut out,b",\"functions\":");
+    number(&mut out,a.functions as u64);
+    put(&mut out,b",\"relocated_words\":");
+    number(&mut out,a.words as u64);
+    put(&mut out,b",\"text_bytes\":");
+    number(&mut out,a.bytes);
+    put(&mut out,b",\"register_roots\":");
+    number(&mut out,a.roots);
+    put(&mut out,b",\"register_bytes\":");
+    number(&mut out,a.size);
+    put(&mut out,b",\"common_symbols\":265916,\"scope\":\"static roots and direct references, excluding pointees, runtime and execution semantics\"}");
+    let json = finish(out)?;
+    let sorted = std::json_order::sorted_ascii(&json)?;
+    pretty(&sorted)
+}
+
+fn perturb(trial: usize) -> Option<Vec<u8>> uses env,fs,io,alloc {
+    let raw = pinned(2,3,80000000)?;
+    let link = pinned(3,0,53000000)?;
+    let support = pinned(4,1,2000000)?;
+    let d = compact(&support)?;
+    let m = mapped::map(&raw,&link,&d,b"",trial)?;
+    let _ranges = ranges(&m.ranges)?;
+    if trial == 4 || trial == 5 {
+        let _words = scan::inspect(&raw,&link,&m,trial)?;
+    }
+    // The caller requires failure for each mutation. No generic refusal
+    // is an acceptable diagnostic.
+    copy(b"accepted")
+}
+
+fn replies(text: &[u8], linked: bool) -> Option<Vec<u8>> uses alloc,io {
+    let n = if linked { 5usize } else { 4usize };
+    let mut p = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..n {
+        let s = std::byte_fields::line(&text,p)?;
+        let message = std::json_string::encode(&text[s.start..s.end])?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&message);
+        p = s.next;
+    }
+    if p != text.len() { return None; }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    let _checked = controls(&data,linked)?;
+    Some(data)
+}
+
+fn linked_controls() -> Option<Vec<u8>> uses env,fs,io,alloc {
+    let raw = pinned(2,3,80000000)?;
+    let link = pinned(3,0,53000000)?;
+    let support = pinned(4,1,2000000)?;
+    let d = compact(&support)?;
+    let messages = read_argument(5,4096)?;
+    let rejected = replies(&messages,true)?;
+    // Trial 4 only edits a branch during instruction comparison. The
+    // mapping and bounds here are those of the unmodified input.
+    let m = mapped::map(&raw,&link,&d,b"",4)?;
+    let _ranges = ranges(&m.ranges)?;
+    let hash = std::sha256::hex(&link);
+    let mut out = writer();
+    put(&mut out,b"{\"link\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"bodies\":");
+    number(&mut out,m.bodies as u64);
+    put(&mut out,b",\"rejected\":");
+    put(&mut out,&rejected);
+    put(&mut out,b"}");
+    let doc = finish(out)?;
+    pretty(&doc)
+}
+
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
+    if equal(&mode,b"source") {
+        let input = pinned(2,2,170000000)?;
+        let dest = path_argument(3)?;
+        match std::fs::write_new(&dest,&input) { Ok(_) => {}, Err(_) => { return None; }, }
+        if starts_with(&input,b"\x1f\x8b") { return copy(b"gzip"); }
+        return copy(b"raw");
+    }
+    if equal(&mode,b"audit") || equal(&mode,b"both") { return audit(equal(&mode,b"both")); }
+    if equal(&mode,b"perturb") {
+        let trial = std::decimal::argument(5,5)?;
+        if trial == 0 { return None; }
+        return perturb(trial as usize);
+    }
+    if equal(&mode,b"pin") {
+        let group = std::decimal::argument(3,3)?;
+        let _data = pinned(2,group as usize,1024)?;
+        return copy(b"accepted");
+    }
+    if equal(&mode,b"pin-log") {
+        let log = read_argument(2,4096)?;
+        let _checked = replies(&log,false)?;
+        return pretty(b"{\"rejected_pins\":4}");
+    }
+    if equal(&mode,b"link-log") { return linked_controls(); }
     // Width, alignment, skew, then [relocation tag, word offset, XOR mask].
     if equal(&mode,b"plan") { return copy(b"[248,8,1,[[45,0,1],[93,1,1024]]]"); }
     let data = read_argument(2,67108864)?;

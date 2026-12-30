@@ -33,7 +33,9 @@ cat >core <<'JSON'
         {"name":{"module":"frame","name":"extend_crc_range"}}]}
 JSON
 "$check" plan . >plan
-jq -e '(.parallel|length)==13 and (.serial|length)==38' plan >/dev/null
+jq -e '(.parallel|length)==13 and (.serial|length)==38 and
+       (.parallel | map(select(.[0]=="scalars"))) ==
+       [["scalars","scalar_progress",["$imagefile","$corefile","$stage/scalars","$scalar_replay"],{}]]' plan >/dev/null
 sha=$(hash image)
 cat >'with space' <<JSON
 {"image_sha256":"$sha","entries":{"payload::valid_utf8":{"address":10,"max_instructions_including_ret":17}}}

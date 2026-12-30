@@ -1,0 +1,180 @@
+// Archive records provide instructions, never Lean declarations. Check
+// the vocabulary and bounds even for rows that the interpreter skips.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::unique_containing;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::source_text::replace_all;
+
+fn letter(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn spelling(row: &[u8]) -> bool {
+    if row.len() == 0 || row.len() > 1024 { return false; }
+    let mut i = 0usize;
+    let mut identifier = false;
+    while i < row.len()
+        invariant i <= row.len()
+        decreases row.len()-i
+    {
+        let c = row[i];
+        if c == 46 {
+            if i+1 >= row.len() || !letter(row[i+1]) { return false; }
+            identifier = true;
+            i += 2;
+        } else if (identifier && letter(c)) || (c >= 48 && c <= 57) {
+            i += 1;
+        } else {
+            identifier = false;
+            if c == 32 || c == 44 || c == 40 || c == 41 || c == 91 || c == 93 { i += 1; }
+            else if row.len()-i >= 4 && starts_with(&row[i..row.len()],b"true") { i += 4; }
+            else if row.len()-i >= 5 && starts_with(&row[i..row.len()],b"false") { i += 5; }
+            else { return false; }
+        }
+    }
+    true
+}
+
+fn read(doc: &[u8], pos: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    if rows.len() == 0 || rows.len() > 200 { return None; }
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let text = string(&doc,rows[i])?;
+        if !spelling(&text) { return None; }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,text);
+    }
+    Some(out)
+}
+
+// Render a fresh program each time. The order control swaps the announcement
+// and the subsequent PC write, leaving any preceding PC writes in place.
+fn code(out: &mut Writer, rows: &[Vec<u8>], change: usize) -> Option<()> uses alloc {
+    let mut first = rows.len();
+    let mut second = rows.len();
+    if change == 1 {
+        first = unique_containing(&rows,b".apply .hint ",0)?;
+    } else if change == 2 || change == 3 {
+        first = unique_containing(&rows,b".apply .announce ",0)?;
+        if first >= rows.len() { return None; }
+        second = unique_containing(&rows,b".put .pc ",first+1)?;
+        if second >= rows.len() || equal(&rows[first],&rows[second]) { return None; }
+    } else if change == 4 {
+        first = unique_containing(&rows,b".apply .sample ",0)?;
+    }
+    put(&mut out,b"[\n  ");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b",\n  "); }
+        if i == first && change == 1 {
+            let text = replace_all(&rows[i],b".read 0",b".lit (.kind 130)")?;
+            if equal(&text,&rows[i]) || !spelling(&text) { return None; }
+            put(&mut out,&text);
+        } else if change == 2 && (i == first || i == second) {
+            let other = if i == first { second } else { first };
+            if other >= rows.len() { return None; }
+            put(&mut out,&rows[other]);
+        } else if i == second && change == 3 {
+            if equal(&rows[i],b".put .pc (.read 2)") { return None; }
+            put(&mut out,b".put .pc (.read 2)");
+        } else if i == first && change == 4 {
+            let text = replace_all(&rows[i],b".read 1",b".lit (.bit true)")?;
+            if equal(&text,&rows[i]) || !spelling(&text) { return None; }
+            put(&mut out,&text);
+        } else { put(&mut out,&rows[i]); }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn render(out: &mut Writer, taken: &[Vec<u8>], fall: &[Vec<u8>], change: usize)
+    -> Option<()> uses alloc
+{
+    put(&mut out,b"\xe2\x9f\xa8");
+    code(&mut out,&taken,if change == 4 { 0 } else { change })?;
+    put(&mut out,b",\n");
+    code(&mut out,&fall,if change == 4 { 4 } else { 0 })?;
+    put(&mut out,b"\xe2\x9f\xa9");
+    Some(())
+}
+
+fn control(out: &mut Writer, taken: &[Vec<u8>], fall: &[Vec<u8>], side: &[u8],
+           name: &[u8], arg: &[u8], change: usize) -> Option<()> uses alloc
+{
+    put(&mut out,b"theorem ");
+    put(&mut out,&side);
+    put(&mut out,&name);
+    put(&mut out,b" :\n    execute ");
+    render(&mut out,&taken,&fall,change)?;
+    put(&mut out,b" ");
+    put(&mut out,&arg);
+    put(&mut out,b" \xe2\x89\xa0 some (expected ");
+    put(&mut out,&arg);
+    put(&mut out,b") := by decide +kernel\n#print axioms ");
+    put(&mut out,&side);
+    put(&mut out,&name);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn side(out: &mut Writer, controls: &mut Writer, doc: &[u8], pos: usize, name: &[u8])
+    -> Option<()> uses alloc
+{
+    let pair = array_offsets(&doc,pos)?;
+    if pair.len() != 2 { return None; }
+    let a = read(&doc,pair[0])?;
+    let b = read(&doc,pair[1])?;
+    render(&mut out,&a,&b,0)?;
+    control(&mut controls,&a,&b,&name,b"Kind",b"(some 128)",1)?;
+    put(&mut controls,b"\n");
+    control(&mut controls,&a,&b,&name,b"Order",b"(some 129)",2)?;
+    put(&mut controls,b"\n");
+    control(&mut controls,&a,&b,&name,b"Target",b"(some 130)",3)?;
+    put(&mut controls,b"\n");
+    control(&mut controls,&a,&b,&name,b"Flag",b"none",4)?;
+    Some(())
+}
+
+pub fn pair(doc: &[u8]) -> Option<Vec<u8>> {
+    let parts = array_offsets(&doc,0)?;
+    if parts.len() != 2 { return None; }
+    let a = read(&doc,parts[0])?;
+    let b = read(&doc,parts[1])?;
+    let mut out = writer();
+    render(&mut out,&a,&b,0)?;
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+pub fn emit(doc: &[u8]) -> Option<Vec<u8>> {
+    let programs = array_offsets(&doc,0)?;
+    if programs.len() != 2 { return None; }
+    let mut out = writer();
+    let mut controls = writer();
+    put(&mut out,b"import BranchProgram\nnamespace NiuePay.BranchCode\nopen BranchProgram\n");
+    put(&mut out,b"set_option autoImplicit false\nset_option maxRecDepth 65536\n");
+    put(&mut out,b"set_option maxHeartbeats 100000000\n\ndef sail : Programs := ");
+    side(&mut out,&mut controls,&doc,programs[0],b"source")?;
+    put(&mut out,b"\ndef generated : Programs := ");
+    put(&mut controls,b"\n");
+    side(&mut out,&mut controls,&doc,programs[1],b"target")?;
+    put(&mut out,b"\n\ntheorem src : covers sail = true := by decide +kernel\n");
+    put(&mut out,b"theorem tgt : covers generated = true := by decide +kernel\n\n");
+    put(&mut out,b"#print axioms src\n#print axioms tgt\n");
+    let text = finish(controls)?;
+    put(&mut out,&text);
+    put(&mut out,b"end NiuePay.BranchCode\n");
+    let program = finish(out)?;
+    if doc.len() == 0 || program.len() == 0 { return None; }
+    Some(program)
+}

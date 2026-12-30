@@ -19,10 +19,9 @@ import runtime_mixed as mixed
 import runtime_repair as repair
 import runtime_replay_pending as pending
 import semantics_bits as bits
-import semantics_choices as choices
+import integrated_memory as memory
 import semantics_ir as ir
-from execution_dimensions import check, read
-from operand_proofs import digest, serialized
+from operand_proofs import check, read, digest, serialized
 
 HERE = Path(__file__).resolve().parent
 CANDIDATE = "e06cd6c1dff1045ad8f76f38a5c2e97c2c78c97eb0480ac94b5c59ae61ed2b93"
@@ -140,7 +139,7 @@ def main():
             print("pending word",flush=True)
             stopped = pending.native(work,gmp,model,obj,original,candidate,packet/"inputs/new/arm-v9.4-a/src")
             print("mixed helpers",flush=True)
-            seen = mixed.native(work,gmp,obj,candidate,original,choices.harness(model))
+            seen = mixed.native(work,gmp,obj,candidate,original,memory.source(model,"choices.c.in"))
             exe = work/"mixed/trial"
             compiled = mixed.execute(exe,table)[0]
             check(seen.pop("cases")==mixed.encode(rows) and seen.pop("extra")==mixed.encode(extra),"helper cases")

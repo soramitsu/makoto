@@ -226,6 +226,26 @@ matched comparison. The Rust example accepts `--eighteen-eleven`,
 [the eleven replays and new holdouts](../../docs/learn-adaptive.md#recovering-eleven-hidden-pairs)
 for call counts, placement tests and remaining failures.
 
+Run `adaptive.py --nineteen-three --controls` to replay the three
+misses on those sets. Add `--previous /path/to/14fb2769/kamotsu` for
+the earlier parity sweep. The Rust example accepts `--nineteen-three`,
+`--twenty-holdout` and `--twenty-validation`. See
+[the three replays and new holdouts](../../docs/learn-adaptive.md#staggered-probes-for-three-hidden-pairs)
+for query costs and sensitivity to probe placement.
+
+Use `adaptive.py --twenty-three --controls` for the three misses on
+those holdouts. Add `--previous /path/to/40f83d47/kamotsu` to compare
+CLI builds. The Rust example accepts `--twenty-three`,
+`--twenty-one-holdout` and `--twenty-one-validation`. See
+[probe spacing and query costs](../../docs/learn-adaptive.md#a-shorter-sweep-for-two-exception-teachers)
+for results and remaining misses.
+
+Run `adaptive.py --twenty-one-six --controls` for the six misses
+on those sets. Use `--previous /path/to/a4e4f17a/kamotsu` for
+the CLI comparison. The Rust example accepts `--twenty-one-six`,
+`--twenty-two-holdout` and `--twenty-two-validation`. See the
+[six recoveries and query costs](../../docs/learn-adaptive.md#six-hidden-pairs-and-a-shorter-sweep).
+
 ## Fit the same calibration two ways
 
 Run these commands from the repository root. The first uses only

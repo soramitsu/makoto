@@ -1,0 +1,161 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_string::encode;
+use std::template::render_one;
+use std::template::render_three;
+
+fn mutation(out: &mut Writer, raw: &[u8], name: &[u8], pc: usize, mask: u32)
+    -> Option<()> uses alloc
+{
+    if pc >= 1008 || pc >= raw.len()/4 { return None; }
+    let word = std::little_endian::load32(&raw,pc*4);
+    put(&mut out,b"[\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",");
+    number(&mut out,pc as u64);
+    put(&mut out,b",");
+    number(&mut out,(word ^ mask) as u64);
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn layout(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    let gate = if raw.len() == 4004 { 75usize } else { 74usize };
+    let stop = if raw.len() == 3956 { 749usize } else { 756usize };
+    if raw.len() == 4004 { put(&mut out,b"[[75,177,756,814],["); }
+    else if raw.len() == 4032 { put(&mut out,b"[[74,177,756,813],["); }
+    else if raw.len() == 3956 { put(&mut out,b"[[74,171,749,799],["); }
+    else { return None; }
+    mutation(&mut out,&raw,b"sample gate",gate,1)?;
+    put(&mut out,b",");
+    mutation(&mut out,&raw,b"sample threshold",stop,1024)?;
+    put(&mut out,b",");
+    mutation(&mut out,&raw,b"different vector count",stop-3,32)?;
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+pub fn release(doc: &[u8], graph: &[u8], template: &[u8], controls: bool) -> Option<Vec<u8>> {
+    let program = selector::reify(&doc)?;
+    let tree = lanes::reduction(&graph)?;
+    let mut names = writer();
+    let mut proofs = writer();
+    if controls {
+        let terms = selector::controls(&doc)?;
+        let rows = member_offsets(&terms,0)?;
+        if rows.len() != 7 { return None; }
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            if i > 0 { put(&mut names,b","); }
+            put_json(&mut names,&terms,rows[i].key)?;
+            let term = string(&terms,rows[i].value)?;
+            put(&mut proofs,b"example : (");
+            put(&mut proofs,&term);
+            put(&mut proofs,b" : Program) \xe2\x89\xa0 released := by intro h; cases h\n");
+        }
+    }
+    let tests = finish(proofs)?;
+    let examples = finish(names)?;
+    let source = render_three(&template,&program,&tree,&tests)?;
+    let mut out = writer();
+    let code = encode(&source)?;
+    let term = encode(&program)?;
+    let reduction = encode(&tree)?;
+    put(&mut out,b"[");
+    put(&mut out,&code);
+    put(&mut out,b",");
+    put(&mut out,&term);
+    put(&mut out,b",");
+    put(&mut out,&reduction);
+    put(&mut out,b",[");
+    put(&mut out,&examples);
+    put(&mut out,b"]]");
+    let response = finish(out)?;
+    if response.len() == 0 || template.len() == 0 { return None; }
+    Some(response)
+}
+
+fn hashes(out: &mut Writer, doc: &[u8], terms: usize) -> Option<()> uses alloc {
+    let rows = member_offsets(&doc,terms)?;
+    if rows.len() != 4 || field(&doc,terms,b"PAY") >= doc.len() || field(&doc,terms,b"MAINT") >= doc.len()
+        || field(&doc,terms,b"MIXED") >= doc.len() || field(&doc,terms,b"REGULAR") >= doc.len() { return None; }
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let term = string(&doc,rows[i].value)?;
+        if term.len() == 0 { return None; }
+        let digest = std::sha256::hex(&term);
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,rows[i].key)?;
+        put(&mut out,b":\"");
+        put(&mut out,&digest);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn batch(doc: &[u8], schedule: &[u8]) -> Option<Vec<u8>> {
+    let residual = equal(&schedule,b"residual");
+    if !residual && !equal(&schedule,b"leading") && !equal(&schedule,b"collected") { return None; }
+    let variants = member_offsets(&doc,0)?;
+    let required = if residual { 4usize } else { 5usize };
+    if variants.len() != required { return None; }
+    let labels = b"[\"adaptive\",\"valid-first\",\"payment-first\",\"residual\"]";
+    let mut terms = writer();
+    let mut digests = writer();
+    let mut program = copy(b"")?;
+    for i in 0usize..required {
+        let label = if i < 4 { string(&labels,item(&labels,0,i))? } else { copy(&schedule)? };
+        let row = array_offsets(&doc,field(&doc,0,&label))?;
+        if row.len() != 2 { return None; }
+        let func = encoded(&doc,row[0])?;
+        let term = selector::reify(&func)?;
+        if i == 0 { program = term; }
+        else if !equal(&program,&term) {
+            eprint_bytes(b"selectors differ\n");
+            return None;
+        }
+        let key = encode(&label)?;
+        if i > 0 { put(&mut digests,b","); }
+        put(&mut digests,&key);
+        put(&mut digests,b":");
+        hashes(&mut digests,&doc,row[1])?;
+        if i < 4 {
+            if i > 0 { put(&mut terms,b","); }
+            put(&mut terms,&key);
+            put(&mut terms,b":");
+            put_json(&mut terms,&doc,row[1])?;
+        } else {
+            // A new load schedule may reuse the residual proof only
+            // after comparing every helper, including its fault guards.
+            let prior = item(&doc,field(&doc,0,b"residual"),1);
+            if !std::json_value::same(&doc,prior,row[1]) {
+                eprint_bytes(b"reconciliation ");
+                eprint_bytes(&schedule);
+                eprint_bytes(b" row terms changed\n");
+                return None;
+            }
+        }
+    }
+    let identity = render_one(b"import AdaptiveSelector\nnamespace NiuePay.Selector\nexample : (@0@ : Program) = released := by rfl\nend NiuePay.Selector\n",&program)?;
+    let code = encode(&identity)?;
+    let observed = finish(digests)?;
+    let projected = finish(terms)?;
+    let out = render_three(b"[@0@,{@1@},{@2@}]",&code,&observed,&projected)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}

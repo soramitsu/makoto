@@ -11,20 +11,58 @@ import subprocess
 import struct
 
 import thumb_reset
-import concrete_scalar_helpers as helpers
-import concrete_scalar_bank as bank
+import effect_a32 as a32
 import effect_graph as graph
 import effect_mops as mops
 import integrated_policy as policy
 import operand_proofs as proof
-import execution_dimensions as dims
-from execution_dimensions import abi, check, read
-from operand_proofs import digest,serialized
+from operand_proofs import abi, check, read, digest,serialized
 
 POST = struct.Struct("<34Q")
 SAMPLES = 192
 SAMPLES_DIR = proof.HERE / "scalar_samples"
 ENUMS = (SAMPLES_DIR / "enums.json").read_bytes()
+
+
+SCALARS = json.loads((proof.HERE/"reply_tables/scalars.json").read_bytes())
+
+
+def scalar_source(base, model=None):
+    if model is None:
+        mode, names, extra = "scalar-source", SCALARS["helpers"], []
+    else:
+        mode, names, extra = "register-source", SCALARS["registers"], [model]
+    return json.loads(proof.run_checker("reconciliation/reply_tables", [mode],
+                                         [serialized(names), base.encode(), *extra]))
+
+
+def scalar_rows(raw, compiled, *, registers=False):
+    mode = "scalar-bank" if registers else "scalar-helpers"
+    # Sail's User-mode pattern and physical dispatch were checked at extraction.
+    names = [k for k in raw if compiled or k != "RBankSelect"]
+    program = proof.helper_program(raw, names, compiled, "scalar-prepare")
+    return proof.helper_reply(mode, [compiled, program])
+
+
+def helper_rows_checked(files, model, spans):
+    src = scalar_source(files["src/v8_base.sail"])
+    gen = {k:model[spans["z"+k]].decode() for k in SCALARS["helpers"]}
+    rows = scalar_rows(src, False)
+    check(rows == scalar_rows(gen, True), "different helpers")
+    a,b = a32.helper_sources(files, model, spans)
+    rows["add32"],_ = a32.arithmetic(a, b)
+    rows["pins"] = [{k:digest(v.encode()) for k,v in d.items()} for d in (src,gen,a,b)]
+    return rows
+
+
+def register_rows(base, model, spans):
+    sail = scalar_source(base, model)
+    keys = SCALARS["registers"] + SCALARS["generated"]
+    gen = {k:model[spans["z"+k]].decode() for k in keys}
+    rows = scalar_rows(sail, False, registers=True)
+    check(rows == scalar_rows(gen, True, registers=True), "register routes")
+    return dict(routes=rows, base=digest(base.encode()),
+                c={k:digest(v.encode()) for k,v in gen.items()})
 
 
 def samples(mode, targets, *inputs):
@@ -102,9 +140,9 @@ def evaluate(raw, targets, rows):
 def candidates(a):
     model,lib,_,_ = policy.inputs(a.packet,a.arm)
     spans = abi.census.index(model)
-    _,signatures = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
-    _,events = dims.pinned(a.effects/"graph",graph.REPORT)
-    _,values_data = dims.pinned(a.effects/"values",graph.VALUE_REPORT)
+    _,signatures = proof.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
+    _,events = proof.pinned(a.effects/"graph",graph.REPORT)
+    _,values_data = proof.pinned(a.effects/"values",graph.VALUE_REPORT)
     sigs = json.loads(signatures["signatures.json"])
     names = {k for k in json.loads(events["keys.json"]) if not k.startswith("store ")}
     writes = set(json.loads(events["writes.json"]))
@@ -134,8 +172,8 @@ def candidates(a):
         params[k],shared[k] = sig["parameters"],sail
         index[k] = dict(ordinal=i,row=item,sail=digest(source.encode()),c=digest(generated.encode()),
                         params=params[k],projection=digest(serialized(sail)))
-    helper_rows = helpers.checked(files,model,spans)
-    banks = bank.checked(files["src/v8_base.sail"],model,spans)
+    helper_rows = helper_rows_checked(files,model,spans)
+    banks = register_rows(files["src/v8_base.sail"],model,spans)
     driver = observer(model,params)
     raw = samples("inputs", params)
     programs_wire = serialized([[k, params[k], shared[k]] for k in params])
@@ -189,12 +227,11 @@ def negatives(params,expected,files,model,spans):
     base = files["src/v8_base.sail"]
     for key,old,new in [("SignedSatQ","i > pow2","i < pow2"),
                         ("X_set","n != 31","n != 30")]:
-        group = {k:re.findall("^function "+k+r" [^=\n]+ = \{.*?^}",base,re.M|re.S)[0]
-                 for k in helpers.TAGS}
+        group = scalar_source(base)
         check(group[key].count(old)==1,"source control")
         group[key] = group[key].replace(old,new)
         try:
-            helpers.extract(group,False)
+            scalar_rows(group,False)
         except ValueError as exc:
             expected_error = {"SignedSatQ":"saturation comparison SignedSatQ","X_set":"X routing"}
             check(str(exc)==expected_error[key],"wrong source rejection")
@@ -207,7 +244,7 @@ def negatives(params,expected,files,model,spans):
         check(old.encode() in value and len(old)==len(new),"compiled control")
         changed = model[:span.start]+value.replace(old.encode(),new.encode(),1)+model[span.stop:]
         try:
-            bank.checked(base,changed,spans)
+            register_rows(base,changed,spans)
         except ValueError as exc:
             expected_error = {"zRmode_set":"write ('R_set', 0, 32, False, True)",
                               "zread_gpr":"read ('R_read', 13, 32, False, False)"}

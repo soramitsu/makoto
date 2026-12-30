@@ -33,12 +33,12 @@ def inputs(folder):
 
 
 def native(mode, *values):
-    return bodies.trajectory.run_checker("reconciliation/branch_tables", [mode], map(canonical, values))
+    return bodies.run_checker("reconciliation/branch_tables", [mode], map(canonical, values))
 
 
 def trials(mode, *values):
     data = (v if isinstance(v, bytes) else canonical(v) for v in values)
-    return bodies.trajectory.run_checker("reconciliation/branch_trials", [mode], data)
+    return bodies.run_checker("reconciliation/branch_trials", [mode], data)
 
 
 def aligned(model):
@@ -69,10 +69,10 @@ def render(models):
 
 def observe(old, new, snapshot):
     if __package__:
-        from . import hidden_dispatch
+        from . import vector_sail
     else:
-        import hidden_dispatch
-    generated = hidden_dispatch.model(snapshot).decode()
+        import vector_sail
+    generated = vector_sail.model(snapshot).decode()
     proposed = aligned(generated)
     check(digest(proposed.encode()) == CANDIDATE, "unexpected C candidate")
     models, sections, profiles = {}, {}, {}
@@ -152,7 +152,7 @@ def verify_extension(ext, memory):
 def qualify(base, full, memory, extra, lean, args, path):
     # The dependency on MemoryCallsControls is a separate negative-control module.
     modules = full | memory | extra
-    reach = bodies.trajectory.closure(modules, LOCAL[-1])
+    reach = bodies.closure(modules, LOCAL[-1])
     check(modules.keys() - reach.keys() == {"MemoryCallsControls"}, "unused proof source")
     folder = path/"proof"
     if args.trusted_objects:
@@ -176,8 +176,7 @@ def qualify(base, full, memory, extra, lean, args, path):
                 reports[name] += proc.stdout
     else:
         objects = None
-        reports = bodies.trajectory.replay(modules, folder, lean, args.jobs,
-                                                  stack=262144, progress=bodies.trajectory.progress)
+        reports = bodies.replay(modules, folder, lean, args.jobs)
         bodies.verify({key: reports[key] for key in full}, base)
     ext = {key: reports[key] for key in extra}
     verify_extension(ext, {key: reports[key] for key in memory})
@@ -253,10 +252,10 @@ def replay_inputs(folder):
     verify_probe(report["probes"])
     extra = verify_models(report["models"])
     files = full|memory|extra
-    reachable = bodies.trajectory.closure(files,"BranchExecution")
+    reachable = bodies.closure(files,"BranchExecution")
     parents = dict(trajectory=dict.fromkeys(full), reports=dict.fromkeys(previous), sources=extra,
                    modules=dict.fromkeys(files), reachable=dict.fromkeys(reachable))
-    bodies.trajectory.run_checker("reconciliation/branch_tables",["replay"],
+    bodies.run_checker("reconciliation/branch_tables",["replay"],
                                   [raw,canonical(parents),trials("scenarios",requests)])
     bodies.verify(previous,base)
     verify_extension(report["reports"],prior)

@@ -26,16 +26,15 @@ from unicorn import arm64_const as regs
 import z3 as z
 
 if __package__:
-    from .path_evidence import read_regular
     from . import isa_crosscheck_symbolic as symbolic
     from .isa_crosscheck_spec import Difference, Effects, check, const
 else:
-    from path_evidence import read_regular
     import isa_crosscheck_symbolic as symbolic
     from isa_crosscheck_spec import Difference, Effects, check, const
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core_binding import read_regular
 
 # Unslid addresses and file offsets are bound by LinkedMachProof and the
 # qualification report. Read directly from a complete pinned file here.

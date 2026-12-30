@@ -7,11 +7,10 @@ from pathlib import Path
 import re
 
 if __package__:
-    from . import regenerated_program as program, translation_flow, emulator_callbacks, translation_context, branch_profile
+    from . import translation_flow, emulator_callbacks, translation_context, branch_profile
     from . import branch_guards, translation_registers
     from . import regenerated_tokens as tokens, branch_operands as operands
 else:
-    import regenerated_program as program
     import translation_flow
     import emulator_callbacks
     import translation_context
@@ -116,9 +115,9 @@ def definitions(reached, archive, current, expected):
 
 def extract(args):
     if __package__:
-        from . import hidden_dispatch
+        from . import vector_sail
     else:
-        import hidden_dispatch
+        import vector_sail
     old = args.old/"src" if args.old.name != "src" else args.old
     new = args.new/"src" if args.new.name != "src" else args.new
     original, _, old_parts = pin.arm(old, "old")
@@ -126,7 +125,7 @@ def extract(args):
     inputs = json.loads(pin.read(args.bundle/"arm64/observations.json", 1 << 20, pin.OBSERVATIONS))
     reached = pin.reached(code, inputs)
     groups = census.groups(code, reached)
-    archive = hidden_dispatch.model(args.snapshot)
+    archive = vector_sail.model(args.snapshot)
     current = pin.read(args.model, 512 << 20, MODEL)
     first, a, profile_a = read_sources(old, "old")
     second, b, profile_b = read_sources(new, "new")
@@ -139,7 +138,10 @@ def extract(args):
     sail = bp.project(second, False)
     generated = project_new(right)
     check(sail == generated and sail["hint"] and sail["reset"], "different current branch pair")
-    programs = [program.statements(second, False), program.statements(right, True)]
+    programs = []
+    for mode, bodies in (("sail", second), ("c", right)):
+        trees = [bp.parse(key, bodies[key], mode == "c") for key in ("BranchTo", "BranchNotTaken")]
+        programs.append(json.loads(tokens.branch_text(mode, trees)))
     print("Read", [[len(pr) for pr in pair] for pair in programs], "source and C statements.", flush=True)
     report = dict(old=[a,c,ids], fresh=[b,d,names], sail=sail, generated=generated, programs=programs,
                   prior=old_projection, profiles=[profile_a, profile_b], before=original["revision"],

@@ -22,7 +22,12 @@ object, setup links and observations, and reproduces the complete report.
 It checks the saved ABI in archive mode.
 
 The [reader list](readers.json) separates archived scripts from the current
-ones. Its SHA-256 is pinned in the reader. A changed file or an extra source
+ones. The dispatch list retains the issued Python reader hashes and
+checks the current Sail, [C](../dispatch_decode/README.md) and
+[predicate](../thumb_predicates/README.md) packages separately. The reset
+audit retains the original reader hashes and verifies the [new width
+reader](../thumb_width/README.md) and its host. The SHA-256 of the
+list is pinned in the reader. A changed file or an extra source
 in any listed package fails replay. The [depth check](../wrapper_depth/src/main.mkt)
 also reconstructs the specific edit that replaced the historical depth script.
 All packet directories must be private during the check.

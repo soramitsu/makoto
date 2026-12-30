@@ -66,12 +66,6 @@ def prefix_check(mode, routine, target):
     return json.loads(run_checker("length_read", [mode], [encoded(packet)]))
 
 
-def prove_prefix(rows, out, obligations=""):
-    """The independent release decoder supplies its own checked table and obligations."""
-    source = run_checker("length_read", ["--theorem"], [encoded(rows)], trailing=[HERE / "LengthRead.lean.inc"])
-    checked_module(out, "LengthReadCandidate", source + obligations.encode())
-
-
 def linked_selection(name, core, image=None):
     inputs = [encoded(core), (HERE / name / "core.json").read_bytes()]
     if image is not None:
@@ -184,21 +178,10 @@ def collection_calls(image, core, out):
     return plan["rows"]
 
 
-def tagged_read(image, core, out, domains=None):
+def tagged_read(image, core, out):
     selected = select_calls("tagged", core, image)
-    if domains is None:
-        packet = run_checker("checked_calls", ["tagged"], [selected])
-    else:
-        readers = ("payload::get_tagged", "payload::read_option", "payload::read_result")
-        entries = image.core_entries(core)
-        ids = json.loads(selected)["ids"]
-        for name in (*readers, "payload::get_prefix"):
-            require(entries[ids[name]] == domains.entries[name], "different linked tagged reader or prefix routine")
-        projections = {name: domains.project(name) for name in readers}
-        packet = run_checker("checked_calls", ["tag-project"], [selected, encoded(projections)])
-    header, data = packet.split(b"\n", 1)
-    mode = "project" if domains is not None else "checked"
-    source = run_checker("tagged_read", [mode], [data], trailing=[HERE / "TaggedRead.lean.inc"])
+    header, data = run_checker("checked_calls", ["tagged"], [selected]).split(b"\n", 1)
+    source = run_checker("tagged_read", ["checked"], [data], trailing=[HERE / "TaggedRead.lean.inc"])
     checked_module(out, "TaggedRead", source)
     return json.loads(header)
 
@@ -211,12 +194,9 @@ def encoder_calls(image, core, out):
     return json.loads(header)
 
 
-def span_wrappers(selected, out, records=None):
+def span_wrappers(selected, out):
     inputs = [selected, (HERE / "SpanCalls.lean.inc").read_bytes()]
-    if records is not None:
-        inputs.append(encoded(records))
-    mode = "span-project" if records is not None else "spans"
-    header, source = run_checker("checked_calls", [mode], inputs).split(b"\n", 1)
+    header, source = run_checker("checked_calls", ["spans"], inputs).split(b"\n", 1)
     checked_module(out, "SpanCallCandidate", source, "TextCopy")
     return json.loads(header)
 
@@ -245,15 +225,6 @@ def bind_buffers(name, core):
                            [encoded(core), (HERE / "checked_buffers" / (name + ".json")).read_bytes()])
     data = run_checker("checked_buffers", ["bind-" + name], [selected])
     return {tuple(k.split("::")): i for k, i in json.loads(data).items()}
-
-
-def return_observations(image):
-    """Obtain the same checked layout and packed SP depths as the return proof."""
-    index, linkage = (run_checker("image", [mode], [image.data]) for mode in ("index", "linkage"))
-    packet = run_checker("release/return_replay", ["depths"], [index, linkage, image.data])
-    layout, environment, code = packet.split(b"\n", 2)
-    marks = run_checker("linked_flow", ["batch"], [environment, code])
-    return json.loads(layout), run_checker("release/return_replay", ["pack"], [layout, marks])
 
 
 def return_stage(mode, image, *paths):
@@ -313,15 +284,15 @@ def checked_path(routine, mode, **linked):
     return data
 
 
-def array_proofs(image, core, out, decoder=None):
+def array_proofs(image, core, out):
     from utf8 import Routine
 
     ids = bind_buffers("array", core)
     entries = image.core_entries(core)
     write, read, enc = (Routine(*entries[ids[k]]) for k in
                         (("payload", "write_array"), ("payload", "read_array"), ("encoder", "write_array")))
-    records = decoder(write, "write") if decoder else checked_path(write, "write_paths")
-    checks = decoder(read, "read") if decoder else checked_path(read, "read_paths")
+    records = checked_path(write, "write_paths")
+    checks = checked_path(read, "read_paths")
     rows = caller_cases(enc, "encoder", "write_array", write.base)
     require(len(enc.seen) == len(enc.words), "unhandled encoder array instruction")
     data = dict(write=records, read=checks, encoder=rows)

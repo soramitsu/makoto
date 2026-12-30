@@ -1,7 +1,8 @@
-"""Run or authenticate reset-to-MOPS trials for both combined Armv9.4-A builds."""
+"""Run or authenticate reset-to-MOPS or LDPOVERLAP trials for Armv9.4-A."""
 import argparse
 from collections import Counter, namedtuple
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 import json
 import struct
 import subprocess
@@ -9,13 +10,13 @@ from threading import get_ident
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import dispatch_audit as audit
 import effect_mops
 import integrated_build as build
-import integrated_memory_binding as binding
 import thumb_reset
 import integrated_policy as policy
 import operand_proofs as proof
-from execution_dimensions import check
+from operand_proofs import abi, check, read
 
 
 REPORT = "23637ded2f86bdb23a3cade1365de324b950d738642f2a5a87c4e801d193bb21"
@@ -42,6 +43,70 @@ FALSE = [
 
 
 OBSERVER = proof.HERE / "mops_observer"
+DISPATCH = "reconciliation/mops_dispatch"
+SETUP = "reconciliation/mops_setup"
+
+
+def sail_function(text,name):
+    return proof.run_checker(DISPATCH,["function",name],[text.encode()]).decode()
+
+
+def expressions(kind,src,body):
+    prologue,continuation = json.loads(proof.run_checker(SETUP,["source",kind],[src]))
+    effect = json.loads(proof.run_checker(SETUP,["extract",kind],[body]))
+    gate = json.loads(proof.run_checker(SETUP,["evaluate",kind],[body]))
+    return effect | {"source":prologue}, gate | {"source":continuation}
+
+
+def equations(tables):
+    files = {}
+    for name,mode,key in (("IntegratedMemoryExtracted","setup-lean","effects"),
+                          ("IntegratedMemoryGate","gate-lean","resume")):
+        template = (proof.HERE/"mops_setup"/(name+".lean.in")).read_bytes()
+        files[name] = proof.run_checker(SETUP,[mode],[proof.serialized(tables[key]),template]).decode()
+    return files
+
+
+def memory_tables(a,model):
+    _,tables = proof.pinned(a.effects/"mops",effect_mops.REPORT)
+    root = a.packet/"inputs/new/arm-v9.4-a"
+    inputs = dict(abi.source.pin.arm(root,"new")[0]["inputs"])
+    sail,mem,stubs = (read(root/name,12<<20,inputs[name]) for name in
+                      ("src/instrs64.sail","src/mem.sail","src/stubs.sail"))
+    groups,misses,roots = audit.read_source(root)
+    spans = abi.census.index(model)
+    def reader(entry):
+        return audit.dispatch_unit(entry,model[spans["z__Decode"+entry]])
+    group = "A64_LoadStore"
+    raw,miss = reader(group)
+    rows = groups[group]
+    check(miss==misses[group] and rows==audit.converted(raw),"different LoadStore route")
+    raw,miss = reader("A64")
+    routes = audit.converted_routes(raw)
+    check(miss is None and routes==[*roots["A64"][:-1],([],roots["A64"][-1][1])],"A64 root")
+
+    # Send authenticated definitions to the two independent readers in
+    # their original order. Each input retains its unmodified whitespace.
+    def bodies(names):
+        return proof.serialized({key:model[spans[key]].decode() for key in names})
+    records = proof.serialized([asdict(row) for row in rows])
+    decoders = bodies(row.target for row in rows if "mcpymset" in row.target)
+    labels,selectors = json.loads(proof.run_checker(DISPATCH,["labels"],
+                                  [sail,records,tables["sites.json"],decoders]))
+    requests = proof.serialized(selectors)
+    opcodes = proof.run_checker("reconciliation/mops_trials",["opcodes"],[requests])
+    words = json.loads(proof.run_checker(DISPATCH,["paths"],
+                       [proof.serialized(routes),records,requests,opcodes]))
+    names = json.loads(proof.run_checker(DISPATCH,["names"],[]))
+    choices = json.loads(proof.run_checker(DISPATCH,["choices"],[mem,stubs,bodies(names),model]))
+
+    effects,gates = [],[]
+    for kind,target in zip(("cpy","cpyf","set","setg"),effect_mops.TARGETS,strict=True):
+        src = proof.run_checker(DISPATCH,["function",target],[sail])
+        row,gate = expressions(kind,src,model[spans[target]])
+        effects.append(row)
+        gates.append(gate)
+    return selectors,dict(sites=labels,words=words,effects=effects,resume=gates,choices=choices)
 
 
 def source(model,template="driver.c.in"):
@@ -158,14 +223,120 @@ def execute(args,model,lib,changed,selectors,words,driver_c,observer):
             return collect(selectors,words,folders,pool.map)
 
 
+CHOICES = proof.HERE / "overlap_choices"
+CHOICE_REPORT = "d9e4cc7710458a4a01323e5ce18d3c7640778ca3929d1b90116b6e4a9a48f942"
+CHOICE_MODEL = "566860e25a082a63d504ff05e12d2dddb3932f2d53c0bb547ec4f671885e94ad"
+CHOICE_OBJECT = "8eb94902248ae54297cfbf5497856157cba8217d4046c59dd3eb72fa7fd80937"
+
+
+def choice_samples():
+    return json.loads(audit.invoke("overlap_choices",["samples"]))
+
+
+def choice_inputs(packet,arm,integrated):
+    from decode_bodies import closure
+    model,runtime,_,rules = policy.inputs(packet,arm)
+    patch,variant = audit.invoke("overlap_choices",["edit"],rules,model).split(b"\n",1)
+    check(proof.digest(variant)==CHOICE_MODEL,"policy edit drift")
+    _,rows = proof.pinned(integrated/"constraints",policy.CONSTRAINT_REPORT)
+    _,inner = proof.pinned(integrated/"lookup",proof.STAGES["policy"]["report"])
+    raw = audit.read_source(packet/"inputs/new/arm-v9.4-a")
+    gen = audit.read_generated(model)
+    audit.paired("compare",raw,gen)
+    check(gen==audit.read_generated(variant),"unexpected dispatch edit")
+    requests = [json.loads(rows[k+".json"]) for k in ("keys","values","guards")]
+    requests.append(raw[0]["A64_LoadStore"])
+    uses = json.loads(audit.invoke("overlap_choices",["bind"],requests,
+                      inner["InnerJoinRows.lean"],inner["PathRows.lean"]))
+    parents = {k[:-5]:v.decode() for data in (rows,inner)
+               for k,v in data.items() if k.endswith(".lean")}
+    parents.update(audit.paired("modules",raw,gen))
+    for k in ("Dispatch","SailFields","SemanticsChoices"):
+        parents[k] = (proof.HERE/(k+".lean")).read_text()
+    files = closure(parents,"SemanticsChoices")
+    check(len(files)==80,"proof closure changed")
+    driver = source(model,"choices.c.in")
+    check(driver==source(variant,"choices.c.in"),"driver ABI differs")
+    artifacts = {"choices.patch":json.loads(patch).encode(),"trial.c":driver,
+                 "observations.json":proof.serialized(choice_samples()),
+                 "SemanticsChoices.lean":files["SemanticsChoices"].encode()}
+    plan = json.loads(read(CHOICES/"claims.json",1<<20))
+    report = dict(key="Unpredictable_LDPOVERLAP",uses=uses,policy=policy.MODEL,alternate=CHOICE_MODEL,
+                  policy_object=policy.OBJECT,alternate_object=CHOICE_OBJECT,
+                  runtime=build.RUNTIME,inner=proof.STAGES["policy"]["report"],constraints=policy.CONSTRAINT_REPORT,
+                  modules={k:proof.digest(v.encode()) for k,v in files.items()},negative=plan["controls"])
+    return files,artifacts,report,model,variant,runtime
+
+
+def choice_native(folder,gmp,driver,obj,runtime,expected):
+    trials = json.loads(audit.invoke("overlap_choices",["trials"],expected))
+    folder.mkdir()
+    for name,data in runtime.items():
+        (folder/name).write_bytes(data)
+    (folder/"trial.c").write_bytes(driver)
+    (folder/"armv9.o").write_bytes(obj)
+    exe = build.link_trial(folder,gmp,(),"trial")
+    for word,pair in trials.items():
+        cp = subprocess.run([exe,word],cwd=folder,capture_output=True,check=True,timeout=30)
+        check(not cp.stderr and cp.stdout==pair.encode(),
+              f"unexpected post-state {word}: {cp.stdout!r} {cp.stderr!r}")
+    return proof.digest(exe.read_bytes())
+
+
+def choice_trials(root,build_path,gmp,model,variant,runtime,driver,cases):
+    parent_obj = policy.verify_folder(build_path,model,runtime)
+    alt = root/"variant"
+    alt.mkdir()
+    (alt/"armv9.c").write_bytes(variant)
+    for name,data in runtime.items():
+        if name.endswith(".h"):
+            (alt/name).write_bytes(data)
+    subprocess.run(["/usr/bin/clang","-I",gmp/"include","-DHAVE_SETCONFIG","-O0",
+                    "-w","-Dmain=armv9main","-c","armv9.c"],cwd=alt,check=True)
+    other_obj = read(alt/"armv9.o",128<<20,CHOICE_OBJECT)
+    return {k:choice_native(root/k,gmp,driver,obj,runtime,cases[k]) for k,obj in
+            [("policy",parent_obj),("alternate",other_obj)]}
+
+
+def run_choices(a):
+    check(not a.build and all(bool(v)==bool(a.out) for v in (a.lean_bin,a.policy_build,a.gmp)),
+          "use --policy-build, --gmp and --lean-bin only for a fresh run")
+    files,artifacts,report,model,variant,runtime = choice_inputs(a.packet,a.arm,a.choices)
+    if a.archive:
+        receipt = json.loads(read(a.archive/"report.json",1<<20,CHOICE_REPORT))
+        logs,executables = receipt["logs"],receipt["executables"]
+    else:
+        with TemporaryDirectory() as tmp:
+            root,lean = Path(tmp).resolve(),a.lean_bin.resolve()
+            logs = audit.replay(files,root/"proof",lean,a.jobs or 3)
+            plan = json.loads(read(CHOICES/"claims.json",1<<20))
+            proof.reject(root/"proof",lean,plan["imports"],report["negative"])
+            executables = choice_trials(root,a.policy_build,a.gmp.resolve(),model,variant,runtime,
+                                        artifacts["trial.c"],json.loads(artifacts["observations.json"]))
+    record = dict(report,audited=proof.validate(files,logs),logs=logs,executables=executables,
+                  artifacts={k:proof.digest(v) for k,v in artifacts.items()})
+    proof.publish(a,CHOICE_REPORT,artifacts | {"report.json":proof.serialized(record)})
+    if a.archive:
+        print("Authenticated policy choice proof and 10 reset trials. No Lean or native execution.")
+    else:
+        print("Replayed 80 modules, 9 controls and 10 reset trials.")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("packet","arm","effects","build","policy-build","gmp","lean-bin"):
-        p.add_argument("--"+name,type=Path,required=name in ("packet","arm","effects"))
+    for name in ("packet","arm","build","policy-build","gmp","lean-bin"):
+        p.add_argument("--"+name,type=Path,required=name in ("packet","arm"))
+    kind = p.add_mutually_exclusive_group(required=True)
+    kind.add_argument("--effects",type=Path,help="effect packet for reset-to-MOPS trials")
+    kind.add_argument("--choices",type=Path,help="integrated packet for LDPOVERLAP trials")
+    p.add_argument("--jobs",type=int,choices=range(1,6))
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--archive",type=Path)
     mode.add_argument("--out",type=Path)
     a = p.parse_args()
+    if a.choices:
+        return run_choices(a)
+    check(a.jobs is None,"use --jobs only with --choices")
     check(all(bool(v)==bool(a.out) for v in (a.lean_bin,a.gmp,a.build,a.policy_build)),
           "use --build --policy-build --gmp and --lean-bin with --out")
     model,lib,_ = build.inputs(a.packet,a.arm)
@@ -174,7 +345,7 @@ def main():
     changed,_ = policy.apply(model,rules)
     check(proof.digest(changed)==policy.MODEL and
           rules["Unpredictable_MOPSOVERLAP31"]=="Constraint_UNDEF","wrong MOPS policy")
-    selectors,tables = binding.checked(a,model)
+    selectors,tables = memory_tables(a,model)
     c = source(model)
     check(c==source(changed),"different observation ABI")
     observer = instrument(lib["rts.c"])
@@ -187,7 +358,7 @@ def main():
                   positions=5*len(selectors))
     print("Memory",counts,"distinct setup outcomes",len(samples),flush=True)
     files = {n:(proof.HERE/(n+".lean")).read_text() for n in ("IntegratedMemory","IntegratedMemorySetup")}
-    generated = binding.equations(tables)
+    generated = equations(tables)
     files["IntegratedMemoryExtracted"] = generated["IntegratedMemoryExtracted"]
     files["IntegratedMemoryObserved"] = observations(samples)
     files["IntegratedMemoryResume"] = (proof.HERE/"IntegratedMemoryResume.lean").read_text()

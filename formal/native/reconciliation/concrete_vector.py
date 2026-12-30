@@ -10,14 +10,12 @@ import struct
 import subprocess
 from tempfile import TemporaryDirectory
 
-import dispatch_c
 import dispatch_audit as audit
 import integrated_build as build
 import integrated_float_trials as trial
 import integrated_policy as policy
 import operand_proofs as proof
-import execution_dimensions as dims
-from execution_dimensions import abi, check, read
+from operand_proofs import abi, check, read
 
 REPORT = "db3ff2e7677878822d6232c110ac02334bb62774314a990b1aaf9bbaa703627c"
 HOST = "5e4f38a514226d44ab9dd1f4d4e47feff5cf91936937e5fd45c787634a3f3888"
@@ -36,12 +34,12 @@ def definitions(model, spans, names):
 
 
 def selected(packet, arm, model):
-    _, archive = dims.pinned(arm/"compiler/execution-formals", abi.REPORT)
-    groups, misses, roots = dispatch_c.read_source(packet/"inputs/new/arm-v9.4-a")
+    _, archive = proof.pinned(arm/"compiler/execution-formals", abi.REPORT)
+    groups, misses, roots = audit.read_source(packet/"inputs/new/arm-v9.4-a")
     spans = abi.census.index(model)
 
     def rows(key):
-        return dispatch_c.Reader(key, model[spans["z__Decode"+key]]).read()
+        return audit.dispatch_unit(key, model[spans["z__Decode"+key]])
 
     emitted, miss = rows(GROUP)
     routes, _ = rows("A64")
@@ -251,7 +249,7 @@ def vector_proof(a, model, lib, changed, words, bindings, forms, rejected):
                     policy=proof.digest(changed),
                     files={name:(proof.HERE/(name+".lean")).read_text() for name in plan["modules"]})
     for name, pin in plan["parents"].items():
-        _, files = dims.pinned(getattr(a, name), pin)
+        _, files = proof.pinned(getattr(a, name), pin)
         metadata[name] = {key:files[key].decode() for key in plan["read"][name]}
     if plan["loops"]:
         metadata["roles"] = bind(a.packet, model, bindings)

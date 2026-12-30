@@ -2,14 +2,15 @@
 """Replay a NiuePay release with a frozen tool pair and the native goal checker."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 
 if __package__:
-    from . import source, verify
+    from . import verify
 else:
-    import source
     import verify
 
 # verify adds the trusted checkout's reconciliation benchmark directory.
@@ -34,7 +35,7 @@ require = verify.require
 
 def compare_goals(before, after, family="carry"):
     return json.loads(verify.run_checker(CHECKER, ["compare", family, CATALOG],
-                                         [source.canonical(before), source.canonical(after)]))
+                                         [verify.canonical(before), verify.canonical(after)]))
 
 
 def _project(family, package, base, expected, previous):
@@ -77,7 +78,7 @@ def variant(family, archive, tools, work, *, base=None, payment=None):
 
     report = check(current, base, tools, work, expected_obligations=RELEASES[family]["total"],
                    project_source=prepare)
-    source.expect("rebuilt linked body", report["rebuild"]["function_sha256"], body)
+    verify.expect("rebuilt linked body", report["rebuild"]["function_sha256"], body)
     report[("capacity" if parent == "room" else parent) + "_manifest_sha256"] = mixes.digest(previous / "manifest.json")
     return report
 
@@ -136,6 +137,23 @@ def controls(root: Path, base: Path, payment=False):
             "rejected": rejected, "count": len(rejected)}
 
 
+def delta_source(root):
+    """Run the original benchmark generators for each native manifest check."""
+    args = ["delta-archives", verify.HERE, root]
+    if binary := os.environ.get("MAKOTO_DELTA_ROWS"):
+        totals = json.loads(subprocess.check_output([binary, *args]))
+    else:
+        totals = json.loads(verify.run_checker(verify.SCALAR, args, ()))
+    fixtures = {"run": mixes.rebuilt_fixture, "count-run": mixes.count_fixture, "delta-run": delta.fixture}
+    for name, fixture in fixtures.items():
+        base = root / name
+        verify.inputs(base, root / "tools", expected_obligations=totals[name])
+        mixes.check_inputs(base, fixture(base))
+    with tempfile.TemporaryDirectory(prefix="delta-source-") as tmp:
+        return project("delta", root / "delta-run/package", root / "run",
+                       Path(tmp) / "expected", root / "count-run")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True, help="archived run or variant bundle")
@@ -146,7 +164,13 @@ def main():
     parser.add_argument("--output", type=Path, help="new JSON report file")
     parser.add_argument("--controls", action="store_true", help="only exercise source and Ofuda mutations")
     parser.add_argument("--pay", action="store_true", help="run controls for the payment contract")
+    parser.add_argument("--delta-source", action="store_true", help="validate all Delta source fixtures")
     args = parser.parse_args()
+    if args.delta_source:
+        if any((args.tools, args.variant, args.payment, args.base, args.controls, args.pay, args.output)):
+            parser.error("--delta-source takes only --archive")
+        delta_source(args.archive)
+        return
     family = args.variant
     if family:
         if not args.tools or not args.output or args.pay or args.controls:

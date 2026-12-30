@@ -1,0 +1,63 @@
+mod events;
+mod sail_terms;
+mod sail;
+mod generated;
+mod packing;
+mod producers;
+mod comparison;
+mod observation;
+
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses fs,env,alloc,io {
+    let raw = read_argument(2,33554432)?;
+    let input = checked(&raw)?;
+    let roots = array_offsets(&input,0)?;
+    if roots.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..roots.len() {
+        if i >= roots.len() { return None; }
+        let p = roots[i];
+        let row = if equal(&mode,b"term") {
+            let text = string(&input,p)?;
+            sail_terms::parse(&text)?
+        } else if equal(&mode,b"sail") || equal(&mode,b"predicate") {
+            let text = string(&input,p)?;
+            sail::read(&text,equal(&mode,b"predicate"))?
+        } else if equal(&mode,b"generated") {
+            let text = string(&input,p)?;
+            generated::read(&text)?
+        } else if equal(&mode,b"target") || equal(&mode,b"scalar") {
+            if std::json::count(&input,p)? != 2 { return None; }
+            let text = string(&input,std::json::item(&input,p,0))?;
+            let widths = std::json_value::encoded(&input,std::json::item(&input,p,1))?;
+            producers::inspect(&text,&widths,equal(&mode,b"scalar"))?
+        } else if equal(&mode,b"bindings") || equal(&mode,b"query") {
+            comparison::check(&input,p,equal(&mode,b"query"))?
+        } else if equal(&mode,b"observation") {
+            observation::context(&input,p)?
+        } else { return None; };
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&row);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    let mut mode = [0u8;24];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(output) => { print_bytes(&output); 0 },
+        None => 1,
+    }
+}

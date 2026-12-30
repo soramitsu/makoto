@@ -7,8 +7,10 @@ step with the repository Lean toolchain on PATH.
 
 The 134 words in `prefix.hex` and the two tail calls in `wrappers.json`
 come from the linked 2,810-obligation Norito source built with Makoto
-revision 3c40b9a8. The [shared host](../string_results.py) obtains the
-live words and the Core binding from the supplied proof inputs.
+revision 3c40b9a8. The [container driver](../container_entries/README.md)
+obtains live words and the Core binding for the two tail calls.
+The [signed reader](../string_results.sh) checks the fixed and compact
+decoder against the archived proof inputs.
 
 * `audit` projects the fixed-width load expression, checks the result
   and stack bytes on four return paths, and executes all 2,560 compact

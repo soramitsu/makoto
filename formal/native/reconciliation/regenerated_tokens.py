@@ -13,15 +13,13 @@ import re
 import sys
 
 if __package__:
-    from .path_evidence import check, digest, read_regular
     from . import branch_project
 else:
-    from path_evidence import check, digest, read_regular
     import branch_project
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_binding import checker_path, encoded, run_checker
+from core_binding import check, digest, read_regular, checker_path, encoded, run_checker
 sys.path.pop(0)
 
 CHECKER = "reconciliation/branch_readback"
@@ -29,6 +27,7 @@ RECORDER = "reconciliation/recorder_checks"
 
 
 EMISSIONS = "reconciliation/compiler_views"
+ARGUMENTS = "reconciliation/sail_arguments"
 
 # The scope and translation readers still match individual token spellings.
 LABEL = rb"(?:case|cleanup|end_cleanup|end_function|end_block_exception|finish_match|for_start|for_end|loop_start|loop_end)_"
@@ -148,6 +147,10 @@ def lex(raw):
     return iter(data.split(b"\n")[1:-1])
 
 
+def compare(left, right):
+    return json.loads(run_checker(EMISSIONS, ["category"], [left, right]))
+
+
 def correspond(left, right):
     mapping = json.loads(run_checker(EMISSIONS, ["mapping"], [left,right]))
     return {k.encode():v.encode() for k,v in mapping.items()}
@@ -160,13 +163,18 @@ def rename(raw, mapping):
     return run_checker(EMISSIONS, ["rename"], [encoded(names),raw])
 
 
+def group_sizes():
+    return json.loads(run_checker(ARGUMENTS, ["groups"], []))
+
+
+def decoder_cases(code, group, current):
+    return json.loads(run_checker(ARGUMENTS, ["layout", group, str(int(current))], [code]))
+
+
 def groups(code, reached):
-    if __package__:
-        from . import sail_correspondence as tables
-    else:
-        import sail_correspondence as tables
-    _,calls,_ = tables.source_tables(code.decode())
-    inputs = dict(calls=calls,reached=reached,groups=list(tables.GROUPS),
+    masks = run_checker("reconciliation/sail_masks", ["table"], [code])
+    tables, calls, _ = json.loads(run_checker(ARGUMENTS, ["source"], [code, masks]))
+    inputs = dict(calls=calls,reached=reached,groups=list(tables),
                   profiles=list(branch_project.SIGNATURES),helpers=BASE_HELPERS)
     return json.loads(run_checker(EMISSIONS, ["targets"], [encoded(inputs)]))
 
@@ -267,9 +275,13 @@ def report(mode, facts, bits, *extra):
     print(run_checker(CHECKER, [mode], [encoded(facts), bytes(bits), *extra]).decode(), end="")
 
 
+def branch_text(mode, trees):
+    return run_checker("reconciliation/branch_programs", [mode], [encoded(trees)]).decode()
+
+
 def portable(proj):
     """Observe the host APIs on inputs supplied by the Makoto reader."""
-    p, scan = proj.program, proj.census
+    scan = proj.census
     inputs, bits = probes(), bytearray()
     header = (HERE/"regenerated_run.h").read_bytes()
     row = dict(old=["a"], current=["b"], **callback("record",header))
@@ -300,7 +312,7 @@ def portable(proj):
 
     def program(body):
         head = "function BranchNotTaken (branchtype, branch_conditional) = {"
-        return list(p.program("BranchNotTaken", head+body+" }", False))
+        return json.loads(branch_text("fall", branch_project.parse("BranchNotTaken", head+body+" }", False)))
 
     facts.extend([program(inputs["bodies"][0]), suffix("cleanup_0", "cleanup_")])
     for body in inputs["bodies"][1:]:
@@ -309,7 +321,7 @@ def portable(proj):
         verdict(bits, suffix, label, "cleanup_")
     for text in inputs["unsafe"]:
         verdict(bits, string_list, [text])
-        verdict(bits, p.render, [[text], [".done (.lit .unit)"]])
+        verdict(bits, branch_text, "render", [[text], [".done (.lit .unit)"]])
     for row in inputs["routes"]:
         verdict(bits, routes, [row]*64)
     verdict(bits, declarations, "old", ([], []), ([], []), [True]*10, True)
@@ -322,11 +334,12 @@ def emission(proj, path):
     else:
         import regenerated_handlers as reader
 
-    sc, bits, sizes, reports = reader.sc, bytearray(), [], []
+    bits, sizes, reports = bytearray(), [], []
+    groups = group_sizes()
     raw = proj.pin.read(path, 512 << 20, proj.MODEL)
     index = proj.census.index(raw)
     spans = {name.encode(): (part.start, part.stop) for name, part in index.items()}
-    tables = {key: [(tag,) for tag in range(n)] for key, n in sc.GROUPS.items()}
+    tables = {key: [(tag,) for tag in range(n)] for key, n in groups.items()}
     first, last = spans[b"z__DecodeA64_Reserved"]
     entries = reader.rb.SLOT.findall(raw[first:last])
     a, b = entries[0], entries[2]
@@ -346,20 +359,21 @@ def emission(proj, path):
     reports.append(observe(raw+b"\nvoid unexpected(void) { KILL(sail_int)(&"+a+b"); }\n"))
 
     def guard(code, group):
-        entries = list(sc.generated_cases(code, group, sail019=True))
+        entries = decoder_cases(code.encode(), group, True)
         row, skip, *_ = entries[0]
         clause = re.search(r"&zSEE, INT64_C\((\d+)\)", row)
         if clause is None:
             raise RuntimeError("missing first dispatch clause")
         head = row.split("CONVERT_OF(sail_int, mach_int)(&zSEE,")[0]
-        sc.generated_guard(head, int(clause[1]), skip)
+        packet = run_checker(ARGUMENTS, ["guard"], [head.encode()], trailing=[clause[1], skip])
+        run_checker("reconciliation/hidden_graph", ["guards"], [b"["+packet+b"]"])
 
     changes = probes()["guard"]
-    for group in sc.GROUPS:
+    for group in groups:
         original = raw[index["z__DecodeA64_"+group]].decode()
-        rows = list(sc.generated_cases(original, group, sail019=True))
+        rows = decoder_cases(original.encode(), group, True)
         sizes.append(len(rows))
-        verdict(bits, lambda: list(sc.generated_cases(original, group)))
+        verdict(bits, decoder_cases, original.encode(), group, False)
         for pair in changes:
             before, after = [s.replace("#", rows[0][1]).replace("@", rows[0][2]) for s in pair]
             changed = original.replace(before, after, 1)
@@ -380,7 +394,7 @@ def retained(proj, replay, root):
         verdict(bits, replay.verify, {**reports, key: text+"unexpected axiom\n"})
     address, context = obs["address"], obs["context"]
     actual = [
-        proj.program.witness(*obs["programs"]),
+        branch_text("witness", obs["programs"]),
         witness(obs["old"], obs["fresh"], obs["sail"], obs["generated"]),
         replay.translation_flow.witness(address),
         proj.translation_context.witness(context),

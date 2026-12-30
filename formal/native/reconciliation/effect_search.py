@@ -7,8 +7,7 @@ import re
 import effect_graph as graph
 import effect_vector as trials
 import operand_proofs as proof
-import execution_dimensions as dims
-from execution_dimensions import abi, parent as base, check, read
+from operand_proofs import abi, base, check, read
 
 REPORT = "0cdb11996f7b868f28b908a696e26f6cf0d1d717c57b0c75fb158d2b7672de18"
 TARGET = "zexecute_PNEXT_P_P_P__"
@@ -157,7 +156,7 @@ def native(a,sig,info):
     model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
     driver = trial_harness(model,sig)
     inputs,expected,outcomes = records(sig["finite"])
-    runtime = base.values.runtime(a.packet)
+    runtime = base.runtime(a.packet)
     if a.archive:
         observed = read(a.archive/"observed.bin",1<<20)
         binary = json.loads(read(a.archive/"report.json",1<<20,REPORT))["executable"]
@@ -202,7 +201,7 @@ def main():
           [x[:2] for x in sig["parameters"]]==[["VL","zVL"],["dn","zdn"],["esize","zesizze"],
                                                 ["v","zv"]],"domain")
     selected = [(i,r) for i,r in enumerate(labels) if r[2]==TARGET]
-    _,doc = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
+    _,doc = proof.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
     calls = json.loads(doc["sites.json"])[DECODER]["calls"]
     for j,((offset,label),args,length) in enumerate(zip(selected,calls,vl,strict=True)):
         check(offset==4749+j and label==[DECODER,j,TARGET],"call label")

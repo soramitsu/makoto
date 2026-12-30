@@ -1,0 +1,461 @@
+// Check the outer branch of repaired A32 and T32 decoders. Only the true
+// branch is elided for the C template match. Prefix and suffix share one
+// numbered-token bijection, including the unit local and the return.
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::occurrences;
+use std::bytes::concat;
+use std::byte_fields::text_line;
+use std::byte_fields::trim_ascii;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::file_args::read_argument;
+
+fn quote(out: &mut Writer, s: &[u8]) -> Option<()> uses alloc {
+    let data = encode(&s)?;
+    put(&mut out,&data);
+    Some(())
+}
+
+fn conform(expected: &[u8], actual: &[u8]) -> Option<()> uses alloc {
+    std::c_tokens::numbered_bindings(&expected,&actual,
+        b"cleanup_ end_cleanup_ end_function_ end_block_exception_ zcbz3 zgsz3 zgaz3")?;
+    Some(())
+}
+
+fn source_block(raw: &[u8]) -> Option<[u8;64]> uses alloc {
+    let left = b"    if ConditionPassed() then {\n";
+    let right = b"    };\n    ()\n";
+    if !starts_with(&raw,&left) || !ends_with(&raw,&right) || occurrences(&raw,b"ConditionPassed") != 1 {
+        return None;
+    }
+    if left.len() > raw.len() || right.len() >= raw.len()-left.len() { return None; }
+    let content = copy(&raw[left.len()..raw.len()-right.len()])?;
+    if find(&content,b"execute_",0) == content.len() || occurrences(&content,b"{") != occurrences(&content,b"}") {
+        return None;
+    }
+    let mut pos = 0usize;
+    while pos < content.len()
+        decreases content.len()-pos
+    {
+        let s = text_line(&content,pos)?;
+        let trim = trim_ascii(&content[s.start..s.end]);
+        if trim.start != trim.end && !starts_with(&content[s.start..s.end],b"        ") { return None; }
+        pos = s.next;
+    }
+    Some(std::sha256::hex(&content))
+}
+
+// Ignore braces in C strings and comments. Reject a closing brace that
+// would leave the selected branch, even when a later open balances it.
+fn balanced(c: &[u8]) -> Option<()> uses alloc {
+    let mut level = 0usize;
+    let mut i = 0usize;
+    while i < c.len()
+        decreases c.len()-i
+    {
+        let s = std::c_tokens::next(&c,i)?;
+        if s.start == s.end { break; }
+        if s.start >= s.end || s.end <= i || s.end > c.len() { return None; }
+        if c[s.start] == 123 {
+            if level >= c.len() { return None; }
+            level += 1;
+        } else if c[s.start] == 125 {
+            if level == 0 { return None; }
+            level -= 1;
+        }
+        i = s.end;
+    }
+    if level != 0 { return None; }
+    Some(())
+}
+
+fn emitted_block(c: &[u8], shape: &[u8]) -> Option<[u8;64]> uses alloc {
+    if occurrences(&c,b"zConditionPassed") != 1 { return None; }
+    let call = find(&c,b"zConditionPassed",0);
+    let outer = find(&c,b"{",0);
+    let brace = find(&c,b"{",call);
+    let end = std::source_text::find_last(&c,b"} else {");
+    if outer > brace || brace >= c.len() || end <= brace+1 || end >= c.len() { return None; }
+    let inner = copy(&c[brace+1..end])?;
+    if find(&inner,b"zexecute_",0) == inner.len() { return None; }
+    balanced(&inner)?;
+    let shell = concat(&c[outer..brace+1],&c[end..c.len()])?;
+    conform(&shape,&shell)?;
+    Some(std::sha256::hex(&inner))
+}
+
+fn gate(out: &mut Writer, sail: &[u8], c: &[u8], shape: &[u8]) -> Option<()> uses alloc {
+    let left = source_block(&sail)?;
+    let right = emitted_block(&c,&shape)?;
+    let a = std::source_text::replace_all(&sail,b"ConditionPassed()",b"true")?;
+    let b = std::source_text::replace_all(&c,b"zConditionPassed(UNIT)",b"true")?;
+    let d = std::source_text::replace_first(&c,b"if (",b"if (!")?;
+    if let Some(_) = source_block(&a) { return None; }
+    if let Some(_) = emitted_block(&b,&shape) { return None; }
+    if let Some(_) = emitted_block(&d,&shape) { return None; }
+    put(&mut out,b"[");
+    quote(&mut out,&left)?;
+    put(&mut out,b",");
+    quote(&mut out,&right)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn entries(doc: &[u8], shape: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 2 { return None; }
+        let sail = string(&doc,row[0])?;
+        let c = string(&doc,row[1])?;
+        if i > 0 { put(&mut out,b","); }
+        gate(&mut out,&sail,&c,&shape)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn same(doc: &[u8], a: usize, b: usize) -> Option<()> uses alloc {
+    let left = std::json_value::encoded(&doc,a)?;
+    let right = std::json_value::encoded(&doc,b)?;
+    if !equal(&left,&right) { return None; }
+    Some(())
+}
+
+fn sites(doc: &[u8], source: usize, record: usize) -> Option<(usize,usize)> uses alloc {
+    let actuals = array_offsets(&doc,source)?;
+    let live = array_offsets(&doc,field(&doc,record,b"calls"))?;
+    let omitted = array_offsets(&doc,field(&doc,record,b"pruned"))?;
+    if live.len() > actuals.len() || omitted.len() != actuals.len()-live.len() { return None; }
+    let mut total = 0usize;
+    for i in 0usize..live.len() {
+        if i >= live.len() || i >= actuals.len() { return None; }
+        let call = array_offsets(&doc,live[i])?;
+        if call.len() != 3 { return None; }
+        same(&doc,actuals[i],call[0])?;
+        let xs = array_offsets(&doc,actuals[i])?;
+        let n = if xs.len() == 0 { 1usize } else { xs.len() };
+        if total > doc.len() || n > doc.len()-total { return None; }
+        total += n;
+    }
+    for j in 0usize..omitted.len() {
+        if j >= omitted.len() || live.len() > actuals.len() || j >= actuals.len()-live.len() { return None; }
+        same(&doc,actuals[live.len()+j],omitted[j])?;
+    }
+    Some((live.len(),total))
+}
+
+fn parameters(name: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let parts = std::byte_pattern::search(&c,b"unit @w@(@*@\n{\n",0)?;
+    if parts.start != 0 || parts.end == 0 || parts.captures.len() != 2 ||
+        !ends_with(&c,b"\n}") || !equal(&parts.captures[0],&name) { return None; }
+    let n = parts.captures[1].len();
+    if n <= 1 || !ends_with(&parts.captures[1],b")") || find(&parts.captures[1],b";",0) < n { return None; }
+    copy(&parts.captures[1][0..n-1])
+}
+
+fn unique(p: &mut Pool, key: &[u8]) -> Option<()> uses alloc {
+    let n = size(&p);
+    let i = intern(&mut p,&key)?;
+    if i != n { return None; }
+    Some(())
+}
+
+fn domain(doc: &[u8], shape: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 1022 { return None; }
+    let mut decoders = pool();
+    let mut targets = pool();
+    let mut calls = 0usize;
+    let mut arguments = 0usize;
+    let mut gates = writer();
+    let mut signatures = writer();
+    put(&mut gates,b"[{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 6 { return None; }
+        let key = string(&doc,row[0])?;
+        let target = string(&doc,row[1])?;
+        let seen = string(&doc,field(&doc,row[5],b"target"))?;
+        if !equal(&target,&seen) { return None; }
+        unique(&mut decoders,&key)?;
+        intern(&mut targets,&target)?;
+        let count = sites(&doc,row[2],row[5])?;
+        if calls > 1078 || count.0 > 1078-calls || arguments > 5547 || count.1 > 5547-arguments { return None; }
+        calls += count.0;
+        arguments += count.1;
+        let s = string(&doc,row[3])?;
+        let c = string(&doc,row[4])?;
+        let params = parameters(&key,&c)?;
+        if i > 0 {
+            put(&mut gates,b",");
+            put(&mut signatures,b",");
+        }
+        quote(&mut gates,&key)?;
+        put(&mut gates,b":");
+        gate(&mut gates,&s,&c,&shape)?;
+        quote(&mut signatures,&key)?;
+        put(&mut signatures,b":");
+        quote(&mut signatures,&params)?;
+    }
+    let count = size(&targets);
+    if count != 433 || calls != 1078 || arguments != 5547 { return None; }
+    let params = finish(signatures)?;
+    put(&mut gates,b"},{");
+    put(&mut gates,&params);
+    put(&mut gates,b"},");
+    number(&mut gates,count as u64);
+    put(&mut gates,b",");
+    number(&mut gates,calls as u64);
+    put(&mut gates,b",");
+    number(&mut gates,arguments as u64);
+    put(&mut gates,b"]");
+    finish(gates)
+}
+
+fn required(doc: &[u8], pos: usize) -> Option<bool> uses alloc {
+    let needs = array_offsets(&doc,pos)?;
+    let mut found = false;
+    for i in 0usize..needs.len() {
+        if i >= needs.len() { return None; }
+        let item = string(&doc,needs[i])?;
+        if equal(&item,b"ConditionPassed") { found = true; }
+    }
+    Some(found)
+}
+
+fn write_subset(out: &mut Writer, doc: &[u8], guarded: &Pool, traces: &[usize], pos: usize,
+                local: bool) -> Option<usize> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    let mut count = 0usize;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let fields = array_offsets(&doc,rows[i])?;
+        if fields.len() < 6 { return None; }
+        let name = string(&doc,fields[0])?;
+        let k = if local { fields.len()-1 } else { fields.len()-2 };
+        if k >= fields.len() { return None; }
+        let needed = required(&doc,fields[k])?;
+        let p = if local { fields[3] } else { fields[5] };
+        let trace = unsigned(&doc,p)? as usize;
+        if trace >= traces.len() { return None; }
+        let active = std::json_value::boolean(&doc,item(&doc,traces[trace],0))?;
+        let gated = match locate(&guarded,&name) { Some(_) => true, None => false, };
+        if active != gated || needed != gated { return None; }
+        if gated {
+            if count > 0 { put(&mut out,b","); }
+            if count >= rows.len() { return None; }
+            count += 1;
+            put(&mut out,b"[");
+            for j in 0usize..3 {
+                if j >= fields.len() { return None; }
+                let data = std::json_value::encoded(&doc,fields[j])?;
+                if j > 0 { put(&mut out,b","); }
+                put(&mut out,&data);
+            }
+            put(&mut out,b"]");
+        }
+    }
+    put(&mut out,b"]");
+    Some(count)
+}
+
+fn usage(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 4 { return None; }
+    let keys = member_offsets(&doc,fields[0])?;
+    let mut names = pool();
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let key = string(&doc,keys[i].key)?;
+        unique(&mut names,&key)?;
+    }
+    if fields.len() != 4 { return None; }
+    let traces = array_offsets(&doc,fields[3])?;
+    let mut out = writer();
+    put(&mut out,b"{\"bindings\":");
+    let direct = write_subset(&mut out,&doc,&names,&traces,fields[1],false)?;
+    put(&mut out,b",\"locals\":");
+    let local = write_subset(&mut out,&doc,&names,&traces,fields[2],true)?;
+    put(&mut out,b"}");
+    if direct != 811 || local != 46 { return None; }
+    finish(out)
+}
+
+// Compare the source helper chain and both compiled wrappers separately.
+// Numbered locals can change. The names and argument order of calls cannot.
+fn support(base: &[u8]) -> Option<Vec<u8>> uses alloc,fs,env {
+    let fetch = read_argument(3,12582912)?;
+    let pass = read_argument(4,1048576)?;
+    let pass_template = read_argument(5,65536)?;
+    let getter = read_argument(6,1048576)?;
+    let get_template = read_argument(7,65536)?;
+    if find(&base,b"register __currentCond : bits(4)\n",0) == base.len() ||
+       find(&fetch,b"function AArch32_CurrentCond () = {\n    return(__currentCond)\n}",0) == fetch.len() ||
+       find(&base,b"function ConditionPassed () = {\n    return(ConditionHolds(AArch32_CurrentCond()))\n}",0) == base.len() {
+        return None;
+    }
+    conform(&pass_template,&pass)?;
+    conform(&get_template,&getter)?;
+    copy(b"true")
+}
+
+fn call(function: &[u8], parameters: &[u8], signatures: &mut Writer, calls: &mut Writer)
+    -> Option<()> uses alloc
+{
+    put(&mut signatures,b"\nunit ");
+    put(&mut signatures,&function);
+    put(&mut signatures,b"(");
+    put(&mut signatures,&parameters);
+    put(&mut signatures,b");");
+    put(&mut calls,b"CHECK_SKIP(");
+    put(&mut calls,&function);
+    put(&mut calls,b"(");
+    let fields = std::byte_fields::split_ranges(&parameters,b", ")?;
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let a = fields[i].start;
+        let b = fields[i].end;
+        if a >= b || b > parameters.len() { return None; }
+        if i > 0 { put(&mut calls,b", "); }
+        if starts_with(&parameters[a..b],b"unit ") { put(&mut calls,b"UNIT"); }
+        else { put(&mut calls,b"0"); }
+    }
+    put(&mut calls,b"));");
+    Some(())
+}
+
+fn prototype(s: &[u8], model: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let prefix = concat(b"\n",&s)?;
+    let line = concat(&prefix,b"\n")?;
+    if find(&model,&line,0) == model.len() { return None; }
+    put(&mut out,&prefix);
+    Some(())
+}
+
+fn harness(model: &[u8]) -> Option<Vec<u8>> uses alloc,fs,env {
+    let layout = read_argument(3,1048576)?;
+    let params = read_argument(4,4194304)?;
+    let driver = read_argument(5,1048576)?;
+    let mut out = writer();
+    put(&mut out,b"#include \"sail.h\"\n#include <stdio.h>\n#include <stdlib.h>\n");
+    put(&mut out,&layout);
+    prototype(b"uint64_t zAArch32_CurrentCond(unit);",&model,&mut out)?;
+    prototype(b"bool zConditionHolds(uint64_t);",&model,&mut out)?;
+    prototype(b"bool zConditionPassed(unit);",&model,&mut out)?;
+    let members = member_offsets(&params,0)?;
+    let mut functions = pool();
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let key = string(&params,members[i].key)?;
+        unique(&mut functions,&key)?;
+    }
+    let order = std::byte_pool::ordered(&functions)?;
+    let mut calls = writer();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let k = order[i];
+        if k >= members.len() { return None; }
+        let name = std::byte_pool::entry(&functions,k)?;
+        let args = string(&params,members[k].value)?;
+        if i > 0 { put(&mut calls,b"\n      "); }
+        call(&name,&args,&mut out,&mut calls)?;
+    }
+    let body = finish(calls)?;
+    let code = std::source_text::replace_unique(&driver,b"CALLS",&body)?;
+    put(&mut out,&code);
+    finish(out)
+}
+
+// Independent expected bytes for the C trial. Every odd condition
+// complements the even one in its pair, except 14 and 15 which both pass.
+fn passed(f: u8, d: u8) -> bool {
+    let n = (f & 8) != 0;
+    let z = (f & 4) != 0;
+    let c = (f & 2) != 0;
+    let v = (f & 1) != 0;
+    if d >= 14 { return true; }
+    let holds = if d < 2 { z }
+        else if d < 4 { c }
+        else if d < 6 { n }
+        else if d < 8 { v }
+        else if d < 10 { c && !z }
+        else if d < 12 { n == v }
+        else { n == v && !z };
+    holds != ((d & 1) != 0)
+}
+
+fn observations(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let count = unsigned(&raw,0)?;
+    if count > 1022 { return None; }
+    let mut skipped = 0usize;
+    let mut out = writer();
+    for f in 0usize..16 {
+        for d in 0usize..16 {
+            let ok = passed(f as u8,d as u8);
+            let flag = if ok { 1u8 } else { 0u8 };
+            let header = [d as u8,flag,flag];
+            put(&mut out,&header);
+            if !ok {
+                if skipped >= 112 { return None; }
+                skipped += 1;
+                let row = [f as u8,d as u8];
+                for i in 0usize..count as usize { put(&mut out,&row); }
+            }
+        }
+    }
+    if skipped != 112 { return None; }
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"harness") {
+        let model = read_argument(2,536870912)?;
+        return harness(&model);
+    }
+    let raw = read_argument(2,67108864)?;
+    if equal(&mode,b"support") { return support(&raw); }
+    if equal(&mode,b"observations") { return observations(&raw); }
+    if equal(&mode,b"uses") { return usage(&raw); }
+    if equal(&mode,b"domain") {
+        let shape = read_argument(3,65536)?;
+        return domain(&raw,&shape);
+    }
+    if equal(&mode,b"outer") {
+        let shape = read_argument(3,65536)?;
+        return entries(&raw,&shape);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid decoder condition\n"); 1 },
+    }
+}
