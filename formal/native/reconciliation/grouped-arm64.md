@@ -99,7 +99,11 @@ the linker records build-specific metadata.
 
 The [Sail execution check](#sail-execution) is separate. Use a local
 Clang, zlib and 64-bit GMP. The command below uses the Homebrew GMP
-prefix. Use the same Python, shell variables and evidence as above.
+prefix. Use the same shell variables and evidence as above. Set
+`MAKOTO_DRIVER` to the self-hosted package driver. Set `KAMOTSU` to a
+Kamotsu from this checkout for the packages that the driver cannot read yet.
+Set `sdk` to the Unicorn SDK that holds `include/unicorn` and
+`lib/libunicorn.a`.
 The [native source reader](sail_snapshot/src/main.mkt) checks the
 compressed snapshot, decompressed C and each
 runtime source and header against pinned SHA-256 digests before
@@ -112,12 +116,14 @@ git clone --filter=blob:none --no-checkout --depth=1 --branch 0.17.1 \
 git -C "$work/runtime" checkout 8217b279ef55b3c32e792b9683a75f2ce0cfad29 -- 'lib/*.c' 'lib/*.h'
 curl -fL "https://raw.githubusercontent.com/rems-project/sail-arm/$commit/arm-v9.4-a/snapshots/c/armv9.c.gz" \
   -o "$work/armv9.c.gz"
-"$py" -OB "$d/vector_sail.py" --snapshot "$work/armv9.c.gz" \
+sh "$d/vector_sail.sh" --snapshot "$work/armv9.c.gz" \
   --runtime "$work/runtime/lib" --gmp "$(brew --prefix gmp)" \
-  --evidence "$e" --extended-steps --retail > "$work/sail-retail.json"
+  --evidence "$e" --extended-steps --retail --unicorn-sdk "$sdk" > "$work/sail-retail.json"
 sh "$d/sail_results/test.sh"
 sh "$d/retail_link/test.sh"
-"$py" -OB "$d/vector_sail.py" --controls
+sh "$d/sail_trials/test.sh"
+sh "$d/sail_host/test.sh"
+sh "$d/vector_sail.sh" --controls --unicorn-sdk "$sdk"
 ```
 
 The mixed and Unicorn-only executions use the Unicorn C headers and static archive
@@ -376,7 +382,7 @@ tail, and two refusals returned accepted prefixes of 257 and 294.
 The comparison includes each ledger byte, the return pair, preserved
 registers, input columns, descriptors and stack guards.
 
-Two [relocated executions](vector_sail.py) begin at the chain thunk
+Two [relocated executions](sail_host/src/refusal.mkt) begin at the chain thunk
 with invalid first kind and zero amounts. The relocation places the
 counter in the writable region. Starting at zero took 6,116 instructions
 and stopped at the synthetic resolver address with counter one. Starting

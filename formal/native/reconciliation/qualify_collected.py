@@ -504,7 +504,8 @@ def grouped_observations(action, evidence, dest, sail=None, proofs=None):
                     selector=vector_scalar.audit_selector, caller=vector_caller.audit)
     def fields():
         env = dict(os.environ, PYTHON=sys.executable, MACHO_IMAGE=str(core_binding.checker_path("image")))
-        for package in ("path_controls", "vector_trials", "vector_operands", "timed_closure", "sail_masks"):
+        for package in ("path_controls", "vector_trials", "vector_operands", "timed_closure", "sail_masks",
+                        "sail_trials"):
             env[package.upper()] = str(core_binding.checker_path("reconciliation/" + package))
         return json.loads(subprocess.check_output(
             ["sh", HERE/"vector_fields.sh", "--image", image, "--kind", kind,

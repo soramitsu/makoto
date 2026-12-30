@@ -274,46 +274,6 @@ SPELLINGS = {
 }
 
 
-def operand_observations(request):
-    """Expose Capstone detail and the interpreter's implicit LD1R increment."""
-    arrangements = {getattr(a, f"ARM64_VAS_{count}{unit}"): (count, bits)
-                    for unit, bits, sizes in (("B", 8, (1, 8, 16)), ("H", 16, (4, 8)),
-                                              ("S", 32, (2, 4)), ("D", 64, (1, 2)))
-                    for count in sizes}
-
-    def observe(effect):
-        ins = effect.ins
-
-        def name(reg):
-            key = ins.reg_name(reg)
-            return {"lr": "x30", "fp": "x29"}.get(key, key)
-
-        args = []
-        for op in ins.operands:
-            size, bits = arrangements[op.vas] if op.vas else (0, 0)
-            if op.type == a.ARM64_OP_REG:
-                value = name(op.reg)
-            elif op.type == a.ARM64_OP_IMM:
-                value = op.imm
-            elif op.type == a.ARM64_OP_MEM:
-                m = op.mem
-                value = [name(m.base), name(m.index) if m.index else None, m.disp]
-            else:
-                raise ValueError("unknown Capstone operand")
-            args.append([value, op.ext, op.shift.type, op.shift.value, size, bits, op.vector_index])
-        increment = None
-        if ins.mnemonic == "ld1r":
-            base = name(ins.operands[1].mem.base)
-            increment = z.simplify(effect.changes[base] - effect.inputs[base]).as_long()
-        return [ins.address, int.from_bytes(ins.bytes, "little"), ins.mnemonic, args,
-                ins.update_flags, ins.cc, ins.writeback, ins.post_index, increment]
-
-    effects = decode({i: (pc, bytes.fromhex(raw)) for i, (pc, raw) in enumerate(request["regions"])})
-    return dict(scope="vector", words=request["words"], spellings=SPELLINGS,
-                lsl=a.ARM64_SFT_LSL,
-                observations=[observe(effect) for ops in effects.values() for effect in ops])
-
-
 EVIDENCE = "reconciliation/vector_evidence"
 
 
@@ -457,9 +417,6 @@ def exercise():
 
 if __name__ == "__main__":
     import sys
-    if sys.argv[1:] == ["--operand-observations"]:
-        print(json.dumps(operand_observations(json.load(sys.stdin)), separators=(",", ":")))
-        raise SystemExit
     if sys.argv[1:] == ["--controls"]:
         print(exercise())
         raise SystemExit

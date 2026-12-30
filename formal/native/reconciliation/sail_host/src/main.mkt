@@ -1,0 +1,149 @@
+mod packet;
+mod refusal;
+mod controls;
+
+use std::binary_io::read_exact;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::fs::write_new;
+use std::json::field;
+use std::json_edit::remove_member;
+use std::json_edit::disjoint_union;
+use std::json_order::sorted_ascii;
+use std::json_text::compact;
+use std::json_text::indented;
+use std::json_value::encoded;
+
+const LARGEST: u64 = 4194304;
+
+fn say(text: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+    None
+}
+
+// The length line of a frame, without its line feed.
+fn line() -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    for i in 0usize..16 {
+        let next = read_exact(1)?;
+        if next.len() != 1 { return None; }
+        if next[0] == 10 { return finish(out); }
+        put(&mut out,&next);
+    }
+    None
+}
+
+fn single(out: &mut Writer) -> Option<()> uses alloc,io {
+    let next = read_exact(1)?;
+    put(&mut out,&next);
+    Some(())
+}
+
+// The report follows the zero frame up to the end of the input.
+fn rest() -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    for i in 0usize..16777217 {
+        let next = single(&mut out);
+        let more = match next { Some(_) => true, None => false, };
+        if !more { return finish(out); }
+    }
+    None
+}
+
+// Pass the requests of a checker to the emulator. The checker itself reads
+// the replies. Eight zero bytes then end the emulator.
+fn relay() -> Option<()> uses alloc,env,fs,io {
+    let path = path_argument(2)?;
+    for i in 0usize..1048576 {
+        let text = match line() { Some(text) => text, None => { return say(b"incomplete Sail replay"); }, };
+        let size = match canonical_u64(&text) { Some(n) => n, None => { return say(b"invalid Sail message size"); }, };
+        if size > LARGEST { return say(b"invalid Sail message size"); }
+        if size == 0 {
+            let report = rest()?;
+            if report.len() == 0 { return say(b"failed Sail replay"); }
+            let end = [0u8;8];
+            print_bytes(&end);
+            return match write_new(&path,&report) { Ok(_) => Some(()), Err(_) => say(b"cannot write the Sail report"), };
+        }
+        let request = match read_exact(size as usize) { Some(data) => data, None => { return say(b"short Sail message"); }, };
+        let last = match read_exact(1) { Some(data) => data, None => { return say(b"short Sail message"); }, };
+        if !equal(&last,b"\n") { return say(b"short Sail message"); }
+        print_bytes(&request);
+    }
+    None
+}
+
+// The counts and the other members with sorted keys, two spaces to a level.
+fn report() -> Option<()> uses alloc,env,fs,io {
+    let raw = read_argument(2,16777216)?;
+    let doc = compact(&raw)?;
+    let counts = encoded(&doc,field(&doc,0,b"counts"))?;
+    let others = remove_member(&doc,0,b"counts")?;
+    let joined = disjoint_union(&counts,&others)?;
+    let sorted = sorted_ascii(&joined)?;
+    let text = indented(&sorted,2)?;
+    print_bytes(&text);
+    print_bytes(b"\n");
+    Some(())
+}
+
+fn counted() -> Option<u64> uses alloc,env {
+    let text = path_argument(3)?;
+    canonical_u64(&text)
+}
+
+// The live transport and stop controls of vector_sail.sh.
+fn control(mode: &[u8]) -> Option<()> uses alloc,env,fs,io {
+    let raw = read_argument(2,65536)?;
+    let doc = compact(&raw)?;
+    let mut out = writer();
+    if equal(&mode,b"observe") {
+        let row = controls::observe(&doc)?;
+        put(&mut out,&row);
+    } else if equal(&mode,b"frames") {
+        let row = controls::frames(&doc)?;
+        put(&mut out,&row);
+    } else {
+        let replies = read_argument(3,65536)?;
+        let row = if equal(&mode,b"values") { controls::values(&doc,&replies)? } else { controls::reached(&doc,&replies)? };
+        put(&mut out,&row);
+    }
+    let text = finish(out)?;
+    print_bytes(&text);
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"relay") { return relay(); }
+    if equal(&mode,b"report") { return report(); }
+    if equal(&mode,b"observe") || equal(&mode,b"frames") || equal(&mode,b"values") || equal(&mode,b"reached") {
+        return control(&mode);
+    }
+    let check = equal(&mode,b"check");
+    if !check && !equal(&mode,b"request") { return None; }
+    let image = read_argument(2,1048576)?;
+    let count = counted()?;
+    if check {
+        let reply = read_argument(4,4194304)?;
+        let row = refusal::judge(&image,count,&reply)?;
+        print_bytes(&row);
+        return Some(());
+    }
+    let request = refusal::request(&image,count)?;
+    print_bytes(&request);
+    let end = [0u8;8];
+    print_bytes(&end);
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => 1, }
+}

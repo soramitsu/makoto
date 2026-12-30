@@ -4,7 +4,8 @@
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
+finished=
+trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 build() {
     sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/../$1" "$dir/$1" >&2 || return 1
@@ -24,6 +25,7 @@ reject() {
 }
 if [ -n "${INSTRS64:-}" ]; then
     masks=${SAIL_MASKS:-$(build sail_masks)}
+    effects=${SAIL_TRIALS:-$(build sail_trials)}
 fi
 cd "$dir"
 for kind in chain slices; do
@@ -82,10 +84,11 @@ echo 'Compared 1,949 instructions per layout, 68 Sail forms and 20 changed-word 
 if [ -n "${INSTRS64:-}" ]; then
     "$bin" snapshot "$INSTRS64" >source
     for kind in chain slices; do
-        "${PYTHON:-python3.12}" -OB "$here/../vector_isa.py" --operand-observations <"$kind.plan" >live
+        "$effects" operands "$kind.plan" >live
         cmp "$kind.observations" live
         "$masks" decode source live >selected
         cmp "$kind.sail" selected
     done
-    echo 'Reproduced both observations with live Capstone, Z3 and the pinned Arm decoder.'
+    echo 'Reproduced both observations with the Makoto decoder and the pinned Arm decoder.'
 fi
+finished=yes

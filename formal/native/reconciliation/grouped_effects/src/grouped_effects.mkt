@@ -1,0 +1,441 @@
+use instruction_effects::set;
+use instruction_effects::change;
+use instruction_effects::key_name;
+use instruction_effects::key_width;
+use instruction_effects::register_key;
+use solver_terms::literal;
+use solver_terms::variable;
+use solver_terms::unary;
+use solver_terms::pair;
+use solver_terms::choose;
+use solver_terms::extract;
+use solver_terms::apply;
+use solver_terms::resize;
+use solver_terms::width;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::starts_with;
+
+const FLAGS: usize = 64;
+const PC: usize = 65;
+const ZERO: usize = 66;
+// Lane count and element bits as count * 128 + bits.
+const B8: usize = 1032;
+const B16: usize = 2056;
+const S4: usize = 544;
+const D2: usize = 320;
+// The code of LS plus one.
+const LS: usize = 10;
+
+fn is(ins: &Instruction, name: &[u8]) -> bool { equal(&ins.mnemonic,&name) }
+
+fn copied(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let ok = append(&mut out,&text);
+    if !ok { return None; }
+    Some(out)
+}
+
+fn vectors(address: u64, word: u32, zero: bool) -> Option<Instruction> uses alloc {
+    let to = 128+((word & 31) as usize);
+    let from = 128+(((word >> 5) & 31) as usize);
+    let mut text: Vec<u8> = vec_new();
+    let mut ok = false;
+    if zero { ok = append(&mut text,b"cmeq"); } else { ok = append(&mut text,b"mvn"); }
+    if !ok { return None; }
+    let lanes = if zero { D2 } else { B16 };
+    let count = if zero { 3usize } else { 2usize };
+    let last = if zero { 2usize } else { 0usize };
+    Some(Instruction { address:address, word:word, mnemonic:text, condition:0, update_flags:false, writeback:false,
+        post_index:false, count:count, kind:[1,1,last,0], reg:[to,from,0,0], value:[0,0,0,0], shift:[0,0,0,0],
+        amount:[0,0,0,0], extend:[0,0,0,0], lanes:[lanes,lanes,0,0], element:[0,0,0,0], index:0 })
+}
+
+pub fn decode(address: u64, word: u32) -> Option<Instruction> {
+    let shape = word & 0xfffffc00;
+    let zero = shape == 0x4ee09800;
+    if !zero && shape != 0x6e205800 { return instruction_operands::decode(address,word); }
+    let ins = vectors(address,word,zero)?;
+    if ins.address != address || ins.word != word || ins.count > 4 { return None; }
+    Some(ins)
+}
+
+fn refuse(e: &mut Effect, text: &[u8]) -> Option<usize> uses alloc {
+    if e.problem.len() == 0 {
+        let ok = append(&mut e.problem,&text);
+        if !ok { return None; }
+    }
+    None
+}
+
+// No changes besides the next address. A branch to it gives this effect.
+fn advance(t: &mut Terms, ins: &Instruction) -> Option<Effect> uses alloc {
+    let name = copied(b"b")?;
+    let next = Instruction { address:ins.address, word:ins.word, mnemonic:name, condition:0, update_flags:false,
+        writeback:false, post_index:false, count:1, kind:[2,0,0,0], reg:[0,0,0,0], value:[ins.address +% 4,0,0,0],
+        shift:[0,0,0,0], amount:[0,0,0,0], extend:[0,0,0,0], lanes:[0,0,0,0], element:[0,0,0,0], index:0 };
+    instruction_effects::effects(&mut t,&next,false)
+}
+
+pub fn entry(t: &mut Terms, key: usize) -> Option<usize> {
+    if key >= ZERO { return None; }
+    let name = key_name(key)?;
+    let mut text = copied(b"pre_")?;
+    let ok = append(&mut text,&name);
+    if !ok { return None; }
+    variable(&mut t,&text,key_width(key))
+}
+
+fn get(t: &mut Terms, e: &mut Effect, key: usize) -> Option<usize> uses alloc {
+    let a = entry(&mut t,key)?;
+    let mut known = false;
+    for i in 0usize..e.inputs.len() { if e.inputs[i] == key { known = true; } }
+    if !known {
+        let room = vec_try_reserve(&mut e.inputs,1);
+        if !room { return None; }
+        vec_push(&mut e.inputs,key);
+    }
+    Some(a)
+}
+
+fn small(t: &mut Terms, value: u64, bits: usize) -> Option<usize> uses alloc { literal(&mut t,value,bits) }
+
+fn with(t: &mut Terms, name: &[u8], a: usize, value: u64) -> Option<usize> uses alloc {
+    let w = width(&t,a)?;
+    let b = small(&mut t,value,w)?;
+    pair(&mut t,&name,a,b)
+}
+
+fn place(e: &mut Effect, reg: usize) -> Option<[usize;2]> uses alloc {
+    match register_key(reg) {
+        Some(p) => Some(p),
+        None => { let bad = refuse(&mut e,b"unsupported register"); None },
+    }
+}
+
+fn read(t: &mut Terms, e: &mut Effect, reg: usize) -> Option<usize> uses alloc {
+    let at = place(&mut e,reg)?;
+    if at[0] == ZERO { return small(&mut t,0,at[1]); }
+    let a = get(&mut t,&mut e,at[0])?;
+    resize(&mut t,a,at[1])
+}
+
+fn store(t: &mut Terms, e: &mut Effect, reg: usize, value: usize) -> Option<usize> uses alloc {
+    let at = place(&mut e,reg)?;
+    let taken = match change(&e,at[0]) { Some(_) => true, None => false, };
+    if at[0] == ZERO || taken { return refuse(&mut e,b"invalid or aliased destination"); }
+    let narrow = resize(&mut t,value,at[1])?;
+    let full = resize(&mut t,narrow,key_width(at[0]))?;
+    set(&mut e,at[0],full)?;
+    Some(full)
+}
+
+fn operand(t: &mut Terms, e: &mut Effect, ins: &Instruction, k: usize, bits: usize) -> Option<usize> uses alloc {
+    if k >= 4 || k >= ins.count { return refuse(&mut e,b"unexpected input operand"); }
+    if (ins.kind[k] != 1 && ins.kind[k] != 2) || ins.extend[k] != 0 { return refuse(&mut e,b"unexpected input operand"); }
+    if ins.shift[k] > 1 { return refuse(&mut e,b"unsupported operand shift"); }
+    let mut a = 0usize;
+    if ins.kind[k] == 1 { a = read(&mut t,&mut e,ins.reg[k])?; }
+    else { a = small(&mut t,ins.value[k],bits)?; }
+    if ins.amount[k] == 0 { return Some(a); }
+    with(&mut t,b"bvshl",a,ins.amount[k] as u64)
+}
+
+fn bit(t: &mut Terms, a: usize, i: usize) -> Option<usize> uses alloc {
+    let one = extract(&mut t,i,i,a)?;
+    with(&mut t,b"=",one,1)
+}
+
+fn indicator(t: &mut Terms, truth: usize, yes: u64, no: u64, bits: usize) -> Option<usize> uses alloc {
+    let a = small(&mut t,yes,bits)?;
+    let b = small(&mut t,no,bits)?;
+    choose(&mut t,truth,a,b)
+}
+
+fn lane(t: &mut Terms, a: usize, k: usize, size: usize) -> Option<usize> uses alloc {
+    if k > 64 || size == 0 || size > 128 { return None; }
+    extract(&mut t,((k +% 1) *% size) -% 1,k *% size,a)
+}
+
+// Lower or the same, for the branch and the four selections.
+fn lower(t: &mut Terms, e: &mut Effect) -> Option<usize> uses alloc {
+    let flags = get(&mut t,&mut e,FLAGS)?;
+    let zero = bit(&mut t,flags,2)?;
+    let carry = bit(&mut t,flags,1)?;
+    let borrow = unary(&mut t,b"not",carry)?;
+    pair(&mut t,b"or",zero,borrow)
+}
+
+fn conditional(t: &mut Terms, e: &mut Effect, ins: &Instruction) -> Option<usize> uses alloc {
+    if starts_with(&ins.mnemonic,b"b.") {
+        e.conditional = true;
+        let guard = lower(&mut t,&mut e)?;
+        let next = change(&e,PC)?;
+        if ins.kind[0] != 2 { return refuse(&mut e,b"unexpected input operand"); }
+        let to = small(&mut t,ins.value[0],64)?;
+        let pc = choose(&mut t,guard,to,next)?;
+        set(&mut e,PC,pc)?;
+        return Some(pc);
+    }
+    let one = is(&ins,b"cinc");
+    if one || is(&ins,b"cset") {
+        let mut a = 0usize;
+        if one { a = operand(&mut t,&mut e,&ins,1,64)?; } else { a = small(&mut t,0,32)?; }
+        let guard = lower(&mut t,&mut e)?;
+        let next = with(&mut t,b"bvadd",a,1)?;
+        let value = choose(&mut t,guard,next,a)?;
+        return store(&mut t,&mut e,ins.reg[0],value);
+    }
+    let plus = is(&ins,b"csinc");
+    if !plus && !is(&ins,b"csel") { return refuse(&mut e,b"unsupported condition"); }
+    let guard = lower(&mut t,&mut e)?;
+    let a = operand(&mut t,&mut e,&ins,1,64)?;
+    let b = operand(&mut t,&mut e,&ins,2,64)?;
+    let other = with(&mut t,b"bvadd",b,if plus { 1 } else { 0 })?;
+    let value = choose(&mut t,guard,a,other)?;
+    store(&mut t,&mut e,ins.reg[0],value)
+}
+
+fn untested(t: &mut Terms, e: &mut Effect, ins: &Instruction) -> Option<usize> uses alloc {
+    e.conditional = true;
+    let a = operand(&mut t,&mut e,&ins,0,64)?;
+    if ins.count != 3 || ins.kind[1] != 2 || ins.kind[2] != 2 || ins.value[1] > 63 {
+        return refuse(&mut e,b"unexpected input operand");
+    }
+    let guard = bit(&mut t,a,ins.value[1] as usize)?;
+    let next = change(&e,PC)?;
+    let to = small(&mut t,ins.value[2],64)?;
+    let pc = choose(&mut t,guard,next,to)?;
+    set(&mut e,PC,pc)?;
+    Some(pc)
+}
+
+fn extended(t: &mut Terms, name: &[u8], a: usize, bits: usize) -> Option<usize> uses alloc {
+    let args = [a];
+    apply(&mut t,&name,&args,bits,0)
+}
+
+// SBCS without a result subtracts one more if the carry was clear.
+fn borrowed(t: &mut Terms, e: &mut Effect, ins: &Instruction) -> Option<usize> uses alloc {
+    if ins.count != 3 || ins.reg[0] != 31 { return refuse(&mut e,b"unexpected SBCS destination"); }
+    let x = operand(&mut t,&mut e,&ins,1,64)?;
+    let y = operand(&mut t,&mut e,&ins,2,64)?;
+    let flags = get(&mut t,&mut e,FLAGS)?;
+    let carry = bit(&mut t,flags,1)?;
+    let less = indicator(&mut t,carry,0,1,64)?;
+    let part = pair(&mut t,b"bvsub",x,y)?;
+    let total = pair(&mut t,b"bvsub",part,less)?;
+    let wx = extended(&mut t,b"sign_extend",x,1)?;
+    let wy = extended(&mut t,b"sign_extend",y,1)?;
+    let wless = extended(&mut t,b"zero_extend",less,1)?;
+    let wide = pair(&mut t,b"bvsub",wx,wy)?;
+    let signed = pair(&mut t,b"bvsub",wide,wless)?;
+    let above = pair(&mut t,b"bvugt",x,y)?;
+    // A comparison puts a lone literal first, as z3py does.
+    let turned = solver_terms::is(&t,y,b"literal") && !solver_terms::is(&t,x,b"literal");
+    let same = pair(&mut t,b"=",if turned { y } else { x },if turned { x } else { y })?;
+    let kept = pair(&mut t,b"and",carry,same)?;
+    let after = pair(&mut t,b"or",above,kept)?;
+    let exact = extended(&mut t,b"sign_extend",total,1)?;
+    let overflow = pair(&mut t,b"distinct",signed,exact)?;
+    let n = extract(&mut t,63,63,total)?;
+    let none = with(&mut t,b"=",total,0)?;
+    let z = indicator(&mut t,none,1,0,1)?;
+    let c = indicator(&mut t,after,1,0,1)?;
+    let v = indicator(&mut t,overflow,1,0,1)?;
+    let nz = pair(&mut t,b"concat",n,z)?;
+    let nzc = pair(&mut t,b"concat",nz,c)?;
+    let all = pair(&mut t,b"concat",nzc,v)?;
+    set(&mut e,FLAGS,all)?;
+    Some(all)
+}
+
+fn scalar(t: &mut Terms, e: &mut Effect, ins: &Instruction) -> Option<usize> uses alloc {
+    let x = operand(&mut t,&mut e,&ins,1,64)?;
+    let y = operand(&mut t,&mut e,&ins,2,64)?;
+    if is(&ins,b"msub") {
+        let from = operand(&mut t,&mut e,&ins,3,64)?;
+        let product = pair(&mut t,b"bvmul",x,y)?;
+        return pair(&mut t,b"bvsub",from,product);
+    }
+    if is(&ins,b"udiv") {
+        // The terms have no division. The quotient of the two registers is
+        // a constant of its own, so equal effects agree for every quotient.
+        if e.inputs.len() == 0 || ins.reg[1] > 30 || ins.reg[2] > 30 { return refuse(&mut e,b"unsupported division"); }
+        let none = with(&mut t,b"=",y,0)?;
+        let zero = small(&mut t,0,64)?;
+        let quotient = variable(&mut t,b"quotient",64)?;
+        return choose(&mut t,none,zero,quotient);
+    }
+    pair(&mut t,b"bvor",x,y)
+}
+
+// The greatest byte, or the sum of the bytes in 16 bits.
+fn reduced(t: &mut Terms, e: &mut Effect, ins: &Instruction) -> Option<usize> uses alloc {
+    if ins.count != 2 || (ins.lanes[1] != B8 && ins.lanes[1] != B16) || ins.reg[0]%64 > 31 {
+        return refuse(&mut e,b"unexpected vector operation");
+    }
+    let x = operand(&mut t,&mut e,&ins,1,64)?;
+    let sum = is(&ins,b"uaddlv");
+    let mut value = 0usize;
+    if sum { value = small(&mut t,0,16)?; }
+    let count = if ins.lanes[1] == B8 { 8usize } else { 16usize };
+    for i in 0usize..count {
+        let item = lane(&mut t,x,i,8)?;
+        if sum {
+            let wide = extended(&mut t,b"zero_extend",item,8)?;
+            value = pair(&mut t,b"bvadd",value,wide)?;
+        } else if i == 0 { value = item; }
+        else {
+            let above = pair(&mut t,b"bvugt",item,value)?;
+            value = choose(&mut t,above,item,value)?;
+        }
+    }
+    let full = resize(&mut t,value,128)?;
+    set(&mut e,32+ins.reg[0]%64,full)?;
+    Some(full)
+}
+
+fn halved(t: &mut Terms, e: &mut Effect, ins: &Instruction, k: usize) -> Option<usize> uses alloc {
+    let full = operand(&mut t,&mut e,&ins,k,64)?;
+    resize(&mut t,full,64)
+}
+
+fn eight(t: &mut Terms, e: &mut Effect, ins: &Instruction) -> Option<usize> uses alloc {
+    if is(&ins,b"movi") {
+        if ins.count != 2 || ins.kind[1] != 2 { return refuse(&mut e,b"unexpected input operand"); }
+        let one = small(&mut t,ins.value[1],8)?;
+        let args = [one];
+        return apply(&mut t,b"repeat",&args,8,0);
+    }
+    let x = halved(&mut t,&mut e,&ins,1)?;
+    if is(&ins,b"mov") { return Some(x); }
+    let y = halved(&mut t,&mut e,&ins,2)?;
+    if is(&ins,b"bsl") {
+        let prior = read(&mut t,&mut e,ins.reg[0])?;
+        let mask = resize(&mut t,prior,64)?;
+        let chosen = pair(&mut t,b"bvand",mask,x)?;
+        let clear = unary(&mut t,b"bvnot",mask)?;
+        let rest = pair(&mut t,b"bvand",clear,y)?;
+        return pair(&mut t,b"bvor",chosen,rest);
+    }
+    if is(&ins,b"and") { return pair(&mut t,b"bvand",x,y); }
+    if is(&ins,b"orr") { return pair(&mut t,b"bvor",x,y); }
+    if is(&ins,b"eor") { return pair(&mut t,b"bvxor",x,y); }
+    let sum = is(&ins,b"add");
+    if !sum && !is(&ins,b"cmeq") { return refuse(&mut e,b"unexpected vector operation"); }
+    let mut joined = 0usize;
+    for step in 0usize..8 {
+        let a = lane(&mut t,x,7-step,8)?;
+        let b = lane(&mut t,y,7-step,8)?;
+        let mut part = 0usize;
+        if sum { part = pair(&mut t,b"bvadd",a,b)?; }
+        else {
+            let same = pair(&mut t,b"=",a,b)?;
+            part = indicator(&mut t,same,255,0,8)?;
+        }
+        if step == 0 { joined = part; } else { joined = pair(&mut t,b"concat",joined,part)?; }
+    }
+    Some(joined)
+}
+
+fn bitwise(t: &mut Terms, e: &mut Effect, ins: &Instruction) -> Option<usize> uses alloc {
+    let x = operand(&mut t,&mut e,&ins,1,64)?;
+    let y = operand(&mut t,&mut e,&ins,2,64)?;
+    if is(&ins,b"orr") { return pair(&mut t,b"bvor",x,y); }
+    if is(&ins,b"eor") { return pair(&mut t,b"bvxor",x,y); }
+    let clear = unary(&mut t,b"bvnot",y)?;
+    pair(&mut t,b"bvand",x,clear)
+}
+
+fn double(ins: &Instruction) -> bool {
+    is(&ins,b"cmtst") || is(&ins,b"cmhi") || is(&ins,b"cmeq") || is(&ins,b"sub") || is(&ins,b"uaddw") || is(&ins,b"uaddw2")
+}
+
+fn pairs(t: &mut Terms, e: &mut Effect, ins: &Instruction) -> Option<usize> uses alloc {
+    let x = operand(&mut t,&mut e,&ins,1,64)?;
+    let y = operand(&mut t,&mut e,&ins,2,128)?;
+    let upper = is(&ins,b"uaddw2");
+    let mut joined = 0usize;
+    for step in 0usize..2 {
+        let i = 1-step;
+        let left = lane(&mut t,x,i,64)?;
+        let mut part = 0usize;
+        if upper || is(&ins,b"uaddw") {
+            let narrow = lane(&mut t,y,if upper { i+2 } else { i },32)?;
+            let wide = extended(&mut t,b"zero_extend",narrow,32)?;
+            part = pair(&mut t,b"bvadd",left,wide)?;
+        } else {
+            let right = lane(&mut t,y,i,64)?;
+            if is(&ins,b"sub") { part = pair(&mut t,b"bvsub",left,right)?; }
+            else {
+                let mut truth = 0usize;
+                if is(&ins,b"cmeq") { truth = pair(&mut t,b"=",left,right)?; }
+                else if is(&ins,b"cmhi") { truth = pair(&mut t,b"bvugt",left,right)?; }
+                else {
+                    let both = pair(&mut t,b"bvand",left,right)?;
+                    truth = with(&mut t,b"distinct",both,0)?;
+                }
+                part = indicator(&mut t,truth,u64::MAX,0,64)?;
+            }
+        }
+        if step == 0 { joined = part; } else { joined = pair(&mut t,b"concat",joined,part)?; }
+    }
+    Some(joined)
+}
+
+// Which rule here applies: 0 for none.
+fn rule(ins: &Instruction) -> usize {
+    if ins.count == 0 || ins.count > 4 { return 0; }
+    if ins.condition == LS { return 1; }
+    if is(&ins,b"tbz") { return 2; }
+    if is(&ins,b"sbcs") { return 3; }
+    let orr = is(&ins,b"orr");
+    if ins.lanes[0] == 0 && (orr || is(&ins,b"msub") || is(&ins,b"udiv")) { return 4; }
+    if is(&ins,b"umaxv") || is(&ins,b"uaddlv") { return 5; }
+    if is(&ins,b"fmov") && ins.count == 2 && ins.kind[1] == 1 && ins.reg[1]/64 == 5 { return 6; }
+    if (is(&ins,b"mov") || is(&ins,b"umov")) && ins.element[1] > 0 { return 7; }
+    if ins.lanes[0] == B8 && ins.kind[0] == 1 && ins.kind[ins.count-1] != 3 { return 8; }
+    if orr || is(&ins,b"eor") || is(&ins,b"bic") { return 9; }
+    if ins.lanes[0] == D2 && double(&ins) { return 10; }
+    0
+}
+
+fn lifted(t: &mut Terms, e: &mut Effect, ins: &Instruction, k: usize) -> Option<usize> uses alloc {
+    if k == 1 { return conditional(&mut t,&mut e,&ins); }
+    if k == 2 { return untested(&mut t,&mut e,&ins); }
+    if k == 3 { return borrowed(&mut t,&mut e,&ins); }
+    if k == 5 { return reduced(&mut t,&mut e,&ins); }
+    if ins.kind[0] != 1 { return refuse(&mut e,b"unexpected vector operation"); }
+    let mut value = 0usize;
+    if k == 4 { value = scalar(&mut t,&mut e,&ins)?; }
+    else if k == 6 {
+        let full = get(&mut t,&mut e,32+ins.reg[1]%64)?;
+        value = resize(&mut t,full,32)?;
+    } else if k == 7 {
+        let word = is(&ins,b"umov");
+        if ins.lanes[1] != (if word { 8usize } else { 0usize }) || ins.element[1] > 16 {
+            return refuse(&mut e,b"unexpected vector operation");
+        }
+        let full = operand(&mut t,&mut e,&ins,1,64)?;
+        value = lane(&mut t,full,ins.element[1] -% 1,if word { 8 } else { 64 })?;
+    } else if k == 8 { value = eight(&mut t,&mut e,&ins)?; }
+    else if k == 9 { value = bitwise(&mut t,&mut e,&ins)?; }
+    else { value = pairs(&mut t,&mut e,&ins)?; }
+    store(&mut t,&mut e,ins.reg[0],value)
+}
+
+pub fn effects(t: &mut Terms, ins: &Instruction) -> Option<Effect> {
+    if ins.count > 4 { return None; }
+    let k = rule(&ins);
+    if k == 0 { return instruction_effects::effects(&mut t,&ins,false); }
+    let mut e = advance(&mut t,&ins)?;
+    let ended = lifted(&mut t,&mut e,&ins,k);
+    let done = match ended { Some(_) => true, None => false, };
+    if !done && e.problem.len() == 0 {
+        let ok = append(&mut e.problem,b"unsupported operand widths");
+        if !ok { return None; }
+    }
+    if e.address != ins.address || e.word != ins.word { return None; }
+    Some(e)
+}

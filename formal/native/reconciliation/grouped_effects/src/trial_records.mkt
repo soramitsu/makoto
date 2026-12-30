@@ -1,0 +1,151 @@
+use grouped_effects::entry;
+use instruction_effects::change;
+use solver_terms::evaluate;
+use solver_terms::named;
+use solver_terms::width;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::little_endian::load64;
+use std::little_endian::load_uint;
+
+const DATA: u64 = 0x230000000;
+const PAGE: usize = 4096;
+
+fn low(n: usize) -> u8 { (n & 255) as u8 }
+
+// Address registers have numbers 0 to 31, with sp last. 255 is none.
+fn addressed(key: usize) -> u8 { if key == 0 || key > 32 { 255 } else { low(key-1) } }
+
+pub fn describe(ins: &Instruction, e: &Effect) -> Option<Vec<u8>> {
+    if e.problem.len() > 0 || ins.mnemonic.len() == 0 || ins.mnemonic.len() > 255 || e.writes.len() > 255 { return None; }
+    let mut out = writer();
+    let address = [e.address];
+    words64_le(&mut out,&address);
+    let sole = e.inputs.len() == 1 && e.inputs[0] == 9;
+    let word = e.word;
+    let code = [(word & 255) as u8,((word >> 8) & 255) as u8,((word >> 16) & 255) as u8,((word >> 24) & 255) as u8];
+    put(&mut out,&code);
+    let branch = if e.conditional { 1u8 } else { 0u8 };
+    let base = addressed(e.base);
+    let index = addressed(e.index);
+    let single = if sole { 1u8 } else { 0u8 };
+    let accesses = low(e.writes.len());
+    let length = low(ins.mnemonic.len());
+    let head = [branch,base,index,single,accesses,length];
+    put(&mut out,&head);
+    put(&mut out,&ins.mnemonic);
+    let row = finish(out)?;
+    if row.len() <= 18 { return None; }
+    Some(row)
+}
+
+pub fn extent(e: &Effect) -> usize { if e.writes.len() > 0 { 784+PAGE } else { 784 } }
+
+fn grow(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+// The plan holds pc, x0 to x30, sp and the flags as words, then q0 to q31.
+fn before(plan: &[u8], at: usize, key: usize) -> Option<u128> {
+    if at > plan.len() || plan.len()-at < 784 { return None; }
+    if key < 32 { return Some(load64(&plan,at+8*(key+1)) as u128); }
+    if key < 64 { return load_uint(&plan,at+272+16*(key-32),16); }
+    if key == 64 { return Some((load64(&plan,at+264) & 15) as u128); }
+    None
+}
+
+// x0 to x30, q0 to q31, sp, the flags and pc.
+fn numbered(key: usize) -> Option<u8> {
+    if key < 31 { return Some(low(key)); }
+    if key == 31 { return Some(63); }
+    if key < 64 { return Some(low(key-1)); }
+    if key < 66 { return Some(low(key)); }
+    None
+}
+
+fn outside() -> Option<usize> uses io {
+    eprint_bytes(b"invalid data address or width\n");
+    None
+}
+
+pub fn concrete(t: &mut Terms, e: &Effect, plan: &[u8], at: usize) -> Option<Vec<u8>> {
+    if e.problem.len() > 0 || e.changes.len() == 0 || e.changes.len() > 255 { return None; }
+    if at > plan.len() || plan.len()-at < extent(&e) || plan.len() > 1099511627776 { return None; }
+    let mut names: Vec<usize> = vec_new();
+    let mut values: Vec<u128> = vec_new();
+    for i in 0usize..e.inputs.len() {
+        let key = e.inputs[i];
+        let a = entry(&mut t,key)?;
+        let value = before(&plan,at,key)?;
+        grow(&mut names,a)?;
+        let room = vec_try_reserve(&mut values,1);
+        if !room { return None; }
+        vec_push(&mut values,value);
+    }
+    let quotient = match named(&t,b"quotient") { Some(a) => a, None => usize::MAX, };
+    if quotient != usize::MAX {
+        if e.inputs.len() == 0 || e.inputs.len() > 2 { return None; }
+        let x = before(&plan,at,e.inputs[0])?;
+        let y = before(&plan,at,e.inputs[e.inputs.len()-1])?;
+        grow(&mut names,quotient)?;
+        let room = vec_try_reserve(&mut values,1);
+        if !room { return None; }
+        vec_push(&mut values,if y == 0 { 0 } else { x/y });
+    }
+    let mut out = writer();
+    for i in 0usize..e.writes.len() {
+        if i >= e.addresses.len() || i >= e.values.len() { return None; }
+        let place = evaluate(&mut t,e.addresses[i],&names,&values)?;
+        let bits = width(&t,e.values[i])?;
+        let size = bits/8;
+        let start = place[0] -% DATA;
+        if place[1] != 0 || size == 0 || size > 16 || bits%8 != 0 || start > 4096 {
+            let bad = outside()?;
+            return None;
+        }
+        let offset = start as usize;
+        if offset+size > PAGE { let bad = outside()?; return None; }
+        let mut value = [0u64;2];
+        if e.writes[i] == 1 {
+            let stored = evaluate(&mut t,e.values[i],&names,&values)?;
+            value[0] = stored[0];
+            value[1] = stored[1];
+        } else {
+            let loaded = load_uint(&plan,at+784+offset,size)?;
+            value[0] = (loaded % 18446744073709551616) as u64;
+            value[1] = (loaded / 18446744073709551616) as u64;
+            grow(&mut names,e.values[i])?;
+            let room = vec_try_reserve(&mut values,1);
+            if !room { return None; }
+            vec_push(&mut values,loaded);
+        }
+        let address = [place[0]];
+        words64_le(&mut out,&address);
+        if i >= e.writes.len() { return None; }
+        let wide = low(size);
+        let store = low(e.writes[i]);
+        let kind = [wide,store];
+        put(&mut out,&kind);
+        words64_le(&mut out,&value);
+    }
+    let changed = low(e.changes.len());
+    let count = [changed];
+    put(&mut out,&count);
+    for i in 0usize..e.changes.len() {
+        let key = e.changes[i];
+        let after = change(&e,key)?;
+        let id = numbered(key)?;
+        let one = [id];
+        put(&mut out,&one);
+        let value = evaluate(&mut t,after,&names,&values)?;
+        words64_le(&mut out,&value);
+    }
+    let row = finish(out)?;
+    if row.len() == 0 { return None; }
+    Some(row)
+}
