@@ -4,7 +4,7 @@ The contract is conditional on the host supplying valid resident RAM
 and exclusive writable objects. Use the unslid image in the private
 prefix and allow any aligned slide under the shared counter contract.
 All arithmetic here is over mathematical integers. The separate 65-bit
-lemmas in isa_safety establish agreement with the actual register widths.
+lemmas in isa_checks/src/spans.mkt establish agreement with the actual register widths.
 """
 from collections import Counter
 from itertools import combinations
@@ -239,4 +239,3 @@ def audit(safety, image):
     check(len(safety["batch"]["accesses"]) == 208 and len(safety["caller"]["accesses"]) == 146,
           "different access inventory")
     return dict(addresses(footprints(safety)), operands=transfer_inventory(safety, image))
-

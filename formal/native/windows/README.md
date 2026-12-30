@@ -50,6 +50,7 @@ cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example
 export KAMOTSU="$PWD/target/debug/kamotsu"
 python3 -m pip install --only-binary=:all: cryptography
 REFINEMENT_LEAN=required sh formal/native/windows/refinement/test.sh
+PE_LEAN=required sh formal/native/windows/pe_reader/test.sh
 python3 -B -m unittest discover -s formal/native/windows -p '*_tests.py'
 for arch in x86_64 aarch64; do
   python3 -B formal/native/windows/refine.py "$arch" --unsigned --mutations \

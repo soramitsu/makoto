@@ -303,7 +303,7 @@ def exercise(suite):
         reader = StepReader()
     else:
         from importlib import import_module
-        module = {"safety": "isa_safety", "architecture": "isa_layout",
+        module = {"safety": "isa_memory", "architecture": "isa_layout",
                   "external": "isa_sleigh", "relocated": "isa_relocated"}[suite]
         adapter = import_module("." + module, __package__) if __package__ else import_module(module)
         reader = adapter.Reader()
@@ -357,6 +357,46 @@ def controls(bodies, effects):
     return {"unicorn": failures, "symbolic_counterexamples": sorted(counterexamples)}
 
 
+def audit_access(path, mutations=False):
+    """Observe the decoded effects and the mutations selected by Makoto."""
+    from core_binding import run_checker
+    if __package__:
+        from . import isa_caller as caller, isa_memory as mem
+    else:
+        import isa_caller as caller
+        import isa_memory as mem
+
+    digest, bodies = image(path)
+    code = {name:mem.decode(data, REGIONS[name][0]) for name, data in bodies.items()}
+    batch = mem.Analysis(code["batch"]).run()
+    chain = caller.Caller(code["closure"], code["adapter"]).run()
+    spans = mem.span_results()
+    mem.checked_spans(spans)
+    answers = [digest, z.get_version_string(), spans, batch, chain]
+    package = "reconciliation/isa_checks"
+    if mutations:
+        inputs = [bodies[key] for key in ("batch", "adapter", "closure")]
+        edits = json.loads(run_checker(package, ["access-edits"], inputs))
+        faults = []
+        for name, pc, word, start in edits:
+            modified = dict(code)
+            modified[name] = code[name].copy()
+            address = REGIONS[name][0]+4*pc
+            modified[name][pc], = mem.decode(struct.pack("<I", word), address)
+            try:
+                if name == "batch":
+                    mem.Analysis(modified[name]).explore(start)
+                else:
+                    caller.Caller(modified["closure"], modified["adapter"]).run()
+            except ValueError as error:
+                faults.append(str(error))
+            else:
+                faults.append(None)
+        answers.append(faults)
+    raw = run_checker(package, ["access-report"], [bodies["batch"], json.dumps(answers).encode()])
+    return json.loads(raw)
+
+
 def audit(path, mutations):
     digest, bodies = image(path)
     effects = {k: decode(v, BASE + REGIONS[k][0]) for k, v in bodies.items()}
@@ -390,7 +430,10 @@ if __name__ == "__main__":
     mode.add_argument("--controls", choices=("all", *suites),
                       help="run standalone checks on synthetic inputs with a current Kamotsu")
     parser.add_argument("--mutations", action="store_true")
+    parser.add_argument("--safety", action="store_true", help="check batch access, ABI and address spans")
     options = parser.parse_args()
+    if options.safety and not options.image:
+        parser.error("--safety requires --image")
     if options.controls:
         if options.mutations:
             parser.error("--mutations requires --image")
@@ -399,4 +442,5 @@ if __name__ == "__main__":
         else:
             print(exercise(options.controls))
     else:
-        print(json.dumps(audit(options.image, options.mutations), indent=2))
+        observe = audit_access if options.safety else audit
+        print(json.dumps(observe(options.image, options.mutations), indent=2))

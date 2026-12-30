@@ -301,7 +301,7 @@ def qualify(evidence, tools, lean_bin, output, sail=None):
     steps = run(output, "steps", "isa_crosscheck.py", "--image", image, "--mutations")
     paths = run(output, "paths", "isa_crosscheck_paths.py", "--image", image,
                 "--cadical", lean_bin / "cadical", "--proof", output / "isa-paths")
-    safety = run(output, "safety", "isa_safety.py", "--image", image, "--mutations")
+    safety = run(output, "safety", "isa_crosscheck.py", "--safety", "--image", image, "--mutations")
     summary = checked_summary(primary, timings, steps, paths, safety, controls)
     if sail is not None:
         arch = run(output, "architecture", "isa_sleigh.py", "--image", image,

@@ -33,9 +33,10 @@ step or nesting limits reject the projection.
 
 ## Qualification
 
-The three pinned Sail files and the corresponding helper spans in an
-older reconstructed C model produced identical source pairs, predicate
-counts and Lean bytes under the old and new readers. Both accepted four
+Both readers produced identical source pairs, predicate counts and Lean
+bytes from the three pinned Sail files and a reconstructed C model.
+The tested C helper definitions also matched the pinned Arm snapshot
+byte for byte. Both readers accepted four
 benign edits and rejected 30 changed programs and three altered source
 pins. The six diagnostics used in the memory archive matched exactly.
 An isolated Lean 4.30 probe checked all 128 emitted rows with

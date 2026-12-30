@@ -29,9 +29,10 @@ trusted cache. Source equality does not establish object provenance.
 
 ## Qualification limits
 
-The comparison exercised the five actual Sail instruction bodies and
-their counterparts in an older reconstructed C model on a synthetic
-116-site schedule. Both observers produced the same 32,422 source bytes
+The comparison exercised the five Sail instruction bodies and their
+counterparts in a reconstructed C model on a synthetic 116-site schedule.
+All five C definitions also matched the pinned snapshot byte for byte.
+Both observers produced the same 32,422 source bytes
 and input metadata across 111 requests, 196 paths per side and 20 GCS
 queries. They agreed on 12 symbolic expressions, eight GCS examples, ten
 archive changes and all 27 active GCS rejections. Twelve invalid command

@@ -2961,8 +2961,7 @@ the historical links and timing evidence requires the original inputs.
 ```sh
 d=formal/native/windows
 SCHEDULER_LEAN=required sh "$d/scheduler_cases/test.sh"
-sh "$d/pe_reader/test.sh"
-python3 -B -m unittest discover -s "$d" -p compare_tests.py -k PETests
+PE_LEAN=required sh "$d/pe_reader/test.sh"
 ```
 
 Both Makoto tools verified and reproduced their locked executables and
@@ -22918,8 +22917,9 @@ regenerate and run the complete C model.
 Run `sh formal/native/reconciliation/memory_helpers/test.sh` for the
 [memory helper interpreter](../formal/native/reconciliation/memory_helpers/README.md).
 The portable fixture checks 128 UXTX rows, 288 alignment predicates and
-23 refusals. The live comparison used the three pinned Sail files and an
-older reconstructed C model. All six archived mutation diagnostics agreed.
+23 refusals. The live comparison used the three pinned Sail files and
+reconstructed C helper definitions, also matched byte for byte against the
+pinned snapshot. All six archived mutation diagnostics agreed.
 The standalone offset table passed Lean 4.30 and leanchecker. Replaying
 the full correspondence against the archived model remains open for this port.
 

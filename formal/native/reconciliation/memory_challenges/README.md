@@ -23,8 +23,10 @@ cases. Python still supplies the independent Z3 observations.
 
 ## Qualification
 
-The local comparison used the pinned Sail files, an older C model and
-258 synthetic requests across the six memory instructions. All 464
+The local comparison used the pinned Sail files and 258 synthetic
+requests across the six memory instructions. All six instruction bodies
+and the helper definitions taken from a reconstructed C model matched
+the pinned C snapshot byte for byte. All 464
 paths per side and all 2,560 normal helper cases ran through the actual
 symbolic readers. The 258,830-byte source bundle and input report
 matched the original Python drivers byte for byte. Missing and repeated
