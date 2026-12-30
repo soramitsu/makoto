@@ -1,0 +1,142 @@
+// Synthetic recordings in active channels per tick, generated in time order
+// so that a longer suite keeps every shorter prefix. They exercise the
+// search policies without modeling any instrument. Series c occupies the
+// len values starting at c*len.
+pub const SERIES: usize = 5;
+pub const TIDES: usize = 0;
+pub const GATES: usize = 1;
+pub const TRANSIT: usize = 2;
+pub const BURSTS: usize = 3;
+pub const NOISE: usize = 4;
+
+pub fn name(series: usize) uses io {
+    if series == TIDES { print_str("tides"); }
+    else if series == GATES { print_str("gates"); }
+    else if series == TRANSIT { print_str("transit"); }
+    else if series == BURSTS { print_str("bursts"); }
+    else { print_str("noise"); }
+}
+
+// Channels per tick guaranteed by the dynamics. Zero means no guarantee.
+pub fn max_change(series: usize) -> u64 {
+    if series == TIDES { 2 } else if series == GATES { 1 } else { 0 }
+}
+
+fn triangle(t: usize, period: usize) -> u64 {
+    let phase = t % period;
+    if phase < period - phase { phase as u64 } else { (period - phase) as u64 }
+}
+
+// xorshift64*, independent of the search sampler.
+fn draw(state: &mut [u64]) -> u64 {
+    let a = state[0] ^ (state[0] >> 12);
+    let b = a ^ (a <<% 25);
+    let c = b ^ (b >> 27);
+    state[0] = c;
+    c *% 0x2545f4914f6cdd1d
+}
+
+fn ones(word: u64) -> u64 {
+    let a = word - ((word >> 1) & 0x5555555555555555);
+    let b = (a & 0x3333333333333333) + ((a >> 2) & 0x3333333333333333);
+    let c = (b + (b >> 4)) & 0x0f0f0f0f0f0f0f0f;
+    (c *% 0x0101010101010101) >> 56
+}
+
+// A decaying pulse with two weaker echoes, each 32 ticks long.
+fn pulse(amplitude: u64, age: usize) -> u64 {
+    let loss = 16 * ((age / 32) as u64) + 4 * ((age % 32) as u64);
+    if loss > amplitude { 0 } else { amplitude - loss }
+}
+
+pub fn suite(len: usize, seed: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, SERIES * len);
+    for i in 0usize..SERIES * len { vec_push(&mut out, 0u64); }
+    let start = seed ^ 0x76c1285a7ed2d845;
+    let mut state = [if start == 0 { 1u64 } else { start }];
+    let fast = (draw(&mut state) % 192) as usize;
+    let slow = (draw(&mut state) % 274) as usize;
+    let drive = (draw(&mut state) % 1024) as usize;
+    let orbit = (draw(&mut state) % 997) as usize;
+    let mut open = 128u64;
+    let mut onset = 0usize;
+    let mut amplitude = 0u64;
+    for t in 0usize..len {
+        // A level gauge. Each component moves one channel per tick.
+        out[TIDES * len + t] = 12 + triangle(t + fast, 192) + triangle(t + slow, 274);
+
+        // Replace one uniformly selected gate with a Bernoulli draw.
+        let r = draw(&mut state);
+        let threshold = if (t + drive) % 1024 < 512 { 56u64 } else { 200u64 };
+        let closes = (r & 255) < open;
+        if ((r >> 8) & 255) < threshold { open += 1; }
+        if closes { open -= 1; }
+        out[GATES * len + t] = open;
+
+        // An occultation dims a steady source for nine ticks per orbit.
+        let phase = (t + orbit) % 997;
+        let mut dimming = 0u64;
+        if phase == 0 || phase == 8 { dimming = 24; }
+        else if phase == 1 || phase == 7 { dimming = 48; }
+        else if phase >= 2 && phase <= 6 { dimming = 72; }
+        out[TRANSIT * len + t] = 128 - dimming + ones(draw(&mut state));
+
+        // One pulse per 512-tick block on a noisy background.
+        let tick = t % 512;
+        if tick == 0 {
+            onset = (draw(&mut state) % 384) as usize;
+            amplitude = 80 + draw(&mut state) % 40;
+        }
+        let mut signal = 0u64;
+        if tick >= onset && tick < onset + 96 { signal = pulse(amplitude, tick - onset); }
+        out[BURSTS * len + t] = 24 + signal + ones(draw(&mut state));
+
+        // Null control with 256 fresh fair bits per tick.
+        let mut fair = 0u64;
+        for i in 0usize..4 { fair += ones(draw(&mut state)); }
+        out[NOISE * len + t] = fair;
+    }
+    out
+}
+
+#[test]
+fn prefixes_and_guaranteed_changes_hold() uses alloc {
+    let seeds = [0u64, 42, 18446744073709551615, 0x76c1285a7ed2d845];
+    for s in 0usize..4 {
+        let long = suite(4096, seeds[s]);
+        let short = suite(1024, seeds[s]);
+        for c in 0usize..SERIES {
+            for t in 0usize..4096 {
+                let x = long[c * 4096 + t];
+                assert x <= 256;
+                if t < 1024 { assert x == short[c * 1024 + t]; }
+                if t > 0 && max_change(c) > 0 {
+                    let p = long[c * 4096 + t - 1];
+                    assert if x > p { x - p <= max_change(c) } else { p - x <= max_change(c) };
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rare_events_survive_the_background() uses alloc {
+    let rows = suite(4096, 42);
+    for orbit in 0usize..4 {
+        let mut dim = 0usize;
+        for t in 0usize..997 { if rows[TRANSIT * 4096 + orbit * 997 + t] < 128 { dim += 1; } }
+        assert dim >= 5 && dim <= 9;
+    }
+    for block in 0usize..8 {
+        let mut bright = 0usize;
+        let mut peak = 0u64;
+        for t in 0usize..512 {
+            let x = rows[BURSTS * 4096 + block * 512 + t];
+            if x > 88 { bright += 1; }
+            if x > peak { peak = x; }
+        }
+        assert peak >= 104 && bright <= 96;
+    }
+    assert ones(18446744073709551615) == 64 && ones(0) == 0 && ones(0x8000000000000101) == 3;
+}

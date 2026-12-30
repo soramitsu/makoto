@@ -1,0 +1,74 @@
+// For 1/2 <= y = b/2^width < 1 return an integer x satisfying
+// 0 <= 2^p/y - x < 2. Round the denominator up before reducing it
+// to p+4 bits so its reciprocal stays a lower estimate.
+fn inverse(b: BigInt, width: usize, p: usize) -> BigInt
+    decreases p
+{
+    let k = if width <= p+4 { width } else { p+4 };
+    let high = if k == width { b } else { (b >> ((width-k) as u32))+1 };
+    if p <= 60 { return (1BigInt << ((k+p) as u32))/high; }
+
+    // A Newton step x*(2-y*x) squares the error. With the two extra
+    // half-precision bits, the scaled error is < 1/4. Rounding y up
+    // costs at most 1/4 more, then truncating costs less than one.
+    let half = (p+1)/2+2;
+    let x = inverse(b, width, half);
+    let factor = (1BigInt << ((k+half+1) as u32))-high*x;
+    (x*factor) >> ((k+2*half-p) as u32)
+}
+
+// Work on magnitudes and restore the sign only after truncation.
+pub fn divide(x: BigInt, y: BigInt) -> BigInt {
+    let b = domain::abs(y);
+    if b <= 0xffffffffffffffffffffffffffffffffBigInt { return x/y; }
+    let a = domain::abs(x);
+    if a < b { return 0; }
+    let width = domain::bits(b);
+    // Retain only the leading quotient bits and four guard bits.
+    let top = a >> ((width-4) as u32);
+    let p = domain::bits(top)-2;
+    // If the dividend is more than eight times as wide as the divisor,
+    // forming a full reciprocal would square the much larger width.
+    if p > 7*width+2 { return x/y; }
+
+    // The reciprocal error contributes < 1/2 to the quotient, and
+    // dropping width-4 numerator bits contributes < 1/8. The floor of
+    // the product is exact or one low. Check against the full operands.
+    let r = inverse(b, width, p);
+    let q = (r*top) >> ((p+4) as u32);
+    let whole = if (q+1)*b <= a { q+1 } else { q };
+    if (x < 0) != (y < 0) { -whole } else { whole }
+}
+
+#[test]
+fn quotient_matches_builtin_for_both_signs() {
+    let one = 1BigInt;
+    let mut word = 0x2345abc89def1011u64;
+    for i in 0usize..128 {
+        let k = (i*317)%512;
+        word = word *% 6364136223846793005 +% 1;
+        let b = (one << (k as u32)) + (word as BigInt);
+        let n = (i*53)%288;
+        let a = (one << ((k+n) as u32)) + b*(i as BigInt)+1;
+        assert divide(a,b) == a/b;
+        assert divide(-a,b) == (-a)/b;
+        assert divide(a,-b) == a/(-b);
+        assert divide(-a,-b) == (-a)/(-b);
+    }
+}
+
+#[test]
+fn exact_division_and_neighbors() {
+    let one = 1BigInt;
+    let sizes = [128usize, 129, 196, 257, 513, 16384];
+    for i in 0usize..sizes.len() {
+        let b = (one << (sizes[i] as u32))+17;
+        let q = (one << ((sizes[i]-64) as u32))-3;
+        let a = q*b;
+        assert divide(a,b) == q;
+        assert divide(a-1,b) == q-1;
+        assert divide(a+b-1,b) == q;
+        assert divide(-a+1,b) == 1-q;
+        assert divide(0,b) == 0 && divide(b-1,b) == 0;
+    }
+}

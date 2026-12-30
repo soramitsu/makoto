@@ -1,0 +1,470 @@
+// The family name, width, dimension and case select independent SplitMix64
+// streams. Keep the draws for open endpoints and unused weights: they fix
+// the coordinates of later draws in the published holdout sets.
+use domain::Axis;
+
+// Caller-owned data stores the center, weights and family-specific terms
+// consecutively. Only bounds are needed by the search itself.
+#[derive(Copy)]
+pub struct Instance {
+    pub optimum: BigInt,
+    pub endless: bool,
+    family: usize,
+    width: usize,
+    d: usize,
+    floor: BigInt,
+    period: BigInt,
+    divisor: BigInt,
+    tilt: BigInt,
+}
+
+pub struct Random { pub state: u64 }
+
+fn label(text: &[u8], out: &mut [u8; 10]) -> usize {
+    for i in 0usize..text.len() { out[i] = text[i]; }
+    text.len()
+}
+
+fn name(family: usize, out: &mut [u8; 10]) -> usize {
+    if family == 0 { return label(b"quadratic", &mut out); }
+    if family == 1 { return label(b"distance", &mut out); }
+    if family == 2 { return label(b"asymmetric", &mut out); }
+    if family == 3 { return label(b"kinks", &mut out); }
+    if family == 4 { return label(b"waves", &mut out); }
+    if family == 5 { return label(b"rotated", &mut out); }
+    if family == 6 { return label(b"crossed", &mut out); }
+    if family == 7 { return label(b"valley", &mut out); }
+    if family == 8 { return label(b"parabola", &mut out); }
+    if family == 9 { return label(b"steps", &mut out); }
+    if family == 10 { return label(b"penalty", &mut out); }
+    if family == 11 { return label(b"quartic", &mut out); }
+    if family == 12 { return label(b"unbounded", &mut out); }
+    if family == 13 { return label(b"needle", &mut out); }
+    if family == 14 { return label(b"rounded", &mut out); }
+    assert family == 15;
+    label(b"ripples", &mut out)
+}
+
+pub fn matches(family: usize, text: &[u8]) -> bool {
+    if family >= 16 { return false; }
+    let mut buf = [0u8; 10];
+    if text.len() != name(family, &mut buf) { return false; }
+    for i in 0usize..text.len() { if buf[i] != text[i] { return false; } }
+    true
+}
+
+pub fn print_name(family: usize) uses io {
+    let mut buf = [0u8; 10];
+    let n = name(family, &mut buf);
+    print_bytes(&buf[0..n]);
+}
+
+fn next(r: &mut Random) -> u64 {
+    r.state = r.state +% 0x9e3779b97f4a7c15;
+    let mut z = r.state;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    z ^ (z >> 31)
+}
+
+fn mix(r: &mut Random, part: u64) {
+    r.state = r.state ^ (part *% 0x100000001b3);
+    let value = next(&mut r);
+    r.state = value;
+}
+
+pub fn seed(set: u64, family: usize, bits: usize, d: usize, case: usize) -> u64 {
+    let mut r = Random { state: set };
+    let mut buf = [0u8; 10];
+    let n = name(family, &mut buf);
+    for i in 0usize..n { mix(&mut r, buf[i] as u64); }
+    mix(&mut r, bits as u64);
+    mix(&mut r, d as u64);
+    mix(&mut r, case as u64);
+    next(&mut r)
+}
+
+pub fn within(r: &mut Random, lo: i64, hi: i64) -> i64 {
+    assert lo <= hi;
+    let width = (hi as% u64) -% (lo as% u64) +% 1;
+    let word = next(&mut r);
+    let delta = if width == 0 { word } else { word % width };
+    ((lo as% u64) +% delta) as% i64
+}
+
+// Concatenate whole words before the partial final one. Balanced joins
+// avoid copying an ever longer prefix for each word of a 32K-bit draw.
+pub fn below(r: &mut Random, bits: usize) -> BigInt
+    decreases bits
+{
+    if bits == 0 { return 0; }
+    if bits <= 64 { return (next(&mut r) >> ((64-bits) as u32)) as BigInt; }
+    let left = ((bits/64+1)/2)*64;
+    let high = below(&mut r, left);
+    let low = below(&mut r, bits-left);
+    (high << ((bits-left) as u32)) + low
+}
+
+fn power(bits: usize) -> BigInt { 1BigInt << (bits as u32) }
+
+fn exactly(r: &mut Random, bits: usize) -> BigInt {
+    below(&mut r, bits-1) + power(bits-1)
+}
+
+pub fn sign(r: &mut Random, x: BigInt) -> BigInt {
+    if (next(&mut r) & 1) == 0 { -x } else { x }
+}
+
+pub fn uniform(r: &mut Random, low: BigInt, high: BigInt) -> BigInt {
+    assert low <= high;
+    let span = high-low+1;
+    low + below(&mut r, domain::bits(span)+64) % span
+}
+
+fn square(x: BigInt) -> BigInt { x*x }
+
+fn limits(r: &mut Random, center: BigInt, bits: usize, case: usize) -> Axis {
+    let lo = center - below(&mut r, bits);
+    let hi = center + below(&mut r, bits);
+    let lower = (next(&mut r) & 1) == 0;
+    Axis { lo: lo, hi: hi, lower: case%3 == 2 || (case%3 == 1 && lower),
+           upper: case%3 == 2 || (case%3 == 1 && !lower) }
+}
+
+// The five points of a kinked axis contribute their own weights.
+// On equal costs the lesser coordinate determines the seeded bounds.
+fn kink(data: &[BigInt], offset: usize, x: BigInt) -> BigInt {
+    let mut cost = 0BigInt;
+    for k in 0usize..5 {
+        let i = offset + 2*k;
+        cost += domain::abs(x-data[i])*data[i+1];
+    }
+    cost
+}
+
+fn kinks(r: &mut Random, data: &mut Vec<BigInt>, d: usize, bits: usize) -> BigInt uses alloc {
+    assert vec_try_reserve(&mut data, 10*d);
+    let mut optimum = 0BigInt;
+    for j in 0usize..d {
+        let offset = data.len();
+        for k in 0usize..5 {
+            let t = exactly(&mut r, bits);
+            vec_push(&mut data, sign(&mut r, t));
+            vec_push(&mut data, within(&mut r, 1, 100) as BigInt);
+        }
+        let mut center = data[offset];
+        let mut best = kink(&data, offset, center);
+        for k in 1usize..5 {
+            let x = data[offset+2*k];
+            let y = kink(&data, offset, x);
+            if y < best || (y == best && x < center) {
+                center = x;
+                best = y;
+            }
+        }
+        data[j] = center;
+        optimum += best;
+    }
+    optimum
+}
+
+fn wave(v: BigInt, phase: BigInt, period: BigInt) -> BigInt {
+    let offset = (v+phase) & (period-1);
+    let height = if offset < period-offset { offset } else { period-offset };
+    square(v) + height*period*8
+}
+
+// The turn of each triangle and the two stationary points of the
+// quadratic pieces suffice. Clamp each to the actual seeded interval.
+fn wave_min(axis: &Axis, center: BigInt, phase: BigInt, period: BigInt) -> BigInt {
+    let mut best = wave(0, phase, period);
+    for k in 0usize..25 {
+        let delta = if k == 23 { -4BigInt*period }
+                    else if k == 24 { 4BigInt*period }
+                    else { (period >> 1)*((k as BigInt)-10)-phase };
+        let v = domain::clamp(&axis, center+delta)-center;
+        let value = wave(v, phase, period);
+        if value < best { best = value; }
+    }
+    best
+}
+
+fn finite(value: Option<u64>) -> u64 {
+    match value { Some(x) => x, None => { assert false; 0 } }
+}
+
+// Gaussian elimination follows the historical binary64 pivot test.
+// Resolve equal magnitudes in favor of the last candidate. A rejected
+// matrix consumes all d*d words before drawing a replacement.
+fn nonsingular(m: &mut [u64], d: usize) -> bool {
+    for k in 0usize..d {
+        let mut row = k;
+        let mut largest = 0u64;
+        for i in k..d {
+            let magnitude = m[i*d+k] & 0x7fffffffffffffff;
+            if magnitude >= largest {
+                largest = magnitude;
+                row = i;
+            }
+        }
+        if largest <= 0x3eb0c6f7a0b5ed8d { return false; } // 1e-6
+        for j in k..d {
+            let t = m[k*d+j];
+            m[k*d+j] = m[row*d+j];
+            m[row*d+j] = t;
+        }
+        for i in k+1..d {
+            let factor = finite(std::binary64::div(m[i*d+k], m[k*d+k]));
+            for j in k..d {
+                let product = finite(std::binary64::mul(factor, m[k*d+j]));
+                m[i*d+j] = finite(std::binary64::sub(m[i*d+j], product));
+            }
+        }
+    }
+    true
+}
+
+fn rotation(r: &mut Random, data: &mut Vec<BigInt>, d: usize) uses alloc {
+    let mut m: Vec<u64> = vec_new();
+    let base = data.len();
+    assert vec_try_reserve(&mut m, d*d);
+    assert vec_try_reserve(&mut data, d*d+d);
+    for i in 0usize..d*d {
+        vec_push(&mut m, 0);
+        vec_push(&mut data, 0);
+    }
+    let mut ready = false;
+    while !ready {
+        for i in 0usize..d*d {
+            let a = within(&mut r, -3, 3);
+            data[base+i] = a as BigInt;
+            m[i] = if a < 0 { std::binary64::from_u64((-a) as u64) | 0x8000000000000000 }
+                   else { std::binary64::from_u64(a as u64) };
+        }
+        ready = nonsingular(&mut m, d);
+    }
+    // Absorb the constant offset of each row into a single coefficient.
+    // This avoids materializing the displaced vector on each evaluation.
+    let span = if d > 1 { d-1 } else { 1usize };
+    for j in 0usize..d {
+        data[d+j] = power(13*j/span);
+        let mut origin = 0BigInt;
+        for k in 0usize..d { origin += data[base+j*d+k] * data[k]; }
+        vec_push(&mut data, origin);
+    }
+}
+
+fn rotated(inst: &Instance, data: &[BigInt], x: &[BigInt]) -> BigInt {
+    let d = inst.d;
+    let mut total = 0BigInt;
+    let mut displacement = 0BigInt;
+    for j in 0usize..d {
+        let mut dot = -data[2*d+d*d+j];
+        for k in 0usize..d { dot += x[k]*data[2*d+j*d+k]; }
+        total += square(dot)*data[d+j];
+        if inst.family == 15 { displacement += x[j]-data[j]; }
+    }
+    let ripple = (displacement*inst.tilt) & (inst.period-1);
+    let cost = if inst.divisor == 1 { total } else { quotient::divide(total,inst.divisor) };
+    inst.floor + cost + ripple
+}
+
+pub fn instance(set: u64, family: usize, bits: usize, d: usize, case: usize,
+                bounds: &mut Vec<Axis>, data: &mut Vec<BigInt>) -> Instance uses alloc {
+    assert d > 0 && bits > 0 && family < 16;
+    let mut r = Random { state: seed(set, family, bits, d, case) };
+    let widths = [0usize, bits/2, bits, 2*bits];
+    let width = widths[within(&mut r, 0, 3) as usize];
+    let value = below(&mut r, if width == 0 { 1 } else { width });
+    let floor = if width == 0 { 0BigInt } else { sign(&mut r, value) };
+    assert data.len() == 0 && bounds.len() == 0;
+    assert vec_try_reserve(&mut data, 2*d);
+    assert vec_try_reserve(&mut bounds, d);
+    for j in 0usize..d {
+        let x = exactly(&mut r, bits);
+        vec_push(&mut data, sign(&mut r, x));
+    }
+    for j in 0usize..d { vec_push(&mut data, within(&mut r, 1, 100) as BigInt); }
+    let mut inst = Instance { optimum: floor, endless: family == 12, family: family, width: bits, d: d,
+                              floor: floor, period: 1, divisor: 1, tilt: 0 };
+    if family == 2 {
+        assert vec_try_reserve(&mut data, 2*d);
+        for i in 0usize..2*d { vec_push(&mut data, within(&mut r, 1, 1000) as BigInt); }
+    } else if family == 3 {
+        inst.optimum += kinks(&mut r, &mut data, d, bits);
+    } else if family == 4 {
+        inst.period = power(bits/2);
+        assert vec_try_reserve(&mut data, d);
+        for i in 0usize..d { vec_push(&mut data, below(&mut r, bits/2)); }
+    } else if family == 5 || family >= 14 {
+        rotation(&mut r, &mut data, d);
+        if family == 14 {
+            let size = within(&mut r, 4, (bits as i64)+8);
+            inst.divisor = exactly(&mut r, size as usize);
+        }
+        if family == 15 { inst.period = power(within(&mut r, 2, bits as i64) as usize); }
+        inst.tilt = below(&mut r, bits)*2+1;
+    } else if family == 6 {
+        assert vec_try_reserve(&mut data, d);
+        for i in 0usize..d { vec_push(&mut data, within(&mut r, 1, 100) as BigInt); }
+    } else if family == 8 {
+        for j in 0usize..d/2 { data[2*j+1] = square(data[2*j]); }
+    } else if family == 9 {
+        inst.divisor = power(if case%2 == 0 { bits/2 } else { bits-4 });
+    } else if family == 10 {
+        inst.period = power(bits-5);
+    } else if family == 12 {
+        // Every finite endpoint is on the uphill side of this linear cost.
+        for j in 0usize..d {
+            let slope = sign(&mut r, data[d+j]);
+            data[d+j] = slope;
+            vec_push(&mut bounds, Axis { lo: data[j], hi: data[j],
+                lower: case%2 == 1 && slope < 0, upper: case%2 == 1 && slope > 0 });
+        }
+        return inst;
+    } else if family == 13 {
+        inst.period = power(bits);
+        inst.divisor = if bits > 10 { power(bits-10) } else { 0BigInt };
+    }
+    for j in 0usize..d {
+        let size = if family == 8 && j%2 == 1 { 2*bits } else { bits };
+        let axis = limits(&mut r, data[j], size, case);
+        if family == 4 {
+            inst.optimum += wave_min(&axis, data[j], data[2*d+j], inst.period)*data[d+j];
+        }
+        vec_push(&mut bounds, axis);
+    }
+    inst
+}
+
+fn penalty(v: BigInt, period: BigInt) -> BigInt {
+    let phase = (v+(period >> 1)) & (period-1);
+    let mut cost = domain::abs(v);
+    if v < -4BigInt*period { cost += period*32; }
+    if phase < (period >> 2) { cost += period*8; }
+    cost
+}
+
+pub fn objective(inst: &Instance, data: &[BigInt], x: &[BigInt]) -> BigInt {
+    let f = inst.family;
+    let d = inst.d;
+    assert x.len() == d;
+    if f == 5 || f >= 14 { return rotated(&inst, &data, &x); }
+    let mut cost = inst.floor;
+    let mut far = 0BigInt;
+    let step = if f == 9 { (domain::bits(inst.divisor)-1) as u32 } else { 0u32 };
+    for j in 0usize..d {
+        let v = x[j]-data[j];
+        let weight = data[d+j];
+        if f == 0 { cost += square(v)*weight; }
+        else if f == 1 { cost += domain::abs(v)*weight; }
+        else if f == 2 {
+            let side = if v < 0 { 0usize } else { 1usize };
+            cost += domain::abs(v)*data[2*d+2*j+side];
+        } else if f == 3 { cost += kink(&data, 2*d+10*j, x[j]); }
+        else if f == 4 { cost += wave(v, data[2*d+j], inst.period)*weight; }
+        else if f == 6 && j+1 < d {
+            let w = x[j+1]-data[j+1];
+            cost += domain::abs(v+w)*weight + domain::abs(v-w)*data[2*d+j];
+        } else if f == 7 && j+1 < d {
+            let w = x[j+1]-data[j+1];
+            let bend = (w << (inst.width as u32))-square(v);
+            cost += square(bend)*100 + (square(v) << ((2*inst.width) as u32));
+        } else if f == 8 && j%2 == 0 {
+            cost += square(v);
+            if j+1 < d { cost += square(x[j+1]-square(x[j]))*100; }
+        } else if f == 9 { cost += (domain::abs(v) >> step)*weight; }
+        else if f == 10 { cost += penalty(v, inst.period)*weight; }
+        else if f == 11 { cost += square(square(v))*weight; }
+        else if f == 12 { cost += x[j]*weight; }
+        else if f == 13 && domain::abs(v) > far { far = domain::abs(v); }
+    }
+    if f == 13 {
+        if far > inst.divisor { return inst.floor+inst.period; }
+        return inst.floor+far;
+    }
+    cost
+}
+
+#[test]
+fn names_and_splitmix_stream() {
+    assert matches(2, b"asymmetric") && matches(15, b"ripples");
+    assert !matches(16, b"") && !matches(1, b"distance ");
+    let mut r = Random { state: 0 };
+    assert below(&mut r, 0) == 0 && r.state == 0;
+    assert below(&mut r, 64) == 0xe220a8397b1dcdafBigInt;
+    for n in 0usize..260 {
+        let mut a = Random { state: n as u64 };
+        let mut b = Random { state: n as u64 };
+        let mut direct = 0BigInt;
+        let words = (n+63)/64;
+        for j in 0usize..words {
+            direct = (direct << 64) + (next(&mut b) as BigInt);
+        }
+        assert below(&mut a, n) == direct >> ((words*64-n) as u32);
+        assert a.state == b.state;
+    }
+    let x = exactly(&mut r, 32768);
+    assert domain::bits(x) == 32768 && uniform(&mut r, -x, -x) == -x;
+}
+
+#[test]
+fn wave_matches_a_bounded_scan() {
+    let b = Axis { lo: -11, hi: 23, lower: true, upper: true };
+    for c in 0usize..35 {
+        let center = (c as BigInt)-11;
+        let phase = (c%8) as BigInt;
+        let best = wave_min(&b, center, phase, 8);
+        let mut found = false;
+        for j in 0usize..35 {
+            let v = (j as BigInt)-11-center;
+            let cost = wave(v, phase, 8);
+            assert cost >= best;
+            if cost == best { found = true; }
+        }
+        assert found;
+    }
+}
+
+#[test]
+fn pivots_and_kink_ties() {
+    let one = 0x3ff0000000000000u64;
+    let mut dependent = [one, one, one, one];
+    let mut invertible = [0u64, one, one, one];
+    assert !nonsingular(&mut dependent, 2);
+    assert nonsingular(&mut invertible, 2);
+    let terms: [BigInt; 10] = [2, 1, 2, 1, 2, 1, -4, 1, -4, 2];
+    assert kink(&terms, 0, -4) == kink(&terms, 0, 2);
+    assert kink(&terms, 0, -5) > kink(&terms, 0, -4);
+}
+
+#[test]
+fn seeded_axes_and_known_minima() uses alloc {
+    for f in 0usize..16 {
+        for c in 0usize..3 {
+            let mut bounds: Vec<Axis> = vec_new();
+            let mut data: Vec<BigInt> = vec_new();
+            let inst = instance(4, f, 65, 3, c, &mut bounds, &mut data);
+            assert inst.endless == (f == 12) && bounds.len() == 3;
+            let mut start: Vec<BigInt> = vec_new();
+            assert vec_try_reserve(&mut start, 3);
+            for i in 0usize..3 {
+                let axis = bounds[i];
+                assert domain::clamp(&axis, data[i]) == data[i];
+                if c == 0 { assert !axis.lower && !axis.upper; }
+                if c == 1 { assert axis.lower != axis.upper; }
+                if c == 2 && f != 12 { assert axis.lower && axis.upper; }
+                let v = domain::origin(&axis);
+                vec_push(&mut start, v);
+            }
+            let first = objective(&inst, &data, &start);
+            if inst.endless {
+                if data[3] < 0 { start[0] = start[0]+1; } else { start[0] = start[0]-1; }
+                assert objective(&inst, &data, &start) < first;
+            } else {
+                assert first >= inst.optimum;
+                if f != 4 { assert objective(&inst, &data, &data[0..3]) == inst.optimum; }
+            }
+        }
+    }
+}

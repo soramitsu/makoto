@@ -1,0 +1,349 @@
+// Learn 4,096 discovery coordinates from synthetic bands. No input tables.
+// Radii have integer parts from 32 through 119 with quarter and odd
+// sixteenth phases. A chosen share of the bands crosses one edge.
+mod draw;
+use std::decimal::argument;
+use std::integer::isqrt;
+
+const SIDE: usize = 256;
+const LENGTH: usize = 4096;
+const START: usize = 32639;
+const SHAPES: usize = 6336;
+const PHASES: [u8; 12] = [0, 4, 8, 12, 1, 3, 5, 7, 9, 11, 13, 15];
+
+// A shape is a band around the origin. Points lie in it when their score is
+// above lo and at most hi. from and to delimit its offsets, each packed as
+// (x + 128) + 256 * (y + 128).
+#[derive(Copy)]
+struct Shape {
+    lo: u64,
+    hi: u64,
+    p: usize,
+    from: usize,
+    to: usize,
+}
+
+// weight is negative when the band contains the first probe.
+#[derive(Copy)]
+struct World {
+    shape: u32,
+    x: u32,
+    y: u32,
+    weight: i64,
+}
+
+fn power(v: usize, p: usize) -> u128 {
+    let square = (v as u128) * (v as u128);
+    let mut out = square;
+    for i in 0usize..p { out = out * square; }
+    out
+}
+
+fn shape_index(p: usize, w: usize, r: usize, phase: usize) -> usize {
+    ((p * 2 + w) * 88 + (r - 32)) * 12 + phase
+}
+
+// Powers of the coordinate differences for all three degrees.
+fn powers() -> Vec<u64> uses alloc {
+    let mut table: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut table, 3 * SIDE);
+    for p in 0usize..3 {
+        for i in 0usize..SIDE { vec_push(&mut table, power(i, p) as u64); }
+    }
+    table
+}
+
+// Count the coordinates whose power plus v stays within the bound.
+fn within(pow: &[u64], p: usize, v: u64, bound: u64) -> usize {
+    let mut lo = 0usize;
+    let mut hi = SIDE;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if pow[p * SIDE + mid] + v <= bound { lo = mid + 1; } else { hi = mid; }
+    }
+    lo
+}
+
+fn score(ticks: usize, p: usize) -> u64 {
+    (power(ticks, p) / power(16, p)) as u64
+}
+
+fn build(bank: &mut Vec<Shape>, offsets: &mut Vec<u64>, pow: &[u64]) uses alloc {
+    for p in 0usize..3 {
+        for w in 0usize..2 {
+            for r in 32usize..120 {
+                for f in 0usize..12 {
+                    assert bank.len() == shape_index(p, w, r, f);
+                    let t = r * 16 + (PHASES[f] as usize);
+                    let lo = score(t - 4 * (1 + w), p);
+                    let hi = score(t, p);
+                    let from = offsets.len();
+                    for row in 0usize..2 * r + 1 {
+                        let v = pow[p * SIDE + draw::gap(row, r)];
+                        let a = within(&pow, p, v, lo);
+                        let b = within(&pow, p, v, hi);
+                        let y = SIDE * (128 + row - r);
+                        assert vec_try_reserve(&mut offsets, 2 * (b - a));
+                        for x in a..b {
+                            vec_push(&mut offsets, (128 + x + y) as u64);
+                            if x != 0 { vec_push(&mut offsets, (128 - x + y) as u64); }
+                        }
+                    }
+                    let shape = Shape { lo: lo, hi: hi, p: p, from: from, to: offsets.len() };
+                    vec_push(&mut bank, shape);
+                }
+            }
+        }
+    }
+}
+
+fn sample(rng: &mut [u64], sizes: &[u64], percent: usize) -> World {
+    // The thinnest bands can miss every grid point. Draw those again.
+    let mut r = 0usize;
+    let mut shape = 0usize;
+    let mut empty = true;
+    while empty {
+        r = 32 + draw::below(&mut rng, 88);
+        let quarter = draw::below(&mut rng, 4) < 3;
+        let phase = if quarter { draw::below(&mut rng, 4) } else { 4 + draw::below(&mut rng, 8) };
+        let p = draw::below(&mut rng, 3);
+        let w = draw::below(&mut rng, 2);
+        shape = shape_index(p, w, r, phase);
+        empty = sizes[shape] == 0;
+    }
+    let mut x = r + 1 + draw::below(&mut rng, 254 - 2 * r);
+    let mut y = r + 1 + draw::below(&mut rng, 254 - 2 * r);
+    if draw::below(&mut rng, 100) < percent {
+        let d = 4 + draw::below(&mut rng, r - 6);
+        let near = if draw::below(&mut rng, 2) == 0 { d } else { 255 - d };
+        if draw::below(&mut rng, 2) == 0 { x = near; } else { y = near; }
+    }
+    World { shape: shape as u32, x: x as u32, y: y as u32, weight: 1 }
+}
+
+fn contains(world: &World, shape: &Shape, pow: &[u64], point: usize) -> bool {
+    let row = shape.p * SIDE;
+    let z = pow[row + draw::gap(world.x as usize, point % SIDE)]
+        + pow[row + draw::gap(world.y as usize, point / SIDE)];
+    z > shape.lo && z <= shape.hi
+}
+
+// Return the grid index of an offset, or 65,536 if it falls outside.
+fn place(world: &World, offset: u64) -> usize {
+    let x = (world.x as usize) + (offset as usize) % SIDE;
+    let y = (world.y as usize) + (offset as usize) / SIDE;
+    if x < 128 || x >= 128 + SIDE || y < 128 || y >= 128 + SIDE { return SIDE * SIDE; }
+    (x - 128) + SIDE * (y - 128)
+}
+
+fn vote(world: &World, shape: &Shape, offsets: &[u64], votes: &mut Vec<i64>, amount: i64) {
+    for i in shape.from..shape.to {
+        let at = place(&world, offsets[i]);
+        if at < SIDE * SIDE { votes[at] = votes[at] + amount; }
+    }
+}
+
+fn visible(world: &World, shape: &Shape, offsets: &[u64]) -> usize {
+    let mut count = 0usize;
+    for i in shape.from..shape.to {
+        if place(&world, offsets[i]) < SIDE * SIDE { count += 1; }
+    }
+    count
+}
+
+fn touches(world: &World, shape: &Shape, offsets: &[u64], seen: &[u64]) -> bool {
+    for i in shape.from..shape.to {
+        let at = place(&world, offsets[i]);
+        if at < SIDE * SIDE && seen[at] != 0 { return true; }
+    }
+    false
+}
+
+// Weights are proportional to 1, 1/sqrt(visible size) or 1/visible size.
+fn importance(alpha: u64, count: usize) -> i64 {
+    assert count > 0;
+    if alpha == 0 { return 1; }
+    if alpha == 1 { return isqrt((65536 / count) as u64) as i64; }
+    let share = 4096 / count;
+    if share > 512 { 512 } else { share as i64 }
+}
+
+fn train(n: usize, seed: u64, alpha: u64, percent: usize, csv: bool, refresh: bool) uses alloc, io {
+    let mut rng = [seed];
+    let pow = powers();
+    let mut bank: Vec<Shape> = vec_new();
+    let mut offsets: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut bank, SHAPES);
+    build(&mut bank, &mut offsets, &pow);
+    let mut sizes: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut sizes, SHAPES);
+    for i in 0usize..SHAPES {
+        let shape = bank[i];
+        vec_push(&mut sizes, (shape.to - shape.from) as u64);
+    }
+    let mut votes: Vec<i64> = vec_new();
+    let mut seen: Vec<u64> = vec_new();
+    let mut order: Vec<usize> = vec_new();
+    let mut worlds: Vec<World> = vec_new();
+    assert vec_try_reserve(&mut votes, SIDE * SIDE) && vec_try_reserve(&mut seen, SIDE * SIDE);
+    assert vec_try_reserve(&mut order, LENGTH) && vec_try_reserve(&mut worlds, n);
+    for i in 0usize..SIDE * SIDE {
+        vec_push(&mut votes, 0i64);
+        vec_push(&mut seen, 0u64);
+    }
+    seen[START] = 1;
+    vec_push(&mut order, START);
+    let mut inverted = 0i64;
+    for i in 0usize..n {
+        let mut world = sample(&mut rng, &sizes, percent);
+        let shape = bank[world.shape as usize];
+        let weight = importance(alpha, visible(&world, &shape, &offsets));
+        if contains(&world, &shape, &pow, START) {
+            inverted += weight;
+            world.weight = -weight;
+        } else {
+            world.weight = weight;
+        }
+        vote(&world, &shape, &offsets, &mut votes, world.weight);
+        vec_push(&mut worlds, world);
+    }
+    let mut live = n;
+    if csv {
+        print_str("query,x,y,before,found,remaining,gain\n1,127,127,,,");
+        print_uint(n as u64);
+        print_str(",\n");
+    } else {
+        print_str("// Generated by first.mkt. Each entry is x + 256*y.\n");
+        print_str("pub const ORDER: [u16; 4096] = [\n    32639");
+    }
+    for q in 2usize..LENGTH + 1 {
+        // Top up the population as probes accumulate. Only fresh bands that
+        // predict the whole constant prefix can vote.
+        if refresh && (q - 1) % 1024 == 0 {
+            let draws = n << (((q - 1) / 1024 - 1) as u32);
+            for i in 0usize..draws {
+                let mut world = sample(&mut rng, &sizes, percent);
+                let shape = bank[world.shape as usize];
+                let mut keep = true;
+                if contains(&world, &shape, &pow, START) {
+                    for j in 0usize..order.len() {
+                        if keep && !contains(&world, &shape, &pow, order[j]) { keep = false; }
+                    }
+                    if keep {
+                        inverted += 1;
+                        world.weight = -1;
+                    }
+                } else if touches(&world, &shape, &offsets, &seen) {
+                    keep = false;
+                }
+                if keep {
+                    vote(&world, &shape, &offsets, &mut votes, world.weight);
+                    if live < worlds.len() {
+                        worlds[live] = world;
+                    } else {
+                        assert vec_try_reserve(&mut worlds, 1);
+                        vec_push(&mut worlds, world);
+                    }
+                    live += 1;
+                }
+            }
+        }
+        let mut peak = -1i64;
+        let mut best = 0usize;
+        for i in 0usize..SIDE * SIDE {
+            let total = votes[i] + inverted;
+            if total > peak && seen[i] == 0 {
+                peak = total;
+                best = i;
+            }
+        }
+        assert seen[best] == 0;
+        seen[best] = 1;
+        let before = live;
+        let mut kept = 0usize;
+        let mut gain = 0i64;
+        for i in 0usize..before {
+            let world = worlds[i];
+            let shape = bank[world.shape as usize];
+            if contains(&world, &shape, &pow, best) == (world.weight < 0) {
+                worlds[kept] = world;
+                kept += 1;
+            } else {
+                if world.weight < 0 {
+                    inverted += world.weight;
+                    gain -= world.weight;
+                } else {
+                    gain += world.weight;
+                }
+                vote(&world, &shape, &offsets, &mut votes, -world.weight);
+            }
+        }
+        live = kept;
+        assert gain == peak;
+        vec_push(&mut order, best);
+        if csv {
+            print_uint(q as u64);
+            print_str(",");
+            print_uint((best % SIDE) as u64);
+            print_str(",");
+            print_uint((best / SIDE) as u64);
+            print_str(",");
+            print_uint(before as u64);
+            print_str(",");
+            print_uint((before - live) as u64);
+            print_str(",");
+            print_uint(live as u64);
+            print_str(",");
+            print_uint(gain as u64);
+            println();
+        } else {
+            if q % 12 == 1 { print_str(",\n    "); } else { print_str(", "); }
+            print_uint(best as u64);
+        }
+    }
+    if !csv { print_str(",\n];\n"); }
+}
+
+fn arg(i: usize, expected: &[u8]) -> bool uses env {
+    let mut buf = [0u8; 16];
+    if os_arg(i, &mut buf) != expected.len() as i64 { return false; }
+    for j in 0usize..expected.len() { if buf[j] != expected[j] { return false; } }
+    true
+}
+
+fn run() -> Option<bool> uses alloc, env, io {
+    let n = argument(1, 2000000)?;
+    let seed = argument(2, 18446744073709551615)?;
+    let alpha = argument(3, 2)?;
+    let percent = argument(4, 100)?;
+    let mut buf = [0u8; 16];
+    let csv = arg(5, b"csv");
+    let table = arg(5, b"table");
+    let refresh = arg(6, b"refresh");
+    if n == 0 || (!csv && !table) || os_arg(7, &mut buf) != -2 { return None; }
+    if !refresh && os_arg(6, &mut buf) != -2 { return None; }
+    if refresh && alpha != 0 { return None; }
+    train(n as usize, seed, alpha, percent as usize, csv, refresh);
+    Some(true)
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let done = run();
+    match done {
+        Some(ok) => 0,
+        None => {
+            eprint_bytes(b"usage: first COUNT SEED POWER CLIPPED_PERCENT csv|table [refresh]\n");
+            2
+        },
+    }
+}
+
+#[test]
+fn weights_follow_visible_size() {
+    assert importance(0, 400) == 1;
+    assert importance(1, 1) == 256;
+    assert importance(1, 400) == 12;
+    assert importance(2, 400) == 10;
+    assert importance(2, 8) == 512;
+    assert importance(2, 7) == 512;
+}

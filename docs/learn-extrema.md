@@ -299,12 +299,20 @@ as a `u16` in `0..=256`. The callback can capture a device handle.
 Budgeted searches need repeatable random access. For a sequential source,
 use [rolling windows or threshold events](#measuring-sustained-signals).
 
-Try the [five synthetic recordings](#synthetic-recordings) from the repository root.
+Try the [five synthetic recordings](#synthetic-recordings) from the repository
+root with a [bootstrapped seed](../selfhost/README.md#start-without-rust).
 
 ```sh
-cargo run --locked --offline -p makoto-learn --example extrema
-cargo run --locked --offline -p makoto-learn --example extrema_transits
+work=$(mktemp -d)
+sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/panel" panel
+sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/transits" transits
+"$work/panel"
+"$work/transits"
 ```
+
+These programs use a [Makoto search](../selfhost/learn/extrema/search.mkt)
+over recordings in memory. The API below is the Rust library that Kamotsu
+still uses.
 
 ```rust
 use makoto_learn::extrema::{Direction, Policy, Target};
@@ -573,7 +581,7 @@ emitted results intact.
   from the threshold in count-ticks. Equal readings at the threshold count
   toward duration and contribute zero to this sum.
 
-The [transit example](../crates/makoto-learn/examples/extrema_transits.rs)
+The [transit example](../selfhost/learn/extrema/transits.mkt)
 fits a low-count threshold on three light curves and searches a fourth.
 It then scans that held-out curve separately to evaluate the rule, list dips
 lasting at least five ticks and locate the darkest five-tick window. These
@@ -581,15 +589,15 @@ full scans cost additional reads.
 
 ## Synthetic recordings
 
-The [generator](../crates/makoto-learn/examples/extrema/recordings.rs) uses
+The [generator](../selfhost/learn/extrema/recordings.mkt) uses
 seeded integer arithmetic. Each series is an illustrative process in active
 channels per tick. The tick duration is arbitrary. The
-[search example](../crates/makoto-learn/examples/extrema.rs) uses 4,096
+[search example](../selfhost/learn/extrema/panel.mkt) uses 4,096
 ticks and recording seed 42. Its 1% rank plan uses 299 uniform draws and
 leaves 213 reads for nearby observations. Export the same panel with
 
 ```sh
-cargo run --quiet --locked --offline -p makoto-learn --example extrema -- --csv > recordings.csv
+"$work/panel" --csv > recordings.csv
 ```
 
 | CSV column | Process | What to look for |
@@ -603,11 +611,14 @@ cargo run --quiet --locked --offline -p makoto-learn --example extrema -- --csv 
 ## Benchmarks
 
 ```sh
-cargo bench --locked --offline -p makoto-learn --bench extrema_search > search.csv
-cargo bench --locked --offline -p makoto-learn --bench extrema_windows > windows.csv
+sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/policies" policies
+sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/windows" windows
+"$work/policies" > search.csv
+"$work/windows" > windows.csv
+sh selfhost/learn/extrema/check.sh target/selfhost/makoto-seed
 ```
 
-The [search benchmark](../crates/makoto-learn/benches/extrema_search.rs)
+The [search benchmark](../selfhost/learn/extrema/policies.mkt)
 runs both directions at caps of 64 and 512 reads on 4,096 and 65,536 ticks.
 Each comparison pairs the same 65 recordings (seeds 42 through 106) with
 the same search seeds (0 through 64). Uniform and refined use `Target::Best`.
@@ -638,7 +649,7 @@ change limit was available, bounded search certified the exact maximum in
 an average of 68.62 calls for tides and 93.28 for gates in this panel.
 These measurements describe the synthetic trials only.
 
-The [window benchmark](../crates/makoto-learn/benches/extrema_windows.rs)
+The [window benchmark](../selfhost/learn/extrema/windows.mkt)
 checks every count and tie position against independent slice scans for
 widths 16 and 256 on 65,536 ticks. It reports the median time per window
 over five passes for each implementation. Times vary with hardware and load.

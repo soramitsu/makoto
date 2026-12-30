@@ -1,0 +1,608 @@
+// A sorted slice of knots accompanies each line. Keeping the coordinates
+// outside the scalar model lets a pool store only its observation order.
+use curve::Knot;
+use curve::Curve;
+use curve::Local;
+use curve::round;
+use domain::abs;
+use domain::bits;
+
+#[derive(Copy)]
+pub struct Line {
+    polynomial: Curve,
+    fitted: bool,
+    curve_score: i64,
+    kink_score: i64,
+    curve_value: Option<BigInt>,
+    kink_value: Option<BigInt>,
+    mirrored: bool,
+    probing: bool,
+    coarse: bool,
+    misses: usize,
+    runs: usize,
+    flat: usize,
+    pub grain: BigInt,
+    pub level: BigInt,
+    stale: usize,
+    width: BigInt,
+}
+
+#[derive(Copy)]
+pub struct Aim {
+    pub t: BigInt,
+    pub y: BigInt,
+    pub settled: bool,
+    pub valid: bool,
+}
+
+pub fn new() -> Line {
+    Line { polynomial: curve::new(), fitted: false, curve_score: i64::MAX, kink_score: i64::MAX,
+        curve_value: None, kink_value: None, mirrored: false, probing: false, coarse: false,
+        misses: 0, runs: 0, flat: 0, grain: 1, level: 0, stale: 0, width: 0 }
+}
+
+fn none() -> Aim { Aim { t: 0, y: 0, settled: false, valid: false } }
+
+fn lower(a: BigInt, b: BigInt) -> BigInt { if a < b { a } else { b } }
+fn higher(a: BigInt, b: BigInt) -> BigInt { if a > b { a } else { b } }
+fn clip(x: BigInt, lo: BigInt, hi: BigInt) -> BigInt { lower(higher(x, lo), hi) }
+fn before(i: usize) -> usize { if i == 0 { 0 } else { i-1 } }
+fn after(i: usize, n: usize) -> usize { if i+1 == n { i } else { i+1 } }
+fn middle(i: usize, n: usize) -> usize {
+    if i == 0 { return 1; }
+    if i+1 == n { return n-2; }
+    i
+}
+
+fn place(k: &[Knot], t: BigInt) -> usize {
+    let mut low = 0usize;
+    let mut high = k.len();
+    while low < high {
+        let mid = low + (high-low)/2;
+        if k[mid].t < t { low = mid+1; } else { high = mid; }
+    }
+    low
+}
+
+pub fn at(k: &[Knot], t: BigInt) -> Option<BigInt> {
+    let i = place(&k, t);
+    if i < k.len() && k[i].t == t { Some(k[i].y) } else { None }
+}
+
+// First run of minima, biased toward the lower coordinate for an even tie.
+pub fn best(k: &[Knot]) -> usize {
+    let mut first = 0usize;
+    for i in 1usize..k.len() {
+        if k[i].y < k[first].y { first = i; }
+    }
+    let mut last = first;
+    while last+1 < k.len() && k[last+1].y == k[first].y { last += 1; }
+    first + (last-first)/2
+}
+
+pub fn is_flat(k: &[Knot]) -> bool {
+    for i in 1usize..k.len() { if k[i].y != k[0].y { return false; } }
+    true
+}
+
+pub fn translate(k: &mut Vec<Knot>, t: BigInt, rise: BigInt) {
+    for i in 0usize..k.len() {
+        k[i] = Knot { t: k[i].t - t, y: k[i].y + rise };
+    }
+}
+
+pub fn shift(l: &mut Line, k: &mut Vec<Knot>, t: BigInt, rise: BigInt, level: BigInt) {
+    translate(&mut k,t,rise);
+    l.fitted = false;
+    l.level = level;
+}
+
+fn fits(c: &Curve, k: &[Knot], b: usize) -> bool {
+    let start = before(b);
+    let end = after(b, k.len())+1;
+    for i in start..end {
+        if curve::at(&c, k[i].t) != k[i].y { return false; }
+    }
+    true
+}
+
+// A recognized polynomial still has to explain the neighbors of the
+// minimum. Otherwise use a local parabola, even at either endpoint.
+fn fit(l: &mut Line, k: &[Knot], b: usize) uses alloc {
+    if l.fitted { return; }
+    let mut c = curve::new();
+    let known = curve::recognize(&mut c, &k, b);
+    if !known || !c.recognized || (!c.verified && curve::degree(&c) > 4)
+        || curve::degree(&c) == 0 || !fits(&c, &k, b) {
+        let m = middle(b, k.len());
+        curve::parabola(&mut c, k[m-1], k[m], k[m+1]);
+    }
+    l.polynomial = c;
+    l.fitted = true;
+}
+
+// i64::MAX marks an untested model. An actual score is the difference
+// of two bit counts or the exact-prediction marker from curve::miss.
+
+pub fn record(l: &mut Line, k: &mut Vec<Knot>, t: BigInt, y: BigInt) uses alloc {
+    let i = place(&k, t);
+    let n = k.len();
+    if i < n && k[i].t == t { return; }
+    let mut spread: BigInt = 0;
+    if i > 0 { spread = abs(k[i-1].y-y); }
+    if i < n { spread = higher(spread, abs(k[i].y-y)); }
+    let tied = (i < n && k[i].y == y) || (i > 0 && k[i-1].y == y);
+    let exact = l.curve_value == Some(y);
+    match l.curve_value {
+        Some(v) => { if !tied || v != y { l.curve_score = curve::miss(v, y, spread); } },
+        None => {},
+    }
+    match l.kink_value {
+        Some(v) => { if !tied || v != y { l.kink_score = curve::miss(v, y, spread); } },
+        None => {},
+    }
+    l.curve_value = None;
+    l.kink_value = None;
+    if l.probing && tied { l.coarse = true; }
+    l.probing = false;
+    if l.kink_score != i64::MAX && l.kink_score > -4 {
+        l.misses += 1;
+        if l.misses == 3 { l.misses = 0; l.coarse = !l.coarse; }
+    } else { l.misses = 0; }
+
+    assert vec_try_reserve(&mut k, 1);
+    let point = Knot { t: t, y: y };
+    vec_push(&mut k, point);
+    let mut j = n;
+    while j > i { k[j] = k[j-1]; j -= 1; }
+    k[i] = point;
+    let b = best(&k);
+    if l.fitted && exact && l.polynomial.recognized && l.polynomial.verified
+        && fits(&l.polynomial, &k, b) {
+        curve::rebase(&mut l.polynomial, k[b].t);
+    } else { l.fitted = false; }
+    let width = k[after(b, n+1)].t - k[before(b)].t;
+    if width*2 <= l.width || l.width == 0 || i == 0 || i == n {
+        l.width = width;
+        l.stale = 0;
+    } else if l.curve_score <= -8 || l.kink_score <= -8 { l.stale = 0; }
+    else { l.stale += 1; }
+}
+
+pub fn confirm(l: &mut Line, k: &mut Vec<Knot>, t: BigInt, y: BigInt) uses alloc {
+    if at(&k, t) == None {
+        l.curve_value = Some(y);
+        l.kink_value = Some(y);
+        record(&mut l, &mut k, t, y);
+    }
+}
+
+// Skip ties when looking for a slope. In coarse mode the two samples
+// defining a slope must also be at least a gap width apart.
+fn entering(k: &[Knot], i: usize, e: usize, coarse: bool, left: bool) -> usize {
+    let start = if left { i } else { e };
+    let width = k[e].t-k[i].t;
+    let mut j = start;
+    while (left && j > 0) || (!left && j+1 < k.len()) {
+        if left { j -= 1; } else { j += 1; }
+        if k[start].y != k[j].y && (!coarse || abs(k[j].t-k[start].t) >= width) {
+            return j;
+        }
+    }
+    usize::MAX
+}
+
+fn extend(a: Knot, b: Knot, t: BigInt) -> BigInt {
+    a.y + round((b.y-a.y)*(t-a.t), b.t-a.t)
+}
+
+fn straight(k: &[Knot], t: BigInt, coarse: bool) -> Option<BigInt> {
+    let n = k.len();
+    let i = place(&k,t);
+    if n < 2 || (i < n && k[i].t == t) { return None; }
+    if i == 0 { return Some(extend(k[0], k[1], t)); }
+    if i == n { return Some(extend(k[n-1], k[n-2], t)); }
+    let a = entering(&k, i-1, i, coarse, true);
+    let b = entering(&k, i-1, i, coarse, false);
+    if a == usize::MAX {
+        if b == usize::MAX { return None; }
+        return Some(extend(k[i],k[b],t));
+    }
+    let y = extend(k[i-1],k[a],t);
+    if b == usize::MAX { return Some(y); }
+    Some(higher(y, extend(k[i],k[b],t)))
+}
+
+pub fn expect(l: &mut Line, k: &[Knot], t: BigInt) uses alloc {
+    l.curve_value = None;
+    l.kink_value = None;
+    if k.len() < 3 { return; }
+    fit(&mut l, &k, best(&k));
+    l.curve_value = Some(curve::at(&l.polynomial, t));
+    if !l.polynomial.recognized || !l.polynomial.verified {
+        l.kink_value = straight(&k, t, l.coarse);
+    }
+}
+
+#[derive(Copy)]
+struct Gap {
+    i: usize,
+    e: usize,
+    left: usize,
+    right: usize,
+    width: BigInt,
+    target: Aim,
+    valid: bool,
+}
+
+fn empty_gap() -> Gap {
+    Gap { i: 0, e: 0, left: 0, right: 0, width: 0, target: none(), valid: false }
+}
+
+fn plateau(k: &[Knot], b: usize, left: bool) -> usize {
+    let mut i = b;
+    if left {
+        while i > 0 && k[i-1].y == k[b].y { i -= 1; }
+    } else {
+        while i+1 < k.len() && k[i+1].y == k[b].y { i += 1; }
+    }
+    i
+}
+
+// A gap with only one known slope can be promising even if its
+// mirrored slope puts the intersection outside the gap.
+fn meet(k: &[Knot], i: usize, e: usize, coarse: bool) -> Gap {
+    let a = k[i];
+    let z = k[e];
+    let width = z.t-a.t;
+    if width <= 1 { return empty_gap(); }
+    let left = entering(&k, i, e, coarse, true);
+    let right = entering(&k, i, e, coarse, false);
+    let mut dl: BigInt = 0;
+    let mut wl: BigInt = 0;
+    let mut dr: BigInt = 0;
+    let mut wr: BigInt = 0;
+    if left != usize::MAX {
+        dl = k[left].y-a.y;
+        if dl <= 0 { return empty_gap(); }
+        wl = a.t-k[left].t;
+    }
+    if right != usize::MAX {
+        dr = k[right].y-z.y;
+        if dr <= 0 { return empty_gap(); }
+        wr = k[right].t-z.t;
+    }
+    let settled = left != usize::MAX && right != usize::MAX;
+    if left == usize::MAX {
+        if right == usize::MAX { return empty_gap(); }
+        dl = dr;
+        wl = wr;
+    }
+    if right == usize::MAX { dr = dl; wr = wl; }
+    let num = (a.y-z.y)*wl*wr + dr*wl*width;
+    let u = round(num, dl*wr+dr*wl);
+    let mut target = none();
+    if settled || (u > 0 && u < width) {
+        let offset = clip(u, 0, width);
+        target = Aim { t: a.t+offset, y: a.y-round(dl*offset, wl), settled: settled, valid: true };
+    }
+    if e-i >= 2 && (!target.valid || at(&k, target.t) != None) { return empty_gap(); }
+    Gap { i: i, e: e, left: left, right: right, width: width, target: target, valid: true }
+}
+
+fn better(a: Gap, b: Gap) -> Gap {
+    if !b.valid { return a; }
+    if !a.valid { return b; }
+    if a.target.valid != b.target.valid {
+        if b.target.valid { return a; }
+        return b;
+    }
+    if a.target.valid && a.target.y != b.target.y {
+        if b.target.y < a.target.y { return b; }
+        return a;
+    }
+    if b.width > a.width { b } else { a }
+}
+
+fn kink(k: &[Knot], b: usize, coarse: bool) -> Gap {
+    let first = plateau(&k, b, true);
+    let last = plateau(&k, b, false);
+    let mut gap = empty_gap();
+    if first > 0 { gap = meet(&k, first-1, first, coarse); }
+    if last+1 < k.len() {
+        gap = better(gap, meet(&k, last, last+1, coarse));
+        if first > 0 && first < last { gap = better(gap, meet(&k, first, last, coarse)); }
+    }
+    gap
+}
+
+fn loose(k: &[Knot], i: usize, j: usize, width: BigInt) -> bool {
+    if j == usize::MAX { return true; }
+    let run = abs(k[i].t-k[j].t);
+    if run <= (width >> 8)+1 { return false; }
+    let rise = k[j].y-k[i].y;
+    return run < 1024 || quotient::divide(rise,run)*run != rise;
+}
+
+fn slope(k: &[Knot], g: Gap, b: usize) -> Option<BigInt> {
+    if g.e-g.i > 1 { return None; }
+    let step = (g.width >> 16)+1;
+    let left = loose(&k, g.i, g.left, g.width);
+    let right = loose(&k, g.e, g.right, g.width);
+    if left && (b <= g.i || !right) { return Some(k[g.i].t+step); }
+    if right { return Some(k[g.e].t-step); }
+    None
+}
+
+fn bend(c: &Curve) -> Aim {
+    match curve::minimizer(&c) {
+        Some(t) => Aim { t: t, y: curve::at(&c,t), settled: c.recognized, valid: true },
+        None => none(),
+    }
+}
+
+// A reflected slope cannot explain a steeper rise after a descent.
+// With errors on record prefer the model with fewer missed bits.
+fn prefer_curve(l: &Line, k: &[Knot], b: usize) -> bool {
+    if l.coarse { return false; }
+    let x = l.curve_score;
+    let y = l.kink_score;
+    if x == i64::MAX && y == i64::MAX {
+        let m = middle(b,k.len());
+        let wl = k[m].t-k[m-1].t;
+        let wr = k[m+1].t-k[m].t;
+        let dl = abs(k[m].y-k[m-1].y)*wr;
+        let dr = abs(k[m+1].y-k[m].y)*wl;
+        if wl < wr { return dr > dl; }
+        return dl > dr;
+    }
+    if y == i64::MAX { return x <= -8; }
+    if x == i64::MAX { return y > -8; }
+    x <= y
+}
+
+pub fn aim(l: &mut Line, k: &[Knot]) -> Aim uses alloc {
+    if k.len() < 3 || is_flat(&k) { return none(); }
+    let b = best(&k);
+    fit(&mut l,&k,b);
+    if !l.polynomial.recognized && !prefer_curve(&l,&k,b) {
+        let g = kink(&k,b,l.coarse);
+        if g.target.valid { return g.target; }
+    }
+    bend(&l.polynomial)
+}
+
+pub fn alternative(l: &mut Line, k: &[Knot]) -> Aim uses alloc {
+    if k.len() < 3 || is_flat(&k) { return none(); }
+    let b = best(&k);
+    fit(&mut l,&k,b);
+    if l.polynomial.recognized { return none(); }
+    if prefer_curve(&l,&k,b) {
+        let g = kink(&k,b,l.coarse);
+        return g.target;
+    }
+    bend(&l.polynomial)
+}
+
+pub fn falling(l: &mut Line, k: &[Knot]) -> bool uses alloc {
+    if k.len() == 0 || is_flat(&k) { return false; }
+    let b = best(&k);
+    if b > 0 && b+1 < k.len() { return false; }
+    let goal = aim(&mut l,&k);
+    !goal.valid
+}
+
+pub fn accurate(l: &Line) -> bool {
+    l.curve_score < -1073741824 || l.kink_score < -1073741824
+}
+
+pub fn confirmed(l: &mut Line, k: &[Knot]) -> bool uses alloc {
+    if !accurate(&l) { return false; }
+    let goal = aim(&mut l,&k);
+    goal.valid && goal.settled && at(&k,goal.t) != None
+}
+
+pub fn smooth(l: &mut Line, k: &[Knot]) -> bool uses alloc {
+    if k.len() == 0 || is_flat(&k) { return true; }
+    if k.len() < 3 { return false; }
+    fit(&mut l,&k,best(&k));
+    l.polynomial.recognized || l.curve_score <= -16
+}
+
+pub fn local(l: &mut Line, k: &[Knot], t: BigInt) -> Local uses alloc {
+    if k.len() < 3 { return Local { slope: 0, bend: 0, den: 0, valid: false }; }
+    fit(&mut l,&k,best(&k));
+    curve::local(&l.polynomial,t)
+}
+
+// Double the exponent at each unsuccessful flat step and alternate
+// directions, trying the opposite end too when a bound is reached.
+fn ladder(l: &mut Line, k: &[Knot], lo: BigInt, hi: BigInt) -> Option<BigInt> {
+    let a = k[0].t;
+    let z = k[k.len()-1].t;
+    while l.flat < 18 {
+        let shift = (1u32 << (l.flat as u32)) >> 1;
+        let step = l.grain << shift;
+        let up = l.flat % 2 == 0;
+        l.flat += 1;
+        let x = if up { lower(a+step,hi) } else { higher(z-step,lo) };
+        if at(&k,x) == None { return Some(x); }
+        let y = if up { higher(z-step,lo) } else { lower(a+step,hi) };
+        if at(&k,y) == None { return Some(y); }
+    }
+    None
+}
+
+fn expand(l: &mut Line, k: &[Knot], b: usize, up: bool, limit: BigInt) -> BigInt {
+    let end = k[b];
+    let j = if up { b-1 } else { b+1 };
+    let inner = k[j];
+    let span = k[k.len()-1].t-k[0].t;
+    let grow = if l.runs < 12 { l.runs } else { 12usize };
+    l.runs += 1;
+    let mut step = span << (1u32 << (grow as u32));
+    if step >= abs(limit-end.t) { return limit; }
+    let rise = end.y-l.level;
+    let run = end.t-inner.t;
+    let fall = inner.y-end.y;
+    if fall > 0 && bits(rise)+bits(run) > bits(fall)+bits(step) {
+        step = higher(step, quotient::divide(abs(rise*run),fall));
+    }
+    if up { end.t+step } else { end.t-step }
+}
+
+fn halve(k: &[Knot], b: usize) -> Option<BigInt> {
+    let a = plateau(&k,b,true);
+    let z = plateau(&k,b,false);
+    let left = k[a].t-k[before(a)].t;
+    let right = k[after(z,k.len())].t-k[z].t;
+    let t = if left > right { k[a].t-(left >> 1) } else { k[z].t+(right >> 1) };
+    if at(&k,t) == None { Some(t) } else { None }
+}
+
+// Intersect the entering slopes, probing an uncertain side first. A
+// reflection is tried once before taking more samples around the gap.
+fn piece(l: &mut Line, k: &[Knot], g: Gap, b: usize) -> BigInt {
+    if g.target.valid && !g.target.settled && !l.mirrored {
+        l.mirrored = true;
+        return g.target.t;
+    }
+    l.probing = false;
+    if !l.coarse {
+        match slope(&k,g,b) {
+            Some(x) => { l.probing = true; return x; },
+            None => {},
+        }
+    }
+    if g.target.valid && at(&k,g.target.t) == None { return g.target.t; }
+    (k[g.i].t+k[g.e].t) >> 1
+}
+
+fn propose(l: &mut Line, k: &[Knot], lo: BigInt, hi: BigInt) -> Option<BigInt> uses alloc {
+    let n = k.len();
+    if n == 1 {
+        let t = k[0].t;
+        if hi-t >= t-lo { return Some(t+l.grain); }
+        return Some(t-l.grain);
+    }
+    if is_flat(&k) { return ladder(&mut l,&k,lo,hi); }
+    let b = best(&k);
+    let low = k[b].y;
+    let up = plateau(&k,b,false)+1 == n && k[n-1].t < hi;
+    let down = plateau(&k,b,true) == 0 && k[0].t > lo;
+    let outward = up || down;
+    let end = if up { n-1 } else { 0usize };
+    let far = if up { hi } else { lo };
+    if n == 2 {
+        if outward { return Some(expand(&mut l,&k,end,up,far)); }
+        return None;
+    }
+    fit(&mut l,&k,b);
+    let target = bend(&l.polynomial);
+    if l.polynomial.recognized {
+        if target.valid {
+            let t = clip(target.t,lo,hi);
+            if at(&k,t) == None { return Some(t); }
+            if l.polynomial.verified { return None; }
+        } else if l.polynomial.verified {
+            if outward { return Some(expand(&mut l,&k,end,up,far)); }
+            return None;
+        }
+    }
+    if outward {
+        let a = if up { n-3 } else { 2usize };
+        let m = if up { n-2 } else { 1usize };
+        let prev = (k[a].y-k[m].y)*abs(k[end].t-k[m].t);
+        let recent = (k[m].y-k[end].y)*abs(k[m].t-k[a].t);
+        if recent >= prev { return Some(expand(&mut l,&k,end,up,far)); }
+    }
+    if l.stale >= 3 {
+        l.stale = 0;
+        match halve(&k,b) { Some(t) => { return Some(t); }, None => {}, }
+    }
+    let g = kink(&k,b,l.coarse);
+    let certain = !g.valid || (g.target.valid && g.target.settled && g.target.y >= low);
+    let first = prefer_curve(&l,&k,b);
+    if !first && certain && !outward {
+        if accurate(&l) { return None; }
+        return halve(&k,b);
+    }
+    for i in 0usize..2 {
+        let mut x: BigInt = 0;
+        if first == (i == 0) {
+            if !target.valid { continue; }
+            let span = (k[n-1].t-k[0].t) << 16;
+            x = clip(target.t,k[0].t-span,k[n-1].t+span);
+        } else {
+            if !g.valid { continue; }
+            x = piece(&mut l,&k,g,b);
+        }
+        let t = clip(x,lo,hi);
+        if at(&k,t) == None { return Some(t); }
+    }
+    let t = k[b].t;
+    if t < hi && at(&k,t+1) == None { return Some(t+1); }
+    if t > lo && at(&k,t-1) == None { return Some(t-1); }
+    None
+}
+
+pub fn next(l: &mut Line, k: &[Knot], lo: BigInt, hi: BigInt) -> Option<BigInt> uses alloc {
+    if lo >= hi || k.len() == 0 { return None; }
+    let x = propose(&mut l, &k, lo, hi)?;
+    let t = clip(x,lo,hi);
+    if at(&k,t) != None { return None; }
+    expect(&mut l,&k,t);
+    Some(t)
+}
+
+#[test]
+fn sorted_knots_and_shifted_quadratic() uses alloc {
+    let mut l = new();
+    let mut k: Vec<Knot> = vec_new();
+    let one: BigInt = 1;
+    let center = one << 700;
+    let offsets = [9i64,-3,4,-7];
+    for i in 0usize..4 {
+        let x = (offsets[i] as BigInt) << 24;
+        record(&mut l,&mut k,center+x,x*x+17);
+    }
+    assert best(&k) == 1 && !is_flat(&k);
+    assert k[0].t == center-(7BigInt << 24) && k[3].t == center+(9BigInt << 24);
+    assert next(&mut l,&k,-center,center*2) == Some(center);
+    record(&mut l,&mut k,center,17);
+    record(&mut l,&mut k,center,11);
+    assert k.len() == 5 && at(&k,center) == Some(17);
+    assert confirmed(&mut l,&k) && smooth(&mut l,&k);
+    assert next(&mut l,&k,-center,center*2) == None;
+    shift(&mut l,&mut k,center,-17,-1);
+    assert l.level == -1 && at(&k,0) == Some(0);
+    let a = aim(&mut l,&k);
+    assert a.valid && a.settled && a.t == 0 && a.y == 0;
+    let slope = local(&mut l,&k,0);
+    assert slope.valid && slope.slope == 0 && slope.den > 0;
+}
+
+#[test]
+fn flat_ladder_and_exact_piecewise_intersection() uses alloc {
+    let mut l = new();
+    let mut k: Vec<Knot> = vec_new();
+    record(&mut l,&mut k,0,10);
+    assert next(&mut l,&k,0,0) == None;
+    assert next(&mut l,&k,-9,9) == Some(1);
+    record(&mut l,&mut k,1,10);
+    assert next(&mut l,&k,-9,9) == Some(-1);
+    record(&mut l,&mut k,-1,10);
+    assert best(&k) == 1 && is_flat(&k);
+    assert next(&mut l,&k,-9,9) == Some(3);
+    let mut p = new();
+    let mut points: Vec<Knot> = vec_new();
+    record(&mut p,&mut points,-31,34);
+    record(&mut p,&mut points,-30,33);
+    record(&mut p,&mut points,40,37);
+    record(&mut p,&mut points,41,38);
+    let g = kink(&points,best(&points),false);
+    assert g.valid && g.target.valid && g.target.settled;
+    assert g.target.t == 3 && g.target.y == 0;
+    assert straight(&points,3,false) == Some(0);
+    assert straight(&points,-30,false) == None;
+}

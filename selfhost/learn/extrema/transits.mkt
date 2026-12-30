@@ -1,0 +1,83 @@
+// Learn a low-count threshold on three light curves, then distinguish one
+// dark tick from a sustained dip on a fourth.
+mod recordings;
+mod draws;
+mod search;
+mod chance;
+mod calibrate;
+mod scan;
+use search::Policy;
+
+const LEN: usize = 4096;
+const BUDGET: usize = 512;
+
+fn number(label: &[u8], value: u64) uses io { print_bytes(&label); print_uint(value); }
+
+fn main() uses alloc, io {
+    let base = recordings::TRANSIT * LEN;
+    // Use the strictest threshold that is likely enough on all three curves.
+    let mut cutoff = search::LIMIT;
+    for seed in 1u64..4 {
+        let past = recordings::suite(LEN, seed);
+        let tails = calibrate::tails(&past, base, LEN, true);
+        cutoff = calibrate::strictest(&tails, cutoff, BUDGET, 95);
+    }
+    let rows = recordings::suite(LEN, 42);
+    let mut trace: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut trace, BUDGET);
+    for i in 0usize..BUDGET { vec_push(&mut trace, 0usize); }
+    let p = Policy { minimum: true, uniform: BUDGET, budget: BUDGET, threshold: cutoff, seed: 17 };
+    let hit = search::run(&rows, base, LEN, p, &mut trace);
+    number(b"Threshold <= ", search::LIMIT - cutoff);
+    if hit.score >= cutoff { print_str(", hit true"); } else { print_str(", hit false"); }
+    number(b" in ", hit.calls as u64);
+    number(b" reads, best ", search::LIMIT - hit.score);
+    number(b" at tick ", hit.time as u64);
+    print_str("\n");
+
+    // Each full scan below is separate from the budgeted search.
+    let tails = calibrate::tails(&rows, base, LEN, true);
+    let k = tails[cutoff as usize] as usize;
+    print_str("Held-out hit probability ");
+    chance::decimal(chance::rounded(chance::ONE - chance::miss(LEN, k, BUDGET), chance::ONE, 3), 3);
+    print_str(", expected reads ");
+    let expected = calibrate::expected_draws(LEN, k, BUDGET);
+    chance::decimal(chance::rounded(expected, (k + 1) as u128 * chance::ONE, 1), 1);
+    print_str("\n");
+
+    // A single low count does not tell us how long the signal stayed low.
+    let mut dip = scan::run(&rows, base, LEN, true, cutoff, 0);
+    while dip.start < LEN {
+        if dip.end - dip.start >= 5 {
+            number(b"Dip at tick ", dip.start as u64);
+            number(b" for ", (dip.end - dip.start) as u64);
+            number(b" ticks, low ", search::LIMIT - dip.score);
+            number(b", deficit ", dip.excess as u64);
+            print_str(" count-ticks\n");
+        }
+        dip = scan::run(&rows, base, LEN, true, cutoff, dip.end);
+    }
+
+    // Minimize the highest count in any five consecutive ticks.
+    let mut low = scan::peak(5);
+    let mut high = scan::peak(5);
+    let mut start = 0usize;
+    let mut darkest = search::LIMIT + 1;
+    let mut floor = 0u64;
+    for t in 0usize..LEN {
+        let count = rows[base + t];
+        scan::push(&mut low, search::LIMIT - count);
+        scan::push(&mut high, count);
+        if t >= 4 && scan::score(&high) < darkest {
+            start = t - 4;
+            darkest = scan::score(&high);
+            floor = search::LIMIT - scan::score(&low);
+        }
+    }
+    number(b"Darkest five ticks ", start as u64);
+    number(b"..=", (start + 4) as u64);
+    number(b", counts ", floor);
+    number(b"..=", darkest);
+    number(b" (", LEN as u64);
+    print_str(" sequential reads)\n");
+}

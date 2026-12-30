@@ -1,0 +1,616 @@
+// One block of at most eight axes shares a model. All knots and wells
+// are offsets from the observation at the origin of their line.
+use domain::Axis;
+use curve::Knot;
+use curve::Local;
+use line::Line;
+use run::Run;
+
+const BLOCK: usize = 8;
+const MISSING: usize = usize::MAX;
+
+#[derive(Copy)]
+struct Block {
+    saved: bool,
+    settled: usize,
+    tested: usize,
+    interaction: bool,
+}
+
+#[derive(Copy)]
+struct Path {
+    base: usize,
+    model: Line,
+    start: usize,
+    split: usize,
+    end: usize,
+}
+
+fn blank() -> Path {
+    Path { base: 0, model: line::new(), start: 0, split: 0, end: 0 }
+}
+
+fn append(bank: &mut Vec<Knot>, knots: &[Knot]) uses alloc {
+    assert vec_try_reserve(&mut bank,knots.len());
+    for i in 0usize..knots.len() { vec_push(&mut bank,knots[i]); }
+}
+
+fn save(paths: &mut Vec<Path>, bank: &mut Vec<Knot>, j: usize,
+        base: usize, model: Line, k: &[Knot], w: &[Knot]) uses alloc {
+    let start = bank.len();
+    append(&mut bank,&k);
+    let split = bank.len();
+    append(&mut bank,&w);
+    let entry = Path { base: base, model: model, start: start, split: split, end: bank.len() };
+    paths[j] = entry;
+}
+
+fn load(p: &Path, bank: &[Knot], k: &mut Vec<Knot>, w: &mut Vec<Knot>) uses alloc {
+    append(&mut k,&bank[p.start..p.split]);
+    append(&mut w,&bank[p.split..p.end]);
+}
+
+fn recenter(r: &Run, obs: &[BigInt], axes: &[usize], paths: &mut Vec<Path>,
+            bank: &mut Vec<Knot>, to: usize) -> bool uses alloc {
+    let first = paths[axes[0]];
+    let mut moved = 0usize;
+    for j in 0usize..r.d {
+        if run::input(&r,&obs,first.base,j) != run::input(&r,&obs,to,j) { moved += 1; }
+    }
+    let base = run::value(&r,&obs,first.base);
+    let mut expected = base;
+    let mut places: Vec<Knot> = vec_new();
+    assert vec_try_reserve(&mut places,axes.len());
+    for i in 0usize..axes.len() {
+        let j = axes[i];
+        let p = paths[j];
+        let t = run::input(&r,&obs,to,j) - run::input(&r,&obs,p.base,j);
+        if t != 0 {
+            if moved == 0 { return false; }
+            moved -= 1;
+        }
+        let y = match line::at(&bank[p.start..p.split],t) {
+            Some(v) => v, None => { return false; },
+        };
+        expected += y-base;
+        let at = Knot { t: t, y: y };
+        vec_push(&mut places,at);
+    }
+    if moved != 0 || expected != run::value(&r,&obs,to) { return false; }
+    let goal = run::level(&r,&obs);
+    for i in 0usize..axes.len() {
+        let j = axes[i];
+        let p = paths[j];
+        let mut l = p.model;
+        let mut k: Vec<Knot> = vec_new();
+        let mut w: Vec<Knot> = vec_new();
+        load(&p,&bank,&mut k,&mut w);
+        let rise = expected-places[i].y;
+        line::shift(&mut l,&mut k,places[i].t,rise,goal);
+        line::translate(&mut w,places[i].t,rise);
+        save(&mut paths,&mut bank,j,to,l,&k,&w);
+    }
+    true
+}
+
+// When unit steps leave all values unchanged, try both diagonals and
+// alternating signs at successively larger powers of two.
+fn scale(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize,
+         axes: &[usize]) -> Option<bool> uses alloc, time, io {
+    let base = run::value(&r,&obs,from);
+    let one: BigInt = 1;
+    for k in 0usize..17 {
+        let size = one << ((1u32 << (k as u32)) >> 1);
+        let mut x: Vec<BigInt> = vec_new();
+        run::point(&r,&obs,from,&mut x);
+        for i in 0usize..axes.len() {
+            let j = axes[i];
+            let up = k%4 == 0 || (k%4 == 2 && i%2 == 0) || (k%4 == 3 && i%2 == 1);
+            if up { x[j] += size; } else { x[j] -= size; }
+        }
+        run::admit(&r,&bounds,&mut x);
+        let id = run::probe(&mut r,&bounds,&mut obs,&x)?;
+        if run::value(&r,&obs,id) != base { r.grain = size; break; }
+    }
+    Some(true)
+}
+
+fn survey(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize,
+          axes: &[usize], paths: &mut Vec<Path>, bank: &mut Vec<Knot>) -> Option<bool> uses alloc, time, io {
+    let mut flat = true;
+    let wells: Vec<Knot> = vec_new();
+    for i in 0usize..axes.len() {
+        let j = axes[i];
+        let mut k: Vec<Knot> = vec_new();
+        let mut l = motion::axis(&r,&obs,from,j,&mut k);
+        if k.len() < 2 {
+            let first = motion::step(&mut r,&bounds,&mut obs,from,j,&mut l,&mut k)?;
+        }
+        if !line::is_flat(&k) { flat = false; }
+        save(&mut paths,&mut bank,j,from,l,&k,&wells);
+    }
+    if flat { let scaled = scale(&mut r,&bounds,&mut obs,from,&axes)?; }
+    for i in 0usize..axes.len() {
+        let j = axes[i];
+        let p = paths[j];
+        let mut l = p.model;
+        let mut k: Vec<Knot> = vec_new();
+        append(&mut k,&bank[p.start..p.split]);
+        if line::is_flat(&k) && r.grain != 1 { l.grain = r.grain; }
+        while k.len() < 3 || line::is_flat(&k) {
+            let moved = motion::step(&mut r,&bounds,&mut obs,from,j,&mut l,&mut k)?;
+            if !moved { break; }
+        }
+        save(&mut paths,&mut bank,j,from,l,&k,&wells);
+    }
+    Some(true)
+}
+
+const STILL: usize = 0;
+const MISSED: usize = 1;
+const EXPLAINED: usize = 2;
+
+// Combine the best measured or predicted point on every line. Only an
+// exact agreement allows the separate models to use their predictions.
+fn jump(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize, axes: &[usize],
+        paths: &mut Vec<Path>, bank: &mut Vec<Knot>, other: bool) -> Option<usize> uses alloc, time, io {
+    let base = run::value(&r,&obs,from);
+    let mut x: Vec<BigInt> = vec_new();
+    run::point(&r,&obs,from,&mut x);
+    let mut expected = base;
+    let mut moved = false;
+    let mut aims: Vec<Knot> = vec_new();
+    assert vec_try_reserve(&mut aims,axes.len());
+    for i in 0usize..axes.len() {
+        let j = axes[i];
+        let mut p = paths[j];
+        let mut l = p.model;
+        let k = line::best(&bank[p.start..p.split]);
+        let mut low = bank[p.start+k];
+        let mut aim = if other { line::alternative(&mut l,&bank[p.start..p.split]) }
+                      else { line::aim(&mut l,&bank[p.start..p.split]) };
+        if other && !aim.valid { aim = line::aim(&mut l,&bank[p.start..p.split]); }
+        if aim.valid && aim.y < low.y { low = Knot { t: aim.t, y: aim.y }; }
+        p.model = l;
+        paths[j] = p;
+        let limits = run::range(&r,&bounds,j);
+        let before = x[j];
+        x[j] = domain::clamp(&limits,before+low.t);
+        if x[j] != before { moved = true; }
+        expected += low.y-base;
+        vec_push(&mut aims,low);
+    }
+    if !moved { return Some(STILL); }
+    let id = run::probe(&mut r,&bounds,&mut obs,&x)?;
+    if run::value(&r,&obs,id) != expected { return Some(MISSED); }
+    for i in 0usize..axes.len() {
+        let j = axes[i];
+        let a = aims[i];
+        if x[j]-run::input(&r,&obs,from,j) != a.t { continue; }
+        let p = paths[j];
+        let mut l = p.model;
+        let mut k: Vec<Knot> = vec_new();
+        let mut w: Vec<Knot> = vec_new();
+        load(&p,&bank,&mut k,&mut w);
+        line::confirm(&mut l,&mut k,a.t,a.y);
+        save(&mut paths,&mut bank,j,from,l,&k,&w);
+    }
+    Some(EXPLAINED)
+}
+
+fn lowest(k: &[Knot]) -> usize {
+    let mut best = MISSING;
+    for i in 0usize..k.len() {
+        if k[i].t != 0 && (best == MISSING || k[i].y < k[best].y) { best = i; }
+    }
+    best
+}
+
+// Offset vector is empty if fewer than two coordinates can move.
+fn corner(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize, axes: &[usize],
+          paths: &[Path], bank: &[Knot], offsets: &mut Vec<BigInt>) -> Option<BigInt> uses alloc, time, io {
+    let mut x: Vec<BigInt> = vec_new();
+    run::point(&r,&obs,from,&mut x);
+    let base = run::value(&r,&obs,from);
+    let mut expected = base;
+    let mut moved = 0usize;
+    for i in 0usize..axes.len() {
+        let j = axes[i];
+        let p = paths[j];
+        let a = lowest(&bank[p.start..p.split]);
+        if a != MISSING {
+            let k = bank[p.start+a];
+            x[j] += k.t;
+            expected += k.y-base;
+            moved += 1;
+        }
+    }
+    if moved < 2 { return Some(0BigInt); }
+    assert vec_try_reserve(&mut offsets,axes.len());
+    for i in 0usize..axes.len() {
+        let j = axes[i];
+        vec_push(&mut offsets,x[j]-run::input(&r,&obs,from,j));
+    }
+    let id = run::probe(&mut r,&bounds,&mut obs,&x)?;
+    Some(run::value(&r,&obs,id)-expected)
+}
+
+// The separate line algorithms cache fitted polynomials on demand.
+const ALTERNATIVE: usize = 0;
+const FALLING: usize = 1;
+const CONFIRMED: usize = 2;
+const SMOOTH: usize = 3;
+
+fn check(axes: &[usize], paths: &mut Vec<Path>, bank: &[Knot], test: usize) -> bool uses alloc {
+    let any = test == ALTERNATIVE || test == FALLING;
+    for i in 0usize..axes.len() {
+        let j = axes[i];
+        let mut p = paths[j];
+        let mut l = p.model;
+        let mut result_ok = false;
+        if test == ALTERNATIVE {
+            let aim = line::alternative(&mut l,&bank[p.start..p.split]);
+            result_ok = aim.valid;
+        } else if test == FALLING { result_ok = line::falling(&mut l,&bank[p.start..p.split]); }
+        else if test == CONFIRMED { result_ok = line::confirmed(&mut l,&bank[p.start..p.split]); }
+        else { result_ok = line::smooth(&mut l,&bank[p.start..p.split]); }
+        p.model = l;
+        paths[j] = p;
+        if result_ok == any { return any; }
+    }
+    !any
+}
+
+fn separate(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, from: usize, axes: &[usize],
+            paths: &mut Vec<Path>, bank: &mut Vec<Knot>) -> Option<bool> uses alloc, time, io {
+    for pass in 0usize..12 {
+        let mut busy = false;
+        for i in 0usize..axes.len() {
+            let j = axes[i];
+            let p = paths[j];
+            let mut l = p.model;
+            let mut k: Vec<Knot> = vec_new();
+            let mut w: Vec<Knot> = vec_new();
+            load(&p,&bank,&mut k,&mut w);
+            for step in 0usize..12 {
+                if line::confirmed(&mut l,&k) { break; }
+                let measured = motion::step(&mut r,&bounds,&mut obs,from,j,&mut l,&mut k)?;
+                if !measured { break; }
+                busy = true;
+                let aim = line::aim(&mut l,&k);
+                if aim.valid && aim.settled { break; }
+            }
+            save(&mut paths,&mut bank,j,from,l,&k,&w);
+        }
+        let outcome = jump(&mut r,&bounds,&mut obs,from,&axes,&mut paths,&mut bank,false)?;
+        if !busy || (outcome == EXPLAINED && check(&axes,&mut paths,&bank,CONFIRMED)) { break; }
+    }
+    let mut offsets: Vec<BigInt> = vec_new();
+    let gap = corner(&mut r,&bounds,&mut obs,from,&axes,&paths,&bank,&mut offsets)?;
+    if gap != 0 { return Some(false); }
+    Some(recenter(&r,&obs,&axes,&mut paths,&mut bank,r.best))
+}
+
+// Try to explain a joint observation with individual terms, then fit
+// interactions. Retain a block only while the terms continue to agree.
+fn settle(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, block: &mut Block, axes: &[usize],
+          paths: &mut Vec<Path>, bank: &mut Vec<Knot>) -> Option<bool> uses alloc, time, io {
+    let from = r.best;
+    if block.saved {
+        block.saved = false;
+        if recenter(&r,&obs,&axes,&mut paths,&mut bank,from) {
+            let keep = separate(&mut r,&bounds,&mut obs,from,&axes,&mut paths,&mut bank)?;
+            block.saved = keep;
+            return Some(true);
+        }
+    }
+    let done = survey(&mut r,&bounds,&mut obs,from,&axes,&mut paths,&mut bank)?;
+    if axes.len() == 1 {
+        let keep = separate(&mut r,&bounds,&mut obs,from,&axes,&mut paths,&mut bank)?;
+        block.saved = keep;
+        return Some(true);
+    }
+    let mut explained = jump(&mut r,&bounds,&mut obs,from,&axes,&mut paths,&mut bank,false)?;
+    if explained == MISSED && check(&axes,&mut paths,&bank,ALTERNATIVE) {
+        explained = jump(&mut r,&bounds,&mut obs,from,&axes,&mut paths,&mut bank,true)?;
+    }
+    if explained == EXPLAINED {
+        if check(&axes,&mut paths,&bank,FALLING) {
+            return motion::stride(&mut r,&bounds,&mut obs,from,32);
+        }
+        let keep = separate(&mut r,&bounds,&mut obs,from,&axes,&mut paths,&mut bank)?;
+        block.saved = keep;
+        return Some(true);
+    }
+
+    let mut starts: Vec<usize> = vec_new();
+    let mut knots: Vec<Knot> = vec_new();
+    assert vec_try_reserve(&mut starts,axes.len()+1);
+    for i in 0usize..axes.len() {
+        let p = paths[axes[i]];
+        vec_push(&mut starts,knots.len());
+        append(&mut knots,&bank[p.start..p.split]);
+    }
+    vec_push(&mut starts,knots.len());
+    let smooth = check(&axes,&mut paths,&bank,SMOOTH);
+    if !smooth {
+        let fitted = newton::bowl(&mut r,&bounds,&mut obs,from,&axes,&knots,&starts)?;
+        if fitted { return Some(true); }
+    }
+    let mut offsets: Vec<BigInt> = vec_new();
+    let gap = corner(&mut r,&bounds,&mut obs,from,&axes,&paths,&bank,&mut offsets)?;
+    if offsets.len() == 0 { return motion::cycle(&mut r,&bounds,&mut obs,&axes,12); }
+    if gap == 0 {
+        let keep = separate(&mut r,&bounds,&mut obs,from,&axes,&mut paths,&mut bank)?;
+        block.saved = keep;
+        return Some(true);
+    }
+    let before = r.best;
+    if smooth {
+        let mut locals: Vec<Local> = vec_new();
+        assert vec_try_reserve(&mut locals,axes.len());
+        for i in 0usize..axes.len() {
+            let p = paths[axes[i]];
+            let mut l = p.model;
+            let approx = line::local(&mut l,&bank[p.start..p.split],0);
+            vec_push(&mut locals,approx);
+        }
+        let fit = newton::quadratic(&mut r,&bounds,&mut obs,from,&axes,&knots,&starts,&locals,&offsets,gap)?;
+        let moved = newton::newton(&mut r,&bounds,&mut obs,from,&axes)?;
+    } else {
+        let solved = planes::planes(&mut r,&bounds,&mut obs,from,&axes,&offsets)?;
+        if solved { block.settled = r.best; return Some(true); }
+    }
+    if r.best != before { return Some(true); }
+    motion::cycle(&mut r,&bounds,&mut obs,&axes,12)
+}
+
+// At a kink, reversing several directions can reveal an interaction
+// invisible at the original corner. Compare each pair in both orders.
+fn opposed(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, block: &mut Block,
+           axes: &[usize], paths: &mut Vec<Path>, bank: &[Knot]) -> Option<bool> uses alloc, time, io {
+    let from = r.best;
+    if block.tested == from { return Some(block.interaction); }
+    let base = run::value(&r,&obs,from);
+    let mut sides = [0usize;8];
+    let mut positive = [false;8];
+    let mut n = 0usize;
+    for h in 0usize..axes.len() {
+        let j = axes[h];
+        let mut p = paths[j];
+        let mut l = p.model;
+        let smooth = line::smooth(&mut l,&bank[p.start..p.split]);
+        p.model = l;
+        paths[j] = p;
+        if smooth { continue; }
+        let i = lowest(&bank[p.start..p.split]);
+        sides[n] = j;
+        positive[n] = i != MISSING && bank[p.start+i].t > 0;
+        n += 1;
+    }
+    let mut found = false;
+    for bit in 0usize..3 {
+        if (1usize << (bit as u32)) >= n { break; }
+        let mut x: Vec<BigInt> = vec_new();
+        run::point(&r,&obs,from,&mut x);
+        let mut expected = base;
+        for h in 0usize..n {
+            let j = sides[h];
+            let p = paths[j];
+            let up = positive[h] != (((h >> (bit as u32)) & 1) == 1);
+            let mut nearest = MISSING;
+            for i in p.start..p.split {
+                let t = bank[i].t;
+                if t == 0 || (t > 0) != up { continue; }
+                if nearest == MISSING || domain::abs(t) < domain::abs(bank[nearest].t) { nearest = i; }
+            }
+            if nearest != MISSING {
+                x[j] += bank[nearest].t;
+                expected += bank[nearest].y-base;
+            }
+        }
+        let id = run::probe(&mut r,&bounds,&mut obs,&x)?;
+        if r.best != from {
+            let continued = motion::stride(&mut r,&bounds,&mut obs,from,16)?;
+            return Some(true);
+        }
+        if run::value(&r,&obs,id) < expected { found = true; break; }
+    }
+    block.tested = from;
+    block.interaction = found;
+    Some(found)
+}
+
+fn descend(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, axes: &[usize], blocks: &mut Vec<Block>,
+           paths: &mut Vec<Path>, bank: &mut Vec<Knot>, stuck: usize) -> Option<bool> uses alloc, time, io {
+    while r.calls < r.budget {
+        let before = r.best;
+        for h in 0usize..blocks.len() {
+            let mut block = blocks[h];
+            let start = r.best;
+            if block.settled == start { continue; }
+            let a = h*BLOCK;
+            let b = if axes.len()-a < BLOCK { axes.len() } else { a+BLOCK };
+            let done = settle(&mut r,&bounds,&mut obs,&mut block,&axes[a..b],&mut paths,&mut bank)?;
+            if stuck == start && r.best == start && block.saved {
+                let changed = opposed(&mut r,&bounds,&mut obs,&mut block,&axes[a..b],&mut paths,&bank)?;
+                if changed { block.saved = false; }
+            }
+            if r.best == start && !block.saved && block.settled == MISSING {
+                let ridge = motion::ridge(&mut r,&bounds,&mut obs,&axes[a..b])?;
+            }
+            if r.best != start { r.gain = run::value(&r,&obs,start)-run::value(&r,&obs,r.best); }
+            blocks[h] = block;
+        }
+        if r.best == before { return Some(true); }
+    }
+    None
+}
+
+fn leap(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, axes: &[usize], blocks: &[Block],
+        paths: &mut Vec<Path>, bank: &mut Vec<Knot>, round: usize) -> Option<bool> uses alloc, time, io {
+    if axes.len() == 0 { return Some(true); }
+    let pos = round % axes.len();
+    let j = axes[pos];
+    let cached = blocks[pos/BLOCK].saved;
+    let mut k: Vec<Knot> = vec_new();
+    let mut w: Vec<Knot> = vec_new();
+    let p = paths[j];
+    let mut base = r.best;
+    let mut l = p.model;
+    if cached {
+        base = p.base;
+        load(&p,&bank,&mut k,&mut w);
+    } else {
+        l = motion::axis(&r,&obs,base,j,&mut k);
+    }
+    let n = wander::wander(&mut r,&bounds,&mut obs,base,j,&mut l,&mut k,&mut w,round)?;
+    if cached { save(&mut paths,&mut bank,j,base,l,&k,&w[0..n]); }
+    Some(true)
+}
+
+// A stalled finite search must measure the first unseen point or finish.
+// An open lower side has no first point. Keep growing the search scale.
+fn advance(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>,
+           cursor: &mut Vec<BigInt>) -> Option<bool> uses alloc, time, io {
+    if cursor.len() == 0 {
+        for j in 0usize..r.d { if !bounds[j].lower { return Some(true); } }
+        assert vec_try_reserve(&mut cursor,r.d);
+        for j in 0usize..r.d { vec_push(&mut cursor,bounds[j].lo); }
+    }
+    while run::known(&r,&obs,&cursor) != None {
+        let mut j = 0usize;
+        while j < r.d && bounds[j].upper && cursor[j] >= bounds[j].hi {
+            cursor[j] = bounds[j].lo;
+            j += 1;
+        }
+        if j == r.d { return None; }
+        cursor[j] += 1;
+    }
+    let id = run::probe(&mut r,&bounds,&mut obs,&cursor)?;
+    Some(true)
+}
+
+fn rounds(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>) -> Option<bool> uses alloc, time, io {
+    let mut axes: Vec<usize> = vec_new();
+    let mut paths: Vec<Path> = vec_new();
+    let mut blocks: Vec<Block> = vec_new();
+    let mut bank: Vec<Knot> = vec_new();
+    let mut cursor: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut axes,r.d) && vec_try_reserve(&mut paths,r.d);
+    for j in 0usize..r.d {
+        let p = blank();
+        vec_push(&mut paths,p);
+        let a = bounds[j];
+        if a.lower && a.upper && a.lo == a.hi { continue; }
+        if axes.len() % BLOCK == 0 {
+            let b = Block { saved: false, settled: MISSING, tested: MISSING, interaction: false };
+            assert vec_try_reserve(&mut blocks,1);
+            vec_push(&mut blocks,b);
+        }
+        vec_push(&mut axes,j);
+    }
+    let mut round = 0usize;
+    let mut stuck = MISSING;
+    while r.calls < r.budget {
+        let calls = r.calls;
+        let done = descend(&mut r,&bounds,&mut obs,&axes,&mut blocks,&mut paths,&mut bank,stuck)?;
+        let before = r.best;
+        stuck = before;
+        for i in 0usize..4 {
+            let moved = leap(&mut r,&bounds,&mut obs,&axes,&blocks,&mut paths,&mut bank,round)?;
+            round += 1;
+            if r.best != before { break; }
+        }
+        if r.calls == calls {
+            let fresh = advance(&mut r,&bounds,&mut obs,&mut cursor)?;
+        }
+    }
+    None
+}
+
+// Guide probes have a separate history, budget and random streams. Only
+// a bounded, non-escaping proposal may spend a real observation.
+fn guided_start(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>,
+                origin: &[BigInt]) -> Option<bool> uses alloc, time, io {
+    let reach = run::reach(&r);
+    let limit = if reach > 65536 { reach } else { 65536usize };
+    let s = r.source;
+    let mut guide = run::new(s,&bounds,1024,limit);
+    let mut log: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut log,s.prefix);
+    for i in 0usize..s.prefix { vec_push(&mut log,obs[i]); }
+    if run::probe(&mut guide,&bounds,&mut log,&origin) != None {
+        let stop = rounds(&mut guide,&bounds,&mut log);
+    }
+    if !guide.oversized && guide.calls > 0 && !run::descent(&guide,&bounds,&log) {
+        let mut proposal: Vec<BigInt> = vec_new();
+        run::point(&guide,&log,guide.best,&mut proposal);
+        let before = r.best;
+        let id = run::probe(&mut r,&bounds,&mut obs,&proposal)?;
+        if r.best == before { r.doubt = 2; }
+    }
+    Some(true)
+}
+
+pub fn explore(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>,
+               origin: &[BigInt]) -> Option<bool> uses alloc, time, io {
+    let id = run::probe(&mut r,&bounds,&mut obs,&origin)?;
+    if r.guided {
+        let suggested = guided_start(&mut r,&bounds,&mut obs,&origin)?;
+    }
+    rounds(&mut r,&bounds,&mut obs)
+}
+
+#[test]
+fn exhausted_box_and_fixed_axis() uses alloc, time, io {
+    // Place the minimum outside a two-by-two box. The fixed middle
+    // coordinate must not take a slot in either active line.
+    let mut bounds: Vec<Axis> = vec_new();
+    let mut obs: Vec<BigInt> = vec_new();
+    let inst = families::instance(4,0,8,3,0,&mut bounds,&mut obs);
+    for j in 0usize..3 {
+        obs[j] = 5;
+        bounds[j] = Axis { lo: 0, hi: 1, lower: true, upper: true };
+    }
+    bounds[1] = Axis { lo: -2, hi: -2, lower: true, upper: true };
+    let mut start: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut start,3);
+    for j in 0usize..3 {
+        let side = bounds[j];
+        vec_push(&mut start,domain::origin(&side));
+    }
+    let first = families::objective(&inst,&obs,&start);
+    let trial = score::new(first,inst.optimum,true,false);
+    let source = score::Source { trial: trial, inst: inst, other: inst, method: 2,
+                                 inputs: 3, length: obs.len(), prefix: obs.len() };
+    let mut r = run::new(source,&bounds,12,0);
+    assert explore(&mut r,&bounds,&mut obs,&start) == None;
+    assert r.calls == 4 && r.best == 0 && r.source.trial.exact == 0;
+    for a in 0usize..2 {
+        for b in 0usize..2 {
+            start[0] = a as BigInt;
+            start[2] = b as BigInt;
+            assert run::known(&r,&obs,&start) != None;
+        }
+    }
+
+    // A line through observation zero cannot explain a move in an
+    // omitted coordinate, even if all its own knots still match.
+    let mut paths: Vec<Path> = vec_new();
+    let mut bank: Vec<Knot> = vec_new();
+    assert vec_try_reserve(&mut paths,1);
+    let empty = blank();
+    vec_push(&mut paths,empty);
+    let mut k: Vec<Knot> = vec_new();
+    let l = motion::axis(&r,&obs,0,0,&mut k);
+    let wells: Vec<Knot> = vec_new();
+    save(&mut paths,&mut bank,0,0,l,&k,&wells);
+    let axes = [0usize];
+    for i in 1usize..r.calls {
+        if run::input(&r,&obs,i,2) == 0 {
+            assert !recenter(&r,&obs,&axes,&mut paths,&mut bank,i);
+            assert paths[0].base == 0;
+        }
+    }
+}

@@ -1,0 +1,616 @@
+// The independent line and nearest-neighbor references from the original
+// arbitrary-precision study. The caller records the objective and applies
+// the same budget, target and lower-bound checks to every search method.
+use domain::Axis;
+
+pub struct Search {
+    axes: Vec<usize>,
+    axis: usize,
+    steps: usize,
+    joint: bool,
+    exhausted: usize,
+    cursor: Vec<usize>,
+    requested: usize,
+    valid: bool,
+    // Adjacent pairs on the last fitted line. Store indices into the
+    // immutable observations instead of copying unbounded coordinates.
+    home: usize,
+    direction: usize,
+    right: Vec<usize>,
+    order: Vec<usize>,
+    count: usize,
+    steepest: usize,
+    num: BigInt,
+    den: BigInt,
+}
+
+pub fn new(bounds: &[Axis]) -> Search uses alloc {
+    let mut axes: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut axes, bounds.len());
+    let mut valid = bounds.len() != 0;
+    let mut open = false;
+    for j in 0usize..bounds.len() {
+        let a = bounds[j];
+        if a.lower && a.upper {
+            if a.lo > a.hi { valid = false; }
+            if a.lo == a.hi { continue; }
+        } else { open = true; }
+        vec_push(&mut axes, j);
+    }
+    let joint = open && axes.len() > 1;
+    Search {
+        axes: axes, axis: 0, steps: 0, joint: joint, exhausted: usize::MAX,
+        cursor: vec_new(), requested: 0, valid: valid, home: 0, direction: usize::MAX,
+        right: vec_new(), order: vec_new(), count: 0, steepest: usize::MAX, num: 0, den: 1,
+    }
+}
+
+fn seen(points: &[BigInt], x: &[BigInt]) -> bool {
+    let d = x.len();
+    for i in 0usize..points.len()/d {
+        let mut equal = true;
+        for j in 0usize..d {
+            if points[i*d+j] != x[j] { equal = false; break; }
+        }
+        if equal { return true; }
+    }
+    false
+}
+
+fn joint_probe(bounds: &[Axis], round: usize, out: &mut [BigInt]) {
+    let step = ((round+3)/4) as BigInt;
+    for j in 0usize..bounds.len() {
+        let a = bounds[j];
+        let positive = round%4 == 1 || (round%4 == 3 && j%2 == 0) || (round%4 == 0 && j%2 == 1);
+        if a.lower && a.upper {
+            out[j] = if positive { a.hi } else { a.lo };
+        } else if a.lower {
+            out[j] = a.lo + (round as BigInt);
+        } else if a.upper {
+            out[j] = a.hi - (round as BigInt);
+        } else {
+            out[j] = if positive { step } else { -step };
+        }
+    }
+}
+
+fn on_line(points: &[BigInt], d: usize, a: usize, b: usize, j: usize) -> bool {
+    for k in 0usize..d {
+        if k != j && points[a*d+k] != points[b*d+k] { return false; }
+    }
+    true
+}
+
+fn knots(points: &[BigInt], d: usize, best: usize, j: usize) -> Vec<usize> uses alloc {
+    let mut rows: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut rows, points.len()/d);
+    for i in 0usize..points.len()/d {
+        if !on_line(&points, d, i, best, j) { continue; }
+        let mut at = rows.len();
+        vec_push(&mut rows, i);
+        while at > 0 && points[rows[at-1]*d+j] > points[i*d+j]
+            decreases at
+        {
+            rows[at] = rows[at-1];
+            at -= 1;
+        }
+        rows[at] = i;
+    }
+    rows
+}
+
+// Round the interpolated displacement relative to the middle knot.
+// Signed division truncates toward zero, including at a negative tie.
+fn vertex(x: BigInt, y: BigInt, m: BigInt, z: BigInt, w: BigInt, v: BigInt) -> Option<BigInt> {
+    let left = m - x;
+    let right = w - m;
+    let a = (y - z) * right;
+    let b = (v - z) * left;
+    let curvature = a + b;
+    if curvature <= 0 { return None; }
+    let delta = a * right - b * left;
+    let numerator = if delta < 0 { delta - curvature } else { delta + curvature };
+    Some(m + quotient::divide(numerator,curvature*2))
+}
+
+fn slope(s: &mut Search, rows: &[usize], points: &[BigInt], costs: &[BigInt],
+         d: usize, j: usize) -> bool {
+    // An existing slope remains maximal unless its own interval was
+    // split or a new interval has a greater rise per unit of width.
+    let mut reset = false;
+    for i in 1usize..rows.len() {
+        let l = rows[i-1];
+        if l == s.steepest && s.right[l] != rows[i] { reset = true; }
+    }
+    if reset {
+        s.steepest = usize::MAX;
+        s.num = 0;
+        s.den = 1;
+    }
+    let mut changed = reset;
+    for i in 1usize..rows.len() {
+        let l = rows[i-1];
+        let r = rows[i];
+        if !reset && s.right[l] == r { continue; }
+        let rise = domain::abs(costs[r]-costs[l]);
+        let width = points[r*d+j]-points[l*d+j];
+        if rise*s.den > width*s.num {
+            s.steepest = l;
+            s.num = rise;
+            s.den = width;
+            changed = true;
+        }
+        s.right[l] = usize::MAX;
+    }
+    changed
+}
+
+fn rate(s: &Search) -> BigInt {
+    if s.num == 0 { 1BigInt } else { s.num }
+}
+
+fn score(s: &Search, l: usize, points: &[BigInt], costs: &[BigInt], d: usize, j: usize) -> BigInt {
+    let r = s.right[l];
+    (costs[l]+costs[r])*s.den - rate(&s)*(points[r*d+j]-points[l*d+j])
+}
+
+fn insert(s: &mut Search, l: usize, points: &[BigInt], costs: &[BigInt], d: usize, j: usize) {
+    let value = score(&s, l, &points, &costs, d, j);
+    let mut lo = 0usize;
+    let mut hi = s.count;
+    while lo < hi
+        decreases hi - lo
+    {
+        let mid = lo + (hi-lo)/2;
+        let k = s.order[mid];
+        let prior = score(&s, k, &points, &costs, d, j);
+        if prior < value || (prior == value && points[k*d+j] < points[l*d+j]) {
+            lo = mid+1;
+        } else { hi = mid; }
+    }
+    let mut p = s.count;
+    while p > lo
+        decreases p
+    {
+        s.order[p] = s.order[p-1];
+        p -= 1;
+    }
+    s.order[lo] = l;
+    s.count += 1;
+}
+
+// Rank the gap crossings exactly. A new slope changes every score.
+// Otherwise the relative order of all unsplit gaps is unchanged.
+fn gap(s: &mut Search, rows: &[usize], points: &[BigInt], costs: &[BigInt],
+       best: usize, d: usize, j: usize) -> Option<BigInt> uses alloc {
+    let n = costs.len();
+    let added = n - s.right.len();
+    assert vec_try_reserve(&mut s.right, added);
+    assert vec_try_reserve(&mut s.order, added);
+    for i in s.right.len()..n {
+        vec_push(&mut s.right, usize::MAX);
+        vec_push(&mut s.order, 0usize);
+    }
+    if s.direction != j || !on_line(&points, d, s.home, best, j) {
+        s.home = best;
+        s.direction = j;
+        s.count = 0;
+        s.steepest = usize::MAX;
+        s.num = 0;
+        s.den = 1;
+        for i in 0usize..n { s.right[i] = usize::MAX; }
+    }
+    let rebuild = slope(&mut s, &rows, &points, &costs, d, j);
+    let mut kept = 0usize;
+    if !rebuild {
+        for i in 0usize..s.count {
+            let l = s.order[i];
+            if s.right[l] != usize::MAX {
+                s.order[kept] = l;
+                kept += 1;
+            }
+        }
+    }
+    s.count = kept;
+    for i in 1usize..rows.len() {
+        let l = rows[i-1];
+        let r = rows[i];
+        if !rebuild && s.right[l] == r { continue; }
+        s.right[l] = r;
+        if points[r*d+j]-points[l*d+j] > 1 {
+            insert(&mut s, l, &points, &costs, d, j);
+        }
+    }
+    if s.count == 0 { return None; }
+    let l = s.order[0];
+    let r = s.right[l];
+    let x = points[l*d+j];
+    let width = points[r*d+j] - x;
+    let num = rate(&s);
+    let step = quotient::divide(num*width+(costs[l]-costs[r])*s.den,num*2);
+    if step == 0 || step == width { return Some(x + (width >> 1)); }
+    Some(x + step)
+}
+
+fn line(s: &mut Search, bound: &Axis, points: &[BigInt], costs: &[BigInt],
+        best: usize, d: usize, j: usize) -> Option<BigInt> uses alloc {
+    let rows = knots(&points, d, best, j);
+    let n = rows.len();
+    let seed = points[j];
+    let l = points[rows[0]*d+j];
+    let h = points[rows[n-1]*d+j];
+    let left = if bound.lower { bound.lo } else { seed-1 };
+    let right = if bound.upper { bound.hi } else { seed+1 };
+    if l > left { return Some(left); }
+    if h < right { return Some(right); }
+    assert n >= 2;
+    let mut i = 0usize;
+    for k in 0usize..n {
+        if rows[k] == best { i = k; break; }
+    }
+    let descending = (i == 0 && !bound.lower && costs[best] < costs[rows[1]])
+        || (i+1 == n && !bound.upper && costs[best] < costs[rows[n-2]]);
+    if n >= 3 && (descending || n%2 == 0) {
+        let mid = if i == 0 { 1usize } else if i == n-1 { n-2 } else { i };
+        let a = rows[mid-1];
+        let b = rows[mid];
+        let c = rows[mid+1];
+        let fit = vertex(points[a*d+j], costs[a], points[b*d+j], costs[b], points[c*d+j], costs[c]);
+        match fit {
+            Some(x) => {
+                let inside = l < x && x < h;
+                let outside = (!bound.lower && x < l) || (!bound.upper && x > h);
+                if inside || (n == 3 && outside) {
+                    let mut measured = false;
+                    for k in 0usize..n {
+                        if points[rows[k]*d+j] == x { measured = true; break; }
+                    }
+                    if !measured { return Some(x); }
+                }
+            },
+            None => {},
+        }
+    }
+    // A positive decreasing line can suggest its zero crossing. The
+    // objective must still be measured there before it can win.
+    if descending && n <= 3 && costs[best] > 0 {
+        let x = points[best*d+j];
+        let other = if i == 0 { rows[1] } else { rows[n-2] };
+        let shift = quotient::divide((x - points[other*d+j]) * costs[best],costs[other]-costs[best]);
+        if shift != 0 { return Some(x + shift); }
+    }
+    let open = !bound.lower || !bound.upper;
+    if !descending && !(open && n%8 == 0) {
+        match gap(&mut s, &rows, &points, &costs, best, d, j) {
+            Some(x) => { return Some(x); },
+            None => {},
+        }
+    }
+    if !open { return None; }
+    let span = h-l;
+    let mut step = span;
+    if descending {
+        let bits = domain::bits(span);
+        let shift = if bits < 64 { bits } else { 64usize };
+        step = span << (shift as u32);
+    }
+    let left_side = if descending { i == 0 } else { seed-l < h-seed };
+    if bound.upper || (!bound.lower && left_side) { Some(l-step) } else { Some(h+step) }
+}
+
+// Only a finite box can exhaust all lines. Each coordinate's offset is
+// bounded by the number of measured points, regardless of the span.
+fn unused(s: &mut Search, bounds: &[Axis], points: &[BigInt], out: &mut [BigInt]) -> bool uses alloc {
+    let d = bounds.len();
+    if s.cursor.len() == 0 {
+        assert vec_try_reserve(&mut s.cursor, d);
+        for j in 0usize..d {
+            let a = bounds[j];
+            assert a.lower && a.upper;
+            vec_push(&mut s.cursor, 0usize);
+        }
+    }
+    for j in 0usize..d { out[j] = bounds[j].lo + (s.cursor[j] as BigInt); }
+    for i in 0usize..points.len()/d+1 {
+        if !seen(&points, &out) { return true; }
+        let mut j = 0usize;
+        while j < d && out[j] == bounds[j].hi {
+            j += 1;
+        }
+        if j == d { return false; }
+        for k in 0usize..j {
+            out[k] = bounds[k].lo;
+            s.cursor[k] = 0;
+        }
+        out[j] = out[j] + 1;
+        s.cursor[j] += 1;
+    }
+    false
+}
+
+fn propose(s: &mut Search, bounds: &[Axis], points: &[BigInt], costs: &[BigInt],
+           best: usize, out: &mut [BigInt]) -> bool uses alloc {
+    let n = costs.len();
+    let d = bounds.len();
+    if n == 0 {
+        for j in 0usize..d {
+            let a = bounds[j];
+            out[j] = domain::origin(&a);
+        }
+        return true;
+    }
+    if s.joint && n%8 == 0 && n-best >= 8 {
+        joint_probe(&bounds, n/8, &mut out);
+        if !seen(&points, &out) { return true; }
+    }
+    let active = s.axes.len();
+    if s.exhausted != best {
+        for k in 0usize..active {
+            let j = s.axes[s.axis];
+            let a = bounds[j];
+            let proposal = line(&mut s, &a, &points, &costs, best, d, j);
+            s.steps += 1;
+            if s.steps == 4 || proposal == None {
+                s.steps = 0;
+                s.axis = (s.axis+1)%active;
+            }
+            match proposal {
+                Some(x) => {
+                    for t in 0usize..d { out[t] = points[best*d+t]; }
+                    out[j] = x;
+                    return true;
+                },
+                None => {},
+            }
+        }
+        s.exhausted = best;
+    }
+    unused(&mut s, &bounds, &points, &mut out)
+}
+
+pub fn next(s: &mut Search, bounds: &[Axis], points: &[BigInt], costs: &[BigInt],
+            best: usize, out: &mut [BigInt]) -> bool uses alloc {
+    let d = bounds.len();
+    let n = costs.len();
+    if !s.valid || d == 0 || d != out.len() || points.len()%d != 0 || points.len()/d != n
+        || n != s.requested || (n != 0 && best >= n) { return false; }
+    if !propose(&mut s, &bounds, &points, &costs, best, &mut out) { return false; }
+    assert !seen(&points, &out);
+    s.requested += 1;
+    true
+}
+
+// Pool rows keep their original identity even when their coordinates
+// coincide. The nearest observation and one maximizing axis suffice
+// to recover each candidate's distance on the next call.
+pub struct Pool {
+    scale: Vec<usize>,
+    neighbor: Vec<usize>,
+    axis: Vec<usize>,
+    requested: usize,
+    chosen: usize,
+}
+
+pub fn new_pool(rows: &[BigInt], d: usize) -> Pool uses alloc {
+    let mut p = Pool {
+        scale: vec_new(), neighbor: vec_new(), axis: vec_new(), requested: 0, chosen: 0,
+    };
+    if d == 0 || rows.len() == 0 || rows.len()%d != 0 { return p; }
+    let count = rows.len()/d;
+    assert vec_try_reserve(&mut p.scale, d);
+    for j in 0usize..d {
+        let mut low = rows[j];
+        let mut high = low;
+        for i in 1usize..count {
+            let x = rows[i*d+j];
+            if x < low { low = x; }
+            if x > high { high = x; }
+        }
+        vec_push(&mut p.scale, domain::bits(high-low));
+    }
+    assert vec_try_reserve(&mut p.neighbor, count);
+    assert vec_try_reserve(&mut p.axis, count);
+    for i in 0usize..count {
+        vec_push(&mut p.neighbor, 0usize);
+        vec_push(&mut p.axis, 0usize);
+    }
+    p
+}
+
+fn compare(x: BigInt, y: BigInt) -> i64 {
+    if x < y { -1i64 } else if x == y { 0i64 } else { 1i64 }
+}
+
+// Compare a/2^shift to b. Only align the full significands when the
+// integer parts match. The shifted word then fits in the width of a.
+fn aligned(a: BigInt, b: BigInt, shift: usize) -> i64 {
+    let whole = a >> (shift as u32);
+    if whole != b { return compare(whole, b); }
+    compare(a, b << (shift as u32))
+}
+
+fn distance(x: BigInt, sx: usize, y: BigInt, sy: usize) -> i64 {
+    if sx == sy || x == 0 || y == 0 { return compare(x, y); }
+    if sx > sy { aligned(x, y, sx-sy) } else { -aligned(y, x, sy-sx) }
+}
+
+fn difference(a: BigInt, b: BigInt) -> BigInt {
+    if a < b { b-a } else { a-b }
+}
+
+pub fn pool(p: &mut Pool, rows: &[BigInt], d: usize, indices: &[usize], costs: &[BigInt],
+            best: usize) -> usize uses alloc {
+    let n = indices.len();
+    let count = p.neighbor.len();
+    if d == 0 || d != p.scale.len() || rows.len()%d != 0 || rows.len()/d != count
+        || n >= count || n != costs.len() || n != p.requested
+        || (n > 0 && (best >= n || indices[n-1] != p.chosen)) { return usize::MAX; }
+    let mut chosen = 0usize;
+    if n > 0 {
+        let last = indices[n-1];
+        let mut winner = usize::MAX;
+        let mut width = 0usize;
+        let mut farthest = 0BigInt;
+        for i in 0usize..count {
+            if p.neighbor[i] == usize::MAX { continue; }
+            let mut axis = 0usize;
+            let mut delta = difference(rows[i*d], rows[last*d]);
+            for j in 1usize..d {
+                let change = difference(rows[i*d+j], rows[last*d+j]);
+                if distance(change, p.scale[j], delta, p.scale[axis]) >= 0 {
+                    delta = change;
+                    axis = j;
+                }
+            }
+            let mut nearest = n-1;
+            if n > 1 {
+                let earlier = p.neighbor[i];
+                let k = p.axis[i];
+                let prior = difference(rows[i*d+k], rows[indices[earlier]*d+k]);
+                if distance(delta, p.scale[axis], prior, p.scale[k]) >= 0 {
+                    nearest = earlier;
+                    delta = prior;
+                    axis = k;
+                }
+            }
+            p.neighbor[i] = nearest;
+            p.axis[i] = axis;
+            // Lower predicted cost wins, then greater distance. Every
+            // fourth proposal after the opener ignores predicted cost.
+            let mut take = winner == usize::MAX;
+            if !take {
+                if n%4 == 0 || costs[nearest] == costs[winner] {
+                    take = distance(delta, p.scale[axis], farthest, width) > 0;
+                } else {
+                    take = costs[nearest] < costs[winner];
+                }
+            }
+            if take {
+                chosen = i;
+                winner = nearest;
+                farthest = delta;
+                width = p.scale[axis];
+            }
+        }
+        if winner == usize::MAX { return usize::MAX; }
+    }
+    p.chosen = chosen;
+    p.neighbor[chosen] = usize::MAX;
+    p.requested += 1;
+    chosen
+}
+
+#[test]
+fn finite_lines_fall_back_to_the_first_unseen_point() uses alloc {
+    let mut bounds: Vec<Axis> = vec_new();
+    assert vec_try_reserve(&mut bounds, 2);
+    vec_push(&mut bounds, Axis { lo: 0, hi: 1, lower: true, upper: true });
+    vec_push(&mut bounds, Axis { lo: -1, hi: 1, lower: true, upper: true });
+    let mut x: Vec<BigInt> = vec_new();
+    let mut points: Vec<BigInt> = vec_new();
+    let mut costs: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut x, 2);
+    assert vec_try_reserve(&mut points, 12);
+    assert vec_try_reserve(&mut costs, 6);
+    vec_push(&mut x, 0BigInt);
+    vec_push(&mut x, 0BigInt);
+    let mut s = new(&bounds);
+    let expected = [1i64,0, 0,0, 1,-1, 1,1, 0,-1, 0,1];
+    for i in 0usize..6 {
+        assert next(&mut s, &bounds, &points, &costs, 0, &mut x);
+        for j in 0usize..2 {
+            assert x[j] == expected[2*i+j] as BigInt;
+            vec_push(&mut points, x[j]);
+        }
+        assert !next(&mut s, &bounds, &points, &costs, 0, &mut x);
+        vec_push(&mut costs, 7BigInt);
+    }
+    assert !next(&mut s, &bounds, &points, &costs, 0, &mut x);
+}
+
+#[test]
+fn open_line_fits_and_downhill_growth() uses alloc {
+    let target = (1BigInt << 256)+3;
+    assert vertex(-1, 1, 0, 1, 1, 3) == Some(-1BigInt);
+    assert vertex(-1, 3, 0, 1, 1, 1) == Some(1BigInt);
+    assert vertex(-1, 2, 0, 1, 1, 0) == None;
+    for kind in 0usize..3 {
+        let mut bounds: Vec<Axis> = vec_new();
+        assert vec_try_reserve(&mut bounds, 1);
+        vec_push(&mut bounds, Axis { lo: 0, hi: 0, lower: kind == 1, upper: false });
+        let mut s = new(&bounds);
+        let mut x: Vec<BigInt> = vec_new();
+        let mut points: Vec<BigInt> = vec_new();
+        let mut costs: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut x, 1);
+        assert vec_try_reserve(&mut points, 6);
+        assert vec_try_reserve(&mut costs, 6);
+        vec_push(&mut x, 0BigInt);
+        let mut best = 0usize;
+        let growth = [0i64,-1,1,9,169,43689];
+        let calls = if kind == 0 { 4usize } else if kind == 1 { 3usize } else { 6usize };
+        for i in 0usize..calls {
+            assert next(&mut s, &bounds, &points, &costs, best, &mut x);
+            let error = target - x[0];
+            let cost = if kind == 0 { error*error } else if kind == 1 { error } else { -x[0] };
+            if kind == 2 { assert x[0] == growth[i] as BigInt; }
+            if i > 0 && cost < costs[best] { best = i; }
+            vec_push(&mut points, x[0]);
+            vec_push(&mut costs, cost);
+        }
+        if kind != 2 { assert points[best] == target; }
+    }
+}
+
+#[test]
+fn equal_crossings_keep_the_leftmost_gap() uses alloc {
+    let mut bounds: Vec<Axis> = vec_new();
+    assert vec_try_reserve(&mut bounds, 1);
+    vec_push(&mut bounds, Axis { lo: 0, hi: 32, lower: true, upper: true });
+    let mut s = new(&bounds);
+    let mut x: Vec<BigInt> = vec_new();
+    let mut points: Vec<BigInt> = vec_new();
+    let mut costs: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut x, 1);
+    assert vec_try_reserve(&mut points, 33);
+    assert vec_try_reserve(&mut costs, 33);
+    vec_push(&mut x, 0BigInt);
+    let expected = [16usize,0,32,8,24,4,12,20,28,2,6,10,14,18,22,26,30];
+    for i in 0usize..33 {
+        assert next(&mut s, &bounds, &points, &costs, 0, &mut x);
+        if i < expected.len() { assert x[0] == expected[i] as BigInt; }
+        else { assert x[0] == (2*(i-17)+1) as BigInt; }
+        vec_push(&mut points, x[0]);
+        vec_push(&mut costs, 0BigInt);
+    }
+    assert !next(&mut s, &bounds, &points, &costs, 0, &mut x);
+}
+
+#[test]
+fn pool_keeps_feature_duplicates_and_earliest_neighbors() uses alloc {
+    let hi = 1BigInt << 512;
+    assert distance(hi, 512, 1, 0) == 0;
+    assert distance(hi+1, 512, 1, 0) > 0;
+    assert distance(1, 0, hi+1, 512) < 0;
+    assert distance(hi-1, 512, 1, 0) < 0;
+    let input = [0usize,10,4,5,8,2,4];
+    let values = [100usize,10,1,1,1000,5,100];
+    let expected = [0usize,1,4,2,5,3,6];
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut indices: Vec<usize> = vec_new();
+    let mut costs: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows, 7);
+    assert vec_try_reserve(&mut indices, 7);
+    assert vec_try_reserve(&mut costs, 7);
+    for i in 0usize..7 { vec_push(&mut rows, input[i] as BigInt); }
+    let mut p = new_pool(&rows, 1);
+    let mut best = 0usize;
+    for i in 0usize..7 {
+        let index = pool(&mut p, &rows, 1, &indices, &costs, best);
+        assert index == expected[i];
+        vec_push(&mut indices, index);
+        vec_push(&mut costs, values[index] as BigInt);
+        if costs[i] < costs[best] { best = i; }
+    }
+    assert pool(&mut p, &rows, 1, &indices, &costs, best) == usize::MAX;
+}

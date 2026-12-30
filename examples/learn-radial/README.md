@@ -87,9 +87,9 @@ label orientations. Each additional identical response eliminates some
 possibilities. The first different response ends this phase.
 
 ```sh
-cargo build --release --locked -p makoto-learn --example radial_cover
-trainer="$tools/examples/radial_cover"
-"$trainer" | cmp - crates/makoto-learn/src/radial/queries/cover.rs
+trainer="$out/cover"
+sh selfhost/learn/radial/build.sh target/selfhost/makoto-seed "$trainer" cover
+"$trainer" | cmp - selfhost/learn/radial/plan.mkt
 "$trainer" --csv > "$out/cover.csv"
 "$trainer" --static > "$out/initial-ranking.csv"
 ```
@@ -98,6 +98,15 @@ The CSV columns after the coordinates give the training count before
 a probe, the number it distinguishes and the number still unresolved.
 They start after the nine shared probes. The static control ranks all
 later points once, using the scores after those nine probes.
+
+The [trainer](../../selfhost/learn/radial/cover.mkt) is written in Makoto
+and needs only the [self-hosted seed](../../selfhost/README.md#start-without-rust)
+and a C11 compiler. To check every probe order, including the
+[clipped one](../../docs/learn.md#search-for-clipped-or-intact-thin-bands), run
+
+```sh
+sh selfhost/learn/radial/check.sh target/selfhost/makoto-seed
+```
 
 With a cap of 96, the four `thin` cases in `--fresh` first changed label
 at probes 42, 8, 35 and 7. All four fitted functions were exact by probes
