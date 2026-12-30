@@ -5225,6 +5225,21 @@ theorem](HostMixedShutdownJointResponse.lean) requires the checked
 handoff, a successful replay to that wait and the local inspection.
 The bound measures successful turns, excluding elapsed wall time.
 
+[Generated service goals](HostFlowDynamicGenerated.lean) start
+from the Core bytes alone. The check decodes the program, regenerates
+the packet, checks the internal call laws and computes the remaining
+task entries. Given validity of every public claim for every model
+of the program equations, an empty list gives the source transcript
+certificate for every driver. Neither an observer nor a receipt is
+an input to this implication. [A separate theorem](HostFlowDynamicGeneratedReceipt.lean)
+obtains that validity from matching checked evidence.
+
+[The corpus check](HostFlowDynamicGeneratedProbe.lean) found 847 public
+claims, five internal call laws and 74 bodies. Fourteen packages had
+no remaining entry. Echo retained only the parent at slot 10. The
+inspection can reject a program. Its success alone does not prove
+the public claims or cover arbitrary rules version 2 programs.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

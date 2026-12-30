@@ -37965,7 +37965,8 @@ and test the listener's startup inputs.
 
 ```sh
 export LEAN_PATH=/tmp/s1-task-levels
-for name in HostFlowDynamicInventoryProbe HostFlowDynamicServicesProbe \
+for name in HostFlowDynamicGeneratedProbe \
+    HostFlowDynamicInventoryProbe HostFlowDynamicServicesProbe \
     HostFlowDynamicRowsProbe HostFlowDynamicMixedProbe HostFlowDynamicReducedProbe; do
   lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
     "$audit/$name.lean" /tmp/s1-task/inputs || exit 1
@@ -38412,6 +38413,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   bounds the first wake by the remaining worker turns plus one
   when that window passes. It does not assume fairness or a
   terminating listener. The general prefix premise remains open.
+* [Core-only inspection](../formal/lean/audit/S1/HostFlowDynamicGenerated.lean)
+  regenerated 847 public claims and five call laws over 74 bodies.
+  Fourteen packages have no residual task. Echo retains slot 10.
+  Validity of all public goals in all models is still required.
+  [The receipt theorem](../formal/lean/audit/S1/HostFlowDynamicGeneratedReceipt.lean)
+  supplies it when a matching receipt verifies. The probe refused
+  15 changed byte streams, five invalid roots and five false call laws.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38451,8 +38459,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 13,044 declarations and 3,340 named conclusions
-in 1,059 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 13,070 declarations and 3,356 named conclusions
+in 1,063 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
