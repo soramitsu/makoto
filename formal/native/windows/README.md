@@ -109,17 +109,22 @@ following commands. Delete it after changing a checker or the standard
 library. `MAKOTO_DRIVER` selects a prepared driver. Without it the hosts
 prepare one from the bootstrap snapshot.
 
+`approval.sh scope` is the exception. It checks the delegated scope on the
+producer before a compiler exists, so it runs no Makoto program. It
+rebuilds the scope with jq and a SHA-256 tool. Qualification compares the
+external pin again with the Makoto policy reader. Keep the two apart.
+
 The [process host test](host/test.sh) replaces Lean and the Windows
 programs with models. It checks which modules reach Lean, in which order
 and with which source, and that each modeled failure stops the command. It
 proves nothing about a module. It also starts the hosts with `bash` and
 `dash` when they are installed. One case changes a digit of a reviewer
 signature in both an archive and the signature file, so that only OpenSSL
-can notice. Other cases repeat names in the signature files and stop the
-interpreter. Set `CLANG` to a Clang that targets Windows to check the
-service objects too. The [observer](host/observer.c) makes the Kernel32
-checks that a shell cannot. It has compiled for both targets and still
-needs its first run on Windows.
+can notice. Other cases repeat names in the signature files, stop the
+interpreter and check the delegated scope. Set `CLANG` to a Clang that
+targets Windows to check the service objects too. The
+[observer](host/observer.c) makes the Kernel32 checks that a shell cannot.
+It has compiled for both targets and still needs its first run on Windows.
 
 `--unsigned` explicitly trusts the local producer. Use it only with trusted
 exports. The driver records that choice in `results.json`. Use `--jobs 1` to

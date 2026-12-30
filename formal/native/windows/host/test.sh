@@ -267,6 +267,66 @@ for shell in $shells; do
 done
 echo "Checked a synthetic archive and refused a forged signature and repeated names in each of: $shells."
 
+# The scope check runs before a compiler exists. Leave it only jq, a hash
+# tool and basic utilities. The Makoto policy reader, which the check must
+# not use, computes the pin that has to be accepted.
+scoped=$tmp/scoped/formal/native/windows files=$tmp/scoped/scripts/windows-reviews
+mkdir -p "$scoped" "$tmp/scoped/scripts" basic
+cp -R "$hosts/host" "$hosts/approval.sh" "$scoped/"
+cp -R "$root/scripts/windows-reviews" "$files"
+for name in cat cmp cut dirname jq mkdir mktemp rm sha256sum shasum tr uname; do
+    if tool=$(command -v "$name"); then ln -s "$tool" "basic/$name"; fi
+done
+scope() {
+    env -i PATH="$tmp/basic" TMPDIR="$tmp" ${1:+"MAKOTO_WINDOWS_DELEGATED_REVIEW=$1"} \
+        "$(command -v "$shell")" "$scoped/approval.sh" scope
+}
+restore() { cp "$root/scripts/windows-reviews/$1" "$files/$1"; }
+differs='Windows contributor review differs from the externally approved scope'
+approved=$("$policy_reader" scope "$files")
+case $approved in *0) altered=${approved%?}1 ;; *) altered=${approved%?}0 ;; esac
+for shell in $shells; do
+    same "$(scope "$approved")" ''
+    refuse 1 "$differs" scope "$altered"
+    refuse 1 'missing MAKOTO_WINDOWS_DELEGATED_REVIEW' scope ''
+    for name in console crypto echo files gate tls; do
+        # Both readers must agree on escapes, line ends and other scripts.
+        printf '# \001\037\177\r\n# "\\\t\303\251\351\233\252\360\237\230\200\r' >>"$files/policies/$name.toml"
+        refuse 1 "$differs" scope "$approved"
+        scope "$("$policy_reader" scope "$files")"
+        restore "policies/$name.toml"
+    done
+    for name in signatures provider-signatures; do
+        file=$files/$name.json
+        jq '.approvals|=map_values(.digest|=(if startswith("0") then "1" else "0" end)+.[1:])' "$file" >edited
+        cp edited "$file"
+        refuse 1 "$differs" scope "$approved"
+        scope "$("$policy_reader" scope "$files")"
+        restore "$name.json"
+        # An ordinary reader would keep the last name and accept the pin.
+        jq -c . "$file" | sed 's/"approvals":{/"approvals":{},&/' >edited
+        cp edited "$file"
+        refuse 1 'duplicate JSON key approvals' scope "$approved"
+        jq -c . "$root/scripts/windows-reviews/$name.json" | sed 's/"digest":/"digest":"0",&/' >"$file"
+        refuse 1 'duplicate JSON key digest' scope "$approved"
+        printf '{' >"$file"
+        refuse 1 "invalid JSON in $file" scope "$approved"
+        # jq would not see the text after a NUL byte.
+        { cat "$root/scripts/windows-reviews/$name.json"; printf '\000text'; } >"$file"
+        refuse 1 "invalid JSON in $file" scope "$approved"
+        printf '{"reviewer":1}' >"$file"
+        refuse 1 "unexpected number or character in $file" scope "$approved"
+        restore "$name.json"
+    done
+    file=$files/policies/tls.toml
+    printf '# \377\n' >>"$file"
+    refuse 1 "invalid UTF-8 in $file" scope "$approved"
+    rm "$file"
+    refuse 1 "missing input $file" scope "$approved"
+    restore policies/tls.toml
+done
+echo "Checked the contributor scope without a Makoto program in each of: $shells."
+
 # Run the complete scheduler probe on modeled Windows programs. Check
 # their order and refuse each wrong history, file, status and walk result.
 printf '{"mode":"files"}' >request

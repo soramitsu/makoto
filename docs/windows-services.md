@@ -271,7 +271,9 @@ CI runs both architectures with [console and services signatures](../scripts/win
 variable `MAKOTO_WINDOWS_DELEGATED_REVIEW` pins a SHA-256 digest of both
 signature collections, including reviewer keys and subject digests, and all
 six policy files. [The review checker](../formal/native/windows/approval.sh)
-compares this value before the native builds and again at qualification.
+rebuilds and compares this value with jq before the native builds, when no
+compiler exists yet. Qualification compares it again with the Makoto policy
+reader.
 The pin must come from the approved review packet outside the candidate
 checkout. A change to the scope requires a fresh review.
 
