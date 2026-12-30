@@ -63,7 +63,16 @@ observe() {
     branch_canonical "$work/logs" "$work/reports"
 }
 source=$work/branch-operands.json
-symbolic() { "$py" -OB "$here/execute_bodies.py" "$@"; }
+# The prepared driver has no room for std::sail_syntax. Kamotsu builds this one.
+symbolic() {
+    if [ -z "${BODY_EXECUTION:-}" ]; then
+        BODY_EXECUTION=$work/body_execution/target/debug/body_execution
+        mkdir "$work/body_execution"
+        cp -R "$here/body_execution/src" "$here/body_execution/Kamotsu.toml" "$work/body_execution/"
+        "${KAMOTSU:-kamotsu}" --package "$work/body_execution" build >&2
+    fi
+    sh "$here/body_execution/run.sh" "$BODY_EXECUTION" "$@"
+}
 project() {
     snapshot=${SAIL_SNAPSHOT:-$(build sail_snapshot)}
     mkdir "$work/model"
@@ -72,7 +81,7 @@ project() {
     "$snapshot" model "$work/model/raw" "$work/model"
     "$terms" pairs "$1" "$work/model/armv9.c" >"$work/pairs"
     "$terms" "$3" "$work/observations" "$work/pairs" >"$work/jobs"
-    symbolic --states "$work/jobs" >"$work/states"
+    symbolic states "$work/jobs" >"$work/states"
     "$terms" "$4" "$work/observations" "$work/states"
 }
 
@@ -104,9 +113,9 @@ if [ -n "$(get controls)" ]; then
         fi
     fi
     terms=${BRANCH_TERMS:-$(build branch_terms)}
-    symbolic --expressions "$work/expressions" >"$work/symbols"
+    symbolic expressions "$work/expressions" >"$work/symbols"
     "$terms" mini "$work/features" >"$work/jobs"
-    symbolic --states "$work/jobs" >"$work/states"
+    symbolic states "$work/jobs" >"$work/states"
     "$terms" examples "$work/symbols" "$work/jobs" "$work/states" >"$work/examples"
     if [ -f "$work/pins" ]; then
         jq -Rc . "$work/pins" | jq -cs . >"$work/archive"

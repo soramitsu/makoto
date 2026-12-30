@@ -37,7 +37,7 @@ the revised readers and native packages against separate hashes.
 Use the pinned unmodified 0.19 emission whose SHA-256 is ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748. Set arm to the source directory containing src and c, lib to the Sail runtime, gmp to the GMP prefix, lean_bin to Lean 4.30.0's executable directory and work to private scratch. Run from formal/native/reconciliation or the evidence directory.
 
 ~~~bash
-python3 -BO thumb_condition.py \
+sh thumb_condition.sh \
   --arm "$arm" --model "$arm/c/armv9.c" --runtime "$lib" --gmp "$gmp" \
   --lean-bin "$lean_bin" --output "$work/condition"
 ~~~
