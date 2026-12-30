@@ -1,0 +1,157 @@
+// Project the exception classifiers for the reader exception_classes.
+use graph::Heading;
+use graph::heading;
+use model::rows;
+use scan::halt;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::find;
+use std::json_pool::array;
+use std::json_pool::encoded;
+use std::json_pool::get;
+use std::json_pool::length;
+use std::json_string::encode_ascii;
+use std::sail_syntax::Reader;
+use std::sail_syntax::at;
+use std::sail_syntax::complete;
+use std::sail_syntax::control;
+use std::sail_syntax::expect;
+use std::sail_syntax::statement;
+use terms::spelling;
+use width::adjusted;
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let own = encode_ascii(&text)?;
+    put(&mut out,&own);
+    Some(())
+}
+
+// [result, name, [[type, name], ...]]
+fn head_text(out: &mut Writer, h: &Heading) -> Option<()> uses alloc {
+    if h.kinds.len() == 0 { return None; }
+    put(&mut out,b"[");
+    quote(&mut out,&h.kinds[0])?;
+    put(&mut out,b",");
+    quote(&mut out,&h.name)?;
+    put(&mut out,b",[");
+    for i in 0usize..h.names.len() {
+        if i+1 >= h.kinds.len() || i >= h.names.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        quote(&mut out,&h.kinds[i+1])?;
+        put(&mut out,b",");
+        quote(&mut out,&h.names[i])?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+fn failed(p: &Reader, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    if p.error.len() != 0 { halt(&mut why,&p.error,b"")?; }
+    None
+}
+
+// The register that holds the class: the output of the second to last
+// statement before the branches.
+fn target(p: &Reader, prefix: &[usize]) -> Option<Vec<u8>> uses alloc {
+    if prefix.len() < 2 { return None; }
+    let row = prefix[prefix.len()-2];
+    let call = get(&p.terms,row,1)?;
+    let args = get(&p.terms,call,2)?;
+    let first = get(&p.terms,args,0)?;
+    let key = get(&p.terms,first,1)?;
+    spelling(&p,key)
+}
+
+pub fn classifier(text: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mark = b"  struct ztuple_z8z5izCz0z5bv1z9 ";
+    let cut = find(&text,&mark,0);
+    if cut >= text.len() || text.len()-cut < mark.len() { halt(&mut why,b"not enough values to unpack (expected 2, got 1)",b"")?; }
+    if cut >= text.len() || text.len()-cut < mark.len() { return None; }
+    let mut p = control(&text[0..cut],true);
+    let made = heading(&mut p);
+    let mut out = writer();
+    put(&mut out,b"[");
+    match made { Some(h) => { head_text(&mut out,&h)?; }, None => { failed(&p,&mut why)?; }, }
+    let open = expect(&mut p,b"{");
+    if open == None { failed(&p,&mut why)?; }
+    let mut labels = false;
+    if at(&p,0,b"__label__") {
+        let none = statement(&mut p);
+        match none { Some(id) => { labels = length(&p.terms,id) == Some(0); }, None => { failed(&p,&mut why)?; }, }
+    }
+    if !labels { halt(&mut why,b"function labels",b"")?; }
+    let mut prefix: Vec<usize> = vec_new();
+    let mut fuel = p.words.len();
+    while !at(&p,0,b"{") && fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        let step = statement(&mut p);
+        match step {
+            Some(id) => {
+                let n = length(&p.terms,id)?;
+                for i in 0usize..n {
+                    let row = get(&p.terms,id,i)?;
+                    let room = vec_try_reserve(&mut prefix,1);
+                    if !room { return None; }
+                    vec_push(&mut prefix,row);
+                }
+            },
+            None => { failed(&p,&mut why)?; },
+        }
+    }
+    let code = rows(&mut p,&mut why)?;
+    let own = target(&p,&prefix);
+    let register = match own { Some(v) => v, None => { halt(&mut why,b"EC register",b"")?; return None; }, };
+    let before = array(&mut p.terms,&prefix)?;
+    let first = encoded(&p.terms,before)?;
+    let second = encoded(&p.terms,code)?;
+    put(&mut out,b",");
+    put(&mut out,&first);
+    put(&mut out,b",");
+    put(&mut out,&second);
+    put(&mut out,b",[");
+    let mut any = false;
+    fuel = p.words.len();
+    while at(&p,0,b"{") && fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        let inner = rows(&mut p,&mut why)?;
+        let values = adjusted(&mut p,inner,&register,&name,&mut why)?;
+        if any { put(&mut out,b","); }
+        any = true;
+        put(&mut out,&values);
+    }
+    if !complete(&p) { halt(&mut why,b"unexpected adjustment",b"")?; }
+    put(&mut out,b"],");
+    quote(&mut out,&text[cut+mark.len()..text.len()])?;
+    put(&mut out,b"]");
+    let doc = finish(out)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}
+
+pub fn forward(text: &[u8], flat: bool, reason: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut p = control(&text,true);
+    let made = heading(&mut p);
+    let mut out = writer();
+    match made { Some(h) => { head_text(&mut out,&h)?; }, None => { failed(&p,&mut why)?; }, }
+    let code = rows(&mut p,&mut why)?;
+    if !complete(&p) { halt(&mut why,&reason,b"")?; }
+    let steps = encoded(&p.terms,code)?;
+    let head = finish(out)?;
+    if head.len() < 2 { return None; }
+    let mut all = writer();
+    if flat { put(&mut all,&head[0..head.len()-1]); } else { put(&mut all,b"["); put(&mut all,&head); }
+    put(&mut all,b",");
+    put(&mut all,&steps);
+    put(&mut all,b"]");
+    let doc = finish(all)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}

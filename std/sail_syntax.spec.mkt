@@ -18,12 +18,15 @@ use std::json_pool::entries;
 /// The words end with `<end>`. Pos counts words. Set execution to give an
 /// undefined value the width of its declaration, and indexed to read
 /// nested targets such as `x[a][b] = y`. A refusal leaves its text in
-/// error and every later read fails.
+/// error and every later read fails. The function control sets control
+/// for the grammar of the step functions and labels to those declared.
 pub struct Reader {
     pub c: bool,
     pub execution: bool,
     pub indexed: bool,
+    pub control: bool,
     pub words: Vec<Vec<u8>>,
+    pub labels: Vec<Vec<u8>>,
     pub pos: usize,
     pub width: Option<usize>,
     pub error: Vec<u8>,
@@ -32,8 +35,8 @@ pub struct Reader {
 
 /// A reader at one position, for examples.
 pub spec fn sample(c: bool, words: Vec<Vec<u8>>, pos: usize, error: Vec<u8>, terms: Table) -> Reader {
-    Reader { c:c, execution:false, indexed:false, words:words, pos:pos, width:None, error:error,
-             terms:terms }
+    Reader { c:c, execution:false, indexed:false, control:false, words:words, labels:[], pos:pos,
+             width:None, error:error, terms:terms }
 }
 
 /// Split UTF-8 text into words. C drops block comments and Sail keeps
@@ -43,6 +46,25 @@ pub fn reader(text: &[u8], c: bool) -> Reader
     ensures result.c == c && result.pos == 0 && !result.execution && !result.indexed;
 example reader(b"",true) admits sample(true,[[60,101,110,100,62]],0,[],empty_table());
 example reader(b"",true) forbids sample(false,[],0,[],empty_table());
+
+/// Read the wrappers around instruction decoding. Sail gains lexical
+/// handlers, returns, rethrows, option matches, field assignments and the
+/// fixed statements that update EDSCR, advance the PC and stop the
+/// emulator. Its line comments are dropped. C labels must be declared
+/// before use, and a declared pair becomes a `pair` value. Accesses
+/// through current_exception become the reserved names exceptionTag,
+/// exceptionPayload and currentException, the literal -1 minusOne and
+/// the stop opcode magicValue.
+///
+/// Statements add `try` (body, handlers), `advance`, `return`, `throw`,
+/// `exit` and `print`. A handler is [bindings, test, body], where a
+/// missing test is null.
+pub fn control(text: &[u8], c: bool) -> Reader
+    uses alloc
+    ensures result.control;
+example control(b"",true) admits Reader { c:true, execution:false, indexed:false, control:true,
+    words:[[60,101,110,100,62]], labels:[], pos:0, width:None, error:[], terms:empty_table() };
+example control(b"",true) forbids sample(true,[],0,[],empty_table());
 
 /// Start again with each occurrence of a phrase replaced, from left to
 /// right. Phrases are words separated by single spaces. In before, a
@@ -55,7 +77,8 @@ example reader(b"",true) forbids sample(false,[],0,[],empty_table());
 pub fn substitute(p: &Reader, before: &[u8], after: &[u8]) -> Option<Reader>
     uses alloc
     ensures match result {
-        Some(q) => q.c == p.c && q.pos == 0 && q.execution == p.execution && q.indexed == p.indexed,
+        Some(q) => q.c == p.c && q.pos == 0 && q.execution == p.execution && q.indexed == p.indexed
+                   && q.control == p.control,
         None => true,
     };
 example substitute(sample(false,[[97],[46],[98],[60,101,110,100,62]],0,[],empty_table()),b"a . ?",b"a.?")

@@ -1,6 +1,6 @@
 # ARM wrapper correspondence after compiler repair
 
-The wrapper check in [top_variant.py](top_variant.py) reads an emission built with [the Sail 0.19 compiler patch](sail-runtime-reads.patch). The Arm model source stays at the same revision as the [original wrapper comparison](top-control.md). This receipt is independent of the earlier C edits. The historical wrapper proof supplies a reference for an additional equality check.
+The wrapper check in [top_variant.sh](top_variant.sh) reads an emission built with [the Sail 0.19 compiler patch](sail-runtime-reads.patch). The Arm model source stays at the same revision as the [original wrapper comparison](top-control.md). This receipt is independent of the earlier C edits. The historical wrapper proof supplies a reference for an additional equality check.
 
 The completed qualification indexed 15,387 definitions in 162,077,784 bytes and checked 85 integer and bit-vector scratch bindings in the selected definitions. All 121 proof dependency checks and all 12 leanchecker runs passed.
 
@@ -26,7 +26,7 @@ In the emitted instruction wrapper, a nonmatching exception now exits through th
 
 Within NiuePay.TopControl, patched_source proves that the new C trees equal the exposed source trees. Exposing the source splits out its two PC choices and drops its identity marker for unmatched propagation. The earlier eval_expose theorem proves this transformation preserves evaluation. The patched_unrestricted theorem yields equality of both executions for every external handler and depth, including thrown errors and termination. The checked guard used for the original emission is absent from this statement. The patched_corrected theorem separately compares with the manual wrapper repair.
 
-The patched_dispatch theorem composes the result with a pointwise decoder equality for all ISA names, words and SEE values, given common body and other-call handlers. The patched_step theorem gives a seven-level step bound when the external handler terminates. The theorem concerns the open wrapper programs. The remaining callees, compiler runtime contracts, Python readers and C implementations remain trust boundaries. The theorem does not establish whole-machine equivalence.
+The patched_dispatch theorem composes the result with a pointwise decoder equality for all ISA names, words and SEE values, given common body and other-call handlers. The patched_step theorem gives a seven-level step bound when the external handler terminates. The theorem concerns the open wrapper programs. The remaining callees, compiler runtime contracts, source readers and C implementations remain trust boundaries. The theorem does not establish whole-machine equivalence.
 
 ## Native controls
 
@@ -45,7 +45,7 @@ and the five edits that change a definition.
 Use the complete regenerated C emission, the matching Arm source tree, the authenticated 0.19 library, the previous final-corrected proof folder, the GNU GMP library prefix and Lean 4.30.0's executable directory. Each output directory must be new. Run from formal/native/reconciliation or the unpacked variant receipt. The receipt itself can serve as the reference because it includes all five pinned reference modules.
 
 ~~~bash
-python3 -OBS top_variant.py --arm "$arm" --model "$fixed" --runtime "$lib" \
+sh top_variant.sh --arm "$arm" --model "$fixed" --runtime "$lib" \
   --reference "$reference" --gmp "$gmp" --lean-bin "$lean_bin" \
   --output "$work/variant"
 ~~~
