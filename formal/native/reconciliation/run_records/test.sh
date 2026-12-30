@@ -2,6 +2,7 @@
 # Compare packet, state and partition checks on short records. The
 # expected values come from the earlier Python reader.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d)
 # macOS sh can end early with status 0. Only a finished run may succeed.

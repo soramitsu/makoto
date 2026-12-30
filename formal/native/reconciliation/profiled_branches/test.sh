@@ -1,6 +1,7 @@
 #!/bin/sh
 # Synthetic headers and parser trees plus the reviewed projected paths.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d)
 # macOS sh can end early with status 0. Only a finished run may succeed.

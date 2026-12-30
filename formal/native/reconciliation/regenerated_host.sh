@@ -10,7 +10,7 @@ projection_requests=e363125ebbc8d00dc4c035ea59af7eb546c1833448d442ffc655198365b9
 # projection_file OUTPUT FILE LIMIT [SHA256] reads one regular file.
 projection_file() {
     branch_file "$1" "$2" "$3" "bad input ${2##*/}"
-    [ "$#" = 3 ] || branch_pinned "$1" "$4" "different bytes for ${2##*/}"
+    if [ "$#" != 3 ]; then branch_pinned "$1" "$4" "different bytes for ${2##*/}"; fi
 }
 
 # projection_member RECORD KEY OUTPUT writes one member with sorted keys.

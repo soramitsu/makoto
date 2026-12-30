@@ -2,6 +2,7 @@
 # Check branch entry steps or the disabled profiling path of a pinned Arm
 # model. A fresh run compiles the model and never executes a stored binary.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: branch_probe.sh --branch-probe --bundle DIR --model FILE --runtime DIR --gmp DIR --out FILE'

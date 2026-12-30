@@ -5,6 +5,7 @@
 # build. The instruction handlers, the continuous run and the corrected
 # profile still need compiler_execution.py.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 compiler_source=d380f1f1990f292ebc5477c9a2a55cdcf7c1c8fe6185a1f400cd1b02eefed96f
 compiler_reads=98e77c9cd278d1a351fbde92be11c3f637d77e7c4d3f560b0828b5e4f7c4b436
@@ -159,7 +160,8 @@ if [ -z "$select" ] || [ ! -d "$out" ]; then mkdir -- "$out" || exit 1; fi
 # parent record. Then run every decoder entry in a C harness.
 compare_dispatch() {
     dispatch_read "$work/parent" "$dispatch/report.json" 2097152 "$(dispatch_pin dispatch)"
-    (dispatch_arm "$packet") || proof_die 'invalid Sail input or destination'
+    branch_attempt dispatch_arm "$packet"
+    [ "$outcome" = 0 ] || proof_die 'invalid Sail input or destination'
     dispatch_source
     dispatch_generated "$code" "$work/c"
     proof_call "$work/stats" dispatch_tables compare "$work/source.json" "$work/c/model.json"
@@ -177,8 +179,8 @@ compare_dispatch() {
 probe_dispatch() {
     folder=$work/trial
     mkdir "$folder"
-    (dispatch_library "$packet" "$folder/lib") ||
-        proof_die 'different bytes for sail-0.19.tbz or staging failure'
+    branch_attempt dispatch_library "$packet" "$folder/lib"
+    [ "$outcome" = 0 ] || proof_die 'different bytes for sail-0.19.tbz or staging failure'
     jq -c .library "$work/library.json" >"$work/tmp/library"
     proof_call "$work/tmp/reply" dispatch_trials runtime "$work/tmp/library"
     first=1

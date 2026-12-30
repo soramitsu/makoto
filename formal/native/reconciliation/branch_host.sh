@@ -13,6 +13,17 @@ ConditionTransfers ConditionCoverage'
 branch_local_modules='BranchHelper BranchObserved BranchChecked BranchExecution'
 branch_axioms='depends on axioms: [propext, Classical.choice, Quot.sound]'
 
+# branch_attempt COMMAND... sets `outcome` to the status of a command that
+# may be refused. A function in a condition runs without `set -e`, so a
+# failed step in it would pass unnoticed. Here every failed step ends the
+# command. Do not call this function in a condition either.
+branch_attempt() {
+    set +e
+    (set -e; "$@")
+    outcome=$?
+    set -e
+}
+
 # branch_file OUTPUT FILE LIMIT REASON reads one regular file.
 branch_file() {
     proof_reader path_controls
@@ -279,9 +290,10 @@ branch_warm() {
 branch_link() {
     objects=$(CDPATH='' cd -- "$3" && pwd -P) || exit 1
     branch_cached "$2" "$objects"
-    jq -r 'keys[]' "$2" | while IFS= read -r name; do
+    jq -r 'keys[]' "$2" >"$work/tmp/links"
+    while IFS= read -r name; do
         ln -s "$objects/$name.olean" "$1/$name.olean" || exit 1
-    done
+    done <"$work/tmp/links"
 }
 
 # branch_parse NAME c|sail TEXT OUTPUT
@@ -302,7 +314,8 @@ branch_parse() {
 branch_project() {
     [ -s "$work/manifest" ] || proof_call "$work/manifest" branch_routes manifest
     echo '[]' >"$work/tmp/rows"
-    for name in $(jq -r '.[1] | keys_unsorted[]' "$work/manifest"); do
+    helpers=$(jq -r '.[1] | keys_unsorted[]' "$work/manifest")
+    for name in $helpers; do
         jq -ej --arg k "$name" '.[$k]' "$1" >"$work/tmp/helper" || proof_die "missing helper $name"
         branch_parse "$name" "$2" "$work/tmp/helper" "$work/tmp/parsed"
         jq -ac --arg k "$name" --slurpfile p "$work/tmp/parsed" '. + [[$k] + $p[0]]' "$work/tmp/rows" \

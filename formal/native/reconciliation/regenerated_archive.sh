@@ -2,6 +2,7 @@
 # Authenticate packet inputs before exposing any of them to independent
 # replay. Only repository scripts run during the saved evidence check.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd -- "$here/../../.." && pwd -P)
 s1=$root/formal/lean/audit/S1
@@ -24,6 +25,9 @@ proof_reader sail_archive
 archive_reader=$reader
 if ! "$archive_reader" options "$@" >"$work/options"; then usage >&2; exit 2; fi
 packet=$(jq -er '.packet' "$work/options")
+# Read the switches here. A failed command in a condition looks like "no".
+recordings=$(jq 'has("recordings")' "$work/options")
+reextract=$(jq '.reextract == true' "$work/options")
 packet=$(CDPATH='' cd -- "$packet" && pwd -P)
 "$archive_reader" files "$packet" "$root"
 "$archive_reader" inputs "$packet" >"$work/base.zip"
@@ -47,7 +51,7 @@ e=$packet/s1
 "$archive_reader" helpers "$packet/arm64/replay/observations.json" "$packet/arm64/helper-new.json" >/dev/null
 projection_archive "$packet" "$bundle" "$work/generation"
 "$archive_reader" recordings "$packet" "$here"
-if jq -e 'has("recordings")' "$work/options" >/dev/null; then
+if [ "$recordings" = true ]; then
     zip=$(jq -er '.recordings' "$work/options")
     cp -- "$zip" "$work/recordings.zip"
     member=$("$archive_reader" companion "$packet" "$work/recordings.zip")
@@ -55,7 +59,7 @@ if jq -e 'has("recordings")' "$work/options" >/dev/null; then
     unzip -p "$work/recordings.zip" "$member" >"$work/manifest"
     "$archive_reader" listing "$packet" "$work/listing" "$work/manifest"
 fi
-if jq -e '.reextract' "$work/options" >/dev/null; then
+if [ "$reextract" = true ]; then
     projection_reextract "$packet" "$bundle"
 fi
 printf '%s\n' 'Saved bindings checked. No compiler, prover or emulator executed.'

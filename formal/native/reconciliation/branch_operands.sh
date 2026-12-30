@@ -2,6 +2,7 @@
 # Authenticate the operand extension and check every requested theorem
 # group. The independent Z3 projection runs only on fresh inputs and probes.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: branch_operands.sh --controls'
@@ -27,15 +28,21 @@ archive=${BRANCH_ARCHIVE:-$(build branch_archive)}
 archive=$(CDPATH='' cd -- "$(dirname "$archive")" && pwd -P)/${archive##*/}
 if ! "$archive" options "$@" >"$work/options"; then usage >&2; exit 2; fi
 get() { jq -r --arg key "$1" '.[$key] // empty' "$work/options"; }
+# Read the switches here. A failed command in a condition looks like "no".
+controls=$(get controls)
+sail=$(get sail)
+halt=$(get halt)
+prefixes=$(get prefixes)
+arbitrary=$(get arbitrary)
 ln -s "$archive" "$work/readers/branch_archive"
 # Bind the verified prior modules and a warm or cold Lean worker.
 observe() {
     folder=$(get bundle)
-    [ -z "$(get controls)" ] || folder=$MAKOTO_TEST_CORRESPONDENCE
+    [ -z "$controls" ] || folder=$MAKOTO_TEST_CORRESPONDENCE
     branch_prior "$folder"
     branch_join "$work/deps" "$work/prior/full" "$work/prior/memory" "$work/prior/branch"
     branch_operands "$work/branch-operands.json" "$work/deps" "$work/extension"
-    [ -z "$(get controls)" ] || return 0
+    [ -z "$controls" ] || return 0
     branch_canonical "$work/options" "$work/notice"
     proof_call "$work/reply" branch_archive notice "$work/notice"
     cat "$work/reply"
@@ -84,7 +91,7 @@ project() {
     "$terms" "$4" "$work/observations" "$work/states"
 }
 
-if [ -n "$(get controls)" ]; then
+if [ -n "$controls" ]; then
     checks=${OPERAND_CHECKS:-$(build operand_checks)}
     "$checks" expressions >"$work/expressions"
     "$checks" features "$here/operand_checks/fixtures/features.json" >"$work/features"
@@ -136,10 +143,10 @@ out=$(get out)
 if [ -e "$out" ] || [ -L "$out" ]; then echo '--out must be a new directory' >&2; exit 2; fi
 version=$("$(get lean-bin)/lean" --version)
 "$archive" version "$version" >/dev/null
-if [ -n "$(get sail)" ]; then
+if [ -n "$sail" ]; then
     "$archive" observations "$(get bundle)/arm64/observations.json" >"$work/observations"
     terms=${BRANCH_TERMS:-$(build branch_terms)}
-    project "$(get sail)" "$(get snapshot)" fresh project >"$work/projection"
+    project "$sail" "$(get snapshot)" fresh project >"$work/projection"
     jq -acS '.[0]' "$work/projection" >"$work/generated"
     jq -acS '.[1]' "$work/projection" >"$work/metadata"
     "$archive" source "$here" "$work/generated" >"$source"
@@ -152,9 +159,9 @@ observe
 "$archive" split "$work/data" "$work/options" "$work/modules" "$work/reports" >"$work/conclusions"
 checks=${OPERAND_CHECKS:-$(build operand_checks)}
 "$checks" operands "$work/data/operand-reports.json" >/dev/null
-if [ -n "$(get halt)" ]; then "$checks" halt "$work/data/halt.log" >/dev/null; fi
-if [ -n "$(get prefixes)" ]; then "$checks" prefixes "$work/data/prefixes.log" >/dev/null; fi
-if [ -n "$(get arbitrary)" ]; then "$checks" general "$work/data/general.json" >/dev/null; fi
+if [ -n "$halt" ]; then "$checks" halt "$work/data/halt.log" >/dev/null; fi
+if [ -n "$prefixes" ]; then "$checks" prefixes "$work/data/prefixes.log" >/dev/null; fi
+if [ -n "$arbitrary" ]; then "$checks" general "$work/data/general.json" >/dev/null; fi
 mkdir -- "$out"
 cp "$source" "$work/data/"* "$out/"
 cat "$work/conclusions"

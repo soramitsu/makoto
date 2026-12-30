@@ -2,6 +2,7 @@
 # Select the branch functions of a synthetic model and check a synthetic
 # projection report. The expected values come from the Python reader.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d)
 # macOS sh can end early with status 0. Only a finished run may succeed.

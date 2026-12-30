@@ -2,11 +2,13 @@
 # Check the readers of the native retail recordings on small inputs that
 # regenerated_branches supplies. This does not open a retained recording.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() { echo 'usage: regenerated_run.sh --controls'; }
 case ${1:-} in --help|-h) usage; exit 0 ;; esac
 if [ "$#" -ne 1 ] || [ "$1" != --controls ]; then usage >&2; exit 2; fi
 . "$here/proof_host.sh"
+. "$here/branch_host.sh"
 . "$here/model_probe.sh"
 proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
@@ -58,7 +60,8 @@ echo '[]' >"$work/replies"
 fact() { jq -c --argjson v "$1" '. + [$v]' "$work/facts" >"$work/next"; mv "$work/next" "$work/facts"; }
 # refusal COMMAND... keeps the reason, or null if the command succeeds.
 refusal() {
-    if ("$@") >"$work/tmp/ignored" 2>"$work/tmp/why"; then echo null >"$work/tmp/reason"
+    branch_attempt "$@" >"$work/tmp/ignored" 2>"$work/tmp/why"
+    if [ "$outcome" = 0 ]; then echo null >"$work/tmp/reason"
     else jq -Rsc 'rtrimstr("\n")' "$work/tmp/why" >"$work/tmp/reason"; fi
     jq -c --slurpfile v "$work/tmp/reason" '. + $v' "$work/replies" >"$work/next"
     mv "$work/next" "$work/replies"

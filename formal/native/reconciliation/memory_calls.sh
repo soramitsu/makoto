@@ -2,6 +2,7 @@
 # The native archive reader owns the profile, pins, mutation plan and
 # receipts. Bind the existing symbolic projection and prior Lean observers.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: memory_calls.sh --controls --archive DIR --memory DIR'
@@ -26,6 +27,11 @@ else
 fi
 if ! "$archive" options "$@" >"$work/options"; then usage >&2; exit 2; fi
 get() { jq -r --arg key "$1" '.[$key] // empty' "$work/options"; }
+# Read the switches here. A failed command in a condition looks like "no".
+controls=$(get controls)
+sources_only=$(get sources-only)
+objects=$(get objects)
+sail=$(get sail)
 
 # probe OPERATION ROW repeats one check on an edited input.
 probe() {
@@ -66,7 +72,8 @@ controls() {
         printf '%s\n' "$row" >"$work/row"
         operation=$(jq -r '.[0]' "$work/row")
         : >"$work/refusal"
-        if (probe "$operation" "$work/row") >/dev/null 2>"$work/refusal"; then : >"$work/refusal"
+        branch_attempt probe "$operation" "$work/row" >/dev/null 2>"$work/refusal"
+        if [ "$outcome" = 0 ]; then : >"$work/refusal"
         elif [ ! -s "$work/refusal" ]; then proof_die "failed memory probe $operation"; fi
         jq -ac --rawfile r "$work/refusal" '. + [$r | sub("^\\s+"; "") | sub("\\s+$"; "")]' "$work/facts" >"$work/next"
         mv "$work/next" "$work/facts"
@@ -85,14 +92,14 @@ observe() {
     cp "$work/calls" "$data/memory-calls.json"
     count=$(jq length "$work/full")
     echo "Authenticated $count prior and $(jq length "$work/extension") extension modules."
-    [ -z "$(get sources-only)" ] || return 0
+    [ -z "$sources_only" ] || return 0
     lean=$(CDPATH='' cd -- "$(get lean-bin)" && pwd -P)
     version=$("$lean/lean" --version)
     proof_call "$work/reply" memory_archive version "$version"
     printf '%s' "$version" >"$work/version"
     export LEAN_NUM_THREADS=1
-    if [ -n "$(get objects)" ]; then
-        cache=$(CDPATH='' cd -- "$(get objects)" && pwd -P)
+    if [ -n "$objects" ]; then
+        cache=$(CDPATH='' cd -- "$objects" && pwd -P)
         branch_cached "$work/full" "$cache"
         branch_file "$work/logs" "$(get archive)/all-reports.json" 2097152 'missing prior reports'
         branch_names "$work/full" "$work/names"
@@ -114,7 +121,7 @@ observe() {
     branch_canonical "$work/own" "$work/reports"
     proof_call "$work/count" memory_reports verify "$work/reports"
 }
-if [ -n "$(get controls)" ]; then
+if [ -n "$controls" ]; then
     branch_dependencies "$(get archive)" "$work/base" "$work/full"
     controls
     finished=yes
@@ -122,7 +129,7 @@ if [ -n "$(get controls)" ]; then
 fi
 out=$(get out)
 mkdir -- "$out"
-if [ -n "$(get sail)" ]; then
+if [ -n "$sail" ]; then
     sh "$here/memory_sources.sh" --memory-projection "$work"
     "$archive" source "$here" "$work/modules" >"$work/generated"
     "$archive" metadata "$work/observations" "$work/terms" >"$work/inputs"
@@ -130,7 +137,7 @@ if [ -n "$(get sail)" ]; then
 fi
 branch_dependencies "$(get archive)" "$work/base" "$work/full"
 observe
-if [ -n "$(get sources-only)" ]; then
+if [ -n "$sources_only" ]; then
     echo 'Skipped kernel replay (--sources-only).'
     finished=yes
     exit 0

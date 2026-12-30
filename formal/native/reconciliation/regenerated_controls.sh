@@ -3,6 +3,7 @@
 # MAKOTO_TEST_SAIL_C to the pinned Sail 0.19 model to check its dispatch
 # guards too, and MAKOTO_TEST_REGENERATED to the archived observations.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() { echo 'usage: regenerated_controls.sh --controls'; }
 case ${1:-} in --help|-h) usage; exit 0 ;; esac
@@ -30,7 +31,10 @@ input() {
 }
 
 # verdict COMMAND... appends one byte: 1 for a refusal, else 0.
-verdict() { if ("$@") >"$work/tmp/ignored" 2>&1; then printf '\000'; else printf '\001'; fi >>"$work/bits"; }
+verdict() {
+    branch_attempt "$@" >"$work/tmp/ignored" 2>&1
+    if [ "$outcome" = 0 ]; then printf '\000'; else printf '\001'; fi >>"$work/bits"
+}
 
 # token MODE JSON calls one of the token readers on a small value.
 token() {
@@ -175,9 +179,8 @@ layout() { proof_call "$1" sail_arguments layout "$3" "$4" "$2"; }
 # slots MODEL adds the refusal of the dispatch slots, or an empty string.
 slots() {
     : >"$work/refusal"
-    if (proof_call "$work/tmp/reply" sail_arguments slots 1 "$1" "$data/tables") 2>"$work/refusal"; then
-        : >"$work/refusal"
-    fi
+    branch_attempt proof_call "$work/tmp/reply" sail_arguments slots 1 "$1" "$data/tables" 2>"$work/refusal"
+    if [ "$outcome" = 0 ]; then : >"$work/refusal"; fi
     jq -ac --rawfile r "$work/refusal" '. + [$r | sub("^\\s+"; "") | sub("\\s+$"; "")]' "$work/slots" >"$work/next"
     mv "$work/next" "$work/slots"
 }
@@ -304,6 +307,6 @@ retained() {
 }
 
 portable
-[ -z "${MAKOTO_TEST_SAIL_C:-}" ] || emission "$MAKOTO_TEST_SAIL_C"
-[ -z "${MAKOTO_TEST_REGENERATED:-}" ] || retained "$MAKOTO_TEST_REGENERATED"
+if [ -n "${MAKOTO_TEST_SAIL_C:-}" ]; then emission "$MAKOTO_TEST_SAIL_C"; fi
+if [ -n "${MAKOTO_TEST_REGENERATED:-}" ]; then retained "$MAKOTO_TEST_REGENERATED"; fi
 finished=yes
