@@ -38166,6 +38166,15 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   crypto files gate tls echo
 ```
 
+Repeat the recursive specification scan on the same extracted
+inputs and ordered receipts for each architecture. It first checks
+the in-memory Gate variant and its refusal cases. Pass just the
+inputs directory to run the source portion alone.
+
+```sh
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostFlowDynamicRecursiveProbe.lean" "$receipts/inputs" "$receipts/receipts"
+```
+
 [The probe](../formal/lean/audit/S1/HostFlowDynamicUnifiedProbe.lean)
 matched **419 receipts, 933 observations and 32 bodies** per archive
 set on x64 and ARM64. Files, Gate, Crypto and TLS had no remaining
@@ -38503,6 +38512,12 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   probe repeated the three launch prefixes and six allocation
   refusals with a second observation function. It rejected a
   deterministic output declaration.
+* [Phase inference](../formal/lean/audit/S1/DataRankedPhaseInfer.lean)
+  checked a pair of mutually recursive predicates on a copy of Gate.
+  The scan rejected a missing decrease, a contradictory cycle, a
+  reversed phase order and insufficient depth. All 15 unmodified
+  Windows inputs retained 74 bodies, 847 public claims and five
+  internal laws. Echo retained task 10.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38542,8 +38557,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 13,973 declarations and 3,694 named conclusions
-in 1,192 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 14,677 declarations and 3,744 named conclusions
+in 1,209 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

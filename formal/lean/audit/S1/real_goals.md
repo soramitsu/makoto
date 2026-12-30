@@ -5391,6 +5391,21 @@ the reply tape at each dispatch. For the original Echo driver,
 requires continuations from projected tapes to keep projected tapes.
 The granted launch readiness obligation still applies.
 
+[Mutually recursive specifications](DataRankedPhase.lean) can
+forward a measured argument unchanged to an earlier phase at the
+same level. A strictly smaller argument lets the phase reset.
+[Inference](DataRankedPhaseInfer.lean) finds the least phases for
+the supplied levels, parameter choices and scan depth whenever
+a phase assignment works. It does not choose those parameters.
+
+[The source theorem](HostFlowDynamicRecursive.lean) checks this
+order against the decoded definitions. The public claims, internal
+laws and discovered task list keep their existing meanings. A
+[receipt check](HostFlowDynamicRecursiveReceipt.lean) still
+requires the same rows in order. [The controls](DataRankedPhaseCases.lean)
+include a mutually recursive example that no earlier strict plan
+accepts and an inconsistent cycle with no model.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
