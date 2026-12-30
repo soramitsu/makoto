@@ -10,10 +10,14 @@ in `niue-core/src/bin/derive_key_material.rs` (BIP-39 seeds: 2048 iterations,
 
 | Check | Command (from the makoto checkout) | Result |
 | --- | --- | --- |
-| Proofs | `target/head-d5d61bd/kamotsu --package libraries/pbkdf2 check` | 1302 of 1302 obligations (makoto-linear/3, including the `hmac` and `sha2` dependencies), check passed |
-| Native | `target/head-d5d61bd/kamotsu --package libraries/pbkdf2 test --native` | 81 agree, 0 disagree (the package's examples and test plus its dependencies') |
+| Proofs | `kamotsu --package libraries/pbkdf2 check` | 1430 of 1430 obligations (makoto-linear/3, including the `hmac` and `sha2` dependencies), check passed |
+| Native | `kamotsu --package libraries/pbkdf2 test --native` | 83 agree, 0 disagree (the package's examples and test plus its dependencies') |
 | Conformance | `python3.12 conformance/lengths.py --kamotsu …` | native: 303 of 303 lines (303 items, including both 2048-iteration BIP-39 seeds) match `hashlib.pbkdf2_hmac`; interpreter: 301 of 303 items match, the two 2048-iteration items exceed the step limit |
-| 0.2 root | `target/head-d5d61bd/kamotsu --package libraries/pbkdf2/conformance/lengths check` | 1343 of 1343 obligations (makoto-linear/4) |
+| 0.2 root | `kamotsu --package libraries/pbkdf2/conformance/lengths check` | 1471 of 1471 obligations (makoto-linear/4) |
+
+The proof and native rows were rerun with the prebuilt `opt294` toolchain after the
+round loop changed on 2026-12-31. The self-hosted build (`makoto-package source`,
+`makoto-seed`) also matches `hashlib` on all 303 lines.
 
 ## Public API
 
@@ -33,7 +37,16 @@ relative path.
 RFC 8018 section 5.2 with PRF = HMAC-SHA-512: for block i (1-based),
 `U_1 = HMAC(P, S || INT_BE32(i))`, `U_j = HMAC(P, U_(j-1))`,
 `T_i = U_1 xor … xor U_c`; the output is `T_1 || T_2 || …` truncated to
-`output.len()`. A password longer than the 128-byte HMAC block is hashed once
+`output.len()`. `U_1` comes from `hmac_sha512`. The later rounds always hash one
+64-byte digest behind the same two key blocks, so `keyed` hashes the inner and outer
+key blocks once per call and `extend` adds the digest and its padding in a single
+compression. A round costs two compressions, where `hmac_sha512::authenticate` costs
+four. `sha512::Hasher` cannot be copied outside its package, so the package carries its
+own SHA-512 compression for these rounds; two evaluated examples and the conformance
+harness check it against `hashlib`. Deriving 64 bytes with 200,000 iterations takes
+0.11 s of CPU, down from 0.67 s (checked native build, Apple M2 Ultra).
+
+A password longer than the 128-byte HMAC block is hashed once
 with SHA-512 before the loop; HMAC would replace it by that digest on every
 call, so the tags are identical. This matches `pbkdf2_hmac_sha512` in
 `derive_key_material.rs`, which callers use with
