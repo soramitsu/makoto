@@ -5546,6 +5546,16 @@ reduces the remaining worker premise to finding a successful
 test bound for every reached positive activation. A single
 successful trace does not instantiate this universal premise.
 
+[The worker reserve](HostMixedShutdownBudgetRun.lean) charges
+the decoded call tree, loop iterations and callback entries.
+The [lock proof](HostMixedShutdownBudgetLock.lean) preserves
+the remaining credit across suspension and resumption.
+[The entry theorem](HostMixedShutdownBudgetEntry.lean) starts
+from the real activation. The reserve is conditional on `Counts`:
+at most one million receive rounds and 4,096 iterations per
+invocation of each inner frame, send, shift and scan loop.
+Those bounds still need justification from the data.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
