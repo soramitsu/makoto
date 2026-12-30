@@ -37990,7 +37990,7 @@ program.
 
 ```sh
 export LEAN_PATH=/tmp/s1-task-levels
-for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe HostMixedLocalProbe \
+for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe HostMixedShallowProbe HostMixedShallowWrapProbe HostMixedWrapClockProbe HostMixedLocalProbe \
     HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe; do
   lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
     "$audit/$name.lean" /tmp/s1-task/inputs/echo.json || exit 1
@@ -38018,8 +38018,21 @@ done
   consumes one allocation answer when funded. The probe compared
   the scheduler with the derived state on 18 grants and 18
   refusals, and preserved the first turn on 18 short budgets.
-  Depth two, the remaining option branches, fallback and later
-  scheduling obligations are still open.
+* [Depth two](../formal/lean/audit/S1/HostMixedShallowWrapReady.lean)
+  checks both readers and Stats with one fewer call frame and
+  reaches the same allocation duty. Across 46 environment pairs
+  the probe checked 40 first-reader and 20 second-reader limits
+  at their exact sites and ticks, 16 exits and 16 fresh mutexes.
+  The wrapper probe checked 16 unfunded turns, 16 grants and 16
+  refusals. The two probes rejected six changes to the source.
+* [The renewed service](../formal/lean/audit/S1/HostMixedWrapService.lean)
+  discharges the first refusal on a funded wrapper for the installed
+  depth-three listener with empty observation. A grant advances to
+  the counter constructor. The probe checked 72 dispatches across
+  both switches, including clocks 38 and 67. Eight short clocks,
+  eight short service slices and four altered statements failed.
+  Short publications, other driver selections, the counter and
+  subsequent scheduling duties, including fallback, stay explicit.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38048,8 +38061,8 @@ done
   12 short reads. Arbitrary launches, later worker rounds and
   the scheduler invariants are still open.
 
-The kernel replay checked 9,461 declarations and 2,418 named conclusions
-in 726 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 10,059 declarations and 2,498 named conclusions
+in 755 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

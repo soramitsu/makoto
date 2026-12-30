@@ -4739,8 +4739,23 @@ allocation response, clears the raw handle and stores the optional
 shared handle, including on refusal. [The strengthened receipt
 rule](HostMixedWrapReady.lean) requires safety from this state
 whenever both turns are funded. A budget exhausted by the first
-turn retains its one-turn obligation. Depth two, the upstream
-fallback cases and the remaining schedules stay explicit.
+turn retains its one-turn obligation. [Depth two](HostMixedShallowWrapReady.lean)
+now uses the same table after checking the reader and Stats call
+frames with one fewer slot. [The depth cuts](HostMixedShallowCut.lean)
+identify the failing instruction in either reader.
+
+[The option check](HostCellOptionCheck.lean) gives necessary and
+sufficient clocks for both paths through each switch, including
+the atomic refusal's drop and the grant's zero-tick block pop.
+[The listener](HostCellOptionListener.lean) cannot mistake a switch
+for an accept or a shared copy even when the clocks coincide.
+[The renewed service](HostCellOptionClock.lean) takes the funded
+branch with any slice of at least three. For a depth-three caller
+with empty observation, [the receipt rule](HostMixedWrapService.lean)
+eliminates the first refusal with status two when the caller can
+publish the option. A grant leaves the table at the counter
+constructor. Other observations and depths, an unfunded wrapper,
+the upstream fallback and later schedules remain explicit.
 
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
