@@ -50,3 +50,22 @@ true
 0 200003 74
 8
 OUT
+
+check http1 http1 "h1_bytes h1_head h1_fields h1_framing" <<'OUT'
+0
+-2
+130998
+-2
+-100
+-100
+-5
+-4
+-6
+-2
+0
+7
+-20
+-20
+7
+-1
+OUT
