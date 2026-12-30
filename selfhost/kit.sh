@@ -58,7 +58,7 @@ cp -R selfhost/maintainer/byte-reads selfhost/maintainer/word-product \
     selfhost/maintainer/ordering selfhost/maintainer/record-progress "$kit/selfhost/maintainer/"
 cp -R selfhost/maintainer/u32-vectors selfhost/maintainer/record-forward \
     selfhost/maintainer/boolean-arms selfhost/maintainer/little-endian "$kit/selfhost/maintainer/"
-cp -R selfhost/maintainer/complete-replay "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/complete-replay selfhost/maintainer/byte-library "$kit/selfhost/maintainer/"
 cp -R selfhost/maintainer/http-field "$kit/selfhost/maintainer/"
 cp -R selfhost/maintainer/word-array "$kit/selfhost/maintainer/"
 cp -R selfhost/maintainer/segment-array "$kit/selfhost/maintainer/"

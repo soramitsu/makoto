@@ -105,7 +105,7 @@ client list. The [Makoto scanner](maintainer/standard-closure.mkt)
 counts example declarations in each locked input using the compiler
 lexer, including primitive trait calls such as `u64::cmp`. The list
 pins both the declared and emitted counts. The current 118 clients
-exercise all 27,910 linked examples, including all 290 in the
+exercise all 29,535 linked examples, including all 307 in the
 `byte_writer` client. The counts refer to the embedded source snapshot.
 Later edits to `std/` require a new source table and new package pins.
 
@@ -143,7 +143,7 @@ an import and item, the SHA-256 of its serialized evidence, and the
 independently checked source payload pin. The sweep validates the
 locked input, compares a fresh candidate with the reference, then
 issues and replays evidence against that reference. The full run checks
-3,252 proofs including shared dependencies once per import. Selecting
+3,572 proofs including shared dependencies once per import. Selecting
 an unpinned module fails. Use the module sweep above for executable
 examples from every carried module.
 
