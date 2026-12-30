@@ -37827,8 +37827,30 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 8,505 declarations and 2,153 named conclusions
-in 645 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+To check the stack bound on a recursive edit of Gate, reuse these
+imports and the original Core bytes.
+
+```sh
+LEAN_PATH=/tmp/s1-task-levels lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+  "$audit/HostFlowDynamicProbe.lean" /tmp/s1-task/inputs/gate.json
+```
+
+[The frame proof](../formal/lean/audit/S1/HostFlowDynamic.lean)
+bounds saved frames by executed statements. For a checked selection
+covering the whole decoded program and admissible legal arguments,
+[the package theorem](../formal/lean/audit/S1/HostFlowDynamicPackage.lean)
+equates the local safety and clock duties with the execution
+contract, including recursive calls. A live tick bound of `t` needs
+depth `t+1` and interpreter fuel `10*t+4` for the total rule.
+[The control](../formal/lean/audit/S1/HostFlowDynamicTight.lean)
+makes Gate call itself. At each positive step limit from 1 to 32
+the host interpreter and raw control agreed on depth exhaustion
+at equal limits and step exhaustion with one more frame. The
+general translation from published conditions to the local duties
+remains open.
+
+The kernel replay checked 8,608 declarations and 2,182 named conclusions
+in 652 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
@@ -38246,6 +38268,17 @@ at each no-deadline park. The trace command above checked the full
 108-step allowance at one such park, notifications before and
 after parking and eight refused selections. It leaves progress at
 arbitrary reachable states open.
+
+The same command also checks [all worker alternatives before
+retry](../formal/lean/audit/S1/HostWorkerJointUntil.lean).
+For a checked open no-deadline park, [the exact criterion](../formal/lean/audit/S1/HostWorkerJointMaximal.lean)
+succeeds if and only if every maximal finite continuation delivers
+the retry. Success gives a finite witness within the allowance.
+Failure gives a shorter stuck path. The 150-tick listener passed.
+With 130 ticks, the worker posted after four selections and the
+retry could not run. Depth four passed, depth five and the full
+allowance failed. Infinite schedules are covered by the separate
+worker bound.
 
 #### Erased assertions and lemma calls
 

@@ -1973,6 +1973,26 @@ one index followed by an observation through a different local with the
 same value. The complete assignment theorem still requires the Raw
 side conditions on types, index values, ownership and initialization.
 
+## Depth from the execution clock
+
+[The frame bound](HostFlowDynamic.lean) charges every saved
+frame to an executed statement. With greater depth than steps,
+a checked invocation with sufficient interpreter fuel can reach
+a limit only by exhausting its statement clock. The argument
+includes recursive calls. [The total rule](HostFlowDynamicTotal.lean)
+uses a bound on live ticks for sufficiently large budgets.
+[The converse](HostFlowDynamicDuties.lean) extracts such a
+bound from the execution contract.
+
+[The package result](HostFlowDynamicPackage.lean) gives an
+equivalence between these local conditions and the execution
+contract for a decoded package with a checked selection covering
+every body and admissible legal arguments. It does not show
+that the published verification conditions supply the required
+invariants. [The tightness proof](HostFlowDynamicTight.lean)
+shows why equal step and depth limits are insufficient in the
+presence of an unconditional recursive call.
+
 ## Static preparation of Windows host calls
 
 Use a trusted Windows `real_goals.sh` comparison with `--host-questions`
@@ -5070,6 +5090,18 @@ suffice for the bound at every reachable no-deadline park. The
 [trace probe](HostWorkerSignalTraceProbe.lean) checks progress
 up to the computed limit of 108 steps from one such park on
 the one-byte input. This local check does not cover all parks.
+
+[The wait check](HostWorkerJointUntil.lean) follows all worker
+alternatives only until the first listener step. It preserves
+the worker identifier when coalescing grant decisions. For an
+open no-deadline park on a checked path, [success](HostWorkerJointMaximal.lean)
+is equivalent to delivery on every maximal finite continuation.
+It also constructs a continuation delivering the wakeup within
+the allowance. Failure means there is a shorter stuck trace
+without delivery. The result uses no progress assumption after
+the retry. On the same input, a listener budget of 130 reaches
+the notification after four worker selections but cannot resume.
+The depth-four check passed and the depth-five check failed.
 
 Run the larger form of the task-levels probe from the checked
 tree with the stack settings above.
