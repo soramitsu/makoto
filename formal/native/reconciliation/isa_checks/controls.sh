@@ -28,6 +28,7 @@ finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 cd "$dir"
+case $suite in external|relocated) model ;; esac
 if [ "$suite" = relocated ]; then set -- "$suite" "$here/summary.json"; else set -- "$suite"; fi
 "$tools/isa_checks" requests "$@" >requests.json
 
@@ -78,7 +79,15 @@ given() {
             jq -c '.[0]' request.json >summary.json
             "$tools/handler_checks" expected >handler.json
             answer attached ;;
-        *) echo null >>given ;;
+        *)
+            case $suite:$(jq -r '.[0]' row.json) in
+                architecture:load) ;;
+                relocated:init|relocated:effects|relocated:continuation|relocated:controls) ;;
+                relocated:memory|relocated:register|relocated:instruction) ;;
+                relocated:*) echo 'unknown counter request' >&2; return 1 ;;
+                *) echo 'unknown architecture request' >&2; return 1 ;;
+            esac
+            echo null >>given ;;
     esac
 }
 
@@ -111,7 +120,8 @@ stepped() {
             jq -j '.[1]' request.json >evidence/refutation.lrat
             "$tools/symbolic_circuit" expression paths graph.json >problem.cnf
             answer sh "$here/../path_evidence.sh" --problem problem.cnf --replay evidence ;;
-        *) echo null >>given ;;
+        symbolic|unrecorded|selector) echo null >>given ;;
+        *) echo 'unknown step request' >&2; return 1 ;;
     esac
     count=$((count+1))
 }
@@ -159,7 +169,7 @@ case $suite in
         jq -Scj . raw.json >observed.json ;;
     external)
         "$tools/pcode_checks" translations requests.json >words
-        "$engine/translate" "$engine/AARCH64.sla" <words >pcode
+        sleigh words pcode
         "$tools/pcode_checks" graphs requests.json >graphs.json
         jq -c '.[]' graphs.json >graphs
         : >circuits
@@ -175,7 +185,7 @@ case $suite in
         "$tools/relocation" plan >plan.json
         "$tools/runtime_observer" model requests.json >image
         "$tools/runtime_observer" words image plan.json >words
-        "$engine/translate" "$engine/AARCH64.sla" <words >pcode
+        sleigh words pcode
         session runtime_observer relocated raw.json requests.json plan.json pcode given.json
         # The third answer lists the refused edits, which relocation checks.
         jq -c '.[3]' raw.json >edits.json

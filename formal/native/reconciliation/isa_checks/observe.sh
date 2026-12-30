@@ -63,6 +63,44 @@ steps() {
     "$tools/step_trials" verdicts "$1" observations >"$2" || return
 }
 
+# model checks the output directory of ../pcode_effects/engine.sh in the
+# variable engine and writes the measured values to model.json. engine.sh
+# records the version and the digests of the .pspec and of translate.
+model() {
+    if [ ! -f "$engine/engine.json" ]; then echo 'no record of the SLEIGH engine' >&2; return 1; fi
+    jq -ces 'if length == 1 then .[0] | [.pypcode, .pspec, .translate] else error("invalid record") end' \
+        "$engine/engine.json" >engine.row || return
+    if ! jq -e '.[0] == "4.1.0"' engine.row >/dev/null; then echo 'unexpected pypcode version' >&2; return 1; fi
+    sla=$(digest "$engine/AARCH64.sla") || return
+    if [ "$sla" != 4413de530fd253a480416a1e10a7b503dcc868fbfdff6a7a6f42035d306486df ] ||
+            ! jq -e '.[1] == "45784c3d7374bc84aacba3707c5e21fc9b5ac36cce485167a22d72d96dde82c9"' engine.row >/dev/null; then
+        echo 'different SLEIGH model' >&2
+        return 1
+    fi
+    if ! jq -e --arg given "$(digest "$engine/translate")" '.[2] == $given' engine.row >/dev/null; then
+        echo 'different SLEIGH program' >&2
+        return 1
+    fi
+    jq -c --arg sla "$sla" '{pypcode: .[0], sla: $sla, pspec: .[1]}' engine.row >model.json
+}
+
+# sleigh WORDS PCODE ; every use of the engine checks it first.
+sleigh() {
+    model || return
+    "$engine/translate" "$engine/AARCH64.sla" <"$1" >"$2"
+}
+
+# The edited words go to changes.json, each at its own place as
+# [REGION, INDEX, OLD, NEW, REASON].
+changes() {
+    "$tools/isa_checks" changes >changes.json || return
+    if ! jq -se 'length == 1 and (.[0] | length == 13 and (map(.[:2]) | unique | length) == 13)' \
+            changes.json >/dev/null; then
+        echo 'missing instruction mutation' >&2
+        return 1
+    fi
+}
+
 # Split the three measured bodies from the image after checking them.
 bodies() {
     size=$(wc -c <"$1")

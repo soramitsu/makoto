@@ -2,7 +2,9 @@
 # usage: engine.sh PYPCODE OUTPUT
 # Compile translate.cc with the SLEIGH engine whose sources an installed
 # pypcode 4.1.0 package contains. OUTPUT is a new directory for the program
-# translate and the AARCH64.sla that it must load.
+# translate, the AARCH64.sla that it must load and engine.json, the record
+# of the version and of the digests of the .pspec and of translate. The
+# function model of ../isa_checks/observe.sh checks all of them.
 set -eu
 [ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
@@ -11,7 +13,8 @@ if [ "$#" != 2 ]; then
     exit 2
 fi
 root=$(CDPATH='' cd -- "$1" && pwd)
-if ! grep -Fxq '__version__ = "4.1.0"' "$root/__version__.py"; then
+version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$root/__version__.py")
+if [ "$version" != 4.1.0 ]; then
     echo 'unexpected pypcode version' >&2
     exit 1
 fi
@@ -26,9 +29,10 @@ digest() {
 # translate starts.
 data=$root/processors/AARCH64/data/languages
 cp "$data/AARCH64.sla" "$out/AARCH64.sla"
+pspec=$(digest "$data/AARCH64.pspec")
 if [ "$(digest "$out/AARCH64.sla")" != 4413de530fd253a480416a1e10a7b503dcc868fbfdff6a7a6f42035d306486df ] ||
-        [ "$(digest "$data/AARCH64.pspec")" != 45784c3d7374bc84aacba3707c5e21fc9b5ac36cce485167a22d72d96dde82c9 ]; then
-    echo 'different SLEIGH specification' >&2
+        [ "$pspec" != 45784c3d7374bc84aacba3707c5e21fc9b5ac36cce485167a22d72d96dde82c9 ]; then
+    echo 'different SLEIGH model' >&2
     exit 1
 fi
 work=$out/objects
@@ -42,3 +46,4 @@ for part in adler32 deflate inffast inflate inftrees trees zutil; do
 done
 ${CXX:-c++} -std=c++11 -O1 -w -DLOCAL_ZLIB -I "$root" -I "$root/zlib" "$here/translate.cc" "$work"/*.o -o "$out/translate"
 rm -r "$work"
+printf '{"pypcode":"%s","pspec":"%s","translate":"%s"}\n' "$version" "$pspec" "$(digest "$out/translate")" >"$out/engine.json"
