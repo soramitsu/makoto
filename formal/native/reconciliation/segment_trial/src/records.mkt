@@ -1,0 +1,219 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::hex::decode;
+use std::json_text::compact;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::unsigned128;
+use std::little_endian::load64;
+use std::little_endian::store_uint;
+use std::sha256::hex;
+use states::identity;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn wrong() -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    fail(b"wrong schedule")
+}
+
+fn text(doc: &[u8], at: usize, value: &[u8]) -> bool uses alloc {
+    match string(&doc,at) { Some(found) => equal(&found,&value), None => false, }
+}
+
+pub fn schedule(plan: &[u8], image: &[u8], prefixes: &[u8], length: u64) -> Option<Vec<u8>> {
+    if prefixes.len() != 1632 || image.len() != 64 { return None; }
+    let doc = compact(&plan)?;
+    let head = index(&doc,0)?;
+    let parts = array_offsets(&doc,get(&head,b"segments")?)?;
+    let ledgers = array_offsets(&doc,get(&head,b"prefixes")?)?;
+    let mut out = writer();
+    let mut at = 0u64;
+    for i in 0usize..parts.len()
+        invariant at <= length
+    {
+        if i >= parts.len() { return None; }
+        let part = index(&doc,parts[i])?;
+        let steps = unsigned(&doc,get(&part,b"steps")?)?;
+        if steps > 1000000000 || 4*steps > length-at { return fail(b"short trace"); }
+        number(&mut out,at);
+        put(&mut out,b" ");
+        number(&mut out,4*steps);
+        put(&mut out,b"\n");
+        at += 4*steps;
+    }
+    if at != length { return fail(b"trailing trace"); }
+    let link = get(&head,b"image_sha256")?;
+    let origin = get(&head,b"base")?;
+    let base = unsigned(&doc,origin)?;
+    if parts.len() != 33 || ledgers.len() != 17 || !text(&doc,link,&image) ||
+       base != 0x100174000 { return wrong(); }
+    for i in 0usize..17usize {
+        if i >= ledgers.len() { return None; }
+        let ledger = string(&doc,ledgers[i])?;
+        let bytes = match decode(&ledger) { Some(b) => b, None => { return wrong(); }, };
+        if !equal(&bytes,&prefixes[96*i..96*i+96]) { return wrong(); }
+    }
+    finish(out)
+}
+
+pub fn step(plan: &[u8], i: usize) -> Option<Vec<u8>> {
+    if i >= 33 { return None; }
+    let doc = compact(&plan)?;
+    let head = index(&doc,0)?;
+    let parts = array_offsets(&doc,get(&head,b"segments")?)?;
+    if i >= parts.len() { return None; }
+    encoded(&doc,parts[i])
+}
+
+pub fn actual(before: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
+    if before.len() != 4976 { return None; }
+    let doc = compact(&reply)?;
+    let parts = array_offsets(&doc,0)?;
+    if parts.len() != 3 { return None; }
+    let fields = array_offsets(&doc,parts[0])?;
+    if fields.len() != 67 { return None; }
+    let a = string(&doc,parts[1])?;
+    let b = string(&doc,parts[2])?;
+    let mut out = writer();
+    let steps = unsigned(&doc,fields[0])?;
+    let head = [steps,load64(&before,0)];
+    words64_le(&mut out,&head);
+    for i in 1usize..35usize {
+        if i >= fields.len() { return None; }
+        let value = unsigned(&doc,fields[i])?;
+        let word = [value];
+        words64_le(&mut out,&word);
+    }
+    for i in 35usize..67usize {
+        if i >= fields.len() { return None; }
+        let value = unsigned128(&doc,fields[i])?;
+        let mut bytes = [0u8;16];
+        let ok = store_uint(&mut bytes,0,16,value);
+        if !ok { return None; }
+        put(&mut out,&bytes);
+    }
+    let stack = decode(&a)?;
+    let output = decode(&b)?;
+    if stack.len() != 4096 || output.len() != 96 { return None; }
+    put(&mut out,&stack);
+    put(&mut out,&output);
+    let data = finish(out)?;
+    if data.len() == 4992 { Some(data) } else { None }
+}
+
+pub fn accesses(data: &[u8], i: usize) -> Option<Vec<u8>> {
+    if i >= 33 { return None; }
+    let mut at = 0usize;
+    for k in 0usize..33usize
+        invariant at <= data.len()
+    {
+        let left = data.len()-at;
+        if left < 16 || load64(&data,at) != k as u64 { return None; }
+        let count = load64(&data,at+8);
+        if count > 64 || 24*(count as usize) > left-16 { return None; }
+        let n = count as usize;
+        let mut size = 16+24*n;
+        for j in 0usize..n
+            invariant size <= left && size >= 16
+        {
+            let room = left-size;
+            if at+16+24*j+24 > data.len() { return None; }
+            let mask = load64(&data,at+32+24*j);
+            if mask > room as u64 { return None; }
+            size += mask as usize;
+        }
+        if k == i {
+            let part = copy(&data[at..at+size])?;
+            return if part.len() >= 16 { Some(part) } else { None };
+        }
+        at += size;
+    }
+    None
+}
+
+pub fn record(i: usize, step: &[u8], before: &[u8], reply: &[u8], request: &[u8], response: &[u8], memory: &[u8])
+    -> Option<Vec<u8>> {
+    if i >= 33 || before.len() != 4976 || reply.len() != 4992 { return None; }
+    let trace = compact(&step)?;
+    let mem = compact(&memory)?;
+    let entry = identity(&before)?;
+    let exit = identity(&reply[16..4992])?;
+    let asked = hex(&request);
+    let answer = hex(&response);
+    let mut out = writer();
+    put(&mut out,b"{\"index\":");
+    number(&mut out,i as u64);
+    put(&mut out,b",\"trace\":");
+    put(&mut out,&trace);
+    put(&mut out,b",\"entry\":");
+    put(&mut out,&entry);
+    put(&mut out,b",\"exit\":");
+    put(&mut out,&exit);
+    put(&mut out,b",\"request_sha256\":\"");
+    put(&mut out,&asked);
+    put(&mut out,b"\",\"response_sha256\":\"");
+    put(&mut out,&answer);
+    put(&mut out,b"\",\"memory\":");
+    put(&mut out,&mem);
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+pub fn document(plan: &[u8], images: &[u8], prefixes: &[u8], publication: &[u8], records: &[u8]) -> Option<Vec<u8>> {
+    if prefixes.len() != 1632 || publication.len() != 96 { return None; }
+    let doc = compact(&plan)?;
+    let head = index(&doc,0)?;
+    let links = compact(&images)?;
+    let seed = encoded(&doc,get(&head,b"seed")?)?;
+    let steps = encoded(&doc,get(&head,b"steps")?)?;
+    let digest = encoded(&doc,get(&head,b"sha256")?)?;
+    let mut out = writer();
+    put(&mut out,b"{\"images\":");
+    put(&mut out,&links);
+    put(&mut out,b",\"seed\":");
+    put(&mut out,&seed);
+    put(&mut out,b",\"steps\":");
+    put(&mut out,&steps);
+    put(&mut out,b",\"sha256\":");
+    put(&mut out,&digest);
+    put(&mut out,b",\"prefix_count\":17,\"ledger\":\"");
+    hex_bytes(&mut out,&prefixes[1536..1632],false);
+    put(&mut out,b"\",\"result\":\"");
+    hex_bytes(&mut out,&publication,false);
+    put(&mut out,b"\",\"column_bytes\":50000000,\"segments\":[");
+    let mut start = 0usize;
+    let mut count = 0usize;
+    for i in 0usize..records.len()
+        invariant start <= i && count <= i
+    {
+        if records[i] == 10 {
+            if count != 0 { put(&mut out,b","); }
+            if start > i { return None; }
+            put(&mut out,&records[start..i]);
+            start = i+1;
+            count += 1;
+        }
+    }
+    if count != 33 || start != records.len() { return None; }
+    put(&mut out,b"]}");
+    let whole = finish(out)?;
+    compact(&whole)
+}

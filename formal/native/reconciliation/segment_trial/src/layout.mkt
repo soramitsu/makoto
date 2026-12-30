@@ -1,0 +1,176 @@
+// The fixed addresses of the retail call. They match the independent
+// construction in retail_link and the projection of the Lean files.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::words64_le;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+const ROWS: u64 = 1000000;
+const WIDTH: u64 = 65535;
+const BASE: u64 = 0x100174000;
+const STACK: u64 = 0x30ffff000;
+const CAPTURE: u64 = 0x320000000;
+const HEADER: u64 = 0x320002000;
+const RESULT: u64 = 0x330000fa0;
+const RETURN: u64 = 0x340000000;
+
+pub fn stride(j: usize) -> u64 {
+    if j == 0 || j == 7 { 1 } else { 8 }
+}
+
+fn top(j: usize) -> u64
+    requires j < 8
+    ensures result == 0x202000000+0x1000000*j
+{
+    0x202000000+0x1000000*(j as u64)
+}
+
+fn origin(j: usize) -> u64
+    requires j < 8
+    ensures result >= 0x200000000 && result < 0x20a000000
+{
+    top(j)-ROWS*stride(j)
+}
+
+// The first and the last row of batch k. The last one is short.
+fn first(k: u64) -> u64
+    requires k < 16
+    ensures result == 65535*k
+{
+    WIDTH*k
+}
+fn last(k: u64) -> u64
+    requires k < 16
+    ensures result <= 1000000 && result > 65535*k
+{
+    if k == 15 { ROWS } else { WIDTH*k+WIDTH }
+}
+
+pub fn spans(i: usize, size: u64) -> Option<Vec<u64>> {
+    if i >= 33 { return None; }
+    let mut out: Vec<u64> = vec_new();
+    let room = vec_try_reserve(&mut out,15);
+    if !room { return None; }
+    // Bit 0 permits reads and bit 1 writes. The code is only ever fetched.
+    let done = if i == 32 { 3u64 } else { 1u64 };
+    let fixed = [STACK,4096,3,RESULT,96,done,CAPTURE,8,1,HEADER,192,1,BASE,size,0];
+    vec_extend_from_slice(&mut out,&fixed);
+    if i % 2 == 0 { return if out.len() == 15 { Some(out) } else { None }; }
+    let k = (i/2) as u64;
+    if k >= 16 { return None; }
+    let lo = first(k);
+    let hi = last(k);
+    for j in 0usize..8usize {
+        let width = stride(j);
+        let part = [origin(j)+lo*width,(hi-lo)*width,1];
+        let more = vec_try_reserve(&mut out,3);
+        if !more { return None; }
+        vec_extend_from_slice(&mut out,&part);
+    }
+    if out.len() == 39 { Some(out) } else { None }
+}
+
+pub fn addresses(i: usize, size: u64) -> Option<Vec<u8>> {
+    let rows = spans(i,size)?;
+    let mut out = writer();
+    for j in 0usize..rows.len()/3 {
+        if 3*j+2 >= rows.len() { return None; }
+        let pair = [rows[3*j],rows[3*j+1]];
+        words64_le(&mut out,&pair);
+    }
+    finish(out)
+}
+
+pub fn parts(i: usize) -> Option<Vec<u8>> {
+    if i >= 33 { return None; }
+    let mut out = writer();
+    if i % 2 == 1 {
+        let k = (i/2) as u64;
+        if k >= 16 { return None; }
+        let lo = first(k);
+        let hi = last(k);
+        let mut start = 0u64;
+        for j in 0usize..8usize
+            invariant start <= 8000000*j
+        {
+            let width = stride(j);
+            number(&mut out,start+lo*width);
+            put(&mut out,b" ");
+            number(&mut out,(hi-lo)*width);
+            put(&mut out,b"\n");
+            start += ROWS*width;
+        }
+    }
+    finish(out)
+}
+
+pub fn opening() -> Option<Vec<u8>> {
+    let mut bank = [0u64;98];
+    bank[0] = BASE+0x3628;
+    bank[1] = CAPTURE;
+    bank[9] = RESULT;
+    bank[19] = 0x12345678;
+    bank[31] = RETURN;
+    bank[32] = STACK+1456;
+    let mut out = writer();
+    words64_le(&mut out,&bank);
+    let page = [0x5au8;4096];
+    put(&mut out,&page);
+    let poison = [0xa5u8;96];
+    put(&mut out,&poison);
+    let state = finish(out)?;
+    if state.len() == 4976 { Some(state) } else { None }
+}
+
+fn maps(out: &mut Writer) uses alloc {
+    // Address, length and access: 1 reads, 2 writes, 4 executes.
+    let fixed = [BASE,0x84000,5,STACK,4096,3,0x330000000,4096,3,
+                 HEADER,4096,1,CAPTURE,4096,1];
+    words64_le(&mut out,&fixed);
+    for j in 0usize..8usize {
+        let at = origin(j);
+        let start = at-at%4096;
+        if start > top(j) { return; }
+        let row = [start,top(j)-start,1];
+        words64_le(&mut out,&row);
+    }
+}
+
+pub fn setup(image: &[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 || image.len() > 0x84000 { return None; }
+    let size = image.len() as u64;
+    let state = opening()?;
+    if state.len() != 4976 { return None; }
+    let mut out = writer();
+    // One more instruction than the prediction, as a bound on the run.
+    let head = [BASE+0x3628,RETURN,20069980,13,13,2,2,33];
+    words64_le(&mut out,&head);
+    put(&mut out,&state[0..784]);
+    maps(&mut out);
+    let blocks = [STACK,4096,RESULT,96,CAPTURE,8,HEADER,192,BASE,size];
+    words64_le(&mut out,&blocks);
+    for j in 0usize..8usize {
+        let row = [origin(j),ROWS*stride(j)];
+        words64_le(&mut out,&row);
+    }
+    let ends = [BASE+0x449d0,BASE+0x10aac,STACK,4096,RESULT,96];
+    words64_le(&mut out,&ends);
+    for i in 0usize..33usize {
+        let rows = spans(i,size)?;
+        let count = [(rows.len()/3) as u64];
+        words64_le(&mut out,&count);
+        words64_le(&mut out,&rows);
+    }
+    if state.len() != 4976 { return None; }
+    put(&mut out,&state[784..4976]);
+    let capture = [HEADER];
+    words64_le(&mut out,&capture);
+    for j in 0usize..8usize {
+        let row = [ROWS,origin(j),ROWS];
+        words64_le(&mut out,&row);
+    }
+    put(&mut out,&image);
+    finish(out)
+}

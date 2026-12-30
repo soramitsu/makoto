@@ -1,0 +1,127 @@
+#!/bin/sh
+# Expected states, digests and reasons come from the Python observer that
+# this package replaces. Set UNICORN_SDK and VECTOR_TRIALS to run the
+# emulator as well.
+set -eu
+here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
+dir=$(mktemp -d)
+# An early end must not look like success, even where sh reports status 0.
+finished=
+trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
+trap 'exit 1' HUP INT TERM
+if [ "$#" = 0 ]; then
+    sh "$here/../../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+        "$here" "$dir/segment_trial" >&2
+    bin=$dir/segment_trial
+else
+    bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
+fi
+digest() {
+    if command -v sha256sum >/dev/null; then sha256sum | cut -c1-64
+    else shasum -a 256 | cut -c1-64
+    fi
+}
+reject() {
+    reason=$1
+    shift
+    code=0
+    "$bin" "$@" >out 2>err || code=$?
+    test "$code" = 1
+    test ! -s out
+    test "$(cat err)" = "$reason"
+}
+cd "$dir"
+for name in retail states prefixes plan reply; do gzip -dc "$here/fixtures/$name.gz" >"$name"; done
+size=$(wc -c <retail)
+
+# The transitions of one run, and the inputs of all 33 segments.
+i=0
+: >inputs
+: >identities
+while [ "$i" -lt 33 ]; do
+    test "$("$bin" follow "$i" states prefixes)" = ok
+    "$bin" bank "$i" states >>inputs
+    "$bin" spans "$i" $size >>inputs
+    "$bin" lengths "$i" $size >>inputs
+    "$bin" objects "$i" states retail >>inputs
+    { printf '\001\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0'; "$bin" state "$i" states; } >actual
+    echo '{}' >empty
+    "$bin" record "$i" states actual empty empty empty empty >>identities
+    i=$((i+1))
+done
+test "$(digest <inputs)" = db9b5d305362e043967899d068c41984fbe7fceae69f2f73d63ce680aa87b6d8
+test "$(jq -cs 'map([.entry,.exit])' identities | tr -d '\n' | digest)" = \
+    c616174d05aa207240434d1bd404e0631c12a57d36f4964f46fe669fe022145d
+test "$("$bin" states states | digest)" = 197a64f99a1bb9d78a9059a7a59e64a0df019fc4f763d5a6040f6531064cf7ab
+"$bin" actual 31 states reply >actual
+test "$(digest <actual)" = d412b0fee1c5cb9d4c22d561d0fbe8cc8b476f32eb7b530063e110b531d4f219
+test "$("$bin" post 31 states actual prefixes)" = ok
+test "$("$bin" parts 31 | tr '\n' ';')" = \
+    '983025 16975;8864200 135800;16864200 135800;24864200 135800;32864200 135800;40864200 135800;48864200 135800;49983025 16975;'
+test -z "$("$bin" parts 32)"
+
+# Change one byte of a state: segment, offset in the state, new byte, reason.
+while read -r segment offset byte reason; do
+    cp states changed
+    printf '%b' "\\0$byte" | dd of=changed bs=1 seek=$((4976*(segment+1)+offset)) conv=notrunc 2>/dev/null
+    reject "$reason" follow "$segment" changed prefixes
+done <<'E2'
+0 152 001 platform register changed
+0 0 001 unexpected caller boundary
+1 0 001 unexpected caller boundary
+32 0 001 incomplete retail execution
+2 4880 001 early publication
+5 4975 001 early publication
+1 8 001 wrong batch return
+3 16 001 wrong batch return
+5 256 001 wrong batch return
+7 2032 001 wrong ledger or changed caller frame
+31 2127 001 wrong ledger or changed caller frame
+9 1872 377 wrong ledger or changed caller frame
+9 4879 001 wrong ledger or changed caller frame
+32 4880 001 wrong final publication
+32 4975 001 wrong final publication
+32 256 001 wrong final publication
+E2
+# The batch may use the stack below its caller.
+cp states changed
+printf '\001' | dd of=changed bs=1 seek=$((4976*10+1871)) conv=notrunc 2>/dev/null
+test "$("$bin" follow 9 changed prefixes)" = ok
+head -c $((4976*20)) states >short
+test "$("$bin" follow 18 states prefixes)" = ok
+reject 'incomplete retail execution' follow 18 short prefixes
+reject 'incomplete retail execution' follow 19 short prefixes
+printf 'x' | cat - states | head -c 169184 >changed
+reject 'incomplete retail candidates' follow 0 changed prefixes
+reject '' follow 33 states prefixes
+
+image=$(jq -r .image_sha256 plan)
+length=$(jq '4*.steps' plan)
+test "$("$bin" schedule plan "$image" prefixes "$length" | tail -n 1)" = "$((length-140)) 140"
+reject 'short trace' schedule plan "$image" prefixes $((length-4))
+reject 'trailing trace' schedule plan "$image" prefixes $((length+4))
+reject 'wrong schedule' schedule plan "$(printf %064d 0)" prefixes "$length"
+for change in '.base+=1' '.prefixes[3]=.prefixes[4]'; do
+    jq -c "$change" plan >changed
+    reject 'wrong schedule' schedule changed "$image" prefixes "$length"
+done
+
+if [ -n "${UNICORN_SDK:-}" ] && [ -n "${VECTOR_TRIALS:-}" ]; then
+    "${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O2 \
+        -I "$UNICORN_SDK/include" "$here/observe.c" "$UNICORN_SDK/lib/libunicorn.a" -lm -lpthread -o host
+    "$VECTOR_TRIALS" retail | head -c 50000000 >columns
+    "$bin" setup retail | cat - columns | ./host >found 3>accesses 4>after
+    cmp states found
+    test "$(digest <accesses)" = e711543b020dd1ce3fd85593e11a091574b03feb8d6522a465c727c45b9ee0e3
+    "$bin" accesses 32 accesses >last
+    test "$(wc -c <last)" -eq $((16+5*24+4096+96+8+192+size))
+    # The batch of the retail link fixture loads its constants from the
+    # image. Code may be fetched, never read.
+    gzip -dc "$here/../retail_link/fixtures/install.gz" >image
+    "$bin" setup image | cat - columns | ./host >found 3>accesses 4>after 2>err
+    test "$(cat err)" = 'access outside segment 1: read of 8 bytes at 0x1001b8a7c'
+    reject 'incomplete retail execution' follow 1 found prefixes
+    echo 'Repeated the emulator run with both programs.'
+fi
+echo 'segment trial tests passed'
+finished=yes

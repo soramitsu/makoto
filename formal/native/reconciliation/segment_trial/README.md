@@ -1,0 +1,45 @@
+# States of the retail call
+
+The Sail replay splits the retail call into 33 segments: 17 pieces of the
+caller and the 16 batches between them. This package proposes the state at
+each boundary from one Unicorn run and prepares the replay of every
+segment. It makes the same observations as `vector_segments.py`, which the
+remaining Python drivers still import.
+
+The states are untrusted. A segment counts only after the Sail model
+reaches the same registers and bytes, which `segment_replay` compares.
+
+```sh
+sh formal/native/reconciliation/segment_trial/run.sh \
+    --sdk PATH/TO/unicorn --image PATH/TO/chain/measure --output NEW-DIR
+```
+
+`run.sh` checks the link and the fixture against their pins, runs the call
+and checks all 33 transitions. The new directory holds the image, the eight
+columns, the 17 ledgers, the 34 states and the accesses of every segment.
+Set `MAKOTO_DRIVER` to build the tools with the self-hosted driver, or name
+finished builds in `SEGMENT_TRIAL`, `VECTOR_CHECKS`, `VECTOR_TRIALS` and
+`RETAIL_LINK`.
+
+[The program](src/main.mkt) states what the run may do:
+
+* `setup` writes the memory map, the first state and, for each segment, the
+  objects it may read or write. The linked image is in the list without
+  either permission, because code is only fetched.
+* `follow` checks one transition: the address, the stack pointer, the row
+  count, the ledger, the caller frame and the published result.
+* `entry` passes a batch entry to the descriptor check of `retail_link`.
+* `schedule` checks the predicted trace, and `step` selects one segment.
+* `bank`, `spans`, `lengths`, `objects` and `parts` are the inputs of
+  `segment_replay request` and `memory_footprint response`.
+* `actual`, `post`, `accesses`, `record` and `document` turn an accepted
+  reply into the record that `segment_replay join` connects.
+
+[The host](observe.c) is an adapter for the C API of Unicorn. It records
+states and byte masks and stops at an access outside the list. It decides
+nothing else.
+
+Run `sh formal/native/reconciliation/segment_trial/test.sh` with
+`MAKOTO_DRIVER` set, or pass a finished build. The expected states and
+digests come from the Python observer on a [synthetic caller](fixtures/retail.s).
+With `UNICORN_SDK` and `VECTOR_TRIALS` the test repeats the emulator run.
