@@ -2,6 +2,7 @@
 # Propose the 34 states of the retail call from one emulator run. The
 # transitions are checked here. The Sail replay of every segment is not.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() { echo 'usage: run.sh --sdk UNICORN-SDK --image CHAIN-IMAGE --output DIR'; }
 invalid() { usage >&2; exit 2; }
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)

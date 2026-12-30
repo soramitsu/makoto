@@ -2,6 +2,7 @@
 # usage: test.sh [EXECUTABLE]
 # Specialize a small unit with the layout of the emitted C.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 finished=

@@ -3,6 +3,7 @@
 # Compare the operands, the terms, the programs and the predicted effects
 # with those of the Capstone and Z3 observer that this program replaced.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 finished=

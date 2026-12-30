@@ -4,6 +4,7 @@
 # replaced. The replies are synthetic. No emulator runs here. Set UNICORN_SDK
 # to repeat the stop control with the Unicorn adapter.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 finished=

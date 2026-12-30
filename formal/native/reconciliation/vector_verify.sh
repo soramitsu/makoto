@@ -3,6 +3,7 @@
 # archived certificates are data throughout this qualification. A complete
 # run needs UNICORN_SDK and SLEIGH_ENGINE, as described in grouped_observe.sh.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() {
     echo 'usage: vector_verify.sh --evidence DIR --output DIR --sail DIR --proofs DIR --lean-bin DIR'
     echo '       vector_verify.sh --evidence DIR --source-only|--sources-only'
@@ -39,13 +40,14 @@ else
 fi
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+finished=
+trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 work=$(CDPATH='' cd -- "$work" && pwd)
 build() {
     mkdir "$work/$1"
     cp -R "$here/$1/src" "$here/$1/Kamotsu.toml" "$work/$1/"
-    "${KAMOTSU:-kamotsu}" --package "$work/$1" build >&2
+    "${KAMOTSU:-kamotsu}" --package "$work/$1" build >&2 || return 1
     echo "$work/$1/target/debug/$1"
 }
 observe() {
@@ -56,7 +58,7 @@ project=${MAKOTO_GROUPED_PROJECT:-$(build grouped_project)}
 if test "$mode" != --sources-only; then
     observe kernel "$evidence" "$work"
     "$project" source "$evidence" "$work/original" "$work/kernel" >"$work/source"
-    if test "$mode" = --source-only; then cat "$work/source"; exit 0; fi
+    if test "$mode" = --source-only; then cat "$work/source"; finished=yes; exit 0; fi
 fi
 
 prints=$here/grouped_project/prints.json
@@ -72,7 +74,7 @@ for i in 0 1 2 3; do
 done
 "$project" project "$here" "$prints" "$catalog" "$work/checked" "$work/images" \
     "$work/helper0" "$work/helper1" "$work/helper2" "$work/helper3" >"$work/projected"
-if test "$mode" = --sources-only; then cat "$work/projected"; exit 0; fi
+if test "$mode" = --sources-only; then cat "$work/projected"; finished=yes; exit 0; fi
 
 projection=${MAKOTO_PROJECTION:-$(build projection)}
 mkdir "$output/lean"
@@ -108,3 +110,4 @@ done
 "$project" summary "$work/source" "$work/lean" "$work/chain/result" "$work/slices/result" >"$work/result"
 "$project" archive "$work/result" >"$output/summary.json"
 "$project" display "$work/result"
+finished=yes

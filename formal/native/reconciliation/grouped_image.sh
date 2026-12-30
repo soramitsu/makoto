@@ -5,6 +5,7 @@
 # scalar. The address and the bytes of the batch must be the pinned ones,
 # and both frames together must need 1,088 bytes of stack.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 if [ "$#" != 3 ]; then
     echo 'usage: grouped_image.sh IMAGE chain|slices NEW_DIR' >&2
     exit 2

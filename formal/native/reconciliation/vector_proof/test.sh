@@ -2,6 +2,7 @@
 # Replay the grouped proofs on the linked batch. With Z3 installed, ask
 # every question again. The recorded answers cover the rest.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 # An early end must not look like success, even where sh reports status 0.

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Use sparse data and recorded solver observations. Never execute image bytes.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT

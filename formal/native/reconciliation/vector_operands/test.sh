@@ -2,6 +2,7 @@
 # Reports from the previous Python driver over a purpose-built instruction
 # sequence with the same two region lengths and all supported clause types.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 finished=

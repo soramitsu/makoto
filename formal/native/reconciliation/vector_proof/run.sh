@@ -2,6 +2,7 @@
 # Prove one part of the grouped batch with Z3, from linked instructions.
 # The image and the solver output are data. Nothing under test runs here.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() {
     echo 'usage: run.sh step|entry|commit --image FILE --kind chain|slices [--mutations]' >&2
     echo '       run.sh step|entry --controls' >&2
@@ -37,7 +38,7 @@ tool() {
     if test "$1" = image; then src=$here/../../image; fi
     mkdir "$dir/$1"
     cp -R "$src/src" "$src/Kamotsu.toml" "$dir/$1/"
-    "${KAMOTSU:-kamotsu}" --package "$dir/$1" build >&2
+    "${KAMOTSU:-kamotsu}" --package "$dir/$1" build >&2 || return 1
     echo "$dir/$1/target/debug/$1"
 }
 proof=${VECTOR_PROOF:-$(tool vector_proof)}

@@ -6,6 +6,7 @@
 # output of ../pcode_effects/engine.sh. With it, the recorded p-code is
 # translated again.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 if [ "$#" -lt 1 ]; then
     echo 'usage: test.sh Z3 [EXECUTABLE [ENGINE]]' >&2

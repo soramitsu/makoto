@@ -2,6 +2,7 @@
 # The two decoders consume the same instruction words. sail_trials gives the
 # typed operands and the register increment for LD1R.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() { echo 'usage: vector_fields.sh --image FILE --kind chain|slices --sail FILE [--mutations]'; }
 invalid() { usage >&2; exit 2; }
 image='' kind='' sail='' changes=0

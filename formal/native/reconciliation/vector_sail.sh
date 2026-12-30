@@ -3,6 +3,7 @@
 # runs in its own process. Makoto programs choose the inputs, predict every
 # result and read the replies directly from that process.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() {
     echo 'usage: vector_sail.sh --snapshot FILE --runtime DIR --gmp DIR --evidence DIR'
     echo '       [--extended-steps] [--extended-batches] [--retail --unicorn-sdk DIR]'
