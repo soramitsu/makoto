@@ -23,6 +23,16 @@ with status 1.
   recorded programs that can reach the changed function.
 * [rows.mkt](src/rows.mkt) writes the table of compiled results.
 
+[drivers.json](drivers.json) names the present sources of each recorded
+program for `dependencies`. Some issued entries are no longer named in these
+sources, because the drivers now call the model through another reader. They
+are listed under `issued`, so that every entry of the recorded table has a
+place. `static` lists the drivers that may not read the runtime. The scripts
+looked for the same names in the Python drivers and everything these import.
+
+[replay.json](replay.json) has the counting body and the two wrong bodies of
+`update_fbits` for the repeated executions.
+
 The first line of a generated Lean module and the driver names in
 `repair.json` stay as issued, because recorded reports contain their digests.
 
@@ -34,6 +44,7 @@ From the checkout, with a Kamotsu built from it, run
 sh formal/native/reconciliation/runtime_sources/test.sh
 ```
 
-An executable can be given as the argument. The test needs `jq`. Its 112
+An executable can be given as the argument. The test needs `jq`. Its 113
 cases use the original `sail.c`, the committed Lean modules and small
-listings. The expected digests and refusals come from the scripts.
+listings. The expected digests and refusals come from the scripts, except for the
+refusal of `joint_link` in a static driver. That name did not exist then.
