@@ -43318,6 +43318,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   allocator answers. Three reversed guard orders passed the earlier
   call checks and failed definedness. Changed claims, premises, labels,
   truncation, missing facts and short proofs also failed.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataCompoundProbe.lean"`.
+  [The compound proof](../formal/lean/audit/S1/DataCompoundClosed.lean)
+  checked seven caller and callee obligations and eight quantified
+  cases with mutually recursive predicates. False claims, invalid cycles,
+  changed call levels, missing substitution checks, truncated Core and
+  exhausted computation failed. [Ordered file replay](../formal/lean/audit/S1/DataCompoundFiles.lean)
+  accepted one test receipt and rejected six changes.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43357,8 +43364,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 44,383 declarations and 8,033 named conclusions
-in 2,767 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 44,524 declarations and 8,061 named conclusions
+in 2,776 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

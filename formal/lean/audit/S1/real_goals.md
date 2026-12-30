@@ -6941,6 +6941,25 @@ preceding facts for any typed, length-admissible arguments. This does
 not assume the truth of the preconditions, nor does the comparison
 authenticate the observer digests.
 
+[The compound checker](DataCompoundSemantics.lean) now admits
+quantified ghost branches, checked lemma substitutions and recursive
+specification equations in one program. It infers phases for supplied
+levels, measured arguments and scan depth. Every accepted interpretation
+agrees on the values and truth of the declared specifications. The
+regenerated goals do not depend on which successful plan was chosen.
+Under those goals, the original decoded package meets the ordinary
+call theorem at every entry.
+
+[Closed predicates](DataCompoundClosed.lean) can be computed in either
+polarity from literal integer and Boolean arguments. The computation
+follows the selected conditional branch and rebinds every argument on
+each call. [The proof](DataCompoundEquation.lean) is relative to the
+original defining equations. It leaves unsupported forms and exhausted
+bounds open. The [ordered file route](DataCompoundFiles.lean) replays
+the existing arithmetic evidence on identical rows when both routes
+succeed. Its goal and base digests are inputs. The test files do not
+establish the identities of a release.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks
