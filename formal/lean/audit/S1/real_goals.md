@@ -6827,6 +6827,24 @@ and exact allocation accounting. The extra rule concerns copied
 subscripts on index paths. Slices with computed endpoints and other
 projections still need their own bounds.
 
+[Worker lifetimes](HostGrantedFamilySource.lean) also admit a
+path proof without a fixed schedule depth. After the six setup
+dispatches, the frame condition requires a live listener, the issued
+worker roster, two references per live frame, cursor two and no
+pending atomic option. [The lift](HostGrantedFamilyLift.lean)
+accounts for each new worker and retirement in the actual task table.
+The required workspace depends on the number of issued workers,
+including retired workers. It is independent of the number of turns.
+
+For a checked trajectory the scanner supplies the frame condition at
+each step. For all finite schedules the theorem assumes the condition
+at every reachable running state after setup. At each such endpoint,
+[the account](HostGrantedFamilyTrail.lean) records both setup draws,
+the live reference counts and the balance after releasing all roots
+in any order. This last operation is a projected cleanup. The rule
+does not prove that arbitrary service inputs reach cleanup or that
+the native runtime performs that operation.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks

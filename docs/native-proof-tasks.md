@@ -43259,6 +43259,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   inputs and five programs with missing or mismatched guards failed
   at the predicted instructions. Two malformed inputs and three
   insufficient budgets were rejected.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostGrantedFamilyProbe.lean" path/to/echo.json`.
+  [The worker lifetime rule](../formal/lean/audit/S1/HostGrantedFamilySource.lean)
+  tracks the space required by issued worker IDs at each endpoint.
+  A checked trajectory covered 103 dispatches and sixteen workers
+  retired out of order. Missing wrappers, a wrong tag, an unconsumed
+  option, a retired worker and an absent worker all failed. Coverage
+  of arbitrary schedules after setup requires the frame invariant.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43298,8 +43305,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 43,303 declarations and 7,714 named conclusions
-in 2,652 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 43,509 declarations and 7,772 named conclusions
+in 2,664 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
