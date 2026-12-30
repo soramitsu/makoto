@@ -37813,8 +37813,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 8,478 declarations and 2,140 named conclusions
-in 642 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 8,505 declarations and 2,153 named conclusions
+in 645 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
@@ -38143,6 +38143,28 @@ retains the parent execution requirement for arbitrary inputs
 and drivers. The generator theorem for arbitrary rules v2 Core
 and the general Rust correspondence proof remain open.
 
+Run the independent source and listener checks with the same
+imports and decoded inputs.
+
+```sh
+export LEAN_PATH=/tmp/s1-task-levels
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+  "$audit/HostMixedReceiptSourceProbe.lean" /tmp/s1-task/inputs
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+  "$audit/HostWorkerSignalTraceProbe.lean" /tmp/s1-task/inputs/echo.json
+```
+
+[The source probe](../formal/lean/audit/S1/HostMixedReceiptSourceProbe.lean)
+reads no certificates. It checked 428 ordinary identifiers, five
+internal laws and [419 service identifiers](../formal/lean/audit/S1/HostMixedReceiptServiceAnswers.lean).
+[The four execution routes](../formal/lean/audit/S1/HostMixedReceiptServiceSource.lean)
+cover 186 of the service identifiers in 16 bodies. Under the
+decoded equations the source theorem uses answers by identifier
+to prove the package and driver conclusions. Changed Core,
+observers, identifiers, laws, routes, rules and function tables
+failed the corresponding checks. Echo still needs the parent
+execution proof for its 233 identifiers.
+
 The same `task-levels` command runs the
 [configured listener and worker checks](../formal/lean/audit/S1/real_goals.md#echo-configuration-and-the-first-fork).
 Both fork outcomes passed on nine Echo settings. The controls
@@ -38202,6 +38224,14 @@ path even when the service continues indefinitely. Existence of a
 sufficiently long path or a successful shorter exit still requires
 progress. This check does not discharge every parent input or
 bridge the cooperative and ordinary task interpreters.
+
+[The launch theorem](../formal/lean/audit/S1/HostWorkerJointListening.lean)
+carries the identifier and result from the initial check to every
+reachable park. Progress at all finite depths then gives delivery
+at each no-deadline park. The trace command above checked the full
+108-step allowance at one such park, notifications before and
+after parking and eight refused selections. It leaves progress at
+arbitrary reachable states open.
 
 #### Erased assertions and lemma calls
 

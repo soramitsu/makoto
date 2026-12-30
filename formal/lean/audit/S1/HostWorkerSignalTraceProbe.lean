@@ -1,3 +1,4 @@
+import HostWorkerJointWait
 import HostWorkerSignalEntry
 import HostTaskRoundWorkerCut
 
@@ -48,6 +49,10 @@ def main (paths : List String) : IO Unit := do
   let some (.live 10 u) := s.pool.tasks.read 1 | bad "caller"
   unless place machine u.ctrl.live.stack == 72 && u.ctrl.ticks == 128 do bad "park site"
   let some waiting := play s [.park 5] | bad "suspend"
+  let history := actions ++ [.park 5]
+  let bound := Signal.Tree.Finite.allowance b waiting history
+  unless bound == 108 && waiting.main.result.isNone &&
+      Signal.Tree.Finite.before p b budget base bound waiting do bad "bounded listener retry"
   unless waiting.main.wait == .park none && (play waiting [parent]).isNone &&
       (play waiting [.wake]).isNone && (play waiting [.park 6]).isNone &&
       (play waiting [.signal 1]).isNone && (play waiting [.signal 2]).isNone &&

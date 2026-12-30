@@ -4817,6 +4817,16 @@ reduces to the parent at slot 10 and its continuations. Both
 checks reuse the decoded program and prove equivalence to the
 corresponding byte checks.
 
+[The source check for services](HostMixedReceiptServiceAnswers.lean)
+regenerates all questions, independently of proof bytes. For
+every meaning that satisfies the decoded equations, answers by
+identifier give all the obligations in every generated body,
+including in Echo. [The execution check](HostMixedReceiptServiceSource.lean)
+additionally checks the route for Files, Gate, Crypto and TLS.
+It derives the package and host conclusions for all drivers from
+the answers under those equations. A successful verification on
+one of these routes also supplies these answers.
+
 ### Echo configuration and the first fork
 
 [The single-task proof](HostMixedSoloAll.lean) applies to every
@@ -5029,6 +5039,14 @@ contains a delivered wakeup, including the prefix of any infinite
 schedule. If progress holds to that bound, a continuation exists
 and shorter maximal paths also deliver the wakeup. These results
 apply to the checked cooperative transition rules.
+
+[The launch proof](HostWorkerJointListening.lean) preserves the
+listener identifier and the empty result over every trace. A
+check of the opening and progress at all finite depths therefore
+suffice for the bound at every reachable no-deadline park. The
+[trace probe](HostWorkerSignalTraceProbe.lean) checks progress
+up to the computed limit of 108 steps from one such park on
+the one-byte input. This local check does not cover all parks.
 
 Run the larger form of the task-levels probe from the checked
 tree with the stack settings above.
