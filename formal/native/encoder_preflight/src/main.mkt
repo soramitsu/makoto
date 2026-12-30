@@ -1,0 +1,164 @@
+// Evaluate the claim of the encoder preflight. public_preflight lifts the
+// machine guards into operations on numbered terms. This program supplies
+// the Core side from the independent evaluator in core_model and applies
+// the operations. The output holds the theorem's binders and proposition.
+use word_terms::Word;
+use word_terms::num;
+use word_terms::op;
+use word_terms::inv;
+use word_terms::choose;
+use word_terms::resize;
+use word_terms::boolean;
+use word_terms::binders;
+use word_terms::proposition;
+use core_value::Model;
+use core_value::Outcome;
+use core_value::model;
+use core_value::outcomes;
+use core_value::locals;
+use core_value::set;
+use core_value::term;
+use core_value::refusal;
+use core_layout::Program;
+use core_layout::program;
+use core_calls::Calls;
+use core_calls::calls;
+use core_source::plain_result;
+use core_source::run_source;
+use std::file_args::read_argument;
+use std::bytes::equal;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn append(terms: &mut Vec<Word>, w: Word) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut terms,1);
+    if !room { return None; }
+    vec_push(&mut terms,w);
+    Some(())
+}
+
+// Run a Core function on two words or one and join its returns.
+fn evaluated(m: &mut Model, p: &Program, c: &mut Calls, id: usize, first: Word, second: Word, count: usize)
+    -> Option<Outcome> uses alloc
+{
+    if id >= p.fns.len() { return None; }
+    let types = array_offsets(&p.doc,field(&p.doc,p.fns[id],b"locals"))?;
+    let env = locals(&mut m,types.len())?;
+    set(&mut m,env,0,term(first))?;
+    if count == 2 { set(&mut m,env,1,term(second))?; }
+    let plain = plain_result();
+    let answers = run_source(&mut m,&p,&mut c,id,env,boolean(true),&plain)?;
+    let mut paths: Vec<Outcome> = vec_new();
+    for i in 0usize..answers.len() {
+        if i >= answers.len() || answers[i].value.tag != 1 { return None; }
+        let room = vec_try_reserve(&mut paths,1);
+        if !room { return None; }
+        vec_push(&mut paths,Outcome { guard:answers[i].guard,value:answers[i].value.word });
+    }
+    outcomes(&mut m,&paths,64)
+}
+
+// The number of an earlier term. Zero marks an undefined register.
+fn chosen(values: &[Word], d: &[u8], row: usize, i: usize) -> Option<Word> {
+    let n = unsigned(&d,item(&d,row,i))?;
+    if n == 0 || n >= values.len() as u64 { return None; }
+    Some(values[n as usize])
+}
+
+fn applied(m: &mut Model, values: &[Word], d: &[u8], row: usize) -> Option<Word> uses alloc {
+    if count(&d,row)? != 4 { return None; }
+    let action = string(&d,item(&d,row,0))?;
+    if equal(&action,b"num") {
+        let n = unsigned(&d,item(&d,row,1))?;
+        return Some(num(n as u128,64));
+    }
+    let a = chosen(&values,&d,row,1)?;
+    if equal(&action,b"wide") { return resize(&mut m.terms,a,66); }
+    if equal(&action,b"!") { return inv(&mut m.terms,a); }
+    let b = chosen(&values,&d,row,2)?;
+    if equal(&action,b"if") {
+        let c = chosen(&values,&d,row,3)?;
+        return choose(&mut m.terms,a,b,c);
+    }
+    op(&mut m.terms,a,&action,b)
+}
+
+fn claimed(m: &mut Model, p: &Program, plan: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if count(&plan,0)? != 3 { return None; }
+    let ids = array_offsets(&plan,item(&plan,0,0))?;
+    if ids.len() != 3 { return None; }
+    let start = unsigned(&plan,ids[0])?;
+    let width = unsigned(&plan,ids[1])?;
+    let tag = unsigned(&plan,ids[2])?;
+    if start >= p.fns.len() as u64 || width >= p.fns.len() as u64 { return None; }
+    let align = word_terms::var(&mut m.terms,b"alignment",64,0)?;
+    let room = word_terms::var(&mut m.terms,b"capacity",64,0)?;
+    let length = word_terms::var(&mut m.terms,b"length",64,0)?;
+    let mut c = calls();
+    let compact_tag = num(tag as u128,32);
+    let first = evaluated(&mut m,&p,&mut c,start as usize,compact_tag,align,2)?;
+    let second = evaluated(&mut m,&p,&mut c,width as usize,length,length,1)?;
+    // The order of these operands is fixed by public_preflight.
+    let seeds = [num(0,1),align,room,length,first.guard,first.value,second.guard,second.value,m.unfinished,
+                 boolean(false),boolean(true),num(0,64),num(1,64),num(65536,64)];
+    let mut values: Vec<Word> = vec_new();
+    for i in 0usize..14usize { append(&mut values,seeds[i])?; }
+    let rows = array_offsets(&plan,item(&plan,0,1))?;
+    if rows.len() == 0 { return None; }
+    let mut claim = seeds[0];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        claim = applied(&mut m,&values,&plan,rows[i])?;
+        append(&mut values,claim)?;
+    }
+    if claim.width != 0 { return None; }
+    let parameters = binders(&m.terms)?;
+    let text = proposition(&m.terms,claim)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let left = encode(&parameters)?;
+    put(&mut out,&left);
+    put(&mut out,b",");
+    let right = encode(&text)?;
+    put(&mut out,&right);
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc, io {
+    let core = read_argument(1,268435456)?;
+    let raw = read_argument(2,67108864)?;
+    let mut extra = [0u8;1];
+    let end = os_arg(3,&mut extra);
+    if end != -2 { return None; }
+    let plan = compact(&raw)?;
+    let p = program(&core)?;
+    let mut m = model(false);
+    let done = claimed(&mut m,&p,&plan);
+    match done {
+        Some(text) => { return Some(text); },
+        None => {},
+    }
+    let why = refusal(&mut m);
+    if why.len() != 0 {
+        eprint_bytes(&why);
+        eprint_bytes(b"\n");
+    }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => { eprint_bytes(b"invalid encoder preflight\n"); 1 },
+    }
+}

@@ -48,7 +48,7 @@ pub fn suspend(p: &mut Pending, s: &State) -> Option<()> {
     vec_extend_from_slice(&mut p.counts,&s.counts);
     let e = vec_try_reserve(&mut p.sizes,1);
     if !e { return None; }
-    vec_push(&mut p.sizes,[s.slot.len(),s.cells.len()]);
+    vec_push(&mut p.sizes,[s.slot.len(),s.cells.len(),s.counts.len()]);
     let f = vec_try_reserve(&mut p.flows,1);
     if !f { return None; }
     vec_push(&mut p.flows,s.flow);
@@ -75,11 +75,30 @@ fn unload(from: &mut Vec<Value>, n: usize) -> Option<Vec<Value>> uses alloc {
     Some(out)
 }
 
+fn recount(from: &mut Vec<u32>, n: usize) -> Option<Vec<u32>> uses alloc {
+    if n > from.len() { return None; }
+    let at = from.len()-n;
+    let mut out: Vec<u32> = vec_new();
+    for i in at..from.len() {
+        let room = vec_try_reserve(&mut out,1);
+        if !room || i >= from.len() { return None; }
+        vec_push(&mut out,from[i]);
+    }
+    let mut left = n;
+    while left > 0 decreases left {
+        left = left-1;
+        let size = from.len();
+        if size == 0 { return None; }
+        let gone = vec_remove(&mut from,size-1);
+    }
+    Some(out)
+}
+
 pub fn take_up(p: &mut Pending, s: &mut State) -> Option<bool> {
     if p.flows.len() == 0 { return Some(false); }
     let top = p.flows.len();
     let end = p.sizes.len();
-    if end == 0 || p.counts.len() < s.counts.len() { return None; }
+    if end == 0 { return None; }
     let flow = vec_remove(&mut p.flows,top-1);
     let pair = vec_remove(&mut p.sizes,end-1);
     let cells = unload(&mut p.values,pair[1])?;
@@ -88,13 +107,9 @@ pub fn take_up(p: &mut Pending, s: &mut State) -> Option<bool> {
     s.cells = cells;
     s.slot = slot;
     s.regs = regs;
-    let mut i = s.counts.len();
-    while i > 0 && p.counts.len() > 0 decreases i {
-        i = i-1;
-        let last = p.counts.len()-1;
-        if i >= s.counts.len() { return None; }
-        s.counts[i] = vec_remove(&mut p.counts,last);
-    }
+    // A finished path has given its counts away, so size them again.
+    let counts = recount(&mut p.counts,pair[2])?;
+    s.counts = counts;
     s.flow = flow;
     Some(true)
 }
