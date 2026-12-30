@@ -1,6 +1,6 @@
 # flate2: gzip and DEFLATE for Makoto 0.2
 
-Status (2026-12-18): `check` passes with nothing open (43 functions, 1023 obligations,
+Status (2026-12-31): `check` passes with nothing open (46 functions, 1155 obligations,
 31 examples); `test --native` passes (34 tests and examples, all agree natively); the
 conformance run against Python 3.12 zlib/gzip passes (counts below). Plain directory,
 untracked.
@@ -14,7 +14,8 @@ smaller than the JSON (`wire.len() < decoded.len()`).
 Modules:
 
 - `flate_crc`: table-driven CRC-32 (ISO-HDLC, as zlib/gzip; check value `crc32("123456789")
-  = 0xcbf43926`, an `admits` example evaluated by `test --native`).
+  = 0xcbf43926`, an `admits` example evaluated by `test --native`). From 8 KiB of input on it
+  makes seven more tables on the stack and takes eight bytes per step.
 - `flate_deflate`: RFC 1951 compression. Input is cut into blocks of at most 65,535 bytes.
   Each block is first encoded with the fixed Huffman code (RFC 1951 §3.2.6) using a greedy
   LZ77 matcher with hash chains (32,768 heads, 32,768 links, window 32 KiB, matches 3..258,
@@ -26,6 +27,9 @@ Modules:
 - `flate_inflate`: RFC 1951 decompression of stored, fixed and dynamic blocks after Mark
   Adler's `puff` (canonical decoding, complete code-length code, incomplete literal/length or
   distance code only when it has a single code, no distance before the start of the output).
+  When at least 1024 input bytes remain at the start of a block, the codes of at most 9 bits
+  are entered in tables that decode one symbol per lookup. A longer code, an unused one and
+  the last two input bytes go through the bit-by-bit decoder, which alone refuses a stream.
 - `flate_gzip`: RFC 1952 decoding (`gunzip`) and `choose_encoding`, the route's
   content-coding decision.
 
@@ -115,6 +119,9 @@ linear integer constraints without integer rounding; `compress_bound` is the int
    flip of a member (Makoto and Python agree, except that Makoto refuses reserved FLG bits as
    RFC 1952 §2.3.1 requires and Python ignores them); outputs one byte over the limit, and a
    64 MiB bomb against a 1 MiB limit.
+   Six raw streams of more than 1024 bytes (dynamic, fixed, Huffman-only with codes of up to
+   15 bits, RLE), whole, cut short and with one to three flipped bits, get Python's verdict,
+   bytes and end of stream.
 4. Ratio and throughput next to zlib.
 
 Last run (2026-12-18, seed 20261218, `--no-build` after `kamotsu build` of the driver):
@@ -125,6 +132,14 @@ Makoto round trip), 2,769 Python streams inflated in Makoto, 60 optional-header 
 refused here on purpose, listed above), 80 truncations, 701 single-bit flips where Makoto
 and Python agree and none where they disagree, the limit tests, and a 64 MiB bomb refused at
 a 1 MiB limit in about 50 ms.
+
+Run of 2026-12-31 with the decoding tables: `all 6457 checks passed`. It adds the long
+streams, 1,039 accepted and 317 refused exactly as Python does. Every other count is
+unchanged, and the decoder before the tables passes the same 6457 checks. CPU time of
+`gunzip`, old against new in 7 interleaved pairs: 4 MiB of text at level 6 five times
+0.210 s to 0.140 s (ratio 1.50, 1.50 to 1.62), 9,698 bytes of JSON 20,000 times 0.99 s to
+0.59 s (1.68, 1.63 to 1.76). Members of less than 1024 compressed bytes keep their speed
+within 2%.
 
 Ratio (output/input) and throughput (MB/s of input) on this Mac under a load average of
 about 300, so throughput is indicative only. Makoto is the checked native build (runtime

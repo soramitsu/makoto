@@ -8,7 +8,9 @@
    FHCRC, inflates in Makoto to the original bytes.
 3. Malformed streams are refused: hand-made defects of every kind, truncation at every
    offset, single-bit corruption at every offset of small members, and outputs above the
-   caller's limit (including a 64 MiB decompression bomb against a 1 MiB limit).
+   caller's limit (including a 64 MiB decompression bomb against a 1 MiB limit). Streams
+   of more than 1024 bytes, whole, cut short and with flipped bits, get Python's verdict,
+   bytes and end of stream.
 4. Compression ratio and throughput next to zlib levels 1 and 6.
 
 Run: python3.12 -B compare.py --kamotsu PATH [--quick] [--seed S]
@@ -314,6 +316,44 @@ def malformed(rng):
     check("limit: raw inflate stops at the limit", drive("inflate", 4096, data=rbomb)[0][0] == E_LIMIT)
 
 
+def long_streams(text, rng):
+    """Raw streams long enough that the decoder enters the codes in tables, whole and then
+    cut short or with one to three flipped bits. Python and Makoto must agree on the
+    verdict, the bytes and the end of the stream."""
+    skewed = b"".join(bytes([65 + k]) * (1 << min(k, 13)) for k in range(17))
+    skewed = bytes(rng.sample(skewed, len(skewed)))  # frequencies that need codes of up to 15 bits
+    sources = [(text[:20000], zlib.Z_DEFAULT_STRATEGY), (text[:6000], zlib.Z_FIXED),
+               (text[:6000], zlib.Z_HUFFMAN_ONLY), (skewed, zlib.Z_HUFFMAN_ONLY),
+               (fee_status_json(rng, 80), zlib.Z_DEFAULT_STRATEGY), (rng.randbytes(1200) * 3, zlib.Z_RLE)]
+    refused = accepted = 0
+    for data, strategy in sources:
+        c = zlib.compressobj(6, zlib.DEFLATED, -15, 9, strategy)
+        stream = c.compress(data) + c.flush()
+        check("long streams: at least 1024 bytes", len(stream) >= 1024, str(len(stream)))
+        cases = [stream, stream + b"tail"] + [stream[:len(stream) - k] for k in (1, 2, 3, 4)]
+        cases += [stream[:rng.randrange(1024, len(stream))] for _ in range(20)]
+        for _ in range(200):
+            bad = bytearray(stream)
+            for _ in range(rng.randrange(1, 4)):
+                bad[rng.randrange(len(bad))] ^= 1 << rng.randrange(8)
+            cases.append(bytes(bad))
+        for case in cases:
+            got = drive("inflate", 1 << 22, data=case)
+            d = zlib.decompressobj(-15)
+            try:
+                want = d.decompress(case)
+            except zlib.error:
+                want = None
+            if want is None or not d.eof:
+                check("long streams: Makoto refuses what Python refuses", got[0][0] in REFUSALS, f"{got[0][0]}")
+                refused += 1
+            else:
+                end = struct.pack(">Q", len(case) - len(d.unused_data))
+                check("long streams: same bytes and end as Python", got == [(len(want), want), (0, end)], f"{got[0][0]}")
+                accepted += 1
+    check("long streams: both verdicts occur", min(refused, accepted) >= 100, f"{refused} {accepted}")
+
+
 def performance(text, rng):
     rows = []
     samples = [("fee-status JSON (%d B)" % len(fee_status_json(random.Random(7), 12)), fee_status_json(random.Random(7), 12), 200),
@@ -361,6 +401,8 @@ def main():
     print("Python zlib/gzip -> Makoto: ok", flush=True)
     malformed(rng)
     print("malformed streams: ok", flush=True)
+    long_streams(text, rng)
+    print("long streams, whole and damaged: ok", flush=True)
     performance(text, rng)
     print()
     for k in sorted(CHECKS):
