@@ -96,6 +96,10 @@ recipes and library inputs with the parent build.
 It checks tool hashes against the small experiment. Rebuilt tools can
 differ in their byte identities. The saved hashes identify the measured
 toolchains. Keep each compiler and all plugins fixed across both runs.
+[compiler_execution.sh](compiler_execution.sh) runs the recipe controls,
+`--select inventory` and, without `--dispatch` and `--evidence`, the
+local build with its reset cases, all with Makoto readers. It gives
+every other request to the Python driver.
 
 Set `evidence` to the original local service evidence root containing
 `niuepay-machine` for full continuous runs. One build object per recipe
@@ -184,7 +188,7 @@ continues to reject the extra primitives.
   sh runtime_reads/test.sh
   sh compiler_inputs/test.sh
   sh compiler_views/test.sh
-  "$py" -OB compiler_execution.py --controls --packet "$MAKOTO_PRIOR" --tests "$MAKOTO_READS"
+  sh compiler_execution.sh --controls --packet "$MAKOTO_PRIOR" --tests "$MAKOTO_READS"
   sh pending_faults/test.sh
   "$py" -OB dispatch_audit.py --reset-faults --controls --packet "$MAKOTO_PRIOR" \
     --reference "$MAKOTO_REFERENCE" --archive "$MAKOTO_PENDING"
