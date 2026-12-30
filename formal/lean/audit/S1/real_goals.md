@@ -4784,8 +4784,16 @@ branch with any slice of at least three. For a depth-three caller
 with empty observation, [the receipt rule](HostMixedWrapService.lean)
 eliminates the first refusal with status two when the caller can
 publish the option. A grant leaves the table at the counter
-constructor. Other observations and depths, an unfunded wrapper,
-the upstream fallback and later schedules remain explicit.
+constructor. [The counter turns](HostMixedCounterReady.lean)
+preserve the mutex and register the zero word in cell two.
+[The renewable rule](HostMixedCounterTwice.lean) chooses the
+caller's second answer exactly when its publication tick fits.
+Otherwise the service answers at the active cursor, which may
+differ from the service request's starting cursor. Refusal drops
+the mutex and returns status two. Only two grants require a
+continuation at PC 17. The first publication still needs caller
+payment here. Other driver selections, fallback and later
+schedules remain explicit.
 
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
@@ -4803,8 +4811,15 @@ recovers the descriptor and the full captured child from the
 issued offer. With 64 parent ticks and sufficient worker budget,
 either initial scheduling order can reach the service frame used
 by the prefix, with the original cell table. This still requires
-successful delivery. Other launch histories, execution after
-positive input and the remaining scheduling duties are open.
+successful delivery. [The parser entry](HostWorkerSharedFrameProgram.lean)
+checks the positive reply prefix against the frame contract,
+including its loan, and leaves both handles with the suspended
+worker. From a first receive with 22 ticks and two frames,
+the parser call succeeds exactly when the allowance reaches
+27 ticks and three frames. [The delivery theorem](HostWorkerSharedFrameDelivered.lean)
+uses this case or the nonpositive path on the issued child.
+Other launch histories, the parser continuation, wake delivery
+and subsequent rounds remain open.
 
 ### Rules v1 inventory and execution
 

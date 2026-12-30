@@ -38016,8 +38016,11 @@ program.
 
 ```sh
 export LEAN_PATH=/tmp/s1-task-levels
-for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe HostMixedShallowProbe HostMixedShallowWrapProbe HostMixedWrapClockProbe HostMixedLocalProbe \
-    HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe; do
+for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
+    HostMixedShallowProbe HostMixedShallowWrapProbe HostMixedWrapClockProbe \
+    HostMixedCounterProbe HostMixedCounterRenewProbe HostMixedLocalProbe \
+    HostWorkerSharedProbe HostWorkerSharedCompleteProbe HostWorkerSharedDeliveredProbe \
+    HostWorkerSharedFrameProbe; do
   lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
     "$audit/$name.lean" /tmp/s1-task/inputs/echo.json || exit 1
 done
@@ -38057,8 +38060,16 @@ done
   the counter constructor. The probe checked 72 dispatches across
   both switches, including clocks 38 and 67. Eight short clocks,
   eight short service slices and four altered statements failed.
-  Short publications, other driver selections, the counter and
-  subsequent scheduling duties, including fallback, stay explicit.
+* [The counter](../formal/lean/audit/S1/HostMixedCounterTwice.lean)
+  preserves the first cell and registers a zero word in cell two.
+  After a paid first publication, a second refusal drops the mutex
+  and returns U8 two. Two grants leave the schedule at PC 17.
+  The probes checked 32 pending constructors, 16 registered
+  counters, 16 grants, 16 refusals and four source mutations.
+  With opposing oracles, 16 answers came from the caller and 24
+  from the service. The probe checked 20 continuations and 20
+  cleanups, and rejected 40 unfunded turns. Short first publication,
+  other drivers, later schedules and fallback remain open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38084,11 +38095,16 @@ done
   first offer. With at least 64 parent ticks, either first move
   can reach the same activated pair in two selections. The probe
   checked 12 issued children, 48 schedules, 24 missing handles and
-  12 short reads. Arbitrary launches, later worker rounds and
-  the scheduler invariants are still open.
+  12 short reads.
+* [Parser entry](../formal/lean/audit/S1/HostWorkerSharedFrameDelivered.lean)
+  checks the prefix loan and both saved handles on a positive read.
+  Entry requires at least 27 ticks and three frames. The probe
+  checked ten deliveries, eight loans, ten short clocks, two depth
+  cuts and sixteen missing handles. The parser continuation, wake
+  delivery, arbitrary launches and later rounds are still open.
 
-The kernel replay checked 10,059 declarations and 2,498 named conclusions
-in 755 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 10,315 declarations and 2,558 named conclusions
+in 779 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
