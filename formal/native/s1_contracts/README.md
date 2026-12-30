@@ -112,6 +112,25 @@ sh "$audit/windows_receipts.sh" --paired --work /tmp/windows-pair \
   --reviewed "$reviewed" --provider "$provider"
 ```
 
+To test the contracts independently of the archives, use the same
+trusted tree and only the staged Core JSON files. This mode rebuilds
+the import list for the [source theorem](../../lean/audit/S1/DataCarrierWindows.lean).
+The checker reuses verified Lean objects only after comparing their
+sources with the current tree. The check requires no archive reader,
+prelude file, printed Ukehi goals or certificates.
+
+```sh
+sh "$audit/windows_receipts.sh" --core-only --work /tmp/windows-core \
+  --inputs /tmp/windows-stage/inputs --checked "$levels"
+```
+
+The [expected report](../../lean/audit/S1/DataCarrierRoutesProbe.expected)
+lists the public and typed counts for each package. Typed counts include
+the five internal rows. The probe rejects a false transfer result that
+still generates the same number of claims. It also checks wrong proof
+routes, trailing input and a truncated file. Run the paired check for
+release provenance.
+
 [The reader](../../lean/audit/S1/HostMixedShutdownWindowsQualified.lean)
 requires both target headers and the same regenerated claims.
 [The source theorem](../../lean/audit/S1/HostMixedShutdownWindowsSource.lean)

@@ -469,6 +469,27 @@ detach the granted worker or reach the socket close after refusal.
 Any smaller step allowance faults on the same scheduler stream.
 This result starts the replay at tick 57 after both allocations.
 
+### Checking the Windows contracts from Core alone
+
+The [source checker](../formal/lean/audit/S1/DataCarrierWindows.lean)
+takes only the program bytes. With the checked Lean modules from this
+checkout and the fifteen JSON files from staging, run
+
+```sh
+sh formal/lean/audit/S1/windows_receipts.sh --core-only \
+  --work /tmp/windows-core --inputs /tmp/windows-stage/inputs --checked "$levels"
+```
+
+Use a new work directory. The check needs neither architecture's
+archives nor the Ukehi transcript. It tests the generated packet
+against proved rules, including the array recipes and the fixed octet
+instance. Package names only select which proof to attempt. The
+[arithmetic fallback](../formal/lean/audit/S1/DataArithmeticMethod.lean)
+proves every transfer claim directly. The combined check covers 847
+public and five internal claims. It keeps the service at task 10 and
+checks the original clauses and recursive arguments. Use `--paired`
+separately for the release witnesses and target identities.
+
 The [S1 milestone](../kotowari/08-roadmap.md) requires the implication
 for general rules-v2 Core. The [assurance ledger](assurance-ledger.md)
 tracks the remaining allocation, task and host semantics under S1-04,

@@ -6,6 +6,7 @@ set -eu
 set -f
 usage() {
     echo 'Usage: sh windows_receipts.sh [--paired] --work NEW --inputs DIR --reviewed DIR --provider DIR --checked TASK_LEVELS'
+    echo '       sh windows_receipts.sh --core-only --work NEW --inputs DIR --checked TASK_LEVELS'
     echo '       sh windows_receipts.sh --stage-pair --work NEW --reviewed DIR --provider DIR'
 }
 fail() { echo "$*" >&2; exit 2; }
@@ -15,9 +16,13 @@ work='' inputs='' reviewed='' provider='' checked=''
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0;;
-        --paired|--stage-pair)
+        --paired|--stage-pair|--core-only)
             [ "$paired" = no ] || fail 'choose one replay mode'
-            if [ "$1" = --paired ]; then paired=yes; else paired=stage; fi
+            case "$1" in
+                --paired) paired=yes;;
+                --core-only) paired=core;;
+                --stage-pair) paired=stage;;
+            esac
             shift
             continue;;
     esac
@@ -32,7 +37,12 @@ while [ "$#" -gt 0 ]; do
     esac
     shift 2
 done
-[ -n "$work" ] && [ -n "$reviewed" ] && [ -n "$provider" ] || { usage >&2; exit 2; }
+[ -n "$work" ] || { usage >&2; exit 2; }
+if [ "$paired" = core ]; then
+    [ -z "$reviewed$provider" ] || fail 'Core replay takes no release archives'
+else
+    [ -n "$reviewed" ] && [ -n "$provider" ] || { usage >&2; exit 2; }
+fi
 if [ "$paired" = stage ]; then
     [ -z "$inputs$checked" ] || fail 'staging regenerates its own inputs'
 else
@@ -42,7 +52,7 @@ here=$(absolute "$(dirname "$0")")
 [ ! -e "$work" ] || fail 'expected a new work directory'
 mkdir "$work"
 work=$(absolute "$work")
-if [ -z "${S1_CONTRACTS:-}" ]; then
+if [ "$paired" != core ] && [ -z "${S1_CONTRACTS:-}" ]; then
     S1_CONTRACTS=$(sh "$here/service_build.sh" s1_contracts "$work")
 fi
 packages='files tls codec crypto divrem echo fill gate ledger mask octet pair search transfer workspace'
@@ -111,28 +121,41 @@ if [ "$paired" != no ]; then
         if [ "$family" = Echo ]; then family=EchoRows; fi
         cp "$checked/${family}Checked.lean" "$tree/"
     done
-    printf '%s\n' HostFuelWindows HostTypedSingleRecursive HostTypedHeightTransfer >"$work/roots"
+    if [ "$paired" = core ]; then
+        printf '%s\n' DataCarrierWindows >"$work/roots"
+        probe=DataCarrierRoutesProbe
+    else
+        printf '%s\n' HostFuelWindows HostTypedSingleRecursive HostTypedHeightTransfer >"$work/roots"
+        probe=HostMixedShutdownWindowsProbe
+    fi
     "$S1_PACKAGE" layers "$work/roots" "$here" "$tree" >"$work/layers"
     bash "$here/../../../native/s1_package/reuse.sh" "$tree" "$work/layers" "$checked"
-    probe=HostMixedShutdownWindowsProbe
     cp "$here/$probe.lean" "$here/$probe.expected" "$work/"
-    cp "$here/../../Makoto/Prelude.lean" "$work/Prelude.lean"
     for package in $packages; do cp "$inputs/$package.json" "$work/inputs/"; done
-    stage_pair stage
+    if [ "$paired" = core ]; then
+        set -- inputs
+        results=core.results
+    else
+        cp "$here/../../Makoto/Prelude.lean" "$work/Prelude.lean"
+        stage_pair stage
+        set -- inputs x86_64 aarch64 --prelude Prelude.lean
+        results=paired.results
+    fi
     (
         cd "$work"
         ulimit -s "$(ulimit -H -s)"
         export LEAN_PATH="$tree" LEAN_NUM_THREADS=1
-        lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$probe.lean" \
-            inputs x86_64 aarch64 --prelude Prelude.lean >paired.results
+        lean -j1 -s524288 -M6800 -DwarningAsError=true --run "$probe.lean" "$@" >"$results"
     )
     for package in $packages; do cmp "$inputs/$package.json" "$work/inputs/$package.json"; done
-    stage_pair verify
-    cmp "$here/../../Makoto/Prelude.lean" "$work/Prelude.lean"
+    if [ "$paired" = yes ]; then
+        stage_pair verify
+        cmp "$here/../../Makoto/Prelude.lean" "$work/Prelude.lean"
+    fi
     cmp "$here/$probe.lean" "$work/$probe.lean"
     cmp "$here/$probe.expected" "$work/$probe.expected"
-    cmp "$work/$probe.expected" "$work/paired.results"
-    tail -n 1 "$work/paired.results"
+    cmp "$work/$probe.expected" "$work/$results"
+    tail -n 1 "$work/$results"
     exit 0
 fi
 probes='HostMixedReceiptProbe HostFlowDynamicIndependentProbe'
