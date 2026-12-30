@@ -110,4 +110,5 @@ HTTP/1.1 204 No Content|||HTTP/1.1 200 OK||content-length: 2||ok
 HTTP/1.1 304 Not Modified|||HTTP/1.1 200 OK||content-length: 2||ok
 HTTP/1.1 200 OK||transfer-encoding: chunked||0||HTTP/1.1 200 OK||content-length: 2||ok
 100
+falseHTTP/1.1 400 Bad Request
 OUT

@@ -1,4 +1,5 @@
-// A streamed response whose status allows no body, and a long body, over loopback.
+// A streamed response whose status allows no body, a long body, and a Content-Length
+// behind 1,100 zeros, over loopback.
 // One task plays both sides: each message fits in the socket buffers.
 const BODY: usize = 100000;
 const ROUNDS: u64 = 100;
@@ -48,6 +49,7 @@ fn accept(lis: &socket::TcpListener, client: &socket::TcpStream, srv: &aw_server
             let good: u64 = long_bodies(&conn, &mut st, &client, &cfg);
             print_uint(good);
             print_str("\n");
+            zeros(&conn, &mut st, &client, &cfg);
             let c: i64 = conn.close(&st, &cfg);
         }
         None => { print_str("no connection\n"); }
@@ -171,6 +173,22 @@ fn streamed(conn: &aw_conn::Conn, st: &mut aw_conn::State, client: &socket::TcpS
         last = one[0];
         n += 1;
     }
+}
+
+/// The server answers this with 400 and goes on running.
+fn zeros(conn: &aw_conn::Conn, st: &mut aw_conn::State, client: &socket::TcpStream, cfg: &aw_config::Settings)
+    uses io, alloc, net, time, thread
+{
+    let digits: [u8; 1100] = [48u8; 1100];
+    let a: Result<usize, socket::NetError> = client.write_all(b"POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: ", 18446744073709551615);
+    let b: Result<usize, socket::NetError> = client.write_all(&digits, 18446744073709551615);
+    let c: Result<usize, socket::NetError> = client.write_all(b"5\r\n\r\nhello", 18446744073709551615);
+    let served: bool = answer_ok(&conn, &mut st, &cfg);
+    print_bool(served);
+    let mut line: [u8; 24] = [0u8; 24];
+    let r: Result<usize, socket::NetError> = client.read_exact(&mut line, 18446744073709551615);
+    match r { Ok(k) => { print_bytes(&line); } Err(e) => {} }
+    print_str("\n");
 }
 
 /// Whether a long body arrives unchanged after a head that states its length.
