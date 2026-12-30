@@ -29,6 +29,7 @@ pub struct Blocks {
     pub axes: Vec<usize>,
     pub uniform_word: bool,
     pub timing: usize,
+    revision: i64,
     primed: bool,
     first: usize,
     end: usize,
@@ -53,7 +54,7 @@ fn allocate(dimension: usize) -> Blocks uses alloc {
     let mut axes: Vec<usize> = vec_new();
     assert vec_try_reserve(&mut axes, dimension);
     Blocks {
-        axes: axes, uniform_word: false, timing: 0, primed: false,
+        axes: axes, uniform_word: false, timing: 0, revision: schedule::RIDGE6, primed: false,
         first: 0, end: dimension, pass: 0,
         strategy: Strategy::Local, alternative: Strategy::Local,
         failed_descent: false, plateau: false, allow_wide: false,
@@ -63,7 +64,12 @@ fn allocate(dimension: usize) -> Blocks uses alloc {
 }
 
 pub fn new(spans: &[u128]) -> Blocks uses alloc {
+    new_at(&spans, schedule::RIDGE6)
+}
+
+pub fn new_at(spans: &[u128], revision: i64) -> Blocks uses alloc {
     let mut b = allocate(spans.len());
+    b.revision = revision;
     b.uniform_word = spans.len() > 0 && spans[0] <= u64::MAX as u128;
     for i in 0usize..spans.len() {
         if spans[i] != 0 { vec_push(&mut b.axes, i); }
@@ -270,20 +276,22 @@ fn nonzero(n: u128) -> u128 { if n == 0 { 1 } else { n } }
 
 // The first eight local probes, the center and the two corners determine
 // which kind of fallback to try after a poor first fit.
-fn alternative(d: usize, costs: &[u128], anchor: usize, gradient: &[u64],
-               norm: u64, peak: u64, corner: u128) -> Strategy {
-    if d < ROWS / 2 { return Strategy::Local; }
+fn alternative(b: &Blocks, costs: &[u128], gradient: &[u64], norm: u64, corner: u128) -> Strategy {
+    let d = b.axes.len();
+    if d < ROWS / 2 || b.revision < schedule::WALSH { return Strategy::Local; }
+    let anchor = b.anchor;
+    let peak = b.probe_peak;
     let base = costs[anchor];
     let mut least = delta(costs[3], base);
     for i in 4usize..3+BLOCK {
         least = real::min(least, delta(costs[i], base));
     }
-    if anchor == 0 && real::ge(least, div(peak, TWO)) && real::lt(least, peak) {
+    if b.revision >= schedule::RAY && anchor == 0 && real::ge(least, div(peak, TWO)) && real::lt(least, peak) {
         return Strategy::Ray;
     }
     let ratio = div(mul(peak, real::f(d)), real::max(mag(corner), ONE));
     if real::gt(ratio, real::f(16)) { return Strategy::Coordinate; }
-    if d >= SWEEP_ROWS && anchor == 0 && real::lt(least, 0) {
+    if b.revision >= schedule::RAY && d >= SWEEP_ROWS && anchor == 0 && real::lt(least, 0) {
         let spread = mag(gap(costs[1], costs[2]));
         let mut sum = 0u64;
         for i in 3usize..3+BLOCK {
@@ -356,9 +364,10 @@ fn word_steps_preserve_the_full_width_boundary() {
 fn coordinate_step(b: &mut Blocks, span: u128, costs: &[u128]) -> u128 {
     let n = costs.len();
     let d = b.axes.len();
-    if d / 3 < MAX_PERIOD {
-        let period = if d / 3 < 16 { 16usize } else { d / 3 };
-        let level = if n / period > 12 { 12usize } else { n / period };
+    if d / 3 < MAX_PERIOD || b.revision < schedule::RAY {
+        let period = if d / 3 < 16 { 16usize } else if d / 3 > MAX_PERIOD { MAX_PERIOD } else { d / 3 };
+        let cap = if b.revision < schedule::RAY { 10usize } else { 12usize };
+        let level = if n / period > cap { cap } else { n / period };
         return nonzero(span >> ((1 + level) as u32));
     }
     // A wide box with large variation after the first fit uses a
@@ -518,7 +527,7 @@ fn fit(b: &mut Blocks, spans: &[u128], points: &[u128], costs: &[u128],
     for i in 0usize..n {
         let j = b.axes[b.first + i];
         let row = b.start + i;
-        if costs[row] == base { b.plateau = true; }
+        if costs[row] == base && b.revision >= schedule::ADAPTIVE { b.plateau = true; }
         let change = delta(costs[row], base);
         b.probe_peak = real::max(b.probe_peak, abs(change));
         let dx = delta(points[row * spans.len() + j], point::get(&out, j));
@@ -526,14 +535,13 @@ fn fit(b: &mut Blocks, spans: &[u128], points: &[u128], costs: &[u128],
         gradient[i] = g;
         norm = real::max(norm, abs(g));
     }
-    if b.start == 3 {
+    if b.start == 3 && b.revision >= schedule::ADAPTIVE {
         let low = gap(costs[1], base);
         let high = gap(costs[2], base);
         let corner = if low > high { low } else { high };
         let response = mul(b.probe_peak, real::f(b.axes.len()));
         b.allow_wide = real::le(response, mul(HALF, mag(corner)));
-        b.alternative = alternative(b.axes.len(), &costs, b.anchor, &gradient,
-                                    norm, b.probe_peak, corner);
+        b.alternative = alternative(&b, &costs, &gradient, norm, corner);
     }
     if norm == 0 { return false; }
     let mut radius = real::frac(3, 10);
@@ -594,7 +602,9 @@ pub fn review_group(b: &mut Blocks, costs: &[u128], best: usize) -> bool {
     if b.start != 0 { return false; }
     let local = b.strategy == Strategy::Local;
     review(&mut b, &costs, best);
-    local && b.strategy == Strategy::Coordinate
+    // Walsh kept sweeping coordinates. Ray first saved the interrupted
+    // local pass to pick up again on smaller boxes.
+    local && b.strategy == Strategy::Coordinate && b.revision >= schedule::RAY
 }
 
 pub fn pass(b: &Blocks) -> usize { b.pass }
@@ -828,6 +838,72 @@ fn fine_probes_recover_an_uphill_coarse_direction() uses alloc {
         vec_push(&mut costs, cost);
     }
     assert eligible(&b) && b.start == 0;
+}
+
+#[test]
+fn local_blocks_before_and_after_adaptation() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 8);
+    assert vec_try_reserve(&mut points, 88);
+    assert vec_try_reserve(&mut costs, 11);
+    for j in 0usize..8 { vec_push(&mut spans, 400u128); }
+    for i in 0usize..11 {
+        vec_push(&mut costs, if i == 0 || i == 3 { 1u128 } else if i < 3 { 101u128 } else { 2u128 });
+        for j in 0usize..8 {
+            vec_push(&mut points, if i == j+3 { 220u128 } else { 200u128 });
+        }
+    }
+    let revisions = [schedule::BLOCKS, schedule::ADAPTIVE];
+    for i in 0usize..2 {
+        let mut b = new_at(&spans, revisions[i]);
+        b.start = 3;
+        b.pass = 1;
+        let mut out = [0u64; 16];
+        point::copy(&points, 0, &mut out);
+        assert fit(&mut b, &spans, &points, &costs, 0, &mut out);
+        assert b.plateau == (i == 1) && b.allow_wide == (i == 1);
+        // A tied probe keeps the initial scale for a second sweep.
+        b.start = 0;
+        let mut rng = [SEED];
+        let slots = [0usize];
+        assert next(&mut b, &spans, &points, &costs, 0, &mut rng, &slots, &mut out);
+        let step = gap(point::get(&out, b.axes[0]), 200);
+        assert step == if i == 0 { 10u128 } else { 50u128 };
+    }
+}
+
+#[test]
+fn walsh_predates_rays_and_coordinate_resume() uses alloc {
+    let mut data: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut data, 192);
+    for i in 0usize..192 { vec_push(&mut data, 8192u128); }
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut costs, 13);
+    for i in 0usize..13 {
+        let y = if i == 0 { 100u128 } else if i < 3 { 356u128 } else if i == 3 { 101u128 } else { 102u128 };
+        vec_push(&mut costs, y);
+    }
+    let gradient = [ONE; 8];
+    let revisions = [schedule::ADAPTIVE, schedule::WALSH, schedule::RAY];
+    for i in 0usize..3 {
+        let mut b = new_at(&data[0..128], revisions[i]);
+        b.probe_peak = TWO;
+        let mode = alternative(&b, &costs, &gradient, ONE, 256);
+        if i == 0 { assert mode == Strategy::Local; }
+        if i == 1 { assert mode == Strategy::Orthogonal; }
+        if i == 2 { assert mode == Strategy::Ray; }
+        if i > 0 {
+            let mut small = new_at(&data[0..48], revisions[i]);
+            small.alternative = Strategy::Coordinate;
+            small.failed_descent = true;
+            assert review_group(&mut small, &costs, 0) == (i == 2);
+            assert small.strategy == Strategy::Coordinate;
+            let step = coordinate_step(&mut small, 8192, &data);
+            assert step == if i == 1 { 4u128 } else { 1u128 };
+        }
+    }
 }
 
 #[test]

@@ -177,9 +177,10 @@ different functions and are reported separately.
 ## Reproduce
 
 Run from `examples/learn-minimize/scaling`. The archived comparison
-uses Kamotsu, gzip and shell utilities. Rebuilding and replaying the optimizer
-requires Rust and the [pinned packages](../requirements.txt). We used
-Python 3.12 and rustc 1.95.0. The search and callback timers exclude
+uses Kamotsu, gzip and shell utilities. For live runs, build the
+[self-hosted compiler](../../../../selfhost/README.md) or set `MAKOTO_SEED`
+to its absolute path. Use C11, C++17, Python 3.12 with development headers
+and the [pinned packages](../requirements.txt). The search and callback timers exclude
 problem construction, compilation and imports. For long selections,
 the runner can now ask COCO to enumerate just the dimensions and
 functions under test. The checks compare previous trials against the
@@ -192,43 +193,11 @@ python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-# Stage this historical version in a disposable tree for the replay and reruns.
-tree="$work/tree"
-src="$tree/crates/makoto-learn/src"
-mkdir -p "$src/minimize" "$tree/examples/learn-minimize"
-cp -R . "$tree/examples/learn-minimize/scaling"
-./stage-results.sh "$tree/examples/learn-minimize/scaling"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -p1 < ridge6/previous.patch
-patch -d "$src" -p1 < bend8/previous.patch
-patch -d "$src" -p1 < trough7/previous.patch
-patch -d "$src" -p1 < horizon5/previous.patch
-patch -d "$src" -p1 < range14/previous.patch
-patch -d "$src" -p1 < reconsider/previous.patch
-patch -d "$src" -p1 < crossing/previous.patch
-patch -d "$src" -p1 < fourlate/previous.patch
-patch -d "$src" -p1 < ninth/previous.patch
-patch -d "$src" -p1 < twins/previous.patch
-patch -d "$src" -p1 < sweep/previous.patch
-patch -d "$src" -p1 < rescue/previous.patch
-patch -d "$src" -p1 < rebound/previous.patch
-patch -d "$src" -p1 < recall/previous.patch
-patch -d "$src" -p1 < turns/previous.patch
-patch -d "$src" -p1 < plateau/previous.patch
-patch -d "$src" -p1 < stalls/previous.patch
-patch -d "$src" -p1 < continuation/previous.patch
-cd "$tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$old/minimize"
-cp ../../../crates/makoto-learn/src/minimize.rs "$old/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$old/minimize/"
-patch -d "$old" -p1 < wide/previous.patch
+old=review
 ./study.sh wide --replay "$old"
 ```
 
-[The reverse patch](previous.patch) reconstructs the previous optimizer.
+The [archived diff](previous.patch) records the changes from Review.
 The SHA-256 hashes of the measured sources are listed below.
 
 | File | Previous | Current |
@@ -241,37 +210,28 @@ output paths on each run. The archived studies ran on a shared host.
 Timings will vary with scheduling and machine load.
 
 ```sh
-./benchmark.sh --workers 4 --out "$work/fixed.csv"
-./benchmark.sh --workers 4 --scaled --out "$work/scaled.csv"
-./benchmark.sh --workers 1 --instances 10 --out "$work/serial.csv"
-./paired.sh --previous "$old" --workers 4 --repeats 4 --out "$work/main.csv"
-./paired.sh --previous "$old" --workers 1 --repeats 16 --dimensions 640 --functions 16 --instances 440 446 468 472 476 1038 1040 --out "$work/replay.csv"
-./paired.sh --previous "$old" --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1 525) --out "$work/weier-a.csv"
-./paired.sh --previous "$old" --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 526 1050) --out "$work/weier-b.csv"
-./paired.sh --previous "$old" --workers 3 --scaled --dimensions 320 640 --functions 19 24 --instances $(seq 66 85) --out "$work/family.csv"
-./paired.sh --previous "$old" --workers 4 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1051 1100) --out "$work/fresh.csv"
+./benchmark.sh --policy wide --workers 4 --out "$work/fixed.csv"
+./benchmark.sh --policy wide --workers 4 --scaled --out "$work/scaled.csv"
+./benchmark.sh --policy wide --workers 1 --instances 10 --out "$work/serial.csv"
+./paired.sh --previous "$old" --current wide --workers 4 --repeats 4 --out "$work/main.csv"
+./paired.sh --previous "$old" --current wide --workers 1 --repeats 16 --dimensions 640 --functions 16 --instances 440 446 468 472 476 1038 1040 --out "$work/replay.csv"
+./paired.sh --previous "$old" --current wide --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1 525) --out "$work/weier-a.csv"
+./paired.sh --previous "$old" --current wide --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 526 1050) --out "$work/weier-b.csv"
+./paired.sh --previous "$old" --current wide --workers 3 --scaled --dimensions 320 640 --functions 19 24 --instances $(seq 66 85) --out "$work/family.csv"
+./paired.sh --previous "$old" --current wide --workers 4 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1051 1100) --out "$work/fresh.csv"
 for suffix in "" "-repeat"
 do
-    ./paired.sh --previous "$old" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 1051 1100) --out "$work/short$suffix.csv"
-    ./paired.sh --previous "$old" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1051 1100) --out "$work/sphere$suffix.csv"
-    ./overhead.sh --previous retraced --current wide --short-batches --out "$work/overhead$suffix.csv"
+    ./paired.sh --previous "$old" --current wide --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 1051 1100) --out "$work/short$suffix.csv"
+    ./paired.sh --previous "$old" --current wide --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1051 1100) --out "$work/sphere$suffix.csv"
+    ./overhead.sh --previous review --current wide --short-batches --out "$work/overhead$suffix.csv"
 done
 ./study.sh wide "$work" --replay "$old"
 ```
 
-For the [42 delayed starts](delayed.txt), remove just the
-[slowdown check](unconditional.patch) in a disposable copy.
+For the [42 delayed starts](delayed.txt), use the pilot policy with
+the [slowdown check](unconditional.patch) disabled.
 
 ```sh
-pilot="$work/pilot"
-src="$pilot/crates/makoto-learn/src"
-runner="$pilot/examples/learn-minimize/scaling"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -p1 < wide/unconditional.patch
-cp bridge.rs "$runner/"
-./stage-results.sh "$runner"
-"$runner/paired.sh" --previous "$old" --workers 3 --dimensions 640 --functions 16 --scaled --instances $(cat wide/delayed.txt) --out "$work/unconditional.csv"
+./paired.sh --previous "$old" --current wide-unconditional --workers 3 --dimensions 640 --functions 16 --scaled --instances $(cat wide/delayed.txt) --out "$work/unconditional.csv"
 ./study.sh wide "$work" --pilot "$work/unconditional.csv"
 ```

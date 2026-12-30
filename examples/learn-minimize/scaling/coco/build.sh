@@ -27,14 +27,13 @@ coco_plan() (
     if [ -d "$here/archives" ]; then here=$(CDPATH='' cd "$here/archives" && pwd -P); fi
     root=$(CDPATH='' cd "$here/../../.." && pwd -P)
     seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
-    case $3 in
-        coco) set -- "$2" coco bytes decimal fs ;;
-        bench) set -- "$2" bench bytes decimal mt19937 ;;
+    tmp=$2
+    plan=$3
+    case $plan in
+        coco) set -- bytes decimal fs ;;
+        bench) set -- bytes decimal mt19937 ;;
         *) exit 2 ;;
     esac
-    tmp=$1
-    plan=$2
-    shift 2
     sh "$root/selfhost/maintainer/reference-input.sh" "$here/$plan/src/main.mkt" "$tmp/$plan-src" \
         "$@" -- > "$tmp/$plan.input"
     "$seed" < "$tmp/$plan.input" > "$tmp/$plan.c"
@@ -53,40 +52,11 @@ coco_costs() (
     ./pack 1 < packets > costs.bin
 )
 
-coco_stage() (
-    set -eu
-    mkdir -p "$2/minimize"
-    cp "$1/minimize.rs" "$2/"
-    for file in "$1"/minimize/*.rs; do
-        [ -f "$file" ] || continue
-        if [ "${file##*/}" != tests.rs ]; then cp "$file" "$2/minimize/"; fi
-    done
-)
-
-# Mirror the original relative module layout even for an older solver.
-# The optional fifth argument selects the old integer grid bridge.
+# Build the named policy for an untimed replay.
 coco_solver() (
     set -eu
-    tree=$2/$3
-    mkdir "$tree"
-    bridge=$tree/examples/learn-minimize/scaling/bridge.rs
-    mkdir -p "${bridge%/*}"
-    case ${5:-box} in
-        legacy) cp "$1/recovery/bridge.rs" "$bridge" ;;
-        box) cp "$1/bridge.rs" "$bridge" ;;
-        *) exit 2 ;;
-    esac
-    src=$tree/crates/makoto-learn/src
-    coco_stage "$4" "$src"
-    for file in "$src/minimize.rs" "$src"/minimize/*.rs; do
-        [ -f "$file" ] || continue
-        if [ -n "${MAKOTO_SCALE_RESULTS:-}" ]; then
-            digest=$("$MAKOTO_SCALE_RESULTS" 3 "$file")
-        else
-            digest=$(shasum -a 256 < "$file")
-            digest=${digest%% *}
-        fi
-        printf '%s %s SHA-256 %s\n' "$3" "${file#"$src"/}" "$digest"
-    done
-    rustc --edition=2021 --crate-type=cdylib -O "$bridge" -o "$tree/learn.so"
+    [ "$#" = 4 ] || exit 2
+    seed=${MAKOTO_SEED:-$1/../../../target/selfhost/makoto-seed}
+    mkdir "$2/$3"
+    COCO_BUILD_LABEL=$3 sh "$1/coco/solver.sh" "$seed" "$2/$3/learn.so" "$4"
 )

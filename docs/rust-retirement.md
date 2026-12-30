@@ -36,6 +36,8 @@ independent reference before deleting the implementation that supplied it.
 | Learn `check_inputs.rs` | [Proposal checker](../examples/learn-minimize/scaling/check_inputs.mkt) and [early study controls](../examples/learn-minimize/scaling/studies/early-check.sh) | 869,120 matching proposals for each of ten adjacent policies, 721,920 for regional search with the 288-axis cutoff, and 11 first differences confirmed in both directions |
 | Learn `overhead.rs` | [Paired timer](../examples/learn-minimize/scaling/overhead/measure.mkt) and [solver profiles](../examples/learn-minimize/scaling/overhead/slot.mkt) | All 39 profiles for 43 pairs matched the general solver on five dimension patterns. Both normal and reversed runs matched 5,760 archived workload rows each. |
 | Learn `plateau/target.rs` | [Makoto callback](../examples/learn-minimize/scaling/coco/solver.mkt), [target scheduler and verifier](../examples/learn-minimize/scaling/timing/src/main.mkt) | Live first hits, budget misses, Q48 ceilings and alternating order matched all 98 cases in 16 studies. All 32 archived reports matched byte for byte. |
+| Learn `recovery/bridge.rs` | [Grid callback](../examples/learn-minimize/scaling/coco/solver.mkt) and [independent caller](../examples/learn-minimize/scaling/coco/abi.mkt) | Integer and binary64 coordinates at four widths, exact signed Q48 limits, rejected measurements, and live regional pairs on both callback paths |
+| Learn `scaling/bridge.rs` | [Makoto box callback](../examples/learn-minimize/scaling/coco/solver.mkt), [solver policies](../selfhost/learn/schedule.mkt) and [trace reader](../examples/learn-minimize/scaling/trace/src/main.mkt) | Six-solver run, 164 archived comparisons, 519 screening rows, 552 pilot runs and wrong-policy rejection |
 
 Both standalone conformance workspaces, the service manifest template
 and their lockfiles were removed.
@@ -275,7 +277,7 @@ matched serial output byte for byte. The two streams reproduced all
 4,672 archived prefix comparisons and the same random controls.
 
 The retired `minimize.rs` was the **example**. The library file of the same
-name still serves Rust callers in the compiler, library and historical studies.
+name still serves Rust callers in the compiler and library.
 The example used Cargo auto-discovery and had no exclusive manifest dependencies.
 The paired timer now uses the seed's POSIX clock implementation for both
 monotonic wall time and thread CPU time. Keep historical timing numbers
@@ -284,7 +286,7 @@ separate from these runs.
 ### Historical optimizer studies
 
 The [path and timing launchers](../examples/learn-minimize/scaling/studies/README.md#historical-path-replay)
-select Makoto revisions from Continuation through Ridge6. The old source-directory
+select Makoto revisions from Line through Ridge6. The old source-directory
 arguments are accepted only for [known file identities](../examples/learn-minimize/scaling/studies/solvers.txt).
 The retired drivers were standalone compilations with no Cargo dependencies.
 The existing COCO recorder provides objective values. The dynamic loader
@@ -295,19 +297,29 @@ export MAKOTO_SEED="$PWD/target/selfhost/makoto-seed"
 sh examples/learn-minimize/scaling/studies/history-check.sh
 sh examples/learn-minimize/scaling/overhead/test.sh
 sh examples/learn-minimize/scaling/timing/check.sh
-# With the pinned COCO environment, exercise the 58 live cases as well.
+sh examples/learn-minimize/scaling/results/check.sh
+sh examples/learn-minimize/scaling/coco/abi.sh
+sh examples/learn-minimize/scaling/trace/test.sh --offline
+# The remaining checks need the pinned Python environment and COCO.
 sh examples/learn-minimize/scaling/studies/history-check.sh --live
 sh examples/learn-minimize/scaling/studies/early-check.sh
 sh examples/learn-minimize/scaling/studies/early-check.sh --pre-sweep
 sh examples/learn-minimize/scaling/overhead/test.sh --live
 sh examples/learn-minimize/scaling/timing/check.sh --live
+sh examples/learn-minimize/scaling/coco/test.sh --paired
+sh examples/learn-minimize/scaling/coco/test.sh --benchmark
+sh examples/learn-minimize/scaling/trace/test.sh
+sh examples/learn-minimize/scaling/trace/test.sh --replay
+sh examples/learn-minimize/scaling/studies/original-check.sh
+sh examples/learn-minimize/scaling/studies/pilot-check.sh --all
 ```
 
-The live regression checks every recorded change and one unchanged path
+The live history regression checks every recorded change and one unchanged path
 per dimension per study. It does not remeasure the other 41,542 paths.
 The archive checks retain the original non-time digests. Timing ratios
-depend on the build and host. The broader historical reproduction scripts
-still stage legacy solvers for other measurements.
+depend on the build and host. The 17 reproduction scripts select named Makoto
+policies in the checkout. The archive report packages still require
+Kamotsu. Their measurements and replays build directly with the seed.
 The [integer comparison commands](../examples/learn-minimize/scaling/studies/README.md#integer-proposal-checks)
 check 8,691,200 proposals across the ten historical pairs. In separate
 live runs 108 full-budget COCO rows reproduced the archived measurements
@@ -322,8 +334,7 @@ The [paired benchmark](../examples/learn-minimize/scaling/studies/README.md#pair
 compiles the [two slots](../examples/learn-minimize/scaling/overhead/slot.mkt)
 independently. The [live comparison](../examples/learn-minimize/scaling/overhead/compare.mkt)
 builds all profiles together and compares them to the ordinary solver
-at each budget. Blended, Retraced and Wide cover the 256-call Q48
-benchmark prefix only. The first two use a deterministic key map. The
+at each budget. Retraced and Review use a deterministic key map. The
 historical time values and hash placement belong to the original builds.
 An isolated checkout built from the compressed seed with no Cargo files
 or Rust sources matched the reversed single-unit Bend8 study workload.
@@ -331,10 +342,47 @@ It also ran the [target checks](../examples/learn-minimize/scaling/timing/check.
 on all 16 adjacent policy pairs with two measured repeats per case.
 Each run validates first hits against the study's own replay rows.
 
+The [result writer](../examples/learn-minimize/scaling/results/src/main.mkt),
+[case planner](../examples/learn-minimize/scaling/bench/src/main.mkt) and
+[worker planner](../examples/learn-minimize/scaling/coco/src/main.mkt)
+also build with the seed. The tests match all 720 scaled case keys and
+budgets, the six-study schedule digest, and every non-time field for
+two live regional pairs on two workers. The `--legacy-previous` path
+publishes only the integer callback in the previous library. Its checks
+use the host's original grid conversion. Full-budget comparisons cover
+the separate Review policy between Retraced and Wide.
+
+The [original comparison](../examples/learn-minimize/scaling/studies/original-check.sh)
+matched both sides of 164 trials on all non-time fields across the eleven
+adjacent pairs from Line through Continuation. The [pilot checks](../examples/learn-minimize/scaling/studies/pilot-check.sh)
+covered all 25 experimental policies. The 552 runs used 551 distinct
+archived rows. Reconsider Retry has no separate archive. It shares the
+20088 outcome with the broad pilot and has a separate Makoto unit test
+for its retry decision. The screen reproduced all 519 rows byte for byte.
+The [live trace tests](../examples/learn-minimize/scaling/trace/test.sh)
+reject a mismatched predecessor, malformed packets and altered values.
+All eight [diagnostic replays](../examples/learn-minimize/scaling/diagnose.sh)
+passed, including the 18 original Block losses and the two Review
+recoveries. An isolated build with the pinned seed, no Rust sources and
+no Cargo files passed both callback tests, the paired and six-solver
+smoke runs, screening and cache checks. Historical wall times remain
+specific to their original builds.
+The historical patches remain as records of the original studies.
+Neither bridge had an exclusive Cargo dependency.
+
+### Arbitrary-precision benchmark
+
+The [report reader](../examples/learn-minimize/scaling/big/report/src/main.mkt)
+now builds from the seed. Run
+`sh examples/learn-minimize/scaling/big/report/check.sh` to compare the
+published tables for 18,648 trials, 7,104 guides and 1,872 pool runs byte
+for byte and exercise seven invalid inputs. This checks the reader.
+The solver and the independent earlier search still require a port.
+
 ## Remaining inventory
 
-Starting from 1,236 Rust sources, 33 removals and two new formal
-observers leave 1,205. The inline map reference is separate from this
+Starting from 1,236 Rust sources, 35 removals and two new formal
+observers leave 1,203. The inline map reference is separate from this
 file count. The merge at `d7023caf` brought in
 `validator_nested.rs` and `validator_service.rs` under `formal/lean/audit/S1`.
 There are also 57 Rust templates and fragments, including the two
@@ -346,7 +394,7 @@ untracked files and exclude deleted paths and ignored build artifacts.
 | `crates/` | 1,089 | 10 | Compiler, package commands, proof tools, tests, benchmarks and emitters |
 | `formal/` | 76 | 47 | Lean observers, search tools and platform qualification |
 | `libraries/` | 38 | 0 | Host caller and configuration studies |
-| `examples/` | 2 | 0 | Learning benchmarks under `learn-minimize/scaling` |
+| `examples/` | 0 | 0 | Archived policy patches and separate Kamotsu report launchers remain |
 
 There are 15 files named `Cargo.toml` and two named `Cargo.lock`. Also account
 for templated manifests, renamed lockfiles, inline snippets, generated
@@ -375,18 +423,14 @@ done | awk -F/ '
 
 ## Next ports and completion criteria
 
-1. Retire the two remaining Learn adapters. Start with
-   [the legacy grid callback](../examples/learn-minimize/scaling/recovery/bridge.rs)
-   used by [paired.sh](../examples/learn-minimize/scaling/paired.sh)
-   with `--legacy-previous`. The [host](../examples/learn-minimize/scaling/coco/trial.hpp)
-   selects the integer callback only when the library lacks `search_box`.
-   Check grid coordinates, signed costs and evaluation counts independently.
-   The [box adapter](../examples/learn-minimize/scaling/bridge.rs) also
-   serves the benchmark, screening, diagnostic and trace runners. Their
-   [builder](../examples/learn-minimize/scaling/coco/build.sh) still stages
-   [the Rust library](../crates/makoto-learn/src/minimize.rs). Implement
-   the older full-budget policies used by these callers before dropping
-   their builds. Short timing coverage alone does not establish those paths.
+1. Port the [arbitrary-precision Learn benchmark](../crates/makoto-learn/examples/minimize_big.rs),
+   its family generator and its independent previous search. The
+   [documented commands](learn-minimize.md) still invoke the Cargo example.
+   Start with the seeded quadratic random trial at 8 bits, one input and
+   case zero. Compare the first 12 columns against the trials, guides and
+   pool archives for all methods before removing the example. The
+   [library search](../crates/makoto-learn/src/minimize/big.rs)
+   has separate callers.
 2. Retire standalone example drivers, service comparisons and host studies.
    Keep independent oracles for results, errors and wire formats. Replace
    each caller and remove its build inputs with the corresponding port.

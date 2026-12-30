@@ -45,23 +45,27 @@ pub fn reset(w: &mut Work) -> bool {
     if !w.active { return false; }
     w.active = false;
     let revision = w.plan.revision;
+    let pilot = w.plan.pilot;
     w.plan = schedule::new();
     w.plan.revision = revision;
+    w.plan.pilot = pilot;
     true
 }
 
 #[test]
 fn clearing_a_batch_preserves_the_historical_policy() uses alloc {
     let mut w = new();
-    let revisions = (schedule::RIDGE6 - schedule::CONTINUATION + 1) as usize;
+    let revisions = (schedule::RIDGE6 - schedule::PROJECTED + 1) as usize;
     for i in 0usize..revisions {
-        let revision = schedule::CONTINUATION + (i as i64);
+        let revision = schedule::PROJECTED + (i as i64);
         w.active = true;
         w.plan.revision = revision;
+        w.plan.pilot = schedule::BROAD;
         w.plan.start = 64;
         w.plan.batch = 3;
         assert reset(&mut w);
         assert w.plan.revision == revision && w.plan.start == 0 && w.plan.batch == 0;
+        assert w.plan.pilot == schedule::BROAD;
         assert !reset(&mut w);
     }
 }
@@ -562,12 +566,7 @@ pub fn next(w: &mut Work, axes: &[usize], spans: &[u128], points: &[u128], c: &[
     if w.plan.rows == 0 {
         let draws = later::update(&mut w.plan, &c, &spans, best, dimension);
         for i in 0usize..draws { w.cycle_seed = history::word(&mut rng); }
-        // Through the 256-call timing limit, Wide reviews the third
-        // fit and Continuation also regroups after a preview. Earlier
-        // policies wait for batch twelve, beyond this measurement.
-        let early_review = w.plan.revision >= schedule::CONTINUATION
-            || (w.plan.revision == schedule::WIDE && w.plan.batch < 6);
-        if early_review && w.plan.start == 64 && dimension > 512 {
+        if w.plan.start == 64 && dimension > 512 {
             let probe = w.probes[13];
             if early::update(&mut w.plan, &c, best, dimension, probe) {
                 w.cycle_seed = history::word(&mut rng);
@@ -584,14 +583,15 @@ pub fn next(w: &mut Work, axes: &[usize], spans: &[u128], points: &[u128], c: &[
         w.plan.batch += 1;
         w.plan.rows = 0;
         let mut skip = false;
-        if w.plan.batch == 1 && w.plan.start == 64 {
+        if w.plan.revision >= schedule::RECOVERY && w.plan.batch == 1 && w.plan.start == 64 {
             let best_probe = low(&c[64..80]);
             if low(&c[0..64]) < best_probe && best_probe < c[0] {
                 w.plan.preview = true;
                 skip = true;
             }
         }
-        if w.plan.batch == 2 && w.plan.start != 256 && defer(&w, &c) {
+        if w.plan.revision >= schedule::BLENDED && w.plan.batch == 2
+            && w.plan.start != 256 && defer(&w, &c) {
             let mut horizon = 1usize;
             while horizon < dimension { horizon *= 2; }
             w.plan.blend = (horizon-w.plan.start)/17;
@@ -623,6 +623,49 @@ pub fn next(w: &mut Work, axes: &[usize], spans: &[u128], points: &[u128], c: &[
         point::set(&mut out, j, point::get(&w.choices, 2*j+which));
     }
     true
+}
+
+#[test]
+fn the_first_and_second_skips_entered_in_different_revisions() uses alloc {
+    let mut c: Vec<u128> = vec_new();
+    let mut points: Vec<u128> = vec_new();
+    let mut axes: Vec<usize> = vec_new();
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 96);
+    assert vec_try_reserve(&mut points, 320);
+    assert vec_try_reserve(&mut axes, 320);
+    assert vec_try_reserve(&mut spans, 320);
+    for j in 0usize..320 {
+        vec_push(&mut points, 1u128 << 47);
+        vec_push(&mut axes, j);
+        vec_push(&mut spans, MAX48 as u128);
+    }
+    for i in 0usize..96 { vec_push(&mut c, 100u128); }
+    c[10] = 80;
+    c[64] = 90;
+    c[80] = 110;
+    let mut out = [0u64; 640];
+    let slots: Vec<usize> = vec_new();
+    for i in 0usize..4 {
+        let mut w = new();
+        reserve(&mut w, &spans);
+        w.plan.start = 64;
+        w.plan.batch = i/2;
+        w.plan.rows = 16;
+        w.plan.revision = schedule::PROJECTED + ((i/2+i%2) as i64);
+        let n = 80 + 16*(i/2);
+        for j in 0usize..16 { w.probes[j] = n-16+j; }
+        for j in 0usize..320 { w.columns[j] = 2 + j%30; }
+        let mut rng = [12u64];
+        assert next(&mut w, &axes, &spans, &points, &c[0..n], 10, &mut rng, &slots, &mut out);
+        if i%2 == 0 {
+            assert w.fitted && w.plan.rows == 0 && w.plan.left == n;
+        } else {
+            assert !w.fitted && w.plan.rows == 1 && w.plan.left == usize::MAX;
+            if i == 1 { assert w.plan.preview && w.plan.blend == 0; }
+            else { assert !w.plan.preview && w.plan.blend == 26; }
+        }
+    }
 }
 
 #[test]
@@ -659,7 +702,7 @@ fn timed_rows_and_keys_match_full_width_proposals() uses alloc {
         let mut timed = new();
         plain.plan.start = 64;
         timed.plan.start = 64;
-        if trial >= 64 { timed.plan.revision = schedule::BLENDED + ((trial-64) as i64); }
+        if trial >= 64 { timed.plan.revision = schedule::RETRACED + ((trial-64) as i64); }
         timed.timing = UNIFORM48 | flags;
         let mut a = [0x6d616b6f746fu64];
         let mut b = [0x6d616b6f746fu64];

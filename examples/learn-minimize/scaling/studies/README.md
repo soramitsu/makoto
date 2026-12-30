@@ -1,9 +1,15 @@
 # Replaying an optimizer study
 
-Run these commands in `examples/learn-minimize/scaling` with a current
-`kamotsu` and `makotoc` on PATH. The archive commands use Bash, gzip,
-shasum and standard command-line tools. They work without Python, COCO
-or Lean. Set `KAMOTSU` to select a particular compiler installation.
+Run these commands in `examples/learn-minimize/scaling`. The
+[measurement launchers](#live-measurements) use the self-hosted seed,
+C11 and C++17. Build the seed with
+`PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot` from the repository
+root or set `MAKOTO_SEED` to its absolute path.
+
+The separate archive report commands below still use a current `kamotsu`
+and `makotoc` on PATH, Bash, gzip, shasum and standard command-line tools.
+Set `KAMOTSU` to select an installation. The offline reports work without
+Python, COCO or Lean.
 
 ```sh
 ./study.sh --help
@@ -16,10 +22,11 @@ or Lean. Set `KAMOTSU` to select a particular compiler installation.
 The first argument selects one of the 19 [studies](cohorts.txt).
 The optional directory supplies the CSVs for that study. Plain CSV
 takes precedence over gzip. The earlier studies used to construct its
-baseline come from this checkout. Use the corresponding study's
-`reproduce.sh` or reproduction instructions to restore its solver sources.
-For example, `./study.sh ridge6 --replay /path/to/previous/src` also
-requires the **ridge6** optimizer as the current solver in that tree.
+baseline come from this checkout. Each study's `reproduce.sh` or reproduction instructions select named
+[policies](solvers.txt). For example, `./study.sh ridge6 --replay bend8`
+runs Bend8 and Ridge6 on the selected proposal histories. The runner
+uses the study name for the current side and `--replay` for its predecessor.
+The old source hashes and patches document the original measurements.
 
 ## How the comparisons work
 
@@ -169,11 +176,12 @@ work=$(mktemp -d)
 ```
 
 The [pairs](../overhead/pairs.txt) include all 20 consecutive comparisons
-from Blended through Ridge6 and the earlier baselines and diagnostic
+from Retraced through Ridge6 and the earlier baselines and diagnostic
 builds used by individual studies. Omit `--current` to select the successor
-of an ordinary policy. The first three policies, Blended, Retraced and
-Wide, implement the short Q48 workload only. They share Continuation's
-ten recorded cost streams. Blended and Retraced use a deterministic
+of an ordinary policy. The `review` policy is the historical search
+for 640D instances 400 and 416, between Retraced and Wide. The
+[original comparisons](original-check.sh) exercise these policies on
+full COCO searches. Retraced and Review use a deterministic
 key table with full coordinate comparisons. The timing layouts model
 the historical choices in Makoto, including the opening keys, permutation
 cache, projection arithmetic and table growth. Archived Rust timings
@@ -257,10 +265,30 @@ The archived timing values describe the original binaries and host.
 
 Install the [pinned dependencies](../requirements.txt) in a Python 3.12
 environment with the matching development headers and embedding library.
-The full legacy test suite still uses Rust, a C++17 compiler and a C compiler.
-Activate the environment or set `PYTHON` to its interpreter. Run
-`./test_scaling.sh --live` from the current checkout to include checks
-of COCO domains, Q48 conversion, callbacks, caches and proposal traces.
+Activate the environment or set `PYTHON` to its interpreter. These checks
+use the seed directly. The offline checks need only the C compiler and
+the usual shell utilities.
+
+```sh
+sh coco/abi.sh
+sh trace/test.sh --offline
+sh coco/test.sh --paired
+sh coco/test.sh --benchmark
+sh trace/test.sh
+sh trace/test.sh --replay
+sh studies/original-check.sh
+sh studies/pilot-check.sh
+```
+
+[The original comparisons](original-check.sh) cover every adjacent pair
+from Line through Continuation. [The pilot checks](pilot-check.sh)
+exercise the experimental policies, including the screening and
+unconditional pilots. Add `--all` to include all 519 screen rows and the
+larger paired cohorts. For a fresh run, `benchmark.sh --policy review`
+selects the root study and `paired.sh --previous review --current wide`
+selects both sides of Wide. Give each command a new `--out FILE`.
+An omitted current policy selects the latest regional solver in both
+commands. Archive report commands can be run separately.
 
 Makoto schedules the workers, selects problems, scores observations
 and reconstructs changes. The [foreign host](../coco/record.cc) embeds

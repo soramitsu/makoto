@@ -5,7 +5,8 @@ set -eu
 here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
 . "$here/coco/build.sh"
 
-mode=$1 work=$2 source=$3 runtime=$4 workers=$5 output=$6 kamotsu=$7
+mode=$1 work=$2 source=$3 runtime=$4 workers=$5 output=$6
+current=${7:-}
 export MAKOTO_SCALE_RESULTS="$work/scale_results"
 case $mode in
     --all) header=0; step=10; planning=0 ;;
@@ -42,21 +43,16 @@ awk -v n="$workers" '
     { print > (dir "/" w ".commands") }
 ' dir="$work" "$work/commands"
 
-coco_compile "$here" "$work" "$kamotsu"
+coco_compile "$here" "$work"
 if [ "$mode" = --all ]; then
     left=$source right=-
-elif [ "$source" -ef "$here/regions/previous.mkt" ]; then
-    [ "$runtime" = normal ] || exit 2
+else
     left=$work/previous.so right=$work/current.so
     seed=${MAKOTO_SEED:-$here/../../../target/selfhost/makoto-seed}
-    sh "$here/coco/solver.sh" "$seed" "$left" previous
-    sh "$here/coco/solver.sh" "$seed" "$right" current
-else
-    bridge=box
-    if [ "$runtime" = --legacy-previous ]; then bridge=legacy; fi
-    coco_solver "$here" "$work" previous "$source" "$bridge"
-    coco_solver "$here" "$work" current "$here/../../../crates/makoto-learn/src"
-    left=$work/previous/learn.so right=$work/current/learn.so
+    abi=box
+    if [ "$runtime" = --legacy-previous ]; then abi=grid; fi
+    sh "$here/coco/solver.sh" "$seed" "$left" "$source" "$abi"
+    sh "$here/coco/solver.sh" "$seed" "$right" "${current:-current}"
 fi
 
 worker() (

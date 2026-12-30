@@ -12,11 +12,6 @@ profile() {
     name=$1
     control=NORMAL
     case $name in
-        # The earliest studies share Continuation's ten 256-call cost
-        # streams. These slots implement only the timed Q48 prefix.
-        blended) printf '%s\n' '-14 NORMAL continuation'; return ;;
-        retraced) printf '%s\n' '-13 NORMAL continuation'; return ;;
-        wide) printf '%s\n' '-12 NORMAL continuation'; return ;;
         fourlate-search) control=SEARCH ;;
         fourlate-table) control=TABLE ;;
         fourlate-cache) control=CACHE ;;
@@ -45,8 +40,8 @@ profile() {
 
 policy() {
     case $1 in
-        -14) echo blended; return ;;
-        -13) echo retraced; return ;;
+        -14) echo retraced; return ;;
+        -13) echo review; return ;;
         -12) echo wide; return ;;
     esac
     name=$(awk -v r="$1" '$2==r+13 && $2>=2 && $2<=19 {print $1}' "$here/studies/cohorts.txt")

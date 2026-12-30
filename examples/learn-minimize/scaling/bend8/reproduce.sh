@@ -4,23 +4,10 @@ set -eu
 cd "$(dirname "$0")/.."
 unset PYTHONPATH
 work=$(mktemp -d)
-printf 'Sources and measurements in %s\n' "$work"
-src="$work/current/crates/makoto-learn/src"
-runner="$work/current/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -F0 -p1 < ridge6/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -F0 -p1 < bend8/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner/"
-cp -R crossing reconsider range14 horizon5 trough7 "$runner/"
-cd "$runner"
+printf 'Results in %s\n' "$work"
+
 ./reconsider_paths.sh --study bend8 --previous trough7 --out "$work/paths.csv"
-./reconsider_trials.sh --study bend8 --previous "$old" --out "$work" --workers 7
+./reconsider_trials.sh --study bend8 --previous trough7 --out "$work" --workers 7
 sh target_time.sh --study bend8 --pairs 24 --previous trough7 --current bend8 --out "$work/target.csv"
 ./overhead.sh --previous trough7 --check-inputs
 ./bend8_isolate.sh --prior horizon5 --previous trough7 --out "$work/isolated.csv"
@@ -56,4 +43,4 @@ do
         done
     done
 done
-./study.sh bend8 "$work" --replay "$old"
+./study.sh bend8 "$work" --replay trough7

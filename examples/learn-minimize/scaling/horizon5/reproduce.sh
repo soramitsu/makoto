@@ -4,36 +4,18 @@ set -eu
 cd "$(dirname "$0")/.."
 unset PYTHONPATH
 work=$(mktemp -d)
-printf 'Sources and measurements in %s\n' "$work"
-src="$work/current/crates/makoto-learn/src"
-runner="$work/current/examples/learn-minimize/scaling"
-old="$work/previous"
-prior="$work/reconsider"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -F0 -p1 < ridge6/previous.patch
-patch -d "$src" -F0 -p1 < bend8/previous.patch
-patch -d "$src" -F0 -p1 < trough7/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -F0 -p1 < horizon5/previous.patch
-cp -R "$old" "$prior"
-patch -d "$prior" -F0 -p1 < range14/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner/"
-cp -R crossing reconsider range14 "$runner/"
-cd "$runner"
+printf 'Results in %s\n' "$work"
+
 ./reconsider_paths.sh --study horizon5 --previous range14 --out "$work/paths.csv"
-./reconsider_trials.sh --study horizon5 --previous "$old" --out "$work" --workers 7
+./reconsider_trials.sh --study horizon5 --previous range14 --out "$work" --workers 7
 sh target_time.sh --study horizon5 --pairs 24 --previous range14 --current horizon5 --out "$work/target.csv"
-./paired.sh --previous "$prior" --workers 3 --budget 64 --repeats 24 --functions 16 \
+./paired.sh --previous reconsider --current horizon5 --workers 3 --budget 64 --repeats 24 --functions 16 \
     --dimensions 320 --instances $(seq 2901 3000) --out "$work/prior-live64.csv"
 for kind in repeat64 prior-repeat64
 do
-    source=$old
-    if [ "$kind" = prior-repeat64 ]; then source=$prior; fi
-    ./paired.sh --previous "$source" --workers 3 --budget 64 --repeats 24 --functions 16 \
+    previous=range14
+    if [ "$kind" = prior-repeat64 ]; then previous=reconsider; fi
+    ./paired.sh --previous "$previous" --current horizon5 --workers 3 --budget 64 --repeats 24 --functions 16 \
         --dimensions 320 --instances $(seq 2801 2900) --out "$work/$kind.csv"
 done
 ./overhead.sh --previous range14 --check-inputs
@@ -64,4 +46,4 @@ do
         done
     done
 done
-./study.sh horizon5 "$work" --replay "$old"
+./study.sh horizon5 "$work" --replay range14

@@ -242,54 +242,45 @@ work=$(mktemp -d)
 gzip -dc horizon5/paths.csv.gz | cmp - "$work/paths.csv"
 ```
 
-### Archive checks and legacy experiments
+### Archive checks and live experiments
 
-Run from `examples/learn-minimize/scaling`. The first command checks
-the archive with Kamotsu, gzip and shell utilities. The remaining commands
-install [the pinned packages](../requirements.txt) and restore both
-solver versions in a temporary directory. Use Rust 1.95.0.
-The [audit](../study.sh) with `--replay` reruns the five cases
-through 4,096 calls, checks each incumbent and reconstructs the
-center, radius and balanced signs at the first changed batch.
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`range14` and `horizon5`.
 
 ```sh
 ./study.sh horizon5
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-unset PYTHONPATH
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -F0 -p1 < ridge6/previous.patch
-patch -d "$src" -F0 -p1 < bend8/previous.patch
-patch -d "$src" -F0 -p1 < trough7/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -F0 -p1 < horizon5/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R horizon5 range14 reconsider crossing "$runner/"
-"$runner/study.sh" horizon5 --replay "$old"
-"$runner/overhead.sh" --previous range14 --check-inputs
+./study.sh horizon5 --replay range14
+./overhead.sh --previous range14 --check-inputs
 ```
+
+The archived study used Rust 1.95.0. Live replay reruns the five
+cases through 4,096 calls, checks each incumbent and reconstructs
+the center, radius and balanced signs at the first changed batch.
 
 The separate integer control matched all 869,120 proposals. Run
 `bash horizon5/reproduce.sh` to regenerate all 68 CSVs. The
-[script](reproduce.sh) restores [this version](../trough7/previous.patch)
-and the two reference versions in temporary storage. It selects
+[script](reproduce.sh) compares `horizon5` with `range14` and the earlier
+`reconsider` policy. It selects
 `horizon5-chains`, `horizon5-quarter` and `horizon5-uncapped` for the
 Makoto table comparisons. It recaptures the earlier costs from COCO.
 The archived run reused validated histories and ran independent
 workloads concurrently.
 Timing will vary with the host and build.
 
-| Source | SHA-256 |
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Updated `minimize.rs` | `ef3b278dbd6080f34ff462ad791c7fb4e774c424abe0874934eb2085360ca21e` |
 | Updated `minimize/block.rs` | `8194c196fb5351d13d5af13928ab00b5f6cde71125207cf248cd8261849cdcd5` |

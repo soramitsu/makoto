@@ -2,49 +2,21 @@
 # Run in a Python environment with ../requirements.txt installed.
 set -eu
 cd "$(dirname "$0")/.."
+unset PYTHONPATH
 work=$(mktemp -d)
-printf 'Trials and frozen source in %s\n' "$work"
-src="$work/current/crates/makoto-learn/src"
-runner="$work/current/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -p1 < ridge6/previous.patch
-patch -d "$src" -p1 < bend8/previous.patch
-patch -d "$src" -p1 < trough7/previous.patch
-patch -d "$src" -p1 < horizon5/previous.patch
-patch -d "$src" -p1 < range14/previous.patch
-patch -d "$src" -p1 < reconsider/previous.patch
-patch -d "$src" -p1 < crossing/previous.patch
-patch -d "$src" -p1 < fourlate/previous.patch
-patch -d "$src" -p1 < ninth/previous.patch
-patch -d "$src" -p1 < twins/previous.patch
-patch -d "$src" -p1 < sweep/previous.patch
-patch -d "$src" -p1 < rescue/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -p1 < rebound/previous.patch
-
-# Stage the historical data and measurement scripts beside the audit.
-cp *.rs "$runner/"
-./stage-results.sh "$runner/"
-cp -R recall "$runner/"
-cp -R "$work/current" "$work/broad"
-patch -d "$work/broad/crates/makoto-learn/src" -p1 < rebound/broad.patch
-cd "$runner"
+printf 'Results in %s\n' "$work"
 
 run_pair() {
     local name="$1"
     shift
-    ./paired.sh --previous "$old" --out "$work/$name.csv" "$@"
+    ./paired.sh --previous recall --current rebound --out "$work/$name.csv" "$@"
 }
 
-(cd "$work/broad/examples/learn-minimize/scaling" &&
-    run_pair pilot --workers 2 --scaled --dimensions 640 --functions 16 --instances 87 230 242 943 975 1154 1707 1708 1781 1792)
-./benchmark.sh --workers 4 --out "$work/fixed.csv"
-./benchmark.sh --workers 5 --scaled --out "$work/scaled.csv"
-./benchmark.sh --workers 1 --instances 10 --out "$work/serial.csv"
+./paired.sh --previous recall --current rebound-broad --out "$work/pilot.csv" \
+    --workers 2 --scaled --dimensions 640 --functions 16 --instances 87 230 242 943 975 1154 1707 1708 1781 1792
+./benchmark.sh --policy rebound --workers 4 --out "$work/fixed.csv"
+./benchmark.sh --policy rebound --workers 5 --scaled --out "$work/scaled.csv"
+./benchmark.sh --policy rebound --workers 1 --instances 10 --out "$work/serial.csv"
 run_pair main --workers 4 --repeats 4 --dimensions 320 640
 run_pair smaller --workers 3 --repeats 4 --dimensions 20 40 80 160
 tail -n +2 "$work/smaller.csv" >> "$work/main.csv"
@@ -73,4 +45,4 @@ do
     ./overhead.sh --previous recall --current rebound --short-batches --vary-dimensions --out "$work/vary$suffix.csv"
 done
 
-./study.sh rebound "$work" --replay "$old"
+./study.sh rebound "$work" --replay recall

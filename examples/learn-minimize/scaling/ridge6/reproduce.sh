@@ -4,22 +4,10 @@ set -eu
 cd "$(dirname "$0")/.."
 unset PYTHONPATH
 work=$(mktemp -d)
-printf 'Sources and measurements in %s\n' "$work"
-src="$work/current/crates/makoto-learn/src"
-runner="$work/current/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -F0 -p1 < ridge6/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner/"
-cp -R crossing reconsider range14 horizon5 trough7 bend8 "$runner/"
-cd "$runner"
+printf 'Results in %s\n' "$work"
+
 ./reconsider_paths.sh --study ridge6 --previous bend8 --out "$work/paths.csv"
-./reconsider_trials.sh --study ridge6 --previous "$old" --out "$work" --workers 7
+./reconsider_trials.sh --study ridge6 --previous bend8 --out "$work" --workers 7
 sh target_time.sh --study ridge6 --pairs 24 --previous bend8 --current ridge6 --out "$work/target.csv"
 for budget in 640 768 896
 do
@@ -56,4 +44,4 @@ do
         done
     done
 done
-./study.sh ridge6 "$work" --replay "$old"
+./study.sh ridge6 "$work" --replay bend8

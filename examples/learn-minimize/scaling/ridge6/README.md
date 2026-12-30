@@ -53,7 +53,7 @@ and set the stopping threshold.
 
 ## What changed on the other five
 
-The [search rules](../../../../crates/makoto-learn/src/minimize/block.rs)
+The [search rules](../../../../selfhost/learn/early.mkt)
 use observations already in the log. Each switch keeps the batch
 count for step decay. No extra objective calls are needed to decide.
 
@@ -287,39 +287,34 @@ gzip -dc ridge6/paths.csv.gz | cmp - "$work/paths.csv"
 ./ridge6_layout.sh --prior horizon5 --previous bend8 --out "$work"
 ```
 
-### Archive checks and legacy experiments
+### Archive checks and live experiments
 
-From `examples/learn-minimize/scaling`, check the compressed measurements
-without COCO or a Rust build.
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`bend8` and `ridge6`.
 
 ```sh
 ./study.sh ridge6
-```
-
-To re-evaluate the six changed paths, restore the previous solver
-to a temporary directory. The replay checks the first changed input,
-the center, the radius and the balance of the next 16 probes. It also
-checks every best cost and first hit against the live runs.
-
-```sh
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-old="$work/previous"
-mkdir -p "$old/minimize"
-cp ../../../crates/makoto-learn/src/minimize.rs "$old/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$old/minimize/"
-patch -d "$old" -F0 -p1 < regions/previous.patch
-patch -d "$old" -F0 -p1 < ridge6/previous.patch
-./study.sh ridge6 --replay "$old"
+./study.sh ridge6 --replay bend8
 ./overhead.sh --previous bend8 --check-inputs
 ```
 
+Live replay checks the first changed input on the six changed paths,
+the center, the radius and the balance of the next 16 probes. It also
+checks every best cost and first hit against the live runs.
+
 To regenerate all 74 CSVs, run [`bash ridge6/reproduce.sh`](reproduce.sh)
-in that environment. It rebuilds the previous solver in temporary
-storage. The Makoto benchmark selects `horizon5` as the older reference
+in that environment. It compares `ridge6` with `bend8`.
+The Makoto benchmark selects `horizon5` as the older reference
 and `ridge6-policy` and `ridge6-axes` for the diagnostic runs.
 The script regenerates the 8,200 reference histories with COCO.
 The archived runs used validated cost histories
@@ -329,7 +324,10 @@ return-time caps ran concurrently. They used Python 3.12.16 and Rust
 1.95.0 on a shared Apple M2 Ultra. Absolute timings vary with host
 load, execution order and how the code is compiled.
 
-| Source | SHA-256 |
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Previous `minimize.rs` | `ef3b278dbd6080f34ff462ad791c7fb4e774c424abe0874934eb2085360ca21e` |
 | Updated `minimize.rs` | `2c512168253487a3ceae30206e1c301daced076b1cc218ab27765de7cf4c5247` |

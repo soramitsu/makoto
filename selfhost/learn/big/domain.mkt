@@ -1,0 +1,71 @@
+// A missing endpoint is represented by a false flag. Its value is ignored.
+#[derive(Copy)]
+pub struct Axis {
+    pub lo: BigInt,
+    pub hi: BigInt,
+    pub lower: bool,
+    pub upper: bool,
+}
+
+pub fn origin(a: &Axis) -> BigInt {
+    if a.lower && a.upper { return (a.lo + a.hi + 1) >> 1; }
+    if a.lower { return a.lo; }
+    if a.upper { return a.hi; }
+    0
+}
+
+pub fn clamp(a: &Axis, x: BigInt) -> BigInt {
+    if a.lower && x < a.lo { return a.lo; }
+    if a.upper && x > a.hi { return a.hi; }
+    x
+}
+
+pub fn abs(x: BigInt) -> BigInt {
+    if x < 0 { -x } else { x }
+}
+
+// Find a power-of-two bracket before narrowing to the leading machine
+// word. Shifting one bit at a time copies every intermediate magnitude.
+pub fn bits(x: BigInt) -> usize {
+    let mut top = abs(x);
+    if top == 0 { return 0; }
+    let mut step = 64usize;
+    while (top >> (step as u32)) != 0
+        decreases usize::MAX - step
+    {
+        step *= 2;
+    }
+    let mut count = 0usize;
+    while step > 64
+        decreases step
+    {
+        step /= 2;
+        let shifted = top >> (step as u32);
+        if shifted != 0 {
+            top = shifted;
+            count += step;
+        }
+    }
+    let mut word = top as u64;
+    while word > 0
+        decreases word
+    {
+        word >>= 1;
+        count += 1;
+    }
+    count
+}
+
+#[test]
+fn magnitudes_and_midpoints() {
+    assert bits(0) == 0 && bits(-1) == 1;
+    let one: BigInt = 1;
+    for n in 1usize..260 {
+        let x = one << (n as u32);
+        assert bits(x - 1) == n;
+        assert bits(-x) == n + 1;
+    }
+    assert bits(one << 32768) == 32769;
+    let a = Axis { lo: -8, hi: -3, lower: true, upper: true };
+    assert origin(&a) == -5 && clamp(&a, 0) == -3;
+}

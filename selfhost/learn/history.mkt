@@ -174,13 +174,20 @@ pub fn predict(spans: &[u128], points: &[u128], costs: &[u128], input: &[u128]) 
 
 pub fn explore(spans: &[u128], points: &[u128], costs: &[u128], best: usize, high: u128,
                rng: &mut [u64], out: &mut [u64]) -> bool uses alloc {
+    explore_at(&spans, &points, &costs, best, high, &mut rng, &mut out, false)
+}
+
+pub fn explore_at(spans: &[u128], points: &[u128], costs: &[u128], best: usize, high: u128,
+                  rng: &mut [u64], out: &mut [u64], complete: bool) -> bool uses alloc {
     let mut input: Vec<u128> = vec_new();
     assert vec_try_reserve(&mut input, spans.len());
     for j in 0usize..spans.len() { vec_push(&mut input, 0u128); }
     let mut trial: Vec<u64> = vec_new();
     assert vec_try_reserve(&mut trial, out.len());
     for i in 0usize..out.len() { vec_push(&mut trial, 0u64); }
-    let start = window(costs.len());
+    // The archived line baseline ranked all eight proposals against
+    // every observation, including points outside the later window.
+    let start = if complete { 0usize } else { window(costs.len()) };
     let mut chosen = false;
     let mut top = 0u64;
     for i in 0usize..8 {
@@ -283,6 +290,21 @@ fn all_trials_already_measured() uses alloc {
     let mut rng = [0x6d616b6f746fu64];
     let mut x = [0u64; 2];
     assert !explore(&rows[1..2], &rows, &rows, 0, 1, &mut rng, &mut x);
+}
+
+#[test]
+fn line_baseline_ranks_against_the_entire_history() uses alloc {
+    let mut points: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut points, 256);
+    for i in 0usize..256 { vec_push(&mut points, i as u128); }
+    let mut rng = [0x6d616b6f746fu64];
+    let mut x = [0u64; 2];
+    assert !explore_at(&points[255..256], &points, &points, 0, 255, &mut rng, &mut x, true);
+    let after = rng[0];
+    rng[0] = 0x6d616b6f746f;
+    assert explore(&points[255..256], &points, &points, 0, 255, &mut rng, &mut x);
+    // With the short window this duplicate reaches the visited table.
+    assert point::get(&x, 0) > 0 && point::get(&x, 0) < 192 && rng[0] == after;
 }
 
 #[test]

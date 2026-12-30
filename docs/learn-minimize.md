@@ -1549,9 +1549,22 @@ Rows with several features use the same ranking as before.
 
 ### Reproduce these tables
 
-The archived trials are in `examples/learn-minimize/scaling/big`. Build
-Kamotsu from this checkout for the [Makoto report reader](../examples/learn-minimize/scaling/big/report/src/main.mkt).
-It takes plain or gzipped CSV files up to 64 MiB each after decompression.
+The [Makoto report reader](../examples/learn-minimize/scaling/big/report/src/main.mkt)
+uses the self-hosted seed and a C11 compiler. It takes plain or gzipped
+CSV files up to 64 MiB each after decompression. With no arguments it
+reads the published trials, guides and pools in the scaling archive.
+
+```sh
+PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot
+examples/learn-minimize/scaling/big_trials.sh
+sh examples/learn-minimize/scaling/big/report/check.sh
+```
+
+For an existing seed, set `MAKOTO_SEED` to its absolute path or pass
+`--seed PATH` to `big_trials.sh`. The remaining commands for generating
+fresh trials and running the separate fitted experiments still depend
+on the legacy toolchain.
+
 The [fitted guide experiment](../examples/learn-minimize/scaling/big/fitted/src/main.mkt)
 uses OpenSSL to hash each text seed. Makoto regenerates the training
 samples and checks each reported observation against the objective.
@@ -1562,7 +1575,6 @@ guide fitted.
 ```sh
 cargo build --release --locked --offline -p kamotsu -p makotoc
 export PATH="${CARGO_TARGET_DIR:-$PWD/target}/release:$PATH"
-examples/learn-minimize/scaling/big_trials.sh
 examples/learn-minimize/scaling/fitted.sh --summary
 
 minimize_big() {

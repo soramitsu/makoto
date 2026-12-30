@@ -8,7 +8,7 @@ usage() {
     echo "usage: $0 --previous POLICY [--current POLICY] --out FILE [--short-batches] [--reverse-layout] [--vary-dimensions | --collide-dimensions | --evict-dimensions | --overflow-dimensions] [--single-unit]"
     echo "       $0 --previous POLICY --check-inputs [--movable N]"
     echo "       $0 --previous POLICY --prepare DIR"
-    echo "Timing defaults to the next policy from blended through ridge6. See studies/README.md for diagnostics."
+    echo "Timing defaults to the next policy from retraced through ridge6. See studies/README.md for diagnostics."
     exit "$1"
 }
 previous='' current='' mode='' out='' movable=1 short=0 reverse=0 unit=0 dim=0

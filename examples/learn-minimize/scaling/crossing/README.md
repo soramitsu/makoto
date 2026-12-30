@@ -27,7 +27,7 @@ to 1,107.25 versus 828.75 calls, a 25.2% reduction.
 
 ## Why the four runs fell short
 
-The [search](../../../../crates/makoto-learn/src/minimize/block.rs)
+The [search](../../../../selfhost/learn/projection.mkt)
 can move from local changes to probing many coordinates together. It
 uses batches of 16 probes to fit a new center. The timing of the switch,
 how much of the best point to retain, and the choice of probe directions
@@ -151,10 +151,10 @@ also affect timing.
 
 ## Short-budget wall time
 
-[Learn](../../../../crates/makoto-learn/src/minimize.rs) checks for
-equal spans in groups of 32. Its visited-point table uses zero-filled
-links and reuses the slot found during lookup unless the table grows.
-[Block search](../../../../crates/makoto-learn/src/minimize/block.rs)
+The original Rust implementation checked for equal spans in groups of
+32. Its [visited-point table](../overhead/index.mkt) used zero-filled
+links and reused the lookup slot unless the table grew.
+[Block search](../../../../selfhost/learn/projection.mkt)
 weights each changed coordinate's difference once, using modular
 arithmetic. For equal spans fitting in 64 bits, flipping the sign bit
 lets a signed saturating addition and a clamp implement the same bounds.
@@ -267,53 +267,43 @@ best costs tied on the other 23 functions at 640D across
 
 ## Reproduce
 
-Run from `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
-needs Kamotsu, gzip and shell utilities. Live replay rebuilds both
-versions, verifies the history behind each change and the first
-changed probes, and compares every best cost through 4,096 calls on
-the four instances. These measurements used Python 3.12.16 and rustc
-1.95.0 on an Apple M2 Ultra.
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`fourlate` and `crossing`.
 
 ```sh
 ./study.sh crossing
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-unset PYTHONPATH
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -p1 < ridge6/previous.patch
-patch -d "$src" -p1 < bend8/previous.patch
-patch -d "$src" -p1 < trough7/previous.patch
-patch -d "$src" -p1 < horizon5/previous.patch
-patch -d "$src" -p1 < range14/previous.patch
-patch -d "$src" -p1 < reconsider/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -p1 < crossing/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R crossing fourlate ninth "$runner/"
-"$runner/study.sh" crossing --replay "$old"
+./study.sh crossing --replay fourlate
+./overhead.sh --previous fourlate --check-inputs
 ```
 
-For the input control, run
-`"$runner/overhead.sh" --previous fourlate --check-inputs`.
-To regenerate the 76 data files, run `bash crossing/reproduce.sh`
-from the same directory with the environment active. The
-[script](reproduce.sh) creates temporary copies and applies the
-[baseline patch](previous.patch) and the two live pilot patches separately.
-The ten-size timing control uses the Makoto policy `crossing-initial`.
-It runs the studies sequentially. Some archived jobs overlapped in
-time, so timings will vary.
+Live replay verifies the history behind each change and the first
+changed probes. It compares every best cost through 4,096 calls on
+the four instances. The archived runs used Python 3.12.16 and rustc
+1.95.0 on an Apple M2 Ultra.
 
-| Optimizer source | SHA-256 |
+Run [`bash crossing/reproduce.sh`](reproduce.sh) in the same environment.
+It launches batches sequentially and audits the results in a new
+temporary directory.
+
+The 76 files include the `crossing-long` and `crossing-loose` pilots
+against `fourlate`. The ten-size timing control uses the Makoto policy
+`crossing-initial`. Some archived jobs overlapped in time, so timings
+will vary.
+
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Previous minimize.rs | `7acc0669eec8763b802839bbfff2f6e954c723aa4df1523c95345a7f90b711f4` |
 | Updated minimize.rs | `07acc3d79d0bff0ac986936365cbe21da754db9e6facb7867ea34709b4f87a11` |

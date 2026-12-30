@@ -19,7 +19,7 @@ tied at the other 1,494.
 
 The target is halfway from the cost of the box midpoint to the COCO
 optimum. Only the benchmark knows that optimum. The
-[optimizer](../../../../crates/makoto-learn/src/minimize/block.rs)
+[optimizer](../../../../selfhost/learn/early.mkt)
 uses observed costs and the input box. Its decisions are independent
 of the budget, problem name and instance. We selected these rules and
 step sizes using the cases above and subsequent development runs.
@@ -290,59 +290,41 @@ at the fixed cap and 77 with the scaled budget.
 
 ## Reproduce
 
-Start in `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
-uses Kamotsu, gzip and shell utilities. To verify the actual trajectories,
-build both solvers from source with the [pinned packages](../requirements.txt).
-The live replay reconstructs each changed probe batch from the common
-history, checks that each axis has eight steps in each direction and
-compares every incumbent. These runs used Python 3.12.16 and rustc 1.95.0
-on an Apple M2 Ultra.
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`plateau` and `turns`.
 
 ```sh
 ./study.sh turns
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-# Restore both versions in a temporary source tree.
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -p1 < ridge6/previous.patch
-patch -d "$src" -p1 < bend8/previous.patch
-patch -d "$src" -p1 < trough7/previous.patch
-patch -d "$src" -p1 < horizon5/previous.patch
-patch -d "$src" -p1 < range14/previous.patch
-patch -d "$src" -p1 < reconsider/previous.patch
-patch -d "$src" -p1 < crossing/previous.patch
-patch -d "$src" -p1 < fourlate/previous.patch
-patch -d "$src" -p1 < ninth/previous.patch
-patch -d "$src" -p1 < twins/previous.patch
-patch -d "$src" -p1 < sweep/previous.patch
-patch -d "$src" -p1 < rescue/previous.patch
-patch -d "$src" -p1 < rebound/previous.patch
-patch -d "$src" -p1 < recall/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -p1 < turns/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R turns plateau "$runner/"
-"$runner/study.sh" turns --replay "$old"
+./study.sh turns --replay plateau
 ```
 
-The [reverse patch](previous.patch) restores the optimizer measured by
-the preceding study. To regenerate the trials, run
-`bash turns/reproduce.sh` in the same environment. The [script](reproduce.sh)
-copies the source to a temporary tree and builds each candidate separately.
-It runs the studies sequentially. The archived studies ran concurrently
-on a shared machine, so absolute timings can vary substantially.
+Live replay reconstructs each changed probe batch from the common
+history, checks that each axis has eight steps in each direction and
+compares every incumbent. The archived runs used Python 3.12.16
+and rustc 1.95.0 on an Apple M2 Ultra.
 
-| Optimizer source | SHA-256 |
+Run [`bash turns/reproduce.sh`](reproduce.sh) in the same environment.
+It launches batches sequentially and audits the results in a new
+temporary directory.
+
+The script compares the `turns-broad`, `turns-first` and `turns-delayed`
+pilots with `plateau`. The archived studies ran concurrently on a
+shared machine, so absolute timings can vary substantially.
+
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Both versions of minimize.rs | `1fc66f31810c51936a649c1a13fe37b7c4c403713c8b06b3e0754cc698b923cf` |
 | Previous minimize/block.rs | `d6ca0ff16cd2dff94a8529d0497effc2f4f57a5545ae89da5fb3d06088dc4d37` |

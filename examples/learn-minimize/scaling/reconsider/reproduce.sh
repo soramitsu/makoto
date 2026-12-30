@@ -4,35 +4,14 @@ set -eu
 cd "$(dirname "$0")/.."
 unset PYTHONPATH
 work=$(mktemp -d)
-printf 'Frozen sources and results in %s\n' "$work"
-src="$work/current/crates/makoto-learn/src"
-runner="$work/current/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner/reconsider"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -F0 -p1 < ridge6/previous.patch
-patch -d "$src" -F0 -p1 < bend8/previous.patch
-patch -d "$src" -F0 -p1 < trough7/previous.patch
-patch -d "$src" -F0 -p1 < horizon5/previous.patch
-patch -d "$src" -F0 -p1 < range14/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -F0 -p1 < reconsider/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner/"
-cp -R crossing "$runner/"
-cp reconsider/{broad,previous,retry}.patch "$runner/reconsider/"
-cp -R "$work/current" "$work/broad"
-patch -d "$work/broad/crates/makoto-learn/src" -F0 -p1 < reconsider/broad.patch
-(cd "$work/broad/examples/learn-minimize/scaling" &&
-    ./paired.sh --previous "$old" --budget 4096 --dimensions 640 --functions 16 \
-        --instances 20088 --out "$work/broad.csv")
+printf 'Results in %s\n' "$work"
 
-cd "$runner"
+./paired.sh --previous crossing --current reconsider-broad --budget 4096 --dimensions 640 --functions 16 \
+    --instances 20088 --out "$work/broad.csv"
+
 ./reconsider_paths.sh --study reconsider --previous crossing --out "$work/paths.csv"
-./reconsider_trials.sh --previous "$old" --out "$work" --workers 10
-./paired.sh --previous "$old" --workers 4 --budget 256 --repeats 12 --functions 16 \
+./reconsider_trials.sh --study reconsider --previous crossing --out "$work" --workers 10
+./paired.sh --previous crossing --current reconsider --workers 4 --budget 256 --repeats 12 --functions 16 \
     --dimensions 640 --instances $(seq 2701 2750) --out "$work/live256.csv"
 for name in target target-repeat
 do
@@ -69,4 +48,4 @@ do
         done
     done
 done
-./study.sh reconsider "$work" --replay "$old"
+./study.sh reconsider "$work" --replay crossing

@@ -32,7 +32,7 @@ to score progress and set the stopping target.
 
 ## What changed on the other six
 
-The [implementation](../../../../crates/makoto-learn/src/minimize/block.rs)
+The [implementation](../../../../selfhost/learn/early.mkt)
 compares the best probe in each batch with the measured cost of its
 fitted center. A full batch probes 16 directions. On some paths a
 provisional fit uses a call saved by skipping an earlier center.
@@ -247,53 +247,45 @@ work=$(mktemp -d)
 gzip -dc trough7/paths.csv.gz | cmp - "$work/paths.csv"
 ```
 
-### Archive checks and legacy experiments
+### Archive checks and live experiments
 
-From `examples/learn-minimize/scaling`, the first command checks the
-[archive](../study.sh) using Kamotsu, gzip and shell utilities. The
-remaining commands use Python 3.12, [pinned dependencies](../requirements.txt)
-and Rust 1.95.0. The replay checks the incumbent at every call on
-the seven changes and reconstructs the first changed batch, including
-its origin, step radius and balanced signs. The separate integer
-control matched all 869,120 proposals.
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`horizon5` and `trough7`.
 
 ```sh
 ./study.sh trough7
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-unset PYTHONPATH
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -F0 -p1 < ridge6/previous.patch
-patch -d "$src" -F0 -p1 < bend8/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -F0 -p1 < trough7/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R trough7 horizon5 range14 reconsider crossing "$runner/"
-"$runner/study.sh" trough7 --replay "$old"
-"$runner/overhead.sh" --previous horizon5 --check-inputs
+./study.sh trough7 --replay horizon5
+./overhead.sh --previous horizon5 --check-inputs
 ```
 
+The archived study used Rust 1.95.0. Live replay checks the incumbent at
+every call on the seven changes and reconstructs the first changed batch,
+including its origin, step radius and balanced signs. The separate integer
+control matched all 869,120 proposals.
+
 Run `bash trough7/reproduce.sh` to regenerate all 64 CSVs. The
-[script](reproduce.sh) restores [this version](../bend8/previous.patch),
-the [previous solver](previous.patch) and the [rejected pilot](pilot.patch)
-in temporary storage. The Makoto benchmark selects `range14` as the
+[script](reproduce.sh) compares `trough7` and the [rejected pilot](pilot.patch)
+`trough7-pilot` with `horizon5`. The Makoto benchmark selects `range14` as the
 earlier reference and `trough7-policy` for the historical
 [conversion control](policy.patch). The script regenerates
 the 7,000 reference cost histories from COCO. The archived runs
 reused validated histories and ran independent workloads concurrently.
 Host load and build layout affect timings.
 
-| Source | SHA-256 |
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Both versions of `minimize.rs` | `ef3b278dbd6080f34ff462ad791c7fb4e774c424abe0874934eb2085360ca21e` |
 | Previous `minimize/block.rs` | `8194c196fb5351d13d5af13928ab00b5f6cde71125207cf248cd8261849cdcd5` |

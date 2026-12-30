@@ -10,6 +10,17 @@ seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
 
 revision() {
     case "$1" in
+        line) echo -22 ;;
+        blocks) echo -21 ;;
+        adaptive) echo -20 ;;
+        walsh) echo -19 ;;
+        ray) echo -18 ;;
+        projected) echo -17 ;;
+        recovery) echo -16 ;;
+        blended) echo -15 ;;
+        retraced) echo -14 ;;
+        review) echo -13 ;;
+        wide) echo -12 ;;
         continuation) echo -11 ;;
         stalls) echo -10 ;;
         plateau) echo -9 ;;

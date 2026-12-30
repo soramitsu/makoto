@@ -41,7 +41,7 @@ the eight coordinate probes. Call that magnitude P.
   at least 4% of calls 14–256. The search made nine, one short.
   Continuing along that path gave a final record on call 2,560.
 
-The [updated rule](../../../../crates/makoto-learn/src/minimize/block.rs)
+The [updated rule](../../../../selfhost/learn/schedule.mkt)
 uses the existing 128-call review above 512 movable axes when no switch
 is active or pending. It checks that a corner won, a probe gained P
 and beat both joint trials, and its record held through 64 despite a
@@ -50,7 +50,7 @@ usual spread and range tests must also pass. The search then starts
 halfway between the box midpoint and the measured winner, using the
 existing 64-batch cycle of balanced signs. No additional objective
 calls are used for the decision. See the [algorithm](../../../../docs/learn-minimize.md)
-and [synthetic boundary tests](../../../../crates/makoto-learn/src/minimize/tests.rs).
+and [synthetic boundary tests](../../../../selfhost/learn/schedule.mkt).
 
 On 2347 the first changed input was call 129. The best cost tied
 through 130 and improved on every call from 131 through 4,096.
@@ -302,53 +302,42 @@ targets. [Instances 2401–2410](other-new.csv.gz) reached 197 and 207.
 
 ## Reproduce
 
-Run from `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
-uses Kamotsu, gzip and shell utilities. The live check rebuilds both
-versions in a temporary directory and verifies the changed trajectories,
-first balanced batches and every best cost on the three improved
-cases. It also replays the original 4,096-call stall. The measurements
-used Python 3.12.16 and rustc 1.95.0 on an Apple M2 Ultra.
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`twins` and `ninth`.
 
 ```sh
 ./study.sh ninth
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-unset PYTHONPATH
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -p1 < ridge6/previous.patch
-patch -d "$src" -p1 < bend8/previous.patch
-patch -d "$src" -p1 < trough7/previous.patch
-patch -d "$src" -p1 < horizon5/previous.patch
-patch -d "$src" -p1 < range14/previous.patch
-patch -d "$src" -p1 < reconsider/previous.patch
-patch -d "$src" -p1 < crossing/previous.patch
-patch -d "$src" -p1 < fourlate/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -p1 < ninth/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R ninth twins "$runner/"
-"$runner/study.sh" ninth --replay "$old"
+./study.sh ninth --replay twins
+./overhead.sh --previous twins --check-inputs
 ```
 
-For the input control, run
-`"$runner/overhead.sh" --previous twins --check-inputs`.
-To regenerate all 46 files, run `bash ninth/reproduce.sh`. The
-[script](reproduce.sh) stages the optimizer, the [previous version](previous.patch)
-and three rejected candidates. It runs studies sequentially. The
-archived runs shared a busy host and overlapped, so absolute timings
-can differ substantially.
+Live replay verifies the changed trajectories, first balanced batches
+and every best cost on the three improved cases. It also replays the
+original 4,096-call stall. The archived runs used Python 3.12.16 and
+rustc 1.95.0 on an Apple M2 Ultra.
 
-| Optimizer source | SHA-256 |
+Run [`bash ninth/reproduce.sh`](reproduce.sh) in the same environment.
+It launches batches sequentially and audits the results in a new
+temporary directory.
+
+The 46 files include the `ninth-early`, `ninth-threshold` and
+`ninth-broad` pilots against `twins`. The archived runs shared a busy
+host and overlapped, so absolute timings can differ substantially.
+
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Previous minimize.rs | `bd879cf743a5529b39a37952eed5b3eb4e3f7b378e824294c58078aa83044676` |
 | Updated minimize.rs | `f7f3f8d425eec71e78bd866be2c6854f8aaf6e6cbc9ba411f828a483ffc114e5` |

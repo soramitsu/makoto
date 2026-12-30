@@ -5,11 +5,18 @@ use real::gt;
 use real::f;
 use real::mul;
 
-// Wide-box proposal revisions, in study order. Changes to memory
-// layout alone do not introduce a new sequence.
-// The first three versions are used only by the short timing runs.
-pub const BLENDED: i64 = -14;
-pub const RETRACED: i64 = -13;
+// Proposal revisions, in study order. Changes to memory layout
+// alone do not introduce a new sequence.
+pub const LINE: i64 = -22;
+pub const BLOCKS: i64 = -21;
+pub const ADAPTIVE: i64 = -20;
+pub const WALSH: i64 = -19;
+pub const RAY: i64 = -18;
+pub const PROJECTED: i64 = -17;
+pub const RECOVERY: i64 = -16;
+pub const BLENDED: i64 = -15;
+pub const RETRACED: i64 = -14;
+pub const REVIEW: i64 = -13;
 pub const WIDE: i64 = -12;
 pub const CONTINUATION: i64 = -11;
 pub const STALLS: i64 = -10;
@@ -30,8 +37,25 @@ pub const TROUGH7: i64 = 4;
 pub const BEND8: i64 = 5;
 pub const RIDGE6: i64 = 6;
 
+// Archived trials change a small number of decisions within a single
+// revision. A zero pilot always selects the published policy.
+pub const BROAD: usize = 1;
+pub const EARLY: usize = 2;
+pub const TURNS_FIRST: usize = 3;
+pub const TURNS_DELAYED: usize = 4;
+pub const RESCUE_CLUSTER: usize = 5;
+pub const RESCUE_STRIDE: usize = 6;
+pub const NINTH_THRESHOLD: usize = 7;
+pub const CROSSING_LONG: usize = 8;
+pub const CROSSING_LOOSE: usize = 9;
+pub const RECONSIDER_RETRY: usize = 10;
+pub const TROUGH_PILOT: usize = 11;
+pub const SCREENING: usize = 12;
+pub const UNCONDITIONAL: usize = 13;
+
 pub struct Plan {
     pub revision: i64,
+    pub pilot: usize,
     pub start: usize,
     pub batch: usize,
     pub rows: usize,
@@ -44,8 +68,12 @@ pub struct Plan {
     pub extend: bool,
 }
 
+pub fn broad(p: &Plan, revision: i64) -> bool {
+    p.pilot == BROAD && p.revision == revision
+}
+
 pub fn new() -> Plan {
-    Plan { revision: RIDGE6, start: 0, batch: 0, rows: 0, mode: 0, left: 0, right: 0,
+    Plan { revision: RIDGE6, pilot: 0, start: 0, batch: 0, rows: 0, mode: 0, left: 0, right: 0,
            blend: 0, preview: false, extend: false, retain: false }
 }
 
@@ -127,8 +155,13 @@ pub fn below(c: &[u128], limit: u128) -> usize {
     n
 }
 
-fn sparse_progress(c: &[u128], initial: u128, response: u128) -> bool {
+fn sparse_progress(c: &[u128], initial: u128, response: u128, p: &Plan) -> bool {
     let mut best = low(&c[0..13]);
+    if broad(&p, RESCUE) {
+        let count = records(&c[13..128], best);
+        return count > 0 && count*25 <= 128;
+    }
+    let cluster = p.pilot == RESCUE_CLUSTER || p.pilot == RESCUE_STRIDE;
     let mut wins = 0usize;
     for part in 0usize..2 {
         let begin = if part == 0 { 13usize } else { 64usize };
@@ -145,23 +178,24 @@ fn sparse_progress(c: &[u128], initial: u128, response: u128) -> bool {
                 last = i;
             }
         }
-        if !setback || last < first + 8 || wins * 25 > 128 { return false; }
+        if !setback || first == end || (!cluster && last < first+8) || wins * 25 > 128 { return false; }
     }
     initial - best > response
 }
 
 fn resumed_at_corner(c: &[u128], initial: u128, joint: u128, response: u128,
-                     strong: bool, revision: i64) -> bool {
+                     strong: bool, p: &Plan) -> bool {
     let early = low(&c[13..64]);
-    let recent = low(&c[64..128]);
-    if revision >= RIDGE6 && gap(initial, joint) > response && !strong {
+    let recent = low(&c[64..c.len()]);
+    if p.revision >= RIDGE6 && gap(initial, joint) > response && !strong {
         let limit = times(response, 4);
         let mut losses = 0usize;
         for i in 64usize..128 { if gap(c[i], initial) > limit { losses += 1; } }
         return high(&c[13..64]) - early <= limit && recent < early && losses >= 2;
     }
     let probe = low(&c[3..11]);
-    probe < lower(initial, joint) && initial - probe == response && early >= probe
+    let relaxed = p.revision == NINTH && (p.pilot == EARLY || p.pilot == BROAD);
+    probe < lower(initial, joint) && (relaxed || initial - probe == response) && early >= probe
         && high(&c[13..64]) > c[0] && recent < probe
 }
 
@@ -170,6 +204,7 @@ fn resumed_at_corner(c: &[u128], initial: u128, joint: u128, response: u128,
 pub fn consider(p: &mut Plan, c: &[u128], dimension: usize, best: usize) {
     let n = c.len();
     if n != 64 && n != 96 && n != 128 && n != 192 && n != 256 { return; }
+    if p.revision < PROJECTED || (p.revision == PROJECTED && n != 64) { return; }
     if p.revision < CONTINUATION && n != 64 && n != 256 { return; }
     let initial = low(&c[0..3]);
     let spread = high(&c[0..3]) - initial;
@@ -180,20 +215,22 @@ pub fn consider(p: &mut Plan, c: &[u128], dimension: usize, best: usize) {
     let strong = gain > times(response, 8);
     let wide = dimension > 512;
     let sparse = p.revision >= RESCUE && n == 128 && dimension <= 384 && !strong
-        && sparse_progress(&c, initial, response);
-    let resumed = p.revision >= NINTH && wide && n == 128 && initial < c[0]
-        && resumed_at_corner(&c, initial, joint, response, strong, p.revision);
+        && sparse_progress(&c, initial, response, &p);
+    let recheck = if p.revision == NINTH && p.pilot == EARLY { 96usize } else { 128usize };
+    let resumed = p.revision >= NINTH && p.pilot != NINTH_THRESHOLD && wide && n == recheck && initial < c[0]
+        && resumed_at_corner(&c, initial, joint, response, strong, &p);
     let slowing = n == 192;
     if slowing {
         if p.revision < SWEEP || dimension > 384 || gain == 0 || gain > response { return; }
         let before = low(&c[0..128]);
         let early = initial - before;
-        if early <= times(response, 2) || early >= spread || records(&c[128..n], before)*25 >= 64 { return; }
+        if early <= times(response, 2) || (!broad(&p, SWEEP) && early >= spread)
+            || records(&c[128..n], before)*25 >= 64 { return; }
     }
     let mut reversal = false;
     let mut confirmed = false;
     if p.revision >= RECONSIDER && n == 128 && dimension <= 384 && gain > times(response, 2) && !strong
-        && high(&c[13..64]) - low(&c[13..64]) <= times(response, 4)
+        && (p.pilot == RECONSIDER_RETRY || high(&c[13..64]) - low(&c[13..64]) <= times(response, 4))
         && gap(high(&c[64..n]), initial) > response {
         let target = low(&c[0..64]);
         let isolated = below(&c[64..n], target) < 2;
@@ -218,13 +255,15 @@ pub fn consider(p: &mut Plan, c: &[u128], dimension: usize, best: usize) {
                 follow = false;
             } else if p.revision < CONTINUATION { return; }
             else if p.revision >= SWEEP && wide && gain <= spread/2
-                && gap(hi, initial) > response && gap(initial, lo) > spread/2 {
+                && (broad(&p, SWEEP) || gap(hi, initial) > response) && gap(initial, lo) > spread/2 {
                 extend_fit = true;
             } else if gain > spread/2 && lo < joint { follow = true; }
             else { return; }
         }
     }
-    let isolated = !sparse && range <= times(response, 4);
+    let plateau_trial = broad(&p, PLATEAU);
+    if plateau_trial && range <= times(response, 3) { return; }
+    let isolated = !plateau_trial && !sparse && range <= times(response, 4);
     let trapped = p.revision >= TROUGH7 && isolated && wide && n == 64 && initial < c[0]
         && gap(initial, lo) > response && gap(hi, initial) > response && low(&c[3..13]) > initial;
     if isolated && !trapped {
@@ -243,7 +282,9 @@ pub fn consider(p: &mut Plan, c: &[u128], dimension: usize, best: usize) {
     if extend_fit { start = 72; }
     else if trapped || follow || resumed || slowing { start = n; }
     else if n == 256 {
-        if records(&c[13..n], low(&c[0..13])) * 25 < n - 13 {
+        let wins = records(&c[13..n], low(&c[0..13]));
+        let insufficient = if p.pilot == NINTH_THRESHOLD { wins < 9 } else { wins*25 < n-13 };
+        if insufficient {
             if p.revision < RECONSIDER || !wide || initial != c[0] || gain > response / 2
                 || gap(initial, lo) <= times(response, 2) || gap(hi, initial) <= times(response, 4)
                 || low(&c[0..192]) > lo { return; }
@@ -251,7 +292,9 @@ pub fn consider(p: &mut Plan, c: &[u128], dimension: usize, best: usize) {
         }
         start = 256;
     } else if gap(c[0], hi) > range / 3 {
-        start = if dimension > 384 && gain <= times(response, 2) { 256usize } else { 384usize };
+        start = if p.revision >= RECOVERY && dimension > 384 && gain <= times(response, 2) {
+            256usize
+        } else { 384usize };
     }
     p.start = start;
     if follow && !confirmed { center(&mut p, best); }
@@ -346,7 +389,37 @@ fn sweep_reconsiders_a_slow_third_window() uses alloc {
 }
 
 #[test]
-fn early_timing_revisions_limit_joint_starts() uses alloc {
+fn projected_starts_once_and_recovery_reopens_after_256() uses alloc {
+    let mut c: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 256);
+    for i in 0usize..256 { vec_push(&mut c, 1000u128); }
+    c[1] = 1100;
+    c[3] = 1010;
+    c[11] = 995;
+    for i in 13usize..256 { c[i] = 900 - (i as u128); }
+    let mut p = new();
+    for rev in 0usize..5 {
+        p.revision = LINE + (rev as i64);
+        consider(&mut p, &c[0..64], 640, 63);
+        assert p.start == 0;
+    }
+    p.revision = PROJECTED;
+    consider(&mut p, &c, 640, 255);
+    assert p.start == 0;
+    consider(&mut p, &c[0..64], 640, 63);
+    assert p.start == 384 && p.mode == 0;
+    p = new();
+    p.revision = RECOVERY;
+    consider(&mut p, &c[0..64], 640, 63);
+    assert p.start == 256 && p.mode == recovery();
+    p = new();
+    p.revision = RECOVERY;
+    consider(&mut p, &c, 320, 255);
+    assert p.start == 256 && p.mode == recovery() && p.left == 255 && p.right == 0;
+}
+
+#[test]
+fn early_revisions_limit_joint_starts() uses alloc {
     let mut costs: Vec<u128> = vec_new();
     assert vec_try_reserve(&mut costs, 96);
     for i in 0usize..96 { vec_push(&mut costs, 1000u128); }
@@ -356,7 +429,7 @@ fn early_timing_revisions_limit_joint_starts() uses alloc {
     costs[13] = 985;
     costs[40] = 1070;
     let mut p = new();
-    p.revision = RETRACED;
+    p.revision = REVIEW;
     consider(&mut p, &costs[0..64], 640, 11);
     assert p.start == 0;
     p.revision = WIDE;
@@ -408,6 +481,36 @@ fn ninth_requires_a_wide_box_and_a_range_over_four_responses() uses alloc {
     consider(&mut p, &c, 513, 64);
     assert p.start == 128 && p.mode == cycle(35, 140, 64);
     assert p.left == 64 && p.right == 0;
+}
+
+#[test]
+fn retry_pilot_reopens_an_exhausted_window() uses alloc {
+    // The broad pilot and the retry pilot agree on the archived wide
+    // case. They differ here, after the first window already qualified.
+    let mut c: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 128);
+    for i in 0usize..128 { vec_push(&mut c, 1000u128); }
+    c[3] = 1010;
+    c[11] = 975;
+    c[13] = 1016;
+    c[63] = 975;
+    c[64] = 1011;
+    c[65] = 974;
+    let mut p = new();
+    p.revision = RECONSIDER;
+    consider(&mut p, &c, 320, 65);
+    assert p.start == 0;
+    p.pilot = BROAD;
+    consider(&mut p, &c, 320, 65);
+    assert p.start == 0;
+    p.pilot = RECONSIDER_RETRY;
+    consider(&mut p, &c, 320, 65);
+    assert p.start == 128 && p.left == 65 && p.mode == regroup();
+    p.start = 0;
+    p.pilot = 0;
+    c[13] = 1015;
+    consider(&mut p, &c, 320, 65);
+    assert p.start == 128 && p.left == 65 && p.mode == regroup();
 }
 
 #[test]

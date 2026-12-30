@@ -1,6 +1,7 @@
 // Recovery and delayed starts use records in disjoint 64-measurement
 // windows. Scores and improvements stay at the objective's full width.
 use schedule::Plan;
+use schedule::broad;
 use schedule::low;
 use schedule::lower;
 use schedule::higher;
@@ -43,6 +44,11 @@ fn frequent(wins: &[usize], start: usize, end: usize) -> bool {
 }
 
 fn start_delayed(p: &mut Plan, c: &[u128], spans: &[u128], best: usize, dimension: usize) {
+    if p.pilot == schedule::UNCONDITIONAL && p.start == 384 {
+        between(&mut p, 0, best);
+        p.mode = cycle(45, 140, 64);
+        return;
+    }
     let mut wins = [0usize; 6];
     let mut gains = [0u128; 6];
     let mut current = c[0];
@@ -88,10 +94,12 @@ fn start_delayed(p: &mut Plan, c: &[u128], spans: &[u128], best: usize, dimensio
     let fading = gains[3] < gains[2] && wins[4] >= 2 && wins[5] < wins[4];
     let slowed = middle > strong && recent < middle;
     let sustained = slowed && wins[2] >= 4;
-    let stalled = p.revision >= STALLS && slowed && wins[3] >= 4 && wins[5] == 0;
+    let stalled = p.revision >= STALLS && slowed && wins[3] >= 4 && (broad(&p, STALLS) || wins[5] == 0);
     let isolated = wins[4] == 1 && wins[5] == 1;
-    let rebound = p.revision >= REBOUND && wins[2] == 0 && wins[3] >= 4 && wins[4] < 4 && wins[5] >= 4;
-    let stopped = p.revision >= SWEEP && gains[3] > peak && gains[4] > peak && wins[5] == 0;
+    let rebound = p.revision >= REBOUND && wins[2] == 0
+        && (broad(&p, REBOUND) || (wins[3] >= 4 && wins[4] < 4 && wins[5] >= 4));
+    let stopped = p.revision >= SWEEP && (broad(&p, SWEEP) || gains[3] > peak)
+        && gains[4] > peak && wins[5] == 0;
     let restarting = wins[1] == 0 && wins[2] == 0 && middle < peak && wins[5] >= 4;
     let shrinking = gains[3] > strong && gains[5] < gains[4];
     if p.revision >= RANGE14 && wins[5] > wins[4] && (restarting || shrinking) {
@@ -107,17 +115,18 @@ fn start_delayed(p: &mut Plan, c: &[u128], spans: &[u128], best: usize, dimensio
     }
     if stopped { p.mode = local; }
     else if sustained { p.mode = cycle(45, 140, 64); }
-    else if fading || renewed {
+    else if p.revision >= schedule::CONTINUATION && (fading || renewed) {
         p.mode = cycle(50, 125, if fading { 32usize } else { 64usize });
     } else if p.revision >= CROSSING && gains[1] > times(strong, 2) && middle < strong && recent < strong
             && wins[4] >= 4 && wins[5] >= 4 {
-        p.mode = schedule::wide_half();
+        p.mode = if p.pilot == schedule::CROSSING_LONG { cycle(40, 140, 64) } else { schedule::wide_half() };
     } else if p.revision >= RECALL && slowed && gains[3] < gains[2] && isolated { p.mode = schedule::delayed(); }
     else if stalled || rebound { p.mode = local; }
     else if p.revision >= RESCUE && wins[1] >= 4 && wins[3] >= 4 && gains[3] > peak
-        && middle <= strong && recent <= strong {
+        && middle <= strong && (broad(&p, RESCUE) || recent <= strong) {
         let mut stride = 140usize;
-        if gains[4] > peak { stride = 125; } else if gains[5] > gains[4] { stride = 150; }
+        if p.pilot != schedule::RESCUE_STRIDE && gains[4] > peak { stride = 125; }
+        else if gains[5] > gains[4] { stride = 150; }
         p.mode = cycle(40, stride, 64);
     } else if p.revision >= SWEEP && slowed && wins[3] >= 4 && gains[3] > strong
         && recent > peak/2 && gains[5] < peak {
@@ -126,7 +135,9 @@ fn start_delayed(p: &mut Plan, c: &[u128], spans: &[u128], best: usize, dimensio
         p.mode = local;
     } else {
         if p.revision < RECONSIDER { return; }
-        if wins[2] == 0 && middle <= peak/2 && recent < strong && wins[4]+wins[5] >= 4 {
+        let trial = broad(&p, RECONSIDER) || p.pilot == schedule::RECONSIDER_RETRY;
+        let small = if trial { middle < peak } else { middle <= peak/2 };
+        if wins[2] == 0 && small && recent < strong && wins[4]+wins[5] >= 4 {
             p.mode = schedule::wide_half();
         } else if frequent(&wins, 1, 6) { p.mode = cycle(50, 125, 64); }
         return;
@@ -134,7 +145,9 @@ fn start_delayed(p: &mut Plan, c: &[u128], spans: &[u128], best: usize, dimensio
     between(&mut p, 0, best);
     // Round the midpoint twice. A single weighted average can differ by one.
     if stopped { p.retain = true; }
-    else if sustained { p.retain = p.revision >= REBOUND && isolated && gains[5] > gains[4]; }
+    else if sustained {
+        p.retain = p.revision >= REBOUND && isolated && (broad(&p, REBOUND) || gains[5] > gains[4]);
+    }
     else { p.retain = !fading && !(p.revision >= CROSSING && renewed && wins[4] >= 8 && wins[5] > wins[4]); }
 }
 
@@ -169,7 +182,8 @@ fn regroup(p: &mut Plan, c: &[u128], best: usize, axes: usize) -> usize {
         let latest = probe(&c, last);
         let peak = probe(&c, last-17);
         let prior = probe(&c, last-34);
-        if peak >= prior || prior >= probe(&c, last-51) { return 0; }
+        let trial = broad(&p, TURNS) || p.pilot == schedule::TURNS_FIRST || p.pilot == schedule::TURNS_DELAYED;
+        if !trial && (peak >= prior || prior >= probe(&c, last-51)) { return 0; }
         let count = wins(&c, last-51);
         let mut mode = cycle(50, 140, 64);
         if p.revision >= RECALL && p.mode == 0 && count >= 8 {
@@ -198,7 +212,8 @@ fn regroup(p: &mut Plan, c: &[u128], best: usize, axes: usize) -> usize {
         let a = probe(&c, s+16);
         let b = probe(&c, s+33);
         let third = probe(&c, s+50);
-        if third < halfway && b > halfway && a > b && a < c[s+16] && b < c[s+33]
+        let progress = if broad(&p, FOURLATE) { third < b } else { third < halfway && b > halfway };
+        if progress && a > b && a < c[s+16] && b < c[s+33]
             && third < c[s+50] && c[last] < probe(&c, last) && c[last-17] < probe(&c, last-17) {
             return cycle(40, 140, 64);
         }
@@ -235,12 +250,12 @@ pub fn update(p: &mut Plan, c: &[u128], spans: &[u128], best: usize, axes: usize
     let wide = axes > 512;
     if c.len() == p.start {
         if p.revision >= SWEEP && p.start == 72 { between(&mut p, 0, best); }
-        if wide && (p.start == 384 || (p.revision >= RANGE14 && p.start == 256 && p.left == 0 && p.right == 0
+        if wide && p.revision >= schedule::WIDE && (p.start == 384 || (p.revision >= RANGE14 && p.start == 256 && p.left == 0 && p.right == 0
             && schedule::period(p.mode) != 0)) {
             start_delayed(&mut p, &c, &spans, best, axes);
         }
     }
-    if p.start != 384 || p.blend != 0 { return 0; }
+    if p.revision < schedule::RETRACED || p.start != 384 || p.blend != 0 { return 0; }
     let mut draws = 0usize;
     if p.mode == 0 && axes > p.start && best < p.start && p.batch == 3 {
         let second = p.start+33;
@@ -250,7 +265,7 @@ pub fn update(p: &mut Plan, c: &[u128], spans: &[u128], best: usize, axes: usize
             draws = 1;
         }
     }
-    if wide {
+    if wide && p.revision >= schedule::CONTINUATION {
         let mode = regroup(&mut p, &c, best, axes);
         if mode != 0 {
             p.mode = mode;
@@ -258,6 +273,51 @@ pub fn update(p: &mut Plan, c: &[u128], spans: &[u128], best: usize, axes: usize
         }
     }
     draws
+}
+
+#[test]
+fn retrace_a_reversed_third_fit_and_recheck_a_slowing_sweep() uses alloc {
+    let mut c: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut c, 435);
+    for i in 0usize..435 { vec_push(&mut c, 1000u128); }
+    c[3] = 1010;
+    c[380] = 960;
+    c[400] = 999;
+    c[417] = 998;
+    c[434] = 999;
+    let spans: Vec<u128> = vec_new();
+    let mut p = schedule::new();
+    p.start = 384;
+    p.batch = 3;
+    p.revision = schedule::BLENDED;
+    assert update(&mut p, &c, &spans, 380, 640) == 0 && p.mode == 0;
+    p.revision = schedule::RETRACED;
+    assert update(&mut p, &c, &spans, 380, 640) == 1;
+    assert p.mode == cycle(35, 140, 16) && p.left == 417 && p.right == 417;
+
+    // Four records early in the middle interval are required. The
+    // third interval improves the best score by less than the second.
+    p = schedule::new();
+    p.start = 384;
+    c[128] = 990;
+    c[129] = 985;
+    c[130] = 980;
+    c[131] = 975;
+    p.revision = schedule::REVIEW;
+    assert update(&mut p, &c[0..384], &spans, 380, 640) == 0 && p.mode == 0;
+    p.revision = schedule::WIDE;
+    assert update(&mut p, &c[0..384], &spans, 380, 640) == 0;
+    assert p.mode == cycle(45, 140, 64) && p.left == 0 && p.right == 380;
+
+    p = schedule::new();
+    p.start = 384;
+    c[131] = 980;
+    c[256] = 960;
+    p.revision = schedule::WIDE;
+    assert update(&mut p, &c[0..384], &spans, 256, 640) == 0 && p.mode == 0;
+    p.revision = schedule::CONTINUATION;
+    assert update(&mut p, &c[0..384], &spans, 256, 640) == 0;
+    assert p.mode == cycle(50, 125, 64) && p.retain;
 }
 
 #[test]

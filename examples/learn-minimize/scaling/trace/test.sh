@@ -3,11 +3,40 @@
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
 . "$here/trace/build.sh"
+case "$#:${1:-}" in
+    1:--offline)
+        trace_build --tests
+        "$driver"
+        echo "Archive selection, grid comparison and probe tests passed"
+        exit ;;
+    1:--replay)
+        trace_build
+        export MAKOTO_SCALE_TRACE=$driver
+        # Keep both sides of the first repeat in the order used by --changes.
+        trace_file "$here/plateau/weier-b" | awk -F, '
+            NR==1 {print; next}
+            $1==320 && $3==1297 && $24==1 {row[$23]=$0; count++}
+            END {
+                if (count!=2 || !("previous" in row) || !("current" in row)) exit 1
+                print row["previous"]; print row["current"]
+            }' > "$tmp/pair"
+        sh "$here/trace/replay.sh" plateau "$here/plateau" stalls "$tmp/pair"
+        if sh "$here/trace/replay.sh" plateau "$here/plateau" plateau "$tmp/pair" 2> "$tmp/error"; then
+            echo "accepted the wrong previous search" >&2
+            exit 1
+        fi
+        grep -q '^invalid plateau proposal replay' "$tmp/error"
+        sh "$here/diagnose.sh" --retraced retraced
+        echo "Named replay, wrong-policy refusal and Review diagnostics passed"
+        exit ;;
+    0:) ;;
+    *) exit 2 ;;
+esac
 archives=$here
 if [ -d "$here/archives" ]; then archives=$here/archives; fi
 trace_build
-coco_compile "$here" "$tmp" "$kamotsu"
-coco_solver "$here" "$tmp" live "$source_dir" >&2
+coco_compile "$here" "$tmp"
+coco_solver "$here" "$tmp" live current >&2
 cd "$tmp"
 reject() {
     if "$driver" "$@" > rejected; then

@@ -25,7 +25,7 @@ All 14 missed by 6–145 calls. At 1,024 evaluations they had closed
 47.39–49.97% of the gap. Their [longer runs](extension640.csv.gz)
 showed continuing progress. The useful change was to respond earlier
 to what the first joint probes and the preceding sweep had measured.
-The [optimizer](../../../../crates/makoto-learn/src/minimize/block.rs)
+The [optimizer](../../../../selfhost/learn/later.mkt)
 uses no problem identifiers or target information for these choices.
 
 **Seven started joint probes after 64 calls.** A batch normally tests
@@ -262,46 +262,32 @@ work=$(mktemp -d)
 gzip -dc range14/paths.csv.gz | cmp - "$work/paths.csv"
 ```
 
-### Archive checks and legacy experiments
+### Archive checks and live experiments
 
-Run from `examples/learn-minimize/scaling`. The [audit](../study.sh)
-checks the archived results with Kamotsu, gzip and shell utilities. To replay
-the fourteen changed paths and check the proposed inputs, restore both
-versions of the optimizer in a temporary directory.
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`reconsider` and `range14`.
 
 ```sh
 ./study.sh range14
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-unset PYTHONPATH
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -F0 -p1 < ridge6/previous.patch
-patch -d "$src" -F0 -p1 < bend8/previous.patch
-patch -d "$src" -F0 -p1 < trough7/previous.patch
-patch -d "$src" -F0 -p1 < horizon5/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -F0 -p1 < range14/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R range14 reconsider crossing "$runner/"
-"$runner/study.sh" range14 --replay "$old"
-"$runner/overhead.sh" --previous reconsider --check-inputs
+./study.sh range14 --replay reconsider
+./overhead.sh --previous reconsider --check-inputs
 ```
+
+Live replay checks the proposed inputs on the fourteen changed paths.
 
 To regenerate all 67 data files, run `bash range14/reproduce.sh` from
 the same directory with the environment active. The [script](reproduce.sh)
-restores [this version](../horizon5/previous.patch), the
-[previous version](previous.patch) and the
-[earlier version](../reconsider/previous.patch) in temporary storage.
+compares `range14` with `reconsider` and the earlier `crossing` policy.
 It regenerates the old histories live. We used cached measurements
 checked against archived results, then ran live pairs for every
 changed history and all new cases. The final replay independently
@@ -316,7 +302,10 @@ script now rebuilds the Makoto benchmark per output file, including the
 `range14-copy`, `range14-no-groups` and `range14-policy-only` controls.
 Absolute times vary with system load.
 
-| Source | SHA-256 |
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Shared `minimize.rs` | `07acc3d79d0bff0ac986936365cbe21da754db9e6facb7867ea34709b4f87a11` |
 | Updated `minimize/block.rs` | `7641eb282c5d48ef7742720a759fd12094c1e478a462427be98fbfc43f262cc7` |

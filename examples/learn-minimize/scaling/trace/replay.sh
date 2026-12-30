@@ -17,9 +17,9 @@ case $study in
         trace_file "$archives/twins/pending640" > "$tmp/pending" ;;
 esac
 (cd "$tmp"; "$driver" 9 > tasks)
-coco_compile "$here" "$tmp" "$kamotsu"
+coco_compile "$here" "$tmp"
 coco_solver "$here" "$tmp" previous "$previous"
-coco_solver "$here" "$tmp" current "$source_dir"
+coco_solver "$here" "$tmp" current "$study"
 cd "$tmp"
 while read -r pos job; do
     echo "$job" > task

@@ -104,11 +104,42 @@ fn propose(rows: &[usize], points: &[u128], costs: &[u128], axis: usize,
 
 pub fn next(spans: &[u128], points: &[u128], costs: &[u128], best: usize,
             j: usize, out: &mut [u64]) -> bool {
-    let width = spans.len();
-    let start = history::window(costs.len());
-    // At most 64 recent measurements and one older incumbent. Filter
-    // before sorting so a measurement on a different line never enters.
+    // At most 64 recent measurements and one older incumbent.
     let mut rows = [0usize; 65];
+    fit(&spans, &points, &costs, best, j, history::window(costs.len()), &mut rows, &mut out)
+}
+
+// Before block search every movable coordinate received up to three
+// turns. The opening measurements and exploration turns skip the cycle.
+fn baseline_axis(spans: &[u128], axes: &[usize], count: usize) -> usize {
+    let mut total = 0usize;
+    for i in 0usize..axes.len() { total += schedule::lower(spans[axes[i]], 3) as usize; }
+    let mut turn = (count - 3 - count/8) % total;
+    for i in 0usize..axes.len() {
+        let width = schedule::lower(spans[axes[i]], 3) as usize;
+        if turn < width { return axes[i]; }
+        turn -= width;
+    }
+    assert false;
+    0
+}
+
+pub fn baseline(spans: &[u128], points: &[u128], costs: &[u128], best: usize,
+                axes: &[usize], out: &mut [u64]) -> bool uses alloc {
+    let n = costs.len();
+    if n < 3 || n%8 == 0 || axes.len() == 0 { return false; }
+    let j = baseline_axis(&spans, &axes, n);
+    if n <= 64 { return next(&spans, &points, &costs, best, j, &mut out); }
+    let mut rows: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut rows, n);
+    for i in 0usize..n { vec_push(&mut rows, 0usize); }
+    fit(&spans, &points, &costs, best, j, 0, &mut rows, &mut out)
+}
+
+fn fit(spans: &[u128], points: &[u128], costs: &[u128], best: usize, j: usize,
+       start: usize, rows: &mut [usize], out: &mut [u64]) -> bool {
+    let width = spans.len();
+    // Filter before sorting so a measurement on a different line never enters.
     let mut count = 0usize;
     if best < start {
         rows[0] = best;
@@ -202,6 +233,25 @@ fn retain_older_incumbent_in_full_window() uses alloc {
     let mut x = [0u64; 2];
     assert next(&rows[66..67], &rows, &costs, 0, 0, &mut x);
     assert point::get(&x, 0) == 2;
+    // The line baseline still knows that every point has been measured.
+    let axes = [0usize];
+    assert !baseline(&rows[66..67], &rows, &costs, 0, &axes, &mut x);
+}
+
+#[test]
+fn original_cycle_skips_pinned_axes_and_exploration() uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 4);
+    vec_push(&mut spans, 1u128);
+    vec_push(&mut spans, 0u128);
+    vec_push(&mut spans, 2u128);
+    vec_push(&mut spans, u128::MAX);
+    let axes = [0usize, 2, 3];
+    let counts = [3usize, 4, 5, 6, 7, 9, 10];
+    let expected = [0usize, 2, 2, 3, 3, 3, 0];
+    for i in 0usize..counts.len() {
+        assert baseline_axis(&spans, &axes, counts[i]) == expected[i];
+    }
 }
 
 #[test]

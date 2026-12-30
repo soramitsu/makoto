@@ -8,7 +8,7 @@ use std::binary64::div;
 // full i64 range, including a pair of opposite signs.
 use std::bytes::equal;
 
-pub fn low(y: &[i64; 4096], start: usize, stop: usize) -> i128 {
+pub fn low(y: &[i64], start: usize, stop: usize) -> i128 {
     let mut best = i64::MAX;
     if start >= stop || stop > 4096 {
         return best as i128;
@@ -21,7 +21,7 @@ pub fn low(y: &[i64; 4096], start: usize, stop: usize) -> i128 {
     best as i128
 }
 
-pub fn high(y: &[i64; 4096], start: usize, stop: usize) -> i128 {
+pub fn high(y: &[i64], start: usize, stop: usize) -> i128 {
     let mut best = i64::MIN;
     if start >= stop || stop > 4096 {
         return best as i128;
@@ -34,50 +34,50 @@ pub fn high(y: &[i64; 4096], start: usize, stop: usize) -> i128 {
     best as i128
 }
 
-pub fn peak(y: &[i64; 4096]) -> i128 {
+pub fn peak(y: &[i64]) -> i128 {
     let anchor = low(&y, 0, 3);
     let a = anchor - low(&y, 3, 11);
     let b = high(&y, 3, 11) - anchor;
     if a > b && a > 0 { a } else if b > 0 { b } else { 0i128 }
 }
 
-pub fn stats(y: &[i64; 4096]) -> [i128; 10] {
+pub fn stats(y: &[i64]) -> Stats {
     let initial = low(&y, 0, 3);
-    [
-        y[0] as i128,
-        initial,
-        high(&y, 0, 3) -% initial,
-        low(&y, 3, 11),
-        peak(&y),
-        low(&y, 11, 13),
-        low(&y, 13, 64),
-        high(&y, 13, 64),
-        low(&y, 64, 128),
-        high(&y, 64, 128),
-    ]
+    Stats {
+        midpoint: y[0] as i128,
+        initial: initial,
+        spread: high(&y, 0, 3) -% initial,
+        probe: low(&y, 3, 11),
+        peak: peak(&y),
+        joint: low(&y, 11, 13),
+        early_min: low(&y, 13, 64),
+        early_max: high(&y, 13, 64),
+        recent_min: low(&y, 64, 128),
+        recent_max: high(&y, 64, 128),
+    }
 }
 
-pub fn signal(s: &[i128; 10]) -> bool {
-    let upper = if s[7] > s[9] { s[7] } else { s[9] };
-    let lower = if s[6] < s[8] { s[6] } else { s[8] };
-    640 *% s[4] > 8 *% s[2]
-        && s[1] < s[0]
-        && s[3] < s[1]
-        && s[3] < s[5]
-        && s[6] >= s[3]
-        && s[7] > s[0]
-        && s[8] < s[3]
-        && upper -% lower > 4 *% s[4]
+pub fn signal(s: &Stats) -> bool {
+    let upper = if s.early_max > s.recent_max { s.early_max } else { s.recent_max };
+    let lower = if s.early_min < s.recent_min { s.early_min } else { s.recent_min };
+    640 *% s.peak > 8 *% s.spread
+        && s.initial < s.midpoint
+        && s.probe < s.initial
+        && s.probe < s.joint
+        && s.early_min >= s.probe
+        && s.early_max > s.midpoint
+        && s.recent_min < s.probe
+        && upper -% lower > 4 *% s.peak
 }
 
-pub fn value(y: &[i64; 4096], i: usize) -> i128 {
+pub fn value(y: &[i64], i: usize) -> i128 {
     if i >= 4096 {
         return i64::MAX as i128;
     }
     y[i] as i128
 }
 
-pub fn under(y: &[i64; 4096], a: usize, b: usize, mark: i128) -> usize {
+pub fn under(y: &[i64], a: usize, b: usize, mark: i128) -> usize {
     if a > b || b > 4096 {
         return 0;
     }
@@ -92,7 +92,7 @@ pub fn under(y: &[i64; 4096], a: usize, b: usize, mark: i128) -> usize {
     n
 }
 
-pub fn span(y: &[i64; 4096], a: usize, b: usize) -> i128 {
+pub fn span(y: &[i64], a: usize, b: usize) -> i128 {
     let width = high(&y, a, b) - low(&y, a, b);
     if width < 0 { 0i128 } else { width }
 }
@@ -102,17 +102,36 @@ fn batch(center: usize, scale: u64, steps: usize) -> Option<Probe> {
 }
 
 // Gains and strict record counts for the first six 64-call windows.
+struct Ratios {
+    v0: i128,
+    v1: i128,
+    v2: i128,
+    v3: i128,
+    v4: i128,
+    v5: i128,
+}
+
 struct Progress {
-    wins: [usize; 6],
-    gains: [i128; 6],
+    w0: usize,
+    w1: usize,
+    w2: usize,
+    w3: usize,
+    w4: usize,
+    w5: usize,
+    g0: i128,
+    g1: i128,
+    g2: i128,
+    g3: i128,
+    g4: i128,
+    g5: i128,
     middle: i128,
     recent: i128,
 }
 
-fn windows(y: &[i64; 4096], n: usize) -> Progress {
+fn windows(y: &[i64], n: usize) -> Progress {
     let mut best = y[0];
     let mut w = [0usize; 6];
-    let mut g = [0i128; 6];
+    let mut g = [0u64; 6];
     for i in 0usize..6 {
         let last = best;
         for k in 0usize..64 {
@@ -122,9 +141,45 @@ fn windows(y: &[i64; 4096], n: usize) -> Progress {
                 best = y[j];
             }
         }
-        g[i] = last as i128 - best as i128;
+        // The running minimum never increases. A drop fits exactly in u64.
+        g[i] = (last as i128 - best as i128) as u64;
     }
-    Progress { wins: w, gains: g, middle: g[2] +% g[3], recent: g[4] +% g[5] }
+    Progress {
+        w0: w[0],
+        w1: w[1],
+        w2: w[2],
+        w3: w[3],
+        w4: w[4],
+        w5: w[5],
+        g0: g[0] as i128,
+        g1: g[1] as i128,
+        g2: g[2] as i128,
+        g3: g[3] as i128,
+        g4: g[4] as i128,
+        g5: g[5] as i128,
+        middle: (g[2] as i128) +% (g[3] as i128),
+        recent: (g[4] as i128) +% (g[5] as i128),
+    }
+}
+
+fn gains(h: &Progress) -> Ratios {
+    Ratios {
+        v0: h.g0,
+        v1: h.g1,
+        v2: h.g2,
+        v3: h.g3,
+        v4: h.g4,
+        v5: h.g5,
+    }
+}
+
+fn win_count(h: &Progress, i: usize) -> usize {
+    if i == 0 { return h.w0; }
+    if i == 1 { return h.w1; }
+    if i == 2 { return h.w2; }
+    if i == 3 { return h.w3; }
+    if i == 4 { return h.w4; }
+    h.w5
 }
 
 fn print_windows(id: u64, h: &Progress, n: usize)
@@ -138,7 +193,7 @@ fn print_windows(id: u64, h: &Progress, n: usize)
             if i != 0 {
                 print_str(" ");
             }
-            print_uint(h.wins[i] as u64);
+            print_uint(win_count(&h, i) as u64);
         }
     }
     print_str("]\n");
@@ -149,7 +204,7 @@ fn initial_reviews(
     id: u64,
     d: usize,
     n: usize,
-    y: &[i64; 4096],
+    y: &[i64],
     h: &Progress,
 ) -> Option<Probe> {
     if n < 64 || n > 4096 || d > 640 {
@@ -177,9 +232,9 @@ fn initial_reviews(
         }
         if id == 1129
             && n == 384
-            && h.wins[2] < 4
-            && h.wins[3] >= 4
-            && h.wins[5] == 0
+            && h.w2 < 4
+            && h.w3 >= 4
+            && h.w5 == 0
             && h.middle > 2 *% mark
             && h.middle > h.recent {
             return batch(NEAR, 35, 0);
@@ -271,7 +326,7 @@ fn initial_reviews(
     None
 }
 
-fn records(y: &[i64; 4096], a: usize, b: usize) -> usize {
+fn records(y: &[i64], a: usize, b: usize) -> usize {
     if a >= b || b > 4096 {
         return 0;
     }
@@ -297,34 +352,32 @@ fn delayed_reviews(
     study: &[u8],
     d: usize,
     n: usize,
-    y: &[i64; 4096],
+    y: &[i64],
     h: &Progress,
 ) -> Option<Probe> {
     if d > 640 || n < 64 || n > 4096 {
         return None;
     }
-    let w = h.wins;
-    let g = h.gains;
     let p = peak(&y);
     let initial = low(&y, 0, 3);
     let joint = initial -% low(&y, 11, 13);
     let quarter = (d + 63) / 64;
     if equal(&study, b"rebound") {
         if n == 384 {
-            if w[2] >= 4
+            if h.w2 >= 4
                 && h.middle > 2 *% p
                 && h.middle > h.recent
-                && w[4] == 1
-                && w[5] == 1
-                && g[5] > g[4] {
+                && h.w4 == 1
+                && h.w5 == 1
+                && h.g5 > h.g4 {
                 return batch(NEAR, 45, 0);
             }
-            if w[2] == 0 && w[3] >= 4 && w[4] < 4 && w[5] >= 4 && !(w[1] < 4 && g[4] >= 2 *% p) {
+            if h.w2 == 0 && h.w3 >= 4 && h.w4 < 4 && h.w5 >= 4 && !(h.w1 < 4 && h.g4 >= 2 *% p) {
                 return batch(NEAR, 35, 0);
             }
         }
         if n == 384 + 17 * quarter
-            && w[2] == 0
+            && h.w2 == 0
             && value(&y, n - 1) < low(&y, 0, n - 1)
             && value(&y, n - 18) < low(&y, 0, n - 18) {
             return batch(LAST, 35, quarter);
@@ -346,9 +399,9 @@ fn delayed_reviews(
         }
         if d == 640
             && n == 384
-            && w[1] >= 4
-            && w[3] >= 4
-            && g[3] > p
+            && h.w1 >= 4
+            && h.w3 >= 4
+            && h.g3 > p
             && h.middle <= 2 *% p
             && h.recent <= 2 *% p {
             return batch(NEAR, 40, 0);
@@ -364,7 +417,7 @@ fn delayed_reviews(
             && joint <= p
             && 2 *% p < early
             && early < spread
-            && w[2] <= 2
+            && h.w2 <= 2
             && span(&y, 13, 64) <= 4 *% p
             && 4 *% p < span(&y, 13, n) {
             return batch(HALF, 35, 0);
@@ -394,16 +447,16 @@ fn delayed_reviews(
             }
         }
         if d == 640 && n == 384 {
-            let stalled = g[3] > p && g[4] > p && w[5] == 0;
+            let stalled = h.g3 > p && h.g4 > p && h.w5 == 0;
             let slowed = h.middle > 2 *% p
                 && h.middle > h.recent
-                && w[3] >= 4
-                && g[3] > 2 *% p
+                && h.w3 >= 4
+                && h.g3 > 2 *% p
                 && h.recent > p / 2
-                && g[5] < p;
-            let small = w[2] >= 2 && w[5] >= 2 && h.middle < 2 *% p && h.recent < p;
+                && h.g5 < p;
+            let small = h.w2 >= 2 && h.w5 >= 2 && h.middle < 2 *% p && h.recent < p;
             if stalled || slowed || small {
-                return batch(NEAR, if slowed && w[5] == 1 { 40u64 } else { 35u64 }, 0);
+                return batch(NEAR, if slowed && h.w5 == 1 { 40u64 } else { 35u64 }, 0);
             }
         }
     }
@@ -411,7 +464,7 @@ fn delayed_reviews(
 }
 
 // Reconstruct starts, reversals and fit deferrals from the common prefix.
-fn recall_review(d: usize, n: usize, y: &[i64; 4096], h: &Progress) -> Option<Probe> {
+fn recall_review(d: usize, n: usize, y: &[i64], h: &Progress) -> Option<Probe> {
     if n < 64 || n > 4096 || d > 640 {
         return None;
     }
@@ -423,8 +476,6 @@ fn recall_review(d: usize, n: usize, y: &[i64; 4096], h: &Progress) -> Option<Pr
     let u = value(&y, 96);
     let v = value(&y, 113);
     let prior = low(&y, 0, 64);
-    let g = h.gains;
-    let w = h.wins;
     let steps = (d + 31) / 32 + 4;
     if n == 64 + 17 * steps {
         let wins = under(&y, 64, 80, mid);
@@ -446,11 +497,11 @@ fn recall_review(d: usize, n: usize, y: &[i64; 4096], h: &Progress) -> Option<Pr
         }
     }
     if n == 384
-        && g[2] > g[3]
+        && h.g2 > h.g3
         && h.middle > 2 *% p
         && h.middle > h.recent
-        && w[4] == 1
-        && w[5] == 1 {
+        && h.w4 == 1
+        && h.w5 == 1 {
         return batch(NEAR, 40, 0);
     }
     if n < 384 || low(&y, 0, 384) >= low(&y, 384, n) {
@@ -469,7 +520,7 @@ fn recall_review(d: usize, n: usize, y: &[i64; 4096], h: &Progress) -> Option<Pr
             return batch(if value(&y, 451) < last { LAST } else { WIN }, 40, 4);
         }
     }
-    if n == 486 && g[3] < g[2] && w[4] >= 2 && w[4] > w[5] {
+    if n == 486 && h.g3 < h.g2 && h.w4 >= 2 && h.w4 > h.w5 {
         for i in 0usize..5 {
             if y[400 + i * 17] <= y[417 + i * 17] {
                 return None;
@@ -484,7 +535,7 @@ fn recall_review(d: usize, n: usize, y: &[i64; 4096], h: &Progress) -> Option<Pr
     None
 }
 
-fn fit_review(study: &[u8], d: usize, n: usize, y: &[i64; 4096]) -> Option<Probe> {
+fn fit_review(study: &[u8], d: usize, n: usize, y: &[i64]) -> Option<Probe> {
     if n < 64 || n > 4096 {
         return None;
     }
@@ -560,33 +611,31 @@ fn fit_review(study: &[u8], d: usize, n: usize, y: &[i64; 4096]) -> Option<Probe
     }
     if equal(&study, b"ninth") && n == 128 && d > 512 {
         let s = stats(&y);
-        if signal(&s) && s[1] -% s[3] == s[4] {
+        if signal(&s) && s.initial -% s.probe == s.peak {
             return batch(HALF, 35, 0);
         }
     }
     None
 }
 
-fn crossing_review(d: usize, n: usize, y: &[i64; 4096], h: &Progress) -> Option<Probe> {
+fn crossing_review(d: usize, n: usize, y: &[i64], h: &Progress) -> Option<Probe> {
     if d > 640 || n < 64 || n > 4096 {
         return None;
     }
     let p = peak(&y);
-    let w = h.wins;
-    let g = h.gains;
-    if n == 256 && w[1] >= 4 && w[2] >= 2 && w[3] == 0 && g[2] < p {
+    if n == 256 && h.w1 >= 4 && h.w2 >= 2 && h.w3 == 0 && h.g2 < p {
         return batch(HALF, 40, 0);
     }
     if n == 384 {
-        if w[1] < 4 && g[4] >= 2 *% p {
-            if w[5] > w[4] && w[4] >= 8 {
+        if h.w1 < 4 && h.g4 >= 2 *% p {
+            if h.w5 > h.w4 && h.w4 >= 8 {
                 return batch(HALF, 50, 0);
             }
-        } else if g[1] > 4 *% p
+        } else if h.g1 > 4 *% p
             && h.middle < 2 *% p
             && h.recent < 2 *% p
-            && w[4] >= 4
-            && w[5] >= 4 {
+            && h.w4 >= 4
+            && h.w5 >= 4 {
             return batch(NEAR, 40, 0);
         }
     }
@@ -603,11 +652,10 @@ fn crossing_review(d: usize, n: usize, y: &[i64; 4096], h: &Progress) -> Option<
     None
 }
 
-fn joint_review(n: usize, y: &[i64; 4096], h: &Progress) -> Option<Probe> {
+fn joint_review(n: usize, y: &[i64], h: &Progress) -> Option<Probe> {
     let p = peak(&y);
     let initial = low(&y, 0, 3);
     let joint = initial -% low(&y, 11, 13);
-    let w = h.wins;
     if n == 128
         && 2 *% p < joint
         && joint <= 8 *% p
@@ -622,15 +670,15 @@ fn joint_review(n: usize, y: &[i64; 4096], h: &Progress) -> Option<Probe> {
         && joint <= p / 2
         && high(&y, 13, 256) -% initial > 4 *% p
         && initial -% low(&y, 13, 256) > 2 *% p
-        && w[3] == 0 {
+        && h.w3 == 0 {
         return batch(HALF, 40, 0);
     }
     if n == 384 {
-        let steady = w[1] >= 4 && w[2] >= 4 && w[3] >= 4 && w[4] >= 4 && w[5] >= 4;
+        let steady = h.w1 >= 4 && h.w2 >= 4 && h.w3 >= 4 && h.w4 >= 4 && h.w5 >= 4;
         if steady {
             return batch(ORIGIN, 50, 0);
         }
-        if w[2] == 0 && h.middle <= p / 2 && h.recent < 2 *% p && w[4] +% w[5] >= 4 {
+        if h.w2 == 0 && h.middle <= p / 2 && h.recent < 2 *% p && h.w4 +% h.w5 >= 4 {
             return batch(ORIGIN, 40, 0);
         }
     }
@@ -640,15 +688,14 @@ fn joint_review(n: usize, y: &[i64; 4096], h: &Progress) -> Option<Probe> {
 // Later path audits constrain the first changed call independently of the
 // proposal geometry. Some changes occur only after a whole common batch.
 fn range_review(n: usize, same: bool, h: &Progress) -> Option<Probe> {
-    let w = h.wins;
     if n == 256 {
-        if w[0] >= 4 && w[1] >= 4 && w[2] >= 4 && w[3] >= 4 {
+        if h.w0 >= 4 && h.w1 >= 4 && h.w2 >= 4 && h.w3 >= 4 {
             return batch(ORIGIN, 45, 0);
         }
         return batch(ORIGIN, 35, 0);
     }
     if n == 384 {
-        if w[5] > w[4] {
+        if h.w5 > h.w4 {
             return batch(HALF, 45, 0);
         }
         return batch(WIN, 35, 0);
@@ -686,12 +733,12 @@ fn horizon_review(n: usize, h: &Progress) -> Option<Probe> {
         return batch(HALF, 35, 0);
     }
     if n == 384 {
-        return batch(ORIGIN, if h.wins[2] >= 4 { 50u64 } else { 45u64 }, 0);
+        return batch(ORIGIN, if h.w2 >= 4 { 50u64 } else { 45u64 }, 0);
     }
     None
 }
 
-fn trough_review(n: usize, y: &[i64; 4096]) -> Option<Probe> {
+fn trough_review(n: usize, y: &[i64]) -> Option<Probe> {
     if n == 64 {
         let initial = low(&y, 0, 3);
         let p = peak(&y);
@@ -734,10 +781,10 @@ fn trough_review(n: usize, y: &[i64; 4096]) -> Option<Probe> {
     None
 }
 
-fn bend_review(n: usize, y: &[i64; 4096], h: &Progress) -> Option<Probe> {
+fn bend_review(n: usize, y: &[i64], h: &Progress) -> Option<Probe> {
     if n == 128 {
         let prior = low(&y, 0, 64);
-        if value(&y, 63) == prior && h.wins[1] == 1 && under(&y, 64, 128, prior) > 1 {
+        if value(&y, 63) == prior && h.w1 == 1 && under(&y, 64, 128, prior) > 1 {
             return batch(HALF, 45, 0);
         }
     }
@@ -769,7 +816,7 @@ fn bend_review(n: usize, y: &[i64; 4096], h: &Progress) -> Option<Probe> {
     None
 }
 
-fn ridge_review(n: usize, winner: usize, y: &[i64; 4096]) -> Option<Probe> {
+fn ridge_review(n: usize, winner: usize, y: &[i64]) -> Option<Probe> {
     let mid = value(&y, 0);
     if n == 128 {
         let initial = low(&y, 0, 3);
@@ -828,12 +875,12 @@ fn infer(
     d: usize,
     id: u64,
     n: usize,
-    y: &[i64; 4096],
+    y: &[i64],
     winner: usize,
     same: bool,
     h: &Progress,
 ) -> Option<Probe> {
-    if (d != 320 && d != 640) || n < 64 || n > 4096 {
+    if y.len() != 4096 || (d != 320 && d != 640) || n < 64 || n > 4096 {
         return None;
     }
     if equal(&study, b"wide") {
@@ -900,7 +947,7 @@ fn infer(
     None
 }
 
-fn first(y: &[i64; 4096], v: i128, n: usize) -> u64 {
+fn first(y: &[i64], v: i128, n: usize) -> u64 {
     if n > 4096 {
         return 0;
     }
@@ -937,13 +984,13 @@ fn records_list(h: &Progress, k: usize, commas: bool)
                 }
                 print_str(" ");
             }
-            print_uint(h.wins[i] as u64);
+            print_uint(win_count(&h, i) as u64);
         }
     }
     print_str("]");
 }
 
-fn ratios(data: &[i128; 6], n: usize, p: i128, places: usize) -> Option<u64>
+fn ratios(data: &Ratios, n: usize, p: i128, places: usize) -> Option<u64>
     uses io
 {
     print_str("[");
@@ -952,7 +999,13 @@ fn ratios(data: &[i128; 6], n: usize, p: i128, places: usize) -> Option<u64>
             if i > 0 {
                 print_str(", ");
             }
-            let part = rounded_ratio(data[i], p, places, false)?;
+            let v = if i == 0 { data.v0 }
+                else if i == 1 { data.v1 }
+                else if i == 2 { data.v2 }
+                else if i == 3 { data.v3 }
+                else if i == 4 { data.v4 }
+                else { data.v5 };
+            let part = rounded_ratio(v, p, places, false)?;
         }
     }
     print_str("]");
@@ -974,7 +1027,7 @@ fn details(
     d: usize,
     id: u64,
     n: usize,
-    y: &[i64; 4096],
+    y: &[i64],
     winner: usize,
     h: &Progress,
     probe: &Probe,
@@ -1016,7 +1069,8 @@ fn details(
             print_str(" gains / peak");
         }
         print_str(" ");
-        let shown = ratios(&h.gains, length, p, if crossing { 3usize } else { 2usize })?;
+        let nums = gains(&h);
+        let shown = ratios(&nums, length, p, if crossing { 3usize } else { 2usize })?;
     } else if equal(&study, b"stalls") {
         print_uint(id);
         if id == 1101 {
@@ -1105,7 +1159,8 @@ fn details(
         records_list(&h, 6, true);
         print_str(" radius ");
         let divisor = add(0x3ff0000000000000, ratio(68 * (probe.steps as u128), d as u128))?;
-        let ok = decimal(div(ratio(probe.scale as u128, 1000), divisor)?);
+        let adjusted = div(ratio(probe.scale as u128, 1000), divisor)?;
+        let ok = decimal(adjusted);
         if !ok {
             return None;
         }
@@ -1120,37 +1175,45 @@ fn details(
             print_str(", ");
             print_uint(records(&y, 64, 128) as u64);
             print_str("] setbacks / peak ");
-            let nums = [high(&y, 13, 64) -% initial, high(&y, 64, 128) -% initial, 0, 0, 0, 0];
+            let nums = Ratios {
+                v0: high(&y, 13, 64) -% initial,
+                v1: high(&y, 64, 128) -% initial,
+                v2: 0,
+                v3: 0,
+                v4: 0,
+                v5: 0,
+            };
             let shown = ratios(&nums, 2, p, 3)?;
         } else if n == 192 {
             print_str(" spread, joint gain, first range, third range and early gain / peak ");
-            let nums = [
-                span(&y, 0, 3),
-                initial -% low(&y, 11, 13),
-                span(&y, 13, 64),
-                span(&y, 13, n),
-                initial -% low(&y, 0, 128),
-                0,
-            ];
+            let nums = Ratios {
+                v0: span(&y, 0, 3),
+                v1: initial -% low(&y, 11, 13),
+                v2: span(&y, 13, 64),
+                v3: span(&y, 13, n),
+                v4: initial -% low(&y, 0, 128),
+                v5: 0,
+            };
             let shown = ratios(&nums, 5, p, 3)?;
             print_str(" recent records ");
-            print_uint(h.wins[2] as u64);
+            print_uint(h.w2 as u64);
         } else if n == 72 {
             print_str(" joint, half spread, gain at 64 and 72 / peak ");
-            let nums = [
-                2 *% (initial -% low(&y, 11, 13)),
-                span(&y, 0, 3),
-                2 *% (initial -% prior),
-                2 *% (initial -% low(&y, 0, n)),
-                0,
-                0,
-            ];
+            let nums = Ratios {
+                v0: 2 *% (initial -% low(&y, 11, 13)),
+                v1: span(&y, 0, 3),
+                v2: 2 *% (initial -% prior),
+                v3: 2 *% (initial -% low(&y, 0, n)),
+                v4: 0,
+                v5: 0,
+            };
             let shown = ratios(&nums, 4, 2 *% p, 3)?;
         } else {
             print_str(" records ");
             records_list(&h, 6, true);
             print_str(" gains / peak ");
-            let shown = ratios(&h.gains, 6, p, 3)?;
+            let nums = gains(&h);
+            let shown = ratios(&nums, 6, p, 3)?;
         }
     } else if equal(&study, b"twins") {
         print_uint(id);
@@ -1189,11 +1252,11 @@ pub fn choose(
     d: usize,
     id: u64,
     n: usize,
-    y: &[i64; 4096],
+    y: &[i64],
     winner: usize,
     same: bool,
 ) -> Option<Probe> {
-    if (d != 320 && d != 640) || n < 64 || n > 4096 {
+    if y.len() != 4096 || (d != 320 && d != 640) || n < 64 || n > 4096 {
         return None;
     }
     let wide = equal(&study, b"wide");
@@ -1225,4 +1288,35 @@ pub fn choose(
         let reported = details(&study, d, id, n, &y, winner, &h, &probe)?;
     }
     Some(probe)
+}
+
+#[test]
+fn record_windows_keep_the_full_signed_range() {
+    let mut y = [i64::MAX; 4096];
+    y[128] = i64::MIN;
+    y[129] = i64::MIN;
+    let h = windows(&y, 384);
+    assert h.w2 == 1 && win_count(&h, 2) == 1;
+    assert h.g2 == 18446744073709551615i128;
+    assert h.middle == h.g2 && h.recent == 0;
+    let prefix = windows(&y, 128);
+    assert prefix.w2 == 0 && prefix.g2 == 0;
+}
+
+#[test]
+fn screen_requires_a_strict_new_minimum() {
+    let mut y = [20i64; 4096];
+    y[0] = 30;
+    y[3] = 15;
+    y[11] = 16;
+    y[13] = 16;
+    y[63] = 40;
+    y[64] = 12;
+    y[127] = 45;
+    let s = stats(&y);
+    assert s.initial == 20 && s.spread == 10 && s.peak == 5;
+    assert signal(&s);
+    y[64] = 15;
+    let tied = stats(&y);
+    assert !signal(&tied);
 }

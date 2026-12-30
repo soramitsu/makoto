@@ -3,17 +3,20 @@
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 usage() {
-    echo "usage: $0 [--kamotsu PATH] [FILE.csv[.gz] ...]"
+    echo "usage: $0 [--seed PATH] [FILE.csv[.gz] ...]"
     echo "With no files, report big/trials.csv.gz, big/guides.csv.gz and big/pools.csv.gz."
     exit "$1"
 }
 while [ "$#" -gt 0 ]; do
     case $1 in
         --help|-h) usage 0 ;;
+        --seed)
+            [ "$#" -ge 2 ] || usage 2 >&2
+            export MAKOTO_SEED=$2
+            shift 2 ;;
         --kamotsu)
             [ "$#" -ge 2 ] || usage 2 >&2
-            KAMOTSU=$2
-            export KAMOTSU
+            echo "using the self-hosted MAKOTO_SEED, ignoring --kamotsu" >&2
             shift 2 ;;
         --) shift; break ;;
         --*) usage 2 >&2 ;;

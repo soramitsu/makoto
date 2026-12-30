@@ -360,7 +360,10 @@ On the 720-case fixed suite, the median paired time to target or cap
 rose 0.5%. The [short runs](#wall-time-at-128-calls) show how much
 the result varies with the workload and timing method.
 
-Build Kamotsu from this checkout and put it on PATH or pass `--kamotsu PATH`.
+Build the [self-hosted seed](../../../selfhost/README.md#start-without-rust)
+in this checkout or set `MAKOTO_SEED` to its absolute path. The case
+planner, worker planner and result writer use this seed. The older
+report packages still use Kamotsu.
 The [Makoto driver](bench/src/main.mkt) schedules each selected case once
 and shuffles its six solvers. The [COCO adapter](coco/record.cc) runs the
 Python bindings and passes raw binary64 values, timestamps and COCO counts
@@ -374,6 +377,31 @@ at every evaluation. The [study runner](reconsider_trials.sh) reads the
 historical studies. Both reuse the worker pool across cases. A worker
 returns a complete validated case before its rows are appended to the file.
 
+Select the two policies by name for a live comparison. The default
+current policy is the regional search. With `--legacy-previous`, the
+[Makoto solver](coco/solver.mkt) passes unsigned Q48 coordinates to the
+previous callback. The host converts them to the box. The other solver
+sends binary64 coordinates directly. Both receive signed objective
+values on the same grid. Use the [pinned environment](requirements.txt)
+and the self-hosted seed for these commands.
+
+```sh
+work=$(mktemp -d)
+./paired.sh --previous recovery --current blended --legacy-previous \
+    --dimensions 640 --functions 16 --instances 230 302 --scaled --out "$work/pair.csv"
+sh coco/abi.sh
+sh coco/test.sh --paired
+sh coco/test.sh --benchmark
+sh trace/test.sh
+sh studies/original-check.sh
+sh studies/pilot-check.sh
+```
+
+The [callback test](coco/abi.mkt) exercises the actual exported entry
+points without COCO and checks midpoint and corner coordinates, signed
+Q48 boundaries, nonfinite values and evaluation counts. The live checks
+compare both callback paths to archived measurements.
+
 For the six studies from Reconsider through Ridge6, the
 [path and timing drivers](studies/README.md#historical-path-replay)
 select the historical search policies by name. They use the self-hosted
@@ -384,8 +412,9 @@ The [target timer](studies/README.md#timing-searches-with-a-cost-ceiling)
 builds two Makoto search libraries from named policies. It checks the
 signed evaluation counts against each study's recorded first hits.
 
-The [runner](benchmark.sh) compiles the [Learn library](../../../crates/makoto-learn/src/minimize.rs)
-through a [Rust adapter](bridge.rs) and uses external objectives.
+The [runner](benchmark.sh) compiles the [Learn solver](../../../selfhost/learn/minimize.mkt)
+with the [Makoto adapter](coco/solver.mkt). A [C binding](coco/solver.c)
+connects the shared library to the external objectives.
 The CLI still limits numeric inputs to 256 coordinates and the budget
 to 1,024 calls. The [small examples](../../../docs/learn-minimize.md)
 measure checked Makoto programs.
@@ -415,7 +444,7 @@ gain from the midpoint to the better of the second center and the
 best probe in the third batch. The old solver kept drawing new random
 groups of axes and made slow progress toward the target.
 
-[Learn](../../../crates/makoto-learn/src/minimize/block.rs) now checks
+[Learn](../../../selfhost/learn/projection.mkt) now checks
 for that disagreement on early starts with more than 512 movable axes.
 It finishes the batch spanning call 256, keeps the latest center,
 then balances the groups and varies the signs within each group.
@@ -533,7 +562,7 @@ was 20.2% slower at 50 searches per sample and 1.0% slower at five.
 **COCO callback timing.** Both versions call the same COCO function once per
 measurement. The [recorder](coco/trial.hpp) avoids rounding work
 when a finite binary64 value is already a multiple of 2⁻⁴⁸. This change
-applies to all six solvers. During each synchronous Rust search the
+applies to all six solvers. During each synchronous search the
 worker also keeps Python's interpreter lock across callbacks. Parallel
 workers run in separate processes.
 
@@ -744,8 +773,12 @@ reader must fit its [bounded converter](../../../std/float_parse.spec.mkt).
 The historical reports run in Makoto. Use [the study runner](studies/README.md)
 for archived or freshly measured trials.
 
-These regressions need a current Kamotsu, gzip and the shell utilities.
-They use retained inputs and synthetic observations, so COCO is optional.
+The result, target and paired timing checks use the self-hosted seed,
+gzip and shell utilities. The other report checks also need a current
+Kamotsu. These commands use retained inputs and synthetic observations.
+With the [pinned COCO environment](studies/README.md#historical-path-replay),
+`sh coco/test.sh --paired` additionally checks two live regional cases
+on two workers against all archived non-time fields.
 
 ```sh
 cd examples/learn-minimize/scaling
@@ -788,45 +821,16 @@ cd examples/learn-minimize/scaling
 ./summarize.sh --partial serial.csv.gz
 ```
 
-To rerun this earlier study, first copy the scaling directory and the
-optimizer to a temporary tree and apply the reverse patches. Run the
-following from `examples/learn-minimize/scaling` in the checkout.
+Run the following commands from `examples/learn-minimize/scaling`.
+Build the [self-hosted compiler](../../../selfhost/README.md) first or set
+`MAKOTO_SEED` to its absolute path. Live trials require a C11 compiler, a
+C++17 compiler, Python 3.12 with development headers and the
+[pinned packages](requirements.txt). Use the named `review` policy for this
+study. The default `current` policy includes later changes. The benchmark
+reports SHA-256 digests of the assembled Makoto input and callback binding.
+Historical times refer to the original binaries and will differ on reruns.
 
-```sh
-tree=$(mktemp -d)
-git clone --quiet --local --no-checkout ../../.. "$tree"
-src="$tree/crates/makoto-learn/src"
-mkdir -p "$src/minimize" "$tree/examples/learn-minimize"
-cp -R . "$tree/examples/learn-minimize/scaling"
-./stage-results.sh "$tree/examples/learn-minimize/scaling"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -p1 < ridge6/previous.patch
-patch -d "$src" -p1 < bend8/previous.patch
-patch -d "$src" -p1 < trough7/previous.patch
-patch -d "$src" -p1 < horizon5/previous.patch
-patch -d "$src" -p1 < range14/previous.patch
-patch -d "$src" -p1 < reconsider/previous.patch
-patch -d "$src" -p1 < crossing/previous.patch
-patch -d "$src" -p1 < fourlate/previous.patch
-patch -d "$src" -p1 < ninth/previous.patch
-patch -d "$src" -p1 < twins/previous.patch
-patch -d "$src" -p1 < sweep/previous.patch
-patch -d "$src" -p1 < rescue/previous.patch
-patch -d "$src" -p1 < rebound/previous.patch
-patch -d "$src" -p1 < recall/previous.patch
-patch -d "$src" -p1 < turns/previous.patch
-patch -d "$src" -p1 < plateau/previous.patch
-patch -d "$src" -p1 < stalls/previous.patch
-patch -d "$src" -p1 < continuation/previous.patch
-patch -d "$src" -p1 < wide/previous.patch
-cd "$tree/examples/learn-minimize/scaling"
-```
-
-For a new run, use Python 3.12 with development headers, the
-[pinned packages](requirements.txt), Rust and a C++17 compiler. The original source is in commit `5d3738a7`. The runner prints
-SHA-256 digests and builds with `rustc -O` (1.95.0 here). The measured
+The original Line source is in commit `5d3738a7`. The measured Review
 `minimize.rs` digest was
 `95bd57fff76eb26c03d06df1f7a0ee0b5ccdad1ef7ea8f87df87e43126687e85`
 and `minimize/block.rs` was
@@ -838,16 +842,16 @@ work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-./benchmark.sh --dimensions 20 --functions 9 15 --instances 11 --out "$work/smoke.csv"
+./benchmark.sh --policy review --dimensions 20 --functions 9 15 --instances 11 --out "$work/smoke.csv"
 ./summarize.sh --partial "$work/smoke.csv"
-./benchmark.sh --workers 5 --out "$work/fixed.csv"
-./benchmark.sh --workers 5 --scaled --out "$work/scaled.csv"
-./benchmark.sh --workers 1 --instances 10 --out "$work/serial.csv"
+./benchmark.sh --policy review --workers 5 --out "$work/fixed.csv"
+./benchmark.sh --policy review --workers 5 --scaled --out "$work/scaled.csv"
+./benchmark.sh --policy review --workers 1 --instances 10 --out "$work/serial.csv"
 ./summarize.sh "$work/fixed.csv"
 ./summarize.sh --scaled "$work/scaled.csv"
 ```
 
-Reconstruct the previous search with the [reverse diff](retraced/previous.patch).
+The `retraced` policy implements the [previous search](retraced/previous.patch).
 Its source hashes for `minimize.rs` and `minimize/block.rs` are
 `10b90156cf787b924338d112bc426ad88be96ab83b416ed55b0f94f3d7b2c326`
 and `f564f3f9b86ac8620e2340ecbb39ebc17dcd2943f8a2aa2babe1ab3393dcc2de`.
@@ -863,54 +867,36 @@ The [earlier ray search](ray/previous.patch) has hash
 `7d3a9252caa2fd1f32d9faae85213fa1b945d6905b704086aac947c66788976e`.
 The earlier [Walsh version](walsh/previous.patch) has hash
 `d3b8a06e1200fd2f4450f15aead14cf25d254e6c921bf3d0d171ee4559a44d19`.
-Apply the [adaptive](adaptive/previous.patch) and then the
-[block](blocks/previous.patch) reverse diffs to separate copies for
-the earlier diagnoses. Their block hashes are respectively
+The [adaptive](adaptive/previous.patch) and [block](blocks/previous.patch)
+policies have block hashes
 `5529aba09deecc88f1819644ab55998d0de46e52a4201d0942a4b75ee8c39784`
 and `0d6d138559061fbe9849a89e422871c81d43b01d8f3eaf15f9d449bd6ed347c9`.
-The original line search diagnosis also reads the earlier source from Git.
+The diagnostic runner selects the matching policy for each archive.
+The historical diffs and hashes record the original inputs.
 
 ```sh
-old="$work/retraced"
-mkdir -p "$old/minimize"
-cp ../../../crates/makoto-learn/src/minimize.rs "$old"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$old/minimize/"
-patch -d "$old" -p1 < retraced/previous.patch
+old=retraced
 ./diagnose.sh --retraced "$old"
-cp -R "$old" "$work/blended"
-patch -d "$work/blended" -p1 < blended/previous.patch
-./diagnose.sh --blended "$work/blended"
-cp -R "$work/blended" "$work/recovery"
-patch -d "$work/recovery" -p1 < recovery/previous.patch
-./diagnose.sh --recovery "$work/recovery"
-cp -R "$work/recovery" "$work/projected"
-patch -d "$work/projected" -p1 < projected/previous.patch
-./diagnose.sh --projected "$work/projected"
-cp -R "$work/projected" "$work/ray"
-patch -d "$work/ray" -p1 < ray/previous.patch
-./diagnose.sh --ray "$work/ray"
-cp -R "$work/ray" "$work/walsh"
-patch -d "$work/walsh" -p1 < walsh/previous.patch
-./diagnose.sh --walsh "$work/walsh"
-cp -R "$work/walsh" "$work/adaptive"
-patch -d "$work/adaptive" -p1 < adaptive/previous.patch
-cp -R "$work/adaptive" "$work/blocks"
-patch -d "$work/blocks" -p1 < blocks/previous.patch
-./diagnose.sh --adaptive "$work/adaptive"
-./diagnose.sh --previous "$work/blocks"
+./diagnose.sh --blended blended
+./diagnose.sh --recovery recovery
+./diagnose.sh --projected projected
+./diagnose.sh --ray ray
+./diagnose.sh --walsh walsh
+./diagnose.sh --adaptive adaptive
+./diagnose.sh --previous blocks
 
-./paired.sh --previous "$old" --workers 3 --repeats 6 --out "$work/paired.csv"
-./paired.sh --previous "$old" --workers 1 --repeats 16 --dimensions 320 640 --functions 16 --out "$work/weierstrass-serial.csv"
-./paired.sh --previous "$old" --workers 1 --repeats 24 --dimensions 640 --functions 16 --instances 400 416 --out "$work/replay-times.csv"
-./paired.sh --previous "$old" --workers 2 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1 65) --out "$work/weierstrass.csv"
-./paired.sh --previous "$old" --workers 2 --repeats 2 --scaled --dimensions 320 640 --functions 16 19 24 --instances $(seq 66 85) --out "$work/validation.csv"
-./paired.sh --previous "$old" --workers 2 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 86 135) --out "$work/holdout.csv"
-./paired.sh --previous "$old" --workers 3 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 136 310) --out "$work/audit1.csv"
-./paired.sh --previous "$old" --workers 3 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 311 485) --out "$work/audit2.csv"
+./paired.sh --previous "$old" --current review --workers 3 --repeats 6 --out "$work/paired.csv"
+./paired.sh --previous "$old" --current review --workers 1 --repeats 16 --dimensions 320 640 --functions 16 --out "$work/weierstrass-serial.csv"
+./paired.sh --previous "$old" --current review --workers 1 --repeats 24 --dimensions 640 --functions 16 --instances 400 416 --out "$work/replay-times.csv"
+./paired.sh --previous "$old" --current review --workers 2 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1 65) --out "$work/weierstrass.csv"
+./paired.sh --previous "$old" --current review --workers 2 --repeats 2 --scaled --dimensions 320 640 --functions 16 19 24 --instances $(seq 66 85) --out "$work/validation.csv"
+./paired.sh --previous "$old" --current review --workers 2 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 86 135) --out "$work/holdout.csv"
+./paired.sh --previous "$old" --current review --workers 3 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 136 310) --out "$work/audit1.csv"
+./paired.sh --previous "$old" --current review --workers 3 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 311 485) --out "$work/audit2.csv"
 { cat "$work/audit1.csv"; tail -n +2 "$work/audit2.csv"; } > "$work/audit.csv"
-./paired.sh --previous "$old" --workers 3 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1001 1050) --out "$work/fresh.csv"
-./paired.sh --previous "$old" --workers 2 --repeats 4 --dimensions 320 640 --functions 16 --instances $(seq 1001 1050) --out "$work/fresh-fixed.csv"
-./paired.sh --previous "$old" --workers 1 --repeats 2 --scaled --dimensions 640 --functions 16 --instances 524 558 642 866 875 953 --out "$work/protected.csv"
+./paired.sh --previous "$old" --current review --workers 3 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1001 1050) --out "$work/fresh.csv"
+./paired.sh --previous "$old" --current review --workers 2 --repeats 4 --dimensions 320 640 --functions 16 --instances $(seq 1001 1050) --out "$work/fresh-fixed.csv"
+./paired.sh --previous "$old" --current review --workers 1 --repeats 2 --scaled --dimensions 640 --functions 16 --instances 524 558 642 866 875 953 --out "$work/protected.csv"
 ./screen.sh --previous "$old" --out "$work/screening.csv"
 for suffix in "" "-repeat"
 do
@@ -918,12 +904,12 @@ do
     do
         function_id=16
         if [ "$objective" = sphere ]; then function_id=1; fi
-        ./paired.sh --previous "$old" --workers 1 --budget 128 --repeats 24 --dimensions 320 640 --functions "$function_id" --instances $(seq 1001 1050) --out "$work/$objective$suffix.csv"
-        ./paired.sh --previous "$old" --previous-runtime --workers 1 --budget 128 --repeats 24 --dimensions 320 640 --functions "$function_id" --instances $(seq 1001 1050) --out "$work/runtime-$objective$suffix.csv"
+        ./paired.sh --previous "$old" --current review --workers 1 --budget 128 --repeats 24 --dimensions 320 640 --functions "$function_id" --instances $(seq 1001 1050) --out "$work/$objective$suffix.csv"
+        ./paired.sh --previous "$old" --current review --previous-runtime --workers 1 --budget 128 --repeats 24 --dimensions 320 640 --functions "$function_id" --instances $(seq 1001 1050) --out "$work/runtime-$objective$suffix.csv"
     done
-    ./overhead.sh --previous blended --current retraced --out "$work/overhead$suffix.csv"
+    ./overhead.sh --previous retraced --current review --out "$work/overhead$suffix.csv"
 done
-./overhead.sh --previous blended --current retraced --short-batches --out "$work/overhead-short.csv"
+./overhead.sh --previous retraced --current review --short-batches --out "$work/overhead-short.csv"
 ./compare.sh --replay-times "$work/replay-times.csv" --paired "$work/paired.csv" --weierstrass "$work/weierstrass.csv" --validation "$work/validation.csv" --holdout "$work/holdout.csv" --audit "$work/audit.csv" --fresh "$work/fresh.csv" --fresh-fixed "$work/fresh-fixed.csv" \
     --weierstrass-serial "$work/weierstrass-serial.csv" \
     --short "$work/short.csv" --short-repeat "$work/short-repeat.csv" --sphere "$work/sphere.csv" --sphere-repeat "$work/sphere-repeat.csv" \
@@ -936,11 +922,7 @@ The screen reports the first changed proposal and replays changes through
 2,048 calls. A cap of 269 means only the early proposals were compared.
 
 ```sh
-mkdir -p "$work/pilot/minimize"
-cp ../../../crates/makoto-learn/src/minimize.rs "$work/pilot/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$work/pilot/minimize/"
-patch -d "$work/pilot" -p1 < screening-pilot.patch
-./screen.sh --previous "$old" --candidate "$work/pilot" --out "$work/screening-pilot.csv"
+./screen.sh --previous "$old" --candidate review-screening --out "$work/screening-pilot.csv"
 ```
 
 The tests check the archived losses and recoveries, lost or delayed

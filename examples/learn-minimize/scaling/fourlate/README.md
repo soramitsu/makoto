@@ -27,7 +27,7 @@ First hits beyond 1,024 are measured in longer runs.
 After local search, Learn can probe many coordinates together. A batch
 uses 16 probes to fit a new center. A provisional center can guide the
 next batch before Learn spends a call measuring it. The new
-[reviews](../../../../crates/makoto-learn/src/minimize/block.rs) use the
+[reviews](../../../../selfhost/learn/early.mkt) use the
 ordering of costs already paid for. They change the next proposals
 without adding a measurement. Each new set of directions uses eight
 positive and eight negative signs per coordinate.
@@ -127,7 +127,7 @@ busy shared machine, so small differences need caution.
 
 ## Short-budget wall time
 
-The [visited-point index](../../../../crates/makoto-learn/src/minimize.rs)
+The [visited-point index](../overhead/index.mkt)
 starts with four buckets per reserved point, rounded up to a power
 of two, to reduce collisions. It reserves for at most 256 points, using
 up to 4 KiB more initial storage on a 64-bit host. It still grows at half
@@ -242,55 +242,44 @@ targets. [Instances 2501–2510](other-new.csv.gz) reached 190 and 209.
 
 ## Reproduce
 
-Run from `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
-uses Kamotsu, gzip and shell utilities. The live replay rebuilds both
-versions, checks the costs leading to the changed proposals, validates
-the first new batch and compares every best cost through 4,096 calls
-on all four cases. These measurements used Python 3.12.16 and rustc
-1.95.0 on an Apple M2 Ultra.
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`ninth` and `fourlate`.
 
 ```sh
 ./study.sh fourlate
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-unset PYTHONPATH
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -p1 < ridge6/previous.patch
-patch -d "$src" -p1 < bend8/previous.patch
-patch -d "$src" -p1 < trough7/previous.patch
-patch -d "$src" -p1 < horizon5/previous.patch
-patch -d "$src" -p1 < range14/previous.patch
-patch -d "$src" -p1 < reconsider/previous.patch
-patch -d "$src" -p1 < crossing/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -p1 < fourlate/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R fourlate ninth "$runner/"
-"$runner/study.sh" fourlate --replay "$old"
+./study.sh fourlate --replay ninth
+./overhead.sh --previous ninth --check-inputs
 ```
 
-For the input control, run
-`"$runner/overhead.sh" --previous ninth --check-inputs`.
-To regenerate all 73 files, run `bash fourlate/reproduce.sh` from the
-same directory with the environment active. The [script](reproduce.sh)
-copies the optimizer and restores the [previous version](previous.patch)
-for the live trials. Each ten-size follow-up run now rebuilds the
-Makoto variants `fourlate-search`, `fourlate-table` and `fourlate-cache`.
-The archived follow-up reused one executable per variant
-across its three runs. Some archived jobs overlapped in time, while
-the script runs studies sequentially.
+Live replay checks the costs leading to the changed proposals,
+validates the first new batch and compares every best cost through
+4,096 calls on all four cases. The archived runs used Python 3.12.16
+and rustc 1.95.0 on an Apple M2 Ultra.
 
-| Optimizer source | SHA-256 |
+Run [`bash fourlate/reproduce.sh`](reproduce.sh) in the same environment.
+It launches batches sequentially and audits the results in a new
+temporary directory.
+
+The 73 files include the `fourlate-early` and `fourlate-broad` pilots
+against `ninth`. Each ten-size follow-up run now rebuilds the Makoto
+variants `fourlate-search`, `fourlate-table` and `fourlate-cache`.
+The archived follow-up reused one executable per variant across its
+three runs. Some archived jobs overlapped in time.
+
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Previous minimize.rs | `f7f3f8d425eec71e78bd866be2c6854f8aaf6e6cbc9ba411f828a483ffc114e5` |
 | Updated minimize.rs | `7acc0669eec8763b802839bbfff2f6e954c723aa4df1523c95345a7f90b711f4` |

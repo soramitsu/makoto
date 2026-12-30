@@ -20,14 +20,17 @@ m_u64 COCO_OBJECTIVE(m_usize handle, m_words row) {
     return bits;
 }
 
-API size_t search_box(size_t d, size_t budget, Objective measure) {
-    return measure ? COCO_SOLVE(d, budget, 0, 0, 0, (uintptr_t)&measure) : 0;
-}
-
 API size_t search(size_t d, size_t budget, Objective measure) {
     return measure ? COCO_SOLVE(d, budget, 1, 0, 0, (uintptr_t)&measure) : 0;
+}
+
+// The historical host discovers the grid ABI by the absence of search_box.
+#ifndef COCO_GRID_ONLY
+API size_t search_box(size_t d, size_t budget, Objective measure) {
+    return measure ? COCO_SOLVE(d, budget, 0, 0, 0, (uintptr_t)&measure) : 0;
 }
 
 API intptr_t stop_at(size_t d, size_t budget, uint64_t ceiling, Objective measure) {
     return measure ? COCO_SOLVE(d, budget, 0, 1, ceiling, (uintptr_t)&measure) : 0;
 }
+#endif

@@ -19,7 +19,7 @@ the hit rate on unseen problems**.
 
 ## Why the two searches missed
 
-The [optimizer](../../../../crates/makoto-learn/src/minimize/block.rs)
+The [optimizer](../../../../selfhost/learn/later.mkt)
 uses only the input ranges and measured feedback. The changes reuse two
 existing decision points. They add no objective calls and require no
 knowledge of function identity, instance number, optimum or budget.
@@ -248,60 +248,38 @@ workload.
 
 ## Reproduce
 
-Run from `examples/learn-minimize/scaling`. The [archive checker](../study.sh)
-uses Kamotsu, gzip and shell utilities. For live trials we used Python 3.12,
-the [pinned dependencies](../requirements.txt) and rustc 1.95.0.
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`continuation` and `stalls`.
 
 ```sh
 ./study.sh stalls
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-# Restore the optimizer and its baseline in a disposable tree.
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -p1 < ridge6/previous.patch
-patch -d "$src" -p1 < bend8/previous.patch
-patch -d "$src" -p1 < trough7/previous.patch
-patch -d "$src" -p1 < horizon5/previous.patch
-patch -d "$src" -p1 < range14/previous.patch
-patch -d "$src" -p1 < reconsider/previous.patch
-patch -d "$src" -p1 < crossing/previous.patch
-patch -d "$src" -p1 < fourlate/previous.patch
-patch -d "$src" -p1 < ninth/previous.patch
-patch -d "$src" -p1 < twins/previous.patch
-patch -d "$src" -p1 < sweep/previous.patch
-patch -d "$src" -p1 < rescue/previous.patch
-patch -d "$src" -p1 < rebound/previous.patch
-patch -d "$src" -p1 < recall/previous.patch
-patch -d "$src" -p1 < turns/previous.patch
-patch -d "$src" -p1 < plateau/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -p1 < stalls/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R stalls continuation "$runner/"
-"$runner/study.sh" stalls --replay "$old"
+./study.sh stalls --replay continuation
 ```
 
-The [reverse patch](previous.patch) reconstructs the previous optimizer.
-The replay compiles both versions and checks each of the two 2,048-call
-trajectories against the archive.
+The replay checks both 2,048-call trajectories against the archive.
+The original trials used Python 3.12 and rustc 1.95.0.
 
-| Source | SHA-256 |
+Run [`bash stalls/reproduce.sh`](reproduce.sh) in the same environment.
+It launches batches sequentially and audits the results in a new
+temporary directory.
+
+The script also tests `stalls-broad`, which omits the stall checks.
+
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Both versions of minimize.rs | `1fc66f31810c51936a649c1a13fe37b7c4c403713c8b06b3e0754cc698b923cf` |
 | Previous minimize/block.rs | `f6777e49f641f94b7ef112f2c2a6ed430070924e244f9538bae7b8673230df7d` |
 | Current minimize/block.rs | `262530daea8f0e9d81e2d0e07031ec21e115c63a5f0caf6595ea4c0578b9e23d` |
-
-To regenerate all trials, run `bash stalls/reproduce.sh` from the same
-directory and environment. The [script](reproduce.sh) freezes the optimizer
-sources in a temporary directory, runs the comparisons, builds a separate
-copy for the experiment without the stall checks and audits the results.

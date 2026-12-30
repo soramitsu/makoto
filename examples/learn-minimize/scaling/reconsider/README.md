@@ -25,7 +25,7 @@ full budget. The first-hit column includes hits from longer runs.
 
 ## What held the search back
 
-The [optimizer](../../../../crates/makoto-learn/src/minimize/block.rs)
+The [optimizer](../../../../selfhost/learn/later.mkt)
 chooses when to probe many coordinates together. It estimates the
 scale P from the largest absolute difference on calls 4–11 from
 the best cost of the first three calls. A record is a new low. The
@@ -236,38 +236,25 @@ work=$(mktemp -d)
 gzip -dc reconsider/paths.csv.gz | cmp - "$work/paths.csv"
 ```
 
-### Archive checks and legacy experiments
+### Archive checks and live experiments
 
-Run from `examples/learn-minimize/scaling`. The [audit](../study.sh)
-checks the archived measurements with Kamotsu, gzip and shell utilities.
+Run from `examples/learn-minimize/scaling` with the
+[study tools](../studies/README.md) and a
+[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+The first command checks the archive. Live replay uses the
+[pinned packages](../requirements.txt) and the named Makoto policies
+`crossing` and `reconsider`.
 
 ```sh
 ./study.sh reconsider
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
+unset PYTHONPATH
 python -m pip install -r requirements.txt
 ./test_scaling.sh --live
-unset PYTHONPATH
-src="$work/tree/crates/makoto-learn/src"
-runner="$work/tree/examples/learn-minimize/scaling"
-old="$work/previous"
-mkdir -p "$src/minimize" "$runner"
-cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
-cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
-patch -d "$src" -F0 -p1 < ridge6/previous.patch
-patch -d "$src" -F0 -p1 < bend8/previous.patch
-patch -d "$src" -F0 -p1 < trough7/previous.patch
-patch -d "$src" -F0 -p1 < horizon5/previous.patch
-patch -d "$src" -F0 -p1 < range14/previous.patch
-cp -R "$src" "$old"
-patch -d "$old" -F0 -p1 < reconsider/previous.patch
-cp *.rs "$runner/"
-./stage-results.sh "$runner"
-cp -R reconsider crossing "$runner/"
-"$runner/study.sh" reconsider --replay "$old"
-"$runner/overhead.sh" --previous crossing --check-inputs
+./study.sh reconsider --replay crossing
+./overhead.sh --previous crossing --check-inputs
 ```
 
 The live replay rebuilds both versions, reconstructs the decision
@@ -289,15 +276,19 @@ when checking the history. Path comparison does not measure wall time.
 
 Run `bash reconsider/reproduce.sh` from the same directory with the
 environment active to generate all 46 data files in temporary storage.
-The [script](reproduce.sh) captures previous costs live. During development
-we cached the previous costs to reuse them across builds. The original
+The [script](reproduce.sh) selects `crossing` and `reconsider`,
+including the separate `reconsider-broad` pilot. It captures previous
+costs live. During development we cached the previous costs to reuse them across builds. The original
 timings used the same executable for repeated runs of each layout.
 The script now rebuilds the Makoto benchmark per file, including the
 `reconsider-flat` control. The archived measurements used
 Python 3.12.16 and rustc 1.95.0 on an Apple M2 Ultra. Jobs overlapped on
 a heavily loaded shared host. The script schedules the studies sequentially.
 
-| Optimizer source | SHA-256 |
+The [reverse patch](previous.patch) and hashes below identify the
+original Rust sources. Makoto reruns produce new timings.
+
+| Archived Rust source | SHA-256 |
 | --- | --- |
 | Both minimize.rs | `07acc3d79d0bff0ac986936365cbe21da754db9e6facb7867ea34709b4f87a11` |
 | Previous minimize/block.rs | `f3de981a614d6b3063a9e34550605fc207525c89303c8b590c5b004758541f2e` |
