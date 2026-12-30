@@ -10,7 +10,8 @@ if [ "$#" -lt 1 ]; then
 fi
 z3=$1
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+finished=
+trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 bin=${2:-$tmp/solver_cases}
 if [ "$#" = 1 ]; then
@@ -43,3 +44,4 @@ refuse "$z3" "$tmp/free.json"
 printf '%s\n' '[[["a",8,1],["b",9,1]],["(bvadd a b)"]]' >"$tmp/widths.json"
 refuse "$z3" "$tmp/widths.json"
 echo 'solver terms: ok'
+finished=yes
