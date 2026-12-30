@@ -1,4 +1,5 @@
-// Head bytes a peer chooses: a line, a token and a length up to the head limit.
+// Head bytes a peer chooses: a line, a token and a length up to the head limit. Then
+// allow-lists on both sides of the limit `h1_cors::MAX_LIST`.
 const SIZE: usize = 131000;
 
 fn filled(n: usize, b: u8) -> Vec<u8> uses alloc {
@@ -78,4 +79,36 @@ fn main() uses io, alloc {
     show(h1_fields::bearer_token(&token, 0, SIZE));
     token[SIZE - 1] = 32;
     show(h1_fields::bearer_token(&token, 0, SIZE));
+    lists(1000, b"origin:http://abaccess-control-request-method:GETOPTIONS");
+    lists(1100, b"origin:http://abaccess-control-request-method:GETOPTIONS");
+}
+
+/// A list of allowed origins, then of allowed methods, with the asked-for one first.
+fn lists(n: usize, request: &[u8]) uses io, alloc {
+    let mut list: Vec<u8> = filled(n, 97);
+    if list.len() != n || n < 9 {
+        return;
+    }
+    let mut k: usize = 9;
+    while k < n
+        decreases n - k
+    {
+        list[k] = 44;
+        k += 24;
+    }
+    let origin: [u8; 9] = [104, 116, 116, 112, 58, 47, 47, 97, 98];
+    for i in 0..9 {
+        list[i] = origin[i];
+    }
+    print_bool(h1_cors::cors_origin_allowed(&list, false, &origin, 0, 9));
+    print_bool(h1_cors::cors_origin_allowed(&list, false, &origin, 0, 8));
+    print_str(" ");
+    let fields: [usize; 8] = [0, 6, 7, 16, 16, 45, 46, 49];
+    show(h1_cors::cors_actual(&request, &fields, 2, &list, false));
+    show(h1_cors::cors_preflight(&request, &fields, 2, 49, 56, &list, false, b"GET", true, b""));
+    let method: [u8; 4] = [71, 69, 84, 44];
+    for i in 0..4 {
+        list[i] = method[i];
+    }
+    show(h1_cors::cors_preflight(&request, &fields, 2, 49, 56, b"", true, &list, true, b""));
 }

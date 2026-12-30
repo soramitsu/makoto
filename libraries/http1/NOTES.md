@@ -218,6 +218,12 @@ registry):
   Origin is echoed; Expose-Headers, Allow-Credentials and Vary are always written.
 - Origins match byte for byte (actix compares `HeaderValue`s); the allow-list is
   comma-separated and trimmed, as `CORS_ALLOW_ORIGINS` is parsed by `build_cors`.
+- The lists of allowed origins and methods hold at most `MAX_LIST` (1,000) bytes each; a
+  longer list allows nothing (actix has no limit). `in_list` recurses once a byte of the
+  list, regular builds evaluate it for every allowed origin or method, and a model may
+  recurse 1,023 deep, so before the limit such a request ended the process. The caller
+  gets no other sign that a list is too long: compare its length with
+  `h1_cors::MAX_LIST` where it is set.
 - Proved (review F4): `cors_origin_allowed` without `any_origin` returns true only when
   `in_list(origins, data, s, e)`; `CORS_PREFLIGHT_OK` without `any_origin` implies
   `first_origin_listed` (the first Origin field's value is on the list); a non-negative

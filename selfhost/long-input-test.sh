@@ -66,7 +66,7 @@ true
 8
 OUT
 
-check http1 http1/h1_bytes http1/h1_head http1/h1_fields http1/h1_framing <<'OUT'
+check http1 http1/h1_bytes http1/h1_head http1/h1_fields http1/h1_framing http1/h1_writer http1/h1_cors <<'OUT'
 0
 -2
 130998
@@ -83,6 +83,12 @@ check http1 http1/h1_bytes http1/h1_head http1/h1_fields http1/h1_framing <<'OUT
 -20
 7
 -1
+truefalse 0
+1
+1
+falsefalse -1
+-61
+-63
 OUT
 
 check protobuf prost/prost prost/prost_utf8 prost/prost_encode tonic/tn_status <<'OUT'
