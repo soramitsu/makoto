@@ -6196,6 +6196,18 @@ the task limit. This is a direct, single handle match and join
 with ordinary code before and after it. Echo takes a separate
 path through a result wrapper and detaches its worker.
 
+[The Echo launch](HostTypedDetachBytes.lean) uses the decoded
+parent and registered mutex and counter after two successful
+allocations. [The replay](HostTypedDetachRun.lean) follows the
+two clones, worker argument moves and spawn. It reaches the same
+live cut at tick 64 on both scheduler cursors. At the original
+bound the next step faults. Starting again from the live cut with
+two more ticks, the parent either detaches worker 2 and returns
+to the loop or reaches the socket close with no worker. The
+[permissions](HostTypedDetachOwnership.lean) allow both shared
+cells to be used and neither to be destroyed. This covers the first
+checked reply and the parent running through these instructions.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

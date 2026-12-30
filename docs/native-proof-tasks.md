@@ -39045,6 +39045,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   and 24 invalid cuts or slots. [HostTypedDeclinedProbe.lean](../formal/lean/audit/S1/HostTypedDeclinedProbe.lean)
   checked 32 refusals including eight at task capacity. These
   fixtures extend Codec. The Windows Echo service uses detach.
+* Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedDetachProbe.lean" /tmp/windows-pair/inputs`.
+  [The Windows Echo replay](../formal/lean/audit/S1/HostTypedDetachProbe.lean)
+  checked grant and refusal on both cursors at ticks 57, 61, 62,
+  64 and 66. It distinguished eight short budgets and six wrong
+  task targets and rejected changes to rights, clone, detach and
+  the encoded program. It uses the checked setup with two cells
+  allocated, resuming the live cut before the budget fault.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -39084,8 +39091,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 30,422 declarations and 5,843 named conclusions
-in 2,094 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 30,598 declarations and 5,862 named conclusions
+in 2,102 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
