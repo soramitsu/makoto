@@ -15,7 +15,8 @@ cleanup() {
     if [ -n "$solver" ]; then kill "$solver" 2>/dev/null || true; fi
     rm -rf "$dir"
 }
-trap cleanup EXIT
+finished=
+trap 'status=$?; cleanup; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 mkfifo "$dir/ask" "$dir/answer"
 "$z3" -in <"$dir/ask" >"$dir/answer" &
@@ -24,4 +25,5 @@ code=0
 stdbuf -o0 "$@" >"$dir/ask" <"$dir/answer" || code=$?
 wait "$solver" || true
 solver=''
+finished=yes
 exit "$code"

@@ -4,7 +4,8 @@
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+finished=
+trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 bin=${1:-$tmp/operand_rows}
 if [ "$#" = 0 ]; then
@@ -20,3 +21,4 @@ code=0
 test "$code" = 2
 test ! -s "$tmp/rows"
 echo 'instruction operands: ok'
+finished=yes
