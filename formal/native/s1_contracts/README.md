@@ -144,6 +144,56 @@ entry. [The entry theorem](../../lean/audit/S1/HostTypedReleaseMain.lean)
 uses the entry selected by Core. For both targets the reader compares
 the prelude to `formal/lean/Makoto/Prelude.lean` and checks the rendered
 definitions and goal statements against their release labels.
+
+[The paired rule](../../lean/audit/S1/HostTypedProgramRelease.lean)
+checks the [source rule](../../lean/audit/S1/HostTypedProgram.lean)
+on those bytes. It checks frame preservation, variable scope and
+the interpretation of the claims, including the 13 Ledger questions
+with logical sequences. Run the transfer and scope tests in the
+staged directory with the checked modules on `LEAN_PATH`.
+[The execution check](../../lean/audit/S1/HostTypedMeaningProgram.lean)
+uses the same definitions for calls in executable contracts. The
+[shared-state proof](../../lean/audit/S1/HostTypedSharedMain.lean)
+keeps the two worker handles connected to the published cells.
+[The strict check](../../lean/audit/S1/HostTypedStrict.lean) also
+requires the actual field comparisons in the five Echo clauses.
+[The index check](../../lean/audit/S1/HostTypedIndexed.lean)
+uses call arguments and the returned store. It checks the bounded
+reads in each executable clause and preserves the lengths of the
+exclusive slices. The [definition check](../../lean/audit/S1/HostTypedReadProgram.lean)
+also checks guards on the active paths, including nonzero divisors,
+and bounds on updates and subranges. [The separate reader](../../lean/audit/S1/HostTypedSingleSource.lean)
+checks one archive at a time. Its probe takes the staging directory
+itself. Run these tests on the same inputs.
+
+```sh
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedMeaningPacketProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedCarrierScopeProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedMeaningExecutionProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedStatsProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedStreamProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedSpansProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedHeightProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedSpecProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedIndexProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedDemandProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedDemandClosureProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedDemandRootProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedSingleProbe.lean" .
+```
 For file, order, definition and entry controls, run the following in the staged
 directory with the same Lean environment.
 

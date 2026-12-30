@@ -418,6 +418,50 @@ Gate and Echo allow continued service. Echo uses the reference
 scheduler. This does not establish safe execution for every host
 implementation or every Core program.
 
+[The joint check](../formal/lean/audit/S1/HostTypedProgramRelease.lean)
+recovers the same source obligations on both targets. It also checks
+Echo's parent and worker frames and the variables and quantifier
+domains of 847 published and five internal claims. Thirteen Ledger
+claims use sequence variables. Their separate proof uses actual
+lists, including the empty list. It avoids the empty type domain
+in the original binder interpretation.
+
+[The execution proof](../formal/lean/audit/S1/HostTypedStrict.lean)
+uses the same interpretation for the callable bodies as for the
+generated claims. Five Echo clauses use conversions.
+[The field check](../formal/lean/audit/S1/HostTypedStatsTable.lean)
+reads both actual statistics in the constructor, callback and
+recorder. Every live worker has access to the published mutex and
+atomic counter while the task pool is running.
+
+[The scheduler](../formal/lean/audit/S1/HostTypedStreamLimit.lean)
+receives an arbitrary stream of answers. At fixed depth either each
+finite step clock runs out or the scheduler has a final state with
+an exact minimum step budget. This includes rejection, faults and
+deadlock. [The two budget limits](../formal/lean/audit/S1/HostTypedHeightTransfer.lean)
+apply simultaneously on both scheduler cursors, without a fairness
+assumption. A refused spawn disposes of its captured clone and keeps
+the parent's two cells. The exit check accounts for the two drops
+before the successful return.
+
+[The paired audit](../formal/lean/audit/S1/HostTypedIndexed.lean)
+also checks contract types and guarded sequence reads on all 74
+executable bodies. It checks the positions of two reads in entry
+conditions and 61 in return conditions. This counts reads directly
+in the clauses. [The definition check](../formal/lean/audit/S1/HostTypedReadProgram.lean)
+covers all 16 specification definitions and 18 calls in those
+clauses. The ordered input check works even for an admissible
+argument list that fails a precondition. Each ordinary clause of
+a successful call with valid inputs evaluates uniquely to true.
+
+[The recursive check](../formal/lean/audit/S1/HostTypedSingleRecursive.lean)
+uses all 33 declared argument types. It tracks four calls into
+three recursive bodies, preserving the carriers and proving descent
+at each active edge. The paired reader also establishes
+[independent source replay](../formal/lean/audit/S1/HostTypedSinglePair.lean)
+for each architecture. The two archives are still compared for
+release qualification.
+
 [The Echo launch](../formal/lean/audit/S1/HostTypedDetachWindows.lean)
 covers the two initial allocations and the first checked reply.
 At sufficient depth, a single budget of 66 steps lets the parent

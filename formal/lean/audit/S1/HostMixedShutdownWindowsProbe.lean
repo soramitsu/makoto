@@ -1,5 +1,5 @@
 import HostFuelWindows
-import HostTypedRelease
+import HostTypedSingleRecursive
 
 open Makoto.S1 Raw Full Goal HostLive StaticFlow CellStep Constructor
 open Constructor.Entry.Dispatch.Rules.Levels Coverage
@@ -26,7 +26,10 @@ private def checkPair (prelude : List UInt8) (coreRoot x64Root armRoot name : St
   let bs := (← IO.FS.readBinFile (System.FilePath.mk coreRoot / (name ++ ".json"))).data.toList
   let (xf,xs) ← receipt x64Root name
   let (yf,ys) ← receipt armRoot name
-  let some (p,t,ids,x,y,fid) := Balance.WindowsPair.release bs xf xs yf ys prelude 2 108 19 64 | bad name
+  let some (p,t,ids,x,y,fid,mode) := Balance.WindowsPair.checkedRelease bs xf xs yf ys prelude 2 108 19 64 | bad name
+  unless Balance.WindowsPair.Evaluations.calls p mode ids do bad "executable contracts"
+  unless (WindowsMeaning.Specifications.Demands.Typed.Roots.check bs ids).isSome do
+    bad "recursive arguments"
   let total := (Discharged.published t).length
   unless p.entry == some fid && p.package == name && x.header.package == name && y.header.package == name &&
       total == xs.length && total == ys.length &&
