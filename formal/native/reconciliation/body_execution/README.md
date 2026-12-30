@@ -18,7 +18,7 @@ sh run.sh EXECUTABLE MODE JOBS [ROUTINES]
 | `expressions` | terms in prefix form | the same trees as in `states` |
 | `projections` | `[[TAG,[SAIL,C],[ARGUMENTS,...],COORDINATED],...]` | for each request the Lean program, its paths and its calls, or the refusal |
 | `partitions` | `[HELPERS,[[EDIT,[TRANSFER,...]],...]]` | for each transfer its inner calls, `null` for an alignment abort, or the refusal |
-| `profiles` | `[HELPERS,[EDIT,...]]` | an empty text for each accepted alignment profile, or the refusal |
+| `profiles` | `[HELPERS,[EDIT,...],CONTROLS]` | an empty text for each accepted alignment profile, or the refusal |
 | `definitions` | `[[NAME,[SAIL,C]],...]` | the parsed helpers for [memory_helpers](../memory_helpers/README.md) |
 
 A tag counts from one in ROUTINES, by default
@@ -32,7 +32,10 @@ its choices. The last four modes serve the [memory audit](../memory-calls.md) an
 compact JSON. HELPERS has a member `NAME:[SAIL,C]` for each routine that a
 transfer reaches. EDIT is `null` or `[NAME,C,TEXT]`, the new text of one
 side. A TRANSFER has the side, the direction, the size, SIMD, joint pair,
-the residue, LSE2, DEVPAGE2, LRCPC3 and enforced alignment. A coordinated
+the residue, LSE2, DEVPAGE2, LRCPC3 and enforced alignment. CONTROLS is the
+member `initial` in the report of [sail_packets](../sail_packets/README.md)
+`controls`. The profile holds only at EL0 of AArch64 outside streaming mode with
+the fixed HCR_EL2, SCR_EL3 and SCTLR_EL1 of the retail run. A coordinated
 request must pass the ordinary comparison before its projection starts.
 
 [run.sh](run.sh) connects the program to one Z3 process through two named
@@ -66,7 +69,9 @@ From the checkout, with jq, Z3 5.5.0 and a Kamotsu built from it, run
 sh formal/native/reconciliation/body_execution/test.sh
 ```
 
-The test takes an optional executable path. The bodies in
+The test takes the paths of this executable and of `sail_packets` as
+optional arguments. It reads the controls that `sail_packets` writes and
+refuses each changed one. The bodies in
 [jobs.json](fixtures/jobs.json), [traces.json](fixtures/traces.json) and
 [memory.json](fixtures/memory.json) are synthetic. The other fixtures are the answers of the Python evaluators, with
 sorts and operators renumbered.

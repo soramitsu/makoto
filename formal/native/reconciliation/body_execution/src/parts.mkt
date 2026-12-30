@@ -162,14 +162,35 @@ fn expected(enforce: bool) -> Option<Vec<u8>> uses alloc {
     copy(b" AlignmentEnforced TranslationRegime ELIsInHost ELUsingAArch32 _get_SCTLR_EL1_Type_A acctype rcw ls64 exclusive atomicop acqsc acqpc relsc")
 }
 
-// SCTLR_EL1 of the retail boot packet, whose alignment bit 1 is clear.
-const CONTROL: usize = 819988485;
+// The controls of the retail run that decide the alignment behavior, by
+// name and value. SCTLR_EL1 is the last one.
+fn control(doc: &[u8], pos: usize, key: &[u8]) -> Option<u64> uses alloc {
+    let at = std::json::field(&doc,pos,&key);
+    if at >= doc.len() { return None; }
+    std::json_value::unsigned(&doc,at)
+}
+
+pub fn retail(t: &mut Terms, doc: &[u8], pos: usize) -> Option<usize> {
+    let names = std::byte_fields::split_words(b"EL nRW SM HCR_EL2 SCR_EL3 SCTLR_EL1")?;
+    let values = [0u64,0,0,2147483648,1281,818939909];
+    if names.len() != 6 { return None; }
+    let mut word = 0usize;
+    for i in 0usize..6 {
+        if i >= names.len() { return None; }
+        let found = control(&doc,pos,&names[i]);
+        demand(&mut t,found == Some(values[i]),b"unexpected retail alignment profile")?;
+        word = values[i] as usize;
+    }
+    demand(&mut t,word != 0 && word < 4294967296 && (word/2)%2 == 0,b"unexpected retail alignment profile")?;
+    Some(word)
+}
 
 // One ordinary descriptor and its alignment predicate.
 fn ordinary(t: &mut Terms, z: &mut Solver, lib: &Code, simd: bool, store: bool, hint: bool, tag: bool,
-            enforce: bool, op: usize) -> Option<()> uses alloc,io
+            enforce: bool, op: usize, control: usize) -> Option<()> uses alloc,io
 {
-    let word = literal(&mut t,(CONTROL+if enforce { 2 } else { 0 }) as BigInt,64)?;
+    if control >= 4294967296 { return None; }
+    let word = literal(&mut t,(control+if enforce { 2 } else { 0 }) as BigInt,64)?;
     let mut x = profile(&mut t,word)?;
     let mut args: Vec<usize> = vec_new();
     let a = whole(&mut t,op as BigInt)?;
@@ -218,8 +239,9 @@ pub fn accessor(t: &mut Terms, z: &mut Solver, lib: &Code) -> Option<()> {
     agree(&mut t,&mut z,got,want,b"SCTLR_EL1.A")
 }
 
-pub fn constructor(t: &mut Terms, z: &mut Solver, lib: &Code, i: usize, load: usize, store: usize) -> Option<()> {
-    if i >= 32 || lib.helpers.len() == 0 { return None; }
+pub fn constructor(t: &mut Terms, z: &mut Solver, lib: &Code, i: usize, load: usize, store: usize,
+                   control: usize) -> Option<()> {
+    if i >= 32 || lib.helpers.len() == 0 || (control/2)%2 != 0 { return None; }
     let op = if bit(i,8) { store } else { load };
-    ordinary(&mut t,&mut z,&lib,bit(i,16),bit(i,8),bit(i,4),bit(i,2),bit(i,1),op)
+    ordinary(&mut t,&mut z,&lib,bit(i,16),bit(i,8),bit(i,4),bit(i,2),bit(i,1),op,control)
 }

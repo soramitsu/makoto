@@ -1,7 +1,8 @@
 #!/bin/sh
 # Execute synthetic bodies and compare every path, tree and refusal with the
 # answers of the retired Python evaluator. Needs jq and Z3 5.5.0, which
-# also gave those answers.
+# also gave those answers. The controls of the retail run come from
+# sail_packets, the second argument or a build of its own.
 set -eu
 # bash clears set -e in command substitutions unless it runs in POSIX mode.
 [ -z "${BASH_VERSION:-}" ] || set -o posix
@@ -19,6 +20,14 @@ if [ "$#" = 0 ]; then
     bin=$tmp/target/debug/body_execution
 else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
+fi
+if [ "$#" -lt 2 ]; then
+    mkdir "$tmp/packets"
+    cp -R "$here/../sail_packets/src" "$here/../sail_packets/Kamotsu.toml" "$tmp/packets/"
+    "${KAMOTSU:-kamotsu}" --package "$tmp/packets" build >&2
+    packets=$tmp/packets/target/debug/sail_packets
+else
+    packets=$(CDPATH='' cd -- "$(dirname "$2")" && pwd)/$(basename "$2")
 fi
 fixtures=$here/fixtures
 cd "$tmp"
@@ -71,9 +80,20 @@ projected=$count
 jq -c '[.sources, .partitions]' "$memory" >request
 compare partitions '.[][]'
 transfers=$count
-jq -c '[.sources, .profiles]' "$memory" >request
+"$packets" profile 20069980 >packet
+"$packets" controls packet >report
+jq -ce '.initial' report >initial
+jq -c --slurpfile initial initial '[.sources, .profiles, $initial[0]]' "$memory" >request
 compare profiles '.[]'
 profiles=$count
+# The profile holds for the controls that the packet program writes.
+for change in '.EL = 1' '.nRW = 1' '.SM = 1' '.HCR_EL2 = 0' '.HCR_EL2 += 1' '.SCR_EL3 = 1280' \
+    '.SCTLR_EL1 += 2' '.SCTLR_EL1 -= 1' '.SCTLR_EL1 = 0' \
+    'del(.EL)' 'del(.nRW)' 'del(.SM)' 'del(.HCR_EL2)' 'del(.SCR_EL3)' 'del(.SCTLR_EL1)' '.EL = "0"'; do
+    jq -c --slurpfile initial initial "[.sources, [null], (\$initial[0] | $change)]" "$memory" >request
+    run profiles request >out
+    test "$(jq -c . out)" = '["unexpected retail alignment profile"]'
+done
 jq -c '.sources as $s | [.definitions[] | [., $s[.]]]' "$memory" >request
 compare definitions '.[]'
 
@@ -110,7 +130,9 @@ run projections bad >out
 jq -e '.[0] | unique == ["wrong execution routine"]' out >/dev/null
 jq -c '[(.sources | del(.Mem_set)), .partitions]' "$memory" >bad
 refuse partitions bad
-jq -c '[(.sources | del(.NewAccDesc)), .profiles]' "$memory" >bad
+jq -c --slurpfile initial initial '[(.sources | del(.NewAccDesc)), .profiles, $initial[0]]' "$memory" >bad
+refuse profiles bad
+jq -c '[.sources, .profiles]' "$memory" >bad
 refuse profiles bad
 for text in '[' '{}' '[[2,[3],["",""],true]]' '[[0,[3],["",""],true,[]]]' '[[36,[3],["",""],true,[]]]'; do
     printf '%s' "$text" >bad

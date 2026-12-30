@@ -17,6 +17,7 @@ use helpers::helper;
 use parts::accessor;
 use parts::constructor;
 use parts::controls;
+use parts::retail;
 use parts::transfer;
 use parts::transfers;
 use paths::project;
@@ -1184,24 +1185,29 @@ fn partitions(z: &mut Solver, out: &mut Writer, s: &Sources, cases: usize, doc: 
     Some(())
 }
 
-// The descriptor and alignment profile on both sides.
-fn profiled(t: &mut Terms, z: &mut Solver, s: &Sources, enums: &[Vec<u8>], ops: [usize;2]) -> Option<()>
-    uses alloc,io
+// The controls of the retail run, then the descriptor and alignment
+// profile on both sides.
+fn profiled(t: &mut Terms, z: &mut Solver, s: &Sources, enums: &[Vec<u8>], ops: [usize;2],
+            doc: &[u8], initial: usize) -> Option<()> uses alloc,io
 {
+    let word = retail(&mut t,&doc,initial)?;
     let c = helpers_of(&s,true,true,&enums)?;
     accessor(&mut t,&mut z,&c)?;
     let sail = helpers_of(&s,false,true,&enums)?;
-    for i in 0usize..32 { constructor(&mut t,&mut z,&sail,i,ops[0],ops[1])?; }
-    for i in 0usize..32 { constructor(&mut t,&mut z,&c,i,ops[0],ops[1])?; }
+    for i in 0usize..32 { constructor(&mut t,&mut z,&sail,i,ops[0],ops[1],word)?; }
+    for i in 0usize..32 { constructor(&mut t,&mut z,&c,i,ops[0],ops[1],word)?; }
     Some(())
 }
 
 // The jobs of the memory helpers. The document has the sources and rows
-// of an edit or null. For partitions every row also has its cases.
+// of an edit or null. For partitions every row also has its cases. The
+// profile needs the initial controls of the retail run as well.
 fn memory_jobs(z: &mut Solver, doc: &[u8], enums: &[Vec<u8>], profile: bool) -> Option<Vec<u8>> uses alloc,io {
     let ops = operations(&enums)?;
     let top = array_offsets(&doc,0)?;
-    if top.len() != 2 { return None; }
+    let count = if profile { 3usize } else { 2usize };
+    if top.len() != count { return None; }
+    let last = top[count-1];
     let sources = top[0];
     let rows = array_offsets(&doc,top[1])?;
     let mut out = writer();
@@ -1212,7 +1218,7 @@ fn memory_jobs(z: &mut Solver, doc: &[u8], enums: &[Vec<u8>], profile: bool) -> 
         if profile {
             let s = edited(&doc,sources,rows[i])?;
             let mut t = start(&mut z)?;
-            let ran = profiled(&mut t,&mut z,&s,&enums,ops);
+            let ran = profiled(&mut t,&mut z,&s,&enums,ops,&doc,last);
             match ran { Some(_) => { put(&mut out,b"\"\""); }, None => { declined(&t,&mut out)?; }, }
         } else {
             let row = array_offsets(&doc,rows[i])?;
