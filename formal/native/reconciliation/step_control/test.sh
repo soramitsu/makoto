@@ -96,6 +96,13 @@ jq -Rsc --slurpfile at index '. as $text | $at[0] | [keys[] as $k | $text[.[$k][
 "$bin" batch requests >reply
 value .bodies reply
 "$bin" index fixed.c >index
+for name in z__FetchInstr zstep_model; do
+    jq -Rsj --slurpfile at index --arg k "$name" '$at[0][$k] as $s | .[$s[0]:$s[1]]' fixed.c >body
+    "$bin" definition fixed.c "$name" | cmp - body
+done
+"$bin" source src/fetch.sail __FetchInstr >reply
+same .source reply
+refuse 'expected one definition __Missing' source src/fetch.sail __Missing
 i=0
 while [ "$i" -lt "$(want '.unfolded|length')" ]; do
     jq -Rsc --slurpfile all want.json --slurpfile at index --argjson i "$i" \

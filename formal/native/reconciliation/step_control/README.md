@@ -64,6 +64,9 @@ The kinds are `sail`, `c`, `live` and `unfolded`. The last one also accepts
 the calls that clear a bit vector in a build without constant folding. It
 does not check the divisor of the instruction step.
 
+`source FILE NAME` prints one Sail function and `definition FILE NAME` one
+C definition, given its generated name.
+
 ## Plans
 
 [`plan.json`](plan.json), [`variant.json`](variant.json),
