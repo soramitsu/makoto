@@ -295,9 +295,12 @@ if __name__ == "__main__":
         Path("C:/Program Files/Git/usr/bin/openssl.exe")) if p.is_file()), None) or shutil.which("openssl")
     if not openssl:
         parser.error("supply an OpenSSL 3 executable with --openssl")
+    # The native ZIP exporter invokes Kamotsu through the checker driver.
+    tool = args.kamotsu.resolve()
+    os.environ["KAMOTSU"] = str(tool)
     with tempfile.TemporaryDirectory(prefix="makoto-tls-") as tmp:
         directory = Path(tmp)
-        binary = build(args.kamotsu.resolve(), directory, args.architecture, "tls", args.export)
+        binary = build(tool, directory, args.architecture, "tls", args.export)
         certificates(Path(openssl).resolve(), directory)
         exercise(binary, directory)
         exercise_server(binary, directory)
