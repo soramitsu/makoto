@@ -354,6 +354,7 @@ def rejection_controls():
             subprocess.run([*command, "--output", out], stdout=subprocess.DEVNULL, check=True)
         relative, altered = control("archive", report.read_bytes()).split(b"\n", 1)
         retained = archive / relative.decode()
+        retained.with_name(retained.name + ".gz").unlink(missing_ok=True)
         retained.write_bytes(b"")
         refusal(lambda: replay(retained.with_name("problem.cnf"), retained),
                 "rup-empty", "empty refutation in independent replay")
@@ -500,6 +501,10 @@ def main():
         }
         manifest = Path(scratch) / "core-results.json"
         manifest.write_text(json.dumps(report, indent=2) + "\n")
+        # The rows above commit to the raw proof bytes that replay restores.
+        from core_binding import pack_proofs
+
+        pack_proofs(dest)
         dest.rename(final)
         manifest.replace(out / "core-results.json")
     print(f"Accepted {len(results)} complete ABI entries", flush=True)

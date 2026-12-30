@@ -13,7 +13,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_binding import encoded, execution_bounds, run_checker
+from core_binding import encoded, execution_bounds, pack_proofs, run_checker
 from core_verify import RELEASE_ENCODER, SELECTED
 from core_binding import crc16 as check_crc16, crc64_replay as check_crc64
 from macho import Image, PIN, linkage, proof_inventory, require, words
@@ -399,8 +399,7 @@ def index_witnesses(archive, destination):
     """Index advisory LRAT witnesses by the exact DIMACS bytes emitted by Lean."""
     destination.mkdir(parents=True,exist_ok=True)
     for cnf in sorted(archive.rglob('problem.cnf')):
-        proof = cnf.parent/'refutation.lrat'
-        if not proof.is_file():
+        if not any((cnf.parent/name).is_file() for name in ('refutation.lrat','refutation.lrat.gz')):
             continue
         with cnf.open('rb') as source:
             key = hashlib.file_digest(source, 'sha256').hexdigest()
@@ -553,6 +552,7 @@ if __name__ == '__main__':
             archive = proof_directory(args.replay,json.loads(args.replay.read_bytes()))
         with witnesses_from(archive):
             report = run(args.image,args.core,args.definitions,stage,args.replay)
+        pack_proofs(stage)
         archive = Path(tempfile.mkdtemp(dir=out,prefix='proofs-'))
         stage.replace(archive)
         write_json(out/'normal-effects.json',dict(report,proof_directory=archive.name))

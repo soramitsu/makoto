@@ -166,6 +166,7 @@ cmp "$tmp/portable.json" "$tmp/portable.after"
 "$check" report "$tmp" "$archive" "$coverage" > "$stage/release.json"
 count=$(jq -er '.normal_return_entries | length' "$stage/release.json")
 cp "$stage/release.json" "$tmp/success"
+sh "$native/proof_store.sh" pack "$stage"
 mv "$stage" "$out/$archive"
 mv "$tmp/success" "$out/release.json"
 echo "Accepted release normal-return proofs for $count Core entries"

@@ -110,6 +110,12 @@ def replay(cnf, proof):
         raise ValueError(checked.stderr.strip() or "native RUP checker failed")
 
 
+def pack_proofs(directory):
+    """Compress the refutations of a finished run. A replay restores the exact bytes."""
+    script = Path(__file__).resolve().with_name("proof_store.sh")
+    subprocess.run(["sh", script, "pack", directory], check=True)
+
+
 def checker_path(package, *, binary=None):
     """Reuse the same checked executable for in-memory and file-based jobs."""
     with _build:

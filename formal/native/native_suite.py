@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from core_binding import encoded, run_checker
+from core_binding import encoded, pack_proofs, run_checker
 from macho import Image, require
 from norito import HERE, ROOT, PACKAGE, command, digest, sha, summarize, write_json
 
@@ -625,6 +625,7 @@ def check_all(args, work, out, imagefile, image, core, source, pool):
                     sha((evidence / "string.log").read_bytes()) == bench["timings"]["log_sha256"],
                     "timings changed during qualification",
                 )
+        pack_proofs(evidence)
         report["proof_directory"] = evidence.name
         write_json(evidence / "coverage.json", report)
         write_json(out / "coverage.json", report)
