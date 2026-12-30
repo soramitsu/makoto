@@ -1,0 +1,159 @@
+use access_state::State;
+use access_state::Prover;
+use access_state::nowhere;
+use access_state::somewhere;
+use access_state::waiting;
+use access_state::refused;
+use instruction_effects::Effect;
+use instruction_effects::nothing;
+
+/// The symbolic entry values and what one analysis has seen.
+pub struct Walk {
+    pub p: Prover,
+    pub stack: usize,
+    pub row: usize,
+    /// The row count that the caller passes with each column.
+    pub lengths: Vec<usize>,
+    pub columns: Vec<usize>,
+    /// Entry values by register key plus one, or 0.
+    pub saved: Vec<usize>,
+    pub valid: usize,
+    pub visited: Vec<usize>,
+    /// Sorted rows of four numbers: instruction, region, offset and size.
+    pub accesses: Vec<usize>,
+    ends: Vec<usize>,
+}
+
+pub spec fn unused() -> Walk {
+    Walk { p:waiting(), stack:0, row:0, lengths:[], columns:[], saved:[], valid:0, visited:[], accesses:[], ends:[] }
+}
+pub spec fn placed() -> Walk {
+    Walk { p:waiting(), stack:0, row:1, lengths:[], columns:[], saved:[], valid:0, visited:[], accesses:[], ends:[] }
+}
+pub spec fn stopped() -> Walk {
+    Walk { p:refused(), stack:0, row:0, lengths:[], columns:[], saved:[], valid:0, visited:[], accesses:[], ends:[] }
+}
+
+/// The loop heads of the batch.
+pub fn head(i: usize) -> usize
+    ensures result == (if i == 0 { 84 } else if i == 1 { 761 } else { 805 });
+example head(0) admits 84;
+example head(0) forbids 85;
+
+/// The element size of a column.
+pub fn stride(column: usize) -> usize
+    ensures result == (if column == 0 || column == 7 { 1 } else { 8 });
+example stride(1) admits 8;
+example stride(1) forbids 1;
+
+/// An analysis without entry values.
+pub fn walk() -> Walk uses alloc
+    ensures result.row == 0 && result.stack == 0;
+example walk() admits unused();
+example walk() forbids placed();
+
+/// Declare the entry values. Every value is a free constant.
+pub fn declare(w: &mut Walk) -> Option<()> uses alloc
+    ensures match result { Some(_) => w.lengths.len() == 8 && w.columns.len() == 8 && w.saved.len() == 66, None => true, };
+example declare(unused() => unused()) admits None;
+example declare(unused() => unused()) forbids Some(());
+
+#[derive(Copy)]
+pub struct Place { pub known: bool, pub at: i64 }
+
+/// The signed difference of two addresses, if it is constant.
+pub fn offset(w: &mut Walk, a: usize, base: usize) -> Option<Place> uses alloc,io
+    ensures match result { Some(g) => g.known || g.at == 0, None => true, };
+example offset(unused() => unused(),0,0) admits None;
+example offset(unused() => unused(),0,0) forbids Some(Place { known:false, at:1 });
+
+/// The state at the entry of the batch.
+pub fn entry(w: &mut Walk) -> Option<State> uses alloc
+    ensures match result { Some(s) => s.written == 0, None => true, };
+example entry(unused() => unused()) admits None;
+example entry(unused() => unused()) forbids Some(somewhere());
+
+/// The induction hypothesis at a loop head.
+pub fn cut(w: &mut Walk, pc: usize) -> Option<State> uses alloc
+    ensures match result { Some(s) => s.written == 0, None => true, };
+example cut(unused() => unused(),84) admits None;
+example cut(unused() => unused(),84) forbids Some(somewhere());
+
+/// Terms of an instruction and their values before it.
+pub struct Bindings { pub from: Vec<usize>, pub to: Vec<usize> }
+pub spec fn unbound() -> Bindings { Bindings { from:[], to:[] } }
+
+/// Look up every register that an instruction reads. The refusal starts
+/// with what, adds the instruction after a final space and can list the
+/// unreadable registers.
+pub fn bind(w: &mut Walk, s: &State, e: &Effect, what: &[u8], listed: bool) -> Option<Bindings> uses alloc
+    ensures match result { Some(b) => b.from.len() == b.to.len(), None => true, };
+example bind(unused() => unused(),nowhere(),nothing(),b"",false) admits Some(unbound());
+example bind(unused() => unused(),nowhere(),nothing(),b"",false) forbids Some(Bindings { from:[0], to:[] });
+
+/// Add the value of a payload.
+pub fn known(b: &mut Bindings, a: usize, value: usize) -> Option<()> uses alloc
+    ensures match result { Some(_) => b.from.len() > 0 && b.to.len() > 0, None => true, };
+example known(unbound() => unbound(),0,0) admits None;
+example known(unbound() => unbound(),0,0) forbids Some(());
+
+/// Insert the values and simplify.
+pub fn evaluate(w: &mut Walk, b: &Bindings, a: usize) -> Option<usize> uses alloc,io
+    ensures match result { Some(_) => b.from.len() == 0 || b.from.len() == b.to.len(), None => true, };
+example evaluate(unused() => unused(),unbound(),0) admits None;
+example evaluate(unused() => unused(),Bindings { from:[0], to:[] },0) forbids Some(0);
+
+/// The entry value of a callee-saved register.
+pub fn original(w: &Walk, key: usize) -> Option<usize>
+    ensures match result { Some(_) => key < w.saved.len(), None => true, };
+example original(unused(),0) admits None;
+example original(unused(),0) forbids Some(0);
+
+/// Row i of a list with four numbers for each row.
+pub fn row(list: &[usize], i: usize) -> [usize;4]
+    ensures result.len() == 4 && (i < list.len()/4 || result[0] == 0);
+example row([],0) admits [0,0,0,0];
+example row([],0) forbids [1,0,0,0];
+
+/// Insert an access in order unless it is known.
+pub fn record(w: &mut Walk, next: [usize;4]) -> Option<()> uses alloc
+    ensures match result { Some(_) => w.accesses.len() > 0, None => true, };
+example record(unused() => unused(),[0,0,0,0]) admits None;
+example record(unused() => unused(),[0,0,0,0]) forbids Some(());
+
+/// Execute one instruction of the batch.
+pub fn step(w: &mut Walk, s: &mut State, e: &Effect) -> Option<Bindings> uses alloc,io
+    ensures match result { Some(b) => b.from.len() == b.to.len(), None => true, };
+example step(unused() => unused(),nowhere() => nowhere(),nothing()) admits None;
+example step(unused() => unused(),nowhere() => nowhere(),nothing()) forbids Some(Bindings { from:[0], to:[] });
+
+/// Require the hypothesis of a loop head on an edge from root.
+pub fn edge(w: &mut Walk, s: &State, root: usize, pc: usize) -> Option<()> uses alloc,io
+    ensures match result { Some(_) => w.ends.len() > 0, None => true, };
+example edge(unused() => unused(),nowhere(),0,84) admits None;
+example edge(unused() => unused(),nowhere(),0,84) forbids Some(());
+
+/// Require the interface of the batch at a return.
+pub fn finished(w: &mut Walk, s: &State, root: usize, target: usize) -> Option<()> uses alloc,io
+    ensures match result { Some(_) => w.ends.len() > 0, None => true, };
+example finished(unused() => unused(),nowhere(),0,0) admits None;
+example finished(unused() => unused(),nowhere(),0,0) forbids Some(());
+
+/// The effects of little-endian word pc of a body at an address.
+pub fn instruction(w: &mut Walk, raw: &[u8], base: u64, pc: usize) -> Option<Effect> uses alloc
+    ensures match result { Some(e) => pc < raw.len() && e.problem.len() == 0, None => true, };
+example instruction(unused() => unused(),b"",0,0) admits None;
+example instruction(unused() => unused(),b"",0,0) forbids Some(nothing());
+
+/// Follow every path from the entry or a loop head to its end.
+pub fn explore(w: &mut Walk, raw: &[u8], root: usize) -> Option<()> uses alloc,io
+    ensures match result { Some(_) => w.visited.len() > 0, None => true, };
+example explore(unused() => unused(),b"",0) admits None;
+example explore(unused() => unused(),b"",0) forbids Some(());
+
+/// Explore the entry and the loop heads and append the report. All 989
+/// instructions and 60 paths must be seen.
+pub fn survey(w: &mut Walk, raw: &[u8], report: &mut Vec<u8>) -> Option<()> uses alloc,io
+    ensures match result { Some(_) => w.visited.len() >= 989, None => true, };
+example survey(unused() => unused(),b"",[] => []) admits None;
+example survey(unused() => unused(),b"",[] => []) forbids Some(());
