@@ -1,0 +1,110 @@
+mod words;
+mod templates;
+mod catalog;
+mod parts;
+mod programs;
+mod controls;
+mod witness;
+mod security;
+
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+// The parts of the Sail source and of the generated model.
+fn parts_mode(why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let source = read_argument(2,67108864)?;
+    let impdefs = read_argument(3,67108864)?;
+    let model = read_argument(4,1073741824)?;
+    let spans = read_argument(5,67108864)?;
+    let written = parts::written(&source,&impdefs,&mut why)?;
+    let emitted = parts::emitted(&model,&spans,&mut why)?;
+    joined(&written,&emitted,b"")
+}
+
+// The parts of the security decisions, with the places of the assertions.
+fn security_parts(why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let source = read_argument(2,67108864)?;
+    let impdefs = read_argument(3,67108864)?;
+    let model = read_argument(4,1073741824)?;
+    let spans = read_argument(5,67108864)?;
+    let mut written = words::table();
+    let mut emitted = words::table();
+    let mut places = words::table();
+    security::extracted(&source,&impdefs,&model,&spans,&mut written,&mut emitted,&mut places,&mut why)?;
+    let last = controls::object(&places)?;
+    joined(&written,&emitted,&last)
+}
+
+fn joined(written: &words::Table, emitted: &words::Table, places: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let first = controls::object(&written)?;
+    let second = controls::object(&emitted)?;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"{\"source\":");
+    std::byte_writer::put(&mut out,&first);
+    std::byte_writer::put(&mut out,b",\"code\":");
+    std::byte_writer::put(&mut out,&second);
+    if places.len() > 0 {
+        std::byte_writer::put(&mut out,b",\"locations\":");
+        std::byte_writer::put(&mut out,&places);
+    }
+    std::byte_writer::put(&mut out,b"}");
+    let text = std::byte_writer::finish(out)?;
+    std::json_order::sorted_ascii(&text)
+}
+
+fn run(why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"parts") { return parts_mode(&mut why); }
+    if equal(&mode,b"security-parts") { return security_parts(&mut why); }
+    if equal(&mode,b"modes") || equal(&mode,b"trial-modes") || equal(&mode,b"project") || equal(&mode,b"trials") {
+        let record = read_argument(2,67108864)?;
+        let source = controls::side(&record,false)?;
+        let code = controls::side(&record,true)?;
+        if equal(&mode,b"modes") {
+            let edits = controls::fixed()?;
+            return controls::groups(&source,&code,&edits,&mut why);
+        }
+        if equal(&mode,b"trial-modes") {
+            let edits = read_argument(3,67108864)?;
+            return controls::groups(&source,&code,&edits,&mut why);
+        }
+        let answers = read_argument(3,67108864)?;
+        let last = read_argument(4,67108864)?;
+        if equal(&mode,b"project") { return controls::project(&source,&code,&answers,&last,&mut why); }
+        return controls::trials(&source,&code,&answers,&last,&mut why);
+    }
+    if equal(&mode,b"security") || equal(&mode,b"security-trials") {
+        let record = read_argument(2,67108864)?;
+        let previous = read_argument(3,67108864)?;
+        let written = controls::side(&record,false)?;
+        let code = controls::side(&record,true)?;
+        if equal(&mode,b"security") { return security::facts(&written,&code,&previous,&mut why); }
+        let edits = read_argument(4,67108864)?;
+        return security::replies(&written,&code,&previous,&edits);
+    }
+    if equal(&mode,b"runtime") {
+        let record = read_argument(2,67108864)?;
+        return witness::runtime(&record,&mut why);
+    }
+    if equal(&mode,b"witness") {
+        let record = read_argument(2,67108864)?;
+        let context = read_argument(3,67108864)?;
+        return witness::witness(&record,&context,&mut why);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut why: Vec<u8> = vec_new();
+    let out = run(&mut why);
+    match out {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            if why.len() == 0 { eprint_bytes(b"unreadable register input"); }
+            else { eprint_bytes(&why); }
+            eprint_bytes(b"\n");
+            1
+        },
+    }
+}
