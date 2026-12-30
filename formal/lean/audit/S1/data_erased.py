@@ -596,10 +596,10 @@ def replay(tree, proof, jobs):
             "Makoto.S1.Raw.Full.Calls.Extend.rejectedEffect",
             "Makoto.S1.Raw.Full.Calls.Extend.rejectedRun",
             "Makoto.S1.Raw.Full.Calls.Extend.rejectedEntry",
-            "Makoto.S1.Raw.Full.Calls.Extend.reachLimit",
-            "Makoto.S1.Raw.Full.Calls.Extend.performLimit",
-            "Makoto.S1.Raw.Full.Calls.Extend.executeLimit",
-            "Makoto.S1.Raw.Full.Calls.Extend.enterLimit",
+            "Makoto.S1.Raw.Full.Calls.Extend.Erased.reachLimit",
+            "Makoto.S1.Raw.Full.Calls.Extend.Erased.performLimit",
+            "Makoto.S1.Raw.Full.Calls.Extend.Erased.executeLimit",
+            "Makoto.S1.Raw.Full.Calls.Extend.Erased.enterLimit",
         ],
     )
     audit = subprocess.check_output([calls, "theorems", roots, selected, targets])

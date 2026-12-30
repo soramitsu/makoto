@@ -1,4 +1,4 @@
-import HostMixedShutdownWindowsQualified
+import HostScheduleWindows
 
 open Makoto.S1 Raw Full Goal HostLive StaticFlow CellStep Constructor
 open Constructor.Entry.Dispatch.Rules.Levels Coverage
@@ -25,12 +25,17 @@ private def checkPair (coreRoot x64Root armRoot name : String) : IO Nat := do
   let bs := (← IO.FS.readBinFile (System.FilePath.mk coreRoot / (name ++ ".json"))).data.toList
   let (xf,xs) ← receipt x64Root name
   let (yf,ys) ← receipt armRoot name
-  let some (p,t,ids,x,y) := Balance.WindowsPair.qualify bs xf xs yf ys 2 108 19 | bad name
+  let some (p,t,ids,x,y,fid) := Balance.WindowsPair.scheduled bs xf xs yf ys 2 108 19 64 | bad name
   let total := (Discharged.published t).length
-  unless p.package == name && x.package == name && y.package == name &&
+  unless p.entry == some fid && p.package == name && x.package == name && y.package == name &&
       total == xs.length && total == ys.length &&
       ids == (if name == "echo" then [10] else []) do bad "changed coverage"
   if name == "echo" then
+    let some closure := p.fns[14]? | bad "worker"
+    let missing := {p with fns := p.fns.set 14 {closure with body := none}}
+    if (Balance.WindowsPair.root missing 64).isSome ||
+        (Balance.WindowsPair.root {p with entry := none} 64).isSome ||
+        (Balance.WindowsPair.root p 0).isSome then bad "task table"
     if Balance.supports bs p 18 || passes bs 19 [9] || passes bs 19 [10,10] ||
         passes bs 19 [10,9] || passes bs 19 [9,10] then bad "residual or slice"
     let some f := p.fns[30]? | bad "missing send"

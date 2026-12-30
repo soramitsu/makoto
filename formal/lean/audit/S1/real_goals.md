@@ -5904,6 +5904,42 @@ return the exact specified answers on both interpreters at every
 successful budget. Depth two, 32 ticks and 128 driver units suffice
 for every stream. The bounds need not be minimal.
 
+[The nested Shared rule](HostHeapRelayEntry.lean) checks private
+by-value recipients that clone, move and drop aliases and return
+one live alias to a vacant caller destination. A consumed argument
+can be that destination. [Reached calls](HostHeapRelayTrace.lean)
+preserve the suspended caller slots and identify defined functions
+or canonical allocation and clone operations. The rule uses the
+original control interpreter with its own ownership engine. It
+covers a single cell and a unit-returning root. External escapes
+and recursive cycles remain outside the check.
+
+[The quantified ghost rule](DataErasedQuantifiedPackage.lean)
+supports exhaustive Boolean matches inside AssertForall proofs.
+[The first matching source arm](DataErasedQuantifiedRoute.lean)
+retains its obligations and establishes its facts under the selected
+guard. Both arms contribute duties. The projection preserves the
+original package conclusion. This rule is independent of front-end
+support for the corresponding source syntax.
+
+[The control simulation](HostScheduleSource.lean) relates live
+cooperative executions to one fixed Tasks machine for each program,
+cursor and budget. Each tick takes two steps. The first gets the
+tick count, data-dependent decisions and return value. The second
+dispatches the original Core, including the actual spawn target.
+[The selector proof](HostScheduleReplay.lean) also preserves program
+returns and Core faults. It keeps the live stacks and allocation
+cursor. It hides cell data, waiting metadata and result reclamation
+in the abstract table. Deadlock and invalid scheduler operations
+remain separate. No production interpreter simulation follows.
+
+[The Windows entry check](HostScheduleWindows.lean) binds both
+receipt sets, the source rules and the task simulation to the same
+decoded program. The root comes from the entry index. Scanning all
+bodies checks the possible spawn targets before any schedule is
+selected. The reference service and the cooperative interpreter
+remain distinct execution models.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

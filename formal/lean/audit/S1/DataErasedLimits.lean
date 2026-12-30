@@ -155,6 +155,8 @@ theorem rejectedEntry (ext : Agrees q p) {vs : List Value} {stream : Oracle}
 /- The resource-only statements follow directly. -/
 variable {dst : Option Nat} {args : List Arg} {ghosts : List Spec}
 
+namespace Erased
+
 theorem reachLimit (ext : Agrees q p) (bad : reach q s dst i args ghosts = .error .limit) :
     reach p s dst i args ghosts = .error .limit :=
   rejectedCall ext (by decide) bad
@@ -182,6 +184,8 @@ theorem enterLimit {vs : List Value} {input : Oracle} (ext : Agrees q p)
 #print axioms performLimit
 #print axioms executeLimit
 #print axioms enterLimit
+end Erased
+
 #print axioms rejectedRun
 #print axioms rejectedEntry
 #print axioms rejectedCall

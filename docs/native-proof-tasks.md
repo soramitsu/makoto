@@ -38848,6 +38848,28 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   varied depth, ticks and fuel separately for both readers, checking
   70 successful histories and 42 one-short cutoffs. Run
   `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataFuelBudgetsProbe.lean" /tmp/s1-task/inputs/octet.json /tmp/s1-task/inputs/pair.json`.
+* [The Shared transfer probe](../formal/lean/audit/S1/HostHeapRelayProbe.lean)
+  exercised four decoded callers with two to eight frames,
+  64 returns and 448 resource cutoffs. It refused 19 changed
+  programs, an interface edit and two byte edits. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapRelayProbe.lean"`.
+* [The quantified match probe](../formal/lean/audit/S1/DataErasedQuantifiedProbe.lean)
+  checked eight serialized programs, 44 regenerated questions,
+  40 returns and 120 cutoffs. It refused 17 invalid claims, nine
+  malformed proofs, eight call-order changes and noncanonical bytes.
+  Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataErasedQuantifiedProbe.lean"`.
+* [The task simulation probe](../formal/lean/audit/S1/HostScheduleProbe.lean)
+  ran the original Echo entry with no ticks and edited task bodies
+  for spawn, detach, park, wake and failure. Across 80 runs the
+  selectors matched 384 ticks using 768 decisions. They refused
+  another 768 missing replies and unknown task selections. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostScheduleProbe.lean" /tmp/s1-task/inputs/echo.json`.
+* [The Windows pair probe](../formal/lean/audit/S1/HostMixedShutdownWindowsProbe.lean)
+  checked 847 ordered pairs from 15 packages with the task scan at
+  depth 64. Omitting the Echo entry or worker body and using zero
+  scan depth each failed. Reproduce with the
+  [paired replay](windows-services.md) using the same Core files
+  and the two sets of signed receipts.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38887,8 +38909,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 23,602 declarations and 5,130 named conclusions
-in 1,746 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 25,899 declarations and 5,231 named conclusions
+in 1,874 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

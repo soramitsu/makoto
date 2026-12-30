@@ -37,7 +37,7 @@ theorem originalSafe {rule : Calls.Rule} (law : Goal.Lawful rule)
     rw [run] at done
     have limited : why = .limit := done
     subst why
-    refine .inr ⟨site,tick,Calls.Extend.enterLimit (retained p keep) run,?_⟩
+    refine .inr ⟨site,tick,Calls.Extend.Erased.enterLimit (retained p keep) run,?_⟩
     have same := entry (retain p keep) i args b n input
     rw [run] at same
     generalize Calls.enter (table (retain p keep)) i args b n input = r at same ⊢
