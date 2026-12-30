@@ -1,0 +1,61 @@
+// Read and lower one wrapper from its text. The tree leaves as JSON, so
+// trees from different readers compare byte for byte.
+use graph::function;
+use lower::run;
+use names::signature;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json_pool::encoded;
+use std::sail_syntax::Reader;
+use std::sail_syntax::control;
+use std::sail_syntax::refuse;
+use terms::extended1;
+use terms::list0;
+use terms::word;
+
+fn size(p: &mut Reader, n: usize) -> Option<usize> uses alloc {
+    std::json_pool::integer(&mut p.terms,n as BigInt)
+}
+
+fn read(p: &mut Reader, kind: &[u8], name: &[u8]) -> Option<Lowered> uses alloc
+    ensures match result { Some(v) => v.error.len() == 0, None => true, }
+{
+    let kinds = match signature(&name) { Some(k) => k, None => { refuse(&mut p,b"unknown procedure"); return None; }, };
+    let f = function(&mut p,&name,&kinds)?;
+    let live = equal(&kind,b"live");
+    let zeros = equal(&kind,b"unfolded");
+    let t = run(&mut p,&name,&f,live || zeros,zeros)?;
+    let mut parameters = list0(&mut p)?;
+    for i in 0usize..f.parameters.len() {
+        if i >= f.parameters.len() { return None; }
+        let key = word(&mut p,&f.parameters[i])?;
+        parameters = extended1(&mut p,parameters,key)?;
+    }
+    let mut divisors = list0(&mut p)?;
+    for i in 0usize..t.divisors.len() {
+        if i >= t.divisors.len() { return None; }
+        let n = size(&mut p,t.divisors[i])?;
+        divisors = extended1(&mut p,divisors,n)?;
+    }
+    let step = t.divisors.len() == 1 && t.divisors[0] == 8;
+    let expected = if equal(&name,b"__InstructionExecute") { step } else { t.divisors.len() == 0 };
+    if live && !expected { refuse(&mut p,b"instruction step denominator"); return None; }
+    let tree = encoded(&p.terms,t.root)?;
+    let keys = encoded(&p.terms,parameters)?;
+    let steps = encoded(&p.terms,divisors)?;
+    let mut out = Lowered { tree: vec_new(), parameters: vec_new(), divisors: vec_new(), rows: f.code.len(), reached: t.visited, error: vec_new() };
+    out.tree = tree;
+    out.parameters = keys;
+    out.divisors = steps;
+    Some(out)
+}
+
+pub fn lowered(kind: &[u8], name: &[u8], text: &[u8]) -> Option<Lowered> {
+    let mut p = control(&text,!equal(&kind,b"sail"));
+    let made = read(&mut p,&kind,&name);
+    match made { Some(v) => { return Some(v); }, None => (), }
+    let why = if p.error.len() == 0 { copy(b"wrapper reader storage")? } else { copy(&p.error)? };
+    let mut out = Lowered { tree: vec_new(), parameters: vec_new(), divisors: vec_new(), rows: 0, reached: 0, error: vec_new() };
+    out.error = why;
+    Some(out)
+}

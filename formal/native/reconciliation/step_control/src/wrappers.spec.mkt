@@ -1,0 +1,142 @@
+use model::Index;
+use std::byte_pool::empty_pool;
+use std::json_pool::empty_table;
+use std::json_pool::entries;
+use std::sail_syntax::Reader;
+use std::sail_syntax::sample;
+
+/// Texts by name, in the order they were read.
+pub struct Shelf {
+    pub names: Vec<Vec<u8>>,
+    pub texts: Vec<Vec<u8>>,
+}
+
+/// The generated wrappers and the first line of every operation. Heads
+/// holds JSON members for std::json_members.
+pub struct Bodies {
+    pub texts: Shelf,
+    pub heads: Vec<u8>,
+}
+
+/// A tree in the shared table with the number of rows, the number of rows
+/// reached and its record for the packet.
+pub struct Read {
+    pub root: usize,
+    pub rows: usize,
+    pub reached: usize,
+    pub record: Vec<u8>,
+}
+
+/// A numbered program as compact JSON.
+pub struct Graph {
+    pub text: Vec<u8>,
+    pub nodes: usize,
+}
+
+/// The fourteen wrappers in order.
+pub fn wrapper_names() -> Option<Vec<Vec<u8>>> uses alloc
+    ensures match result { Some(v) => v.len() == 14, None => true, };
+example wrapper_names() admits None;
+example wrapper_names() forbids Some([]);
+
+/// Copy the value of one member of a compact JSON object.
+pub fn field(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => doc.len() > 0, None => true, };
+example field(b"{\"a\":[1]}",b"a") admits Some([91,49,93]);
+example field(b"",b"a") forbids Some([]);
+
+/// Decode one string member of a compact JSON object.
+pub fn text_field(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => doc.len() > 0, None => true, };
+example text_field(b"{\"a\":\"b\"}",b"a") admits Some([98]);
+example text_field(b"",b"a") forbids Some([]);
+
+/// Copy the text of a name.
+pub fn shelf_text(shelf: &Shelf, name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => shelf.names.len() > 0, None => true, };
+example shelf_text(Shelf { names:[[97]], texts:[[98]] },b"a",[] => []) admits Some([98]);
+example shelf_text(Shelf { names:[], texts:[] },b"a",[] => []) forbids Some([]);
+
+/// Check the prototypes of all operations and copy the wrapper bodies.
+pub fn bodies(code: &[u8], ix: &Index, why: &mut Vec<u8>) -> Option<Bodies> uses alloc
+    ensures match result { Some(b) => b.heads.len() > 0, None => true, };
+example bodies(b"",Index { names: empty_pool(), starts: [], stops: [] },[] => []) admits None;
+example bodies(b"",Index { names: empty_pool(), starts: [], stops: [] },[] => []) forbids Some(Bodies { texts:Shelf { names:[], texts:[] }, heads:[] });
+
+/// Check the four exception predicates of the prelude and of the C.
+pub fn predicates(code: &[u8], ix: &Index, prelude: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc
+    ensures match result { Some(_) => prelude.len() > 0, None => true, };
+example predicates(b"",Index { names: empty_pool(), starts: [], stops: [] },b"",[] => []) admits None;
+example predicates(b"",Index { names: empty_pool(), starts: [], stops: [] },b"",[] => []) forbids Some(());
+
+/// Check the enumerations and the undefined encoding of the C.
+pub fn constants(code: &[u8], ix: &Index, why: &mut Vec<u8>) -> Option<()> uses alloc
+    ensures match result { Some(_) => code.len() > 0, None => true, };
+example constants(b"",Index { names: empty_pool(), starts: [], stops: [] },[] => []) admits None;
+example constants(b"",Index { names: empty_pool(), starts: [], stops: [] },[] => []) forbids Some(());
+
+/// Copy the fourteen Sail wrappers.
+pub fn wrapper_sources(step: &[u8], fetch: &[u8], why: &mut Vec<u8>) -> Option<Shelf> uses alloc
+    ensures match result { Some(s) => s.names.len() == 14, None => true, };
+example wrapper_sources(b"",b"",[] => []) admits None;
+example wrapper_sources(b"",b"",[] => []) forbids Some(Shelf { names:[], texts:[] });
+
+/// Check the PC getter and the instruction length of the Sail sources.
+pub fn getters(base: &[u8], fetch: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc
+    ensures match result { Some(_) => base.len() > 0 && fetch.len() > 0, None => true, };
+example getters(b"",b"",[] => []) admits None;
+example getters(b"",b"",[] => []) forbids Some(());
+
+/// Lower one body into a shared table. The kinds are those of
+/// wrapper::lowered.
+pub fn lower_text(p: &mut Reader, kind: &[u8], name: &[u8], raw: &[u8], why: &mut Vec<u8>) -> Option<Read> uses alloc
+    ensures match result { Some(r) => r.root < entries(p.terms), None => true, };
+example lower_text(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table()),b"c",b"x",b"",[] => []) admits None;
+example lower_text(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table()),b"c",b"x",b"",[] => []) forbids Some(Read { root:0, rows:0, reached:0, record:[] });
+
+/// Number the trees of one program.
+pub fn graph(p: &mut Reader, names: &[Vec<u8>], roots: &[usize]) -> Option<Graph> uses alloc
+    ensures match result { Some(g) => g.text.len() >= 2, None => true, };
+example graph(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table()),[],[]) admits None;
+example graph(sample(true,[],0,[],empty_table()) => sample(true,[],0,[],empty_table()),[],[]) forbids Some(Graph { text:[], nodes:0 });
+
+/// Replace the first occurrence of a nonempty text by a different one.
+pub fn replaced(raw: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(v) => v.len() > 0 && before.len() > 0, None => true, };
+example replaced(b"aba",b"a",b"c") admits Some([99,98,97]);
+example replaced(b"aba",b"",b"c") forbids Some([99]);
+
+/// Append a natural number to a list of JSON members.
+pub fn tally(members: &mut Vec<u8>, name: &[u8], n: usize) -> Option<()> uses alloc
+    ensures match result { Some(_) => members.len() > old(members).len(), None => true, };
+example tally([] => [],b"a",1) admits None;
+example tally([] => [],b"a",1) forbids Some(());
+
+/// Compare the wrappers of the authenticated inputs in both languages.
+/// Write the Lean module, trees, signatures, statistics and controls to
+/// out, and the documents of later steps to work.
+pub fn compare(plan: &[u8], arm: &[u8], model: &[u8], out: &[u8], work: &[u8], why: &mut Vec<u8>) -> Option<()> uses fs,alloc
+    ensures match result { Some(_) => plan.len() > 0, None => true, };
+example compare(b"",b"",b"",b"",b"",[] => []) admits None;
+example compare(b"",b"",b"",b"",b"",[] => []) forbids Some(());
+
+/// Number the generated program with another body for the repaired
+/// wrapper. A derived model must contain that body and be unchanged in
+/// the other wrappers. Without one, only the graph is written.
+pub fn corrected(plan: &[u8], model: &[u8], derived: &[u8], repair: &[u8], out: &[u8], work: &[u8], why: &mut Vec<u8>) -> Option<()> uses fs,alloc
+    ensures match result { Some(_) => plan.len() > 0, None => true, };
+example corrected(b"",b"",b"",b"",b"",b"",[] => []) admits None;
+example corrected(b"",b"",b"",b"",b"",b"",[] => []) forbids Some(());
+
+/// The byte range of every generated definition, or only of the wrappers.
+pub fn spans(code: &[u8], only: bool, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(v) => v.len() >= 2, None => true, };
+example spans(b"",true,[] => []) admits Some([123,125]);
+example spans(b"",true,[] => []) forbids Some([]);
+
+/// Check that the probe and repair readers use the signatures, wrapper
+/// order and request fields of this reader.
+pub fn agreement(probes: &[u8], repair: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc
+    ensures match result { Some(_) => probes.len() > 0, None => true, };
+example agreement(b"",b"",[] => []) admits None;
+example agreement(b"",b"",[] => []) forbids Some(());

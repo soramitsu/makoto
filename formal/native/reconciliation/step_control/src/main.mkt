@@ -1,0 +1,377 @@
+mod classes;
+mod files;
+mod gate;
+mod graph;
+mod kernel;
+mod lower;
+mod model;
+mod names;
+mod render;
+mod scan;
+mod terms;
+mod variant;
+mod width;
+mod witness;
+mod wrapper;
+mod wrappers;
+
+use classes::classifier;
+use classes::forward;
+use files::joined;
+use files::pretty;
+use gate::abi;
+use gate::certificate;
+use gate::definitions_of;
+use gate::edit;
+use gate::prepare_gate;
+use gate::procedures_of;
+use gate::setup;
+use gate::wrapper_range;
+use kernel::ledger;
+use kernel::queries;
+use kernel::report;
+use kernel::transcript;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::fs::write_new;
+use std::json_pool::Table;
+use std::json_pool::array;
+use std::json_pool::encoded;
+use std::json_pool::get;
+use std::json_pool::length;
+use std::json_pool::load;
+use std::json_pool::table;
+use std::json_value::string;
+use std::sail_syntax::Reader;
+use std::sail_syntax::control;
+use std::sail_syntax::refuse;
+use terms::list;
+use terms::member;
+use terms::word;
+use variant::controls;
+use variant::emission;
+use variant::extract;
+use witness::witnesses;
+use wrapper::lowered;
+use wrappers::agreement;
+use wrappers::compare;
+use wrappers::corrected;
+use wrappers::spans;
+
+fn keep(ids: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut ids,1);
+    if !room { return None; }
+    vec_push(&mut ids,id);
+    Some(())
+}
+
+fn size(p: &mut Reader, n: usize) -> Option<usize> uses alloc {
+    std::json_pool::integer(&mut p.terms,n as BigInt)
+}
+
+fn field(t: &Table, row: usize, index: usize) -> Option<Vec<u8>> uses alloc {
+    let id = get(&t,row,index)?;
+    let raw = encoded(&t,id)?;
+    string(&raw,0)
+}
+
+fn answer(p: &mut Reader, t: &Table, row: usize) -> Option<usize> uses alloc {
+    let form = field(&t,row,0)?;
+    if !equal(&form,b"lower") || length(&t,row) != Some(4) { return refuse(&mut p,b"unknown request"); }
+    let kind = field(&t,row,1)?;
+    let name = field(&t,row,2)?;
+    let text = field(&t,row,3)?;
+    let made = lowered(&kind,&name,&text)?;
+    if made.error.len() != 0 { return refuse(&mut p,&made.error); }
+    let tree = load(&mut p.terms,&made.tree)?;
+    let rows = size(&mut p,made.rows)?;
+    let reached = size(&mut p,made.reached)?;
+    let parameters = load(&mut p.terms,&made.parameters)?;
+    let divisors = load(&mut p.terms,&made.divisors)?;
+    let parts = [tree,rows,reached,parameters,divisors];
+    list(&mut p,&parts)
+}
+
+// Each request is an array whose first element names it. Each answer is
+// [true, value] or [false, refusal], in the order of the requests.
+fn batch(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut t = table();
+    let root = load(&mut t,&raw)?;
+    let n = length(&t,root)?;
+    let mut all = control(b"",true);
+    let yes = load(&mut all.terms,b"true")?;
+    let no = load(&mut all.terms,b"false")?;
+    let mut answers: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let row = get(&t,root,i)?;
+        all.error = vec_new();
+        let made = answer(&mut all,&t,row);
+        let pair = match made {
+            Some(id) => [yes,id],
+            None => {
+                let mut why = copy(&all.error)?;
+                if why.len() == 0 { why = copy(b"wrapper reader storage")?; }
+                let id = word(&mut all,&why)?;
+                [no,id]
+            },
+        };
+        let id = array(&mut all.terms,&pair)?;
+        keep(&mut answers,id)?;
+    }
+    let out = array(&mut all.terms,&answers)?;
+    encoded(&all.terms,out)
+}
+
+// Write a model with each text before and after its first zero byte.
+fn split(raw: &[u8], first: &[u8], second: &[u8]) -> Option<()> uses alloc,fs {
+    let zero = [0u8];
+    let at = find(&raw,&zero,0);
+    if at >= raw.len() { return None; }
+    match write_new(&first,&raw[0..at]) { Ok(_) => (), Err(_) => { return None; }, }
+    match write_new(&second,&raw[at+1..raw.len()]) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn input(i: usize) -> Option<Vec<u8>> uses alloc,env,fs { read_argument(i,2147483648) }
+
+fn document(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = input(i)?;
+    std::json_text::compact(&raw)
+}
+
+fn absent(at: usize) -> bool uses env {
+    let mut none = [0u8;1];
+    let n = os_arg(at,&mut none);
+    n == -2
+}
+
+fn done(made: Option<()>) -> Option<Vec<u8>> uses alloc {
+    match made { Some(_) => { let none: Vec<u8> = vec_new(); Some(none) }, None => None, }
+}
+
+// The arguments of every case of a plan, one case to a line.
+fn rows_of(plan: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let cases = field_of(&plan,b"cases")?;
+    let members = std::json_value::member_offsets(&cases,0)?;
+    let mut out = std::byte_writer::writer();
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let row = std::json_value::encoded(&cases,members[i].value)?;
+        let cells = std::json_value::array_offsets(&row,0)?;
+        for j in 0usize..cells.len() {
+            if j >= cells.len() { return None; }
+            let raw = std::json_value::encoded(&row,cells[j])?;
+            if !std::decimal::is_canonical_integer(&raw) { return None; }
+            if j > 0 { std::byte_writer::put(&mut out,b" "); }
+            std::byte_writer::put(&mut out,&raw);
+        }
+        std::byte_writer::put(&mut out,b"\n");
+    }
+    std::byte_writer::finish(out)
+}
+
+fn field_of(doc: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc { wrappers::field(&doc,&name) }
+
+// Compare the files of a directory with their digests.
+fn pinned(root: &[u8], doc: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc,fs {
+    let members = std::json_value::member_offsets(&doc,0)?;
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let name = string(&doc,members[i].key)?;
+        let pin = string(&doc,members[i].value)?;
+        let path = joined(&root,&name)?;
+        files::checked(&path,&name,&pin,&mut why)?;
+    }
+    Some(())
+}
+
+fn packet(mode: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    if equal(&mode,b"compare") {
+        let plan = document(2)?;
+        let arm = path_argument(3)?;
+        let model = path_argument(4)?;
+        let out = path_argument(5)?;
+        let work = path_argument(6)?;
+        let made = compare(&plan,&arm,&model,&out,&work,&mut why);
+        return done(made);
+    }
+    if equal(&mode,b"corrected") {
+        let plan = document(2)?;
+        let model = path_argument(3)?;
+        let repair = input(4)?;
+        let work = path_argument(5)?;
+        let mut derived: Vec<u8> = vec_new();
+        let mut out: Vec<u8> = vec_new();
+        if !absent(6) {
+            derived = input(6)?;
+            out = path_argument(7)?;
+        }
+        let made = corrected(&plan,&model,&derived,&repair,&out,&work,&mut why);
+        return done(made);
+    }
+    if equal(&mode,b"extract") {
+        let plan = document(2)?;
+        let arm = path_argument(3)?;
+        let runtime = path_argument(4)?;
+        let model = path_argument(5)?;
+        let out = path_argument(6)?;
+        let work = path_argument(7)?;
+        let made = extract(&plan,&arm,&runtime,&model,&out,&work,&mut why);
+        return done(made);
+    }
+    if equal(&mode,b"emission") {
+        let out = path_argument(2)?;
+        let classes = input(3)?;
+        return emission(&out,&classes,&mut why);
+    }
+    if equal(&mode,b"controls") {
+        let plan = document(2)?;
+        let out = path_argument(3)?;
+        let classes = input(4)?;
+        let work = path_argument(5)?;
+        let made = controls(&plan,&out,&classes,&work,&mut why);
+        return done(made);
+    }
+    if equal(&mode,b"gate") {
+        let plan = document(2)?;
+        let arm = path_argument(3)?;
+        let model = path_argument(4)?;
+        let work = path_argument(5)?;
+        let made = prepare_gate(&plan,&arm,&model,&work,&mut why);
+        return done(made);
+    }
+    if equal(&mode,b"definitions") { let work = path_argument(2)?; return definitions_of(&work,&mut why); }
+    if equal(&mode,b"procedures") { let work = path_argument(2)?; return procedures_of(&work,&mut why); }
+    if equal(&mode,b"setup") {
+        let work = path_argument(2)?;
+        let out = path_argument(3)?;
+        let made = setup(&work,&out,&mut why);
+        return done(made);
+    }
+    if equal(&mode,b"edit") {
+        let plan = document(2)?;
+        let i = std::decimal::argument(3,65535)?;
+        let work = path_argument(4)?;
+        let out = path_argument(5)?;
+        let made = edit(&plan,i as usize,&work,&mut why)?;
+        let path = joined(&out,&made.name)?;
+        match write_new(&path,&made.text) { Ok(_) => (), Err(_) => { return None; }, }
+        return copy(&made.title);
+    }
+    None
+}
+
+fn single(mode: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    if equal(&mode,b"batch") { let raw = read_argument(2,268435456)?; return batch(&raw); }
+    if equal(&mode,b"index") { let raw = input(2)?; return spans(&raw,false,&mut why); }
+    if equal(&mode,b"spans") { let raw = input(2)?; return spans(&raw,true,&mut why); }
+    if equal(&mode,b"entry") { let raw = input(2)?; return wrapper_range(&raw,&mut why); }
+    if equal(&mode,b"abi") { let raw = input(2)?; return abi(&raw,&mut why); }
+    if equal(&mode,b"classifier") { let name = path_argument(2)?; let raw = input(3)?; return classifier(&raw,&name,&mut why); }
+    if equal(&mode,b"failure") { let raw = input(2)?; return forward(&raw,false,b"Unreachable always fails",&mut why); }
+    if equal(&mode,b"certificate") { let tables = input(2)?; let raw = input(3)?; return certificate(&tables,&raw,&mut why); }
+    if equal(&mode,b"pretty") { let raw = document(2)?; return pretty(&raw); }
+    if equal(&mode,b"indented") {
+        let raw = document(2)?;
+        let plain = std::json_order::compact_ascii(&raw)?;
+        let made = std::json_text::indented(&plain,2)?;
+        return concat(&made,b"\n");
+    }
+    if equal(&mode,b"spaced") { let raw = input(2)?; return std::json_text::spaced(&raw); }
+    if equal(&mode,b"cases") { let raw = document(2)?; return rows_of(&raw); }
+    if equal(&mode,b"pinned") {
+        let dir = path_argument(2)?;
+        let doc = document(3)?;
+        let made = pinned(&dir,&doc,&mut why);
+        return done(made);
+    }
+    if equal(&mode,b"joined") {
+        // Concatenate arrays of names.
+        let mut items: Vec<u8> = vec_new();
+        for i in 2usize..16 {
+            if absent(i) { break; }
+            let raw = document(i)?;
+            let rows = std::json_value::array_offsets(&raw,0)?;
+            for j in 0usize..rows.len() {
+                if j >= rows.len() { return None; }
+                let item = std::json_value::encoded(&raw,rows[j])?;
+                std::json_array::add(&mut items,&item,false)?;
+            }
+        }
+        return std::json_array::array(&items);
+    }
+    if equal(&mode,b"agreement") {
+        let probes = document(2)?;
+        let repair = document(3)?;
+        let made = agreement(&probes,&repair,&mut why);
+        return done(made);
+    }
+    if equal(&mode,b"split") {
+        let raw = input(2)?;
+        let first = path_argument(3)?;
+        let second = path_argument(4)?;
+        let made = split(&raw,&first,&second);
+        return done(made);
+    }
+    if equal(&mode,b"witnesses") {
+        let raw = input(2)?;
+        let names = path_argument(3)?;
+        let made = witnesses(&raw,&mut why)?;
+        match write_new(&names,&made.names) { Ok(_) => (), Err(_) => { return None; }, }
+        return copy(&made.lean);
+    }
+    if equal(&mode,b"queries") {
+        let imports = path_argument(2)?;
+        let prefix = path_argument(3)?;
+        let names = document(4)?;
+        return queries(&imports,&prefix,&names);
+    }
+    if equal(&mode,b"transcript") {
+        let dir = path_argument(2)?;
+        let n = std::decimal::argument(3,65535)?;
+        let key = path_argument(4)?;
+        return transcript(&dir,n as usize,&key);
+    }
+    if equal(&mode,b"ledger") {
+        let asked = input(2)?;
+        let log = input(3)?;
+        let unexpected = path_argument(4)?;
+        let extra = path_argument(5)?;
+        let incomplete = path_argument(6)?;
+        return ledger(&asked,&log,&unexpected,&extra,&incomplete,&mut why);
+    }
+    if equal(&mode,b"report") || equal(&mode,b"collection") {
+        let dir = path_argument(2)?;
+        let doc = document(3)?;
+        let name = concat(&mode,b".json")?;
+        let made = report(&dir,&name,&doc);
+        return done(made);
+    }
+    packet(&mode,&mut why)
+}
+
+// Texts end in a line break already. Values and titles do not.
+fn value(mode: &[u8]) -> bool {
+    member(b"batch spaced joined index spans entry classifier failure definitions procedures edit ledger",&mode)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut why: Vec<u8> = vec_new();
+    let mode = match path_argument(1) { Some(m) => m, None => vec_new(), };
+    let made = single(&mode,&mut why);
+    match made {
+        Some(data) => {
+            print_bytes(&data);
+            if value(&mode) { print_bytes(b"\n"); }
+            0
+        },
+        None => {
+            if why.len() == 0 { eprint_bytes(b"invalid request or input\n"); }
+            else { eprint_bytes(&why); eprint_bytes(b"\n"); }
+            1
+        },
+    }
+}

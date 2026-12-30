@@ -1,0 +1,684 @@
+// Compare the fourteen wrappers of the Sail sources and the generated C
+// and write the packet that Lean checks.
+use files::checked;
+use files::joined;
+use files::save;
+use files::save_pretty;
+use model::body;
+use model::declaration;
+use model::definitions;
+use model::enumerations;
+use model::exception_test;
+use model::source;
+use model::span;
+use model::spelled;
+use model::undefined_encoding;
+use names::declared;
+use names::procedures;
+use render::Dag;
+use render::dag;
+use render::guarded;
+use render::intern;
+use render::listed;
+use scan::halt;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json_members::add;
+use std::json_object::index;
+use std::json_pool::load;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::sail_syntax::control;
+use std::sha256::hex;
+use terms::lookup;
+use wrapper::Lowered;
+use wrapper::lowered;
+
+// Both programs with one numbering of their nodes.
+struct Module {
+    lean: Vec<u8>,
+    trees: Vec<u8>,
+    rows: Vec<usize>,
+}
+
+fn keep(items: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> uses alloc {
+    let own = std::bytes::copy(&text)?;
+    let room = vec_try_reserve(&mut items,1);
+    if !room { return None; }
+    vec_push(&mut items,own);
+    Some(())
+}
+
+fn push(ids: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut ids,1);
+    if !room { return None; }
+    vec_push(&mut ids,id);
+    Some(())
+}
+
+pub fn wrapper_names() -> Option<Vec<Vec<u8>>> {
+    let table = procedures()?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut i = 0usize;
+    while i < table.len()
+        decreases table.len()-i
+    {
+        let end = find(&table,b" ",i);
+        if end <= i || end >= table.len() { return None; }
+        keep(&mut out,&table[i..end])?;
+        let line = find(&table,b"\n",end);
+        if line <= i || line >= table.len() { break; }
+        i = line+1;
+    }
+    if out.len() != 14 { return None; }
+    Some(out)
+}
+
+pub fn field(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    let table = index(&doc,0)?;
+    let at = std::json_object::get(&table,&key)?;
+    encoded(&doc,at)
+}
+
+pub fn text_field(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    let table = index(&doc,0)?;
+    let at = std::json_object::get(&table,&key)?;
+    string(&doc,at)
+}
+
+fn place(shelf: &mut Shelf, name: &[u8], raw: &[u8]) -> Option<()> uses alloc {
+    keep(&mut shelf.names,&name)?;
+    keep(&mut shelf.texts,&raw)
+}
+
+pub fn shelf_text(shelf: &Shelf, name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    for i in 0usize..shelf.names.len() {
+        if i < shelf.names.len() && i < shelf.texts.len() && equal(&shelf.names[i],&name) {
+            return std::bytes::copy(&shelf.texts[i]);
+        }
+    }
+    halt(&mut why,b"missing definition ",&name)?;
+    None
+}
+
+fn shelf() -> Shelf uses alloc { Shelf { names: vec_new(), texts: vec_new() } }
+
+// Check the prototypes of all operations and copy the wrapper bodies.
+pub fn bodies(code: &[u8], ix: &Index, why: &mut Vec<u8>) -> Option<Bodies> {
+    let names = wrapper_names()?;
+    let all = declared()?;
+    let mut out = Bodies { texts: shelf(), heads: vec_new() };
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        let name = concat(b"z",&all[i])?;
+        let raw = body(&code,&ix,&name,&mut why)?;
+        let head = declaration(&raw,&all[i],&mut why)?;
+        add(&mut out.heads,&all[i],&head,true)?;
+        let mut own = false;
+        for j in 0usize..names.len() { if j < names.len() && equal(&names[j],&all[i]) { own = true; } }
+        if own { place(&mut out.texts,&all[i],&raw)?; }
+    }
+    if out.heads.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn predicates(code: &[u8], ix: &Index, prelude: &[u8], why: &mut Vec<u8>) -> Option<()> {
+    if prelude.len() == 0 { halt(&mut why,b"exception predicate IsSEE",b"")?; }
+    let tests = b"IsSEE See\nIsUNDEFINED Undefined\nIsUNPREDICTABLE Unpredictable\nIsExceptionTaken ExceptionTaken\n";
+    let mut i = 0usize;
+    while i < tests.len()
+        decreases tests.len()-i
+    {
+        let end = find(&tests,b" ",i);
+        if end <= i || end >= tests.len() { return None; }
+        let line = find(&tests,b"\n",end+1);
+        if line <= end || line >= tests.len() { return None; }
+        let own = concat(b"z",&tests[i..end])?;
+        let raw = body(&code,&ix,&own,&mut why)?;
+        exception_test(&tests[i..end],&tests[end+1..line],&prelude,&raw,&mut why)?;
+        i = line+1;
+    }
+    Some(())
+}
+
+pub fn constants(code: &[u8], ix: &Index, why: &mut Vec<u8>) -> Option<()> {
+    if code.len() == 0 || !enumerations(&code,true) { halt(&mut why,b"enum order",b"")?; }
+    let raw = body(&code,&ix,b"zundefined___InstrEnc",&mut why)?;
+    if !undefined_encoding(&raw) { halt(&mut why,b"undefined encoding",b"")?; }
+    Some(())
+}
+
+pub fn wrapper_sources(step: &[u8], fetch: &[u8], why: &mut Vec<u8>) -> Option<Shelf> {
+    let names = wrapper_names()?;
+    let mut out = shelf();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let raw = if equal(&names[i],b"step_model") { source(&step,&names[i],&mut why)? } else { source(&fetch,&names[i],&mut why)? };
+        place(&mut out,&names[i],&raw)?;
+    }
+    if out.names.len() != 14 { return None; }
+    Some(out)
+}
+
+pub fn getters(base: &[u8], fetch: &[u8], why: &mut Vec<u8>) -> Option<()> {
+    spelled(&base,b"PC_read",b"functionPC_read()={return(_PC)}",b"PC getter",&mut why)?;
+    spelled(&fetch,b"ThisInstrLength",b"functionThisInstrLength()={return(if__ThisInstrEnc==__T16then16else32)}",
+        b"source instruction length",&mut why)
+}
+
+fn strings(out: &mut Writer, digest: &[u8], made: &Lowered) uses alloc {
+    put(&mut out,b"{\"instructions\":");
+    number(&mut out,made.rows as u64);
+    put(&mut out,b",\"parameters\":");
+    put(&mut out,&made.parameters);
+    if digest.len() > 0 {
+        put(&mut out,b",\"sha256\":\"");
+        put(&mut out,&digest);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b",\"visited\":");
+    number(&mut out,made.reached as u64);
+}
+
+// Lower one body into the shared table and describe what was read.
+pub fn lower_text(p: &mut Reader, kind: &[u8], name: &[u8], raw: &[u8], why: &mut Vec<u8>) -> Option<Read> {
+    let made = lowered(&kind,&name,&raw)?;
+    if made.error.len() != 0 { halt(&mut why,&made.error,b"")?; }
+    let root = load(&mut p.terms,&made.tree)?;
+    let mut out = writer();
+    // The live reader reports its divisors in place of the digest.
+    let digest = hex(&raw);
+    let shown = if equal(&kind,b"live") { 0usize } else { digest.len() };
+    if shown > digest.len() { return None; }
+    strings(&mut out,&digest[0usize..shown],&made);
+    if equal(&kind,b"live") {
+        put(&mut out,b",\"divisors\":");
+        put(&mut out,&made.divisors);
+    }
+    put(&mut out,b"}");
+    let record = finish(out)?;
+    let mut read = Read { root: root, rows: made.rows, reached: made.reached, record: vec_new() };
+    read.record = record;
+    Some(read)
+}
+
+fn whole(p: &mut Reader, id: usize) -> Option<usize> uses alloc { guarded(&mut p,id,65536) }
+
+// Number the trees of a program. Later programs share earlier nodes.
+fn numbered(p: &mut Reader, d: &mut Dag, roots: &[usize]) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..roots.len() {
+        let n = intern(&mut p,&mut d,roots[i],65536)?;
+        push(&mut out,n)?;
+    }
+    Some(out)
+}
+
+fn named(names: &[Vec<u8>], ids: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= ids.len() { return None; }
+        let value = std::decimal::digits(ids[i] as u64)?;
+        add(&mut members,&names[i],&value,false)?;
+    }
+    std::json_members::object(&members)
+}
+
+pub fn graph(p: &mut Reader, names: &[Vec<u8>], roots: &[usize]) -> Option<Graph> {
+    let mut d = dag();
+    let ids = numbered(&mut p,&mut d,&roots)?;
+    let nodes = listed(&p,&d)?;
+    let table = named(&names,&ids)?;
+    let mut members: Vec<u8> = vec_new();
+    add(&mut members,b"roots",&table,false)?;
+    add(&mut members,b"nodes",&nodes,false)?;
+    let doc = std::json_members::object(&members)?;
+    let mut out = Graph { text: vec_new(), nodes: d.nodes.len() };
+    out.text = doc;
+    Some(out)
+}
+
+fn program(out: &mut Writer, title: &[u8], names: &[Vec<u8>], ids: &[usize]) -> Option<()> uses alloc {
+    let table = procedures()?;
+    put(&mut out,b"\ndef ");
+    put(&mut out,&title);
+    put(&mut out,b" : Program\n");
+    for i in 0usize..names.len() {
+        if i >= ids.len() { return None; }
+        let label = lookup(&table,&names[i])?;
+        put(&mut out,b"  | .");
+        put(&mut out,&label);
+        put(&mut out,b" => n");
+        number(&mut out,ids[i] as u64);
+        put(&mut out,b"\n");
+    }
+    Some(())
+}
+
+fn module(p: &mut Reader, names: &[Vec<u8>], sail: &[usize], emitted: &[usize]) -> Option<Module> uses alloc {
+    let mut d = dag();
+    let first = numbered(&mut p,&mut d,&sail)?;
+    let second = numbered(&mut p,&mut d,&emitted)?;
+    let mut out = writer();
+    put(&mut out,b"import TopControl\n\nnamespace NiuePay.TopControl\nset_option autoImplicit false\nset_option maxHeartbeats 4000000\n\n");
+    let nodes = render::definitions(&mut p,&d,false)?;
+    put(&mut out,&nodes);
+    program(&mut out,b"sail",&names,&first)?;
+    program(&mut out,b"generated",&names,&second)?;
+    put(&mut out,b"\ntheorem same : checked generated = checked sail := by\n  funext proc\n  cases proc <;> rfl\n\nend NiuePay.TopControl\n");
+    let lean = finish(out)?;
+    let one = named(&names,&first)?;
+    let two = named(&names,&second)?;
+    let mut roots: Vec<u8> = vec_new();
+    add(&mut roots,b"sail",&one,false)?;
+    add(&mut roots,b"generated",&two,false)?;
+    let table = std::json_members::object(&roots)?;
+    let rows = listed(&p,&d)?;
+    let mut members: Vec<u8> = vec_new();
+    add(&mut members,b"roots",&table,false)?;
+    add(&mut members,b"nodes",&rows,false)?;
+    let trees = std::json_members::object(&members)?;
+    let mut made = Module { lean: vec_new(), trees: vec_new(), rows: vec_new() };
+    made.lean = lean;
+    made.trees = trees;
+    for i in 0usize..d.nodes.len() { if i >= d.nodes.len() { return None; } push(&mut made.rows,d.nodes[i])?; }
+    Some(made)
+}
+
+fn position(rows: &[usize], id: usize) -> Option<usize> {
+    for i in 0usize..rows.len() { if rows[i] == id { return Some(i); } }
+    None
+}
+
+fn row_at(p: &mut Reader, rows: &[usize], text: &[u8], shown: &[u8], why: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let id = load(&mut p.terms,&text)?;
+    match position(&rows,id) {
+        Some(i) => Some(i),
+        None => { halt(&mut why,&shown,b" is not in list")?; None },
+    }
+}
+
+// The paths outside the comparison are still in the graph, with the
+// extra post hook of the generated code.
+fn retained(p: &mut Reader, rows: &[usize], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let raised = row_at(&mut p,&rows,b"[\"raise\"]",b"('raise',)",&mut why)?;
+    let at = std::decimal::digits(raised as u64)?;
+    let head = concat(b"[\"unmatched\",",&at)?;
+    let first = concat(&head,b"]")?;
+    let missing = load(&mut p.terms,&first)?;
+    if position(&rows,missing) == None { halt(&mut why,b"missing source rethrow",b"")?; }
+    let begin = concat(b"[\"call\",\"SPEPostExecution\",[],",&at)?;
+    let comma = concat(&begin,b",")?;
+    let both = concat(&comma,&at)?;
+    let call = concat(&both,b"]")?;
+    let start = concat(b"('call', 'SPEPostExecution', (), ",&at)?;
+    let middle = concat(&start,b", ")?;
+    let last = concat(&middle,&at)?;
+    let label = concat(&last,b")")?;
+    let post = row_at(&mut p,&rows,&call,&label,&mut why)?;
+    let next = std::decimal::digits(post as u64)?;
+    let open = concat(b"[\"discard\",",&next)?;
+    let second = concat(&open,b"]")?;
+    let hook = load(&mut p.terms,&second)?;
+    if position(&rows,hook) == None { halt(&mut why,b"missing pending C post hook",b"")?; }
+    Some(())
+}
+
+pub fn replaced(raw: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
+    if before.len() == 0 || equal(&before,&after) { return None; }
+    let at = find(&raw,&before,0);
+    if at >= raw.len() || raw.len()-at < before.len() { return None; }
+    let head = concat(&raw[0..at],&after)?;
+    let out = concat(&head,&raw[at+before.len()..raw.len()])?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+// Every edit must be refused by a reader or change the compared tree.
+fn controls(p: &mut Reader, edits: &[u8], sail: &Shelf, emitted: &Shelf, names: &[Vec<u8>], reference: &[usize],
+            why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&edits,0)?;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let cells = array_offsets(&edits,rows[i])?;
+        if cells.len() != 5 { return None; }
+        let title = string(&edits,cells[0])?;
+        let c = boolean(&edits,cells[1])?;
+        let name = string(&edits,cells[2])?;
+        let before = string(&edits,cells[3])?;
+        let after = string(&edits,cells[4])?;
+        let raw = if c { shelf_text(&emitted,&name,&mut why)? } else { shelf_text(&sail,&name,&mut why)? };
+        let changed = match replaced(&raw,&before,&after) {
+            Some(v) => v,
+            None => { halt(&mut why,b"inactive edit ",&title)?; return None; },
+        };
+        let mut reason: Vec<u8> = vec_new();
+        let kind = if c { std::bytes::copy(b"c")? } else { std::bytes::copy(b"sail")? };
+        let made = lower_text(&mut p,&kind,&name,&changed,&mut reason);
+        let mut verdict = std::bytes::copy(b"distinct guarded tree")?;
+        match made {
+            Some(read) => {
+                let id = whole(&mut p,read.root)?;
+                let mut same = true;
+                for j in 0usize..names.len() {
+                    if j < names.len() && j < reference.len() && equal(&names[j],&name) { same = reference[j] == id; }
+                }
+                if same { halt(&mut why,b"surviving edit ",&title)?; }
+            },
+            None => {
+                if reason.len() == 0 { return None; }
+                let head = concat(b"rejected by reader or binding check (",&reason)?;
+                verdict = concat(&head,b")")?;
+            },
+        }
+        add(&mut members,&title,&verdict,true)?;
+    }
+    match std::json_members::object(&members) {
+        Some(doc) => Some(doc),
+        None => { halt(&mut why,b"duplicate control",b"")?; None },
+    }
+}
+
+fn plus(a: usize, b: usize) -> Option<usize> {
+    if a > usize::MAX-b { return None; }
+    Some(a+b)
+}
+
+fn totals(out: &mut Vec<u8>, name: &[u8], rows: usize, reached: usize) -> Option<()> uses alloc {
+    let mut members: Vec<u8> = vec_new();
+    let a = std::decimal::digits(rows as u64)?;
+    let b = std::decimal::digits(reached as u64)?;
+    add(&mut members,b"instructions",&a,false)?;
+    add(&mut members,b"visited",&b,false)?;
+    let doc = std::json_members::object(&members)?;
+    add(&mut out,&name,&doc,false)
+}
+
+pub fn tally(members: &mut Vec<u8>, name: &[u8], n: usize) -> Option<()> {
+    let value = std::decimal::digits(n as u64)?;
+    add(&mut members,&name,&value,false)
+}
+
+fn sources(plan: &[u8], root: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,fs {
+    let pins = field(&plan,b"sources")?;
+    let pin = text_field(&pins,&name)?;
+    let path = joined(&root,&name)?;
+    checked(&path,&name,&pin,&mut why)
+}
+
+pub fn compare(plan: &[u8], arm: &[u8], model: &[u8], out: &[u8], work: &[u8], why: &mut Vec<u8>) -> Option<()> {
+    let step = sources(&plan,&arm,b"elfmain.sail",&mut why)?;
+    let fetch = sources(&plan,&arm,b"fetch.sail",&mut why)?;
+    let prelude = sources(&plan,&arm,b"prelude.sail",&mut why)?;
+    let base = sources(&plan,&arm,b"v8_base.sail",&mut why)?;
+    let pin = text_field(&plan,b"model")?;
+    let label = std::path::file_name(&model)?;
+    let code = checked(&model,&label,&pin,&mut why)?;
+    let ix = definitions(&code,&mut why)?;
+    let own = bodies(&code,&ix,&mut why)?;
+    let sail = wrapper_sources(&step,&fetch,&mut why)?;
+    predicates(&code,&ix,&prelude,&mut why)?;
+    getters(&base,&fetch,&mut why)?;
+    constants(&code,&ix,&mut why)?;
+    let names = wrapper_names()?;
+    let mut p = control(b"",true);
+    let mut first: Vec<usize> = vec_new();
+    let mut second: Vec<usize> = vec_new();
+    let mut reference: Vec<usize> = vec_new();
+    let mut spans: Vec<u8> = vec_new();
+    let mut rows = [0usize,0usize];
+    let mut reached = [0usize,0usize];
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let one = shelf_text(&sail,&names[i],&mut why)?;
+        let two = shelf_text(&own.texts,&names[i],&mut why)?;
+        let a = lower_text(&mut p,b"sail",&names[i],&one,&mut why)?;
+        let b = lower_text(&mut p,b"c",&names[i],&two,&mut why)?;
+        let left = whole(&mut p,a.root)?;
+        let right = whole(&mut p,b.root)?;
+        if left != right { halt(&mut why,b"tree mismatch ",&names[i])?; }
+        push(&mut first,a.root)?;
+        push(&mut second,b.root)?;
+        push(&mut reference,left)?;
+        let mut pair: Vec<u8> = vec_new();
+        add(&mut pair,b"sail",&a.record,false)?;
+        add(&mut pair,b"c",&b.record,false)?;
+        let doc = std::json_members::object(&pair)?;
+        add(&mut spans,&names[i],&doc,false)?;
+        rows[0] = plus(rows[0],a.rows)?;
+        rows[1] = plus(rows[1],b.rows)?;
+        reached[0] = plus(reached[0],a.reached)?;
+        reached[1] = plus(reached[1],b.reached)?;
+    }
+    let made = module(&mut p,&names,&first,&second)?;
+    retained(&mut p,&made.rows,&mut why)?;
+    let edits = field(&plan,b"controls")?;
+    let verdicts = controls(&mut p,&edits,&sail,&own.texts,&names,&reference,&mut why)?;
+    // One changed callee gives Lean a false comparison.
+    let bad = field(&plan,b"negative")?;
+    let victim = text_field(&bad,b"name")?;
+    let before = text_field(&bad,b"before")?;
+    let after = text_field(&bad,b"after")?;
+    let raw = shelf_text(&own.texts,&victim,&mut why)?;
+    let altered = replaced(&raw,&before,&after)?;
+    let wrong = lower_text(&mut p,b"c",&victim,&altered,&mut why)?;
+    let mut third: Vec<usize> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= second.len() { return None; }
+        push(&mut third,if equal(&names[i],&victim) { wrong.root } else { second[i] })?;
+    }
+    let negative = module(&mut p,&names,&first,&third)?;
+    if equal(&negative.lean,&made.lean) { halt(&mut why,b"inactive Lean negative control",b"")?; }
+    let nodes = graph(&mut p,&names,&first)?;
+    save(&work,b"sail-graph.json",&nodes.text)?;
+    let repair = text_field(&plan,b"repair")?;
+    let given = shelf_text(&own.texts,&repair,&mut why)?;
+    save(&work,b"repair.c",&given)?;
+    save(&work,b"negative.lean",&negative.lean)?;
+    save(&out,b"TopWrappers.lean",&made.lean)?;
+    save_pretty(&out,b"trees.json",&made.trees)?;
+    let heads = std::json_members::object(&own.heads)?;
+    save_pretty(&out,b"bindings.json",&heads)?;
+    save(&work,b"signatures.json",&heads)?;
+    let stats = std::json_members::object(&spans)?;
+    save_pretty(&out,b"spans.json",&stats)?;
+    save_pretty(&out,b"controls.json",&verdicts)?;
+    let mut sums: Vec<u8> = vec_new();
+    totals(&mut sums,b"sail",rows[0],reached[0])?;
+    totals(&mut sums,b"c",rows[1],reached[1])?;
+    let instructions = std::json_members::object(&sums)?;
+    let mut members: Vec<u8> = vec_new();
+    let pins = field(&plan,b"sources")?;
+    add(&mut members,b"sources",&pins,false)?;
+    add(&mut members,b"model",&pin,true)?;
+    tally(&mut members,b"wrappers",names.len())?;
+    let all = declared()?;
+    tally(&mut members,b"signatures",all.len())?;
+    tally(&mut members,b"nodes",made.rows.len())?;
+    let cases = array_offsets(&edits,0)?;
+    tally(&mut members,b"controls",cases.len())?;
+    add(&mut members,b"predicates",b"{\"IsSEE\":\"See\",\"IsUNDEFINED\":\"Undefined\",\"IsUNPREDICTABLE\":\"Unpredictable\",\"IsExceptionTaken\":\"ExceptionTaken\"}",false)?;
+    let scope = field(&plan,b"scope")?;
+    add(&mut members,b"scope",&scope,false)?;
+    add(&mut members,b"instructions",&instructions,false)?;
+    let summary = std::json_members::object(&members)?;
+    save(&work,b"summary.json",&summary)
+}
+
+// Lower the generated program with another body for the repaired wrapper.
+pub fn corrected(plan: &[u8], model: &[u8], derived: &[u8], repair: &[u8], out: &[u8], work: &[u8], why: &mut Vec<u8>) -> Option<()> {
+    let pin = text_field(&plan,b"model")?;
+    let label = std::path::file_name(&model)?;
+    let code = checked(&model,&label,&pin,&mut why)?;
+    let ix = definitions(&code,&mut why)?;
+    let own = bodies(&code,&ix,&mut why)?;
+    let victim = text_field(&plan,b"repair")?;
+    let names = wrapper_names()?;
+    let whole_model = derived.len() > 0;
+    let other = definitions(&derived,&mut why)?;
+    let mut p = control(b"",true);
+    let mut roots: Vec<usize> = vec_new();
+    let mut spans: Vec<u8> = vec_new();
+    let mut rows = 0usize;
+    let mut reached = 0usize;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let raw = if equal(&names[i],&victim) { std::bytes::copy(&repair)? } else { shelf_text(&own.texts,&names[i],&mut why)? };
+        if whole_model {
+            let key = concat(b"z",&names[i])?;
+            let actual = body(&derived,&other,&key,&mut why)?;
+            if !equal(&actual,&raw) { halt(&mut why,b"unrelated edit ",&names[i])?; }
+        }
+        let read = lower_text(&mut p,b"c",&names[i],&raw,&mut why)?;
+        push(&mut roots,read.root)?;
+        add(&mut spans,&names[i],&read.record,false)?;
+        rows = plus(rows,read.rows)?;
+        reached = plus(reached,read.reached)?;
+    }
+    let nodes = graph(&mut p,&names,&roots)?;
+    save(&work,b"graph.json",&nodes.text)?;
+    if whole_model {
+        save_pretty(&out,b"corrected-trees.json",&nodes.text)?;
+        let stats = std::json_members::object(&spans)?;
+        save_pretty(&out,b"corrected-spans.json",&stats)?;
+        let mut members: Vec<u8> = vec_new();
+        let digest = hex(&derived);
+        add(&mut members,b"sha256",&digest,true)?;
+        tally(&mut members,b"size",derived.len())?;
+        tally(&mut members,b"nodes",nodes.nodes)?;
+        tally(&mut members,b"instructions",rows)?;
+        tally(&mut members,b"visited",reached)?;
+        let summary = std::json_members::object(&members)?;
+        save(&work,b"corrected.json",&summary)?;
+    }
+    Some(())
+}
+
+// The byte range of each wrapper, for the instrumentation reader.
+pub fn spans(code: &[u8], only: bool, why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let ix = definitions(&code,&mut why)?;
+    let names = wrapper_names()?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    let mut any = false;
+    for i in 0usize..ix.starts.len() {
+        let name = std::byte_pool::entry(&ix.names,i)?;
+        let mut chosen = !only;
+        if only && name.len() > 1 {
+            for j in 0usize..names.len() { if j < names.len() && equal(&names[j],&name[1..name.len()]) { chosen = true; } }
+        }
+        if chosen {
+            let at = span(&ix,&name)?;
+            if any { put(&mut out,b","); }
+            any = true;
+            let key = std::json_string::encode_ascii(&name)?;
+            put(&mut out,&key);
+            put(&mut out,b":[");
+            number(&mut out,at[0] as u64);
+            put(&mut out,b",");
+            number(&mut out,at[1] as u64);
+            put(&mut out,b"]");
+        }
+    }
+    put(&mut out,b"}");
+    let doc = finish(out)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}
+
+fn listing(items: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let own = std::json_string::encode_ascii(&items[i])?;
+        put(&mut out,&own);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn split_words(given: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut i = 0usize;
+    while i < given.len()
+        decreases given.len()-i
+    {
+        let end = find(&given,b" ",i);
+        if end <= i || end > given.len() { return None; }
+        keep(&mut out,&given[i..end])?;
+        if end == given.len() { break; }
+        i = end+1;
+    }
+    Some(out)
+}
+
+// The repair keeps the order of its procedures and their labels.
+fn ordered(plan: &[u8], names: &[Vec<u8>]) -> Option<bool> uses alloc {
+    let labels = procedures()?;
+    let own = field(&plan,b"procedures")?;
+    let rows = std::json_value::member_offsets(&own,0)?;
+    if rows.len() != names.len() { return Some(false); }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= names.len() { return None; }
+        let key = string(&own,rows[i].key)?;
+        let value = string(&own,rows[i].value)?;
+        let wanted = lookup(&labels,&names[i])?;
+        if !equal(&key,&names[i]) || !equal(&value,&wanted) { return Some(false); }
+    }
+    Some(true)
+}
+
+pub fn agreement(probes: &[u8], repair: &[u8], why: &mut Vec<u8>) -> Option<()> {
+    if probes.len() == 0 { return None; }
+    let names = wrapper_names()?;
+    if ordered(&repair,&names) != Some(true) { halt(&mut why,b"wrong repair procedures",b"")?; }
+    let all = declared()?;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        let mut own = false;
+        for j in 0usize..names.len() { if j < names.len() && equal(&names[j],&all[i]) { own = true; } }
+        if !own {
+            if i >= all.len() { return None; }
+            let kinds = names::signature(&all[i])?;
+            let mut rest: Vec<Vec<u8>> = vec_new();
+            if kinds.len() < 1 { return None; }
+            for j in 1usize..kinds.len() { if j < kinds.len() { keep(&mut rest,&kinds[j])?; } }
+            let given = listing(&rest)?;
+            if kinds.len() < 1 || i >= all.len() { return None; }
+            let returned = std::json_string::encode_ascii(&kinds[0])?;
+            let mut row = writer();
+            put(&mut row,b"[");
+            put(&mut row,&returned);
+            put(&mut row,b",");
+            put(&mut row,&given);
+            put(&mut row,b"]");
+            let value = finish(row)?;
+            add(&mut members,&all[i],&value,false)?;
+        }
+    }
+    let helpers = std::json_members::object(&members)?;
+    let actual = field(&probes,b"helpers")?;
+    let sorted = std::json_order::sorted_ascii(&actual)?;
+    let requests = names::requests()?;
+    let words = split_words(&requests)?;
+    let fields = listing(&words)?;
+    let wrappers_of = listing(&names)?;
+    let given_fields = field(&probes,b"fields")?;
+    let given_names = field(&probes,b"procedures")?;
+    if !equal(&helpers,&sorted) || !equal(&fields,&given_fields) || !equal(&wrappers_of,&given_names) {
+        halt(&mut why,b"probe ABI differs from wrapper reader",b"")?;
+    }
+    Some(())
+}

@@ -1,0 +1,132 @@
+// The names, signatures and constants of the step functions. Generated C
+// prefixes each Sail name with z.
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use terms::lookup;
+use terms::member;
+
+pub fn procedures() -> Option<Vec<u8>> {
+    copy(b"step_model step\n__TopLevel top\n__CycleEnd cycle\n__InstructionExecute instruction\n__CheckForEmulatorTermination termination\n__FetchInstr fetch\n__DefaultCond condition\n__SetThisInstrDetails details\n__DecodeExecute decode\n__TryDecodeExecute attempt\nExecuteA64 a64\nExecuteA32 a32\nExecuteT16 t16\nExecuteT32__1 t32\n")
+}
+
+pub fn requests() -> Option<Vec<u8>> {
+    copy(b"iesb_req take_FIQ take_IRQ take_SE take_vFIQ take_vIRQ take_vSE")
+}
+
+fn rows() -> Option<Vec<u8>> uses alloc {
+    let first = b"step_model __TopLevel __CycleEnd __InstructionExecute CheckPendingOSUnlockCatch CheckPendingResetCatch CheckResetCatch AArch64_CheckPCAlignment AArch32_CheckPCAlignment AArch64_CheckIllegalState AArch32_CheckIllegalState CheckSoftwareStep SPEPreExecution SPEPostExecution SPECycle __UpdateSystemCounter __EndCycle AArch32_PMUCycle AArch64_PMUCycle AArch64_UndefinedFault Unreachable AArch32_ITAdvance SSAdvance|unit|unit\n__TryDecodeExecute __DecodeExecute __CheckForEmulatorTermination|unit|enum z__InstrEnc,uint64_t\n__DefaultCond|uint64_t|enum z__InstrEnc\n__SetThisInstrDetails|unit|enum z__InstrEnc,uint64_t,uint64_t\n__FetchInstr|struct ztuple_z8z5enumz0zz__InstrEnczCz0z5bv32z9|uint64_t\n";
+    let second = b"ExecuteA64 ExecuteA32 ExecuteT16 ExecuteT32__1 PMUEvent UnallocatedA32_Instruction UnallocatedT32_16_Instruction UnallocatedT32_32_Instruction|unit|uint64_t\n__DecodeA64 __DecodeA32 __DecodeT16 __DecodeT32|unit|sail_int,uint64_t\nHalted UsingAArch32 AArch64_ExecutingERETInstr|bool|unit\nEDSCR_read|struct zEDSCR_Type|unit\nEDSCR_write|unit|struct zEDSCR_Type\nThisInstrAddr|void|lbits*,sail_int\nTakePendingInterrupts|bool|struct zInterruptReq\nCreateAccDescIFetch|struct zAccessDescriptor|unit\nSetBTypeCompatible CheckPendingExceptionCatch AArch32_TakePhysicalSErrorException AArch64_TakePhysicalSErrorException|unit|bool\nAArch64_MemSingle_read AArch32_MemSingle_read|void|lbits*,uint64_t,int64_t,struct zAccessDescriptor,bool\n";
+    concat(&first,&second)
+}
+
+fn keep(out: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> uses alloc {
+    let row = copy(&text)?;
+    let room = vec_try_reserve(&mut out,1);
+    if !room { return None; }
+    vec_push(&mut out,row);
+    Some(())
+}
+
+fn split(out: &mut Vec<Vec<u8>>, text: &[u8], mark: &[u8]) -> Option<()> uses alloc {
+    let mut i = 0usize;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        let end = find(&text,&mark,i);
+        if end < i || end > text.len() { return None; }
+        keep(&mut out,&text[i..end])?;
+        if end == text.len() { break; }
+        i = end+1;
+    }
+    Some(())
+}
+
+pub fn declared() -> Option<Vec<Vec<u8>>> {
+    let table = rows()?;
+    let mut lines: Vec<Vec<u8>> = vec_new();
+    split(&mut lines,&table,b"\n")?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let end = find(&lines[i],b"|",0);
+        if end >= lines[i].len() { return None; }
+        split(&mut out,&lines[i][0..end],b" ")?;
+    }
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn signature(name: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let table = rows()?;
+    let mut lines: Vec<Vec<u8>> = vec_new();
+    split(&mut lines,&table,b"\n")?;
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let end = find(&lines[i],b"|",0);
+        if end >= lines[i].len() { return None; }
+        if member(&lines[i][0..end],&name) {
+            let next = find(&lines[i],b"|",end+1);
+            if next <= end || next >= lines[i].len() { return None; }
+            let mut out: Vec<Vec<u8>> = vec_new();
+            keep(&mut out,&lines[i][end+1..next])?;
+            split(&mut out,&lines[i][next+1..lines[i].len()],b",")?;
+            if out.len() < 2 { return None; }
+            return Some(out);
+        }
+    }
+    None
+}
+
+pub fn unconditional(name: &[u8]) -> bool {
+    name.len() > 0 && member(b"__DefaultCond __SetThisInstrDetails __CheckForEmulatorTermination Halted UsingAArch32 EDSCR_read EDSCR_write ThisInstrAddr AArch64_ExecutingERETInstr CreateAccDescIFetch SetBTypeCompatible PMUEvent SPEPreExecution SPECycle __UpdateSystemCounter __EndCycle Unreachable AArch32_ITAdvance SSAdvance",&name)
+}
+
+// The C spelling adds z to the variable and to its field.
+fn plain(name: &[u8], c: bool) -> Option<Vec<u8>> uses alloc {
+    if !c { return copy(&name); }
+    if !starts_with(&name,b"z") { return None; }
+    let dot = find(&name,b".",0);
+    if dot >= name.len() { return copy(&name[1..name.len()]); }
+    if dot < 1 || name.len()-dot < 2 || name[dot+1] != 122 { return None; }
+    concat(&name[1..dot+1],&name[dot+2..name.len()])
+}
+
+pub fn register(name: &[u8], c: bool) -> Option<Vec<u8>> {
+    if name.len() == 0 { return None; }
+    let key = plain(&name,c)?;
+    lookup(b"PSTATE.nRW nrw\nPSTATE.IT it\nPSTATE.T thumb\nPSTATE.BTYPE btype\n__ThisInstrEnc enc\n__ThisInstr opcode\n__currentCond cond\nShouldAdvanceIT advanceIT\nShouldAdvanceSS advanceSS\n__BranchTaken taken\n__ExclusiveMonitorSet exclusive\nBranchtypetaken branch\n_PC pc\nInGuardedPage guarded\nBTypeNext btypeNext\nEDESR.bits edesr\n",&key)
+}
+
+fn small(text: &[u8]) -> Option<u8> {
+    let n = std::decimal::canonical_u64(&text)?;
+    if n > 255 { return None; }
+    Some(n as u8)
+}
+
+pub fn predicate(name: &[u8]) -> Option<u8> {
+    let n = lookup(b"IsSEE 0\nIsUNDEFINED 1\nIsUNPREDICTABLE 2\nIsExceptionTaken 3\n",&name)?;
+    let tag = small(&n)?;
+    if tag > 3 { return None; }
+    Some(tag)
+}
+
+pub fn constant(name: &[u8], c: bool) -> Option<u8> {
+    if name.len() == 0 { return None; }
+    if equal(&name,b"true") { return Some(1); }
+    if equal(&name,b"false") { return Some(0); }
+    let head = if c { 6usize } else { 0usize };
+    if !c || starts_with(&name,b"Kind_z") {
+        if head > name.len() { return None; }
+        match lookup(b"Error_See 0\nError_Undefined 1\nError_Unpredictable 2\nError_ExceptionTaken 3\nError_SError 4\n",&name[head..name.len()]) {
+            Some(n) => { return small(&n); },
+            None => (),
+        }
+    }
+    let from = if c { 1usize } else { 0usize };
+    if from > name.len() || (c && !starts_with(&name,b"z")) { return None; }
+    let n = lookup(b"__A64 0\n__A32 1\n__T16 2\n__T32 3\nBranchType_RESET 9\nBranchType_UNKNOWN 10\nPMU_EVENT_INST_SPEC 27\nPMU_EVENT_INST_RETIRED 8\n",&name[from..name.len()])?;
+    small(&n)
+}
