@@ -493,12 +493,14 @@ fetch_route() {
         ["$!count",["$!text","\n","$f/0"],["$!text","\nfunction ","$"," "]],1]]' m "$modes" f "$tmp/fetch"
     rows "$tmp/request" one '["$!each","$m/3",["lower","sail","$",["$!text","function ","$"," ",
         ["$!at",["$!split","\n}",["$!at",["$!split",["$!text","\nfunction ","$"," "],
-        ["$!text","\n","$f/0"]],1]],0],"\n}"]]]' m "$modes" f "$tmp/fetch"
+        ["$!text","\n","$f/0"]],"/1"]],"/0"],"\n}"]]]' m "$modes" f "$tmp/fetch"
     proof_call "$tmp/tree.sail" step_control batch "$tmp/request"
     rows "$tmp/request" one '["$!each","$m/3",["lower","live","$","$c/{}"]]' m "$modes" c "$tmp/fragments"
     proof_call "$tmp/tree.c" step_control batch "$tmp/request"
-    holds 'unreadable fetch wrapper' '["$!every",["$!chain","$s","$c"],["$!equal","$/0",true]]' \
-        s "$tmp/tree.sail" c "$tmp/tree.c"
+    # Report the first refusal, Sail before C for each name.
+    rows "$tmp/refused" one '["$!where",["$!flatten",["$!each","$s",["$","$c/{@}"]]],
+        ["$!not",["$!equal","$/0",true]]]' s "$tmp/tree.sail" c "$tmp/tree.c"
+    [ "$(proof_archive count "$tmp/refused")" = 0 ] || proof_die "$(proof_value "$tmp/refused" /0/1)"
     # The first name is the dispatch wrapper, whose links go to T16.
     for side in sail c; do
         proof_json "$tmp/tree.$side" /0/1/0 >"$tmp/tree"
