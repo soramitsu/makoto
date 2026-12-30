@@ -1,0 +1,88 @@
+use solver_terms::Terms;
+use solver_terms::blank;
+use instruction_operands::Instruction;
+use instruction_operands::unread;
+
+/// The effect of one instruction as Z3 terms over fresh constants for
+/// the registers before it (pre_x0, pre_sp, pre_q0, pre_nzcv) and for the
+/// values that it reads (read0, read1). Register keys are 0 to 30 for x0
+/// to x30, 31 for sp, 32 to 63 for q0 to q31, 64 for nzcv and 65 for pc.
+/// Every register that is not listed keeps its value.
+pub struct Effect {
+    pub address: u64,
+    pub word: u32,
+    /// Empty, or why the instruction is refused.
+    pub problem: Vec<u8>,
+    /// Registers read, in order of first use.
+    pub inputs: Vec<usize>,
+    before: Vec<usize>,
+    /// Registers written, in order. The first is always pc.
+    pub changes: Vec<usize>,
+    after: Vec<usize>,
+    /// Ordered memory accesses: 1 for a write, then address and value.
+    pub writes: Vec<usize>,
+    pub addresses: Vec<usize>,
+    pub values: Vec<usize>,
+    /// Keys of the address registers plus one, or 0.
+    pub base: usize,
+    pub index: usize,
+    pub conditional: bool,
+}
+
+/// An instruction without changes.
+pub spec fn nothing() -> Effect {
+    Effect { address:0, word:0, problem:[], inputs:[], before:[], changes:[], after:[],
+        writes:[], addresses:[], values:[], base:0, index:0, conditional:false }
+}
+
+spec fn elsewhere() -> Effect {
+    Effect { address:4, word:0, problem:[], inputs:[], before:[], changes:[], after:[],
+        writes:[], addresses:[], values:[], base:0, index:0, conditional:false }
+}
+
+/// Interpret decoded operands. With runtime the instructions of the Rust
+/// runtime are added: strh, adrp, blr and the pinned relaxed ldadd.
+/// None means that memory ran out.
+pub fn effects(t: &mut Terms, ins: &Instruction, runtime: bool) -> Option<Effect> uses alloc
+    ensures match result { Some(e) => e.address == ins.address && e.word == ins.word, None => true, };
+example effects(blank() => blank(),unread(),false) admits Some(nothing());
+example effects(blank() => blank(),unread(),false) forbids Some(elsewhere());
+
+/// The constant for a register before the instruction, if it is read.
+pub fn input(e: &Effect, key: usize) -> Option<usize>
+    ensures match result { Some(_) => key < e.before.len(), None => true, };
+example input(nothing(),0) admits None;
+example input(nothing(),0) forbids Some(0);
+
+/// The term for a register after the instruction, if it is written.
+pub fn change(e: &Effect, key: usize) -> Option<usize>
+    ensures match result { Some(_) => key < e.after.len(), None => true, };
+example change(nothing(),0) admits None;
+example change(nothing(),0) forbids Some(0);
+
+/// Give a register another value after the instruction. Controls use this
+/// to change an effect.
+pub fn set(e: &mut Effect, key: usize, a: usize) -> Option<()> uses alloc
+    ensures match result { Some(_) => key < e.after.len(), None => true, };
+example set(nothing() => nothing(),0,0) admits None;
+example set(nothing() => nothing(),0,0) forbids Some(());
+
+/// The name of a register key.
+pub fn key_name(key: usize) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(text) => key < 66 && text.len() > 0, None => true, };
+example key_name(66) admits None;
+example key_name(66) forbids Some([]);
+
+/// The width of a register key in bits.
+pub fn key_width(key: usize) -> usize
+    ensures result == (if key == 64 { 4 } else if 32 <= key && key < 64 { 128 } else { 64 });
+example key_width(64) admits 4;
+example key_width(64) forbids 64;
+
+/// The key and operand width of a decoded register, or None for one that
+/// the interpretation does not support, such as wsp. The zero registers
+/// have key 66.
+pub fn register_key(reg: usize) -> Option<[usize;2]>
+    ensures match result { Some(p) => p[0] <= 66 && p[1] <= 128, None => true, };
+example register_key(320) admits None;
+example register_key(320) forbids Some([67,32]);

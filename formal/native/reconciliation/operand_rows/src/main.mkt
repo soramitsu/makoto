@@ -1,0 +1,46 @@
+use instruction_operands::decode;
+use instruction_operands::row;
+use std::file_args::read_argument;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+
+fn line(address: u64, word: u32) -> Option<Vec<u8>> uses alloc {
+    let ins = decode(address,word)?;
+    row(&ins)
+}
+
+fn show(out: &mut Writer, address: u64, word: u32) -> bool uses alloc {
+    match line(address,word) {
+        Some(text) => { put(&mut out,&text); true },
+        None => false,
+    }
+}
+
+// One JSON row for each little-endian word of a file, or null. The first
+// word is at address 0x100001000.
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let raw = read_argument(1,268435456)?;
+    if raw.len()%4 != 0 { return None; }
+    for block in 0usize..raw.len()/4096+1 {
+        let mut out = writer();
+        for i in 0usize..1024 {
+            let at = 4096*block+4*i;
+            if at+4 > raw.len() { break; }
+            let word = load32(&raw,at);
+            let address = 4294971392 + (at as u64);
+            let known = show(&mut out,address,word);
+            if !known { put(&mut out,b"null"); }
+            put(&mut out,b"\n");
+        }
+        let text = finish(out)?;
+        print_bytes(&text);
+    }
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => { eprint_bytes(b"usage: operand_rows WORDS\n"); 2 }, }
+}

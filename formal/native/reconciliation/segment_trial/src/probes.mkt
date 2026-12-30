@@ -1,0 +1,79 @@
+// Inputs for the controls of the observer itself.
+use std::byte_writer::writer;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::little_endian::load64;
+
+const BASE: u64 = 0x100174000;
+const STACK: u64 = 0x30ffff000;
+const CAPTURE: u64 = 0x320000000;
+const HEADER: u64 = 0x320002000;
+const RESULT: u64 = 0x330000fa0;
+const COLUMNS: u64 = 0x202000000;
+
+pub fn publication(prefix: &[u8]) -> Option<Vec<u8>> {
+    if prefix.len() != 96 { return None; }
+    let order = [2usize,1,4,3,6,5,9,8,0,7,11,10];
+    let mut out = writer();
+    for j in 0usize..12usize {
+        let i = order[j];
+        if i > 11 { return None; }
+        let word = [load64(&prefix,8*i)];
+        words64_le(&mut out,&word);
+    }
+    let data = finish(out)?;
+    if data.len() == 96 { Some(data) } else { None }
+}
+
+pub fn probe(k: usize) -> Option<Vec<u8>> {
+    if k >= 6 { return None; }
+    let single = k > 0;
+    let steps = if single { 1u64 } else { 11u64 };
+    let segments = if single { 1u64 } else { 2u64 };
+    let stop = BASE+4*steps;
+    let mut out = writer();
+    // Two boundaries for the first program and one for the others.
+    let head = [BASE,stop,steps+1,5,1,segments,0,segments];
+    words64_le(&mut out,&head);
+    // x0 to x2 hold the stack, the byte to store and a scratch word. From
+    // x3 on the bank holds the columns, and x11 the address of a fault.
+    let mut bank = [0u64;98];
+    bank[0] = BASE;
+    bank[1] = STACK;
+    for j in 0usize..8usize { bank[4+j] = COLUMNS+0x1000000*(j as u64); }
+    bank[12] = if k == 1 { STACK+1 } else if k == 2 { CAPTURE } else if k == 3 { RESULT }
+        else if k == 4 { BASE } else { HEADER-1 };
+    words64_le(&mut out,&bank);
+    let maps = [BASE,4096,5,STACK,4096,3,CAPTURE,0x3000,3,RESULT-0xfa0,4096,3,COLUMNS,0x8000000,3];
+    words64_le(&mut out,&maps);
+    let block = [BASE,if single { 8u64 } else { 48u64 }];
+    words64_le(&mut out,&block);
+    if single {
+        let last = [stop];
+        words64_le(&mut out,&last);
+    } else {
+        let stops = [BASE+12,stop];
+        words64_le(&mut out,&stops);
+    }
+    for i in 0usize..segments as usize {
+        let columns = if i == 1 { 8u64 } else { 0u64 };
+        let table = [5+columns,STACK,8,3,RESULT,96,1,CAPTURE,8,1,HEADER,192,1,BASE,8,0];
+        words64_le(&mut out,&table);
+        for j in 0usize..columns as usize {
+            let row = [COLUMNS+0x1000000*(j as u64),8,1];
+            words64_le(&mut out,&row);
+        }
+    }
+    // Two instructions in each word. A nop fills the last one.
+    if single {
+        // ldr x2,[x11] or str x2,[x11]
+        let code = [if k == 2 || k == 3 { 0xd503201ff9000162u64 } else { 0xd503201ff9400162u64 }];
+        words64_le(&mut out,&code);
+    } else {
+        // strh w1,[x0,#2]; strb w1,[x0,#4]; ldr w2,[x0,#4]; ldr x2,[x3] to [x10]
+        let code = [0x3900100179000401u64,0xf9400062b9400402,0xf94000a2f9400082,
+                    0xf94000e2f94000c2,0xf9400122f9400102,0xd503201ff9400142];
+        words64_le(&mut out,&code);
+    }
+    finish(out)
+}

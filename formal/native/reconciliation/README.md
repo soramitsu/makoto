@@ -57,9 +57,9 @@ Set `KAMOTSU` to a compiler built from this checkout. Keep `TOOLS` set
 to the frozen pair used for the archived release. For a standalone check,
 run `sh formal/native/reconciliation/isa_checks/test.sh`. It validates the
 native requests and replays recorded observations without optional tools.
-The live command below exercises the independent Python bindings to
-Capstone, Unicorn, Z3 and SLEIGH. Both use the same
-[Makoto checks](isa_checks/src/main.mkt) for 78 step and circuit
+The [controls](isa_checks/README.md) below ask native readers, the Z3
+command line, the Unicorn library and the SLEIGH engine again. Both use
+the same [Makoto checks](isa_checks/src/main.mkt) for 78 step and circuit
 observations, 38 memory checks, 14 layout and Sail checks, 57 SLEIGH
 observations and 23 counter and report checks. The
 [13 instruction edits](isa_checks/src/steps.mkt) are also used for
@@ -76,8 +76,8 @@ addresses, stack depths, register values and transfer operands.
 It checks the symbolic summaries and rejection transcripts. The primary
 and relocated replays use the same schedule. An independent symbolic
 walk still derives the original entry state at the atomic boundary.
-The live `isa_runtime.py --handler-controls` command runs the edits through
-Capstone and the symbolic memory interpreter. The full qualification
+The [handler command](isa_checks/handler.sh) runs the edits through the
+native decoder and the symbolic memory interpreter. The full qualification
 also checks the digest of the entire generated Lean module.
 
 Run `sh formal/native/reconciliation/image_fields/test.sh` to check
@@ -93,8 +93,14 @@ work=$(mktemp -d)
 python3.12 -m venv "$work/solver"
 py="$work/solver/bin/python"
 "$py" -m pip install z3-solver==5.5.0.0 capstone==5.0.9 unicorn==2.1.4 pypcode==4.1.0
-"$py" -OB "$d/isa_crosscheck.py" --controls all
-"$py" -OB "$d/isa_runtime.py" --handler-controls
+site=$("$py" -c 'import os, unicorn; print(os.path.dirname(os.path.dirname(unicorn.__file__)))')
+sh "$d/isa_checks/tools.sh" "$work/tools"
+sh "$d/pcode_effects/engine.sh" "$site/pypcode" "$work/engine"
+sh "$d/isa_checks/controls.sh" steps "$Z3" "$work/tools" "$site/unicorn"
+for suite in safety architecture external relocated; do
+  sh "$d/isa_checks/controls.sh" "$suite" "$Z3" "$work/tools" "$work/engine"
+done
+sh "$d/isa_checks/handler.sh" "$Z3" "$work/tools"
 commit=329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8
 sail="$work/instrs64.sail"
 curl -fL "https://raw.githubusercontent.com/rems-project/sail-arm/$commit/arm-v9.4-a/src/instrs64.sail" -o "$sail"
@@ -106,22 +112,24 @@ curl -fL "https://raw.githubusercontent.com/rems-project/sail-arm/$commit/arm-v9
 comparisons separately. A missing instruction, mismatched identity,
 unexpected mutation result, undecided solver query or failed Lean check
 stops replay. To isolate an instruction or a failed access check, use
-the individual commands below on the primary chain.
+the individual commands below on the primary chain. Set `PATH_CONTROLS`
+to a built [evidence reader](path_controls), which the last three need.
 
 ```sh
 image="$e/niuepay-collected/chain/measure"
-"$py" -OB "$d/isa_crosscheck.py" --image "$image" --mutations
-"$py" -OB "$d/isa_crosscheck_paths.py" --image "$image" --proof "$work/run/isa-paths"
-"$py" -OB "$d/isa_crosscheck.py" --safety --image "$image" --mutations
-"$py" -OB "$d/isa_sleigh.py" --image "$image" --mutations --sail "$sail" \
-  --proof "$work/run/arch-proofs"
-"$py" -OB "$d/isa_sleigh.py" --relocated --image "$image" --mutations --sail "$sail" \
-  --proof "$work/run/counter-proof" --lean-bin "$LEAN_BIN" --output "$work/slide"
+sh "$d/isa_checks/steps.sh" "$Z3" "$work/tools" "$site/unicorn" "$image" --mutations
+sh "$d/isa_checks/access.sh" "$Z3" "$work/tools" "$image" --mutations >"$work/safety.json"
+sh "$d/isa_checks/layout.sh" "$Z3" "$work/tools" "$image" "$work/safety.json"
+sh "$d/isa_checks/paths.sh" "$Z3" "$work/tools" "$image" "$work/run/isa-paths"
+sh "$d/isa_checks/regions.sh" "$Z3" "$work/tools" "$work/engine" "$sail" "$image" \
+  "$work/run/arch-proofs" --mutations
+sh "$d/isa_checks/relocated.sh" "$Z3" "$work/tools" "$work/engine" "$sail" "$image" \
+  "$work/run/counter-proof" "$work/slide" "$LEAN_BIN" --mutations
 ```
 
 To generate new path certificates separately, pass
-`--cadical "$LEAN_BIN/cadical" --proof "$work/new-paths"` in place of
-the existing proof directory. Replay regenerates every clause set from
+`--cadical "$LEAN_BIN/cadical"` and a new directory in place of the
+existing proof directory. Replay regenerates every clause set from
 the linked instructions before checking its certificate.
 
 ### Relocation and the first shared access
@@ -148,7 +156,7 @@ and enter the 91-word [handler trace](HandlerTrace.lean). This trace
 derives the counter input registers. The [memory theorem](HandlerMemory.lean)
 checks the 608-byte frame, slot initialization, resolver binding site
 and separated address ranges. The [independent trace check](handler_checks/src/main.mkt)
-matches decoded observations and the [symbolic replay](isa_runtime.py)
+matches decoded observations and the [symbolic replay](runtime_analysis/README.md)
 checks the planned transfers across seven blocks, eight loads, 53 stores and 418 initialized
 bytes. The eight relocation modules now produce 33 dependency reports.
 The three failure-site words are already in the closure and the
@@ -180,7 +188,7 @@ outside this result. These checks do not change the S0 release stage.
 
 ### External instruction semantics
 
-With `--sail`, [the architectural comparison](isa_sleigh.py) lifts
+With `--sail`, [the architectural comparison](pcode_effects/README.md) lifts
 1,448 linked words to 9,023 [Ghidra p-code operations](https://ghidra.re/ghidra_docs/languages/html/pcodedescription.html).
 It checks all 1,575 local paths across the instructions. Each word starts
 from arbitrary register values, flags and load results. The comparison
@@ -201,13 +209,13 @@ The audit does not run the Sail interpreter or prove its decoder.
 
 Z3 checks each word. The checker groups up to 32 counterexample formulas
 from the same function with OR, bit-blasts the resulting 47 groups and
-checks a RUP certificate for each. Replaying the last command above
+checks a RUP certificate for each. Running `regions.sh` above again
 regenerates the formulas without CaDiCaL. Passing an unused directory
 and `--cadical "$LEAN_BIN/cadical"` produces new proofs. Omitting
 `--sail` from the combined command skips this extension and the layout
 report. The source receipt and existing Lean theorems remain unchanged.
 
-The [wrapper and handler](isa_runtime.py) account for ten and 91
+The [wrapper and handler](runtime_analysis/README.md) account for ten and 91
 additional words. On success the wrapper restores its stack and returns
 to the saved PC. On assertion failure the interpreter begins with both
 argument pointers and no readable caller stack. It checks the formatting
@@ -245,16 +253,17 @@ and side channels remain outside this result.
   72 lazy bindings. Ad hoc signatures protect integrity
   relative to trusted pins. They do not establish publisher identity.
   All 33 file and literal controls failed at the expected checks.
-* [Independent effects](isa_crosscheck_spec.py). Capstone decodes
-  operands for 281 caller, 77 adapter and 989 batch words. The
-  [step comparison](isa_crosscheck.py) executes 21,552 Unicorn trials
+* [Independent effects](instruction_effects/README.md). A [native
+  decoder](instruction_operands) reads the operands of 281 caller, 77
+  adapter and 989 batch words. The
+  [step comparison](isa_checks/steps.sh) executes 21,552 Unicorn trials
   per image. These finite tests compare registers, vector state,
   flags, PCs and ordered memory events. They cover all 91 conditional
   branches both ways. Thirteen instruction edits produced mismatches.
-  A separate [symbolic comparison](isa_crosscheck_symbolic.py)
+  A separate [symbolic comparison](symbolic_steps/README.md)
   checks 1,242 distinct typed contexts over 2,054 batch word visits,
   including the two flags the batch uses, zero and carry.
-* [Path comparison](isa_crosscheck_paths.py). Execute the decoded
+* [Path comparison](isa_checks/paths.sh). Execute the decoded
   effects directly from entry and the three loop heads. Check the
   256 adjacent comparisons across all 257 kind bytes before abstracting
   the resulting selector count. Check all 60 syntactic paths against
@@ -268,7 +277,7 @@ and side channels remain outside this result.
   and RUP checkers. The selector identities use Z3 separately.
   The replayer reads each bounded regular file once and supplies
   private snapshots to the checker. The report hashes those same bytes.
-* [Memory induction](isa_memory.py). Start with a byte-addressed
+* [Memory induction](access_analysis/README.md). Start with a byte-addressed
   adapter frame and arbitrary lengths. Follow every branch. Prove
   that every incoming loop edge supplies the live registers, saved
   bytes and initialized slots, with strictly advancing bounded cursors
@@ -282,7 +291,7 @@ and side channels remain outside this result.
   The checker treats payload reads and SIMD arithmetic as arbitrary
   for access safety and excludes private address and save-slot values
   from scalar outputs. The separate arithmetic checks establish values.
-* [Caller and adapter](isa_caller.py). Check eleven guard paths for
+* [Caller and adapter](access_analysis/README.md). Check eleven guard paths for
   arbitrary vector lengths. On the million-row layout, derive each
   sliced base, length and pointer from the actual stores. At each call,
   apply the batch frame and publication contract, retaining the exact
@@ -305,7 +314,7 @@ and side channels remain outside this result.
 
 The independent checks rely on the pinned input files, Core projection,
 declared ABI and object layout, valid aligned memory and stable sequential
-execution. Capstone, the two instruction models, Z3, the proof bootstrap
+execution. The decoder, the two instruction models, Z3, the proof bootstrap
 and the checkers remain trusted where used. This is a compositional
 qualification of a specific binary. It leaves a full refinement to an
 complete Arm architectural semantics, arbitrary loader behavior, platform

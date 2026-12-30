@@ -1,0 +1,113 @@
+/// An SMT-LIB 2 script under construction. Every value is a numbered
+/// definition, `v1`, `v2` and so on, written before its first use. A
+/// question gets a line in `notes`, so `answers` can match the output.
+pub struct Script {
+    pub text: Vec<u8>,
+    pub notes: Vec<u8>,
+    /// Why the caller stopped. Empty while the replay goes on.
+    pub refusal: Vec<u8>,
+    pub next: usize,
+}
+
+/// A script that first clears the solver, in one of the two logics and with
+/// a limit for each question.
+pub fn script(integers: bool, seconds: u64) -> Option<Script> uses alloc
+    ensures match result { Some(s) => s.next == 1 && s.refusal.len() == 0, None => true, };
+
+example script(true,60) admits None;
+example script(true,60) forbids Some(Script { text: [], notes: [], refusal: [], next: 2 });
+
+/// Record a refusal. Only the first one is kept.
+pub fn refuse(s: &mut Script, reason: &[u8]) uses alloc
+    ensures old(s).refusal.len() > 0 ==> s.refusal@ == old(s).refusal@;
+
+example refuse(Script { text: [], notes: [], refusal: [65], next: 1 } =>
+    Script { text: [], notes: [], refusal: [65], next: 1 }, b"B");
+example refuse(Script { text: [], notes: [], refusal: [65], next: 1 } =>
+    Script { text: [], notes: [], refusal: [66], next: 1 }, b"B") forbids ();
+
+/// Record a refusal of the form `reason number`.
+pub fn refuse_at(s: &mut Script, reason: &[u8], at: u64) uses alloc
+    ensures old(s).refusal.len() > 0 ==> s.refusal@ == old(s).refusal@;
+
+example refuse_at(Script { text: [], notes: [], refusal: [65], next: 1 } =>
+    Script { text: [], notes: [], refusal: [65], next: 1 }, b"B",3);
+example refuse_at(Script { text: [], notes: [], refusal: [65], next: 1 } =>
+    Script { text: [], notes: [], refusal: [66], next: 1 }, b"B",3) forbids ();
+
+/// Declare a constant and give it a number. Width 0 is Bool, 1000 is Int
+/// and every other width is a bit vector.
+pub fn symbol(s: &mut Script, name: &[u8], suffix: &[u8], width: u32) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i == old(s).next, None => true, };
+
+example symbol(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, b"x", b"", 64) admits None;
+example symbol(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, b"x", b"", 64) forbids Some(2);
+
+/// Define a value of the given width. In the pattern each `%` stands for
+/// the next listed value and each `#` for the next number. Refuse values
+/// that do not exist yet and patterns with a different number of places.
+pub fn define(s: &mut Script, width: u32, pattern: &[u8], values: &[usize], numbers: &[u64]) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i == old(s).next, None => true, };
+
+example define(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, 64, b"%", [1], []) admits None;
+example define(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, 64, b"%", [1], []) forbids Some(9);
+
+/// Apply an operator to any number of values, as in `(and v1 v2)`.
+pub fn gather(s: &mut Script, width: u32, operator: &[u8], values: &[usize]) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i == old(s).next && values.len() > 0, None => true, };
+
+example gather(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, 0, b"and", []) admits None;
+example gather(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, 0, b"and", []) forbids Some(1);
+
+/// Ask whether the claim holds under the facts. The note keeps the kind
+/// of the question and the text of its refusal, to which the reader adds
+/// the solver's verdict.
+pub fn prove(s: &mut Script, facts: &[usize], claim: usize, label: &[u8]) -> Option<()> uses alloc
+    ensures match result { Some(_) => claim < s.next, None => true, };
+
+example prove(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, [], 1, b"x") admits None;
+example prove(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, [], 1, b"x") forbids Some(());
+
+/// The same question with a refusal that does not name the verdict.
+pub fn demand(s: &mut Script, facts: &[usize], claim: usize, label: &[u8]) -> Option<()> uses alloc
+    ensures match result { Some(_) => claim < s.next, None => true, };
+
+example demand(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, [], 1, b"x") admits None;
+example demand(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, [], 1, b"x") forbids Some(());
+
+/// Ask whether the claim holds, without refusing either answer.
+pub fn test(s: &mut Script, facts: &[usize], claim: usize) -> Option<()> uses alloc
+    ensures match result { Some(_) => claim < s.next, None => true, };
+
+example test(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, [], 1) admits None;
+example test(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, [], 1) forbids Some(());
+
+/// Ask whether the facts have a model. Any other answer is a refusal.
+pub fn possible(s: &mut Script, facts: &[usize], label: &[u8]) -> Option<()> uses alloc
+    ensures match result { Some(_) => facts.len() > 0, None => true, };
+
+example possible(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, [], b"x") admits None;
+example possible(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, [], b"x") forbids Some(());
+
+/// Ask whether a path can be taken. An undecided path has its own refusal.
+pub fn reachable(s: &mut Script, facts: &[usize], label: &[u8]) -> Option<()> uses alloc
+    ensures match result { Some(_) => facts.len() > 0, None => true, };
+
+example reachable(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, [], b"x") admits None;
+example reachable(Script { text: [], notes: [], refusal: [], next: 1 } =>
+    Script { text: [], notes: [], refusal: [], next: 1 }, [], b"x") forbids Some(());

@@ -69,8 +69,9 @@ if [ "$control" = 1 ]; then
 fi
 
 # The shared observer talks to Unicorn, the grouped verifier and Sail adapters.
+# UNICORN_SDK names the Unicorn folder with include and lib.
 observe() {
-    "${PYTHON:-python3}" -OB "$here/vector_segmented.py" --seed-observe "$@"
+    sh "$here/vector_segmented.sh" --seed-observe "$@"
 }
 mode=0
 if [ -n "$archive" ]; then

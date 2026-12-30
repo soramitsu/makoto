@@ -7,11 +7,13 @@ Use the environment and measured archives described in the
 ```sh
 d=formal/native/reconciliation
 sh "$d/grouped_project/test.sh"
+export UNICORN_SDK="$sdk" SLEIGH_ENGINE="$work/engine"
 PYTHON="$py" sh "$d/vector_verify.sh" --evidence "$e" --output "$work/linked" \
     --sail "$sail" --proofs "$proofs" --lean-bin "$LEAN_BIN"
 ```
 
-The output directory must be new. The source check can also be run
+Set `sdk` to the installed Unicorn folder. The [engine script](../pcode_effects/engine.sh)
+creates `$work/engine`. The output directory must be new. The source check can also be run
 alone with `--evidence "$e" --source-only`. Use `--sources-only` instead
 to emit the ordered Lean inputs for the segmented proof family.
 

@@ -1,0 +1,180 @@
+// The retail call in 33 segments. One emulator run proposes the states at
+// the 32 boundaries. This program states what the run may do, checks every
+// transition and prepares the replay of each segment in the Sail model.
+mod layout;
+mod probes;
+mod records;
+mod states;
+
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::decimal::argument;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::append;
+use std::little_endian::append_words64;
+use std::little_endian::load64;
+use layout::setup;
+use layout::spans;
+use layout::addresses;
+use layout::parts;
+use layout::boot;
+use layout::opening;
+use probes::probe;
+use probes::publication;
+use states::row;
+use states::follow;
+use states::post;
+use states::entry;
+use states::encoded;
+use records::schedule;
+use records::step;
+use records::actual;
+use records::accesses;
+use records::record;
+use records::document;
+
+fn segment(at: usize) -> Option<usize> uses alloc,env
+    ensures match result { Some(i) => i < 33, None => true, }
+{
+    let n = argument(at,32)?;
+    if n > 32 { return None; }
+    Some(n as usize)
+}
+
+// Part of a file. The system tools copy large files byte by byte.
+fn slice(data: &[u8], at: u64, length: u64) -> Option<Vec<u8>> uses alloc,io {
+    if at > data.len() as u64 || length > data.len() as u64-at {
+        eprint_bytes(b"short file\n");
+        return None;
+    }
+    let start = at as usize;
+    let end = start+length as usize;
+    if start > end || end > data.len() { return None; }
+    copy(&data[start..end])
+}
+
+// The registers at the start of a segment and the address of its end.
+fn bank(i: usize, states: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = row(&states,i)?;
+    let b = row(&states,i+1)?;
+    let mut out = copy(&a[0..784])?;
+    let stop = [load64(&b,0)];
+    let ok = append_words64(&mut out,&stop);
+    if ok { Some(out) } else { None }
+}
+
+// The objects of a segment up to the linked image.
+fn objects(i: usize, states: &[u8], image: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = row(&states,i)?;
+    let head = setup(&image)?;
+    if head.len() < image.len()+200 { return None; }
+    let fixed = head.len()-image.len();
+    let mut out = copy(&a[784..4976])?;
+    let ok = append(&mut out,&head[fixed-200..head.len()]);
+    if ok { Some(out) } else { None }
+}
+
+// The number of objects and their lengths, as memory_footprint reads them.
+fn lengths(i: usize, size: u64) -> Option<Vec<u8>> uses alloc {
+    let rows = spans(i,size)?;
+    let mut out: Vec<u8> = vec_new();
+    let count = [(rows.len()/3) as u64];
+    let ok = append_words64(&mut out,&count);
+    if !ok { return None; }
+    for j in 0usize..rows.len()/3 {
+        if 3*j+1 >= rows.len() { return None; }
+        let part = [rows[3*j+1]];
+        let more = append_words64(&mut out,&part);
+        if !more { return None; }
+    }
+    Some(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"setup") {
+        let image = read_argument(2,540672)?;
+        return setup(&image);
+    }
+    if equal(&mode,b"opening") { return opening(); }
+    if equal(&mode,b"boot") || equal(&mode,b"probe") {
+        let n = argument(2,540672)?;
+        return if equal(&mode,b"boot") { boot(n) } else { probe(n as usize) };
+    }
+    if equal(&mode,b"publication") {
+        let ledger = read_argument(2,96)?;
+        return publication(&ledger);
+    }
+    if equal(&mode,b"slice") {
+        let data = read_argument(2,134217728)?;
+        let at = argument(3,134217728)?;
+        let length = argument(4,134217728)?;
+        return slice(&data,at,length);
+    }
+    if equal(&mode,b"states") {
+        let states = read_argument(2,169184)?;
+        return encoded(&states);
+    }
+    if equal(&mode,b"schedule") {
+        // schedule PLAN DIGEST PREFIXES LENGTH
+        let plan = read_argument(2,1048576)?;
+        let image = path_argument(3)?;
+        let prefixes = read_argument(4,1632)?;
+        let length = argument(5,u64::MAX)?;
+        return schedule(&plan,&image,&prefixes,length);
+    }
+    if equal(&mode,b"document") {
+        // document PLAN IMAGES PREFIXES STATES RECORDS
+        let plan = read_argument(2,1048576)?;
+        let images = read_argument(3,65536)?;
+        let prefixes = read_argument(4,1632)?;
+        let states = read_argument(5,169184)?;
+        let records = read_argument(6,16777216)?;
+        let last = row(&states,33)?;
+        return document(&plan,&images,&prefixes,&last[4880..4976],&records);
+    }
+    let i = segment(2)?;
+    if equal(&mode,b"parts") { return parts(i); }
+    if equal(&mode,b"spans") || equal(&mode,b"lengths") {
+        let size = argument(3,540672)?;
+        return if equal(&mode,b"spans") { addresses(i,size) } else { lengths(i,size) };
+    }
+    let first = read_argument(3,67108864)?;
+    if equal(&mode,b"bank") { return bank(i,&first); }
+    if equal(&mode,b"state") { return row(&first,i+1); }
+    if equal(&mode,b"accesses") { return accesses(&first,i); }
+    if equal(&mode,b"step") { return step(&first,i); }
+    let second = read_argument(4,67108864)?;
+    if equal(&mode,b"follow") {
+        follow(i,&first,&second)?;
+        return copy(b"ok\n");
+    }
+    if equal(&mode,b"entry") {
+        if i%2 != 0 || i/2 >= 16 { return None; }
+        return entry(i/2,&first,&second);
+    }
+    if equal(&mode,b"objects") { return objects(i,&first,&second); }
+    let before = row(&first,i)?;
+    if equal(&mode,b"actual") { return actual(&before,&second); }
+    if equal(&mode,b"post") {
+        // post SEGMENT STATES ACTUAL PREFIXES
+        let prefixes = read_argument(5,1632)?;
+        if second.len() != 4992 { return None; }
+        post(i,&before,&second[16..4992],&prefixes)?;
+        return copy(b"ok\n");
+    }
+    if equal(&mode,b"record") {
+        // record SEGMENT STATES ACTUAL STEP REQUEST RESPONSE MEMORY
+        let trace = read_argument(5,1048576)?;
+        let request = read_argument(6,16777216)?;
+        let response = read_argument(7,16777216)?;
+        let memory = read_argument(8,1048576)?;
+        return record(i,&trace,&before,&second,&request,&response,&memory);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(output) => { print_bytes(&output); 0 }, None => 1, }
+}

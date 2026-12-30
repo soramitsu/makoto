@@ -1,0 +1,121 @@
+// Check the grouped NEON loop, its entry and its commit against linked
+// instructions. This program decodes the words and writes every claim as
+// an SMT-LIB question. A separate solver process answers. The program then
+// replays the same code and reads the answers. The solver, the decoder and
+// this translation are trusted.
+mod forms;
+mod script;
+mod answers;
+mod cuts;
+mod step;
+mod entry;
+mod commit;
+mod jobs;
+mod report;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+use std::decimal::argument;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+use report::Page;
+
+// One decoded word per line. The decoder comparison reads this.
+fn listing(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if code.len() % 4 != 0 || code.len() > 100000000 { return None; }
+    for i in 0usize..code.len()/4 {
+        if 4*i+4 > code.len() { return None; }
+        match forms::form(load32(&code,4*i),0x100000000) {
+            Some(f) => {
+                put(&mut out,&f.op);
+                put(&mut out,b"|");
+                put(&mut out,&f.shape);
+                for k in 0usize..4 { put(&mut out,b"|"); number(&mut out,f.args[k]); }
+                put(&mut out,b"|");
+                number(&mut out,f.base as u64);
+                put(&mut out,b"|");
+                integer(&mut out,f.disp);
+                put(&mut out,b"|");
+                match f.index { Some(x) => number(&mut out,x as u64), None => (), }
+                put(&mut out,b"|");
+                match f.lane { Some(x) => number(&mut out,x), None => (), }
+                if f.flags { put(&mut out,b"|s"); }
+            },
+            None => put(&mut out,b"-"),
+        }
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn suite(name: &[u8]) -> Option<u8> {
+    if equal(&name,b"step") { return Some(0); }
+    if equal(&name,b"entry") { return Some(1); }
+    if equal(&name,b"commit") { return Some(2); }
+    None
+}
+
+// Print the reason of a refusal and stop without output.
+fn page(outcome: Option<Page>) -> Option<Vec<u8>> uses io,alloc {
+    match outcome {
+        Some(p) => {
+            if p.refused { eprint_bytes(&p.data); eprint_bytes(b"\n"); return None; }
+            std::bytes::copy(&p.data)
+        },
+        None => None,
+    }
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"forms") {
+        let code = read_argument(2,67108864)?;
+        return listing(&code);
+    }
+    if equal(&mode,b"bodies") {
+        let which = path_argument(2)?;
+        let part = suite(&which)?;
+        let driver = path_argument(3)?;
+        let selected = read_argument(4,1048576)?;
+        return page(report::bodies(part,&driver,&selected));
+    }
+    if equal(&mode,b"text-size") {
+        let index = read_argument(2,4194304)?;
+        let size = report::text_size(&index)?;
+        return std::decimal::digits(size);
+    }
+    let name = path_argument(2)?;
+    let k = suite(&name)?;
+    let input = read_argument(3,67108864)?;
+    if equal(&mode,b"plan") { return report::plan(&input); }
+    if equal(&mode,b"tally") { return report::tally(k,&input); }
+    if equal(&mode,b"rejections") { return page(report::rejections(&input)); }
+    if equal(&mode,b"report") {
+        // report SUITE IMAGE KIND BODIES RESULTS REJECTED SOLVER
+        let kind = path_argument(4)?;
+        let linked = read_argument(5,1048576)?;
+        let results = read_argument(6,1048576)?;
+        let rejected = read_argument(7,1048576)?;
+        let solver = path_argument(8)?;
+        return page(report::report(k,&kind,&input,&linked,&results,&rejected,&solver));
+    }
+    // questions|results SUITE JOBS CODE BASE TARGET [OUTPUT]
+    let code = read_argument(4,1048576)?;
+    let base = argument(5,u64::MAX)?;
+    let target = argument(6,u64::MAX)?;
+    if equal(&mode,b"questions") { return jobs::questions(k,&input,&code,base,target); }
+    if equal(&mode,b"results") {
+        let output = read_argument(7,67108864)?;
+        return jobs::results(k,&input,&code,base,target,&output);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(output) => { print_bytes(&output); 0 }, None => 1, }
+}

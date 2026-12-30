@@ -2,7 +2,7 @@
 
 Run `sh formal/native/reconciliation/sail_packets/test.sh` with a Kamotsu
 built from this checkout. The [packet reader](src/main.mkt) consumes
-little-endian words. The [host](../vector_segmented.py) in `--continuous` mode supplies three
+little-endian words. The [host](../vector_segmented.sh) in `--continuous` mode supplies three
 caller span descriptors and the lengths of eight columns. Both the
 command and the independently expected opening include a 97-word
 register bank. The reader supplies the stack and poisoned result.

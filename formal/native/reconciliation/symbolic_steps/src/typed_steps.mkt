@@ -1,0 +1,558 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use solver_terms::literal;
+use solver_terms::variable;
+use solver_terms::apply;
+use solver_terms::pair;
+use solver_terms::unary;
+use solver_terms::choose;
+use solver_terms::extract;
+use solver_terms::resize;
+use solver_terms::substitute;
+use solver_terms::width;
+use solver_terms::is;
+use solver_terms::cone;
+use solver_session::distance;
+use solver_session::decide;
+use instruction_effects::input;
+use instruction_effects::change;
+use batch_machine::Jump;
+use batch_machine::fork;
+use batch_machine::machine;
+use batch_machine::loaded;
+use batch_machine::stored;
+use batch_machine::pointer;
+use batch_machine::step;
+use batch_words::MISSING;
+use batch_words::keep;
+
+const WORD: u8 = 0;
+const DESC: u8 = 1;
+const DATA: u8 = 2;
+const STACK: u8 = 3;
+const TOTALS: u8 = 4;
+const UNSET: u8 = 9;
+const NOTHING: usize = 5188146770730811392;
+const SP: usize = 31;
+const NZCV: usize = 64;
+const PC: usize = 65;
+
+fn failure(text: &[u8]) -> Option<Check> uses alloc
+    ensures match result { Some(c) => c.text.len() > 0, None => true, }
+{
+    let copy = std::bytes::copy(&text)?;
+    if copy.len() == 0 { return None; }
+    Some(Check { text:copy, claims:0 })
+}
+
+fn named(t: &mut Terms, prefix: &[u8], index: usize, bits: usize) -> Option<usize> uses alloc {
+    let mut out = writer();
+    put(&mut out,&prefix);
+    number(&mut out,index as u64);
+    let text = finish(out)?;
+    let a = variable(&mut t,&text,bits)?;
+    Some(a)
+}
+
+// The base address of an object, as an independent constant.
+pub fn origin(t: &mut Terms, space: u8, at: usize) -> Option<usize> {
+    if space == DESC { return named(&mut t,b"local_base_desc_",at,64); }
+    if space == DATA { return named(&mut t,b"local_base_data_",at,64); }
+    if space == STACK { return named(&mut t,b"local_base_stack_",at,64); }
+    if space == TOTALS { return named(&mut t,b"local_base_out_",at,64); }
+    None
+}
+
+pub fn physical(t: &mut Terms, value: Value) -> Option<usize> {
+    if value.space == WORD { return Some(value.at); }
+    let base = origin(&mut t,value.space,value.at)?;
+    let offset = literal(&mut t,value.offset as% u64,64)?;
+    let place = pair(&mut t,b"bvadd",base,offset)?;
+    Some(place)
+}
+
+fn renamed(t: &mut Terms, code: usize, prefix: &[u8], index: usize, bits: usize) -> Option<usize> uses alloc {
+    if code == NOTHING || loaded(code).space != WORD { return Some(code); }
+    let a = named(&mut t,&prefix,index,bits)?;
+    Some(a)
+}
+
+// Forget the values of a state and keep which locations hold pointers.
+pub fn typed(t: &mut Terms, before: &Machine) -> Option<Machine> {
+    let mut m = machine(before.frame)?;
+    m.sp = before.sp;
+    m.floor = before.floor;
+    for r in 0usize..before.x.len() {
+        let code = renamed(&mut t,before.x[r],b"local_x",r,64)?;
+        if r < m.x.len() { m.x[r] = code; }
+    }
+    for r in 0usize..before.v.len() {
+        let code = renamed(&mut t,before.v[r],b"local_q",r,128)?;
+        if r < m.v.len() { m.v[r] = code; }
+    }
+    for k in 0usize..before.stack.len() {
+        let code = renamed(&mut t,before.stack[k],b"local_stack",k,64)?;
+        if k < m.stack.len() { m.stack[k] = code; }
+    }
+    for k in 0usize..before.out.len() {
+        let code = renamed(&mut t,before.out[k],b"local_out",k,64)?;
+        if k < m.out.len() { m.out[k] = code; }
+    }
+    let flags = variable(&mut t,b"local_nzcv",4)?;
+    let zero = flag(&mut t,flags,2)?;
+    let carry = flag(&mut t,flags,1)?;
+    m.zero = zero;
+    m.carry = carry;
+    if m.sp != before.sp || m.frame != before.frame { return None; }
+    Some(m)
+}
+
+fn flag(t: &mut Terms, state: usize, at: usize) -> Option<usize> uses alloc {
+    let one = extract(&mut t,at,at,state)?;
+    let set = literal(&mut t,1,1)?;
+    let a = pair(&mut t,b"=",one,set)?;
+    Some(a)
+}
+
+pub fn surroundings(t: &mut Terms, kinds: &[usize], entry: bool) -> Option<Fixed> {
+    let mut lengths = [0usize;8];
+    let mut opening = [0usize;12];
+    let mut row = [0usize;8];
+    for i in 0usize..8 {
+        let a = named(&mut t,b"local_len",i,64)?;
+        let bits = if i == 0 || i == 7 { 8usize } else { 64usize };
+        let b = named(&mut t,b"local_row",i,bits)?;
+        lengths[i] = a;
+        row[i] = b;
+    }
+    for i in 0usize..12 {
+        let a = named(&mut t,b"local_opening",i,64)?;
+        opening[i] = a;
+    }
+    // The three cut invariants place the row cursor in X8.
+    let cursor = named(&mut t,b"local_x",8,64)?;
+    let index = if entry { MISSING } else { cursor };
+    let bytes = batch_words::copied(&kinds)?;
+    Some(Fixed { lengths:lengths, opening:opening, row:row, index:index, kinds:bytes })
+}
+
+// The value of a register as the effects see it.
+pub fn seen(t: &mut Terms, m: &Machine, key: usize) -> Option<usize> {
+    if key == NZCV { let a = variable(&mut t,b"local_nzcv",4)?; return Some(a); }
+    if key == SP { return physical(&mut t,pointer(STACK,0,m.sp)); }
+    if key < 31 {
+        if key >= m.x.len() { return None; }
+        let value = loaded(m.x[key]);
+        if value.space == UNSET { return None; }
+        return physical(&mut t,value);
+    }
+    if key >= 64 || key < 32 || key-32 >= m.v.len() { return None; }
+    let value = loaded(m.v[key-32]);
+    if value.space == UNSET { return None; }
+    let plain = physical(&mut t,value)?;
+    let full = resize(&mut t,plain,128)?;
+    Some(full)
+}
+
+// The value at i. Nothing is outside the list.
+fn item(list: &[usize], i: usize) -> usize { if i < list.len() { list[i] } else { NOTHING } }
+
+// A slot of the frame or of the published totals. The stack slot k is k
+// words below the initial stack pointer. Bank 2 has no slot.
+#[derive(Copy)]
+struct Slot { bank: u8, k: usize }
+
+fn slots(m: &Machine) -> usize { m.stack.len() +% m.out.len() }
+
+fn nowhere() -> Slot { Slot { bank:2, k:0 } }
+
+fn slot(s: &mut Session, m: &Machine, address: usize) -> Option<Slot> uses alloc,io {
+    let stack = origin(&mut s.terms,STACK,0)?;
+    let below = distance(&mut s,address,stack)?;
+    if below.known {
+        if below.value > 0 || below.value < -65536 || below.value%8 != 0 { return Some(nowhere()); }
+        let k = ((0i64-below.value)/8) as usize;
+        if k >= m.stack.len() { return Some(nowhere()); }
+        return Some(Slot { bank:0, k:k });
+    }
+    let totals = origin(&mut s.terms,TOTALS,0)?;
+    let above = distance(&mut s,address,totals)?;
+    if !above.known || above.value < 0 || above.value >= 96 || above.value%8 != 0 { return Some(nowhere()); }
+    let j = (above.value/8) as usize;
+    if j >= m.out.len() { return Some(nowhere()); }
+    Some(Slot { bank:1, k:j })
+}
+
+fn held(m: &Machine, at: Slot) -> usize {
+    if at.bank == 0 && at.k < m.stack.len() { return m.stack[at.k]; }
+    if at.bank == 1 && at.k < m.out.len() { return m.out[at.k]; }
+    NOTHING
+}
+
+fn change_slot(m: &mut Machine, at: Slot, code: usize) {
+    if at.bank == 0 && at.k < m.stack.len() { m.stack[at.k] = code; }
+    if at.bank == 1 && at.k < m.out.len() { m.out[at.k] = code; }
+}
+
+fn listed(list: &[usize], value: usize) -> bool {
+    for i in 0usize..list.len() { if list[i] == value { return true; } }
+    false
+}
+
+fn code_of(at: Slot) -> usize { at.k%65536*2 + (at.bank as usize)%2 }
+
+fn slot_of(code: usize) -> Slot { Slot { bank:(code%2) as u8, k:code/2 } }
+
+// Repeat one word on a state whose slots hold other constants, except for
+// those in kept.
+fn marked(t: &mut Terms, f: &Fixed, prior: &Machine, pc: i64, word: u32, kept: &[usize]) -> Option<Machine> uses alloc {
+    let mut m = fork(&prior)?;
+    for i in 0usize..slots(&m) {
+        let at = if i < m.stack.len() { Slot { bank:0, k:i } } else { Slot { bank:1, k:i -% m.stack.len() } };
+        if !listed(&kept,code_of(at)) {
+            let a = named(&mut t,b"marker",i,64)?;
+            change_slot(&mut m,at,a);
+        }
+    }
+    let jump = step(&mut t,&f,&mut m,pc,word)?;
+    Some(m)
+}
+
+fn same_registers(a: &Machine, b: &Machine) -> bool {
+    if a.x.len() != b.x.len() || a.v.len() != b.v.len() { return false; }
+    for i in 0usize..a.x.len() { if i < b.x.len() && a.x[i] != b.x[i] { return false; } }
+    for i in 0usize..a.v.len() { if i < b.v.len() && a.v[i] != b.v[i] { return false; } }
+    true
+}
+
+// The slots that a word writes, found by its trace on marked slots.
+fn stores(t: &mut Terms, f: &Fixed, prior: &Machine, pc: i64, word: u32) -> Option<Vec<usize>> uses alloc {
+    let nothing: Vec<usize> = vec_new();
+    let after = marked(&mut t,&f,&prior,pc,word,&nothing)?;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..slots(&prior) {
+        let at = if i < prior.stack.len() { Slot { bank:0, k:i } } else { Slot { bank:1, k:i -% prior.stack.len() } };
+        let a = named(&mut t,b"marker",i,64)?;
+        let live = at.bank == 1 || (at.k as% i64) *% (-8i64) >= after.sp;
+        if live && held(&after,at) != a { keep(&mut out,code_of(at))?; }
+    }
+    Some(out)
+}
+
+// Whether a word reads exactly the slots in list. Every other slot may
+// hold anything, and a change to one of these changes a register.
+fn reads_only(t: &mut Terms, f: &Fixed, prior: &Machine, after: &Machine, pc: i64, word: u32, list: &[usize]) -> Option<bool> uses alloc {
+    let twin = marked(&mut t,&f,&prior,pc,word,&list)?;
+    if !same_registers(&twin,&after) { return Some(false); }
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let mut m = fork(&prior)?;
+        let a = named(&mut t,b"marker",i,64)?;
+        change_slot(&mut m,slot_of(list[i]),a);
+        let jump = step(&mut t,&f,&mut m,pc,word)?;
+        if same_registers(&m,&after) { return Some(false); }
+    }
+    Some(true)
+}
+
+// The number of slots and descriptor fields that a word reads. Another
+// value in a slot, or another descriptor, reaches a register.
+fn loads(t: &mut Terms, f: &Fixed, prior: &Machine, after: &Machine, pc: i64, word: u32) -> Option<usize> uses alloc {
+    let nothing: Vec<usize> = vec_new();
+    let twin = marked(&mut t,&f,&prior,pc,word,&nothing)?;
+    let mut roots: Vec<usize> = vec_new();
+    for r in 0usize..twin.x.len() {
+        if r < prior.x.len() && item(&twin.x,r) != prior.x[r] && loaded(item(&twin.x,r)).space == WORD { keep(&mut roots,item(&twin.x,r))?; }
+    }
+    for r in 0usize..twin.v.len() {
+        if r < prior.v.len() && item(&twin.v,r) != prior.v[r] && loaded(item(&twin.v,r)).space == WORD { keep(&mut roots,item(&twin.v,r))?; }
+    }
+    let mut count = 0usize;
+    if roots.len() > 0 {
+        let nodes = cone(&mut t,&roots)?;
+        for i in 0usize..slots(&prior) {
+            let a = named(&mut t,b"marker",i,64)?;
+            if listed(&nodes,a) { count = count +% 1; }
+        }
+    }
+    let mut other = fork(&prior)?;
+    for r in 0usize..other.x.len() {
+        let value = loaded(item(&other.x,r));
+        if value.space == DESC && r < other.x.len() { other.x[r] = stored(pointer(DESC,(value.at +% 1)%8,value.offset)); }
+    }
+    let jump = step(&mut t,&f,&mut other,pc,word)?;
+    for r in 0usize..other.x.len() {
+        if r < after.x.len() && other.x[r] != after.x[r] && loaded(after.x[r]).space != DESC { count = count +% 1; }
+    }
+    Some(count)
+}
+
+// The transfers of one word: count pieces of size bytes.
+#[derive(Copy)]
+struct Trace { write: bool, size: usize, count: usize }
+
+// Divide the transfers of an effect into the pieces of the machine. The
+// result is empty or a refusal.
+fn divided(t: &Terms, e: &Effect, trace: Trace) -> Option<Vec<u8>> uses alloc {
+    let mut left = trace.count;
+    if trace.size == 0 { return None; }
+    for i in 0usize..e.writes.len() {
+        if i >= e.writes.len() || i >= e.values.len() { return None; }
+        let bits = width(&t,e.values[i])?;
+        let write = e.writes[i] != 0;
+        for n in 0usize..16 {
+            if n *% trace.size < bits/8 {
+                if left == 0 { return std::bytes::copy(b"missing typed memory event"); }
+                if write != trace.write || (n+1) *% trace.size > bits/8 { return std::bytes::copy(b"unexpected typed access direction or width"); }
+                left = left-1;
+            }
+        }
+    }
+    if left != 0 { return std::bytes::copy(b"extra typed memory event"); }
+    Some(vec_new())
+}
+
+fn same_sets(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if !listed(&b,a[i]) { return false; } }
+    true
+}
+
+// Every live slot must hold its last store or its original value.
+pub fn unrecorded(prior: &Machine, after: &Machine, written: &[usize]) -> bool {
+    if prior.stack.len() != after.stack.len() || prior.out.len() != after.out.len() { return true; }
+    for i in 0usize..slots(&prior) {
+        let at = if i < prior.stack.len() { Slot { bank:0, k:i } } else { Slot { bank:1, k:i -% prior.stack.len() } };
+        let live = at.bank == 1 || (at.k as% i64) *% (-8i64) >= after.sp;
+        let now = held(&after,at);
+        if listed(&written,code_of(at)) { if now == NOTHING { return true; } }
+        else if live { if now != held(&prior,at) { return true; } }
+        else if now != NOTHING { return true; }
+    }
+    false
+}
+
+struct Bindings { from: Vec<usize>, to: Vec<usize> }
+
+fn lift(t: &mut Terms, b: &Bindings, a: usize) -> Option<usize> uses alloc {
+    if b.from.len() == 0 { return Some(a); }
+    let value = substitute(&mut t,a,&b.from,&b.to)?;
+    Some(value)
+}
+
+fn claim(t: &mut Terms, claims: &mut Vec<usize>, a: usize, b: usize) -> Option<()> uses alloc {
+    let same = pair(&mut t,b"=",a,b)?;
+    keep(&mut claims,same)
+}
+
+// A vector or column read of the data. The machine names its bytes in
+// reads or its two claims in safety.
+fn data_read(t: &mut Terms, f: &Fixed, m: &Machine, claims: &mut Vec<usize>) -> Option<[usize;2]> uses alloc {
+    let mut lo = 0usize;
+    let mut count = 0usize;
+    let mut last = 0usize;
+    for i in 0usize..m.reads.len() {
+        if m.reads[i] != 0 { if count == 0 { lo = i; } count = count +% 1; last = i; }
+    }
+    if count > 0 {
+        if (count != 1 && count != 16) || last -% lo +% 1 != count || m.safety.len() != 1 || last >= f.kinds.len() { return None; }
+        let mut data = item(&f.kinds,lo);
+        for i in 0usize..f.kinds.len() {
+            if i > lo && i <= last { let joined = pair(&mut t,b"concat",item(&f.kinds,i),data)?; data = joined; }
+        }
+        let base = origin(&mut t,DATA,0)?;
+        let offset = literal(&mut t,lo as u64,64)?;
+        let address = pair(&mut t,b"bvadd",base,offset)?;
+        let end = literal(&mut t,(last+1) as u64,64)?;
+        let inside = pair(&mut t,b"bvuge",f.lengths[0],end)?;
+        claim(&mut t,&mut claims,m.safety[0],inside)?;
+        return Some([address,data]);
+    }
+    if m.safety.len() != 2 || f.index == MISSING { return None; }
+    let mut col = 8usize;
+    for r in 0usize..m.x.len() {
+        let value = loaded(m.x[r]);
+        if value.space == WORD {
+            for j in 0usize..8 {
+                let full = resize(&mut t,f.row[j],64)?;
+                if full == value.at { if col != 8 && col != j { return None; } col = j; }
+            }
+        }
+    }
+    if col >= 8 { return None; }
+    let base = origin(&mut t,DATA,col)?;
+    let size = if col == 0 || col == 7 { 1u64 } else { 8u64 };
+    let stride = literal(&mut t,size,64)?;
+    let offset = pair(&mut t,b"bvmul",f.index,stride)?;
+    let address = pair(&mut t,b"bvadd",base,offset)?;
+    keep(&mut claims,m.safety[0])?;
+    let inside = pair(&mut t,b"bvult",f.index,f.lengths[col])?;
+    claim(&mut t,&mut claims,m.safety[1],inside)?;
+    Some([address,f.row[col]])
+}
+
+pub fn equivalent(s: &mut Session, f: &Fixed, before: &Machine, pc: usize, word: u32, e: &Effect) -> Option<Check> {
+    let prior = typed(&mut s.terms,&before)?;
+    let mut m = typed(&mut s.terms,&before)?;
+    if pc > 1048576 { return None; }
+    let taken = step(&mut s.terms,&f,&mut m,pc as i64,word);
+    let next = match taken {
+        Some(jump) => jump,
+        None => { return failure(&m.reason); },
+    };
+    let written = stores(&mut s.terms,&f,&prior,pc as i64,word)?;
+    if unrecorded(&prior,&m,&written) { return failure(b"unexpected live memory cells"); }
+    let mut claims: Vec<usize> = vec_new();
+    let mut b = Bindings { from:vec_new(), to:vec_new() };
+    for i in 0usize..e.inputs.len() {
+        if i >= e.inputs.len() { return None; }
+        let name = input(&e,e.inputs[i])?;
+        let bound = seen(&mut s.terms,&prior,e.inputs[i]);
+        let value = match bound {
+            Some(a) => a,
+            None => { return failure(b"uninitialized register"); },
+        };
+        keep(&mut b.from,name)?;
+        keep(&mut b.to,value)?;
+    }
+    let mut good = true;
+    let mut read_slots: Vec<usize> = vec_new();
+    let mut write_slots: Vec<usize> = vec_new();
+    let special = m.safety.len() > 0;
+    if special {
+        let access = data_read(&mut s.terms,&f,&m,&mut claims)?;
+        let whole = width(&s.terms,access[1])?;
+        let text = divided(&s.terms,&e,Trace { write:false, size:whole/8, count:1 })?;
+        if text.len() > 0 { return failure(&text); }
+        if e.addresses.len() != 1 || e.values.len() != 1 { return None; }
+        let address = lift(&mut s.terms,&b,e.addresses[0])?;
+        claim(&mut s.terms,&mut claims,address,access[0])?;
+        keep(&mut b.from,e.values[0])?;
+        keep(&mut b.to,access[1])?;
+    } else {
+        let mut count = written.len();
+        if count == 0 { let n = loads(&mut s.terms,&f,&prior,&m,pc as i64,word)?; count = n; }
+        let text = divided(&s.terms,&e,Trace { write:written.len() > 0, size:8, count:count })?;
+        if text.len() > 0 { return failure(&text); }
+    }
+    for i in 0usize..e.writes.len() {
+        if special { break; }
+        if i >= e.writes.len() || i >= e.addresses.len() || i >= e.values.len() { return None; }
+        let bits = width(&s.terms,e.values[i])?;
+        if bits != 64 && bits != 128 { return None; }
+        let start = lift(&mut s.terms,&b,e.addresses[i])?;
+        let mut parts = [0usize;2];
+        for n in 0usize..bits/64 {
+            if n >= 2 { return None; }
+            let offset = literal(&mut s.terms,8*(n as u64),64)?;
+            let address = pair(&mut s.terms,b"bvadd",start,offset)?;
+            let at = slot(&mut s,&prior,address)?;
+            let mut value = MISSING;
+            let mut here = MISSING;
+            if at.bank < 2 {
+                let space = if at.bank == 0 { STACK } else { TOTALS };
+                let base = origin(&mut s.terms,space,0)?;
+                let away = if at.bank == 0 { (at.k as% u64) *% 18446744073709551608 } else { (at.k as% u64) *% 8 };
+                let delta = literal(&mut s.terms,away,64)?;
+                let place = pair(&mut s.terms,b"bvadd",base,delta)?;
+                here = place;
+                let mut code = held(&prior,at);
+                if e.writes[i] != 0 { code = held(&m,at); }
+                if code != NOTHING { let a = physical(&mut s.terms,loaded(code))?; value = a; }
+                else if at.bank == 1 && e.writes[i] == 0 && at.k < 12 { value = f.opening[at.k]; }
+                if e.writes[i] != 0 { keep(&mut write_slots,code_of(at))?; }
+                else { keep(&mut read_slots,code_of(at))?; }
+            } else if e.writes[i] == 0 {
+                // A field of a descriptor, which the machine never changes.
+                for d in 0usize..8 {
+                    let base = origin(&mut s.terms,DESC,d)?;
+                    let gap = distance(&mut s,address,base)?;
+                    if gap.known && (gap.value == 0 || gap.value == 8) {
+                        here = address;
+                        if gap.value == 8 { value = f.lengths[d]; }
+                        else { let a = physical(&mut s.terms,pointer(DATA,d,0))?; value = a; }
+                    }
+                }
+            }
+            if here == MISSING || value == MISSING {
+                good = false;
+                let other = literal(&mut s.terms,0,64)?;
+                here = other;
+                value = other;
+            }
+            claim(&mut s.terms,&mut claims,address,here)?;
+            parts[n] = value;
+        }
+        let mut joined = parts[0];
+        if bits == 128 { let both = pair(&mut s.terms,b"concat",parts[1],parts[0])?; joined = both; }
+        if e.writes[i] != 0 {
+            let value = lift(&mut s.terms,&b,e.values[i])?;
+            claim(&mut s.terms,&mut claims,value,joined)?;
+        } else {
+            keep(&mut b.from,e.values[i])?;
+            keep(&mut b.to,joined)?;
+        }
+    }
+    if !special {
+        if !same_sets(&written,&write_slots) { good = false; }
+        let exact = reads_only(&mut s.terms,&f,&prior,&m,pc as i64,word,&read_slots)?;
+        if !exact { good = false; }
+    }
+    if !good { return failure(b"symbolic effects differ"); }
+    compare(&mut s,&prior,&m,&next,pc,&e,&b,&mut claims)
+}
+
+// Check all potentially changed registers, including any extra destination
+// in either interpreter. D writes zero the upper Q bits.
+fn compare(s: &mut Session, prior: &Machine, m: &Machine, next: &Jump, pc: usize, e: &Effect, b: &Bindings, claims: &mut Vec<usize>) -> Option<Check> uses alloc,io
+    ensures match result { Some(c) => c.text.len() > 0 || c.claims > 0, None => true, }
+{
+    for key in 0usize..PC {
+        let term = match change(&e,key) { Some(a) => a, None => MISSING, };
+        let mut wanted = key == SP || key == NZCV || term != MISSING;
+        if key < 31 && key < m.x.len() && key < prior.x.len() && m.x[key] != prior.x[key] { wanted = true; }
+        if key > 31 && key < 64 && key-32 < m.v.len() && key-32 < prior.v.len() && m.v[key-32] != prior.v[key-32] { wanted = true; }
+        if wanted {
+            let mut expected = 0usize;
+            if term != MISSING { let a = lift(&mut s.terms,&b,term)?; expected = a; }
+            else {
+                let kept = seen(&mut s.terms,&prior,key);
+                expected = match kept { Some(a) => a, None => { return failure(b"uninitialized register"); } };
+            }
+            if key == NZCV {
+                // The batch proof projects only the carry and zero flags.
+                let zero = flag(&mut s.terms,expected,2)?;
+                let carry = flag(&mut s.terms,expected,1)?;
+                claim(&mut s.terms,&mut claims,zero,m.zero)?;
+                claim(&mut s.terms,&mut claims,carry,m.carry)?;
+            } else {
+                let left = seen(&mut s.terms,&m,key);
+                let actual = match left { Some(a) => a, None => { return failure(b"uninitialized register"); } };
+                claim(&mut s.terms,&mut claims,expected,actual)?;
+            }
+        }
+    }
+    let term = change(&e,PC)?;
+    let expected = lift(&mut s.terms,&b,term)?;
+    let mut target = literal(&mut s.terms,e.address +% 4,64)?;
+    if next.kind != 0 {
+        if next.target == -1 { let back = seen(&mut s.terms,&prior,30)?; target = back; }
+        else {
+            let distance = (next.target -% (pc as% i64)) *% 4;
+            let there = literal(&mut s.terms,e.address +% (distance as% u64),64)?;
+            if next.kind == 1 { target = there; }
+            else { let either = choose(&mut s.terms,next.test,there,target)?; target = either; }
+        }
+    }
+    claim(&mut s.terms,&mut claims,expected,target)?;
+    if claims.len() == 0 { return None; }
+    let whole = apply(&mut s.terms,b"and",&claims,0,0)?;
+    let wrong = unary(&mut s.terms,b"not",whole)?;
+    let question = [wrong];
+    let answer = decide(&mut s,&question,10000)?;
+    if answer == 2 { return failure(b"unresolved symbolic comparison"); }
+    if answer == 1 { return failure(b"symbolic effects differ"); }
+    Some(Check { text:vec_new(), claims:claims.len() })
+}

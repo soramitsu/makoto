@@ -1,6 +1,7 @@
 #!/bin/sh
 # Use sparse data and recorded solver observations. Never execute image bytes.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
@@ -55,6 +56,10 @@ test "$(digest masks)" = 502c1d9952d34b499ddc2c80f8a89374a8e00ece8f90b7f9d70b57d
 printf 'modeled batch' >modeled
 "$bin" caller-report caller modeled isa >summary
 test "$(digest summary)" = 2b78238e06dedd3dbc8611e73ff9ad11c269866f884449cbf7a65e103e2f131a
+# The Makoto observer names the SLEIGH sources and the solver only.
+jq '.versions = {pypcode:"4.1.0",z3:"5.5.0"}' isa >sources
+"$bin" caller-report caller modeled sources >out
+jq -cj '.versions = {pypcode:"4.1.0",z3:"5.5.0"}' summary | cmp - out
 reject '' caller-plan short
 reject '' caller-fetch caller fetches short
 reject '' caller-fetch changed fetches "$table"
@@ -70,11 +75,12 @@ for change in 'del(.[0])' '.[0][0]=[661]' '.[1][0]=[83,84]' '.[2][0]=[525]' \
 done
 for change in 'del(.costs[2])' '.costs[0][1]=0' '.costs[478][2]=1' '.model.language="other"' \
               'del(.certificates["closure-0-31"])' '.certificates["counter-0-19"][0]="wrong"' \
-              '.certificates.other=[]' 'del(.versions.capstone)' '.decoded[459][1].Rt=8'; do
+              '.certificates.other=[]' 'del(.versions.capstone)' '.decoded[459][1].Rt=8' \
+              'del(.versions.pypcode)' '.versions = {pypcode:"4.1.0",capstone:"5.0.9"}' '.versions = {pypcode:"",z3:"5.5.0"}'; do
     jq "$change" isa >bad
     reject '' caller-report caller modeled bad
 done
-echo 'Checked all 479 fetches, 17 proof jobs and 27 altered caller inputs.'
+echo 'Checked all 479 fetches, 17 proof jobs and 30 altered caller inputs.'
 
 gzip -dc "$fixtures/linked.gz" >chain
 gzip -dc "$fixtures/bodies.gz" >bodies
