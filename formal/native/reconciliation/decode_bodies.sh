@@ -85,6 +85,8 @@ ask() {
         exit 1
     fi
 }
+# The tags are places in these two lists.
+ask "$join" lists "$names/targets.json" "$names/enums.json" >/dev/null
 # The refusal of a command as a JSON string, or an empty one.
 reason() {
     if "$@" >"$work/accepted" 2>"$work/error"; then printf '""'
@@ -97,7 +99,7 @@ execution() {
 replay() {
     mkdir "$2"
     "$kernel" plan "$1" "$2" >"$2/plan"
-    sh "$here/kernel_bundle/collect.sh" "$2" "$tools" "$3" "$4" "$5"
+    sh "$here/kernel_bundle/collect.sh" "$2" "$tools" "$3" "$4" "$5" || fail 'incomplete kernel replay'
     "$carry" reports "$2" "$1" "$2/complete" >"$work/reports"
 }
 
@@ -116,6 +118,7 @@ dispatch=${DISPATCH_TABLES:-$(tool dispatch_tables)}
 direct_sources "$bundle" "$work/base"
 if test -n "$sail"; then
     observe
+    reported 'changed symbolic execution observations'
     if test "$controls" = yes; then body_controls; fi
     raw=$work/bodies effect=$work/effect-files
 else

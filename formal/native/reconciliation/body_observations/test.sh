@@ -50,6 +50,14 @@ same "$tmp/nodes" nodes effects.json
 "$bin" requests pairs.json collected.json >"$tmp/request"
 jq -e --slurpfile a pairs.json --slurpfile b collected.json '. == [$a[0][1],$b[0][1]]' "$tmp/request" >/dev/null
 refuse 'incomplete decode' forms collected.json
+echo '[35,29]' >"$tmp/counts"
+same "$tmp/counts" lists "$names/targets.json" "$names/enums.json"
+for edit in '.[1:]' '.[1] = .[0]' '. + ["other"]' '.[0] = 0'; do
+    jq -c "$edit" "$names/targets.json" >"$tmp/bad"
+    refuse 'invalid decoder target list' lists "$tmp/bad" "$names/enums.json"
+    jq -c "$edit" "$names/enums.json" >"$tmp/bad"
+    refuse 'invalid decoder enumeration' lists "$names/targets.json" "$tmp/bad"
+done
 refuse '' paths "$names/enums.json" selected.json answers.json
 sed 's/return result;/return result/' pairs.json >"$tmp/pairs"
 refuse "expected ;, found ['}', '<end>']" paths "$names/enums.json" selected.json "$tmp/pairs"
@@ -193,7 +201,8 @@ jq -r '.cases[]' "$here/fixtures/memory.json" | while read -r byte; do
     # shellcheck disable=SC2059
     printf "\\$(printf %03o "$byte")"
 done >cases
-"$bin" memory-guards guard_sources.want rows.want guards cases >schedule
+echo '{"initial":{"SCTLR_EL1":5},"samples":1}' >retail
+"$bin" memory-guards guard_sources.want rows.want guards cases retail >schedule
 "$bin" memory-part schedule 0 >request
 jq -e 'map(.[3]) == [true,true]' request >/dev/null
 execute projections request >projected
@@ -228,6 +237,20 @@ refuse 'bad single size' memory-partitions bad
 refuse 'changed observation archive' memory-inputs inputs "$names/targets.json" inputs inputs inputs
 refuse 'changed base helpers' memory-base inputs inputs inputs
 refuse '' memory-union helpers helpers
+# The unedited profile must be accepted.
+"$bin" memory-profile base retail >request
+jq -e --slurpfile base base '. == [$base[0][1], [null], {"SCTLR_EL1": 5}]' request >/dev/null
+execute profiles request >answers
+"$bin" memory-profiled answers >/dev/null
+for change in '["wrong profile EL"]' '["wrong profile EL",""]' '["",""]' '[]' '[null]' '""'; do
+    echo "$change" >bad
+    reason=
+    [ "$change" != '["wrong profile EL"]' ] || reason='wrong profile EL'
+    refuse "$reason" memory-profiled bad
+done
+echo '{"samples":1}' >bad
+refuse '' memory-profile base bad
+refuse '' memory-guards guard_sources.want rows.want guards cases bad
 cd "$here/fixtures"
 
 echo "Compared the driver steps for one decoder and one routine, with $n exact answers and refusals."

@@ -368,6 +368,41 @@ pub fn base(text: &[u8], model: &[u8], spans: &[u8]) -> Option<Vec<u8>> {
     line(&mut out)
 }
 
+// The initial controls of the retail run in the report of sail_packets.
+fn initial(out: &mut Writer, report_: &[u8]) -> Option<()> uses alloc {
+    let doc = compact(&report_)?;
+    let own = std::json::field(&doc,0,b"initial");
+    if own >= doc.len() { return None; }
+    value(&mut out,&doc,own)
+}
+
+pub fn profile(sources: &[u8], report_: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&sources)?;
+    let groups = fields(&doc,0,2)?;
+    let own = groups[1];
+    let mut out = writer();
+    put(&mut out,b"[");
+    value(&mut out,&doc,own)?;
+    put(&mut out,b",[null],");
+    initial(&mut out,&report_)?;
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+pub fn profiled(answers: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&answers)?;
+    let rows = fields(&doc,0,1)?;
+    let own = rows[0];
+    let reason = string(&doc,own)?;
+    if reason.len() != 0 { return stopped(&reason); }
+    concat(b"[\"\"]",b"\n")
+}
+
+fn stopped(reason: &[u8]) -> Option<Vec<u8>> uses io ensures result == None {
+    let none = refused(&reason,b"");
+    None
+}
+
 // Join the Sail texts of one group with the generated functions.
 fn group(out: &mut Writer, doc: &[u8], pos: usize, model: &[u8], spans: &[u8]) -> Option<()> uses alloc,io {
     let rows = member_offsets(&doc,pos)?;
@@ -1233,7 +1268,7 @@ fn baseline(cases_: &[u8], i: usize) -> bool {
     i < 1000000 && 10*i+9 < cases_.len() && cases_[10*i+9] != 0
 }
 
-pub fn guards(sources: &[u8], rows: &[u8], plan: &[u8], cases_: &[u8]) -> Option<Vec<u8>> {
+pub fn guards(sources: &[u8], rows: &[u8], plan: &[u8], cases_: &[u8], report_: &[u8]) -> Option<Vec<u8>> {
     let base_ = compact(&sources)?;
     let args = compact(&rows)?;
     let list = compact(&plan)?;
@@ -1301,7 +1336,9 @@ pub fn guards(sources: &[u8], rows: &[u8], plan: &[u8], cases_: &[u8]) -> Option
         if i != 0 { put(&mut out,b","); }
         change(&mut out,&list,row[0],row[1],row[2])?;
     }
-    put(&mut out,b"]]]");
+    put(&mut out,b"],");
+    initial(&mut out,&report_)?;
+    put(&mut out,b"]]");
     line(&mut out)
 }
 

@@ -78,8 +78,10 @@ The endianness guard comes after the joint read or before the joint store.
   `AArch64_UnalignedAccessFaults`, `AlignmentEnforced` and
   `TranslationRegime` on the EL0 profile. It checks the Sail bitfield
   and compares the generated C accessor with bit one for a symbolic
-  64-bit word. The [retail controls](body_execution/src/parts.mkt) set
-  `SCTLR_EL1 = 0x30d00805`, with `A` clear. The ordinary descriptors
+  64-bit word. The controls that [sail_packets](sail_packets/README.md)
+  writes for the retail run must have `SCTLR_EL1 = 0x30d00805`, with `A`
+  clear, and the [expected](body_execution/src/parts.mkt) exception level and
+  hypervisor controls. The ordinary descriptors
   have all seven exceptional access flags clear. The reader checks
   the ordered field reads and the resulting Boolean on both sides.
 * Repeating all 2,560 helper cases with `A` set reaches
@@ -146,6 +148,8 @@ To regenerate the programs, use the [pinned source checkout and
 snapshot](carry-body.md#reproduction) with Z3 5.5.0. The
 [projection driver](memory_sources.sh) needs jq and no Python. The source
 directory also needs `v8_base.sail`, `builtins.sail` and `prelude.sail`.
+Both the projection and the guard checks run this profile on the unedited
+sources before anything else.
 Set `Z3` to select another solver executable. The previous
 archive supplies `arm64/observations.json`. Regeneration always runs the
 changed-input checks. This command compares the resulting source bundle
