@@ -73,6 +73,9 @@ Encoding writes shortest form only. Each function writes at `out[at..]` and retu
   one large value ahead of many small entries was read again for every one of them, at each
   nesting level. A 42,301-byte attestation object took 0.95 s of CPU under the webauthn
   backend policy, and now takes 0.02 s.
+  The pairs themselves remain quadratic: with `max_items` at 100,000, a map of 10,000
+  entries in 40,003 bytes takes 2.8 s of CPU in the self-hosted build (4.6 s before), so
+  keep `max_items` near the 64 and 256 that webauthn sets.
 - Error order: `item` validates well-formedness and the bounds over the whole item first,
   then checks every map in it for duplicate keys. `exact` then checks for trailing bytes.
   An item with both a duplicate key and a later malformation therefore reports the
