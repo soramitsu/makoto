@@ -1,0 +1,120 @@
+use std::sail_syntax::reader;
+
+/// Texts under names, in the order in which they were added.
+pub struct Table {
+    pub names: Vec<Vec<u8>>,
+    pub texts: Vec<Vec<u8>>,
+}
+
+pub fn table() -> Table
+    uses alloc
+    ensures result.names.len() == 0 && result.texts.len() == 0;
+example table() == Table { names:[], texts:[] };
+example table() != Table { names:[[97]], texts:[[98]] };
+
+/// Add a text under a name.
+pub fn put_row(t: &mut Table, name: &[u8], text: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => old(t).names.len() == old(t).texts.len(), None => true, };
+example put_row(Table { names:[], texts:[] } => Table { names:[[97]], texts:[[98]] },[97],[98]) admits Some(());
+example put_row(Table { names:[[97]], texts:[] } => Table { names:[[97]], texts:[] },[97],[98]) forbids Some(());
+
+/// The position of a name.
+pub fn row(t: &Table, name: &[u8]) -> Option<usize>
+    ensures match result { Some(at) => at < t.names.len() && at < t.texts.len(), None => true, };
+example row(Table { names:[[97]], texts:[[98]] },[97]) admits Some(0);
+example row(Table { names:[[97]], texts:[[98]] },[97]) forbids Some(1);
+
+/// Refuse. The first refusal is the one that remains.
+pub fn no(why: &mut Vec<u8>, text: &[u8]) -> Option<usize>
+    uses alloc
+    ensures result == None && why.len() >= old(why).len();
+example no([97] => [97],[98]) admits None;
+example no([] => [97],[97]) forbids Some(0);
+
+pub fn no_name(why: &mut Vec<u8>, head: &[u8], name: &[u8]) -> Option<usize>
+    uses alloc
+    ensures result == None;
+example no_name([97] => [97],[98],[99]) admits None;
+example no_name([97] => [97],[98],[99]) forbids Some(0);
+
+/// The text of a name, or a refusal for a missing one.
+pub fn text(t: &Table, name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => t.names.len() > 0, None => true, };
+example text(Table { names:[[97]], texts:[[98]] },[97],[] => []) admits Some([98]);
+example text(Table { names:[], texts:[] },[97],[] => []) forbids Some([98]);
+
+/// Split a source text into the words of its language.
+pub fn tokens(text: &[u8], c: bool, why: &mut Vec<u8>) -> Option<Vec<Vec<u8>>>
+    uses alloc
+    ensures match result { Some(words) => words.len() <= 16*text.len()+16, None => true, };
+example tokens([97],true,[] => []) admits Some([[97]]);
+example tokens([],true,[] => []) forbids Some([[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[]]);
+
+/// Match a complete text with a template. In C the numbered names of the
+/// compiler are renamed one to one within their family. The words nX and
+/// vX stand for an index below 100 and for a register. The result has the
+/// value of each of these names.
+pub fn recognize(wanted: &[u8], body: &[u8], c: bool, why: &mut Vec<u8>) -> Option<Table>
+    uses alloc
+    ensures match result { Some(t) => t.names.len() <= 16*wanted.len()+16, None => true, };
+example recognize([],[],true,[] => []) admits Some(Table { names:[], texts:[] });
+example recognize([97],[98],true,[] => []) forbids Some(Table { names:[[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[]], texts:[] });
+
+/// The number of bytes before the digits of a compiler name, or zero for
+/// another word.
+pub fn family(word: &[u8]) -> usize
+    ensures result <= word.len();
+example family(b"zghz312") == 5;
+example family(b"zghz3") == 0;
+example family(b"case_7") == 5;
+example family(b"case_7") != 7;
+
+/// The end of white space from an offset.
+pub fn spaces(text: &[u8], from: usize) -> usize
+    ensures result >= from;
+example spaces(b" \n a",0) == 3;
+example spaces(b" \n a",1) != 0;
+
+/// The text without white space at both ends.
+pub fn stripped(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => out.len() <= text.len(), None => true, };
+example stripped(b" a ") admits Some([97]);
+example stripped(b"") forbids Some([97]);
+
+/// The runs of word characters between two texts, from left to right.
+/// With digits set a run has only digits.
+pub fn between(text: &[u8], head: &[u8], tail: &[u8], digits: bool) -> Option<Vec<Vec<u8>>>
+    uses alloc
+    ensures match result { Some(rows) => rows.len() <= text.len(), None => true, };
+example between(b"a1;",b"a",b";",true) admits Some([[49]]);
+example between(b"",b"a",b";",true) forbids Some([[49]]);
+
+/// The one text of a list.
+pub fn single(list: &[Vec<u8>], why: &mut Vec<u8>) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => list.len() == 1, None => true, };
+example single([[97]],[] => []) admits Some([97]);
+example single([],[] => []) forbids Some([97]);
+
+/// Append a text to a list.
+pub fn keep(list: &mut Vec<Vec<u8>>, word: Vec<u8>) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => list.len() == old(list).len()+1, None => true, };
+example keep([] => [[97]],[97]) admits Some(());
+example keep([] => [],[97]) forbids Some(());
+
+/// Is a text in a list?
+pub fn held(list: &[Vec<u8>], word: &[u8]) -> bool
+    ensures result ==> list.len() > 0;
+example held([[97],[98]],[98]) == true;
+example held([],[98]) != true;
+
+/// The texts between commas.
+pub fn commas(text: &[u8]) -> Option<Vec<Vec<u8>>>
+    uses alloc
+    ensures match result { Some(rows) => rows.len() > 0, None => true, };
+example commas(b"") admits Some([[]]);
+example commas(b"") forbids Some([]);

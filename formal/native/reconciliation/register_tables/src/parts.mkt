@@ -1,0 +1,437 @@
+// The parts of a Sail source and of a generated model that the register
+// readers use.
+use catalog::roster;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use words::keep;
+use words::no;
+use words::no_name;
+use words::put_row;
+use words::spaces;
+use words::table;
+
+const NONE: usize = usize::MAX;
+
+fn run_digits(text: &[u8], from: usize) -> usize
+    ensures result >= from
+{
+    let mut i = from;
+    while i < text.len() && text[i] >= 48 && text[i] <= 57
+        invariant i >= from
+        decreases text.len()-i
+    {
+        i += 1;
+    }
+    i
+}
+
+fn run_open(text: &[u8], from: usize) -> usize
+    ensures result >= from
+{
+    let mut i = from;
+    while i < text.len() && text[i] != 123 && text[i] != 125
+        invariant i >= from
+        decreases text.len()-i
+    {
+        i += 1;
+    }
+    i
+}
+
+// The end after a brace that has a line of its own.
+fn function_end(text: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < text.len()
+        decreases text.len()-at
+    {
+        let next = find(&text,b"\n}",at);
+        if next < at || next >= text.len() || text.len()-next < 2 { return NONE; }
+        if text.len()-next == 2 || text[next+2] == 10 { return next+2; }
+        at = next+1;
+    }
+    NONE
+}
+
+// The end of a match at an offset, or NONE. No part of a pattern needs a
+// second attempt, because its follower is outside of its class.
+fn matched(text: &[u8], from: usize, pattern: &[u8]) -> usize {
+    let mut i = from;
+    let mut j = 0usize;
+    while j < pattern.len()
+        decreases pattern.len()-j
+    {
+        let c = pattern[j];
+        let left = pattern.len()-j;
+        if c == 92 {
+            if left < 2 { return NONE; }
+            let d = pattern[j+1];
+            if d == 115 && left > 2 {
+                i = spaces(&text,i);
+                j += 3;
+            } else if d == 100 && left > 2 {
+                let end = run_digits(&text,i);
+                if end == i { return NONE; }
+                i = end;
+                j += 3;
+            } else {
+                if i >= text.len() || text[i] != d { return NONE; }
+                i += 1;
+                j += 2;
+            }
+        } else if c == 91 {
+            if left < 6 { return NONE; }
+            if pattern[j+1] != 94 { return function_end(&text,i); }
+            let end = run_open(&text,i);
+            if end == i && pattern[j+5] == 43 { return NONE; }
+            i = end;
+            j += 6;
+        } else if c == 46 {
+            if left < 2 || i >= text.len() || text[i] == 10 { return NONE; }
+            i = find(&text,b"\n",i);
+            j += 2;
+        } else {
+            if i >= text.len() || text[i] != c { return NONE; }
+            i += 1;
+            j += 1;
+        }
+    }
+    if i < text.len() && text[i] != 10 { return NONE; }
+    i
+}
+
+fn add(list: &mut Vec<usize>, n: usize) -> Option<()> uses alloc
+    ensures match result { Some(_) => list.len() == old(list).len()+1, None => true, }
+{
+    let size = list.len();
+    let room = vec_try_reserve(&mut list,1);
+    if !room || size == usize::MAX { return None; }
+    vec_push(&mut list,n);
+    if list.len() != size+1 { return None; }
+    Some(())
+}
+
+fn zeroes(n: usize) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..n { add(&mut out,0)?; }
+    Some(out)
+}
+
+fn set(list: &mut Vec<usize>, at: usize, n: usize) {
+    if at < list.len() { list[at] = n; }
+}
+
+fn slot(list: &[usize], at: usize) -> usize {
+    if at < list.len() { list[at] } else { 0 }
+}
+
+fn lead(pattern: &[u8]) -> u8 {
+    if pattern.len() == 0 { 0 } else { pattern[0] }
+}
+
+// All patterns at one start of a line.
+fn visit(text: &[u8], at: usize, patterns: &[Vec<u8>], counts: &mut Vec<usize>, starts: &mut Vec<usize>, ends: &mut Vec<usize>) {
+    if at >= text.len() { return; }
+    let first = text[at];
+    for k in 0usize..patterns.len() {
+        if lead(&patterns[k]) != first || at < slot(&ends,k) { continue; }
+        let end = matched(&text,at,&patterns[k]);
+        if end == NONE { continue; }
+        let n = slot(&counts,k);
+        if n < 2 { set(&mut counts,k,n+1); }
+        if n == 0 { set(&mut starts,k,at); }
+        set(&mut ends,k,end);
+    }
+}
+
+fn head65(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if text.len() <= 65 { return copy(&text); }
+    copy(&text[0..65])
+}
+
+pub fn declared(text: &[u8], patterns: &[Vec<u8>], why: &mut Vec<u8>) -> Option<Vec<Vec<u8>>> {
+    let mut counts = zeroes(patterns.len())?;
+    let mut starts = zeroes(patterns.len())?;
+    let mut ends = zeroes(patterns.len())?;
+    visit(&text,0,&patterns,&mut counts,&mut starts,&mut ends);
+    for i in 0usize..text.len() {
+        if text[i] == 10 { visit(&text,i+1,&patterns,&mut counts,&mut starts,&mut ends); }
+    }
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for k in 0usize..patterns.len() {
+        if k >= patterns.len() { return None; }
+        if slot(&counts,k) != 1 {
+            let shown = head65(&patterns[k])?;
+            no_name(&mut why,b"missing or ambiguous declaration ",&shown)?;
+        }
+        let from = slot(&starts,k);
+        let end = slot(&ends,k);
+        if from > end || end > text.len() { return None; }
+        let part = copy(&text[from..end])?;
+        keep(&mut out,part)?;
+    }
+    if out.len() != patterns.len() { return None; }
+    Some(out)
+}
+
+// Names and patterns of one text, in the order in which they are read.
+struct Plan {
+    names: Vec<Vec<u8>>,
+    patterns: Vec<Vec<u8>>,
+}
+
+fn want(plan: &mut Plan, name: &[u8], head: &[u8], middle: &[u8], tail: &[u8]) -> Option<()> uses alloc {
+    let own = copy(&name)?;
+    let left = concat(&head,&middle)?;
+    let pattern = concat(&left,&tail)?;
+    keep(&mut plan.names,own)?;
+    keep(&mut plan.patterns,pattern)
+}
+
+fn gather(out: &mut Table, text: &[u8], plan: &Plan, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let found = declared(&text,&plan.patterns,&mut why)?;
+    for i in 0usize..found.len() {
+        if i >= plan.names.len() || i >= found.len() { return None; }
+        put_row(&mut out,&plan.names[i],&found[i])?;
+    }
+    Some(())
+}
+
+fn plan() -> Plan uses alloc { Plan { names:vec_new(), patterns:vec_new() } }
+
+fn suffixed(plan: &mut Plan, name: &[u8], suffix: &[u8], head: &[u8], tail: &[u8]) -> Option<()> uses alloc {
+    let own = concat(&name,&suffix)?;
+    want(&mut plan,&own,&head,&own,&tail)
+}
+
+pub fn written(source: &[u8], impdefs: &[u8], why: &mut Vec<u8>) -> Option<Table> {
+    let mut out = table();
+    let mut first = plan();
+    want(&mut first,b"Feature",b"enum Feature = \\{[^{}]+\\}",b"",b"")?;
+    gather(&mut out,&source,&first,&mut why)?;
+    let mut second = plan();
+    want(&mut second,b"HaveEL",b"function HaveEL.+",b"",b"")?;
+    gather(&mut out,&impdefs,&second,&mut why)?;
+    let mut p = plan();
+    let constants = roster(catalog::CONSTANTS)?;
+    for i in 0usize..constants.len() {
+        if i % 2 == 0 && i < constants.len() { want(&mut p,&constants[i],b"let ",&constants[i],b" : .+")?; }
+    }
+    let enums = roster(catalog::ENUMS)?;
+    for i in 0usize..enums.len() {
+        if i < enums.len() { want(&mut p,&enums[i],b"enum ",&enums[i],b" = .+")?; }
+    }
+    want(&mut p,b"SCRType",b"bitfield SCRType\\s*:[^{}]+\\{[^{}]+\\}",b"",b"")?;
+    functions(&mut p,catalog::ROUTINES)?;
+    functions(&mut p,catalog::SITES)?;
+    functions(&mut p,catalog::SAIL_MODES)?;
+    let types = roster(catalog::TYPES)?;
+    for i in 0usize..types.len() {
+        if i < types.len() { suffixed(&mut p,&types[i],b"_Type",b"bitfield ",b"\\s*:[^{}]+\\{[^{}]+\\}")?; }
+    }
+    let registers = roster(catalog::REGISTERS)?;
+    for i in 0usize..registers.len() {
+        if i % 2 == 0 && i < registers.len() { register(&mut p,&registers[i])?; }
+    }
+    register(&mut p,b"FeatureImpl")?;
+    gather(&mut out,&source,&p,&mut why)?;
+    if out.names.len() == 0 { return None; }
+    Some(out)
+}
+
+fn functions(p: &mut Plan, kind: usize) -> Option<()> uses alloc {
+    let list = roster(kind)?;
+    for i in 0usize..list.len() {
+        if i < list.len() { want(&mut p,&list[i],b"function ",&list[i],b" [\\s\\S]*?^\\}")?; }
+    }
+    Some(())
+}
+
+fn register(p: &mut Plan, name: &[u8]) -> Option<()> uses alloc {
+    let label = concat(b"register ",&name)?;
+    want(&mut p,&label,&label,b" : .+",b"")
+}
+
+pub fn quoted(text: &[u8]) -> Option<Vec<u8>> {
+    let marks = b"()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c";
+    let mut out = std::byte_writer::writer();
+    for i in 0usize..text.len() {
+        if find(&marks,&text[i..i+1],0) < marks.len() { std::byte_writer::put(&mut out,b"\\"); }
+        std::byte_writer::put(&mut out,&text[i..i+1]);
+    }
+    let own = std::byte_writer::finish(out)?;
+    if own.len() < text.len() { return None; }
+    Some(own)
+}
+
+fn helpers(p: &mut Plan) -> Option<()> uses alloc {
+    let list = catalog::auxiliary()?;
+    for i in 0usize..list.names.len() {
+        if i >= list.names.len() || i >= list.texts.len() { return None; }
+        let text = copy(&list.texts[i])?;
+        if starts_with(&text,b"static") {
+            let brace = find(&text,b"{",0);
+            if brace >= text.len() { return None; }
+            let head = quoted(&text[0..brace])?;
+            want(&mut p,&list.names[i],&head,b"\\{[^{}]+\\}",b"")?;
+        } else {
+            let own = quoted(&text)?;
+            want(&mut p,&list.names[i],&own,b"",b"")?;
+        }
+    }
+    Some(())
+}
+
+pub fn span(spans: &[u8], name: &[u8], size: usize, why: &mut Vec<u8>) -> Option<[usize;2]> {
+    let at = std::json::field(&spans,0,&name);
+    if at >= spans.len() { no_name(&mut why,b"missing part ",&name)?; }
+    let from = std::json_value::unsigned(&spans,std::json::item(&spans,at,0))? as usize;
+    let to = std::json_value::unsigned(&spans,std::json::item(&spans,at,1))? as usize;
+    if from > to || to > size { return None; }
+    Some([from,to])
+}
+
+fn functions_of(out: &mut Table, model: &[u8], spans: &[u8], list: &[Vec<u8>], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    for i in 0usize..list.len() {
+        let own = span(&spans,&list[i],model.len(),&mut why)?;
+        let from = own[0];
+        let to = own[1];
+        if from > to || to > model.len() { return None; }
+        let text = copy(&model[from..to])?;
+        put_row(&mut out,&list[i],&text)?;
+    }
+    Some(())
+}
+
+fn prefixed(list: &[Vec<u8>], head: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..list.len() {
+        let name = concat(&head,&list[i])?;
+        keep(&mut out,name)?;
+    }
+    Some(out)
+}
+
+pub fn emitted(model: &[u8], spans: &[u8], why: &mut Vec<u8>) -> Option<Table> {
+    let index = std::json_object::checked(&spans)?;
+    let mut out = table();
+    let functions = roster(catalog::FUNCTIONS)?;
+    functions_of(&mut out,&model,&index,&functions,&mut why)?;
+    let sites = roster(catalog::SITES)?;
+    let callers = prefixed(&sites,b"z")?;
+    functions_of(&mut out,&model,&index,&callers,&mut why)?;
+    let mut limit = 0usize;
+    for i in 0usize..callers.len() {
+        if i >= callers.len() { return None; }
+        let own = span(&index,&callers[i],model.len(),&mut why)?;
+        if own[1] > limit { limit = own[1]; }
+    }
+    if limit > model.len() { return None; }
+    let mut p = plan();
+    want(&mut p,b"Feature",b"enum zFeature \\{[^{}]+\\};",b"",b"")?;
+    let constants = roster(catalog::CONSTANTS)?;
+    for i in 0usize..constants.len() {
+        if i % 2 == 0 && i < constants.len() {
+            want(&mut p,&constants[i],b"uint64_t z",&constants[i],b";\\s*static void create_letbind_\\d+\\(void\\) \\{[^{}]+\\}\\s*static void kill_letbind_\\d+\\(void\\) \\{[^{}]*\\}")?;
+        }
+    }
+    let enums = roster(catalog::ENUMS)?;
+    for i in 0usize..enums.len() {
+        if i < enums.len() { want(&mut p,&enums[i],b"enum z",&enums[i],b" \\{[^{}]+\\};")?; }
+    }
+    helpers(&mut p)?;
+    gather(&mut out,&model[0..limit],&p,&mut why)?;
+    let managed = catalog::managed()?;
+    for i in 0usize..managed.names.len() {
+        if i < managed.names.len() { lifetime(&mut out,&model,&index,&managed.names[i],&mut why)?; }
+    }
+    for i in 0usize..callers.len() {
+        if i < callers.len() { lifetime(&mut out,&model,&index,&callers[i],&mut why)?; }
+    }
+    if out.names.len() == 0 { return None; }
+    Some(out)
+}
+
+// The end of a function without inner braces, at an offset, or NONE.
+fn simple(text: &[u8], from: usize, head: &[u8]) -> usize {
+    if from > text.len() { return NONE; }
+    if !starts_with(&text[from..text.len()],&head) || head.len() > text.len()-from { return NONE; }
+    let open = spaces(&text,from+head.len());
+    if open >= text.len() || text[open] != 123 { return NONE; }
+    let end = run_open(&text,open+1);
+    if end >= text.len() || text[end] != 125 { return NONE; }
+    end+1
+}
+
+// The generated allocation before a function and its release after it.
+fn lifetime(out: &mut Table, model: &[u8], spans: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let own = span(&spans,&name,model.len(),&mut why)?;
+    let from = own[0];
+    let to = own[1];
+    if from > to || to > model.len() { return None; }
+    if from < 4096 { no_name(&mut why,b"missing startup ",&name)?; return None; }
+    let before = copy(&model[from-4096..from])?;
+    let rest = model.len()-to;
+    let after = copy(&model[to..to+(if rest < 4096 { rest } else { 4096 })])?;
+    allocation(&mut out,&before,&name,&mut why)?;
+    release(&mut out,&after,&name,&mut why)
+}
+
+fn allocation(out: &mut Table, text: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let left = concat(b"void startup_",&name)?;
+    let head = concat(&left,b"(void)")?;
+    let mut at = NONE;
+    let mut end = 0usize;
+    for i in 0usize..text.len() {
+        if i > 0 && text[i-1] != 10 { continue; }
+        if at != NONE { break; }
+        let stop = simple(&text,i,&head);
+        if stop == NONE || stop > text.len() { continue; }
+        if spaces(&text,stop) < text.len() { continue; }
+        at = i;
+        end = stop;
+    }
+    if at == NONE { no_name(&mut why,b"missing startup ",&name)?; }
+    if at > end || end > text.len() { return None; }
+    let startup = concat(b"startup ",&name)?;
+    put_row(&mut out,&startup,&text[at..end])?;
+    let mut stop = at;
+    while stop > 0 && stop <= text.len() && spaces(&text,stop-1) != stop-1
+        decreases stop
+    {
+        stop -= 1;
+    }
+    if stop > text.len() { return None; }
+    let mut first = stop;
+    while first > 0 && first <= text.len()
+        decreases first
+    {
+        if first >= 2 && text[first-1] == 10 && text[first-2] == 10 { break; }
+        first -= 1;
+    }
+    // Blank lines pair from the left, so an odd one stays with the text.
+    let mut run = 0usize;
+    while run < first && first-1-run < text.len() && text[first-1-run] == 10
+        invariant run <= first
+        decreases first-run
+    {
+        run += 1;
+    }
+    if first > 1 && run % 2 == 1 { first -= 1; }
+    if first > stop { return None; }
+    let globals = concat(b"globals ",&name)?;
+    put_row(&mut out,&globals,&text[first..stop])
+}
+
+fn release(out: &mut Table, text: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let left = concat(b"void finish_",&name)?;
+    let head = concat(&left,b"(void)")?;
+    let from = spaces(&text,0);
+    let end = simple(&text,from,&head);
+    if end == NONE { no_name(&mut why,b"missing cleanup ",&name)?; }
+    if from > end || end > text.len() { return None; }
+    let finish = concat(b"finish ",&name)?;
+    put_row(&mut out,&finish,&text[from..end])
+}

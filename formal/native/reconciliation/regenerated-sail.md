@@ -318,7 +318,7 @@ or out-of-range step. [BranchTransfer](BranchTransfer.lean) specializes
 the result to the fixed retail entry, terminal PC, return kind, 96 output
 bytes and preservation of surrounding memory.
 
-The [address reader](translation_flow.py) separately interprets the
+The [address reader](translation_tables/src/flow.mkt) separately interprets the
 AArch64_TranslateAddress wrapper. It enumerates four access classes,
 both settings of profiling at entry and at exit, RME, the initial fault,
 three possible debug outcomes and a granule denial. The [Lean
@@ -333,7 +333,7 @@ regime, context and announcement actions to leave that state unchanged.
 two outcome definitions and the Sail and C wrapper tokens. It checks
 that both notifications return unit without changing the state.
 
-[The context reader](translation_context.py) follows the
+[The context reader](translation_tables/src/context.mkt) follows the
 regime selector, S1 TLB context dispatch, all four context builders and
 `AArch64_GetTranslationStartInfo`. It tracks the origins of the eight
 descriptor fields and the VMID, ASID and CnP values. Unspecified fields

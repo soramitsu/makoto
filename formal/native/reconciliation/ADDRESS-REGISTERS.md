@@ -1,6 +1,6 @@
 # Register reads in the Arm translation announcement
 
-The [register reader](translation_registers.py) refines the 32 selector
+The [register reader](register_tables/README.md) refines the 32 selector
 rows and 80 payload rows in [AddressContext](AddressContext.lean).
 [AddressRegisters](AddressRegisters.lean) proves register origins and
 ordered effects for arbitrary snapshots. The generated `RegisterTables`
@@ -71,6 +71,14 @@ last exhaustive feature arm unguarded. Both projections matched all
 11,133 bytes of the generated `RegisterTables.lean`. The four context
 links for witness generation came from these same body hashes. This
 comparison leaves replay of the historical packet open.
+
+The [register tables](register_tables/README.md) took over the rest of the
+Python reader. On a private copy of the same kind of model they gave the
+same projection and the same `RegisterTables.lean`, byte for byte. Of 400
+random word changes both readers refused 340 with the same text and read
+the other 60 alike. Of 200 changed records 14 ended the Python reader with
+an internal error and are now refused, and one gets another refusal text.
+`regenerated_projection.py` still uses the Python reader.
 
 ## Values and effects
 

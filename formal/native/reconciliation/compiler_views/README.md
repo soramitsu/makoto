@@ -53,7 +53,7 @@ temporary build. To replay a local recording, replace `--out DIR --gmp
 PATH` with `--archive DIR` and retain `--packet` and `--evidence`.
 The evidence root supplies the independent boot and trace reference.
 
-The security replay also supplies a [pinned reader table](../security_trials/issued-readers.json).
+The security replay also supplies a [pinned reader table](../security_packet/readers.json).
 The `readers TABLE ACTUAL` mode checks every current entry before returning
 the issued reader hashes. The `issued TABLE ACTUAL MANIFEST PIN` and
 `current TABLE ACTUAL MANIFEST PIN` modes check the respective reader
