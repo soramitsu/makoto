@@ -5976,6 +5976,47 @@ proposes substitutions. Successful verification recovers the
 original program, the declaration and function duties and
 Ranked.Correct. Unrestricted lemma instantiation remains open.
 
+[The rejection test](HostLockDetector.lean) predicts an
+invalid operation from the input queue, cell state, lock stack and
+Core event. [Its source proof](HostLockSource.lean) is an equivalence
+at the selected instruction. [The paired theorem](HostLockWindows.lean)
+accounts for every finite cooperative trace on the checked program.
+A deadlock or rejected operation comes with a selector replay of
+the live prefix and a separate final tick. It is not a Core fault.
+Cells and wakeups are still hidden in the task projection.
+
+[The file-backed compound rule](DataErasedCompoundEvidence.lean)
+checks counts, regenerated keys, IDs, supplied digests and arithmetic
+witnesses at the original positions. Successful inference proves
+the generated questions and Ranked.Correct. The fixture supplies
+test digests. Authenticating an Ofuda requires a separate check.
+
+[The reader source proof](DataStreamGoals.lean) derives
+the ordinary and allocating package conclusions and all-driver
+certification from regenerated claims for accepted straight-line
+readers. [The result proof](DataStreamPromises.lean) recovers
+every original postcondition for any byte or EOF. The executable
+[branch checker](DataStreamBranches.lean) accepts a sufficient
+subset of the generated formulas. [Closed examples](DataStreamContracts.lean)
+include a false postcondition contradicted by EOF.
+
+[The Shared consumer proof](HostHeapConsumePackage.lean)
+carries a checked producer result across a Core call and return.
+The caller forwards its arguments by move in parameter order.
+The populated arm may clone, move and drop handles. It must retire
+every alias before returning unit. The final history includes the
+producer's retirements. This rule excludes unrelated retained
+caller values and arbitrary continuations.
+
+[The callback frame bound](HostLockHeld.lean) counts every
+unlock marker in a stack, including suspended calls. A live
+cooperative run has no such markers on an inactive task and at
+most one for each held cell on the active task. [A switching
+return](HostLockRestores.lean) restores a held payload before the
+next scheduling attempt. The scheduler rejects this attempt exactly
+when another lock remains. A bodyless callee creates no callback
+frame, so the general bound is one-sided.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

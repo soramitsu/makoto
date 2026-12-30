@@ -38893,6 +38893,30 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   It matched 16 returns and 48 limits and refused 13 edits,
   six wrong maps and two changed rows. Run
   `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataErasedCompoundProbe.lean"`.
+* [The diagnostic probe](../formal/lean/audit/S1/HostLockRejectProbe.lean)
+  compared 46,080 transitions on fixture queues and lock stacks,
+  with 16,460 invalid operations and 29,620 other outcomes.
+  Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostLockRejectProbe.lean"`.
+* [The inference receipt probe](../formal/lean/audit/S1/DataErasedCompoundEvidenceProbe.lean)
+  wrote and reread six direct certificates for three declaration
+  and five function goals including two inferred call laws. It
+  rejected 40 mutations. Run in a temporary directory with
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataErasedCompoundEvidenceProbe.lean"`.
+* [The generated reader probe](../formal/lean/audit/S1/DataStreamGoalsProbe.lean)
+  accepted eleven generated tables through 257 reads and refused
+  seven false tables, four malformed postconditions and five byte
+  edits. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataStreamGoalsProbe.lean"`.
+* [The Shared consumer probe](../formal/lean/audit/S1/HostHeapConsumeProbe.lean)
+  checked two synthetic producer and consumer pairs with 16
+  handoffs and 48 cutoffs. It refused 25 decoded mutations, one
+  interface edit, two byte changes and three invalid argument sets.
+  Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapConsumeProbe.lean"`.
+* [The callback probe](../formal/lean/audit/S1/HostLockFrameProbe.lean)
+  used 256 runs with ordinary calls inside a lock on an edited
+  Echo table. It checked 128 restored cells, 64 returns, 128 denied
+  switches and 64 depth limits. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostLockFrameProbe.lean" /tmp/s1-task/inputs/echo.json`.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38932,8 +38956,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 27,011 declarations and 5,351 named conclusions
-in 1,911 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 27,728 declarations and 5,443 named conclusions
+in 1,946 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
