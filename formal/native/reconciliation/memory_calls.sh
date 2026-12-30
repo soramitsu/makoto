@@ -123,7 +123,7 @@ fi
 out=$(get out)
 mkdir -- "$out"
 if [ -n "$(get sail)" ]; then
-    "${PYTHON:-python3.12}" -OB "$here/memory_sources.py" --memory-projection "$work"
+    sh "$here/memory_sources.sh" --memory-projection "$work"
     "$archive" source "$here" "$work/modules" >"$work/generated"
     "$archive" metadata "$work/observations" "$work/terms" >"$work/inputs"
     cp "$work/inputs" "$out/inputs.json"

@@ -1,3 +1,13 @@
+use cases::blank_record;
+use cases::call;
+use cases::field;
+use cases::is_record;
+use cases::member;
+use cases::ordinary;
+use cases::put_field;
+use cases::routine;
+use cases::setting;
+use cases::visit;
 use solver::simple;
 use std::byte_fields::contains_word;
 use std::byte_pool::pool;
@@ -29,6 +39,7 @@ use terms::choose;
 use terms::couple;
 use terms::halt;
 use terms::invert;
+use terms::is;
 use terms::literal;
 use terms::natural;
 use terms::negation;
@@ -48,6 +59,9 @@ use terms::value;
 use terms::variable;
 use terms::whole;
 use terms::width;
+
+// Stands for the nodes of a helper whose text was refused.
+const OMITTED: usize = usize::MAX;
 
 // A missing name in the environment.
 const ABSENT: usize = 0;
@@ -130,9 +144,8 @@ fn unread(t: &mut Terms, reason: &[u8]) -> Option<usize> uses alloc {
     refuse(&mut t,&reason)
 }
 
-pub fn program(t: &mut Terms, text: &[u8], c: bool, routine: &[u8], enums: &[Vec<u8>])
-    -> Option<Code>
-{
+pub fn program(t: &mut Terms, q: &mut Code, text: &[u8], routine: &[u8]) -> Option<()> {
+    let c = q.c;
     let mut p = reader(&text,c);
     let parsed = definition(&mut p);
     let root = match parsed {
@@ -149,44 +162,110 @@ pub fn program(t: &mut Terms, text: &[u8], c: bool, routine: &[u8], enums: &[Vec
     }
     let key = get(&p.terms,root,0)?;
     let formals = get(&p.terms,root,1)?;
-    let count = length(&p.terms,formals)?;
-    let texts = scalar_texts(&p.terms)?;
-    let mut params: Vec<usize> = vec_new();
-    for i in 0usize..count {
-        let id = get(&p.terms,formals,i)?;
-        push(&mut params,id)?;
-    }
-    let mut names = pool();
-    for i in 0usize..enums.len() {
-        let at = intern(&mut names,&enums[i])?;
-        if at != i { return None; }
-    }
     let mut goal = copy(&routine)?;
     if c { goal = symbol(&routine)?; }
-    if key >= texts.len() { return None; }
-    if !equal(&texts[key],&goal) { let stopped = refuse(&mut t,b"wrong execution routine"); return None; }
-    let mut starts: Vec<usize> = vec_new();
-    let mut counts: Vec<usize> = vec_new();
-    let mut items: Vec<usize> = vec_new();
+    let named = std::json_pool::encoded(&p.terms,key)?;
+    let found = std::json_value::string(&named,0)?;
+    if !equal(&found,&goal) { let stopped = refuse(&mut t,b"wrong execution routine"); return None; }
+    let at = nodes(&mut q,&p)?;
+    let count = length(&p.terms,formals)?;
+    for i in 0usize..count {
+        let id = get(&p.terms,formals,i)?;
+        let own = moved(at,id)?;
+        push(&mut q.params,own)?;
+    }
+    q.body = moved(at,body)?;
+    let own = copy(&routine)?;
+    let dropped = mem_replace(&mut q.name,own);
+    Some(())
+}
+
+pub fn library(c: bool, enums: &[Vec<u8>]) -> Option<Code> {
+    let mut known = pool();
+    for i in 0usize..enums.len() {
+        let at = intern(&mut known,&enums[i])?;
+        if at != i { return None; }
+    }
+    let made = Code { c: c, name: vec_new(), params: vec_new(), body: 0, starts: vec_new(), counts: vec_new(),
+                      items: vec_new(), texts: vec_new(), enums: known, helpers: vec_new() };
+    Some(made)
+}
+
+fn keep(list: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> uses alloc {
+    let own = copy(&text)?;
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,own);
+    Some(())
+}
+
+pub fn omit(q: &mut Code, name: &[u8], reason: &[u8]) -> Option<()> {
+    entered(&mut q,&name,&reason,OMITTED,OMITTED)
+}
+
+// A text beside the nodes of the bodies.
+fn scalar(q: &mut Code, text: &[u8]) -> Option<usize> uses alloc {
+    let id = q.texts.len();
+    let start = q.items.len();
+    keep(&mut q.texts,&text)?;
+    push(&mut q.starts,start)?;
+    push(&mut q.counts,0)?;
+    Some(id)
+}
+
+fn entered(q: &mut Code, name: &[u8], to: &[u8], formals: usize, body: usize) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => q.helpers.len() > 0, None => true, }
+{
+    let key = scalar(&mut q,&name)?;
+    let pointer = scalar(&mut q,&to)?;
+    let room = vec_try_reserve(&mut q.helpers,1);
+    if !room { return None; }
+    vec_push(&mut q.helpers,[key,pointer,formals,body]);
+    if q.helpers.len() == 0 { return None; }
+    Some(())
+}
+
+// The number of a node after the first nodes of a table.
+fn moved(first: usize, id: usize) -> Option<usize>
+    ensures match result { Some(n) => n == first+id, None => true, }
+{
+    if first > 1073741824 || id > 1073741824 { return None; }
+    Some(first+id)
+}
+
+// Append the nodes of a parsed body. The result is the number of its
+// first node.
+fn nodes(q: &mut Code, p: &Reader) -> Option<usize> uses alloc {
+    let texts = scalar_texts(&p.terms)?;
+    let at = q.counts.len();
+    if at > 1073741824 || size(&p.terms) > 1073741824 || texts.len() < size(&p.terms) { return None; }
     for id in 0usize..size(&p.terms) {
-        let at = items.len();
-        push(&mut starts,at)?;
+        let start = q.items.len();
+        push(&mut q.starts,start)?;
+        if id >= texts.len() { return None; }
+        keep(&mut q.texts,&texts[id])?;
         match length(&p.terms,id) {
             Some(n) => {
                 if n > 1073741824 { return None; }
-                push(&mut counts,n+1)?;
+                push(&mut q.counts,n+1)?;
                 for i in 0usize..n {
                     let item = get(&p.terms,id,i)?;
-                    push(&mut items,item)?;
+                    let own = moved(at,item)?;
+                    push(&mut q.items,own)?;
                 }
             },
-            None => { push(&mut counts,0)?; },
+            None => { push(&mut q.counts,0)?; },
         }
     }
-    let own = copy(&routine)?;
-    let code = Code { c: c, name: own, params: params, body: body, starts: starts, counts: counts, items: items,
-                      texts: texts, enums: names };
-    Some(code)
+    Some(at)
+}
+
+pub fn include(q: &mut Code, p: &Reader, name: &[u8], formals: usize, body: usize, to: &[u8]) -> Option<()> {
+    let at = nodes(&mut q,&p)?;
+    let first = moved(at,formals)?;
+    let second = moved(at,body)?;
+    entered(&mut q,&name,&to,first,second)
 }
 
 fn text_at(q: &Code, id: usize) -> Option<Vec<u8>> uses alloc {
@@ -244,15 +323,16 @@ fn define(s: &mut Side, key: &[u8], id: usize) -> Option<()> uses alloc {
     Some(())
 }
 
-fn flag(s: &mut Side, key: &[u8], on: bool) {
+fn flag(s: &mut Side, key: &[u8], kind: u8) {
     match locate(&s.names,&key) {
-        Some(i) => { if i < s.flags.len() { s.flags[i] = if on { 1 } else { 0 }; } },
+        Some(i) => { if i < s.flags.len() { s.flags[i] = kind; } },
         None => {},
     }
 }
 
-fn flagged(s: &Side, key: &[u8]) -> bool {
-    match locate(&s.names,&key) { Some(i) => i < s.flags.len() && s.flags[i] == 1, None => false, }
+// The declared types that matter: 1 for bool and 2 for int64_t.
+fn flagged(s: &Side, key: &[u8], kind: u8) -> bool {
+    match locate(&s.names,&key) { Some(i) => i < s.flags.len() && s.flags[i] == kind, None => false, }
 }
 
 pub fn no_calls() -> Events {
@@ -307,7 +387,7 @@ pub fn side(label: &[u8], nofold: bool, decisions: &[u8]) -> Option<Side> {
     Some(Side { label: own, nofold: nofold, feature: false, have: false, enabled: false, fault: false,
                        exception: false, names: pool(), values: vec_new(), flags: vec_new(),
                        decisions: bits, guards: vec_new(), events: no_calls(), probes: no_calls(),
-                       checks: vec_new(), answers: vec_new(), trace: vec_new(), fuel: 10000, undefined: 0 })
+                       checks: vec_new(), answers: vec_new(), trace: vec_new(), fuel: 10000, undefined: 0, returned: 0, wrapper: false, test: false })
 }
 
 fn plain(q: &Code, id: usize) -> Option<Vec<u8>> uses alloc {
@@ -479,10 +559,69 @@ fn special(t: &mut Terms, s: &mut Side, q: &Code, key: &[u8]) -> Option<usize> u
     None
 }
 
-fn load(t: &mut Terms, s: &mut Side, q: &Code, key: &[u8], depth: usize) -> Option<usize>
+// The name of a field of a record, and where the field starts.
+fn member_of(t: &mut Terms, q: &Code, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let dot = find(&key,b".",0);
+    if dot >= key.len() { return None; }
+    let second = find(&key,b".",dot+1);
+    if second < key.len() {
+        let stopped = refuse(&mut t,b"too many values to unpack (expected 2)");
+        return None;
+    }
+    if q.c && dot+1 < key.len() && key[dot+1] == 122 { return copy(&key[dot+2..key.len()]); }
+    copy(&key[dot+1..key.len()])
+}
+
+fn dotted(key: &[u8]) -> bool uses alloc { find(&key,b".",0) < key.len() }
+
+fn sail_name(q: &Code, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if q.c && key.len() != 0 && key[0] == 122 { return copy(&key[1..key.len()]); }
+    copy(&key)
+}
+
+fn profiled(t: &mut Terms, q: &Code, key: &[u8]) -> Option<usize> uses alloc {
+    if !q.c { return setting(&mut t,&key); }
+    let bare = std::source_text::replace_all(&key,b".z",b".")?;
+    let own = sail_name(&q,&bare)?;
+    setting(&mut t,&own)
+}
+
+fn load(t: &mut Terms, s: &mut Side, x: &mut Case, q: &Code, key: &[u8], depth: usize) -> Option<usize>
     uses alloc decreases depth
 {
     if depth == 0 { return halt(&mut t,5); }
+    if x.kind == 2 {
+        let fixed = profiled(&mut t,&q,&key);
+        match fixed { Some(id) => { return Some(id); }, None => {}, }
+        if dotted(&key) {
+            let part = member_of(&mut t,&q,&key)?;
+            let base = stem(&key)?;
+            let record = load(&mut t,&mut s,&mut x,&q,&base,depth-1)?;
+            match field(&t,&x,record,&part) {
+                Some(id) => {
+                    if s.test { visit(&mut x,&part)?; }
+                    return Some(id);
+                },
+                None => { return refused(&mut t,b"uninitialized profile field ",&key); },
+            }
+        }
+    }
+    if x.kind != 0 {
+        if !q.c && key.len() != 0 && key[0] == 39 {
+            let bare = copy(&key[1..key.len()])?;
+            return load(&mut t,&mut s,&mut x,&q,&bare,depth-1);
+        }
+        let own = sail_name(&q,&key)?;
+        let n = member(&own);
+        if n != 0 { return whole(&mut t,n as BigInt); }
+        let kind = if q.c { ends_with(&key,b".zacctype") } else { ends_with(&key,b".acctype") };
+        if kind && s.wrapper {
+            let base = stem(&key)?;
+            let record = load(&mut t,&mut s,&mut x,&q,&base,depth-1)?;
+            if record != x.descriptor { return refuse(&mut t,b"wrong descriptor origin"); }
+            return Some(x.class);
+        }
+    }
     let extra = special(&mut t,&mut s,&q,&key);
     match extra { Some(id) => { return Some(id); }, None => {}, }
     let held = slot(&s,&key);
@@ -496,18 +635,18 @@ fn load(t: &mut Terms, s: &mut Side, q: &Code, key: &[u8], depth: usize) -> Opti
     match known { Some(id) => { return Some(id); }, None => {}, }
     if ends_with(&key,b".bits") {
         let rest = before(&key,5)?;
-        let x = load(&mut t,&mut s,&q,&rest,depth-1)?;
-        return bits(&mut t,x,64);
+        let v = load(&mut t,&mut s,&mut x,&q,&rest,depth-1)?;
+        return bits(&mut t,v,64);
     }
     if ends_with(&key,b".zacctype") || ends_with(&key,b".acctype") {
         let rest = stem(&key)?;
-        return load(&mut t,&mut s,&q,&rest,depth-1);
+        return load(&mut t,&mut s,&mut x,&q,&rest,depth-1);
     }
     if ends_with(&key,b".ztup0") || ends_with(&key,b".ztup1") {
         let rest = stem(&key)?;
-        let x = load(&mut t,&mut s,&q,&rest,depth-1)?;
-        if sort(&t,x) != 4 { return halt(&mut t,5); }
-        return child(&t,x,if ends_with(&key,b"1") { 1 } else { 0 });
+        let v = load(&mut t,&mut s,&mut x,&q,&rest,depth-1)?;
+        if sort(&t,v) != 4 { return halt(&mut t,5); }
+        return child(&t,v,if ends_with(&key,b"1") { 1 } else { 0 });
     }
     if !q.c {
         match enumeration(&q,&key) { Some(n) => { return whole(&mut t,n); }, None => {}, }
@@ -542,9 +681,40 @@ fn system_field(key: &[u8]) -> Option<Vec<u8>> uses alloc {
     copy(b"BTypeNext")
 }
 
-fn store(t: &mut Terms, s: &mut Side, q: &Code, key: &[u8], x: usize) -> Option<()> uses alloc {
-    let dotted = starts_with(&key,b"zPSTATE.");
-    if dotted || equal(&key,b"BTypeNext") || equal(&key,b"zBTypeNext") {
+// Writes to the records of the profile. False if the name is no field.
+fn recorded_field(t: &mut Terms, s: &mut Side, x: &mut Case, q: &Code, key: &[u8], id: usize) -> Option<bool>
+    uses alloc
+{
+    if x.kind == 0 || !dotted(&key) { return Some(false); }
+    if x.kind == 1 {
+        if !s.wrapper { return Some(false); }
+        let stopped = refuse(&mut t,b"unexpected memory field write");
+        return None;
+    }
+    let part = member_of(&mut t,&q,&key)?;
+    let base = stem(&key)?;
+    let record = load(&mut t,&mut s,&mut x,&q,&base,8)?;
+    if !is_record(&t,record) {
+        let stopped = refuse(&mut t,b"unexpected profile field write");
+        return None;
+    }
+    put_field(&t,&mut x,record,&part,id)?;
+    Some(true)
+}
+
+fn store(t: &mut Terms, s: &mut Side, x: &mut Case, q: &Code, key: &[u8], given: usize) -> Option<()> uses alloc {
+    let done = recorded_field(&mut t,&mut s,&mut x,&q,&key,given)?;
+    if done { return Some(()); }
+    let mut id = given;
+    if x.kind == 2 && !q.c && sort(&t,id) == 0 && equal(&key,b"accdesc") {
+        id = blank_record(&mut t,&mut x)?;
+    }
+    assign(&mut t,&mut s,&q,&key,id)
+}
+
+fn assign(t: &mut Terms, s: &mut Side, q: &Code, key: &[u8], x: usize) -> Option<()> uses alloc {
+    let state = starts_with(&key,b"zPSTATE.");
+    if state || equal(&key,b"BTypeNext") || equal(&key,b"zBTypeNext") {
         let field = system_field(&key)?;
         if !contains_word(b"BTypeNext N Z C V",&field) {
             let stopped = refuse(&mut t,b"unexpected system field");
@@ -560,7 +730,7 @@ fn store(t: &mut Terms, s: &mut Side, q: &Code, key: &[u8], x: usize) -> Option<
             return None;
         }
     }
-    if flagged(&s,&key) {
+    if flagged(&s,&key,1) {
         let k = sort(&t,x);
         let mut good = k == 2 || k == 8;
         if k == 1 {
@@ -797,6 +967,10 @@ fn generated(t: &mut Terms, s: &mut Side, k: &[u8], args: &[usize], v: [usize;4]
         return done(r);
     }
     if equal(&k,b"safe_rshift") {
+        if sort(&t,a) != 1 && sort(&t,a) != 2 && !is(&t,a,b"lit") {
+            let r = refuse(&mut t,b"invalid mask");
+            return done(r);
+        }
         let x = numeral(&mut t,a)?;
         if x != 18446744073709551615 {
             let r = refuse(&mut t,b"invalid mask");
@@ -1188,7 +1362,7 @@ fn frame(q: &Code, nodes: usize) -> Option<[usize;3]>
     Some([start,stop,place])
 }
 
-fn undefined(t: &mut Terms, s: &mut Side, q: &Code, key: &[u8], f: [usize;3], count: usize) -> Option<Outcome>
+fn undefined(t: &mut Terms, s: &mut Side, x: &mut Case, q: &Code, key: &[u8], f: [usize;3], count: usize) -> Option<Outcome>
     uses alloc
 {
     if !q.c || !s.nofold || !equal(&key,b"undefined_int") { return Some(Outcome { found: false, id: 0 }); }
@@ -1198,22 +1372,22 @@ fn undefined(t: &mut Terms, s: &mut Side, q: &Code, key: &[u8], f: [usize;3], co
     }
     let zero = whole(&mut t,0)?;
     let place = text_at(&q,f[2])?;
-    store(&mut t,&mut s,&q,&place,zero)?;
+    store(&mut t,&mut s,&mut x,&q,&place,zero)?;
     Some(Outcome { found: true, id: zero })
 }
 
-fn invoked(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code, key: &[u8], args: &[usize], place: usize)
-    -> Option<usize> uses alloc,io
+// Keep the value of a call under the name of its first argument, if any.
+fn placed(t: &mut Terms, s: &mut Side, x: &mut Case, q: &Code, id: usize, place: usize) -> Option<usize>
+    uses alloc
 {
-    let x = primitive(&mut t,&mut z,&mut s,&q,&key,&args)?;
-    if place == usize::MAX { return Some(x); }
+    if place == usize::MAX { return Some(id); }
     let to = text_at(&q,place)?;
-    store(&mut t,&mut s,&q,&to,x)?;
+    store(&mut t,&mut s,&mut x,&q,&to,id)?;
     whole(&mut t,0)
 }
 
 // Expressions without parts.
-fn leaf(t: &mut Terms, s: &mut Side, q: &Code, op: &[u8], first: usize) -> Option<Outcome> uses alloc {
+fn leaf(t: &mut Terms, s: &mut Side, x: &mut Case, q: &Code, op: &[u8], first: usize) -> Option<Outcome> uses alloc {
     let variable = equal(&op,b"var");
     let number = equal(&op,b"lit");
     let words = equal(&op,b"string");
@@ -1224,7 +1398,7 @@ fn leaf(t: &mut Terms, s: &mut Side, q: &Code, op: &[u8], first: usize) -> Optio
     if !variable && !number && !words { return Some(Outcome { found: false, id: 0 }); }
     let key = text_at(&q,first)?;
     if variable {
-        let r = load(&mut t,&mut s,&q,&key,8);
+        let r = load(&mut t,&mut s,&mut x,&q,&key,8);
         return done(r);
     }
     if number {
@@ -1235,7 +1409,7 @@ fn leaf(t: &mut Terms, s: &mut Side, q: &Code, op: &[u8], first: usize) -> Optio
     done(r)
 }
 
-fn member(t: &mut Terms, x: usize, list: &[usize]) -> Option<usize> uses alloc {
+fn contained(t: &mut Terms, x: usize, list: &[usize]) -> Option<usize> uses alloc {
     let mut held = false;
     for i in 0usize..list.len() {
         if !held { held = same(&mut t,x,list[i])?; }
@@ -1250,7 +1424,10 @@ fn declare(t: &mut Terms, s: &mut Side, q: &Code, row: usize) -> Option<()> uses
     let ty = text_at(&q,kind)?;
     let none = nothing(&mut t)?;
     define(&mut s,&key,none)?;
-    flag(&mut s,&key,equal(&ty,b"bool"));
+    let mut code = 0u8;
+    if equal(&ty,b"bool") { code = 1; }
+    if equal(&ty,b"int64_t") { code = 2; }
+    flag(&mut s,&key,code);
     Some(())
 }
 
@@ -1281,7 +1458,7 @@ fn put_flags(t: &mut Terms, s: &mut Side, x: usize) -> Option<()> uses alloc {
 }
 
 // The block of the first matching pattern.
-fn selected(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code, x: usize, arms: usize) -> Option<usize>
+fn selected(t: &mut Terms, z: &mut Solver, s: &mut Side, x: &mut Case, q: &Code, v: usize, arms: usize) -> Option<usize>
     uses alloc,io
 {
     let size = rows(&q,arms)?;
@@ -1291,23 +1468,23 @@ fn selected(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code, x: usize, arm
         let body = part(&q,arm,1)?;
         let key = text_at(&q,pattern)?;
         if equal(&key,b"_") { return Some(body); }
-        let y = load(&mut t,&mut s,&q,&key,8)?;
-        let test = relation(&mut t,0,x,y)?;
+        let y = load(&mut t,&mut s,&mut x,&q,&key,8)?;
+        let test = relation(&mut t,0,v,y)?;
         let yes = decide(&mut t,&mut z,&mut s,test)?;
         if yes { return Some(body); }
     }
     refuse(&mut t,b"unmatched enumeration")
 }
 
-fn unpacked(t: &mut Terms, s: &mut Side, q: &Code, x: usize, names: usize) -> Option<()> uses alloc {
-    if sort(&t,x) != 4 { return halted(&mut t,5); }
+fn unpacked(t: &mut Terms, s: &mut Side, x: &mut Case, q: &Code, v: usize, names: usize) -> Option<()> uses alloc {
+    if sort(&t,v) != 4 { return halted(&mut t,5); }
     let size = rows(&q,names)?;
     for i in 0usize..size {
         if i >= 2 { return unequal(&mut t,true); }
         let id = part(&q,names,i)?;
         let key = text_at(&q,id)?;
-        let part = child(&t,x,i)?;
-        if !equal(&key,b"_") { store(&mut t,&mut s,&q,&key,part)?; }
+        let part = child(&t,v,i)?;
+        if !equal(&key,b"_") { store(&mut t,&mut s,&mut x,&q,&key,part)?; }
     }
     if size < 2 { return unequal(&mut t,false); }
     Some(())
@@ -1337,10 +1514,195 @@ fn target(q: &Code, id: usize) -> Option<usize> uses alloc {
     Some(n as usize)
 }
 
+// Memory helpers answer some calls themselves. The first number is 0 for
+// other calls, 1 with a value, and 2 for a helper of the library.
+fn intrinsic(t: &mut Terms, z: &mut Solver, s: &mut Side, x: &mut Case, q: &Code, key: &[u8], args: &[usize])
+    -> Option<[usize;2]> uses alloc,io
+{
+    if x.kind == 0 { return Some([0,0]); }
+    let first = call_first(&mut t,&mut s,&mut x,&q,&key,&args)?;
+    if first.found { return Some([1,first.id]); }
+    call(&mut t,&mut z,&mut x,q.c,&key,&args)
+}
+
+fn call_first(t: &mut Terms, s: &mut Side, x: &mut Case, q: &Code, key: &[u8], args: &[usize])
+    -> Option<Outcome> uses alloc
+{
+    if (!q.c && equal(&key,b"return")) || (q.c && equal(&key,b"capture")) {
+        if s.returned != 0 || args.len() > 1 {
+            let r = refuse(&mut t,b"unexpected Sail return");
+            return done(r);
+        }
+        let mut id = whole(&mut t,0)?;
+        if args.len() == 1 { id = args[0]; }
+        if id == usize::MAX { return None; }
+        if sort(&t,id) != 0 { s.returned = id+1; }
+        let r = whole(&mut t,0);
+        return done(r);
+    }
+    if !q.c && equal(&key,b"halves") {
+        let size = load(&mut t,&mut s,&mut x,&q,b"halfsize",8)?;
+        let n = numeral(&mut t,size)?;
+        if args.len() != 1 { return None; }
+        let w = width(&t,args[0]) as BigInt;
+        if n <= 0 || n > 4096 || w != n*16 {
+            let r = refuse(&mut t,b"invalid tuple split");
+            return done(r);
+        }
+        let hi = whole(&mut t,n*16-1)?;
+        let mid = whole(&mut t,n*8)?;
+        let top = slice(&mut t,args[0],hi,mid)?;
+        let last = whole(&mut t,n*8-1)?;
+        let zero = whole(&mut t,0)?;
+        let low = slice(&mut t,args[0],last,zero)?;
+        let r = couple(&mut t,top,low);
+        return done(r);
+    }
+    Some(Outcome { found: false, id: 0 })
+}
+
+fn listed(q: &Code, key: &[u8]) -> Option<usize>
+    ensures match result { Some(k) => k < q.helpers.len(), None => true, }
+{
+    for i in 0usize..q.helpers.len() {
+        if i >= q.helpers.len() { return None; }
+        let id = q.helpers[i][0];
+        if id < q.texts.len() && equal(&q.texts[id],&key) { return Some(i); }
+    }
+    None
+}
+
+fn callee(q: &Code, key: &[u8]) -> Option<usize> uses alloc {
+    let own = sail_name(&q,&key)?;
+    listed(&q,&own)
+}
+
+// The name, destination, parameters or body of helper k.
+fn detail(q: &Code, k: usize, i: usize) -> Option<usize>
+    ensures match result { Some(_) => k < q.helpers.len() && i < 4, None => true, }
+{
+    if k >= q.helpers.len() || i >= 4 { return None; }
+    Some(q.helpers[k][i])
+}
+
+// The formal parameters of helper k. Its name selects the special reads.
+fn formals_of(t: &mut Terms, s: &mut Side, q: &Code, k: usize) -> Option<usize> uses alloc {
+    let formals = detail(&q,k,2)?;
+    let to = pointer(&q,k)?;
+    if formals == OMITTED {
+        if to.len() == 0 { return halt(&mut t,5); }
+        return refuse(&mut t,&to);
+    }
+    let id = detail(&q,k,0)?;
+    let name = text_at(&q,id)?;
+    s.wrapper = routine(&name);
+    s.test = equal(&name,b"AArch64_UnalignedAccessFaults");
+    if q.c && to.len() != 0 {
+        let blank = nothing(&mut t)?;
+        define(&mut s,&to,blank)?;
+    }
+    Some(formals)
+}
+
+// The pointer that takes the value of helper k, or an empty text.
+fn pointer(q: &Code, k: usize) -> Option<Vec<u8>> uses alloc {
+    let id = detail(&q,k,1)?;
+    text_at(&q,id)
+}
+
+// The state of a helper before its first statement.
+fn opened(t: &mut Terms, q: &Code, k: usize, args: &[usize]) -> Option<Side> uses alloc {
+    let none: Vec<u8> = vec_new();
+    let label = if q.c { copy(b"True")? } else { copy(b"False")? };
+    let mut s = side(&label,false,&none)?;
+    s.fuel = 20000;
+    let formals = formals_of(&mut t,&mut s,&q,k)?;
+    let count = rows(&q,formals)?;
+    for i in 0usize..count {
+        if i >= args.len() { break; }
+        let id = part(&q,formals,i)?;
+        let key = text_at(&q,id)?;
+        define(&mut s,&key,args[i])?;
+    }
+    if count != args.len() {
+        let stopped = unequal(&mut t,args.len() < count);
+        return None;
+    }
+    let missing = pointer(&q,k)?;
+    if !q.c && missing.len() != 0 {
+        let stopped = refuse(&mut t,&missing);
+        return None;
+    }
+    Some(s)
+}
+
+// The value of a helper that has run.
+fn delivered(t: &mut Terms, s: &mut Side, x: &mut Case, q: &Code, k: usize, returned: bool) -> Option<usize>
+    uses alloc
+{
+    if recorded(&s.events) != 0 || s.guards.len() != 0 { return refuse(&mut t,b"unmodelled helper"); }
+    let to = pointer(&q,k)?;
+    if to.len() != 0 {
+        if returned { return refuse(&mut t,b"unexpected void return"); }
+        return load(&mut t,&mut s,&mut x,&q,&to,8);
+    }
+    if q.c && !returned { return refuse(&mut t,b"missing C return"); }
+    if s.returned != 0 { return Some(s.returned-1); }
+    whole(&mut t,0)
+}
+
+fn words_at(q: &Code, id: usize, tag: &[u8], text: &[u8]) -> bool {
+    if !tagged(&q,id,&tag) { return false; }
+    match part(&q,id,1) { Some(k) => k < q.texts.len() && equal(&q.texts[k],&text), None => false, }
+}
+
+// Two expressions of the memory helpers with a meaning of their own. The
+// low endpoint in the generated pair store adds 1 to an int64_t of -1.
+// The Sail profile reads one bit of the control register.
+fn shaped(t: &mut Terms, s: &mut Side, x: &mut Case, q: &Code, a: usize) -> Option<Outcome> uses alloc {
+    let none = Outcome { found: false, id: 0 };
+    let size = rows(&q,a)?;
+    if size < 3 { return Some(none); }
+    let first = part(&q,a,1)?;
+    let second = part(&q,a,2)?;
+    if q.c {
+        if !tagged(&q,a,b"+") || !tagged(&q,first,b"var") || !words_at(&q,second,b"call",b"INT64_C") {
+            return Some(none);
+        }
+        let list = part(&q,second,2)?;
+        let one = rows(&q,list)?;
+        if one != 1 { return Some(none); }
+        let node = part(&q,list,0)?;
+        if !words_at(&q,node,b"lit",b"1") { return Some(none); }
+        let id = part(&q,first,1)?;
+        let key = text_at(&q,id)?;
+        if !flagged(&s,&key,2) { return Some(none); }
+        let v = load(&mut t,&mut s,&mut x,&q,&key,8)?;
+        let least = whole(&mut t,-1)?;
+        let good = same(&mut t,v,least)?;
+        if !good {
+            let r = refuse(&mut t,b"unexpected signed interval endpoint");
+            return done(r);
+        }
+        let r = whole(&mut t,0);
+        return done(r);
+    }
+    if x.kind != 2 || size != 4 || !tagged(&q,a,b"slice") { return Some(none); }
+    let third = part(&q,a,3)?;
+    if !words_at(&q,first,b"var",b"SCTLR_EL1") || !words_at(&q,second,b"var",b"A") || !words_at(&q,third,b"var",b"A") {
+        return Some(none);
+    }
+    visit(&mut x,b"_get_SCTLR_EL1_Type_A")?;
+    let one = whole(&mut t,1)?;
+    let r = slice(&mut t,x.control,one,one);
+    done(r)
+}
+
 // Expressions and statements contain each other, and Makoto has no mutual
 // recursion. Mode 0 evaluates node a. Mode 1 runs the first b statements
 // of block a, and gives 1 after a return and 0 after the last statement.
-fn go(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code, mode: u8, a: usize, b: usize, depth: usize)
+fn go(t: &mut Terms, z: &mut Solver, s: &mut Side, x: &mut Case, q: &Code, mode: u8, a: usize, b: usize,
+      depth: usize)
     -> Option<usize> uses alloc,io decreases depth
 {
     if depth == 0 { return halt(&mut t,5); }
@@ -1348,34 +1710,55 @@ fn go(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code, mode: u8, a: usize,
         let head = part(&q,a,0)?;
         let op = text_at(&q,head)?;
         let first = part(&q,a,1)?;
-        let simple = leaf(&mut t,&mut s,&q,&op,first)?;
+        let simple = leaf(&mut t,&mut s,&mut x,&q,&op,first)?;
         if simple.found { return Some(simple.id); }
         if equal(&op,b"call") {
             let key = text_at(&q,first)?;
             let nodes = part(&q,a,2)?;
             let size = rows(&q,nodes)?;
             let f = frame(&q,nodes)?;
-            let early = undefined(&mut t,&mut s,&q,&key,f,size)?;
+            let early = undefined(&mut t,&mut s,&mut x,&q,&key,f,size)?;
             if early.found { return Some(early.id); }
             let mut args: Vec<usize> = vec_new();
             for i in f[0]..f[1] {
                 let node = part(&q,nodes,i)?;
-                let x = go(&mut t,&mut z,&mut s,&q,0,node,0,depth-1)?;
-                push(&mut args,x)?;
+                let id = go(&mut t,&mut z,&mut s,&mut x,&q,0,node,0,depth-1)?;
+                push(&mut args,id)?;
             }
-            return invoked(&mut t,&mut z,&mut s,&q,&key,&args,f[2]);
+            let own = intrinsic(&mut t,&mut z,&mut s,&mut x,&q,&key,&args)?;
+            if own[0] == 1 { return placed(&mut t,&mut s,&mut x,&q,own[1],f[2]); }
+            if own[0] == 2 {
+                let k = callee(&q,&key)?;
+                if own[1] == 1 {
+                    let zero = whole(&mut t,0)?;
+                    push(&mut args,zero)?;
+                }
+                let mut inner = opened(&mut t,&q,k,&args)?;
+                let body = detail(&q,k,3)?;
+                let size = rows(&q,body)?;
+                let ran = go(&mut t,&mut z,&mut inner,&mut x,&q,1,body,size,depth-1)?;
+                let mut id = delivered(&mut t,&mut inner,&mut x,&q,k,ran == 1)?;
+                if x.kind == 2 && symbolic(&t,id) { id = simple(&mut z,&mut t,id)?; }
+                return placed(&mut t,&mut s,&mut x,&q,id,f[2]);
+            }
+            let id = primitive(&mut t,&mut z,&mut s,&q,&key,&args)?;
+            return placed(&mut t,&mut s,&mut x,&q,id,f[2]);
         }
         if equal(&op,b"block") {
             let n = rows(&q,first)?;
             if n == 0 { return halt(&mut t,5); }
-            let ended = go(&mut t,&mut z,&mut s,&q,1,first,n-1,depth-1)?;
+            let ended = go(&mut t,&mut z,&mut s,&mut x,&q,1,first,n-1,depth-1)?;
             let last = part(&q,first,n-1)?;
             let body = part(&q,last,1)?;
-            return go(&mut t,&mut z,&mut s,&q,0,body,0,depth-1);
+            return go(&mut t,&mut z,&mut s,&mut x,&q,0,body,0,depth-1);
         }
-        let x = go(&mut t,&mut z,&mut s,&q,0,first,0,depth-1)?;
-        if equal(&op,b"undef") { return fresh(&mut t,&mut s,x); }
-        if equal(&op,b"not") { return negation(&mut t,x); }
+        if x.kind != 0 {
+            let early = shaped(&mut t,&mut s,&mut x,&q,a)?;
+            if early.found { return Some(early.id); }
+        }
+        let v = go(&mut t,&mut z,&mut s,&mut x,&q,0,first,0,depth-1)?;
+        if equal(&op,b"undef") { return fresh(&mut t,&mut s,v); }
+        if equal(&op,b"not") { return negation(&mut t,v); }
         let second = part(&q,a,2)?;
         if equal(&op,b"in") {
             let items = part(&q,second,1)?;
@@ -1383,32 +1766,32 @@ fn go(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code, mode: u8, a: usize,
             let mut list: Vec<usize> = vec_new();
             for i in 0usize..size {
                 let node = part(&q,items,i)?;
-                let y = go(&mut t,&mut z,&mut s,&q,0,node,0,depth-1)?;
+                let y = go(&mut t,&mut z,&mut s,&mut x,&q,0,node,0,depth-1)?;
                 push(&mut list,y)?;
             }
-            return member(&mut t,x,&list);
+            return contained(&mut t,v,&list);
         }
         let branch = equal(&op,b"if");
         let single = equal(&op,b"&") || equal(&op,b"|");
         let all = equal(&op,b"&&") || equal(&op,b"&");
-        if branch || equal(&op,b"&&") || equal(&op,b"||") || (!q.c && single && width(&t,x) == 0) {
-            let bit = decide(&mut t,&mut z,&mut s,x)?;
+        if branch || equal(&op,b"&&") || equal(&op,b"||") || (!q.c && single && width(&t,v) == 0) {
+            let bit = decide(&mut t,&mut z,&mut s,v)?;
             let mut next = second;
             if branch && !bit { next = part(&q,a,3)?; }
             if !branch && bit != all { return truth(&mut t,bit); }
-            return go(&mut t,&mut z,&mut s,&q,0,next,0,depth-1);
+            return go(&mut t,&mut z,&mut s,&mut x,&q,0,next,0,depth-1);
         }
-        let y = go(&mut t,&mut z,&mut s,&q,0,second,0,depth-1)?;
+        let y = go(&mut t,&mut z,&mut s,&mut x,&q,0,second,0,depth-1)?;
         if equal(&op,b"slice") {
             let third = part(&q,a,3)?;
-            let lo = go(&mut t,&mut z,&mut s,&q,0,third,0,depth-1)?;
-            return slice(&mut t,x,y,lo);
+            let lo = go(&mut t,&mut z,&mut s,&mut x,&q,0,third,0,depth-1)?;
+            return slice(&mut t,v,y,lo);
         }
-        if q.c { return machine(&mut t,&op,x,y); }
-        return operation(&mut t,&op,x,y);
+        if q.c { return machine(&mut t,&op,v,y); }
+        return operation(&mut t,&op,v,y);
     }
     let mut i = 0usize;
-    for step in 0usize..10001 {
+    for step in 0usize..20001 {
         if i >= b { return Some(0); }
         if s.fuel <= 1 { return refuse(&mut t,b"execution budget"); }
         s.fuel = s.fuel-1;
@@ -1433,12 +1816,12 @@ fn go(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code, mode: u8, a: usize,
             let upper = part(&q,first,2)?;
             let lower = part(&q,first,3)?;
             let from = part(&q,row,2)?;
-            let held = load(&mut t,&mut s,&q,&key,8)?;
-            let hi = go(&mut t,&mut z,&mut s,&q,0,upper,0,depth-1)?;
-            let lo = go(&mut t,&mut z,&mut s,&q,0,lower,0,depth-1)?;
-            let x = go(&mut t,&mut z,&mut s,&q,0,from,0,depth-1)?;
-            let next = update(&mut t,held,hi,lo,x)?;
-            store(&mut t,&mut s,&q,&key,next)?;
+            let held = load(&mut t,&mut s,&mut x,&q,&key,8)?;
+            let hi = go(&mut t,&mut z,&mut s,&mut x,&q,0,upper,0,depth-1)?;
+            let lo = go(&mut t,&mut z,&mut s,&mut x,&q,0,lower,0,depth-1)?;
+            let part = go(&mut t,&mut z,&mut s,&mut x,&q,0,from,0,depth-1)?;
+            let next = update(&mut t,held,hi,lo,part)?;
+            store(&mut t,&mut s,&mut x,&q,&key,next)?;
             continue;
         }
         if !contains_word(b"test return eval flags assign match if tuple each",&op) {
@@ -1446,63 +1829,74 @@ fn go(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code, mode: u8, a: usize,
         }
         let mut lead = first;
         if contains_word(b"assign tuple each",&op) { lead = part(&q,row,2)?; }
-        let x = go(&mut t,&mut z,&mut s,&q,0,lead,0,depth-1)?;
+        let v = go(&mut t,&mut z,&mut s,&mut x,&q,0,lead,0,depth-1)?;
         if equal(&op,b"eval") { continue; }
         if equal(&op,b"return") {
             let zero = whole(&mut t,0)?;
-            let good = same(&mut t,x,zero)?;
+            let good = same(&mut t,v,zero)?;
             if !good { return refuse(&mut t,b"bad unit return"); }
             return Some(1);
         }
         if equal(&op,b"flags") {
-            put_flags(&mut t,&mut s,x)?;
+            put_flags(&mut t,&mut s,v)?;
             continue;
         }
         if equal(&op,b"assign") {
             let key = text_at(&q,first)?;
-            store(&mut t,&mut s,&q,&key,x)?;
+            store(&mut t,&mut s,&mut x,&q,&key,v)?;
             continue;
         }
         let second = part(&q,row,2)?;
         if equal(&op,b"test") {
-            let yes = decide(&mut t,&mut z,&mut s,x)?;
+            let yes = decide(&mut t,&mut z,&mut s,v)?;
             if !yes { i = target(&q,second)?; }
             continue;
         }
         if equal(&op,b"each") {
             let third = part(&q,row,3)?;
             let body = part(&q,row,4)?;
-            let to = go(&mut t,&mut z,&mut s,&q,0,third,0,depth-1)?;
-            let size = rounds(&mut t,x,to)?;
-            let low = value(&t,x)?;
+            let to = go(&mut t,&mut z,&mut s,&mut x,&q,0,third,0,depth-1)?;
+            let size = rounds(&mut t,v,to)?;
+            let low = value(&t,v)?;
             let key = text_at(&q,first)?;
             let limit = rows(&q,body)?;
             for k in 0usize..size {
                 let n = whole(&mut t,low+(k as BigInt))?;
                 define(&mut s,&key,n)?;
-                let ended = go(&mut t,&mut z,&mut s,&q,1,body,limit,depth-1)?;
+                let ended = go(&mut t,&mut z,&mut s,&mut x,&q,1,body,limit,depth-1)?;
             }
             if size == ROUNDS { return halt(&mut t,5); }
             continue;
         }
         let mut arm = second;
         if equal(&op,b"if") {
-            let yes = decide(&mut t,&mut z,&mut s,x)?;
+            let yes = decide(&mut t,&mut z,&mut s,v)?;
             if !yes { arm = part(&q,row,3)?; }
         } else if equal(&op,b"match") {
-            arm = selected(&mut t,&mut z,&mut s,&q,x,second)?;
+            arm = selected(&mut t,&mut z,&mut s,&mut x,&q,v,second)?;
         } else {
-            unpacked(&mut t,&mut s,&q,x,first)?;
+            unpacked(&mut t,&mut s,&mut x,&q,v,first)?;
             arm = part(&q,row,3)?;
         }
         let limit = rows(&q,arm)?;
-        let ended = go(&mut t,&mut z,&mut s,&q,1,arm,limit,depth-1)?;
+        let ended = go(&mut t,&mut z,&mut s,&mut x,&q,1,arm,limit,depth-1)?;
     }
     refuse(&mut t,b"execution budget")
 }
 
 pub fn execute(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code) -> Option<bool> {
     let n = rows(&q,q.body)?;
-    let r = go(&mut t,&mut z,&mut s,&q,1,q.body,n,256)?;
+    let mut x = ordinary();
+    let r = go(&mut t,&mut z,&mut s,&mut x,&q,1,q.body,n,256)?;
     Some(r == 1)
+}
+
+pub fn answer(t: &mut Terms, z: &mut Solver, x: &mut Case, q: &Code, key: &[u8], args: &[usize]) -> Option<usize> {
+    if x.kind == 0 { return None; }
+    let k = listed(&q,&key)?;
+    let mut s = opened(&mut t,&q,k,&args)?;
+    let body = detail(&q,k,3)?;
+    let n = rows(&q,body)?;
+    let r = go(&mut t,&mut z,&mut s,&mut x,&q,1,body,n,256)?;
+    delivered(&mut t,&mut s,&mut x,&q,k,r == 1)
 }

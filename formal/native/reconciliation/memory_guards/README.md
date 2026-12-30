@@ -10,7 +10,7 @@ missing aborts and incorrect diagnoses.
 For the full run use the [memory reproduction commands](../memory-calls.md).
 [memory_controls.sh](../memory_controls.sh) uses the
 [native argument reader](../memory_challenges/README.md) and
-[symbolic observer](../memory_sources.py) to obtain authenticated
+[symbolic observer](../memory_sources.sh) to obtain authenticated
 source files and decoded requests. The [Makoto driver](src/main.mkt)
 uses its `edits` command to select requests and produce six coordinated
 changes and twelve one-sided changes.

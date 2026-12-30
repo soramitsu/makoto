@@ -1,0 +1,484 @@
+use solver::simple;
+use std::byte_fields::contains_word;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use terms::apply;
+use terms::arithmetic;
+use terms::halt;
+use terms::literal;
+use terms::refuse;
+use terms::relation;
+use terms::same;
+use terms::slice;
+use terms::sort;
+use terms::string;
+use terms::token;
+use terms::truth;
+use terms::value;
+use terms::variable;
+use terms::whole;
+use terms::width;
+
+pub fn ordinary() -> Case {
+    Case { kind: 0, store: false, joint: false, lse: false, dev: false, rcpc: false, enforced: false,
+           width: 0, residue: 0, address: 0, word: 0, descriptor: 0, class: 0, control: 0,
+           unaligned: false, queried: false, faulted: false, offset: 0, parts: vec_new(), replies: vec_new(),
+           path: vec_new(), keys: pool(), fields: vec_new(), records: 0 }
+}
+
+fn keep(list: &mut Vec<usize>, n: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,n);
+    Some(())
+}
+
+pub fn visit(x: &mut Case, step: &[u8]) -> Option<()> {
+    let first = concat(&x.path,b" ")?;
+    let all = concat(&first,&step)?;
+    let dropped = mem_replace(&mut x.path,all);
+    Some(())
+}
+
+pub fn routine(key: &[u8]) -> bool {
+    contains_word(b"Mem_read Mem_read__1 Mem_read__2 Mem_set Mem_set__1 Mem_set__2 AArch64_MemSingle_read AArch64_MemSingle_set",&key)
+}
+
+pub fn descriptor(key: &[u8]) -> bool {
+    contains_word(b"NewAccDesc CreateAccDescASIMD CreateAccDescGPR",&key)
+}
+
+pub fn member(key: &[u8]) -> usize {
+    if equal(&key,b"Constraint_NONE") { return 410; }
+    if equal(&key,b"Constraint_FAULT") { return 411; }
+    if equal(&key,b"Unpredictable_DEVPAGE2") { return 412; }
+    if equal(&key,b"AccessType_ASIMD") { return 413; }
+    if equal(&key,b"AccessType_GPR") { return 414; }
+    if equal(&key,b"AccessType_GCS") { return 415; }
+    0
+}
+
+// The address is sixteen times a free page plus the residue.
+// Whether a flag is set in a sum of powers of two.
+fn has(form: usize, k: usize) -> bool { k != 0 && (form/k)%2 == 1 }
+
+pub fn inner(t: &mut Terms, form: usize, size: usize, residue: usize) -> Option<Case> {
+    if size == 0 || size > 16 || residue > 15 { return None; }
+    let mut x = ordinary();
+    x.kind = 1;
+    x.store = has(form,1);
+    x.joint = has(form,4);
+    x.lse = has(form,8);
+    x.dev = has(form,16);
+    x.rcpc = has(form,32);
+    x.enforced = has(form,64);
+    x.width = size;
+    x.residue = residue;
+    let page = variable(&mut t,b"page",76)?;
+    let low = literal(&mut t,residue as BigInt,4)?;
+    let halves = [page,low];
+    x.address = apply(&mut t,b"concat",&halves,0,0)?;
+    x.word = variable(&mut t,b"word",size*8+16)?;
+    x.descriptor = token(&mut t,b"descriptor")?;
+    x.class = whole(&mut t,if has(form,2) { 413 } else { 414 })?;
+    let step = if x.joint { size/2 } else { size };
+    if step == 0 { return None; }
+    x.unaligned = residue%step != 0;
+    if x.width != size || x.residue != residue || x.kind != 1 || x.queried || x.parts.len() != 0 { return None; }
+    Some(x)
+}
+
+pub fn profile(t: &mut Terms, control: usize) -> Option<Case> {
+    let mut x = ordinary();
+    x.kind = 2;
+    x.control = control;
+    Some(x)
+}
+
+// Records are numbered tokens. Their fields are kept by number and name.
+fn place(t: &Terms, record: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if sort(&t,record) != 5 { return None; }
+    let mut out = writer();
+    number(&mut out,record as u64);
+    put(&mut out,b" ");
+    put(&mut out,&key);
+    finish(out)
+}
+
+fn named(prefix: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&prefix);
+    number(&mut out,n as u64);
+    finish(out)
+}
+
+pub fn blank_record(t: &mut Terms, x: &mut Case) -> Option<usize> {
+    if x.records >= 1000000 { return None; }
+    x.records = x.records+1;
+    let key = named(b"record",x.records)?;
+    token(&mut t,&key)
+}
+
+pub fn is_record(t: &Terms, id: usize) -> bool {
+    if sort(&t,id) != 5 { return false; }
+    match terms::name(&t,id) {
+        Some(key) => starts_with(&key,b"record") || equal(&key,b"control"),
+        None => false,
+    }
+}
+
+pub fn field(t: &Terms, x: &Case, record: usize, key: &[u8]) -> Option<usize> {
+    if !is_record(&t,record) { return None; }
+    if terms::is(&t,record,b"control") {
+        if equal(&key,b"bits") { return Some(x.control); }
+        return None;
+    }
+    let at = place(&t,record,&key)?;
+    let i = locate(&x.keys,&at)?;
+    if i >= x.fields.len() { return None; }
+    Some(x.fields[i])
+}
+
+pub fn put_field(t: &Terms, x: &mut Case, record: usize, key: &[u8], id: usize) -> Option<()> {
+    if !is_record(&t,record) { return None; }
+    let at = place(&t,record,&key)?;
+    let i = intern(&mut x.keys,&at)?;
+    if i == x.fields.len() { keep(&mut x.fields,id)?; }
+    if i >= x.fields.len() { return None; }
+    x.fields[i] = id;
+    Some(())
+}
+
+// System state and constants of the retail profile, by their Sail names.
+pub fn setting(t: &mut Terms, key: &[u8]) -> Option<usize> {
+    if equal(&key,b"PSTATE.EL") || equal(&key,b"EL0") { return whole(&mut t,0); }
+    if equal(&key,b"EL1") { return whole(&mut t,1); }
+    if equal(&key,b"EL2") { return whole(&mut t,2); }
+    if equal(&key,b"EL3") { return whole(&mut t,3); }
+    if equal(&key,b"SCTLR_EL1") { return token(&mut t,b"control"); }
+    if contains_word(b"Regime_EL10 Regime_EL20 Regime_EL30 Regime_EL2 Regime_EL3 SS_Secure",&key) {
+        return string(&mut t,&key);
+    }
+    None
+}
+
+// The refusal of an assignment to a fixed number of names.
+fn unpacked(t: &mut Terms, want: usize, got: usize, more: bool) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => got == want || (more && got > want), None => true, }
+{
+    if got == want || (more && got > want) { return Some(()); }
+    let mut out = writer();
+    if got > want {
+        put(&mut out,b"too many values to unpack (expected ");
+        number(&mut out,want as u64);
+    } else {
+        put(&mut out,b"not enough values to unpack (expected ");
+        if more { put(&mut out,b"at least "); }
+        number(&mut out,want as u64);
+        put(&mut out,b", got ");
+        number(&mut out,got as u64);
+    }
+    put(&mut out,b")");
+    let text = finish(out)?;
+    let stopped = refuse(&mut t,&text);
+    None
+}
+
+pub fn arity(t: &mut Terms, want: usize, got: usize, more: bool) -> Option<()> {
+    unpacked(&mut t,want,got,more)
+}
+
+fn demand(t: &mut Terms, good: bool, reason: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => good, None => true, }
+{
+    if good { return Some(()); }
+    let stopped = refuse(&mut t,&reason);
+    None
+}
+
+// Whether a list of arguments equals a list of at most one number.
+fn listed(t: &mut Terms, args: &[usize], want: Option<BigInt>) -> Option<bool> uses alloc {
+    match want {
+        Some(n) => {
+            if args.len() != 1 { return Some(false); }
+            let id = whole(&mut t,n)?;
+            same(&mut t,args[0],id)
+        },
+        None => Some(args.len() == 0),
+    }
+}
+
+fn is(t: &mut Terms, id: usize, n: usize) -> Option<bool> uses alloc {
+    let w = whole(&mut t,n as BigInt)?;
+    same(&mut t,id,w)
+}
+
+// One of the sizes 1, 8 and 16, and zero for everything else.
+fn unit(t: &mut Terms, id: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(n) => n <= 16, None => true, }
+{
+    let one = is(&mut t,id,1)?;
+    if one { return Some(1); }
+    let eight = is(&mut t,id,8)?;
+    if eight { return Some(8); }
+    let all = is(&mut t,id,16)?;
+    if all { return Some(16); }
+    Some(0)
+}
+
+fn term(t: &mut Terms, id: usize) -> Option<()> uses alloc {
+    if terms::symbolic(&t,id) { return Some(()); }
+    let stopped = halt(&mut t,5);
+    None
+}
+
+fn certain(t: &mut Terms, z: &mut Solver, a: usize, b: usize) -> Option<bool> uses alloc,io {
+    let r = relation(&mut t,0,a,b)?;
+    let id = simple(&mut z,&mut t,r)?;
+    if sort(&t,id) != 2 { return Some(false); }
+    let n = value(&t,id)?;
+    Some(n == 1)
+}
+
+fn verdict(t: &mut Terms, id: usize) -> Option<usize> uses alloc {
+    if sort(&t,id) != 2 { return None; }
+    let n = value(&t,id)?;
+    Some(if n == 1 { 1 } else { 0 })
+}
+
+// One transfer at the boundary of the reader.
+fn single(t: &mut Terms, z: &mut Solver, x: &mut Case, key: &[u8], args: &[usize]) -> Option<usize>
+    uses alloc,io
+{
+    demand(&mut t,x.queried == x.unaligned && !(x.unaligned && x.enforced),
+           b"missing fault check or abort before single")?;
+    unpacked(&mut t,5,args.len(),true)?;
+    if args.len() < 5 { return None; }
+    let way = if x.store { equal(&key,b"AArch64_MemSingle_set__1") } else { equal(&key,b"AArch64_MemSingle_read__1") };
+    demand(&mut t,way,b"wrong direction")?;
+    let w = unit(&mut t,args[1])?;
+    if x.offset > x.width || x.width > 16 { return None; }
+    demand(&mut t,w != 0 && w <= x.width-x.offset,b"bad single size")?;
+    let aligned = verdict(&mut t,args[3]);
+    let pair = verdict(&mut t,args[4]);
+    demand(&mut t,aligned != None && pair != None && args[2] == x.descriptor,b"wrong single metadata")?;
+    let from = whole(&mut t,x.offset as BigInt)?;
+    let place = arithmetic(&mut t,43,x.address,from)?;
+    let right = certain(&mut t,&mut z,args[0],place)?;
+    demand(&mut t,right,b"wrong single address")?;
+    keep(&mut x.parts,x.offset)?;
+    keep(&mut x.parts,w)?;
+    let checked = aligned?;
+    let paired = pair?;
+    keep(&mut x.parts,checked)?;
+    keep(&mut x.parts,paired)?;
+    let start = x.offset;
+    if start > 16 || w > 16 { return None; }
+    x.offset = start+w;
+    if x.store {
+        unpacked(&mut t,1,args.len()-5,false)?;
+        if args.len() != 6 || start+w == 0 { return None; }
+        let hi = whole(&mut t,((start+w)*8-1) as BigInt)?;
+        let lo = whole(&mut t,(start*8) as BigInt)?;
+        let part = slice(&mut t,x.word,hi,lo)?;
+        let good = certain(&mut t,&mut z,args[5],part)?;
+        demand(&mut t,good,b"wrong single store bits")?;
+        return whole(&mut t,0);
+    }
+    demand(&mut t,args.len() == 5,b"unexpected read arguments")?;
+    let name = named(b"singleReply",x.replies.len())?;
+    let reply = variable(&mut t,&name,w*8+16)?;
+    keep(&mut x.replies,reply)?;
+    Some(reply)
+}
+
+fn found(id: Option<usize>) -> Option<[usize;2]>
+    ensures match result { Some(r) => r[0] == 1, None => true, }
+{
+    let k = id?;
+    Some([1,k])
+}
+
+// Calls that only the descriptor and alignment profile answers.
+fn settled(t: &mut Terms, x: &mut Case, c: bool, k: &[u8], n: &[u8], args: &[usize]) -> Option<[usize;2]>
+    uses alloc
+    ensures match result { Some(r) => r[0] <= 2, None => true, }
+{
+    if contains_word(b"AlignmentEnforced TranslationRegime _get_SCTLR_EL1_Type_A NewAccDesc",&n) {
+        if !equal(&n,b"NewAccDesc") { visit(&mut x,&n)?; }
+        if equal(&n,b"AlignmentEnforced") {
+            demand(&mut t,args.len() == 0,b"unexpected alignment control arguments")?;
+            // Generated C passes a unit value.
+            if c { return Some([2,1]); }
+        }
+        return Some([2,0]);
+    }
+    if equal(&k,b"zundefined_AccessDescriptor") {
+        let r = blank_record(&mut t,&mut x);
+        return found(r);
+    }
+    if equal(&k,b"eq_zMemOp") || equal(&k,b"eq_zSecurityState") {
+        if args.len() < 2 { return beyond(&mut t); }
+        let r = relation(&mut t,0,args[0],args[1]);
+        return found(r);
+    }
+    if equal(&n,b"ELIsInHost") || equal(&n,b"ELUsingAArch32") {
+        let level: BigInt = if equal(&n,b"ELIsInHost") { 0 } else { 1 };
+        let good = listed(&mut t,&args,Some(level))?;
+        demand(&mut t,good,b"wrong profile EL")?;
+        visit(&mut x,&n)?;
+        let r = truth(&mut t,false);
+        return found(r);
+    }
+    if equal(&n,b"CurrentSecurityState") || equal(&n,b"SecurityStateAtEL") {
+        let mut want: Option<BigInt> = None;
+        if equal(&n,b"SecurityStateAtEL") { want = Some(0); }
+        let good = listed(&mut t,&args,want)?;
+        demand(&mut t,good,b"wrong security-state EL")?;
+        let r = string(&mut t,b"SS_NonSecure");
+        return found(r);
+    }
+    if equal(&n,b"GenMPAMcurEL") {
+        let r = token(&mut t,b"mpam");
+        return found(r);
+    }
+    if equal(&n,b"InStreamingMode") || equal(&n,b"HaveTME") {
+        demand(&mut t,args.len() == 0,b"unexpected feature argument")?;
+        let r = truth(&mut t,false);
+        return found(r);
+    }
+    Some([0,0])
+}
+
+fn beyond(t: &mut Terms) -> Option<[usize;2]>
+    uses alloc
+    ensures match result { Some(_) => false, None => true, }
+{
+    let stopped = halt(&mut t,5);
+    None
+}
+
+// The guards in front of the transfers.
+fn guard(t: &mut Terms, x: &mut Case, c: bool, k: &[u8], n: &[u8], args: &[usize]) -> Option<[usize;2]>
+    uses alloc
+    ensures match result { Some(r) => r[0] <= 2, None => true, }
+{
+    if equal(&n,b"AArch64_UnalignedAccessFaults") {
+        unpacked(&mut t,3,args.len(),false)?;
+        if args.len() != 3 { return None; }
+        let sized = is(&mut t,args[2],x.width)?;
+        demand(&mut t,args[0] == x.descriptor && args[1] == x.address && sized,b"unexpected fault argument")?;
+        demand(&mut t,x.unaligned && !x.queried && x.parts.len() == 0,b"unexpected fault predicate")?;
+        x.queried = true;
+        let r = truth(&mut t,x.enforced);
+        return found(r);
+    }
+    if equal(&k,b"RECREATE:zFaultRecord") && c {
+        demand(&mut t,args.len() == 0,b"unexpected fault allocation")?;
+        let r = terms::nothing(&mut t);
+        return found(r);
+    }
+    if equal(&n,b"AlignmentFault") {
+        let good = x.enforced && x.queried && x.parts.len() == 0 && !x.faulted && args.len() == 1
+            && args[0] == x.descriptor;
+        demand(&mut t,good,b"wrong alignment fault descriptor or order")?;
+        x.faulted = true;
+        let r = token(&mut t,b"fault");
+        return found(r);
+    }
+    if equal(&n,b"AArch64_Abort") {
+        unpacked(&mut t,2,args.len(),false)?;
+        if args.len() != 2 { return None; }
+        let fault = token(&mut t,b"fault")?;
+        demand(&mut t,x.faulted && args[1] == fault && args[0] == x.address && x.parts.len() == 0,
+               b"wrong alignment abort")?;
+        let r = halt(&mut t,4);
+        return None;
+    }
+    if equal(&n,b"HaveLSE2Ext") {
+        demand(&mut t,args.len() == 0,b"unexpected LSE2 argument")?;
+        let r = truth(&mut t,x.lse);
+        return found(r);
+    }
+    if equal(&n,b"HaveLRCPC3Ext") {
+        demand(&mut t,args.len() == 0,b"unexpected LRCPC3 argument")?;
+        let r = truth(&mut t,x.rcpc);
+        return found(r);
+    }
+    if equal(&n,b"ConstrainUnpredictable") {
+        let good = listed(&mut t,&args,Some(412))?;
+        demand(&mut t,good,b"unexpected constraint")?;
+        let r = whole(&mut t,if x.dev { 410 } else { 411 });
+        return found(r);
+    }
+    if equal(&n,b"IsAligned__1") {
+        unpacked(&mut t,2,args.len(),false)?;
+        if args.len() != 2 { return None; }
+        term(&mut t,args[0])?;
+        let size = unit(&mut t,args[1])?;
+        demand(&mut t,args[0] == x.address && size != 0,b"unexpected alignment")?;
+        if size == 0 { return None; }
+        let r = truth(&mut t,x.residue%size == 0);
+        return found(r);
+    }
+    if equal(&n,b"AllInAlignedQuantity") {
+        unpacked(&mut t,3,args.len(),false)?;
+        if args.len() != 3 { return None; }
+        term(&mut t,args[0])?;
+        let sized = is(&mut t,args[1],x.width)?;
+        let whole_unit = is(&mut t,args[2],16)?;
+        demand(&mut t,args[0] == x.address && sized && whole_unit,b"unexpected aligned quantity")?;
+        if x.residue > 15 || x.width > 16 { return None; }
+        let r = truth(&mut t,x.residue+x.width <= 16);
+        return found(r);
+    }
+    Some([0,0])
+}
+
+pub fn call(t: &mut Terms, z: &mut Solver, x: &mut Case, c: bool, k: &[u8], args: &[usize])
+    -> Option<[usize;2]>
+{
+    let from = if c && k.len() != 0 && k[0] == 122 { 1usize } else { 0usize };
+    let n = std::bytes::copy(&k[from..k.len()])?;
+    if x.kind == 2 {
+        let first = settled(&mut t,&mut x,c,&k,&n,&args)?;
+        if first[0] != 0 { return Some(first); }
+    }
+    if equal(&k,b"zundefined_Constraint") {
+        let r = terms::nothing(&mut t);
+        return found(r);
+    }
+    if equal(&k,b"eq_zConstraint") || equal(&k,b"eq_zAccessType") {
+        if args.len() < 2 { return beyond(&mut t); }
+        let r = relation(&mut t,0,args[0],args[1]);
+        return found(r);
+    }
+    if routine(&n) {
+        let good = contains_word(b"Mem_read__2 Mem_set__2 AArch64_MemSingle_read AArch64_MemSingle_set",&n);
+        demand(&mut t,good,b"unexpected helper recursion")?;
+        return Some([2,0]);
+    }
+    if equal(&n,b"AArch64_MemSingle_read__1") || equal(&n,b"AArch64_MemSingle_set__1") {
+        let r = single(&mut t,&mut z,&mut x,&n,&args);
+        return found(r);
+    }
+    if equal(&n,b"BigEndian") {
+        let mut good = args.len() == 1;
+        if good { good = same(&mut t,args[0],x.class)?; }
+        demand(&mut t,good,b"unexpected endian argument")?;
+        let r = truth(&mut t,false);
+        return found(r);
+    }
+    guard(&mut t,&mut x,c,&k,&n,&args)
+}

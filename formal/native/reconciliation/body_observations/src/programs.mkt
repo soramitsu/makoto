@@ -264,6 +264,60 @@ fn pairs(out: &mut Writer, w: &Wanted, sail: &[u8], model: &[u8], left: &Found, 
     Some(())
 }
 
+// The names of a JSON list. A repeated one is refused.
+fn listed(list: &[u8]) -> Option<Pool> uses alloc {
+    let rows = array_offsets(&list,0)?;
+    let mut names = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&list,rows[i])?;
+        let id = intern(&mut names,&name)?;
+        if id != i { return None; }
+    }
+    Some(names)
+}
+
+pub fn definitions_of(list: &[u8], sail: &[u8], model: &[u8], spans: &[u8]) -> Option<Vec<u8>> {
+    let index = compact(&spans)?;
+    let names = listed(&list)?;
+    let left = definitions(&sail,&names)?;
+    let right = generated(&model,&index,&names)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..size(&names) {
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        let one = source(&mut out,&sail,&left,i)?;
+        put(&mut out,b",");
+        let two = source(&mut out,&model,&right,i)?;
+        if !one || !two {
+            let name = std::byte_pool::entry(&names,i)?;
+            refused(b"missing or duplicated definition ",&name)?;
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+pub fn generated_of(list: &[u8], model: &[u8], spans: &[u8]) -> Option<Vec<u8>> {
+    let index = compact(&spans)?;
+    let names = listed(&list)?;
+    let right = generated(&model,&index,&names)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..size(&names) {
+        if i != 0 { put(&mut out,b","); }
+        let one = source(&mut out,&model,&right,i)?;
+        if !one {
+            let name = std::byte_pool::entry(&names,i)?;
+            refused(b"missing or duplicated definition ",&name)?;
+        }
+    }
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
 pub fn extract(found: &[u8], targets: &[u8], sail: &[u8], model: &[u8], spans: &[u8]) -> Option<Vec<u8>> {
     let hash = std::sha256::hex(&sail);
     if !equal(&hash,b"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8") {
@@ -524,7 +578,7 @@ fn inherited(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc 
     Some(())
 }
 
-fn definitions_of(out: &mut Writer, texts: &[u8]) -> Option<()> uses alloc {
+fn definition_rows(out: &mut Writer, texts: &[u8]) -> Option<()> uses alloc {
     let kinds = fields(&texts,0,2)?;
     let first = kinds[0];
     let second = kinds[1];
@@ -579,7 +633,7 @@ pub fn report(found: &[u8], pairs: &[u8], collected: &[u8], effects: &[u8]) -> O
     inherited(&mut out,&doc,top[2])?;
     collected_of(&mut out,&rows)?;
     put(&mut out,b",");
-    definitions_of(&mut out,&texts)?;
+    definition_rows(&mut out,&texts)?;
     put(&mut out,b",");
     executed(&mut out,&ran)?;
     put(&mut out,b"}");

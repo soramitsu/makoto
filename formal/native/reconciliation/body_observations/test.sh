@@ -139,5 +139,94 @@ grep -q ',\[2,18446744073709551612\]' "$tmp/arguments"
 status=0
 "$bin" >"$tmp/out" 2>/dev/null || status=$?
 test "$status" = 2
+# The memory steps, with memory.jq in place of the symbolic executor.
+memory=$tmp/memory
+mkdir "$memory"
+for key in inputs base groups plan guards; do "$bin" memory-member memory.json "$key" >"$memory/$key"; done
+for key in modules terms observations requests sources outcomes rows guard_sources diagnostics partitions; do
+    "$bin" memory-member memory_results.json "$key" >"$memory/$key.want"
+done
+cd "$memory"
+execute() { jq -c --arg mode "$1" -f "$here/memory.jq" "$2"; }
+"$bin" memory-projections inputs >request
+execute projections request >answers
+"$bin" memory-bodies inputs answers >bodies
+"$bin" memory-cases base >request
+test "$(jq '.[1][0][1] | length' request)" = 5120
+execute partitions request >partial
+"$bin" memory-partitions partial >parts
+"$bin" memory-part base 0 >helpers
+"$bin" memory-part base 1 >profile
+"$bin" memory-part groups 0 >offsets
+"$bin" memory-part groups 1 >align
+"$bin" memory-union offsets align >both
+same terms.want memory-union helpers both
+cp "$tmp/out" terms
+"$bin" memory-part inputs 0 >pairs
+same sources.want memory-union pairs terms
+same requests.want memory-requests inputs
+"$bin" memory-schedule inputs base plan >schedule
+"$bin" memory-part schedule 0 >request
+execute projections request >projected
+"$bin" memory-part schedule 1 >request
+execute partitions request >parted
+echo '["refused offsets",""]' >reasons
+same outcomes.want memory-outcomes plan projected parted reasons
+"$bin" memory-edit groups plan 0 >edited
+jq -e '. == [["DecodeRegExtend",[null,"c DecodeRegExtend"]],["ExtendReg",["sail ExtendReg","bad"]]]' edited >/dev/null
+"$bin" memory-edit groups plan 1 >edited
+jq -e '. == [["IsAligned__1",["other","c IsAligned__1"]]]' edited >/dev/null
+"$bin" memory-trees groups 1 >trees
+jq -e '. == [["IsAligned__1",["sail IsAligned__1","c IsAligned__1"]]]' trees >/dev/null
+printf 'offset programs\n' >offsets
+echo '["controls text",[["a",1]],["r1","r2","r3"]]' >controls
+printf 288 >aligned
+same modules.want memory-modules bodies parts offsets controls
+same observations.want memory-report inputs groups bodies parts aligned controls 5.5.0
+
+"$bin" memory-union pairs helpers >both
+same guard_sources.want memory-union both profile
+same rows.want memory-requests inputs
+jq -r '.cases[]' "$here/fixtures/memory.json" | while read -r byte; do
+    # shellcheck disable=SC2059
+    printf "\\$(printf %03o "$byte")"
+done >cases
+"$bin" memory-guards guard_sources.want rows.want guards cases >schedule
+"$bin" memory-part schedule 0 >request
+jq -e 'map(.[3]) == [true,true]' request >/dev/null
+execute projections request >projected
+"$bin" memory-part schedule 1 >request
+execute partitions request >parted
+"$bin" memory-part schedule 2 >request
+execute profiles request >profiled
+"$bin" memory-guarded cases projected parted profiled >guarded
+same diagnostics.want memory-part guarded 0
+same partitions.want memory-part guarded 1
+
+# A refusal of the executor, other paths and other partitions stop a step.
+jq -c '.[2][1] = "bad unit return"' answers >bad
+refuse 'bad unit return' memory-bodies inputs bad
+jq -c '.[2][1][1] = 7' answers >bad
+refuse 'changed execution path' memory-bodies inputs bad
+jq -c '.[2][1][2].X_read = 7' answers >bad
+refuse 'changed execution path' memory-bodies inputs bad
+jq -c '.[1]["18"][0][1:] = [29,{}]' inputs >other
+jq -c '.[1][0][1:] = [29,{}]' answers >bad
+refuse 'path census' memory-bodies other bad
+"$bin" memory-cases base >request
+at=$(jq -c '.[1][0][1] | index([[true,true,16,false,true,3,true,false,true,false]])' request)
+jq -c --argjson i "$at" '.[0][$i] = [[0,8,false,true],[8,8,false,true]]' partial >bad
+refuse "shape varies with direction, ASIMD or LRCPC3" memory-partitions bad
+jq -c --argjson i "$((at+1))" '.[0][$i] = []' partial >bad
+refuse 'different enforced path' memory-partitions bad
+jq -c '.[0][-16:] |= map(if . == null then . else [[0,16,true,false]] end)' partial >bad
+refuse 'Sail and C disagree on inner calls' memory-partitions bad
+jq -c '.[0][7] = "bad single size"' partial >bad
+refuse 'bad single size' memory-partitions bad
+refuse 'changed observation archive' memory-inputs inputs "$names/targets.json" inputs inputs inputs
+refuse 'changed base helpers' memory-base inputs inputs inputs
+refuse '' memory-union helpers helpers
+cd "$here/fixtures"
+
 echo "Compared the driver steps for one decoder and one routine, with $n exact answers and refusals."
 finished=yes

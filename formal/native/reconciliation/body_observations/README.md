@@ -11,10 +11,12 @@ inventories in between and assembles the authenticated source bundles.
 | [programs.mkt](src/programs.mkt) | definitions and trees of both sides, requests to [decode_programs](../decode_programs/src/main.mkt), [body_execution](../body_execution/README.md) and [effect_terms](../effect_terms/src/main.mkt), and the observation report |
 | [bundles.mkt](src/bundles.mkt) | sites and tables of a trajectory, the body and effect bundles and their digests |
 | [trials.mkt](src/trials.mkt) | changed definitions, their refusals and the synthetic reader controls |
+| [memory.mkt](src/memory.mkt) | requests, comparisons, Lean modules and reports of the [memory audit](../memory-calls.md) |
 
 [observe.sh](observe.sh) and [controls.sh](controls.sh) hold the functions
 of the driver. They use its variables and private directory and cannot run
-on their own.
+on their own. [memory_sources.sh](../memory_sources.sh) runs the
+`memory-` commands for `memory_calls.sh` and `memory_controls.sh`.
 
 A command prints its answer only after all checks have passed. A
 refusal ends with status 1 and names the reason. If the input
@@ -34,4 +36,6 @@ The test takes an optional executable path. The fixtures contain one
 synthetic decoder, one synthetic routine and five words. The former Python
 driver supplied the requests, the report, the refusals and
 the edits. The native execution reader supplied `effects.json` and
-`outcomes.json`.
+`outcomes.json`. For the memory steps, [memory.jq](memory.jq) stands in
+for the symbolic executor. The Python driver gave `memory_results.json` with
+the same rule.
