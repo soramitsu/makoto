@@ -38227,6 +38227,7 @@ for name in HostMixedReaderProbe HostMixedReaderPairProbe HostMixedListenProbe \
     HostMixedShutdownRoundProbe \
     HostMixedShutdownJointProbe \
     HostMixedShutdownPassageProbe \
+    HostMixedShutdownPublicationProbe HostMixedShutdownPassageFrontierProbe \
     HostMixedShutdownJointRawProbe \
     HostMixedShutdownJointInterruptProbe \
     HostMixedLocalProbe \
@@ -38491,6 +38492,12 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   Removing the entry, listener or worker failed the corresponding
   check. [The zero-cursor reduction](../formal/lean/audit/S1/HostFlowDynamicZero.lean)
   keeps every budget, observation, oracle and host reply stream.
+* [Publication and the first park](../formal/lean/audit/S1/HostMixedShutdownPassageFrontierPublished.lean)
+  cover depths two and above. The publication probe exercised
+  16 mutex refusals, eight counter refusals and eight launches.
+  The frontier probe checked two uncapped reads, one capped header
+  and six refusal exits. Repeat the capacity-one drain with
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostMixedShutdownPublicationProbe.lean" /tmp/s1-task/inputs/echo.json --drain`.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38530,8 +38537,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 13,713 declarations and 3,586 named conclusions
-in 1,153 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 13,893 declarations and 3,661 named conclusions
+in 1,183 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

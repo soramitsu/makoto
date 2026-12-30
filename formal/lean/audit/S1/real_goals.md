@@ -5363,6 +5363,21 @@ checks for the zero-cursor reduction, plus the layout and worker
 checks for restarts. The outstanding runtime duties still include
 arbitrary host tapes and observations.
 
+[Publication](HostMixedShutdownPublicationDecode.lean) recovers
+the listener descriptor, capacity and constructor actions from
+the actual dispatch. Both allocation refusals terminate. For an
+[infinite replay](HostMixedShutdownPublicationInfinite.lean),
+both grants are necessary. Either the capacity is zero or there
+is a suffix with no successful accepts.
+
+[The first park](HostMixedShutdownPassageFrontierPublished.lean)
+now follows from checked source and a granted launch. At zero
+capacity it needs 19 ticks after publication, which a slice of
+at least 19 supplies. No fairness or finite horizon is required.
+[The runtime proof](HostMixedShutdownPassageFrontierRuntime.lean)
+retains readiness after each granted launch. Ordinary scheduler
+projection still needs its own boundary condition.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
