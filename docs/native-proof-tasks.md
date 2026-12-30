@@ -43424,6 +43424,20 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   The [internal laws](../formal/lean/audit/S1/DataArithmeticInstances.lean)
   prove all five local instantiations and reject 30 changes to premises,
   definitions and operands.
+* Run `sh "$audit/windows_receipts.sh" --paired --work /tmp/windows-pair --inputs /tmp/windows-stage/inputs --reviewed "$reviewed" --provider "$provider" --checked "$levels"`.
+  [Paired replay](../formal/lean/audit/S1/WindowsSourceQualified.lean)
+  binds 847 claims to 1,694 witnesses. [Each index](../formal/lean/audit/S1/WindowsSourcePositions.lean)
+  has a matching position on the other target. Gate also exercises both
+  archives separately, rejects swapped or repeated targets, damaged or
+  missing witnesses and a missing prelude. Runtime correspondence and
+  general rules v2 soundness remain open.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataArithmeticExpansionProbe.lean" /tmp/windows-pair/inputs`
+  and repeat for `DataArithmeticExpandedFrontierProbe.lean`.
+  [Definition expansion](../formal/lean/audit/S1/DataArithmeticExpansion.lean)
+  proves 20 additional public positions in Codec, Mask and Workspace.
+  The independent method reaches 700 of 847 public claims plus five
+  local laws, rejecting 852 false controls. Its first open positions
+  are Echo 8, Search 3, Divrem 10, Workspace 8, Fill 13 and Ledger 8.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43463,8 +43477,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 46,335 declarations and 8,509 named conclusions
-in 2,952 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 46,508 declarations and 8,540 named conclusions
+in 2,958 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

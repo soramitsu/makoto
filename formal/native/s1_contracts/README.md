@@ -135,8 +135,14 @@ same claim count and fails proof search. The probe also checks repeated
 task entries, wrong proof routes, trailing input and a truncated file. Run the paired check for
 release provenance.
 
-[The reader](../../lean/audit/S1/HostMixedShutdownWindowsQualified.lean)
-requires both target headers and the same regenerated claims.
+[The paired check](../../lean/audit/S1/WindowsSourceQualified.lean)
+requires both target headers and the same regenerated claims. Each
+[archive](../../lean/audit/S1/WindowsSourceArchive.lean) also suffices
+independently for the source theorem. The [position check](../../lean/audit/S1/WindowsSourcePositions.lean)
+matches every witness index on either side to a public claim, including
+the original evidence bytes and their canonical replay. Gate additionally
+checks swapped or duplicated targets, reordered or missing witnesses,
+changed bytes and a missing prelude on either target.
 [The source theorem](../../lean/audit/S1/HostMixedShutdownWindowsSource.lean)
 states the implication from those goals to certification. The expected
 report fixes the package order and all 847 claim pairs. Empty task lists

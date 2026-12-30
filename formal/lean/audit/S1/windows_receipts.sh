@@ -125,7 +125,7 @@ if [ "$paired" != no ]; then
         printf '%s\n' WindowsSourceVerified >"$work/roots"
         probe=DataCarrierRoutesProbe
     else
-        printf '%s\n' HostFuelWindows HostTypedSingleRecursive HostTypedHeightTransfer >"$work/roots"
+        printf '%s\n' HostFuelWindows WindowsSourcePositions HostTypedHeightTransfer >"$work/roots"
         probe=HostMixedShutdownWindowsProbe
     fi
     "$S1_PACKAGE" layers "$work/roots" "$here" "$tree" >"$work/layers"

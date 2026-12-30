@@ -496,8 +496,11 @@ within the checked bounds to all 73 ordinary bodies, including 72
 postconditions on 30 bodies. For Echo it covers service safety from
 handoff with a slice of at least 19 and either an exit path or a weakly
 fair continuation. A separate replay accounts for held and reclaimed
-results at live cooperative cuts. Use `--paired` separately for the
-release witnesses and target identities.
+results at live cooperative cuts. The [paired check](../formal/lean/audit/S1/WindowsSourceQualified.lean)
+uses the witnesses and target identities from both releases. Each
+release proves the same implication for the same decoded program.
+Every [witness position](../formal/lean/audit/S1/WindowsSourcePositions.lean)
+on either target maps to the corresponding regenerated public claim.
 
 The [S1 milestone](../kotowari/08-roadmap.md) requires the implication
 for general rules-v2 Core. The [assurance ledger](assurance-ledger.md)

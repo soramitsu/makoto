@@ -7130,6 +7130,25 @@ structural and rank conditions, a supported body scan and either no
 scheduled entry or the verified service at slot 10. The general rules
 v2 implication remains open.
 
+[Either Windows archive](WindowsSourceArchive.lean) can supply the public
+premise of the source theorem. On the regenerated definitions, public
+validity agrees with the predicate that quantifies over arbitrary typed
+lists. [The paired reader](WindowsSourceQualified.lean) implies both
+individual acceptances with identical program, packet, entry, task set
+and model table. It checks the two target labels and rules out reusing
+one Ofuda as both targets. [Every witness index](WindowsSourcePositions.lean)
+on either side has a corresponding claim. Conversely every public
+position has two canonical replays with matching public labels and an
+inhabited context. These conclusions refer to the modeled checker and
+the submitted bytes.
+
+[Definition expansion](DataArithmeticExpansion.lean) rewrites value
+positions below comparisons. It compares finite lists pointwise, tracks
+the bounds of joined halves and checks low bits and repeated exclusive-or.
+This raises independent coverage to 700 public claims and all five
+local laws. The 147 remaining public positions under this method use
+other proved routes in the full source check.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks

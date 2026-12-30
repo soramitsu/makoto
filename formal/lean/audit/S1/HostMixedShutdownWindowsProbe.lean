@@ -1,5 +1,5 @@
 import HostFuelWindows
-import HostTypedSingleRecursive
+import WindowsSourceQualified
 
 open Makoto.S1 Raw Full Goal HostLive StaticFlow CellStep Constructor
 open Constructor.Entry.Dispatch.Rules.Levels Coverage
@@ -26,10 +26,20 @@ private def checkPair (prelude : List UInt8) (coreRoot x64Root armRoot name : St
   let bs := (← IO.FS.readBinFile (System.FilePath.mk coreRoot / (name ++ ".json"))).data.toList
   let (xf,xs) ← receipt x64Root name
   let (yf,ys) ← receipt armRoot name
-  let some (p,t,ids,x,y,fid,mode) := Balance.WindowsPair.checkedRelease bs xf xs yf ys prelude 2 108 19 64 | bad name
-  unless Balance.WindowsPair.Evaluations.calls p mode ids do bad "executable contracts"
-  unless (WindowsMeaning.Specifications.Demands.Typed.Roots.check bs ids).isSome do
-    bad "recursive arguments"
+  let some (p,t,ids,x,y,fid,_) := WindowsSource.qualify bs xf xs yf ys prelude | bad name
+  if name == "gate" then
+    let a::b::more := xs | bad "short x64 stream"
+    let c::rest := ys | bad "short ARM64 stream"
+    let attempt := fun file rows other proof =>
+      (WindowsSource.qualify bs file rows other proof prelude).isSome
+    if attempt yf ys xf xs || attempt xf xs xf xs || attempt xf (b::a::more) yf ys ||
+        attempt xf xs yf ((0::c)::rest) || attempt xf xs yf rest then bad "altered pair"
+    for (target,file,cs) in [(Single.Target.x64,xf,xs),(.arm64,yf,ys)] do
+      let some (q,u,is,i,_,_) := WindowsSource.accepts target bs prelude file cs
+        | bad "independent replay"
+      unless q.package == name && i == fid && is == ids &&
+          (Discharged.published u).length == cs.length do bad "independent coverage"
+      if (WindowsSource.accepts target bs [] file cs).isSome then bad "missing prelude"
   let total := (Discharged.published t).length
   unless p.entry == some fid && p.package == name && x.header.package == name && y.header.package == name &&
       total == xs.length && total == ys.length &&
