@@ -6845,6 +6845,29 @@ in any order. This last operation is a projected cleanup. The rule
 does not prove that arbitrary service inputs reach cleanup or that
 the native runtime performs that operation.
 
+[The issued worker proof](HostIssuedPairSource.lean) checks both shared
+wrappers across all 48 auxiliary slots at birth and follows the
+worker through suspension and retirement. It supplies the worker
+premise of [the frame argument](HostGrantedPreserveTransport.lean)
+for a paired release. [The setup rule](HostGrantedSeedRelease.lean)
+forces the six pre-fork turns for every oracle granting the first
+two allocations. Together these proofs cover the running prefixes
+from handoff, including the interval between publications, if subsequent listener
+actions preserve the frame at task 1. This last condition is separate
+from worker preservation.
+
+[The direct call rule](HostProjectedCalleeCorrect.lean) tracks the
+origin of a reserved length across a move, a shared loan and whole
+exclusive writeback. It forgets the affected root on interior
+writeback. [The package theorem](HostProjectedCalleeTable.lean)
+checks every executable body in the decoded table. For an
+[admitted input](HostProjectedCalleeAdmission.lean), the row
+conditions and resource checks yield a scheduled return satisfying
+the postcondition for every oracle and interpretation. This covers
+the supported projections and calls. A general derivation of each
+callee precondition and agreement with the released Ukehi goals
+remain open.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks

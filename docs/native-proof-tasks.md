@@ -43266,6 +43266,17 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   retired out of order. Missing wrappers, a wrong tag, an unconsumed
   option, a retired worker and an absent worker all failed. Coverage
   of arbitrary schedules after setup requires the frame invariant.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostGrantedSeedProbe.lean" path/to/echo.json`.
+  [The six forced steps](../formal/lean/audit/S1/HostGrantedSeedRelease.lean)
+  passed with only the first two requests granted. Both denials,
+  a wrong tag, early aliases and an attempted deterministic fork
+  failed. The remaining frame premise concerns the listener.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostProjectedCalleeProbe.lean"`.
+  [The call proof](../formal/lean/audit/S1/HostProjectedCalleeTable.lean)
+  covered 24 executions through two calls, moves and both loan modes.
+  Six changed calls reproduced the predicted bounds faults. A false
+  postcondition, four invalid indices, three short budgets and
+  truncated bytes were rejected.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43305,8 +43316,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 43,509 declarations and 7,772 named conclusions
-in 2,664 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 43,843 declarations and 7,857 named conclusions
+in 2,693 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
