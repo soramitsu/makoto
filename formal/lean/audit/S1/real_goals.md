@@ -6221,6 +6221,26 @@ entry in the two-target check. The additional launch check is only
 needed for a nonempty residual. It covers this first reply and the
 specified scheduling choices, leaving later worker turns separate.
 
+[A joined entry](HostTypedForkEnd.lean) preserves shared views,
+checks mutable arguments, restores the call stack and conserves
+the original ownership inventory without duplicates. [The postcondition
+check](HostTypedForkPost.lean) also reads the nonempty list of
+ensures clauses from the decoded function. It checks supported
+scalar expressions against the original inputs, final store and
+actual return. The result holds for the checked invocation under
+every interpretation. Unsupported expressions or exhausted
+evaluation bounds refuse this stronger check.
+
+[The file check](HostTypedBindingsPair.lean) recomputes each Core
+digest, ordered base and certificate address. It checks the build
+record of the kernel against the toolchain, compares definition
+and prelude labels and excludes duplicate IDs and addresses.
+[The position theorem](HostTypedBindingsPosition.lean) starts from
+any published claim and recovers the actual two canonical witnesses
+at that index. The existing source replay supplies the proof of the
+claim. Definition, prelude and goal labels come from the packet.
+This check does not authenticate a compiler or an operator.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
