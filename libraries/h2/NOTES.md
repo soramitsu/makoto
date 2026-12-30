@@ -186,7 +186,6 @@ All commands from `libraries/h2` with
 $K --package . check                       # library, nothing open
 $K --package . test --native               # examples, interpreter vs native
 $K --package conformance/harness build     # harness binary (proves the library again)
-$PY -B conformance/gen_tables.py --check   # Huffman and static tables match h2ref.py
 $PY -B conformance/compare.py              # HPACK, Huffman, frames vs h2ref.py
 $PY -B conformance/engine.py               # connection engine vs a scripted server
 $PY -B conformance/interop/curl_capture.py # curl (nghttp2) client frames and HPACK
@@ -241,8 +240,10 @@ decoded all 16 request header blocks exactly as sent and reported no protocol er
 
 The Huffman code lengths were transcribed from the Rust `h2` crate's table and checked
 independently: the code is canonical, its Kraft sum is exactly 1, the RFC 7541 C.4 and
-C.6 vectors decode, and real nghttp2 output decodes. `conformance/gen_tables.py --check`
-regenerates the Makoto tables from the Python reference.
+C.6 vectors decode, and real nghttp2 output decodes. The Makoto program in
+[`../generators/h2`](../generators/h2/README.md) writes the tables. On 2026-12-30 it
+replaced `conformance/gen_tables.py`, which read them from `h2ref.py`, after matching its
+output byte for byte. Its test pins the digests of that output.
 
 ## Checker and compiler limits met (with minimal reproductions)
 

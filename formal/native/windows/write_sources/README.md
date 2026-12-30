@@ -10,8 +10,8 @@ and stack-independence proofs. The [process host](../refine.py) invokes
 Lean, leanchecker and the compiled enumerator, joins concurrent batches
 and publishes the reports after all checks succeed.
 
-Run from the repository root with Kamotsu built from the same sources,
-jq, xxd and shasum on PATH.
+Prepare `MAKOTO_DRIVER` as in the [portable controls](../README.md#portable-self-hosted-controls).
+Run from the repository root with jq, xxd and shasum on PATH.
 
 ```sh
 sh formal/native/windows/write_sources/test.sh
@@ -28,7 +28,8 @@ No fixture PE or archived Lean file runs during this comparison.
 
 Use a fresh directory for each checked schedule. Given a trusted Windows
 export and an existing entry proof archive, run the following with the
-pinned Lean toolchain and the same Kamotsu on PATH.
+pinned Lean toolchain and the matching release tools on PATH. The
+Python host still needs the Windows release and Core qualification tools.
 
 ```sh
 for arch in x86_64 aarch64; do

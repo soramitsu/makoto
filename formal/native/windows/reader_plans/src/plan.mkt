@@ -24,7 +24,7 @@ use std::source_text::balanced_apply;
 
 // The Lean evaluation proposes prefixes that need another read. Build all
 // child proofs before their parents, sorting equal depths by byte value.
-fn path_index(d: &[u8], bound: u64, duplicate: &mut bool) -> Option<Pool> uses alloc {
+fn path_index(d: &[u8], bound: u64) -> Option<Pool> uses alloc,io {
     let offsets = array_offsets(&d, field(&d, 0, b"paths"))?;
     let mut keys: Vec<Key> = vec_new();
     let mut text: Vec<u8> = vec_new();
@@ -57,7 +57,7 @@ fn path_index(d: &[u8], bound: u64, duplicate: &mut bool) -> Option<Pool> uses a
         vec_push(&mut keys, Key { start: a, end: text.len(), value: i });
     }
     let unique = sort_unique(&text, &mut keys);
-    if !unique { duplicate = true; return None; }
+    if !unique { eprint_bytes(b"duplicate or disconnected reader branch\n"); return None; }
     let mut paths = pool();
     for i in 0usize..keys.len() {
         if i >= keys.len() { return None; }
@@ -71,7 +71,7 @@ fn path_index(d: &[u8], bound: u64, duplicate: &mut bool) -> Option<Pool> uses a
         let xs = entry(&paths, i)?;
         if xs.len() != 0 {
             match locate(&paths, &xs[0..xs.len()-1]) {
-                None => { duplicate = true; return None; },
+                None => { eprint_bytes(b"duplicate or disconnected reader branch\n"); return None; },
                 Some(_) => {},
             }
         }
@@ -150,7 +150,8 @@ fn single(prefix: &[u8], i: usize, child: usize) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
-fn term(terms: &mut Vec<Vec<u8>>, v: Vec<u8>) -> Option<()> uses alloc {
+fn term(terms: &mut Vec<Vec<u8>>, value: &[u8]) -> Option<()> uses alloc {
+    let v = std::bytes::copy(&value)?;
     let room = vec_try_reserve(&mut terms, 1);
     if !room { return None; }
     vec_push(&mut terms, v);
@@ -176,16 +177,16 @@ fn branch(m: &mut Modules, paths: &Pool, id: usize, width: usize) -> Option<()> 
                 if child >= id { return None; }
                 if start < i {
                     let leaf = batch(&mut m, &prefix, start, i-start)?;
-                    term(&mut terms, leaf)?;
+                    term(&mut terms, &leaf)?;
                 }
                 let child_proof = single(&prefix, i, child)?;
-                term(&mut terms, child_proof)?;
+                term(&mut terms, &child_proof)?;
                 start = i + 1;
             },
             None => {
                 if i+1-start == width || i == 255 {
                     let leaf = batch(&mut m, &prefix, start, i+1-start)?;
-                    term(&mut terms, leaf)?;
+                    term(&mut terms, &leaf)?;
                     start = i + 1;
                 }
             },
@@ -202,7 +203,8 @@ fn branch(m: &mut Modules, paths: &Pool, id: usize, width: usize) -> Option<()> 
     Some(())
 }
 
-fn proofs(paths: &Pool, prelude: Vec<u8>, width: usize) -> Option<Vec<u8>> uses alloc {
+fn proofs(paths: &Pool, prefix: &[u8], width: usize) -> Option<Vec<u8>> uses alloc {
+    let prelude = std::bytes::copy(&prefix)?;
     let mut m = Modules { prelude: prelude, parts: writer(), imports: writer(), body: writer(), next: 0 };
     put(&mut m.imports, b"import ReaderInput\n");
     let count = size(&paths);
@@ -237,12 +239,9 @@ fn proofs(paths: &Pool, prelude: Vec<u8>, width: usize) -> Option<Vec<u8>> uses 
 pub fn generate(raw: &[u8]) -> Option<Vec<u8>> {
     let d = compact(&raw)?;
     let bound = unsigned(&d, field(&d, 0, b"bound"))?;
-    let mut duplicate = false;
-    let index = path_index(&d,bound,&mut duplicate);
-    if duplicate { eprint_bytes(b"duplicate or disconnected reader branch\n"); }
-    let paths = index?;
-    let head = std::bytes::copy(b"open Windows\nset_option maxRecDepth 100000\nset_option maxHeartbeats 80000000\nopen Windows.Source.Reader\n")?;
-    let doc = proofs(&paths,head,8)?;
+    let paths = path_index(&d,bound)?;
+    let head = b"open Windows\nset_option maxRecDepth 100000\nset_option maxHeartbeats 80000000\nopen Windows.Source.Reader\n";
+    let doc = proofs(&paths,&head,8)?;
     if raw.len() == 0 || doc.len() < 2 { return None; }
     Some(doc)
 }

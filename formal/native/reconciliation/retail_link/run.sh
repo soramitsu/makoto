@@ -21,12 +21,10 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 tool() {
     dest=$dir/$1
-    mkdir "$dest"
     src=$here/../$1
     if [ "$1" = image ]; then src=$here/../../image; fi
-    cp -R "$src/src" "$src/Kamotsu.toml" "$dest/"
-    "${KAMOTSU:-kamotsu}" --package "$dest" build >&2
-    echo "$dest/target/debug/$1"
+    sh "$here/../../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$src" "$dest" >&2 || return 1
+    echo "$dest"
 }
 trials=${VECTOR_TRIALS:-$(tool vector_trials)}
 if [ "$model" = --trials ]; then
@@ -76,7 +74,7 @@ fi
 if [ "$model" != --trials ]; then
     set -- "$native" "$mode" "$dir/code" "$dir/fixture" "$version"
 fi
-"$@" >"$dir/requests" <"$dir/observations" &
+stdbuf -o0 "$@" >"$dir/requests" <"$dir/observations" &
 driver=$!
 if [ "$mode" = execute ]; then
     "$dir/host" "$model" <"$dir/requests" >"$dir/observations" 5>"$dir/report"

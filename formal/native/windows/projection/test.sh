@@ -6,10 +6,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 build() {
-    mkdir "$tmp/$1"
-    cp -R "$here/../$1/src" "$here/../$1/Kamotsu.toml" "$tmp/$1/"
-    "${KAMOTSU:-kamotsu}" --package "$tmp/$1" build >&2
-    echo "$tmp/$1/target/debug/$1"
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+        "$here/../$1" "$tmp/$1" >&2 || return 1
+    printf '%s\n' "$tmp/$1"
 }
 case $# in
     0) bin=$(build projection) ;;

@@ -1,10 +1,12 @@
 # Branch operand checks
 
-With the Kamotsu from this checkout and the
+With the [self-hosted driver](../branch_terms/README.md) and the
 [source reader dependencies](../grouped-arm64.md#sail-execution), run
 
 ```sh
 d=formal/native/reconciliation
+export MAKOTO_DRIVER="$(mktemp -d)/driver"
+sh formal/native/selfhost.sh --prepare snapshot "$MAKOTO_DRIVER"
 sh "$d/operand_checks/test.sh"
 PYTHON="$py" sh "$d/branch_operands.sh" --controls
 ```
@@ -16,8 +18,8 @@ changed observations. The archive fixture supplies simulated counts
 and verdicts.
 
 The [Makoto driver](src/main.mkt) generates twelve symbolic branch
-examples and eight call and return examples. The second command builds
-those expressions with Z3, runs the independent operand reader and
+examples and eight call and return examples. The controls command builds
+those expressions with Z3, runs the [operand reader](../branch_terms/README.md) and
 passes its results back to the driver. The normal path and the active
 GCS path use the same original call or return source for their baseline.
 

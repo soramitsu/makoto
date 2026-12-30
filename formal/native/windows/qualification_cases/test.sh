@@ -10,11 +10,9 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
 build() {
-    dest=$tmp/$1
-    mkdir "$dest"
-    cp -R "$win/$1/src" "$win/$1/Kamotsu.toml" "$dest/"
-    "${KAMOTSU:-kamotsu}" --package "$dest" build >&2
-    echo "$dest/target/debug/$1"
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+        "$win/$1" "$tmp/$1" >&2 || return 1
+    printf '%s\n' "$tmp/$1"
 }
 case $# in
     0) tool=$(build qualification_cases) ;;

@@ -15,43 +15,17 @@ import release_bundle
 from core_binding import encoded, run_checker
 
 
-# These modules are copied from the audit checkout. All other Lean files
-# in each archive are generated for a particular linked executable.
 @lru_cache(maxsize=2)
 def schedule_plan(kind):
     return refine.schedule("plan", kind=kind)
 
 
-def static_modules(kind):
-    if kind == "entries":
-        yield from (*refine.MODEL, *refine.READ_MODEL, *refine.READ_CASES, "PairExecution",
-                    "PairReads", "PairContract", "OctetContract")
-        return
-    plan = schedule_plan(kind)
-    yield from plan["model"]
-    yield from plan["before"]
-    if kind == "writes":
-        yield from plan["after"]
-    else:
-        yield from ("ControlRun", *plan["read"], "OctetNonfatal", *plan["normal"],
-                    *plan["patch"], "PairCoverage")
-    yield plan["core"]
-    core = receipt.core_plan(kind == "writes")
-    if kind == "diagnostics":
-        yield from (name.capitalize() + "Source" for name in core["theorems"])
-    yield from core["modules"]
-
-
-def check_modules(kind, report):
-    """Use only checkout paths and the model names from this verifier."""
-    shared = list(static_modules(kind))
-    targets = list(refine.FIXTURES) if kind == "entries" else list(receipt.core_plan(kind == "writes")["theorems"])
-    cases = {} if kind == "entries" else {key: row["frames"] for key, row in report["entries"].items()}
-    request = dict(mode="modules", kind=kind, shared=shared, hashes=report.get("source_sha256", {}),
-                   targets=targets, cases=cases, part=schedule_plan("writes")["part"], block=refine.BLOCK_SIZE)
+def check_proofs(kind, **fields):
+    """Check the two reports and derive the module inventory from checkout plans."""
+    request = dict(mode="proofs", kind=kind, **fields)
     if run_checker("windows/report_checks", [], [encoded(request)],
                    trailing=[refine.HERE, refine.module_path("CoreJson")]) != b"ok":
-        raise ValueError("invalid proof module inventory")
+        raise ValueError(f"invalid Windows {kind} proof report")
 
 
 COMPARISON = "windows/comparison"
@@ -69,36 +43,22 @@ def check_source_bytes(actual, expected, message):
         raise ValueError(message) from exc
 
 
-def observations(report):
-    # Local files and authenticated producer identity are checked separately.
-    return {k: v for k, v in report.items() if k not in ("source_sha256", "provenance")}
-
-
-def compare(mode, *inputs, **fields):
-    verdict = run_checker("windows/report_checks", [], [encoded(dict(mode=mode, **fields)), *inputs])
-    if verdict != b"ok":
-        raise ValueError(f"invalid Windows {mode} comparison result")
-
-
 def check_pair(x86, arm):
-    compare("entries", fixtures=list(refine.FIXTURES.items()), inputs=refine.PAIR_INPUTS,
-            left=observations(x86), right=observations(arm))
-    for report in (x86, arm):
-        check_modules("entries", report)
+    check_proofs("entries", fixtures=list(refine.FIXTURES.items()), inputs=refine.PAIR_INPUTS,
+                 model=refine.MODEL, read_model=refine.READ_MODEL, read_cases=refine.READ_CASES,
+                 block=refine.BLOCK_SIZE, left=x86, right=arm)
     comparison("origins", encoded({"x86_64": x86["provenance"], "aarch64": arm["provenance"]}))
 
 
 def check_statuses(statuses):
-    compare("statuses", statuses)
+    if run_checker("windows/report_checks", [], [encoded({"mode": "statuses"}), statuses]) != b"ok":
+        raise ValueError("invalid Windows statuses comparison result")
 
 
 def check_schedules(parent, digest, kind, report):
     """Bind both sets of schedule theorems to this exact entry report."""
-    cases = schedule_plan(kind)["cases"]
-    targets = receipt.core_plan(kind == "writes")["names"]
-    compare(kind, digest=digest, parent=observations(parent), report=observations(report),
-            targets=targets, cases=cases)
-    check_modules(kind, report)
+    check_proofs(kind, digest=digest, parent=parent, report=report,
+                 plan=schedule_plan(kind), core=receipt.core_plan(kind == "writes"))
 
 
 def read_report(directory):
@@ -156,23 +116,14 @@ def check_table(directory, arch, case, entry, writers):
     """Recover the witnesses and compare the complete range proofs and their union."""
     kind = "writes" if writers else "diagnostics"
     plan = schedule_plan(kind)
-    module = plan["modules"][case]
-    data = directory / f"{module}Data.lean"
-    raw = data.read_bytes()
-    binary = recover("program", raw, f"wrong PE declaration or bytes in {data}",
-                     arch=arch, artifact=entry["artifact"])
-    size = entry["frames"]
-    frames = json.loads(recover("frames", raw, f"wrong frame count for {case}", size=size))
-    rows = []
-    for start in range(0, size, plan["part"]):
-        part = f"{module}Part{start}"
-        source = (directory / f"{part}.lean").read_bytes()
-        rows.extend(json.loads(recover("responses", source, f"invalid response rows in {part}",
-                                       size=size, start=start, width=plan["part"])))
+    request = dict(mode="table", module=plan["modules"][case], arch=arch, artifact=entry["artifact"],
+                   size=entry["frames"], width=plan["part"])
     try:
-        comparison("responses", encoded(dict(rows=rows, frames=size, responses=entry["responses"])))
+        table = json.loads(run_checker("windows/report_checks", [], [encoded(request)], trailing=[directory]))
+        frames, rows = table["frames"], table["links"]
+        comparison("responses", encoded(dict(rows=rows, frames=entry["frames"], responses=entry["responses"])))
         waves = refine.schedule("audit", kind=kind, arch=arch, case=case, entry=entry,
-                                binary=binary.hex(), frames=frames, links=rows)
+                                binary=table["binary"], frames=frames, links=rows)
         for wave in waves:
             for name, expected, _ in wave:
                 check_source(directory, name, expected)

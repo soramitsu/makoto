@@ -13,7 +13,6 @@ use std::decimal::digits;
 
 use std::bit_text::masked_value;
 use std::byte_fields::split_ranges;
-use std::byte_pattern::all;
 use std::byte_pattern::search;
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
@@ -76,9 +75,12 @@ fn clause(out: &mut Writer, src: &[u8], ordinal: u64) -> Option<()> uses alloc {
     let assign = search(&body,b"@s@SEE = @d@;",0)?;
     if assign.start != 0 || assign.captures.len() != 1 ||
        canonical_u64(&assign.captures[0])? != ordinal { return None; }
-    let fields = all(&body,b"let @w@ = Slice(__opcode, @d@, @d@);")?;
-    if fields.len() != std::bytes::occurrences(&body,b"let ") { return None; }
-    let names = all(&body,b"\n@s@decode_@w@(")?;
+    let fields = std::bytes::occurrences(&body,b"let ");
+    let decode = b"\n@s@decode_@w@(";
+    let name = search(&body,&decode,0)?;
+    if name.captures.len() != 1 { return None; }
+    let more = search(&body,&decode,name.end)?;
+    if more.start != more.end { return None; }
     put(&mut out,b"[");
     number(&mut out,bits[0]);
     put(&mut out,b",");
@@ -86,20 +88,22 @@ fn clause(out: &mut Writer, src: &[u8], ordinal: u64) -> Option<()> uses alloc {
     put(&mut out,b",");
     number(&mut out,ordinal);
     put(&mut out,b",[");
-    for i in 0usize..fields.len() {
-        if i >= fields.len() || fields[i].captures.len() != 3 { return None; }
+    let mut pos = 0usize;
+    for i in 0usize..fields {
+        let row = search(&body,b"let @w@ = Slice(__opcode, @d@, @d@);",pos)?;
+        if row.captures.len() != 3 || row.end <= pos { return None; }
+        pos = row.end;
         if i > 0 { put(&mut out,b","); }
         put(&mut out,b"[");
-        quote(&mut out,&fields[i].captures[0]);
+        quote(&mut out,&row.captures[0]);
         put(&mut out,b",");
-        quote(&mut out,&fields[i].captures[1]);
+        quote(&mut out,&row.captures[1]);
         put(&mut out,b",");
-        quote(&mut out,&fields[i].captures[2]);
+        quote(&mut out,&row.captures[2]);
         put(&mut out,b"]");
     }
     put(&mut out,b"],[");
-    if names.len() != 1 || names[0].captures.len() != 1 { return None; }
-    quote(&mut out,&names[0].captures[0]);
+    quote(&mut out,&name.captures[0]);
     put(&mut out,b"]]");
     Some(())
 }
@@ -200,7 +204,8 @@ fn matches(tests: &[Selector], word: u64, scope: &[u8]) -> Option<[usize;3]> use
 
 fn spellings(d: &[u8], names: &Index, tag: usize) -> Option<Vec<u8>> uses alloc {
     let key = digits(tag as u64)?;
-    string(&d,get(&names,&key)?)
+    let at = get(&names,&key)?;
+    string(&d,at)
 }
 
 fn row(out: &mut Writer, ids: [usize;3], parts: &[u8]) uses alloc {
@@ -341,7 +346,8 @@ fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
         let names = index(&d,field(&d,0,b"spellings"))?;
         let name = spellings(&d,&names,tag as usize)?;
         if name.len() == 0 { return None; }
-        return extract(&d,pos,unsigned(&d,field(&d,0,b"word"))?);
+        let word = unsigned(&d,field(&d,0,b"word"))?;
+        return extract(&d,pos,word);
     }
     if !equal(&mode,b"decode") { return None; }
     let digest = std::sha256::hex(&src);
@@ -352,8 +358,9 @@ fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
     let raw = read_argument(3,1048576)?;
     let d = std::json_object::checked(&raw)?;
     let names = index(&d,field(&d,0,b"spellings"))?;
-    match decode(&src,&d,&names) {
-        Some(rows) => Some(rows),
+    let decoded = decode(&src,&d,&names);
+    match decoded {
+        Some(rows) => std::bytes::copy(&rows),
         None => { eprint_bytes(b"invalid Sail instruction selection\n"); None },
     }
 }

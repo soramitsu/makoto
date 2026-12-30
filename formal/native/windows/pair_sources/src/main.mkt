@@ -49,13 +49,6 @@ fn label(a: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
-fn add(items: &mut Vec<Vec<u8>>, name: Vec<u8>) -> Option<bool> uses alloc {
-    let ok = vec_try_reserve(&mut items, 1);
-    if !ok || items.len() >= vec_capacity(&items) { return None; }
-    vec_push(&mut items, name);
-    Some(true)
-}
-
 fn cut(out: &mut Writer, arm: bool) uses alloc {
     if arm { put(&mut out, b"4032"); } else { put(&mut out, b"3912"); }
 }
@@ -212,7 +205,9 @@ fn stable_part(ctx: &Context, rows: &[Node], start: usize, stop: usize, batch: u
         let name = label(b"stable", at)?;
         put(&mut out, b"\ntheorem ");
         put(&mut out, &name);
-        add(&mut names, name)?;
+        let room = vec_try_reserve(&mut names, 1);
+        if !room || names.len() >= vec_capacity(&names) { return None; }
+        vec_push(&mut names, name);
         put(&mut out, b" : StableRange parsed live ");
         cut(&mut out, ctx.arm);
         put(&mut out, b" lookupFrame ");
@@ -525,19 +520,25 @@ fn run(error: &mut Writer) -> Option<Vec<u8>> uses env, fs, alloc {
        (kind == 2 && !equal(&name, b"PairSecondAlloc")) { return None; }
     let ctx = Context { name: name, prelude: prelude, arm: arm, kind: kind };
     if is_value(&d, task, b"\"arrivals\"") { return arrivals(&ctx); }
-    if is_value(&d, task, b"\"conclude\"") { return conclusion(&ctx, &case_name, value(&d, b"size")?); }
+    if is_value(&d, task, b"\"conclude\"") {
+        let size = value(&d, b"size")?;
+        return conclusion(&ctx, &case_name, size);
+    }
     if !is_value(&d, task, b"\"stable\"") { return None; }
     let g = graph(&d, &mut error)?;
-    stable(&ctx, &g, value(&d, b"part")?, value(&d, b"batch")?)
+    let part = value(&d, b"part")?;
+    let batch = value(&d, b"batch")?;
+    stable(&ctx, &g, part, batch)
 }
 
 fn main() -> u8 uses env, fs, io, alloc {
     let mut error = writer();
     let result_bytes = run(&mut error);
+    let diagnosis = finish(error);
     match result_bytes {
         Some(text) => { print_bytes(&text); 0 },
         None => {
-            match finish(error) {
+            match diagnosis {
                 Some(msg) => {
                     if msg.len() == 0 { eprint_bytes(b"invalid pair sources\n"); }
                     else { eprint_bytes(&msg); }

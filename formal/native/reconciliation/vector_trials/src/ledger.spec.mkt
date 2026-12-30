@@ -1,21 +1,22 @@
 /// Independent one-row reference, using mathematical sums up to 128
 /// bits and explicit preflight checks before any field is updated.
-pub fn apply(totals: &mut [u128;7], row: &[u64;8]) -> u32
+/// Each of the seven amounts occupies a low word followed by a high word.
+pub fn apply(totals: &mut [u64;14], row: &[u64;8]) -> u32
     ensures result <= 6;
 
-example apply([0;7] => [1,10,7,3,0,0,0],[0,10,7,3,0,4,5,4]) admits 0;
-example apply([0;7] => [0,0,0,0,1,7,10],[1,10,10,0,7,7,10,11]) admits 0;
-example apply([0;7] => [0;7],[2,0,u64::MAX,1,0,0,0,0]) admits 1;
-example apply([0;7] => [0;7],[2,0,0,0,0,0,0,0]) admits 6;
-example apply([0;7] => [0;7],[1,10,10,0,0,0,10,11]) forbids 7;
+example apply([0;14] => [1,0,10,0,7,0,3,0,0,0,0,0,0,0],[0,10,7,3,0,4,5,4]) admits 0;
+example apply([0;14] => [0,0,0,0,0,0,0,0,1,0,7,0,10,0],[1,10,10,0,7,7,10,11]) admits 0;
+example apply([0;14] => [0;14],[2,0,u64::MAX,1,0,0,0,0]) admits 1;
+example apply([0;14] => [0;14],[2,0,0,0,0,0,0,0]) admits 6;
+example apply([0;14] => [0;14],[1,10,10,0,0,0,10,11]) forbids 7;
 
 /// The linked ABI stores each wide amount as high then low, with
 /// little-endian bytes inside each limb.
-pub fn publish(totals: &[u128;7]) -> Option<[u8;96]>
-    ensures match result { Some(_) => totals[0] <= u64::MAX as u128 && totals[4] <= u64::MAX as u128, None => true, };
+pub fn publish(totals: &[u64;14]) -> Option<[u8;96]>
+    ensures match result { Some(_) => totals[1] == 0 && totals[9] == 0, None => true, };
 
-example publish([0;7]) admits Some([0;96]);
-example publish([u128::MAX;7]) forbids Some([0;96]);
+example publish([0;14]) admits Some([0;96]);
+example publish([u64::MAX;14]) forbids Some([0;96]);
 
 pub struct Reply {
     pub accepted: usize,
@@ -26,12 +27,12 @@ pub struct Reply {
 /// Input records are eight packed unsigned fields, two single bytes
 /// surrounding six little-endian words. A mismatched length rejects
 /// the entire batch before the first row.
-pub fn run(rows: &[u8], start: &[u128;7], mismatch: bool) -> Option<Reply>
+pub fn run(rows: &[u8], start: &[u64;14], mismatch: bool) -> Option<Reply> uses alloc
     ensures match result { Some(row) => row.accepted <= 65535 && row.code <= 7, None => true, };
 
-example run(b"",[0;7],false) admits Some(Reply { accepted:0, code:0, ledger:[0;96] });
-example run(b"",[0;7],true) admits Some(Reply { accepted:0, code:7, ledger:[0;96] });
-example run(b"x",[0;7],false) forbids Some(Reply { accepted:0, code:8, ledger:[0;96] });
+example run(b"",[0;14],false) admits Some(Reply { accepted:0, code:0, ledger:[0;96] });
+example run(b"",[0;14],true) admits Some(Reply { accepted:0, code:7, ledger:[0;96] });
+example run(b"x",[0;14],false) forbids Some(Reply { accepted:0, code:8, ledger:[0;96] });
 
 /// The direct reference entry point consumes seven u128 fields, eight
 /// u64 lengths and packed rows. Return the accepted count, status and

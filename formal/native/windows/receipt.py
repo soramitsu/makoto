@@ -153,13 +153,13 @@ def add_producer_arguments(parser):
 
 
 def check_producer_arguments(parser, args):
-    supplied = (args.run_id, args.attempt, args.commit)
-    has_flags = any(v is not None for v in supplied)
-    if args.inputs is None:
-        if args.unsigned or has_flags:
-            parser.error("checking producer identity requires --inputs")
-    elif (args.unsigned and has_flags) or (not args.unsigned and not all(supplied)):
-        parser.error("supply --run-id, --attempt and --commit together, or use --unsigned alone")
+    request = dict(inputs=args.inputs is not None, unsigned=args.unsigned,
+                   run_id=args.run_id, attempt=args.attempt, commit=args.commit)
+    try:
+        if run_checker(IDENTITY, ["arguments"], [encoded(request)]) != b"ok":
+            parser.error("invalid Windows producer arguments")
+    except ValueError as exc:
+        parser.error(str(exc).splitlines()[0])
 
 
 def producer_identity(arch, run_id, attempt, commit):

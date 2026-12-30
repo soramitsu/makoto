@@ -21,6 +21,13 @@ cc -std=c11 -O2 archive-goals.c -o archive-goals
 cmp expected.ids actual.ids
 ```
 
+Run `sh "$pkg/test.sh" --canonical` to compare the JSON writer used by
+the reader against the reviewed Lean alphabet. Both Makoto compilers
+must reproduce the table for all 1,112,064 Unicode scalar values,
+refuse malformed UTF-8 and detect changes to escapes and validation.
+This tests the writer linked by the package driver. The separate audit
+of the historical writer still applies to historical releases.
+
 The test also accepts any number of archive and reference-file pairs
 after the script name. Keep the independently exported definitions,
 statements and expected hashes when qualifying a new reader.

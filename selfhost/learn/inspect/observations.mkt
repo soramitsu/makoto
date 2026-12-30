@@ -1,0 +1,144 @@
+// Offsets refer to a compact, sorted UTF-8 document. Canonical string
+// escapes make each plain decimal and each coordinate tuple unique in
+// bytes, including when the original input contained escaped digits.
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::decimal::is_canonical_integer;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+
+fn text(d: &[u8], pos: usize) -> bool {
+    pos < d.len() && d[pos] == 34
+}
+
+fn decimal(d: &[u8], pos: usize) -> bool {
+    if !text(&d,pos) { return false; }
+    let stop = end(&d,pos);
+    stop > pos + 2 && stop <= d.len() && is_canonical_integer(&d[pos + 1..stop - 1])
+}
+
+// Compare canonical signed decimals without a machine integer conversion.
+fn less(d: &[u8], a: usize, b: usize) -> bool {
+    let left = d[a + 1] == 45;
+    let right = d[b + 1] == 45;
+    if left != right { return left; }
+    let n = end(&d,a) - a;
+    let m = end(&d,b) - b;
+    if n != m { return (n < m) != left; }
+    for i in 1usize..n - 1 {
+        if d[a + i] != d[b + i] { return (d[a + i] < d[b + i]) != left; }
+    }
+    false
+}
+
+fn header(d: &[u8]) -> Option<usize> uses alloc {
+    if !is_value(&d,field(&d,0,b"schema"),b"\"makoto.learn.observations.v1\"")
+        || !text(&d,field(&d,0,b"item")) || !text(&d,field(&d,0,b"teacher_model"))
+        || !text(&d,field(&d,0,b"output_type")) { return None; }
+    let types = array_offsets(&d,field(&d,0,b"input_types"))?;
+    for i in 0usize..types.len() {
+        if !text(&d,types[i]) { return None; }
+    }
+    let n = count(&d,0)?;
+    let guide = field(&d,0,b"guide");
+    if guide == d.len() {
+        if n != 8 { return None; }
+    } else if n != 9 || (!text(&d,guide) && !is_value(&d,guide,b"null")) { return None; }
+    let domain = field(&d,0,b"domain");
+    if domain >= d.len() { return None; }
+    Some(domain)
+}
+
+fn intervals(d: &[u8], lo: &[usize], hi: &[usize]) -> bool {
+    if lo.len() == 0 || lo.len() != hi.len() { return false; }
+    for i in 0usize..lo.len() {
+        let lower = !is_value(&d,lo[i],b"null");
+        let upper = !is_value(&d,hi[i],b"null");
+        if (lower && !decimal(&d,lo[i])) || (upper && !decimal(&d,hi[i])) { return false; }
+        if lower && upper && less(&d,hi[i],lo[i]) { return false; }
+    }
+    true
+}
+
+fn coordinates(d: &[u8], pos: usize, lo: &[usize], hi: &[usize], within: bool) -> Option<()> uses alloc {
+    let x = array_offsets(&d,pos)?;
+    if lo.len() != 0 && lo.len() != x.len() { return None; }
+    let mut inside = true;
+    for i in 0usize..x.len() {
+        if !decimal(&d,x[i]) { return None; }
+        if lo.len() != 0 {
+            if !is_value(&d,lo[i],b"null") && less(&d,x[i],lo[i]) { inside = false; }
+            if !is_value(&d,hi[i],b"null") && less(&d,hi[i],x[i]) { inside = false; }
+        }
+    }
+    if inside != within { return None; }
+    Some(())
+}
+
+// A pool's identity is its original row index, even for equal features.
+// Box observations use the entire tuple, across both partitions.
+fn row_key(d: &[u8], row: usize, within: bool, lo: &[usize], hi: &[usize], size: u64)
+    -> Option<usize> uses alloc
+{
+    if !decimal(&d,field(&d,row,b"value")) { return None; }
+    let fields = count(&d,row)?;
+    let x = field(&d,row,b"input");
+    let id = field(&d,row,b"index");
+    if x < d.len() { coordinates(&d,x,&lo,&hi,within)?; }
+    if lo.len() != 0 {
+        if fields != 2 || x >= d.len() || id != d.len() { return None; }
+        return Some(x);
+    }
+    if !within || (x < d.len() && fields != 3) || (x == d.len() && fields != 2) { return None; }
+    let index = unsigned(&d,id)?;
+    if index >= size { return None; }
+    Some(id)
+}
+
+fn measured(d: &[u8], rows: &[usize], outside: &[usize], lo: &[usize], hi: &[usize], size: u64)
+    -> Option<usize> uses alloc
+{
+    let mut keys: Vec<Key> = vec_new();
+    let mut best = 0usize;
+    let mut value = d.len();
+    if rows.len() > d.len() || outside.len() > d.len() - rows.len() { return None; }
+    if !vec_try_reserve(&mut keys,rows.len() + outside.len()) { return None; }
+    for i in 0usize..rows.len() + outside.len() {
+        let within = i < rows.len();
+        let row = if within { rows[i] } else { outside[i - rows.len()] };
+        let key = row_key(&d,row,within,&lo,&hi,size)?;
+        let stop = end(&d,key);
+        vec_push(&mut keys,Key { start:key, end:stop, value:i });
+        if within {
+            let y = field(&d,row,b"value");
+            if i == 0 || less(&d,y,value) {
+                best = i;
+                value = y;
+            }
+        }
+    }
+    let ok = sort_unique(&d,&mut keys);
+    if !ok { return None; }
+    Some(best)
+}
+
+// The caller passes the offsets of observations and outside_domain
+// from this document. A zero-length observation list has no winner.
+pub fn best(d: &[u8], rows: &[usize], outside: &[usize]) -> Option<usize> uses alloc {
+    let domain = header(&d)?;
+    let kind = field(&d,domain,b"kind");
+    if is_value(&d,kind,b"\"box\"") {
+        let lo = array_offsets(&d,field(&d,domain,b"min"))?;
+        let hi = array_offsets(&d,field(&d,domain,b"max"))?;
+        if !intervals(&d,&lo,&hi) { return None; }
+        return measured(&d,&rows,&outside,&lo,&hi,0);
+    }
+    if !text(&d,kind) || !text(&d,field(&d,domain,b"digest")) { return None; }
+    let size = unsigned(&d,field(&d,domain,b"rows"))?;
+    let empty: Vec<usize> = vec_new();
+    measured(&d,&rows,&outside,&empty,&empty,size)
+}

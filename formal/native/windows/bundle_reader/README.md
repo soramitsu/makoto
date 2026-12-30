@@ -14,13 +14,12 @@ before the [review checker](../review_policy/src/bundles.mkt) inspects
 the member bytes. The workflow separately verifies each Ed25519 signature
 and authenticates the original archive.
 
-Run the controls with Kamotsu built from this checkout, jq, unzip, xxd
-and shasum on PATH.
+Prepare `MAKOTO_DRIVER` as in the [portable controls](../README.md#portable-self-hosted-controls).
+Run from the repository root with jq, unzip, xxd and shasum on PATH.
 
 ```sh
 sh formal/native/windows/bundle_reader/test.sh
 sh formal/native/windows/bundle_zip/test.sh
-sh formal/native/windows/review_policy/test.sh
 ```
 
 The [independent ZIP fixture](fixture.hex) was made with Python's ZIP

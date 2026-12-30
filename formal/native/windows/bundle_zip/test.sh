@@ -3,19 +3,14 @@
 # the host's independent inflater. The release reader runs separately.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
-repo=$(CDPATH='' cd -- "$here/../../../.." && pwd -P)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 case $# in
     0)
-        pkg=$tmp/formal/native/windows/bundle_zip
-        lib=$tmp/libraries/flate2
-        mkdir -p "$pkg" "$lib"
-        cp -R "$repo/libraries/flate2/src" "$repo/libraries/flate2/Kamotsu.toml" "$lib/"
-        cp -R "$here/src" "$here/Kamotsu.toml" "$pkg/"
-        "${KAMOTSU:-kamotsu}" --package "$pkg" build >&2
-        bin=$pkg/target/debug/bundle_zip ;;
+        bin=$tmp/bundle_zip
+        sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+            "$here" "$bin" >&2 ;;
     1) case $1 in /*) bin=$1 ;; *) bin=$PWD/$1 ;; esac ;;
     *) echo "usage: $0 [CHECKER]" >&2; exit 2 ;;
 esac

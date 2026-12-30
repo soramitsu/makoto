@@ -1,0 +1,280 @@
+mod domain;
+mod quotient;
+mod curve;
+mod line;
+mod pool;
+mod candidates;
+mod inputs;
+use domain::Axis;
+use candidates::Candidates;
+
+fn main() {}
+
+fn unbounded() -> Axis {
+    Axis { lo:0, hi:0, lower:false, upper:false }
+}
+fn positive() -> Axis {
+    Axis { lo:0, hi:0, lower:true, upper:false }
+}
+fn exact_threshold() -> Option<bool> uses alloc {
+    let mut axes: Vec<Axis> = vec_new();
+    assert vec_try_reserve(&mut axes, 1);
+    vec_push(&mut axes, unbounded());
+    let doc = b"[[\"231584178474632390847141970017375815706539969331281128078915168015826259279872\"], [\"-231584178474632390847141970017375815706539969331281128078915168015826259279872\"], [\"-231584178474632390847141970017375815706539969331281128078915168015826259279873\"]]";
+    let mask = [0u8];
+    let rows = inputs::read(&doc, &axes, &mask)?;
+    let high = 1BigInt << 257;
+    assert rows.len() == 3 && rows[0] == high && rows[1] == -high && rows[2] == -high-1;
+    let target = inputs::decimal(b"-463168356949264781694283940034751631413079938662562256157830336031652518559746");
+    let mut c = candidates::new(&rows, &axes, 3, target, unbounded());
+    let mut costs: Vec<BigInt> = vec_new();
+    for turn in 0usize..3 {
+        match candidates::next(&mut c, &rows, &costs) {
+            Some(id) => { assert candidates::record(&mut c, &mut costs, id, Some(2*rows[id])); },
+            None => {},
+        }
+    }
+    let report = candidates::summary(&c)?;
+    assert report.index == 2 && report.stop == candidates::TARGET;
+    assert report.value == -2*(high+1) && report.value == costs[report.best];
+    assert candidates::index(&c, report.best) == Some(2usize);
+    assert report.fresh == costs.len() && report.reused == 0;
+    assert candidates::next(&mut c, &rows, &costs) == None;
+    Some(true)
+}
+
+#[test]
+fn exact_threshold_keeps_sign_and_low_bits() uses alloc {
+    assert exact_threshold() == Some(true);
+}
+
+fn accepts(data: &[u8], axes: &[Axis], booleans: &[u8]) -> Option<bool> uses alloc {
+    let rows = inputs::read(&data, &axes, &booleans)?;
+    let mut c = candidates::new(&rows, &axes, 1, Some(0), positive());
+    let mut costs: Vec<BigInt> = vec_new();
+    let id = candidates::next(&mut c, &rows, &costs)?;
+    assert id == 0 && candidates::record(&mut c, &mut costs, id, Some(0));
+    let report = candidates::summary(&c)?;
+    assert report.stop == candidates::TARGET && report.fresh == 1;
+    Some(true)
+}
+
+#[test]
+fn invalid_unqueried_points_reject_the_whole_input() uses alloc {
+    let mut axes: Vec<Axis> = vec_new();
+    assert vec_try_reserve(&mut axes, 2);
+    vec_push(&mut axes, positive());
+    let mask = [0u8];
+    assert accepts(b" [[0], [2], [\"+1\"]] \n", &axes, &mask) == Some(true);
+    assert accepts(b"[]", &axes, &mask) == None;
+    assert accepts(b"[[0],1]", &axes, &mask) == None;
+    assert accepts(b"[[0],[1,2]]", &axes, &mask) == None;
+    assert accepts(b"[[0],[1],[]]", &axes, &mask) == None;
+    assert accepts(b"[[0],[-1]]", &axes, &mask) == None;
+    assert accepts(b"[[0],[\"-1\"]]", &axes, &mask) == None;
+    assert accepts(b"[[0],[1.5]]", &axes, &mask) == None;
+    assert accepts(b"[[0],[\"1.5\"]]", &axes, &mask) == None;
+    assert accepts(b"[[0],[true]]", &axes, &mask) == None;
+    assert accepts(b"[[0],[\"+-1\"]]", &axes, &mask) == None;
+    assert accepts(b"[[0],[\"0\"]]", &axes, &mask) == None;
+    assert accepts(b"[[0],[4],[9],[3],[\"+04\"]]", &axes, &mask) == None;
+    assert accepts(b"[[0],[1]]null", &axes, &mask) == None;
+    assert accepts(b"[[0],[1,]]", &axes, &mask) == None;
+    let bits = [0u8,1];
+    assert accepts(b"[[0,0]]", &axes, &bits) == None;
+    vec_push(&mut axes, Axis { lo:0, hi:1, lower:true, upper:true });
+    assert accepts(b"[[0,false],[1,true],[1,0]]", &axes, &bits) == Some(true);
+    assert accepts(b"[[0,false],[1,true],[1,\"01\"]]", &axes, &bits) == None;
+    assert accepts(b"[[0,false],[1,2]]", &axes, &bits) == None;
+}
+
+#[test]
+fn colliding_features_are_distinct_source_indices() uses alloc {
+    let big = 1BigInt << 2000;
+    let rows: [BigInt;4] = [-big,-big,big-1,big];
+    let mut axes: Vec<Axis> = vec_new();
+    assert vec_try_reserve(&mut axes, 1);
+    vec_push(&mut axes, unbounded());
+    let mut costs: Vec<BigInt> = vec_new();
+    let mut c = candidates::new(&rows, &axes, 4, None, unbounded());
+    let offsets: [BigInt;4] = [2,0,1,3];
+    for turn in 0usize..4 {
+        match candidates::next(&mut c, &rows, &costs) {
+            Some(i) => {
+                for earlier in 0usize..turn {
+                    assert candidates::index(&c, earlier) != Some(i);
+                }
+                assert candidates::record(&mut c, &mut costs, i, Some(big+offsets[i]));
+            },
+            None => { assert false; },
+        }
+    }
+    match candidates::summary(&c) {
+        Some(s) => {
+            assert s.value == big && s.index == 1 && s.stop == candidates::EXHAUSTED;
+            assert s.fresh == 4 && s.reused == 0 && s.evaluations == 0;
+        },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn all_saved_measurements_answer_a_new_target() uses alloc {
+    let rows: [BigInt;9] = [0,1,2,3,4,5,6,7,8];
+    let ids = [3usize,4,5,6];
+    let values: [BigInt;4] = [9,7,2,8];
+    let mut axes: Vec<Axis> = vec_new();
+    assert vec_try_reserve(&mut axes, 1);
+    vec_push(&mut axes, positive());
+    let mut costs: Vec<BigInt> = vec_new();
+    let mut c = candidates::new(&rows, &axes, 5, Some(8), positive());
+    assert candidates::resume(&mut c, &rows, &mut costs, &ids, &values);
+    assert candidates::next(&mut c, &rows, &costs) == None;
+    assert !candidates::failed(&c) && candidates::observations(&c) == ids.len();
+    for turn in 0usize..ids.len() {
+        assert candidates::index(&c, turn) == Some(ids[turn]);
+        assert costs[turn] == values[turn];
+    }
+    match candidates::summary(&c) {
+        Some(s) => {
+            assert s.best == 2 && s.value == 2 && s.index == 5 && s.stop == candidates::TARGET;
+            assert s.reused == 4 && s.fresh == 0;
+        },
+        None => { assert false; },
+    }
+}
+
+fn sparse_guidance() -> Option<bool> uses alloc {
+    let rows: [BigInt;6] = [0,1,2,3,4,5];
+    let mut axes: Vec<Axis> = vec_new();
+    assert vec_try_reserve(&mut axes, 1);
+    vec_push(&mut axes, positive());
+    let ids = [5usize,4,1];
+    let scores: [BigInt;3] = [-8,-9,-9];
+    let mut costs: Vec<BigInt> = vec_new();
+    let mut c = candidates::new(&rows, &axes, 3, None, positive());
+    assert candidates::guide(&mut c, &ids, &scores);
+    let mut chosen: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut chosen, 3);
+    for turn in 0usize..3 {
+        let id = candidates::next(&mut c, &rows, &costs)?;
+        vec_push(&mut chosen, id);
+        assert candidates::record(&mut c, &mut costs, id, Some(4-(turn as BigInt)));
+    }
+    let full = candidates::summary(&c)?;
+    assert chosen[0] == 1 && full.start == Some(1usize) && full.evaluations == 6;
+    assert full.stop == candidates::BUDGET && full.fresh == 3 && full.reused == 0;
+    assert full.value == 2 && full.proposals == 2 && full.improvements == 1;
+
+    let mut replayed: Vec<BigInt> = vec_new();
+    let mut r = candidates::new(&rows, &axes, 1, None, positive());
+    assert candidates::guide(&mut r, &ids, &scores);
+    assert candidates::resume(&mut r, &rows, &mut replayed, &chosen[0..2], &costs[0..2]);
+    let next = candidates::next(&mut r, &rows, &replayed)?;
+    assert next == chosen[2] && candidates::record(&mut r, &mut replayed, next, Some(2));
+    let resumed = candidates::summary(&r)?;
+    assert resumed.value == full.value && resumed.index == full.index;
+    assert resumed.fresh == 1 && resumed.reused == 2 && resumed.stop == candidates::BUDGET;
+    assert resumed.proposals == 1 && resumed.improvements == 1;
+    for turn in 0usize..3 {
+        assert candidates::index(&r, turn) == Some(chosen[turn]) && costs[turn] == replayed[turn];
+    }
+    Some(true)
+}
+
+#[test]
+fn sparse_guide_cannot_win_or_spend_the_budget() uses alloc {
+    assert sparse_guidance() == Some(true);
+}
+
+fn rejects(c: &mut Candidates, rows: &[BigInt]) uses alloc {
+    let mut costs: Vec<BigInt> = vec_new();
+    assert candidates::failed(&c) && candidates::next(&mut c, &rows, &costs) == None;
+    assert candidates::observations(&c) == 0;
+    match candidates::summary(&c) {
+        Some(s) => { assert false; },
+        None => {},
+    }
+}
+
+#[test]
+fn invalid_range_shape_and_target_fail_before_the_first_call() uses alloc {
+    let rows: [BigInt;3] = [1,0,-1];
+    let mut axes: Vec<Axis> = vec_new();
+    assert vec_try_reserve(&mut axes, 2);
+    let mut empty = candidates::new(&rows, &axes, 1, None, positive());
+    rejects(&mut empty, &rows);
+    vec_push(&mut axes, positive());
+    let mut bad = candidates::new(&rows, &axes, 1, Some(1), positive());
+    rejects(&mut bad, &rows);
+    axes[0] = unbounded();
+    let mut target = candidates::new(&rows, &axes, 1, Some(-1), positive());
+    rejects(&mut target, &rows);
+    let mut zero = candidates::new(&rows, &axes, 0, None, positive());
+    rejects(&mut zero, &rows);
+    let flip = Axis { lo:4, hi:3, lower:true, upper:true };
+    let mut reversed = candidates::new(&rows, &axes, 1, None, flip);
+    rejects(&mut reversed, &rows);
+    axes[0] = flip;
+    let mut inverted = candidates::new(&rows, &axes, 1, None, positive());
+    rejects(&mut inverted, &rows);
+    axes[0] = positive();
+    vec_push(&mut axes, unbounded());
+    let mut ragged = candidates::new(&rows, &axes, 1, None, positive());
+    rejects(&mut ragged, &rows);
+}
+
+#[test]
+fn invalid_priors_and_guides_are_atomic() uses alloc {
+    let rows: [BigInt;3] = [1,0,2];
+    let mut axes: Vec<Axis> = vec_new();
+    assert vec_try_reserve(&mut axes, 1);
+    vec_push(&mut axes, positive());
+    let mut costs: Vec<BigInt> = vec_new();
+    let mut ids = [0usize,0];
+    let only: [BigInt;1] = [0];
+    for i in 0usize..3 {
+        if i == 1 { ids[1] = 3; }
+        if i == 2 { ids[1] = 2; }
+        let last: BigInt = if i == 2 { -1 } else { 4 };
+        let scores: [BigInt;2] = [0,last];
+        let mut c = candidates::new(&rows, &axes, 1, Some(0), positive());
+        assert !candidates::resume(&mut c, &rows, &mut costs, &ids, &scores);
+        assert costs.len() == 0;
+        rejects(&mut c, &rows);
+        if i < 2 {
+            let mut g = candidates::new(&rows, &axes, 1, None, positive());
+            assert !candidates::guide(&mut g, &ids, &scores);
+            rejects(&mut g, &rows);
+        }
+    }
+    let mut short = candidates::new(&rows, &axes, 1, None, positive());
+    assert !candidates::resume(&mut short, &rows, &mut costs, &ids, &only);
+    rejects(&mut short, &rows);
+}
+
+#[test]
+fn a_failed_or_out_of_order_answer_cannot_publish_a_minimum() uses alloc {
+    let rows: [BigInt;3] = [1,0,2];
+    let mut axes: Vec<Axis> = vec_new();
+    assert vec_try_reserve(&mut axes, 1);
+    vec_push(&mut axes, positive());
+    let mut costs: Vec<BigInt> = vec_new();
+    for i in 0usize..4 {
+        let mut c = candidates::new(&rows, &axes, 2, None, positive());
+        assert candidates::next(&mut c, &rows, &costs) == Some(0usize);
+        if i == 0 { assert !candidates::record(&mut c, &mut costs, 0, None); }
+        if i == 1 { assert !candidates::record(&mut c, &mut costs, 1, Some(0)); }
+        if i == 2 { assert !candidates::record(&mut c, &mut costs, 0, Some(-1)); }
+        if i == 3 { assert candidates::next(&mut c, &rows, &costs) == None; }
+        assert costs.len() == 0;
+        rejects(&mut c, &rows);
+    }
+    let mut ok = candidates::new(&rows, &axes, 1, None, positive());
+    assert candidates::next(&mut ok, &rows, &costs) == Some(0usize);
+    assert candidates::record(&mut ok, &mut costs, 0, Some(0));
+    match candidates::summary(&ok) {
+        Some(s) => { assert s.stop == candidates::LOWER_BOUND && s.value == 0; },
+        None => { assert false; },
+    }
+}

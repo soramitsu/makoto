@@ -1,7 +1,7 @@
 # PE proposals for the Windows proofs
 
-Build the reader with Kamotsu from this checkout. From the repository
-root run
+Prepare `MAKOTO_DRIVER` as in the [portable controls](../README.md#portable-self-hosted-controls).
+Run the reader and the independent Lean loader from the repository root.
 
 ```sh
 PE_LEAN=required sh formal/native/windows/pe_reader/test.sh

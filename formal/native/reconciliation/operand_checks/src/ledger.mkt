@@ -49,8 +49,7 @@ pub fn plan(root: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn options() -> Option<Vec<u8>> {
-    let args = std::cli::arguments(2,24)?;
-    let opts = std::cli_options::object(&args,
+    let opts = std::command_options::read(2,24,
         b"bundle lean-bin out observations jobs trusted-objects memory-objects branch-objects",b"")?;
     let keys = index(&opts,0)?;
     let bundle = get(&keys,b"bundle")?;
@@ -131,15 +130,11 @@ pub fn sources(root: &[u8], profile: &[u8], projected: &[u8], prior: &[u8]) -> O
     if inputs.len() < 2 { return None; }
     let mut entries = copy(&inputs[1..inputs.len()-1])?;
     let base = b"[\"BranchHalt\",\"BranchPrefixes\",\"BranchArbitrary\",\"BranchTransfer\"]";
+    let list = array_offsets(&base,0)?;
+    if list.len() != 4 || names.len() != 47 { return None; }
     for i in 0usize..51 {
-        let key = if i < 4 {
-            let list = array_offsets(&base,0)?;
-            if i >= list.len() { return None; }
-            string(&base,list[i])?
-        } else {
-            if i-4 >= names.len() { return None; }
-            string(&profile,names[i-4].key)?
-        };
+        if (i < 4 && i >= list.len()) || (i >= 4 && i-4 >= names.len()) { return None; }
+        let key = if i < 4 { string(&base,list[i])? } else { string(&profile,names[i-4].key)? };
         if get(&earlier,&key) != None { return None; }
         if get(&imported,&key) == None {
             let name = concat(&key,b".lean")?;
@@ -211,6 +206,29 @@ fn summary(src: &[u8], reports: &[u8], obs: &[u8], total: u64, reused: u64) -> O
     concat(&doc,b"\n")
 }
 
+fn write_summary(dir: &[u8], src: &[u8], logs: &[u8], obs: &[u8], total: u64, archived: bool)
+    -> Option<Vec<u8>> uses alloc,env,fs
+{
+    if archived {
+        let saved = read(&dir,b"summary.json",1048576)?;
+        let doc = checked(&saved)?;
+        let reused = std::json_value::unsigned(&doc,field(&doc,0,b"trusted"))?;
+        let expected = summary(&src,&logs,&obs,total,reused)?;
+        let actual = line(&doc)?;
+        if !equal(&actual,&expected) { return None; }
+        return Some(expected);
+    } else {
+        let tag = path_argument(7)?;
+        let reused = std::decimal::canonical_u64(&tag)?;
+        let actual = summary(&src,&logs,&obs,total,reused)?;
+        match std::fs::create_dir_new(&dir) { Ok(_) => {}, Err(_) => { return None; }, }
+        store(&dir,b"observations.json",&obs,false)?;
+        store(&dir,b"reports.json",&logs,false)?;
+        store(&dir,b"summary.json",&actual,false)?;
+        Some(actual)
+    }
+}
+
 pub fn record(profile: &[u8], reports: &[u8], total: u64, archived: bool)
     -> Option<Vec<u8>>
 {
@@ -225,24 +243,7 @@ pub fn record(profile: &[u8], reports: &[u8], total: u64, archived: bool)
     let generated = array_offsets(&profile,field(&profile,0,b"generated"))?;
     let table = index(&src,0)?;
     if generated.len() != 11 { return None; }
-    let result_doc = if archived {
-        let saved = read(&dir,b"summary.json",1048576)?;
-        let doc = checked(&saved)?;
-        let reused = std::json_value::unsigned(&doc,field(&doc,0,b"trusted"))?;
-        let expected = summary(&src,&logs,&obs,total,reused)?;
-        let actual = line(&doc)?;
-        if !equal(&actual,&expected) { return None; }
-        expected
-    } else {
-        let tag = path_argument(7)?;
-        let reused = std::decimal::canonical_u64(&tag)?;
-        let actual = summary(&src,&logs,&obs,total,reused)?;
-        match std::fs::create_dir_new(&dir) { Ok(_) => {}, Err(_) => { return None; }, }
-        store(&dir,b"observations.json",&obs,false)?;
-        store(&dir,b"reports.json",&logs,false)?;
-        store(&dir,b"summary.json",&actual,false)?;
-        actual
-    };
+    let result_doc = write_summary(&dir,&src,&logs,&obs,total,archived)?;
     for i in 0usize..generated.len() {
         if i >= generated.len() { return None; }
         let key = string(&profile,generated[i])?;

@@ -1,32 +1,33 @@
-/// One fully encoded ZIP32 member. Method 0 stores the original bytes
+/// Metadata for one ZIP32 member. Method 0 stores the original bytes
 /// and method 8 uses a raw DEFLATE stream. Supply the size and CRC-32
 /// of the original bytes. The writer frames the supplied stream without
 /// decompressing it or recomputing its CRC.
 pub struct Part {
-    pub name: Vec<u8>,
-    pub packed: Vec<u8>,
     pub size: usize,
     pub crc: u32,
     pub method: u16,
 }
 
 /// Write a deterministic single-disk archive in the supplied order.
+/// The three slices must have the same length. Entry i binds parts[i]
+/// to names[i] and the already encoded bytes in payloads[i].
 /// Use the DOS epoch, Unix mode 0600 and either the Unix (true) or
 /// DOS (false) creator identifier. Reject unsupported methods, ZIP64,
 /// inconsistent stored lengths and invalid, empty or duplicate names.
 /// Names are UTF-8 byte keys. A consumer writing files must separately
 /// validate paths and verify each decoded size and CRC.
-pub fn archive(parts: &[Part], unix: bool) -> Option<Vec<u8>>
+pub fn archive(parts: &[Part], names: &[Vec<u8>], payloads: &[Vec<u8>], unix: bool) -> Option<Vec<u8>>
     uses alloc
     ensures match result {
-        Some(bytes) => parts.len() < 65535 && bytes.len() >= 22,
+        Some(bytes) => parts.len() < 65535 && bytes.len() >= 22 &&
+                       parts.len() == names.len() && parts.len() == payloads.len(),
         None => true,
     };
 
-example archive([], false) admits Some([80,75,5,6,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]);
-example archive([], true) forbids Some([]);
+example archive([], [], [], false) admits Some([80,75,5,6,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]);
+example archive([], [], [], true) forbids Some([]);
 // A stored member with the independent ZIP writer's exact header bytes.
-example archive([Part { name:[97], packed:[49,50,51], size:3, crc:2286445522, method:0 }], true)
+example archive([Part { size:3, crc:2286445522, method:0 }], [[97]], [[49,50,51]], true)
     admits Some([
         80,75,3,4,20,0,0,0,0,0,0,0,33,0,210,99,72,136,3,0,
         0,0,3,0,0,0,1,0,0,0,97,49,50,51,80,75,1,2,20,3,
@@ -35,10 +36,12 @@ example archive([Part { name:[97], packed:[49,50,51], size:3, crc:2286445522, me
         97,80,75,5,6,0,0,0,0,1,0,1,0,47,0,0,0,34,0,0,
         0,0,0
     ]);
-example archive([Part { name:[], packed:[], size:0, crc:0, method:0 }], true) admits None;
-example archive([Part { name:[97], packed:[], size:1, crc:0, method:0 }], false) admits None;
-example archive([Part { name:[97], packed:[], size:0, crc:0, method:99 }], false) admits None;
-example archive([Part { name:[97,0], packed:[], size:0, crc:0, method:0 }], false) admits None;
-example archive([Part { name:[255], packed:[], size:0, crc:0, method:0 }], false) admits None;
-example archive([Part { name:[97], packed:[], size:0, crc:0, method:0 },
-                 Part { name:[97], packed:[], size:0, crc:0, method:0 }], false) admits None;
+example archive([Part { size:0, crc:0, method:0 }], [[]], [[]], true) admits None;
+example archive([Part { size:1, crc:0, method:0 }], [[97]], [[]], false) admits None;
+example archive([Part { size:0, crc:0, method:99 }], [[97]], [[]], false) admits None;
+example archive([Part { size:0, crc:0, method:0 }], [[97,0]], [[]], false) admits None;
+example archive([Part { size:0, crc:0, method:0 }], [[255]], [[]], false) admits None;
+example archive([Part { size:0, crc:0, method:0 },
+                 Part { size:0, crc:0, method:0 }], [[97],[97]], [[],[]], false) admits None;
+example archive([], [[97]], [], false) admits None;
+example archive([], [], [[1]], true) admits None;

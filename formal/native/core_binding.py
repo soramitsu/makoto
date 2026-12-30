@@ -5,14 +5,26 @@ from functools import lru_cache
 from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import shutil
+from pathlib import Path
 import subprocess
 import tempfile
 from threading import Lock
 
 
 _build = Lock()
+
+
+@lru_cache(maxsize=1)
+def _driver():
+    if os.environ.get("MAKOTO_DRIVER"):
+        return Path(os.environ["MAKOTO_DRIVER"]).resolve(strict=True)
+    work = tempfile.TemporaryDirectory(prefix="makoto-driver-")
+    atexit.register(work.cleanup)
+    driver = Path(work.name) / "driver"
+    host = Path(__file__).resolve().with_name("selfhost.sh")
+    subprocess.run(["sh", host, "--prepare", "snapshot", driver], check=True)
+    return driver
 
 
 @lru_cache(maxsize=None)
@@ -40,54 +52,11 @@ def _checker(package, *, binary=None):
         raise ValueError("expected a package executable name")
     work = tempfile.TemporaryDirectory(prefix=source.name + "-")
     atexit.register(work.cleanup)
-    stage = Path(work.name)
-    if source in (root / "s1_contracts", root / "s1_counter", root / "s1_borrow",
-                  root / "s1_comparison", root / "s1_data", root / "windows/review_policy",
-                  root / "windows/bundle_zip", root / "windows/bundle_reader"):
-        # Preserve the native ZIP and source-pin readers' relative dependencies.
-        dependency = "toml_v1" if source.name in ("s1_comparison", "s1_data", "review_policy") else "flate2"
-        library = root.parents[1] / "libraries" / dependency
-        target = stage / "libraries" / dependency
-        shutil.copytree(library / "src", target / "src")
-        shutil.copy2(library / "Kamotsu.toml", target)
-        stage = stage / "formal/native" / source.relative_to(root)
-        stage.mkdir(parents=True)
-    elif source == root / "windows/core_sources":
-        # Mirror the relative dependency inside the disposable work tree.
-        # Only checkout sources participate. Evidence cannot supply a path.
-        library = stage / "core_tree"
-        shutil.copytree(root / "core_tree/src", library / "src")
-        shutil.copy2(root / "core_tree/Kamotsu.toml", library)
-        stage = stage / "windows/core_sources"
-        stage.mkdir(parents=True)
-    elif source in (root / "frame_obligations", root / "frame_trace", root / "frame_closed", root / "ccitt_machine"):
-        dependencies = [] if source.name in ("frame_closed", "ccitt_machine") else ["frame_distance"]
-        if source.name != "frame_obligations":
-            dependencies.extend(["word_terms", "frame_machine"])
-        for dependency in dependencies:
-            library = stage / dependency
-            shutil.copytree(root / dependency / "src", library / "src")
-            shutil.copy2(root / dependency / "Kamotsu.toml", library)
-        stage = stage / source.name
-        stage.mkdir()
-    elif source == root / "release/literal_machine":
-        for dependency in ("word_terms", "frame_machine", "release/term_bindings"):
-            library = stage / dependency
-            shutil.copytree(root / dependency / "src", library / "src")
-            shutil.copy2(root / dependency / "Kamotsu.toml", library)
-        stage = stage / "release/literal_machine"
-        stage.mkdir()
-    elif source in (root / "release/slot_claims", root / "release/frame_paths"):
-        library = stage / "term_bindings"
-        shutil.copytree(root / "release/term_bindings/src", library / "src")
-        shutil.copy2(root / "release/term_bindings/Kamotsu.toml", library)
-        stage = stage / source.name
-        stage.mkdir()
-    shutil.copy2(source / "Kamotsu.toml", stage)
-    shutil.copytree(source / "src", stage / "src")
-    subprocess.run([os.environ.get("KAMOTSU", "kamotsu"), "--package", stage, "build"],
+    output = Path(work.name) / (name + (".exe" if os.name == "nt" else ""))
+    # These executables consume observations. They do not qualify releases.
+    subprocess.run(["sh", root / "selfhost.sh", "--ordinary", _driver(), source, output],
                    check=True, stdout=subprocess.DEVNULL)
-    return stage / "target" / "debug" / (name + (".exe" if os.name == "nt" else ""))
+    return output
 
 
 def encoded(value):

@@ -38,16 +38,11 @@ def fixture(provider):
 
 def delegated_digest():
     """The operator can pin a contributor's exact signed scope outside the candidate repository."""
-    scope = dict(schema="makoto.windows.delegated-review.v1",
-                 reviews=[fixture(False), fixture(True)],
-                 policies={name: (REVIEWS / "policies" / (name + ".toml")).read_bytes().decode("utf-8")
-                           for name in POLICIES})
-    data = json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()
-    return "sha256:" + hashlib.sha256(data).hexdigest()
+    return receipt.run_checker(CHECKER, ["scope"], [], trailing=[REVIEWS]).decode("ascii")
 
 
 def check_delegation(pin):
-    if pin != delegated_digest():
+    if receipt.run_checker(CHECKER, ["delegation"], [pin.encode("utf-8")], trailing=[REVIEWS]) != b"ok":
         raise ValueError("Windows contributor review differs from the externally approved scope")
 
 

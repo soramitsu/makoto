@@ -162,14 +162,14 @@ def check_walk(executable, directory):
     # NTFS directory junctions need neither developer mode nor symlink privilege.
     subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "junction", "real"], cwd=root,
                    check=True, stdout=subprocess.DEVNULL, timeout=30)
-    plan = expectations("walk", base=root.as_posix(), native=str(real / "雪"))
-    cases = {path: (file_result, dir_result) for path, file_result, dir_result in plan}
-    for path, expected in cases.items():
+    paths = dict(base=root.as_posix(), native=str(real / "雪"))
+    plan = expectations("walk", **paths)
+    observed = []
+    for path, _, _ in plan:
         status = subprocess.run([executable, path, "walk"], cwd=root, timeout=30).returncode
-        actual = tuple(n - 125 for n in divmod(status - 100000, 256))
-        if actual != expected:
-            raise ValueError(f"unexpected file/directory walk for {path!r}: {actual}, expected {expected}")
-    print(f"NTFS walk passed {len(cases)} paths in both modes")
+        observed.append([path, status])
+    require(expectations("walk-results", observed=observed, **paths) is True, "unexpected file/directory walk")
+    print(f"NTFS walk passed {len(observed)} paths in both modes")
 
 
 def check(clang, arch):

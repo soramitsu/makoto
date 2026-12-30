@@ -1,0 +1,430 @@
+
+// Write the character tables of libraries/serde_urlencoded/src/ue_tables.mkt
+// from four files of the Unicode Character Database, version 17.0.0. Read
+// the source on standard input and write it back with the region between
+// the markers replaced. Other data or a bad source produces no output.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::fs::read;
+
+const LIMIT: usize = 4194304;
+const CODE_POINTS: usize = 1114112;
+
+// The first three bits are the flags that ue_tables stores.
+const ESCAPE: u8 = 1;
+const IGNORABLE: u8 = 2;
+const CASED: u8 = 4;
+const ASSIGNED: u8 = 8;
+const WHITE: u8 = 16;
+
+// ---- Fields of the data files ----
+
+fn find_byte(data: &[u8], from: usize, to: usize, byte: u8) -> usize {
+    for i in from..to {
+        if data[i] == byte { return i; }
+    }
+    to
+}
+
+#[derive(Copy)]
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+fn trim(data: &[u8], from: usize, to: usize) -> Span {
+    let mut start: usize = from;
+    let mut end: usize = to;
+    while start < end && data[start] == 32
+        decreases end - start
+    { start += 1; }
+    while end > start && data[end - 1] == 32
+        decreases end - start
+    { end -= 1; }
+    Span { start: start, end: end }
+}
+
+// Field number index of the semicolon-separated line in from..to.
+fn field(data: &[u8], from: usize, to: usize, index: usize) -> Option<Span> {
+    let mut start: usize = from;
+    for _skip in 0usize..index {
+        let next = find_byte(&data, start, to, 59);
+        if next == to { return None; }
+        start = next + 1;
+    }
+    Some(trim(&data, start, find_byte(&data, start, to, 59)))
+}
+
+// Four to six uppercase hexadecimal digits.
+fn code_point(data: &[u8], at: Span) -> Option<usize> {
+    if at.end < at.start + 4 || at.end > at.start + 6 { return None; }
+    let mut value: usize = 0;
+    for i in at.start..at.end {
+        let c = data[i];
+        let decimal = c >= 48 && c <= 57;
+        if !decimal && (c < 65 || c > 70) { return None; }
+        let digit: u8 = if decimal { c - 48 } else { c - 55 };
+        value = 16 * value + digit as usize;
+    }
+    if value >= CODE_POINTS { return None; }
+    Some(value)
+}
+
+// Whether a name in the data ends with the given text.
+fn closes_with(data: &[u8], name: Span, tail: &[u8]) -> bool {
+    if name.end < name.start + tail.len() { return false; }
+    equal(&data[name.end - tail.len()..name.end], &tail)
+}
+
+fn mark(flags: &mut [u8], first: usize, last: usize, bits: u8) -> bool {
+    if first > last || last >= flags.len() { return false; }
+    for c in first..last + 1 { flags[c] = flags[c] | bits; }
+    true
+}
+
+fn push(out: &mut Vec<usize>, value: usize) -> bool uses alloc {
+    let room = vec_try_reserve(&mut out, 1);
+    if !room { return false; }
+    vec_push(&mut out, value);
+    true
+}
+
+// Set bits on every range with the named binary property, and count the
+// ranges. Lines read
+// "first..last ; name # comment". Other properties have more fields.
+fn property(data: &[u8], name: &[u8], bits: u8, flags: &mut [u8]) -> Option<usize> {
+    let mut at: usize = 0;
+    let mut found: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let end = find_byte(&data, at, data.len(), 10);
+        let stop = find_byte(&data, at, end, 35);
+        let split = find_byte(&data, at, stop, 59);
+        if split < stop && find_byte(&data, split + 1, stop, 59) == stop {
+            let label = trim(&data, split + 1, stop);
+            if equal(&data[label.start..label.end], &name) {
+                let range = trim(&data, at, split);
+                let dots = find_byte(&data, range.start, range.end, 46);
+                let first = code_point(&data, Span { start: range.start, end: dots })?;
+                let mut last: usize = first;
+                if dots < range.end {
+                    if range.end - dots < 2 || data[dots + 1] != 46 { return None; }
+                    let upper = code_point(&data, Span { start: dots + 2, end: range.end })?;
+                    last = upper;
+                }
+                let marked = mark(&mut flags, first, last, bits);
+                if !marked { return None; }
+                found += 1;
+            }
+        }
+        at = end + 1;
+    }
+    if found == 0 { return None; }
+    Some(found)
+}
+
+// Mark assigned code points and the categories that Debug escapes. Collect
+// the simple lowercase mappings in code point order. Large blocks have one
+// line for each end.
+fn characters(data: &[u8], flags: &mut [u8], from: &mut Vec<usize>, to: &mut Vec<usize>) -> Option<usize> uses alloc {
+    let mut at: usize = 0;
+    let mut next: usize = 0;
+    let mut open: bool = false;
+    let mut first: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let end = find_byte(&data, at, data.len(), 10);
+        let code = field(&data, at, end, 0)?;
+        let c = code_point(&data, code)?;
+        if c < next { return None; }
+        next = c + 1;
+        let name = field(&data, at, end, 1)?;
+        let category = field(&data, at, end, 2)?;
+        let mapping = field(&data, at, end, 13)?;
+        let closes = closes_with(&data, name, b", Last>");
+        if closes != open { return None; }
+        if !closes { first = c; }
+        open = closes_with(&data, name, b", First>");
+        if category.end - category.start != 2 { return None; }
+        if !open {
+            // Control, format and private-use characters.
+            let major = data[category.start];
+            let minor = data[category.start + 1];
+            let mut bits: u8 = ASSIGNED;
+            if major == 67 && (minor == 99 || minor == 102 || minor == 111) { bits = ASSIGNED | ESCAPE; }
+            let marked = mark(&mut flags, first, c, bits);
+            if !marked { return None; }
+        }
+        if mapping.end > mapping.start {
+            if open || closes { return None; }
+            let lower = code_point(&data, mapping)?;
+            let source = push(&mut from, c);
+            let target = push(&mut to, lower);
+            if !source || !target { return None; }
+        }
+        at = end + 1;
+    }
+    if open || from.len() == 0 { return None; }
+    Some(from.len())
+}
+
+// lower_char handles one longer mapping itself. Require it to be the only
+// one that applies in every context.
+fn longer_mapping(data: &[u8]) -> Option<usize> {
+    let mut at: usize = 0;
+    let mut found: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let end = find_byte(&data, at, data.len(), 10);
+        let stop = find_byte(&data, at, end, 35);
+        if trim(&data, at, stop).start < trim(&data, at, stop).end {
+            let code = field(&data, at, stop, 0)?;
+            let lower = field(&data, at, stop, 1)?;
+            let condition = field(&data, at, stop, 4)?;
+            let longer = find_byte(&data, lower.start, lower.end, 32) < lower.end;
+            if longer && condition.start == condition.end {
+                if !equal(&data[code.start..code.end], b"0130") ||
+                    !equal(&data[lower.start..lower.end], b"0069 0307") { return None; }
+                found += 1;
+            }
+        }
+        at = end + 1;
+    }
+    if found != 1 { return None; }
+    Some(found)
+}
+
+// The list that ue_text::is_white_space spells out.
+fn white_space(c: usize) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202)
+        || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+// ---- Tables ----
+
+fn rows(out: &mut Writer, name: &[u8], values: &[usize]) uses alloc {
+    put(&mut out, b"const ");
+    put(&mut out, &name);
+    put(&mut out, b": [u32; ");
+    number(&mut out, values.len() as u64);
+    put(&mut out, b"] = [\n");
+    for i in 0usize..values.len() {
+        if i % 8 == 0 { put(&mut out, b"    "); } else { put(&mut out, b" "); }
+        number(&mut out, values[i] as u64);
+        put(&mut out, b",");
+        if i % 8 == 7 || i == values.len() - 1 { put(&mut out, b"\n"); }
+    }
+    put(&mut out, b"];\n");
+}
+
+fn length(out: &mut Writer, name: &[u8], count: usize) uses alloc {
+    put(&mut out, b"const ");
+    put(&mut out, &name);
+    put(&mut out, b": usize = ");
+    number(&mut out, count as u64);
+    put(&mut out, b";\n");
+}
+
+// A run starts wherever the three stored flags change.
+fn runs(flags: &[u8], out: &mut Vec<usize>) -> Option<usize> uses alloc {
+    if flags.len() != CODE_POINTS { return None; }
+    let mut last: u8 = 255;
+    for c in 0usize..flags.len() {
+        if (flags[c] & WHITE != 0) != white_space(c) { return None; }
+        let mut kept: u8 = flags[c] & (ESCAPE | IGNORABLE | CASED);
+        if flags[c] & (ASSIGNED | WHITE) != ASSIGNED { kept = kept | ESCAPE; }
+        if kept != last {
+            let pushed = push(&mut out, 8 * c + kept as usize);
+            if !pushed { return None; }
+            last = kept;
+        }
+    }
+    Some(out.len())
+}
+
+fn difference(from: usize, to: usize) -> usize {
+    (to % 65536 + 65536 - from % 65536) % 65536
+}
+
+// Whether the next mapping continues a run. A run has a single step of one
+// or two, stays in one plane and covers at most 256 code points.
+fn extends(start: usize, last: usize, step: usize, delta: usize, from: usize, to: usize) -> bool {
+    let gap = from - last;
+    gap <= 2 && (step == 0 || gap == step) && from != 304 && from - start <= 255
+        && from / 65536 == start / 65536 && to / 65536 == start / 65536
+        && difference(from, to) == delta
+}
+
+// Group mappings with one difference modulo 2^16 into runs of consecutive
+// or alternate code points. lower_char covers the first 192 code points
+// and U+0130 itself, and ends its search at the second plane.
+fn ranges(from: &[usize], to: &[usize], out: &mut Vec<usize>, deltas: &mut Vec<usize>) -> Option<usize> uses alloc {
+    if from.len() != to.len() { return None; }
+    let mut i: usize = 0;
+    let mut ascii: usize = 0;
+    while i < from.len()
+        decreases from.len() - i
+    {
+        let start = from[i];
+        if start >= 131072 || start / 65536 != to[i] / 65536 { return None; }
+        let delta = difference(start, to[i]);
+        let mut last: usize = start;
+        let mut step: usize = 0;
+        i += 1;
+        if start < 192 {
+            if start < 65 || start > 90 || delta != 32 { return None; }
+            ascii += 1;
+        } else if start != 304 {
+            while i < from.len() && extends(start, last, step, delta, from[i], to[i])
+                decreases from.len() - i
+            {
+                step = from[i] - last;
+                last = from[i];
+                i += 1;
+            }
+            let parity: usize = if step == 2 { 1 } else { 0 };
+            let pushed = push(&mut out, start * 512 + (last - start) * 2 + parity);
+            let paired = push(&mut deltas, delta);
+            if !pushed || !paired { return None; }
+        }
+    }
+    if ascii != 26 { return None; }
+    Some(out.len())
+}
+
+fn tables(out: &mut Writer, data: &[u8], core: &[u8], list: &[u8], special: &[u8]) -> Option<usize> uses alloc {
+    let mut flags: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut flags, CODE_POINTS);
+    if !room { return None; }
+    for _c in 0usize..CODE_POINTS { vec_push(&mut flags, 0); }
+    let mut from: Vec<usize> = vec_new();
+    let mut to: Vec<usize> = vec_new();
+    let mappings = characters(&data, &mut flags, &mut from, &mut to)?;
+    let extenders = property(&core, b"Grapheme_Extend", ESCAPE, &mut flags)?;
+    let hidden = property(&core, b"Default_Ignorable_Code_Point", ESCAPE, &mut flags)?;
+    let ignorable = property(&core, b"Case_Ignorable", IGNORABLE, &mut flags)?;
+    let cased = property(&core, b"Cased", CASED, &mut flags)?;
+    let white = property(&list, b"White_Space", WHITE, &mut flags)?;
+    let longer = longer_mapping(&special)?;
+    let mut props: Vec<usize> = vec_new();
+    let starts = runs(&flags, &mut props)?;
+    let mut lower: Vec<usize> = vec_new();
+    let mut deltas: Vec<usize> = vec_new();
+    let grouped = ranges(&from, &to, &mut lower, &mut deltas)?;
+    put(&mut out, b"/// Runs of equal flags: a run begins at `entry >> 3`; bit 0 Debug escape, bit 1\n");
+    put(&mut out, b"/// Case_Ignorable, bit 2 Cased (see ue_tables.spec.mkt).\n");
+    rows(&mut out, b"PROPS", &props);
+    length(&mut out, b"PROPS_LEN", starts);
+    put(&mut out, b"\n/// LOWERCASE_LUT singles of planes 0 and 1: `(start << 9) | (len << 1) | parity`.\n");
+    rows(&mut out, b"LOWER", &lower);
+    put(&mut out, b"/// The matching i16 deltas as u16 two's complement.\n");
+    rows(&mut out, b"LOWER_DELTA", &deltas);
+    length(&mut out, b"LOWER_LEN", grouped);
+    Some(starts)
+}
+
+// ---- Splicing ----
+
+// The only line equal to want.
+fn only_line(source: &[u8], want: &[u8]) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    let mut at: usize = 0;
+    while at < source.len()
+        decreases source.len() - at
+    {
+        let end = find_byte(&source, at, source.len(), 10);
+        if equal(&source[at..end], &want) {
+            if found != None { return None; }
+            found = Some(at);
+        }
+        at = end + 1;
+    }
+    found
+}
+
+fn rewrite(source: &[u8], data: &[u8], core: &[u8], list: &[u8], special: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let begin = b"// BEGIN GENERATED TABLES (generators/unicode)";
+    let head = only_line(&source, &begin)?;
+    let start = head + begin.len() + 1;
+    let end = only_line(&source, b"// END GENERATED TABLES")?;
+    if end < start { return None; }
+    let mut out = writer();
+    put(&mut out, &source[0..start]);
+    let written = tables(&mut out, &data, &core, &list, &special)?;
+    put(&mut out, &source[end..source.len()]);
+    finish(out)
+}
+
+fn read_source(source: &mut Vec<u8>) -> bool uses io, alloc {
+    let mut remaining: usize = 262145;
+    while remaining > 0
+        decreases remaining
+    {
+        match read_byte() {
+            Some(c) => {
+                if source.len() >= 262144 { return false; }
+                let room = vec_try_reserve(&mut source, 1);
+                if !room { return false; }
+                vec_push(&mut source, c);
+            }
+            None => { return true; }
+        }
+        remaining -= 1;
+    }
+    false
+}
+
+// Accept only the published 17.0.0 files.
+fn data_file(index: usize, digest: &[u8]) -> Result<Vec<u8>, i64> uses env, fs, alloc {
+    let mut path = [0u8; 4096];
+    let n = os_arg(index, &mut path);
+    if n <= 0 || n > 4096 { return Err(-22); }
+    let data = read(&path[0..n as usize], LIMIT)?;
+    let actual = std::sha256::hex(&data);
+    if !equal(&actual, &digest) { return Err(-22); }
+    Ok(data)
+}
+
+fn run(source: &[u8]) -> Result<Vec<u8>, i64> uses env, fs, alloc {
+    let data = data_file(1, b"2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c")?;
+    let core = data_file(2, b"24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08")?;
+    let list = data_file(3, b"130dcddcaadaf071008bdfce1e7743e04fdfbc910886f017d9f9ac931d8c64dd")?;
+    let special = data_file(4, b"efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588")?;
+    let output = rewrite(&source, &data, &core, &list, &special);
+    let text = match output { Some(bytes) => bytes, None => { return Err(-22); }, };
+    Ok(text)
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut probe = [0u8; 1];
+    let fourth = os_arg(4, &mut probe);
+    let fifth = os_arg(5, &mut probe);
+    if fourth == -2 || fifth != -2 {
+        eprint_bytes(b"usage: unicode_tables UnicodeData.txt DerivedCoreProperties.txt PropList.txt SpecialCasing.txt < SOURCE\n");
+        return 2;
+    }
+    let mut source: Vec<u8> = vec_new();
+    let complete = read_source(&mut source);
+    if !complete {
+        eprint_bytes(b"Expected at most 262144 bytes of source.\n");
+        return 1;
+    }
+    let output = run(&source);
+    match output {
+        Ok(text) => {
+            print_bytes(&text);
+            0
+        },
+        Err(_) => {
+            eprint_bytes(b"Expected the four Unicode 17.0.0 files and one generated region between its markers.\n");
+            1
+        },
+    }
+}

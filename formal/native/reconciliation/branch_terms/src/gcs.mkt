@@ -1,0 +1,175 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::same_encoded;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::string;
+
+fn need(ok: bool, reason: &mut Writer, message: &[u8]) -> Option<()> uses alloc {
+    if !ok { put(&mut reason,&message); return None; }
+    Some(())
+}
+
+// The opaque helper may raise. The fault prefix ends at the operation
+// itself. On success the checked result must reach BranchTo unchanged.
+fn expected(ret: bool, c: bool, fault: bool, offset: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if ret {
+        put(&mut out,b"[[\"X_read\",30,64],[\"LoadCheckGCSRecord\",[\"var\",64,\"reply_0\"],[\"record\",\"PRET\"]]");
+        if !fault {
+            put(&mut out,b",[\"GetCurrentGCSPointer\"],[\"SetCurrentGCSPointer\",");
+            put(&mut out,b"[\"bvadd\",[\"var\",64,\"gcs_pointer\"],[\"bv\",64,8]]],[\"BTypeNext\",");
+            if c { put(&mut out,b"[\"bv\",64,0]"); }
+            else { put(&mut out,b"[\"zero_extend\",[62],[\"bv\",2,0]]"); }
+            put(&mut out,b"],[\"BranchTo\",[\"var\",64,\"checked_target\"],130,false]");
+        }
+    } else {
+        put(&mut out,b"[[\"AddGCSRecord\",[\"bvadd\",[\"var\",64,\"pc\"],[\"bv\",64,4]]]");
+        if !fault {
+            put(&mut out,b",[\"X_set\",30,64,[\"bvadd\",[\"var\",64,\"pc\"],[\"bv\",64,4]]],[\"BranchTo\",");
+            if c { put(&mut out,b"[\"bvand\","); }
+            put(&mut out,b"[\"bvadd\",[\"var\",64,\"pc\"],[\"bv\",64,");
+            number(&mut out,offset);
+            put(&mut out,b"]]");
+            if c { put(&mut out,b",[\"bv\",64,18446744073709551615]]"); }
+            put(&mut out,b",129,false]");
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn active(d: &[u8], events: usize, checks: usize, ret: bool, c: bool, fault: bool, offset: u64,
+          reason: &mut Writer) -> Option<()> uses alloc
+{
+    let wanted = expected(ret,c,fault,offset)?;
+    let n = count(&wanted,0)?;
+    let actual_n = count(&d,events)?;
+    need(actual_n == n,&mut reason,b"wrong active GCS event order")?;
+    for i in 0usize..n {
+        let a = item(&d,events,i);
+        let b = item(&wanted,0,i);
+        need(same_encoded(&d,item(&d,a,0),&wanted,item(&wanted,b,0)),
+             &mut reason,b"wrong active GCS event order")?;
+    }
+    let check = item(&d,checks,0);
+    let prefix = if ret { 2u64 } else { 1u64 };
+    let checked = if c {
+        count(&d,checks) == Some(1) && count(&d,check) == Some(2) &&
+        unsigned(&d,item(&d,check,0)) == Some(prefix) && boolean(&d,item(&d,check,1)) == Some(fault)
+    } else { is_value(&d,checks,b"[]") };
+    need(checked,&mut reason,b"missing or misplaced GCS exception check")?;
+    for j in 0usize..n {
+        let actual = item(&d,events,j);
+        let expected_event = item(&wanted,0,j);
+        let width = count(&d,actual)?;
+        let arity = count(&wanted,expected_event)?;
+        need(width == arity,&mut reason,b"wrong GCS event arity")?;
+        if !same_encoded(&d,actual,&wanted,expected_event) {
+            let name = string(&wanted,item(&wanted,expected_event,0))?;
+            put(&mut reason,b"wrong active GCS argument to ");
+            put(&mut reason,&name);
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn probes(d: &[u8], p: usize, queried: bool, ret: bool, have: bool, reason: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let n = if !queried { 0usize } else if have { 2usize } else { 1usize };
+    let actual = count(&d,p)?;
+    need(actual == n,&mut reason,b"unexpected GCS probes")?;
+    let position = if ret { 1u64 } else { 0u64 };
+    for i in 0usize..n {
+        let probe = item(&d,p,i);
+        let args = count(&d,probe)?;
+        let name = item(&d,probe,0);
+        let kind = if i == 0 { is_value(&d,name,b"\"have\"") } else { is_value(&d,name,b"\"enabled\"") };
+        need(kind && unsigned(&d,item(&d,probe,1)) == Some(position),&mut reason,b"unexpected GCS probes")?;
+        if i == 0 {
+            need(args == 2,&mut reason,b"unexpected feature argument")?;
+        } else {
+            need(args == 3 && is_value(&d,item(&d,probe,2),b"[\"var\",2,\"el\"]"),
+                 &mut reason,b"bad GCS EL")?;
+        }
+    }
+    Some(())
+}
+
+fn inspect(d: &[u8], row: usize, profile: usize, c: bool, ret: bool, queried: bool,
+           offset: u64, baseline: &[u8], reason: &mut Writer) -> Option<()> uses alloc
+{
+    if count(&d,row)? != 5 { return None; }
+    let fault = profile == 3;
+    let returned = item(&d,row,0);
+    if is_value(&d,returned,b"\"fault\"") {
+        need(fault && !c,&mut reason,b"unexpected GCS raise")?;
+    } else {
+        need(boolean(&d,returned) == Some(c) && (c || !fault),&mut reason,b"unexpected GCS return")?;
+    }
+    let checks = item(&d,row,3);
+    let paths = item(&d,row,4);
+    let path = item(&d,paths,0);
+    if count(&d,paths)? != 1 || count(&d,path)? != 3 || !is_value(&d,item(&d,path,0),b"[]") { return None; }
+    need(boolean(&d,item(&d,row,1)) == Some(fault && c) && is_value(&d,item(&d,path,2),b"[]"),
+         &mut reason,b"unexpected GCS path")?;
+    probes(&d,item(&d,row,2),queried,ret,profile != 0,&mut reason)?;
+    if queried && profile >= 2 {
+        let outcome = active(&d,item(&d,path,1),checks,ret,c,fault,offset,&mut reason);
+        return outcome;
+    }
+    need(is_value(&d,checks,b"[]"),&mut reason,b"different control stack projection")?;
+    let observation = program::read(&d,paths,c);
+    if !observation.accepted { put(&mut reason,&observation.data); return None; }
+    need(equal(&observation.data,&baseline),&mut reason,b"different control stack projection")?;
+    Some(())
+}
+
+fn verify(d: &[u8], states: usize, ret: bool, queried: bool, offset: u64,
+          sail: &[u8], generated: &[u8], reason: &mut Writer) -> Option<Vec<u8>> uses alloc
+{
+    let n = if queried { 4usize } else { 3usize };
+    if count(&d,states)? != n*2 || (ret && !queried) { return None; }
+    for j in 0usize..n {
+        inspect(&d,item(&d,states,j),j,false,ret,queried,offset,&sail,&mut reason)?;
+    }
+    for k in 0usize..n {
+        inspect(&d,item(&d,states,n+k),k,true,ret,queried,offset,&generated,&mut reason)?;
+    }
+    if queried { return copy(b"1"); }
+    copy(b"0")
+}
+
+fn reading(ok: bool, raw: &[u8]) -> Reading uses alloc {
+    let bytes = match std::bytes::copy(&raw) {
+        Some(b) => b,
+        None => { return Reading { accepted:false, data:vec_new() }; },
+    };
+    Reading { accepted:ok, data:bytes }
+}
+
+pub fn check(d: &[u8], states: usize, ret: bool, queried: bool, offset: u64,
+             sail: &[u8], generated: &[u8]) -> Reading
+{
+    let mut reason = writer();
+    if states < d.len() {
+        let outcome = verify(&d,states,ret,queried,offset,&sail,&generated,&mut reason);
+        match outcome { Some(v) => { if v.len() == 1 { return reading(true,&v); } }, None => {}, };
+    }
+    let failure = finish(reason);
+    match failure {
+        Some(message) => { return reading(false,&message); },
+        None => {},
+    };
+    Reading { accepted:false, data:vec_new() }
+}

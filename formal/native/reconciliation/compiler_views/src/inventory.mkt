@@ -72,11 +72,10 @@ pub fn category(left: &[u8], right: &[u8]) -> usize {
 struct Catalog {
     names: Pool,
     spans: Vec<[usize;4]>,
-    order: Vec<usize>,
 }
 
 fn scan(code: &[u8]) -> Option<Catalog> uses alloc {
-    let mut names = pool();
+    let mut catalog = Catalog { names:pool(), spans:vec_new() };
     let spans = std::c_tokens::definition_spans(&code,b"z")?;
     for i in 0usize..spans.len() {
         if i >= spans.len() { return None; }
@@ -84,11 +83,13 @@ fn scan(code: &[u8]) -> Option<Catalog> uses alloc {
         let a = s[0];
         let b = s[1];
         if a >= b || b > code.len() { return None; }
-        let id = intern(&mut names,&code[a..b])?;
+        let id = intern(&mut catalog.names,&code[a..b])?;
         if id != i { return None; }
+        let room = vec_try_reserve(&mut catalog.spans,1);
+        if !room { return None; }
+        vec_push(&mut catalog.spans,s);
     }
-    let order = ordered(&names)?;
-    Some(Catalog { names:names, spans:spans, order:order })
+    Some(catalog)
 }
 
 fn label(out: &mut Writer, code: usize) uses alloc {
@@ -123,9 +124,10 @@ fn summary(out: &mut Writer, counts: &[usize;4]) uses alloc {
 fn difference(out: &mut Writer, source: &Catalog, other: &Catalog) -> Option<()> uses alloc {
     put(&mut out,b"[");
     let mut any = false;
-    for j in 0usize..source.order.len() {
-        if j >= source.order.len() { return None; }
-        let key = entry(&source.names,source.order[j])?;
+    let order = ordered(&source.names)?;
+    for j in 0usize..order.len() {
+        if j >= order.len() { return None; }
+        let key = entry(&source.names,order[j])?;
         if locate(&other.names,&key) != None { continue; }
         if any { put(&mut out,b","); }
         any = true;
@@ -182,9 +184,8 @@ fn select(key: &[u8], names: &Pool, tags: &[usize], seen: &mut Pool, counts: &mu
     increase(&mut counts,tags[i])
 }
 
-fn requested(doc: &[u8]) -> Option<Pool> uses alloc {
+fn requested(doc: &[u8], choices: &mut Pool) -> Option<()> uses alloc {
     let sections = member_offsets(&doc,0)?;
-    let mut choices = pool();
     for i in 0usize..sections.len() {
         if i >= sections.len() { return None; }
         let keys = array_offsets(&doc,sections[i].value)?;
@@ -194,7 +195,7 @@ fn requested(doc: &[u8]) -> Option<Pool> uses alloc {
             intern(&mut choices,&key)?;
         }
     }
-    Some(choices)
+    Some(())
 }
 
 fn groups(out: &mut Writer, doc: &[u8], names: &Pool, tags: &[usize], dispatch: bool)
@@ -250,7 +251,8 @@ pub fn compare(prior: &[u8], current: &[u8], bindings: &[u8], dispatch: bool, co
     let left = scan(&prior)?;
     let right = scan(&current)?;
     if dispatch && !complete { return None; }
-    let subset = if complete { pool() } else { requested(&bindings)? };
+    let mut subset = pool();
+    if !complete { requested(&bindings,&mut subset)?; }
     let tags = classify(&prior,&current,&left,&right,complete,&subset)?;
     let mut out = writer();
     put(&mut out,b"{\"old\":");
@@ -266,9 +268,10 @@ pub fn compare(prior: &[u8], current: &[u8], bindings: &[u8], dispatch: bool, co
     put(&mut out,b",\"definitions\":{");
     let mut totals = [0usize;4];
     let mut any = false;
-    for j in 0usize..left.order.len() {
-        if j >= left.order.len() { return None; }
-        let i = left.order[j];
+    let order = ordered(&left.names)?;
+    for j in 0usize..order.len() {
+        if j >= order.len() { return None; }
+        let i = order[j];
         if i >= tags.len() { return None; }
         if tags[i] == 4 { continue; }
         let key = entry(&left.names,i)?;
@@ -429,16 +432,22 @@ fn expanded(doc: &[u8], pos: usize, prefix: &[u8], tail: &[u8]) -> Option<Vec<u8
 
 pub fn targets(doc: &[u8]) -> Option<Vec<u8>> {
     let input = std::json_object::index(&doc,0)?;
-    let reached = std::json_object::index(&doc,std::json_object::get(&input,b"reached")?)?;
+    let input_reached_at = std::json_object::get(&input,b"reached")?;
+    let reached = std::json_object::index(&doc,input_reached_at)?;
     let decoder = std::json_object::get(&reached,b"decoder")?;
-    let calls = reached_calls(&doc,std::json_object::get(&input,b"calls")?,decoder)?;
+    let input_calls_at = std::json_object::get(&input,b"calls")?;
+    let calls = reached_calls(&doc,input_calls_at,decoder)?;
     let names = decoded(&doc,decoder,true)?;
     if !equal(&calls,&names) { return None; }
-    let execution = decoded(&doc,std::json_object::get(&reached,b"execution")?,false)?;
-    let tables = expanded(&doc,std::json_object::get(&input,b"groups")?,b"z__DecodeA64_",b"")?;
-    let profiles = expanded(&doc,std::json_object::get(&input,b"profiles")?,b"z",
+    let reached_execution_at = std::json_object::get(&reached,b"execution")?;
+    let execution = decoded(&doc,reached_execution_at,false)?;
+    let input_groups_at = std::json_object::get(&input,b"groups")?;
+    let tables = expanded(&doc,input_groups_at,b"z__DecodeA64_",b"")?;
+    let input_profiles_at = std::json_object::get(&input,b"profiles")?;
+    let profiles = expanded(&doc,input_profiles_at,b"z",
         b"\"zBRBEBranch\",\"zSPEBranch\",\"zSPEBranch__1\"")?;
-    let helpers = expanded(&doc,std::json_object::get(&input,b"helpers")?,b"z",b"\"zExtend\"")?;
+    let input_helpers_at = std::json_object::get(&input,b"helpers")?;
+    let helpers = expanded(&doc,input_helpers_at,b"z",b"\"zExtend\"")?;
     let mut fields: Vec<u8> = vec_new();
     std::json_members::add(&mut fields,b"tables",&tables,false)?;
     std::json_members::add(&mut fields,b"decoders",&names,false)?;

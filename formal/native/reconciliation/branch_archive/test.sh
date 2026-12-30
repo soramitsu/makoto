@@ -6,9 +6,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
-    cp -R "$here/src" "$here/Kamotsu.toml" "$tmp/"
-    "${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
-    bin=$tmp/target/debug/branch_archive
+    bin=$tmp/branch_archive
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin"
 else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
@@ -38,6 +37,16 @@ test "$(cat out)" = '{"bundle":"a","halt":true,"lean-bin":"c","out":"b","prefixe
 "$bin" notice out >message
 grep -q '116 sites, 111 requests and 196 paths' message
 reject '' options --controls --jobs 1
+reject '' options --controls --controls
+reject '' options --controls=1
+reject '' "$@" --extension=
+reject '' "$@" --extension --arbitrary
+reject '' "$@" --extension ''
+reject '' "$@" --extension x --out=y
+reject '' "$@" --extension x --unknown
+reject '' "$@" --extension "$(printf '%4097s' x)"
+reject '' "$@" --extension x "$(printf '%4097s' x)"
+reject '' "$@" --extension "$(printf '\377')"
 reject '' options --bundle a --out b --extension c
 reject 'use --extension or both --sail and --snapshot' "$@" --extension d --snapshot e
 reject 'use --extension or both --sail and --snapshot' "$@" --extension d --sail e

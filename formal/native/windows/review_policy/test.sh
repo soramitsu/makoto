@@ -10,13 +10,9 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 case $# in
     0)
-        pkg=$tmp/formal/native/windows/review_policy
-        lib=$tmp/libraries/toml_v1
-        mkdir -p "$pkg" "$lib"
-        cp -R "$here/src" "$here/Kamotsu.toml" "$pkg/"
-        cp -R "$repo/libraries/toml_v1/src" "$repo/libraries/toml_v1/Kamotsu.toml" "$lib/"
-        "${KAMOTSU:-kamotsu}" --package "$pkg" build >&2
-        bin=$pkg/target/debug/review_policy ;;
+        bin=$tmp/review_policy
+        sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+            "$here" "$bin" >&2 ;;
     1) case $1 in /*) bin=$1 ;; *) bin=$PWD/$1 ;; esac ;;
     *) echo 'usage: test.sh [CHECKER]' >&2; exit 2 ;;
 esac
@@ -37,6 +33,20 @@ reject() {
 }
 hex() { od -An -v -tx1 | tr -d ' \n'; }
 fixture=$repo/scripts/windows-reviews
+# The qualification fixture independently computes this digest from
+# the same two manifests and the six original policy texts.
+"$bin" scope "$fixture" >scope
+test "$("$bin" delegation scope "$fixture")" = ok
+cp scope wrong
+printf '\n' >>wrong
+reject delegation wrong "$fixture"
+grep -Fq 'approved scope' error
+mkdir records
+cp -R "$fixture/policies" "$fixture/"*signatures.json records/
+printf '\r\n' >>records/policies/echo.toml
+reject delegation scope records
+printf '{"x":1,"x":2}' >records/provider-signatures.json
+reject scope records
 jq -sc 'map(.reviewer)' "$fixture/signatures.json" "$fixture/provider-signatures.json" >blocked
 printf '%s' '{"package":"echo"}' >subject
 printf '%s ' '{"package":"echo"}' >other

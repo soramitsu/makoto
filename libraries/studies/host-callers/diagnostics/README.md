@@ -976,22 +976,53 @@ held checks per export with contracts enabled throughout.
 
 ## BLAKE3 stream checks
 
-Run the [BLAKE3 probe](blake3.py) from the pinned Git revision or supply
-a client or peer export as a positional argument. The probe copies the
-complete patched library into a Makoto 0.2 consumer and checks the tree
-digest before executing it.
+The [one-shot Makoto reference](blake3_reference.mkt) splits the input
+into complete subtrees and recomputes each output block. It is independent
+of the streaming library and its stack. Compare all 48 records against
+the [original BLAKE3 1.8.7 outputs](blake3_vectors.txt) with either
+bootstrapped compiler. These commands need no library checkout.
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
-python3 -B "$study/blake3.py" --controls --kamotsu target/release/kamotsu
-python3 -B "$study/blake3.py" "$work/iroha" --deps "$DEPS"
+python3 -B "$study/blake3.py" --reference-only --seed target/selfhost/makoto-seed
+python3 -B "$study/blake3.py" --reference-only --seed target/selfhost/makoto-checked
 ```
 
-The first command uses [retained outputs](blake3_vectors.txt) from the
-[Rust reference](blake3_reference.rs) with BLAKE3 1.8.7. The second
-regenerates them from the compiled Rust library in `$DEPS`. Alternatively,
-use `--vectors DIR` with a saved `reference.txt`. Both alternatives must
-match the bundled bytes exactly. The probe also checks the bundled SHA-256.
+The [probe](blake3.py) checks the bundled SHA-256 and compares all 18,867
+bytes in order. Use `--vectors DIR` in place of `--seed PATH` to check
+a saved `reference.txt`. Reference checks cover three modes, 16 input
+lengths and 193 bytes per output.
+
+To test the [streaming consumer](blake3_runtime.mkt), set `BLAKE3_PACKAGE`
+to the `libraries/blake3` directory of the
+[standalone source kit](../../../standalone/README.md) or the patched
+`blake3` directory of the host trial.
+
+```sh
+export PATH=/usr/bin:/bin
+export BIN=$PWD/target/selfhost
+sh selfhost/maintainer/vectors.sh --blake3-stream "$BLAKE3_PACKAGE"
+```
+
+The runner identifies the exact package by its source lock. It runs
+both original tests and all 12 checked examples before adding the
+[counter checks](blake3_counters.mkt) to a disposable copy. The
+consumer compares 48 prefixes and 480 extended outputs in each compiler
+mode, checks the state after 12,291 byte updates and checks the bytes
+outside every destination slice. The synthetic states exercise 54 carry
+lengths, the final byte and seven refusals without changes to the
+stream. The runner also requires rejection of a missing record, a
+duplicate and a change to byte 193. Set `SANITIZE=1` for address and
+undefined behavior checks.
+
+The historical interpreter study uses the complete patched library in a
+Makoto 0.2 consumer and checks its tree digest. For that separate run,
+pass the matching prebuilt `--driver PATH` and optional client or peer
+export to the probe. Its proof controls also require `--controls` and
+`--kamotsu PATH`. The legacy CI invocation of `--controls` retains its
+original interpreter build when neither a driver nor a Makoto seed is
+supplied. The runtime check does not count interpreter steps or
+establish the source proofs.
 
 The [driver](blake3.rs) matched 48 digest prefixes and 480 extended
 outputs for unkeyed streams and key derivation with empty and UTF-8

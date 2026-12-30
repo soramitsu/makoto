@@ -79,6 +79,27 @@ for module in Mask PairSecondAlloc; do
     "$writer" request >response
     jq -j '.[0]' response >"$part"
     "$reader" ranges "$part" >rows
+    # Compare the complete native recovery with the independently read
+    # PE, frame and successor witnesses, including a split after row one.
+    jq --arg module "$module" '.+{mode:"table",module:$module,size:2,width:36}' program >recover
+    "$reader" recover . >combined
+    jq -e --arg binary "$(hex <binary)" --slurpfile links rows \
+        '.=={binary:$binary,frames:["first","last"],links:$links[0]}' combined >/dev/null
+    for change in '.module="../Mask"' '.module=""' '.size=1' '.width=0' '.width=1' \
+                  '.artifact="wrong"' '.arch="aarch64"'; do
+        jq "$change" recover >bad
+        refuse "$reader" bad .
+    done
+    mkdir -p split
+    cp "$data" split/
+    printf '%s\n' '(rows := [[1, 1, 1]])' >"split/$part"
+    jq '.width=1' recover >split-request
+    refuse "$reader" split-request split
+    printf '%s\n' '(rows := [[]])' >"split/${module}Part1.lean"
+    "$reader" split-request split >split-result
+    cmp combined split-result
+    printf '%s\n' '(rows := [[2]])' >"split/${module}Part1.lean"
+    refuse "$reader" split-request split
     jq '{rows:.,frames:2,responses:3}' rows >counts
     test "$("$bin" responses counts)" = ok
     for edit in '.frames=3' '.responses=1' '.responses=true'; do

@@ -1,0 +1,69 @@
+// Exercise the same projection and validation as the command. The index
+// is zero-based in JSON and evaluation numbers start at one in the table.
+fn sample(domain: &[u8], rows: &[u8], outside: &[u8], json: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"item\":\"f\",\"teacher_model\":\"m\",\"schema\":\"makoto.learn.observations.v1\",");
+    put(&mut out,b"\"input_types\":[\"BigInt\"],\"output_type\":\"BigInt\",\"domain\":");
+    put(&mut out,&domain);
+    put(&mut out,b",\"observations\":[");
+    put(&mut out,&rows);
+    put(&mut out,b"],\"outside_domain\":[");
+    put(&mut out,&outside);
+    put(&mut out,b"]}");
+    let data = finish(out)?;
+    inspect(&data,json)
+}
+
+fn exact(domain: &[u8], rows: &[u8], outside: &[u8], json: bool, want: &[u8]) -> bool uses alloc {
+    match sample(&domain,&rows,&outside,json) {
+        Some(bytes) => equal(&bytes,&want),
+        None => false,
+    }
+}
+
+fn rejected(domain: &[u8], rows: &[u8], outside: &[u8]) -> bool uses alloc {
+    match sample(&domain,&rows,&outside,false) {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+#[test]
+fn signed_values_and_partitions() uses alloc {
+    let domain = b"{\"kind\":\"box\",\"min\":[null],\"max\":[\"2\"]}";
+    let rows = b"{\"input\":[\"-4\"],\"value\":\"-9\"},{\"input\":[\"-1\"],\"value\":\"-340282366920938463463374607431768211457\"},{\"input\":[\"2\"],\"value\":\"-340282366920938463463374607431768211457\"}";
+    let outside = b"{\"input\":[\"3\"],\"value\":\"-440282366920938463463374607431768211457\"}";
+    assert exact(&domain,&rows,&outside,false,b"f(BigInt) -> BigInt\n     1  [-4] -> -9\n*    2  [-1] -> -340282366920938463463374607431768211457\n     3  [2] -> -340282366920938463463374607431768211457\noutside [3] -> -440282366920938463463374607431768211457\nBest measured output -340282366920938463463374607431768211457 at [-1], evaluation 2 of 3.\n");
+    assert exact(&domain,b"",b"",false,b"f(BigInt) -> BigInt\nNo measurements in the domain.\n");
+    assert rejected(&domain,&outside,b"");
+    assert rejected(&domain,b"",&rows);
+    assert rejected(&domain,b"{\"input\":[\"0\"],\"value\":\"1\"},{\"input\":[\"\\u0030\"],\"value\":\"2\"}",b"");
+    assert rejected(&domain,b"{\"input\":[\"1\",\"2\"],\"value\":\"1\"}",b"");
+    assert rejected(&domain,b"{\"input\":[\"-0\"],\"value\":\"1\"}",b"");
+    assert rejected(&domain,b"{\"input\":[\"0\"],\"value\":\"+1\"}",b"");
+    assert rejected(&domain,b"{\"input\":[\"0\"],\"value\":\"01\"}",b"");
+    assert rejected(&domain,b"{\"input\":[\"0\"],\"value\":0}",b"");
+    assert rejected(&domain,b"{\"input\":[\"0\"],\"value\":\"0\",\"index\":1}",b"");
+    assert rejected(&domain,b"{\"input\":[\"0\"],\"value\":\"0\",\"extra\":1}",b"");
+    assert rejected(&domain,b"{\"input\":[\"0\"],\"value\":\"0\",\"value\":\"1\"}",b"");
+}
+
+#[test]
+fn candidate_indices_and_intervals() uses alloc {
+    let domain = b"{\"kind\":\"sequence\",\"rows\":7,\"digest\":\"z\"}";
+    let rows = b"{\"index\":4,\"value\":\"2\"},{\"index\":1,\"value\":\"-3\"}";
+    assert exact(&domain,&rows,b"",true,b"{\"kind\":\"learn\",\"report\":{\"best\":{\"evaluation\":1,\"index\":1,\"value\":\"-3\"},\"domain\":{\"digest\":\"z\",\"kind\":\"sequence\",\"rows\":7},\"evaluations\":2,\"guide\":null,\"input_types\":[\"BigInt\"],\"item\":\"f\",\"observations\":[{\"index\":4,\"value\":\"2\"},{\"index\":1,\"value\":\"-3\"}],\"output_type\":\"BigInt\",\"outside_domain\":[],\"schema\":\"makoto.learn.observations.v1\",\"teacher_model\":\"m\"},\"schema\":\"makoto.kamotsu.message.v0\"}");
+    let pool = b"{\"kind\":\"numeric\",\"rows\":7,\"digest\":\"z\"}";
+    let same = b"{\"index\":4,\"input\":[\"7\"],\"value\":\"2\"},{\"index\":0,\"input\":[\"7\"],\"value\":\"8\"}";
+    assert exact(&pool,&same,b"",false,b"f(BigInt) -> BigInt\n*    1  input row 4 [7] -> 2\n     2  input row 0 [7] -> 8\nBest measured output 2 at input row 4 [7], evaluation 1 of 2.\n");
+    assert rejected(&domain,b"",&rows);
+    assert rejected(&domain,b"{\"index\":7,\"value\":\"0\"}",b"");
+    assert rejected(&domain,b"{\"index\":-1,\"value\":\"0\"}",b"");
+    assert rejected(&domain,b"{\"index\":1.0,\"value\":\"0\"}",b"");
+    assert rejected(&pool,b"{\"index\":1,\"input\":[\"0\"],\"value\":\"4\"},{\"index\":1,\"input\":[\"7\"],\"value\":\"8\"}",b"");
+    assert rejected(b"{\"kind\":\"box\",\"min\":[\"-2\"],\"max\":[\"-3\"]}",b"",b"");
+    assert rejected(b"{\"kind\":\"box\",\"min\":[],\"max\":[]}",b"",b"");
+    assert rejected(b"{\"kind\":\"box\",\"min\":[null],\"max\":[]}",b"",b"");
+    assert rejected(b"{\"kind\":\"box\",\"min\":[\"+1\"],\"max\":[null]}",b"",b"");
+    assert rejected(b"{\"kind\":\"sequence\",\"rows\":18446744073709551616,\"digest\":\"x\"}",b"",b"");
+}

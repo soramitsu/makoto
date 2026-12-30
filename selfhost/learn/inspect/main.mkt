@@ -1,0 +1,166 @@
+// Inspect a saved Learn search without loading a package or calling a teacher.
+mod observations;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::json::field;
+use std::json::end;
+use std::json_order::sorted_utf8;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+fn label(out: &mut Writer, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    let data = string(&d,pos)?;
+    put(&mut out,&data);
+    Some(())
+}
+
+fn list(out: &mut Writer, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    let items = array_offsets(&d,pos)?;
+    for i in 0usize..items.len() {
+        if i > 0 { put(&mut out,b", "); }
+        label(&mut out,&d,items[i])?;
+    }
+    Some(())
+}
+
+fn place(out: &mut Writer, d: &[u8], row: usize) -> Option<()> uses alloc {
+    let id = field(&d,row,b"index");
+    let x = field(&d,row,b"input");
+    if id < d.len() {
+        put(&mut out,b"input row ");
+        let stop = end(&d,id);
+        put(&mut out,&d[id..stop]);
+        if x < d.len() { put(&mut out,b" "); }
+    }
+    if x < d.len() {
+        put(&mut out,b"[");
+        list(&mut out,&d,x)?;
+        put(&mut out,b"]");
+    }
+    Some(())
+}
+
+fn line(out: &mut Writer, d: &[u8], row: usize) -> Option<()> uses alloc {
+    place(&mut out,&d,row)?;
+    put(&mut out,b" -> ");
+    label(&mut out,&d,field(&d,row,b"value"))?;
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn table(d: &[u8], rows: &[usize], outside: &[usize], best: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    label(&mut out,&d,field(&d,0,b"item"))?;
+    put(&mut out,b"(");
+    list(&mut out,&d,field(&d,0,b"input_types"))?;
+    put(&mut out,b") -> ");
+    label(&mut out,&d,field(&d,0,b"output_type"))?;
+    put(&mut out,b"\n");
+    for i in 0usize..rows.len() {
+        if i == best { put(&mut out,b"*"); } else { put(&mut out,b" "); }
+        let mut limit = 10000usize;
+        for j in 0usize..4 {
+            if i + 1 < limit { put(&mut out,b" "); }
+            limit = limit / 10;
+        }
+        number(&mut out,(i + 1) as u64);
+        put(&mut out,b"  ");
+        line(&mut out,&d,rows[i])?;
+    }
+    for i in 0usize..outside.len() {
+        put(&mut out,b"outside ");
+        line(&mut out,&d,outside[i])?;
+    }
+    if rows.len() == 0 {
+        put(&mut out,b"No measurements in the domain.\n");
+    } else {
+        put(&mut out,b"Best measured output ");
+        label(&mut out,&d,field(&d,rows[best],b"value"))?;
+        put(&mut out,b" at ");
+        place(&mut out,&d,rows[best])?;
+        put(&mut out,b", evaluation ");
+        number(&mut out,(best + 1) as u64);
+        put(&mut out,b" of ");
+        number(&mut out,rows.len() as u64);
+        put(&mut out,b".\n");
+    }
+    finish(out)
+}
+
+fn message(d: &[u8], rows: &[usize], best: usize) -> Option<Vec<u8>> uses alloc {
+    // The reader checked the complete field set before this projection.
+    let mut out = writer();
+    put(&mut out,b"{\"kind\":\"learn\",\"report\":");
+    put(&mut out,&d[0..d.len() - 1]);
+    if field(&d,0,b"guide") == d.len() { put(&mut out,b",\"guide\":null"); }
+    put(&mut out,b",\"evaluations\":");
+    number(&mut out,rows.len() as u64);
+    put(&mut out,b",\"best\":");
+    if rows.len() == 0 {
+        put(&mut out,b"null");
+    } else {
+        let row = rows[best];
+        let stop = end(&d,row);
+        put(&mut out,&d[row..stop - 1]);
+        put(&mut out,b",\"evaluation\":");
+        number(&mut out,best as u64);
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"},\"schema\":\"makoto.kamotsu.message.v0\"}");
+    let data = finish(out)?;
+    sorted_utf8(&data)
+}
+
+fn inspect(data: &[u8], json: bool) -> Option<Vec<u8>> uses alloc {
+    let doc = sorted_utf8(&data)?;
+    let rows = array_offsets(&doc,field(&doc,0,b"observations"))?;
+    let outside = array_offsets(&doc,field(&doc,0,b"outside_domain"))?;
+    let best = observations::best(&doc,&rows,&outside)?;
+    if json { return message(&doc,&rows,best); }
+    table(&doc,&rows,&outside,best)
+}
+
+fn show(path: &[u8], json: bool) -> u8 uses fs, io, alloc {
+    let data = match std::fs::read(&path,1073741824) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            eprint_bytes(b"cannot read ");
+            eprint_bytes(&path);
+            eprint_bytes(b" (limit 1 GiB)\n");
+            return 1;
+        },
+    };
+    match inspect(&data,json) {
+        Some(report) => {
+            print_bytes(&report);
+            if json { println(); }
+            return 0;
+        },
+        None => {
+            eprint_bytes(&path);
+            eprint_bytes(b": invalid saved Learn search\n");
+            return 1;
+        },
+    }
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    let mut option = [0u8; 16];
+    let mut path = [0u8; 4096];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1,&mut option);
+    let json = n == 6 && equal(&option[0..6],b"--json");
+    let first = if json { 2usize } else { 1usize };
+    if os_arg(first,&mut option) == 9 && equal(&option[0..9],b"--inspect") {
+        let size = os_arg(first + 1,&mut path);
+        if size > 0 && os_arg(first + 2,&mut extra) == -2 {
+            return show(&path[0..size as usize],json);
+        }
+    }
+    eprint_bytes(b"usage: learn [--json] --inspect FILE\n");
+    2
+}

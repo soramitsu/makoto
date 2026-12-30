@@ -25,11 +25,11 @@ import capstone as cs
 import z3 as z
 
 if __package__:
-    from . import adaptive_proof as spec, isa_crosscheck_paths as paths
+    from . import adaptive_proof as spec, isa_crosscheck_symbolic as paths
     from . import arm, isa_memory as mem, vector_entry
 else:
     import adaptive_proof as spec
-    import isa_crosscheck_paths as paths
+    import isa_crosscheck_symbolic as paths
     import arm
     import isa_memory as mem
     import vector_entry

@@ -1,0 +1,60 @@
+mod sources;
+mod slots;
+mod witness;
+mod reader;
+mod edits;
+mod agenda;
+mod gcs;
+mod program;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"pairs") {
+        let source = path_argument(2)?;
+        let input = path_argument(3)?;
+        let sail = match std::file_snapshot::read(&source,3145728) {
+            Ok(bytes) => bytes, Err(_) => { return None; },
+        };
+        let model = match std::file_snapshot::read(&input,268435456) {
+            Ok(bytes) => bytes, Err(_) => { return None; },
+        };
+        return sources::pairs(&sail,&model);
+    }
+    let raw = read_argument(2,16777216)?;
+    let d = std::json_object::checked(&raw)?;
+    if equal(&mode,b"template") { return slots::observe(&d,0); }
+    if equal(&mode,b"examples") {
+        let jobs = read_argument(3,1048576)?;
+        let trace = read_argument(4,1048576)?;
+        let tests = std::json_object::checked(&jobs)?;
+        let states = std::json_object::checked(&trace)?;
+        return reader::examples(&d,&tests,&states);
+    }
+    if equal(&mode,b"project") || equal(&mode,b"probes") || equal(&mode,b"programs") {
+        let trace = read_argument(3,4194304)?;
+        let states = std::json_object::checked(&trace)?;
+        let n = if equal(&mode,b"project") { 35usize } else if equal(&mode,b"probes") { 27usize } else { 0usize };
+        return witness::render(&d,&states,n);
+    }
+    if equal(&mode,b"mini") { return agenda::examples(&d); }
+    if equal(&mode,b"fresh") || equal(&mode,b"live") || equal(&mode,b"observed") {
+        let pairs = read_argument(3,1048576)?;
+        let data = std::json_object::checked(&pairs)?;
+        let n = if equal(&mode,b"fresh") { 35usize } else if equal(&mode,b"live") { 27usize } else { 0usize };
+        return agenda::jobs(&d,&data,n);
+    }
+    if equal(&mode,b"sail") || equal(&mode,b"c") {
+        let output = program::read(&d,0,equal(&mode,b"c"));
+        if output.accepted { return std::bytes::copy(&output.data); }
+        eprint_bytes(&output.data);
+        eprint_bytes(b"\n");
+        None
+    } else { None }
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

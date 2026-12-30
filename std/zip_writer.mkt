@@ -8,18 +8,19 @@ use std::little_endian::store32;
 
 // The local header and the directory share 26 consecutive bytes,
 // including both lengths and the flags. Encode those fields once.
-fn record(body: &mut Writer, index: &mut Writer, file: &Part, unix: bool) -> Option<()> uses alloc {
+fn record(body: &mut Writer, index: &mut Writer, file: &Part,
+          name: &[u8], data: &[u8], unix: bool) -> Option<()> uses alloc {
     let offset = length(&body)?;
-    let n = file.name.len();
+    let n = name.len();
     if n == 0 || n > 65535 || offset >= u32::MAX as usize ||
-       file.packed.len() >= u32::MAX as usize || file.size >= u32::MAX as usize { return None; }
+       data.len() >= u32::MAX as usize || file.size >= u32::MAX as usize { return None; }
     if file.method == 0 {
-        if file.packed.len() != file.size { return None; }
+        if data.len() != file.size { return None; }
     } else if file.method != 8 { return None; }
     let mut flags = 0u16;
     for i in 0usize..n {
-        if i >= file.name.len() || file.name[i] == 0 { return None; }
-        if file.name[i] >= 128 { flags = 2048; }
+        if i >= name.len() || name[i] == 0 { return None; }
+        if name[i] >= 128 { flags = 2048; }
     }
     let mut header = [0u8;26];
     let version = store16(&mut header,0,20);
@@ -27,14 +28,14 @@ fn record(body: &mut Writer, index: &mut Writer, file: &Part, unix: bool) -> Opt
     let method = store16(&mut header,4,file.method);
     let date = store16(&mut header,8,33);
     let checksum = store32(&mut header,10,file.crc);
-    let packed = store32(&mut header,14,file.packed.len() as u32);
+    let packed = store32(&mut header,14,data.len() as u32);
     let original = store32(&mut header,18,file.size as u32);
     let key = store16(&mut header,22,n as u16);
     if !version || !flag_bits || !method || !date || !checksum || !packed || !original || !key { return None; }
     put(&mut body,b"PK\x03\x04");
     put(&mut body,&header);
-    put(&mut body,&file.name);
-    put(&mut body,&file.packed);
+    put(&mut body,&name);
+    put(&mut body,&data);
 
     if unix { put(&mut index,b"PK\x01\x02\x14\x03"); }
     else { put(&mut index,b"PK\x01\x02\x14\x00"); }
@@ -44,17 +45,17 @@ fn record(body: &mut Writer, index: &mut Writer, file: &Part, unix: bool) -> Opt
     let at = store32(&mut entry,10,offset as u32);
     if !mode || !at { return None; }
     put(&mut index,&entry);
-    put(&mut index,&file.name);
+    put(&mut index,&name);
     Some(())
 }
 
-pub fn archive(parts: &[Part], unix: bool) -> Option<Vec<u8>> {
-    if parts.len() >= 65535 { return None; }
+pub fn archive(parts: &[Part], names: &[Vec<u8>], payloads: &[Vec<u8>], unix: bool) -> Option<Vec<u8>> {
+    if parts.len() >= 65535 || parts.len() != names.len() || parts.len() != payloads.len() { return None; }
     let mut body = writer();
     let mut index = writer();
     for i in 0usize..parts.len() {
-        if i >= parts.len() { return None; }
-        record(&mut body,&mut index,&parts[i],unix)?;
+        if i >= parts.len() || i >= names.len() || i >= payloads.len() { return None; }
+        record(&mut body,&mut index,&parts[i],&names[i],&payloads[i],unix)?;
     }
     let offset = length(&body)?;
     let records = finish(index)?;

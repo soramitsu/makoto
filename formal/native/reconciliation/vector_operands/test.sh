@@ -7,10 +7,8 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
 build() {
-    mkdir "$dir/$1"
-    cp -R "$here/../$1/src" "$here/../$1/Kamotsu.toml" "$dir/$1/"
-    "${KAMOTSU:-kamotsu}" --package "$dir/$1" build >&2
-    echo "$dir/$1/target/debug/$1"
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/../$1" "$dir/$1" >&2 || return 1
+    echo "$dir/$1"
 }
 if [ "$#" = 0 ]; then
     bin=$(build vector_operands)
@@ -24,6 +22,9 @@ reject() {
     test ! -s rejected
     test "$(cat err)" = "$expected"
 }
+if [ -n "${INSTRS64:-}" ]; then
+    masks=${SAIL_MASKS:-$(build sail_masks)}
+fi
 cd "$dir"
 for kind in chain slices; do
     case $kind in
@@ -79,7 +80,6 @@ reject 'wrong scalar call destination' audit chain 1 chain chain edited changed
 echo 'Compared 1,949 instructions per layout, 68 Sail forms and 20 changed-word checks.'
 
 if [ -n "${INSTRS64:-}" ]; then
-    masks=${SAIL_MASKS:-$(build sail_masks)}
     "$bin" snapshot "$INSTRS64" >source
     for kind in chain slices; do
         "${PYTHON:-python3.12}" -OB "$here/../vector_isa.py" --operand-observations <"$kind.plan" >live

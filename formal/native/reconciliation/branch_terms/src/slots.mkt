@@ -1,0 +1,186 @@
+// The effect_terms abstraction restricted to scalar branch requests.
+// Use the solver's sharing graph, independently of the expression trees
+// read by program. Do not equate a pair on the basis of its event names.
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::length;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+
+fn checked_nodes(d: &[u8], p: usize) -> Option<Vec<usize>> uses alloc {
+    let dag = array_offsets(&d,p)?;
+    for i in 0usize..dag.len() {
+        if i >= dag.len() { return None; }
+        let node = dag[i];
+        if count(&d,node)? != 6 { return None; }
+        let sort = unsigned(&d,item(&d,node,0))?;
+        let width = unsigned(&d,item(&d,node,1))?;
+        let op = std::json_value::string(&d,item(&d,node,2))?;
+        let decl = unsigned(&d,item(&d,node,3))?;
+        let kids = array_offsets(&d,item(&d,node,5))?;
+        for j in 0usize..kids.len() {
+            if j >= kids.len() || unsigned(&d,kids[j])? >= i as u64 { return None; }
+        }
+    }
+    Some(dag)
+}
+
+fn literal(d: &[u8], p: usize, out: &mut Writer) -> Option<()> uses alloc {
+    if !is_value(&d,item(&d,p,2),b"\"lit\"") || !is_value(&d,item(&d,p,5),b"[]") { return None; }
+    let width = unsigned(&d,item(&d,p,1))?;
+    let n = unsigned(&d,item(&d,p,4))?;
+    if width == 0 || width > 64 || (n as u128) >> (width as u32) != 0 { return None; }
+    put(&mut out,b"[\"lit\",");
+    number(&mut out,width);
+    put(&mut out,b",");
+    number(&mut out,n);
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Reachable differences are the generated mask of a shared PC target
+// and the Sail extension of a narrow reset. Preserve each literal, its
+// width, the extension parameter and node references in the template.
+fn difference(d: &[u8], dag: &[usize], x: usize, y: usize, out: &mut Writer) -> Option<()> uses alloc {
+    if x >= dag.len() || y >= dag.len() || length(&out)? != 0 { return None; }
+    let a = dag[x];
+    let b = dag[y];
+    if unsigned(&d,item(&d,a,1))? != 64 || unsigned(&d,item(&d,b,1))? != 64 { return None; }
+    if is_value(&d,item(&d,b,2),b"\"&\"") {
+        let kids = item(&d,b,5);
+        if count(&d,kids)? != 2 || unsigned(&d,item(&d,kids,0))? != x as u64 ||
+           !is_value(&d,item(&d,b,4),b"[]") { return None; }
+        let mask = unsigned(&d,item(&d,kids,1))? as usize;
+        if mask >= dag.len() || mask == x { return None; }
+        put(&mut out,b"[[[\"input\",64,0],");
+        literal(&d,dag[mask],&mut out)?;
+        put(&mut out,b",[\"&\",64,[],0,1]],[0,2]]");
+        return Some(());
+    }
+    let kids = item(&d,a,5);
+    if !is_value(&d,item(&d,a,2),b"\"ZeroExt\"") || count(&d,kids)? != 1 { return None; }
+    let narrow = unsigned(&d,item(&d,kids,0))? as usize;
+    let extension = item(&d,a,4);
+    if narrow >= dag.len() || narrow == y || count(&d,extension)? != 1 { return None; }
+    let extra = unsigned(&d,item(&d,extension,0))?;
+    if extra > 64 || unsigned(&d,item(&d,dag[narrow],1))? != 64-extra { return None; }
+    put(&mut out,b"[[");
+    literal(&d,dag[narrow],&mut out)?;
+    put(&mut out,b",[\"ZeroExt\",64,[");
+    number(&mut out,extra);
+    put(&mut out,b"],0],");
+    literal(&d,b,&mut out)?;
+    put(&mut out,b"],[1,2]]");
+    Some(())
+}
+
+fn argument(d: &[u8], dag: &[usize], a: usize, b: usize, pattern: &mut Writer, row: &mut Writer)
+    -> Option<()> uses alloc
+{
+    if a >= d.len() || b >= d.len() { return None; }
+    let mut value = a;
+    if d[a] == 91 {
+        if count(&d,a)? != 1 || count(&d,b)? != 1 { return None; }
+        let x = unsigned(&d,item(&d,a,0))? as usize;
+        let y = unsigned(&d,item(&d,b,0))? as usize;
+        if x >= dag.len() || y >= dag.len() || !same(&d,item(&d,dag[x],0),item(&d,dag[y],0)) { return None; }
+        if x != y {
+            difference(&d,&dag,x,y,&mut pattern)?;
+            put(&mut row,b"\"arg0\"");
+            return Some(());
+        }
+        if !is_value(&d,item(&d,dag[x],2),b"\"lit\"") {
+            put(&mut row,b"\"slot\"");
+            return Some(());
+        }
+        value = item(&d,dag[x],4);
+    } else if !same(&d,a,b) { return None; }
+    let n = unsigned(&d,value)?;
+    put(&mut row,b"\"literal ");
+    number(&mut row,n);
+    put(&mut row,b"\"");
+    Some(())
+}
+
+fn leaf(d: &[u8], p: usize, pattern: &mut Writer, row: &mut Writer) -> Option<()> uses alloc {
+    let dag = checked_nodes(&d,item(&d,p,1))?;
+    let a = item(&d,p,2);
+    let b = item(&d,p,3);
+    let guards = array_offsets(&d,item(&d,a,0))?;
+    if count(&d,p)? != 4 || count(&d,a)? != 2 || count(&d,b)? != 2 ||
+       !same(&d,item(&d,a,0),item(&d,b,0)) || count(&d,item(&d,p,0))? != guards.len() { return None; }
+    if guards.len() == 1 && unsigned(&d,guards[0])? >= dag.len() as u64 { return None; }
+    let left = array_offsets(&d,item(&d,a,1))?;
+    let right = array_offsets(&d,item(&d,b,1))?;
+    if left.len() == 0 || left.len() != right.len() { return None; }
+    put(&mut row,b"[\"leaf\",[");
+    for i in 0usize..left.len() {
+        if i >= left.len() || i >= right.len() { return None; }
+        let x = array_offsets(&d,left[i])?;
+        let y = array_offsets(&d,right[i])?;
+        if x.len() == 0 || y.len() == 0 || x.len() != y.len() || !same(&d,x[0],y[0]) { return None; }
+        if i != 0 { put(&mut row,b","); }
+        let name = std::json_value::string(&d,x[0])?;
+        let key = std::json_string::encode(&name)?;
+        put(&mut row,b"[");
+        put(&mut row,&key);
+        put(&mut row,b",[");
+        for j in 1usize..x.len() {
+            if j >= x.len() || j >= y.len() { return None; }
+            if j != 1 { put(&mut row,b","); }
+            argument(&d,&dag,x[j],y[j],&mut pattern,&mut row)?;
+        }
+        put(&mut row,b"]]");
+    }
+    put(&mut row,b"]]");
+    Some(())
+}
+
+pub fn observe(d: &[u8], p: usize) -> Option<Vec<u8>> {
+    if count(&d,p)? != 3 { return None; }
+    let tag = unsigned(&d,item(&d,p,0))?;
+    let args = encoded(&d,item(&d,p,1))?;
+    let paths = item(&d,p,2);
+    let n = count(&d,paths)?;
+    if tag < 1 || tag > 5 || n == 0 || n > 2 { return None; }
+    let mut pattern = writer();
+    let mut row = writer();
+    put(&mut row,b"[");
+    number(&mut row,tag);
+    put(&mut row,b",");
+    put(&mut row,&args);
+    put(&mut row,b",");
+    let a = item(&d,paths,0);
+    let first = item(&d,a,0);
+    if n == 1 {
+        if !is_value(&d,first,b"[]") { return None; }
+        leaf(&d,a,&mut pattern,&mut row)?;
+    } else {
+        let b = item(&d,paths,1);
+        let second = item(&d,b,0);
+        put(&mut row,b"[\"test\",");
+        if is_value(&d,first,b"[false]") && is_value(&d,second,b"[true]") {
+            leaf(&d,a,&mut pattern,&mut row)?;
+            put(&mut row,b",");
+            leaf(&d,b,&mut pattern,&mut row)?;
+        } else if is_value(&d,first,b"[true]") && is_value(&d,second,b"[false]") {
+            leaf(&d,b,&mut pattern,&mut row)?;
+            put(&mut row,b",");
+            leaf(&d,a,&mut pattern,&mut row)?;
+        } else { return None; }
+        put(&mut row,b"]");
+    }
+    put(&mut row,b"]");
+    let program = finish(row)?;
+    let signature = finish(pattern)?;
+    if signature.len() == 0 { return None; }
+    std::template::render_two(b"[[@0@],[@1@]]",&signature,&program)
+}

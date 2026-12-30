@@ -1,6 +1,15 @@
 use std::bytes::append;
 use std::utf8::valid;
 
+// A decoded string cannot grow. For encoding, reserve the exact escaped
+// size first. Writes within either bound need no snapshots of the prefix.
+fn emit(out: &mut Vec<u8>, bytes: &[u8]) -> bool uses alloc {
+    let room = vec_try_reserve(&mut out,bytes.len());
+    if !room { return false; }
+    vec_extend_from_slice(&mut out,&bytes);
+    true
+}
+
 fn hex4(s: &[u8], p: usize) -> Option<u32> {
     if p > s.len() || s.len() - p < 4 {
         return None;
@@ -33,20 +42,20 @@ fn scalar(out: &mut Vec<u8>, cp: u32) -> bool
     }
     if cp < 128 {
         let row = [cp as u8];
-        return append(&mut out, &row);
+        return emit(&mut out, &row);
     }
     let last = (128 + cp % 64) as u8;
     if cp < 2048 {
         let row = [(192 + cp / 64) as u8, last];
-        return append(&mut out, &row);
+        return emit(&mut out, &row);
     }
     let b = (128 + (cp / 64) % 64) as u8;
     if cp < 65536 {
         let row = [(224 + cp / 4096) as u8, b, last];
-        return append(&mut out, &row);
+        return emit(&mut out, &row);
     }
     let row = [(240 + cp / 262144) as u8, (128 + (cp / 4096) % 64) as u8, b, last];
-    append(&mut out, &row)
+    emit(&mut out, &row)
 }
 
 fn escape(s: &[u8], p: usize, out: &mut Vec<u8>) -> Option<usize>
@@ -71,7 +80,7 @@ fn escape(s: &[u8], p: usize, out: &mut Vec<u8>) -> Option<usize>
             },
         };
         let row = [v];
-        let ok = append(&mut out, &row);
+        let ok = emit(&mut out, &row);
         if !ok {
             return None;
         }
@@ -107,6 +116,8 @@ pub fn decode(s: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out,s.len()-2);
+    if !room { return None; }
     let mut p = 1usize;
     let limit = s.len() - 1;
     while p < limit
@@ -125,7 +136,7 @@ pub fn decode(s: &[u8]) -> Option<Vec<u8>> {
             p = stop;
         } else {
             let row = [c];
-            let ok = append(&mut out, &row);
+            let ok = emit(&mut out, &row);
             if !ok {
                 return None;
             }
@@ -155,11 +166,11 @@ fn quoted_byte(out: &mut Vec<u8>, c: u8) -> bool
         92 => 92,
         _ => {
             let hex = [92u8, 117, 48, 48, digit(c / 16), digit(c % 16)];
-            return append(&mut out, &hex);
+            return emit(&mut out, &hex);
         },
     };
     let pair = [92u8, code];
-    append(&mut out, &pair)
+    emit(&mut out, &pair)
 }
 
 pub fn encode(text: &[u8]) -> Option<Vec<u8>> {
@@ -167,7 +178,18 @@ pub fn encode(text: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out: Vec<u8> = vec_new();
-    let first = append(&mut out, b"\"");
+    let mut size = 2usize;
+    for i in 0usize..text.len() {
+        let c = text[i];
+        let n = if c == 8 || c == 9 || c == 10 || c == 12 || c == 13 || c == 34 || c == 92 {
+            2usize
+        } else if c < 32 { 6usize } else { 1usize };
+        if size > usize::MAX-n { return None; }
+        size += n;
+    }
+    let room = vec_try_reserve(&mut out,size);
+    if !room { return None; }
+    let first = emit(&mut out, b"\"");
     if !first {
         return None;
     }
@@ -178,7 +200,7 @@ pub fn encode(text: &[u8]) -> Option<Vec<u8>> {
             if start > i {
                 return None;
             }
-            let copied = append(&mut out, &text[start..i]);
+            let copied = emit(&mut out, &text[start..i]);
             let escaped = quoted_byte(&mut out, c);
             if !copied || !escaped {
                 return None;
@@ -189,8 +211,8 @@ pub fn encode(text: &[u8]) -> Option<Vec<u8>> {
     if start > text.len() {
         return None;
     }
-    let tail = append(&mut out, &text[start..text.len()]);
-    let last = append(&mut out, b"\"");
+    let tail = emit(&mut out, &text[start..text.len()]);
+    let last = emit(&mut out, b"\"");
     if !tail || !last || out.len() < 2 || out.len() - 2 < text.len() {
         return None;
     }

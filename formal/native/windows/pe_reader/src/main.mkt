@@ -52,7 +52,7 @@ fn covers(s: &Section, at: usize, n: usize) -> bool {
     at >= s.rva && at-s.rva <= s.size && n <= s.size-(at-s.rva)
 }
 
-fn layout(d: &[u8], arm: bool) -> Option<Layout> {
+fn layout(d: &[u8], arch: &[u8], arm: bool) -> Option<Vec<u8>> uses alloc {
     let nt = load32(&d,60) as usize;
     if nt < 64 || nt > d.len() || d.len()-nt < 424 ||
        load16(&d,0) != 0x5a4d || load32(&d,nt) != 0x4550 { return None; }
@@ -87,7 +87,8 @@ fn layout(d: &[u8], arm: bool) -> Option<Layout> {
     if load32(&d,dirs+12) != 40 || (load32(&d,dirs+40) as usize) != reloc.rva ||
        (load32(&d,dirs+44) as usize) != reloc.size ||
        (length != 32 && length != 48 && length != 56 && length != 72) { return None; }
-    Some(Layout { entry:entry, code:code, ro:ro, rw:rw, reloc:reloc, imports:imports, iat:iat, length:length })
+    let image = Layout { entry:entry, code:code, ro:ro, rw:rw, reloc:reloc, imports:imports, iat:iat, length:length };
+    render(&d,&arch,&image)
 }
 
 // Address translation is limited to the initialized range, never padding.
@@ -232,9 +233,12 @@ fn run() -> Option<Vec<u8>> uses env,fs,alloc {
     let last = os_arg(3,&mut extra);
     if last != -2 { return None; }
     let d = std::file_args::read_argument(2,67108864)?;
-    let image = layout(&d,arm)?;
+    layout(&d,&arch,arm)
+}
+
+fn render(d: &[u8], arch: &[u8], image: &Layout) -> Option<Vec<u8>> uses alloc {
     if image.entry > 65536 || image.code.rva > 65536 { return None; }
-    let mut used = std::bytes::repeat(0,65536)?;
+    let mut used = std::byte_buffer::zeroed(65536)?;
     let mut out = writer();
     put(&mut out,b"{\"arch\":\"");
     put(&mut out,&arch);

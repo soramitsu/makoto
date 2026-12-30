@@ -49,11 +49,6 @@ fn quoted(out: &mut Writer, data: &[u8]) -> Option<()> uses alloc {
     Some(())
 }
 
-fn quote(src: Writer) -> Option<Vec<u8>> uses alloc {
-    let source = finish(src)?;
-    encode(&source)
-}
-
 fn title(out: &mut Writer, name: &[u8]) -> Option<()> uses alloc {
     if name.len() == 0 || name[0] < 97 || name[0] > 122 { return None; }
     let head = [name[0]-32];
@@ -246,7 +241,8 @@ fn data(d: &[u8]) -> Option<Vec<u8>> uses alloc {
     else { put(&mut out, b"import PE\nimport WriteIndexed\n"); }
     let prelude = text(&d, b"scope")?;
     put(&mut out, &prelude);
-    program(&mut out, arch(&d)?, &d, field(&d, 0, b"binary"), b"")?;
+    let arm = arch(&d)?;
+    program(&mut out, arm, &d, field(&d, 0, b"binary"), b"")?;
     if diagnostic {
         let fields = text(&d, b"fields")?;
         put(&mut out, b"def trigger : Scenario := { ");
@@ -279,7 +275,8 @@ fn data(d: &[u8]) -> Option<Vec<u8>> uses alloc {
         num(&mut out, frames.len());
         put(&mut out, b"\n");
     }
-    quote(out)
+    let buffer = finish(out)?;
+    encode(&buffer)
 }
 
 // Render each bounded range separately. The case-specific Lean rules
@@ -345,7 +342,8 @@ fn part(d: &[u8]) -> Option<Vec<u8>> uses alloc {
         range_source(&mut source, &d, &rows, i, count, first, size, diagnostic)?;
     }
     put(&mut names, b"]]");
-    let lean = quote(source)?;
+    let buffer = finish(source)?;
+    let lean = encode(&buffer)?;
     let ranges = finish(names)?;
     let mut result_text = writer();
     put(&mut result_text, b"[");
@@ -405,7 +403,8 @@ fn join(d: &[u8]) -> Option<Vec<u8>> uses alloc {
         put(&mut out, &joined);
         put(&mut out, b"\n  rw [normalizeFile] at checked\n  exact checked\n\n#print axioms closed_graph\n");
     }
-    quote(out)
+    let buffer = finish(out)?;
+    encode(&buffer)
 }
 
 fn generator(d: &[u8], diagnostic: bool) -> Option<Vec<u8>> uses alloc {
@@ -460,7 +459,8 @@ fn generator(d: &[u8], diagnostic: bool) -> Option<Vec<u8>> uses alloc {
         }
         put(&mut out, b"  | _ => throw (IO.userError \"unknown writer\")\n");
     }
-    quote(out)
+    let buffer = finish(out)?;
+    encode(&buffer)
 }
 
 fn core(d: &[u8]) -> Option<Vec<u8>> uses alloc {
@@ -479,7 +479,8 @@ fn core(d: &[u8]) -> Option<Vec<u8>> uses alloc {
     put(&mut out, b"_successful_writes⟩\n\n#print axioms ");
     put(&mut out, &name);
     put(&mut out, b"_core\n");
-    quote(out)
+    let buffer = finish(out)?;
+    encode(&buffer)
 }
 
 fn label(name: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
@@ -508,7 +509,8 @@ fn output(d: &[u8]) -> Option<Vec<u8>> uses alloc {
     put(&mut src, b", 0, [], []⟩ :=\n  successful_writes_of_graph closed_graph cfg good\n\n#print axioms ");
     put(&mut src, &full);
     put(&mut src, b"\n");
-    let code = quote(src)?;
+    let buffer = finish(src)?;
+    let code = encode(&buffer)?;
     let mut out = writer();
     put(&mut out, b"[");
     quoted(&mut out, &all)?;
@@ -529,7 +531,8 @@ fn mixed(d: &[u8]) -> Option<Vec<u8>> uses alloc {
     let mut src = writer();
     put(&mut src, b"import PE\nimport Entries\nimport WritePlan\n");
     put(&mut src, &prelude);
-    program(&mut src, arch(&d)?, &d, field(&d, 0, b"binary"), b"")?;
+    let arm = arch(&d)?;
+    program(&mut src, arm, &d, field(&d, 0, b"binary"), b"")?;
     put(&mut src, b"\ndef chunks : List (List Nat) := ");
     chunks(&mut src, &d, field(&d, 0, b"chunks"), false)?;
     put(&mut src, b"\ndef schedule : Scenario := {writes := [.limit 1, .failure, .limit 0, .limit 2]}\n\ntheorem ");
@@ -538,7 +541,8 @@ fn mixed(d: &[u8]) -> Option<Vec<u8>> uses alloc {
     put(&mut src, b"  apply checks_of_observe\n  decide +kernel\n\n#print axioms ");
     put(&mut src, &theorem);
     put(&mut src, b"\n");
-    let code = quote(src)?;
+    let buffer = finish(src)?;
+    let code = encode(&buffer)?;
     let mut out = writer();
     put(&mut out, b"[");
     quoted(&mut out, &theorem)?;
@@ -593,14 +597,15 @@ fn split_entry(d:&[u8], name:&[u8], cfg:&[u8], row:usize, err:&mut Writer)
     add_value(&mut request,b"lengths",&cfg,item(&cfg,row,1))?;
     add_value(&mut request,b"data",&d,field(&d,entry,b"stdout_hex"))?;
     let req = ordered_object(&request)?;
-    match split(&req) {
-        Some(c) => Some(c),
+    let rows = match split(&req) {
+        Some(c) => c,
         None => {
             put(&mut err,b"unexpected output length for ");
             put(&mut err,&name);
-            None
+            return None;
         },
-    }
+    };
+    Some(rows)
 }
 
 // Prepare a graph request and the corresponding generator arm from the
@@ -640,7 +645,8 @@ fn prepare(d:&[u8], err:&mut Writer) -> Option<Vec<u8>> uses alloc {
         let id = string(&cfg,item(&cfg,row,0))?;
         let name = string(&cfg,item(&cfg,row,if diagnostic { 1usize } else { 0usize }))?;
         let module = string(&cfg,indexed(&cfg,b"modules",&id))?;
-        let nested = diagnostic && in_list(&cfg,b"failures",&id)?;
+        let mut nested = false;
+        if diagnostic { nested = in_list(&cfg,b"failures",&id)?; }
         let scope = if nested { std::template::render_two(b"@0@namespace @1@\n",&prelude,&module)? }
                     else { std::bytes::copy(&prelude)? };
         let mut fields:Vec<u8> = vec_new();
@@ -825,7 +831,8 @@ fn table(d:&[u8]) -> Option<Vec<u8>> uses alloc {
         let scope = text(&d,b"scope")?;
         let prelude = text(&d,b"prelude")?;
         add(&mut base,b"title",&title_text,true)?;
-        claim = if equal(&scope,&prelude) { title_text } else { qualified(&module,&title_text)? };
+        if equal(&scope,&prelude) { claim = std::bytes::copy(&title_text)?; }
+        else { claim = qualified(&module,&title_text)?; }
     }
     let request = ordered_object(&base)?;
     let joined = join(&request)?;
@@ -905,7 +912,8 @@ fn recover_table(d: &[u8]) -> Option<Vec<u8>> uses alloc {
     let id = text(&d,b"case")?;
     let module = string(&cfg,indexed(&cfg,b"modules",&id))?;
     let prelude = text(&cfg,b"prelude")?;
-    let nested = diagnostic && in_list(&cfg,b"failures",&id)?;
+    let mut nested = false;
+    if diagnostic { nested = in_list(&cfg,b"failures",&id)?; }
     let scope = if nested { std::template::render_two(b"@0@namespace @1@\n",&prelude,&module)? }
                 else { std::bytes::copy(&prelude)? };
     let entry = field(&d,0,b"entry");
@@ -990,10 +998,11 @@ fn run(err: &mut Writer) -> Option<Vec<u8>> uses env, fs, alloc {
 fn main() -> u8 uses env, fs, io, alloc {
     let mut error = writer();
     let candidate = run(&mut error);
+    let diagnosis = finish(error);
     match candidate {
         Some(data) => { print_bytes(&data); 0 },
         None => {
-            match finish(error) {
+            match diagnosis {
                 Some(reason) => {
                     if reason.len() == 0 { eprint_bytes(b"invalid writer controls"); }
                     else { eprint_bytes(&reason); }

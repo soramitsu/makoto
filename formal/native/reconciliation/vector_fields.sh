@@ -30,10 +30,8 @@ trap 'exit 1' HUP INT TERM
 tool() {
     src=$here/$1
     if [ "$1" = image ]; then src=$here/../image; fi
-    mkdir "$dir/$1"
-    cp -R "$src/src" "$src/Kamotsu.toml" "$dir/$1/"
-    "${KAMOTSU:-kamotsu}" --package "$dir/$1" build >&2
-    echo "$dir/$1/target/debug/$1"
+    sh "$here/../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$src" "$dir/$1" >&2 || return 1
+    echo "$dir/$1"
 }
 native=${VECTOR_OPERANDS:-$(tool vector_operands)}
 "$native" snapshot "$sail" >"$dir/source"

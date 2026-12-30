@@ -1,0 +1,57 @@
+// Appended to a private copy of the library for the streaming diagnostic.
+// The original implementation, tests and examples precede this code.
+pub fn counters_after_byte(state: &Stream, index: usize) -> bool {
+    let chunks = index / 1024;
+    let mut remaining = chunks;
+    let mut bits = 0usize;
+    while remaining > 0
+        decreases remaining
+    {
+        bits += remaining % 2;
+        remaining = remaining / 2;
+    }
+    return state.used == index % 64 + 1 && state.blocks == (index / 64) % 16
+        && state.chunk == chunks as u64 && state.depth == bits;
+}
+
+// Synthetic chaining values only test counters, carry lengths and storage.
+// The vector comparisons use states obtained from the streaming API.
+fn synthetic_state(chunks: u64, depth: usize, blocks: usize, used: usize) -> Stream {
+    let mut state = start();
+    state.used = used;
+    state.blocks = blocks;
+    state.chunk = chunks;
+    state.depth = depth;
+    return state;
+}
+
+fn rejected_unchanged(before: Stream) -> bool {
+    let mut state = before;
+    let ok = push(&mut state, 42);
+    return !ok && state == before;
+}
+
+pub fn check_counter_limits() -> bool {
+    let mut count = 1u64;
+    for level in 0usize..54 {
+        let mut state = synthetic_state(count - 1, level, 15, 64);
+        let ok = push(&mut state, 42);
+        if !ok || state.used != 1 || state.blocks != 0 || state.chunk != count || state.depth != 1 {
+            return false;
+        }
+        count = count * 2;
+    }
+    let limit = count - 1;
+    let mut last = synthetic_state(limit, 54, 15, 63);
+    let accepted = push(&mut last, 42);
+    if !accepted || last.used != 64 || last.blocks != 15 || last.chunk != limit || last.depth != 54 {
+        return false;
+    }
+    return rejected_unchanged(last)
+        && rejected_unchanged(synthetic_state(1, 0, 15, 64))
+        && rejected_unchanged(synthetic_state(0, 54, 15, 64))
+        && rejected_unchanged(synthetic_state(0, 55, 0, 0))
+        && rejected_unchanged(synthetic_state(count, 0, 0, 0))
+        && rejected_unchanged(synthetic_state(0, 0, 16, 0))
+        && rejected_unchanged(synthetic_state(0, 0, 0, 65));
+}

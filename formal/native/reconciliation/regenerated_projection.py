@@ -351,11 +351,11 @@ def read_handlers(proofs, obs, data, model, sail, *, current):
     """Feed the symbolic observers and independent replay sources to the native reader."""
     if __package__:
         from . import body_scratch, memory_single
-        from . import memory_sources, branch_operands_source as branch
+        from . import memory_sources, execute_bodies
     else:
         import body_scratch, memory_single
         import memory_sources
-        import branch_operands_source as branch
+        import execute_bodies
     bodies = branch_helpers.bodies
     spans = {name.encode(): (sl.start, sl.stop) for name, sl in tokens.index(model).items()}
     with TemporaryDirectory(prefix="dispatch-tables-") as work:
@@ -382,7 +382,12 @@ def read_handlers(proofs, obs, data, model, sail, *, current):
     mem = {i: routines[i] for i in memory_sources.NAMES}
     rows = {i: obs["execution"][name] for i, name in memory_sources.NAMES.items()}
     terms, _, _ = memory_sources.generate(mem, rows)
-    branches, counts = branch.observed({i: routines[i] for i in branch.NAMES}, obs)
+    reader = "reconciliation/branch_terms"
+    schedule = canonical(obs)
+    pairs = canonical({i: routines[i] for i in range(1, 6)})
+    jobs = tokens.run_checker(reader, ["observed"], [schedule, pairs])
+    states = execute_bodies.branch_states(json.loads(jobs))
+    branches, counts = json.loads(tokens.run_checker(reader, ["programs"], [schedule, canonical(states)]))
     print("Checked actual memory and branch expressions.", flush=True)
     scratch = body_scratch.check_model(model, definitions, routines, tables, requests,
                                        spans=spans, controls=True, execution=result["execution"])
@@ -397,7 +402,7 @@ def read_handlers(proofs, obs, data, model, sail, *, current):
     hashes = handler_check("exports", canonical(proofs), canonical(files))
     print("Checked", predicates, "alignment cases and", total, "memory transfers.", flush=True)
     packet = dict(dispatch=slots, scratch=scratch, predicates=predicates, transfers=total,
-                  z3=branch.z.get_version_string(), observations=result, exports=hashes, branch_paths=counts)
+                  z3=execute_bodies.z.get_version_string(), observations=result, exports=hashes, branch_paths=counts)
     return handler_check("report", canonical(obs), canonical(packet), reserved, model, data)
 
 

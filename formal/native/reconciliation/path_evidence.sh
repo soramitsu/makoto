@@ -34,11 +34,8 @@ work=$(CDPATH='' cd -- "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 build() {
-    dest=$work/$1
-    mkdir "$dest"
-    cp -R "$2/src" "$2/Kamotsu.toml" "$dest/"
-    "${KAMOTSU:-kamotsu}" --package "$dest" build >&2
-    echo "$dest/target/debug/$1"
+    sh "$here/../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$2" "$work/$1" >&2 || return 1
+    echo "$work/$1"
 }
 driver=${PATH_CONTROLS:-$(build path_controls "$here/path_controls")}
 case $driver in /*) ;; *) driver=$PWD/$driver ;; esac
@@ -46,7 +43,7 @@ enter=${PATH_ENTER:-$work/enter}
 if test -z "${PATH_ENTER:-}"; then
     "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$here/path_controls/enter.c" -o "$enter"
 fi
-small=${MAKOTO_RUP_CHECK:-$work/rup_check/target/debug/rup_check}
+small=${MAKOTO_RUP_CHECK:-$work/rup_check}
 stream=${MAKOTO_STREAM_RUP:-$work/rup}
 verify() {
     case $1 in

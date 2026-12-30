@@ -14,7 +14,7 @@ use std::byte_pool::ordered;
 use std::bytes::concat;
 use std::bytes::copy;
 use std::bytes::equal;
-use std::bytes::repeat;
+use std::byte_buffer::zeroed;
 use std::bytes::starts_with;
 use std::bytes::ends_with;
 use std::file_args::read_argument;
@@ -72,15 +72,14 @@ fn payload(key:&[u8], dir:&[u8], package:&[u8], signatures:&[u8], provider:bool)
     load(&dir,&key)
 }
 
-fn pack(name:Vec<u8>, data:&[u8], work:&mut [u8]) -> Option<Part> uses alloc {
+fn pack(data:&[u8], work:&mut [u8]) -> Option<Vec<u8>> uses alloc {
     let size = data.len();
     if size > MAX_INPUT { return None; }
-    let mut buffer = repeat(0,compress_bound(size))?;
+    let mut buffer = zeroed(compress_bound(size))?;
     let compressed = deflate(&data,&mut buffer,&mut work,CHAIN_DEFAULT);
     let n = match compressed { Ok(n) => n, Err(_) => { return None; }, };
     if n > buffer.len() { return None; }
-    let packed = copy(&buffer[0..n])?;
-    Some(Part { name:name, packed:packed, size:size, crc:crc32(&data), method:8 })
+    copy(&buffer[0..n])
 }
 
 fn run() -> Option<()> uses env,fs,alloc {
@@ -99,18 +98,23 @@ fn run() -> Option<()> uses env,fs,alloc {
     let ids = ordered(&keys)?;
     if ids.len() >= 65535 { return None; }
     let mut parts:Vec<Part> = vec_new();
-    let mut work = repeat(0,WORK_BYTES)?;
+    let mut names:Vec<Vec<u8>> = vec_new();
+    let mut payloads:Vec<Vec<u8>> = vec_new();
+    let mut work = zeroed(WORK_BYTES)?;
     for i in 0usize..ids.len() {
         if i >= ids.len() { return None; }
         let key = entry(&keys,ids[i])?;
         let data = payload(&key,&dir,&package,&signatures,provider)?;
-        let prepared = pack(key,&data,&mut work);
-        let member = prepared?;
+        let packed = pack(&data,&mut work)?;
         let room = vec_try_reserve(&mut parts,1);
-        if !room { return None; }
-        vec_push(&mut parts,member);
+        let key_room = vec_try_reserve(&mut names,1);
+        let data_room = vec_try_reserve(&mut payloads,1);
+        if !room || !key_room || !data_room { return None; }
+        vec_push(&mut parts,Part { size:data.len(), crc:crc32(&data), method:8 });
+        vec_push(&mut names,key);
+        vec_push(&mut payloads,packed);
     }
-    let bytes = archive(&parts,unix)?;
+    let bytes = archive(&parts,&names,&payloads,unix)?;
     match std::fs::write_new(&file,&bytes) { Ok(_) => Some(()), Err(_) => None, }
 }
 

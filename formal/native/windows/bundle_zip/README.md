@@ -27,12 +27,12 @@ and rechecks the headers with the separate ZIP reader. Compression can
 differ from zlib for the same member bytes. Attestation always covers the
 original archive. Verify an earlier export as received and keep it intact.
 
-Run from the repository root with a Kamotsu built from the same sources,
-jq, shasum and unzip.
+Prepare `MAKOTO_DRIVER` as in the [portable controls](../README.md#portable-self-hosted-controls).
+Run from the repository root with jq, shasum and unzip.
 
 ```sh
 sh formal/native/windows/bundle_zip/test.sh
-sh formal/native/windows/review_policy/test.sh
+sh formal/native/windows/bundle_reader/test.sh
 ```
 
 The [reference digests](reference.sha256) come from the previous writer

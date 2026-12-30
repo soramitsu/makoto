@@ -1,0 +1,82 @@
+use std::source_text::find_marker;
+use std::bytes::starts_with;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json_members::add;
+use std::json_members::object;
+
+fn external(line: &[u8]) -> bool {
+    starts_with(&line,b"static ") || starts_with(&line,b"void startup_") ||
+    starts_with(&line,b"void finish_") || starts_with(&line,b"void model_") ||
+    starts_with(&line,b"int model_") || starts_with(&line,b"int main(")
+}
+
+fn functions(code: &[u8]) -> Option<Vec<[usize;4]>> uses alloc {
+    let spans = std::c_tokens::definition_spans(&code,b"z")?;
+    if spans.len() != 14632 { return None; }
+    let mut next = 0usize;
+    let mut step = false;
+    let mut pos = 0usize;
+    while pos < code.len()
+        decreases code.len()-pos
+    {
+        let marker = find_marker(&code,b")\n{\n",pos);
+        if marker >= code.len() { break; }
+        if marker < pos { return None; }
+        pos = marker+1;
+        let mut a = marker;
+        while a > 0 && a <= code.len() && code[a-1] != 10
+            decreases a
+        { a -= 1; }
+        if a > marker { return None; }
+        if next < spans.len() && spans[next][2] == a {
+            let lo = spans[next][0];
+            let hi = spans[next][1];
+            if lo >= hi || hi > marker { return None; }
+            if equal(&code[lo..hi],b"zstep_model") { step = true; }
+            next += 1;
+        } else if !external(&code[a..marker]) { return None; }
+    }
+    if spans.len() != 14632 || next != spans.len() || !step { return None; }
+    Some(spans)
+}
+
+fn source(sail: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let key = std::template::render_one(b"function @0@ (",&name)?;
+    let span = std::source_lines::definition(&sail,&key,false)?;
+    if span.start >= span.end || span.end > sail.len() { return None; }
+    std::json_string::encode(&sail[span.start..span.end])
+}
+
+fn generated(model: &[u8], spans: &[[usize;4]], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let key = concat(b"z",&name)?;
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let row = spans[i];
+        let a = row[0];
+        let b = row[1];
+        if a >= b || b > model.len() { return None; }
+        if equal(&model[a..b],&key) {
+            if row[2] >= row[3] || row[3] > model.len() { return None; }
+            return std::json_string::encode(&model[row[2]..row[3]]);
+        }
+    }
+    None
+}
+
+pub fn pairs(sail: &[u8], model: &[u8]) -> Option<Vec<u8>> {
+    let digest = std::sha256::hex(&sail);
+    if !equal(&digest,b"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8") { return None; }
+    let spans = functions(&model)?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 1usize..6 {
+        let name = agenda::routine(i as u64)?;
+        let key = std::decimal::digits(i as u64)?;
+        let left = source(&sail,&name)?;
+        let right = generated(&model,&spans,&name)?;
+        let pair = std::template::render_two(b"[@0@,@1@]",&left,&right)?;
+        add(&mut fields,&key,&pair,false)?;
+    }
+    let rows = object(&fields)?;
+    std::template::render_two(b"[\"@0@\",@1@]",&digest,&rows)
+}

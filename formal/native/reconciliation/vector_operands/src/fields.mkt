@@ -1,7 +1,7 @@
 // Reconstruct the operands from the named fields of the first matching
 // Sail clause. Consume even constant selectors. Reject both missing fields
 // and unconsumed fields. No Capstone output enters this translation.
-use std::json_object::Index;
+use std::json_object::Cursor;
 use std::byte_writer::writer;
 use std::byte_writer::put;
 use std::byte_writer::number;
@@ -9,7 +9,7 @@ use std::byte_writer::integer128;
 use std::byte_writer::finish;
 use std::bytes::copy;
 
-fn read(doc: &[u8], t: &mut Index, key: &[u8], upper: u64) -> Option<u64>
+fn read(doc: &[u8], t: &mut Cursor, key: &[u8], upper: u64) -> Option<u64>
     ensures match result { Some(n) => n <= upper, None => true, }
 {
     let pos = std::json_object::take(&mut t,&key)?;
@@ -18,7 +18,7 @@ fn read(doc: &[u8], t: &mut Index, key: &[u8], upper: u64) -> Option<u64>
     Some(n)
 }
 
-fn fixed(doc: &[u8], t: &mut Index, key: &[u8], expected: u64) -> Option<()> {
+fn fixed(doc: &[u8], t: &mut Cursor, key: &[u8], expected: u64) -> Option<()> {
     let value = read(&doc,&mut t,&key,expected)?;
     if value != expected { return None; }
     Some(())
@@ -113,7 +113,7 @@ fn ins(name: &[u8], args: &[Vec<u8>], mode: u64, cc: u64) -> Option<Vec<u8>> use
     finish(out)
 }
 
-fn branch(doc: &[u8], t: &mut Index, tag: u64, pc: u64) -> Option<Vec<u8>> uses alloc {
+fn branch(doc: &[u8], t: &mut Cursor, tag: u64, pc: u64) -> Option<Vec<u8>> uses alloc {
     if tag == 94 {
         fixed(&doc,&mut t,b"Rm",0)?;
         fixed(&doc,&mut t,b"Rn",30)?;
@@ -164,7 +164,7 @@ fn branch(doc: &[u8], t: &mut Index, tag: u64, pc: u64) -> Option<Vec<u8>> uses 
     ins(&name,&args,0,0)
 }
 
-fn add_sub(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
+fn add_sub(doc: &[u8], t: &mut Cursor, tag: u64) -> Option<Vec<u8>> uses alloc {
     let flag = tag == 7 || tag == 9 || tag == 15 || tag == 17 || tag == 19 || tag == 21;
     let subtract = tag == 9 || tag == 16 || tag == 17 || tag == 20 || tag == 21;
     let mode = if flag { 1u64 } else { 0u64 };
@@ -180,31 +180,32 @@ fn add_sub(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
     if tag == 6 || tag == 7 || tag == 9 {
         let rm = read(&doc,&mut t,b"Rm",31)?;
         let name = if tag == 6 { copy(b"adc")? } else { choice(tag == 7,b"adcs",b"sbcs")? };
-        let args = [dst,left,general(rm,sf,false)?];
+        let args = [copy(&dst)?,copy(&left)?,general(rm,sf,false)?];
         return ins(&name,&args,mode,0);
     }
     if tag < 14 || tag > 21 { return None; }
-    let right = if constant {
+    let mut right: Vec<u8> = vec_new();
+    if constant {
         let imm12 = read(&doc,&mut t,b"imm12",4095)?;
         let sh = read(&doc,&mut t,b"sh",1)?;
-        immediate(imm12 as i128,12*sh)?
+        right = immediate(imm12 as i128,12*sh)?;
     } else {
         fixed(&doc,&mut t,b"imm6",0)?;
         fixed(&doc,&mut t,b"shift",0)?;
         let rm = read(&doc,&mut t,b"Rm",31)?;
-        general(rm,sf,false)?
-    };
+        right = general(rm,sf,false)?;
+    }
     if flag && rd == 31 {
         let name = choice(subtract,b"cmp",b"cmn")?;
-        let args = [left,right];
+        let args = [copy(&left)?,copy(&right)?];
         return ins(&name,&args,1,0);
     }
     let name = if flag { choice(subtract,b"subs",b"adds")? } else { choice(subtract,b"sub",b"add")? };
-    let args = [dst,left,right];
+    let args = [copy(&dst)?,copy(&left)?,copy(&right)?];
     ins(&name,&args,mode,0)
 }
 
-fn scalar(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
+fn scalar(doc: &[u8], t: &mut Cursor, tag: u64) -> Option<Vec<u8>> uses alloc {
     let sf = read(&doc,&mut t,b"sf",1)?;
     if tag == 698 {
         fixed(&doc,&mut t,b"hw",0)?;
@@ -218,16 +219,17 @@ fn scalar(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
     let left = general(rn,sf,false)?;
     if tag == 120 || tag == 122 {
         fixed(&doc,&mut t,b"op",1)?;
-        let right = if tag == 122 {
+        let mut right: Vec<u8> = vec_new();
+        if tag == 122 {
             let imm5 = read(&doc,&mut t,b"imm5",31)?;
-            immediate(imm5 as i128,0)?
+            right = immediate(imm5 as i128,0)?;
         } else {
             let rm = read(&doc,&mut t,b"Rm",31)?;
-            general(rm,sf,false)?
-        };
+            right = general(rm,sf,false)?;
+        }
         let nzcv = read(&doc,&mut t,b"nzcv",15)?;
         let cond = read(&doc,&mut t,b"cond",15)?;
-        let args = [left,right,immediate(nzcv as i128,0)?];
+        let args = [copy(&left)?,copy(&right)?,immediate(nzcv as i128,0)?];
         return ins(b"ccmp",&args,1,cond+1);
     }
     let rd = read(&doc,&mut t,b"Rd",31)?;
@@ -244,10 +246,10 @@ fn scalar(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
         let last = immediate(mask as i128,0)?;
         if tag == 41 {
             if rd != 31 { return None; }
-            let args = [left,last];
+            let args = [copy(&left)?,copy(&last)?];
             return ins(b"tst",&args,1,0);
         }
-        let args = [dst,left,last];
+        let args = [copy(&dst)?,copy(&left)?,copy(&last)?];
         return ins(b"and",&args,0,0);
     }
     if tag == 78 {
@@ -259,7 +261,7 @@ fn scalar(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
         if imms != 63 && imms+1 != immr { return None; }
         let name = choice(imms == 63,b"lsr",b"lsl")?;
         let amount = if imms == 63 { immr } else { 64-immr };
-        let args = [dst,left,immediate(amount as i128,0)?];
+        let args = [copy(&dst)?,copy(&left)?,immediate(amount as i128,0)?];
         return ins(&name,&args,0,0);
     }
     let rm = read(&doc,&mut t,b"Rm",31)?;
@@ -271,11 +273,11 @@ fn scalar(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
         fixed(&doc,&mut t,b"opc",1)?;
         if rn == 31 {
             let name = choice(tag == 54,b"mvn",b"mov")?;
-            let args = [dst,right];
+            let args = [copy(&dst)?,copy(&right)?];
             return ins(&name,&args,0,0);
         }
         if tag != 55 { return None; }
-        let args = [dst,left,right];
+        let args = [copy(&dst)?,copy(&left)?,copy(&right)?];
         return ins(b"orr",&args,0,0);
     }
     if tag == 187 || tag == 188 {
@@ -286,29 +288,29 @@ fn scalar(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
             let inverse = cond^1;
             if inverse > 15 { return None; }
             if rn == 31 {
-                let args = [dst];
+                let args = [copy(&dst)?];
                 return ins(b"cset",&args,0,inverse+1);
             }
-            let args = [dst,left];
+            let args = [copy(&dst)?,copy(&left)?];
             return ins(b"cinc",&args,0,inverse+1);
         }
         let name = choice(tag == 188,b"csinc",b"csel")?;
-        let args = [dst,left,right];
+        let args = [copy(&dst)?,copy(&left)?,copy(&right)?];
         return ins(&name,&args,0,cond+1);
     }
     if tag == 691 {
         fixed(&doc,&mut t,b"o0",1)?;
         let ra = read(&doc,&mut t,b"Ra",31)?;
-        let args = [dst,left,right,general(ra,sf,false)?];
+        let args = [copy(&dst)?,copy(&left)?,copy(&right)?,general(ra,sf,false)?];
         return ins(b"msub",&args,0,0);
     }
     if tag != 782 { return None; }
     fixed(&doc,&mut t,b"o1",0)?;
-    let args = [dst,left,right];
+    let args = [copy(&dst)?,copy(&left)?,copy(&right)?];
     ins(b"udiv",&args,0,0)
 }
 
-fn transfer(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
+fn transfer(doc: &[u8], t: &mut Cursor, tag: u64) -> Option<Vec<u8>> uses alloc {
     let rt = read(&doc,&mut t,b"Rt",31)?;
     let rn = read(&doc,&mut t,b"Rn",31)?;
     if tag == 485 {
@@ -338,11 +340,11 @@ fn transfer(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
         let scale = if integer || opc == 1 { 8i128 } else { 16i128 };
         let step = scale*(offset as i128);
         if tag == 603 {
-            let args = [first,next,memory(rn,32,0,0)?,immediate(step,0)?];
+            let args = [copy(&first)?,copy(&next)?,memory(rn,32,0,0)?,immediate(step,0)?];
             return ins(b"ldp",&args,6,0);
         }
         let name = choice(load,b"ldp",b"stp")?;
-        let args = [first,next,memory(rn,32,step,0)?];
+        let args = [copy(&first)?,copy(&next)?,memory(rn,32,step,0)?];
         return ins(&name,&args,if tag == 607 { 2 } else { 0 },0);
     }
     if tag == 655 || tag == 656 || tag == 665 {
@@ -356,7 +358,7 @@ fn transfer(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
         let first = if tag == 665 { register(b"d",rt)? }
             else { general(rt,if tag == 656 { 0 } else { 1 },false)? };
         let name = choice(tag == 656,b"ldrb",b"ldr")?;
-        let args = [first,memory(rn,rm,0,3*s)?];
+        let args = [copy(&first)?,memory(rn,rm,0,3*s)?];
         return ins(&name,&args,0,0);
     }
     if tag == 678 {
@@ -379,11 +381,11 @@ fn transfer(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
     let first = if simd { register(b"q",rt)? } else { general(rt,1,false)? };
     let distance = imm12 * if simd { 16u64 } else { 8u64 };
     let name = choice(load,b"ldr",b"str")?;
-    let args = [first,memory(rn,32,distance as i128,0)?];
+    let args = [copy(&first)?,memory(rn,32,distance as i128,0)?];
     ins(&name,&args,0,0)
 }
 
-fn simd(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
+fn simd(doc: &[u8], t: &mut Cursor, tag: u64) -> Option<Vec<u8>> uses alloc {
     let rd = read(&doc,&mut t,b"Rd",31)?;
     if tag == 83 {
         fixed(&doc,&mut t,b"cmode",14)?;
@@ -429,7 +431,7 @@ fn simd(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
         let left = vector(rn,bits,q,-1)?;
         if tag == 130 {
             fixed(&doc,&mut t,b"op",1)?;
-            let args = [dst,left,immediate(0,0)?];
+            let args = [copy(&dst)?,copy(&left)?,immediate(0,0)?];
             return ins(b"cmeq",&args,0,0);
         }
         if tag == 146 { fixed(&doc,&mut t,b"eq",0)?; }
@@ -438,14 +440,14 @@ fn simd(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
             11 => copy(b"add")?, 13 => copy(b"sub")?, 138 => copy(b"cmeq")?,
             140 => copy(b"cmtst")?, _ => copy(b"cmhi")?,
         };
-        let args = [dst,left,vector(rm,bits,q,-1)?];
+        let args = [copy(&dst)?,copy(&left)?,vector(rm,bits,q,-1)?];
         return ins(&name,&args,0,0);
     }
     if tag == 44 || tag == 45 || tag == 47 || tag == 88 || tag == 89 || tag == 205 || tag == 707 {
         let dst = vector(rd,8,q,-1)?;
         let left = vector(rn,8,q,-1)?;
         if tag == 707 {
-            let args = [dst,left];
+            let args = [copy(&dst)?,copy(&left)?];
             return ins(b"mvn",&args,0,0);
         }
         let rm = read(&doc,&mut t,b"Rm",31)?;
@@ -453,7 +455,7 @@ fn simd(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
         if tag == 205 {
             let imm4 = read(&doc,&mut t,b"imm4",15)?;
             if q == 0 && imm4 >= 8 { return None; }
-            let args = [dst,left,right,immediate(imm4 as i128,0)?];
+            let args = [copy(&dst)?,copy(&left)?,copy(&right)?,immediate(imm4 as i128,0)?];
             return ins(b"ext",&args,0,0);
         }
         if tag == 88 || tag == 89 {
@@ -463,14 +465,14 @@ fn simd(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
             fixed(&doc,&mut t,b"size",size)?;
         }
         if tag == 47 && rn == rm {
-            let args = [dst,left];
+            let args = [copy(&dst)?,copy(&left)?];
             return ins(b"mov",&args,0,0);
         }
         let name = match tag {
             44 => copy(b"and")?, 45 => copy(b"bic")?, 47 => copy(b"orr")?,
             88 => copy(b"bsl")?, _ => copy(b"eor")?,
         };
-        let args = [dst,left,right];
+        let args = [copy(&dst)?,copy(&left)?,copy(&right)?];
         return ins(&name,&args,0,0);
     }
     if tag == 201 {
@@ -519,22 +521,25 @@ fn simd(doc: &[u8], t: &mut Index, tag: u64) -> Option<Vec<u8>> uses alloc {
     ins(&name,&args,0,0)
 }
 
-pub fn reconstruct(doc: &[u8], pos: usize, tag: u64, pc: u64) -> Option<Vec<u8>> {
-    if tag == 0 || tag > 1036 { return None; }
-    let mut t = std::json_object::index(&doc,pos)?;
-    let mut record: Vec<u8> = vec_new();
+fn decode(doc: &[u8], t: &mut Cursor, tag: u64, pc: u64) -> Option<Vec<u8>> uses alloc {
     if tag == 67 || tag == 68 || tag == 69 || tag == 94 || tag == 117 || tag == 118 || tag == 1009 || tag == 1010 {
-        record = branch(&doc,&mut t,tag,pc)?;
+        return branch(&doc,&mut t,tag,pc);
     } else if tag == 6 || tag == 7 || tag == 9 || (tag >= 14 && tag <= 21) {
-        record = add_sub(&doc,&mut t,tag)?;
+        return add_sub(&doc,&mut t,tag);
     } else if tag == 40 || tag == 41 || tag == 54 || tag == 55 || tag == 78 || tag == 120 ||
               tag == 122 || tag == 187 || tag == 188 || tag == 691 || tag == 698 || tag == 782 {
-        record = scalar(&doc,&mut t,tag)?;
+        return scalar(&doc,&mut t,tag);
     } else if tag == 485 || (tag >= 603 && tag <= 678) {
-        record = transfer(&doc,&mut t,tag)?;
+        return transfer(&doc,&mut t,tag);
     } else {
-        record = simd(&doc,&mut t,tag)?;
+        return simd(&doc,&mut t,tag);
     }
+}
+
+pub fn reconstruct(doc: &[u8], pos: usize, tag: u64, pc: u64) -> Option<Vec<u8>> {
+    if tag == 0 || tag > 1036 { return None; }
+    let mut t = std::json_object::cursor(&doc,pos)?;
+    let record = decode(&doc,&mut t,tag,pc)?;
     if t.keys.len() != 0 { return None; }
     Some(record)
 }

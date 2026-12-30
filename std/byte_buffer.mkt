@@ -1,0 +1,50 @@
+// Build a reusable block one eighth as large. Checking the entire
+// initialized prefix at each iteration then costs linear time overall.
+// The smaller buffers together use less than a seventh of the result.
+fn fill(byte: u8, size: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(data) => data.len() == size && forall |i in 0..size| data[i] == byte,
+        None => true,
+    }
+    decreases size
+{
+    let mut bytes: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut bytes, size);
+    if !room { return None; }
+    if size <= 16384 && byte == 0 {
+        let zeros = [0u8;16384];
+        vec_extend_from_slice(&mut bytes,&zeros[0..size]);
+        return Some(bytes);
+    }
+    if size < 8 {
+        for i in 0usize..size {
+            if bytes.len() >= size { return None; }
+            vec_push(&mut bytes,byte);
+        }
+        return Some(bytes);
+    }
+    let block = fill(byte,size/8)?;
+    if block.len() != size/8 || block.len() == 0 { return None; }
+    let mut used = 0usize;
+    while used < size
+        invariant used <= size && bytes.len() == used
+        invariant capacity(bytes) >= size
+        invariant forall |j in 0..used| bytes[j] == byte
+        decreases size-used
+    {
+        let left = size-used;
+        let n = if left < block.len() { left } else { block.len() };
+        vec_extend_from_slice(&mut bytes,&block[0..n]);
+        used += n;
+    }
+    Some(bytes)
+}
+
+pub fn filled(byte: u8, size: usize) -> Option<Vec<u8>> {
+    fill(byte,size)
+}
+
+pub fn zeroed(size: usize) -> Option<Vec<u8>> {
+    fill(0,size)
+}

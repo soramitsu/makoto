@@ -3,7 +3,6 @@ use std::directory::names;
 use std::path::join;
 
 struct Walk {
-    paths: Vec<Vec<u8>>,
     left: usize,
     directories: bool,
 }
@@ -17,7 +16,7 @@ fn regular(path: &[u8]) -> bool uses fs {
     status == 64 && closed == 0
 }
 
-fn visit(walk: &mut Walk, root: &[u8], prefix: &[u8], depth: usize, banned: &[u8]) -> Option<()>
+fn visit(walk: &mut Walk, paths: &mut Vec<Vec<u8>>, root: &[u8], prefix: &[u8], depth: usize, banned: &[u8]) -> Option<()>
     uses fs, alloc
     decreases depth
 {
@@ -36,18 +35,18 @@ fn visit(walk: &mut Walk, root: &[u8], prefix: &[u8], depth: usize, banned: &[u8
         };
         let relative = concat(&prefix,&entries[i])?;
         if regular(&absolute) {
-            let space = vec_try_reserve(&mut walk.paths,1);
+            let space = vec_try_reserve(&mut paths,1);
             if !space { return None; }
-            vec_push(&mut walk.paths,relative);
+            vec_push(&mut paths,relative);
         } else {
             // Only a directory that can itself be listed is admissible.
             if depth == 0 { return None; }
             let sub = concat(&relative,b"/")?;
-            visit(&mut walk,&absolute,&sub,depth-1,&banned)?;
+            visit(&mut walk,&mut paths,&absolute,&sub,depth-1,&banned)?;
             if walk.directories {
-                let space = vec_try_reserve(&mut walk.paths,1);
+                let space = vec_try_reserve(&mut paths,1);
                 if !space { return None; }
-                vec_push(&mut walk.paths,sub);
+                vec_push(&mut paths,sub);
             }
         }
     }
@@ -74,12 +73,10 @@ fn list(root: &[u8], limit: usize, depth: usize, banned: &[u8], directories: boo
     }
 {
     if root.len() == 0 || depth > 128 { return None; }
-    let paths: Vec<Vec<u8>> = vec_new();
-    let mut walk = Walk { paths:paths, left:limit, directories:directories };
-    let done = visit(&mut walk,&root,b"",depth,&banned);
+    let mut paths: Vec<Vec<u8>> = vec_new();
+    let mut walk = Walk { left:limit, directories:directories };
+    let done = visit(&mut walk,&mut paths,&root,b"",depth,&banned);
     done?;
-    let empty: Vec<Vec<u8>> = vec_new();
-    let paths = mem_replace(&mut walk.paths,empty);
     if paths.len() > limit { return None; }
     Some(paths)
 }

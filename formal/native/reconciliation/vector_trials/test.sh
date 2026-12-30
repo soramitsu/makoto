@@ -6,9 +6,8 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
-    cp -R "$here/src" "$here/Kamotsu.toml" "$dir/"
-    "${KAMOTSU:-kamotsu}" --package "$dir" build >&2
-    bin=$dir/target/debug/vector_trials
+    bin=$dir/vector_trials
+    sh "$here/../../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin"
 else
     bin=$(CDPATH="" cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
@@ -166,7 +165,8 @@ if test -n "${UNICORN_SDK:-}"; then
     ./host --trials <trace >observed 5>report
     cmp replies observed
     mkfifo requests observations
-    "$bin" scalar selected pins collected 1 >requests <observations &
+    # Each request must reach Unicorn before the driver reads the reply.
+    stdbuf -o0 "$bin" scalar selected pins collected 1 >requests <observations &
     child=$!
     if ! ./host --stores <requests >observations 5>summary; then
         kill "$child" 2>/dev/null || true

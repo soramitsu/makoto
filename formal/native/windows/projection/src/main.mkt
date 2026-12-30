@@ -214,7 +214,8 @@ fn signature(err: &mut Writer, d: &[u8], p: usize, writes: bool) -> Option<Signa
         if i < params.len() {
             let param = params[i];
             fields(&mut err, &d, param, b"local mode")?;
-            check(&mut err, integer(&d, field(&d, param, b"local"))? == i, b"parameter order")?;
+            let local_index = integer(&d, field(&d, param, b"local"))?;
+            check(&mut err, local_index == i, b"parameter order")?;
             mode = parameter(&d, field(&d, param, b"mode"));
             if writes && op == 0 { check(&mut err, !mutable, b"parameter")?; }
             else { check(&mut err, !mutable, b"mutable parameter slot")?; }
@@ -260,7 +261,7 @@ fn signature(err: &mut Writer, d: &[u8], p: usize, writes: bool) -> Option<Signa
 
 struct Guard { index: usize, root: usize }
 struct Context {
-    out: Writer, err: Writer, bound: Vec<u8>, checked: Vec<Guard>
+    out: Writer, err: Writer, bound: Vec<u8>, checked: Vec<Guard>, active: usize
 }
 
 fn local(err: &mut Writer, f: &Signature, i: usize) -> Option<u64> uses alloc {
@@ -374,14 +375,16 @@ fn place(c: &mut Context, d: &[u8], p: usize, f: &Signature) -> Option<Place> us
     let proj = field(&d, p, b"proj");
     if is_value(&d, proj, b"[]") { return Some(Place { root: root, projected: false, idx: 0, ty: ty }); }
     let one = item(&d, proj, 0);
-    check(&mut c.err, array(&d, proj) && count(&d, proj)? == 1 && shape(&d, one, b"Index", true), b"projection")?;
+    check(&mut c.err, array(&d, proj), b"projection")?;
+    let length = count(&d, proj)?;
+    check(&mut c.err, length == 1 && shape(&d, one, b"Index", true), b"projection")?;
     let idx = index(&mut c.err, &d, field(&d, one, b"Index"), f.locals.len())?;
     let key = local(&mut c.err, &f, idx)?;
     if f.writes { check(&mut c.err, is_buffer(ty) && key == SIZE, b"indexed place")?; }
     else { check(&mut c.err, key == SIZE, b"local type")?; }
     if !f.writes {
         let mut found = false;
-        for i in 0usize..c.checked.len() {
+        for i in 0usize..c.active {
             if i < c.checked.len() && c.checked[i].index == idx && c.checked[i].root == root { found = true; }
         }
         check(&mut c.err, found, b"unmatched bounds check")?;
@@ -661,7 +664,7 @@ fn arguments(c: &mut Context, d: &[u8], f: &Signature, dest: &Signature, args: &
     Some(())
 }
 
-fn invoke(c: &mut Context, d: &[u8], v: usize, f: &Signature, fns: &[Signature]) -> Option<()> uses alloc {
+fn invoke(c: &mut Context, d: &[u8], v: usize, f: &Signature, fns: &[usize]) -> Option<()> uses alloc {
     fields(&mut c.err, &d, v, b"callee args dst ghost_args")?;
     let callee = field(&d, v, b"callee");
     check(&mut c.err, shape(&d, callee, b"Fn", true), b"callee")?;
@@ -670,9 +673,10 @@ fn invoke(c: &mut Context, d: &[u8], v: usize, f: &Signature, fns: &[Signature])
     else { check(&mut c.err, no_ghosts, b"callee")?; }
     let target = index(&mut c.err, &d, field(&d, callee, b"Fn"), fns.len())?;
     if target >= fns.len() { return None; }
-    check(&mut c.err, !fns[target].test, b"call")?;
-    if f.writes { check(&mut c.err, !fns[target].io || f.io, b"callee effects")?; }
-    else { check(&mut c.err, !fns[target].io || f.io, b"call effect")?; }
+    let dest = signature(&mut c.err, &d, fns[target], f.writes)?;
+    check(&mut c.err, !dest.test, b"call")?;
+    if f.writes { check(&mut c.err, !dest.io || f.io, b"callee effects")?; }
+    else { check(&mut c.err, !dest.io || f.io, b"call effect")?; }
     let args = array_offsets(&d, field(&d, v, b"args"))?;
     let dst = field(&d, v, b"dst");
     let present = !is_value(&d, dst, b"null");
@@ -682,9 +686,9 @@ fn invoke(c: &mut Context, d: &[u8], v: usize, f: &Signature, fns: &[Signature])
         slot = index(&mut c.err, &d, dst, f.locals.len())?;
         ty = binding(&mut c, &f, slot, true)?;
     }
-    if f.writes { check(&mut c.err, ty == fns[target].returns, b"call result")?; }
-    else { check(&mut c.err, ty == fns[target].returns && present, b"local type")?; }
-    let op = fns[target].intrinsic;
+    if f.writes { check(&mut c.err, ty == dest.returns, b"call result")?; }
+    else { check(&mut c.err, ty == dest.returns && present, b"local type")?; }
+    let op = dest.intrinsic;
     if op != 0 {
         if f.writes { return print_call(&mut c, &d, &f, op, &args); }
         check(&mut c.err, op == READ && args.len() == 0, b"intrinsic call")?;
@@ -696,7 +700,7 @@ fn invoke(c: &mut Context, d: &[u8], v: usize, f: &Signature, fns: &[Signature])
     if f.writes { option(&mut c.out, present, slot); } else { num(&mut c.out, slot); }
     put(&mut c.out, b" ");
     num(&mut c.out, target);
-    arguments(&mut c, &d, &f, &fns[target], &args)
+    arguments(&mut c, &d, &f, &dest, &args)
 }
 
 fn erased(c: &mut Context, d: &[u8], v: usize, f: &Signature) -> Option<()> uses alloc {
@@ -734,9 +738,16 @@ fn bounds(c: &mut Context, d: &[u8], v: usize, f: &Signature) -> Option<()> uses
     let root = buffer(&mut c, &d, field(&d, v, b"place"), &f)?;
     if !f.writes {
         check(&mut c.err, dst < f.locals.len() && f.locals[dst].temp, b"checked index declaration")?;
-        let room = vec_try_reserve(&mut c.checked, 1);
-        if !room { return None; }
-        vec_push(&mut c.checked, Guard { index: dst, root: root });
+        let used = c.active;
+        if used >= c.checked.len() {
+            let room = vec_try_reserve(&mut c.checked, 1);
+            if !room { return None; }
+            vec_push(&mut c.checked, Guard { index: dst, root: root });
+        } else {
+            c.checked[used] = Guard { index: dst, root: root };
+        }
+        if used >= c.checked.len() { return None; }
+        c.active = used+1;
     }
     put(&mut c.out, b".check ");
     num(&mut c.out, dst);
@@ -764,15 +775,23 @@ const STATEMENT: u8 = 3;
 const CONDITION: u8 = 4;
 
 struct Event { kind: u8, at: usize }
+struct Events { rows: Vec<Event>, depth: usize }
 
-fn schedule(stack: &mut Vec<Event>, kind: u8, at: usize) -> Option<()> uses alloc {
-    let room = vec_try_reserve(&mut stack, 1);
-    if !room { return None; }
-    vec_push(&mut stack, Event { kind: kind, at: at });
+fn schedule(stack: &mut Events, kind: u8, at: usize) -> Option<()> uses alloc {
+    let i = stack.depth;
+    if i >= stack.rows.len() {
+        let room = vec_try_reserve(&mut stack.rows, 1);
+        if !room { return None; }
+        vec_push(&mut stack.rows, Event { kind: kind, at: at });
+    } else {
+        stack.rows[i] = Event { kind: kind, at: at };
+    }
+    if i >= stack.rows.len() { return None; }
+    stack.depth = i+1;
     Some(())
 }
 
-fn switch_arms(c: &mut Context, d: &[u8], v: usize, f: &Signature, stack: &mut Vec<Event>) -> Option<()> uses alloc {
+fn switch_arms(c: &mut Context, d: &[u8], v: usize, f: &Signature, stack: &mut Events) -> Option<()> uses alloc {
     fields(&mut c.err, &d, v, b"scrutinee arms")?;
     let arms = field(&d, v, b"arms");
     if !array(&d, arms) || count(&d, arms)? != 2 { return None; }
@@ -798,8 +817,8 @@ fn switch_arms(c: &mut Context, d: &[u8], v: usize, f: &Signature, stack: &mut V
     schedule(&mut stack, BLOCK, field(&d, first, b"body"))
 }
 
-fn statement(c: &mut Context, d: &[u8], p: usize, f: &Signature, fns: &[Signature],
-             stack: &mut Vec<Event>) -> Option<()> uses alloc {
+fn statement(c: &mut Context, d: &[u8], p: usize, f: &Signature, fns: &[usize],
+             stack: &mut Events) -> Option<()> uses alloc {
     let bind = field(&d, p, b"Let");
     if bind < d.len() { return let_value(&mut c, &d, bind, &f); }
     let guard = field(&d, p, b"BoundsCheck");
@@ -847,37 +866,41 @@ fn statement(c: &mut Context, d: &[u8], p: usize, f: &Signature, fns: &[Signatur
 // Traverse the statement tree in source order using an explicit stack.
 // CLOSE restores the surrounding bounds facts. It deliberately leaves
 // single-site binding marks intact across both arms and continuations.
-fn body(c: &mut Context, d: &[u8], f: &Signature, fns: &[Signature]) -> Option<()> uses alloc {
-    c.bound = flags(f.locals.len())?;
-    c.checked = vec_new();
-    let mut stack: Vec<Event> = vec_new();
+fn body(c: &mut Context, d: &[u8], f: &Signature, fns: &[usize]) -> Option<()> uses alloc {
+    for i in 0usize..f.locals.len() {
+        if i < c.bound.len() { c.bound[i] = 0; }
+        else {
+            let room = vec_try_reserve(&mut c.bound,1);
+            if !room { return None; }
+            vec_push(&mut c.bound,0);
+        }
+    }
+    c.active = 0;
+    let mut stack = Events { rows: vec_new(), depth: 0 };
     schedule(&mut stack, BLOCK, f.body)?;
     let mut comma = false;
     for step in 0usize..d.len() {
-        if stack.len() == 0 { return Some(()); }
-        let last = stack.len()-1;
-        let task = vec_remove(&mut stack, last);
-        let p = task.at;
-        if task.kind == BLOCK {
+        if stack.depth == 0 { return Some(()); }
+        let last = stack.depth-1;
+        if last >= stack.rows.len() { return None; }
+        let event = stack.rows[last].kind;
+        let p = stack.rows[last].at;
+        stack.depth = last;
+        if event == BLOCK {
             put(&mut c.out, b" [");
             comma = false;
-            schedule(&mut stack, CLOSE, c.checked.len())?;
+            schedule(&mut stack, CLOSE, c.active)?;
             let statements = array_offsets(&d, p)?;
             for i in 0usize..statements.len() {
                 if i >= statements.len() { return None; }
                 schedule(&mut stack, STATEMENT, statements[statements.len()-1-i])?;
             }
-        } else if task.kind == CLOSE {
+        } else if event == CLOSE {
             put(&mut c.out, b"]");
             comma = true;
-            let depth = c.checked.len();
-            if p > depth { return None; }
-            for i in p..depth {
-                if c.checked.len() <= p { return None; }
-                let index = c.checked.len()-1;
-                let removed = vec_remove(&mut c.checked, index);
-            }
-        } else if task.kind == CONDITION {
+            if p > c.active { return None; }
+            c.active = p;
+        } else if event == CONDITION {
             put(&mut c.out, b" ");
             atom(&mut c, &d, p, &f, FLAG)?;
         } else {
@@ -910,28 +933,26 @@ fn translate(c: &mut Context, d: &[u8], writes: bool) -> Option<()> uses alloc {
     check(&mut c.err, is_value(&d, field(&d, start, b"intrinsic"), b"null") &&
         is_value(&d, field(&d, start, b"params"), b"[]") &&
         is_value(&d, field(&d, start, b"name"), b"{\"module\":\"main\",\"name\":\"main\"}"), b"entry")?;
-    let mut fns: Vec<Signature> = vec_new();
+    // Validate all declarations before visiting any body.
     for i in 0usize..entries.len() {
         if i >= entries.len() { return None; }
         let f = signature(&mut c.err, &d, entries[i], writes)?;
         if i == entry {
             check(&mut c.err, !f.test && (f.returns == BYTE || f.returns == UNIT), b"entry")?;
         }
-        let room = vec_try_reserve(&mut fns, 1);
-        if !room { return None; }
-        vec_push(&mut fns, f);
     }
     put(&mut c.out, b"⟨[");
-    for i in 0usize..fns.len() {
-        if i >= fns.len() { return None; }
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let f = signature(&mut c.err, &d, entries[i], writes)?;
         separator(&mut c.out, i);
-        if fns[i].test || fns[i].intrinsic != 0 {
+        if f.test || f.intrinsic != 0 {
             put(&mut c.out, b"none");
         } else {
             put(&mut c.out, b"some ⟨");
-            num(&mut c.out, fns[i].locals.len());
+            num(&mut c.out, f.locals.len());
             put(&mut c.out, b",");
-            body(&mut c, &d, &fns[i], &fns)?;
+            body(&mut c, &d, &f, &entries)?;
             put(&mut c.out, b"⟩");
         }
     }
@@ -1090,10 +1111,6 @@ fn programs(c: &mut Context, entries: &[u8], root: &[u8], names: &Vec<Vec<u8>>, 
             put(&mut c.out, b"Source : ");
             model(&mut c.out, writes);
             put(&mut c.out, b".Program := ");
-            // Neither the local bindings nor the checked-index table
-            // belong to the next program in the archive.
-            c.bound = vec_new();
-            c.checked = vec_new();
             project(&mut c, &raw, writes)?;
             put(&mut c.out, b"\n");
         }
@@ -1109,12 +1126,11 @@ fn control(d: &[u8], p: usize, writes: bool) -> Option<bool> uses alloc {
     let raw = string(&d, item(&d, p, 1))?;
     let expected = item(&d, p, 2);
     let reason = item(&d, p, 3);
-    let mut c = Context { out: writer(), err: writer(), bound: vec_new(), checked: vec_new() };
+    let mut c = Context { out: writer(), err: writer(), bound: vec_new(), checked: vec_new(), active: 0 };
     let projected = project(&mut c, &raw, writes);
     match projected {
         Some(_) => {
-            let bytes = mem_replace(&mut c.out, writer());
-            let term = finish(bytes)?;
+            let term = std::byte_writer::take(&mut c.out)?;
             let wanted = string(&d, expected)?;
             if !equal(&term, &wanted) { return None; }
             Some(true)
@@ -1122,8 +1138,7 @@ fn control(d: &[u8], p: usize, writes: bool) -> Option<bool> uses alloc {
         None => {
             if !is_value(&d, expected, b"null") { return None; }
             if !is_value(&d, reason, b"null") {
-                let bytes = mem_replace(&mut c.err, writer());
-                let message = finish(bytes)?;
+                let message = std::byte_writer::take(&mut c.err)?;
                 let wanted = string(&d, reason)?;
                 if equal(&wanted, b"exclusive|overlap") {
                     if find(&message, b"exclusive", 0) == message.len()
@@ -1233,20 +1248,20 @@ fn run(c: &mut Context) -> Option<()> uses env, fs, alloc {
 }
 
 fn main() -> u8 uses env, fs, io, alloc {
-    let mut c = Context { out: writer(), err: writer(), bound: vec_new(), checked: vec_new() };
+    let mut c = Context { out: writer(), err: writer(), bound: vec_new(), checked: vec_new(), active: 0 };
     let ok = run(&mut c);
     match ok {
         Some(_) => {
-            let bytes = mem_replace(&mut c.out, writer());
-            match finish(bytes) {
+            let taken = std::byte_writer::take(&mut c.out);
+            match taken {
                 Some(term) => { print_bytes(&term); 0 },
                 None => { eprint_bytes(b"cannot render Windows Core projection\n"); 1 },
             }
         },
         None => {
             eprint_bytes(b"unsupported Core ");
-            let error = mem_replace(&mut c.err, writer());
-            match finish(error) {
+            let taken = std::byte_writer::take(&mut c.err);
+            match taken {
                 Some(reason) => {
                     if reason.len() == 0 { eprint_bytes(b"input"); }
                     else { eprint_bytes(&reason); }

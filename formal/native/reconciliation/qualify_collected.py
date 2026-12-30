@@ -266,7 +266,7 @@ def qualify(evidence, tools, lean_bin, output, sail=None):
     controls = run(output, "controls", "linked_controls.sh", "--image", image,
                    "--proof", proof, "--lean-bin", lean_bin)
     steps = run(output, "steps", "isa_crosscheck.py", "--image", image, "--mutations")
-    paths = run(output, "paths", "isa_crosscheck_paths.py", "--image", image,
+    paths = run(output, "paths", "isa_crosscheck.py", "--paths", "--image", image,
                 "--cadical", lean_bin / "cadical", "--proof", output / "isa-paths")
     safety = run(output, "safety", "isa_crosscheck.py", "--safety", "--image", image, "--mutations")
     summary = checked_summary(primary, timings, steps, paths, safety, controls)

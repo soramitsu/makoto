@@ -1,0 +1,168 @@
+use std::bytes::equal;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::same_encoded;
+use std::json_array::add;
+use std::json_array::array;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::frequency::Entry;
+
+fn failed(msg: &[u8]) -> Option<Projection> uses alloc {
+    let reason = std::bytes::copy(&msg)?;
+    if reason.len() == 0 { return None; }
+    Some(Projection { sail: vec_new(), generated: vec_new(), reason: reason, template: vec_new() })
+}
+
+pub fn pair(d: &[u8], pos: usize) -> Option<Projection> {
+    if pos >= d.len() { return None; }
+    if d[pos] == 34 { let note = string(&d,pos)?; return failed(&note); }
+    let ordinary = item(&d,pos,0);
+    let paths = item(&d,ordinary,0);
+    if count(&d,pos)? != 2 || count(&d,ordinary)? != 3 || count(&d,paths)? != 2 { return None; }
+    let left = program::read(&d,item(&d,paths,0),false);
+    if !left.accepted { return failed(&left.data); }
+    let right = program::read(&d,item(&d,paths,1),true);
+    if !right.accepted { return failed(&right.data); }
+    let sail = std::bytes::copy(&left.data)?;
+    let generated = std::bytes::copy(&right.data)?;
+    let template = slots::observe(&d,item(&d,ordinary,2))?;
+    Some(Projection { sail:sail, generated:generated, reason:vec_new(), template:template })
+}
+
+pub fn features(d: &[u8], pos: usize, tag: u64, args: &[u8], baseline: &Projection)
+    -> Reading
+{
+    if pos >= d.len() || count(&d,pos) != Some(2) || baseline.reason.len() != 0 { return Reading { accepted:false, data:vec_new() }; }
+    let mut offset = 0u64;
+    if tag == 4 {
+        match unsigned(&args,item(&args,0,1)) {
+            Some(n) => { offset = n; },
+            None => { return Reading { accepted:false, data:vec_new() }; },
+        };
+    }
+    let queried = agenda::queried(tag,&args);
+    gcs::check(&d,item(&d,pos,1),tag == 5,queried,offset,&baseline.sail,&baseline.generated)
+}
+
+fn counted(hist: &[Entry]) -> Option<Vec<u8>> uses alloc {
+    let mut events: Vec<u8> = vec_new();
+    for i in 0usize..hist.len() {
+        if i >= hist.len() { return None; }
+        add_unsigned(&mut events,&hist[i].key,hist[i].count)?;
+    }
+    object(&events)
+}
+
+fn inspect(d: &[u8], normal: usize, totals: &mut Vec<Entry>) -> Option<usize> uses alloc {
+    let report = item(&d,normal,1);
+    let both = item(&d,normal,0);
+    let n = unsigned(&d,item(&d,report,0))?;
+    if count(&d,report)? != 2 || n == 0 || n > 2 { return None; }
+    for c in 0usize..2 {
+        let paths = item(&d,both,c);
+        if count(&d,paths)? != n as usize { return None; }
+        let mut hist: Vec<Entry> = vec_new();
+        for p in 0usize..(n as usize) {
+            let events = item(&d,item(&d,paths,p),1);
+            let event_count = count(&d,events)?;
+            for j in 0usize..event_count {
+                let name = string(&d,item(&d,item(&d,events,j),0))?;
+                let n_hist = std::frequency::record(&mut hist,&name)?;
+                if c == 0 { let n_totals = std::frequency::record(&mut totals,&name)?; }
+            }
+        }
+        let observed = counted(&hist)?;
+        let changed = std::json_diff::changed_keys(&d,item(&d,report,1),&observed,0)?;
+        if changed.len() != 0 { return None; }
+    }
+    Some(n as usize)
+}
+
+pub fn baseline(o: &[u8], rows: &[agenda::Request], d: &[u8], positions: &[usize]) -> Option<Vec<u8>> {
+    if rows.len() != 111 || positions.len() < rows.len() { return None; }
+    let mut totals: Vec<Entry> = vec_new();
+    let mut paths = 0usize;
+    let mut probes = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= positions.len() { return None; }
+        let tag = rows[i].tag;
+        let pos = positions[i];
+        let current = pair(&d,pos)?;
+        if current.reason.len() != 0 { return None; }
+        let normal = item(&d,pos,0);
+        let request = item(&d,normal,2);
+        if unsigned(&d,item(&d,request,0))? != tag ||
+           !same_encoded(&o,rows[i].args,&d,item(&d,request,1)) { return None; }
+        let n = inspect(&d,normal,&mut totals)?;
+        let report = item(&d,normal,1);
+        let edits = std::json_diff::changed_keys(&o,item(&o,rows[i].row,2),&d,item(&d,report,1))?;
+        if edits.len() != 0 || !same_encoded(&o,item(&o,rows[i].row,1),&d,item(&d,report,0)) ||
+           n > 2 || paths > 196 { return None; }
+        paths += n;
+        if tag >= 4 {
+            let args = encoded(&o,rows[i].args)?;
+            let query = features(&d,pos,tag,&args,&current);
+            if !query.accepted { return None; }
+            if equal(&query.data,b"1") {
+                if probes >= 20 { return None; }
+                probes += 1;
+            }
+        } else if !is_value(&d,item(&d,pos,1),b"[]") { return None; }
+    }
+    if paths != 196 || probes != 20 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    let hist = counted(&totals)?;
+    std::json_members::add(&mut fields,b"events",&hist,false)?;
+    add_unsigned(&mut fields,b"gcs_queries",probes as u64)?;
+    add_unsigned(&mut fields,b"paths",paths as u64)?;
+    add_unsigned(&mut fields,b"requests",rows.len() as u64)?;
+    add_unsigned(&mut fields,b"sites",116)?;
+    let counts = object(&fields)?;
+    if counts.len() == 0 { return None; }
+    Some(counts)
+}
+
+fn record(out: &mut Vec<u8>, value: &Reading) -> Option<()> uses alloc {
+    let mut row: Vec<u8> = vec_new();
+    if value.data.len() == 0 { return None; }
+    if value.accepted { add(&mut row,b"true",false)?; }
+    else { add(&mut row,b"false",false)?; }
+    add(&mut row,&value.data,true)?;
+    let text = array(&row)?;
+    add(&mut out,&text,false)?;
+    Some(())
+}
+
+// Return observations only. The independently compiled operand_checks
+// package determines whether each result is the required one.
+pub fn examples(expr: &[u8], jobs: &[u8], d: &[u8]) -> Option<Vec<u8>> {
+    let mut output: Vec<u8> = vec_new();
+    if count(&expr,0)? != 12 || count(&jobs,0)? != 8 || count(&d,0)? != 2 { return None; }
+    for i in 0usize..12 {
+        let row = item(&expr,0,i);
+        if count(&expr,row)? != 2 { return None; }
+        let c = std::json_value::boolean(&expr,item(&expr,row,0))?;
+        let value = program::read(&expr,item(&expr,row,1),c);
+        record(&mut output,&value)?;
+    }
+    let results = item(&d,0,1);
+    if count(&d,results)? != 8 { return None; }
+    for k in 0usize..2 {
+        let first = k*4;
+        let good = pair(&d,item(&d,results,first))?;
+        for j in 0usize..4 {
+            let row = item(&jobs,0,first+j);
+            let tag = unsigned(&jobs,item(&jobs,row,0))?;
+            let args = encoded(&jobs,item(&jobs,row,1))?;
+            let pos = item(&d,results,first+j);
+            let value = features(&d,pos,tag,&args,&good);
+            record(&mut output,&value)?;
+        }
+    }
+    array(&output)
+}

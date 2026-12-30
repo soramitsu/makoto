@@ -7,10 +7,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 build() {
-    mkdir "$work/$1"
-    cp -R "$here/../$1/src" "$here/../$1/Kamotsu.toml" "$work/$1/"
-    "${KAMOTSU:-kamotsu}" --package "$work/$1" build >&2
-    printf '%s\n' "$work/$1/target/debug/$1"
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+        "$here/../$1" "$work/$1" >&2 || return 1
+    printf '%s\n' "$work/$1"
 }
 if [ "$#" -eq 0 ]; then
     reader=$(build pe_reader)
