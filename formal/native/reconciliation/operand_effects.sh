@@ -486,14 +486,20 @@ fetch_route() {
     same_text "$tmp/expected" "$tmp/actual"
     text "$tmp/modes" /old >"$tmp/actual"
     proof_call "$tmp/wide" register_paths a64 "$here/register_paths/modes.json" "$tmp/actual"
-    proof_archive strings "$arm/src/fetch.sail" >"$tmp/fetch"
-    rows "$tmp/labels" one '["$!each","$m/3",["$",["$!text","z","$"]]]' m "$modes"
+    proof_json "$modes" /3 >"$tmp/names.json"
+    proof_archive lines "$tmp/names.json" >"$tmp/names"
+    rm -rf "$tmp/wrappers"
+    mkdir "$tmp/wrappers"
+    while read -r name; do
+        proof_call "$tmp/wrappers/$name" step_control source "$arm/src/fetch.sail" "$name"
+        set -- "$@" "$tmp/wrappers/$name"
+    done <"$tmp/names"
+    projection=$1
+    shift
+    proof_archive strings "$@" >"$tmp/fetch"
+    rows "$tmp/labels" one '["$!each","$n",["$",["$!text","z","$"]]]' n "$tmp/names.json"
     pieces "$tmp/fragments" "$tmp/labels"
-    holds 'expected one definition' '["$!every","$m/3",["$!equal",
-        ["$!count",["$!text","\n","$f/0"],["$!text","\nfunction ","$"," "]],1]]' m "$modes" f "$tmp/fetch"
-    rows "$tmp/request" one '["$!each","$m/3",["lower","sail","$",["$!text","function ","$"," ",
-        ["$!at",["$!split","\n}",["$!at",["$!split",["$!text","\nfunction ","$"," "],
-        ["$!text","\n","$f/0"]],"/1"]],"/0"],"\n}"]]]' m "$modes" f "$tmp/fetch"
+    rows "$tmp/request" one '["$!each","$n",["lower","sail","$","$f/{@}"]]' n "$tmp/names.json" f "$tmp/fetch"
     proof_call "$tmp/tree.sail" step_control batch "$tmp/request"
     rows "$tmp/request" one '["$!each","$m/3",["lower","live","$","$c/{}"]]' m "$modes" c "$tmp/fragments"
     proof_call "$tmp/tree.c" step_control batch "$tmp/request"
@@ -508,7 +514,7 @@ fetch_route() {
     done
     rows "$tmp/request" one '[["$!rest",["$!each","$m/3",["$","$s/{@}/1/0","$c/{@}/1/0"]],1],["$a","$b"]]' \
         m "$modes" s "$tmp/tree.sail" c "$tmp/tree.c" a "$tmp/links.sail" b "$tmp/links.c"
-    proof_call "$1" primitive_sites route "$tmp/request" "$arm/src/v8_base.sail" "$modes"
+    proof_call "$projection" primitive_sites route "$tmp/request" "$arm/src/v8_base.sail" "$modes"
 }
 
 # primitive_stage finds the scans and IT reads that the earlier families
