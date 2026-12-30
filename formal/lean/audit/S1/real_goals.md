@@ -5290,6 +5290,19 @@ shows that a table accepted by the existing release checks passes
 the same source replay whenever task discovery succeeds. Retain
 the separate archive and signature checks.
 
+[The listener horizon](HostMixedShutdownPassagePlan.lean)
+checks whether the cap is reached within a given number of
+polls. A failed accept consumes one reply. For a successful
+accept it checks both next positions, including the close
+consumed by a refusal. [After setup](HostMixedShutdownPassagePublished.lean),
+a passing horizon of `n` polls bounds the listener selections
+before shutdown by `5*n + 2`. This uses the checked source,
+successful publications, a slice of at least 14 and an uncancelled
+listener. [At a recurrent header](HostMixedShutdownPassageHeader.lean)
+the bound is `5*n + 1` and prior worker turns are accounted for.
+The resulting depth suffices to decide readiness. The bound
+alone cannot exclude an earlier deadlock or a failed check.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
