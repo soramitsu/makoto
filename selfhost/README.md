@@ -1617,7 +1617,7 @@ local before evaluating a call with a slice argument.
 
 [Linked models through 63](../docs/native-proof-tasks.md#archive-71-and-linked-model-63-on-2026-12-29)
 accounted for 98,166 source statements. The current verifier pin covers
-112,842 statements, including rules for byte offsets, nested writes,
+112,843 statements, including rules for byte offsets, nested writes,
 integer vectors and linked lemmas. The [standard library survey](../docs/native-proof-tasks.md#independent-library-and-release-replay-on-2026-12-30)
 matched 3,252 ordered statements across 23 of 118 imports. The other
 95 imports still need translation or proof support. The
@@ -1900,7 +1900,7 @@ The executable is published as `target/producer-check/makoto-reissue`
 only after those checks pass. The producer's choice of how to search
 for a witness never authorizes the resulting proof.
 
-The [producer inventory](source-pinned/producer.stream) covers 26,829
+The [producer inventory](source-pinned/producer.stream) covers 26,830
 statements. The [selector tests](selector-order-test.sh) exercise the
 choice between bounds, focused, grounded and relational evidence.
 The [repeat tests](repeat-budget-test.sh) check a change in proof shape

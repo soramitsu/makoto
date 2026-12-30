@@ -100,3 +100,55 @@ for tool do
     run 101
 done
 echo 'Nested vector loans passed the swap, twelve refusals and one trap per compiler.'
+
+# Shared views of rows with one owned byte buffer must retain the owner.
+# Exercise projection from a borrowed table and from a local table.
+cat > "$tmp/source" <<'MKT'
+struct Row { index: usize, bytes: Vec<u8> }
+struct Other { index: usize, bytes: Vec<u8> }
+struct Table { rows: Vec<Row> }
+fn same(label: &[u8], data: &[u8]) -> bool {
+    label.len() == 1 && data.len() == 1 && label[0] == data[0]
+}
+fn read(label: &[u8], rows: &[Row], pos: usize) -> bool {
+    if pos >= rows.len() { return false; }
+    if rows[pos].index != pos { return false; }
+    same(&label, &rows[pos].bytes)
+}
+fn inspect(table: &Table) -> bool {
+    read(b"A", &table.rows, 0)
+}
+fn index(table: &Table) -> usize {
+    if table.rows.len() == 1 { return 0; }
+    1
+}
+fn run() -> Option<bool> uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut data, 1) { return None; }
+    vec_push(&mut data, 65u8);
+    let mut rows: Vec<Row> = vec_new();
+    if !vec_try_reserve(&mut rows, 1) { return None; }
+    vec_push(&mut rows, Row { index:0, bytes:data });
+    let mut table = Table { rows:rows };
+    let hit = inspect(&table);
+    if !hit { return None; }
+    if index(&table) != 0 { return None; }
+    Some(read(b"A", &table.rows, 0))
+}
+fn main() uses alloc {
+    let ok = match run() { Some(x) => x, None => false, };
+    assert ok;
+}
+MKT
+for tool do
+    cp "$tmp/source" "$tmp/input"
+    run 0
+    reject 's/Some(read(b"A", \&table.rows, 0))/Some(read(b"A", \&table.rows, index(\&table)))/'
+    reject 's/rows: \&\[Row\]/rows: \&[Other]/'
+    reject 's/\&table.rows, 0/\&mut table.rows, 0/'
+    reject 's/rows: \&\[Row\]/rows: \&mut [Row]/'
+    reject 's/\&rows\[pos\].bytes/\&mut rows[pos].bytes/'
+    edit 's/Some(read(b"A"/Some(read(b"B"/'
+    run 101
+done
+echo 'Shared byte-row projections passed both reads, five refusals and one trap per compiler.'

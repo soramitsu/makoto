@@ -24,6 +24,9 @@ build() {
 # Nothing here is linked into a Makoto build or emulates a Makoto task.
 stress() {
     "$compiler" < "$tmp/locks" > "$tmp/locks.c"
+    # The final count and the stress run alone cannot distinguish memory orders.
+    grep -Fq 'atomic_fetch_sub_explicit(&g->count,1,memory_order_seq_cst)' "$tmp/locks.c" ||
+        fail "Shared decrement ordering"
     bump=$(sed -n 's/^m_u64 \(f_[0-9][0-9]*_bump\)(.*);$/\1/p' "$tmp/locks.c")
     name=$(sed -n 's/^typedef struct {m_gate gate; m_record_[0-9][0-9]* value;} \(m_cell_[0-9][0-9]*\);$/\1/p' "$tmp/locks.c")
     [ -n "$bump" ] && [ -n "$name" ] || fail "missing entry"
