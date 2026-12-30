@@ -42936,6 +42936,17 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   [the lifetime theorem](../formal/lean/audit/S1/HostTypedLifetime.lean)
   also recovers the two listener drops at a successful zero exit.
   Native reclamation and cleanup on faults remain open.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedHeightProbe.lean" /tmp/windows-pair/inputs`.
+  [The two limits](../formal/lean/audit/S1/HostTypedHeightBoth.lean)
+  agreed across cursors for 1,500 budget pairs. There were 288 depth
+  limits, 528 step limits and 684 runs meeting both bounds. The
+  [oracle result](../formal/lean/audit/S1/HostTypedHeightOracle.lean)
+  lets both limits vary. It does not establish native scheduling.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostTypedSpecProbe.lean" /tmp/windows-pair/inputs`.
+  [The contract result](../formal/lean/audit/S1/HostTypedSpecReturn.lean)
+  covered 74 executable bodies, 13 input clauses and 72 output clauses.
+  There were 80 ordinary expressions and five field refinements.
+  Bounds for each reached sequence index require a separate proof.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -42975,8 +42986,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 32,508 declarations and 6,352 named conclusions
-in 2,252 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 32,800 declarations and 6,412 named conclusions
+in 2,268 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

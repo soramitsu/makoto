@@ -6431,6 +6431,26 @@ An unreferenced cell can be erased once. The scheduler exposes only
 the exit value. These statements concern the projected heap and
 do not observe native deallocation or cleanup on a fault.
 
+[The joint budget proof](HostTypedHeightBoth.lean) determines the
+least depth and the least step allowance for each finite answer
+stream. The [event check](HostTypedHeightStep.lean) counts an extra
+frame only for a push. It covers calls, lock callbacks, waits and
+scheduling across stacks. With either limit too low the result is
+a depth or step fault. With both met the entire state agrees with
+the reference run. The [stream theorem](HostTypedHeightOracle.lean)
+removes the need to fix a depth in advance. Either every invocation
+exhausts a resource, or one terminal state has a least budget pair.
+A terminal state may itself be a different fault.
+
+[The contract result](HostTypedSpecReturn.lean) starts with the
+decoded program, the accepted checks, valid goals and admissible
+arguments meeting the preconditions. A successful call then yields
+the typed input and output clauses, together with the slice lengths.
+[The expression proof](HostTypedSpecVerified.lean) checks regular
+clauses, and the five recognized refinements still read the actual
+fields. Sequence lookup has the documented default in the model.
+A type proof alone does not show that every index is in range.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
