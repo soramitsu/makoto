@@ -2,6 +2,7 @@
 # Compare with documents in the form of Python's json.dumps(sort_keys=True,
 # separators=(",",":")) followed by LF.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 finished=

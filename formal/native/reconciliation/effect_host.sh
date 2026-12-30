@@ -40,7 +40,7 @@ spread() {
 effect_sources() {
     proof_pinned formals "$2/compiler/execution-formals" "$(stage_pin formals/report)"
     proof_pinned join "$3/join" "$(stage_pin join/report)"
-    [ "$(proof_value "$parent/join/report.json" /signatures)" = "$(stage_pin formals/report)" ] ||
+    same "$(proof_value "$parent/join/report.json" /signatures)" "$(stage_pin formals/report)" ||
         proof_die 'unrelated sites'
     proof_call "$4/covered" effect_tables coverage "$effect_plan" "$parent/join/labels.json" \
         "$parent/formals/signatures.json"
@@ -174,10 +174,10 @@ refuses() {
 # split_reply HEADER BODY FIRST SECOND: the first number of HEADER is the
 # length of the first part of BODY. Neither part may be empty.
 split_reply() {
-    split_at=$(proof_json "$1" /0)
-    split_size=$(wc -c <"$2")
+    split_at=$(proof_json "$1" /0) || return 1
+    split_size=$(wc -c <"$2") || return 1
     [ "$split_at" -gt 0 ] && [ "$split_at" -lt "$split_size" ] || return 1
-    head -c "$split_at" "$2" >"$3"
+    head -c "$split_at" "$2" >"$3" || return 1
     tail -c "+$((split_at+1))" "$2" >"$4"
 }
 
@@ -197,7 +197,7 @@ boot_library() {
 }
 boot_link() {
     boot=$(mktemp -d "$work/tmp/boot.XXXXXX")
-    [ "$(proof_archive digest "$2")" = "$(proof_value "$effect_plan" /object)" ] || proof_die 'wrong Arm object'
+    same "$(proof_archive digest "$2")" "$(proof_value "$effect_plan" /object)" || proof_die 'wrong Arm object'
     boot_object=$(CDPATH='' cd -- "$(dirname "$2")" && pwd -P)/$(basename "$2")
     boot_library "$1" "$boot/lib"
     boot_gmp=$(CDPATH='' cd -- "$3" && pwd -P)

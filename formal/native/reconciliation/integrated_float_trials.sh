@@ -5,6 +5,8 @@
 # This script passes their documents on, runs Clang, the linked observers
 # and Lean and compares the archive.
 set -eu
+# Bash ignores a failure inside $( ) unless it follows POSIX.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: integrated_float_trials.sh --packet DIR --arm DIR [BUILDS] OUTPUT'
@@ -108,7 +110,7 @@ paired_links() {
         [ "$kind" = policy ] || folder=$stage/combined
         mkdir "$stage/link.$kind"
         program=$(joint_link "$kind" "$opt_gmp" "$data/driver.c" "$folder" "$stage/link.$kind") || exit 1
-        [ "$(sha "$program")" = "$(proof_value "$plan" "/links/$link_number")" ] || proof_die 'wrong float link'
+        same "$(sha "$program")" "$(proof_value "$plan" "/links/$link_number")" || proof_die 'wrong float link'
         link_number=$((link_number+1))
     done
     programs="$stage/link.combined/trial $stage/link.policy/trial"
@@ -310,7 +312,7 @@ hardware() {
         cat "$stage/reason" >&2
         exit 1
     fi
-    [ "$(sha "$stage/host/native")" = "$(pin_text "$vectors" host)" ] || proof_die 'wrong hardware observer'
+    same "$(sha "$stage/host/native")" "$(pin_text "$vectors" host)" || proof_die 'wrong hardware observer'
     [ "$(sha "$data/hardware.bin")" = "$pin" ] || proof_die 'unexpected hardware result'
 }
 
@@ -593,7 +595,7 @@ decoders() {
     float_models
     for name in probe.h main.h main.c; do cp "$here/conversion_decoder/$name" "$data/$name"; done
     conversion "$stage/observer.c" instrument "$policy" "$data/probe.h" "$data/main.h"
-    [ "$(sha "$stage/observer.c")" = "$(pin_text "$decoder" probe)" ] || proof_die 'wrong observer model'
+    same "$(sha "$stage/observer.c")" "$(pin_text "$decoder" probe)" || proof_die 'wrong observer model'
     conversion_masks
     conversion_bindings
     conversion "$data/inputs.bin" requests "$stage/masks"

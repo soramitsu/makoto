@@ -1,6 +1,8 @@
 #!/bin/sh
 # Materialize, compile and verify the combined Armv9.4-A and Sail 0.19 repairs.
 set -eu
+# Bash ignores a failure inside $( ) unless it follows POSIX.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: integrated_build.sh [--run-policy] --packet DIR --arm DIR [--build DIR]'
@@ -52,7 +54,7 @@ build() {
         [ "$build" = policy ] || take "$opt_archive/help.txt" "$work/help.txt" 65536
     fi
     if [ -n "$opt_out" ] || [ "$build" = combined ]; then
-        [ "$(sha "$work/help.txt")" = "$(joint_pin policy interface)" ] || proof_die 'wrong emulator interface'
+        same "$(sha "$work/help.txt")" "$(joint_pin policy interface)" || proof_die 'wrong emulator interface'
     fi
     [ "$build" = policy ] || combined_manifest
     if [ -n "$opt_archive" ] && [ "$(ls -A "$opt_archive")" != "$(ls -A "$data")" ]; then

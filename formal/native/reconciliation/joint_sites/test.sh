@@ -5,6 +5,7 @@
 # edit of that file and the reason the Python host gave.
 # usage: test.sh [BINARY]
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/joint_sites.XXXXXX")
 finished=

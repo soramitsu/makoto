@@ -1,6 +1,7 @@
 #!/bin/sh
 # The expected files were written by integrated_build.py on fixtures/model.c.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 finished=

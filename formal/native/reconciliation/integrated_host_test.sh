@@ -3,10 +3,12 @@
 # mode requires, their order and the messages come from the Python hosts.
 # A small reader takes the place of the Makoto readers, so no archive or
 # build is needed. It reports the first request that follows the options.
-# usage: integrated_host_test.sh
+# usage: [TEST_SHELL=bash] integrated_host_test.sh
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/integrated_host.XXXXXX")
+shell=${TEST_SHELL:-sh}
 finished=
 trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
@@ -36,7 +38,7 @@ drive() {
     driver=$3
     shift 3
     code=0
-    PROOF_READERS=$tmp/readers sh "$here/$driver.sh" "$@" >"$tmp/out" 2>"$tmp/err" </dev/null || code=$?
+    PROOF_READERS=$tmp/readers "$shell" "$here/$driver.sh" "$@" >"$tmp/out" 2>"$tmp/err" </dev/null || code=$?
     if [ "$code" != "$status" ] || [ "$(tail -n 1 "$tmp/err")" != "$message" ]; then
         echo "$driver $*" >&2
         echo "Expected exit $status with: $message" >&2
@@ -121,8 +123,16 @@ base="--packet $tmp/parent --arm $tmp/parent --archive $tmp/parent"
 # is the status of the command, also if it leaves some input unread.
 mkdir "$tmp/trial"
 awk 'BEGIN{for(i=0;i<20000;i++) print i}' >"$tmp/numbers"
+mkdir "$tmp/archive"
+cat >"$tmp/archive/proof_archive" <<'READER'
+#!/bin/sh
+# read FILE LIMIT [SHA256]
+[ "$1" = read ] && { [ $# -lt 4 ] || [ -n "$4" ]; } && cat "$2"
+READER
+chmod +x "$tmp/archive/proof_archive"
 cat >"$tmp/feed.sh" <<'TRIAL'
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$1
 cd "$2"
 . "$here/integrated_host.sh"
@@ -132,12 +142,23 @@ cmp numbers copied
 code=0
 feed numbers trial 5 sh -c 'exit "$1"' sh 26 || code=$?
 [ "$code" = 26 ]
+refused() { if "$@" 2>/dev/null; then echo "accepted $*" >&2; exit 1; fi; }
+refused feed missing trial 5 cat
+# An empty digest is a lookup that failed. It must not skip the check.
+echo text >source
+take source copy 100
+cmp source copy
+lost() { (take source other 100 "$(false)"); }
+refused lost
+refused same '' ''
+refused same a b
+same a a
 finished=yes
 TRIAL
-sh "$tmp/feed.sh" "$here" "$tmp" || {
-    echo 'integrated_host_test.sh: a trial program got the wrong input or status' >&2
+PROOF_READERS=$tmp/archive "$shell" "$tmp/feed.sh" "$here" "$tmp" || {
+    echo 'integrated_host_test.sh: a lost failure or a wrong trial input or status' >&2
     exit 1
 }
 
 finished=yes
-echo "Checked $runs commands in $modes modes."
+echo "Checked $runs commands in $modes modes with $shell."

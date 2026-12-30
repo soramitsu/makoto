@@ -4,6 +4,8 @@
 # passes their documents on, runs the fixed object and Lean, and compares
 # the archive.
 set -eu
+# Bash ignores a failure inside $( ) unless it follows POSIX.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: effect_vector.sh --packet DIR --arm DIR --root DIR --operands DIR --inner DIR OUTPUT'

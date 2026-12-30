@@ -24,6 +24,9 @@ parent=$work/parent
 
 sha() { proof_archive digest "$1"; }
 
+# same TEXT TEXT: equal, and not both lost by a failed lookup.
+same() { [ -n "$1" ] && [ "$1" = "$2" ]; }
+
 # json OUTPUT TEMPLATE FILE...
 json() {
     packet_output=$1
@@ -33,7 +36,8 @@ json() {
 
 # take SOURCE COPY LIMIT [SHA256]: read a regular file once and check it.
 take() {
-    if [ -n "${4:-}" ]; then proof_archive read "$1" "$3" "$4" >"$2" || exit 1
+    # An empty digest is a failed lookup, not a request to skip the check.
+    if [ $# -gt 3 ]; then proof_archive read "$1" "$3" "$4" >"$2" || exit 1
     else proof_archive read "$1" "$3" >"$2" || exit 1
     fi
 }
@@ -65,8 +69,8 @@ joint_runtime() {
 # Compare every library file with the runtime table from joint_runtime.
 joint_library() {
     while read -r expect part; do
-        [ "$(sha "$1/$part")" = "$expect" ] || return 1
-    done <"$2/runtime"
+        same "$(sha "$1/$part")" "$expect" || return 1
+    done <"$2/runtime" || return 1
 }
 
 # arm_sources PACKET DIR: copy the pinned Sail files to DIR/arm in packet
@@ -124,7 +128,7 @@ joint_stage() {
     proof_split "$joint_dir/edited" "$joint_dir/patch.json" "$joint_dir/armv9.c"
     rm "$joint_dir/edited"
     proof_call "$joint_dir/constraints.patch" json_packets text "$joint_dir/patch.json"
-    [ "$(sha "$joint_dir/armv9.c")" = "$(joint_pin policy model)" ] || proof_die 'changed policy source'
+    same "$(sha "$joint_dir/armv9.c")" "$(joint_pin policy model)" || proof_die 'changed policy source'
 }
 
 # joint_verify KIND BUILD DIR: require the source in DIR and the pinned
@@ -150,7 +154,7 @@ joint_verify() {
 }
 
 joint_compile() {
-    [ "$(sha "$2/armv9.c")" = "$(joint_pin "$1" model)" ] || proof_die 'wrong build source'
+    same "$(sha "$2/armv9.c")" "$(joint_pin "$1" model)" || proof_die 'wrong build source'
     joint_include=$(CDPATH='' cd -- "$3" && pwd -P)/include
     mkdir -- "$4" "$4/lib"
     cp "$2/armv9.c" "$4/armv9.c"
@@ -171,7 +175,7 @@ joint_compile() {
 # joint_link KIND GMP DRIVER DIR FOLDER [FLAG...]: DIR holds the checked
 # lib/, runtime and armv9.o. FOLDER is a new directory for this link.
 joint_link() {
-    if [ "$(sha "$4/armv9.o")" != "$(joint_pin "$1" object)" ] || ! joint_library "$4/lib" "$4"; then
+    if ! same "$(sha "$4/armv9.o")" "$(joint_pin "$1" object)" || ! joint_library "$4/lib" "$4"; then
         proof_die 'mixed or stale joint link'
     fi
     cp "$4"/lib/* "$4/armv9.o" "$5/"
@@ -246,6 +250,7 @@ absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 # folder with the input on a pipe. A trial may fork. If its standard input
 # were a file, a child that exits would move the read position of its parent.
 feed() {
+    [ -r "$1" ] || return 1
     # shellcheck disable=SC2002
     cat "$1" | (cd "$2" && ulimit -t "$3" && shift 3 && exec "$@")
 }

@@ -3,6 +3,8 @@
 # decoders. The readers named below check each table. This script passes
 # their documents on, runs Lean and compares the archive.
 set -eu
+# Bash ignores a failure inside $( ) unless it follows POSIX.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: effect_graph.sh --packet DIR --arm DIR --inner DIR OUTPUT'

@@ -5,6 +5,8 @@
 # passes their documents on, runs the linked programs and Lean and compares
 # the archive.
 set -eu
+# Bash ignores a failure inside $( ) unless it follows POSIX.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: integrated_proof.sh --packet DIR --arm DIR --effects DIR [--jobs N] OUTPUT'
@@ -392,7 +394,7 @@ scalar_edits() {
         if (scalar_compare "$stage/trial" "$stage/table" "$compiled" "$mode") 2>"$stage/refusal"; then
             proof_die "accepted changed $name"
         fi
-        [ "$(cat "$stage/refusal")" = "$(proof_value "$stage/edit" /3)" ] || proof_die "wrong scalar refusal $name"
+        same "$(cat "$stage/refusal")" "$(proof_value "$stage/edit" /3)" || proof_die "wrong scalar refusal $name"
         rm -f "$stage"/trial.*
         edits=$((edits+1))
     done <"$stage/edit.rows"
@@ -497,7 +499,7 @@ scalar_mismatches() {
         proof_call "$stage/reply" scalar_selection mismatch "$scalar" "$stage/names" "$stage/expected" "$i"
         proof_split "$stage/reply" "$stage/detail" "$stage/changed"
         scalar_sample "$stage/difference" difference "$stage/expected" "$stage/changed"
-        [ "$(cat "$stage/difference")" = "$(cat "$stage/detail")" ] || proof_die 'wrong scalar mismatch location'
+        same "$(cat "$stage/difference")" "$(cat "$stage/detail")" || proof_die 'wrong scalar mismatch location'
         i=$((i+1))
         edits=$((edits+1))
     done
@@ -532,7 +534,8 @@ receipt() {
 # MOPS opcode to its handler. Leave labels, words, effects, resume and
 # choices in $stage and the setup rows of the four handlers.
 memory_tables() {
-    proof_pinned mops "$opt_effects/mops" "$(proof_value "$choices" /report)"
+    # The joint proof has loaded this parent before.
+    [ -d "$parent/mops" ] || proof_pinned mops "$opt_effects/mops" "$(proof_value "$choices" /report)"
     sail=$(source_file src/instrs64.sail)
     decoder_clauses "$stage"
     decoder_unit "$stage/group" A64_LoadStore "$spans" "$model"
@@ -747,7 +750,7 @@ generated() {
     jq -c '[to_entries[]|["z__Decode"+.key,.value[1],.value[0][3]]]' "$2/native" >"$2/request"
     proof_call "$2/spans" helper_bindings regions "$2/request" "$1"
     jq -c '[.[][2]]' "$2/native" >"$2/bounds"
-    [ "$(proof_archive compact "$2/spans")" = "$(proof_archive compact "$2/bounds")" ] ||
+    same "$(proof_archive compact "$2/spans")" "$(proof_archive compact "$2/bounds")" ||
         proof_die 'different scratch region'
     jq -c 'def named(f): with_entries(select(f)|.value|=.[0]); [
         (named(.value[0][1]!=null)|map_values(.[0])),(named(.value[0][1]!=null)|map_values(.[1])),
@@ -807,7 +810,7 @@ choices_run() {
 choice_modules() {
     proof_call "$stage/reply" overlap_choices edit "$stage/rules.json" "$stage/armv9.c"
     proof_split "$stage/reply" "$stage/edit" "$stage/variant.c"
-    [ "$(sha "$stage/variant.c")" = "$(proof_value "$memory" /variant)" ] || proof_die 'policy edit drift'
+    same "$(sha "$stage/variant.c")" "$(proof_value "$memory" /variant)" || proof_die 'policy edit drift'
     proof_pinned constraints "$opt_choices/constraints" "$(joint_pin policy constraints)"
     proof_pinned lookup "$opt_choices/lookup" "$(stage_pin policy/report)"
     decoder_clauses "$stage"
@@ -954,7 +957,7 @@ candidates() {
     proof_pinned a32 "$opt_effects/a32" "$(proof_value "$bindings" /report)"
     if ! cmp -s "$parent/mops/choices.patch" "$stage/choices.patch" ||
         ! cmp -s "$parent/a32/arith-shiftr.patch" "$stage/arith-shiftr.patch" ||
-        [ "$(proof_value "$parent/a32/report.json" /model)" != "$(stage_pin formals/model)" ]; then
+        ! same "$(proof_value "$parent/a32/report.json" /model)" "$(stage_pin formals/model)"; then
         proof_die 'wrong repairs'
     fi
     proof_call "$stage/valid" a32_runtime validate "$stage/lib/sail.c"
