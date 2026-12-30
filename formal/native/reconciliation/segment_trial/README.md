@@ -3,8 +3,9 @@
 The Sail replay splits the retail call into 33 segments: 17 pieces of the
 caller and the 16 batches between them. This package proposes the state at
 each boundary from one Unicorn run and prepares the replay of every
-segment. It makes the same observations as `vector_segments.py`, which the
-remaining Python drivers still import.
+segment. [vector_segmented.sh](../vector_segmented.sh) runs the replay. The
+package makes the same observations as `vector_segments.py`, which other
+Python drivers still import.
 
 The states are untrusted. A segment counts only after the Sail model
 reaches the same registers and bytes, which `segment_replay` compares.
@@ -32,8 +33,14 @@ finished builds in `SEGMENT_TRIAL`, `VECTOR_CHECKS`, `VECTOR_TRIALS` and
 * `schedule` checks the predicted trace, and `step` selects one segment.
 * `bank`, `spans`, `lengths`, `objects` and `parts` are the inputs of
   `segment_replay request` and `memory_footprint response`.
+* `boot` is the layout of the memory image for the uninterrupted run, and
+  `slice` copies a part of a file.
 * `actual`, `post`, `accesses`, `record` and `document` turn an accepted
   reply into the record that `segment_replay join` connects.
+
+[The controls](controls.sh) belong to `vector_segmented.sh --controls`.
+Their inputs come from `opening`, `publication` and `probe`, which writes
+six small programs for the host.
 
 [The host](observe.c) is an adapter for the C API of Unicorn. It records
 states and byte masks and stops at an access outside the list. It decides

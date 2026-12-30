@@ -78,10 +78,11 @@ VECTOR_TRIALS=${VECTOR_TRIALS:-$(tool vector_trials)}
 TIMED_CLOSURE=${TIMED_CLOSURE:-$(compiled timed_closure)}
 VECTOR_CHECKS=${VECTOR_CHECKS:-$(compiled vector_checks)}
 RETAIL_LINK=${RETAIL_LINK:-$(compiled retail_link)}
-export PATH_CONTROLS MACHO_IMAGE VECTOR_TRIALS TIMED_CLOSURE VECTOR_CHECKS RETAIL_LINK
 source=${SAIL_SNAPSHOT:-$(tool sail_snapshot)}
 steps=${INSTRUCTION_TRIALS:-$(compiled instruction_trials)}
 effects=${SAIL_TRIALS:-$(tool sail_trials)}
+export PATH_CONTROLS MACHO_IMAGE VECTOR_TRIALS TIMED_CLOSURE VECTOR_CHECKS RETAIL_LINK
+export SAIL_SNAPSHOT="$source" SAIL_TRIALS="$effects"
 host=${SAIL_HOST:-$(tool sail_host)}
 results=${SAIL_RESULTS:-$(compiled sail_results)}
 
@@ -168,23 +169,9 @@ if [ "$controls" = 1 ]; then
     exit 0
 fi
 
-# The pinned model, its runtime and the adapter are compiled in a new folder.
-work=$dir/model
-mkdir "$work"
-"$source" snapshot "$snapshot" "$dir" || fail 'wrong Arm emulator snapshot'
-gzip -dc "$dir/armv9.c.gz" >"$dir/generated"
-"$source" model "$dir/generated" "$work" || fail 'wrong Arm model'
-rm "$dir/generated" "$dir/armv9.c.gz"
-"$source" runtime "$runtime" "$work"
-cp "$here/vector_sail.c" "$work/"
-gmp=$(CDPATH='' cd -- "$gmp" && pwd)
-(
-    cd "$work"
-    clang -I "$gmp/include" -DHAVE_SETCONFIG -O0 -w -Dmain=armv9main -c armv9.c
-    clang -I "$gmp/include" -DHAVE_SETCONFIG -O2 -o sail-steps vector_sail.c armv9.o \
-        elf.c rts.c sail.c sail_failure.c -L "$gmp/lib" -lgmp -lz
-)
-machine=$work/sail-steps
+[ "$(printf '\1\0' | od -An -tu2 | tr -d ' ')" = 1 ] || fail 'little endian machine required'
+sh "$here/sail_model.sh" "$snapshot" "$runtime" "$gmp" "$dir/model"
+machine=$dir/model/sail-steps
 
 # replay REPORT CHECKER ARGS... ; one emulator process answers one checker.
 replay() {
@@ -194,13 +181,14 @@ replay() {
     mkfifo "$dir/in" "$dir/out" "$dir/frames"
     "$machine" >"$dir/out" <"$dir/in" &
     sail=$!
-    stdbuf -o0 "$@" <"$dir/out" >"$dir/frames" &
+    stdbuf -o0 "$@" <"$dir/out" >"$dir/frames" 2>"$dir/heard" &
     checker=$!
     exec 4<"$dir/out"
     code=0
     stdbuf -o0 "$host" relay "$report" <"$dir/frames" >"$dir/in" 2>"$dir/lost" || code=$?
-    # The checker has already said why it refused a reply.
-    if ! wait "$checker"; then checker=''; exit 1; fi
+    # The checker says why it refused a reply. Otherwise it is silent.
+    if ! wait "$checker"; then checker=''; cat "$dir/heard" >&2; exit 1; fi
+    [ ! -s "$dir/heard" ] || fail 'failed Sail replay'
     checker=''
     if [ "$code" != 0 ]; then cat "$dir/lost" >&2; exit 1; fi
     # All replies are read. The emulator must end without another byte.
@@ -227,41 +215,26 @@ assertion() {
     "$host" check "$2" "$3" "$dir/reply" >"$1"
     [ "$code" = 0 ] || fail 'Sail shutdown'
 }
-# link KIND DIGEST REBUILT ; both timed builds must hold the same code.
+# link KIND ; run the code that both timed builds hold.
 link() {
-    kind=$1
-    i=0
-    for suffix in '' -rebuild; do
-        sh "$here/grouped_image.sh" "$evidence/niuepay-vector$suffix/$kind/measure" "$kind" "$dir/$kind$i"
-        shift
-        [ "$(digest "$dir/$kind$i/image")" = "$1" ] || fail 'wrong Sail trial link'
-        i=$((i+1))
-    done
-    now=$dir/$kind
-    cmp -s "${now}0/code" "${now}1/code" || fail 'different batch or fallback on rebuild'
+    kind=$1 now=$dir/$1.link
+    images=$(sh "$here/grouped_links.sh" "$evidence" "$kind" "$now")
+    individual "$now.steps" grouped "$now/0/code"
     if [ "$kind" = chain ]; then
-        for i in 0 1; do
-            "$VECTOR_CHECKS" caller-plan "$now$i/image" >"$now$i/plan"
-            "$effects" program 0 caller "$now$i/plan" "$now$i/image" >"$now$i/caller"
-        done
-        cmp -s "${now}0/caller" "${now}1/caller" || fail 'different caller on rebuild'
-    fi
-    individual "$now.steps" grouped "${now}0/code"
-    if [ "$kind" = chain ]; then
-        "$VECTOR_CHECKS" canonical "${now}0/image" >/dev/null
-        individual "$now.caller" caller "${now}0/plan" "${now}0/image"
+        "$VECTOR_CHECKS" canonical "$now/0/image" >/dev/null
+        individual "$now.caller" caller "$now/0/plan" "$now/0/image"
         [ "$(jq .words "$now.caller")" = 479 ] || fail 'missing linked caller'
     fi
     # A new emulator starts each full execution with fresh data.
-    replay "$now.batches" "$VECTOR_TRIALS" "$cases" "${now}0/code"
-    printf '{"images":["%s","%s"],"individual":' "$(digest "${now}0/image")" "$(digest "${now}1/image")"
+    replay "$now.batches" "$VECTOR_TRIALS" "$cases" "$now/0/code"
+    printf '{"images":%s,"individual":' "$images"
     cat "$now.steps"
     if [ "$kind" = chain ]; then printf ',"caller":'; cat "$now.caller"; fi
     printf ',"batches":'
     cat "$now.batches"
     if [ "$kind" = chain ]; then
-        assertion "$now.resolver" "${now}0/image" 0
-        assertion "$now.diagnostic" "${now}0/image" 18446744073709551615
+        assertion "$now.resolver" "$now/0/image" 0
+        assertion "$now.diagnostic" "$now/0/image" 18446744073709551615
         printf ',"resolver":'
         cat "$now.resolver"
         printf ',"diagnostic":'
@@ -269,16 +242,14 @@ link() {
     fi
     printf '}'
 }
-link chain a53af1f7dcca9294ccf170d4cde4f04846d297b90104b02cc95ebbcde16d3a4f \
-    217c1092f895f54c8d8ff79fd05fb857100483fa3fef1d2b1d623051bcd3a0e7 >"$dir/chain.report"
-link slices 9b808576fdf646407b44747875b3a770f9e833104028affa96c188eeabb7e909 \
-    20d2a17753f4820c326f1b18a1c51026e9a7964ad5d0af2e489030e31fba0864 >"$dir/slices.report"
+link chain >"$dir/chain.report"
+link slices >"$dir/slices.report"
 { printf '{"chain":'; cat "$dir/chain.report"; printf ',"slices":'; cat "$dir/slices.report"; printf '}'; } >"$dir/links"
 "$results" summary "$dir/links" >"$dir/summary"
 { printf '{"counts":'; cat "$dir/summary"; printf ',"links":'; cat "$dir/links"; } >"$dir/joined"
 if [ "$retail" = 1 ]; then
-    sh "$here/retail_link/run.sh" "$machine" "$sdk" "$dir/chain0/image" >"$dir/retail"
-    jq -e --arg image "$(digest "$dir/chain0/image")" '.image_sha256 == $image and .batch_calls == 16 and
+    sh "$here/retail_link/run.sh" "$machine" "$sdk" "$dir/chain.link/0/image" >"$dir/retail"
+    jq -e --arg image "$(digest "$dir/chain.link/0/image")" '.image_sha256 == $image and .batch_calls == 16 and
         (.boundaries | length) == 17 and .column_bytes == 50000000' "$dir/retail" >/dev/null ||
         fail 'incomplete retail boundary checks'
     { printf ',"mixed_retail":'; cat "$dir/retail"; } >>"$dir/joined"

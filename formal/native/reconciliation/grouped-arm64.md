@@ -145,7 +145,7 @@ To replay the grouped cases with that SDK, run
 for kind in chain slices; do
   sh "$d/vector_execution.sh" --image "$e/niuepay-vector/$kind/measure" \
      --kind "$kind" --sdk "$sdk"
-  PYTHON="$py" sh "$d/vector_fields.sh" --image "$e/niuepay-vector/$kind/measure" \
+  sh "$d/vector_fields.sh" --image "$e/niuepay-vector/$kind/measure" \
      --kind "$kind" --sail "$sail" --mutations
 done
 ```
@@ -168,15 +168,18 @@ raw outputs. Reduce `--jobs` to limit simultaneous model processes. The
 [standalone schedule replay](retail_schedule/fixtures/README.md) uses
 synthetic control words when `RETAIL_ARCHIVES` is unset. Supplying the
 archive root below checks the primary image and its rebuild when present.
+The segmented and uninterrupted runs read the Unicorn folder from
+`UNICORN_SDK`. `PYTHON` runs the [release reader](adaptive_rows.sh).
 
 ```sh
-"$py" -OB "$d/vector_segmented.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
+export UNICORN_SDK="$sdk" PYTHON="$py"
+sh "$d/vector_segmented.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --output "$work/retail" --snapshot "$work/armv9.c.gz" \
   --runtime "$work/runtime/lib" --gmp "$(brew --prefix gmp)" --jobs 16
 segments="$work/retail/segments"
 RETAIL_ARCHIVES="$e" sh "$d/retail_schedule/test.sh"
 sh "$d/memory_footprint/test.sh"
-"$py" -OB "$d/vector_segmented.py" --controls --archive "$segments" --evidence "$e"
+sh "$d/vector_segmented.sh" --controls --archive "$segments" --evidence "$e"
 ```
 
 To recheck a retained run without compiling or running Sail, point
@@ -187,7 +190,7 @@ that the model produced the files.
 
 ```sh
 saved="$e/niuepay-machine/segmented"
-"$py" -OB "$d/vector_segmented.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
+sh "$d/vector_segmented.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --archive "$saved/segments" --output "$work/rechecked"
 cmp "$saved/checked.json" "$work/rechecked/checked.json"
 ```
@@ -200,10 +203,10 @@ the exact PC sequence and the conditional noninterference theorem with
 Lean. Use fewer workers for the seed proof to reduce memory use.
 
 ```sh
-"$py" -OB "$d/vector_segmented.py" --continuous --evidence "$e" --lean-bin "$LEAN_BIN" \
+sh "$d/vector_segmented.sh" --continuous --evidence "$e" --lean-bin "$LEAN_BIN" \
   --snapshot "$work/armv9.c.gz" --sail-source "$sail" --runtime "$work/runtime/lib" \
   --gmp "$(brew --prefix gmp)" --output "$work/continuous"
-PYTHON="$py" sh "$d/retail_seed_audit.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
+sh "$d/retail_seed_audit.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --snapshot "$work/armv9.c.gz" --sail-source "$sail" --jobs 5 \
   --archive "$work/continuous/run" --output "$work/certified"
 cmp "$work/continuous/checked.json" "$work/certified/checked.json"
@@ -219,11 +222,11 @@ independently of the Sail files.
 ```sh
 whole="$e/niuepay-machine/continuous"
 (cd "$whole" && shasum -a 256 -c SHA256SUMS)
-"$py" -OB "$d/vector_segmented.py" --continuous --evidence "$e" --lean-bin "$LEAN_BIN" \
+sh "$d/vector_segmented.sh" --continuous --evidence "$e" --lean-bin "$LEAN_BIN" \
   --archive "$whole/run" --snapshot "$work/armv9.c.gz" --sail-source "$sail" \
   --output "$work/archive"
 cmp "$whole/checked.json" "$work/archive/checked.json"
-PYTHON="$py" sh "$d/retail_seed_audit.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
+sh "$d/retail_seed_audit.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --archive "$whole/run" --snapshot "$work/armv9.c.gz" --sail-source "$sail" \
   --jobs 5 --output "$work/certified"
 cmp "$whole/certified/report.json" "$work/certified/report.json"
@@ -433,10 +436,10 @@ checking the 17 published ledger snapshots.
 It predicts 3,891 complete groups of 256 and 3,904 scalar rows.
 The 15 full calls each handle 65,535 receipts. The last handles 16,975.
 
-[Unicorn](vector_segments.py) supplies proposed states at the thunk,
+[Unicorn](segment_trial/README.md) supplies proposed states at the thunk,
 each batch entry and return, and the final caller return in one
 uninterrupted execution. These proposals
-are checked by running each transition in a fresh [Sail process](vector_segmented.py).
+are checked by running each transition in a fresh [Sail process](vector_segmented.sh).
 An entry includes the measured image, capture, header, entire 4 KiB stack,
 96-byte result, 31 general registers, 32 Q registers, SP, PC and NZCV.
 Each batch also receives exactly its slices of the eight input buffers.
@@ -473,13 +476,13 @@ During each step the pinned runtime's byte primitives record read and
 write counts and a two-bit mask per byte. A write to an input or page
 table, a data access outside the supplied objects, or a trap aborts
 execution. The [Makoto memory check](memory_footprint/README.md) compares
-these records with [Unicorn observations](vector_segments.py) and
+these records with [Unicorn observations](segment_trial/README.md) and
 independently predicts the column byte sets. It derives
 the total transfer volume and number of descriptor reads from the linked
 load and store words, effective alignment and the snapshot's split rules.
 The observed masks and per-object totals do not establish the order of
 data accesses or the number of reads at each address. The
-[segment controls](vector_segmented.py) change 22 parts of the last
+[segment controls](segment_trial/controls.sh) change 22 parts of the last
 batch evidence individually, including a high Q bit, PC offsets,
 read and write counts, a page-table count and access masks. All failed
 verification. Moving one step to the next segment, changing either of
@@ -708,7 +711,7 @@ the 33 cumulative offsets to match the proposed schedule exactly.
 
 ```sh
 sh "$d/sail_packets/test.sh"
-"$py" -OB "$d/vector_segmented.py" --continuous --controls
+sh "$d/vector_segmented.sh" --continuous --controls
 ```
 
 For live transport checks, build a local adapter and point the recording
@@ -717,19 +720,16 @@ six observations individually in memory. Keep the executable outside the
 archive.
 
 ```sh
-"$py" -OB - "$d" "$work" "$(brew --prefix gmp)" <<'PY'
-from pathlib import Path
-import sys
-sys.path.insert(0, sys.argv[1])
-import vector_segmented as continuous
-root, gmp = map(Path, sys.argv[2:])
-adapter = root/"adapter"
-adapter.mkdir()
-continuous.prepare(adapter, root/"armv9.c.gz", root/"runtime/lib", continuous=True)
-continuous.sail.build(adapter, gmp, continuous=True)
-PY
+for name in sail_snapshot step_controls; do
+  cp -R "$d/$name" "$work/"
+  "$KAMOTSU" --package "$work/$name" build
+done
+SAIL_SNAPSHOT="$work/sail_snapshot/target/debug/sail_snapshot" \
+STEP_CONTROLS="$work/step_controls/target/debug/step_controls" \
+  sh "$d/sail_model.sh" "$work/armv9.c.gz" "$work/runtime/lib" "$(brew --prefix gmp)" \
+  "$work/adapter" continuous
 MAKOTO_TEST_SAIL_ADAPTER="$work/adapter/sail-steps" MAKOTO_SAIL_RUN="$whole/run" \
-  "$py" -OB "$d/vector_segmented.py" --continuous --controls
+  sh "$d/vector_segmented.sh" --continuous --controls
 ```
 
 ### Guarded instruction replay
@@ -744,10 +744,10 @@ mode runs the independent checks on private copies and never executes
 a program from the supplied directory.
 
 ```sh
-PYTHON="$py" sh "$d/step_replay.sh" --evidence "$e" --snapshot "$work/armv9.c.gz" \
+sh "$d/step_replay.sh" --evidence "$e" --snapshot "$work/armv9.c.gz" \
   --sail-source "$sail" --runtime "$work/runtime/lib" --gmp "$(brew --prefix gmp)" \
   --lean-bin "$LEAN_BIN" --jobs 5 --output "$work/steps"
-PYTHON="$py" sh "$d/step_replay.sh" --evidence "$e" --snapshot "$work/armv9.c.gz" \
+sh "$d/step_replay.sh" --evidence "$e" --snapshot "$work/armv9.c.gz" \
   --sail-source "$sail" --archive "$work/steps/run" --lean-bin "$LEAN_BIN" \
   --jobs 5 --output "$work/rechecked"
 cmp "$work/steps/retail/checked.json" "$work/rechecked/retail/checked.json"
@@ -973,15 +973,13 @@ the observed same-address resize. The following commands regenerate
 the request from the pinned fixture.
 
 ```sh
-"$py" -OB - "$d" "$e" "$work/request" <<'PY'
-from pathlib import Path
-import sys
-sys.path.insert(0, sys.argv[1])
-import vector_segmented as c
-live, columns, _ = c.seg.fixtures((Path(sys.argv[2])/"niuepay-vector/chain/measure").read_bytes())
-with Path(sys.argv[3]).open("xb") as f:
-    f.write(c.boot_image(live, columns)[0])
-PY
+for name in vector_trials sail_packets; do
+  cp -R "$d/$name" "$work/"
+  "$KAMOTSU" --package "$work/$name" build
+done
+"$work/vector_trials/target/debug/vector_trials" retail > "$work/wire"
+"$work/sail_packets/target/debug/sail_packets" retail-boot \
+  "$e/niuepay-vector/chain/measure" "$work/wire" > "$work/request"
 sh "$d/sail_heap_epoch.sh" --build "$work/steps/model" --request "$work/request" \
   --output "$work/epoch" --mutations
 sh "$d/heap_certificate.sh" --heap "$work/epoch/heap.bin" --samples 2 \

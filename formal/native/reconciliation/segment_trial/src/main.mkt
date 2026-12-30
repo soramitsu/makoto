@@ -2,6 +2,7 @@
 // the 32 boundaries. This program states what the run may do, checks every
 // transition and prepares the replay of each segment in the Sail model.
 mod layout;
+mod probes;
 mod records;
 mod states;
 
@@ -17,6 +18,10 @@ use layout::setup;
 use layout::spans;
 use layout::addresses;
 use layout::parts;
+use layout::boot;
+use layout::opening;
+use probes::probe;
+use probes::publication;
 use states::row;
 use states::follow;
 use states::post;
@@ -35,6 +40,18 @@ fn segment(at: usize) -> Option<usize> uses alloc,env
     let n = argument(at,32)?;
     if n > 32 { return None; }
     Some(n as usize)
+}
+
+// Part of a file. The system tools copy large files byte by byte.
+fn slice(data: &[u8], at: u64, length: u64) -> Option<Vec<u8>> uses alloc,io {
+    if at > data.len() as u64 || length > data.len() as u64-at {
+        eprint_bytes(b"short file\n");
+        return None;
+    }
+    let start = at as usize;
+    let end = start+length as usize;
+    if start > end || end > data.len() { return None; }
+    copy(&data[start..end])
 }
 
 // The registers at the start of a segment and the address of its end.
@@ -79,6 +96,21 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     if equal(&mode,b"setup") {
         let image = read_argument(2,540672)?;
         return setup(&image);
+    }
+    if equal(&mode,b"opening") { return opening(); }
+    if equal(&mode,b"boot") || equal(&mode,b"probe") {
+        let n = argument(2,540672)?;
+        return if equal(&mode,b"boot") { boot(n) } else { probe(n as usize) };
+    }
+    if equal(&mode,b"publication") {
+        let ledger = read_argument(2,96)?;
+        return publication(&ledger);
+    }
+    if equal(&mode,b"slice") {
+        let data = read_argument(2,134217728)?;
+        let at = argument(3,134217728)?;
+        let length = argument(4,134217728)?;
+        return slice(&data,at,length);
     }
     if equal(&mode,b"states") {
         let states = read_argument(2,169184)?;

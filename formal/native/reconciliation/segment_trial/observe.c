@@ -103,7 +103,7 @@ static void transfer(uc_engine *cpu, uc_mem_type kind, uint64_t address,
         for (int j = 0; j < size; ++j) s->masks[i][at+j] |= 1+write;
         return;
     }
-    fprintf(stderr, "access outside segment %llu: %s of %d bytes at %#llx\n",
+    fprintf(stderr, "out-of-frame Unicorn access in segment %llu: %s of %d bytes at %#llx\n",
             (unsigned long long)run->current, write ? "write" : "read", size,
             (unsigned long long)address);
     check(uc_emu_stop(cpu));

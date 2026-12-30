@@ -3,7 +3,7 @@
 Run `sh formal/native/reconciliation/segment_replay/test.sh` with Kamotsu
 from this checkout. This offline test needs jq, gzip and a SHA-256 utility.
 
-The [host](../vector_segmented.py) runs the model or reads an archive.
+The [host](../vector_segmented.sh) runs the model or reads an archive.
 The [reader](src/main.mkt) constructs each request from the initial
 98-word register bank, stop PC, install ranges and bytes. It emits the
 same ranges for observation. Each response has to match the reconstructed

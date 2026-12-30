@@ -107,6 +107,22 @@ for change in '.base+=1' '.prefixes[3]=.prefixes[4]'; do
     reject 'wrong schedule' schedule changed "$image" prefixes "$length"
 done
 
+# The state before the call, the published order of a ledger and the memory
+# of the uninterrupted run.
+"$bin" opening >opening
+test "$(digest <opening)" = 31b90b8ecc924f55d994efca08c82d2b2c3f874ea66768cf841816b4d77cca44
+i=0
+while [ "$i" -lt 96 ]; do printf '%b' "\\0$(printf %03o "$i")"; i=$((i+1)); done >ledger
+test "$("$bin" publication ledger | digest)" = 0abf8681c943489071c9caf1ddda925be71ed06581c6055b64f9c1ad968c3a45
+head -c 95 ledger >short
+reject '' publication short
+test "$("$bin" boot $size | digest)" = 04fd0241dc91b64775315f9429e3865a56c07b37e16713c64db61e6f85eec162
+test "$("$bin" slice ledger 7 2 | od -An -tu1 | tr -d ' \n')" = 78
+test -z "$("$bin" slice ledger 96 0)"
+reject 'short file' slice ledger 95 2
+reject 'short file' slice ledger 97 0
+reject '' probe 6
+
 if [ -n "${UNICORN_SDK:-}" ] && [ -n "${VECTOR_TRIALS:-}" ]; then
     "${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O2 \
         -I "$UNICORN_SDK/include" "$here/observe.c" "$UNICORN_SDK/lib/libunicorn.a" -lm -lpthread -o host
@@ -120,8 +136,26 @@ if [ -n "${UNICORN_SDK:-}" ] && [ -n "${VECTOR_TRIALS:-}" ]; then
     # image. Code may be fetched, never read.
     gzip -dc "$here/../retail_link/fixtures/install.gz" >image
     "$bin" setup image | cat - columns | ./host >found 3>accesses 4>after 2>err
-    test "$(cat err)" = 'access outside segment 1: read of 8 bytes at 0x1001b8a7c'
+    test "$(cat err)" = 'out-of-frame Unicorn access in segment 1: read of 8 bytes at 0x1001b8a7c'
     reject 'incomplete retail execution' follow 1 found prefixes
+    # Small accesses are counted. Each object ends the run at its limits.
+    "$bin" probe 0 | ./host >found 3>accesses 4>after 2>err
+    test ! -s err
+    test "$(od -An -v -tu8 -j16 -N16 accesses | tr -s ' ')" = ' 4 3'
+    test "$(od -An -v -tx1 -j136 -N8 accesses | tr -d ' \n')" = 0000020203010101
+    for i in 1 2 3 4 5; do
+        "$bin" probe "$i" | ./host >found 3>accesses 4>after 2>err
+        test "$(wc -c <found)" -eq 1568
+        cat err
+    done >faults
+    cat >expected <<'E3'
+out-of-frame Unicorn access in segment 0: read of 8 bytes at 0x30ffff001
+out-of-frame Unicorn access in segment 0: write of 8 bytes at 0x320000000
+out-of-frame Unicorn access in segment 0: write of 8 bytes at 0x330000fa0
+out-of-frame Unicorn access in segment 0: read of 8 bytes at 0x100174000
+out-of-frame Unicorn access in segment 0: read of 8 bytes at 0x320001fff
+E3
+    cmp expected faults
     echo 'Repeated the emulator run with both programs.'
 fi
 echo 'segment trial tests passed'

@@ -71,7 +71,6 @@ done
 # The stack page and the result come first and may change. All inputs after
 # them have to be intact, including every column.
 size=$(($(wc -c <"$output/image")+50000200))
-tail -c "$size" "$work/setup" >"$work/inputs"
-tail -c "$size" "$work/after" >"$work/kept"
-cmp -s "$work/inputs" "$work/kept" || refuse 'changed read-only input'
+before=$(($(wc -c <"$work/setup")-size)) after=$(($(wc -c <"$work/after")-size))
+[ "$after" = 4192 ] && cmp -s "$work/setup" "$work/after" "$before" "$after" || refuse 'changed read-only input'
 finished=yes
