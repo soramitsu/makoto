@@ -6,15 +6,23 @@ argument. The fixture uses jq and gzip. It checks the 210 observations
 across five suites, the ordered SMT-LIB scripts, both report modes,
 all 17 original edit words and missing, changed or inconclusive answers.
 
-Use the [symbolic environment](../README.md) to exercise the live readers.
+The shell programs here answer the requests again with the native readers
+and the Z3 command line. [`tools.sh`](tools.sh) builds the readers.
+[`engine.sh`](../pcode_effects/engine.sh) builds the SLEIGH engine for the
+last two suites.
 
 ```sh
 d=formal/native/reconciliation
-"$py" -OB "$d/isa_crosscheck.py" --controls safety
-"$py" -OB "$d/isa_crosscheck.py" --safety --image "$image" --mutations
+sh "$d/isa_checks/tools.sh" "$work/tools"
+sh "$d/pcode_effects/engine.sh" SITE_PACKAGES/pypcode "$work/engine"
+for suite in safety architecture external relocated; do
+    sh "$d/isa_checks/controls.sh" "$suite" "$Z3" "$work/tools" "$work/engine"
+done
+sh "$d/isa_checks/handler.sh" "$Z3" "$work/tools"
+sh "$d/isa_checks/access.sh" "$Z3" "$work/tools" "$image" --mutations
 ```
 
-[spans.mkt](src/spans.mkt) emits eight queries. The Z3 host checks each
+[spans.mkt](src/spans.mkt) emits eight queries. [observe.sh](observe.sh) checks each
 set of premises for satisfiability before adding the negated conclusion.
 Only an ordered list of eight SAT/UNSAT pairs yields the span names.
 [access.mkt](src/access.mkt) checks the original instruction at every
@@ -30,5 +38,4 @@ contain their original words. The other batch instructions are NOPs.
 `fixtures/access.json` combines recorded caller observations with
 modeled batch observations. These fixtures test serialization, edits
 and verdict handling. They cannot establish batch execution or image
-identity. That requires the pinned linked image and the second command
-above.
+identity. That requires the pinned linked image and `access.sh`.
