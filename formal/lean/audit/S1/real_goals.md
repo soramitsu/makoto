@@ -5444,6 +5444,19 @@ needs worker duties at each successful grant and wake accounting
 on projected tapes. Positive reads still need the corresponding
 continuations.
 
+[Finite search](DataRankedPhaseSynthesis.lean) enumerates combinations
+of levels and declared parameters, using slot zero for a nullary
+declaration. [Order compression](DataRankedPhaseInvariant.lean)
+preserves the scanner's decisions on arbitrary natural levels.
+Each trial infers its phases. At fixed scan depth the full grid
+covers every such assignment.
+
+[The automatic source check](HostFlowDynamicAutomaticComplete.lean)
+retains the ordinary path and admits recursive declarations covered
+by this order. Running out of trials can leave a supported group
+open. The direct replay still checks each positional witness and
+leaves the same task obligations on the original Windows inputs.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
