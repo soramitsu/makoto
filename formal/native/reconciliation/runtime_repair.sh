@@ -10,6 +10,7 @@
 #
 # The packages named below own each edit and comparison.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: runtime_repair.sh --evidence DIR (--archive DIR | --out DIR --gmp DIR --lean-bin DIR)'
@@ -141,18 +142,21 @@ reset() {
 
 trials() {
     echo 'bit, exception and reset trials'
-    runtime_run "$work/tmp/bits" "$(runtime_link "$links/bits0" "$here/semantics_bits.c" "$original")"
+    program=$(runtime_link "$links/bits0" "$here/semantics_bits.c" "$original")
+    runtime_run "$work/tmp/bits" "$program"
     expected "$work/tmp/bits" /bits/original 'original bit cases'
-    runtime_run "$work/tmp/bits" "$(runtime_link "$links/bits1" "$here/semantics_bits.c" "$repaired")"
+    program=$(runtime_link "$links/bits1" "$here/semantics_bits.c" "$repaired")
+    runtime_run "$work/tmp/bits" "$program"
     expected "$work/tmp/bits" /bits/candidate 'candidate bit cases'
     proof_call "$work/tags.c" semantics_records driver "$stage/armv9.c" "$walked/armv9.ll" \
         "$here/SemanticsABI.lean" "$here/semantics_abi.c"
-    runtime_run "$work/tmp/tags" "$(runtime_link "$links/tags" "$work/tags.c" "$repaired")"
+    program=$(runtime_link "$links/tags" "$work/tags.c" "$repaired")
+    runtime_run "$work/tmp/tags" "$program"
     [ "$(cat "$work/tmp/tags")" = 'tags 128' ] || proof_die 'exception round trip'
     (cd "$links/tags" && compile trial.c "$work/tags.ll") || proof_die 'exception listing'
     model "$work/alternate" "$work/variant.c"
-    take "$work/alternate/armv9.o" "$work/alternate.o" 134217728 \
-        "$(proof_value "$here/memory_receipt/profile.json" /alternate_object)"
+    pin=$(proof_value "$here/memory_receipt/profile.json" /alternate_object)
+    take "$work/alternate/armv9.o" "$work/alternate.o" 134217728 "$pin"
     reset policy
     runtime_object=$work/alternate.o
     reset alternate
@@ -214,8 +218,10 @@ mutants() {
     : >"$work/mutants"
     while read -r name; do
         runtime_text "$work/tmp/wrong.c" wrong "$plan" "$name" "$repaired"
+        ! cmp -s "$work/tmp/wrong.c" "$repaired" || proof_die 'mutated patch kept its identity'
         folder=$links/mutant-$(printf %s "$name" | tr ' ' -)
-        runtime_run "$work/tmp/fixed" "$(runtime_link "$folder" "$here/semantics_bits.c" "$work/tmp/wrong.c")"
+        program=$(runtime_link "$folder" "$here/semantics_bits.c" "$work/tmp/wrong.c")
+        runtime_run "$work/tmp/fixed" "$program"
         want=$(jq --arg k "$name" '.wrong[]|select(.[0]==$k)[3]' "$plan")
         [ "$(tr '\n' ' ' <"$work/tmp/fixed" | cut -d' ' -f1-3)" = "fixed 512 $want" ] ||
             proof_die "mutated patch $name $(head -c 100 "$work/tmp/fixed")"
@@ -229,7 +235,8 @@ probe() {
     runtime_text "$work/probe.c" probe "$plan" "$here/runtime_repair_probe.c"
     runtime_text "$work/tmp/program.c" program "$work/harness" "$here/mops_observer/choices.c.in" "$work/probe.c"
     runtime_text "$work/tmp/probed.c" instrument "$plan" "$repaired" "$work/probe.c"
-    runtime_run "$work/probe.txt" "$(runtime_link "$links/probe" "$work/tmp/program.c" "$work/tmp/probed.c")" 16000
+    program=$(runtime_link "$links/probe" "$work/tmp/program.c" "$work/tmp/probed.c")
+    runtime_run "$work/probe.txt" "$program" 16000
 }
 
 # Pinned inputs and the one edit.
@@ -307,7 +314,8 @@ else
     runtime_unpack "$work/tmp/packed" 367001600 "$work/tags.ll"
     for name in rows.txt probe.txt; do take "$opt_archive/$name" "$work/$name" 1048576; done
     take "$opt_archive/native.json" "$work/tmp/native.json" 1048576
-    proof_archive compact "$work/tmp/native.json" >"$data/native.json" || exit 1
+    proof_archive compact "$work/tmp/native.json" >"$data/native.json" ||
+        proof_die 'bad input native.json'
 fi
 for name in sail.c.ll tags.ll rows.txt probe.txt; do pinned "$name" "$work/$name"; done
 pinned native.json "$data/native.json"
@@ -317,7 +325,8 @@ cp "$work/sail.c.ll" "$walked/sail.c.ll"
 echo 'control flow and pointer walks'
 proof_call "$work/walk" semantics_extract flow extracted "$walked" "$work/flow.bin"
 [ "$(sha "$work/flow.bin")" = "$(proof_value "$listed" /flow)" ] || proof_die 'different control flow table'
-take "$semantics/ir/report.json" "$work/recorded" 1048576 "$(proof_value "$listed" /reports/ir)"
+pin=$(proof_value "$listed" /reports/ir)
+take "$semantics/ir/report.json" "$work/recorded" 1048576 "$pin"
 jq -cS .runtime "$work/recorded" >"$work/tmp/want"
 jq -cS .runtime "$work/walk" >"$work/runtime"
 cmp -s "$work/tmp/want" "$work/runtime" || proof_die 'different runtime walk'

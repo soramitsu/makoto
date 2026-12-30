@@ -52,13 +52,10 @@ runtime_harness() {
 }
 
 # opt_gmp is the GMP prefix. The object comes from joint_verify.
+# It runs in a command substitution, so each step returns its failure.
 runtime_link() {
-    mkdir -p "$(dirname "$1")"
-    mkdir "$1"
-    cp "$stage"/lib/* "$1/"
-    cp "${runtime_object:-$stage/armv9.o}" "$1/armv9.o"
-    cp "$3" "$1/sail.c"
-    cp "$2" "$1/trial.c"
+    mkdir -p "$(dirname "$1")" && mkdir "$1" && cp "$stage"/lib/* "$1/" &&
+        cp "${runtime_object:-$stage/armv9.o}" "$1/armv9.o" && cp "$3" "$1/sail.c" && cp "$2" "$1/trial.c" || return 1
     folder=$1
     shift 3
     joint_link_trial "$folder" "$opt_gmp" trial "$@"
@@ -113,7 +110,7 @@ runtime_pack() {
 runtime_lean() {
     code=0
     (
-        cd "$1"
+        cd "$1" || exit 1
         LEAN_PATH="$1${2:+:$2}" LEAN_NUM_THREADS=1 "$lean/lean" -j1 -DwarningAsError=true \
             -o "$3.olean" "$3.lean"
     ) >"$1/$3.log" 2>&1 || code=$?

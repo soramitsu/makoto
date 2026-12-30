@@ -6,6 +6,7 @@
 # Only sail.c in the link changes. Each set runs on the candidate, on a copy
 # that counts the calls and on a wrong body that has to be noticed.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 sets='integrated/trials integrated/policy-trials integrated/float-trials integrated/memory integrated/retail
 closure/execution closure/storage closure/vector closure/atomic concrete/replay concrete/supplement concrete/scalar
@@ -63,7 +64,7 @@ runs() { proof_reader runtime_runs; "$reader" "$@"; }
 # same LABEL RECORDED OBSERVED
 same() { runs same "$1" "$2" "$3" >/dev/null || exit 1; }
 
-library() { for file in "$1"/lib/*; do echo "$(sha "$file") ${file##*/}"; done; }
+library() { for file in "$1"/lib/*; do pin=$(sha "$file"); echo "$pin ${file##*/}"; done; }
 
 # Both pinned builds, and the runtimes of the set.
 laboratory() {
@@ -88,12 +89,13 @@ laboratory() {
 # caller has compared the recorded one.
 variant=
 joint_link_trial() {
-    folder=$(CDPATH='' cd -- "$1" && pwd -P)
+    # A command substitution runs this, so each step returns its failure.
+    folder=$(CDPATH='' cd -- "$1" && pwd -P) || return 1
     output=$3
     gmp=$2
     shift 3
-    cp "$runtimes/$variant.c" "$folder/sail.c"
-    sources=$(jq -r '.sources|join(" ")' "$here/joint_build/profile.json")
+    cp "$runtimes/$variant.c" "$folder/sail.c" || return 1
+    sources=$(jq -r '.sources|join(" ")' "$here/joint_build/profile.json") || return 1
     # The source names contain no spaces.
     # shellcheck disable=SC2086
     (cd "$folder" && /usr/bin/clang -Wl,-reproducible -O0 -DHAVE_SETCONFIG -I "$gmp/include" "$@" \
@@ -108,7 +110,8 @@ recorded() {
     take "$1/report.json" "$work/report" 1048576 "$2"
     shift 2
     for name in "$@"; do
-        take "$from/$name" "$kept/$name" 67108864 "$(proof_value "$work/report" "/files/$name")"
+        pin=$(proof_value "$work/report" "/files/$name")
+        take "$from/$name" "$kept/$name" 67108864 "$pin"
     done
 }
 
@@ -123,8 +126,9 @@ launch() {
     # The shell reports a signal with a process number. Only the program's
     # own diagnostics count.
     {
-        (cd "$place" && ulimit -t 900 && exec "$program" "$@") <"$input" >"$work/tmp/stdout" 2>"$work/tmp/stderr" ||
-            code=$?
+        # shellcheck disable=SC2002
+        cat "$input" | (cd "$place" && ulimit -t 900 && exec "$program" "$@") >"$work/tmp/stdout" \
+            2>"$work/tmp/stderr" || code=$?
     } 2>/dev/null
     [ "$code" -le 128 ] || code=$((128-code))
 }
@@ -169,7 +173,9 @@ variants() {
     wrong broken "$2" >"$work/broken.json"
     printf '{}\n' >"$work/inverted.json"
     # On zero words the first wrong body is right when the bit is zero.
-    if [ "$(jq .calls "$work/counted.json")" != 0 ] && [ "$(jq .detected "$work/broken.json")" = false ]; then
+    calls=$(jq -e .calls "$work/counted.json")
+    detected=$(jq .detected "$work/broken.json")
+    if [ "$calls" != 0 ] && [ "$detected" != true ]; then
         wrong inverted "$2" >"$work/tmp/inverted"
         jq -c '{inverted:.}' "$work/tmp/inverted" >"$work/inverted.json"
     fi
@@ -287,8 +293,11 @@ supplement_run() {
 
 # kept_pins NAME...: the digests of recorded files as an object.
 kept_pins() {
-    for name in "$@"; do jq -nc --arg k "$name" --arg v "$(sha "$kept/$name")" '{($k):$v}'; done |
-        jq -cs add >"$work/pins.json"
+    for name in "$@"; do
+        pin=$(sha "$kept/$name")
+        jq -nc --arg k "$name" --arg v "$pin" '{($k):$v}'
+    done >"$work/tmp/pins"
+    jq -cs add "$work/tmp/pins" >"$work/pins.json"
 }
 
 # The policy model with the runtime of the first build.
@@ -314,7 +323,8 @@ closure_set() {
         staged
         sequences ;;
     storage)
-        recorded "$closure/storage" "$(proof_value "$here/storage_trials/proof.json" /report)" probe.bin
+        pin=$(proof_value "$here/storage_trials/proof.json" /report)
+        recorded "$closure/storage" "$pin" probe.bin
         concrete_model "$opt_packet" "$opt_arm"
         staged
         proof_call "$work/tmp/samples" storage_trials probe

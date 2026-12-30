@@ -2,6 +2,7 @@
 # Generate the cases of the retired script, change some lines of the
 # expected output, and lower a compiled output to the table for Lean.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 # macOS sh can leave with status 0 after an unset variable.

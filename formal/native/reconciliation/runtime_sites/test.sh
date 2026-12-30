@@ -2,6 +2,7 @@
 # Read a reduced model and compare every report with the retired script.
 # Then change one line at a time and compare each report or refusal.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 # macOS sh can leave with status 0 after an unset variable.
@@ -40,6 +41,7 @@ change() {
 }
 # A refusal prints nothing but its reason. The retired script had no
 # reason of its own for some malformed text, so "" accepts any reason.
+# The callers test the status, so each step has to return its failure.
 answer() {
     if [ "$1" = true ]; then
         shift
@@ -47,13 +49,13 @@ answer() {
         shift
         code=0
         "$reader" "$@" >partial 2>reason || code=$?
-        test "$code" = 1 && test ! -s partial && test -s reason
+        test "$code" = 1 && test ! -s partial && test -s reason || return 1
         test -z "$wanted" || printf '%s\n' "$wanted" | cmp - reason
     else
         shift
         wanted=$1
         shift
-        "$reader" "$@" >answered
+        "$reader" "$@" >answered || return 1
         test "$(digest <answered)" = "$wanted"
     fi
 }

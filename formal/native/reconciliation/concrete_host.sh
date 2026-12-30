@@ -116,15 +116,16 @@ concrete_run() {
     # The shell reports a signal with a process number. That is no output of
     # the program.
     {
-        (cd "$place" && ulimit -t 900 && exec "$program" "$@") <"$input" >"$output" 2>"$work/tmp/stderr" || code=$?
+        # shellcheck disable=SC2002
+        cat "$input" | (cd "$place" && ulimit -t 900 && exec "$program" "$@") >"$output" 2>"$work/tmp/stderr" ||
+            code=$?
     } 2>/dev/null
     [ "$code" -le 128 ] || code=$((128-code))
     [ "$code" = 0 ] || proof_die "exit status $code"
 }
 
 concrete_link() {
-    mkdir -p "$work/links"
-    mkdir "$work/links/$3"
+    mkdir -p "$work/links" && mkdir "$work/links/$3" || return 1
     joint_link policy "$1" "$2" "$stage" "$work/links/$3"
 }
 
@@ -137,6 +138,8 @@ concrete_observer() {
 
 # Link the unmodified policy object and driver. Only rts.c changes.
 concrete_ram() {
+    [ "$(sha "$stage/armv9.c")" = "$(joint_pin policy model)" ] && joint_library "$stage/lib" "$stage" ||
+        proof_die 'wrong RAM model'
     [ "$(LC_ALL=C awk -v a='out("%d %lld ",target,input[2]);' -v b='        if(fflush(stream)) return 13;' '
         last && index($0,b)==1 { n++ }
         { i = index($0,a); last = i && i+length(a)-1==length($0) }
@@ -147,7 +150,7 @@ concrete_ram() {
     concrete_observer "$folder/rts.c"
     cp "$2" "$folder/trial.c"
     program=$(joint_link_trial "$folder" "$1" trial) || exit 1
-    (cd "$folder" && "$program" memory.log) <"$3" >"$work/tmp/memory" 2>"$work/reason" ||
+    feed "$3" "$folder" 900 "$program" memory.log >"$work/tmp/memory" 2>"$work/reason" ||
         proof_die 'RAM observer failed'
     [ ! -s "$work/reason" ] || proof_die "RAM diagnostics $(head -c 200 "$work/reason")"
     cmp -s "$folder/memory.log" "$4" || proof_die 'RAM observer changed endpoint'
@@ -311,7 +314,8 @@ concrete_seal() {
     if [ -n "$opt_out" ]; then
         proof_lean "$opt_lean_bin"
         proof_replay "$5" "$work/proof" 1
-        proof_reject "$work/proof" "$(proof_value "$3" /imports)" "$work/tmp/negative.json"
+        imports=$(proof_value "$3" /imports)
+        proof_reject "$work/proof" "$imports" "$work/tmp/negative.json"
         mv "$work/proof/logs" "$work/logs"
     else
         proof_recorded "$opt_archive" "$1"

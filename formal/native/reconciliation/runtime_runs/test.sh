@@ -2,6 +2,7 @@
 # Settle a small set of result files and the same set after one change. The
 # expected rows and refusals come from the retired script.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 # macOS sh can leave with status 0 after an unset variable.

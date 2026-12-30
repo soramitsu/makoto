@@ -2,6 +2,7 @@
 # Compare the full register bank and the ordered byte memory after direct
 # Sail and C sequences.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: closure_execution.sh --packet DIR --arm DIR --effects DIR --concrete DIR'
@@ -70,7 +71,8 @@ recorded() {
     shift 2
     proof_value "$work/manifest" /native >"$work/native"
     for name in "$@"; do
-        take "$opt_archive/$name" "$data/$name" "$limit" "$(proof_value "$work/manifest" "/files/$name")"
+        pin=$(proof_value "$work/manifest" "/files/$name")
+        take "$opt_archive/$name" "$data/$name" "$limit" "$pin"
     done
 }
 
@@ -142,7 +144,8 @@ decoded() {
     atomic_inputs
     sail_inputs
     take "$opt_execution/report.json" "$work/tmp/base" 1048576 "$execution"
-    take "$opt_execution/seeds.txt" "$work/seeds.txt" 1048576 "$(proof_value "$work/tmp/base" /files/seeds.txt)"
+    pin=$(proof_value "$work/tmp/base" /files/seeds.txt)
+    take "$opt_execution/seeds.txt" "$work/seeds.txt" 1048576 "$pin"
     if [ -n "$opt_out" ]; then
         [ -n "$opt_build" ] && [ -n "$opt_gmp" ] && [ -n "$opt_switch" ] && [ -n "$opt_z3" ] ||
             proof_die 'supply --build --gmp --switch and --z3'
@@ -184,8 +187,10 @@ storage() {
     fi
     plan=$here/storage_trials/proof.json
     take "$opt_execution/report.json" "$work/tmp/base" 1048576 "$execution"
-    take "$opt_execution/image.txt" "$work/image" 2097152 "$(proof_value "$work/tmp/base" /files/image.txt)"
-    take "$opt_execution/memory.txt" "$work/valid" 2097152 "$(proof_value "$work/tmp/base" /files/memory.txt)"
+    pin=$(proof_value "$work/tmp/base" /files/image.txt)
+    take "$opt_execution/image.txt" "$work/image" 2097152 "$pin"
+    pin=$(proof_value "$work/tmp/base" /files/memory.txt)
+    take "$opt_execution/memory.txt" "$work/valid" 2097152 "$pin"
     proof_call "$work/tmp/samples" storage_trials probe
     [ "$(($(wc -c <"$work/tmp/samples")))" = "$((6240*34))" ] || proof_die 'storage corpus size'
     head -c "$((6240*24))" "$work/tmp/samples" >"$work/samples"
@@ -195,7 +200,8 @@ storage() {
     else
         joint_verify policy "$opt_build" "$stage"
         program=$(concrete_link "$opt_gmp" "$here/closure_storage.c" storage) || exit 1
-        "$program" <"$work/samples" >"$data/probe.bin" 2>"$work/tmp/stderr" || proof_die 'storage probe failed'
+        feed "$work/samples" "${program%/*}" 60 "$program" >"$data/probe.bin" 2>"$work/tmp/stderr" ||
+            proof_die 'storage probe failed'
         [ ! -s "$work/tmp/stderr" ] || proof_die 'storage probe diagnostics'
     fi
     cmp -s "$data/probe.bin" "$work/reference" || proof_die 'RAM and tag probe'
@@ -231,7 +237,8 @@ storage() {
         \"image\":#5,\"mutations\":\$6}" "$(joint_profile policy)" "$here/closure_storage.c" "$work/samples" \
         "$work/valid" "$work/image" "$work/tmp/mutations"
     proof_place "$here/ClosureRunner.lean" ClosureRunner.lean
-    concrete_seal "$(proof_value "$plan" /report)" "$work/info" "$plan" controls "$work/sources"
+    pin=$(proof_value "$plan" /report)
+    concrete_seal "$pin" "$work/info" "$plan" controls "$work/sources"
 }
 
 concrete_inputs() {
@@ -259,7 +266,8 @@ bindings() {
     json "$work/info" "{\"model\":\$1/model,\"sail\":#2,\"generated\":#3,
         \"cases\":$(proof_archive count "$data/operations.json" /c),\"sourceMutations\":4}" \
         "$(joint_profile policy)" "$work/atomic.sail" "$work/atomic.c"
-    concrete_seal "$(proof_value "$plan" /report)" "$work/info" "$plan" controls "$work/sources"
+    pin=$(proof_value "$plan" /report)
+    concrete_seal "$pin" "$work/info" "$plan" controls "$work/sources"
 }
 
 case $mode in

@@ -1,9 +1,11 @@
 #!/bin/sh
 # Check how the closure and runtime drivers refuse incomplete options. The
 # messages come from the Python drivers that they replace. No reader, archive
-# or build is needed.
+# or build is needed. Each command runs with sh and, if there is one, with
+# bash.
 # usage: runtime_options_test.sh
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/runtime_options.XXXXXX")
 # macOS /bin/sh ends with status 0 after an unset variable when an EXIT trap
@@ -12,6 +14,8 @@ finished=
 trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 unset PROOF_READERS
+shells=sh
+if command -v bash >/dev/null; then shells='sh bash'; fi
 runs=0
 while IFS='|' read -r driver words message; do
     set --
@@ -19,13 +23,15 @@ while IFS='|' read -r driver words message; do
         [ "$word" != DIR ] || word=$tmp
         set -- "$@" "$word"
     done
-    code=0
-    KAMOTSU=/nonexistent sh "$here/$driver.sh" "$@" >/dev/null 2>"$tmp/err" </dev/null || code=$?
-    if [ "$code" != 2 ] || [ "$(tail -n 1 "$tmp/err")" != "$driver.sh: error: $message" ]; then
-        echo "$driver $words" >&2
-        echo "expected status 2 and \"$message\", found $code and \"$(tail -n 1 "$tmp/err")\"" >&2
-        exit 1
-    fi
+    for shell in $shells; do
+        code=0
+        KAMOTSU=/nonexistent "$shell" "$here/$driver.sh" "$@" >/dev/null 2>"$tmp/err" </dev/null || code=$?
+        if [ "$code" != 2 ] || [ "$(tail -n 1 "$tmp/err")" != "$driver.sh: error: $message" ]; then
+            echo "$shell $driver $words" >&2
+            echo "expected status 2 and \"$message\", found $code and \"$(tail -n 1 "$tmp/err")\"" >&2
+            exit 1
+        fi
+    done
     runs=$((runs+1))
 done <<'REFUSALS'
 closure_execution|--archive DIR|the following arguments are required: --packet, --arm, --effects, --concrete
@@ -55,5 +61,5 @@ runtime_replay||the following arguments are required: --evidence, --gmp, --out, 
 runtime_replay_packet||the following arguments are required: --evidence
 runtime_replay_packet|--evidence DIR --archive|argument --archive: expected one argument
 REFUSALS
-echo "Refused $runs commands."
+echo "Refused $runs commands with $shells."
 finished=yes

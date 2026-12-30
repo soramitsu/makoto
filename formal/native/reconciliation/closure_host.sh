@@ -39,7 +39,8 @@ prepare() {
         take "$folder/report.json" "$work/tmp/earlier" 1048576 "$pin"
         mkdir "$work/$name"
         for file in direct.log cases.bin c-memory.txt; do
-            take "$folder/$file" "$work/$name/$file" 67108864 "$(proof_value "$work/tmp/earlier" "/files/$file")"
+            pin=$(proof_value "$work/tmp/earlier" "/files/$file")
+            take "$folder/$file" "$work/$name/$file" 67108864 "$pin"
             set -- "$@" "$work/$name/$file"
         done
     done

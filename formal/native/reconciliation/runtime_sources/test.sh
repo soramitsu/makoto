@@ -3,6 +3,7 @@
 # runtime source and the committed Lean modules. The expected digests and
 # refusals come from the original functions.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 # macOS sh can leave with status 0 after an unset variable.

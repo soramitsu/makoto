@@ -8,6 +8,7 @@
 # values, the Lean table and the source scans again and runs neither the C
 # programs nor Lean.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: runtime_replay_packet.sh --evidence DIR'
@@ -30,7 +31,7 @@ replay=$here/runtime_runs/replay.json
 evidence=$opt_evidence
 
 # The issued report predates the migration. Check present sources separately.
-readers=c9789ff85a681aeeb2084302fe3c12377eefd1edd39d1f3f027dec01a61b9c80
+readers=7471b41eee6e5429d0dab4dd2c9ff11870f5c3f16e67e045fa95b47f1d426d30
 take "$here/runtime_evidence/readers.json" "$work/readers.json" 1048576 "$readers"
 proof_call "$work/sources" runtime_evidence readers "$work/readers.json" "$here"
 
@@ -82,7 +83,8 @@ compiled() {
     exe=$work/links/$2/trial
     [ -x "$exe" ] || exe=$(runtime_link "$work/links/$2" "$here/runtime_mixed.c" "$3") || exit 1
     code=0
-    (cd "$work/links/$2" && exec "$exe") <"$4" >"$1" 2>"$work/tmp/diagnostic" || code=$?
+    # shellcheck disable=SC2002
+    cat "$4" | (cd "$work/links/$2" && ulimit -t 600 && exec "$exe") >"$1" 2>"$work/tmp/diagnostic" || code=$?
     if [ "$code" != 0 ] || [ -s "$work/tmp/diagnostic" ]; then
         proof_die "helper test exit $code $(head -c 200 "$work/tmp/diagnostic")"
     fi
@@ -101,6 +103,7 @@ helpers() {
     : >"$work/noticed"
     while read -r name; do
         runtime_text "$work/tmp/wrong.c" wrong "$plan" "$name" "$repaired"
+        ! cmp -s "$work/tmp/wrong.c" "$repaired" || proof_die "inactive wrong body $name"
         folder=wrong-$(printf %s "$name" | tr ' ' -)
         compiled "$work/tmp/wrong" "$folder" "$work/tmp/wrong.c" "$work/valid"
         proof_call "$work/tmp/noticed" runtime_mixed noticed "$work/tmp/wrong"
@@ -188,7 +191,8 @@ else
     done
     take "$opt_archive/probe.txt" "$data/probe.txt" 1048576
     take "$opt_archive/native.json" "$work/tmp/native.json" 1048576
-    proof_archive compact "$work/tmp/native.json" >"$data/native.json" || exit 1
+    proof_archive compact "$work/tmp/native.json" >"$data/native.json" ||
+        proof_die 'bad input native.json'
     runs=$opt_archive
 fi
 while read -r name file; do take "$runs/$file" "$work/runs/$file" 1048576; done <"$work/tmp/files"
@@ -221,5 +225,6 @@ jq -nacS --slurpfile policy "$(joint_profile policy)" --arg original "$(sha "$st
     notRepeated:$replay[0].notRepeated,sources:$sources[0],
     status:"candidate runtime, not the qualified runtime"}' >"$work/report"
 jq '{imports,negative:.false}' "$plan" >"$work/seal.json"
-seal_report "$(proof_value "$replay" /report)" "$work/report" "$work/seal.json" 1 ''
+pin=$(proof_value "$replay" /report)
+seal_report "$pin" "$work/report" "$work/seal.json" 1 ''
 finished=yes

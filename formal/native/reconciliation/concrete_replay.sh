@@ -2,6 +2,7 @@
 # Compare direct Sail and C calls of 2,090 instruction functions, check
 # their Sail types, or prove the recorded RAM traffic.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: concrete_replay.sh --packet DIR --arm DIR --joint DIR --effects DIR'
@@ -28,7 +29,8 @@ arm=$(option arm)
 
 ram() {
     plan=$here/ram_trials/proof.json
-    take "$(option memory)" "$data/memory.txt" 1048576 "$(proof_value "$plan" /memory)"
+    pin=$(proof_value "$plan" /memory)
+    take "$(option memory)" "$data/memory.txt" 1048576 "$pin"
     proof_call "$work/generated" ram_trials proof "$data/memory.txt" "$here/ram_trials/Rows.lean.in"
     mkdir "$work/sources" "$work/edits"
     proof_split "$work/generated" "$work/tmp/first" "$work/tmp/rest"
@@ -57,7 +59,8 @@ ram() {
         '"\(.rows) rows, \(.spans) spans, {\([$s[0].counts|to_entries[]|"'\''\(.key)'\'': \(.value)"]|join(", "))}"' \
         "$work/info"
     proof_place "$here/ConcreteRamRunner.lean" ConcreteRamRunner.lean
-    concrete_seal "$(proof_value "$plan" /report)" "$work/info" "$plan" false "$work/sources"
+    pin=$(proof_value "$plan" /report)
+    concrete_seal "$pin" "$work/info" "$plan" false "$work/sources"
 }
 
 arguments() {
@@ -90,8 +93,8 @@ compiled() {
     cat "$stage/armv9.c" "$work/probes.c" >"$folder/merged.c"
     sources=$(jq -r '.sources|join(" ")' "$here/joint_build/profile.json")
     (
-        cd "$folder"
-        /usr/bin/clang -I "$gmp/include" -DHAVE_SETCONFIG -O0 -w -Dmain=armv9main -c merged.c
+        cd "$folder" &&
+            /usr/bin/clang -I "$gmp/include" -DHAVE_SETCONFIG -O0 -w -Dmain=armv9main -c merged.c || exit 1
         # The source names contain no spaces.
         # shellcheck disable=SC2086
         /usr/bin/clang -I "$gmp/include" -DHAVE_SETCONFIG -O0 -Wl,-reproducible $sources merged.o \
@@ -108,7 +111,9 @@ compiled() {
 
 launch() {
     code=0
-    (cd "$1" && "$2" "$3") <"$data/cases.bin" >"$work/tmp/stdout" 2>"$work/tmp/stderr" || code=$?
+    # shellcheck disable=SC2002
+    cat "$data/cases.bin" | (cd "$1" && ulimit -t 900 && exec "$2" "$3") >"$work/tmp/stdout" 2>"$work/tmp/stderr" ||
+        code=$?
     if [ "$code" != 0 ] || [ -s "$work/tmp/stdout" ] || [ -s "$work/tmp/stderr" ]; then
         proof_die "model diagnostics $code $(head -c 500 "$work/tmp/stderr") $(head -c 500 "$work/tmp/stdout")"
     fi

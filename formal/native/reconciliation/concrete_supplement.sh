@@ -3,6 +3,7 @@
 # replay. Makoto selects the corpus and checks both live and archived
 # observations.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: concrete_supplement.sh --arm DIR --packet DIR --effects DIR --joint DIR'
@@ -31,7 +32,7 @@ if [ -n "$out" ]; then
     gmp=$(option gmp)
     program=$(concrete_link "$gmp" "$work/driver.c" supplement) || exit 1
     folder=${program%/*}
-    (cd "$folder" && ./trial bank.log) <"$data/cases.bin" >"$work/tmp/stdout" 2>"$work/tmp/stderr" ||
+    feed "$data/cases.bin" "$folder" 600 ./trial bank.log >"$work/tmp/stdout" 2>"$work/tmp/stderr" ||
         proof_die 'native program failed'
     if [ -s "$work/tmp/stdout" ] || [ -s "$work/tmp/stderr" ]; then proof_die 'native diagnostics'; fi
     take "$folder/bank.log" "$data/direct.log" 33554432
